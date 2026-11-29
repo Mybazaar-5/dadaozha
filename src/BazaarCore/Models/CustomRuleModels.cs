@@ -260,7 +260,7 @@ public static class PresetCatalog
             EGameModePreset.ExtremeRoguelike,
             "ExtremeRoguelike",
             "极限肉鸽",
-            "高压高回报（12金/4收/3经/12声/220血），奇遇祭坛 1.6x、黄金+ 权重 +20%、物价 +10%、敌方数值 1.25x、掉落品阶 +1，积分倍率 2.0x",
+            "高压高回报（12金/4收/2经/12声/220血），奇遇祭坛 1.6x、黄金+ 权重 +20%、物价 +10%、敌方数值 1.25x、掉落品阶 +1，积分倍率 2.0x",
             2.0,
             AllowsStandardGhostPool: false)
     ];
@@ -277,6 +277,7 @@ public static class PresetCatalog
     {
         var rules = new CustomRunRuleSet
         {
+            SchemaVersion = CustomRunRuleSet.CurrentSchemaVersion,
             PresetId = preset,
             SpecialModeId = mode
         };
@@ -304,7 +305,7 @@ public static class PresetCatalog
             case EGameModePreset.ExtremeRoguelike:
                 rules.StartingGold = 12;
                 rules.StartingIncome = 4;
-                rules.StartingExperience = 3;
+                rules.StartingExperience = 2;
                 rules.StartingPrestige = 12;
                 rules.StartingHealth = 220;
                 rules.MonsterLootChooseOne = true;
@@ -787,6 +788,13 @@ public sealed class PresetCardSpec
 /// </summary>
 public sealed class CustomRunRuleSet
 {
+    /// <summary>当前规则配置 Schema 版本（v2 起标准/极限预设默认初始经验由 3 调整为 2）。</summary>
+    public const int CurrentSchemaVersion = 2;
+
+    /// <summary>规则配置 Schema 版本：未含该字段的历史 JSON 反序列化为 0，便于服务端平滑迁移。</summary>
+    [JsonPropertyName("schemaVersion")]
+    public int SchemaVersion { get; set; } = 0;
+
     [JsonPropertyName("selectedArchetypeMask")]
     public ulong SelectedArchetypeMask { get; set; } = 0;
 
@@ -809,7 +817,7 @@ public sealed class CustomRunRuleSet
     public int StartingIncome { get; set; } = 5;
 
     [JsonPropertyName("startingExperience")]
-    public int StartingExperience { get; set; } = 3;
+    public int StartingExperience { get; set; } = 2;
 
     [JsonPropertyName("startingPrestige")]
     public int StartingPrestige { get; set; } = 20;
@@ -977,7 +985,7 @@ public sealed class CustomRunRuleSet
         bool isStandardStats =
             StartingGold == 15 &&
             StartingIncome == 5 &&
-            StartingExperience == 3 &&
+            StartingExperience == 2 &&
             StartingPrestige == 20 &&
             StartingHealth == 300 &&
             Math.Abs(ShopHighTierBonusPct) < 1e-6 &&
@@ -1070,6 +1078,7 @@ public sealed class CustomRunRuleSet
 
         var normalized = new CustomRunRuleSet
         {
+            SchemaVersion = Math.Clamp(SchemaVersion, 0, CurrentSchemaVersion),
             SelectedArchetypeMask = CardArchetypeCatalog.ClampMaxBits(
                 SelectedArchetypeMask & CardArchetypeCatalog.AllMask,
                 maxBits: 3),

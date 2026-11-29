@@ -205,12 +205,15 @@ public sealed class TournamentPvpCoordinator : ITournamentPvpCoordinator
                 return dbOutcome;
             }
 
-            // 保留原有归一化语义（兼容同步 PvP 平局哨兵 SyncDrawWinnerSentinel，确保 winner_account_id 保持非空）
+            // 保留原有归一化语义（兼容同步 PvP 平局哨兵 SyncDrawWinnerSentinel，确保 winner_account_id 与 loser_account_id 对称落库）
             string normWinner = NormalizeAccountKey(proposed.WinnerAccountId);
-            string normLoser = string.Equals(normWinner, normA, StringComparison.OrdinalIgnoreCase) ? normB : normA;
+            bool isDraw = string.Equals(normWinner, "__draw__", StringComparison.OrdinalIgnoreCase);
+            string normLoser = isDraw
+                ? "__draw__"
+                : (string.Equals(normWinner, normA, StringComparison.OrdinalIgnoreCase) ? normB : normA);
             var canonicalOutcome = proposed with
             {
-                WinnerAccountId = normWinner,
+                WinnerAccountId = isDraw ? "__draw__" : normWinner,
                 LoserAccountId = normLoser,
                 LoserPrestigeDamage = Math.Max(0, proposed.LoserPrestigeDamage),
                 ReplayId = proposed.ReplayId ?? "",

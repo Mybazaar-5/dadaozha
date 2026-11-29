@@ -40,6 +40,8 @@ public sealed class GameDataRepository
     public IReadOnlyList<CardTemplate> AllEncounters { get; }
     public IReadOnlyList<CardTemplate> AllCombatEncounters { get; }
     public IReadOnlyList<CardTemplate> AllPedestals { get; }
+    /// <summary>按 Id 升序预索引的全部 PlayerEffect 系统卡，消除局外注入全库扫描与排序开销。</summary>
+    public IReadOnlyList<CardTemplate> PlayerEffects { get; }
     public IReadOnlyList<CardTemplate> AlwaysSpawnableAll { get; }
     public IReadOnlyList<CardTemplate> AlwaysSpawnableItemsAndSkills { get; }
     public IReadOnlyList<CardTemplate> AlwaysSpawnableItems { get; }
@@ -124,6 +126,7 @@ public sealed class GameDataRepository
         var allEncounters = new List<CardTemplate>(1400);
         var allCombats = new List<CardTemplate>(200);
         var allPedestals = new List<CardTemplate>(64);
+        var playerEffects = new List<CardTemplate>(16);
         var alwaysAll = new List<CardTemplate>(2200);
         var alwaysItemsAndSkills = new List<CardTemplate>(1800);
         var alwaysItems = new List<CardTemplate>(1300);
@@ -188,6 +191,10 @@ public sealed class GameDataRepository
                     }
                 }
             }
+            else if (string.Equals(card.Type, "PlayerEffect", StringComparison.OrdinalIgnoreCase))
+            {
+                playerEffects.Add(card);
+            }
             else if (card.Type.Contains("Encounter", StringComparison.Ordinal))
             {
                 allEncounters.Add(card);
@@ -220,11 +227,13 @@ public sealed class GameDataRepository
             }
         }
 
+        playerEffects.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Id, b.Id));
         AllItems = allItems;
         AllSkills = allSkills;
         AllEncounters = allEncounters;
         AllCombatEncounters = allCombats;
         AllPedestals = allPedestals;
+        PlayerEffects = playerEffects;
         AlwaysSpawnableAll = alwaysAll;
         AlwaysSpawnableItemsAndSkills = alwaysItemsAndSkills;
         AlwaysSpawnableItems = alwaysItems;

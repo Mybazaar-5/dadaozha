@@ -370,7 +370,7 @@ public sealed class OverlayLocalizationStore : ILocalizationStore
         return rawEnglishText;
     }
 
-    /// <summary>按四层优先级获取指定卡牌的中文标题（Mod cardOverrides > 外挂 cardOverrides > 哈希覆盖 > 官方 zh-CN.bytes > 英文回退）。</summary>
+    /// <summary>按四层优先级获取指定卡牌的中文标题（Mod cardOverrides > 外挂 cardOverrides > Title.Key > 原文 MD5 > 仅无 Title.Key 时的 TranslationKey > 英文回退）。</summary>
     public string GetLocalizedTitle(CardTemplate card)
     {
         if (card == null) return string.Empty;
@@ -381,11 +381,12 @@ public sealed class OverlayLocalizationStore : ILocalizationStore
         if (snap.FileOverlay.CardOverrides.TryGetValue(card.Id, out var fileCard) && !string.IsNullOrWhiteSpace(fileCard.Title))
             return fileCard.Title!;
 
-        if (TryGetText(card.Localization?.Title?.Key, out var byKey) && !string.IsNullOrWhiteSpace(byKey))
+        var titleKey = card.Localization?.Title?.Key;
+        if (TryGetText(titleKey, out var byKey) && !string.IsNullOrWhiteSpace(byKey))
             return byKey;
-        if (TryGetText(card.TranslationKey, out var byFallbackKey) && !string.IsNullOrWhiteSpace(byFallbackKey))
-            return byFallbackKey;
 
+        // 优先用当前英文标题的 MD5 查表（命中 custom_zh_overlay.json 与官方 MD5 词条），
+        // 避免在 Localization.Title.Key 未入库时误回退到官方克隆模板残留的脏 TranslationKey（例如手术刀→食人鱼、霰弹麦→药瓶发射器）。
         var rawTitle = card.DisplayTitle;
         if (!string.IsNullOrEmpty(rawTitle))
         {
@@ -393,6 +394,11 @@ public sealed class OverlayLocalizationStore : ILocalizationStore
             if (TryGetText(md5, out var byMd5) && !string.IsNullOrWhiteSpace(byMd5))
                 return byMd5;
         }
+
+        // 仅当卡牌未声明独立 Localization.Title.Key 时才回退顶层 TranslationKey，彻底阻断模板克隆脏键污染。
+        if (string.IsNullOrWhiteSpace(titleKey) && TryGetText(card.TranslationKey, out var byFallbackKey) && !string.IsNullOrWhiteSpace(byFallbackKey))
+            return byFallbackKey;
+
         return rawTitle;
     }
 
@@ -444,11 +450,13 @@ public sealed class OverlayLocalizationStore : ILocalizationStore
             return true;
         if (snap.FileOverlay.CardOverrides.TryGetValue(card.Id, out var fileCard) && !string.IsNullOrWhiteSpace(fileCard.Title))
             return true;
-        if (TryGetText(card.Localization?.Title?.Key, out var t1) && !string.IsNullOrWhiteSpace(t1))
-            return true;
-        if (TryGetText(card.TranslationKey, out var t2) && !string.IsNullOrWhiteSpace(t2))
+
+        var titleKey = card.Localization?.Title?.Key;
+        if (TryGetText(titleKey, out var t1) && !string.IsNullOrWhiteSpace(t1))
             return true;
         if (!string.IsNullOrEmpty(card.DisplayTitle) && TryGetText(ComputeOfficialMd5Hash(card.DisplayTitle), out var t3) && !string.IsNullOrWhiteSpace(t3))
+            return true;
+        if (string.IsNullOrWhiteSpace(titleKey) && TryGetText(card.TranslationKey, out var t2) && !string.IsNullOrWhiteSpace(t2))
             return true;
         return false;
     }

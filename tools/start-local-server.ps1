@@ -2,7 +2,8 @@ param(
     [int]$Port = 8080,
     [string]$BindHost = "127.0.0.1",
     [string]$DataRoot = "",
-    [string]$StateDir = ""
+    [string]$StateDir = "",
+    [switch]$NoBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,4 +32,8 @@ Write-Host "  数据目录 : $DataRoot"
 Write-Host "  存档目录 : $StateDir"
 Write-Host "  镜像池   : $env:BAZAAR_GHOSTS"
 
-dotnet run --project $serverProj -c Release --no-build
+if ($NoBuild) {
+    dotnet run --project $serverProj -c Release --no-build
+} else {
+    dotnet run --project $serverProj -c Release
+}

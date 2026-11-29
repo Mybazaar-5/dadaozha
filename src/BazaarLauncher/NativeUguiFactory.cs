@@ -68,8 +68,14 @@ internal sealed class NativeUguiFactory
 
     private readonly List<TMP_Text> _trackedTexts = new(256);
 
+    // 反射缓存：避免每次轮询原生 NotoFontFallbackRuntime 时重复遍历程序集与成员
+    private static bool _notoReflectionInitialized;
+    private static System.Reflection.FieldInfo[] _notoFields;
+    private static System.Reflection.PropertyInfo[] _notoProps;
+
     internal TMP_FontAsset Font => _font;
     internal bool HasVerifiedChineseFont => _hasVerifiedChineseFont;
+    internal bool HasNativeChineseFont => _hasNativeChineseFont;
 
     internal void EnsureInitialized()
     {
@@ -82,12 +88,8 @@ internal sealed class NativeUguiFactory
 
     internal bool RefreshNativeAssetsIfNeeded(bool forceRescan = false)
     {
-        // 仅当已锁定经过验证的原生中文字库时跳过常规刷新；若尚未验证中文或仍在使用系统字体保底，切场景/重开弹窗时允许继续探测原生字库
-        if (!forceRescan && _hasVerifiedChineseFont && _font != null && _uiMaterial != null)
-        {
-            return false;
-        }
-        if (forceRescan && _hasVerifiedChineseFont && _hasNativeChineseFont && _font != null && _uiMaterial != null)
+        // 已锁定经过验证的原生中文字库与材质时直接返回，零额外扫描
+        if (_hasVerifiedChineseFont && _hasNativeChineseFont && _font != null && _uiMaterial != null)
         {
             return false;
         }
@@ -98,7 +100,21 @@ internal sealed class NativeUguiFactory
 
         if (!_hasVerifiedChineseFont || !_hasNativeChineseFont || forceRescan || _font == null)
         {
-            nextFont = ResolveChineseFont(out nextVerified, out nextNative);
+            // 若当前已有私有 OS 回退字体，仅轻量探测原生 Noto 是否异步加载完成，避免重复探测磁盘字体
+            if (_hasVerifiedChineseFont && !_hasNativeChineseFont && _font != null && !forceRescan)
+            {
+                TMP_FontAsset nativeReady = TryResolveNativeChineseFontOnly();
+                if (nativeReady != null)
+                {
+                    nextFont = nativeReady;
+                    nextVerified = true;
+                    nextNative = true;
+                }
+            }
+            else
+            {
+                nextFont = ResolveChineseFont(out nextVerified, out nextNative);
+            }
         }
 
         Material nextMat = (_uiMaterial != null && !forceRescan) ? _uiMaterial : ResolveNativeUiMaterial();
@@ -137,6 +153,14 @@ internal sealed class NativeUguiFactory
                 }
                 t.font = _font;
                 t.SetAllDirty();
+            }
+
+            // 原生 Noto 就绪并完成替换后，立即回收临时私有 OS 字体图集显存
+            if (_hasNativeChineseFont && _osFallbackFont != null && _font != _osFallbackFont)
+            {
+                var oldFallback = _osFallbackFont;
+                _osFallbackFont = null;
+                DestroyDynamicFontSafe(oldFallback);
             }
         }
         return changed;
@@ -245,31 +269,75 @@ internal sealed class NativeUguiFactory
         return null;
     }
 
+    private static TMP_FontAsset TryResolveNativeChineseFontOnly()
+    {
+        try
+        {
+            TMP_FontAsset notoFont = TryGetNativeNotoFontAsset();
+            if (notoFont != null && FontSupportsChineseReadOnly(notoFont))
+            {
+                return notoFont;
+            }
+            var defFont = TMP_Settings.defaultFontAsset;
+            if (defFont != null && FontSupportsChineseReadOnly(defFont))
+            {
+                return defFont;
+            }
+        }
+        catch { }
+        return null;
+    }
+
     private static TMP_FontAsset TryGetNativeNotoFontAsset()
     {
         try
         {
-            var notoType = HarmonyLib.AccessTools.TypeByName("TheBazaar.Localization.NotoFontFallbackRuntime");
-            if (notoType == null) return null;
-
-            const System.Reflection.BindingFlags flags =
-                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
-
-            foreach (var fieldName in new[] { "_loadedSansPrimary", "_loadedSerifPrimary", "_sansPrimary", "_serifPrimary" })
+            if (!_notoReflectionInitialized)
             {
-                var f = notoType.GetField(fieldName, flags);
-                if (f?.GetValue(null) is TMP_FontAsset fa && fa != null)
+                _notoReflectionInitialized = true;
+                var notoType = HarmonyLib.AccessTools.TypeByName("TheBazaar.Localization.NotoFontFallbackRuntime");
+                if (notoType != null)
                 {
-                    return fa;
+                    const System.Reflection.BindingFlags flags =
+                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+
+                    var fList = new List<System.Reflection.FieldInfo>(4);
+                    foreach (var fieldName in new[] { "_loadedSansPrimary", "_loadedSerifPrimary", "_sansPrimary", "_serifPrimary" })
+                    {
+                        var f = notoType.GetField(fieldName, flags);
+                        if (f != null) fList.Add(f);
+                    }
+                    _notoFields = fList.ToArray();
+
+                    var pList = new List<System.Reflection.PropertyInfo>(2);
+                    foreach (var propName in new[] { "LoadedSansPrimary", "LoadedSerifPrimary" })
+                    {
+                        var p = notoType.GetProperty(propName, flags);
+                        if (p != null) pList.Add(p);
+                    }
+                    _notoProps = pList.ToArray();
                 }
             }
 
-            foreach (var propName in new[] { "LoadedSansPrimary", "LoadedSerifPrimary" })
+            if (_notoFields != null)
             {
-                var p = notoType.GetProperty(propName, flags);
-                if (p?.GetValue(null) is TMP_FontAsset fa && fa != null)
+                for (int i = 0; i < _notoFields.Length; i++)
                 {
-                    return fa;
+                    if (_notoFields[i].GetValue(null) is TMP_FontAsset fa && fa != null)
+                    {
+                        return fa;
+                    }
+                }
+            }
+
+            if (_notoProps != null)
+            {
+                for (int i = 0; i < _notoProps.Length; i++)
+                {
+                    if (_notoProps[i].GetValue(null) is TMP_FontAsset fa && fa != null)
+                    {
+                        return fa;
+                    }
                 }
             }
         }
@@ -306,14 +374,15 @@ internal sealed class NativeUguiFactory
             TMP_FontAsset tmpFont = null;
             try
             {
+                // 使用 512x512 初始动态图集（启用 multi-atlas 按需扩展），大幅降低启动期 SDFAA 烘焙与显存占用，待原版 Noto 加载完毕后即自动切换并回收
                 tmpFont = TMP_FontAsset.CreateFontAsset(
                     fontPath,
                     0,
-                    36,
+                    32,
                     4,
                     GlyphRenderMode.SDFAA,
-                    1024,
-                    1024);
+                    512,
+                    512);
 
                 if (tmpFont == null) continue;
 

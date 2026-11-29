@@ -107,7 +107,7 @@ public sealed record ChallengeRerollResult(
 /// - 按账号分配并持久化每日 3 条 / 每周 3 条活跃挑战，跨自然日/自然周自动轮换刷新；
 /// - 支持每日/每周重随（reroll）、局内/战后触发器规则匹配推进（RecordChallengeProgress）及完成确认发放通行证 XP。
 /// </summary>
-public sealed class ChallengeService
+public sealed class ChallengeService : IDisposable
 {
     public const int DailySlotCount = 3;
     public const int WeeklySlotCount = 3;
@@ -144,6 +144,7 @@ public sealed class ChallengeService
     private const int AccountLockStripeCount = 64;
     private const int MaxCachedAccounts = 4096;
     private const long CacheSlidingTtlMs = 2L * 60 * 60 * 1000;
+    private const int ProgressSaveDebounceMs = 1500;
 
     private sealed class CachedChallengeEntry
     {
@@ -158,6 +159,17 @@ public sealed class ChallengeService
     // D8-P2-05：固定 64 条带无符号 FNV-1a 锁 + 有界 4096/2h TTL 挑战缓存，根治长跑内存泄漏
     private readonly object[] _accountLockStripes = Enumerable.Range(0, AccountLockStripeCount).Select(_ => new object()).ToArray();
     private readonly ConcurrentDictionary<Guid, CachedChallengeEntry> _cache = new();
+    // P0-2 / P1-11：局内高频挑战进度（买/卖/升阶/战后）走 1.5s 内存防抖合并落盘（Interlocked 单次 arm 防饿死 + 失败退避重试），并挂载 Persistence.RegisterFlushCallback 保障停服零丢失
+    private const int MaxChallengeSaveRetries = 5;
+    private readonly ConcurrentDictionary<Guid, byte> _dirtyAccounts = new();
+    private readonly ConcurrentDictionary<Guid, int> _dirtySaveRetries = new();
+    private readonly Timer _saveTimer;
+    private int _saveTimerArmed;
+    private long _saveErrorCount;
+    private int _disposed;
+
+    /// <summary>挑战进度防抖落盘失败累计次数。</summary>
+    public long SaveErrorCount => Interlocked.Read(ref _saveErrorCount);
 
     public ChallengeService(
         Persistence db,
@@ -169,6 +181,8 @@ public sealed class ChallengeService
         _repo = repo ?? throw new ArgumentNullException(nameof(repo));
         _accounts = accounts;
         _rngFactory = rngFactory ?? (() => Random.Shared);
+        _saveTimer = new Timer(OnSaveTimerElapsed, null, Timeout.Infinite, Timeout.Infinite);
+        _db.RegisterFlushCallback(FlushPendingSaves);
     }
 
     /// <summary>获取（必要时自动初始化或按周期刷新）指定账号的每日 3 条 + 每周 3 条挑战快照。</summary>
@@ -358,7 +372,7 @@ public sealed class ChallengeService
                 ApplyProgressToSlots(state.WeeklyChallenges, triggerType, delta, context, updated, newlyCompleted, ref dirty);
             }
 
-            if (dirty) SaveStateLocked(accountId, state);
+            if (dirty) ScheduleSaveDebouncedLocked(accountId);
             return new ChallengeProgressUpdateResult(updated, newlyCompleted, ToDto(state));
         }
     }
@@ -723,30 +737,78 @@ public sealed class ChallengeService
     private object GetAccountLock(Guid accountId)
         => _accountLockStripes[ComputeFnv1a32(accountId) % (uint)_accountLockStripes.Length];
 
-    /// <summary>D8-P2-05：按 2 小时滑动 TTL 与 4096 上限驱逐陈旧挑战缓存条目。</summary>
+    /// <summary>D8-P2-05 / P1-11：按 2 小时滑动 TTL 与 4096 上限驱逐陈旧挑战缓存条目（严禁驱逐未落盘脏条目）。</summary>
     public int EvictStaleCacheEntries()
     {
         long nowMs = Environment.TickCount64;
         int removed = 0;
+        bool skippedDirty = false;
         foreach (var (aid, entry) in _cache)
         {
+            if (_dirtyAccounts.ContainsKey(aid))
+            {
+                skippedDirty = true;
+                continue;
+            }
             long lastMs = Volatile.Read(ref entry.LastAccessTickMs);
-            if (nowMs - lastMs > CacheSlidingTtlMs && _cache.TryRemove(aid, out _))
-                removed++;
+            if (nowMs - lastMs > CacheSlidingTtlMs)
+            {
+                // 使用非阻塞 TryEnter 避免在 LoadOrRefreshLocked 持条带锁调用时跨条带 AB-BA 死锁，并在锁内双重核验脏位
+                object stripe = GetAccountLock(aid);
+                if (!Monitor.TryEnter(stripe))
+                    continue;
+                try
+                {
+                    if (_dirtyAccounts.ContainsKey(aid))
+                    {
+                        skippedDirty = true;
+                        continue;
+                    }
+                    if (nowMs - Volatile.Read(ref entry.LastAccessTickMs) > CacheSlidingTtlMs &&
+                        _cache.TryRemove(new KeyValuePair<Guid, CachedChallengeEntry>(aid, entry)))
+                    {
+                        removed++;
+                    }
+                }
+                finally
+                {
+                    Monitor.Exit(stripe);
+                }
+            }
         }
         if (_cache.Count > MaxCachedAccounts)
         {
+            int targetEvict = _cache.Count - (MaxCachedAccounts * 3 / 4);
             var oldest = _cache
+                .Where(kv => !_dirtyAccounts.ContainsKey(kv.Key))
                 .OrderBy(kv => Volatile.Read(ref kv.Value.LastAccessTickMs))
-                .Take(_cache.Count - (MaxCachedAccounts * 3 / 4))
-                .Select(kv => kv.Key)
+                .Take(targetEvict)
                 .ToList();
-            foreach (var aid in oldest)
+            foreach (var (aid, entry) in oldest)
             {
-                if (_cache.TryRemove(aid, out _))
-                    removed++;
+                object stripe = GetAccountLock(aid);
+                if (!Monitor.TryEnter(stripe))
+                    continue;
+                try
+                {
+                    if (_dirtyAccounts.ContainsKey(aid))
+                    {
+                        skippedDirty = true;
+                        continue;
+                    }
+                    if (_cache.TryRemove(new KeyValuePair<Guid, CachedChallengeEntry>(aid, entry)))
+                        removed++;
+                }
+                finally
+                {
+                    Monitor.Exit(stripe);
+                }
             }
+            if (_cache.Count > MaxCachedAccounts && !_dirtyAccounts.IsEmpty)
+                skippedDirty = true;
         }
+        if (skippedDirty && !_dirtyAccounts.IsEmpty)
+            ArmSaveTimer(ProgressSaveDebounceMs);
         return removed;
     }
 
@@ -881,8 +943,113 @@ public sealed class ChallengeService
         return result;
     }
 
+    private void ArmSaveTimer(int delayMs)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        // P1-11：仅在未 armed 时启动定时，避免高频写入无限推迟落盘导致全局单 Timer 饿死
+        if (Interlocked.CompareExchange(ref _saveTimerArmed, 1, 0) != 0)
+            return;
+        try
+        {
+            _saveTimer.Change(Math.Max(50, delayMs), Timeout.Infinite);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _saveTimerArmed, 0);
+        }
+    }
+
+    private void ScheduleSaveDebouncedLocked(Guid accountId)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            if (_cache.TryGetValue(accountId, out var entry))
+                SaveStateLocked(accountId, entry.State);
+            return;
+        }
+        _dirtyAccounts[accountId] = 1;
+        ArmSaveTimer(ProgressSaveDebounceMs);
+    }
+
+    private void OnSaveTimerElapsed(object? _)
+    {
+        // 先清零 armed 标志再消费，避免消费期间并发写入的新脏项漏掉重 arm
+        Interlocked.Exchange(ref _saveTimerArmed, 0);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            FlushPendingSaves();
+        }
+        catch
+        {
+            Interlocked.Increment(ref _saveErrorCount);
+            if (Volatile.Read(ref _disposed) == 0 && !_dirtyAccounts.IsEmpty)
+                ArmSaveTimer(ProgressSaveDebounceMs);
+        }
+    }
+
+    /// <summary>立即冲刷所有挂起的局内挑战进度至 SQLite（供停服、Persistence.FlushAllPending 或单测断言调用）；写失败时回标脏位并按指数退避重调度。</summary>
+    public void FlushPendingSaves()
+    {
+        if (_dirtyAccounts.IsEmpty) return;
+        bool needRetrySchedule = false;
+        int maxBackoffMs = ProgressSaveDebounceMs;
+
+        foreach (var accountId in _dirtyAccounts.Keys.ToArray())
+        {
+            if (!_dirtyAccounts.TryRemove(accountId, out _)) continue;
+            lock (GetAccountLock(accountId))
+            {
+                if (_cache.TryGetValue(accountId, out var entry))
+                {
+                    try
+                    {
+                        SaveStateLocked(accountId, entry.State);
+                        _dirtySaveRetries.TryRemove(accountId, out _);
+                    }
+                    catch
+                    {
+                        Interlocked.Increment(ref _saveErrorCount);
+                        if (Volatile.Read(ref _disposed) == 0)
+                        {
+                            int retries = _dirtySaveRetries.AddOrUpdate(accountId, 1, (_, old) => old + 1);
+                            if (retries <= MaxChallengeSaveRetries)
+                            {
+                                _dirtyAccounts[accountId] = 1;
+                                int backoff = Math.Min(15_000, 500 << Math.Min(retries - 1, 5));
+                                if (backoff > maxBackoffMs) maxBackoffMs = backoff;
+                                needRetrySchedule = true;
+                            }
+                            else
+                            {
+                                _dirtySaveRetries.TryRemove(accountId, out _);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            if (needRetrySchedule)
+                ArmSaveTimer(maxBackoffMs);
+            else if (!_dirtyAccounts.IsEmpty)
+                ArmSaveTimer(ProgressSaveDebounceMs);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _saveTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+        try { FlushPendingSaves(); } catch { }
+        try { _saveTimer.Dispose(); } catch { }
+    }
+
     private void SaveStateLocked(Guid accountId, PersistedAccountChallengeState state)
     {
+        _dirtyAccounts.TryRemove(accountId, out _);
         string json = JsonSerializer.Serialize(state, JsonOpts);
         _db.SaveAccountChallengesJson(accountId, json);
     }

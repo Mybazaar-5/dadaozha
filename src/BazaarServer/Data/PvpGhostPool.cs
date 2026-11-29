@@ -319,15 +319,84 @@ public sealed class PvpGhostPool
 
     private sealed class GhostIndexSnapshot
     {
-        public required FrozenDictionary<BucketKey, DayPartitionBucket> Buckets { get; init; }
-        public required GhostIndexEntry[] StandardAll { get; init; }
-        public required GhostIndexEntry[] HighDayStrongOrMeta { get; init; }
-        public required GhostIndexEntry[] AllEntries { get; init; }
-        public required FrozenDictionary<string, GhostIndexEntry> ByBoardId { get; init; }
+        private GhostIndexEntry[]? _standardAll;
+        private GhostIndexEntry[]? _highDayStrongOrMeta;
+        private GhostIndexEntry[]? _allEntries;
+
+        public required IReadOnlyDictionary<BucketKey, DayPartitionBucket> Buckets { get; init; }
+        public required FrozenDictionary<string, GhostIndexEntry> BaseByBoardId { get; init; }
+        public IReadOnlyDictionary<string, GhostIndexEntry>? DynamicByBoardId { get; init; }
+        public IReadOnlySet<string>? EvictedBoardIds { get; init; }
         public required int TotalCount { get; init; }
         public required int PlayerGhostCount { get; init; }
         public required int CustomRuleGhostCount { get; init; }
         public required int DiskIndexedCount { get; init; }
+
+        public GhostIndexEntry[] StandardAll
+        {
+            get => Volatile.Read(ref _standardAll) ?? MaterializeStandardAll();
+            init => _standardAll = value;
+        }
+
+        public GhostIndexEntry[] HighDayStrongOrMeta
+        {
+            get => Volatile.Read(ref _highDayStrongOrMeta) ?? MaterializeHighDayStrongOrMeta();
+            init => _highDayStrongOrMeta = value;
+        }
+
+        public GhostIndexEntry[] AllEntries
+        {
+            get => Volatile.Read(ref _allEntries) ?? MaterializeAllEntries();
+            init => _allEntries = value;
+        }
+
+        public bool TryGetByBoardId(string boardId, out GhostIndexEntry entry)
+        {
+            if (DynamicByBoardId != null && DynamicByBoardId.TryGetValue(boardId, out entry!))
+                return true;
+            if (EvictedBoardIds != null && EvictedBoardIds.Contains(boardId))
+            {
+                entry = null!;
+                return false;
+            }
+            return BaseByBoardId.TryGetValue(boardId, out entry!);
+        }
+
+        private GhostIndexEntry[] MaterializeStandardAll()
+        {
+            var list = new List<GhostIndexEntry>();
+            foreach (var (key, bucket) in Buckets)
+            {
+                if (string.Equals(key.Partition, StandardPartition, StringComparison.OrdinalIgnoreCase))
+                    list.AddRange(bucket.All);
+            }
+            var arr = list.ToArray();
+            return Interlocked.CompareExchange(ref _standardAll, arr, null) ?? arr;
+        }
+
+        private GhostIndexEntry[] MaterializeHighDayStrongOrMeta()
+        {
+            var list = new List<GhostIndexEntry>();
+            foreach (var (key, bucket) in Buckets)
+            {
+                if (string.Equals(key.Partition, StandardPartition, StringComparison.OrdinalIgnoreCase) &&
+                    key.Day is >= 10 and <= 15)
+                {
+                    list.AddRange(bucket.HighPowerBoards.Length > 0 ? bucket.HighPowerBoards : bucket.All);
+                }
+            }
+            var arr = list.ToArray();
+            return Interlocked.CompareExchange(ref _highDayStrongOrMeta, arr, null) ?? arr;
+        }
+
+        private GhostIndexEntry[] MaterializeAllEntries()
+        {
+            var list = new List<GhostIndexEntry>(Math.Max(0, TotalCount));
+            foreach (var bucket in Buckets.Values)
+                list.AddRange(bucket.All);
+            var arr = list.ToArray();
+            return Interlocked.CompareExchange(ref _allEntries, arr, null) ?? arr;
+        }
     }
 
     /// <summary>按 (SourceFilePath, FileOffset) 持久化的磁盘 JSONL 模板编号缓存（跨快照复用，避免真人镜像入池触发重扫磁盘）。</summary>
@@ -1172,7 +1241,7 @@ public sealed class PvpGhostPool
             return null;
 
         var snap = _index;
-        if (!snap.ByBoardId.TryGetValue(boardId.Trim(), out var entry))
+        if (!snap.TryGetByBoardId(boardId.Trim(), out var entry))
             return null;
 
         var board = MaterializeEntryNoCache(entry);
@@ -2293,23 +2362,67 @@ public sealed class PvpGhostPool
         return tpl.InternalName ?? "";
     }
 
+    private static bool ContainsCjk(string s)
+    {
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (ch is >= '\u4E00' and <= '\u9FFF' or >= '\u3400' and <= '\u4DBF')
+                return true;
+        }
+        return false;
+    }
+
+    private static bool NeedsZhNameRefresh(string? zhName, string? internalName)
+    {
+        if (string.IsNullOrWhiteSpace(zhName))
+            return true;
+        if (!string.IsNullOrWhiteSpace(internalName)
+            && string.Equals(zhName.Trim(), internalName.Trim(), StringComparison.OrdinalIgnoreCase))
+            return true;
+        return !ContainsCjk(zhName);
+    }
+
+    private static string ClampGhostTierName(string? rawTier, CardTemplate tpl)
+    {
+        CardTier parsed = TierHelper.ParseTier(rawTier);
+        if (parsed < tpl.DefaultTier)
+            return tpl.DefaultTier.ToString();
+        return string.IsNullOrWhiteSpace(rawTier) ? tpl.DefaultTier.ToString() : rawTier;
+    }
+
     private static GhostBoard EnrichBoardNamesIfNeeded(GhostBoard board, GameDataRepository? repo)
     {
         if (repo == null)
             return board;
 
+        bool sanitizePoolBoard = !IsExemptFromCrossVersionSanitization(board.Source);
         bool needsEnrich = false;
         if (board.Items != null)
         {
             for (int i = 0; i < board.Items.Count; i++)
             {
                 var it = board.Items[i];
-                if (it != null
-                    && (string.IsNullOrWhiteSpace(it.ZhName) || string.IsNullOrWhiteSpace(it.InternalName))
-                    && repo.GetCard(it.TemplateId) != null)
+                if (it == null) continue;
+                bool missingInternal = string.IsNullOrWhiteSpace(it.InternalName);
+                bool refreshZh = NeedsZhNameRefresh(it.ZhName, it.InternalName);
+                if (sanitizePoolBoard || missingInternal || refreshZh)
                 {
-                    needsEnrich = true;
-                    break;
+                    var tpl = repo.GetCard(it.TemplateId);
+                    if (tpl != null)
+                    {
+                        if (sanitizePoolBoard && TierHelper.ParseTier(it.Tier) < tpl.DefaultTier)
+                        {
+                            needsEnrich = true;
+                            break;
+                        }
+                        if (missingInternal
+                            || (refreshZh && !string.Equals(ResolveCardZhName(tpl, repo), it.ZhName, StringComparison.Ordinal)))
+                        {
+                            needsEnrich = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2319,12 +2432,28 @@ public sealed class PvpGhostPool
             for (int i = 0; i < board.Skills.Count; i++)
             {
                 var sk = board.Skills[i];
-                if (sk != null
-                    && (string.IsNullOrWhiteSpace(sk.ZhName) || string.IsNullOrWhiteSpace(sk.InternalName))
-                    && repo.GetCard(sk.TemplateId) != null)
+                if (sk == null) continue;
+                bool missingInternal = string.IsNullOrWhiteSpace(sk.InternalName);
+                bool refreshZh = NeedsZhNameRefresh(sk.ZhName, sk.InternalName);
+                if (sanitizePoolBoard || missingInternal || refreshZh)
                 {
-                    needsEnrich = true;
-                    break;
+                    var tpl = repo.GetCard(sk.TemplateId);
+                    if (tpl != null)
+                    {
+                        if (sanitizePoolBoard
+                            && (IsBlockedGhostSkillTemplate(tpl, isExemptCustomOrSandbox: false)
+                                || TierHelper.ParseTier(sk.Tier) < tpl.DefaultTier))
+                        {
+                            needsEnrich = true;
+                            break;
+                        }
+                        if (missingInternal
+                            || (refreshZh && !string.Equals(ResolveCardZhName(tpl, repo), sk.ZhName, StringComparison.Ordinal)))
+                        {
+                            needsEnrich = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2339,28 +2468,39 @@ public sealed class PvpGhostPool
             {
                 var it = board.Items[i];
                 if (it == null) continue;
-                if (string.IsNullOrWhiteSpace(it.ZhName) || string.IsNullOrWhiteSpace(it.InternalName))
+                bool missingInternal = string.IsNullOrWhiteSpace(it.InternalName);
+                bool refreshZh = NeedsZhNameRefresh(it.ZhName, it.InternalName);
+                if (sanitizePoolBoard || missingInternal || refreshZh)
                 {
                     var tpl = repo.GetCard(it.TemplateId);
                     if (tpl != null)
                     {
-                        enrichedItems.Add(new GhostItem
+                        string resolvedTier = sanitizePoolBoard ? ClampGhostTierName(it.Tier, tpl) : it.Tier;
+                        string resolvedZh = refreshZh ? ResolveCardZhName(tpl, repo) : it.ZhName;
+                        string effectiveZh = !string.IsNullOrWhiteSpace(resolvedZh) ? resolvedZh : it.ZhName;
+                        string resolvedInternal = missingInternal ? (tpl.InternalName ?? "") : it.InternalName;
+                        if (!string.Equals(resolvedTier, it.Tier, StringComparison.Ordinal)
+                            || !string.Equals(effectiveZh, it.ZhName, StringComparison.Ordinal)
+                            || !string.Equals(resolvedInternal, it.InternalName, StringComparison.Ordinal))
                         {
-                            Slot = it.Slot,
-                            Width = it.Width,
-                            TemplateId = it.TemplateId,
-                            InternalName = string.IsNullOrWhiteSpace(it.InternalName) ? (tpl.InternalName ?? "") : it.InternalName,
-                            ZhName = string.IsNullOrWhiteSpace(it.ZhName) ? ResolveCardZhName(tpl, repo) : it.ZhName,
-                            Tier = it.Tier,
-                            Enchantment = it.Enchantment,
-                            PermanentAttributes = it.PermanentAttributes,
-                            PermanentAdd = it.PermanentAdd,
-                            PermanentMult = it.PermanentMult,
-                            CompletedQuests = it.CompletedQuests,
-                            QuestProgress = it.QuestProgress,
-                            ExtraTags = it.ExtraTags,
-                        });
-                        continue;
+                            enrichedItems.Add(new GhostItem
+                            {
+                                Slot = it.Slot,
+                                Width = it.Width,
+                                TemplateId = it.TemplateId,
+                                InternalName = resolvedInternal,
+                                ZhName = effectiveZh,
+                                Tier = resolvedTier,
+                                Enchantment = it.Enchantment,
+                                PermanentAttributes = it.PermanentAttributes,
+                                PermanentAdd = it.PermanentAdd,
+                                PermanentMult = it.PermanentMult,
+                                CompletedQuests = it.CompletedQuests,
+                                QuestProgress = it.QuestProgress,
+                                ExtraTags = it.ExtraTags,
+                            });
+                            continue;
+                        }
                     }
                 }
                 enrichedItems.Add(it);
@@ -2374,23 +2514,36 @@ public sealed class PvpGhostPool
             {
                 var sk = board.Skills[i];
                 if (sk == null) continue;
-                if (string.IsNullOrWhiteSpace(sk.ZhName) || string.IsNullOrWhiteSpace(sk.InternalName))
+                bool missingInternal = string.IsNullOrWhiteSpace(sk.InternalName);
+                bool refreshZh = NeedsZhNameRefresh(sk.ZhName, sk.InternalName);
+                if (sanitizePoolBoard || missingInternal || refreshZh)
                 {
                     var tpl = repo.GetCard(sk.TemplateId);
                     if (tpl != null)
                     {
-                        enrichedSkills.Add(new GhostSkill
+                        if (sanitizePoolBoard && IsBlockedGhostSkillTemplate(tpl, isExemptCustomOrSandbox: false))
+                            continue;
+                        string resolvedTier = sanitizePoolBoard ? ClampGhostTierName(sk.Tier, tpl) : sk.Tier;
+                        string resolvedZh = refreshZh ? ResolveCardZhName(tpl, repo) : sk.ZhName;
+                        string effectiveZh = !string.IsNullOrWhiteSpace(resolvedZh) ? resolvedZh : sk.ZhName;
+                        string resolvedInternal = missingInternal ? (tpl.InternalName ?? "") : sk.InternalName;
+                        if (!string.Equals(resolvedTier, sk.Tier, StringComparison.Ordinal)
+                            || !string.Equals(effectiveZh, sk.ZhName, StringComparison.Ordinal)
+                            || !string.Equals(resolvedInternal, sk.InternalName, StringComparison.Ordinal))
                         {
-                            TemplateId = sk.TemplateId,
-                            InternalName = string.IsNullOrWhiteSpace(sk.InternalName) ? (tpl.InternalName ?? "") : sk.InternalName,
-                            ZhName = string.IsNullOrWhiteSpace(sk.ZhName) ? ResolveCardZhName(tpl, repo) : sk.ZhName,
-                            Tier = sk.Tier,
-                            PermanentAttributes = sk.PermanentAttributes,
-                            PermanentAdd = sk.PermanentAdd,
-                            PermanentMult = sk.PermanentMult,
-                            ExtraTags = sk.ExtraTags,
-                        });
-                        continue;
+                            enrichedSkills.Add(new GhostSkill
+                            {
+                                TemplateId = sk.TemplateId,
+                                InternalName = resolvedInternal,
+                                ZhName = effectiveZh,
+                                Tier = resolvedTier,
+                                PermanentAttributes = sk.PermanentAttributes,
+                                PermanentAdd = sk.PermanentAdd,
+                                PermanentMult = sk.PermanentMult,
+                                ExtraTags = sk.ExtraTags,
+                            });
+                            continue;
+                        }
                     }
                 }
                 enrichedSkills.Add(sk);
@@ -2419,6 +2572,7 @@ public sealed class PvpGhostPool
             IsPlayerGhost = board.IsPlayerGhost,
             IsCustomRule = board.IsCustomRule,
             PoolPartition = board.PoolPartition,
+            GameDataHash = board.GameDataHash,
             Items = enrichedItems,
             Skills = enrichedSkills,
             SocketEffects = board.SocketEffects,
@@ -2846,17 +3000,20 @@ public sealed class PvpGhostPool
         return (items, skills, socketEffects);
     }
 
-    /// <summary>
-    /// 记录当前对局 Hour 6 PvP 玩家真实阵容到 SQLite pvp_ghosts 并热加载进对应分区。
-    /// 严格执行沙盒三禁隔离：SandboxLab 或 <c>poolPartition == "none"</c> 绝不入池！
-    /// </summary>
-    public GhostBoard? RecordPlayerGhost(
+    /// <summary>P0-3：在会话门闩内轻量提取的不可变真人 PvP 幽灵提交快照，可在 HTTP 回包后再异步落库与增量入池。</summary>
+    public sealed class PreparedPlayerGhost
+    {
+        internal GhostBoard Board { get; init; } = null!;
+        internal Persistence.PvpGhostRow DbRow { get; init; } = null!;
+    }
+
+    /// <summary>在调用线程捕获当前玩家盘面的不可变幽灵快照（零 SQLite I/O、零全索引重建）。</summary>
+    public PreparedPlayerGhost? PreparePlayerGhost(
         RunState run,
-        Persistence db,
         bool isCustomRule = false,
         string? poolPartition = null)
     {
-        if (run == null || db == null) return null;
+        if (run == null) return null;
         if (run.CustomRules?.ShouldSkipGhostPool == true)
             return null;
 
@@ -2951,8 +3108,7 @@ public sealed class PvpGhostPool
         string boardJson = JsonSerializer.Serialize(payload, JsonOpts);
         var now = DateTime.UtcNow;
 
-        // D2-P1-10 & v15.6 A3：完整传入 ModeId / PoolPartition / GameDataHash（单一权威持久化于数据库列，绝不写入 payload JSON）
-        db.InsertPvpGhost(new Persistence.PvpGhostRow(
+        var dbRow = new Persistence.PvpGhostRow(
             Id: 0,
             Day: day,
             Hero: hero,
@@ -2967,18 +3123,45 @@ public sealed class PvpGhostPool
             IsCustomRule: effectiveCustom,
             ModeId: effectiveModeId,
             PoolPartition: resolvedPartition,
-            GameDataHash: currentGameDataHash));
+            GameDataHash: currentGameDataHash);
+
+        return new PreparedPlayerGhost { Board = board, DbRow = dbRow };
+    }
+
+    /// <summary>将预先捕获的不可变玩家幽灵快照落库 SQLite 并以 O(单桶) 增量更新内存索引（零全池 LOH 拷贝）。</summary>
+    public GhostBoard? CommitPreparedPlayerGhost(PreparedPlayerGhost? prepared, Persistence db)
+    {
+        if (prepared == null || db == null) return null;
+
+        var board = prepared.Board;
+        lock (_writeLock)
+        {
+            if (_knownBoardIds.Contains(board.BoardId))
+                return null;
+        }
+
+        // D2-P1-10 & v15.6 A3：完整传入 ModeId / PoolPartition / GameDataHash（单一权威持久化于数据库列，绝不写入 payload JSON）
+        db.InsertPvpGhost(prepared.DbRow);
 
         lock (_writeLock)
         {
-            if (AddBoardUnlocked(board))
-                RebuildReadIndexUnlocked();
+            var entry = CreateInMemoryEntry(board);
+            if (AddEntryUnlocked(entry, out var bucketKey, out var evicted))
+                ApplyIncrementalBucketUpdateUnlocked(bucketKey, entry, evicted);
         }
 
-        Console.WriteLine(
-            $"[PvpGhostPool] recorded player ghost {boardId} (Day={day}, Hero={hero}, W={wins}/L={losses}, " +
-            $"Items={items.Count}, Skills={skills.Count}, Partition={resolvedPartition}, CustomRule={effectiveCustom})");
         return board;
+    }
+
+    public GhostBoard? RecordPlayerGhost(
+        RunState run,
+        Persistence db,
+        bool isCustomRule = false,
+        string? poolPartition = null)
+    {
+        if (run == null || db == null) return null;
+        var prepared = PreparePlayerGhost(run, isCustomRule, poolPartition);
+        return CommitPreparedPlayerGhost(prepared, db);
     }
 
     /// <summary>
@@ -3376,25 +3559,31 @@ public sealed class PvpGhostPool
         => AddEntryUnlocked(CreateInMemoryEntry(board));
 
     private bool AddEntryUnlocked(GhostIndexEntry entry)
+        => AddEntryUnlocked(entry, out _, out _);
+
+    private bool AddEntryUnlocked(GhostIndexEntry entry, out BucketKey bucketKey, out List<GhostIndexEntry>? evicted)
     {
+        bucketKey = default;
+        evicted = null;
         if (!string.IsNullOrEmpty(entry.BoardId) && !_knownBoardIds.Add(entry.BoardId))
             return false;
 
         int bucketDay = Math.Clamp((int)entry.Day, 1, 99);
-        var key = new BucketKey(entry.Partition, bucketDay);
-        if (!_mutableBuckets.TryGetValue(key, out var list))
+        bucketKey = new BucketKey(entry.Partition, bucketDay);
+        if (!_mutableBuckets.TryGetValue(bucketKey, out var list))
         {
             list = new List<GhostIndexEntry>();
-            _mutableBuckets[key] = list;
+            _mutableBuckets[bucketKey] = list;
         }
         list.Add(entry);
         _all.Add(entry);
-        TrimDayBucketUnlocked(list);
+        evicted = TrimDayBucketUnlocked(list);
         return true;
     }
 
-    private void TrimDayBucketUnlocked(List<GhostIndexEntry> dayList)
+    private List<GhostIndexEntry>? TrimDayBucketUnlocked(List<GhostIndexEntry> dayList)
     {
+        List<GhostIndexEntry>? evicted = null;
         while (dayList.Count > MaxBoardsPerDayBucket)
         {
             int victimIdx = dayList.FindIndex(IsEvictablePlayerEntry);
@@ -3406,7 +3595,120 @@ public sealed class PvpGhostPool
             _all.Remove(victim);
             if (!string.IsNullOrEmpty(victim.BoardId))
                 _knownBoardIds.Remove(victim.BoardId);
+            evicted ??= new List<GhostIndexEntry>();
+            evicted.Add(victim);
         }
+        return evicted;
+    }
+
+    private static DayPartitionBucket BuildSingleBucket(List<GhostIndexEntry> list)
+    {
+        var allArr = list.ToArray();
+        var playerList = new List<GhostIndexEntry>();
+        var full10List = new List<GhostIndexEntry>();
+        var realCommAll = new List<GhostIndexEntry>();
+        var realCommFull10 = new List<GhostIndexEntry>();
+        var highPower = new List<GhostIndexEntry>();
+
+        for (int i = 0; i < allArr.Length; i++)
+        {
+            var e = allArr[i];
+            if (e.IsPlayerGhost) playerList.Add(e);
+            if (e.IsFull10Slots)
+                full10List.Add(e);
+            if (e.IsRealCommunityGhost)
+            {
+                realCommAll.Add(e);
+                if (e.IsFull10Slots) realCommFull10.Add(e);
+            }
+            if (e.IsHighPower)
+                highPower.Add(e);
+        }
+
+        return new DayPartitionBucket
+        {
+            All = allArr,
+            StaticPreferred = full10List.Count > 0 ? full10List.ToArray() : allArr,
+            RealCommunityPreferred = realCommFull10.Count >= 16
+                ? realCommFull10.ToArray()
+                : realCommAll.ToArray(),
+            PlayerGhosts = playerList.ToArray(),
+            HighPowerBoards = highPower.ToArray(),
+        };
+    }
+
+    /// <summary>
+    /// P0-3 单桶增量索引更新：仅重建命中的单个 (partition, day) 分桶并增量维护动态 BoardId 表，
+    /// 彻底避免每场 PvP 拷贝全池 29,555 条镜像数组与重建大对象字典（LOH/Gen2 GC 归零）。
+    /// </summary>
+    private void ApplyIncrementalBucketUpdateUnlocked(
+        BucketKey touchedKey,
+        GhostIndexEntry added,
+        List<GhostIndexEntry>? evicted)
+    {
+        var prev = _index;
+        if (!_mutableBuckets.TryGetValue(touchedKey, out var bucketList))
+        {
+            RebuildReadIndexUnlocked();
+            return;
+        }
+
+        var nextBuckets = new Dictionary<BucketKey, DayPartitionBucket>(prev.Buckets.Count + 1);
+        foreach (var kv in prev.Buckets)
+            nextBuckets[kv.Key] = kv.Value;
+        nextBuckets[touchedKey] = BuildSingleBucket(bucketList);
+
+        var nextDynamic = prev.DynamicByBoardId != null
+            ? new Dictionary<string, GhostIndexEntry>(prev.DynamicByBoardId, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, GhostIndexEntry>(4, StringComparer.OrdinalIgnoreCase);
+
+        HashSet<string>? nextEvicted = prev.EvictedBoardIds != null
+            ? new HashSet<string>(prev.EvictedBoardIds, StringComparer.OrdinalIgnoreCase)
+            : null;
+
+        int totalDelta = 1;
+        int playerDelta = added.IsPlayerGhost ? 1 : 0;
+        int customDelta = added.IsCustomRule ? 1 : 0;
+        int diskDelta = added.IsDiskBacked ? 1 : 0;
+
+        if (!string.IsNullOrWhiteSpace(added.BoardId))
+        {
+            nextDynamic[added.BoardId] = added;
+            nextEvicted?.Remove(added.BoardId);
+        }
+
+        if (evicted != null)
+        {
+            for (int i = 0; i < evicted.Count; i++)
+            {
+                var v = evicted[i];
+                totalDelta--;
+                if (v.IsPlayerGhost) playerDelta--;
+                if (v.IsCustomRule) customDelta--;
+                if (v.IsDiskBacked) diskDelta--;
+                if (!string.IsNullOrWhiteSpace(v.BoardId))
+                {
+                    nextDynamic.Remove(v.BoardId);
+                    if (prev.BaseByBoardId.ContainsKey(v.BoardId))
+                    {
+                        nextEvicted ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        nextEvicted.Add(v.BoardId);
+                    }
+                }
+            }
+        }
+
+        _index = new GhostIndexSnapshot
+        {
+            Buckets = nextBuckets,
+            BaseByBoardId = prev.BaseByBoardId,
+            DynamicByBoardId = nextDynamic,
+            EvictedBoardIds = nextEvicted,
+            TotalCount = Math.Max(0, prev.TotalCount + totalDelta),
+            PlayerGhostCount = Math.Max(0, prev.PlayerGhostCount + playerDelta),
+            CustomRuleGhostCount = Math.Max(0, prev.CustomRuleGhostCount + customDelta),
+            DiskIndexedCount = Math.Max(0, prev.DiskIndexedCount + diskDelta),
+        };
     }
 
     private void RebuildReadIndexUnlocked()
@@ -3420,44 +3722,14 @@ public sealed class PvpGhostPool
 
         foreach (var (key, list) in _mutableBuckets)
         {
-            var allArr = list.ToArray();
-            var playerList = new List<GhostIndexEntry>();
-            var full10List = new List<GhostIndexEntry>();
-            var realCommAll = new List<GhostIndexEntry>();
-            var realCommFull10 = new List<GhostIndexEntry>();
-            var highPower = new List<GhostIndexEntry>();
-
-            for (int i = 0; i < allArr.Length; i++)
-            {
-                var e = allArr[i];
-                if (e.IsPlayerGhost) playerList.Add(e);
-                if (e.IsFull10Slots)
-                    full10List.Add(e);
-                if (e.IsRealCommunityGhost)
-                {
-                    realCommAll.Add(e);
-                    if (e.IsFull10Slots) realCommFull10.Add(e);
-                }
-                if (e.IsHighPower)
-                    highPower.Add(e);
-            }
-
-            buckets[key] = new DayPartitionBucket
-            {
-                All = allArr,
-                StaticPreferred = full10List.Count > 0 ? full10List.ToArray() : allArr,
-                RealCommunityPreferred = realCommFull10.Count >= 16
-                    ? realCommFull10.ToArray()
-                    : realCommAll.ToArray(),
-                PlayerGhosts = playerList.ToArray(),
-                HighPowerBoards = highPower.ToArray(),
-            };
+            var bucket = BuildSingleBucket(list);
+            buckets[key] = bucket;
 
             if (string.Equals(key.Partition, StandardPartition, StringComparison.OrdinalIgnoreCase))
             {
-                standardAll.AddRange(allArr);
+                standardAll.AddRange(bucket.All);
                 if (key.Day is >= 10 and <= 15)
-                    highDayStrong.AddRange(highPower.Count > 0 ? highPower : allArr);
+                    highDayStrong.AddRange(bucket.HighPowerBoards.Length > 0 ? bucket.HighPowerBoards : bucket.All);
             }
         }
 
@@ -3478,7 +3750,9 @@ public sealed class PvpGhostPool
             StandardAll = standardAll.ToArray(),
             HighDayStrongOrMeta = highDayStrong.ToArray(),
             AllEntries = _all.ToArray(),
-            ByBoardId = byBoardId.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase),
+            BaseByBoardId = byBoardId.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase),
+            DynamicByBoardId = null,
+            EvictedBoardIds = null,
             TotalCount = _all.Count,
             PlayerGhostCount = playerCount,
             CustomRuleGhostCount = customCount,
@@ -3492,7 +3766,9 @@ public sealed class PvpGhostPool
         StandardAll = Array.Empty<GhostIndexEntry>(),
         HighDayStrongOrMeta = Array.Empty<GhostIndexEntry>(),
         AllEntries = Array.Empty<GhostIndexEntry>(),
-        ByBoardId = FrozenDictionary<string, GhostIndexEntry>.Empty,
+        BaseByBoardId = FrozenDictionary<string, GhostIndexEntry>.Empty,
+        DynamicByBoardId = null,
+        EvictedBoardIds = null,
         TotalCount = 0,
         PlayerGhostCount = 0,
         CustomRuleGhostCount = 0,
@@ -3741,6 +4017,24 @@ public sealed class PvpGhostPool
     }
 
     /// <summary>判断镜像来源是否豁免跨版本读时清洗（编排台自定义盘面与沙盒盘面绝不触及）。</summary>
+    private static bool IsBlockedGhostSkillTemplate(CardTemplate tpl, bool isExemptCustomOrSandbox)
+    {
+        // 编排台自定义/沙盒显式配置的盘面、自定义 Mod 技能与单元测试纯内存合成模板不拦截
+        if (isExemptCustomOrSandbox || tpl.IsCustomModCard || GameDataRepository.IsSyntheticTestTemplate(tpl))
+            return false;
+
+        string name = tpl.InternalName ?? string.Empty;
+        if (string.Equals(name, "DELETE", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)
+            || MonsterPool.IsBlockedDebugOrBlankArtSkill(tpl))
+        {
+            return true;
+        }
+
+        // 静态/历史幽灵池中混入的已下架 SpawningEligibility == "Never" 原版技能一律剔除
+        return string.Equals(tpl.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsExemptFromCrossVersionSanitization(string? source)
         => string.Equals(source, "custom", StringComparison.OrdinalIgnoreCase)
         || string.Equals(source, "sandbox", StringComparison.OrdinalIgnoreCase);
@@ -4038,7 +4332,10 @@ public sealed class PvpGhostPool
                 }
             }
 
-            var card = new CardInstance(tpl, TierHelper.ParseTier(it.Tier), effectiveEnchantment, $"opp_{itemIdx++}_{it.Slot}_{prefix}");
+            CardTier itemTier = TierHelper.ParseTier(it.Tier);
+            if (itemTier < tpl.DefaultTier)
+                itemTier = tpl.DefaultTier;
+            var card = new CardInstance(tpl, itemTier, effectiveEnchantment, $"opp_{itemIdx++}_{it.Slot}_{prefix}");
 
             // 2. 统一先挂载 QuestProgress 与 CompletedQuests（不可重复任务补满 Target），再重建品阶/附魔/任务奖励，
             //    确保后续平铺差值反解与分层跨版本检查基于完整的“品阶 + 附魔 + 已完成任务”基础值，彻底消除双倍叠算。
@@ -4168,8 +4465,12 @@ public sealed class PvpGhostPool
         {
             var tpl = repo.GetCard(sk.TemplateId);
             if (tpl == null) continue;
+            if (IsBlockedGhostSkillTemplate(tpl, isExempt)) continue;
             string prefix = tpl.Id.Length >= 6 ? tpl.Id[..6] : tpl.Id;
-            var skillCard = new CardInstance(tpl, TierHelper.ParseTier(sk.Tier), null, $"oppskl_{skillIdx++}_{prefix}");
+            CardTier skillTier = TierHelper.ParseTier(sk.Tier);
+            if (skillTier < tpl.DefaultTier)
+                skillTier = tpl.DefaultTier;
+            var skillCard = new CardInstance(tpl, skillTier, null, $"oppskl_{skillIdx++}_{prefix}");
             bool hasSkLayered = (sk.PermanentAdd is { Count: > 0 }) || (sk.PermanentMult is { Count: > 0 });
             if (hasSkLayered)
             {

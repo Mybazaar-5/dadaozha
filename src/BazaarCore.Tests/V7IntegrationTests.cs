@@ -184,7 +184,7 @@ public sealed class V7IntegrationTests
         return entry;
     }
 
-    // ── 1. 默认开局属性 (15 Gold / 5 Income / 3 XP / 20 Prestige / 300 HP) ──
+    // ── 1. 默认开局属性 (15 Gold / 5 Income / 2 XP / 20 Prestige / 300 HP) ──
 
     [Fact]
     public void V7_01_StartRunAndCheatRestart_ApplyOfficialDefaultStats_WithoutFalseLevelUp()
@@ -192,7 +192,7 @@ public sealed class V7IntegrationTests
         var fx = RealFixture.Value;
         Assert.Equal(15, fx.Mode.StartingGold);
         Assert.Equal(5, fx.Mode.StartingIncome);
-        Assert.Equal(3, fx.Mode.StartingExperience);
+        Assert.Equal(2, fx.Mode.StartingExperience);
         Assert.Equal(20, fx.Mode.PrestigeInitial);
         Assert.Equal(300, fx.Mode.StartingHealth);
 
@@ -200,7 +200,7 @@ public sealed class V7IntegrationTests
 
         Assert.Equal(15, run.PlayerAttributes[EPlayerAttributeType.Gold]);
         Assert.Equal(5, run.PlayerAttributes[EPlayerAttributeType.Income]);
-        Assert.Equal(3, run.PlayerAttributes[EPlayerAttributeType.Experience]);
+        Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Experience]);
         Assert.Equal(20, run.PlayerAttributes[EPlayerAttributeType.Prestige]);
         Assert.Equal(300, run.PlayerAttributes[EPlayerAttributeType.HealthMax]);
         Assert.Equal(300, run.PlayerAttributes[EPlayerAttributeType.Health]);
@@ -222,7 +222,7 @@ public sealed class V7IntegrationTests
 
         Assert.Equal(15, run.PlayerAttributes[EPlayerAttributeType.Gold]);
         Assert.Equal(5, run.PlayerAttributes[EPlayerAttributeType.Income]);
-        Assert.Equal(3, run.PlayerAttributes[EPlayerAttributeType.Experience]);
+        Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Experience]);
         Assert.Equal(20, run.PlayerAttributes[EPlayerAttributeType.Prestige]);
         Assert.Equal(300, run.PlayerAttributes[EPlayerAttributeType.HealthMax]);
         Assert.Equal(1, run.PlayerAttributes[EPlayerAttributeType.Level]);
@@ -346,11 +346,11 @@ public sealed class V7IntegrationTests
         var sellOut = engine.Handle(new SellCardCommand { InstanceId = new InstanceId(xpShelf.InstanceId) });
         Assert.Null(sellOut.Error);
 
-        // 遭遇内禁止打断：必须留在 Encounter，累计 PendingLevelUps=2，货架保留（初始 3 XP + 16 XP = 19 -> 连升 Lv2/Lv3 余 3 XP）
+        // 遭遇内禁止打断：必须留在 Encounter，累计 PendingLevelUps=2，货架保留（初始 2 XP + 16 XP = 18 -> 连升 Lv2/Lv3 余 2 XP）
         Assert.Equal(ERunState.Encounter, run.State);
         Assert.Equal(shopId, run.CurrentEncounterId);
         Assert.Equal(3, run.PlayerAttributes[EPlayerAttributeType.Level]);
-        Assert.Equal(3, run.PlayerAttributes[EPlayerAttributeType.Experience]);
+        Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Experience]);
         Assert.Equal(2, run.PendingLevelUps);
         Assert.Single(run.SelectionSet);
 

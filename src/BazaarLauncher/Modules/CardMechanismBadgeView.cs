@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq.Expressions;
 using System.Reflection;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarModSdk;
@@ -596,9 +597,10 @@ internal sealed class CardMechanismBadgeView
     private const int MaxBadgeSlots = 4;
     private const float PollIntervalSeconds = 0.10f; // 10Hz 零 GC 脏检
 
-    private static readonly ConcurrentDictionary<Type, PropertyInfo> AttrsPropCache = new();
-    private static readonly ConcurrentDictionary<Type, FieldInfo> ItemAmmoFieldCache = new();
-    private static readonly ConcurrentDictionary<Type, FieldInfo> ItemGemFieldCache = new();
+    private static readonly ConcurrentDictionary<Type, Func<object, IDictionary>> AttrsGetterCache = new();
+    private static readonly ConcurrentDictionary<Type, Func<object, Component>> ItemAmmoGetterCache = new();
+    private static readonly ConcurrentDictionary<Type, Func<object, Component>> ItemGemGetterCache = new();
+    private static readonly ConcurrentDictionary<Type, Func<object, Transform>> HostAnchorGetterCache = new();
     private static readonly Vector3[] CornerBuf = new Vector3[8];
 
     private enum BadgeAnchorGroup
@@ -644,10 +646,18 @@ internal sealed class CardMechanismBadgeView
     private readonly List<SlotView> _slots = new();
     private GameObject _fallbackCanvasGo;
     private Transform _mountedParent;
+    private Component _cachedHostComp;
+    private object _cachedItemControllerObj;
+    private Component _cachedAmmoCtrl;
+    private Component _cachedGemCtrl;
+    private Transform _cachedPreferredAnchor;
+    private Transform _cachedHostAnchor;
+    private Renderer _cachedBoundsRenderer;
+    private MeshFilter _cachedBoundsMeshFilter;
     private long _activeConfigHash;
     private bool _hasActiveConfig;
     private float _nextPollTime;
-    private float _nextLayoutRefreshTime;
+    private bool _layoutDirty = true;
     private bool _lastAmmoActive;
     private bool _forceImmediatePoll;
 
@@ -659,23 +669,98 @@ internal sealed class CardMechanismBadgeView
 
         try
         {
-            var t = host.GetType();
-            var frameField = t.GetField("cardFrameAnchor", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                ?? t.GetField("cardVisuals", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                ?? t.GetField("_currentFrame", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            object val = frameField?.GetValue(host);
-            if (val is Transform tf && tf != null) return tf;
-            if (val is GameObject go && go != null) return go.transform;
-            if (val is Component comp && comp != null) return comp.transform;
+            var getter = HostAnchorGetterCache.GetOrAdd(host.GetType(), BuildHostAnchorGetter);
+            Transform resolved = getter(host);
+            if (resolved != null) return resolved;
         }
         catch { }
 
         return host.transform;
     }
 
+    private static Func<object, Transform> BuildHostAnchorGetter(Type t)
+    {
+        var field = t.GetField("cardFrameAnchor", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? t.GetField("cardVisuals", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? t.GetField("_currentFrame", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        if (field == null)
+        {
+            return static _ => null;
+        }
+
+        try
+        {
+            var objParam = Expression.Parameter(typeof(object), "o");
+            var fieldExpr = Expression.Field(Expression.Convert(objParam, t), field);
+            var boxed = Expression.Convert(fieldExpr, typeof(object));
+            var rawGetter = Expression.Lambda<Func<object, object>>(boxed, objParam).Compile();
+            return o => ExtractTransform(rawGetter(o));
+        }
+        catch
+        {
+            return o => ExtractTransform(field.GetValue(o));
+        }
+    }
+
+    private static Transform ExtractTransform(object val)
+    {
+        if (val is Transform tf && tf != null) return tf;
+        if (val is GameObject go && go != null) return go.transform;
+        if (val is Component comp && comp != null) return comp.transform;
+        return null;
+    }
+
+    private static Func<object, IDictionary> BuildAttrsGetter(Type t)
+    {
+        var prop = t.GetProperty("Attributes", BindingFlags.Public | BindingFlags.Instance);
+        if (prop == null || !prop.CanRead)
+        {
+            return static _ => null;
+        }
+
+        try
+        {
+            var objParam = Expression.Parameter(typeof(object), "o");
+            var propExpr = Expression.Property(Expression.Convert(objParam, t), prop);
+            var castExpr = Expression.TypeAs(propExpr, typeof(IDictionary));
+            return Expression.Lambda<Func<object, IDictionary>>(castExpr, objParam).Compile();
+        }
+        catch
+        {
+            return o => prop.GetValue(o) as IDictionary;
+        }
+    }
+
+    private static Func<object, Component> BuildComponentFieldGetter(Type t, string fieldName)
+    {
+        var field = t.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        if (field == null)
+        {
+            return static _ => null;
+        }
+
+        try
+        {
+            var objParam = Expression.Parameter(typeof(object), "o");
+            var fieldExpr = Expression.Field(Expression.Convert(objParam, t), field);
+            var castExpr = Expression.TypeAs(fieldExpr, typeof(Component));
+            return Expression.Lambda<Func<object, Component>>(castExpr, objParam).Compile();
+        }
+        catch
+        {
+            return o => field.GetValue(o) as Component;
+        }
+    }
+
     internal void MarkDirty()
     {
         _forceImmediatePoll = true;
+        _layoutDirty = true;
+    }
+
+    internal bool NeedsLateUpdateTick(float now)
+    {
+        return _forceImmediatePoll || !_hasActiveConfig || now >= _nextPollTime || HasActivePunchAnimation(now);
     }
 
     internal void HideAndClear()
@@ -683,6 +768,7 @@ internal sealed class CardMechanismBadgeView
         _hasActiveConfig = false;
         _activeConfigHash = 0;
         _forceImmediatePoll = false;
+        _layoutDirty = true;
         foreach (var dock in _docks.Values)
         {
             if (dock.RootGo != null && dock.RootGo.activeSelf)
@@ -704,6 +790,7 @@ internal sealed class CardMechanismBadgeView
         _slots.Clear();
         _hasActiveConfig = false;
         _activeConfigHash = 0;
+        _layoutDirty = true;
         foreach (var dock in _docks.Values)
         {
             if (dock.RootGo != null)
@@ -719,6 +806,14 @@ internal sealed class CardMechanismBadgeView
             _fallbackCanvasGo = null;
         }
         _mountedParent = null;
+        _cachedHostComp = null;
+        _cachedItemControllerObj = null;
+        _cachedAmmoCtrl = null;
+        _cachedGemCtrl = null;
+        _cachedPreferredAnchor = null;
+        _cachedHostAnchor = null;
+        _cachedBoundsRenderer = null;
+        _cachedBoundsMeshFilter = null;
     }
 
     /// <summary>物品卡标准同步入口（保留原签名兼容既有调用点）。</summary>
@@ -775,19 +870,48 @@ internal sealed class CardMechanismBadgeView
         _forceImmediatePoll = false;
         _nextPollTime = now + PollIntervalSeconds;
 
-        Component ammoCtrl = ResolveItemSubController(itemControllerObj, ItemAmmoFieldCache, "ammoController");
-        Component gemCtrl = ResolveItemSubController(itemControllerObj, ItemGemFieldCache, "GemController");
-        Transform hostAnchor = ResolveBadgeHostTransform(hostComp, preferredAnchor);
-
-        if (!EnsureMountParent(hostComp, ammoCtrl, gemCtrl, boundsRenderer, hostAnchor))
+        bool hostBindingChanged = false;
+        if (!ReferenceEquals(itemControllerObj, _cachedItemControllerObj)
+            || (_cachedItemControllerObj != null && _cachedAmmoCtrl == null && _cachedGemCtrl == null))
         {
-            return;
+            _cachedItemControllerObj = itemControllerObj;
+            _cachedAmmoCtrl = ResolveItemSubController(itemControllerObj, ItemAmmoGetterCache, "ammoController");
+            _cachedGemCtrl = ResolveItemSubController(itemControllerObj, ItemGemGetterCache, "GemController");
+            hostBindingChanged = true;
         }
 
-        var attrsProp = AttrsPropCache.GetOrAdd(
-            liveCard.GetType(),
-            static t => t.GetProperty("Attributes", BindingFlags.Public | BindingFlags.Instance));
-        var attrs = attrsProp?.GetValue(liveCard) as IDictionary;
+        if (!ReferenceEquals(hostComp, _cachedHostComp)
+            || !ReferenceEquals(preferredAnchor, _cachedPreferredAnchor)
+            || _cachedHostAnchor == null)
+        {
+            _cachedHostComp = hostComp;
+            _cachedPreferredAnchor = preferredAnchor;
+            _cachedHostAnchor = ResolveBadgeHostTransform(hostComp, preferredAnchor);
+            hostBindingChanged = true;
+        }
+
+        if (!ReferenceEquals(boundsRenderer, _cachedBoundsRenderer))
+        {
+            _cachedBoundsRenderer = boundsRenderer;
+            _cachedBoundsMeshFilter = boundsRenderer != null ? boundsRenderer.GetComponent<MeshFilter>() : null;
+            _layoutDirty = true;
+        }
+
+        Component ammoCtrl = _cachedAmmoCtrl;
+        Component gemCtrl = _cachedGemCtrl;
+        Transform hostAnchor = _cachedHostAnchor;
+
+        if (_mountedParent == null || hostBindingChanged)
+        {
+            if (!EnsureMountParent(hostComp, ammoCtrl, gemCtrl, boundsRenderer, hostAnchor))
+            {
+                return;
+            }
+            _layoutDirty = true;
+        }
+
+        var attrsGetter = AttrsGetterCache.GetOrAdd(liveCard.GetType(), BuildAttrsGetter);
+        var attrs = attrsGetter(liveCard);
 
         long cfgHash = ComputeDisplayConfigHash(displays, attrs);
         if (!_hasActiveConfig || cfgHash != _activeConfigHash)
@@ -795,17 +919,10 @@ internal sealed class CardMechanismBadgeView
             RebuildSlots(displays, attrs, gemCtrl);
             _activeConfigHash = cfgHash;
             _hasActiveConfig = true;
-            _nextLayoutRefreshTime = 0f;
+            _layoutDirty = true;
         }
 
-        bool ammoActive = ammoCtrl != null && ammoCtrl.gameObject.activeInHierarchy;
-        if (now >= _nextLayoutRefreshTime || ammoActive != _lastAmmoActive)
-        {
-            _lastAmmoActive = ammoActive;
-            _nextLayoutRefreshTime = now + 0.5f;
-            PositionAllDocksOnHostFace(boundsRenderer, hostAnchor, ammoCtrl, ammoActive);
-        }
-
+        bool anySlotLayoutChanged = false;
         foreach (var dock in _docks.Values)
         {
             bool dockAnyVisible = false;
@@ -829,6 +946,7 @@ internal sealed class CardMechanismBadgeView
                 {
                     slot.LastVisible = visible;
                     if (slot.RootGo != null) slot.RootGo.SetActive(visible);
+                    anySlotLayoutChanged = true;
                 }
                 if (!visible) continue;
                 dockAnyVisible = true;
@@ -843,19 +961,29 @@ internal sealed class CardMechanismBadgeView
                         slot.PunchUntil = now + 0.30f;
                     }
                     UpdateSlotVisuals(slot, curVal, maxVal, eval);
+                    anySlotLayoutChanged = true;
                 }
             }
 
             if (dock.RootGo != null && dock.RootGo.activeSelf != dockAnyVisible)
             {
                 dock.RootGo.SetActive(dockAnyVisible);
+                anySlotLayoutChanged = true;
             }
+        }
+
+        bool ammoActive = ammoCtrl != null && ammoCtrl.gameObject.activeInHierarchy;
+        if (_layoutDirty || anySlotLayoutChanged || ammoActive != _lastAmmoActive)
+        {
+            _lastAmmoActive = ammoActive;
+            _layoutDirty = false;
+            PositionAllDocksOnHostFace(boundsRenderer, _cachedBoundsMeshFilter, hostAnchor, ammoCtrl, ammoActive);
         }
 
         TickPunchAnimations(now);
     }
 
-    private bool HasActivePunchAnimation(float now)
+    internal bool HasActivePunchAnimation(float now)
     {
         for (int i = 0; i < _slots.Count; i++)
         {
@@ -990,6 +1118,7 @@ internal sealed class CardMechanismBadgeView
 
     private void PositionAllDocksOnHostFace(
         Renderer boundsRenderer,
+        MeshFilter cachedMeshFilter,
         Transform hostAnchor,
         Component ammoCtrl,
         bool ammoActive)
@@ -997,7 +1126,7 @@ internal sealed class CardMechanismBadgeView
         if (_mountedParent == null || boundsRenderer == null || _docks.Count == 0) return;
 
         Transform artTf = boundsRenderer.transform;
-        var mf = boundsRenderer.GetComponent<MeshFilter>();
+        var mf = cachedMeshFilter != null ? cachedMeshFilter : boundsRenderer.GetComponent<MeshFilter>();
         if (mf != null && mf.sharedMesh != null && mf.sharedMesh.bounds.size.sqrMagnitude > 0.00001f)
         {
             Bounds lb = mf.sharedMesh.bounds;
@@ -1362,10 +1491,7 @@ internal sealed class CardMechanismBadgeView
         tmp.overflowMode = TextOverflowModes.Overflow;
         tmp.raycastTarget = false;
 
-        var shadow = go.AddComponent<Shadow>();
-        shadow.effectColor = new Color(0.04f, 0.025f, 0.02f, 0.92f);
-        shadow.effectDistance = new Vector2(1.1f, -1.2f);
-        shadow.useGraphicAlpha = true;
+        // 移除 UnityEngine.UI.Shadow（每字符顶点翻倍且每次文字更新触发额外网格分配），徽章深色底板已提供足够文字对比度
 
         var le = go.AddComponent<LayoutElement>();
         le.preferredHeight = LogicalPlaqueHeight - 4f;
@@ -1497,13 +1623,13 @@ internal sealed class CardMechanismBadgeView
         return staticMax.HasValue && staticMax.Value > 0 ? staticMax.Value : 0;
     }
 
-    private static Component ResolveItemSubController(object itemCtrlObj, ConcurrentDictionary<Type, FieldInfo> cache, string fieldName)
+    private static Component ResolveItemSubController(object itemCtrlObj, ConcurrentDictionary<Type, Func<object, Component>> cache, string fieldName)
     {
         if (itemCtrlObj == null) return null;
         try
         {
-            var f = cache.GetOrAdd(itemCtrlObj.GetType(), t => t.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance));
-            return f?.GetValue(itemCtrlObj) as Component;
+            var getter = cache.GetOrAdd(itemCtrlObj.GetType(), t => BuildComponentFieldGetter(t, fieldName));
+            return getter(itemCtrlObj);
         }
         catch
         {

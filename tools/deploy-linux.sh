@@ -77,6 +77,10 @@ fi
 
 SERVICE_FILE="/etc/systemd/system/bazaar.service"
 echo "Writing ${SERVICE_FILE} ..."
+WORKSHOP_TOKEN_LINE=""
+if [[ -n "${BAZAAR_WORKSHOP_TOKEN:-}" ]]; then
+    WORKSHOP_TOKEN_LINE="Environment=BAZAAR_WORKSHOP_TOKEN=${BAZAAR_WORKSHOP_TOKEN}"
+fi
 sudo tee "${SERVICE_FILE}" >/dev/null <<EOF
 [Unit]
 Description=Bazaar Self-Hosted Server
@@ -92,6 +96,7 @@ Environment=BAZAAR_DATA=${INSTALL_ROOT}/data
 Environment=BAZAAR_STATE=${INSTALL_ROOT}/state
 Environment=BAZAAR_CLIENT_PAYLOAD=${INSTALL_ROOT}/payload
 Environment=BAZAAR_WORKSHOP_MODE=${BAZAAR_WORKSHOP_MODE:-auto}
+${WORKSHOP_TOKEN_LINE}
 Environment=DOTNET_NOLOGO=1
 ExecStart=${INSTALL_ROOT}/server/BazaarServer
 Restart=always

@@ -90,8 +90,62 @@ public static class GameServerEndpoints
         .Select(_ => new SemaphoreSlim(1, 1))
         .ToArray();
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
+    private static readonly bool VerboseCommandLog =
+        string.Equals(Environment.GetEnvironmentVariable("BAZAAR_VERBOSE_CMD_LOG"), "1", StringComparison.Ordinal);
     private static readonly PropertyInfo? StartSelectionDoneProp =
         typeof(RunEngine).GetProperty(nameof(RunEngine.StartSelectionDone), BindingFlags.Public | BindingFlags.Instance);
+
+    // P0-7：追踪战后异步持久化队列（PvP 幽灵提交、战斗回放、对手幽灵落库等），供停服与 FlushAllPending 排空等待
+    private static readonly object PostResponseSync = new();
+    private static int _inFlightPostResponseCount;
+    private static readonly ManualResetEventSlim PostResponseIdle = new(true);
+
+    /// <summary>P0-7：等待所有已入队的战后异步持久化任务落盘完成（停服或测试主动 Flush 时调用）。</summary>
+    public static bool DrainDeferredPostResponsePersistence(int timeoutMs = 5000)
+        => PostResponseIdle.Wait(Math.Max(0, timeoutMs));
+
+    private static void QueueTrackedPostResponsePersistence(Action work, string tag)
+    {
+        lock (PostResponseSync)
+        {
+            _inFlightPostResponseCount++;
+            PostResponseIdle.Reset();
+        }
+
+        try
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    work();
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[GameServerEndpoints] 战后异步持久化异常 ({tag}): {ex.Message}");
+                }
+                finally
+                {
+                    lock (PostResponseSync)
+                    {
+                        _inFlightPostResponseCount = Math.Max(0, _inFlightPostResponseCount - 1);
+                        if (_inFlightPostResponseCount == 0)
+                            PostResponseIdle.Set();
+                    }
+                }
+            }, state: null);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[GameServerEndpoints] 战后异步持久化入队失败 ({tag}): {ex.Message}");
+            lock (PostResponseSync)
+            {
+                _inFlightPostResponseCount = Math.Max(0, _inFlightPostResponseCount - 1);
+                if (_inFlightPostResponseCount == 0)
+                    PostResponseIdle.Set();
+            }
+        }
+    }
 
     private static uint ComputeFnv1a32(string value)
     {
@@ -359,7 +413,7 @@ public static class GameServerEndpoints
                 foreach (var extraPre in outcome.AdditionalPreSplitGameSims)
                     splitList.Add(new NetMessageGameSim(extraPre));
             }
-            splitList.Add(new NetMessageGameSim(run.BuildFullGameSim(outcome.SecondaryGameSimEvents)));
+            splitList.Add(new NetMessageGameSim(run.BuildFullGameSim(outcome.SecondaryGameSimEvents, incremental: true)));
             if (outcome.Combat != null) splitList.Add(new NetMessageCombatSim(outcome.Combat));
             if ((outcome.ForceStateSync || outcome.AppendStateSyncAtTail) &&
                 run.State is not (ERunState.Combat or ERunState.PVPCombat or ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown))
@@ -372,7 +426,7 @@ public static class GameServerEndpoints
         var extraCards = outcome.ExtraSimCards.Count > 0 ? outcome.ExtraSimCards : null;
         var list = new List<INetMessage>
         {
-            new NetMessageGameSim(run.BuildFullGameSim(outcome.Events, extraCards)),
+            new NetMessageGameSim(run.BuildFullGameSim(outcome.Events, extraCards, incremental: true)),
         };
         if (outcome.Combat != null) list.Add(new NetMessageCombatSim(outcome.Combat));
         if ((outcome.ForceStateSync || outcome.AppendStateSyncAtTail) &&
@@ -402,6 +456,7 @@ public static class GameServerEndpoints
         {
             var startupDb = app.Services.GetRequiredService<Persistence>();
             var startupGhosts = app.Services.GetRequiredService<PvpGhostPool>();
+            startupDb.RegisterFlushCallback(() => DrainDeferredPostResponsePersistence(5000));
             startupDb.PurgeCorruptedPvpGhosts();
             startupGhosts.LoadFromDb(startupDb);
         }
@@ -410,15 +465,26 @@ public static class GameServerEndpoints
             Console.WriteLine("[GameServerEndpoints] PvpGhostPool.LoadFromDb failed: " + ex.Message);
         }
 
-        // 进程优雅退出时冲刷 Persistence 防抖队列，保证零状态丢失
+        // 进程优雅退出时先排空战后异步持久化，再冲刷 Persistence 防抖队列，保证零状态丢失
         app.Lifetime.ApplicationStopping.Register(() =>
         {
+            try
+            {
+                DrainDeferredPostResponsePersistence(5000);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[GameServerEndpoints] ApplicationStopping 排空战后异步任务失败: " + ex.Message);
+            }
             try
             {
                 var stopDb = app.Services.GetRequiredService<Persistence>();
                 stopDb.FlushAllPending();
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[GameServerEndpoints] ApplicationStopping FlushAllPending 失败: " + ex.Message);
+            }
         });
 
         // ── /sessions ────────────────────────────────────────────────────────
@@ -452,8 +518,12 @@ public static class GameServerEndpoints
                 return;
             }
 
-            var account = ResolveAccount(ctx, accounts);
-            string accountIdKey = account.AccountId.ToString("N");
+            if (!TryResolveAccount(ctx, accounts, out var account, out var authFailure))
+            {
+                await WriteAuthFailureAsync(ctx, authFailure!);
+                return;
+            }
+            string accountIdKey = account!.AccountId.ToString("N");
             var archetypeIndex = ctx.RequestServices.GetService<CardArchetypeIndex>();
             var (desiredRules, hasAuthoritativeLobby) = ResolveDesiredRulesForAccount(accountIdKey, init, playerRules, lobbies);
             var runModCtx = modHost?.ResolveRunModContext(desiredRules.SelectedModIds, pool, monsters, archetypeIndex);
@@ -498,7 +568,7 @@ public static class GameServerEndpoints
                         if (existingHandle != null)
                         {
                             // 新会话创建/恢复前先冲刷该局挂起防抖写入任务，保证内存与 SQLite 完全同步
-                            try { db.FlushRunImmediate(existingHandle.Run.RunId); } catch { }
+                            try { db.FlushRunImmediate(existingHandle.Run.RunId, callerHoldsSessionGate: true); } catch { }
                             bool sameTourneyAsMem = initIsTourney && tourneyTid != Guid.Empty
                                 && existingHandle.Run.TournamentSessionId == tourneyTid;
 
@@ -673,6 +743,7 @@ public static class GameServerEndpoints
                     {
                         StartSelectionDoneProp?.SetValue(resumedEngine, true);
                     }
+                    resumedEngine.DeferPostResponsePersistence = true;
 
                     resumedRun.PublishPublicSummary();
                     SessionRegistry.Attach(session.Sid, resumedRun, resumedEngine);
@@ -738,6 +809,7 @@ public static class GameServerEndpoints
                     modHost: modHost,
                     runVisualBindings: runModCtx?.VisualBindingsByCustomId,
                     runModContext: runModCtx);
+                engine.DeferPostResponsePersistence = true;
 
                 // 开局：发起始技能三选一 / Day 1 Hour 1 遭遇
                 var startOutcome = engine.StartRun();
@@ -797,6 +869,12 @@ public static class GameServerEndpoints
                 return;
             }
 
+            if (!TryValidateSessionBearerIfPresent(ctx, accounts, session, out var bearerFailure))
+            {
+                await WriteAuthFailureAsync(ctx, bearerFailure!);
+                return;
+            }
+
             byte[] body = await ReadAll(ctx);
             INetCommand cmd;
             try { cmd = Codec.ReadCommand(body); }
@@ -809,7 +887,14 @@ public static class GameServerEndpoints
 
             string rawRid = ctx.Request.Headers["rid"].ToString();
             bool hasReqRid = long.TryParse(rawRid, out long reqRid) && reqRid >= 0;
-            byte[] commandSha256 = SHA256.HashData(body);
+            byte[] commandSha256 = hasReqRid ? SHA256.HashData(body) : Array.Empty<byte>();
+
+            // P0-7：在释放 session.Gate 之后再执行网络写回，避免客户端慢网或半开连接长期霸占会话互斥锁
+            byte[]? responsePayload = null;
+            string responseSid = session.Sid;
+            long responseRid = 0;
+            long? responseVisualRev = null;
+            string? responseModHash = null;
 
             await session.Gate.WaitAsync(ctx.RequestAborted);
             try
@@ -833,205 +918,282 @@ public static class GameServerEndpoints
                     session.RequestId = Math.Max(session.RequestId, cachedRespRid);
                     log.LogInformation("/commands [RID-REPLAY]: sid={sid} runId={runId} reqRid={reqRid} respRid={respRid} cmd={cmd}",
                         sid, runId, reqRid, cachedRespRid, cmd.GetType().Name);
-                    await WriteSerializedPayload(ctx, cachedPayload, session.Sid, cachedRespRid, handle.Run, modHost);
-                    return;
-                }
-
-                long prevRid = session.RequestId;
-                // P2-35：强制单调递增 session.RequestId，防止乱序旧 reqRid 导致 rid 回退
-                long rid = hasReqRid
-                    ? Math.Max(session.RequestId + 1, reqRid + 1)
-                    : session.RequestId + 1;
-                session.RequestId = rid;
-                session.LastCommandAt = DateTime.UtcNow;
-
-                int goldBefore = handle.Run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
-                var stateBefore = handle.Run.State;
-                bool wasTerminalBefore = Persistence.IsTerminalState(handle.Run.State);
-                bool isOwnedSelectMove = cmd is SelectItemCommand selCmd &&
-                    !string.IsNullOrEmpty(selCmd.InstanceId.Value) &&
-                    handle.Run.Cards.TryGetValue(selCmd.InstanceId.Value, out var targetEntry) &&
-                    targetEntry.Owner == ECombatantId.Player;
-
-                RunEngine.Outcome outcome;
-                if (cmd is CheatCommand cheatCmd && IsHttpCheatBlocked(handle.Run, cheatCmd))
-                {
-                    outcome = new RunEngine.Outcome
-                    {
-                        Error = new NetMessageError(
-                            $"cmd_{rid}_cheat_blocked",
-                            EResponseErrorType.NotAllowed,
-                            "当前模式（锦标赛/每日挑战或服务器配置）已禁用调试指令"),
-                    };
-                }
-                else if (cmd is AbandonRunCommand && wasTerminalBefore)
-                {
-                    outcome = new RunEngine.Outcome
-                    {
-                        Error = new NetMessageError(
-                            $"cmd_{rid}_abandon_terminal",
-                            EResponseErrorType.NotAllowed,
-                            $"对局已处于终局状态（{handle.Run.State}），无法重复放弃"),
-                    };
+                    responsePayload = cachedPayload;
+                    responseSid = session.Sid;
+                    responseRid = cachedRespRid;
+                    responseVisualRev = handle.Run.VisualBindingsRevision;
+                    responseModHash = ComputeEffectiveModSetHashLocal(handle.Run.CustomRules?.SelectedModIds, modHost);
                 }
                 else
                 {
-                    outcome = handle.Engine.Handle(cmd);
-                }
+                    long prevRid = session.RequestId;
+                    // P2-35：强制单调递增 session.RequestId，防止乱序旧 reqRid 导致 rid 回退
+                    long rid = hasReqRid
+                        ? Math.Max(session.RequestId + 1, reqRid + 1)
+                        : session.RequestId + 1;
+                    session.RequestId = rid;
+                    session.LastCommandAt = DateTime.UtcNow;
 
-                // 仅保留最近 32 条轻量命令摘要，彻底消除全量 GameSim JSON 序列化造成的 LOH 与内存泄漏
-                AppendBoundedCommandLog(session, rid, cmd, handle.Run, outcome.Error == null);
+                    int goldBefore = handle.Run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
+                    var stateBefore = handle.Run.State;
+                    bool wasTerminalBefore = Persistence.IsTerminalState(handle.Run.State);
+                    bool isOwnedSelectMove = cmd is SelectItemCommand selCmd &&
+                        !string.IsNullOrEmpty(selCmd.InstanceId.Value) &&
+                        handle.Run.Cards.TryGetValue(selCmd.InstanceId.Value, out var targetEntry) &&
+                        targetEntry.Owner == ECombatantId.Player;
 
-                if (outcome.Error == null)
-                {
-                    var acc = accounts.FindByAccountId(session.AccountId) ?? ResolveAccount(ctx, accounts);
-                    bool isSandbox = handle.Run.IsSandboxRun || handle.Run.CustomRules.ShouldSkipGhostPool;
-
-                    // Hour 6 PvP 战斗发生时，通过 P0-30 单一统一入口解析分区写入 SQLite pvp_ghosts（严格执行沙盒/自定义/Mod 隔离，绝不污染标准池）
-                    if (!isSandbox &&
-                        outcome.CombatSpawnSim != null &&
-                        outcome.CombatSpawnSim.CurrentState?.StateName == ERunState.PVPCombat)
+                    RunEngine.Outcome outcome;
+                    if (cmd is CheatCommand cheatCmd && IsHttpCheatBlocked(handle.Run, cheatCmd))
                     {
-                        bool hasTrueCustomCard = PvpGhostPool.HasTrueCustomCard(handle.Run);
-                        string partition = PvpGhostPool.ResolveGhostPoolPartitionLocal(
-                            handle.Run.CustomRules,
-                            hasTrueCustomCard,
-                            modHost);
-                        bool isNonStandardPartition = !string.Equals(partition, PvpGhostPool.StandardPartition, StringComparison.OrdinalIgnoreCase);
-
-                        int curHpMax = handle.Run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, BazaarCore.Runtime.GameDefaults.StartingHealth);
-                        if (!string.Equals(partition, "none", StringComparison.OrdinalIgnoreCase) &&
-                            (handle.Run.IsCustomRuleRun || isNonStandardPartition || Persistence.IsSaneGhostForDay((int)handle.Run.Day, curHpMax)))
+                        outcome = new RunEngine.Outcome
                         {
-                            try
+                            Error = new NetMessageError(
+                                $"cmd_{rid}_cheat_blocked",
+                                EResponseErrorType.NotAllowed,
+                                "当前模式（锦标赛/每日挑战或服务器配置）已禁用调试指令"),
+                        };
+                    }
+                    else if (cmd is AbandonRunCommand && wasTerminalBefore)
+                    {
+                        outcome = new RunEngine.Outcome
+                        {
+                            Error = new NetMessageError(
+                                $"cmd_{rid}_abandon_terminal",
+                                EResponseErrorType.NotAllowed,
+                                $"对局已处于终局状态（{handle.Run.State}），无法重复放弃"),
+                        };
+                    }
+                    else
+                    {
+                        outcome = handle.Engine.Handle(cmd);
+                    }
+
+                    // 仅保留最近 32 条轻量命令摘要，彻底消除全量 GameSim JSON 序列化造成的 LOH 与内存泄漏
+                    AppendBoundedCommandLog(session, rid, cmd, handle.Run, outcome.Error == null);
+
+                    PvpGhostPool.PreparedPlayerGhost? preparedGhost = null;
+                    if (outcome.Error == null)
+                    {
+                        var acc = accounts.FindByAccountId(session.AccountId);
+                        bool isSandbox = handle.Run.IsSandboxRun || handle.Run.CustomRules.ShouldSkipGhostPool;
+
+                        // Hour 6 PvP 战斗发生时，通过 P0-30 单一统一入口解析分区，先在 Session.Gate 内提取轻量不可变镜像快照，
+                        // 再交由受追踪后台队列落库 SQLite 并单桶增量更新 PvpGhostPool（消除响应前同步写盘阻塞）
+                        if (!isSandbox &&
+                            outcome.CombatSpawnSim != null &&
+                            outcome.CombatSpawnSim.CurrentState?.StateName == ERunState.PVPCombat)
+                        {
+                            bool hasTrueCustomCard = PvpGhostPool.HasTrueCustomCard(handle.Run);
+                            string partition = PvpGhostPool.ResolveGhostPoolPartitionLocal(
+                                handle.Run.CustomRules,
+                                hasTrueCustomCard,
+                                modHost);
+                            bool isNonStandardPartition = !string.Equals(partition, PvpGhostPool.StandardPartition, StringComparison.OrdinalIgnoreCase);
+
+                            int curHpMax = handle.Run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, BazaarCore.Runtime.GameDefaults.StartingHealth);
+                            if (!string.Equals(partition, "none", StringComparison.OrdinalIgnoreCase) &&
+                                (handle.Run.IsCustomRuleRun || isNonStandardPartition || Persistence.IsSaneGhostForDay((int)handle.Run.Day, curHpMax)))
                             {
-                                ghosts.RecordPlayerGhost(
-                                    handle.Run,
-                                    db,
-                                    isCustomRule: handle.Run.IsCustomRuleRun || isNonStandardPartition,
-                                    poolPartition: partition);
+                                try
+                                {
+                                    preparedGhost = ghosts.PreparePlayerGhost(
+                                        handle.Run,
+                                        isCustomRule: handle.Run.IsCustomRuleRun || isNonStandardPartition,
+                                        poolPartition: partition);
+                                }
+                                catch { }
                             }
-                            catch { }
+                        }
+
+                        // 实时同步锦标赛房间成员进度（Day / Hour / Hour6 PvP 就位标记）并推送 SSE 驱动同步屏障
+                        try
+                        {
+                            var syncLobby = lobbies?.FindLobbyForRun(handle.Run.TournamentSessionId, session.AccountId);
+                            if (syncLobby != null)
+                                lobbies!.RecordRunProgress(syncLobby, session.AccountId, handle.Run);
+                        }
+                        catch { }
+
+                        // 局内生涯统计增量（严格遵守沙盒三禁隔离：SandboxLab 不计生涯统计）
+                        if (acc != null && !handle.Run.IsSandboxRun && !handle.Run.CustomRules.ShouldSkipCareerAndLeaderboard)
+                        {
+                            try { RecordInRunCareerDeltas(accounts, acc, cmd, handle.Run, outcome, goldBefore); } catch { }
                         }
                     }
 
-                    // 实时同步锦标赛房间成员进度（Day / Hour / Hour6 PvP 就位标记）并推送 SSE 驱动同步屏障
-                    try
+                    // 兜底消费沙盒外部修改挂起的同步事件与全量同步标记（若玩家在播战斗跳过 sandbox_sync，下一次任意命令自动合并下发）
+                    if (outcome.Error == null &&
+                        (handle.Run.PendingExternalSyncEvents.Count > 0 || handle.Run.PendingExternalForceStateSync))
                     {
-                        var syncLobby = lobbies?.FindLobbyForRun(handle.Run.TournamentSessionId, session.AccountId);
-                        if (syncLobby != null)
-                            lobbies!.RecordRunProgress(syncLobby, session.AccountId, handle.Run);
+                        bool extForce = outcome.ForceStateSync;
+                        handle.Run.ConsumePendingExternalSync(outcome.Events, ref extForce);
+                        if (extForce)
+                            outcome.ForceStateSync = true;
                     }
-                    catch { }
 
-                    // 局内生涯统计增量（严格遵守沙盒三禁隔离：SandboxLab 不计生涯统计）
-                    if (!handle.Run.IsSandboxRun && !handle.Run.CustomRules.ShouldSkipCareerAndLeaderboard)
+                    INetMessage reply = BuildCommandReply(
+                        cmd,
+                        handle.Run,
+                        outcome,
+                        stateBefore,
+                        isOwnedSelectMove,
+                        isFirstAfterReestablish,
+                        out bool isPureBoardMove,
+                        out bool isCombatSequence);
+
+                    if (VerboseCommandLog || outcome.Error != null || handle.Run.State != stateBefore)
                     {
-                        try { RecordInRunCareerDeltas(accounts, acc, cmd, handle.Run, outcome, goldBefore); } catch { }
+                        log.LogInformation("/commands: sid={sid} rid={rid} cmd={cmd} ok={ok} state={state} hour={hour} day={day}",
+                            sid, rid, cmd.GetType().Name, outcome.Error == null,
+                            handle.Run.State, handle.Run.Hour, handle.Run.Day);
                     }
-                }
 
-                // 兜底消费沙盒外部修改挂起的同步事件与全量同步标记（若玩家在播战斗跳过 sandbox_sync，下一次任意命令自动合并下发）
-                if (outcome.Error == null &&
-                    (handle.Run.PendingExternalSyncEvents.Count > 0 || handle.Run.PendingExternalForceStateSync))
-                {
-                    bool extForce = outcome.ForceStateSync;
-                    handle.Run.ConsumePendingExternalSync(outcome.Events, ref extForce);
-                    if (extForce)
-                        outcome.ForceStateSync = true;
-                }
-
-                INetMessage reply = BuildCommandReply(
-                    cmd,
-                    handle.Run,
-                    outcome,
-                    stateBefore,
-                    isOwnedSelectMove,
-                    isFirstAfterReestablish,
-                    out bool isPureBoardMove,
-                    out bool isCombatSequence);
-
-                log.LogInformation("/commands: sid={sid} rid={rid} cmd={cmd} ok={ok} state={state} hour={hour} day={day}",
-                    sid, rid, cmd.GetType().Name, outcome.Error == null,
-                    handle.Run.State, handle.Run.Hour, handle.Run.Day);
-
-                if (isPureBoardMove)
-                {
-                    // 高频拖拽换位走 Persistence 1500ms 内存防抖合批，零磁盘写盘阻塞且完整兼容 PendingDebounceCount 与停服自动冲刷
-                    handle.Run.SnapshotDirty = true;
-                    try { db.SaveRunSnapshotDebounced(handle.Run, session.AccountId, isCustomRule: handle.Run.IsCustomRuleRun); } catch { }
-                }
-                else
-                {
-                    handle.Run.SnapshotDirty = false;
-                    try { SaveSnapshotImmediate(db, handle.Run, session, handle.Engine); } catch { }
-                }
-
-                // 终局或局内放弃（EndRunVictory / EndRunDefeat / Shutdown）：仅首次从非终局跃迁时标记终局并结算生涯
-                bool reachedTerminal = outcome.Error == null && !wasTerminalBefore && Persistence.IsTerminalState(handle.Run.State);
-                if (reachedTerminal)
-                {
-                    try
+                    // 终局或局内放弃（EndRunVictory / EndRunDefeat / Shutdown）：仅首次从非终局跃迁时标记终局并结算生涯
+                    bool reachedTerminal = outcome.Error == null && !wasTerminalBefore && Persistence.IsTerminalState(handle.Run.State);
+                    if (reachedTerminal)
                     {
-                        bool isConceded = cmd is AbandonRunCommand;
-                        string endReason = isConceded
-                            ? "conceded"
-                            : (handle.Run.State == ERunState.EndRunVictory ? "victory" : "defeat");
-                        db.MarkRunEnded(handle.Run.RunId, handle.Run.State, endReason);
-
-                        // 沙盒实验室三禁隔离：不计入生涯胜负
-                        if (!handle.Run.IsSandboxRun && !handle.Run.CustomRules.ShouldSkipCareerAndLeaderboard)
+                        handle.Run.SnapshotDirty = false;
+                        try { SaveSnapshotImmediate(db, handle.Run, session, handle.Engine); } catch { }
+                        try
                         {
-                            var acc = accounts.FindByAccountId(session.AccountId) ?? ResolveAccount(ctx, accounts);
-                            int elapsed = ComputeElapsedSeconds(db, handle.Run.RunId, session.CreatedAt);
-                            accounts.RecordRunCompleted(acc, handle.Run, isConceded: isConceded, elapsedSeconds: elapsed);
-                        }
-                        session.CommandLog.Clear();
+                            bool isConceded = cmd is AbandonRunCommand;
+                            string endReason = isConceded
+                                ? "conceded"
+                                : (handle.Run.State == ERunState.EndRunVictory ? "victory" : "defeat");
+                            db.MarkRunEnded(handle.Run.RunId, handle.Run.State, endReason);
 
-                        var tLobby = lobbies?.FindLobbyForRun(handle.Run.TournamentSessionId, session.AccountId);
-                        if (tLobby != null)
-                            lobbies!.RecordRunProgress(tLobby, session.AccountId, handle.Run);
-                    }
-                    catch { }
-                }
-
-                byte[] replyPayload = SerializeAndRecordResponse(session, runId, reqRid, hasReqRid, commandSha256, reply);
-
-                // 先将响应刷给客户端，再做（有观战者时的）异步观战录制，消除回包前观战序列化阻塞！
-                await WriteSerializedPayload(ctx, replyPayload, session.Sid, session.RequestId, handle.Run, modHost);
-
-                // P0-44 精准观战门控：仅当目标账号存在活跃 SSE 棋盘订阅者或有效 HTTP 观战租约时才执行录制，彻底消除无观战者 LOH 浪费
-                if (outcome.Error == null && spectateRecorder != null)
-                {
-                    if (ShouldRecordSpectate(spectateRecorder, sseHub, session.AccountId))
-                    {
-                        string recAccountId = session.AccountId;
-                        string recRunId = handle.Run.RunId;
-                        Guid? recTourneyId = handle.Run.TournamentSessionId;
-                        long recFromRid = hasReqRid ? reqRid : prevRid;
-                        long recRid = session.RequestId;
-                        bool recCombat = isCombatSequence;
-                        ThreadPool.UnsafeQueueUserWorkItem(_ =>
-                        {
-                            try
+                            // 沙盒实验室三禁隔离：不计入生涯胜负
+                            if (!handle.Run.IsSandboxRun && !handle.Run.CustomRules.ShouldSkipCareerAndLeaderboard)
                             {
-                                spectateRecorder.RecordCommandDelta(
-                                    recAccountId,
-                                    recRunId,
-                                    recTourneyId,
-                                    recFromRid,
-                                    recRid,
-                                    replyPayload,
-                                    recCombat);
+                                var acc = accounts.FindByAccountId(session.AccountId);
+                                if (acc != null)
+                                {
+                                    int elapsed = ComputeElapsedSeconds(db, handle.Run.RunId, session.CreatedAt);
+                                    accounts.RecordRunCompleted(acc, handle.Run, isConceded: isConceded, elapsedSeconds: elapsed);
+                                }
                             }
-                            catch { }
-                        }, state: null);
+                            session.CommandLog.Clear();
+
+                            var tLobby = lobbies?.FindLobbyForRun(handle.Run.TournamentSessionId, session.AccountId);
+                            if (tLobby != null)
+                                lobbies!.RecordRunProgress(tLobby, session.AccountId, handle.Run);
+                        }
+                        catch { }
+                    }
+                    else if (isPureBoardMove)
+                    {
+                        // 高频拖拽换位走 Persistence 1500ms 惰性防抖合批：热路径零 JSON 序列化、零 SQLite I/O，停服与切局自动冲刷
+                        handle.Run.SnapshotDirty = true;
+                        try
+                        {
+                            db.SaveRunSnapshotDebounced(
+                                handle.Run,
+                                session.AccountId,
+                                session.Gate,
+                                isCustomRule: handle.Run.IsCustomRuleRun,
+                                delayMs: Persistence.DefaultSaveDebounceMs);
+                        }
+                        catch { }
+                    }
+                    else
+                    {
+                        // 常规非终局交互（买/卖/刷新/选事件/战后）走 120ms 惰性防抖写盘：响应前零序列化与零写盘阻塞，连续快操作自动合并
+                        handle.Run.SnapshotDirty = true;
+                        try
+                        {
+                            db.SaveRunSnapshotDebounced(
+                                handle.Run,
+                                session.AccountId,
+                                session.Gate,
+                                isCustomRule: handle.Run.IsCustomRuleRun,
+                                delayMs: 120);
+                        }
+                        catch { }
+                    }
+
+                    byte[] replyPayload = SerializeAndRecordResponse(session, runId, reqRid, hasReqRid, commandSha256, reply);
+                    responsePayload = replyPayload;
+                    responseSid = session.Sid;
+                    responseRid = session.RequestId;
+                    responseVisualRev = handle.Run.VisualBindingsRevision;
+                    responseModHash = ComputeEffectiveModSetHashLocal(handle.Run.CustomRules?.SelectedModIds, modHost);
+
+                    // P0-7：在写网络响应之前先将战后异步持久化入队（并纳入全局排空计数），
+                    // 即使客户端随后在写响应瞬间断连抛出 IOException/OperationCanceledException，幽灵/回放/锦标赛落盘也不会丢失
+                    var deferredActions = outcome.DeferredPostResponseActions;
+                    if (preparedGhost != null || deferredActions is { Count: > 0 })
+                    {
+                        var ghostToCommit = preparedGhost;
+                        var actionsToRun = deferredActions;
+                        string persistTag = $"run={runId},cmd={cmd.GetType().Name}";
+                        QueueTrackedPostResponsePersistence(() =>
+                        {
+                            if (ghostToCommit != null)
+                            {
+                                try
+                                {
+                                    ghosts.CommitPreparedPlayerGhost(ghostToCommit, db);
+                                }
+                                catch (Exception ex)
+                                {
+                                    Console.Error.WriteLine($"[GameServerEndpoints] CommitPreparedPlayerGhost 失败 ({persistTag}): {ex.Message}");
+                                }
+                            }
+                            if (actionsToRun != null)
+                            {
+                                for (int i = 0; i < actionsToRun.Count; i++)
+                                {
+                                    try
+                                    {
+                                        actionsToRun[i]();
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        Console.Error.WriteLine($"[GameServerEndpoints] DeferredPostResponseAction[{i}] 失败 ({persistTag}): {ex.Message}");
+                                    }
+                                }
+                            }
+                        }, persistTag);
+                    }
+
+                    // P0-44 精准观战门控：仅当目标账号存在活跃 SSE 棋盘订阅者或有效 HTTP 观战租约时才执行录制，彻底消除无观战者 LOH 浪费
+                    if (outcome.Error == null && spectateRecorder != null)
+                    {
+                        if (ShouldRecordSpectate(spectateRecorder, sseHub, session.AccountId))
+                        {
+                            string recAccountId = session.AccountId;
+                            string recRunId = handle.Run.RunId;
+                            Guid? recTourneyId = handle.Run.TournamentSessionId;
+                            long recFromRid = hasReqRid ? reqRid : prevRid;
+                            long recRid = session.RequestId;
+                            bool recCombat = isCombatSequence;
+                            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                            {
+                                try
+                                {
+                                    spectateRecorder.RecordCommandDelta(
+                                        recAccountId,
+                                        recRunId,
+                                        recTourneyId,
+                                        recFromRid,
+                                        recRid,
+                                        replyPayload,
+                                        recCombat);
+                                }
+                                catch { }
+                            }, state: null);
+                        }
                     }
                 }
             }
             finally
             {
                 session.Gate.Release();
+            }
+
+            if (responsePayload != null)
+            {
+                await WriteSerializedPayload(ctx, responsePayload, responseSid, responseRid, responseVisualRev, responseModHash);
             }
         });
 
@@ -1041,10 +1203,15 @@ public static class GameServerEndpoints
                 : (hub != null && hub.HasBoardSubscribers(accountId));
 
         // ── DELETE /sessions ─────────────────────────────────────────────────
-        app.MapDelete("/sessions", async (HttpContext ctx, SessionStore sessions, Persistence db) =>
+        app.MapDelete("/sessions", async (HttpContext ctx, SessionStore sessions, AccountStore accounts, Persistence db) =>
         {
             string sid = ctx.Request.Headers["sid"].ToString();
             var session = sessions.Get(sid);
+            if (!TryValidateSessionBearerIfPresent(ctx, accounts, session, out var bearerFailure))
+            {
+                await WriteAuthFailureAsync(ctx, bearerFailure!);
+                return;
+            }
             if (session != null)
             {
                 await session.Gate.WaitAsync(ctx.RequestAborted);
@@ -1060,7 +1227,7 @@ public static class GameServerEndpoints
                         else
                         {
                             handle.Run.SnapshotDirty = false;
-                            try { db.FlushRunImmediate(handle.Run.RunId); } catch { }
+                            try { db.FlushRunImmediate(handle.Run.RunId, callerHoldsSessionGate: true); } catch { }
                         }
                     }
                     session.CommandLog.Clear();
@@ -1091,10 +1258,11 @@ public static class GameServerEndpoints
             Persistence db,
             GameModeConfig mode) =>
         {
-            var acc = ResolveAccount(ctx, accounts);
+            if (!TryResolveAccount(ctx, accounts, out var acc, out var authFailure))
+                return AccountAuthResolver.ErrorResult(authFailure!, JsonOpts);
 
             // 1. 优先查内存活跃对局（D8-P1-02：读取不可变 volatile RunPublicSummarySnapshot；D6-P1-17：返回真实 StartingPrestige）
-            var memSession = sessions.GetByAccount(acc.AccountId.ToString("N"));
+            var memSession = sessions.GetByAccount(acc!.AccountId.ToString("N"));
             if (memSession != null)
             {
                 var handle = SessionRegistry.Get(memSession.Sid);
@@ -1171,8 +1339,10 @@ public static class GameServerEndpoints
             Persistence db,
             ILogger<Program> log) =>
         {
-            var acc = ResolveAccount(ctx, accounts);
-            string accountIdKey = acc.AccountId.ToString("N");
+            if (!TryResolveAccount(ctx, accounts, out var acc, out var authFailure))
+                return AccountAuthResolver.ErrorResult(authFailure!, JsonOpts);
+
+            string accountIdKey = acc!.AccountId.ToString("N");
             string concededRunId = "";
 
             // P1-37：与 /sessions 共享同账号互斥锁（AccountLock → Session.Gate），杜绝并发建局/投降竞态
@@ -1191,7 +1361,7 @@ public static class GameServerEndpoints
                         if (handle != null)
                         {
                             concededRunId = handle.Run.RunId;
-                            try { db.FlushRunImmediate(concededRunId); } catch { }
+                            try { db.FlushRunImmediate(concededRunId, callerHoldsSessionGate: true); } catch { }
                             if (!Persistence.IsTerminalState(handle.Run.State))
                             {
                                 handle.Run.State = ERunState.EndRunDefeat;
@@ -1226,7 +1396,7 @@ public static class GameServerEndpoints
                 }
                 else if (db.PendingDebounceCount > 0)
                 {
-                    try { db.FlushAllPending(); } catch { }
+                    try { db.FlushAccountPendingSaves(acc.AccountId); } catch { }
                 }
 
                 var dbConceded = db.ConcedeActiveRuns(acc.AccountId);
@@ -1554,24 +1724,143 @@ public static class GameServerEndpoints
         return new Guid(bytes);
     }
 
-    private static AccountStore.Account ResolveAccount(HttpContext ctx, AccountStore accounts)
+    /// <summary>
+    /// P0-5：统一接入 AccountAuthResolver 防止仅凭 aid / X-Account-Id 冒充他人或绕过口令保护；
+    /// 仅在非严格模式且完全匿名（未携带任何身份头）且 guest 未设口令保护时兼容降级至 guest。
+    /// </summary>
+    private static bool TryResolveAccount(
+        HttpContext ctx,
+        AccountStore accounts,
+        out AccountStore.Account? account,
+        out AccountAuthResolver.AuthResolution? failure)
     {
-        string token = ctx.Request.Headers["Authorization"].ToString();
-        var acc = accounts.FindByAccessToken(token);
-        if (acc != null) return acc;
+        var res = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: false);
+        if (res.HasExplicitFailure)
+        {
+            account = null;
+            failure = res;
+            return false;
+        }
+        if (res.Account != null)
+        {
+            account = res.Account;
+            failure = null;
+            return true;
+        }
 
-        string aid = ctx.Request.Headers["aid"].ToString();
-        acc = accounts.FindByAccountId(aid);
-        if (acc != null) return acc;
+        if (AccountAuthResolver.IsStrictAuthEnabled())
+        {
+            account = null;
+            failure = new AccountAuthResolver.AuthResolution(
+                null,
+                AccountAuthResolver.AuthStrength.None,
+                StatusCodes.Status401Unauthorized,
+                "AUTH_REQUIRED",
+                "请先登录后再执行此操作。");
+            return false;
+        }
 
-        string uid = ctx.Request.Headers["uid"].ToString();
-        return accounts.GetOrCreateByName(string.IsNullOrWhiteSpace(uid) ? "guest" : uid);
+        var existingGuest = accounts.FindByUsername("guest");
+        if (existingGuest != null && existingGuest.HasSecretProtection)
+        {
+            account = null;
+            failure = new AccountAuthResolver.AuthResolution(
+                null,
+                AccountAuthResolver.AuthStrength.None,
+                StatusCodes.Status401Unauthorized,
+                "PASSWORD_AUTH_REQUIRED",
+                "该账号已开启口令保护，请使用登录令牌访问。");
+            return false;
+        }
+
+        account = existingGuest ?? accounts.GetOrCreateByName("guest");
+        failure = null;
+        return true;
+    }
+
+    /// <summary>
+    /// P0-5：校验 /commands 与 DELETE /sessions 请求中若携带 Authorization Bearer 头，则必须合法且与目标 session.AccountId 一致。
+    /// 不带 Authorization 头的原生游戏协议客户端仅凭高熵 sid 放行以保持完全兼容。
+    /// </summary>
+    private static bool TryValidateSessionBearerIfPresent(
+        HttpContext ctx,
+        AccountStore accounts,
+        Session? session,
+        out AccountAuthResolver.AuthResolution? failure)
+    {
+        string authHeader = ctx.Request.Headers["Authorization"].ToString().Trim();
+        if (string.IsNullOrEmpty(authHeader))
+        {
+            failure = null;
+            return true;
+        }
+
+        var bearerAcc = accounts.FindByAccessToken(authHeader);
+        if (bearerAcc == null)
+        {
+            failure = new AccountAuthResolver.AuthResolution(
+                null,
+                AccountAuthResolver.AuthStrength.None,
+                StatusCodes.Status401Unauthorized,
+                "INVALID_TOKEN",
+                "登录令牌无效或已过期，请重新登录。");
+            return false;
+        }
+
+        if (session != null &&
+            !string.IsNullOrEmpty(session.AccountId) &&
+            !string.Equals(bearerAcc.AccountId.ToString("N"), session.AccountId, StringComparison.OrdinalIgnoreCase))
+        {
+            failure = new AccountAuthResolver.AuthResolution(
+                null,
+                AccountAuthResolver.AuthStrength.None,
+                StatusCodes.Status403Forbidden,
+                "SESSION_ACCOUNT_MISMATCH",
+                "登录账号与当前对局会话归属不一致，已拒绝操作。");
+            return false;
+        }
+
+        failure = null;
+        return true;
+    }
+
+    private static async Task WriteAuthFailureAsync(HttpContext ctx, AccountAuthResolver.AuthResolution failure)
+    {
+        int code = failure.FailureStatusCode > 0 ? failure.FailureStatusCode : StatusCodes.Status401Unauthorized;
+        ctx.Response.StatusCode = code;
+        ctx.Response.ContentType = "application/json; charset=utf-8";
+        var payload = new
+        {
+            error = failure.ErrorMessageZh ?? "身份认证失败，请重新登录。",
+            code = failure.ErrorCode ?? "AUTH_REQUIRED",
+        };
+        await JsonSerializer.SerializeAsync(ctx.Response.Body, payload, JsonOpts, ctx.RequestAborted);
     }
 
     private static async Task<byte[]> ReadAll(HttpContext ctx)
     {
-        using var ms = new MemoryStream();
-        await ctx.Request.Body.CopyToAsync(ms);
+        long? contentLength = ctx.Request.ContentLength;
+        if (contentLength == 0)
+            return Array.Empty<byte>();
+        if (contentLength is > 0 and <= 1024 * 1024)
+        {
+            int expected = (int)contentLength.Value;
+            byte[] buffer = new byte[expected];
+            int offset = 0;
+            while (offset < expected)
+            {
+                int n = await ctx.Request.Body.ReadAsync(buffer.AsMemory(offset, expected - offset), ctx.RequestAborted);
+                if (n == 0) break;
+                offset += n;
+            }
+            if (offset == expected)
+                return buffer;
+            var trimmed = new byte[offset];
+            Buffer.BlockCopy(buffer, 0, trimmed, 0, offset);
+            return trimmed;
+        }
+        using var ms = new MemoryStream(contentLength is > 0 and <= int.MaxValue ? (int)Math.Min(contentLength.Value, 65536) : 256);
+        await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
         return ms.ToArray();
     }
 
@@ -1636,7 +1925,7 @@ public static class GameServerEndpoints
         return payload;
     }
 
-    private static async Task WriteSerializedPayload(
+    private static Task WriteSerializedPayload(
         HttpContext ctx,
         byte[] payload,
         string sid,
@@ -1644,13 +1933,25 @@ public static class GameServerEndpoints
         RunState? run,
         ServerModHost? modHost)
     {
+        long? visualRev = run != null ? run.VisualBindingsRevision : null;
+        string effectiveModHash = ComputeEffectiveModSetHashLocal(run?.CustomRules?.SelectedModIds, modHost);
+        return WriteSerializedPayload(ctx, payload, sid, responseRid, visualRev, effectiveModHash);
+    }
+
+    private static async Task WriteSerializedPayload(
+        HttpContext ctx,
+        byte[] payload,
+        string sid,
+        long responseRid,
+        long? visualBindingsRevision,
+        string? effectiveModHash)
+    {
         ctx.Response.StatusCode = 200;
         ctx.Response.ContentType = "application/msgpack";
         ctx.Response.Headers["sid"] = sid;
         ctx.Response.Headers["rid"] = responseRid.ToString();
-        if (run != null)
-            ctx.Response.Headers["X-Visual-Bindings-Rev"] = run.VisualBindingsRevision.ToString();
-        string effectiveModHash = ComputeEffectiveModSetHashLocal(run?.CustomRules?.SelectedModIds, modHost);
+        if (visualBindingsRevision.HasValue)
+            ctx.Response.Headers["X-Visual-Bindings-Rev"] = visualBindingsRevision.Value.ToString();
         if (!string.IsNullOrEmpty(effectiveModHash))
             ctx.Response.Headers["X-Mod-Set-Hash"] = effectiveModHash;
         ctx.Response.ContentLength = payload.Length;

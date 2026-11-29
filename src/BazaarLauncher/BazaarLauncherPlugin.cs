@@ -15,7 +15,7 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "15.6.0")]
+[BepInPlugin(Guid, "BazaarLauncher", "15.7.0")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
@@ -34,6 +34,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
     internal static ConfigEntry<bool> FastForwardFirstFight;
     internal static ConfigEntry<bool> FastForwardUserExplicitlySet;
     internal static ConfigEntry<int> MaxForegroundFps;
+    internal static ConfigEntry<bool> AlignFramePacingToDisplay;
     internal static ConfigEntry<int> MenuFpsLimit;
     internal static ConfigEntry<int> BackgroundFps;
     internal static ConfigEntry<bool> LazyLoadCosmetics;
@@ -117,7 +118,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.6.0");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.7.0");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
     }
@@ -154,8 +155,10 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         FastForwardUserExplicitlySet = Config.Bind("Combat", "FastForwardUserExplicitlySet", false,
             "内部标记：玩家是否已在游戏选项中显式修改过首战加速开关。");
 
-        MaxForegroundFps = Config.Bind("Performance", "MaxForegroundFps", 60,
-            "前台游玩帧率上限（建议 60 省电稳帧；支持 60/90/120，0 = 不额外限制跟随游戏原版）。");
+        MaxForegroundFps = Config.Bind("Performance", "MaxForegroundFps", 0,
+            "前台游玩帧率上限（0 = 自动对齐显示器刷新率并开启硬件 VSync 消除 3:2 抖动；也可手动指定 60/120/144 等刷新率整数倍）。");
+        AlignFramePacingToDisplay = Config.Bind("Performance", "AlignFramePacingToDisplay", true,
+            "自动对齐显示器刷新率与硬件 VSync（在 60Hz 屏幕下消除 90 FPS 等非整数倍锁帧引发的 3:2 抖动，前台常驻 1ms 系统时钟精度）。");
         MenuFpsLimit = Config.Bind("Performance", "MenuFpsLimit", 60,
             "主大厅界面省电帧率上限（0 = 跟随前台上限）。");
         BackgroundFps = Config.Bind("Performance", "BackgroundFps", 20,

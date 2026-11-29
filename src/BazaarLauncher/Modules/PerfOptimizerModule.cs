@@ -108,9 +108,13 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
     private static PropertyInfo _tooltipPositioningRectProp;
     private static PropertyInfo _tooltipIsPositioningSecondaryProp;
     private static PropertyInfo _tooltipSecondaryAnimatorProp;
+    private static Func<object, RectTransform> _tooltipGetPositioningRect;
+    private static Func<object, bool> _tooltipGetIsPositioningSecondary;
+    private static Func<object, object> _tooltipGetSecondaryAnimator;
     private static MethodInfo _tooltipSetPositioningSideMethod;
     private static MethodInfo _secondaryAnimatorShowArrowsMethod;
     private static FieldInfo _desktopOnPositioningCompleteField;
+    private static Func<object, Delegate> _desktopGetOnPositioningComplete;
     private static object _tooltipSideNoneValue;
     private static readonly Dictionary<int, object> _lastSecTipValidSideByCtrlId = new(8);
     private static int _lastSecTipCtrlId;
@@ -129,9 +133,15 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         public Vector3 ScaleDestination;
     }
 
+    private static class HoverSectionDedup<TSection>
+    {
+        public static int Epoch = -1;
+        public static TSection LastSection;
+    }
+
     private static readonly Dictionary<int, ItemHoverVisualState> _itemHoverVisualStates = new(32);
+    private static int _hoverDedupEpoch;
     private static int _lastHoverDragCardId;
-    private static int _lastHoverSection = int.MinValue;
     private static ulong _lastHoverSocketsMask;
     private static int _lastHoverSocketsHash;
     private static int _lastHoverSocketsLen = -1;
@@ -143,6 +153,7 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
     private static Func<object, bool> _cardGetIsHovering;
     private static Func<object, object> _cardGetMoveSequence;
     private static FieldInfo _tweenStringIdField;
+    private static Func<object, string> _tweenGetStringId;
 
     private IModContext _ctx;
     private readonly List<IDisposable> _eventSubscriptions = new();
@@ -211,6 +222,28 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
     {
         Patcher = new SafeHarmonyPatcher(Manifest.Id);
         InstallAllPerfPatches(Patcher);
+
+        // 接入游戏本体强类型零反射热路径优化总控（自动探测 Preloader 掩码，独立异常隔离）
+        try
+        {
+            VanillaRuntimeHotpathPatches.Install(Patcher.RawHarmony, BazaarLauncherPlugin.Log, enableProfilerProbe: false);
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[PerfOptimizer] VanillaRuntimeHotpathPatches.Install 异常已隔离: " + ex.Message);
+        }
+
+        // 关闭普通 Log/Warning 堆栈采集（单次堆栈捕获消耗数百微秒 + 大量托管分配），完整保留 Error/Exception/Assert 堆栈
+        MainThreadDispatcher.Enqueue(() =>
+        {
+            try
+            {
+                Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
+                Application.SetStackTraceLogType(LogType.Warning, StackTraceLogType.None);
+            }
+            catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("PerfOptimizerModule.StackTraceLogType", diagEx); }
+        });
+
         FrameRateGuard.EnsureInstalled(Patcher);
 
         ApplyQualityTweaksNow();
@@ -224,7 +257,7 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
 
         EnsureBehaviourInstalled();
         BazaarLauncherPlugin.Log?.LogInfo(
-            $"[PerfOptimizer] 10 项性能优化已加载 (档位={ActiveProfileName}, 补丁成功={Patcher.SucceededCount}/{Patcher.AttemptedCount})");
+            $"[PerfOptimizer] 10 项性能优化已加载 (档位={ActiveProfileName}, 补丁成功={Patcher.SucceededCount}/{Patcher.AttemptedCount}, 本体热路径={VanillaRuntimeHotpathPatches.AppliedPatchCount})");
     }
 
     public void OnDisable()
@@ -233,6 +266,14 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         FrameRateGuard.ResetAppliedFlag();
         FrameRateGuard.Shutdown();
         DestroyBehaviour();
+        try
+        {
+            VanillaRuntimeHotpathPatches.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[PerfOptimizer] VanillaRuntimeHotpathPatches.Shutdown 异常已隔离: " + ex.Message);
+        }
         Patcher?.UnpatchAll();
         _addressExistsCache.Clear();
         _cameraSubscribedIds.Clear();
@@ -250,8 +291,8 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
 
     internal static void ResetDragHoverCaches()
     {
+        _hoverDedupEpoch++;
         _lastHoverDragCardId = 0;
-        _lastHoverSection = int.MinValue;
         _lastHoverSocketsMask = 0UL;
         _lastHoverSocketsHash = 0;
         _lastHoverSocketsLen = -1;
@@ -613,8 +654,17 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
             _tooltipPositioningRectProp = cardTooltipType.GetProperty("PositioningRectTransform", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             _tooltipIsPositioningSecondaryProp = cardTooltipType.GetProperty("IsPositioningSecondaryTooltip", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             _tooltipSecondaryAnimatorProp = cardTooltipType.GetProperty("SecondaryTooltipAnimator", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_tooltipPositioningRectProp != null)
+            {
+                _tooltipGetPositioningRect = CompileInstancePropertyGetter<RectTransform>(cardTooltipType, _tooltipPositioningRectProp);
+            }
+            if (_tooltipIsPositioningSecondaryProp != null)
+            {
+                _tooltipGetIsPositioningSecondary = CompileInstancePropertyGetter<bool>(cardTooltipType, _tooltipIsPositioningSecondaryProp);
+            }
             if (_tooltipSecondaryAnimatorProp != null)
             {
+                _tooltipGetSecondaryAnimator = CompileInstancePropertyGetter<object>(cardTooltipType, _tooltipSecondaryAnimatorProp);
                 _secondaryAnimatorShowArrowsMethod = _tooltipSecondaryAnimatorProp.PropertyType.GetMethod(
                     "ShowArrowsWithLayoutWait", BindingFlags.Public | BindingFlags.Instance);
             }
@@ -650,6 +700,10 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         {
             _desktopOnPositioningCompleteField = desktopTipPosType.GetField(
                 "OnPositioningComplete", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_desktopOnPositioningCompleteField != null)
+            {
+                _desktopGetOnPositioningComplete = CompileInstanceFieldGetter<Delegate>(desktopTipPosType, _desktopOnPositioningCompleteField);
+            }
             patcher.TryPatch(
                 desktopTipPosType,
                 "SecondaryPositioningCoroutine",
@@ -736,6 +790,10 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
                     _cardGetMoveSequence = CompileInstanceFieldGetter<object>(cardCtrlType, seqField);
                     _tweenStringIdField = seqField.FieldType.GetField("stringId", BindingFlags.Public | BindingFlags.Instance)
                         ?? seqField.FieldType.BaseType?.GetField("stringId", BindingFlags.Public | BindingFlags.Instance);
+                    if (_tweenStringIdField != null && _tweenStringIdField.DeclaringType != null)
+                    {
+                        _tweenGetStringId = CompileInstanceFieldGetter<string>(_tweenStringIdField.DeclaringType, _tweenStringIdField);
+                    }
                 }
             }
 
@@ -743,12 +801,29 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
             var itemCtrlType = GameInspector.FindTypeSafe("ItemController", "TheBazaar.ItemController");
             if (bmType != null)
             {
-                patcher.TryPatch(
-                    bmType,
-                    "HandleCardHovers",
-                    prefix: AccessTools.Method(typeof(PerfOptimizerModule), nameof(BoardHandleCardHoversPrefix)),
-                    optional: true,
-                    label: "Perf.DragTop2.BoardManager.HandleCardHovers");
+                MethodInfo handleHoversMethod = null;
+                foreach (var m in bmType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                {
+                    if (m.Name == "HandleCardHovers" && m.GetParameters().Length == 3)
+                    {
+                        handleHoversMethod = m;
+                        break;
+                    }
+                }
+                if (handleHoversMethod != null)
+                {
+                    Type sectionType = handleHoversMethod.GetParameters()[2].ParameterType;
+                    MethodInfo openPrefix = AccessTools.Method(typeof(PerfOptimizerModule), nameof(BoardHandleCardHoversPrefixGeneric));
+                    MethodInfo closedPrefix = openPrefix?.MakeGenericMethod(sectionType);
+                    if (closedPrefix != null)
+                    {
+                        patcher.TryPatchMethod(
+                            handleHoversMethod,
+                            prefix: closedPrefix,
+                            optional: true,
+                            label: "Perf.DragTop2.BoardManager.HandleCardHovers");
+                    }
+                }
 
                 patcher.TryPatch(
                     bmType,
@@ -1081,13 +1156,20 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
             {
                 _tooltipSetPositioningSideMethod?.Invoke(controller, new[] { cachedSide });
 
-                var secAnim = _tooltipSecondaryAnimatorProp?.GetValue(primary);
+                var secAnim = _tooltipGetSecondaryAnimator != null
+                    ? _tooltipGetSecondaryAnimator(primary)
+                    : _tooltipSecondaryAnimatorProp?.GetValue(primary);
                 if (secAnim != null && _secondaryAnimatorShowArrowsMethod != null)
                 {
                     _secondaryAnimatorShowArrowsMethod.Invoke(secAnim, new[] { cachedSide });
                 }
 
-                if (strategy != null && _desktopOnPositioningCompleteField?.GetValue(strategy) is Delegate onComplete)
+                var onComplete = strategy != null
+                    ? (_desktopGetOnPositioningComplete != null
+                        ? _desktopGetOnPositioningComplete(strategy)
+                        : _desktopOnPositioningCompleteField?.GetValue(strategy) as Delegate)
+                    : null;
+                if (onComplete != null)
                 {
                     onComplete.DynamicInvoke(controller);
                 }
@@ -1107,17 +1189,24 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         {
             if (!OptTooltipLayoutThrottle || controller is not Component ctrlComp || primary is not Component priComp)
                 return true;
-            if (ctrlComp == null || priComp == null || _tooltipPositioningRectProp == null)
+            if (ctrlComp == null || priComp == null || (_tooltipGetPositioningRect == null && _tooltipPositioningRectProp == null))
                 return true;
 
-            if (_tooltipIsPositioningSecondaryProp?.GetValue(controller) is bool busy && busy)
+            bool busy = _tooltipGetIsPositioningSecondary != null
+                ? _tooltipGetIsPositioningSecondary(controller)
+                : (_tooltipIsPositioningSecondaryProp?.GetValue(controller) is bool b && b);
+            if (busy)
             {
                 __result = EmptyEnumerator();
                 return false;
             }
 
-            var ctrlRect = _tooltipPositioningRectProp.GetValue(controller) as RectTransform;
-            var priRect = _tooltipPositioningRectProp.GetValue(primary) as RectTransform;
+            var ctrlRect = _tooltipGetPositioningRect != null
+                ? _tooltipGetPositioningRect(controller)
+                : _tooltipPositioningRectProp.GetValue(controller) as RectTransform;
+            var priRect = _tooltipGetPositioningRect != null
+                ? _tooltipGetPositioningRect(primary)
+                : _tooltipPositioningRectProp.GetValue(primary) as RectTransform;
             if (ctrlRect == null || priRect == null) return true;
 
             int frame = Time.frameCount;
@@ -1175,8 +1264,8 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         return true;
     }
 
-    /// <summary>拖拽 Top 2：BoardManager.HandleCardHovers 槽位级脏标去重，同槽位微移时 0 遍历直接跳过。</summary>
-    private static bool BoardHandleCardHoversPrefix(object draggingCard, EContainerSocketId[] sockets, object section)
+    /// <summary>拖拽 Top 2：BoardManager.HandleCardHovers 零装箱泛型槽位级脏标去重，同槽位微移时 0 装箱 0 遍历直接跳过。</summary>
+    private static bool BoardHandleCardHoversPrefixGeneric<TSection>(object draggingCard, EContainerSocketId[] sockets, TSection section)
     {
         try
         {
@@ -1184,7 +1273,6 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
                 return true;
 
             int dragId = dragUo.GetInstanceID();
-            int secInt = section != null ? Convert.ToInt32(section) : -1;
             int len = sockets?.Length ?? 0;
             ulong mask = 0UL;
             int hash = 17;
@@ -1198,8 +1286,11 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
                 }
             }
 
+            bool sameSection = HoverSectionDedup<TSection>.Epoch == _hoverDedupEpoch
+                && EqualityComparer<TSection>.Default.Equals(section, HoverSectionDedup<TSection>.LastSection);
+
             if (dragId == _lastHoverDragCardId
-                && secInt == _lastHoverSection
+                && sameSection
                 && len == _lastHoverSocketsLen
                 && mask == _lastHoverSocketsMask
                 && hash == _lastHoverSocketsHash)
@@ -1208,14 +1299,15 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
             }
 
             _lastHoverDragCardId = dragId;
-            _lastHoverSection = secInt;
+            HoverSectionDedup<TSection>.Epoch = _hoverDedupEpoch;
+            HoverSectionDedup<TSection>.LastSection = section;
             _lastHoverSocketsLen = len;
             _lastHoverSocketsMask = mask;
             _lastHoverSocketsHash = hash;
         }
         catch (Exception ex)
         {
-            LogPerfHookErrorThrottled(nameof(BoardHandleCardHoversPrefix), ex);
+            LogPerfHookErrorThrottled(nameof(BoardHandleCardHoversPrefixGeneric), ex);
         }
         return true;
     }
@@ -1243,7 +1335,9 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
             int curSection = _cardGetBoardSection(__instance);
             Vector3 curOffset = _cardGetSocketOffset(__instance);
             object moveSeq = _cardGetMoveSequence?.Invoke(__instance);
-            string seqId = moveSeq != null ? (_tweenStringIdField?.GetValue(moveSeq) as string) : null;
+            string seqId = moveSeq != null
+                ? (_tweenGetStringId != null ? _tweenGetStringId(moveSeq) : _tweenStringIdField?.GetValue(moveSeq) as string)
+                : null;
 
             if (_itemHoverVisualStates.TryGetValue(id, out var prev)
                 && prev.IsHovered
@@ -1306,7 +1400,9 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
             Vector3 scaleDest = _cardGetScaleDestination(__instance);
             bool isHovering = _cardGetIsHovering(__instance);
             object moveSeq = _cardGetMoveSequence?.Invoke(__instance);
-            string seqId = moveSeq != null ? (_tweenStringIdField?.GetValue(moveSeq) as string) : null;
+            string seqId = moveSeq != null
+                ? (_tweenGetStringId != null ? _tweenGetStringId(moveSeq) : _tweenStringIdField?.GetValue(moveSeq) as string)
+                : null;
 
             Vector3 targetBackPos = curSection == _storageSectionValue
                 ? curOffset + new Vector3(0f, 0.08f, 0f)
@@ -1385,8 +1481,8 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         try
         {
             if (!OptSceneIncrementalGc) return;
-            // 战斗态收紧至 1.5ms 保护 1% Low 帧率，大厅/商店放宽至 3ms
-            GarbageCollector.incrementalTimeSliceNanoseconds = inCombat ? 1_500_000UL : 3_000_000UL;
+            // 战斗态收紧至 1.5ms，非战斗态保持 2.0ms（与 boot.config gc-max-time-slice=2 一致，绝不回退至 3ms）
+            GarbageCollector.incrementalTimeSliceNanoseconds = inCombat ? 1_500_000UL : 2_000_000UL;
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("PerfOptimizerModule:L1391", diagEx); }
     }
@@ -1405,15 +1501,19 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         // 2. 驱逐未被引用的自定义卡图缓存
         CardTextureCache.Instance.EvictUnreferencedOnSceneChange();
 
-        // 3. Resources.UnloadUnusedAssets 严格节流（至少间隔 60 秒且仅限切主大厅）
+        // 3. 切场景默认不再自动调用 Resources.UnloadUnusedAssets()（实测引发 34~107ms 主线程 STW 冻结）；
+        // 仅在手动点击清理（force=true）或托管堆超过 1536MB 且冷却 ≥120s 时才触发
         float now = Time.unscaledTime;
-        if (force || now - _lastUnloadAssetsTime >= 60f)
+        bool highMemFallback = !force
+            && (now - _lastUnloadAssetsTime >= 120f)
+            && (GC.GetTotalMemory(false) > 1536L * 1024L * 1024L);
+        if (force || highMemFallback)
         {
             _lastUnloadAssetsTime = now;
             try
             {
                 _ = Resources.UnloadUnusedAssets();
-                BazaarLauncherPlugin.Log?.LogInfo("[PerfOptimizer] 已在切场景安全空窗触发温和增量 GC 与未使用资源清理");
+                BazaarLauncherPlugin.Log?.LogInfo("[PerfOptimizer] 已触发未使用资源清理（" + (force ? "手动请求" : "高内存保护") + "）");
             }
             catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("PerfOptimizerModule:L1418", diagEx); }
         }
@@ -1591,19 +1691,26 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
                 _hudText.font = uiFont;
             }
 
-            var snap = _owner.GetLatestSnapshot();
+            // 零分配直接格式化内部遥测字段，彻底消除 GetLatestSnapshot() 对象创建、SceneManager.GetActiveScene().name 与 double.ToString 托管堆分配
+            int fpsInt = Math.Max(0, (int)Math.Round(_owner._currentFps));
+            int lowInt = Math.Max(0, (int)Math.Round(_owner._onePercentLowFps));
+            int msTenths = Math.Max(0, (int)Math.Round(_owner._avgFrameTimeMs * 10.0));
+            int heapMb = Math.Max(0, (int)Math.Round(_owner._managedHeapMb));
+            long pingMs = _owner.CurrentPingMs;
+            int activeVfx = _owner.ActiveVfxCount;
+
             _sb.Clear();
-            _sb.Append("FPS ").Append(snap.Fps.ToString("0"))
-               .Append(" | 1%Low ").Append(snap.OnePercentLowFps.ToString("0"))
-               .Append(" | ").Append(snap.FrameTimeMs.ToString("0.0")).Append("ms")
-               .Append(" | 堆 ").Append(snap.ManagedHeapMb.ToString("0")).Append("MB");
-            if (snap.PingMs >= 0)
+            _sb.Append("FPS ").Append(fpsInt)
+               .Append(" | 1%Low ").Append(lowInt)
+               .Append(" | ").Append(msTenths / 10).Append('.').Append(msTenths % 10).Append("ms")
+               .Append(" | 堆 ").Append(heapMb).Append("MB");
+            if (pingMs >= 0)
             {
-                _sb.Append(" | Ping ").Append(snap.PingMs).Append("ms");
+                _sb.Append(" | Ping ").Append(pingMs).Append("ms");
             }
-            if (snap.ActiveVfxCount > 0)
+            if (activeVfx > 0)
             {
-                _sb.Append(" | VFX ").Append(snap.ActiveVfxCount);
+                _sb.Append(" | VFX ").Append(activeVfx);
             }
             _hudText.SetText(_sb);
         }

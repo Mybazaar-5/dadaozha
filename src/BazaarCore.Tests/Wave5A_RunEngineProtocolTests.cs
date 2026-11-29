@@ -166,7 +166,19 @@ public sealed class Wave5A_RunEngineProtocolTests
     {
         var method = target.GetType().GetMethod(methodName, BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(method);
-        method!.Invoke(target, args);
+        var parms = method!.GetParameters();
+        object?[] finalArgs = args;
+        if (args.Length < parms.Length)
+        {
+            finalArgs = new object?[parms.Length];
+            Array.Copy(args, finalArgs, args.Length);
+            for (int i = args.Length; i < parms.Length; i++)
+            {
+                Assert.True(parms[i].HasDefaultValue, $"Missing required parameter '{parms[i].Name}' for {methodName}");
+                finalArgs[i] = parms[i].DefaultValue;
+            }
+        }
+        method.Invoke(target, finalArgs);
     }
 
     // ──────────────────────────────────────────────────────────────────────────

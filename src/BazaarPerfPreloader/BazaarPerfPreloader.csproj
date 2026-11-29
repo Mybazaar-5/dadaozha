@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>BazaarPerfPreloader</AssemblyName>
+    <RootNamespace>BazaarPerfPreloader</RootNamespace>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);MSB3277</NoWarn>
+
+    <!-- BepInExCore 零硬编码探测链（与 BazaarLauncher.csproj 完全一致） -->
+    <BepInExCore Condition="'$(BepInExCore)'=='' And '$(BAZAAR_BEPINEX_CORE)'!=''">$(BAZAAR_BEPINEX_CORE)</BepInExCore>
+    <BepInExCore Condition="'$(BepInExCore)'=='' And Exists('$(MSBuildThisFileDirectory)..\..\ext\bepinex\extracted\BepInEx\core\BepInEx.dll')">$(MSBuildThisFileDirectory)..\..\ext\bepinex\extracted\BepInEx\core</BepInExCore>
+    <BepInExCore Condition="'$(BepInExCore)'=='' And Exists('$(MSBuildThisFileDirectory)..\..\..\..\ext\bepinex\extracted\BepInEx\core\BepInEx.dll')">$(MSBuildThisFileDirectory)..\..\..\..\ext\bepinex\extracted\BepInEx\core</BepInExCore>
+    <BepInExCore Condition="'$(BepInExCore)'==''">$(MSBuildThisFileDirectory)..\..\ext\bepinex\extracted\BepInEx\core</BepInExCore>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="BepInEx">
+      <HintPath>$(BepInExCore)\BepInEx.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Mono.Cecil">
+      <HintPath>$(BepInExCore)\Mono.Cecil.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Mono.Cecil.Rocks" Condition="Exists('$(BepInExCore)\Mono.Cecil.Rocks.dll')">
+      <HintPath>$(BepInExCore)\Mono.Cecil.Rocks.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

@@ -76,8 +76,44 @@
     <Reference Include="UnityEngine.ImageConversionModule"><HintPath>$(ManagedDir)\UnityEngine.ImageConversionModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.ScreenCaptureModule"><HintPath>$(ManagedDir)\UnityEngine.ScreenCaptureModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="BazaarGameShared"><HintPath>$(ManagedDir)\BazaarGameShared.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="TheBazaarRuntime" Condition="Exists('$(ManagedDir)\TheBazaarRuntime.dll')"><HintPath>$(ManagedDir)\TheBazaarRuntime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="BazaarGameClient" Condition="Exists('$(ManagedDir)\BazaarGameClient.dll')"><HintPath>$(ManagedDir)\BazaarGameClient.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="BazaarBattleService" Condition="Exists('$(ManagedDir)\BazaarBattleService.dll')"><HintPath>$(ManagedDir)\BazaarBattleService.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Coffee.SoftMaskForUGUI" Condition="Exists('$(ManagedDir)\Coffee.SoftMaskForUGUI.dll')"><HintPath>$(ManagedDir)\Coffee.SoftMaskForUGUI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="DOTween" Condition="Exists('$(ManagedDir)\DOTween.dll')"><HintPath>$(ManagedDir)\DOTween.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="DOTweenRuntime" Condition="Exists('$(ManagedDir)\DOTweenRuntime.dll')"><HintPath>$(ManagedDir)\DOTweenRuntime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.PhysicsModule" Condition="Exists('$(ManagedDir)\UnityEngine.PhysicsModule.dll')"><HintPath>$(ManagedDir)\UnityEngine.PhysicsModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ParticleSystemModule" Condition="Exists('$(ManagedDir)\UnityEngine.ParticleSystemModule.dll')"><HintPath>$(ManagedDir)\UnityEngine.ParticleSystemModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.RenderPipelines.Universal.Runtime" Condition="Exists('$(ManagedDir)\Unity.RenderPipelines.Universal.Runtime.dll')"><HintPath>$(ManagedDir)\Unity.RenderPipelines.Universal.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.RenderPipelines.Core.Runtime" Condition="Exists('$(ManagedDir)\Unity.RenderPipelines.Core.Runtime.dll')"><HintPath>$(ManagedDir)\Unity.RenderPipelines.Core.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Gilzoide.SqliteNet" Condition="Exists('$(ManagedDir)\Gilzoide.SqliteNet.dll')"><HintPath>$(ManagedDir)\Gilzoide.SqliteNet.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.AudioModule" Condition="Exists('$(ManagedDir)\UnityEngine.AudioModule.dll')"><HintPath>$(ManagedDir)\UnityEngine.AudioModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CrashReportingModule" Condition="Exists('$(ManagedDir)\UnityEngine.CrashReportingModule.dll')"><HintPath>$(ManagedDir)\UnityEngine.CrashReportingModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.Profiling.Core" Condition="Exists('$(ManagedDir)\Unity.Profiling.Core.dll')"><HintPath>$(ManagedDir)\Unity.Profiling.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.Addressables" Condition="Exists('$(ManagedDir)\Unity.Addressables.dll')"><HintPath>$(ManagedDir)\Unity.Addressables.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.ResourceManager" Condition="Exists('$(ManagedDir)\Unity.ResourceManager.dll')"><HintPath>$(ManagedDir)\Unity.ResourceManager.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.AnimationModule" Condition="Exists('$(ManagedDir)\UnityEngine.AnimationModule.dll')"><HintPath>$(ManagedDir)\UnityEngine.AnimationModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UnityWebRequestModule" Condition="Exists('$(ManagedDir)\UnityEngine.UnityWebRequestModule.dll')"><HintPath>$(ManagedDir)\UnityEngine.UnityWebRequestModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.InputSystem" Condition="Exists('$(ManagedDir)\Unity.InputSystem.dll')"><HintPath>$(ManagedDir)\Unity.InputSystem.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="FMODUnity" Condition="Exists('$(ManagedDir)\FMODUnity.dll')"><HintPath>$(ManagedDir)\FMODUnity.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Steamworks"><HintPath>$(ManagedDir)\com.rlabrecque.steamworks.net.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="MessagePack"><HintPath>$(ManagedDir)\MessagePack.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Newtonsoft.Json"><HintPath>$(ManagedDir)\Newtonsoft.Json.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
+
+  <!-- 解决 BazaarGameClient 与 BazaarGameShared 同时暴露 public System.Runtime.CompilerServices.IsExternalInit 导致的 CS8356 冲突 -->
+  <Target Name="GenerateLocalIsExternalInit" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_IsExternalInitFile>$(IntermediateOutputPath)IsExternalInit.g.cs</_IsExternalInitFile>
+    </PropertyGroup>
+    <WriteLinesToFile
+      File="$(_IsExternalInitFile)"
+      Lines="namespace System.Runtime.CompilerServices { internal static class IsExternalInit {} }"
+      Overwrite="true"
+      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_IsExternalInitFile)" />
+      <FileWrites Include="$(_IsExternalInitFile)" />
+    </ItemGroup>
+  </Target>
 </Project>

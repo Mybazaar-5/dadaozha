@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""
+The Bazaar 自建服远端 Linux 自动热更脚本（100% 脱敏，所有环境参数从 ~/.bazaar-deploy.json 读取）。
+
+执行流程：
+1. 读取本机私有配置文件 ~/.bazaar-deploy.json（或 --config 指定路径）；
+2. 在远端备份 state/bazaar.db 至 <installRoot>/backups/；
+3. 上传 dist/bazaar-server.tar.gz 与最新客户端热更载荷（BazaarLauncher.dll / BazaarModSdk.dll / BepInEx/patchers/BazaarPerfPreloader.dll）；
+4. 按配置同步 dist/data/ 增量数据文件（及可选 GameData.db / ghost_pool_balanced.jsonl）；
+5. 停止 systemd 服务 → 清理旧 wwwroot/ 与 *.pdb → 解压新服务端 → 清理历史废弃 7 个 JSON → 重启服务；
+6. 校验远端 /healthz（ok=true, hero8Items>=187, leechesStartingTier=Silver）与 /api/client-update/manifest 哈希一致。
+"""
+
+import argparse
+import hashlib
+import json
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+
+LEGACY_JSONS = [
+    "cards.json",
+    "monsters.json",
+    "levelups.json",
+    "gamemodes.json",
+    "seasons.json",
+    "challenges.json",
+    "tooltips.json",
+]
+
+
+def find_repo_root() -> Path:
+    here = Path(__file__).resolve()
+    for p in [here] + list(here.parents):
+        if (p / "Bazaar.sln").is_file() and (p / "Directory.Build.props").is_file():
+            return p
+    return Path.cwd().resolve()
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def run_capture(cmd: list[str]) -> str:
+    print(f"[RUN] {' '.join(cmd)}")
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.stdout.strip():
+        print(res.stdout.strip())
+    if res.returncode != 0:
+        if res.stderr.strip():
+            print(res.stderr.strip(), file=sys.stderr)
+        raise RuntimeError(f"命令失败 (exit={res.returncode})")
+    return res.stdout
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="远端 Linux 自建服热更与健康校验脚本")
+    parser.add_argument("--config", default=str(Path.home() / ".bazaar-deploy.json"), help="本机私有部署配置路径")
+    parser.add_argument("--tag", default="", help="本次发版标签（用于备份命名）")
+    parser.add_argument("--sync-gamedata", action="store_true", help="强制同步 GameData.db（大文件 ~45MB）")
+    parser.add_argument("--sync-ghosts", action="store_true", help="强制同步 ghost_pool_balanced.jsonl（大文件 ~68MB）")
+    args = parser.parse_args()
+
+    cfg_path = Path(args.config)
+    if not cfg_path.is_file():
+        print(f"[SKIP] 未找到本机私有部署配置: {cfg_path}")
+        return 2
+
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    host = cfg["host"]
+    port = int(cfg.get("port", 22))
+    user = cfg["user"]
+    key_file = cfg["identityFile"]
+    install_root = cfg["installRoot"].rstrip("/")
+    payload_subdir = cfg.get("payloadSubdir", "payload").strip("/")
+    service_name = cfg.get("serviceName", "bazaar")
+    health_url = cfg.get("healthUrl", "http://127.0.0.1:8080/healthz")
+    sync_gamedata = args.sync_gamedata or bool(cfg.get("syncGameData", False))
+    sync_ghosts = args.sync_ghosts or bool(cfg.get("syncGhosts", False))
+    clean_legacy = bool(cfg.get("cleanLegacyJsonExports", True))
+    extra_data_files = list(cfg.get("syncDataFiles", ["valid_card_ids.json", "translations/custom_zh_overlay.json"]))
+
+    root = find_repo_root()
+    dist = root / "dist"
+    tar_path = dist / "bazaar-server.tar.gz"
+    payload_root = dist / "client/payload"
+    for req_file in [
+        tar_path,
+        payload_root / "BazaarLauncher.dll",
+        payload_root / "BazaarModSdk.dll",
+        payload_root / "BepInEx/patchers/BazaarPerfPreloader.dll",
+    ]:
+        if not req_file.is_file():
+            raise FileNotFoundError(f"缺少待上传产物: {req_file}")
+
+    ssh_base = ["ssh", "-i", key_file, "-p", str(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", f"{user}@{host}"]
+    scp_base = ["scp", "-i", key_file, "-P", str(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    tag_part = f"-{args.tag}" if args.tag else ""
+    q_root = shlex.quote(install_root)
+    q_payload = shlex.quote(f"{install_root}/{payload_subdir}")
+    q_svc = shlex.quote(service_name)
+
+    # 1. Pre-check & backup remote state DB + ensure dirs
+    print("[1/5] 备份远端数据库并准备目标目录...")
+    backup_cmd = (
+        f"mkdir -p {q_root}/backups {q_root}/server {q_root}/data/translations {q_payload}/BepInEx/patchers && "
+        f"if [ -f {q_root}/state/bazaar.db ]; then "
+        f"cp -p {q_root}/state/bazaar.db {q_root}/backups/bazaar.db.pre{tag_part}-{stamp}; "
+        f"echo 'Backed up state/bazaar.db'; "
+        f"fi"
+    )
+    run_capture(ssh_base + [backup_cmd])
+
+    # 2. Upload server archive & 3 client update DLLs
+    print("[2/5] 上传服务端压缩包与最新客户端热更载荷...")
+    run_capture(scp_base + [str(tar_path), f"{user}@{host}:/tmp/bazaar-server-deploy.tar.gz"])
+    run_capture(scp_base + [
+        str(payload_root / "BazaarLauncher.dll"),
+        str(payload_root / "BazaarModSdk.dll"),
+        f"{user}@{host}:{install_root}/{payload_subdir}/",
+    ])
+    run_capture(scp_base + [
+        str(payload_root / "BepInEx/patchers/BazaarPerfPreloader.dll"),
+        f"{user}@{host}:{install_root}/{payload_subdir}/BepInEx/patchers/",
+    ])
+
+    # 3. Sync authoritative data files (check remote sha256 first for large files)
+    print("[3/5] 同步权威数据文件...")
+    data_list = list(extra_data_files)
+    if sync_gamedata and "GameData.db" not in data_list:
+        data_list.append("GameData.db")
+    if sync_ghosts and "ghost_pool_balanced.jsonl" not in data_list:
+        data_list.append("ghost_pool_balanced.jsonl")
+
+    for rel in data_list:
+        rel_posix = rel.replace("\\", "/").lstrip("/")
+        local_f = dist / "data" / rel_posix
+        if not local_f.is_file():
+            print(f"  [WARN] 跳过不存在的本地数据文件: {local_f}")
+            continue
+        local_hash = sha256_file(local_f)
+        remote_f = f"{install_root}/data/{rel_posix}"
+        out = run_capture(ssh_base + [f"sha256sum {shlex.quote(remote_f)} 2>/dev/null | awk '{{print toupper($1)}}' || true"]).strip()
+        if out == local_hash:
+            print(f"  [SKIP] 远端 {rel_posix} 哈希已最新 ({local_hash[:12]}...)")
+            continue
+        run_capture(scp_base + [str(local_f), f"{user}@{host}:{remote_f}"])
+        print(f"  [SYNC] 已更新远端 {rel_posix}")
+
+    # 4. Stop service, extract new server, clean legacy JSONs, restart
+    print("[4/5] 停服替换服务端二进制、清理旧版废弃 JSON 并重启服务...")
+    clean_clause = ""
+    if clean_legacy:
+        legacy_paths = " ".join(shlex.quote(f"{install_root}/data/{name}") for name in LEGACY_JSONS)
+        clean_clause = f"rm -f {legacy_paths} && "
+
+    swap_cmd = (
+        f"sudo systemctl stop {q_svc} && "
+        f"rm -rf {q_root}/server/wwwroot {q_root}/server/*.pdb && "
+        f"tar -xzf /tmp/bazaar-server-deploy.tar.gz -C {q_root}/server && "
+        f"chmod +x {q_root}/server/BazaarServer && "
+        f"rm -f /tmp/bazaar-server-deploy.tar.gz && "
+        f"{clean_clause}"
+        f"sudo systemctl start {q_svc}"
+    )
+    run_capture(ssh_base + [swap_cmd])
+
+    # 5. Wait & verify /healthz + /api/client-update/manifest
+    print("[5/5] 校验远端 /healthz 与 /api/client-update/manifest...")
+    health = None
+    for _ in range(25):
+        time.sleep(1)
+        try:
+            raw = run_capture(ssh_base + [f"curl -fsS {shlex.quote(health_url)}"]).strip()
+            health = json.loads(raw)
+            if health.get("ok") is True:
+                break
+        except Exception:
+            pass
+    if not health or health.get("ok") is not True:
+        raise RuntimeError("远端 /healthz 健康校验失败！")
+
+    if health.get("leechesStartingTier") != "Silver":
+        raise RuntimeError(f"远端 leechesStartingTier 异常: {health.get('leechesStartingTier')}")
+    if (health.get("hero8Items") or 0) < 187:
+        raise RuntimeError(f"远端 hero8Items 异常: {health.get('hero8Items')}")
+
+    manifest_url = health_url.rsplit("/healthz", 1)[0] + "/api/client-update/manifest"
+    raw_m = run_capture(ssh_base + [f"curl -fsS {shlex.quote(manifest_url)}"]).strip()
+    manifest = json.loads(raw_m)
+    files_map = {(f.get("targetPath") or "").replace("\\", "/"): (f.get("sha256") or "").upper() for f in manifest.get("files", [])}
+
+    expected = {
+        "BepInEx/plugins/BazaarLauncher.dll": sha256_file(payload_root / "BazaarLauncher.dll"),
+        "BepInEx/plugins/BazaarModSdk.dll": sha256_file(payload_root / "BazaarModSdk.dll"),
+        "BepInEx/patchers/BazaarPerfPreloader.dll": sha256_file(payload_root / "BepInEx/patchers/BazaarPerfPreloader.dll"),
+    }
+    for k, exp_h in expected.items():
+        got_h = files_map.get(k)
+        if got_h != exp_h:
+            raise RuntimeError(f"远端 manifest 哈希不一致 {k}: got={got_h}, expected={exp_h}")
+        print(f"  [PASS] manifest {k}: {got_h}")
+
+    print(f"[PASS] 远端服务更新并校验通过！serverVersion={manifest.get('serverVersion')}, hero8Items={health.get('hero8Items')}, leechesStartingTier={health.get('leechesStartingTier')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

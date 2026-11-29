@@ -275,6 +275,11 @@ public sealed class StandaloneServerHost : IDisposable
         }
     }
 
+    private static readonly HttpClient HealthzHttpClient = new()
+    {
+        Timeout = TimeSpan.FromSeconds(2)
+    };
+
     /// <summary>
     /// 请求 http://127.0.0.1:{port}/healthz 并校验其 JSON 指纹是否确为 BazaarServer。
     /// </summary>
@@ -282,8 +287,7 @@ public sealed class StandaloneServerHost : IDisposable
     {
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-            using var resp = await http.GetAsync($"http://127.0.0.1:{port}/healthz", cancellationToken);
+            using var resp = await HealthzHttpClient.GetAsync($"http://127.0.0.1:{port}/healthz", cancellationToken);
             if (!resp.IsSuccessStatusCode)
             {
                 return false;
@@ -449,44 +453,57 @@ public sealed class StandaloneServerHost : IDisposable
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 "AppData", "LocalLow", "Tempo Storm", "The Bazaar");
 
-        // 1. 补齐 4 个原版共享 DLL 到 server\（并顺便补齐同级 server-linux\）
+        // 1. 补齐与增量更新 4 个原版共享 DLL 到 server\（并顺便同步同级 server-linux\）
         int copiedDlls = 0;
         var missingDlls = RequiredVanillaServerDlls
             .Where(dll => !IsNonEmptyFile(Path.Combine(fullServerDir, dll)))
             .ToList();
 
-        if (missingDlls.Count > 0)
+        if (missingDlls.Count > 0 && (string.IsNullOrWhiteSpace(managedDir) || !Directory.Exists(managedDir)))
         {
-            if (string.IsNullOrWhiteSpace(managedDir) || !Directory.Exists(managedDir))
-            {
-                string err =
-                    $"本地单机服务端缺少原版游戏共享库（{string.Join(" / ", missingDlls)}），" +
-                    "且未能自动定位《The Bazaar》Steam 游戏目录（需包含 TheBazaar_Data\\Managed）。\n" +
-                    "请先在启动器下方选择正确的 Steam 官方测试服（PTR）安装目录后重试。";
-                log?.Invoke($"[错误] {err}");
-                return new VanillaAssetProvisionResult(false, 0, false, false, 0, err);
-            }
-
-            foreach (string dll in missingDlls)
-            {
-                string src = Path.Combine(managedDir, dll);
-                if (!IsNonEmptyFile(src))
-                {
-                    string err =
-                        $"游戏目录中缺少原版共享库 {dll}（已检查：{managedDir}）。\n" +
-                        "请先在 Steam 库中确认《The Bazaar》已切换至官方测试服（PTR）并完成游戏文件完整性验证。";
-                    log?.Invoke($"[错误] {err}");
-                    return new VanillaAssetProvisionResult(false, copiedDlls, false, false, 0, err);
-                }
-
-                CopyFileAtomically(src, Path.Combine(fullServerDir, dll));
-                copiedDlls++;
-            }
-
-            log?.Invoke($"[自动提取] 已从本机游戏目录自动补齐 {copiedDlls} 个原版服务端共享库至 {fullServerDir}。");
+            string err =
+                $"本地单机服务端缺少原版游戏共享库（{string.Join(" / ", missingDlls)}），" +
+                "且未能自动定位《The Bazaar》Steam 游戏目录（需包含 TheBazaar_Data\\Managed）。\n" +
+                "请先在启动器下方选择正确的 Steam 官方测试服（PTR）安装目录后重试。";
+            log?.Invoke($"[错误] {err}");
+            return new VanillaAssetProvisionResult(false, 0, false, false, 0, err);
         }
 
-        // 若同级存在 server-linux\ 目录，也顺便补齐缺失的 4 个共享 DLL，方便用户后续部署 Linux 服
+        if (!string.IsNullOrWhiteSpace(managedDir) && Directory.Exists(managedDir))
+        {
+            foreach (string dll in RequiredVanillaServerDlls)
+            {
+                string src = Path.Combine(managedDir, dll);
+                string dst = Path.Combine(fullServerDir, dll);
+                bool dstExists = IsNonEmptyFile(dst);
+
+                if (!IsNonEmptyFile(src))
+                {
+                    if (!dstExists)
+                    {
+                        string err =
+                            $"游戏目录中缺少原版共享库 {dll}（已检查：{managedDir}）。\n" +
+                            "请先在 Steam 库中确认《The Bazaar》已切换至官方测试服（PTR）并完成游戏文件完整性验证。";
+                        log?.Invoke($"[错误] {err}");
+                        return new VanillaAssetProvisionResult(false, copiedDlls, false, false, 0, err);
+                    }
+                    continue;
+                }
+
+                if (NeedsFileSync(src, dst))
+                {
+                    CopyFileAtomically(src, dst);
+                    copiedDlls++;
+                }
+            }
+
+            if (copiedDlls > 0)
+            {
+                log?.Invoke($"[自动提取] 已从本机游戏目录同步 {copiedDlls} 个原版服务端共享库至 {fullServerDir}。");
+            }
+        }
+
+        // 若同级存在 server-linux\ 目录，也顺便同步缺失或已更新的 4 个共享 DLL，方便用户后续部署 Linux 服
         try
         {
             string? pkgRoot = Directory.GetParent(fullServerDir)?.FullName;
@@ -499,7 +516,7 @@ public sealed class StandaloneServerHost : IDisposable
                     {
                         string dst = Path.Combine(linuxDir, dll);
                         string src = Path.Combine(managedDir, dll);
-                        if (!IsNonEmptyFile(dst) && IsNonEmptyFile(src))
+                        if (NeedsFileSync(src, dst))
                         {
                             CopyFileAtomically(src, dst);
                         }
@@ -512,7 +529,7 @@ public sealed class StandaloneServerHost : IDisposable
             // 顺带同步 server-linux 失败不影响 Windows 单机服启动
         }
 
-        // 2. 补齐 data\GameData.db 与 data\GameData.db.zip
+        // 2. 补齐与增量更新 data\GameData.db 与 data\GameData.db.zip
         string targetDbPath = Path.Combine(fullDataDir, "GameData.db");
         string targetZipPath = Path.Combine(fullDataDir, "GameData.db.zip");
         bool extractedDb = false;
@@ -534,77 +551,80 @@ public sealed class StandaloneServerHost : IDisposable
             zipCandidates.Add(Path.Combine(streamingDir, "GameData.db.zip"));
         }
 
-        if (!IsNonEmptyFile(targetDbPath))
+        string? foundDb = dbCandidates.FirstOrDefault(IsNonEmptyFile);
+        string? foundZip = zipCandidates.FirstOrDefault(IsNonEmptyFile);
+
+        if (!string.IsNullOrWhiteSpace(foundDb))
         {
-            string? foundDb = dbCandidates.FirstOrDefault(IsNonEmptyFile);
-            if (!string.IsNullOrWhiteSpace(foundDb))
+            if (NeedsFileSync(foundDb, targetDbPath))
             {
                 CopyFileAtomically(foundDb, targetDbPath);
                 extractedDb = true;
-                log?.Invoke($"[自动提取] 已从本机缓存补齐 GameData.db（来源：{foundDb}）。");
+                log?.Invoke($"[自动提取] 已从本机缓存同步 GameData.db（来源：{foundDb}）。");
             }
-            else
+        }
+        else if (!string.IsNullOrWhiteSpace(foundZip))
+        {
+            if (NeedsZipEntryExtract(foundZip, "GameData.db", targetDbPath))
             {
-                string? foundZip = zipCandidates.FirstOrDefault(IsNonEmptyFile);
-                if (!string.IsNullOrWhiteSpace(foundZip))
+                if (!TryExtractGameDataDbFromZip(foundZip, targetDbPath))
                 {
-                    if (!TryExtractGameDataDbFromZip(foundZip, targetDbPath))
-                    {
-                        string err = $"无法从 {foundZip} 中解压 GameData.db，请检查游戏文件完整性后重试。";
-                        log?.Invoke($"[错误] {err}");
-                        return new VanillaAssetProvisionResult(false, copiedDlls, false, false, 0, err);
-                    }
-                    extractedDb = true;
-                    log?.Invoke($"[自动提取] 已从 {foundZip} 自动解压补齐 GameData.db。");
-                }
-                else
-                {
-                    string err =
-                        "本地单机服务端缺少原版数据库 GameData.db，且未在本机游戏目录（StreamingAssets\\GameData.db.zip）或 LocalLow 缓存中找到。\n" +
-                        "请先在启动器下方选择正确的《The Bazaar》Steam PTR 游戏目录，或先通过 Steam 启动一次官方客户端后重试。";
+                    string err = $"无法从 {foundZip} 中解压 GameData.db，请检查游戏文件完整性后重试。";
                     log?.Invoke($"[错误] {err}");
                     return new VanillaAssetProvisionResult(false, copiedDlls, false, false, 0, err);
                 }
+                extractedDb = true;
+                log?.Invoke($"[自动提取] 已从 {foundZip} 自动解压同步 GameData.db。");
             }
         }
-
-        if (!IsNonEmptyFile(targetZipPath))
+        else if (!IsNonEmptyFile(targetDbPath))
         {
-            string? foundZip = zipCandidates.FirstOrDefault(IsNonEmptyFile);
-            if (!string.IsNullOrWhiteSpace(foundZip))
+            string err =
+                "本地单机服务端缺少原版数据库 GameData.db，且未在本机游戏目录（StreamingAssets\\GameData.db.zip）或 LocalLow 缓存中找到。\n" +
+                "请先在启动器下方选择正确的《The Bazaar》Steam PTR 游戏目录，或先通过 Steam 启动一次官方客户端后重试。";
+            log?.Invoke($"[错误] {err}");
+            return new VanillaAssetProvisionResult(false, copiedDlls, false, false, 0, err);
+        }
+
+        if (!string.IsNullOrWhiteSpace(foundZip))
+        {
+            if (NeedsFileSync(foundZip, targetZipPath))
             {
                 CopyFileAtomically(foundZip, targetZipPath);
                 copiedZip = true;
             }
-            else if (IsNonEmptyFile(targetDbPath))
+        }
+        else if (IsNonEmptyFile(targetDbPath) && (!IsNonEmptyFile(targetZipPath) || extractedDb))
+        {
+            try
             {
-                try
-                {
-                    CreateGameDataZipAtomically(targetDbPath, targetZipPath);
-                    copiedZip = true;
-                }
-                catch
-                {
-                    // GameData.db.zip 为客户端可选缓存包，生成失败不阻塞单机服启动
-                }
+                CreateGameDataZipAtomically(targetDbPath, targetZipPath);
+                copiedZip = true;
+            }
+            catch
+            {
+                // GameData.db.zip 为客户端可选缓存包，生成失败不阻塞单机服启动
             }
         }
 
-        // 3. 补齐 data\translations\*.bytes（优先 ptr\cache\translations，次选 prod\cache\translations 与 StreamingAssets）
+        // 3. 补齐与增量更新 data\translations\*.bytes
+        //    按纯度优先级收集源：优先纯净 prod\cache\translations -> StreamingAssets 原版内置 -> 最后回退 ptr\cache\translations
+        //    防止自建服动态叠加过 overlay 的 ptr\cache\zh-CN.bytes 反向污染基础官库
         int copiedTranslations = 0;
         string targetTransDir = Path.Combine(fullDataDir, "translations");
         Directory.CreateDirectory(targetTransDir);
 
         var transSearchDirs = new List<(string Dir, SearchOption Option)>
         {
-            (Path.Combine(localLowRoot, "ptr", "cache", "translations"), SearchOption.TopDirectoryOnly),
             (Path.Combine(localLowRoot, "prod", "cache", "translations"), SearchOption.TopDirectoryOnly)
         };
         if (!string.IsNullOrWhiteSpace(streamingDir))
         {
             transSearchDirs.Add((streamingDir, SearchOption.AllDirectories));
         }
+        transSearchDirs.Add((Path.Combine(localLowRoot, "ptr", "cache", "translations"), SearchOption.TopDirectoryOnly));
 
+        var resolvedTransSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach ((string srcDir, SearchOption opt) in transSearchDirs)
         {
             if (!Directory.Exists(srcDir)) continue;
@@ -613,12 +633,11 @@ public sealed class StandaloneServerHost : IDisposable
                 foreach (string srcBytes in Directory.EnumerateFiles(srcDir, "*.bytes", opt))
                 {
                     string leaf = Path.GetFileName(srcBytes);
-                    if (string.IsNullOrWhiteSpace(leaf)) continue;
-                    string dstBytes = Path.Combine(targetTransDir, leaf);
-                    if (!IsNonEmptyFile(dstBytes) && IsNonEmptyFile(srcBytes))
+                    if (string.IsNullOrWhiteSpace(leaf) || !IsNonEmptyFile(srcBytes)) continue;
+                    // 高优先级纯净源一旦命中即锁定，低优先级缓存绝不覆写
+                    if (!resolvedTransSources.ContainsKey(leaf))
                     {
-                        CopyFileAtomically(srcBytes, dstBytes);
-                        copiedTranslations++;
+                        resolvedTransSources[leaf] = srcBytes;
                     }
                 }
             }
@@ -628,9 +647,19 @@ public sealed class StandaloneServerHost : IDisposable
             }
         }
 
+        foreach ((string leaf, string srcBytes) in resolvedTransSources)
+        {
+            string dstBytes = Path.Combine(targetTransDir, leaf);
+            if (NeedsFileSync(srcBytes, dstBytes))
+            {
+                CopyFileAtomically(srcBytes, dstBytes);
+                copiedTranslations++;
+            }
+        }
+
         if (copiedTranslations > 0)
         {
-            log?.Invoke($"[自动提取] 已从本机客户端自动补齐 {copiedTranslations} 个原版多语言数据包至 {targetTransDir}。");
+            log?.Invoke($"[自动提取] 已从本机客户端同步 {copiedTranslations} 个原版多语言数据包至 {targetTransDir}。");
         }
 
         string summary = (copiedDlls > 0 || extractedDb || copiedZip || copiedTranslations > 0)
@@ -680,6 +709,79 @@ public sealed class StandaloneServerHost : IDisposable
         }
     }
 
+    /// <summary>
+    /// 判定源文件是否需要覆盖同步到目标路径：目标缺失/为空、文件长度变化、或源 LastWriteTimeUtc 明显更新（&gt;1s）。
+    /// </summary>
+    private static bool NeedsFileSync(string srcPath, string dstPath)
+    {
+        try
+        {
+            var srcInfo = new FileInfo(srcPath);
+            if (!srcInfo.Exists || srcInfo.Length <= 0)
+            {
+                return false;
+            }
+
+            var dstInfo = new FileInfo(dstPath);
+            if (!dstInfo.Exists || dstInfo.Length <= 0)
+            {
+                return true;
+            }
+
+            if (srcInfo.Length != dstInfo.Length)
+            {
+                return true;
+            }
+
+            return srcInfo.LastWriteTimeUtc > dstInfo.LastWriteTimeUtc.AddSeconds(1);
+        }
+        catch
+        {
+            return !IsNonEmptyFile(dstPath);
+        }
+    }
+
+    /// <summary>
+    /// 判定压缩包内的指定文件是否需要重新解压覆盖目标文件（目标缺失、条目大小变化、或压缩包修改时间新于目标）。
+    /// </summary>
+    private static bool NeedsZipEntryExtract(string zipPath, string entryFileName, string dstPath)
+    {
+        try
+        {
+            var zipInfo = new FileInfo(zipPath);
+            if (!zipInfo.Exists || zipInfo.Length <= 0)
+            {
+                return false;
+            }
+
+            var dstInfo = new FileInfo(dstPath);
+            if (!dstInfo.Exists || dstInfo.Length <= 0)
+            {
+                return true;
+            }
+
+            if (zipInfo.LastWriteTimeUtc > dstInfo.LastWriteTimeUtc.AddSeconds(1))
+            {
+                return true;
+            }
+
+            using var archive = ZipFile.OpenRead(zipPath);
+            ZipArchiveEntry? entry = archive.Entries.FirstOrDefault(e =>
+                string.Equals(Path.GetFileName(e.FullName.Replace('\\', '/')), entryFileName, StringComparison.OrdinalIgnoreCase) &&
+                e.Length > 0);
+            if (entry == null)
+            {
+                return false;
+            }
+
+            return entry.Length != dstInfo.Length;
+        }
+        catch
+        {
+            return !IsNonEmptyFile(dstPath);
+        }
+    }
+
     private static void CopyFileAtomically(string srcPath, string dstPath)
     {
         string? parent = Path.GetDirectoryName(dstPath);
@@ -693,6 +795,11 @@ public sealed class StandaloneServerHost : IDisposable
         {
             File.Copy(srcPath, tmpPath, overwrite: true);
             File.Move(tmpPath, dstPath, overwrite: true);
+            try
+            {
+                File.SetLastWriteTimeUtc(dstPath, File.GetLastWriteTimeUtc(srcPath));
+            }
+            catch { }
         }
         finally
         {
@@ -813,6 +920,12 @@ public sealed class StandaloneServerHost : IDisposable
 
         string serverDir = Path.GetDirectoryName(serverExe)!;
         string dataDir = LocateDataDirectory(serverExe) ?? Path.GetFullPath(Path.Combine(serverDir, "..", "data"));
+
+        // 更新 DLL/GameData.db 前确保此前托管的单机服句柄已彻底停止，防止文件占用锁失败
+        if (IsManagedServerRunning)
+        {
+            StopManagedServer(log);
+        }
 
         VanillaAssetProvisionResult provision = EnsureVanillaRuntimeAssets(serverDir, dataDir, gameDir, localLowBazaarRoot: null, log: log);
         if (!provision.Ready)

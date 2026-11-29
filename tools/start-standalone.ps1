@@ -141,9 +141,10 @@ function Ensure-VanillaRuntimeAssets {
 
     $transDst = Join-Path $TargetDataRoot "translations"
     New-Item -ItemType Directory -Force -Path $transDst | Out-Null
+    # 翻译包优先取纯净官方 prod\cache\translations，再回退 ptr\cache（防止自建服动态合并后的 ptr 缓存固化为基础词库）
     foreach ($tDir in @(
-        (Join-Path $localLowRoot "ptr\cache\translations"),
         (Join-Path $localLowRoot "prod\cache\translations"),
+        (Join-Path $localLowRoot "ptr\cache\translations"),
         $streamingDir
     )) {
         if (-not (Test-Path -LiteralPath $tDir -PathType Container)) { continue }
@@ -244,6 +245,68 @@ function Ensure-ClientPluginInstalled {
             Copy-Item -LiteralPath $sdkSrc -Destination (Join-Path $pluginsDir "BazaarModSdk.dll") -Force
         }
     }
+
+    # 即使插件已存在，也按长度/时间戳增量同步最新 BazaarLauncher.dll 与 BazaarModSdk.dll（绝不触碰玩家 .cfg）
+    $pluginsDirAlways = Join-Path $TargetGameDir "BepInEx\plugins"
+    foreach ($pluginSpec in @(
+        @{
+            Name = "BazaarLauncher.dll"
+            Dst = $pluginPath
+            Candidates = @(
+                (Join-Path $payloadDir "BazaarLauncher.dll"),
+                (Join-Path $payloadDir "BepInEx\plugins\BazaarLauncher.dll")
+            )
+        },
+        @{
+            Name = "BazaarModSdk.dll"
+            Dst = $sdkPath
+            Candidates = @(
+                (Join-Path $payloadDir "BazaarModSdk.dll"),
+                (Join-Path $payloadDir "BepInEx\plugins\BazaarModSdk.dll")
+            )
+        }
+    )) {
+        $srcFile = $pluginSpec.Candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $srcFile) { continue }
+        New-Item -ItemType Directory -Force -Path $pluginsDirAlways | Out-Null
+        $needSync = -not (Test-Path -LiteralPath $pluginSpec.Dst -PathType Leaf)
+        if (-not $needSync) {
+            $srcInfo = Get-Item -LiteralPath $srcFile
+            $dstInfo = Get-Item -LiteralPath $pluginSpec.Dst
+            if ($srcInfo.Length -ne $dstInfo.Length -or $srcInfo.LastWriteTimeUtc -gt $dstInfo.LastWriteTimeUtc) {
+                $needSync = $true
+            }
+        }
+        if ($needSync) {
+            Copy-Item -LiteralPath $srcFile -Destination $pluginSpec.Dst -Force
+            Write-Host "[Standalone] Synced $($pluginSpec.Name) -> $($pluginSpec.Dst)" -ForegroundColor Green
+        }
+    }
+
+    # 同步部署 BepInEx 内存 IL 性能预加载补丁器 BazaarPerfPreloader.dll（存在构建产物或 payload 时自动同步）
+    $patchersDir = Join-Path $TargetGameDir "BepInEx\patchers"
+    $preloaderDst = Join-Path $patchersDir "BazaarPerfPreloader.dll"
+    $preloaderCandidates = @(
+        (Join-Path $RepoRoot "src\BazaarPerfPreloader\bin\Release\netstandard2.1\BazaarPerfPreloader.dll"),
+        (Join-Path $payloadDir "BepInEx\patchers\BazaarPerfPreloader.dll"),
+        (Join-Path $payloadDir "BazaarPerfPreloader.dll")
+    )
+    $preloaderSrc = $preloaderCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($preloaderSrc) {
+        New-Item -ItemType Directory -Force -Path $patchersDir | Out-Null
+        $needCopy = -not (Test-Path -LiteralPath $preloaderDst -PathType Leaf)
+        if (-not $needCopy) {
+            $srcInfo = Get-Item -LiteralPath $preloaderSrc
+            $dstInfo = Get-Item -LiteralPath $preloaderDst
+            if ($srcInfo.Length -ne $dstInfo.Length -or $srcInfo.LastWriteTimeUtc -gt $dstInfo.LastWriteTimeUtc) {
+                $needCopy = $true
+            }
+        }
+        if ($needCopy) {
+            Copy-Item -LiteralPath $preloaderSrc -Destination $preloaderDst -Force
+            Write-Host "[Standalone] Synced BazaarPerfPreloader.dll -> $preloaderDst" -ForegroundColor Green
+        }
+    }
 }
 
 function Update-LauncherConfigToLocal {
@@ -340,13 +403,43 @@ try {
     else {
         $csproj = Join-Path $repoRoot "src\BazaarServer\BazaarServer.csproj"
         $prebuiltExe = Join-Path $repoRoot "dist\server\BazaarServer.exe"
+        $prebuiltDll = Join-Path $repoRoot "dist\server\BazaarServer.dll"
         $binExe = Join-Path $repoRoot "src\BazaarServer\bin\Release\net8.0\BazaarServer.exe"
         $binDll = Join-Path $repoRoot "src\BazaarServer\bin\Release\net8.0\BazaarServer.dll"
 
         $serverFile = $null
         $serverArgs = ""
 
-        if (Test-Path $prebuiltExe) {
+        # 若处于源码工作区且未显式指定 -NoBuild，检测源码是否晚于 dist\server 预编译产物，防止修改源码后静默运行旧服务端
+        $preferSourceBuild = $false
+        if ((Test-Path $csproj) -and -not $NoBuild) {
+            if (-not (Test-Path $prebuiltExe)) {
+                $preferSourceBuild = $true
+            }
+            else {
+                $prebuiltStamp = if (Test-Path $prebuiltDll) { (Get-Item $prebuiltDll).LastWriteTimeUtc } else { (Get-Item $prebuiltExe).LastWriteTimeUtc }
+                $srcDirs = @(
+                    (Join-Path $repoRoot "src\BazaarCore"),
+                    (Join-Path $repoRoot "src\BazaarServer")
+                ) | Where-Object { Test-Path $_ }
+                $newerSrc = $null
+                foreach ($sd in $srcDirs) {
+                    $hit = Get-ChildItem -Path $sd -Recurse -File -ErrorAction SilentlyContinue |
+                        Where-Object {
+                            $_.FullName -notmatch '\\(bin|obj)\\' -and
+                            $_.Extension -in @('.cs', '.csproj', '.js', '.css', '.html', '.json') -and
+                            $_.LastWriteTimeUtc -gt $prebuiltStamp
+                        } | Select-Object -First 1
+                    if ($hit) { $newerSrc = $hit; break }
+                }
+                if ($newerSrc) {
+                    $preferSourceBuild = $true
+                    Write-Host "[Standalone] Detected source newer than dist\server ($($newerSrc.Name)); building latest BazaarServer..." -ForegroundColor Yellow
+                }
+            }
+        }
+
+        if ((Test-Path $prebuiltExe) -and -not $preferSourceBuild) {
             $serverFile = $prebuiltExe
         }
         elseif (Test-Path $csproj) {

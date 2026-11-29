@@ -76,6 +76,8 @@ public sealed class OutOfCombatBatchResult
     /// <summary>带可选 SpawnCount 覆盖的完整重掷请求明细（P1-17；与 RerollRequests 同步追加以保持向后兼容）。</summary>
     public List<(string RerollType, int? SpawnCount)> RerollEntries { get; } = new();
     public bool ExitSelectionRequested { get; set; }
+    /// <summary>P1-1：若调用方开启 captureAuraSnapshots，透传本次局外最终收敛光环快照，供 RunEngine 直接发射差量事件而无需重复重算第 3 遍光环。</summary>
+    public IReadOnlyList<AuraEngine.AuraEffectTargetsSnapshot>? FinalAuraSnapshots { get; set; }
 }
 
 /// <summary>
@@ -197,10 +199,10 @@ public static class OutOfCombatController
         }
 
         var newlyAdded = new List<CardInstance>();
-        foreach (var tpl in repo.CardsById.Values
-                     .Where(c => string.Equals(c.Type, "PlayerEffect", StringComparison.OrdinalIgnoreCase))
-                     .OrderBy(c => c.Id, StringComparer.OrdinalIgnoreCase))
+        var playerEffectTemplates = repo.PlayerEffects;
+        for (int i = 0; i < playerEffectTemplates.Count; i++)
         {
+            var tpl = playerEffectTemplates[i];
             if (string.Equals(tpl.Id, TournamentModePlayerEffectId, StringComparison.OrdinalIgnoreCase) && !includeTournamentMode)
                 continue;
             if (HeroConditionalRunStartEffectIds.Contains(tpl.Id))
@@ -240,14 +242,18 @@ public static class OutOfCombatController
         PlayerState player,
         GameDataRepository repo,
         CardInstance? activeEncounterCard = null,
-        IReadOnlyList<CardInstance>? selectionCards = null)
+        IReadOnlyList<CardInstance>? selectionCards = null,
+        bool captureAuraSnapshots = false)
     {
         var result = new OutOfCombatBatchResult();
         player.EnsureExclusionSetInitialized(repo.GameMode);
         var playerSnap = SnapshotPlayerAttributes(player);
         var cardsSnap = SnapshotOwnedCards(player);
 
-        var transitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards);
+        List<AuraEngine.AuraEffectTargetsSnapshot>? snapSink = captureAuraSnapshots ? new List<AuraEngine.AuraEffectTargetsSnapshot>() : null;
+        var transitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, snapSink);
+        if (captureAuraSnapshots)
+            result.FinalAuraSnapshots = snapSink ?? (IReadOnlyList<AuraEngine.AuraEffectTargetsSnapshot>)Array.Empty<AuraEngine.AuraEffectTargetsSnapshot>();
         if (transitions.Count > 0)
         {
             var visitedEnc = GetAttachedVisitedEncounters(player);
@@ -369,10 +375,11 @@ public static class OutOfCombatController
         CardInstance? activeEncounterCard = null,
         bool isFree = false,
         bool isFusion = false,
-        IReadOnlyList<CardInstance>? selectionCards = null)
+        IReadOnlyList<CardInstance>? selectionCards = null,
+        bool captureAuraSnapshots = false)
     {
         if (isFree)
-            return RecalculateOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards);
+            return RecalculateOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, captureAuraSnapshots);
 
         bool isOwned = player.Hand.Cards.Contains(boughtCard)
                     || player.Stash.Cards.Contains(boughtCard)
@@ -388,7 +395,8 @@ public static class OutOfCombatController
             isFusionUpgrade: isFusion,
             selectionCards: selectionCards,
             extraCardsForTrigger: extra,
-            activeEncounterCard: activeEncounterCard);
+            activeEncounterCard: activeEncounterCard,
+            captureAuraSnapshots: captureAuraSnapshots);
     }
 
     /// <summary>
@@ -407,7 +415,8 @@ public static class OutOfCombatController
         bool removeAfterTrigger = true,
         string? currentEncounterId = null,
         CardInstance? activeEncounterCard = null,
-        IReadOnlyList<CardInstance>? selectionCards = null)
+        IReadOnlyList<CardInstance>? selectionCards = null,
+        bool captureAuraSnapshots = false)
     {
         if (card.HasHiddenTag("Unsellable") || card.HasTag("Unsellable") || card.GetAttribute("Unsellable") > 0)
             return new OutOfCombatBatchResult();
@@ -429,7 +438,8 @@ public static class OutOfCombatController
                             || player.SocketEffects.Remove(card);
                 if (removed && !result.RemovedCards.Contains(card))
                     result.RemovedCards.Add(card);
-            });
+            },
+            captureAuraSnapshots: captureAuraSnapshots);
     }
 
     /// <summary>
@@ -447,10 +457,11 @@ public static class OutOfCombatController
         IReadOnlyList<CardInstance>? selectionCards = null,
         CardInstance? movedCard = null,
         Random? rng = null,
-        string? currentEncounterId = null)
+        string? currentEncounterId = null,
+        bool captureAuraSnapshots = false)
     {
         if (movedCard == null)
-            return RecalculateOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards);
+            return RecalculateOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, captureAuraSnapshots);
 
         return ExecuteLifecycleEvent(
             player, repo, rng,
@@ -460,7 +471,8 @@ public static class OutOfCombatController
             subjectPlayer: player,
             currentEncounterId: currentEncounterId,
             activeEncounterCard: activeEncounterCard,
-            selectionCards: selectionCards);
+            selectionCards: selectionCards,
+            captureAuraSnapshots: captureAuraSnapshots);
     }
 
     /// <summary>
@@ -866,7 +878,8 @@ public static class OutOfCombatController
         GameDataRepository repo,
         Random? rng = null,
         string? currentEncounterId = null,
-        CardInstance? activeEncounterCard = null)
+        CardInstance? activeEncounterCard = null,
+        bool captureAuraSnapshots = false)
     {
         return ExecuteLifecycleEvent(
             player, repo, rng,
@@ -874,7 +887,8 @@ public static class OutOfCombatController
             sourceCard: null, targetCard: null, subjectPlayer: player,
             changedAttr: attr, prevVal: prevVal, curVal: curVal,
             currentEncounterId: currentEncounterId,
-            activeEncounterCard: activeEncounterCard);
+            activeEncounterCard: activeEncounterCard,
+            captureAuraSnapshots: captureAuraSnapshots);
     }
 
     private static OutOfCombatBatchResult ExecuteLifecycleEvent(
@@ -901,7 +915,8 @@ public static class OutOfCombatController
         Action<OutOfCombatBatchResult>? postDispatchAction = null,
         IReadOnlyList<string>? secondaryEventTypes = null,
         CardInstance? secondarySourceCard = null,
-        CardInstance? secondaryTargetCard = null)
+        CardInstance? secondaryTargetCard = null,
+        bool captureAuraSnapshots = false)
     {
         var result = new OutOfCombatBatchResult();
         player.EnsureExclusionSetInitialized(repo.GameMode);
@@ -912,6 +927,7 @@ public static class OutOfCombatController
 
         var effectiveRng = rng ?? Random.Shared;
         int dispatchDepth = 0;
+        bool anyMutationAfterPreAura = false;
 
         RuleExecutionContext baseCtx = null!;
 
@@ -968,11 +984,23 @@ public static class OutOfCombatController
                     });
                 }
 
+                HashSet<CardInstance>? failedSpawnCards = null;
                 for (int pIdx = 0; pIdx < pendingAbilities.Count; pIdx++)
                 {
                     var (card, ab, _, _, _) = pendingAbilities[pIdx];
                     if (card.IsDisabled) continue;
                     if (card.IsDestroyed && evName != "TTriggerOnBeforeCardDestroyed") continue;
+
+                    // P1-5：同一张卡在同一次局外触发中若前置 TActionGameSpawnCards 实产 0 张（如手牌与背包均满的 Gumball Machine），
+                    // 跳过该卡紧随其后的关联扣金币动作，防止满格空扣金币。
+                    if (failedSpawnCards != null
+                        && failedSpawnCards.Contains(card)
+                        && string.Equals(ab.Action?.Type, "TActionPlayerModifyAttribute", StringComparison.Ordinal)
+                        && string.Equals(ab.Action.Operation, "Subtract", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(ab.Action.ResolvePlayerAttributeName(string.Empty), "Gold", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
 
                     var abCtx = baseCtx.WithCards(card, srcCard, tgtCard);
                     abCtx.LastAttributeChangeDelta = delta;
@@ -990,10 +1018,17 @@ public static class OutOfCombatController
                     var prevAbObj = abCtx.ActiveExecution.Ability;
                     abCtx.ActiveExecution.AbilityId = ab.Id;
                     abCtx.ActiveExecution.Ability = ab;
+                    anyMutationAfterPreAura = true;
                     try
                     {
                         if (AbilityExecutor.ExecuteAction(ab.Action, card, abCtx))
+                        {
                             result.TriggeredAbilityLogs.Add($"{card.Template.InternalName}:{ab.Id}:{evName}");
+                        }
+                        else if (string.Equals(ab.Action?.Type, "TActionGameSpawnCards", StringComparison.Ordinal))
+                        {
+                            (failedSpawnCards ??= new HashSet<CardInstance>(ReferenceEqualityComparer.Instance)).Add(card);
+                        }
                     }
                     finally
                     {
@@ -1101,6 +1136,7 @@ public static class OutOfCombatController
             },
             OnQuestUpdated = (card, questAttr, qPrev, qCur, qTarget) =>
             {
+                anyMutationAfterPreAura = true;
                 result.QuestLogs.Add(new OutOfCombatQuestLogEntry
                 {
                     Card = card,
@@ -1114,6 +1150,7 @@ public static class OutOfCombatController
             },
             OnQuestCompleted = card =>
             {
+                anyMutationAfterPreAura = true;
                 if (!result.QuestCompletedCards.Contains(card))
                     result.QuestCompletedCards.Add(card);
                 result.AffectedCards.Add(card);
@@ -1153,15 +1190,28 @@ public static class OutOfCombatController
         try
         {
             // 在派发前先确保光环已处于最新状态（被卖卡仍位于原槽位以锁定最新光环属性）
-            var preTransitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards);
+            List<AuraEngine.AuraEffectTargetsSnapshot>? preSnapSink =
+                captureAuraSnapshots ? new List<AuraEngine.AuraEffectTargetsSnapshot>() : null;
+            var preTransitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, preSnapSink);
             if (preTransitions.Count > 0)
+            {
+                anyMutationAfterPreAura = true;
                 DispatchAuraFlyingTransitions(preTransitions);
+            }
 
             // 若需在派发前腾出被卖卡槽位（已由 SoldCardScope 保留原网格与原槽位），在此先摘除再触发
-            afterPreAuraBeforeDispatchAction?.Invoke(result);
+            if (afterPreAuraBeforeDispatchAction != null)
+            {
+                afterPreAuraBeforeDispatchAction.Invoke(result);
+                anyMutationAfterPreAura = true;
+            }
 
             DispatchOutOfCombat(eventType, sourceCard, targetCard, subjectPlayer, changedAttr, prevVal, curVal);
-            postDispatchAction?.Invoke(result);
+            if (postDispatchAction != null)
+            {
+                postDispatchAction.Invoke(result);
+                anyMutationAfterPreAura = true;
+            }
 
             if (secondaryEventTypes != null)
             {
@@ -1173,10 +1223,34 @@ public static class OutOfCombatController
                 }
             }
 
-            // 事件全量执行及摘除完成后再重算局外光环
-            var postTransitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards);
-            if (postTransitions.Count > 0)
-                DispatchAuraFlyingTransitions(postTransitions);
+            // P1-1：若前置光环重算之后未触发任何能力、任务进度或前后回调变更，盘面状态与前置光环结果完全等价，直接跳过冗余第二次光环重算
+            if (anyMutationAfterPreAura
+                || result.SpawnedCards.Count > 0
+                || result.RemovedCards.Count > 0
+                || result.TransformedCards.Count > 0
+                || result.UpgradedCards.Count > 0
+                || result.EnchantedCards.Count > 0
+                || result.DealtSelectionRequests.Count > 0
+                || result.RerollRequests.Count > 0
+                || result.ExitSelectionRequested)
+            {
+                List<AuraEngine.AuraEffectTargetsSnapshot>? postSnapSink =
+                    captureAuraSnapshots ? new List<AuraEngine.AuraEffectTargetsSnapshot>() : null;
+                var postTransitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, postSnapSink);
+                // P2-3：末次光环若触发局外 Flying 跃迁，派发跃迁事件后补跑收敛重算（最多 4 轮防环），确保最终光环与快照均最新
+                for (int flyPass = 0; flyPass < 4 && postTransitions.Count > 0; flyPass++)
+                {
+                    DispatchAuraFlyingTransitions(postTransitions);
+                    postSnapSink?.Clear();
+                    postTransitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, postSnapSink);
+                }
+                if (captureAuraSnapshots)
+                    result.FinalAuraSnapshots = postSnapSink ?? (IReadOnlyList<AuraEngine.AuraEffectTargetsSnapshot>)Array.Empty<AuraEngine.AuraEffectTargetsSnapshot>();
+            }
+            else if (captureAuraSnapshots)
+            {
+                result.FinalAuraSnapshots = preSnapSink ?? (IReadOnlyList<AuraEngine.AuraEffectTargetsSnapshot>)Array.Empty<AuraEngine.AuraEffectTargetsSnapshot>();
+            }
 
             CollectDiffs(player, playerSnap, cardsSnap, result);
             return result;
@@ -1192,7 +1266,8 @@ public static class OutOfCombatController
         PlayerState player,
         GameDataRepository repo,
         CardInstance? activeEncounterCard,
-        IReadOnlyList<CardInstance>? selectionCards)
+        IReadOnlyList<CardInstance>? selectionCards,
+        List<AuraEngine.AuraEffectTargetsSnapshot>? snapshotSink = null)
     {
         // 修复 P2-25：删除重复简化副本 ApplyEncounterAuraAction，直接将外部效果与活跃遭遇卡纳入 AuraEngine 统一管线
         List<CardInstance>? externalAuras = null;
@@ -1213,7 +1288,7 @@ public static class OutOfCombatController
         var transitions = AuraEngine.RecalculateAurasInternal(
             player, null, RuleScope.OutOfCombat, player.Day, player.Hour, repo,
             selectionCards: selectionCards,
-            snapshotSink: null,
+            snapshotSink: snapshotSink,
             externalAuraCards: externalAuras,
             currentEncounterId: encId,
             visitedEncounters: visitedEnc);
@@ -1228,10 +1303,11 @@ public static class OutOfCombatController
         }
         if (anyAmmoChanged)
         {
+            snapshotSink?.Clear();
             var secondTransitions = AuraEngine.RecalculateAurasInternal(
                 player, null, RuleScope.OutOfCombat, player.Day, player.Hour, repo,
                 selectionCards: selectionCards,
-                snapshotSink: null,
+                snapshotSink: snapshotSink,
                 externalAuraCards: externalAuras,
                 currentEncounterId: encId,
                 visitedEncounters: visitedEnc);
@@ -1351,13 +1427,24 @@ public static class OutOfCombatController
         return ("Hand", card.StartSlot);
     }
 
+    private static void CollectPlayerPresentAttributeKeys(PlayerState player, HashSet<string> keys)
+    {
+        foreach (var k in player.Attributes.Keys) keys.Add(k);
+        foreach (var k in player.HourAdd.Keys) keys.Add(k);
+        foreach (var k in player.HourMult.Keys) keys.Add(k);
+        foreach (var k in player.HourAdditiveMult.Keys) keys.Add(k);
+        foreach (var k in player.DayAdd.Keys) keys.Add(k);
+        foreach (var k in player.DayMult.Keys) keys.Add(k);
+        foreach (var k in player.DayAdditiveMult.Keys) keys.Add(k);
+        foreach (var k in player.AuraAdd.Keys) keys.Add(k);
+        foreach (var k in player.AuraMult.Keys) keys.Add(k);
+        foreach (var k in player.AuraAdditiveMult.Keys) keys.Add(k);
+    }
+
     private static Dictionary<string, double> SnapshotPlayerAttributes(PlayerState player)
     {
         var keys = new HashSet<string>(CorePlayerAttributes, StringComparer.OrdinalIgnoreCase);
-        foreach (var k in player.Attributes.Keys) keys.Add(k);
-        foreach (var k in player.HourAdd.Keys) keys.Add(k);
-        foreach (var k in player.DayAdd.Keys) keys.Add(k);
-        foreach (var k in player.AuraAdd.Keys) keys.Add(k);
+        CollectPlayerPresentAttributeKeys(player, keys);
 
         var snap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         foreach (var k in keys)
@@ -1378,9 +1465,9 @@ public static class OutOfCombatController
     private static Dictionary<string, double> SnapshotSingleCardAttributes(CardInstance card)
     {
         var keys = new HashSet<string>(CoreCardAttributes, StringComparer.OrdinalIgnoreCase);
-        foreach (var k in card.EnumeratePresentAttributeKeys()) keys.Add(k);
+        card.CollectPresentAttributeKeys(keys);
 
-        var snap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var snap = new Dictionary<string, double>(keys.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var k in keys)
             snap[k] = card.GetAttribute(k);
         return snap;
@@ -1393,10 +1480,7 @@ public static class OutOfCombatController
         OutOfCombatBatchResult result)
     {
         var playerKeys = new HashSet<string>(playerBefore.Keys, StringComparer.OrdinalIgnoreCase);
-        foreach (var k in player.Attributes.Keys) playerKeys.Add(k);
-        foreach (var k in player.HourAdd.Keys) playerKeys.Add(k);
-        foreach (var k in player.DayAdd.Keys) playerKeys.Add(k);
-        foreach (var k in player.AuraAdd.Keys) playerKeys.Add(k);
+        CollectPlayerPresentAttributeKeys(player, playerKeys);
 
         foreach (var k in playerKeys)
         {
@@ -1423,7 +1507,7 @@ public static class OutOfCombatController
             }
 
             var afterKeys = new HashSet<string>(beforeMap.Keys, StringComparer.OrdinalIgnoreCase);
-            foreach (var k in card.EnumeratePresentAttributeKeys()) afterKeys.Add(k);
+            card.CollectPresentAttributeKeys(afterKeys);
 
             foreach (var k in afterKeys)
             {

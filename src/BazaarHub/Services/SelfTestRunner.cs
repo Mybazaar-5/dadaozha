@@ -403,7 +403,10 @@ CustomRuleJsonHash = abcdef123456
             Assert(first.SkippedUpToDateCount == 0, $"首次跳过应为 0，实际 {first.SkippedUpToDateCount}");
 
             string localPlugin = Path.Combine(gameDir, @"BepInEx\plugins\BazaarLauncher.dll");
-            string localOverlay = Path.Combine(gameDir, LauncherConstants.ZhOverlayRelativePath);
+            string overlayRel = UpdateSyncService.GetServerOverlayRelativePath(baseUrl);
+            Assert(overlayRel.StartsWith(LauncherConstants.ModCacheRelativeDir + @"\srv_", StringComparison.OrdinalIgnoreCase),
+                $"汉化词典应按服务器 URL 哈希隔离到 BazaarModCache\\srv_<hash>，实际：{overlayRel}");
+            string localOverlay = Path.Combine(gameDir, overlayRel);
             string localAsset = Path.Combine(gameDir, LauncherConstants.ModCacheRelativeDir, "assets", modPngSha + ".png");
 
             Assert(UpdateSyncService.ComputeFileSha256(localPlugin) == pluginSha, "同步后的插件 SHA-256 不一致");
@@ -1085,7 +1088,7 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "15.6.0", $"HubVersion 应动态读取根级 Directory.Build.props 为 15.6.0，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "15.7.0", $"HubVersion 应动态读取根级 Directory.Build.props 为 15.7.0，实际：{LauncherConstants.HubVersion}");
         string casDir = Path.Combine(sandboxRoot, LauncherConstants.ModCacheRelativeDir, "assets");
         string normalized = casDir.Replace('/', '\\');
         Assert(normalized.EndsWith(@"BepInEx\config\BazaarModCache\assets", StringComparison.OrdinalIgnoreCase),

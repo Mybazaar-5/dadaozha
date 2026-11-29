@@ -296,7 +296,7 @@ public sealed class UpdateSyncService : IDisposable
 
             foreach (RemoteClientFileEntry file in clientManifest.Files)
             {
-                string relTarget = ResolveClientFileRelativePath(file);
+                string relTarget = ResolveClientFileRelativePath(file, normalizedBase);
                 if (string.IsNullOrWhiteSpace(relTarget)) continue;
 
                 // 客户端双重防线：过滤调试垃圾文件（.xml/.pdb/.mdb）
@@ -374,7 +374,7 @@ public sealed class UpdateSyncService : IDisposable
                 ? (clientManifest?.LocalizationVersion ?? "latest")
                 : overlayInfo.Revision;
 
-            string relOverlay = LauncherConstants.ZhOverlayRelativePath;
+            string relOverlay = GetServerOverlayRelativePath(normalizedBase);
             string fullOverlay = ResolveSafePath(gameDir, relOverlay);
             string localSha = ComputeFileSha256(fullOverlay);
             string remoteSha = NormalizeSha256(overlayInfo.Sha256);
@@ -383,8 +383,10 @@ public sealed class UpdateSyncService : IDisposable
                 remoteSha = ComputeBytesSha256(overlayInfo.RawBytes);
             }
 
-            // 若 clientManifest 里已经列过同一路径则去重，以直连 overlay 为准
-            tasks.RemoveAll(t => string.Equals(t.TargetRelativePath, relOverlay, StringComparison.OrdinalIgnoreCase));
+            // 若 clientManifest 里已经列过同一路径（或旧全局路径）则去重，以直连按服务器隔离的 overlay 为准
+            tasks.RemoveAll(t =>
+                string.Equals(t.TargetRelativePath, relOverlay, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(t.TargetRelativePath, LauncherConstants.ZhOverlayRelativePath, StringComparison.OrdinalIgnoreCase));
             tasks.Add(new PendingSyncTask
             {
                 Category = "汉化词典",
@@ -1662,9 +1664,46 @@ public sealed class UpdateSyncService : IDisposable
         };
     }
 
-    internal static string ResolveClientFileRelativePath(RemoteClientFileEntry entry)
+    /// <summary>
+    /// 计算与 BazaarLauncher.Core.ModContentSyncClient.GetOverlayCachePathForUrl 同口径的按服务器 URL 隔离的汉化词典相对路径：
+    /// BepInEx\config\BazaarModCache\srv_&lt;sha256(normalizedUrl)[0..12]&gt;\custom_zh_overlay.json；
+    /// 若无法识别目标服务器 URL，则安全回退至全局路径 BepInEx\config\custom_zh_overlay.json。
+    /// </summary>
+    internal static string GetServerOverlayRelativePath(string? serverBaseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(serverBaseUrl))
+        {
+            return LauncherConstants.ZhOverlayRelativePath;
+        }
+
+        string normalized = serverBaseUrl.Trim().TrimEnd('/').ToLowerInvariant();
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return LauncherConstants.ZhOverlayRelativePath;
+        }
+
+        string urlKey = ComputeBytesSha256(Encoding.UTF8.GetBytes(normalized)).ToLowerInvariant()[..12];
+        return Path.Combine(LauncherConstants.ModCacheRelativeDir, "srv_" + urlKey, "custom_zh_overlay.json");
+    }
+
+    internal static string ResolveClientFileRelativePath(RemoteClientFileEntry entry, string? serverBaseUrl = null)
     {
         string raw = entry.RelativeTargetPath.Trim().Replace('/', '\\').TrimStart('\\');
+
+        // 任何指向 custom_zh_overlay.json 或 localization 类别的覆盖词典均按服务器 URL 隔离，杜绝跨服串味
+        if (entry.Category.Equals("localization", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrEmpty(raw)
+                || string.Equals(raw, LauncherConstants.ZhOverlayRelativePath, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Path.GetFileName(raw), "custom_zh_overlay.json", StringComparison.OrdinalIgnoreCase))
+            {
+                return GetServerOverlayRelativePath(serverBaseUrl);
+            }
+        }
+        else if (string.Equals(raw, LauncherConstants.ZhOverlayRelativePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return GetServerOverlayRelativePath(serverBaseUrl);
+        }
 
         // 若服务端明确下发了权威 targetPath / relativeTargetPath，直接采用相对游戏根目录路径
         if (entry.HasExplicitTargetPath && !string.IsNullOrEmpty(raw))
@@ -1685,7 +1724,7 @@ public sealed class UpdateSyncService : IDisposable
 
             if (entry.Category.Equals("localization", StringComparison.OrdinalIgnoreCase))
             {
-                return LauncherConstants.ZhOverlayRelativePath;
+                return GetServerOverlayRelativePath(serverBaseUrl);
             }
 
             return Path.Combine(LauncherConstants.PluginsRelativeDir, name);

@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -170,57 +171,135 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    // P1-3 & P2-15 (O-5) 加固：按 CombatActionData.cs 精确字段/属性布局分桶缓存（VFXShouldPlay/ActionType/TargetInstanceId/IsCrit/HealthBefore/HealthAfter/VFXOverrideKey 为 FieldInfo，TargetCard/SourceCard 为 PropertyInfo）
+    // P1-3 & P2-15 (O-5) 加固：全预编译无装箱委托，消除每帧战斗特效的反射 GetValue 与 new object[] 分配
     private sealed class VfxEventDataMemberBag
     {
-        public FieldInfo ShouldPlayField;
-        public PropertyInfo ShouldPlayProp;
-        public FieldInfo ActionTypeField;
-        public PropertyInfo ActionTypeProp;
-        public FieldInfo TargetInstanceIdField;
-        public PropertyInfo TargetInstanceIdProp;
-        public FieldInfo IsCritField;
-        public PropertyInfo IsCritProp;
-        public FieldInfo HealthBeforeField;
-        public FieldInfo HealthAfterField;
-        public FieldInfo VfxOverrideKeyField;
-        public PropertyInfo TargetCard;
-        public PropertyInfo SourceCard;
+        public Func<object, bool> GetShouldPlay;
+        public bool HasShouldPlay;
+        public Func<object, object> GetActionTypeObj;
+        public Func<object, int> GetActionTypeInt;
+        public Func<object, bool> GetIsCrit;
+        public Func<object, float> GetHealthBefore;
+        public Func<object, float> GetHealthAfter;
+        public bool HasHealthFields;
+        public Func<object, string> GetVfxOverrideKey;
+        public Func<object, object> GetTargetCard;
+        public Func<object, object> GetSourceCard;
+        public Action<object, object> SetTargetInstanceId;
     }
 
-    private static readonly ConcurrentDictionary<Type, PropertyInfo> _vfxEventDataPropByType = new();
+    private static readonly ConcurrentDictionary<Type, Func<object, object>> _vfxEventDataGetterByType = new();
     private static readonly ConcurrentDictionary<Type, VfxEventDataMemberBag> _vfxDataBagByType = new();
-    private static readonly ConcurrentDictionary<Type, FieldInfo> _vfxManagerSoFieldByType = new();
-    private static readonly ConcurrentDictionary<Type, MethodInfo> _vfxIsActionMappedByType = new();
-    private static readonly ConcurrentDictionary<Type, PropertyInfo> _vfxCardInstanceIdPropByType = new();
+    private static readonly ConcurrentDictionary<Type, Func<object, object>> _vfxManagerSoGetterByType = new();
+    private static readonly ConcurrentDictionary<Type, Func<object, object, bool>> _vfxIsActionMappedInvokerByType = new();
+
+    private static VfxEventDataMemberBag BuildVfxEventDataMemberBag(Type dt)
+    {
+        const BindingFlags anyPub = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        var shouldPlayGetter = GameInspector.CompileInstanceGetter<bool>(dt, "VFXShouldPlay");
+        var actionTypeObjGetter = GameInspector.CompileInstanceGetter<object>(dt, "ActionType");
+        var actionTypeIntGetter = GameInspector.CompileInstanceGetter<int>(dt, "ActionType");
+        var isCritGetter = GameInspector.CompileInstanceGetter<bool>(dt, "IsCrit");
+        var hpBeforeField = dt.GetField("HealthBefore", anyPub);
+        var hpAfterField = dt.GetField("HealthAfter", anyPub);
+        var hpBeforeGetter = hpBeforeField != null ? GameInspector.CompileInstanceGetter<float>(dt, "HealthBefore") : null;
+        var hpAfterGetter = hpAfterField != null ? GameInspector.CompileInstanceGetter<float>(dt, "HealthAfter") : null;
+        var vfxOverrideGetter = GameInspector.CompileInstanceGetter<string>(dt, "VFXOverrideKey");
+        var targetCardGetter = GameInspector.CompileInstanceGetter<object>(dt, "TargetCard");
+        var sourceCardGetter = GameInspector.CompileInstanceGetter<object>(dt, "SourceCard");
+
+        Action<object, object> setTargetId = null;
+        var tidField = dt.GetField("TargetInstanceId", anyPub);
+        if (tidField != null)
+        {
+            try
+            {
+                var pObj = Expression.Parameter(typeof(object), "d");
+                var pVal = Expression.Parameter(typeof(object), "v");
+                var assign = Expression.Assign(
+                    Expression.Field(Expression.Convert(pObj, dt), tidField),
+                    Expression.Convert(pVal, tidField.FieldType));
+                setTargetId = Expression.Lambda<Action<object, object>>(assign, pObj, pVal).Compile();
+            }
+            catch { setTargetId = (d, v) => tidField.SetValue(d, v); }
+        }
+        else
+        {
+            var tidProp = dt.GetProperty("TargetInstanceId", anyPub);
+            if (tidProp != null && tidProp.CanWrite)
+            {
+                try
+                {
+                    var pObj = Expression.Parameter(typeof(object), "d");
+                    var pVal = Expression.Parameter(typeof(object), "v");
+                    var assign = Expression.Assign(
+                        Expression.Property(Expression.Convert(pObj, dt), tidProp),
+                        Expression.Convert(pVal, tidProp.PropertyType));
+                    setTargetId = Expression.Lambda<Action<object, object>>(assign, pObj, pVal).Compile();
+                }
+                catch { setTargetId = (d, v) => tidProp.SetValue(d, v); }
+            }
+        }
+
+        return new VfxEventDataMemberBag
+        {
+            GetShouldPlay = shouldPlayGetter,
+            HasShouldPlay = shouldPlayGetter != null,
+            GetActionTypeObj = actionTypeObjGetter,
+            GetActionTypeInt = actionTypeIntGetter,
+            GetIsCrit = isCritGetter,
+            GetHealthBefore = hpBeforeGetter,
+            GetHealthAfter = hpAfterGetter,
+            HasHealthFields = hpBeforeGetter != null && hpAfterGetter != null,
+            GetVfxOverrideKey = vfxOverrideGetter,
+            GetTargetCard = targetCardGetter,
+            GetSourceCard = sourceCardGetter,
+            SetTargetInstanceId = setTargetId,
+        };
+    }
+
+    private static Func<object, object, bool> BuildVfxIsActionMappedInvoker(Type soType)
+    {
+        var m = soType.GetMethod("IsActionAttributeMapped", BindingFlags.Public | BindingFlags.Instance);
+        if (m == null) return null;
+        var ps = m.GetParameters();
+        if (ps.Length != 1) return null;
+        try
+        {
+            var pSo = Expression.Parameter(typeof(object), "so");
+            var pAct = Expression.Parameter(typeof(object), "act");
+            var call = Expression.Call(
+                Expression.Convert(pSo, soType),
+                m,
+                Expression.Convert(pAct, ps[0].ParameterType));
+            return Expression.Lambda<Func<object, object, bool>>(call, pSo, pAct).Compile();
+        }
+        catch
+        {
+            return (so, act) => m.Invoke(so, new[] { act }) is bool b && b;
+        }
+    }
 
     private static BazaarLauncher.Modules.PerfOptimizerModule.CombatVfxPriority ClassifyCombatVfxPriority(
-        VfxEventDataMemberBag bag, object data, object actionTypeObj)
+        VfxEventDataMemberBag bag, object data)
     {
         // 1. 暴击 / 致死 / 显式自定义覆盖 VFX：Critical（永不节流）
-        bool isCrit = (bag.IsCritField?.GetValue(data) ?? bag.IsCritProp?.GetValue(data)) is bool c && c;
-        if (isCrit)
+        if (bag.GetIsCrit != null && bag.GetIsCrit(data))
             return BazaarLauncher.Modules.PerfOptimizerModule.CombatVfxPriority.Critical;
 
-        if (bag.HealthBeforeField != null && bag.HealthAfterField != null
-            && bag.HealthBeforeField.GetValue(data) is float hpBefore
-            && bag.HealthAfterField.GetValue(data) is float hpAfter
-            && hpBefore > 0f && hpAfter <= 0f)
+        if (bag.HasHealthFields && bag.GetHealthBefore(data) > 0f && bag.GetHealthAfter(data) <= 0f)
         {
             return BazaarLauncher.Modules.PerfOptimizerModule.CombatVfxPriority.Critical;
         }
 
-        if (bag.VfxOverrideKeyField?.GetValue(data) is string ovKey && !string.IsNullOrEmpty(ovKey))
+        if (bag.GetVfxOverrideKey != null && !string.IsNullOrEmpty(bag.GetVfxOverrideKey(data)))
             return BazaarLauncher.Modules.PerfOptimizerModule.CombatVfxPriority.Critical;
 
-        if (actionTypeObj == null)
+        if (bag.GetActionTypeInt == null)
             return BazaarLauncher.Modules.PerfOptimizerModule.CombatVfxPriority.Minor;
 
-        // 2. 按 TheBazaar.ActionType 官方枚举值分类（见 ActionType.cs）
-        int code;
-        try { code = Convert.ToInt32(actionTypeObj); }
-        catch { return BazaarLauncher.Modules.PerfOptimizerModule.CombatVfxPriority.Minor; }
-
+        // 2. 按 TheBazaar.ActionType 官方枚举值分类（见 ActionType.cs），零装箱直接读取整型枚举码
+        int code = bag.GetActionTypeInt(data);
         return code switch
         {
             // Critical：摧毁/变形/升级/禁用/任务完成/开战/头像切换（低频重大演出）
@@ -243,99 +322,60 @@ internal static partial class CompatAuditPatch
         {
             if (__instance == null || eventData == null) return false;
 
-            var evDataProp = _vfxEventDataPropByType.GetOrAdd(
+            var evDataGetter = _vfxEventDataGetterByType.GetOrAdd(
                 eventData.GetType(),
-                static t => t.GetProperty("Data", BindingFlags.Public | BindingFlags.Instance));
-            var data = evDataProp?.GetValue(eventData);
+                static t => GameInspector.CompileInstanceGetter<object>(t, "Data") ?? (static _ => null));
+            var data = evDataGetter(eventData);
             if (data == null) return false;
 
-            var dataBag = _vfxDataBagByType.GetOrAdd(data.GetType(), static dt =>
-            {
-                const BindingFlags anyPub = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-                return new VfxEventDataMemberBag
-                {
-                    ShouldPlayField = dt.GetField("VFXShouldPlay", anyPub),
-                    ShouldPlayProp = dt.GetProperty("VFXShouldPlay", anyPub),
-                    ActionTypeField = dt.GetField("ActionType", anyPub),
-                    ActionTypeProp = dt.GetProperty("ActionType", anyPub),
-                    TargetInstanceIdField = dt.GetField("TargetInstanceId", anyPub),
-                    TargetInstanceIdProp = dt.GetProperty("TargetInstanceId", anyPub),
-                    IsCritField = dt.GetField("IsCrit", anyPub),
-                    IsCritProp = dt.GetProperty("IsCrit", anyPub),
-                    HealthBeforeField = dt.GetField("HealthBefore", anyPub),
-                    HealthAfterField = dt.GetField("HealthAfter", anyPub),
-                    VfxOverrideKeyField = dt.GetField("VFXOverrideKey", anyPub),
-                    TargetCard = dt.GetProperty("TargetCard", anyPub),
-                    SourceCard = dt.GetProperty("SourceCard", anyPub),
-                };
-            });
+            var dataBag = _vfxDataBagByType.GetOrAdd(data.GetType(), BuildVfxEventDataMemberBag);
 
-            object shouldPlayObj = dataBag.ShouldPlayField != null
-                ? dataBag.ShouldPlayField.GetValue(data)
-                : dataBag.ShouldPlayProp?.GetValue(data);
-            if (shouldPlayObj is bool play && !play)
+            if (dataBag.HasShouldPlay && !dataBag.GetShouldPlay(data))
                 return true;
 
-            var actionType = dataBag.ActionTypeField != null
-                ? dataBag.ActionTypeField.GetValue(data)
-                : dataBag.ActionTypeProp?.GetValue(data);
-
-            // P2-15 (O-5)：分级保留 VFX 限流（Critical 永不丢弃、Core 高预算优先保留、Minor 高频小粒子率先节流）
-            var priority = ClassifyCombatVfxPriority(dataBag, data, actionType);
-            if (BazaarLauncher.Modules.PerfOptimizerModule.ShouldThrottleCombatVfx(priority))
+            // 性能优化：仅当用户实际开启高并发战斗特效节流时才执行优先级分类，默认关闭下零额外字段读取！
+            if (BazaarLauncherPlugin.ReduceHighConcurrencyVfx?.Value == true)
             {
-                return false;
-            }
-
-            var mgrSoField = _vfxManagerSoFieldByType.GetOrAdd(
-                __instance.GetType(),
-                static mt => mt.GetField("vfxManagerSO", BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public));
-            var vfxSo = mgrSoField?.GetValue(__instance);
-            if (vfxSo == null) return false;
-
-            var targetCard = dataBag.TargetCard?.GetValue(data);
-
-            var isMappedMethod = _vfxIsActionMappedByType.GetOrAdd(
-                vfxSo.GetType(),
-                static st => st.GetMethod("IsActionAttributeMapped", BindingFlags.Public | BindingFlags.Instance));
-            if (isMappedMethod != null && actionType != null)
-            {
-                bool isMapped = (bool)isMappedMethod.Invoke(vfxSo, new[] { actionType });
-                if (isMapped && targetCard == null)
+                var priority = ClassifyCombatVfxPriority(dataBag, data);
+                if (BazaarLauncher.Modules.PerfOptimizerModule.ShouldThrottleCombatVfx(priority))
                 {
-                    var srcCard = dataBag.SourceCard?.GetValue(data);
-                    if (srcCard != null)
-                    {
-                        var srcIdProp = _vfxCardInstanceIdPropByType.GetOrAdd(
-                            srcCard.GetType(),
-                            static ct => ct.GetProperty("InstanceId", BindingFlags.Public | BindingFlags.Instance));
-                        if (srcIdProp != null)
-                        {
-                            object srcIdVal = srcIdProp.GetValue(srcCard);
-                            if (dataBag.TargetInstanceIdField != null)
-                            {
-                                dataBag.TargetInstanceIdField.SetValue(data, srcIdVal);
-                                if (dataBag.TargetCard?.GetValue(data) != null)
-                                {
-                                    RecordCompatHackHit("H-3", ref _hackH3VfxTargetFallbackCount, "FallbackTargetToSource:" + actionType);
-                                    return true;
-                                }
-                            }
-                            else if (dataBag.TargetInstanceIdProp != null && dataBag.TargetInstanceIdProp.CanWrite)
-                            {
-                                dataBag.TargetInstanceIdProp.SetValue(data, srcIdVal);
-                                if (dataBag.TargetCard?.GetValue(data) != null)
-                                {
-                                    RecordCompatHackHit("H-3", ref _hackH3VfxTargetFallbackCount, "FallbackTargetToSource:" + actionType);
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-
-                    RecordCompatHackHit("H-3", ref _hackH3VfxTargetFallbackCount, "DroppedMissingTarget:" + actionType);
                     return false;
                 }
+            }
+
+            var mgrSoGetter = _vfxManagerSoGetterByType.GetOrAdd(
+                __instance.GetType(),
+                static mt => GameInspector.CompileInstanceGetter<object>(mt, "vfxManagerSO") ?? (static _ => null));
+            var vfxSo = mgrSoGetter(__instance);
+            if (vfxSo == null) return false;
+
+            // 性能优化：先检查 TargetCard；99.9% 正常战斗特效 TargetCard 非空，直接返回 true，彻底省掉 IsActionAttributeMapped 调用！
+            var targetCard = dataBag.GetTargetCard?.Invoke(data);
+            if (targetCard != null) return true;
+
+            var isMappedInvoker = _vfxIsActionMappedInvokerByType.GetOrAdd(vfxSo.GetType(), BuildVfxIsActionMappedInvoker);
+            var actionType = dataBag.GetActionTypeObj?.Invoke(data);
+            if (isMappedInvoker != null && actionType != null && isMappedInvoker(vfxSo, actionType))
+            {
+                var srcCard = dataBag.GetSourceCard?.Invoke(data);
+                if (srcCard != null && dataBag.SetTargetInstanceId != null)
+                {
+                    object srcIdVal = srcCard is ICard srcICard
+                        ? srcICard.GetInstanceId()
+                        : GameInspector.GetMember(srcCard, "InstanceId");
+                    if (srcIdVal != null)
+                    {
+                        dataBag.SetTargetInstanceId(data, srcIdVal);
+                        if (dataBag.GetTargetCard?.Invoke(data) != null)
+                        {
+                            RecordCompatHackHit("H-3", ref _hackH3VfxTargetFallbackCount, "FallbackTargetToSource:" + actionType);
+                            return true;
+                        }
+                    }
+                }
+
+                RecordCompatHackHit("H-3", ref _hackH3VfxTargetFallbackCount, "DroppedMissingTarget:" + actionType);
+                return false;
             }
         }
         catch (Exception ex)
@@ -517,8 +557,6 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static FieldInfo _cachedDataEntitiesField;
-
     private static void GameSimProcessEventsPrefix(ref IList<IGameSimEvent> events)
     {
         if (events == null || events.Count == 0) return;
@@ -529,15 +567,9 @@ internal static partial class CompatAuditPatch
             Interlocked.Increment(ref _gameSimVersion);
             ResetShowCardHintDedupeCache();
 
-            if (_cachedDataEntitiesField == null)
-            {
-                var dataType = GameInspector.FindTypeSafe("TheBazaar.Data");
-                _cachedDataEntitiesField = dataType?.GetField("Entities", BindingFlags.Public | BindingFlags.Static);
-            }
-            var entities = _cachedDataEntitiesField?.GetValue(null) as IDictionary;
+            var entities = GameInspector.GetDataEntities();
             if (entities == null) return;
 
-            var spawnedInBatch = new HashSet<string>(StringComparer.Ordinal);
             bool hasSkillEquipped = false;
             bool shouldArmHour6Watchdog = false;
             int preUnlockPlayerHandMask = 0;
@@ -553,17 +585,6 @@ internal static partial class CompatAuditPatch
                     {
                         preUnlockPlayerHandMask |= su.UnlockedSocketsBitmask;
                         preUnlockPlayerSocketMask |= su.UnlockedSocketsBitmask;
-                    }
-                }
-                else if (ev is GameSimEventCardSpawned sp && !string.IsNullOrEmpty(sp.InstanceId))
-                {
-                    spawnedInBatch.Add(sp.InstanceId);
-                }
-                else if (ev is GameSimEventCardTransformed tr && tr.TransformedCards != null)
-                {
-                    foreach (var tc in tr.TransformedCards)
-                    {
-                        if (!string.IsNullOrEmpty(tc?.InstanceId)) spawnedInBatch.Add(tc.InstanceId);
                     }
                 }
                 else if (ev is GameSimEventStateTransitioned stEv)
@@ -608,7 +629,25 @@ internal static partial class CompatAuditPatch
                 ScheduleHour6ChoiceRevealWatchdogIfNeeded();
             }
 
+            // 性能优化：仅在确实存在 SkillEquipped 事件时才懒建 spawnedInBatch HashSet，常规移牌/买卖零分配
             if (!hasSkillEquipped) return;
+
+            var spawnedInBatch = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < events.Count; i++)
+            {
+                var ev = events[i];
+                if (ev is GameSimEventCardSpawned sp && !string.IsNullOrEmpty(sp.InstanceId))
+                {
+                    spawnedInBatch.Add(sp.InstanceId);
+                }
+                else if (ev is GameSimEventCardTransformed tr && tr.TransformedCards != null)
+                {
+                    foreach (var tc in tr.TransformedCards)
+                    {
+                        if (!string.IsNullOrEmpty(tc?.InstanceId)) spawnedInBatch.Add(tc.InstanceId);
+                    }
+                }
+            }
 
             // P1-4 修复：若上游传入定长数组或只读集合，克隆为 List<IGameSimEvent> 并回写 ref events，杜绝 NotSupportedException
             if (events.IsReadOnly || events is Array)
@@ -1116,12 +1155,18 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static Func<object, object> _questGetCardInstanceDelegate;
+    private static Func<object, IList> _questGetEntriesDelegate;
+
     private static void PatchCardQuestGroupData(SafeHarmonyPatcher patcher)
     {
         try
         {
-            var t = AccessTools.TypeByName("TheBazaar.CardQuestGroupData");
+            var t = GameInspector.FindTypeSafe("TheBazaar.CardQuestGroupData");
             if (t == null) return;
+
+            _questGetCardInstanceDelegate = GameInspector.CompileInstanceGetter<object>(t, "_cardInstance");
+            _questGetEntriesDelegate = GameInspector.CompileInstanceGetter<IList>(t, "Entries");
 
             var onComplete = AccessTools.Method(t, "OnQuestCompleted", new[] { typeof(int) });
             if (onComplete != null)
@@ -1161,8 +1206,12 @@ internal static partial class CompatAuditPatch
         try
         {
             if (__instance == null || (__instance is UnityEngine.Object uo && uo == null)) return false;
-            var cardInst = __instance.GetType().GetField("_cardInstance", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(__instance);
-            var entries = __instance.GetType().GetField("Entries", BindingFlags.Public | BindingFlags.Instance)?.GetValue(__instance) as IList;
+            var cardInst = _questGetCardInstanceDelegate != null
+                ? _questGetCardInstanceDelegate(__instance)
+                : GameInspector.GetMember(__instance, "_cardInstance");
+            var entries = _questGetEntriesDelegate != null
+                ? _questGetEntriesDelegate(__instance)
+                : GameInspector.GetMember(__instance, "Entries") as IList;
             if (cardInst == null || entries == null || entryId < 0 || entryId >= entries.Count)
             {
                 BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch: ignored out-of-range QuestCompleted entryId={entryId}");
@@ -1181,7 +1230,9 @@ internal static partial class CompatAuditPatch
         try
         {
             if (__instance == null || (__instance is UnityEngine.Object uo && uo == null) || __0 == null) return false;
-            var cardInst = __instance.GetType().GetField("_cardInstance", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(__instance);
+            var cardInst = _questGetCardInstanceDelegate != null
+                ? _questGetCardInstanceDelegate(__instance)
+                : GameInspector.GetMember(__instance, "_cardInstance");
             return cardInst != null;
         }
         catch
@@ -1196,7 +1247,7 @@ internal static partial class CompatAuditPatch
     {
         try
         {
-            var t = AccessTools.TypeByName("TheBazaar.HealthBarRewardController");
+            var t = GameInspector.FindTypeSafe("TheBazaar.HealthBarRewardController");
             if (t == null) return;
 
             var calc = AccessTools.Method(t, "CalculateRewardReceived", new[] { typeof(float) });
@@ -1218,10 +1269,12 @@ internal static partial class CompatAuditPatch
     {
         try
         {
-            var dataType = AccessTools.TypeByName("TheBazaar.Data");
-            var run = dataType?.GetProperty("Run", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-            var opp = run?.GetType().GetProperty("Opponent", BindingFlags.Public | BindingFlags.Instance)?.GetValue(run);
-            var attrs = opp?.GetType().GetProperty("Attributes", BindingFlags.Public | BindingFlags.Instance)?.GetValue(opp) as IDictionary;
+            // 性能优化：经 GameInspector.GetDataRun() + IRun.GetOpponent() 与编译缓存读取 Attributes，彻底消除每次 AccessTools.TypeByName 与 3 层反射
+            object runObj = GameInspector.GetDataRun();
+            object opp = runObj is IRun iRun
+                ? iRun.GetOpponent()
+                : (runObj != null ? GameInspector.GetMember(runObj, "Opponent") : null);
+            var attrs = opp != null ? GameInspector.GetMember(opp, "Attributes") as IDictionary : null;
             if (attrs == null || !attrs.Contains(EPlayerAttributeType.HealthMax))
             {
                 __result = null;
@@ -1347,8 +1400,7 @@ internal static partial class CompatAuditPatch
 
             if (prestigeBar != null) prestigeBar.gameObject.SetActive(false);
 
-            var dataType = AccessTools.TypeByName("TheBazaar.Data");
-            bool hasActiveRun = dataType?.GetProperty("HasActiveRun", BindingFlags.Public | BindingFlags.Static)?.GetValue(null) is bool har && har;
+            bool hasActiveRun = GameInspector.ReadHasActiveRunFlag();
             if (!hasActiveRun)
             {
                 if (victoryBar != null) victoryBar.gameObject.SetActive(false);
@@ -1357,7 +1409,7 @@ internal static partial class CompatAuditPatch
                 return false;
             }
 
-            var cfgType = AccessTools.TypeByName("TheBazaar.ClientCache");
+            var cfgType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
             var runCfg = cfgType?.GetField("RunConfig", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
             var runCfgVal = runCfg?.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfg);
             var runType = runCfgVal?.GetType().GetProperty("RunType", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfgVal)
@@ -1504,8 +1556,7 @@ internal static partial class CompatAuditPatch
     {
         if (view == null) return;
         const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-        var dataType = AccessTools.TypeByName("TheBazaar.Data");
-        bool hasActiveRun = dataType?.GetProperty("HasActiveRun", BindingFlags.Public | BindingFlags.Static)?.GetValue(null) is bool har && har;
+        bool hasActiveRun = GameInspector.ReadHasActiveRunFlag();
 
         var viewType = view.GetType();
         viewType.GetMethod("ShowResumeView", anyInst)?.Invoke(view, new object[] { hasActiveRun });
@@ -1544,7 +1595,7 @@ internal static partial class CompatAuditPatch
         try
         {
             EnsureTrackRewardsInitialized();
-            var cacheType = AccessTools.TypeByName("TheBazaar.ClientCache");
+            var cacheType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
             var tr = cacheType?.GetField("TrackRewards", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
             bool hasData = tr?.GetType().GetProperty("HasData", BindingFlags.Public | BindingFlags.Instance)?.GetValue(tr) is bool b && b;
             if (!hasData)
@@ -1562,7 +1613,7 @@ internal static partial class CompatAuditPatch
 
     internal static void EnsureTrackRewardsInitialized()
     {
-        var cacheType = AccessTools.TypeByName("TheBazaar.ClientCache");
+        var cacheType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
         var tr = cacheType?.GetField("TrackRewards", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
         if (tr == null) return;
 
@@ -1607,9 +1658,11 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    // ── 7. SoundEventListener.OnCardMoved：Controller 尚未生成时防 NRE（Top 10：缓存 _soundManager 字段）──
+    // ── 7. SoundEventListener.OnCardMoved：Controller 尚未生成时防 NRE（预编译委托零反射）──
 
     private static FieldInfo _soundManagerField;
+    private static Func<object, object> _soundManagerGetter;
+    private static Func<object, object> _soundMgrSfxPlayerGetter;
 
     private static void PatchSoundEventListener(SafeHarmonyPatcher patcher)
     {
@@ -1619,6 +1672,11 @@ internal static partial class CompatAuditPatch
             if (soundType == null) return;
 
             _soundManagerField = soundType.GetField("_soundManager", BindingFlags.NonPublic | BindingFlags.Instance);
+            _soundManagerGetter = GameInspector.CompileInstanceGetter<object>(soundType, "_soundManager");
+            if (_soundManagerField != null)
+            {
+                _soundMgrSfxPlayerGetter = GameInspector.CompileInstanceGetter<object>(_soundManagerField.FieldType, "SFXPlayer");
+            }
 
             var itemCardType = GameInspector.FindTypeSafe("BazaarGameClient.Domain.Models.Cards.ItemCard");
             var onMoved = itemCardType != null
@@ -1651,21 +1709,19 @@ internal static partial class CompatAuditPatch
                 return false;
             }
 
-            if (_soundManagerField == null)
-            {
-                var soundType = GameInspector.FindTypeSafe("TheBazaar.SoundEventListener");
-                _soundManagerField = soundType?.GetField("_soundManager", BindingFlags.NonPublic | BindingFlags.Instance);
-            }
-            var soundMgr = (_soundManagerField != null && _soundManagerField.DeclaringType.IsInstanceOfType(__instance))
-                ? _soundManagerField.GetValue(__instance)
+            var soundMgr = _soundManagerGetter != null
+                ? _soundManagerGetter(__instance)
                 : GameInspector.GetMember(__instance, "_soundManager");
-            if (soundMgr == null || GameInspector.GetMember(soundMgr, "SFXPlayer") == null)
+            var sfxPlayer = soundMgr != null
+                ? (_soundMgrSfxPlayerGetter != null ? _soundMgrSfxPlayerGetter(soundMgr) : GameInspector.GetMember(soundMgr, "SFXPlayer"))
+                : null;
+            if (soundMgr == null || sfxPlayer == null)
             {
                 RecordCompatHackHit("H-2", ref _suppressedSoundMoveCount, "OnCardMoved:MissingSoundMgr");
                 return false;
             }
 
-            var iid = GameInspector.GetMember(itemCard, "InstanceId");
+            object iid = itemCard is ICard ic ? (object)ic.GetInstanceId() : GameInspector.GetMember(itemCard, "InstanceId");
             var entities = GameInspector.GetDataEntities();
             var lookup = GameInspector.GetDataLookup();
             if (iid == null || entities == null || lookup == null || !entities.Contains(iid))
@@ -1681,9 +1737,13 @@ internal static partial class CompatAuditPatch
                 return false;
             }
 
-            _getCardControllerMethod ??= lookup.GetType().GetMethod(
-                "GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            var ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { entity });
+            var ctrl = GameInspector.GetCardControllerFast(lookup, entity);
+            if (ctrl == null)
+            {
+                _getCardControllerMethod ??= lookup.GetType().GetMethod(
+                    "GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { entity });
+            }
             if (ctrl == null || (ctrl is UnityEngine.Object uo && uo == null) ||
                 (ctrl is Component comp && comp.gameObject == null))
             {

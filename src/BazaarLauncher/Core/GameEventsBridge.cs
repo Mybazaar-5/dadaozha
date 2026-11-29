@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Linq.Expressions;
 using System.Reflection;
 
 namespace BazaarLauncher.Core;
@@ -14,8 +15,15 @@ internal static class GameEventsBridge
     private const BindingFlags AllMemberFlags =
         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
 
+    private sealed class TriggerInvokerEntry
+    {
+        public MethodInfo Method;
+        public ParameterInfo[] Parameters;
+    }
+
     private static readonly ConcurrentDictionary<string, byte> LoggedWarnings = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<(Type EventType, int ArgCount), MethodInfo> TriggerMethodCache = new();
+    private static readonly ConcurrentDictionary<(Type EventType, int ArgCount), TriggerInvokerEntry> TriggerMethodCache = new();
+    private static readonly ConcurrentDictionary<(Type OwnerType, string MemberName), Func<object, object>> MemberGetterCache = new();
     private static Type _cachedEventsType;
 
     /// <summary>
@@ -78,27 +86,67 @@ internal static class GameEventsBridge
 
     private static object ReadMemberValue(Type type, object instance, string memberName)
     {
+        Func<object, object> getter = MemberGetterCache.GetOrAdd((type, memberName), static key => BuildMemberGetter(key.OwnerType, key.MemberName));
+        return getter(instance);
+    }
+
+    private static Func<object, object> BuildMemberGetter(Type type, string memberName)
+    {
         FieldInfo fi = type.GetField(memberName, AllMemberFlags);
-        if (fi != null) return fi.GetValue(fi.IsStatic ? null : instance);
+        if (fi != null)
+        {
+            try
+            {
+                var pInst = Expression.Parameter(typeof(object), "inst");
+                Expression access = fi.IsStatic
+                    ? Expression.Field(null, fi)
+                    : Expression.Field(Expression.Convert(pInst, fi.DeclaringType ?? type), fi);
+                return Expression.Lambda<Func<object, object>>(Expression.Convert(access, typeof(object)), pInst).Compile();
+            }
+            catch
+            {
+                return inst => fi.GetValue(fi.IsStatic ? null : inst);
+            }
+        }
 
         PropertyInfo pi = type.GetProperty(memberName, AllMemberFlags);
-        if (pi != null && pi.CanRead) return pi.GetValue(pi.GetMethod?.IsStatic == true ? null : instance);
+        if (pi != null && pi.CanRead && pi.GetIndexParameters().Length == 0)
+        {
+            try
+            {
+                var pInst = Expression.Parameter(typeof(object), "inst");
+                bool isStatic = pi.GetMethod?.IsStatic == true;
+                Expression access = isStatic
+                    ? Expression.Property(null, pi)
+                    : Expression.Property(Expression.Convert(pInst, pi.DeclaringType ?? type), pi);
+                return Expression.Lambda<Func<object, object>>(Expression.Convert(access, typeof(object)), pInst).Compile();
+            }
+            catch
+            {
+                bool isStatic = pi.GetMethod?.IsStatic == true;
+                return inst => pi.GetValue(isStatic ? null : inst);
+            }
+        }
 
-        return null;
+        return static _ => null;
     }
 
     private static bool TryInvokeTrigger(object evObj, string eventName, object[] args)
     {
         Type evType = evObj.GetType();
-        MethodInfo method = TriggerMethodCache.GetOrAdd((evType, args.Length), static key => FindBestTriggerMethod(key.EventType, key.ArgCount));
-        if (method == null)
+        TriggerInvokerEntry entry = TriggerMethodCache.GetOrAdd((evType, args.Length), static key =>
+        {
+            MethodInfo m = FindBestTriggerMethod(key.EventType, key.ArgCount);
+            return m == null ? null : new TriggerInvokerEntry { Method = m, Parameters = m.GetParameters() };
+        });
+        if (entry == null)
         {
             LogWarningOnce("no-trigger-" + evType.FullName + "#" + args.Length,
                 $"[GameEventsBridge] 事件 '{eventName}' ({evType.Name}) 未找到匹配 {args.Length} 参数的 Trigger 方法");
             return false;
         }
 
-        ParameterInfo[] ps = method.GetParameters();
+        ParameterInfo[] ps = entry.Parameters;
         object[] invokeArgs;
         if (ps.Length == args.Length)
         {
@@ -120,7 +168,7 @@ internal static class GameEventsBridge
             return false;
         }
 
-        method.Invoke(evObj, invokeArgs);
+        entry.Method.Invoke(evObj, invokeArgs);
         return true;
     }
 

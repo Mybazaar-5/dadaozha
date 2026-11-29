@@ -3,8 +3,8 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "revision": "2026.11.21-01",
-  "generatedAt": "2026-11-21T16:34:01Z",
-  "sha256": "59b8d66f4d3f152c49ec84470d3f6e9946be5d49d74c386fa7bae7daf4946efd",
+  "generatedAt": "2026-11-29T09:40:49Z",
+  "sha256": "7b01bbb8c410ba3bae56435b7be4ad5eed2367dc692d6649a04ed448c97c79f3",
   "minGameDataVersion": "5.0.0",
   "priority": "override",
   "entryCount": {
@@ -1008,7 +1008,7 @@
     "ef12c160-99ce-4171-a7ba-7fccaaafa239": {
       "title": "先发制人",
       "tooltips": {
-        "0": "当你使用一件物品时，你所有的物品失去 10% 暴击率"
+        "1": "当你使用一件物品时，你所有的物品失去 10% 暴击率"
       }
     }
   },

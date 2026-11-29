@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -28,11 +29,23 @@ public sealed partial class Persistence : IDisposable
     public const int MaxDebounceRetries = 5;
     public const int MaxTrackedRunGenEntries = 10_000;
 
-    private sealed record PendingRunSave(RunRow Row, long Generation, long DueTickMs, int RetryCount = 0);
+    private sealed record PendingRunSave(
+        string RunId,
+        Guid AccountId,
+        RunRow? Row,
+        Func<bool, int, RunRow?>? LazyRowBuilder,
+        bool IsTerminal,
+        long Generation,
+        long DueTickMs,
+        int RetryCount = 0);
+
+    private static readonly object ConfiguredHandleSentinel = new();
 
     private readonly string _writeConnString;
     private readonly string _readConnString;
     private readonly object _writeLock = new();
+    private readonly ConditionalWeakTable<object, object> _configuredWriteHandles = new();
+    private readonly ConditionalWeakTable<object, object> _configuredReadHandles = new();
     private readonly object _debounceSync = new();
     private readonly Dictionary<string, PendingRunSave> _pendingSaves = new(StringComparer.Ordinal);
     // 严格分锁：_endedRunGenerations 仅在 _debounceSync (L6) 内独立维护与裁剪
@@ -72,7 +85,10 @@ public sealed partial class Persistence : IDisposable
         DbPath = dbPath;
         Directory.CreateDirectory(Path.GetDirectoryName(dbPath) ?? ".");
 
-        // 写连接复用标准池化连接串（默认 Pooling=True / ReadWriteCreate），确保对已有旧库立即切换 WAL 无锁冲突
+        // P0-2：写连接保持标准连接串（默认 Pooling=True / ReadWriteCreate）与旧库/外部连接共享同一池桶，确保旧库立即切换 WAL 无锁冲突；
+        // 同时在 OpenWriteConnectionLocked 内按底层 SafeHandle 对象身份自动注入全套会话级 PRAGMA
+        // （synchronous=NORMAL / temp_store=MEMORY / busy_timeout=5000 / foreign_keys=ON），
+        // 既根治连接池 30s 回收后 synchronous 退回 FULL 的写盘尖刺，又 100% 兼容 ClearAllPools() 即时释放文件锁。
         _writeConnString = $"Data Source={dbPath}";
         var readBuilder = new SqliteConnectionStringBuilder
         {
@@ -99,30 +115,102 @@ public sealed partial class Persistence : IDisposable
     }
 
     /// <summary>
-    /// 从池化连接获取写连接（由连接池持久化复用原生 sqlite3 句柄，且 ForeignKeys / DefaultTimeout 由连接串原生生效，
-    /// 无需每请求重复执行 3 条 PRAGMA；using 结束后归还连接池，保证停服与 ClearAllPools 零文件锁残留）。
+    /// 在持有 _writeLock 时获取池化写连接，并按底层 SafeHandle 引用确保每次新建连接（含池回收/重连）
+    /// 自动施加全套会话级 PRAGMA（synchronous=NORMAL / temp_store=MEMORY / busy_timeout=5000 / foreign_keys=ON）。
     /// </summary>
-    private SqliteConnection OpenWriteConnection()
+    private SqliteConnection OpenWriteConnectionLocked()
     {
         var conn = new SqliteConnection(_writeConnString);
-        conn.Open();
-        return conn;
+        try
+        {
+            conn.Open();
+            var handle = conn.Handle;
+            if (handle == null || !_configuredWriteHandles.TryGetValue(handle, out _))
+            {
+                using (var pragmas = conn.CreateCommand())
+                {
+                    pragmas.CommandText = """
+                        PRAGMA synchronous=NORMAL;
+                        PRAGMA temp_store=MEMORY;
+                        PRAGMA busy_timeout=5000;
+                        PRAGMA foreign_keys=ON;
+                        """;
+                    pragmas.ExecuteNonQuery();
+                }
+                if (handle != null)
+                    _configuredWriteHandles.AddOrUpdate(handle, ConfiguredHandleSentinel);
+            }
+            return conn;
+        }
+        catch
+        {
+            conn.Dispose();
+            throw;
+        }
     }
 
-    /// <summary>打开一条池化只读连接，用于高并发无阻塞读取。</summary>
+    /// <summary>测试/诊断辅助：读取当前写连接上生效的会话级 PRAGMA 状态，并可选清空连接池模拟 30s 回收重开后校验 PRAGMA 仍保持生效。</summary>
+    public (int Synchronous, int BusyTimeout, int ForeignKeys, int TempStore) InspectWriteConnectionPragmas(bool forceReopen = false)
+    {
+        lock (_writeLock)
+        {
+            if (forceReopen)
+            {
+                using var poolKey = new SqliteConnection(_writeConnString);
+                SqliteConnection.ClearPool(poolKey);
+            }
+            using var conn = OpenWriteConnectionLocked();
+            static int ReadPragma(SqliteConnection c, string sql)
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = sql;
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            }
+            return (
+                ReadPragma(conn, "PRAGMA synchronous;"),
+                ReadPragma(conn, "PRAGMA busy_timeout;"),
+                ReadPragma(conn, "PRAGMA foreign_keys;"),
+                ReadPragma(conn, "PRAGMA temp_store;")
+            );
+        }
+    }
+
+    /// <summary>打开一条池化只读连接，用于高并发无阻塞读取（新建底层句柄时自动施加 temp_store/busy_timeout）。</summary>
     private SqliteConnection OpenReadConnection()
     {
         var conn = new SqliteConnection(_readConnString);
-        conn.Open();
-        return conn;
+        try
+        {
+            conn.Open();
+            var handle = conn.Handle;
+            if (handle == null || !_configuredReadHandles.TryGetValue(handle, out _))
+            {
+                using (var pragmas = conn.CreateCommand())
+                {
+                    pragmas.CommandText = """
+                        PRAGMA temp_store=MEMORY;
+                        PRAGMA busy_timeout=5000;
+                        """;
+                    pragmas.ExecuteNonQuery();
+                }
+                if (handle != null)
+                    _configuredReadHandles.AddOrUpdate(handle, ConfiguredHandleSentinel);
+            }
+            return conn;
+        }
+        catch
+        {
+            conn.Dispose();
+            throw;
+        }
     }
 
-    /// <summary>执行带事务保护的写操作，统一串行化至单写通道。</summary>
+    /// <summary>执行带事务保护的写操作，统一串行化至受 _writeLock 保护的写通道。</summary>
     internal T ExecuteWrite<T>(Func<SqliteConnection, SqliteTransaction, T> action)
     {
         lock (_writeLock)
         {
-            using var conn = OpenWriteConnection();
+            using var conn = OpenWriteConnectionLocked();
             using var tx = conn.BeginTransaction();
             try
             {
@@ -159,21 +247,11 @@ public sealed partial class Persistence : IDisposable
     {
         lock (_writeLock)
         {
-            using var conn = OpenWriteConnection();
+            using var conn = OpenWriteConnectionLocked();
             using (var wal = conn.CreateCommand())
             {
                 wal.CommandText = "PRAGMA journal_mode=WAL;";
                 _ = wal.ExecuteScalar();
-            }
-            using (var pragmas = conn.CreateCommand())
-            {
-                pragmas.CommandText = """
-                    PRAGMA synchronous=NORMAL;
-                    PRAGMA temp_store=MEMORY;
-                    PRAGMA busy_timeout=5000;
-                    PRAGMA foreign_keys=ON;
-                    """;
-                pragmas.ExecuteNonQuery();
             }
 
             // 1. 既有基础 4 张核心表（完全兼容旧版结构，不删除、不改名任何历史列）
@@ -581,7 +659,56 @@ public sealed partial class Persistence : IDisposable
                 EnsureColumn(c, "pvp_ghosts", "game_data_hash", "TEXT NOT NULL DEFAULT ''");
             });
 
-            Console.WriteLine($"[Persistence] SQLite schema ready (latest=v7_pvp_ghosts_gamedata_hash, db={DbPath})");
+            ApplyMigration(conn, 8, "v8_xp_migration_and_tourney_last_pvp_day", c =>
+            {
+                EnsureColumn(c, "tournament_lobby_members", "last_completed_pvp_day", "INTEGER NOT NULL DEFAULT 0");
+
+                static int MigrateCustomRulesTable(SqliteConnection dbConn, string tableName)
+                {
+                    var updates = new List<(string AccountId, string NewJson)>();
+                    using (var sel = dbConn.CreateCommand())
+                    {
+                        sel.CommandText = $"SELECT account_id, custom_rules_json FROM {tableName} WHERE custom_rules_json IS NOT NULL AND custom_rules_json != '';";
+                        using var r = sel.ExecuteReader();
+                        while (r.Read())
+                        {
+                            string accId = r.IsDBNull(0) ? "" : r.GetString(0);
+                            string rawJson = r.IsDBNull(1) ? "" : r.GetString(1);
+                            if (string.IsNullOrEmpty(accId) || string.IsNullOrEmpty(rawJson)) continue;
+                            if (BazaarServer.Accounts.PlayerRuleStore.TryMigrateLegacyRuleJson(rawJson, out string newJson))
+                                updates.Add((accId, newJson));
+                        }
+                    }
+
+                    if (updates.Count == 0) return 0;
+
+                    using var upd = dbConn.CreateCommand();
+                    upd.CommandText = $"UPDATE {tableName} SET custom_rules_json = $cr WHERE account_id = $id;";
+                    var pCr = upd.CreateParameter();
+                    pCr.ParameterName = "$cr";
+                    var pId = upd.CreateParameter();
+                    pId.ParameterName = "$id";
+                    upd.Parameters.Add(pCr);
+                    upd.Parameters.Add(pId);
+
+                    foreach (var (accId, newJson) in updates)
+                    {
+                        pCr.Value = newJson;
+                        pId.Value = accId;
+                        upd.ExecuteNonQuery();
+                    }
+                    return updates.Count;
+                }
+
+                int migratedAccounts = MigrateCustomRulesTable(c, "accounts");
+                int migratedStaging = MigrateCustomRulesTable(c, "account_custom_rules");
+                if (migratedAccounts + migratedStaging > 0)
+                {
+                    Console.WriteLine($"[Persistence] Migration #8 平滑迁移历史 startingExperience 3→2 规则记录：accounts={migratedAccounts}, staging={migratedStaging}");
+                }
+            });
+
+            Console.WriteLine($"[Persistence] SQLite schema ready (latest=v8_xp_migration_and_tourney_last_pvp_day, db={DbPath})");
         }
     }
 
@@ -1144,8 +1271,8 @@ public sealed partial class Persistence : IDisposable
     public void FlushRunImmediate(RunState run, string accountIdOrSnapshot, bool isCustomRule = false)
         => SaveRunSnapshot(run, accountIdOrSnapshot, isCustomRule);
 
-    /// <summary>立即取消指定 RunId 的防抖计时并同步落盘其最新待保存快照。</summary>
-    public void FlushRunImmediate(string runId)
+    /// <summary>立即取消指定 RunId 的防抖计时并同步落盘其最新待保存快照（物化/写盘失败时按代次回滚防丢）。</summary>
+    public void FlushRunImmediate(string runId, bool callerHoldsSessionGate = false)
     {
         if (string.IsNullOrWhiteSpace(runId)) return;
 
@@ -1157,22 +1284,106 @@ public sealed partial class Persistence : IDisposable
             RescheduleTimerLocked();
         }
 
-        WriteBatch(new[] { entry });
+        try
+        {
+            var materialized = MaterializePendingSave(entry, callerHoldsSessionGate, gateWaitTimeoutMs: 2000);
+            if (materialized != null)
+                WriteBatch(new[] { materialized });
+        }
+        catch (Exception ex)
+        {
+            RequeueFailedPendingSaves(new[] { entry }, incrementRetry: false);
+            Console.Error.WriteLine($"[Persistence][WARN] FlushRunImmediate({runId}) 失败，已回滚防抖队列等待重试：{ex.Message}");
+            throw;
+        }
     }
 
-    /// <summary>按 RunId 在 1500ms 窗口内合并高频写入（如 MoveItem 拖拽），仅在超时后异步落盘最新一次。</summary>
+    /// <summary>仅冲刷指定账号名下挂起的防抖快照（避免离线投降误触发全服 FlushAllPending 造成跨玩家锁争用与超时丢包）。</summary>
+    public void FlushAccountPendingSaves(Guid accountId)
+    {
+        if (accountId == Guid.Empty) return;
+
+        List<PendingRunSave>? accountBatch = null;
+        lock (_debounceSync)
+        {
+            if (_pendingSaves.Count == 0) return;
+            foreach (var kv in _pendingSaves)
+            {
+                if (kv.Value.AccountId == accountId)
+                {
+                    accountBatch ??= new List<PendingRunSave>();
+                    accountBatch.Add(kv.Value);
+                }
+            }
+            if (accountBatch != null)
+            {
+                foreach (var item in accountBatch)
+                    _pendingSaves.Remove(item.RunId);
+                RescheduleTimerLocked();
+            }
+        }
+
+        if (accountBatch is not { Count: > 0 })
+            return;
+
+        MaterializeAndWriteWithRollback(accountBatch, gateWaitTimeoutMs: 2000, incrementRetryOnFailure: false, contextTag: $"FlushAccount({accountId:N})");
+    }
+
+    /// <summary>
+    /// P0-2 真防抖：按 RunId 在防抖窗口内合并高频写入（如 MoveItem 拖拽或普通交互），
+    /// 入队瞬间零 JSON 序列化，仅在窗口到期或显式 Flush 时才懒序列化并异步落盘最新一次。
+    /// </summary>
     public void SaveRunSnapshotDebounced(RunState run, string accountIdOrSnapshot, bool isCustomRule = false)
+        => SaveRunSnapshotDebounced(run, accountIdOrSnapshot, sessionGate: null, isCustomRule: isCustomRule, delayMs: DefaultSaveDebounceMs);
+
+    /// <summary>
+    /// P0-2 真懒序列化有序防抖落盘：支持绑定会话门闩 <paramref name="sessionGate"/>（防抖到期时短锁抓取权威快照；
+    /// 已持锁调用方通过 <see cref="FlushRunImmediate(string, bool)"/> 传 callerHoldsSessionGate=true 杜绝死锁）与自定义延迟窗口。
+    /// </summary>
+    public void SaveRunSnapshotDebounced(
+        RunState run,
+        string accountIdOrSnapshot,
+        SemaphoreSlim? sessionGate,
+        bool isCustomRule = false,
+        int delayMs = DefaultSaveDebounceMs)
     {
         ArgumentNullException.ThrowIfNull(run);
-        var row = BuildRunRowFromState(run, accountIdOrSnapshot, explicitSnapshotJson: null, isCustomRule);
-        bool isTerminalRow = row.IsEnded || IsTerminalState(row.State);
+        string runId = run.RunId;
+        bool isTerminalRow = IsTerminalState(run.State);
+        int effectiveDelayMs = Math.Max(10, delayMs);
+
+        // 若调用方显式传入已经序列化好的快照 JSON，直接封装为即时 Row；否则延后至到期/Flush 懒序列化，消除热路径 JSON 分配
+        bool secondArgIsSnapshot = !string.IsNullOrWhiteSpace(accountIdOrSnapshot) &&
+            accountIdOrSnapshot.TrimStart().StartsWith('{');
+        Guid accountGuid = ResolveAccountGuid(run, accountIdOrSnapshot, secondArgIsSnapshot);
+        RunRow? eagerRow = secondArgIsSnapshot
+            ? BuildRunRowFromState(run, accountIdOrSnapshot, explicitSnapshotJson: null, isCustomRule)
+            : null;
+        Func<bool, int, RunRow?>? lazyBuilder = secondArgIsSnapshot
+            ? null
+            : (callerHoldsGate, waitTimeoutMs) =>
+            {
+                if (sessionGate == null || callerHoldsGate)
+                    return BuildRunRowFromState(run, accountIdOrSnapshot, explicitSnapshotJson: null, isCustomRule);
+
+                if (!sessionGate.Wait(Math.Max(10, waitTimeoutMs)))
+                    throw new TimeoutException($"等待会话门闩序列化快照超时 (runId={runId}, timeoutMs={waitTimeoutMs})");
+                try
+                {
+                    return BuildRunRowFromState(run, accountIdOrSnapshot, explicitSnapshotJson: null, isCustomRule);
+                }
+                finally
+                {
+                    sessionGate.Release();
+                }
+            };
 
         bool writeDirectly = false;
         long directGen = 0;
         lock (_debounceSync)
         {
             // D2-P1-01：已终结局直接丢弃迟到非终态快照；已投降局拦截任何后续覆盖
-            if (_endedRunGenerations.TryGetValue(row.RunId, out var endInfo)
+            if (_endedRunGenerations.TryGetValue(runId, out var endInfo)
                 && (!isTerminalRow || endInfo.IsConceded))
             {
                 return;
@@ -1186,18 +1397,148 @@ public sealed partial class Persistence : IDisposable
             else
             {
                 long gen = ++_debounceGeneration;
-                long dueMs = Environment.TickCount64 + DefaultSaveDebounceMs;
-                _pendingSaves[row.RunId] = new PendingRunSave(row, gen, dueMs, RetryCount: 0);
+                long dueMs = Environment.TickCount64 + effectiveDelayMs;
+                _pendingSaves[runId] = new PendingRunSave(runId, accountGuid, eagerRow, lazyBuilder, isTerminalRow, gen, dueMs, RetryCount: 0);
                 RescheduleTimerLocked();
             }
         }
 
         // 严禁在持有 _debounceSync 时获取 _writeLock（保持 L6 与 L7 永不嵌套）
         if (writeDirectly)
-            WriteBatch(new[] { new PendingRunSave(row, directGen, 0, RetryCount: 0) });
+        {
+            var directEntry = new PendingRunSave(runId, accountGuid, eagerRow, lazyBuilder, isTerminalRow, directGen, 0, RetryCount: 0);
+            var materialized = MaterializePendingSave(directEntry, callerHoldsSessionGate: sessionGate != null, gateWaitTimeoutMs: 2000);
+            if (materialized != null)
+                WriteBatch(new[] { materialized });
+        }
     }
 
-    /// <summary>优雅停服或测试断言前冲刷所有挂起的防抖对局快照及已注册的防抖缓存。</summary>
+    private static Guid ResolveAccountGuid(RunState run, string accountIdOrSnapshot, bool secondArgIsSnapshot)
+    {
+        if (!secondArgIsSnapshot && Guid.TryParse(accountIdOrSnapshot, out var parsedFromArg))
+            return parsedFromArg;
+        if (!string.IsNullOrWhiteSpace(run.AccountId) && Guid.TryParse(run.AccountId, out var parsedFromRun))
+            return parsedFromRun;
+        return Guid.Empty;
+    }
+
+    private PendingRunSave? MaterializePendingSave(PendingRunSave item, bool callerHoldsSessionGate, int gateWaitTimeoutMs = 2000)
+    {
+        if (item.Row != null)
+            return item;
+        if (item.LazyRowBuilder == null)
+            return null;
+
+        RunRow? built = item.LazyRowBuilder(callerHoldsSessionGate, gateWaitTimeoutMs);
+        if (built == null)
+            return null;
+
+        bool isTerminal = built.IsEnded || IsTerminalState(built.State);
+        // 在无锁序列化之后、进 _writeLock 之前，做一次轻量 L6 栅栏核验，防止并发 Concede/MarkRunEnded 后被迟到快照复活
+        lock (_debounceSync)
+        {
+            if (_endedRunGenerations.TryGetValue(built.RunId, out var endInfo)
+                && (!isTerminal || endInfo.IsConceded))
+            {
+                return null;
+            }
+        }
+
+        return item with { Row = built, LazyRowBuilder = null, IsTerminal = isTerminal };
+    }
+
+    private void RequeueFailedPendingSaves(IEnumerable<PendingRunSave> failedItems, bool incrementRetry)
+    {
+        lock (_debounceSync)
+        {
+            if (_disposed != 0)
+                return;
+
+            long retryNow = Environment.TickCount64;
+            bool requeuedAny = false;
+            foreach (var item in failedItems)
+            {
+                // 若已有更新代次入队，绝不用旧快照覆盖
+                if (_pendingSaves.TryGetValue(item.RunId, out var newer) && newer.Generation >= item.Generation)
+                    continue;
+
+                bool isTerminal = item.IsTerminal || (item.Row != null && (item.Row.IsEnded || IsTerminalState(item.Row.State)));
+                if (_endedRunGenerations.TryGetValue(item.RunId, out var endInfo)
+                    && (!isTerminal || endInfo.IsConceded))
+                {
+                    continue;
+                }
+
+                if (incrementRetry && item.RetryCount >= MaxDebounceRetries)
+                    continue;
+
+                long backoffMs = incrementRetry
+                    ? Math.Min(8000L, 500L << item.RetryCount)
+                    : 250L;
+                _pendingSaves[item.RunId] = item with
+                {
+                    DueTickMs = retryNow + backoffMs,
+                    RetryCount = incrementRetry ? item.RetryCount + 1 : item.RetryCount,
+                };
+                requeuedAny = true;
+            }
+
+            if (requeuedAny)
+                RescheduleTimerLocked();
+        }
+    }
+
+    private void MaterializeAndWriteWithRollback(
+        List<PendingRunSave> batch,
+        int gateWaitTimeoutMs,
+        bool incrementRetryOnFailure,
+        string contextTag)
+    {
+        var readyBatch = new List<PendingRunSave>(batch.Count);
+        List<PendingRunSave>? failedBatch = null;
+        for (int i = 0; i < batch.Count; i++)
+        {
+            try
+            {
+                var mat = MaterializePendingSave(batch[i], callerHoldsSessionGate: false, gateWaitTimeoutMs: gateWaitTimeoutMs);
+                if (mat != null) readyBatch.Add(mat);
+            }
+            catch (Exception ex)
+            {
+                failedBatch ??= new List<PendingRunSave>();
+                failedBatch.Add(batch[i]);
+                if (!incrementRetryOnFailure)
+                    Console.Error.WriteLine($"[Persistence][WARN] {contextTag} 物化快照失败（runId={batch[i].RunId}），将回滚重试：{ex.Message}");
+            }
+        }
+
+        try
+        {
+            if (readyBatch.Count > 0)
+                WriteBatch(readyBatch);
+        }
+        catch (Exception ex)
+        {
+            long errCount = Interlocked.Increment(ref _debounceWriteErrorCount);
+            long nowTick = Environment.TickCount64;
+            long prevLog = Volatile.Read(ref _lastDebounceErrorLogTickMs);
+            if (prevLog == 0 || nowTick - prevLog >= 5000)
+            {
+                Volatile.Write(ref _lastDebounceErrorLogTickMs, nowTick);
+                Console.Error.WriteLine($"[Persistence][WARN] {contextTag} 批量落盘异常（累计 {errCount} 次，将自动退避重试）：{ex.Message}");
+            }
+
+            failedBatch ??= new List<PendingRunSave>();
+            failedBatch.AddRange(readyBatch);
+        }
+
+        if (failedBatch is { Count: > 0 })
+        {
+            RequeueFailedPendingSaves(failedBatch, incrementRetry: incrementRetryOnFailure);
+        }
+    }
+
+    /// <summary>优雅停服或测试断言前冲刷所有挂起的防抖对局快照及已注册的防抖缓存（失败项按代次回滚防丢）。</summary>
     public void FlushAllPending()
     {
         List<PendingRunSave> batch;
@@ -1214,11 +1555,14 @@ public sealed partial class Persistence : IDisposable
         }
 
         if (batch.Count > 0)
-            WriteBatch(batch);
+        {
+            MaterializeAndWriteWithRollback(batch, gateWaitTimeoutMs: 2000, incrementRetryOnFailure: false, contextTag: "FlushAllPending");
+        }
 
         foreach (var cb in callbacks)
         {
-            try { cb(); } catch { }
+            try { cb(); }
+            catch (Exception ex) { Console.Error.WriteLine($"[Persistence][WARN] FlushAllPending 回调执行异常：{ex.Message}"); }
         }
     }
 
@@ -1245,7 +1589,7 @@ public sealed partial class Persistence : IDisposable
                 if (dueBatch != null)
                 {
                     foreach (var item in dueBatch)
-                        _pendingSaves.Remove(item.Row.RunId);
+                        _pendingSaves.Remove(item.RunId);
                 }
 
                 RescheduleTimerLocked();
@@ -1254,54 +1598,8 @@ public sealed partial class Persistence : IDisposable
             if (dueBatch is not { Count: > 0 })
                 return;
 
-            try
-            {
-                WriteBatch(dueBatch);
-            }
-            catch (Exception ex)
-            {
-                long errCount = Interlocked.Increment(ref _debounceWriteErrorCount);
-                long nowTick = Environment.TickCount64;
-                long prevLog = Volatile.Read(ref _lastDebounceErrorLogTickMs);
-                if (prevLog == 0 || nowTick - prevLog >= 5000)
-                {
-                    Volatile.Write(ref _lastDebounceErrorLogTickMs, nowTick);
-                    Console.Error.WriteLine($"[Persistence][WARN] 防抖批量落盘异常（累计 {errCount} 次，将自动退避重试）：{ex.Message}");
-                }
-
-                // 指数退避重试未超过上限且未被更新版本/终态栅栏替代的条目
-                lock (_debounceSync)
-                {
-                    if (_disposed != 0)
-                        return;
-
-                    long retryNow = Environment.TickCount64;
-                    foreach (var item in dueBatch)
-                    {
-                        if (_pendingSaves.ContainsKey(item.Row.RunId))
-                            continue;
-
-                        bool isTerminal = item.Row.IsEnded || IsTerminalState(item.Row.State);
-                        if (_endedRunGenerations.TryGetValue(item.Row.RunId, out var endInfo)
-                            && (!isTerminal || endInfo.IsConceded))
-                        {
-                            continue;
-                        }
-
-                        if (item.RetryCount >= MaxDebounceRetries)
-                            continue;
-
-                        long backoffMs = Math.Min(8000L, 500L << item.RetryCount);
-                        _pendingSaves[item.Row.RunId] = item with
-                        {
-                            DueTickMs = retryNow + backoffMs,
-                            RetryCount = item.RetryCount + 1,
-                        };
-                    }
-
-                    RescheduleTimerLocked();
-                }
-            }
+            // P2 队头阻塞修复：定时批处理仅短等 sessionGate 150ms，单玩家忙碌立即跳过进退避重试，绝不阻塞同批全部正常玩家
+            MaterializeAndWriteWithRollback(dueBatch, gateWaitTimeoutMs: 150, incrementRetryOnFailure: true, contextTag: "防抖定时落盘");
         }
         catch (Exception fatalEx)
         {
@@ -1362,7 +1660,7 @@ public sealed partial class Persistence : IDisposable
             }
         }
 
-        WriteBatch(new[] { new PendingRunSave(run, gen, 0, RetryCount: 0) });
+        WriteBatch(new[] { new PendingRunSave(run.RunId, run.AccountId, run, null, isTerminalRow, gen, 0, RetryCount: 0) });
     }
 
     private void WriteBatch(IReadOnlyList<PendingRunSave> batch)
@@ -1376,6 +1674,7 @@ public sealed partial class Persistence : IDisposable
             foreach (var item in batch)
             {
                 var run = item.Row;
+                if (run == null) continue;
                 if (_lastPersistedGen.TryGetValue(run.RunId, out long lastGen) && item.Generation < lastGen)
                     continue;
 
@@ -1787,7 +2086,7 @@ public sealed partial class Persistence : IDisposable
         {
             foreach (var kv in _pendingSaves)
             {
-                if (kv.Value.Row.AccountId == accountId)
+                if (kv.Value.AccountId == accountId)
                     pendingRunIds.Add(kv.Key);
             }
 
@@ -3125,7 +3424,20 @@ public sealed partial class Persistence : IDisposable
 
         if (remaining.Count > 0)
         {
-            try { WriteBatch(remaining); } catch { }
+            var ready = new List<PendingRunSave>(remaining.Count);
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                try
+                {
+                    var mat = MaterializePendingSave(remaining[i], callerHoldsSessionGate: false);
+                    if (mat != null) ready.Add(mat);
+                }
+                catch { }
+            }
+            if (ready.Count > 0)
+            {
+                try { WriteBatch(ready); } catch { }
+            }
         }
 
         foreach (var cb in callbacks)
@@ -3141,10 +3453,17 @@ public sealed partial class Persistence : IDisposable
         {
             try
             {
-                using var conn = OpenWriteConnection();
+                using var conn = OpenWriteConnectionLocked();
                 using var ck = conn.CreateCommand();
                 ck.CommandText = "PRAGMA wal_checkpoint(PASSIVE);";
                 ck.ExecuteNonQuery();
+                SqliteConnection.ClearPool(conn);
+            }
+            catch { }
+            try
+            {
+                using var rConn = new SqliteConnection(_readConnString);
+                SqliteConnection.ClearPool(rConn);
             }
             catch { }
         }

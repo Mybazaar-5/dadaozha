@@ -886,7 +886,9 @@ public sealed class GhostLineupStore
         UnlockedSlotsMask = b.UnlockedSlotsMask,
         PowerBucket = b.PowerBucket,
         EstimatedWinRate = b.EstimatedWinRate,
-        Source = b.Source,
+        // 规划器保存的对手阵容属于玩家定制盘面，统一标为 "custom"（位于跨版本读时清洗豁免名单），
+        // 避免从 real_compass_anchor 挑出并改属性的对手进局被 ToPlayerState 静默回滚。
+        Source = "custom",
         Persona = b.Persona,
         Archetype = b.Archetype,
         IsPlayerGhost = b.IsPlayerGhost,
@@ -1053,7 +1055,7 @@ public sealed class GhostLineupStore
             "PAYLOAD_TOO_LARGE" => GhostLineupResult<T>.Failure(
                 413,
                 "PAYLOAD_TOO_LARGE",
-                "方案数据超过 64 KB 上限，请精简天数或配置后再保存",
+                $"方案数据超过 {PlannerCatalogConstants.MaxLineupJsonBytes / 1024} KB 上限，请精简天数或配置后再保存",
                 warnings: warnings),
             _ => GhostLineupResult<T>.Failure(
                 400,

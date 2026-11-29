@@ -185,8 +185,27 @@ internal sealed partial class CustomGameplayUI
         _socialMessages.Clear();
         System.Threading.Interlocked.Exchange(ref _lastSocialEventId, 0L);
 
+        // 清理活跃对局规则缓存，防止旧服对局规则/RunId 污染新服
+        _activeRunRules = null;
+        _activeRunId = string.Empty;
+        _activeRunFetchedId = string.Empty;
+
+        // 清理 SeedPlanner（种子与每日对手）旧服缓存，递增序列号作废旧服在途响应
+        _spFetchSeq++;
+        _spCtx = null;
+        _spLineupFp = string.Empty;
+        _spLastFetchAt = -999f;
+        _spLastError = string.Empty;
+        _spHeaderMsg = string.Empty;
+        _spHeaderIsErr = false;
+        _spSeedInputDirty = false;
+        _spActiveRunToastedId = string.Empty;
+        _spLastSeedStatusText = string.Empty;
+        _spAfterFetch = null;
+
         RefreshServerAndCommunityUi();
-        StartInitialBackgroundFetch();
+        StartInitialBackgroundFetch(forceRefreshAfterAuth: true);
+        SpFetchContextAsync(manual: false);
         RefreshCommunityModsAsync(force: true);
         SyncSocialSseForLobbyOrPanelState();
         RefreshHudOverlays(force: true);

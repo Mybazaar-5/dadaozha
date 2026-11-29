@@ -27,7 +27,7 @@ public sealed record ClientUpdateFilePolicy(
 /// </summary>
 public static class ClientUpdateEndpoints
 {
-    private const string DefaultFallbackVersion = "15.6.0";
+    private const string DefaultFallbackVersion = "15.7.0";
 
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -55,8 +55,9 @@ public static class ClientUpdateEndpoints
 
     /// <summary>
     /// 客户端热更新白名单分类器：
-    /// 仅放行核心插件（BazaarLauncher.dll / BazaarModSdk.dll）、引导文件（winhttp.dll / doorstop_config.ini / .doorstop_version）
-    /// 与 BepInEx/core/*.dll；彻底禁止下发玩家本地配置（*.cfg）、状态文件（game-dir.txt）及调试文档（*.xml / *.pdb / *.mdb）。
+    /// 仅放行核心插件（BazaarLauncher.dll / BazaarModSdk.dll）、性能预加载补丁器（BepInEx/patchers/BazaarPerfPreloader.dll）、
+    /// 引导文件（winhttp.dll / doorstop_config.ini / .doorstop_version）与 BepInEx/core/*.dll；
+    /// 彻底禁止下发玩家本地配置（*.cfg）、状态文件（game-dir.txt）及调试文档（*.xml / *.pdb / *.mdb）。
     /// </summary>
     public static bool TryClassifyPayloadFile(string normalizedRelPath, out ClientUpdateFilePolicy policy)
     {
@@ -89,6 +90,18 @@ public static class ClientUpdateEndpoints
                 UpdatePolicy: "always",
                 AtomicGroup: "core-plugins",
                 Required: true);
+            return true;
+        }
+
+        if (string.Equals(rel, "BazaarPerfPreloader.dll", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rel, "BepInEx/patchers/BazaarPerfPreloader.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            policy = new ClientUpdateFilePolicy(
+                TargetPath: "BepInEx/patchers/BazaarPerfPreloader.dll",
+                Category: "patcher",
+                UpdatePolicy: "always",
+                AtomicGroup: "bepinex-loader",
+                Required: false);
             return true;
         }
 

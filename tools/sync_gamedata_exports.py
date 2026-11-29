@@ -309,7 +309,12 @@ def main() -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="只读校验模式：比对现有导出 JSON 与权威 GameData.db 是否完全一致（不写入文件）",
+        help="只读校验模式：默认直接校验权威 GameData.db 不变量；配合 --legacy-export 时比对既有 JSON 与 DB 一致性",
+    )
+    parser.add_argument(
+        "--legacy-export",
+        action="store_true",
+        help="显式允许导出已废弃的 7 份历史扁平 JSON（gamemodes/levelups/monsters/cards 等）；未传时严禁回写 dist/data",
     )
     args = parser.parse_args()
 
@@ -318,6 +323,16 @@ def main() -> int:
         targets = parse_targets(args.targets, args.all)
     except Exception as exc:
         print(f"[错误] {exc}", file=sys.stderr)
+        return 2
+
+    if not args.check and not args.legacy_export:
+        print(
+            "[sync_gamedata_exports] 已拒绝写入：项目已收敛至单一权威信源 dist/data/GameData.db，"
+            "不再在 dist/data/ 中保留或刷新历史扁平 *.json（cards/monsters/levelups/gamemodes 等 7 份文件）。\n"
+            "  - 如需校验 GameData.db 数据不变量，请运行：python tools/sync_gamedata_exports.py --check\n"
+            "  - 如确需为离线分析/兼容脚本临时导出历史 JSON，请显式传入 --legacy-export（建议配合 --out-dir 指定临时目录）。",
+            file=sys.stderr,
+        )
         return 2
 
     print(f"[sync_gamedata_exports] 权威数据库：{db_path} ({db_path.stat().st_size:,} 字节)")
@@ -343,6 +358,9 @@ def main() -> int:
             out_path = args.out_dir / spec["filename"]
 
             if args.check:
+                if not args.legacy_export:
+                    print(f"  [DB通过] {spec['table']} 不变量校验通过 (count={count}, version={version}; 单一信源模式跳过已废除 {spec['filename']})")
+                    continue
                 if not out_path.is_file():
                     has_failure = True
                     print(f"  [缺失] {out_path} 不存在", file=sys.stderr)

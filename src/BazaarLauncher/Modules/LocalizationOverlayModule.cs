@@ -2,7 +2,9 @@ using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -62,7 +64,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         public readonly List<CardTextOverride> CardOverrides = new();
     }
 
-    /// <summary>无锁只读词典快照：热路径读取 0 锁竞争，并将全局正则与限定 Scope 正则（如 NetMessageError）严格隔离。</summary>
+    /// <summary>无锁只读词典快照：热路径读取 0 锁竞争，并将全局正则与限定 Scope 正则（如 NetMessageError）严格隔离，按卡 ID 预建 O(1) 哈希索引。</summary>
     private sealed class LocaleSnapshot
     {
         public (int Priority, IReadOnlyDictionary<string, string> Map)[] HashLayers = Array.Empty<(int, IReadOnlyDictionary<string, string>)>();
@@ -71,6 +73,9 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         public RegexEntry[] GlobalRegexLayers = Array.Empty<RegexEntry>();
         public Dictionary<string, RegexEntry[]> ScopedRegexLayers = new(StringComparer.OrdinalIgnoreCase);
         public CardTextOverride[] CardOverrides = Array.Empty<CardTextOverride>();
+        public Dictionary<string, CardTextOverride[]> CardOverridesByInstanceId;
+        public Dictionary<string, CardTextOverride[]> CardOverridesByCustomCardId;
+        public Dictionary<string, CardTextOverride[]> CardOverridesByTemplateId;
     }
 
     private readonly struct ResolveMemoKey : IEquatable<ResolveMemoKey>
@@ -109,7 +114,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         }
     }
 
-    /// <summary>按运行时真实卡牌类型分桶缓存反射属性，彻底消除跨子类 InvalidCastException 沉睡炸弹。</summary>
+    /// <summary>按运行时真实卡牌类型分桶缓存反射属性及 Expression 编译委托，彻底消除热路径 PropertyInfo.GetValue 反射与跨子类强转风险。</summary>
     private sealed class CardMemberCache
     {
         public PropertyInfo InstanceId;
@@ -118,25 +123,47 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         public PropertyInfo Enchantment;
         public PropertyInfo Tier;
         public PropertyInfo Id;
+        public Func<object, object> GetInstanceId;
+        public Func<object, object> GetTemplateId;
+        public Func<object, object> GetAttributes;
+        public Func<object, object> GetEnchantment;
+        public Func<object, object> GetTier;
+        public Func<object, object> GetId;
     }
 
     private readonly object _sync = new();
     private readonly Dictionary<string, LocaleLayerStore> _byLocale = new(StringComparer.OrdinalIgnoreCase);
     private volatile Dictionary<string, LocaleSnapshot> _snapshots = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<ResolveMemoKey, string> _resolveMemo = new();
-    private const int MaxResolveMemoEntries = 4096;
+    private volatile bool _hasAnyCardOverrides;
+    private volatile bool _hasAnyInstanceIdOverrides;
+    private volatile bool _hasAnyCustomCardIdOverrides;
+    private volatile bool _hasAnyTemplateIdOverrides;
+    private volatile bool _hasAnyCounterDisplays;
+
+    // 双代并发记忆缓存（每代上限 8192，采用无锁近似计数并在满额时滚动换代，避免全清雪崩与 ConcurrentDictionary.Count 全桶加锁）
+    private volatile ConcurrentDictionary<ResolveMemoKey, string> _resolveMemo = new();
+    private volatile ConcurrentDictionary<ResolveMemoKey, string> _resolveMemoPrev = new();
+    private int _resolveMemoCount;
+    private const int MaxResolveMemoEntries = 8192;
     private static readonly string NoMatchSentinel = new('\0', 1);
     private readonly List<IDisposable> _overlayHandles = new();
 
     private string _overlayRevision = "builtin";
     private int _overlayTotalEntries;
 
-    // 反射缓存：读取 PlayerPreferences.Data.LanguageCode 与 LocalizationService 缓存清理
+    // 反射缓存 + 编译委托：读取 PlayerPreferences.Data.LanguageCode 与 CardTooltipData 热路径属性
     private static PropertyInfo _prefsDataProp;
     private static PropertyInfo _prefsLangProp;
+    private static volatile string _cachedLocale;
+    private static volatile bool _cachedIsZh = true;
+    private static long _lastLocaleRefreshTicks;
+    private static readonly long LocaleFallbackRefreshTicks = Stopwatch.Frequency * 2L;
     private static PropertyInfo _tooltipCardInstanceProp;
     private static PropertyInfo _tooltipCardTemplateProp;
     private static PropertyInfo _tooltipCanFuseProp;
+    private static Func<object, object> _getTooltipCardInstance;
+    private static Func<object, object> _getTooltipCardTemplate;
+    private static Func<object, object> _getTooltipCanFuse;
     private static MethodInfo _lockCreateTierOptionMethod;
     private static MethodInfo _lockCreateNoneEnchOptionMethod;
     private static MethodInfo _lockCreateEnchOptionMethod;
@@ -165,6 +192,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     private object _nativeLocaleSvcObj;
     private EventInfo _nativeLocaleChangedEvent;
     private Delegate _nativeLocaleChangedDelegate;
+    private bool _nativeLocaleChangedIsStatic;
 
     // D3-P1-11：TagRenderer 额外标签渲染反射缓存
     private static FieldInfo _tagRendererCtrlField;
@@ -177,17 +205,23 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     private static readonly char[] HexDigits = "0123456789abcdef".ToCharArray();
 
     public string CurrentLocale => DetectCurrentGameLocale();
+    internal static bool IsCurrentLocaleChinese => _cachedLocale != null ? _cachedIsZh : IsChineseLocale(DetectCurrentGameLocale());
+    internal bool HasAnyCardOverrides => _hasAnyCardOverrides;
+    internal bool HasAnyCustomCardIdentityOverrides => _hasAnyInstanceIdOverrides || _hasAnyCustomCardIdOverrides;
+    internal bool HasAnyCounterDisplays => _hasAnyCounterDisplays;
     internal string OverlayRevision => _overlayRevision;
     internal int OverlayEntryCount => _overlayTotalEntries;
 
     public void OnLoad(IModContext context)
     {
         Instance = this;
+        RefreshCachedLocale();
         TryLoadLocalDiskOverlayFallback();
     }
 
     public void OnEnable()
     {
+        RefreshCachedLocale();
         Patcher = new SafeHarmonyPatcher(Manifest.Id);
         InstallLocalizationPatches(Patcher);
         TournamentLocalizationPatch.Apply(Patcher);
@@ -379,9 +413,10 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             return false;
         }
 
-        // ── 快速路径 2：有界并发记忆缓存（同一英文/混排文本 100% O(1) 命中）──
+        // ── 快速路径 2：双代有界并发记忆缓存（同一英文/混排文本 100% O(1) 命中，满额换代无全清雪崩）──
         var memoKey = new ResolveMemoKey(loc, hasHash ? hash : string.Empty, hasContext ? contextKey : string.Empty, lookupText ?? string.Empty);
-        if (_resolveMemo.TryGetValue(memoKey, out string memoVal))
+        var curMemo = _resolveMemo;
+        if (curMemo.TryGetValue(memoKey, out string memoVal))
         {
             if (ReferenceEquals(memoVal, NoMatchSentinel))
             {
@@ -391,13 +426,20 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             return true;
         }
 
-        bool matched = TryResolveFromSnapshotSlow(snap, hash, rawText, lookupText, hasContext ? contextKey : null, out string resolved);
-
-        if (_resolveMemo.Count >= MaxResolveMemoEntries)
+        var prevMemo = _resolveMemoPrev;
+        if (prevMemo != null && prevMemo.TryGetValue(memoKey, out string prevVal))
         {
-            _resolveMemo.Clear();
+            StoreResolveMemo(memoKey, prevVal);
+            if (ReferenceEquals(prevVal, NoMatchSentinel))
+            {
+                return false;
+            }
+            translated = prevVal;
+            return true;
         }
-        _resolveMemo[memoKey] = matched ? resolved : NoMatchSentinel;
+
+        bool matched = TryResolveFromSnapshotSlow(snap, hash, rawText, lookupText, hasContext ? contextKey : null, out string resolved);
+        StoreResolveMemo(memoKey, matched ? resolved : NoMatchSentinel);
 
         if (matched)
         {
@@ -405,6 +447,33 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             return true;
         }
         return false;
+    }
+
+    private void StoreResolveMemo(ResolveMemoKey key, string value)
+    {
+        var cur = _resolveMemo;
+        if (cur.TryAdd(key, value))
+        {
+            if (Interlocked.Increment(ref _resolveMemoCount) >= MaxResolveMemoEntries)
+            {
+                if (Interlocked.Exchange(ref _resolveMemoCount, 0) >= MaxResolveMemoEntries)
+                {
+                    _resolveMemoPrev = cur;
+                    _resolveMemo = new ConcurrentDictionary<ResolveMemoKey, string>();
+                }
+            }
+        }
+        else
+        {
+            cur[key] = value;
+        }
+    }
+
+    private void ClearResolveMemo()
+    {
+        _resolveMemo = new ConcurrentDictionary<ResolveMemoKey, string>();
+        _resolveMemoPrev = new ConcurrentDictionary<ResolveMemoKey, string>();
+        Interlocked.Exchange(ref _resolveMemoCount, 0);
     }
 
     private static bool TryResolveExactOnly(LocaleSnapshot snap, string lookupText, string contextKey, out string translated)
@@ -701,6 +770,14 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         out CardTextOverride merged)
     {
         merged = null;
+        bool hasInst = !string.IsNullOrEmpty(instanceId);
+        bool hasCustom = !string.IsNullOrEmpty(customCardId);
+        bool hasTpl = !string.IsNullOrEmpty(templateId);
+        if (!hasInst && !hasCustom && !hasTpl)
+        {
+            return false;
+        }
+
         snapshots.TryGetValue(primaryLocale, out var primarySnap);
         LocaleSnapshot zhSnap = null;
         if (!string.Equals(primaryLocale, "zh-CN", StringComparison.OrdinalIgnoreCase))
@@ -708,28 +785,107 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             snapshots.TryGetValue("zh-CN", out zhSnap);
         }
 
-        if ((primarySnap == null || primarySnap.CardOverrides.Length == 0)
-            && (zhSnap == null || zhSnap.CardOverrides.Length == 0))
+        bool hasPrimary = primarySnap != null && primarySnap.CardOverrides.Length > 0;
+        bool hasZh = zhSnap != null && zhSnap.CardOverrides.Length > 0;
+        if (!hasPrimary && !hasZh)
         {
             return false;
         }
 
-        if (zhSnap == null || zhSnap.CardOverrides.Length == 0)
+        // O(1) 索引直查：从预建的 InstanceId / CustomCardId / TemplateId 哈希桶收集命中项，
+        // 0 命中与单命中路径完全零分配；多命中路径保持原顺序送入 MergeCardOverrides 严格复用合并与借壳隔离规则
+        CardTextOverride singleHit = null;
+        List<CardTextOverride> multiHits = null;
+
+        if (hasPrimary)
         {
-            merged = MergeCardOverrides(primarySnap.CardOverrides, instanceId, customCardId, templateId);
-            return merged != null;
+            CollectIndexedOverrides(primarySnap, instanceId, customCardId, templateId, ref singleHit, ref multiHits);
         }
-        if (primarySnap == null || primarySnap.CardOverrides.Length == 0)
+        if (hasZh)
         {
-            merged = MergeCardOverrides(zhSnap.CardOverrides, instanceId, customCardId, templateId);
-            return merged != null;
+            CollectIndexedOverrides(zhSnap, instanceId, customCardId, templateId, ref singleHit, ref multiHits);
         }
 
-        var combined = new CardTextOverride[primarySnap.CardOverrides.Length + zhSnap.CardOverrides.Length];
-        Array.Copy(primarySnap.CardOverrides, 0, combined, 0, primarySnap.CardOverrides.Length);
-        Array.Copy(zhSnap.CardOverrides, 0, combined, primarySnap.CardOverrides.Length, zhSnap.CardOverrides.Length);
-        merged = MergeCardOverrides(combined, instanceId, customCardId, templateId);
+        if (multiHits == null)
+        {
+            if (singleHit == null) return false;
+            merged = singleHit;
+            return true;
+        }
+
+        merged = MergeCardOverrides(multiHits.ToArray(), instanceId, customCardId, templateId);
         return merged != null;
+    }
+
+    private static void CollectIndexedOverrides(
+        LocaleSnapshot snap,
+        string instanceId,
+        string customCardId,
+        string templateId,
+        ref CardTextOverride singleHit,
+        ref List<CardTextOverride> multiHits)
+    {
+        if (!string.IsNullOrEmpty(instanceId)
+            && snap.CardOverridesByInstanceId != null
+            && snap.CardOverridesByInstanceId.TryGetValue(instanceId, out var instArr))
+        {
+            AppendUniqueOverrides(instArr, ref singleHit, ref multiHits);
+        }
+
+        if (!string.IsNullOrEmpty(customCardId)
+            && snap.CardOverridesByCustomCardId != null
+            && snap.CardOverridesByCustomCardId.TryGetValue(customCardId, out var customArr))
+        {
+            AppendUniqueOverrides(customArr, ref singleHit, ref multiHits);
+        }
+
+        if (!string.IsNullOrEmpty(templateId)
+            && snap.CardOverridesByTemplateId != null
+            && snap.CardOverridesByTemplateId.TryGetValue(templateId, out var tplArr))
+        {
+            AppendUniqueOverrides(tplArr, ref singleHit, ref multiHits);
+        }
+    }
+
+    private static void AppendUniqueOverrides(
+        CardTextOverride[] arr,
+        ref CardTextOverride singleHit,
+        ref List<CardTextOverride> multiHits)
+    {
+        for (int i = 0; i < arr.Length; i++)
+        {
+            var item = arr[i];
+            if (item == null) continue;
+            if (multiHits == null)
+            {
+                if (singleHit == null)
+                {
+                    singleHit = item;
+                    continue;
+                }
+                if (ReferenceEquals(singleHit, item))
+                {
+                    continue;
+                }
+                multiHits = new List<CardTextOverride>(4) { singleHit, item };
+            }
+            else
+            {
+                bool exists = false;
+                for (int j = 0; j < multiHits.Count; j++)
+                {
+                    if (ReferenceEquals(multiHits[j], item))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists)
+                {
+                    multiHits.Add(item);
+                }
+            }
+        }
     }
 
     private static CardTextOverride MergeCardOverrides(
@@ -882,10 +1038,19 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         {
             _overlayRevision = overlayRevision;
         }
-        _resolveMemo.Clear();
+        RefreshCachedLocale();
+        ClearResolveMemo();
         MainThreadDispatcher.Enqueue(() =>
         {
             FlushNativeLocalizationServiceCache();
+            try
+            {
+                VanillaRuntimeHotpathPatches.InvalidateTooltipCaches();
+            }
+            catch (Exception diagEx)
+            {
+                global::BazaarLauncher.Core.DiagLog.SwallowOnce("LocalizationOverlayModule.InvalidateTooltipCaches", diagEx);
+            }
             BazaarLauncherPlugin.Host?.EventBus.Publish(new LocaleSwitchedModEvent(CurrentLocale, _overlayRevision));
         });
     }
@@ -1124,19 +1289,22 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     private static void InstallLocalizationPatches(SafeHarmonyPatcher patcher)
     {
         // 1. 底层核心单点拦截：LocalizationService.TryGetText(string hash, string text, out string translation)
+        // 声明 Priority.High 确保自定义中文/Mod 词典优先于底层 L10n 缓存补丁生效，绝不被绕过
         patcher.TryPatch(
             "TheBazaar.Localization.LocalizationService",
             "TryGetText",
             new[] { typeof(string), typeof(string), typeof(string).MakeByRefType() },
             prefix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(LocalizationServiceTryGetTextPrefix)),
+            prefixPriority: Priority.High,
             optional: true,
             label: "L10n.LocalizationService.TryGetText(hash,text,out)");
 
-        // 2. LocalizableText.GetLocalizedText 兜底拦截（尊重当前 Locale）
+        // 2. LocalizableText.GetLocalizedText 兜底拦截（尊重当前 Locale，Priority.High 协同排序）
         patcher.TryPatch(
             "TheBazaar.Utilities.LocalizableText",
             "GetLocalizedText",
             postfix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(LocalizableTextGetPostfix)),
+            postfixPriority: Priority.High,
             optional: true,
             label: "L10n.LocalizableText.GetLocalizedText");
 
@@ -1147,6 +1315,9 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             _tooltipCardInstanceProp = AccessTools.Property(tooltipType, "CardInstance");
             _tooltipCardTemplateProp = AccessTools.Property(tooltipType, "CardTemplate");
             _tooltipCanFuseProp = AccessTools.Property(tooltipType, "CanFuse");
+            _getTooltipCardInstance = CompilePropertyGetter(_tooltipCardInstanceProp);
+            _getTooltipCardTemplate = CompilePropertyGetter(_tooltipCardTemplateProp);
+            _getTooltipCanFuse = CompilePropertyGetter(_tooltipCanFuseProp);
 
             patcher.TryPatch(
                 tooltipType,
@@ -1414,7 +1585,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         if (string.IsNullOrWhiteSpace(desc)) return false;
 
         // D3-P1-11：描述渲染同样透传 ov 与 isUpgradePreview，使描述中的 {attr.*} 支持非枚举回退与升阶对比箭头
-        bool isUpgradePreview = SafeGetPropertyValue(_tooltipCanFuseProp, tooltipData) is bool cf && cf;
+        bool isUpgradePreview = (_getTooltipCanFuse != null ? _getTooltipCanFuse(tooltipData) : SafeGetPropertyValue(_tooltipCanFuseProp, tooltipData)) is bool cf && cf;
         renderedDescription = RenderDynamicAttributePlaceholders(desc, cardInst, ov, isUpgradePreview);
         return true;
     }
@@ -2062,16 +2233,48 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         return null;
     }
 
+    private static Func<object, object> CompilePropertyGetter(PropertyInfo prop)
+    {
+        if (prop == null || !prop.CanRead || prop.DeclaringType == null) return null;
+        try
+        {
+            var objParam = Expression.Parameter(typeof(object), "o");
+            var typed = Expression.Convert(objParam, prop.DeclaringType);
+            var propAccess = Expression.Property(typed, prop);
+            var boxed = Expression.Convert(propAccess, typeof(object));
+            return Expression.Lambda<Func<object, object>>(boxed, objParam).Compile();
+        }
+        catch
+        {
+            return o => SafeGetPropertyValue(prop, o);
+        }
+    }
+
     private static CardMemberCache GetCardMemberCache(Type runtimeType)
     {
-        return _cardMembersByType.GetOrAdd(runtimeType, static t => new CardMemberCache
+        return _cardMembersByType.GetOrAdd(runtimeType, static t =>
         {
-            InstanceId = t.GetProperty("InstanceId", BindingFlags.Public | BindingFlags.Instance),
-            TemplateId = t.GetProperty("TemplateId", BindingFlags.Public | BindingFlags.Instance),
-            Attributes = t.GetProperty("Attributes", BindingFlags.Public | BindingFlags.Instance),
-            Enchantment = t.GetProperty("Enchantment", BindingFlags.Public | BindingFlags.Instance),
-            Tier = t.GetProperty("Tier", BindingFlags.Public | BindingFlags.Instance),
-            Id = t.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance),
+            var instP = t.GetProperty("InstanceId", BindingFlags.Public | BindingFlags.Instance);
+            var tplP = t.GetProperty("TemplateId", BindingFlags.Public | BindingFlags.Instance);
+            var attrP = t.GetProperty("Attributes", BindingFlags.Public | BindingFlags.Instance);
+            var enchP = t.GetProperty("Enchantment", BindingFlags.Public | BindingFlags.Instance);
+            var tierP = t.GetProperty("Tier", BindingFlags.Public | BindingFlags.Instance);
+            var idP = t.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
+            return new CardMemberCache
+            {
+                InstanceId = instP,
+                TemplateId = tplP,
+                Attributes = attrP,
+                Enchantment = enchP,
+                Tier = tierP,
+                Id = idP,
+                GetInstanceId = CompilePropertyGetter(instP),
+                GetTemplateId = CompilePropertyGetter(tplP),
+                GetAttributes = CompilePropertyGetter(attrP),
+                GetEnchantment = CompilePropertyGetter(enchP),
+                GetTier = CompilePropertyGetter(tierP),
+                GetId = CompilePropertyGetter(idP),
+            };
         });
     }
 
@@ -2092,57 +2295,91 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     internal static bool TryExtractCardMetadata(object tooltipData, out CardTextOverride ov, out object cardInst)
     {
         ov = null;
-        cardInst = SafeGetPropertyValue(_tooltipCardInstanceProp, tooltipData);
+        cardInst = null;
+        var inst = Instance;
+        if (inst == null || !inst._hasAnyCardOverrides || tooltipData == null)
+        {
+            return false;
+        }
+
+        cardInst = _getTooltipCardInstance != null
+            ? _getTooltipCardInstance(tooltipData)
+            : SafeGetPropertyValue(_tooltipCardInstanceProp, tooltipData);
         string iid = null;
-        string customId = CustomContentVisualModule.TryGetPreviewCustomCardId(cardInst);
+        string customId = inst._hasAnyCustomCardIdOverrides ? CustomContentVisualModule.TryGetPreviewCustomCardId(cardInst) : null;
         string tplId = null;
 
         if (cardInst != null)
         {
             var members = GetCardMemberCache(cardInst.GetType());
-            iid = SafeGetPropertyValue(members.InstanceId, cardInst)?.ToString();
-            tplId = SafeGetPropertyValue(members.TemplateId, cardInst)?.ToString();
-        }
-
-        if (string.IsNullOrEmpty(tplId))
-        {
-            object tpl = SafeGetPropertyValue(_tooltipCardTemplateProp, tooltipData);
-            if (tpl != null)
+            if (inst._hasAnyInstanceIdOverrides)
             {
-                var tplMembers = GetCardMemberCache(tpl.GetType());
-                tplId = SafeGetPropertyValue(tplMembers.Id, tpl)?.ToString();
+                iid = members.GetInstanceId?.Invoke(cardInst)?.ToString();
+            }
+            if (inst._hasAnyTemplateIdOverrides)
+            {
+                tplId = members.GetTemplateId?.Invoke(cardInst)?.ToString();
             }
         }
 
-        return Instance != null && Instance.TryResolveCardMetadata(iid, customId, tplId, out ov) && ov != null;
+        if (inst._hasAnyTemplateIdOverrides && string.IsNullOrEmpty(tplId))
+        {
+            object tpl = _getTooltipCardTemplate != null
+                ? _getTooltipCardTemplate(tooltipData)
+                : SafeGetPropertyValue(_tooltipCardTemplateProp, tooltipData);
+            if (tpl != null)
+            {
+                var tplMembers = GetCardMemberCache(tpl.GetType());
+                tplId = tplMembers.GetId?.Invoke(tpl)?.ToString();
+            }
+        }
+
+        return inst.TryResolveCardMetadata(iid, customId, tplId, out ov) && ov != null;
     }
 
     private static bool TryExtractCardOverride(object tooltipData, string locale, out CardTextOverride ov, out object cardInst)
     {
         ov = null;
-        cardInst = SafeGetPropertyValue(_tooltipCardInstanceProp, tooltipData);
+        cardInst = null;
+        var inst = Instance;
+        if (inst == null || !inst._hasAnyCardOverrides || tooltipData == null)
+        {
+            return false;
+        }
+
+        cardInst = _getTooltipCardInstance != null
+            ? _getTooltipCardInstance(tooltipData)
+            : SafeGetPropertyValue(_tooltipCardInstanceProp, tooltipData);
         string iid = null;
-        string customId = CustomContentVisualModule.TryGetPreviewCustomCardId(cardInst);
+        string customId = inst._hasAnyCustomCardIdOverrides ? CustomContentVisualModule.TryGetPreviewCustomCardId(cardInst) : null;
         string tplId = null;
 
         if (cardInst != null)
         {
             var members = GetCardMemberCache(cardInst.GetType());
-            iid = SafeGetPropertyValue(members.InstanceId, cardInst)?.ToString();
-            tplId = SafeGetPropertyValue(members.TemplateId, cardInst)?.ToString();
-        }
-
-        if (string.IsNullOrEmpty(tplId))
-        {
-            object tpl = SafeGetPropertyValue(_tooltipCardTemplateProp, tooltipData);
-            if (tpl != null)
+            if (inst._hasAnyInstanceIdOverrides)
             {
-                var tplMembers = GetCardMemberCache(tpl.GetType());
-                tplId = SafeGetPropertyValue(tplMembers.Id, tpl)?.ToString();
+                iid = members.GetInstanceId?.Invoke(cardInst)?.ToString();
+            }
+            if (inst._hasAnyTemplateIdOverrides)
+            {
+                tplId = members.GetTemplateId?.Invoke(cardInst)?.ToString();
             }
         }
 
-        return Instance != null && Instance.TryResolveCardText(locale, iid, customId, tplId, out ov) && ov != null;
+        if (inst._hasAnyTemplateIdOverrides && string.IsNullOrEmpty(tplId))
+        {
+            object tpl = _getTooltipCardTemplate != null
+                ? _getTooltipCardTemplate(tooltipData)
+                : SafeGetPropertyValue(_tooltipCardTemplateProp, tooltipData);
+            if (tpl != null)
+            {
+                var tplMembers = GetCardMemberCache(tpl.GetType());
+                tplId = tplMembers.GetId?.Invoke(tpl)?.ToString();
+            }
+        }
+
+        return inst.TryResolveCardText(locale, iid, customId, tplId, out ov) && ov != null;
     }
 
     private static string FormatAttrNumber(string attrName, double rawVal)
@@ -2165,9 +2402,9 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         }
 
         var members = GetCardMemberCache(cardInst.GetType());
-        var attrs = SafeGetPropertyValue(members.Attributes, cardInst) as IDictionary;
+        var attrs = (members.GetAttributes != null ? members.GetAttributes(cardInst) : SafeGetPropertyValue(members.Attributes, cardInst)) as IDictionary;
 
-        string curTier = SafeGetPropertyValue(members.Tier, cardInst)?.ToString();
+        string curTier = (members.GetTier != null ? members.GetTier(cardInst) : SafeGetPropertyValue(members.Tier, cardInst))?.ToString();
         string nextTier = isUpgradePreview ? GetNextTierName(curTier, ov?.TierAttributes) : null;
         Dictionary<string, double> curBaseMap = null;
         Dictionary<string, double> nextBaseMap = null;
@@ -2365,6 +2602,18 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
 
     internal static string DetectCurrentGameLocale()
     {
+        string cached = _cachedLocale;
+        long nowTicks = Stopwatch.GetTimestamp();
+        if (cached != null && (nowTicks - Volatile.Read(ref _lastLocaleRefreshTicks)) < LocaleFallbackRefreshTicks)
+        {
+            return cached;
+        }
+        return RefreshCachedLocale();
+    }
+
+    internal static string RefreshCachedLocale()
+    {
+        string resolved = "zh-CN";
         try
         {
             if (_prefsDataProp == null)
@@ -2377,11 +2626,15 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             {
                 _prefsLangProp ??= data.GetType().GetProperty("LanguageCode", BindingFlags.Public | BindingFlags.Instance);
                 string code = _prefsLangProp?.GetValue(data)?.ToString();
-                if (!string.IsNullOrWhiteSpace(code)) return NormalizeLocale(code);
+                if (!string.IsNullOrWhiteSpace(code)) resolved = NormalizeLocale(code);
             }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("LocalizationOverlayModule:L2316", diagEx); }
-        return "zh-CN";
+
+        _cachedLocale = resolved;
+        _cachedIsZh = IsChineseLocale(resolved);
+        Volatile.Write(ref _lastLocaleRefreshTicks, Stopwatch.GetTimestamp());
+        return resolved;
     }
 
     internal static bool IsChineseLocale(string locale)
@@ -2408,19 +2661,76 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         return store;
     }
 
-    /// <summary>在 _sync 锁内重建所有语种的无锁只读快照，同时清空记忆缓存。</summary>
+    /// <summary>在 _sync 锁内重建所有语种的无锁只读快照及 O(1) 卡牌覆写哈希索引，同时清空记忆缓存。</summary>
     private void RebuildSnapshotsLocked()
     {
         var next = new Dictionary<string, LocaleSnapshot>(_byLocale.Count, StringComparer.OrdinalIgnoreCase);
+        bool anyCardOverrides = false;
+        bool anyInst = false;
+        bool anyCustom = false;
+        bool anyTpl = false;
+        bool anyCounters = false;
+
         foreach (var kv in _byLocale)
         {
             var src = kv.Value;
+            var cardArr = src.CardOverrides.ToArray();
             var snap = new LocaleSnapshot
             {
                 HashLayers = src.HashLayers.ToArray(),
                 GlobalExactLayers = src.GlobalExactLayers.ToArray(),
-                CardOverrides = src.CardOverrides.ToArray(),
+                CardOverrides = cardArr,
             };
+
+            if (cardArr.Length > 0)
+            {
+                anyCardOverrides = true;
+                Dictionary<string, List<CardTextOverride>> byInst = null;
+                Dictionary<string, List<CardTextOverride>> byCustom = null;
+                Dictionary<string, List<CardTextOverride>> byTpl = null;
+
+                for (int i = 0; i < cardArr.Length; i++)
+                {
+                    var c = cardArr[i];
+                    if (c == null) continue;
+                    if (c.CounterDisplays != null && c.CounterDisplays.Length > 0)
+                    {
+                        anyCounters = true;
+                    }
+
+                    if (!string.IsNullOrEmpty(c.InstanceId))
+                    {
+                        anyInst = true;
+                        byInst ??= new Dictionary<string, List<CardTextOverride>>(StringComparer.OrdinalIgnoreCase);
+                        AddToBucket(byInst, c.InstanceId, c);
+                    }
+                    if (!string.IsNullOrEmpty(c.CustomCardId))
+                    {
+                        anyCustom = true;
+                        byCustom ??= new Dictionary<string, List<CardTextOverride>>(StringComparer.OrdinalIgnoreCase);
+                        AddToBucket(byCustom, c.CustomCardId, c);
+                    }
+                    if (!string.IsNullOrEmpty(c.TemplateId))
+                    {
+                        // 与 MergeCardOverrides 保持 100% 一致的防借壳污染语义：
+                        // 借壳新卡（非原位 Patch 且 CustomCardId != TemplateId）绝不录入 TemplateId 桶，防止误命中原版卡
+                        bool skipTemplateIndex = c.IsCustomBorrowShell
+                            && !c.IsPatchOverride
+                            && !string.IsNullOrEmpty(c.CustomCardId)
+                            && !string.Equals(c.CustomCardId, c.TemplateId, StringComparison.OrdinalIgnoreCase);
+                        if (!skipTemplateIndex)
+                        {
+                            anyTpl = true;
+                            byTpl ??= new Dictionary<string, List<CardTextOverride>>(StringComparer.OrdinalIgnoreCase);
+                            AddToBucket(byTpl, c.TemplateId, c);
+                        }
+                    }
+                }
+
+                snap.CardOverridesByInstanceId = FreezeBuckets(byInst);
+                snap.CardOverridesByCustomCardId = FreezeBuckets(byCustom);
+                snap.CardOverridesByTemplateId = FreezeBuckets(byTpl);
+            }
 
             foreach (var ctxKv in src.ContextExactLayers)
             {
@@ -2464,8 +2774,34 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             next[kv.Key] = snap;
         }
 
+        _hasAnyCardOverrides = anyCardOverrides;
+        _hasAnyInstanceIdOverrides = anyInst;
+        _hasAnyCustomCardIdOverrides = anyCustom;
+        _hasAnyTemplateIdOverrides = anyTpl;
+        _hasAnyCounterDisplays = anyCounters;
         _snapshots = next;
-        _resolveMemo.Clear();
+        ClearResolveMemo();
+    }
+
+    private static void AddToBucket(Dictionary<string, List<CardTextOverride>> map, string key, CardTextOverride item)
+    {
+        if (!map.TryGetValue(key, out var list))
+        {
+            list = new List<CardTextOverride>(2);
+            map[key] = list;
+        }
+        list.Add(item);
+    }
+
+    private static Dictionary<string, CardTextOverride[]> FreezeBuckets(Dictionary<string, List<CardTextOverride>> src)
+    {
+        if (src == null || src.Count == 0) return null;
+        var frozen = new Dictionary<string, CardTextOverride[]>(src.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in src)
+        {
+            frozen[kv.Key] = kv.Value.ToArray();
+        }
+        return frozen;
     }
 
     private static Dictionary<string, string> ParseStringMap(JObject obj, StringComparer cmp)
@@ -2520,17 +2856,21 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             var svcType = AccessTools.TypeByName("TheBazaar.Localization.LocalizationService");
             if (svcType == null) return;
 
-            var servicesType = AccessTools.TypeByName("TheBazaar.AppFramework.Services");
-            var getGeneric = servicesType?.GetMethod("Get", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
-            object locSvc = null;
-            if (getGeneric != null && getGeneric.IsGenericMethodDefinition)
-            {
-                locSvc = getGeneric.MakeGenericMethod(svcType).Invoke(null, null);
-            }
-            if (locSvc == null) return;
-
-            var ev = svcType.GetEvent("LocaleChanged", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var ev = svcType.GetEvent("LocaleChanged", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
             if (ev == null || ev.EventHandlerType == null) return;
+
+            bool isStatic = ev.AddMethod?.IsStatic == true;
+            object locSvc = null;
+            if (!isStatic)
+            {
+                var servicesType = AccessTools.TypeByName("TheBazaar.AppFramework.Services");
+                var getGeneric = servicesType?.GetMethod("Get", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
+                if (getGeneric != null && getGeneric.IsGenericMethodDefinition)
+                {
+                    locSvc = getGeneric.MakeGenericMethod(svcType).Invoke(null, null);
+                }
+                if (locSvc == null) return;
+            }
 
             var invokeM = ev.EventHandlerType.GetMethod("Invoke");
             var ps = invokeM?.GetParameters() ?? Array.Empty<ParameterInfo>();
@@ -2561,10 +2901,12 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
 
             if (del != null)
             {
-                ev.AddEventHandler(locSvc, del);
-                _nativeLocaleSvcObj = locSvc;
+                object targetObj = isStatic ? null : locSvc;
+                ev.AddEventHandler(targetObj, del);
+                _nativeLocaleSvcObj = targetObj;
                 _nativeLocaleChangedEvent = ev;
                 _nativeLocaleChangedDelegate = del;
+                _nativeLocaleChangedIsStatic = isStatic;
             }
         }
         catch (Exception ex)
@@ -2577,9 +2919,11 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     {
         try
         {
-            if (_nativeLocaleChangedEvent != null && _nativeLocaleSvcObj != null && _nativeLocaleChangedDelegate != null)
+            if (_nativeLocaleChangedEvent != null
+                && _nativeLocaleChangedDelegate != null
+                && (_nativeLocaleChangedIsStatic || _nativeLocaleSvcObj != null))
             {
-                _nativeLocaleChangedEvent.RemoveEventHandler(_nativeLocaleSvcObj, _nativeLocaleChangedDelegate);
+                _nativeLocaleChangedEvent.RemoveEventHandler(_nativeLocaleChangedIsStatic ? null : _nativeLocaleSvcObj, _nativeLocaleChangedDelegate);
             }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("LocalizationOverlayModule:L2518", diagEx); }
@@ -2588,6 +2932,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             _nativeLocaleSvcObj = null;
             _nativeLocaleChangedEvent = null;
             _nativeLocaleChangedDelegate = null;
+            _nativeLocaleChangedIsStatic = false;
         }
     }
 
@@ -2599,10 +2944,11 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     {
         var inst = Instance;
         if (inst == null) return;
-        inst._resolveMemo.Clear();
+        RefreshCachedLocale();
+        inst.ClearResolveMemo();
         MainThreadDispatcher.Enqueue(() =>
         {
-            string newLocale = DetectCurrentGameLocale();
+            string newLocale = RefreshCachedLocale();
             FlushNativeLocalizationServiceCache();
             TournamentLocalizationPatch.RefreshOnLocaleChanged(newLocale);
             BazaarLauncherPlugin.Host?.EventBus.Publish(new LocaleSwitchedModEvent(newLocale, inst._overlayRevision));

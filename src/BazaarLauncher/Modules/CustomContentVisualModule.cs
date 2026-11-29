@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -56,11 +57,32 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         }
     }
 
+    /// <summary>无锁只读视觉绑定快照：将 TryResolveVisual / TryLookupCustomIdentity 从加锁线性扫描降为 O(1) 无锁字典直查。</summary>
+    private sealed class VisualBindingSnapshot
+    {
+        public static readonly VisualBindingSnapshot Empty = new();
+
+        public CardVisualBinding[] AllBindings = Array.Empty<CardVisualBinding>();
+        public (int Priority, Func<CardVisualQuery, CardVisualBinding> Resolver)[] DynamicResolvers =
+            Array.Empty<(int, Func<CardVisualQuery, CardVisualBinding>)>();
+        public Dictionary<string, CardVisualBinding[]> ByInstanceId;
+        public Dictionary<string, CardVisualBinding[]> ByCustomCardId;
+        public Dictionary<string, CardVisualBinding[]> ByTemplateId;
+        public Dictionary<string, (string CustomId, bool IsPatch)> IdentityByInstanceId;
+        public Dictionary<string, (string CustomId, bool IsPatch)> IdentityByTemplatePatch;
+        public Dictionary<string, string> WireTemplateByCustomId;
+        public bool HasAnyBindings;
+    }
+
     private readonly object _sync = new();
     private readonly List<CardVisualBinding> _bindings = new();
     private readonly List<(int Priority, Func<CardVisualQuery, CardVisualBinding> Resolver)> _dynamicResolvers = new();
+    private volatile VisualBindingSnapshot _visualSnapshot = VisualBindingSnapshot.Empty;
     private IDisposable _sceneEventSub;
     private IDisposable _combatEventSub;
+    private bool _unitySceneFallbackSubscribed;
+
+    internal bool HasAnyVisualBindings => _visualSnapshot.HasAnyBindings;
 
     // P0-26：2D 预览与野怪棋盘 CustomCardId 上下文映射（弱引用零泄漏）
     private static readonly ConditionalWeakTable<object, PreviewCardContext> PreviewContextMap = new();
@@ -129,11 +151,25 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         public PropertyInfo Id;
         public PropertyInfo Owner;
         public PropertyInfo Size;
+        public Func<object, object> GetInstanceId;
+        public Func<object, object> GetTemplateId;
+        public Func<object, object> GetTier;
+        public Func<object, object> GetEnchantment;
+        public Func<object, object> GetId;
+        public Func<object, object> GetOwner;
+        public Func<object, object> GetSize;
     }
 
     private static readonly ConcurrentDictionary<Type, CardPropBag> _cardPropsByType = new();
     private static readonly ConcurrentDictionary<Type, PropertyInfo> _itemControllerCardDataPropByType = new();
+    private static readonly ConcurrentDictionary<Type, Func<object, object>> _runPlayerGetterByType = new();
     private static readonly ConcurrentDictionary<Type, MethodInfo> _skillUpdaterMethodByType = new();
+    private static Func<object, bool> _getItemBackVisible;
+    private static Func<object, Renderer> _getItemArtRenderer;
+    private static Func<object, Transform> _getItemFrameAnchor;
+    private static Func<object, object> _getItemController;
+    private static Func<object, object> _getEncounterCardData;
+    private static Func<object, Renderer> _getEncounterPortraitRenderer;
     private static int _hookErrorCount;
 
     public void OnLoad(IModContext context)
@@ -174,7 +210,12 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 _sceneEventSub = bus.Subscribe<SceneChangedModEvent>(OnSceneChangedModEvent);
                 _combatEventSub = bus.Subscribe<CombatLifecycleModEvent>(OnCombatLifecycleModEvent);
             }
-            SceneManager.activeSceneChanged += OnUnityActiveSceneChanged;
+            else
+            {
+                // 仅当 EventBus 不可用时才回退订阅 Unity SceneManager.activeSceneChanged，避免主大厅切换触发双重回调
+                SceneManager.activeSceneChanged += OnUnityActiveSceneChanged;
+                _unitySceneFallbackSubscribed = true;
+            }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CustomContentVisualModule:L169", diagEx); }
     }
@@ -185,7 +226,11 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         _sceneEventSub = null;
         try { _combatEventSub?.Dispose(); } catch { }
         _combatEventSub = null;
-        try { SceneManager.activeSceneChanged -= OnUnityActiveSceneChanged; } catch { }
+        if (_unitySceneFallbackSubscribed)
+        {
+            try { SceneManager.activeSceneChanged -= OnUnityActiveSceneChanged; } catch { }
+            _unitySceneFallbackSubscribed = false;
+        }
     }
 
     private static void OnSceneChangedModEvent(SceneChangedModEvent ev)
@@ -241,42 +286,27 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     {
         customId = null;
         isPatch = false;
-        lock (_sync)
-        {
-            if (!string.IsNullOrEmpty(instanceId))
-            {
-                for (int i = 0; i < _bindings.Count; i++)
-                {
-                    var b = _bindings[i];
-                    if (b == null) continue;
-                    if (!string.IsNullOrEmpty(b.InstanceId)
-                        && string.Equals(b.InstanceId, instanceId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        customId = b.CustomCardId;
-                        isPatch = b.IsPatchOverride
-                            || (!string.IsNullOrEmpty(b.TemplateId) && string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase));
-                        return !string.IsNullOrEmpty(customId);
-                    }
-                }
-            }
+        var snap = _visualSnapshot;
+        if (!snap.HasAnyBindings) return false;
 
-            if (!string.IsNullOrEmpty(templateId))
-            {
-                for (int i = 0; i < _bindings.Count; i++)
-                {
-                    var b = _bindings[i];
-                    if (b == null) continue;
-                    if (!string.IsNullOrEmpty(b.TemplateId)
-                        && string.Equals(b.TemplateId, templateId, StringComparison.OrdinalIgnoreCase)
-                        && (b.IsPatchOverride || string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        customId = b.CustomCardId;
-                        isPatch = true;
-                        return !string.IsNullOrEmpty(customId);
-                    }
-                }
-            }
+        if (!string.IsNullOrEmpty(instanceId)
+            && snap.IdentityByInstanceId != null
+            && snap.IdentityByInstanceId.TryGetValue(instanceId, out var instHit))
+        {
+            customId = instHit.CustomId;
+            isPatch = instHit.IsPatch;
+            return true;
         }
+
+        if (!string.IsNullOrEmpty(templateId)
+            && snap.IdentityByTemplatePatch != null
+            && snap.IdentityByTemplatePatch.TryGetValue(templateId, out var tplHit))
+        {
+            customId = tplHit.CustomId;
+            isPatch = tplHit.IsPatch;
+            return true;
+        }
+
         return false;
     }
 
@@ -284,7 +314,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     internal static bool HasActiveEncounterVisualOverride(object card)
     {
         var inst = Instance;
-        if (inst == null || card == null) return false;
+        if (inst == null || card == null || !inst.HasAnyVisualBindings) return false;
         var pq = BuildQueryFromCard(card, CardVisualTarget.EncounterPortrait);
         if (inst.TryResolveVisual(in pq, out _)) return true;
         var bq = BuildQueryFromCard(card, CardVisualTarget.EncounterBackground);
@@ -295,19 +325,12 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     {
         templateId = null;
         if (string.IsNullOrWhiteSpace(customCardId)) return false;
-        lock (_sync)
+        var snap = _visualSnapshot;
+        if (snap.WireTemplateByCustomId != null
+            && snap.WireTemplateByCustomId.TryGetValue(customCardId, out string found))
         {
-            for (int i = 0; i < _bindings.Count; i++)
-            {
-                var b = _bindings[i];
-                if (b != null
-                    && string.Equals(b.CustomCardId, customCardId, StringComparison.OrdinalIgnoreCase)
-                    && !string.IsNullOrWhiteSpace(b.TemplateId))
-                {
-                    templateId = b.TemplateId;
-                    return true;
-                }
-            }
+            templateId = found;
+            return true;
         }
         return false;
     }
@@ -320,10 +343,15 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         lock (_sync)
         {
             _bindings.Add(binding);
+            RebuildVisualSnapshotLocked();
         }
         return new CallbackDisposable(() =>
         {
-            lock (_sync) { _bindings.Remove(binding); }
+            lock (_sync)
+            {
+                _bindings.Remove(binding);
+                RebuildVisualSnapshotLocked();
+            }
         });
     }
 
@@ -335,72 +363,197 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         {
             _dynamicResolvers.Add(item);
             _dynamicResolvers.Sort((a, b) => b.Priority.CompareTo(a.Priority));
+            RebuildVisualSnapshotLocked();
         }
         return new CallbackDisposable(() =>
         {
-            lock (_sync) { _dynamicResolvers.Remove(item); }
+            lock (_sync)
+            {
+                _dynamicResolvers.Remove(item);
+                RebuildVisualSnapshotLocked();
+            }
         });
+    }
+
+    private void RebuildVisualSnapshotLocked()
+    {
+        if (_bindings.Count == 0 && _dynamicResolvers.Count == 0)
+        {
+            _visualSnapshot = VisualBindingSnapshot.Empty;
+            return;
+        }
+
+        var allBindings = _bindings.ToArray();
+        var dynResolvers = _dynamicResolvers.ToArray();
+        Dictionary<string, List<CardVisualBinding>> byInst = null;
+        Dictionary<string, List<CardVisualBinding>> byCustom = null;
+        Dictionary<string, List<CardVisualBinding>> byTpl = null;
+        Dictionary<string, (string CustomId, bool IsPatch)> idByInst = null;
+        Dictionary<string, (string CustomId, bool IsPatch)> idByTplPatch = null;
+        Dictionary<string, string> wireByCustom = null;
+
+        for (int i = 0; i < allBindings.Length; i++)
+        {
+            var b = allBindings[i];
+            if (b == null) continue;
+
+            if (!string.IsNullOrEmpty(b.InstanceId) && !string.IsNullOrEmpty(b.CustomCardId))
+            {
+                idByInst ??= new Dictionary<string, (string, bool)>(StringComparer.OrdinalIgnoreCase);
+                if (!idByInst.ContainsKey(b.InstanceId))
+                {
+                    bool isPatch = b.IsPatchOverride
+                        || (!string.IsNullOrEmpty(b.TemplateId) && string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase));
+                    idByInst[b.InstanceId] = (b.CustomCardId, isPatch);
+                }
+            }
+
+            if (!string.IsNullOrEmpty(b.TemplateId)
+                && !string.IsNullOrEmpty(b.CustomCardId)
+                && (b.IsPatchOverride || string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase)))
+            {
+                idByTplPatch ??= new Dictionary<string, (string, bool)>(StringComparer.OrdinalIgnoreCase);
+                if (!idByTplPatch.ContainsKey(b.TemplateId))
+                {
+                    idByTplPatch[b.TemplateId] = (b.CustomCardId, true);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(b.CustomCardId) && !string.IsNullOrWhiteSpace(b.TemplateId))
+            {
+                wireByCustom ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (!wireByCustom.ContainsKey(b.CustomCardId))
+                {
+                    wireByCustom[b.CustomCardId] = b.TemplateId;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(b.LocalImagePath)) continue;
+
+            if (!string.IsNullOrEmpty(b.InstanceId))
+            {
+                byInst ??= new Dictionary<string, List<CardVisualBinding>>(StringComparer.OrdinalIgnoreCase);
+                AddVisualBucket(byInst, b.InstanceId, b);
+            }
+            if (!string.IsNullOrEmpty(b.CustomCardId))
+            {
+                byCustom ??= new Dictionary<string, List<CardVisualBinding>>(StringComparer.OrdinalIgnoreCase);
+                AddVisualBucket(byCustom, b.CustomCardId, b);
+            }
+            if (!string.IsNullOrEmpty(b.TemplateId))
+            {
+                bool skipTpl = (b.IsCustomBorrowShell && !b.IsPatchOverride)
+                    || (!string.IsNullOrEmpty(b.CustomCardId)
+                        && !string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase));
+                if (!skipTpl)
+                {
+                    byTpl ??= new Dictionary<string, List<CardVisualBinding>>(StringComparer.OrdinalIgnoreCase);
+                    AddVisualBucket(byTpl, b.TemplateId, b);
+                }
+            }
+        }
+
+        _visualSnapshot = new VisualBindingSnapshot
+        {
+            AllBindings = allBindings,
+            DynamicResolvers = dynResolvers,
+            ByInstanceId = FreezeVisualBuckets(byInst),
+            ByCustomCardId = FreezeVisualBuckets(byCustom),
+            ByTemplateId = FreezeVisualBuckets(byTpl),
+            IdentityByInstanceId = idByInst,
+            IdentityByTemplatePatch = idByTplPatch,
+            WireTemplateByCustomId = wireByCustom,
+            HasAnyBindings = true,
+        };
+    }
+
+    private static void AddVisualBucket(Dictionary<string, List<CardVisualBinding>> map, string key, CardVisualBinding b)
+    {
+        if (!map.TryGetValue(key, out var list))
+        {
+            list = new List<CardVisualBinding>(2);
+            map[key] = list;
+        }
+        list.Add(b);
+    }
+
+    private static Dictionary<string, CardVisualBinding[]> FreezeVisualBuckets(Dictionary<string, List<CardVisualBinding>> src)
+    {
+        if (src == null || src.Count == 0) return null;
+        var frozen = new Dictionary<string, CardVisualBinding[]>(src.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in src)
+        {
+            frozen[kv.Key] = kv.Value.ToArray();
+        }
+        return frozen;
     }
 
     public bool TryResolveVisual(in CardVisualQuery query, out CardVisualBinding binding)
     {
         binding = null;
-        int bestScore = -1;
+        var snap = _visualSnapshot;
+        if (!snap.HasAnyBindings) return false;
 
-        lock (_sync)
+        var resolvers = snap.DynamicResolvers;
+        for (int i = 0; i < resolvers.Length; i++)
         {
-            for (int i = 0; i < _dynamicResolvers.Count; i++)
+            try
             {
-                try
+                var dyn = resolvers[i].Resolver(query);
+                if (dyn != null && !string.IsNullOrWhiteSpace(dyn.LocalImagePath))
                 {
-                    var dyn = _dynamicResolvers[i].Resolver(query);
-                    if (dyn != null && !string.IsNullOrWhiteSpace(dyn.LocalImagePath))
-                    {
-                        binding = dyn;
-                        return true;
-                    }
-                }
-                catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CustomContentVisualModule:L353", diagEx); }
-            }
-
-            for (int i = 0; i < _bindings.Count; i++)
-            {
-                var b = _bindings[i];
-                if (b == null || string.IsNullOrWhiteSpace(b.LocalImagePath)) continue;
-                if (b.Target != query.Target) continue;
-
-                int score = -1;
-                if (!string.IsNullOrEmpty(query.InstanceId) && !string.IsNullOrEmpty(b.InstanceId)
-                    && string.Equals(query.InstanceId, b.InstanceId, StringComparison.OrdinalIgnoreCase))
-                {
-                    score = 30000 + b.Priority;
-                }
-                else if (!string.IsNullOrEmpty(query.CustomCardId) && !string.IsNullOrEmpty(b.CustomCardId)
-                    && string.Equals(query.CustomCardId, b.CustomCardId, StringComparison.OrdinalIgnoreCase))
-                {
-                    score = 20000 + b.Priority;
-                }
-                else if (!string.IsNullOrEmpty(query.TemplateId) && !string.IsNullOrEmpty(b.TemplateId)
-                    && string.Equals(query.TemplateId, b.TemplateId, StringComparison.OrdinalIgnoreCase))
-                {
-                    if ((b.IsCustomBorrowShell && !b.IsPatchOverride)
-                        || (!string.IsNullOrEmpty(b.CustomCardId)
-                            && !string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        continue;
-                    }
-                    score = 10000 + b.Priority;
-                }
-
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    binding = b;
+                    binding = dyn;
+                    return true;
                 }
             }
+            catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CustomContentVisualModule:L353", diagEx); }
+        }
+
+        int bestScore = -1;
+        if (!string.IsNullOrEmpty(query.InstanceId)
+            && snap.ByInstanceId != null
+            && snap.ByInstanceId.TryGetValue(query.InstanceId, out var instList))
+        {
+            PickBestBinding(instList, query.Target, 30000, ref bestScore, ref binding);
+        }
+
+        if (bestScore < 30000
+            && !string.IsNullOrEmpty(query.CustomCardId)
+            && snap.ByCustomCardId != null
+            && snap.ByCustomCardId.TryGetValue(query.CustomCardId, out var customList))
+        {
+            PickBestBinding(customList, query.Target, 20000, ref bestScore, ref binding);
+        }
+
+        if (bestScore < 20000
+            && !string.IsNullOrEmpty(query.TemplateId)
+            && snap.ByTemplateId != null
+            && snap.ByTemplateId.TryGetValue(query.TemplateId, out var tplList))
+        {
+            PickBestBinding(tplList, query.Target, 10000, ref bestScore, ref binding);
         }
 
         return binding != null;
+    }
+
+    private static void PickBestBinding(
+        CardVisualBinding[] candidates,
+        CardVisualTarget target,
+        int baseScore,
+        ref int bestScore,
+        ref CardVisualBinding best)
+    {
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            var b = candidates[i];
+            if (b == null || b.Target != target) continue;
+            int score = baseScore + b.Priority;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = b;
+            }
+        }
     }
 
     public void InvalidateVisualCache(string customIdOrTemplateId = null)
@@ -410,7 +563,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
 
     public int GetRegisteredBindingCount()
     {
-        lock (_sync) return _bindings.Count;
+        return _visualSnapshot.AllBindings.Length;
     }
 
     /// <summary>D3-P1-13：在主线程重绘所有在场与隐藏仓库卡（FindObjectsInactive.Include）的视觉贴图与徽章。</summary>
@@ -597,6 +750,10 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             _itemFrameAnchorField = AccessTools.Field(itemVisType, "cardFrameAnchor");
             _itemControllerField = AccessTools.Field(itemVisType, "_itemController");
             _itemBackVisibleField = AccessTools.Field(itemVisType, "_backVisible");
+            _getItemArtRenderer = CompileFieldGetter<Renderer>(_itemArtRendererField);
+            _getItemFrameAnchor = CompileFieldGetter<Transform>(_itemFrameAnchorField);
+            _getItemController = CompileFieldGetter<object>(_itemControllerField);
+            _getItemBackVisible = CompileFieldGetter<bool>(_itemBackVisibleField);
 
             var cardType = GameInspector.FindTypeSafe("BazaarGameClient.Domain.Models.Cards.Card");
             var loadoutType = GameInspector.FindTypeSafe(
@@ -856,6 +1013,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             _encounterBackgroundRendererField = AccessTools.Field(encCtrl, "backgroundRenderer");
             _encounterInstancedBgMatField = AccessTools.Field(encCtrl, "instancedBackgroundMaterial");
             _encounterCardDataProp = AccessTools.Property(encCtrl, "CardData");
+            _getEncounterPortraitRenderer = CompileFieldGetter<Renderer>(_encounterPortraitRendererField);
+            _getEncounterCardData = CompilePropertyGetter(_encounterCardDataProp);
 
             var frameType = GameInspector.FindTypeSafe(
                 "TheBazaar.Game.CardFrames.CardFrameController",
@@ -1012,11 +1171,19 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
 
     // ── P0-20 融合隔离回调 ───────────────────────────────────────────────────
 
+    private static bool HasAnyCustomCardIdentityBindings()
+    {
+        var inst = Instance;
+        if (inst != null && inst.HasAnyVisualBindings) return true;
+        var l10n = LocalizationOverlayModule.Instance;
+        return l10n != null && l10n.HasAnyCustomCardIdentityOverrides;
+    }
+
     private static void CardCanFuseWithPostfix(object __instance, object __0, ref bool __result)
     {
         try
         {
-            if (!__result || __instance == null || __0 == null) return;
+            if (!__result || __instance == null || __0 == null || !HasAnyCustomCardIdentityBindings()) return;
             string idA = CardIdentityResolver.ResolveLogicalCardIdentity(__instance);
             string idB = CardIdentityResolver.ResolveLogicalCardIdentity(__0);
             if (!string.Equals(idA, idB, StringComparison.OrdinalIgnoreCase))
@@ -1034,21 +1201,25 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     {
         try
         {
-            if (!__result || __0 == null) return;
+            if (!__result || __0 == null || !HasAnyCustomCardIdentityBindings()) return;
 
             object run = _dataRunProp?.GetValue(null);
-            object player = run != null ? run.GetType().GetProperty("Player", BindingFlags.Public | BindingFlags.Instance)?.GetValue(run) : null;
+            if (run == null) return;
+            var playerGetter = _runPlayerGetterByType.GetOrAdd(
+                run.GetType(),
+                static t => CompilePropertyGetter(t.GetProperty("Player", BindingFlags.Public | BindingFlags.Instance)));
+            object player = playerGetter?.Invoke(run);
             if (player == null) return;
 
             var cardBag = GetCardPropBag(__0.GetType());
-            object cardOwner = SafeGetPropertyValue(cardBag.Owner, __0);
+            object cardOwner = cardBag.GetOwner != null ? cardBag.GetOwner(__0) : SafeGetPropertyValue(cardBag.Owner, __0);
 
             // 仅在 cardToFuse.Owner == player 分支执行全量实体逻辑身份复验；
             // Owner != player 分支已由补丁后的 ItemCard/SkillCard.CanFuseWith 精确拦截，绝不误伤原版商店卡！
             if (!ReferenceEquals(cardOwner, player)) return;
 
             string myId = CardIdentityResolver.ResolveLogicalCardIdentity(__0);
-            object myTier = SafeGetPropertyValue(cardBag.Tier, __0);
+            object myTier = cardBag.GetTier != null ? cardBag.GetTier(__0) : SafeGetPropertyValue(cardBag.Tier, __0);
             if (_dataEntitiesProp?.GetValue(null) is not IDictionary entities) return;
 
             bool foundLogicalMatch = false;
@@ -1056,9 +1227,9 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             {
                 if (val == null || ReferenceEquals(val, __0)) continue;
                 var otherBag = GetCardPropBag(val.GetType());
-                object otherOwner = SafeGetPropertyValue(otherBag.Owner, val);
+                object otherOwner = otherBag.GetOwner != null ? otherBag.GetOwner(val) : SafeGetPropertyValue(otherBag.Owner, val);
                 if (ReferenceEquals(otherOwner, cardOwner)) continue;
-                object otherTier = SafeGetPropertyValue(otherBag.Tier, val);
+                object otherTier = otherBag.GetTier != null ? otherBag.GetTier(val) : SafeGetPropertyValue(otherBag.Tier, val);
                 if (!Equals(myTier, otherTier)) continue;
                 string otherId = CardIdentityResolver.ResolveLogicalCardIdentity(val);
                 if (string.Equals(myId, otherId, StringComparison.OrdinalIgnoreCase))
@@ -1368,11 +1539,34 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
 
     // ── 通路 1 回调：3D 物品与回放 ───────────────────────────────────────────
 
-    private static void ItemVisualsSetupCardPrefix(Component __instance, object __0)
+    private struct ItemSetupState
     {
+        public CardVisualOverrideAgent Agent;
+        public CardVisualQuery Query;
+        public bool Active;
+    }
+
+    private static bool HasAnyActiveCustomVisualOrBadgePipeline()
+    {
+        var inst = Instance;
+        if (inst != null && inst.HasAnyVisualBindings) return true;
+        var l10n = LocalizationOverlayModule.Instance;
+        return l10n != null && (l10n.HasAnyCounterDisplays || l10n.HasAnyCustomCardIdentityOverrides);
+    }
+
+    private static void ItemVisualsSetupCardPrefix(Component __instance, object __0, out ItemSetupState __state)
+    {
+        __state = default;
         try
         {
             if (__instance == null || Instance == null) return;
+            if (!HasAnyActiveCustomVisualOrBadgePipeline())
+            {
+                var existing = __instance.GetComponent<CardVisualOverrideAgent>();
+                if (existing != null) existing.ClearContext();
+                return;
+            }
+
             var agent = GetOrAddAgent(__instance);
             agent.HostController = __instance;
             if (__0 == null)
@@ -1383,6 +1577,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             agent.BoundCardObj = __0;
             var query = BuildQueryFromCard(__0, CardVisualTarget.ItemArt);
             agent.BeginTypedSetup(query);
+            __state = new ItemSetupState { Agent = agent, Query = query, Active = true };
         }
         catch (Exception ex)
         {
@@ -1390,15 +1585,17 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         }
     }
 
-    private static void ItemVisualsSetupCardPostfix(Component __instance, object __0, Task __result)
+    private static void ItemVisualsSetupCardPostfix(Component __instance, object __0, Task __result, ItemSetupState __state)
     {
         try
         {
             if (__instance == null || __0 == null || Instance == null) return;
-            var agent = GetOrAddAgent(__instance);
+            if (!__state.Active && !HasAnyActiveCustomVisualOrBadgePipeline()) return;
+
+            var agent = __state.Agent != null ? __state.Agent : GetOrAddAgent(__instance);
             agent.HostController = __instance;
             agent.BoundCardObj = __0;
-            var query = BuildQueryFromCard(__0, CardVisualTarget.ItemArt);
+            var query = __state.Active ? __state.Query : BuildQueryFromCard(__0, CardVisualTarget.ItemArt);
             if (!agent.HasContext || !agent.MatchesQuery(in query))
             {
                 agent.SetContext(query);
@@ -2898,17 +3095,68 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         }
     }
 
+    private static Func<object, object> CompilePropertyGetter(PropertyInfo prop)
+    {
+        if (prop == null || !prop.CanRead || prop.DeclaringType == null) return null;
+        try
+        {
+            var objParam = Expression.Parameter(typeof(object), "o");
+            var propExpr = Expression.Property(Expression.Convert(objParam, prop.DeclaringType), prop);
+            var boxed = Expression.Convert(propExpr, typeof(object));
+            return Expression.Lambda<Func<object, object>>(boxed, objParam).Compile();
+        }
+        catch
+        {
+            return o => SafeGetPropertyValue(prop, o);
+        }
+    }
+
+    private static Func<object, T> CompileFieldGetter<T>(FieldInfo field)
+    {
+        if (field == null || field.DeclaringType == null) return null;
+        try
+        {
+            var objParam = Expression.Parameter(typeof(object), "o");
+            var fieldExpr = Expression.Field(Expression.Convert(objParam, field.DeclaringType), field);
+            Expression body = typeof(T).IsAssignableFrom(field.FieldType)
+                ? (field.FieldType == typeof(T) ? (Expression)fieldExpr : Expression.Convert(fieldExpr, typeof(T)))
+                : Expression.TypeAs(Expression.Convert(fieldExpr, typeof(object)), typeof(T));
+            return Expression.Lambda<Func<object, T>>(body, objParam).Compile();
+        }
+        catch
+        {
+            return o => field.GetValue(o) is T v ? v : default;
+        }
+    }
+
     private static CardPropBag GetCardPropBag(Type runtimeType)
     {
-        return _cardPropsByType.GetOrAdd(runtimeType, static t => new CardPropBag
+        return _cardPropsByType.GetOrAdd(runtimeType, static t =>
         {
-            InstanceId = t.GetProperty("InstanceId", BindingFlags.Public | BindingFlags.Instance),
-            TemplateId = t.GetProperty("TemplateId", BindingFlags.Public | BindingFlags.Instance),
-            Tier = t.GetProperty("Tier", BindingFlags.Public | BindingFlags.Instance),
-            Enchantment = t.GetProperty("Enchantment", BindingFlags.Public | BindingFlags.Instance),
-            Id = t.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance),
-            Owner = t.GetProperty("Owner", BindingFlags.Public | BindingFlags.Instance),
-            Size = t.GetProperty("Size", BindingFlags.Public | BindingFlags.Instance),
+            var instP = t.GetProperty("InstanceId", BindingFlags.Public | BindingFlags.Instance);
+            var tplP = t.GetProperty("TemplateId", BindingFlags.Public | BindingFlags.Instance);
+            var tierP = t.GetProperty("Tier", BindingFlags.Public | BindingFlags.Instance);
+            var enchP = t.GetProperty("Enchantment", BindingFlags.Public | BindingFlags.Instance);
+            var idP = t.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
+            var ownerP = t.GetProperty("Owner", BindingFlags.Public | BindingFlags.Instance);
+            var sizeP = t.GetProperty("Size", BindingFlags.Public | BindingFlags.Instance);
+            return new CardPropBag
+            {
+                InstanceId = instP,
+                TemplateId = tplP,
+                Tier = tierP,
+                Enchantment = enchP,
+                Id = idP,
+                Owner = ownerP,
+                Size = sizeP,
+                GetInstanceId = CompilePropertyGetter(instP),
+                GetTemplateId = CompilePropertyGetter(tplP),
+                GetTier = CompilePropertyGetter(tierP),
+                GetEnchantment = CompilePropertyGetter(enchP),
+                GetId = CompilePropertyGetter(idP),
+                GetOwner = CompilePropertyGetter(ownerP),
+                GetSize = CompilePropertyGetter(sizeP),
+            };
         });
     }
 
@@ -2929,7 +3177,12 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     private static CardVisualOverrideAgent GetOrAddAgent(Component host)
     {
         var existing = host.GetComponent<CardVisualOverrideAgent>();
-        var agent = existing != null ? existing : host.gameObject.AddComponent<CardVisualOverrideAgent>();
+        if (existing != null)
+        {
+            existing.ClassifyHostType(host);
+            return existing;
+        }
+        var agent = host.gameObject.AddComponent<CardVisualOverrideAgent>();
         agent.ClassifyHostType(host);
         return agent;
     }
@@ -2939,17 +3192,18 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         if (cardObj == null) return new CardVisualQuery(null, null, string.Empty, 0, null, target);
 
         CardPropBag bag = GetCardPropBag(cardObj.GetType());
-        string iid = SafeGetPropertyValue(bag.InstanceId, cardObj)?.ToString();
+        string iid = (bag.GetInstanceId != null ? bag.GetInstanceId(cardObj) : SafeGetPropertyValue(bag.InstanceId, cardObj))?.ToString();
         string customId = TryGetPreviewCustomCardId(cardObj);
-        string tplId = SafeGetPropertyValue(bag.TemplateId, cardObj)?.ToString() ?? ReadTemplateId(cardObj);
+        string tplId = (bag.GetTemplateId != null ? bag.GetTemplateId(cardObj) : SafeGetPropertyValue(bag.TemplateId, cardObj))?.ToString()
+            ?? ReadTemplateId(cardObj);
         int tier = 0;
         try
         {
-            object tv = SafeGetPropertyValue(bag.Tier, cardObj);
+            object tv = bag.GetTier != null ? bag.GetTier(cardObj) : SafeGetPropertyValue(bag.Tier, cardObj);
             if (tv != null) tier = Convert.ToInt32(tv);
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CustomContentVisualModule:L2501", diagEx); }
-        string ench = SafeGetPropertyValue(bag.Enchantment, cardObj)?.ToString();
+        string ench = (bag.GetEnchantment != null ? bag.GetEnchantment(cardObj) : SafeGetPropertyValue(bag.Enchantment, cardObj))?.ToString();
 
         return new CardVisualQuery(iid, customId, tplId, tier, ench, target);
     }
@@ -2999,6 +3253,9 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         private bool _inTypedSetupSyncEntry;
         private Task _pendingTypedSetupTask;
         private readonly CardMechanismBadgeView _badgeView = new();
+        private bool _hostClassified;
+        private CardCounterDisplayInfo[] _cachedCounterDisplays;
+        private CardBadgeLateUpdateDriver _badgeDriver;
 
         // 管线 2（技能）快照与落盘追踪
         private Component _skillUpdaterRef;
@@ -3042,7 +3299,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
 
         public void ClassifyHostType(Component host)
         {
-            if (host == null) return;
+            if (_hostClassified || host == null) return;
+            _hostClassified = true;
             if (_previewBaseType != null && _previewBaseType.IsInstanceOfType(host))
             {
                 IsPreviewPooledHost = true;
@@ -3055,7 +3313,115 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             }
         }
 
-        public void MarkBadgeDirty() => _badgeView.MarkDirty();
+        public void MarkBadgeDirty()
+        {
+            _badgeView.MarkDirty();
+            RefreshBadgeDriver();
+        }
+
+        internal bool HasCachedBadges => _cachedCounterDisplays != null && _cachedCounterDisplays.Length > 0;
+
+        internal bool NeedsBadgeTick(float now) => _badgeView.NeedsLateUpdateTick(now);
+
+        internal void RefreshBadgeDriver()
+        {
+            CardCounterDisplayInfo[] displays = null;
+            if (HasContext && !IsPreviewPooledHost)
+            {
+                var l10n = LocalizationOverlayModule.Instance;
+                if (l10n != null
+                    && l10n.HasAnyCounterDisplays
+                    && l10n.TryResolveCardMetadata(LastQuery.InstanceId, LastQuery.CustomCardId, LastQuery.TemplateId, out var ov)
+                    && ov?.CounterDisplays != null
+                    && ov.CounterDisplays.Length > 0)
+                {
+                    displays = ov.CounterDisplays;
+                }
+            }
+
+            _cachedCounterDisplays = displays;
+            if (displays != null)
+            {
+                if (_badgeDriver == null)
+                {
+                    _badgeDriver = gameObject.GetComponent<CardBadgeLateUpdateDriver>()
+                        ?? gameObject.AddComponent<CardBadgeLateUpdateDriver>();
+                }
+                _badgeDriver.Agent = this;
+                if (!_badgeDriver.enabled) _badgeDriver.enabled = true;
+            }
+            else
+            {
+                _badgeView.HideAndClear();
+                if (_badgeDriver != null && _badgeDriver.enabled)
+                {
+                    _badgeDriver.enabled = false;
+                }
+            }
+        }
+
+        internal void TickBadgesFromDriver()
+        {
+            if (!HasContext || HostController == null || IsPreviewPooledHost || _cachedCounterDisplays == null || _cachedCounterDisplays.Length == 0)
+            {
+                _badgeView.HideAndClear();
+                if (_badgeDriver != null) _badgeDriver.enabled = false;
+                return;
+            }
+
+            if (LastQuery.Target == CardVisualTarget.ItemArt
+                && _itemVisualsControllerType != null && _itemVisualsControllerType.IsInstanceOfType(HostController))
+            {
+                object liveCard = ResolveLiveCardFromVisuals(HostController) ?? BoundCardObj;
+                if (liveCard == null || (!ReferenceEquals(liveCard, BoundCardObj) && !LiveCardMatchesAgent(HostController, this)))
+                {
+                    _badgeView.HideAndClear();
+                    return;
+                }
+
+                bool backVisible = _getItemBackVisible != null
+                    ? _getItemBackVisible(HostController)
+                    : (_itemBackVisibleField?.GetValue(HostController) is bool bv && bv);
+                Renderer artR = _getItemArtRenderer != null
+                    ? _getItemArtRenderer(HostController)
+                    : (_itemArtRendererField?.GetValue(HostController) as Renderer);
+                Transform frameAnchor = _getItemFrameAnchor != null
+                    ? _getItemFrameAnchor(HostController)
+                    : (_itemFrameAnchorField?.GetValue(HostController) as Transform);
+                object itemCtrlObj = _getItemController != null
+                    ? _getItemController(HostController)
+                    : _itemControllerField?.GetValue(HostController);
+
+                _badgeView.Sync(HostController, itemCtrlObj, artR, frameAnchor, backVisible, liveCard, _cachedCounterDisplays);
+            }
+            else if (LastQuery.Target == CardVisualTarget.SkillIcon || LastQuery.Target == CardVisualTarget.EncounterPortrait)
+            {
+                object liveCard = BoundCardObj;
+                if (liveCard == null && _encounterControllerType != null && _encounterControllerType.IsInstanceOfType(HostController))
+                {
+                    liveCard = _getEncounterCardData != null
+                        ? _getEncounterCardData(HostController)
+                        : _encounterCardDataProp?.GetValue(HostController);
+                }
+                if (liveCard == null)
+                {
+                    _badgeView.HideAndClear();
+                    return;
+                }
+
+                Renderer boundsR = LastQuery.Target == CardVisualTarget.EncounterPortrait
+                    ? (_getEncounterPortraitRenderer != null
+                        ? _getEncounterPortraitRenderer(HostController)
+                        : _encounterPortraitRendererField?.GetValue(HostController) as Renderer)
+                    : null;
+                _badgeView.SyncForAnyHost(HostController, boundsR, null, liveCard, _cachedCounterDisplays);
+            }
+            else
+            {
+                _badgeView.HideAndClear();
+                if (_badgeDriver != null) _badgeDriver.enabled = false;
+            }
+        }
 
         public void BeginTypedSetup(in CardVisualQuery query)
         {
@@ -3293,6 +3659,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             _hasOrigEncPortrait = false;
             _badgeView.HideAndClear();
             ReleaseBoundEntries();
+            RefreshBadgeDriver();
         }
 
         public void ClearContext()
@@ -3301,6 +3668,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             HasContext = false;
             LastQuery = default;
             BoundCardObj = null;
+            _cachedCounterDisplays = null;
             _inTypedSetupSyncEntry = false;
             _pendingTypedSetupTask = null;
             _lastAppliedMaterialId = 0;
@@ -3325,6 +3693,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             _origEncAnimGo = null;
             _encBgRenderer = null;
             _badgeView.HideAndClear();
+            if (_badgeDriver != null && _badgeDriver.enabled) _badgeDriver.enabled = false;
             ReleaseBoundEntries();
         }
 
@@ -3338,67 +3707,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             _secondarySlot.Take(ref lease);
         }
 
-        private void LateUpdate()
-        {
-            try
-            {
-                if (!HasContext || HostController == null || IsPreviewPooledHost)
-                {
-                    _badgeView.HideAndClear();
-                    return;
-                }
-
-                var l10n = LocalizationOverlayModule.Instance;
-                if (l10n == null
-                    || !l10n.TryResolveCardMetadata(LastQuery.InstanceId, LastQuery.CustomCardId, LastQuery.TemplateId, out var ov)
-                    || ov?.CounterDisplays == null || ov.CounterDisplays.Length == 0)
-                {
-                    _badgeView.HideAndClear();
-                    return;
-                }
-
-                if (LastQuery.Target == CardVisualTarget.ItemArt
-                    && _itemVisualsControllerType != null && _itemVisualsControllerType.IsInstanceOfType(HostController))
-                {
-                    object liveCard = ResolveLiveCardFromVisuals(HostController) ?? BoundCardObj;
-                    if (liveCard == null || !LiveCardMatchesAgent(HostController, this))
-                    {
-                        _badgeView.HideAndClear();
-                        return;
-                    }
-
-                    bool backVisible = _itemBackVisibleField?.GetValue(HostController) is bool bv && bv;
-                    Renderer artR = _itemArtRendererField?.GetValue(HostController) as Renderer;
-                    Transform frameAnchor = _itemFrameAnchorField?.GetValue(HostController) as Transform;
-                    object itemCtrlObj = _itemControllerField?.GetValue(HostController);
-
-                    _badgeView.Sync(HostController, itemCtrlObj, artR, frameAnchor, backVisible, liveCard, ov.CounterDisplays);
-                }
-                else if (LastQuery.Target == CardVisualTarget.SkillIcon || LastQuery.Target == CardVisualTarget.EncounterPortrait)
-                {
-                    object liveCard = BoundCardObj;
-                    if (liveCard == null && _encounterControllerType != null && _encounterControllerType.IsInstanceOfType(HostController))
-                    {
-                        liveCard = _encounterCardDataProp?.GetValue(HostController);
-                    }
-                    if (liveCard == null)
-                    {
-                        _badgeView.HideAndClear();
-                        return;
-                    }
-
-                    Renderer boundsR = LastQuery.Target == CardVisualTarget.EncounterPortrait
-                        ? (_encounterPortraitRendererField?.GetValue(HostController) as Renderer)
-                        : null;
-                    _badgeView.SyncForAnyHost(HostController, boundsR, null, liveCard, ov.CounterDisplays);
-                }
-                else
-                {
-                    _badgeView.HideAndClear();
-                }
-            }
-            catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CustomContentVisualModule:L2912", diagEx); }
-        }
+        // 注：LateUpdate 已剥离至仅对含自定义机制徽章卡牌按需挂载的 CardBadgeLateUpdateDriver，
+        // 彻底消除所有普通卡牌每帧的 C++->托管 LateUpdate 调度，同时 100% 保留 OnEnable/OnDisable 契约。
 
         private void OnEnable()
         {
@@ -3422,6 +3732,11 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
 
         private void OnDestroy()
         {
+            if (_badgeDriver != null)
+            {
+                _badgeDriver.enabled = false;
+                _badgeDriver.Agent = null;
+            }
             _badgeView.DestroyAll();
             RestoreAllKnownSnapshots();
             ClearContext();
@@ -3431,6 +3746,36 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         {
             _primarySlot.Clear();
             _secondarySlot.Clear();
+        }
+    }
+
+    /// <summary>
+    /// 仅在卡牌实际存在自定义机制徽章（CounterDisplays）时按需挂载并启用的轻量 LateUpdate 驱动器；
+    /// 非徽章卡牌（含全部原版卡）不挂载此组件，实现 0 C++->托管每帧调度。
+    /// </summary>
+    private sealed class CardBadgeLateUpdateDriver : MonoBehaviour
+    {
+        internal CardVisualOverrideAgent Agent;
+
+        private void LateUpdate()
+        {
+            try
+            {
+                var ag = Agent;
+                if (ag == null || !ag.HasContext || ag.HostController == null || ag.IsPreviewPooledHost || !ag.HasCachedBadges)
+                {
+                    enabled = false;
+                    return;
+                }
+
+                if (!ag.NeedsBadgeTick(Time.unscaledTime))
+                {
+                    return;
+                }
+
+                ag.TickBadgesFromDriver();
+            }
+            catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CustomContentVisualModule:L2912", diagEx); }
         }
     }
 

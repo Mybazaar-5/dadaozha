@@ -57,6 +57,40 @@ internal static class NameAuth
     private static Type _cachedLoginResponseType;
     private static MethodInfo _cachedTypedDispatchMethod;
 
+    // 性能优化：一次性缓存 ClientCache / Data / GameInstance 反射句柄，消除运行期 AccessTools.TypeByName
+    private static bool _nativeAuthHandlesInitialized;
+    private static Func<object> _getClientCacheProfileObs;
+    private static Func<object> _getDataProfile;
+    private static Func<object> _getGameInstance;
+    private static Func<object, object> _getAccessTokenProvider;
+    private static MethodInfo _cachedSetTokensMethod;
+    private static Type _cachedProviderTypeForSetTokens;
+
+    private static void EnsureNativeAuthHandles()
+    {
+        if (_nativeAuthHandlesInitialized) return;
+        _nativeAuthHandlesInitialized = true;
+
+        Type cacheType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
+        if (cacheType != null)
+        {
+            _getClientCacheProfileObs = GameInspector.CompileStaticGetter(cacheType, "Profile");
+        }
+
+        Type dataType = GameInspector.FindTypeSafe("TheBazaar.Data");
+        if (dataType != null)
+        {
+            _getDataProfile = GameInspector.CompileStaticGetter(dataType, "Profile");
+        }
+
+        Type giType = GameInspector.FindTypeSafe("TheBazaar.GameInstance");
+        if (giType != null)
+        {
+            _getGameInstance = GameInspector.CompileStaticGetter(giType, "Instance");
+            _getAccessTokenProvider = GameInspector.CompileInstanceGetter<object>(giType, "AccessTokenProvider");
+        }
+    }
+
     internal sealed class HttpJsonResponse
     {
         public bool Ok { get; init; }
@@ -146,21 +180,26 @@ internal static class NameAuth
     {
         try
         {
-            var giType = AccessTools.TypeByName("TheBazaar.GameInstance");
-            var gi = giType?.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+            EnsureNativeAuthHandles();
+            object gi = _getGameInstance?.Invoke();
             if (gi == null) return;
-            var provider = giType.GetProperty("AccessTokenProvider", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(gi);
+            object provider = _getAccessTokenProvider?.Invoke(gi);
             if (provider == null) return;
 
-            var setCached = provider.GetType().GetMethod(
-                "SetCachedTokens",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
-                null,
-                new[] { typeof(string), typeof(string), typeof(DateTime) },
-                null);
-            if (setCached != null)
+            Type pType = provider.GetType();
+            if (_cachedProviderTypeForSetTokens != pType)
             {
-                setCached.Invoke(provider, new object[] { accessToken ?? string.Empty, refreshToken ?? string.Empty, expiresAtUtc });
+                _cachedSetTokensMethod = pType.GetMethod(
+                    "SetCachedTokens",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    null,
+                    new[] { typeof(string), typeof(string), typeof(DateTime) },
+                    null);
+                _cachedProviderTypeForSetTokens = pType;
+            }
+            if (_cachedSetTokensMethod != null)
+            {
+                _cachedSetTokensMethod.Invoke(provider, new object[] { accessToken ?? string.Empty, refreshToken ?? string.Empty, expiresAtUtc });
             }
         }
         catch (Exception ex)
@@ -496,22 +535,19 @@ internal static class NameAuth
     {
         try
         {
-            var cacheType = AccessTools.TypeByName("TheBazaar.ClientCache");
-            var profileObs = cacheType?.GetField("Profile", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-            var profile = profileObs?.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(profileObs);
+            EnsureNativeAuthHandles();
+            object profileObs = _getClientCacheProfileObs?.Invoke();
+            object profile = profileObs != null ? GameInspector.GetMember(profileObs, "Value") : null;
             if (profile != null)
             {
-                var prop = profile.GetType().GetProperty(memberName, BindingFlags.Public | BindingFlags.Instance);
-                string val = prop?.GetValue(profile)?.ToString();
+                string val = GameInspector.GetMember(profile, memberName)?.ToString();
                 if (!string.IsNullOrWhiteSpace(val)) return val;
             }
 
-            var dataType = AccessTools.TypeByName("TheBazaar.Data");
-            var dataProfile = dataType?.GetProperty("Profile", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+            object dataProfile = _getDataProfile?.Invoke();
             if (dataProfile != null)
             {
-                var prop = dataProfile.GetType().GetProperty(memberName, BindingFlags.Public | BindingFlags.Instance);
-                string val = prop?.GetValue(dataProfile)?.ToString();
+                string val = GameInspector.GetMember(dataProfile, memberName)?.ToString();
                 if (!string.IsNullOrWhiteSpace(val)) return val;
             }
         }
@@ -523,11 +559,11 @@ internal static class NameAuth
     {
         try
         {
-            var giType = AccessTools.TypeByName("TheBazaar.GameInstance");
-            var gi = giType?.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-            var provider = giType?.GetProperty("AccessTokenProvider", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(gi);
-            var tokenProp = provider?.GetType().GetProperty("AccessToken", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            return tokenProp?.GetValue(provider)?.ToString();
+            EnsureNativeAuthHandles();
+            object gi = _getGameInstance?.Invoke();
+            if (gi == null) return null;
+            object provider = _getAccessTokenProvider?.Invoke(gi);
+            return provider != null ? GameInspector.GetMember(provider, "AccessToken")?.ToString() : null;
         }
         catch { return null; }
     }

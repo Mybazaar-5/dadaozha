@@ -2042,7 +2042,9 @@ internal static class Fuzz
                 _metrics.AddViolationSample($"[{_label}] missing sid header on /sessions", _logFile);
                 return false;
             }
-            _rid = 0;
+            // 断线重连（expectResume=true）保持 _rid 单调递增，与真实客户端对齐，避免命中服务端跨 sid 幂等缓存回放旧响应
+            if (!expectResume)
+                _rid = 0;
 
             var msg = MessagePackSerializer.Deserialize<INetMessage>(sessBody, MessagePackConfig.Options);
             if (msg is not NetMessageAggregate agg)
@@ -2103,8 +2105,16 @@ internal static class Fuzz
 
             byte[] body = await resp.Content.ReadAsByteArrayAsync();
             var msg = MessagePackSerializer.Deserialize<INetMessage>(body, MessagePackConfig.Options);
-            if (msg is NetMessageError err)
+            NetMessageError? err = msg as NetMessageError
+                ?? (msg is NetMessageAggregate errAgg ? errAgg.Messages.OfType<NetMessageError>().FirstOrDefault() : null);
+            if (err != null)
             {
+                // P0-17/P0-21：拒单聚合包尾部可能携带 GameStateSync 强对齐快照，先同步快照再返回拒单状态
+                if (msg is NetMessageAggregate errWithSync)
+                {
+                    foreach (var syncMsg in errWithSync.Messages.OfType<NetMessageGameStateSync>())
+                        ApplySnapshot(syncMsg.Data);
+                }
                 if (err.ErrorType == EResponseErrorType.NotAllowed)
                 {
                     _logFile($"  [{_label}] NotAllowed on {label}: {err.Message}");
@@ -2878,24 +2888,49 @@ internal static class Fuzz
                 knownTypes[kv.Key] = (kv.Value.Type, kv.Value.TemplateId);
 
             var removedIds = new HashSet<string>(StringComparer.Ordinal);
-            bool hasFullCardListTransition = false;
+            var movedPlacements = new Dictionary<string, (ECombatantId Owner, EInventorySection Section, EContainerSocketId Socket)>(StringComparer.Ordinal);
+            var eventFallbackPlacements = new Dictionary<string, (ECombatantId? Owner, EInventorySection? Section, EContainerSocketId? Socket)>(StringComparer.Ordinal);
             foreach (var ev in sim.Events)
             {
                 switch (ev)
                 {
                     case GameSimEventCardDealt dealt:
                         knownTypes[dealt.InstanceId] = (dealt.Type, dealt.TemplateId);
-                        hasFullCardListTransition = true;
+                        removedIds.Remove(dealt.InstanceId);
                         break;
                     case GameSimEventCardSpawned sp:
                         knownTypes[sp.InstanceId] = (sp.Type, sp.TemplateId);
+                        removedIds.Remove(sp.InstanceId);
                         break;
                     case GameSimEventCardTransformed tr:
-                        hasFullCardListTransition = true;
+                        if (!string.IsNullOrEmpty(tr.OriginalInstanceId))
+                            removedIds.Add(tr.OriginalInstanceId);
                         if (tr.TransformedCards != null)
                         {
                             foreach (var nc in tr.TransformedCards)
+                            {
+                                if (nc == null || string.IsNullOrEmpty(nc.InstanceId)) continue;
                                 knownTypes[nc.InstanceId] = (nc.Type, nc.TemplateId);
+                                removedIds.Remove(nc.InstanceId);
+                                eventFallbackPlacements[nc.InstanceId] = (nc.CombatantId, nc.Section, nc.Socket);
+                            }
+                        }
+                        break;
+                    case GameSimEventCardTransformReverted rev:
+                        if (rev.TransformedCardInstanceIds != null)
+                        {
+                            foreach (var tid in rev.TransformedCardInstanceIds)
+                            {
+                                if (!string.IsNullOrEmpty(tid))
+                                    removedIds.Add(tid);
+                            }
+                        }
+                        if (rev.OriginalCard != null && !string.IsNullOrEmpty(rev.OriginalCard.InstanceId))
+                        {
+                            var oc = rev.OriginalCard;
+                            knownTypes[oc.InstanceId] = (oc.Type, oc.TemplateId);
+                            removedIds.Remove(oc.InstanceId);
+                            eventFallbackPlacements[oc.InstanceId] = (oc.CombatantId, oc.Section, oc.Socket);
                         }
                         break;
                     case GameSimEventCardDisposed disp when !string.IsNullOrEmpty(disp.InstanceId):
@@ -2904,13 +2939,12 @@ internal static class Fuzz
                     case GameSimEventCardSold sold when !string.IsNullOrEmpty(sold.InstanceId):
                         removedIds.Add(sold.InstanceId);
                         break;
-                    case GameSimEventCardFused fused when !string.IsNullOrEmpty(fused.FusedInstanceId):
-                        removedIds.Add(fused.FusedInstanceId);
+                    case GameSimEventCardFused fused when !string.IsNullOrEmpty(fused.SelectedInstanceId):
+                        // SelectedInstanceId 是被融合消耗的源卡，FusedInstanceId 是场上存活升阶的目标卡
+                        removedIds.Add(fused.SelectedInstanceId);
                         break;
-                    case GameSimEventStateTransitioned:
-                    case GameSimEventInterruptStateEntered:
-                    case GameSimEventInterruptStateExited:
-                        hasFullCardListTransition = true;
+                    case GameSimEventCardMoved mv when !string.IsNullOrEmpty(mv.InstanceId):
+                        movedPlacements[mv.InstanceId] = (mv.Owner, mv.ToInventory, mv.ToSocket);
                         break;
                     case GameSimEventSocketsUnlocked su:
                         _unlockedSlots = su.UnlockedSocketsBitmask;
@@ -2926,21 +2960,16 @@ internal static class Fuzz
             foreach (var rid in removedIds)
                 _cards.Remove(rid);
 
+            // 严格对齐原版真实客户端 Data.UpdateFromGameSimAsync / DataExtensions.Update 语义：
+            // 永不在 GameSim 帧清空已有 _cards，一律按增量 SimUpdateCard 执行原位合并（空字段保留旧值，Delete 增量移除属性键）。
             if (sim.Cards != null && sim.Cards.Count > 0)
             {
-                // 对齐官方客户端 Data.UpdateCardAttributes 增量语义：
-                // 仅当收到含全量卡表的非拖拽增量包（发生状态切换/发牌/或完整覆盖全部 SelectionSet 且无纯粹 MoveItem 增量特征）时才清理旧卡；
-                // 对 V13.1 BuildDeltaGameSim 拖拽轻量增量包执行原位 Upsert 合并，保留未变动的手牌/储藏箱与桌面 SelectionSet 遭遇卡。
-                bool isDeltaOnlyMove = !hasFullCardListTransition
-                    && removedIds.Count == 0
-                    && (_selectionSet.Any(id => !sim.Cards.ContainsKey(id))
-                        || sim.Events.Any(e => e is GameSimEventCardMoved));
-
-                var next = new Dictionary<string, CardShadow>(StringComparer.Ordinal);
                 foreach (var (id, delta) in sim.Cards)
                 {
+                    if (delta == null) continue;
                     var meta = knownTypes.GetValueOrDefault(id, (Type: InferCardTypeFromId(id), Tpl: ""));
                     var prev = _cards.GetValueOrDefault(id);
+                    bool hasFallbackPlacement = eventFallbackPlacements.TryGetValue(id, out var fbPlace);
                     var sh = new CardShadow
                     {
                         InstanceId = id,
@@ -2949,9 +2978,9 @@ internal static class Fuzz
                         Size = delta.Size ?? prev?.Size ?? ECardSize.Medium,
                         Tier = delta.Tier ?? prev?.Tier ?? ETier.Bronze,
                         Enchantment = delta.Enchantment ?? prev?.Enchantment,
-                        Owner = delta.Placement?.Owner ?? prev?.Owner,
-                        Socket = delta.Placement?.Socket ?? prev?.Socket,
-                        Section = delta.Placement?.Section ?? prev?.Section,
+                        Owner = delta.Placement?.Owner ?? (hasFallbackPlacement ? fbPlace.Owner : null) ?? prev?.Owner,
+                        Socket = delta.Placement?.Socket ?? (hasFallbackPlacement ? fbPlace.Socket : null) ?? prev?.Socket,
+                        Section = delta.Placement?.Section ?? (hasFallbackPlacement ? fbPlace.Section : null) ?? prev?.Section,
                     };
                     if (delta.Tags != null) foreach (var t in delta.Tags) sh.Tags.Add(t);
                     else if (prev != null) foreach (var t in prev.Tags) sh.Tags.Add(t);
@@ -2961,18 +2990,52 @@ internal static class Fuzz
                     else if (prev != null) foreach (var h in prev.Heroes) sh.Heroes.Add(h);
                     if (prev != null)
                         foreach (var akv in prev.Attributes) sh.Attributes[akv.Key] = akv.Value;
-                    foreach (var akv in delta.Attributes) sh.Attributes[akv.Key] = akv.Value.Value;
-                    next[id] = sh;
+                    if (delta.Attributes != null)
+                    {
+                        foreach (var akv in delta.Attributes)
+                        {
+                            if (akv.Value.DeltaType == EAttributeDeltaType.Delete)
+                                sh.Attributes.Remove(akv.Key);
+                            else
+                                sh.Attributes[akv.Key] = akv.Value.Value;
+                        }
+                    }
+                    _cards[id] = sh;
                 }
+            }
 
-                if (isDeltaOnlyMove)
+            // 对齐原版客户端 GameSimHandler.ProcessCardMovedEvents：消费 GameSimEventCardMoved 更新现存卡坐标（服务端为保护动画会省略其 Placement）
+            foreach (var (mvId, mvPlace) in movedPlacements)
+            {
+                if (_cards.TryGetValue(mvId, out var movedCard))
                 {
-                    foreach (var kv in next) _cards[kv.Key] = kv.Value;
+                    movedCard.Owner = mvPlace.Owner;
+                    movedCard.Section = mvPlace.Section;
+                    movedCard.Socket = mvPlace.Socket;
                 }
-                else
+            }
+
+            // 回收已退出 SelectionSet 且非当前顶栏遭遇的无主旧货架/遭遇选项卡（严禁触碰任何玩家自有卡）
+            if (sim.CurrentState != null)
+            {
+                var activeSelection = new HashSet<string>(_selectionSet, StringComparer.Ordinal);
+                List<string>? staleUnownedIds = null;
+                foreach (var kv in _cards)
                 {
-                    _cards.Clear();
-                    foreach (var kv in next) _cards[kv.Key] = kv.Value;
+                    if (kv.Value.Owner != null) continue;
+                    if (activeSelection.Contains(kv.Key)) continue;
+                    if (!string.IsNullOrEmpty(_currentEncounterId) &&
+                        string.Equals(kv.Key, _currentEncounterId, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (sim.Cards != null && sim.Cards.ContainsKey(kv.Key)) continue;
+                    (staleUnownedIds ??= new List<string>()).Add(kv.Key);
+                }
+                if (staleUnownedIds != null)
+                {
+                    foreach (var sid in staleUnownedIds)
+                        _cards.Remove(sid);
                 }
             }
         }

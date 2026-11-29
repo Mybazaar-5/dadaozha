@@ -512,7 +512,7 @@ public static partial class TooltipFormatter
         "TActionCardFreeze" => "FreezeTargets",
         "TActionCardCharge" => "ChargeTargets",
         "TActionCardReload" => "ReloadTargets",
-        "TActionCardBeginFlying" or "TActionCardStopFlying" or "TActionCardToggleFlying" => "FlyingTargets",
+        "TActionCardFlyingStart" or "TActionCardFlyingStop" or "TActionCardFlyingToggle" => "FlyingTargets",
         "TActionCardForceUse" => "ForceUseTargets",
         "TActionCardUpgrade" => "UpgradeTargets",
         "TActionCardDestroy" => "DestroyTargets",

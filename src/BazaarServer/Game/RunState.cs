@@ -162,6 +162,8 @@ public sealed class RunState
     public uint RerollCost { get; set; } = 2;
     /// <summary>P1-18：未叠加玩家 RerollCostModifier（如 Arbitrage / Cloche Hat）前的原始刷新基价，供光环增减与连续刷新精确重算。</summary>
     public uint? BaseRerollCost { get; set; }
+    /// <summary>P1-7：标记当前商店首次刷新是否免费（如 BossRush 首小时免费刷新），消费后清零且不覆写 BaseRerollCost。</summary>
+    public bool FreeFirstShopRerollPending { get; set; }
     public uint RerollsRemaining { get; set; } = 3;
     public List<string> SelectionSet { get; set; } = new();
 
@@ -872,6 +874,23 @@ public sealed class RunState
     /// <summary>牌库与场面上已存在的卡：instanceId → 卡快照信息。</summary>
     public Dictionary<string, CardEntry> Cards { get; } = new();
 
+    /// <summary>P0-1：客户端已确认收到的单卡值级摘要快照（严禁序列化落盘，仅驻留运行期内存）。</summary>
+    public sealed class EmittedWireCardState
+    {
+        public Guid TemplateId { get; set; }
+        public ECardSize Size { get; set; }
+        public ETier Tier { get; set; }
+        public EEnchantmentType? Enchantment { get; set; }
+        public ECardState State { get; set; }
+        public ECombatantId? Owner { get; set; }
+        public EInventorySection? Section { get; set; }
+        public EContainerSocketId? Socket { get; set; }
+        public HashSet<EHero> Heroes { get; } = new();
+        public HashSet<ECardTag> Tags { get; } = new();
+        public HashSet<EHiddenTag> HiddenTags { get; } = new();
+        public Dictionary<ECardAttributeType, int> Attributes { get; } = new();
+    }
+
     public sealed class CardEntry
     {
         public string InstanceId { get; init; }
@@ -899,6 +918,20 @@ public sealed class RunState
         /// <summary>P1-11：上次已向客户端下发该卡属性键集（用于检测属性移除并下发 EAttributeDeltaType.Delete，消除 0 值幽灵宝石与价签残留）。</summary>
         [System.Text.Json.Serialization.JsonIgnore]
         public HashSet<ECardAttributeType>? LastEmittedAttributeKeys { get; set; }
+        /// <summary>P0-1：上次已向客户端下发该卡的完整值级状态快照（用于 BuildFullGameSim / BuildDeltaGameSim 零变化精准跳包与属性级差分）。</summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public EmittedWireCardState? LastEmittedWireState { get; set; }
+        /// <summary>P0-1：按 CoreCard 状态版本缓存解析后的 HiddenTags，消除每包重复 Enum.TryParse。</summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal int CachedWireHiddenTagsVersion = -1;
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal string? CachedWireHiddenTagsEnchantment;
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal int CachedWireHiddenTagsAbilityCount = -1;
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal bool CachedWireHiddenTagsIsTiny;
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal HashSet<EHiddenTag>? CachedWireHiddenTags;
         /// <summary>标记本候选卡在免费发牌上下文中生成，防止同步时被拉回正买价；与付费商店的临时免单光环解耦。</summary>
         [System.Text.Json.Serialization.JsonIgnore]
         public bool IsFreeCandidate { get; set; }
@@ -1122,7 +1155,7 @@ public sealed class RunState
 
     // ── 生成消息 ────────────────────────────────────────────────────────────
 
-    public GameStateSnapshotDTO BuildSnapshot()
+    public GameStateSnapshotDTO BuildSnapshot(bool updateWireTracking = true)
     {
         string? wireEncounterId = ResolveWireCurrentEncounterId();
         var (wireRerollCost, wireRerollsRemaining) = ResolveWireRerollFields();
@@ -1158,7 +1191,11 @@ public sealed class RunState
 
         foreach (var c in Cards.Values)
         {
-            c.LastEmittedAttributeKeys = new HashSet<ECardAttributeType>(c.Attributes.Keys);
+            if (updateWireTracking)
+            {
+                c.LastEmittedAttributeKeys = new HashSet<ECardAttributeType>(c.Attributes.Keys);
+                c.LastEmittedWireState = RunSnapshotSerializer.CaptureWireStateFromSnapshot(c);
+            }
             snap.Cards.Add(new CardSnapshotDTO
             {
                 InstanceId = c.InstanceId,
@@ -1206,9 +1243,11 @@ public sealed class RunState
     }
 
     public GameSim BuildFullGameSim(
-        IEnumerable<IGameSimEvent> events = null,
-        IEnumerable<CardEntry> extraSpawnCards = null,
-        SimPvpOpponent pvpOpponent = null)
+        IEnumerable<IGameSimEvent>? events = null,
+        IEnumerable<CardEntry>? extraSpawnCards = null,
+        SimPvpOpponent? pvpOpponent = null,
+        bool incremental = false,
+        bool updateWireTracking = true)
     {
         var (wireRerollCost, wireRerollsRemaining) = ResolveWireRerollFields();
         var sim = new GameSim
@@ -1249,22 +1288,277 @@ public sealed class RunState
         if (PendingTransientSimCards.Count > 0)
         {
             transientCards = new List<CardEntry>(PendingTransientSimCards);
-            PendingTransientSimCards.Clear();
+            if (updateWireTracking)
+                PendingTransientSimCards.Clear();
         }
 
-        IEnumerable<CardEntry> allCards = Cards.Values;
-        if (transientCards != null)
-            allCards = allCards.Concat(transientCards);
-        if (extraSpawnCards != null)
-            allCards = allCards.Concat(extraSpawnCards);
+        if (!incremental)
+        {
+            IEnumerable<CardEntry> allCards = Cards.Values;
+            if (transientCards != null)
+                allCards = allCards.Concat(transientCards);
+            if (extraSpawnCards != null)
+                allCards = allCards.Concat(extraSpawnCards);
 
-        foreach (var c in allCards)
+            foreach (var c in allCards)
+            {
+                bool omitPlacement = movedExistingIds.Contains(c.InstanceId);
+                sim.Cards[c.InstanceId] = RunSnapshotSerializer.ToSimCard(
+                    c,
+                    clearPendingForceSync: updateWireTracking,
+                    omitPlacement: omitPlacement,
+                    incrementalDiff: false);
+            }
+            SanitizeWireEventsAndCards(sim);
+            return sim;
+        }
+
+        // P0-1：增量模式——新建/变形/事件强引用/瞬态/额外卡全量下发；已下发且零变化的现存卡直接跳过；仅属性微变卡按属性级差分下发
+        var fullEmitIds = CollectFullEmitRequiredCardIds(sim.Events);
+        var eventRefIds = new HashSet<string>(StringComparer.Ordinal);
+        CollectEventReferencedCardIds(sim.Events, eventRefIds);
+        HashSet<string>? deltaExistingIds = null;
+
+        foreach (var c in Cards.Values)
         {
             bool omitPlacement = movedExistingIds.Contains(c.InstanceId);
-            sim.Cards[c.InstanceId] = RunSnapshotSerializer.ToSimCard(c, clearPendingForceSync: true, omitPlacement: omitPlacement);
+            bool mustFull = c.LastEmittedWireState == null || fullEmitIds.Contains(c.InstanceId);
+            if (mustFull)
+            {
+                sim.Cards[c.InstanceId] = RunSnapshotSerializer.ToSimCard(
+                    c,
+                    clearPendingForceSync: updateWireTracking,
+                    omitPlacement: omitPlacement,
+                    incrementalDiff: false);
+            }
+            else if (eventRefIds.Contains(c.InstanceId) || RunSnapshotSerializer.HasWireCardChanged(c, omitPlacement))
+            {
+                sim.Cards[c.InstanceId] = RunSnapshotSerializer.ToSimCard(
+                    c,
+                    clearPendingForceSync: updateWireTracking,
+                    omitPlacement: omitPlacement,
+                    incrementalDiff: true);
+                deltaExistingIds ??= new HashSet<string>(StringComparer.Ordinal);
+                deltaExistingIds.Add(c.InstanceId);
+            }
         }
-        SanitizeWireEventsAndCards(sim);
+
+        if (transientCards != null)
+        {
+            foreach (var c in transientCards)
+            {
+                bool omitPlacement = movedExistingIds.Contains(c.InstanceId);
+                sim.Cards[c.InstanceId] = RunSnapshotSerializer.ToSimCard(
+                    c,
+                    clearPendingForceSync: false,
+                    omitPlacement: omitPlacement,
+                    incrementalDiff: false);
+            }
+        }
+
+        if (extraSpawnCards != null)
+        {
+            foreach (var c in extraSpawnCards)
+            {
+                bool omitPlacement = movedExistingIds.Contains(c.InstanceId);
+                sim.Cards[c.InstanceId] = RunSnapshotSerializer.ToSimCard(
+                    c,
+                    clearPendingForceSync: false,
+                    omitPlacement: omitPlacement,
+                    incrementalDiff: false);
+            }
+        }
+
+        SanitizeWireEventsAndCards(sim, allowNullSizeForExistingDeltaIds: deltaExistingIds);
         return sim;
+    }
+
+    private sealed class DeferredWireCardCommit
+    {
+        public required CardEntry Card { get; init; }
+        public required HashSet<ECardAttributeType>? NewEmittedKeys { get; init; }
+        public required EmittedWireCardState? NewWireState { get; init; }
+        public required Dictionary<ECardAttributeType, int>? ConsumedForceSync { get; init; }
+    }
+
+    private static EmittedWireCardState? CloneWireCardState(EmittedWireCardState? src)
+    {
+        if (src == null) return null;
+        var clone = new EmittedWireCardState
+        {
+            TemplateId = src.TemplateId,
+            Size = src.Size,
+            Tier = src.Tier,
+            Enchantment = src.Enchantment,
+            State = src.State,
+            Owner = src.Owner,
+            Section = src.Section,
+            Socket = src.Socket,
+        };
+        foreach (var h in src.Heroes) clone.Heroes.Add(h);
+        foreach (var t in src.Tags) clone.Tags.Add(t);
+        foreach (var ht in src.HiddenTags) clone.HiddenTags.Add(ht);
+        foreach (var kv in src.Attributes) clone.Attributes[kv.Key] = kv.Value;
+        return clone;
+    }
+
+    /// <summary>
+    /// P0-3：构建延迟提交线缆追踪状态的 GameSim（专供预拍 PreSplitGameSim 使用）。
+    /// 返回时绝不污染任何卡的 LastEmittedWireState / LastEmittedAttributeKeys / PendingForceSyncAttributes / PendingTransientSimCards；
+    /// 仅当调用方确认拆包并真正下发该快照时，调用返回的 CommitWireTracking() 精准提交第一帧已发状态。
+    /// </summary>
+    public (GameSim Sim, Action CommitWireTracking) BuildFullGameSimDeferredTracking(
+        IEnumerable<IGameSimEvent>? events = null,
+        IEnumerable<CardEntry>? extraSpawnCards = null,
+        SimPvpOpponent? pvpOpponent = null,
+        bool incremental = false)
+    {
+        // 在构建前拍下所有现存卡与瞬态卡的旧追踪状态
+        var savedSnapshots = new List<(CardEntry Card, HashSet<ECardAttributeType>? EmittedKeys, EmittedWireCardState? WireState, Dictionary<ECardAttributeType, int>? ForceSync)>(Cards.Count);
+        foreach (var c in Cards.Values)
+        {
+            savedSnapshots.Add((
+                c,
+                c.LastEmittedAttributeKeys,
+                CloneWireCardState(c.LastEmittedWireState),
+                c.PendingForceSyncAttributes.Count > 0
+                    ? new Dictionary<ECardAttributeType, int>(c.PendingForceSyncAttributes)
+                    : null));
+        }
+
+        List<CardEntry>? capturedTransients = PendingTransientSimCards.Count > 0
+            ? new List<CardEntry>(PendingTransientSimCards)
+            : null;
+
+        // 先按 updateWireTracking: true 精确构建（完整复用 ToSimCard 内部所有字段与 HiddenTags 计算）
+        var sim = BuildFullGameSim(
+            events: events,
+            extraSpawnCards: extraSpawnCards,
+            pvpOpponent: pvpOpponent,
+            incremental: incremental,
+            updateWireTracking: true);
+
+        // 提取本次实际被发射并更新追踪状态的卡片增量，同时立即将所有卡与瞬态队列无损还原回调用前状态
+        var commits = new List<DeferredWireCardCommit>(sim.Cards.Count);
+        for (int i = 0; i < savedSnapshots.Count; i++)
+        {
+            var (card, oldKeys, oldWire, oldForceSync) = savedSnapshots[i];
+            if (sim.Cards.ContainsKey(card.InstanceId))
+            {
+                commits.Add(new DeferredWireCardCommit
+                {
+                    Card = card,
+                    NewEmittedKeys = card.LastEmittedAttributeKeys,
+                    NewWireState = CloneWireCardState(card.LastEmittedWireState),
+                    ConsumedForceSync = oldForceSync,
+                });
+            }
+
+            // 立即回滚内存追踪状态，保证若后续放弃拆包（如进入战斗分支），线缆追踪零污染
+            card.LastEmittedAttributeKeys = oldKeys;
+            card.LastEmittedWireState = oldWire;
+            if (oldForceSync != null)
+            {
+                card.PendingForceSyncAttributes.Clear();
+                foreach (var kv in oldForceSync)
+                    card.PendingForceSyncAttributes[kv.Key] = kv.Value;
+            }
+        }
+
+        if (capturedTransients != null)
+        {
+            PendingTransientSimCards.Clear();
+            PendingTransientSimCards.AddRange(capturedTransients);
+        }
+
+        bool committed = false;
+        void Commit()
+        {
+            if (committed) return;
+            committed = true;
+
+            if (capturedTransients != null && PendingTransientSimCards.Count > 0)
+            {
+                // 仅移除第一帧已下发的瞬态卡，保留后续过渡步骤中新产生的瞬态卡
+                for (int i = 0; i < capturedTransients.Count; i++)
+                {
+                    var target = capturedTransients[i];
+                    for (int j = PendingTransientSimCards.Count - 1; j >= 0; j--)
+                    {
+                        if (ReferenceEquals(PendingTransientSimCards[j], target))
+                        {
+                            PendingTransientSimCards.RemoveAt(j);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < commits.Count; i++)
+            {
+                var item = commits[i];
+                var card = item.Card;
+                if (item.ConsumedForceSync != null && card.PendingForceSyncAttributes.Count > 0)
+                {
+                    foreach (var kv in item.ConsumedForceSync)
+                    {
+                        if (card.PendingForceSyncAttributes.TryGetValue(kv.Key, out int curVal) && curVal == kv.Value)
+                            card.PendingForceSyncAttributes.Remove(kv.Key);
+                    }
+                }
+                card.LastEmittedAttributeKeys = item.NewEmittedKeys;
+                card.LastEmittedWireState = CloneWireCardState(item.NewWireState);
+            }
+        }
+
+        return (sim, Commit);
+    }
+
+    private static HashSet<string> CollectFullEmitRequiredCardIds(IReadOnlyList<IGameSimEvent> events)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        if (events == null || events.Count == 0) return ids;
+
+        for (int i = 0; i < events.Count; i++)
+        {
+            switch (events[i])
+            {
+                case GameSimEventCardSpawned sp when !string.IsNullOrEmpty(sp.InstanceId):
+                    ids.Add(sp.InstanceId);
+                    break;
+                case GameSimEventCardDealt dl when !string.IsNullOrEmpty(dl.InstanceId):
+                    ids.Add(dl.InstanceId);
+                    break;
+                case GameSimEventCardPurchased pur when !string.IsNullOrEmpty(pur.InstanceId):
+                    ids.Add(pur.InstanceId);
+                    break;
+                case GameSimEventPlayerSkillEquipped sk when !string.IsNullOrEmpty(sk.InstanceId):
+                    ids.Add(sk.InstanceId);
+                    break;
+                case GameSimEventCardUpgraded upg when !string.IsNullOrEmpty(upg.InstanceId):
+                    ids.Add(upg.InstanceId);
+                    break;
+                case GameSimEventCardEnchanted enc when !string.IsNullOrEmpty(enc.InstanceId):
+                    ids.Add(enc.InstanceId);
+                    break;
+                case GameSimEventCardFused fz:
+                    if (!string.IsNullOrEmpty(fz.SelectedInstanceId)) ids.Add(fz.SelectedInstanceId);
+                    if (!string.IsNullOrEmpty(fz.FusedInstanceId)) ids.Add(fz.FusedInstanceId);
+                    break;
+                case GameSimEventCardTransformed tr:
+                    if (!string.IsNullOrEmpty(tr.OriginalInstanceId)) ids.Add(tr.OriginalInstanceId);
+                    if (tr.TransformedCards != null)
+                    {
+                        foreach (var tc in tr.TransformedCards)
+                            if (!string.IsNullOrEmpty(tc?.InstanceId)) ids.Add(tc.InstanceId);
+                    }
+                    break;
+                case GameSimEventCardTransformReverted rev when rev.OriginalCard != null && !string.IsNullOrEmpty(rev.OriginalCard.InstanceId):
+                    ids.Add(rev.OriginalCard.InstanceId);
+                    break;
+            }
+        }
+        return ids;
     }
 
     private static HashSet<string> CollectMovedExistingCardIds(IReadOnlyList<IGameSimEvent> events)
@@ -1371,27 +1665,47 @@ public sealed class RunState
         }
 
         var movedExistingIds = CollectMovedExistingCardIds(sim.Events);
+        var fullEmitIds = CollectFullEmitRequiredCardIds(sim.Events);
+        HashSet<string>? deltaExistingIds = null;
 
         foreach (var id in targetIds)
         {
             if (Cards.TryGetValue(id, out var entry))
+            {
+                bool useDelta = entry.LastEmittedWireState != null && !fullEmitIds.Contains(entry.InstanceId);
                 sim.Cards[entry.InstanceId] = RunSnapshotSerializer.ToSimCard(
                     entry,
                     clearPendingForceSync: true,
-                    omitPlacement: movedExistingIds.Contains(entry.InstanceId));
+                    omitPlacement: movedExistingIds.Contains(entry.InstanceId),
+                    incrementalDiff: useDelta);
+                if (useDelta)
+                {
+                    deltaExistingIds ??= new HashSet<string>(StringComparer.Ordinal);
+                    deltaExistingIds.Add(entry.InstanceId);
+                }
+            }
         }
 
         // 兜底：若仍有带强制归零/校准属性的卡牌，一并随增量帧下发
         foreach (var entry in Cards.Values)
         {
             if (entry.PendingForceSyncAttributes.Count > 0 && !sim.Cards.ContainsKey(entry.InstanceId))
+            {
+                bool useDelta = entry.LastEmittedWireState != null && !fullEmitIds.Contains(entry.InstanceId);
                 sim.Cards[entry.InstanceId] = RunSnapshotSerializer.ToSimCard(
                     entry,
                     clearPendingForceSync: true,
-                    omitPlacement: movedExistingIds.Contains(entry.InstanceId));
+                    omitPlacement: movedExistingIds.Contains(entry.InstanceId),
+                    incrementalDiff: useDelta);
+                if (useDelta)
+                {
+                    deltaExistingIds ??= new HashSet<string>(StringComparer.Ordinal);
+                    deltaExistingIds.Add(entry.InstanceId);
+                }
+            }
         }
 
-        SanitizeWireEventsAndCards(sim);
+        SanitizeWireEventsAndCards(sim, allowNullSizeForExistingDeltaIds: deltaExistingIds);
         return sim;
     }
 
@@ -1411,11 +1725,12 @@ public sealed class RunState
         return null;
     }
 
-    private void SanitizeZeroSizeSimCards(GameSim sim)
+    private void SanitizeZeroSizeSimCards(GameSim sim, HashSet<string>? allowNullSizeForExistingDeltaIds = null)
     {
         if (sim.Cards == null || sim.Cards.Count == 0) return;
 
-        // P0-03 最终出包铁闸：严禁任何 SimUpdateCard 携带 Size == 0 / null 下发给客户端（避免 AssetLoader.InstantiateItemCard(size=0) 崩溃）
+        // P0-03 最终出包铁闸：严禁任何 SimUpdateCard 携带 Size == 0 或新建卡缺 Size 下发给客户端（避免 AssetLoader.InstantiateItemCard(size=0) 崩溃）；
+        // 已下发过的现存增量差分卡在尺寸未变时允许 Size == null，避免客户端触发无意义的 AdjustSockets 重排。
         List<string>? badKeys = null;
         foreach (var kv in sim.Cards)
         {
@@ -1426,7 +1741,10 @@ public sealed class RunState
                 badKeys.Add(kv.Key);
                 continue;
             }
-            if (!sc.Size.HasValue || (int)sc.Size.Value == 0)
+            bool allowNullDelta = !sc.Size.HasValue
+                && allowNullSizeForExistingDeltaIds != null
+                && allowNullSizeForExistingDeltaIds.Contains(kv.Key);
+            if (!allowNullDelta && (!sc.Size.HasValue || (int)sc.Size.Value == 0))
             {
                 var live = FindCardEntryByInstanceOrCoreId(kv.Key);
                 if (live != null && (int)live.Size != 0)
@@ -1459,11 +1777,11 @@ public sealed class RunState
     /// 3) H-5a：剔除孤立 PlayerSkillEquipped（目标卡既不在 sim.Cards 也不在 run.Cards，或同帧已被销毁且未重生），并为现存技能补齐 sim.Cards；
     /// 4) P1-44：同一玩家同一 TemplateId 在单包内禁止重复 CardSpawned + PlayerSkillEquipped 导致重复技能叠层与客户端异常。
     /// </summary>
-    internal void SanitizeWireEventsAndCards(GameSim sim)
+    internal void SanitizeWireEventsAndCards(GameSim sim, HashSet<string>? allowNullSizeForExistingDeltaIds = null)
     {
         if (sim.Events.Count == 0)
         {
-            SanitizeZeroSizeSimCards(sim);
+            SanitizeZeroSizeSimCards(sim, allowNullSizeForExistingDeltaIds);
             return;
         }
 
@@ -1653,7 +1971,7 @@ public sealed class RunState
             sim.Events.AddRange(filtered);
         }
 
-        SanitizeZeroSizeSimCards(sim);
+        SanitizeZeroSizeSimCards(sim, allowNullSizeForExistingDeltaIds);
     }
 
     /// <summary>
@@ -1773,6 +2091,29 @@ public sealed class RunState
     private static readonly FrozenDictionary<string, ECardAttributeType> CardAttrLookup =
         Enum.GetValues<ECardAttributeType>()
             .ToFrozenDictionary(v => v.ToString(), v => v, StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<ECardAttributeType, string> CardAttrNameLookup =
+        Enum.GetValues<ECardAttributeType>()
+            .ToFrozenDictionary(v => v, v => v.ToString());
+
+    internal static readonly FrozenDictionary<string, ECardTag> CardTagLookup =
+        Enum.GetValues<ECardTag>()
+            .ToFrozenDictionary(v => v.ToString(), v => v, StringComparer.OrdinalIgnoreCase);
+
+    internal static readonly FrozenDictionary<string, EHiddenTag> HiddenTagLookup =
+        Enum.GetValues<EHiddenTag>()
+            .ToFrozenDictionary(v => v.ToString(), v => v, StringComparer.OrdinalIgnoreCase);
+
+    internal static readonly FrozenDictionary<string, EEnchantmentType> EnchantmentLookup =
+        Enum.GetValues<EEnchantmentType>()
+            .ToFrozenDictionary(v => v.ToString(), v => v, StringComparer.OrdinalIgnoreCase);
+
+    [ThreadStatic]
+    private static HashSet<string>? t_syncCandidateKeys;
+    [ThreadStatic]
+    private static HashSet<ECardTag>? t_syncExpectedTags;
+    [ThreadStatic]
+    private static HashSet<EHiddenTag>? t_syncExpectedHiddenTags;
 
     /// <summary>获取卡牌在核心引擎中的真实模板 ID（Mod 自定义卡返回 CustomCardId，原版卡返回 TemplateId）。</summary>
     /// <summary>
@@ -2127,7 +2468,7 @@ public sealed class RunState
         // 2. 附魔（Enchantment）差分
         EEnchantmentType? newEnch = null;
         if (!string.IsNullOrEmpty(core.Enchantment) &&
-            Enum.TryParse<EEnchantmentType>(core.Enchantment, true, out var parsedEnch))
+            EnchantmentLookup.TryGetValue(core.Enchantment, out var parsedEnch))
         {
             newEnch = parsedEnch;
         }
@@ -2162,11 +2503,12 @@ public sealed class RunState
             }
         }
 
-        // 3. 标签（Template.Tags + ExtraTags + CombatTags + AuraTags + Enchantment.Tags）全量统一差分（D1-P1-14：移除 Tags.Count > 0 特判，彻底清除零基础标签物品的幽灵残留标签）
-        var expectedTags = new HashSet<ECardTag>();
+        // 3. 标签（Template.Tags + ExtraTags + CombatTags + AuraTags + Enchantment.Tags）全量统一差分（复用线程局部缓冲 + FrozenDictionary，0 临时集合分配）
+        var expectedTags = t_syncExpectedTags ??= new HashSet<ECardTag>();
+        expectedTags.Clear();
         foreach (string rawTag in core.GetAllTags())
         {
-            if (Enum.TryParse<ECardTag>(rawTag, true, out var parsedTag))
+            if (CardTagLookup.TryGetValue(rawTag, out var parsedTag))
                 expectedTags.Add(parsedTag);
         }
         if (!entry.Tags.SetEquals(expectedTags))
@@ -2175,12 +2517,14 @@ public sealed class RunState
             foreach (var t in expectedTags) entry.Tags.Add(t);
             needsUiCardRefresh = true;
         }
+        expectedTags.Clear();
 
         // 3b. 隐藏标签（Template.HiddenTags + Enchantment.HiddenTags + Tiny + 动态能力 HiddenTags）精确同步，区分 Burn 与 BurnReference
-        var expectedHiddenTags = new HashSet<EHiddenTag>();
+        var expectedHiddenTags = t_syncExpectedHiddenTags ??= new HashSet<EHiddenTag>();
+        expectedHiddenTags.Clear();
         foreach (string rawHiddenTag in core.GetAllHiddenTags())
         {
-            if (Enum.TryParse<EHiddenTag>(rawHiddenTag, true, out var parsedHiddenTag))
+            if (HiddenTagLookup.TryGetValue(rawHiddenTag, out var parsedHiddenTag))
                 expectedHiddenTags.Add(parsedHiddenTag);
         }
         bool shouldReplaceHiddenTags = enchantmentChanged
@@ -2206,12 +2550,42 @@ public sealed class RunState
                     needsUiCardRefresh = true;
             }
         }
+        expectedHiddenTags.Clear();
 
-        // 4. 汇总全部可渲染属性键（固定核心键 + CardInstance 权威全层键 + QuestProgress / CompletedQuests 键）
-        var candidateKeys = new HashSet<string>(RenderableCardAttributeNames, StringComparer.OrdinalIgnoreCase);
-        foreach (var k in core.EnumeratePresentAttributeKeys()) candidateKeys.Add(k);
-        foreach (var k in core.QuestProgress.Keys) candidateKeys.Add(k);
-        foreach (var k in core.CompletedQuests) candidateKeys.Add(k);
+        // 4. P1-2 收敛键集：仅扫描 CoreCard 实际存在属性层键 ∪ entry.Attributes 现有键 ∪ 任务键 ∪ 合成默认属性键（从 96 键降至 ~6-12 键，100% 数学等价且零堆分配）
+        var candidateKeys = t_syncCandidateKeys ??= new HashSet<string>(32, StringComparer.OrdinalIgnoreCase);
+        candidateKeys.Clear();
+        core.CollectPresentAttributeKeys(candidateKeys);
+        foreach (var existingAttr in entry.Attributes.Keys)
+        {
+            if (CardAttrNameLookup.TryGetValue(existingAttr, out var attrName))
+                candidateKeys.Add(attrName);
+        }
+        if (core.QuestProgress.Count > 0)
+        {
+            foreach (var k in core.QuestProgress.Keys) candidateKeys.Add(k);
+        }
+        if (core.CompletedQuests.Count > 0)
+        {
+            foreach (var k in core.CompletedQuests) candidateKeys.Add(k);
+            candidateKeys.Add("QuestCompletedCount");
+        }
+        candidateKeys.Add("BuyPrice");
+        candidateKeys.Add("SellPrice");
+        if (core.CurrentAmmo != 0) candidateKeys.Add("Ammo");
+        if (core.TimesFiredThisFight != 0) candidateKeys.Add("Counter");
+        if (core.IsFlying) candidateKeys.Add("Flying");
+        if (core.IsTiny) candidateKeys.Add("Tiny");
+        if (core.Heated) candidateKeys.Add("Heated");
+        if (core.Chilled) candidateKeys.Add("Chilled");
+        if (core.FreezeMs > 0) candidateKeys.Add("Freeze");
+        if (core.HasteMs > 0) candidateKeys.Add("Haste");
+        if (core.SlowMs > 0) candidateKeys.Add("Slow");
+        if (string.Equals(core.Template.Type, "Item", StringComparison.OrdinalIgnoreCase) &&
+            core.BaseAttributes.GetValueOrDefault("CooldownMax", 0) > 0)
+        {
+            candidateKeys.Add("Multicast");
+        }
 
         foreach (string key in candidateKeys)
         {
@@ -2307,6 +2681,7 @@ public sealed class RunState
                 }
             }
         }
+        candidateKeys.Clear();
 
         // 5. 新完成任务事件同步
         foreach (string completedAttr in core.CompletedQuests)

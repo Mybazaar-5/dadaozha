@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Net;
 using System.Net.Http;
 using System.Net.WebSockets;
@@ -18,6 +19,29 @@ namespace BazaarLauncher;
 /// </summary>
 public static class CloudGuardUrlFilterCore
 {
+    private sealed class ServerHostCacheEntry
+    {
+        public string RawBase;
+        public string Host;
+    }
+
+    private static volatile ServerHostCacheEntry _cachedServerHost;
+
+    private static string ResolveServerHost(string serverBase)
+    {
+        if (string.IsNullOrWhiteSpace(serverBase)) return null;
+        var cached = _cachedServerHost;
+        if (cached != null && string.Equals(cached.RawBase, serverBase, StringComparison.Ordinal))
+        {
+            return cached.Host;
+        }
+        string parsedHost = Uri.TryCreate(serverBase.Trim(), UriKind.Absolute, out var serverUri)
+            ? serverUri.Host
+            : null;
+        _cachedServerHost = new ServerHostCacheEntry { RawBase = serverBase, Host = parsedHost };
+        return parsedHost;
+    }
+
     public static bool ShouldBlockUrl(string url, string serverBase)
     {
         if (string.IsNullOrWhiteSpace(url)) return false;
@@ -28,9 +52,15 @@ public static class CloudGuardUrlFilterCore
     public static bool IsAllowedUri(Uri uri, string serverBase)
     {
         if (uri == null || !uri.IsAbsoluteUri) return true;
-        string scheme = uri.Scheme.ToLowerInvariant();
-        if (scheme == "file") return true;
-        if (scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss") return false;
+        string scheme = uri.Scheme;
+        if (string.Equals(scheme, "file", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!string.Equals(scheme, "http", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(scheme, "ws", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(scheme, "wss", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
 
         string host = uri.Host;
         if (string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
@@ -40,11 +70,11 @@ public static class CloudGuardUrlFilterCore
             return true;
         }
 
-        if (!string.IsNullOrWhiteSpace(serverBase) &&
-            Uri.TryCreate(serverBase.Trim(), UriKind.Absolute, out var serverUri))
+        string serverHost = ResolveServerHost(serverBase);
+        if (!string.IsNullOrEmpty(serverHost) &&
+            string.Equals(host, serverHost, StringComparison.OrdinalIgnoreCase))
         {
-            if (string.Equals(host, serverUri.Host, StringComparison.OrdinalIgnoreCase))
-                return true;
+            return true;
         }
 
         return false;
@@ -69,6 +99,9 @@ internal static class CloudGuard
 
     private static PropertyInfo _cachedUwrUrlProp;
     private static MethodInfo _cachedUwrAbortMethod;
+    private static Func<object, string> _uwrUrlGetter;
+    private static Action<object, string> _uwrUrlSetter;
+    private static Action<object> _uwrAbortInvoker;
 
     internal static long AllowedCount => Interlocked.Read(ref _allowedCount);
     internal static long BlockedExternalCount => Interlocked.Read(ref _blockedExternalCount);
@@ -189,6 +222,42 @@ internal static class CloudGuard
 
         _cachedUwrUrlProp = uwrType.GetProperty("url", BindingFlags.Public | BindingFlags.Instance);
         _cachedUwrAbortMethod = uwrType.GetMethod("Abort", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+        if (_cachedUwrUrlProp != null)
+        {
+            try
+            {
+                var pObj = Expression.Parameter(typeof(object), "uwr");
+                var pVal = Expression.Parameter(typeof(string), "url");
+                if (_cachedUwrUrlProp.GetMethod != null)
+                {
+                    _uwrUrlGetter = Expression.Lambda<Func<object, string>>(
+                        Expression.Property(Expression.Convert(pObj, uwrType), _cachedUwrUrlProp), pObj).Compile();
+                }
+                if (_cachedUwrUrlProp.SetMethod != null)
+                {
+                    _uwrUrlSetter = Expression.Lambda<Action<object, string>>(
+                        Expression.Assign(Expression.Property(Expression.Convert(pObj, uwrType), _cachedUwrUrlProp), pVal), pObj, pVal).Compile();
+                }
+            }
+            catch
+            {
+                _uwrUrlGetter = o => _cachedUwrUrlProp.GetValue(o) as string;
+                _uwrUrlSetter = (o, v) => _cachedUwrUrlProp.SetValue(o, v);
+            }
+        }
+        if (_cachedUwrAbortMethod != null)
+        {
+            try
+            {
+                var pObj = Expression.Parameter(typeof(object), "uwr");
+                _uwrAbortInvoker = Expression.Lambda<Action<object>>(
+                    Expression.Call(Expression.Convert(pObj, uwrType), _cachedUwrAbortMethod), pObj).Compile();
+            }
+            catch
+            {
+                _uwrAbortInvoker = o => _cachedUwrAbortMethod.Invoke(o, null);
+            }
+        }
 
         patcher.TryPatch(
             uwrType,
@@ -202,8 +271,9 @@ internal static class CloudGuard
 
     private static bool SkipVoid() => false;
 
-    private static bool HttpClientPrefix(HttpRequestMessage __0, ref Task<HttpResponseMessage> __result)
+    private static bool HttpClientPrefix(HttpRequestMessage __0, ref Task<HttpResponseMessage> __result, out bool __state)
     {
+        __state = false;
         try
         {
             var uri = __0?.RequestUri;
@@ -212,6 +282,8 @@ internal static class CloudGuard
             if (IsAllowedHost(uri))
             {
                 Interlocked.Increment(ref _allowedCount);
+                string path = uri.AbsolutePath;
+                __state = path == null || path.IndexOf("/api/mods/active-bindings", StringComparison.OrdinalIgnoreCase) < 0;
                 return true;
             }
 
@@ -235,21 +307,11 @@ internal static class CloudGuard
     /// D3-P1-13：常驻监听所有自建服响应头中的 X-Visual-Bindings-Rev（含 TempoNet /sessions 与 /commands）。
     /// 严格仅非阻塞只读 resp.Headers，绝不触碰 resp.Content、绝不修改 __result 任务流。
     /// </summary>
-    private static void HttpClientSend3Postfix(HttpRequestMessage __0, Task<HttpResponseMessage> __result)
+    private static void HttpClientSend3Postfix(Task<HttpResponseMessage> __result, bool __state)
     {
+        if (!__state || __result == null) return;
         try
         {
-            if (__result == null || __0?.RequestUri == null) return;
-            string path = __0.RequestUri.AbsolutePath ?? string.Empty;
-            if (path.IndexOf("/api/mods/active-bindings", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return;
-            }
-            if (!IsAllowedHost(__0.RequestUri))
-            {
-                return;
-            }
-
             _ = __result.ContinueWith(static t =>
             {
                 if (t.Status != TaskStatus.RanToCompletion) return;
@@ -300,8 +362,8 @@ internal static class CloudGuard
         __state = false;
         try
         {
-            if (__instance == null || _cachedUwrUrlProp == null) return true;
-            string url = _cachedUwrUrlProp.GetValue(__instance) as string;
+            if (__instance == null || _uwrUrlGetter == null) return true;
+            string url = _uwrUrlGetter(__instance);
             if (string.IsNullOrWhiteSpace(url)) return true;
 
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return true;
@@ -313,7 +375,7 @@ internal static class CloudGuard
 
             RecordBlocked(url);
             // D4-P2-4：Prefix 仅改写 URL 至本地无效端口并标记 __state=true，由 Postfix 紧随发送启动后 Abort()，避免发送前 Abort 引发原生异常
-            _cachedUwrUrlProp.SetValue(__instance, "http://127.0.0.1:1/blocked-telemetry");
+            _uwrUrlSetter?.Invoke(__instance, "http://127.0.0.1:1/blocked-telemetry");
             __state = true;
             return true;
         }
@@ -326,8 +388,8 @@ internal static class CloudGuard
 
     private static void UnityWebRequestPostfix(object __instance, bool __state)
     {
-        if (!__state || __instance == null || _cachedUwrAbortMethod == null) return;
-        try { _cachedUwrAbortMethod.Invoke(__instance, null); }
+        if (!__state || __instance == null || _uwrAbortInvoker == null) return;
+        try { _uwrAbortInvoker(__instance); }
         catch (Exception ex) { DiagLog.SwallowOnce("CloudGuard.UwrAbort", ex); }
     }
 

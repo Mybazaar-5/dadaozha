@@ -1467,7 +1467,24 @@ public sealed class V12SemanticAuditHeroesBTests
             || (n.Id != null && repo.CardsById.TryGetValue(n.Id, out var st) && st.Type == "SocketEffect"));
         if (needsMusicNoteSocket || p1.Hero == "Hero8")
         {
-            var noteTpl = repo.CardsById.Values.FirstOrDefault(t => string.Equals(t.Type, "SocketEffect", StringComparison.OrdinalIgnoreCase))
+            // 若当前审计卡自身会通过 TSpawnFilterIdList 产特定音符 SocketEffect（如 E Note 产 [E Note] Socket Effect），
+            // 避免把同名音符预置在 StartSlot=3 占死模 7 音阶唯一合法槽位，改选另一张 SocketEffect 作搭档。
+            var spawnedSocketIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var n in allNodes)
+            {
+                if (string.Equals(n.Type, "TSpawnFilterIdList", StringComparison.Ordinal) && n.Ids != null)
+                {
+                    foreach (var sid in n.Ids)
+                    {
+                        if (!string.IsNullOrWhiteSpace(sid))
+                            spawnedSocketIds.Add(sid);
+                    }
+                }
+            }
+            var noteTpl = repo.CardsById.Values.FirstOrDefault(t =>
+                              string.Equals(t.Type, "SocketEffect", StringComparison.OrdinalIgnoreCase)
+                              && !spawnedSocketIds.Contains(t.Id))
+                          ?? repo.CardsById.Values.FirstOrDefault(t => string.Equals(t.Type, "SocketEffect", StringComparison.OrdinalIgnoreCase))
                           ?? mediumClean;
             if (noteTpl.Type == "SocketEffect")
             {

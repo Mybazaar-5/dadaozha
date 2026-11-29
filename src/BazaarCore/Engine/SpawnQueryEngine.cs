@@ -144,7 +144,12 @@ public static class SpawnQueryEngine
         CustomRunRuleSet? rules,
         Func<int?>? maxItemSlotWidthProvider,
         bool spawnAppliesTiny = false,
-        Func<CardInstance, bool>? tryAcceptCard = null)
+        Func<CardInstance, bool>? tryAcceptCard = null,
+        bool defaultInheritTier = false,
+        bool defaultAllowPlayerDuplicates = false,
+        bool excludeSelfTemplateOnTransform = false,
+        PlayerState? dedupOwnerOverride = null,
+        bool defaultInheritEnchantment = false)
     {
         var results = new List<CardInstance>();
         if (spawnContext == null) return results;
@@ -231,7 +236,7 @@ public static class SpawnQueryEngine
                 for (int attempt = 0; attempt < maxAttempts && groupPicked < gLimit && results.Count < totalLimit; attempt++)
                 {
                     int? curMaxWidth = maxItemSlotWidthProvider?.Invoke();
-                    var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, gLimit, rejectedTemplateIds);
+                    var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, gLimit, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment);
                     if (picked == null) break;
                     if (tryAcceptCard != null && !tryAcceptCard(picked))
                     {
@@ -264,7 +269,7 @@ public static class SpawnQueryEngine
                 {
                     if (results.Count >= totalLimit) break;
                     int? curMaxWidth = maxItemSlotWidthProvider?.Invoke();
-                    var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, totalLimit, rejectedTemplateIds);
+                    var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, totalLimit, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment);
                     if (picked == null) continue;
                     if (tryAcceptCard == null || tryAcceptCard(picked))
                     {
@@ -316,7 +321,7 @@ public static class SpawnQueryEngine
                 if (grp == null) break;
                 int? curMaxWidth = maxItemSlotWidthProvider?.Invoke();
                 int grpTarget = groupRemaining.TryGetValue(grp, out int gRem) ? gRem : totalLimit;
-                var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, grpTarget, rejectedTemplateIds);
+                var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, grpTarget, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment);
                 if (picked == null)
                 {
                     // 该组候选池已耗尽时移除，避免空转消耗次数导致少发
@@ -456,6 +461,7 @@ public static class SpawnQueryEngine
     }
 
     private const string FaraiEncounterId = "412fb3ec-88de-40b4-a475-10e583189d8a";
+    private const string UndergroundResistanceSkillId = "254017cc-190a-47df-8717-8b648f2205dd";
 
     private static CardInstance? PickFromGroup(
         RuleNode grp,
@@ -469,7 +475,12 @@ public static class SpawnQueryEngine
         int? maxItemSlotWidth = null,
         bool spawnAppliesTiny = false,
         int targetPickCount = 1,
-        HashSet<string>? rejectedTemplateIds = null)
+        HashSet<string>? rejectedTemplateIds = null,
+        bool defaultInheritTier = false,
+        bool defaultAllowPlayerDuplicates = false,
+        bool excludeSelfTemplateOnTransform = false,
+        PlayerState? dedupOwnerOverride = null,
+        bool defaultInheritEnchantment = false)
     {
         var behaviors = new List<RuleNode>(topBehaviors);
         if (grp.Behaviors != null) behaviors.AddRange(grp.Behaviors);
@@ -480,13 +491,22 @@ public static class SpawnQueryEngine
         bool ignoreTierTable = behaviors.Any(b => b.Type == "TSpawnBehaviorIgnoreTierTable" && (b.IgnoreTierTable ?? true));
         bool allowDup = behaviors.Any(b => b.Type == "TSpawnBehaviorAllowDuplicates" && (b.AllowDuplicates ?? true));
         bool explicitForbidDup = behaviors.Any(b => b.Type == "TSpawnBehaviorAllowDuplicates" && b.AllowDuplicates == false);
-        bool allowPlayerDup = behaviors.Any(b => b.Type == "TSpawnBehaviorAllowPlayerDuplicates" && (b.AllowPlayerDuplicates ?? true));
-        bool explicitForbidPlayerDup = behaviors.Any(b => b.Type == "TSpawnBehaviorAllowPlayerDuplicates" && b.AllowPlayerDuplicates == false);
-        bool inheritTier = behaviors.Any(b => b.Type == "TSpawnBehaviorInheritTier" && (b.Inherits ?? true));
-        bool inheritEnch = behaviors.Any(b => b.Type == "TSpawnBehaviorInheritEnchantment" && (b.Inherits ?? true));
+        bool hasExplicitAllowPlayerDup = behaviors.Any(b => b.Type == "TSpawnBehaviorAllowPlayerDuplicates");
+        bool allowPlayerDup = hasExplicitAllowPlayerDup
+            ? behaviors.Any(b => b.Type == "TSpawnBehaviorAllowPlayerDuplicates" && (b.AllowPlayerDuplicates ?? true))
+            : defaultAllowPlayerDuplicates;
+        bool explicitForbidPlayerDup = hasExplicitAllowPlayerDup && !allowPlayerDup;
+        bool forceNative = behaviors.Any(b => b.Type == "TSpawnBehaviorForceNative" && (b.ForceNative ?? true));
+        bool hasExplicitInheritTier = behaviors.Any(b => b.Type == "TSpawnBehaviorInheritTier");
+        bool inheritTier = !forceNative && (hasExplicitInheritTier
+            ? behaviors.Any(b => b.Type == "TSpawnBehaviorInheritTier" && (b.Inherits ?? true))
+            : defaultInheritTier);
+        bool hasExplicitInheritEnch = behaviors.Any(b => b.Type == "TSpawnBehaviorInheritEnchantment");
+        bool inheritEnch = hasExplicitInheritEnch
+            ? behaviors.Any(b => b.Type == "TSpawnBehaviorInheritEnchantment" && (b.Inherits ?? true))
+            : defaultInheritEnchantment;
         bool inheritSize = behaviors.Any(b => b.Type == "TSpawnBehaviorInheritSize" && (b.Inherits ?? true));
         bool downShiftTier = behaviors.Any(b => b.Type == "TSpawnBehaviorDownShiftTier");
-        bool forceNative = behaviors.Any(b => b.Type == "TSpawnBehaviorForceNative" && (b.ForceNative ?? true));
 
         var tierConstraint = behaviors.FirstOrDefault(b => b.Type == "TSpawnBehaviorTier");
 
@@ -552,17 +572,18 @@ public static class SpawnQueryEngine
             {
                 bool isSynthetic = GameDataRepository.IsSyntheticTestTemplate(tpl);
                 bool isExplicitSynthetic = (idListFilter != null || targetTemplateIds != null) && isSynthetic;
-                // V13.1 问题 #6：Farai（法莱，412fb3ec）的 29 张商人送货包裹在 DB 中标为 Never，但 100% 在资产白名单且具简中译名；
-                // 仅在 Farai 自身显式 IdList 上下文中对其 Package 子卡优雅放行，防止 Farai 选项残缺或空架。
-                bool isFaraiExplicitPackage = idListFilter != null
+                // V13.1 问题 #6 & P1-4：Farai（法莱，412fb3ec）与 Underground Resistance（254017cc）显式 IdList 引用的商人送货包裹在 DB 中标为 Never，
+                // 但均在资产白名单且具简中译名；仅在二者显式 IdList 上下文中对其 Package 子卡放行，防止选项残缺或奖池缩水。
+                bool isExplicitOfficialPackage = idListFilter != null
                     && string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)
                     && (tpl.InternalName?.Contains("Package", StringComparison.OrdinalIgnoreCase) == true)
                     && (string.Equals(ctx.CurrentEncounterId, FaraiEncounterId, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(ctx.SelfCard?.Template.Id, FaraiEncounterId, StringComparison.OrdinalIgnoreCase));
+                        || string.Equals(ctx.SelfCard?.Template.Id, FaraiEncounterId, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(ctx.SelfCard?.Template.Id, UndergroundResistanceSkillId, StringComparison.OrdinalIgnoreCase));
 
                 if (string.Equals(tpl.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase)
                     && !isExplicitSynthetic
-                    && !isFaraiExplicitPackage)
+                    && !isExplicitOfficialPackage)
                     return false;
 
                 bool isAlways = string.Equals(tpl.SpawningEligibility, "Always", StringComparison.OrdinalIgnoreCase);
@@ -570,8 +591,8 @@ public static class SpawnQueryEngine
 
                 if (idListFilter != null)
                 {
-                    // TSpawnFilterIdList 显式放行有效且具简中译名的 Always / GuidOnly（如 Fates/Crossroads/Expedition 房间与门票），Never 严格禁用（Farai 官方包裹除外）
-                    if (!isAlways && !isGuidOnly && !isExplicitSynthetic && !isFaraiExplicitPackage)
+                    // TSpawnFilterIdList 显式放行有效且具简中译名的 Always / GuidOnly（如 Fates/Crossroads/Expedition 房间与门票），Never 严格禁用（官方显式包裹除外）
+                    if (!isAlways && !isGuidOnly && !isExplicitSynthetic && !isExplicitOfficialPackage)
                         return false;
                 }
                 else if (targetTemplateIds == null && !isAlways && !isSynthetic)
@@ -755,16 +776,22 @@ public static class SpawnQueryEngine
 
         bool isOwnedPool = targetTemplateIds != null;
 
-        // 预先构建玩家已拥有模板 ID 集合，避免在大池过滤循环内重复分配快照与线性扫描
+        // 预先构建目标归属方已拥有模板 ID 集合（敌方变形如 Hacksaw 按被变形卡归属方去重），避免在大池过滤循环内重复分配快照与线性扫描
+        var dedupOwner = dedupOwnerOverride ?? ctx.SelfPlayer;
         HashSet<string>? selfOwnedTplIds = null;
         HashSet<string> GetSelfOwnedTemplateIds()
         {
             if (selfOwnedTplIds != null) return selfOwnedTplIds;
             selfOwnedTplIds = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var ownedCard in ctx.SelfPlayer.EnumerateAllOwnedCards())
+            foreach (var ownedCard in dedupOwner.EnumerateAllOwnedCards())
                 selfOwnedTplIds.Add(ownedCard.Template.Id);
             return selfOwnedTplIds;
         }
+
+        // 随机查询型变形（非显式 Target / IdList）默认优先排除被转化原卡自身模板，防止原地转回同一张卡
+        string? excludedSelfTplId = (excludeSelfTemplateOnTransform && ctx.SelfCard != null && idListFilter == null && targetTemplateIds == null)
+            ? ctx.SelfCard.Template.Id
+            : null;
 
         // 过滤条件
         var ruleCompliantPool = new List<CardTemplate>();
@@ -778,22 +805,36 @@ public static class SpawnQueryEngine
 
             ruleCompliantPool.Add(tpl);
 
+            if (excludedSelfTplId != null && string.Equals(tpl.Id, excludedSelfTplId, StringComparison.OrdinalIgnoreCase))
+                continue;
             if (!allowDup && alreadyPicked.Any(a => a.Template.Id == tpl.Id))
                 continue;
             bool skipBlanketPlayerDupCheck = ownedLookup != null && string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase);
-            if (!skipBlanketPlayerDupCheck && !allowPlayerDup && targetTemplateIds == null && GetSelfOwnedTemplateIds().Contains(tpl.Id))
+            bool effectiveAllowPlayerDupForTpl = allowPlayerDup
+                && (!defaultAllowPlayerDuplicates || hasExplicitAllowPlayerDup || !string.Equals(tpl.Type, "Skill", StringComparison.OrdinalIgnoreCase));
+            if (!skipBlanketPlayerDupCheck && !effectiveAllowPlayerDupForTpl && targetTemplateIds == null && GetSelfOwnedTemplateIds().Contains(tpl.Id))
                 continue;
 
             candidates.Add(tpl);
         }
 
-        // 若仅因去重导致池空，优先从 ruleCompliantPool 恢复（绝不绕过 PassesGroupTemplateRules 及显式 AllowPlayerDuplicates=false 的禁止玩家重复约束）；
+        // 若仅因去重或排除原卡自身导致池空，优先从 ruleCompliantPool 恢复（绝不绕过 PassesGroupTemplateRules 及显式 AllowPlayerDuplicates=false 的禁止玩家重复约束）；
         // V13.1 问题 #6：在 !allowDup 模式下绝不把已在 alreadyPicked 中的重复模板塞回结果，防止单 ID 组空转重复发卡。
-        if (candidates.Count == 0 && ruleCompliantPool.Count > 0 && (idListFilter?.Ids != null || allowDup))
+        if (candidates.Count == 0
+            && ruleCompliantPool.Count > 0
+            && (idListFilter?.Ids != null || allowDup || defaultAllowPlayerDuplicates || excludeSelfTemplateOnTransform))
         {
             var fallbackPool = (explicitForbidPlayerDup && targetTemplateIds == null)
                 ? ruleCompliantPool.Where(c => !GetSelfOwnedTemplateIds().Contains(c.Id)).ToList()
                 : ruleCompliantPool;
+            if (excludedSelfTplId != null)
+            {
+                var nonSelfFallback = fallbackPool
+                    .Where(c => !string.Equals(c.Id, excludedSelfTplId, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (nonSelfFallback.Count > 0)
+                    fallbackPool = nonSelfFallback;
+            }
             candidates = fallbackPool
                 .Where(c => !alreadyPicked.Any(a => a.Template.Id == c.Id))
                 .ToList();
@@ -934,6 +975,21 @@ public static class SpawnQueryEngine
                                  && SupportsTier(c, tryTier)
                                  && IsItemAllowedByOwnedTier(c, tryTier, ownedLookup, allowPlayerDup))
                         .ToList();
+                    // P1-3：同阶去重滤空但合法规则池存在非自身同阶卡时，优先同阶回退，防止隐式去重导致免费越阶升阶
+                    if (tierPool.Count == 0
+                        && tryTier == baseTargetTier
+                        && !explicitForbidPlayerDup
+                        && (defaultAllowPlayerDuplicates || excludeSelfTemplateOnTransform))
+                    {
+                        tierPool = ruleCompliantPool
+                            .Where(c => c.Type is "Item" or "Skill"
+                                     && c.DefaultTier <= tryTier
+                                     && SupportsTier(c, tryTier)
+                                     && IsItemAllowedByOwnedTier(c, tryTier, ownedLookup, allowPlayerDup)
+                                     && (excludedSelfTplId == null || !string.Equals(c.Id, excludedSelfTplId, StringComparison.OrdinalIgnoreCase))
+                                     && (allowDup || !alreadyPicked.Any(a => a.Template.Id == c.Id)))
+                            .ToList();
+                    }
                     if (tierPool.Count > 0)
                     {
                         matchedTierPool = tierPool;

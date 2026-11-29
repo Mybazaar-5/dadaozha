@@ -33,6 +33,8 @@ internal static class GameInspector
     private static readonly ConcurrentDictionary<Type, Func<object, bool>> _hasCardsPendingRemovalGetters = new();
     private static readonly ConcurrentDictionary<Type, Func<object, bool>> _cardsForRevealAvailableGetters = new();
     private static readonly ConcurrentDictionary<string, Type> _safeTypeCache = new(StringComparer.Ordinal);
+    private sealed class MissingTypeSentinel { }
+    private static readonly Type MissingTypeMarker = typeof(MissingTypeSentinel);
 
     private static bool _handlesInitialized;
     private static Type _dataType;
@@ -59,8 +61,18 @@ internal static class GameInspector
     private static Func<object> _getDataTransitionOut;
     private static Func<object> _getDataNewDayTransition;
     private static Func<object> _getDataCurrentEncounterId;
+    private static Func<Guid> _getDataCurrentEncounterIdGuid;
     private static Func<object> _getDataCurrentEncounterController;
     private static Func<object> _getDataSimPvpOpponent;
+    private static Func<bool> _getDataIsStorageOpen;
+    private static Func<object> _getDataPlayerSpm;
+    private static Func<object> _getDataOpponentSpm;
+    private static Func<object> _getDataTooltipParent;
+    private static Func<int> _getDataHoursInADay;
+    private static Func<bool> _getDataCanWeDisplaySeqNodes;
+    private static Func<object> _getDataStaticDelegate;
+    private static Func<object, Guid, object> _staticMgrGetCardByIdDelegate;
+    private static Type _staticMgrBoundType;
 
     private static Func<object> _getAppCurrentState;
     private static Func<object> _getAppWaitingServer;
@@ -120,8 +132,40 @@ internal static class GameInspector
             _getDataTransitionOut = CompileStaticGetter(_dataType, "TransitionOut");
             _getDataNewDayTransition = CompileStaticGetter(_dataType, "NewDayTransitionController");
             _getDataCurrentEncounterId = CompileStaticGetter(_dataType, "CurrentEncounterId");
+            _getDataCurrentEncounterIdGuid = CompileStaticGuidGetter(_dataType, "CurrentEncounterId");
             _getDataCurrentEncounterController = CompileStaticGetter(_dataType, "CurrentEncounterController");
             _getDataSimPvpOpponent = CompileStaticGetter(_dataType, "SimPvpOpponent");
+            _getDataIsStorageOpen = CompileStaticBoolGetter(_dataType, "IsStorageOpen");
+            _getDataPlayerSpm = CompileStaticGetter(_dataType, "PlayerSkillPresentationManager");
+            // 注：原版 TheBazaar.Data 属性名确为 OpponentSkillPresenationManager（少一个 t），须严格对齐
+            _getDataOpponentSpm = CompileStaticGetter(_dataType, "OpponentSkillPresenationManager");
+            _getDataTooltipParent = CompileStaticGetter(_dataType, "TooltipParentComponent");
+            _getDataHoursInADay = CompileStaticIntGetter(_dataType, "HoursInADay");
+            _getDataCanWeDisplaySeqNodes = CompileStaticBoolGetter(_dataType, "CanWeDisplaySequenceNodes");
+            // 原版 Data 不存在静态 GetCardById；须走 Data.GetStatic() -> JsonGameDataManager.GetCardById(Guid) 两级委托
+            var mGetStatic = _dataType.GetMethod("GetStatic", AnyStatic, null, Type.EmptyTypes, null);
+            if (mGetStatic != null)
+            {
+                try
+                {
+                    var call = Expression.Convert(Expression.Call(mGetStatic), typeof(object));
+                    _getDataStaticDelegate = Expression.Lambda<Func<object>>(call).Compile();
+                }
+                catch
+                {
+                    _getDataStaticDelegate = () => mGetStatic.Invoke(null, null);
+                }
+
+                if (mGetStatic.ReturnType != null && mGetStatic.ReturnType != typeof(object))
+                {
+                    var compiled = TryCompileStaticMgrGetCardById(mGetStatic.ReturnType);
+                    if (compiled != null)
+                    {
+                        _staticMgrBoundType = mGetStatic.ReturnType;
+                        _staticMgrGetCardByIdDelegate = compiled;
+                    }
+                }
+            }
         }
 
         if (_appStateType != null)
@@ -269,6 +313,89 @@ internal static class GameInspector
     internal static object GetDataLookup() { EnsureHandles(); return SafeInvoke(_getDataLookup); }
     internal static bool ReadHasActiveRunFlag() { EnsureHandles(); return SafeInvoke(_getDataHasActiveRun) is bool b && b; }
     internal static object GetDataCurrentEncounterId() { EnsureHandles(); return SafeInvoke(_getDataCurrentEncounterId); }
+    internal static Guid GetDataCurrentEncounterIdGuid()
+    {
+        EnsureHandles();
+        try { return _getDataCurrentEncounterIdGuid != null ? _getDataCurrentEncounterIdGuid() : Guid.Empty; }
+        catch { return Guid.Empty; }
+    }
+    internal static bool GetDataIsStorageOpen()
+    {
+        EnsureHandles();
+        try { return _getDataIsStorageOpen != null && _getDataIsStorageOpen(); }
+        catch { return false; }
+    }
+    internal static object GetDataCardRemoval() { EnsureHandles(); return SafeInvoke(_getDataCardRemoval); }
+    internal static object GetDataTransitionIn() { EnsureHandles(); return SafeInvoke(_getDataTransitionIn); }
+    internal static object GetDataTransitionOut() { EnsureHandles(); return SafeInvoke(_getDataTransitionOut); }
+    internal static object GetDataCurrentEncounterController() { EnsureHandles(); return SafeInvoke(_getDataCurrentEncounterController); }
+    internal static object GetDataPlayerSpm() { EnsureHandles(); return SafeInvoke(_getDataPlayerSpm); }
+    internal static object GetDataOpponentSpm() { EnsureHandles(); return SafeInvoke(_getDataOpponentSpm); }
+    internal static object GetDataTooltipParent() { EnsureHandles(); return SafeInvoke(_getDataTooltipParent); }
+    internal static int GetDataHoursInADay(int fallback = 6)
+    {
+        EnsureHandles();
+        try
+        {
+            if (_getDataHoursInADay == null) return fallback;
+            int val = _getDataHoursInADay();
+            return val > 0 ? val : fallback;
+        }
+        catch { return fallback; }
+    }
+    internal static bool GetDataCanWeDisplaySeqNodes()
+    {
+        EnsureHandles();
+        try { return _getDataCanWeDisplaySeqNodes != null && _getDataCanWeDisplaySeqNodes(); }
+        catch { return false; }
+    }
+    internal static object GetDataCardById(Guid id)
+    {
+        EnsureHandles();
+        if (id == Guid.Empty || _getDataStaticDelegate == null) return null;
+        try
+        {
+            var mgr = _getDataStaticDelegate();
+            if (mgr == null) return null;
+            var getter = _staticMgrGetCardByIdDelegate;
+            if (getter == null || (_staticMgrBoundType != null && !_staticMgrBoundType.IsInstanceOfType(mgr)))
+            {
+                var mgrType = mgr.GetType();
+                getter = TryCompileStaticMgrGetCardById(mgrType);
+                _staticMgrBoundType = mgrType;
+                _staticMgrGetCardByIdDelegate = getter;
+            }
+            return getter?.Invoke(mgr, id);
+        }
+        catch { return null; }
+    }
+
+    private static Func<object, Guid, object> TryCompileStaticMgrGetCardById(Type mgrType)
+    {
+        if (mgrType == null) return null;
+        var m = mgrType.GetMethod("GetCardById", AnyInstance, null, new[] { typeof(Guid) }, null);
+        if (m == null) return null;
+        try
+        {
+            var pMgr = Expression.Parameter(typeof(object), "mgr");
+            var pGuid = Expression.Parameter(typeof(Guid), "id");
+            var call = Expression.Call(Expression.Convert(pMgr, m.DeclaringType ?? mgrType), m, pGuid);
+            return Expression.Lambda<Func<object, Guid, object>>(
+                Expression.Convert(call, typeof(object)), pMgr, pGuid).Compile();
+        }
+        catch
+        {
+            return (obj, gid) => m.Invoke(obj, new object[] { gid });
+        }
+    }
+    internal static object GetCardControllerFast(object lookup, object card)
+    {
+        if (lookup == null || card == null) return null;
+        EnsureHandles();
+        if (_getCardControllerDelegate == null) return null;
+        try { return _getCardControllerDelegate(lookup, card); }
+        catch { return null; }
+    }
 
     internal static bool IsCurrentEncounterPortraitVisible()
     {
@@ -1479,23 +1606,38 @@ internal static class GameInspector
         }
     }
 
+    internal static Type FindTypeSafe(string fullName)
+    {
+        return FindSingleTypeSafe(fullName);
+    }
+
+    internal static Type FindTypeSafe(string primaryName, string fallbackName)
+    {
+        return FindSingleTypeSafe(primaryName) ?? FindSingleTypeSafe(fallbackName);
+    }
+
     internal static Type FindTypeSafe(params string[] fullNames)
     {
         if (fullNames == null || fullNames.Length == 0) return null;
-        foreach (string name in fullNames)
+        for (int i = 0; i < fullNames.Length; i++)
         {
-            if (string.IsNullOrWhiteSpace(name)) continue;
-            if (_safeTypeCache.TryGetValue(name, out var cached) && cached != null)
-                return cached;
-
-            var resolved = ResolveTypeAcrossAssemblies(name);
-            if (resolved != null)
-            {
-                _safeTypeCache[name] = resolved;
-                return resolved;
-            }
+            Type t = FindSingleTypeSafe(fullNames[i]);
+            if (t != null) return t;
         }
         return null;
+    }
+
+    private static Type FindSingleTypeSafe(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        if (_safeTypeCache.TryGetValue(name, out var cached))
+        {
+            return ReferenceEquals(cached, MissingTypeMarker) ? null : cached;
+        }
+
+        var resolved = ResolveTypeAcrossAssemblies(name);
+        _safeTypeCache[name] = resolved ?? MissingTypeMarker;
+        return resolved;
     }
 
     private static Type ResolveTypeAcrossAssemblies(string fullName)
@@ -1604,7 +1746,143 @@ internal static class GameInspector
         }
     }
 
-    private static Func<object> CompileStaticGetter(Type type, string memberName)
+    private static Func<bool> CompileStaticBoolGetter(Type type, string memberName)
+    {
+        var p = type.GetProperty(memberName, AnyStatic);
+        if (p != null && p.GetMethod != null && p.PropertyType == typeof(bool))
+        {
+            try { return Expression.Lambda<Func<bool>>(Expression.Property(null, p)).Compile(); }
+            catch { return () => p.GetValue(null) is bool b && b; }
+        }
+        var f = type.GetField(memberName, AnyStatic);
+        if (f != null && f.FieldType == typeof(bool))
+        {
+            try { return Expression.Lambda<Func<bool>>(Expression.Field(null, f)).Compile(); }
+            catch { return () => f.GetValue(null) is bool b && b; }
+        }
+        return static () => false;
+    }
+
+    private static Func<int> CompileStaticIntGetter(Type type, string memberName)
+    {
+        var p = type.GetProperty(memberName, AnyStatic);
+        if (p != null && p.GetMethod != null && p.PropertyType == typeof(int))
+        {
+            try { return Expression.Lambda<Func<int>>(Expression.Property(null, p)).Compile(); }
+            catch { return () => p.GetValue(null) is int v ? v : 0; }
+        }
+        var f = type.GetField(memberName, AnyStatic);
+        if (f != null && f.FieldType == typeof(int))
+        {
+            try { return Expression.Lambda<Func<int>>(Expression.Field(null, f)).Compile(); }
+            catch { return () => f.GetValue(null) is int v ? v : 0; }
+        }
+        return static () => 0;
+    }
+
+    private static Func<Guid> CompileStaticGuidGetter(Type type, string memberName)
+    {
+        var p = type.GetProperty(memberName, AnyStatic);
+        if (p != null && p.GetMethod != null)
+        {
+            if (p.PropertyType == typeof(Guid))
+            {
+                try { return Expression.Lambda<Func<Guid>>(Expression.Property(null, p)).Compile(); }
+                catch { return () => p.GetValue(null) is Guid g ? g : Guid.Empty; }
+            }
+            if (p.PropertyType == typeof(Guid?))
+            {
+                try
+                {
+                    var propExpr = Expression.Property(null, p);
+                    var coalesce = Expression.Coalesce(propExpr, Expression.Constant(Guid.Empty, typeof(Guid)));
+                    return Expression.Lambda<Func<Guid>>(coalesce).Compile();
+                }
+                catch { return () => p.GetValue(null) is Guid g ? g : Guid.Empty; }
+            }
+        }
+        var f = type.GetField(memberName, AnyStatic);
+        if (f != null)
+        {
+            if (f.FieldType == typeof(Guid))
+            {
+                try { return Expression.Lambda<Func<Guid>>(Expression.Field(null, f)).Compile(); }
+                catch { return () => f.GetValue(null) is Guid g ? g : Guid.Empty; }
+            }
+            if (f.FieldType == typeof(Guid?))
+            {
+                try
+                {
+                    var fldExpr = Expression.Field(null, f);
+                    var coalesce = Expression.Coalesce(fldExpr, Expression.Constant(Guid.Empty, typeof(Guid)));
+                    return Expression.Lambda<Func<Guid>>(coalesce).Compile();
+                }
+                catch { return () => f.GetValue(null) is Guid g ? g : Guid.Empty; }
+            }
+        }
+        return static () => Guid.Empty;
+    }
+
+    private static Expression ConvertExpressionSafely(Expression expr, Type targetType)
+    {
+        if (expr.Type == targetType) return expr;
+        // 若源表达式为 Nullable<U> 且目标不是 Nullable（也非 object），先 Coalesce 为 default(U) 防止 null 解包抛 InvalidOperationException
+        var srcUnderlying = Nullable.GetUnderlyingType(expr.Type);
+        if (srcUnderlying != null && targetType != typeof(object) && Nullable.GetUnderlyingType(targetType) == null)
+        {
+            expr = Expression.Coalesce(expr, Expression.Default(srcUnderlying));
+            if (expr.Type == targetType) return expr;
+        }
+        return Expression.Convert(expr, targetType);
+    }
+
+    internal static Func<object, T> CompileInstanceGetter<T>(Type type, string memberName)
+    {
+        if (type == null || string.IsNullOrEmpty(memberName)) return null;
+        for (var cur = type; cur != null; cur = cur.BaseType)
+        {
+            var p = cur.GetProperty(memberName, AnyDeclared);
+            if (p != null && p.GetIndexParameters().Length == 0 && p.GetMethod != null)
+            {
+                try
+                {
+                    var param = Expression.Parameter(typeof(object), "obj");
+                    Expression access = p.GetMethod.IsStatic
+                        ? Expression.Property(null, p)
+                        : Expression.Property(Expression.Convert(param, cur), p);
+                    access = ConvertExpressionSafely(access, typeof(T));
+                    return Expression.Lambda<Func<object, T>>(access, param).Compile();
+                }
+                catch
+                {
+                    var prop = p;
+                    return o => prop.GetValue(o) is T v ? v : default;
+                }
+            }
+
+            var f = cur.GetField(memberName, AnyDeclared);
+            if (f != null)
+            {
+                try
+                {
+                    var param = Expression.Parameter(typeof(object), "obj");
+                    Expression access = f.IsStatic
+                        ? Expression.Field(null, f)
+                        : Expression.Field(Expression.Convert(param, cur), f);
+                    access = ConvertExpressionSafely(access, typeof(T));
+                    return Expression.Lambda<Func<object, T>>(access, param).Compile();
+                }
+                catch
+                {
+                    var fld = f;
+                    return o => fld.GetValue(o) is T v ? v : default;
+                }
+            }
+        }
+        return null;
+    }
+
+    internal static Func<object> CompileStaticGetter(Type type, string memberName)
     {
         var p = type.GetProperty(memberName, AnyStatic);
         if (p != null && p.GetMethod != null)

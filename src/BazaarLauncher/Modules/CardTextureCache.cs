@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -368,12 +370,28 @@ internal sealed class CardTextureCache
 
     internal static CardTextureCache Instance { get; } = new();
 
+    private const int MaxDecodesPerFrame = 2;
+    private const double MaxDecodeBudgetMs = 3.0;
+
+    private sealed class PendingDecodeJob
+    {
+        public long ExpectedGeneration;
+        public string CoalesceKey;
+        public string PoolKey;
+        public byte[] Bytes;
+        public string LocalPath;
+    }
+
     private readonly TextureRefPool<CacheEntry> _pool = new();
     private readonly object _shaderSync = new();
     private readonly Dictionary<int, ShaderSlotProfile> _shaderProfiles = new();
     private Texture2D _transparent1x1;
     private Shader _cachedSafeUnlitShader;
     private readonly TextureInFlightCoalescer<TextureLease<CacheEntry>> _inFlight = new();
+    private readonly ConcurrentDictionary<string, string> _pathKeyCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _decodeQueueSync = new();
+    private readonly Queue<PendingDecodeJob> _decodeQueue = new();
+    private bool _decodePumpScheduled;
 
     internal long VramBudgetBytes { get; set; } = DefaultVramBudgetBytes;
 
@@ -410,9 +428,23 @@ internal sealed class CardTextureCache
             return;
         }
 
-        string key = BuildCacheKey(localPath, sha256Hint);
-        if (_pool.TryAcquireExisting(key, out var hitLease, out long capturedGen))
+        string fastKey = TryGetFastCacheKey(localPath, sha256Hint);
+        long capturedGen = _pool.Generation;
+        if (fastKey != null && _pool.TryAcquireExisting(fastKey, out var hitLease, out capturedGen))
         {
+            // 已在主线程且命中显存缓存时零闭包直接交付，跳过 MainThreadDispatcher 队列开销
+            if (MainThreadDispatcher.IsOnMainThread)
+            {
+                if (_pool.Generation != capturedGen || hitLease.Asset == null || hitLease.Asset.Texture == null)
+                {
+                    hitLease.Dispose();
+                    onReadyOnMain(null);
+                    return;
+                }
+                InvokeLeaseCallbackSafely(hitLease, onReadyOnMain);
+                return;
+            }
+
             // 在 _pool 叶子锁之外投递主线程，彻底消除跨锁嵌套
             MainThreadDispatcher.Enqueue(() =>
             {
@@ -427,12 +459,57 @@ internal sealed class CardTextureCache
             return;
         }
 
+        // 未携带 sha256Hint 且首次访问路径时，使用标准化路径作为合并键，将文件 stat+SHA256 延迟至后台线程，零主线程同步 I/O
+        string coalesceKey = fastKey ?? ("path:" + localPath.Trim().ToLowerInvariant());
+
         // D3-P2-06：同键并发读盘合并，避免多卡共享同贴图时同时触发多次重复文件读取与解码
-        if (!_inFlight.TryBeginOrJoin(key, onReadyOnMain))
+        if (!_inFlight.TryBeginOrJoin(coalesceKey, onReadyOnMain))
             return;
 
         _ = Task.Run(() =>
         {
+            string poolKey = fastKey;
+            if (poolKey == null)
+            {
+                poolKey = BuildCacheKey(localPath, null);
+                _pathKeyCache[localPath] = poolKey;
+
+                if (_pool.TryAcquireExisting(poolKey, out var bgHitLease, out long bgHitGen))
+                {
+                    MainThreadDispatcher.Enqueue(() =>
+                    {
+                        bool usedFirst = false;
+                        try
+                        {
+                            if (_pool.Generation != bgHitGen || bgHitLease.Asset == null || bgHitLease.Asset.Texture == null)
+                            {
+                                bgHitLease.Dispose();
+                                bgHitLease = null;
+                            }
+
+                            _inFlight.Complete(coalesceKey, () =>
+                            {
+                                if (!usedFirst)
+                                {
+                                    usedFirst = true;
+                                    return bgHitLease;
+                                }
+                                if (bgHitLease == null) return null;
+                                return _pool.TryAcquireExisting(poolKey, out var extraLease, out long gen) && gen == bgHitGen
+                                    ? extraLease
+                                    : null;
+                            });
+                        }
+                        finally
+                        {
+                            if (!usedFirst && bgHitLease != null)
+                                bgHitLease.Dispose();
+                        }
+                    });
+                    return;
+                }
+            }
+
             byte[] bytes = null;
             try
             {
@@ -446,47 +523,131 @@ internal sealed class CardTextureCache
             if (bytes == null)
             {
                 BareClientAuditRuntime.NotifyCardArtLoadFailure("CardTextureCache", localPath, "read_or_magic_validation_failed");
-                MainThreadDispatcher.Enqueue(() => _inFlight.Complete(key, static () => null));
+                MainThreadDispatcher.Enqueue(() => _inFlight.Complete(coalesceKey, static () => null));
                 return;
             }
 
-            MainThreadDispatcher.Enqueue(() =>
+            EnqueuePendingDecode(new PendingDecodeJob
             {
-                TextureLease<CacheEntry> firstLease = null;
-                bool usedFirst = false;
-                try
-                {
-                    firstLease = DecodeAndRegisterOnMain(capturedGen, key, bytes, localPath);
-                    if (firstLease == null)
-                    {
-                        BareClientAuditRuntime.NotifyCardArtLoadFailure("CardTextureCache", localPath, "decode_or_register_returned_null");
-                    }
-                    _inFlight.Complete(key, () =>
-                    {
-                        if (!usedFirst)
-                        {
-                            usedFirst = true;
-                            return firstLease;
-                        }
-                        if (firstLease == null) return null;
-                        return _pool.TryAcquireExisting(key, out var extraLease, out long gen) && gen == capturedGen
-                            ? extraLease
-                            : null;
-                    });
-                }
-                catch (Exception ex)
-                {
-                    BareClientAuditRuntime.NotifyCardArtLoadFailure("CardTextureCache", localPath, "decode_exception:" + ex.GetType().Name);
-                    DiagLog.SwallowOnce("CardTextureCache.DecodeOnMain", ex);
-                    _inFlight.Complete(key, static () => null);
-                }
-                finally
-                {
-                    if (!usedFirst && firstLease != null)
-                        firstLease.Dispose();
-                }
+                ExpectedGeneration = capturedGen,
+                CoalesceKey = coalesceKey,
+                PoolKey = poolKey,
+                Bytes = bytes,
+                LocalPath = localPath,
             });
         });
+    }
+
+    private void EnqueuePendingDecode(PendingDecodeJob job)
+    {
+        bool shouldSchedule;
+        lock (_decodeQueueSync)
+        {
+            _decodeQueue.Enqueue(job);
+            shouldSchedule = !_decodePumpScheduled;
+            if (shouldSchedule)
+            {
+                _decodePumpScheduled = true;
+            }
+        }
+
+        if (shouldSchedule)
+        {
+            MainThreadDispatcher.Enqueue(DrainDecodeQueueOnMain);
+        }
+    }
+
+    /// <summary>
+    /// 主线程分帧纹理解码泵：每帧最多解码 2 张且耗时预算 ≤ 3ms（至少完成 1 张防饿死），
+    /// 避免多张自定义卡同帧 LoadImage + GPU ReadPixels 集中爆发造成 50~150ms 掉帧卡顿。
+    /// </summary>
+    private void DrainDecodeQueueOnMain()
+    {
+        long startTs = Stopwatch.GetTimestamp();
+        int decoded = 0;
+
+        while (true)
+        {
+            PendingDecodeJob job;
+            lock (_decodeQueueSync)
+            {
+                if (_decodeQueue.Count == 0)
+                {
+                    _decodePumpScheduled = false;
+                    return;
+                }
+                job = _decodeQueue.Dequeue();
+            }
+
+            ProcessSingleDecodeJobOnMain(job);
+            decoded++;
+
+            double elapsedMs = (Stopwatch.GetTimestamp() - startTs) * 1000.0 / Stopwatch.Frequency;
+            if (decoded >= MaxDecodesPerFrame || elapsedMs >= MaxDecodeBudgetMs)
+            {
+                bool hasMore;
+                lock (_decodeQueueSync)
+                {
+                    hasMore = _decodeQueue.Count > 0;
+                    if (!hasMore)
+                    {
+                        _decodePumpScheduled = false;
+                    }
+                }
+
+                if (hasMore)
+                {
+                    MainThreadDispatcher.EnqueueNextFrame(DrainDecodeQueueOnMain);
+                }
+                return;
+            }
+        }
+    }
+
+    private void ProcessSingleDecodeJobOnMain(PendingDecodeJob job)
+    {
+        TextureLease<CacheEntry> firstLease = null;
+        bool usedFirst = false;
+        try
+        {
+            firstLease = DecodeAndRegisterOnMain(job.ExpectedGeneration, job.PoolKey, job.Bytes, job.LocalPath);
+            if (firstLease == null)
+            {
+                BareClientAuditRuntime.NotifyCardArtLoadFailure("CardTextureCache", job.LocalPath, "decode_or_register_returned_null");
+            }
+            _inFlight.Complete(job.CoalesceKey, () =>
+            {
+                if (!usedFirst)
+                {
+                    usedFirst = true;
+                    return firstLease;
+                }
+                if (firstLease == null) return null;
+                return _pool.TryAcquireExisting(job.PoolKey, out var extraLease, out long gen) && gen == job.ExpectedGeneration
+                    ? extraLease
+                    : null;
+            });
+        }
+        catch (Exception ex)
+        {
+            BareClientAuditRuntime.NotifyCardArtLoadFailure("CardTextureCache", job.LocalPath, "decode_exception:" + ex.GetType().Name);
+            DiagLog.SwallowOnce("CardTextureCache.DecodeOnMain", ex);
+            _inFlight.Complete(job.CoalesceKey, static () => null);
+        }
+        finally
+        {
+            if (!usedFirst && firstLease != null)
+                firstLease.Dispose();
+        }
+    }
+
+    private string TryGetFastCacheKey(string localPath, string shaHint)
+    {
+        if (!string.IsNullOrWhiteSpace(shaHint))
+        {
+            return shaHint.Trim().ToLowerInvariant();
+        }
+        return _pathKeyCache.TryGetValue(localPath, out var cached) ? cached : null;
     }
 
     private static void InvokeLeaseCallbackSafely(TextureLease<CacheEntry> lease, Action<TextureLease<CacheEntry>> callback)
@@ -543,6 +704,7 @@ internal sealed class CardTextureCache
     /// <summary>热更新清理全部未引用缓存纹理。</summary>
     internal void ClearUnreferencedOnMain()
     {
+        _pathKeyCache.Clear();
         MainThreadDispatcher.Enqueue(() => EvictLruOnMain(0));
     }
 
@@ -550,6 +712,12 @@ internal sealed class CardTextureCache
     internal void DisposeAllOnMain()
     {
         _inFlight.Clear();
+        _pathKeyCache.Clear();
+        lock (_decodeQueueSync)
+        {
+            _decodeQueue.Clear();
+            _decodePumpScheduled = false;
+        }
         var all = new List<CacheEntry>();
         _pool.DrainAll(all);
 

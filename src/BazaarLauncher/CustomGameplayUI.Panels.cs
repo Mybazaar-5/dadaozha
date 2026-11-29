@@ -1666,15 +1666,15 @@ internal sealed partial class CustomGameplayUI
         w.ShopPriceMultInput = BuildDoubleStatCell(econRow.transform, "商店价格倍率", 0.1, 5.0, 0.1, "0.##", () => getRules().ShopPriceMultiplier, v => getRules().ShopPriceMultiplier = v, onEdited);
         w.LootBonusChoicesInput = BuildStatCell(econRow.transform, "野怪额外选", 0, 5, 1, () => getRules().MonsterLootBonusChoices, v => getRules().MonsterLootBonusChoices = v, onEdited);
         w.LootTierBonusInput = BuildStatCell(econRow.transform, "战利品升阶", 0, 3, 1, () => getRules().MonsterLootTierBonus, v => getRules().MonsterLootTierBonus = v, onEdited);
-        w.EnemyStatMultInput = BuildDoubleStatCell(econRow.transform, "敌人强度倍率", 0.25, 5.0, 0.1, "0.##", () => getRules().EnemyStatMultiplier, v => getRules().EnemyStatMultiplier = v, onEdited);
+        w.EnemyStatMultInput = BuildDoubleStatCell(econRow.transform, "敌人强度倍率", 0.25, 10.0, 0.1, "0.##", () => getRules().EnemyStatMultiplier, v => getRules().EnemyStatMultiplier = v, onEdited);
 
         // 第二行数值：模式专参 & 流派权重 & 固定种子
         var modeNumRow = _ui.CreateHorizontalRow("ModeNumRow", card.transform, spacing: 6f);
-        w.EndlessMaxDayInput = BuildStatCell(modeNumRow.transform, "无尽最大天", 15, 99, 5, () => getRules().EndlessMaxDay, v => getRules().EndlessMaxDay = v, onEdited);
+        w.EndlessMaxDayInput = BuildStatCell(modeNumRow.transform, "无尽最大天", 11, 99, 5, () => getRules().EndlessMaxDay, v => getRules().EndlessMaxDay = v, onEdited);
         w.CrossHeroBiasInput = BuildDoubleStatCell(modeNumRow.transform, "本职业权重", 0.0, 1.0, 0.05, "0.##", () => getRules().CrossHeroOwnHeroBias, v => getRules().CrossHeroOwnHeroBias = v, onEdited);
-        w.BossRushWavesInput = BuildStatCell(modeNumRow.transform, "Boss总波次", 5, 30, 1, () => getRules().BossRushTotalWaves, v => getRules().BossRushTotalWaves = v, onEdited);
-        w.ArchetypeWeightInput = BuildDoubleStatCell(modeNumRow.transform, "流派权重倍率", 1.0, 10.0, 0.5, "0.#", () => getRules().ArchetypeWeightMultiplier, v => getRules().ArchetypeWeightMultiplier = v, onEdited);
-        w.ArchetypeCapInput = BuildDoubleStatCell(modeNumRow.transform, "多流派上限", 1.0, 10.0, 0.5, "0.#", () => getRules().ArchetypeMultiMatchCap, v => getRules().ArchetypeMultiMatchCap = v, onEdited);
+        w.BossRushWavesInput = BuildStatCell(modeNumRow.transform, "Boss总波次", 1, 30, 1, () => getRules().BossRushTotalWaves, v => getRules().BossRushTotalWaves = v, onEdited);
+        w.ArchetypeWeightInput = BuildDoubleStatCell(modeNumRow.transform, "流派权重倍率", 0.0, 10.0, 0.5, "0.#", () => getRules().ArchetypeWeightMultiplier, v => getRules().ArchetypeWeightMultiplier = v, onEdited);
+        w.ArchetypeCapInput = BuildDoubleStatCell(modeNumRow.transform, "多流派上限", 0.0, 10.0, 0.5, "0.#", () => getRules().ArchetypeMultiMatchCap, v => getRules().ArchetypeMultiMatchCap = v, onEdited);
 
         // 第三行开关与固定种子
         var flagRow = _ui.CreateHorizontalRow("ModeFlagsRow", card.transform, spacing: 8f);
@@ -2216,8 +2216,9 @@ internal sealed partial class CustomGameplayUI
         {
             UpdateSafeViewportRootIfNeeded(force: true);
         }
-        if (!_ui.HasVerifiedChineseFont)
+        if (!_ui.HasNativeChineseFont && (force || Time.unscaledTime >= _nextNativeFontCheckTime))
         {
+            _nextNativeFontCheckTime = Time.unscaledTime + 2.0f;
             if (_ui.RefreshNativeAssetsIfNeeded(forceRescan: false))
             {
                 _cachedCircleGlyphsSupported = null;
@@ -2277,9 +2278,9 @@ internal sealed partial class CustomGameplayUI
             _menuRulePillBtn.Root.SetActive(showPill);
         }
 
+        bool tourneyContext = showPill && IsTournamentUiContext();
         if (showPill)
         {
-            bool tourneyContext = IsTournamentUiContext();
             var targetRules = ResolveHudDisplayRules(tourneyContext);
             var sum = SummarizeRules(targetRules, tourneyContext);
             string key = $"{tourneyContext}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{_isOpen}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}";
@@ -2291,7 +2292,7 @@ internal sealed partial class CustomGameplayUI
         }
 
         // 1b. 主菜单「分享码」按钮：跟着规则胶囊走（锦标赛大厅不显示，锦标赛不用种子分享）
-        bool showMenuShare = showPill && !IsTournamentUiContext();
+        bool showMenuShare = showPill && !tourneyContext;
         if (_menuShareBtn != null)
         {
             if (_menuShareBtn.Root.activeSelf != showMenuShare) _menuShareBtn.Root.SetActive(showMenuShare);
@@ -2311,10 +2312,10 @@ internal sealed partial class CustomGameplayUI
             _inRunBadgeGo.SetActive(showInRunBadge);
         }
 
+        bool isTourneyRun = inRun && IsActiveRunTournamentMode();
         bool inRunBadgeIsCustom = false;
         if (showInRunBadge)
         {
-            bool isTourneyRun = IsActiveRunTournamentMode();
             var sum = SummarizeInRunDisplayRules(isTourneyRun);
             inRunBadgeIsCustom = sum.IsCustomActive;
             string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}";
@@ -2326,7 +2327,7 @@ internal sealed partial class CustomGameplayUI
         }
 
         // 2b. 局内「分享这局」按钮：贴在规则胶囊正下方，战斗中和锦标赛里不显示
-        bool showRunShare = showInRunBadge && !inCombat && !IsActiveRunTournamentMode();
+        bool showRunShare = showInRunBadge && !inCombat && !isTourneyRun;
         if (_inRunShareBtn != null)
         {
             if (_inRunShareBtn.Root.activeSelf != showRunShare) _inRunShareBtn.Root.SetActive(showRunShare);
@@ -2393,7 +2394,7 @@ internal sealed partial class CustomGameplayUI
         // 4. 锦标赛多真人回合等待对手同步横幅（CanStartPvp == false / WaitingForOtherPlayers / 错误提示拦截）
         string waitTitle = "", waitSub = "";
         bool hasUrgentTimer = false;
-        bool showTourneyWait = inRun && !inCombat && !_isOpen && IsActiveRunTournamentMode()
+        bool showTourneyWait = inRun && !inCombat && !_isOpen && isTourneyRun
             && TryBuildTourneyWaitBannerText(out waitTitle, out waitSub, out hasUrgentTimer);
         if (_tourneyWaitBannerGo != null && _tourneyWaitBannerGo.activeSelf != showTourneyWait)
         {
@@ -2465,7 +2466,30 @@ internal sealed partial class CustomGameplayUI
     /// <summary>P1-15：统一汇总局内权威展示规则；若服务端显式标注 isCustomRuleRun=true（例如仅勾选本局 Mod 列表）则兜底点亮自定义规则状态。</summary>
     private RuleActivationSummary SummarizeInRunDisplayRules(bool isTourneyRun)
     {
-        var effectiveDisplayRules = ResolveInRunDisplayRules(isTourneyRun);
+        var baseRules = _activeRunRules != null
+            ? _activeRunRules
+            : (isTourneyRun ? (_currentLobby?.Rules ?? _lobbyRules) : _normalRules);
+
+        ulong effectiveMask;
+        if (!_activeRunAllowTendency)
+        {
+            effectiveMask = 0UL;
+        }
+        else if (_activeRunTendencyLocked)
+        {
+            effectiveMask = _activeRunLockedMask;
+        }
+        else
+        {
+            effectiveMask = _activeRunRules != null
+                ? _activeRunRules.SelectedArchetypeMask
+                : (_normalRules?.SelectedArchetypeMask ?? 0UL);
+        }
+
+        // 若目标规则集的流派掩码与有效掩码一致，直接只读汇总，彻底免除周期性 baseRules.Clone() 深拷贝堆分配
+        var effectiveDisplayRules = (baseRules != null && baseRules.SelectedArchetypeMask == effectiveMask)
+            ? baseRules
+            : ResolveInRunDisplayRules(isTourneyRun);
         var sum = SummarizeRules(effectiveDisplayRules, isTourneyRun);
         if (!sum.IsCustomActive && _activeRunRules != null && _activeRunIsCustomRuleRun)
         {
@@ -3737,7 +3761,17 @@ internal sealed partial class CustomGameplayUI
             _cachedTssType ??= AccessTools.TypeByName("Networking.TournamentStatusService");
             if (_cachedTssType == null) return null;
             _tssCurrentStatusProp ??= _cachedTssType.GetProperty("CurrentStatus", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            var tssObj = UnityEngine.Object.FindFirstObjectByType(_cachedTssType);
+
+            UnityEngine.Object tssObj = null;
+            if (_cachedTssObj == null || !_cachedTssObj.TryGetTarget(out tssObj) || tssObj == null)
+            {
+                float now = Time.unscaledTime;
+                if (now < _nextTssLookupTime) return null;
+                _nextTssLookupTime = now + 5.0f;
+                tssObj = UnityEngine.Object.FindFirstObjectByType(_cachedTssType);
+                _cachedTssObj = tssObj != null ? new WeakReference<UnityEngine.Object>(tssObj) : null;
+            }
+
             if (tssObj == null) return null;
             var dto = _tssCurrentStatusProp?.GetValue(tssObj);
             if (dto == null) return null;
@@ -3754,18 +3788,17 @@ internal sealed partial class CustomGameplayUI
     {
         try
         {
-            if (_serverTimeProp == null)
+            if (!_dataCurrentServerTimeChecked)
             {
+                _dataCurrentServerTimeChecked = true;
                 var cstType = AccessTools.TypeByName("TheBazaar.Data");
-                var prop = cstType?.GetProperty("CurrentServerTime", BindingFlags.Public | BindingFlags.Static);
-                var obj = prop?.GetValue(null);
-                _serverTimeProp = obj?.GetType().GetProperty("ServerTime", BindingFlags.Public | BindingFlags.Instance);
+                _dataCurrentServerTimeProp = cstType?.GetProperty("CurrentServerTime", BindingFlags.Public | BindingFlags.Static);
             }
-            if (_serverTimeProp != null)
+            var cstObj = _dataCurrentServerTimeProp?.GetValue(null);
+            if (cstObj != null)
             {
-                var cstProp = AccessTools.TypeByName("TheBazaar.Data")?.GetProperty("CurrentServerTime", BindingFlags.Public | BindingFlags.Static);
-                var cstObj = cstProp?.GetValue(null);
-                if (cstObj != null && _serverTimeProp.GetValue(cstObj) is DateTime dt)
+                _serverTimeProp ??= cstObj.GetType().GetProperty("ServerTime", BindingFlags.Public | BindingFlags.Instance);
+                if (_serverTimeProp != null && _serverTimeProp.GetValue(cstObj) is DateTime dt)
                 {
                     return dt.Kind == DateTimeKind.Utc ? dt : dt.ToUniversalTime();
                 }

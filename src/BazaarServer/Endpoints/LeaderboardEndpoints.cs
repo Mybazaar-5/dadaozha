@@ -131,6 +131,21 @@ public static class LeaderboardEndpoints
     public static string GetChinaTodayDateKey()
         => BazaarCore.Engine.DailyChallengeSeedGenerator.GetTodayDateKeyUtc8();
 
+    /// <summary>P1-14：统一规范化英雄名称大小写（匹配官方标准 PascalCase，未知英雄首字母大写其余小写），保障读写两端 boardKey 一致。</summary>
+    internal static string NormalizeHeroKey(string? rawHero)
+    {
+        if (string.IsNullOrWhiteSpace(rawHero)) return string.Empty;
+        string trimmed = rawHero.Trim();
+        foreach (string known in AccountStore.KnownPlayableHeroes)
+        {
+            if (string.Equals(known, trimmed, StringComparison.OrdinalIgnoreCase))
+                return known;
+        }
+        return trimmed.Length == 1
+            ? trimmed.ToUpperInvariant()
+            : char.ToUpperInvariant(trimmed[0]) + trimmed[1..].ToLowerInvariant();
+    }
+
     private static string? ResolveBoardKey(
         string normMode,
         string hero,
@@ -139,17 +154,18 @@ public static class LeaderboardEndpoints
         out string? queryHeroFilter,
         out string displayNameZh)
     {
-        queryHeroFilter = string.IsNullOrWhiteSpace(hero) ? null : hero;
+        string normalizedHero = NormalizeHeroKey(hero);
+        queryHeroFilter = string.IsNullOrWhiteSpace(normalizedHero) ? null : normalizedHero;
         switch (normMode)
         {
             case "endless":
             case "endless_tower":
             case "endless:all":
-                displayNameZh = string.IsNullOrWhiteSpace(hero) ? "无尽爬塔总榜" : $"无尽爬塔榜（{hero}）";
-                if (!string.IsNullOrWhiteSpace(hero))
+                displayNameZh = string.IsNullOrWhiteSpace(normalizedHero) ? "无尽爬塔总榜" : $"无尽爬塔榜（{normalizedHero}）";
+                if (!string.IsNullOrWhiteSpace(normalizedHero))
                 {
                     queryHeroFilter = null; // 已分键存储
-                    return $"endless:hero:{hero}";
+                    return $"endless:hero:{normalizedHero}";
                 }
                 return "endless:all";
 
@@ -178,14 +194,14 @@ public static class LeaderboardEndpoints
 
             case "tournament":
             case "tournament:s2":
-                string tSeason = string.IsNullOrWhiteSpace(season) ? "s2" : season;
+                string tSeason = string.IsNullOrWhiteSpace(season) ? "s2" : season.Trim().ToLowerInvariant();
                 displayNameZh = "锦标赛积分排行榜";
                 return $"tournament:{tSeason}";
 
             case "ranked":
             case "standard":
             case "season:2:ranked":
-                string sId = string.IsNullOrWhiteSpace(season) ? "2" : season;
+                string sId = string.IsNullOrWhiteSpace(season) ? "2" : season.Trim().ToLowerInvariant();
                 displayNameZh = $"赛季 {sId} 排位排行榜";
                 return $"season:{sId}:ranked";
 

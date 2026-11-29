@@ -1,13 +1,16 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using BazaarCore.Data;
 using BazaarCore.Models;
 using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Domain.Runs;
 using BazaarServer.Accounts;
 using BazaarServer.Endpoints;
 using BazaarServer.Game;
 using BazaarServer.Storage;
+using BazaarServer.Tournament;
 
 namespace BazaarServer.TempoNet;
 
@@ -161,8 +164,18 @@ public static class TempoNetEndpoints
                 ?? ctx.Request.Headers["X-Device-Id"].ToString();
             string? secret = ExtractStringProperty(raw, "password", "Password", "passphrase", "deviceSecret", "secret");
             bool isEmailOrMobileHash = !string.IsNullOrWhiteSpace(email) || AccountStore.IsSha256Hex(secret);
+            // P0-6：新注册建号分支即使通过邮箱/移动端 SHA-256 注册也必须正常落盘口令哈希，仅对已存在无密旧账号保留静默绑密保护
+            string lookupIdentity = !string.IsNullOrWhiteSpace(name) ? name : (email ?? "");
+            bool isNewRegistration = accounts.FindByUsername(lookupIdentity) == null
+                && (string.IsNullOrWhiteSpace(email) || accounts.FindByUsername(email) == null);
 
-            var login = accounts.LoginByNameWithSecret(name, secret, clientKind, deviceId, allowAutoBindSecret: !isEmailOrMobileHash, boundEmail: email);
+            var login = accounts.LoginByNameWithSecret(
+                name,
+                secret,
+                clientKind,
+                deviceId,
+                allowAutoBindSecret: isNewRegistration || !isEmailOrMobileHash,
+                boundEmail: email);
             if (!login.Ok || login.Account == null || login.Tokens == null)
                 return Results.Json(new { error = login.ErrorZh ?? "注册失败。", code = "REGISTER_FAILED" }, Json, statusCode: 401);
 
@@ -257,18 +270,60 @@ public static class TempoNetEndpoints
             if (string.IsNullOrWhiteSpace(newSecret))
                 return Results.Json(new { error = "请提供新的账号口令。", code = "INVALID_PASSWORD" }, Json, statusCode: 400);
 
-            var (ok, err) = accounts.SetOrUpdateSecret(auth.Account!, currentSecret, newSecret);
+            var (ok, err) = accounts.SetOrUpdateSecret(
+                auth.Account!,
+                currentSecret,
+                newSecret,
+                keepCurrentAccessToken: ctx.Request.Headers["Authorization"].ToString());
             if (!ok)
                 return Results.Json(new { error = err ?? "口令设置失败。", code = "PASSWORD_UPDATE_FAILED" }, Json, statusCode: 400);
 
             return Results.Json(new { ok = true, message = "账号口令保护已更新。" }, Json);
         });
 
-        // ── 登出并吊销当前令牌 ───────────────────────────────────────────────
-        app.MapPost("/api/auth/logout", (HttpContext ctx, AccountStore accounts) =>
+        // ── 登出并吊销当前 AccessToken 及可选 RefreshToken ────────────────────
+        app.MapPost("/api/auth/logout", async (HttpContext ctx, AccountStore accounts) =>
         {
             string token = ctx.Request.Headers["Authorization"].ToString();
+            var authedAcc = accounts.FindByAccessToken(token);
             accounts.RevokeToken(token);
+
+            string raw = await ReadBoundedBodyAsync(ctx, 4 * 1024);
+            string? refreshToken = ExtractStringProperty(
+                raw,
+                "refreshToken",
+                "RefreshToken",
+                "refresh_token",
+                "alternateRefreshToken",
+                "AlternateRefreshToken");
+            if (!string.IsNullOrWhiteSpace(refreshToken))
+                accounts.RevokeToken(refreshToken);
+
+            string headerRefresh = ctx.Request.Headers["X-Refresh-Token"].ToString();
+            if (!string.IsNullOrWhiteSpace(headerRefresh))
+                accounts.RevokeToken(headerRefresh);
+
+            if (authedAcc != null && !string.IsNullOrWhiteSpace(raw))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(raw);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in doc.RootElement.EnumerateObject())
+                        {
+                            if (prop.Name.Equals("revokeAll", StringComparison.OrdinalIgnoreCase) &&
+                                prop.Value.ValueKind == JsonValueKind.True)
+                            {
+                                accounts.RevokeAllTokensForAccount(authedAcc.AccountId);
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
             return Results.Json(new { ok = true, message = "当前会话已退出登录。" }, Json);
         });
 
@@ -683,9 +738,7 @@ public static class TempoNetEndpoints
             var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
             if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
 
-            string? allowGrant = Environment.GetEnvironmentVariable("BAZAAR_ALLOW_FREE_CHEST_GRANT");
-            if (string.Equals(allowGrant, "0", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(allowGrant, "false", StringComparison.OrdinalIgnoreCase))
+            if (!IsFreeChestGrantAllowed())
             {
                 return Results.Json(new { error = "服务器已关闭自由发放宝箱功能。", code = "CHEST_GRANT_DISABLED" }, Json, statusCode: 403);
             }
@@ -704,6 +757,17 @@ public static class TempoNetEndpoints
         {
             var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
             if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
+
+            // P0-9：复用与 /api/Chests/grant 一致的自由宝箱开关与限流校验，阻断零成本无限刷箱
+            if (!IsFreeChestGrantAllowed())
+            {
+                return Results.Json(new { error = "服务器已关闭自由发放宝箱功能。", code = "CHEST_GRANT_DISABLED" }, Json, statusCode: 403);
+            }
+
+            if (!CheckChestGrantRateLimit(auth.Account!.AccountId))
+            {
+                return Results.Json(new { error = "领取宝箱过于频繁，请稍后再试。", code = "RATE_LIMITED" }, Json, statusCode: 429);
+            }
 
             string raw = await ReadBoundedBodyAsync(ctx, 4 * 1024);
             int qty = Math.Clamp(ExtractIntProperty(raw, 1, "quantity", "Quantity", "count", "Count"), 1, 50);
@@ -781,7 +845,8 @@ public static class TempoNetEndpoints
                 return Results.Json(new StateDeltaResponseDto { Challenges = new ChallengesDto() }, Json);
 
             string raw = await ReadBoundedBodyAsync(ctx, 16 * 1024);
-            if (!string.IsNullOrWhiteSpace(raw))
+            // P0-9：公网远端请求或严格模式下直接忽略客户端外部写入，仅返回服务端权威挑战进度
+            if (!string.IsNullOrWhiteSpace(raw) && IsClientChallengeProgressAllowed(ctx))
             {
                 ApplyExternalChallengeProgressPayload(challengeService, auth.Account!.AccountId, raw);
             }
@@ -797,6 +862,8 @@ public static class TempoNetEndpoints
 
             var acc = auth.Account!;
             string key = acc.AccountId.ToString("N");
+            var lobbies = ctx.RequestServices.GetService<LobbyStore>();
+            var spectateRecorder = ctx.RequestServices.GetService<ISpectateFrameRecorder>();
             // 遵循与 GameServerEndpoints 一致的全局锁序：AccountLock -> Session.Gate，防止并发命令在退赛后把旧快照写回复活
             var accountLock = GameServerEndpoints.GetAccountSessionLock(key);
             await accountLock.WaitAsync(ctx.RequestAborted);
@@ -813,19 +880,76 @@ public static class TempoNetEndpoints
                         if (handle != null)
                         {
                             concededRunId = handle.Run.RunId;
-                            db.MarkRunEnded(concededRunId, BazaarGameShared.Domain.Runs.ERunState.EndRunDefeat, "conceded");
+                            try { db.FlushRunImmediate(concededRunId, callerHoldsSessionGate: true); } catch { }
+                            if (!Persistence.IsTerminalState(handle.Run.State))
+                            {
+                                handle.Run.State = ERunState.EndRunDefeat;
+                                handle.Run.PublishPublicSummary();
+                                try
+                                {
+                                    bool startDone = handle.Engine?.StartSelectionDone ?? handle.Run.StartSelectionDone;
+                                    string snapshotJson = RunSnapshotSerializer.Serialize(
+                                        handle.Run,
+                                        startSelectionDone: startDone,
+                                        pendingLevelUp: handle.Run.PendingLevelUp);
+                                    db.SaveRunSnapshot(handle.Run, mem.AccountId, snapshotJson, isCustomRule: handle.Run.IsCustomRuleRun);
+                                    db.MarkRunEnded(handle.Run.RunId, ERunState.EndRunDefeat, "conceded");
+                                    if (!handle.Run.IsSandboxRun && !handle.Run.CustomRules.ShouldSkipCareerAndLeaderboard)
+                                    {
+                                        DateTime startedAt = db.GetRunStartedAt(handle.Run.RunId) ?? mem.CreatedAt;
+                                        int elapsed = Math.Max(0, (int)Math.Round((DateTime.UtcNow - startedAt).TotalSeconds));
+                                        accounts.RecordRunCompleted(acc, handle.Run, isConceded: true, elapsedSeconds: elapsed);
+                                    }
+                                }
+                                catch { }
+                            }
+                            var tLobby = lobbies?.FindLobbyForRun(handle.Run.TournamentSessionId, key);
+                            if (tLobby != null)
+                                lobbies!.RecordRunProgress(tLobby, key, handle.Run);
                         }
+                        mem.CommandLog.Clear();
                         sessions.Remove(mem.Sid);
                         SessionRegistry.Detach(mem.Sid);
                         GameServerEndpoints.DetachRidCache(mem.Sid);
                         GameServerEndpoints.DetachRunRidCache(concededRunId);
+                        try { spectateRecorder?.ClearForAccount(key); } catch { }
                     }
                     finally
                     {
                         mem.Gate.Release();
                     }
                 }
-                db.ConcedeActiveRuns(acc.AccountId);
+
+                var dbConceded = db.ConcedeActiveRuns(acc.AccountId);
+                if (dbConceded != null)
+                {
+                    if (string.IsNullOrEmpty(concededRunId)) concededRunId = dbConceded.RunId;
+                    if (!GameServerEndpoints.IsSnapshotSandboxRun(dbConceded.Snapshot))
+                    {
+                        try
+                        {
+                            DateTime startedAt = db.GetRunStartedAt(dbConceded.RunId) ?? dbConceded.SavedAt;
+                            int elapsed = Math.Max(0, (int)Math.Round((DateTime.UtcNow - startedAt).TotalSeconds));
+                            accounts.RecordRunCompleted(
+                                acc,
+                                dbConceded.RunId,
+                                dbConceded.Hero,
+                                dbConceded.PlayMode,
+                                dbConceded.Day,
+                                dbConceded.Victories,
+                                dbConceded.Defeats,
+                                dbConceded.Prestige,
+                                ERunState.EndRunDefeat,
+                                isConceded: true,
+                                elapsedSeconds: elapsed);
+                        }
+                        catch { }
+                    }
+                }
+                if (mem == null)
+                {
+                    try { spectateRecorder?.ClearForAccount(key); } catch { }
+                }
                 return Results.Json(new { ok = true }, Json);
             }
             finally
@@ -1160,6 +1284,31 @@ public static class TempoNetEndpoints
         return 2;
     }
 
+    private static bool IsFreeChestGrantAllowed()
+    {
+        string? allowGrant = Environment.GetEnvironmentVariable("BAZAAR_ALLOW_FREE_CHEST_GRANT");
+        return !string.Equals(allowGrant, "0", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(allowGrant, "false", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsClientChallengeProgressAllowed(HttpContext ctx)
+    {
+        if (AccountAuthResolver.IsStrictAuthEnabled())
+            return false;
+
+        string? env = Environment.GetEnvironmentVariable("BAZAAR_ALLOW_CLIENT_CHALLENGE_PROGRESS");
+        if (string.Equals(env, "0", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(env, "false", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var remoteIp = ctx.Connection.RemoteIpAddress;
+        return remoteIp == null || IPAddress.IsLoopback(remoteIp);
+    }
+
     private static void ApplyExternalChallengeProgressPayload(ChallengeService service, Guid accountId, string raw)
     {
         try
@@ -1168,7 +1317,9 @@ public static class TempoNetEndpoints
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return;
             var root = doc.RootElement;
 
-            int delta = ExtractIntProperty(raw, 1, "delta", "Delta", "amount", "Amount", "increment", "Increment");
+            int rawDelta = ExtractIntProperty(raw, 1, "delta", "Delta", "amount", "Amount", "increment", "Increment");
+            if (rawDelta <= 0) return;
+            int delta = Math.Clamp(rawDelta, 1, 10000);
             string? challengeIdStr = ExtractStringProperty(raw, "challengeId", "ChallengeId", "id", "Id");
             if (Guid.TryParse(challengeIdStr, out var cid) && cid != Guid.Empty)
             {

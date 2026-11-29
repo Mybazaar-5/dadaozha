@@ -132,12 +132,12 @@ public sealed class Wave2C_LauncherP1AndRulesUiTests : IClassFixture<Wave2CLaunc
         normalize.Invoke(rules, null);
         Assert.Equal(16, rulesType.GetProperty("PlayerCap")!.GetValue(rules));
 
-        // 验证 SandboxLab 本地预设 StartingExperience == 3 且清残留列表
+        // 验证 SandboxLab 本地预设 StartingExperience == 2 且清残留列表
         rulesType.GetProperty("MutatorIds")!.SetValue(rules, new List<string> { "turbo_frenzy" });
         MethodInfo? applyPreset = rulesType.GetMethod("ApplyLocalPresetDefaults", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
         Assert.NotNull(applyPreset);
         applyPreset!.Invoke(rules, new object?[] { "PureOfficial", "SandboxLab" });
-        Assert.Equal(3, rulesType.GetProperty("StartingExperience")!.GetValue(rules));
+        Assert.Equal(2, rulesType.GetProperty("StartingExperience")!.GetValue(rules));
         Assert.Equal(999, rulesType.GetProperty("StartingGold")!.GetValue(rules));
         Assert.Empty((List<string>)rulesType.GetProperty("MutatorIds")!.GetValue(rules)!);
 

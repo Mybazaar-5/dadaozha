@@ -36,7 +36,7 @@ public sealed class GameModeConfig
     /// <summary>PvE 野怪战败声望扣减量（无损透传自 GameModeData.Prestige.PrestigeLossFromMonsters）。</summary>
     public int PrestigeLossFromMonsters { get; init; }
 
-    /// <summary>开局初始资源默认值（可由配置或测试覆写；单一信源为 GameDefaults：300 HP / 15 Gold / 5 Income / 3 XP）。</summary>
+    /// <summary>开局初始资源默认值（可由配置或测试覆写；单一信源为 GameDefaults：300 HP / 15 Gold / 5 Income / 2 XP）。</summary>
     public int StartingGold { get; init; } = GameDefaults.StartingGold;
     public int StartingIncome { get; init; } = GameDefaults.StartingIncome;
     public int StartingExperience { get; init; } = GameDefaults.StartingExperience;

@@ -158,7 +158,7 @@ public sealed class PerformanceTunerService
             }
 
             ApplyLauncherPerformanceConfig(launcherCfgPath, options);
-            string fpsDesc = options.MaxForegroundFps > 0 ? $"{options.MaxForegroundFps} FPS" : "不限帧";
+            string fpsDesc = options.MaxForegroundFps > 0 ? $"{options.MaxForegroundFps} FPS" : "自动对齐刷新率";
             string bgDesc = options.BackgroundFps > 0 ? $"{options.BackgroundFps} FPS" : "不降频";
             result.AppliedItems.Add(
                 $"BazaarLauncher 性能配置（前台 {fpsDesc} / 后台 {bgDesc} / 藏品懒加载={(options.LazyLoadCosmetics ? "开" : "关")} / 高并发特效降载={(options.ReduceHighConcurrencyVfx ? "开" : "关")}）");
@@ -176,6 +176,220 @@ public sealed class PerformanceTunerService
             : "当前未勾选任何性能调优项，未改动配置文件。";
 
         return Task.FromResult(result);
+    }
+
+    /// <summary>
+    /// 检测已启用的性能调优项在游戏目录磁盘文件上是否存在缺失或配置漂移。
+    /// 仅检查勾选且对应的目标配置：boot.config / aa/settings.json（文件存在时）、BepInEx.cfg、local.thebazaar.bazaarlauncher.cfg。
+    /// </summary>
+    public bool NeedsApply(string gameDir, PerformanceTuningOptions options, out List<string> driftItems)
+    {
+        driftItems = new List<string>();
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir) || options == null)
+        {
+            return false;
+        }
+
+        if (options.OptimizeBootConfig)
+        {
+            string bootPath = Path.Combine(gameDir, LauncherConstants.BootConfigRelativePath);
+            if (File.Exists(bootPath) && IsBootConfigDrifted(bootPath, options))
+            {
+                driftItems.Add("boot.config");
+            }
+        }
+
+        if (options.OptimizeAddressablesSettings)
+        {
+            string aaPath = Path.Combine(gameDir, LauncherConstants.AddressablesSettingsRelativePath);
+            if (File.Exists(aaPath) && IsAddressablesDrifted(aaPath))
+            {
+                driftItems.Add("aa/settings.json");
+            }
+        }
+
+        if (options.OptimizeBepInExLogging)
+        {
+            string bepCfgPath = Path.Combine(gameDir, LauncherConstants.BepInExCfgRelativePath);
+            if (IsBepInExLoggingDrifted(bepCfgPath))
+            {
+                driftItems.Add("BepInEx.cfg");
+            }
+        }
+
+        if (options.ApplyLauncherPerfSettings)
+        {
+            string launcherCfgPath = Path.Combine(gameDir, LauncherConstants.LauncherCfgRelativePath);
+            if (IsLauncherPerfConfigDrifted(launcherCfgPath, options))
+            {
+                driftItems.Add("local.thebazaar.bazaarlauncher.cfg");
+            }
+        }
+
+        return driftItems.Count > 0;
+    }
+
+    /// <summary>
+    /// 启动前静默自检：仅当已勾选的性能调优项尚未落盘或发生漂移时自动执行 ApplyAsync（严格保留首次原版 SHA-256 备份）。
+    /// </summary>
+    public async Task<PerformanceOperationResult> EnsureAppliedIfNeededAsync(
+        string gameDir,
+        PerformanceTuningOptions options,
+        Action<string>? log = null)
+    {
+        if (!NeedsApply(gameDir, options, out List<string> driftItems))
+        {
+            return new PerformanceOperationResult
+            {
+                Success = true,
+                LaunchArgumentsPreview = BuildFullLaunchArgsPreview(options),
+                Summary = "所有已启用的性能调优配置均已生效，无需重复写入。"
+            };
+        }
+
+        log?.Invoke($"[性能调优] 启动前检测到未生效配置项（{string.Join(", ", driftItems)}），正在自动备份并安全应用性能调优...");
+        return await ApplyAsync(gameDir, options, log);
+    }
+
+    /// <summary>
+    /// 若本地发布包或编译产物中存在 BepInEx 预加载补丁 BazaarPerfPreloader.dll，
+    /// 则按 SHA-256 差异自动同步到 &lt;游戏目录&gt;\BepInEx\patchers\BazaarPerfPreloader.dll（缺失或占用时安全跳过，不阻断启动）。
+    /// </summary>
+    public static bool SyncPreloaderIfAvailable(string gameDir, Action<string>? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            return false;
+        }
+
+        string bepInExDir = Path.Combine(gameDir, "BepInEx");
+        if (!Directory.Exists(bepInExDir))
+        {
+            return false;
+        }
+
+        string? sourcePath = LocatePreloaderAssembly();
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string patchersDir = Path.Combine(bepInExDir, "patchers");
+            Directory.CreateDirectory(patchersDir);
+            string targetPath = Path.Combine(patchersDir, "BazaarPerfPreloader.dll");
+
+            if (File.Exists(targetPath))
+            {
+                string srcSha = UpdateSyncService.ComputeFileSha256(sourcePath);
+                string dstSha = UpdateSyncService.ComputeFileSha256(targetPath);
+                if (string.Equals(srcSha, dstSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            AtomicFileWriter.CopyFileAtomic(sourcePath, targetPath);
+            log?.Invoke($"[性能调优] 已同步 BepInEx 预加载器补丁至 {targetPath}。");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[警告] 同步 BazaarPerfPreloader.dll 失败（已跳过，不影响启动）：{ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 纯净官方原版模式或一键还原时移除 BepInEx\patchers\BazaarPerfPreloader.dll，
+    /// 避免 Preloader 在插件 Enabled=false 生效前仍对游戏程序集执行内存 IL 改写。
+    /// </summary>
+    public static bool RemovePreloaderIfPresent(string gameDir, Action<string>? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            return false;
+        }
+
+        string targetPath = Path.Combine(gameDir, "BepInEx", "patchers", "BazaarPerfPreloader.dll");
+        if (!File.Exists(targetPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            FileAttributes attrs = File.GetAttributes(targetPath);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(targetPath, attrs & ~FileAttributes.ReadOnly);
+            }
+            File.Delete(targetPath);
+            log?.Invoke("[还原] 已移除 BepInEx 预加载器补丁：BepInEx\\patchers\\BazaarPerfPreloader.dll（确保纯净官方原版无内存 IL 改写）。");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[警告] 移除 BazaarPerfPreloader.dll 失败（请确认游戏进程已关闭）：{ex.Message}");
+            return false;
+        }
+    }
+
+    private static string? LocatePreloaderAssembly()
+    {
+        var roots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddAncestors(string? start)
+        {
+            if (string.IsNullOrWhiteSpace(start)) return;
+            string cur = Path.GetFullPath(start);
+            for (int depth = 0; depth < 7; depth++)
+            {
+                if (seen.Add(cur))
+                {
+                    roots.Add(cur);
+                }
+
+                string? parent = Directory.GetParent(cur)?.FullName;
+                if (string.IsNullOrWhiteSpace(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+
+        AddAncestors(AppContext.BaseDirectory);
+        AddAncestors(Environment.CurrentDirectory);
+
+        string[] relativeCandidates =
+        {
+            @"patchers\BazaarPerfPreloader.dll",
+            @"BepInEx\patchers\BazaarPerfPreloader.dll",
+            @"dist\patchers\BazaarPerfPreloader.dll",
+            @"dist\client\BepInEx\patchers\BazaarPerfPreloader.dll",
+            @"src\BazaarPerfPreloader\bin\Release\net472\BazaarPerfPreloader.dll",
+            @"src\BazaarPerfPreloader\bin\Release\netstandard2.1\BazaarPerfPreloader.dll",
+            @"src\BazaarPerfPreloader\bin\Release\netstandard2.0\BazaarPerfPreloader.dll",
+            @"src\BazaarPerfPreloader\bin\Debug\net472\BazaarPerfPreloader.dll",
+            @"src\BazaarPerfPreloader\bin\Debug\netstandard2.1\BazaarPerfPreloader.dll"
+        };
+
+        foreach (string root in roots)
+        {
+            foreach (string rel in relativeCandidates)
+            {
+                string full = Path.Combine(root, rel);
+                if (File.Exists(full))
+                {
+                    return full;
+                }
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -265,6 +479,11 @@ public sealed class PerformanceTunerService
                 doc.SaveAtomic(launcherCfgPath);
                 result.AppliedItems.Add("已将 BazaarLauncher [General] Enabled 设为 false（停用自建服补丁）");
                 log?.Invoke("[还原] 已停用 BazaarLauncher（Enabled = false），恢复纯净官方原版行为。");
+            }
+
+            if (RemovePreloaderIfPresent(gameDir, log))
+            {
+                result.AppliedItems.Add("已移除 BepInEx 预加载器补丁（BepInEx\\patchers\\BazaarPerfPreloader.dll）");
             }
         }
 
@@ -366,6 +585,136 @@ public sealed class PerformanceTunerService
         AtomicFileWriter.WriteAllTextAtomic(manifestPath, json, Utf8NoBom);
     }
 
+    private static List<(string Key, string Value)> BuildBootConfigUpdates(PerformanceTuningOptions options)
+    {
+        var updates = new List<(string Key, string Value)>
+        {
+            ("gc-max-time-slice", Math.Clamp(options.GcMaxTimeSliceMs, 1, 10).ToString()),
+            ("job-worker-count", Math.Clamp(options.JobWorkerCount, 2, 16).ToString())
+        };
+
+        if (options.EnableNativeGfxJobs)
+        {
+            updates.Add(("gfx-enable-native-gfx-jobs", "1"));
+        }
+
+        if (options.TuneNativeMemoryAllocators)
+        {
+            updates.Add(("memorysetup-main-allocator-block-size", "16777216"));
+            updates.Add(("memorysetup-thread-allocator-block-size", "8388608"));
+            updates.Add(("memorysetup-temp-allocator-size-main", "8388608"));
+            updates.Add(("memorysetup-temp-allocator-size-gfx", "4194304"));
+        }
+
+        return updates;
+    }
+
+    private static bool IsBootConfigDrifted(string bootConfigPath, PerformanceTuningOptions options)
+    {
+        try
+        {
+            string raw = File.ReadAllText(bootConfigPath, Encoding.UTF8);
+            var existing = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rawLine in raw.Replace("\r\n", "\n").Split('\n'))
+            {
+                int eq = rawLine.IndexOf('=');
+                if (eq > 0)
+                {
+                    existing[rawLine[..eq].Trim()] = rawLine[(eq + 1)..].Trim();
+                }
+            }
+
+            foreach ((string key, string expected) in BuildBootConfigUpdates(options))
+            {
+                if (!existing.TryGetValue(key, out string? actual) ||
+                    !string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsAddressablesDrifted(string settingsJsonPath)
+    {
+        try
+        {
+            string raw = File.ReadAllText(settingsJsonPath, Encoding.UTF8);
+            JsonNode? root = JsonNode.Parse(raw);
+            if (root is not JsonObject obj)
+            {
+                return true;
+            }
+
+            bool disableCatalog = obj["m_DisableCatalogUpdateOnStart"]?.GetValue<bool>() ?? false;
+            bool logExceptions = obj["m_LogResourceManagerExceptions"]?.GetValue<bool>() ?? true;
+            return !disableCatalog || logExceptions;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsBepInExLoggingDrifted(string bepInExCfgPath)
+    {
+        if (!File.Exists(bepInExCfgPath))
+        {
+            return true;
+        }
+
+        try
+        {
+            IniDocument doc = IniDocument.LoadOrEmpty(bepInExCfgPath);
+            string? consoleEnabled = doc.GetValue("Logging.Console", "Enabled");
+            string? diskLevels = doc.GetValue("Logging.Disk", "LogLevels");
+            string? unityListen = doc.GetValue("Logging", "UnityLogListening");
+
+            return !string.Equals(consoleEnabled?.Trim(), "false", StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(diskLevels?.Trim(), "Fatal, Error", StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(unityListen?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsLauncherPerfConfigDrifted(string launcherCfgPath, PerformanceTuningOptions options)
+    {
+        if (!File.Exists(launcherCfgPath))
+        {
+            return true;
+        }
+
+        try
+        {
+            IniDocument doc = IniDocument.LoadOrEmpty(launcherCfgPath);
+            int fgFps = options.MaxForegroundFps is 0 or 60 or 90 or 120
+                ? options.MaxForegroundFps
+                : Math.Clamp(options.MaxForegroundFps, 0, 240);
+            int bgFps = Math.Clamp(options.BackgroundFps, 0, 120);
+
+            string expectedLazy = options.LazyLoadCosmetics ? "true" : "false";
+            string expectedVfx = options.ReduceHighConcurrencyVfx ? "true" : "false";
+
+            return !string.Equals(doc.GetValue("Performance", "MaxForegroundFps")?.Trim(), fgFps.ToString(), StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(doc.GetValue("Performance", "BackgroundFps")?.Trim(), bgFps.ToString(), StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(doc.GetValue("Performance", "LazyLoadCosmetics")?.Trim(), expectedLazy, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(doc.GetValue("Performance", "ReduceHighConcurrencyVfx")?.Trim(), expectedVfx, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     private static void ApplyBootConfigOptimization(string bootConfigPath, PerformanceTuningOptions options)
     {
         string raw = File.ReadAllText(bootConfigPath, Encoding.UTF8);
@@ -383,23 +732,7 @@ public sealed class PerformanceTunerService
             }
         }
 
-        var updates = new List<(string Key, string Value)>
-        {
-            ("gc-max-time-slice", Math.Clamp(options.GcMaxTimeSliceMs, 1, 10).ToString()),
-            ("job-worker-count", Math.Clamp(options.JobWorkerCount, 2, 16).ToString())
-        };
-
-        if (options.EnableNativeGfxJobs)
-        {
-            updates.Add(("gfx-enable-native-gfx-jobs", "1"));
-        }
-
-        if (options.TuneNativeMemoryAllocators)
-        {
-            updates.Add(("memorysetup-main-allocator-block-size", "16777216"));
-            updates.Add(("memorysetup-thread-allocator-block-size", "8388608"));
-            updates.Add(("memorysetup-temp-allocator-size-main", "8388608"));
-        }
+        var updates = BuildBootConfigUpdates(options);
 
         foreach ((string key, string value) in updates)
         {
@@ -471,9 +804,9 @@ public sealed class PerformanceTunerService
 
         doc.SetValue("Performance", "MaxForegroundFps", fgFps.ToString(), new[]
         {
-            "## 前台游玩帧率上限（建议 60 省电稳帧；支持 60/90/120，0 = 不额外限制跟随游戏原版）。",
+            "## 前台游玩帧率上限（0 = 自动对齐显示器刷新率并启用硬件 VSync，推荐；支持手动固定 60/90/120）。",
             "# Setting type: Int32",
-            "# Default value: 60"
+            "# Default value: 0"
         });
         doc.SetValue("Performance", "BackgroundFps", bgFps.ToString(), new[]
         {

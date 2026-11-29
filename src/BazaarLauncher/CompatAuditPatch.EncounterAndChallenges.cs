@@ -28,6 +28,8 @@ namespace BazaarLauncher;
 internal static partial class CompatAuditPatch
 {
     // ── 12. EncounterController 子事件 / EncounterStep 立绘与 Tooltip 补全 (#19) ──
+    private static Func<object, ICard> _tipDataGetCardInstanceDelegate;
+    private static Func<object, ITCard> _tipDataGetCardTemplateDelegate;
 
     private static void PatchEncounterController(SafeHarmonyPatcher patcher)
     {
@@ -136,6 +138,9 @@ internal static partial class CompatAuditPatch
             var tipDataType = GameInspector.FindTypeSafe("TheBazaar.Tooltips.CardTooltipData");
             if (tipDataType != null)
             {
+                _tipDataGetCardInstanceDelegate = GameInspector.CompileInstanceGetter<ICard>(tipDataType, "CardInstance");
+                _tipDataGetCardTemplateDelegate = GameInspector.CompileInstanceGetter<ITCard>(tipDataType, "CardTemplate");
+
                 var getTitleMethod = AccessTools.Method(tipDataType, "GetTitle", Type.EmptyTypes);
                 if (getTitleMethod != null)
                 {
@@ -824,6 +829,7 @@ internal static partial class CompatAuditPatch
     private static ITCard ResolveCardTemplateById(Guid templateId)
     {
         if (templateId == Guid.Empty) return null;
+        if (GameInspector.GetDataCardById(templateId) is ITCard fastTpl) return fastTpl;
         try
         {
             if (_encDataGetStaticMethod == null)
@@ -1332,13 +1338,15 @@ internal static partial class CompatAuditPatch
 
     private static void CardTooltipGetTitlePostfix(object __instance, ref string __result)
     {
+        if (__instance == null || !string.IsNullOrWhiteSpace(__result)) return;
         try
         {
-            if (__instance == null || !string.IsNullOrWhiteSpace(__result)) return;
+            ICard cardInst = _tipDataGetCardInstanceDelegate != null
+                ? _tipDataGetCardInstanceDelegate(__instance)
+                : GameInspector.GetMember(__instance, "CardInstance") as ICard;
+            if (cardInst == null) return;
 
-            var cardInst = GameInspector.GetMember(__instance, "CardInstance");
-            if (cardInst == null || GameInspector.GetMember(cardInst, "Type") is not ECardType cardType)
-                return;
+            ECardType cardType = cardInst.Type;
             if (cardType != ECardType.EncounterStep
                 && cardType != ECardType.EventEncounter
                 && cardType != ECardType.PedestalEncounter)
@@ -1346,7 +1354,9 @@ internal static partial class CompatAuditPatch
                 return;
             }
 
-            var tpl = GameInspector.GetMember(__instance, "CardTemplate") as ITCard;
+            var tpl = _tipDataGetCardTemplateDelegate != null
+                ? _tipDataGetCardTemplateDelegate(__instance)
+                : GameInspector.GetMember(__instance, "CardTemplate") as ITCard;
             string title = ResolveTemplateTitleZh(tpl);
             if (string.IsNullOrWhiteSpace(title))
             {
@@ -1375,14 +1385,17 @@ internal static partial class CompatAuditPatch
 
     private static void CardTooltipRenderPassiveEffectsPostfix(object controller, object tooltipData)
     {
+        if (tooltipData == null || _tooltipCtrlRenderPassiveMethod == null || !IsUnityObjectAlive(controller))
+            return;
         try
         {
-            if (!IsUnityObjectAlive(controller) || tooltipData == null || _tooltipCtrlRenderPassiveMethod == null)
-                return;
+            // 悬停普通 Item / Skill 卡时通过预编译委托 + ICard.Type 零反射、零装箱 O(1) 立即早退
+            ICard cardInst = _tipDataGetCardInstanceDelegate != null
+                ? _tipDataGetCardInstanceDelegate(tooltipData)
+                : GameInspector.GetMember(tooltipData, "CardInstance") as ICard;
+            if (cardInst == null) return;
 
-            var cardInst = GameInspector.GetMember(tooltipData, "CardInstance");
-            if (cardInst == null || GameInspector.GetMember(cardInst, "Type") is not ECardType cardType)
-                return;
+            ECardType cardType = cardInst.Type;
 
             // 仅对事件/基座/子步骤生效；战斗怪物的 Description 本身故意为空，由怪物盘面渲染器负责展示
             if (cardType != ECardType.EncounterStep
@@ -1392,7 +1405,9 @@ internal static partial class CompatAuditPatch
                 return;
             }
 
-            var tpl = GameInspector.GetMember(tooltipData, "CardTemplate") as ITCard;
+            var tpl = _tipDataGetCardTemplateDelegate != null
+                ? _tipDataGetCardTemplateDelegate(tooltipData)
+                : GameInspector.GetMember(tooltipData, "CardTemplate") as ITCard;
             if (tpl == null) return;
 
             var loc = GameInspector.GetMember(tpl, "Localization");
@@ -1404,7 +1419,7 @@ internal static partial class CompatAuditPatch
             string fallbackDesc = ResolveTemplateDescriptionZh(tpl);
             if (string.IsNullOrWhiteSpace(fallbackDesc))
             {
-                Guid curTplId = GameInspector.GetMember(cardInst, "TemplateId") is Guid g ? g : Guid.Empty;
+                Guid curTplId = cardInst.TemplateId;
                 string parentTitle;
                 string parentDesc;
                 Guid parentTplId;

@@ -105,7 +105,7 @@ public sealed class SocialAndReplayService : ISocialAndReplaySink
             return; // 沙盒模式绝不上榜
 
         string aid = NormalizeKey(submission.AccountId);
-        string hero = string.IsNullOrWhiteSpace(submission.Hero) ? "Vanessa" : submission.Hero.Trim();
+        string hero = string.IsNullOrWhiteSpace(submission.Hero) ? "Vanessa" : LeaderboardEndpoints.NormalizeHeroKey(submission.Hero);
         // D6-P1-11：使用确定性 runKey（优先真 RunId，兜底确定性键），彻底废除 DateTime.UtcNow.Ticks 重复刷榜
         string runKey = !string.IsNullOrWhiteSpace(submission.RunId)
             ? submission.RunId.Trim()
@@ -155,7 +155,7 @@ public sealed class SocialAndReplayService : ISocialAndReplaySink
                                   rawSeasonOrDate.Equals("all", StringComparison.OrdinalIgnoreCase) ||
                                   rawSeasonOrDate.Equals("S1", StringComparison.OrdinalIgnoreCase))
                     ? "2"
-                    : rawSeasonOrDate;
+                    : rawSeasonOrDate.ToLowerInvariant();
                 boardKeys.Add($"season:{rSeason}:ranked");
                 break;
         }
@@ -285,7 +285,7 @@ public static class SocialEndpoints
         var raw = typeof(SocialEndpoints).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(SocialEndpoints).Assembly.GetName().Version?.ToString(3)
-            ?? "15.6.0";
+            ?? "15.7.0";
         int plusIdx = raw.IndexOf('+');
         return plusIdx > 0 ? raw[..plusIdx] : raw;
     }
@@ -528,11 +528,15 @@ public static class SocialEndpoints
             if (!await SseEventHub.TryWriteRawAsync(ctx.Response, ": connected\n\n", ct))
                 return;
 
-            // 若携带 Last-Event-ID / sinceId，从 SQLite 补发断线期间遗漏的聊天与播报
+            // 若携带 Last-Event-ID / sinceId，从 SQLite 补发断线期间遗漏的聊天与播报（房间范围同时补发 lobby 与 spectate 频道）
             if (sinceId > 0)
             {
                 var missed = resolvedLobbyId != null
                     ? db.QueryChatMessages("lobby", resolvedLobbyId, sinceId, 50)
+                        .Concat(db.QueryChatMessages("spectate", resolvedLobbyId, sinceId, 50))
+                        .OrderBy(x => x.Id)
+                        .Take(80)
+                        .ToList()
                     : db.QueryChatMessages("global", "global", sinceId, 50)
                         .Concat(db.QuerySystemAnnouncements(sinceId, 30))
                         .OrderBy(x => x.Id)

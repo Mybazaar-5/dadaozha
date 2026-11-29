@@ -37,7 +37,7 @@ CATALOG_MAGIC_V2 = 0x0DE38942
 DEFAULT_CATALOG = pathlib.Path(
     os.environ.get("BAZAAR_CATALOG_BIN", r"./catalog.bin")
 )
-DEFAULT_CARDS_JSON = pathlib.Path(r"./dist/data/cards.json")
+DEFAULT_CARDS_JSON: pathlib.Path | None = None
 DEFAULT_DB = pathlib.Path(r"./dist/data/GameData.db")
 DEFAULT_RE_STRINGS = pathlib.Path(r"./re/strings")
 DEFAULT_OUT = pathlib.Path(r"./dist/data/valid_card_ids.json")
@@ -107,15 +107,15 @@ def load_re_strings(re_dir: pathlib.Path) -> set[str]:
 
 
 def load_cards_merged(
-    cards_json_path: pathlib.Path, db_path: pathlib.Path
+    cards_json_path: pathlib.Path | None, db_path: pathlib.Path
 ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
     """
-    合并加载 cards.json 与 GameData.db 中的全部卡牌，以 GameData.db（运行时权威表）优先覆盖同 ID。
+    以单一权威 GameData.db 为主加载全部卡牌（可选叠加显式传入的 --cards-json）。
     """
     merged: dict[str, dict[str, Any]] = {}
     stats = {"cards_json": 0, "game_data_db": 0}
 
-    if cards_json_path.is_file():
+    if cards_json_path is not None and cards_json_path.is_file():
         payload = json.loads(cards_json_path.read_text(encoding="utf-8"))
         if isinstance(payload, dict):
             card_list = next(iter(payload.values()), [])

@@ -62,6 +62,7 @@ public static class RunSnapshotSerializer
         public string? ActiveEncounterCardInstanceId { get; set; }
         public uint RerollCost { get; set; } = 2;
         public uint? BaseRerollCost { get; set; }
+        public bool FreeFirstShopRerollPending { get; set; }
         public uint RerollsRemaining { get; set; } = 3;
         public List<string> SelectionSet { get; set; } = new();
         public SelectionRulesSnapshotDto SelectionRules { get; set; } = new();
@@ -74,6 +75,8 @@ public static class RunSnapshotSerializer
         public int PendingEncounterExitXp { get; set; }
         public bool GainedHourXpThisHour { get; set; }
         public bool GainedAdvanceHourXpThisHour { get; set; }
+        public uint? HourStartEffectsDispatchedDay { get; set; }
+        public uint? HourStartEffectsDispatchedHour { get; set; }
         public int SelectionsMadeInCurrentContext { get; set; }
         public int? CurrentMaxSelections { get; set; }
         public Dictionary<string, int> ActiveShelfDiscounts { get; set; } = new();
@@ -439,6 +442,7 @@ public static class RunSnapshotSerializer
             ActiveEncounterCardInstanceId = run.ActiveEncounterCardInstanceId,
             RerollCost = run.RerollCost,
             BaseRerollCost = run.BaseRerollCost,
+            FreeFirstShopRerollPending = run.FreeFirstShopRerollPending,
             RerollsRemaining = run.RerollsRemaining,
             SelectionSet = new List<string>(run.SelectionSet),
             SelectionRules = ToRulesDto(run.SelectionRules),
@@ -450,6 +454,8 @@ public static class RunSnapshotSerializer
             PendingEncounterExitXp = Math.Max(0, run.PendingEncounterExitXp),
             GainedHourXpThisHour = run.GainedHourXpThisHour,
             GainedAdvanceHourXpThisHour = run.GainedAdvanceHourXpThisHour,
+            HourStartEffectsDispatchedDay = run.HourStartEffectsDispatchedFor?.Day,
+            HourStartEffectsDispatchedHour = run.HourStartEffectsDispatchedFor?.Hour,
             SelectionsMadeInCurrentContext = run.SelectionsMadeInCurrentContext,
             CurrentMaxSelections = run.CurrentMaxSelections,
             PendingClearExpeditionAfterLoot = run.PendingClearExpeditionAfterLoot,
@@ -772,6 +778,7 @@ public static class RunSnapshotSerializer
             ExclusionSetInitialized = dto.ExclusionSetInitialized,
             RerollCost = dto.RerollCost,
             BaseRerollCost = dto.BaseRerollCost,
+            FreeFirstShopRerollPending = dto.FreeFirstShopRerollPending,
             RerollsRemaining = dto.RerollsRemaining,
             UnlockedSlots = dto.UnlockedSlots == 0 ? (ushort)0b00_0111_1000 : dto.UnlockedSlots,
             PendingLevelUps = restoredPendingLevelUps,
@@ -779,6 +786,9 @@ public static class RunSnapshotSerializer
             PendingEncounterExitXp = Math.Max(0, dto.PendingEncounterExitXp),
             GainedHourXpThisHour = dto.GainedHourXpThisHour,
             GainedAdvanceHourXpThisHour = dto.GainedAdvanceHourXpThisHour,
+            HourStartEffectsDispatchedFor = dto.HourStartEffectsDispatchedDay.HasValue && dto.HourStartEffectsDispatchedHour.HasValue
+                ? (dto.HourStartEffectsDispatchedDay.Value, dto.HourStartEffectsDispatchedHour.Value)
+                : null,
             SelectionsMadeInCurrentContext = Math.Max(0, dto.SelectionsMadeInCurrentContext),
             CurrentMaxSelections = dto.CurrentMaxSelections.HasValue ? Math.Max(1, dto.CurrentMaxSelections.Value) : null,
             StartSelectionDone = dto.StartSelectionDone,
@@ -962,6 +972,11 @@ public static class RunSnapshotSerializer
                 run.OpponentAttributes[EPlayerAttributeType.Gold] = 0;
             if (!run.OpponentAttributes.TryGetValue(EPlayerAttributeType.Income, out int oppInc) || oppInc <= 0)
                 run.OpponentAttributes[EPlayerAttributeType.Income] = 5;
+        }
+        else if (run.State is not (ERunState.Combat or ERunState.PVPCombat))
+        {
+            // 非战斗态且快照未保存对手属性时，显式清空默认初始化的 15 个假对手属性以保证往返幂等性
+            run.OpponentAttributes.Clear();
         }
 
         if (dto.CurrentPvpOpponent != null)
@@ -1323,72 +1338,249 @@ public static class RunSnapshotSerializer
     }
 
     /// <summary>
-    /// 将服务端 CardEntry（含 CoreCard 动态附魔/光环重算后的 HiddenTags 与权威槽位）转换为客户端消费的 SimUpdateCard。
-    /// 当 <paramref name="omitPlacement"/> 为 true 时（本帧存在对该现存卡的 GameSimEventCardMoved），
-    /// 将 Placement 置 null，避免 Data.UpdateFromGameSimAsync 提前覆写坐标导致观战态吞掉 ProcessCardMovedEvents 移位动画。
+    /// 按 CoreCard 状态版本号缓存解析后的 HiddenTags（消除每卡每包重复 Enum.TryParse）。
+    /// 返回的只读集合不可被调用方原地修改。
     /// </summary>
-    public static SimUpdateCard ToSimCard(
-        RunState.CardEntry c,
-        bool clearPendingForceSync = false,
-        bool omitPlacement = false)
+    internal static HashSet<EHiddenTag>? ResolveWireHiddenTagsCached(RunState.CardEntry c)
     {
-        ArgumentNullException.ThrowIfNull(c);
-
-        HashSet<EHiddenTag>? hiddenTags = null;
-        if (c.CoreCard != null &&
-            (c.CoreCard.Template.HiddenTags.Count > 0 ||
-             !string.IsNullOrEmpty(c.CoreCard.Enchantment) ||
-             c.CoreCard.IsTiny ||
-             c.CoreCard.ActiveAbilities.Count > 0))
+        var core = c.CoreCard;
+        if (core != null &&
+            (core.Template.HiddenTags.Count > 0 ||
+             !string.IsNullOrEmpty(core.Enchantment) ||
+             core.IsTiny ||
+             core.ActiveAbilities.Count > 0))
         {
-            var resolved = new HashSet<EHiddenTag>();
-            foreach (string rawHt in c.CoreCard.GetAllHiddenTags())
+            int attrVer = core.AttributeVersion;
+            int abCount = core.ActiveAbilities.Count;
+            bool isTiny = core.IsTiny;
+            if (c.CachedWireHiddenTagsVersion == attrVer
+                && c.CachedWireHiddenTagsAbilityCount == abCount
+                && c.CachedWireHiddenTagsIsTiny == isTiny
+                && string.Equals(c.CachedWireHiddenTagsEnchantment, core.Enchantment, StringComparison.Ordinal))
             {
-                if (Enum.TryParse<EHiddenTag>(rawHt, true, out var parsedHt))
-                    resolved.Add(parsedHt);
+                return c.CachedWireHiddenTags;
             }
-            if (resolved.Count > 0)
-                hiddenTags = resolved;
-        }
-        else if (c.HiddenTags.Count > 0)
-        {
-            hiddenTags = new HashSet<EHiddenTag>(c.HiddenTags);
+
+            HashSet<EHiddenTag>? resolved = null;
+            foreach (string rawHt in core.GetAllHiddenTags())
+            {
+                if (RunState.HiddenTagLookup.TryGetValue(rawHt, out var parsedHt))
+                {
+                    resolved ??= new HashSet<EHiddenTag>();
+                    resolved.Add(parsedHt);
+                }
+            }
+            c.CachedWireHiddenTagsVersion = attrVer;
+            c.CachedWireHiddenTagsAbilityCount = abCount;
+            c.CachedWireHiddenTagsIsTiny = isTiny;
+            c.CachedWireHiddenTagsEnchantment = core.Enchantment;
+            c.CachedWireHiddenTags = resolved;
+            return resolved;
         }
 
-        var delta = new SimUpdateCard
+        return c.HiddenTags.Count > 0 ? c.HiddenTags : null;
+    }
+
+    internal static RunState.EmittedWireCardState CaptureWireStateFromSnapshot(RunState.CardEntry c)
+    {
+        var state = new RunState.EmittedWireCardState
         {
-            InstanceId = c.InstanceId,
-            Enchantment = c.Enchantment,
+            TemplateId = c.TemplateId,
             Size = c.Size,
             Tier = c.Tier,
+            Enchantment = c.Enchantment,
             State = c.State,
-            Tags = c.Tags.Count > 0 ? new HashSet<ECardTag>(c.Tags) : null,
-            HiddenTags = hiddenTags,
-            Heroes = c.Heroes.Count > 0 ? new HashSet<EHero>(c.Heroes) : null,
-            Placement = omitPlacement
-                ? null
-                : new CardDeltaPlacement
-                {
-                    Owner = c.Owner,
-                    Socket = c.Socket,
-                    Section = c.Section,
-                },
+            Owner = c.Owner,
+            Section = c.Section,
+            Socket = c.Socket,
         };
-        // P1-11：若上次已下发的属性键集合中有键已从当前 Attributes 移除，发射 EAttributeDeltaType.Delete 消除客户端 0 值幽灵宝石/价签
+        foreach (var h in c.Heroes) state.Heroes.Add(h);
+        foreach (var t in c.Tags) state.Tags.Add(t);
+        foreach (var ht in c.HiddenTags) state.HiddenTags.Add(ht);
+        foreach (var kv in c.Attributes) state.Attributes[kv.Key] = kv.Value;
+        return state;
+    }
+
+    private static bool SetsEqual<T>(HashSet<T>? a, HashSet<T>? b)
+    {
+        int countA = a?.Count ?? 0;
+        int countB = b?.Count ?? 0;
+        if (countA != countB) return false;
+        if (countA == 0) return true;
+        return a!.SetEquals(b!);
+    }
+
+    /// <summary>
+    /// P0-1：对比当前 CardEntry 与上次已下发的值级摘要，判断是否存在任意字段/属性/标签/定位变化。
+    /// </summary>
+    public static bool HasWireCardChanged(RunState.CardEntry c, bool omitPlacement = false)
+    {
+        ArgumentNullException.ThrowIfNull(c);
+        var prev = c.LastEmittedWireState;
+        if (prev == null) return true;
+        if (c.PendingForceSyncAttributes.Count > 0) return true;
+
+        if (c.TemplateId != prev.TemplateId
+            || c.Size != prev.Size
+            || c.Tier != prev.Tier
+            || c.Enchantment != prev.Enchantment
+            || c.State != prev.State)
+        {
+            return true;
+        }
+
+        if (!omitPlacement &&
+            (c.Owner != prev.Owner || c.Section != prev.Section || c.Socket != prev.Socket))
+        {
+            return true;
+        }
+
+        if (c.Attributes.Count != prev.Attributes.Count) return true;
+        foreach (var kv in c.Attributes)
+        {
+            if (!prev.Attributes.TryGetValue(kv.Key, out int oldVal) || oldVal != kv.Value)
+                return true;
+        }
+
         if (c.LastEmittedAttributeKeys != null)
         {
             foreach (var prevKey in c.LastEmittedAttributeKeys)
             {
-                if (!c.Attributes.ContainsKey(prevKey) && !c.PendingForceSyncAttributes.ContainsKey(prevKey))
+                if (!c.Attributes.ContainsKey(prevKey))
+                    return true;
+            }
+        }
+
+        if (!SetsEqual(c.Tags, prev.Tags)) return true;
+        if (!SetsEqual(c.Heroes, prev.Heroes)) return true;
+        var resolvedHidden = ResolveWireHiddenTagsCached(c);
+        if (!SetsEqual(resolvedHidden, prev.HiddenTags)) return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// 将服务端 CardEntry（含 CoreCard 动态附魔/光环重算后的 HiddenTags 与权威槽位）转换为客户端消费的 SimUpdateCard。
+    /// 当 <paramref name="omitPlacement"/> 为 true 时（本帧存在对该现存卡的 GameSimEventCardMoved），
+    /// 将 Placement 置 null，避免 Data.UpdateFromGameSimAsync 提前覆写坐标导致观战态吞掉 ProcessCardMovedEvents 移位动画。
+    /// 当 <paramref name="incrementalDiff"/> 为 true 且该卡存在 <see cref="RunState.CardEntry.LastEmittedWireState"/> 时，
+    /// 仅下发实际变化的字段与属性差分（100% 对齐客户端 DataExtensions.Update 的 null 跳过语义）。
+    /// </summary>
+    public static SimUpdateCard ToSimCard(
+        RunState.CardEntry c,
+        bool clearPendingForceSync = false,
+        bool omitPlacement = false,
+        bool incrementalDiff = false)
+    {
+        ArgumentNullException.ThrowIfNull(c);
+
+        var resolvedHidden = ResolveWireHiddenTagsCached(c);
+        var lastWire = c.LastEmittedWireState;
+        var prev = incrementalDiff ? lastWire : null;
+        SimUpdateCard delta;
+
+        if (prev == null)
+        {
+            // P1-6：全量分支若上次已下发的 Tags/HiddenTags/Heroes 非空而当前已清空，必须显式下发空集而非 null，避免客户端 DataExtensions.Update 跳过导致幽灵标签永久残留
+            delta = new SimUpdateCard
+            {
+                InstanceId = c.InstanceId,
+                Enchantment = c.Enchantment,
+                Size = c.Size,
+                Tier = c.Tier,
+                State = c.State,
+                Tags = c.Tags.Count > 0
+                    ? new HashSet<ECardTag>(c.Tags)
+                    : (lastWire?.Tags is { Count: > 0 } ? new HashSet<ECardTag>() : null),
+                HiddenTags = resolvedHidden is { Count: > 0 }
+                    ? new HashSet<EHiddenTag>(resolvedHidden)
+                    : (lastWire?.HiddenTags is { Count: > 0 } ? new HashSet<EHiddenTag>() : null),
+                Heroes = c.Heroes.Count > 0
+                    ? new HashSet<EHero>(c.Heroes)
+                    : (lastWire?.Heroes is { Count: > 0 } ? new HashSet<EHero>() : null),
+                Placement = omitPlacement
+                    ? null
+                    : new CardDeltaPlacement
+                    {
+                        Owner = c.Owner,
+                        Socket = c.Socket,
+                        Section = c.Section,
+                    },
+            };
+            // P1-11：若上次已下发的属性键集合中有键已从当前 Attributes 移除，发射 EAttributeDeltaType.Delete 消除客户端 0 值幽灵宝石/价签
+            if (c.LastEmittedAttributeKeys != null)
+            {
+                foreach (var prevKey in c.LastEmittedAttributeKeys)
                 {
-                    delta.Attributes[prevKey] = new AttributeDelta { DeltaType = EAttributeDeltaType.Delete, Value = 0 };
+                    if (!c.Attributes.ContainsKey(prevKey) && !c.PendingForceSyncAttributes.ContainsKey(prevKey))
+                    {
+                        delta.Attributes[prevKey] = new AttributeDelta { DeltaType = EAttributeDeltaType.Delete, Value = 0 };
+                    }
+                }
+            }
+            foreach (var kv in c.Attributes)
+            {
+                delta.Attributes[kv.Key] = new AttributeDelta { DeltaType = EAttributeDeltaType.Update, Value = kv.Value };
+            }
+        }
+        else
+        {
+            bool placementChanged = !omitPlacement
+                && (c.Owner != prev.Owner || c.Section != prev.Section || c.Socket != prev.Socket);
+            bool tagsChanged = !SetsEqual(c.Tags, prev.Tags);
+            bool hiddenChanged = !SetsEqual(resolvedHidden, prev.HiddenTags);
+            bool heroesChanged = !SetsEqual(c.Heroes, prev.Heroes);
+
+            delta = new SimUpdateCard
+            {
+                InstanceId = c.InstanceId,
+                Enchantment = (c.Enchantment != prev.Enchantment && c.Enchantment.HasValue) ? c.Enchantment : null,
+                Size = c.Size != prev.Size ? c.Size : null,
+                Tier = c.Tier != prev.Tier ? c.Tier : null,
+                State = c.State,
+                Tags = tagsChanged ? new HashSet<ECardTag>(c.Tags) : null,
+                HiddenTags = hiddenChanged
+                    ? (resolvedHidden != null ? new HashSet<EHiddenTag>(resolvedHidden) : new HashSet<EHiddenTag>())
+                    : null,
+                Heroes = heroesChanged ? new HashSet<EHero>(c.Heroes) : null,
+                Placement = placementChanged
+                    ? new CardDeltaPlacement
+                    {
+                        Owner = c.Owner,
+                        Socket = c.Socket,
+                        Section = c.Section,
+                    }
+                    : null,
+            };
+
+            foreach (var prevKv in prev.Attributes)
+            {
+                if (!c.Attributes.ContainsKey(prevKv.Key) && !c.PendingForceSyncAttributes.ContainsKey(prevKv.Key))
+                {
+                    delta.Attributes[prevKv.Key] = new AttributeDelta { DeltaType = EAttributeDeltaType.Delete, Value = 0 };
+                }
+            }
+            if (c.LastEmittedAttributeKeys != null)
+            {
+                foreach (var prevKey in c.LastEmittedAttributeKeys)
+                {
+                    if (!c.Attributes.ContainsKey(prevKey)
+                        && !c.PendingForceSyncAttributes.ContainsKey(prevKey)
+                        && !delta.Attributes.ContainsKey(prevKey))
+                    {
+                        delta.Attributes[prevKey] = new AttributeDelta { DeltaType = EAttributeDeltaType.Delete, Value = 0 };
+                    }
+                }
+            }
+            foreach (var kv in c.Attributes)
+            {
+                if (!prev.Attributes.TryGetValue(kv.Key, out int oldVal) || oldVal != kv.Value)
+                {
+                    delta.Attributes[kv.Key] = new AttributeDelta { DeltaType = EAttributeDeltaType.Update, Value = kv.Value };
                 }
             }
         }
-        foreach (var kv in c.Attributes)
-        {
-            delta.Attributes[kv.Key] = new AttributeDelta { DeltaType = EAttributeDeltaType.Update, Value = kv.Value };
-        }
+
         if (c.PendingForceSyncAttributes.Count > 0)
         {
             foreach (var kv in c.PendingForceSyncAttributes)
@@ -1407,6 +1599,34 @@ public static class RunSnapshotSerializer
                     emittedNow.Add(kv.Key);
             }
             c.LastEmittedAttributeKeys = emittedNow;
+
+            var wireState = c.LastEmittedWireState ??= new RunState.EmittedWireCardState();
+            wireState.TemplateId = c.TemplateId;
+            wireState.Size = c.Size;
+            wireState.Tier = c.Tier;
+            wireState.Enchantment = c.Enchantment;
+            wireState.State = c.State;
+            wireState.Owner = c.Owner;
+            wireState.Section = c.Section;
+            wireState.Socket = c.Socket;
+            wireState.Heroes.Clear();
+            foreach (var h in c.Heroes) wireState.Heroes.Add(h);
+            wireState.Tags.Clear();
+            foreach (var t in c.Tags) wireState.Tags.Add(t);
+            wireState.HiddenTags.Clear();
+            if (resolvedHidden != null)
+            {
+                foreach (var ht in resolvedHidden) wireState.HiddenTags.Add(ht);
+            }
+            wireState.Attributes.Clear();
+            foreach (var kv in c.Attributes) wireState.Attributes[kv.Key] = kv.Value;
+            foreach (var kv in delta.Attributes)
+            {
+                if (kv.Value.DeltaType == EAttributeDeltaType.Update)
+                    wireState.Attributes[kv.Key] = kv.Value.Value;
+                else if (kv.Value.DeltaType == EAttributeDeltaType.Delete)
+                    wireState.Attributes.Remove(kv.Key);
+            }
         }
         return delta;
     }

@@ -651,7 +651,7 @@ public sealed class Wave5B_ClientSyncAndStabilityTests : IClassFixture<Wave2CLau
             startingGold = 15,
             startingHealth = 300,
             startingIncome = 5,
-            startingExperience = 3,
+            startingExperience = 2,
             startingPrestige = 20,
             monsterLootChooseOne = true,
             selectedModIds = new[] { "bazaar-chronicles-sample" },

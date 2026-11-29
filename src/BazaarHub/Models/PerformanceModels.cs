@@ -29,7 +29,7 @@ public sealed class PerformanceTuningOptions
 
     // 5. BazaarLauncher 性能配置项（[Performance] 段）
     public bool ApplyLauncherPerfSettings { get; set; } = true;
-    public int MaxForegroundFps { get; set; } = 60;
+    public int MaxForegroundFps { get; set; } = 0;
     public int BackgroundFps { get; set; } = 20;
     public bool LazyLoadCosmetics { get; set; } = true;
     public bool ReduceHighConcurrencyVfx { get; set; } = false;
@@ -63,7 +63,7 @@ public sealed class PerformanceTuningOptions
         OptimizeAddressablesSettings = true,
         OptimizeBepInExLogging = true,
         ApplyLauncherPerfSettings = true,
-        MaxForegroundFps = 60,
+        MaxForegroundFps = 0,
         BackgroundFps = 20,
         LazyLoadCosmetics = true,
         ReduceHighConcurrencyVfx = false

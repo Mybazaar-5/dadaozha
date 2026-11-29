@@ -216,6 +216,10 @@ Console.WriteLine(
     $"GameDataHash={(string.IsNullOrEmpty(gameDataHash) ? "<empty>" : gameDataHash)}");
 
 // 4. 注册沙盒实验室桥接实现（必须在 MultiplayerEndpointModule.RegisterServices 之前注册以覆盖默认 Null 实现！）
+builder.Services.AddSingleton<ChallengeService>(sp => new ChallengeService(
+    sp.GetRequiredService<BazaarServer.Storage.Persistence>(),
+    sp.GetRequiredService<GameDataRepository>(),
+    sp.GetRequiredService<AccountStore>()));
 builder.Services.AddSingleton<ISandboxEngineBridge, SandboxEngineService>();
 MultiplayerEndpointModule.RegisterServices(builder.Services);
 
@@ -224,6 +228,15 @@ string bindHost = Environment.GetEnvironmentVariable("BAZAAR_BIND")?.Trim();
 if (string.IsNullOrEmpty(bindHost)) bindHost = "0.0.0.0";
 string port = Environment.GetEnvironmentVariable("BAZAAR_PORT") ?? "8080";
 builder.WebHost.UseUrls($"http://{bindHost}:{port}");
+// P2：显式固定 Kestrel TCP NoDelay=true 杜绝 Nagle 延迟，并延长 KeepAliveTimeout 至 5 分钟减少长思考后 TCP 重建握手
+builder.Services.Configure<Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.SocketTransportOptions>(opts =>
+{
+    opts.NoDelay = true;
+});
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(5);
+});
 
 bool isLoopbackBind = string.Equals(bindHost, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
     || string.Equals(bindHost, "localhost", StringComparison.OrdinalIgnoreCase)
@@ -246,7 +259,8 @@ catch (Exception ex) { Console.WriteLine("[startup] LoadAllFromDb failed: " + ex
 BazaarStaticDataPipeline.UseBazaarRoutePrefixStrip(app);
 app.UseRouting();
 
-// 请求日志（只记方法与路径，不记 body）
+// 请求日志（只记方法与路径，不记 body；P1-3：正常快速 200 OK 的 /commands 跳过高频同步 Console.WriteLine，慢请求/异常或显式开启 BAZAAR_VERBOSE_HTTP_LOG=1 仍完整输出）
+bool verboseHttpLog = string.Equals(Environment.GetEnvironmentVariable("BAZAAR_VERBOSE_HTTP_LOG"), "1", StringComparison.Ordinal);
 app.Use(async (ctx, next) =>
 {
     var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -254,7 +268,14 @@ app.Use(async (ctx, next) =>
     sw.Stop();
     if (!ctx.Request.Path.StartsWithSegments("/api/time"))
     {
-        Console.WriteLine($"{ctx.Request.Method,-6} {ctx.Request.Path}{ctx.Request.QueryString} -> {ctx.Response.StatusCode} ({sw.ElapsedMilliseconds} ms)");
+        bool isFastNormalCommand = !verboseHttpLog
+            && ctx.Response.StatusCode == StatusCodes.Status200OK
+            && sw.ElapsedMilliseconds < 50
+            && ctx.Request.Path.Equals("/commands", StringComparison.OrdinalIgnoreCase);
+        if (!isFastNormalCommand)
+        {
+            Console.WriteLine($"{ctx.Request.Method,-6} {ctx.Request.Path}{ctx.Request.QueryString} -> {ctx.Response.StatusCode} ({sw.ElapsedMilliseconds} ms)");
+        }
     }
 });
 
@@ -318,13 +339,16 @@ app.Lifetime.ApplicationStopping.Register(() =>
     try { persistence.FlushAllPending(); } catch { }
 });
 
-// 拦截过期的 21.5MB 静态 JSON 文件，防止旧客户端拉取过时数据
+// 拦截过期的静态 JSON 文件，防止旧客户端拉取过时数据
 var blockedLegacyJsonPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 {
     "/cards.json",
     "/monsters.json",
     "/levelups.json",
     "/gamemodes.json",
+    "/challenges.json",
+    "/seasons.json",
+    "/tooltips.json",
 };
 app.Use(async (ctx, next) =>
 {
@@ -350,21 +374,42 @@ app.UseStaticFiles(new StaticFileOptions
     DefaultContentType = "application/octet-stream",
 });
 
-// 健康检查（保持原有 ok: true 与 uptime 100% 兼容，并附带完整运行态指标摘要）
-app.MapGet("/healthz", () => Results.Json(new
+// 健康检查（保持原有 ok: true 与 uptime 100% 兼容，并附带完整运行态与卡库版本诊断摘要）
+app.MapGet("/healthz", () =>
 {
-    ok = true,
-    uptime = BazaarServerRuntimeDiagnostics.ComputeProcessUptimeSeconds(serverStartTimestamp),
-    loadedCards = cardPool.TotalCards,
-    totalTemplates = modHost.ActiveRepository.CardsById.Count,
-    enabledMods = modHost.EnabledModCount,
-    communityMods = communityModStore.Count,
-    modSetHash = modHost.ModSetHash,
-    localizationEntries = modHost.ActiveLocalization.EntryCount,
-    activeSessions = SessionRegistry.ActiveCount,
-    ghostBoards = ghostPool.Count,
-    memoryMb = Math.Round(GC.GetTotalMemory(false) / 1024d / 1024d, 2),
-}));
+    var repo = modHost.ActiveRepository;
+    int hero8Items = 0;
+    foreach (var tpl in repo.CardsById.Values)
+    {
+        if (string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && tpl.Heroes != null
+            && tpl.Heroes.Any(h => string.Equals(h, "Hero8", StringComparison.OrdinalIgnoreCase)))
+        {
+            hero8Items++;
+        }
+    }
+    string? leechesTier = repo.GetCard("8019736a-bb1e-4cbd-a3f8-2bfa9b943b6f")?.StartingTier;
+    string dbPath = Path.Combine(dataRoot, "GameData.db");
+    long? dbBytes = File.Exists(dbPath) ? new FileInfo(dbPath).Length : null;
+
+    return Results.Json(new
+    {
+        ok = true,
+        uptime = BazaarServerRuntimeDiagnostics.ComputeProcessUptimeSeconds(serverStartTimestamp),
+        loadedCards = cardPool.TotalCards,
+        totalTemplates = repo.CardsById.Count,
+        hero8Items,
+        leechesStartingTier = leechesTier,
+        gameDataDbBytes = dbBytes,
+        enabledMods = modHost.EnabledModCount,
+        communityMods = communityModStore.Count,
+        modSetHash = modHost.ModSetHash,
+        localizationEntries = modHost.ActiveLocalization.EntryCount,
+        activeSessions = SessionRegistry.ActiveCount,
+        ghostBoards = ghostPool.Count,
+        memoryMb = Math.Round(GC.GetTotalMemory(false) / 1024d / 1024d, 2),
+    });
+});
 
 // 版本门：客户端读 {DataURL}/maintenance.json，同时支持 GET/HEAD，稳定输出仅含 zh-CN 的 locales 与 SHA-256 ETag / 304
 app.MapMethods("/maintenance.json", new[] { HttpMethods.Get, HttpMethods.Head }, (HttpContext ctx) => BazaarStaticDataPipeline.ServeMaintenanceJsonAsync(ctx, dataRoot));
@@ -438,10 +483,10 @@ public static class BazaarStaticDataPipeline
                 && File.Exists(baseZhPath))
             {
                 var exported = modHost.ExportMergedLocalization();
-                var hashOverrides = exported.Document.HashOverrides;
-                if (hashOverrides != null && hashOverrides.Count > 0)
+                var effectiveOverrides = CollectEffectiveZhCnHashOverrides(exported.Document, modHost.ActiveRepository);
+                if (effectiveOverrides.Count > 0)
                 {
-                    string mergedPath = EnsureMergedZhCnBytesFile(baseZhPath, cacheDir, hashOverrides, exported.Sha256);
+                    string mergedPath = EnsureMergedZhCnBytesFile(baseZhPath, cacheDir, effectiveOverrides, exported.Sha256);
                     string etag = ComputeCachedFileSha256Etag(mergedPath);
                     ctx.Response.Headers.ETag = etag;
                     ctx.Response.Headers.CacheControl = "no-cache";
@@ -468,6 +513,100 @@ public static class BazaarStaticDataPipeline
 
             await next();
         });
+    }
+
+    private static Dictionary<string, string> CollectEffectiveZhCnHashOverrides(
+        LocalizationOverlayDocument? doc,
+        GameDataRepository? repo)
+    {
+        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (doc == null)
+            return merged;
+
+        if (doc.HashOverrides != null)
+        {
+            foreach (var (k, v) in doc.HashOverrides)
+            {
+                if (!string.IsNullOrWhiteSpace(k) && !string.IsNullOrEmpty(v))
+                    merged[k.Trim()] = v;
+            }
+        }
+
+        if (repo == null || doc.CardOverrides == null || doc.CardOverrides.Count == 0)
+            return merged;
+
+        static string? ResolveLocKey(BazaarCore.Models.LocalizedText? loc)
+        {
+            if (loc == null) return null;
+            if (!string.IsNullOrWhiteSpace(loc.Key)) return loc.Key.Trim();
+            if (string.IsNullOrWhiteSpace(loc.Text)) return null;
+            byte[] hash = MD5.HashData(System.Text.Encoding.UTF8.GetBytes(loc.Text));
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }
+
+        static void PutIfValid(Dictionary<string, string> map, BazaarCore.Models.LocalizedText? loc, string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            string? key = ResolveLocKey(loc);
+            if (!string.IsNullOrWhiteSpace(key))
+                map[key] = value;
+        }
+
+        foreach (var (cardId, ov) in doc.CardOverrides)
+        {
+            if (ov == null || string.IsNullOrWhiteSpace(cardId)) continue;
+            var tpl = repo.GetCard(cardId);
+            if (tpl == null) continue;
+
+            var loc = tpl.Localization;
+            if (loc != null)
+            {
+                PutIfValid(merged, loc.Title, ov.Title);
+                PutIfValid(merged, loc.Description, ov.Description);
+                PutIfValid(merged, loc.FlavorText, ov.FlavorText);
+
+                if (ov.Tooltips != null && loc.Tooltips != null)
+                {
+                    foreach (var (idxStr, tipText) in ov.Tooltips)
+                    {
+                        if (string.IsNullOrEmpty(tipText)) continue;
+                        if (int.TryParse(idxStr, out int idx) && idx >= 0 && idx < loc.Tooltips.Count)
+                        {
+                            PutIfValid(merged, loc.Tooltips[idx]?.Content, tipText);
+                        }
+                    }
+                }
+            }
+
+            if (ov.Enchantments != null && tpl.Enchantments is { Count: > 0 })
+            {
+                foreach (var (enchName, tipList) in ov.Enchantments)
+                {
+                    if (string.IsNullOrWhiteSpace(enchName) || tipList == null || tipList.Count == 0) continue;
+                    BazaarCore.Models.EnchantmentData? enchData = null;
+                    if (!tpl.Enchantments.TryGetValue(enchName, out enchData))
+                    {
+                        foreach (var kv in tpl.Enchantments)
+                        {
+                            if (string.Equals(kv.Key, enchName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                enchData = kv.Value;
+                                break;
+                            }
+                        }
+                    }
+                    var enchTips = enchData?.Localization?.Tooltips;
+                    if (enchTips == null) continue;
+                    int count = Math.Min(tipList.Count, enchTips.Count);
+                    for (int i = 0; i < count; i++)
+                    {
+                        PutIfValid(merged, enchTips[i]?.Content, tipList[i]);
+                    }
+                }
+            }
+        }
+
+        return merged;
     }
 
     /// <summary>

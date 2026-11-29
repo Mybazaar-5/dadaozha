@@ -213,16 +213,6 @@ public sealed class SessionStore
 
     public Session Create(string accountId, string username, InitializeRunCommand init)
     {
-        // 同一账号重复开局：摘除旧会话（严禁直接 Dispose(Gate)，防止正在执行 /commands 的线程触发 P1-1 ObjectDisposedException！）
-        if (!string.IsNullOrWhiteSpace(accountId) && _activeByAccount.TryGetValue(accountId, out var oldSid))
-        {
-            if (_sessions.TryRemove(oldSid, out var old))
-            {
-                NotifySessionEvictedSafe(old);
-            }
-            _activeByAccount.TryRemove(new KeyValuePair<string, string>(accountId, oldSid));
-        }
-
         var session = new Session
         {
             Sid = "sid_" + Guid.NewGuid().ToString("N"),
@@ -234,9 +224,34 @@ public sealed class SessionStore
             TournamentSessionId = init.TournamentSessionId,
             GameModeId = init.GameModeId ?? Guid.Empty,
         };
+        // 先写入 _sessions 再原子替换 _activeByAccount，保证并发 GetByAccount 命中新 sid 时必可读到有效会话，且新线程可稳定摘除被替换的旧 sid
         _sessions[session.Sid] = session;
+
         if (!string.IsNullOrWhiteSpace(accountId))
-            _activeByAccount[accountId] = session.Sid;
+        {
+            string? evictedSid = null;
+            _activeByAccount.AddOrUpdate(
+                accountId,
+                _ =>
+                {
+                    evictedSid = null;
+                    return session.Sid;
+                },
+                (_, prevSid) =>
+                {
+                    evictedSid = prevSid;
+                    return session.Sid;
+                });
+
+            // 同一账号重复/并发开局：原子摘除被替换的旧会话并触发 SessionEvicted（严禁直接 Dispose(Gate)，防止并发 /commands 触发 P1-1 ObjectDisposedException！）
+            if (!string.IsNullOrEmpty(evictedSid)
+                && !string.Equals(evictedSid, session.Sid, StringComparison.Ordinal)
+                && _sessions.TryRemove(evictedSid, out var old))
+            {
+                NotifySessionEvictedSafe(old);
+            }
+        }
+
         return session;
     }
 

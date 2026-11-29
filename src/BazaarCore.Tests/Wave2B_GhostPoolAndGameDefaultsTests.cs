@@ -384,7 +384,7 @@ public sealed class Wave2B_GhostPoolAndGameDefaultsTests
         engineIron.StartRun();
         Assert.Equal(10, runIron.PlayerAttributes[EPlayerAttributeType.Prestige]);
 
-        // 2. D6-P1-18：DB GameModeData.StartingExperience=0 时，FromGameModeData 归一为 GameDefaults.StartingExperience (3)
+        // 2. D6-P1-18：DB GameModeData.StartingExperience=0 时，FromGameModeData 归一为 GameDefaults.StartingExperience (2)
         var modeFromZeroDb = GameModeConfig.FromGameModeData(new GameModeData { StartingExperience = 0 });
         Assert.Equal(GameDefaults.StartingExperience, modeFromZeroDb.StartingExperience);
         Assert.Equal(GameDefaults.StartingHealth, modeFromZeroDb.StartingHealth);
@@ -392,7 +392,7 @@ public sealed class Wave2B_GhostPoolAndGameDefaultsTests
         Assert.Equal(GameDefaults.StartingIncome, modeFromZeroDb.StartingIncome);
         Assert.Equal(GameDefaults.StartingPrestige, modeFromZeroDb.PrestigeInitial);
 
-        // 默认规则开局精确得 3 XP / 300 HP / 15 Gold / 5 Income / 20 Prestige（且自定义 StartingExperience=0 仍精确得 0 XP）
+        // 默认规则开局精确得 2 XP / 300 HP / 15 Gold / 5 Income / 20 Prestige（且自定义 StartingExperience=0 仍精确得 0 XP）
         var runDef = new RunState
         {
             RunId = "w2bd_def",
@@ -406,7 +406,7 @@ public sealed class Wave2B_GhostPoolAndGameDefaultsTests
         Assert.Equal(300, runDef.PlayerAttributes[EPlayerAttributeType.HealthMax]);
         Assert.Equal(15, runDef.PlayerAttributes[EPlayerAttributeType.Gold]);
         Assert.Equal(5, runDef.PlayerAttributes[EPlayerAttributeType.Income]);
-        Assert.Equal(3, runDef.PlayerAttributes[EPlayerAttributeType.Experience]);
+        Assert.Equal(2, runDef.PlayerAttributes[EPlayerAttributeType.Experience]);
         Assert.Equal(20, runDef.PlayerAttributes[EPlayerAttributeType.Prestige]);
 
         var runZeroXp = new RunState

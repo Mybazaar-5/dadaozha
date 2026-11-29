@@ -43,6 +43,9 @@ internal sealed class ModuleHost
     internal ILocalizationOverrideRegistry LocalizationRegistry { get; set; }
     internal IPerformanceTelemetry Telemetry { get; set; }
 
+    private static string _cachedCacheBaseConfigDir;
+    private static string _cachedCacheDir;
+
     internal static string CacheDirectory
     {
         get
@@ -52,8 +55,14 @@ internal sealed class ModuleHost
             {
                 cfgDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "BepInEx", "config");
             }
+            if (_cachedCacheDir != null && string.Equals(_cachedCacheBaseConfigDir, cfgDir, StringComparison.Ordinal))
+            {
+                return _cachedCacheDir;
+            }
             string path = Path.Combine(cfgDir, "BazaarModCache");
             try { Directory.CreateDirectory(path); } catch { }
+            _cachedCacheBaseConfigDir = cfgDir;
+            _cachedCacheDir = path;
             return path;
         }
     }

@@ -2,15 +2,15 @@ namespace BazaarCore.Runtime;
 
 /// <summary>
 /// 全栈单一默认初始属性常量源（D6-P1-18）。
-/// 统一权威基线：300 HP / 15 Gold / 5 Income / 3 XP / 20 Prestige / 初始 4 槽位掩码，
-/// 彻底消除服务端各处 250 HP / 8 Gold / 0 XP 漂移。
+/// 统一权威基线：300 HP / 15 Gold / 5 Income / 2 XP / 20 Prestige / 初始 4 槽位掩码，
+/// 与官方 Day 1 升级节奏一致（初始 2 + 3 遭遇 + 3 野怪 = 8，在倒数第二白昼小时升级）。
 /// </summary>
 public static class GameDefaults
 {
     public const int StartingHealth = 300;
     public const int StartingGold = 15;
     public const int StartingIncome = 5;
-    public const int StartingExperience = 3;
+    public const int StartingExperience = 2;
     public const int StartingPrestige = 20;
     public const ushort InitialUnlockedSlotsMask = 0b00_0111_1000;
 }

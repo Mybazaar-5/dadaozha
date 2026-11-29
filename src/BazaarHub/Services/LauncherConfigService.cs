@@ -144,7 +144,7 @@ public sealed class LauncherConfigService
             BypassSteam = doc.GetBool("General", "BypassSteam", true),
             UnlockEverything = doc.GetBool("General", "UnlockEverything", true),
             FastForwardFirstFight = doc.GetBool("Combat", "FastForwardFirstFight", true),
-            MaxForegroundFps = doc.GetInt("Performance", "MaxForegroundFps", 60),
+            MaxForegroundFps = doc.GetInt("Performance", "MaxForegroundFps", 0),
             BackgroundFps = doc.GetInt("Performance", "BackgroundFps", 20),
             LazyLoadCosmetics = doc.GetBool("Performance", "LazyLoadCosmetics", true),
             ReduceHighConcurrencyVfx = doc.GetBool("Performance", "ReduceHighConcurrencyVfx", false)
@@ -419,10 +419,10 @@ UnlockEverything = true
 
 [Performance]
 
-## 前台游玩帧率上限（建议 60 省电稳帧；支持 60/90/120，0 = 不额外限制跟随游戏原版）。
+## 前台游玩帧率上限（0 = 自动对齐显示器刷新率并启用硬件 VSync，推荐；支持手动固定 60/90/120）。
 # Setting type: Int32
-# Default value: 60
-MaxForegroundFps = 60
+# Default value: 0
+MaxForegroundFps = 0
 
 ## 游戏窗口失去焦点切到后台时的降频帧率（默认 20 FPS 释放 GPU，0 = 不降频）。
 # Setting type: Int32

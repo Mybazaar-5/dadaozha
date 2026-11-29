@@ -32,6 +32,7 @@ public sealed class CardPool
         public string ArtKey { get; init; } = "";
         public string SpawningEligibility { get; init; } = "Always";
         public string LocalizationTitleKey { get; init; } = "";
+        public string DisplayTitle { get; init; } = "";
         public string TranslationKey { get; init; } = "";
         public bool IsSyntheticTestTemplate
             => string.IsNullOrEmpty(LocalizationTitleKey)
@@ -568,6 +569,7 @@ public sealed class CardPool
             ArtKey = core.ArtKey ?? string.Empty,
             SpawningEligibility = string.IsNullOrWhiteSpace(core.SpawningEligibility) ? "Always" : core.SpawningEligibility!,
             LocalizationTitleKey = core.Localization?.Title?.Key ?? string.Empty,
+            DisplayTitle = core.DisplayTitle ?? string.Empty,
             TranslationKey = core.TranslationKey ?? string.Empty,
             TierAttributes = tiers,
             ExperienceAwardUponSelection = core.ExperienceAwardUponSelection ?? 0,
@@ -870,26 +872,55 @@ public sealed class CardPool
         return candidates.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
     }
 
-    /// <summary>判断卡牌模板是否拥有官方或外挂/Mod 简体中文标题（未加载词库时回退为 true）。</summary>
+    /// <summary>
+    /// 判断卡牌模板是否拥有官方或外挂/Mod 简体中文标题（未加载词库时回退为 true）。
+    /// 口径与 OverlayLocalizationStore.HasOfficialTitle 完全对齐：
+    /// 非空 CardOverrides.Title -> Localization.Title.Key -> MD5(DisplayTitle) -> 仅无 Title.Key 时的 TranslationKey。
+    /// </summary>
     public bool HasZhTranslation(CardTemplate? tpl)
     {
         if (tpl == null) return false;
         if (tpl.IsCustomModCard) return true;
         if (!ZhTranslationLoaded) return true;
+
         var loc = _snap.Localization;
-        if (loc != null)
+        if (loc is OverlayLocalizationStore ov
+            && ov.ExportMergedOverlay().Document.CardOverrides.TryGetValue(tpl.Id, out var cardOv)
+            && !string.IsNullOrWhiteSpace(cardOv.Title))
         {
-            if (!string.IsNullOrWhiteSpace(tpl.LocalizationTitleKey) && loc.TryGetText(tpl.LocalizationTitleKey, out _))
+            return true;
+        }
+
+        string titleKey = tpl.LocalizationTitleKey;
+        if (!string.IsNullOrWhiteSpace(titleKey))
+        {
+            if (loc != null && loc.TryGetText(titleKey, out var titleText) && !string.IsNullOrWhiteSpace(titleText))
                 return true;
-            if (!string.IsNullOrWhiteSpace(tpl.TranslationKey) && loc.TryGetText(tpl.TranslationKey, out _))
-                return true;
-            if (loc is OverlayLocalizationStore ov && ov.ExportMergedOverlay().Document.CardOverrides.ContainsKey(tpl.Id))
+            if (_zhTranslatedKeys.Contains(titleKey))
                 return true;
         }
-        if (!string.IsNullOrWhiteSpace(tpl.LocalizationTitleKey) && _zhTranslatedKeys.Contains(tpl.LocalizationTitleKey))
-            return true;
-        if (!string.IsNullOrWhiteSpace(tpl.TranslationKey) && _zhTranslatedKeys.Contains(tpl.TranslationKey))
-            return true;
+
+        string rawTitle = !string.IsNullOrWhiteSpace(tpl.DisplayTitle) ? tpl.DisplayTitle : tpl.InternalName;
+        if (!string.IsNullOrWhiteSpace(rawTitle))
+        {
+            string md5 = OverlayLocalizationStore.ComputeOfficialMd5Hash(rawTitle);
+            if (!string.IsNullOrEmpty(md5))
+            {
+                if (loc != null && loc.TryGetText(md5, out var md5Text) && !string.IsNullOrWhiteSpace(md5Text))
+                    return true;
+                if (_zhTranslatedKeys.Contains(md5))
+                    return true;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(titleKey) && !string.IsNullOrWhiteSpace(tpl.TranslationKey))
+        {
+            if (loc != null && loc.TryGetText(tpl.TranslationKey, out var fallbackText) && !string.IsNullOrWhiteSpace(fallbackText))
+                return true;
+            if (_zhTranslatedKeys.Contains(tpl.TranslationKey))
+                return true;
+        }
+
         return false;
     }
 
@@ -907,7 +938,7 @@ public sealed class CardPool
         "c20ccde2-99be-462c-9b32-8a340ee8b017", // Greenheart Help Merchant Help Kyver Drone
         "85a40ccc-9683-4794-8641-65940237da3a", // [Jungle Expedition] Greenheart Guardian Exit
         "62d59e46-31cc-411d-af27-0f3bf82ca57b", // Big Bad Wolf
-        "4cdcc6d3-c0e6-4996-a0ea-c3457211f406", // [DEBUG] Transform
+        "4cdcc6d3-a2b1-4358-817a-6ec0fe12051d", // [DEBUG] Transform
     };
 
     /// <summary>判断模板是否为必须全局屏蔽的开发调试/教程/剧情残留废卡。</summary>
@@ -1069,16 +1100,19 @@ public sealed class CardPool
                 selectionCriteria = DeserializeOptional<RuleNode>(critEl);
 
             string locTitleKey = "";
+            string locTitleText = "";
             if (r.TryGetProperty("Localization", out var locEl) && locEl.ValueKind == JsonValueKind.Object &&
                 locEl.TryGetProperty("Title", out var titleEl) && titleEl.ValueKind == JsonValueKind.Object)
             {
                 locTitleKey = Str(titleEl, "Key");
+                locTitleText = Str(titleEl, "Text");
             }
 
+            string internalName = Str(r, "InternalName");
             return new CardTemplate
             {
                 Id = id,
-                InternalName = Str(r, "InternalName"),
+                InternalName = internalName,
                 Type = Str(r, "Type"),
                 Heroes = StrArray(r, "Heroes"),
                 Size = Str(r, "Size", "Medium"),
@@ -1088,6 +1122,7 @@ public sealed class CardPool
                 ArtKey = Str(r, "ArtKey"),
                 SpawningEligibility = Str(r, "SpawningEligibility", "Always"),
                 LocalizationTitleKey = locTitleKey,
+                DisplayTitle = !string.IsNullOrWhiteSpace(locTitleText) ? locTitleText : internalName,
                 TranslationKey = Str(r, "TranslationKey"),
                 TierAttributes = tiers,
                 ExperienceAwardUponSelection = Int(r, "ExperienceAwardUponSelection"),

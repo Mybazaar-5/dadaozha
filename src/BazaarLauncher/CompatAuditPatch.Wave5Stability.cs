@@ -51,6 +51,8 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _w5RevealAnimatorCacheField;
     private static FieldInfo _w5BaseAnimCardsForRevealField;
     private static FieldInfo _w5CardCtrlBoardSectionField;
+    private static Func<object, int> _w5CardCtrlGetBoardSectionIntDelegate;
+    private static int _w5PlayerBoardSectionIntValue = int.MinValue;
     private static PropertyInfo _w5CardCtrlRigProp;
     private static MethodInfo _w5CardCtrlSetArtLayerDefaultMethod;
     private static MethodInfo _w5CardCtrlRestoreArtLayerMethod;
@@ -95,6 +97,7 @@ internal static partial class CompatAuditPatch
 
     private static FieldInfo _w5RcRevealCompleteField;
     private static PropertyInfo _w5CcCardDataProp;
+    private static Func<object, object> _w5CcGetCardDataDelegate;
 
     private static void ClearWave5StabilityRunCaches()
     {
@@ -123,10 +126,23 @@ internal static partial class CompatAuditPatch
             {
                 const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
                 _w5CardCtrlBoardSectionField = cardCtrlType.GetField("boardSection", anyInst);
+                if (_w5CardCtrlBoardSectionField != null)
+                {
+                    _w5CardCtrlGetBoardSectionIntDelegate = GameInspector.CompileInstanceGetter<int>(cardCtrlType, "boardSection");
+                    if (_w5CardCtrlBoardSectionField.FieldType.IsEnum)
+                    {
+                        try
+                        {
+                            _w5PlayerBoardSectionIntValue = Convert.ToInt32(Enum.Parse(_w5CardCtrlBoardSectionField.FieldType, "Player"));
+                        }
+                        catch { }
+                    }
+                }
                 _w5CardCtrlRigProp = cardCtrlType.GetProperty("Rig", anyInst);
                 _w5CardCtrlSetArtLayerDefaultMethod = cardCtrlType.GetMethod("SetArtLayerDefault", anyInst, null, Type.EmptyTypes, null);
                 _w5CardCtrlRestoreArtLayerMethod = cardCtrlType.GetMethod("RestoreArtLayerAfterHover", anyInst, null, Type.EmptyTypes, null);
                 _w5CcCardDataProp = cardCtrlType.GetProperty("CardData", anyInst);
+                _w5CcGetCardDataDelegate = GameInspector.CompileInstanceGetter<object>(cardCtrlType, "CardData");
             }
 
             PatchWave5RevealQueueAndFaceUp(patcher, cardCtrlType);
@@ -804,24 +820,25 @@ internal static partial class CompatAuditPatch
                 return;
 
             var run = GameInspector.GetDataRun();
-            var player = run != null ? GameInspector.GetMember(run, "Player") : null;
+            var player = run is IRun iRun ? iRun.GetPlayer() : (run != null ? GameInspector.GetMember(run, "Player") : null);
             var entities = GameInspector.GetDataEntities();
-            var lookup = GetStaticDataMember("CardAndSkillLookup");
+            var lookup = GameInspector.GetDataLookup();
             if (player == null || entities == null || lookup == null) return;
-
-            _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            if (_getCardControllerMethod == null) return;
 
             int recovered = 0;
             foreach (DictionaryEntry kv in entities)
             {
                 var cardObj = kv.Value;
                 if (cardObj is not ICard ic || ic.Type != ECardType.Item) continue;
-                if (!ReferenceEquals(GameInspector.GetMember(cardObj, "Owner"), player)) continue;
-                if (GameInspector.GetMember(cardObj, "Section") is not EInventorySection sec || sec != EInventorySection.Hand)
-                    continue;
+                if (!ReferenceEquals(ic.Owner, player)) continue;
+                if (ic.Section != EInventorySection.Hand) continue;
 
-                var ctrl = _getCardControllerMethod.Invoke(lookup, new[] { cardObj });
+                var ctrl = GameInspector.GetCardControllerFast(lookup, cardObj);
+                if (ctrl == null)
+                {
+                    _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { cardObj });
+                }
                 if (ctrl is not Component comp || comp == null || comp.gameObject == null || !comp.gameObject.activeInHierarchy)
                     continue;
 
@@ -1704,7 +1721,7 @@ internal static partial class CompatAuditPatch
     {
         if (!IsUnityObjectAlive(__instance)
             || GameInspector.GetDataRun() == null
-            || _w5CcCardDataProp?.GetValue(__instance) == null)
+            || (_w5CcGetCardDataDelegate != null ? _w5CcGetCardDataDelegate(__instance) : _w5CcCardDataProp?.GetValue(__instance)) == null)
         {
             Interlocked.Increment(ref _w5SceneUnloadNreGuardedCount);
             return false;
@@ -1933,24 +1950,35 @@ internal static partial class CompatAuditPatch
         try
         {
             var entities = GameInspector.GetDataEntities();
-            var lookup = GetStaticDataMember("CardAndSkillLookup");
+            var lookup = GameInspector.GetDataLookup();
             if (entities == null || lookup == null || !entities.Contains(instanceId)) return;
 
             var cardObj = entities[instanceId];
-            if (cardObj is not ICard ic || ic.Type != ECardType.Item) return;
-            if (GameInspector.GetMember(cardObj, "Section") is not EInventorySection sec || sec != EInventorySection.Hand)
+            if (cardObj is not ICard ic || ic.Type != ECardType.Item || ic.Section != EInventorySection.Hand)
                 return;
 
-            _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            var ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { cardObj });
+            var ctrl = GameInspector.GetCardControllerFast(lookup, cardObj);
+            if (ctrl == null)
+            {
+                _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { cardObj });
+            }
             if (ctrl is not Component comp || comp == null || comp.gameObject == null) return;
 
-            // 确认归属玩家区（BazaarBoard.ESections.Player）
-            object boardSec = _w5CardCtrlBoardSectionField != null
-                ? _w5CardCtrlBoardSectionField.GetValue(ctrl)
-                : GameInspector.GetMember(ctrl, "boardSection");
-            if (boardSec != null && !string.Equals(boardSec.ToString(), "Player", StringComparison.Ordinal))
-                return;
+            // 确认归属玩家区（BazaarBoard.ESections.Player）：通过预编译无装箱整型比对彻底消除 Enum.ToString() 分配
+            if (_w5CardCtrlGetBoardSectionIntDelegate != null && _w5PlayerBoardSectionIntValue != int.MinValue)
+            {
+                if (_w5CardCtrlGetBoardSectionIntDelegate(ctrl) != _w5PlayerBoardSectionIntValue)
+                    return;
+            }
+            else
+            {
+                object boardSec = _w5CardCtrlBoardSectionField != null
+                    ? _w5CardCtrlBoardSectionField.GetValue(ctrl)
+                    : GameInspector.GetMember(ctrl, "boardSection");
+                if (boardSec != null && !string.Equals(boardSec.ToString(), "Player", StringComparison.Ordinal))
+                    return;
+            }
 
             bool wasInactive = !comp.gameObject.activeSelf;
             if (wasInactive)
@@ -2029,7 +2057,8 @@ internal static partial class CompatAuditPatch
             if (curAppState == null || !string.Equals(curAppState.GetType().Name, "EncounterState", StringComparison.Ordinal))
                 return;
 
-            if (GetStaticDataMember("CurrentEncounterId") is not Guid encId || encId == Guid.Empty)
+            Guid encId = GameInspector.GetDataCurrentEncounterIdGuid();
+            if (encId == Guid.Empty)
                 return;
 
             int seq = Volatile.Read(ref _w5EncounterPortraitSeq);
@@ -2060,15 +2089,22 @@ internal static partial class CompatAuditPatch
             if (GameInspector.GetMember(dataState, "StateName") is not ERunState runState || runState != ERunState.Encounter)
                 return;
 
-            if (GetStaticDataMember("CurrentEncounterId") is not Guid encId || encId == Guid.Empty)
+            Guid encId = GameInspector.GetDataCurrentEncounterIdGuid();
+            if (encId == Guid.Empty)
                 return;
 
-            var curPortrait = GetStaticDataMember("CurrentEncounterController");
+            var curPortrait = GameInspector.GetDataCurrentEncounterController();
             bool portraitHealthy = false;
             if (curPortrait is Component pComp && pComp != null && pComp.gameObject != null && pComp.gameObject.activeInHierarchy)
             {
-                var pCard = GameInspector.GetMember(curPortrait, "CardData");
-                if (pCard != null && GameInspector.GetMember(pCard, "TemplateId") is Guid pTplId && pTplId == encId)
+                var pCard = _w5CcGetCardDataDelegate != null
+                    ? _w5CcGetCardDataDelegate(curPortrait)
+                    : GameInspector.GetMember(curPortrait, "CardData");
+                if (pCard is ICard pic)
+                {
+                    if (pic.TemplateId == encId) portraitHealthy = true;
+                }
+                else if (pCard != null && GameInspector.GetMember(pCard, "TemplateId") is Guid pTplId && pTplId == encId)
                 {
                     portraitHealthy = true;
                 }

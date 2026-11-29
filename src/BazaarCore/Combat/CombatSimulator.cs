@@ -150,16 +150,19 @@ public static class CombatSimulator
     [Flags]
     private enum CombatAuraDependencyMask
     {
-        None       = 0,
-        Health     = 1 << 0,
-        Shield     = 1 << 1,
-        Burn       = 1 << 2,
-        Poison     = 1 << 3,
-        Regen      = 1 << 4,
-        Tempo      = 1 << 5,
-        CardStatus = 1 << 6,
-        CardAmmo   = 1 << 7,
-        All        = Health | Shield | Burn | Poison | Regen | Tempo | CardStatus | CardAmmo
+        None          = 0,
+        Health        = 1 << 0,
+        Shield        = 1 << 1,
+        Burn          = 1 << 2,
+        Poison        = 1 << 3,
+        Regen         = 1 << 4,
+        Tempo         = 1 << 5,
+        CardStatus    = 1 << 6,
+        CardAmmo      = 1 << 7,
+        CombatStats   = 1 << 8,
+        CustomAndMeta = 1 << 9,
+        CardTags      = 1 << 10,
+        All           = Health | Shield | Burn | Poison | Regen | Tempo | CardStatus | CardAmmo | CombatStats | CustomAndMeta | CardTags
     }
 
     private sealed class PendingMulticastBatch
@@ -1363,9 +1366,10 @@ public static class CombatSimulator
                 },
                 OnBoardTopologyChanged = (_, _) =>
                 {
-                    // D1-P1-11：附魔摘除/变形/任务完成等导致能力或棋盘拓扑变更时，强制刷新触发器索引与全量光环
+                    // D1-P1-11：附魔摘除/变形/标签变更/任务完成等导致能力或棋盘拓扑变更时，先刷新光环依赖掩码再强制重算全量光环
                     triggerIndexDirty = true;
-                    MarkAuraDirty(CombatAuraDependencyMask.All);
+                    RefreshCombatAuraDependencyMask();
+                    auraDirty = true;
                     FlushDirtyAurasIfNeeded();
                 },
                 OnCardTriggeredEvent = (evName, subjOwner, subjOpp, srcCard) =>
@@ -1373,7 +1377,8 @@ public static class CombatSimulator
                     if (evName is "TTriggerOnCardTransformed" or "TTriggerOnCardAfterTransform" or "TTriggerOnCardEnchanted" or "TTriggerOnCardUpgraded")
                     {
                         triggerIndexDirty = true;
-                        MarkAuraDirty(CombatAuraDependencyMask.All);
+                        RefreshCombatAuraDependencyMask();
+                        auraDirty = true;
                         FlushDirtyAurasIfNeeded();
                     }
                     if (evName == "TTriggerOnPlayerEnraged")
@@ -1389,7 +1394,8 @@ public static class CombatSimulator
                     if (evName is "TTriggerOnCardTransformed" or "TTriggerOnCardAfterTransform" or "TTriggerOnCardEnchanted" or "TTriggerOnCardUpgraded")
                     {
                         triggerIndexDirty = true;
-                        MarkAuraDirty(CombatAuraDependencyMask.All);
+                        RefreshCombatAuraDependencyMask();
+                        auraDirty = true;
                         FlushDirtyAurasIfNeeded();
                     }
                     if (evName == "TTriggerOnPlayerEnraged")
@@ -3488,16 +3494,40 @@ public static class CombatSimulator
                 return changed;
             }
 
-            // 1a/1b. Permanent + Day + Hour 属性字典三层同步（P0-04 + D1-P1-07 AdditiveMult）
+            // 1a/1b. Permanent + Day + Hour 属性字典三层同步（P0-04 + D1-P1-07 AdditiveMult，并保留 AdditiveMult 变更键供差分同步消费）
+            var permAddMultChanges = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var dayAddMultChanges = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var hourAddMultChanges = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+            static void MergeAdditiveMultKeysIntoMultChanges(
+                Dictionary<string, double> addMultChanges,
+                Dictionary<string, double> simPureMult,
+                Dictionary<string, double> simAddMult,
+                Dictionary<string, double> multChangesOut)
+            {
+                if (addMultChanges.Count == 0) return;
+                foreach (var k in addMultChanges.Keys)
+                {
+                    double effMult = simPureMult.GetValueOrDefault(k, 1.0)
+                        * Math.Max(0.0, 1.0 + simAddMult.GetValueOrDefault(k, 0.0));
+                    multChangesOut[k] = effMult;
+                }
+            }
+
             if (SyncAddLayer(simCard.PermanentAdd, origCard.PermanentAdd, permAddChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
             if (SyncMultLayer(simCard.PermanentMult, origCard.PermanentMult, permMultChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
-            if (SyncAddLayer(simCard.PermanentAdditiveMult, origCard.PermanentAdditiveMult, new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase), applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
+            if (SyncAddLayer(simCard.PermanentAdditiveMult, origCard.PermanentAdditiveMult, permAddMultChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
+            MergeAdditiveMultKeysIntoMultChanges(permAddMultChanges, simCard.PermanentMult, simCard.PermanentAdditiveMult, permMultChanges);
+
             if (SyncAddLayer(simCard.DayAdd, origCard.DayAdd, dayAddChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
             if (SyncMultLayer(simCard.DayMult, origCard.DayMult, dayMultChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
-            if (SyncAddLayer(simCard.DayAdditiveMult, origCard.DayAdditiveMult, new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase), applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
+            if (SyncAddLayer(simCard.DayAdditiveMult, origCard.DayAdditiveMult, dayAddMultChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
+            MergeAdditiveMultKeysIntoMultChanges(dayAddMultChanges, simCard.DayMult, simCard.DayAdditiveMult, dayMultChanges);
+
             if (SyncAddLayer(simCard.HourAdd, origCard.HourAdd, hourAddChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
             if (SyncMultLayer(simCard.HourMult, origCard.HourMult, hourMultChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
-            if (SyncAddLayer(simCard.HourAdditiveMult, origCard.HourAdditiveMult, new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase), applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
+            if (SyncAddLayer(simCard.HourAdditiveMult, origCard.HourAdditiveMult, hourAddMultChanges, applyToOriginal)) { anyCardChange = true; attrDictMutated = true; }
+            MergeAdditiveMultKeysIntoMultChanges(hourAddMultChanges, simCard.HourMult, simCard.HourAdditiveMult, hourMultChanges);
             if (applyToOriginal && attrDictMutated)
                 origCard.MarkAttributeDirty();
 
@@ -3909,7 +3939,28 @@ public static class CombatSimulator
         if (attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase)
             || attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase))
             return CombatAuraDependencyMask.CardAmmo;
-        return CombatAuraDependencyMask.None;
+        if (attr.Equals("DamageAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("ShieldApplyAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("BurnApplyAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PoisonApplyAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("HealAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("RegenApplyAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("CritChance", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Lifesteal", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("ChargeAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("HasteAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("SlowAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("FreezeAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("TempoApplyAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("TempoCost", StringComparison.OrdinalIgnoreCase))
+            return CombatAuraDependencyMask.CombatStats;
+        // 其余非空属性（Custom_* / SellPrice / BuyPrice / Gold / Income / Tiny / Counter / EnragedDurationMax 等）统一归入 CustomAndMeta，确保动态光环零漏刷
+        return CombatAuraDependencyMask.CustomAndMeta;
     }
 
     private static CombatAuraDependencyMask ScanSideAuraDependencies(PlayerState side)
@@ -3971,6 +4022,13 @@ public static class CombatSimulator
                 mask |= CombatAuraDependencyMask.CardStatus;
             if (node.HiddenTags != null && node.HiddenTags.Contains("Flying", StringComparer.OrdinalIgnoreCase))
                 mask |= CombatAuraDependencyMask.CardStatus;
+            if ((node.Tags != null && node.Tags.Count > 0)
+                || (node.HiddenTags != null && node.HiddenTags.Count > 0))
+                mask |= CombatAuraDependencyMask.CardTags;
+        }
+        else if (node.Type is "TReferenceValueCardTagCount")
+        {
+            mask |= CombatAuraDependencyMask.CardTags;
         }
 
         mask |= ScanAuraNodeDependencies(node.Target, depth + 1);

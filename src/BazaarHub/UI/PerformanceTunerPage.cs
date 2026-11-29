@@ -48,9 +48,11 @@ public sealed class PerformanceTunerPage : UserControl
     private readonly GoldToggleSwitch _chkReduceVfx;
 
     private bool _suppressPresetRefresh;
+    private int? _customForegroundFps;
 
     public event Action<PerformanceTuningOptions>? ApplyTuningRequested;
     public event Action? RestorePureOfficialRequested;
+    public event Action? UserModifiedOptions;
 
     public PerformanceTunerPage()
     {
@@ -194,13 +196,17 @@ public sealed class PerformanceTunerPage : UserControl
             HubIconKind.Sparkle,
             "均衡流畅预设",
             "推荐",
-            "启用 Native Gfx Jobs、2ms 增量 GC、冷启动加速、60 FPS 稳帧与藏品懒加载，兼顾画质与稳定。",
+            "启用 Native Gfx Jobs、2ms 增量 GC、冷启动加速、自动硬件 VSync 帧步调对齐与藏品懒加载，兼顾画质与稳定。",
             HubTheme.Gold)
         {
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 10, 0)
         };
-        _presetRecommended.Click += (_, _) => LoadOptions(PerformanceTuningOptions.CreateRecommended());
+        _presetRecommended.Click += (_, _) =>
+        {
+            LoadOptions(PerformanceTuningOptions.CreateRecommended());
+            UserModifiedOptions?.Invoke();
+        };
 
         _presetExtreme = new PresetOptionCard(
             HubIconKind.Tuning,
@@ -212,7 +218,11 @@ public sealed class PerformanceTunerPage : UserControl
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 10, 0)
         };
-        _presetExtreme.Click += (_, _) => LoadOptions(PerformanceTuningOptions.CreateExtremeLowSpec());
+        _presetExtreme.Click += (_, _) =>
+        {
+            LoadOptions(PerformanceTuningOptions.CreateExtremeLowSpec());
+            UserModifiedOptions?.Invoke();
+        };
 
         _presetPure = new PresetOptionCard(
             HubIconKind.Official,
@@ -224,7 +234,11 @@ public sealed class PerformanceTunerPage : UserControl
             Dock = DockStyle.Fill,
             Margin = new Padding(0)
         };
-        _presetPure.Click += (_, _) => LoadOptions(PerformanceTuningOptions.CreatePureOfficialDefault());
+        _presetPure.Click += (_, _) =>
+        {
+            LoadOptions(PerformanceTuningOptions.CreatePureOfficialDefault());
+            UserModifiedOptions?.Invoke();
+        };
 
         presetGrid.Controls.Add(_presetRecommended, 0, 0);
         presetGrid.Controls.Add(_presetExtreme, 1, 0);
@@ -372,8 +386,8 @@ public sealed class PerformanceTunerPage : UserControl
             "前台稳帧省电、切后台自动降频释放 GPU、按需懒加载 396 套 3D 藏品及高倍速战斗特效降载。");
 
         _chkLauncherPerf = new GoldToggleSwitch { Checked = true };
-        _cmbForegroundFps = new GoldComboBox { Width = 172, Height = 30 };
-        _cmbForegroundFps.Items.AddRange(new object[] { "60 FPS（省电稳帧）", "90 FPS（高刷流畅）", "120 FPS（极速高刷）", "0（不限帧 / 随原版）" });
+        _cmbForegroundFps = new GoldComboBox { Width = 196, Height = 30 };
+        _cmbForegroundFps.Items.AddRange(new object[] { "0（自动对齐刷新率 · 推荐）", "60 FPS（省电稳帧）", "90 FPS（高刷流畅）", "120 FPS（极速高刷）" });
         _cmbForegroundFps.SelectedIndex = 0;
 
         _cmbBackgroundFps = new GoldComboBox { Width = 172, Height = 30 };
@@ -423,17 +437,30 @@ public sealed class PerformanceTunerPage : UserControl
             {
                 UpdateArgsPreview();
                 UpdatePresetSelectionHighlight();
+                if (!_suppressPresetRefresh) UserModifiedOptions?.Invoke();
             };
         }
 
         foreach (GoldToggleSwitch sw in new[] { _chkBootConfig, _chkNativeGfxJobs, _chkNativeMemAlloc, _chkAaSettings, _chkBepLogging, _chkLauncherPerf, _chkLazyCosmetics, _chkReduceVfx })
         {
-            sw.CheckedChanged += (_, _) => UpdatePresetSelectionHighlight();
+            sw.CheckedChanged += (_, _) =>
+            {
+                UpdatePresetSelectionHighlight();
+                if (!_suppressPresetRefresh) UserModifiedOptions?.Invoke();
+            };
         }
 
         foreach (GoldComboBox cmb in new[] { _cmbGcSlice, _cmbJobWorkers, _cmbForegroundFps, _cmbBackgroundFps })
         {
-            cmb.SelectedIndexChanged += (_, _) => UpdatePresetSelectionHighlight();
+            cmb.SelectedIndexChanged += (_, _) =>
+            {
+                if (!_suppressPresetRefresh && ReferenceEquals(cmb, _cmbForegroundFps))
+                {
+                    _customForegroundFps = null;
+                }
+                UpdatePresetSelectionHighlight();
+                if (!_suppressPresetRefresh) UserModifiedOptions?.Invoke();
+            };
         }
     }
 
@@ -458,7 +485,8 @@ public sealed class PerformanceTunerPage : UserControl
             _chkBepLogging.Checked = options.OptimizeBepInExLogging;
 
             _chkLauncherPerf.Checked = options.ApplyLauncherPerfSettings;
-            _cmbForegroundFps.SelectedIndex = options.MaxForegroundFps switch { 90 => 1, 120 => 2, 0 => 3, _ => 0 };
+            _customForegroundFps = options.MaxForegroundFps is 0 or 60 or 90 or 120 ? null : options.MaxForegroundFps;
+            _cmbForegroundFps.SelectedIndex = options.MaxForegroundFps switch { 60 => 1, 90 => 2, 120 => 3, _ => 0 };
             _cmbBackgroundFps.SelectedIndex = options.BackgroundFps switch { 15 => 1, 30 => 2, 0 => 3, _ => 0 };
             _chkLazyCosmetics.Checked = options.LazyLoadCosmetics;
             _chkReduceVfx.Checked = options.ReduceHighConcurrencyVfx;
@@ -489,7 +517,7 @@ public sealed class PerformanceTunerPage : UserControl
             OptimizeAddressablesSettings = _chkAaSettings.Checked,
             OptimizeBepInExLogging = _chkBepLogging.Checked,
             ApplyLauncherPerfSettings = _chkLauncherPerf.Checked,
-            MaxForegroundFps = _cmbForegroundFps.SelectedIndex switch { 1 => 90, 2 => 120, 3 => 0, _ => 60 },
+            MaxForegroundFps = _customForegroundFps ?? (_cmbForegroundFps.SelectedIndex switch { 1 => 60, 2 => 90, 3 => 120, _ => 0 }),
             BackgroundFps = _cmbBackgroundFps.SelectedIndex switch { 1 => 15, 2 => 30, 3 => 0, _ => 20 },
             LazyLoadCosmetics = _chkLazyCosmetics.Checked,
             ReduceHighConcurrencyVfx = _chkReduceVfx.Checked

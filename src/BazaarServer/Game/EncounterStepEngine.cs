@@ -318,7 +318,7 @@ public sealed class EncounterStepEngine
             {
                 result.Events.AddRange(_shop.DealHourEncounters(
                     playerState,
-                    visitedTodayIds: null,
+                    visitedTodayIds: _run.VisitedDayEncounterIds,
                     rules: _shop.ActiveRules,
                     archetypeIndex: _shop.ArchetypeIndex,
                     spawnCountOverride: result.RerollSpawnCount));
@@ -781,7 +781,7 @@ public sealed class EncounterStepEngine
         {
             if (isMerchant && !_run.SelectionRules.SelectionIsFree)
             {
-                _shop.ApplyMerchantDiscounts(result.DealtCards);
+                _shop.ApplyMerchantDiscounts(result.DealtCards, effectiveRng);
             }
             // #5 & #18：对显式声明 CanSelectMultiple=true && SelectionIsFree=true 且未硬写 MaxSelections 的全拿事件
             // （如 [Jungle Ruins] Grab the Loot / Grab the Loot / Mystery Bundle），自动按实际发牌数设置可多选上限。
@@ -1608,6 +1608,8 @@ public sealed class EncounterStepEngine
                 continue;
             }
 
+            bool enchantmentChanged = false;
+            bool isEnchantmentReverted = false;
             if (prevSnap.TryGetValue(core, out var snap))
             {
                 if (core.Tier != snap.Tier)
@@ -1623,6 +1625,7 @@ public sealed class EncounterStepEngine
                         Enum.TryParse<EEnchantmentType>(core.Enchantment, true, out var enchEnum))
                     {
                         entry.Enchantment = enchEnum;
+                        enchantmentChanged = true;
                         result.Events.Add(new GameSimEventCardEnchanted
                         {
                             InstanceId = entry.InstanceId,
@@ -1636,6 +1639,8 @@ public sealed class EncounterStepEngine
                     {
                         // D2-P1-09：补齐附魔移除（Disenchant/Revert）同步，发射 IsReverted=true
                         entry.Enchantment = null;
+                        enchantmentChanged = true;
+                        isEnchantmentReverted = true;
                         result.Events.Add(new GameSimEventCardEnchanted
                         {
                             InstanceId = entry.InstanceId,
@@ -1645,6 +1650,17 @@ public sealed class EncounterStepEngine
                         result.ChangeLogs.Add($"Disenchant:{entry.InstanceId}");
                         result.ModifiedCardIds.Add(entry.InstanceId);
                     }
+                }
+            }
+
+            // P1-8：同步 Tiny / 有效物理尺寸（Item 按 core.EffectiveSize 解析）
+            if (entry.Type == ECardType.Item)
+            {
+                var effectiveSize = ResolveEffectiveCardSize(core, entry.Type);
+                if (entry.Size != effectiveSize)
+                {
+                    entry.Size = effectiveSize;
+                    result.ModifiedCardIds.Add(entry.InstanceId);
                 }
             }
 
@@ -1660,6 +1676,37 @@ public sealed class EncounterStepEngine
                 entry.Tags.Clear();
                 foreach (var t in expectedTags) entry.Tags.Add(t);
                 result.ModifiedCardIds.Add(entry.InstanceId);
+            }
+
+            // P1-8：同步 HiddenTags（含附魔 / Tiny / 动态能力隐藏标签，与 RunState 同步口径对齐）
+            var expectedHiddenTags = new HashSet<EHiddenTag>();
+            foreach (string rawHiddenTag in core.GetAllHiddenTags())
+            {
+                if (Enum.TryParse<EHiddenTag>(rawHiddenTag, true, out var parsedHiddenTag))
+                    expectedHiddenTags.Add(parsedHiddenTag);
+            }
+            bool shouldReplaceHiddenTags = enchantmentChanged
+                || isEnchantmentReverted
+                || core.Template.HiddenTags.Count > 0
+                || !string.IsNullOrEmpty(core.Enchantment)
+                || core.IsTiny
+                || core.ActiveAbilities.Count > 0;
+            if (shouldReplaceHiddenTags)
+            {
+                if (!entry.HiddenTags.SetEquals(expectedHiddenTags))
+                {
+                    entry.HiddenTags.Clear();
+                    foreach (var ht in expectedHiddenTags) entry.HiddenTags.Add(ht);
+                    result.ModifiedCardIds.Add(entry.InstanceId);
+                }
+            }
+            else
+            {
+                foreach (var ht in expectedHiddenTags)
+                {
+                    if (entry.HiddenTags.Add(ht))
+                        result.ModifiedCardIds.Add(entry.InstanceId);
+                }
             }
 
             bool forceAllAttrs = result.ModifiedCardIds.Contains(entry.InstanceId) && !string.IsNullOrWhiteSpace(entry.CustomCardId);
@@ -1747,6 +1794,11 @@ public sealed class EncounterStepEngine
                 Enum.TryParse<EEnchantmentType>(core.Enchantment, true, out var ench))
             {
                 entry.Enchantment = ench;
+            }
+            else if (string.IsNullOrEmpty(core.Enchantment))
+            {
+                // P1-8：货架卡附魔被移除时同步清空 Enchantment，防止残留旧附魔
+                entry.Enchantment = null;
             }
             SyncEntryAttributesFromCore(entry, core);
         }
@@ -1836,7 +1888,7 @@ public sealed class EncounterStepEngine
                 {
                     InstanceId = instId,
                     Type = cardType,
-                    Size = ShopEngine.ParseSize(core.Template.Size),
+                    Size = ResolveEffectiveCardSize(core, cardType),
                     Tier = ShopEngine.ParseTier(core.Tier.ToString()),
                     CoreCard = core,
                 };
@@ -1892,24 +1944,23 @@ public sealed class EncounterStepEngine
             TemplateId = wireGuid,
             CustomCardId = customCardId,
             Type = cardType,
-            Size = ShopEngine.ParseSize(core.Template.Size),
+            Size = ResolveEffectiveCardSize(core, cardType),
             Tier = ShopEngine.ParseTier(core.Tier.ToString()),
             Enchantment = ench,
             Owner = ECombatantId.Player,
             Section = section,
             Socket = socket,
-            CoreCard = core,
         };
+        // P1-8：强制通过 BindAlignedCoreCard 对齐 entry.InstanceId 与 core.InstanceId，防止随机 UUID 割裂
+        entry.BindAlignedCoreCard(core);
         RunState.PopulateMetaFromTemplate(entry, _pool.Get(core.Template.Id), core.Template);
         SyncEntryAttributesFromCore(entry, core);
 
-        if (cardType == ECardType.Item)
+        if (cardType is ECardType.Item or ECardType.Skill)
         {
-            var (buy, sell) = ShopEngine.PriceFor(entry.Size, entry.Tier, _repo.GameMode.StandardPrices);
-            if (!entry.Attributes.ContainsKey(ECardAttributeType.BuyPrice))
-                entry.Attributes[ECardAttributeType.BuyPrice] = buy;
-            if (!entry.Attributes.ContainsKey(ECardAttributeType.SellPrice))
-                entry.Attributes[ECardAttributeType.SellPrice] = sell;
+            var prices = _repo.GameMode.StandardPrices;
+            entry.Attributes[ECardAttributeType.BuyPrice] = RunState.ComputeCardBuyPrice(entry, core, prices);
+            entry.Attributes[ECardAttributeType.SellPrice] = _run.ResolveAuthoritativeSellPrice(entry, prices);
         }
 
         _run.Cards[instId] = entry;
@@ -1990,45 +2041,151 @@ public sealed class EncounterStepEngine
         _run.SelectionSet.Remove(entry.InstanceId);
     }
 
-    private static bool SyncEntryAttributesFromCore(
+    private static ECardSize ResolveEffectiveCardSize(CardInstance core, ECardType cardType)
+    {
+        if (cardType != ECardType.Item)
+            return ShopEngine.ParseSize(core.Template.Size);
+
+        return core.EffectiveSize switch
+        {
+            CardSize.Small => ECardSize.Small,
+            CardSize.Medium => ECardSize.Medium,
+            CardSize.Large => ECardSize.Large,
+            _ => ShopEngine.ParseSize(core.Template.Size),
+        };
+    }
+
+    private static bool HasPositiveBuyPriceAdd(CardInstance core)
+        => (core.PermanentAdd.GetValueOrDefault("BuyPrice", 0)
+          + core.HourAdd.GetValueOrDefault("BuyPrice", 0)
+          + core.DayAdd.GetValueOrDefault("BuyPrice", 0)
+          + core.AuraAdd.GetValueOrDefault("BuyPrice", 0)) > 0;
+
+    private bool SyncEntryAttributesFromCore(
         RunState.CardEntry entry,
         CardInstance core,
         bool recordForceSync = false,
         bool forceAll = false)
     {
         bool anyChanged = false;
-        foreach (string key in core.EnumeratePresentAttributeKeys())
+        var presentKeys = new HashSet<string>(core.EnumeratePresentAttributeKeys(), StringComparer.OrdinalIgnoreCase);
+
+        void ApplyAttrValue(ECardAttributeType attrType, int newVal)
         {
-            if (Enum.TryParse<ECardAttributeType>(key, out var attrType))
-            {
-                int newVal = attrType == ECardAttributeType.Flying
-                    ? Math.Max(core.IsFlying ? 1 : 0, (int)Math.Round(core.GetAttribute(key)))
-                    : (int)Math.Round(core.GetAttribute(key));
-                bool changed = !entry.Attributes.TryGetValue(attrType, out int oldVal) || oldVal != newVal;
-                entry.Attributes[attrType] = newVal;
-                if (changed)
-                {
-                    anyChanged = true;
-                    if (recordForceSync)
-                        entry.PendingForceSyncAttributes[attrType] = newVal;
-                }
-                else if (recordForceSync && forceAll)
-                {
-                    entry.PendingForceSyncAttributes[attrType] = newVal;
-                }
-            }
-        }
-        if (core.IsFlying)
-        {
-            bool changed = !entry.Attributes.TryGetValue(ECardAttributeType.Flying, out int oldFly) || oldFly != 1;
-            entry.Attributes[ECardAttributeType.Flying] = 1;
+            bool changed = !entry.Attributes.TryGetValue(attrType, out int oldVal) || oldVal != newVal;
+            entry.Attributes[attrType] = newVal;
             if (changed)
             {
                 anyChanged = true;
                 if (recordForceSync)
-                    entry.PendingForceSyncAttributes[ECardAttributeType.Flying] = 1;
+                    entry.PendingForceSyncAttributes[attrType] = newVal;
+            }
+            else if (recordForceSync && forceAll)
+            {
+                entry.PendingForceSyncAttributes[attrType] = newVal;
             }
         }
+
+        foreach (string key in presentKeys)
+        {
+            // Value 经济价值通过 ResolveAuthoritativeSellPrice 汇入 SellPrice，不直写为独立客户端属性
+            if (key.Equals("Value", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!Enum.TryParse<ECardAttributeType>(key, ignoreCase: true, out var attrType))
+                continue;
+            if (attrType is ECardAttributeType.BuyPrice or ECardAttributeType.SellPrice)
+                continue;
+
+            int newVal = attrType == ECardAttributeType.Flying
+                ? Math.Max(core.IsFlying ? 1 : 0, (int)Math.Round(core.GetAttribute(key)))
+                : (int)Math.Round(core.GetAttribute(key));
+            ApplyAttrValue(attrType, newVal);
+        }
+
+        if (core.IsFlying)
+        {
+            ApplyAttrValue(ECardAttributeType.Flying, 1);
+        }
+
+        // P1-8：BuyPrice / SellPrice 统一走权威函数（含 Value 联动与 DoubleEconomy，兼容 Item 与 Skill）
+        var prices = _repo.GameMode.StandardPrices;
+        bool isFreeCandidate = entry.IsFreeCandidate || (entry.Owner == null && _run.SelectionRules.SelectionIsFree);
+        bool keepFreeZeroBuy = isFreeCandidate
+            && entry.Attributes.TryGetValue(ECardAttributeType.BuyPrice, out int freeCurBuy)
+            && freeCurBuy == 0
+            && !HasPositiveBuyPriceAdd(core);
+        if (!keepFreeZeroBuy &&
+            (entry.Type is ECardType.Item or ECardType.Skill ||
+             presentKeys.Contains("BuyPrice") ||
+             entry.Attributes.ContainsKey(ECardAttributeType.BuyPrice)))
+        {
+            bool shouldSyncBuy = presentKeys.Contains("BuyPrice")
+                || entry.Attributes.ContainsKey(ECardAttributeType.BuyPrice)
+                || (!isFreeCandidate && entry.Owner == null && entry.Type is ECardType.Item or ECardType.Skill);
+            if (shouldSyncBuy)
+            {
+                int newBuy = RunState.ComputeCardBuyPrice(entry, core, prices);
+                ApplyAttrValue(ECardAttributeType.BuyPrice, newBuy);
+            }
+        }
+
+        if (entry.Type is ECardType.Item or ECardType.Skill ||
+            presentKeys.Contains("SellPrice") ||
+            presentKeys.Contains("Value") ||
+            entry.Attributes.ContainsKey(ECardAttributeType.SellPrice))
+        {
+            int newSell = RunState.ResolveAuthoritativeSellPrice(entry, core, prices, _run.CustomRules);
+            ApplyAttrValue(ECardAttributeType.SellPrice, newSell);
+        }
+
+        // P1-8：清理不再存在于 core 的非价格旧属性键，避免附魔撤销或状态消失后残留幽灵属性
+        List<ECardAttributeType>? keysToRemove = null;
+        foreach (var existingAttr in entry.Attributes.Keys)
+        {
+            if (existingAttr is ECardAttributeType.BuyPrice
+                or ECardAttributeType.SellPrice
+                or ECardAttributeType.Ammo
+                or ECardAttributeType.AmmoMax
+                or ECardAttributeType.Counter
+                or ECardAttributeType.CooldownMax
+                or ECardAttributeType.QuestCompletedCount)
+            {
+                continue;
+            }
+            if (existingAttr == ECardAttributeType.Flying && core.IsFlying) continue;
+            if (existingAttr == ECardAttributeType.Tiny && core.IsTiny) continue;
+            if (existingAttr == ECardAttributeType.Heated && core.Heated) continue;
+            if (existingAttr == ECardAttributeType.Chilled && core.Chilled) continue;
+            if (existingAttr == ECardAttributeType.Freeze && core.FreezeMs > 0) continue;
+            if (existingAttr == ECardAttributeType.Haste && core.HasteMs > 0) continue;
+            if (existingAttr == ECardAttributeType.Slow && core.SlowMs > 0) continue;
+            if (existingAttr == ECardAttributeType.Multicast &&
+                entry.Type == ECardType.Item &&
+                core.BaseAttributes.GetValueOrDefault("CooldownMax", 0) > 0)
+            {
+                continue;
+            }
+
+            string attrName = existingAttr.ToString();
+            if (attrName.StartsWith("Quest_", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!presentKeys.Contains(attrName))
+            {
+                keysToRemove ??= new List<ECardAttributeType>();
+                keysToRemove.Add(existingAttr);
+            }
+        }
+        if (keysToRemove != null)
+        {
+            for (int i = 0; i < keysToRemove.Count; i++)
+            {
+                var rem = keysToRemove[i];
+                entry.Attributes.Remove(rem);
+                entry.PendingForceSyncAttributes.Remove(rem);
+            }
+            anyChanged = true;
+        }
+
         return anyChanged;
     }
 
@@ -2050,7 +2207,7 @@ public sealed class EncounterStepEngine
             .ThenBy(c => c.Socket.HasValue ? (int)c.Socket.Value : int.MaxValue)
             .ThenBy(c => c.InstanceId, StringComparer.Ordinal))
         {
-            string tplId = entry.TemplateId.ToString();
+            string tplId = RunState.ResolveCoreTemplateId(entry);
             if (!CardPool.TryResolveExpeditionRoomForTicket(tplId, out var roomId) || string.IsNullOrEmpty(roomId))
                 continue;
 

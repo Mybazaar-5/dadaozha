@@ -104,6 +104,58 @@ public sealed partial class Persistence
     }
 
     /// <summary>
+    /// 批量吊销指定账号的活跃令牌（可按 tokenType 过滤，并可豁免单枚当前会话令牌哈希）。
+    /// 返回本次被吊销的令牌哈希列表供内存缓存同步摘除。
+    /// </summary>
+    public List<string> RevokeAccountTokens(
+        Guid accountId,
+        string? tokenType = null,
+        string? exceptTokenHash = null,
+        DateTime? nowUtc = null)
+    {
+        if (accountId == Guid.Empty) return new List<string>();
+        string nowIso = (nowUtc ?? DateTime.UtcNow).ToString("O");
+        return ExecuteWrite((conn, tx) =>
+        {
+            var revoked = new List<string>();
+            string filter = "WHERE account_id = $aid AND revoked_at = ''";
+            if (!string.IsNullOrWhiteSpace(tokenType))
+                filter += " AND token_type = $tt";
+            if (!string.IsNullOrWhiteSpace(exceptTokenHash))
+                filter += " AND token_hash <> $ex";
+
+            using (var sel = conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = $"SELECT token_hash FROM account_tokens {filter};";
+                sel.Parameters.AddWithValue("$aid", accountId.ToString("D"));
+                if (!string.IsNullOrWhiteSpace(tokenType))
+                    sel.Parameters.AddWithValue("$tt", tokenType.Trim());
+                if (!string.IsNullOrWhiteSpace(exceptTokenHash))
+                    sel.Parameters.AddWithValue("$ex", exceptTokenHash.Trim());
+                using var r = sel.ExecuteReader();
+                while (r.Read()) revoked.Add(r.GetString(0));
+            }
+
+            if (revoked.Count > 0)
+            {
+                using var upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = $"UPDATE account_tokens SET revoked_at = $now {filter};";
+                upd.Parameters.AddWithValue("$now", nowIso);
+                upd.Parameters.AddWithValue("$aid", accountId.ToString("D"));
+                if (!string.IsNullOrWhiteSpace(tokenType))
+                    upd.Parameters.AddWithValue("$tt", tokenType.Trim());
+                if (!string.IsNullOrWhiteSpace(exceptTokenHash))
+                    upd.Parameters.AddWithValue("$ex", exceptTokenHash.Trim());
+                upd.ExecuteNonQuery();
+            }
+
+            return revoked;
+        });
+    }
+
+    /// <summary>
     /// 限制单个账号指定类型令牌的活跃数量上限（默认 5 枚多端并发不互踢），仅淘汰超出上限的最旧令牌。
     /// 返回被淘汰的令牌哈希列表供内存缓存同步摘除。
     /// </summary>
@@ -213,7 +265,8 @@ public sealed partial class Persistence
         uint FinalDay,
         string RemovalReason,
         DateTime JoinedAt,
-        DateTime LastSeenAt);
+        DateTime LastSeenAt,
+        uint LastCompletedPvpDay = 0);
 
     public sealed record TournamentMatchupRow(
         string LobbyId,
@@ -360,13 +413,15 @@ public sealed partial class Persistence
                         member_state, connection_state, ai_takeover_since, missed_pvp_days,
                         current_day, current_hour, is_ready_h6_pvp, has_finished_run,
                         is_champion, is_eliminated, is_conceded, final_place,
-                        victories, defeats, prestige, final_day, removal_reason, joined_at, last_seen_at
+                        victories, defeats, prestige, final_day, removal_reason, joined_at, last_seen_at,
+                        last_completed_pvp_day
                     ) VALUES (
                         $lid, $aid, $u, $h, $ai,
                         $ms, $cs, $ats, $mpd,
                         $cd, $ch, $rh6, $hfr,
                         $ic, $ie, $ico, $fp,
-                        $v, $d, $p, $fd, $rr, $ja, $lsa
+                        $v, $d, $p, $fd, $rr, $ja, $lsa,
+                        $lcpd
                     )
                     ON CONFLICT(lobby_id, account_id) DO UPDATE SET
                         username = excluded.username,
@@ -388,7 +443,8 @@ public sealed partial class Persistence
                         prestige = excluded.prestige,
                         final_day = excluded.final_day,
                         removal_reason = excluded.removal_reason,
-                        last_seen_at = excluded.last_seen_at;
+                        last_seen_at = excluded.last_seen_at,
+                        last_completed_pvp_day = excluded.last_completed_pvp_day;
                     """;
                 up.Parameters.AddWithValue("$lid", m.LobbyId);
                 up.Parameters.AddWithValue("$aid", m.AccountId);
@@ -414,6 +470,7 @@ public sealed partial class Persistence
                 up.Parameters.AddWithValue("$rr", m.RemovalReason ?? "");
                 up.Parameters.AddWithValue("$ja", m.JoinedAt.ToString("O"));
                 up.Parameters.AddWithValue("$lsa", m.LastSeenAt.ToString("O"));
+                up.Parameters.AddWithValue("$lcpd", (int)m.LastCompletedPvpDay);
                 up.ExecuteNonQuery();
             }
         });
@@ -473,7 +530,8 @@ public sealed partial class Persistence
                            member_state, connection_state, ai_takeover_since, missed_pvp_days,
                            current_day, current_hour, is_ready_h6_pvp, has_finished_run,
                            is_champion, is_eliminated, is_conceded, final_place,
-                           victories, defeats, prestige, final_day, removal_reason, joined_at, last_seen_at
+                           victories, defeats, prestige, final_day, removal_reason, joined_at, last_seen_at,
+                           last_completed_pvp_day
                     FROM tournament_lobby_members
                     WHERE lobby_id = $lid
                     ORDER BY joined_at ASC;
@@ -491,7 +549,8 @@ public sealed partial class Persistence
                         mr.GetInt32(11) != 0, mr.GetInt32(12) != 0,
                         mr.GetInt32(13) != 0, mr.GetInt32(14) != 0, mr.GetInt32(15) != 0, mr.GetInt32(16),
                         mr.GetInt32(17), mr.GetInt32(18), mr.GetInt32(19), (uint)Math.Max(1, mr.GetInt32(20)),
-                        mr.GetString(21), ParseUtc(mr.GetString(22)), ParseUtc(mr.GetString(23))));
+                        mr.GetString(21), ParseUtc(mr.GetString(22)), ParseUtc(mr.GetString(23)),
+                        mr.IsDBNull(24) ? 0u : (uint)Math.Max(0, mr.GetInt32(24))));
                 }
                 result.Add((l, members));
             }
@@ -959,9 +1018,39 @@ public sealed partial class Persistence
         DateTime CreatedAt,
         string VisualBindingsJson = "");
 
+    /// <summary>检测字节载荷是否为 GZip 魔数头（0x1F 0x8B）。</summary>
+    public static bool IsGzipPayload(ReadOnlySpan<byte> data)
+        => data.Length >= 2 && data[0] == 0x1F && data[1] == 0x8B;
+
+    /// <summary>检测字节载荷是否已经过 MessagePack Lz4BlockArray / Lz4Block 压缩（ext type 98/99）。</summary>
+    public static bool IsMessagePackLz4Payload(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 3) return false;
+        return data[0] switch
+        {
+            0xC7 => data[2] is 98 or 99,                  // ext8: [0xC7, len(1), type(1), ...]
+            0xC8 => data.Length >= 4 && data[3] is 98 or 99, // ext16: [0xC8, len(2), type(1), ...]
+            0xC9 => data.Length >= 6 && data[5] is 98 or 99, // ext32: [0xC9, len(4), type(1), ...]
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// P0-3：对已自带 MessagePack LZ4 压缩且未超限的 CombatSim 载荷直接零二次压缩存盘；
+    /// 对未压缩载荷或恰好以 GZip 魔数 0x1F 0x8B 开头的数据仍走 GZip 包装，读侧按魔数双兼容新老历史记录。
+    /// </summary>
     public static byte[]? CompressReplayPayload(byte[]? rawMsgPack)
     {
         if (rawMsgPack == null || rawMsgPack.Length == 0) return null;
+
+        // 已是 MessagePack LZ4 压缩包且不碰撞 GZip 魔数、体积已在上限内 -> 直接原样存盘，省去 100% 双重 GZip CPU
+        if (IsMessagePackLz4Payload(rawMsgPack) && !IsGzipPayload(rawMsgPack) && rawMsgPack.Length <= MaxReplayBlobBytes)
+            return rawMsgPack;
+
+        // 小体积普通 MsgPack（未超 1KB 且不碰撞 GZip 魔数）亦可免 GZip 直存
+        if (rawMsgPack.Length <= 1024 && !IsGzipPayload(rawMsgPack))
+            return rawMsgPack;
+
         using var ms = new MemoryStream();
         using (var gz = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
         {
@@ -974,6 +1063,12 @@ public sealed partial class Persistence
     public static byte[]? DecompressReplayPayload(byte[]? compressed)
     {
         if (compressed == null || compressed.Length == 0) return null;
+
+        // 新格式直存（LZ4 MsgPack 或小型裸 MsgPack）：非 GZip 魔数直接透传返回
+        if (!IsGzipPayload(compressed))
+            return compressed;
+
+        // 老格式历史 GZip 数据（含 0x1F 0x8B 魔数）：无缝解压保持 100% 向后兼容
         using var input = new MemoryStream(compressed);
         using var gz = new GZipStream(input, CompressionMode.Decompress);
         using var output = new MemoryStream();

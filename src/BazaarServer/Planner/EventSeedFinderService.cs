@@ -392,9 +392,14 @@ public sealed class EventSeedFinderService : IDisposable
 
     /// <summary>
     /// 1. 事件目录（供 GET /api/planner/catalog/events）：
-    /// 返回指定英雄与 Mod 环境下在 Day 1..10 内可能出现的全部事件 / 商人 / 祭坛 / 野怪及其准确天数窗。
+    /// 返回指定英雄、规则与 Mod 环境下在 Day 1..10 内可能出现的全部事件 / 商人 / 祭坛 / 野怪及其准确天数窗。
+    /// 与 PreviewSeed / StartJob 共享同一 ResolveSimulationEnvironment，确保下拉候选与搜种判定 100% 同源。
     /// </summary>
-    public List<CatalogEventItemDto> ListCatalogEvents(string? hero, IReadOnlyList<string>? selectedModIds)
+    public List<CatalogEventItemDto> ListCatalogEvents(
+        string? hero,
+        IReadOnlyList<string>? selectedModIds,
+        bool useMyRules = false,
+        CustomRunRuleSet? playerRules = null)
     {
         string? normalizedHero = string.IsNullOrWhiteSpace(hero)
             ? "Vanessa"
@@ -402,9 +407,8 @@ public sealed class EventSeedFinderService : IDisposable
         if (normalizedHero == null)
             return new List<CatalogEventItemDto>();
 
-        var modCtx = ResolveModContext(selectedModIds);
-        var stdRules = BuildStandardSimulationRules(selectedModIds, modCtx);
-        var map = BuildEligibleCatalogMap(normalizedHero, stdRules, modCtx);
+        var (modCtx, simRules, _) = ResolveSimulationEnvironment(useMyRules, selectedModIds, playerRules);
+        var map = BuildEligibleCatalogMap(normalizedHero, simRules, modCtx);
 
         var items = new List<CatalogEventItemDto>(map.Count);
         foreach (var meta in map.Values)
@@ -1265,8 +1269,19 @@ public sealed class EventSeedFinderService : IDisposable
     {
         if (useMyRules && playerRules != null)
         {
-            var modCtx = ResolveModContext(playerRules.SelectedModIds);
+            // 若调用方显式传入规划器顶栏所选 Mod 列表（requestModIds != null，含显式清空后的空列表），
+            // 优先使用规划器 Mod 环境并沿用玩家规则中的其余玩法开关；未传时沿用玩家规则中的 SelectedModIds。
+            List<string>? effectiveModIds = requestModIds != null
+                ? requestModIds
+                    .Where(id => !string.IsNullOrWhiteSpace(id))
+                    .Select(id => id.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList()
+                : playerRules.SelectedModIds;
+            var modCtx = ResolveModContext(effectiveModIds);
             var normalized = playerRules.CloneNormalized(modCtx.CustomMutatorsById, preserveUnregisteredMutators: false);
+            if (requestModIds != null)
+                normalized.SelectedModIds = effectiveModIds ?? new List<string>();
             // 推演种子由候选 seed 直接驱动（RunState.MasterSeed），清除旧固定种子字段避免干扰
             normalized.FixedRunSeed = null;
             normalized.CustomSeedText = null;

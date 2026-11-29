@@ -1,9 +1,11 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using BazaarGameShared.Domain.Cards;
@@ -73,12 +75,24 @@ internal static partial class CompatAuditPatch
     private static ERunState _pendingChainedPedestalTargetState;
     private static float _pendingChainedPedestalUntil;
 
-    // P2-42：CardTooltipController.ClearCurrentCard 原生死代码退订修补反射句柄
+    // P2-42：CardTooltipController.ClearCurrentCard 原生死代码退订修补预编译委托与实例委托缓存
     private static FieldInfo _ctcIsInitializedField;
     private static FieldInfo _ctcIsLockedField;
     private static FieldInfo _ctcPrimaryControllerField;
     private static MethodInfo _ctcOnPrimaryShowCompletedMethod;
     private static EventInfo _btcOnShowCompletedEvent;
+    private static Func<object, bool> _ctcGetIsInitializedDelegate;
+    private static Func<object, bool> _ctcGetIsLockedDelegate;
+    private static Func<object, object> _ctcGetPrimaryControllerDelegate;
+    private static Action<object, Delegate> _btcRemoveOnShowCompletedDelegate;
+    private static readonly ConditionalWeakTable<object, Delegate> _ctcOnPrimaryShowDelegateCache = new();
+
+    // 性能优化：用存活登记集合与局内标志取代全场景 FindObjectsByType(..., FindObjectsInactive.Include)
+    private static readonly HashSet<Component> _liveBoardPresentations = new();
+    private static readonly List<Component> _liveBoardPresScratch = new(8);
+    private static volatile bool _everEnteredPedestalInRun;
+    private static volatile bool _anyUpgradePreviewEntered;
+    private static readonly ConcurrentDictionary<string, Func<object>> _staticDataMemberGetters = new(StringComparer.Ordinal);
 
     private static WeakReference<object> _pendingPedestalItemCtrlRef;
     private static InstanceId _pendingPedestalCardId;
@@ -469,7 +483,7 @@ internal static partial class CompatAuditPatch
 
         if (pedTpl == null)
         {
-            var curEncCtrl = GetStaticDataMember("CurrentEncounterController");
+            var curEncCtrl = GameInspector.GetDataCurrentEncounterController();
             if (curEncCtrl != null && !(curEncCtrl is UnityEngine.Object uo && uo == null))
             {
                 var encCard = GameInspector.GetMember(curEncCtrl, "CardData");
@@ -493,13 +507,10 @@ internal static partial class CompatAuditPatch
 
         if (pedTpl == null)
         {
-            if (GetStaticDataMember("CurrentEncounterId") is Guid encGuid && encGuid != Guid.Empty)
+            Guid encGuid = GameInspector.GetDataCurrentEncounterIdGuid();
+            if (encGuid != Guid.Empty)
             {
-                var dataType = GameInspector.FindTypeSafe("TheBazaar.Data");
-                var getStaticM = dataType?.GetMethod("GetStatic", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
-                var staticMgr = getStaticM?.Invoke(null, null);
-                var getCardM = staticMgr?.GetType().GetMethod("GetCardById", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Guid) }, null);
-                pedTpl = getCardM?.Invoke(staticMgr, new object[] { encGuid }) as TCardEncounterPedestal;
+                pedTpl = GameInspector.GetDataCardById(encGuid) as TCardEncounterPedestal;
             }
         }
 
@@ -509,12 +520,14 @@ internal static partial class CompatAuditPatch
 
     private static object GetStaticDataMember(string memberName)
     {
-        var dataType = GameInspector.FindTypeSafe("TheBazaar.Data");
-        if (dataType == null) return null;
-        var p = dataType.GetProperty(memberName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-        if (p != null) return p.GetValue(null);
-        var f = dataType.GetField(memberName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-        return f?.GetValue(null);
+        if (string.IsNullOrEmpty(memberName)) return null;
+        Func<object> getter = _staticDataMemberGetters.GetOrAdd(memberName, static name =>
+        {
+            Type dataType = GameInspector.FindTypeSafe("TheBazaar.Data");
+            return dataType != null ? GameInspector.CompileStaticGetter(dataType, name) : static () => null;
+        });
+        try { return getter(); }
+        catch { return null; }
     }
 
     private static bool IsUpgradeablePlayerItem(object card)
@@ -679,6 +692,7 @@ internal static partial class CompatAuditPatch
         _pedestalCommitRequested = false;
         _pendingPedestalExitAbort = false;
         _wasInAnyPedestal = true;
+        _everEnteredPedestalInRun = true;
         ResetPendingPedestalCommitTracking();
 
         ApplyPedestalOnEnterRefresh(__instance, checkStillCurrent: false);
@@ -726,6 +740,7 @@ internal static partial class CompatAuditPatch
             }
 
             _wasInUpgradePedestal = true;
+            _anyUpgradePreviewEntered = true;
             RefreshHoveredUpgradePreviewOnEnter(pedTpl);
         }
         catch (Exception ex)
@@ -808,11 +823,13 @@ internal static partial class CompatAuditPatch
             if (nowPedestalContext)
             {
                 _wasInAnyPedestal = true;
+                _everEnteredPedestalInRun = true;
                 _pedestalVerifyNonPedestalExit = true;
                 // 断线重连直接切入底座态时兜底同步升级底座标志，确保非底座态 O(1) 短路始终精准
                 if (!_wasInUpgradePedestal && ResolveActiveUpgradePedestalTemplate(null, nowPedestal ? cur : null) != null)
                 {
                     _wasInUpgradePedestal = true;
+                    _anyUpgradePreviewEntered = true;
                 }
                 var curPres = GetBoardStatePresentationObj(__instance);
                 if (curPres != null)
@@ -824,6 +841,7 @@ internal static partial class CompatAuditPatch
             if ((wasPedestal || _wasInUpgradePedestal) && !nowPedestal)
             {
                 _wasInUpgradePedestal = false;
+                _anyUpgradePreviewEntered = true;
                 ExitAllUpgradePreviewsSafely();
                 // P1-13：切离祭坛时核验目标及玩家物品 3D 视觉品阶（uiTier）与 CardData.Tier 是否一致
                 ReconcilePedestalUpgradedItemVisuals(_lastPedestalUpgradedCardId, "BoardManager.OnStateChanged:LeavePedestal", scanAllPlayerItems: true);
@@ -854,24 +872,34 @@ internal static partial class CompatAuditPatch
             }
             else if (curStateName is "EncounterState" or "ChoiceState" or "CombatState" or "PVPCombatState" or "LootState")
             {
-                // P0-02：进入 Encounter/Choice/Combat/Loot 等非祭坛态时，统一清扫孤儿 3D 祭坛 GameObject 并执行 ExitUpgradePreview()
+                // P0-02：进入非祭坛态时仅当本局曾进过祭坛或存在已登记呈现对象才执行兜底清扫，常规 Choice <-> Encounter 零全表扫描
                 if (!nowPedestalContext)
                 {
-                    ExitAllUpgradePreviewsSafely();
+                    if (_anyUpgradePreviewEntered)
+                    {
+                        ExitAllUpgradePreviewsSafely();
+                    }
                     if (!HasActiveCurrentEncounterId())
                     {
                         ClearStaleBoardManagerEncounterAssetSo(__instance);
                     }
                     var curPres = GetBoardStatePresentationObj(__instance);
-                    if (curPres != null && (IsTrackedOrPedestalPresentation(curPres) || curStateName is "ChoiceState" or "CombatState" or "PVPCombatState" or "LootState"))
+                    bool needCleanup = _everEnteredPedestalInRun || curPres != null || HasAnyLiveBoardPresentations();
+                    if (needCleanup)
                     {
-                        CleanupStalePedestalBoardPresentation(__instance, "OnStateChanged:" + curStateName, forceImmediate: false, allowWhileInPedestalState: false);
+                        if (curPres != null && (IsTrackedOrPedestalPresentation(curPres) || curStateName is "ChoiceState" or "CombatState" or "PVPCombatState" or "LootState"))
+                        {
+                            CleanupStalePedestalBoardPresentation(__instance, "OnStateChanged:" + curStateName, forceImmediate: false, allowWhileInPedestalState: false);
+                        }
+                        var keepPres = GetBoardStatePresentationObj(__instance);
+                        SweepOrphanPedestalPresentationsInScene(
+                            keepPres != null && !IsTrackedOrPedestalPresentation(keepPres) ? keepPres : null,
+                            forceBypassThrottle: false);
+                        if (_everEnteredPedestalInRun)
+                        {
+                            SweepOrphanPedestalChildrenUnderOpponentAnchor(__instance);
+                        }
                     }
-                    var keepPres = GetBoardStatePresentationObj(__instance);
-                    SweepOrphanPedestalPresentationsInScene(
-                        keepPres != null && !IsTrackedOrPedestalPresentation(keepPres) ? keepPres : null,
-                        forceBypassThrottle: true);
-                    SweepOrphanPedestalChildrenUnderOpponentAnchor(__instance);
                 }
             }
         }
@@ -881,14 +909,31 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static bool HasAnyLiveBoardPresentations()
+    {
+        lock (_pedestalPresLock)
+        {
+            return _liveBoardPresentations.Count > 0 || _pedestalPresentationIds.Count > 0;
+        }
+    }
+
     private static void BoardStatePresentationInitializePostfix(object __instance)
     {
         try
         {
             if (__instance == null || (__instance is UnityEngine.Object uo && uo == null)) return;
+            if (__instance is Component liveComp)
+            {
+                lock (_pedestalPresLock)
+                {
+                    if (_liveBoardPresentations.Count > 64) _liveBoardPresentations.Clear();
+                    _liveBoardPresentations.Add(liveComp);
+                }
+            }
             // P1-27：切板过场期间不将切板演出实例错误登记为祭坛实例
             if (!IsBoardTransitioning() && (IsInPedestalContext() || HasPedestalFeature(__instance)))
             {
+                _everEnteredPedestalInRun = true;
                 TrackPedestalPresentation(__instance);
             }
         }
@@ -904,6 +949,7 @@ internal static partial class CompatAuditPatch
                 int id = comp.GetInstanceID();
                 lock (_pedestalPresLock)
                 {
+                    _liveBoardPresentations.Remove(comp);
                     _pedestalPresentationIds.Remove(id);
                     _forceCleanedPresentationIds.Remove(id);
                     _cleaningUpPresentationIds.Remove(id);
@@ -1537,12 +1583,15 @@ internal static partial class CompatAuditPatch
         _pedestalCommitRequested = false;
         _wasInUpgradePedestal = false;
         _wasInAnyPedestal = false;
+        _everEnteredPedestalInRun = false;
+        _anyUpgradePreviewEntered = false;
         _pendingPedestalExitAbort = false;
         _pedestalVerifyNonPedestalExit = false;
         _lastOrphanPedestalSweepTime = -10f;
         lock (_pedestalPresLock)
         {
             _lastPedestalPresentationId = 0;
+            _liveBoardPresentations.Clear();
             _pedestalPresentationIds.Clear();
             _forceCleanedPresentationIds.Clear();
             _cleaningUpPresentationIds.Clear();
@@ -1557,7 +1606,7 @@ internal static partial class CompatAuditPatch
         Interlocked.Increment(ref _uiRefreshGeneration);
 
         // 4+ 个拖拽/售卖区悬停去重静态字段
-        _activeDraggingItemRef = null;
+        _activeDraggingItem = null;
         _lastPreviewItemId = 0;
         _lastPreviewWorldPos = Vector3.zero;
         _lastPreviewStorageOpen = false;
@@ -1577,31 +1626,48 @@ internal static partial class CompatAuditPatch
             if (isBoardTransitioning && !forceBypassThrottle)
                 return;
 
-            // P0-02：常规热路径无已追踪祭坛时 O(1) 短路；在进入 Encounter/Choice/Combat 或 Reconcile 后强制扫描兜底未登记孤儿 3D 祭坛
+            // 性能优化：彻底消除全场景 UnityEngine.Object.FindObjectsByType(..., FindObjectsInactive.Include) 扫描，
+            // 改由 BoardStatePresentation.Initialize/OnDestroy 维护的存活登记集合 _liveBoardPresentations 直接 O(K) 巡检（K 通常为 0~2）
+            _liveBoardPresScratch.Clear();
             bool hasTrackedPedestals;
             lock (_pedestalPresLock)
             {
                 hasTrackedPedestals = _pedestalPresentationIds.Count > 0;
+                if (_liveBoardPresentations.Count == 0 && !hasTrackedPedestals)
+                {
+                    return;
+                }
+                foreach (var comp in _liveBoardPresentations)
+                {
+                    _liveBoardPresScratch.Add(comp);
+                }
             }
-            if (!hasTrackedPedestals && !forceBypassThrottle)
+
+            if (!hasTrackedPedestals && !forceBypassThrottle && !_everEnteredPedestalInRun)
+            {
+                _liveBoardPresScratch.Clear();
                 return;
+            }
 
             float now = Time.unscaledTime;
             if (!forceBypassThrottle && validKeepPres == null && now - _lastOrphanPedestalSweepTime < 0.35f)
             {
+                _liveBoardPresScratch.Clear();
                 return;
             }
             _lastOrphanPedestalSweepTime = now;
 
-            var found = UnityEngine.Object.FindObjectsByType(_bspType, FindObjectsInactive.Include, FindObjectsSortMode.None);
-            if (found == null || found.Length == 0) return;
-
             int keepId = validKeepPres is Component keepComp && keepComp != null ? keepComp.GetInstanceID() : 0;
             bool inPedestalCtx = IsInPedestalContext();
-            foreach (var obj in found)
+            for (int i = 0; i < _liveBoardPresScratch.Count; i++)
             {
-                if (obj == null || (obj is UnityEngine.Object uo && uo == null)) continue;
-                int id = obj is Component comp ? comp.GetInstanceID() : 0;
+                var comp = _liveBoardPresScratch[i];
+                if (comp == null)
+                {
+                    lock (_pedestalPresLock) { _liveBoardPresentations.Remove(comp); }
+                    continue;
+                }
+                int id = comp.GetInstanceID();
                 if (id == 0) continue;
                 if (keepId != 0 && id == keepId) continue;
 
@@ -1609,15 +1675,16 @@ internal static partial class CompatAuditPatch
                 if (IsPresentationCleaningUp(id)) continue;
 
                 bool isTracked = IsTrackedPedestalPresentationId(id);
-                bool hasPedestalFeat = !inPedestalCtx && HasPedestalFeature(obj);
+                bool hasPedestalFeat = !inPedestalCtx && HasPedestalFeature(comp);
                 if (isTracked || (forceBypassThrottle && hasPedestalFeat))
                 {
-                    if (ShortCircuitAndDestroyPresentation(obj))
+                    if (ShortCircuitAndDestroyPresentation(comp))
                     {
                         Interlocked.Increment(ref _pedestalPresentationCleanedCount);
                     }
                 }
             }
+            _liveBoardPresScratch.Clear();
         }
         catch { }
     }
@@ -1642,14 +1709,7 @@ internal static partial class CompatAuditPatch
 
     private static bool HasActiveCurrentEncounterId()
     {
-        try
-        {
-            return GetStaticDataMember("CurrentEncounterId") is Guid encGuid && encGuid != Guid.Empty;
-        }
-        catch
-        {
-            return false;
-        }
+        return GameInspector.GetDataCurrentEncounterIdGuid() != Guid.Empty;
     }
 
     private static void ClearStaleBoardManagerEncounterAssetSo(object boardManager)
@@ -1672,17 +1732,14 @@ internal static partial class CompatAuditPatch
             // V13.2 修复问题 #4（根因 1）：PedestalState 退出调用 AppState.SetState(ChoiceState) 瞬间，
             // Data.CurrentEncounterId 已被置为 null，但 Data.CurrentEncounterController 尚未被 ClearPortrait() 清除！
             // 若继续回退读取旧 CurrentEncounterController，会误判当前仍在基座态，导致 OnStateChanged 跳过清理！
-            if (GetStaticDataMember("CurrentEncounterId") is not Guid encGuid || encGuid == Guid.Empty)
+            Guid encGuid = GameInspector.GetDataCurrentEncounterIdGuid();
+            if (encGuid == Guid.Empty)
                 return false;
 
-            var dataType = GameInspector.FindTypeSafe("TheBazaar.Data");
-            var getStaticM = dataType?.GetMethod("GetStatic", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
-            var staticMgr = getStaticM?.Invoke(null, null);
-            var getCardM = staticMgr?.GetType().GetMethod("GetCardById", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Guid) }, null);
-            if (getCardM?.Invoke(staticMgr, new object[] { encGuid }) is TCardEncounterPedestal)
+            if (GameInspector.GetDataCardById(encGuid) is TCardEncounterPedestal)
                 return true;
 
-            var curEncCtrl = GetStaticDataMember("CurrentEncounterController");
+            var curEncCtrl = GameInspector.GetDataCurrentEncounterController();
             if (curEncCtrl != null && !(curEncCtrl is UnityEngine.Object uo && uo == null))
             {
                 var encCard = GameInspector.GetMember(curEncCtrl, "CardData");
@@ -1800,6 +1857,7 @@ internal static partial class CompatAuditPatch
             int id = comp.GetInstanceID();
             lock (_pedestalPresLock)
             {
+                _liveBoardPresentations.Remove(comp);
                 if (_forceCleanedPresentationIds.Count > 128) _forceCleanedPresentationIds.Clear();
                 newlyMarked = _forceCleanedPresentationIds.Add(id);
                 _pedestalPresentationIds.Remove(id);
@@ -1918,6 +1976,8 @@ internal static partial class CompatAuditPatch
 
     private static void ExitAllUpgradePreviewsSafely()
     {
+        if (!_anyUpgradePreviewEntered && !_wasInUpgradePedestal) return;
+        _anyUpgradePreviewEntered = false;
         EnsurePedestalPreviewReflectionAnchored();
         var tipParent = GetStaticDataMember("TooltipParentComponent");
         if (tipParent != null && !(tipParent is UnityEngine.Object tpuo && tpuo == null))
@@ -3529,8 +3589,8 @@ internal static partial class CompatAuditPatch
     private static bool _lastHintSellZone;
     private static long _lastHintGameSimVer;
 
-    // 拖拽 Top 1：ItemController.PreviewMove 微位移短路 + BoardManager.SetSellZoneHovered 边沿触发（消灭二次 CheckForSellZone）
-    private static WeakReference<Component> _activeDraggingItemRef;
+    // 拖拽 Top 1：ItemController.PreviewMove 微位移短路 + BoardManager.SetSellZoneHovered 边沿触发（零 WeakReference 分配）
+    private static Component _activeDraggingItem;
     private static int _lastPreviewItemId;
     private static Vector3 _lastPreviewWorldPos;
     private static bool _lastPreviewStorageOpen;
@@ -3551,7 +3611,7 @@ internal static partial class CompatAuditPatch
 
     private static void ResetDragPreviewDedupeCache()
     {
-        _activeDraggingItemRef = null;
+        _activeDraggingItem = null;
         _lastPreviewItemId = 0;
         _lastPreviewWorldPos = Vector3.zero;
         _lastPreviewStorageOpen = false;
@@ -3668,13 +3728,29 @@ internal static partial class CompatAuditPatch
                     }
                 }
 
-                if (_cardCtrlShowCardHintMethod != null && patcher.TryPatchMethod(
-                    _cardCtrlShowCardHintMethod,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(CardControllerShowCardHintPrefix)),
-                    optional: true,
-                    label: "CardController.ShowCardHint"))
+                if (_cardCtrlShowCardHintMethod != null)
                 {
-                    _pedestalHintsPatchedCount++;
+                    ParameterInfo[] hintPs = _cardCtrlShowCardHintMethod.GetParameters();
+                    MethodInfo showHintPrefix = AccessTools.Method(typeof(CompatAuditPatch), nameof(CardControllerShowCardHintPrefix));
+                    if (hintPs.Length >= 2 && hintPs[1].ParameterType.IsValueType && hintPs[1].ParameterType.IsEnum)
+                    {
+                        var openGeneric = typeof(CompatAuditPatch).GetMethod(
+                            nameof(CardControllerShowCardHintPrefixGeneric),
+                            BindingFlags.NonPublic | BindingFlags.Static);
+                        if (openGeneric != null)
+                        {
+                            try { showHintPrefix = openGeneric.MakeGenericMethod(hintPs[1].ParameterType); } catch { }
+                        }
+                    }
+
+                    if (patcher.TryPatchMethod(
+                        _cardCtrlShowCardHintMethod,
+                        prefix: showHintPrefix,
+                        optional: true,
+                        label: "CardController.ShowCardHint"))
+                    {
+                        _pedestalHintsPatchedCount++;
+                    }
                 }
 
                 var hideHints = AccessTools.Method(cardCtrlType, "HideCardHints", Type.EmptyTypes);
@@ -3816,6 +3892,29 @@ internal static partial class CompatAuditPatch
                 _ctcOnPrimaryShowCompletedMethod = ctcType.GetMethod("OnPrimaryShowCompletedThenPulse", BindingFlags.NonPublic | BindingFlags.Instance);
                 _btcOnShowCompletedEvent = ctcType.GetEvent("OnShowCompleted", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
 
+                _ctcGetIsInitializedDelegate = GameInspector.CompileInstanceGetter<bool>(ctcType, "_isInitialized");
+                _ctcGetIsLockedDelegate = GameInspector.CompileInstanceGetter<bool>(ctcType, "isLocked");
+                _ctcGetPrimaryControllerDelegate = GameInspector.CompileInstanceGetter<object>(ctcType, "_primaryTooltipController");
+
+                if (_btcOnShowCompletedEvent?.RemoveMethod != null)
+                {
+                    try
+                    {
+                        var removeM = _btcOnShowCompletedEvent.RemoveMethod;
+                        var pTarget = Expression.Parameter(typeof(object), "target");
+                        var pDel = Expression.Parameter(typeof(Delegate), "handler");
+                        var call = Expression.Call(
+                            Expression.Convert(pTarget, removeM.DeclaringType ?? ctcType),
+                            removeM,
+                            Expression.Convert(pDel, _btcOnShowCompletedEvent.EventHandlerType));
+                        _btcRemoveOnShowCompletedDelegate = Expression.Lambda<Action<object, Delegate>>(call, pTarget, pDel).Compile();
+                    }
+                    catch
+                    {
+                        _btcRemoveOnShowCompletedDelegate = (t, d) => _btcOnShowCompletedEvent.RemoveEventHandler(t, d);
+                    }
+                }
+
                 var clearCurrentCard = AccessTools.Method(ctcType, "ClearCurrentCard", Type.EmptyTypes);
                 if (clearCurrentCard != null && _ctcPrimaryControllerField != null && _ctcOnPrimaryShowCompletedMethod != null && _btcOnShowCompletedEvent != null
                     && patcher.TryPatchMethod(
@@ -3839,26 +3938,40 @@ internal static partial class CompatAuditPatch
         try
         {
             if (__instance == null || (__instance is UnityEngine.Object uo && uo == null)) return;
-            // 严格对齐 CardTooltipController.cs:1124 条件：仅在 _isInitialized && !isLocked 时才执行清理退订
-            if (_ctcIsInitializedField != null && _ctcIsInitializedField.GetValue(__instance) is bool init && !init)
+            // 严格对齐 CardTooltipController.cs:1124 条件：仅在 _isInitialized && !isLocked 时才执行清理退订（零反射/零装箱）
+            if (_ctcGetIsInitializedDelegate != null && !_ctcGetIsInitializedDelegate(__instance))
                 return;
-            if (_ctcIsLockedField != null && _ctcIsLockedField.GetValue(__instance) is bool locked && locked)
+            if (_ctcGetIsLockedDelegate != null && _ctcGetIsLockedDelegate(__instance))
                 return;
 
-            var primary = _ctcPrimaryControllerField?.GetValue(__instance);
+            var primary = _ctcGetPrimaryControllerDelegate?.Invoke(__instance);
             if (primary == null || (primary is UnityEngine.Object puo && puo == null))
                 return;
 
             if (_btcOnShowCompletedEvent != null && _ctcOnPrimaryShowCompletedMethod != null)
             {
-                var handler = Delegate.CreateDelegate(
-                    _btcOnShowCompletedEvent.EventHandlerType,
-                    __instance,
-                    _ctcOnPrimaryShowCompletedMethod,
-                    throwOnBindFailure: false);
+                if (!_ctcOnPrimaryShowDelegateCache.TryGetValue(__instance, out Delegate handler))
+                {
+                    handler = Delegate.CreateDelegate(
+                        _btcOnShowCompletedEvent.EventHandlerType,
+                        __instance,
+                        _ctcOnPrimaryShowCompletedMethod,
+                        throwOnBindFailure: false);
+                    if (handler != null)
+                    {
+                        _ctcOnPrimaryShowDelegateCache.Add(__instance, handler);
+                    }
+                }
                 if (handler != null)
                 {
-                    _btcOnShowCompletedEvent.RemoveEventHandler(primary, handler);
+                    if (_btcRemoveOnShowCompletedDelegate != null)
+                    {
+                        _btcRemoveOnShowCompletedDelegate(primary, handler);
+                    }
+                    else
+                    {
+                        _btcOnShowCompletedEvent.RemoveEventHandler(primary, handler);
+                    }
                 }
             }
         }
@@ -4555,18 +4668,89 @@ internal static partial class CompatAuditPatch
 
     private static IEnumerable FilterHintCardsTyped<TCard>(IEnumerable allCards, object me) where TCard : class
     {
-        var typedList = new List<TCard>(24);
         ICard meCard = me as ICard;
         InstanceId meId = meCard != null ? meCard.GetInstanceId() : default;
 
+        // 两阶段零分配快路径：先扫描 IList<TCard> / ICollection<TCard> 并同步标签，若全部元素合法直接原样透传（0 新 List 分配）
+        if (allCards is IList<TCard> typedListIn)
+        {
+            int count = typedListIn.Count;
+            bool needsFilter = false;
+            for (int i = 0; i < count; i++)
+            {
+                var item = typedListIn[i];
+                if (item == null)
+                {
+                    needsFilter = true;
+                    continue;
+                }
+                if (item is ICard card)
+                {
+                    SyncClientCardTagsAndHiddenTags(card);
+                    if (!needsFilter)
+                    {
+                        bool isSelf = ReferenceEquals(item, me) || (meCard != null && card.GetInstanceId() == meId);
+                        if (!isSelf && (card.Owner == null || card.State != ECardState.Alive
+                            || (card.Type == ECardType.Item && card.Section != EInventorySection.Hand && card.Section != EInventorySection.Stash)))
+                        {
+                            needsFilter = true;
+                        }
+                    }
+                }
+            }
+            if (!needsFilter) return allCards;
+
+            var filtered = new List<TCard>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var item = typedListIn[i];
+                if (item == null) continue;
+                if (item is ICard card)
+                {
+                    bool isSelf = ReferenceEquals(item, me) || (meCard != null && card.GetInstanceId() == meId);
+                    if (!isSelf)
+                    {
+                        if (card.Owner == null || card.State != ECardState.Alive) continue;
+                        if (card.Type == ECardType.Item && card.Section != EInventorySection.Hand && card.Section != EInventorySection.Stash) continue;
+                    }
+                }
+                filtered.Add(item);
+            }
+            return filtered;
+        }
+
         if (allCards is ICollection<TCard> typedCol)
         {
+            bool needsFilter = false;
+            foreach (var item in typedCol)
+            {
+                if (item == null)
+                {
+                    needsFilter = true;
+                    continue;
+                }
+                if (item is ICard card)
+                {
+                    SyncClientCardTagsAndHiddenTags(card);
+                    if (!needsFilter)
+                    {
+                        bool isSelf = ReferenceEquals(item, me) || (meCard != null && card.GetInstanceId() == meId);
+                        if (!isSelf && (card.Owner == null || card.State != ECardState.Alive
+                            || (card.Type == ECardType.Item && card.Section != EInventorySection.Hand && card.Section != EInventorySection.Stash)))
+                        {
+                            needsFilter = true;
+                        }
+                    }
+                }
+            }
+            if (!needsFilter) return allCards;
+
+            var typedList = new List<TCard>(typedCol.Count);
             foreach (var item in typedCol)
             {
                 if (item == null) continue;
                 if (item is ICard card)
                 {
-                    SyncClientCardTagsAndHiddenTags(card);
                     bool isSelf = ReferenceEquals(item, me) || (meCard != null && card.GetInstanceId() == meId);
                     if (!isSelf)
                     {
@@ -4579,6 +4763,7 @@ internal static partial class CompatAuditPatch
             return typedList;
         }
 
+        var fallbackList = new List<TCard>(24);
         foreach (var obj in allCards)
         {
             if (obj is not TCard item) continue;
@@ -4592,18 +4777,74 @@ internal static partial class CompatAuditPatch
                     if (card.Type == ECardType.Item && card.Section != EInventorySection.Hand && card.Section != EInventorySection.Stash) continue;
                 }
             }
-            typedList.Add(item);
+            fallbackList.Add(item);
         }
-        return typedList;
+        return fallbackList;
     }
 
     private static IEnumerable DedupeHintsTyped<THint>(IEnumerable rawHints, ICard meCard) where THint : class
     {
-        var filteredList = new List<THint>(8);
         InstanceId selfId = meCard.GetInstanceId();
         var seenPairs = _tsSeenHintPairs ??= new HashSet<(InstanceId, int)>();
         seenPairs.Clear();
 
+        // 两阶段零分配快路径：若 IList<THint> 无自指、无 null、无重复提示，直接原样返回（0 新 List 分配且绝不暴露共享缓冲）
+        if (rawHints is IList<THint> rawList)
+        {
+            int count = rawList.Count;
+            if (count == 0) return rawHints;
+
+            bool needsFilter = false;
+            for (int i = 0; i < count; i++)
+            {
+                var h = rawList[i];
+                if (h == null)
+                {
+                    needsFilter = true;
+                    break;
+                }
+                var targetObj = _hintGetCardDelegate?.Invoke(h);
+                if (targetObj is ICard targetCard)
+                {
+                    InstanceId targetId = targetCard.GetInstanceId();
+                    if (ReferenceEquals(targetObj, meCard) || targetId == selfId)
+                    {
+                        needsFilter = true;
+                        break;
+                    }
+                    int typeCode = _hintGetTypeCodeDelegate != null ? _hintGetTypeCodeDelegate(h) : 0;
+                    if (!seenPairs.Add((targetId, typeCode)))
+                    {
+                        needsFilter = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!needsFilter) return rawHints;
+
+            seenPairs.Clear();
+            var filteredList = new List<THint>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var h = rawList[i];
+                if (h == null) continue;
+                var targetObj = _hintGetCardDelegate?.Invoke(h);
+                if (targetObj is ICard targetCard)
+                {
+                    InstanceId targetId = targetCard.GetInstanceId();
+                    if (ReferenceEquals(targetObj, meCard) || targetId == selfId)
+                        continue;
+                    int typeCode = _hintGetTypeCodeDelegate != null ? _hintGetTypeCodeDelegate(h) : 0;
+                    if (!seenPairs.Add((targetId, typeCode)))
+                        continue;
+                }
+                filteredList.Add(h);
+            }
+            return filteredList;
+        }
+
+        var fallbackFiltered = new List<THint>(8);
         foreach (var obj in rawHints)
         {
             if (obj is not THint h) continue;
@@ -4618,10 +4859,10 @@ internal static partial class CompatAuditPatch
                 if (!seenPairs.Add((targetId, typeCode)))
                     continue;
             }
-            filteredList.Add(h);
+            fallbackFiltered.Add(h);
         }
 
-        return filteredList;
+        return fallbackFiltered;
     }
 
     private static void HintServiceListHintsPrefix(object me, ref IEnumerable allCards)
@@ -4655,45 +4896,80 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static class EnumToInt32<TEnum> where TEnum : struct, Enum
+    {
+        internal static readonly Func<TEnum, int> Convert = Compile();
+
+        private static Func<TEnum, int> Compile()
+        {
+            var p = Expression.Parameter(typeof(TEnum), "v");
+            return Expression.Lambda<Func<TEnum, int>>(Expression.Convert(p, typeof(int)), p).Compile();
+        }
+    }
+
+    private static bool CheckAndUpdateShowCardHintDedupe(object instance, EContainerSocketId? socketId, int secVal)
+    {
+        if (instance is not UnityEngine.Object uo || uo == null) return true;
+
+        int ctrlId = uo.GetInstanceID();
+        ICard cardData = _cardCtrlGetCardDataDelegate?.Invoke(instance);
+        InstanceId cardId = cardData != null ? cardData.GetInstanceId() : default;
+        bool hasSocket = socketId.HasValue;
+        int sockVal = hasSocket ? (int)socketId.Value : -1;
+        bool sellZone = _currentSellZoneHovered;
+        long simVer = Volatile.Read(ref _gameSimVersion);
+
+        if (_hasActiveHintCache
+            && ctrlId == _lastHintCardCtrlId
+            && cardId == _lastHintCardInstanceId
+            && hasSocket == _lastHintHasSocket
+            && sockVal == _lastHintSocketVal
+            && secVal == _lastHintSectionVal
+            && sellZone == _lastHintSellZone
+            && simVer == _lastHintGameSimVer)
+        {
+            return false;
+        }
+
+        _hasActiveHintCache = true;
+        _lastHintCardCtrlId = ctrlId;
+        _lastHintCardInstanceId = cardId;
+        _lastHintHasSocket = hasSocket;
+        _lastHintSocketVal = sockVal;
+        _lastHintSectionVal = secVal;
+        _lastHintSellZone = sellZone;
+        _lastHintGameSimVer = simVer;
+        return true;
+    }
+
     /// <summary>
-    /// 拖拽 Top 1：CardController.ShowCardHint 帧级/状态级去重。
+    /// 拖拽 Top 1（零装箱泛型闭包）：CardController.ShowCardHint 帧级/状态级去重。
+    /// 直接以精确枚举值类型 TSection 接参并通过预编译 EnumToInt32 转换，彻底消灭每次调用的枚举装箱！
+    /// </summary>
+    private static bool CardControllerShowCardHintPrefixGeneric<TSection>(object __instance, EContainerSocketId? socketId, TSection section)
+        where TSection : struct, Enum
+    {
+        try
+        {
+            return CheckAndUpdateShowCardHintDedupe(__instance, socketId, EnumToInt32<TSection>.Convert(section));
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.CardControllerShowCardHintPrefixGeneric: " + ex.Message);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 拖拽 Top 1：CardController.ShowCardHint 帧级/状态级去重（兼容回退签名）。
     /// 当同一卡牌在同一槽位、同一分区、同一售卖区状态且 GameSim 版本未变化时直接短路，砍掉 95%+ 无效每帧高亮重算！
     /// </summary>
     private static bool CardControllerShowCardHintPrefix(object __instance, EContainerSocketId? socketId, object section)
     {
         try
         {
-            if (__instance is not UnityEngine.Object uo || uo == null) return true;
-
-            int ctrlId = uo.GetInstanceID();
-            ICard cardData = _cardCtrlGetCardDataDelegate?.Invoke(__instance);
-            InstanceId cardId = cardData != null ? cardData.GetInstanceId() : default;
-            bool hasSocket = socketId.HasValue;
-            int sockVal = hasSocket ? (int)socketId.Value : -1;
             int secVal = section != null ? Convert.ToInt32(section) : -1;
-            bool sellZone = _currentSellZoneHovered;
-            long simVer = Volatile.Read(ref _gameSimVersion);
-
-            if (_hasActiveHintCache
-                && ctrlId == _lastHintCardCtrlId
-                && cardId == _lastHintCardInstanceId
-                && hasSocket == _lastHintHasSocket
-                && sockVal == _lastHintSocketVal
-                && secVal == _lastHintSectionVal
-                && sellZone == _lastHintSellZone
-                && simVer == _lastHintGameSimVer)
-            {
-                return false;
-            }
-
-            _hasActiveHintCache = true;
-            _lastHintCardCtrlId = ctrlId;
-            _lastHintCardInstanceId = cardId;
-            _lastHintHasSocket = hasSocket;
-            _lastHintSocketVal = sockVal;
-            _lastHintSectionVal = secVal;
-            _lastHintSellZone = sellZone;
-            _lastHintGameSimVer = simVer;
+            return CheckAndUpdateShowCardHintDedupe(__instance, socketId, secVal);
         }
         catch (Exception ex)
         {
@@ -4712,9 +4988,9 @@ internal static partial class CompatAuditPatch
     }
 
     /// <summary>
-    /// 拖拽 Top 1 + P1-47：ItemController.PreviewMove 微位移短路守卫。
-    /// 严格先执行原生 CanPreviewMove() 校验；微位移短路时仍执行售卖区（SetSellZoneHovered(CheckForSellZone())）
-    /// 与储物区开关（CheckForStorageToy / OpenStorageToy / CloseStorageToy）检测，仅跳过重复卡槽射线与悬停提示重算。
+    /// 拖拽 Top 1 + P1-47：ItemController.PreviewMove 微位移短路守卫（零 WeakReference、消除正常拖动双倍 CanPreviewMove）。
+    /// 总是先记录当前拖拽卡牌静态引用；仅在命中微位移短路阈值时才执行 CanPreviewMove() 与售卖区/储物区保真判定，
+    /// 正常拖动直接返回 true 交由原方法（或 VanillaRuntimeHotpathPatches）执行唯一一次 CanPreviewMove()！
     /// </summary>
     private static bool ItemControllerPreviewMovePrefix(Component __instance, Vector3 worldPosition, ref bool __result)
     {
@@ -4722,17 +4998,7 @@ internal static partial class CompatAuditPatch
         {
             if (__instance == null) return true;
 
-            // P1-47：必须先通过原生 CanPreviewMove() 校验（含锁定 Tooltip、PvP 战后敌方卡、储物箱开关区隔等），绝不越权移动或短路返回 true
-            if (_itemCanPreviewMoveDelegate == null)
-                return true;
-
-            if (!_itemCanPreviewMoveDelegate(__instance))
-            {
-                _lastPreviewItemId = 0;
-                return true;
-            }
-
-            _activeDraggingItemRef = new WeakReference<Component>(__instance);
+            _activeDraggingItem = __instance;
 
             if (_itemGetIsDraggingDelegate != null && !_itemGetIsDraggingDelegate(__instance))
             {
@@ -4749,6 +5015,17 @@ internal static partial class CompatAuditPatch
                 && frame - _lastPreviewFrame <= 2
                 && (worldPosition - _lastPreviewWorldPos).sqrMagnitude < 0.000004f)
             {
+                // P1-47：仅在即将微位移短路时才调用原生 CanPreviewMove() 校验（含锁定 Tooltip、PvP 战后敌方卡、储物箱区隔等），
+                // 避免常规拖动帧在 Prefix 和原方法各调用一次 CanPreviewMove()
+                if (_itemCanPreviewMoveDelegate == null)
+                    return true;
+
+                if (!_itemCanPreviewMoveDelegate(__instance))
+                {
+                    _lastPreviewItemId = 0;
+                    return true;
+                }
+
                 // 必须具备完整的售卖区/储物区检测委托与 BoardManager 实例，否则放行原方法以免吞掉区域判定
                 var bm = GameInspector.GetBoardManagerCached();
                 if (bm == null || (bm is UnityEngine.Object bmUo && bmUo == null)
@@ -4820,7 +5097,8 @@ internal static partial class CompatAuditPatch
             ResetShowCardHintDedupeCache();
 
             if (!isHovered || _cardCtrlShowCardHintMethod == null) return;
-            if (_activeDraggingItemRef == null || !_activeDraggingItemRef.TryGetTarget(out var draggingItem) || draggingItem == null)
+            var draggingItem = _activeDraggingItem;
+            if (draggingItem == null)
                 return;
 
             var cardData = _cardCtrlGetCardDataDelegate?.Invoke(draggingItem);

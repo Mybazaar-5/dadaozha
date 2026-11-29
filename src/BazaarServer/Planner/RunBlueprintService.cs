@@ -1008,6 +1008,7 @@ public sealed class RunBlueprintService
                         missingModIds,
                         missingModAffectedDays);
                 }
+                boardToValidate = ClampLegacyTiersForBoard(boardToValidate, pkgModCtx.Repository);
 
                 var validation = GhostBoardValidator.ValidateAndNormalize(
                     day,
@@ -1730,19 +1731,186 @@ public sealed class RunBlueprintService
         PvpGhostPool.GhostBoard board,
         GameDataRepository repo)
     {
-        var keptItems = board.Items?
-            .Where(it => it != null && !string.IsNullOrWhiteSpace(it.TemplateId) && repo.GetCard(it.TemplateId.Trim()) != null)
-            .ToList() ?? new List<PvpGhostPool.GhostItem>();
+        var keptItems = new List<PvpGhostPool.GhostItem>();
+        if (board.Items != null)
+        {
+            foreach (var it in board.Items)
+            {
+                if (it == null || string.IsNullOrWhiteSpace(it.TemplateId)) continue;
+                var tpl = repo.GetCard(it.TemplateId.Trim());
+                if (tpl == null) continue;
+                keptItems.Add(ClampItemLegacyTier(it, tpl));
+            }
+        }
 
-        var keptSkills = board.Skills?
-            .Where(sk => sk != null && !string.IsNullOrWhiteSpace(sk.TemplateId) && repo.GetCard(sk.TemplateId.Trim()) != null)
-            .ToList() ?? new List<PvpGhostPool.GhostSkill>();
+        var keptSkills = new List<PvpGhostPool.GhostSkill>();
+        if (board.Skills != null)
+        {
+            foreach (var sk in board.Skills)
+            {
+                if (sk == null || string.IsNullOrWhiteSpace(sk.TemplateId)) continue;
+                var tpl = repo.GetCard(sk.TemplateId.Trim());
+                if (tpl == null) continue;
+                keptSkills.Add(ClampSkillLegacyTier(sk, tpl));
+            }
+        }
 
-        var keptSockets = board.SocketEffects?
-            .Where(se => se != null && !string.IsNullOrWhiteSpace(se.TemplateId) && repo.GetCard(se.TemplateId.Trim()) != null)
-            .ToList() ?? new List<PvpGhostPool.GhostSocketEffect>();
+        var keptSockets = new List<PvpGhostPool.GhostSocketEffect>();
+        if (board.SocketEffects != null)
+        {
+            foreach (var se in board.SocketEffects)
+            {
+                if (se == null || string.IsNullOrWhiteSpace(se.TemplateId)) continue;
+                var tpl = repo.GetCard(se.TemplateId.Trim());
+                if (tpl == null) continue;
+                keptSockets.Add(ClampSocketLegacyTier(se, tpl));
+            }
+        }
 
         return CloneBoardWithFilteredCards(board, keptItems, keptSkills, keptSockets);
+    }
+
+    /// <summary>
+    /// 兼容历史录制/导入盘面：若盘面中存在合法但低于模板最低合法品阶（如纯传奇卡旧数据带 Diamond）的物品/技能/插槽特效，
+    /// 向上钳制至 <see cref="GhostBoardValidator.GetSupportedTiers"/> 下界；零变更时直接返回原对象，且不掩盖未知模板或越界脏品阶。
+    /// </summary>
+    private static PvpGhostPool.GhostBoard ClampLegacyTiersForBoard(
+        PvpGhostPool.GhostBoard board,
+        GameDataRepository repo)
+    {
+        bool changed = false;
+
+        List<PvpGhostPool.GhostItem> items;
+        if (board.Items is { Count: > 0 })
+        {
+            items = new List<PvpGhostPool.GhostItem>(board.Items.Count);
+            foreach (var it in board.Items)
+            {
+                if (it == null) continue;
+                var tpl = !string.IsNullOrWhiteSpace(it.TemplateId) ? repo.GetCard(it.TemplateId.Trim()) : null;
+                var clamped = tpl != null ? ClampItemLegacyTier(it, tpl) : it;
+                if (!ReferenceEquals(clamped, it)) changed = true;
+                items.Add(clamped);
+            }
+        }
+        else
+        {
+            items = board.Items ?? new List<PvpGhostPool.GhostItem>();
+        }
+
+        List<PvpGhostPool.GhostSkill> skills;
+        if (board.Skills is { Count: > 0 })
+        {
+            skills = new List<PvpGhostPool.GhostSkill>(board.Skills.Count);
+            foreach (var sk in board.Skills)
+            {
+                if (sk == null) continue;
+                var tpl = !string.IsNullOrWhiteSpace(sk.TemplateId) ? repo.GetCard(sk.TemplateId.Trim()) : null;
+                var clamped = tpl != null ? ClampSkillLegacyTier(sk, tpl) : sk;
+                if (!ReferenceEquals(clamped, sk)) changed = true;
+                skills.Add(clamped);
+            }
+        }
+        else
+        {
+            skills = board.Skills ?? new List<PvpGhostPool.GhostSkill>();
+        }
+
+        List<PvpGhostPool.GhostSocketEffect> sockets;
+        if (board.SocketEffects is { Count: > 0 })
+        {
+            sockets = new List<PvpGhostPool.GhostSocketEffect>(board.SocketEffects.Count);
+            foreach (var se in board.SocketEffects)
+            {
+                if (se == null) continue;
+                var tpl = !string.IsNullOrWhiteSpace(se.TemplateId) ? repo.GetCard(se.TemplateId.Trim()) : null;
+                var clamped = tpl != null ? ClampSocketLegacyTier(se, tpl) : se;
+                if (!ReferenceEquals(clamped, se)) changed = true;
+                sockets.Add(clamped);
+            }
+        }
+        else
+        {
+            sockets = board.SocketEffects ?? new List<PvpGhostPool.GhostSocketEffect>();
+        }
+
+        return changed ? CloneBoardWithFilteredCards(board, items, skills, sockets) : board;
+    }
+
+    private static string ClampLegacyTierIfBelowMinimum(BazaarCore.Models.CardTemplate tpl, string? rawTier)
+    {
+        var supported = GhostBoardValidator.GetSupportedTiers(tpl);
+        if (supported.Count == 0)
+            return rawTier ?? "Bronze";
+        if (string.IsNullOrWhiteSpace(rawTier))
+            return supported[0];
+
+        string trimmed = rawTier.Trim();
+        if (supported.Any(t => string.Equals(t, trimmed, StringComparison.OrdinalIgnoreCase)))
+            return trimmed;
+
+        int rawIdx = PlannerCatalogConstants.GetTierIndex(trimmed);
+        int minIdx = PlannerCatalogConstants.GetTierIndex(supported[0]);
+        if (rawIdx >= 0 && minIdx >= 0 && rawIdx < minIdx)
+            return supported[0];
+
+        return trimmed;
+    }
+
+    private static PvpGhostPool.GhostItem ClampItemLegacyTier(PvpGhostPool.GhostItem it, BazaarCore.Models.CardTemplate tpl)
+    {
+        string clamped = ClampLegacyTierIfBelowMinimum(tpl, it.Tier);
+        if (string.Equals(clamped, it.Tier, StringComparison.Ordinal))
+            return it;
+        return new PvpGhostPool.GhostItem
+        {
+            Slot = it.Slot,
+            Width = it.Width,
+            TemplateId = it.TemplateId,
+            InternalName = it.InternalName,
+            ZhName = it.ZhName,
+            Tier = clamped,
+            Enchantment = it.Enchantment,
+            PermanentAttributes = it.PermanentAttributes,
+            PermanentAdd = it.PermanentAdd,
+            PermanentMult = it.PermanentMult,
+            CompletedQuests = it.CompletedQuests,
+            QuestProgress = it.QuestProgress,
+            ExtraTags = it.ExtraTags,
+        };
+    }
+
+    private static PvpGhostPool.GhostSkill ClampSkillLegacyTier(PvpGhostPool.GhostSkill sk, BazaarCore.Models.CardTemplate tpl)
+    {
+        string clamped = ClampLegacyTierIfBelowMinimum(tpl, sk.Tier);
+        if (string.Equals(clamped, sk.Tier, StringComparison.Ordinal))
+            return sk;
+        return new PvpGhostPool.GhostSkill
+        {
+            TemplateId = sk.TemplateId,
+            InternalName = sk.InternalName,
+            ZhName = sk.ZhName,
+            Tier = clamped,
+            PermanentAttributes = sk.PermanentAttributes,
+            PermanentAdd = sk.PermanentAdd,
+            PermanentMult = sk.PermanentMult,
+            ExtraTags = sk.ExtraTags,
+        };
+    }
+
+    private static PvpGhostPool.GhostSocketEffect ClampSocketLegacyTier(PvpGhostPool.GhostSocketEffect se, BazaarCore.Models.CardTemplate tpl)
+    {
+        string clamped = ClampLegacyTierIfBelowMinimum(tpl, se.Tier);
+        if (string.Equals(clamped, se.Tier, StringComparison.Ordinal))
+            return se;
+        return new PvpGhostPool.GhostSocketEffect
+        {
+            Slot = se.Slot,
+            TemplateId = se.TemplateId,
+            Tier = clamped,
+            Enchantment = se.Enchantment,
+            PermanentAttributes = se.PermanentAttributes,
+        };
     }
 
     private static PvpGhostPool.GhostBoard CloneBoardWithFilteredCards(
@@ -2007,7 +2175,7 @@ public sealed class RunBlueprintService
     private static BlueprintOpResult<T> MapSaveLineupError<T>(string? errorCode) => errorCode switch
     {
         "LINEUP_LIMIT" => BlueprintOpResult<T>.Fail(409, "LINEUP_LIMIT", $"对手方案数量已达 {PlannerCatalogConstants.MaxLineups} 套上限，请先删除旧方案再导入"),
-        "PAYLOAD_TOO_LARGE" => BlueprintOpResult<T>.Fail(413, "PAYLOAD_TOO_LARGE", "导入的对手方案数据超过 64 KB 上限"),
+        "PAYLOAD_TOO_LARGE" => BlueprintOpResult<T>.Fail(413, "PAYLOAD_TOO_LARGE", $"导入的对手方案数据超过 {PlannerCatalogConstants.MaxLineupJsonBytes / 1024} KB 上限"),
         _ => BlueprintOpResult<T>.Fail(400, errorCode ?? "BAD_REQUEST", "保存导入的对手方案失败"),
     };
 }

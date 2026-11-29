@@ -2,8 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using BazaarGameShared.Domain.Core.Types;
@@ -67,12 +67,24 @@ internal static class CombatPatch
     private static volatile bool _inSimulateLoop;
     private static volatile int _currentFramesLeft = -1;
     private static volatile bool _bypassSetSpeedPrefix;
-    private static WeakReference<object> _activeCombatHandlerRef;
+    private static object _activeCombatHandler;
     private static WeakReference<object> _lastRunObjRef;
     private static MethodInfo _setSpeedMethod;
+    private static Action<object, float, bool> _setSpeedDelegate;
     private static PropertyInfo _speedMultiplierProp;
+    private static Func<float> _getSpeedMultiplierDelegate;
     private static MethodInfo _enforceMaxTimeScaleMethod;
+    private static Action<object, float> _enforceMaxTimeScaleDelegate;
     private static PropertyInfo _gamePausedProp;
+    private static Func<object> _getGameServiceManagerInstanceDelegate;
+    private static Func<object, bool> _getGamePausedDelegate;
+    private static Func<object> _getAppCombatSimHandlerDelegate;
+
+    // 性能优化：缓存 PlayerPreferences.Data / FastForwardFirstFight 委托
+    private static bool _prefsHandlesInitialized;
+    private static Func<object> _getPrefsDataDelegate;
+    private static Func<object, bool> _getFastForwardPrefDelegate;
+    private static PropertyInfo _fastForwardPrefProp;
 
     // P1-29：CombatState.GoToNextState 切态核验反射句柄与最近实况战斗胜负缓存
     private static Type _appStateType;
@@ -98,15 +110,19 @@ internal static class CombatPatch
     private static Dictionary<string, object> _lastCombatAudit;
     private static readonly ConcurrentQueue<Dictionary<string, object>> _auditHistory = new();
 
-    // V13.2 战斗读条丝滑优化：仅战斗模拟期启用的 1ms Windows 高精度定时器 + 60/120+ FPS 冷却条平滑插值
-    private static bool _highResTimerActive;
-    private static bool _processExitHooked;
+    // V13.2 战斗读条丝滑优化：协调 FrameRateGuard 1ms 高精度时钟 + 60/120+ FPS 冷却条平滑插值（全编译委托零反射）
     private static FieldInfo _cdAnimatedTransformField;
+    private static Func<object, Transform> _getCdAnimatedTransformDelegate;
     private static MethodInfo _cdRendererSetCooldownMethod;
+    private static Action<object, string, bool, string> _cdRendererSetCooldownDelegate;
     private static MethodInfo _tooltipGetCurAttrMethod;
+    private static Func<object, ECardAttributeType, float> _tooltipGetCurAttrDelegate;
     private static MethodInfo _tooltipNextTierHasAttrMethod;
+    private static Func<object, ECardAttributeType, bool> _tooltipNextTierHasAttrDelegate;
     private static MethodInfo _tooltipGetBaseFromTplMethod;
+    private static Func<object, ECardAttributeType, ETier, float, ETier, float> _tooltipGetBaseFromTplDelegate;
     private static GameObject _smoothTickerGo;
+    private static volatile bool _needsPostCombatVfxCleanup;
 
     private sealed class CooldownBarTrack
     {
@@ -121,12 +137,6 @@ internal static class CombatPatch
 
     private static readonly Dictionary<int, CooldownBarTrack> _cdTracks = new(32);
     private static readonly List<int> _cdDeadKeys = new(8);
-
-    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
-    private static extern uint WinMmTimeBeginPeriod(uint uMilliseconds);
-
-    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
-    private static extern uint WinMmTimeEndPeriod(uint uMilliseconds);
 
     private sealed class CooldownSmoothTicker : MonoBehaviour
     {
@@ -195,12 +205,12 @@ internal static class CombatPatch
     internal static float GetDisplayCombatSpeed()
     {
         if (_speedOverride > 0.1f) return _speedOverride;
-        if (_inSimulateLoop && _speedMultiplierProp != null)
+        if (_inSimulateLoop && _getSpeedMultiplierDelegate != null)
         {
             try
             {
-                object val = _speedMultiplierProp.GetValue(null);
-                if (val is float f && f > 0.1f) return f;
+                float f = _getSpeedMultiplierDelegate();
+                if (f > 0.1f) return f;
             }
             catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L186", diagEx); }
         }
@@ -221,18 +231,25 @@ internal static class CombatPatch
     {
         try
         {
-            object handler = null;
-            if (_activeCombatHandlerRef == null || !_activeCombatHandlerRef.TryGetTarget(out handler) || handler == null)
+            object handler = _activeCombatHandler;
+            if (handler == null || (handler is UnityEngine.Object huo && huo == null))
             {
-                var appStateType = AccessTools.TypeByName("TheBazaar.AppState");
-                handler = appStateType?.GetField("_combatSimHandler", BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public)?.GetValue(null);
+                if (_getAppCombatSimHandlerDelegate == null)
+                {
+                    Type appStateType = GameInspector.FindTypeSafe("TheBazaar.AppState");
+                    if (appStateType != null)
+                    {
+                        _getAppCombatSimHandlerDelegate = GameInspector.CompileStaticGetter(appStateType, "_combatSimHandler");
+                    }
+                }
+                handler = _getAppCombatSimHandlerDelegate?.Invoke();
             }
-            if (handler == null || _setSpeedMethod == null) return;
+            if (handler == null || _setSpeedDelegate == null) return;
 
             _bypassSetSpeedPrefix = true;
             try
             {
-                _setSpeedMethod.Invoke(handler, new object[] { speed, true });
+                _setSpeedDelegate(handler, speed, true);
             }
             finally
             {
@@ -264,47 +281,18 @@ internal static class CombatPatch
 
     private static void UpdateHighResTimer(bool enable)
     {
-        try
+        // 进程级 1ms 高精度时钟已统一交由 FrameRateGuard 按前台焦点生命周期唯一管理：
+        // 进入战斗时确保开启，离开战斗时仅恢复 fixedDeltaTime，绝不再误调 timeEndPeriod(1) 破坏前台 1ms 时钟精度。
+        if (enable)
         {
-            if (enable)
+            if (Application.isFocused)
             {
-                if (!_highResTimerActive)
-                {
-                    if (WinMmTimeBeginPeriod(1) == 0)
-                    {
-                        _highResTimerActive = true;
-                        if (!_processExitHooked)
-                        {
-                            _processExitHooked = true;
-                            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
-                            {
-                                try
-                                {
-                                    if (_highResTimerActive)
-                                    {
-                                        _highResTimerActive = false;
-                                        WinMmTimeEndPeriod(1);
-                                    }
-                                }
-                                catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L270", diagEx); }
-                            };
-                        }
-                    }
-                }
-            }
-            else
-            {
-                if (_highResTimerActive)
-                {
-                    _highResTimerActive = false;
-                    WinMmTimeEndPeriod(1);
-                }
-                SyncFixedDeltaTimeForSpeed(1f);
+                FrameRateGuard.EnsureForegroundHighResTimer(true);
             }
         }
-        catch
+        else
         {
-            if (!enable) SyncFixedDeltaTimeForSpeed(1f);
+            SyncFixedDeltaTimeForSpeed(1f);
         }
     }
 
@@ -315,17 +303,18 @@ internal static class CombatPatch
         _currentFramesLeft = -1;
         _replayReadyToExit = false;
         _replayExitRequested = false;
+        _needsPostCombatVfxCleanup = false;
         Interlocked.Increment(ref _replaySpawnGeneration);
         Interlocked.Exchange(ref _replaySpawningCount, 0);
         _lastLiveCombatWinner = null;
         _lastLiveCombatMessageId = null;
         _lastLiveCombatWasPvp = false;
         _lastLiveCombatSimRef = null;
-        _activeCombatHandlerRef = null;
+        _activeCombatHandler = null;
         _lastRunObjRef = null;
         UnregisterStaticCombatEndedListeners();
 
-        // P1-45：热卸载时彻底收尾平滑读条缓存、WinMM 1ms 定时器、fixedDeltaTime、FinalBlow 状态机、TimeScale 与常驻 Ticker GameObject
+        // P1-45：热卸载时彻底收尾平滑读条缓存、fixedDeltaTime、FinalBlow 状态机、TimeScale 与常驻 Ticker GameObject
         ClearSmoothCooldownTracks();
         UpdateHighResTimer(false);
         ResetFinalBlowStateToComplete();
@@ -608,6 +597,34 @@ internal static class CombatPatch
 
             if (_setSpeedMethod != null)
             {
+                try
+                {
+                    var pInst = Expression.Parameter(typeof(object), "h");
+                    var pSpd = Expression.Parameter(typeof(float), "spd");
+                    var pForce = Expression.Parameter(typeof(bool), "force");
+                    var call = Expression.Call(Expression.Convert(pInst, handlerType), _setSpeedMethod, pSpd, pForce);
+                    _setSpeedDelegate = Expression.Lambda<Action<object, float, bool>>(call, pInst, pSpd, pForce).Compile();
+                }
+                catch
+                {
+                    _setSpeedDelegate = (h, s, f) => _setSpeedMethod.Invoke(h, new object[] { s, f });
+                }
+            }
+
+            if (_speedMultiplierProp != null && _speedMultiplierProp.GetMethod != null && _speedMultiplierProp.PropertyType == typeof(float))
+            {
+                try
+                {
+                    _getSpeedMultiplierDelegate = Expression.Lambda<Func<float>>(Expression.Property(null, _speedMultiplierProp)).Compile();
+                }
+                catch
+                {
+                    _getSpeedMultiplierDelegate = () => _speedMultiplierProp.GetValue(null) is float f ? f : 1f;
+                }
+            }
+
+            if (_setSpeedMethod != null)
+            {
                 patcher.TryPatchMethod(
                     _setSpeedMethod,
                     prefix: AccessTools.Method(typeof(CombatPatch), nameof(SetSpeedPrefix)),
@@ -684,7 +701,7 @@ internal static class CombatPatch
 
             if (__instance != null && !(__instance is UnityEngine.Object uo && uo == null))
             {
-                _activeCombatHandlerRef = new WeakReference<object>(__instance);
+                _activeCombatHandler = __instance;
             }
 
             // 检测到开启了全新一局（Data.Run 实例变更且处于 Day 1 前期），清空上局残留的手动锁速，确保新局首战自动规则生效
@@ -703,6 +720,7 @@ internal static class CombatPatch
             }
 
             _inSimulateLoop = true;
+            _needsPostCombatVfxCleanup = true;
             _currentFramesLeft = message?.Data?.Frames?.Count ?? int.MaxValue;
             ClearSmoothCooldownTracks();
             EnsureSmoothTickerInstalled();
@@ -768,11 +786,12 @@ internal static class CombatPatch
                 SafeRestoreNormalTimeScale();
             }
 
-            if (_activeCombatHandlerRef != null && _activeCombatHandlerRef.TryGetTarget(out var h)
-                && h != null && !(h is UnityEngine.Object huo && huo == null) && _setSpeedMethod != null)
+            var h = _activeCombatHandler;
+            _activeCombatHandler = null;
+            if (h != null && !(h is UnityEngine.Object huo && huo == null) && _setSpeedDelegate != null)
             {
                 _bypassSetSpeedPrefix = true;
-                try { _setSpeedMethod.Invoke(h, new object[] { 1f, false }); }
+                try { _setSpeedDelegate(h, 1f, false); }
                 catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L748", diagEx); }
                 finally { _bypassSetSpeedPrefix = false; }
             }
@@ -812,11 +831,12 @@ internal static class CombatPatch
         __state = 1f;
         try
         {
-            if (_speedMultiplierProp?.GetValue(null) is float cur) __state = cur;
+            if (_getSpeedMultiplierDelegate != null) __state = _getSpeedMultiplierDelegate();
 
-            if (__instance != null && !(__instance is UnityEngine.Object uo && uo == null))
+            if (__instance != null && !ReferenceEquals(_activeCombatHandler, __instance)
+                && !(__instance is UnityEngine.Object uo && uo == null))
             {
-                _activeCombatHandlerRef = new WeakReference<object>(__instance);
+                _activeCombatHandler = __instance;
             }
 
             if (_bypassSetSpeedPrefix || !_inSimulateLoop)
@@ -860,9 +880,13 @@ internal static class CombatPatch
     {
         try
         {
-            if (_speedMultiplierProp?.GetValue(null) is float cur && !Mathf.Approximately(cur, __state))
+            if (_getSpeedMultiplierDelegate != null)
             {
-                CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
+                float cur = _getSpeedMultiplierDelegate();
+                if (!Mathf.Approximately(cur, __state))
+                {
+                    CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
+                }
             }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L840", diagEx); }
@@ -874,6 +898,10 @@ internal static class CombatPatch
         {
             var run = GameInspector.GetDataRun();
             if (run == null) return false;
+            if (run is IRun iRun)
+            {
+                return iRun.Day == 1 && iRun.Hour <= 3;
+            }
             uint day = Convert.ToUInt32(GameInspector.GetMember(run, "Day") ?? 0u);
             uint hour = Convert.ToUInt32(GameInspector.GetMember(run, "Hour") ?? 0u);
             return day == 1 && hour <= 3;
@@ -884,17 +912,40 @@ internal static class CombatPatch
         }
     }
 
+    private static void EnsurePrefsHandles()
+    {
+        if (_prefsHandlesInitialized) return;
+        _prefsHandlesInitialized = true;
+
+        var prefsType = GameInspector.FindTypeSafe("PlayerPreferences");
+        if (prefsType == null) return;
+        _getPrefsDataDelegate = GameInspector.CompileStaticGetter(prefsType, "Data");
+        var dataProp = prefsType.GetProperty("Data", BindingFlags.Public | BindingFlags.Static);
+        if (dataProp != null)
+        {
+            _fastForwardPrefProp = dataProp.PropertyType.GetProperty("FastForwardFirstFight", BindingFlags.Public | BindingFlags.Instance);
+            _getFastForwardPrefDelegate = GameInspector.CompileInstanceGetter<bool>(dataProp.PropertyType, "FastForwardFirstFight");
+        }
+    }
+
     private static bool IsFirstFightFastForwardEnabled()
     {
         try
         {
+            EnsurePrefsHandles();
             bool prefVal = false;
-            var prefsType = AccessTools.TypeByName("PlayerPreferences");
-            var prefsData = prefsType?.GetProperty("Data", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+            var prefsData = _getPrefsDataDelegate?.Invoke();
             if (prefsData != null)
             {
-                var p = prefsData.GetType().GetProperty("FastForwardFirstFight", BindingFlags.Public | BindingFlags.Instance);
-                if (p?.GetValue(prefsData) is bool b) prefVal = b;
+                if (_getFastForwardPrefDelegate != null)
+                {
+                    prefVal = _getFastForwardPrefDelegate(prefsData);
+                }
+                else
+                {
+                    _fastForwardPrefProp ??= prefsData.GetType().GetProperty("FastForwardFirstFight", BindingFlags.Public | BindingFlags.Instance);
+                    if (_fastForwardPrefProp?.GetValue(prefsData) is bool b) prefVal = b;
+                }
             }
 
             if (prefVal) return true;
@@ -1044,11 +1095,52 @@ internal static class CombatPatch
         }
         if (_gameServiceManagerType == null) return;
 
-        _gameServiceManagerInstanceProp ??= _gameServiceManagerType.GetProperty(
-            "Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
-        _enforceMaxTimeScaleMethod ??= AccessTools.Method(_gameServiceManagerType, "EnforceMaxTimeScale", new[] { typeof(float) });
-        _gamePausedProp ??= _gameServiceManagerType.GetProperty(
-            "GamePaused", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        if (_gameServiceManagerInstanceProp == null)
+        {
+            _gameServiceManagerInstanceProp = _gameServiceManagerType.GetProperty(
+                "Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+            if (_gameServiceManagerInstanceProp?.GetMethod != null)
+            {
+                try
+                {
+                    _getGameServiceManagerInstanceDelegate = Expression.Lambda<Func<object>>(
+                        Expression.Convert(Expression.Property(null, _gameServiceManagerInstanceProp), typeof(object))).Compile();
+                }
+                catch
+                {
+                    _getGameServiceManagerInstanceDelegate = () => _gameServiceManagerInstanceProp.GetValue(null);
+                }
+            }
+        }
+
+        if (_enforceMaxTimeScaleMethod == null)
+        {
+            _enforceMaxTimeScaleMethod = AccessTools.Method(_gameServiceManagerType, "EnforceMaxTimeScale", new[] { typeof(float) });
+            if (_enforceMaxTimeScaleMethod != null)
+            {
+                try
+                {
+                    var pInst = Expression.Parameter(typeof(object), "gsm");
+                    var pMax = Expression.Parameter(typeof(float), "max");
+                    var call = Expression.Call(Expression.Convert(pInst, _enforceMaxTimeScaleMethod.DeclaringType ?? _gameServiceManagerType), _enforceMaxTimeScaleMethod, pMax);
+                    _enforceMaxTimeScaleDelegate = Expression.Lambda<Action<object, float>>(call, pInst, pMax).Compile();
+                }
+                catch
+                {
+                    _enforceMaxTimeScaleDelegate = (i, m) => _enforceMaxTimeScaleMethod.Invoke(i, new object[] { m });
+                }
+            }
+        }
+
+        if (_gamePausedProp == null)
+        {
+            _gamePausedProp = _gameServiceManagerType.GetProperty(
+                "GamePaused", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_gamePausedProp != null)
+            {
+                _getGamePausedDelegate = GameInspector.CompileInstanceGetter<bool>(_gameServiceManagerType, "GamePaused");
+            }
+        }
     }
 
     private static void PatchGameServiceManagerTimeScale(SafeHarmonyPatcher patcher)
@@ -1126,7 +1218,7 @@ internal static class CombatPatch
         try
         {
             EnsureGameServiceManagerHandles();
-            var inst = _gameServiceManagerInstanceProp?.GetValue(null);
+            var inst = _getGameServiceManagerInstanceDelegate?.Invoke();
             if (inst == null || (inst is UnityEngine.Object uo && uo == null))
             {
                 if (Time.timeScale > 0f && Time.timeScale < 1f)
@@ -1136,11 +1228,13 @@ internal static class CombatPatch
                 return;
             }
 
-            bool isPaused = _gamePausedProp?.GetValue(inst) is bool gp && gp;
+            bool isPaused = _getGamePausedDelegate != null
+                ? _getGamePausedDelegate(inst)
+                : (_gamePausedProp?.GetValue(inst) is bool gp && gp);
             if (!isPaused)
             {
                 Time.timeScale = 1f;
-                _enforceMaxTimeScaleMethod?.Invoke(inst, new object[] { 1f });
+                _enforceMaxTimeScaleDelegate?.Invoke(inst, 1f);
             }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L1118", diagEx); }
@@ -1242,6 +1336,7 @@ internal static class CombatPatch
         {
             _replayReadyToExit = false;
             _replayExitRequested = false;
+            _needsPostCombatVfxCleanup = true;
             _replayEnteredAt = Time.realtimeSinceStartup;
             Interlocked.Increment(ref _replaySpawnGeneration);
         }
@@ -2051,6 +2146,7 @@ internal static class CombatPatch
 
             _registeredCombatEndCallback = () =>
             {
+                _needsPostCombatVfxCleanup = true;
                 CleanupResidualFreezeAndFlyVisuals(onlyWhenOutOfCombat: false);
                 BazaarLauncherPlugin.Host?.EventBus.Publish(new BazaarModSdk.CombatLifecycleModEvent(false, false, false));
             };
@@ -2115,6 +2211,7 @@ internal static class CombatPatch
 
     private static void PostCombatVisualCleanupPostfix()
     {
+        _needsPostCombatVfxCleanup = true;
         try { CleanupResidualFreezeAndFlyVisuals(onlyWhenOutOfCombat: false); }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L1666", diagEx); }
     }
@@ -2125,6 +2222,7 @@ internal static class CombatPatch
     private static void ReplayOnExitVisualCleanupPostfix(Task __result)
     {
         _replayExitRequested = true;
+        _needsPostCombatVfxCleanup = true;
         Interlocked.Increment(ref _replaySpawnGeneration);
         ResetEndBattleDialogBannerSafely("ReplayState.OnExit");
         try { CleanupResidualFreezeAndFlyVisuals(onlyWhenOutOfCombat: false); }
@@ -2150,6 +2248,8 @@ internal static class CombatPatch
 
     private static void StateChangedVisualCleanupPostfix(object obj)
     {
+        // 非战后状态切换（如 Choice <-> Encounter 商店/奇遇流转）直接 O(1) 早退，避免全棋盘卡牌 7 种 VFX 反射遍历
+        if (!_needsPostCombatVfxCleanup) return;
         try
         {
             if (obj == null) return;
@@ -2180,10 +2280,17 @@ internal static class CombatPatch
             var run = GameInspector.GetDataRun();
             var player = run != null ? GameInspector.GetMember(run, "Player") : null;
             var lookup = GameInspector.GetDataLookup();
-            if (player == null || lookup == null) return;
+            if (player == null || lookup == null)
+            {
+                if (onlyWhenOutOfCombat) _needsPostCombatVfxCleanup = false;
+                return;
+            }
 
             if (GameInspector.GetMember(lookup, "CardControllerDictionary") is not IDictionary dict || dict.Count == 0)
+            {
+                if (onlyWhenOutOfCombat) _needsPostCombatVfxCleanup = false;
                 return;
+            }
 
             _itemControllerType ??= GameInspector.FindTypeSafe("ItemController", "TheBazaar.ItemController");
             if (_itemControllerType == null) return;
@@ -2242,6 +2349,11 @@ internal static class CombatPatch
                     if (slowVal <= 0) ClearItemSlowVfx(ctrl);
                     if (hasteVal <= 0) ClearItemHasteVfx(ctrl);
                 }
+            }
+
+            if (onlyWhenOutOfCombat)
+            {
+                _needsPostCombatVfxCleanup = false;
             }
         }
         catch (Exception ex)
@@ -2539,6 +2651,10 @@ internal static class CombatPatch
             if (cdType == null) return;
 
             _cdAnimatedTransformField = AccessTools.Field(cdType, "animatedTransform");
+            if (_cdAnimatedTransformField != null)
+            {
+                _getCdAnimatedTransformDelegate = GameInspector.CompileInstanceGetter<Transform>(cdType, "animatedTransform");
+            }
             var updM = AccessTools.Method(cdType, "UpdatePosition", new[] { typeof(float), typeof(float) });
             var resetM = AccessTools.Method(cdType, "ResetPosition", Type.EmptyTypes);
             var showM = AccessTools.Method(cdType, "Show", new[] { typeof(bool) });
@@ -2588,10 +2704,10 @@ internal static class CombatPatch
     {
         try
         {
-            if (!_inSimulateLoop || __instance == null || _cdAnimatedTransformField == null || maxValue <= 0f)
+            if (!_inSimulateLoop || __instance == null || _getCdAnimatedTransformDelegate == null || maxValue <= 0f)
                 return;
 
-            var tr = _cdAnimatedTransformField.GetValue(__instance) as Transform;
+            var tr = _getCdAnimatedTransformDelegate(__instance);
             if (tr == null) return;
 
             int key = tr.GetInstanceID();
@@ -2687,8 +2803,8 @@ internal static class CombatPatch
     {
         try
         {
-            if (__instance == null || _cdAnimatedTransformField == null) return;
-            var tr = _cdAnimatedTransformField.GetValue(__instance) as Transform;
+            if (__instance == null || _getCdAnimatedTransformDelegate == null) return;
+            var tr = _getCdAnimatedTransformDelegate(__instance);
             if (tr != null)
             {
                 _cdTracks.Remove(tr.GetInstanceID());
@@ -2702,13 +2818,12 @@ internal static class CombatPatch
         try
         {
             // P1-45：GameServiceManager 位于全局命名空间且继承 Singleton<GameServiceManager>，GamePaused 为实例属性，
-            // 必须经 Singleton.Instance 读取，避免每帧 GetValue(null) 抛出 TargetException
+            // 通过预编译强类型无装箱委托读取，消除每帧反射与 bool 装箱
             EnsureGameServiceManagerHandles();
-            var inst = _gameServiceManagerInstanceProp?.GetValue(null);
-            if (inst != null && !(inst is UnityEngine.Object uo && uo == null) && _gamePausedProp != null)
+            var inst = _getGameServiceManagerInstanceDelegate?.Invoke();
+            if (inst != null && !(inst is UnityEngine.Object uo && uo == null) && _getGamePausedDelegate != null)
             {
-                if (_gamePausedProp.GetValue(inst) is bool paused)
-                    return paused;
+                return _getGamePausedDelegate(inst);
             }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L2253", diagEx); }
@@ -2775,7 +2890,87 @@ internal static class CombatPatch
             _tooltipGetBaseFromTplMethod = AccessTools.Method(tooltipDataType, "GetBaseValueFromCardTemplate",
                 new[] { typeof(ECardAttributeType), typeof(ETier), typeof(float), typeof(ETier) });
 
-            if (renderM != null && _cdRendererSetCooldownMethod != null && _tooltipGetCurAttrMethod != null)
+            if (_cdRendererSetCooldownMethod != null)
+            {
+                try
+                {
+                    var pInst = Expression.Parameter(typeof(object), "r");
+                    var pCur = Expression.Parameter(typeof(string), "cur");
+                    var pCan = Expression.Parameter(typeof(bool), "can");
+                    var pFused = Expression.Parameter(typeof(string), "fused");
+                    _cdRendererSetCooldownDelegate = Expression.Lambda<Action<object, string, bool, string>>(
+                        Expression.Call(Expression.Convert(pInst, rendererType), _cdRendererSetCooldownMethod, pCur, pCan, pFused),
+                        pInst, pCur, pCan, pFused).Compile();
+                }
+                catch
+                {
+                    _cdRendererSetCooldownDelegate = (r, c, b, f) => _cdRendererSetCooldownMethod.Invoke(r, new object[] { c, b, f });
+                }
+            }
+            if (_tooltipGetCurAttrMethod != null)
+            {
+                try
+                {
+                    var pTd = Expression.Parameter(typeof(object), "td");
+                    var pAttr = Expression.Parameter(typeof(ECardAttributeType), "attr");
+                    Expression call = Expression.Call(Expression.Convert(pTd, tooltipDataType), _tooltipGetCurAttrMethod, pAttr);
+                    // 原版 CardTooltipData.GetCurrentAttributeValue 返回 float?，无冷却卡牌返回 null，必须 Coalesce 防解包异常
+                    var underlying = Nullable.GetUnderlyingType(call.Type);
+                    if (underlying != null)
+                    {
+                        call = Expression.Coalesce(call, Expression.Default(underlying));
+                    }
+                    if (call.Type != typeof(float)) call = Expression.Convert(call, typeof(float));
+                    _tooltipGetCurAttrDelegate = Expression.Lambda<Func<object, ECardAttributeType, float>>(call, pTd, pAttr).Compile();
+                }
+                catch
+                {
+                    _tooltipGetCurAttrDelegate = (td, a) => _tooltipGetCurAttrMethod.Invoke(td, new object[] { a }) is float f ? f : 0f;
+                }
+            }
+            if (_tooltipNextTierHasAttrMethod != null)
+            {
+                try
+                {
+                    var pTd = Expression.Parameter(typeof(object), "td");
+                    var pAttr = Expression.Parameter(typeof(ECardAttributeType), "attr");
+                    _tooltipNextTierHasAttrDelegate = Expression.Lambda<Func<object, ECardAttributeType, bool>>(
+                        Expression.Call(Expression.Convert(pTd, tooltipDataType), _tooltipNextTierHasAttrMethod, pAttr),
+                        pTd, pAttr).Compile();
+                }
+                catch
+                {
+                    _tooltipNextTierHasAttrDelegate = (td, a) => _tooltipNextTierHasAttrMethod.Invoke(td, new object[] { a }) is bool b && b;
+                }
+            }
+            if (_tooltipGetBaseFromTplMethod != null)
+            {
+                try
+                {
+                    var pTd = Expression.Parameter(typeof(object), "td");
+                    var pAttr = Expression.Parameter(typeof(ECardAttributeType), "attr");
+                    var pNext = Expression.Parameter(typeof(ETier), "next");
+                    var pCur = Expression.Parameter(typeof(float), "cur");
+                    var pCurTier = Expression.Parameter(typeof(ETier), "curTier");
+                    Expression call = Expression.Call(Expression.Convert(pTd, tooltipDataType), _tooltipGetBaseFromTplMethod, pAttr, pNext, pCur, pCurTier);
+                    // 原版 CardTooltipData.GetBaseValueFromCardTemplate 返回 float?，必须 Coalesce 防无冷却属性时抛 InvalidOperationException
+                    var underlying = Nullable.GetUnderlyingType(call.Type);
+                    if (underlying != null)
+                    {
+                        call = Expression.Coalesce(call, Expression.Default(underlying));
+                    }
+                    if (call.Type != typeof(float)) call = Expression.Convert(call, typeof(float));
+                    _tooltipGetBaseFromTplDelegate = Expression.Lambda<Func<object, ECardAttributeType, ETier, float, ETier, float>>(
+                        call, pTd, pAttr, pNext, pCur, pCurTier).Compile();
+                }
+                catch
+                {
+                    _tooltipGetBaseFromTplDelegate = (td, a, nt, c, ct) =>
+                        _tooltipGetBaseFromTplMethod.Invoke(td, new object[] { a, nt, c, ct }) is float f ? f : 0f;
+                }
+            }
+
+            if (renderM != null && _cdRendererSetCooldownDelegate != null && _tooltipGetCurAttrDelegate != null)
             {
                 if (patcher.TryPatchMethod(
                     renderM,
@@ -2804,11 +2999,11 @@ internal static class CombatPatch
     {
         try
         {
-            if (__instance == null || tooltipData == null || _tooltipGetCurAttrMethod == null || _cdRendererSetCooldownMethod == null)
+            if (__instance == null || tooltipData == null || _tooltipGetCurAttrDelegate == null || _cdRendererSetCooldownDelegate == null)
                 return;
 
-            object curObj = _tooltipGetCurAttrMethod.Invoke(tooltipData, new object[] { ECardAttributeType.CooldownMax });
-            if (curObj is not float curSec || curSec <= 0f) return;
+            float curSec = _tooltipGetCurAttrDelegate(tooltipData, ECardAttributeType.CooldownMax);
+            if (curSec <= 0f) return;
 
             int curMs = Mathf.RoundToInt(curSec * 1000f);
             bool curNeedsF2 = (curMs % 100) != 0;
@@ -2816,12 +3011,12 @@ internal static class CombatPatch
             bool fusedHasAttr = false;
             float fusedSec = 0f;
             bool fusedNeedsF2 = false;
-            if (canFuse && _tooltipNextTierHasAttrMethod != null && _tooltipGetBaseFromTplMethod != null)
+            if (canFuse && _tooltipNextTierHasAttrDelegate != null && _tooltipGetBaseFromTplDelegate != null)
             {
-                if (_tooltipNextTierHasAttrMethod.Invoke(tooltipData, new object[] { ECardAttributeType.CooldownMax }) is bool has && has)
+                if (_tooltipNextTierHasAttrDelegate(tooltipData, ECardAttributeType.CooldownMax))
                 {
-                    object fObj = _tooltipGetBaseFromTplMethod.Invoke(tooltipData, new object[] { ECardAttributeType.CooldownMax, nextTier, curSec, currentTier });
-                    if (fObj is float fs && fs > 0f)
+                    float fs = _tooltipGetBaseFromTplDelegate(tooltipData, ECardAttributeType.CooldownMax, nextTier, curSec, currentTier);
+                    if (fs > 0f)
                     {
                         fusedHasAttr = true;
                         fusedSec = fs;
@@ -2834,7 +3029,7 @@ internal static class CombatPatch
 
             string curText = FormatCooldownSecondsSmart(curSec);
             string fusedText = fusedHasAttr ? FormatCooldownSecondsSmart(fusedSec) : string.Empty;
-            _cdRendererSetCooldownMethod.Invoke(__instance, new object[] { curText, canFuse && fusedHasAttr, fusedText });
+            _cdRendererSetCooldownDelegate(__instance, curText, canFuse && fusedHasAttr, fusedText);
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L2378", diagEx); }
     }

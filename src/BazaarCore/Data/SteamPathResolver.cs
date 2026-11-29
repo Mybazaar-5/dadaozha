@@ -19,10 +19,11 @@ public static partial class SteamPathResolver
     private static partial Regex LibraryPathRegex();
 
     /// <summary>
-    /// 按优先级定位游戏数据库（热更新直出 .db 优先于旧版 .db.zip）：
+    /// 按优先级定位游戏数据库（工作区/部署目录权威 .db 优先于本机 Steam 缓存与旧版 .db.zip）：
     /// 1) 显式传入路径；2) 环境变量 BAZAAR_GAME_DATA_DB；
-    /// 3) %USERPROFILE%\AppData\LocalLow\Tempo Storm\The Bazaar\prod\cache\GameData.db；
-    /// 4) 当前目录与程序基目录向上探测到的 dist/data/GameData.db；5) ResolveGameDataZipPath(customPath)。
+    /// 3) 当前目录与程序基目录向上探测到的 dist/data/GameData.db（或 data/GameData.db）；
+    /// 4) %USERPROFILE%\AppData\LocalLow\Tempo Storm\The Bazaar\prod\cache\GameData.db；
+    /// 5) ResolveGameDataZipPath(customPath)。
     /// </summary>
     public static string? ResolveGameDataSourcePath(string? customPath = null)
     {
@@ -43,26 +44,26 @@ public static partial class SteamPathResolver
         if (!string.IsNullOrWhiteSpace(envDb) && File.Exists(envDb))
             return Path.GetFullPath(envDb);
 
-        foreach (var cacheDir in DiscoverProdCacheDirs())
-        {
-            var prodDb = Path.Combine(cacheDir, "GameData.db");
-            if (File.Exists(prodDb)) return Path.GetFullPath(prodDb);
-        }
-
         foreach (var distDataDir in DiscoverRelativeDistDataDirs())
         {
             var distDb = Path.Combine(distDataDir, "GameData.db");
             if (File.Exists(distDb)) return Path.GetFullPath(distDb);
         }
 
+        foreach (var cacheDir in DiscoverProdCacheDirs())
+        {
+            var prodDb = Path.Combine(cacheDir, "GameData.db");
+            if (File.Exists(prodDb)) return Path.GetFullPath(prodDb);
+        }
+
         return ResolveGameDataZipPath(customPath);
     }
 
     /// <summary>
-    /// 按优先级定位官方简体中文词库 zh-CN.bytes：
+    /// 按优先级定位官方简体中文词库 zh-CN.bytes（优先工作区/部署目录自有词库，防止误读过期 Steam 缓存）：
     /// 1) 显式传入路径；2) 环境变量 BAZAAR_ZH_CN_PATH；
-    /// 3) %USERPROFILE%\AppData\LocalLow\Tempo Storm\The Bazaar\prod\cache\translations\zh-CN.bytes；
-    /// 4) 当前目录与程序基目录向上探测到的 dist/data/translations/zh-CN.bytes。
+    /// 3) 当前目录与程序基目录向上探测到的 dist/data/translations/zh-CN.bytes（或 data/translations/zh-CN.bytes）；
+    /// 4) %USERPROFILE%\AppData\LocalLow\Tempo Storm\The Bazaar\prod\cache\translations\zh-CN.bytes。
     /// </summary>
     public static string? ResolveZhCnTranslationPath(string? customPath = null)
     {
@@ -83,16 +84,16 @@ public static partial class SteamPathResolver
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
             return Path.GetFullPath(envPath);
 
-        foreach (var cacheDir in DiscoverProdCacheDirs())
-        {
-            var prodZh = Path.Combine(cacheDir, "translations", "zh-CN.bytes");
-            if (File.Exists(prodZh)) return Path.GetFullPath(prodZh);
-        }
-
         foreach (var distDataDir in DiscoverRelativeDistDataDirs())
         {
             var distZh = Path.Combine(distDataDir, "translations", "zh-CN.bytes");
             if (File.Exists(distZh)) return Path.GetFullPath(distZh);
+        }
+
+        foreach (var cacheDir in DiscoverProdCacheDirs())
+        {
+            var prodZh = Path.Combine(cacheDir, "translations", "zh-CN.bytes");
+            if (File.Exists(prodZh)) return Path.GetFullPath(prodZh);
         }
 
         return null;

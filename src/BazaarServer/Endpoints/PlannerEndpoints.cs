@@ -390,7 +390,7 @@ public static class PlannerEndpoints
                 return Results.Json(new { total = items.Count, items }, PlannerJsonOpts);
             }
 
-            var matched = new List<(BazaarCore.Models.CardTemplate Tpl, string NameZh, string NameEn)>();
+            var matched = new List<(BazaarCore.Models.CardTemplate Tpl, string NameZh, string NameEn, int Score)>();
             foreach (var tpl in modCtx.Repository.CardsById.Values)
             {
                 if (tpl == null || string.IsNullOrWhiteSpace(tpl.Id))
@@ -407,6 +407,8 @@ public static class PlannerEndpoints
                     continue;
                 var poolTpl = modCtx.Pool.Get(tpl.Id);
                 if (poolTpl != null && CardPool.IsExcludedDevOrStoryTemplate(poolTpl))
+                    continue;
+                if (IsHiddenObsoleteCatalogTemplate(tpl))
                     continue;
 
                 if (!string.IsNullOrEmpty(typeFilter) &&
@@ -435,30 +437,23 @@ public static class PlannerEndpoints
                     ? tpl.DisplayTitle.Trim()
                     : (tpl.InternalName ?? tpl.Id);
 
+                int score = 0;
                 if (!string.IsNullOrEmpty(q))
                 {
-                    bool qMatch = nameZh.Contains(q, StringComparison.OrdinalIgnoreCase)
-                        || nameEn.Contains(q, StringComparison.OrdinalIgnoreCase)
-                        || (tpl.InternalName?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)
-                        || tpl.Id.Contains(q, StringComparison.OrdinalIgnoreCase);
-                    if (!qMatch)
+                    score = ScoreCatalogSearchQuery(q, nameZh, nameEn, tpl.InternalName, tpl.Id, tpl.Heroes);
+                    if (score <= 0)
                         continue;
                 }
 
-                matched.Add((tpl, nameZh, nameEn));
+                matched.Add((tpl, nameZh, nameEn, score));
             }
 
             matched.Sort((a, b) =>
             {
                 if (!string.IsNullOrEmpty(q))
                 {
-                    bool aExact = a.NameZh.Equals(q, StringComparison.OrdinalIgnoreCase) || a.NameEn.Equals(q, StringComparison.OrdinalIgnoreCase);
-                    bool bExact = b.NameZh.Equals(q, StringComparison.OrdinalIgnoreCase) || b.NameEn.Equals(q, StringComparison.OrdinalIgnoreCase);
-                    if (aExact != bExact) return aExact ? -1 : 1;
-
-                    bool aPrefix = a.NameZh.StartsWith(q, StringComparison.OrdinalIgnoreCase) || a.NameEn.StartsWith(q, StringComparison.OrdinalIgnoreCase);
-                    bool bPrefix = b.NameZh.StartsWith(q, StringComparison.OrdinalIgnoreCase) || b.NameEn.StartsWith(q, StringComparison.OrdinalIgnoreCase);
-                    if (aPrefix != bPrefix) return aPrefix ? -1 : 1;
+                    int scoreCmp = b.Score.CompareTo(a.Score);
+                    if (scoreCmp != 0) return scoreCmp;
                 }
 
                 int cmp = StringComparer.Ordinal.Compare(a.NameZh, b.NameZh);
@@ -482,8 +477,33 @@ public static class PlannerEndpoints
                 return AuthError(auth);
 
             string hero = ctx.Request.Query["hero"].ToString();
+            bool useMyRules = bool.TryParse(ctx.Request.Query["useMyRules"].ToString(), out bool parsedUseMyRules)
+                && parsedUseMyRules;
+            bool hasExplicitMods = ctx.Request.Query.ContainsKey("selectedModIds")
+                || string.Equals(ctx.Request.Query["overrideMods"].ToString(), "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ctx.Request.Query["overrideMods"].ToString(), "true", StringComparison.OrdinalIgnoreCase);
+            List<string>? selectedModIds = hasExplicitMods
+                ? ParseCsv(ctx.Request.Query["selectedModIds"])
+                : null;
+            var playerRules = useMyRules ? ruleStore.Get(auth.Principal.AccountId) : null;
+            var items = seedFinder.ListCatalogEvents(hero, selectedModIds, useMyRules, playerRules);
+            return Results.Json(new { items }, PlannerJsonOpts);
+        });
+
+        // GET /api/planner/catalog/socket-effects：按所选 Mod 环境返回可用插槽特效目录
+        app.MapGet("/api/planner/catalog/socket-effects", (HttpContext ctx) =>
+        {
+            var auth = plannerSessions.ResolveAuth(ctx, accounts);
+            if (!auth.IsAuthenticated || auth.Principal == null)
+                return AuthError(auth);
+
             var selectedModIds = ParseCsv(ctx.Request.Query["selectedModIds"]);
-            var items = seedFinder.ListCatalogEvents(hero, selectedModIds);
+            var modCtx = modHost.ResolveRunModContext(
+                selectedModIds,
+                cardPool,
+                monsterPoolStore.SnapshotList(),
+                runtimeSnapshots.Current.ArchetypeIndex);
+            var items = BuildSocketEffectsCatalog(modCtx.Repository);
             return Results.Json(new { items }, PlannerJsonOpts);
         });
 
@@ -1750,7 +1770,7 @@ public static class PlannerEndpoints
         string? size = isSkill ? null : (string.IsNullOrWhiteSpace(tpl.Size) ? "Medium" : tpl.Size);
         var tiers = GhostBoardValidator.GetSupportedTiers(tpl);
         string startingTier = tiers.FirstOrDefault(t => string.Equals(t, tpl.StartingTier, StringComparison.OrdinalIgnoreCase))
-            ?? (string.IsNullOrWhiteSpace(tpl.StartingTier) ? tiers[0] : tpl.StartingTier);
+            ?? tiers[0];
         var coreStartTier = TierHelper.ParseTier(startingTier);
         var enchantments = isSkill ? new List<string>() : GhostBoardValidator.GetSupportedEnchantments(tpl);
         var baseAttrs = GhostBoardValidator.BuildBaseAttributesByTier(tpl);
@@ -1845,6 +1865,190 @@ public static class PlannerEndpoints
             IsMod = isMod,
             ModId = modId,
         };
+    }
+
+    /// <summary>
+    /// 每日镜像规划卡池社区别名扩展表：兼容玩家常用俗称（如“拐杖/五中拐杖”检索曲柄杖与狮首手杖，“老鹰”检索巨鹰），
+    /// 不修改任何官方译名展示，仅扩展搜索命中面。
+    /// </summary>
+    private static readonly (string Keyword, string[] ExpandedTerms)[] CatalogSearchAliases =
+    [
+        ("五中拐杖", ["曲柄杖", "Crook"]),
+        ("拐杖", ["曲柄杖", "狮首手杖", "手杖", "Crook", "Cane"]),
+        ("老鹰", ["巨鹰", "鹰之符印", "Great Eagle", "Eagle"]),
+        ("动物园", ["巨鹰", "飞鼠", "长矛", "鹰之符印", "Great Eagle", "Flying Squirrel", "Spear"]),
+        ("双龙", ["Hero8"]),
+    ];
+
+    /// <summary>
+    /// 过滤不应暴露在选卡器中的废弃/占位 Never 模板（如 Unused Card、DELETE、Nanobot 调试件，
+    /// 以及 0 售价的旧快递包裹占位件），不影响 ids 精确查询与既有阵容校验。
+    /// </summary>
+    private static bool IsHiddenObsoleteCatalogTemplate(BazaarCore.Models.CardTemplate tpl)
+    {
+        if (tpl.IsCustomModCard)
+            return false;
+        if (!string.Equals(tpl.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string iname = (tpl.InternalName ?? string.Empty).Trim();
+        string title = (tpl.DisplayTitle ?? string.Empty).Trim();
+
+        if (string.Equals(iname, "Unused Card", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(title, "Unused Card", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(iname, "DELETE", StringComparison.OrdinalIgnoreCase)
+            || iname.StartsWith("Nanobot ", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && (iname.EndsWith("'s Package", StringComparison.OrdinalIgnoreCase)
+                || iname.EndsWith("' Package", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesCatalogSearchQuery(string q, string nameZh, string nameEn, string? internalName, string id)
+        => ScoreCatalogSearchQuery(q, nameZh, nameEn, internalName, id, heroes: null) > 0;
+
+    /// <summary>
+    /// 计算目录搜索匹配得分（0 表示未命中，数值越大排序越靠前）：
+    /// 标题精确(1000) > 标题前缀(800) > 精确社区别名主目标(705..750) > 标题/ID子串(600) > 英雄名/ID(500) > 最长子串别名(405..450)。
+    /// </summary>
+    private static int ScoreCatalogSearchQuery(
+        string q,
+        string nameZh,
+        string nameEn,
+        string? internalName,
+        string id,
+        IReadOnlyList<string>? heroes)
+    {
+        if (string.IsNullOrWhiteSpace(q))
+            return 1;
+
+        int best = 0;
+        if (nameZh.Equals(q, StringComparison.OrdinalIgnoreCase)
+            || nameEn.Equals(q, StringComparison.OrdinalIgnoreCase))
+        {
+            best = 1000;
+        }
+        else if (nameZh.StartsWith(q, StringComparison.OrdinalIgnoreCase)
+                 || nameEn.StartsWith(q, StringComparison.OrdinalIgnoreCase))
+        {
+            best = 800;
+        }
+        else if (nameZh.Contains(q, StringComparison.OrdinalIgnoreCase)
+                 || nameEn.Contains(q, StringComparison.OrdinalIgnoreCase)
+                 || (internalName?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)
+                 || id.Contains(q, StringComparison.OrdinalIgnoreCase))
+        {
+            best = 600;
+        }
+
+        if (best < 500 && MatchesHeroQuery(q, heroes))
+            best = 500;
+
+        int aliasScore = ScoreCatalogAliasMatch(q, nameZh, nameEn, internalName, heroes);
+        if (aliasScore > best)
+            best = aliasScore;
+
+        return best;
+    }
+
+    private static bool MatchesHeroQuery(string term, IReadOnlyList<string>? heroes)
+    {
+        if (heroes == null || heroes.Count == 0 || string.IsNullOrWhiteSpace(term))
+            return false;
+
+        foreach (string h in heroes)
+        {
+            if (string.IsNullOrWhiteSpace(h) || string.Equals(h, "Common", StringComparison.OrdinalIgnoreCase))
+                continue;
+            string zh = PlannerCatalogConstants.GetHeroNameZh(h);
+            if (h.Equals(term, StringComparison.OrdinalIgnoreCase)
+                || zh.Equals(term, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (term.Length >= 2
+                && (h.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || zh.Contains(term, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int ScoreCatalogAliasMatch(
+        string q,
+        string nameZh,
+        string nameEn,
+        string? internalName,
+        IReadOnlyList<string>? heroes)
+    {
+        // 优先匹配精确别名关键字；若存在精确别名则不再落入更短子串别名（避免“五中拐杖”被“拐杖”污染）
+        bool hasExactKeyword = false;
+        int bestFuzzyKeywordLen = 0;
+        foreach (var (keyword, _) in CatalogSearchAliases)
+        {
+            if (q.Equals(keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                hasExactKeyword = true;
+                break;
+            }
+            if (q.Length >= 2
+                && (q.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+                    || keyword.Contains(q, StringComparison.OrdinalIgnoreCase))
+                && keyword.Length > bestFuzzyKeywordLen)
+            {
+                bestFuzzyKeywordLen = keyword.Length;
+            }
+        }
+
+        if (!hasExactKeyword && bestFuzzyKeywordLen == 0)
+            return 0;
+
+        int bestScore = 0;
+        foreach (var (keyword, expandedTerms) in CatalogSearchAliases)
+        {
+            bool useEntry = hasExactKeyword
+                ? q.Equals(keyword, StringComparison.OrdinalIgnoreCase)
+                : (keyword.Length == bestFuzzyKeywordLen
+                   && q.Length >= 2
+                   && (q.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+                       || keyword.Contains(q, StringComparison.OrdinalIgnoreCase)));
+            if (!useEntry)
+                continue;
+
+            int baseScore = hasExactKeyword ? 750 : 450;
+            for (int i = 0; i < expandedTerms.Length; i++)
+            {
+                string term = expandedTerms[i];
+                bool exactTerm = nameZh.Equals(term, StringComparison.OrdinalIgnoreCase)
+                    || nameEn.Equals(term, StringComparison.OrdinalIgnoreCase)
+                    || (internalName?.Equals(term, StringComparison.OrdinalIgnoreCase) ?? false)
+                    || MatchesHeroQuery(term, heroes);
+                bool containsTerm = exactTerm
+                    || nameZh.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || nameEn.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || (internalName?.Contains(term, StringComparison.OrdinalIgnoreCase) ?? false);
+                if (!containsTerm)
+                    continue;
+
+                // 按别名展开顺位与精确度评分，确保主目标（如“曲柄杖”）置顶
+                int candidate = Math.Max(baseScore - 45, baseScore - i * 5 - (exactTerm ? 0 : 15));
+                if (candidate > bestScore)
+                    bestScore = candidate;
+            }
+        }
+
+        return bestScore;
     }
 
     private static string ResolveCatalogCardNameZh(BazaarCore.Models.CardTemplate tpl, GameDataRepository repo)

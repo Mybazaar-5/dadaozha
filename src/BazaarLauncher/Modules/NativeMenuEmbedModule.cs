@@ -75,6 +75,9 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     private static FieldInfo _fightMenuDialogRootField;
     private static MethodInfo _fightHideDialogsMethod;
     private static FieldInfo _optionsGameplayBtnField;
+    private static Type _buttonCustomType;
+    private static bool _buttonCustomTypeResolved;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo> _playmodeViewFieldCache = new();
 
     internal string SelectedQuickModeId => _selectedQuickModeId;
 
@@ -188,10 +191,14 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     private static void StripNativeButtonCustomComponents(GameObject clonedGo)
     {
         if (clonedGo == null) return;
-        var customBtnType = GameInspector.FindTypeSafe("ButtonCustom", "TheBazaar.ButtonCustom");
-        if (customBtnType == null) return;
+        if (!_buttonCustomTypeResolved)
+        {
+            _buttonCustomType = GameInspector.FindTypeSafe("ButtonCustom", "TheBazaar.ButtonCustom");
+            _buttonCustomTypeResolved = true;
+        }
+        if (_buttonCustomType == null) return;
 
-        var comps = clonedGo.GetComponentsInChildren(customBtnType, includeInactive: true);
+        var comps = clonedGo.GetComponentsInChildren(_buttonCustomType, includeInactive: true);
         if (comps == null || comps.Length == 0) return;
         for (int i = 0; i < comps.Length; i++)
         {
@@ -572,7 +579,9 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         if (__instance == null || Instance == null) return;
         try
         {
-            var f = AccessTools.Field(__instance.GetType(), "_playmodeSelectionView");
+            var f = _playmodeViewFieldCache.GetOrAdd(
+                __instance.GetType(),
+                static t => AccessTools.Field(t, "_playmodeSelectionView"));
             if (f?.GetValue(__instance) is Component comp && comp != null)
             {
                 MainThreadDispatcher.Enqueue(() => Instance?.MountLobbyModeSelector(comp));
@@ -989,6 +998,9 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         public float OriginalDialogHeight;
         public float OriginalContainerHeight;
         public RectTransform DialogRt;
+        public int LastFittedChildCount = -1;
+        public int LastFittedActiveCount = -1;
+        public float LastFittedContainerHeight = -1f;
     }
 
     private void TrackFightMenuMemory(FightMenuLayoutMemory mem)
@@ -1270,24 +1282,37 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     {
         if (vlg == null || mem == null || containerRt == null) return;
 
+        int childCount = containerRt.childCount;
+        int activeCount = 0;
+        for (int i = 0; i < childCount; i++)
+        {
+            if (containerRt.GetChild(i).gameObject.activeSelf) activeCount++;
+        }
+
+        float availH = mem.OriginalContainerHeight > 100f ? mem.OriginalContainerHeight : containerRt.rect.height;
+        if (mem.LastFittedChildCount == childCount
+            && mem.LastFittedActiveCount == activeCount
+            && Mathf.Abs(mem.LastFittedContainerHeight - availH) < 1f)
+        {
+            return;
+        }
+
         // 先还原至基线间距再按实际子项高度精准压缩
         vlg.spacing = mem.OriginalSpacing;
         vlg.padding.top = mem.OriginalPadTop;
         vlg.padding.bottom = mem.OriginalPadBottom;
         LayoutRebuilder.ForceRebuildLayoutImmediate(containerRt);
 
-        float availH = mem.OriginalContainerHeight > 100f ? mem.OriginalContainerHeight : containerRt.rect.height;
+        availH = mem.OriginalContainerHeight > 100f ? mem.OriginalContainerHeight : containerRt.rect.height;
         float prefH = LayoutUtility.GetPreferredHeight(containerRt);
         if (availH <= 100f || prefH <= availH)
         {
+            mem.LastFittedChildCount = childCount;
+            mem.LastFittedActiveCount = activeCount;
+            mem.LastFittedContainerHeight = availH;
             return;
         }
 
-        int activeCount = 0;
-        for (int i = 0; i < containerRt.childCount; i++)
-        {
-            if (containerRt.GetChild(i).gameObject.activeSelf) activeCount++;
-        }
         int gaps = Math.Max(1, activeCount - 1);
         float excess = prefH - availH + 6f;
 
@@ -1326,6 +1351,9 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         }
 
         LayoutRebuilder.ForceRebuildLayoutImmediate(containerRt);
+        mem.LastFittedChildCount = childCount;
+        mem.LastFittedActiveCount = activeCount;
+        mem.LastFittedContainerHeight = availH;
     }
 
     // ── 锚点四实现：原生设置页（OptionsDialogController）分栏入口注入 ─────────

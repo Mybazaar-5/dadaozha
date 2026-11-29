@@ -188,12 +188,14 @@ public sealed class ShopEngine
     /// <summary>P1-18：对刷新原始基价叠加玩家 RerollCostModifier（如 Arbitrage / Cloche Hat）并下限钳制为 0。</summary>
     public uint ComputeEffectiveRerollCost(uint baseCost)
     {
+        if (_run.FreeFirstShopRerollPending)
+            return 0;
+
         var effectiveCustomRules = ActiveRules ?? _run.CustomRules;
         if (effectiveCustomRules != null)
         {
             if ((effectiveCustomRules.IsSandboxRun && effectiveCustomRules.SandboxFreeInfiniteReroll) ||
-                effectiveCustomRules.HasMutator(MutatorCatalog.BloodMarket) ||
-                (effectiveCustomRules.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1))
+                effectiveCustomRules.HasMutator(MutatorCatalog.BloodMarket))
             {
                 return 0;
             }
@@ -2353,36 +2355,100 @@ public sealed class ShopEngine
 
         // 商店刷新策略扩展：沙盒无限免刷 / 血色黑市 0 金刷（消耗生命上限）/ 商店全折刷费减半 / BossRush Hour 1 首刷免费 / P0-22 自定义词条与模式首刷免费
         var customMutSummary = ResolveActiveMutatorSummary(effectiveCustomRules);
-        if (!isReroll && isMerchant && effectiveCustomRules != null)
+        if (isReroll)
+        {
+            _run.FreeFirstShopRerollPending = false;
+        }
+        else if (isMerchant && effectiveCustomRules != null)
         {
             if (effectiveCustomRules.IsSandboxRun && effectiveCustomRules.SandboxFreeInfiniteReroll)
             {
+                _run.FreeFirstShopRerollPending = false;
                 _run.BaseRerollCost = 0;
                 _run.RerollCost = 0;
                 _run.RerollsRemaining = UnlimitedRerollsCount;
+                if (_run.SelectionRules.RerollRules == null)
+                {
+                    _run.SelectionRules = _run.SelectionRules with
+                    {
+                        RerollRules = new RerollRules
+                        {
+                            TotalAllowedRerolls = (int)_run.RerollsRemaining,
+                            StartingCost = 0,
+                            CostIncrease = 0,
+                            CostMax = 0,
+                        },
+                    };
+                }
             }
             else if (effectiveCustomRules.HasMutator(MutatorCatalog.BloodMarket))
             {
+                _run.FreeFirstShopRerollPending = false;
                 _run.BaseRerollCost = 0;
                 _run.RerollCost = 0;
                 if (_run.RerollsRemaining == 0)
                     _run.RerollsRemaining = UnlimitedRerollsCount;
+                if (_run.SelectionRules.RerollRules == null)
+                {
+                    _run.SelectionRules = _run.SelectionRules with
+                    {
+                        RerollRules = new RerollRules
+                        {
+                            TotalAllowedRerolls = (int)_run.RerollsRemaining,
+                            StartingCost = 0,
+                            CostIncrease = 0,
+                            CostMax = 0,
+                        },
+                    };
+                }
             }
             else if ((effectiveCustomRules.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
                      || customMutSummary.FreeFirstShopReroll
                      || CustomModeFreeFirstShopReroll)
             {
-                _run.BaseRerollCost = 0;
+                // P1-7：保留商店原始 BaseRerollCost（为空时默认 2u），通过独立一次性标记实现首刷 0 元而不破坏后续刷新基价递推
+                if (!_run.BaseRerollCost.HasValue)
+                {
+                    int ruleStart = _run.SelectionRules.RerollRules?.StartingCost ?? 0;
+                    _run.BaseRerollCost = ruleStart > 0 ? (uint)ruleStart : 2u;
+                }
+                if (effectiveCustomRules.HasMutator(MutatorCatalog.ShopHalfOff) && _run.BaseRerollCost.Value > 0)
+                {
+                    _run.BaseRerollCost = (uint)Math.Max(1, (int)Math.Round(_run.BaseRerollCost.Value * 0.5));
+                }
+                _run.FreeFirstShopRerollPending = true;
                 _run.RerollCost = 0;
                 if (_run.RerollsRemaining == 0)
                     _run.RerollsRemaining = 3;
+                if (_run.SelectionRules.RerollRules == null)
+                {
+                    _run.SelectionRules = _run.SelectionRules with
+                    {
+                        RerollRules = new RerollRules
+                        {
+                            TotalAllowedRerolls = (int)_run.RerollsRemaining,
+                            StartingCost = (int)_run.BaseRerollCost.Value,
+                            CostIncrease = 1,
+                            CostMax = null,
+                        },
+                    };
+                }
             }
             else if (effectiveCustomRules.HasMutator(MutatorCatalog.ShopHalfOff) && _run.RerollCost > 0)
             {
+                _run.FreeFirstShopRerollPending = false;
                 uint halfBase = (uint)Math.Max(1, (int)Math.Round((_run.BaseRerollCost ?? _run.RerollCost) * 0.5));
                 _run.BaseRerollCost = halfBase;
                 _run.RerollCost = ComputeEffectiveRerollCost(halfBase);
             }
+            else
+            {
+                _run.FreeFirstShopRerollPending = false;
+            }
+        }
+        else
+        {
+            _run.FreeFirstShopRerollPending = false;
         }
 
         var dealtList = new List<RunState.CardEntry>();
@@ -2601,11 +2667,14 @@ public sealed class ShopEngine
                 var cand = crossPool[shelfRng.Next(crossPool.Count)];
                 crossPool.Remove(cand);
                 string tierStr = _chances.Roll(shelfRng, Math.Max(20.0, effectiveCustomRules.ShopHighTierBonusPct));
+                var rolledTier = ParseTier(tierStr);
+                if (IsBlockedByOwnedMaxTiers(cand.Id, ToCoreTier(rolledTier), effectiveOwnedMaxTiers))
+                    continue;
                 if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), tierStr))
                     continue;
                 int slotWidth = Math.Clamp((int)ParseSize(cand.Size), 1, 3);
                 if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
-                var entry = CreateItemCandidate(cand, ParseTier(tierStr), isFree: _run.SelectionRules.SelectionIsFree);
+                var entry = CreateItemCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
                 if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
                     continue;
                 usedTemplateIds.Add(cand.Id);
@@ -2640,11 +2709,14 @@ public sealed class ShopEngine
                 }
                 extraPool.Remove(cand);
                 string tierStr = _chances.Roll(shelfRng, effectiveCustomRules?.ShopHighTierBonusPct ?? 0.0);
+                var rolledTier = ParseTier(tierStr);
+                if (IsBlockedByOwnedMaxTiers(cand.Id, ToCoreTier(rolledTier), effectiveOwnedMaxTiers))
+                    continue;
                 if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), tierStr))
                     continue;
                 int slotWidth = Math.Clamp((int)ParseSize(cand.Size), 1, 3);
                 if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
-                var entry = CreateItemCandidate(cand, ParseTier(tierStr), isFree: _run.SelectionRules.SelectionIsFree);
+                var entry = CreateItemCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
                 if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
                     continue;
                 usedTemplateIds.Add(cand.Id);
@@ -2993,11 +3065,22 @@ public sealed class ShopEngine
                 CanSelectMultiple = isMerchantFallback,
                 SelectionIsFree = !isMerchantFallback,
                 CanExit = true,
+                // P1-7：无 Rules 商人回退同步补齐非空 RerollRules，确保 HasActiveWireRerollCapability() 返回 true 不锁死前端按钮
+                RerollRules = isMerchantFallback
+                    ? new RerollRules
+                    {
+                        TotalAllowedRerolls = 3,
+                        StartingCost = 2,
+                        CostIncrease = 1,
+                        CostMax = null,
+                    }
+                    : null,
             };
         }
 
         if (!isReroll)
         {
+            _run.FreeFirstShopRerollPending = false;
             if (rulesData != null)
             {
                 if (rulesData.RerollRules != null)
@@ -3331,7 +3414,7 @@ public sealed class ShopEngine
 
         var effectiveRules = ActiveRules ?? _run.CustomRules;
         var lootRng = ResolveStreamRng(DailyChallengeSeedGenerator.StreamLoot);
-        var candidates = CollectPaginatedMonsterLootCandidates(monster, p1Core);
+        var candidates = CollectPaginatedMonsterLootCandidates(monster, p1Core, effectiveRules);
         if (candidates.Count == 0)
         {
             var fallback = _pool.RollShopItems(_run.Hero.ToString(), (int)_run.Day, 1, _chances, ownedMaxTiers: null, archetypeResolver: null, rules: effectiveRules, rngOverride: lootRng);
@@ -3613,12 +3696,14 @@ public sealed class ShopEngine
 
     private List<MonsterLootCandidate> CollectPaginatedMonsterLootCandidates(
         BazaarServer.Data.MonsterTemplate? monster,
-        PlayerState? p1Core = null)
+        PlayerState? p1Core = null,
+        CustomRunRuleSet? effectiveRules = null)
     {
         var result = new List<MonsterLootCandidate>();
         if (monster == null) return result;
 
         var ownedSkills = BuildOwnedSkillMaxTiers(p1Core);
+        int tierBonus = effectiveRules?.MonsterLootTierBonus ?? 0;
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var cand in monster.AllLootCandidates())
         {
@@ -3627,7 +3712,10 @@ public sealed class ShopEngine
             if (tpl.Type != "Item" && tpl.Type != "Skill") continue;
 
             var tier = ParseTier(!string.IsNullOrEmpty(cand.Tier) ? cand.Tier : tpl.StartingTier);
-            if (tpl.Type == "Skill" && !CanOfferOwnedSkill(tpl.Id, tier, ownedSkills)) continue;
+            var effectiveOfferTier = tierBonus > 0
+                ? ClampTierForTemplate(tpl, _repo.GetCard(tpl.Id), (ETier)Math.Min((int)ETier.Legendary, (int)tier + tierBonus))
+                : tier;
+            if (tpl.Type == "Skill" && !CanOfferOwnedSkill(tpl.Id, effectiveOfferTier, ownedSkills)) continue;
             if (!seenIds.Add(tpl.Id)) continue;
 
             int slotCost = GetMonsterLootSlotCost(tpl);

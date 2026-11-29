@@ -421,7 +421,13 @@ public sealed class Wave2A_CombatSimConverterAndReplayTests
         var enchEvents = allEvents.OfType<CombatSimEventCardEnchanted>().ToList();
         Assert.Equal(2, enchEvents.Count);
         Assert.All(enchEvents, e => Assert.True(e.IsReverted));
-        Assert.Null(itemEntry.Enchantment);
+        // 阶段二 P1-9：CombatSimConverter 隔离内部 CardRenderState.CurrentEnchantment，严禁原地修改活 CardEntry.Enchantment；
+        // 同时 Reverted:Fiery->Toxic 帧必须向客户端下发恢复后的 Toxic 附魔更新。
+        Assert.Equal(EEnchantmentType.Fiery, itemEntry.Enchantment);
+        Assert.Contains(
+            sim.Frames,
+            f => f.CardUpdates.TryGetValue(new InstanceId("inst_item_1"), out var cu)
+                 && cu.Enchantment == EEnchantmentType.Toxic);
 
         var costEvents = allEvents.OfType<CombatSimEventCardActionCostSpent>().ToList();
         Assert.Contains(costEvents, c => c.PlayerAttributeSpent == EPlayerAttributeType.Gold);

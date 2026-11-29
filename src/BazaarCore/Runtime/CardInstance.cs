@@ -255,7 +255,7 @@ public sealed class CardInstance
     private static readonly CardTier[] AllCardTiers = Enum.GetValues<CardTier>();
 
     /// <summary>单调递增的属性与光环变更版本号，供战斗快照复用无变动属性以消除热路径重复查表。</summary>
-    internal int AttributeVersion { get; private set; }
+    public int AttributeVersion { get; private set; }
 
     public void MarkAttributeDirty() => AttributeVersion++;
 
@@ -602,6 +602,48 @@ public sealed class CardInstance
     }
 
     /// <summary>
+    /// 零迭代器分配地将当前卡牌所有非空属性层中的属性键汇总写入 <paramref name="target"/>，
+    /// 供局外光环快照差分与 RunState 同步热路径直接复用缓冲。
+    /// </summary>
+    public void CollectPresentAttributeKeys(HashSet<string> target)
+    {
+        if (target == null) return;
+
+        static void AddKeys(Dictionary<string, double> dict, HashSet<string> sink)
+        {
+            if (dict.Count == 0) return;
+            foreach (var k in dict.Keys)
+                sink.Add(k);
+        }
+
+        AddKeys(BaseAttributes, target);
+        AddKeys(PermanentAdd, target);
+        AddKeys(PermanentMult, target);
+        AddKeys(PermanentAdditiveMult, target);
+        AddKeys(HourAdd, target);
+        AddKeys(HourMult, target);
+        AddKeys(HourAdditiveMult, target);
+        AddKeys(DayAdd, target);
+        AddKeys(DayMult, target);
+        AddKeys(DayAdditiveMult, target);
+        AddKeys(CombatAdd, target);
+        AddKeys(CombatMult, target);
+        AddKeys(CombatAdditiveMult, target);
+        if (CombatZeroMultCount.Count > 0)
+        {
+            foreach (var k in CombatZeroMultCount.Keys)
+                target.Add(k);
+        }
+        AddKeys(AuraAdd, target);
+        AddKeys(AuraMult, target);
+        AddKeys(AuraAdditiveMult, target);
+        AddKeys(EnchantmentBaseAttributes, target);
+        AddKeys(EnchantmentAuraAdd, target);
+        AddKeys(EnchantmentAuraMult, target);
+        AddKeys(EnchantmentAuraAdditiveMult, target);
+    }
+
+    /// <summary>
     /// 单一权威属性键枚举（Wave 4A #6）：完整覆盖基础层、永久/小时/日/战斗/光环各加乘层以及附魔独立隔离层
     /// （BaseAttributes、Permanent*/Hour*/Day*/Combat*/Aura*、EnchantmentBaseAttributes、EnchantmentAura*），
     /// 供商店货架预览、局外状态同步、RunState/RunSnapshotSerializer 与战斗转换器统一复用，彻底消除属性层漏扫导致的显示分裂。
@@ -609,52 +651,19 @@ public sealed class CardInstance
     public IEnumerable<string> EnumeratePresentAttributeKeys()
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        static IEnumerable<string> YieldNew(Dictionary<string, double> dict, HashSet<string> seenSet)
-        {
-            if (dict.Count == 0) yield break;
-            foreach (var k in dict.Keys)
-            {
-                if (seenSet.Add(k))
-                    yield return k;
-            }
-        }
-
-        foreach (var k in YieldNew(BaseAttributes, seen)) yield return k;
-        foreach (var k in YieldNew(PermanentAdd, seen)) yield return k;
-        foreach (var k in YieldNew(PermanentMult, seen)) yield return k;
-        foreach (var k in YieldNew(PermanentAdditiveMult, seen)) yield return k;
-        foreach (var k in YieldNew(HourAdd, seen)) yield return k;
-        foreach (var k in YieldNew(HourMult, seen)) yield return k;
-        foreach (var k in YieldNew(HourAdditiveMult, seen)) yield return k;
-        foreach (var k in YieldNew(DayAdd, seen)) yield return k;
-        foreach (var k in YieldNew(DayMult, seen)) yield return k;
-        foreach (var k in YieldNew(DayAdditiveMult, seen)) yield return k;
-        foreach (var k in YieldNew(CombatAdd, seen)) yield return k;
-        foreach (var k in YieldNew(CombatMult, seen)) yield return k;
-        foreach (var k in YieldNew(CombatAdditiveMult, seen)) yield return k;
-        if (CombatZeroMultCount.Count > 0)
-        {
-            foreach (var k in CombatZeroMultCount.Keys)
-            {
-                if (seen.Add(k))
-                    yield return k;
-            }
-        }
-        foreach (var k in YieldNew(AuraAdd, seen)) yield return k;
-        foreach (var k in YieldNew(AuraMult, seen)) yield return k;
-        foreach (var k in YieldNew(AuraAdditiveMult, seen)) yield return k;
-        foreach (var k in YieldNew(EnchantmentBaseAttributes, seen)) yield return k;
-        foreach (var k in YieldNew(EnchantmentAuraAdd, seen)) yield return k;
-        foreach (var k in YieldNew(EnchantmentAuraMult, seen)) yield return k;
-        foreach (var k in YieldNew(EnchantmentAuraAdditiveMult, seen)) yield return k;
+        CollectPresentAttributeKeys(seen);
+        return seen;
     }
 
     /// <summary>
-    /// 收集当前在该卡牌任一属性层中存在的全部属性键集合（P1-11，复用权威枚举 <see cref="EnumeratePresentAttributeKeys"/>）。
+    /// 收集当前在该卡牌任一属性层中存在的全部属性键集合（P1-11，复用权威枚举 <see cref="CollectPresentAttributeKeys"/>）。
     /// </summary>
     public HashSet<string> GetActiveAttributeKeys()
-        => new(EnumeratePresentAttributeKeys(), StringComparer.OrdinalIgnoreCase);
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectPresentAttributeKeys(seen);
+        return seen;
+    }
 
     /// <summary>判断指定属性键当前是否仍存在于该卡牌任一属性层中（P1-11）。</summary>
     public bool HasAnyAttributeKey(string attr)
@@ -1064,6 +1073,7 @@ public sealed class CardInstance
                             if (!string.IsNullOrWhiteSpace(rht)) _questRewardHiddenTags.Add(rht);
                         }
                     }
+                    AttributeVersion++;
                 }
             }
         }
@@ -1073,15 +1083,17 @@ public sealed class CardInstance
 
     public double GetAttributeUnscaled(string attr, StandardPricesSettings? prices)
     {
-        if (attr.Equals("SellPrice", StringComparison.OrdinalIgnoreCase)
-            && !BaseAttributes.ContainsKey("SellPrice")
+        if ((attr.Equals("SellPrice", StringComparison.OrdinalIgnoreCase)
+             || attr.Equals("BuyPrice", StringComparison.OrdinalIgnoreCase))
+            && !BaseAttributes.ContainsKey(attr)
             && Template.Type is "Item" or "Skill")
         {
-            var effectivePrices = prices ?? DefaultStandardPrices;
-            double baseSell = Template.Type == "Skill"
-                ? effectivePrices.GetSkillSellPrice(Tier)
-                : effectivePrices.GetItemSellPrice(Template.CardSize, Tier);
-            return baseSell + PermanentAdd.GetValueOrDefault(attr, 0);
+            var effectivePrices = prices ?? AttachedStandardPrices ?? DefaultStandardPrices;
+            bool isBuy = attr.Equals("BuyPrice", StringComparison.OrdinalIgnoreCase);
+            double basePrice = Template.Type == "Skill"
+                ? (isBuy ? effectivePrices.GetSkillBuyPrice(Tier) : effectivePrices.GetSkillSellPrice(Tier))
+                : (isBuy ? effectivePrices.GetItemBuyPrice(Template.CardSize, Tier) : effectivePrices.GetItemSellPrice(Template.CardSize, Tier));
+            return basePrice + PermanentAdd.GetValueOrDefault(attr, 0);
         }
         var baseVal = BaseAttributes.GetValueOrDefault(attr, 0);
         return baseVal + PermanentAdd.GetValueOrDefault(attr, 0);
@@ -1331,10 +1343,20 @@ public sealed class CardInstance
             && attr.Equals("SellPrice", StringComparison.OrdinalIgnoreCase)
             && Template.Type is "Item" or "Skill")
         {
-            var effectivePrices = prices ?? DefaultStandardPrices;
+            var effectivePrices = prices ?? AttachedStandardPrices ?? DefaultStandardPrices;
             return Template.Type == "Skill"
                 ? effectivePrices.GetSkillSellPrice(Tier)
                 : effectivePrices.GetItemSellPrice(Template.CardSize, Tier);
+        }
+
+        if (c0 is 'B' or 'b'
+            && attr.Equals("BuyPrice", StringComparison.OrdinalIgnoreCase)
+            && Template.Type is "Item" or "Skill")
+        {
+            var effectivePrices = prices ?? AttachedStandardPrices ?? DefaultStandardPrices;
+            return Template.Type == "Skill"
+                ? effectivePrices.GetSkillBuyPrice(Tier)
+                : effectivePrices.GetItemBuyPrice(Template.CardSize, Tier);
         }
 
         if (c0 is 'M' or 'm'
@@ -2337,13 +2359,7 @@ public sealed class CardInstance
         && !IsDestroyed;
 
     public int GetBuyPrice(StandardPricesSettings prices)
-    {
-        var custom = SafeMath.ToSafeInt(GetAttribute("BuyPrice"), 0, SafeMath.DefaultCombatMax);
-        if (custom > 0) return custom;
-        return Template.Type == "Skill"
-            ? prices.GetSkillBuyPrice(Tier)
-            : prices.GetItemBuyPrice(Template.CardSize, Tier);
-    }
+        => SafeMath.ToSafeInt(GetAttribute("BuyPrice", prices), 0, SafeMath.DefaultCombatMax);
 
     public int GetSellPrice(StandardPricesSettings prices)
         => SafeMath.ToSafeInt(GetAttribute("SellPrice", prices), 0, SafeMath.DefaultCombatMax);
@@ -2426,8 +2442,9 @@ public sealed class CardInstance
             PermanentEnchantment = PermanentEnchantment,
             DayEnchantment = DayEnchantment,
             HourEnchantment = HourEnchantment,
-            TransformReplacementTemplateId = TransformReplacementTemplateId,
-            TransformedFromInstanceId = TransformedFromInstanceId,
+            // 战斗内变形替换映射仅追踪本场战斗新产生的永久变形，避免将局外历史 TransformedFromInstanceId 带入战后同步导致二次永久变形吞卡
+            TransformReplacementTemplateId = null,
+            TransformedFromInstanceId = null,
             WasTransformed = WasTransformed,
             CombatSourceCard = this,
             AttachedStandardPrices = AttachedStandardPrices

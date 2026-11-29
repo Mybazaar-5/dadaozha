@@ -51,6 +51,8 @@ public static class CombatSimConverter
         public RunState.CardEntry Entry { get; set; } = null!;
         public string? CoreTemplateId { get; set; }
         public ECombatantId Owner { get; init; }
+        /// <summary>P1-9：转换器内部独立追踪的实时附魔态（初始化自 Entry.Enchantment），严禁原地修改活 CardEntry.Enchantment。</summary>
+        public EEnchantmentType? CurrentEnchantment { get; set; }
         /// <summary>战前权威基线属性快照（P1-04：用于末帧对比删除战中动态新增键与复原临时修改键）。</summary>
         public Dictionary<ECardAttributeType, int> InitialAttributes { get; } = new();
         /// <summary>战中已同步的任务进度等持久属性键（防止无 PostCombatPermanentSync 合成场景误清）。</summary>
@@ -68,6 +70,72 @@ public static class CombatSimConverter
         public int LastEmittedCdFrame { get; set; } = -100;
         public int LastEmittedCdValue { get; set; } = -1;
         public double LastEmittedCdRate { get; set; } = 1.0;
+    }
+
+    private sealed class TransformBatchItem
+    {
+        public required CardRenderState ProductState { get; init; }
+        public required CombatSimCardUpdate CardUpdate { get; init; }
+        public required string InstanceId { get; init; }
+        public required string WireTemplateId { get; init; }
+        public required ECardType CardType { get; init; }
+        public required ECombatantId Owner { get; init; }
+        public EInventorySection? Section { get; set; }
+        public EContainerSocketId? Socket { get; set; }
+        public bool HasAuthoritativeSocket { get; init; }
+        public int SlotWidth { get; init; }
+        public int TempOrderIndex { get; init; } = int.MaxValue;
+        public int ArrivalIndex { get; init; }
+    }
+
+    private sealed class TransformBatchState
+    {
+        public required string ExecCtxId { get; init; }
+        public required string OrigInstStr { get; init; }
+        public required int EventIndex { get; init; }
+        public required int BaseSlot { get; init; }
+        public required EInventorySection? BaseSection { get; init; }
+        public List<TransformBatchItem> Items { get; } = new();
+    }
+
+    private static readonly System.Reflection.PropertyInfo? SimPlayer1Property =
+        typeof(CombatResult).GetProperty("SimPlayer1", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.PropertyInfo? SimPlayer2Property =
+        typeof(CombatResult).GetProperty("SimPlayer2", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.PropertyInfo? RestoredTempOriginalsProperty =
+        typeof(PlayerState).GetProperty("RestoredTemporaryOriginals", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+
+    private static PlayerState? TryGetSimPlayer1(CombatResult result)
+        => SimPlayer1Property?.GetValue(result) as PlayerState;
+
+    private static PlayerState? TryGetSimPlayer2(CombatResult result)
+        => SimPlayer2Property?.GetValue(result) as PlayerState;
+
+    private static IEnumerable<(CardInstance Card, EInventorySection? Section)> EnumerateSimPlayerCards(PlayerState? ps)
+    {
+        if (ps == null) yield break;
+        for (int i = 0; i < ps.Hand.Cards.Count; i++)
+            yield return (ps.Hand.Cards[i], EInventorySection.Hand);
+        for (int i = 0; i < ps.Stash.Cards.Count; i++)
+            yield return (ps.Stash.Cards[i], EInventorySection.Stash);
+        for (int i = 0; i < ps.Skills.Count; i++)
+            yield return (ps.Skills[i], null);
+        for (int i = 0; i < ps.SocketEffects.Count; i++)
+            yield return (ps.SocketEffects[i], EInventorySection.Hand);
+
+        if (RestoredTempOriginalsProperty?.GetValue(ps) is System.Collections.IEnumerable restoredList)
+        {
+            foreach (var item in restoredList)
+            {
+                if (item == null) continue;
+                var itemType = item.GetType();
+                if (itemType.GetProperty("Card")?.GetValue(item) is not CardInstance card) continue;
+                bool isStash = itemType.GetProperty("IsStash")?.GetValue(item) is true;
+                bool isSkill = itemType.GetProperty("IsSkill")?.GetValue(item) is true;
+                EInventorySection? sec = isSkill ? null : (isStash ? EInventorySection.Stash : EInventorySection.Hand);
+                yield return (card, sec);
+            }
+        }
     }
 
     /// <summary>
@@ -403,6 +471,10 @@ public static class CombatSimConverter
         RegisterBoardCards(cardEntryByCoreId, repo, playerBoardCards, playerCardsByInstanceId, ECombatantId.Player);
         RegisterBoardCards(cardEntryByCoreId, repo, opponentBoardCards, opponentCardsByInstanceId, ECombatantId.Opponent);
 
+        // P1-9：建立战中变形产物权威索引（优先核心 CardInstance 真实槽位/品阶/附魔/EffectiveSize 与 TemporaryTransforms 1:N 顺序）
+        var transformProductsById = BuildTransformProductLookup(result);
+        var tempTransformsByProductId = BuildTemporaryTransformLookup(result);
+
         var timeline = result.Timeline;
         int totalMs = Math.Max(FrameStepMs * 10, result.DurationMs + FrameStepMs);
         int maxFrames = Math.Max(2400, (CombatSimulator.MaxDurationMs / FrameStepMs) + 16);
@@ -508,6 +580,7 @@ public static class CombatSimConverter
             };
 
             // 2. 落在本 50ms 帧窗口内的战斗事件（尾帧兜底吸收剩余事件防止丢失）
+            Dictionary<(int TimeMs, string ExecCtxKey, string OrigInstStr), TransformBatchState>? frameTransformBatches = null;
             while (evIdx < events.Count && (isLastFrame || events[evIdx].TimeMs <= frameEndMs))
             {
                 var ev = events[evIdx++];
@@ -531,7 +604,14 @@ public static class CombatSimConverter
                     ref sandstormCountdownEmitted,
                     ref sandstormStartedEmitted,
                     resolveWireTemplateGuid,
-                    onRuntimeCardTransformed);
+                    onRuntimeCardTransformed,
+                    transformProductsById,
+                    tempTransformsByProductId,
+                    ref frameTransformBatches);
+            }
+            if (frameTransformBatches != null)
+            {
+                FinalizeFrameTransformBatches(frame, frameTransformBatches);
             }
 
             // 保护客户端 DataExtensions.Update：若本帧存在 HealthAdjustments 且净额与实际 HP 差分不一致，强制携带最终 Health 校准
@@ -575,7 +655,7 @@ public static class CombatSimConverter
                     lastP2PercentDamageReduction = 0;
                 }
                 EmitCrossedMonsterRewards(frame, rewardTracker, result.Player2RemainingHp, forceFlushRemaining: true);
-                EmitPostCombatCleanupIntoFrame(frame, cardEntryByCoreId, result, repo);
+                EmitPostCombatCleanupIntoFrame(frame, cardEntryByCoreId, opponentCardsByInstanceId, result, repo);
 
                 if (effectiveIsDraw)
                 {
@@ -640,12 +720,13 @@ public static class CombatSimConverter
     private static void EmitPostCombatCleanupIntoFrame(
         CombatSimFrame targetFrame,
         Dictionary<string, CardRenderState> cardEntryByCoreId,
+        IReadOnlyDictionary<string, CardInstance> opponentCardsByInstanceId,
         CombatResult result,
         GameDataRepository repo)
     {
         if (cardEntryByCoreId.Count == 0) return;
 
-        var persistentAttrsByCardId = BuildPostCombatPersistentAttributesMap(result, repo);
+        var persistentAttrsByCardId = BuildPostCombatPersistentAttributesMap(result, repo, opponentCardsByInstanceId, cardEntryByCoreId);
         var visited = new HashSet<CardRenderState>(ReferenceEqualityComparer.Instance);
 
         foreach (var state in cardEntryByCoreId.Values)
@@ -773,9 +854,74 @@ public static class CombatSimConverter
     /// </summary>
     private static Dictionary<string, HashSet<ECardAttributeType>> BuildPostCombatPersistentAttributesMap(
         CombatResult result,
-        GameDataRepository repo)
+        GameDataRepository repo,
+        IReadOnlyDictionary<string, CardInstance>? opponentCardsByInstanceId = null,
+        Dictionary<string, CardRenderState>? cardEntryByCoreId = null)
     {
         var map = new Dictionary<string, HashSet<ECardAttributeType>>(StringComparer.Ordinal);
+
+        static void AddParsedAttrKeys(IEnumerable<string>? keys, HashSet<ECardAttributeType> sink)
+        {
+            if (keys == null) return;
+            foreach (string raw in keys)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string trimmed = raw.Trim();
+                // P1-9：战中修改经济价值（Value）同步反映为客户端 SellPrice，必须加入持久属性保护集合
+                if (string.Equals(trimmed, "Value", StringComparison.OrdinalIgnoreCase))
+                {
+                    sink.Add(ECardAttributeType.SellPrice);
+                    continue;
+                }
+                if (Enum.TryParse<ECardAttributeType>(trimmed, ignoreCase: true, out var parsed))
+                {
+                    sink.Add(parsed);
+                    if (parsed is ECardAttributeType.FlatCooldownReduction or ECardAttributeType.PercentCooldownReduction)
+                        sink.Add(ECardAttributeType.CooldownMax);
+                }
+            }
+        }
+
+        static void AddEnchantmentAttrKeys(CardTemplate? tpl, string? activeEnch, HashSet<ECardAttributeType> sink)
+        {
+            if (string.IsNullOrWhiteSpace(activeEnch) || tpl?.Enchantments == null) return;
+            if (!tpl.Enchantments.TryGetValue(activeEnch, out var enchData) || enchData == null) return;
+            AddParsedAttrKeys(enchData.Attributes?.Keys, sink);
+            if (enchData.Auras != null)
+            {
+                foreach (var aura in enchData.Auras.Values)
+                {
+                    string? auraAttr = aura.Action?.AttributeType;
+                    if (!string.IsNullOrWhiteSpace(auraAttr))
+                        AddParsedAttrKeys([auraAttr], sink);
+                }
+            }
+        }
+
+        static void AddTierTemplateAttrKeys(CardTemplate? tpl, CardTier tier, HashSet<ECardAttributeType> sink)
+        {
+            if (tpl == null) return;
+            var tierAttrs = new Dictionary<ECardAttributeType, int>();
+            ETier targetTier = Enum.TryParse<ETier>(tier.ToString(), ignoreCase: true, out var parsedTier)
+                ? parsedTier
+                : (ETier)(int)tier;
+            PopulateTemplateAttributesForTier(tierAttrs, tpl, targetTier);
+            foreach (var k in tierAttrs.Keys)
+                sink.Add(k);
+        }
+
+        void BindCardAttrs(string? id, HashSet<ECardAttributeType> attrs)
+        {
+            if (string.IsNullOrWhiteSpace(id) || attrs.Count == 0) return;
+            if (!map.TryGetValue(id, out var existingSet))
+            {
+                map[id] = new HashSet<ECardAttributeType>(attrs);
+            }
+            else
+            {
+                foreach (var a in attrs) existingSet.Add(a);
+            }
+        }
 
         void CollectFromSync(PostCombatPermanentSyncResult? sync)
         {
@@ -785,21 +931,6 @@ public static class CombatSimConverter
             {
                 var delta = sync.UpdatedCards[i];
                 var attrs = new HashSet<ECardAttributeType>();
-
-                static void AddParsedAttrKeys(IEnumerable<string>? keys, HashSet<ECardAttributeType> sink)
-                {
-                    if (keys == null) return;
-                    foreach (string raw in keys)
-                    {
-                        if (string.IsNullOrWhiteSpace(raw)) continue;
-                        if (Enum.TryParse<ECardAttributeType>(raw.Trim(), ignoreCase: true, out var parsed))
-                        {
-                            sink.Add(parsed);
-                            if (parsed is ECardAttributeType.FlatCooldownReduction or ECardAttributeType.PercentCooldownReduction)
-                                sink.Add(ECardAttributeType.CooldownMax);
-                        }
-                    }
-                }
 
                 AddParsedAttrKeys(delta.PermanentAddChanges.Keys, attrs);
                 AddParsedAttrKeys(delta.PermanentMultChanges.Keys, attrs);
@@ -816,36 +947,13 @@ public static class CombatSimConverter
                 if (delta.EnchantmentChanged || delta.DayEnchantmentChanged || delta.HourEnchantmentChanged)
                 {
                     string? activeEnch = delta.NewHourEnchantment ?? delta.NewDayEnchantment ?? delta.NewEnchantment;
-                    var tpl = delta.SourceCard?.Template;
-                    if (!string.IsNullOrWhiteSpace(activeEnch) && tpl?.Enchantments != null &&
-                        tpl.Enchantments.TryGetValue(activeEnch, out var enchData) && enchData != null)
-                    {
-                        AddParsedAttrKeys(enchData.Attributes?.Keys, attrs);
-                        if (enchData.Auras != null)
-                        {
-                            foreach (var aura in enchData.Auras.Values)
-                            {
-                                string? auraAttr = aura.Action?.AttributeType;
-                                if (!string.IsNullOrWhiteSpace(auraAttr) &&
-                                    Enum.TryParse<ECardAttributeType>(auraAttr.Trim(), ignoreCase: true, out var parsedAuraAttr))
-                                {
-                                    attrs.Add(parsedAuraAttr);
-                                }
-                            }
-                        }
-                    }
+                    AddEnchantmentAttrKeys(delta.SourceCard?.Template, activeEnch, attrs);
                 }
 
                 // 永久升阶：保留新阶模板属性键，防止把升阶后提升的数值回滚回旧阶
                 if (delta.TierChanged && delta.SourceCard?.Template != null)
                 {
-                    var tierAttrs = new Dictionary<ECardAttributeType, int>();
-                    ETier targetTier = delta.NewTier.HasValue
-                        ? (ETier)(int)delta.NewTier.Value
-                        : (ETier)(int)delta.SourceCard.Tier;
-                    PopulateTemplateAttributesForTier(tierAttrs, delta.SourceCard.Template, targetTier);
-                    foreach (var k in tierAttrs.Keys)
-                        attrs.Add(k);
+                    AddTierTemplateAttrKeys(delta.SourceCard.Template, delta.NewTier ?? delta.SourceCard.Tier, attrs);
                 }
 
                 // 纯瞬态战斗状态键绝不作为持久属性保护
@@ -856,26 +964,161 @@ public static class CombatSimConverter
 
                 if (attrs.Count == 0) continue;
 
-                void BindCardKey(string? id)
+                BindCardAttrs(delta.InstanceId, attrs);
+                BindCardAttrs(delta.SourceCard?.InstanceId, attrs);
+            }
+        }
+
+        void CollectFromSimPlayer2(PlayerState simP2)
+        {
+            static string StripOppPrefix(string id)
+                => id.StartsWith("opp_", StringComparison.Ordinal) ? id["opp_".Length..] : id;
+
+            static void CollectLayerDiffKeys(
+                Dictionary<string, double> simLayer,
+                Dictionary<string, double>? preLayer,
+                double defaultVal,
+                List<string> sink)
+            {
+                if (preLayer == null)
                 {
-                    if (string.IsNullOrWhiteSpace(id)) return;
-                    if (!map.TryGetValue(id, out var existingSet))
+                    foreach (var (k, v) in simLayer)
                     {
-                        map[id] = new HashSet<ECardAttributeType>(attrs);
+                        if (Math.Abs(v - defaultVal) > 1e-9)
+                            sink.Add(k);
                     }
-                    else
-                    {
-                        foreach (var a in attrs) existingSet.Add(a);
-                    }
+                    return;
                 }
 
-                BindCardKey(delta.InstanceId);
-                BindCardKey(delta.SourceCard?.InstanceId);
+                foreach (var (k, v) in simLayer)
+                {
+                    double preV = preLayer.TryGetValue(k, out double pv) ? pv : defaultVal;
+                    if (Math.Abs(v - preV) > 1e-9)
+                        sink.Add(k);
+                }
+                foreach (var (k, pv) in preLayer)
+                {
+                    if (!simLayer.ContainsKey(k) && Math.Abs(pv - defaultVal) > 1e-9)
+                        sink.Add(k);
+                }
+            }
+
+            var p2PreById = new Dictionary<string, CardInstance>(StringComparer.Ordinal);
+            if (opponentCardsByInstanceId != null)
+            {
+                foreach (var (k, c) in opponentCardsByInstanceId)
+                {
+                    if (c == null) continue;
+                    p2PreById[k] = c;
+                    if (!string.IsNullOrEmpty(c.InstanceId))
+                    {
+                        p2PreById[c.InstanceId] = c;
+                        p2PreById[StripOppPrefix(c.InstanceId)] = c;
+                    }
+                }
+            }
+            if (cardEntryByCoreId != null)
+            {
+                foreach (var (k, st) in cardEntryByCoreId)
+                {
+                    if (st.Owner != ECombatantId.Opponent) continue;
+                    if (st.Entry.CoreCard != null)
+                    {
+                        p2PreById.TryAdd(k, st.Entry.CoreCard);
+                        p2PreById.TryAdd(st.Entry.InstanceId, st.Entry.CoreCard);
+                        p2PreById.TryAdd(StripOppPrefix(st.Entry.InstanceId), st.Entry.CoreCard);
+                    }
+                }
+            }
+
+            var visitedSimIds = new HashSet<string>(StringComparer.Ordinal);
+            var changedKeys = new List<string>();
+            foreach (var (sc, _) in EnumerateSimPlayerCards(simP2))
+            {
+                if (sc.IsCombatTemporary) continue;
+                if (!visitedSimIds.Add(sc.InstanceId)) continue;
+
+                string strippedId = StripOppPrefix(sc.InstanceId);
+                CardInstance? preCard = sc.CombatSourceCard;
+                if (preCard == null && !p2PreById.TryGetValue(sc.InstanceId, out preCard))
+                    p2PreById.TryGetValue(strippedId, out preCard);
+
+                changedKeys.Clear();
+                CollectLayerDiffKeys(sc.PermanentAdd, preCard?.PermanentAdd, 0.0, changedKeys);
+                CollectLayerDiffKeys(sc.PermanentMult, preCard?.PermanentMult, 1.0, changedKeys);
+                CollectLayerDiffKeys(sc.PermanentAdditiveMult, preCard?.PermanentAdditiveMult, 0.0, changedKeys);
+                CollectLayerDiffKeys(sc.DayAdd, preCard?.DayAdd, 0.0, changedKeys);
+                CollectLayerDiffKeys(sc.DayMult, preCard?.DayMult, 1.0, changedKeys);
+                CollectLayerDiffKeys(sc.DayAdditiveMult, preCard?.DayAdditiveMult, 0.0, changedKeys);
+                CollectLayerDiffKeys(sc.HourAdd, preCard?.HourAdd, 0.0, changedKeys);
+                CollectLayerDiffKeys(sc.HourMult, preCard?.HourMult, 1.0, changedKeys);
+                CollectLayerDiffKeys(sc.HourAdditiveMult, preCard?.HourAdditiveMult, 0.0, changedKeys);
+
+                var attrs = new HashSet<ECardAttributeType>();
+                AddParsedAttrKeys(changedKeys, attrs);
+
+                foreach (var (qk, qv) in sc.QuestProgress)
+                {
+                    double preQ = preCard != null && preCard.QuestProgress.TryGetValue(qk, out double pq) ? pq : 0.0;
+                    if (Math.Abs(qv - preQ) > 1e-9)
+                        AddParsedAttrKeys([qk], attrs);
+                }
+                if (sc.CompletedQuests.Count > (preCard?.CompletedQuests.Count ?? 0))
+                    attrs.Add(ECardAttributeType.QuestCompletedCount);
+
+                // 检查 P2 永久/当日/本小时附魔变更
+                bool permEnchChanged = preCard != null
+                    ? !string.Equals(sc.PermanentEnchantment, preCard.PermanentEnchantment, StringComparison.OrdinalIgnoreCase)
+                    : !string.IsNullOrEmpty(sc.PermanentEnchantment);
+                bool dayEnchChanged = preCard != null
+                    ? !string.Equals(sc.DayEnchantment, preCard.DayEnchantment, StringComparison.OrdinalIgnoreCase)
+                    : !string.IsNullOrEmpty(sc.DayEnchantment);
+                bool hourEnchChanged = preCard != null
+                    ? !string.Equals(sc.HourEnchantment, preCard.HourEnchantment, StringComparison.OrdinalIgnoreCase)
+                    : !string.IsNullOrEmpty(sc.HourEnchantment);
+                if (permEnchChanged || dayEnchChanged || hourEnchChanged)
+                {
+                    string? activeEnch = sc.HourEnchantment ?? sc.DayEnchantment ?? sc.PermanentEnchantment ?? sc.Enchantment;
+                    AddEnchantmentAttrKeys(sc.Template, activeEnch, attrs);
+                }
+
+                // 检查 P2 永久升阶变更
+                if (preCard != null && sc.PermanentTier != preCard.PermanentTier)
+                {
+                    AddTierTemplateAttrKeys(sc.Template, sc.PermanentTier, attrs);
+                }
+
+                // 纯瞬态战斗状态键绝不作为持久属性保护
+                attrs.Remove(ECardAttributeType.Cooldown);
+                attrs.Remove(ECardAttributeType.Freeze);
+                attrs.Remove(ECardAttributeType.Slow);
+                attrs.Remove(ECardAttributeType.Haste);
+
+                if (attrs.Count == 0) continue;
+
+                BindCardAttrs(sc.InstanceId, attrs);
+                BindCardAttrs(strippedId, attrs);
+                BindCardAttrs(preCard?.InstanceId, attrs);
+                if (cardEntryByCoreId != null)
+                {
+                    if (cardEntryByCoreId.TryGetValue(sc.InstanceId, out var stDirect))
+                        BindCardAttrs(stDirect.Entry.InstanceId, attrs);
+                    else if (cardEntryByCoreId.TryGetValue(strippedId, out var stStripped))
+                        BindCardAttrs(stStripped.Entry.InstanceId, attrs);
+                }
             }
         }
 
         CollectFromSync(result.PostCombatPermanentSync);
-        CollectFromSync(result.PostCombatPermanentSyncP2);
+        if (result.PostCombatPermanentSyncP2 != null)
+        {
+            CollectFromSync(result.PostCombatPermanentSyncP2);
+        }
+        else if (TryGetSimPlayer2(result) is { } simP2)
+        {
+            // P1-9：同步 PvP Simulate(syncPermanentChanges: false) 未填 PostCombatPermanentSyncP2 时，直接从 SimPlayer2 扫描 P2 非瞬态成长，防战斗末帧误回滚
+            CollectFromSimPlayer2(simP2);
+        }
         return map;
     }
 
@@ -927,6 +1170,7 @@ public static class CombatSimConverter
                 Entry = e,
                 CoreTemplateId = coreTplId,
                 Owner = owner,
+                CurrentEnchantment = e.Enchantment,
             };
             foreach (var kv in e.Attributes)
             {
@@ -1416,7 +1660,10 @@ public static class CombatSimConverter
         ref bool sandstormCountdownEmitted,
         ref bool sandstormStartedEmitted,
         Func<string, Guid?>? resolveWireTemplateGuid,
-        Action<string, string, Guid>? onRuntimeCardTransformed)
+        Action<string, string, Guid>? onRuntimeCardTransformed,
+        Dictionary<string, (CardInstance Card, EInventorySection? Section)> transformProductsById,
+        Dictionary<string, (CombatTemporaryTransformRecord Record, int OrderIndex)> tempTransformsByProductId,
+        ref Dictionary<(int TimeMs, string ExecCtxKey, string OrigInstStr), TransformBatchState>? frameTransformBatches)
     {
         switch (ev.Type)
         {
@@ -1448,7 +1695,7 @@ public static class CombatSimConverter
                         Source = new InstanceId(srcMeta.Entry.InstanceId),
                         TriggerSource = ResolveTriggerSourceId(ev, srcMeta, cardEntryByCoreId),
                         Target = target,
-                        VfxIndex = ResolveVfxIndex(repo, tpl, effectId, srcMeta.Entry.Enchantment, vfxKeyMap, sim.VfxKeys, ev.VfxKeyOverride),
+                        VfxIndex = ResolveVfxIndex(repo, tpl, effectId, srcMeta.CurrentEnchantment, vfxKeyMap, sim.VfxKeys, ev.VfxKeyOverride),
                     });
 
                     // 记录本时间点该卡由 CardFired 覆盖的动作，防止主效果重复发射 EffectExecuted
@@ -1680,7 +1927,10 @@ public static class CombatSimConverter
                 break;
 
             case CombatEventType.CardTransformed:
-                HandleCardTransformedEvent(sim, frame, ev, frameIndex, eventSeq, isLastFrame, curSnap, repo, cardEntryByCoreId, passiveUseRecorded, vfxKeyMap, sim.VfxKeys, resolveWireTemplateGuid, onRuntimeCardTransformed);
+                HandleCardTransformedEvent(
+                    sim, frame, ev, frameIndex, eventSeq, isLastFrame, curSnap, repo, cardEntryByCoreId,
+                    passiveUseRecorded, vfxKeyMap, sim.VfxKeys, resolveWireTemplateGuid, onRuntimeCardTransformed,
+                    transformProductsById, tempTransformsByProductId, ref frameTransformBatches);
                 break;
 
             case CombatEventType.CardTransformReverted:
@@ -1786,7 +2036,7 @@ public static class CombatSimConverter
                             Source = new InstanceId(costSrc.Entry.InstanceId),
                             TriggerSource = ResolveTriggerSourceId(ev, costSrc, cardEntryByCoreId),
                             Target = new EffectTargetPlayer { Target = costSrc.Owner },
-                            VfxIndex = ResolveVfxIndex(repo, costTpl, costEffectId, costSrc.Entry.Enchantment, vfxKeyMap, sim.VfxKeys, ev.VfxKeyOverride),
+                            VfxIndex = ResolveVfxIndex(repo, costTpl, costEffectId, costSrc.CurrentEnchantment, vfxKeyMap, sim.VfxKeys, ev.VfxKeyOverride),
                         });
                         TryRecordPassiveUseCount(sim, ev, costSrc, passiveUseRecorded);
                         int spent = Math.Max(0, (int)Math.Round(ev.Value));
@@ -1994,7 +2244,7 @@ public static class CombatSimConverter
             Source = new InstanceId(effectiveSrc.Entry.InstanceId),
             TriggerSource = ResolveTriggerSourceId(ev, effectiveSrc, cardEntryByCoreId),
             Target = target,
-            VfxIndex = ResolveVfxIndex(repo, tpl, effectId, effectiveSrc.Entry.Enchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
+            VfxIndex = ResolveVfxIndex(repo, tpl, effectId, effectiveSrc.CurrentEnchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
         });
         if (hasSrc)
             TryRecordPassiveUseCount(sim, ev, srcMeta, passiveUseRecorded);
@@ -2044,7 +2294,7 @@ public static class CombatSimConverter
             Source = new InstanceId(srcMeta.Entry.InstanceId),
             TriggerSource = ResolveTriggerSourceId(ev, srcMeta, cardEntryByCoreId),
             Target = target,
-            VfxIndex = ResolveVfxIndex(repo, tpl, effectId, srcMeta.Entry.Enchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
+            VfxIndex = ResolveVfxIndex(repo, tpl, effectId, srcMeta.CurrentEnchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
         });
         TryRecordPassiveUseCount(sim, ev, srcMeta, passiveUseRecorded);
     }
@@ -2127,7 +2377,7 @@ public static class CombatSimConverter
             {
                 var tpl = ResolveTemplateForCard(repo, srcMeta);
                 string effectId = ResolveEffectId(ev, tpl);
-                int? existingVfx = ResolveVfxIndex(repo, tpl, effectId, srcMeta.Entry.Enchantment, vfxKeyMap, vfxKeys);
+                int? existingVfx = ResolveVfxIndex(repo, tpl, effectId, srcMeta.CurrentEnchantment, vfxKeyMap, vfxKeys);
                 if (!existingVfx.HasValue)
                 {
                     effectiveVfxOverride = OfficialCoinBurstVfxKey;
@@ -2243,15 +2493,16 @@ public static class CombatSimConverter
             var cardId = new InstanceId(tgtMeta.Entry.InstanceId);
             if (!isReverted)
             {
-                tgtMeta.Entry.Enchantment = enchType;
+                // P1-9：仅更新转换器内部实时附魔态，严禁原地修改 _run.Cards 活对象的 tgtMeta.Entry.Enchantment
+                tgtMeta.CurrentEnchantment = enchType;
                 var cu = GetOrCreateCardUpdate(frame, cardId);
                 cu.Enchantment = enchType;
                 frame.CardUpdates[cardId] = cu;
             }
             else
             {
-                // D2-P1-05：附魔撤回时同步清除或恢复内部 Entry.Enchantment，防止后续帧按旧附魔查错 VFX
-                tgtMeta.Entry.Enchantment = restoredEnch;
+                // P1-9 / D2-P1-05：附魔撤回时同步清除或恢复内部 CurrentEnchantment，既防后续帧查错 VFX 又绝不篡改活 CardEntry
+                tgtMeta.CurrentEnchantment = restoredEnch;
                 if (restoredEnch.HasValue)
                 {
                     var cu = GetOrCreateCardUpdate(frame, cardId);
@@ -2336,7 +2587,7 @@ public static class CombatSimConverter
         if (hasSrcMeta)
         {
             var srcTpl = ResolveTemplateForCard(repo, srcMeta);
-            RegisterAuraVfxKeyIfAny(repo, srcTpl, auraId, srcMeta.Entry.Enchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride);
+            RegisterAuraVfxKeyIfAny(repo, srcTpl, auraId, srcMeta.CurrentEnchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride);
         }
         else if (!string.IsNullOrWhiteSpace(ev.VfxKeyOverride))
         {
@@ -2424,6 +2675,264 @@ public static class CombatSimConverter
             transformedIds));
     }
 
+    private static Dictionary<string, (CardInstance Card, EInventorySection? Section)> BuildTransformProductLookup(CombatResult result)
+    {
+        var lookup = new Dictionary<string, (CardInstance Card, EInventorySection? Section)>(StringComparer.Ordinal);
+
+        static string StripOppPrefix(string id)
+            => id.StartsWith("opp_", StringComparison.Ordinal) ? id["opp_".Length..] : id;
+
+        void Register(CardInstance? card, EInventorySection? section, bool overwriteWithPlaced)
+        {
+            if (card == null || string.IsNullOrWhiteSpace(card.InstanceId)) return;
+            EInventorySection? effectiveSection = string.Equals(card.Template.Type, "Skill", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : section;
+
+            void Put(string key)
+            {
+                if (string.IsNullOrWhiteSpace(key)) return;
+                if (!lookup.TryGetValue(key, out var existing) || (overwriteWithPlaced && card.StartSlot >= 0) || existing.Card.StartSlot < 0)
+                {
+                    lookup[key] = (card, effectiveSection);
+                }
+            }
+
+            Put(card.InstanceId);
+            string stripped = StripOppPrefix(card.InstanceId);
+            if (!string.Equals(stripped, card.InstanceId, StringComparison.Ordinal))
+                Put(stripped);
+        }
+
+        void RegisterFromSync(PostCombatPermanentSyncResult? sync)
+        {
+            if (sync == null) return;
+            foreach (var repList in sync.PermanentReplacements.Values)
+            {
+                if (repList == null) continue;
+                for (int i = 0; i < repList.Count; i++)
+                    Register(repList[i], EInventorySection.Hand, overwriteWithPlaced: false);
+            }
+            for (int i = 0; i < sync.UpdatedCards.Count; i++)
+            {
+                var d = sync.UpdatedCards[i];
+                Register(d.TransformedReplacementCard, EInventorySection.Hand, overwriteWithPlaced: false);
+                for (int j = 0; j < d.AdditionalTransformedReplacements.Count; j++)
+                    Register(d.AdditionalTransformedReplacements[j], EInventorySection.Hand, overwriteWithPlaced: false);
+            }
+            for (int i = 0; i < sync.SpawnedCards.Count; i++)
+                Register(sync.SpawnedCards[i], EInventorySection.Hand, overwriteWithPlaced: false);
+        }
+
+        RegisterFromSync(result.PostCombatPermanentSync);
+        RegisterFromSync(result.PostCombatPermanentSyncP2);
+
+        foreach (var (card, sec) in EnumerateSimPlayerCards(TryGetSimPlayer1(result)))
+            Register(card, sec, overwriteWithPlaced: true);
+        foreach (var (card, sec) in EnumerateSimPlayerCards(TryGetSimPlayer2(result)))
+            Register(card, sec, overwriteWithPlaced: true);
+
+        return lookup;
+    }
+
+    private static Dictionary<string, (CombatTemporaryTransformRecord Record, int OrderIndex)> BuildTemporaryTransformLookup(CombatResult result)
+    {
+        var lookup = new Dictionary<string, (CombatTemporaryTransformRecord Record, int OrderIndex)>(StringComparer.Ordinal);
+        if (result.TemporaryTransforms == null || result.TemporaryTransforms.Count == 0)
+            return lookup;
+
+        static string StripOppPrefix(string id)
+            => id.StartsWith("opp_", StringComparison.Ordinal) ? id["opp_".Length..] : id;
+
+        for (int i = 0; i < result.TemporaryTransforms.Count; i++)
+        {
+            var rec = result.TemporaryTransforms[i];
+            if (rec?.TransformedInstanceIds == null) continue;
+            for (int j = 0; j < rec.TransformedInstanceIds.Count; j++)
+            {
+                string id = rec.TransformedInstanceIds[j];
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                lookup[id] = (rec, j);
+                string stripped = StripOppPrefix(id);
+                if (!string.Equals(stripped, id, StringComparison.Ordinal))
+                    lookup.TryAdd(stripped, (rec, j));
+            }
+        }
+
+        return lookup;
+    }
+
+    private static ECardSize MapCoreCardSize(CardSize size) => size switch
+    {
+        CardSize.Small => ECardSize.Small,
+        CardSize.Medium => ECardSize.Medium,
+        CardSize.Large => ECardSize.Large,
+        _ => ECardSize.Small,
+    };
+
+    private static ETier MapCoreCardTier(CardTier tier)
+        => Enum.TryParse<ETier>(tier.ToString(), ignoreCase: true, out var parsed)
+            ? parsed
+            : (ETier)(int)tier;
+
+    private static EInventorySection? ParseTempSectionOrFallback(string? rawSection, EInventorySection? fallback)
+    {
+        if (string.IsNullOrWhiteSpace(rawSection)) return fallback;
+        if (string.Equals(rawSection, "Skill", StringComparison.OrdinalIgnoreCase)) return null;
+        if (string.Equals(rawSection, "Stash", StringComparison.OrdinalIgnoreCase)) return EInventorySection.Stash;
+        if (string.Equals(rawSection, "Hand", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rawSection, "SocketEffect", StringComparison.OrdinalIgnoreCase))
+        {
+            return EInventorySection.Hand;
+        }
+        return fallback;
+    }
+
+    private static bool HasTagIgnoreCase(IReadOnlyList<string>? tags, string expected)
+    {
+        if (tags == null || tags.Count == 0) return false;
+        for (int i = 0; i < tags.Count; i++)
+        {
+            if (string.Equals(tags[i], expected, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static int FindNonOverlappingSlot(int preferredStart, int width, int usedMask)
+    {
+        const int capacity = 10;
+        int w = Math.Clamp(width, 1, 3);
+        int maxStart = Math.Max(0, capacity - w);
+
+        bool Fits(int start)
+        {
+            if (start < 0 || start > maxStart) return false;
+            for (int offset = 0; offset < w; offset++)
+            {
+                if ((usedMask & (1 << (start + offset))) != 0)
+                    return false;
+            }
+            return true;
+        }
+
+        int clampedPref = Math.Clamp(preferredStart, 0, maxStart);
+        for (int s = clampedPref; s <= maxStart; s++)
+        {
+            if (Fits(s)) return s;
+        }
+        for (int s = 0; s < clampedPref; s++)
+        {
+            if (Fits(s)) return s;
+        }
+        return clampedPref;
+    }
+
+    private static void FinalizeFrameTransformBatches(
+        CombatSimFrame frame,
+        Dictionary<(int TimeMs, string ExecCtxKey, string OrigInstStr), TransformBatchState> batches)
+    {
+        foreach (var batch in batches.Values)
+        {
+            if (batch.Items.Count <= 1) continue;
+
+            bool allAuthoritative = true;
+            for (int i = 0; i < batch.Items.Count; i++)
+            {
+                if (!batch.Items[i].HasAuthoritativeSocket)
+                {
+                    allAuthoritative = false;
+                    break;
+                }
+            }
+
+            if (allAuthoritative)
+            {
+                batch.Items.Sort((a, b) =>
+                {
+                    int sa = a.Socket.HasValue ? (int)a.Socket.Value : int.MaxValue;
+                    int sb = b.Socket.HasValue ? (int)b.Socket.Value : int.MaxValue;
+                    int cmp = sa.CompareTo(sb);
+                    return cmp != 0 ? cmp : a.ArrivalIndex.CompareTo(b.ArrivalIndex);
+                });
+            }
+            else
+            {
+                // 1:N 临时/无权威槽位变形：先按 TemporaryTransforms.TransformedInstanceIds 权威顺序排布，再按到达顺序兜底
+                batch.Items.Sort((a, b) =>
+                {
+                    int cmp = a.TempOrderIndex.CompareTo(b.TempOrderIndex);
+                    return cmp != 0 ? cmp : a.ArrivalIndex.CompareTo(b.ArrivalIndex);
+                });
+
+                int usedMask = 0;
+                int cursor = Math.Max(0, batch.BaseSlot);
+                for (int i = 0; i < batch.Items.Count; i++)
+                {
+                    var item = batch.Items[i];
+                    if (item.CardType == ECardType.Skill)
+                    {
+                        item.Section = null;
+                        item.Socket = null;
+                        continue;
+                    }
+
+                    int assignedSlot;
+                    if (item.HasAuthoritativeSocket && item.Socket.HasValue)
+                    {
+                        assignedSlot = Math.Clamp((int)item.Socket.Value, 0, 9);
+                    }
+                    else
+                    {
+                        assignedSlot = FindNonOverlappingSlot(cursor, item.SlotWidth, usedMask);
+                        item.Socket = (EContainerSocketId)assignedSlot;
+                    }
+
+                    for (int offset = 0; offset < item.SlotWidth && assignedSlot + offset < 10; offset++)
+                        usedMask |= 1 << (assignedSlot + offset);
+                    cursor = Math.Max(cursor, assignedSlot + item.SlotWidth);
+
+                    item.ProductState.Entry.Section = item.Section;
+                    item.ProductState.Entry.Socket = item.Socket;
+                    if (item.CardUpdate.Placement != null)
+                    {
+                        item.CardUpdate.Placement.Section = item.Section;
+                        item.CardUpdate.Placement.Socket = item.Socket;
+                    }
+                }
+
+                batch.Items.Sort((a, b) =>
+                {
+                    int sa = a.Socket.HasValue ? (int)a.Socket.Value : int.MaxValue;
+                    int sb = b.Socket.HasValue ? (int)b.Socket.Value : int.MaxValue;
+                    int cmp = sa.CompareTo(sb);
+                    return cmp != 0 ? cmp : a.ArrivalIndex.CompareTo(b.ArrivalIndex);
+                });
+            }
+
+            var aggregated = new List<SimEventCardTransformation>(batch.Items.Count);
+            for (int i = 0; i < batch.Items.Count; i++)
+            {
+                var item = batch.Items[i];
+                aggregated.Add(new SimEventCardTransformation(
+                    item.InstanceId,
+                    item.WireTemplateId,
+                    item.CardType,
+                    item.Owner,
+                    item.Section,
+                    item.Socket));
+            }
+
+            if (batch.EventIndex >= 0 && batch.EventIndex < frame.Events.Count)
+            {
+                frame.Events[batch.EventIndex] = new CombatSimEventCardTransformed(
+                    batch.ExecCtxId,
+                    batch.OrigInstStr,
+                    aggregated);
+            }
+        }
+    }
+
     private static void HandleCardTransformedEvent(
         CombatSim sim,
         CombatSimFrame frame,
@@ -2438,9 +2947,21 @@ public static class CombatSimConverter
         Dictionary<string, int> vfxKeyMap,
         List<string> vfxKeys,
         Func<string, Guid?>? resolveWireTemplateGuid,
-        Action<string, string, Guid>? onRuntimeCardTransformed)
+        Action<string, string, Guid>? onRuntimeCardTransformed,
+        Dictionary<string, (CardInstance Card, EInventorySection? Section)> transformProductsById,
+        Dictionary<string, (CombatTemporaryTransformRecord Record, int OrderIndex)> tempTransformsByProductId,
+        ref Dictionary<(int TimeMs, string ExecCtxKey, string OrigInstStr), TransformBatchState>? frameTransformBatches)
     {
-        TryParseTransformDetail(ev.Detail, out string? detailOrigOrNewId, out string? newTemplateId, out bool isArrowFormat);
+        TryParseTransformDetailWithMetadata(
+            ev.Detail,
+            out string? detailOrigOrNewId,
+            out string? newTemplateId,
+            out bool isArrowFormat,
+            out int? detailSlot,
+            out ETier? detailTier,
+            out EEnchantmentType? detailEnch,
+            out bool hasDetailEnch,
+            out bool detailTiny);
 
         CardRenderState origMeta;
         if (isArrowFormat && TryResolveCard(cardEntryByCoreId, detailOrigOrNewId, out var arrowOrig))
@@ -2460,26 +2981,37 @@ public static class CombatSimConverter
             return;
         }
 
-        string execCtxId = ResolveExecutionContextId(ev, frameIndex, eventSeq);
         string origInstStr = origMeta.Entry.InstanceId;
         var origInstId = new InstanceId(origInstStr);
+        string batchExecCtxKey = !string.IsNullOrEmpty(ev.ExecutionContextId) ? ev.ExecutionContextId : string.Empty;
+        var batchKey = (ev.TimeMs, batchExecCtxKey, origInstStr);
 
-        // 先构造与变换事件同 ContextId 的 EffectExecuted 弹道（供 TransformManager 提取播动画）
-        var srcMeta = TryResolveCard(cardEntryByCoreId, ev.SourceCardInstanceId, out var sm) ? sm : origMeta;
-        var srcTpl = ResolveTemplateForCard(repo, srcMeta);
-        string effectId = ResolveEffectId(ev, srcTpl);
-        IEffectTarget target = new EffectTargetCard { Target = origInstId };
-        frame.Events.Add(new CombatSimEventEffectExecuted
+        TransformBatchState? existingBatch = null;
+        bool isContinuationOfBatch = frameTransformBatches != null
+            && frameTransformBatches.TryGetValue(batchKey, out existingBatch);
+        string execCtxId = isContinuationOfBatch && existingBatch != null
+            ? existingBatch.ExecCtxId
+            : ResolveExecutionContextId(ev, frameIndex, eventSeq);
+
+        // P1-9：同一 (TimeMs, ExecutionContextId, origInstStr) 1:N 变形仅发射 1 条 EffectExecuted，避免重复弹道
+        if (!isContinuationOfBatch)
         {
-            ExecutionContextId = execCtxId,
-            EffectId = effectId,
-            ActionType = EActionCommandType.CardTransform,
-            Source = new InstanceId(srcMeta.Entry.InstanceId),
-            TriggerSource = ResolveTriggerSourceId(ev, srcMeta, cardEntryByCoreId),
-            Target = target,
-            VfxIndex = ResolveVfxIndex(repo, srcTpl, effectId, srcMeta.Entry.Enchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
-        });
-        TryRecordPassiveUseCount(sim, ev, srcMeta, passiveUseRecorded);
+            var srcMeta = TryResolveCard(cardEntryByCoreId, ev.SourceCardInstanceId, out var sm) ? sm : origMeta;
+            var srcTpl = ResolveTemplateForCard(repo, srcMeta);
+            string effectId = ResolveEffectId(ev, srcTpl);
+            IEffectTarget target = new EffectTargetCard { Target = origInstId };
+            frame.Events.Add(new CombatSimEventEffectExecuted
+            {
+                ExecutionContextId = execCtxId,
+                EffectId = effectId,
+                ActionType = EActionCommandType.CardTransform,
+                Source = new InstanceId(srcMeta.Entry.InstanceId),
+                TriggerSource = ResolveTriggerSourceId(ev, srcMeta, cardEntryByCoreId),
+                Target = target,
+                VfxIndex = ResolveVfxIndex(repo, srcTpl, effectId, srcMeta.CurrentEnchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
+            });
+            TryRecordPassiveUseCount(sim, ev, srcMeta, passiveUseRecorded);
+        }
 
         if (string.IsNullOrWhiteSpace(newTemplateId))
         {
@@ -2520,15 +3052,136 @@ public static class CombatSimConverter
         }
 
         string newProtoInstId = !string.IsNullOrEmpty(coreReplacementId) ? coreReplacementId : $"trn_{frameIndex}_{eventSeq}";
-        ECardType newCardType = ParseCoreCardType(newTpl?.Type, origMeta.Entry.Type);
-        ECardSize newSize = newTpl != null ? ParseCoreCardSize(newTpl.Size) : origMeta.Entry.Size;
-        ETier newTier = origMeta.Entry.Tier;
-        if (newTpl != null &&
-            !string.IsNullOrWhiteSpace(newTpl.StartingTier) &&
-            Enum.TryParse<ETier>(newTpl.StartingTier, ignoreCase: true, out var minStartTier) &&
-            newTier < minStartTier)
+
+        // P1-9：优先从核心产物 CardInstance / TemporaryTransforms / 当帧快照 / 事件 Detail 解析真实槽位、品阶、附魔与 EffectiveSize（含 Tiny）
+        CardInstance? productCard = null;
+        EInventorySection? productSection = null;
+        if ((!string.IsNullOrEmpty(coreReplacementId) && transformProductsById.TryGetValue(coreReplacementId, out var prodHit)) ||
+            transformProductsById.TryGetValue(newProtoInstId, out prodHit))
         {
-            newTier = minStartTier;
+            productCard = prodHit.Card;
+            productSection = prodHit.Section;
+        }
+
+        CombatTemporaryTransformRecord? tempRec = null;
+        int tempOrderIdx = int.MaxValue;
+        if ((!string.IsNullOrEmpty(coreReplacementId) && tempTransformsByProductId.TryGetValue(coreReplacementId, out var tempHit)) ||
+            tempTransformsByProductId.TryGetValue(newProtoInstId, out tempHit))
+        {
+            tempRec = tempHit.Record;
+            tempOrderIdx = tempHit.OrderIndex;
+        }
+
+        CardCooldownFrame? transformedCf = FindCardFrameForTransformedCard(curSnap, newProtoInstId, coreReplacementId);
+        ECardType newCardType = ParseCoreCardType(productCard?.Template.Type ?? newTpl?.Type, origMeta.Entry.Type);
+
+        // 1) 真实物理尺寸（严格尊重 productCard.EffectiveSize 与快照/Detail Tiny 标记）
+        ECardSize newSize;
+        if (productCard != null)
+        {
+            newSize = newCardType == ECardType.Item
+                ? MapCoreCardSize(productCard.EffectiveSize)
+                : ParseCoreCardSize(productCard.Template.Size);
+        }
+        else
+        {
+            newSize = newTpl != null ? ParseCoreCardSize(newTpl.Size) : origMeta.Entry.Size;
+            bool isTiny = detailTiny
+                || HasTagIgnoreCase(transformedCf?.Tags, "Tiny")
+                || HasTagIgnoreCase(transformedCf?.HiddenTags, "Tiny");
+            if (newCardType == ECardType.Item && isTiny)
+            {
+                newSize = newSize switch
+                {
+                    ECardSize.Large => ECardSize.Medium,
+                    ECardSize.Medium => ECardSize.Small,
+                    _ => ECardSize.Small,
+                };
+            }
+        }
+
+        // 2) 真实品阶（优先 Detail / 产物 CardInstance，不盲目套战前原卡品阶）
+        ETier newTier;
+        if (detailTier.HasValue)
+        {
+            newTier = detailTier.Value;
+        }
+        else if (productCard != null)
+        {
+            newTier = MapCoreCardTier(productCard.Tier);
+        }
+        else
+        {
+            newTier = origMeta.Entry.Tier;
+            if (newTpl != null &&
+                !string.IsNullOrWhiteSpace(newTpl.StartingTier) &&
+                Enum.TryParse<ETier>(newTpl.StartingTier, ignoreCase: true, out var minStartTier) &&
+                newTier < minStartTier)
+            {
+                newTier = minStartTier;
+            }
+        }
+
+        // 3) 真实附魔（优先 Detail / 产物 CardInstance；无产物引用时仅在目标模板合法支持时参考原卡 CurrentEnchantment）
+        EEnchantmentType? newEnchantment;
+        if (hasDetailEnch)
+        {
+            newEnchantment = detailEnch;
+        }
+        else if (productCard != null)
+        {
+            newEnchantment = !string.IsNullOrEmpty(productCard.Enchantment) &&
+                             Enum.TryParse<EEnchantmentType>(productCard.Enchantment, ignoreCase: true, out var parsedProdEnch)
+                ? parsedProdEnch
+                : null;
+        }
+        else if (newCardType == ECardType.Item &&
+                 origMeta.CurrentEnchantment.HasValue &&
+                 newTpl?.Enchantments != null &&
+                 newTpl.Enchantments.ContainsKey(origMeta.CurrentEnchantment.Value.ToString()))
+        {
+            newEnchantment = origMeta.CurrentEnchantment;
+        }
+        else
+        {
+            newEnchantment = null;
+        }
+
+        // 4) 真实分区与槽位
+        EInventorySection? resolvedSection;
+        EContainerSocketId? resolvedSocket;
+        bool hasAuthoritativeSocket;
+        if (newCardType == ECardType.Skill)
+        {
+            resolvedSection = null;
+            resolvedSocket = null;
+            hasAuthoritativeSocket = true;
+        }
+        else if (detailSlot.HasValue)
+        {
+            resolvedSection = productSection ?? ParseTempSectionOrFallback(tempRec?.OriginalSection, origMeta.Entry.Section);
+            resolvedSocket = (EContainerSocketId)Math.Clamp(detailSlot.Value, 0, 9);
+            hasAuthoritativeSocket = true;
+        }
+        else if (productCard != null && productCard.StartSlot >= 0)
+        {
+            resolvedSection = productSection ?? origMeta.Entry.Section;
+            resolvedSocket = (EContainerSocketId)Math.Clamp(productCard.StartSlot, 0, 9);
+            hasAuthoritativeSocket = true;
+        }
+        else if (tempRec != null)
+        {
+            resolvedSection = ParseTempSectionOrFallback(tempRec.OriginalSection, origMeta.Entry.Section);
+            resolvedSocket = tempRec.OriginalSlot >= 0
+                ? (EContainerSocketId)Math.Clamp(tempRec.OriginalSlot, 0, 9)
+                : origMeta.Entry.Socket;
+            hasAuthoritativeSocket = tempRec.TransformedInstanceIds.Count <= 1 && tempRec.OriginalSlot >= 0;
+        }
+        else
+        {
+            resolvedSection = origMeta.Entry.Section;
+            resolvedSocket = origMeta.Entry.Socket;
+            hasAuthoritativeSocket = false;
         }
 
         var newEntry = new RunState.CardEntry
@@ -2539,10 +3192,10 @@ public static class CombatSimConverter
             Type = newCardType,
             Size = newSize,
             Tier = newTier,
-            Enchantment = origMeta.Entry.Enchantment,
+            Enchantment = newEnchantment,
             Owner = origMeta.Owner,
-            Section = origMeta.Entry.Section,
-            Socket = origMeta.Entry.Socket,
+            Section = resolvedSection,
+            Socket = resolvedSocket,
         };
         PopulateTemplateAttributesForTier(newEntry.Attributes, newTpl, newTier);
 
@@ -2551,6 +3204,7 @@ public static class CombatSimConverter
             Entry = newEntry,
             CoreTemplateId = newCoreTemplateId,
             Owner = origMeta.Owner,
+            CurrentEnchantment = newEnchantment,
             IsRuntimeTransformed = true,
         };
         foreach (var kv in newEntry.Attributes)
@@ -2573,8 +3227,29 @@ public static class CombatSimConverter
         newCardUpdate.Size = newSize;
         newCardUpdate.Tier = newTier;
         newCardUpdate.Enchantment = newEntry.Enchantment;
-        // P1-12：初始化战中变形新卡的 Tags / HiddenTags / Heroes
-        if (newTpl != null)
+        // P1-12：初始化战中变形新卡的 Tags / HiddenTags / Heroes（优先 productCard 动态集合）
+        if (productCard != null)
+        {
+            var newTags = ParseEnumSet<ECardTag>(productCard.GetAllTags());
+            var newHidden = ParseEnumSet<EHiddenTag>(productCard.GetAllHiddenTags());
+            var newHeroes = ParseEnumSet<EHero>(productCard.GetAllHeroes());
+            if (newTags.Count > 0)
+            {
+                newCardUpdate.Tags = newTags;
+                foreach (var t in newTags) newState.PrevTags.Add(t);
+            }
+            if (newHidden.Count > 0)
+            {
+                newCardUpdate.HiddenTags = newHidden;
+                foreach (var ht in newHidden) newState.PrevHiddenTags.Add(ht);
+            }
+            if (newHeroes.Count > 0)
+            {
+                newCardUpdate.Heroes = newHeroes;
+                foreach (var h in newHeroes) newState.PrevHeroes.Add(h);
+            }
+        }
+        else if (newTpl != null)
         {
             var newTags = ParseEnumSet<ECardTag>(newTpl.Tags);
             var newHidden = ParseEnumSet<EHiddenTag>(newTpl.HiddenTags);
@@ -2598,8 +3273,8 @@ public static class CombatSimConverter
         newCardUpdate.Placement = new CardDeltaPlacement
         {
             Owner = origMeta.Owner,
-            Section = origMeta.Entry.Section,
-            Socket = origMeta.Entry.Socket,
+            Section = resolvedSection,
+            Socket = resolvedSocket,
         };
         foreach (var kv in newEntry.Attributes)
         {
@@ -2617,7 +3292,6 @@ public static class CombatSimConverter
         // 必须在此立即按当帧快照 curSnap.Cards 对新变形卡补跑一次完整属性快照 diff（含实时光环计算后的
         // PoisonApplyAmount / Cooldown / CooldownMax / Multicast / SellPrice / CustomAttrs / Tags 等），
         // 彻底消除 Virus 等战中变形新卡首帧毒伤与冷却归 0。
-        CardCooldownFrame? transformedCf = FindCardFrameForTransformedCard(curSnap, newProtoInstId, coreReplacementId);
         if (transformedCf != null)
         {
             ApplyCardFrameDiff(
@@ -2645,19 +3319,61 @@ public static class CombatSimConverter
             newState.LastEmittedCdValue = fallbackCdMax;
         }
 
-        frame.Events.Add(new CombatSimEventCardTransformed(
-            execCtxId,
-            origInstStr,
-            new List<SimEventCardTransformation>
+        int slotWidth = newSize switch
+        {
+            ECardSize.Large => 3,
+            ECardSize.Medium => 2,
+            _ => 1,
+        };
+        string wireTemplateStr = newWireTemplateGuid.ToString();
+
+        frameTransformBatches ??= new Dictionary<(int TimeMs, string ExecCtxKey, string OrigInstStr), TransformBatchState>();
+        if (!frameTransformBatches.TryGetValue(batchKey, out var batch))
+        {
+            int evIndex = frame.Events.Count;
+            frame.Events.Add(new CombatSimEventCardTransformed(
+                execCtxId,
+                origInstStr,
+                new List<SimEventCardTransformation>
+                {
+                    new(
+                        newProtoInstId,
+                        wireTemplateStr,
+                        newCardType,
+                        origMeta.Owner,
+                        resolvedSection,
+                        resolvedSocket),
+                }));
+
+            int baseSlot = tempRec != null && tempRec.OriginalSlot >= 0
+                ? tempRec.OriginalSlot
+                : (origMeta.Entry.Socket.HasValue ? (int)origMeta.Entry.Socket.Value : 0);
+            batch = new TransformBatchState
             {
-                new(
-                    newProtoInstId,
-                    newWireTemplateGuid.ToString(),
-                    newCardType,
-                    origMeta.Owner,
-                    origMeta.Entry.Section,
-                    origMeta.Entry.Socket),
-            }));
+                ExecCtxId = execCtxId,
+                OrigInstStr = origInstStr,
+                EventIndex = evIndex,
+                BaseSlot = baseSlot,
+                BaseSection = resolvedSection,
+            };
+            frameTransformBatches[batchKey] = batch;
+        }
+
+        batch.Items.Add(new TransformBatchItem
+        {
+            ProductState = newState,
+            CardUpdate = newCardUpdate,
+            InstanceId = newProtoInstId,
+            WireTemplateId = wireTemplateStr,
+            CardType = newCardType,
+            Owner = origMeta.Owner,
+            Section = resolvedSection,
+            Socket = resolvedSocket,
+            HasAuthoritativeSocket = hasAuthoritativeSocket,
+            SlotWidth = slotWidth,
+            TempOrderIndex = tempOrderIdx,
+            ArrivalIndex = batch.Items.Count,
+        });
     }
 
     private static CardCooldownFrame? FindCardFrameForTransformedCard(
@@ -3575,6 +4291,85 @@ public static class CombatSimConverter
         }
 
         return Enum.TryParse(token, ignoreCase: true, out enchantmentType);
+    }
+
+    private static bool TryParseTransformDetailWithMetadata(
+        string? detail,
+        out string? firstToken,
+        out string? newTemplateId,
+        out bool isArrowFormat,
+        out int? slot,
+        out ETier? tier,
+        out EEnchantmentType? enchantment,
+        out bool hasEnchantmentOverride,
+        out bool isTiny)
+    {
+        firstToken = null;
+        newTemplateId = null;
+        isArrowFormat = false;
+        slot = null;
+        tier = null;
+        enchantment = null;
+        hasEnchantmentOverride = false;
+        isTiny = false;
+        if (string.IsNullOrWhiteSpace(detail)) return false;
+
+        string trimmed = detail.Trim();
+        int arrowIdx = trimmed.IndexOf("->", StringComparison.Ordinal);
+        if (arrowIdx >= 0)
+        {
+            isArrowFormat = true;
+            string left = trimmed[..arrowIdx].Trim();
+            string right = trimmed[(arrowIdx + 2)..].Trim();
+            if (!string.IsNullOrEmpty(left)) firstToken = left;
+
+            if (right.IndexOfAny(['|', ';']) >= 0)
+            {
+                string[] parts = right.Split(['|', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (parts.Length > 0 && !string.IsNullOrEmpty(parts[0]))
+                    newTemplateId = parts[0];
+                for (int i = 1; i < parts.Length; i++)
+                {
+                    int eq = parts[i].IndexOf('=');
+                    if (eq <= 0)
+                    {
+                        if (parts[i].Equals("Tiny", StringComparison.OrdinalIgnoreCase))
+                            isTiny = true;
+                        continue;
+                    }
+                    string k = parts[i][..eq].Trim();
+                    string v = parts[i][(eq + 1)..].Trim();
+                    if (k.Equals("slot", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out int parsedSlot))
+                        slot = parsedSlot;
+                    else if (k.Equals("tier", StringComparison.OrdinalIgnoreCase) && Enum.TryParse<ETier>(v, ignoreCase: true, out var parsedTier))
+                        tier = parsedTier;
+                    else if ((k.Equals("ench", StringComparison.OrdinalIgnoreCase) || k.Equals("enchantment", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        hasEnchantmentOverride = true;
+                        if (!string.IsNullOrEmpty(v) && !v.Equals("None", StringComparison.OrdinalIgnoreCase) &&
+                            Enum.TryParse<EEnchantmentType>(v, ignoreCase: true, out var parsedEnch))
+                        {
+                            enchantment = parsedEnch;
+                        }
+                        else
+                        {
+                            enchantment = null;
+                        }
+                    }
+                    else if (k.Equals("tiny", StringComparison.OrdinalIgnoreCase))
+                    {
+                        isTiny = v is "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+            else if (!string.IsNullOrEmpty(right))
+            {
+                newTemplateId = right;
+            }
+            return newTemplateId != null;
+        }
+
+        return TryParseTransformDetail(detail, out firstToken, out newTemplateId, out isArrowFormat);
     }
 
     private static bool TryParseTransformDetail(string? detail, out string? firstToken, out string? newTemplateId, out bool isArrowFormat)

@@ -53,6 +53,7 @@ public sealed class MainForm : Form
     private bool _isSyncing;
     private bool _isTogglingStandalone;
     private bool _communityModsLoadedOnce;
+    private bool _perfOptionsEditedInHub;
     private int _currentPageIndex = -1;
 
     private bool IsClosingOrDisposed => _formCts.IsCancellationRequested || IsDisposed || Disposing;
@@ -415,6 +416,7 @@ public sealed class MainForm : Form
         };
 
         // 页面 3：本体性能调优
+        _perfPage.UserModifiedOptions += () => _perfOptionsEditedInHub = true;
         _perfPage.ApplyTuningRequested += async options => await ApplyPerformanceTuningAsync(options);
         _perfPage.RestorePureOfficialRequested += async () => await RestorePureOfficialAsync();
 
@@ -519,6 +521,7 @@ public sealed class MainForm : Form
 
             LauncherConfigSnapshot snap = _configService.ReadSnapshot(info.GameDirectory);
             _launchPage.ApplySnapshotToInputs(snap, _preferences);
+            SyncLauncherPerfFromCfgIfPresent(info.GameDirectory);
             BackupManifest manifest = _perfService.LoadBackupManifest(info.GameDirectory);
             _perfPage.UpdateBackupBanner(info.GameDirectory, manifest);
 
@@ -531,6 +534,77 @@ public sealed class MainForm : Form
         }
 
         UpdateGlobalStatusSummary();
+    }
+
+    /// <summary>
+    /// 从游戏目录现有 local.thebazaar.bazaarlauncher.cfg 的 [Performance] 段反向同步玩家在局内 F8 或手动修改的帧率/性能偏好，
+    /// 避免启动器沿用旧 hub-settings.json 中的 60 FPS 默认值在每次启动时静默覆写玩家设置。
+    /// </summary>
+    private void SyncLauncherPerfFromCfgIfPresent(string gameDir)
+    {
+        try
+        {
+            string cfgPath = Path.Combine(gameDir, LauncherConstants.LauncherCfgRelativePath);
+            if (!File.Exists(cfgPath)) return;
+
+            IniDocument doc = IniDocument.LoadOrEmpty(cfgPath);
+            PerformanceTuningOptions opts = _preferences.PerformanceOptions ?? PerformanceTuningOptions.CreateRecommended();
+            bool changed = false;
+
+            string? fgRaw = doc.GetValue("Performance", "MaxForegroundFps");
+            if (!string.IsNullOrWhiteSpace(fgRaw) && int.TryParse(fgRaw.Trim(), out int fgVal))
+            {
+                int clampedFg = Math.Clamp(fgVal, 0, 240);
+                if (opts.MaxForegroundFps != clampedFg)
+                {
+                    opts.MaxForegroundFps = clampedFg;
+                    changed = true;
+                }
+            }
+
+            string? bgRaw = doc.GetValue("Performance", "BackgroundFps");
+            if (!string.IsNullOrWhiteSpace(bgRaw) && int.TryParse(bgRaw.Trim(), out int bgVal))
+            {
+                int clampedBg = Math.Clamp(bgVal, 0, 120);
+                if (opts.BackgroundFps != clampedBg)
+                {
+                    opts.BackgroundFps = clampedBg;
+                    changed = true;
+                }
+            }
+
+            string? lazyRaw = doc.GetValue("Performance", "LazyLoadCosmetics");
+            if (!string.IsNullOrWhiteSpace(lazyRaw) && bool.TryParse(lazyRaw.Trim(), out bool lazyVal))
+            {
+                if (opts.LazyLoadCosmetics != lazyVal)
+                {
+                    opts.LazyLoadCosmetics = lazyVal;
+                    changed = true;
+                }
+            }
+
+            string? vfxRaw = doc.GetValue("Performance", "ReduceHighConcurrencyVfx");
+            if (!string.IsNullOrWhiteSpace(vfxRaw) && bool.TryParse(vfxRaw.Trim(), out bool vfxVal))
+            {
+                if (opts.ReduceHighConcurrencyVfx != vfxVal)
+                {
+                    opts.ReduceHighConcurrencyVfx = vfxVal;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                _preferences.PerformanceOptions = opts;
+                _perfPage.LoadOptions(opts);
+                SavePreferencesQuietly();
+            }
+            _perfOptionsEditedInHub = false;
+        }
+        catch
+        {
+            // 反向同步失败不影响正常定位或启动流程
+        }
     }
 
     private async Task RefreshAllServerProbesAsync()
@@ -730,6 +804,11 @@ public sealed class MainForm : Form
             ServerMode mode = _launchPage.SelectedMode;
             string gameDir = _gameInstall!.GameDirectory;
             string serverBase = LauncherConfigService.ResolveServerBase(mode, _launchPage.CustomServerUrl);
+            // 若用户本次未在 Hub 性能页主动改动调优项，启动前先反向同步游戏 .cfg 现有 [Performance] 偏好（如局内 F8 改过的帧率上限），防止静默覆写
+            if (!_perfOptionsEditedInHub)
+            {
+                SyncLauncherPerfFromCfgIfPresent(gameDir);
+            }
             PerformanceTuningOptions perfOptions = _perfPage.CollectOptions();
 
             if (mode == ServerMode.LocalStandalone)
@@ -848,6 +927,25 @@ public sealed class MainForm : Form
                         break;
                     }
                 }
+            }
+
+            if (mode != ServerMode.PureOfficial)
+            {
+                _launchPage.SetLaunchBusy(true, "正在校验本地性能调优配置...", 91);
+                PerformanceOperationResult autoPerf = await _perfService.EnsureAppliedIfNeededAsync(gameDir, perfOptions, AppendLog);
+                if (IsClosingOrDisposed) return;
+                if (autoPerf.BackedUpFiles.Count > 0 || autoPerf.AppliedItems.Count > 0)
+                {
+                    BackupManifest manifest = _perfService.LoadBackupManifest(gameDir);
+                    _perfPage.UpdateBackupBanner(gameDir, manifest);
+                }
+
+                PerformanceTunerService.SyncPreloaderIfAvailable(gameDir, AppendLog);
+            }
+            else
+            {
+                // 纯净官方原版模式启动前主动移除预加载器补丁，确保不在 Enabled=false 判定前执行内存 IL 改写
+                PerformanceTunerService.RemovePreloaderIfPresent(gameDir, AppendLog);
             }
 
             _launchPage.SetLaunchBusy(true, "正在启动《The Bazaar》客户端...", 95);
@@ -1123,7 +1221,12 @@ public sealed class MainForm : Form
         try
         {
             PerformanceOperationResult res = await _perfService.ApplyAsync(_gameInstall.GameDirectory, options, AppendLog);
+            if (options.OptimizeBootConfig || options.ApplyLauncherPerfSettings)
+            {
+                PerformanceTunerService.SyncPreloaderIfAvailable(_gameInstall.GameDirectory, AppendLog);
+            }
             _preferences.PerformanceOptions = options;
+            _perfOptionsEditedInHub = false;
             SavePreferencesQuietly();
 
             BackupManifest manifest = _perfService.LoadBackupManifest(_gameInstall.GameDirectory);
@@ -1168,6 +1271,7 @@ public sealed class MainForm : Form
             PerformanceTuningOptions pureOpt = PerformanceTuningOptions.CreatePureOfficialDefault();
             _perfPage.LoadOptions(pureOpt);
             _preferences.PerformanceOptions = pureOpt;
+            _perfOptionsEditedInHub = false;
             _preferences.SelectedMode = ServerMode.PureOfficial;
             SavePreferencesQuietly();
 

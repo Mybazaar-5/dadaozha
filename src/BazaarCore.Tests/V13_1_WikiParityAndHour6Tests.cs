@@ -138,10 +138,10 @@ public sealed class V13_1_WikiParityAndHour6Tests
         var fx = Fx.Value;
         var (run, engine) = CreateStartedRun(EHero.Vanessa, seed: 13101);
 
-        // 开局初始经验为 3（官方 Patch 20.x 基准，确保 Day 1 击败野怪后在 Hour 6 PvP 前稳定升至 Lv2 / 400 HP）
-        Assert.Equal(3, new CustomRunRuleSet().StartingExperience);
+        // 开局初始经验为 2（对齐官方 Day 1 倒数第二白昼小时升级节奏：2 + 3 遭遇 + 3 野怪 = 8）
+        Assert.Equal(2, new CustomRunRuleSet().StartingExperience);
         Assert.Equal(1, run.PlayerAttributes[EPlayerAttributeType.Level]);
-        Assert.Equal(3, run.PlayerAttributes[EPlayerAttributeType.Experience]);
+        Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Experience]);
 
         // 给玩家塞一件强力高阶武器保证 Hour 3 必胜青铜怪拿到完整 3 XP（不给额外 XP 的普通武器 Cutlass）
         var cutlassTpl = fx.Repo.GetCard("1b955b8d-0ea6-4437-935c-d588be5898c1");
@@ -162,17 +162,17 @@ public sealed class V13_1_WikiParityAndHour6Tests
         };
         run.Cards[ceWeapon.InstanceId] = ceWeapon;
 
-        // Hour 1 -> 2 (+1 XP, 累计 4 XP)
+        // Hour 1 -> 2 (+1 XP, 累计 3 XP)
         PassOneNonCombatHourViaMerchant(run, engine);
         Assert.Equal(2u, run.Hour);
-        Assert.Equal(4, TotalAccumulatedXp(run, fx.Mode));
+        Assert.Equal(3, TotalAccumulatedXp(run, fx.Mode));
 
-        // Hour 2 -> 3 (+1 XP, 累计 5 XP)
+        // Hour 2 -> 3 (+1 XP, 累计 4 XP)
         PassOneNonCombatHourViaMerchant(run, engine);
         Assert.Equal(3u, run.Hour);
-        Assert.Equal(5, TotalAccumulatedXp(run, fx.Mode));
+        Assert.Equal(4, TotalAccumulatedXp(run, fx.Mode));
 
-        // Hour 3：选左槽青铜野怪开打（胜得 +3 XP，不叠加小时 +1 XP -> 累计 8 XP 升至 Lv2！）
+        // Hour 3：选左槽青铜野怪开打（胜得 +3 XP，不叠加小时 +1 XP -> 累计 7 XP，暂未升级）
         Assert.Equal(ERunState.Choice, run.State);
         Assert.Equal(3, run.SelectionSet.Count);
         string monsterId = run.SelectionSet[0];
@@ -203,23 +203,40 @@ public sealed class V13_1_WikiParityAndHour6Tests
             else break;
         }
         Assert.Equal(4u, run.Hour);
+        Assert.Equal(7, TotalAccumulatedXp(run, fx.Mode));
+        Assert.Equal(1, run.PlayerAttributes[EPlayerAttributeType.Level]);
+
+        // Hour 4 -> 5 (+1 XP, 累计 8 XP -> 倒数第二白昼小时精准升至 Lv2 并消费升级弹层！)
+        PassOneNonCombatHourViaMerchant(run, engine);
+        while (run.State is ERunState.LevelUp or ERunState.Encounter)
+        {
+            if (run.State == ERunState.Encounter && run.SelectionRules.CanExit)
+                Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
+            else if (run.SelectionSet.Count > 0)
+            {
+                var pick = run.Cards[run.SelectionSet[0]];
+                bool isEnc = pick.Type is ECardType.EncounterStep or ECardType.EventEncounter
+                    or ECardType.PedestalEncounter or ECardType.CombatEncounter or ECardType.PvpEncounter;
+                INetCommand cmd = isEnc
+                    ? new SelectEncounterCommand { InstanceId = new(pick.InstanceId) }
+                    : new SelectItemCommand { InstanceId = new(pick.InstanceId) };
+                Assert.Null(engine.Handle(cmd).Error);
+            }
+            else break;
+        }
+        Assert.Equal(5u, run.Hour);
         Assert.Equal(8, TotalAccumulatedXp(run, fx.Mode));
         Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Level]);
 
-        // Hour 4 -> 5 (+1 XP, 累计 9 XP)
-        PassOneNonCombatHourViaMerchant(run, engine);
-        Assert.Equal(5u, run.Hour);
-        Assert.Equal(9, TotalAccumulatedXp(run, fx.Mode));
-
-        // Hour 5 -> 6 (+1 XP, 进入 Hour 6 PvP 前已稳居 Lv2, 2/8 XP, 累计 10 XP！)
+        // Hour 5 -> 6 (+1 XP, 进入 Hour 6 PvP 前稳居 Lv2, 1/8 XP, 累计 9 XP！)
         PassOneNonCombatHourViaMerchant(run, engine);
         Assert.Equal(1u, run.Day);
         Assert.Equal(6u, run.Hour);
         Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Level]);
-        Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Experience]);
-        Assert.Equal(10, TotalAccumulatedXp(run, fx.Mode));
+        Assert.Equal(1, run.PlayerAttributes[EPlayerAttributeType.Experience]);
+        Assert.Equal(9, TotalAccumulatedXp(run, fx.Mode));
 
-        // Hour 6 PvP：战斗本身 0 XP，跨日推进至 Day 2 Hour 1 给 +1 小时 XP -> 累计 11 XP（Lv2 3/8 XP）
+        // Hour 6 PvP：战斗本身 0 XP，跨日推进至 Day 2 Hour 1 给 +1 小时 XP -> 累计 10 XP（Lv2 2/8 XP）
         string pvpCardId = run.SelectionSet.Single();
         var pvpOutcome = engine.Handle(new SelectEncounterCommand { InstanceId = new(pvpCardId) });
         Assert.Null(pvpOutcome.Error);
@@ -229,8 +246,8 @@ public sealed class V13_1_WikiParityAndHour6Tests
         Assert.Equal(2u, run.Day);
         Assert.Equal(1u, run.Hour);
         Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Level]);
-        Assert.Equal(3, run.PlayerAttributes[EPlayerAttributeType.Experience]);
-        Assert.Equal(11, TotalAccumulatedXp(run, fx.Mode));
+        Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Experience]);
+        Assert.Equal(10, TotalAccumulatedXp(run, fx.Mode));
     }
 
     [Fact]
@@ -783,8 +800,9 @@ public sealed class V13_1_WikiParityAndHour6Tests
         Assert.NotNull(brokenRun.CurrentPvpOpponent);
         Assert.NotNull(brokenRun.PendingPvpGhost);
 
-        // 3. Hour 6 桌面中途升级（卖掉给经验的物品 -> 压栈进入 LevelUp -> 退出/完成升级 -> 出栈恢复 Hour 6 Choice）：
-        //    必须生成全新 InstanceId 根治客户端 DisposedCards 竞态吞卡！
+        // 3. 阶段二 #14 P0-4：Hour 6 Choice 桌面卖经验卡（Vial of Blood）严禁当场在 Hour 6 切入 LevelUp（防裸端 _waitForNewDayTransition 软锁），
+        //    必须保留 Hour 6 Choice 与原 PvpEncounter 并置 PendingLevelUp=true，延后至 PvP 跨天 Day+1 Hour 1 消费；
+        //    同时校验出栈恢复 Hour 6 Choice 路径仍生成全新 PvpEncounter InstanceId 防客户端 DisposedCards 竞态吞卡。
         var (run, engine) = CreateStartedRun(EHero.Vanessa, seed: 303);
         run.Hour = 6;
         run.PlayerAttributes[EPlayerAttributeType.Experience] = 7;
@@ -794,7 +812,7 @@ public sealed class V13_1_WikiParityAndHour6Tests
         string oldPvpInstanceId = run.SelectionSet[0];
         Assert.Equal(ECardType.PvpEncounter, run.Cards[oldPvpInstanceId].Type);
 
-        // 在玩家背包放入官方经典卖掉给经验道具 Vial of Blood (08bb5055)，真实还原 Hour 6 桌面卖卡触发中途升级！
+        // 在玩家背包放入官方经典卖掉给经验道具 Vial of Blood (08bb5055)，真实还原 Hour 6 桌面卖卡获得升级经验！
         var xpItemTpl = fx.Repo.GetCard("08bb5055-bd8d-4f86-bff6-24f8cb47f509");
         Assert.NotNull(xpItemTpl);
         var xpCore = new CardInstance(xpItemTpl!, CardTier.Bronze);
@@ -818,19 +836,43 @@ public sealed class V13_1_WikiParityAndHour6Tests
 
         var sellOutcome = engine.Handle(new SellCardCommand { InstanceId = new(xpEntry.InstanceId) });
         Assert.Null(sellOutcome.Error);
+        Assert.Equal(ERunState.Choice, run.State);
+        Assert.Equal(6u, run.Hour);
+        Assert.True(run.PendingLevelUp);
+        Assert.Single(run.SelectionSet);
+        Assert.Equal(oldPvpInstanceId, run.SelectionSet[0]);
+
+        // 进入并完成 Hour 6 PvP 后，跨天至 Day 2 Hour 1 再消费被延后的 PendingLevelUp
+        var pvpOutcome = engine.Handle(new SelectEncounterCommand { InstanceId = new(oldPvpInstanceId) });
+        Assert.Null(pvpOutcome.Error);
+        Assert.Equal(2u, run.Day);
+        Assert.Equal(1u, run.Hour);
         Assert.Equal(ERunState.LevelUp, run.State);
         Assert.NotEmpty(run.SelectionSet);
 
-        // 退出升级后，出栈恢复 Hour 6 Choice：必须生成全新 InstanceId 的 PvpEncounter 且锁定对手镜像
-        var exitLv = engine.Handle(new ExitCurrentStateCommand());
+        // 4. 校验 Hour 6 Choice 被压栈中断并出栈恢复时，仍生成全新 InstanceId 的 PvpEncounter 且锁定对手镜像
+        var (runPop, enginePop) = CreateStartedRun(EHero.Vanessa, seed: 304);
+        runPop.Hour = 6;
+        var popShop = new ShopEngine(runPop, fx.Pool, fx.Repo);
+        popShop.DealHourEncounters();
+        string prevPvpId = Assert.Single(runPop.SelectionSet);
+        runPop.SuspendedStates.Push(new SuspendedStateSnapshot
+        {
+            State = ERunState.Choice,
+            SelectionRules = runPop.SelectionRules,
+            SelectionSet = new List<string>(runPop.SelectionSet),
+        });
+        runPop.State = ERunState.LevelUp;
+        runPop.SelectionRules = new TSelectionContextRules { CanExit = true };
+        var exitLv = enginePop.Handle(new ExitCurrentStateCommand());
         Assert.Null(exitLv.Error);
-        Assert.Equal(ERunState.Choice, run.State);
-        Assert.Equal(6u, run.Hour);
-        Assert.Single(run.SelectionSet);
-        string newPvpInstanceId = run.SelectionSet[0];
-        Assert.Equal(ECardType.PvpEncounter, run.Cards[newPvpInstanceId].Type);
-        Assert.NotEqual(oldPvpInstanceId, newPvpInstanceId);
-        Assert.NotNull(run.CurrentPvpOpponent);
+        Assert.Equal(ERunState.Choice, runPop.State);
+        Assert.Equal(6u, runPop.Hour);
+        Assert.Single(runPop.SelectionSet);
+        string newPvpInstanceId = runPop.SelectionSet[0];
+        Assert.Equal(ECardType.PvpEncounter, runPop.Cards[newPvpInstanceId].Type);
+        Assert.NotEqual(prevPvpId, newPvpInstanceId);
+        Assert.NotNull(runPop.CurrentPvpOpponent);
     }
 
     // ── ⑦ MoveItem 轻量增量回包（BuildDeltaGameSim）验证 ──

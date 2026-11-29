@@ -87,6 +87,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private string _lastObservedAppState = "";
     private float _nextAppStatePollTime;
     private float _nextPerfTabRefreshTime;
+    private float _nextNativeFontCheckTime;
 
     internal static bool IsPerformanceTabVisible
         => Instance != null && Instance._isOpen && Instance._activeTab == UiTab.Performance;
@@ -113,6 +114,10 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private static float _tourneyWaitErrorUntil;
     private static Type _cachedTssType;
     private static PropertyInfo _tssCurrentStatusProp;
+    private static WeakReference<UnityEngine.Object> _cachedTssObj;
+    private static float _nextTssLookupTime;
+    private static PropertyInfo _dataCurrentServerTimeProp;
+    private static bool _dataCurrentServerTimeChecked;
     private static PropertyInfo _serverTimeProp;
 
     // ── 零 GC 热键检测（优先新 InputSystem，保留 Legacy Input 兜底）───────────
@@ -304,14 +309,19 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         }
 
         // 热键 F8 打开/收起，Esc 关闭弹窗（D4-P1-10：输入框聚焦时屏蔽 F8/热键，同帧 Esc 与 PopupManager.HandleEscape 互斥防穿透）
-        bool inputFocused = IsAnyTmpInputFieldFocused();
-        if (!inputFocused && WasKeyPressedThisFrame(isEscape: false) && !IsInActiveCombatPlayback())
+        // 零开销短路：仅在实际按下热键的那一帧才查询输入框焦点与战斗状态，避免常规每帧 2x GetComponent 开销
+        if (WasKeyPressedThisFrame(isEscape: false))
         {
-            ToggleOpen();
+            if (!IsAnyTmpInputFieldFocused() && !IsInActiveCombatPlayback())
+            {
+                ToggleOpen();
+            }
         }
-        else if ((_isOpen || _showPreRunPrompt || SpIsPopupOpen()) && _lastEscConsumedFrame != Time.frameCount && WasKeyPressedThisFrame(isEscape: true))
+        else if ((_isOpen || _showPreRunPrompt || SpIsPopupOpen())
+            && _lastEscConsumedFrame != Time.frameCount
+            && WasKeyPressedThisFrame(isEscape: true))
         {
-            if (inputFocused)
+            if (IsAnyTmpInputFieldFocused())
             {
                 _lastEscConsumedFrame = Time.frameCount;
                 try { EventSystem.current?.SetSelectedGameObject(null); } catch { }
@@ -337,7 +347,8 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         if (_hudDirty || now >= _nextHudSyncTime)
         {
             _hudDirty = false;
-            _nextHudSyncTime = now + (IsInActiveCombatPlayback() ? 1.0f : 1.25f);
+            bool tourneyBannerActive = _tourneyWaitBannerGo != null && _tourneyWaitBannerGo.activeSelf;
+            _nextHudSyncTime = now + (tourneyBannerActive ? 1.0f : 3.0f);
             RefreshHudOverlays(force: false);
             if (_isOpen && GameInspector.IsMainMenuSceneName(GameInspector.GetActiveSceneName()))
             {

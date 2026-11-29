@@ -305,6 +305,12 @@
 
   function handleUnauthorized() {
     writeToken('');
+    stopFinderPolling();
+    state.finder.jobId = null;
+    if (state.finder.running) {
+      $('finderBar').classList.remove('indeterminate');
+      setFinderRunning(false);
+    }
     if (state.unauthorizedShown) return;
     state.unauthorizedShown = true;
     if (state.editor && state.editor.dirty) {
@@ -405,14 +411,31 @@
     state.heroes = (ctx.heroes && ctx.heroes.length) ? ctx.heroes : DEFAULT_HEROES;
     state.heroZh = {};
     for (const hItem of state.heroes) state.heroZh[hItem.id] = hItem.nameZh;
+    const prevSocketEffects = state.modEnv !== null ? state.editRules.socketEffects : null;
     state.editRules = Object.assign({}, DEFAULT_EDIT_RULES, ctx.boardEditRules || {});
     state.limits = Object.assign({}, DEFAULT_LIMITS, ctx.limits || {});
     state.lineups = ctx.lineups || [];
+    const known = new Set((ctx.mods || []).filter((m) => !m.isServerDefault).map((m) => m.modId));
+    const rulesModEnv = ((ctx.rules && ctx.rules.selectedModIds) || []).filter((id) => known.has(id));
     if (state.modEnv === null) {
-      const known = new Set((ctx.mods || []).filter((m) => !m.isServerDefault).map((m) => m.modId));
-      state.modEnv = ((ctx.rules && ctx.rules.selectedModIds) || []).filter((id) => known.has(id));
+      state.modEnv = rulesModEnv;
+    } else if (JSON.stringify([...state.modEnv].sort()) !== JSON.stringify([...rulesModEnv].sort())) {
+      if (Array.isArray(prevSocketEffects)) state.editRules.socketEffects = prevSocketEffects;
+      refreshSocketEffectsForModEnv();
     }
+    state.eventsCache.clear();
     return ctx;
+  }
+
+  let socketEffectsSeq = 0;
+  async function refreshSocketEffectsForModEnv() {
+    const seq = ++socketEffectsSeq;
+    try {
+      const r = await api('catalog/socket-effects', { query: { selectedModIds: state.modEnv || [] } });
+      if (seq !== socketEffectsSeq) return;
+      state.editRules.socketEffects = Array.isArray(r.items) ? r.items : [];
+      if (state.editor && state.editor.days[state.editor.selectedDay]) renderDayPanel();
+    } catch { /* 刷新插槽特效失败时保持旧目录，不影响其余编辑 */ }
   }
 
   async function refreshContextQuietly(force = false) {
@@ -558,7 +581,14 @@
             renderModEnvLabel();
             if (changed) {
               state.eventsCache.clear();
-              if (state.editor) revalidateAllDays();
+              state.cardCache.clear();
+              describeCache.clear();
+              refreshSocketEffectsForModEnv();
+              if (state.editor) {
+                ensureCards(Object.values(state.editor.days));
+                revalidateAllDays();
+              }
+              if ($('findHero') && $('findHero').value) syncFinderConditionsWithEvents();
               toast('编排环境已切换');
             }
           },
@@ -960,7 +990,7 @@
       h('label', { class: 'field' }, h('span', { text: '名牌（对手名字）' }), nameIn),
       h('label', { class: 'field' }, h('span', { text: '最大生命' }), numIn('healthMax', state.editRules.healthMin, state.editRules.healthMax)),
       h('label', { class: 'field' }, h('span', { text: '等级' }), numIn('level', 1, state.editRules.levelMax)),
-      h('label', { class: 'field' }, h('span', { text: '声望' }), numIn('prestige', 1, state.editRules.prestigeMax))));
+      h('label', { class: 'field' }, h('span', { text: '声望' }), numIn('prestige', 0, state.editRules.prestigeMax))));
 
     // 10 格棋盘与下方插槽特效条
     const used = b.items.reduce((s, it) => s + itemWidth(it), 0);
@@ -1471,6 +1501,7 @@
       questProgress,
       extraTags,
       toggles,
+      [...(state.modEnv || [])].sort(),
     ]);
     return { key, attrs, req };
   }
@@ -1586,6 +1617,7 @@
           type: 'button',
           class: `quest-chip quest-chip-none ${!activeEntry ? 'active' : ''}`,
           onclick: () => {
+            clearFlatPermanentSnapshot(it);
             for (const en of entries) {
               setQuestCompletedFlag(it, en.attributeType, false);
               const t = Math.max(1, parseInt(en.target, 10) || 1);
@@ -1604,6 +1636,7 @@
             type: 'button',
             class: `quest-chip quest-branch ${isDone ? 'active' : ''}`,
             onclick: () => {
+              clearFlatPermanentSnapshot(it);
               for (const other of entries) {
                 if (other === en) {
                   setQuestCompletedFlag(it, other.attributeType, true);
@@ -1645,6 +1678,7 @@
         if (!repeatable) {
           const cb = h('input', { type: 'checkbox', checked: done });
           cb.addEventListener('change', () => {
+            clearFlatPermanentSnapshot(it);
             if (cb.checked) {
               setQuestCompletedFlag(it, attr, true);
               setQuestProgressVal(it, attr, target);
@@ -1682,10 +1716,13 @@
             if (!Number.isFinite(v)) v = 0;
             v = clamp(v, 0, maxProg);
             inp.value = String(v);
+            const wasDone = !repeatable && hasQuestCompleted(it, attr);
+            const nowDone = !repeatable && v >= target;
+            if (!repeatable && wasDone !== nowDone) clearFlatPermanentSnapshot(it);
             if (repeatable) {
               setQuestCompletedFlag(it, attr, false);
               setQuestProgressVal(it, attr, v);
-            } else if (v >= target) {
+            } else if (nowDone) {
               setQuestCompletedFlag(it, attr, true);
               setQuestProgressVal(it, attr, target);
             } else {
@@ -1916,7 +1953,11 @@
     if (it.enchantment && !enchList.includes(it.enchantment)) {
       enchSel.appendChild(h('option', { value: it.enchantment, selected: true }, `${ENCH_ZH[it.enchantment] || it.enchantment}（不支持）`));
     }
-    enchSel.addEventListener('change', () => { it.enchantment = enchSel.value || null; onBoardEdited(day, { rerenderPanel: true }); });
+    enchSel.addEventListener('change', () => {
+      clearFlatPermanentSnapshot(it);
+      it.enchantment = enchSel.value || null;
+      onBoardEdited(day, { rerenderPanel: true });
+    });
 
     const selEnchSummary = it.enchantment ? getEnchSummary(it.enchantment) : '';
     const enchControl = h('div', { class: 'ench-field' },
@@ -1950,7 +1991,7 @@
       cdIn.addEventListener('change', () => {
         it.editedAttributes = it.editedAttributes || {};
         if (cdIn.value === '') {
-          delete it.editedAttributes.CooldownMax;
+          resetItemAttr(it, 'CooldownMax');
         } else {
           const sec0 = parseFloat(cdIn.value);
           if (Number.isFinite(sec0)) {
@@ -1962,7 +2003,7 @@
             cdIn.value = curMs > 0 ? Math.round(curMs / 100) / 10 : '';
           }
         }
-        if (!Object.keys(it.editedAttributes).length) delete it.editedAttributes;
+        if (it.editedAttributes && !Object.keys(it.editedAttributes).length) delete it.editedAttributes;
         onBoardEdited(day, { rerenderTile: true });
       });
       grid.appendChild(h('label', { class: 'field' }, h('span', { text: '冷却(秒)' }), cdIn));
@@ -1974,7 +2015,7 @@
       inp.addEventListener('change', () => {
         it.editedAttributes = it.editedAttributes || {};
         if (inp.value === '') {
-          delete it.editedAttributes[key];
+          resetItemAttr(it, key);
         } else {
           let v = parseFloat(inp.value);
           if (!Number.isFinite(v)) v = 0;
@@ -1982,7 +2023,7 @@
           inp.value = v;
           it.editedAttributes[key] = v;
         }
-        if (!Object.keys(it.editedAttributes).length) delete it.editedAttributes;
+        if (it.editedAttributes && !Object.keys(it.editedAttributes).length) delete it.editedAttributes;
         onBoardEdited(day, { rerenderTile: true });
       });
       grid.appendChild(h('label', { class: 'field' }, h('span', { text: state.editRules.attributeLabelsZh[key] || key }), inp));
@@ -2002,6 +2043,38 @@
     retier(sk, tiers[(i + 1) % tiers.length]);
   }
 
+  function hasLayeredGrowth(it) {
+    return !!(it && (
+      (it.permanentAdd && typeof it.permanentAdd === 'object' && Object.keys(it.permanentAdd).length)
+      || (it.permanentMult && typeof it.permanentMult === 'object' && Object.keys(it.permanentMult).length)
+    ));
+  }
+
+  /**
+   * 切换/清除附魔、任务或品阶前，若该物品无显式分层成长（permanentAdd / permanentMult），
+   * 清空上次 validate-board 导出的旧平铺 permanentAttributes 基线快照（保留用户手填的 editedAttributes），
+   * 彻底杜绝旧附魔或互斥任务分支的数值被后端误当成永久成长叠加或相消。
+   */
+  function clearFlatPermanentSnapshot(it) {
+    if (!it || hasLayeredGrowth(it)) return;
+    it.permanentAttributes = {};
+  }
+
+  /** 清空单个数量类属性输入框时，同步清除该键的已落盘成长与平铺快照，让服务端回退该属性的真实基础值。 */
+  function resetItemAttr(it, key) {
+    if (!it || !key) return;
+    if (it.editedAttributes) delete it.editedAttributes[key];
+    if (it.permanentAdd) {
+      delete it.permanentAdd[key];
+      if (!Object.keys(it.permanentAdd).length) delete it.permanentAdd;
+    }
+    if (it.permanentMult) {
+      delete it.permanentMult[key];
+      if (!Object.keys(it.permanentMult).length) delete it.permanentMult;
+    }
+    if (it.permanentAttributes) delete it.permanentAttributes[key];
+  }
+
   /**
    * 改品阶：镜像池里的阵容把数值存成「绝对值」（如青铜时伤害 = 10），直接改品阶会让旧数值原样保留。
    * 这里按「基础值跟着品阶走、原有的个人加成保留」换算成新品阶下的目标值（editedAttributes），交给服务端折算。
@@ -2012,21 +2085,27 @@
     if (oldTier === newTier) return;
     const c = state.cardCache.get(obj.templateId);
     const bases = c && c.baseAttributesByTier;
-    const layered = (o) => !!(o && typeof o === 'object' && Object.keys(o).length);
-    if (bases && !layered(obj.permanentAdd) && !layered(obj.permanentMult)) {
-      const bOld = bases[oldTier] || {};
-      const bNew = bases[newTier] || {};
-      for (const key of state.editRules.quantityAttributes) {
-        if (bOld[key] === undefined || bNew[key] === undefined) continue;
-        const fixed = (obj.editedAttributes && obj.editedAttributes[key] !== undefined)
-          || (obj.permanentAttributes && obj.permanentAttributes[key] !== undefined);
-        if (!fixed) continue; // 没有固定值的属性，服务端本来就用新品阶的基础值
-        const cur = currentAttrValue(obj, key);
-        if (cur === undefined) continue;
-        const v = clamp(Math.round(bNew[key] + (cur - bOld[key])), 0, state.editRules.quantityMax);
-        obj.editedAttributes = obj.editedAttributes || {};
-        obj.editedAttributes[key] = v;
+    if (!hasLayeredGrowth(obj)) {
+      const hasDynamicBase = !!obj.enchantment || (Array.isArray(obj.completedQuests) && obj.completedQuests.length > 0);
+      if (bases && !hasDynamicBase) {
+        const bOld = bases[oldTier] || {};
+        const bNew = bases[newTier] || {};
+        for (const key of state.editRules.quantityAttributes) {
+          if (bOld[key] === undefined || bNew[key] === undefined) continue;
+          const hasEdit = obj.editedAttributes && obj.editedAttributes[key] !== undefined;
+          const hasFlat = obj.permanentAttributes && obj.permanentAttributes[key] !== undefined;
+          if (!hasEdit && !hasFlat) continue; // 没有固定值的属性，服务端本来就用新品阶的基础值
+          const cur = currentAttrValue(obj, key);
+          if (cur === undefined) continue;
+          const diff = cur - bOld[key];
+          if (hasEdit || Math.abs(diff) > 0) {
+            const v = clamp(Math.round(bNew[key] + diff), 0, state.editRules.quantityMax);
+            obj.editedAttributes = obj.editedAttributes || {};
+            obj.editedAttributes[key] = v;
+          }
+        }
       }
+      clearFlatPermanentSnapshot(obj);
     }
     obj.tier = newTier;
   }
@@ -2921,12 +3000,50 @@
 
   // ── 搜种器 ──
   async function loadEvents(hero) {
-    const key = `${hero}|${(state.modEnv || []).join(',')}`;
+    const useMyRules = !!($('findUseRules') && $('findUseRules').checked);
+    const key = `${hero}|${useMyRules ? '1' : '0'}|${(state.modEnv || []).join(',')}`;
     if (state.eventsCache.has(key)) return state.eventsCache.get(key);
-    const r = await api('catalog/events', { query: { hero, selectedModIds: state.modEnv || [] } });
+    const r = await api('catalog/events', {
+      query: {
+        hero,
+        selectedModIds: state.modEnv || [],
+        overrideMods: '1',
+        useMyRules: useMyRules ? 'true' : 'false',
+      },
+    });
     const items = r.items || [];
     state.eventsCache.set(key, items);
     return items;
+  }
+
+  async function syncFinderConditionsWithEvents() {
+    if (!$('findHero') || !$('findHero').value || state.finder.running) return;
+    try {
+      const events = await loadEvents($('findHero').value);
+      const byId = new Map(events.map((ev) => [ev.templateId, ev]));
+      let touched = false;
+      for (const c of state.finder.conds) {
+        if (!c.templateId) continue;
+        const ev = byId.get(c.templateId);
+        if (!ev) {
+          c.templateId = '';
+          c.nameZh = '';
+          c.text = '';
+          touched = true;
+        } else {
+          const nextMin = Math.max(1, ev.minDay || 1);
+          const nextMax = Math.max(nextMin, Math.min(ev.maxDay || 10, 10));
+          if (c.windowMin !== nextMin || c.windowMax !== nextMax) {
+            c.windowMin = nextMin;
+            c.windowMax = nextMax;
+            c.minDay = clamp(c.minDay, nextMin, nextMax);
+            c.maxDay = clamp(c.maxDay, c.minDay, nextMax);
+            touched = true;
+          }
+        }
+      }
+      if (touched) renderConds();
+    } catch { /* 刷新失败时保持现有条件，点开下拉框会重试 */ }
   }
 
   function ensureFinderInit() {
@@ -2987,7 +3104,7 @@
       list.classList.remove('hidden');
     };
     input.addEventListener('focus', showList);
-    input.addEventListener('input', () => { c.text = input.value; c.templateId = ''; minSel.disabled = true; maxSel.disabled = true; showList(); });
+    input.addEventListener('input', () => { c.text = input.value; c.templateId = ''; c.nameZh = ''; minSel.disabled = true; maxSel.disabled = true; showList(); });
     input.addEventListener('blur', () => setTimeout(() => list.classList.add('hidden'), 120));
     input.addEventListener('keydown', (ev) => {
       const nodes = list.querySelectorAll('.combo-opt[data-i]');
@@ -3074,6 +3191,16 @@
       r = await api(`seed-finder/jobs/${encodeURIComponent(id)}`);
     } catch (e) {
       if (state.finder.jobId !== id) return;
+      if (e.status === 404 || e.status === 401 || e.status === 403) {
+        state.finder.jobId = null;
+        $('finderBar').classList.remove('indeterminate');
+        setFinderRunning(false);
+        $('finderText').textContent = e.status === 404
+          ? '搜索任务已结束或已过期（可能服务器重启过），请重新开始搜索。'
+          : `搜索已中止：${e.message}`;
+        renderFinderResults();
+        return;
+      }
       $('finderText').textContent = `查询进度失败：${e.message}（稍后重试）`;
       state.finder.timer = setTimeout(pollFinder, 3000);
       return;
@@ -3102,7 +3229,18 @@
   async function stopFinder() {
     const id = state.finder.jobId;
     if (!id) return;
-    try { await api(`seed-finder/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }); } catch { /* 停止失败也会在下次轮询结束 */ }
+    try {
+      await api(`seed-finder/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } catch (e) {
+      if (e && (e.status === 404 || e.status === 401 || e.status === 403)) {
+        stopFinderPolling();
+        if (state.finder.jobId === id) state.finder.jobId = null;
+        $('finderBar').classList.remove('indeterminate');
+        setFinderRunning(false);
+        $('finderText').textContent = e.status === 404 ? '搜索任务已结束或已过期。' : `搜索已中止：${e.message}`;
+        renderFinderResults();
+      }
+    }
   }
 
   function renderFinderResults() {
@@ -3125,9 +3263,19 @@
   }
 
   // ════════════════ Tab 3：分享 ════════════════
+  function runGhostCount(run) {
+    if (!run) return 0;
+    const faced = (run.facedDays || []).length;
+    const hasPending = !!(run.pendingGhostDay && !(run.facedDays || []).includes(run.pendingGhostDay));
+    return faced + (hasPending ? 1 : 0);
+  }
+
   function runLabel(run, prefix) {
     const faced = (run.facedDays || []).length;
-    return `${prefix}：${run.heroZh || heroName(run.hero)} · 第 ${run.day} 天${run.isFinished ? ' · 已结束' : ''} · 已打 ${faced} 天 PvP`;
+    const pendingTag = (run.pendingGhostDay && !(run.facedDays || []).includes(run.pendingGhostDay))
+      ? `（含第 ${run.pendingGhostDay} 天待战对手）`
+      : '';
+    return `${prefix}：${run.heroZh || heroName(run.hero)} · 第 ${run.day} 天${run.isFinished ? ' · 已结束' : ''} · 已打 ${faced} 天 PvP${pendingTag}`;
   }
 
   function renderExportSources() {
@@ -3152,7 +3300,7 @@
     for (const o of opts) {
       const radio = h('input', { type: 'radio', name: 'exportSource', value: o.value, disabled: !o.ok, checked: firstOk === o });
       radio.addEventListener('change', updateExportScopeAvailability);
-      group.appendChild(h('label', { class: `radio-card ${o.ok ? '' : 'disabled'}`, dataset: { faced: o.run ? String((o.run.facedDays || []).length) : '0' } },
+      group.appendChild(h('label', { class: `radio-card ${o.ok ? '' : 'disabled'}`, dataset: { faced: String(runGhostCount(o.run)) } },
         radio, h('span', { class: 'rc-title', text: o.title }), h('span', { class: 'rc-desc', text: o.desc })));
     }
     $('btnExport').disabled = !firstOk;
@@ -3237,6 +3385,30 @@
     box.appendChild(h('p', { class: 'muted small-note', text: '朋友在游戏主菜单点「分享码」粘贴就行，也可以在这个网页的「分享码」页导入。' }));
   }
 
+  /** 从分享文本/文件中提取分享码（兼容多行折行的 BZR1: 长码与短码 BZ-XXXX-XXXX）。 */
+  function extractShareCodeFromText(text) {
+    const lines = String(text || '').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const idx = lines[i].indexOf('BZR1:');
+      if (idx < 0) continue;
+      const head = lines[i].slice(idx);
+      const hm = /^BZR1:[A-Za-z0-9_\-]+/.exec(head);
+      if (!hm) continue;
+      let code = hm[0];
+      // 若 BZR1 段落位于行尾（后续无说明文字），拼接后续纯 Base64Url 折行
+      if (head.slice(code.length).trim() === '') {
+        for (let j = i + 1; j < lines.length; j++) {
+          const seg = lines[j].trim();
+          if (!seg || !/^[A-Za-z0-9_\-]+$/.test(seg)) break;
+          code += seg;
+        }
+      }
+      return code;
+    }
+    const mShort = /BZ-[A-Z0-9]{4}-[A-Z0-9]{4}/i.exec(text);
+    return mShort ? mShort[0].toUpperCase() : '';
+  }
+
   /** 从分享文件导入：读出文本放进输入框，直接识别。 */
   function importFromFile() {
     const inp = h('input', { type: 'file', accept: '.txt,.bzr,text/plain', style: { display: 'none' } });
@@ -3247,9 +3419,9 @@
       if (f.size > 400 * 1024) { toast('这个文件太大了，不像是分享文件', 'err'); return; }
       try {
         const text = (await f.text()).trim();
-        const m = /BZR1:[A-Za-z0-9_\-]+|BZ-[A-Z0-9]{4}-[A-Z0-9]{4}/.exec(text);
-        if (!m) { toast('这个文件里没有找到分享码', 'err'); return; }
-        $('importInput').value = m[0];
+        const found = extractShareCodeFromText(text);
+        if (!found) { toast('这个文件里没有找到分享码', 'err'); return; }
+        $('importInput').value = found;
         doImportPreview();
       } catch (e) {
         showError(e, '读取文件失败');
@@ -3438,6 +3610,7 @@
     $('calSeed').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') previewCalendar(); });
     $('btnAddCond').addEventListener('click', () => { if (state.finder.conds.length < 5) { state.finder.conds.push(newCond()); renderConds(); } });
     $('findHero').addEventListener('change', () => { state.finder.conds = [newCond()]; renderConds(); });
+    $('findUseRules').addEventListener('change', () => { syncFinderConditionsWithEvents(); });
     $('btnFindStart').addEventListener('click', () => startFinder(null));
     $('btnFindStop').addEventListener('click', stopFinder);
 

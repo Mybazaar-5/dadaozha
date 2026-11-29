@@ -13,6 +13,7 @@ namespace BazaarLauncher;
 internal static class TournamentPresetStore
 {
     internal const int SlotCount = 3;
+    internal const int CurrentSchemaVersion = 2;
 
     internal sealed class PresetSlot
     {
@@ -25,6 +26,7 @@ internal static class TournamentPresetStore
     internal sealed class StoreData
     {
         [JsonProperty("version")] public int Version { get; set; } = 1;
+        [JsonProperty("schemaVersion")] public int SchemaVersion { get; set; } = 0;
         [JsonProperty("lastTournamentRules")] public CustomRunRuleSet LastTournamentRules { get; set; }
         [JsonProperty("lastUpdatedAtUtc")] public string LastUpdatedAtUtc { get; set; } = "";
         [JsonProperty("presets")] public List<PresetSlot> Presets { get; set; } = new();
@@ -208,8 +210,64 @@ internal static class TournamentPresetStore
         if (_cached != null) return;
 
         StoreData loaded = TryReadStoreFile(FilePath) ?? TryReadStoreFile(FilePath + ".bak");
-        _cached = loaded ?? new StoreData();
+        bool loadedFromDisk = loaded != null;
+        _cached = loaded ?? new StoreData { SchemaVersion = CurrentSchemaVersion };
         NormalizeStore(_cached);
+
+        if (loadedFromDisk && _cached.SchemaVersion < CurrentSchemaVersion)
+        {
+            bool migrated = MigrateStoreToCurrentSchemaLocked(_cached);
+            _cached.SchemaVersion = CurrentSchemaVersion;
+            if (migrated)
+            {
+                _cached.LastUpdatedAtUtc = DateTime.UtcNow.ToString("O");
+            }
+            SaveToDiskLocked();
+        }
+        else if (_cached.SchemaVersion < CurrentSchemaVersion)
+        {
+            _cached.SchemaVersion = CurrentSchemaVersion;
+        }
+    }
+
+    /// <summary>SchemaVersion 2 一次性迁移：将旧版官方默认初始经验 3 归正为 2，防止老房主开赛推送脏规则。</summary>
+    private static bool MigrateStoreToCurrentSchemaLocked(StoreData data)
+    {
+        if (data == null) return false;
+        bool changed = false;
+
+        if (MigrateLegacyStartingExperienceV2(data.LastTournamentRules))
+        {
+            changed = true;
+        }
+
+        if (data.Presets != null)
+        {
+            foreach (var slot in data.Presets)
+            {
+                if (MigrateLegacyStartingExperienceV2(slot?.Rules))
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    private static bool MigrateLegacyStartingExperienceV2(CustomRunRuleSet rules)
+    {
+        if (rules == null) return false;
+        string pid = string.IsNullOrWhiteSpace(rules.PresetId) ? "PureOfficial" : rules.PresetId.Trim();
+        if ((string.Equals(pid, "PureOfficial", StringComparison.OrdinalIgnoreCase)
+             || string.Equals(pid, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase))
+            && rules.StartingExperience == 3)
+        {
+            rules.StartingExperience = 2;
+            NormalizeTournamentFlags(rules);
+            return true;
+        }
+        return false;
     }
 
     private static StoreData TryReadStoreFile(string path)

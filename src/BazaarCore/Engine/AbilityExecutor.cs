@@ -2045,7 +2045,18 @@ public static class AbilityExecutor
                                 IsSkillSource = sourceCard.Template.Type == "Skill"
                             });
                             ctx.OnCardUpgraded?.Invoke(cardOwner, card);
-                            DispatchDetailed(ctx, "TTriggerOnCardUpgraded", cardOwner, sourceCard, card, cardOwner);
+                            // P0-2：官方 TTriggerOnCardUpgraded 的 TriggerSource 指向被升级卡 card 本身（供 ATM/Alembic/Quicksilver 等 16 张卡的前置条件匹配），
+                            // 同时隔离融合升阶标记，避免二合一升级级联触发他卡 TActionCardUpgrade 时误拦截 ExcludeFusion 触发器。
+                            bool prevIsFusionUpgrade = ctx.IsFusionUpgrade;
+                            ctx.IsFusionUpgrade = false;
+                            try
+                            {
+                                DispatchDetailed(ctx, "TTriggerOnCardUpgraded", cardOwner, card, card, cardOwner);
+                            }
+                            finally
+                            {
+                                ctx.IsFusionUpgrade = prevIsFusionUpgrade;
+                            }
 
                             var (srcEnch, srcLayer) = sourceCard.GetEffectiveEnchantmentLayer();
                             if (inheritEnchantment
@@ -2082,13 +2093,14 @@ public static class AbilityExecutor
                 }
 
                 case "TActionCardAddTagsList":
-                    if (action.Tags != null)
+                    if (action.Tags != null && action.Tags.Count > 0)
                     {
                         var tagDuration = ResolveDurationTarget(action.Duration, ctx.Scope);
                         foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
                         {
                             foreach (var t in action.Tags)
                                 card.AddTag(t, tagDuration);
+                            ctx.OnBoardTopologyChanged?.Invoke(TargetResolver.FindOwner(card, ctx), card);
                         }
                     }
                     return true;
@@ -2122,12 +2134,16 @@ public static class AbilityExecutor
                                     }
                                 }
                             }
+                            bool addedAnyTag = false;
                             for (int i = 0; i < cnt && candidates.Count > 0; i++)
                             {
                                 int idx = ctx.Rng.Next(candidates.Count);
                                 card.AddTag(candidates[idx], tagDuration);
                                 candidates.RemoveAt(idx);
+                                addedAnyTag = true;
                             }
+                            if (addedAnyTag)
+                                ctx.OnBoardTopologyChanged?.Invoke(TargetResolver.FindOwner(card, ctx), card);
                         }
                     }
                     return true;
@@ -2137,10 +2153,14 @@ public static class AbilityExecutor
                     var tagDuration = ResolveDurationTarget(action.Duration, ctx.Scope);
                     var sources = action.Source != null ? ResolveActionTargets(action.Source, ctx) : [sourceCard];
                     var tags = sources.SelectMany(s => s.GetAllTags()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                    foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
+                    if (tags.Count > 0)
                     {
-                        foreach (var t in tags)
-                            card.AddTag(t, tagDuration);
+                        foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
+                        {
+                            foreach (var t in tags)
+                                card.AddTag(t, tagDuration);
+                            ctx.OnBoardTopologyChanged?.Invoke(TargetResolver.FindOwner(card, ctx), card);
+                        }
                     }
                     return true;
                 }
@@ -2154,6 +2174,7 @@ public static class AbilityExecutor
                         {
                             foreach (var t in action.Tags)
                                 card.RemoveTag(t, tagDuration);
+                            ctx.OnBoardTopologyChanged?.Invoke(TargetResolver.FindOwner(card, ctx), card);
                         }
                     }
                     return true;
@@ -2163,10 +2184,14 @@ public static class AbilityExecutor
                     var tagDuration = ResolveDurationTarget(action.Duration, ctx.Scope);
                     var sources = action.Source != null ? ResolveActionTargets(action.Source, ctx) : [sourceCard];
                     var tags = sources.SelectMany(s => s.GetAllTags()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                    foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
+                    if (tags.Count > 0)
                     {
-                        foreach (var t in tags)
-                            card.RemoveTag(t, tagDuration);
+                        foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
+                        {
+                            foreach (var t in tags)
+                                card.RemoveTag(t, tagDuration);
+                            ctx.OnBoardTopologyChanged?.Invoke(TargetResolver.FindOwner(card, ctx), card);
+                        }
                     }
                     return true;
                 }
@@ -2232,7 +2257,9 @@ public static class AbilityExecutor
                         {
                             continue;
                         }
-                        var transformCtx = ctx.WithCards(card, sourceCard, card);
+                        var owner = TargetResolver.FindOwner(card, ctx);
+                        // P0-3：保留原触发上下文 TriggerSourceCard/TriggerTargetCard（修复 Grabinator 复制被摧毁敌方目标时被强行覆写为自身）
+                        var transformCtx = ctx.WithCards(card, ctx.TriggerSourceCard ?? sourceCard, ctx.TriggerTargetCard ?? card);
                         bool prevIncludeDisabled = ctx.ActiveExecution.IncludeDisabledTargets;
                         if (allowDisabledTargets)
                             ctx.ActiveExecution.IncludeDisabledTargets = true;
@@ -2243,7 +2270,9 @@ public static class AbilityExecutor
                             replacements = SpawnTransformReplacements(
                                 action.SpawnContext,
                                 transformCtx,
-                                isRandomTransform && !IsLegendaryCard(card) && !allowLegendarySpawn);
+                                isRandomTransform && !IsLegendaryCard(card) && !allowLegendarySpawn,
+                                owner,
+                                disableEnchInherit);
                         }
                         finally
                         {
@@ -2251,7 +2280,6 @@ public static class AbilityExecutor
                         }
                         if (replacements.Count == 0) continue;
 
-                        var owner = TargetResolver.FindOwner(card, ctx);
                         // P0-05：链式变形防洗白——原卡若本身已是临时衍生卡，则任意后续变形（即使 Duration == null）均强制维持临时态，绝不写入 TransformReplacementTemplateId
                         bool effectiveIsTemporary = isTemporary || card.IsCombatTemporary;
                         DurationTarget effectiveTransformDuration = card.IsCombatTemporary ? DurationTarget.Combat : durationTarget;
@@ -2434,7 +2462,7 @@ public static class AbilityExecutor
                             });
                         }
 
-                        // 执行被变形源卡自带的 Transform.Abilities 与动作节点自带的 action.Abilities（D1-P2-01）
+                        // 执行被变形源卡自带的 Transform.Abilities 与动作节点自带的 action.Abilities（D1-P2-01 + P1-2 WorksIn 校验与完整上下文透传）
                         bool hasTemplateTransformAb = card.Template.Transform?.Abilities is { Count: > 0 };
                         bool hasActionTransformAb = action.Abilities is { Count: > 0 };
                         if (hasTemplateTransformAb || hasActionTransformAb)
@@ -2454,14 +2482,56 @@ public static class AbilityExecutor
                                     SelfCard = replacement,
                                     TriggerSourceCard = sourceCard,
                                     TriggerTargetCard = replacement,
-                                    OnCardSpawned = ctx.OnCardSpawned,
-                                    OnCardEnchanted = ctx.OnCardEnchanted,
-                                    OnCardUpgraded = ctx.OnCardUpgraded,
-                                    OnCardTransformed = ctx.OnCardTransformed,
-                                    OnBoardTopologyChanged = ctx.OnBoardTopologyChanged,
-                                    OnDetailedTriggeredEvent = ctx.OnDetailedTriggeredEvent,
-                                    OnCardTriggeredEvent = ctx.OnCardTriggeredEvent,
+                                    LastAttributeChangeDelta = ctx.LastAttributeChangeDelta,
+                                    IsFusionUpgrade = ctx.IsFusionUpgrade,
+                                    SelectionCards = ctx.SelectionCards,
+                                    ExtremeCandidatePool = ctx.ExtremeCandidatePool,
+                                    CombatBonusCritChance = ctx.CombatBonusCritChance,
+                                    CombatCritPercentMultiplierOverride = ctx.CombatCritPercentMultiplierOverride,
+                                    ArchetypeResolver = ctx.ArchetypeResolver,
+                                    CustomRules = ctx.CustomRules,
+                                    ActiveExecution = ctx.ActiveExecution,
+                                    OnDealCardsToSelection = ctx.OnDealCardsToSelection,
+                                    OnDealCardsToSelectionWithRules = ctx.OnDealCardsToSelectionWithRules,
+                                    OnRerollEncounter = ctx.OnRerollEncounter,
+                                    OnRerollEncounterWithCount = ctx.OnRerollEncounterWithCount,
+                                    OnExitSelection = ctx.OnExitSelection,
                                     EmitCombatEvent = ctx.EmitCombatEvent,
+                                    OnCardTriggeredEvent = ctx.OnCardTriggeredEvent,
+                                    OnDetailedTriggeredEvent = ctx.OnDetailedTriggeredEvent,
+                                    OnDamageApplied = ctx.OnDamageApplied,
+                                    OnShieldApplied = ctx.OnShieldApplied,
+                                    OnShieldAppliedWithCrit = ctx.OnShieldAppliedWithCrit,
+                                    OnBurnApplied = ctx.OnBurnApplied,
+                                    OnBurnAppliedWithCrit = ctx.OnBurnAppliedWithCrit,
+                                    OnPoisonApplied = ctx.OnPoisonApplied,
+                                    OnPoisonAppliedWithCrit = ctx.OnPoisonAppliedWithCrit,
+                                    OnHealApplied = ctx.OnHealApplied,
+                                    OnHealAppliedWithCrit = ctx.OnHealAppliedWithCrit,
+                                    OnReviveHealApplied = ctx.OnReviveHealApplied,
+                                    OnRegenApplied = ctx.OnRegenApplied,
+                                    OnRegenAppliedWithCrit = ctx.OnRegenAppliedWithCrit,
+                                    OnHasteApplied = ctx.OnHasteApplied,
+                                    OnSlowApplied = ctx.OnSlowApplied,
+                                    OnFreezeApplied = ctx.OnFreezeApplied,
+                                    OnChargeApplied = ctx.OnChargeApplied,
+                                    OnActionCostSpent = ctx.OnActionCostSpent,
+                                    OnForceUseRequested = ctx.OnForceUseRequested,
+                                    OnBeginSandstormRequested = ctx.OnBeginSandstormRequested,
+                                    OnQuestCompleted = ctx.OnQuestCompleted,
+                                    OnQuestUpdated = ctx.OnQuestUpdated,
+                                    OnTimedCardAttributeModifierApplied = ctx.OnTimedCardAttributeModifierApplied,
+                                    OnTimedPlayerAttributeModifierApplied = ctx.OnTimedPlayerAttributeModifierApplied,
+                                    OnTimedCardAttributeModifierWithTokenApplied = ctx.OnTimedCardAttributeModifierWithTokenApplied,
+                                    OnTimedPlayerAttributeModifierWithTokenApplied = ctx.OnTimedPlayerAttributeModifierWithTokenApplied,
+                                    OnCardSpawned = ctx.OnCardSpawned,
+                                    OnCardTransformed = ctx.OnCardTransformed,
+                                    OnCardTransformBatch = ctx.OnCardTransformBatch,
+                                    OnCardDestroyed = ctx.OnCardDestroyed,
+                                    OnCardUpgraded = ctx.OnCardUpgraded,
+                                    OnCardEnchanted = ctx.OnCardEnchanted,
+                                    OnBoardTopologyChanged = ctx.OnBoardTopologyChanged,
+                                    OnBeforeCardStateChange = ctx.OnBeforeCardStateChange,
                                     OnUnknownRuleType = ctx.OnUnknownRuleType
                                 };
                             if (hasTemplateTransformAb)
@@ -2469,6 +2539,8 @@ public static class AbilityExecutor
                                 foreach (var tAb in card.Template.Transform!.Abilities!.Values)
                                 {
                                     if (tAb.Action == null) continue;
+                                    if (!IsWorksInAllowed(tAb.WorksIn, ctx.Scope))
+                                        continue;
                                     if (!ValueAndConditionEvaluator.EvaluatePrerequisites(tAb.Prerequisites, tExecCtx))
                                         continue;
                                     ExecuteAction(tAb.Action, replacement, tExecCtx);
@@ -2479,6 +2551,8 @@ public static class AbilityExecutor
                                 foreach (var aAb in action.Abilities!.Values)
                                 {
                                     if (aAb.Action == null) continue;
+                                    if (!IsWorksInAllowed(aAb.WorksIn, ctx.Scope))
+                                        continue;
                                     if (!ValueAndConditionEvaluator.EvaluatePrerequisites(aAb.Prerequisites, tExecCtx))
                                         continue;
                                     ExecuteAction(aAb.Action, replacement, tExecCtx);
@@ -2648,7 +2722,19 @@ public static class AbilityExecutor
                     List<CardInstance> spawned;
                     if (ignoreSpace)
                     {
-                        spawned = SpawnQueryEngine.SpawnCards(effectiveSpawnCtx, spawnCtx, defaultCountOverride: defaultSpawnLimit);
+                        spawned = SpawnQueryEngine.SpawnCards(
+                            effectiveSpawnCtx,
+                            spawnCtx,
+                            defaultCountOverride: defaultSpawnLimit,
+                            ownedMaxTiers: null,
+                            validAssetIds: null,
+                            archetypeResolver: null,
+                            rules: null,
+                            maxItemSlotWidthProvider: null,
+                            spawnAppliesTiny: false,
+                            tryAcceptCard: null,
+                            defaultInheritTier: false,
+                            defaultAllowPlayerDuplicates: true);
                         foreach (var c in spawned)
                             TryFinalizeAndPlaceSpawned(c);
                     }
@@ -2665,16 +2751,18 @@ public static class AbilityExecutor
                             rules: null,
                             maxItemSlotWidthProvider: () => GetMaxFitItemSlotWidth(receiver),
                             spawnAppliesTiny: spawnsTiny,
-                            tryAcceptCard: TryFinalizeAndPlaceSpawned);
+                            tryAcceptCard: TryFinalizeAndPlaceSpawned,
+                            defaultInheritTier: false,
+                            defaultAllowPlayerDuplicates: true);
                     }
 
-                    var trackedSpawned = addedSpawned.Count > 0 ? addedSpawned : spawned;
-                    if (trackedSpawned.Count > 0)
+                    if (addedSpawned.Count > 0)
                     {
                         LastSpawnedCardsMap.Remove(ctx.ActiveExecution);
-                        LastSpawnedCardsMap.Add(ctx.ActiveExecution, trackedSpawned);
+                        LastSpawnedCardsMap.Add(ctx.ActiveExecution, addedSpawned);
+                        return true;
                     }
-                    return true;
+                    return false;
                 }
 
                 case "TActionGameDealCards":
@@ -3363,14 +3451,47 @@ public static class AbilityExecutor
         return false;
     }
 
-    private static List<CardInstance> SpawnTransformReplacements(RuleNode spawnContext, RuleExecutionContext transformCtx, bool avoidLegendary)
+    private static bool IsWorksInAllowed(string? worksIn, RuleScope scope)
+    {
+        if (string.IsNullOrWhiteSpace(worksIn)) return true;
+        if (worksIn.Equals("OutOfCombatOnly", StringComparison.OrdinalIgnoreCase))
+            return scope == RuleScope.OutOfCombat;
+        if (worksIn.Equals("CombatOnly", StringComparison.OrdinalIgnoreCase))
+            return scope == RuleScope.InCombat;
+        return true;
+    }
+
+    private static List<CardInstance> SpawnTransformReplacements(
+        RuleNode spawnContext,
+        RuleExecutionContext transformCtx,
+        bool avoidLegendary,
+        PlayerState dedupOwner,
+        bool disableEnchInherit)
     {
         int? defaultOverride = HasExplicitSpawnLimit(spawnContext) ? null : 1;
         int attempts = avoidLegendary ? 6 : 1;
         List<CardInstance>? fallback = null;
         for (int i = 0; i < attempts; i++)
         {
-            var spawned = SpawnQueryEngine.SpawnCards(spawnContext, transformCtx, defaultOverride);
+            // 官方转化（Catalyst / Alembic / Potion Distillery / Echo Crystal / Mirror 等）在未显式声明
+            // TSpawnBehaviorInheritTier(Inherits=false) / ForceNative / 固定 Tier 时，默认继承被转化原卡的当前品阶；
+            // 随机查询变形排除原卡自身、按被变形卡归属方去重，并在允许附魔继承时优先继承原卡兼容附魔（修复 Fairy Statue 覆盖原附魔）。
+            var spawned = SpawnQueryEngine.SpawnCards(
+                spawnContext,
+                transformCtx,
+                defaultOverride,
+                ownedMaxTiers: null,
+                validAssetIds: null,
+                archetypeResolver: null,
+                rules: null,
+                maxItemSlotWidthProvider: null,
+                spawnAppliesTiny: false,
+                tryAcceptCard: null,
+                defaultInheritTier: true,
+                defaultAllowPlayerDuplicates: false,
+                excludeSelfTemplateOnTransform: true,
+                dedupOwnerOverride: dedupOwner,
+                defaultInheritEnchantment: !disableEnchInherit);
             if (spawned.Count == 0) return fallback ?? [];
             if (!avoidLegendary || spawned.All(c => c.Template.DefaultTier != CardTier.Legendary))
                 return spawned;

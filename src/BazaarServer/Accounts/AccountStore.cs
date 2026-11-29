@@ -70,6 +70,7 @@ public sealed class AccountStore : IDisposable
     private readonly ConcurrentDictionary<string, LoginFailureWindow> _loginFailureWindows = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lock = new();
     private readonly Timer _accountSaveTimer;
+    private int _accountSaveTimerArmed;
     private long _accountSaveErrorCount;
     private int _disposed;
 
@@ -244,7 +245,10 @@ public sealed class AccountStore : IDisposable
             }
 
             // 阶段 2：完全无锁执行限流与 PBKDF2（120k~180k 轮，允许全服并发，不阻塞登录与其他账号操作）
+            // P0-6：新注册建号（existingAcc == null）只要传入非空合法 secret 必须无条件计算并落盘 AuthSecretHash；
+            // allowAutoBindSecret 仅限制对“已存在无口令旧账号”的静默自动绑密，杜绝邮箱/移动端注册裸奔。
             string? candidateHash = null;
+            bool shouldBindSecret = existingAcc == null || allowAutoBindSecret;
             if (hasProtection)
             {
                 if (IsLoginRateLimited(rateKey))
@@ -256,12 +260,14 @@ public sealed class AccountStore : IDisposable
                     return (false, null, null, "账号口令校验失败，请输入正确的登录口令。");
                 }
             }
-            else if (allowAutoBindSecret && !string.IsNullOrWhiteSpace(secret))
+            else if (shouldBindSecret && !string.IsNullOrWhiteSpace(secret))
             {
                 string trimmed = secret.Trim();
                 if (trimmed.Length < 4 || trimmed.Length > 128)
                     return (false, null, null, "账号口令长度需在 4 到 128 个字符之间。");
 
+                if (IsSha256Hex(trimmed))
+                    trimmed = trimmed.ToLowerInvariant();
                 candidateHash = HashSecret(trimmed);
             }
 
@@ -308,7 +314,7 @@ public sealed class AccountStore : IDisposable
                     }
                     else
                     {
-                        if (!existingAcc.HasSecretProtection && !string.IsNullOrEmpty(candidateHash))
+                        if (!existingAcc.HasSecretProtection && allowAutoBindSecret && !string.IsNullOrEmpty(candidateHash))
                         {
                             existingAcc.AuthSecretHash = candidateHash;
                             needSave = true;
@@ -342,8 +348,12 @@ public sealed class AccountStore : IDisposable
         return (false, null, null, "账号登录状态正在并发更新，请稍后重试。");
     }
 
-    /// <summary>为已登录账号设置或修改登录口令保护（无锁 PBKDF2 + CAS 提交）。</summary>
-    public (bool Ok, string? ErrorZh) SetOrUpdateSecret(Account acc, string? currentSecret, string newSecret)
+    /// <summary>为已登录账号设置或修改登录口令保护（无锁 PBKDF2 + CAS 提交，改密后吊销全部旧 RefreshToken 及其他端旧 AccessToken）。</summary>
+    public (bool Ok, string? ErrorZh) SetOrUpdateSecret(
+        Account acc,
+        string? currentSecret,
+        string newSecret,
+        string? keepCurrentAccessToken = null)
     {
         if (acc == null) return (false, "账号不存在。");
         string trimmedNew = (newSecret ?? "").Trim();
@@ -363,6 +373,8 @@ public sealed class AccountStore : IDisposable
             if (string.IsNullOrWhiteSpace(currentSecret) || !VerifySecretHash(currentSecret.Trim(), originalHash))
                 return (false, "原口令不正确，无法修改。");
         }
+        if (IsSha256Hex(trimmedNew))
+            trimmedNew = trimmedNew.ToLowerInvariant();
         string newHash = HashSecret(trimmedNew);
 
         // 阶段 3：短锁 CAS 提交
@@ -371,9 +383,15 @@ public sealed class AccountStore : IDisposable
             if (!string.Equals(acc.AuthSecretHash ?? string.Empty, originalHash, StringComparison.Ordinal))
                 return (false, "账号口令已被其他会话修改，请刷新后重试。");
             acc.AuthSecretHash = newHash;
+            acc.RefreshToken = string.Empty;
+            if (string.IsNullOrWhiteSpace(keepCurrentAccessToken))
+                acc.AccessToken = string.Empty;
         }
 
         _db.UpdateAccountSecretHash(acc.AccountId, newHash);
+        // P2 安全加固：改密后强制吊销该账号全部 30 天 RefreshToken 与其他设备的旧 AccessToken（若传入当前改密会话 AccessToken 则予以保留）
+        RevokeAllTokensForAccount(acc.AccountId, exceptRawAccessToken: null, tokenType: "refresh");
+        RevokeAllTokensForAccount(acc.AccountId, exceptRawAccessToken: keepCurrentAccessToken, tokenType: "access");
         return (true, null);
     }
 
@@ -712,6 +730,39 @@ public sealed class AccountStore : IDisposable
         return true;
     }
 
+    /// <summary>按账号批量吊销令牌（用于改密或全端下线，可按 tokenType 过滤并豁免当前会话 AccessToken）。</summary>
+    public int RevokeAllTokensForAccount(Guid accountId, string? exceptRawAccessToken = null, string? tokenType = null)
+    {
+        if (accountId == Guid.Empty) return 0;
+        string cleanExcept = StripBearerPrefix(exceptRawAccessToken);
+        string? exceptHash = string.IsNullOrWhiteSpace(cleanExcept) ? null : Fingerprint(cleanExcept);
+
+        int count = 0;
+        try
+        {
+            var revokedHashes = _db.RevokeAccountTokens(accountId, tokenType, exceptHash);
+            count = revokedHashes.Count;
+            foreach (string h in revokedHashes)
+                _tokenCache.TryRemove(h, out _);
+        }
+        catch { }
+
+        foreach (var kv in _tokenCache)
+        {
+            var entry = kv.Value;
+            if (entry.AccountId != accountId) continue;
+            if (!string.IsNullOrWhiteSpace(tokenType) &&
+                !string.Equals(entry.TokenType, tokenType, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!string.IsNullOrEmpty(exceptHash) &&
+                string.Equals(entry.TokenHash, exceptHash, StringComparison.Ordinal))
+                continue;
+            _tokenCache.TryRemove(kv.Key, out _);
+        }
+
+        return count;
+    }
+
     private void RevokeTokenHash(string hash)
     {
         _tokenCache.TryRemove(hash, out _);
@@ -896,29 +947,50 @@ public sealed class AccountStore : IDisposable
             }
         }
 
-        if (needRetrySchedule && _disposed == 0)
+        if (Volatile.Read(ref _disposed) == 0)
         {
-            try { _accountSaveTimer.Change(maxBackoffMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
+            if (needRetrySchedule)
+                ArmAccountSaveTimer(maxBackoffMs);
+            else if (!_dirtyAccounts.IsEmpty)
+                ArmAccountSaveTimer(AccountProgressSaveDebounceMs);
+        }
+    }
+
+    private void ArmAccountSaveTimer(long delayMs)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        // P1-11：仅在未 armed 时启动定时，避免高频写入不断重置延时导致全服账号防抖饿死
+        if (Interlocked.CompareExchange(ref _accountSaveTimerArmed, 1, 0) != 0)
+            return;
+        try
+        {
+            _accountSaveTimer.Change(Math.Max(50L, delayMs), Timeout.Infinite);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _accountSaveTimerArmed, 0);
         }
     }
 
     private void ScheduleAccountSaveDebounced(Account acc)
     {
         if (acc == null) return;
-        if (_disposed != 0)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             SaveAccountCore(acc);
             return;
         }
         _dirtyAccounts[acc.AccountId] = acc;
-        try { _accountSaveTimer.Change(AccountProgressSaveDebounceMs, Timeout.Infinite); } catch { }
+        ArmAccountSaveTimer(AccountProgressSaveDebounceMs);
     }
 
     private void OnAccountSaveTimer(object? _)
     {
+        // 先清零 armed 再消费，确保消费期间并发新写入的脏项可立即重新 arm，绝不漏盘
+        Interlocked.Exchange(ref _accountSaveTimerArmed, 0);
         try
         {
-            if (_disposed != 0) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
             FlushPendingAccountSaves();
         }
         catch (Exception ex)
@@ -926,6 +998,8 @@ public sealed class AccountStore : IDisposable
             // 绝对兜底：防止任何未捕获异常从 ThreadPool Timer 回调逃逸导致进程终止
             Interlocked.Increment(ref _accountSaveErrorCount);
             try { Console.Error.WriteLine($"[AccountStore][ERROR] 账号防抖定时器回调异常：{ex.Message}"); } catch { }
+            if (Volatile.Read(ref _disposed) == 0 && !_dirtyAccounts.IsEmpty)
+                ArmAccountSaveTimer(AccountProgressSaveDebounceMs);
         }
     }
 

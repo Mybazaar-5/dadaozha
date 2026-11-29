@@ -238,7 +238,7 @@ public static class GhostBoardValidator
 
     // ── 1. 卡牌目录公共工具（供 catalog/cards 与校验器共用）────────────────────
 
-    /// <summary>返回卡牌支持的所有品阶名称列表（按 Bronze → Silver → Gold → Diamond → Legendary 升序）。</summary>
+    /// <summary>返回卡牌支持的所有品阶名称列表（按 Bronze → Silver → Gold → Diamond → Legendary 升序，自动过滤低于 StartingTier 的继承基底层）。</summary>
     public static List<string> GetSupportedTiers(CardTemplate tpl)
     {
         ArgumentNullException.ThrowIfNull(tpl);
@@ -246,10 +246,23 @@ public static class GhostBoardValidator
         if (tpl.Tiers is { Count: > 0 })
         {
             var keys = new HashSet<string>(tpl.Tiers.Keys, StringComparer.OrdinalIgnoreCase);
-            foreach (string tier in PlannerCatalogConstants.TierOrder)
+            string? startTier = NormalizeTierName(tpl.StartingTier);
+            int minTierIdx = startTier != null ? Math.Max(0, PlannerCatalogConstants.GetTierIndex(startTier)) : 0;
+
+            for (int i = minTierIdx; i < PlannerCatalogConstants.TierOrder.Count; i++)
             {
+                string tier = PlannerCatalogConstants.TierOrder[i];
                 if (keys.Contains(tier))
                     result.Add(tier);
+            }
+
+            if (result.Count == 0)
+            {
+                foreach (string tier in PlannerCatalogConstants.TierOrder)
+                {
+                    if (keys.Contains(tier))
+                        result.Add(tier);
+                }
             }
         }
 
@@ -1078,7 +1091,12 @@ public static class GhostBoardValidator
             result.Warnings.Add("这一天的对手什么都没带，开局时会是一个空手对手");
 
         string powerBucket = string.IsNullOrWhiteSpace(input.PowerBucket) ? "Normal" : input.PowerBucket.Trim();
-        string source = string.IsNullOrWhiteSpace(input.Source) ? "custom" : input.Source.Trim();
+        string rawSource = string.IsNullOrWhiteSpace(input.Source) ? "custom" : input.Source.Trim();
+        // 经规划器校验与规范化的定制盘面若仍携带旧锚点来源标签（real_compass_anchor），
+        // 统一转为 "custom"（位于跨版本读时清洗豁免名单），防止玩家手改属性进局被静默回滚。
+        string source = string.Equals(rawSource, "real_compass_anchor", StringComparison.OrdinalIgnoreCase)
+            ? "custom"
+            : rawSource;
         string poolPartition = string.IsNullOrWhiteSpace(input.PoolPartition)
             ? PvpGhostPool.StandardPartition
             : input.PoolPartition.Trim();
@@ -1254,7 +1272,18 @@ public static class GhostBoardValidator
                 double baseVal = card.BaseAttributes.GetValueOrDefault(canonKey, 0.0);
                 double delta = av - baseVal;
                 if (Math.Abs(delta) > 0.001)
+                {
+                    // 兜底防污染：无分层成长时，若平铺值并非用户本次手改（editedAttributes），
+                    // 且精确命中本卡某条未完成任务分支或另一附魔的派生基线，视作切换附魔/任务后的过期快照予以丢弃，
+                    // 避免在二次校验或战斗中永久叠加进 PermanentAdd。
+                    if (!HasEditedAttributeKey(inputEditedAttrs, canonKey) &&
+                        TryGetCanonicalQuantityKey(canonKey, out _) &&
+                        IsLikelyStaleEnchantOrUncompletedQuestSnapshot(tpl, coreTier, enchantment, completedQuests, card, canonKey, av))
+                    {
+                        continue;
+                    }
                     card.PermanentAdd[canonKey] = delta;
+                }
             }
             if (hasCompletedQuests && card.PermanentAdd.Count > 0)
             {
@@ -1475,6 +1504,85 @@ public static class GhostBoardValidator
         }
 
         return (outPermAttrs, cleanAdd, cleanMult);
+    }
+
+    private static bool HasEditedAttributeKey(Dictionary<string, double>? editedAttrs, string canonKey)
+    {
+        if (editedAttrs == null || editedAttrs.Count == 0)
+            return false;
+        foreach (string rawKey in editedAttrs.Keys)
+        {
+            if (string.IsNullOrWhiteSpace(rawKey)) continue;
+            if (TryGetCanonicalQuantityKey(rawKey, out string k) && string.Equals(k, canonKey, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 检测平铺 PermanentAttributes 中的数量类属性是否为切换/清除附魔或互斥任务后残留的过期基线快照：
+    /// 1) 精确匹配本卡任意未完成任务分支（含互斥分支）带来的基线值（且与当前基线不同）；
+    /// 2) 当前形态无该基础属性（如非灼烧武器卸掉「炽热」），但数值精确匹配本卡另一附魔赋予该属性的基线值。
+    /// </summary>
+    private static bool IsLikelyStaleEnchantOrUncompletedQuestSnapshot(
+        CardTemplate tpl,
+        CardTier coreTier,
+        string? currentEnchantment,
+        List<string>? completedQuests,
+        CardInstance currentCard,
+        string canonKey,
+        int flatValue)
+    {
+        double curBase = currentCard.BaseAttributes.GetValueOrDefault(canonKey, 0.0);
+
+        if (tpl.Quests is { Count: > 0 })
+        {
+            var completedSet = completedQuests is { Count: > 0 }
+                ? new HashSet<string>(completedQuests, StringComparer.OrdinalIgnoreCase)
+                : null;
+            foreach (var group in tpl.Quests)
+            {
+                if (group?.Entries == null) continue;
+                foreach (var entry in group.Entries)
+                {
+                    if (entry == null || string.IsNullOrWhiteSpace(entry.AttributeType)) continue;
+                    if (completedSet != null && completedSet.Contains(entry.AttributeType)) continue;
+
+                    var probe = new CardInstance(tpl, coreTier, currentEnchantment, "probe_q");
+                    probe.CompletedQuests.Add(entry.AttributeType);
+                    probe.RebuildTierAndEnchantmentData();
+                    double probeBase = probe.BaseAttributes.GetValueOrDefault(canonKey, 0.0);
+                    if (Math.Abs(probeBase - curBase) > 0.001 && Math.Abs(flatValue - probeBase) <= 0.5)
+                        return true;
+                }
+            }
+        }
+
+        if (tpl.Enchantments is { Count: > 0 } && !currentCard.BaseAttributes.ContainsKey(canonKey))
+        {
+            foreach (string enchName in tpl.Enchantments.Keys)
+            {
+                if (string.IsNullOrWhiteSpace(enchName)) continue;
+                if (string.Equals(enchName, currentEnchantment, StringComparison.OrdinalIgnoreCase)) continue;
+
+                var probe = new CardInstance(tpl, coreTier, enchName, "probe_e");
+                if (completedQuests is { Count: > 0 })
+                {
+                    foreach (string qid in completedQuests)
+                        probe.CompletedQuests.Add(qid);
+                    probe.RebuildTierAndEnchantmentData();
+                }
+
+                if (probe.BaseAttributes.TryGetValue(canonKey, out double probeBase) &&
+                    Math.Abs(probeBase) > 0.001 &&
+                    Math.Abs(flatValue - probeBase) <= 0.5)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static void ApplyTargetQuantityValue(

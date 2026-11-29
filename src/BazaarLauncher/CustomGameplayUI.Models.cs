@@ -52,7 +52,7 @@ internal sealed class CustomRunRuleSet
     [JsonProperty("promptTendencyBeforeRun")] public bool PromptTendencyBeforeRun { get; set; } = true;
     [JsonProperty("startingGold")] public int StartingGold { get; set; } = 15;
     [JsonProperty("startingIncome")] public int StartingIncome { get; set; } = 5;
-    [JsonProperty("startingExperience")] public int StartingExperience { get; set; } = 3;
+    [JsonProperty("startingExperience")] public int StartingExperience { get; set; } = 2;
     [JsonProperty("startingPrestige")] public int StartingPrestige { get; set; } = 20;
     [JsonProperty("startingHealth")] public int StartingHealth { get; set; } = 300;
     [JsonProperty("startingItems")] public List<StartingItemRule> StartingItems { get; set; } = new();
@@ -136,7 +136,7 @@ internal sealed class CustomRunRuleSet
         PromptTendencyBeforeRun = promptBefore;
         StartingGold = 15;
         StartingIncome = 5;
-        StartingExperience = 3;
+        StartingExperience = 2;
         StartingPrestige = 20;
         StartingHealth = 300;
         StartingItems = new List<StartingItemRule>();
@@ -176,8 +176,8 @@ internal sealed class CustomRunRuleSet
     public void NormalizeBounds()
     {
         EnsureCollections();
-        ArchetypeWeightMultiplier = Math.Clamp(ArchetypeWeightMultiplier, 1.0, 10.0);
-        ArchetypeMultiMatchCap = Math.Clamp(ArchetypeMultiMatchCap, 1.0, 10.0);
+        ArchetypeWeightMultiplier = Math.Clamp(ArchetypeWeightMultiplier, 0.0, 10.0);
+        ArchetypeMultiMatchCap = Math.Clamp(ArchetypeMultiMatchCap, 0.0, 10.0);
         // 上限与服务端 CustomRunRuleSet.CloneNormalized 一致：以前这里放得更宽，填了也会被服务端悄悄截断
         StartingGold = Math.Clamp(StartingGold, 0, 999);
         StartingIncome = Math.Clamp(StartingIncome, 0, 200);
@@ -185,14 +185,14 @@ internal sealed class CustomRunRuleSet
         StartingPrestige = Math.Clamp(StartingPrestige, 1, 100);
         StartingHealth = Math.Clamp(StartingHealth, 50, 10000);
         PlayerCap = Math.Clamp(PlayerCap, 2, 16);
-        EndlessMaxDay = Math.Clamp(EndlessMaxDay, 15, 99);
+        EndlessMaxDay = Math.Clamp(EndlessMaxDay, 11, 99);
         CrossHeroOwnHeroBias = Math.Clamp(CrossHeroOwnHeroBias, 0.0, 1.0);
-        BossRushTotalWaves = Math.Clamp(BossRushTotalWaves, 5, 30);
+        BossRushTotalWaves = Math.Clamp(BossRushTotalWaves, 1, 30);
         ShopHighTierBonusPct = Math.Clamp(ShopHighTierBonusPct, 0.0, 100.0);
         ShopPriceMultiplier = Math.Clamp(ShopPriceMultiplier, 0.1, 5.0);
         MonsterLootBonusChoices = Math.Clamp(MonsterLootBonusChoices, 0, 5);
         MonsterLootTierBonus = Math.Clamp(MonsterLootTierBonus, 0, 3);
-        EnemyStatMultiplier = Math.Clamp(EnemyStatMultiplier, 0.25, 5.0);
+        EnemyStatMultiplier = Math.Clamp(EnemyStatMultiplier, 0.25, 10.0);
         if (CustomSeedText != null)
         {
             string s = CustomSeedText.Trim();
@@ -205,7 +205,7 @@ internal sealed class CustomRunRuleSet
         RefreshPowerFlag();
     }
 
-    /// <summary>D6-P1-02：统一预设/特殊模式本地默认值应用（修正 SandboxLab.StartingExperience=3 并清理前模式残留列表）。</summary>
+    /// <summary>D6-P1-02：统一预设/特殊模式本地默认值应用（对齐官方初始经验 2 并清理前模式残留列表）。</summary>
     public void ApplyLocalPresetDefaults(string presetId, string specialModeId)
     {
         EnsureCollections();
@@ -215,7 +215,7 @@ internal sealed class CustomRunRuleSet
         PresetId = normPreset;
         SpecialModeId = normMode;
 
-        // 切换模式/预设时清理旧模式残留词条、日期与固定种子（肉鸽词条模式保留用户当前勾选的 MutatorIds）
+        // 切换模式/预设时清理旧模式残留词条、日期、固定种子与事件分类倍率（肉鸽词条模式保留用户当前勾选的 MutatorIds）
         if (!string.Equals(normMode, "MutatorChallenge", StringComparison.OrdinalIgnoreCase))
         {
             MutatorIds.Clear();
@@ -225,12 +225,13 @@ internal sealed class CustomRunRuleSet
             DailyChallengeDate = null;
         }
         FixedRunSeed = null;
+        EncounterCategoryMultipliers.Clear();
 
         if (string.Equals(normMode, "SandboxLab", StringComparison.OrdinalIgnoreCase))
         {
             StartingGold = 999;
             StartingIncome = 100;
-            StartingExperience = 3;
+            StartingExperience = 2;
             StartingHealth = 1000;
             StartingPrestige = 99;
             SandboxFreeInfiniteReroll = true;
@@ -259,6 +260,13 @@ internal sealed class CustomRunRuleSet
             ShopPriceMultiplier = 1.0;
             EnemyStatMultiplier = 1.0;
             DisableFatesRevive = false;
+            EncounterCategoryMultipliers["PedestalEnchant"] = 1.4;
+            EncounterCategoryMultipliers["PedestalEnchantRandom"] = 1.4;
+            EncounterCategoryMultipliers["PedestalUpgrade"] = 1.4;
+            EncounterCategoryMultipliers["EventCultAndMystery"] = 1.4;
+            EncounterCategoryMultipliers["EventExpeditionAgent"] = 1.4;
+            EncounterCategoryMultipliers["EventEconomyStats"] = 1.4;
+            EncounterCategoryMultipliers["EventFreeDealTransform"] = 1.4;
             NormalizeBounds();
             return;
         }
@@ -267,7 +275,7 @@ internal sealed class CustomRunRuleSet
         {
             StartingGold = 12;
             StartingIncome = 4;
-            StartingExperience = 3;
+            StartingExperience = 2;
             StartingPrestige = 12;
             StartingHealth = 220;
             MonsterLootChooseOne = true;
@@ -277,13 +285,21 @@ internal sealed class CustomRunRuleSet
             ShopPriceMultiplier = 1.10;
             EnemyStatMultiplier = 1.25;
             DisableFatesRevive = false;
+            EncounterCategoryMultipliers["PedestalEnchant"] = 1.6;
+            EncounterCategoryMultipliers["PedestalEnchantRandom"] = 1.6;
+            EncounterCategoryMultipliers["PedestalUpgrade"] = 1.6;
+            EncounterCategoryMultipliers["EventCultAndMystery"] = 1.6;
+            EncounterCategoryMultipliers["EventExpeditionAgent"] = 1.6;
+            EncounterCategoryMultipliers["EventEconomyStats"] = 1.6;
+            EncounterCategoryMultipliers["EventFreeDealTransform"] = 1.6;
+            EncounterCategoryMultipliers["Monsters"] = 1.25;
             NormalizeBounds();
             return;
         }
 
         StartingGold = 15;
         StartingIncome = 5;
-        StartingExperience = 3;
+        StartingExperience = 2;
         StartingPrestige = 20;
         StartingHealth = 300;
         MonsterLootChooseOne = true;
@@ -308,13 +324,15 @@ internal sealed class CustomRunRuleSet
             // 与服务端一致：种子 / 对手剧本不算改强度，只有 Mod 自定义模式算
             return true;
         }
-        if (StartingGold != 15 || StartingIncome != 5 || StartingExperience != 3
+        if (StartingGold != 15 || StartingIncome != 5 || StartingExperience != 2
             || StartingPrestige != 20 || StartingHealth != 300
             || Math.Abs(ShopHighTierBonusPct) > 1e-6
             || Math.Abs(ShopPriceMultiplier - 1.0) > 1e-6
             || MonsterLootBonusChoices != 0
             || MonsterLootTierBonus != 0
             || Math.Abs(EnemyStatMultiplier - 1.0) > 1e-6
+            || Math.Abs(ArchetypeWeightMultiplier - 2.0) > 0.01
+            || Math.Abs(ArchetypeMultiMatchCap - 3.0) > 0.01
             || DisableFatesRevive)
         {
             return true;
@@ -619,7 +637,7 @@ internal sealed partial class CustomGameplayUI
     {
         public string GoldText = "15";
         public string IncomeText = "5";
-        public string ExperienceText = "3";
+        public string ExperienceText = "2";
         public string PrestigeText = "20";
         public string HealthText = "300";
 
@@ -710,7 +728,7 @@ internal sealed partial class CustomGameplayUI
             tags.Add($"流派倾向×{archCount}");
         }
 
-        if (rules.StartingGold != 15 || rules.StartingIncome != 5 || rules.StartingExperience != 3
+        if (rules.StartingGold != 15 || rules.StartingIncome != 5 || rules.StartingExperience != 2
             || rules.StartingPrestige != 20 || rules.StartingHealth != 300)
         {
             tags.Add("开局预设");
@@ -745,6 +763,8 @@ internal sealed partial class CustomGameplayUI
             || Math.Abs(rules.ShopHighTierBonusPct) > 0.01
             || Math.Abs(rules.ShopPriceMultiplier - 1.0) > 0.01
             || Math.Abs(rules.EnemyStatMultiplier - 1.0) > 0.01
+            || Math.Abs(rules.ArchetypeWeightMultiplier - 2.0) > 0.01
+            || Math.Abs(rules.ArchetypeMultiMatchCap - 3.0) > 0.01
             || rules.DisableFatesRevive)
         {
             tags.Add("进阶调参");

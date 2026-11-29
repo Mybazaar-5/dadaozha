@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using BazaarGameShared.Domain.Core.Types;
 using BazaarLauncher.Core;
 using HarmonyLib;
 using UnityEngine;
@@ -50,11 +51,82 @@ internal static class Unlocker
     private static bool _hero8SoLogged;
     private static bool _hero8SkinLogged;
 
+    // 性能优化：缓存 Hero8 枚举值与反射成员句柄，并按实例引用早退，彻底消除热路径 object[] __args 与 ToString() 分配
+    private static bool _hero8MetaInitialized;
+    private static bool _hasHero8Enum;
+    private static EHero _hero8Enum;
+    private static object _hero8EnumBoxed;
+    private static FieldInfo _hmLookupField;
+    private static FieldInfo _hmObjectsField;
+    private static Type _cachedHeroSoType;
+    private static PropertyInfo _heroSoHeroProp;
+    private static FieldInfo _cmDefaultHeroSkinsField;
+    private static Type _cmSkinEntryType;
+    private static FieldInfo _cmSkinEntryHeroField;
+    private static FieldInfo _cmSkinEntrySkinField;
+    private static PropertyInfo _prefsDataProp;
+    private static PropertyInfo _prefsExclProp;
+    private static MethodInfo _prefsSetExclMethod;
+    private static object _hero8SoInjectedHm;
+    private static object _hero8SkinInjectedCm;
+
+    private static void EnsureHero8ReflectionMeta()
+    {
+        if (_hero8MetaInitialized) return;
+        _hero8MetaInitialized = true;
+
+        if (Enum.IsDefined(typeof(EHero), "Hero8"))
+        {
+            _hero8Enum = (EHero)Enum.Parse(typeof(EHero), "Hero8", ignoreCase: false);
+            _hero8EnumBoxed = _hero8Enum;
+            _hasHero8Enum = true;
+        }
+
+        Type hmType = GameInspector.FindTypeSafe("TheBazaar.HeroManager");
+        if (hmType != null)
+        {
+            _hmLookupField = hmType.GetField("_heroDataLookup", BindingFlags.NonPublic | BindingFlags.Instance);
+            _hmObjectsField = hmType.GetField("_heroDataObjects", BindingFlags.NonPublic | BindingFlags.Instance);
+        }
+
+        _cachedHeroSoType = GameInspector.FindTypeSafe("TheBazaar.HeroSO");
+        if (_cachedHeroSoType != null)
+        {
+            _heroSoHeroProp = _cachedHeroSoType.GetProperty("Hero", BindingFlags.Public | BindingFlags.Instance);
+        }
+
+        Type cmType = GameInspector.FindTypeSafe("TheBazaar.CollectionManager");
+        if (cmType != null)
+        {
+            _cmDefaultHeroSkinsField = cmType.GetField("defaultHeroSkins", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            _cmSkinEntryType = _cmDefaultHeroSkinsField?.FieldType.GetElementType();
+            if (_cmSkinEntryType != null)
+            {
+                _cmSkinEntryHeroField = _cmSkinEntryType.GetField("hero", BindingFlags.Public | BindingFlags.Instance);
+                _cmSkinEntrySkinField = _cmSkinEntryType.GetField("skin", BindingFlags.Public | BindingFlags.Instance);
+            }
+        }
+
+        Type prefsType = GameInspector.FindTypeSafe("PlayerPreferences");
+        if (prefsType != null)
+        {
+            _prefsDataProp = prefsType.GetProperty("Data", BindingFlags.Public | BindingFlags.Static);
+            Type prefsDataType = _prefsDataProp?.PropertyType;
+            if (prefsDataType != null)
+            {
+                _prefsExclProp = prefsDataType.GetProperty("HeroesExcludedFromRandom", BindingFlags.Public | BindingFlags.Instance);
+                _prefsSetExclMethod = prefsDataType.GetMethod("SetHeroExcludedFromRandom", new[] { typeof(EHero), typeof(bool) });
+            }
+        }
+    }
+
     internal static void ResetAppliedFlag()
     {
         _applied = false;
         _hero8SoLogged = false;
         _hero8SkinLogged = false;
+        _hero8SoInjectedHm = null;
+        _hero8SkinInjectedCm = null;
         ReleaseTrackedAddressableHandles();
     }
 
@@ -67,7 +139,9 @@ internal static class Unlocker
 
         // 藏品 / 皮肤 / 装扮 / 英雄所有权白名单判定（去除与 NoSteam 重复项和已不存在类型，严格跳过 out/ref 参数方法）
         var returnTrueHook = AccessTools.Method(typeof(Unlocker), nameof(ReturnTrue));
-        var ownsHeroHook = AccessTools.Method(typeof(Unlocker), nameof(OwnsPlayableHeroPrefix));
+        var ownsHeroEnumHook = AccessTools.Method(typeof(Unlocker), nameof(OwnsPlayableHeroByEnumPrefix));
+        var ownsHeroStringHook = AccessTools.Method(typeof(Unlocker), nameof(OwnsPlayableHeroByStringPrefix));
+        var ownsHeroFallbackHook = AccessTools.Method(typeof(Unlocker), nameof(OwnsPlayableHeroPrefix));
 
         foreach (var typeName in new[]
         {
@@ -92,7 +166,17 @@ internal static class Unlocker
                 string n = m.Name;
                 if (typeName == "TheBazaar.HeroManager" && n == "OwnsHero")
                 {
-                    if (patcher.TryPatchMethod(m, prefix: ownsHeroHook, label: "HeroManager.OwnsHero"))
+                    ParameterInfo[] ps = m.GetParameters();
+                    MethodInfo selectedOwnsHook = ownsHeroFallbackHook;
+                    if (ps.Length > 0 && ps[0].ParameterType == typeof(EHero))
+                    {
+                        selectedOwnsHook = ownsHeroEnumHook;
+                    }
+                    else if (ps.Length > 0 && ps[0].ParameterType == typeof(string))
+                    {
+                        selectedOwnsHook = ownsHeroStringHook;
+                    }
+                    if (patcher.TryPatchMethod(m, prefix: selectedOwnsHook, label: "HeroManager.OwnsHero"))
                     {
                         patched++;
                     }
@@ -321,8 +405,7 @@ internal static class Unlocker
 
         if (hmType != null)
         {
-            // 精确锁定 HeroManager.TryGetHeroSO 的两个重载签名：(EHero, out HeroSO) 与 (string, out HeroSO)
-            var tryGetPrefix = AccessTools.Method(typeof(Unlocker), nameof(HeroManagerTryGetHeroSOPrefix));
+            // 精确锁定 HeroManager.TryGetHeroSO 的两个重载签名：(EHero, out HeroSO) 与 (string, out HeroSO)，零装箱/零 object[] 分配
             if (heroEnumType != null && heroSoType != null)
             {
                 Type heroSoByRef = heroSoType.MakeByRefType();
@@ -330,7 +413,7 @@ internal static class Unlocker
                         hmType,
                         "TryGetHeroSO",
                         new[] { heroEnumType, heroSoByRef },
-                        prefix: tryGetPrefix,
+                        prefix: AccessTools.Method(typeof(Unlocker), nameof(HeroManagerTryGetHeroSOByEnumPrefix)),
                         label: "HeroManager.TryGetHeroSO(EHero, out HeroSO)"))
                 {
                     count++;
@@ -340,7 +423,7 @@ internal static class Unlocker
                         hmType,
                         "TryGetHeroSO",
                         new[] { typeof(string), heroSoByRef },
-                        prefix: tryGetPrefix,
+                        prefix: AccessTools.Method(typeof(Unlocker), nameof(HeroManagerTryGetHeroSOByStringPrefix)),
                         label: "HeroManager.TryGetHeroSO(string, out HeroSO)"))
                 {
                     count++;
@@ -366,26 +449,40 @@ internal static class Unlocker
             }
         }
 
-        // CollectionManager：彻底移除历史上不存在的 Awake / Start 2 处死补丁，仅精确挂钩实际存在的两个默认皮肤入口
+        // CollectionManager：精确匹配参数类型，优先挂载零装箱 EHero 前缀
         var cmType = AccessTools.TypeByName("TheBazaar.CollectionManager");
         if (cmType != null)
         {
-            if (patcher.TryPatch(
-                    cmType,
-                    "GetDefaultHeroSkin",
-                    prefix: AccessTools.Method(typeof(Unlocker), nameof(CollectionManagerGetDefaultHeroSkinPrefix)),
-                    label: "CollectionManager.GetDefaultHeroSkin"))
+            var getDefaultHeroSkinMethod = AccessTools.Method(cmType, "GetDefaultHeroSkin");
+            if (getDefaultHeroSkinMethod != null)
             {
-                count++;
+                ParameterInfo[] ps = getDefaultHeroSkinMethod.GetParameters();
+                MethodInfo skinPrefix = (ps.Length > 0 && ps[0].ParameterType == typeof(EHero))
+                    ? AccessTools.Method(typeof(Unlocker), nameof(CollectionManagerGetDefaultHeroSkinByEnumPrefix))
+                    : AccessTools.Method(typeof(Unlocker), nameof(CollectionManagerGetDefaultHeroSkinPrefix));
+                if (patcher.TryPatchMethod(
+                        getDefaultHeroSkinMethod,
+                        prefix: skinPrefix,
+                        label: "CollectionManager.GetDefaultHeroSkin"))
+                {
+                    count++;
+                }
             }
 
-            if (patcher.TryPatch(
-                    cmType,
-                    "GetDefaultCollectibleSaleItem",
-                    prefix: AccessTools.Method(typeof(Unlocker), nameof(CollectionManagerGetDefaultSaleItemPrefix)),
-                    label: "CollectionManager.GetDefaultCollectibleSaleItem"))
+            var getDefaultSaleItemMethod = AccessTools.Method(cmType, "GetDefaultCollectibleSaleItem");
+            if (getDefaultSaleItemMethod != null)
             {
-                count++;
+                ParameterInfo[] ps = getDefaultSaleItemMethod.GetParameters();
+                MethodInfo salePrefix = (ps.Length > 1 && ps[1].ParameterType == typeof(EHero))
+                    ? AccessTools.Method(typeof(Unlocker), nameof(CollectionManagerGetDefaultSaleItemByEnumPrefix))
+                    : AccessTools.Method(typeof(Unlocker), nameof(CollectionManagerGetDefaultSaleItemPrefix));
+                if (patcher.TryPatchMethod(
+                        getDefaultSaleItemMethod,
+                        prefix: salePrefix,
+                        label: "CollectionManager.GetDefaultCollectibleSaleItem"))
+                {
+                    count++;
+                }
             }
         }
 
@@ -395,14 +492,30 @@ internal static class Unlocker
     private static bool IsDeadUnityObj(object obj)
         => obj == null || (obj is UnityEngine.Object uo && uo == null);
 
+    private static void HeroManagerTryGetHeroSOByEnumPrefix(object __instance, EHero __0)
+    {
+        if (ReferenceEquals(_hero8SoInjectedHm, __instance)) return;
+        EnsureHero8ReflectionMeta();
+        if (!_hasHero8Enum || __0 != _hero8Enum || IsDeadUnityObj(__instance)) return;
+        EnsureHero8InHeroManager(__instance, forceVerify: false);
+    }
+
+    private static void HeroManagerTryGetHeroSOByStringPrefix(object __instance, string __0)
+    {
+        if (ReferenceEquals(_hero8SoInjectedHm, __instance)) return;
+        if (!string.Equals(__0, "Hero8", StringComparison.OrdinalIgnoreCase) || IsDeadUnityObj(__instance)) return;
+        EnsureHero8InHeroManager(__instance, forceVerify: false);
+    }
+
     private static void HeroManagerTryGetHeroSOPrefix(object __instance, object[] __args)
     {
         try
         {
+            if (ReferenceEquals(_hero8SoInjectedHm, __instance)) return;
             if (IsDeadUnityObj(__instance) || __args == null || __args.Length == 0) return;
             if (string.Equals(__args[0]?.ToString(), "Hero8", StringComparison.OrdinalIgnoreCase))
             {
-                EnsureHero8InHeroManager(__instance);
+                EnsureHero8InHeroManager(__instance, forceVerify: false);
             }
         }
         catch { }
@@ -413,7 +526,7 @@ internal static class Unlocker
         try
         {
             if (IsDeadUnityObj(__instance)) return;
-            EnsureHero8InHeroManager(__instance);
+            EnsureHero8InHeroManager(__instance, forceVerify: true);
             if (__result != null && !__result.IsCompleted)
             {
                 __result.ContinueWith(_ =>
@@ -424,7 +537,7 @@ internal static class Unlocker
                         {
                             if (!IsDeadUnityObj(__instance))
                             {
-                                EnsureHero8InHeroManager(__instance);
+                                EnsureHero8InHeroManager(__instance, forceVerify: true);
                             }
                         }
                         catch { }
@@ -441,16 +554,25 @@ internal static class Unlocker
         {
             if (!IsDeadUnityObj(__instance))
             {
-                EnsureHero8InHeroManager(__instance);
+                EnsureHero8InHeroManager(__instance, forceVerify: true);
             }
         }
         catch { }
+    }
+
+    private static void CollectionManagerGetDefaultHeroSkinByEnumPrefix(object __instance, EHero __0)
+    {
+        if (ReferenceEquals(_hero8SkinInjectedCm, __instance)) return;
+        EnsureHero8ReflectionMeta();
+        if (!_hasHero8Enum || __0 != _hero8Enum || IsDeadUnityObj(__instance)) return;
+        EnsureHero8DefaultSkin(__instance);
     }
 
     private static void CollectionManagerGetDefaultHeroSkinPrefix(object __instance, object[] __args)
     {
         try
         {
+            if (ReferenceEquals(_hero8SkinInjectedCm, __instance)) return;
             if (IsDeadUnityObj(__instance) || __args == null || __args.Length == 0) return;
             if (string.Equals(__args[0]?.ToString(), "Hero8", StringComparison.OrdinalIgnoreCase))
             {
@@ -460,10 +582,19 @@ internal static class Unlocker
         catch { }
     }
 
+    private static void CollectionManagerGetDefaultSaleItemByEnumPrefix(object __instance, EHero __1)
+    {
+        if (ReferenceEquals(_hero8SkinInjectedCm, __instance)) return;
+        EnsureHero8ReflectionMeta();
+        if (!_hasHero8Enum || __1 != _hero8Enum || IsDeadUnityObj(__instance)) return;
+        EnsureHero8DefaultSkin(__instance);
+    }
+
     private static void CollectionManagerGetDefaultSaleItemPrefix(object[] __args, object __instance)
     {
         try
         {
+            if (ReferenceEquals(_hero8SkinInjectedCm, __instance)) return;
             if (IsDeadUnityObj(__instance) || __args == null || __args.Length < 2) return;
             if (string.Equals(__args[1]?.ToString(), "Hero8", StringComparison.OrdinalIgnoreCase))
             {
@@ -473,24 +604,23 @@ internal static class Unlocker
         catch { }
     }
 
-    private static void EnsureHero8InHeroManager(object hm)
+    private static void EnsureHero8InHeroManager(object hm, bool forceVerify = false)
     {
         try
         {
-            var heroEnumType = AccessTools.TypeByName("BazaarGameShared.Domain.Core.Types.EHero");
-            if (heroEnumType == null || !Enum.IsDefined(heroEnumType, "Hero8")) return;
-            object hero8Enum = Enum.Parse(heroEnumType, "Hero8", ignoreCase: false);
+            if (!forceVerify && ReferenceEquals(_hero8SoInjectedHm, hm)) return;
+            EnsureHero8ReflectionMeta();
+            if (!_hasHero8Enum || _hero8EnumBoxed == null) return;
 
-            var hmType = hm.GetType();
-            var lookupField = hmType.GetField("_heroDataLookup", BindingFlags.NonPublic | BindingFlags.Instance);
-            var objectsField = hmType.GetField("_heroDataObjects", BindingFlags.NonPublic | BindingFlags.Instance);
+            var lookupField = _hmLookupField;
+            var objectsField = _hmObjectsField;
             var lookup = lookupField?.GetValue(hm) as IDictionary;
             var arr = objectsField?.GetValue(hm) as Array;
 
-            object existingHeroSo = lookup != null && lookup.Contains(hero8Enum) ? lookup[hero8Enum] : null;
+            object existingHeroSo = lookup != null && lookup.Contains(_hero8EnumBoxed) ? lookup[_hero8EnumBoxed] : null;
             if (existingHeroSo == null)
             {
-                var heroSoType = arr?.GetType().GetElementType() ?? AccessTools.TypeByName("TheBazaar.HeroSO");
+                var heroSoType = arr?.GetType().GetElementType() ?? _cachedHeroSoType;
                 if (heroSoType == null) return;
 
                 existingHeroSo = TryLoadAddressableAssetTracked(heroSoType, Hero8SoAddressablesKeys, out string usedKey);
@@ -498,17 +628,17 @@ internal static class Unlocker
 
                 if (lookup != null)
                 {
-                    lookup[hero8Enum] = existingHeroSo;
+                    lookup[_hero8EnumBoxed] = existingHeroSo;
                 }
 
                 if (objectsField != null && arr != null)
                 {
-                    var heroProp = heroSoType.GetProperty("Hero", BindingFlags.Public | BindingFlags.Instance);
+                    var heroProp = _heroSoHeroProp ?? heroSoType.GetProperty("Hero", BindingFlags.Public | BindingFlags.Instance);
                     bool alreadyInArray = false;
                     for (int i = 0; i < arr.Length; i++)
                     {
                         var item = arr.GetValue(i);
-                        if (item != null && Equals(heroProp?.GetValue(item), hero8Enum))
+                        if (item != null && Equals(heroProp?.GetValue(item), _hero8EnumBoxed))
                         {
                             alreadyInArray = true;
                             break;
@@ -530,15 +660,19 @@ internal static class Unlocker
                 }
             }
 
-            var prefsType = AccessTools.TypeByName("PlayerPreferences");
-            var prefsData = prefsType?.GetProperty("Data", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+            if (existingHeroSo != null)
+            {
+                _hero8SoInjectedHm = hm;
+            }
+
+            var prefsData = _prefsDataProp?.GetValue(null);
             if (prefsData != null)
             {
-                var exclProp = prefsData.GetType().GetProperty("HeroesExcludedFromRandom", BindingFlags.Public | BindingFlags.Instance);
+                var exclProp = _prefsExclProp ?? prefsData.GetType().GetProperty("HeroesExcludedFromRandom", BindingFlags.Public | BindingFlags.Instance);
                 if (exclProp?.GetValue(prefsData) is IDictionary exclDict && !exclDict.Contains("Hero8"))
                 {
-                    var setMethod = prefsData.GetType().GetMethod("SetHeroExcludedFromRandom", new[] { heroEnumType, typeof(bool) });
-                    setMethod?.Invoke(prefsData, new[] { hero8Enum, (object)false });
+                    var setMethod = _prefsSetExclMethod ?? prefsData.GetType().GetMethod("SetHeroExcludedFromRandom", new[] { typeof(EHero), typeof(bool) });
+                    setMethod?.Invoke(prefsData, new[] { _hero8EnumBoxed, (object)false });
                 }
             }
         }
@@ -549,19 +683,15 @@ internal static class Unlocker
     {
         try
         {
-            var heroEnumType = AccessTools.TypeByName("BazaarGameShared.Domain.Core.Types.EHero");
-            if (heroEnumType == null || !Enum.IsDefined(heroEnumType, "Hero8")) return;
-            object hero8Enum = Enum.Parse(heroEnumType, "Hero8", ignoreCase: false);
+            if (ReferenceEquals(_hero8SkinInjectedCm, cm)) return;
+            EnsureHero8ReflectionMeta();
+            if (!_hasHero8Enum || _hero8EnumBoxed == null) return;
 
-            var cmType = cm.GetType();
-            var field = cmType.GetField("defaultHeroSkins", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            if (field == null) return;
-
-            var entryType = field.FieldType.GetElementType();
-            if (entryType == null) return;
-            var entryHeroField = entryType.GetField("hero", BindingFlags.Public | BindingFlags.Instance);
-            var entrySkinField = entryType.GetField("skin", BindingFlags.Public | BindingFlags.Instance);
-            if (entryHeroField == null || entrySkinField == null) return;
+            var field = _cmDefaultHeroSkinsField;
+            var entryType = _cmSkinEntryType;
+            var entryHeroField = _cmSkinEntryHeroField;
+            var entrySkinField = _cmSkinEntrySkinField;
+            if (field == null || entryType == null || entryHeroField == null || entrySkinField == null) return;
 
             var arr = field.GetValue(cm) as Array;
             int replaceIdx = -1;
@@ -570,9 +700,13 @@ internal static class Unlocker
                 for (int i = 0; i < arr.Length; i++)
                 {
                     var entry = arr.GetValue(i);
-                    if (entry != null && Equals(entryHeroField.GetValue(entry), hero8Enum))
+                    if (entry != null && Equals(entryHeroField.GetValue(entry), _hero8EnumBoxed))
                     {
-                        if (entrySkinField.GetValue(entry) != null) return;
+                        if (entrySkinField.GetValue(entry) != null)
+                        {
+                            _hero8SkinInjectedCm = cm;
+                            return;
+                        }
                         replaceIdx = i;
                         break;
                     }
@@ -584,7 +718,7 @@ internal static class Unlocker
             if (loadedSkin == null) return;
 
             object newEntry = Activator.CreateInstance(entryType);
-            entryHeroField.SetValue(newEntry, hero8Enum);
+            entryHeroField.SetValue(newEntry, _hero8EnumBoxed);
             entrySkinField.SetValue(newEntry, loadedSkin);
 
             int oldLen = arr?.Length ?? 0;
@@ -601,6 +735,8 @@ internal static class Unlocker
                 newArr.SetValue(newEntry, oldLen);
                 field.SetValue(cm, newArr);
             }
+
+            _hero8SkinInjectedCm = cm;
 
             if (!_hero8SkinLogged)
             {
@@ -765,6 +901,23 @@ internal static class Unlocker
         {
             BazaarLauncherPlugin.Log?.LogWarning($"[Unlocker] TryReleaseHandle 释放异常: {ex.Message}");
         }
+    }
+
+    private static bool OwnsPlayableHeroByEnumPrefix(EHero __0, ref bool __result)
+    {
+        if (__0 == EHero.Common) return true;
+        __result = true;
+        return false;
+    }
+
+    private static bool OwnsPlayableHeroByStringPrefix(string __0, ref bool __result)
+    {
+        if (string.IsNullOrEmpty(__0) || string.Equals(__0, "Common", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        __result = true;
+        return false;
     }
 
     private static bool OwnsPlayableHeroPrefix(object[] __args, ref bool __result)

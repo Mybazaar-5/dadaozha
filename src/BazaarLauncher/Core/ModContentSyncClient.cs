@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -86,6 +88,21 @@ internal sealed partial class ModContentSyncClient
     private readonly HashSet<string> _inFlightProbeInstanceIds = new(StringComparer.OrdinalIgnoreCase);
     private string _checkedVanillaRev = string.Empty;
 
+    // 性能优化：目录缓存、视觉/文案句柄签名去重与资产磁盘元数据缓存（免重算 SHA-256）
+    private sealed class VerifiedAssetCacheEntry
+    {
+        public string Path;
+        public long Length;
+        public long LastWriteTicks;
+    }
+
+    private static readonly ConcurrentDictionary<(string CacheRoot, string NormalizedUrl), string> _serverCacheDirCache = new();
+    private static string _cachedSharedAssetsRoot;
+    private static string _cachedSharedAssetsDir;
+    private readonly ConcurrentDictionary<string, VerifiedAssetCacheEntry> _verifiedAssetCache = new(StringComparer.OrdinalIgnoreCase);
+    private string _lastAppliedManifestSignature = string.Empty;
+    private string _lastAppliedActiveSignature = string.Empty;
+
     internal static ModContentSyncClient Instance { get; } = new();
 
     internal string LastModSetHash => _lastModSetHash;
@@ -96,12 +113,19 @@ internal sealed partial class ModContentSyncClient
 
     internal static string GetServerCacheDirForUrl(string baseUrl)
     {
-        string key = string.IsNullOrWhiteSpace(baseUrl)
-            ? "default"
-            : ComputeSha256Hex(Encoding.UTF8.GetBytes(baseUrl.Trim().TrimEnd('/').ToLowerInvariant())).Substring(0, 12);
-        string dir = Path.Combine(ModuleHost.CacheDirectory, "srv_" + key);
-        try { Directory.CreateDirectory(dir); } catch { }
-        return dir;
+        string cacheRoot = ModuleHost.CacheDirectory;
+        string normalizedUrl = string.IsNullOrWhiteSpace(baseUrl)
+            ? string.Empty
+            : baseUrl.Trim().TrimEnd('/').ToLowerInvariant();
+        return _serverCacheDirCache.GetOrAdd((cacheRoot, normalizedUrl), static key =>
+        {
+            string urlKey = string.IsNullOrEmpty(key.NormalizedUrl)
+                ? "default"
+                : ComputeSha256Hex(Encoding.UTF8.GetBytes(key.NormalizedUrl)).Substring(0, 12);
+            string dir = Path.Combine(key.CacheRoot, "srv_" + urlKey);
+            try { Directory.CreateDirectory(dir); } catch { }
+            return dir;
+        });
     }
 
     internal static string GetOverlayCachePathForUrl(string baseUrl)
@@ -114,8 +138,15 @@ internal sealed partial class ModContentSyncClient
     {
         get
         {
-            string dir = Path.Combine(ModuleHost.CacheDirectory, "assets");
+            string cacheRoot = ModuleHost.CacheDirectory;
+            if (_cachedSharedAssetsDir != null && string.Equals(_cachedSharedAssetsRoot, cacheRoot, StringComparison.Ordinal))
+            {
+                return _cachedSharedAssetsDir;
+            }
+            string dir = Path.Combine(cacheRoot, "assets");
             try { Directory.CreateDirectory(dir); } catch { }
+            _cachedSharedAssetsRoot = cacheRoot;
+            _cachedSharedAssetsDir = dir;
             return dir;
         }
     }
@@ -1277,16 +1308,33 @@ internal sealed partial class ModContentSyncClient
     {
         var visualReg = BazaarLauncherPlugin.Host?.VisualRegistry;
         var l10nReg = BazaarLauncherPlugin.Host?.LocalizationRegistry;
+        string nextSignature = BuildBindingsSignature(visuals, texts);
 
         lock (_sync)
         {
             if (!IsSyncGenerationCurrent(expectedGeneration)) return;
 
             var targetVisualList = isActiveBinding ? _syncedActiveBindingHandles : _syncedVisualHandles;
+            bool oldEmpty = targetVisualList.Count == 0 && (isActiveBinding || _syncedCardTextHandles.Count == 0);
+            bool newEmpty = (visuals == null || visuals.Count == 0) && (texts == null || texts.Count == 0);
+            string prevSignature = isActiveBinding ? _lastAppliedActiveSignature : _lastAppliedManifestSignature;
+
+            // 新旧均为空或内容签名一致且对应句柄仍存活：免销毁重建、免失效视觉缓存与主线程全盘重绘
+            if (oldEmpty && newEmpty)
+            {
+                if (isActiveBinding) _lastAppliedActiveSignature = string.Empty;
+                else _lastAppliedManifestSignature = string.Empty;
+                return;
+            }
+            if (!oldEmpty && !newEmpty && string.Equals(prevSignature, nextSignature, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             DisposeHandlesLocked(targetVisualList);
             if (!isActiveBinding) DisposeHandlesLocked(_syncedCardTextHandles);
 
-            if (visualReg != null)
+            if (visualReg != null && visuals != null)
             {
                 foreach (var v in visuals)
                 {
@@ -1294,7 +1342,7 @@ internal sealed partial class ModContentSyncClient
                 }
             }
 
-            if (l10nReg != null)
+            if (l10nReg != null && texts != null)
             {
                 var targetTextList = isActiveBinding ? _syncedActiveBindingHandles : _syncedCardTextHandles;
                 foreach (var t in texts)
@@ -1302,6 +1350,9 @@ internal sealed partial class ModContentSyncClient
                     targetTextList.Add(l10nReg.RegisterCardTextOverride(t));
                 }
             }
+
+            if (isActiveBinding) _lastAppliedActiveSignature = nextSignature;
+            else _lastAppliedManifestSignature = nextSignature;
         }
 
         visualReg?.InvalidateVisualCache(null);
@@ -1312,6 +1363,280 @@ internal sealed partial class ModContentSyncClient
                 BazaarLauncher.Modules.CustomContentVisualModule.Instance?.ReapplyActiveVisualsOnMainThread();
             });
         }
+    }
+
+    private static string BuildBindingsSignature(List<CardVisualBinding> visuals, List<CardTextOverride> texts)
+    {
+        int vCount = visuals?.Count ?? 0;
+        int tCount = texts?.Count ?? 0;
+        if (vCount == 0 && tCount == 0) return string.Empty;
+
+        var sb = new StringBuilder((vCount + tCount) * 256);
+        sb.Append('V').Append(vCount).Append(';');
+        for (int i = 0; i < vCount; i++)
+        {
+            var v = visuals[i];
+            AppendSigStr(sb, v.ModId);
+            AppendSigStr(sb, v.InstanceId);
+            AppendSigStr(sb, v.CustomCardId);
+            AppendSigStr(sb, v.TemplateId);
+            sb.Append((int)v.Target).Append(';');
+            AppendSigStr(sb, v.LocalImagePath);
+            AppendSigStr(sb, v.ContentSha256);
+            AppendSigStr(sb, v.BgArtPath);
+            AppendSigStr(sb, v.BgArtSha256);
+            sb.Append(v.Priority).Append(';')
+              .Append(v.IsPatchOverride ? '1' : '0')
+              .Append(v.IsCustomBorrowShell ? '1' : '0')
+              .Append(v.DisableParallaxPremium ? '1' : '0')
+              .Append(';');
+            AppendMonsterPreviewSig(sb, v.MonsterPreview);
+            sb.Append('\n');
+        }
+        sb.Append('T').Append(tCount).Append(';');
+        for (int i = 0; i < tCount; i++)
+        {
+            var t = texts[i];
+            AppendSigStr(sb, t.ModId);
+            AppendSigStr(sb, t.InstanceId);
+            AppendSigStr(sb, t.CustomCardId);
+            AppendSigStr(sb, t.TemplateId);
+            AppendSigStr(sb, t.Locale);
+            AppendSigStr(sb, t.Title);
+            AppendSigStr(sb, t.TitleEn);
+            AppendSigStr(sb, t.Description);
+            AppendSigStr(sb, t.DescriptionEn);
+            AppendSigStringArray(sb, t.ActiveTooltips);
+            AppendSigStringArray(sb, t.ActiveTooltipsEn);
+            AppendSigStringArray(sb, t.PassiveTooltips);
+            AppendSigStringArray(sb, t.PassiveTooltipsEn);
+            AppendSigStringArrayDict(sb, t.EnchantmentTooltips);
+            AppendSigStringArrayDict(sb, t.EnchantmentTooltipsEn);
+            AppendSigStringArray(sb, t.ExtraDisplayTags);
+            AppendSigTierAttributes(sb, t.TierAttributes);
+            AppendSigPreviewOps(sb, t.EnchantmentPreviewOps);
+            AppendSigCounterDisplays(sb, t.CounterDisplays);
+            AppendMonsterPreviewSig(sb, t.MonsterPreview);
+            sb.Append(t.IsPatchOverride ? '1' : '0')
+              .Append(t.IsCustomBorrowShell ? '1' : '0')
+              .Append(';').Append(t.Priority).Append('\n');
+        }
+        return ComputeSha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
+    }
+
+    private static void AppendSigStr(StringBuilder sb, string value)
+    {
+        if (value == null)
+        {
+            sb.Append("-1;");
+            return;
+        }
+        sb.Append(value.Length).Append(':').Append(value).Append(';');
+    }
+
+    private static void AppendSigStringArray(StringBuilder sb, string[] arr)
+    {
+        if (arr == null)
+        {
+            sb.Append("A-1;");
+            return;
+        }
+        sb.Append('A').Append(arr.Length).Append('[');
+        for (int i = 0; i < arr.Length; i++)
+        {
+            AppendSigStr(sb, arr[i]);
+        }
+        sb.Append("];");
+    }
+
+    private static void AppendSigStringArrayDict(StringBuilder sb, Dictionary<string, string[]> dict)
+    {
+        if (dict == null)
+        {
+            sb.Append("D-1;");
+            return;
+        }
+        sb.Append('D').Append(dict.Count).Append('{');
+        if (dict.Count > 0)
+        {
+            var keys = new string[dict.Count];
+            dict.Keys.CopyTo(keys, 0);
+            Array.Sort(keys, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                string k = keys[i];
+                AppendSigStr(sb, k);
+                AppendSigStringArray(sb, dict[k]);
+            }
+        }
+        sb.Append("};");
+    }
+
+    private static void AppendSigTierAttributes(StringBuilder sb, Dictionary<string, Dictionary<string, double>> tiers)
+    {
+        if (tiers == null)
+        {
+            sb.Append("TA-1;");
+            return;
+        }
+        sb.Append("TA").Append(tiers.Count).Append('{');
+        if (tiers.Count > 0)
+        {
+            var tierKeys = new string[tiers.Count];
+            tiers.Keys.CopyTo(tierKeys, 0);
+            Array.Sort(tierKeys, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < tierKeys.Length; i++)
+            {
+                string tk = tierKeys[i];
+                AppendSigStr(sb, tk);
+                var attrs = tiers[tk];
+                if (attrs == null)
+                {
+                    sb.Append("M-1;");
+                    continue;
+                }
+                sb.Append('M').Append(attrs.Count).Append('{');
+                if (attrs.Count > 0)
+                {
+                    var attrKeys = new string[attrs.Count];
+                    attrs.Keys.CopyTo(attrKeys, 0);
+                    Array.Sort(attrKeys, StringComparer.OrdinalIgnoreCase);
+                    for (int j = 0; j < attrKeys.Length; j++)
+                    {
+                        string ak = attrKeys[j];
+                        AppendSigStr(sb, ak);
+                        sb.Append(attrs[ak].ToString("R", CultureInfo.InvariantCulture)).Append(';');
+                    }
+                }
+                sb.Append("};");
+            }
+        }
+        sb.Append("};");
+    }
+
+    private static void AppendSigPreviewOps(StringBuilder sb, Dictionary<string, CardPreviewAttrOp[]> opsDict)
+    {
+        if (opsDict == null)
+        {
+            sb.Append("PO-1;");
+            return;
+        }
+        sb.Append("PO").Append(opsDict.Count).Append('{');
+        if (opsDict.Count > 0)
+        {
+            var keys = new string[opsDict.Count];
+            opsDict.Keys.CopyTo(keys, 0);
+            Array.Sort(keys, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                string k = keys[i];
+                AppendSigStr(sb, k);
+                var ops = opsDict[k];
+                if (ops == null)
+                {
+                    sb.Append("O-1;");
+                    continue;
+                }
+                sb.Append('O').Append(ops.Length).Append('[');
+                for (int j = 0; j < ops.Length; j++)
+                {
+                    var op = ops[j];
+                    if (op == null)
+                    {
+                        sb.Append("null;");
+                        continue;
+                    }
+                    AppendSigStr(sb, op.Attribute);
+                    AppendSigStr(sb, op.Operation);
+                    sb.Append(op.Value.ToString("R", CultureInfo.InvariantCulture)).Append(';');
+                    AppendSigStr(sb, op.SourceAttribute);
+                    sb.Append(op.SourceMultiplier.HasValue ? op.SourceMultiplier.Value.ToString("R", CultureInfo.InvariantCulture) : "n").Append(';');
+                    sb.Append(op.SourceAddOffset.HasValue ? op.SourceAddOffset.Value.ToString("R", CultureInfo.InvariantCulture) : "n").Append(';');
+                }
+                sb.Append("];");
+            }
+        }
+        sb.Append("};");
+    }
+
+    private static void AppendSigCounterDisplays(StringBuilder sb, CardCounterDisplayInfo[] displays)
+    {
+        if (displays == null)
+        {
+            sb.Append("CD-1;");
+            return;
+        }
+        sb.Append("CD").Append(displays.Length).Append('[');
+        for (int i = 0; i < displays.Length; i++)
+        {
+            var cd = displays[i];
+            if (cd == null)
+            {
+                sb.Append("null;");
+                continue;
+            }
+            AppendSigStr(sb, cd.LabelZh);
+            AppendSigStr(sb, cd.SyncAttribute);
+            sb.Append(cd.MaxValue.HasValue ? cd.MaxValue.Value.ToString(CultureInfo.InvariantCulture) : "n").Append(';');
+            AppendSigStr(sb, cd.MaxAttr);
+            AppendSigStr(sb, cd.ColorHex);
+            sb.Append(cd.HideWhenZero ? '1' : '0').Append(';');
+            AppendSigStr(sb, cd.Style);
+            AppendSigStr(sb, cd.ValueType);
+            AppendSigStr(sb, cd.Format);
+            AppendSigStr(sb, cd.Unit);
+            AppendSigStr(sb, cd.Position);
+        }
+        sb.Append("];");
+    }
+
+    private static void AppendMonsterPreviewSig(StringBuilder sb, CardMonsterPreviewInfo mp)
+    {
+        if (mp == null)
+        {
+            sb.Append("MP-1;");
+            return;
+        }
+        sb.Append("MP{");
+        AppendSigStr(sb, mp.MonsterId);
+        AppendSigStr(sb, mp.NameZh);
+        AppendSigStr(sb, mp.NameEn);
+        sb.Append(mp.Day).Append(';')
+          .Append(mp.Level).Append(';')
+          .Append(mp.HealthMax).Append(';');
+        AppendSigStr(sb, mp.StartingTier);
+        sb.Append(mp.RewardGold).Append(';')
+          .Append(mp.RewardXp).Append(';');
+        AppendMonsterLoadoutSig(sb, mp.Items);
+        AppendMonsterLoadoutSig(sb, mp.Skills);
+        sb.Append("};");
+    }
+
+    private static void AppendMonsterLoadoutSig(StringBuilder sb, CardMonsterLoadoutItemInfo[] items)
+    {
+        if (items == null)
+        {
+            sb.Append("L-1;");
+            return;
+        }
+        sb.Append('L').Append(items.Length).Append('[');
+        for (int i = 0; i < items.Length; i++)
+        {
+            var it = items[i];
+            if (it == null)
+            {
+                sb.Append("null;");
+                continue;
+            }
+            AppendSigStr(sb, it.CardId);
+            AppendSigStr(sb, it.WireTemplateId);
+            AppendSigStr(sb, it.Tier);
+            AppendSigStr(sb, it.Size);
+            AppendSigStr(sb, it.Enchantment);
+            AppendSigStr(sb, it.TitleZh);
+            AppendSigStr(sb, it.TitleEn);
+        }
+        sb.Append("];");
     }
 
     private async Task<string> EnsureAssetCachedAsync(string sha256, bool forceDownload, CancellationToken ct)
@@ -1325,7 +1650,22 @@ internal sealed partial class ModContentSyncClient
             return string.Empty;
         }
 
-        // D7-P1-02：优先命中 Hub 与 Launcher 共享 CAS 资产池（.png / .jpg / .jpeg），平滑兼容旧按服私有目录
+        // D7-P1-02：优先命中进程内已校验元数据缓存，免重读整个 PNG 文件重算 SHA-256
+        if (!forceDownload && _verifiedAssetCache.TryGetValue(validSha, out var cachedMeta))
+        {
+            try
+            {
+                var cfi = new FileInfo(cachedMeta.Path);
+                if (cfi.Exists && cfi.Length == cachedMeta.Length && cfi.LastWriteTimeUtc.Ticks == cachedMeta.LastWriteTicks)
+                {
+                    return cachedMeta.Path;
+                }
+            }
+            catch { }
+            _verifiedAssetCache.TryRemove(validSha, out _);
+        }
+
+        // 命中 Hub 与 Launcher 共享 CAS 资产池（.png / .jpg / .jpeg），平滑兼容旧按服私有目录
         if (!forceDownload)
         {
             string[] probeDirs = { SharedAssetsCacheDir, LegacyServerAssetsCacheDir };
@@ -1347,6 +1687,12 @@ internal sealed partial class ModContentSyncClient
                             byte[] existing = File.ReadAllBytes(candidate);
                             if (existing.Length > 16 && string.Equals(ComputeSha256Hex(existing), validSha, StringComparison.OrdinalIgnoreCase))
                             {
+                                _verifiedAssetCache[validSha] = new VerifiedAssetCacheEntry
+                                {
+                                    Path = candidate,
+                                    Length = fi.Length,
+                                    LastWriteTicks = fi.LastWriteTimeUtc.Ticks,
+                                };
                                 return candidate;
                             }
                         }
@@ -1413,6 +1759,21 @@ internal sealed partial class ModContentSyncClient
             {
                 File.Move(tmp, targetPath);
             }
+
+            try
+            {
+                var writtenInfo = new FileInfo(targetPath);
+                if (writtenInfo.Exists)
+                {
+                    _verifiedAssetCache[validSha] = new VerifiedAssetCacheEntry
+                    {
+                        Path = targetPath,
+                        Length = writtenInfo.Length,
+                        LastWriteTicks = writtenInfo.LastWriteTimeUtc.Ticks,
+                    };
+                }
+            }
+            catch { }
 
             return targetPath;
         }

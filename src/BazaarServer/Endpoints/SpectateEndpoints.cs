@@ -204,6 +204,7 @@ public sealed class SpectateFrameStore : ISpectateFrameRecorder
         DateTime nowUtc = DateTime.UtcNow;
         var frame = new DeltaFrame(fromRid, rid, msgPackPayload, isCombatSequence, nowUtc);
 
+        bool inserted = false;
         lock (buf.Sync)
         {
             long prevBytes = buf.CachedBytes;
@@ -213,10 +214,25 @@ public sealed class SpectateFrameStore : ISpectateFrameRecorder
                 buf.TournamentSessionId = tournamentSessionId;
                 buf.BootstrapPayload = null;
                 buf.BootstrapRequestId = 0;
+                buf.LatestRequestId = 0;
                 buf.Deltas.Clear();
             }
 
-            buf.Deltas.Add(frame);
+            // P1-13：拒收早于当前 Bootstrap 或已滑出满环窗口的过期旧帧，按 RequestId 升序插入并去重，确保 deltas[^1].RequestId 单调不倒退
+            if (buf.BootstrapRequestId > 0 && rid <= buf.BootstrapRequestId)
+                return;
+            if (buf.Deltas.Count >= MaxDeltaRingSize && rid < buf.Deltas[0].RequestId)
+                return;
+
+            int insertIdx = buf.Deltas.Count;
+            while (insertIdx > 0 && buf.Deltas[insertIdx - 1].RequestId > rid)
+                insertIdx--;
+            if (insertIdx > 0 && buf.Deltas[insertIdx - 1].RequestId == rid)
+                return;
+
+            buf.Deltas.Insert(insertIdx, frame);
+            inserted = true;
+
             while (buf.Deltas.Count > MaxDeltaRingSize)
                 buf.Deltas.RemoveAt(0);
 
@@ -233,11 +249,15 @@ public sealed class SpectateFrameStore : ISpectateFrameRecorder
             }
 
             buf.CachedBytes = nextBytes;
-            if (rid > buf.LatestRequestId)
-                buf.LatestRequestId = rid;
+            long maxRingRid = buf.Deltas.Count > 0 ? buf.Deltas[^1].RequestId : rid;
+            if (maxRingRid > buf.LatestRequestId)
+                buf.LatestRequestId = maxRingRid;
             buf.UpdatedAtUtc = nowUtc;
             Interlocked.Add(ref _totalBufferedBytes, nextBytes - prevBytes);
         }
+
+        if (!inserted)
+            return;
 
         MaybeEvict(nowUtc, protectKey: key);
         BroadcastBoardFrame(key, fromRid, rid, msgPackPayload);
@@ -457,8 +477,8 @@ public sealed class SpectateFrameStore : ISpectateFrameRecorder
             var aggregate = new NetMessageAggregate(new List<INetMessage>
             {
                 run.BuildRunInitialized(),
-                new NetMessageGameStateSync(run.BuildSnapshot()),
-                new NetMessageGameSim(run.BuildFullGameSim(resumeEvents)),
+                new NetMessageGameStateSync(run.BuildSnapshot(updateWireTracking: false)),
+                new NetMessageGameSim(run.BuildFullGameSim(resumeEvents, incremental: false, updateWireTracking: false)),
             });
             byte[] payload = Codec.WriteMessage(aggregate);
             return new BoardQueryResult(true, NotModified: false, rid, payload);
@@ -505,14 +525,14 @@ public sealed class SpectateFrameStore : ISpectateFrameRecorder
             return;
 
         Interlocked.Increment(ref _broadcastSerializationCount);
-        // 严格对齐原版 TournamentSpectateStreamUpdateDto：RequestId / FromRequestId / MessagePayload (Base64)
+        // 严格对齐原版 TournamentSpectateStreamUpdateDto：RequestId / FromRequestId / MessagePayload (Base64)，并附带 EventId=rid 供 SSE 主循环去重
         string json = JsonSerializer.Serialize(new
         {
             RequestId = requestId,
             FromRequestId = fromRequestId,
             MessagePayload = Convert.ToBase64String(msgPackPayload),
         });
-        _sseHub.PublishBoardUpdate(accountKey, json);
+        _sseHub.Publish(SseEventHub.BoardTopic(accountKey), new SseEventHub.SseFrame(null, json, requestId.ToString()));
     }
 
     private static string NormalizeKey(string accountId)
@@ -567,22 +587,23 @@ public static class SpectateEndpoints
             return await WriteBoardResultAsync(ctx, frameStore, normTarget, since, sessions, ct);
         });
 
-        // ── 轨道 A-2：大厅/淘汰观战指定玩家棋盘（TournamentSpectateHttpClient）──
+        // ── 轨道 A-2：大厅/淘汰观战指定玩家棋盘（TournamentSpectateHttpClient，P1-10 受限房成员鉴权）──
         app.MapGet("/tournament/spectate/{watchCode}/players/{targetAccountId}/board", async (
             string watchCode,
             string targetAccountId,
             HttpContext ctx,
+            AccountStore accounts,
             LobbyStore lobbies,
             SessionStore sessions,
             SpectateFrameStore frameStore,
             CancellationToken ct) =>
         {
-            var lobby = lobbies.GetByCode(watchCode) ?? lobbies.Get(watchCode);
-            if (lobby == null || lobby.IsCancelled)
-                return Results.Json(new { error = "未找到对应的观战房间。", code = "SPECTATE_NOT_FOUND" }, CamelJson, statusCode: 404);
+            var denial = TournamentEndpoints.TryAuthorizeSpectateAccess(ctx, watchCode, accounts, lobbies, out var lobby, out _);
+            if (denial.HasValue)
+                return Results.Json(new { error = denial.Value.Error, code = denial.Value.Code }, CamelJson, statusCode: denial.Value.StatusCode);
 
             string normTarget = LobbyStore.NormalizeAccountKey(targetAccountId);
-            if (lobbies.FindMember(lobby, normTarget) == null)
+            if (lobbies.FindMember(lobby!, normTarget) == null)
                 return Results.Json(new { error = "目标玩家不在该锦标赛房间中。", code = "TARGET_NOT_IN_LOBBY" }, CamelJson, statusCode: 404);
 
             WriteTargetRunModHeaders(ctx, sessions, normTarget, ctx.RequestServices?.GetService<ServerModHost>());
@@ -590,7 +611,7 @@ public static class SpectateEndpoints
             return await WriteBoardResultAsync(ctx, frameStore, normTarget, since, sessions, ct);
         });
 
-        // ── 轨道 A-3：实时棋盘增量 SSE 流（TournamentSpectateStreamUpdateDto）──
+        // ── 轨道 A-3：实时棋盘增量 SSE 流（TournamentSpectateStreamUpdateDto，P1-10 鉴权 + P1-13 防重）──
         app.MapGet("/tournament/spectate/{watchCode}/players/{targetAccountId}/board/events", async (
             string watchCode,
             string targetAccountId,
@@ -602,28 +623,27 @@ public static class SpectateEndpoints
             SseEventHub sseHub,
             CancellationToken ct) =>
         {
-            var lobby = lobbies.GetByCode(watchCode) ?? lobbies.Get(watchCode);
-            if (lobby == null || lobby.IsCancelled)
+            var denial = TournamentEndpoints.TryAuthorizeSpectateAccess(ctx, watchCode, accounts, lobbies, out var lobby, out var caller);
+            if (denial.HasValue)
             {
-                ctx.Response.StatusCode = 404;
-                await ctx.Response.WriteAsJsonAsync(new { error = "未找到对应的观战房间。", code = "SPECTATE_NOT_FOUND" }, ct);
+                ctx.Response.StatusCode = denial.Value.StatusCode;
+                await ctx.Response.WriteAsJsonAsync(new { error = denial.Value.Error, code = denial.Value.Code }, ct);
                 return;
             }
 
             string normTarget = LobbyStore.NormalizeAccountKey(targetAccountId);
-            if (lobbies.FindMember(lobby, normTarget) == null)
+            if (lobbies.FindMember(lobby!, normTarget) == null)
             {
                 ctx.Response.StatusCode = 404;
                 await ctx.Response.WriteAsJsonAsync(new { error = "目标玩家不在该锦标赛房间中。", code = "TARGET_NOT_IN_LOBBY" }, ct);
                 return;
             }
 
-            var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: false);
-            string ownerKey = auth.Account != null
-                ? auth.Account.AccountId.ToString("N")
+            string ownerKey = caller != null
+                ? caller.AccountId.ToString("N")
                 : $"anon:{ctx.Connection.RemoteIpAddress}";
 
-            using var sub = sseHub.TrySubscribe(SseEventHub.BoardTopic(normTarget), ownerKey, spectateLobbyId: lobby.LobbyId);
+            using var sub = sseHub.TrySubscribe(SseEventHub.BoardTopic(normTarget), ownerKey, spectateLobbyId: lobby!.LobbyId);
             if (sub == null)
             {
                 ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
@@ -636,21 +656,24 @@ public static class SpectateEndpoints
             if (!await SseEventHub.TryWriteRawAsync(ctx.Response, ": connected\n\n", ct))
                 return;
 
-            // 若客户端携带 since 游标，立即补发错过的增量帧
+            // 若客户端携带 since 游标，立即补发错过的增量帧（按 RequestId 升序，记录 lastSentRid 供主循环防重）
             long since = ParseSince(ctx);
             long lastSentRid = since;
             var backlog = frameStore.GetPendingFramesSince(normTarget, since);
             foreach (var f in backlog)
             {
+                if (f.RequestId <= lastSentRid)
+                    continue;
                 string json = JsonSerializer.Serialize(new
                 {
                     RequestId = f.RequestId,
                     FromRequestId = f.FromRequestId,
                     MessagePayload = Convert.ToBase64String(f.MsgPackPayload),
                 });
-                if (!await SseEventHub.TryWriteRawAsync(ctx.Response, $"data: {json}\n\n", ct))
+                var backlogFrame = new SseEventHub.SseFrame(null, json, f.RequestId.ToString());
+                if (!await SseEventHub.TryWriteFrameAsync(ctx.Response, backlogFrame, ct))
                     return;
-                if (f.RequestId > lastSentRid) lastSentRid = f.RequestId;
+                lastSentRid = f.RequestId;
             }
 
             while (!ct.IsCancellationRequested)
@@ -660,6 +683,13 @@ public static class SpectateEndpoints
                 try
                 {
                     var frame = await sub.Reader.ReadAsync(delayCts.Token).ConfigureAwait(false);
+                    long frameRid = TryExtractFrameRequestId(frame);
+                    if (frameRid > 0)
+                    {
+                        if (frameRid <= lastSentRid)
+                            continue;
+                        lastSentRid = frameRid;
+                    }
                     if (!await SseEventHub.TryWriteFrameAsync(ctx.Response, frame, ct))
                         break;
                 }
@@ -675,11 +705,12 @@ public static class SpectateEndpoints
             }
         });
 
-        // ── 轨道 B-1：扩展 UI / 启动器结构化 JSON 实时盘面 DTO ─────────────────
+        // ── 轨道 B-1：扩展 UI / 启动器结构化 JSON 实时盘面 DTO（P1-10 受限房成员鉴权）────
         app.MapGet("/api/spectate/{code}/players/{targetAccountId}/board-dto", async (
             string code,
             string targetAccountId,
             HttpContext ctx,
+            AccountStore accounts,
             LobbyStore lobbies,
             SessionStore sessions,
             Persistence db,
@@ -687,12 +718,12 @@ public static class SpectateEndpoints
             CancellationToken ct) =>
         {
             var modHost = ctx.RequestServices?.GetService<ServerModHost>();
-            var lobby = lobbies.GetByCode(code) ?? lobbies.Get(code);
-            if (lobby == null || lobby.IsCancelled)
-                return Results.Json(new { error = "未找到对应的观战房间。", code = "SPECTATE_NOT_FOUND" }, CamelJson, statusCode: 404);
+            var denial = TournamentEndpoints.TryAuthorizeSpectateAccess(ctx, code, accounts, lobbies, out var lobby, out _);
+            if (denial.HasValue)
+                return Results.Json(new { error = denial.Value.Error, code = denial.Value.Code }, CamelJson, statusCode: denial.Value.StatusCode);
 
             string normTarget = LobbyStore.NormalizeAccountKey(targetAccountId);
-            var member = lobbies.FindMember(lobby, normTarget);
+            var member = lobbies.FindMember(lobby!, normTarget);
             if (member == null)
                 return Results.Json(new { error = "目标玩家不在该房间中。", code = "TARGET_NOT_IN_LOBBY" }, CamelJson, statusCode: 404);
 
@@ -897,10 +928,13 @@ public static class SpectateEndpoints
             }, CamelJson);
         });
 
-        app.MapGet("/api/lobbies/{code}/replays", (string code, HttpContext ctx, LobbyStore lobbies, Persistence db) =>
+        app.MapGet("/api/lobbies/{code}/replays", (string code, HttpContext ctx, AccountStore accounts, LobbyStore lobbies, Persistence db) =>
         {
-            var lobby = lobbies.GetByCode(code) ?? lobbies.Get(code);
-            string lobbyId = lobby?.LobbyId ?? code;
+            var denial = TournamentEndpoints.TryAuthorizeSpectateAccess(ctx, code, accounts, lobbies, out var lobby, out _);
+            if (denial.HasValue)
+                return Results.Json(new { error = denial.Value.Error, code = denial.Value.Code }, CamelJson, statusCode: denial.Value.StatusCode);
+
+            string lobbyId = lobby!.LobbyId;
             int? day = int.TryParse(ctx.Request.Query["day"], out int d) && d > 0 ? d : null;
             int limit = int.TryParse(ctx.Request.Query["limit"], out int l) ? Math.Clamp(l, 1, 200) : 50;
 
@@ -908,7 +942,7 @@ public static class SpectateEndpoints
             return Results.Json(new
             {
                 lobbyId,
-                code = lobby?.Code ?? code,
+                code = lobby.Code,
                 items = rows.Select(ToReplayListItemDto).ToArray(),
             }, CamelJson);
         });
@@ -940,6 +974,31 @@ public static class SpectateEndpoints
             ctx.Response.Headers["Cache-Control"] = "public, max-age=86400";
             return Results.Bytes(payload, "application/msgpack");
         });
+    }
+
+    private static long TryExtractFrameRequestId(SseEventHub.SseFrame frame)
+    {
+        if (!string.IsNullOrEmpty(frame.EventId) && long.TryParse(frame.EventId, out long parsedId) && parsedId > 0)
+            return parsedId;
+
+        if (string.IsNullOrWhiteSpace(frame.Data))
+            return 0;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(frame.Data);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                (doc.RootElement.TryGetProperty("RequestId", out var ridEl) ||
+                 doc.RootElement.TryGetProperty("requestId", out ridEl)) &&
+                ridEl.TryGetInt64(out long jsonRid) &&
+                jsonRid > 0)
+            {
+                return jsonRid;
+            }
+        }
+        catch { }
+
+        return 0;
     }
 
     private static void WriteTargetRunModHeaders(

@@ -382,9 +382,9 @@ public sealed class V10ScheduleLevelMonstersTests
             CoreCard = wpnCore,
         };
 
-        // 主路径：现行官方默认 StartingExperience=3（H1 Pol +1=4 -> H2 zeroEv +1=5 -> H3 Fanged Inglet +3=8 立刻触发 Lv1 -> Lv2，+100 HP 并弹出 Shiny! 与 Pip）
+        // 主路径：现行官方默认 StartingExperience=2（H1 Pol +1=3 -> H2 zeroEv +1=4 -> H3 Fanged Inglet +3=7 暂不升级 -> H4 遭遇 +1=8 倒数第二白昼小时精准触发 Lv1 -> Lv2，+100 HP 并弹出 Shiny! 与 Pip）
         Assert.Equal(ov.Mode.StartingExperience, run.PlayerAttributes[EPlayerAttributeType.Experience]);
-        Assert.Equal(3, ov.Mode.StartingExperience);
+        Assert.Equal(2, ov.Mode.StartingExperience);
 
         var pol1 = InjectChoiceEncounter(run, ov.Pool, PolShopId);
         Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(pol1.InstanceId) }).Error);
@@ -398,8 +398,18 @@ public sealed class V10ScheduleLevelMonstersTests
         Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(mobOpt.InstanceId) }).Error);
         Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
 
-        // H3 击败 Fanged Inglet (+3 XP -> 累计 8 XP) 退出战利品立刻拦截进入 LevelUp：血量精确 +100，弹窗选项为 Shiny! 与 Pip
-        Assert.Equal(3u, run.Hour);
+        // H3 击败 Fanged Inglet (+3 XP -> 累计 7 XP) 尚未满 8 XP，直接推进到 H4 Choice
+        Assert.Equal(4u, run.Hour);
+        Assert.Equal(1, run.PlayerAttributes[EPlayerAttributeType.Level]);
+        Assert.Equal(7, run.PlayerAttributes[EPlayerAttributeType.Experience]);
+        Assert.Equal(ERunState.Choice, run.State);
+
+        // H4 完成常规遭遇 (+1 XP -> 累计 8 XP) 触发 Lv1 -> Lv2：血量精确 +100，弹窗选项为 Shiny! 与 Pip
+        var pol4 = InjectChoiceEncounter(run, ov.Pool, PolShopId);
+        Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(pol4.InstanceId) }).Error);
+        Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
+
+        Assert.Equal(4u, run.Hour);
         Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Level]);
         Assert.Equal(baseHp + 100, run.PlayerAttributes[EPlayerAttributeType.HealthMax]);
         Assert.Equal(ERunState.LevelUp, run.State);
@@ -408,16 +418,10 @@ public sealed class V10ScheduleLevelMonstersTests
         Assert.Contains(lvlChoiceTpls, id => id.StartsWith("e286d583", StringComparison.OrdinalIgnoreCase)); // Shiny!
         Assert.Contains(lvlChoiceTpls, id => id.StartsWith("e2fc8bd4", StringComparison.OrdinalIgnoreCase)); // Pip
 
-        // 完成 Lv2 升级弹层后推进至 Hour 4 -> Hour 5 -> Hour 6 Choice 进入 Day 1 PvP
+        // 完成 Lv2 升级弹层后推进至 Hour 5 -> Hour 6 Choice 进入 Day 1 PvP
         Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
         Assert.Equal(ERunState.Choice, run.State);
-        Assert.Equal(4u, run.Hour);
-
-        const string studyDefaultId = "ce38f4a2-f156-4082-b8ce-e8956c71fc0d";
-        var study4 = InjectChoiceEncounter(run, ov.Pool, studyDefaultId);
-        Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(study4.InstanceId) }).Error);
-        if (run.State != ERunState.Choice)
-            Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
+        Assert.Equal(5u, run.Hour);
 
         var pol5 = InjectChoiceEncounter(run, ov.Pool, PolShopId);
         Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(pol5.InstanceId) }).Error);
@@ -465,6 +469,7 @@ public sealed class V10ScheduleLevelMonstersTests
         Assert.Null(engineZero.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(zMob.InstanceId) }).Error);
         Assert.Null(engineZero.Handle(new ExitCurrentStateCommand()).Error);
 
+        const string studyDefaultId = "ce38f4a2-f156-4082-b8ce-e8956c71fc0d";
         var zStudy4 = InjectChoiceEncounter(runZero, ov.Pool, studyDefaultId);
         Assert.Null(engineZero.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(zStudy4.InstanceId) }).Error);
         if (runZero.State != ERunState.Choice)

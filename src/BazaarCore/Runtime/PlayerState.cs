@@ -480,6 +480,14 @@ public sealed class PlayerState
                 if (eff < 0.0)
                     Attributes[attr] = next - eff;
             }
+            else if (attr.Equals("Gold", StringComparison.OrdinalIgnoreCase)
+                     || attr.Equals("Prestige", StringComparison.OrdinalIgnoreCase)
+                     || attr.Equals("Experience", StringComparison.OrdinalIgnoreCase))
+            {
+                // 永久经济/声望/经验资源钳底 >= 0，防止形成隐形负债吞噬后续收益
+                if (next < 0.0)
+                    Attributes[attr] = 0.0;
+            }
             return;
         }
 

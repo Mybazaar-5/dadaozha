@@ -64,6 +64,7 @@ public sealed class LobbyStore
     private readonly ConcurrentDictionary<string, string> _codeToId = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _memberToLobby = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, RemovalNotice> _pendingRemovals = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, TakeoverRunSyncAction> _pendingTakeoverRunSyncs = new(StringComparer.OrdinalIgnoreCase);
 
     // 房间级本地版本等待器（用于未装配 SseEventHub 的单元测试与回退场景）
     private readonly ConcurrentDictionary<string, long> _lobbyVersions = new(StringComparer.OrdinalIgnoreCase);
@@ -434,6 +435,7 @@ public sealed class LobbyStore
                         CurrentDay = mr.CurrentDay,
                         CurrentHour = mr.CurrentHour,
                         IsReadyAtHour6Pvp = mr.IsReadyH6Pvp,
+                        LastCompletedPvpDay = mr.LastCompletedPvpDay,
                         HasFinishedRun = mr.HasFinishedRun,
                         FinalIsChampion = mr.IsChampion,
                         FinalIsEliminated = mr.IsEliminated,
@@ -576,7 +578,8 @@ public sealed class LobbyStore
                     FinalDay: m.FinalDay,
                     RemovalReason: m.RemovalReason,
                     JoinedAt: m.JoinedAt,
-                    LastSeenAt: m.LastSeenAt)).ToList();
+                    LastSeenAt: m.LastSeenAt,
+                    LastCompletedPvpDay: m.LastCompletedPvpDay)).ToList();
             }
 
             _db.SaveTournamentLobbyWithMembers(lobbyRow, memberRows);
@@ -585,6 +588,13 @@ public sealed class LobbyStore
         {
             Console.WriteLine($"[LobbyStore] 持久化大厅 {lobby.LobbyId} 失败: {ex.Message}");
         }
+    }
+
+    internal void PersistFrozenDayMatchupsAndLobby(Lobby lobby, uint day)
+    {
+        if (lobby == null) return;
+        PersistFrozenDayMatchups(lobby, day);
+        PersistLobby(lobby);
     }
 
     private void PersistFrozenDayMatchups(Lobby lobby, uint day)
@@ -730,8 +740,39 @@ public sealed class LobbyStore
         string? modeId = null,
         string? presetId = null)
     {
+        TryUpdateRules(
+            lobby,
+            callerAccountId: null,
+            incomingRules,
+            roundCountdownSeconds,
+            acceleratedRoundCountdownSeconds,
+            bannedEncounterIds,
+            modeId,
+            presetId);
+    }
+
+    /// <summary>P1-12：在 lobby.Members 锁内原子二次校验未取消、未开赛与房主身份后再更新房间规则。</summary>
+    public OperationResult TryUpdateRules(
+        Lobby lobby,
+        string? callerAccountId,
+        CustomRunRuleSet incomingRules,
+        int? roundCountdownSeconds = null,
+        int? acceleratedRoundCountdownSeconds = null,
+        IEnumerable<string>? bannedEncounterIds = null,
+        string? modeId = null,
+        string? presetId = null)
+    {
+        bool isPublic;
         lock (lobby.Members)
         {
+            if (lobby.IsCancelled)
+                return new OperationResult(false, 404, "LOBBY_NOT_FOUND", "房间不存在或已解散。");
+            if (!string.IsNullOrEmpty(callerAccountId) &&
+                !lobby.HostAccountId.Equals(callerAccountId, StringComparison.OrdinalIgnoreCase))
+                return new OperationResult(false, 409, "NOT_HOST", "仅房主可以修改房间规则。");
+            if (lobby.HasStarted || lobby.CountdownStarted)
+                return new OperationResult(false, 409, "LOBBY_ALREADY_STARTED", "对局已开始，无法再修改房间规则。");
+
             ApplyNormalizedRulesLocked(
                 lobby,
                 incomingRules,
@@ -739,12 +780,14 @@ public sealed class LobbyStore
                 roundCountdownSeconds: roundCountdownSeconds,
                 acceleratedRoundCountdownSeconds: acceleratedRoundCountdownSeconds,
                 bannedEncounterIds: bannedEncounterIds,
-                allowUpdatePlayerCap: !lobby.HasStarted,
+                allowUpdatePlayerCap: true,
                 modeIdOverride: modeId,
                 presetIdOverride: presetId);
+            isPublic = lobby.IsPublic;
         }
         PersistLobby(lobby);
-        NotifyLobbyChanged(lobby.LobbyId, publicListChanged: lobby.IsPublic);
+        NotifyLobbyChanged(lobby.LobbyId, publicListChanged: isPublic);
+        return new OperationResult(true, 200, null, null);
     }
 
     public (bool Ok, string? Error) ManageBots(Lobby lobby, string action)
@@ -981,10 +1024,27 @@ public sealed class LobbyStore
         if (needPasswordCheck && !AccountStore.VerifySecretHash(password!.Trim(), expectedPasswordHash))
             return new JoinLobbyResult(false, "INVALID_PASSWORD", "房间密码不正确，请核对后重试。", null);
 
+        // P1-12：先检查是否处于已开赛多人旧房（严禁隐式删映射留幽灵成员），并确认目标房完成入房后再清理旧房成员
         var prev = GetByMember(aid);
-        if (prev != null && !prev.LobbyId.Equals(lobby.LobbyId, StringComparison.OrdinalIgnoreCase))
+        bool hasDifferentPrev = prev != null && !prev.LobbyId.Equals(lobby.LobbyId, StringComparison.OrdinalIgnoreCase);
+        if (!alreadyMember && hasDifferentPrev && prev != null)
         {
-            CleanupPreviousMembership(aid);
+            lock (prev.Members)
+            {
+                if (!prev.IsCancelled && prev.HasStarted)
+                {
+                    var prevMem = prev.Members.Find(m => m.AccountId.Equals(aid, StringComparison.OrdinalIgnoreCase));
+                    int prevHumans = prev.Members.Count(m => !m.IsAi);
+                    if (prevMem != null && !prevMem.HasFinishedRun && prevHumans >= 2)
+                    {
+                        return new JoinLobbyResult(
+                            false,
+                            "ALREADY_IN_STARTED_LOBBY",
+                            "您当前正处于已开赛的多人锦标赛房间中，请先完成或主动退出当前对局后再加入其他房间。",
+                            null);
+                    }
+                }
+            }
         }
 
         if (!alreadyMember)
@@ -1017,6 +1077,11 @@ public sealed class LobbyStore
             }
         }
 
+        if (hasDifferentPrev && prev != null)
+        {
+            LeaveSpecificLobby(aid, prev, reason: null);
+        }
+
         _memberToLobby[aid] = lobby.LobbyId;
         _pendingRemovals.TryRemove(aid, out _);
         PersistLobby(lobby);
@@ -1033,6 +1098,12 @@ public sealed class LobbyStore
         string normAid = NormalizeAccountKey(accountId);
         var lobby = GetByMember(normAid);
         if (lobby == null) return;
+        LeaveSpecificLobby(normAid, lobby, reason);
+    }
+
+    private void LeaveSpecificLobby(string normAid, Lobby lobby, string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(normAid) || lobby == null) return;
 
         string? removedName = null;
         string? newHostName = null;
@@ -1112,7 +1183,7 @@ public sealed class LobbyStore
             }
         }
 
-        _memberToLobby.TryRemove(normAid, out _);
+        _memberToLobby.TryRemove(new KeyValuePair<string, string>(normAid, lobby.LobbyId));
         if (!string.IsNullOrEmpty(reason))
         {
             _pendingRemovals[normAid] = new RemovalNotice(lobby.LobbyId, lobby.Code, reason);
@@ -1774,11 +1845,25 @@ public sealed class LobbyStore
                 {
                     bool term = liveSnap.IsTerminal;
                     bool h6Ready = !term && liveSnap.IsReadyAtHour6Pvp;
-                    if (m.CurrentDay != liveSnap.Day || m.CurrentHour != liveSnap.Hour || m.IsReadyAtHour6Pvp != h6Ready)
+                    bool isAiTakeover = string.Equals(m.ConnectionState, "ai_takeover", StringComparison.OrdinalIgnoreCase);
+                    bool isStaleDay = liveSnap.Day < m.CurrentDay;
+                    bool isStaleCompletedPvp = liveSnap.Day == m.CurrentDay
+                        && m.LastCompletedPvpDay > 0
+                        && liveSnap.LastCompletedPvpDay < m.LastCompletedPvpDay;
+
+                    // P0-42 单调与托管守卫：已终局、AI 托管接管中或陈旧未分离会话快照严禁倒退覆盖房间权威 Day/Hour/PvP 进度
+                    if (!m.HasFinishedRun && !isAiTakeover && !isStaleDay && !isStaleCompletedPvp)
                     {
-                        m.CurrentDay = liveSnap.Day;
-                        m.CurrentHour = liveSnap.Hour;
-                        m.IsReadyAtHour6Pvp = h6Ready;
+                        if (m.CurrentDay != liveSnap.Day || m.CurrentHour != liveSnap.Hour || m.IsReadyAtHour6Pvp != h6Ready)
+                        {
+                            m.CurrentDay = liveSnap.Day;
+                            m.CurrentHour = liveSnap.Hour;
+                            m.IsReadyAtHour6Pvp = h6Ready;
+                        }
+                        if (liveSnap.LastCompletedPvpDay > m.LastCompletedPvpDay)
+                        {
+                            m.LastCompletedPvpDay = liveSnap.LastCompletedPvpDay;
+                        }
                     }
                     if (term && !m.HasFinishedRun)
                     {
@@ -1984,6 +2069,12 @@ public sealed class LobbyStore
     /// </summary>
     public void RunWatchdogTick(SessionStore? sessions = null, ITournamentPvpCoordinator? pvpCoordinator = null)
     {
+        // 先重试上轮因 200ms 拿锁超时遗留的托管同步项（位于任何房间锁外），防止旧会话残留到本轮屏障评估
+        if (!_pendingTakeoverRunSyncs.IsEmpty)
+        {
+            TryDrainTakeoverRunSyncKeys(_pendingTakeoverRunSyncs.Keys.ToArray(), sessions);
+        }
+
         DateTime now = UtcNow;
         long monoNow = MonotonicNowMs;
         foreach (var lobby in _byId.Values)
@@ -2267,25 +2358,19 @@ public sealed class LobbyStore
                 NotifyLobbyChanged(lobby.LobbyId);
             }
 
-            // 阶段 4（完全在 L5a 锁外执行！）：按严格全局正序 L1 (AccountLock) -> L2 (Session.Gate) -> L6/L7 (Persistence)
-            // 同步推进或终结掉线玩家的 RunState 与 SQLite，并清理僵尸内存会话（P0-42）
+            // 阶段 4（完全在 L5a 锁外，且严格位于 EvaluateRoundBarrier 之前执行！）：
+            // 按全局正序 L1 (AccountLock) -> L2 (Session.Gate) -> L6/L7 (Persistence)
+            // 先同步推进或终结掉线玩家的 RunState 与 SQLite 并分离僵尸内存会话（P0-42），再评估回合屏障；
+            // 若单次 200ms 拿锁超时则保留队列供下秒看门狗自动重试（且 EvaluateRoundBarrier 具备单调+托管双保险防倒流）
             if (runSyncActions.Count > 0)
             {
-                // 同账号多次步进合并为最新终态动作，避免冗余重复落盘
-                var latestByAccount = new Dictionary<string, TakeoverRunSyncAction>(StringComparer.OrdinalIgnoreCase);
+                var touchedAccountIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var act in runSyncActions)
                 {
-                    if (!latestByAccount.TryGetValue(act.AccountId, out var prev) ||
-                        act.IsEliminated ||
-                        act.SimDay >= prev.SimDay)
-                    {
-                        latestByAccount[act.AccountId] = act;
-                    }
+                    EnqueueOrMergePendingTakeoverSync(act);
+                    touchedAccountIds.Add(act.AccountId);
                 }
-                foreach (var action in latestByAccount.Values)
-                {
-                    ApplyTakeoverRunSyncOutOfLobbyLock(action, sessions);
-                }
+                TryDrainTakeoverRunSyncKeys(touchedAccountIds, sessions);
             }
 
             foreach (uint d in daysToCheckBarrier)
@@ -2295,105 +2380,126 @@ public sealed class LobbyStore
         }
     }
 
+    private void TryDrainTakeoverRunSyncKeys(IEnumerable<string> accountIds, SessionStore? sessions)
+    {
+        foreach (string key in accountIds)
+        {
+            if (!_pendingTakeoverRunSyncs.TryRemove(key, out var action))
+                continue;
+            if (!ApplyTakeoverRunSyncOutOfLobbyLock(action, sessions))
+            {
+                EnqueueOrMergePendingTakeoverSync(action);
+            }
+        }
+    }
+
+    private void EnqueueOrMergePendingTakeoverSync(TakeoverRunSyncAction action)
+    {
+        _pendingTakeoverRunSyncs.AddOrUpdate(
+            action.AccountId,
+            action,
+            (_, prev) => (action.IsEliminated || action.SimDay >= prev.SimDay) ? action : prev);
+    }
+
     /// <summary>
     /// P0-42 阶段 4：彻底在 L5a 锁外按严格正序 L1 (AccountSessionLock, 200ms TryWait) -> L2 (Session.Gate, 200ms TryWait) -> L6/L7 (Persistence)
     /// 同步推进或终结掉线玩家内存 RunState 与 SQLite 快照，并分离僵尸会话防止空 SelectionSet 内存态残留。
+    /// 返回 false 表示因 200ms 拿锁超时未完成，应保留标记供下秒看门狗自动重试。
     /// </summary>
-    private void ApplyTakeoverRunSyncOutOfLobbyLock(TakeoverRunSyncAction action, SessionStore? sessions)
+    private bool ApplyTakeoverRunSyncOutOfLobbyLock(TakeoverRunSyncAction action, SessionStore? sessions)
     {
         var accountLock = GameServerEndpoints.GetAccountSessionLock(action.AccountId);
         if (!accountLock.Wait(TimeSpan.FromMilliseconds(200)))
-            return;
+            return false;
         try
         {
             bool handledInMemory = false;
             var mem = sessions?.GetByAccount(action.AccountId);
             if (mem != null && mem.TournamentSessionId == action.TournamentSessionId)
             {
-                if (mem.Gate.Wait(TimeSpan.FromMilliseconds(200)))
+                if (!mem.Gate.Wait(TimeSpan.FromMilliseconds(200)))
+                    return false;
+                try
                 {
-                    try
+                    var handle = SessionRegistry.Get(mem.Sid);
+                    if (handle != null && handle.Run.TournamentSessionId == action.TournamentSessionId)
                     {
-                        var handle = SessionRegistry.Get(mem.Sid);
-                        if (handle != null && handle.Run.TournamentSessionId == action.TournamentSessionId)
+                        var run = handle.Run;
+                        // 首行强制 TOCTOU 二次复核：若玩家已在间隙主动投降/阵亡/夺冠，绝不覆写已终局态！
+                        if (Persistence.IsTerminalState(run.State))
                         {
-                            var run = handle.Run;
-                            // 首行强制 TOCTOU 二次复核：若玩家已在间隙主动投降/阵亡/夺冠，绝不覆写已终局态！
-                            if (Persistence.IsTerminalState(run.State))
-                            {
-                                handledInMemory = true;
-                            }
-                            else if (action.IsEliminated)
-                            {
-                                run.State = ERunState.EndRunDefeat;
-                                run.Day = Math.Max(run.Day, action.SimDay);
-                                run.Victories = Math.Max(run.Victories, (uint)Math.Max(0, action.FinalVictories));
-                                run.Defeats = Math.Max(run.Defeats, (uint)Math.Max(0, action.FinalDefeats));
-                                run.LastCompletedPvpDay = Math.Max(run.LastCompletedPvpDay, action.SimDay);
-                                run.PlayerAttributes[EPlayerAttributeType.Prestige] = 0;
-                                run.PublishPublicSummary();
+                            handledInMemory = true;
+                        }
+                        else if (action.IsEliminated)
+                        {
+                            run.State = ERunState.EndRunDefeat;
+                            run.Day = Math.Max(run.Day, action.SimDay);
+                            run.Victories = Math.Max(run.Victories, (uint)Math.Max(0, action.FinalVictories));
+                            run.Defeats = Math.Max(run.Defeats, (uint)Math.Max(0, action.FinalDefeats));
+                            run.LastCompletedPvpDay = Math.Max(run.LastCompletedPvpDay, action.SimDay);
+                            run.PlayerAttributes[EPlayerAttributeType.Prestige] = 0;
+                            run.PublishPublicSummary();
 
-                                // 严格落盘序（兼顾 W1-A SQL 终态守卫）：先写含 EndRunDefeat 的完整终局快照，再 MarkRunEnded
-                                if (_db != null)
-                                {
-                                    try
-                                    {
-                                        handle.Engine.CheckpointRandom();
-                                        string snapJson = RunSnapshotSerializer.Serialize(run, startSelectionDone: run.StartSelectionDone);
-                                        _db.SaveRunSnapshot(run, action.AccountId, snapJson, isCustomRule: run.IsCustomRuleRun);
-                                        _db.MarkRunEnded(run.RunId, ERunState.EndRunDefeat, "afk_eliminated");
-                                    }
-                                    catch { }
-                                }
-                                SessionRegistry.Detach(mem.Sid);
-                                GameServerEndpoints.DetachRidCache(mem.Sid);
-                                sessions!.Remove(mem.Sid);
-                                handledInMemory = true;
-                            }
-                            else if (run.Day <= action.SimDay)
+                            // 严格落盘序（兼顾 W1-A SQL 终态守卫）：先写含 EndRunDefeat 的完整终局快照，再 MarkRunEnded
+                            if (_db != null)
                             {
-                                // 仅当内存会话仍停留在 <= action.SimDay 时推进（防止 TOCTOU 清空已抢先进入 Day+1 的在线玩家盘面！）
-                                run.Day = action.SimDay + 1;
-                                run.Hour = 1;
-                                run.State = ERunState.Choice;
-                                run.CurrentEncounterId = null;
-                                run.ActiveEncounterCardInstanceId = null;
-                                run.SelectionSet.Clear();
-                                run.SuspendedStates.Clear();
-                                run.Victories = Math.Max(run.Victories, (uint)Math.Max(0, action.FinalVictories));
-                                run.Defeats = Math.Max(run.Defeats, (uint)Math.Max(0, action.FinalDefeats));
-                                run.LastCompletedPvpDay = Math.Max(run.LastCompletedPvpDay, action.SimDay);
-                                int curPrestige = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, action.FinalPrestige);
-                                run.PlayerAttributes[EPlayerAttributeType.Prestige] = Math.Max(0, Math.Min(curPrestige, action.FinalPrestige));
-                                run.PublishPublicSummary();
+                                try
+                                {
+                                    handle.Engine.CheckpointRandom();
+                                    string snapJson = RunSnapshotSerializer.Serialize(run, startSelectionDone: run.StartSelectionDone);
+                                    _db.SaveRunSnapshot(run, action.AccountId, snapJson, isCustomRule: run.IsCustomRuleRun);
+                                    _db.MarkRunEnded(run.RunId, ERunState.EndRunDefeat, "afk_eliminated");
+                                }
+                                catch { }
+                            }
+                            SessionRegistry.Detach(mem.Sid);
+                            GameServerEndpoints.DetachRidCache(mem.Sid);
+                            sessions!.Remove(mem.Sid);
+                            handledInMemory = true;
+                        }
+                        else if (run.Day <= action.SimDay)
+                        {
+                            // 仅当内存会话仍停留在 <= action.SimDay 时推进（防止 TOCTOU 清空已抢先进入 Day+1 的在线玩家盘面！）
+                            run.Day = action.SimDay + 1;
+                            run.Hour = 1;
+                            run.State = ERunState.Choice;
+                            run.CurrentEncounterId = null;
+                            run.ActiveEncounterCardInstanceId = null;
+                            run.SelectionSet.Clear();
+                            run.SuspendedStates.Clear();
+                            run.Victories = Math.Max(run.Victories, (uint)Math.Max(0, action.FinalVictories));
+                            run.Defeats = Math.Max(run.Defeats, (uint)Math.Max(0, action.FinalDefeats));
+                            run.LastCompletedPvpDay = Math.Max(run.LastCompletedPvpDay, action.SimDay);
+                            int curPrestige = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, action.FinalPrestige);
+                            run.PlayerAttributes[EPlayerAttributeType.Prestige] = Math.Max(0, Math.Min(curPrestige, action.FinalPrestige));
+                            run.PublishPublicSummary();
 
-                                if (_db != null)
-                                {
-                                    try
-                                    {
-                                        handle.Engine.CheckpointRandom();
-                                        string snapJson = RunSnapshotSerializer.Serialize(run, startSelectionDone: run.StartSelectionDone);
-                                        _db.SaveRunSnapshot(run, action.AccountId, snapJson, isCustomRule: run.IsCustomRuleRun);
-                                    }
-                                    catch { }
-                                }
-                                // 分离旧内存会话，令重连走 /sessions 自愈补发 Day N Hour 1 完整候选，绝不留空 SelectionSet 僵尸会话
-                                SessionRegistry.Detach(mem.Sid);
-                                GameServerEndpoints.DetachRidCache(mem.Sid);
-                                sessions!.Remove(mem.Sid);
-                                handledInMemory = true;
-                            }
-                            else
+                            if (_db != null)
                             {
-                                // 玩家已在线推进至 >= SimDay + 1，尊重在线状态不干扰
-                                handledInMemory = true;
+                                try
+                                {
+                                    handle.Engine.CheckpointRandom();
+                                    string snapJson = RunSnapshotSerializer.Serialize(run, startSelectionDone: run.StartSelectionDone);
+                                    _db.SaveRunSnapshot(run, action.AccountId, snapJson, isCustomRule: run.IsCustomRuleRun);
+                                }
+                                catch { }
                             }
+                            // 分离旧内存会话，令重连走 /sessions 自愈补发 Day N Hour 1 完整候选，绝不留空 SelectionSet 僵尸会话
+                            SessionRegistry.Detach(mem.Sid);
+                            GameServerEndpoints.DetachRidCache(mem.Sid);
+                            sessions!.Remove(mem.Sid);
+                            handledInMemory = true;
+                        }
+                        else
+                        {
+                            // 玩家已在线推进至 >= SimDay + 1，尊重在线状态不干扰
+                            handledInMemory = true;
                         }
                     }
-                    finally
-                    {
-                        mem.Gate.Release();
-                    }
+                }
+                finally
+                {
+                    mem.Gate.Release();
                 }
             }
 
@@ -2410,6 +2516,8 @@ public sealed class LobbyStore
                 }
                 catch { }
             }
+
+            return true;
         }
         finally
         {
@@ -2521,24 +2629,17 @@ public sealed class LobbyStore
 
     private void CleanupPreviousMembership(string accountId)
     {
-        if (_memberToLobby.TryGetValue(accountId, out var oldId))
+        string normAid = NormalizeAccountKey(accountId);
+        if (_memberToLobby.TryGetValue(normAid, out var oldId))
         {
             var old = Get(oldId);
             if (old != null)
             {
-                bool shouldLeave;
-                lock (old.Members)
-                {
-                    var mem = old.Members.Find(m => m.AccountId.Equals(accountId, StringComparison.OrdinalIgnoreCase));
-                    shouldLeave = mem == null || mem.HasFinishedRun || !old.HasStarted || old.Members.Count(m => !m.IsAi) <= 1;
-                }
-                if (shouldLeave)
-                {
-                    Leave(accountId);
-                    return;
-                }
+                // P1-12：统一走 LeaveSpecificLobby 规范离房（未开赛物理移除，已开赛软退赛），杜绝只删映射留幽灵成员卡死屏障
+                LeaveSpecificLobby(normAid, old, reason: null);
+                return;
             }
-            _memberToLobby.TryRemove(accountId, out _);
+            _memberToLobby.TryRemove(new KeyValuePair<string, string>(normAid, oldId));
         }
     }
 
@@ -2832,14 +2933,17 @@ public static class TournamentEndpoints
                 return Results.Json(new { error = "规则配置 JSON 格式不正确。", code = "INVALID_RULES" }, Json, statusCode: 400);
             }
 
-            lobbies.UpdateRules(
+            var updateRes = lobbies.TryUpdateRules(
                 lobby,
+                aid,
                 incoming ?? new CustomRunRuleSet(),
                 roundCountdownSeconds,
                 acceleratedRoundCountdownSeconds,
                 bannedEncounterIds,
                 modeId,
                 presetId);
+            if (!updateRes.Ok)
+                return Results.Json(new { error = updateRes.MessageZh, code = updateRes.ErrorCode }, Json, statusCode: updateRes.StatusCode);
             return Results.Json(CoordinatorLobbyDto(lobby), Json);
         });
 
@@ -3056,7 +3160,7 @@ public static class TournamentEndpoints
         {
             var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
             if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
-            lobbies.Leave(auth.Account!.AccountId.ToString("N"));
+            LeaveIfMatchingLobby(lobbies, auth.Account!.AccountId.ToString("N"), id);
             return Results.NoContent();
         });
 
@@ -3228,7 +3332,7 @@ public static class TournamentEndpoints
         {
             var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
             if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
-            lobbies.Leave(auth.Account!.AccountId.ToString("N"));
+            LeaveIfMatchingLobby(lobbies, auth.Account!.AccountId.ToString("N"), id);
             return Results.NoContent();
         });
 
@@ -3252,53 +3356,134 @@ public static class TournamentEndpoints
             return Results.Json(StatusFor(auth.Account!, lobbies, sessions), Json);
         });
 
-        // ── 观战名单与详情（修复 MP-P0-06：GET /spectate 必须包含完整 Players[] 名单）──
+        // ── 观战名单与详情（修复 MP-P0-06 + P1-10：仅列出公开无密非邀请房，受限房强制 Bearer 成员鉴权）──
         app.MapGet("/spectate", (SessionStore sessions) =>
         {
             var live = lobbies.All
-                .Where(l => l.HasStarted && !l.IsCancelled)
+                .Where(l => l.HasStarted && IsLobbyPublicSpectatable(l))
                 .Select(l => BuildSpectateSessionDto(l, lobbies, sessions))
                 .ToArray();
             return Results.Json(live, Json);
         });
-        app.MapGet("/spectate/{code}", (string code, SessionStore sessions) =>
+        app.MapGet("/spectate/{code}", (string code, HttpContext ctx, AccountStore accounts, SessionStore sessions) =>
         {
-            var lobby = lobbies.GetByCode(code) ?? lobbies.Get(code);
-            if (lobby == null || lobby.IsCancelled)
-                return Results.Json(new { error = "未找到对应的可观战锦标赛房间。", code = "SPECTATE_NOT_FOUND" }, Json, statusCode: 404);
+            var denial = TryAuthorizeSpectateAccess(ctx, code, accounts, lobbies, out var lobby, out _);
+            if (denial.HasValue)
+                return Results.Json(new { error = denial.Value.Error, code = denial.Value.Code }, Json, statusCode: denial.Value.StatusCode);
 
-            return Results.Json(BuildSpectateSessionDto(lobby, lobbies, sessions), Json);
+            return Results.Json(BuildSpectateSessionDto(lobby!, lobbies, sessions), Json);
         });
 
         // ── 房间级隔离 SSE 事件流（根治全局风暴 MP-P1-02，含断连释放与保活）──
         app.MapGet("/events", async (HttpContext ctx, AccountStore accounts, CancellationToken ct) =>
         {
-            var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: false);
-            string? lobbyId = ctx.Request.Query["lobbyId"].ToString();
-            string ownerKey = auth.Account != null
-                ? auth.Account.AccountId.ToString("N")
-                : $"anon:{ctx.Connection.RemoteIpAddress}";
-            if (string.IsNullOrWhiteSpace(lobbyId) && auth.Account != null)
+            string? lobbyParam = ctx.Request.Query["lobbyId"].ToString().Trim();
+            string? lobbyId = null;
+            string ownerKey;
+            if (!string.IsNullOrWhiteSpace(lobbyParam))
             {
-                lobbyId = lobbies.GetByMember(auth.Account.AccountId.ToString("N"))?.LobbyId;
+                var denial = TryAuthorizeSpectateAccess(ctx, lobbyParam, accounts, lobbies, out var targetLobby, out var caller);
+                if (denial.HasValue)
+                {
+                    ctx.Response.StatusCode = denial.Value.StatusCode;
+                    await ctx.Response.WriteAsJsonAsync(new { error = denial.Value.Error, code = denial.Value.Code }, ct);
+                    return;
+                }
+                lobbyId = targetLobby!.LobbyId;
+                ownerKey = caller != null
+                    ? caller.AccountId.ToString("N")
+                    : $"anon:{ctx.Connection.RemoteIpAddress}";
+            }
+            else
+            {
+                var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: false);
+                ownerKey = auth.Account != null
+                    ? auth.Account.AccountId.ToString("N")
+                    : $"anon:{ctx.Connection.RemoteIpAddress}";
+                if (auth.Account != null)
+                {
+                    lobbyId = lobbies.GetByMember(auth.Account.AccountId.ToString("N"))?.LobbyId;
+                }
             }
             await StreamLobbySseAsync(ctx, lobbies, lobbyId, spectateLobbyId: null, ownerKey, ct);
         });
         app.MapGet("/spectate/{code}/events", async (string code, HttpContext ctx, AccountStore accounts, CancellationToken ct) =>
         {
-            var lobby = lobbies.GetByCode(code) ?? lobbies.Get(code);
-            if (lobby == null || lobby.IsCancelled)
+            var denial = TryAuthorizeSpectateAccess(ctx, code, accounts, lobbies, out var lobby, out var caller);
+            if (denial.HasValue)
             {
-                ctx.Response.StatusCode = 404;
-                await ctx.Response.WriteAsJsonAsync(new { error = "未找到观战房间。", code = "SPECTATE_NOT_FOUND" }, ct);
+                ctx.Response.StatusCode = denial.Value.StatusCode;
+                await ctx.Response.WriteAsJsonAsync(new { error = denial.Value.Error, code = denial.Value.Code }, ct);
                 return;
             }
-            var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: false);
-            string ownerKey = auth.Account != null
-                ? auth.Account.AccountId.ToString("N")
+            string ownerKey = caller != null
+                ? caller.AccountId.ToString("N")
                 : $"anon:{ctx.Connection.RemoteIpAddress}";
-            await StreamLobbySseAsync(ctx, lobbies, lobby.LobbyId, spectateLobbyId: lobby.LobbyId, ownerKey, ct);
+            await StreamLobbySseAsync(ctx, lobbies, lobby!.LobbyId, spectateLobbyId: lobby.LobbyId, ownerKey, ct);
         });
+    }
+
+    private static void LeaveIfMatchingLobby(LobbyStore lobbies, string aid, string idOrCode)
+    {
+        if (string.IsNullOrWhiteSpace(idOrCode)) return;
+        var current = lobbies.GetByMember(aid);
+        if (current == null) return;
+
+        string clean = idOrCode.Trim();
+        var target = lobbies.Get(clean) ?? lobbies.GetByCode(clean);
+        bool matches = (target != null && target.LobbyId.Equals(current.LobbyId, StringComparison.OrdinalIgnoreCase))
+            || current.LobbyId.Equals(clean, StringComparison.OrdinalIgnoreCase)
+            || current.Code.Equals(clean, StringComparison.OrdinalIgnoreCase);
+        if (matches)
+        {
+            lobbies.Leave(aid);
+        }
+    }
+
+    internal static bool IsLobbyPublicSpectatable(LobbyStore.Lobby? lobby)
+        => lobby != null && !lobby.IsCancelled && lobby.IsPublic && !lobby.HasPassword && !lobby.IsInviteOnly;
+
+    /// <summary>
+    /// P1-10 统一观战/房间回放权限守卫（语义与 SocialEndpoints.TryAuthorizeLobbyChannel 完全对齐）：
+    /// - 公开、无密码且非仅邀请活跃房允许匿名只读观战；
+    /// - 私密/密码/仅邀请房或不存在/已取消房强制 Bearer 鉴权（禁用 X-Username 降级），非成员返 403，缺失/取消返 404。
+    /// </summary>
+    internal static (int StatusCode, string Code, string Error)? TryAuthorizeSpectateAccess(
+        HttpContext ctx,
+        string? codeOrId,
+        AccountStore accounts,
+        LobbyStore lobbies,
+        out LobbyStore.Lobby? lobby,
+        out AccountStore.Account? caller)
+    {
+        caller = null;
+        string clean = (codeOrId ?? string.Empty).Trim();
+        lobby = string.IsNullOrEmpty(clean) ? null : (lobbies.GetByCode(clean) ?? lobbies.Get(clean));
+
+        if (IsLobbyPublicSpectatable(lobby))
+        {
+            var optAuth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: false, allowLegacyUsernameFallback: false);
+            caller = optAuth.IsAuthenticated ? optAuth.Account : null;
+            return null;
+        }
+
+        var strictAuth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true, allowLegacyUsernameFallback: false);
+        if (!strictAuth.IsAuthenticated || strictAuth.Account == null)
+        {
+            return (
+                strictAuth.FailureStatusCode > 0 ? strictAuth.FailureStatusCode : StatusCodes.Status401Unauthorized,
+                strictAuth.ErrorCode ?? "AUTH_REQUIRED",
+                strictAuth.ErrorMessageZh ?? "访问受限观战房间前请先登录账号。");
+        }
+
+        caller = strictAuth.Account;
+        if (lobby == null || lobby.IsCancelled)
+            return (StatusCodes.Status404NotFound, "SPECTATE_NOT_FOUND", "未找到对应的观战房间。");
+
+        if (lobbies.FindMember(lobby, caller.AccountId.ToString("N")) == null)
+            return (StatusCodes.Status403Forbidden, "SPECTATE_FORBIDDEN", "该房间为受限房间，仅房间成员可观战或查看房间记录。");
+
+        return null;
     }
 
     private static async Task StreamLobbySseAsync(
@@ -3479,7 +3664,7 @@ public static class TournamentEndpoints
             hostUser = lobby.HostUsername;
             hasPwd = lobby.HasPassword;
             isInv = lobby.IsInviteOnly;
-            spectatable = lobby.HasStarted && !lobby.IsCancelled;
+            spectatable = lobby.HasStarted && IsLobbyPublicSpectatable(lobby);
         }
 
         return new PublicLobbyRowDto(
@@ -3621,7 +3806,7 @@ public static class TournamentEndpoints
                              : null)
                          ?? Guid.Empty;
 
-        uint currentDay = runSnap?.Day ?? selfMember?.FinalDay ?? 1u;
+        uint currentDay = runSnap?.Day ?? (selfMember != null ? Math.Max(selfMember.CurrentDay, selfMember.FinalDay) : 1u);
         bool isChampion = false;
         bool isEliminated = false;
         bool isConceded = false;
@@ -3830,10 +4015,15 @@ public static class TournamentEndpoints
                     p.IsEliminated))
                 .ToList();
 
-            // 修复 MP-P0-05：未满足全员就位条件时绝不提前冻结未来天配对表，仅使用只读预览！
+            bool wasFrozenBefore = lobby.Matchmaker.HasAssignedDay(currentDay);
+            // 修复 MP-P0-05 + P1-12：未满足全员就位条件时绝不提前冻结未来天配对表；由未冻结变为冻结时立即落盘防重启丢对阵
             var assignments = canFreezeDay
                 ? lobby.Matchmaker.AssignRoundMatchups(currentDay, participants, rules)
                 : lobby.Matchmaker.PreviewRoundMatchups(currentDay, participants, rules);
+            if (canFreezeDay && !wasFrozenBefore && store != null && lobby.Matchmaker.HasAssignedDay(currentDay))
+            {
+                store.PersistFrozenDayMatchupsAndLobby(lobby, currentDay);
+            }
 
             foreach (var row in list)
             {

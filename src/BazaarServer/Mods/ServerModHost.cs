@@ -70,6 +70,8 @@ public sealed class ServerModHost
     private CommunityModStore? _communityStore;
     private readonly Dictionary<string, RunModContext> _runModContextCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ModRegistry> _isolatedRegistryCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _effectiveModSetHashCache = new(StringComparer.OrdinalIgnoreCase);
+    private string _cachedDefaultEffectiveModSetHash = string.Empty;
 
     /// <summary>单局或锦标赛房间专用的独立 Mod 运行上下文（不影响服务器全局默认池；P0-18/P0-22/P0-30 契约完整导出）。</summary>
     public sealed record RunModContext(
@@ -201,6 +203,7 @@ public sealed class ServerModHost
             _communityStore = communityStore;
             _runModContextCache.Clear();
             _isolatedRegistryCache.Clear();
+            _effectiveModSetHashCache.Clear();
         }
     }
 
@@ -211,6 +214,7 @@ public sealed class ServerModHost
         {
             _runModContextCache.Clear();
             _isolatedRegistryCache.Clear();
+            _effectiveModSetHashCache.Clear();
         }
     }
 
@@ -277,9 +281,11 @@ public sealed class ServerModHost
             // 4. 解析已加载 Mod 中的扩展自定义突变词条（如 modes/custom_mutators.json）
             _modCustomMutators = ExtractModCustomMutators(_registry.LoadedPackages);
 
-            // 5. 同步刷新运行期 CardPool 与野怪池，并清空按房隔离缓存
+            // 5. 同步刷新运行期 CardPool 与野怪池，并清空按房隔离缓存与有效 Mod 哈希缓存
             _runModContextCache.Clear();
             _isolatedRegistryCache.Clear();
+            _effectiveModSetHashCache.Clear();
+            Volatile.Write(ref _cachedDefaultEffectiveModSetHash, ComputeEffectiveModSetHashFromPackages(_registry.LoadedPackages));
             SyncBoundPoolsLocked();
 
             Console.WriteLine(
@@ -740,13 +746,26 @@ public sealed class ServerModHost
             return Convert.ToHexString(fbHash).ToLowerInvariant()[..12];
         }
 
+        if (selectedModIds == null || selectedModIds.Count == 0)
+            return Volatile.Read(ref modHost._cachedDefaultEffectiveModSetHash);
+
+        string cacheKey = selectedModIds.Count == 1
+            ? (selectedModIds[0] ?? string.Empty)
+            : string.Join("|", selectedModIds);
+        if (modHost._effectiveModSetHashCache.TryGetValue(cacheKey, out var cachedHash))
+            return cachedHash;
+
         IReadOnlyList<ModPackage> effectivePackages;
         lock (modHost._gate)
         {
             var isoReg = modHost.ResolveEffectiveRegistryLocked(selectedModIds, out _, out _);
             effectivePackages = isoReg.LoadedPackages;
         }
-        return ComputeEffectiveModSetHashFromPackages(effectivePackages);
+        string computed = ComputeEffectiveModSetHashFromPackages(effectivePackages);
+        if (modHost._effectiveModSetHashCache.Count >= 256)
+            modHost._effectiveModSetHashCache.Clear();
+        modHost._effectiveModSetHashCache[cacheKey] = computed;
+        return computed;
     }
 
     internal static bool IsGameplayAffectingPackage(ModPackage pkg)

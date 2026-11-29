@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -71,7 +72,15 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _ufAnimatorSetBoolStrMethod;
     private static Type _ufUnityColliderType;
     private static PropertyInfo _ufColliderEnabledProp;
+    private static Func<object, bool> _ufColliderGetEnabledDelegate;
+    private static Action<object, bool> _ufColliderSetEnabledDelegate;
     private static MethodInfo _ufPhysicsSyncTransformsMethod;
+    private static Action _ufPhysicsSyncTransformsDelegate;
+    // 性能优化：仅在 StartRunFinalize 后的 Resume 启动窗口内才于 PlayRevealAnimations 后执行完整性巡检，常规局内翻牌零巡检
+    private static float _resumeIntegritySweepWindowUntil;
+    // 跨天/衍生玩家物品生成后的轻量显隐与控制器自愈序列号及活跃时间窗（覆盖 PvP 战后 CombatDespawnSim 混发 CardSpawned + CardDealt + 新日过场场景）
+    private static int _playerSpawnSweepSeq;
+    private static float _playerSpawnSweepWindowUntil;
 
     /// <summary>D4-P1-8：插件卸载时在主线程释放动态 CJK 字体图集、材质与字体资产 GPU 显存。</summary>
     internal static void ReleasePrivateCjkFontOnMain()
@@ -111,7 +120,10 @@ internal static partial class CompatAuditPatch
         Interlocked.Increment(ref _hour6WatchdogSeq);
         Interlocked.Increment(ref _generalShelfWatchdogSeq);
         Interlocked.Increment(ref _opponentRevealSweepSeq);
+        Interlocked.Increment(ref _playerSpawnSweepSeq);
         Interlocked.Increment(ref _resumeReconcileSeq);
+        _resumeIntegritySweepWindowUntil = 0f;
+        _playerSpawnSweepWindowUntil = 0f;
         CancelWave5Watchdogs();
     }
 
@@ -185,12 +197,16 @@ internal static partial class CompatAuditPatch
                         label: "UserFix.BoardManager.ProcessPendingRemovalBeforeChoiceLayout");
                 }
 
-                // 2. 布局宽度计算与等距排版时防护禁用碰撞体（bounds.size.x == 0 导致错位/堆叠）
+                // 2. 布局宽度计算与等距排版时防护禁用碰撞体（bounds.size.x == 0 导致错位/堆叠），优先以强类型 IEnumerable __0 接参消除 object[] __args 装箱
                 var getWidthMethod = bmType.GetMethod("GetCombinedWidthOfCardsToLayout", instFlags);
                 if (getWidthMethod != null)
                 {
+                    var wPs = getWidthMethod.GetParameters();
+                    MethodInfo wPrefix = (wPs.Length > 0 && typeof(IEnumerable).IsAssignableFrom(wPs[0].ParameterType))
+                        ? AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefixTyped))
+                        : AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefix));
                     patcher.TryPatchMethod(getWidthMethod,
-                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefix)),
+                        prefix: wPrefix,
                         postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPostfix)),
                         optional: true,
                         label: "UserFix.BoardManager.GetCombinedWidthOfCardsToLayout");
@@ -198,8 +214,12 @@ internal static partial class CompatAuditPatch
                 var layoutEvenMethod = bmType.GetMethod("LayoutChoicesEvenlySpaced", instFlags);
                 if (layoutEvenMethod != null)
                 {
+                    var lPs = layoutEvenMethod.GetParameters();
+                    MethodInfo lPrefix = (lPs.Length > 0 && typeof(IEnumerable).IsAssignableFrom(lPs[0].ParameterType))
+                        ? AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefixTyped))
+                        : AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefix));
                     patcher.TryPatchMethod(layoutEvenMethod,
-                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefix)),
+                        prefix: lPrefix,
                         postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPostfix)),
                         optional: true,
                         label: "UserFix.BoardManager.LayoutChoicesEvenlySpaced");
@@ -231,6 +251,17 @@ internal static partial class CompatAuditPatch
                         optional: true,
                         label: "UserFix.BoardManager.PlayRevealAnimations");
                 }
+            }
+
+            // 5. 新日过场动画结束（NewDayTransitionController.Close）后，若近期发生过玩家物品生成，确保复检一次显隐
+            var newDayCtrlType = GameInspector.FindTypeSafe("NewDayTransitionController");
+            var newDayCloseMethod = newDayCtrlType?.GetMethod("Close", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (newDayCloseMethod != null)
+            {
+                patcher.TryPatchMethod(newDayCloseMethod,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(NewDayTransitionClosePostfix)),
+                    optional: true,
+                    label: "UserFix.NewDayTransitionController.Close");
             }
         }
         catch (Exception ex)
@@ -504,13 +535,13 @@ internal static partial class CompatAuditPatch
             if (state is not (ERunState.Encounter or ERunState.LevelUp or ERunState.Loot or ERunState.Pedestal))
                 return true;
 
-            var cardRemoval = GetStaticDataMember("CardRemoval");
+            var cardRemoval = GameInspector.GetDataCardRemoval();
             if (cardRemoval == null) return true;
             _cardRemovalHasPendingMethod ??= cardRemoval.GetType().GetMethod("HasCardsPendingRemoval", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             if (_cardRemovalHasPendingMethod?.Invoke(cardRemoval, null) is not bool hasPending || !hasPending)
                 return true;
 
-            var ti = GetStaticDataMember("TransitionIn");
+            var ti = GameInspector.GetDataTransitionIn();
             if (!IsUnityObjectAlive(ti)) return true;
             _tiTryProcessPendingRemovalMethod ??= ti.GetType().GetMethod("TryProcessCardsPendingRemoval",
                 BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
@@ -530,49 +561,111 @@ internal static partial class CompatAuditPatch
         return true;
     }
 
+    private static bool EnsureColliderLayoutGuardDelegates()
+    {
+        if (_ufColliderGetEnabledDelegate != null && _ufColliderSetEnabledDelegate != null)
+            return true;
+
+        _ufUnityColliderType ??= GameInspector.FindTypeSafe("UnityEngine.Collider");
+        if (_ufUnityColliderType == null) return false;
+        _ufColliderEnabledProp ??= _ufUnityColliderType.GetProperty("enabled", BindingFlags.Public | BindingFlags.Instance);
+        if (_ufColliderEnabledProp == null) return false;
+
+        try
+        {
+            var pCol = Expression.Parameter(typeof(object), "col");
+            var pVal = Expression.Parameter(typeof(bool), "en");
+            var propAcc = Expression.Property(Expression.Convert(pCol, _ufUnityColliderType), _ufColliderEnabledProp);
+            _ufColliderGetEnabledDelegate = Expression.Lambda<Func<object, bool>>(propAcc, pCol).Compile();
+            _ufColliderSetEnabledDelegate = Expression.Lambda<Action<object, bool>>(Expression.Assign(propAcc, pVal), pCol, pVal).Compile();
+        }
+        catch
+        {
+            _ufColliderGetEnabledDelegate = c => _ufColliderEnabledProp.GetValue(c) is bool b && b;
+            _ufColliderSetEnabledDelegate = (c, v) => _ufColliderEnabledProp.SetValue(c, v);
+        }
+
+        if (_ufPhysicsSyncTransformsDelegate == null)
+        {
+            var physType = GameInspector.FindTypeSafe("UnityEngine.Physics");
+            _ufPhysicsSyncTransformsMethod = physType?.GetMethod("SyncTransforms", BindingFlags.Public | BindingFlags.Static);
+            if (_ufPhysicsSyncTransformsMethod != null)
+            {
+                try
+                {
+                    _ufPhysicsSyncTransformsDelegate = Expression.Lambda<Action>(Expression.Call(_ufPhysicsSyncTransformsMethod)).Compile();
+                }
+                catch
+                {
+                    _ufPhysicsSyncTransformsDelegate = () => _ufPhysicsSyncTransformsMethod.Invoke(null, null);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static void LayoutGuardCardsCore(IEnumerable list, out List<object> state)
+    {
+        state = null;
+        if (list == null) return;
+        var lookup = GameInspector.GetDataLookup();
+        if (lookup == null || !EnsureColliderLayoutGuardDelegates()) return;
+
+        bool anyEnabled = false;
+        foreach (var cardObj in list)
+        {
+            if (cardObj == null) continue;
+            // 仅处理无主货架/选项卡（LeftSocketId == null），直接强类型读取 ICard.LeftSocketId 零反射零装箱
+            if (cardObj is ICard ic)
+            {
+                if (ic.LeftSocketId.HasValue) continue;
+            }
+            else if (GameInspector.GetMember(cardObj, "LeftSocketId") != null)
+            {
+                continue;
+            }
+
+            var ctrlObj = GameInspector.GetCardControllerFast(lookup, cardObj);
+            if (ctrlObj == null)
+            {
+                _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                ctrlObj = _getCardControllerMethod?.Invoke(lookup, new[] { cardObj });
+            }
+            if (ctrlObj is not Component comp || comp == null) continue;
+            var col = comp.gameObject.GetComponent(_ufUnityColliderType);
+            if (col != null && !_ufColliderGetEnabledDelegate(col))
+            {
+                _ufColliderSetEnabledDelegate(col, true);
+                state ??= new List<object>(8);
+                state.Add(col);
+                anyEnabled = true;
+            }
+        }
+        if (anyEnabled)
+        {
+            _ufPhysicsSyncTransformsDelegate?.Invoke();
+            Interlocked.Increment(ref _layoutColliderGuardCount);
+        }
+    }
+
+    private static void LayoutGuardCardsPrefixTyped(IEnumerable __0, out List<object> __state)
+    {
+        __state = null;
+        try
+        {
+            LayoutGuardCardsCore(__0, out __state);
+        }
+        catch { }
+    }
+
     private static void LayoutGuardCardsPrefix(object __instance, object[] __args, out List<object> __state)
     {
         __state = null;
         try
         {
             if (__args == null || __args.Length == 0 || __args[0] is not IEnumerable list) return;
-            var lookup = GetStaticDataMember("CardAndSkillLookup");
-            if (lookup == null) return;
-            _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            if (_getCardControllerMethod == null) return;
-
-            _ufUnityColliderType ??= AccessTools.TypeByName("UnityEngine.Collider");
-            if (_ufUnityColliderType == null) return;
-            _ufColliderEnabledProp ??= _ufUnityColliderType.GetProperty("enabled", BindingFlags.Public | BindingFlags.Instance);
-            if (_ufColliderEnabledProp == null) return;
-
-            bool anyEnabled = false;
-            foreach (var cardObj in list)
-            {
-                if (cardObj == null) continue;
-                // 仅处理无主货架/选项卡（LeftSocketId == null）
-                if (GameInspector.GetMember(cardObj, "LeftSocketId") != null) continue;
-                var ctrlObj = _getCardControllerMethod.Invoke(lookup, new[] { cardObj });
-                if (ctrlObj is not Component comp || comp == null) continue;
-                var col = comp.gameObject.GetComponent(_ufUnityColliderType);
-                if (col != null && _ufColliderEnabledProp.GetValue(col) is bool isEn && !isEn)
-                {
-                    _ufColliderEnabledProp.SetValue(col, true);
-                    __state ??= new List<object>(8);
-                    __state.Add(col);
-                    anyEnabled = true;
-                }
-            }
-            if (anyEnabled)
-            {
-                if (_ufPhysicsSyncTransformsMethod == null)
-                {
-                    var physType = AccessTools.TypeByName("UnityEngine.Physics");
-                    _ufPhysicsSyncTransformsMethod = physType?.GetMethod("SyncTransforms", BindingFlags.Public | BindingFlags.Static);
-                }
-                _ufPhysicsSyncTransformsMethod?.Invoke(null, null);
-                Interlocked.Increment(ref _layoutColliderGuardCount);
-            }
+            LayoutGuardCardsCore(list, out __state);
         }
         catch { }
     }
@@ -582,13 +675,13 @@ internal static partial class CompatAuditPatch
         // D4-P1-12：不依赖 IsStorageOpen，无条件成对还原 Prefix 临时启用的碰撞体，防止货架/选牌卡片在非储物箱态仍残留误开启碰撞体
         try
         {
-            if (__state == null || __state.Count == 0 || _ufColliderEnabledProp == null) return;
+            if (__state == null || __state.Count == 0 || _ufColliderSetEnabledDelegate == null) return;
             for (int i = 0; i < __state.Count; i++)
             {
                 var col = __state[i];
                 if (IsUnityObjectAlive(col))
                 {
-                    _ufColliderEnabledProp.SetValue(col, false);
+                    _ufColliderSetEnabledDelegate(col, false);
                 }
             }
         }
@@ -685,6 +778,7 @@ internal static partial class CompatAuditPatch
 
                 int neededPlayerHandMask = 0;
                 bool hasOpponentSpawn = false;
+                bool hasPlayerItemSpawn = false;
                 for (int i = 0; i < materialized.Count; i++)
                 {
                     var ev = materialized[i];
@@ -693,16 +787,21 @@ internal static partial class CompatAuditPatch
                     {
                         hasOpponentSpawn = true;
                     }
-                    else if (ev.CombatantId == ECombatantId.Player &&
-                             ev.Section == EInventorySection.Hand &&
-                             ev.Socket.HasValue)
+                    else if (ev.CombatantId == ECombatantId.Player)
                     {
-                        int sock = (int)ev.Socket.Value;
-                        int width = ResolveSpawnedCardSlotWidth(ev.TemplateId);
-                        int endSock = Math.Min(10, sock + width);
-                        for (int s = Math.Max(0, sock); s < endSock; s++)
+                        if (ev.Type == ECardType.Item)
                         {
-                            neededPlayerHandMask |= (1 << s);
+                            hasPlayerItemSpawn = true;
+                        }
+                        if (ev.Section == EInventorySection.Hand && ev.Socket.HasValue)
+                        {
+                            int sock = (int)ev.Socket.Value;
+                            int width = ResolveSpawnedCardSlotWidth(ev.TemplateId);
+                            int endSock = Math.Min(10, sock + width);
+                            for (int s = Math.Max(0, sock); s < endSock; s++)
+                            {
+                                neededPlayerHandMask |= (1 << s);
+                            }
                         }
                     }
                 }
@@ -716,6 +815,12 @@ internal static partial class CompatAuditPatch
                 if (hasOpponentSpawn)
                 {
                     ScheduleOpponentCardsVisibilitySweep();
+                }
+
+                if (hasPlayerItemSpawn)
+                {
+                    _playerSpawnSweepWindowUntil = Time.unscaledTime + 8f;
+                    SchedulePlayerSpawnedCardsVisibilitySweep(450, 1250, 2400, 3800);
                 }
             }
         }
@@ -1010,13 +1115,20 @@ internal static partial class CompatAuditPatch
 
     private static void BoardManagerPlayRevealPostfix(Task __result)
     {
+        // 性能优化：仅在 Resume 启动窗口或近期玩家衍生/跨天物品生成窗口内触发巡检，日常局内翻牌零开销早退！
+        bool inResumeWindow = Time.unscaledTime <= _resumeIntegritySweepWindowUntil;
+        bool inPlayerSpawnWindow = Time.unscaledTime <= _playerSpawnSweepWindowUntil;
+        if (!inResumeWindow && !inPlayerSpawnWindow)
+            return;
+
         try
         {
             if (__result == null || __result.IsCompleted)
             {
-                if (_dataCanWeDisplaySeqNodesProp?.GetValue(null) is bool canDisp && canDisp)
+                if (GameInspector.GetDataCanWeDisplaySeqNodes())
                 {
-                    ScheduleResumeIntegritySweep(350);
+                    if (inResumeWindow) ScheduleResumeIntegritySweep(350);
+                    if (inPlayerSpawnWindow) SchedulePlayerSpawnedCardsVisibilitySweep(200);
                 }
                 return;
             }
@@ -1028,9 +1140,14 @@ internal static partial class CompatAuditPatch
                 {
                     try
                     {
-                        if (_dataCanWeDisplaySeqNodesProp?.GetValue(null) is bool canDisp && canDisp)
+                        if (!GameInspector.GetDataCanWeDisplaySeqNodes()) return;
+                        if (Time.unscaledTime <= _resumeIntegritySweepWindowUntil)
                         {
                             ScheduleResumeIntegritySweep(250);
+                        }
+                        if (Time.unscaledTime <= _playerSpawnSweepWindowUntil)
+                        {
+                            SchedulePlayerSpawnedCardsVisibilitySweep(200);
                         }
                     }
                     catch { }
@@ -1040,8 +1157,21 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
+    private static void NewDayTransitionClosePostfix()
+    {
+        try
+        {
+            if (Time.unscaledTime <= _playerSpawnSweepWindowUntil)
+            {
+                SchedulePlayerSpawnedCardsVisibilitySweep(200, 900);
+            }
+        }
+        catch { }
+    }
+
     private static void StartRunFinalizePostfix(Task __result)
     {
+        _resumeIntegritySweepWindowUntil = Time.unscaledTime + 8f;
         if (__result == null)
         {
             ScheduleResumeIntegritySweep(450, 1300);
@@ -1051,6 +1181,10 @@ internal static partial class CompatAuditPatch
         {
             __result.ContinueWith(_ =>
             {
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    _resumeIntegritySweepWindowUntil = Time.unscaledTime + 8f;
+                });
                 ScheduleResumeIntegritySweep(250, 1100);
             }, TaskScheduler.Default);
         }
@@ -1147,6 +1281,105 @@ internal static partial class CompatAuditPatch
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.EnsureOpponentCardsVisibleOnMain: " + ex.Message);
+        }
+    }
+
+    private static void SchedulePlayerSpawnedCardsVisibilitySweep(params int[] delaysMs)
+    {
+        try
+        {
+            int[] delays = (delaysMs != null && delaysMs.Length > 0)
+                ? delaysMs
+                : new[] { 450, 1250, 2400, 3800 };
+            int seq = Interlocked.Increment(ref _playerSpawnSweepSeq);
+            foreach (int delay in delays)
+            {
+                _ = Task.Delay(delay).ContinueWith(_ =>
+                {
+                    if (Volatile.Read(ref _playerSpawnSweepSeq) != seq) return;
+                    MainThreadDispatcher.Enqueue(() => EnsurePlayerSpawnedCardsVisibleOnMain(seq));
+                }, TaskScheduler.Default);
+            }
+        }
+        catch { }
+    }
+
+    private static void EnsurePlayerSpawnedCardsVisibleOnMain(int expectedSeq)
+    {
+        try
+        {
+            if (Volatile.Read(ref _playerSpawnSweepSeq) != expectedSeq) return;
+            if (IsNewDayTransitionActiveOrPending()) return;
+            if (_dataCanWeDisplaySeqNodesProp?.GetValue(null) is bool canDisp && !canDisp) return;
+
+            var dataState = GameInspector.GetDataCurrentState();
+            if (GameInspector.GetMember(dataState, "StateName") is ERunState runState &&
+                runState is ERunState.PVPCombat or ERunState.Combat or ERunState.EndRunVictory or ERunState.EndRunDefeat)
+            {
+                return;
+            }
+
+            var bm = GameInspector.GetBoardManagerCached();
+            if (!IsUnityObjectAlive(bm) || IsBoardManagerBusy(bm)) return;
+
+            var run = GameInspector.GetDataRun();
+            var player = GameInspector.GetMember(run, "Player");
+            var entities = GameInspector.GetDataEntities();
+            var lookup = GetStaticDataMember("CardAndSkillLookup");
+            if (player == null || entities == null || lookup == null) return;
+
+            _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_getCardControllerMethod == null) return;
+
+            bool storageOpen = _dataIsStorageOpenProp?.GetValue(null) is bool so && so;
+            var missingPlayerItems = new List<object>();
+            int revealedCount = 0;
+
+            foreach (DictionaryEntry kv in entities)
+            {
+                var cardObj = kv.Value;
+                if (cardObj is not ICard ic || ic.Type != ECardType.Item) continue;
+                var owner = GameInspector.GetMember(cardObj, "Owner");
+                if (!ReferenceEquals(owner, player)) continue;
+
+                var ctrl = _getCardControllerMethod.Invoke(lookup, new[] { cardObj });
+                if (!IsUnityObjectAlive(ctrl))
+                {
+                    missingPlayerItems.Add(cardObj);
+                    continue;
+                }
+
+                var secObj = GameInspector.GetMember(cardObj, "Section");
+                if (secObj is EInventorySection sec
+                    && (sec == EInventorySection.Hand || (sec == EInventorySection.Stash && storageOpen))
+                    && ctrl is Component comp && comp.gameObject.activeInHierarchy)
+                {
+                    EnsureCardControllerVisibleCache(ctrl);
+                    bool visible = _ufCardCtrlIsVisibleProp?.GetValue(ctrl) is bool v && v;
+                    if (!visible)
+                    {
+                        ForceShowCardController(ctrl);
+                        revealedCount++;
+                    }
+                }
+            }
+
+            if (revealedCount > 0)
+            {
+                Interlocked.Add(ref _resumeCardsRecoveredCount, revealedCount);
+                BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] Post-spawn sweep revealed {revealedCount} hidden player item(s)");
+            }
+
+            if (missingPlayerItems.Count > 0 && !IsBoardManagerBusy(bm))
+            {
+                Interlocked.Add(ref _resumeCardsRecoveredCount, missingPlayerItems.Count);
+                BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] Post-spawn sweep respawning {missingPlayerItems.Count} missing player item controller(s)");
+                TryRespawnMissingCards(bm, missingPlayerItems, rebuildSkills: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.EnsurePlayerSpawnedCardsVisibleOnMain: " + ex.Message);
         }
     }
 
@@ -1344,10 +1577,14 @@ internal static partial class CompatAuditPatch
         try
         {
             _ufCardCtrlShowCardMethod?.Invoke(ctrl, new object[] { true });
+            if (ctrl is Component ctrlComp && !ctrlComp.gameObject.activeInHierarchy)
+            {
+                return;
+            }
             var anim = _ufCardCtrlAnimatorField != null
                 ? _ufCardCtrlAnimatorField.GetValue(ctrl)
                 : _ufCardCtrlAnimatorProp?.GetValue(ctrl);
-            if (IsUnityObjectAlive(anim))
+            if (IsUnityObjectAlive(anim) && (anim is not Behaviour animBeh || animBeh.isActiveAndEnabled))
             {
                 if (_ufAnimCardFaceUpParamField == null)
                 {

@@ -99,9 +99,14 @@ public sealed class LocalizationLoader : ILocalizationStore
     public bool HasOfficialTitle(CardTemplate card)
     {
         if (card == null) return false;
-        if (TryGetText(card.Localization?.Title?.Key, out var titleText) && !string.IsNullOrWhiteSpace(titleText))
+        var titleKey = card.Localization?.Title?.Key;
+        if (TryGetText(titleKey, out var titleText) && !string.IsNullOrWhiteSpace(titleText))
             return true;
-        if (TryGetText(card.TranslationKey, out var fallbackText) && !string.IsNullOrWhiteSpace(fallbackText))
+        if (!string.IsNullOrEmpty(card.DisplayTitle) &&
+            TryGetText(OverlayLocalizationStore.ComputeOfficialMd5Hash(card.DisplayTitle), out var md5Text) &&
+            !string.IsNullOrWhiteSpace(md5Text))
+            return true;
+        if (string.IsNullOrWhiteSpace(titleKey) && TryGetText(card.TranslationKey, out var fallbackText) && !string.IsNullOrWhiteSpace(fallbackText))
             return true;
         return false;
     }
@@ -110,11 +115,17 @@ public sealed class LocalizationLoader : ILocalizationStore
     public string GetLocalizedTitle(CardTemplate card)
     {
         if (card == null) return string.Empty;
-        if (TryGetText(card.Localization?.Title?.Key, out var titleText) && !string.IsNullOrWhiteSpace(titleText))
+        var titleKey = card.Localization?.Title?.Key;
+        if (TryGetText(titleKey, out var titleText) && !string.IsNullOrWhiteSpace(titleText))
             return titleText;
-        if (TryGetText(card.TranslationKey, out var fallbackText) && !string.IsNullOrWhiteSpace(fallbackText))
+        var rawTitle = card.DisplayTitle;
+        if (!string.IsNullOrEmpty(rawTitle) &&
+            TryGetText(OverlayLocalizationStore.ComputeOfficialMd5Hash(rawTitle), out var md5Text) &&
+            !string.IsNullOrWhiteSpace(md5Text))
+            return md5Text;
+        if (string.IsNullOrWhiteSpace(titleKey) && TryGetText(card.TranslationKey, out var fallbackText) && !string.IsNullOrWhiteSpace(fallbackText))
             return fallbackText;
-        return card.DisplayTitle;
+        return rawTitle;
     }
 
     /// <inheritdoc />

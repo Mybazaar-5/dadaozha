@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Linq.Expressions;
 using System.Reflection;
 using BazaarGameShared.Domain.Runs;
 using BazaarLauncher.Core;
@@ -16,6 +17,10 @@ internal static partial class CompatAuditPatch
     private static PropertyInfo _lrStateNameProp;
     private static PropertyInfo _lrRerollsRemainingProp;
     private static PropertyInfo _lrRerollCostProp;
+    private static Func<object, ERunState> _lrGetStateNameDelegate;
+    private static Func<object, uint> _lrGetRerollsRemainingDelegate;
+    private static Func<object, object> _lrGetRerollCostDelegate;
+    private static Type _lrLootStateType;
     private static FieldInfo _lrBmButtonsForRevealField;
     private static FieldInfo _lrBmDefaultCombatButtonsField;
     private static FieldInfo _lrBmDefaultMerchantButtonsField;
@@ -45,25 +50,30 @@ internal static partial class CompatAuditPatch
     {
         try
         {
-            var dataType = AccessTools.TypeByName("TheBazaar.Data");
+            var dataType = GameInspector.FindTypeSafe("TheBazaar.Data");
             _lrDataCurrentStateProp = dataType?.GetProperty("CurrentState", BindingFlags.Public | BindingFlags.Static);
+            _lrLootStateType = GameInspector.FindTypeSafe("TheBazaar.LootState");
             var runStateType = _lrDataCurrentStateProp?.PropertyType;
             if (runStateType != null)
             {
-                // RunState.StateName 在 BazaarGameClient.dll 中为 public ERunState 字段，非属性；优先按字段读取并保留属性回退
+                // RunState.StateName 在 BazaarGameClient.dll 中为 public ERunState 字段，非属性；优先按字段读取并编译无装箱委托
                 _lrStateNameField = runStateType.GetField("StateName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _lrStateNameProp = runStateType.GetProperty("StateName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _lrRerollsRemainingProp = runStateType.GetProperty("RerollsRemaining", BindingFlags.Public | BindingFlags.Instance);
                 _lrRerollCostProp = runStateType.GetProperty("RerollCost", BindingFlags.Public | BindingFlags.Instance);
+
+                _lrGetStateNameDelegate = GameInspector.CompileInstanceGetter<ERunState>(runStateType, "StateName");
+                _lrGetRerollsRemainingDelegate = CompileUInt32MemberGetter(runStateType, _lrRerollsRemainingProp);
+                _lrGetRerollCostDelegate = GameInspector.CompileInstanceGetter<object>(runStateType, "RerollCost");
             }
 
-            _lrStateOpsEnumType = AccessTools.TypeByName("TheBazaar.StateOps");
+            _lrStateOpsEnumType = GameInspector.FindTypeSafe("TheBazaar.StateOps");
             if (_lrStateOpsEnumType != null && Enum.IsDefined(_lrStateOpsEnumType, "Reroll"))
             {
                 _lrStateOpsRerollFlag = Convert.ToInt32(Enum.Parse(_lrStateOpsEnumType, "Reroll"));
             }
 
-            var bbmType = AccessTools.TypeByName("TheBazaar.BoardButtonsManager");
+            var bbmType = GameInspector.FindTypeSafe("TheBazaar.BoardButtonsManager");
             if (bbmType != null)
             {
                 _lrBbmShowButtonsMethod = AccessTools.Method(bbmType, "ShowButtons");
@@ -75,7 +85,7 @@ internal static partial class CompatAuditPatch
                 _lrBbmRerollProp = bbmType.GetProperty("Reroll", BindingFlags.Public | BindingFlags.Instance);
             }
 
-            var rerollBtnType = AccessTools.TypeByName("TheBazaar.RerollButton");
+            var rerollBtnType = GameInspector.FindTypeSafe("TheBazaar.RerollButton");
             if (rerollBtnType != null)
             {
                 _lrRerollUpdateViewMethod = AccessTools.Method(rerollBtnType, "UpdateView");
@@ -84,16 +94,28 @@ internal static partial class CompatAuditPatch
                 _lrRerollIsEnabledProp = rerollBtnType.GetProperty("IsEnabled", BindingFlags.Public | BindingFlags.Instance);
             }
 
-            // 1. 在 AppState.CanHandleOperation / ExecuteIfAllowed 中为多页 LootState 安全放行 StateOps.Reroll（全程标准 bool/Func<bool> 签名，零枚举拆装箱风险）
-            var appStateType = AccessTools.TypeByName("TheBazaar.AppState");
+            // 1. 在 AppState.CanHandleOperation / ExecuteIfAllowed 中采用泛型闭合无装箱钩子，彻底消除高频调用的 StateOps 枚举装箱
+            var appStateType = GameInspector.FindTypeSafe("TheBazaar.AppState");
             if (appStateType != null && _lrStateOpsEnumType != null && _lrStateOpsRerollFlag != 0)
             {
                 var canHandle = AccessTools.Method(appStateType, "CanHandleOperation", new[] { _lrStateOpsEnumType });
                 if (canHandle != null)
                 {
+                    MethodInfo canHandleHook = AccessTools.Method(typeof(CompatAuditPatch), nameof(AppStateCanHandleOperationPostfix));
+                    if (_lrStateOpsEnumType.IsValueType && _lrStateOpsEnumType.IsEnum)
+                    {
+                        var open = typeof(CompatAuditPatch).GetMethod(
+                            nameof(AppStateCanHandleOperationPostfixGeneric),
+                            BindingFlags.NonPublic | BindingFlags.Static);
+                        if (open != null)
+                        {
+                            try { canHandleHook = open.MakeGenericMethod(_lrStateOpsEnumType); } catch { }
+                        }
+                    }
+
                     patcher.TryPatchMethod(
                         canHandle,
-                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(AppStateCanHandleOperationPostfix)),
+                        postfix: canHandleHook,
                         optional: true,
                         label: "Compat.LootReroll.AppState.CanHandleOperation");
                 }
@@ -101,9 +123,21 @@ internal static partial class CompatAuditPatch
                 var execIfAllowed = AccessTools.Method(appStateType, "ExecuteIfAllowed", new[] { _lrStateOpsEnumType, typeof(Func<bool>) });
                 if (execIfAllowed != null)
                 {
+                    MethodInfo execHook = AccessTools.Method(typeof(CompatAuditPatch), nameof(AppStateExecuteIfAllowedPrefix));
+                    if (_lrStateOpsEnumType.IsValueType && _lrStateOpsEnumType.IsEnum)
+                    {
+                        var open = typeof(CompatAuditPatch).GetMethod(
+                            nameof(AppStateExecuteIfAllowedPrefixGeneric),
+                            BindingFlags.NonPublic | BindingFlags.Static);
+                        if (open != null)
+                        {
+                            try { execHook = open.MakeGenericMethod(_lrStateOpsEnumType); } catch { }
+                        }
+                    }
+
                     patcher.TryPatchMethod(
                         execIfAllowed,
-                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(AppStateExecuteIfAllowedPrefix)),
+                        prefix: execHook,
                         optional: true,
                         label: "Compat.LootReroll.AppState.ExecuteIfAllowed");
                 }
@@ -164,34 +198,89 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static Func<object, uint> CompileUInt32MemberGetter(Type ownerType, PropertyInfo prop)
+    {
+        if (ownerType == null || prop == null || prop.GetMethod == null) return null;
+        try
+        {
+            var p = Expression.Parameter(typeof(object), "s");
+            Expression access = Expression.Property(Expression.Convert(p, ownerType), prop);
+            if (access.Type == typeof(uint))
+            {
+                return Expression.Lambda<Func<object, uint>>(access, p).Compile();
+            }
+            if (access.Type == typeof(uint?))
+            {
+                return Expression.Lambda<Func<object, uint>>(
+                    Expression.Coalesce(access, Expression.Constant(0u)), p).Compile();
+            }
+            if (access.Type == typeof(int))
+            {
+                return Expression.Lambda<Func<object, uint>>(
+                    Expression.Condition(
+                        Expression.GreaterThan(access, Expression.Constant(0)),
+                        Expression.Convert(access, typeof(uint)),
+                        Expression.Constant(0u)), p).Compile();
+            }
+            if (access.Type == typeof(int?))
+            {
+                var coalesced = Expression.Coalesce(access, Expression.Constant(0));
+                return Expression.Lambda<Func<object, uint>>(
+                    Expression.Condition(
+                        Expression.GreaterThan(coalesced, Expression.Constant(0)),
+                        Expression.Convert(coalesced, typeof(uint)),
+                        Expression.Constant(0u)), p).Compile();
+            }
+        }
+        catch { }
+
+        return s =>
+        {
+            object v = prop.GetValue(s);
+            return v != null ? Convert.ToUInt32(v) : 0u;
+        };
+    }
+
     private static bool IsPaginatedLootRerollActive()
     {
         try
         {
-            object curState = _lrDataCurrentStateProp?.GetValue(null);
+            object curState = GameInspector.GetDataCurrentState();
             if (curState == null) return false;
 
-            object stateNameObj = _lrStateNameField != null
-                ? _lrStateNameField.GetValue(curState)
-                : _lrStateNameProp?.GetValue(curState);
-            if (stateNameObj == null) return false;
-            if (stateNameObj is ERunState ers)
+            if (_lrGetStateNameDelegate != null)
             {
-                if (ers != ERunState.Loot) return false;
+                if (_lrGetStateNameDelegate(curState) != ERunState.Loot) return false;
             }
-            else if (!string.Equals(stateNameObj.ToString(), "Loot", StringComparison.OrdinalIgnoreCase))
+            else
             {
-                return false;
+                object stateNameObj = _lrStateNameField != null
+                    ? _lrStateNameField.GetValue(curState)
+                    : _lrStateNameProp?.GetValue(curState);
+                if (stateNameObj is ERunState ers)
+                {
+                    if (ers != ERunState.Loot) return false;
+                }
+                else if (stateNameObj == null || !string.Equals(stateNameObj.ToString(), "Loot", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
             }
 
-            object remObj = _lrRerollsRemainingProp?.GetValue(curState);
-            if (remObj == null) return false;
-            uint remaining = Convert.ToUInt32(remObj);
-            if (remaining == 0) return false;
+            if (_lrGetRerollsRemainingDelegate != null)
+            {
+                if (_lrGetRerollsRemainingDelegate(curState) == 0u) return false;
+            }
+            else
+            {
+                object remObj = _lrRerollsRemainingProp?.GetValue(curState);
+                if (remObj == null || Convert.ToUInt32(remObj) == 0u) return false;
+            }
 
-            object costObj = _lrRerollCostProp?.GetValue(curState);
-            if (costObj == null) return false;
-            return true;
+            object costObj = _lrGetRerollCostDelegate != null
+                ? _lrGetRerollCostDelegate(curState)
+                : _lrRerollCostProp?.GetValue(curState);
+            return costObj != null;
         }
         catch
         {
@@ -199,10 +288,20 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static bool IsLootStateInstance(object appStateInstance)
+    {
+        if (appStateInstance == null) return false;
+        if (_lrLootStateType != null)
+        {
+            return ReferenceEquals(appStateInstance.GetType(), _lrLootStateType);
+        }
+        return string.Equals(appStateInstance.GetType().Name, "LootState", StringComparison.Ordinal);
+    }
+
     private static bool IsLootRerollOperation(object appStateInstance, object opObj)
     {
         if (appStateInstance == null || opObj == null || _lrStateOpsRerollFlag == 0) return false;
-        if (!string.Equals(appStateInstance.GetType().Name, "LootState", StringComparison.Ordinal)) return false;
+        if (!IsLootStateInstance(appStateInstance)) return false;
         try
         {
             return (Convert.ToInt32(opObj) & _lrStateOpsRerollFlag) != 0 && IsPaginatedLootRerollActive();
@@ -211,6 +310,40 @@ internal static partial class CompatAuditPatch
         {
             return false;
         }
+    }
+
+    private static void AppStateCanHandleOperationPostfixGeneric<TOp>(object __instance, TOp __0, ref bool __result)
+        where TOp : struct, Enum
+    {
+        // O(1) 零装箱快速早退：已允许、非 Reroll 操作位、或非 LootState 时直接返回，零反射零堆分配
+        if (__result || (EnumToInt32<TOp>.Convert(__0) & _lrStateOpsRerollFlag) == 0 || !IsLootStateInstance(__instance))
+            return;
+        try
+        {
+            if (IsPaginatedLootRerollActive())
+            {
+                __result = true;
+            }
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch.LootReroll:L225", diagEx); }
+    }
+
+    private static bool AppStateExecuteIfAllowedPrefixGeneric<TOp>(object __instance, TOp __0, Func<bool> __1, ref bool __result)
+        where TOp : struct, Enum
+    {
+        // O(1) 零装箱快速早退：非 Reroll 操作位或非 LootState 时直接放行原方法
+        if ((EnumToInt32<TOp>.Convert(__0) & _lrStateOpsRerollFlag) == 0 || !IsLootStateInstance(__instance))
+            return true;
+        try
+        {
+            if (IsPaginatedLootRerollActive())
+            {
+                __result = __1 != null && __1();
+                return false;
+            }
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch.LootReroll:L238", diagEx); }
+        return true;
     }
 
     private static void AppStateCanHandleOperationPostfix(object __instance, object __0, ref bool __result)
