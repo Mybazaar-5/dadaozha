@@ -3600,6 +3600,8 @@ public sealed class RunEngine
                         poolPartition: ghostPartition));
                 _run.PendingPvpGhost = ghost;
                 p2Core = PvpGhostPool.ToPlayerState(ghost, _repo);
+                oppGold = Math.Max(0, p2Core.Gold);
+                oppIncome = Math.Max(0, p2Core.Income);
                 if (p2Core.Hand.Cards.Count == 0)
                 {
                     var fallbackTpl = _repo.AlwaysSpawnableItems.FirstOrDefault() ?? _repo.CardsById.Values.FirstOrDefault(c => c.Type == "Item");
@@ -4040,6 +4042,11 @@ public sealed class RunEngine
             int selfInitHp = flipTimelinePerspective ? initialBaseline.P2Hp : initialBaseline.P1Hp;
             int oppInitMaxHp = flipTimelinePerspective ? initialBaseline.P1MaxHp : initialBaseline.P2MaxHp;
             int oppInitHp = flipTimelinePerspective ? initialBaseline.P1Hp : initialBaseline.P2Hp;
+            int oppInitShield = flipTimelinePerspective ? initialBaseline.P1Shield : initialBaseline.P2Shield;
+            int oppInitBurn = flipTimelinePerspective ? initialBaseline.P1Burn : initialBaseline.P2Burn;
+            int oppInitPoison = flipTimelinePerspective ? initialBaseline.P1Poison : initialBaseline.P2Poison;
+            int oppInitRegen = flipTimelinePerspective ? initialBaseline.P1Regen : initialBaseline.P2Regen;
+            int oppInitPdr = flipTimelinePerspective ? initialBaseline.P1PercentDamageReduction : initialBaseline.P2PercentDamageReduction;
             int oppInitRageMax = flipTimelinePerspective ? initialBaseline.P1RageMax : initialBaseline.P2RageMax;
             int oppInitEnragedDurMax = flipTimelinePerspective ? initialBaseline.P1EnragedDurationMax : initialBaseline.P2EnragedDurationMax;
             int oppInitTempoCdMax = flipTimelinePerspective ? initialBaseline.P1TempoGainCooldownMax : initialBaseline.P2TempoGainCooldownMax;
@@ -4051,6 +4058,16 @@ public sealed class RunEngine
                     ? Math.Min(oppInitHp, oppInitMaxHp)
                     : oppInitMaxHp;
             }
+            if (oppInitShield > 0)
+                _run.OpponentAttributes[EPlayerAttributeType.Shield] = oppInitShield;
+            if (oppInitBurn > 0)
+                _run.OpponentAttributes[EPlayerAttributeType.Burn] = oppInitBurn;
+            if (oppInitPoison > 0)
+                _run.OpponentAttributes[EPlayerAttributeType.Poison] = oppInitPoison;
+            if (oppInitRegen > 0)
+                _run.OpponentAttributes[EPlayerAttributeType.HealthRegen] = oppInitRegen;
+            if (oppInitPdr > 0)
+                _run.OpponentAttributes[EPlayerAttributeType.PercentDamageReduction] = oppInitPdr;
             if (selfInitMaxHp > 0)
             {
                 combatSpawnPlayerMaxHp = selfInitMaxHp;

@@ -140,6 +140,25 @@ public sealed class PvpGhostPool
         public string Hero { get; init; } = "Vanessa";
         public int Level { get; init; } = 1;
         public int HealthMax { get; init; } = GameDefaults.StartingHealth;
+        /// <summary>开战初始秒回/再生（HealthRegen，0 表示无初始秒回）。</summary>
+        public int HealthRegen { get; init; }
+        /// <summary>开战初始护盾（Shield，0 表示无初始护盾）。</summary>
+        public int Shield { get; init; }
+        /// <summary>对手持有金币（Gold，影响按金币缩放的卡牌/技能）。</summary>
+        public int Gold { get; init; }
+        /// <summary>对手收入（Income，null 表示沿用默认初始收入 5；支持显式设为 0）。</summary>
+        public int? Income { get; init; }
+        /// <summary>对手全局暴击率百分比加成（CritChance，0..100，叠加至所有卡牌暴击率）。</summary>
+        public int CritChance { get; init; }
+        /// <summary>对手百分比减伤（PercentDamageReduction，0..100）。</summary>
+        public int PercentDamageReduction { get; init; }
+        /// <summary>开战初始灼烧层数（Burn，0 表示无初始灼烧）。</summary>
+        public int Burn { get; init; }
+        /// <summary>开战初始剧毒层数（Poison，0 表示无初始剧毒）。</summary>
+        public int Poison { get; init; }
+        /// <summary>有效收入值（兼容旧镜像缺省 Income=null 时回退至默认 5）。</summary>
+        [JsonIgnore]
+        public int EffectiveIncome => Income ?? GameDefaults.StartingIncome;
         public int Prestige { get; init; } = GameDefaults.StartingPrestige;
         public int Wins { get; init; }
         public int Losses { get; init; }
@@ -238,6 +257,14 @@ public sealed class PvpGhostPool
         public double EstimatedWinRate { get; set; } = 0.5;
         public bool IsCustomRule { get; set; }
         public string? PoolPartition { get; set; }
+        public int HealthRegen { get; set; }
+        public int Shield { get; set; }
+        public int Gold { get; set; }
+        public int? Income { get; set; }
+        public int CritChance { get; set; }
+        public int PercentDamageReduction { get; set; }
+        public int Burn { get; set; }
+        public int Poison { get; set; }
         public List<GhostItem> Items { get; set; } = new();
         public List<GhostSkill> Skills { get; set; } = new();
         public List<GhostSocketEffect>? SocketEffects { get; set; }
@@ -2559,6 +2586,14 @@ public sealed class PvpGhostPool
             Hero = board.Hero,
             Level = board.Level,
             HealthMax = board.HealthMax,
+            HealthRegen = board.HealthRegen,
+            Shield = board.Shield,
+            Gold = board.Gold,
+            Income = board.Income,
+            CritChance = board.CritChance,
+            PercentDamageReduction = board.PercentDamageReduction,
+            Burn = board.Burn,
+            Poison = board.Poison,
             Prestige = board.Prestige,
             Wins = board.Wins,
             Losses = board.Losses,
@@ -2764,6 +2799,13 @@ public sealed class PvpGhostPool
         int wins = (int)run.Victories;
         int losses = (int)run.Defeats;
         int healthMax = Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth));
+        int healthRegen = Math.Max(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthRegen, 0));
+        int gold = Math.Max(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0));
+        int income = Math.Max(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, GameDefaults.StartingIncome));
+        int pdr = Math.Clamp(run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.PercentDamageReduction, 0), 0, 100);
+        int critChance = Enum.TryParse<EPlayerAttributeType>("CritChance", ignoreCase: true, out var critAttrSnap)
+            ? Math.Clamp(run.PlayerAttributes.GetValueOrDefault(critAttrSnap, 0), 0, 100)
+            : 0;
         int prestige = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, GameDefaults.StartingPrestige);
         int level = Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1));
         int unlockedSlots = run.UnlockedSlots > 0 ? run.UnlockedSlots : DefaultUnlockedMaskForDay(safeDay);
@@ -2801,6 +2843,11 @@ public sealed class PvpGhostPool
             Hero = hero,
             Level = level,
             HealthMax = healthMax,
+            HealthRegen = healthRegen,
+            Gold = gold,
+            Income = income,
+            CritChance = critChance,
+            PercentDamageReduction = pdr,
             Prestige = prestige,
             Wins = wins,
             Losses = losses,
@@ -3044,6 +3091,13 @@ public sealed class PvpGhostPool
         int wins = (int)run.Victories;
         int losses = (int)run.Defeats;
         int healthMax = Math.Max(100, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth));
+        int healthRegen = Math.Max(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthRegen, 0));
+        int gold = Math.Max(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0));
+        int income = Math.Max(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, GameDefaults.StartingIncome));
+        int pdr = Math.Clamp(run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.PercentDamageReduction, 0), 0, 100);
+        int critChance = Enum.TryParse<EPlayerAttributeType>("CritChance", ignoreCase: true, out var critAttrRec)
+            ? Math.Clamp(run.PlayerAttributes.GetValueOrDefault(critAttrRec, 0), 0, 100)
+            : 0;
         int prestige = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, GameDefaults.StartingPrestige);
         int level = Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1));
         int unlockedSlots = run.UnlockedSlots > 0 ? run.UnlockedSlots : DefaultUnlockedMaskForDay(day);
@@ -3063,6 +3117,11 @@ public sealed class PvpGhostPool
             EstimatedWinRate = estWr,
             IsCustomRule = effectiveCustom,
             PoolPartition = resolvedPartition,
+            HealthRegen = healthRegen,
+            Gold = gold,
+            Income = income,
+            CritChance = critChance,
+            PercentDamageReduction = pdr,
             Items = items,
             Skills = skills,
             SocketEffects = socketEffects.Count > 0 ? socketEffects : null,
@@ -3076,6 +3135,11 @@ public sealed class PvpGhostPool
             Hero = hero,
             Level = level,
             HealthMax = healthMax,
+            HealthRegen = healthRegen,
+            Gold = gold,
+            Income = income,
+            CritChance = critChance,
+            PercentDamageReduction = pdr,
             Prestige = prestige,
             Wins = wins,
             Losses = losses,
@@ -3450,6 +3514,14 @@ public sealed class PvpGhostPool
             Hero = source.Hero,
             Level = Math.Max(source.Level, targetDay),
             HealthMax = source.HealthMax, // 具体倍率由 CombatModifiers.FromRulesAndDay 统一缩放，防止双重乘算
+            HealthRegen = source.HealthRegen,
+            Shield = source.Shield,
+            Gold = source.Gold,
+            Income = source.Income,
+            CritChance = source.CritChance,
+            PercentDamageReduction = source.PercentDamageReduction,
+            Burn = source.Burn,
+            Poison = source.Poison,
             Prestige = Math.Max(1, source.Prestige),
             Wins = Math.Max(source.Wins, targetDay - 1),
             Losses = source.Losses,
@@ -3816,6 +3888,14 @@ public sealed class PvpGhostPool
                 Hero = string.IsNullOrWhiteSpace(row.Hero) ? "Vanessa" : row.Hero,
                 Level = Math.Max(1, row.Level),
                 HealthMax = Math.Max(100, row.HealthMax),
+                HealthRegen = Math.Max(0, payload.HealthRegen),
+                Shield = Math.Max(0, payload.Shield),
+                Gold = Math.Max(0, payload.Gold),
+                Income = payload.Income.HasValue ? Math.Max(0, payload.Income.Value) : null,
+                CritChance = Math.Clamp(payload.CritChance, 0, 100),
+                PercentDamageReduction = Math.Clamp(payload.PercentDamageReduction, 0, 100),
+                Burn = Math.Max(0, payload.Burn),
+                Poison = Math.Max(0, payload.Poison),
                 Prestige = row.Prestige,
                 Wins = row.Wins,
                 Losses = row.Losses,
@@ -3874,6 +3954,14 @@ public sealed class PvpGhostPool
                 Hero = hero,
                 Level = Math.Max(1, board.Level),
                 HealthMax = healthMax,
+                HealthRegen = Math.Max(0, board.HealthRegen),
+                Shield = Math.Max(0, board.Shield),
+                Gold = Math.Max(0, board.Gold),
+                Income = board.Income.HasValue ? Math.Max(0, board.Income.Value) : null,
+                CritChance = Math.Clamp(board.CritChance, 0, 100),
+                PercentDamageReduction = Math.Clamp(board.PercentDamageReduction, 0, 100),
+                Burn = Math.Max(0, board.Burn),
+                Poison = Math.Max(0, board.Poison),
                 Prestige = board.Prestige > 0 ? board.Prestige : 20,
                 Wins = board.Wins,
                 Losses = board.Losses,
@@ -4301,13 +4389,26 @@ public sealed class PvpGhostPool
             safeHero,
             ghost.HealthMax,
             ghost.Prestige,
-            0,
+            Math.Max(0, ghost.Gold),
             10)
         {
             Level = Math.Max(1, ghost.Level),
-            Wins = ghost.Wins,
-            Losses = ghost.Losses,
+            Wins = Math.Max(0, ghost.Wins),
+            Losses = Math.Max(0, ghost.Losses),
+            InitialCombatShield = Math.Max(0, ghost.Shield),
+            InitialCombatBurn = Math.Max(0, ghost.Burn),
+            InitialCombatPoison = Math.Max(0, ghost.Poison),
+            Shield = Math.Max(0, ghost.Shield),
+            Burn = Math.Max(0, ghost.Burn),
+            Poison = Math.Max(0, ghost.Poison),
         };
+        ps.Attributes["Income"] = Math.Max(0, ghost.EffectiveIncome);
+        if (ghost.HealthRegen > 0)
+            ps.Attributes["HealthRegen"] = ghost.HealthRegen;
+        if (ghost.CritChance > 0)
+            ps.Attributes["CritChance"] = Math.Clamp(ghost.CritChance, 0, 100);
+        if (ghost.PercentDamageReduction > 0)
+            ps.Attributes["PercentDamageReduction"] = Math.Clamp(ghost.PercentDamageReduction, 0, 100);
         ps.Hand.UnlockedMask = ComputeEffectiveUnlockedSlotsMask(ghost, repo);
 
         int itemIdx = 0;

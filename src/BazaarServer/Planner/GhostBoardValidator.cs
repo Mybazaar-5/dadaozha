@@ -79,6 +79,14 @@ public sealed class PlannerBoardInput
     public string? Hero { get; set; }
     public int Level { get; set; } = 1;
     public int HealthMax { get; set; } = GameDefaults.StartingHealth;
+    public int HealthRegen { get; set; }
+    public int Shield { get; set; }
+    public int Gold { get; set; }
+    public int? Income { get; set; }
+    public int CritChance { get; set; }
+    public int PercentDamageReduction { get; set; }
+    public int Burn { get; set; }
+    public int Poison { get; set; }
     public int Prestige { get; set; } = GameDefaults.StartingPrestige;
     public int Wins { get; set; }
     public int Losses { get; set; }
@@ -679,6 +687,62 @@ public static class GhostBoardValidator
             healthMax = Math.Clamp(healthMax, PlannerCatalogConstants.HealthMin, PlannerCatalogConstants.HealthMax);
         }
 
+        int healthRegen = input.HealthRegen;
+        if (healthRegen < PlannerCatalogConstants.HealthRegenMin || healthRegen > PlannerCatalogConstants.HealthRegenMax)
+        {
+            result.Errors.Add($"秒回（再生）要在 {PlannerCatalogConstants.HealthRegenMin}–{PlannerCatalogConstants.HealthRegenMax} 之间");
+            healthRegen = Math.Clamp(healthRegen, PlannerCatalogConstants.HealthRegenMin, PlannerCatalogConstants.HealthRegenMax);
+        }
+
+        int shield = input.Shield;
+        if (shield < PlannerCatalogConstants.ShieldMin || shield > PlannerCatalogConstants.ShieldMax)
+        {
+            result.Errors.Add($"开局护盾要在 {PlannerCatalogConstants.ShieldMin}–{PlannerCatalogConstants.ShieldMax} 之间");
+            shield = Math.Clamp(shield, PlannerCatalogConstants.ShieldMin, PlannerCatalogConstants.ShieldMax);
+        }
+
+        int gold = input.Gold;
+        if (gold < PlannerCatalogConstants.GoldMin || gold > PlannerCatalogConstants.GoldMax)
+        {
+            result.Errors.Add($"金币要在 {PlannerCatalogConstants.GoldMin}–{PlannerCatalogConstants.GoldMax} 之间");
+            gold = Math.Clamp(gold, PlannerCatalogConstants.GoldMin, PlannerCatalogConstants.GoldMax);
+        }
+
+        int? income = input.Income;
+        if (income.HasValue && (income.Value < PlannerCatalogConstants.IncomeMin || income.Value > PlannerCatalogConstants.IncomeMax))
+        {
+            result.Errors.Add($"收入要在 {PlannerCatalogConstants.IncomeMin}–{PlannerCatalogConstants.IncomeMax} 之间");
+            income = Math.Clamp(income.Value, PlannerCatalogConstants.IncomeMin, PlannerCatalogConstants.IncomeMax);
+        }
+
+        int critChance = input.CritChance;
+        if (critChance < PlannerCatalogConstants.CritChanceMin || critChance > PlannerCatalogConstants.CritChanceMax)
+        {
+            result.Errors.Add($"全局暴击率要在 {PlannerCatalogConstants.CritChanceMin}–{PlannerCatalogConstants.CritChanceMax}% 之间");
+            critChance = Math.Clamp(critChance, PlannerCatalogConstants.CritChanceMin, PlannerCatalogConstants.CritChanceMax);
+        }
+
+        int pdr = input.PercentDamageReduction;
+        if (pdr < PlannerCatalogConstants.PercentDamageReductionMin || pdr > PlannerCatalogConstants.PercentDamageReductionMax)
+        {
+            result.Errors.Add($"减伤要在 {PlannerCatalogConstants.PercentDamageReductionMin}–{PlannerCatalogConstants.PercentDamageReductionMax}% 之间");
+            pdr = Math.Clamp(pdr, PlannerCatalogConstants.PercentDamageReductionMin, PlannerCatalogConstants.PercentDamageReductionMax);
+        }
+
+        int burn = input.Burn;
+        if (burn < PlannerCatalogConstants.BurnMin || burn > PlannerCatalogConstants.BurnMax)
+        {
+            result.Errors.Add($"开局灼烧要在 {PlannerCatalogConstants.BurnMin}–{PlannerCatalogConstants.BurnMax} 之间");
+            burn = Math.Clamp(burn, PlannerCatalogConstants.BurnMin, PlannerCatalogConstants.BurnMax);
+        }
+
+        int poison = input.Poison;
+        if (poison < PlannerCatalogConstants.PoisonMin || poison > PlannerCatalogConstants.PoisonMax)
+        {
+            result.Errors.Add($"开局剧毒要在 {PlannerCatalogConstants.PoisonMin}–{PlannerCatalogConstants.PoisonMax} 之间");
+            poison = Math.Clamp(poison, PlannerCatalogConstants.PoisonMin, PlannerCatalogConstants.PoisonMax);
+        }
+
         int level = input.Level;
         if (level < PlannerCatalogConstants.LevelMin || level > PlannerCatalogConstants.LevelMax)
         {
@@ -1110,6 +1174,14 @@ public static class GhostBoardValidator
             Hero = normalizedHero,
             Level = level,
             HealthMax = healthMax,
+            HealthRegen = healthRegen,
+            Shield = shield,
+            Gold = gold,
+            Income = income,
+            CritChance = critChance,
+            PercentDamageReduction = pdr,
+            Burn = burn,
+            Poison = poison,
             Prestige = prestige,
             Wins = wins,
             Losses = losses,
@@ -1797,6 +1869,14 @@ public static class GhostBoardValidator
             Hero = board.Hero,
             Level = board.Level,
             HealthMax = board.HealthMax,
+            HealthRegen = board.HealthRegen,
+            Shield = board.Shield,
+            Gold = board.Gold,
+            Income = board.Income,
+            CritChance = board.CritChance,
+            PercentDamageReduction = board.PercentDamageReduction,
+            Burn = board.Burn,
+            Poison = board.Poison,
             Prestige = board.Prestige,
             Wins = board.Wins,
             Losses = board.Losses,
@@ -1896,6 +1976,14 @@ public static class GhostBoardValidator
             Hero = ReadOptionalString(root, "hero"),
             Level = ReadIntField(root, "level", 1, "等级", errors),
             HealthMax = ReadIntField(root, "healthMax", GameDefaults.StartingHealth, "最大生命", errors),
+            HealthRegen = ReadIntField(root, "healthRegen", 0, "秒回（再生）", errors),
+            Shield = ReadIntField(root, "shield", 0, "开局护盾", errors),
+            Gold = ReadIntField(root, "gold", 0, "金币", errors),
+            Income = ReadNullableIntField(root, "income", "收入", errors),
+            CritChance = ReadIntField(root, "critChance", 0, "全局暴击率", errors),
+            PercentDamageReduction = ReadIntField(root, "percentDamageReduction", 0, "减伤", errors),
+            Burn = ReadIntField(root, "burn", 0, "开局灼烧", errors),
+            Poison = ReadIntField(root, "poison", 0, "开局剧毒", errors),
             Prestige = ReadIntField(root, "prestige", GameDefaults.StartingPrestige, "声望", errors),
             Wins = ReadIntField(root, "wins", 0, "胜场", errors),
             Losses = ReadIntField(root, "losses", 0, "败场", errors),
@@ -2063,6 +2151,20 @@ public static class GhostBoardValidator
         }
         errors.Add($"{labelZh}数值无效");
         return fallback;
+    }
+
+    private static int? ReadNullableIntField(JsonElement obj, string name, string labelZh, List<string> errors)
+    {
+        if (!TryGetPropertyCI(obj, name, out var el) || el.ValueKind == JsonValueKind.Null) return null;
+        if (el.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(el.GetString())) return null;
+        if (TryReadFiniteDouble(el, out double d))
+        {
+            double rounded = Math.Round(d);
+            if (rounded >= int.MinValue && rounded <= int.MaxValue)
+                return (int)rounded;
+        }
+        errors.Add($"{labelZh}数值无效");
+        return null;
     }
 
     private static double ReadDoubleField(JsonElement obj, string name, double fallback, string labelZh, List<string> errors)

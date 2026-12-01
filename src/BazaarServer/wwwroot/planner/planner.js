@@ -26,7 +26,11 @@
   const DEFAULT_EDIT_RULES = {
     quantityAttributes: ['DamageAmount', 'ShieldApplyAmount', 'HealAmount', 'BurnApplyAmount', 'PoisonApplyAmount', 'RegenApplyAmount', 'CritChance'],
     attributeLabelsZh: { DamageAmount: '伤害', ShieldApplyAmount: '护盾', HealAmount: '治疗', BurnApplyAmount: '灼烧', PoisonApplyAmount: '剧毒', RegenApplyAmount: '回复', CritChance: '暴击率%' },
-    quantityMax: 1000000, healthMin: 1, healthMax: 1000000, levelMax: 99, prestigeMax: 100,
+    quantityMax: 1000000, healthMin: 1, healthMax: 1000000,
+    healthRegenMax: 1000000, shieldMax: 1000000, goldMax: 1000000,
+    incomeMax: 100000, defaultIncome: 5, critChanceMax: 100,
+    percentDamageReductionMax: 100, burnMax: 1000000, poisonMax: 1000000,
+    levelMax: 99, prestigeMax: 100, winsLossesMax: 99,
     dayBaseSlots: { 1: 4, 2: 6, 3: 8, 4: 10 },
     socketEffects: [],
     editableToggles: [
@@ -685,9 +689,22 @@
     };
   }
 
-  /** 补齐数组字段，避免服务端 / 旧数据缺字段时界面报错。 */
+  /** 补齐数组与英雄基础属性字段，避免服务端 / 旧数据缺字段时界面报错。 */
   function normBoard(b, day) {
+    const defInc = Number.isFinite(Number(state.editRules.defaultIncome)) ? Number(state.editRules.defaultIncome) : 5;
     b.day = day;
+    b.healthRegen = Number.isFinite(Number(b.healthRegen)) ? Math.max(0, Math.round(Number(b.healthRegen))) : 0;
+    b.shield = Number.isFinite(Number(b.shield)) ? Math.max(0, Math.round(Number(b.shield))) : 0;
+    b.gold = Number.isFinite(Number(b.gold)) ? Math.max(0, Math.round(Number(b.gold))) : 0;
+    b.income = (b.income === null || b.income === undefined || b.income === '')
+      ? defInc
+      : (Number.isFinite(Number(b.income)) ? Math.max(0, Math.round(Number(b.income))) : defInc);
+    b.critChance = Number.isFinite(Number(b.critChance)) ? clamp(Math.round(Number(b.critChance)), 0, 100) : 0;
+    b.percentDamageReduction = Number.isFinite(Number(b.percentDamageReduction)) ? clamp(Math.round(Number(b.percentDamageReduction)), 0, 100) : 0;
+    b.burn = Number.isFinite(Number(b.burn)) ? Math.max(0, Math.round(Number(b.burn))) : 0;
+    b.poison = Number.isFinite(Number(b.poison)) ? Math.max(0, Math.round(Number(b.poison))) : 0;
+    b.wins = Number.isFinite(Number(b.wins)) ? clamp(Math.round(Number(b.wins)), 0, state.editRules.winsLossesMax || 99) : 0;
+    b.losses = Number.isFinite(Number(b.losses)) ? clamp(Math.round(Number(b.losses)), 0, state.editRules.winsLossesMax || 99) : 0;
     b.items = Array.isArray(b.items) ? b.items : [];
     b.skills = Array.isArray(b.skills) ? b.skills : [];
     b.socketEffects = Array.isArray(b.socketEffects) ? b.socketEffects : [];
@@ -850,20 +867,46 @@
     updateSaveButton();
   }
 
+  function formatBoardHeroBadges(b) {
+    if (!b) return [];
+    const defInc = Number.isFinite(Number(state.editRules.defaultIncome)) ? Number(state.editRules.defaultIncome) : 5;
+    const parts = [];
+    if ((b.healthRegen || 0) > 0) parts.push(`秒回${b.healthRegen}`);
+    if ((b.shield || 0) > 0) parts.push(`护盾${b.shield}`);
+    if ((b.gold || 0) > 0) parts.push(`金币${b.gold}`);
+    if (b.income !== undefined && b.income !== null && Number(b.income) !== defInc) parts.push(`收入${b.income}`);
+    if ((b.critChance || 0) > 0) parts.push(`暴击+${b.critChance}%`);
+    if ((b.percentDamageReduction || 0) > 0) parts.push(`减伤${b.percentDamageReduction}%`);
+    if ((b.burn || 0) > 0) parts.push(`灼烧${b.burn}`);
+    if ((b.poison || 0) > 0) parts.push(`剧毒${b.poison}`);
+    return parts;
+  }
+
   function renderDayChip(d) {
     const e = state.editor;
     const b = e.days[d];
     const auto = !!(b && e.autoDays && e.autoDays.has(d));
+    const extraBadges = b ? formatBoardHeroBadges(b) : [];
+    const subParts = [];
+    if (b) {
+      subParts.push(`${b.healthMax}血`);
+      if ((b.healthRegen || 0) > 0) subParts.push(`+${b.healthRegen}回`);
+      else if ((b.shield || 0) > 0) subParts.push(`盾${b.shield}`);
+      else subParts.push(`${b.items.length}件`);
+    }
+    const chipTitle = b
+      ? `${heroName(b.hero)} · ${b.healthMax} 血 · ${b.items.length} 件物品${extraBadges.length ? `\n英雄参数：${extraBadges.join(' · ')}` : ''}${auto ? '\n自动从镜像池补的，可以换' : ''}`
+      : '这天没安排，开局时随机匹配';
     const chip = h('button', {
       type: 'button',
       class: `day-chip ${b ? 'filled' : ''} ${auto ? 'auto' : ''} ${e.selectedDay === d ? 'active' : ''} ${dayHasError(d) ? 'has-error' : ''}`,
       onclick: () => { e.selectedDay = d; e.selectedItem = -1; e.selectedSkill = -1; refreshTimeline(); renderDayPanel(); },
-      title: b ? `${heroName(b.hero)} · ${b.healthMax} 血 · ${b.items.length} 件物品${auto ? '\n自动从镜像池补的，可以换' : ''}` : '这天没安排，开局时随机匹配',
+      title: chipTitle,
     },
       auto ? h('span', { class: 'dc-auto', text: '补' }) : null,
       h('div', { class: 'dc-day', text: `第${d}天` }),
       h('div', { class: 'dc-hero', text: b ? (b.displayName || heroName(b.hero)) : '随机' }),
-      h('div', { class: 'dc-sub', text: b ? `${b.healthMax}血 · ${b.items.length}件` : '—' }));
+      h('div', { class: 'dc-sub', text: b ? subParts.join(' · ') : '—' }));
     return chip;
   }
 
@@ -878,10 +921,13 @@
   }
 
   function suggestedBoard(day, hero) {
+    const defInc = Number.isFinite(Number(state.editRules.defaultIncome)) ? Number(state.editRules.defaultIncome) : 5;
     return {
       boardId: '', day, hero: hero || 'Vanessa',
       level: clamp(day + 1, 1, state.editRules.levelMax),
       healthMax: Math.round(300 + (day - 1) * 110),
+      healthRegen: 0, shield: 0, gold: 0, income: defInc,
+      critChance: 0, percentDamageReduction: 0, burn: 0, poison: 0,
       prestige: 20, wins: Math.max(0, day - 1), losses: 0,
       unlockedSlotsMask: 0, powerBucket: 'Normal', source: 'custom', isPlayerGhost: false, poolPartition: 'standard',
       displayName: null, items: [], skills: [], socketEffects: [],
@@ -968,29 +1014,79 @@
       return;
     }
 
-    // 基础数值
+    // 基础与英雄战斗/经济参数
+    const rules = state.editRules;
+    const defInc = Number.isFinite(Number(rules.defaultIncome)) ? Number(rules.defaultIncome) : 5;
     const heroSel = h('select', { dataset: { fk: 'hero' } }, state.heroes.map((x) => h('option', { value: x.id, selected: x.id === b.hero }, x.nameZh)));
     heroSel.addEventListener('change', () => { b.hero = heroSel.value; onBoardEdited(d, { rerenderChip: true }); });
     const nameIn = h('input', { type: 'text', dataset: { fk: 'name' }, maxlength: state.limits.maxDisplayName, placeholder: `留空显示「${heroName(b.hero)}」`, value: b.displayName || '' });
     nameIn.addEventListener('input', () => { b.displayName = nameIn.value.trim() ? nameIn.value : null; onBoardEdited(d, { rerenderChip: true }); });
-    const numIn = (key, min, max) => {
-      const inp = h('input', { type: 'number', dataset: { fk: key }, min, max, step: 1, value: b[key] });
+    const numIn = (key, min, max, defaultVal = 0, hint = '') => {
+      const curVal = (b[key] === undefined || b[key] === null) ? defaultVal : b[key];
+      const isCustom = Number(curVal) !== defaultVal;
+      const inp = h('input', {
+        type: 'number',
+        dataset: { fk: key },
+        class: isCustom ? 'is-custom-stat' : '',
+        min, max, step: 1,
+        value: curVal,
+        title: hint || '',
+      });
       inp.addEventListener('change', () => {
         let v = parseInt(inp.value, 10);
-        if (!Number.isFinite(v)) v = b[key];
+        if (!Number.isFinite(v)) v = curVal;
         v = clamp(v, min, max);
         inp.value = v;
         b[key] = v;
-        onBoardEdited(d, { rerenderChip: key === 'healthMax' });
+        inp.classList.toggle('is-custom-stat', v !== defaultVal);
+        onBoardEdited(d, { rerenderChip: key === 'healthMax' || key === 'healthRegen' || key === 'shield' });
       });
       return inp;
     };
     wrap.appendChild(h('div', { class: 'stat-row' },
       h('label', { class: 'field' }, h('span', { text: '英雄' }), heroSel),
       h('label', { class: 'field' }, h('span', { text: '名牌（对手名字）' }), nameIn),
-      h('label', { class: 'field' }, h('span', { text: '最大生命' }), numIn('healthMax', state.editRules.healthMin, state.editRules.healthMax)),
-      h('label', { class: 'field' }, h('span', { text: '等级' }), numIn('level', 1, state.editRules.levelMax)),
-      h('label', { class: 'field' }, h('span', { text: '声望' }), numIn('prestige', 0, state.editRules.prestigeMax))));
+      h('label', { class: 'field' }, h('span', { text: '最大生命' }), numIn('healthMax', rules.healthMin, rules.healthMax, b.healthMax, '对手开战最大血量')),
+      h('label', { class: 'field' }, h('span', { text: '秒回（再生）' }), numIn('healthRegen', 0, rules.healthRegenMax || 1000000, 0, '对手开战自带的每秒生命恢复（HealthRegen）')),
+      h('label', { class: 'field' }, h('span', { text: '等级' }), numIn('level', 1, rules.levelMax, b.level)),
+      h('label', { class: 'field' }, h('span', { text: '声望' }), numIn('prestige', 0, rules.prestigeMax, 20))));
+
+    const advBadges = formatBoardHeroBadges(b);
+    const hasCustomAdv = advBadges.length > 0 || (b.losses || 0) > 0;
+    const resetAdvBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-subtle btn-xs',
+      title: '将秒回、护盾、金币、收入、暴击%、减伤%、灼烧、剧毒重置为默认值',
+      onclick: () => {
+        b.healthRegen = 0;
+        b.shield = 0;
+        b.gold = 0;
+        b.income = defInc;
+        b.critChance = 0;
+        b.percentDamageReduction = 0;
+        b.burn = 0;
+        b.poison = 0;
+        onBoardEdited(d, { rerenderChip: true, rerenderPanel: true });
+      },
+    }, '重置附加参数');
+    wrap.appendChild(h('div', { class: 'stat-adv-box' },
+      h('div', { class: 'stat-adv-head' },
+        h('div', { class: 'stat-adv-title' },
+          h('span', { text: '英雄战斗与经济参数' }),
+          advBadges.length
+            ? h('span', { class: 'stat-adv-summary', text: advBadges.join(' · ') })
+            : h('span', { class: 'muted', text: '开局护盾、金币/收入联动、全局暴击/减伤、开局状态与战绩' })),
+        hasCustomAdv ? resetAdvBtn : null),
+      h('div', { class: 'stat-adv-grid' },
+        h('label', { class: 'field' }, h('span', { text: '开局护盾' }), numIn('shield', 0, rules.shieldMax || 1000000, 0, '对手开战第 0 秒自带的护盾值')),
+        h('label', { class: 'field' }, h('span', { text: '金币' }), numIn('gold', 0, rules.goldMax || 1000000, 0, '对手持有金币（影响按金币缩放的物品与技能）')),
+        h('label', { class: 'field' }, h('span', { text: '收入' }), numIn('income', 0, rules.incomeMax || 100000, defInc, `对手收入（默认 ${defInc}，影响按收入缩放的物品与技能）`)),
+        h('label', { class: 'field' }, h('span', { text: '全局暴击%' }), numIn('critChance', 0, rules.critChanceMax || 100, 0, '叠加到对手全部卡牌上的额外暴击率（0–100%）')),
+        h('label', { class: 'field' }, h('span', { text: '减伤%' }), numIn('percentDamageReduction', 0, rules.percentDamageReductionMax || 100, 0, '对手百分比伤害减免（0–100%）')),
+        h('label', { class: 'field' }, h('span', { text: '开局灼烧' }), numIn('burn', 0, rules.burnMax || 1000000, 0, '对手开战自带的灼烧层数')),
+        h('label', { class: 'field' }, h('span', { text: '开局剧毒' }), numIn('poison', 0, rules.poisonMax || 1000000, 0, '对手开战自带的剧毒层数')),
+        h('label', { class: 'field' }, h('span', { text: '胜场' }), numIn('wins', 0, rules.winsLossesMax || 99, b.wins, '对手当前胜场（影响按胜场缩放效果与战绩展示）')),
+        h('label', { class: 'field' }, h('span', { text: '败场' }), numIn('losses', 0, rules.winsLossesMax || 99, 0, '对手当前败场')))));
 
     // 10 格棋盘与下方插槽特效条
     const used = b.items.reduce((s, it) => s + itemWidth(it), 0);

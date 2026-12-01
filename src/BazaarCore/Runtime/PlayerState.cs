@@ -112,6 +112,10 @@ public sealed class PlayerState
     public int Shield { get; set; }
     public int Burn { get; set; }
     public int Poison { get; set; }
+    /// <summary>开战初始护盾/灼烧/剧毒预设值（供自定义镜像在每次 PrepareForCombat 时自动还原，默认 0 不影响常规对局）。</summary>
+    public int InitialCombatShield { get; set; }
+    public int InitialCombatBurn { get; set; }
+    public int InitialCombatPoison { get; set; }
     public int Rage { get; set; }
     public int EnragedRemainingMs { get; set; }
     public int Tempo { get; set; }
@@ -977,9 +981,9 @@ public sealed class PlayerState
         _combatBaseZeroMultCount.Clear();
         _activeTimedCombatModifiers.Clear();
         CurrentHealth = HealthMax;
-        Shield = 0;
-        Burn = 0;
-        Poison = 0;
+        Shield = Math.Max(0, InitialCombatShield);
+        Burn = Math.Max(0, InitialCombatBurn);
+        Poison = Math.Max(0, InitialCombatPoison);
         Rage = 0;
         EnragedRemainingMs = 0;
         Tempo = 0;
@@ -1002,7 +1006,13 @@ public sealed class PlayerState
             Wins = Wins,
             Losses = Losses,
             FatesUsed = FatesUsed,
-            PortraitIndex = PortraitIndex
+            PortraitIndex = PortraitIndex,
+            InitialCombatShield = Math.Max(0, InitialCombatShield),
+            InitialCombatBurn = Math.Max(0, InitialCombatBurn),
+            InitialCombatPoison = Math.Max(0, InitialCombatPoison),
+            Shield = Math.Max(0, Shield),
+            Burn = Math.Max(0, Burn),
+            Poison = Math.Max(0, Poison),
         };
         clone.Hand.UnlockedMask = Hand.UnlockedMask;
         clone.Stash.UnlockedMask = Stash.UnlockedMask;
