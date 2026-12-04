@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Threading.Tasks;
 using BazaarGameShared.Domain.Core.Types;
 using Coffee.UISoftMask;
@@ -9,6 +10,7 @@ using FMODUnity;
 using HarmonyLib;
 using TheBazaar;
 using TheBazaar.Game.CardFrames;
+using TheBazaar.Managers;
 using TheBazaar.QualityFramework;
 using TheBazaar.Rendering;
 using TheBazaar.Rendering.PostProcessing;
@@ -27,12 +29,14 @@ public static partial class VanillaRuntimeHotpathPatches
     private static readonly ConcurrentDictionary<FMOD.GUID, byte> s_missingFmodEventGuids = new();
     private const int MaxMissingFmodGuidEntries = 4096;
 
-    // ── 2. BoardManager.PlayRevealAnimations 同态告警去重 ───────────────────────────
+    // ── 2. BoardManager.PlayRevealAnimations 同态告警去重 + AllowInteractionIgnoringSimHandlers 自锁修复 ──
     private static AccessTools.FieldRef<BoardManager, bool> s_bmCardsBeingDealtField;
     private static AccessTools.FieldRef<BoardManager, bool> s_bmCardsBeingSpawnedField;
     private static AccessTools.FieldRef<BoardManager, bool> s_bmLoadingCollectiblesField;
     private static AccessTools.FieldRef<BoardManager, bool> s_bmIsRevealingField;
     private static AccessTools.FieldRef<BoardManager, bool> s_bmSkipNextRevealField;
+    private static AccessTools.FieldRef<BoardManager, EnchantManager> s_bmEnchantManagerField;
+    private static Func<BoardManager, bool> s_bmBoardIsTransitioningGetter;
     private static int s_lastRevealWarnMask = -1;
     private static float s_lastRevealWarnTime = -100f;
 
@@ -107,12 +111,14 @@ public static partial class VanillaRuntimeHotpathPatches
             PatchMethodSafe(fmodLoadBankString, postfix: clearFmodCachePostfix, label: "Audio.FMOD.RuntimeManager.LoadBank(string).Invalidate");
         }
 
-        // 4. BoardManager.PlayRevealAnimations 同态重复警告去重
+        // 4. BoardManager.PlayRevealAnimations 同态重复警告去重 + AllowInteractionIgnoringSimHandlers 10s 自锁死修复
         s_bmCardsBeingDealtField = TryBindFieldRef<BoardManager, bool>("_cardsBeingDealt");
         s_bmCardsBeingSpawnedField = TryBindFieldRef<BoardManager, bool>("_cardsBeingSpawned");
         s_bmLoadingCollectiblesField = TryBindFieldRef<BoardManager, bool>("_isLoadingCollectibles");
         s_bmIsRevealingField = TryBindFieldRef<BoardManager, bool>("_isRevealing");
         s_bmSkipNextRevealField = TryBindFieldRef<BoardManager, bool>("_skipNextReveal");
+        s_bmEnchantManagerField = TryBindFieldRef<BoardManager, EnchantManager>("_enchantManager");
+        s_bmBoardIsTransitioningGetter = TryCompileBoardIsTransitioningGetter();
         if (s_bmCardsBeingDealtField != null
             && s_bmCardsBeingSpawnedField != null
             && s_bmLoadingCollectiblesField != null
@@ -123,6 +129,18 @@ public static partial class VanillaRuntimeHotpathPatches
                 AccessTools.Method(typeof(BoardManager), nameof(BoardManager.PlayRevealAnimations), Type.EmptyTypes),
                 prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(BoardPlayRevealAnimationsDedupePrefix)),
                 label: "Log.BoardManager.PlayRevealAnimations.Dedupe");
+        }
+
+        if (s_bmCardsBeingDealtField != null
+            && s_bmCardsBeingSpawnedField != null
+            && s_bmIsRevealingField != null
+            && s_bmEnchantManagerField != null
+            && s_bmBoardIsTransitioningGetter != null)
+        {
+            PatchMethodSafe(
+                AccessTools.PropertyGetter(typeof(BoardManager), nameof(BoardManager.AllowInteractionIgnoringSimHandlers)),
+                prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(BoardAllowInteractionIgnoringSimHandlersPrefix)),
+                label: "Fix.BoardManager.AllowInteractionIgnoringSimHandlers.NoSelfDeadlock");
         }
 
         // 5. 以下 5 项严格检测 BazaarPerfPreloader 掩码：仅当 Preloader 未生效时自动启 Harmony 兜底，绝不双重挂钩
@@ -200,6 +218,101 @@ public static partial class VanillaRuntimeHotpathPatches
     private static void ClearFmodMissingEventCachePostfix()
     {
         s_missingFmodEventGuids.Clear();
+    }
+
+    // ── BoardManager.AllowInteractionIgnoringSimHandlers 原版 10s 自锁死修复 ───────
+    // 原版 AllowInteractionIgnoringSimHandlers 误包含 && !AppState.SimHandlersProcessing（其内部检查 _gameStateHandler.IsProcessing），
+    // 导致 GameStateHandler.HandleMessage 在 IsProcessing=true 时等待自身结束，每次局内 GameStateSync（含命令拒单对齐）必卡死满 10 秒超时。
+    // AllowInteractionWithoutConnection 自身紧接仍会检查 !AppState.SimHandlersProcessing，故仅在 IgnoringSimHandlers 中去除该多余判断即可零副作用根治。
+
+    private static Func<BoardManager, bool> TryCompileBoardIsTransitioningGetter()
+    {
+        FieldInfo btField = null;
+        MethodInfo isTransGetter = null;
+        try
+        {
+            btField = typeof(BoardManager).GetField("_boardTransition", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (btField == null) return null;
+            isTransGetter = btField.FieldType
+                .GetProperty("IsTransitioning", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                ?.GetGetMethod(nonPublic: true);
+            if (isTransGetter == null || isTransGetter.ReturnType != typeof(bool)) return null;
+
+            var dm = new DynamicMethod(
+                "Bazaar_GetBoardIsTransitioning",
+                typeof(bool),
+                new[] { typeof(BoardManager) },
+                typeof(BoardManager).Module,
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            Label retFalse = il.DefineLabel();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, btField);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Brfalse_S, retFalse);
+            il.Emit(OpCodes.Callvirt, isTransGetter);
+            il.Emit(OpCodes.Ret);
+            il.MarkLabel(retFalse);
+            il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ret);
+            return (Func<BoardManager, bool>)dm.CreateDelegate(typeof(Func<BoardManager, bool>));
+        }
+        catch
+        {
+            if (btField != null && isTransGetter != null)
+            {
+                return bm =>
+                {
+                    if (bm == null) return false;
+                    object bt = btField.GetValue(bm);
+                    return bt != null && isTransGetter.Invoke(bt, null) is bool b && b;
+                };
+            }
+            return null;
+        }
+    }
+
+    private static bool BoardAllowInteractionIgnoringSimHandlersPrefix(BoardManager __instance, ref bool __result)
+    {
+        try
+        {
+            if (__instance == null) return true;
+
+            AppState currentState = AppState.CurrentState;
+            EnchantManager enchantMgr = s_bmEnchantManagerField(__instance);
+
+            if (__instance.IsInitialized
+                && !s_bmCardsBeingDealtField(__instance)
+                && !s_bmCardsBeingSpawnedField(__instance)
+                && !__instance.StorageMoving
+                && !__instance.IsBoardFlipped
+                && !__instance.IsUpdatingBoard
+                && !__instance.IsUpdatingSkillBoard
+                && !__instance.isUpdatingPresentation
+                && !s_bmBoardIsTransitioningGetter(__instance)
+                && !s_bmIsRevealingField(__instance)
+                && !AppState.IsWaitingForServerResponse
+                && (currentState == null || (!currentState.IsCombatState() && !(currentState is ReplayState)))
+                && !AppState.BlockInput
+                && !CardController.IsAnyCardDragging
+                && !__instance.HasCardsToReveal()
+                && !(Data.TransitionOut?.IsProcessing ?? false)
+                && !(Data.TransitionIn?.IsProcessing ?? false)
+                && !(enchantMgr != null && enchantMgr.IsEnchanting))
+            {
+                __result = __instance.IsBoardPresentationReady();
+                return false;
+            }
+
+            __result = false;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(BoardAllowInteractionIgnoringSimHandlersPrefix), ex);
+            return true;
+        }
     }
 
     // ── BoardManager.PlayRevealAnimations 告警去重实现 ─────────────────────────────

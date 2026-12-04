@@ -453,6 +453,110 @@ internal static partial class CompatAuditPatch
 
     private static Type _socketEffectCardRuntimeType;
 
+    private static bool IsSocketEffectCardObject(object val)
+    {
+        if (val == null) return false;
+        _socketEffectCardRuntimeType ??= GameInspector.FindTypeSafe("BazaarGameClient.Domain.Models.Cards.SocketEffect");
+        if (_socketEffectCardRuntimeType != null && _socketEffectCardRuntimeType.IsInstanceOfType(val))
+            return true;
+        return val is ICard c && c.Type == ECardType.SocketEffect;
+    }
+
+    /// <summary>
+    /// P2-39 / JS-01 共享辅助：以 Data.Entities 为唯一真源，安全同步玩家 SocketEffect 至
+    /// <c>Player.Socket.Container</c>，并在需要时对齐 <c>Player.SocketEffects.Container</c>；
+    /// 自动清理过期/脏引用并按需补齐槽位解锁掩码，避免 PlaceOnSocket 静默拒放或残留脏占格。
+    /// </summary>
+    private static int SyncPlayerSocketEffectContainers(IPlayer player, IDictionary entities, bool syncLegacySocketEffectsContainer)
+    {
+        if (player == null || entities == null) return 0;
+
+        var desiredBySocket = new Dictionary<int, (ISocketable Socketable, EContainerSocketId SocketId)>();
+        int requiredMask = 0;
+
+        foreach (DictionaryEntry kv in entities)
+        {
+            var val = kv.Value;
+            if (!IsSocketEffectCardObject(val)) continue;
+            if (val is not ICard card || val is not ISocketable socketable) continue;
+            if (!ReferenceEquals(card.Owner, player) || !card.LeftSocketId.HasValue) continue;
+
+            int idx = (int)card.LeftSocketId.Value;
+            if (idx < 0 || idx >= 10) continue;
+
+            desiredBySocket[idx] = (socketable, card.LeftSocketId.Value);
+            requiredMask |= (1 << idx);
+        }
+
+        int placed = 0;
+        var primaryContainer = player.Socket?.Container;
+        if (primaryContainer != null)
+        {
+            placed += SyncSingleSocketEffectContainer(primaryContainer, desiredBySocket, requiredMask);
+        }
+
+        if (syncLegacySocketEffectsContainer)
+        {
+            var legacyInv = GameInspector.GetMember(player, "SocketEffects");
+            var legacyContainer = (legacyInv != null ? GameInspector.GetMember(legacyInv, "Container") : null) as SocketedContainer;
+            if (legacyContainer != null && !ReferenceEquals(legacyContainer, primaryContainer))
+            {
+                SyncSingleSocketEffectContainer(legacyContainer, desiredBySocket, requiredMask);
+            }
+        }
+
+        return placed;
+    }
+
+    private static int SyncSingleSocketEffectContainer(
+        SocketedContainer container,
+        Dictionary<int, (ISocketable Socketable, EContainerSocketId SocketId)> desiredBySocket,
+        int requiredMask)
+    {
+        if (container == null) return 0;
+
+        if (requiredMask != 0)
+        {
+            ushort curMask = container.UnlockedSockets;
+            ushort targetMask = (ushort)(curMask | requiredMask);
+            if (targetMask != curMask)
+            {
+                container.UnlockedSockets = targetMask;
+            }
+        }
+
+        var sockets = container.Sockets;
+        if (sockets != null)
+        {
+            for (int i = 0; i < sockets.Length; i++)
+            {
+                var existing = sockets[i];
+                if (existing == null) continue;
+                if (desiredBySocket.TryGetValue(i, out var desired) && ReferenceEquals(existing, desired.Socketable))
+                    continue;
+                container.Remove(existing);
+            }
+        }
+
+        int placed = 0;
+        foreach (var kv in desiredBySocket)
+        {
+            int idx = kv.Key;
+            var (socketable, socketId) = kv.Value;
+            if (sockets != null && idx >= 0 && idx < sockets.Length && ReferenceEquals(sockets[idx], socketable))
+                continue;
+
+            // 防止同一实例此前被错挂在其它槽位，先摘除再放入目标槽位
+            container.Remove(socketable);
+            if (container.PlaceOnSocket(socketable, socketId))
+            {
+                placed++;
+            }
+        }
+
+        return placed;
+    }
+
     private static void GameStateHandlerInitializeSocketEffectsPostfix()
     {
         try
@@ -463,36 +567,8 @@ internal static partial class CompatAuditPatch
             if (player?.Socket?.Container == null || entities == null)
                 return;
 
-            var container = player.Socket.Container;
-            var sockets = container.Sockets;
-            if (sockets != null)
-            {
-                for (int i = 0; i < sockets.Length; i++)
-                {
-                    var existing = sockets[i];
-                    if (existing != null)
-                    {
-                        container.Remove(existing);
-                    }
-                }
-            }
-
-            foreach (DictionaryEntry kv in entities)
-            {
-                var val = kv.Value;
-                if (val == null) continue;
-                bool isSocketEffect = _socketEffectCardRuntimeType != null
-                    ? _socketEffectCardRuntimeType.IsInstanceOfType(val)
-                    : (val is ICard c && c.Type == ECardType.SocketEffect);
-                if (!isSocketEffect) continue;
-
-                if (val is ICard card && val is ISocketable socketable
-                    && ReferenceEquals(card.Owner, player)
-                    && card.LeftSocketId.HasValue)
-                {
-                    container.PlaceOnSocket(socketable, card.LeftSocketId.Value);
-                }
-            }
+            // 原生 GameStateHandler.InitializeSocketEffects 已刷新 Player.SocketEffects.Container，此处将 Player.Socket.Container 与其精准对齐
+            SyncPlayerSocketEffectContainers(player, entities, syncLegacySocketEffectsContainer: false);
         }
         catch (Exception ex)
         {

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -26,6 +27,7 @@ using Newtonsoft.Json;
 using SQLite;
 using TheBazaar;
 using TheBazaar.AppFramework;
+using TheBazaar.DataManagement;
 using TheBazaar.DataManagement.Json;
 using TheBazaar.Localization;
 using TheBazaar.Utilities;
@@ -63,7 +65,7 @@ public static partial class VanillaRuntimeHotpathPatches
     private static readonly ConcurrentDictionary<string, string> s_rawTextToMd5Cache = new(StringComparer.Ordinal);
     private const int MaxRawTextHashCacheEntries = 16384;
 
-    // ── 2. JsonGameDataManager 持久化只读连接 + 负缓存 + 后台预热 ────────────────────
+    // ── 2. JsonGameDataManager 无锁驻留安全读取 + 负缓存 + 后台预热 + 解压互斥 ────────
     private sealed class CardBlobRow
     {
         public byte[] Data { get; set; }
@@ -73,7 +75,6 @@ public static partial class VanillaRuntimeHotpathPatches
     {
         public readonly object SyncRoot = new();
         public readonly string DbPath;
-        public SQLiteConnection PersistentConn;
         public readonly HashSet<Guid> MissingIds = new();
         public int WarmupStarted;
         public volatile Dictionary<Guid, ITCard> WarmedFullMap;
@@ -90,6 +91,9 @@ public static partial class VanillaRuntimeHotpathPatches
     private static readonly ConditionalWeakTable<JsonGameDataManager, CardDbState> s_cardDbStates = new();
     private static readonly List<WeakReference<CardDbState>> s_trackedCardDbStates = new();
     private static readonly object s_trackedCardDbLock = new();
+    // 读写锁严格协调 GameData.db 的短生命周期只读连接与 DataDownloader.UnzipFile 覆写，彻底杜绝 Windows Sharing violation
+    private static readonly ReaderWriterLockSlim s_gameDataDbRwLock = new(LockRecursionPolicy.NoRecursion);
+    private static long s_gameDataDbGeneration;
     private static CancellationTokenSource s_dataWarmupCts;
 
     private static readonly Lazy<BazaarJsonSerializerSettings> s_cardJsonSettings = new(() => new BazaarJsonSerializerSettings());
@@ -151,7 +155,7 @@ public static partial class VanillaRuntimeHotpathPatches
                 label: "L10n.LocalizationService.TryGetText(hash,text,out)");
         }
 
-        // 2. JsonGameDataManager 持久连接 + 负缓存 + 后台预热
+        // 2. JsonGameDataManager 短连接安全读取 + 负缓存 + 后台预热 + DataDownloader.UnzipFile 防冲突保护
         s_jsonDbPathField = TryBindFieldRef<JsonGameDataManager, string>("_dbPath");
         s_jsonTotalCardCountField = TryBindFieldRef<JsonGameDataManager, int>("_totalCardCount");
         s_jsonCardsDictField = TryBindFieldRef<JsonGameDataManager, Dictionary<Guid, ITCard>>("_cards");
@@ -172,6 +176,11 @@ public static partial class VanillaRuntimeHotpathPatches
                 postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(JsonGameDataCreatePostfix)),
                 label: "Data.JsonGameDataManager.Create.Warmup");
         }
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(DataDownloader), "UnzipFile", new[] { typeof(string) }),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(DataDownloaderUnzipFilePrefix)),
+            label: "Data.DataDownloader.UnzipFile.Safe");
 
         // 3. TaskUtils.WaitUntil / WaitUntilSilent 帧级轮询（同时消除 UpdateBoard/PlayRevealAnimations 100ms 延迟，且不触碰状态机锁）
         PatchMethodSafe(
@@ -280,18 +289,9 @@ public static partial class VanillaRuntimeHotpathPatches
                 {
                     lock (st.SyncRoot)
                     {
-                        try
-                        {
-                            st.PersistentConn?.Close();
-                            st.PersistentConn?.Dispose();
-                        }
-                        catch
-                        {
-                            // 忽略数据库关闭异常
-                        }
-                        st.PersistentConn = null;
                         st.MissingIds.Clear();
                         st.WarmedFullMap = null;
+                        Volatile.Write(ref st.WarmupStarted, 0);
                     }
                 }
             }
@@ -420,7 +420,7 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
-    // ── 2. JsonGameDataManager 持久连接 + 负缓存 + 安全后台预热实现 ──────────────────
+    // ── 2. JsonGameDataManager 无持久锁安全读取 + 负缓存 + 安全后台预热 + 解压互斥实现 ──
 
     private static CardDbState GetOrCreateCardDbState(JsonGameDataManager mgr)
     {
@@ -437,6 +437,194 @@ public static partial class VanillaRuntimeHotpathPatches
             s_trackedCardDbStates.Add(new WeakReference<CardDbState>(state));
         }
         return state;
+    }
+
+    private static void InvalidateTrackedCardDbStates()
+    {
+        lock (s_trackedCardDbLock)
+        {
+            for (int i = s_trackedCardDbStates.Count - 1; i >= 0; i--)
+            {
+                if (!s_trackedCardDbStates[i].TryGetTarget(out CardDbState st))
+                {
+                    s_trackedCardDbStates.RemoveAt(i);
+                    continue;
+                }
+
+                lock (st.SyncRoot)
+                {
+                    st.MissingIds.Clear();
+                    st.WarmedFullMap = null;
+                    Volatile.Write(ref st.WarmupStarted, 0);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 供测试与内部验证复用的 GameData 压缩包安全解压入口：
+    /// 1) 持写锁等待任何瞬时只读 SQLite 连接退出，避免 Windows Sharing violation；
+    /// 2) 若目标文件均已存在且字节数与时间戳与压缩包条目一致（典型 304 场景），跳过 45MB 无效覆写；
+    /// 3) 真正覆写时带短重试（应对杀软瞬时扫描）并递增代际版本号，淘汰旧预热缓存。
+    /// 返回 true 表示实际执行了解压，false 表示跳过（已最新或文件不存在）。
+    /// </summary>
+    public static bool SafeUnzipArchiveWithLock(string zipPath)
+    {
+        if (string.IsNullOrEmpty(zipPath) || !File.Exists(zipPath))
+        {
+            return false;
+        }
+
+        string directoryName = Path.GetDirectoryName(zipPath);
+        if (string.IsNullOrEmpty(directoryName))
+        {
+            return false;
+        }
+
+        bool didExtract = false;
+        s_gameDataDbRwLock.EnterWriteLock();
+        try
+        {
+            if (AreZipEntriesAlreadyExtractedUpToDate(zipPath, directoryName))
+            {
+                return false;
+            }
+
+            const int maxAttempts = 4;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                try
+                {
+                    ExtractZipArchiveOverwrite(zipPath, directoryName);
+                    didExtract = true;
+                    break;
+                }
+                catch (IOException) when (attempt < maxAttempts - 1)
+                {
+                    Thread.Sleep(50 * (attempt + 1));
+                }
+            }
+
+            if (didExtract)
+            {
+                Interlocked.Increment(ref s_gameDataDbGeneration);
+            }
+        }
+        finally
+        {
+            s_gameDataDbRwLock.ExitWriteLock();
+        }
+
+        if (didExtract)
+        {
+            InvalidateTrackedCardDbStates();
+        }
+
+        return didExtract;
+    }
+
+    private static void ExtractZipArchiveOverwrite(string zipPath, string destinationDirectory)
+    {
+        string fullDestRoot = Path.GetFullPath(destinationDirectory);
+        if (!fullDestRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+        {
+            fullDestRoot += Path.DirectorySeparatorChar;
+        }
+
+        Directory.CreateDirectory(destinationDirectory);
+        using ZipArchive archive = ZipFile.OpenRead(zipPath);
+        for (int i = 0; i < archive.Entries.Count; i++)
+        {
+            ZipArchiveEntry entry = archive.Entries[i];
+            string destPath = Path.GetFullPath(Path.Combine(destinationDirectory, entry.FullName));
+            if (!destPath.StartsWith(fullDestRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException($"Zip entry escapes destination directory: {entry.FullName}");
+            }
+
+            if (string.IsNullOrEmpty(entry.Name))
+            {
+                Directory.CreateDirectory(destPath);
+                continue;
+            }
+
+            string parentDir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            entry.ExtractToFile(destPath, overwrite: true);
+        }
+    }
+
+    private static bool AreZipEntriesAlreadyExtractedUpToDate(string zipPath, string destinationDirectory)
+    {
+        try
+        {
+            string fullDestRoot = Path.GetFullPath(destinationDirectory);
+            if (!fullDestRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+            {
+                fullDestRoot += Path.DirectorySeparatorChar;
+            }
+
+            using ZipArchive archive = ZipFile.OpenRead(zipPath);
+            int fileEntryCount = 0;
+            for (int i = 0; i < archive.Entries.Count; i++)
+            {
+                ZipArchiveEntry entry = archive.Entries[i];
+                if (string.IsNullOrEmpty(entry.Name))
+                {
+                    // 目录条目跳过长度比对
+                    continue;
+                }
+
+                fileEntryCount++;
+                string destPath = Path.GetFullPath(Path.Combine(destinationDirectory, entry.FullName));
+                if (!destPath.StartsWith(fullDestRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (!File.Exists(destPath))
+                {
+                    return false;
+                }
+
+                var fi = new FileInfo(destPath);
+                if (fi.Length <= 0 || fi.Length != entry.Length)
+                {
+                    return false;
+                }
+
+                // ZIP DOS 时间戳精度为 2 秒，留 2.5 秒容差防止文件系统粒度抖动
+                double diffSeconds = Math.Abs((fi.LastWriteTimeUtc - entry.LastWriteTime.UtcDateTime).TotalSeconds);
+                if (diffSeconds > 2.5)
+                {
+                    return false;
+                }
+            }
+
+            return fileEntryCount > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool DataDownloaderUnzipFilePrefix(string zipPath)
+    {
+        try
+        {
+            SafeUnzipArchiveWithLock(zipPath);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(DataDownloaderUnzipFilePrefix), ex);
+            return true;
+        }
     }
 
     private static void JsonGameDataCreatePostfix(JsonGameDataManager __result)
@@ -465,21 +653,43 @@ public static partial class VanillaRuntimeHotpathPatches
         {
             try
             {
-                if (ct.IsCancellationRequested || !File.Exists(dbPath))
+                List<CardBlobRow> rows;
+                long genAtRead;
+
+                // 严格收窄 SQLite 句柄存活区间至原始行读取阶段（~20-50ms），读完立即关闭连接并退出读锁，再执行内存 JSON 反序列化
+                s_gameDataDbRwLock.EnterReadLock();
+                try
                 {
-                    return;
+                    genAtRead = Interlocked.Read(ref s_gameDataDbGeneration);
+                    if (ct.IsCancellationRequested || !File.Exists(dbPath))
+                    {
+                        Volatile.Write(ref state.WarmupStarted, 0);
+                        return;
+                    }
+
+                    using var conn = new SQLiteConnection(dbPath, SQLiteOpenFlags.ReadOnly);
+                    rows = conn.Query<CardBlobRow>("SELECT Data FROM cards", Array.Empty<object>());
+                }
+                finally
+                {
+                    s_gameDataDbRwLock.ExitReadLock();
                 }
 
-                // 后台线程使用独立只读 SQLiteConnection 与独立 JsonSerializer，完全不接触主线程 _cards
-                using var conn = new SQLiteConnection(dbPath, SQLiteOpenFlags.ReadOnly);
-                List<CardBlobRow> rows = conn.Query<CardBlobRow>("SELECT Data FROM cards", Array.Empty<object>());
-                if (ct.IsCancellationRequested) return;
+                if (ct.IsCancellationRequested)
+                {
+                    Volatile.Write(ref state.WarmupStarted, 0);
+                    return;
+                }
 
                 JsonSerializer serializer = JsonSerializer.Create(s_cardJsonSettings.Value);
                 var fullMap = new Dictionary<Guid, ITCard>(rows.Count);
                 for (int i = 0; i < rows.Count; i++)
                 {
-                    if ((i & 63) == 0 && ct.IsCancellationRequested) return;
+                    if ((i & 63) == 0 && (ct.IsCancellationRequested || Interlocked.Read(ref s_gameDataDbGeneration) != genAtRead))
+                    {
+                        Volatile.Write(ref state.WarmupStarted, 0);
+                        return;
+                    }
                     byte[] data = rows[i].Data;
                     if (data == null || data.Length == 0) continue;
 
@@ -490,10 +700,14 @@ public static partial class VanillaRuntimeHotpathPatches
                     }
                 }
 
-                if (!ct.IsCancellationRequested)
+                if (!ct.IsCancellationRequested && Interlocked.Read(ref s_gameDataDbGeneration) == genAtRead)
                 {
                     // 原子发布不可变完成态字典；主线程读取零锁竞争
                     state.WarmedFullMap = fullMap;
+                }
+                else
+                {
+                    Volatile.Write(ref state.WarmupStarted, 0);
                 }
             }
             catch (Exception ex)
@@ -540,7 +754,7 @@ public static partial class VanillaRuntimeHotpathPatches
                 return false;
             }
 
-            // 预热尚未完成前，复用持久只读 SQLiteConnection 并维护负缓存（防止 Mod 卡重复开库空查）
+            // 预热尚未完成前：先查负缓存（防止 Mod 卡重复开库空查），绝不与 s_gameDataDbRwLock 嵌套持锁
             lock (state.SyncRoot)
             {
                 if (state.MissingIds.Contains(id))
@@ -548,32 +762,53 @@ public static partial class VanillaRuntimeHotpathPatches
                     __result = null;
                     return false;
                 }
+            }
 
-                if (state.PersistentConn == null)
+            if (string.IsNullOrEmpty(state.DbPath) || !File.Exists(state.DbPath))
+            {
+                return true;
+            }
+
+            List<CardBlobRow> rows;
+            long genAtRead;
+            // 使用短生命周期只读连接并在读锁保护下即开即关，绝不在 Windows 上长期锁死 GameData.db
+            s_gameDataDbRwLock.EnterReadLock();
+            try
+            {
+                genAtRead = Interlocked.Read(ref s_gameDataDbGeneration);
+                if (!File.Exists(state.DbPath))
                 {
-                    if (string.IsNullOrEmpty(state.DbPath) || !File.Exists(state.DbPath))
+                    return true;
+                }
+
+                using var conn = new SQLiteConnection(state.DbPath, SQLiteOpenFlags.ReadOnly);
+                rows = conn.Query<CardBlobRow>("SELECT Data FROM cards WHERE Id = ?", id);
+            }
+            finally
+            {
+                s_gameDataDbRwLock.ExitReadLock();
+            }
+
+            if (rows == null || rows.Count == 0 || rows[0].Data == null)
+            {
+                if (Interlocked.Read(ref s_gameDataDbGeneration) == genAtRead)
+                {
+                    lock (state.SyncRoot)
                     {
-                        return true;
+                        state.MissingIds.Add(id);
                     }
-                    state.PersistentConn = new SQLiteConnection(state.DbPath, SQLiteOpenFlags.ReadOnly);
                 }
-
-                List<CardBlobRow> rows = state.PersistentConn.Query<CardBlobRow>("SELECT Data FROM cards WHERE Id = ?", id);
-                if (rows == null || rows.Count == 0 || rows[0].Data == null)
-                {
-                    state.MissingIds.Add(id);
-                    __result = null;
-                    return false;
-                }
-
-                ITCard card = DeserializeCardBlob(ThreadCardSerializer, rows[0].Data);
-                if (cards != null && card != null)
-                {
-                    cards[id] = card;
-                }
-                __result = card;
+                __result = null;
                 return false;
             }
+
+            ITCard card = DeserializeCardBlob(ThreadCardSerializer, rows[0].Data);
+            if (cards != null && card != null)
+            {
+                cards[id] = card;
+            }
+            __result = card;
+            return false;
         }
         catch (Exception ex)
         {

@@ -746,22 +746,24 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
 
     private static void ApplyStatsToRun(RunState run, SandboxSetStatsRequest req)
     {
+        // SA-01：统一收敛至 SetBasePlayerAttribute，严格先设 HealthMax 再设 Health，防止存在光环时基础层脱节或新血量被旧上限截断
         if (req.Gold is int g)
-            run.PlayerAttributes[EPlayerAttributeType.Gold] = Math.Clamp(g, 0, 99999);
+            run.SetBasePlayerAttribute(EPlayerAttributeType.Gold, Math.Clamp(g, 0, 99999));
         if (req.Income is int inc)
-            run.PlayerAttributes[EPlayerAttributeType.Income] = Math.Clamp(inc, 0, 9999);
+            run.SetBasePlayerAttribute(EPlayerAttributeType.Income, Math.Clamp(inc, 0, 9999));
         if (req.HealthMax is int hp)
         {
             int clampedHp = Math.Clamp(hp, 50, 999999);
-            run.PlayerAttributes[EPlayerAttributeType.HealthMax] = clampedHp;
-            run.PlayerAttributes[EPlayerAttributeType.Health] = clampedHp;
+            run.SetBasePlayerAttribute(EPlayerAttributeType.HealthMax, clampedHp);
+            int effectiveMaxHp = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, clampedHp);
+            run.SetBasePlayerAttribute(EPlayerAttributeType.Health, effectiveMaxHp);
         }
         if (req.Prestige is int p)
-            run.PlayerAttributes[EPlayerAttributeType.Prestige] = Math.Clamp(p, 1, 999);
+            run.SetBasePlayerAttribute(EPlayerAttributeType.Prestige, Math.Clamp(p, 1, 999));
         if (req.Level is int lvl)
-            run.PlayerAttributes[EPlayerAttributeType.Level] = Math.Clamp(lvl, 1, 99);
+            run.SetBasePlayerAttribute(EPlayerAttributeType.Level, Math.Clamp(lvl, 1, 99));
         if (req.Experience is int exp)
-            run.PlayerAttributes[EPlayerAttributeType.Experience] = Math.Clamp(exp, 0, 99999);
+            run.SetBasePlayerAttribute(EPlayerAttributeType.Experience, Math.Clamp(exp, 0, 99999));
         if (req.Day is int d)
         {
             run.Day = (uint)Math.Clamp(d, 1, 99);
@@ -887,7 +889,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         int income = Math.Max(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, 100));
         string hero = (run.Hero == EHero.Common ? EHero.Vanessa : run.Hero).ToString();
 
-        var ps = new PlayerState(playerId, displayName, hero, hpMax, prestige, gold, income)
+        var ps = new PlayerState(playerId, displayName, hero, hpMax, prestige, gold, unlockedHandSlots: 10, initialIncome: income)
         {
             Day = (int)Math.Max(1, run.Day),
             Hour = (int)Math.Max(1, run.Hour),

@@ -3339,10 +3339,17 @@ internal sealed partial class CustomGameplayUI
         }
         else
         {
-            fp = $"{_catalogLoaded}|{rules.StartingItems.Count}:{string.Join(",", rules.StartingItems.Select(s => $"{s.TemplateId}/{s.Tier}/{s.Enchantment ?? ""}"))}";
+            int totalItemSlots = 0;
+            for (int i = 0; i < rules.StartingItems.Count; i++)
+            {
+                totalItemSlots += ResolveItemSlotWidth(rules.StartingItems[i]?.TemplateId);
+            }
+            string itemsHeaderText = FormatStartingItemsHeader(rules.StartingItems.Count, totalItemSlots);
+
+            fp = $"{_catalogLoaded}|{rules.StartingItems.Count}|{totalItemSlots}:{string.Join(",", rules.StartingItems.Select(s => $"{s.TemplateId}/{s.Tier}/{s.Enchantment ?? ""}"))}";
             if (string.Equals(w.BuiltSelectedItemsFingerprint, fp, StringComparison.Ordinal))
             {
-                w.SelectedItemsHeader.text = $"开局固定物品（已选 {rules.StartingItems.Count} 件）";
+                w.SelectedItemsHeader.text = itemsHeaderText;
                 return false;
             }
             w.BuiltSelectedItemsFingerprint = fp;
@@ -3381,17 +3388,37 @@ internal sealed partial class CustomGameplayUI
         }
         else
         {
-            w.SelectedItemsHeader.text = $"开局固定物品（已选 {rules.StartingItems.Count} 件）";
+            int totalItemSlots = 0;
+            for (int i = 0; i < rules.StartingItems.Count; i++)
+            {
+                totalItemSlots += ResolveItemSlotWidth(rules.StartingItems[i]?.TemplateId);
+            }
+            w.SelectedItemsHeader.text = FormatStartingItemsHeader(rules.StartingItems.Count, totalItemSlots);
             if (rules.StartingItems.Count == 0) return true;
+
+            if (totalItemSlots > 16)
+            {
+                _ui.CreateText("CapWarn", container,
+                    $"提示：已选物品共占 {totalItemSlots} 格，超过 Day 1 最大容量（手牌 6 格 + 背包 10 格 = 16 格），超出部分开局将被服务端丢弃。",
+                    12f, new Color(1f, 0.48f, 0.44f, 1f), wrap: true);
+            }
+            else if (totalItemSlots > 6)
+            {
+                _ui.CreateText("CapInfo", container,
+                    $"提示：Day 1 手牌仅解锁 6 格，当前共占 {totalItemSlots} 格，超出 6 格的物品会自动放入背包（需按快捷键或点击右下角打开背包查看/拖动）。",
+                    12f, NativeUguiFactory.ColGold, wrap: true);
+            }
+
             _ui.CreateText("Lbl", container, "已配置的开局物品：", 12.5f, NativeUguiFactory.ColMuted);
 
             for (int i = 0; i < rules.StartingItems.Count; i++)
             {
                 int idx = i;
                 var st = rules.StartingItems[i];
+                int slotW = ResolveItemSlotWidth(st?.TemplateId);
                 string enchTag = string.IsNullOrEmpty(st.Enchantment) ? "" : $" [{FindEnchantLabel(st.Enchantment)}]";
                 var row = _ui.CreateHorizontalRow("SelItem", container, spacing: 6f);
-                var lbl = _ui.CreateText("Name", row.transform, $"- {ResolveItemName(st.TemplateId)}（{TranslateTierZh(st.Tier)}）{enchTag}", 13f, NativeUguiFactory.ColGold, wrap: false);
+                var lbl = _ui.CreateText("Name", row.transform, $"- {ResolveItemName(st.TemplateId)}（{TranslateTierZh(st.Tier)} · {slotW}格）{enchTag}", 13f, NativeUguiFactory.ColGold, wrap: false);
                 NativeUguiFactory.SetLayout(lbl.gameObject, flexW: 1f, minH: 24f);
 
                 var rmBtn = _ui.CreateButton("Remove", row.transform, "移除", 12.5f,
@@ -3409,6 +3436,17 @@ internal sealed partial class CustomGameplayUI
             }
         }
         return true;
+    }
+
+    private static string FormatStartingItemsHeader(int itemCount, int totalSlots)
+    {
+        if (itemCount <= 0)
+            return "开局固定物品（已选 0 件 · Day 1 手牌 6 格 + 背包 10 格）";
+        if (totalSlots > 16)
+            return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/16 格，超出上限将丢弃）";
+        if (totalSlots > 6)
+            return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/16 格，超出 6 格入背包）";
+        return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/16 格）";
     }
 
     private List<EncounterCategoryEntry> GetActiveCategories()

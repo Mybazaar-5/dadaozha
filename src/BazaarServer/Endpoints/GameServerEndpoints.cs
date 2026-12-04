@@ -718,7 +718,7 @@ public static class GameServerEndpoints
                             : (tourneyMember.CurrentDay > 1 ? tourneyMember.CurrentDay - 1 : 0u);
                         resumedRun.LastCompletedPvpDay = Math.Max(resumedRun.LastCompletedPvpDay, authCompletedDay);
                         int curPrestige = resumedRun.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, tourneyMember.FinalPrestige);
-                        resumedRun.PlayerAttributes[EPlayerAttributeType.Prestige] = Math.Max(0, Math.Min(curPrestige, tourneyMember.FinalPrestige));
+                        resumedRun.SetBasePlayerAttribute(EPlayerAttributeType.Prestige, Math.Max(0, Math.Min(curPrestige, tourneyMember.FinalPrestige)));
                     }
 
                     bool starterDone = resumedStarterDone ?? resumedRun.StartSelectionDone;

@@ -445,6 +445,21 @@ public sealed class RunState
         => CoreBuildBaseSnapshots.TryGetValue(ps, out snapshot);
 
     /// <summary>
+    /// SA-02/SA-03：刷新指定 PlayerState 在 CoreBuildBaseSnapshots 中缓存的基础与有效展示值双快照，
+    /// 供战后永久同步完成、派发 OnFightEnded 之前对齐基线，防止战中永久增量被重复累加。
+    /// </summary>
+    public void RefreshCoreBuildBaseSnapshot(PlayerState ps)
+    {
+        ArgumentNullException.ThrowIfNull(ps);
+        var effSnap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var k in ps.Attributes.Keys)
+            effSnap[k] = ps.GetAttribute(k);
+        CoreBuildBaseSnapshots.AddOrUpdate(ps, new CoreBuildAttributeSnapshot(
+            new Dictionary<string, double>(ps.Attributes, StringComparer.OrdinalIgnoreCase),
+            effSnap));
+    }
+
+    /// <summary>
     /// D2-P1-08 单一权威正向装配器：将本 RunState 的基础属性与 9 张修饰层（Hour/Day/Aura × Add/PureMult/AdditiveMult）
     /// 无损装载入 <paramref name="ps"/>，全程 0 反除毁档、0 双重乘算，同时兼容外部/单测直写 PlayerAttributes。
     /// </summary>
@@ -478,7 +493,8 @@ public sealed class RunState
             double totalPureMult = PlayerHourMult.GetValueOrDefault(key, 1.0)
                                  * PlayerDayMult.GetValueOrDefault(key, 1.0)
                                  * PlayerAuraMult.GetValueOrDefault(key, 1.0);
-            double effectiveMult = (1.0 + totalAdditiveMult) * totalPureMult;
+            // SA-02：乘区下限与 PlayerState.GetAttribute 对齐，防负向加算乘区叠加 < -1.0 时翻号
+            double effectiveMult = Math.Max(0.0, 1.0 + totalAdditiveMult) * totalPureMult;
 
             bool hasAnyModifier = Math.Abs(totalAdd) > 1e-9
                                || Math.Abs(totalAdditiveMult) > 1e-9
@@ -491,7 +507,9 @@ public sealed class RunState
             double resolvedBase;
             if (!BasePlayerAttributes.TryGetValue(key, out double storedBase) || !double.IsFinite(storedBase))
             {
-                if (!hasAnyModifier)
+                // SA-02：当 PlayerAttributes 尚无该键（!hasShown，如首次挂上 RerollCostModifier=-1 光环）时，
+                // 绝不把缺省 0 当作旧快照展示值去反除，避免算出 -totalAdd 抵消首次光环。
+                if (!hasAnyModifier || !hasShown)
                 {
                     resolvedBase = hasShown ? shownVal : ps.Attributes.GetValueOrDefault(key, 0.0);
                 }
@@ -507,7 +525,7 @@ public sealed class RunState
                 }
                 BasePlayerAttributes[key] = resolvedBase;
             }
-            else if (hasShown && hasEnum)
+            else if (hasShown && hasEnum && ak != EPlayerAttributeType.Health)
             {
                 if (LastDerivedPlayerAttributes.TryGetValue(ak, out int lastDerived))
                 {
@@ -539,7 +557,23 @@ public sealed class RunState
                 }
                 else
                 {
-                    resolvedBase = storedBase;
+                    // SA-02：LastDerivedPlayerAttributes 缺键且存在修饰层时，以当前存储基础值的正向推导值作为基准；
+                    // 若外部已直写 PlayerAttributes[ak] 导致展示值偏离，按差值反推回写基础层，绝不静默丢弃外部写入。
+                    int expectedDerived = ComputeDerivedPlayerAttribute(ak, storedBase);
+                    if (shownVal == expectedDerived)
+                    {
+                        resolvedBase = storedBase;
+                    }
+                    else if (Math.Abs(effectiveMult) <= 1e-6)
+                    {
+                        resolvedBase = storedBase + (shownVal - expectedDerived);
+                        BasePlayerAttributes[key] = resolvedBase;
+                    }
+                    else
+                    {
+                        resolvedBase = storedBase + ((shownVal - expectedDerived) / effectiveMult);
+                        BasePlayerAttributes[key] = resolvedBase;
+                    }
                 }
             }
             else
@@ -555,7 +589,8 @@ public sealed class RunState
         PlayerLayerModifierBridge.ApplyDayLayer(ps, PlayerDayAdd, PlayerDayMult, PlayerDayAdditiveMult);
         PlayerLayerModifierBridge.ApplyAuraLayer(ps, PlayerAuraAdd, PlayerAuraMult, PlayerAuraAdditiveMult);
 
-        // 刷新展示推导缓存，保证下一轮无外部篡改时严格 0 反除
+        // 刷新展示推导缓存，保证下一轮无外部篡改时严格 0 反除；
+        // SA-02：改走 ComputeDerivedPlayerAttribute（带有限性与下限钳制），防止负减益令展示触底 0 后因 LastDerived 记负数而虚增基础层
         foreach (EPlayerAttributeType ak in PlayerAttributes.Keys.ToList())
         {
             if (ak == EPlayerAttributeType.Health)
@@ -563,17 +598,14 @@ public sealed class RunState
                 LastDerivedPlayerAttributes[ak] = PlayerAttributes[ak];
                 continue;
             }
-            LastDerivedPlayerAttributes[ak] = (int)Math.Round(ps.GetAttribute(ak.ToString()));
+            LastDerivedPlayerAttributes[ak] = ComputeDerivedPlayerAttribute(
+                ak,
+                ps.Attributes.GetValueOrDefault(ak.ToString(), 0.0));
         }
 
         int hp = PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Health, ps.HealthMax);
         ps.CurrentHealth = Math.Clamp(hp, 0, Math.Max(1, ps.HealthMax));
-        var effSnap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-        foreach (var k in ps.Attributes.Keys)
-            effSnap[k] = ps.GetAttribute(k);
-        CoreBuildBaseSnapshots.AddOrUpdate(ps, new CoreBuildAttributeSnapshot(
-            new Dictionary<string, double>(ps.Attributes, StringComparer.OrdinalIgnoreCase),
-            effSnap));
+        RefreshCoreBuildBaseSnapshot(ps);
     }
 
     /// <summary>
@@ -663,7 +695,7 @@ public sealed class RunState
         double totalPureMult = PlayerHourMult.GetValueOrDefault(key, 1.0)
                              * PlayerDayMult.GetValueOrDefault(key, 1.0)
                              * PlayerAuraMult.GetValueOrDefault(key, 1.0);
-        double effectiveMult = (1.0 + totalAdditiveMult) * totalPureMult;
+        double effectiveMult = Math.Max(0.0, 1.0 + totalAdditiveMult) * totalPureMult;
         bool hasAnyModifier = Math.Abs(totalAdd) > 1e-9
                            || Math.Abs(totalAdditiveMult) > 1e-9
                            || Math.Abs(totalPureMult - 1.0) > 1e-9;
@@ -693,6 +725,18 @@ public sealed class RunState
         else if (!hasAnyModifier)
         {
             BasePlayerAttributes[key] = shownVal;
+        }
+        else
+        {
+            // SA-02：LastDerivedPlayerAttributes 缺键且存在修饰层时，以当前存储基础值的正向推导值作为基准；
+            // 若外部已直写 PlayerAttributes[attr]，按差值反推回写基础层，绝不静默丢弃。
+            int expectedDerived = ComputeDerivedPlayerAttribute(attr, storedBase);
+            if (shownVal == expectedDerived)
+                return;
+            if (Math.Abs(effectiveMult) <= 1e-6)
+                BasePlayerAttributes[key] = storedBase + (shownVal - expectedDerived);
+            else
+                BasePlayerAttributes[key] = storedBase + ((shownVal - expectedDerived) / effectiveMult);
         }
     }
 
@@ -749,7 +793,7 @@ public sealed class RunState
         double totalPureMult = PlayerHourMult.GetValueOrDefault(key, 1.0)
                              * PlayerDayMult.GetValueOrDefault(key, 1.0)
                              * PlayerAuraMult.GetValueOrDefault(key, 1.0);
-        double derived = (baseValue + totalAdd) * (1.0 + totalAdditiveMult) * totalPureMult;
+        double derived = (baseValue + totalAdd) * Math.Max(0.0, 1.0 + totalAdditiveMult) * totalPureMult;
         int eff = double.IsFinite(derived) ? (int)Math.Round(derived) : 0;
         if (attr == EPlayerAttributeType.HealthMax)
             return Math.Max(1, eff);
@@ -758,11 +802,14 @@ public sealed class RunState
         return eff;
     }
 
-    private static double ResolveFallbackBaseAttribute(string key) => key.ToLowerInvariant() switch
+    /// <summary>SA-02：当基础属性缺失且 effectiveMult == 0 触发兜底时，优先尊重本局自定义起始属性，再退回官方默认值。</summary>
+    private double ResolveFallbackBaseAttribute(string key) => key.ToLowerInvariant() switch
     {
-        "healthmax" or "health" => GameDefaults.StartingHealth,
-        "prestige" => GameDefaults.StartingPrestige,
-        "income" => GameDefaults.StartingIncome,
+        "healthmax" or "health" => CustomRules?.StartingHealth ?? GameDefaults.StartingHealth,
+        "prestige" => CustomRules?.StartingPrestige ?? GameDefaults.StartingPrestige,
+        "income" => CustomRules?.StartingIncome ?? GameDefaults.StartingIncome,
+        "gold" => CustomRules?.StartingGold ?? GameDefaults.StartingGold,
+        "experience" => CustomRules?.StartingExperience ?? GameDefaults.StartingExperience,
         "level" => 1,
         _ => 0.0,
     };

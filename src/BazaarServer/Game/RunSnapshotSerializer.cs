@@ -970,8 +970,8 @@ public static class RunSnapshotSerializer
             }
             if (!run.OpponentAttributes.ContainsKey(EPlayerAttributeType.Gold))
                 run.OpponentAttributes[EPlayerAttributeType.Gold] = 0;
-            if (!run.OpponentAttributes.TryGetValue(EPlayerAttributeType.Income, out int oppInc) || oppInc <= 0)
-                run.OpponentAttributes[EPlayerAttributeType.Income] = 5;
+            if (!run.OpponentAttributes.TryGetValue(EPlayerAttributeType.Income, out int oppInc) || oppInc < 0)
+                run.OpponentAttributes[EPlayerAttributeType.Income] = Math.Max(0, run.CustomRules?.StartingIncome ?? GameDefaults.StartingIncome);
         }
         else if (run.State is not (ERunState.Combat or ERunState.PVPCombat))
         {

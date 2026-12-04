@@ -184,6 +184,9 @@ internal static partial class CompatAuditPatch
         ["opponentCardsForceShown"] = Volatile.Read(ref _opponentCardsForceShownCount),
         ["resumeCardsRecovered"] = Volatile.Read(ref _resumeCardsRecoveredCount),
         ["resumeSkillsRecovered"] = Volatile.Read(ref _resumeSkillsRecoveredCount),
+        ["js01StartingSocketEffectsRecovered"] = Volatile.Read(ref _js01StartingSocketEffectsRecoveredCount),
+        ["js01StartingItemsRecovered"] = Volatile.Read(ref _js01StartingItemsRecoveredCount),
+        ["js01StartingSkillsRecovered"] = Volatile.Read(ref _js01StartingSkillsRecoveredCount),
         ["pedestalVisualTierFixed"] = Volatile.Read(ref _pedestalVisualTierFixedCount),
         ["skillDuplicateSkipped"] = Volatile.Read(ref _skillDuplicateSkippedCount),
         ["spawnCardsQueueCleaned"] = Volatile.Read(ref _spawnCardsQueueCleanedCount),
@@ -216,6 +219,7 @@ internal static partial class CompatAuditPatch
         _lastTriggeredPvpSnapshot = default;
         Interlocked.Increment(ref _gameSimVersion);
         CancelPendingRunScopedWatchdogs();
+        ClearStartingEntitiesReconcileCaches();
         ClearWave5StabilityRunCaches();
         TryUnsubscribeSceneCleanupIfIdle();
     }
@@ -285,6 +289,7 @@ internal static partial class CompatAuditPatch
             _lastTriggeredPvpSnapshot = default;
             Interlocked.Increment(ref _gameSimVersion);
             CancelPendingRunScopedWatchdogs();
+            ClearStartingEntitiesReconcileCaches();
             ResetPedestalAndDragRunScopedCaches();
             ClearParentEncounterCache(reason);
             ClearEndOfRunChallengeGuards();

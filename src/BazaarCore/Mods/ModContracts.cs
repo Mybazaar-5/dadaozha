@@ -72,6 +72,8 @@ public interface IGameModeHook
 public sealed class DeclarativeGameModeHook : IGameModeHook
 {
     private readonly CustomModeDefinition _def;
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<CustomRunRuleSet, object> _initializedRules = new();
+    private static readonly object InitializedMarker = new();
 
     public DeclarativeGameModeHook(CustomModeDefinition definition)
     {
@@ -87,10 +89,10 @@ public sealed class DeclarativeGameModeHook : IGameModeHook
         if (_def.RuleOverrides != null)
         {
             var ov = _def.RuleOverrides;
-            if (ov.StartingGold != 15) rules.StartingGold = ov.StartingGold;
-            if (ov.StartingIncome != 5) rules.StartingIncome = ov.StartingIncome;
-            if (ov.StartingHealth != 300) rules.StartingHealth = ov.StartingHealth;
-            if (ov.StartingPrestige != 20) rules.StartingPrestige = ov.StartingPrestige;
+            if (ov.StartingGold != GameDefaults.StartingGold) rules.StartingGold = ov.StartingGold;
+            if (ov.StartingIncome != GameDefaults.StartingIncome) rules.StartingIncome = ov.StartingIncome;
+            if (ov.StartingHealth != GameDefaults.StartingHealth) rules.StartingHealth = ov.StartingHealth;
+            if (ov.StartingPrestige != GameDefaults.StartingPrestige) rules.StartingPrestige = ov.StartingPrestige;
             if (Math.Abs(ov.ShopPriceMultiplier - 1.0) > 1e-6) rules.ShopPriceMultiplier = ov.ShopPriceMultiplier;
             if (Math.Abs(ov.EnemyStatMultiplier - 1.0) > 1e-6) rules.EnemyStatMultiplier = ov.EnemyStatMultiplier;
             if (ov.DisableFatesRevive) rules.DisableFatesRevive = true;
@@ -107,6 +109,8 @@ public sealed class DeclarativeGameModeHook : IGameModeHook
                 }
             }
         }
+
+        _initializedRules.AddOrUpdate(rules, InitializedMarker);
     }
 
     public void OnRunSetup(GameModeRunSetupAdjustment adjustment, CustomRunRuleSet? rules)
@@ -115,11 +119,32 @@ public sealed class DeclarativeGameModeHook : IGameModeHook
         if (_def.RuleOverrides != null)
         {
             var ov = _def.RuleOverrides;
-            if (ov.StartingGold != 15) adjustment.StartingGoldDelta += ov.StartingGold - 15;
-            if (ov.StartingIncome != 5) adjustment.StartingIncomeDelta += ov.StartingIncome - 5;
-            if (ov.StartingHealth != 300) adjustment.StartingHealthDelta += ov.StartingHealth - 300;
-            if (Math.Abs(ov.ShopPriceMultiplier - 1.0) > 1e-6)
-                adjustment.ShopPriceMultiplier = Math.Clamp(adjustment.ShopPriceMultiplier * ov.ShopPriceMultiplier, 0.2, 5.0);
+            // SA-07：若该 rules 实例已经由 OnRunInitializing 覆写过，绝不重复叠加起始数值与商店倍率；
+            // 即便调用方随后经过 CloneNormalized 产生新实例，按目标覆写值与当前 rules 的差值计算同样可保证零双算且兼容单调 OnRunSetup。
+            bool alreadyInitialized = rules != null && _initializedRules.TryGetValue(rules, out _);
+            if (!alreadyInitialized)
+            {
+                if (ov.StartingGold != GameDefaults.StartingGold)
+                {
+                    int baseGold = rules?.StartingGold ?? GameDefaults.StartingGold;
+                    adjustment.StartingGoldDelta += ov.StartingGold - baseGold;
+                }
+                if (ov.StartingIncome != GameDefaults.StartingIncome)
+                {
+                    int baseIncome = rules?.StartingIncome ?? GameDefaults.StartingIncome;
+                    adjustment.StartingIncomeDelta += ov.StartingIncome - baseIncome;
+                }
+                if (ov.StartingHealth != GameDefaults.StartingHealth)
+                {
+                    int baseHealth = rules?.StartingHealth ?? GameDefaults.StartingHealth;
+                    adjustment.StartingHealthDelta += ov.StartingHealth - baseHealth;
+                }
+                if (Math.Abs(ov.ShopPriceMultiplier - 1.0) > 1e-6
+                    && (rules == null || Math.Abs(rules.ShopPriceMultiplier - ov.ShopPriceMultiplier) > 1e-6))
+                {
+                    adjustment.ShopPriceMultiplier = Math.Clamp(adjustment.ShopPriceMultiplier * ov.ShopPriceMultiplier, 0.2, 5.0);
+                }
+            }
             if (ov.EndlessMaxDay > 11) adjustment.MaxDaysOverride = ov.EndlessMaxDay;
         }
         if (_def.MutatorIds is { Count: > 0 })

@@ -5,12 +5,15 @@ using System.IO;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using BazaarGameShared.Domain.Cards;
 using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Domain.Players;
 using BazaarGameShared.Domain.Runs;
+using BazaarGameShared.Infra.Messages;
 using BazaarGameShared.Infra.Messages.GameSimEvents;
 using HarmonyLib;
 using TMPro;
@@ -35,9 +38,18 @@ internal static partial class CompatAuditPatch
     private static int _opponentCardsForceShownCount;
     private static int _resumeCardsRecoveredCount;
     private static int _resumeSkillsRecoveredCount;
+    private static int _js01StartingSocketEffectsRecoveredCount;
+    private static int _js01StartingItemsRecoveredCount;
+    private static int _js01StartingSkillsRecoveredCount;
     private static int _generalShelfWatchdogSeq;
     private static int _opponentRevealSweepSeq;
     private static int _resumeReconcileSeq;
+    private static int _js01ReconcileSeq;
+    private static int _js01RunEpoch;
+    private static int _js01ReconcileInFlight;
+    private static float _js01StartupWindowUntil;
+    private static readonly object _js01ReconcileLock = new();
+    private static readonly HashSet<string> _js01ReconciledRunKeys = new(StringComparer.Ordinal);
 
     // ── GameplayMessageController 反射与私有 CJK 字体缓存 ──
     private static FieldInfo _gmcTextObjectField;
@@ -46,8 +58,17 @@ internal static partial class CompatAuditPatch
 
     // ── BoardManager 布局/显隐/对手/技能反射缓存 ──
     private static PropertyInfo _bmCurrentStateProp;
+    private static PropertyInfo _bmIsInitializedProp;
+    private static PropertyInfo _bmIsCarpetUnrollingProp;
+    private static PropertyInfo _bmIsUpdatingSkillBoardProp;
+    private static MethodInfo _bmMarkBoardAsDirtyMethod;
     private static MethodInfo _bmShowOpponentCardsMethod;
     private static MethodInfo _bmSpawnCardsMethod;
+    private static PropertyInfo _appStateSimHandlersProcessingProp;
+    private static PropertyInfo _appStateGameSimHandlerProcessingProp;
+    private static FieldInfo _appStateCachedRunInitializedField;
+    private static MethodInfo _seCheckInitialSocketStateMethod;
+    private static PropertyInfo _cardSectionProp;
     private static FieldInfo _bmCardsBeingSpawnedField;
     private static FieldInfo _bmCardsBeingDealtField;
     private static PropertyInfo _bmIsUpdatingBoardProp;
@@ -122,9 +143,24 @@ internal static partial class CompatAuditPatch
         Interlocked.Increment(ref _opponentRevealSweepSeq);
         Interlocked.Increment(ref _playerSpawnSweepSeq);
         Interlocked.Increment(ref _resumeReconcileSeq);
+        Interlocked.Increment(ref _js01ReconcileSeq);
         _resumeIntegritySweepWindowUntil = 0f;
         _playerSpawnSweepWindowUntil = 0f;
+        _js01StartupWindowUntil = 0f;
         CancelWave5Watchdogs();
+    }
+
+    /// <summary>JS-01：随 Data.ResetRunData / 切场 / 局结束 / 热卸载清理开局实体补建幂等缓存与防重入标记。</summary>
+    private static void ClearStartingEntitiesReconcileCaches()
+    {
+        Interlocked.Increment(ref _js01ReconcileSeq);
+        Interlocked.Increment(ref _js01RunEpoch);
+        Interlocked.Exchange(ref _js01ReconcileInFlight, 0);
+        _js01StartupWindowUntil = 0f;
+        lock (_js01ReconcileLock)
+        {
+            _js01ReconciledRunKeys.Clear();
+        }
     }
 
     private static void PatchUserFeedbackFixes(SafeHarmonyPatcher patcher)
@@ -176,6 +212,11 @@ internal static partial class CompatAuditPatch
             {
                 const BindingFlags instFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
                 _bmCurrentStateProp = bmType.GetProperty("CurrentState", instFlags);
+                _bmIsInitializedProp = bmType.GetProperty("IsInitialized", instFlags);
+                _bmIsCarpetUnrollingProp = bmType.GetProperty("IsCarpetUnrolling", instFlags);
+                _bmIsUpdatingSkillBoardProp = bmType.GetProperty("IsUpdatingSkillBoard", instFlags);
+                _bmMarkBoardAsDirtyMethod = bmType.GetMethod("MarkBoardAsDirty", instFlags, null, Type.EmptyTypes, null);
+                _bmHasCardsToRevealMethod ??= AccessTools.Method(bmType, "HasCardsToReveal", Type.EmptyTypes);
                 _bmShowOpponentCardsMethod = bmType.GetMethod("ShowOpponentCards", instFlags);
                 _bmCardsBeingSpawnedField = bmType.GetField("_cardsBeingSpawned", instFlags);
                 _bmCardsBeingDealtField = bmType.GetField("_cardsBeingDealt", instFlags);
@@ -299,9 +340,22 @@ internal static partial class CompatAuditPatch
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.UserFix.GameSimHandler: " + ex.Message);
         }
 
-        // ── D. 问题 6：StartRunAppState.FinalizeRunInitialization 结束后执行 Resume 物品与技能完整性自愈 ──
+        // ── D. 问题 6 & JS-01：StartRunAppState.FinalizeRunInitialization 结束后执行开局预生成实体差量补建与 Resume 完整性自愈 ──
         try
         {
+            var appStateType = AccessTools.TypeByName("TheBazaar.AppState");
+            if (appStateType != null)
+            {
+                const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                _appStateSimHandlersProcessingProp = appStateType.GetProperty("SimHandlersProcessing", staticFlags);
+                _appStateGameSimHandlerProcessingProp = appStateType.GetProperty("GameSimHandlerProcessing", staticFlags);
+                _appStateCachedRunInitializedField = appStateType.GetField("_cachedRunInitialized", staticFlags);
+            }
+            var socketEffectCtrlType = GameInspector.FindTypeSafe("SocketEffectController", "TheBazaar.SocketEffectController");
+            _seCheckInitialSocketStateMethod = socketEffectCtrlType?.GetMethod("CheckInitialSocketState", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            var clientCardType = GameInspector.FindTypeSafe("BazaarGameClient.Domain.Models.Cards.Card");
+            _cardSectionProp = clientCardType?.GetProperty("Section", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
             var startRunType = AccessTools.TypeByName("TheBazaar.StartRunAppState");
             var finalizeMethod = startRunType?.GetMethod("FinalizeRunInitialization", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
             if (finalizeMethod != null)
@@ -1115,10 +1169,11 @@ internal static partial class CompatAuditPatch
 
     private static void BoardManagerPlayRevealPostfix(Task __result)
     {
-        // 性能优化：仅在 Resume 启动窗口或近期玩家衍生/跨天物品生成窗口内触发巡检，日常局内翻牌零开销早退！
+        // 性能优化：仅在开局/Resume 启动窗口或近期玩家衍生/跨天物品生成窗口内触发巡检，日常局内翻牌零开销早退！
         bool inResumeWindow = Time.unscaledTime <= _resumeIntegritySweepWindowUntil;
         bool inPlayerSpawnWindow = Time.unscaledTime <= _playerSpawnSweepWindowUntil;
-        if (!inResumeWindow && !inPlayerSpawnWindow)
+        bool inJs01Window = Time.unscaledTime <= _js01StartupWindowUntil;
+        if (!inResumeWindow && !inPlayerSpawnWindow && !inJs01Window)
             return;
 
         try
@@ -1127,6 +1182,7 @@ internal static partial class CompatAuditPatch
             {
                 if (GameInspector.GetDataCanWeDisplaySeqNodes())
                 {
+                    if (inJs01Window) TryReconcileStartingEntitiesOnMain(expectedSeq: null, allowFallbackWhileCardsToReveal: false);
                     if (inResumeWindow) ScheduleResumeIntegritySweep(350);
                     if (inPlayerSpawnWindow) SchedulePlayerSpawnedCardsVisibilitySweep(200);
                 }
@@ -1141,6 +1197,10 @@ internal static partial class CompatAuditPatch
                     try
                     {
                         if (!GameInspector.GetDataCanWeDisplaySeqNodes()) return;
+                        if (Time.unscaledTime <= _js01StartupWindowUntil)
+                        {
+                            TryReconcileStartingEntitiesOnMain(expectedSeq: null, allowFallbackWhileCardsToReveal: false);
+                        }
                         if (Time.unscaledTime <= _resumeIntegritySweepWindowUntil)
                         {
                             ScheduleResumeIntegritySweep(250);
@@ -1172,8 +1232,22 @@ internal static partial class CompatAuditPatch
     private static void StartRunFinalizePostfix(Task __result)
     {
         _resumeIntegritySweepWindowUntil = Time.unscaledTime + 8f;
+        bool alreadyReconciled = IsCurrentRunAlreadyReconciledForJs01();
+        if (alreadyReconciled)
+        {
+            _js01StartupWindowUntil = 0f;
+        }
+        else
+        {
+            _js01StartupWindowUntil = Time.unscaledTime + 10f;
+        }
+
         if (__result == null)
         {
+            if (!alreadyReconciled)
+            {
+                ScheduleStartingEntitiesReconcile(120, 350, 750, 1300, 2100, 3200);
+            }
             ScheduleResumeIntegritySweep(450, 1300);
             return;
         }
@@ -1184,6 +1258,18 @@ internal static partial class CompatAuditPatch
                 MainThreadDispatcher.Enqueue(() =>
                 {
                     _resumeIntegritySweepWindowUntil = Time.unscaledTime + 8f;
+                    if (IsCurrentRunAlreadyReconciledForJs01())
+                    {
+                        _js01StartupWindowUntil = 0f;
+                        return;
+                    }
+                    _js01StartupWindowUntil = Time.unscaledTime + 10f;
+                    // 若首帧揭示已提前结束，立刻尝试执行开局预生成实体差量补建；否则由后续重试或 PlayRevealAnimations 收尾无缝接管
+                    TryReconcileStartingEntitiesOnMain(expectedSeq: null, allowFallbackWhileCardsToReveal: false);
+                    if (!IsCurrentRunAlreadyReconciledForJs01())
+                    {
+                        ScheduleStartingEntitiesReconcile(120, 350, 750, 1300, 2100, 3200);
+                    }
                 });
                 ScheduleResumeIntegritySweep(250, 1100);
             }, TaskScheduler.Default);
@@ -1383,6 +1469,707 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    // ════════════════════════════════════════════════════════════════════════
+    //  4. JS-01（方案 A1）：开局预生成实体差量补建（SocketEffect / 预设 Item / 预设 Skill）
+    //     根治 P1-10 拆包 + StartRunAppState 跳过 GameStateHandler.SyncItems 导致的
+    //     厨师 Jules 冰火位、Hero8 音符及自定义开局预设物品/技能开局隐形与容器未落盘问题。
+    // ════════════════════════════════════════════════════════════════════════
+
+    private static bool IsSimHandlersProcessing()
+    {
+        try
+        {
+            if (_appStateSimHandlersProcessingProp?.GetValue(null) is bool simProc && simProc)
+                return true;
+            if (_appStateGameSimHandlerProcessingProp?.GetValue(null) is bool gsProc && gsProc)
+                return true;
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsBoardReadyAndSettledForStartingReconcile(object bm, bool allowCardsToReveal)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(bm)) return false;
+            if (_bmIsInitializedProp?.GetValue(bm) is bool isInit && !isInit) return false;
+            if (IsSimHandlersProcessing()) return false;
+            if (!GameInspector.GetDataCanWeDisplaySeqNodes()) return false;
+            if (IsBoardManagerBusy(bm)) return false;
+            if (_bmIsCarpetUnrollingProp?.GetValue(bm) is bool unrolling && unrolling) return false;
+            if (_bmIsUpdatingSkillBoardProp?.GetValue(bm) is bool updSkill && updSkill) return false;
+            if (!allowCardsToReveal && _bmHasCardsToRevealMethod != null
+                && _bmHasCardsToRevealMethod.Invoke(bm, null) is bool hasToReveal && hasToReveal)
+            {
+                return false;
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string ResolveCurrentRunReconcileKey(object run)
+    {
+        if (run == null) return string.Empty;
+        try
+        {
+            if (_appStateCachedRunInitializedField?.GetValue(null) is NetMessageRunInitialized ri
+                && !string.IsNullOrWhiteSpace(ri.RunId))
+            {
+                return ri.RunId.Trim();
+            }
+
+            string id = GameInspector.GetMember(run, "RunId")?.ToString()
+                ?? GameInspector.GetMember(run, "Id")?.ToString();
+            if (!string.IsNullOrWhiteSpace(id))
+                return id.Trim();
+
+            return $"runobj:{RuntimeHelpers.GetHashCode(run)}|{GameInspector.GetMember(run, "GameModeId")}";
+        }
+        catch
+        {
+            return $"runobj:{RuntimeHelpers.GetHashCode(run)}";
+        }
+    }
+
+    private static bool IsRunAlreadyReconciledForStartingEntities(string runKey)
+    {
+        if (string.IsNullOrEmpty(runKey)) return false;
+        lock (_js01ReconcileLock)
+        {
+            return _js01ReconciledRunKeys.Contains(runKey);
+        }
+    }
+
+    private static bool TryMarkRunReconciledForStartingEntities(string runKey)
+    {
+        if (string.IsNullOrEmpty(runKey)) return false;
+        lock (_js01ReconcileLock)
+        {
+            return _js01ReconciledRunKeys.Add(runKey);
+        }
+    }
+
+    private static void UnmarkRunReconciledForStartingEntities(string runKey)
+    {
+        if (string.IsNullOrEmpty(runKey)) return;
+        lock (_js01ReconcileLock)
+        {
+            _js01ReconciledRunKeys.Remove(runKey);
+        }
+    }
+
+    private static bool IsCurrentRunAlreadyReconciledForJs01()
+    {
+        try
+        {
+            var run = GameInspector.GetDataRun();
+            if (run == null) return false;
+            string runKey = ResolveCurrentRunReconcileKey(run);
+            return !string.IsNullOrEmpty(runKey) && IsRunAlreadyReconciledForStartingEntities(runKey);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void ScheduleStartingEntitiesReconcile(params int[] delaysMs)
+    {
+        if (delaysMs == null || delaysMs.Length == 0) return;
+        try
+        {
+            int seq = Interlocked.Increment(ref _js01ReconcileSeq);
+            for (int i = 0; i < delaysMs.Length; i++)
+            {
+                int delay = delaysMs[i];
+                bool allowFallback = delay >= 2500;
+                _ = Task.Delay(delay).ContinueWith(_ =>
+                {
+                    if (Volatile.Read(ref _js01ReconcileSeq) != seq) return;
+                    MainThreadDispatcher.Enqueue(() => TryReconcileStartingEntitiesOnMain(seq, allowFallback));
+                }, TaskScheduler.Default);
+            }
+        }
+        catch { }
+    }
+
+    private static void TryReconcileStartingEntitiesOnMain(int? expectedSeq, bool allowFallbackWhileCardsToReveal)
+    {
+        if (expectedSeq.HasValue && Volatile.Read(ref _js01ReconcileSeq) != expectedSeq.Value)
+            return;
+
+        object run;
+        object playerObj;
+        IDictionary entities;
+        object lookup;
+        object bm;
+        string runKey;
+
+        try
+        {
+            string appStateName = GameInspector.GetAppStateName();
+            if (string.IsNullOrEmpty(appStateName)
+                || appStateName is "null" or "err" or "EmptyState" or "StartRunAppState" or "StartTournamentSpectateAppState" or "ReplayState")
+            {
+                return;
+            }
+
+            var dataState = GameInspector.GetDataCurrentState();
+            if (GameInspector.GetMember(dataState, "StateName") is ERunState runState
+                && runState is ERunState.EndRunVictory or ERunState.EndRunDefeat)
+            {
+                return;
+            }
+
+            run = GameInspector.GetDataRun();
+            if (run == null) return;
+
+            runKey = ResolveCurrentRunReconcileKey(run);
+            if (string.IsNullOrEmpty(runKey)) return;
+            if (IsRunAlreadyReconciledForStartingEntities(runKey))
+            {
+                _js01StartupWindowUntil = 0f;
+                return;
+            }
+
+            bm = GameInspector.GetBoardManagerCached();
+            if (!IsBoardReadyAndSettledForStartingReconcile(bm, allowFallbackWhileCardsToReveal))
+                return;
+
+            playerObj = GameInspector.GetMember(run, "Player");
+            entities = GameInspector.GetDataEntities();
+            lookup = GameInspector.GetDataLookup();
+            if (playerObj == null || entities == null || lookup == null)
+                return;
+        }
+        catch
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _js01ReconcileInFlight, 1, 0) != 0)
+            return;
+
+        bool asyncContinuationOwnsRelease = false;
+        try
+        {
+            if (IsRunAlreadyReconciledForStartingEntities(runKey))
+            {
+                _js01StartupWindowUntil = 0f;
+                return;
+            }
+
+            _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            _lookupGetSkillProxiesMethod ??= lookup.GetType().GetMethod("GetSkillProxyRendererCollection", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_getCardControllerMethod == null)
+                return;
+
+            var missingSocketEffects = new List<object>();
+            var missingItems = new List<object>();
+            var allPlayerSkills = new List<object>();
+
+            foreach (DictionaryEntry kv in entities)
+            {
+                var cardObj = kv.Value;
+                if (cardObj is not ICard ic) continue;
+                var owner = GameInspector.GetMember(cardObj, "Owner");
+                if (!ReferenceEquals(owner, playerObj)) continue;
+
+                if (IsSocketEffectCardObject(cardObj))
+                {
+                    if (!ic.LeftSocketId.HasValue) continue;
+                    int sockIdx = (int)ic.LeftSocketId.Value;
+                    if (sockIdx < 0 || sockIdx >= 10) continue;
+
+                    // 防御性对齐：DTOUtils.GetSection 依赖 Section == Hand 将玩家插座映射至 BazaarBoard.ESections.Player
+                    if (!ic.Section.HasValue && _cardSectionProp != null && _cardSectionProp.CanWrite)
+                    {
+                        try { _cardSectionProp.SetValue(cardObj, (EInventorySection?)EInventorySection.Hand); } catch { }
+                    }
+
+                    var ctrl = _getCardControllerMethod.Invoke(lookup, new[] { cardObj });
+                    if (!IsUnityObjectAlive(ctrl))
+                    {
+                        missingSocketEffects.Add(cardObj);
+                    }
+                    continue;
+                }
+
+                if (ic.Type == ECardType.Item)
+                {
+                    if (!ic.LeftSocketId.HasValue || !ic.Section.HasValue) continue;
+                    if (ic.Section.Value is not (EInventorySection.Hand or EInventorySection.Stash)) continue;
+
+                    var ctrl = _getCardControllerMethod.Invoke(lookup, new[] { cardObj });
+                    if (!IsUnityObjectAlive(ctrl))
+                    {
+                        missingItems.Add(cardObj);
+                    }
+                    continue;
+                }
+
+                if (ic.Type == ECardType.Skill)
+                {
+                    allPlayerSkills.Add(cardObj);
+                }
+            }
+
+            // 核查玩家技能表现代理（PlayerSkillPresentationManager）是否齐全
+            int missingSkillsCount = 0;
+            if (allPlayerSkills.Count > 0)
+            {
+                var existingSkillIds = CollectAliveSkillProxyInstanceIds(lookup);
+                for (int i = 0; i < allPlayerSkills.Count; i++)
+                {
+                    if (allPlayerSkills[i] is ICard sic && !existingSkillIds.Contains(sic.GetInstanceId()))
+                    {
+                        missingSkillsCount++;
+                    }
+                }
+            }
+
+            // 快路径：Resume Run 或无开局预生成实体时所有控制器/技能代理已就绪，标记本局已幂等收口后零额外开销直接返回
+            if (missingSocketEffects.Count == 0 && missingItems.Count == 0 && missingSkillsCount == 0)
+            {
+                TryMarkRunReconciledForStartingEntities(runKey);
+                _js01StartupWindowUntil = 0f;
+                return;
+            }
+
+            // 若存在缺失技能但 PlayerSkillPresentationManager 尚未初始化或正在刷新，延后到下一次重试而不提前标为已收口
+            if (missingSkillsCount > 0)
+            {
+                var spm = GetStaticDataMember("PlayerSkillPresentationManager");
+                if (!IsUnityObjectAlive(spm) || IsSkillBoardUpdating(spm))
+                {
+                    return;
+                }
+            }
+
+            // 1. 容器真源对齐（仅在存在缺失实体时执行）：
+            //    - SocketEffect：复用 P2-39 逻辑，同时安全写入 Player.Socket.Container 并对齐 Player.SocketEffects.Container
+            //    - Item：按 Section/LeftSocketId/Size 解锁掩码并检查占位后安全写入 Hand/Stash 容器
+            //    - Skill：幂等同步至 Player.Skills 集合（供融合/光环检索）
+            var iPlayer = playerObj as IPlayer;
+            if (missingSocketEffects.Count > 0 && iPlayer != null)
+            {
+                SyncPlayerSocketEffectContainers(iPlayer, entities, syncLegacySocketEffectsContainer: true);
+            }
+            if (missingItems.Count > 0 && iPlayer != null)
+            {
+                EnsurePlayerItemsInContainersSafe(iPlayer, missingItems, entities);
+            }
+            if (missingSkillsCount > 0)
+            {
+                EnsurePlayerSkillsListSynced(playerObj, allPlayerSkills);
+            }
+
+            // 2. 合并 SocketEffect + Item 执行单次受 P1-11 Finalizer 保护的 BoardManager.SpawnCards 差量补建；
+            //    Skill 走独立的 PlayerSkillPresentationManager.Initialize(allPlayerSkills) 批量重建，避免触碰 OpponentSPM 或触发 P1-11 Add 克隆。
+            //    严格遵循“确认有效发起/完成后再标记收口并累加统计”，避免反射失败或未实际补建时锁死重试与虚增计数。
+            var missingBoardCards = new List<object>(missingSocketEffects.Count + missingItems.Count);
+            missingBoardCards.AddRange(missingSocketEffects);
+            missingBoardCards.AddRange(missingItems);
+
+            if (missingBoardCards.Count > 0)
+            {
+                Task spawnTask = TryRespawnMissingCardsTask(bm, missingBoardCards, rebuildSkills: false);
+                if (spawnTask == null)
+                {
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[JS-01] BoardManager.SpawnCards did not launch for run={runKey} " +
+                        $"(socketEffects={missingSocketEffects.Count}, items={missingItems.Count}); keeping unreconciled for retry.");
+                    return;
+                }
+
+                if (!spawnTask.IsCompleted)
+                {
+                    // 异步补建已有效启动：先标记本 RunId 防止期间其它定时回调重入；若异步异常或后续技能重建未就绪则回退标记允许重试
+                    TryMarkRunReconciledForStartingEntities(runKey);
+                    _js01StartupWindowUntil = 0f;
+                    asyncContinuationOwnsRelease = true;
+                    int launchEpoch = Volatile.Read(ref _js01RunEpoch);
+                    string runKeySnapshot = runKey;
+                    var spawnedSocketEffectsSnapshot = missingSocketEffects;
+                    var spawnedItemsSnapshot = missingItems;
+                    var skillsSnapshot = missingSkillsCount > 0 ? allPlayerSkills : null;
+                    int skillsMissingSnapshot = missingSkillsCount;
+
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"[JS-01] Reconciling starting pre-spawned entities (run={runKeySnapshot}): " +
+                        $"socketEffects={spawnedSocketEffectsSnapshot.Count}, items={spawnedItemsSnapshot.Count}, skills={skillsMissingSnapshot}");
+
+                    spawnTask.ContinueWith(completedTask =>
+                    {
+                        MainThreadDispatcher.Enqueue(() =>
+                        {
+                            // 若等待异步 SpawnCards 期间发生 Data.ResetRunData / 切场 / 局结束，旧局续体直接静默退出，严禁干扰新局
+                            if (Volatile.Read(ref _js01RunEpoch) != launchEpoch)
+                                return;
+                            try
+                            {
+                                if (completedTask.IsFaulted || completedTask.IsCanceled)
+                                {
+                                    UnmarkRunReconciledForStartingEntities(runKeySnapshot);
+                                    _js01StartupWindowUntil = Math.Max(_js01StartupWindowUntil, Time.unscaledTime + 4f);
+                                    ScheduleStartingEntitiesReconcile(400, 1200);
+                                    BazaarLauncherPlugin.Log?.LogWarning(
+                                        $"[JS-01] Async SpawnCards faulted/canceled for run={runKeySnapshot}; unmarked reconciled for retry.");
+                                    return;
+                                }
+
+                                if (spawnedSocketEffectsSnapshot.Count > 0)
+                                    Interlocked.Add(ref _js01StartingSocketEffectsRecoveredCount, spawnedSocketEffectsSnapshot.Count);
+                                if (spawnedItemsSnapshot.Count > 0)
+                                    Interlocked.Add(ref _js01StartingItemsRecoveredCount, spawnedItemsSnapshot.Count);
+
+                                FinalizeStartingBoardSpawnOnMain(bm, lookup, spawnedSocketEffectsSnapshot, spawnedItemsSnapshot);
+                                if (skillsSnapshot != null && skillsSnapshot.Count > 0)
+                                {
+                                    if (!TryRebuildPlayerSkillPresentation(skillsSnapshot, skillsMissingSnapshot, isJs01Starting: true))
+                                    {
+                                        UnmarkRunReconciledForStartingEntities(runKeySnapshot);
+                                        _js01StartupWindowUntil = Math.Max(_js01StartupWindowUntil, Time.unscaledTime + 4f);
+                                        ScheduleStartingEntitiesReconcile(400, 1200);
+                                    }
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.FinalizeStartingBoardSpawnOnMain: " + ex.Message);
+                            }
+                            finally
+                            {
+                                if (Volatile.Read(ref _js01RunEpoch) == launchEpoch)
+                                {
+                                    Interlocked.Exchange(ref _js01ReconcileInFlight, 0);
+                                }
+                            }
+                        });
+                    }, TaskScheduler.Default);
+                }
+                else
+                {
+                    if (spawnTask.IsFaulted || spawnTask.IsCanceled)
+                    {
+                        BazaarLauncherPlugin.Log?.LogWarning(
+                            $"[JS-01] Sync SpawnCards faulted/canceled for run={runKey}; keeping unreconciled for retry.");
+                        return;
+                    }
+
+                    if (missingSocketEffects.Count > 0)
+                        Interlocked.Add(ref _js01StartingSocketEffectsRecoveredCount, missingSocketEffects.Count);
+                    if (missingItems.Count > 0)
+                        Interlocked.Add(ref _js01StartingItemsRecoveredCount, missingItems.Count);
+
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"[JS-01] Reconciled starting pre-spawned entities (run={runKey}): " +
+                        $"socketEffects={missingSocketEffects.Count}, items={missingItems.Count}, skills={missingSkillsCount}");
+
+                    FinalizeStartingBoardSpawnOnMain(bm, lookup, missingSocketEffects, missingItems);
+
+                    bool skillsOk = missingSkillsCount == 0
+                        || TryRebuildPlayerSkillPresentation(allPlayerSkills, missingSkillsCount, isJs01Starting: true);
+                    if (skillsOk)
+                    {
+                        TryMarkRunReconciledForStartingEntities(runKey);
+                        _js01StartupWindowUntil = 0f;
+                    }
+                }
+            }
+            else if (missingSkillsCount > 0)
+            {
+                if (TryRebuildPlayerSkillPresentation(allPlayerSkills, missingSkillsCount, isJs01Starting: true))
+                {
+                    TryMarkRunReconciledForStartingEntities(runKey);
+                    _js01StartupWindowUntil = 0f;
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"[JS-01] Reconciled starting pre-spawned skills (run={runKey}): skills={missingSkillsCount}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.TryReconcileStartingEntitiesOnMain: " + ex.Message);
+        }
+        finally
+        {
+            if (!asyncContinuationOwnsRelease)
+            {
+                Interlocked.Exchange(ref _js01ReconcileInFlight, 0);
+            }
+        }
+    }
+
+    private static void FinalizeStartingBoardSpawnOnMain(
+        object bm,
+        object lookup,
+        List<object> spawnedSocketEffects,
+        List<object> spawnedItems)
+    {
+        if (!IsUnityObjectAlive(bm) || lookup == null) return;
+
+        // 1. 若补建了手牌/背包物品，调用原生 MarkBoardAsDirty() 让 UpdateBoard() 消费 cardItemBoardAnimationController._cardsForMovement，
+        //    同时兜底确保手牌可见（背包未打开时保留原生 hideOnSpawn 隐藏态）
+        if (spawnedItems != null && spawnedItems.Count > 0)
+        {
+            try { _bmMarkBoardAsDirtyMethod?.Invoke(bm, null); } catch { }
+
+            for (int i = 0; i < spawnedItems.Count; i++)
+            {
+                var itemObj = spawnedItems[i];
+                if (itemObj is not ICard ic || ic.Section != EInventorySection.Hand) continue;
+                var ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { itemObj });
+                if (!IsUnityObjectAlive(ctrl)) continue;
+
+                EnsureCardControllerVisibleCache(ctrl);
+                bool visible = _ufCardCtrlIsVisibleProp?.GetValue(ctrl) is bool v && v;
+                if (!visible)
+                {
+                    ForceShowCardController(ctrl);
+                }
+            }
+        }
+
+        // 2. 补建的 SocketEffect 在非翻牌稳态下兜底执行一次幂等 CheckInitialSocketState()，
+        //    确保空槽位立即激活冰火/音符 3D 特效与悬停碰撞体，已占位槽位自动退活并交由物品卡面展示 Heated/Chilled VFX
+        if (spawnedSocketEffects != null && spawnedSocketEffects.Count > 0 && _seCheckInitialSocketStateMethod != null)
+        {
+            bool isRevealing = (_bmIsRevealingField?.GetValue(bm) is bool rf && rf)
+                || (_bmIsRevealingField == null && _bmIsRevealingProp?.GetValue(bm) is bool rp && rp);
+            if (!isRevealing)
+            {
+                for (int i = 0; i < spawnedSocketEffects.Count; i++)
+                {
+                    var ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { spawnedSocketEffects[i] });
+                    if (IsUnityObjectAlive(ctrl) && _seCheckInitialSocketStateMethod.DeclaringType.IsInstanceOfType(ctrl))
+                    {
+                        try { _seCheckInitialSocketStateMethod.Invoke(ctrl, null); } catch { }
+                    }
+                }
+            }
+        }
+    }
+
+    private static HashSet<InstanceId> CollectAliveSkillProxyInstanceIds(object lookup)
+    {
+        var existingSkillIds = new HashSet<InstanceId>();
+        if (lookup == null) return existingSkillIds;
+
+        _lookupGetSkillProxiesMethod ??= lookup.GetType().GetMethod("GetSkillProxyRendererCollection", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        if (_lookupGetSkillProxiesMethod?.Invoke(lookup, null) is IEnumerable proxies)
+        {
+            foreach (var proxy in proxies)
+            {
+                if (!IsUnityObjectAlive(proxy)) continue;
+                var c = GameInspector.GetMember(proxy, "Card");
+                if (c is ICard pic)
+                {
+                    existingSkillIds.Add(pic.GetInstanceId());
+                }
+            }
+        }
+        return existingSkillIds;
+    }
+
+    /// <summary>
+    /// JS-01：安全检查占位并将开局缺失的预设 Item 写入 Player.Hand.Container / Player.Stash.Container。
+    /// 若目标槽位被过期/脏引用占据则先清理，若被其它合法在场玩家物品占据则绝不强行覆盖。
+    /// </summary>
+    private static void EnsurePlayerItemsInContainersSafe(IPlayer player, List<object> items, IDictionary entities)
+    {
+        if (player == null || items == null || items.Count == 0) return;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var itemObj = items[i];
+            if (itemObj is not ICard ic || itemObj is not ISocketable socketable) continue;
+            if (!ReferenceEquals(ic.Owner, player) || !ic.Section.HasValue || !ic.LeftSocketId.HasValue) continue;
+
+            EInventorySection section = ic.Section.Value;
+            SocketedContainer container = section switch
+            {
+                EInventorySection.Hand => player.Hand?.Container,
+                EInventorySection.Stash => player.Stash?.Container,
+                _ => null,
+            };
+            if (container?.Sockets == null) continue;
+
+            int left = (int)ic.LeftSocketId.Value;
+            int width = Math.Clamp((int)ic.Size, 1, 3);
+            if (left < 0 || left + width > container.Sockets.Length) continue;
+
+            // 若目标区间已全部准确指向同一实例，则无需改动
+            bool alreadyPlaced = true;
+            for (int s = left; s < left + width; s++)
+            {
+                if (!ReferenceEquals(container.Sockets[s], socketable))
+                {
+                    alreadyPlaced = false;
+                    break;
+                }
+            }
+            if (alreadyPlaced) continue;
+
+            // 校验目标槽位占用：仅允许清理过期脏引用；若存在合法在场的不同玩家物品则跳过，严禁覆盖破坏棋盘
+            bool blockedByLiveItem = false;
+            List<ISocketable> staleOccupants = null;
+            for (int s = left; s < left + width; s++)
+            {
+                var occ = container.Sockets[s];
+                if (occ == null || ReferenceEquals(occ, socketable)) continue;
+
+                bool isLiveValidOccupant = false;
+                if (occ is ICard occCard && ReferenceEquals(occCard.Owner, player)
+                    && occCard.Section == section && occCard.LeftSocketId.HasValue
+                    && entities != null && entities.Contains(occCard.GetInstanceId()))
+                {
+                    int occLeft = (int)occCard.LeftSocketId.Value;
+                    int occWidth = Math.Clamp((int)occCard.Size, 1, 3);
+                    if (s >= occLeft && s < occLeft + occWidth)
+                    {
+                        isLiveValidOccupant = true;
+                    }
+                }
+
+                if (isLiveValidOccupant)
+                {
+                    blockedByLiveItem = true;
+                    break;
+                }
+
+                staleOccupants ??= new List<ISocketable>(2);
+                if (!staleOccupants.Contains(occ))
+                {
+                    staleOccupants.Add(occ);
+                }
+            }
+
+            if (blockedByLiveItem)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[JS-01] Skipping container placement for item {ic.GetInstanceId()} at {section}:{ic.LeftSocketId} because target slot is occupied by another live item.");
+                continue;
+            }
+
+            if (staleOccupants != null)
+            {
+                for (int r = 0; r < staleOccupants.Count; r++)
+                {
+                    container.Remove(staleOccupants[r]);
+                }
+            }
+
+            // 若该物品此前残留在容器其它槽位，先摘除再放置
+            container.Remove(socketable);
+
+            // 确保目标槽位在容器掩码中处于已解锁态（防 PlaceOnSocket 静默拒放）
+            int neededMask = 0;
+            for (int s = left; s < left + width; s++)
+            {
+                neededMask |= (1 << s);
+            }
+            ushort curMask = container.UnlockedSockets;
+            ushort nextMask = (ushort)(curMask | neededMask);
+            if (nextMask != curMask)
+            {
+                container.UnlockedSockets = nextMask;
+            }
+
+            container.PlaceOnSocket(socketable, ic.LeftSocketId.Value);
+        }
+    }
+
+    /// <summary>JS-01：幂等同步玩家开局技能至 Data.Run.Player.Skills，避免缺失 PlayerSkillEquipped 事件导致融合/光环检测漏判。</summary>
+    private static void EnsurePlayerSkillsListSynced(object playerObj, List<object> allPlayerSkills)
+    {
+        if (playerObj == null || allPlayerSkills == null || allPlayerSkills.Count == 0) return;
+        try
+        {
+            if (GameInspector.GetMember(playerObj, "Skills") is not IList skillsList) return;
+            var listType = skillsList.GetType();
+            Type elemType = listType.IsGenericType ? listType.GetGenericArguments()[0] : null;
+
+            var existingIds = new HashSet<InstanceId>();
+            for (int i = 0; i < skillsList.Count; i++)
+            {
+                if (skillsList[i] is ICard existing)
+                {
+                    existingIds.Add(existing.GetInstanceId());
+                }
+            }
+
+            for (int i = 0; i < allPlayerSkills.Count; i++)
+            {
+                var sk = allPlayerSkills[i];
+                if (sk is not ICard sic) continue;
+                if (elemType != null && !elemType.IsInstanceOfType(sk)) continue;
+                if (existingIds.Add(sic.GetInstanceId()))
+                {
+                    skillsList.Add(sk);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.EnsurePlayerSkillsListSynced: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 通过 PlayerSkillPresentationManager.Initialize 批量重建玩家技能代理（已挂载 P1-44 去重与索引复位补丁），
+    /// 彻底规避逐个 Add() 导致的 P1-11 技能栏克隆爆炸与 OpponentSkillPresenationManager 误触风险。
+    /// </summary>
+    private static bool TryRebuildPlayerSkillPresentation(List<object> allPlayerSkills, int missingSkills, bool isJs01Starting)
+    {
+        if (allPlayerSkills == null || allPlayerSkills.Count == 0) return false;
+        try
+        {
+            var spm = GetStaticDataMember("PlayerSkillPresentationManager");
+            if (!IsUnityObjectAlive(spm) || IsSkillBoardUpdating(spm)) return false;
+
+            _playerSpmInitMethod ??= spm.GetType().GetMethod("Initialize", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_playerSpmInitMethod == null) return false;
+
+            var ps = _playerSpmInitMethod.GetParameters();
+            if (ps.Length != 1 || !ps[0].ParameterType.IsGenericType) return false;
+
+            var elemType = ps[0].ParameterType.GetGenericArguments()[0];
+            var typedList = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(elemType));
+            for (int i = 0; i < allPlayerSkills.Count; i++)
+            {
+                if (elemType.IsInstanceOfType(allPlayerSkills[i]))
+                {
+                    typedList.Add(allPlayerSkills[i]);
+                }
+            }
+            if (typedList.Count == 0) return false;
+
+            _ = _playerSpmInitMethod.Invoke(spm, new object[] { typedList });
+            if (isJs01Starting)
+            {
+                Interlocked.Add(ref _js01StartingSkillsRecoveredCount, Math.Max(1, missingSkills));
+                BazaarLauncherPlugin.Log?.LogInfo($"[JS-01] Rebuilt {typedList.Count} starting player skill(s) via Initialize (missing={missingSkills})");
+            }
+            else
+            {
+                Interlocked.Add(ref _resumeSkillsRecoveredCount, Math.Max(1, missingSkills));
+                BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] Resume sweep rebuilt {typedList.Count} player skill(s) (missing={missingSkills})");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.TryRebuildPlayerSkillPresentation: " + ex.Message);
+            return false;
+        }
+    }
+
     private static void ScheduleResumeIntegritySweep(params int[] delaysMs)
     {
         if (delaysMs == null || delaysMs.Length == 0) return;
@@ -1408,11 +2195,36 @@ internal static partial class CompatAuditPatch
         {
             if (Volatile.Read(ref _resumeReconcileSeq) != expectedSeq) return;
             if (_dataCanWeDisplaySeqNodesProp?.GetValue(null) is bool canDisp && !canDisp) return;
+            if (IsSimHandlersProcessing()) return;
 
             var bm = GameInspector.GetBoardManagerCached();
             if (!IsUnityObjectAlive(bm) || IsBoardManagerBusy(bm)) return;
 
+            // 若仍处于开局启动窗口且首帧待揭示卡尚未播完，暂缓巡检以免抢在 JS-01 前提前补建漏写容器
+            if (Time.unscaledTime <= _js01StartupWindowUntil
+                && _bmHasCardsToRevealMethod != null
+                && _bmHasCardsToRevealMethod.Invoke(bm, null) is bool stillHasReveal && stillHasReveal)
+            {
+                return;
+            }
+
+            // 先由 JS-01 统一完成一次开局预生成实体（含 SocketEffect / 预设 Item / 预设 Skill）的容器对齐与差量补建；
+            // 在开局启动窗口内，只要 JS-01 正在异步执行或当前局尚未通过 JS-01 全门控收口（如地毯展开/技能栏更新/SPM 未就绪等），
+            // 均直接让行给 JS-01，严禁绕过 JS-01 门控抢跑导致并发重入、漏同步 SocketEffect 或误计 Resume 计数
+            TryReconcileStartingEntitiesOnMain(expectedSeq: null, allowFallbackWhileCardsToReveal: false);
+            if (Volatile.Read(ref _js01ReconcileInFlight) != 0) return;
+
             var run = GameInspector.GetDataRun();
+            if (run == null) return;
+            if (Time.unscaledTime <= _js01StartupWindowUntil)
+            {
+                string runKey = ResolveCurrentRunReconcileKey(run);
+                if (string.IsNullOrEmpty(runKey) || !IsRunAlreadyReconciledForStartingEntities(runKey))
+                {
+                    return;
+                }
+            }
+
             var player = GameInspector.GetMember(run, "Player");
             var entities = GameInspector.GetDataEntities();
             var lookup = GetStaticDataMember("CardAndSkillLookup");
@@ -1469,6 +2281,10 @@ internal static partial class CompatAuditPatch
 
             if (missingPlayerItems.Count > 0)
             {
+                if (player is IPlayer iPlayer)
+                {
+                    EnsurePlayerItemsInContainersSafe(iPlayer, missingPlayerItems, entities);
+                }
                 Interlocked.Add(ref _resumeCardsRecoveredCount, missingPlayerItems.Count);
                 BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] Resume sweep respawning {missingPlayerItems.Count} missing player item controller(s)");
                 TryRespawnMissingCards(bm, missingPlayerItems, rebuildSkills: false);
@@ -1477,18 +2293,7 @@ internal static partial class CompatAuditPatch
             // 核验全部玩家技能在 PlayerSkillPresentationManager 中均有对应代理渲染器，缺失则批量 Initialize 重建
             if (allPlayerSkills.Count > 0)
             {
-                _lookupGetSkillProxiesMethod ??= lookup.GetType().GetMethod("GetSkillProxyRendererCollection", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                var existingSkillIds = new HashSet<InstanceId>();
-                if (_lookupGetSkillProxiesMethod?.Invoke(lookup, null) is IEnumerable proxies)
-                {
-                    foreach (var proxy in proxies)
-                    {
-                        var c = GameInspector.GetMember(proxy, "Card");
-                        if (c is ICard pic)
-                            existingSkillIds.Add(pic.GetInstanceId());
-                    }
-                }
-
+                var existingSkillIds = CollectAliveSkillProxyInstanceIds(lookup);
                 int missingSkills = 0;
                 foreach (var sk in allPlayerSkills)
                 {
@@ -1498,31 +2303,8 @@ internal static partial class CompatAuditPatch
 
                 if (missingSkills > 0)
                 {
-                    var spm = GetStaticDataMember("PlayerSkillPresentationManager");
-                    if (spm != null)
-                    {
-                        _playerSpmInitMethod ??= spm.GetType().GetMethod("Initialize", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        if (_playerSpmInitMethod != null)
-                        {
-                            var ps = _playerSpmInitMethod.GetParameters();
-                            if (ps.Length == 1 && ps[0].ParameterType.IsGenericType)
-                            {
-                                var elemType = ps[0].ParameterType.GetGenericArguments()[0];
-                                var typedList = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(elemType));
-                                foreach (var sk in allPlayerSkills)
-                                {
-                                    if (elemType.IsInstanceOfType(sk))
-                                        typedList.Add(sk);
-                                }
-                                if (typedList.Count > 0)
-                                {
-                                    _ = _playerSpmInitMethod.Invoke(spm, new object[] { typedList });
-                                    Interlocked.Add(ref _resumeSkillsRecoveredCount, missingSkills);
-                                    BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] Resume sweep rebuilt {typedList.Count} player skill(s) (missing={missingSkills})");
-                                }
-                            }
-                        }
-                    }
+                    EnsurePlayerSkillsListSynced(player, allPlayerSkills);
+                    TryRebuildPlayerSkillPresentation(allPlayerSkills, missingSkills, isJs01Starting: false);
                 }
             }
         }
@@ -1534,11 +2316,16 @@ internal static partial class CompatAuditPatch
 
     private static void TryRespawnMissingCards(object bm, List<object> cards, bool rebuildSkills)
     {
-        if (bm == null || cards == null || cards.Count == 0 || _bmSpawnCardsMethod == null) return;
+        _ = TryRespawnMissingCardsTask(bm, cards, rebuildSkills);
+    }
+
+    private static Task TryRespawnMissingCardsTask(object bm, List<object> cards, bool rebuildSkills)
+    {
+        if (bm == null || cards == null || cards.Count == 0 || _bmSpawnCardsMethod == null) return null;
         try
         {
             var ps = _bmSpawnCardsMethod.GetParameters();
-            if (ps.Length != 6 || !ps[0].ParameterType.IsGenericType) return;
+            if (ps.Length != 6 || !ps[0].ParameterType.IsGenericType) return null;
             var elemType = ps[0].ParameterType.GetGenericArguments()[0];
             var typedList = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(elemType));
             for (int i = 0; i < cards.Count; i++)
@@ -1546,13 +2333,14 @@ internal static partial class CompatAuditPatch
                 if (elemType.IsInstanceOfType(cards[i]))
                     typedList.Add(cards[i]);
             }
-            if (typedList.Count == 0) return;
+            if (typedList.Count == 0) return null;
 
-            _ = _bmSpawnCardsMethod.Invoke(bm, new object[] { typedList, false, false, true, true, rebuildSkills });
+            return _bmSpawnCardsMethod.Invoke(bm, new object[] { typedList, false, false, true, true, rebuildSkills }) as Task;
         }
         catch (Exception ex)
         {
-            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.TryRespawnMissingCards: " + ex.Message);
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.TryRespawnMissingCardsTask: " + ex.Message);
+            return null;
         }
     }
 

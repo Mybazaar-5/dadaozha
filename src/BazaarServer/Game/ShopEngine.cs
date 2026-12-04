@@ -4224,14 +4224,17 @@ public sealed class ShopEngine
             int maxHp = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth);
             int prestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, GameDefaults.StartingPrestige);
             int gold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
-            int income = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, 0);
-            var preview = new PlayerState("shelf_preview", "shelf_preview", _run.Hero.ToString(), maxHp, prestige, gold, 10)
+            int income = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, GameDefaults.StartingIncome);
+            var preview = new PlayerState("shelf_preview", "shelf_preview", _run.Hero.ToString(), maxHp, prestige, gold, unlockedHandSlots: 10, initialIncome: income)
             {
                 Day = (int)_run.Day,
                 Hour = (int)_run.Hour,
                 Level = Math.Max(1, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
+                Wins = (int)_run.Victories,
+                Losses = (int)_run.Defeats,
             };
-            preview.Attributes["Income"] = income;
+            // SA-05：统一经 ApplyLayeredPlayerStateTo 完整同步 Base/Hour/Day/Aura 全部 9 层与 Custom_* 玩家属性
+            _run.ApplyLayeredPlayerStateTo(preview);
             if (entry.Type == ECardType.Skill)
                 preview.Skills.Add(inst);
             else if (entry.Type == ECardType.SocketEffect)
@@ -4239,6 +4242,8 @@ public sealed class ShopEngine
             else
                 preview.Hand.TryAddAuto(inst);
 
+            // SA-05：单卡局部光环预演会清空 preview.AuraAdd 后仅计算候选卡自身光环（刻意保持快路径不挂全棋盘），
+            // 同时完整保留由 ApplyLayeredPlayerStateTo 同步进来的 Base/Hour/Day 修饰层与 Custom_* 玩家属性。
             AuraEngine.RecalculateAuras(preview, null, RuleScope.OutOfCombat, (int)_run.Day, (int)_run.Hour, _repo);
             inst.StartSlot = origSlot;
         }

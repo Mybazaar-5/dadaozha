@@ -179,7 +179,7 @@ public sealed class RunEngine
             _run.StartSelectionDone = true;
         }
         if (IsTournamentRun())
-            _run.PlayerAttributes[EPlayerAttributeType.Custom_11] = 1;
+            _run.SetBasePlayerAttribute(EPlayerAttributeType.Custom_11, 1);
 
         // 15.22：若恢复会话意外停留于 Combat/PVPCombat，向前结算至战后状态，绝不倒退回战前 Choice
         if (!_runEnded && _run.State is ERunState.Combat or ERunState.PVPCombat)
@@ -405,7 +405,7 @@ public sealed class RunEngine
 
         ApplyStartingStats(_run.CustomRules, o.Events);
         if (IsTournamentRun())
-            _run.PlayerAttributes[EPlayerAttributeType.Custom_11] = 1;
+            _run.SetBasePlayerAttribute(EPlayerAttributeType.Custom_11, 1);
 
         // P1-10（RC-JULES-START-SPAWN-DEALT-MIX）：
         // 先在独立 preInitEvents 缓冲区结算开局预设物/技能（StartingItems/StartingSkills/GoldenStart）
@@ -1086,7 +1086,8 @@ public sealed class RunEngine
         if (fuseTarget != null)
         {
             int goldBeforeFuse = gold;
-            _run.PlayerAttributes[EPlayerAttributeType.Gold] = gold - buyPrice;
+            if (buyPrice > 0)
+                _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, -buyPrice, minBase: 0);
             _run.SelectionSet.Remove(id);
             _run.Cards.Remove(id); // 客户端 OnCardFusedHandler 自行清理选中源卡控制器
             if (_run.State == ERunState.Loot)
@@ -1187,7 +1188,8 @@ public sealed class RunEngine
             o.AppendStateSyncAtTail = true;
 
         int goldBeforeBuy = gold;
-        _run.PlayerAttributes[EPlayerAttributeType.Gold] = gold - buyPrice;
+        if (buyPrice > 0)
+            _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, -buyPrice, minBase: 0);
         card.Owner = ECombatantId.Player;
         card.IsFreeCandidate = false;
         card.Section = targetSection;
@@ -2119,7 +2121,8 @@ public sealed class RunEngine
         }
 
         int goldBeforeSkill = gold;
-        if (buyPrice > 0) _run.PlayerAttributes[EPlayerAttributeType.Gold] = gold - buyPrice;
+        if (buyPrice > 0)
+            _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, -buyPrice, minBase: 0);
 
         if (fuseTarget != null)
         {
@@ -3529,7 +3532,7 @@ public sealed class RunEngine
         LockedPvpBoard? lockedOppBoard = null;
         bool usedPinnedGhost = false;
         int oppGold = 0;
-        int oppIncome = Math.Max(1, tourneyLobby?.Rules?.StartingIncome ?? _run.CustomRules?.StartingIncome ?? _mode.StartingIncome);
+        int oppIncome = Math.Max(0, tourneyLobby?.Rules?.StartingIncome ?? _run.CustomRules?.StartingIncome ?? _mode.StartingIncome);
         string ghostPartition = PvpGhostPool.ResolveGhostPoolPartitionLocal(
             _run.CustomRules,
             PvpGhostPool.HasTrueCustomCard(_run),
@@ -3554,7 +3557,7 @@ public sealed class RunEngine
             {
                 p2Core = BuildOpponentPlayerStateFromLockedBoard(lockedOppBoard);
                 oppGold = Math.Max(0, lockedOppBoard.Gold);
-                oppIncome = lockedOppBoard.Income > 0 ? lockedOppBoard.Income : oppIncome;
+                oppIncome = lockedOppBoard.Income >= 0 ? lockedOppBoard.Income : oppIncome;
                 EHero lockedHero = PvpGhostPool.ParseHero(lockedOppBoard.Hero);
                 pvpInfo = BuildRichSimPvpOpponent(
                     displayName: tourneyAssignment.OpponentUsername,
@@ -4219,19 +4222,29 @@ public sealed class RunEngine
         else if (win)
         {
             _run.IncrementPlayerAttribute(EPlayerAttributeType.Custom_5, 1);
-            p1Core.Attributes["Custom_5"] = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_5, 0);
+            p1Core.Attributes["Custom_5"] = _run.BasePlayerAttributes.GetValueOrDefault(
+                "Custom_5", _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_5, 0));
         }
         else
         {
             _run.IncrementPlayerAttribute(EPlayerAttributeType.Custom_6, 1);
-            p1Core.Attributes["Custom_6"] = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_6, 0);
+            p1Core.Attributes["Custom_6"] = _run.BasePlayerAttributes.GetValueOrDefault(
+                "Custom_6", _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_6, 0));
             EPlayerAttributeType splitLossAttr = isPvp ? EPlayerAttributeType.Custom_8 : EPlayerAttributeType.Custom_7;
             _run.IncrementPlayerAttribute(splitLossAttr, 1);
-            p1Core.Attributes[splitLossAttr.ToString()] = _run.PlayerAttributes.GetValueOrDefault(splitLossAttr, 0);
+            string splitLossKey = splitLossAttr.ToString();
+            p1Core.Attributes[splitLossKey] = _run.BasePlayerAttributes.GetValueOrDefault(
+                splitLossKey, _run.PlayerAttributes.GetValueOrDefault(splitLossAttr, 0));
         }
-        p1Core.Attributes["Gold"] = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
-        p1Core.Attributes["Custom_3"] = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_3, 0);
-        p1Core.Attributes["Custom_9"] = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0);
+        // SA-03：改为基于 BasePlayerAttributes 同步 Gold / Custom_3 / Custom_9（避免有效展示层/光环烘烤污染基础层），
+        // 并在派发 OnFightEnded 前刷新 CoreBuildBaseSnapshots[p1Core]，消除战中永久增量在战后重复累加。
+        p1Core.Attributes["Gold"] = _run.BasePlayerAttributes.GetValueOrDefault(
+            "Gold", _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0));
+        p1Core.Attributes["Custom_3"] = _run.BasePlayerAttributes.GetValueOrDefault(
+            "Custom_3", _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_3, 0));
+        p1Core.Attributes["Custom_9"] = _run.BasePlayerAttributes.GetValueOrDefault(
+            "Custom_9", _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0));
+        _run.RefreshCoreBuildBaseSnapshot(p1Core);
 
         // 7b. 派发 TTriggerOnFightEnded（必须传入 opponent: p2Core，使 Langxian 等含 TargetMode="Opponent" 条件的卡生效）
         string fightOutcomeStr = isSyncDraw ? "Draw" : (win ? "Win" : "Lose");
@@ -4701,7 +4714,7 @@ public sealed class RunEngine
 
         EnsureRunExclusionSetInitialized();
         if (IsTournamentRun())
-            _run.PlayerAttributes[EPlayerAttributeType.Custom_11] = 1;
+            _run.SetBasePlayerAttribute(EPlayerAttributeType.Custom_11, 1);
         var ps = new PlayerState("player", "Player", _run.Hero.ToString(), hpMax, prestige, gold, 10)
         {
             Day = (int)_run.Day,
@@ -5134,10 +5147,8 @@ public sealed class RunEngine
             _run.Day++;
             events.Add(new GameSimEventRunDayChanged(_run.Day));
 
-            // 3) 先发放当日 Income 收入到 Gold（双倍经济词条每日收入 ×2），确保 OnDayStarted() 触发器读取到最新金币
+            // 3) 先发放当日 Income 收入到 Gold（SA-07：DoubleEconomy 已在开局将初始收入 ×2，跨天不再二次翻倍，保证面板收入与实发金币 100% 一致），确保 OnDayStarted() 触发器读取到最新金币
             int income = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, 0);
-            if (_run.CustomRules.HasMutator(MutatorCatalog.DoubleEconomy))
-                income *= 2;
             if (income > 0)
             {
                 events.Add(new GameSimEventPlayerIncomeGained((uint)income));
@@ -5155,10 +5166,13 @@ public sealed class RunEngine
                         int curPrestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, _mode.PrestigeInitial);
                         int maxPrestige = Math.Max(_mode.PrestigeMax, Math.Max(_run.CustomRules.StartingPrestige, curPrestige));
                         int nextPrestige = Math.Min(maxPrestige, curPrestige + floorScaling.MilestonePrestigeRestore);
-                        if (nextPrestige > curPrestige)
+                        int restoreDelta = nextPrestige - curPrestige;
+                        if (restoreDelta > 0)
                         {
-                            _run.PlayerAttributes[EPlayerAttributeType.Prestige] = nextPrestige;
-                            events.Add(new GameSimEventPlayerPrestigeChanged(nextPrestige - curPrestige));
+                            // SA-01：走 AdjustBasePlayerAttribute，同步维护 BasePlayerAttributes 且不把修饰层烘烤进基础值
+                            int actualNext = _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Prestige, restoreDelta, minBase: 0);
+                            if (actualNext != curPrestige)
+                                events.Add(new GameSimEventPlayerPrestigeChanged(actualNext - curPrestige));
                         }
                     }
                     if (floorScaling.MilestoneBonusGold > 0)
@@ -5967,9 +5981,15 @@ public sealed class RunEngine
             }
             if (!Enum.TryParse<EPlayerAttributeType>(attrKey, true, out var pa)) continue;
             int cur = _run.PlayerAttributes.GetValueOrDefault(pa, 0);
-            int next = pa is EPlayerAttributeType.Prestige or EPlayerAttributeType.Experience ? Math.Max(0, cur + delta) : cur + delta;
+            int? minBase = pa switch
+            {
+                EPlayerAttributeType.Gold or EPlayerAttributeType.Prestige or EPlayerAttributeType.Experience => 0,
+                EPlayerAttributeType.HealthMax => 1,
+                _ => null,
+            };
+            // SA-01：收敛至 AdjustBasePlayerAttribute，避免存在光环/限时层时变形祭坛属性增量绕过基础层
+            int next = _run.AdjustBasePlayerAttribute(pa, delta, minBase);
             if (next == cur) continue;
-            _run.PlayerAttributes[pa] = next;
             if (pa == EPlayerAttributeType.Income && delta > 0)
                 o.Events.Add(new GameSimEventPlayerIncomeGained((uint)delta));
             else if (pa == EPlayerAttributeType.Prestige)
@@ -6157,7 +6177,7 @@ public sealed class RunEngine
             case "gold":
                 if (a.Count <= 1 || !int.TryParse(a[1], out int g) || g < 0)
                     return NotAllowed("gold 参数无效，请输入非负整数");
-                _run.PlayerAttributes[EPlayerAttributeType.Gold] = g;
+                _run.SetBasePlayerAttribute(EPlayerAttributeType.Gold, g);
                 break;
             case "day":
                 if (a.Count <= 1 || !uint.TryParse(a[1], out uint d) || d < 1 || d > 99)
@@ -6187,8 +6207,9 @@ public sealed class RunEngine
                 if (a.Count <= 1 || !int.TryParse(a[1], out int p) || p < 0 || p > 999)
                     return NotAllowed("prestige 参数无效，范围应为 0~999");
                 int oldPrestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, _mode.PrestigeInitial);
-                _run.PlayerAttributes[EPlayerAttributeType.Prestige] = p;
-                o.Events.Add(new GameSimEventPlayerPrestigeChanged(p - oldPrestige));
+                _run.SetBasePlayerAttribute(EPlayerAttributeType.Prestige, p);
+                int newPrestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, p);
+                o.Events.Add(new GameSimEventPlayerPrestigeChanged(newPrestige - oldPrestige));
                 break;
             }
             case "win":
@@ -6240,7 +6261,18 @@ public sealed class RunEngine
                 if (_runEnded || _run.State is ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown)
                     return NotAllowed($"对局已结束（{_run.State}），不允许原地重启");
 
+                // SA-01：重置为完整 15 项默认战斗/展示属性键，避免 Clear() 后丢失 Shield/Joy/Burn/Poison/RageMax 等客户端强依赖键
                 _run.PlayerAttributes.Clear();
+                foreach (var kv in RunState.CreateDefaultCombatantAttributes(
+                             hp: _mode.StartingHealth,
+                             hpMax: _mode.StartingHealth,
+                             prestige: _mode.PrestigeInitial,
+                             level: 1,
+                             gold: _mode.StartingGold,
+                             income: _mode.StartingIncome))
+                {
+                    _run.PlayerAttributes[kv.Key] = kv.Value;
+                }
                 var restarted = StartRun();
                 o.Events.AddRange(restarted.Events);
                 foreach (string dirtyId in restarted.DirtyCardIds)
@@ -6601,7 +6633,7 @@ public sealed class RunEngine
             (_pool.IsAssetValid(fatesTemplateId) || _repo.GetCard(fatesTemplateId) != null))
         {
             _run.FatesUsed = true;
-            _run.PlayerAttributes[EPlayerAttributeType.Prestige] = Math.Max(1, _mode.FatesAfterPrestige);
+            _run.SetBasePlayerAttribute(EPlayerAttributeType.Prestige, Math.Max(1, _mode.FatesAfterPrestige));
             TransitionToEncounterById(fatesTemplateId, new Outcome());
             _rr.Checkpoint();
             return;
@@ -7110,25 +7142,8 @@ public sealed class RunEngine
                     ps = BuildCorePlayerFromRun();
                 }
 
-                // 先将批次中经增量写入的最新 Gold / Custom_3 / Custom_9 同步至 ps，确保 Cash Cannon / Oinkment / Calcinator 等光环读取权威值
-                foreach (var (baseKey, baseVal) in _run.BasePlayerAttributes)
-                {
-                    if (string.IsNullOrWhiteSpace(baseKey) || !double.IsFinite(baseVal)) continue;
-                    if (baseKey.Equals("Health", StringComparison.OrdinalIgnoreCase) ||
-                        baseKey.Equals("Level", StringComparison.OrdinalIgnoreCase) ||
-                        baseKey.Equals("Experience", StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    ps.Attributes[baseKey] = baseVal;
-                }
-                ps.Attributes["Gold"] = _run.BasePlayerAttributes.TryGetValue("Gold", out double baseGold)
-                    ? baseGold
-                    : _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
-                ps.Attributes["Custom_3"] = _run.BasePlayerAttributes.TryGetValue("Custom_3", out double baseC3)
-                    ? baseC3
-                    : _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_3, 0);
-                ps.Attributes["Custom_9"] = _run.BasePlayerAttributes.TryGetValue("Custom_9", out double baseC9)
-                    ? baseC9
-                    : _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0);
+                // 先将批次中经增量写入的最新基础属性同步至 ps，确保 Cash Cannon / Oinkment / Calcinator 等光环读取权威值
+                SyncRunBasePlayerAttributesToCore(ps);
 
                 var selCoreCards = CollectSelectionCoreCards();
                 AuraEngine.RecalculateAuras(
@@ -7161,6 +7176,10 @@ public sealed class RunEngine
         }
         else
         {
+            // SA-03：syncBoardDiffs == false 分支同样必须先将本批次写入 _run.BasePlayerAttributes 的最新基值
+            // （如 GrantExperienceToList / ApplyDirectLevelUps / TrackReagentTransformIfApplicable）同步回 ps.Attributes，
+            // 否则 SyncLayeredPlayerAttributesFromCore 会用旧 ps 把带光环的 Income/HealthMax 等回刷为旧展示值并下钳 Health。
+            SyncRunBasePlayerAttributesToCore(ps);
             SyncLayeredPlayerAttributesFromCore(ps, prevLayeredKeys);
             _shop.RefreshEffectiveRerollCost(_run.State == ERunState.Encounter ? events : null);
         }
@@ -7871,6 +7890,32 @@ public sealed class RunEngine
                 _run.ExclusionSet.Add(exId);
             _run.ExclusionSetInitialized = true;
         }
+    }
+
+    /// <summary>
+    /// SA-03：将本批次经增量/升级/变形追踪写入 _run.BasePlayerAttributes 的最新永久基础值回填至 ps.Attributes，
+    /// 供重算光环或 syncBoardDiffs == false 收尾时 SyncLayeredPlayerAttributesFromCore 读取权威基线。
+    /// </summary>
+    private void SyncRunBasePlayerAttributesToCore(PlayerState ps)
+    {
+        foreach (var (baseKey, baseVal) in _run.BasePlayerAttributes)
+        {
+            if (string.IsNullOrWhiteSpace(baseKey) || !double.IsFinite(baseVal)) continue;
+            if (baseKey.Equals("Health", StringComparison.OrdinalIgnoreCase) ||
+                baseKey.Equals("Level", StringComparison.OrdinalIgnoreCase) ||
+                baseKey.Equals("Experience", StringComparison.OrdinalIgnoreCase))
+                continue;
+            ps.Attributes[baseKey] = baseVal;
+        }
+        ps.Attributes["Gold"] = _run.BasePlayerAttributes.TryGetValue("Gold", out double baseGold)
+            ? baseGold
+            : _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
+        ps.Attributes["Custom_3"] = _run.BasePlayerAttributes.TryGetValue("Custom_3", out double baseC3)
+            ? baseC3
+            : _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_3, 0);
+        ps.Attributes["Custom_9"] = _run.BasePlayerAttributes.TryGetValue("Custom_9", out double baseC9)
+            ? baseC9
+            : _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0);
     }
 
     private HashSet<string> CollectCurrentRunLayeredAttributeKeys()
@@ -8959,7 +9004,7 @@ public sealed class RunEngine
             Level: Math.Max(1, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
             Victories: _run.Victories,
             Gold: Math.Max(0, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0)),
-            Income: Math.Max(1, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, 5)),
+            Income: Math.Max(0, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, _run.CustomRules?.StartingIncome ?? GameDefaults.StartingIncome)),
             RunSnapshotJson: RunSnapshotSerializer.Serialize(_run, extraMutators: GetEffectiveCustomMutators()));
     }
 
@@ -8991,6 +9036,7 @@ public sealed class RunEngine
 
         boardEntries = new List<RunState.CardEntry>();
         coreMap = new Dictionary<string, CardInstance>(StringComparer.Ordinal);
+        int lockedFallbackIncome = Math.Max(0, board.Income);
         var fallback = new PlayerState(
             simPlayerId,
             board.Username,
@@ -8998,12 +9044,13 @@ public sealed class RunEngine
             Math.Max(100, board.HealthMax),
             Math.Max(1, board.Prestige),
             Math.Max(0, board.Gold),
-            10)
+            unlockedHandSlots: 10,
+            initialIncome: lockedFallbackIncome)
         {
             Level = Math.Max(1, board.Level),
             Wins = (int)board.Victories,
         };
-        fallback.Attributes["Income"] = Math.Max(1, board.Income);
+        fallback.Attributes["Income"] = lockedFallbackIncome;
         fallback.Hand.UnlockedMask = 1023;
         var fbItem = _repo.AlwaysSpawnableItems.FirstOrDefault() ?? _repo.CardsById.Values.FirstOrDefault(c => c.Type == "Item");
         if (fbItem != null)
@@ -9298,7 +9345,7 @@ public sealed class RunEngine
         int day = (int)_run.Day;
         var tourneyLobby = _lobbies?.FindLobbyForRun(_run.TournamentSessionId, _run.AccountId);
         MatchupAssignment? tourneyAssignment = null;
-        int fallbackIncome = Math.Max(1, tourneyLobby?.Rules?.StartingIncome ?? _run.CustomRules?.StartingIncome ?? _mode.StartingIncome);
+        int fallbackIncome = Math.Max(0, tourneyLobby?.Rules?.StartingIncome ?? _run.CustomRules?.StartingIncome ?? _mode.StartingIncome);
         string ghostPartition = PvpGhostPool.ResolveGhostPoolPartitionLocal(
             _run.CustomRules,
             PvpGhostPool.HasTrueCustomCard(_run),
@@ -9332,7 +9379,7 @@ public sealed class RunEngine
                     int livePrestige = Math.Max(1, lockedOpp.Prestige);
                     int liveLevel = Math.Max(1, lockedOpp.Level);
                     int liveGold = Math.Max(0, lockedOpp.Gold);
-                    int liveIncome = lockedOpp.Income > 0 ? lockedOpp.Income : fallbackIncome;
+                    int liveIncome = lockedOpp.Income >= 0 ? lockedOpp.Income : fallbackIncome;
                     _run.CurrentPvpOpponent = BuildRichSimPvpOpponent(
                         displayName: tourneyAssignment.OpponentUsername,
                         accountId: tourneyAssignment.OpponentAccountId,
@@ -9605,8 +9652,8 @@ public sealed class RunEngine
             mutated = true;
         }
 
-        int baseStartIncome = _mode.StartingIncome > 0 ? _mode.StartingIncome : 5;
-        if (rules.StartingIncome != baseStartIncome && rules.StartingIncome > 0)
+        int baseStartIncome = _mode.StartingIncome >= 0 ? _mode.StartingIncome : GameDefaults.StartingIncome;
+        if (rules.StartingIncome != baseStartIncome && rules.StartingIncome >= 0)
         {
             p2Core.Attributes["Income"] = rules.StartingIncome;
             mutated = true;

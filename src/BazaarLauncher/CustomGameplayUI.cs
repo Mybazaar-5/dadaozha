@@ -38,6 +38,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private readonly RuleEditorBuffer _normalBuf = new();
     private readonly RuleEditorBuffer _lobbyBuf = new();
     private readonly Dictionary<string, string> _itemNameMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _itemSlotWidthMap = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _skillNameMap = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _autoAppliedLobbyIds = new(StringComparer.OrdinalIgnoreCase);
 
@@ -2027,9 +2028,14 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         _catalog.Skills ??= new List<CatalogCardEntry>();
 
         _itemNameMap.Clear();
+        _itemSlotWidthMap.Clear();
         foreach (var it in _catalog.Items)
         {
-            if (!string.IsNullOrEmpty(it.Id)) _itemNameMap[it.Id] = it.NameZh ?? it.Id;
+            if (!string.IsNullOrEmpty(it.Id))
+            {
+                _itemNameMap[it.Id] = it.NameZh ?? it.Id;
+                _itemSlotWidthMap[it.Id] = ParseItemSlotWidth(it.Size);
+            }
         }
         _skillNameMap.Clear();
         foreach (var sk in _catalog.Skills)
@@ -2174,6 +2180,18 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
     private string ResolveItemName(string id)
         => !string.IsNullOrEmpty(id) && _itemNameMap.TryGetValue(id, out var zh) ? zh : (id ?? "");
+
+    private int ResolveItemSlotWidth(string id)
+        => !string.IsNullOrEmpty(id) && _itemSlotWidthMap.TryGetValue(id, out var w) ? w : 1;
+
+    private static int ParseItemSlotWidth(string size)
+    {
+        if (string.IsNullOrWhiteSpace(size)) return 1;
+        string s = size.Trim();
+        if (s.Equals("Large", StringComparison.OrdinalIgnoreCase)) return 3;
+        if (s.Equals("Medium", StringComparison.OrdinalIgnoreCase)) return 2;
+        return 1;
+    }
 
     private string ResolveSkillName(string id)
         => !string.IsNullOrEmpty(id) && _skillNameMap.TryGetValue(id, out var zh) ? zh : (id ?? "");

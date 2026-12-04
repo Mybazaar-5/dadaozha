@@ -129,7 +129,15 @@ public sealed class PlayerState
     public int EliminatedDay { get; set; }
     public bool FatesUsed { get; set; }
 
-    public PlayerState(string playerId, string displayName, string hero, int initialHealthMax = GameDefaults.StartingHealth, int initialPrestige = GameDefaults.StartingPrestige, int initialGold = 10, int unlockedHandSlots = 4)
+    public PlayerState(
+        string playerId,
+        string displayName,
+        string hero,
+        int initialHealthMax = GameDefaults.StartingHealth,
+        int initialPrestige = GameDefaults.StartingPrestige,
+        int initialGold = 10,
+        int unlockedHandSlots = 4,
+        int initialIncome = GameDefaults.StartingIncome)
     {
         PlayerId = playerId;
         DisplayName = displayName;
@@ -144,7 +152,7 @@ public sealed class PlayerState
         Attributes["Health"] = initialHealthMax;
         Attributes["Prestige"] = initialPrestige;
         Attributes["Gold"] = initialGold;
-        Attributes["Income"] = 5;
+        Attributes["Income"] = initialIncome;
         Attributes["Level"] = 1;
         Attributes["Experience"] = 0;
         Attributes["HealthRegen"] = 0;

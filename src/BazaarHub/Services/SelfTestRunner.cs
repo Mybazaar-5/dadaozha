@@ -1088,7 +1088,7 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "15.7.1", $"HubVersion 应动态读取根级 Directory.Build.props 为 15.7.1，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "15.7.2", $"HubVersion 应动态读取根级 Directory.Build.props 为 15.7.2，实际：{LauncherConstants.HubVersion}");
         string casDir = Path.Combine(sandboxRoot, LauncherConstants.ModCacheRelativeDir, "assets");
         string normalized = casDir.Replace('/', '\\');
         Assert(normalized.EndsWith(@"BepInEx\config\BazaarModCache\assets", StringComparison.OrdinalIgnoreCase),

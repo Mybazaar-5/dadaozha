@@ -366,8 +366,8 @@ public sealed class EncounterStepEngine
                 }
                 else
                 {
-                    int curXp = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Experience, 0);
-                    _run.PlayerAttributes[EPlayerAttributeType.Experience] = curXp + xpAward;
+                    // SA-01：收敛至 AdjustBasePlayerAttribute，同步维护 BasePlayerAttributes 与 LastDerivedPlayerAttributes
+                    _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Experience, xpAward, minBase: 0);
                     result.Events.Add(new GameSimEventPlayerExperienceGained((uint)xpAward, EExperienceType.Hour, stepEntry.InstanceId));
                 }
             }
@@ -687,10 +687,11 @@ public sealed class EncounterStepEngine
                 usedWidth += ShopEngine.GetShelfSlotWidth(existingEntry);
         }
 
+        // SA-05：兜底分支改为复用 BuildSyncedPlayerState().Player，确保子选项前置条件完整读取已分层同步的玩家属性与盘面
         var runPrereqCtx = evalCtx ?? new RuleExecutionContext(
             _repo,
             RuleScope.OutOfCombat,
-            playerState ?? new PlayerState("p1", "Player", _run.Hero.ToString(), GameDefaults.StartingHealth, GameDefaults.StartingPrestige, 0, 10),
+            playerState ?? BuildSyncedPlayerState().Player,
             null,
             effectiveRng)
         {
