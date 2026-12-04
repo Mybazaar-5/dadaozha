@@ -420,6 +420,48 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
+    /// <summary>
+    /// 供客户端自定义面板（如 CustomGameplayUI 附魔/英雄/品阶标签）直接无锁查询游戏运行期已预载的官方 zh-CN.bytes 词库，
+    /// 确保界面展示名称自动与官方版本同步，零 SQLite 开销。未预载或未命中返回 false。
+    /// </summary>
+    internal static bool TryLookupOfficialTranslation(string englishKey, out string translation)
+    {
+        translation = null;
+        if (string.IsNullOrEmpty(englishKey)) return false;
+        L10nPreloadSnapshot snap = s_l10nSnapshot;
+        if (snap == null || snap.HashToText == null || snap.HashToText.Count == 0) return false;
+        try
+        {
+            if (!s_rawTextToMd5Cache.TryGetValue(englishKey, out string hash))
+            {
+                if (s_l10nGetHashDelegate != null)
+                {
+                    hash = s_l10nGetHashDelegate(englishKey);
+                }
+                else
+                {
+                    using var md5 = System.Security.Cryptography.MD5.Create();
+                    byte[] bytes = md5.ComputeHash(System.Text.Encoding.UTF8.GetBytes(englishKey));
+                    var sb = new System.Text.StringBuilder(32);
+                    for (int i = 0; i < bytes.Length; i++) sb.Append(bytes[i].ToString("x2"));
+                    hash = sb.ToString();
+                }
+                if (s_rawTextToMd5Cache.Count >= MaxRawTextHashCacheEntries)
+                {
+                    s_rawTextToMd5Cache.Clear();
+                }
+                s_rawTextToMd5Cache[englishKey] = hash;
+            }
+            if (!string.IsNullOrEmpty(hash) && snap.HashToText.TryGetValue(hash, out string found) && !string.IsNullOrWhiteSpace(found))
+            {
+                translation = found;
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     // ── 2. JsonGameDataManager 无持久锁安全读取 + 负缓存 + 安全后台预热 + 解压互斥实现 ──
 
     private static CardDbState GetOrCreateCardDbState(JsonGameDataManager mgr)

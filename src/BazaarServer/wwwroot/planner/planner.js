@@ -10,9 +10,9 @@
   const TIERS = ['Bronze', 'Silver', 'Gold', 'Diamond', 'Legendary'];
   const TIER_ZH = { Bronze: '青铜', Silver: '白银', Gold: '黄金', Diamond: '钻石', Legendary: '传奇' };
   const ENCH_ZH = {
-    Fiery: '炽焰', Toxic: '剧毒', Shielded: '护盾', Heavy: '沉重', Icy: '冰霜', Turbo: '极速', Restorative: '治愈',
-    Deadly: '致命', Golden: '黄金', Radiant: '辉光', Obsidian: '黑曜', Shiny: '闪耀', Mossy: '青苔', Mystical: '秘法',
-    Ethereal: '虚灵', Tiny: '微型',
+    Fiery: '炽焰', Toxic: '毒素', Shielded: '护盾', Heavy: '沉重', Icy: '寒冰', Turbo: '疾速', Restorative: '回复',
+    Deadly: '致命', Golden: '黄金', Radiant: '辉耀', Obsidian: '黑曜石', Shiny: '闪亮', Mossy: '长青', Mystical: '神秘',
+    Ethereal: '空灵', Tiny: '迷你',
   };
   const SIZE_W = { Small: 1, Medium: 2, Large: 3 };
   const KIND_ZH = { event: '奇遇', merchant: '商人', monster: '野怪', pedestal: '祭坛' };
@@ -20,12 +20,12 @@
   const SOURCE_ZH = { custom: '手搓', imported: '导入', sandbox: '沙盒', faced: '收藏', run: '来自对局' };
   const DEFAULT_HEROES = [
     { id: 'Vanessa', nameZh: '瓦内莎' }, { id: 'Pygmalien', nameZh: '皮格马利翁' }, { id: 'Dooley', nameZh: '杜利' },
-    { id: 'Mak', nameZh: '马克' }, { id: 'Jules', nameZh: '朱尔斯' }, { id: 'Stelle', nameZh: '斯黛拉' },
+    { id: 'Mak', nameZh: '马克' }, { id: 'Jules', nameZh: '朱尔斯' }, { id: 'Stelle', nameZh: '斯黛尔' },
     { id: 'Karnok', nameZh: '卡诺克' }, { id: 'Hero8', nameZh: '双龙' },
   ];
   const DEFAULT_EDIT_RULES = {
     quantityAttributes: ['DamageAmount', 'ShieldApplyAmount', 'HealAmount', 'BurnApplyAmount', 'PoisonApplyAmount', 'RegenApplyAmount', 'CritChance'],
-    attributeLabelsZh: { DamageAmount: '伤害', ShieldApplyAmount: '护盾', HealAmount: '治疗', BurnApplyAmount: '灼烧', PoisonApplyAmount: '剧毒', RegenApplyAmount: '回复', CritChance: '暴击率%' },
+    attributeLabelsZh: { DamageAmount: '伤害', ShieldApplyAmount: '护盾', HealAmount: '治疗', BurnApplyAmount: '灼烧', PoisonApplyAmount: '剧毒', RegenApplyAmount: '生命再生', CritChance: '暴击率%' },
     quantityMax: 1000000, healthMin: 1, healthMax: 1000000,
     healthRegenMax: 1000000, shieldMax: 1000000, goldMax: 1000000,
     incomeMax: 100000, defaultIncome: 5, critChanceMax: 100,
@@ -34,16 +34,16 @@
     dayBaseSlots: { 1: 4, 2: 6, 3: 8, 4: 10 },
     socketEffects: [],
     editableToggles: [
-      { key: 'Tiny', labelZh: '微型（缩小 1 格）', onValue: 1, scope: 'nonSmallItem' },
+      { key: 'Tiny', labelZh: '迷你（缩小 1 格）', onValue: 1, scope: 'nonSmallItem' },
       { key: 'Lifesteal', labelZh: '吸血', onValue: 100, scope: 'item' },
       { key: 'Flying', labelZh: '开局飞行', onValue: 1, scope: 'item' },
       { key: 'DestroyImmunity', labelZh: '不可摧毁', onValue: 1, scope: 'item' },
     ],
     editableTags: [
-      { id: 'Aquatic', nameZh: '水生' }, { id: 'Weapon', nameZh: '武器' }, { id: 'Friend', nameZh: '伙伴' },
+      { id: 'Aquatic', nameZh: '水系' }, { id: 'Weapon', nameZh: '武器' }, { id: 'Friend', nameZh: '伙伴' },
       { id: 'Relic', nameZh: '遗物' }, { id: 'Tool', nameZh: '工具' }, { id: 'Food', nameZh: '食物' },
       { id: 'Tech', nameZh: '科技' }, { id: 'Property', nameZh: '地产' }, { id: 'Toy', nameZh: '玩具' },
-      { id: 'Dragon', nameZh: '龙' }, { id: 'Core', nameZh: '核心' }, { id: 'Apparel', nameZh: '服饰' },
+      { id: 'Dragon', nameZh: '巨龙' }, { id: 'Core', nameZh: '核心' }, { id: 'Apparel', nameZh: '服饰' },
       { id: 'Vehicle', nameZh: '载具' }, { id: 'Potion', nameZh: '药水' }, { id: 'Loot', nameZh: '战利品' },
       { id: 'Ray', nameZh: '射线' }, { id: 'Dinosaur', nameZh: '恐龙' },
     ],
@@ -1032,9 +1032,21 @@
         value: curVal,
         title: hint || '',
       });
+      inp.addEventListener('input', () => {
+        const raw = inp.value.trim();
+        if (raw === '' || raw === '-') return;
+        const v = parseInt(raw, 10);
+        if (!Number.isFinite(v)) return;
+        const clamped = clamp(v, min, max);
+        if (b[key] !== clamped) {
+          b[key] = clamped;
+          inp.classList.toggle('is-custom-stat', clamped !== defaultVal);
+          onBoardEdited(d, { rerenderChip: key === 'healthMax' || key === 'healthRegen' || key === 'shield' });
+        }
+      });
       inp.addEventListener('change', () => {
         let v = parseInt(inp.value, 10);
-        if (!Number.isFinite(v)) v = curVal;
+        if (!Number.isFinite(v)) v = (b[key] === undefined || b[key] === null) ? curVal : b[key];
         v = clamp(v, min, max);
         inp.value = v;
         b[key] = v;
@@ -1380,11 +1392,11 @@
       const isTiny = isToggleOn(it, 'Tiny');
       const qCount = completedQuestCount(it);
       const badges = [];
-      if (isTiny) badges.push(h('span', { class: 'it-badge it-badge-tiny', title: '微型：占格缩小 1 格', text: '微型' }));
+      if (isTiny) badges.push(h('span', { class: 'it-badge it-badge-tiny', title: '迷你：占格缩小 1 格', text: '迷你' }));
       if (qCount > 0) badges.push(h('span', { class: 'it-badge it-badge-quest', title: `已完成 ${qCount} 个任务`, text: `✓任务×${qCount}` }));
       const hidden = hasHiddenGrowth(it);
       const titleParts = [
-        `${it.zhName || it.internalName || it.templateId}（${tierZh(it.tier)}${isTiny ? ' · 微型' : ''}${qCount > 0 ? ` · ✓任务×${qCount}` : ''}）`,
+        `${it.zhName || it.internalName || it.templateId}（${tierZh(it.tier)}${isTiny ? ' · 迷你' : ''}${qCount > 0 ? ` · ✓任务×${qCount}` : ''}）`,
         '点击编辑，拖动换位置',
       ];
       const tile = h('div', {
@@ -2013,7 +2025,7 @@
       onBoardEdited(day, { rerenderPanel: true });
     };
     box.appendChild(h('div', { class: 'inspector-head' },
-      h('h4', { text: `${it.zhName || it.internalName || '物品'}（占 ${w} 格${isTiny ? ' · 微型' : ''} · 第 ${it.slot + 1}${w > 1 ? `–${it.slot + w}` : ''} 格）` }),
+      h('h4', { text: `${it.zhName || it.internalName || '物品'}（占 ${w} 格${isTiny ? ' · 迷你' : ''} · 第 ${it.slot + 1}${w > 1 ? `–${it.slot + w}` : ''} 格）` }),
       h('div', { class: 'btn-row', style: { marginTop: '0' } },
         h('button', { type: 'button', class: 'btn btn-subtle btn-xs', onclick: () => moveBy(-1) }, '← 左移'),
         h('button', { type: 'button', class: 'btn btn-subtle btn-xs', onclick: () => moveBy(1) }, '右移 →'),
@@ -2514,7 +2526,7 @@
       mb.appendChild(h('div', {
         class: `mini-item tier-${it.tier || 'Bronze'} ${isTiny ? 'is-tiny' : ''}`,
         style: { gridColumn: `${clamp(it.slot, 0, 9) + 1} / span ${w}` },
-        title: `${it.zhName || it.internalName}（${tierZh(it.tier)}${isTiny ? ' · 微型' : ''}${it.enchantment ? ` · ${ENCH_ZH[it.enchantment] || it.enchantment}` : ''}）`,
+        title: `${it.zhName || it.internalName}（${tierZh(it.tier)}${isTiny ? ' · 迷你' : ''}${it.enchantment ? ` · ${ENCH_ZH[it.enchantment] || it.enchantment}` : ''}）`,
         text: it.zhName || it.internalName || '',
       }));
     }
@@ -2569,7 +2581,7 @@
           h('b', { text: x.zhName || x.internalName || (kind === 'item' ? '物品' : '技能') }),
           h('span', { class: 'tier-text', text: ` ${tierZh(x.tier)}` }),
           x.enchantment ? h('span', { class: 'it-ench', text: ` · ${ENCH_ZH[x.enchantment] || x.enchantment}` }) : null,
-          isTiny ? h('span', { class: 'it-badge it-badge-tiny', style: { marginLeft: '5px' }, text: '微型' }) : null,
+          isTiny ? h('span', { class: 'it-badge it-badge-tiny', style: { marginLeft: '5px' }, text: '迷你' }) : null,
           qCount > 0 ? h('span', { class: 'it-badge it-badge-quest', style: { marginLeft: '5px' }, text: `✓任务×${qCount}` }) : null,
           cd),
         box);
@@ -2648,6 +2660,12 @@
   async function saveLineup() {
     const e = state.editor;
     if (!e) return false;
+    // 先令当前聚焦输入框失焦提交 change（如刚改完秒回/护盾/血量但尚未失焦时直接触发保存）
+    const act = document.activeElement;
+    const edEl = $('lineupEditor');
+    if (act && edEl && edEl.contains(act) && act.tagName === 'INPUT' && typeof act.blur === 'function') {
+      act.blur();
+    }
     if (!e.name.trim()) { toast('先给方案起个名字', 'warn'); return false; }
     if (anyDayHasError()) { toast('有天的对手存在问题（红色感叹号），修好后再保存', 'warn'); return false; }
     if (anyDayChecking()) {

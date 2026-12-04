@@ -450,12 +450,9 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
     internal void ClosePanel()
     {
-        SpClosePopup();
-        _isOpen = false;
-        if (_modalPanelRoot != null)
-        {
-            _modalPanelRoot.SetActive(false);
-        }
+        bool wasOpen = _isOpen;
+        // 先解除当前焦点输入框，确保 onEndEdit 立即将正在编辑的数值提交并标记 _normalDirty，
+        // 避免玩家改完数值直接按 Esc / 点关闭导致未触发自动保存。
         try
         {
             if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null
@@ -465,6 +462,18 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
             }
         }
         catch { }
+
+        bool needAutoSave = wasOpen && _normalDirty && !_isBusy;
+        SpClosePopup();
+        _isOpen = false;
+        if (_modalPanelRoot != null)
+        {
+            _modalPanelRoot.SetActive(false);
+        }
+        if (needAutoSave)
+        {
+            SaveNormalRulesAsync(autoTriggered: true);
+        }
         RefreshHudOverlays(force: true);
         // P2-41：弹窗关闭且非活跃锦标赛局/大厅上下文时停止闲置 SSE 长连接
         SyncSocialSseForLobbyOrPanelState();
@@ -748,10 +757,16 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                             }
                         }
 
-                        _normalRules = parsedRules;
-                        _normalRules.NormalizeBounds();
-                        _normalBuf.SyncFromRules(_normalRules);
-                        Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(_normalRules.SpecialModeId, _normalRules.PresetId);
+                        // 若用户已打开面板并正在编辑尚未保存的草稿，常规后台拉取不得覆写本地未保存修改（切换账号强刷除外）
+                        if (forceRefreshAfterAuth || !_isOpen || !_normalDirty)
+                        {
+                            _normalRules = parsedRules;
+                            _normalRules.NormalizeBounds();
+                            _normalBuf.SyncFromRules(_normalRules);
+                            _normalDirty = false;
+                            _normalEditSeq++;
+                            Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(_normalRules.SpecialModeId, _normalRules.PresetId);
+                        }
                     }
                     if (catResp.Ok && meResp.Ok)
                     {
@@ -779,12 +794,13 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         });
     }
 
-    private void SaveNormalRulesAsync()
+    private void SaveNormalRulesAsync(bool autoTriggered = false)
     {
+        int savedEditSeq = _normalEditSeq;
         var snapshot = _normalRules.Clone();
         snapshot.NormalizeBounds();
         _isBusy = true;
-        SetStatus("正在保存普通/排位玩法配置...", isError: false);
+        SetStatus(autoTriggered ? "关闭面板，正在自动保存个人玩法配置..." : "正在保存普通/排位玩法配置...", isError: false);
         RefreshModalContentsIfOpen();
 
         Task.Run(async () =>
@@ -796,19 +812,35 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                 _isBusy = false;
                 if (resp.Ok)
                 {
-                    if (saved != null)
+                    bool hasNewerLocalEdits = _normalEditSeq != savedEditSeq;
+                    if (!hasNewerLocalEdits)
                     {
-                        _normalRules = saved;
-                        _normalRules.NormalizeBounds();
-                        _normalBuf.SyncFromRules(_normalRules);
+                        _normalDirty = false;
+                        if (saved != null)
+                        {
+                            _normalRules = saved;
+                            _normalRules.NormalizeBounds();
+                            _normalBuf.SyncFromRules(_normalRules);
+                        }
+                        Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(_normalRules.SpecialModeId, _normalRules.PresetId);
+                        string okMsg = autoTriggered ? "已自动保存你的自定义规则，下一局生效！" : "配置已保存并生效！";
+                        SetStatus(okMsg, isError: false);
+                        ShowToastBanner(okMsg);
                     }
-                    Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(_normalRules.SpecialModeId, _normalRules.PresetId);
-                    SetStatus("配置已保存并生效！", isError: false);
+                    else
+                    {
+                        // 保存期间玩家又做了新修改：保留本地最新草稿，不覆写也不清 _normalDirty
+                        _normalDirty = true;
+                        SetStatus("上一次保存已完成，但你有新的未保存修改，请再次点击保存", isError: false);
+                    }
                 }
                 else
                 {
-                    SetStatus("保存失败：" + Truncate(resp.Error, 72), isError: true);
+                    string errMsg = "保存失败：" + Truncate(resp.Error, 72);
+                    SetStatus(errMsg, isError: true);
+                    ShowToastBanner(errMsg, isError: true);
                 }
+                RefreshNormalSaveButtonsVisual();
                 RefreshHudOverlays(force: true);
                 RefreshModalContentsIfOpen();
             });
@@ -817,6 +849,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
     private void ResetNormalRulesAsync()
     {
+        _normalEditSeq++;
         _isBusy = true;
         SetStatus("正在恢复私服标准默认配置...", isError: false);
         RefreshModalContentsIfOpen();
@@ -830,6 +863,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                 _isBusy = false;
                 if (resp.Ok)
                 {
+                    _normalDirty = false;
                     _normalRules = reset ?? new CustomRunRuleSet();
                     _normalRules.NormalizeBounds();
                     _normalBuf.SyncFromRules(_normalRules);
@@ -2150,6 +2184,23 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         return !string.IsNullOrEmpty(host) && !string.IsNullOrEmpty(me) && host == me;
     }
 
+    private static bool EntryMatchesHeroFilter(string entryHero, string heroFilter)
+    {
+        if (string.IsNullOrWhiteSpace(heroFilter)) return true;
+        if (string.IsNullOrWhiteSpace(entryHero)) return false;
+        foreach (string rawPart in entryHero.Split(','))
+        {
+            string part = rawPart.Trim();
+            if (part.Length == 0) continue;
+            if (string.Equals(part, heroFilter, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(part, "Common", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static List<CatalogCardEntry> FilterCatalog(
         List<CatalogCardEntry> source, string query, string heroFilter, int limit)
     {
@@ -2159,17 +2210,17 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         foreach (var entry in source)
         {
             if (entry == null) continue;
-            if (!string.IsNullOrEmpty(heroFilter)
-                && !string.Equals(entry.Hero, heroFilter, StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(entry.Hero, "Common", StringComparison.OrdinalIgnoreCase))
+            if (!EntryMatchesHeroFilter(entry.Hero, heroFilter))
             {
                 continue;
             }
             if (!string.IsNullOrEmpty(q))
             {
+                string heroZh = FormatHeroListZh(entry.Hero);
                 bool hit = (!string.IsNullOrEmpty(entry.NameZh) && entry.NameZh.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
                            || (!string.IsNullOrEmpty(entry.Id) && entry.Id.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
-                           || (!string.IsNullOrEmpty(entry.Hero) && entry.Hero.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+                           || (!string.IsNullOrEmpty(entry.Hero) && entry.Hero.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                           || (!string.IsNullOrEmpty(heroZh) && heroZh.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
                 if (!hit) continue;
             }
             list.Add(entry);
@@ -2184,6 +2235,16 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private int ResolveItemSlotWidth(string id)
         => !string.IsNullOrEmpty(id) && _itemSlotWidthMap.TryGetValue(id, out var w) ? w : 1;
 
+    private int ResolveEffectiveItemSlotWidth(string id, string enchantment)
+    {
+        int baseWidth = ResolveItemSlotWidth(id);
+        if (string.Equals(enchantment, "Tiny", StringComparison.OrdinalIgnoreCase))
+        {
+            return baseWidth >= 3 ? 2 : 1;
+        }
+        return baseWidth;
+    }
+
     private static int ParseItemSlotWidth(string size)
     {
         if (string.IsNullOrWhiteSpace(size)) return 1;
@@ -2196,17 +2257,75 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private string ResolveSkillName(string id)
         => !string.IsNullOrEmpty(id) && _skillNameMap.TryGetValue(id, out var zh) ? zh : (id ?? "");
 
-    private static string FindEnchantLabel(string key)
+    private string ResolveEncounterCategoryNameZh(string key)
     {
-        foreach (var e in Enchantments)
+        if (string.IsNullOrWhiteSpace(key)) return "";
+        if (_catalog?.EncounterCategories != null)
         {
-            if (string.Equals(e.Key, key, StringComparison.OrdinalIgnoreCase)) return e.LabelZh;
+            foreach (var c in _catalog.EncounterCategories)
+            {
+                if (c != null && string.Equals(c.Key, key, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.NameZh))
+                    return c.NameZh;
+            }
+        }
+        foreach (var c in FallbackEncounterCategories)
+        {
+            if (string.Equals(c.Key, key, StringComparison.OrdinalIgnoreCase)) return c.NameZh;
         }
         return key;
     }
 
+    private static string FindEnchantLabel(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return Enchantments[0].LabelZh;
+        foreach (var e in Enchantments)
+        {
+            if (string.Equals(e.Key, key, StringComparison.OrdinalIgnoreCase))
+            {
+                return string.IsNullOrEmpty(e.Key) ? e.LabelZh : ResolveOfficialZh(e.Key, e.LabelZh);
+            }
+        }
+        return ResolveOfficialZh(key, key);
+    }
+
     private static string FormatHeroZh(string hero)
-        => !string.IsNullOrEmpty(hero) && HeroNameZh.TryGetValue(hero, out var zh) ? zh : (hero ?? "Vanessa");
+    {
+        if (string.IsNullOrEmpty(hero)) return ResolveOfficialZh("Vanessa", "瓦内莎");
+        // Hero8 在官方词库以 "The Dragons" 键存在
+        string lookupKey = string.Equals(hero, "Hero8", StringComparison.OrdinalIgnoreCase) ? "The Dragons" : hero;
+        string fallback = HeroNameZh.TryGetValue(hero, out var zh) ? zh : hero;
+        return ResolveOfficialZh(lookupKey, fallback);
+    }
+
+    /// <summary>
+    /// 格式化单英雄或逗号拼接多英雄列表为清爽官方中文（8 英雄自动折叠为「全英雄」，5~7 英雄简写防截断）。
+    /// </summary>
+    internal static string FormatHeroListZh(string rawHero)
+    {
+        if (string.IsNullOrWhiteSpace(rawHero)) return "通用";
+        if (rawHero.IndexOf(',') < 0)
+        {
+            return FormatHeroZh(rawHero.Trim());
+        }
+
+        var parts = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int playableCount = 0;
+        foreach (string raw in rawHero.Split(','))
+        {
+            string token = raw.Trim();
+            if (token.Length == 0 || !seen.Add(token)) continue;
+            if (!string.Equals(token, "Common", StringComparison.OrdinalIgnoreCase))
+            {
+                playableCount++;
+            }
+            parts.Add(FormatHeroZh(token));
+        }
+        if (parts.Count == 0) return "通用";
+        if (playableCount >= QuickSwitchHeroes.Length) return "全英雄";
+        if (parts.Count >= 5) return $"{parts[0]}等{parts.Count}英雄";
+        return string.Join("、", parts);
+    }
 
     private static int CountBits(ulong mask)
     {

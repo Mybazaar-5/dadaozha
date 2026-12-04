@@ -177,13 +177,16 @@ internal sealed partial class CustomGameplayUI
     private static readonly Color ColRuleVanillaTitle = new(0.80f, 0.86f, 0.90f, 1f);
     private static readonly Color ColRuleVanillaSub = new(0.64f, 0.70f, 0.76f, 1f);
 
-    // ── HUD 常驻轻量组件（主菜单胶囊 / 局内右上角状态胶囊 / 战斗倍速芯片） ──
+    // ── HUD 常驻轻量组件（侧边贴边停靠设置浮窗：主菜单 / 局内收起耳标 + 战斗倍速芯片） ──
     private NativeUguiFactory.ButtonHandle _menuRulePillBtn;
     private Image _pillStatusDot;
     private TextMeshProUGUI _pillSubText;
+    private NativeUguiFactory.ButtonHandle _menuToggleCollapseBtn;
+    private NativeUguiFactory.ButtonHandle _menuSideBtn;
+    private HudEdgeDragBehavior _menuDockDrag;
 
-    private NativeUguiFactory.ButtonHandle _menuShareBtn;   // 主菜单规则胶囊下面：「分享码」（导入朋友的 / 分享自己的）
-    private NativeUguiFactory.ButtonHandle _inRunShareBtn;  // 局内规则胶囊下面：「分享这局」
+    private NativeUguiFactory.ButtonHandle _menuShareBtn;   // 主菜单展开态侧边卡下方：「分享码」（导入朋友的 / 分享自己的）
+    private NativeUguiFactory.ButtonHandle _inRunShareBtn;  // 局内展开态侧边卡下方：「分享这局」（收起态隐藏，零遮挡卡牌）
     private GameObject _inRunBadgeGo;
     private RectTransform _inRunBadgeRt;
     private Button _inRunBadgeBtn;
@@ -192,6 +195,53 @@ internal sealed partial class CustomGameplayUI
     private Image _inRunBadgeDot;
     private TextMeshProUGUI _inRunBadgeText;
     private TextMeshProUGUI _inRunBadgeSubText;
+    private NativeUguiFactory.ButtonHandle _inRunToggleCollapseBtn;
+    private NativeUguiFactory.ButtonHandle _inRunSideBtn;
+    private HudEdgeDragBehavior _inRunDockDrag;
+
+    private sealed class HudEdgeDragBehavior : MonoBehaviour, IBeginDragHandler, IDragHandler, IEndDragHandler
+    {
+        private float _startPointerY;
+        private float _startOffsetY;
+        private bool _dragging;
+        internal float LastDragEndTime = -10f;
+        internal Func<float> GetCurrentOffsetY;
+        internal Action<float, bool> OnOffsetChanged;
+
+        internal bool WasRecentlyDragged() => _dragging || (Time.unscaledTime - LastDragEndTime) < 0.16f;
+
+        public void OnBeginDrag(PointerEventData eventData)
+        {
+            if (eventData == null) return;
+            _startPointerY = eventData.position.y;
+            _startOffsetY = GetCurrentOffsetY != null ? GetCurrentOffsetY() : 60f;
+            _dragging = false;
+        }
+
+        public void OnDrag(PointerEventData eventData)
+        {
+            if (eventData == null) return;
+            float dyScreen = eventData.position.y - _startPointerY;
+            if (!_dragging && Mathf.Abs(dyScreen) < 6f) return;
+            _dragging = true;
+            var canvas = GetComponentInParent<Canvas>();
+            float scale = canvas != null && canvas.scaleFactor > 0.01f ? canvas.scaleFactor : 1f;
+            float nextY = Mathf.Clamp(_startOffsetY + (dyScreen / scale), -260f, 260f);
+            OnOffsetChanged?.Invoke(nextY, false);
+        }
+
+        public void OnEndDrag(PointerEventData eventData)
+        {
+            if (!_dragging) return;
+            _dragging = false;
+            LastDragEndTime = Time.unscaledTime;
+            float dyScreen = eventData != null ? (eventData.position.y - _startPointerY) : 0f;
+            var canvas = GetComponentInParent<Canvas>();
+            float scale = canvas != null && canvas.scaleFactor > 0.01f ? canvas.scaleFactor : 1f;
+            float finalY = Mathf.Clamp(_startOffsetY + (dyScreen / scale), -260f, 260f);
+            OnOffsetChanged?.Invoke(finalY, true);
+        }
+    }
 
     private GameObject _speedChipGo;
     private RectTransform _speedChipRt;
@@ -234,6 +284,9 @@ internal sealed partial class CustomGameplayUI
     private ArchetypeGridWidgets _normalArchetypeGrid;
     private RuleEditorWidgets _normalWidgets;
     private NativeUguiFactory.ButtonHandle _btnSaveNormal;
+    private NativeUguiFactory.ButtonHandle _btnSaveNormalBottom;
+    private bool _normalDirty;
+    private int _normalEditSeq;
 
     // 锦标赛 Tab 控件（顶部含个人流派倾向共享卡，房主与所有队员共同可见）
     private ArchetypeGridWidgets _tourneyPersonalArchetypeGrid;
@@ -304,50 +357,53 @@ internal sealed partial class CustomGameplayUI
         NativeUguiFactory.StretchFill(_safeViewportRoot);
         UpdateSafeViewportRootIfNeeded(force: true);
 
-        // 1. 主菜单 / 英雄选择页 / 锦标赛大厅 规则状态胶囊按钮（左移并收窄至顶部居中偏左空域，与左侧段位徽标及右侧宝箱/宝石留出干净边距）
+        // 1. 主菜单 / 英雄选择页 / 卡牌图鉴 侧边贴边停靠设置浮窗（贴屏幕右侧/左侧中段，绝不压住中央与顶栏卡牌/货币）
         _menuRulePillBtn = _ui.CreateButton(
             "MenuRuleStatusPill",
             _safeViewportRoot,
             "",
-            15f,
+            13.5f,
             NativeUguiFactory.ColDefaultPillBg,
             NativeUguiFactory.ColBtnHover,
             NativeUguiFactory.ColDefaultPillText,
             OnMenuPillClicked,
             borderColor: NativeUguiFactory.ColDefaultPillBorder,
             fontStyle: FontStyles.Bold,
-            align: TextAlignmentOptions.TopLeft,
-            padH: 40,
-            padV: 7);
+            align: TextAlignmentOptions.MidlineLeft,
+            padH: 10,
+            padV: 6);
 
         var pillRt = (RectTransform)_menuRulePillBtn.Root.transform;
-        pillRt.anchorMin = new Vector2(0.5f, 1f);
-        pillRt.anchorMax = new Vector2(0.5f, 1f);
-        pillRt.pivot = new Vector2(0.5f, 1f);
-        pillRt.anchoredPosition = new Vector2(-230f, -12f);
-        pillRt.sizeDelta = new Vector2(480f, 54f);
+        pillRt.anchorMin = new Vector2(1f, 0.5f);
+        pillRt.anchorMax = new Vector2(1f, 0.5f);
+        pillRt.pivot = new Vector2(1f, 0.5f);
+        pillRt.anchoredPosition = new Vector2(-6f, 60f);
+        pillRt.sizeDelta = new Vector2(264f, 88f);
+        _menuDockDrag = _menuRulePillBtn.Root.AddComponent<HudEdgeDragBehavior>();
+        _menuDockDrag.GetCurrentOffsetY = GetHudDockOffsetY;
+        _menuDockDrag.OnOffsetChanged = OnHudDockOffsetDragged;
 
         // 左侧双态圆灯
         var pillDotGo = new GameObject("StatusDot", typeof(RectTransform));
         pillDotGo.transform.SetParent(_menuRulePillBtn.Root.transform, worldPositionStays: false);
         var pdrt = (RectTransform)pillDotGo.transform;
-        pdrt.anchorMin = new Vector2(0f, 0.5f);
-        pdrt.anchorMax = new Vector2(0f, 0.5f);
+        pdrt.anchorMin = new Vector2(0f, 1f);
+        pdrt.anchorMax = new Vector2(0f, 1f);
         pdrt.pivot = new Vector2(0.5f, 0.5f);
-        pdrt.anchoredPosition = new Vector2(20f, 0f);
-        pdrt.sizeDelta = new Vector2(14f, 14f);
+        pdrt.anchoredPosition = new Vector2(14f, -17f);
+        pdrt.sizeDelta = new Vector2(10f, 10f);
         _pillStatusDot = pillDotGo.AddComponent<Image>();
         _pillStatusDot.sprite = _ui.CircleSprite;
         _pillStatusDot.color = NativeUguiFactory.ColDefaultPillBorder;
         _pillStatusDot.raycastTarget = false;
 
-        // 主标题微调为上半行
+        // 主标题
         var pTitleRt = _menuRulePillBtn.Label.rectTransform;
-        pTitleRt.anchorMin = new Vector2(0f, 0.5f);
+        pTitleRt.anchorMin = new Vector2(0f, 0f);
         pTitleRt.anchorMax = new Vector2(1f, 1f);
-        pTitleRt.offsetMin = new Vector2(38f, 0f);
-        pTitleRt.offsetMax = new Vector2(-14f, -4f);
-        _menuRulePillBtn.Label.alignment = TextAlignmentOptions.BottomLeft;
+        pTitleRt.offsetMin = new Vector2(26f, 44f);
+        pTitleRt.offsetMax = new Vector2(-72f, -4f);
+        _menuRulePillBtn.Label.alignment = TextAlignmentOptions.MidlineLeft;
         _menuRulePillBtn.Label.textWrappingMode = TextWrappingModes.NoWrap;
         _menuRulePillBtn.Label.overflowMode = TextOverflowModes.Ellipsis;
 
@@ -356,20 +412,63 @@ internal sealed partial class CustomGameplayUI
             "SubSummary",
             _menuRulePillBtn.Root.transform,
             "",
-            12.5f,
+            11.5f,
             NativeUguiFactory.ColMuted,
             FontStyles.Normal,
             TextAlignmentOptions.TopLeft,
-            wrap: false,
+            wrap: true,
             raycastTarget: false);
         _pillSubText.overflowMode = TextOverflowModes.Ellipsis;
         var pSubRt = _pillSubText.rectTransform;
         pSubRt.anchorMin = new Vector2(0f, 0f);
-        pSubRt.anchorMax = new Vector2(1f, 0.5f);
-        pSubRt.offsetMin = new Vector2(38f, 4f);
-        pSubRt.offsetMax = new Vector2(-14f, 0f);
+        pSubRt.anchorMax = new Vector2(1f, 1f);
+        pSubRt.offsetMin = new Vector2(12f, 8f);
+        pSubRt.offsetMax = new Vector2(-10f, -34f);
 
-        // 2. 局内右上角安全区域规则状态胶囊（紧邻设置齿轮左侧，支持非战斗点击直达配置，绝不遮挡齿轮/时钟/地毯）
+        // 主菜单侧边卡顶部微控按钮：贴左/贴右切换 & 收起/展开
+        _menuSideBtn = _ui.CreateButton(
+            "MenuDockSideBtn",
+            _menuRulePillBtn.Root.transform,
+            "贴左",
+            10.5f,
+            new Color(0.14f, 0.18f, 0.24f, 0.92f),
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColCream,
+            ToggleHudDockSide,
+            borderColor: new Color(0.42f, 0.48f, 0.56f, 0.7f),
+            fontStyle: FontStyles.Normal,
+            align: TextAlignmentOptions.Center,
+            padH: 2,
+            padV: 1);
+        var msbRt = (RectTransform)_menuSideBtn.Root.transform;
+        msbRt.anchorMin = new Vector2(1f, 1f);
+        msbRt.anchorMax = new Vector2(1f, 1f);
+        msbRt.pivot = new Vector2(1f, 1f);
+        msbRt.anchoredPosition = new Vector2(-30f, -5f);
+        msbRt.sizeDelta = new Vector2(38f, 20f);
+
+        _menuToggleCollapseBtn = _ui.CreateButton(
+            "MenuDockCollapseBtn",
+            _menuRulePillBtn.Root.transform,
+            ">",
+            11f,
+            new Color(0.14f, 0.18f, 0.24f, 0.92f),
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColCream,
+            () => ToggleHudDockCollapsed(isInRun: false),
+            borderColor: new Color(0.42f, 0.48f, 0.56f, 0.7f),
+            fontStyle: FontStyles.Bold,
+            align: TextAlignmentOptions.Center,
+            padH: 2,
+            padV: 1);
+        var mtcRt = (RectTransform)_menuToggleCollapseBtn.Root.transform;
+        mtcRt.anchorMin = new Vector2(1f, 1f);
+        mtcRt.anchorMax = new Vector2(1f, 1f);
+        mtcRt.pivot = new Vector2(1f, 1f);
+        mtcRt.anchoredPosition = new Vector2(-5f, -5f);
+        mtcRt.sizeDelta = new Vector2(22f, 20f);
+
+        // 2. 局内侧边贴边停靠规则浮标（默认收起为 44×112 超窄贴边耳标，彻底避开顶部与中央卡牌/商店/技能区；点击直接开 F8，点箭头展开摘要/分享/切边，支持上下拖动）
         // 注意：Button 使用 ColorTint 叠乘 targetGraphic.color，因此背景 Image 必须保持 Color.white
         _inRunBadgeGo = _ui.CreateBox("InRunRuleMiniBadge", _safeViewportRoot, Color.white, rounded: true, raycastTarget: true);
         _inRunBadgeBg = _inRunBadgeGo.GetComponent<Image>();
@@ -379,19 +478,22 @@ internal sealed partial class CustomGameplayUI
         ApplyInRunPillButtonColors(_inRunBadgeBtn, ColRuleVanillaBg, ColRuleVanillaHoverBg);
         _inRunBadgeBorder = _ui.AddOutlineOverlay(_inRunBadgeGo.transform, ColRuleVanillaBorder);
         _inRunBadgeRt = (RectTransform)_inRunBadgeGo.transform;
-        _inRunBadgeRt.anchorMin = new Vector2(1f, 1f);
-        _inRunBadgeRt.anchorMax = new Vector2(1f, 1f);
-        _inRunBadgeRt.pivot = new Vector2(1f, 1f);
-        _inRunBadgeRt.anchoredPosition = new Vector2(-132f, -12f);
-        _inRunBadgeRt.sizeDelta = new Vector2(248f, 32f);
+        _inRunBadgeRt.anchorMin = new Vector2(1f, 0.5f);
+        _inRunBadgeRt.anchorMax = new Vector2(1f, 0.5f);
+        _inRunBadgeRt.pivot = new Vector2(1f, 0.5f);
+        _inRunBadgeRt.anchoredPosition = new Vector2(-6f, 60f);
+        _inRunBadgeRt.sizeDelta = new Vector2(44f, 112f);
+        _inRunDockDrag = _inRunBadgeGo.AddComponent<HudEdgeDragBehavior>();
+        _inRunDockDrag.GetCurrentOffsetY = GetHudDockOffsetY;
+        _inRunDockDrag.OnOffsetChanged = OnHudDockOffsetDragged;
 
         var ibDotGo = new GameObject("Dot", typeof(RectTransform));
         ibDotGo.transform.SetParent(_inRunBadgeGo.transform, worldPositionStays: false);
         var ibdrt = (RectTransform)ibDotGo.transform;
-        ibdrt.anchorMin = new Vector2(0f, 0.5f);
-        ibdrt.anchorMax = new Vector2(0f, 0.5f);
+        ibdrt.anchorMin = new Vector2(0.5f, 1f);
+        ibdrt.anchorMax = new Vector2(0.5f, 1f);
         ibdrt.pivot = new Vector2(0.5f, 0.5f);
-        ibdrt.anchoredPosition = new Vector2(14f, 0f);
+        ibdrt.anchoredPosition = new Vector2(0f, -14f);
         ibdrt.sizeDelta = new Vector2(10f, 10f);
         _inRunBadgeDot = ibDotGo.AddComponent<Image>();
         _inRunBadgeDot.sprite = _ui.CircleSprite;
@@ -402,18 +504,18 @@ internal sealed partial class CustomGameplayUI
             "Text",
             _inRunBadgeGo.transform,
             "",
-            13f,
+            12.5f,
             ColRuleVanillaTitle,
             FontStyles.Bold,
-            TextAlignmentOptions.MidlineLeft,
-            wrap: false,
+            TextAlignmentOptions.Center,
+            wrap: true,
             raycastTarget: false);
         _inRunBadgeText.overflowMode = TextOverflowModes.Ellipsis;
         var ibtrt = _inRunBadgeText.rectTransform;
         ibtrt.anchorMin = Vector2.zero;
         ibtrt.anchorMax = Vector2.one;
-        ibtrt.offsetMin = new Vector2(12f, 2f);
-        ibtrt.offsetMax = new Vector2(-12f, -2f);
+        ibtrt.offsetMin = new Vector2(2f, 26f);
+        ibtrt.offsetMax = new Vector2(-2f, -22f);
 
         _inRunBadgeSubText = _ui.CreateText(
             "SubSummary",
@@ -423,23 +525,67 @@ internal sealed partial class CustomGameplayUI
             ColRuleActiveSub,
             FontStyles.Normal,
             TextAlignmentOptions.TopLeft,
-            wrap: false,
+            wrap: true,
             raycastTarget: false);
         _inRunBadgeSubText.overflowMode = TextOverflowModes.Ellipsis;
         var ibsrt = _inRunBadgeSubText.rectTransform;
         ibsrt.anchorMin = new Vector2(0f, 0f);
-        ibsrt.anchorMax = new Vector2(1f, 0.48f);
-        ibsrt.offsetMin = new Vector2(12f, 3f);
-        ibsrt.offsetMax = new Vector2(-12f, 0f);
+        ibsrt.anchorMax = new Vector2(1f, 1f);
+        ibsrt.offsetMin = new Vector2(12f, 6f);
+        ibsrt.offsetMax = new Vector2(-10f, -32f);
         _inRunBadgeSubText.gameObject.SetActive(false);
+
+        _inRunSideBtn = _ui.CreateButton(
+            "InRunDockSideBtn",
+            _inRunBadgeGo.transform,
+            "贴左",
+            10.5f,
+            new Color(0.14f, 0.18f, 0.24f, 0.92f),
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColCream,
+            ToggleHudDockSide,
+            borderColor: new Color(0.42f, 0.48f, 0.56f, 0.7f),
+            fontStyle: FontStyles.Normal,
+            align: TextAlignmentOptions.Center,
+            padH: 2,
+            padV: 1);
+        var isbRt = (RectTransform)_inRunSideBtn.Root.transform;
+        isbRt.anchorMin = new Vector2(1f, 1f);
+        isbRt.anchorMax = new Vector2(1f, 1f);
+        isbRt.pivot = new Vector2(1f, 1f);
+        isbRt.anchoredPosition = new Vector2(-30f, -5f);
+        isbRt.sizeDelta = new Vector2(38f, 20f);
+        _inRunSideBtn.Root.SetActive(false);
+
+        _inRunToggleCollapseBtn = _ui.CreateButton(
+            "InRunDockCollapseBtn",
+            _inRunBadgeGo.transform,
+            "<",
+            11f,
+            new Color(0.14f, 0.18f, 0.24f, 0.92f),
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColCream,
+            () => ToggleHudDockCollapsed(isInRun: true),
+            borderColor: new Color(0.42f, 0.48f, 0.56f, 0.7f),
+            fontStyle: FontStyles.Bold,
+            align: TextAlignmentOptions.Center,
+            padH: 2,
+            padV: 1);
+        var itcRt = (RectTransform)_inRunToggleCollapseBtn.Root.transform;
+        itcRt.anchorMin = new Vector2(0f, 0f);
+        itcRt.anchorMax = new Vector2(1f, 0f);
+        itcRt.pivot = new Vector2(0.5f, 0f);
+        itcRt.anchoredPosition = new Vector2(0f, 3f);
+        itcRt.sizeDelta = new Vector2(-8f, 22f);
+
         _inRunBadgeGo.SetActive(false);
 
-        // 主菜单「分享码」：贴在规则胶囊正下方，点开直接导入（剪贴板里有码就自动识别），里面也能切到分享自己的
+        // 主菜单「分享码」：仅在侧边卡展开时紧贴侧边卡正下方显示（收起时隐藏，零遮挡图鉴卡牌）
         _menuShareBtn = _ui.CreateButton(
             "MenuShareCodeBtn",
             _safeViewportRoot,
             "分享码：导入 / 分享",
-            13f,
+            12.5f,
             NativeUguiFactory.ColDefaultPillBg,
             NativeUguiFactory.ColBtnHover,
             NativeUguiFactory.ColDefaultPillText,
@@ -448,20 +594,20 @@ internal sealed partial class CustomGameplayUI
             fontStyle: FontStyles.Bold,
             align: TextAlignmentOptions.Center,
             padH: 10,
-            padV: 4);
+            padV: 3);
         var msRt = (RectTransform)_menuShareBtn.Root.transform;
-        msRt.anchorMin = new Vector2(0.5f, 1f);
-        msRt.anchorMax = new Vector2(0.5f, 1f);
-        msRt.pivot = new Vector2(0f, 1f);
-        msRt.sizeDelta = new Vector2(170f, 30f);
+        msRt.anchorMin = new Vector2(1f, 0.5f);
+        msRt.anchorMax = new Vector2(1f, 0.5f);
+        msRt.pivot = new Vector2(1f, 1f);
+        msRt.sizeDelta = new Vector2(170f, 28f);
         _menuShareBtn.Root.SetActive(false);
 
-        // 局内「分享这局」：贴在局内规则胶囊正下方（战斗中隐藏，不挡倍速芯片）
+        // 局内「分享这局」：仅在侧边卡展开且非战斗/非锦标赛时紧贴侧边卡下方显示（默认收起态隐藏，绝不悬在卡牌上方）
         _inRunShareBtn = _ui.CreateButton(
             "InRunShareBtn",
             _safeViewportRoot,
             "分享这局",
-            12.5f,
+            12f,
             NativeUguiFactory.ColDefaultPillBg,
             NativeUguiFactory.ColBtnHover,
             NativeUguiFactory.ColDefaultPillText,
@@ -472,21 +618,21 @@ internal sealed partial class CustomGameplayUI
             padH: 8,
             padV: 2);
         var isRt = (RectTransform)_inRunShareBtn.Root.transform;
-        isRt.anchorMin = new Vector2(1f, 1f);
-        isRt.anchorMax = new Vector2(1f, 1f);
+        isRt.anchorMin = new Vector2(1f, 0.5f);
+        isRt.anchorMax = new Vector2(1f, 0.5f);
         isRt.pivot = new Vector2(1f, 1f);
-        isRt.sizeDelta = new Vector2(96f, 28f);
+        isRt.sizeDelta = new Vector2(104f, 26f);
         _inRunShareBtn.Root.SetActive(false);
 
-        // 3. 战斗界面右上角轻量倍速切换小芯片（1x / 2x / 3x / 5x）
+        // 3. 战斗界面右上角轻量倍速切换小芯片（规则浮窗移到侧边后，倍速条直接上移贴顶栏齿轮旁，不压卡牌）
         _speedChipGo = _ui.CreateBox("CombatSpeedChip", _safeViewportRoot, NativeUguiFactory.ColPanelBg, rounded: true, raycastTarget: true);
         _ui.AddOutlineOverlay(_speedChipGo.transform, NativeUguiFactory.ColGoldDim);
         _speedChipRt = (RectTransform)_speedChipGo.transform;
         _speedChipRt.anchorMin = new Vector2(1f, 1f);
         _speedChipRt.anchorMax = new Vector2(1f, 1f);
         _speedChipRt.pivot = new Vector2(1f, 1f);
-        _speedChipRt.anchoredPosition = new Vector2(-132f, -50f);
-        _speedChipRt.sizeDelta = new Vector2(262f, 34f);
+        _speedChipRt.anchoredPosition = new Vector2(-132f, -10f);
+        _speedChipRt.sizeDelta = new Vector2(252f, 30f);
 
         var scRow = _speedChipGo.AddComponent<HorizontalLayoutGroup>();
         scRow.padding = new RectOffset(8, 6, 4, 4);
@@ -642,19 +788,22 @@ internal sealed partial class CustomGameplayUI
 
     private void BuildModalHeader(Transform parent)
     {
-        var bar = _ui.CreateCard("TopHeader", parent, NativeUguiFactory.ColHeaderBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 8, spacing: 6f);
-        NativeUguiFactory.SetLayout(bar, minH: 64f);
+        var bar = _ui.CreateCard("TopHeader", parent, NativeUguiFactory.ColHeaderBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 7, spacing: 6f);
+        NativeUguiFactory.SetLayout(bar, minH: 66f);
 
         var row = _ui.CreateHorizontalRow("HeaderRow", bar.transform, spacing: 10f);
 
-        var title = _ui.CreateText("Title", row.transform, "大巴扎工坊 · 社交 · 性能控制中心", 19.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
-        NativeUguiFactory.SetLayout(title.gameObject, minW: 310f, prefW: 330f, minH: 36f);
+        var title = _ui.CreateText("Title", row.transform, "大巴扎工坊 · 社交 · 性能控制中心", 18f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
+        title.enableAutoSizing = true;
+        title.fontSizeMin = 14.5f;
+        title.fontSizeMax = 18f;
+        NativeUguiFactory.SetLayout(title.gameObject, minW: 300f, prefW: 336f, minH: 36f);
 
-        // 显眼【总览状态灯】
+        // 显眼【总览状态灯】（高度给足 50px，避免中文粗体行高超过半高被 TMP Ellipsis 整行裁切）
         var lamp = _ui.CreateBox("OverviewStatusLamp", row.transform, NativeUguiFactory.ColDefaultPillBg, rounded: true, raycastTarget: false);
         _overviewLampBg = lamp.GetComponent<Image>();
         _overviewLampBorder = _ui.AddOutlineOverlay(lamp.transform, NativeUguiFactory.ColDefaultPillBorder);
-        NativeUguiFactory.SetLayout(lamp, minW: 340f, flexW: 1f, minH: 42f, prefH: 44f);
+        NativeUguiFactory.SetLayout(lamp, minW: 290f, flexW: 1f, minH: 48f, prefH: 50f);
 
         var dotGo = new GameObject("Dot", typeof(RectTransform));
         dotGo.transform.SetParent(lamp.transform, worldPositionStays: false);
@@ -663,24 +812,24 @@ internal sealed partial class CustomGameplayUI
         drt.anchorMax = new Vector2(0f, 0.5f);
         drt.pivot = new Vector2(0.5f, 0.5f);
         drt.anchoredPosition = new Vector2(18f, 0f);
-        drt.sizeDelta = new Vector2(14f, 14f);
+        drt.sizeDelta = new Vector2(12f, 12f);
         _overviewLampDot = dotGo.AddComponent<Image>();
         _overviewLampDot.sprite = _ui.CircleSprite;
         _overviewLampDot.color = NativeUguiFactory.ColDefaultPillBorder;
         _overviewLampDot.raycastTarget = false;
 
-        _overviewLampTitle = _ui.CreateText("LampTitle", lamp.transform, "官方默认规则", 14.5f, NativeUguiFactory.ColDefaultPillText, FontStyles.Bold, TextAlignmentOptions.BottomLeft, wrap: false);
+        _overviewLampTitle = _ui.CreateText("LampTitle", lamp.transform, "官方标准规则", 13.5f, NativeUguiFactory.ColDefaultPillText, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
         var ltrt = _overviewLampTitle.rectTransform;
-        ltrt.anchorMin = new Vector2(0f, 0.5f);
+        ltrt.anchorMin = new Vector2(0f, 0.48f);
         ltrt.anchorMax = new Vector2(1f, 1f);
         ltrt.offsetMin = new Vector2(34f, 0f);
-        ltrt.offsetMax = new Vector2(-10f, -3f);
+        ltrt.offsetMax = new Vector2(-10f, -2f);
 
-        _overviewLampDetail = _ui.CreateText("LampDetail", lamp.transform, "未开启任何自定义", 12f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.TopLeft, wrap: false);
+        _overviewLampDetail = _ui.CreateText("LampDetail", lamp.transform, "未开启任何自定义", 11.5f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineLeft, wrap: false);
         var ldrt = _overviewLampDetail.rectTransform;
         ldrt.anchorMin = new Vector2(0f, 0f);
-        ldrt.anchorMax = new Vector2(1f, 0.5f);
-        ldrt.offsetMin = new Vector2(34f, 3f);
+        ldrt.anchorMax = new Vector2(1f, 0.48f);
+        ldrt.offsetMin = new Vector2(34f, 2f);
         ldrt.offsetMax = new Vector2(-10f, 0f);
 
         // 显眼【一键恢复官方默认（全部关闭）】按钮
@@ -688,17 +837,17 @@ internal sealed partial class CustomGameplayUI
             "BtnResetAllOfficial",
             row.transform,
             "一键恢复官方默认（全部关闭）",
-            13.5f,
+            13f,
             NativeUguiFactory.ColDangerBg,
             new Color(0.56f, 0.16f, 0.18f, 1f),
             NativeUguiFactory.ColCream,
             OnOneClickResetOfficialClicked,
             borderColor: NativeUguiFactory.ColDangerBorder,
             fontStyle: FontStyles.Bold);
-        NativeUguiFactory.SetLayout(_btnResetAllOfficial.Root, minW: 215f, prefW: 224f, minH: 38f, prefH: 40f);
+        NativeUguiFactory.SetLayout(_btnResetAllOfficial.Root, minW: 204f, prefW: 216f, minH: 38f, prefH: 40f);
 
         _headerAccountText = _ui.CreateText("AccountInfo", row.transform, "", 13f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineRight, wrap: false);
-        NativeUguiFactory.SetLayout(_headerAccountText.gameObject, minW: 120f, prefW: 155f, minH: 34f);
+        NativeUguiFactory.SetLayout(_headerAccountText.gameObject, minW: 105f, prefW: 138f, minH: 34f);
 
         var btnNativeSettings = _ui.CreateButton(
             "BtnOpenNativeSettings",
@@ -897,16 +1046,16 @@ internal sealed partial class CustomGameplayUI
         foreach (var (heroKey, shortZh) in QuickSwitchHeroes)
         {
             string capturedKey = heroKey;
-            string capturedZh = shortZh;
+            string displayZh = FormatHeroZh(heroKey);
             var hb = _ui.CreateButton(
                 "Hero_" + heroKey,
                 heroRow.transform,
-                shortZh,
+                displayZh,
                 13f,
                 NativeUguiFactory.ColBtnNormal,
                 NativeUguiFactory.ColBtnHover,
                 NativeUguiFactory.ColCream,
-                () => OnQuickSwitchHeroClicked(capturedKey, capturedZh));
+                () => OnQuickSwitchHeroClicked(capturedKey, FormatHeroZh(capturedKey)));
             NativeUguiFactory.SetLayout(hb.Root, minW: 72f, flexW: 1f, minH: 28f);
             _toolboxHeroBtns.Add((heroKey, hb));
             _toolboxActionBtns.Add(hb);
@@ -973,7 +1122,7 @@ internal sealed partial class CustomGameplayUI
         var btnStd = _ui.CreateButton(
             "BtnStd",
             row.transform,
-            "恢复标准 15/5/3/20/300",
+            "恢复标准 15/5/2/20/300",
             13.5f,
             NativeUguiFactory.ColBtnNormal,
             NativeUguiFactory.ColBtnHover,
@@ -982,7 +1131,9 @@ internal sealed partial class CustomGameplayUI
             {
                 _normalRules.ResetToStandardValues(preserveArchetypeAndLobbyFlags: false);
                 _normalBuf.SyncFromRules(_normalRules);
-                SetStatus("已恢复标准默认草稿，点击「保存个人配置」或「一键恢复官方默认」同步生效。", isError: false);
+                _normalDirty = true;
+                _normalEditSeq++;
+                SetStatus("已恢复标准默认草稿，点击「保存并应用」或关闭面板自动同步生效。", isError: false);
                 RefreshModalContentsIfOpen();
             });
         NativeUguiFactory.SetLayout(btnStd.Root, minW: 196f, prefW: 204f, minH: 32f);
@@ -995,7 +1146,7 @@ internal sealed partial class CustomGameplayUI
             NativeUguiFactory.ColGoldBtn,
             NativeUguiFactory.ColGoldBtnHover,
             Color.white,
-            SaveNormalRulesAsync,
+            () => SaveNormalRulesAsync(autoTriggered: false),
             borderColor: NativeUguiFactory.ColGold,
             fontStyle: FontStyles.Bold);
         NativeUguiFactory.SetLayout(_btnSaveNormal.Root, minW: 186f, prefW: 196f, minH: 32f);
@@ -1009,7 +1160,7 @@ internal sealed partial class CustomGameplayUI
             isTournament: false,
             () => _normalRules,
             () => _normalBuf,
-            onEdited: RefreshSummaryIndicators);
+            onEdited: MarkNormalRulesDirtyAndRefresh);
     }
 
     private void BuildTournamentTabBody(Transform parent)
@@ -1436,28 +1587,31 @@ internal sealed partial class CustomGameplayUI
         NativeUguiFactory.SetLayout(btnResetStats.Root, minW: 168f, prefW: 176f, minH: 26f);
 
         var statsRow = _ui.CreateHorizontalRow("StatsRow", statsCard.transform, spacing: 8f);
-        // 上下限与服务端 CloneNormalized 一致（以前放得更宽，超出部分会被服务端悄悄截断）
-        w.GoldInput = BuildStatCell(statsRow.transform, "初始金币", 0, 999, 5, () => getRules().StartingGold, v =>
+        // 上下限与服务端 CloneNormalized 及编排台一致（血量/金币支持到 100 万，收入 10 万，经验 2000，声望 999）
+        w.GoldInput = BuildStatCell(statsRow.transform, "初始金币", 0, 1_000_000, 5, () => getRules().StartingGold, v =>
         {
             getRules().StartingGold = v;
             getBuf().GoldText = v.ToString();
         }, onEdited);
-        w.IncomeInput = BuildStatCell(statsRow.transform, "初始收入", 0, 200, 1, () => getRules().StartingIncome, v =>
+        w.IncomeInput = BuildStatCell(statsRow.transform, "初始收入", 0, 100_000, 1, () => getRules().StartingIncome, v =>
         {
             getRules().StartingIncome = v;
             getBuf().IncomeText = v.ToString();
         }, onEdited);
-        w.ExpInput = BuildStatCell(statsRow.transform, "初始经验", 0, 500, 1, () => getRules().StartingExperience, v =>
+        w.ExpInput = BuildStatCell(statsRow.transform, "初始经验", 0, 2_000, 1, () => getRules().StartingExperience, v =>
         {
-            getRules().StartingExperience = v;
+            var r = getRules();
+            r.StartingExperience = v;
             getBuf().ExperienceText = v.ToString();
+            // 高初始经验会在 Day 1 开局即升级并解锁更多手牌槽位，实时刷新下方固定物品槽位容量提示
+            RebuildSelectedCards(w, isSkill: false, r, onEdited);
         }, onEdited);
-        w.PrestigeInput = BuildStatCell(statsRow.transform, "初始声望", 1, 100, 5, () => getRules().StartingPrestige, v =>
+        w.PrestigeInput = BuildStatCell(statsRow.transform, "初始声望", 1, 999, 5, () => getRules().StartingPrestige, v =>
         {
             getRules().StartingPrestige = v;
             getBuf().PrestigeText = v.ToString();
         }, onEdited);
-        w.HealthInput = BuildStatCell(statsRow.transform, "最大生命", 50, 10000, 50, () => getRules().StartingHealth, v =>
+        w.HealthInput = BuildStatCell(statsRow.transform, "最大生命", 50, 1_000_000, 50, () => getRules().StartingHealth, v =>
         {
             getRules().StartingHealth = v;
             getBuf().HealthText = v.ToString();
@@ -1473,7 +1627,22 @@ internal sealed partial class CustomGameplayUI
         // 左列：物品
         var leftCol = _ui.CreateCard("ItemCol", splitRow.transform, NativeUguiFactory.ColSubCardBg, null, padH: 10, padV: 8, spacing: 6f);
         NativeUguiFactory.SetLayout(leftCol, minW: 540f, flexW: 1f);
-        w.SelectedItemsHeader = _ui.CreateText("Hdr", leftCol.transform, "开局固定物品（已选 0 件）", 14.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var itemHdrRow = _ui.CreateHorizontalRow("HdrRow", leftCol.transform, spacing: 6f);
+        w.SelectedItemsHeader = _ui.CreateText("Hdr", itemHdrRow.transform, "开局固定物品（已选 0 件）", 14.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(w.SelectedItemsHeader.gameObject, minW: 200f, flexW: 1f, minH: 24f);
+        var btnClearAllItems = _ui.CreateButton("ClrAllItems", itemHdrRow.transform, "清空全部", 12f,
+            NativeUguiFactory.ColDangerBg, new Color(0.56f, 0.16f, 0.18f, 1f), NativeUguiFactory.ColCream, () =>
+            {
+                var liveRules = w.GetRules();
+                if (liveRules == null) return;
+                liveRules.EnsureCollections();
+                if (liveRules.StartingItems.Count == 0) return;
+                liveRules.StartingItems.Clear();
+                RebuildSelectedCards(w, isSkill: false, liveRules, onEdited);
+                onEdited?.Invoke();
+                LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+            }, borderColor: NativeUguiFactory.ColDangerBorder, padH: 6, padV: 2);
+        NativeUguiFactory.SetLayout(btnClearAllItems.Root, minW: 68f, prefW: 72f, minH: 24f);
 
         var itemSearchRow = _ui.CreateHorizontalRow("SearchRow", leftCol.transform, spacing: 6f);
         w.ItemSearchInput = _ui.CreateInputField("ItemSearch", itemSearchRow.transform, "输入中文名或ID检索物品...", "", 13.5f, 40);
@@ -1496,7 +1665,7 @@ internal sealed partial class CustomGameplayUI
         for (int t = 0; t < Tiers.Length; t++)
         {
             int tierIdx = t;
-            var tb = _ui.CreateButton("Tier_" + Tiers[t], itemTierRow.transform, TierLabelsZh[t], 12.5f,
+            var tb = _ui.CreateButton("Tier_" + Tiers[t], itemTierRow.transform, TranslateTierZh(Tiers[t]), 12.5f,
                 NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
                 {
                     getBuf().ItemTierIdx = tierIdx;
@@ -1513,25 +1682,25 @@ internal sealed partial class CustomGameplayUI
         {
             var b = getBuf();
             b.ItemEnchantIdx = (b.ItemEnchantIdx - 1 + Enchantments.Length) % Enchantments.Length;
-            w.ItemEnchantLabel.text = Enchantments[b.ItemEnchantIdx].LabelZh;
+            w.ItemEnchantLabel.text = GetEnchantDisplayZh(b.ItemEnchantIdx);
         }, padH: 4, padV: 2);
         NativeUguiFactory.SetLayout(btnPrevE.Root, minW: 32f, prefW: 34f, minH: 26f);
 
-        w.ItemEnchantLabel = _ui.CreateText("EnchVal", enchRow.transform, Enchantments[0].LabelZh, 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.Center, wrap: false);
+        w.ItemEnchantLabel = _ui.CreateText("EnchVal", enchRow.transform, GetEnchantDisplayZh(0), 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.Center, wrap: false);
         NativeUguiFactory.SetLayout(w.ItemEnchantLabel.gameObject, minW: 150f, flexW: 1f, minH: 26f);
 
         var btnNextE = _ui.CreateButton("NextE", enchRow.transform, ">", 13f, NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
         {
             var b = getBuf();
             b.ItemEnchantIdx = (b.ItemEnchantIdx + 1) % Enchantments.Length;
-            w.ItemEnchantLabel.text = Enchantments[b.ItemEnchantIdx].LabelZh;
+            w.ItemEnchantLabel.text = GetEnchantDisplayZh(b.ItemEnchantIdx);
         }, padH: 4, padV: 2);
         NativeUguiFactory.SetLayout(btnNextE.Root, minW: 32f, prefW: 34f, minH: 26f);
 
         var btnClearE = _ui.CreateButton("ClrE", enchRow.transform, "清除附魔", 12.5f, NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
         {
             getBuf().ItemEnchantIdx = 0;
-            w.ItemEnchantLabel.text = Enchantments[0].LabelZh;
+            w.ItemEnchantLabel.text = GetEnchantDisplayZh(0);
         }, padH: 6, padV: 2);
         NativeUguiFactory.SetLayout(btnClearE.Root, minW: 80f, prefW: 84f, minH: 26f);
 
@@ -1543,7 +1712,22 @@ internal sealed partial class CustomGameplayUI
         // 右列：技能
         var rightCol = _ui.CreateCard("SkillCol", splitRow.transform, NativeUguiFactory.ColSubCardBg, null, padH: 10, padV: 8, spacing: 6f);
         NativeUguiFactory.SetLayout(rightCol, minW: 540f, flexW: 1f);
-        w.SelectedSkillsHeader = _ui.CreateText("Hdr", rightCol.transform, "开局固定技能（已选 0 个）", 14.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var skillHdrRow = _ui.CreateHorizontalRow("HdrRow", rightCol.transform, spacing: 6f);
+        w.SelectedSkillsHeader = _ui.CreateText("Hdr", skillHdrRow.transform, "开局固定技能（已选 0 个）", 14.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(w.SelectedSkillsHeader.gameObject, minW: 200f, flexW: 1f, minH: 24f);
+        var btnClearAllSkills = _ui.CreateButton("ClrAllSkills", skillHdrRow.transform, "清空全部", 12f,
+            NativeUguiFactory.ColDangerBg, new Color(0.56f, 0.16f, 0.18f, 1f), NativeUguiFactory.ColCream, () =>
+            {
+                var liveRules = w.GetRules();
+                if (liveRules == null) return;
+                liveRules.EnsureCollections();
+                if (liveRules.StartingSkills.Count == 0) return;
+                liveRules.StartingSkills.Clear();
+                RebuildSelectedCards(w, isSkill: true, liveRules, onEdited);
+                onEdited?.Invoke();
+                LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+            }, borderColor: NativeUguiFactory.ColDangerBorder, padH: 6, padV: 2);
+        NativeUguiFactory.SetLayout(btnClearAllSkills.Root, minW: 68f, prefW: 72f, minH: 24f);
 
         var skillSearchRow = _ui.CreateHorizontalRow("SearchRow", rightCol.transform, spacing: 6f);
         w.SkillSearchInput = _ui.CreateInputField("SkillSearch", skillSearchRow.transform, "输入中文名或ID检索技能...", "", 13.5f, 40);
@@ -1566,7 +1750,7 @@ internal sealed partial class CustomGameplayUI
         for (int t = 0; t < Tiers.Length; t++)
         {
             int tierIdx = t;
-            var tb = _ui.CreateButton("Tier_" + Tiers[t], skillTierRow.transform, TierLabelsZh[t], 12.5f,
+            var tb = _ui.CreateButton("Tier_" + Tiers[t], skillTierRow.transform, TranslateTierZh(Tiers[t]), 12.5f,
                 NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
                 {
                     getBuf().SkillTierIdx = tierIdx;
@@ -1732,6 +1916,19 @@ internal sealed partial class CustomGameplayUI
 
         input = _ui.CreateInputField("Val", row.transform, "", getter().ToString(fmt, System.Globalization.CultureInfo.InvariantCulture), 13f, 8);
         NativeUguiFactory.SetLayout(input.gameObject, minW: 60f, flexW: 1f, minH: 26f);
+        input.onValueChanged.AddListener(txt =>
+        {
+            if (double.TryParse(txt?.Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double parsed)
+                && parsed >= min && parsed <= max)
+            {
+                double rounded = Math.Round(parsed, 2);
+                if (Math.Abs(rounded - getter()) > 1e-6)
+                {
+                    setter(rounded);
+                    onEdited?.Invoke();
+                }
+            }
+        });
         input.onEndEdit.AddListener(txt =>
         {
             double cur = getter();
@@ -1786,8 +1983,17 @@ internal sealed partial class CustomGameplayUI
         }, fontStyle: FontStyles.Bold, padH: 4, padV: 2);
         NativeUguiFactory.SetLayout(btnMinus.Root, minW: 30f, prefW: 30f, minH: 28f);
 
-        input = _ui.CreateInputField("Val", row.transform, "", getter().ToString(), 14f, 6, TMP_InputField.ContentType.IntegerNumber);
+        int charLimit = Math.Max(6, Math.Max(min.ToString().Length, max.ToString().Length) + 1);
+        input = _ui.CreateInputField("Val", row.transform, "", getter().ToString(), 14f, charLimit, TMP_InputField.ContentType.IntegerNumber);
         NativeUguiFactory.SetLayout(input.gameObject, minW: 72f, flexW: 1f, minH: 28f);
+        input.onValueChanged.AddListener(txt =>
+        {
+            if (int.TryParse(txt?.Trim(), out int parsed) && parsed >= min && parsed <= max && parsed != getter())
+            {
+                setter(parsed);
+                onEdited?.Invoke();
+            }
+        });
         input.onEndEdit.AddListener(txt =>
         {
             int cur = getter();
@@ -1819,10 +2025,25 @@ internal sealed partial class CustomGameplayUI
     private void BuildBottomStatusBar(Transform parent)
     {
         var bar = _ui.CreateCard("BottomBar", parent, NativeUguiFactory.ColHeaderBg, null, padH: 12, padV: 6);
-        NativeUguiFactory.SetLayout(bar, minH: 34f);
+        NativeUguiFactory.SetLayout(bar, minH: 36f);
         var row = _ui.CreateHorizontalRow("Row", bar.transform, spacing: 6f);
         _bottomStatusText = _ui.CreateText("Status", row.transform, "", 13f, NativeUguiFactory.ColMuted, wrap: false);
-        NativeUguiFactory.SetLayout(_bottomStatusText.gameObject, minW: 260f, flexW: 1f, minH: 24f);
+        NativeUguiFactory.SetLayout(_bottomStatusText.gameObject, minW: 200f, flexW: 1f, minH: 24f);
+
+        _btnSaveNormalBottom = _ui.CreateButton(
+            "BtnSaveNormalBottom",
+            row.transform,
+            "保存并应用配置",
+            12.5f,
+            NativeUguiFactory.ColGoldBtn,
+            NativeUguiFactory.ColGoldBtnHover,
+            Color.white,
+            () => SaveNormalRulesAsync(autoTriggered: false),
+            borderColor: NativeUguiFactory.ColGold,
+            fontStyle: FontStyles.Bold,
+            padH: 10,
+            padV: 2);
+        NativeUguiFactory.SetLayout(_btnSaveNormalBottom.Root, minW: 136f, prefW: 146f, minH: 26f);
 
         var fpsLbl = _ui.CreateText("FpsLbl", row.transform, "帧率上限:", 12.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
         NativeUguiFactory.SetLayout(fpsLbl.gameObject, minW: 66f, prefW: 70f, minH: 24f);
@@ -2278,21 +2499,27 @@ internal sealed partial class CustomGameplayUI
             _menuRulePillBtn.Root.SetActive(showPill);
         }
 
+        bool dockLeft = IsHudDockedLeft();
+        bool menuCollapsed = IsHudDockCollapsed(isInRun: false);
+        bool inRunCollapsed = IsHudDockCollapsed(isInRun: true);
+        float dockOffsetY = GetHudDockOffsetY();
+        int dockOffsetYBucket = Mathf.RoundToInt(dockOffsetY);
+
         bool tourneyContext = showPill && IsTournamentUiContext();
         if (showPill)
         {
             var targetRules = ResolveHudDisplayRules(tourneyContext);
             var sum = SummarizeRules(targetRules, tourneyContext);
-            string key = $"{tourneyContext}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{_isOpen}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}";
+            string key = $"{tourneyContext}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{_isOpen}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{dockLeft}|{menuCollapsed}|{dockOffsetYBucket}";
             if (force || !string.Equals(_lastPillKey, key, StringComparison.Ordinal))
             {
                 _lastPillKey = key;
-                ApplyDualStatePillVisuals(sum, tourneyContext, hasGlyphs, safeW);
+                ApplyDualStatePillVisuals(sum, tourneyContext, hasGlyphs, safeW, dockLeft, menuCollapsed, dockOffsetY);
             }
         }
 
-        // 1b. 主菜单「分享码」按钮：跟着规则胶囊走（锦标赛大厅不显示，锦标赛不用种子分享）
-        bool showMenuShare = showPill && !tourneyContext;
+        // 1b. 主菜单「分享码」按钮：仅在侧边卡展开时紧贴侧边卡正下方显示（收起或锦标赛大厅时隐藏）
+        bool showMenuShare = showPill && !tourneyContext && !menuCollapsed;
         if (_menuShareBtn != null)
         {
             if (_menuShareBtn.Root.activeSelf != showMenuShare) _menuShareBtn.Root.SetActive(showMenuShare);
@@ -2300,12 +2527,11 @@ internal sealed partial class CustomGameplayUI
             {
                 var pr = (RectTransform)_menuRulePillBtn.Root.transform;
                 var sr = (RectTransform)_menuShareBtn.Root.transform;
-                var want = new Vector2(pr.anchoredPosition.x - pr.sizeDelta.x * 0.5f, pr.anchoredPosition.y - pr.sizeDelta.y - 6f);
-                if ((sr.anchoredPosition - want).sqrMagnitude > 0.25f) sr.anchoredPosition = want;
+                PositionShareButtonUnderSideDock(sr, pr, dockLeft);
             }
         }
 
-        // 2. 局内右上角安全区域规则状态胶囊（紧邻设置齿轮左侧，绝不遮挡齿轮）
+        // 2. 局内侧边贴边停靠规则浮标（默认收起为 44×112 超窄贴边耳标，零遮挡卡牌/商店/技能）
         bool showInRunBadge = inRun && !_isOpen;
         if (_inRunBadgeGo != null && _inRunBadgeGo.activeSelf != showInRunBadge)
         {
@@ -2313,50 +2539,45 @@ internal sealed partial class CustomGameplayUI
         }
 
         bool isTourneyRun = inRun && IsActiveRunTournamentMode();
-        bool inRunBadgeIsCustom = false;
         if (showInRunBadge)
         {
             var sum = SummarizeInRunDisplayRules(isTourneyRun);
-            inRunBadgeIsCustom = sum.IsCustomActive;
-            string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}";
+            string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}|{dockLeft}|{inRunCollapsed}|{dockOffsetYBucket}";
             if (force || !string.Equals(_lastInRunBadgeKey, key, StringComparison.Ordinal))
             {
                 _lastInRunBadgeKey = key;
-                ApplyInRunBadgeVisuals(sum, isTourneyRun, inCombat, hasGlyphs, safeW);
+                ApplyInRunBadgeVisuals(sum, isTourneyRun, inCombat, hasGlyphs, safeW, dockLeft, inRunCollapsed, dockOffsetY);
             }
         }
 
-        // 2b. 局内「分享这局」按钮：贴在规则胶囊正下方，战斗中和锦标赛里不显示
-        bool showRunShare = showInRunBadge && !inCombat && !isTourneyRun;
+        // 2b. 局内「分享这局」按钮：仅在侧边卡展开且非战斗/非锦标赛时紧贴侧边卡正下方显示
+        bool showRunShare = showInRunBadge && !inRunCollapsed && !inCombat && !isTourneyRun;
         if (_inRunShareBtn != null)
         {
             if (_inRunShareBtn.Root.activeSelf != showRunShare) _inRunShareBtn.Root.SetActive(showRunShare);
             if (showRunShare && _inRunBadgeRt != null)
             {
                 var sr = (RectTransform)_inRunShareBtn.Root.transform;
-                var want = new Vector2(_inRunBadgeRt.anchoredPosition.x, _inRunBadgeRt.anchoredPosition.y - _inRunBadgeRt.sizeDelta.y - 6f);
-                if ((sr.anchoredPosition - want).sqrMagnitude > 0.25f) sr.anchoredPosition = want;
+                PositionShareButtonUnderSideDock(sr, _inRunBadgeRt, dockLeft);
             }
         }
 
-        // 动态排布右上角倍速芯片与锦标赛等待横幅的纵向偏移，确保与上方规则胶囊互不重叠
-        float rightStackTopY = showInRunBadge
-            ? (inRunBadgeIsCustom ? -62f : -48f)
-            : -12f;
+        // 规则浮标已迁至屏幕侧边，战斗倍速条与锦标赛等待横幅统一贴右上角设置齿轮旁顶栏（y=-10），不侵入卡牌区
+        const float topBarY = -10f;
         if (_speedChipRt != null)
         {
             var pos = _speedChipRt.anchoredPosition;
-            if (Mathf.Abs(pos.y - rightStackTopY) > 0.5f)
+            if (Mathf.Abs(pos.y - topBarY) > 0.5f)
             {
-                _speedChipRt.anchoredPosition = new Vector2(pos.x, rightStackTopY);
+                _speedChipRt.anchoredPosition = new Vector2(pos.x, topBarY);
             }
         }
         if (_tourneyWaitBannerRt != null)
         {
             var pos = _tourneyWaitBannerRt.anchoredPosition;
-            if (Mathf.Abs(pos.y - rightStackTopY) > 0.5f)
+            if (Mathf.Abs(pos.y - topBarY) > 0.5f)
             {
-                _tourneyWaitBannerRt.anchoredPosition = new Vector2(pos.x, rightStackTopY);
+                _tourneyWaitBannerRt.anchoredPosition = new Vector2(pos.x, topBarY);
             }
         }
 
@@ -2426,7 +2647,8 @@ internal sealed partial class CustomGameplayUI
             if (_hudCanvas.enabled != anyHud) _hudCanvas.enabled = anyHud;
             if (_hudRaycaster != null)
             {
-                bool needHudRay = showPill || (showInRunBadge && !inCombat) || showSpeedChip;
+                // 侧边耳标收起/展开/上下拖动在战斗期间同样可用（战斗时点击主体仍保持屏蔽 F8，不影响战斗操作）
+                bool needHudRay = showPill || showInRunBadge || showSpeedChip;
                 if (_hudRaycaster.enabled != needHudRay) _hudRaycaster.enabled = needHudRay;
             }
         }
@@ -2500,141 +2722,327 @@ internal sealed partial class CustomGameplayUI
         return sum;
     }
 
-    private void ApplyInRunBadgeVisuals(RuleActivationSummary sum, bool isTourneyRun, bool inCombat, bool hasGlyphs, float safeW)
+    private static bool IsHudDockedLeft()
+        => string.Equals(BazaarLauncherPlugin.HudDockSide?.Value, "Left", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsHudDockCollapsed(bool isInRun)
+        => isInRun
+            ? (BazaarLauncherPlugin.HudDockInRunCollapsed?.Value ?? true)
+            : (BazaarLauncherPlugin.HudDockMenuCollapsed?.Value ?? false);
+
+    private static float GetHudDockOffsetY()
+        => Mathf.Clamp(BazaarLauncherPlugin.HudDockOffsetY?.Value ?? 60f, -260f, 260f);
+
+    private void ToggleHudDockSide()
     {
-        if (_inRunBadgeGo == null || _inRunBadgeRt == null) return;
-
-        // 战斗回放中禁用点击透传以免干扰操作；非战斗阶段允许点击直达配置面板
-        bool canClick = !inCombat;
-        if (_inRunBadgeBg != null) _inRunBadgeBg.raycastTarget = canClick;
-        if (_inRunBadgeBtn != null) _inRunBadgeBtn.interactable = canClick;
-
-        // 右上角齿轮占据最右侧 ~110px，中央顶部留给对手事件立绘，胶囊宽度自动限制在半屏安全宽度内
-        float maxAvailW = Mathf.Max(206f, (safeW * 0.5f) - 270f);
-        string modePrefix = isTourneyRun ? "[赛] " : "";
-
-        if (sum.IsCustomActive)
+        if (BazaarLauncherPlugin.HudDockSide != null)
         {
-            float targetW = Mathf.Min(334f, maxAvailW);
-            _inRunBadgeRt.sizeDelta = new Vector2(targetW, 46f);
-            _inRunBadgeRt.anchoredPosition = new Vector2(-132f, -12f);
+            BazaarLauncherPlugin.HudDockSide.Value = IsHudDockedLeft() ? "Right" : "Left";
+        }
+        RefreshHudOverlays(force: true);
+    }
 
-            if (_inRunBadgeBg != null) _inRunBadgeBg.color = Color.white;
-            if (_inRunBadgeBtn != null) ApplyInRunPillButtonColors(_inRunBadgeBtn, ColRuleActiveBg, ColRuleActiveHoverBg);
-            if (_inRunBadgeBorder != null) _inRunBadgeBorder.color = ColRuleActiveBorder;
-            if (_inRunBadgeDot != null)
-            {
-                _inRunBadgeDot.gameObject.SetActive(!hasGlyphs);
-                _inRunBadgeDot.color = ColRuleActiveDot;
-            }
-
-            float textLeft = hasGlyphs ? 12f : 26f;
-            var trt = _inRunBadgeText.rectTransform;
-            trt.anchorMin = new Vector2(0f, 0.46f);
-            trt.anchorMax = new Vector2(1f, 1f);
-            trt.offsetMin = new Vector2(textLeft, 0f);
-            trt.offsetMax = new Vector2(-12f, -3f);
-            _inRunBadgeText.alignment = TextAlignmentOptions.BottomLeft;
-            _inRunBadgeText.fontSize = 13f;
-            _inRunBadgeText.color = ColRuleActiveTitle;
-            _inRunBadgeText.text = hasGlyphs
-                ? $"{modePrefix}● 自定义规则生效 (F8)"
-                : $"{modePrefix}自定义规则生效 (F8)";
-
-            if (_inRunBadgeSubText != null)
-            {
-                var srt = _inRunBadgeSubText.rectTransform;
-                srt.anchorMin = new Vector2(0f, 0f);
-                srt.anchorMax = new Vector2(1f, 0.48f);
-                srt.offsetMin = new Vector2(textLeft, 3f);
-                srt.offsetMax = new Vector2(-12f, 0f);
-                _inRunBadgeSubText.color = ColRuleActiveSub;
-                _inRunBadgeSubText.text = $"已启 {sum.ActiveCount} 项 · {Truncate(sum.SummaryText, 24)}";
-                _inRunBadgeSubText.gameObject.SetActive(true);
-            }
+    private void ToggleHudDockCollapsed(bool isInRun)
+    {
+        if (isInRun)
+        {
+            if (BazaarLauncherPlugin.HudDockInRunCollapsed != null)
+                BazaarLauncherPlugin.HudDockInRunCollapsed.Value = !BazaarLauncherPlugin.HudDockInRunCollapsed.Value;
         }
         else
         {
-            float targetW = Mathf.Min(232f, maxAvailW);
-            _inRunBadgeRt.sizeDelta = new Vector2(targetW, 32f);
-            _inRunBadgeRt.anchoredPosition = new Vector2(-132f, -12f);
+            if (BazaarLauncherPlugin.HudDockMenuCollapsed != null)
+                BazaarLauncherPlugin.HudDockMenuCollapsed.Value = !BazaarLauncherPlugin.HudDockMenuCollapsed.Value;
+        }
+        RefreshHudOverlays(force: true);
+    }
 
-            if (_inRunBadgeBg != null) _inRunBadgeBg.color = Color.white;
-            if (_inRunBadgeBtn != null) ApplyInRunPillButtonColors(_inRunBadgeBtn, ColRuleVanillaBg, ColRuleVanillaHoverBg);
-            if (_inRunBadgeBorder != null) _inRunBadgeBorder.color = ColRuleVanillaBorder;
-            if (_inRunBadgeDot != null)
+    private void OnHudDockOffsetDragged(float newOffsetY, bool commit)
+    {
+        float clamped = Mathf.Clamp(newOffsetY, -260f, 260f);
+        if (commit && BazaarLauncherPlugin.HudDockOffsetY != null)
+        {
+            BazaarLauncherPlugin.HudDockOffsetY.Value = clamped;
+        }
+        bool dockLeft = IsHudDockedLeft();
+        if (_menuRulePillBtn?.Root != null && _menuRulePillBtn.Root.activeSelf)
+        {
+            var pr = (RectTransform)_menuRulePillBtn.Root.transform;
+            pr.anchoredPosition = new Vector2(dockLeft ? 6f : -6f, clamped);
+            if (_menuShareBtn?.Root != null && _menuShareBtn.Root.activeSelf)
             {
-                _inRunBadgeDot.gameObject.SetActive(!hasGlyphs);
-                _inRunBadgeDot.color = ColRuleVanillaDot;
+                PositionShareButtonUnderSideDock((RectTransform)_menuShareBtn.Root.transform, pr, dockLeft);
             }
-
-            float textLeft = hasGlyphs ? 12f : 26f;
-            var trt = _inRunBadgeText.rectTransform;
-            trt.anchorMin = Vector2.zero;
-            trt.anchorMax = Vector2.one;
-            trt.offsetMin = new Vector2(textLeft, 2f);
-            trt.offsetMax = new Vector2(-12f, -2f);
-            _inRunBadgeText.alignment = TextAlignmentOptions.MidlineLeft;
-            _inRunBadgeText.fontSize = 12.5f;
-            _inRunBadgeText.color = ColRuleVanillaTitle;
-            _inRunBadgeText.text = hasGlyphs
-                ? $"{modePrefix}○ 官方标准规则 (F8)"
-                : $"{modePrefix}官方标准规则 (F8)";
-
-            if (_inRunBadgeSubText != null)
+        }
+        if (_inRunBadgeRt != null && _inRunBadgeGo != null && _inRunBadgeGo.activeSelf)
+        {
+            _inRunBadgeRt.anchoredPosition = new Vector2(dockLeft ? 6f : -6f, clamped);
+            if (_inRunShareBtn?.Root != null && _inRunShareBtn.Root.activeSelf)
             {
-                _inRunBadgeSubText.gameObject.SetActive(false);
+                PositionShareButtonUnderSideDock((RectTransform)_inRunShareBtn.Root.transform, _inRunBadgeRt, dockLeft);
+            }
+        }
+        if (commit)
+        {
+            RefreshHudOverlays(force: true);
+        }
+    }
+
+    private static void ApplySideDockAnchor(RectTransform rt, bool dockLeft, float offsetY)
+    {
+        float ax = dockLeft ? 0f : 1f;
+        rt.anchorMin = new Vector2(ax, 0.5f);
+        rt.anchorMax = new Vector2(ax, 0.5f);
+        rt.pivot = new Vector2(ax, 0.5f);
+        rt.anchoredPosition = new Vector2(dockLeft ? 6f : -6f, offsetY);
+    }
+
+    private static void PositionShareButtonUnderSideDock(RectTransform shareRt, RectTransform dockRt, bool dockLeft)
+    {
+        float ax = dockLeft ? 0f : 1f;
+        shareRt.anchorMin = new Vector2(ax, 0.5f);
+        shareRt.anchorMax = new Vector2(ax, 0.5f);
+        shareRt.pivot = new Vector2(ax, 1f);
+        var want = new Vector2(dockLeft ? 6f : -6f, dockRt.anchoredPosition.y - dockRt.sizeDelta.y * 0.5f - 5f);
+        if ((shareRt.anchoredPosition - want).sqrMagnitude > 0.25f)
+        {
+            shareRt.anchoredPosition = want;
+        }
+    }
+
+    private static void LayoutSideDockControls(
+        NativeUguiFactory.ButtonHandle sideBtn,
+        NativeUguiFactory.ButtonHandle toggleBtn,
+        bool dockLeft,
+        bool collapsed)
+    {
+        if (sideBtn != null)
+        {
+            sideBtn.Root.SetActive(!collapsed);
+            if (!collapsed)
+            {
+                sideBtn.Label.text = dockLeft ? "贴右" : "贴左";
+                var sRt = (RectTransform)sideBtn.Root.transform;
+                sRt.anchorMin = new Vector2(1f, 1f);
+                sRt.anchorMax = new Vector2(1f, 1f);
+                sRt.pivot = new Vector2(1f, 1f);
+                sRt.anchoredPosition = new Vector2(-30f, -5f);
+                sRt.sizeDelta = new Vector2(38f, 20f);
+            }
+        }
+
+        if (toggleBtn != null)
+        {
+            var tRt = (RectTransform)toggleBtn.Root.transform;
+            if (collapsed)
+            {
+                toggleBtn.Label.text = dockLeft ? ">" : "<";
+                tRt.anchorMin = new Vector2(0f, 0f);
+                tRt.anchorMax = new Vector2(1f, 0f);
+                tRt.pivot = new Vector2(0.5f, 0f);
+                tRt.anchoredPosition = new Vector2(0f, 3f);
+                tRt.sizeDelta = new Vector2(-8f, 22f);
+            }
+            else
+            {
+                toggleBtn.Label.text = dockLeft ? "<" : ">";
+                tRt.anchorMin = new Vector2(1f, 1f);
+                tRt.anchorMax = new Vector2(1f, 1f);
+                tRt.pivot = new Vector2(1f, 1f);
+                tRt.anchoredPosition = new Vector2(-5f, -5f);
+                tRt.sizeDelta = new Vector2(22f, 20f);
             }
         }
     }
 
-    private void ApplyDualStatePillVisuals(RuleActivationSummary sum, bool isTourney, bool hasGlyphs, float safeW)
+    private void ApplyInRunBadgeVisuals(RuleActivationSummary sum, bool isTourneyRun, bool inCombat, bool hasGlyphs, float safeW, bool dockLeft, bool collapsed, float offsetY)
     {
-        if (_menuRulePillBtn == null) return;
+        if (_inRunBadgeGo == null || _inRunBadgeRt == null) return;
+        _ = hasGlyphs;
 
-        var pillRt = (RectTransform)_menuRulePillBtn.Root.transform;
-        float targetW = Mathf.Clamp(safeW * 0.30f, 340f, 480f);
-        pillRt.sizeDelta = new Vector2(targetW, 54f);
-        pillRt.anchoredPosition = new Vector2(-Mathf.Min(230f, safeW * 0.12f), -12f);
+        // 主体始终开启射线以支持上下拖动与展开/收起；战斗期间 OnInRunRuleBadgeClicked 自动拦截打开弹窗
+        if (_inRunBadgeBg != null) _inRunBadgeBg.raycastTarget = true;
+        if (_inRunBadgeBtn != null) _inRunBadgeBtn.interactable = !inCombat;
 
-        float textLeft = hasGlyphs ? 16f : 38f;
-        var pTitleRt = _menuRulePillBtn.Label.rectTransform;
-        pTitleRt.offsetMin = new Vector2(textLeft, 0f);
-        var pSubRt = _pillSubText.rectTransform;
-        pSubRt.offsetMin = new Vector2(textLeft, 4f);
+        Color bg = sum.IsCustomActive ? ColRuleActiveBg : ColRuleVanillaBg;
+        Color hoverBg = sum.IsCustomActive ? ColRuleActiveHoverBg : ColRuleVanillaHoverBg;
+        Color border = sum.IsCustomActive ? ColRuleActiveBorder : ColRuleVanillaBorder;
+        Color dot = sum.IsCustomActive ? ColRuleActiveDot : ColRuleVanillaDot;
+        Color titleCol = sum.IsCustomActive ? ColRuleActiveTitle : ColRuleVanillaTitle;
+        Color subCol = sum.IsCustomActive ? ColRuleActiveSub : ColRuleVanillaSub;
 
-        string modePrefix = isTourney ? "[锦标赛] " : "";
-        if (sum.IsCustomActive)
+        if (_inRunBadgeBg != null) _inRunBadgeBg.color = Color.white;
+        if (_inRunBadgeBtn != null) ApplyInRunPillButtonColors(_inRunBadgeBtn, bg, hoverBg);
+        if (_inRunBadgeBorder != null) _inRunBadgeBorder.color = border;
+        if (_inRunBadgeDot != null)
         {
-            NativeUguiFactory.ApplyButtonColors(
-                _menuRulePillBtn.Button,
-                ColRuleActiveBg,
-                ColRuleActiveHoverBg);
-            _menuRulePillBtn.Border.color = ColRuleActiveBorder;
-            _pillStatusDot.gameObject.SetActive(!hasGlyphs);
-            _pillStatusDot.color = ColRuleActiveDot;
-            _menuRulePillBtn.Label.color = ColRuleActiveTitle;
-            _menuRulePillBtn.Label.text = hasGlyphs
-                ? $"{modePrefix}● 自定义规则生效 (F8)"
-                : $"{modePrefix}自定义规则生效 (F8)";
-            _pillSubText.color = ColRuleActiveSub;
-            _pillSubText.text = $"已启 {sum.ActiveCount} 项 · {Truncate(sum.SummaryText, 26)} · 点击配置";
+            _inRunBadgeDot.gameObject.SetActive(true);
+            _inRunBadgeDot.color = dot;
+        }
+
+        ApplySideDockAnchor(_inRunBadgeRt, dockLeft, offsetY);
+        LayoutSideDockControls(_inRunSideBtn, _inRunToggleCollapseBtn, dockLeft, collapsed);
+
+        string modePrefix = isTourneyRun ? "[赛]" : "";
+        if (collapsed)
+        {
+            _inRunBadgeRt.sizeDelta = new Vector2(44f, 114f);
+
+            if (_inRunBadgeDot != null)
+            {
+                var drt = _inRunBadgeDot.rectTransform;
+                drt.anchorMin = new Vector2(0.5f, 1f);
+                drt.anchorMax = new Vector2(0.5f, 1f);
+                drt.pivot = new Vector2(0.5f, 0.5f);
+                drt.anchoredPosition = new Vector2(0f, -13f);
+                drt.sizeDelta = new Vector2(10f, 10f);
+            }
+
+            var trt = _inRunBadgeText.rectTransform;
+            trt.anchorMin = Vector2.zero;
+            trt.anchorMax = Vector2.one;
+            trt.offsetMin = new Vector2(2f, 27f);
+            trt.offsetMax = new Vector2(-2f, -22f);
+            _inRunBadgeText.alignment = TextAlignmentOptions.Center;
+            _inRunBadgeText.textWrappingMode = TextWrappingModes.Normal;
+            _inRunBadgeText.fontSize = 12f;
+            _inRunBadgeText.color = titleCol;
+            _inRunBadgeText.text = sum.IsCustomActive
+                ? (isTourneyRun ? $"赛\n规\n{sum.ActiveCount}项" : $"规\n则\n{sum.ActiveCount}项")
+                : (isTourneyRun ? "赛\n规\nF8" : "规\n则\nF8");
+
+            if (_inRunBadgeSubText != null) _inRunBadgeSubText.gameObject.SetActive(false);
         }
         else
         {
-            NativeUguiFactory.ApplyButtonColors(
-                _menuRulePillBtn.Button,
-                ColRuleVanillaBg,
-                ColRuleVanillaHoverBg);
-            _menuRulePillBtn.Border.color = ColRuleVanillaBorder;
-            _pillStatusDot.gameObject.SetActive(!hasGlyphs);
-            _pillStatusDot.color = ColRuleVanillaDot;
-            _menuRulePillBtn.Label.color = ColRuleVanillaTitle;
-            _menuRulePillBtn.Label.text = hasGlyphs
-                ? $"{modePrefix}○ 官方标准规则 (F8)"
-                : $"{modePrefix}官方标准规则 (F8)";
-            _pillSubText.color = ColRuleVanillaSub;
-            _pillSubText.text = "当前使用官方标准规则 · 点击配置自定义选项";
+            float maxCardW = Mathf.Clamp(safeW * 0.16f, 224f, 256f);
+            _inRunBadgeRt.sizeDelta = new Vector2(maxCardW, sum.IsCustomActive ? 86f : 62f);
+
+            if (_inRunBadgeDot != null)
+            {
+                var drt = _inRunBadgeDot.rectTransform;
+                drt.anchorMin = new Vector2(0f, 1f);
+                drt.anchorMax = new Vector2(0f, 1f);
+                drt.pivot = new Vector2(0.5f, 0.5f);
+                drt.anchoredPosition = new Vector2(14f, -16f);
+                drt.sizeDelta = new Vector2(10f, 10f);
+            }
+
+            var trt = _inRunBadgeText.rectTransform;
+            trt.anchorMin = new Vector2(0f, 1f);
+            trt.anchorMax = new Vector2(1f, 1f);
+            trt.pivot = new Vector2(0.5f, 1f);
+            trt.anchoredPosition = Vector2.zero;
+            trt.offsetMin = new Vector2(26f, -30f);
+            trt.offsetMax = new Vector2(-72f, -4f);
+            _inRunBadgeText.alignment = TextAlignmentOptions.MidlineLeft;
+            _inRunBadgeText.textWrappingMode = TextWrappingModes.NoWrap;
+            _inRunBadgeText.fontSize = 13f;
+            _inRunBadgeText.color = titleCol;
+            _inRunBadgeText.text = sum.IsCustomActive
+                ? $"{modePrefix}自定义规则 (F8)"
+                : $"{modePrefix}官方标准 (F8)";
+
+            if (_inRunBadgeSubText != null)
+            {
+                var srt = _inRunBadgeSubText.rectTransform;
+                srt.anchorMin = Vector2.zero;
+                srt.anchorMax = Vector2.one;
+                srt.offsetMin = new Vector2(12f, 6f);
+                srt.offsetMax = new Vector2(-10f, -30f);
+                _inRunBadgeSubText.color = subCol;
+                _inRunBadgeSubText.text = sum.IsCustomActive
+                    ? $"已启 {sum.ActiveCount} 项 · {Truncate(sum.SummaryText, 30)}\n可拖上下 · 点此开 F8"
+                    : "点击打开配置 · 可拖上下调整";
+                _inRunBadgeSubText.gameObject.SetActive(true);
+            }
+        }
+    }
+
+    private void ApplyDualStatePillVisuals(RuleActivationSummary sum, bool isTourney, bool hasGlyphs, float safeW, bool dockLeft, bool collapsed, float offsetY)
+    {
+        if (_menuRulePillBtn == null) return;
+        _ = hasGlyphs;
+
+        var pillRt = (RectTransform)_menuRulePillBtn.Root.transform;
+        ApplySideDockAnchor(pillRt, dockLeft, offsetY);
+        LayoutSideDockControls(_menuSideBtn, _menuToggleCollapseBtn, dockLeft, collapsed);
+
+        Color bg = sum.IsCustomActive ? ColRuleActiveBg : ColRuleVanillaBg;
+        Color hoverBg = sum.IsCustomActive ? ColRuleActiveHoverBg : ColRuleVanillaHoverBg;
+        Color border = sum.IsCustomActive ? ColRuleActiveBorder : ColRuleVanillaBorder;
+        Color dot = sum.IsCustomActive ? ColRuleActiveDot : ColRuleVanillaDot;
+        Color titleCol = sum.IsCustomActive ? ColRuleActiveTitle : ColRuleVanillaTitle;
+        Color subCol = sum.IsCustomActive ? ColRuleActiveSub : ColRuleVanillaSub;
+
+        NativeUguiFactory.ApplyButtonColors(_menuRulePillBtn.Button, bg, hoverBg);
+        _menuRulePillBtn.Border.color = border;
+        _pillStatusDot.gameObject.SetActive(true);
+        _pillStatusDot.color = dot;
+        _menuRulePillBtn.Label.color = titleCol;
+
+        string modePrefix = isTourney ? "[赛]" : "";
+        if (collapsed)
+        {
+            pillRt.sizeDelta = new Vector2(44f, 114f);
+
+            var drt = _pillStatusDot.rectTransform;
+            drt.anchorMin = new Vector2(0.5f, 1f);
+            drt.anchorMax = new Vector2(0.5f, 1f);
+            drt.pivot = new Vector2(0.5f, 0.5f);
+            drt.anchoredPosition = new Vector2(0f, -13f);
+            drt.sizeDelta = new Vector2(10f, 10f);
+
+            var pTitleRt = _menuRulePillBtn.Label.rectTransform;
+            pTitleRt.anchorMin = Vector2.zero;
+            pTitleRt.anchorMax = Vector2.one;
+            pTitleRt.offsetMin = new Vector2(2f, 27f);
+            pTitleRt.offsetMax = new Vector2(-2f, -22f);
+            _menuRulePillBtn.Label.alignment = TextAlignmentOptions.Center;
+            _menuRulePillBtn.Label.textWrappingMode = TextWrappingModes.Normal;
+            _menuRulePillBtn.Label.fontSize = 12f;
+            _menuRulePillBtn.Label.text = sum.IsCustomActive
+                ? (isTourney ? $"赛\n规\n{sum.ActiveCount}项" : $"规\n则\n{sum.ActiveCount}项")
+                : (isTourney ? "赛\n规\nF8" : "规\n则\nF8");
+
+            _pillSubText.gameObject.SetActive(false);
+        }
+        else
+        {
+            float targetW = Mathf.Clamp(safeW * 0.16f, 236f, 268f);
+            pillRt.sizeDelta = new Vector2(targetW, 88f);
+
+            var drt = _pillStatusDot.rectTransform;
+            drt.anchorMin = new Vector2(0f, 1f);
+            drt.anchorMax = new Vector2(0f, 1f);
+            drt.pivot = new Vector2(0.5f, 0.5f);
+            drt.anchoredPosition = new Vector2(14f, -16f);
+            drt.sizeDelta = new Vector2(10f, 10f);
+
+            var pTitleRt = _menuRulePillBtn.Label.rectTransform;
+            pTitleRt.anchorMin = new Vector2(0f, 1f);
+            pTitleRt.anchorMax = new Vector2(1f, 1f);
+            pTitleRt.pivot = new Vector2(0.5f, 1f);
+            pTitleRt.anchoredPosition = Vector2.zero;
+            pTitleRt.offsetMin = new Vector2(26f, -30f);
+            pTitleRt.offsetMax = new Vector2(-72f, -4f);
+            _menuRulePillBtn.Label.alignment = TextAlignmentOptions.MidlineLeft;
+            _menuRulePillBtn.Label.textWrappingMode = TextWrappingModes.NoWrap;
+            _menuRulePillBtn.Label.fontSize = 13.5f;
+            _menuRulePillBtn.Label.text = sum.IsCustomActive
+                ? $"{modePrefix}自定义规则 (F8)"
+                : $"{modePrefix}官方标准 (F8)";
+
+            var pSubRt = _pillSubText.rectTransform;
+            pSubRt.anchorMin = Vector2.zero;
+            pSubRt.anchorMax = Vector2.one;
+            pSubRt.offsetMin = new Vector2(12f, 6f);
+            pSubRt.offsetMax = new Vector2(-10f, -32f);
+            _pillSubText.color = subCol;
+            _pillSubText.text = sum.IsCustomActive
+                ? $"已启 {sum.ActiveCount} 项 · {Truncate(sum.SummaryText, 30)}\n点此配置 · 上下可拖"
+                : "当前官方标准规则\n点此自定义 · 上下可拖";
+            _pillSubText.gameObject.SetActive(true);
         }
     }
 
@@ -2663,7 +3071,6 @@ internal sealed partial class CustomGameplayUI
             layoutDirty |= RefreshArchetypeGrid(_normalArchetypeGrid, _normalRules);
             layoutDirty |= SyncEditorWidgets(_normalWidgets, _normalRules, _normalBuf);
             layoutDirty |= SpRefreshUi();
-            if (_btnSaveNormal != null) _btnSaveNormal.Button.interactable = !_isBusy;
         }
         else if (_activeTab == UiTab.Tournament)
         {
@@ -2675,12 +3082,51 @@ internal sealed partial class CustomGameplayUI
             layoutDirty = true;
         }
 
+        RefreshNormalSaveButtonsVisual();
         RefreshStatusBarUi();
         RefreshFpsPresetButtonsUi();
         if (layoutDirty && _mainScroll?.Content != null)
         {
             LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
         }
+    }
+
+    private void MarkNormalRulesDirtyAndRefresh()
+    {
+        _normalDirty = true;
+        _normalEditSeq++;
+        RefreshNormalSaveButtonsVisual();
+        RefreshSummaryIndicators();
+    }
+
+    private void RefreshNormalSaveButtonsVisual()
+    {
+        bool showBottom = _activeTab == UiTab.Normal;
+        if (_btnSaveNormalBottom?.Root != null && _btnSaveNormalBottom.Root.activeSelf != showBottom)
+        {
+            _btnSaveNormalBottom.Root.SetActive(showBottom);
+        }
+
+        var dirtyBg = new Color(0.76f, 0.42f, 0.08f, 1f);
+        var dirtyHover = new Color(0.88f, 0.50f, 0.12f, 1f);
+        var dirtyBorder = new Color(1.0f, 0.78f, 0.28f, 1f);
+
+        void ApplyBtn(NativeUguiFactory.ButtonHandle btn, bool isDirty, string cleanText, string dirtyText)
+        {
+            if (btn == null) return;
+            btn.Button.interactable = !_isBusy;
+            btn.Label.text = isDirty ? dirtyText : cleanText;
+            NativeUguiFactory.ApplyButtonColors(
+                btn.Button,
+                isDirty ? dirtyBg : NativeUguiFactory.ColGoldBtn,
+                isDirty ? dirtyHover : NativeUguiFactory.ColGoldBtnHover);
+            if (btn.Border != null) btn.Border.color = isDirty ? dirtyBorder : NativeUguiFactory.ColGold;
+        }
+
+        ApplyBtn(_btnSaveNormal, _normalDirty, "保存并应用个人配置", "● 保存未存改动（立即生效）");
+        ApplyBtn(_btnSaveNormalBottom, _normalDirty, "保存并应用配置", "● 保存未存改动");
+        ApplyBtn(_btnSaveLobbyHeader, _lobbyDirty, "保存并广播规则到全房", "● 保存并广播未存改动");
+        ApplyBtn(_btnSaveLobbyBottom, _lobbyDirty, "保存并广播规则到全房", "● 保存并广播未存改动");
     }
 
     private void RefreshSummaryIndicators()
@@ -2690,7 +3136,6 @@ internal sealed partial class CustomGameplayUI
             bool isTourney = _activeTab == UiTab.Tournament;
             var activeRules = isTourney ? _lobbyRules : _normalRules;
             var sum = SummarizeRules(activeRules, isTourney);
-            bool hasGlyphs = HasCircleIndicatorGlyphs();
 
             if (sum.IsCustomActive)
             {
@@ -2698,9 +3143,7 @@ internal sealed partial class CustomGameplayUI
                 _overviewLampBorder.color = ColRuleActiveBorder;
                 _overviewLampDot.color = ColRuleActiveDot;
                 _overviewLampTitle.color = ColRuleActiveTitle;
-                _overviewLampTitle.text = hasGlyphs
-                    ? $"● 自定义规则生效（已开启 {sum.ActiveCount} 项）"
-                    : $"自定义规则生效（已开启 {sum.ActiveCount} 项）";
+                _overviewLampTitle.text = $"自定义规则生效（已开启 {sum.ActiveCount} 项）";
                 _overviewLampDetail.color = ColRuleActiveSub;
                 _overviewLampDetail.text = sum.IsPowerModified
                     ? $"{sum.SummaryText} · 超模局自动隔离"
@@ -2712,9 +3155,7 @@ internal sealed partial class CustomGameplayUI
                 _overviewLampBorder.color = ColRuleVanillaBorder;
                 _overviewLampDot.color = ColRuleVanillaDot;
                 _overviewLampTitle.color = ColRuleVanillaTitle;
-                _overviewLampTitle.text = hasGlyphs
-                    ? "○ 官方标准规则（全部未开启）"
-                    : "官方标准规则（全部未开启）";
+                _overviewLampTitle.text = "官方标准规则（全部未开启）";
                 _overviewLampDetail.color = ColRuleVanillaSub;
                 _overviewLampDetail.text = "未开启任何自定义项 · 对局镜像进公共池";
             }
@@ -2849,16 +3290,20 @@ internal sealed partial class CustomGameplayUI
 
             if (r.StartingItems.Count > 0)
             {
-                sb.AppendLine("- 开局固定物品：" + string.Join("、", r.StartingItems.Select(x => $"{ResolveItemName(x.TemplateId)}({x.Tier})")));
+                sb.AppendLine("- 开局固定物品：" + string.Join("、", r.StartingItems.Select(x =>
+                {
+                    string ench = string.IsNullOrEmpty(x.Enchantment) ? "" : $"·{FindEnchantLabel(x.Enchantment)}";
+                    return $"{ResolveItemName(x.TemplateId)}（{TranslateTierZh(x.Tier)}{ench}）";
+                })));
             }
             if (r.StartingSkills.Count > 0)
             {
-                sb.AppendLine("- 开局固定技能：" + string.Join("、", r.StartingSkills.Select(x => $"{ResolveSkillName(x.TemplateId)}({x.Tier})")));
+                sb.AppendLine("- 开局固定技能：" + string.Join("、", r.StartingSkills.Select(x => $"{ResolveSkillName(x.TemplateId)}（{TranslateTierZh(x.Tier)}）")));
             }
 
             var multDiffs = r.EncounterCategoryMultipliers
                 .Where(kv => Math.Abs(kv.Value - 1.0) > 0.01)
-                .Select(kv => $"{kv.Key}={kv.Value:F1}x")
+                .Select(kv => $"{ResolveEncounterCategoryNameZh(kv.Key)}={kv.Value:F1}x")
                 .ToList();
             if (multDiffs.Count > 0)
             {
@@ -2882,7 +3327,7 @@ internal sealed partial class CustomGameplayUI
             sb.AppendLine();
             sb.AppendLine(LobbyMemberRulesSummaryFormatter.FormatSummary(
                 GetModeDisplayZh(r.SpecialModeId, r.PresetId),
-                r.PresetId,
+                GetPresetDisplayZh(r.PresetId),
                 r.MutatorIds,
                 r.BannedEncounterIds,
                 modStatuses,
@@ -3061,39 +3506,46 @@ internal sealed partial class CustomGameplayUI
         w.SkillHeroOnlyToggle.Toggle.SetIsOnWithoutNotify(buf.SkillHeroFilterOnly);
         if (!w.ItemSearchInput.isFocused) w.ItemSearchInput.SetTextWithoutNotify(buf.ItemSearch ?? "");
         if (!w.SkillSearchInput.isFocused) w.SkillSearchInput.SetTextWithoutNotify(buf.SkillSearch ?? "");
-        w.ItemEnchantLabel.text = Enchantments[Math.Clamp(buf.ItemEnchantIdx, 0, Enchantments.Length - 1)].LabelZh;
+        w.ItemEnchantLabel.text = GetEnchantDisplayZh(buf.ItemEnchantIdx);
+
+        for (int t = 0; t < Tiers.Length; t++)
+        {
+            string tierZh = TranslateTierZh(Tiers[t]);
+            if (w.ItemTierButtons[t]?.Label != null && !string.Equals(w.ItemTierButtons[t].Label.text, tierZh, StringComparison.Ordinal))
+                w.ItemTierButtons[t].Label.text = tierZh;
+            if (w.SkillTierButtons[t]?.Label != null && !string.Equals(w.SkillTierButtons[t].Label.text, tierZh, StringComparison.Ordinal))
+                w.SkillTierButtons[t].Label.text = tierZh;
+        }
+        foreach (var (heroKey, btn) in _toolboxHeroBtns)
+        {
+            string hZh = FormatHeroZh(heroKey);
+            if (btn?.Label != null && !string.Equals(btn.Label.text, hZh, StringComparison.Ordinal))
+                btn.Label.text = hZh;
+        }
 
         RefreshTierButtons(w.ItemTierButtons, buf.ItemTierIdx);
         RefreshTierButtons(w.SkillTierButtons, buf.SkillTierIdx);
 
+        Action onAnyEdited = () =>
+        {
+            if (w.IsTournament) _lobbyDirty = true;
+            else
+            {
+                _normalDirty = true;
+                _normalEditSeq++;
+            }
+            RefreshNormalSaveButtonsVisual();
+            RefreshSummaryIndicators();
+        };
+
         bool changed = false;
-        changed |= RebuildCardMatches(w, isSkill: false, rules, buf, () =>
-        {
-            if (w.IsTournament) _lobbyDirty = true;
-            RefreshSummaryIndicators();
-        });
-        changed |= RebuildCardMatches(w, isSkill: true, rules, buf, () =>
-        {
-            if (w.IsTournament) _lobbyDirty = true;
-            RefreshSummaryIndicators();
-        });
-        changed |= RebuildSelectedCards(w, isSkill: false, rules, () =>
-        {
-            if (w.IsTournament) _lobbyDirty = true;
-            RefreshSummaryIndicators();
-        });
-        changed |= RebuildSelectedCards(w, isSkill: true, rules, () =>
-        {
-            if (w.IsTournament) _lobbyDirty = true;
-            RefreshSummaryIndicators();
-        });
+        changed |= RebuildCardMatches(w, isSkill: false, rules, buf, onAnyEdited);
+        changed |= RebuildCardMatches(w, isSkill: true, rules, buf, onAnyEdited);
+        changed |= RebuildSelectedCards(w, isSkill: false, rules, onAnyEdited);
+        changed |= RebuildSelectedCards(w, isSkill: true, rules, onAnyEdited);
 
         string prevCatFp = w.BuiltCategoriesFingerprint;
-        EnsureMultiplierRowsBuilt(w, w.GetRules, () =>
-        {
-            if (w.IsTournament) _lobbyDirty = true;
-            RefreshSummaryIndicators();
-        });
+        EnsureMultiplierRowsBuilt(w, w.GetRules, onAnyEdited);
         changed |= !string.Equals(prevCatFp, w.BuiltCategoriesFingerprint, StringComparison.Ordinal);
         SyncMultipliersUi(w, rules);
         changed |= SyncWave23AdvancedControlsUi(w, rules);
@@ -3106,7 +3558,13 @@ internal sealed partial class CustomGameplayUI
         var inv = System.Globalization.CultureInfo.InvariantCulture;
 
         if (w.ActiveModePresetLabel != null)
-            w.ActiveModePresetLabel.text = $"{GetModeDisplayZh(rules.SpecialModeId, rules.PresetId)} ({rules.PresetId})";
+        {
+            string modeZh = GetModeDisplayZh(rules.SpecialModeId, rules.PresetId);
+            string presetZh = GetPresetDisplayZh(rules.PresetId);
+            w.ActiveModePresetLabel.text = string.Equals(modeZh, presetZh, StringComparison.Ordinal)
+                ? modeZh
+                : $"{modeZh} · {presetZh}";
+        }
         if (w.ShopHighTierInput != null && !w.ShopHighTierInput.isFocused)
             w.ShopHighTierInput.SetTextWithoutNotify(rules.ShopHighTierBonusPct.ToString("0.#", inv));
         if (w.ShopPriceMultInput != null && !w.ShopPriceMultInput.isFocused)
@@ -3256,29 +3714,37 @@ internal sealed partial class CustomGameplayUI
         {
             var cap = entry;
             var row = _ui.CreateHorizontalRow("Match", container, spacing: 6f);
-            string tag = isSkill ? $"{cap.Hero}/{cap.StartingTier}" : $"{cap.Hero}/{cap.Size}/{cap.StartingTier}";
+            string heroZh = FormatHeroListZh(cap.Hero);
+            string tierZh = TranslateTierZh(cap.StartingTier);
+            string tag = isSkill
+                ? $"{heroZh} · {tierZh}"
+                : $"{heroZh} · {TranslateSizeZh(cap.Size)} · {tierZh}";
             var lbl = _ui.CreateText("Name", row.transform, $"{cap.NameZh} [{tag}]", 13f, NativeUguiFactory.ColCream, wrap: false);
             NativeUguiFactory.SetLayout(lbl.gameObject, flexW: 1f, minH: 24f);
 
             var addBtn = _ui.CreateButton("Add", row.transform, "+ 添加", 12.5f,
                 NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColGold, () =>
                 {
-                    rules.EnsureCollections();
+                    // 关键修复：严禁在按钮闭包里捕获入参 rules！保存/同步后会替换为新 _normalRules 实例，必须每次经 w.GetRules() 取实时对象
+                    var liveRules = w.GetRules();
+                    if (liveRules == null) return;
+                    liveRules.EnsureCollections();
                     if (isSkill)
                     {
                         string selectedTier = Tiers[Math.Clamp(buf.SkillTierIdx, 0, Tiers.Length - 1)];
+                        string selectedTierZh = TranslateTierZh(selectedTier);
                         // P1-44：技能按 TemplateId 去重，避免重复添加同一技能导致客户端 SkillPresentationManager._skillProxyLookup 抛键冲突异常
-                        var existing = rules.StartingSkills.FirstOrDefault(
+                        var existing = liveRules.StartingSkills.FirstOrDefault(
                             s => s != null && string.Equals(s.TemplateId, cap.Id, StringComparison.OrdinalIgnoreCase));
                         if (existing != null)
                         {
                             existing.Tier = selectedTier;
-                            SetStatus($"技能「{cap.NameZh}」已在开局技能列表中，已更新为 {selectedTier} 品质（同技能不可重复添加）。", isError: false);
-                            ShowToastBanner($"已更新开局技能「{cap.NameZh}」为 {selectedTier}（自动去重）");
+                            SetStatus($"技能「{cap.NameZh}」已在开局技能列表中，已更新为 {selectedTierZh} 品质（同技能不可重复添加）。", isError: false);
+                            ShowToastBanner($"已更新开局技能「{cap.NameZh}」为 {selectedTierZh}（自动去重）");
                         }
                         else
                         {
-                            rules.StartingSkills.Add(new StartingSkillRule
+                            liveRules.StartingSkills.Add(new StartingSkillRule
                             {
                                 TemplateId = cap.Id,
                                 Tier = selectedTier,
@@ -3288,14 +3754,14 @@ internal sealed partial class CustomGameplayUI
                     else
                     {
                         string ench = Enchantments[Math.Clamp(buf.ItemEnchantIdx, 0, Enchantments.Length - 1)].Key;
-                        rules.StartingItems.Add(new StartingItemRule
+                        liveRules.StartingItems.Add(new StartingItemRule
                         {
                             TemplateId = cap.Id,
                             Tier = Tiers[Math.Clamp(buf.ItemTierIdx, 0, Tiers.Length - 1)],
                             Enchantment = string.IsNullOrEmpty(ench) ? null : ench,
                         });
                     }
-                    RebuildSelectedCards(w, isSkill, rules, onChanged);
+                    RebuildSelectedCards(w, isSkill, liveRules, onChanged);
                     onChanged?.Invoke();
                     LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
                 }, fontStyle: FontStyles.Bold, padH: 8, padV: 2);
@@ -3339,14 +3805,16 @@ internal sealed partial class CustomGameplayUI
         }
         else
         {
+            int handCap = ResolveInitialHandCapacity(rules);
             int totalItemSlots = 0;
             for (int i = 0; i < rules.StartingItems.Count; i++)
             {
-                totalItemSlots += ResolveItemSlotWidth(rules.StartingItems[i]?.TemplateId);
+                var stItem = rules.StartingItems[i];
+                totalItemSlots += ResolveEffectiveItemSlotWidth(stItem?.TemplateId, stItem?.Enchantment);
             }
-            string itemsHeaderText = FormatStartingItemsHeader(rules.StartingItems.Count, totalItemSlots);
+            string itemsHeaderText = FormatStartingItemsHeader(rules.StartingItems.Count, totalItemSlots, handCap);
 
-            fp = $"{_catalogLoaded}|{rules.StartingItems.Count}|{totalItemSlots}:{string.Join(",", rules.StartingItems.Select(s => $"{s.TemplateId}/{s.Tier}/{s.Enchantment ?? ""}"))}";
+            fp = $"{_catalogLoaded}|{handCap}|{rules.StartingItems.Count}|{totalItemSlots}:{string.Join(",", rules.StartingItems.Select(s => $"{s.TemplateId}/{s.Tier}/{s.Enchantment ?? ""}"))}";
             if (string.Equals(w.BuiltSelectedItemsFingerprint, fp, StringComparison.Ordinal))
             {
                 w.SelectedItemsHeader.text = itemsHeaderText;
@@ -3375,10 +3843,13 @@ internal sealed partial class CustomGameplayUI
                 var rmBtn = _ui.CreateButton("Remove", row.transform, "移除", 12.5f,
                     NativeUguiFactory.ColDangerBg, new Color(0.56f, 0.16f, 0.18f, 1f), NativeUguiFactory.ColCream, () =>
                     {
-                        if (idx >= 0 && idx < rules.StartingSkills.Count)
+                        var liveRules = w.GetRules();
+                        if (liveRules == null) return;
+                        liveRules.EnsureCollections();
+                        if (idx >= 0 && idx < liveRules.StartingSkills.Count)
                         {
-                            rules.StartingSkills.RemoveAt(idx);
-                            RebuildSelectedCards(w, isSkill: true, rules, onChanged);
+                            liveRules.StartingSkills.RemoveAt(idx);
+                            RebuildSelectedCards(w, isSkill: true, liveRules, onChanged);
                             onChanged?.Invoke();
                             LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
                         }
@@ -3388,24 +3859,27 @@ internal sealed partial class CustomGameplayUI
         }
         else
         {
+            int handCap = ResolveInitialHandCapacity(rules);
+            int maxTotalSlots = handCap + 10;
             int totalItemSlots = 0;
             for (int i = 0; i < rules.StartingItems.Count; i++)
             {
-                totalItemSlots += ResolveItemSlotWidth(rules.StartingItems[i]?.TemplateId);
+                var stItem = rules.StartingItems[i];
+                totalItemSlots += ResolveEffectiveItemSlotWidth(stItem?.TemplateId, stItem?.Enchantment);
             }
-            w.SelectedItemsHeader.text = FormatStartingItemsHeader(rules.StartingItems.Count, totalItemSlots);
+            w.SelectedItemsHeader.text = FormatStartingItemsHeader(rules.StartingItems.Count, totalItemSlots, handCap);
             if (rules.StartingItems.Count == 0) return true;
 
-            if (totalItemSlots > 16)
+            if (totalItemSlots > maxTotalSlots)
             {
                 _ui.CreateText("CapWarn", container,
-                    $"提示：已选物品共占 {totalItemSlots} 格，超过 Day 1 最大容量（手牌 6 格 + 背包 10 格 = 16 格），超出部分开局将被服务端丢弃。",
+                    $"提示：已选物品共占 {totalItemSlots} 格，超过开局最大容量（手牌 {handCap} 格 + 背包 10 格 = {maxTotalSlots} 格），超出部分开局将被服务端丢弃。",
                     12f, new Color(1f, 0.48f, 0.44f, 1f), wrap: true);
             }
-            else if (totalItemSlots > 6)
+            else if (totalItemSlots > handCap)
             {
                 _ui.CreateText("CapInfo", container,
-                    $"提示：Day 1 手牌仅解锁 6 格，当前共占 {totalItemSlots} 格，超出 6 格的物品会自动放入背包（需按快捷键或点击右下角打开背包查看/拖动）。",
+                    $"提示：开局手牌解锁 {handCap} 格，当前共占 {totalItemSlots} 格，超出 {handCap} 格的物品会自动放入背包（打开背包可查看/拖动/卖出）。",
                     12f, NativeUguiFactory.ColGold, wrap: true);
             }
 
@@ -3415,19 +3889,24 @@ internal sealed partial class CustomGameplayUI
             {
                 int idx = i;
                 var st = rules.StartingItems[i];
-                int slotW = ResolveItemSlotWidth(st?.TemplateId);
+                int baseSlotW = ResolveItemSlotWidth(st?.TemplateId);
+                int slotW = ResolveEffectiveItemSlotWidth(st?.TemplateId, st?.Enchantment);
+                string slotTag = slotW < baseSlotW ? $"{slotW}格←{baseSlotW}格" : $"{slotW}格";
                 string enchTag = string.IsNullOrEmpty(st.Enchantment) ? "" : $" [{FindEnchantLabel(st.Enchantment)}]";
                 var row = _ui.CreateHorizontalRow("SelItem", container, spacing: 6f);
-                var lbl = _ui.CreateText("Name", row.transform, $"- {ResolveItemName(st.TemplateId)}（{TranslateTierZh(st.Tier)} · {slotW}格）{enchTag}", 13f, NativeUguiFactory.ColGold, wrap: false);
+                var lbl = _ui.CreateText("Name", row.transform, $"- {ResolveItemName(st.TemplateId)}（{TranslateTierZh(st.Tier)} · {slotTag}）{enchTag}", 13f, NativeUguiFactory.ColGold, wrap: false);
                 NativeUguiFactory.SetLayout(lbl.gameObject, flexW: 1f, minH: 24f);
 
                 var rmBtn = _ui.CreateButton("Remove", row.transform, "移除", 12.5f,
                     NativeUguiFactory.ColDangerBg, new Color(0.56f, 0.16f, 0.18f, 1f), NativeUguiFactory.ColCream, () =>
                     {
-                        if (idx >= 0 && idx < rules.StartingItems.Count)
+                        var liveRules = w.GetRules();
+                        if (liveRules == null) return;
+                        liveRules.EnsureCollections();
+                        if (idx >= 0 && idx < liveRules.StartingItems.Count)
                         {
-                            rules.StartingItems.RemoveAt(idx);
-                            RebuildSelectedCards(w, isSkill: false, rules, onChanged);
+                            liveRules.StartingItems.RemoveAt(idx);
+                            RebuildSelectedCards(w, isSkill: false, liveRules, onChanged);
                             onChanged?.Invoke();
                             LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
                         }
@@ -3438,15 +3917,38 @@ internal sealed partial class CustomGameplayUI
         return true;
     }
 
-    private static string FormatStartingItemsHeader(int itemCount, int totalSlots)
+    private static int ResolveInitialHandCapacity(CustomRunRuleSet rules)
     {
+        int cap = 4;
+        if (rules != null)
+        {
+            if (string.Equals(rules.SpecialModeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rules.SpecialModeId, "Sandbox", StringComparison.OrdinalIgnoreCase))
+            {
+                return 10;
+            }
+            if (rules.MutatorIds != null && rules.MutatorIds.Any(m => string.Equals(m, "golden_start", StringComparison.OrdinalIgnoreCase)))
+            {
+                cap = Math.Max(cap, 8);
+            }
+            // 与服务端 RunEngine.ApplyStartingStats + GrantExperienceToList 对齐：每 8 经验升 1 级，2/3/4+ 级分别解锁 6/8/10 格手牌
+            int startLevel = 1 + (Math.Max(0, rules.StartingExperience) / 8);
+            int levelCap = startLevel >= 4 ? 10 : (startLevel == 3 ? 8 : (startLevel == 2 ? 6 : 4));
+            cap = Math.Max(cap, levelCap);
+        }
+        return cap;
+    }
+
+    private static string FormatStartingItemsHeader(int itemCount, int totalSlots, int handCap)
+    {
+        int maxTotal = handCap + 10;
         if (itemCount <= 0)
-            return "开局固定物品（已选 0 件 · Day 1 手牌 6 格 + 背包 10 格）";
-        if (totalSlots > 16)
-            return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/16 格，超出上限将丢弃）";
-        if (totalSlots > 6)
-            return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/16 格，超出 6 格入背包）";
-        return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/16 格）";
+            return $"开局固定物品（已选 0 件 · 开局手牌 {handCap} 格 + 背包 10 格）";
+        if (totalSlots > maxTotal)
+            return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/{maxTotal} 格，超出上限将丢弃）";
+        if (totalSlots > handCap)
+            return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/{maxTotal} 格，超出 {handCap} 格入背包）";
+        return $"开局固定物品（已选 {itemCount} 件 · 占 {totalSlots}/{maxTotal} 格）";
     }
 
     private List<EncounterCategoryEntry> GetActiveCategories()
@@ -3563,6 +4065,7 @@ internal sealed partial class CustomGameplayUI
 
     private void OnMenuPillClicked()
     {
+        if (_menuDockDrag != null && _menuDockDrag.WasRecentlyDragged()) return;
         if (IsTournamentUiContext())
         {
             _activeTab = UiTab.Tournament;
@@ -3572,6 +4075,7 @@ internal sealed partial class CustomGameplayUI
 
     private void OnInRunRuleBadgeClicked()
     {
+        if (_inRunDockDrag != null && _inRunDockDrag.WasRecentlyDragged()) return;
         if (IsInActiveCombatPlayback()) return;
         _activeTab = IsActiveRunTournamentMode() ? UiTab.Tournament : UiTab.Normal;
         ToggleOpen();
@@ -3765,6 +4269,12 @@ internal sealed partial class CustomGameplayUI
         if (w != null && w.IsPersonalSharedCard && !IsOpeningEditableInRun())
         {
             SchedulePersonalTendencySync();
+        }
+        else if (w == _normalArchetypeGrid)
+        {
+            _normalDirty = true;
+            _normalEditSeq++;
+            RefreshNormalSaveButtonsVisual();
         }
         RefreshArchetypeGrid(w, rules);
         RefreshSummaryIndicators();

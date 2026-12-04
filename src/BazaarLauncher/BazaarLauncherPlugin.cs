@@ -15,7 +15,7 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "15.7.2")]
+[BepInPlugin(Guid, "BazaarLauncher", "15.7.3")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
@@ -40,6 +40,12 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
     internal static ConfigEntry<bool> LazyLoadCosmetics;
     internal static ConfigEntry<bool> ReduceHighConcurrencyVfx { get; private set; }
     internal static ConfigEntry<bool> MigratedV12_1Defaults;
+
+    // 侧边设置浮窗停靠配置（默认贴屏幕右侧中段，局内默认收起为超窄耳标，彻底避免遮挡卡牌界面）
+    internal static ConfigEntry<string> HudDockSide;
+    internal static ConfigEntry<bool> HudDockInRunCollapsed;
+    internal static ConfigEntry<bool> HudDockMenuCollapsed;
+    internal static ConfigEntry<float> HudDockOffsetY;
 
     // 诊断与安全配置（默认安全关闭，彻底修复 P0-2 / P1-5）
     internal static ConfigEntry<bool> EnableGameDriver;
@@ -118,7 +124,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.7.2");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.7.3");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
     }
@@ -169,6 +175,15 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             "高并发战斗特效节流开关（降低大场面粒子开销，与 F8 性能设置及 BazaarHub 共享配置键）。");
         MigratedV12_1Defaults = Config.Bind("CustomGameplay", "MigratedV12_1Defaults", false,
             "内部标记：是否已完成 V12.1 野怪多选一与开局倾向默认生效迁移。");
+
+        HudDockSide = Config.Bind("UI", "HudDockSide", "Right",
+            "自定义规则设置浮窗贴边方向：Right（屏幕右侧边缘，默认）或 Left（屏幕左侧边缘）。");
+        HudDockInRunCollapsed = Config.Bind("UI", "HudDockInRunCollapsed", true,
+            "局内设置浮窗是否默认收起为超窄侧边耳标（不遮挡卡牌、技能与商店界面；点击耳标可直接打开 F8 或展开快捷卡片）。");
+        HudDockMenuCollapsed = Config.Bind("UI", "HudDockMenuCollapsed", false,
+            "主菜单设置浮窗是否收起为超窄侧边耳标（默认展开贴右侧边，浏览卡牌图鉴时可一键收起）。");
+        HudDockOffsetY = Config.Bind("UI", "HudDockOffsetY", 60f,
+            "侧边设置浮窗沿屏幕侧边的纵向偏移像素（支持直接按住上下拖动调整）。");
 
         EnableGameDriver = Config.Bind("Diagnostics", "EnableGameDriver", false,
             "是否开启本地 HTTP 自动化驱动控制面（默认关闭保障生产安全；设置环境变量 BAZAAR_DRIVER_ENABLE=1 亦可临时启用）。");

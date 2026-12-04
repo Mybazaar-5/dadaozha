@@ -50,13 +50,13 @@ public sealed class V8PerfPresetsTests
             Assert.True(store.Get(acc.AccountId).MonsterLootChooseOne);
             Assert.False(store.Get(acc.AccountId).IsCustomPowerModified());
 
-            var updated = store.Set(acc.AccountId, new CustomRunRuleSet { SelectedArchetypeMask = ulong.MaxValue, StartingGold = 2000, MonsterLootChooseOne = false });
+            var updated = store.Set(acc.AccountId, new CustomRunRuleSet { SelectedArchetypeMask = ulong.MaxValue, StartingGold = 2_000_000, MonsterLootChooseOne = false });
             Assert.Equal(3, CardArchetypeCatalog.CountBits(updated.SelectedArchetypeMask));
-            Assert.Equal(999, updated.StartingGold);
+            Assert.Equal(1_000_000, updated.StartingGold);
             Assert.False(updated.MonsterLootChooseOne);
 
             var reloaded = new PlayerRuleStore(db).Get(acc.AccountId.ToString("N"));
-            Assert.Equal(999, reloaded.StartingGold);
+            Assert.Equal(1_000_000, reloaded.StartingGold);
             Assert.False(reloaded.MonsterLootChooseOne);
 
             var reset = store.Reset(acc.AccountId);

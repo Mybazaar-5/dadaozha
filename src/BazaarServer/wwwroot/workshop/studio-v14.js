@@ -1593,7 +1593,7 @@
 
   function renderStepInlineControlsHtml(st, hi, si, mSchema) {
     const targetModes = mSchema.targetModes || [{ id: 'Self', nameZh: '自身' }, { id: 'Adjacent', nameZh: '相邻' }, { id: 'AllAllies', nameZh: '全部友军' }, { id: 'OtherAllies', nameZh: '其余友军' }, { id: 'AllEnemies', nameZh: '全部敌军' }];
-    const statuses = mSchema.statuses || [{ id: 'Shield', nameZh: '护盾' }, { id: 'Burn', nameZh: '灼烧' }, { id: 'Poison', nameZh: '剧毒' }, { id: 'Heal', nameZh: '治疗' }, { id: 'Regen', nameZh: '再生' }, { id: 'Haste', nameZh: '加速' }, { id: 'Slow', nameZh: '减速' }, { id: 'Freeze', nameZh: '冻结' }, { id: 'Charge', nameZh: '充能' }];
+    const statuses = mSchema.statuses || [{ id: 'Shield', nameZh: '护盾' }, { id: 'Burn', nameZh: '灼烧' }, { id: 'Poison', nameZh: '剧毒' }, { id: 'Heal', nameZh: '治疗' }, { id: 'Regen', nameZh: '生命再生' }, { id: 'Haste', nameZh: '加速' }, { id: 'Slow', nameZh: '减速' }, { id: 'Freeze', nameZh: '冻结' }, { id: 'Charge', nameZh: '充能' }];
     const syncAttrs = mSchema.syncAttributes || ['Custom_0', 'Custom_1', 'Custom_2', 'Custom_3', 'Custom_4', 'Custom_5', 'Custom_6', 'Custom_7', 'Custom_8'];
     const pAttrs = mSchema.playerAttributes || [{ id: 'HealthMax', nameZh: '生命上限' }, { id: 'PercentDamageReduction', nameZh: '减伤%' }, { id: 'Gold', nameZh: '金币' }];
     const cardAttrs = catalog().attributes || [{ id: 'DamageAmount', nameZh: '伤害' }, { id: 'ShieldApplyAmount', nameZh: '护盾' }, { id: 'PercentCooldownReduction', nameZh: '冷却缩减%' }];

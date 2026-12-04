@@ -337,6 +337,17 @@ internal sealed partial class CustomGameplayUI
         _spBtnSync = SpButton(head.transform, "同步", () => SpFetchContextAsync(manual: true), 70f);
         _spBtnWeb = SpButton(head.transform, "去网页详细编辑", () => SpOpenWebPlanner(null), 150f, gold: true);
 
+        var conceptTip = _ui.CreateText(
+            "ConceptTip",
+            _spCard.transform,
+            "区别：地图种子＝固定商店/事件/野怪；对手方案＝固定每晚 PvP 对手（如100万血木桩）；分享码＝把种子+对手+可选规则打包发给朋友复现。本卡片点完即生效。",
+            11.8f,
+            NativeUguiFactory.ColMuted,
+            FontStyles.Normal,
+            TextAlignmentOptions.TopLeft,
+            wrap: true);
+        NativeUguiFactory.SetLayout(conceptTip.gameObject, minH: 18f);
+
         // 种子行
         var seedRow = _ui.CreateHorizontalRow("SeedRow", _spCard.transform, spacing: 6f);
         var seedLbl = _ui.CreateText("Lbl", seedRow.transform, "种子", 13.5f, NativeUguiFactory.ColCream, FontStyles.Bold, wrap: false);
@@ -1243,10 +1254,10 @@ internal sealed partial class CustomGameplayUI
             var heroRow = _ui.CreateHorizontalRow("Heroes", body, spacing: 4f);
             var hl = _ui.CreateText("Lbl", heroRow.transform, "用哪个英雄打", 13f, NativeUguiFactory.ColMuted, wrap: false);
             NativeUguiFactory.SetLayout(hl.gameObject, minW: 96f, prefW: 96f, minH: 30f);
-            foreach (var (key, zh) in QuickSwitchHeroes)
+            foreach (var (key, _) in QuickSwitchHeroes)
             {
                 string k = key;
-                var hb = SpButton(heroRow.transform, zh, () => { _spExpHero = k; _spExpShort = null; SpRenderExport(); }, 84f, small: true);
+                var hb = SpButton(heroRow.transform, FormatHeroZh(k), () => { _spExpHero = k; _spExpShort = null; SpRenderExport(); }, 84f, small: true);
                 SpToggleVisual(hb, string.Equals(_spExpHero, key, StringComparison.OrdinalIgnoreCase));
             }
             SpLine(body, "同一个种子换英雄打，事件会不一样，所以要说清楚是哪个英雄。", 12f, NativeUguiFactory.ColMuted);
@@ -1701,6 +1712,7 @@ internal sealed partial class CustomGameplayUI
                     if (fullRules != null)
                     {
                         // 玩家勾了「套用分享里的规则」：整份换成服务端合并后的规则
+                        _normalDirty = false;
                         fullRules.NormalizeBounds();
                         _normalRules = fullRules;
                         _normalBuf.SyncFromRules(_normalRules);

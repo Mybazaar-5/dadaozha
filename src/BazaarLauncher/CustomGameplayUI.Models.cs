@@ -178,12 +178,12 @@ internal sealed class CustomRunRuleSet
         EnsureCollections();
         ArchetypeWeightMultiplier = Math.Clamp(ArchetypeWeightMultiplier, 0.0, 10.0);
         ArchetypeMultiMatchCap = Math.Clamp(ArchetypeMultiMatchCap, 0.0, 10.0);
-        // 上限与服务端 CustomRunRuleSet.CloneNormalized 一致：以前这里放得更宽，填了也会被服务端悄悄截断
-        StartingGold = Math.Clamp(StartingGold, 0, 999);
-        StartingIncome = Math.Clamp(StartingIncome, 0, 200);
-        StartingExperience = Math.Clamp(StartingExperience, 0, 500);
-        StartingPrestige = Math.Clamp(StartingPrestige, 1, 100);
-        StartingHealth = Math.Clamp(StartingHealth, 50, 10000);
+        // 上限与服务端 CustomRunRuleSet.CloneNormalized 一致（血量/金币最高 100 万，收入最高 10 万）
+        StartingGold = Math.Clamp(StartingGold, 0, 1_000_000);
+        StartingIncome = Math.Clamp(StartingIncome, 0, 100_000);
+        StartingExperience = Math.Clamp(StartingExperience, 0, 2_000);
+        StartingPrestige = Math.Clamp(StartingPrestige, 1, 999);
+        StartingHealth = Math.Clamp(StartingHealth, 50, 1_000_000);
         PlayerCap = Math.Clamp(PlayerCap, 2, 16);
         EndlessMaxDay = Math.Clamp(EndlessMaxDay, 11, 99);
         CrossHeroOwnHeroBias = Math.Clamp(CrossHeroOwnHeroBias, 0.0, 1.0);
@@ -690,15 +690,38 @@ internal sealed partial class CustomGameplayUI
         return "经典官方";
     }
 
+    internal static string GetPresetDisplayZh(string presetId)
+    {
+        if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "爽玩增强";
+        if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "极限肉鸽";
+        return "纯净官方";
+    }
+
     internal static string TranslateTierZh(string tier)
     {
-        if (string.IsNullOrWhiteSpace(tier)) return "青铜";
-        if (string.Equals(tier, "Bronze", StringComparison.OrdinalIgnoreCase)) return "青铜";
-        if (string.Equals(tier, "Silver", StringComparison.OrdinalIgnoreCase)) return "白银";
-        if (string.Equals(tier, "Gold", StringComparison.OrdinalIgnoreCase)) return "黄金";
-        if (string.Equals(tier, "Diamond", StringComparison.OrdinalIgnoreCase)) return "钻石";
-        if (string.Equals(tier, "Legendary", StringComparison.OrdinalIgnoreCase)) return "传奇";
-        return tier;
+        if (string.IsNullOrWhiteSpace(tier)) return ResolveOfficialZh("Bronze", "青铜");
+        if (string.Equals(tier, "Bronze", StringComparison.OrdinalIgnoreCase)) return ResolveOfficialZh("Bronze", "青铜");
+        if (string.Equals(tier, "Silver", StringComparison.OrdinalIgnoreCase)) return ResolveOfficialZh("Silver", "白银");
+        if (string.Equals(tier, "Gold", StringComparison.OrdinalIgnoreCase)) return ResolveOfficialZh("Gold", "黄金");
+        if (string.Equals(tier, "Diamond", StringComparison.OrdinalIgnoreCase)) return ResolveOfficialZh("Diamond", "钻石");
+        if (string.Equals(tier, "Legendary", StringComparison.OrdinalIgnoreCase)) return ResolveOfficialZh("Legendary", "传奇");
+        return ResolveOfficialZh(tier, tier);
+    }
+
+    internal static string TranslateSizeZh(string size)
+    {
+        if (string.IsNullOrWhiteSpace(size)) return ResolveOfficialZh("Small", "小型");
+        if (string.Equals(size, "Small", StringComparison.OrdinalIgnoreCase)) return ResolveOfficialZh("Small", "小型");
+        if (string.Equals(size, "Medium", StringComparison.OrdinalIgnoreCase)) return ResolveOfficialZh("Medium", "中型");
+        if (string.Equals(size, "Large", StringComparison.OrdinalIgnoreCase)) return ResolveOfficialZh("Large", "大型");
+        return ResolveOfficialZh(size, size);
+    }
+
+    internal static string TranslateCardTypeZh(string cardType)
+    {
+        if (string.Equals(cardType, "Item", StringComparison.OrdinalIgnoreCase)) return "物品";
+        if (string.Equals(cardType, "Skill", StringComparison.OrdinalIgnoreCase)) return "技能";
+        return string.IsNullOrWhiteSpace(cardType) ? "卡牌" : cardType;
     }
 
     internal static RuleActivationSummary SummarizeRules(CustomRunRuleSet rules, bool isTournament)
@@ -816,25 +839,26 @@ internal sealed partial class CustomGameplayUI
         ("tournament", "锦标赛冠军榜"),
     };
 
+    // 兜底译名严格对齐官方 zh-CN.bytes；运行时优先通过 ResolveOfficialZh 实时查游戏内 LocalizationService 预载表自动同步官方更新
     private static readonly (string Key, string LabelZh)[] Enchantments =
     {
         ("", "无附魔"),
         ("Fiery", "炽焰"),
-        ("Toxic", "剧毒"),
+        ("Toxic", "毒素"),
         ("Shielded", "护盾"),
         ("Heavy", "沉重"),
-        ("Icy", "冰霜"),
-        ("Turbo", "极速"),
-        ("Restorative", "治愈"),
+        ("Icy", "寒冰"),
+        ("Turbo", "疾速"),
+        ("Restorative", "回复"),
         ("Deadly", "致命"),
         ("Golden", "黄金"),
-        ("Radiant", "辉光"),
-        ("Obsidian", "黑曜"),
-        ("Shiny", "闪耀"),
-        ("Mossy", "青苔"),
-        ("Mystical", "秘法"),
-        ("Ethereal", "虚灵"),
-        ("Tiny", "微型"),
+        ("Radiant", "辉耀"),
+        ("Obsidian", "黑曜石"),
+        ("Shiny", "闪亮"),
+        ("Mossy", "长青"),
+        ("Mystical", "神秘"),
+        ("Ethereal", "空灵"),
+        ("Tiny", "迷你"),
     };
 
     private static readonly (string Key, string ShortZh)[] QuickSwitchHeroes =
@@ -844,7 +868,7 @@ internal sealed partial class CustomGameplayUI
         ("Dooley", "杜利"),
         ("Mak", "马克"),
         ("Jules", "朱尔斯"),
-        ("Stelle", "斯黛拉"),
+        ("Stelle", "斯黛尔"),
         ("Karnok", "卡诺克"),
         ("Hero8", "双龙"),
     };
@@ -855,12 +879,35 @@ internal sealed partial class CustomGameplayUI
         ["Pygmalien"] = "皮格马利翁",
         ["Dooley"] = "杜利",
         ["Mak"] = "马克",
-        ["Stelle"] = "斯黛拉",
+        ["Stelle"] = "斯黛尔",
         ["Jules"] = "朱尔斯",
         ["Karnok"] = "卡诺克",
         ["Hero8"] = "双龙",
         ["Common"] = "通用",
     };
+
+    /// <summary>
+    /// 优先从游戏运行期预载的官方 zh-CN.bytes 词库查中文译名；仅当词库尚未就绪或官方未收录该键（如 Hero8 / Common）时回退静态兜底表。
+    /// </summary>
+    internal static string ResolveOfficialZh(string englishKey, string fallbackZh)
+    {
+        if (!string.IsNullOrEmpty(englishKey)
+            && Modules.VanillaRuntimeHotpathPatches.TryLookupOfficialTranslation(englishKey, out string official)
+            && !string.IsNullOrWhiteSpace(official))
+        {
+            return official;
+        }
+        return fallbackZh;
+    }
+
+    internal static string GetEnchantDisplayZh(int index)
+    {
+        int clamped = Math.Clamp(index, 0, Enchantments.Length - 1);
+        var entry = Enchantments[clamped];
+        return string.IsNullOrEmpty(entry.Key)
+            ? entry.LabelZh
+            : ResolveOfficialZh(entry.Key, entry.LabelZh);
+    }
 
     private static readonly List<EncounterCategoryEntry> FallbackEncounterCategories = new()
     {

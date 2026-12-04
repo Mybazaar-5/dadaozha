@@ -20,7 +20,7 @@ public static class PvpNameplateFormatter
         ["Pygmalien"] = "皮格马利翁",
         ["Dooley"] = "杜利",
         ["Mak"] = "马克",
-        ["Stelle"] = "斯黛拉",
+        ["Stelle"] = "斯黛尔",
         ["Jules"] = "朱尔斯",
         ["Karnok"] = "卡诺克",
         ["The Dragons"] = "双龙",
@@ -54,7 +54,7 @@ public static class PvpNameplateFormatter
         ["Diamond"] = "钻石",
         ["Legend"] = "传奇",
         ["Legendary"] = "传奇",
-        ["Apprentice Merchant"] = "见习商人",
+        ["Apprentice Merchant"] = "商人学徒",
         ["Wandering"] = "流浪旅商",
         ["Seasoned"] = "老练商贾",
         ["Gilded"] = "鎏金商豪",
@@ -228,13 +228,13 @@ public static class PvpNameplateFormatter
 
         if (string.IsNullOrWhiteSpace(rawLabel))
         {
-            return "见习商人";
+            return "商人学徒";
         }
 
         string cleaned = StripTrailingKnownNoiseParens(rawLabel.Trim());
         if (string.IsNullOrWhiteSpace(cleaned))
         {
-            return "见习商人";
+            return "商人学徒";
         }
 
         if (TitleAndRankExactZhMap.TryGetValue(cleaned, out string exactZh))

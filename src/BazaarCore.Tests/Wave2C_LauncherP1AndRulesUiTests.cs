@@ -306,4 +306,52 @@ public sealed class Wave2C_LauncherP1AndRulesUiTests : IClassFixture<Wave2CLaunc
         })!;
         Assert.False(fallback);
     }
+
+    [Fact]
+    public void CustomRulesUi_MillionCaps_HighExpHandCapacity_AndStaleClosureGuard()
+    {
+        // 1. 客户端 CustomRunRuleSet.NormalizeBounds 支持 100 万血/金币、10 万收入、2000 经验、999 声望
+        Type rulesType = _fx.LauncherAssembly.GetType("BazaarLauncher.CustomRunRuleSet", throwOnError: true)!;
+        object rules = Activator.CreateInstance(rulesType)!;
+        rulesType.GetProperty("StartingHealth")!.SetValue(rules, 1_000_000);
+        rulesType.GetProperty("StartingGold")!.SetValue(rules, 1_000_000);
+        rulesType.GetProperty("StartingIncome")!.SetValue(rules, 100_000);
+        rulesType.GetProperty("StartingExperience")!.SetValue(rules, 2_000);
+        rulesType.GetProperty("StartingPrestige")!.SetValue(rules, 999);
+        MethodInfo normalize = rulesType.GetMethod("NormalizeBounds", BindingFlags.Public | BindingFlags.Instance)!;
+        normalize.Invoke(rules, null);
+        Assert.Equal(1_000_000, rulesType.GetProperty("StartingHealth")!.GetValue(rules));
+        Assert.Equal(1_000_000, rulesType.GetProperty("StartingGold")!.GetValue(rules));
+        Assert.Equal(100_000, rulesType.GetProperty("StartingIncome")!.GetValue(rules));
+        Assert.Equal(2_000, rulesType.GetProperty("StartingExperience")!.GetValue(rules));
+        Assert.Equal(999, rulesType.GetProperty("StartingPrestige")!.GetValue(rules));
+
+        // 2. 高初始经验实时推算开局手牌槽位容量（2->4, 8->6, 16->8, 24->10, 40->10, SandboxLab->10）
+        Type uiType = _fx.LauncherAssembly.GetType("BazaarLauncher.CustomGameplayUI", throwOnError: true)!;
+        MethodInfo? resolveCap = uiType.GetMethod("ResolveInitialHandCapacity", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(resolveCap);
+
+        int CapFor(int exp, string mode = "Standard", params string[] muts)
+        {
+            object r = Activator.CreateInstance(rulesType)!;
+            rulesType.GetProperty("StartingExperience")!.SetValue(r, exp);
+            rulesType.GetProperty("SpecialModeId")!.SetValue(r, mode);
+            rulesType.GetProperty("MutatorIds")!.SetValue(r, new List<string>(muts));
+            return (int)resolveCap!.Invoke(null, new object?[] { r })!;
+        }
+
+        Assert.Equal(4, CapFor(2));
+        Assert.Equal(6, CapFor(8));
+        Assert.Equal(8, CapFor(16));
+        Assert.Equal(10, CapFor(24));
+        Assert.Equal(10, CapFor(40));
+        Assert.Equal(8, CapFor(2, "Standard", "golden_start"));
+        Assert.Equal(10, CapFor(2, "SandboxLab"));
+
+        // 3. 静态防回归守卫：RebuildCardMatches / RebuildSelectedCards 禁止捕获旧 rules 引用，BuildStatCell 禁止硬编码 6 位限制
+        string panelsSrc = File.ReadAllText(Path.Combine(TestDataLocator.ResolveRepoRoot(), "src", "BazaarLauncher", "CustomGameplayUI.Panels.cs"));
+        Assert.Contains("var liveRules = w.GetRules();", panelsSrc);
+        Assert.Contains("int charLimit = Math.Max(6,", panelsSrc);
+        Assert.DoesNotContain("CreateInputField(\"Val\", row.transform, \"\", getter().ToString(), 14f, 6,", panelsSrc);
+    }
 }

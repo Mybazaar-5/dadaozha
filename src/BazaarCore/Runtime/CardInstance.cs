@@ -1013,6 +1013,14 @@ public sealed class CardInstance
                 _enchantmentAuras.Add(au);
             }
         }
+        else if (string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+        {
+            // 官方 GameData.db 的 Template.Enchantments 字典不含 "Tiny" 键；
+            // 若调用方以 Enchantment="Tiny" 构造/附魔物品，兜底写入 BaseAttributes["Tiny"]=1，确保 IsTiny/EffectiveSize/SlotWidth 一致缩格生效。
+            if (!BaseAttributes.TryGetValue("Tiny", out double existingTiny) || existingTiny < 1)
+                BaseAttributes["Tiny"] = 1;
+        }
 
         // 叠加已完成 Quest 奖励（兼容永久完成与战中限时完成，兼容直接 Attributes 与按 Tier 缩放的 Reward.Tiers）
         if (Template.Quests != null && (CompletedQuests.Count > 0 || CombatCompletedQuests.Count > 0))

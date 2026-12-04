@@ -1,12 +1,16 @@
+using System.Reflection;
 using System.Text.Json;
 using BazaarCore.Combat;
 using BazaarCore.Models;
 using BazaarCore.Runtime;
 using BazaarCore.Tests.TestInfrastructure;
 using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Domain.Runs;
+using BazaarServer.Accounts;
 using BazaarServer.Data;
 using BazaarServer.Game;
 using BazaarServer.Planner;
+using BazaarServer.Storage;
 
 namespace BazaarCore.Tests;
 
@@ -350,5 +354,252 @@ public sealed class GhostHeroParamsTests : IClassFixture<SharedGameDataFixture>
         Assert.Equal(95, back.Gold);
         Assert.Equal(28, back.Income);
         Assert.Equal(15, back.PercentDamageReduction);
+    }
+
+    [Fact]
+    public void GhostLineupStore_SaveLineupCaptureAndRunEngineCombat_PreserveAllEightHeroParams()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "bazaar_hero_params_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var db = new Persistence(Path.Combine(tempRoot, "state.db"));
+            var ruleStore = new PlayerRuleStore(db);
+            var repo = _fx.Repo;
+            var pool = _fx.CreateIsolatedCardPool();
+            var monsters = _fx.CreateMonstersCopy();
+            var lineupStore = new GhostLineupStore(db, ruleStore, repo, pool, monsters, _fx.ArchetypeIndex);
+
+            var weaponProbe = FindPureDamageWeapon(repo, requireZeroCrit: false);
+            Assert.NotNull(weaponProbe);
+            int wWidth = weaponProbe!.Template.CardSize switch { CardSize.Large => 3, CardSize.Medium => 2, _ => 1 };
+
+            string accountId = Guid.NewGuid().ToString("D");
+            string day1Json = JsonSerializer.Serialize(new
+            {
+                day = 1,
+                hero = "Vanessa",
+                displayName = "百万再生木桩",
+                level = 5,
+                healthMax = 1_000_000,
+                healthRegen = 250,
+                shield = 800,
+                gold = 500,
+                income = 0,
+                critChance = 45,
+                percentDamageReduction = 30,
+                burn = 18,
+                poison = 12,
+                prestige = 19,
+                wins = 7,
+                losses = 2,
+                items = new[]
+                {
+                    new
+                    {
+                        slot = 0,
+                        width = wWidth,
+                        templateId = weaponProbe.Template.Id,
+                        internalName = weaponProbe.Template.InternalName,
+                        tier = weaponProbe.Tier.ToString(),
+                    }
+                },
+                skills = Array.Empty<object>(),
+            });
+            string day2Json = JsonSerializer.Serialize(new
+            {
+                day = 2,
+                hero = "Pygmalien",
+                level = 6,
+                healthMax = 2500,
+                healthRegen = 90,
+                shield = 300,
+                gold = 120,
+                income = 66,
+                critChance = 20,
+                percentDamageReduction = 15,
+                burn = 5,
+                poison = 4,
+                prestige = 20,
+                wins = 1,
+                losses = 0,
+                items = Array.Empty<object>(),
+                skills = Array.Empty<object>(),
+            });
+
+            using var d1Doc = JsonDocument.Parse(day1Json);
+            using var d2Doc = JsonDocument.Parse(day2Json);
+            var saveRes = lineupStore.SaveLineup(
+                accountId,
+                lineupId: null,
+                name: "全英雄参数回归",
+                description: "验证 NormalizeLineupBoard 不再丢弃 8 项英雄参数",
+                selectedModIds: null,
+                days: new Dictionary<string, JsonElement>
+                {
+                    ["1"] = d1Doc.RootElement.Clone(),
+                    ["2"] = d2Doc.RootElement.Clone(),
+                });
+            Assert.True(saveRes.Ok, saveRes.ErrorMessage ?? string.Join(";", saveRes.Details?.Select(x => x.MessageZh) ?? Array.Empty<string>()));
+            Assert.NotNull(saveRes.Data);
+
+            // 1) 重新从 SQLite 读回，8 项英雄参数必须 100% 留存
+            var reloaded = lineupStore.GetLineup(accountId, saveRes.Data!.LineupId);
+            Assert.NotNull(reloaded);
+            var savedD1 = reloaded!.Days[1];
+            Assert.Equal(1_000_000, savedD1.HealthMax);
+            Assert.Equal(250, savedD1.HealthRegen);
+            Assert.Equal(800, savedD1.Shield);
+            Assert.Equal(500, savedD1.Gold);
+            Assert.Equal(0, savedD1.Income);
+            Assert.Equal(45, savedD1.CritChance);
+            Assert.Equal(30, savedD1.PercentDamageReduction);
+            Assert.Equal(18, savedD1.Burn);
+            Assert.Equal(12, savedD1.Poison);
+
+            var savedD2 = reloaded.Days[2];
+            Assert.Equal(90, savedD2.HealthRegen);
+            Assert.Equal(66, savedD2.Income);
+
+            // 2) CaptureDayBoard 同样必须保留全部 8 项英雄参数
+            var capRes = lineupStore.CaptureDayBoard(
+                accountId,
+                lineupId: saveRes.Data.LineupId,
+                newLineupName: null,
+                targetDay: 3,
+                rawBoard: savedD1,
+                sourceType: "faced",
+                selectedModIds: null);
+            Assert.True(capRes.Ok, capRes.ErrorMessage);
+            var reloadedAfterCap = lineupStore.GetLineup(accountId, saveRes.Data.LineupId);
+            var capturedD3 = reloadedAfterCap!.Days[3];
+            Assert.Equal(250, capturedD3.HealthRegen);
+            Assert.Equal(800, capturedD3.Shield);
+            Assert.Equal(500, capturedD3.Gold);
+            Assert.Equal(0, capturedD3.Income);
+            Assert.Equal(45, capturedD3.CritChance);
+            Assert.Equal(30, capturedD3.PercentDamageReduction);
+            Assert.Equal(18, capturedD3.Burn);
+            Assert.Equal(12, capturedD3.Poison);
+
+            // 3) 端到端进入 RunEngine：锁定剧本 → Hour 6 预览 → 真实 PvP 开战 CombatSpawnSim 全部透传
+            var run = new RunState
+            {
+                RunId = "run_hero_e2e_" + Guid.NewGuid().ToString("N")[..8],
+                AccountId = accountId,
+                Username = "HeroParamTester",
+                Hero = EHero.Vanessa,
+                PlayMode = EPlayMode.Unranked,
+                GameModeId = pool.DefaultGameModeId,
+                CustomRules = new CustomRunRuleSet
+                {
+                    GhostOpponentMode = EGhostOpponentMode.FixedLineup,
+                    SelectedGhostLineupId = saveRes.Data.LineupId,
+                },
+            };
+            var engine = new RunEngine(
+                run, pool, monsters, _fx.LevelUps, _fx.Mode, repo, _fx.Ghosts,
+                archetypeIndex: _fx.ArchetypeIndex, db: db);
+            engine.StartRun();
+
+            run.Day = 1;
+            run.Hour = 6;
+            run.State = ERunState.Choice;
+            run.PendingPvpGhost = null;
+
+            var previewMi = typeof(RunEngine).GetMethod("EnsurePendingHour6PvpOpponentLocked", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            previewMi.Invoke(engine, new object?[] { null });
+            Assert.Equal(1_000_000, run.OpponentAttributes[EPlayerAttributeType.HealthMax]);
+            Assert.Equal(250, run.OpponentAttributes[EPlayerAttributeType.HealthRegen]);
+            Assert.Equal(800, run.OpponentAttributes[EPlayerAttributeType.Shield]);
+            Assert.Equal(500, run.OpponentAttributes[EPlayerAttributeType.Gold]);
+            Assert.Equal(0, run.OpponentAttributes[EPlayerAttributeType.Income]);
+            Assert.Equal(18, run.OpponentAttributes[EPlayerAttributeType.Burn]);
+            Assert.Equal(12, run.OpponentAttributes[EPlayerAttributeType.Poison]);
+            Assert.Equal(30, run.OpponentAttributes[EPlayerAttributeType.PercentDamageReduction]);
+
+            var pvpTpl = pool.Get(ShopEngine.Hour6PvpCardId);
+            var combatOutcome = new RunEngine.Outcome();
+            var combatMi = typeof(RunEngine).GetMethod("RunRealCombatSequence", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            combatMi.Invoke(engine, new object?[] { combatOutcome, pvpTpl, true });
+
+            Assert.NotNull(combatOutcome.CombatSpawnSim?.Opponent?.Attributes);
+            var oppAttrs = combatOutcome.CombatSpawnSim!.Opponent!.Attributes;
+            Assert.Equal(1_000_000, oppAttrs[EPlayerAttributeType.HealthMax]);
+            Assert.Equal(250, oppAttrs[EPlayerAttributeType.HealthRegen]);
+            Assert.Equal(800, oppAttrs[EPlayerAttributeType.Shield]);
+            Assert.Equal(500, oppAttrs[EPlayerAttributeType.Gold]);
+            Assert.Equal(0, oppAttrs[EPlayerAttributeType.Income]);
+            Assert.Equal(18, oppAttrs[EPlayerAttributeType.Burn]);
+            Assert.Equal(12, oppAttrs[EPlayerAttributeType.Poison]);
+            Assert.Equal(30, oppAttrs[EPlayerAttributeType.PercentDamageReduction]);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void CustomStartingStatCaps_AllowMillionHpAndGold_EndToEnd()
+    {
+        var high = new CustomRunRuleSet
+        {
+            StartingHealth = 1_000_000,
+            StartingGold = 1_000_000,
+            StartingIncome = 100_000,
+            StartingExperience = 2_000,
+            StartingPrestige = 999,
+        }.CloneNormalized();
+
+        Assert.Equal(1_000_000, high.StartingHealth);
+        Assert.Equal(1_000_000, high.StartingGold);
+        Assert.Equal(100_000, high.StartingIncome);
+        Assert.Equal(2_000, high.StartingExperience);
+        Assert.Equal(999, high.StartingPrestige);
+
+        var overflow = new CustomRunRuleSet
+        {
+            StartingHealth = 9_999_999,
+            StartingGold = 9_999_999,
+            StartingIncome = 999_999,
+            StartingExperience = 99_999,
+            StartingPrestige = 9_999,
+        }.CloneNormalized();
+
+        Assert.Equal(1_000_000, overflow.StartingHealth);
+        Assert.Equal(1_000_000, overflow.StartingGold);
+        Assert.Equal(100_000, overflow.StartingIncome);
+        Assert.Equal(2_000, overflow.StartingExperience);
+        Assert.Equal(999, overflow.StartingPrestige);
+
+        // 真实进局开局（即使叠加 DoubleEconomy 词条也不应被旧 10000 / 9999 / 999 截断或溢出）
+        var pool = _fx.CreateIsolatedCardPool();
+        var run = new RunState
+        {
+            RunId = "run_million_caps",
+            AccountId = "acc_million_caps",
+            Username = "MillionTester",
+            Hero = EHero.Vanessa,
+            PlayMode = EPlayMode.Unranked,
+            GameModeId = pool.DefaultGameModeId,
+            CustomRules = new CustomRunRuleSet
+            {
+                StartingHealth = 1_000_000,
+                StartingGold = 750_000,
+                StartingIncome = 80_000,
+                StartingExperience = 2,
+                StartingPrestige = 500,
+                MutatorIds = new List<string> { MutatorCatalog.DoubleEconomy },
+            },
+        };
+        var engine = new RunEngine(run, pool, _fx.CreateMonstersCopy(), _fx.LevelUps, _fx.Mode, _fx.Repo, _fx.Ghosts, archetypeIndex: _fx.ArchetypeIndex);
+        engine.StartRun();
+
+        Assert.Equal(1_000_000, run.PlayerAttributes[EPlayerAttributeType.HealthMax]);
+        Assert.Equal(1_000_000, run.PlayerAttributes[EPlayerAttributeType.Health]);
+        Assert.Equal(1_000_000, run.PlayerAttributes[EPlayerAttributeType.Gold]);
+        Assert.Equal(100_000, run.PlayerAttributes[EPlayerAttributeType.Income]);
+        Assert.Equal(500, run.PlayerAttributes[EPlayerAttributeType.Prestige]);
     }
 }

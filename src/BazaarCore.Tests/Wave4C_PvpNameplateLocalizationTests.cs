@@ -60,7 +60,7 @@ public sealed class Wave4C_PvpNameplateLocalizationTests : IClassFixture<Wave2CL
     [InlineData("Pygmalien (Strong)", "皮格马利翁")]
     [InlineData("Dooley (MetaBoss)", "杜利")]
     [InlineData("Mak (Weak)", "马克")]
-    [InlineData("Stelle (Normal)", "斯黛拉")]
+    [InlineData("Stelle (Normal)", "斯黛尔")]
     [InlineData("Jules (Normal)", "朱尔斯")]
     [InlineData("Karnok (Normal)", "卡诺克")]
     [InlineData("The Dragons (Normal)", "双龙")]
@@ -139,7 +139,7 @@ public sealed class Wave4C_PvpNameplateLocalizationTests : IClassFixture<Wave2CL
     [InlineData("Wandering", "流浪旅商")]
     [InlineData("Seasoned", "老练商贾")]
     [InlineData("Gilded", "鎏金商豪")]
-    [InlineData("Apprentice Merchant", "见习商人")]
+    [InlineData("Apprentice Merchant", "商人学徒")]
     [InlineData("Wandering Challenger", "流浪挑战者")]
     [InlineData("Seasoned Trader", "老练商贾")]
     [InlineData("Gilded Merchant", "鎏金商豪")]
@@ -147,8 +147,8 @@ public sealed class Wave4C_PvpNameplateLocalizationTests : IClassFixture<Wave2CL
     [InlineData("Legendary Champion", "传奇冠军")]
     [InlineData("Legendary of the Bazaar", "大巴扎传奇")]
     [InlineData("Gold (Normal)", "黄金")]
-    [InlineData("", "见习商人")]
-    [InlineData("   ", "见习商人")]
+    [InlineData("", "商人学徒")]
+    [InlineData("   ", "商人学徒")]
     [InlineData("传奇冠军", "传奇冠军")]
     public void FormatTitleOrRankLabel_ChineseLocale_EliminatesEnglishRanksAndTitles(string raw, string expected)
     {

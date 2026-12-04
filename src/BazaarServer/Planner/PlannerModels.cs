@@ -289,7 +289,7 @@ public static class PlannerCatalogConstants
         ("Dooley", "杜利"),
         ("Mak", "马克"),
         ("Jules", "朱尔斯"),
-        ("Stelle", "斯黛拉"),
+        ("Stelle", "斯黛尔"),
         ("Karnok", "卡诺克"),
         ("Hero8", "双龙"),
     };
@@ -323,7 +323,7 @@ public static class PlannerCatalogConstants
             ["HealAmount"] = "治疗",
             ["BurnApplyAmount"] = "灼烧",
             ["PoisonApplyAmount"] = "剧毒",
-            ["RegenApplyAmount"] = "回复",
+            ["RegenApplyAmount"] = "生命再生",
             ["CritChance"] = "暴击率%",
             ["CooldownMax"] = "冷却(毫秒)",
         };
@@ -335,7 +335,7 @@ public static class PlannerCatalogConstants
     /// <summary>编排台允许通过 editedToggles 显式开关的非频率状态属性规则（按 UI 展示顺序）。</summary>
     public static IReadOnlyList<PlannerToggleRuleDto> EditableToggleRules { get; } = new[]
     {
-        new PlannerToggleRuleDto { Key = "Tiny",            LabelZh = "微型（缩小 1 格）", OnValue = 1,   Scope = "nonSmallItem" },
+        new PlannerToggleRuleDto { Key = "Tiny",            LabelZh = "迷你（缩小 1 格）", OnValue = 1,   Scope = "nonSmallItem" },
         new PlannerToggleRuleDto { Key = "Lifesteal",       LabelZh = "吸血",             OnValue = 100, Scope = "item" },
         new PlannerToggleRuleDto { Key = "Flying",          LabelZh = "开局飞行",         OnValue = 1,   Scope = "item" },
         new PlannerToggleRuleDto { Key = "DestroyImmunity", LabelZh = "不可摧毁",         OnValue = 1,   Scope = "item" },
@@ -355,7 +355,7 @@ public static class PlannerCatalogConstants
     public static IReadOnlyDictionary<string, string> EditableToggleLabelsZh { get; } =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Tiny"] = "微型",
+            ["Tiny"] = "迷你",
             ["Lifesteal"] = "吸血",
             ["Flying"] = "开局飞行",
             ["DestroyImmunity"] = "不可摧毁",
@@ -379,7 +379,7 @@ public static class PlannerCatalogConstants
     /// <summary>编排台可选附加类型标签有序列表（17 项，全部为官方合法 ECardTag）。</summary>
     public static IReadOnlyList<PlannerEditableTagDto> EditableExtraTags { get; } = new[]
     {
-        new PlannerEditableTagDto { Id = "Aquatic",  NameZh = "水生" },
+        new PlannerEditableTagDto { Id = "Aquatic",  NameZh = "水系" },
         new PlannerEditableTagDto { Id = "Weapon",   NameZh = "武器" },
         new PlannerEditableTagDto { Id = "Friend",   NameZh = "伙伴" },
         new PlannerEditableTagDto { Id = "Relic",    NameZh = "遗物" },
@@ -388,7 +388,7 @@ public static class PlannerCatalogConstants
         new PlannerEditableTagDto { Id = "Tech",     NameZh = "科技" },
         new PlannerEditableTagDto { Id = "Property", NameZh = "地产" },
         new PlannerEditableTagDto { Id = "Toy",      NameZh = "玩具" },
-        new PlannerEditableTagDto { Id = "Dragon",   NameZh = "龙" },
+        new PlannerEditableTagDto { Id = "Dragon",   NameZh = "巨龙" },
         new PlannerEditableTagDto { Id = "Core",     NameZh = "核心" },
         new PlannerEditableTagDto { Id = "Apparel",  NameZh = "服饰" },
         new PlannerEditableTagDto { Id = "Vehicle",  NameZh = "载具" },

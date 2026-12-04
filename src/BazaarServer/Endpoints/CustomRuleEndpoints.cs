@@ -284,7 +284,14 @@ public static class CustomRuleEndpoints
             {
                 next.SelectedModIds = new List<string>(current.SelectedModIds);
             }
-            // 保留种子与每日对手剧本设置（切预设不应清掉）
+            // 与客户端 F8 切预设一致：保留玩家已配置的开局固定物品/技能，以及种子与每日对手剧本设置（每日挑战除外）
+            if (targetMode != ESpecialModeId.DailyChallenge)
+            {
+                if (current.StartingItems is { Count: > 0 })
+                    next.StartingItems = new List<PresetCardSpec>(current.StartingItems);
+                if (current.StartingSkills is { Count: > 0 })
+                    next.StartingSkills = new List<PresetCardSpec>(current.StartingSkills);
+            }
             next.CustomSeedText = current.CustomSeedText;
             next.GhostOpponentMode = current.GhostOpponentMode;
             next.SelectedGhostLineupId = current.SelectedGhostLineupId;
@@ -363,6 +370,14 @@ public static class CustomRuleEndpoints
             if (current.SelectedModIds is { Count: > 0 })
             {
                 next.SelectedModIds = new List<string>(current.SelectedModIds);
+            }
+            // 非每日挑战切换模式时保留玩家已配置的开局固定物品与技能（与 F8 本地切模式逻辑对齐）
+            if (parsedMode != ESpecialModeId.DailyChallenge)
+            {
+                if (current.StartingItems is { Count: > 0 })
+                    next.StartingItems = new List<PresetCardSpec>(current.StartingItems);
+                if (current.StartingSkills is { Count: > 0 })
+                    next.StartingSkills = new List<PresetCardSpec>(current.StartingSkills);
             }
             // 保留种子与每日对手剧本设置（切模式不应清掉）
             next.CustomSeedText = current.CustomSeedText;

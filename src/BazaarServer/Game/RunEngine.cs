@@ -639,8 +639,8 @@ public sealed class RunEngine
 
         if (rules.HasMutator(MutatorCatalog.DoubleEconomy))
         {
-            startGold = Math.Min(9999, startGold * 2);
-            startIncome = Math.Min(999, startIncome * 2);
+            startGold = (int)Math.Min(1_000_000L, (long)startGold * 2L);
+            startIncome = (int)Math.Min(100_000L, (long)startIncome * 2L);
         }
         // D6-P1-13：仅勾选（或自定义模式强制注入）IronmanNoFates 词条时才截断初始声望 <= 10 并关闭死神复活，不再由 DisableFatesRevive 越权砍声望
         if (rules.HasMutator(MutatorCatalog.IronmanNoFates))
@@ -750,14 +750,14 @@ public sealed class RunEngine
     {
         if (adj != null)
         {
-            startHp = Math.Clamp(startHp + adj.StartingHealthDelta, 50, 10000);
-            startGold = Math.Clamp(startGold + adj.StartingGoldDelta, 0, 9999);
-            startIncome = Math.Clamp(startIncome + adj.StartingIncomeDelta, 0, 999);
+            startHp = Math.Clamp(startHp + adj.StartingHealthDelta, 50, 1_000_000);
+            startGold = Math.Clamp(startGold + adj.StartingGoldDelta, 0, 1_000_000);
+            startIncome = Math.Clamp(startIncome + adj.StartingIncomeDelta, 0, 100_000);
         }
 
         var mutSummary = ResolveCustomMutatorSummary(rules);
-        startGold = Math.Clamp(startGold + mutSummary.StartingGoldDelta, 0, 9999);
-        startIncome = Math.Clamp(startIncome + mutSummary.StartingIncomeDelta, 0, 999);
+        startGold = Math.Clamp(startGold + mutSummary.StartingGoldDelta, 0, 1_000_000);
+        startIncome = Math.Clamp(startIncome + mutSummary.StartingIncomeDelta, 0, 100_000);
     }
 
     private CardInstance? TryCreatePresetCoreCard(PresetCardSpec? spec, string? instanceId = null, bool allowEnchantment = true)
@@ -769,13 +769,29 @@ public sealed class RunEngine
         var reqTier = TierHelper.ParseTier(string.IsNullOrWhiteSpace(spec.Tier) ? coreTpl.StartingTier : spec.Tier);
         var clampedTier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, reqTier);
         string? ench = null;
+        bool applyPermanentTiny = false;
         if (allowEnchantment &&
             !string.IsNullOrWhiteSpace(spec.Enchantment) &&
             Enum.TryParse<EEnchantmentType>(spec.Enchantment.Trim(), true, out var parsedEnch))
         {
-            ench = parsedEnch.ToString();
+            if (parsedEnch == EEnchantmentType.Tiny
+                && string.Equals(coreTpl.Type, "Item", StringComparison.OrdinalIgnoreCase))
+            {
+                // 官方 Tiny 为永久状态属性（PermanentAdd["Tiny"]=1）而非占用普通附魔槽：
+                // 避免客户端 CardTooltipData 渲染出重复「微型 · 微型」，同时缩减 EffectiveSize/SlotWidth 且保留后续祭坛附魔槽（可叠出「微型 · 炽焰」等）。
+                applyPermanentTiny = true;
+            }
+            else
+            {
+                ench = parsedEnch.ToString();
+            }
         }
-        return new CardInstance(coreTpl, clampedTier, ench, instanceId);
+        var ci = new CardInstance(coreTpl, clampedTier, ench, instanceId);
+        if (applyPermanentTiny)
+        {
+            ci.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
+        }
+        return ci;
     }
 
     private void GrantStarterPresets(CustomRunRuleSet rules, List<IGameSimEvent> events)
@@ -7695,13 +7711,22 @@ public sealed class RunEngine
         if (customCardId != null)
             _run.VisualBindingsRevision++;
 
+        ECardSize effectiveWireSize = cardType == ECardType.Item
+            ? core.EffectiveSize switch
+            {
+                CardSize.Large => ECardSize.Large,
+                CardSize.Medium => ECardSize.Medium,
+                _ => ECardSize.Small,
+            }
+            : ShopEngine.ParseSize(core.Template.Size);
+
         var entry = new RunState.CardEntry
         {
             InstanceId = instId,
             TemplateId = wireGuid,
             CustomCardId = customCardId,
             Type = cardType,
-            Size = ShopEngine.ParseSize(core.Template.Size),
+            Size = effectiveWireSize,
             Tier = ShopEngine.ParseTier(core.Tier.ToString()),
             Enchantment = ench,
             Owner = ECombatantId.Player,
@@ -9472,8 +9497,18 @@ public sealed class RunEngine
             previewHp,
             prestige: Math.Max(1, ghost.Prestige),
             level: Math.Max(1, ghost.Level),
-            gold: 0,
-            income: fallbackIncome);
+            gold: Math.Max(0, ghost.Gold),
+            income: ghost.Income.HasValue ? Math.Max(0, ghost.Income.Value) : fallbackIncome);
+        if (ghost.HealthRegen > 0)
+            _run.OpponentAttributes[EPlayerAttributeType.HealthRegen] = ghost.HealthRegen;
+        if (ghost.Shield > 0)
+            _run.OpponentAttributes[EPlayerAttributeType.Shield] = ghost.Shield;
+        if (ghost.Burn > 0)
+            _run.OpponentAttributes[EPlayerAttributeType.Burn] = ghost.Burn;
+        if (ghost.Poison > 0)
+            _run.OpponentAttributes[EPlayerAttributeType.Poison] = ghost.Poison;
+        if (ghost.PercentDamageReduction > 0)
+            _run.OpponentAttributes[EPlayerAttributeType.PercentDamageReduction] = Math.Clamp(ghost.PercentDamageReduction, 0, 100);
         EmitHour6OpponentInitializedIfNeeded(events, oppHero);
     }
 

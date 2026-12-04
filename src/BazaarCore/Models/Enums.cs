@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 namespace BazaarCore.Models;
 
 /// <summary>
-/// 卡牌品质等级（青铜 &lt; 白银 &lt; 黄金 &lt; 钻石 &lt; 传说）。
+/// 卡牌品质等级（青铜 &lt; 白银 &lt; 黄金 &lt; 钻石 &lt; 传奇）。
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum CardTier
@@ -54,20 +54,20 @@ public static class HeroNames
     /// </summary>
     public static (string DisplayName, string Title, string Summary) GetHeroProfile(string hero) => hero switch
     {
-        Vanessa => ("瓦内莎 (Vanessa)", "海盗船长", "水生、武器、弹药、急速、剧毒与暴击爆发"),
-        Dooley => ("杜利 (Dooley)", "机械天才", "核心协同、护盾、灼烧、好友与充能循环"),
+        Vanessa => ("瓦内莎 (Vanessa)", "海盗船长", "水系、武器、弹药、疾速、剧毒与暴击爆发"),
+        Dooley => ("杜利 (Dooley)", "机械天才", "核心协同、护盾、灼烧、伙伴与充能循环"),
         Pygmalien => ("皮格马利翁 (Pygmalien)", "富豪商人", "高生命值、地产增值、经济滚雪球与巨额护盾/治疗"),
-        Mak => ("马克 (Mak)", "炼金术士", "药水、遗物、剧毒、再生与变形炼金"),
+        Mak => ("马克 (Mak)", "炼金术士", "药水、遗物、剧毒、生命再生与变形炼金"),
         Karnok => ("卡诺克 (Karnok)", "狂怒战酋", "怒气值、狂暴状态、高额重击与节奏压制"),
         Jules => ("朱尔斯 (Jules)", "星际大厨", "美食料理、加热/冰镇机制与多元联动"),
-        Stelle => ("斯特拉 (Stelle)", "空天工程师", "飞行状态、工坊工具、脉冲与跨界科技"),
+        Stelle => ("斯黛尔 (Stelle)", "空天工程师", "飞行状态、工坊工具、脉冲与跨界科技"),
         Hero8 => ("双龙 (The Dragons)", "双生乐龙", "节奏值、七音阶音符槽、乐器联动与巨龙爆发"),
         _ => (hero, "冒险者", "通用冒险构筑")
     };
 }
 
 /// <summary>
-/// 全部 13 种附魔类型常量。
+/// 全部 13 种标准附魔类型常量（中文名严格对齐官方 zh-CN.bytes）。
 /// </summary>
 public static class EnchantmentNames
 {
@@ -80,18 +80,21 @@ public static class EnchantmentNames
     public static string GetChineseName(string enchant) => enchant switch
     {
         "Heavy" => "沉重(减速)",
-        "Icy" => "冰霜(冻结)",
-        "Turbo" => "涡轮(加速)",
+        "Icy" => "寒冰(冻结)",
+        "Turbo" => "疾速(加速)",
         "Shielded" => "护盾",
-        "Restorative" => "恢复(治疗)",
-        "Toxic" => "剧毒",
-        "Fiery" => "烈焰(灼烧)",
-        "Shiny" => "闪亮(多重触发)",
+        "Restorative" => "回复(治疗)",
+        "Toxic" => "毒素(剧毒)",
+        "Fiery" => "炽焰(灼烧)",
+        "Shiny" => "闪亮(多重释放)",
         "Deadly" => "致命(暴击)",
-        "Radiant" => "圣光(免疫破坏/控)",
+        "Radiant" => "辉耀(免疫破坏/控)",
         "Obsidian" => "黑曜石(伤害)",
         "Golden" => "黄金(双倍价值)",
-        "Mossy" => "苔藓(再生)",
+        "Mossy" => "长青(生命再生)",
+        "Mystical" => "神秘",
+        "Ethereal" => "空灵",
+        "Tiny" => "迷你(缩小1格)",
         _ => enchant
     };
 }
@@ -119,7 +122,7 @@ public static class TierHelper
         CardTier.Silver => "白银",
         CardTier.Gold => "黄金",
         CardTier.Diamond => "钻石",
-        CardTier.Legendary => "传说",
+        CardTier.Legendary => "传奇",
         _ => tier.ToString()
     };
 

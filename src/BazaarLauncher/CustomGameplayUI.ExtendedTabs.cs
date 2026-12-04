@@ -222,6 +222,7 @@ internal sealed partial class CustomGameplayUI
                     var srv = TryDeserializeRules(resp.Body);
                     if (srv != null)
                     {
+                        _normalDirty = false;
                         _normalRules = srv;
                         _normalRules.NormalizeBounds();
                         _normalBuf.SyncFromRules(_normalRules);
@@ -585,7 +586,7 @@ internal sealed partial class CustomGameplayUI
                     var itemLbl = _ui.CreateText(
                         "Lbl",
                         itemRow.transform,
-                        $"• [{captured.CardType}/{captured.Size}] {captured.NameZh}（{captured.CustomId}）— {artMark} {Truncate(captured.DescZh, 32)}",
+                        $"• [{TranslateCardTypeZh(captured.CardType)}/{TranslateSizeZh(captured.Size)}] {captured.NameZh}（{captured.CustomId}）— {artMark} {Truncate(captured.DescZh, 32)}",
                         12.5f,
                         NativeUguiFactory.ColCream);
                     NativeUguiFactory.SetLayout(itemLbl.gameObject, flexW: 1f, minH: 24f);
