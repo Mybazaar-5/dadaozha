@@ -2,13 +2,14 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Reflection;
 using BazaarHub.Models;
 using BazaarHub.Services;
 
 namespace BazaarHub.UI;
 
 /// <summary>
-/// 大巴扎自建服启动器主窗体。
+/// 大盗扎自建服启动器主窗体。
 /// 采用「暗黑黑曜石 × 暖鎏金」现代桌面架构：DWM 暗黑原生标题栏、精致左侧矢量导航栏、
 /// 顶部全局状态条（含醒目 Steam PTR 测试服提示胶囊、实时节点状态与目录状态）以及无闪烁 4 页平滑内容舞台。
 /// </summary>
@@ -55,13 +56,20 @@ public sealed class MainForm : Form
     private bool _communityModsLoadedOnce;
     private bool _perfOptionsEditedInHub;
     private int _currentPageIndex = -1;
+    private readonly Bitmap? _brandIconBitmap;
+    private readonly Icon? _appWindowIcon;
 
     private bool IsClosingOrDisposed => _formCts.IsCancellationRequested || IsDisposed || Disposing;
 
     public MainForm()
     {
         AutoScaleMode = AutoScaleMode.Dpi;
-        Text = $"大巴扎自建服启动器 · BazaarHub v{LauncherConstants.HubVersion}";
+        Text = $"大盗扎自建服启动器 · BazaarHub v{LauncherConstants.HubVersion}";
+        (_brandIconBitmap, _appWindowIcon) = LoadEmbeddedBrandIcons();
+        if (_appWindowIcon != null)
+        {
+            Icon = _appWindowIcon;
+        }
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(1060, 680);
         Size = new Size(1240, 780);
@@ -464,7 +472,7 @@ public sealed class MainForm : Form
 
     private async Task InitializeOnStartupAsync()
     {
-        AppendLog($"[信息] 大巴扎自建服启动器 BazaarHub v{LauncherConstants.HubVersion} 已就绪（需使用 Steam 官方测试服 PTR 分支客户端）。");
+        AppendLog($"[信息] 大盗扎自建服启动器 BazaarHub v{LauncherConstants.HubVersion} 已就绪（需使用 Steam 官方测试服 PTR 分支客户端）。");
         _preferences = _configService.LoadHubPreferences();
         _perfPage.LoadOptions(_preferences.PerformanceOptions);
 
@@ -957,7 +965,7 @@ public sealed class MainForm : Form
 
             string launchOk = mode == ServerMode.LocalStandalone
                 ? $"游戏已启动（PID={gameProc.Id}），本地单机服托管运行中，退出游戏后将自动停服。"
-                : $"游戏已启动（PID={gameProc.Id}），祝你在大巴扎旗开得胜！";
+                : $"游戏已启动（PID={gameProc.Id}），祝你在大盗扎旗开得胜！";
             _launchPage.SetLaunchBusy(false, launchOk, 100);
             AppendLog($"[成功] {launchOk}");
         }
@@ -1536,52 +1544,71 @@ public sealed class MainForm : Form
         }
     }
 
+    private static (Bitmap? BrandBitmap, Icon? WindowIcon) LoadEmbeddedBrandIcons()
+    {
+        Bitmap? bmp = null;
+        Icon? ico = null;
+        try
+        {
+            Assembly asm = typeof(MainForm).Assembly;
+            using Stream? pngStream = asm.GetManifestResourceStream("BazaarHub.Resources.brand_icon.png");
+            if (pngStream != null)
+            {
+                using var ms = new MemoryStream();
+                pngStream.CopyTo(ms);
+                ms.Position = 0;
+                using var tmp = Image.FromStream(ms);
+                bmp = new Bitmap(tmp);
+            }
+            using Stream? icoStream = asm.GetManifestResourceStream("BazaarHub.Resources.app.ico");
+            if (icoStream != null)
+            {
+                using var ms = new MemoryStream();
+                icoStream.CopyTo(ms);
+                ms.Position = 0;
+                ico = new Icon(ms);
+            }
+        }
+        catch
+        {
+            // 资源加载异常时安全回退矢量星徽，不影响窗体启动
+        }
+        return (bmp, ico);
+    }
+
     private void PaintBrandHeader(object? sender, PaintEventArgs e)
     {
         if (sender is not Control panel) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
         int padX = HubTheme.Scale(panel, 18);
-        int embSz = HubTheme.Scale(panel, 40);
+        int embSz = HubTheme.Scale(panel, 42);
         int embY = (panel.Height - embSz) / 2;
 
-        // 精致鎏金菱形奇幻集市星徽
         RectangleF emblem = new(padX, embY, embSz, embSz);
-        using (var path = HubTheme.CreateRoundedRectPath(emblem, HubTheme.ScaleF(panel, 11)))
-        using (var fill = new LinearGradientBrush(emblem, HubTheme.GoldBright, HubTheme.GoldDark, LinearGradientMode.ForwardDiagonal))
+        if (_brandIconBitmap != null)
         {
-            g.FillPath(fill, path);
-            using var rim = new Pen(Color.FromArgb(120, 255, 250, 232), 1f);
-            g.DrawPath(rim, path);
+            g.DrawImage(_brandIconBitmap, emblem);
         }
-
-        float cx = emblem.X + emblem.Width * 0.5f;
-        float cy = emblem.Y + emblem.Height * 0.5f;
-        float rOuter = embSz * 0.30f;
-        PointF[] diamond =
+        else
         {
-            new(cx, cy - rOuter),
-            new(cx + rOuter * 0.85f, cy),
-            new(cx, cy + rOuter),
-            new(cx - rOuter * 0.85f, cy)
-        };
-        using (var innerBrush = new SolidBrush(HubTheme.Surface0))
-        {
-            g.FillPolygon(innerBrush, diamond);
-        }
-        float dotR = embSz * 0.10f;
-        using (var dotBrush = new SolidBrush(HubTheme.GoldBright))
-        {
-            g.FillEllipse(dotBrush, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
+            using (var path = HubTheme.CreateRoundedRectPath(emblem, HubTheme.ScaleF(panel, 11)))
+            using (var fill = new LinearGradientBrush(emblem, HubTheme.GoldBright, HubTheme.GoldDark, LinearGradientMode.ForwardDiagonal))
+            {
+                g.FillPath(fill, path);
+                using var rim = new Pen(Color.FromArgb(120, 255, 250, 232), 1f);
+                g.DrawPath(rim, path);
+            }
         }
 
         int textX = padX + embSz + HubTheme.Scale(panel, 11);
         int textW = Math.Max(40, panel.Width - textX - HubTheme.Scale(panel, 10));
         TextRenderer.DrawText(
             g,
-            "BAZAAR HUB",
+            "大盗扎 DADAOZHA",
             HubTheme.FontBrand,
             new Rectangle(textX, embY + 1, textW, HubTheme.Scale(panel, 22)),
             HubTheme.GoldLight,
@@ -1589,7 +1616,7 @@ public sealed class MainForm : Form
 
         TextRenderer.DrawText(
             g,
-            "大巴扎自建服启动器",
+            "大盗扎自建服启动器",
             HubTheme.FontSmall,
             new Rectangle(textX, embY + HubTheme.Scale(panel, 22), textW, HubTheme.Scale(panel, 18)),
             HubTheme.TextSecondary,
@@ -1638,6 +1665,8 @@ public sealed class MainForm : Form
         _standaloneHost.Dispose();
         _probeService.Dispose();
         _syncService.Dispose();
+        _brandIconBitmap?.Dispose();
+        _appWindowIcon?.Dispose();
         _communityClient.Dispose();
         _formCts.Dispose();
     }

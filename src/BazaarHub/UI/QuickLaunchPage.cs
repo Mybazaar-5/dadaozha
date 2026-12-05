@@ -143,7 +143,7 @@ public sealed class QuickLaunchPage : UserControl
         _lblHeroTitle = new Label
         {
             Text = _preset.HasPresetRemote
-                ? $"准备进入大巴扎 · {_preset.PresetRemoteName}"
+                ? $"准备进入大盗扎 · {_preset.PresetRemoteName}"
                 : "准备启动本地单机离线版",
             Font = HubTheme.FontHeroTitle,
             ForeColor = HubTheme.TextPrimary,
@@ -809,7 +809,7 @@ public sealed class QuickLaunchPage : UserControl
             ServerMode.PresetRemote when _preset.HasPresetRemote => (
                 _preset.PresetRemoteName,
                 HubIconKind.ServerCloud,
-                $"准备进入大巴扎 · {_preset.PresetRemoteName}",
+                $"准备进入大盗扎 · {_preset.PresetRemoteName}",
                 "同步更新并启动游戏"),
             ServerMode.CustomServer => (
                 "自定义服务器",

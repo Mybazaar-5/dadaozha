@@ -1964,7 +1964,7 @@
       state.workspace = {
         manifest: {
           schemaVersion: 1, id, name: name || id, version: '1.0.0', author,
-          description: '通过大巴扎零代码 Web 创意工坊创建。',
+          description: '通过大盗扎零代码 Web 创意工坊创建。',
           scope: 'multiplayer-safe', affectsGhostPool: false, enabledByDefault: false, loadOrder: 100,
           dependencies: [], contentRoots: {}
         },

@@ -793,7 +793,7 @@ internal sealed partial class CustomGameplayUI
 
         var row = _ui.CreateHorizontalRow("HeaderRow", bar.transform, spacing: 10f);
 
-        var title = _ui.CreateText("Title", row.transform, "大巴扎工坊 · 社交 · 性能控制中心", 18f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
+        var title = _ui.CreateText("Title", row.transform, "大盗扎工坊 · 社交 · 性能控制中心", 18f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
         title.enableAutoSizing = true;
         title.fontSizeMin = 14.5f;
         title.fontSizeMax = 18f;

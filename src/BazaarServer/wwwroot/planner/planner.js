@@ -1,4 +1,4 @@
-/* 大巴扎 · 对手与种子编排台
+/* 大盗扎 · 对手与种子编排台
  * 接口契约见 docs/PLANNER_API_CONTRACT.md；所有用户/Mod 文本一律用 textContent 写入，不拼 HTML。
  */
 (() => {
@@ -2854,7 +2854,7 @@
 
   function downloadShareFile(r) {
     const s = r.summary || {};
-    const name = `大巴扎分享_${s.seedText || 'seed'}_${(r.shortCode || '').replace(/[^A-Z0-9-]/gi, '')}.txt`;
+    const name = `大盗扎分享_${s.seedText || 'seed'}_${(r.shortCode || '').replace(/[^A-Z0-9-]/gi, '')}.txt`;
     const blob = new Blob([`${r.offlineCode || ''}\r\n`], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = h('a', { href: url, download: name });

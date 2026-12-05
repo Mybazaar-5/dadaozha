@@ -3060,7 +3060,7 @@
     const idea = ($('aiIdeaInput')?.value || '').trim();
 
     if (mode === 'direct') {
-      return `请激活 bazaar-mod-creator 技能，用纯中文大白话与我沟通（不要甩英文代码术语），帮我把下面这个想法直接落地到《The Bazaar（大巴扎）》扩展包「${modName}」（目录 mods/${modId}）里：
+      return `请激活 bazaar-mod-creator 技能，用纯中文大白话与我沟通（不要甩英文代码术语），帮我把下面这个想法直接落地到「大盗扎」（《The Bazaar》开源自建服）扩展包「${modName}」（目录 mods/${modId}）里：
 
 【我的想法】
 ${idea || '（请在此补充你想做的卡牌、奇遇联动或新机制想法）'}
@@ -3073,7 +3073,7 @@ ${idea || '（请在此补充你想做的卡牌、奇遇联动或新机制想法
 5. 全部完成后自动执行 10 项安全检测与 50 场真实模拟战斗（validate --strict --offline-sim），确认 0 报错 0 异常后再用简明中文向我汇报成品效果！`;
     }
 
-    return `请激活 bazaar-mod-creator 技能，作为我的《The Bazaar（大巴扎）》纯中文卡牌策划助手，通过【一问一答的对话访谈】帮我把脑海里的想法细化并落地到扩展包「${modName}」（mods/${modId}）中。
+    return `请激活 bazaar-mod-creator 技能，作为我的「大盗扎」（《The Bazaar》开源自建服）纯中文卡牌策划助手，通过【一问一答的对话访谈】帮我把脑海里的想法细化并落地到扩展包「${modName}」（mods/${modId}）中。
 
 【沟通规则（务必遵守）】
 - 全程用清晰简洁的纯中文大白话提问和总结，不要抛出 TTrigger / JSON / GUID 等生僻代码术语；

@@ -635,7 +635,7 @@ public sealed class V13_1_ModWorkshopAndGatesTests
             var htmlNoSlash = await http.GetAsync("/workshop");
             Assert.Equal(HttpStatusCode.OK, htmlNoSlash.StatusCode);
             string htmlBody = await htmlNoSlash.Content.ReadAsStringAsync();
-            Assert.Contains("大巴扎创意工坊", htmlBody);
+            Assert.Contains("大盗扎创意工坊", htmlBody);
             Assert.Contains("./workshop/styles.css", htmlBody);
 
             var htmlWithSlash = await http.GetAsync("/workshop/");
