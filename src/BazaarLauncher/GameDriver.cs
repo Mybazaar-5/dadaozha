@@ -92,6 +92,8 @@ internal sealed class GameDriver : MonoBehaviour
 
     internal static void Shutdown()
     {
+        VideoRecorder.ForceStopIfRunning();
+        AudioRecorder.ForceStopIfRunning();
         try { _listener?.Stop(); _listener?.Close(); } catch { }
         _listener = null;
         _started = false;
@@ -189,6 +191,8 @@ internal sealed class GameDriver : MonoBehaviour
 
     private void OnDestroy()
     {
+        VideoRecorder.ForceStopIfRunning();
+        AudioRecorder.ForceStopIfRunning();
         try { _listener?.Stop(); _listener?.Close(); } catch { }
     }
 
@@ -473,6 +477,21 @@ internal sealed class GameDriver : MonoBehaviour
                     return;
                 }
 
+                if (opLower == "videorec")
+                {
+                    string vAct = ((string)req["action"] ?? (string)req["cmd"] ?? "status").Trim().ToLowerInvariant();
+                    if (vAct == "stop")
+                    {
+                        var pending = RunOnMain(VideoRecorder.BeginStopOnMain);
+                        var res = VideoRecorder.FinalizeStopOffMain(pending);
+                        Respond(ctx, 200, JsonConvert.SerializeObject(res, Formatting.Indented));
+                        return;
+                    }
+                    var vRes = RunOnMain(() => VideoRecorder.HandleCommand(req));
+                    Respond(ctx, 200, JsonConvert.SerializeObject(vRes, Formatting.Indented));
+                    return;
+                }
+
                 await HandleActionWithWaitAsync(ctx, req, () => Execute(op, req), opLower).ConfigureAwait(false);
                 return;
             }
@@ -527,11 +546,12 @@ internal sealed class GameDriver : MonoBehaviour
                 if (parseErr != null) { Respond(ctx, 400, Err(parseErr)); return; }
                 bool open = (bool?)req["open"] ?? true;
                 string tab = (string)req["tab"];
+                float? scroll = (float?)req["scroll"];
 
                 var uiState = RunOnMain(() =>
                 {
                     CustomGameplayUI.EnsureInstalled();
-                    CustomGameplayUI.Instance.SetOpenFromDriver(open, tab);
+                    CustomGameplayUI.Instance.SetOpenFromDriver(open, tab, scroll);
                     return CustomGameplayUI.Instance.GetDriverStateSnapshot();
                 });
                 Respond(ctx, 200, JsonConvert.SerializeObject(uiState, Formatting.Indented));
@@ -594,6 +614,46 @@ internal sealed class GameDriver : MonoBehaviour
                 var req = ReadJsonBody(ctx, out string parseErr);
                 if (parseErr != null) { Respond(ctx, 400, Err(parseErr)); return; }
                 var res = await HandleCosmeticsQaAsync(req).ConfigureAwait(false);
+                Respond(ctx, 200, JsonConvert.SerializeObject(res, Formatting.Indented));
+                return;
+            }
+
+            if (method == "GET" && path == "/audiorec")
+            {
+                var st = RunOnMain(AudioRecorder.GetStatus);
+                Respond(ctx, 200, JsonConvert.SerializeObject(st, Formatting.Indented));
+                return;
+            }
+
+            if (method == "POST" && path == "/audiorec")
+            {
+                var req = ReadJsonBody(ctx, out string parseErr);
+                if (parseErr != null) { Respond(ctx, 400, Err(parseErr)); return; }
+                var res = RunOnMain(() => AudioRecorder.HandleCommand(req));
+                Respond(ctx, 200, JsonConvert.SerializeObject(res, Formatting.Indented));
+                return;
+            }
+
+            if (method == "GET" && path == "/videorec")
+            {
+                var st = RunOnMain(VideoRecorder.GetStatus);
+                Respond(ctx, 200, JsonConvert.SerializeObject(st, Formatting.Indented));
+                return;
+            }
+
+            if (method == "POST" && path == "/videorec")
+            {
+                var req = ReadJsonBody(ctx, out string parseErr);
+                if (parseErr != null) { Respond(ctx, 400, Err(parseErr)); return; }
+                string vAct = ((string)req["action"] ?? (string)req["cmd"] ?? "status").Trim().ToLowerInvariant();
+                if (vAct == "stop")
+                {
+                    var pending = RunOnMain(VideoRecorder.BeginStopOnMain);
+                    var stopRes = VideoRecorder.FinalizeStopOffMain(pending);
+                    Respond(ctx, 200, JsonConvert.SerializeObject(stopRes, Formatting.Indented));
+                    return;
+                }
+                var res = RunOnMain(() => VideoRecorder.HandleCommand(req));
                 Respond(ctx, 200, JsonConvert.SerializeObject(res, Formatting.Indented));
                 return;
             }
@@ -1225,6 +1285,19 @@ internal sealed class GameDriver : MonoBehaviour
                 case "openchestscene": return OpenChestScene();
                 case "returnhome": return ReturnToHeroSelectScene();
                 case "hovercard": return DoHoverCard(req);
+                case "audiorec": return AudioRecorder.HandleCommand(req);
+                case "videorec": return VideoRecorder.HandleCommand(req);
+                case "setperfhud":
+                {
+                    bool enabled = (bool?)req["enabled"] ?? false;
+                    BazaarLauncher.Modules.PerfOptimizerModule.ShowPerfHudOverlay = enabled;
+                    return new { ok = true, op = "setperfhud", showPerfHudOverlay = enabled };
+                }
+                case "dismissopeningprompt":
+                {
+                    CustomGameplayUI.Instance?.DismissOpeningPromptFromDriver();
+                    return new { ok = true, op = "dismissopeningprompt" };
+                }
                 default: return new { ok = false, error = "unknown op: " + op };
             }
         }
@@ -1296,7 +1369,43 @@ internal sealed class GameDriver : MonoBehaviour
                 }
             }
         }
-        if (matched == null) return new { ok = false, error = "CardController not found: " + targetId };
+        if (matched == null)
+        {
+            // 兜底匹配已装备的玩家技能（SkillProxyRenderer 非 CardController 子类）
+            var sprType = GameInspector.FindTypeSafe("TheBazaar.SkillProxyRenderer", "SkillProxyRenderer");
+            if (sprType != null)
+            {
+                var allSprs = UnityEngine.Object.FindObjectsByType(sprType, FindObjectsSortMode.None);
+                foreach (var o in allSprs)
+                {
+                    if (o is not Component sprComp) continue;
+                    var sc = sprType.GetProperty("Card", BindingFlags.Public | BindingFlags.Instance)?.GetValue(sprComp);
+                    string sid = sc?.GetType().GetProperty("InstanceId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(sc)?.ToString();
+                    if (!string.Equals(sid, targetId, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    var std = sprType.GetProperty("TooltipData", BindingFlags.Public | BindingFlags.Instance)?.GetValue(sprComp)
+                        ?? sprType.GetField("_tooltipData", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(sprComp);
+                    if (std == null) return new { ok = false, error = "SkillProxyRenderer TooltipData null" };
+
+                    ExitPreviousHoverUpgradePreview(ccType, except: null);
+                    ForceHideCardTooltip(tipParent, std);
+                    var sOffField = sprType.GetField("_tooltipOffsetWorldSpace", BindingFlags.NonPublic | BindingFlags.Instance);
+                    Vector3 sOff = sOffField?.GetValue(sprComp) is Vector3 sv ? sv : Vector3.zero;
+                    var sShowM = tipParent.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                        .FirstOrDefault(m => m.Name == "ShowCardTooltipController" && m.GetParameters().Length >= 3);
+                    if (sShowM == null) return new { ok = false, error = "ShowCardTooltipController not found" };
+                    var sParms = sShowM.GetParameters();
+                    var sArgs = new object[sParms.Length];
+                    sArgs[0] = sprComp.transform;
+                    sArgs[1] = sOff;
+                    sArgs[2] = std;
+                    for (int i = 3; i < sParms.Length; i++) sArgs[i] = sParms[i].HasDefaultValue ? sParms[i].DefaultValue : null;
+                    sShowM.Invoke(tipParent, sArgs);
+                    return new { ok = true, op = "hovercard", instanceId = targetId, via = "SkillProxyRenderer" };
+                }
+            }
+            return new { ok = false, error = "CardController not found: " + targetId };
+        }
 
         var tdField = ccType.GetField("_cardTooltipData", BindingFlags.NonPublic | BindingFlags.Instance);
         var td = tdField?.GetValue(matched);

@@ -1119,6 +1119,12 @@ internal sealed partial class ModContentSyncClient
         CardVisualTarget resolvedTarget = MapVisualTarget((string)bo["visualTarget"], cardType);
         CardMonsterPreviewInfo monsterPreview = ParseMonsterPreview(bo["monsterPreview"] as JObject);
 
+        // 活跃遭遇实例（如奇遇链式进 Boss 战生成的 cbt_*）需保留 baseTemplateId，供客户端合成遭遇卡通过 ActiveEncounterByTemplateId 命中；
+        // CustomContentVisualModule.RebuildVisualSnapshotLocked 已通过 IsCustomBorrowShell 严格隔离 ByTemplateId，绝不污染原版卡。
+        bool keepEncounterBaseTpl = !string.IsNullOrWhiteSpace(instanceId)
+            && !string.IsNullOrWhiteSpace(baseTemplateId)
+            && (resolvedTarget == CardVisualTarget.EncounterPortrait || resolvedTarget == CardVisualTarget.EncounterBackground);
+
         if (!string.IsNullOrEmpty(localArtPath) || monsterPreview != null)
         {
             visuals.Add(new CardVisualBinding
@@ -1126,7 +1132,7 @@ internal sealed partial class ModContentSyncClient
                 ModId = modId,
                 InstanceId = instanceId,
                 CustomCardId = customId,
-                TemplateId = isDirectTemplateOverride ? baseTemplateId : null,
+                TemplateId = (isDirectTemplateOverride || keepEncounterBaseTpl) ? baseTemplateId : null,
                 Target = resolvedTarget,
                 LocalImagePath = localArtPath,
                 ContentSha256 = artSha,
@@ -1148,7 +1154,7 @@ internal sealed partial class ModContentSyncClient
                 ModId = modId,
                 InstanceId = instanceId,
                 CustomCardId = customId,
-                TemplateId = isDirectTemplateOverride ? baseTemplateId : null,
+                TemplateId = (isDirectTemplateOverride || keepEncounterBaseTpl) ? baseTemplateId : null,
                 Target = CardVisualTarget.EncounterBackground,
                 LocalImagePath = localBgArtPath,
                 ContentSha256 = bgArtSha,

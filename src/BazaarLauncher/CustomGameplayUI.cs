@@ -479,7 +479,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         SyncSocialSseForLobbyOrPanelState();
     }
 
-    internal void SetOpenFromDriver(bool open, string tab)
+    internal void SetOpenFromDriver(bool open, string tab, float? scroll = null)
     {
         DrainPendingUpdates();
         if (!string.IsNullOrWhiteSpace(tab))
@@ -493,7 +493,16 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                 _ => UiTab.Normal,
             };
         }
-        if (open) OpenPanelOnTab(_activeTab);
+        if (open)
+        {
+            OpenPanelOnTab(_activeTab);
+            if (scroll.HasValue && _mainScroll?.ScrollRect != null)
+            {
+                Canvas.ForceUpdateCanvases();
+                if (_mainScroll.Content != null) UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+                _mainScroll.ScrollRect.verticalNormalizedPosition = Mathf.Clamp01(scroll.Value);
+            }
+        }
         else ClosePanel();
     }
 
@@ -1410,6 +1419,8 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         RefreshHudOverlays(force: true);
     }
 
+    internal void DismissOpeningPromptFromDriver() => DismissOpeningPromptOnly();
+
     private void DismissOpeningPromptOnly()
     {
         _showPreRunPrompt = false;
@@ -2204,28 +2215,77 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private static List<CatalogCardEntry> FilterCatalog(
         List<CatalogCardEntry> source, string query, string heroFilter, int limit)
     {
-        if (source == null || source.Count == 0) return new List<CatalogCardEntry>();
+        if (source == null || source.Count == 0 || limit <= 0) return new List<CatalogCardEntry>();
         string q = (query ?? "").Trim();
-        var list = new List<CatalogCardEntry>(limit);
-        foreach (var entry in source)
+        if (string.IsNullOrEmpty(q))
         {
-            if (entry == null) continue;
-            if (!EntryMatchesHeroFilter(entry.Hero, heroFilter))
+            var plain = new List<CatalogCardEntry>(limit);
+            foreach (var entry in source)
             {
-                continue;
+                if (entry == null) continue;
+                if (!EntryMatchesHeroFilter(entry.Hero, heroFilter)) continue;
+                plain.Add(entry);
+                if (plain.Count >= limit) break;
             }
-            if (!string.IsNullOrEmpty(q))
-            {
-                string heroZh = FormatHeroListZh(entry.Hero);
-                bool hit = (!string.IsNullOrEmpty(entry.NameZh) && entry.NameZh.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
-                           || (!string.IsNullOrEmpty(entry.Id) && entry.Id.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
-                           || (!string.IsNullOrEmpty(entry.Hero) && entry.Hero.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
-                           || (!string.IsNullOrEmpty(heroZh) && heroZh.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
-                if (!hit) continue;
-            }
-            list.Add(entry);
-            if (list.Count >= limit) break;
+            return plain;
         }
+
+        // 带相关性权重检索：精确名称 > 前缀名称 > 名称子串 > 精确/前缀 ID > ID 子串 > 英雄名，避免扩充 GuidOnly 目录后精准结果被挤出前 N 条
+        var scored = new List<(CatalogCardEntry Entry, int Score, int NameLen, int Order)>();
+        for (int i = 0; i < source.Count; i++)
+        {
+            var entry = source[i];
+            if (entry == null) continue;
+            if (!EntryMatchesHeroFilter(entry.Hero, heroFilter)) continue;
+
+            string nameZh = entry.NameZh ?? string.Empty;
+            string id = entry.Id ?? string.Empty;
+            string hero = entry.Hero ?? string.Empty;
+            string heroZh = FormatHeroListZh(hero);
+
+            int score = 0;
+            if (nameZh.Length > 0)
+            {
+                if (string.Equals(nameZh, q, StringComparison.OrdinalIgnoreCase))
+                    score = 500;
+                else if (nameZh.StartsWith(q, StringComparison.OrdinalIgnoreCase))
+                    score = 400;
+                else if (nameZh.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                    score = 300;
+            }
+            if (score == 0 && id.Length > 0)
+            {
+                if (string.Equals(id, q, StringComparison.OrdinalIgnoreCase))
+                    score = 260;
+                else if (id.StartsWith(q, StringComparison.OrdinalIgnoreCase))
+                    score = 220;
+                else if (id.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                    score = 180;
+            }
+            if (score == 0 && (
+                (hero.Length > 0 && hero.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                (heroZh.Length > 0 && heroZh.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)))
+            {
+                score = 100;
+            }
+
+            if (score > 0)
+                scored.Add((entry, score, nameZh.Length, i));
+        }
+
+        scored.Sort((a, b) =>
+        {
+            int cmp = b.Score.CompareTo(a.Score);
+            if (cmp != 0) return cmp;
+            cmp = a.NameLen.CompareTo(b.NameLen);
+            if (cmp != 0) return cmp;
+            return a.Order.CompareTo(b.Order);
+        });
+
+        int take = Math.Min(limit, scored.Count);
+        var list = new List<CatalogCardEntry>(take);
+        for (int i = 0; i < take; i++)
+            list.Add(scored[i].Entry);
         return list;
     }
 

@@ -1840,6 +1840,16 @@ public sealed class RunState
         {
             switch (sim.Events[i])
             {
+                case GameSimEventStateTransitioned st
+                    when !string.IsNullOrWhiteSpace(st.CurrentEncounterId)
+                         && !Guid.TryParse(st.CurrentEncounterId, out _):
+                {
+                    // 将非 GUID 自定义 Mod 遭遇逻辑 ID 统一映射为合法白名单原版 GUID，
+                    // 避免客户端 GameSimHandler.cs Guid.TryParse 失败后清空 Data.CurrentEncounterId 导致 Boss/奇遇立绘丢失。
+                    string? wireEncId = ResolveWireCurrentEncounterId(st.CurrentEncounterId);
+                    sim.Events[i] = new GameSimEventStateTransitioned(st.ToState, wireEncId);
+                    break;
+                }
                 case GameSimEventCardSpawned sp when !string.IsNullOrEmpty(sp.InstanceId):
                     spawnedIds.Add(sp.InstanceId);
                     spawnedMetaById[sp.InstanceId] = (sp.CombatantId, sp.TemplateId ?? string.Empty);

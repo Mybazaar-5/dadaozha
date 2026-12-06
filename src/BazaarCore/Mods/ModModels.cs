@@ -803,6 +803,53 @@ public sealed class CustomEventDefinition
             ? "CombatEncounter"
             : (!string.IsNullOrWhiteSpace(EventType) ? EventType.Trim() : "EventEncounter");
 
+        // 自动为带有子步骤（Steps）的自定义奇遇合成标准 SelectionContext，确保 ShopEngine 纳入中槽池并在进入奇遇时正确展开选项
+        SelectionContextData? synthesizedSelCtx = null;
+        if (CombatMonster == null && Steps is { Count: > 0 })
+        {
+            var stepGroups = new List<RuleNode>();
+            foreach (var st in Steps)
+            {
+                if (st == null || string.IsNullOrWhiteSpace(st.CustomId)) continue;
+                stepGroups.Add(new RuleNode
+                {
+                    Type = "TSpawnGroup",
+                    SelectionMethod = "Sequential",
+                    Filters = new List<RuleNode>
+                    {
+                        new RuleNode
+                        {
+                            Type = "TSpawnFilterIdList",
+                            Ids = new List<string> { st.CustomId.Trim() }
+                        }
+                    }
+                });
+            }
+            if (stepGroups.Count > 0)
+            {
+                synthesizedSelCtx = new SelectionContextData
+                {
+                    SpawnContext = new RuleNode
+                    {
+                        Type = "TSpawnContextQuery",
+                        SelectionMethod = "Sequential",
+                        Limit = new RuleNode
+                        {
+                            Type = "TFixedValue",
+                            RawValueNode = JsonSerializer.SerializeToElement((double)stepGroups.Count)
+                        },
+                        Groups = stepGroups
+                    },
+                    Rules = new SelectionRulesData
+                    {
+                        CanSelectMultiple = false,
+                        SelectionIsFree = false,
+                        CanExit = true
+                    }
+                };
+            }
+        }
+
         return new CustomCardDefinition
         {
             CustomId = EventId,
@@ -828,6 +875,7 @@ public sealed class CustomEventDefinition
             ModSpawnWeight = effectiveWeight,
             ModMinDay = MinDay > 1 ? MinDay : null,
             ModMaxDay = MaxDay is >= 1 and < 99 ? MaxDay : null,
+            SelectionContext = synthesizedSelCtx,
             NextEncounterOnSelection = nextOptions.Count > 0 ? nextOptions : null,
             CombatantType = CombatMonster != null
                 ? new RuleNode { Type = "TCombatantMonster", MonsterTemplateId = CombatMonster.Id }

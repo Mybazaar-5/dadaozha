@@ -75,6 +75,9 @@ public sealed class Wave4A_GhostPoolAndEndpointsTests
         {
             Environment.SetEnvironmentVariable("BAZAAR_GHOSTS", null);
 
+            // 先预热静态共享夹具，避免懒加载 45MB GameData.db 的常驻内存被误计入 PvpGhostPool 单实例增量
+            var repo = Repo.Value;
+
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -104,7 +107,6 @@ public sealed class Wave4A_GhostPoolAndEndpointsTests
                 $"heapDeltaMb={deltaMb:F2}MB (<150MB), diskIndexed={pool.DiskIndexedCount}, cachedInitial={pool.CachedMaterializedCount}");
 
             // 16 线程并发压测 + LRU 有界验证
-            var repo = Repo.Value;
             int totalDraws = 0;
             Parallel.For(0, 16, threadIdx =>
             {

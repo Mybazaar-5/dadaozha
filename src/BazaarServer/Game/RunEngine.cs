@@ -408,11 +408,13 @@ public sealed class RunEngine
             _run.SetBasePlayerAttribute(EPlayerAttributeType.Custom_11, 1);
 
         // P1-10（RC-JULES-START-SPAWN-DEALT-MIX）：
-        // 先在独立 preInitEvents 缓冲区结算开局预设物/技能（StartingItems/StartingSkills/GoldenStart）
+        // 先在独立 preInitEvents 缓冲区结算官方英雄开局固有技能（如猎人 Karnok 的「卡诺克之怒」）、
+        // 开局预设物/技能（StartingItems/StartingSkills/GoldenStart）
         // 以及官方英雄开局固有实体/初始插座（Jules 烤炉、Hero8 音符等），令其实体先行落盘到 _run.Cards（随前置 GameStateSync 落地）；
         // 非实体生成类事件（ExperienceGained/SocketsUnlocked 等）仍留入主事件流，
         // 而实体生成事件绝不与随后首条 Choice/LevelUp 交互包的 CardDealt 同包混发，彻底杜绝 same_batch_spawned_and_dealt_in_choice 与 GetCardContainerBounds 越界崩溃。
         var preInitEvents = new List<IGameSimEvent>();
+        GrantHeroInherentStartingSkills(preInitEvents);
         GrantStarterPresets(_run.CustomRules, preInitEvents);
 
         // 先派发开局生命周期触发（Q45：先注入官方开局 PlayerEffect 以触发 Jules 冰火插座 15d06ad8 等），
@@ -794,6 +796,48 @@ public sealed class RunEngine
         return ci;
     }
 
+    /// <summary>猎人（Karnok）官方开局固有钻石技能：卡诺克之怒（Karnok's Rage，使用小/中/大物品分别获得 4/8/12 怒气）。</summary>
+    public const string KarnokInherentStartingSkillId = "1ac7830c-8506-4e7f-a1b6-8ba302f6a8fe";
+
+    /// <summary>查询指定英雄是否有开局固有自带技能模板 ID（无独立 PlayerEffect 触发器的英雄固有技能）。</summary>
+    public static string? TryGetHeroInherentStartingSkillId(EHero hero) => hero switch
+    {
+        EHero.Karnok => KarnokInherentStartingSkillId,
+        _ => null,
+    };
+
+    /// <summary>
+    /// 发放英雄开局固有技能（如 Karnok 的钻石阶「卡诺克之怒」）：
+    /// 必须在 GrantStarterPresets 之前执行，确保即便玩家在自定义开局中也手动勾选了同一技能，仍会被 P1-44 去重机制自动合并为单份。
+    /// </summary>
+    private void GrantHeroInherentStartingSkills(List<IGameSimEvent> events)
+    {
+        string? inherentSkillId = TryGetHeroInherentStartingSkillId(_run.Hero);
+        if (string.IsNullOrWhiteSpace(inherentSkillId))
+            return;
+
+        foreach (var existing in _run.Cards.Values)
+        {
+            if (existing.Owner == ECombatantId.Player
+                && existing.Type == ECardType.Skill
+                && string.Equals(RunState.ResolveCoreTemplateId(existing), inherentSkillId, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        var coreTpl = _repo.GetCard(inherentSkillId);
+        if (coreTpl == null || !string.Equals(coreTpl.Type, "Skill", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var tier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, coreTpl.DefaultTier);
+        var ci = new CardInstance(coreTpl, tier, enchantment: null, instanceId: _shop.NewId("skl"));
+        if (RegisterSpawnedCoreCard(ci, null, preferredSlot: -1, emitSpawnEvent: true, events) != null)
+        {
+            RecalculateAurasAndSyncBoard(events);
+        }
+    }
+
     private void GrantStarterPresets(CustomRunRuleSet rules, List<IGameSimEvent> events)
     {
         bool grantedAny = false;
@@ -832,7 +876,7 @@ public sealed class RunEngine
                     continue;
                 // P0-03：预设技能构造时即透传服务端前缀 InstanceId
                 var ci = TryCreatePresetCoreCard(spec!, instanceId: _shop.NewId("skl"), allowEnchantment: false);
-                if (ci == null) continue;
+                if (ci == null || MonsterPool.IsBlockedDebugOrBlankArtSkill(ci.Template)) continue;
                 grantedSkillIds.Add(ci.Template.Id);
                 if (RegisterSpawnedCoreCard(ci, null, preferredSlot: -1, emitSpawnEvent: true, events) != null)
                     grantedAny = true;
@@ -3715,6 +3759,14 @@ public sealed class RunEngine
             {
                 _run.ActiveCombatOpponentCustomCardIds[oe.InstanceId] = oe.CustomCardId!;
             }
+        }
+        // 同时保留本场自定义 PvE 遭遇卡（CombatEncounter）的实例映射，确保战斗中与战后复盘顶栏自定义 Boss 立绘持续命中 /api/mods/active-bindings
+        if (!isPvp &&
+            !string.IsNullOrWhiteSpace(_run.ActiveEncounterCardInstanceId) &&
+            _run.Cards.TryGetValue(_run.ActiveEncounterCardInstanceId, out var activeCombatEnc) &&
+            !string.IsNullOrWhiteSpace(activeCombatEnc.CustomCardId))
+        {
+            _run.ActiveCombatOpponentCustomCardIds[activeCombatEnc.InstanceId] = activeCombatEnc.CustomCardId!;
         }
         if (hadPrevOppCustom || _run.ActiveCombatOpponentCustomCardIds.Count > 0)
         {
@@ -9709,14 +9761,25 @@ public sealed class RunEngine
 
         if (rules.StartingSkills is { Count: > 0 })
         {
+            var aiExistingSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var existing in p2Core.Skills)
+            {
+                if (!string.IsNullOrWhiteSpace(existing?.Template?.Id))
+                    aiExistingSkillIds.Add(existing.Template.Id);
+            }
+
             int skillSeq = 0;
             foreach (var spec in rules.StartingSkills)
             {
+                string normId = spec?.TemplateId?.Trim() ?? "";
+                if (string.IsNullOrEmpty(normId) || !aiExistingSkillIds.Add(normId))
+                    continue;
                 var ci = TryCreatePresetCoreCard(spec, $"ai_skl_{skillSeq++}", allowEnchantment: false);
                 if (ci == null || !string.Equals(ci.Template.Type, "Skill", StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (MonsterPool.IsBlockedDebugOrBlankArtSkill(ci.Template))
                     continue;
+                aiExistingSkillIds.Add(ci.Template.Id);
                 p2Core.Skills.Add(ci);
                 mutated = true;
             }

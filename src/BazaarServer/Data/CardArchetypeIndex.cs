@@ -207,8 +207,8 @@ public sealed class CardArchetypeIndex
         var itemDtos = new List<CatalogCardDto>();
         foreach (var tpl in pool.OfType("Item"))
         {
-            if (!IsLegalCatalogCard(pool, repo, tpl)) continue;
             var coreTpl = repo?.GetCard(tpl.Id);
+            if (!IsLegalCustomStartCatalogCard(pool, repo, tpl, coreTpl)) continue;
             ulong mask = _cardMasks.TryGetValue(tpl.Id, out var m) ? m : ComputeArchetypeMask(tpl, coreTpl);
             itemDtos.Add(new CatalogCardDto(
                 tpl.Id,
@@ -222,8 +222,8 @@ public sealed class CardArchetypeIndex
         var skillDtos = new List<CatalogSkillDto>();
         foreach (var tpl in pool.OfType("Skill"))
         {
-            if (!IsLegalCatalogCard(pool, repo, tpl)) continue;
             var coreTpl = repo?.GetCard(tpl.Id);
+            if (!IsLegalCustomStartCatalogCard(pool, repo, tpl, coreTpl)) continue;
             ulong mask = _cardMasks.TryGetValue(tpl.Id, out var m) ? m : ComputeArchetypeMask(tpl, coreTpl);
             skillDtos.Add(new CatalogSkillDto(
                 tpl.Id,
@@ -761,6 +761,17 @@ public sealed class CardArchetypeIndex
         _ => ECardArchetype.None
     };
 
+    /// <summary>
+    /// 退役限时活动/开发者重名调试卡 ID 集合（虽在官方 DB 中保留为 GuidOnly 且有资产，但不应污染自定义开局固定物品/技能自选目录）：
+    /// - 16e3ebba: [Community Team] Katana（与常规武士刀重名的开发者版本）
+    /// - 254017cc: Underground Resistance（已下架限时活动技能，其包裹机制已退出常规池）
+    /// </summary>
+    private static readonly HashSet<string> ExcludedCustomStartRetiredOrDuplicateIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "16e3ebba-d530-489c-8439-3b47a4182c09", // [Community Team] Katana
+        "254017cc-e3b9-486e-9276-850867ceba6b", // Underground Resistance
+    };
+
     private static bool IsLegalCatalogCard(CardPool pool, GameDataRepository? repo, CardPool.CardTemplate tpl)
     {
         if (!pool.IsPlayerSpawnable(tpl, allowGuidOnly: false))
@@ -770,6 +781,48 @@ public sealed class CardArchetypeIndex
         string name = tpl.InternalName ?? string.Empty;
         return !name.Contains("DEFUNCT", StringComparison.OrdinalIgnoreCase)
             && !name.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 自定义开局固定物品/固定技能目录准入判定：
+    /// 相比商店常规流派统计，显式放行合法可玩的 GuidOnly 技能与物品（如野怪专属「吃了你！」、猎人固有「卡诺克之怒」、
+    /// 升级/事件赐技、杜利核心、野怪传奇战利品、探险门票等），同时严格排除 Never 废卡、无图调试卡、退役活动包裹与开发者重名卡。
+    /// </summary>
+    private static bool IsLegalCustomStartCatalogCard(
+        CardPool pool,
+        GameDataRepository? repo,
+        CardPool.CardTemplate tpl,
+        BazaarCore.Models.CardTemplate? coreTpl)
+    {
+        if (!pool.IsPlayerSpawnable(tpl, allowGuidOnly: true))
+            return false;
+        if (repo != null && repo.IsExcluded(tpl.Id))
+            return false;
+        if (coreTpl != null && MonsterPool.IsBlockedDebugOrBlankArtSkill(coreTpl))
+            return false;
+
+        string name = (tpl.InternalName ?? string.Empty).Trim();
+        if (name.Contains("DEFUNCT", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!tpl.IsCustomModCard)
+        {
+            if (ExcludedCustomStartRetiredOrDuplicateIds.Contains(tpl.Id))
+                return false;
+
+            // 剔除 90 张已下架活动的同名重复快递包裹（*'s Package / *' Package），避免自定义物品检索被大量重复包裹刷屏
+            if (string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                && (name.EndsWith("'s Package", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith("' Package", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool IsDebugOrDefunctEncounter(string? internalName)

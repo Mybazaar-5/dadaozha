@@ -1,0 +1,12 @@
+{
+  "$schema": "../../../docs/schemas/bazaar-mod.schema.json#/$defs/LocalizationOverlayDocument",
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "revision": "ai-chan-war-1.0.0",
+  "cardOverrides": {},
+  "uiExact": {
+    "global": {},
+    "contexts": {}
+  },
+  "uiRegex": []
+}

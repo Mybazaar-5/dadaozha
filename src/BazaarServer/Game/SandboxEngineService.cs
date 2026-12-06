@@ -850,9 +850,31 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             }
         }
 
+        // 猎人（Karnok）预设盘面同步保留开局固有钻石技能「卡诺克之怒」，避免清盘重建后丢失怒气运转能力
+        var grantedPresetSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.Equals(targetHero, HeroNames.Karnok, StringComparison.OrdinalIgnoreCase))
+        {
+            var rageTpl = repo.GetCard(RunEngine.KarnokInherentStartingSkillId);
+            if (rageTpl != null && grantedPresetSkillIds.Add(rageTpl.Id))
+            {
+                var (ok, _, gEntry, _) = GrantCoreCardIntoRun(
+                    run,
+                    repo,
+                    pool,
+                    rageTpl,
+                    new SandboxGrantCardRequest(rageTpl.Id, Section: "Hand", Tier: rageTpl.DefaultTier.ToString()));
+                if (ok && gEntry != null)
+                {
+                    AppendSpawnEvents(syncEvents, gEntry);
+                    count++;
+                }
+            }
+        }
+
         // 附加 2 个同英雄 Gold 技能
         var skills = pool.AllSkills
             .Where(s => pool.IsPlayerSpawnable(s) &&
+                        !grantedPresetSkillIds.Contains(s.Id) &&
                         (s.Heroes.Length == 0 || s.Heroes.Contains(targetHero, StringComparer.OrdinalIgnoreCase)))
             .OrderBy(_ => rng.Next())
             .Take(2);

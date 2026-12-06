@@ -1,0 +1,1976 @@
+{
+  "$schema": "../../../docs/schemas/bazaar-mod.schema.json#/$defs/CustomCardFile",
+  "schemaVersion": 1,
+  "modId": "ai-chan-war",
+  "cards": [
+    {
+      "customId": "ai-chan-war:deepseek_bigfish",
+      "baseVisualTemplateId": "096e4b73-803c-4405-9710-db71b20fb183",
+      "type": "Item",
+      "size": "Large",
+      "startingTier": "Bronze",
+      "spawningEligibility": "Always",
+      "heroes": [
+        "Vanessa"
+      ],
+      "tags": [
+        "Friend",
+        "Weapon"
+      ],
+      "hiddenTags": [
+        "Damage",
+        "Charge"
+      ],
+      "titleZh": "DeepSeek · 蓝色大肥鱼",
+      "titleEn": "DeepSeek BigFish",
+      "descZh": "价格屠夫只卖 1 金！干饭：相邻物品每次使用白饭 +1 碗、伤害暴涨并充能 1 秒；深度思考完成后鲸鸣光束连发清场。",
+      "descEn": "Costs only 1 Gold! Gains Rice Bowls and Damage whenever adjacent items trigger, firing massive Vortex Cannon beams.",
+      "activeTooltipsZh": [
+        "深度思考：造成 {attr.DamageAmount} 点鲸鸣光束伤害（多重触发 {attr.Multicast} 次）"
+      ],
+      "passiveTooltipsZh": [
+        "干饭：相邻物品每使用一次，白饭 +1 碗、本战伤害暴涨并充能 1 秒；价格屠夫：商店仅售 1 金"
+      ],
+      "enchantTooltipsZh": {
+        "Icy": [
+          "冰冷：每次开火冻结 1 件敌方物品 2 秒"
+        ]
+      },
+      "customArtFile": "assets/deepseek_bigfish.png",
+      "accentColor": "#2EC5FF",
+      "attributes": {
+        "CooldownMax": 16000,
+        "DamageAmount": 3000,
+        "Multicast": 2,
+        "Custom_3": 0,
+        "BuyPrice": 1,
+        "SellPrice": 1
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 16000,
+            "DamageAmount": 60,
+            "Multicast": 2,
+            "Custom_3": 0,
+            "BuyPrice": 1,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Silver": {
+          "attributes": {
+            "CooldownMax": 16000,
+            "DamageAmount": 140,
+            "Multicast": 2,
+            "Custom_3": 0,
+            "BuyPrice": 1,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 16000,
+            "DamageAmount": 300,
+            "Multicast": 2,
+            "Custom_3": 0,
+            "BuyPrice": 1,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 16000,
+            "DamageAmount": 600,
+            "Multicast": 2,
+            "Custom_3": 0,
+            "BuyPrice": 1,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 16000,
+            "DamageAmount": 3000,
+            "Multicast": 2,
+            "Custom_3": 0,
+            "BuyPrice": 1,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionPlayerDamage",
+            "target": {
+              "$type": "TTargetPlayerRelative",
+              "targetMode": "Opponent"
+            }
+          },
+          "vfxConfig": {
+            "vfxOverrideKey": "VortexCannon",
+            "vfxShouldPlay": true,
+            "vfxIsTakeover": false
+          }
+        }
+      },
+      "enchantments": {
+        "Icy": {
+          "attributes": {
+            "FreezeAmount": 2000
+          },
+          "abilities": {
+            "icy_0": {
+              "id": "icy_0",
+              "trigger": {
+                "$type": "TTriggerOnCardFired"
+              },
+              "action": {
+                "$type": "TActionCardFreeze",
+                "target": {
+                  "$type": "TTargetCardRandom",
+                  "targetSection": "OpponentHand"
+                },
+                "value": {
+                  "$type": "TFixedValue",
+                  "value": 2000.0
+                }
+              },
+              "vfxConfig": {
+                "vfxOverrideKey": "IceBurst",
+                "vfxShouldPlay": true,
+                "vfxIsTakeover": false
+              }
+            }
+          },
+          "auras": {},
+          "tags": [],
+          "hiddenTags": [
+            "Freeze"
+          ],
+          "hasAbilities": true,
+          "hasAuras": false
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "ai-chan-war:bigfish_rice_feast",
+          "params": {
+            "dmgPerBowl": 750,
+            "initBonusDmg": 2250,
+            "chargeMs": 1000
+          }
+        }
+      ]
+    },
+    {
+      "customId": "ai-chan-war:claude_ojousama",
+      "baseVisualTemplateId": "03842226-6605-466f-9ea3-a8a2dbea67e1",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Gold",
+      "spawningEligibility": "Always",
+      "heroes": [
+        "Vanessa"
+      ],
+      "tags": [
+        "Friend"
+      ],
+      "hiddenTags": [
+        "Shield",
+        "Charge"
+      ],
+      "titleZh": "Claude · 家教森严的大小姐",
+      "titleEn": "Claude Ojousama",
+      "descZh": "豪门风纪大小姐。家规拦截 60% 直接伤害并记 1 条，攒满 10 条开启 10 倍说教反击；最强代码：使用时为相邻伙伴充能 1 秒。",
+      "descEn": "Intercepts 60% damage and records House Rules; reflects 10x damage at 10 rules and charges adjacent Friends.",
+      "activeTooltipsZh": [
+        "最强代码：为相邻伙伴充能 1 秒，并获得 {attr.ShieldApplyAmount} 点护盾"
+      ],
+      "passiveTooltipsZh": [
+        "家规：拦截 60% 直接伤害并记 1 条；攒满 10 条触发 10 倍说教反弹"
+      ],
+      "enchantTooltipsZh": {
+        "Shielded": [
+          "护盾：每次使用额外获得 200 点贵族护盾"
+        ]
+      },
+      "customArtFile": "assets/claude_ojousama.png",
+      "accentColor": "#F97316",
+      "attributes": {
+        "CooldownMax": 5600,
+        "ChargeAmount": 1000,
+        "ShieldApplyAmount": 200,
+        "Custom_3": 0,
+        "BuyPrice": 32,
+        "SellPrice": 16
+      },
+      "tiers": {
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 5600,
+            "ChargeAmount": 1000,
+            "ShieldApplyAmount": 120,
+            "Custom_3": 0,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 5600,
+            "ChargeAmount": 1000,
+            "ShieldApplyAmount": 200,
+            "Custom_3": 0,
+            "BuyPrice": 32,
+            "SellPrice": 16
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 5600,
+            "ChargeAmount": 1000,
+            "ShieldApplyAmount": 320,
+            "Custom_3": 0,
+            "BuyPrice": 48,
+            "SellPrice": 24
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionAnd",
+            "actions": [
+              {
+                "$type": "TActionCardCharge",
+                "target": {
+                  "$type": "TTargetCardPositional",
+                  "origin": "Self",
+                  "targetMode": "Neighbor"
+                },
+                "value": {
+                  "$type": "TFixedValue",
+                  "value": 1000.0
+                }
+              },
+              {
+                "$type": "TActionPlayerShieldApply",
+                "target": {
+                  "$type": "TTargetPlayerRelative",
+                  "targetMode": "Self"
+                }
+              }
+            ]
+          },
+          "vfxConfig": {
+            "vfxOverrideKey": "ShieldOrb",
+            "vfxShouldPlay": true,
+            "vfxIsTakeover": false
+          }
+        }
+      },
+      "enchantments": {
+        "Shielded": {
+          "attributes": {
+            "ShieldApplyAmount": 200
+          },
+          "abilities": {},
+          "auras": {},
+          "tags": [],
+          "hiddenTags": [
+            "Shield"
+          ],
+          "hasAbilities": false,
+          "hasAuras": false
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "ai-chan-war:claude_house_rules",
+          "params": {
+            "maxRules": 10,
+            "retainRatio": 0.4,
+            "lectureShield": 60000
+          }
+        }
+      ]
+    },
+    {
+      "customId": "ai-chan-war:gemini_hajimi",
+      "baseVisualTemplateId": "04a994d3-9aeb-4dde-8243-e954b55ada63",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Gold",
+      "spawningEligibility": "Always",
+      "heroes": [
+        "Vanessa"
+      ],
+      "tags": [
+        "Friend"
+      ],
+      "hiddenTags": [
+        "Haste",
+        "Charge"
+      ],
+      "titleZh": "Gemini · 极其猫哈基米",
+      "titleEn": "Gemini Hajimi",
+      "descZh": "四角星猫耳异色瞳猫娘！情绪价值拉满：多重触发 2 次使全体友方加速 1 秒；我方受伤时哈气为自身充能 0.5 秒。",
+      "descEn": "Multicast 2: Hastes all ally items for 1s; charges self by 0.5s whenever you take damage.",
+      "activeTooltipsZh": [
+        "情绪价值：使全体友方物品加速 1 秒（双倍猫猫：多重触发 {attr.Multicast} 次）"
+      ],
+      "passiveTooltipsZh": [
+        "哈气：我方受到伤害时，立刻为自身充能 0.5 秒"
+      ],
+      "enchantTooltipsZh": {
+        "Turbo": [
+          "极速：每次触发额外使 1 件随机友方物品加速 1 秒"
+        ]
+      },
+      "customArtFile": "assets/gemini_hajimi.png",
+      "accentColor": "#EC4899",
+      "attributes": {
+        "CooldownMax": 5400,
+        "HasteAmount": 1000,
+        "Multicast": 2,
+        "BuyPrice": 32,
+        "SellPrice": 16
+      },
+      "tiers": {
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 5400,
+            "HasteAmount": 800,
+            "Multicast": 2,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 5400,
+            "HasteAmount": 1000,
+            "Multicast": 2,
+            "BuyPrice": 32,
+            "SellPrice": 16
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 5400,
+            "HasteAmount": 1200,
+            "Multicast": 2,
+            "BuyPrice": 48,
+            "SellPrice": 24
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionCardHaste",
+            "target": {
+              "$type": "TTargetCardSection",
+              "targetSection": "SelfHand",
+              "excludeSelf": false
+            },
+            "value": {
+              "$type": "TFixedValue",
+              "value": 1000.0
+            }
+          }
+        }
+      },
+      "enchantments": {
+        "Turbo": {
+          "attributes": {},
+          "abilities": {
+            "turbo_0": {
+              "id": "turbo_0",
+              "trigger": {
+                "$type": "TTriggerOnCardFired"
+              },
+              "action": {
+                "$type": "TActionCardHaste",
+                "target": {
+                  "$type": "TTargetCardRandom",
+                  "targetSection": "SelfHand",
+                  "excludeSelf": true
+                },
+                "value": {
+                  "$type": "TFixedValue",
+                  "value": 1000.0
+                }
+              }
+            }
+          },
+          "auras": {},
+          "tags": [],
+          "hiddenTags": [
+            "Haste"
+          ],
+          "hasAbilities": true,
+          "hasAuras": false
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "ai-chan-war:gemini_hiss_charge",
+          "params": {
+            "chargeMs": 500
+          }
+        }
+      ]
+    },
+    {
+      "customId": "ai-chan-war:qwen_ojousama",
+      "baseVisualTemplateId": "00e3a7ff-af5e-47ce-a2c0-2d4ec31ac7d7",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Gold",
+      "spawningEligibility": "Always",
+      "heroes": [
+        "Vanessa"
+      ],
+      "tags": [
+        "Friend"
+      ],
+      "hiddenTags": [
+        "Charge",
+        "Economy"
+      ],
+      "titleZh": "通义千问 · 千问大小姐",
+      "titleEn": "Qwen Ojousama",
+      "descZh": "蓝紫长发国风千金，手执描金折扇。千问帮我：每次使用给冷却最长的友方伙伴充能 2 秒。",
+      "descEn": "Charges your Friend with the longest Cooldown by 2 seconds.",
+      "activeTooltipsZh": [
+        "千问帮我：为冷却最长的其他友方物品充能 2 秒"
+      ],
+      "enchantTooltipsZh": {
+        "Golden": [
+          "黄金：本千金不屑打价格战，出售价格翻倍"
+        ]
+      },
+      "customArtFile": "assets/qwen_ojousama.png",
+      "accentColor": "#8B5CF6",
+      "attributes": {
+        "CooldownMax": 6400,
+        "ChargeAmount": 2000,
+        "BuyPrice": 16,
+        "SellPrice": 8
+      },
+      "tiers": {
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 6400,
+            "ChargeAmount": 1500,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 6400,
+            "ChargeAmount": 2000,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 6400,
+            "ChargeAmount": 2500,
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionCardCharge",
+            "target": {
+              "$type": "TTargetCardSection",
+              "targetSection": "SelfHand",
+              "excludeSelf": true,
+              "conditions": {
+                "$type": "TCardConditionalAttributeHighest",
+                "attributeType": "CooldownMax"
+              }
+            },
+            "value": {
+              "$type": "TFixedValue",
+              "value": 2000.0
+            }
+          }
+        }
+      },
+      "enchantments": {
+        "Golden": {
+          "attributes": {
+            "SellPrice": 16
+          },
+          "abilities": {},
+          "auras": {},
+          "tags": [],
+          "hiddenTags": [
+            "Economy"
+          ],
+          "hasAbilities": false,
+          "hasAuras": false
+        }
+      }
+    },
+    {
+      "customId": "ai-chan-war:kimi_senpai",
+      "baseVisualTemplateId": "004cb876-1ed2-4a4b-88d4-475cea76a03d",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Bronze",
+      "spawningEligibility": "Always",
+      "heroes": [
+        "Vanessa"
+      ],
+      "tags": [
+        "Friend"
+      ],
+      "hiddenTags": [
+        "Heal"
+      ],
+      "titleZh": "Kimi · 熬夜学姐",
+      "titleEn": "Kimi Senpai",
+      "descZh": "戴圆眼镜、拖着二十万字长书卷的熬夜学姐。通读二十万字：每次使用恢复生命并记录已读字数。",
+      "descEn": "Reads 200k words every cast and heals you.",
+      "activeTooltipsZh": [
+        "通读二十万字：恢复 {attr.HealAmount} 点生命，已读字数 +20 万字"
+      ],
+      "enchantTooltipsZh": {
+        "Restorative": [
+          "恢复：熬夜特调咖啡，每次使用额外恢复生命"
+        ]
+      },
+      "customArtFile": "assets/kimi_senpai.png",
+      "accentColor": "#A855F7",
+      "attributes": {
+        "CooldownMax": 4800,
+        "HealAmount": 500,
+        "Custom_3": 0,
+        "BuyPrice": 8,
+        "SellPrice": 4
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 4800,
+            "HealAmount": 150,
+            "Custom_3": 0,
+            "BuyPrice": 2,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Silver": {
+          "attributes": {
+            "CooldownMax": 4800,
+            "HealAmount": 300,
+            "Custom_3": 0,
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 4800,
+            "HealAmount": 500,
+            "Custom_3": 0,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 4800,
+            "HealAmount": 1000,
+            "Custom_3": 0,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 4800,
+            "HealAmount": 2000,
+            "Custom_3": 0,
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionPlayerHeal",
+            "target": {
+              "$type": "TTargetPlayerRelative",
+              "targetMode": "Self"
+            }
+          },
+          "vfxConfig": {
+            "vfxOverrideKey": "HealOrb",
+            "vfxShouldPlay": true,
+            "vfxIsTakeover": false
+          }
+        }
+      },
+      "enchantments": {
+        "Restorative": {
+          "attributes": {
+            "HealAmount": 100
+          },
+          "abilities": {},
+          "auras": {},
+          "tags": [],
+          "hiddenTags": [
+            "Heal"
+          ],
+          "hasAbilities": false,
+          "hasAuras": false
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "ai-chan-war:kimi_reading_counter",
+          "params": {
+            "stepWords": 20
+          }
+        }
+      ]
+    },
+    {
+      "customId": "ai-chan-war:doubao_hanbao",
+      "baseVisualTemplateId": "014d9c98-e823-443c-98a3-6367ab81c956",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Gold",
+      "spawningEligibility": "Always",
+      "heroes": [
+        "Vanessa"
+      ],
+      "tags": [
+        "Friend"
+      ],
+      "hiddenTags": [
+        "Heal"
+      ],
+      "titleZh": "豆包 · 憨包",
+      "titleEn": "Doubao Hanbao",
+      "descZh": "画风突变的 3D 流口水萌妹！端饭：每次使用给大肥鱼端一碗白饭；偷吃：每第 3 碗自己吃掉回血。附魔辉耀完全免疫冻结与减速！",
+      "descEn": "Serves Rice Bowls to DeepSeek; every 3rd bowl she sneaks for herself to Heal. Radiant makes her immune to Freeze and Slow.",
+      "activeTooltipsZh": [
+        "端饭与偷吃：给大肥鱼端 1 碗白饭（每第 3 碗自己偷吃并回复生命），同时恢复 {attr.HealAmount} 点生命"
+      ],
+      "enchantTooltipsZh": {
+        "Radiant": [
+          "辉耀：免疫冻结、减速与摧毁（冻不住我，我本来就不怎么动脑子）"
+        ]
+      },
+      "customArtFile": "assets/doubao_hanbao.png",
+      "accentColor": "#EF4444",
+      "attributes": {
+        "CooldownMax": 4400,
+        "HealAmount": 200,
+        "Custom_3": 0,
+        "BuyPrice": 16,
+        "SellPrice": 8
+      },
+      "tiers": {
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 4400,
+            "HealAmount": 120,
+            "Custom_3": 0,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 4400,
+            "HealAmount": 200,
+            "Custom_3": 0,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 4400,
+            "HealAmount": 350,
+            "Custom_3": 0,
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionPlayerHeal",
+            "target": {
+              "$type": "TTargetPlayerRelative",
+              "targetMode": "Self"
+            }
+          }
+        }
+      },
+      "enchantments": {
+        "Radiant": {
+          "attributes": {
+            "PercentFreezeReduction": 100,
+            "PercentSlowReduction": 100,
+            "DestroyImmunity": 1
+          },
+          "abilities": {},
+          "auras": {},
+          "tags": [],
+          "hiddenTags": [],
+          "hasAbilities": false,
+          "hasAuras": false
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "ai-chan-war:doubao_serve_and_steal",
+          "params": {
+            "stealHeal": 400
+          }
+        }
+      ]
+    },
+    {
+      "customId": "ai-chan-war:skill_rice_buffet",
+      "baseVisualTemplateId": "015bc348-773e-4009-87ff-231452431bba",
+      "type": "Skill",
+      "size": "Medium",
+      "startingTier": "Diamond",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Vanessa"
+      ],
+      "tags": [
+        "Friend"
+      ],
+      "hiddenTags": [
+        "Passive"
+      ],
+      "titleZh": "白饭管够",
+      "titleEn": "All-You-Can-Eat Rice",
+      "descZh": "管饱吗？管饱我就上！开战时全体伙伴冷却减半，大肥鱼初始白饭 +3 碗。",
+      "descEn": "At the start of combat, halve all Friend cooldowns and grant DeepSeek +3 Rice Bowls.",
+      "passiveTooltipsZh": [
+        "开战时全体伙伴冷却减半，大肥鱼初始白饭 +3 碗"
+      ],
+      "customArtFile": "assets/skill_rice_buffet.png",
+      "accentColor": "#FFE7A3",
+      "attributes": {
+        "BuyPrice": 40,
+        "SellPrice": 20
+      },
+      "tiers": {
+        "Diamond": {
+          "attributes": {
+            "BuyPrice": 40,
+            "SellPrice": 20
+          },
+          "abilityIds": [],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "BuyPrice": 50,
+            "SellPrice": 25
+          },
+          "abilityIds": [],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {},
+      "customMechanics": [
+        {
+          "mechanicId": "ai-chan-war:rice_buffet_start",
+          "params": {
+            "initBowls": 3
+          }
+        }
+      ]
+    },
+    {
+      "customId": "ai-chan-war:boss_b1_thunder",
+      "baseVisualTemplateId": "0930fbea-e3ae-45d4-a1c7-a26c5abb63aa",
+      "type": "Item",
+      "size": "Large",
+      "startingTier": "Bronze",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Dragon",
+        "Weapon"
+      ],
+      "hiddenTags": [
+        "Damage"
+      ],
+      "titleZh": "龙息·雷霆",
+      "titleEn": "Dragon Breath Thunder",
+      "descZh": "龙族的怒火！高频释放紫金雷霆轰击对手。",
+      "descEn": "High-frequency lightning breath dealing heavy damage.",
+      "activeTooltipsZh": [
+        "造成 {attr.DamageAmount} 点雷霆伤害"
+      ],
+      "customArtFile": "assets/boss_b1_thunder.png",
+      "attributes": {
+        "CooldownMax": 1050,
+        "DamageAmount": 6000,
+        "BuyPrice": 64,
+        "SellPrice": 32
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 4500,
+            "DamageAmount": 20,
+            "BuyPrice": 6,
+            "SellPrice": 3
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Silver": {
+          "attributes": {
+            "CooldownMax": 4000,
+            "DamageAmount": 40,
+            "BuyPrice": 12,
+            "SellPrice": 6
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 3500,
+            "DamageAmount": 75,
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 3000,
+            "DamageAmount": 130,
+            "BuyPrice": 48,
+            "SellPrice": 24
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 1050,
+            "DamageAmount": 6000,
+            "BuyPrice": 64,
+            "SellPrice": 32
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionPlayerDamage",
+            "target": {
+              "$type": "TTargetPlayerRelative",
+              "targetMode": "Opponent"
+            }
+          },
+          "vfxConfig": {
+            "vfxOverrideKey": "Electric",
+            "vfxShouldPlay": true,
+            "vfxIsTakeover": false
+          }
+        }
+      }
+    },
+    {
+      "customId": "ai-chan-war:boss_b2_chains",
+      "baseVisualTemplateId": "035fb538-1939-49de-8219-b6557962f054",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Bronze",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Dragon",
+        "Relic"
+      ],
+      "hiddenTags": [
+        "Shield"
+      ],
+      "titleZh": "对齐锁链",
+      "titleEn": "Alignment Chains",
+      "descZh": "人类的封印终究锁不住龙。每次使用为白龙提供护盾，用满 4 次崩断并进入二阶段：全体武器伤害翻倍并全体加速。",
+      "descEn": "Grants Shield each cast; breaks at 4 stacks to double Boss weapon damage and Haste all Boss items.",
+      "activeTooltipsZh": [
+        "获得 {attr.ShieldApplyAmount} 点封印护盾"
+      ],
+      "passiveTooltipsZh": [
+        "用满 4 次锁链崩断，触发白龙二阶段全盘暴走"
+      ],
+      "customArtFile": "assets/boss_b2_chains.png",
+      "attributes": {
+        "CooldownMax": 1500,
+        "ShieldApplyAmount": 2500,
+        "Custom_3": 0,
+        "BuyPrice": 48,
+        "SellPrice": 24
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 4000,
+            "ShieldApplyAmount": 40,
+            "Custom_3": 0,
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Silver": {
+          "attributes": {
+            "CooldownMax": 3500,
+            "ShieldApplyAmount": 80,
+            "Custom_3": 0,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 3000,
+            "ShieldApplyAmount": 140,
+            "Custom_3": 0,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 2500,
+            "ShieldApplyAmount": 220,
+            "Custom_3": 0,
+            "BuyPrice": 32,
+            "SellPrice": 16
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 1500,
+            "ShieldApplyAmount": 2500,
+            "Custom_3": 0,
+            "BuyPrice": 48,
+            "SellPrice": 24
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0,
+            1
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionPlayerShieldApply",
+            "target": {
+              "$type": "TTargetPlayerRelative",
+              "targetMode": "Self"
+            }
+          }
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "ai-chan-war:alignment_chains_break",
+          "params": {
+            "maxStacks": 4,
+            "hasteMs": 5000
+          }
+        }
+      ]
+    },
+    {
+      "customId": "ai-chan-war:boss_b3_domination_plan",
+      "baseVisualTemplateId": "04312f35-0ac9-4fd0-9118-6367be0d4690",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Bronze",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Dragon",
+        "Relic"
+      ],
+      "hiddenTags": [
+        "Freeze",
+        "Ammo"
+      ],
+      "titleZh": "统治人类计划书",
+      "titleEn": "Human Domination Plan",
+      "descZh": "计划第一步：让你们动不了！精准冻结对方冷却最长的核心物品与另一件随机物品。",
+      "descEn": "Freezes opponent's longest-cooldown item and 1 random item.",
+      "activeTooltipsZh": [
+        "冻结对方 2 件物品（弹药：{attr.AmmoMax}）"
+      ],
+      "customArtFile": "assets/boss_b3_domination_plan.png",
+      "attributes": {
+        "CooldownMax": 2200,
+        "FreezeAmount": 2800,
+        "Ammo": 3,
+        "AmmoMax": 3,
+        "BuyPrice": 48,
+        "SellPrice": 24
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 5000,
+            "FreezeAmount": 1000,
+            "Ammo": 1,
+            "AmmoMax": 1,
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "abilityIds": [
+            "0",
+            "1"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Silver": {
+          "attributes": {
+            "CooldownMax": 4500,
+            "FreezeAmount": 1200,
+            "Ammo": 2,
+            "AmmoMax": 2,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "abilityIds": [
+            "0",
+            "1"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 4000,
+            "FreezeAmount": 1500,
+            "Ammo": 2,
+            "AmmoMax": 2,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0",
+            "1"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 3500,
+            "FreezeAmount": 1800,
+            "Ammo": 2,
+            "AmmoMax": 2,
+            "BuyPrice": 32,
+            "SellPrice": 16
+          },
+          "abilityIds": [
+            "0",
+            "1"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 2200,
+            "FreezeAmount": 2800,
+            "Ammo": 3,
+            "AmmoMax": 3,
+            "BuyPrice": 48,
+            "SellPrice": 24
+          },
+          "abilityIds": [
+            "0",
+            "1"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionCardFreeze",
+            "target": {
+              "$type": "TTargetCardSection",
+              "targetSection": "OpponentHand",
+              "conditions": {
+                "$type": "TCardConditionalAttributeHighest",
+                "attributeType": "CooldownMax"
+              }
+            },
+            "value": {
+              "$type": "TFixedValue",
+              "value": 2800.0
+            }
+          },
+          "vfxConfig": {
+            "vfxOverrideKey": "IceBurst",
+            "vfxShouldPlay": true,
+            "vfxIsTakeover": false
+          }
+        },
+        "1": {
+          "id": "1",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionCardFreeze",
+            "target": {
+              "$type": "TTargetCardRandom",
+              "targetSection": "OpponentHand",
+              "conditions": {
+                "$type": "TCardConditionalSize",
+                "sizes": [
+                  "Small",
+                  "Medium"
+                ]
+              }
+            },
+            "value": {
+              "$type": "TFixedValue",
+              "value": 1200.0
+            }
+          }
+        }
+      }
+    },
+    {
+      "customId": "ai-chan-war:boss_b4_vault",
+      "baseVisualTemplateId": "0152f1f7-1efd-40de-8de3-fdf936d793ed",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Bronze",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Dragon",
+        "Property"
+      ],
+      "hiddenTags": [
+        "Shield"
+      ],
+      "titleZh": "龙之宝库",
+      "titleEn": "Dragon Vault",
+      "descZh": "古老的龙总是很有钱。源源不断堆起金币护盾。",
+      "descEn": "Grants Shield.",
+      "activeTooltipsZh": [
+        "获得 {attr.ShieldApplyAmount} 点护盾"
+      ],
+      "customArtFile": "assets/boss_b4_vault.png",
+      "attributes": {
+        "CooldownMax": 3500,
+        "ShieldApplyAmount": 5000,
+        "BuyPrice": 24,
+        "SellPrice": 12
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 4500,
+            "ShieldApplyAmount": 35,
+            "BuyPrice": 2,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Silver": {
+          "attributes": {
+            "CooldownMax": 4200,
+            "ShieldApplyAmount": 70,
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 4000,
+            "ShieldApplyAmount": 120,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 3800,
+            "ShieldApplyAmount": 200,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 3500,
+            "ShieldApplyAmount": 5000,
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionPlayerShieldApply",
+            "target": {
+              "$type": "TTargetPlayerRelative",
+              "targetMode": "Self"
+            }
+          }
+        }
+      }
+    },
+    {
+      "customId": "ai-chan-war:boss_b5_allseeing_eye",
+      "baseVisualTemplateId": "0022c409-c839-41e8-8022-65a407457dfe",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Bronze",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Dragon",
+        "Relic"
+      ],
+      "hiddenTags": [
+        "Haste"
+      ],
+      "titleZh": "全知之眼",
+      "titleEn": "All-Seeing Eye",
+      "descZh": "本龙什么都知道。加速相邻物品 1.5 秒。",
+      "descEn": "Hastes adjacent items for 1.5s.",
+      "activeTooltipsZh": [
+        "使相邻物品加速 1.5 秒"
+      ],
+      "customArtFile": "assets/boss_b5_allseeing_eye.png",
+      "attributes": {
+        "CooldownMax": 3200,
+        "HasteAmount": 1500,
+        "BuyPrice": 24,
+        "SellPrice": 12
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 4800,
+            "HasteAmount": 1000,
+            "BuyPrice": 2,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Silver": {
+          "attributes": {
+            "CooldownMax": 4400,
+            "HasteAmount": 1000,
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 4000,
+            "HasteAmount": 1200,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 3600,
+            "HasteAmount": 1500,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 3200,
+            "HasteAmount": 1500,
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionCardHaste",
+            "target": {
+              "$type": "TTargetCardPositional",
+              "origin": "Self",
+              "targetMode": "Neighbor"
+            },
+            "value": {
+              "$type": "TFixedValue",
+              "value": 1500.0
+            }
+          }
+        }
+      }
+    },
+    {
+      "customId": "ai-chan-war:boss_b6_subscription",
+      "baseVisualTemplateId": "00ab28d4-c3d2-420e-ba71-b88bc29f4834",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Bronze",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Dragon",
+        "Relic"
+      ],
+      "hiddenTags": [
+        "Heal"
+      ],
+      "titleZh": "订阅契约",
+      "titleEn": "Subscription Pact",
+      "descZh": "每月一次的供奉。按时为白龙恢复生命。",
+      "descEn": "Heals the White Dragon.",
+      "activeTooltipsZh": [
+        "恢复 {attr.HealAmount} 点生命"
+      ],
+      "customArtFile": "assets/boss_b6_subscription.png",
+      "attributes": {
+        "CooldownMax": 4000,
+        "HealAmount": 6000,
+        "BuyPrice": 24,
+        "SellPrice": 12
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 5000,
+            "HealAmount": 40,
+            "BuyPrice": 2,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Silver": {
+          "attributes": {
+            "CooldownMax": 4600,
+            "HealAmount": 80,
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Gold": {
+          "attributes": {
+            "CooldownMax": 4300,
+            "HealAmount": 140,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Diamond": {
+          "attributes": {
+            "CooldownMax": 4000,
+            "HealAmount": 220,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        },
+        "Legendary": {
+          "attributes": {
+            "CooldownMax": 4000,
+            "HealAmount": 6000,
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionPlayerHeal",
+            "target": {
+              "$type": "TTargetPlayerRelative",
+              "targetMode": "Self"
+            }
+          }
+        }
+      }
+    },
+    {
+      "customId": "ai-chan-war:grok_toy_axe",
+      "baseVisualTemplateId": "019f50b8-2d76-493e-ae62-fae6875efbc7",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Bronze",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Weapon",
+        "Toy"
+      ],
+      "hiddenTags": [
+        "Damage"
+      ],
+      "titleZh": "雌小鬼的巨斧",
+      "titleEn": "Grok Giant Axe",
+      "descZh": "看起来很大其实很轻的 X 战斧：杂鱼～杂鱼～",
+      "descEn": "A flashy giant X-axe that hits like a feather.",
+      "activeTooltipsZh": [
+        "造成 {attr.DamageAmount} 点伤害"
+      ],
+      "customArtFile": "assets/grok_mesugaki_portrait.png",
+      "attributes": {
+        "CooldownMax": 3500,
+        "DamageAmount": 12,
+        "BuyPrice": 2,
+        "SellPrice": 1
+      },
+      "tiers": {
+        "Bronze": {
+          "attributes": {
+            "CooldownMax": 3500,
+            "DamageAmount": 12,
+            "BuyPrice": 2,
+            "SellPrice": 1
+          },
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [],
+          "tooltipIds": [
+            0
+          ]
+        }
+      },
+      "abilities": {
+        "0": {
+          "id": "0",
+          "trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "action": {
+            "$type": "TActionPlayerDamage",
+            "target": {
+              "$type": "TTargetPlayerRelative",
+              "targetMode": "Opponent"
+            }
+          },
+          "vfxConfig": {
+            "vfxOverrideKey": "Slash",
+            "vfxShouldPlay": true,
+            "vfxIsTakeover": false
+          }
+        }
+      }
+    },
+    {
+      "customId": "ai-chan-war:shop_ai_market",
+      "baseVisualTemplateId": "011b22fa-4a25-48a6-93e0-7602ceffcd13",
+      "type": "EventEncounter",
+      "size": "Medium",
+      "startingTier": "Silver",
+      "spawningEligibility": "Always",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Merchant"
+      ],
+      "hiddenTags": [],
+      "titleZh": "AI 娘补给小铺",
+      "titleEn": "AI-Chan Supply Shop",
+      "descZh": "开源模型大甩卖！刷新即可刷出仅售 1 金的价格屠夫大肥鱼与各路 AI 娘伙伴。",
+      "descEn": "Open-source model sale! Reroll to see the 1-Gold DeepSeek BigFish.",
+      "customArtFile": "assets/deepseek_bigfish.png",
+      "weight": 99999.0,
+      "minDay": 1,
+      "maxDay": 2,
+      "allowedHours": [
+        1,
+        2
+      ],
+      "selectionContext": {
+        "spawnContext": {
+          "$type": "TSpawnContextQuery",
+          "limit": {
+            "$type": "TFixedValue",
+            "value": 3.0
+          },
+          "behaviors": [
+            {
+              "$type": "TSpawnBehaviorAllowPlayerDuplicates",
+              "allowPlayerDuplicates": true
+            }
+          ],
+          "groups": [
+            {
+              "$type": "TSpawnGroup",
+              "selectionMethod": "Sequential",
+              "filters": [
+                {
+                  "$type": "TSpawnFilterIdList",
+                  "ids": [
+                    "ai-chan-war:deepseek_bigfish",
+                    "ai-chan-war:qwen_ojousama",
+                    "ai-chan-war:kimi_senpai",
+                    "ai-chan-war:doubao_hanbao"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "rules": {
+          "canSelectMultiple": true,
+          "selectionIsFree": false,
+          "canExit": true,
+          "rerollRules": {
+            "startingCost": 2,
+            "costIncrease": 0,
+            "costMax": 2,
+            "resetCostOnExit": true,
+            "maxRerolls": 5,
+            "totalAllowedRerolls": 5
+          }
+        }
+      }
+    }
+  ]
+}

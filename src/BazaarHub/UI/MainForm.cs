@@ -1584,8 +1584,8 @@ public sealed class MainForm : Form
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-        int padX = HubTheme.Scale(panel, 18);
-        int embSz = HubTheme.Scale(panel, 42);
+        int padX = HubTheme.Scale(panel, 14);
+        int embSz = HubTheme.Scale(panel, 40);
         int embY = (panel.Height - embSz) / 2;
 
         RectangleF emblem = new(padX, embY, embSz, embSz);
@@ -1604,23 +1604,23 @@ public sealed class MainForm : Form
             }
         }
 
-        int textX = padX + embSz + HubTheme.Scale(panel, 11);
-        int textW = Math.Max(40, panel.Width - textX - HubTheme.Scale(panel, 10));
+        int textX = padX + embSz + HubTheme.Scale(panel, 10);
+        int textW = Math.Max(40, panel.Width - textX - HubTheme.Scale(panel, 6));
         TextRenderer.DrawText(
             g,
-            "大盗扎 DADAOZHA",
+            "大盗扎",
             HubTheme.FontBrand,
             new Rectangle(textX, embY + 1, textW, HubTheme.Scale(panel, 22)),
             HubTheme.GoldLight,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
 
         TextRenderer.DrawText(
             g,
-            "大盗扎自建服启动器",
+            "DADAOZHA 自建服启动器",
             HubTheme.FontSmall,
-            new Rectangle(textX, embY + HubTheme.Scale(panel, 22), textW, HubTheme.Scale(panel, 18)),
+            new Rectangle(textX, embY + HubTheme.Scale(panel, 23), textW, HubTheme.Scale(panel, 18)),
             HubTheme.TextSecondary,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
 
         using var sep = new Pen(HubTheme.BorderHairline, 1f);
         g.DrawLine(sep, padX, panel.Height - 1, panel.Width - padX, panel.Height - 1);

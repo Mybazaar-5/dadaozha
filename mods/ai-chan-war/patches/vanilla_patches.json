@@ -1,0 +1,6 @@
+{
+  "$schema": "../../../docs/schemas/bazaar-mod.schema.json#/$defs/CardPatchFile",
+  "schemaVersion": 1,
+  "modId": "ai-chan-war",
+  "patches": []
+}

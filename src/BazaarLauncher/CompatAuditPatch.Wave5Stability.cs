@@ -2028,20 +2028,21 @@ internal static partial class CompatAuditPatch
             if (obj == null) return;
             var cur = GameInspector.GetMember(obj, "CurrentState");
             string curStateName = cur?.GetType().Name ?? "";
-            if (!string.Equals(curStateName, "EncounterState", StringComparison.Ordinal))
+            if (!string.Equals(curStateName, "EncounterState", StringComparison.Ordinal)
+                && !string.Equals(curStateName, "CombatState", StringComparison.Ordinal))
             {
                 Interlocked.Increment(ref _w5EncounterPortraitSeq);
                 return;
             }
 
             int seq = Interlocked.Increment(ref _w5EncounterPortraitSeq);
-            // 覆盖前店 ClearBoardTriggerComponent.Show() 600ms 延迟 ClearPortrait 竞态窗口（300ms / 750ms 双点复核）
+            // 覆盖前店 ClearBoardTriggerComponent.Show() 600ms 延迟 ClearPortrait 及奇遇链式进 PvE 战斗竞态窗口（300ms / 750ms 双点复核）
             foreach (int delayMs in new[] { 300, 750 })
             {
                 _ = Task.Delay(delayMs).ContinueWith(_ =>
                 {
                     if (Volatile.Read(ref _w5EncounterPortraitSeq) != seq) return;
-                    MainThreadDispatcher.Enqueue(() => RecoverMissingEncounterPortraitOnMain(seq, $"EncounterEnter({delayMs}ms)"));
+                    MainThreadDispatcher.Enqueue(() => RecoverMissingEncounterPortraitOnMain(seq, $"{curStateName}Enter({delayMs}ms)"));
                 }, TaskScheduler.Default);
             }
         }
@@ -2082,11 +2083,14 @@ internal static partial class CompatAuditPatch
             if (_w5RecoveringEncounterPortrait) return;
 
             var curAppState = GameInspector.GetCurrentAppState();
-            if (curAppState == null || !string.Equals(curAppState.GetType().Name, "EncounterState", StringComparison.Ordinal))
+            string curAppName = curAppState?.GetType().Name ?? "";
+            if (!string.Equals(curAppName, "EncounterState", StringComparison.Ordinal)
+                && !string.Equals(curAppName, "CombatState", StringComparison.Ordinal))
                 return;
 
             var dataState = GameInspector.GetDataCurrentState();
-            if (GameInspector.GetMember(dataState, "StateName") is not ERunState runState || runState != ERunState.Encounter)
+            if (GameInspector.GetMember(dataState, "StateName") is not ERunState runState
+                || (runState != ERunState.Encounter && runState != ERunState.Combat))
                 return;
 
             Guid encId = GameInspector.GetDataCurrentEncounterIdGuid();

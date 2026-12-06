@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "modId": "ai-chan-war",
+  "assets": {
+    "assets/deepseek_bigfish.png": {
+      "sha256": "fb0bca323121ac9f43b47864beb18c9ff2f193ff237c7035d037bdd842807bb2",
+      "bytes": 730880,
+      "width": 768,
+      "height": 512,
+      "mime": "image/png"
+    },
+    "assets/claude_ojousama.png": {
+      "sha256": "3719959a018ba5c3f87b8534f8fc84fbf3323d420ae8c0a8e5754336bf067241",
+      "bytes": 533187,
+      "width": 512,
+      "height": 512,
+      "mime": "image/png"
+    },
+    "assets/gemini_hajimi.png": {
+      "sha256": "0e14a3e1f477053348ba5de234a4fb5f6cf6896e868b2dad4c9f04b45bc03dd0",
+      "bytes": 585755,
+      "width": 512,
+      "height": 512,
+      "mime": "image/png"
+    },
+    "assets/qwen_ojousama.png": {
+      "sha256": "0913caae1af8102721f4a8bffc55f5f44edcf810fdb2aa062cd013bd014e91ab",
+      "bytes": 1017718,
+      "width": 512,
+      "height": 1024,
+      "mime": "image/png"
+    },
+    "assets/kimi_senpai.png": {
+      "sha256": "40d6ebda3a1bb3609b2fbc6532247179f97b308874d3f6c0c04b522413abeeca",
+      "bytes": 1019632,
+      "width": 512,
+      "height": 1024,
+      "mime": "image/png"
+    },
+    "assets/doubao_hanbao.png": {
+      "sha256": "446fc390ae3f7b173b85b1278dd7c23666e91c1017889b7b1c0009747bfc2348",
+      "bytes": 689389,
+      "width": 512,
+      "height": 1024,
+      "mime": "image/png"
+    },
+    "assets/skill_rice_buffet.png": {
+      "sha256": "f2e1a61b90fd502d581dcc3e8880704b3d584c2322b82097d048385a11e2621a",
+      "bytes": 468567,
+      "width": 512,
+      "height": 512,
+      "mime": "image/png"
+    },
+    "assets/boss_b1_thunder.png": {
+      "sha256": "e0c38b0e1d2d265468fe64bf7ff966846aa2bdf1cf361e02461137f77895158d",
+      "bytes": 832073,
+      "width": 768,
+      "height": 512,
+      "mime": "image/png"
+    },
+    "assets/boss_b2_chains.png": {
+      "sha256": "65fd10ef8b75e36cb83394cb7cf64ff5b1fd3fcf12ab25aec1a9437e80917cb4",
+      "bytes": 565261,
+      "width": 512,
+      "height": 512,
+      "mime": "image/png"
+    },
+    "assets/boss_b3_domination_plan.png": {
+      "sha256": "fea86c784f2daff7b149a6afecf4348ce8bfea3b435351ae31bb2a0dd97f0f88",
+      "bytes": 479242,
+      "width": 512,
+      "height": 512,
+      "mime": "image/png"
+    },
+    "assets/boss_b4_vault.png": {
+      "sha256": "9b94a594a2c1a9474c22d565fab3203c378e36ae5aa8625be55e9703fedb1490",
+      "bytes": 1037540,
+      "width": 512,
+      "height": 1024,
+      "mime": "image/png"
+    },
+    "assets/boss_b5_allseeing_eye.png": {
+      "sha256": "5ceefdf2c407e58679c346023d22fb05a928bdf6d558523d157eb89c1cf2b4b5",
+      "bytes": 960015,
+      "width": 512,
+      "height": 1024,
+      "mime": "image/png"
+    },
+    "assets/boss_b6_subscription.png": {
+      "sha256": "00104b1a2382ea04bc9a42814a73a09c2d95d2def8e4c181af957636b6779cea",
+      "bytes": 954840,
+      "width": 512,
+      "height": 1024,
+      "mime": "image/png"
+    },
+    "assets/gpt_whitedragon_portrait.png": {
+      "sha256": "871c3fcc60f6b073456759453588b66728faf2db432073f9b6f126006fffeb73",
+      "bytes": 1144554,
+      "width": 768,
+      "height": 768,
+      "mime": "image/png"
+    },
+    "assets/grok_mesugaki_portrait.png": {
+      "sha256": "559ce30f661acaa4542a7385a980c55cfe2ca5e0619c7b8ab47729cea0fda6df",
+      "bytes": 1189895,
+      "width": 768,
+      "height": 768,
+      "mime": "image/png"
+    },
+    "assets/event_ancient_seal.png": {
+      "sha256": "6ea8e2e05ca311cef697e9348355ab4cdca3998de51e7914e3fd72a8b70de507",
+      "bytes": 921108,
+      "width": 768,
+      "height": 768,
+      "mime": "image/png"
+    }
+  }
+}

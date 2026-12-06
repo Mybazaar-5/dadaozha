@@ -3731,7 +3731,8 @@ internal sealed partial class CustomGameplayUI
                     liveRules.EnsureCollections();
                     if (isSkill)
                     {
-                        string selectedTier = Tiers[Math.Clamp(buf.SkillTierIdx, 0, Tiers.Length - 1)];
+                        string rawTier = Tiers[Math.Clamp(buf.SkillTierIdx, 0, Tiers.Length - 1)];
+                        string selectedTier = ClampTierToAtLeastStartingTier(rawTier, cap.StartingTier);
                         string selectedTierZh = TranslateTierZh(selectedTier);
                         // P1-44：技能按 TemplateId 去重，避免重复添加同一技能导致客户端 SkillPresentationManager._skillProxyLookup 抛键冲突异常
                         var existing = liveRules.StartingSkills.FirstOrDefault(
@@ -3753,11 +3754,13 @@ internal sealed partial class CustomGameplayUI
                     }
                     else
                     {
+                        string rawTier = Tiers[Math.Clamp(buf.ItemTierIdx, 0, Tiers.Length - 1)];
+                        string selectedTier = ClampTierToAtLeastStartingTier(rawTier, cap.StartingTier);
                         string ench = Enchantments[Math.Clamp(buf.ItemEnchantIdx, 0, Enchantments.Length - 1)].Key;
                         liveRules.StartingItems.Add(new StartingItemRule
                         {
                             TemplateId = cap.Id,
-                            Tier = Tiers[Math.Clamp(buf.ItemTierIdx, 0, Tiers.Length - 1)],
+                            Tier = selectedTier,
                             Enchantment = string.IsNullOrEmpty(ench) ? null : ench,
                         });
                     }
@@ -3768,6 +3771,24 @@ internal sealed partial class CustomGameplayUI
             NativeUguiFactory.SetLayout(addBtn.Root, minW: 70f, prefW: 74f, minH: 24f);
         }
         return true;
+    }
+
+    /// <summary>
+    /// 添加开局固定物品/技能时，将用户当前选中的品质钳制为不低于卡牌的官方起步品质（如传奇技能「吃了你！」、钻石技能「卡诺克之怒」），
+    /// 确保界面展示品质与服务端局内实际实例化品质完全一致，避免传奇卡被错误降阶或显示为青铜。
+    /// </summary>
+    private static string ClampTierToAtLeastStartingTier(string selectedTier, string startingTier)
+    {
+        if (string.IsNullOrWhiteSpace(startingTier))
+            return string.IsNullOrWhiteSpace(selectedTier) ? Tiers[0] : selectedTier;
+
+        int selIdx = Array.FindIndex(Tiers, t => string.Equals(t, selectedTier, StringComparison.OrdinalIgnoreCase));
+        int startIdx = Array.FindIndex(Tiers, t => string.Equals(t, startingTier, StringComparison.OrdinalIgnoreCase));
+        if (startIdx < 0)
+            return selIdx >= 0 ? Tiers[selIdx] : Tiers[0];
+        if (selIdx < 0 || selIdx < startIdx)
+            return Tiers[startIdx];
+        return Tiers[selIdx];
     }
 
     private static void DeduplicateStartingSkillsInPlace(CustomRunRuleSet rules)

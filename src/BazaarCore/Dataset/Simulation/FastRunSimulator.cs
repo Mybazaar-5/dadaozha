@@ -925,6 +925,18 @@ public sealed class FastRunSimulator : IFastRunSimulator
         var ps = participant.PlayerState;
         var rng = participant.Rng;
 
+        // 猎人（Karnok）开局固有钻石技能：卡诺克之怒（1ac7830c-8506-4e7f-a1b6-8ba302f6a8fe）
+        const string karnokRageSkillId = "1ac7830c-8506-4e7f-a1b6-8ba302f6a8fe";
+        if (string.Equals(ps.Hero, HeroNames.Karnok, StringComparison.OrdinalIgnoreCase)
+            && !ps.Skills.Any(s => string.Equals(s.Template.Id, karnokRageSkillId, StringComparison.OrdinalIgnoreCase)))
+        {
+            var rageTpl = repo.GetCard(karnokRageSkillId);
+            if (rageTpl != null && string.Equals(rageTpl.Type, "Skill", StringComparison.OrdinalIgnoreCase))
+            {
+                ps.Skills.Add(new CardInstance(rageTpl, BazaarCore.Engine.SpawnQueryEngine.ClampToSupportedTier(rageTpl, rageTpl.DefaultTier)));
+            }
+        }
+
         // 起始青铜技能三选一
         var skillOffers = RollSkillOffers(participant, 1, 3, index, repo, requireZh);
         if (skillOffers.Count > 0)

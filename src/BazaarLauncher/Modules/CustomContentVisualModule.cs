@@ -68,8 +68,10 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         public Dictionary<string, CardVisualBinding[]> ByInstanceId;
         public Dictionary<string, CardVisualBinding[]> ByCustomCardId;
         public Dictionary<string, CardVisualBinding[]> ByTemplateId;
+        public Dictionary<string, CardVisualBinding[]> ActiveEncounterByTemplateId;
         public Dictionary<string, (string CustomId, bool IsPatch)> IdentityByInstanceId;
         public Dictionary<string, (string CustomId, bool IsPatch)> IdentityByTemplatePatch;
+        public Dictionary<string, (string CustomId, bool IsPatch)> ActiveEncounterIdentityByTemplateId;
         public Dictionary<string, string> WireTemplateByCustomId;
         public bool HasAnyBindings;
     }
@@ -307,6 +309,16 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             return true;
         }
 
+        // 兜底匹配当前活跃对局中经 GameSimHandler.DTOUtils.CreateCard 合成（随机 InstanceId）的自定义遭遇/Boss 卡
+        if (!string.IsNullOrEmpty(templateId)
+            && snap.ActiveEncounterIdentityByTemplateId != null
+            && snap.ActiveEncounterIdentityByTemplateId.TryGetValue(templateId, out var encHit))
+        {
+            customId = encHit.CustomId;
+            isPatch = encHit.IsPatch;
+            return true;
+        }
+
         return false;
     }
 
@@ -388,8 +400,10 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         Dictionary<string, List<CardVisualBinding>> byInst = null;
         Dictionary<string, List<CardVisualBinding>> byCustom = null;
         Dictionary<string, List<CardVisualBinding>> byTpl = null;
+        Dictionary<string, List<CardVisualBinding>> activeEncByTpl = null;
         Dictionary<string, (string CustomId, bool IsPatch)> idByInst = null;
         Dictionary<string, (string CustomId, bool IsPatch)> idByTplPatch = null;
+        Dictionary<string, (string CustomId, bool IsPatch)> activeEncIdByTpl = null;
         Dictionary<string, string> wireByCustom = null;
 
         for (int i = 0; i < allBindings.Length; i++)
@@ -400,11 +414,20 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             if (!string.IsNullOrEmpty(b.InstanceId) && !string.IsNullOrEmpty(b.CustomCardId))
             {
                 idByInst ??= new Dictionary<string, (string, bool)>(StringComparer.OrdinalIgnoreCase);
+                bool isPatch = b.IsPatchOverride
+                    || (!string.IsNullOrEmpty(b.TemplateId) && string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase));
                 if (!idByInst.ContainsKey(b.InstanceId))
                 {
-                    bool isPatch = b.IsPatchOverride
-                        || (!string.IsNullOrEmpty(b.TemplateId) && string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase));
                     idByInst[b.InstanceId] = (b.CustomCardId, isPatch);
+                }
+                if (!string.IsNullOrEmpty(b.TemplateId)
+                    && (b.Target == CardVisualTarget.EncounterPortrait || b.Target == CardVisualTarget.EncounterBackground))
+                {
+                    activeEncIdByTpl ??= new Dictionary<string, (string, bool)>(StringComparer.OrdinalIgnoreCase);
+                    if (!activeEncIdByTpl.ContainsKey(b.TemplateId))
+                    {
+                        activeEncIdByTpl[b.TemplateId] = (b.CustomCardId, isPatch);
+                    }
                 }
             }
 
@@ -434,6 +457,15 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             {
                 byInst ??= new Dictionary<string, List<CardVisualBinding>>(StringComparer.OrdinalIgnoreCase);
                 AddVisualBucket(byInst, b.InstanceId, b);
+
+                // 仅收集当前活跃对局实存遭遇实例（来自 /api/mods/active-bindings）的 TemplateId 索引，
+                // 供客户端合成的随机 InstanceId 遭遇卡（如奇遇链式进 Boss 战）精确命中而不污染原版怪物。
+                if (!string.IsNullOrEmpty(b.TemplateId)
+                    && (b.Target == CardVisualTarget.EncounterPortrait || b.Target == CardVisualTarget.EncounterBackground))
+                {
+                    activeEncByTpl ??= new Dictionary<string, List<CardVisualBinding>>(StringComparer.OrdinalIgnoreCase);
+                    AddVisualBucket(activeEncByTpl, b.TemplateId, b);
+                }
             }
             if (!string.IsNullOrEmpty(b.CustomCardId))
             {
@@ -460,8 +492,10 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             ByInstanceId = FreezeVisualBuckets(byInst),
             ByCustomCardId = FreezeVisualBuckets(byCustom),
             ByTemplateId = FreezeVisualBuckets(byTpl),
+            ActiveEncounterByTemplateId = FreezeVisualBuckets(activeEncByTpl),
             IdentityByInstanceId = idByInst,
             IdentityByTemplatePatch = idByTplPatch,
+            ActiveEncounterIdentityByTemplateId = activeEncIdByTpl,
             WireTemplateByCustomId = wireByCustom,
             HasAnyBindings = true,
         };
@@ -531,6 +565,15 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             && snap.ByTemplateId.TryGetValue(query.TemplateId, out var tplList))
         {
             PickBestBinding(tplList, query.Target, 10000, ref bestScore, ref binding);
+        }
+
+        if (bestScore < 10000
+            && (query.Target == CardVisualTarget.EncounterPortrait || query.Target == CardVisualTarget.EncounterBackground)
+            && !string.IsNullOrEmpty(query.TemplateId)
+            && snap.ActiveEncounterByTemplateId != null
+            && snap.ActiveEncounterByTemplateId.TryGetValue(query.TemplateId, out var activeEncList))
+        {
+            PickBestBinding(activeEncList, query.Target, 5000, ref bestScore, ref binding);
         }
 
         return binding != null;
@@ -2983,6 +3026,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                             agent.EnsureOriginalEncounterPortraitSnapshot(sr, animGo);
 
                             sr.sprite = sp;
+                            // 按原版立绘或遭遇框背景边界等比缩放自定义 Sprite，防止 512/768 高清 PNG 按 100 PPU 溢出立绘框
+                            agent.FitEncounterPortraitScale(encComp, sr, sp);
                             // P0-24：确保静态立绘节点处于激活态，避免原版 Spine 激活分支曾将 portrait 隐藏导致不可见
                             if (!sr.gameObject.activeSelf) sr.gameObject.SetActive(true);
                             sr.enabled = true;
@@ -3276,6 +3321,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         // 管线 4（遭遇前景 + 背景 MPB）快照
         private SpriteRenderer _encPortraitSr;
         private Sprite _origEncSprite;
+        private Vector3 _origEncLocalScale = Vector3.one;
+        private Vector3 _origEncLocalPos = Vector3.zero;
         private bool _origEncGoActive;
         private bool _origEncSrEnabled;
         private GameObject _origEncAnimGo;
@@ -3574,11 +3621,77 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             if (sr == null || _hasOrigEncPortrait) return;
             _encPortraitSr = sr;
             _origEncSprite = sr.sprite;
+            _origEncLocalScale = sr.transform.localScale;
+            _origEncLocalPos = sr.transform.localPosition;
             _origEncGoActive = sr.gameObject.activeSelf;
             _origEncSrEnabled = sr.enabled;
             _origEncAnimGo = animGo;
             _origEncAnimActive = animGo != null && animGo.activeSelf;
             _hasOrigEncPortrait = true;
+        }
+
+        private static int _encPortraitScaleLogCount;
+
+        public void FitEncounterPortraitScale(Component encComp, SpriteRenderer sr, Sprite sp)
+        {
+            if (sr == null || sp == null) return;
+            Vector2 spSize = sp.bounds.size;
+            if (spSize.x <= 0.001f || spSize.y <= 0.001f) return;
+
+            float targetW = 0f;
+            float targetH = 0f;
+            string sourceTag = "fallback";
+
+            // 1. 优先复用遭遇背景框渲染器在立绘父节点局部坐标系下的边界（即便原版用 Spine 导致 _origEncSprite 为空仍精确可用）
+            if (encComp != null && _encounterBackgroundRendererField?.GetValue(encComp) is Renderer bgR && bgR != null)
+            {
+                Vector3 bgWorld = bgR.bounds.size;
+                if (bgWorld.x > 0.05f && bgWorld.y > 0.05f)
+                {
+                    Vector3 parentScale = sr.transform.parent != null ? sr.transform.parent.lossyScale : Vector3.one;
+                    float bgLocalW = bgWorld.x / Mathf.Max(0.001f, Mathf.Abs(parentScale.x));
+                    float bgLocalH = bgWorld.y / Mathf.Max(0.001f, Mathf.Abs(parentScale.y));
+                    // 拱门内框留少量边距，保证方图完整居中且不溢出金框
+                    targetW = bgLocalW * 0.90f;
+                    targetH = bgLocalH * 0.86f;
+                    sourceTag = $"bg({bgLocalW:F2}x{bgLocalH:F2})";
+                }
+            }
+
+            // 2. 若未拿到背景框尺寸但原版存在静态立绘，按原版静态立绘渲染尺寸等比适配
+            if ((targetW <= 0.05f || targetH <= 0.05f)
+                && _origEncSprite != null
+                && _origEncSprite.bounds.size.x > 0.05f
+                && _origEncSprite.bounds.size.y > 0.05f)
+            {
+                targetW = _origEncSprite.bounds.size.x * Mathf.Max(0.01f, Mathf.Abs(_origEncLocalScale.x));
+                targetH = _origEncSprite.bounds.size.y * Mathf.Max(0.01f, Mathf.Abs(_origEncLocalScale.y));
+                sourceTag = $"origSprite({targetW:F2}x{targetH:F2})";
+            }
+
+            // 3. 安全兜底尺寸（世界单位约 2.15）
+            if (targetW <= 0.05f || targetH <= 0.05f)
+            {
+                targetW = 2.15f;
+                targetH = 2.15f;
+            }
+
+            float uniform = Mathf.Clamp(Mathf.Min(targetW / spSize.x, targetH / spSize.y), 0.05f, 4.0f);
+            float sx = _origEncLocalScale.x < 0f ? -uniform : uniform;
+            float sy = _origEncLocalScale.y < 0f ? -uniform : uniform;
+            sr.transform.localScale = new Vector3(sx, sy, Mathf.Abs(_origEncLocalScale.z) > 0.001f ? _origEncLocalScale.z : 1f);
+            // 若原版立绘偏移过大（例如 Spine/异形角色偏移），归中避免裁剪出框
+            if (_origEncSprite == null)
+            {
+                sr.transform.localPosition = new Vector3(0f, 0f, _origEncLocalPos.z);
+            }
+
+            int logIdx = Interlocked.Increment(ref _encPortraitScaleLogCount);
+            if (logIdx <= 12)
+            {
+                BazaarLauncherPlugin.Log?.LogInfo(
+                    $"[CustomVisual] EncounterPortrait 缩放适配: sp={spSize.x:F2}x{spSize.y:F2} src={sourceTag} target={targetW:F2}x{targetH:F2} -> scale={uniform:F3} (origScale={_origEncLocalScale.x:F2},{_origEncLocalScale.y:F2})");
+            }
         }
 
         public MaterialPropertyBlock GetOrCreateEncounterBgMpb()
@@ -3598,6 +3711,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 if (_hasOrigEncPortrait && _encPortraitSr != null)
                 {
                     _encPortraitSr.sprite = _origEncSprite;
+                    _encPortraitSr.transform.localScale = _origEncLocalScale;
+                    _encPortraitSr.transform.localPosition = _origEncLocalPos;
                     _encPortraitSr.enabled = _origEncSrEnabled;
                     _encPortraitSr.gameObject.SetActive(_origEncGoActive);
                     if (_origEncAnimGo != null)

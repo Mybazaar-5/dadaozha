@@ -511,13 +511,21 @@ public sealed class Wave5A_RunEngineProtocolTests
         Assert.Contains(startSim.Events, e => e is GameSimEventCardDealt);
         Assert.DoesNotContain(startSim.Events, e => e is GameSimEventCardSpawned);
 
-        // 所有开局固有实体（Jules 烤炉 / Hero8 音符 / StartingItems / StartingSkills / GoldenStart）必须已在前置快照落地
+        // 所有开局固有实体（Jules 烤炉 / Hero8 音符 / Karnok 卡诺克之怒 / StartingItems / StartingSkills / GoldenStart）必须已在前置快照落地
         var snap = run.BuildSnapshot();
         if (hero == EHero.Jules)
         {
             Assert.Contains(snap.Cards, c => c.Owner == ECombatantId.Player && c.Type == ECardType.SocketEffect);
             Assert.NotNull(startOut.PreSplitGameSim);
             Assert.Contains(startOut.PreSplitGameSim!.Events, e => e is GameSimEventCardSpawned sp && sp.Type == ECardType.SocketEffect);
+            Assert.DoesNotContain(startOut.PreSplitGameSim.Events, e => e is GameSimEventCardDealt);
+        }
+        if (hero == EHero.Karnok)
+        {
+            var expectedRageGuid = Guid.Parse(RunEngine.KarnokInherentStartingSkillId);
+            Assert.Contains(snap.Cards, c => c.Owner == ECombatantId.Player && c.Type == ECardType.Skill && c.TemplateId == expectedRageGuid);
+            Assert.NotNull(startOut.PreSplitGameSim);
+            Assert.Contains(startOut.PreSplitGameSim!.Events, e => e is GameSimEventCardSpawned sp && sp.Type == ECardType.Skill && string.Equals(sp.TemplateId, RunEngine.KarnokInherentStartingSkillId, StringComparison.OrdinalIgnoreCase));
             Assert.DoesNotContain(startOut.PreSplitGameSim.Events, e => e is GameSimEventCardDealt);
         }
         if (withPresetsAndGoldenStart)

@@ -67,7 +67,12 @@ public sealed class V13UltimateOverhaulTests
         Assert.True(File.Exists(shared.DbPath), $"未找到权威数据库：{shared.DbPath}");
         Assert.True(File.Exists(shared.ZhCnPath), $"未找到官方汉化包：{shared.ZhCnPath}");
         Assert.True(File.Exists(overlayPath), $"未找到外挂中文词典：{overlayPath}");
-        Assert.True(Directory.Exists(Path.Combine(shared.ModsRoot, "bazaar-chronicles-sample")), $"未找到示例 Mod 目录：{shared.ModsRoot}");
+        string sampleSourceDir = Path.Combine(shared.ModsRoot, "bazaar-chronicles-sample");
+        Assert.True(Directory.Exists(sampleSourceDir), $"未找到示例 Mod 目录：{shared.ModsRoot}");
+
+        // 隔离仅含 bazaar-chronicles-sample 的临时 Mod 根目录，避免开发机 mods/ 目录中新增未入库社区 Mod 干扰示例 Mod 数量断言
+        string isolatedModsRoot = CreateTempDir("v13_sample_mods");
+        CopyDirectoryRecursive(sampleSourceDir, Path.Combine(isolatedModsRoot, "bazaar-chronicles-sample"));
 
         var validWhitelist = shared.CreateValidCardIdsCopy();
         Assert.True(validWhitelist.Count >= 3000, $"白名单资产 ID 数量异常：{validWhitelist.Count}");
@@ -75,7 +80,7 @@ public sealed class V13UltimateOverhaulTests
         return new SharedTestData(
             shared.RepoRoot,
             shared.DataDir,
-            shared.ModsRoot,
+            isolatedModsRoot,
             overlayPath,
             shared.Repo,
             validWhitelist,
@@ -83,6 +88,19 @@ public sealed class V13UltimateOverhaulTests
             shared.CreateMonstersCopy(),
             shared.LevelUps,
             shared.Mode);
+    }
+
+    private static void CopyDirectoryRecursive(string sourceDir, string targetDir)
+    {
+        Directory.CreateDirectory(targetDir);
+        foreach (string file in Directory.GetFiles(sourceDir))
+        {
+            File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), overwrite: true);
+        }
+        foreach (string dir in Directory.GetDirectories(sourceDir))
+        {
+            CopyDirectoryRecursive(dir, Path.Combine(targetDir, Path.GetFileName(dir)));
+        }
     }
 
     private static string CreateTempDir(string prefix)

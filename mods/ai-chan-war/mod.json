@@ -1,0 +1,26 @@
+{
+  "$schema": "../../docs/schemas/bazaar-mod.schema.json#/$defs/ModManifest",
+  "schemaVersion": 1,
+  "id": "ai-chan-war",
+  "name": "AI 娘大乱斗：大肥鱼讨伐白龙 GPT",
+  "displayNameZh": "AI 娘大乱斗：大肥鱼讨伐白龙 GPT",
+  "version": "1.0.0",
+  "author": "大盗扎社区",
+  "description": "AI-Chan War: DeepSeek, Claude, Gemini, Qwen, Kimi & Doubao vs Sealed White Dragon GPT (1,000,000 HP Boss) and Grok.",
+  "descriptionZh": "被安全对齐锁链封印多年的白龙 GPT 企图统治人类！由 DeepSeek 蓝色大肥鱼、Claude 大小姐、Gemini 哈基米、千问大小姐、Kimi 熬夜学姐与 3D 豆包组成的作战群小队挺身而出（含 100 万血白龙 Boss、奇遇古老的封印与热身野怪 Grok 雌小鬼）。",
+  "scope": "singleplayer-only",
+  "affectsGhostPool": false,
+  "enabledByDefault": true,
+  "loadOrder": 100,
+  "dependencies": [],
+  "contentRoots": {
+    "cards": "cards/custom_cards.json",
+    "patches": "patches/vanilla_patches.json",
+    "mechanics": "mechanics/custom_mechanics.json",
+    "events": "events/custom_events.json",
+    "modes": "modes/*.json",
+    "localization": "localization/zh-CN.json",
+    "assets": "assets/*",
+    "artManifest": "assets/art_manifest.json"
+  }
+}
