@@ -925,6 +925,10 @@ public sealed class CustomRunRuleSet
     [JsonPropertyName("selectedGhostLineupId")]
     public string? SelectedGhostLineupId { get; set; }
 
+    /// <summary>随机英雄开局时排除的英雄名单（纯大厅偏好，不参与平衡性限制判定，跨 PC/安卓同账号共享）。</summary>
+    [JsonPropertyName("excludedRandomHeroes")]
+    public List<string> ExcludedRandomHeroes { get; set; } = new();
+
     [JsonIgnore]
     public GamePlayMode PlayModeCategory => PresetCatalog.ToGamePlayMode(SpecialModeId);
 
@@ -1123,11 +1127,148 @@ public sealed class CustomRunRuleSet
             GhostOpponentMode = Enum.IsDefined(GhostOpponentMode) ? GhostOpponentMode : EGhostOpponentMode.Random,
             SelectedGhostLineupId = string.IsNullOrWhiteSpace(SelectedGhostLineupId) || SelectedGhostLineupId.Trim().Length > 64
                 ? null
-                : SelectedGhostLineupId.Trim()
+                : SelectedGhostLineupId.Trim(),
+            ExcludedRandomHeroes = NormalizeExcludedRandomHeroes(ExcludedRandomHeroes)
         };
 
         return normalized;
     }
+
+    /// <summary>
+    /// 将常见英雄名称/简称/中英文别名规范化为权威可玩英雄 ID（<see cref="HeroNames.PlayableHeroes"/>）；
+    /// 空白、Common 或非法未知名称返回 null。
+    /// </summary>
+    public static string? NormalizePlayableHeroName(string? rawHero)
+    {
+        if (string.IsNullOrWhiteSpace(rawHero))
+            return null;
+
+        string trimmed = rawHero.Trim();
+        for (int i = 0; i < HeroNames.PlayableHeroes.Length; i++)
+        {
+            if (string.Equals(trimmed, HeroNames.PlayableHeroes[i], StringComparison.OrdinalIgnoreCase))
+                return HeroNames.PlayableHeroes[i];
+        }
+
+        // 剥离空格、连字符与下划线后进行常见别名映射
+        Span<char> compactBuf = trimmed.Length <= 64 ? stackalloc char[trimmed.Length] : new char[trimmed.Length];
+        int len = 0;
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char ch = trimmed[i];
+            if (ch is ' ' or '-' or '_' or '\t')
+                continue;
+            compactBuf[len++] = char.ToLowerInvariant(ch);
+        }
+
+        string compact = new(compactBuf[..len]);
+        return compact switch
+        {
+            "vanessa" or "van" or "瓦内莎" => HeroNames.Vanessa,
+            "dooley" or "dool" or "杜利" => HeroNames.Dooley,
+            "pygmalien" or "pyg" or "皮格马利翁" or "皮格" => HeroNames.Pygmalien,
+            "mak" or "马克" => HeroNames.Mak,
+            "karnok" or "kar" or "卡诺克" => HeroNames.Karnok,
+            "jules" or "朱尔斯" => HeroNames.Jules,
+            "stelle" or "斯黛尔" => HeroNames.Stelle,
+            "hero8" or "dragons" or "thedragons" or "dragon" or "双龙" or "双生乐龙" => HeroNames.Hero8,
+            _ => null
+        };
+    }
+
+    /// <summary>
+    /// 清洗、规范化并去重随机英雄排除名单（过滤空白、Common 与非法名称，保持输入顺序）。
+    /// </summary>
+    public static List<string> NormalizeExcludedRandomHeroes(IEnumerable<string>? heroes)
+    {
+        var result = new List<string>();
+        if (heroes == null)
+            return result;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in heroes)
+        {
+            var canonical = NormalizePlayableHeroName(raw);
+            if (canonical != null && seen.Add(canonical))
+            {
+                result.Add(canonical);
+                if (result.Count >= HeroNames.PlayableHeroes.Length)
+                    break;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 基于排除名单计算最终允许参与随机抽取的合法英雄集合。
+    /// 若排除名单将全部合法候选英雄排除，则自动忽略排除名单并回退返回全部合法候选英雄。
+    /// </summary>
+    public static IReadOnlyList<string> ResolveEligibleRandomHeroes(
+        IEnumerable<string>? excludedHeroes,
+        IEnumerable<string>? candidateHeroes = null)
+    {
+        var validCandidates = new List<string>();
+        var seenCandidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (candidateHeroes == null)
+        {
+            validCandidates.AddRange(HeroNames.PlayableHeroes);
+        }
+        else
+        {
+            foreach (var raw in candidateHeroes)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                    continue;
+                string trimmed = raw.Trim();
+                if (string.Equals(trimmed, HeroNames.Common, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string effective = NormalizePlayableHeroName(trimmed) ?? trimmed;
+                if (seenCandidates.Add(effective))
+                    validCandidates.Add(effective);
+            }
+
+            if (validCandidates.Count == 0)
+                validCandidates.AddRange(HeroNames.PlayableHeroes);
+        }
+
+        if (excludedHeroes == null)
+            return validCandidates;
+
+        var excludedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in excludedHeroes)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                continue;
+            string trimmed = raw.Trim();
+            string? canonical = NormalizePlayableHeroName(trimmed);
+            if (canonical != null)
+                excludedSet.Add(canonical);
+            else if (!string.Equals(trimmed, HeroNames.Common, StringComparison.OrdinalIgnoreCase))
+                excludedSet.Add(trimmed);
+        }
+
+        if (excludedSet.Count == 0)
+            return validCandidates;
+
+        var eligible = new List<string>(validCandidates.Count);
+        for (int i = 0; i < validCandidates.Count; i++)
+        {
+            var hero = validCandidates[i];
+            if (!excludedSet.Contains(hero))
+                eligible.Add(hero);
+        }
+
+        // 边界保护：若全部合法英雄均被排除，自动忽略排除名单回退全部合法英雄
+        return eligible.Count > 0 ? eligible : validCandidates;
+    }
+
+    /// <summary>
+    /// 依据当前规则集的 <see cref="ExcludedRandomHeroes"/> 返回最终可随机抽取的合法英雄列表（全排除自动回退）。
+    /// </summary>
+    public IReadOnlyList<string> GetEligibleRandomHeroes(IEnumerable<string>? candidateHeroes = null)
+        => ResolveEligibleRandomHeroes(ExcludedRandomHeroes, candidateHeroes);
 
     private static double ClampFinite(double value, double min, double max, double fallback)
     {

@@ -6,11 +6,14 @@ using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using BazaarCore.Data;
 using BazaarServer.Accounts;
+using BazaarServer.Advisor;
+using BazaarServer.Arena;
 using BazaarServer.Data;
 using BazaarServer.Endpoints;
 using BazaarServer.Game;
 using BazaarServer.Mods;
 using BazaarServer.Planner;
+using BazaarServer.Reports;
 using BazaarServer.TempoNet;
 
 // Wave 4A #10：记录服务端进程启动单调时间戳，确保 /healthz uptime 反映真实进程运行时长而非宿主机开机时长
@@ -209,6 +212,27 @@ builder.Services.AddSingleton<EventSeedFinderService>(sp => new EventSeedFinderS
     sp.GetRequiredService<MonsterPoolStore>(),
     sp.GetRequiredService<ServerRuntimeSnapshotProvider>()));
 
+// 3.6 注册局内军师分析与 3D 竞技场服务
+builder.Services.AddSingleton<AdvisorService>(sp => new AdvisorService(
+    sp.GetRequiredService<SessionStore>(),
+    sp.GetRequiredService<ServerModHost>(),
+    sp.GetRequiredService<CardPool>(),
+    sp.GetRequiredService<MonsterPoolStore>(),
+    sp.GetRequiredService<ServerRuntimeSnapshotProvider>()));
+builder.Services.AddSingleton<ArenaSessionStore>(_ => new ArenaSessionStore());
+builder.Services.AddSingleton<ArenaDuelService>(sp => new ArenaDuelService(
+    sp.GetRequiredService<ArenaSessionStore>(),
+    sp.GetRequiredService<BazaarServer.Storage.Persistence>(),
+    sp.GetRequiredService<SessionStore>(),
+    sp.GetRequiredService<PlayerRuleStore>(),
+    sp.GetRequiredService<GhostLineupStore>(),
+    sp.GetRequiredService<RunBlueprintService>(),
+    sp.GetRequiredService<ServerModHost>(),
+    sp.GetRequiredService<CardPool>(),
+    sp.GetRequiredService<MonsterPoolStore>(),
+    sp.GetRequiredService<ServerRuntimeSnapshotProvider>(),
+    sp.GetRequiredService<CommunityModStore>()));
+
 Console.WriteLine(
     $"[CoreEngine] 单次共享加载完成：卡牌={modHost.ActiveRepository.CardsById.Count}（有效资产={cardPool.TotalCards}），" +
     $"野怪={monsterPoolStore.Count}，已启Mod={modHost.EnabledModCount}，词典条数={modHost.ActiveLocalization.EntryCount}，" +
@@ -284,13 +308,15 @@ var playerRuleStore = app.Services.GetRequiredService<PlayerRuleStore>();
 var sessionStore = app.Services.GetRequiredService<SessionStore>();
 var lobbyStore = app.Services.GetRequiredService<BazaarServer.Tournament.LobbyStore>();
 var spectateRecorder = app.Services.GetService<ISpectateFrameRecorder>();
+var advisorService = app.Services.GetService<AdvisorService>();
 
-// 绑定空闲会话驱逐回调：自动释放 SessionRegistry、RidCaches 与观战帧缓存
+// 绑定空闲会话驱逐回调：自动释放 SessionRegistry、RidCaches、观战帧与军师缓存
 sessionStore.SessionEvicted += evictedSession =>
 {
     SessionRegistry.Detach(evictedSession.Sid);
     GameServerEndpoints.DetachRidCache(evictedSession.Sid);
     try { spectateRecorder?.ClearForAccount(evictedSession.AccountId); } catch { }
+    try { advisorService?.ClearForAccount(evictedSession.AccountId); } catch { }
 };
 
 // 统一复用 ServerRuntimeSnapshotProvider 随 ModSetHash 原子维护的目录 DTO（消除启动期与回调重复重建）
@@ -306,6 +332,9 @@ CommunityModEndpoints.Map(app);
 ClientUpdateEndpoints.Map(app, dataRoot);
 MultiplayerEndpointModule.MapEndpoints(app);
 app.MapPlannerEndpoints();
+app.MapAdvisorEndpoints();
+app.MapRunReportEndpoints();
+app.MapArenaEndpoints();
 
 // 100-CCU 长跑：每 15 分钟驱逐超过 2 小时无活动的空闲会话，同步清理孤儿 RidCaches
 var evictionCts = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
@@ -324,9 +353,11 @@ _ = Task.Run(async () =>
             int evictedChallengeCache = app.Services.GetService<ChallengeService>()?.EvictStaleCacheEntries() ?? 0;
             int prunedPlannerAuth = app.Services.GetService<PlannerSessionStore>()?.PruneExpired() ?? 0;
             int prunedFinderJobs = app.Services.GetService<EventSeedFinderService>()?.PruneExpiredJobs() ?? 0;
-            if (evicted > 0 || detachedHandles > 0 || purgedCaches > 0 || purgedChatBuckets > 0 || purgedChestBuckets > 0 || evictedChallengeCache > 0 || prunedPlannerAuth > 0 || prunedFinderJobs > 0)
+            int prunedAdvisorCache = app.Services.GetService<AdvisorService>()?.PruneExpiredCaches() ?? 0;
+            int prunedArenaSessions = app.Services.GetService<ArenaSessionStore>()?.PruneExpired() ?? 0;
+            if (evicted > 0 || detachedHandles > 0 || purgedCaches > 0 || purgedChatBuckets > 0 || purgedChestBuckets > 0 || evictedChallengeCache > 0 || prunedPlannerAuth > 0 || prunedFinderJobs > 0 || prunedAdvisorCache > 0 || prunedArenaSessions > 0)
             {
-                Console.WriteLine($"[SessionStore] 定时清理完成：驱逐空闲会话={evicted}，回收句柄={detachedHandles}，清理幂等缓存={purgedCaches}，清理限流桶={purgedChatBuckets + purgedChestBuckets}，驱逐挑战缓存={evictedChallengeCache}，清理编排台鉴权={prunedPlannerAuth}，清理搜种任务={prunedFinderJobs}");
+                Console.WriteLine($"[SessionStore] 定时清理完成：驱逐空闲会话={evicted}，回收句柄={detachedHandles}，清理幂等缓存={purgedCaches}，清理限流桶={purgedChatBuckets + purgedChestBuckets}，驱逐挑战缓存={evictedChallengeCache}，清理编排台鉴权={prunedPlannerAuth}，清理搜种任务={prunedFinderJobs}，清理军师缓存={prunedAdvisorCache}，清理竞技场队列={prunedArenaSessions}");
             }
         }
     }

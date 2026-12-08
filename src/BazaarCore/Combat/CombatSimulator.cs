@@ -54,6 +54,16 @@ public static class CombatSimulator
     // D3-P2-03：官方 VFX 白名单（对齐 ModRuleCatalog.OfficialVfxPresets + GameData.db 原生非 Mod 卡全部 VFXOverrideKey）
     private static readonly HashSet<string> OfficialVfxPresetResolvedSet = BuildOfficialVfxPresetResolvedSet();
     private static readonly ConditionalWeakTable<GameDataRepository, HashSet<string>> RepoVfxKeyWhitelistCache = new();
+    // 热点分析优化：缓存不可变 AuraDefinition 的依赖位掩码与每仓库系统级 PlayerEffect 原型（零语义变化、随对象自动回收）
+    private static readonly ConditionalWeakTable<AuraDefinition, StrongBox<CombatAuraDependencyMask>> AuraDependencyMaskCache = new();
+    private static readonly ConditionalWeakTable<GameDataRepository, BasePlayerEffectPrototypes> RepoBasePlayerEffectsCache = new();
+
+    private sealed class BasePlayerEffectPrototypes
+    {
+        public CardInstance? BaseRage;
+        public CardInstance? EnragePortrait;
+        public CardInstance? BaseTempo;
+    }
 
     private static HashSet<string> BuildOfficialVfxPresetResolvedSet()
     {
@@ -277,7 +287,8 @@ public static class CombatSimulator
             timelineSampleIntervalMs: TickMs);
 
     /// <summary>
-    /// 扩展战斗模拟重载：支持注入突变词条/无尽/Boss 车轮战 <see cref="CombatModifiers"/>、显式沙暴开关以及自定义时间轴快照采样间隔（如 50ms 对齐 CombatSimConverter）。
+    /// 扩展战斗模拟重载：支持注入突变词条/无尽/Boss 车轮战 <see cref="CombatModifiers"/>、显式沙暴开关、自定义时间轴快照采样间隔
+    /// 以及可选零分配流式指标回调 <paramref name="metricsSink"/>（默认 null，普通战斗零额外分配）。
     /// </summary>
     public static CombatResult Simulate(
         GameDataRepository repo,
@@ -292,7 +303,9 @@ public static class CombatSimulator
         bool sandstormEnabled = true,
         int timelineSampleIntervalMs = TickMs,
         IReadOnlyDictionary<string, MechanicDefinition>? mechanicDefinitionsOverride = null,
-        IReadOnlyList<ICombatPipelineInterceptor>? pipelineInterceptorsOverride = null)
+        IReadOnlyList<ICombatPipelineInterceptor>? pipelineInterceptorsOverride = null,
+        ICombatMetricsSink? metricsSink = null,
+        bool computePostCombatSyncSummary = true)
     {
         var rng = new Random(seed);
         var p1 = originalP1.CloneForCombat();
@@ -342,6 +355,7 @@ public static class CombatSimulator
 
         var icdReadyTime = new Dictionary<TriggerQueueKey, int>();
         var triggerQueues = new Dictionary<TriggerQueueKey, Queue<QueuedTrigger>>();
+        int queuedTriggerTotal = 0;
         var readyBatch = new List<(TriggerQueueKey Key, QueuedTrigger Item, int PrevReadyAt)>();
         // 修复 P0-6：跨卡牌同步触发必须先按 Ability.Priority（Immediate > Highest > High > Medium > Low > Lowest）排序，再按 StartSlot / InstanceId 稳定决胜
         Comparison<(TriggerQueueKey Key, QueuedTrigger Item, int PrevReadyAt)> readyBatchComparison = (a, b) =>
@@ -382,10 +396,16 @@ public static class CombatSimulator
         int tickImmediateExecs = 0;
         int auraRecalcDepth = 0;
         CombatAuraDependencyMask combatAuraDepMask = CombatAuraDependencyMask.None;
+        bool hasNonBaseTempoAura = false;
         bool auraDirty = false;
         var activeFiringCards = new HashSet<CardInstance>(ReferenceEqualityComparer.Instance);
         var tickCardFireCounts = new Dictionary<CardInstance, int>(ReferenceEqualityComparer.Instance);
         var lastCooldownFireMs = new Dictionary<CardInstance, int>(ReferenceEqualityComparer.Instance);
+        // 高频主循环缓存：按 CardInstance.AttributeVersion 缓存有效冷却上限与弹药上限（零行为变化，省去每 50ms 帧重复 6 层字典查询）
+        var cardTickCache = new Dictionary<CardInstance, (int Version, int AmmoMax, int CooldownMaxMs)>(ReferenceEqualityComparer.Instance);
+        bool tempoIntervalDirty = true;
+        int cachedP1TempoIntervalMs = int.MaxValue;
+        int cachedP2TempoIntervalMs = int.MaxValue;
         RuleExecutionContext p1BaseCtx = null!;
         RuleExecutionContext p2BaseCtx = null!;
 
@@ -425,6 +445,19 @@ public static class CombatSimulator
         int p2DeathTriggerCount = 0;
         int p1Overkill = 0;
         int p2Overkill = 0;
+        bool fightStarted = false;
+
+        int GetPlayerSide(PlayerState? side) => ReferenceEquals(side, p1) ? 0 : 1;
+
+        int GetCardSide(CardInstance? card, int fallbackSide)
+        {
+            if (card == null) return fallbackSide;
+            if (p1.Hand.Cards.Contains(card) || p1.Skills.Contains(card) || p1.Stash.Cards.Contains(card) || p1.SocketEffects.Contains(card))
+                return 0;
+            if (p2.Hand.Cards.Contains(card) || p2.Skills.Contains(card) || p2.Stash.Cards.Contains(card) || p2.SocketEffects.Contains(card))
+                return 1;
+            return fallbackSide;
+        }
 
         static void ClampSideAmmo(PlayerState side)
         {
@@ -460,6 +493,15 @@ public static class CombatSimulator
         void RefreshCombatAuraDependencyMask()
         {
             combatAuraDepMask = ScanSideAuraDependencies(p1) | ScanSideAuraDependencies(p2);
+            hasNonBaseTempoAura = HasNonBaseTempoCombatAura(p1) || HasNonBaseTempoCombatAura(p2);
+        }
+
+        void RecalculateCombatAurasIfDynamic()
+        {
+            if (hasNonBaseTempoAura)
+                RecalculateCombatAuras();
+            else
+                FlushDirtyAurasIfNeeded();
         }
 
         void MarkAuraDirty(CombatAuraDependencyMask changedBits)
@@ -477,6 +519,18 @@ public static class CombatSimulator
             ClampSideAmmo(p2);
         }
 
+        (int AmmoMax, int CooldownMaxMs) GetCachedCardTickStats(CardInstance card, PlayerState owner)
+        {
+            int ver = card.AttributeVersion;
+            if (cardTickCache.TryGetValue(card, out var cached) && cached.Version == ver)
+                return (cached.AmmoMax, cached.CooldownMaxMs);
+
+            int ammoMax = card.EffectiveAmmoMax;
+            int cdMax = GetEffectiveCardCooldownMaxMs(card, owner);
+            cardTickCache[card] = (ver, ammoMax, cdMax);
+            return (ammoMax, cdMax);
+        }
+
         int GetEffectiveCardCooldownMaxMs(CardInstance card, PlayerState owner)
         {
             double effCd = card.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 0.0);
@@ -490,6 +544,19 @@ public static class CombatSimulator
 
         void HandleAuraFlyingTransition(AuraEngine.AuraFlyingTransition tr)
         {
+            if (metricsSink != null)
+            {
+                int ownerSide = GetPlayerSide(tr.Owner);
+                metricsSink.OnControl(
+                    timeMs,
+                    ownerSide,
+                    ownerSide,
+                    CombatControlKind.FlyingChanged,
+                    tr.StartedFlying ? 1 : 0,
+                    tr.SourceCard?.InstanceId,
+                    tr.TargetCard.InstanceId,
+                    activeExec.TriggerSourceCardInstanceId);
+            }
             if (recordEvents)
             {
                 Emit(new CombatEvent
@@ -633,6 +700,8 @@ public static class CombatSimulator
             auraRecalcDepth++;
             try
             {
+                int p1MaxBefore = (fightStarted && metricsSink != null) ? p1.HealthMax : 0;
+                int p2MaxBefore = (fightStarted && metricsSink != null) ? p2.HealthMax : 0;
                 // D1-P1-06 & D1-P2-06：透传实时 timeMs、实际 sandstormActive 与确定性 rng，使沙暴/时间光环精准对齐
                 AuraEngine.RecalculateAuras(
                     p1,
@@ -647,6 +716,16 @@ public static class CombatSimulator
                     timeMs: timeMs,
                     sandstormActive: sandstormActive,
                     rng: rng);
+                if (fightStarted && metricsSink != null)
+                {
+                    int p1MaxDelta = p1.HealthMax - p1MaxBefore;
+                    if (p1MaxDelta > 0)
+                        metricsSink.OnDefense(timeMs, 0, CombatDefenseKind.HealthMaxGain, p1MaxDelta, p1MaxDelta, isCrit: false, sourceCardId: null, triggerSourceCardId: activeExec.TriggerSourceCardInstanceId);
+                    int p2MaxDelta = p2.HealthMax - p2MaxBefore;
+                    if (p2MaxDelta > 0)
+                        metricsSink.OnDefense(timeMs, 1, CombatDefenseKind.HealthMaxGain, p2MaxDelta, p2MaxDelta, isCrit: false, sourceCardId: null, triggerSourceCardId: activeExec.TriggerSourceCardInstanceId);
+                }
+                tempoIntervalDirty = true;
             }
             finally
             {
@@ -886,6 +965,18 @@ public static class CombatSimulator
                 setMs(targetCard, next);
                 MarkAuraDirty(CombatAuraDependencyMask.CardStatus);
                 FlushDirtyAurasIfNeeded();
+                if (metricsSink != null)
+                {
+                    var ctrlKind = evType switch
+                    {
+                        CombatEventType.SlowApplied => CombatControlKind.Slow,
+                        CombatEventType.FreezeApplied => CombatControlKind.Freeze,
+                        _ => CombatControlKind.Haste
+                    };
+                    int actorSide = GetPlayerSide(actor);
+                    int tgtSide = targetCardOwner != null ? GetPlayerSide(targetCardOwner) : actorSide;
+                    metricsSink.OnControl(timeMs, actorSide, tgtSide, ctrlKind, actual, srcCard?.InstanceId, targetCard.InstanceId, activeExec.TriggerSourceCardInstanceId);
+                }
                 if (recordEvents)
                     Emit(new CombatEvent { TimeMs = timeMs, Type = evType, SourceCardInstanceId = srcCard?.InstanceId, TargetCardInstanceId = targetCard.InstanceId, Value = actual });
                 // 先派发属性变化触发器，确保 Photo Booth / Beast Call 等自锁存（Custom_8）能在 PerformedHaste 清零前捕获归属
@@ -971,6 +1062,8 @@ public static class CombatSimulator
             MarkAuraDirty(CombatAuraDependencyMask.Shield);
             FlushDirtyAurasIfNeeded();
             if (targetPlayer == p1) p1ShieldTotal += finalAmt; else p2ShieldTotal += finalAmt;
+            if (metricsSink != null)
+                metricsSink.OnDefense(timeMs, GetPlayerSide(targetPlayer), CombatDefenseKind.Shield, finalAmt, finalAmt, isCrit, srcCard?.InstanceId, activeExec.TriggerSourceCardInstanceId);
             if (recordEvents)
                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.ShieldApplied, SourcePlayerId = targetPlayer.PlayerId, TargetPlayerId = targetPlayer.PlayerId, SourceCardInstanceId = srcCard?.InstanceId, Value = finalAmt, IsCrit = isCrit });
             DispatchEvent("TTriggerOnCardPerformedShield", targetPlayer, srcCard, srcCard, targetPlayer);
@@ -991,6 +1084,8 @@ public static class CombatSimulator
             targetPlayer.Burn = SafeMath.SaturatingAddInt(targetPlayer.Burn, finalAmt);
             MarkAuraDirty(CombatAuraDependencyMask.Burn);
             FlushDirtyAurasIfNeeded();
+            if (metricsSink != null)
+                metricsSink.OnStatusStacksApplied(timeMs, GetPlayerSide(actor), GetPlayerSide(targetPlayer), CombatCausalEffectType.Burn, finalAmt, isCrit, srcCard?.InstanceId, activeExec.TriggerSourceCardInstanceId);
             if (recordEvents)
                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.BurnApplied, SourcePlayerId = actor.PlayerId, TargetPlayerId = targetPlayer.PlayerId, SourceCardInstanceId = srcCard?.InstanceId, Value = finalAmt, IsCrit = isCrit });
             DispatchEvent("TTriggerOnCardPerformedBurn", actor, srcCard, srcCard, targetPlayer);
@@ -1010,6 +1105,8 @@ public static class CombatSimulator
             targetPlayer.Poison = SafeMath.SaturatingAddInt(targetPlayer.Poison, finalAmt);
             MarkAuraDirty(CombatAuraDependencyMask.Poison);
             FlushDirtyAurasIfNeeded();
+            if (metricsSink != null)
+                metricsSink.OnStatusStacksApplied(timeMs, GetPlayerSide(actor), GetPlayerSide(targetPlayer), CombatCausalEffectType.Poison, finalAmt, isCrit, srcCard?.InstanceId, activeExec.TriggerSourceCardInstanceId);
             if (recordEvents)
                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.PoisonApplied, SourcePlayerId = actor.PlayerId, TargetPlayerId = targetPlayer.PlayerId, SourceCardInstanceId = srcCard?.InstanceId, Value = finalAmt, IsCrit = isCrit });
             DispatchEvent("TTriggerOnCardPerformedPoison", actor, srcCard, srcCard, targetPlayer);
@@ -1030,6 +1127,8 @@ public static class CombatSimulator
             double curRegen = targetPlayer.GetAttribute("HealthRegen");
             MarkAuraDirty(CombatAuraDependencyMask.Regen);
             FlushDirtyAurasIfNeeded();
+            if (metricsSink != null)
+                metricsSink.OnStatusStacksApplied(timeMs, GetPlayerSide(targetPlayer), GetPlayerSide(targetPlayer), CombatCausalEffectType.Regen, finalAmt, isCrit, srcCard?.InstanceId, activeExec.TriggerSourceCardInstanceId);
             // 修复 P0-09：切发独立 CombatEventType.RegenApplied，与 HealApplied 彻底解耦
             if (recordEvents)
                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.RegenApplied, SourcePlayerId = targetPlayer.PlayerId, TargetPlayerId = targetPlayer.PlayerId, SourceCardInstanceId = srcCard?.InstanceId, Value = finalAmt, IsCrit = isCrit, Detail = "RegenGain" });
@@ -1082,6 +1181,8 @@ public static class CombatSimulator
                 FlushDirtyAurasIfNeeded();
             }
 
+            if (metricsSink != null)
+                metricsSink.OnDefense(timeMs, GetPlayerSide(targetPlayer), CombatDefenseKind.EffectiveHeal, finalAmt, visibleRestored, isCrit, srcCard?.InstanceId, activeExec.TriggerSourceCardInstanceId);
             if (recordEvents)
             {
                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.HealApplied, SourcePlayerId = targetPlayer.PlayerId, TargetPlayerId = targetPlayer.PlayerId, SourceCardInstanceId = srcCard?.InstanceId, Value = finalAmt, EffectiveHpRestored = visibleRestored, IsCrit = isCrit });
@@ -1236,6 +1337,8 @@ public static class CombatSimulator
                             MarkAuraDirty(CombatAuraDependencyMask.Health);
                             FlushDirtyAurasIfNeeded();
                         }
+                        if (metricsSink != null)
+                            metricsSink.OnDefense(timeMs, GetPlayerSide(attacker), CombatDefenseKind.EffectiveLifesteal, actual, visibleRestored, isCrit: false, srcCard.InstanceId, activeExec.TriggerSourceCardInstanceId);
                         if (recordEvents)
                             Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.HealApplied, SourcePlayerId = attacker.PlayerId, TargetPlayerId = attacker.PlayerId, SourceCardInstanceId = srcCard.InstanceId, Value = actual, EffectiveHpRestored = visibleRestored, Detail = "Lifesteal" });
                         if (healed > 0)
@@ -1246,6 +1349,8 @@ public static class CombatSimulator
                     }
 
                     if (targetPlayer == p2) p1DmgTotal += actual; else p2DmgTotal += actual;
+                    if (metricsSink != null && actual > 0)
+                        metricsSink.OnDamage(timeMs, GetPlayerSide(attacker), GetPlayerSide(targetPlayer), CombatDamageKind.Direct, actual, dmgSplit.ShieldAbsorbed, dmgSplit.HpDamage, isCrit, srcCard?.InstanceId, activeExec.TriggerSourceCardInstanceId);
                     if (recordEvents)
                         Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.DamageApplied, SourcePlayerId = attacker.PlayerId, TargetPlayerId = targetPlayer.PlayerId, SourceCardInstanceId = srcCard?.InstanceId, Value = actual, ShieldAbsorbed = dmgSplit.ShieldAbsorbed, HpDamage = dmgSplit.HpDamage, IsCrit = isCrit });
                     FlushDirtyAurasIfNeeded();
@@ -1285,6 +1390,12 @@ public static class CombatSimulator
                     int cdMax = cardOwner != null ? GetEffectiveCardCooldownMaxMs(targetCard, cardOwner) : GetCardCooldownMaxMs(targetCard);
                     // 修复 P1-54：单次充能严格钳制至 cdMax（对齐官方 Value = Min(ValueMax, Value + amount)），超额充能不溢出至下一周期
                     targetCard.CooldownProgressMs = Math.Min(cdMax, targetCard.CooldownProgressMs + actual);
+                    if (metricsSink != null)
+                    {
+                        int actorSide = GetPlayerSide(self);
+                        int tgtSide = cardOwner != null ? GetPlayerSide(cardOwner) : actorSide;
+                        metricsSink.OnControl(timeMs, actorSide, tgtSide, CombatControlKind.Charge, actual, srcCard?.InstanceId, targetCard.InstanceId, activeExec.TriggerSourceCardInstanceId);
+                    }
                     if (recordEvents)
                         Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.ChargeApplied, SourceCardInstanceId = srcCard?.InstanceId, TargetCardInstanceId = targetCard.InstanceId, Value = actual });
                     DispatchEvent("TTriggerOnCardCharged", self, srcCard, targetCard, self);
@@ -1368,6 +1479,7 @@ public static class CombatSimulator
                 {
                     // D1-P1-11：附魔摘除/变形/标签变更/任务完成等导致能力或棋盘拓扑变更时，先刷新光环依赖掩码再强制重算全量光环
                     triggerIndexDirty = true;
+                    tempoIntervalDirty = true;
                     RefreshCombatAuraDependencyMask();
                     auraDirty = true;
                     FlushDirtyAurasIfNeeded();
@@ -1391,6 +1503,38 @@ public static class CombatSimulator
                 },
                 OnDetailedTriggeredEvent = (evName, actor, src, tgt, subj, attr, prev, cur) =>
                 {
+                    if (metricsSink != null)
+                    {
+                        if (evName == "TTriggerOnPlayerAttributeChanged"
+                            && string.Equals(attr, "HealthMax", StringComparison.OrdinalIgnoreCase)
+                            && cur > prev)
+                        {
+                            int hpMaxGain = SafeMath.ToSafeInt(cur - prev, 0, SafeMath.DefaultCombatMax);
+                            if (hpMaxGain > 0)
+                            {
+                                int subjSide = GetPlayerSide(subj ?? actor);
+                                metricsSink.OnDefense(timeMs, subjSide, CombatDefenseKind.HealthMaxGain, hpMaxGain, hpMaxGain, isCrit: false, src?.InstanceId, activeExec.TriggerSourceCardInstanceId);
+                            }
+                        }
+                        else if (evName is "TTriggerOnCardStartedFlying" or "TTriggerOnCardStoppedFlying")
+                        {
+                            int tgtSide = GetPlayerSide(subj ?? actor);
+                            int srcSide = GetCardSide(src, tgtSide);
+                            metricsSink.OnControl(timeMs, srcSide, tgtSide, CombatControlKind.FlyingChanged, evName == "TTriggerOnCardStartedFlying" ? 1 : 0, src?.InstanceId, tgt?.InstanceId, activeExec.TriggerSourceCardInstanceId);
+                        }
+                        else if (evName == "TTriggerOnCardPerformedDestruction")
+                        {
+                            int actorSide = GetPlayerSide(actor);
+                            int tgtSide = GetPlayerSide(subj ?? actor);
+                            metricsSink.OnControl(timeMs, actorSide, tgtSide, CombatControlKind.Destroy, 1, src?.InstanceId, tgt?.InstanceId, activeExec.TriggerSourceCardInstanceId);
+                        }
+                    }
+                    if (evName == "TTriggerOnCardPerformedDestruction")
+                    {
+                        RefreshCombatAuraDependencyMask();
+                        auraDirty = true;
+                        FlushDirtyAurasIfNeeded();
+                    }
                     if (evName is "TTriggerOnCardTransformed" or "TTriggerOnCardAfterTransform" or "TTriggerOnCardEnchanted" or "TTriggerOnCardUpgraded")
                     {
                         triggerIndexDirty = true;
@@ -1407,6 +1551,11 @@ public static class CombatSimulator
                     else if (!string.IsNullOrEmpty(attr)
                         && (evName == "TTriggerOnPlayerAttributeChanged" || evName == "TTriggerOnCardAttributeChanged"))
                     {
+                        if (evName == "TTriggerOnPlayerAttributeChanged"
+                            && attr.Contains("Tempo", StringComparison.OrdinalIgnoreCase))
+                        {
+                            tempoIntervalDirty = true;
+                        }
                         var depBit = MapAttributeToDependencyMask(attr);
                         if (depBit != CombatAuraDependencyMask.None)
                         {
@@ -1457,6 +1606,8 @@ public static class CombatSimulator
                 OnCardSpawned = (owner, spawnedCard) =>
                 {
                     triggerIndexDirty = true;
+                    RefreshCombatAuraDependencyMask();
+                    auraDirty = true;
                     if (spawnedCard == null) return;
                     if (mechanicRuntime == null && CombatMechanicRuntime.CardNeedsMechanicRuntime(spawnedCard, activeMechDefs))
                         EnsureMechanicRuntime();
@@ -1465,6 +1616,8 @@ public static class CombatSimulator
                 OnCardTransformed = (owner, oldCard, newCard) =>
                 {
                     triggerIndexDirty = true;
+                    RefreshCombatAuraDependencyMask();
+                    auraDirty = true;
                     if (mechanicRuntime == null && CombatMechanicRuntime.CardNeedsMechanicRuntime(newCard, activeMechDefs))
                         EnsureMechanicRuntime();
                     if (mechanicRuntime != null)
@@ -1493,6 +1646,8 @@ public static class CombatSimulator
                         if (!RunBeforeDamageHook(attacker, targetPlayer, srcCard, "Direct", ref actual)) return;
                         var dmgSplit = ApplyDirectDamage(targetPlayer, actual, bypassShield);
                         if (targetPlayer == p2) p1DmgTotal += actual; else p2DmgTotal += actual;
+                        if (metricsSink != null && actual > 0)
+                            metricsSink.OnDamage(timeMs, GetPlayerSide(attacker), GetPlayerSide(targetPlayer), CombatDamageKind.Direct, actual, dmgSplit.ShieldAbsorbed, dmgSplit.HpDamage, isCrit: false, srcCard?.InstanceId, activeExec.TriggerSourceCardInstanceId);
                         if (recordEvents)
                             Emit(new CombatEvent
                             {
@@ -1563,6 +1718,8 @@ public static class CombatSimulator
                             else
                                 targetCard.IsDisabled = true;
                             triggerIndexDirty = true;
+                            if (metricsSink != null)
+                                metricsSink.OnControl(timeMs, GetPlayerSide(srcOwner), GetPlayerSide(targetOwner), CombatControlKind.Destroy, 1, srcCard?.InstanceId, targetCard.InstanceId, activeExec.TriggerSourceCardInstanceId);
                             if (recordEvents)
                             {
                                 Emit(new CombatEvent
@@ -1803,6 +1960,7 @@ public static class CombatSimulator
                             AttributeDelta = attrDelta,
                             AllowWhenDestroyed = eventType == "TTriggerOnBeforeCardDestroyed"
                         });
+                        queuedTriggerTotal++;
                     }
                 }
             }
@@ -1853,7 +2011,7 @@ public static class CombatSimulator
                 }
                 if (ranNonCardFiredImmediate)
                 {
-                    RecalculateCombatAuras();
+                    RecalculateCombatAurasIfDynamic();
                     ClampSideAmmo(p1);
                     ClampSideAmmo(p2);
                 }
@@ -2005,21 +2163,26 @@ public static class CombatSimulator
 
         void ProcessIcdQueues()
         {
-            if (triggerQueues.Count == 0) return;
+            if (queuedTriggerTotal <= 0) return;
 
             // 先快照收集到点触发项，再按确定性顺序排序执行（防止回调 DispatchEvent 向 triggerQueues 插入新 key 引发枚举修改异常并消除字典序漂移）
             for (int pass = 0; pass < 8; pass++)
             {
+                if (queuedTriggerTotal <= 0) break;
                 readyBatch.Clear();
                 foreach (var (key, q) in triggerQueues)
                 {
                     while (q.Count > 0 && ((q.Peek().OwnerCard.IsDestroyed || q.Peek().OwnerCard.IsDisabled) && !q.Peek().AllowWhenDestroyed))
+                    {
                         q.Dequeue();
+                        queuedTriggerTotal--;
+                    }
                     if (q.Count == 0) continue;
                     int readyAt = icdReadyTime.GetValueOrDefault(key, 0);
                     if (timeMs < readyAt) continue;
 
                     readyBatch.Add((key, q.Dequeue(), readyAt));
+                    queuedTriggerTotal--;
                     icdReadyTime[key] = timeMs + icdMs;
                 }
 
@@ -2073,7 +2236,7 @@ public static class CombatSimulator
                     }
                     SyncEnragedState(p1);
                     SyncEnragedState(p2);
-                    RecalculateCombatAuras();
+                    RecalculateCombatAurasIfDynamic();
                     ClampSideAmmo(p1);
                     ClampSideAmmo(p2);
                 }
@@ -2146,6 +2309,7 @@ public static class CombatSimulator
                 }
                 else if (exp.Player != null)
                 {
+                    tempoIntervalDirty = true;
                     double prev = exp.Player.GetAttribute(exp.Attribute);
                     if (exp.TokenId > 0)
                         exp.Player.RevertTimedCombatModifier(exp.TokenId);
@@ -2302,6 +2466,17 @@ public static class CombatSimulator
             {
             FlushDirtyAurasIfNeeded();
             card.TimesFiredThisFight++;
+            if (metricsSink != null)
+            {
+                metricsSink.OnCardCast(
+                    timeMs,
+                    GetPlayerSide(owner),
+                    card.InstanceId,
+                    card.Template.Id,
+                    card.Template.Type == "Skill",
+                    castNumber,
+                    activeExec.TriggerSourceCardInstanceId);
+            }
             if (recordEvents)
             {
                 Emit(new CombatEvent
@@ -2381,7 +2556,7 @@ public static class CombatSimulator
                     card.CombatAdd["Custom_8"] = -baseC8;
                 card.MarkAttributeDirty();
             }
-            RecalculateCombatAuras();
+            RecalculateCombatAurasIfDynamic();
             ClampSideAmmo(p1);
             ClampSideAmmo(p2);
             }
@@ -2582,6 +2757,8 @@ public static class CombatSimulator
             return !p1.IsAlive || !p2.IsAlive;
         }
 
+        fightStarted = true;
+        metricsSink?.OnFightStart(p1.PlayerId, p2.PlayerId, p1.Hero, p2.Hero, p1.HealthMax, p2.HealthMax);
         if (recordEvents)
             Emit(new CombatEvent { TimeMs = 0, Type = CombatEventType.FightStarted, SourcePlayerId = p1.PlayerId, TargetPlayerId = p2.PlayerId });
         DispatchEvent("TTriggerOnFightStarted", p1, null, null, p1);
@@ -2608,6 +2785,15 @@ public static class CombatSimulator
             if (RunBeforeDamageHook(p1, p2, null, "Sandstorm", ref sandDmg2) && sandDmg2 > 0)
                 sandSplit2 = ApplyDirectDamage(p2, sandDmg2, bypassShield: false);
             FlushDirtyAurasIfNeeded();
+            if (metricsSink != null)
+            {
+                int s1 = sandSplit1.ShieldAbsorbed + sandSplit1.HpDamage;
+                if (s1 > 0)
+                    metricsSink.OnDamage(timeMs, 1, 0, CombatDamageKind.Sandstorm, s1, sandSplit1.ShieldAbsorbed, sandSplit1.HpDamage, isCrit: false, sourceCardId: null, triggerSourceCardId: null);
+                int s2 = sandSplit2.ShieldAbsorbed + sandSplit2.HpDamage;
+                if (s2 > 0)
+                    metricsSink.OnDamage(timeMs, 0, 1, CombatDamageKind.Sandstorm, s2, sandSplit2.ShieldAbsorbed, sandSplit2.HpDamage, isCrit: false, sourceCardId: null, triggerSourceCardId: null);
+            }
             if (recordEvents)
                 Emit(new CombatEvent
                 {
@@ -2760,6 +2946,8 @@ public static class CombatSimulator
                         if (RunBeforeDamageHook(p2, p1, null, "Direct", ref d1) && d1 > 0)
                         {
                             var sp1 = ApplyDirectDamage(p1, d1, bypassShield: false);
+                            if (metricsSink != null)
+                                metricsSink.OnDamage(timeMs, 1, 0, CombatDamageKind.Direct, d1, sp1.ShieldAbsorbed, sp1.HpDamage, isCrit: false, sourceCardId: null, triggerSourceCardId: null);
                             if (recordEvents)
                                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.DamageApplied, SourcePlayerId = p2.PlayerId, TargetPlayerId = p1.PlayerId, Value = d1, ShieldAbsorbed = sp1.ShieldAbsorbed, HpDamage = sp1.HpDamage, Detail = pe.SourceMutatorId });
                         }
@@ -2767,6 +2955,8 @@ public static class CombatSimulator
                         if (RunBeforeDamageHook(p1, p2, null, "Direct", ref d2) && d2 > 0)
                         {
                             var sp2 = ApplyDirectDamage(p2, d2, bypassShield: false);
+                            if (metricsSink != null)
+                                metricsSink.OnDamage(timeMs, 0, 1, CombatDamageKind.Direct, d2, sp2.ShieldAbsorbed, sp2.HpDamage, isCrit: false, sourceCardId: null, triggerSourceCardId: null);
                             if (recordEvents)
                                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.DamageApplied, SourcePlayerId = p1.PlayerId, TargetPlayerId = p2.PlayerId, Value = d2, ShieldAbsorbed = sp2.ShieldAbsorbed, HpDamage = sp2.HpDamage, Detail = pe.SourceMutatorId });
                         }
@@ -2897,6 +3087,8 @@ public static class CombatSimulator
             });
         }
 
+        metricsSink?.OnFightEnd(timeMs, p1Won ? 0 : 1, isDraw, isSimultaneousDeath, isTimeout, p1.CurrentHealth, p2.CurrentHealth);
+
         mechanicRuntime?.RunPostCombatCommit(p1Won);
 
         // P0-05 / P0-40：战后逆序弹栈对称还原 p1 与 p2 所有未到期的临时变形，按原属容器登记至各自 RestoredTemporaryOriginals 供幂等同步视图扫描
@@ -2964,7 +3156,7 @@ public static class CombatSimulator
             SyncPermanentChangesBack(p1, originalP1, result);
             AuraEngine.RecalculateAuras(originalP1, null, RuleScope.OutOfCombat, originalP1.Day, originalP1.Hour, repo);
         }
-        else
+        else if (computePostCombatSyncSummary)
         {
             result.PostCombatPermanentSync = BuildPermanentSyncSummary(p1, originalP1, applyToOriginal: false);
         }
@@ -2984,11 +3176,26 @@ public static class CombatSimulator
             handSnapshot.AddRange(owner.Hand.Cards);
             if (handSnapshot.Count > 1)
             {
-                handSnapshot.Sort(static (a, b) =>
+                bool alreadySorted = true;
+                for (int si = 1; si < handSnapshot.Count; si++)
                 {
-                    int slotCmp = a.StartSlot.CompareTo(b.StartSlot);
-                    return slotCmp != 0 ? slotCmp : string.CompareOrdinal(a.InstanceId, b.InstanceId);
-                });
+                    var prevC = handSnapshot[si - 1];
+                    var curC = handSnapshot[si];
+                    int slotCmp = prevC.StartSlot.CompareTo(curC.StartSlot);
+                    if (slotCmp > 0 || (slotCmp == 0 && string.CompareOrdinal(prevC.InstanceId, curC.InstanceId) > 0))
+                    {
+                        alreadySorted = false;
+                        break;
+                    }
+                }
+                if (!alreadySorted)
+                {
+                    handSnapshot.Sort(static (a, b) =>
+                    {
+                        int slotCmp = a.StartSlot.CompareTo(b.StartSlot);
+                        return slotCmp != 0 ? slotCmp : string.CompareOrdinal(a.InstanceId, b.InstanceId);
+                    });
+                }
             }
 
             for (int i = 0; i < handSnapshot.Count; i++)
@@ -3027,7 +3234,7 @@ public static class CombatSimulator
 
                 if (!card.HasActiveCooldown) continue;
 
-                int ammoMax = card.EffectiveAmmoMax;
+                var (ammoMax, cdMax) = GetCachedCardTickStats(card, owner);
                 bool outOfAmmo = ammoMax > 0 && card.CurrentAmmo <= 0;
 
                 if (frozen)
@@ -3046,7 +3253,6 @@ public static class CombatSimulator
                     continue;
                 }
 
-                int cdMax = GetEffectiveCardCooldownMaxMs(card, owner);
                 double rawStep = TickMs * speed;
                 // 修复 P1-56：单帧推进上限与 MinCooldownFloorMs（200..1000ms）动态对齐，避免 TurboFrenzy(500ms) 被硬编码 1000ms 腰斩
                 double minCycleCapStep = TickMs * (cdMax / (double)effectiveMinCooldownFloorMs);
@@ -3081,7 +3287,7 @@ public static class CombatSimulator
         {
             if (p.EnragedRemainingMs <= 0)
             {
-                if (p.CombatAdd.ContainsKey("Enraged") || p.CombatAdd.ContainsKey("EnragedDuration"))
+                if (p.CombatAdd.Count > 0 && (p.CombatAdd.ContainsKey("Enraged") || p.CombatAdd.ContainsKey("EnragedDuration")))
                     SyncEnragedState(p);
                 return;
             }
@@ -3113,6 +3319,8 @@ public static class CombatSimulator
             {
                 var burnSplit = ApplyDirectDamage(target, dmg, bypassShield: false);
                 if (target == p2) p1DmgTotal += dmg; else p2DmgTotal += dmg;
+                if (metricsSink != null)
+                    metricsSink.OnDamage(timeMs, GetPlayerSide(attacker), GetPlayerSide(target), CombatDamageKind.Burn, dmg, burnSplit.ShieldAbsorbed, burnSplit.HpDamage, isCrit: false, sourceCardId: null, triggerSourceCardId: null);
 
                 if (recordEvents)
                     Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.BurnTick, TargetPlayerId = target.PlayerId, Value = dmg, ShieldAbsorbed = burnSplit.ShieldAbsorbed, HpDamage = burnSplit.HpDamage });
@@ -3139,6 +3347,8 @@ public static class CombatSimulator
             if (!RunBeforeDamageHook(attacker, target, null, "Poison", ref dmg) || dmg <= 0) return;
             var poisonSplit = ApplyDirectDamage(target, dmg, bypassShield: true);
             if (target == p2) p1DmgTotal += dmg; else p2DmgTotal += dmg;
+            if (metricsSink != null)
+                metricsSink.OnDamage(timeMs, GetPlayerSide(attacker), GetPlayerSide(target), CombatDamageKind.Poison, dmg, poisonSplit.ShieldAbsorbed, poisonSplit.HpDamage, isCrit: false, sourceCardId: null, triggerSourceCardId: null);
             if (recordEvents)
                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.PoisonTick, TargetPlayerId = target.PlayerId, Value = dmg, ShieldAbsorbed = poisonSplit.ShieldAbsorbed, HpDamage = poisonSplit.HpDamage });
             FlushDirtyAurasIfNeeded();
@@ -3156,6 +3366,8 @@ public static class CombatSimulator
                 FlushDirtyAurasIfNeeded();
                 DispatchEvent("TTriggerOnPlayerAttributeChanged", target, null, null, target, "Health", prevHp, target.CurrentHealth);
             }
+            if (metricsSink != null)
+                metricsSink.OnDefense(timeMs, GetPlayerSide(target), CombatDefenseKind.EffectiveRegen, regen, visibleRestored, isCrit: false, sourceCardId: null, triggerSourceCardId: null);
             if (recordEvents)
                 Emit(new CombatEvent { TimeMs = timeMs, Type = CombatEventType.RegenTick, TargetPlayerId = target.PlayerId, Value = regen, EffectiveHpRestored = visibleRestored });
         }
@@ -3180,14 +3392,17 @@ public static class CombatSimulator
                 elapsedMs = 0;
                 return;
             }
-            // P2-46：优先由注入的 Base Tempo Gain Cooldown Effect 光环数据驱动抑制（无 Tempo 卡时 FlatTempoGainCooldownReduction -= 1e15 -> int.MaxValue）；
-            // 仅在无该系统卡的轻量合成环境下回退 HasTempoSystemCards 判定。
-            if (!HasBaseTempoPlayerEffect(side) && !HasTempoSystemCards(side))
+            if (tempoIntervalDirty)
             {
-                elapsedMs = 0;
-                return;
+                cachedP1TempoIntervalMs = (!HasBaseTempoPlayerEffect(p1) && !HasTempoSystemCards(p1))
+                    ? int.MaxValue
+                    : GetEffectiveTempoGainIntervalMs(p1);
+                cachedP2TempoIntervalMs = (!HasBaseTempoPlayerEffect(p2) && !HasTempoSystemCards(p2))
+                    ? int.MaxValue
+                    : GetEffectiveTempoGainIntervalMs(p2);
+                tempoIntervalDirty = false;
             }
-            int intervalMs = GetEffectiveTempoGainIntervalMs(side);
+            int intervalMs = ReferenceEquals(side, p1) ? cachedP1TempoIntervalMs : cachedP2TempoIntervalMs;
             if (intervalMs == int.MaxValue)
             {
                 elapsedMs = 0;
@@ -3970,6 +4185,58 @@ public static class CombatSimulator
          | ScanAuraListDependencies(side.PlayerEffects)
          | ScanAuraListDependencies(side.Stash.Cards);
 
+    private static bool HasNonBaseTempoCombatAura(PlayerState side)
+    {
+        static bool AnyCombatAuraInList(List<CardInstance> cards, bool skipBaseTempo)
+        {
+            for (int i = 0; i < cards.Count; i++)
+            {
+                var c = cards[i];
+                if (c.IsDestroyed || c.IsDisabled || c.ActiveAuras.Count == 0) continue;
+                if (skipBaseTempo && string.Equals(c.Template.Id, BaseTempoGainCooldownEffectId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                for (int j = 0; j < c.ActiveAuras.Count; j++)
+                {
+                    if (!string.Equals(c.ActiveAuras[j].WorksIn, "OutOfCombatOnly", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        return AnyCombatAuraInList(side.Hand.Cards, skipBaseTempo: false)
+            || AnyCombatAuraInList(side.Skills, skipBaseTempo: false)
+            || AnyCombatAuraInList(side.SocketEffects, skipBaseTempo: false)
+            || AnyCombatAuraInList(side.Stash.Cards, skipBaseTempo: false)
+            || AnyCombatAuraInList(side.PlayerEffects, skipBaseTempo: true);
+    }
+
+    private static CombatAuraDependencyMask ComputeSingleAuraDependencies(AuraDefinition aura)
+    {
+        if (string.Equals(aura.WorksIn, "OutOfCombatOnly", StringComparison.OrdinalIgnoreCase))
+            return CombatAuraDependencyMask.None;
+        CombatAuraDependencyMask mask = CombatAuraDependencyMask.None;
+        if (aura.Prerequisites != null)
+        {
+            for (int k = 0; k < aura.Prerequisites.Count; k++)
+                mask |= ScanAuraNodeDependencies(aura.Prerequisites[k], 0);
+        }
+        var act = aura.Action;
+        if (act != null)
+        {
+            // 仅扫描光环动作的输入依赖（Target/Source/Value/Conditions），避免把被写入的目标属性误标为输入依赖
+            mask |= ScanAuraNodeDependencies(act.Target, 0);
+            mask |= ScanAuraNodeDependencies(act.TargetPlayer, 0);
+            mask |= ScanAuraNodeDependencies(act.Source, 0);
+            mask |= ScanAuraNodeDependencies(act.ReferenceValue, 0);
+            mask |= ScanAuraNodeDependencies(act.GetValueNode(GameDatabaseLoader.JsonOptions), 0);
+            mask |= ScanAuraNodeDependencies(act.GetSingleCondition(GameDatabaseLoader.JsonOptions), 0);
+            foreach (var cond in act.GetConditionList(GameDatabaseLoader.JsonOptions))
+                mask |= ScanAuraNodeDependencies(cond, 0);
+        }
+        return mask;
+    }
+
     private static CombatAuraDependencyMask ScanAuraListDependencies(List<CardInstance> cards)
     {
         CombatAuraDependencyMask mask = CombatAuraDependencyMask.None;
@@ -3980,26 +4247,8 @@ public static class CombatSimulator
             for (int j = 0; j < c.ActiveAuras.Count; j++)
             {
                 var aura = c.ActiveAuras[j];
-                if (string.Equals(aura.WorksIn, "OutOfCombatOnly", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (aura.Prerequisites != null)
-                {
-                    for (int k = 0; k < aura.Prerequisites.Count; k++)
-                        mask |= ScanAuraNodeDependencies(aura.Prerequisites[k], 0);
-                }
-                var act = aura.Action;
-                if (act != null)
-                {
-                    // 仅扫描光环动作的输入依赖（Target/Source/Value/Conditions），避免把被写入的目标属性误标为输入依赖
-                    mask |= ScanAuraNodeDependencies(act.Target, 0);
-                    mask |= ScanAuraNodeDependencies(act.TargetPlayer, 0);
-                    mask |= ScanAuraNodeDependencies(act.Source, 0);
-                    mask |= ScanAuraNodeDependencies(act.ReferenceValue, 0);
-                    mask |= ScanAuraNodeDependencies(act.GetValueNode(GameDatabaseLoader.JsonOptions), 0);
-                    mask |= ScanAuraNodeDependencies(act.GetSingleCondition(GameDatabaseLoader.JsonOptions), 0);
-                    foreach (var cond in act.GetConditionList(GameDatabaseLoader.JsonOptions))
-                        mask |= ScanAuraNodeDependencies(cond, 0);
-                }
+                var boxed = AuraDependencyMaskCache.GetValue(aura, static a => new StrongBox<CombatAuraDependencyMask>(ComputeSingleAuraDependencies(a)));
+                mask |= boxed.Value;
             }
         }
         return mask;
@@ -4098,7 +4347,19 @@ public static class CombatSimulator
     private static Dictionary<string, List<IndexedAbility>> BuildSideTriggerIndex(PlayerState owner)
     {
         var index = new Dictionary<string, List<IndexedAbility>>(StringComparer.Ordinal);
-        var seenTypes = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string>? seenTypes = null;
+
+        void AddTriggerIndexEntry(string triggerType, CardInstance card, AbilityDefinition ab, int activeOrder)
+        {
+            if (RuleExecutionContext.HasUnknownRuleTypeObserver && !AbilityExecutor.IsKnownTriggerType(triggerType))
+                RuleExecutionContext.NotifyUnknownRuleType(null, "TTrigger", triggerType);
+            if (!index.TryGetValue(triggerType, out var list))
+            {
+                list = new List<IndexedAbility>(4);
+                index[triggerType] = list;
+            }
+            list.Add(new IndexedAbility(card, ab, activeOrder));
+        }
 
         void IndexList(List<CardInstance> cards)
         {
@@ -4111,19 +4372,18 @@ public static class CombatSimulator
                     if (ab.Trigger == null || ab.ActiveIn == "StashOnly") continue;
                     if (string.Equals(ab.WorksIn, "OutOfCombatOnly", StringComparison.OrdinalIgnoreCase)) continue;
 
+                    if (ab.Trigger.Type != "TTriggerOr")
+                    {
+                        if (!string.IsNullOrEmpty(ab.Trigger.Type))
+                            AddTriggerIndexEntry(ab.Trigger.Type, card, ab, a);
+                        continue;
+                    }
+
+                    seenTypes ??= new HashSet<string>(StringComparer.Ordinal);
                     seenTypes.Clear();
                     CollectTriggerTypes(ab.Trigger, seenTypes);
                     foreach (var triggerType in seenTypes)
-                    {
-                        if (RuleExecutionContext.HasUnknownRuleTypeObserver && !AbilityExecutor.IsKnownTriggerType(triggerType))
-                            RuleExecutionContext.NotifyUnknownRuleType(null, "TTrigger", triggerType);
-                        if (!index.TryGetValue(triggerType, out var list))
-                        {
-                            list = new List<IndexedAbility>(4);
-                            index[triggerType] = list;
-                        }
-                        list.Add(new IndexedAbility(card, ab, a));
-                    }
+                        AddTriggerIndexEntry(triggerType, card, ab, a);
                 }
             }
         }
@@ -4146,20 +4406,24 @@ public static class CombatSimulator
                         continue;
                     }
 
+                    if (ab.Trigger.Type != "TTriggerOr")
+                    {
+                        if (!string.IsNullOrEmpty(ab.Trigger.Type)
+                            && !string.Equals(ab.Trigger.Type, "TTriggerOnCardFired", StringComparison.Ordinal))
+                        {
+                            AddTriggerIndexEntry(ab.Trigger.Type, card, ab, a);
+                        }
+                        continue;
+                    }
+
+                    seenTypes ??= new HashSet<string>(StringComparer.Ordinal);
                     seenTypes.Clear();
                     CollectTriggerTypes(ab.Trigger, seenTypes);
                     foreach (var triggerType in seenTypes)
                     {
                         if (string.Equals(triggerType, "TTriggerOnCardFired", StringComparison.Ordinal))
                             continue;
-                        if (RuleExecutionContext.HasUnknownRuleTypeObserver && !AbilityExecutor.IsKnownTriggerType(triggerType))
-                            RuleExecutionContext.NotifyUnknownRuleType(null, "TTrigger", triggerType);
-                        if (!index.TryGetValue(triggerType, out var list))
-                        {
-                            list = new List<IndexedAbility>(4);
-                            index[triggerType] = list;
-                        }
-                        list.Add(new IndexedAbility(card, ab, a));
+                        AddTriggerIndexEntry(triggerType, card, ab, a);
                     }
                 }
             }
@@ -4233,23 +4497,45 @@ public static class CombatSimulator
         const string BaseRageEffectId = "4472da8a-26a3-4e10-bd9a-e93c2e22f19c";
         const string EnragePortraitUpdateId = "d2ba43c2-0ba9-4299-b737-7594caa507ea";
 
-        static void EnsurePlayerEffect(GameDataRepository r, PlayerState s, string effectId)
+        var protos = RepoBasePlayerEffectsCache.GetValue(repo, static r =>
         {
-            if (s.Skills.Any(sk => string.Equals(sk.Template.Id, effectId, StringComparison.OrdinalIgnoreCase))
-                || s.PlayerEffects.Any(pe => string.Equals(pe.Template.Id, effectId, StringComparison.OrdinalIgnoreCase)))
+            static CardInstance? BuildProto(GameDataRepository repoArg, string id)
             {
-                return;
+                var tpl = repoArg.GetCard(id);
+                return tpl != null ? new CardInstance(tpl, instanceId: id) : null;
             }
-            var tpl = r.GetCard(effectId);
-            if (tpl != null)
-                s.PlayerEffects.Add(new CardInstance(tpl, instanceId: $"sys_pe_{s.PlayerId}_{effectId}"));
+            return new BasePlayerEffectPrototypes
+            {
+                BaseRage = BuildProto(r, BaseRageEffectId),
+                EnragePortrait = BuildProto(r, EnragePortraitUpdateId),
+                BaseTempo = BuildProto(r, BaseTempoGainCooldownEffectId)
+            };
+        });
+
+        static void EnsurePlayerEffect(PlayerState s, CardInstance? proto, string effectId)
+        {
+            if (proto == null) return;
+            for (int i = 0; i < s.Skills.Count; i++)
+            {
+                if (string.Equals(s.Skills[i].Template.Id, effectId, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+            for (int i = 0; i < s.PlayerEffects.Count; i++)
+            {
+                if (string.Equals(s.PlayerEffects[i].Template.Id, effectId, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+            var clone = proto.CloneForCombatInternal(resetImmediately: true);
+            clone.CombatSourceCard = null;
+            clone.ReassignInstanceId($"sys_pe_{s.PlayerId}_{effectId}");
+            s.PlayerEffects.Add(clone);
         }
 
-        EnsurePlayerEffect(repo, side, BaseRageEffectId);
+        EnsurePlayerEffect(side, protos.BaseRage, BaseRageEffectId);
         // P0-11：自动挂载官方 Enrage portrait update（TTriggerOnPlayerEnraged -> PortraitNext / EnrageEnded -> PortraitReset）
-        EnsurePlayerEffect(repo, side, EnragePortraitUpdateId);
+        EnsurePlayerEffect(side, protos.EnragePortrait, EnragePortraitUpdateId);
         // P2-46：自动挂载官方 Base Tempo Gain Cooldown Effect，由 AuraEngine 数据驱动无 Tempo 卡时的被动获能抑制
-        EnsurePlayerEffect(repo, side, BaseTempoGainCooldownEffectId);
+        EnsurePlayerEffect(side, protos.BaseTempo, BaseTempoGainCooldownEffectId);
     }
 
     private static bool HasHasteLatchClearAbility(CardInstance card)

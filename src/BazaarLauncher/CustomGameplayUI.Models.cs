@@ -99,6 +99,9 @@ internal sealed class CustomRunRuleSet
     // Mod 自定义玩法模式：以前客户端不认识这个字段，整份保存时会把它冲掉，这里补上让它原样往返
     [JsonProperty("customModeId")] public string CustomModeId { get; set; }
 
+    // 随机英雄排除名单：与服务端 account_custom_rules / CustomRunRuleSet.ExcludedRandomHeroes 双向同步（不影响对局强度标记）
+    [JsonProperty("excludedRandomHeroes")] public List<string> ExcludedRandomHeroes { get; set; } = new();
+
     internal bool UsesFixedLineup
         => string.Equals(GhostOpponentMode, "FixedLineup", StringComparison.OrdinalIgnoreCase)
            && !string.IsNullOrWhiteSpace(SelectedGhostLineupId);
@@ -111,6 +114,7 @@ internal sealed class CustomRunRuleSet
         BannedEncounterIds ??= new List<string>();
         MutatorIds ??= new List<string>();
         SelectedModIds ??= new List<string>();
+        ExcludedRandomHeroes ??= new List<string>();
         if (string.IsNullOrWhiteSpace(PresetId)) PresetId = "PureOfficial";
         if (string.IsNullOrWhiteSpace(SpecialModeId)) SpecialModeId = "Standard";
         if (string.IsNullOrWhiteSpace(GhostOpponentMode)) GhostOpponentMode = "Random";
@@ -167,6 +171,14 @@ internal sealed class CustomRunRuleSet
         DisableFatesRevive = false;
         SelectedModIds = new List<string>();
         CustomModeId = null;
+        if (!preserveArchetypeAndLobbyFlags)
+        {
+            ExcludedRandomHeroes = new List<string>();
+        }
+        else
+        {
+            ExcludedRandomHeroes ??= new List<string>();
+        }
         // 种子与对手剧本不在这里清：它们由服务端保管、只在「种子与每日对手」卡片里改，
         // 本地清掉而服务端没清会让卡片显示和实际不一致（「一键恢复官方默认」走服务端重置，会一起清）。
         IsCustomPowerModified = false;
@@ -202,7 +214,24 @@ internal sealed class CustomRunRuleSet
         else GhostOpponentMode = "FixedLineup";
         if (SelectedGhostLineupId != null && (SelectedGhostLineupId.Trim().Length == 0 || SelectedGhostLineupId.Length > 64)) SelectedGhostLineupId = null;
         if (string.IsNullOrWhiteSpace(CustomModeId)) CustomModeId = null;
+        NormalizeExcludedRandomHeroesInPlace();
         RefreshPowerFlag();
+    }
+
+    /// <summary>规范化并去重随机英雄排除名单（大小写无关去重、剔除空白/Common）。</summary>
+    public void NormalizeExcludedRandomHeroesInPlace()
+    {
+        EnsureCollections();
+        if (ExcludedRandomHeroes.Count == 0) return;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var clean = new List<string>(ExcludedRandomHeroes.Count);
+        for (int i = 0; i < ExcludedRandomHeroes.Count; i++)
+        {
+            string raw = (ExcludedRandomHeroes[i] ?? string.Empty).Trim();
+            if (raw.Length == 0 || string.Equals(raw, "Common", StringComparison.OrdinalIgnoreCase)) continue;
+            if (seen.Add(raw)) clean.Add(raw);
+        }
+        ExcludedRandomHeroes = clean;
     }
 
     /// <summary>D6-P1-02：统一预设/特殊模式本地默认值应用（对齐官方初始经验 2 并清理前模式残留列表）。</summary>
@@ -395,6 +424,7 @@ internal sealed class CustomRunRuleSet
             GhostOpponentMode = GhostOpponentMode,
             SelectedGhostLineupId = SelectedGhostLineupId,
             CustomModeId = CustomModeId,
+            ExcludedRandomHeroes = new List<string>(ExcludedRandomHeroes),
         };
 
         for (int i = 0; i < StartingItems.Count; i++)

@@ -708,7 +708,22 @@ public sealed partial class Persistence : IDisposable
                 }
             });
 
-            Console.WriteLine($"[Persistence] SQLite schema ready (latest=v8_xp_migration_and_tourney_last_pvp_day, db={DbPath})");
+            ApplyMigration(conn, 9, "v9_run_daily_reports", c =>
+            {
+                ExecuteNonQuery(c, """
+                    CREATE TABLE IF NOT EXISTS run_daily_reports (
+                        run_id       TEXT NOT NULL,
+                        day          INTEGER NOT NULL,
+                        combat_type  TEXT NOT NULL,
+                        summary_json TEXT NOT NULL,
+                        recorded_at  TEXT NOT NULL,
+                        PRIMARY KEY (run_id, day, combat_type)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_run_daily_reports_recorded ON run_daily_reports(recorded_at);
+                    """);
+            });
+
+            Console.WriteLine($"[Persistence] SQLite schema ready (latest=v9_run_daily_reports, db={DbPath})");
         }
     }
 
@@ -2934,6 +2949,252 @@ public sealed partial class Persistence : IDisposable
             cmd.CommandText = "DELETE FROM run_ghosts WHERE run_id = $rid;";
             cmd.Parameters.AddWithValue("$rid", trimmedRunId);
             cmd.ExecuteNonQuery();
+        });
+    }
+
+    // ── 整局离线交互式复盘书（run_daily_reports · Migration #9）─────────────────
+
+    /// <summary>单场战后归档记录（对应 run_daily_reports 表行）。</summary>
+    public sealed record RunDailyReportRow(
+        string RunId,
+        int Day,
+        string CombatType,
+        string SummaryJson,
+        DateTime RecordedAtUtc);
+
+    /// <summary>账号近期可复盘对局摘要（对应 GET /api/runs/reports/mine 列表行）。</summary>
+    public sealed record ReportRunSummaryRow(
+        string RunId,
+        Guid AccountId,
+        EHero Hero,
+        EPlayMode PlayMode,
+        uint Day,
+        uint Victories,
+        uint Defeats,
+        ERunState State,
+        bool IsEnded,
+        string EndedReason,
+        int DaysRecorded,
+        DateTime SavedAtUtc,
+        string ModeId);
+
+    /// <summary>写入或更新单局某天某场战斗的复盘摘要 JSON（严禁写入沙盒或竞技场）。</summary>
+    public void SaveRunDailyReport(string runId, int day, string combatType, string summaryJson)
+    {
+        if (string.IsNullOrWhiteSpace(runId) ||
+            day <= 0 ||
+            string.IsNullOrWhiteSpace(combatType) ||
+            string.IsNullOrWhiteSpace(summaryJson))
+        {
+            return;
+        }
+
+        string trimmedRunId = runId.Trim();
+        if (trimmedRunId.StartsWith("arena_", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        string normalizedCombatType = combatType.Trim().ToUpperInvariant();
+        string recordedAt = DateTime.UtcNow.ToString("O");
+
+        ExecuteWrite((conn, tx) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT OR REPLACE INTO run_daily_reports (run_id, day, combat_type, summary_json, recorded_at)
+                VALUES ($rid, $day, $ct, $json, $ra);
+                """;
+            cmd.Parameters.AddWithValue("$rid", trimmedRunId);
+            cmd.Parameters.AddWithValue("$day", day);
+            cmd.Parameters.AddWithValue("$ct", normalizedCombatType);
+            cmd.Parameters.AddWithValue("$json", summaryJson);
+            cmd.Parameters.AddWithValue("$ra", recordedAt);
+            cmd.ExecuteNonQuery();
+        });
+    }
+
+    /// <summary>按天与战斗阶段升序读取指定对局的全部每日复盘摘要（同日 PvE 在前、PvP 在后）。</summary>
+    public List<RunDailyReportRow> LoadRunDailyReports(string runId)
+    {
+        var rows = new List<RunDailyReportRow>();
+        if (string.IsNullOrWhiteSpace(runId))
+            return rows;
+
+        string trimmedRunId = runId.Trim();
+
+        return ExecuteRead(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT run_id, day, combat_type, summary_json, recorded_at
+                FROM run_daily_reports
+                WHERE run_id = $rid
+                ORDER BY day ASC,
+                         CASE WHEN UPPER(combat_type) = 'PVE' THEN 0 ELSE 1 END ASC,
+                         recorded_at ASC;
+                """;
+            cmd.Parameters.AddWithValue("$rid", trimmedRunId);
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                rows.Add(new RunDailyReportRow(
+                    r.GetString(0),
+                    r.GetInt32(1),
+                    r.GetString(2),
+                    r.IsDBNull(3) ? "" : r.GetString(3),
+                    ParseUtc(r.IsDBNull(4) ? null : r.GetString(4))));
+            }
+            return rows;
+        });
+    }
+
+    /// <summary>
+    /// 按账号归属加载指定对局（复用 ResolveAccountIdCandidates 兼容 Guid("D") 与 Guid("N") 双格式，严防越权读取他人对局）。
+    /// </summary>
+    public RunRow? LoadRunForAccount(string runId, string accountId)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+            return null;
+
+        var (canonical, altNoDash) = ResolveAccountIdCandidates(accountId);
+        if (string.IsNullOrEmpty(canonical))
+            return null;
+
+        string trimmedRunId = runId.Trim();
+
+        return ExecuteRead(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            if (altNoDash != null)
+            {
+                cmd.CommandText = """
+                    SELECT run_id, account_id, hero, play_mode, game_mode_id, day, hour,
+                           victories, defeats, prestige, gold, income, state, saved_at, snapshot,
+                           is_ended, ended_reason, career_recorded, is_custom_rule,
+                           tournament_session_id, mode_id, preset_id, mutators_json, daily_seed_date,
+                           max_floor, score, final_rank, rules_json, is_tainted
+                    FROM runs
+                    WHERE run_id = $rid AND account_id IN ($aidD, $aidN)
+                    LIMIT 1;
+                    """;
+                cmd.Parameters.AddWithValue("$rid", trimmedRunId);
+                cmd.Parameters.AddWithValue("$aidD", canonical);
+                cmd.Parameters.AddWithValue("$aidN", altNoDash);
+            }
+            else
+            {
+                cmd.CommandText = """
+                    SELECT run_id, account_id, hero, play_mode, game_mode_id, day, hour,
+                           victories, defeats, prestige, gold, income, state, saved_at, snapshot,
+                           is_ended, ended_reason, career_recorded, is_custom_rule,
+                           tournament_session_id, mode_id, preset_id, mutators_json, daily_seed_date,
+                           max_floor, score, final_rank, rules_json, is_tainted
+                    FROM runs
+                    WHERE run_id = $rid AND account_id = $aid
+                    LIMIT 1;
+                    """;
+                cmd.Parameters.AddWithValue("$rid", trimmedRunId);
+                cmd.Parameters.AddWithValue("$aid", canonical);
+            }
+
+            using var r = cmd.ExecuteReader();
+            return r.Read() ? ReadRunRow(r) : null;
+        });
+    }
+
+    /// <summary>
+    /// 列出指定账号近期可复盘的对局摘要（包含归档中的活跃对局与已结束对局，排除沙盒局，
+    /// 复用 ResolveAccountIdCandidates 兼容 Guid("D") / Guid("N") 双格式，并优雅兼容历史老局 run_ghosts 计数）。
+    /// </summary>
+    public List<ReportRunSummaryRow> ListAccountRunsForReports(string accountId, int limit = 30)
+    {
+        var list = new List<ReportRunSummaryRow>();
+        var (canonical, altNoDash) = ResolveAccountIdCandidates(accountId);
+        if (string.IsNullOrEmpty(canonical))
+            return list;
+
+        int safeLimit = Math.Clamp(limit, 1, 100);
+
+        return ExecuteRead(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            string accountPredicate = altNoDash != null
+                ? "r.account_id IN ($aidD, $aidN)"
+                : "r.account_id = $aid";
+
+            cmd.CommandText = $"""
+                SELECT r.run_id,
+                       r.account_id,
+                       r.hero,
+                       r.play_mode,
+                       r.day,
+                       r.victories,
+                       r.defeats,
+                       r.state,
+                       r.is_ended,
+                       r.ended_reason,
+                       r.saved_at,
+                       r.mode_id,
+                       (SELECT COUNT(*) FROM run_daily_reports d WHERE d.run_id = r.run_id) AS report_cnt,
+                       (SELECT COUNT(*) FROM run_ghosts g WHERE g.run_id = r.run_id AND g.kind = 'faced') AS ghost_cnt
+                FROM runs r
+                WHERE {accountPredicate}
+                  AND COALESCE(r.mode_id, 'standard') != 'sandbox'
+                ORDER BY r.saved_at DESC
+                LIMIT $lim;
+                """;
+
+            if (altNoDash != null)
+            {
+                cmd.Parameters.AddWithValue("$aidD", canonical);
+                cmd.Parameters.AddWithValue("$aidN", altNoDash);
+            }
+            else
+            {
+                cmd.Parameters.AddWithValue("$aid", canonical);
+            }
+            cmd.Parameters.AddWithValue("$lim", safeLimit);
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                string rawAid = r.IsDBNull(1) ? "" : r.GetString(1);
+                Guid parsedAid = Guid.TryParse(rawAid, out var g) ? g : Guid.Empty;
+                var state = (ERunState)r.GetInt32(7);
+                bool isEnded = (!r.IsDBNull(8) && r.GetInt32(8) != 0) || IsTerminalState(state);
+                string endedReason = r.IsDBNull(9) ? "" : r.GetString(9);
+                if (isEnded && string.IsNullOrWhiteSpace(endedReason))
+                {
+                    endedReason = state switch
+                    {
+                        ERunState.EndRunVictory => "victory",
+                        ERunState.EndRunDefeat => "defeat",
+                        ERunState.Shutdown => "shutdown",
+                        _ => "ended",
+                    };
+                }
+
+                int reportCnt = r.IsDBNull(12) ? 0 : r.GetInt32(12);
+                int ghostCnt = r.IsDBNull(13) ? 0 : r.GetInt32(13);
+                int daysRecorded = reportCnt > 0 ? reportCnt : ghostCnt;
+
+                list.Add(new ReportRunSummaryRow(
+                    RunId: r.GetString(0),
+                    AccountId: parsedAid,
+                    Hero: (EHero)r.GetInt32(2),
+                    PlayMode: (EPlayMode)r.GetInt32(3),
+                    Day: (uint)Math.Max(1, r.GetInt32(4)),
+                    Victories: (uint)Math.Max(0, r.GetInt32(5)),
+                    Defeats: (uint)Math.Max(0, r.GetInt32(6)),
+                    State: state,
+                    IsEnded: isEnded,
+                    EndedReason: endedReason,
+                    DaysRecorded: daysRecorded,
+                    SavedAtUtc: ParseUtc(r.IsDBNull(10) ? null : r.GetString(10)),
+                    ModeId: r.IsDBNull(11) || string.IsNullOrWhiteSpace(r.GetString(11)) ? "standard" : r.GetString(11)));
+            }
+            return list;
         });
     }
 

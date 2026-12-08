@@ -646,9 +646,11 @@ public sealed class V10RunAndTournamentSyncTests
         Assert.Equal(ERunState.Choice, run.State);
         Assert.NotNull(run.PendingPvpGhost);
         Assert.NotNull(run.CurrentPvpOpponent);
-        Assert.Equal(0, run.OpponentAttributes[EPlayerAttributeType.Gold]);
+        int expectedOppGold = Math.Max(0, run.PendingPvpGhost!.Gold);
+        int expectedOppIncome = Math.Max(0, run.PendingPvpGhost.EffectiveIncome);
+        Assert.Equal(expectedOppGold, run.OpponentAttributes[EPlayerAttributeType.Gold]);
         Assert.NotEqual(99, run.OpponentAttributes[EPlayerAttributeType.Income]);
-        Assert.Equal(5, run.OpponentAttributes[EPlayerAttributeType.Income]);
+        Assert.Equal(expectedOppIncome, run.OpponentAttributes[EPlayerAttributeType.Income]);
 
         // 故意往 SelectionSet 混入额外垃圾遭遇卡以验证进战前全数清理并发出 CardDisposed
         var strayChoice = InjectChoiceEncounter(run, fx.Pool, PolShopId);
@@ -661,19 +663,29 @@ public sealed class V10RunAndTournamentSyncTests
 
         var spawnSim = pvpOut.CombatSpawnSim!;
         Assert.Equal(ERunState.PVPCombat, spawnSim.CurrentState!.StateName);
-        Assert.Equal(0, spawnSim.Opponent!.Attributes[EPlayerAttributeType.Gold]);
+        Assert.Equal(expectedOppGold, spawnSim.Opponent!.Attributes[EPlayerAttributeType.Gold]);
         Assert.NotEqual(99, spawnSim.Opponent.Attributes[EPlayerAttributeType.Income]);
-        Assert.Equal(5, spawnSim.Opponent.Attributes[EPlayerAttributeType.Income]);
+        Assert.Equal(expectedOppIncome, spawnSim.Opponent.Attributes[EPlayerAttributeType.Income]);
 
-        // PvP 挑战卡先发 CardPurchased(Socket=null) 移入 21 号对手头像槽（触发 BeginPVPTransition 与 IsActivePvpEncounterPortrait 保护），
-        // 再发 CardDisposed 且绝不残留在服务端 Cards、SelectionSet 或对手地毯 Socket_5 中
+        // PvP 挑战卡先发 CardPurchased(Socket=null) 移入 21 号对手头像槽（触发 BeginPVPTransition），
+        // 战斗期间（CombatSpawnSim + ReplayState）保持留在 Data.Entities（Placement=null，绝不落对手地毯 Socket_5 或 SelectionSet）
+        // 以防客户端 MarkStaleVisibleCardsForRemoval 绕过保护误删对手头像；多余候选卡立刻 Dispose；
+        // 战后 CombatDespawnSim 统一发射 CardDisposed(pvpCard) 并从服务端 Cards 彻底移除。
         Assert.Contains(spawnSim.Events.OfType<GameSimEventCardPurchased>(), p => p.InstanceId == pvpCard.InstanceId && p.LeftSocketId == null);
-        Assert.Contains(spawnSim.Events.OfType<GameSimEventCardDisposed>(), d => d.InstanceId == pvpCard.InstanceId);
+        Assert.DoesNotContain(spawnSim.Events.OfType<GameSimEventCardDisposed>(), d => d.InstanceId == pvpCard.InstanceId);
         Assert.Contains(spawnSim.Events.OfType<GameSimEventCardDisposed>(), d => d.InstanceId == strayChoice.InstanceId);
-        Assert.False(spawnSim.Cards.ContainsKey(pvpCard.InstanceId));
+        Assert.True(spawnSim.Cards.ContainsKey(pvpCard.InstanceId));
+        var pvpPlacement = spawnSim.Cards[pvpCard.InstanceId].Placement;
+        Assert.NotNull(pvpPlacement);
+        Assert.Null(pvpPlacement!.Owner);
+        Assert.Null(pvpPlacement.Section);
+        Assert.Null(pvpPlacement.Socket);
         Assert.False(spawnSim.Cards.ContainsKey(strayChoice.InstanceId));
         Assert.Empty(spawnSim.CurrentState.SelectionSet);
         Assert.DoesNotContain(spawnSim.Cards.Values, c => c.Placement?.Owner == ECombatantId.Opponent && c.Placement?.Socket == EContainerSocketId.Socket_5 && c.Tags == null && c.Size == ECardSize.Medium && c.InstanceId == pvpCard.InstanceId);
+        Assert.Contains(pvpOut.CombatDespawnSim!.Events.OfType<GameSimEventCardDisposed>(), d => d.InstanceId == pvpCard.InstanceId);
+        Assert.False(pvpOut.CombatDespawnSim!.Cards.ContainsKey(pvpCard.InstanceId));
+        Assert.False(run.Cards.ContainsKey(pvpCard.InstanceId));
 
         // #1 野怪战斗：无论赢（含 MonsterLootChooseOne=false/true 与取空战利品）还是输，均不卡死且顺畅推进
         // 1a. MonsterLootChooseOne=false 赢下战斗 -> 拿完所有免费战利品自动退出 Loot 推进 Hour 4
@@ -1134,14 +1146,61 @@ public sealed class V10RunAndTournamentSyncTests
                     }
                     if (!CanFitCutlass(botRun.PendingPvpGhost))
                     {
+                        bool found = false;
                         for (int probe = 1; probe <= 64; probe++)
                         {
                             var cand = fx.Ghosts.PickOpponent(1, 0, 0, new Random(15090 + probe), fx.Repo);
                             if (cand != null && CanFitCutlass(cand))
                             {
                                 botRun.PendingPvpGhost = cand;
+                                found = true;
                                 break;
                             }
+                        }
+                        if (!found)
+                        {
+                            // 新真人镜像池 Day 1 几乎全为 6 格满盘，若 64 次采样均无空位，保留原幽灵元数据仅裁剪物品以 100% 留出 >=2 格空位
+                            var orig = botRun.PendingPvpGhost;
+                            var trimmedGhost = new PvpGhostPool.GhostBoard
+                            {
+                                BoardId = orig.BoardId,
+                                Day = orig.Day,
+                                SourceDay = orig.SourceDay,
+                                TargetDay = orig.TargetDay,
+                                Hero = orig.Hero,
+                                Level = orig.Level,
+                                HealthMax = orig.HealthMax,
+                                HealthRegen = orig.HealthRegen,
+                                Shield = orig.Shield,
+                                Gold = orig.Gold,
+                                Income = orig.Income,
+                                CritChance = orig.CritChance,
+                                PercentDamageReduction = orig.PercentDamageReduction,
+                                Burn = orig.Burn,
+                                Poison = orig.Poison,
+                                Prestige = orig.Prestige,
+                                Wins = orig.Wins,
+                                Losses = orig.Losses,
+                                UnlockedSlotsMask = orig.UnlockedSlotsMask,
+                                PowerBucket = orig.PowerBucket,
+                                EstimatedWinRate = orig.EstimatedWinRate,
+                                Source = orig.Source,
+                                Persona = orig.Persona,
+                                Archetype = orig.Archetype,
+                                DisplayName = orig.DisplayName,
+                                IsPlayerGhost = orig.IsPlayerGhost,
+                                IsCustomRule = orig.IsCustomRule,
+                                PoolPartition = orig.PoolPartition,
+                                GameDataHash = orig.GameDataHash,
+                                Items = orig.Items.Take(1).ToList(),
+                                Skills = orig.Skills,
+                                SocketEffects = orig.SocketEffects,
+                            };
+                            if (!CanFitCutlass(trimmedGhost))
+                            {
+                                trimmedGhost.Items.Clear();
+                            }
+                            botRun.PendingPvpGhost = trimmedGhost;
                         }
                     }
                 }

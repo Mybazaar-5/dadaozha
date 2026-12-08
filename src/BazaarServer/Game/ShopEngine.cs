@@ -2771,9 +2771,15 @@ public sealed class ShopEngine
                         if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
 
                         string addTier = _chances.Roll(shelfRng, effectiveCustomRules?.ShopHighTierBonusPct ?? 0.0);
+                        ETier parsedAddTier = ParseTier(addTier);
+                        if (!allowPlayerDuplicates &&
+                            IsBlockedByOwnedMaxTiers(addTpl.Id, ToCoreTier(parsedAddTier), effectiveOwnedMaxTiers))
+                        {
+                            continue;
+                        }
                         var addEntry = isSkill
-                            ? CreateSkillCandidate(addTpl, ParseTier(addTier), isFree: _run.SelectionRules.SelectionIsFree)
-                            : CreateItemCandidate(addTpl, ParseTier(addTier), isFree: _run.SelectionRules.SelectionIsFree);
+                            ? CreateSkillCandidate(addTpl, parsedAddTier, isFree: _run.SelectionRules.SelectionIsFree)
+                            : CreateItemCandidate(addTpl, parsedAddTier, isFree: _run.SelectionRules.SelectionIsFree);
                         ApplyModeAndMutatorModifiersToEntry(addEntry, _run.SelectionRules.SelectionIsFree, isMerchant: true, shelfRng);
                         usedTemplateIds.Add(addTpl.Id);
                         dealtList.Add(addEntry);
@@ -2923,7 +2929,11 @@ public sealed class ShopEngine
         return offeredTier >= ownedTier;
     }
 
-    /// <summary>判断候选物品/技能是否应因玩家已拥有满阶（Diamond/Legendary）或更高品质而被商店过滤。</summary>
+    /// <summary>
+    /// 判断候选物品/技能是否应被商店已有品阶约束过滤：
+    ///   · 玩家已持有满阶（Diamond/Legendary）→ 禁止重复刷出；
+    ///   · 玩家已持有未满阶（Bronze/Silver/Gold）→ 仅允许生成与已有品阶严格相同的同级卡（绝不允许普通商店越级刷出更高阶或低阶同名卡；仅四叶草等发牌后触发器可将货架同级卡合法升阶）。
+    /// </summary>
     public static bool IsBlockedByOwnedMaxTiers(
         string? templateId,
         CardTier candidateTier,
@@ -2932,7 +2942,7 @@ public sealed class ShopEngine
         if (ownedMaxTiers == null || string.IsNullOrWhiteSpace(templateId)) return false;
         if (!ownedMaxTiers.TryGetValue(templateId, out var ownedTier)) return false;
         if (ownedTier >= CardTier.Diamond) return true;
-        return ownedTier > candidateTier;
+        return candidateTier != ownedTier;
     }
 
     /// <summary>计算单件商品享受 25%-off 折扣后的购买价格。</summary>

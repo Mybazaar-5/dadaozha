@@ -1397,7 +1397,7 @@ public static partial class VanillaRuntimeHotpathPatches
         s_cardOnTooltipUnblockedDelegate = TryBindMethodDelegate<Action<CardController>>(
             typeof(CardController), "OnTooltipUnblocked", Type.EmptyTypes);
 
-        Type eventsType = typeof(BoardManager).Assembly.GetType("TheBazaar.Events", throwOnError: false);
+        Type eventsType = AccessTools.TypeByName("TheBazaar.Events");
         FieldInfo tooltipUnblockedField = eventsType?.GetField("TooltipUnblocked", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
         s_tooltipUnblockedEventInstance = tooltipUnblockedField?.GetValue(null);
 

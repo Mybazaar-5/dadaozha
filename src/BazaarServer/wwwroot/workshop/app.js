@@ -417,6 +417,7 @@
       statsEl.textContent = statsText;
       statsEl.title = statsText;
     }
+    if (state.mods.length > 0) renderModList();
   }
 
   async function loadRuleCatalog() {
@@ -467,17 +468,27 @@
       box.innerHTML = '<div class="empty-hint">mods/ 目录暂无扩展包，点击右上角「+ 新建空白扩展包」立即开始！</div>';
       return;
     }
+    const canWrite = state.meta ? !!state.meta.canWrite : true;
     box.innerHTML = state.mods.map((m) => {
       const selected = m.id === state.currentModId ? 'selected' : '';
+      const disabledCls = m.enabled ? '' : 'is-disabled';
       const statusBadge = m.loaded
-        ? '<span class="badge badge-green">已发布生效</span>'
-        : (m.enabled ? '<span class="badge badge-red">校验未通过</span>' : '<span class="badge badge-yellow">草稿未启用</span>');
+        ? '<span class="badge badge-green">已启用</span>'
+        : (m.enabled ? '<span class="badge badge-red">已启用·校验未通过</span>' : '<span class="badge badge-muted">已禁用</span>');
+      const toggleLabel = m.enabled ? '禁用' : '启用';
+      const toggleBtnCls = m.enabled ? 'btn btn-danger btn-xs btn-mod-toggle' : 'btn btn-gold btn-xs btn-mod-toggle';
+      const toggleTitle = canWrite
+        ? (m.enabled ? '禁用此 Mod（立即热重载并持久化至 mods_state.json）' : '启用此 Mod（立即热重载并持久化至 mods_state.json）')
+        : '公网只读模式：请在右上角输入口令解锁后启停 Mod';
       const mechCount = m.mechanicCount ?? m.customMechanicCount ?? 0;
       return `
-        <div class="mod-item ${selected}" data-mod-id="${escapeHtml(m.id)}">
+        <div class="mod-item ${selected} ${disabledCls}" data-mod-id="${escapeHtml(m.id)}">
           <div class="mod-item-head">
             <span class="mod-item-title">${escapeHtml(m.name || m.id)} <small class="muted">(${escapeHtml(m.id)})</small></span>
-            ${statusBadge}
+            <div class="mod-item-head-actions">
+              ${statusBadge}
+              <button type="button" class="${toggleBtnCls}" data-toggle-mod-id="${escapeHtml(m.id)}" data-next-enabled="${m.enabled ? 'false' : 'true'}" title="${escapeHtml(toggleTitle)}" ${canWrite ? '' : 'disabled'}>${toggleLabel}</button>
+            </div>
           </div>
           <div class="mod-item-meta">
             <span>v${escapeHtml(m.version)}</span>
@@ -494,6 +505,48 @@
     box.querySelectorAll('.mod-item').forEach((el) => {
       el.addEventListener('click', () => openMod(el.dataset.modId));
     });
+    box.querySelectorAll('.btn-mod-toggle').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleModEnabled(btn.dataset.toggleModId, btn.dataset.nextEnabled === 'true', btn);
+      });
+    });
+  }
+
+  async function toggleModEnabled(modId, nextEnabled, triggerBtn) {
+    if (!modId) return;
+    if (state.meta && !state.meta.canWrite) {
+      toast('当前为公网只读模式，请先输入管理员口令解锁后再启停 Mod。', 'err');
+      return;
+    }
+    const prevLabel = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = '切换中...';
+    }
+    try {
+      const res = await apiFetch(`/api/mods/${encodeURIComponent(modId)}/toggle`, {
+        method: 'POST',
+        json: { enabled: nextEnabled }
+      });
+      if (!res.ok) {
+        toast(res.data?.messageZh || res.data?.error || `切换 Mod 状态失败（HTTP ${res.status}）`, 'err');
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.textContent = prevLabel;
+        }
+        return;
+      }
+      const isNowEnabled = res.data?.enabled ?? nextEnabled;
+      toast(res.data?.messageZh || (isNowEnabled ? `已启用 Mod「${modId}」并热生效` : `已禁用 Mod「${modId}」并热生效`), 'ok');
+      await Promise.all([loadMeta(), loadModsList(), loadCommunityMods()]);
+    } catch (err) {
+      toast(`切换 Mod 状态异常：${err?.message || err}`, 'err');
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevLabel;
+      }
+    }
   }
 
   async function openMod(modId) {
@@ -1911,7 +1964,7 @@
       try { localStorage.removeItem('bazaar_workshop_token'); } catch { }
       if (state.token) sessionStorage.setItem('bazaar_workshop_token', state.token);
       else sessionStorage.removeItem('bazaar_workshop_token');
-      await Promise.all([loadMeta(), loadCommunityMods()]);
+      await Promise.all([loadMeta(), loadModsList(), loadCommunityMods()]);
       toast(state.meta?.canWrite ? '已解锁公网写权限（仅当前浏览器会话有效）！' : '口令未匹配或服务端未开启 Token 写权限。', state.meta?.canWrite ? 'ok' : 'err');
     });
 

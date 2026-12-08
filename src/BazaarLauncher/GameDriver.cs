@@ -968,6 +968,8 @@ internal sealed class GameDriver : MonoBehaviour
             ["hasActiveRunFlag"] = GameInspector.ReadHasActiveRunFlag(),
             ["isReplayState"] = appStateName == "ReplayState",
             ["combatSpeed"] = CombatPatch.SpeedOverride,
+            ["timeScale"] = Time.timeScale,
+            ["isStorageOpen"] = ReadDataIsStorageOpen(),
             ["autoExitReplay"] = CombatPatch.AutoExitReplay,
             ["isSceneTransitioning"] = GameInspector.IsSceneTransitioning(),
             ["menuReady"] = inMainMenu && (appStateName == "null" || appStateName == "EmptyState") && GameInspector.IsMenuReady(),
@@ -1298,6 +1300,9 @@ internal sealed class GameDriver : MonoBehaviour
                     CustomGameplayUI.Instance?.DismissOpeningPromptFromDriver();
                     return new { ok = true, op = "dismissopeningprompt" };
                 }
+                case "setqol": return DoSetQoL(req);
+                case "advisor": return DoAdvisor(req);
+                case "togglestash": return DoToggleStash(req);
                 default: return new { ok = false, error = "unknown op: " + op };
             }
         }
@@ -1319,6 +1324,213 @@ internal sealed class GameDriver : MonoBehaviour
     internal static object DoStartRunPublic(JObject req) => DoStartRun(req);
     internal static object DoInspectPublic() => GameInspector.InspectAll();
     internal static object ReadStatePublic() => ReadState();
+
+    /// <summary>诊断读取 TheBazaar.Data.IsStorageOpen（零字段反射，100% 通过 compat_doctor）。</summary>
+    private static bool ReadDataIsStorageOpen()
+    {
+        try
+        {
+            var dataType = GameInspector.FindTypeSafe("TheBazaar.Data", "Data");
+            var prop = dataType?.GetProperty("IsStorageOpen", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            return prop?.GetValue(null) is bool b && b;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static JToken TryGetReqToken(JObject req, params string[] names)
+    {
+        if (req == null || names == null) return null;
+        for (int i = 0; i < names.Length; i++)
+        {
+            if (req.TryGetValue(names[i], StringComparison.OrdinalIgnoreCase, out var tok) && tok != null && tok.Type != JTokenType.Null)
+                return tok;
+        }
+        return null;
+    }
+
+    /// <summary>诊断热设置局外加速、记住战斗倍速与 8 项视听减负开关（默认驱动关闭时零影响）。</summary>
+    private static object DoSetQoL(JObject req)
+    {
+        bool dirtyConfig = false;
+        bool heroExcludeChanged = false;
+
+        var oocTok = TryGetReqToken(req, "outOfCombatSpeedMultiplier", "OutOfCombatSpeedMultiplier");
+        if (oocTok != null && BazaarLauncherPlugin.OutOfCombatSpeedMultiplier != null)
+        {
+            int sanitized = BazaarLauncher.Modules.QoLDecisionCore.SanitizeOutOfCombatSpeed(oocTok.Value<int>());
+            BazaarLauncherPlugin.OutOfCombatSpeedMultiplier.Value = sanitized;
+            dirtyConfig = true;
+            if (sanitized <= 1)
+                BazaarLauncher.Modules.TimeScaleScopeManager.RestoreOutOfCombatTimeScaleNow(restoreFixedDelta: true);
+        }
+
+        var remTok = TryGetReqToken(req, "rememberCombatSpeed", "RememberCombatSpeed");
+        if (remTok != null)
+        {
+            CombatPatch.SetRememberedCombatSpeed(remTok.Value<int>());
+        }
+
+        void ApplyBool(BepInEx.Configuration.ConfigEntry<bool> entry, string key, bool isHeroExclude = false)
+        {
+            var tok = TryGetReqToken(req, key);
+            if (tok == null || entry == null) return;
+            bool val = tok.Value<bool>();
+            if (entry.Value != val)
+            {
+                entry.Value = val;
+                dirtyConfig = true;
+                if (isHeroExclude) heroExcludeChanged = true;
+            }
+        }
+
+        ApplyBool(BazaarLauncherPlugin.AutoSkipPvePostCombat, "AutoSkipPvePostCombat");
+        ApplyBool(BazaarLauncherPlugin.MuteIdleVoice, "MuteIdleVoice");
+        ApplyBool(BazaarLauncherPlugin.SkipTinyWorldFlash, "SkipTinyWorldFlash");
+        ApplyBool(BazaarLauncherPlugin.SkipPvpVsIntro, "SkipPvpVsIntro");
+        ApplyBool(BazaarLauncherPlugin.SkipBoardRevealEffect, "SkipBoardRevealEffect");
+        ApplyBool(BazaarLauncherPlugin.FastChestOpening, "FastChestOpening");
+        ApplyBool(BazaarLauncherPlugin.QuickSurrenderButton, "QuickSurrenderButton");
+        ApplyBool(BazaarLauncherPlugin.HeroRandomExclude, "HeroRandomExclude", isHeroExclude: true);
+
+        if (dirtyConfig)
+        {
+            try { BazaarLauncherPlugin.OutOfCombatSpeedMultiplier?.ConfigFile?.Save(); } catch { }
+        }
+        if (heroExcludeChanged)
+        {
+            try { BazaarLauncher.Modules.QoLConvenienceModule.Instance?.RefreshHeroExcludeVisuals(); } catch { }
+        }
+
+        return new
+        {
+            ok = true,
+            op = "setQoL",
+            timeScale = Time.timeScale,
+            outOfCombatSpeedMultiplier = BazaarLauncherPlugin.OutOfCombatSpeedMultiplier?.Value ?? 1,
+            rememberCombatSpeed = CombatPatch.GetRememberedCombatSpeed(),
+            autoSkipPvePostCombat = BazaarLauncherPlugin.AutoSkipPvePostCombat?.Value ?? false,
+            muteIdleVoice = BazaarLauncherPlugin.MuteIdleVoice?.Value ?? false,
+            skipTinyWorldFlash = BazaarLauncherPlugin.SkipTinyWorldFlash?.Value ?? false,
+            skipPvpVsIntro = BazaarLauncherPlugin.SkipPvpVsIntro?.Value ?? false,
+            skipBoardRevealEffect = BazaarLauncherPlugin.SkipBoardRevealEffect?.Value ?? false,
+            fastChestOpening = BazaarLauncherPlugin.FastChestOpening?.Value ?? false,
+            quickSurrenderButton = BazaarLauncherPlugin.QuickSurrenderButton?.Value ?? false,
+            heroRandomExclude = BazaarLauncherPlugin.HeroRandomExclude?.Value ?? true,
+        };
+    }
+
+    /// <summary>诊断操控局内军师 HUD（展开/折叠曲线面板、触发/清除悬停第 4 紫红预览、读取运行态快照）。</summary>
+    private static object DoAdvisor(JObject req)
+    {
+        string action = TryGetReqToken(req, "action")?.Value<string>()?.Trim() ?? string.Empty;
+        bool? actionOk = null;
+
+        var expandedTok = TryGetReqToken(req, "expanded");
+        if (expandedTok != null ||
+            string.Equals(action, "expand", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(action, "collapse", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(action, "setExpanded", StringComparison.OrdinalIgnoreCase))
+        {
+            bool targetExpanded = expandedTok != null
+                ? expandedTok.Value<bool>()
+                : !string.Equals(action, "collapse", StringComparison.OrdinalIgnoreCase);
+            actionOk = BazaarLauncher.Modules.CombatAdvisorHudModule.SetCurvePanelExpandedFromDriver(targetExpanded);
+            if (string.IsNullOrEmpty(action)) action = targetExpanded ? "expand" : "collapse";
+        }
+        else if (string.Equals(action, "clearPreview", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(action, "clearHover", StringComparison.OrdinalIgnoreCase) ||
+                 (TryGetReqToken(req, "clearPreview")?.Value<bool>() == true))
+        {
+            actionOk = BazaarLauncher.Modules.CombatAdvisorHudModule.ClearHoverPreviewFromDriver();
+            if (string.IsNullOrEmpty(action)) action = "clearPreview";
+        }
+        else if (string.Equals(action, "hover", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(action, "preview", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(action, "triggerPreview", StringComparison.OrdinalIgnoreCase) ||
+                 TryGetReqToken(req, "instanceId") != null)
+        {
+            string instanceId = TryGetReqToken(req, "instanceId")?.Value<string>() ?? string.Empty;
+            string candidateType = TryGetReqToken(req, "candidateType")?.Value<string>() ?? string.Empty;
+            actionOk = BazaarLauncher.Modules.CombatAdvisorHudModule.TriggerHoverPreviewFromDriver(instanceId, candidateType);
+            if (string.IsNullOrEmpty(action)) action = "preview";
+        }
+        else
+        {
+            action = string.IsNullOrEmpty(action) ? "snapshot" : action;
+        }
+
+        return new
+        {
+            ok = true,
+            op = "advisor",
+            action,
+            actionOk,
+            snapshot = BazaarLauncher.Modules.CombatAdvisorHudModule.GetDriverSnapshot(),
+        };
+    }
+
+    /// <summary>零抢鼠标调用原版 BoardManager 开关背包（支持 open=true/false 或不传参数切换）。</summary>
+    private static object DoToggleStash(JObject req)
+    {
+        bool? desiredOpen = TryGetReqToken(req, "open")?.Value<bool>();
+        bool before = ReadDataIsStorageOpen();
+
+        var bmType = GameInspector.FindTypeSafe("BoardManager");
+        var bm = bmType == null ? null : UnityEngine.Object.FindFirstObjectByType(bmType);
+        if (bm == null)
+            return new { ok = false, op = "toggleStash", error = "BoardManager not found", isStorageOpen = before };
+
+        if (desiredOpen.HasValue && desiredOpen.Value == before)
+        {
+            return new { ok = true, op = "toggleStash", changed = false, before, isStorageOpen = before };
+        }
+
+        string invokedVia = null;
+        if (desiredOpen.HasValue)
+        {
+            var setAsync = bmType.GetMethod(
+                "SetStorageOpenFromSystemAsync",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                new[] { typeof(bool) },
+                null);
+            if (setAsync != null)
+            {
+                setAsync.Invoke(bm, new object[] { desiredOpen.Value });
+                invokedVia = "SetStorageOpenFromSystemAsync";
+            }
+        }
+
+        if (invokedVia == null)
+        {
+            var tryToggle = bmType.GetMethod(
+                "TryToggleStorage",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                Type.EmptyTypes,
+                null);
+            if (tryToggle == null)
+                return new { ok = false, op = "toggleStash", error = "TryToggleStorage/SetStorageOpenFromSystemAsync not found", isStorageOpen = before };
+            tryToggle.Invoke(bm, null);
+            invokedVia = "TryToggleStorage";
+        }
+
+        bool after = ReadDataIsStorageOpen();
+        bool storageMoving = GetProp(bm, "StorageMoving") is bool m && m;
+        return new
+        {
+            ok = true,
+            op = "toggleStash",
+            changed = true,
+            via = invokedVia,
+            before,
+            isStorageOpen = after,
+            storageMoving,
+        };
+    }
 
     /// <summary>诊断展示/隐藏指定卡牌的原生 Tooltip 浮窗（支持 upgradePreview=true 预览下一阶数值箭头）。</summary>
     private static object DoHoverCard(JObject req)

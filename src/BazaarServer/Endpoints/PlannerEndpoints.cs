@@ -1188,6 +1188,32 @@ public static class PlannerEndpoints
                     rules.SelectedModIds = selectedList;
                 }
 
+                // 5) excludedRandomHeroes（纯大厅随机英雄排除偏好；缺省保留当前值，显式传入则规范化覆盖）
+                if (TryGetPropertyCaseInsensitive(root, "excludedRandomHeroes", out var exclEl))
+                {
+                    if (exclEl.ValueKind == JsonValueKind.Null)
+                    {
+                        rules.ExcludedRandomHeroes = new List<string>();
+                    }
+                    else if (exclEl.ValueKind == JsonValueKind.Array)
+                    {
+                        var rawExcluded = new List<string>();
+                        foreach (var item in exclEl.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.String)
+                                return JsonError(StatusCodes.Status400BadRequest, "BAD_REQUEST", "excludedRandomHeroes 必须是英雄名称字符串数组");
+                            string? heroName = item.GetString();
+                            if (!string.IsNullOrWhiteSpace(heroName))
+                                rawExcluded.Add(heroName.Trim());
+                        }
+                        rules.ExcludedRandomHeroes = CustomRunRuleSet.NormalizeExcludedRandomHeroes(rawExcluded);
+                    }
+                    else
+                    {
+                        return JsonError(StatusCodes.Status400BadRequest, "BAD_REQUEST", "excludedRandomHeroes 必须是字符串数组或 null");
+                    }
+                }
+
                 var savedRules = ruleStore.Set(accountId, rules);
                 string? currentSeedText = DailyChallengeSeedGenerator.NormalizeSeedCode(savedRules.CustomSeedText);
                 bool hasActiveRun = await HasActiveNonEndedRunAsync(gameSessions, accountId, ctx.RequestAborted);

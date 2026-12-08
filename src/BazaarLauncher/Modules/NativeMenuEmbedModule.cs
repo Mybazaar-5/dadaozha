@@ -75,6 +75,7 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     private static FieldInfo _fightMenuDialogRootField;
     private static MethodInfo _fightHideDialogsMethod;
     private static FieldInfo _optionsGameplayBtnField;
+    private static MethodInfo _optionsOnCloseBtnClickMethod;
     private static Type _buttonCustomType;
     private static bool _buttonCustomTypeResolved;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo> _playmodeViewFieldCache = new();
@@ -263,8 +264,8 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         RegisterNavDrawerEntry(new NativeNavEntryDescriptor
         {
             Id = "nav.perf",
-            Title = "性能监控与诊断",
-            Tooltip = "实时 FPS/1%Low/内存/Ping 读数、10 项性能优化开关与模块健康诊断",
+            Title = "体验与性能",
+            Tooltip = "智能加速、8 项视听减负开关、局内军师 HUD 设置与实时性能遥测诊断",
             SentinelSceneId = SentinelScenePerf,
             Order = 30,
             OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance),
@@ -290,16 +291,16 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
         {
             Id = "esc.perf",
-            Label = "性能 · 诊断",
+            Label = "体验 · 性能",
             Order = 30,
             OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance),
         });
 
-        // 原生设置页分栏入口
+        // 原生设置页直达入口（点击直达「体验与性能」卡片）
         RegisterOptionsSection(new NativeOptionsSectionDescriptor
         {
             Id = "opt.perf_modkit",
-            Title = "自建服与性能",
+            Title = "体验与性能",
             Order = 10,
             OnOpen = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance),
         });
@@ -549,6 +550,7 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         if (optType != null)
         {
             _optionsGameplayBtnField = AccessTools.Field(optType, "_gameplayButton");
+            _optionsOnCloseBtnClickMethod = AccessTools.Method(optType, "OnCloseButtonClick", Type.EmptyTypes);
             patcher.TryPatch(
                 optType,
                 "Awake",
@@ -666,7 +668,7 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
 
             CreateCompactNativeActionBtn(topRow.transform, nativeFont, "工坊 & Mod", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop), 108f);
             CreateCompactNativeActionBtn(topRow.transform, nativeFont, "社交 / 观战", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social), 108f);
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "性能 / 诊断", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance), 108f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "体验与性能", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance), 108f);
 
             // 7 大模式横向原生按钮排
             var chipRow = new GameObject("ModeChipsRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -1363,67 +1365,133 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         if (__instance == null || Instance == null) return;
         try
         {
-            // 仅在 _gameplayButton 明确存在且父节点具备 LayoutGroup 时才追加分栏入口，
-            // 严禁在无自动排版的固定布局上原地克隆覆盖原生「玩法设置 / 关闭 / 退出」按钮。
-            Button gameplayBtn = _optionsGameplayBtnField?.GetValue(__instance) as Button;
-            if (gameplayBtn == null || gameplayBtn.transform.parent == null) return;
-
-            Transform container = gameplayBtn.transform.parent;
-            var layoutGroup = container.GetComponent<LayoutGroup>();
-            if (layoutGroup == null)
-            {
-                return;
-            }
-
             List<NativeOptionsSectionDescriptor> sectionsSnapshot;
             lock (Instance._sync)
             {
                 sectionsSnapshot = new List<NativeOptionsSectionDescriptor>(Instance._optionsSections);
             }
+            if (sectionsSnapshot.Count == 0) return;
 
-            var templateRt = gameplayBtn.transform as RectTransform;
-            foreach (var sec in sectionsSnapshot)
+            Button gameplayBtn = _optionsGameplayBtnField?.GetValue(__instance) as Button;
+            Transform container = gameplayBtn != null ? gameplayBtn.transform.parent : null;
+            var layoutGroup = container != null ? container.GetComponent<LayoutGroup>() : null;
+
+            // 优先路径：若 _gameplayButton 所在容器带 LayoutGroup，则原生克隆并剥离 ButtonCustom，严丝合缝融入原版按钮列
+            if (gameplayBtn != null && container != null && layoutGroup != null)
             {
-                string goName = "BazaarOptSec_" + sec.Id;
-                if (container.Find(goName) != null) continue;
-
-                GameObject cloned = UnityEngine.Object.Instantiate(gameplayBtn.gameObject, container, worldPositionStays: false);
-                cloned.name = goName;
-                cloned.SetActive(true);
-                Instance.TrackClonedButton(cloned);
-
-                // P2-41：剥离克隆自 _gameplayButton 的 ButtonCustom 组件，防止点击自定义分栏误触原生按钮样式/回调
-                StripNativeButtonCustomComponents(cloned);
-
-                // 锁定与原版 _gameplayButton 一致的尺寸，防止在紧凑设置页中变形或溢框
-                if (templateRt != null && templateRt.rect.height > 10f)
+                var templateRt = gameplayBtn.transform as RectTransform;
+                TMP_FontAsset activeFont = CustomGameplayUI.Instance?.GetActiveUiFont();
+                foreach (var sec in sectionsSnapshot)
                 {
-                    var le = cloned.GetComponent<LayoutElement>() ?? cloned.AddComponent<LayoutElement>();
-                    le.preferredHeight = templateRt.rect.height;
-                    if (templateRt.rect.width > 40f) le.preferredWidth = templateRt.rect.width;
+                    string goName = "BazaarOptSec_" + sec.Id;
+                    if (container.Find(goName) != null) continue;
+
+                    GameObject cloned = UnityEngine.Object.Instantiate(gameplayBtn.gameObject, container, worldPositionStays: false);
+                    cloned.name = goName;
+                    cloned.SetActive(true);
+                    Instance.TrackClonedButton(cloned);
+
+                    // P2-41：剥离克隆自 _gameplayButton 的 ButtonCustom 组件，防止点击自定义分栏误触原生按钮样式/回调
+                    StripNativeButtonCustomComponents(cloned);
+
+                    if (templateRt != null && templateRt.rect.height > 10f)
+                    {
+                        var le = cloned.GetComponent<LayoutElement>() ?? cloned.AddComponent<LayoutElement>();
+                        le.preferredHeight = templateRt.rect.height;
+                        if (templateRt.rect.width > 40f) le.preferredWidth = templateRt.rect.width;
+                    }
+
+                    Button btn = cloned.GetComponent<Button>();
+                    if (btn != null)
+                    {
+                        btn.onClick = new Button.ButtonClickedEvent();
+                        var captured = sec;
+                        var dialogComp = __instance;
+                        btn.onClick.AddListener(() =>
+                        {
+                            try { _optionsOnCloseBtnClickMethod?.Invoke(dialogComp, null); } catch { }
+                            captured.OnOpen?.Invoke();
+                        });
+                    }
+
+                    var tmp = cloned.GetComponentInChildren<TMP_Text>(true);
+                    if (tmp != null)
+                    {
+                        if (activeFont != null) tmp.font = activeFont;
+                        tmp.text = sec.Title;
+                        tmp.textWrappingMode = TextWrappingModes.NoWrap;
+                        tmp.overflowMode = TextOverflowModes.Ellipsis;
+                    }
                 }
 
-                Button btn = cloned.GetComponent<Button>();
-                if (btn != null)
+                if (container is RectTransform cRt)
                 {
-                    btn.onClick = new Button.ButtonClickedEvent();
-                    var captured = sec;
-                    btn.onClick.AddListener(() => captured.OnOpen?.Invoke());
+                    LayoutRebuilder.ForceRebuildLayoutImmediate(cRt);
                 }
-
-                var tmp = cloned.GetComponentInChildren<TMP_Text>(true);
-                if (tmp != null)
-                {
-                    tmp.text = sec.Title;
-                    tmp.textWrappingMode = TextWrappingModes.NoWrap;
-                    tmp.overflowMode = TextOverflowModes.Ellipsis;
-                }
+                return;
             }
 
-            if (container is RectTransform cRt)
+            // 兜底路径：若原版 OptionsDialogController 采用固定定位（无 LayoutGroup），
+            // 则在弹窗顶部安全区挂载一枚精致巴扎暗金直达按钮，点击后关闭原生设置弹窗并直达「体验与性能」卡片（绝不重叠原版按钮）。
+            Transform hostRoot = __instance.transform;
+            const string fallbackName = "BazaarOptDirectExperienceBtn";
+            if (hostRoot == null || hostRoot.Find(fallbackName) != null) return;
+
+            var primarySec = sectionsSnapshot[0];
+            TMP_Text sampleTmp = __instance.GetComponentInChildren<TMP_Text>(true);
+            TMP_FontAsset font = CustomGameplayUI.Instance?.GetActiveUiFont()
+                ?? (sampleTmp != null ? sampleTmp.font : null)
+                ?? TMP_Settings.defaultFontAsset;
+
+            var btnGo = new GameObject(fallbackName, typeof(RectTransform), typeof(Image), typeof(Button));
+            btnGo.transform.SetParent(hostRoot, worldPositionStays: false);
+            btnGo.layer = hostRoot.gameObject.layer;
+            Instance.TrackClonedButton(btnGo);
+
+            var rt = btnGo.GetComponent<RectTransform>();
+            rt.anchorMin = new Vector2(0.5f, 1f);
+            rt.anchorMax = new Vector2(0.5f, 1f);
+            rt.pivot = new Vector2(0.5f, 1f);
+            rt.anchoredPosition = new Vector2(0f, -18f);
+            rt.sizeDelta = new Vector2(248f, 38f);
+
+            var bg = btnGo.GetComponent<Image>();
+            bg.sprite = CardBadgeArtLibrary.GetPlaqueSprite(ready: false);
+            bg.type = Image.Type.Sliced;
+            bg.color = new Color(0.24f, 0.19f, 0.10f, 0.98f);
+
+            var outline = btnGo.AddComponent<Outline>();
+            outline.effectColor = NativeUguiFactory.ColGold;
+            outline.effectDistance = new Vector2(1.2f, -1.2f);
+
+            var txtGo = new GameObject("Label", typeof(RectTransform));
+            txtGo.transform.SetParent(btnGo.transform, false);
+            txtGo.layer = btnGo.layer;
+            var trt = txtGo.GetComponent<RectTransform>();
+            trt.anchorMin = Vector2.zero;
+            trt.anchorMax = Vector2.one;
+            trt.offsetMin = new Vector2(8f, 2f);
+            trt.offsetMax = new Vector2(-8f, -2f);
+
+            var lbl = txtGo.AddComponent<TextMeshProUGUI>();
+            if (font != null) lbl.font = font;
+            lbl.text = $"{primarySec.Title}（加速 · 减负 · 军师）";
+            lbl.fontSize = 14.5f;
+            lbl.fontStyle = FontStyles.Bold;
+            lbl.color = NativeUguiFactory.ColGold;
+            lbl.alignment = TextAlignmentOptions.Center;
+            lbl.textWrappingMode = TextWrappingModes.NoWrap;
+            lbl.overflowMode = TextOverflowModes.Ellipsis;
+            lbl.raycastTarget = false;
+
+            var directBtn = btnGo.GetComponent<Button>();
+            directBtn.targetGraphic = bg;
+            var dialogInst = __instance;
+            directBtn.onClick.AddListener(() =>
             {
-                LayoutRebuilder.ForceRebuildLayoutImmediate(cRt);
-            }
+                try { _optionsOnCloseBtnClickMethod?.Invoke(dialogInst, null); } catch { }
+                primarySec.OnOpen?.Invoke();
+            });
         }
         catch (Exception ex)
         {

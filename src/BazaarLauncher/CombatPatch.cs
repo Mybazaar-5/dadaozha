@@ -53,6 +53,9 @@ internal static class CombatPatch
     private static FieldInfo _endBattleDialogDefeatBannerField;
     private static FieldInfo _endBattleDialogAnimNotifyField;
     private static MethodInfo _endBattleDialogOnAnimCompleteMethod;
+    private static FieldInfo _endBattleDialogBannerDelayField;
+    private static int _baseEndBattleBannerDelayMs = 3000;
+    private static bool _baseEndBattleBannerDelayCaptured;
     private static EventInfo _animNotifyEventInfo;
     private static MethodInfo _bmRemoveCardFromAnimQueuesMethod;
     private static MethodInfo _lookupGetCardControllerMethod;
@@ -189,15 +192,64 @@ internal static class CombatPatch
     /// </summary>
     internal static bool AutoExitReplay { get; set; }
 
+    /// <summary>返回当前配置的「记住战斗倍速」合法值（0 = 每次重置，1 / 2 / 3 / 5 = 记住倍速）。</summary>
+    internal static int GetRememberedCombatSpeed()
+    {
+        return Modules.QoLDecisionCore.SanitizeRememberCombatSpeed(BazaarLauncherPlugin.RememberCombatSpeed?.Value ?? 0);
+    }
+
+    /// <summary>由「体验与性能」设置页或热切换调用：更新记住战斗倍速配置并即时同步。</summary>
+    internal static void SetRememberedCombatSpeed(int speedMode)
+    {
+        int sanitized = Modules.QoLDecisionCore.SanitizeRememberCombatSpeed(speedMode);
+        if (BazaarLauncherPlugin.RememberCombatSpeed != null)
+        {
+            BazaarLauncherPlugin.RememberCombatSpeed.Value = sanitized;
+            try { BazaarLauncherPlugin.RememberCombatSpeed.ConfigFile?.Save(); } catch { }
+        }
+
+        if (sanitized > 0)
+        {
+            _manualUiSpeed = sanitized;
+        }
+        else if (!_inSimulateLoop)
+        {
+            _manualUiSpeed = 0f;
+        }
+
+        if (_inSimulateLoop)
+        {
+            float target = GetEffectiveTargetSpeed();
+            SyncFixedDeltaTimeForSpeed(target);
+            ApplySpeedToActiveHandler(target);
+            Modules.TimeScaleScopeManager.NotifyCombatSpeedChanged(target);
+        }
+        CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
+    }
+
     internal static void SetManualUiSpeed(float speed)
     {
         _manualUiSpeed = speed <= 0.1f ? 0f : Mathf.Clamp(speed, 1f, 5f);
-        SyncFixedDeltaTimeForSpeed(_inSimulateLoop ? GetEffectiveTargetSpeed() : 1f);
+
+        // 若玩家开启了战斗倍速记忆（RememberCombatSpeed > 0），点击战斗倍速芯片时自动持久化所选倍速
+        if (_manualUiSpeed > 0.1f && GetRememberedCombatSpeed() > 0 && BazaarLauncherPlugin.RememberCombatSpeed != null)
+        {
+            int rounded = Modules.QoLDecisionCore.SanitizeRememberCombatSpeed(Mathf.RoundToInt(_manualUiSpeed));
+            if (rounded > 0 && BazaarLauncherPlugin.RememberCombatSpeed.Value != rounded)
+            {
+                BazaarLauncherPlugin.RememberCombatSpeed.Value = rounded;
+                try { BazaarLauncherPlugin.RememberCombatSpeed.ConfigFile?.Save(); } catch { }
+            }
+        }
+
+        float effTarget = _inSimulateLoop ? GetEffectiveTargetSpeed() : 1f;
+        SyncFixedDeltaTimeForSpeed(effTarget);
 
         if (_inSimulateLoop && (_speedOverride >= 4f || _manualUiSpeed >= 4f || _currentFramesLeft < 0 || _currentFramesLeft > 40))
         {
             float target = _speedOverride > 0.1f ? _speedOverride : GetEffectiveTargetSpeed();
             ApplySpeedToActiveHandler(target);
+            Modules.TimeScaleScopeManager.NotifyCombatSpeedChanged(target);
         }
         CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
     }
@@ -215,6 +267,8 @@ internal static class CombatPatch
             catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L186", diagEx); }
         }
         if (_manualUiSpeed > 0.1f) return _manualUiSpeed;
+        int remembered = GetRememberedCombatSpeed();
+        if (remembered > 0) return remembered;
         if (IsFirstFightDay1() && IsFirstFightFastForwardEnabled()) return 3f;
         return 1f;
     }
@@ -223,6 +277,8 @@ internal static class CombatPatch
     {
         if (_speedOverride > 0.1f) return _speedOverride;
         if (_manualUiSpeed > 0.1f) return _manualUiSpeed;
+        int remembered = GetRememberedCombatSpeed();
+        if (remembered > 0) return remembered;
         if (IsFirstFightDay1() && IsFirstFightFastForwardEnabled()) return 3f;
         return 1f;
     }
@@ -354,6 +410,7 @@ internal static class CombatPatch
 
         PatchCombatStateGoNext(patcher);
         PatchCombatSimSpeed(patcher);
+        PatchEndBattleDialogSpeed(patcher);
         PatchOptionsFastForwardSync(patcher);
         PatchFinalBlowSlowDown(patcher);
         PatchGameServiceManagerTimeScale(patcher);
@@ -662,6 +719,115 @@ internal static class CombatPatch
         }
     }
 
+    // ── 2.5 EndBattleDialog 胜负横幅 Animator 与 BannerDelayMS 联动加速 ───────
+    private static void PatchEndBattleDialogSpeed(SafeHarmonyPatcher patcher)
+    {
+        try
+        {
+            var ebdType = AccessTools.TypeByName("EndBattleDialog");
+            if (ebdType == null) return;
+
+            _endBattleDialogType = ebdType;
+            _endBattleDialogBannerDelayField = ebdType.GetField("BannerDelayMS", BindingFlags.Public | BindingFlags.Instance);
+            _endBattleDialogVictoryBannerField ??= ebdType.GetField("victoryBanner", BindingFlags.NonPublic | BindingFlags.Instance);
+            _endBattleDialogDefeatBannerField ??= ebdType.GetField("defeatBanner", BindingFlags.NonPublic | BindingFlags.Instance);
+
+            var victoryCondType = AccessTools.TypeByName("BazaarBattleService.Models.BazaarMatchHistory+EVictoryCondition");
+            var showBannerM = victoryCondType != null
+                ? AccessTools.Method(ebdType, "ShowBanner", new[] { victoryCondType })
+                : AccessTools.Method(ebdType, "ShowBanner");
+            if (showBannerM != null)
+            {
+                patcher.TryPatchMethod(
+                    showBannerM,
+                    prefix: AccessTools.Method(typeof(CombatPatch), nameof(EndBattleShowBannerPrefix)),
+                    optional: true,
+                    label: "EndBattleDialog.ShowBanner");
+            }
+
+            var setActiveM = AccessTools.Method(ebdType, "SetActiveBanner", new[] { typeof(Animator), typeof(string) });
+            if (setActiveM != null)
+            {
+                patcher.TryPatchMethod(
+                    setActiveM,
+                    postfix: AccessTools.Method(typeof(CombatPatch), nameof(EndBattleSetActiveBannerPostfix)),
+                    optional: true,
+                    label: "EndBattleDialog.SetActiveBanner");
+            }
+
+            var resetM = AccessTools.Method(ebdType, "Reset", Type.EmptyTypes);
+            if (resetM != null)
+            {
+                patcher.TryPatchMethod(
+                    resetM,
+                    postfix: AccessTools.Method(typeof(CombatPatch), nameof(EndBattleResetPostfix)),
+                    optional: true,
+                    label: "EndBattleDialog.Reset");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("PatchEndBattleDialogSpeed: " + ex.Message);
+        }
+    }
+
+    private static float ComputeEffectiveEndBattleBannerSpeed()
+    {
+        float combatSpd = GetEffectiveTargetSpeed();
+        float outSpd = Modules.TimeScaleScopeManager.GetConfiguredOutOfCombatSpeed();
+        float mult = Mathf.Max(combatSpd, outSpd);
+        return Mathf.Clamp(mult, 1f, 6f);
+    }
+
+    private static void EndBattleShowBannerPrefix(object __instance)
+    {
+        try
+        {
+            if (__instance == null || _endBattleDialogBannerDelayField == null) return;
+            if (!_baseEndBattleBannerDelayCaptured && _endBattleDialogBannerDelayField.GetValue(__instance) is int rawDelay && rawDelay > 0)
+            {
+                _baseEndBattleBannerDelayMs = rawDelay;
+                _baseEndBattleBannerDelayCaptured = true;
+            }
+
+            float mult = ComputeEffectiveEndBattleBannerSpeed();
+            int targetMs = mult > 1.05f
+                ? Mathf.Clamp(Mathf.RoundToInt(_baseEndBattleBannerDelayMs / mult), 150, _baseEndBattleBannerDelayMs)
+                : _baseEndBattleBannerDelayMs;
+            _endBattleDialogBannerDelayField.SetValue(__instance, targetMs);
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch.EndBattleShowBannerPrefix", diagEx); }
+    }
+
+    private static void EndBattleSetActiveBannerPostfix(Animator banner)
+    {
+        try
+        {
+            if (banner == null) return;
+            float mult = ComputeEffectiveEndBattleBannerSpeed();
+            if (mult <= 1.05f)
+            {
+                banner.speed = 1f;
+                return;
+            }
+            // 若全局 Time.timeScale 已大于 1 且 Animator 为 Normal 模式，抵消全局倍率防止平方加速
+            float ts = (banner.updateMode == AnimatorUpdateMode.Normal && Time.timeScale > 1.02f) ? Time.timeScale : 1f;
+            banner.speed = Mathf.Clamp(mult / ts, 1f, 6f);
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch.EndBattleSetActiveBannerPostfix", diagEx); }
+    }
+
+    private static void EndBattleResetPostfix(object __instance)
+    {
+        try
+        {
+            if (__instance == null) return;
+            if (_endBattleDialogVictoryBannerField?.GetValue(__instance) is Animator va && va != null) va.speed = 1f;
+            if (_endBattleDialogDefeatBannerField?.GetValue(__instance) is Animator da && da != null) da.speed = 1f;
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch.EndBattleResetPostfix", diagEx); }
+    }
+
     private static void PostToMainThread(Action action)
     {
         if (action == null) return;
@@ -704,7 +870,10 @@ internal static class CombatPatch
                 _activeCombatHandler = __instance;
             }
 
-            // 检测到开启了全新一局（Data.Run 实例变更且处于 Day 1 前期），清空上局残留的手动锁速，确保新局首战自动规则生效
+            // 检测到开启了全新一局（Data.Run 实例变更且处于 Day 1 前期）：
+            // 若未开启战斗倍速记忆（RememberCombatSpeed == 0），清空上局残留手动锁速以保留既有首战自动规则；
+            // 若已开启战斗倍速记忆，则在每场开战自动套用记住的倍速（玩家当场点芯片仍可即时覆盖）。
+            int rememberedSpeed = GetRememberedCombatSpeed();
             var run = GameInspector.GetDataRun();
             if (run != null)
             {
@@ -712,13 +881,22 @@ internal static class CombatPatch
                 if (_lastRunObjRef == null || !_lastRunObjRef.TryGetTarget(out prevRun) || !ReferenceEquals(prevRun, run))
                 {
                     _lastRunObjRef = new WeakReference<object>(run);
-                    if (IsFirstFightDay1())
+                    if (rememberedSpeed > 0)
+                    {
+                        _manualUiSpeed = rememberedSpeed;
+                    }
+                    else if (IsFirstFightDay1())
                     {
                         _manualUiSpeed = 0f;
                     }
                 }
             }
+            if (rememberedSpeed > 0 && _manualUiSpeed <= 0.1f)
+            {
+                _manualUiSpeed = rememberedSpeed;
+            }
 
+            Modules.TimeScaleScopeManager.EnterCombatScope();
             _inSimulateLoop = true;
             _needsPostCombatVfxCleanup = true;
             _currentFramesLeft = message?.Data?.Frames?.Count ?? int.MaxValue;
@@ -727,6 +905,7 @@ internal static class CombatPatch
             UpdateHighResTimer(true);
             float targetSpeed = GetEffectiveTargetSpeed();
             SyncFixedDeltaTimeForSpeed(targetSpeed);
+            Modules.TimeScaleScopeManager.NotifyCombatSpeedChanged(targetSpeed);
             CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
         }
         catch (Exception ex)
@@ -772,11 +951,12 @@ internal static class CombatPatch
         {
             _inSimulateLoop = false;
             _currentFramesLeft = -1;
+            Modules.TimeScaleScopeManager.ExitCombatScope();
             ClearSmoothCooldownTracks();
             UpdateHighResTimer(false);
 
             // 若战斗被提前取消或慢镜未完全恢复，保证退出后不会卡在低 TimeScale、残留 FinalBlow 状态机或高 SpeedMultiplier
-            if (_speedOverride >= 4f || _manualUiSpeed >= 4f)
+            if (_speedOverride >= 4f || _manualUiSpeed >= 4f || GetRememberedCombatSpeed() >= 4)
             {
                 ResetFinalBlowStateToComplete();
                 SafeRestoreNormalTimeScale();
@@ -816,6 +996,12 @@ internal static class CombatPatch
             if (_manualUiSpeed > 0.1f)
             {
                 __result = _manualUiSpeed > 1.5f;
+                return;
+            }
+            int remembered = GetRememberedCombatSpeed();
+            if (remembered > 0)
+            {
+                __result = remembered > 1;
                 return;
             }
             if (!__result && IsFirstFightDay1() && IsFirstFightFastForwardEnabled())
@@ -863,7 +1049,7 @@ internal static class CombatPatch
                 return;
             }
 
-            // 战斗主体播放阶段：优先遵循 GameDriver.SpeedOverride 或 UI 手动芯片选定速度，绝不被每帧 else SetSpeed(1f) 打回
+            // 战斗主体播放阶段：优先遵循 GameDriver.SpeedOverride > 手动芯片速度 > 记忆倍速，绝不被每帧 else SetSpeed(1f) 打回
             if (_speedOverride > 0.1f)
             {
                 speed = _speedOverride;
@@ -871,6 +1057,14 @@ internal static class CombatPatch
             else if (_manualUiSpeed > 0.1f)
             {
                 speed = _manualUiSpeed;
+            }
+            else
+            {
+                int remembered = GetRememberedCombatSpeed();
+                if (remembered > 0)
+                {
+                    speed = remembered;
+                }
             }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L828", diagEx); }
@@ -1675,10 +1869,16 @@ internal static class CombatPatch
 
             _endBattleDialogIsAnimatingField?.SetValue(inst, false);
             _endBattleDialogIsInTransitionField?.SetValue(inst, false);
+            if (_baseEndBattleBannerDelayCaptured && _endBattleDialogBannerDelayField != null)
+            {
+                _endBattleDialogBannerDelayField.SetValue(inst, _baseEndBattleBannerDelayMs);
+            }
 
             var bannerText = _endBattleDialogBannerTextField?.GetValue(inst) as TMP_Text;
             var victoryBanner = _endBattleDialogVictoryBannerField?.GetValue(inst) as Component;
             var defeatBanner = _endBattleDialogDefeatBannerField?.GetValue(inst) as Component;
+            if (victoryBanner is Animator vAnim && vAnim != null) vAnim.speed = 1f;
+            if (defeatBanner is Animator dAnim && dAnim != null) dAnim.speed = 1f;
 
             bool allComponentsAlive = bannerText != null && victoryBanner != null && defeatBanner != null;
             if (allComponentsAlive && _endBattleDialogResetMethod != null)

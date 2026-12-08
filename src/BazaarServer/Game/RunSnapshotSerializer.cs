@@ -52,6 +52,8 @@ public static class RunSnapshotSerializer
         public uint Defeats { get; set; }
         /// <summary>P0-16：持久化已完成 PvP 结算的最高天数（可空以精确区分“新快照显式为 0”与“历史旧快照缺失字段”）。</summary>
         public uint? LastCompletedPvpDay { get; set; }
+        /// <summary>本局已交手 PvP 对手英雄历史（用于断线重连后延续防连碰同英雄约束）。</summary>
+        public List<string>? RecentPvpOpponentHeroes { get; set; }
         public bool HasVisitedFates { get; set; }
         public bool FatesUsed { get; set; }
         public string DataVersion { get; set; } = "5.0.0";
@@ -433,6 +435,7 @@ public static class RunSnapshotSerializer
             Victories = run.Victories,
             Defeats = run.Defeats,
             LastCompletedPvpDay = run.LastCompletedPvpDay,
+            RecentPvpOpponentHeroes = run.RecentPvpOpponentHeroes.Count > 0 ? new List<string>(run.RecentPvpOpponentHeroes) : null,
             HasVisitedFates = run.FatesUsed,
             FatesUsed = run.FatesUsed,
             DataVersion = string.IsNullOrEmpty(run.DataVersion) ? "5.0.0" : run.DataVersion,
@@ -812,6 +815,14 @@ public static class RunSnapshotSerializer
             CurrentBoardId = dto.CurrentBoardId,
         };
 
+        if (dto.RecentPvpOpponentHeroes != null)
+        {
+            foreach (string h in dto.RecentPvpOpponentHeroes)
+            {
+                if (!string.IsNullOrWhiteSpace(h))
+                    run.RecentPvpOpponentHeroes.Add(h.Trim());
+            }
+        }
         if (dto.ActiveShelfDiscounts != null)
         {
             foreach (var kv in dto.ActiveShelfDiscounts)
@@ -1189,7 +1200,8 @@ public static class RunSnapshotSerializer
                 if (matchedActive != null)
                 {
                     run.ActiveEncounterCardInstanceId = matchedActive.InstanceId;
-                    matchedActive.Socket ??= EContainerSocketId.Socket_5;
+                    if (matchedActive.Type != ECardType.PvpEncounter)
+                        matchedActive.Socket ??= EContainerSocketId.Socket_5;
                 }
             }
         }

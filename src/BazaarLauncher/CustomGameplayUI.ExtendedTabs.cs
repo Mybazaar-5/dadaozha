@@ -101,11 +101,15 @@ internal sealed partial class CustomGameplayUI
     private long _lastSocialEventId;
     private readonly List<(long Id, string Channel, string Sender, string Content)> _socialMessages = new();
 
-    // ── 性能监控与诊断控件引用 ──────────────────────────────────────────────────
+    // ── 体验与性能页签控件引用（速度与跳过 / 视听减负 / 军师 HUD / 性能诊断） ────
     private TextMeshProUGUI _perfLiveHeaderText;
     private TextMeshProUGUI _perfLiveDetailText;
     private Transform _perfModulesHealthContainer;
+    private TextMeshProUGUI _qolExcludedHeroesSummaryText;
+    private TextMeshProUGUI _advisorOpacityValText;
+    private Slider _advisorOpacitySlider;
     private readonly List<Action> _perfToggleRefreshers = new();
+    private readonly List<Action> _experienceControlRefreshers = new();
 
     // ── 对外导航与主大厅 7 模式直达同步接口 ───────────────────────────────────
 
@@ -1518,22 +1522,282 @@ internal sealed partial class CustomGameplayUI
     }
 
     // ═════════════════════════════════════════════════════════════════════════
-    // 页签 5：性能监控与诊断（FPS / 1%Low / 内存 / Ping / 10项优化开关 / 熔断诊断 / 导出）
+    // 页签 5：体验与性能（4 张暗金卡片：速度与跳过 · 视听减负 · 局内军师 HUD · 底层性能遥测诊断）
     // ═════════════════════════════════════════════════════════════════════════
 
     private void BuildPerformanceAndDiagnosticsTab(Transform parent)
     {
+        if (_tabPerformanceBtn?.Label != null)
+        {
+            _tabPerformanceBtn.Label.text = "体验与性能";
+        }
+
         _performanceTabRoot = _ui.CreateVerticalGroup("PerformanceTabRoot", parent, spacing: 10f);
         _perfToggleRefreshers.Clear();
+        _experienceControlRefreshers.Clear();
 
-        // 1. 实时遥测仪表盘
-        var liveCard = _ui.CreateCard("PerfLiveCard", _performanceTabRoot.transform, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 14, padV: 10, spacing: 6f);
-        _ui.CreateText("Title", liveCard.transform, "实时性能遥测与延迟监控", 16f, NativeUguiFactory.ColGold, FontStyles.Bold);
-        _perfLiveHeaderText = _ui.CreateText("LiveHeader", liveCard.transform, "FPS -- | 1% Low -- | 帧时间 -- ms | 托管堆 -- MB | Ping -- ms", 14.5f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold);
-        _perfLiveDetailText = _ui.CreateText("LiveDetail", liveCard.transform, "正在采集...", 12.5f, NativeUguiFactory.ColCream);
+        // ── 卡片 1：速度与跳过（战斗倍速记忆 + 局外非战斗精细过场加速） ─────────
+        BuildQoLSpeedCard(_performanceTabRoot.transform);
+
+        // ── 卡片 2：视听减负（8 项独立可控、实时热生效开关） ───────────────────
+        BuildQoLAudioVisualCard(_performanceTabRoot.transform);
+
+        // ── 卡片 3：局内军师 HUD 设置（全量 BepInEx 配置热绑定，供 Wave 2 读取） ──
+        BuildAdvisorHudConfigCard(_performanceTabRoot.transform);
+
+        // ── 卡片 4：底层性能遥测、10 项引擎优化与模块健康诊断 ──────────────────
+        BuildLegacyPerformanceAndDiagnosticsCard(_performanceTabRoot.transform);
+
+        _performanceTabRoot.SetActive(false);
+    }
+
+    private void BuildQoLSpeedCard(Transform parent)
+    {
+        var speedCard = _ui.CreateCard("QoLSpeedCard", parent, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 14, padV: 10, spacing: 7f);
+        _ui.CreateText("Title", speedCard.transform, "卡片 1 · 速度与跳过（智能加速 · 交互底座恒 1× · 零罚站）", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        _ui.CreateText("Sub", speedCard.transform,
+            "战斗内支持倍速芯片自动记忆并联动加速胜负横幅；局外仅在发牌/揭幕/过场/新的一天演出期间提速，商店/选事件/拖拽/Tooltip/Picker 交互恒 1×。",
+            12.2f, NativeUguiFactory.ColCream);
+
+        // 1) 战斗倍速记忆分段选择
+        var combatSpdRow = _ui.CreateHorizontalRow("CombatSpeedRow", speedCard.transform, spacing: 6f);
+        var combatLbl = _ui.CreateText("Lbl", combatSpdRow.transform, "战斗倍速记忆：", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(combatLbl.gameObject, minW: 112f, prefW: 118f, minH: 28f);
+
+        (int Val, string Text)[] combatSpeedOpts =
+        {
+            (0, "每次重置"),
+            (1, "记住 1×"),
+            (2, "记住 2×"),
+            (3, "记住 3×"),
+            (5, "记住 5×"),
+        };
+        for (int i = 0; i < combatSpeedOpts.Length; i++)
+        {
+            var opt = combatSpeedOpts[i];
+            var btn = _ui.CreateButton("RemSpd_" + opt.Val, combatSpdRow.transform, opt.Text, 12.5f,
+                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+                {
+                    CombatPatch.SetRememberedCombatSpeed(opt.Val);
+                    SetStatus(opt.Val == 0 ? "战斗倍速已设为「每次重置」（保留首战默认 3× 规则）" : $"已开启战斗倍速记忆：{opt.Val}×（点战斗芯片将自动更新）", false);
+                    RefreshExperienceControlsUi();
+                }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+            NativeUguiFactory.SetLayout(btn.Root, minW: 78f, prefW: 86f, minH: 28f);
+            _experienceControlRefreshers.Add(() => StyleSelectableChip(btn, CombatPatch.GetRememberedCombatSpeed() == opt.Val));
+        }
+
+        // 兼容首战 3x 加速开关
+        AddSimpleConfigToggle(
+            speedCard.transform,
+            "首场战斗（Day 1）自动开启 3× 加速（与记住战斗倍速兼容，记得先设「每次重置」生效）",
+            () => BazaarLauncherPlugin.FastForwardFirstFight?.Value ?? true,
+            val =>
+            {
+                if (BazaarLauncherPlugin.FastForwardUserExplicitlySet != null) BazaarLauncherPlugin.FastForwardUserExplicitlySet.Value = true;
+                if (BazaarLauncherPlugin.FastForwardFirstFight != null)
+                {
+                    BazaarLauncherPlugin.FastForwardFirstFight.Value = val;
+                    try { BazaarLauncherPlugin.FastForwardFirstFight.ConfigFile?.Save(); } catch { }
+                }
+            });
+
+        // 2) 局外非战斗过场精细加速分段选择
+        var outSpdRow = _ui.CreateHorizontalRow("OutOfCombatSpeedRow", speedCard.transform, spacing: 6f);
+        var outLbl = _ui.CreateText("Lbl", outSpdRow.transform, "局外过场加速：", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(outLbl.gameObject, minW: 112f, prefW: 118f, minH: 28f);
+
+        (int Val, string Text)[] outSpeedOpts =
+        {
+            (1, "1× 原速"),
+            (2, "2× 轻快"),
+            (4, "4× 疾速"),
+            (6, "6× 极速"),
+        };
+        for (int i = 0; i < outSpeedOpts.Length; i++)
+        {
+            var opt = outSpeedOpts[i];
+            var btn = _ui.CreateButton("OutSpd_" + opt.Val, outSpdRow.transform, opt.Text, 12.5f,
+                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+                {
+                    if (BazaarLauncherPlugin.OutOfCombatSpeedMultiplier != null)
+                    {
+                        BazaarLauncherPlugin.OutOfCombatSpeedMultiplier.Value = opt.Val;
+                        try { BazaarLauncherPlugin.OutOfCombatSpeedMultiplier.ConfigFile?.Save(); } catch { }
+                    }
+                    QoLConvenienceModule.Instance?.ApplyHotSettingsOnMainThread();
+                    SetStatus($"局外非战斗过场加速已切换为 {opt.Text}（实时生效）", false);
+                    RefreshExperienceControlsUi();
+                }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+            NativeUguiFactory.SetLayout(btn.Root, minW: 86f, prefW: 94f, minH: 28f);
+            _experienceControlRefreshers.Add(() => StyleSelectableChip(btn, TimeScaleScopeManager.GetConfiguredOutOfCombatSpeed() == opt.Val));
+        }
+    }
+
+    private void BuildQoLAudioVisualCard(Transform parent)
+    {
+        var qolCard = _ui.CreateCard("QoLAudioVisualCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 5f);
+        var headerRow = _ui.CreateHorizontalRow("Header", qolCard.transform, spacing: 8f);
+        var title = _ui.CreateText("Title", headerRow.transform, "卡片 2 · 视听减负套件（8 项独立可控 · 实时热生效）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 26f);
+
+        var btnAllOn = _ui.CreateButton("QoLAllOn", headerRow.transform, "全部开启", 12f,
+            NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, () => SetAllQoLToggles(true), NativeUguiFactory.ColGold, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnAllOn.Root, minW: 78f, prefW: 84f, minH: 26f);
+
+        var btnAllOff = _ui.CreateButton("QoLAllOff", headerRow.transform, "全部关闭", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () => SetAllQoLToggles(false), NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnAllOff.Root, minW: 78f, prefW: 84f, minH: 26f);
+
+        AddQoLToggle(qolCard.transform, "[1] PvE 战后自动跳过（仅 PvE 非终局；主动点回放/战后详情立刻取消当次跳过）", () => BazaarLauncherPlugin.AutoSkipPvePostCombat);
+        AddQoLToggle(qolCard.transform, "[2] STFU 屏蔽闲置语音（精准拦截英雄/商人发呆闲聊播报）", () => BazaarLauncherPlugin.MuteIdleVoice);
+        AddQoLToggle(qolCard.transform, "[3] 十天票去白闪（仅跳过微缩世界跃迁刺眼白闪，不影响其他必要转场）", () => BazaarLauncherPlugin.SkipTinyWorldFlash);
+        AddQoLToggle(qolCard.transform, "[4] 跳过 PvP VS 过场动画（极速进入战斗发牌就绪）", () => BazaarLauncherPlugin.SkipPvpVsIntro);
+        AddQoLToggle(qolCard.transform, "[5] 移除棋盘发牌与揭幕冗余特效（卡牌与棋盘即刻清晰可见，零遮罩残留）", () => BazaarLauncherPlugin.SkipBoardRevealEffect);
+        AddQoLToggle(qolCard.transform, "[6] 快速开箱（安全缩放开箱动画延迟与杠杆等待，奖励结算零异常）", () => BazaarLauncherPlugin.FastChestOpening);
+        AddQoLToggle(qolCard.transform, "[7] 局内快捷投降入口（右下角低调暗金按钮 + ESC 栏，必须二次确认防误触）", () => BazaarLauncherPlugin.QuickSurrenderButton);
+        AddQoLToggle(qolCard.transform, "[8] 主大厅随机英雄右键/角标排除（同步服务端 ExcludedRandomHeroes）", () => BazaarLauncherPlugin.HeroRandomExclude);
+
+        // 随机英雄排除名单摘要与清空行
+        var exclRow = _ui.CreateHorizontalRow("ExcludedHeroRow", qolCard.transform, spacing: 8f);
+        _qolExcludedHeroesSummaryText = _ui.CreateText("ExclSummary", exclRow.transform, "当前随机英雄排除名单：无", 12.2f, NativeUguiFactory.ColMuted, wrap: true);
+        NativeUguiFactory.SetLayout(_qolExcludedHeroesSummaryText.gameObject, flexW: 1f, minH: 24f);
+
+        var btnClearExcl = _ui.CreateButton("BtnClearExcl", exclRow.transform, "清空排除名单", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, ClearExcludedRandomHeroes, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnClearExcl.Root, minW: 96f, prefW: 104f, minH: 24f);
+    }
+
+    private void BuildAdvisorHudConfigCard(Transform parent)
+    {
+        var advCard = _ui.CreateCard("AdvisorHudConfigCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 6f);
+        var hdr = _ui.CreateHorizontalRow("Header", advCard.transform, spacing: 8f);
+        var title = _ui.CreateText("Title", hdr.transform, "卡片 3 · 局内军师 HUD 设置（全量参数热绑定 · 实时保存）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 26f);
+
+        var btnResetPos = _ui.CreateButton("BtnResetAdvisorPos", hdr.transform, "重置全部拖拽偏移", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColGold, () =>
+            {
+                BazaarLauncherPlugin.ResetAdvisorHudOffsets();
+                SetStatus("已重置局内军师 HUD 的野怪徽标、背包摘要与曲线面板拖拽偏移", false);
+                ShowToastBanner("军师 HUD 拖拽位置已复位至默认安全区");
+            }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnResetPos.Root, minW: 124f, prefW: 134f, minH: 26f);
+
+        AddAdvisorToggle(advCard.transform, "启用局内军师 HUD 总开关（总控以下全部模块）", () => BazaarLauncherPlugin.AdvisorHudEnabled);
+        AddAdvisorToggle(advCard.transform, "野怪三选一战前胜率徽标（支持 + 追加采样、开背包自动淡出与战后冻结回顾）", () => BazaarLauncherPlugin.AdvisorShowMonsterWinRate);
+        AddAdvisorToggle(advCard.transform, "背包关闭实时摘要条（装配线拆解 / 加密货币估值 / 持有任务 / 包裹商人高亮）", () => BazaarLauncherPlugin.AdvisorShowStashDigest);
+        AddAdvisorToggle(advCard.transform, "左侧暗金伤害/防御曲线与斩杀交点面板", () => BazaarLauncherPlugin.AdvisorShowCurvePanel);
+        AddAdvisorToggle(advCard.transform, "悬停商店/技能/融合/附魔/事件候选时叠加第 4 条紫红预览曲线", () => BazaarLauncherPlugin.AdvisorShowHoverPreviewCurve);
+        AddAdvisorToggle(advCard.transform, "原生卡牌 Tooltip 尾部追加 0-X 秒实战触发次数与主要联动链", () => BazaarLauncherPlugin.AdvisorShowTooltipTriggerChain);
+        AddAdvisorToggle(advCard.transform, "伤害/防御曲线纵轴默认使用对数刻度（Log）", () => BazaarLauncherPlugin.AdvisorCurveLogScale);
+
+        // 快捷键选择行
+        var hkRow = _ui.CreateHorizontalRow("AdvisorHotkeyRow", advCard.transform, spacing: 6f);
+        var hkLbl = _ui.CreateText("Lbl", hkRow.transform, "曲线面板快捷键：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        NativeUguiFactory.SetLayout(hkLbl.gameObject, minW: 118f, prefW: 124f, minH: 26f);
+        (string Key, string Label)[] hotkeys = { ("F6", "F6 (默认)"), ("F7", "F7"), ("Tab", "Tab"), ("None", "禁用") };
+        for (int i = 0; i < hotkeys.Length; i++)
+        {
+            var hk = hotkeys[i];
+            var btn = _ui.CreateButton("AdvHk_" + hk.Key, hkRow.transform, hk.Label, 12f,
+                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+                {
+                    if (BazaarLauncherPlugin.AdvisorToggleHotkey != null)
+                    {
+                        BazaarLauncherPlugin.AdvisorToggleHotkey.Value = hk.Key;
+                        BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
+                    }
+                    RefreshExperienceControlsUi();
+                }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+            NativeUguiFactory.SetLayout(btn.Root, minW: 72f, prefW: 82f, minH: 26f);
+            _experienceControlRefreshers.Add(() =>
+                StyleSelectableChip(btn, string.Equals(BazaarLauncherPlugin.AdvisorToggleHotkey?.Value ?? "F6", hk.Key, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        // 字号档位与统计窗口行
+        var fontRow = _ui.CreateHorizontalRow("AdvisorFontRow", advCard.transform, spacing: 6f);
+        var fontLbl = _ui.CreateText("Lbl", fontRow.transform, "HUD 字号档位：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        NativeUguiFactory.SetLayout(fontLbl.gameObject, minW: 118f, prefW: 124f, minH: 26f);
+        (int Mode, string Label)[] fontModes = { (0, "紧凑小字"), (1, "标准 (默认)"), (2, "大字清晰") };
+        for (int i = 0; i < fontModes.Length; i++)
+        {
+            var fm = fontModes[i];
+            var btn = _ui.CreateButton("AdvFont_" + fm.Mode, fontRow.transform, fm.Label, 12f,
+                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+                {
+                    if (BazaarLauncherPlugin.AdvisorFontSizeMode != null)
+                    {
+                        BazaarLauncherPlugin.AdvisorFontSizeMode.Value = fm.Mode;
+                        BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
+                    }
+                    RefreshExperienceControlsUi();
+                }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+            NativeUguiFactory.SetLayout(btn.Root, minW: 84f, prefW: 92f, minH: 26f);
+            _experienceControlRefreshers.Add(() => StyleSelectableChip(btn, (BazaarLauncherPlugin.AdvisorFontSizeMode?.Value ?? 1) == fm.Mode));
+        }
+
+        var winRow = _ui.CreateHorizontalRow("AdvisorWinRow", advCard.transform, spacing: 6f);
+        var winLbl = _ui.CreateText("Lbl", winRow.transform, "默认观察时间窗：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        NativeUguiFactory.SetLayout(winLbl.gameObject, minW: 118f, prefW: 124f, minH: 26f);
+        int[] winSecs = { 15, 30, 45, 60 };
+        for (int i = 0; i < winSecs.Length; i++)
+        {
+            int sec = winSecs[i];
+            var btn = _ui.CreateButton("AdvWin_" + sec, winRow.transform, $"{sec} 秒", 12f,
+                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+                {
+                    if (BazaarLauncherPlugin.AdvisorCurveWindowSeconds != null)
+                    {
+                        BazaarLauncherPlugin.AdvisorCurveWindowSeconds.Value = sec;
+                        BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
+                    }
+                    RefreshExperienceControlsUi();
+                }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+            NativeUguiFactory.SetLayout(btn.Root, minW: 66f, prefW: 72f, minH: 26f);
+            _experienceControlRefreshers.Add(() => StyleSelectableChip(btn, (BazaarLauncherPlugin.AdvisorCurveWindowSeconds?.Value ?? 30) == sec));
+        }
+
+        // 不透明度滑条（30% - 100%）
+        var opRow = _ui.CreateHorizontalRow("AdvisorOpacityRow", advCard.transform, spacing: 8f);
+        var opLbl = _ui.CreateText("Lbl", opRow.transform, "面板背景不透明度：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        NativeUguiFactory.SetLayout(opLbl.gameObject, minW: 118f, prefW: 124f, minH: 26f);
+
+        float initOpacity = Mathf.Clamp(BazaarLauncherPlugin.AdvisorPanelOpacity?.Value ?? 0.90f, 0.30f, 1.00f);
+        _advisorOpacitySlider = _ui.CreateSlider("AdvisorOpacitySlider", opRow.transform, 0.30f, 1.00f, initOpacity, val =>
+        {
+            float clamped = Mathf.Clamp(val, 0.30f, 1.00f);
+            if (BazaarLauncherPlugin.AdvisorPanelOpacity != null)
+            {
+                BazaarLauncherPlugin.AdvisorPanelOpacity.Value = clamped;
+                BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
+            }
+            if (_advisorOpacityValText != null) _advisorOpacityValText.text = $"{Mathf.RoundToInt(clamped * 100f)}%";
+        });
+        NativeUguiFactory.SetLayout(_advisorOpacitySlider.gameObject, minW: 180f, flexW: 1f, minH: 24f, prefH: 24f);
+
+        _advisorOpacityValText = _ui.CreateText("Val", opRow.transform, $"{Mathf.RoundToInt(initOpacity * 100f)}%", 13f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
+        NativeUguiFactory.SetLayout(_advisorOpacityValText.gameObject, minW: 48f, prefW: 52f, minH: 26f);
+
+        _experienceControlRefreshers.Add(() =>
+        {
+            float cur = Mathf.Clamp(BazaarLauncherPlugin.AdvisorPanelOpacity?.Value ?? 0.90f, 0.30f, 1.00f);
+            _advisorOpacitySlider?.SetValueWithoutNotify(cur);
+            if (_advisorOpacityValText != null) _advisorOpacityValText.text = $"{Mathf.RoundToInt(cur * 100f)}%";
+        });
+    }
+
+    private void BuildLegacyPerformanceAndDiagnosticsCard(Transform parent)
+    {
+        var perfCard = _ui.CreateCard("PerfUnifiedCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 8f);
+        _ui.CreateText("Title", perfCard.transform, "卡片 4 · 原有底层性能遥测、10 项引擎优化与模块健康诊断", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+
+        // 实时遥测仪表盘
+        var liveBox = _ui.CreateCard("PerfLiveSubBox", perfCard.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 8, spacing: 6f);
+        _perfLiveHeaderText = _ui.CreateText("LiveHeader", liveBox.transform, "FPS -- | 1% Low -- | 帧时间 -- ms | 托管堆 -- MB | Ping -- ms", 14.5f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold);
+        _perfLiveDetailText = _ui.CreateText("LiveDetail", liveBox.transform, "正在采集...", 12.5f, NativeUguiFactory.ColCream);
 
         // 一键三档预设 + 动作按钮
-        var presetRow = _ui.CreateHorizontalRow("PresetRow", liveCard.transform, spacing: 8f);
+        var presetRow = _ui.CreateHorizontalRow("PresetRow", liveBox.transform, spacing: 8f);
         CreatePerfProfileBtn(presetRow.transform, "原版默认", "Official");
         CreatePerfProfileBtn(presetRow.transform, "均衡流畅 (推荐)", "Balanced");
         CreatePerfProfileBtn(presetRow.transform, "极致低配省显存", "UltraLow");
@@ -1558,33 +1822,129 @@ internal sealed partial class CustomGameplayUI
             NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, ExportDiagnosticReportToDisk, NativeUguiFactory.ColGold);
         NativeUguiFactory.SetLayout(btnExport.Root, minW: 136f, prefW: 146f, minH: 30f);
 
-        // 2. 10 项运行时 Harmony 性能优化独立开关
-        var optCard = _ui.CreateCard("PerfOptsCard", _performanceTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 5f);
-        _ui.CreateText("Title", optCard.transform, "10 项运行时 Harmony 性能优化开关（全部实时生效、可安全降级）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        // 原有运行时 Harmony 性能优化独立开关
+        _ui.CreateText("OptsTitle", perfCard.transform, "运行时 Harmony 性能优化开关（全部实时生效、可安全降级）", 14f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var optList = _ui.CreateVerticalGroup("PerfOptsList", perfCard.transform, spacing: 5f);
 
-        AddPerfToggle(optCard.transform, "显示左上角实时性能角标 HUD（零射线开销）", () => PerfOptimizerModule.ShowPerfHudOverlay, v => PerfOptimizerModule.ShowPerfHudOverlay = v);
-        AddPerfToggle(optCard.transform, "[A-1] 修复原版 PerformanceController -1 帧率恒负降频 Bug", () => PerfOptimizerModule.OptFixNegativeFpsBug, v => PerfOptimizerModule.OptFixNegativeFpsBug = v);
-        AddPerfToggle(optCard.transform, "[A-2] 跳过高开销全屏弹窗高斯模糊（大幅降核显 GPU 占用）", () => PerfOptimizerModule.OptBlurDownsampleOrSkip, v => PerfOptimizerModule.OptBlurDownsampleOrSkip = v);
-        AddPerfToggle(optCard.transform, "[A-3] 修复 CameraQualityController 切场景事件双倍订阅泄漏", () => PerfOptimizerModule.OptFixCameraLeak, v => PerfOptimizerModule.OptFixCameraLeak = v);
-        AddPerfToggle(optCard.transform, "[A-4] 战斗高倍速读条 60/120+ FPS 丝滑线性插值优化", () => PerfOptimizerModule.OptCombatHighSpeedSmooth, v => PerfOptimizerModule.OptCombatHighSpeedSmooth = v);
-        AddPerfToggle(optCard.transform, "[A-5] 战斗高并发 VFX / 飘字安全限流（防止后期连发流掉帧）", () => PerfOptimizerModule.OptVfxThrottle, v => PerfOptimizerModule.OptVfxThrottle = v);
-        AddPerfToggle(optCard.transform, "[A-6] SoundManager 同音轨重复加载句柄防泄漏保护", () => PerfOptimizerModule.OptAudioHandleGuard, v => PerfOptimizerModule.OptAudioHandleGuard = v);
-        AddPerfToggle(optCard.transform, "[A-7] AssetLoader.DoesAddressExist O(1) 缓存与切场景冷资产清理", () => PerfOptimizerModule.OptAssetLoaderCacheAndLru, v => PerfOptimizerModule.OptAssetLoaderCacheAndLru = v);
-        AddPerfToggle(optCard.transform, "[A-8] MainMenuBaseView 主大厅导航节流（消除每帧 LINQ GC）", () => PerfOptimizerModule.OptMainMenuNavThrottle, v => PerfOptimizerModule.OptMainMenuNavThrottle = v);
-        AddPerfToggle(optCard.transform, "[A-9] CardTooltipController 同帧布局脏重建合并节流", () => PerfOptimizerModule.OptTooltipLayoutThrottle, v => PerfOptimizerModule.OptTooltipLayoutThrottle = v);
-        AddPerfToggle(optCard.transform, "[A-10] 战斗 1.5ms 增量 GC 护航 + 切大厅节流卸载 + 静音冗余日志", () => PerfOptimizerModule.OptSceneIncrementalGc, v =>
+        AddPerfToggle(optList.transform, "显示左上角实时性能角标 HUD（零射线开销）", () => PerfOptimizerModule.ShowPerfHudOverlay, v => PerfOptimizerModule.ShowPerfHudOverlay = v);
+        AddPerfToggle(optList.transform, "[A-1] 修复原版 PerformanceController -1 帧率恒负降频 Bug", () => PerfOptimizerModule.OptFixNegativeFpsBug, v => PerfOptimizerModule.OptFixNegativeFpsBug = v);
+        AddPerfToggle(optList.transform, "[A-2] 跳过高开销全屏弹窗高斯模糊（大幅降核显 GPU 占用）", () => PerfOptimizerModule.OptBlurDownsampleOrSkip, v => PerfOptimizerModule.OptBlurDownsampleOrSkip = v);
+        AddPerfToggle(optList.transform, "[A-3] 修复 CameraQualityController 切场景事件双倍订阅泄漏", () => PerfOptimizerModule.OptFixCameraLeak, v => PerfOptimizerModule.OptFixCameraLeak = v);
+        AddPerfToggle(optList.transform, "[A-4] 战斗高倍速读条 60/120+ FPS 丝滑线性插值优化", () => PerfOptimizerModule.OptCombatHighSpeedSmooth, v => PerfOptimizerModule.OptCombatHighSpeedSmooth = v);
+        AddPerfToggle(optList.transform, "[A-5] 战斗高并发 VFX / 飘字安全限流（防止后期连发流掉帧）", () => PerfOptimizerModule.OptVfxThrottle, v => PerfOptimizerModule.OptVfxThrottle = v);
+        AddPerfToggle(optList.transform, "[A-6] SoundManager 同音轨重复加载句柄防泄漏保护", () => PerfOptimizerModule.OptAudioHandleGuard, v => PerfOptimizerModule.OptAudioHandleGuard = v);
+        AddPerfToggle(optList.transform, "[A-7] AssetLoader.DoesAddressExist O(1) 缓存与切场景冷资产清理", () => PerfOptimizerModule.OptAssetLoaderCacheAndLru, v => PerfOptimizerModule.OptAssetLoaderCacheAndLru = v);
+        AddPerfToggle(optList.transform, "[A-8] MainMenuBaseView 主大厅导航节流（消除每帧 LINQ GC）", () => PerfOptimizerModule.OptMainMenuNavThrottle, v => PerfOptimizerModule.OptMainMenuNavThrottle = v);
+        AddPerfToggle(optList.transform, "[A-9] CardTooltipController 同帧布局脏重建合并节流", () => PerfOptimizerModule.OptTooltipLayoutThrottle, v => PerfOptimizerModule.OptTooltipLayoutThrottle = v);
+        AddPerfToggle(optList.transform, "[A-10] 战斗 1.5ms 增量 GC 护航 + 切大厅节流卸载 + 静音冗余日志", () => PerfOptimizerModule.OptSceneIncrementalGc, v =>
         {
             PerfOptimizerModule.OptSceneIncrementalGc = v;
             PerfOptimizerModule.OptMuteVerboseAppLogger = v;
         });
-        AddPerfToggle(optCard.transform, "[A-11] 拖拽悬停去重与 DOTween 补间状态守卫（降低棋盘拖拽掉帧）", () => PerfOptimizerModule.OptDragHoverGuard, v => PerfOptimizerModule.OptDragHoverGuard = v);
+        AddPerfToggle(optList.transform, "[A-11] 拖拽悬停去重与 DOTween 补间状态守卫（降低棋盘拖拽掉帧）", () => PerfOptimizerModule.OptDragHoverGuard, v => PerfOptimizerModule.OptDragHoverGuard = v);
 
-        // 3. 模块运行状态与 Harmony 降级/熔断诊断列表
-        var healthCard = _ui.CreateCard("PerfHealthCard", _performanceTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 5f);
-        _ui.CreateText("Title", healthCard.transform, "BazaarModKit 全部模块健康与熔断诊断表", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
-        _perfModulesHealthContainer = _ui.CreateVerticalGroup("PerfHealthList", healthCard.transform, spacing: 4f).transform;
+        // 模块运行状态与 Harmony 降级/熔断诊断列表
+        _ui.CreateText("HealthTitle", perfCard.transform, "BazaarModKit 全部模块健康与熔断诊断表", 14f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        _perfModulesHealthContainer = _ui.CreateVerticalGroup("PerfHealthList", perfCard.transform, spacing: 4f).transform;
+    }
 
-        _performanceTabRoot.SetActive(false);
+    private void StyleSelectableChip(NativeUguiFactory.ButtonHandle btn, bool active)
+    {
+        if (btn?.Button == null) return;
+        NativeUguiFactory.ApplyButtonColors(
+            btn.Button,
+            active ? NativeUguiFactory.ColGoldBtn : NativeUguiFactory.ColBtnNormal,
+            active ? NativeUguiFactory.ColGoldBtnHover : NativeUguiFactory.ColBtnHover);
+        if (btn.Border != null) btn.Border.color = active ? NativeUguiFactory.ColGold : NativeUguiFactory.ColGoldDim;
+        if (btn.Label != null)
+        {
+            btn.Label.color = active ? Color.white : NativeUguiFactory.ColCream;
+            btn.Label.fontStyle = active ? FontStyles.Bold : FontStyles.Normal;
+        }
+    }
+
+    private void AddSimpleConfigToggle(Transform parent, string label, Func<bool> getter, Action<bool> setter)
+    {
+        var th = _ui.CreateToggle("CfgOpt_" + label.GetHashCode(), parent, label, getter(), val => setter(val), fontSize: 13.5f);
+        _experienceControlRefreshers.Add(() => th.Toggle.SetIsOnWithoutNotify(getter()));
+    }
+
+    private void AddQoLToggle(Transform parent, string label, Func<BepInEx.Configuration.ConfigEntry<bool>> entryAccessor)
+    {
+        bool init = entryAccessor()?.Value ?? false;
+        var th = _ui.CreateToggle("QoLOpt_" + label.GetHashCode(), parent, label, init, val =>
+        {
+            var entry = entryAccessor();
+            if (entry != null)
+            {
+                entry.Value = val;
+                try { entry.ConfigFile?.Save(); } catch { }
+            }
+            QoLConvenienceModule.Instance?.ApplyHotSettingsOnMainThread();
+        }, fontSize: 13.5f);
+        _experienceControlRefreshers.Add(() => th.Toggle.SetIsOnWithoutNotify(entryAccessor()?.Value ?? false));
+    }
+
+    private void AddAdvisorToggle(Transform parent, string label, Func<BepInEx.Configuration.ConfigEntry<bool>> entryAccessor)
+    {
+        bool init = entryAccessor()?.Value ?? false;
+        var th = _ui.CreateToggle("AdvOpt_" + label.GetHashCode(), parent, label, init, val =>
+        {
+            var entry = entryAccessor();
+            if (entry != null)
+            {
+                entry.Value = val;
+                BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
+            }
+        }, fontSize: 13.5f);
+        _experienceControlRefreshers.Add(() => th.Toggle.SetIsOnWithoutNotify(entryAccessor()?.Value ?? false));
+    }
+
+    private void SetAllQoLToggles(bool enabled)
+    {
+        var entries = new[]
+        {
+            BazaarLauncherPlugin.AutoSkipPvePostCombat,
+            BazaarLauncherPlugin.MuteIdleVoice,
+            BazaarLauncherPlugin.SkipTinyWorldFlash,
+            BazaarLauncherPlugin.SkipPvpVsIntro,
+            BazaarLauncherPlugin.SkipBoardRevealEffect,
+            BazaarLauncherPlugin.FastChestOpening,
+            BazaarLauncherPlugin.QuickSurrenderButton,
+            BazaarLauncherPlugin.HeroRandomExclude,
+        };
+        for (int i = 0; i < entries.Length; i++)
+        {
+            if (entries[i] != null) entries[i].Value = enabled;
+        }
+        try { BazaarLauncherPlugin.AutoSkipPvePostCombat?.ConfigFile?.Save(); } catch { }
+        QoLConvenienceModule.Instance?.ApplyHotSettingsOnMainThread();
+        SetStatus(enabled ? "已开启全部 8 项视听减负开关（实时生效）" : "已关闭全部 8 项视听减负开关（恢复原版演出）", false);
+        RefreshExperienceControlsUi();
+    }
+
+    private void RefreshExperienceControlsUi()
+    {
+        for (int i = 0; i < _experienceControlRefreshers.Count; i++)
+        {
+            try { _experienceControlRefreshers[i](); } catch { }
+        }
+        if (_qolExcludedHeroesSummaryText != null)
+        {
+            var excl = GetExcludedRandomHeroesSnapshot();
+            if (excl == null || excl.Count == 0)
+            {
+                _qolExcludedHeroesSummaryText.text = "当前随机英雄排除名单：无（在主大厅右键任意英雄或点击角标即可加入排除）";
+                _qolExcludedHeroesSummaryText.color = NativeUguiFactory.ColMuted;
+            }
+            else
+            {
+                var zhNames = new List<string>(excl.Count);
+                for (int i = 0; i < excl.Count; i++) zhNames.Add(FormatHeroZh(excl[i]));
+                _qolExcludedHeroesSummaryText.text = $"当前随机英雄排除名单（{excl.Count}）：{string.Join("、", zhNames)}";
+                _qolExcludedHeroesSummaryText.color = NativeUguiFactory.ColGold;
+            }
+        }
     }
 
     private void CreatePerfProfileBtn(Transform parent, string label, string profileId)
@@ -1612,6 +1972,7 @@ internal sealed partial class CustomGameplayUI
 
     private void RefreshPerformanceTabFull()
     {
+        RefreshExperienceControlsUi();
         for (int i = 0; i < _perfToggleRefreshers.Count; i++)
         {
             try { _perfToggleRefreshers[i](); } catch { }

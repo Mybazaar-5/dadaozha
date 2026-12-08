@@ -27,6 +27,10 @@ public sealed class PvpGhostPool
 {
     public const int MaxBoardsPerDayBucket = 2500;
     public const string StandardPartition = "standard";
+    /// <summary>官方 Jules 厨师炉灶（Heated）插槽效果模板 ID。</summary>
+    public const string JulesStoveSocketEffectId = "c017c0dd-af3c-47e0-b510-3661d9dcd7f2";
+    /// <summary>官方 Jules 厨师冰柜（Chilled）插槽效果模板 ID。</summary>
+    public const string JulesCoolerSocketEffectId = "d5515ae3-b98d-4272-8add-82f441969ffe";
 
     private static readonly HashSet<string> SupportedClientHeroes = new(HeroNames.PlayableHeroes, StringComparer.OrdinalIgnoreCase);
 
@@ -3232,7 +3236,7 @@ public sealed class PvpGhostPool
     /// 按 <c>(poolPartition, day)</c> 无锁快速匹配对手镜像（零锁竞争，亚毫秒级返回）：
     /// - 标准模式（<c>partition == "standard"</c>）100% 屏蔽任何非标准/自定义/Mod 镜像；
     /// - 无尽爬塔 Day 11+ 若同层专属样本不足 5 条，自动基于 Day 10~15 强力镜像按 <see cref="EndlessTowerScaler"/> 升阶附魔强化；
-    /// - 向后兼容旧 6 参数签名。
+    /// - 向后兼容旧 7 参数签名。
     /// </summary>
     public GhostBoard PickOpponent(
         int day,
@@ -3242,6 +3246,29 @@ public sealed class PvpGhostPool
         GameDataRepository? repo = null,
         bool includeCustomRuleGhosts = false,
         string? poolPartition = null)
+        => PickOpponent(
+            day,
+            playerWins,
+            playerLosses,
+            rng,
+            repo,
+            includeCustomRuleGhosts,
+            poolPartition,
+            recentOpponentHeroes: null);
+
+    /// <summary>
+    /// 按 <c>(poolPartition, day)</c> 匹配对手镜像，并结合本局已交手英雄历史 <paramref name="recentOpponentHeroes"/>
+    /// 执行「防连续同英雄 + 单局频次平滑」约束（杜绝 5 天遇到 4 天同英雄）。
+    /// </summary>
+    public GhostBoard PickOpponent(
+        int day,
+        int playerWins,
+        int playerLosses,
+        Random rng,
+        GameDataRepository? repo,
+        bool includeCustomRuleGhosts,
+        string? poolPartition,
+        IReadOnlyList<string>? recentOpponentHeroes)
     {
         var snap = _index;
         int effectiveDay = Math.Max(1, day);
@@ -3253,12 +3280,12 @@ public sealed class PvpGhostPool
             if (snap.Buckets.TryGetValue(new BucketKey("endless_tower", effectiveDay), out var endlessBucket)
                 && endlessBucket.All.Length >= 5)
             {
-                var picked = PickFromBucket(endlessBucket, effectiveDay, playerWins, playerLosses, rng, repo, isStandardPartition: false);
+                var picked = PickFromBucket(endlessBucket, effectiveDay, playerWins, playerLosses, rng, repo, isStandardPartition: false, recentOpponentHeroes);
                 if (picked != null) return picked;
             }
 
-            GhostBoard? baseStrong = TryMaterializeRandom(snap.HighDayStrongOrMeta, rng, repo)
-                ?? PickStandardBucketOrFallback(snap, Math.Clamp(effectiveDay, 10, 15), playerWins, playerLosses, rng, repo);
+            GhostBoard? baseStrong = TryMaterializeRandom(snap.HighDayStrongOrMeta, rng, repo, recentOpponentHeroes)
+                ?? PickStandardBucketOrFallback(snap, Math.Clamp(effectiveDay, 10, 15), playerWins, playerLosses, rng, repo, recentOpponentHeroes);
             return BuildScaledEndlessGhost(baseStrong, effectiveDay, rng, repo);
         }
 
@@ -3276,26 +3303,100 @@ public sealed class PvpGhostPool
                 int combinedCount = customCount + standardCount;
                 if (standardCount == 0 || rng.Next(combinedCount) < customCount)
                 {
-                    var picked = PickFromBucket(customBucket, effectiveDay, playerWins, playerLosses, rng, repo, isStandardPartition: false);
+                    var picked = PickFromBucket(customBucket, effectiveDay, playerWins, playerLosses, rng, repo, isStandardPartition: false, recentOpponentHeroes);
                     if (picked != null) return picked;
                 }
             }
         }
 
         // 3. 标准分区（或自定义分区样本不足时的只读回退）
-        return PickStandardBucketOrFallback(snap, effectiveDay, playerWins, playerLosses, rng, repo);
+        return PickStandardBucketOrFallback(snap, effectiveDay, playerWins, playerLosses, rng, repo, recentOpponentHeroes);
     }
 
-    private GhostBoard? TryMaterializeRandom(GhostIndexEntry[] entries, Random rng, GameDataRepository? repo)
+    /// <summary>
+    /// 按本局已遇对手英雄历史构造多样性分级候选集：
+    /// - TierA：非上一场对手英雄 且 属于当前候选集中出场次数最少的英雄（天然实现 8 英雄轮转平滑与零连碰）；
+    /// - TierB：仅排除上一场对手英雄（防连续同英雄兜底）。
+    /// </summary>
+    private static (List<GhostIndexEntry>? BestSmooth, List<GhostIndexEntry>? NonConsecutive) BuildHeroDiversityTiers(
+        IReadOnlyList<GhostIndexEntry> candidates,
+        IReadOnlyList<string>? recentOpponentHeroes)
+    {
+        if (candidates.Count == 0 || recentOpponentHeroes == null || recentOpponentHeroes.Count == 0)
+            return (null, null);
+
+        byte lastHeroCode = HeroCodeUnknown;
+        Span<int> counts = stackalloc int[9];
+        int validHistory = 0;
+        for (int i = 0; i < recentOpponentHeroes.Count; i++)
+        {
+            byte hc = EncodeHeroCode(recentOpponentHeroes[i]);
+            if (hc == HeroCodeUnknown || hc >= counts.Length) continue;
+            counts[hc]++;
+            lastHeroCode = hc;
+            validHistory++;
+        }
+        if (validHistory == 0)
+            return (null, null);
+
+        int minNonLastCount = int.MaxValue;
+        int nonLastTotal = 0;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            byte hc = candidates[i].HeroCode;
+            if (hc == HeroCodeUnknown || hc >= counts.Length) continue;
+            if (hc == lastHeroCode) continue;
+            nonLastTotal++;
+            if (counts[hc] < minNonLastCount)
+                minNonLastCount = counts[hc];
+        }
+
+        if (nonLastTotal == 0)
+            return (null, null);
+
+        var bestSmooth = new List<GhostIndexEntry>(Math.Min(candidates.Count, nonLastTotal));
+        var nonConsecutive = new List<GhostIndexEntry>(nonLastTotal);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            var e = candidates[i];
+            byte hc = e.HeroCode;
+            if (hc == HeroCodeUnknown || hc >= counts.Length || hc == lastHeroCode)
+                continue;
+            nonConsecutive.Add(e);
+            if (counts[hc] == minNonLastCount)
+                bestSmooth.Add(e);
+        }
+
+        return (bestSmooth.Count > 0 ? bestSmooth : null, nonConsecutive.Count > 0 ? nonConsecutive : null);
+    }
+
+    private GhostBoard? TryMaterializeRandom(
+        GhostIndexEntry[] entries,
+        Random rng,
+        GameDataRepository? repo,
+        IReadOnlyList<string>? recentOpponentHeroes = null)
     {
         if (entries.Length == 0) return null;
-        int maxAttempts = Math.Min(entries.Length, 12);
+        var (bestSmooth, nonConsecutive) = BuildHeroDiversityTiers(entries, recentOpponentHeroes);
+        IReadOnlyList<GhostIndexEntry> source = bestSmooth ?? nonConsecutive ?? (IReadOnlyList<GhostIndexEntry>)entries;
+        int maxAttempts = Math.Min(source.Count, 12);
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            var cand = entries[rng.Next(entries.Length)];
+            var cand = source[rng.Next(source.Count)];
             var board = MaterializeEntry(cand);
             if (board != null && !HasInvalidRepoItem(board, repo))
                 return board;
+        }
+        if (!ReferenceEquals(source, entries))
+        {
+            int fallbackAttempts = Math.Min(entries.Length, 12);
+            for (int attempt = 0; attempt < fallbackAttempts; attempt++)
+            {
+                var cand = entries[rng.Next(entries.Length)];
+                var board = MaterializeEntry(cand);
+                if (board != null && !HasInvalidRepoItem(board, repo))
+                    return board;
+            }
         }
         return null;
     }
@@ -3306,11 +3407,12 @@ public sealed class PvpGhostPool
         int playerWins,
         int playerLosses,
         Random rng,
-        GameDataRepository? repo)
+        GameDataRepository? repo,
+        IReadOnlyList<string>? recentOpponentHeroes = null)
     {
         if (snap.Buckets.TryGetValue(new BucketKey(StandardPartition, day), out var exactBucket))
         {
-            var picked = PickFromBucket(exactBucket, day, playerWins, playerLosses, rng, repo, isStandardPartition: true);
+            var picked = PickFromBucket(exactBucket, day, playerWins, playerLosses, rng, repo, isStandardPartition: true, recentOpponentHeroes);
             if (picked != null) return picked;
         }
 
@@ -3321,14 +3423,14 @@ public sealed class PvpGhostPool
             {
                 if (snap.Buckets.TryGetValue(new BucketKey(StandardPartition, probe), out var nearBucket))
                 {
-                    var picked = PickFromBucket(nearBucket, probe, playerWins, playerLosses, rng, repo, isStandardPartition: true);
+                    var picked = PickFromBucket(nearBucket, probe, playerWins, playerLosses, rng, repo, isStandardPartition: true, recentOpponentHeroes);
                     if (picked != null) return picked;
                 }
             }
         }
 
         if (day <= 1)
-            return BuildFallbackGhost(1, rng, repo);
+            return BuildFallbackGhostWithHistory(1, rng, repo, recentOpponentHeroes);
 
         // 全标准集内按合理区间回退
         var (minHp, maxHp, maxLv) = GetSaneBoundsForDay(day);
@@ -3343,11 +3445,11 @@ public sealed class PvpGhostPool
         }
         if (eligible.Count > 0)
         {
-            var picked = PickByMedianBandDistribution(eligible, day, rng, repo);
+            var picked = PickByMedianBandDistributionWithDiversity(eligible, day, rng, repo, recentOpponentHeroes);
             if (picked != null) return picked;
         }
 
-        return BuildFallbackGhost(day, rng, repo);
+        return BuildFallbackGhostWithHistory(day, rng, repo, recentOpponentHeroes);
     }
 
     private GhostBoard? PickFromBucket(
@@ -3357,7 +3459,8 @@ public sealed class PvpGhostPool
         int playerLosses,
         Random rng,
         GameDataRepository? repo,
-        bool isStandardPartition = true)
+        bool isStandardPartition = true,
+        IReadOnlyList<string>? recentOpponentHeroes = null)
     {
         // 真实社区/天梯盘面（巴扎++ 十胜库 / 外部天梯统计源实测盘）享有 90% 压倒性优先权，彻底告别胡扯 AI
         GhostIndexEntry[] staticSource;
@@ -3404,22 +3507,47 @@ public sealed class PvpGhostPool
         for (int i = 0; i < bucket.PlayerGhosts.Length; i++)
             ConsiderCandidate(bucket.PlayerGhosts[i]);
 
-        // 按优先级逐级做严格等概率拒绝采样（单次抽中才按偏移读盘并校验 HasInvalidRepoItem，数学分布 100% 等价）
+        // 按优先级逐级做严格等概率拒绝采样（优先满足防连碰 + 单局英雄频次平滑）
         if (tier1.Count > 0)
         {
-            var picked = PickByMedianBandDistribution(tier1, day, rng, repo);
+            var picked = PickByMedianBandDistributionWithDiversity(tier1, day, rng, repo, recentOpponentHeroes);
             if (picked != null) return picked;
         }
         if (tier2.Count > 0)
         {
-            var picked = PickByMedianBandDistribution(tier2, day, rng, repo);
+            var picked = PickByMedianBandDistributionWithDiversity(tier2, day, rng, repo, recentOpponentHeroes);
             if (picked != null) return picked;
         }
         if (fallback.Count > 0)
         {
-            return PickByMedianBandDistribution(fallback, day, rng, repo);
+            return PickByMedianBandDistributionWithDiversity(fallback, day, rng, repo, recentOpponentHeroes);
         }
         return null;
+    }
+
+    private GhostBoard? PickByMedianBandDistributionWithDiversity(
+        List<GhostIndexEntry> candidates,
+        int day,
+        Random rng,
+        GameDataRepository? repo,
+        IReadOnlyList<string>? recentOpponentHeroes)
+    {
+        if (candidates.Count == 0) return null;
+        if (recentOpponentHeroes is { Count: > 0 })
+        {
+            var (bestSmooth, nonConsecutive) = BuildHeroDiversityTiers(candidates, recentOpponentHeroes);
+            if (bestSmooth is { Count: > 0 })
+            {
+                var picked = PickByMedianBandDistribution(bestSmooth, day, rng, repo);
+                if (picked != null) return picked;
+            }
+            if (nonConsecutive is { Count: > 0 })
+            {
+                var picked = PickByMedianBandDistribution(nonConsecutive, day, rng, repo);
+                if (picked != null) return picked;
+            }
+        }
+        return PickByMedianBandDistribution(candidates, day, rng, repo);
     }
 
     private static bool ContainsBucket(string[] buckets, string target)
@@ -4561,6 +4689,29 @@ public sealed class PvpGhostPool
                 ps.Hand.TryAddAuto(card);
         }
 
+        // 运行期非自定义/非真人静态镜像的技能品阶与野怪技能堆叠护栏（防御旧池/兜底镜像中混入前几天钻技能或全怪物技能）
+        bool applyRuntimeSkillGuardrail = !isExempt && !ghost.IsPlayerGhost;
+        bool isLiveOfficialTelemetry = string.Equals(ghost.Source, "real_firebazaar", StringComparison.OrdinalIgnoreCase);
+        CardTier maxStaticSkillTierForDay = GetMaxAllowedStaticSkillTierForDay(ghost.Day);
+        int maxCommonOnlyMonsterSkills = isLiveOfficialTelemetry
+            ? (ghost.Day <= 3 ? 1 : (ghost.Day <= 6 ? 2 : 3))
+            : (ghost.Day <= 3 ? 0 : 1);
+        int commonOnlyKeptCount = 0;
+        bool hasAnyNonCommonSkill = false;
+        if (applyRuntimeSkillGuardrail)
+        {
+            foreach (var skCheck in ghost.Skills)
+            {
+                var tplCheck = repo.GetCard(skCheck.TemplateId);
+                if (tplCheck == null || IsBlockedGhostSkillTemplate(tplCheck, isExempt)) continue;
+                if (!IsCommonOnlyMonsterSkillTemplate(tplCheck))
+                {
+                    hasAnyNonCommonSkill = true;
+                    break;
+                }
+            }
+        }
+
         int skillIdx = 0;
         foreach (var sk in ghost.Skills)
         {
@@ -4571,6 +4722,62 @@ public sealed class PvpGhostPool
             CardTier skillTier = TierHelper.ParseTier(sk.Tier);
             if (skillTier < tpl.DefaultTier)
                 skillTier = tpl.DefaultTier;
+
+            if (applyRuntimeSkillGuardrail
+                && !tpl.IsCustomModCard
+                && !GameDataRepository.IsSyntheticTestTemplate(tpl))
+            {
+                bool isKarnokInherent = parsedHero == EHero.Karnok
+                    && string.Equals(tpl.Id, RunEngine.KarnokInherentStartingSkillId, StringComparison.OrdinalIgnoreCase);
+
+                if (IsCommonOnlyMonsterSkillTemplate(tpl))
+                {
+                    int effectiveCommonLimit = (!hasAnyNonCommonSkill && isLiveOfficialTelemetry)
+                        ? 1
+                        : maxCommonOnlyMonsterSkills;
+                    bool blockAllMonsterBoard = !hasAnyNonCommonSkill && !isLiveOfficialTelemetry;
+                    if (effectiveCommonLimit <= 0
+                        || commonOnlyKeptCount >= effectiveCommonLimit
+                        || blockAllMonsterBoard)
+                    {
+                        RecordClean(tpl.Id, "Skill", "monster_skill_stack_guard");
+                        continue;
+                    }
+                    commonOnlyKeptCount++;
+                }
+
+                if (!isKarnokInherent)
+                {
+                    if (skillTier == CardTier.Legendary)
+                    {
+                        int minLegendaryDay = isLiveOfficialTelemetry ? 9 : 10;
+                        if (ghost.Day < minLegendaryDay)
+                        {
+                            if (tpl.DefaultTier <= maxStaticSkillTierForDay)
+                                skillTier = maxStaticSkillTierForDay;
+                            else
+                            {
+                                RecordClean(tpl.Id, "Tier", "early_legendary_skill_guard");
+                                continue;
+                            }
+                        }
+                    }
+                    else if (skillTier > maxStaticSkillTierForDay)
+                    {
+                        if (tpl.DefaultTier <= maxStaticSkillTierForDay)
+                        {
+                            skillTier = maxStaticSkillTierForDay;
+                            RecordClean(tpl.Id, "Tier", "early_high_tier_skill_downgraded");
+                        }
+                        else
+                        {
+                            RecordClean(tpl.Id, "Tier", "early_high_tier_skill_dropped");
+                            continue;
+                        }
+                    }
+                }
+            }
+
             var skillCard = new CardInstance(tpl, skillTier, null, $"oppskl_{skillIdx++}_{prefix}");
             bool hasSkLayered = (sk.PermanentAdd is { Count: > 0 }) || (sk.PermanentMult is { Count: > 0 });
             if (hasSkLayered)
@@ -4628,11 +4835,22 @@ public sealed class PvpGhostPool
             ps.Skills.Add(skillCard);
         }
 
-        // D2-P1-10：还原 Jules 炉灶/冷格等 SocketEffects
-        if (ghost.SocketEffects is { Count: > 0 })
+        // D2-P1-10 & 厨师冰火位运行期兜底护栏：还原镜像自带 SocketEffects；
+        // 若为非自定义/非沙盒的 Jules（厨师）镜像且缺失 SocketEffects，按当天槽位与盘面食材/厨具冰火依赖自动补齐炉灶/冰柜。
+        IReadOnlyList<GhostSocketEffect>? effectiveSocketEffects = ghost.SocketEffects;
+        if (!isExempt
+            && parsedHero == EHero.Jules
+            && (effectiveSocketEffects == null || effectiveSocketEffects.Count == 0))
+        {
+            var synthesized = SynthesizeJulesSocketEffects(ghost, repo);
+            if (synthesized.Count > 0)
+                effectiveSocketEffects = synthesized;
+        }
+
+        if (effectiveSocketEffects is { Count: > 0 })
         {
             int seIdx = 0;
-            foreach (var se in ghost.SocketEffects)
+            foreach (var se in effectiveSocketEffects)
             {
                 var tpl = repo.GetCard(se.TemplateId);
                 if (tpl == null) continue;
@@ -4687,10 +4905,266 @@ public sealed class PvpGhostPool
         return ps;
     }
 
-    private static GhostBoard BuildFallbackGhost(int day, Random rng, GameDataRepository? repo)
+    /// <summary>官方每日允许的静态/社区镜像最高技能品阶（Day 1 仅 Bronze，Day 2-4 最高 Silver，Day 5-8 最高 Gold，Day 9+ 开放 Diamond）。</summary>
+    public static CardTier GetMaxAllowedStaticSkillTierForDay(int day) => Math.Max(1, day) switch
+    {
+        <= 1 => CardTier.Bronze,
+        <= 4 => CardTier.Silver,
+        <= 8 => CardTier.Gold,
+        _ => CardTier.Diamond,
+    };
+
+    private static bool IsCommonOnlyMonsterSkillTemplate(CardTemplate tpl)
+        => tpl.Heroes is { Count: 1 }
+           && string.Equals(tpl.Heroes[0], "Common", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 为缺失 SocketEffects 的 Jules（厨师）镜像确定性合成符合当天解锁槽位与盘面冰火依赖的炉灶（Stove）/冰柜（Cooler）。
+    /// </summary>
+    public static List<GhostSocketEffect> SynthesizeJulesSocketEffects(GhostBoard ghost, GameDataRepository? repo)
+    {
+        var result = new List<GhostSocketEffect>();
+        if (ghost == null || repo == null)
+            return result;
+        if (repo.GetCard(JulesStoveSocketEffectId) == null || repo.GetCard(JulesCoolerSocketEffectId) == null)
+            return result;
+
+        int day = Math.Max(1, ghost.Day);
+        int level = Math.Max(1, ghost.Level);
+        int effMask = ComputeEffectiveUnlockedSlotsMask(ghost, repo);
+        var unlockedSlots = new List<int>(10);
+        for (int s = 0; s < 10; s++)
+        {
+            if ((effMask & (1 << s)) != 0)
+                unlockedSlots.Add(s);
+        }
+        if (unlockedSlots.Count == 0)
+            return result;
+
+        (int minSockets, int maxSockets) = day switch
+        {
+            <= 1 => level >= 2 ? (2, 2) : (1, 1),
+            2 => (2, 2),
+            <= 4 => (2, 3),
+            <= 7 => (3, 4),
+            _ => (4, 5),
+        };
+        minSockets = Math.Min(minSockets, unlockedSlots.Count);
+        maxSockets = Math.Min(maxSockets, unlockedSlots.Count);
+
+        var items = ghost.Items ?? [];
+        var itemSlots = new List<List<int>>(items.Count);
+        var slotToItem = new Dictionary<int, int>(10);
+        var needsHeated = new bool[items.Count];
+        var needsChilled = new bool[items.Count];
+        var heatedAdj = new bool[items.Count];
+        var heatedLeft = new bool[items.Count];
+        var chilledAdj = new bool[items.Count];
+        var wantsNonHeated = new bool[items.Count];
+        var isFood = new bool[items.Count];
+        var isTool = new bool[items.Count];
+        var isPizzaCutter = new bool[items.Count];
+
+        int heatedTheme = 0;
+        int chilledTheme = 0;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var it = items[i];
+            var tpl = repo.GetCard(it.TemplateId);
+            int w = ResolveGhostItemEffectiveWidth(it, tpl);
+            var slots = new List<int>(w);
+            for (int offset = 0; offset < w; offset++)
+            {
+                int s = it.Slot + offset;
+                if (s is >= 0 and < 10 && (effMask & (1 << s)) != 0)
+                {
+                    slots.Add(s);
+                    slotToItem[s] = i;
+                }
+            }
+            itemSlots.Add(slots);
+            if (tpl == null) continue;
+
+            var sb = new StringBuilder();
+            if (tpl.Localization?.Tooltips != null)
+            {
+                foreach (var tt in tpl.Localization.Tooltips)
+                {
+                    if (!string.IsNullOrEmpty(tt?.Content?.Text))
+                    {
+                        sb.Append(tt.Content.Text);
+                        sb.Append(" ; ");
+                    }
+                }
+            }
+            string tips = sb.ToString();
+            needsHeated[i] = tips.Contains("Heated:", StringComparison.OrdinalIgnoreCase);
+            needsChilled[i] = tips.Contains("Chilled:", StringComparison.OrdinalIgnoreCase);
+            heatedAdj[i] = tips.Contains("Adjacent items are Heated", StringComparison.OrdinalIgnoreCase);
+            heatedLeft[i] = tips.Contains("item to the left is Heated", StringComparison.OrdinalIgnoreCase);
+            chilledAdj[i] = tips.Contains("Adjacent items are Chilled", StringComparison.OrdinalIgnoreCase);
+            wantsNonHeated[i] = tips.Contains("non-Heated", StringComparison.OrdinalIgnoreCase);
+            isPizzaCutter[i] = string.Equals(tpl.InternalName, "Pizza Cutter", StringComparison.OrdinalIgnoreCase);
+
+            bool hasHeatedRef = tpl.HiddenTags.Contains("HeatedReference", StringComparer.OrdinalIgnoreCase)
+                || tpl.Tags.Contains("HeatedReference", StringComparer.OrdinalIgnoreCase);
+            bool hasChilledRef = tpl.HiddenTags.Contains("ChilledReference", StringComparer.OrdinalIgnoreCase)
+                || tpl.Tags.Contains("ChilledReference", StringComparer.OrdinalIgnoreCase);
+            isFood[i] = tpl.Tags.Contains("Food", StringComparer.OrdinalIgnoreCase);
+            isTool[i] = tpl.Tags.Contains("Tool", StringComparer.OrdinalIgnoreCase);
+
+            if (needsHeated[i]) heatedTheme += 2;
+            else if (hasHeatedRef && !wantsNonHeated[i]) heatedTheme += 1;
+
+            if (needsChilled[i]) chilledTheme += 2;
+            else if (hasChilledRef) chilledTheme += 1;
+        }
+
+        var passiveHeated = new HashSet<int>();
+        var passiveChilled = new HashSet<int>();
+        var pizzaRightFood = new HashSet<int>();
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (itemSlots[i].Count == 0) continue;
+            int leftS = itemSlots[i][0] - 1;
+            int rightS = itemSlots[i][^1] + 1;
+            bool hasLeft = slotToItem.TryGetValue(leftS, out int leftIdx);
+            bool hasRight = slotToItem.TryGetValue(rightS, out int rightIdx);
+            if (heatedAdj[i])
+            {
+                if (hasLeft) passiveHeated.Add(leftIdx);
+                if (hasRight) passiveHeated.Add(rightIdx);
+            }
+            if (heatedLeft[i] && hasLeft) passiveHeated.Add(leftIdx);
+            if (chilledAdj[i])
+            {
+                if (hasLeft) passiveChilled.Add(leftIdx);
+                if (hasRight) passiveChilled.Add(rightIdx);
+            }
+            if (isPizzaCutter[i] && hasRight && isFood[rightIdx])
+                pizzaRightFood.Add(rightIdx);
+        }
+
+        var assigned = new SortedDictionary<int, bool>(); // slot -> true=Stove, false=Cooler
+        var coveredStove = new HashSet<int>();
+        var coveredCooler = new HashSet<int>();
+
+        bool TryAssign(int itemIdx, bool isStove)
+        {
+            if (assigned.Count >= maxSockets) return false;
+            var covered = isStove ? coveredStove : coveredCooler;
+            if (covered.Contains(itemIdx)) return false;
+
+            var slots = itemSlots[itemIdx];
+            var free = new List<int>(slots.Count);
+            for (int k = 0; k < slots.Count; k++)
+            {
+                if (!assigned.ContainsKey(slots[k]))
+                    free.Add(slots[k]);
+            }
+            if (free.Count == 0) return false;
+            int chosenSlot = free[free.Count / 2];
+            assigned[chosenSlot] = isStove;
+            covered.Add(itemIdx);
+            return true;
+        }
+
+        // 1. 强单温需求物品（优先未被邻格覆盖者）
+        var p1 = new List<(int Priority, int Idx, bool IsStove)>();
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (needsHeated[i] && !needsChilled[i])
+                p1.Add((passiveHeated.Contains(i) ? 2 : 0, i, true));
+            else if (needsChilled[i] && !needsHeated[i])
+                p1.Add((passiveChilled.Contains(i) ? 2 : 0, i, false));
+        }
+        p1.Sort((a, b) => a.Priority != b.Priority ? a.Priority.CompareTo(b.Priority) : a.Idx.CompareTo(b.Idx));
+        foreach (var (_, idx, isStove) in p1)
+            TryAssign(idx, isStove);
+
+        // 2. Pizza Cutter 右侧食物 + 双温物品（Cornucopia / LauLau / Feast）
+        foreach (int idx in pizzaRightFood.OrderBy(x => x))
+        {
+            if (!passiveHeated.Contains(idx))
+                TryAssign(idx, true);
+        }
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (needsHeated[i] && needsChilled[i])
+            {
+                bool preferStove = heatedTheme >= chilledTheme;
+                TryAssign(i, preferStove);
+                if (itemSlots[i].Count >= 2 && assigned.Count < maxSockets)
+                    TryAssign(i, !preferStove);
+            }
+        }
+
+        // 3. 补足当天最低炉灶/冰柜槽位数（确定性偏向主题，中性时按 BoardId 哈希稳定选火/冰）
+        int hashBias = string.IsNullOrEmpty(ghost.BoardId)
+            ? day
+            : StringComparer.Ordinal.GetHashCode(ghost.BoardId);
+        bool defaultStove = heatedTheme > chilledTheme
+            || (heatedTheme == chilledTheme && (hashBias & 1) == 0);
+
+        if (assigned.Count < minSockets)
+        {
+            var fillOrder = Enumerable.Range(0, items.Count)
+                .OrderBy(i => isFood[i] ? 0 : (isTool[i] ? 1 : 2))
+                .ThenBy(i => wantsNonHeated[i] ? 1 : 0)
+                .ThenBy(i => i);
+            foreach (int i in fillOrder)
+            {
+                if (assigned.Count >= minSockets) break;
+                bool pickStove = wantsNonHeated[i] ? false : defaultStove;
+                if (heatedTheme == chilledTheme && assigned.Count >= 1 && day >= 2 && !wantsNonHeated[i])
+                {
+                    int stoves = assigned.Values.Count(v => v);
+                    int coolers = assigned.Count - stoves;
+                    pickStove = stoves <= coolers;
+                }
+                TryAssign(i, pickStove);
+            }
+        }
+
+        for (int i = 0; i < unlockedSlots.Count && assigned.Count < minSockets; i++)
+        {
+            int s = unlockedSlots[i];
+            if (assigned.ContainsKey(s)) continue;
+            int stoves = assigned.Values.Count(v => v);
+            int coolers = assigned.Count - stoves;
+            bool pickStove = heatedTheme > chilledTheme || (heatedTheme == chilledTheme && stoves <= coolers);
+            assigned[s] = pickStove;
+        }
+
+        foreach (var (slot, isStove) in assigned)
+        {
+            result.Add(new GhostSocketEffect
+            {
+                Slot = slot,
+                TemplateId = isStove ? JulesStoveSocketEffectId : JulesCoolerSocketEffectId,
+                Tier = "Diamond",
+            });
+        }
+        return result;
+    }
+
+    /// <summary>保持唯一 3 参签名兼容反射单测（避免同名重载触发 AmbiguousMatchException）。</summary>
+    private static GhostBoard BuildFallbackGhost(
+        int day,
+        Random rng,
+        GameDataRepository? repo)
+        => BuildFallbackGhostWithHistory(day, rng, repo, recentOpponentHeroes: null);
+
+    private static GhostBoard BuildFallbackGhostWithHistory(
+        int day,
+        Random rng,
+        GameDataRepository? repo,
+        IReadOnlyList<string>? recentOpponentHeroes)
     {
         var heroes = HeroNames.PlayableHeroes;
-        string hero = heroes[rng.Next(heroes.Length)];
+        string hero = PickDiverseFallbackHero(heroes, recentOpponentHeroes, rng);
         int clampedDay = Math.Max(1, day);
         int unlockedMask = DefaultUnlockedMaskForDay(clampedDay);
         var (minHp, maxHp, _) = GetSaneBoundsForDay(clampedDay);
@@ -4731,7 +5205,7 @@ public sealed class PvpGhostPool
                 slot += w;
             }
         }
-        return new GhostBoard
+        var board = new GhostBoard
         {
             BoardId = $"fallback_d{clampedDay}",
             Day = clampedDay,
@@ -4744,6 +5218,68 @@ public sealed class PvpGhostPool
             PoolPartition = StandardPartition,
             Items = items,
         };
+        if (string.Equals(hero, HeroNames.Jules, StringComparison.OrdinalIgnoreCase) && repo != null)
+        {
+            var julesSockets = SynthesizeJulesSocketEffects(board, repo);
+            if (julesSockets.Count > 0)
+            {
+                board = new GhostBoard
+                {
+                    BoardId = board.BoardId,
+                    Day = board.Day,
+                    Hero = board.Hero,
+                    Level = board.Level,
+                    HealthMax = board.HealthMax,
+                    Prestige = board.Prestige,
+                    UnlockedSlotsMask = board.UnlockedSlotsMask,
+                    PowerBucket = board.PowerBucket,
+                    PoolPartition = board.PoolPartition,
+                    Items = board.Items,
+                    SocketEffects = julesSockets,
+                };
+            }
+        }
+        return board;
+    }
+
+    private static string PickDiverseFallbackHero(
+        IReadOnlyList<string> heroes,
+        IReadOnlyList<string>? recentOpponentHeroes,
+        Random rng)
+    {
+        if (heroes.Count == 0) return "Vanessa";
+        if (recentOpponentHeroes == null || recentOpponentHeroes.Count == 0)
+            return heroes[rng.Next(heroes.Count)];
+
+        string last = recentOpponentHeroes[^1];
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < recentOpponentHeroes.Count; i++)
+        {
+            string h = recentOpponentHeroes[i];
+            if (!string.IsNullOrWhiteSpace(h))
+                counts[h] = counts.GetValueOrDefault(h, 0) + 1;
+        }
+        int minCount = int.MaxValue;
+        var candidates = new List<string>(heroes.Count);
+        for (int i = 0; i < heroes.Count; i++)
+        {
+            string h = heroes[i];
+            if (string.Equals(h, last, StringComparison.OrdinalIgnoreCase)) continue;
+            int c = counts.GetValueOrDefault(h, 0);
+            if (c < minCount)
+            {
+                minCount = c;
+                candidates.Clear();
+                candidates.Add(h);
+            }
+            else if (c == minCount)
+            {
+                candidates.Add(h);
+            }
+        }
+        return candidates.Count > 0
+            ? candidates[rng.Next(candidates.Count)]
+            : heroes[rng.Next(heroes.Count)];
     }
 
     private static bool IsDerivedGhostAttributeKey(string key)

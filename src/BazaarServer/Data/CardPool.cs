@@ -1856,7 +1856,8 @@ public sealed class CardPool
             return true;
         if (ownedTier >= CardTier.Diamond)
             return false;
-        return ownedTier <= rolledShopTier;
+        // 严格同级限制：普通商店只能生成与玩家已有品阶完全相同的副本，绝不越级刷出更高阶同名卡
+        return rolledShopTier == ownedTier;
     }
 
     private static int TierOrder(string? tier) => tier switch

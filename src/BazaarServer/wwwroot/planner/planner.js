@@ -224,6 +224,68 @@
     return data || {};
   }
 
+  function getAuthHeaders(extra = {}) {
+    const headers = Object.assign({}, extra);
+    if (state.token) headers['X-Planner-Session'] = state.token;
+    return headers;
+  }
+
+  async function apiRoot(path, opts = {}) {
+    const { method = 'GET', json, query, signal, headers: extraHeaders, responseType = 'json', allowUnauthorized = false } = opts;
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    let url = `${API_BASE}${normalizedPath}`;
+    if (query) {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(query)) {
+        if (v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length)) continue;
+        qs.set(k, Array.isArray(v) ? v.join(',') : String(v));
+      }
+      const s = qs.toString();
+      if (s) url += `${url.includes('?') ? '&' : '?'}${s}`;
+    }
+    const headers = getAuthHeaders(extraHeaders);
+    const init = { method, headers };
+    if (signal) init.signal = signal;
+    if (json !== undefined) {
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+      init.body = JSON.stringify(json);
+    }
+    let resp;
+    try {
+      resp = await fetch(url, init);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      throw new ApiError('连不上服务器：请检查网络，或确认服务器正在运行', 0, 'NETWORK');
+    }
+    if (responseType === 'raw') {
+      if (resp.status === 401 && !allowUnauthorized) handleUnauthorized();
+      return resp;
+    }
+    if (!resp.ok) {
+      let data = null;
+      const ct = resp.headers.get('content-type') || '';
+      if (ct.includes('json')) {
+        try { data = await resp.json(); } catch { data = null; }
+      } else {
+        const t = await resp.text().catch(() => '');
+        data = t ? { error: t.slice(0, 200) } : null;
+      }
+      const msg = (data && (data.error || data.message)) || `请求失败（${resp.status}）`;
+      const code = (data && data.code) || '';
+      if (resp.status === 401 && !allowUnauthorized) handleUnauthorized();
+      throw new ApiError(msg, resp.status, code, data && data.details);
+    }
+    if (responseType === 'blob') return await resp.blob();
+    if (responseType === 'text') return await resp.text();
+    const ct = resp.headers.get('content-type') || '';
+    if (ct.includes('json')) {
+      try { return (await resp.json()) || {}; } catch { return {}; }
+    }
+    const txt = await resp.text().catch(() => '');
+    if (!txt) return {};
+    try { return JSON.parse(txt); } catch { return { text: txt }; }
+  }
+
   function showError(e, prefix = '') {
     const msg = e instanceof ApiError || e instanceof Error ? e.message : String(e);
     toast(prefix ? `${prefix}：${msg}` : msg, 'err', 6000);
@@ -400,6 +462,10 @@
     $('importInput').value = '';
     $('seedInput').value = '';
     switchTab('lineups');
+    for (const hooks of moduleRegistry.values()) {
+      try { if (hooks && typeof hooks.onReset === 'function') hooks.onReset(); } catch { /* 忽略模块清理异常 */ }
+    }
+    switchAppModule('planner', { skipHash: true, silent: true });
   }
 
   // ════════════════ 上下文 ════════════════
@@ -508,8 +574,147 @@
       gsRun.classList.add('hidden');
     }
 
+    const excluded = Array.isArray(r.excludedRandomHeroes) ? r.excludedRandomHeroes.filter(Boolean) : [];
+    const gsEx = $('gsExcludedHeroes');
+    if (gsEx) {
+      if (excluded.length) {
+        const names = excluded.map((id) => heroName(id));
+        gsEx.textContent = `${names.slice(0, 3).join('、')}${names.length > 3 ? ` 等 ${names.length} 名` : `（${names.length} 名）`}`;
+        gsEx.title = `随机英雄时排除：${names.join('、')}`;
+        gsEx.classList.remove('off');
+      } else {
+        gsEx.textContent = '不排除';
+        gsEx.title = '选择随机英雄时会在全部可选英雄中抽取';
+        gsEx.classList.add('off');
+      }
+    }
+
     $('accountPill').textContent = (state.ctx && state.ctx.username) || '—';
     renderModEnvLabel();
+  }
+
+  /** 随机英雄排除配置弹窗：读取并保存 excludedRandomHeroes（PC 与安卓浏览器共用）。 */
+  function openExcludedHeroesModal() {
+    const playable = (state.heroes || DEFAULT_HEROES).filter((x) => x && x.id && x.id !== 'Common');
+    const curList = Array.isArray(rules().excludedRandomHeroes) ? rules().excludedRandomHeroes : [];
+    const chosen = new Set(curList.map((x) => String(x)));
+    const checkboxes = new Map();
+    const countLabel = h('span', { class: 'muted' });
+    const warnBox = h('div', { class: 'warn-box hidden', text: '注意：你已勾选排除全部英雄，实际抽签时服务器会自动回退到全英雄池。' });
+
+    const refreshSummary = () => {
+      const n = chosen.size;
+      countLabel.textContent = n ? `已排除 ${n} / ${playable.length} 名英雄` : '当前未排除任何英雄（全池随机）';
+      warnBox.classList.toggle('hidden', n < playable.length);
+      for (const [id, item] of checkboxes.entries()) {
+        item.cb.checked = chosen.has(id);
+        item.card.classList.toggle('excluded', chosen.has(id));
+      }
+    };
+
+    const grid = h('div', { class: 'hero-exclude-grid' });
+    for (const hero of playable) {
+      const cb = h('input', { type: 'checkbox', checked: chosen.has(hero.id) });
+      const card = h('label', { class: `hero-exclude-card ${chosen.has(hero.id) ? 'excluded' : ''}` },
+        cb,
+        h('span', { class: 'hec-name', text: hero.nameZh || hero.id }),
+        h('span', { class: 'hec-id', text: hero.id }));
+      cb.addEventListener('change', () => {
+        if (cb.checked) chosen.add(hero.id);
+        else chosen.delete(hero.id);
+        refreshSummary();
+      });
+      checkboxes.set(hero.id, { cb, card });
+      grid.appendChild(card);
+    }
+
+    const toolBar = h('div', { class: 'btn-row', style: { marginTop: '0', marginBottom: '10px' } },
+      countLabel,
+      h('span', { class: 'spacer' }),
+      h('button', { type: 'button', class: 'btn btn-subtle btn-xs', onclick: () => { chosen.clear(); refreshSummary(); } }, '全部不排除'),
+      h('button', {
+        type: 'button', class: 'btn btn-subtle btn-xs',
+        onclick: () => {
+          for (const hero of playable) {
+            if (chosen.has(hero.id)) chosen.delete(hero.id);
+            else chosen.add(hero.id);
+          }
+          refreshSummary();
+        },
+      }, '反选'));
+    refreshSummary();
+
+    const customRuleHeaders = () => {
+      const hd = {};
+      if (state.accountId) hd['X-Account-Id'] = state.accountId;
+      if (state.ctx && state.ctx.username) hd['X-Bazaar-Username-Utf8'] = encodeURIComponent(state.ctx.username);
+      return hd;
+    };
+
+    // 静默补拉一次 /custom-rules/me 以防其他端刚刚更新过 excludedRandomHeroes
+    apiRoot('/custom-rules/me', { headers: customRuleHeaders(), allowUnauthorized: true })
+      .then((remote) => {
+        if (remote && Array.isArray(remote.excludedRandomHeroes)) {
+          chosen.clear();
+          for (const id of remote.excludedRandomHeroes) chosen.add(String(id));
+          if (state.ctx && state.ctx.rules) state.ctx.rules.excludedRandomHeroes = [...chosen];
+          refreshSummary();
+        }
+      })
+      .catch(() => { /* 忽略静默对齐错误，使用 me/context 缓存 */ });
+
+    openModal({
+      title: '🎲 随机英雄排除名单',
+      body: [
+        h('p', { class: 'muted', style: { marginBottom: '10px' }, text: '勾选你在选择「随机英雄」时不想随到的英雄。保存后在 PC 客户端与安卓端共用生效，不会影响你手动指定选择这些英雄。' }),
+        toolBar,
+        grid,
+        warnBox,
+      ],
+      footer: [
+        { label: '取消', kind: 'btn-subtle' },
+        {
+          label: '保存设置',
+          kind: 'btn-gold',
+          onClick: async () => {
+            const nextList = playable.map((x) => x.id).filter((id) => chosen.has(id));
+            let saved = false;
+            try {
+              const r = await api('apply-rules', { method: 'POST', json: { excludedRandomHeroes: nextList } });
+              if (r && r.rules && Array.isArray(r.rules.excludedRandomHeroes)) {
+                const got = [...r.rules.excludedRandomHeroes].sort().join(',');
+                const exp = [...nextList].sort().join(',');
+                if (got === exp) {
+                  if (state.ctx) state.ctx.rules = r.rules;
+                  saved = true;
+                }
+              }
+            } catch { /* 继续走 /custom-rules/me 兜底写入 */ }
+
+            if (!saved) {
+              try {
+                const hd = customRuleHeaders();
+                const current = await apiRoot('/custom-rules/me', { headers: hd });
+                const payload = Object.assign({}, current || {}, { excludedRandomHeroes: nextList });
+                const updated = await apiRoot('/custom-rules/me', { method: 'PUT', headers: hd, json: payload });
+                if (state.ctx && state.ctx.rules) {
+                  state.ctx.rules.excludedRandomHeroes = Array.isArray(updated.excludedRandomHeroes) ? updated.excludedRandomHeroes : nextList;
+                }
+                saved = true;
+              } catch (e) {
+                showError(e, '保存随机英雄排除失败');
+                return false;
+              }
+            }
+
+            renderGameStrip();
+            toast(nextList.length ? `已保存：随机英雄排除 ${nextList.length} 名（PC / 安卓共用）` : '已清空排除名单，恢复全英雄随机');
+            refreshContextQuietly(true);
+            return true;
+          },
+        },
+      ],
+    });
   }
 
   function renderModEnvLabel() {
@@ -995,6 +1200,14 @@
       h('button', { type: 'button', class: 'btn btn-gold btn-sm', onclick: () => openPoolPicker(d) }, '🔍 从镜像池挑一个'),
       h('button', { type: 'button', class: 'btn btn-outline btn-sm', onclick: () => handcraftDay(d) }, '✋ 手搓新对手'));
     if (b) {
+      actions.appendChild(h('button', {
+        type: 'button', class: 'btn btn-outline btn-sm', title: '把这天阵容设为竞技场我方阵容',
+        onclick: () => sendBoardToArena(b, 'sideA', { name: b.displayName || `${e.name || '编排方案'} · 第${d}天` }),
+      }, '⚔ 竞技场我方'));
+      actions.appendChild(h('button', {
+        type: 'button', class: 'btn btn-outline btn-sm', title: '把这天阵容加入竞技场对手队列',
+        onclick: () => sendBoardToArena(b, 'opponent', { name: b.displayName || `${e.name || '编排方案'} · 第${d}天` }),
+      }, '⚔ 竞技场对手'));
       actions.appendChild(h('button', { type: 'button', class: 'btn btn-subtle btn-sm', onclick: () => openCopyToDays(d) }, '复制到其他天'));
       actions.appendChild(h('button', { type: 'button', class: 'btn btn-danger btn-sm', onclick: () => clearDay(d) }, '清空这天'));
     }
@@ -2616,6 +2829,14 @@
       body: [body],
       footer: [
         { label: '返回', kind: 'btn-subtle' },
+        {
+          label: '⚔ 设为竞技场我方', kind: 'btn-outline',
+          onClick: () => { sendBoardToArena(g, 'sideA', { name: g.displayName || `${heroName(g.hero)} · 第${g.day}天镜像` }); },
+        },
+        {
+          label: '⚔ 加入竞技场对手', kind: 'btn-outline',
+          onClick: () => { sendBoardToArena(g, 'opponent', { name: g.displayName || `${heroName(g.hero)} · 第${g.day}天镜像` }); },
+        },
         onUse ? { label: '就用它', kind: 'btn-gold', onClick: async () => { const ok = await onUse(); return ok ? undefined : false; } } : null,
       ].filter(Boolean),
     });
@@ -3681,8 +3902,127 @@
     }
   }
 
+  // ════════════════ 四模块融合路由与跨模块桥接 ════════════════
+  const APP_MODULES = ['planner', 'arena', 'reports', 'advisor'];
+  const MODULE_SUBTITLES = {
+    planner: '编排台：这里的种子与对手设置从下一局开始生效',
+    arena: '竞技场：秒算 100 场胜率曲线，或进游戏原生 3D 连播真打',
+    reports: '复盘书：逐日复盘阵容、伤害防御曲线与因果拓扑，支持离线下载',
+    advisor: '实时伴生：实时同步当前对局、野怪胜率、背包摘要与候选增益预览',
+  };
+  const moduleRegistry = new Map();
+  let activeModule = 'planner';
+  const pendingArenaQueue = [];
+
+  function registerModule(name, hooks) {
+    if (!APP_MODULES.includes(name) || !hooks) return;
+    moduleRegistry.set(name, hooks);
+    if (name === 'arena' && pendingArenaQueue.length && typeof hooks.receiveBoard === 'function') {
+      const batch = pendingArenaQueue.splice(0, pendingArenaQueue.length);
+      for (const item of batch) {
+        try { hooks.receiveBoard(item.boardLike, item.role, item.meta); } catch { /* 忽略队列回放异常 */ }
+      }
+    }
+  }
+
+  function buildCleanHash(mod, opts = {}) {
+    const qs = new URLSearchParams();
+    if (mod && mod !== 'planner') qs.set('tab', mod);
+    if (mod === 'reports' && opts.runId) qs.set('runId', opts.runId);
+    const s = qs.toString();
+    return s ? `#${s}` : '';
+  }
+
+  function switchAppModule(mod, opts = {}) {
+    const target = APP_MODULES.includes(mod) ? mod : 'planner';
+    const prev = activeModule;
+    if (prev !== target) {
+      const prevHooks = moduleRegistry.get(prev);
+      if (prevHooks && typeof prevHooks.onLeave === 'function') {
+        try { prevHooks.onLeave(); } catch { /* 忽略模块离开钩子异常 */ }
+      }
+    }
+    activeModule = target;
+
+    document.querySelectorAll('#appNav .app-nav-btn').forEach((btn) => {
+      const on = btn.dataset.mod === target;
+      btn.classList.toggle('active', on);
+      if (on) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    });
+    for (const m of APP_MODULES) {
+      const el = $(`mod-${m}`);
+      if (el) el.classList.toggle('active', m === target);
+    }
+    const sub = $('topbarSubtitle');
+    if (sub && MODULE_SUBTITLES[target]) sub.textContent = MODULE_SUBTITLES[target];
+    const modEnvBtn = $('btnModEnv');
+    if (modEnvBtn) modEnvBtn.classList.toggle('mod-env-secondary', target !== 'planner');
+
+    if (!opts.skipHash) {
+      const nextHash = buildCleanHash(target, opts);
+      const nextUrl = window.location.pathname + window.location.search + nextHash;
+      if (window.location.hash !== nextHash) {
+        try { history.replaceState(null, '', nextUrl); } catch { /* 忽略 history 限制 */ }
+      }
+    }
+
+    if (!opts.silent && state.token) {
+      const hooks = moduleRegistry.get(target);
+      if (hooks && typeof hooks.onEnter === 'function') {
+        try { hooks.onEnter(opts); } catch (err) { showError(err, '切换模块失败'); }
+      }
+    }
+  }
+
+  function sendBoardToArena(boardLike, role = 'opponent', meta = {}) {
+    if (!boardLike) return;
+    const payload = deepClone(boardLike);
+    const hooks = moduleRegistry.get('arena');
+    if (hooks && typeof hooks.receiveBoard === 'function') {
+      hooks.receiveBoard(payload, role, meta);
+    } else {
+      pendingArenaQueue.push({ boardLike: payload, role, meta });
+    }
+    switchAppModule('arena', { fromExternal: true });
+  }
+
+  function parseHashRoute(rawHash) {
+    const clean = String(rawHash || window.location.hash || '').replace(/^#/, '');
+    const out = { ticket: null, tab: null, runId: null, lineup: null };
+    if (!clean) return out;
+    const params = new URLSearchParams(clean);
+    const tk = params.get('ticket');
+    if (tk) out.ticket = tk;
+    const tab = (params.get('tab') || '').trim().toLowerCase();
+    if (APP_MODULES.includes(tab)) out.tab = tab;
+    const runId = (params.get('runId') || '').trim();
+    if (runId && /^[A-Za-z0-9_\-]{1,96}$/.test(runId)) out.runId = runId;
+    const lineup = (params.get('lineup') || '').trim();
+    if (lineup && /^[A-Za-z0-9_\-]{1,64}$/.test(lineup)) out.lineup = lineup;
+    return out;
+  }
+
+  function applyHashRoute(route, opts = {}) {
+    if (!route) return;
+    if (route.tab && route.tab !== 'planner') {
+      switchAppModule(route.tab, { runId: route.runId || undefined, skipHash: !!opts.skipHash });
+      return;
+    }
+    if (route.lineup) {
+      switchAppModule('planner', { skipHash: !!opts.skipHash });
+      openLineupFromLink(route.lineup);
+      return;
+    }
+    if (route.tab === 'planner') {
+      switchAppModule('planner', { skipHash: !!opts.skipHash });
+    } else if (opts.ensureActive) {
+      switchAppModule(activeModule, { skipHash: true });
+    }
+  }
+
   // ════════════════ 启动 ════════════════
-  async function enterApp() {
+  async function enterApp(routeHint = null) {
     showApp();
     renderEditor();
     try {
@@ -3699,12 +4039,25 @@
     ensureFinderInit();
     renderExportSources();
     syncSeedInputFromRules(true);
+    for (const hooks of moduleRegistry.values()) {
+      try { if (hooks && typeof hooks.onAuthReady === 'function') hooks.onAuthReady(); } catch { /* 忽略模块就绪回调异常 */ }
+    }
+    if (routeHint && (routeHint.tab || routeHint.lineup)) {
+      applyHashRoute(routeHint);
+    } else {
+      switchAppModule(activeModule, { skipHash: true });
+    }
   }
 
   function bindStatic() {
     $('loginForm').addEventListener('submit', onLoginSubmit);
     $('btnLogout').addEventListener('click', logout);
     $('btnModEnv').addEventListener('click', openModEnvModal);
+    document.querySelectorAll('#appNav .app-nav-btn').forEach((b) => {
+      b.addEventListener('click', () => switchAppModule(b.dataset.mod));
+    });
+    const exBtn = $('gsExcludedHeroesEdit');
+    if (exBtn) exBtn.addEventListener('click', openExcludedHeroesModal);
     document.querySelectorAll('.tab-btn').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
     $('gsSeedEdit').addEventListener('click', () => { switchTab('seeds'); setTimeout(() => { $('seedInput').focus(); $('seedInput').select(); }, 30); });
     $('gsOppReset').addEventListener('click', resetOpponentsToRandom);
@@ -3728,7 +4081,6 @@
     $('btnFindStart').addEventListener('click', () => startFinder(null));
     $('btnFindStop').addEventListener('click', stopFinder);
 
-
     $('btnExport').addEventListener('click', doExport);
     $('btnImportPreview').addEventListener('click', doImportPreview);
     $('importInput').addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) doImportPreview(); });
@@ -3739,60 +4091,104 @@
       if (state.editor && state.editor.dirty && state.token) { ev.preventDefault(); ev.returnValue = ''; }
     });
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshContextQuietly(false); });
-    // 已经开着编排台时，游戏里再点「去网页详细编辑」可能只改了地址栏的 #ticket=…，页面不会重新加载
+    // 已经开着工作台时，游戏里再点打开可能只改了地址栏的 #ticket=…&tab=…&runId=…，页面不会重新加载
     window.addEventListener('hashchange', async () => {
-      const mm = /[#&]ticket=([^&]+)/.exec(window.location.hash || '');
-      if (!mm) return;
-      const wantLineup = readHashLineup();
-      history.replaceState(null, '', window.location.pathname + window.location.search);
-      let tk = mm[1];
-      try { tk = decodeURIComponent(tk); } catch { /* 保持原样 */ }
-      if (await exchangeTicket(tk)) {
-        state.unauthorizedShown = false;
-        await enterApp(); // 同一账号时页面里没保存的编辑会保留；换了账号会自动清空
-        if (wantLineup) openLineupFromLink(wantLineup);
-        toast('已用游戏里的登录刷新');
-      } else if (!state.token) {
-        showAuth('这个打开链接已经失效（每个链接只能用一次，2 分钟内有效）。请回到游戏里再点一次「去网页详细编辑」。', 'warn');
+      const route = parseHashRoute(window.location.hash);
+      if (route.ticket) {
+        const cleanHash = buildCleanHash(route.tab || activeModule, { runId: route.runId });
+        history.replaceState(null, '', window.location.pathname + window.location.search + cleanHash);
+        if (await exchangeTicket(route.ticket)) {
+          state.unauthorizedShown = false;
+          await enterApp(route); // 同一账号时页面里没保存的编辑会保留；换了账号会自动清空
+          toast('已用游戏里的登录刷新');
+        } else if (!state.token) {
+          showAuth('这个打开链接已经失效（每个链接只能用一次，2 分钟内有效）。请回到游戏里再点一次重新打开。', 'warn');
+        }
+        return;
+      }
+      if (state.token && (route.tab || route.lineup || route.runId)) {
+        applyHashRoute(route, { skipHash: true });
       }
     });
     window.addEventListener('focus', () => refreshContextQuietly(false));
   }
 
-  /** 游戏里「去网页改」会带上 #ticket=…&lineup=方案ID，登录后直接打开那个方案。 */
-  function readHashLineup() {
-    const mm = /[#&]lineup=([A-Za-z0-9_\-]{1,64})/.exec(window.location.hash || '');
-    return mm ? mm[1] : null;
-  }
   function openLineupFromLink(id) {
     switchTab('lineups');
     if (state.lineups.some((l) => l.lineupId === id)) openLineup(id);
     else toast('要打开的方案已经不在了（可能已经删掉）', 'warn');
   }
 
+  let pendingBootRoute = null;
   async function boot() {
     bindStatic();
-    const wantLineup = readHashLineup();
-    const m = /[#&]ticket=([^&]+)/.exec(window.location.hash || '');
-    if (m) {
+    const route = parseHashRoute(window.location.hash);
+    pendingBootRoute = route;
+    if (route.ticket) {
       // 立刻从地址栏抹掉一次性票据，防止被历史记录 / 截图带走
-      history.replaceState(null, '', window.location.pathname + window.location.search);
-      let ticket = m[1];
-      try { ticket = decodeURIComponent(ticket); } catch { /* 保持原样 */ }
-      const ok = await exchangeTicket(ticket);
+      const cleanHash = buildCleanHash(route.tab || 'planner', { runId: route.runId });
+      history.replaceState(null, '', window.location.pathname + window.location.search + cleanHash);
+      const ok = await exchangeTicket(route.ticket);
       if (!ok) {
         if (state.token) {
           toast('这个打开链接已经用过或过期了，先沿用这个页面原来的登录', 'warn', 6000);
         } else {
-          showAuth('这个打开链接已经失效（每个链接只能用一次，2 分钟内有效）。请回到游戏里再点一次「去网页详细编辑」。', 'warn');
+          showAuth('这个打开链接已经失效（每个链接只能用一次，2 分钟内有效）。请回到游戏里重新打开。', 'warn');
           return;
         }
       }
     }
     if (!state.token) { showAuth(); return; }
-    await enterApp();
-    if (wantLineup) openLineupFromLink(wantLineup);
+    await enterApp(route);
   }
 
-  boot();
+  // 暴露给 arena.js / reports.js / advisor.js 的轻量稳定桥接对象
+  window.BazaarPlanner = {
+    API_BASE,
+    state,
+    TIERS,
+    TIER_ZH,
+    ENCH_ZH,
+    SIZE_W,
+    $,
+    h,
+    clear,
+    deepClone,
+    clamp,
+    toast,
+    showError,
+    openModal,
+    confirmDialog,
+    copyText,
+    heroName,
+    tierZh,
+    fmtTime,
+    fmtDays,
+    debounce,
+    apiPlanner: api,
+    apiRoot,
+    getToken: () => state.token,
+    getAuthHeaders,
+    handleUnauthorized,
+    ensureCards,
+    describeCards,
+    findSocketCatalog,
+    socketEffectKind,
+    socketEffectIcon,
+    socketEffectDisplayName,
+    extractShareCodeFromText,
+    registerModule,
+    switchAppModule,
+    getActiveModule: () => activeModule,
+    sendBoardToArena,
+    refreshContextQuietly,
+    getPendingBootRoute: () => pendingBootRoute,
+  };
+
+  // 等待紧随其后加载的 arena.js / reports.js / advisor.js 注册完模块钩子再启动
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => { boot(); }, { once: true });
+  } else {
+    setTimeout(() => { boot(); }, 0);
+  }
 })();

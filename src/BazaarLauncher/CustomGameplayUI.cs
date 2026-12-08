@@ -489,7 +489,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                 "tournament" => UiTab.Tournament,
                 "workshop" or "mods" or "mod" => UiTab.Workshop,
                 "social" or "multiplayer" => UiTab.Social,
-                "performance" or "perf" => UiTab.Performance,
+                "performance" or "perf" or "experience" or "qol" => UiTab.Performance,
                 _ => UiTab.Normal,
             };
         }
@@ -775,6 +775,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                             _normalDirty = false;
                             _normalEditSeq++;
                             Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(_normalRules.SpecialModeId, _normalRules.PresetId);
+                            Modules.QoLConvenienceModule.Instance?.RefreshHeroExcludeVisuals();
                         }
                     }
                     if (catResp.Ok && meResp.Ok)
@@ -2485,5 +2486,140 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         }
         catch { }
         return "Vanessa";
+    }
+
+    // ── 随机英雄排除名单（供 QoLConvenienceModule 主大厅英雄排除与体验页签读写同步） ──
+
+    internal bool IsModalPanelOpen => _isOpen || _showPreRunPrompt || SpIsPopupOpen();
+
+    internal IReadOnlyList<string> GetExcludedRandomHeroesSnapshot()
+    {
+        _normalRules.EnsureCollections();
+        return _normalRules.ExcludedRandomHeroes.ToArray();
+    }
+
+    internal bool IsHeroExcludedFromRandom(string heroId)
+    {
+        if (string.IsNullOrWhiteSpace(heroId)) return false;
+        _normalRules.EnsureCollections();
+        string norm = heroId.Trim();
+        for (int i = 0; i < _normalRules.ExcludedRandomHeroes.Count; i++)
+        {
+            if (string.Equals(_normalRules.ExcludedRandomHeroes[i], norm, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal bool ToggleHeroExcludedFromRandom(string heroId)
+    {
+        if (string.IsNullOrWhiteSpace(heroId)) return false;
+        _normalRules.EnsureCollections();
+        string norm = heroId.Trim();
+        if (string.Equals(norm, "Common", StringComparison.OrdinalIgnoreCase)) return false;
+
+        int existingIdx = -1;
+        for (int i = 0; i < _normalRules.ExcludedRandomHeroes.Count; i++)
+        {
+            if (string.Equals(_normalRules.ExcludedRandomHeroes[i], norm, StringComparison.OrdinalIgnoreCase))
+            {
+                existingIdx = i;
+                break;
+            }
+        }
+
+        bool nowExcluded;
+        if (existingIdx >= 0)
+        {
+            _normalRules.ExcludedRandomHeroes.RemoveAt(existingIdx);
+            nowExcluded = false;
+        }
+        else
+        {
+            _normalRules.ExcludedRandomHeroes.Add(norm);
+            nowExcluded = true;
+        }
+
+        _normalRules.NormalizeExcludedRandomHeroesInPlace();
+        _normalEditSeq++;
+        _rulesVersion++;
+        string zh = FormatHeroZh(norm);
+        ShowToastBanner(nowExcluded
+            ? $"已将「{zh}」加入随机英雄排除名单（正在同步服务端）"
+            : $"已恢复「{zh}」参与随机英雄抽取（正在同步服务端）", isError: false, seconds: 2.6f);
+
+        PersistExcludedRandomHeroesAsync(_normalRules.Clone());
+        Modules.QoLConvenienceModule.Instance?.RefreshHeroExcludeVisuals();
+        if (_isOpen && _activeTab == UiTab.Performance)
+        {
+            RefreshPerformanceTabFull();
+        }
+        return nowExcluded;
+    }
+
+    internal void ClearExcludedRandomHeroes()
+    {
+        _normalRules.EnsureCollections();
+        if (_normalRules.ExcludedRandomHeroes.Count == 0)
+        {
+            ShowToastBanner("当前没有被排除的随机英雄", isError: false, seconds: 2.0f);
+            return;
+        }
+        _normalRules.ExcludedRandomHeroes.Clear();
+        _normalEditSeq++;
+        _rulesVersion++;
+        ShowToastBanner("已清空随机英雄排除名单（正在同步服务端）", isError: false, seconds: 2.5f);
+        PersistExcludedRandomHeroesAsync(_normalRules.Clone());
+        Modules.QoLConvenienceModule.Instance?.RefreshHeroExcludeVisuals();
+        if (_isOpen && _activeTab == UiTab.Performance)
+        {
+            RefreshPerformanceTabFull();
+        }
+    }
+
+    private void PersistExcludedRandomHeroesAsync(CustomRunRuleSet snapshot)
+    {
+        if (snapshot == null) return;
+        snapshot.NormalizeBounds();
+        int capturedSeq = _normalEditSeq;
+        Task.Run(async () =>
+        {
+            try
+            {
+                await NameAuth.EnsureAccountIdentityAsync().ConfigureAwait(false);
+                var resp = await NameAuth.PutJsonAsync("/custom-rules/me", snapshot).ConfigureAwait(false);
+                var saved = resp.Ok ? TryDeserializeRules(resp.Body) : null;
+                _pendingUpdates.Enqueue(() =>
+                {
+                    if (resp.Ok)
+                    {
+                        if (saved != null && _normalEditSeq == capturedSeq)
+                        {
+                            _normalRules = saved;
+                            _normalRules.NormalizeBounds();
+                            _normalBuf.SyncFromRules(_normalRules);
+                        }
+                        Modules.QoLConvenienceModule.Instance?.RefreshHeroExcludeVisuals();
+                        if (_isOpen && _activeTab == UiTab.Performance)
+                        {
+                            RefreshPerformanceTabFull();
+                        }
+                    }
+                    else
+                    {
+                        SetStatus("随机英雄排除名单同步失败：" + Truncate(resp.Error, 64), isError: true);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                _pendingUpdates.Enqueue(() =>
+                {
+                    SetStatus("随机英雄排除名单同步异常：" + Truncate(ex.Message, 64), isError: true);
+                });
+            }
+        });
     }
 }

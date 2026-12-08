@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -8,19 +9,40 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using BazaarCore.Data;
+using BazaarCore.Engine;
+using BazaarCore.Models;
+using BazaarCore.Runtime;
+using BazaarCore.Tests.TestInfrastructure;
+using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
+using BazaarGameShared.Infra.Commands;
+using BazaarGameShared.Infra.Messages;
+using BazaarGameShared.Infra.Messages.GameSimEvents;
 using BazaarServer.Accounts;
+using BazaarServer.Advisor;
+using BazaarServer.Arena;
+using BazaarServer.Data;
+using BazaarServer.Endpoints;
 using BazaarServer.Game;
+using BazaarServer.Mods;
+using BazaarServer.Planner;
+using BazaarServer.Protocol;
+using BazaarServer.Reports;
 using BazaarServer.Storage;
 using BazaarServer.TempoNet;
+using BazaarServer.Tournament;
+using MessagePack;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace BazaarCore.Tests;
@@ -451,6 +473,629 @@ public sealed class AndroidCompatServerTests
         {
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
             try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    // =========================================================================
+    // 阶段四新增：安卓双端同步专项测试（/bz-enter & /bz-server 前缀 + Guid(D/N) + Bearer/X-Planner-Session）
+    // =========================================================================
+
+    private sealed class FullAndroidFusionHost : IAsyncDisposable
+    {
+        public string TempDir { get; }
+        public Persistence Db { get; }
+        public AccountStore Accounts { get; }
+        public PlayerRuleStore RuleStore { get; }
+        public SessionStore Sessions { get; }
+        public CardPool Pool { get; }
+        public GameDataRepository Repo => SharedGameDataFixture.Shared.Repo;
+        public EventSeedFinderService SeedFinder { get; }
+        public WebApplication App { get; }
+        public HttpClient Http { get; }
+
+        private readonly List<string> _trackedSids = new();
+
+        private FullAndroidFusionHost(
+            string tempDir, Persistence db, AccountStore accounts, PlayerRuleStore ruleStore,
+            SessionStore sessions, CardPool pool, EventSeedFinderService seedFinder,
+            WebApplication app, HttpClient http)
+        {
+            TempDir = tempDir;
+            Db = db;
+            Accounts = accounts;
+            RuleStore = ruleStore;
+            Sessions = sessions;
+            Pool = pool;
+            SeedFinder = seedFinder;
+            App = app;
+            Http = http;
+        }
+
+        public static async Task<FullAndroidFusionHost> StartAsync()
+        {
+            var fx = SharedGameDataFixture.Shared;
+            string tempDir = Path.Combine(Path.GetTempPath(), "bazaar_android_fusion_" + Guid.NewGuid().ToString("N"));
+            string modsDir = Path.Combine(tempDir, "mods");
+            string stateDir = Path.Combine(tempDir, "state");
+            Directory.CreateDirectory(modsDir);
+            Directory.CreateDirectory(stateDir);
+
+            var db = new Persistence(Path.Combine(stateDir, "bazaar.db"));
+            var pool = fx.CreateIsolatedCardPool();
+            var monsters = fx.CreateMonstersCopy();
+            var modHost = new ServerModHost(fx.Repo, fx.DataDir, stateDir, fx.CreateValidCardIdsCopy(), modsRootOverride: modsDir);
+            var communityMods = new CommunityModStore(modHost, stateDir);
+            var monsterStore = new MonsterPoolStore(monsters, modHost.ActiveRepository);
+            modHost.BindPools(pool, monsterStore);
+            var runtimeSnapshots = new ServerRuntimeSnapshotProvider(modHost, pool);
+
+            var accounts = new AccountStore(db);
+            var ruleStore = new PlayerRuleStore(db, modHost);
+            var sessions = new SessionStore();
+            var lobbies = new LobbyStore();
+            var ghosts = new PvpGhostPool();
+            var plannerSessions = new PlannerSessionStore();
+            var lineupStore = new GhostLineupStore(db, ruleStore, modHost.BaseRepository, pool, monsterStore, runtimeSnapshots, modHost, communityMods);
+            var blueprintService = new RunBlueprintService(db, ruleStore, sessions, modHost, communityMods, pool, monsterStore, runtimeSnapshots);
+            var seedFinder = new EventSeedFinderService(modHost, pool, monsterStore, runtimeSnapshots);
+            var advisor = new AdvisorService(sessions, modHost, pool, monsterStore, runtimeSnapshots);
+            var arenaSessions = new ArenaSessionStore();
+            var arenaService = new ArenaDuelService(arenaSessions, db, sessions, ruleStore, lineupStore, blueprintService, modHost, pool, monsterStore, runtimeSnapshots, communityMods);
+
+            var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Services.AddSingleton(db);
+            builder.Services.AddSingleton(accounts);
+            builder.Services.AddSingleton(ruleStore);
+            builder.Services.AddSingleton(sessions);
+            builder.Services.AddSingleton(lobbies);
+            builder.Services.AddSingleton(modHost);
+            builder.Services.AddSingleton(communityMods);
+            builder.Services.AddSingleton<GameDataRepository>(modHost.BaseRepository);
+            builder.Services.AddSingleton(pool);
+            builder.Services.AddSingleton(monsterStore);
+            builder.Services.AddTransient<List<BazaarServer.Data.MonsterTemplate>>(sp =>
+                sp.GetRequiredService<MonsterPoolStore>().SnapshotList());
+            builder.Services.AddSingleton(runtimeSnapshots);
+            builder.Services.AddTransient<OverlayLocalizationStore>(sp =>
+                sp.GetRequiredService<ServerRuntimeSnapshotProvider>().Current.Localization);
+            builder.Services.AddTransient<LevelUpTable>(sp =>
+                sp.GetRequiredService<ServerRuntimeSnapshotProvider>().Current.LevelUpTable);
+            builder.Services.AddTransient<GameModeConfig>(sp =>
+                sp.GetRequiredService<ServerRuntimeSnapshotProvider>().Current.GameModeConfig);
+            builder.Services.AddTransient<CardArchetypeIndex>(sp =>
+                sp.GetRequiredService<ServerRuntimeSnapshotProvider>().Current.ArchetypeIndex);
+            builder.Services.AddSingleton(ghosts);
+            builder.Services.AddSingleton(plannerSessions);
+            builder.Services.AddSingleton(lineupStore);
+            builder.Services.AddSingleton(blueprintService);
+            builder.Services.AddSingleton(seedFinder);
+            builder.Services.AddSingleton(advisor);
+            builder.Services.AddSingleton(arenaSessions);
+            builder.Services.AddSingleton(arenaService);
+
+            var app = builder.Build();
+            BazaarStaticDataPipeline.UseBazaarRoutePrefixStrip(app);
+            app.UseRouting();
+
+            TempoNetEndpoints.Map(app);
+            GameServerEndpoints.Map(app);
+            CustomRuleEndpoints.Map(app, ruleStore, accounts, () => runtimeSnapshots.Current.CatalogDto, sessions, db);
+            app.MapPlannerEndpoints();
+            app.MapAdvisorEndpoints();
+            app.MapRunReportEndpoints();
+            app.MapArenaEndpoints();
+
+            await app.StartAsync();
+            var http = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+            return new FullAndroidFusionHost(tempDir, db, accounts, ruleStore, sessions, pool, seedFinder, app, http);
+        }
+
+        public async Task<(string MobileBearer, string PlannerSession, AccountStore.Account Account)> MobileLoginAndIssuePlannerSessionAsync(string username, string email)
+        {
+            var loginResp = await Http.PostAsJsonAsync("/bz-enter/api/auth/login/user", new
+            {
+                Email = email,
+                Password = Sha256Hex("android-pass-2026"),
+            });
+            loginResp.EnsureSuccessStatusCode();
+            string bearer = JsonNode.Parse(await loginResp.Content.ReadAsStringAsync())!["AccessToken"]!.GetValue<string>();
+            Assert.Equal(3, bearer.Split('.').Length);
+
+            var acc = Accounts.FindByUsername(username);
+            Assert.NotNull(acc);
+
+            // 通过安卓游戏 Bearer 换取一次性 web-ticket 并兑换为手机浏览器 X-Planner-Session
+            using var ticketReq = new HttpRequestMessage(HttpMethod.Post, "/bz-server/api/planner/web-ticket");
+            ticketReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            using var ticketResp = await Http.SendAsync(ticketReq);
+            ticketResp.EnsureSuccessStatusCode();
+            string ticket = JsonNode.Parse(await ticketResp.Content.ReadAsStringAsync())!["ticket"]!.GetValue<string>();
+
+            using var exResp = await Http.PostAsJsonAsync("/bz-server/api/planner/web-ticket/exchange", new { ticket });
+            exResp.EnsureSuccessStatusCode();
+            var exJson = JsonNode.Parse(await exResp.Content.ReadAsStringAsync())!;
+            string plnSession = exJson["token"]!.GetValue<string>();
+            Assert.StartsWith("pln_", plnSession);
+
+            // 校验 Guid("D") 与 Guid("N") 双向互通一致性
+            string returnedAccId = exJson["accountId"]!.GetValue<string>();
+            Assert.True(
+                string.Equals(returnedAccId, acc!.AccountId.ToString("D"), StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(returnedAccId, acc.AccountId.ToString("N"), StringComparison.OrdinalIgnoreCase));
+
+            return (bearer, plnSession, acc);
+        }
+
+        public async Task<(string Sid, long Rid, INetMessage Message)> StartAndroidSessionAsync(
+            string bearer, EHero hero, EPlayMode playMode = EPlayMode.Ranked)
+        {
+            var init = new InitializeRunCommand
+            {
+                PlayMode = playMode,
+                SelectedHero = hero,
+                GameModeId = Pool.DefaultGameModeId,
+            };
+            byte[] payload = MessagePackSerializer.Serialize<INetCommand>(init, Codec.Options);
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/bz-server/sessions")
+            {
+                Content = new ByteArrayContent(payload),
+            };
+            req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+
+            using var resp = await Http.SendAsync(req);
+            resp.EnsureSuccessStatusCode();
+            string sid = resp.Headers.GetValues("sid").First();
+            long rid = long.Parse(resp.Headers.GetValues("rid").First(), CultureInfo.InvariantCulture);
+            var msg = MessagePackSerializer.Deserialize<INetMessage>(await resp.Content.ReadAsByteArrayAsync(), Codec.Options);
+            if (!ArenaSessionStore.IsArenaSid(sid))
+                _trackedSids.Add(sid);
+            return (sid, rid, msg);
+        }
+
+        public async Task<(HttpStatusCode Status, long Rid, INetMessage? Message)> SendAndroidCommandAsync(
+            string bearer, string sid, long rid, INetCommand command)
+        {
+            byte[] payload = MessagePackSerializer.Serialize<INetCommand>(command, Codec.Options);
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/bz-server/commands")
+            {
+                Content = new ByteArrayContent(payload),
+            };
+            req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            req.Headers.TryAddWithoutValidation("sid", sid);
+            req.Headers.TryAddWithoutValidation("rid", rid.ToString(CultureInfo.InvariantCulture));
+
+            using var resp = await Http.SendAsync(req);
+            long respRid = resp.Headers.TryGetValues("rid", out var rids) && long.TryParse(rids.First(), out long parsed) ? parsed : rid;
+            byte[] body = await resp.Content.ReadAsByteArrayAsync();
+            INetMessage? msg = resp.IsSuccessStatusCode && body.Length > 0
+                ? MessagePackSerializer.Deserialize<INetMessage>(body, Codec.Options)
+                : null;
+            return (resp.StatusCode, respRid, msg);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            GameServerEndpoints.DrainDeferredPostResponsePersistence(5000);
+            foreach (string sid in _trackedSids)
+            {
+                try { SessionRegistry.Detach(sid); } catch { }
+                try { GameServerEndpoints.DetachRidCache(sid); } catch { }
+            }
+            Http.Dispose();
+            try { await App.StopAsync(); } catch { }
+            try { await App.DisposeAsync(); } catch { }
+            try { SeedFinder.Dispose(); } catch { }
+            try { Accounts.Dispose(); } catch { }
+            try { Db.Dispose(); } catch { }
+            SqliteConnection.ClearAllPools();
+            try { if (Directory.Exists(TempDir)) Directory.Delete(TempDir, recursive: true); } catch { }
+        }
+    }
+
+    private static CardTemplate PickAndroidWeapon(GameDataRepository repo, CardPool pool, string? excludeId = null)
+        => repo.AllItems.First(c =>
+            c.Id != excludeId &&
+            c.CardSize == CardSize.Small &&
+            pool.IsAssetValid(c.Id) &&
+            !(c.InternalName ?? "").Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase) &&
+            c.Tiers != null && c.Tiers.Values.Any(td =>
+                td.Attributes != null &&
+                td.Attributes.TryGetValue("CooldownMax", out double cd) && cd > 0 &&
+                td.Attributes.TryGetValue("DamageAmount", out double dmg) && dmg > 0));
+
+    [Fact]
+    public async Task AndroidPrefix_Arena3D_Gauntlet1v2_AndActiveRunDtoPreserved_DualAuth()
+    {
+        await using var host = await FullAndroidFusionHost.StartAsync();
+        var (bearer, plnSession, acc) = await host.MobileLoginAndIssuePlannerSessionAsync("andarena", "andarena@bazaar.local");
+
+        var w1 = PickAndroidWeapon(host.Repo, host.Pool);
+        var w2 = PickAndroidWeapon(host.Repo, host.Pool, excludeId: w1.Id);
+
+        // 1. 安卓端经 /bz-server/sessions 开启正常排位局，校验 /bz-enter/api/PlayerProfiles/me 返回 PlayMode + Type 双字段
+        var (origSid, _, _) = await host.StartAndroidSessionAsync(bearer, EHero.Vanessa, EPlayMode.Ranked);
+        string origRunId = SessionRegistry.Get(origSid)!.Run.RunId;
+
+        async Task AssertActiveRunDtoRankedAsync()
+        {
+            using var profReq = new HttpRequestMessage(HttpMethod.Get, "/bz-enter/api/PlayerProfiles/me");
+            profReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            using var profResp = await host.Http.SendAsync(profReq);
+            Assert.Equal(HttpStatusCode.OK, profResp.StatusCode);
+            var activeRun = JsonNode.Parse(await profResp.Content.ReadAsStringAsync())!["ActiveRun"]!;
+            Assert.NotNull(activeRun);
+            Assert.Equal((int)EPlayMode.Ranked, activeRun["PlayMode"]!.GetValue<int>());
+            Assert.Equal((int)EPlayMode.Ranked, activeRun["Type"]!.GetValue<int>());
+        }
+
+        await AssertActiveRunDtoRankedAsync();
+
+        // 2. 安卓手机浏览器携带 X-Planner-Session 经 /bz-server/api/arena/launch-3d 装载 1v2 车轮连播
+        var launchBody = new
+        {
+            sideA = new
+            {
+                name = "安卓主视角",
+                hero = "Vanessa",
+                day = 3,
+                level = 3,
+                healthMax = 800,
+                items = new[] { new { templateId = w1.Id, socket = 0, size = "Small", tier = "Gold" } },
+                skills = Array.Empty<object>(),
+            },
+            opponents = new object[]
+            {
+                new { name = "安卓靶子1", hero = "Dooley", day = 3, level = 3, healthMax = 500, items = new[] { new { templateId = w2.Id, socket = 0, size = "Small", tier = "Bronze" } }, skills = Array.Empty<object>() },
+                new { name = "安卓靶子2", hero = "Pygmalien", day = 3, level = 3, healthMax = 600, items = new[] { new { templateId = w2.Id, socket = 1, size = "Small", tier = "Silver" } }, skills = Array.Empty<object>() },
+            },
+        };
+
+        string arenaSid;
+        using (var req = new HttpRequestMessage(HttpMethod.Post, "/bz-server/api/arena/launch-3d")
+        {
+            Content = JsonContent.Create(launchBody),
+        })
+        {
+            req.Headers.TryAddWithoutValidation("X-Planner-Session", plnSession);
+            using var resp = await host.Http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var json = JsonNode.Parse(await resp.Content.ReadAsStringAsync())!;
+            arenaSid = json["arenaSid"]!.GetValue<string>();
+            Assert.StartsWith("arena_", arenaSid);
+            Assert.Equal(origRunId, json["preservedActiveRunId"]!.GetValue<string>());
+        }
+
+        // 3. 安卓 APK 经 /bz-server/sessions 进入 3D 竞技场 + 经 /bz-server/commands 连打 2 轮标准三段包
+        var (gotSid, rid, bootMsg) = await host.StartAndroidSessionAsync(bearer, EHero.Vanessa, EPlayMode.Ranked);
+        Assert.Equal(arenaSid, gotSid);
+        var bootAgg = Assert.IsType<NetMessageAggregate>(bootMsg);
+        var r1Dealt = bootAgg.Messages.OfType<NetMessageGameSim>().Single().Data.Events
+            .OfType<GameSimEventCardDealt>().First(e => e.Type == ECardType.PvpEncounter);
+
+        var (st1, rid1, m1) = await host.SendAndroidCommandAsync(bearer, arenaSid, rid, new SelectEncounterCommand { InstanceId = new InstanceId(r1Dealt.InstanceId) });
+        Assert.Equal(HttpStatusCode.OK, st1);
+        var agg1 = Assert.IsType<NetMessageAggregate>(m1);
+        Assert.Equal(3, agg1.Messages.Count);
+        Assert.IsType<NetMessageCombatSim>(agg1.Messages[1]);
+        var r2Dealt = Assert.IsType<NetMessageGameSim>(agg1.Messages[2]).Data.Events
+            .OfType<GameSimEventCardDealt>().First(e => e.Type == ECardType.PvpEncounter);
+
+        var (st2, _, m2) = await host.SendAndroidCommandAsync(bearer, arenaSid, rid1, new SelectEncounterCommand { InstanceId = new InstanceId(r2Dealt.InstanceId) });
+        Assert.Equal(HttpStatusCode.OK, st2);
+        var agg2 = Assert.IsType<NetMessageAggregate>(m2);
+        Assert.Equal(3, agg2.Messages.Count);
+        Assert.Single(Assert.IsType<NetMessageGameSim>(agg2.Messages[2]).Data.Events.OfType<GameSimEventRunCompleted>());
+
+        // 4. 竞技场退出后队列自动清空，/bz-enter/api/PlayerProfiles/me BuildActiveRunDto 原排位局（PlayMode + Type）100% 完好，且再次 /bz-server/sessions 恢复原局
+        using (var actReq = new HttpRequestMessage(HttpMethod.Get, "/bz-server/api/arena/active"))
+        {
+            actReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            using var actResp = await host.Http.SendAsync(actReq);
+            Assert.False(JsonNode.Parse(await actResp.Content.ReadAsStringAsync())!["active"]!.GetValue<bool>());
+        }
+
+        await AssertActiveRunDtoRankedAsync();
+
+        var (resumedSid, _, resumedMsg) = await host.StartAndroidSessionAsync(bearer, EHero.Vanessa, EPlayMode.Ranked);
+        Assert.False(ArenaSessionStore.IsArenaSid(resumedSid));
+        Assert.Equal(origRunId, Assert.IsType<NetMessageAggregate>(resumedMsg).Messages.OfType<NetMessageRunInitialized>().Single().RunId);
+        Assert.False(host.Db.LoadRunForAccount(origRunId, acc.AccountId.ToString("N"))!.IsEnded);
+    }
+
+    [Fact]
+    public async Task AndroidPrefix_OfflineHtmlReports_ListJsonAndDownload_GuidFormatsAndDualAuth()
+    {
+        await using var host = await FullAndroidFusionHost.StartAsync();
+        var (bearer, plnSession, acc) = await host.MobileLoginAndIssuePlannerSessionAsync("andreport", "andreport@bazaar.local");
+
+        var (sid, rid, _) = await host.StartAndroidSessionAsync(bearer, EHero.Vanessa, EPlayMode.Unranked);
+        var handle = SessionRegistry.Get(sid)!;
+        string runId = handle.Run.RunId;
+        var weaponTpl = PickAndroidWeapon(host.Repo, host.Pool);
+        var pveEnc = host.Repo.CardsById.Values.First(c =>
+            string.Equals(c.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(c.Id, out _) &&
+            !string.IsNullOrWhiteSpace(c.CombatantType?.MonsterTemplateId) &&
+            host.Repo.MonstersById.TryGetValue(c.CombatantType.MonsterTemplateId!, out var mt) &&
+            !MonsterPool.IsExcludedDevOrTestMonsterName(mt.InternalName));
+
+        var session = host.Sessions.Get(sid)!;
+        await session.Gate.WaitAsync();
+        try
+        {
+            var r = handle.Run;
+            r.Day = 1;
+            r.Hour = 3;
+            r.State = ERunState.Choice;
+            r.StartSelectionDone = true;
+            typeof(RunEngine).GetProperty(nameof(RunEngine.StartSelectionDone))!.SetValue(handle.Engine, true);
+            r.SelectionSet.Clear();
+            r.Cards.Clear();
+            r.HandGrid.Cards.Clear();
+
+            var core = new CardInstance(weaponTpl, CardTier.Gold, null, "and_w1") { StartSlot = 2 };
+            var entry = new RunState.CardEntry
+            {
+                InstanceId = "and_w1",
+                TemplateId = Guid.Parse(weaponTpl.Id),
+                Type = ECardType.Item,
+                Size = ShopEngine.ParseSize(weaponTpl.Size),
+                Tier = ETier.Gold,
+                Owner = ECombatantId.Player,
+                Section = EInventorySection.Hand,
+                Socket = EContainerSocketId.Socket_2,
+                State = ECardState.Alive,
+                CoreCard = core,
+            };
+            r.SyncEntryFromCoreCardAndDiff(entry, host.Repo.GameMode.StandardPrices, emitAuraRefreshEvent: false);
+            r.Cards["and_w1"] = entry;
+            r.HandGrid.TryPlaceOrShift(core, 2);
+
+            r.Cards["and_pve_1"] = new RunState.CardEntry
+            {
+                InstanceId = "and_pve_1",
+                TemplateId = Guid.Parse(pveEnc.Id),
+                Type = ECardType.CombatEncounter,
+                Size = ECardSize.Medium,
+                Tier = ETier.Bronze,
+                Owner = null,
+                State = ECardState.Alive,
+            };
+            r.SelectionSet.Add("and_pve_1");
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        var (fStatus, _, _) = await host.SendAndroidCommandAsync(bearer, sid, rid, new SelectEncounterCommand { InstanceId = new InstanceId("and_pve_1") });
+        Assert.Equal(HttpStatusCode.OK, fStatus);
+        GameServerEndpoints.DrainDeferredPostResponsePersistence(5000);
+        host.Db.FlushAllPending();
+
+        // 验证 Guid("D") 与 Guid("N") 均可查到同一条记录
+        Assert.NotNull(host.Db.LoadRunForAccount(runId, acc.AccountId.ToString("D")));
+        Assert.NotNull(host.Db.LoadRunForAccount(runId, acc.AccountId.ToString("N")));
+
+        // 1. /bz-server/api/runs/reports/mine（X-Planner-Session）
+        using (var req = new HttpRequestMessage(HttpMethod.Get, "/bz-server/api/runs/reports/mine?limit=30"))
+        {
+            req.Headers.TryAddWithoutValidation("X-Planner-Session", plnSession);
+            using var resp = await host.Http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var runs = JsonNode.Parse(await resp.Content.ReadAsStringAsync())!["runs"]!.AsArray();
+            Assert.Contains(runs, r => r!["runId"]!.GetValue<string>() == runId && r["daysRecorded"]!.GetValue<int>() >= 1);
+        }
+
+        // 2. /bz-enter/api/runs/{runId}/report（Bearer）
+        using (var req = new HttpRequestMessage(HttpMethod.Get, $"/bz-enter/api/runs/{runId}/report"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            using var resp = await host.Http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var rep = JsonNode.Parse(await resp.Content.ReadAsStringAsync())!;
+            Assert.Equal(runId, rep["runId"]!.GetValue<string>());
+            Assert.NotEmpty(rep["days"]!.AsArray());
+        }
+
+        // 3. /bz-server/api/runs/{runId}/report.html?download=1（X-Planner-Session）
+        using (var req = new HttpRequestMessage(HttpMethod.Get, $"/bz-server/api/runs/{runId}/report.html?download=1"))
+        {
+            req.Headers.TryAddWithoutValidation("X-Planner-Session", plnSession);
+            using var resp = await host.Http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal("attachment", resp.Content.Headers.ContentDisposition?.DispositionType);
+            string html = await resp.Content.ReadAsStringAsync();
+            Assert.True(Encoding.UTF8.GetByteCount(html) >= 50 * 1024);
+            Assert.Empty(Regex.Matches(html, @"https?://", RegexOptions.IgnoreCase));
+            Assert.Contains("BZR1:", html, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task AndroidPrefix_RandomHeroStartSession_FollowsExcludedRandomHeroes()
+    {
+        await using var host = await FullAndroidFusionHost.StartAsync();
+        var (bearer, plnSession, _) = await host.MobileLoginAndIssuePlannerSessionAsync("andrand", "andrand@bazaar.local");
+
+        var excludeAllButPyg = HeroNames.PlayableHeroes
+            .Where(h => !string.Equals(h, "Pygmalien", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        // 通过手机浏览器 /bz-server/api/planner/apply-rules 写入排除名单（X-Planner-Session 鉴权）
+        using (var req = new HttpRequestMessage(HttpMethod.Post, "/bz-server/api/planner/apply-rules")
+        {
+            Content = JsonContent.Create(new { excludedRandomHeroes = excludeAllButPyg }),
+        })
+        {
+            req.Headers.TryAddWithoutValidation("X-Planner-Session", plnSession);
+            using var resp = await host.Http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        // 安卓客户端经 /bz-server/sessions 以 EHero.Common 连续 10 次开局，100% 抽中 Pygmalien
+        for (int i = 0; i < 10; i++)
+        {
+            var (sid, rid, bootMsg) = await host.StartAndroidSessionAsync(bearer, EHero.Common, EPlayMode.Unranked);
+            var sync = Assert.IsType<NetMessageAggregate>(bootMsg).Messages.OfType<NetMessageGameStateSync>().Single();
+            Assert.Equal(EHero.Pygmalien, sync.Data.Player.Hero);
+            var (abSt, _, _) = await host.SendAndroidCommandAsync(bearer, sid, rid, new AbandonRunCommand());
+            Assert.Equal(HttpStatusCode.OK, abSt);
+        }
+    }
+
+    [Fact]
+    public async Task AndroidBrowser_PlannerStaticAssets_AndAdvisorRestSsePreview_WorkUnderPrefixes()
+    {
+        await using var host = await FullAndroidFusionHost.StartAsync();
+        var (bearer, plnSession, _) = await host.MobileLoginAndIssuePlannerSessionAsync("andweb", "andweb@bazaar.local");
+
+        // 1. 安卓手机浏览器静态资源（直连 /planner/ 与代理前缀 /bz-server/planner/）全部 200 OK
+        string[] staticPaths =
+        {
+            "/planner/",
+            "/planner/index.html",
+            "/planner/fusion.css",
+            "/planner/arena.js",
+            "/planner/reports.js",
+            "/planner/advisor.js",
+            "/bz-server/planner/",
+            "/bz-server/planner/index.html",
+            "/bz-server/planner/fusion.css",
+            "/bz-server/planner/arena.js",
+            "/bz-server/planner/reports.js",
+            "/bz-server/planner/advisor.js",
+        };
+        foreach (string path in staticPaths)
+        {
+            using var resp = await host.Http.GetAsync(path);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            string body = await resp.Content.ReadAsStringAsync();
+            Assert.False(string.IsNullOrWhiteSpace(body), $"静态资源 {path} 不应为空");
+            if (path.EndsWith("/", StringComparison.Ordinal) || path.EndsWith("index.html", StringComparison.Ordinal))
+            {
+                Assert.DoesNotContain("{{ASSET_PREFIX}}", body, StringComparison.Ordinal);
+                Assert.Contains("fusion.css", body, StringComparison.Ordinal);
+                Assert.Contains("arena.js", body, StringComparison.Ordinal);
+                Assert.Contains("reports.js", body, StringComparison.Ordinal);
+                Assert.Contains("advisor.js", body, StringComparison.Ordinal);
+            }
+        }
+
+        // 2. 开启活跃局并放置手牌与商店候选，校验 /bz-server/api/advisor/state、/preview、/events SSE
+        var (sid, _, _) = await host.StartAndroidSessionAsync(bearer, EHero.Vanessa, EPlayMode.Unranked);
+        var handle = SessionRegistry.Get(sid)!;
+        string runId = handle.Run.RunId;
+        var w1 = PickAndroidWeapon(host.Repo, host.Pool);
+        var w2 = PickAndroidWeapon(host.Repo, host.Pool, excludeId: w1.Id);
+
+        var session = host.Sessions.Get(sid)!;
+        await session.Gate.WaitAsync();
+        try
+        {
+            var r = handle.Run;
+            r.Day = 2;
+            r.Hour = 2;
+            r.State = ERunState.Encounter;
+            r.UnlockedSlots = 0b00_1111_1111;
+            r.HandGrid.UnlockedMask = r.UnlockedSlots;
+            r.SelectionSet.Clear();
+            r.Cards.Clear();
+            r.HandGrid.Cards.Clear();
+
+            var core1 = new CardInstance(w1, CardTier.Silver, null, "and_adv_1") { StartSlot = 2 };
+            var e1 = new RunState.CardEntry
+            {
+                InstanceId = "and_adv_1",
+                TemplateId = Guid.Parse(w1.Id),
+                Type = ECardType.Item,
+                Size = ShopEngine.ParseSize(w1.Size),
+                Tier = ETier.Silver,
+                Owner = ECombatantId.Player,
+                Section = EInventorySection.Hand,
+                Socket = EContainerSocketId.Socket_2,
+                State = ECardState.Alive,
+                CoreCard = core1,
+            };
+            r.SyncEntryFromCoreCardAndDiff(e1, host.Repo.GameMode.StandardPrices, emitAuraRefreshEvent: false);
+            r.Cards["and_adv_1"] = e1;
+            r.HandGrid.TryPlaceOrShift(core1, 2);
+
+            var coreCand = new CardInstance(w2, CardTier.Silver, null, "and_cand_1");
+            r.Cards["and_cand_1"] = new RunState.CardEntry
+            {
+                InstanceId = "and_cand_1",
+                TemplateId = Guid.Parse(w2.Id),
+                Type = ECardType.Item,
+                Size = ShopEngine.ParseSize(w2.Size),
+                Tier = ETier.Silver,
+                Owner = null,
+                State = ECardState.Alive,
+                CoreCard = coreCand,
+                Attributes = { [ECardAttributeType.BuyPrice] = 5 },
+            };
+            r.SelectionSet.Add("and_cand_1");
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        // /bz-server/api/advisor/state（X-Planner-Session）
+        using (var req = new HttpRequestMessage(HttpMethod.Get, "/bz-server/api/advisor/state"))
+        {
+            req.Headers.TryAddWithoutValidation("X-Planner-Session", plnSession);
+            using var resp = await host.Http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var st = JsonNode.Parse(await resp.Content.ReadAsStringAsync())!;
+            Assert.True(st["hasActiveRun"]!.GetValue<bool>());
+            Assert.Equal(runId, st["runId"]!.GetValue<string>());
+            Assert.True(st["board"]!["totalDamageCurve"]!.AsArray().Count >= 20);
+        }
+
+        // /bz-server/api/advisor/preview（X-Planner-Session）
+        using (var req = new HttpRequestMessage(HttpMethod.Post, "/bz-server/api/advisor/preview")
+        {
+            Content = JsonContent.Create(new { candidateInstanceId = "and_cand_1", candidateType = "ShopItem", horizonSec = 30 }),
+        })
+        {
+            req.Headers.TryAddWithoutValidation("X-Planner-Session", plnSession);
+            using var resp = await host.Http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var pv = JsonNode.Parse(await resp.Content.ReadAsStringAsync())!;
+            Assert.True(pv["ok"]!.GetValue<bool>());
+            Assert.True(pv["previewTotalDamageCurve"]!.AsArray().Count >= 20);
+            Assert.True(pv["deltaDamage"]!.GetValue<double>() > 0);
+        }
+
+        // /bz-server/api/advisor/events SSE（同时验证 X-Planner-Session 与 Bearer）
+        foreach (var (hdrName, hdrVal) in new[] { ("X-Planner-Session", plnSession), ("Authorization", $"Bearer {bearer}") })
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var req = new HttpRequestMessage(HttpMethod.Get, "/bz-server/api/advisor/events");
+            req.Headers.TryAddWithoutValidation(hdrName, hdrVal);
+            using var resp = await host.Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal("text/event-stream", resp.Content.Headers.ContentType?.MediaType);
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            string? evName = null;
+            string? dataLine = null;
+            while (!cts.IsCancellationRequested)
+            {
+                string? line = await reader.ReadLineAsync(cts.Token);
+                if (line == null) break;
+                if (line.StartsWith("event:", StringComparison.Ordinal)) evName = line["event:".Length..].Trim();
+                else if (line.StartsWith("data:", StringComparison.Ordinal)) dataLine = line["data:".Length..].Trim();
+                else if (line.Length == 0 && !string.IsNullOrEmpty(dataLine)) break;
+            }
+            Assert.Equal("state", evName);
+            Assert.Equal(runId, JsonNode.Parse(dataLine!)!["runId"]!.GetValue<string>());
         }
     }
 }

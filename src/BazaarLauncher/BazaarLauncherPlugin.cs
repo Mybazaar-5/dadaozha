@@ -15,7 +15,7 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "15.7.4")]
+[BepInPlugin(Guid, "BazaarLauncher", "15.8.0")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
@@ -33,6 +33,56 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
     internal static ConfigEntry<string> DumpDir;
     internal static ConfigEntry<bool> FastForwardFirstFight;
     internal static ConfigEntry<bool> FastForwardUserExplicitlySet;
+    internal static ConfigEntry<int> RememberCombatSpeed;
+    internal static ConfigEntry<int> OutOfCombatSpeedMultiplier;
+
+    // 8 项独立可控、实时热生效的「视听减负」开关
+    internal static ConfigEntry<bool> AutoSkipPvePostCombat;
+    internal static ConfigEntry<bool> MuteIdleVoice;
+    internal static ConfigEntry<bool> SkipTinyWorldFlash;
+    internal static ConfigEntry<bool> SkipPvpVsIntro;
+    internal static ConfigEntry<bool> SkipBoardRevealEffect;
+    internal static ConfigEntry<bool> FastChestOpening;
+    internal static ConfigEntry<bool> QuickSurrenderButton;
+    internal static ConfigEntry<bool> HeroRandomExclude;
+
+    // 局内军师 HUD 配置（供 Wave 2 CombatAdvisorHudModule 直接读取并由「体验与性能」卡片统一绑定）
+    internal static ConfigEntry<bool> AdvisorHudEnabled;
+    internal static ConfigEntry<bool> AdvisorShowMonsterWinRate;
+    internal static ConfigEntry<bool> AdvisorShowStashDigest;
+    internal static ConfigEntry<bool> AdvisorShowCurvePanel;
+    internal static ConfigEntry<bool> AdvisorShowHoverPreviewCurve;
+    internal static ConfigEntry<bool> AdvisorShowTooltipTriggerChain;
+    internal static ConfigEntry<string> AdvisorToggleHotkey;
+    internal static ConfigEntry<float> AdvisorPanelOpacity;
+    internal static ConfigEntry<int> AdvisorFontSizeMode;
+    internal static ConfigEntry<bool> AdvisorCurveLogScale;
+    internal static ConfigEntry<int> AdvisorCurveWindowSeconds;
+    internal static ConfigEntry<float> AdvisorMonsterBadgeOffsetX;
+    internal static ConfigEntry<float> AdvisorMonsterBadgeOffsetY;
+    internal static ConfigEntry<float> AdvisorStashDigestOffsetX;
+    internal static ConfigEntry<float> AdvisorStashDigestOffsetY;
+    internal static ConfigEntry<float> AdvisorCurvePanelOffsetX;
+    internal static ConfigEntry<float> AdvisorCurvePanelOffsetY;
+    private static int _advisorHudConfigVersion;
+    internal static int AdvisorHudConfigVersion => System.Threading.Volatile.Read(ref _advisorHudConfigVersion);
+
+    internal static void NotifyAdvisorHudConfigChanged()
+    {
+        System.Threading.Interlocked.Increment(ref _advisorHudConfigVersion);
+        try { AdvisorHudEnabled?.ConfigFile?.Save(); } catch { }
+    }
+
+    internal static void ResetAdvisorHudOffsets()
+    {
+        if (AdvisorMonsterBadgeOffsetX != null) AdvisorMonsterBadgeOffsetX.Value = 0f;
+        if (AdvisorMonsterBadgeOffsetY != null) AdvisorMonsterBadgeOffsetY.Value = 0f;
+        if (AdvisorStashDigestOffsetX != null) AdvisorStashDigestOffsetX.Value = 0f;
+        if (AdvisorStashDigestOffsetY != null) AdvisorStashDigestOffsetY.Value = 0f;
+        if (AdvisorCurvePanelOffsetX != null) AdvisorCurvePanelOffsetX.Value = 0f;
+        if (AdvisorCurvePanelOffsetY != null) AdvisorCurvePanelOffsetY.Value = 0f;
+        NotifyAdvisorHudConfigChanged();
+    }
     internal static ConfigEntry<int> MaxForegroundFps;
     internal static ConfigEntry<bool> AlignFramePacingToDisplay;
     internal static ConfigEntry<int> MenuFpsLimit;
@@ -105,6 +155,9 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             : false;
 
         Host.RegisterAndLoad(new CombatSyncModule());
+        Host.RegisterAndLoad(new QoLConvenienceModule());
+        Host.RegisterAndLoad(new CombatAdvisorHudModule());
+        Host.RegisterAndLoad(new ArenaAndReportBridgeModule());
         Host.RegisterAndLoad(new CompatGameSimModule(), enabledOverride: compatSelfHealingOverride);
         Host.RegisterAndLoad(new CompatHintEnchantModule(), enabledOverride: compatSelfHealingOverride);
         Host.RegisterAndLoad(new CompatEncounterAssetModule(), enabledOverride: compatSelfHealingOverride);
@@ -124,7 +177,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.7.4");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.8.0");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
     }
@@ -160,6 +213,62 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             "首场战斗（Day 1）默认开启 3x 加速；在游戏选项中手动关闭后将同步记忆。");
         FastForwardUserExplicitlySet = Config.Bind("Combat", "FastForwardUserExplicitlySet", false,
             "内部标记：玩家是否已在游戏选项中显式修改过首战加速开关。");
+        RememberCombatSpeed = Config.Bind("Combat", "RememberCombatSpeed", 0,
+            "记住战斗倍速（0 = 每次按默认/首战规则重置，1 / 2 / 3 / 5 = 记住指定倍速并在每场开战自动应用；开启记忆后点击战斗倍速芯片会自动更新）。");
+
+        OutOfCombatSpeedMultiplier = Config.Bind("QoL", "OutOfCombatSpeedMultiplier", 1,
+            "局外非战斗过场精细加速倍率（1 / 2 / 4 / 6；商店/选事件/拖拽/Tooltip/Picker 等待输入期间恒为 1x，仅在过场/发牌/新的一天演出期间按需提速）。");
+        AutoSkipPvePostCombat = Config.Bind("QoL", "AutoSkipPvePostCombat", false,
+            "PvE 战后自动触发继续/SKIP（仅限 PvE 非终局；主动点击回放或战后详情将立即取消当次自动跳过）。");
+        MuteIdleVoice = Config.Bind("QoL", "MuteIdleVoice", false,
+            "STFU 屏蔽闲置语音：拦截英雄/商人闲置发呆计时与自动闲聊播报。");
+        SkipTinyWorldFlash = Config.Bind("QoL", "SkipTinyWorldFlash", false,
+            "跳过十天票微缩世界跃迁刺眼白闪转场（仅匹配微缩世界跃迁，不影响其他必要转场）。");
+        SkipPvpVsIntro = Config.Bind("QoL", "SkipPvpVsIntro", false,
+            "跳过/极速快进 PvP VS 过场动画，直接进入战斗就绪。");
+        SkipBoardRevealEffect = Config.Bind("QoL", "SkipBoardRevealEffect", false,
+            "移除棋盘发牌与揭幕冗余特效，卡牌与棋盘即时可见无残留遮罩。");
+        FastChestOpening = Config.Bind("QoL", "FastChestOpening", false,
+            "快速开箱：安全缩放开箱动画延迟与杠杆等待，奖励结算零异常。");
+        QuickSurrenderButton = Config.Bind("QoL", "QuickSurrenderButton", false,
+            "启用局内快捷投降入口（带二次确认防误触，确认后安全走官方放弃对局链路）。");
+        HeroRandomExclude = Config.Bind("QoL", "HeroRandomExclude", true,
+            "在主大厅英雄选择界面支持右键/紧凑角标排除随机英雄，并与服务端 ExcludedRandomHeroes 同步。");
+
+        AdvisorHudEnabled = Config.Bind("AdvisorHud", "Enabled", true,
+            "局内军师 HUD 总开关（控制野怪胜率徽标、背包摘要、伤害/防御曲线、悬停预览曲线与 Tooltip 触发链）。");
+        AdvisorShowMonsterWinRate = Config.Bind("AdvisorHud", "ShowMonsterWinRate", true,
+            "显示野怪三选一战前胜率徽标（支持 + 追加采样、开背包自动淡出与战后冻结回顾）。");
+        AdvisorShowStashDigest = Config.Bind("AdvisorHud", "ShowStashDigest", true,
+            "背包关闭时在背包锚点旁显示实时摘要条（装配线拆解/加密货币估值/持有任务/包裹商人提醒）。");
+        AdvisorShowCurvePanel = Config.Bind("AdvisorHud", "ShowCurvePanel", true,
+            "显示左侧暗金伤害/防御曲线与斩杀线面板。");
+        AdvisorShowHoverPreviewCurve = Config.Bind("AdvisorHud", "ShowHoverPreviewCurve", true,
+            "悬停商店/技能/融合/附魔/事件候选时在曲线面板叠加第 4 条紫红预览曲线与差值。");
+        AdvisorShowTooltipTriggerChain = Config.Bind("AdvisorHud", "ShowTooltipTriggerChain", true,
+            "在原生卡牌 Tooltip 尾部追加 0-X 秒实战触发次数与主要充能/加速/减速联动摘要。");
+        AdvisorToggleHotkey = Config.Bind("AdvisorHud", "ToggleHotkey", "F6",
+            "展开/收起局内军师曲线面板的快捷键（如 F6 / F7 / Tab / None）。");
+        AdvisorPanelOpacity = Config.Bind("AdvisorHud", "PanelOpacity", 0.90f,
+            "局内军师曲线面板背景不透明度（0.30 - 1.00）。");
+        AdvisorFontSizeMode = Config.Bind("AdvisorHud", "FontSizeMode", 1,
+            "局内军师 HUD 字号档位（0 = 紧凑小字，1 = 标准，2 = 大字清晰）。");
+        AdvisorCurveLogScale = Config.Bind("AdvisorHud", "CurveLogScale", false,
+            "局内军师曲线纵轴是否默认采用对数（Log）刻度。");
+        AdvisorCurveWindowSeconds = Config.Bind("AdvisorHud", "CurveWindowSeconds", 30,
+            "局内军师曲线与 Tooltip 触发链默认观察时间窗口（秒，1-60）。");
+        AdvisorMonsterBadgeOffsetX = Config.Bind("AdvisorHud", "MonsterBadgeOffsetX", 0f,
+            "野怪胜率徽标自定义拖拽 X 偏移（像素）。");
+        AdvisorMonsterBadgeOffsetY = Config.Bind("AdvisorHud", "MonsterBadgeOffsetY", 0f,
+            "野怪胜率徽标自定义拖拽 Y 偏移（像素）。");
+        AdvisorStashDigestOffsetX = Config.Bind("AdvisorHud", "StashDigestOffsetX", 0f,
+            "背包摘要条自定义拖拽 X 偏移（像素）。");
+        AdvisorStashDigestOffsetY = Config.Bind("AdvisorHud", "StashDigestOffsetY", 0f,
+            "背包摘要条自定义拖拽 Y 偏移（像素）。");
+        AdvisorCurvePanelOffsetX = Config.Bind("AdvisorHud", "CurvePanelOffsetX", 0f,
+            "军师曲线面板自定义拖拽 X 偏移（像素）。");
+        AdvisorCurvePanelOffsetY = Config.Bind("AdvisorHud", "CurvePanelOffsetY", 0f,
+            "军师曲线面板自定义拖拽 Y 偏移（像素）。");
 
         MaxForegroundFps = Config.Bind("Performance", "MaxForegroundFps", 0,
             "前台游玩帧率上限（0 = 自动对齐显示器刷新率并开启硬件 VSync 消除 3:2 抖动；也可手动指定 60/120/144 等刷新率整数倍）。");

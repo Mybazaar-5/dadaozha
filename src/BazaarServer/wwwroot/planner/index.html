@@ -3,9 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <link rel="icon" type="image/png" href="{{ASSET_PREFIX}}icon.png" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>大盗扎 · 对手与种子编排台</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>大盗扎 · 编排与伴生工作台</title>
   <link rel="stylesheet" href="{{ASSET_PREFIX}}planner.css" />
+  <link rel="stylesheet" href="{{ASSET_PREFIX}}fusion.css" />
 </head>
 <body>
   <!-- ═════════ 登录页 ═════════ -->
@@ -14,8 +15,8 @@
       <div class="brand brand-lg">
         <div class="brand-emblem"><img src="{{ASSET_PREFIX}}icon.png" alt="大盗扎" /></div>
         <div class="brand-text">
-          <h1>大盗扎 · 对手与种子编排台</h1>
-          <p>安排每天晚上遇到谁 · 找想要的种子 · 一串码分享给朋友</p>
+          <h1>大盗扎 · 编排与伴生工作台</h1>
+          <p>对手与种子编排 · 竞技场速算/3D真打 · 复盘书 · 手机实时伴生</p>
         </div>
       </div>
 
@@ -53,10 +54,29 @@
       <div class="brand">
         <div class="brand-emblem"><img src="{{ASSET_PREFIX}}icon.png" alt="大盗扎" /></div>
         <div class="brand-text">
-          <h1>大盗扎 · 对手与种子编排台</h1>
-          <p>这里改的东西从你的<b>下一局</b>开始生效</p>
+          <h1>大盗扎 · 编排与伴生工作台</h1>
+          <p id="topbarSubtitle">编排台 · 竞技场 · 复盘书 · 实时伴生</p>
         </div>
       </div>
+      <nav class="app-nav" id="appNav" aria-label="主功能导航">
+        <button type="button" class="app-nav-btn active" data-mod="planner">
+          <span class="nav-ico" aria-hidden="true">🧭</span>
+          <span class="nav-lbl">编排台</span>
+        </button>
+        <button type="button" class="app-nav-btn" data-mod="arena">
+          <span class="nav-ico" aria-hidden="true">⚔</span>
+          <span class="nav-lbl">竞技场</span>
+        </button>
+        <button type="button" class="app-nav-btn" data-mod="reports">
+          <span class="nav-ico" aria-hidden="true">📖</span>
+          <span class="nav-lbl">复盘书</span>
+        </button>
+        <button type="button" class="app-nav-btn" data-mod="advisor">
+          <span class="nav-ico" aria-hidden="true">📊</span>
+          <span class="nav-lbl">实时伴生</span>
+          <span class="nav-dot hidden" id="navAdvisorDot" aria-hidden="true"></span>
+        </button>
+      </nav>
       <div class="topbar-actions">
         <button type="button" class="pill-btn" id="btnModEnv" title="选择编排时可以用哪些 Mod 的卡牌">
           <span class="pill-label">编排用 Mod</span><b id="modEnvLabel">原版</b><span class="caret">▾</span>
@@ -66,6 +86,8 @@
       </div>
     </header>
 
+    <!-- ═════════ 模块 1：编排台 ═════════ -->
+    <div class="app-module active" id="mod-planner">
     <!-- 下一局的设置（始终可见） -->
     <section class="game-strip" id="gameStrip">
       <div class="gs-title">下一局会这样开</div>
@@ -82,6 +104,11 @@
       <div class="gs-item">
         <span class="gs-label">玩法 Mod</span>
         <b class="gs-value" id="gsMods">原版</b>
+      </div>
+      <div class="gs-item">
+        <span class="gs-label">随机英雄排除</span>
+        <b class="gs-value off" id="gsExcludedHeroes">不排除</b>
+        <button type="button" class="btn btn-subtle btn-xs" id="gsExcludedHeroesEdit" title="勾选选随机英雄时不想随到的英雄">🎲 设置</button>
       </div>
       <div class="gs-run hidden" id="gsRun"></div>
     </section>
@@ -255,10 +282,23 @@
         </div>
       </section>
     </main>
+    </div>
+
+    <!-- ═════════ 模块 2：竞技场 ═════════ -->
+    <div class="app-module" id="mod-arena" aria-label="竞技场"></div>
+
+    <!-- ═════════ 模块 3：复盘书 ═════════ -->
+    <div class="app-module" id="mod-reports" aria-label="复盘书"></div>
+
+    <!-- ═════════ 模块 4：实时伴生 ═════════ -->
+    <div class="app-module" id="mod-advisor" aria-label="实时伴生"></div>
   </div>
 
   <div id="modalRoot"></div>
   <div class="toast-container" id="toastContainer" aria-live="polite"></div>
   <script src="{{ASSET_PREFIX}}planner.js"></script>
+  <script src="{{ASSET_PREFIX}}arena.js"></script>
+  <script src="{{ASSET_PREFIX}}reports.js"></script>
+  <script src="{{ASSET_PREFIX}}advisor.js"></script>
 </body>
 </html>

@@ -754,6 +754,20 @@ public static class CombatSimConverter
             EmitAttrIfChangedLazy(state, cardId, ref cu, ECardAttributeType.Heated, outHeated, ref hasUpdate);
             EmitAttrIfChangedLazy(state, cardId, ref cu, ECardAttributeType.Chilled, outChilled, ref hasUpdate);
 
+            // 战中被禁用/摧毁（如蕉霸 Eat You! 的 TActionCardDisable）的玩家常规卡在战斗收尾帧显式恢复为 ECardState.Alive，
+            // 避免进入 ReplayState / LootState 后客户端残留 Disabled 状态与禁用遮罩特效
+            if (!state.IsRuntimeTransformed && entry.Owner == ECombatantId.Player && state.PrevDestroyed)
+            {
+                cu ??= new CombatSimCardUpdate { CardInstanceId = cardId };
+                cu.State = new CombatSimCardStateUpdate
+                {
+                    PreviousValue = ECardState.Disabled,
+                    CurrentValue = ECardState.Alive,
+                };
+                state.PrevDestroyed = false;
+                hasUpdate = true;
+            }
+
             // 战中动态变形产物卡：仅收尾瞬态状态键并删除临时战中态键（临时变形将在 DespawnMessage 中销毁，永久变形由 DespawnMessage 权威落盘）
             if (state.IsRuntimeTransformed)
             {

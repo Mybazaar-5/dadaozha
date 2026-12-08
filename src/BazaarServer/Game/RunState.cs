@@ -141,6 +141,9 @@ public sealed class RunState
     public uint Hour { get; set; } = 1;
     public uint Victories { get; set; }
     public uint Defeats { get; set; }
+    /// <summary>本局已交手过的 PvP 对手英雄按天序记录（持久化至快照，用于防连续同英雄与单局英雄频次平滑）。</summary>
+    public List<string> RecentPvpOpponentHeroes { get; } = new();
+
     /// <summary>P0-16：本局已完成 PvP 结算的最高天数（覆盖胜/负/平局与托管结算，根治 BossRush/同步平局跨天循环）。</summary>
     public uint LastCompletedPvpDay { get; set; }
 
@@ -1082,7 +1085,7 @@ public sealed class RunState
         };
     }
 
-    /// <summary>汇总玩家当前已持有物品/技能的最高品质映射（TemplateId → CardTier），供 Wave 2 商店过滤低阶与满阶重复卡使用。</summary>
+    /// <summary>汇总玩家当前已持有物品/技能的最高品质映射（TemplateId → CardTier），供商店过滤非同级与满阶重复卡使用（覆盖手牌与储藏箱）。</summary>
     public Dictionary<string, CardTier> GetOwnedMaxTiers()
     {
         var owned = new Dictionary<string, CardTier>(StringComparer.OrdinalIgnoreCase);
@@ -1090,6 +1093,7 @@ public sealed class RunState
         {
             if (card.Owner != ECombatantId.Player) continue;
             if (card.Type is not (ECardType.Item or ECardType.Skill)) continue;
+            if (card.CoreCard is { IsDestroyed: true }) continue;
             string tplId = ResolveCoreTemplateId(card);
             var coreTier = ShopEngine.ToCoreTier(card.Tier);
             if (!owned.TryGetValue(tplId, out var existing) || coreTier > existing)
@@ -2515,7 +2519,8 @@ public sealed class RunState
 
         // 1. 品质（Tier）差分
         ETier newTier = MapCoreTier(core.Tier);
-        if (entry.Tier != newTier)
+        bool tierChanged = entry.Tier != newTier;
+        if (tierChanged)
         {
             entry.Tier = newTier;
             events.Add(new GameSimEventCardUpgraded(entry.InstanceId, newTier));
@@ -2664,7 +2669,7 @@ public sealed class RunState
                     HasAnyAttributeModifier(core, "BuyPrice") ||
                     core.BaseAttributes.GetValueOrDefault("BuyPrice", 0) > 0 ||
                     (!isFreeCandidate && entry.Owner == null && entry.Type is ECardType.Item or ECardType.Skill &&
-                     entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) == 0);
+                     (tierChanged || entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) == 0));
                 if (!hasExplicitBuyMod) continue;
             }
 

@@ -871,6 +871,12 @@ foreach ($f in $dllFiles) {
                 if (-not $typeMap.ContainsKey($full)) {
                     $typeMap[$full] = @{ Type = $t; Assembly = $f.Name }
                 }
+                if ($full.Contains('/')) {
+                    $clrFull = $full.Replace('/', '+')
+                    if (-not $typeMap.ContainsKey($clrFull)) {
+                        $typeMap[$clrFull] = @{ Type = $t; Assembly = $f.Name }
+                    }
+                }
                 if (-not $typeMap.ContainsKey($t.Name)) {
                     $typeMap[$t.Name] = @{ Type = $t; Assembly = $f.Name }
                 }

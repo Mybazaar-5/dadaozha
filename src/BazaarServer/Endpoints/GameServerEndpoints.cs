@@ -10,6 +10,7 @@ using BazaarGameShared.Infra.Commands;
 using BazaarGameShared.Infra.Messages;
 using BazaarGameShared.Infra.Messages.GameSimEvents;
 using BazaarServer.Accounts;
+using BazaarServer.Arena;
 using BazaarServer.Data;
 using BazaarServer.Game;
 using BazaarServer.Mods;
@@ -542,6 +543,76 @@ public static class GameServerEndpoints
                     || (init.TournamentSessionId.HasValue && init.TournamentSessionId.Value != Guid.Empty);
                 Guid tourneyTid = init.TournamentSessionId ?? Guid.Empty;
 
+                // 0. 极简 3D 竞技场零顶档路由（非锦标赛开局且账号已装载 3D 竞技场队列时激活）：
+                //    绝对不移除/不覆盖/不完结普通与排位活跃局，仅顺手把内存普通局安全落盘后直接返回 arena_ 独立会话。
+                if (!initIsTourney)
+                {
+                    var arenaStore = ctx.RequestServices.GetService<ArenaSessionStore>();
+                    var arenaService = ctx.RequestServices.GetService<ArenaDuelService>();
+                    if (arenaStore != null && arenaService != null &&
+                        arenaStore.TryActivateOrResume(accountIdKey, out var arena) && arena != null)
+                    {
+                        var existingNormal = sessions.GetByAccount(accountIdKey);
+                        if (existingNormal != null)
+                        {
+                            await existingNormal.Gate.WaitAsync(ctx.RequestAborted);
+                            try
+                            {
+                                var normalHandle = SessionRegistry.Get(existingNormal.Sid);
+                                if (normalHandle != null)
+                                {
+                                    try { db.FlushRunImmediate(normalHandle.Run.RunId, callerHoldsSessionGate: true); } catch { }
+                                }
+                            }
+                            finally
+                            {
+                                existingNormal.Gate.Release();
+                            }
+                        }
+
+                        byte[] arenaPayload;
+                        long arenaRid;
+                        long? arenaVisualRev;
+                        string arenaModHash;
+                        int arenaRound;
+                        int arenaTotalRounds;
+                        string arenaHero;
+
+                        await arena.Gate.WaitAsync(ctx.RequestAborted);
+                        try
+                        {
+                            var arenaPlayMode = init.PlayMode == EPlayMode.Tournament ? EPlayMode.Unranked : init.PlayMode;
+                            var (arenaMsg, arenaRun) = arenaService.BuildSessionBootstrapMessage(
+                                arena,
+                                init.GameModeId ?? pool.DefaultGameModeId,
+                                arenaPlayMode);
+                            arenaRid = ++arena.RequestId;
+                            arena.Touch(DateTime.UtcNow, ArenaSessionStore.DefaultTtl);
+                            arenaPayload = Codec.WriteMessage(arenaMsg);
+                            if (DebugDump.Enabled)
+                            {
+                                DebugDump.Write(arena.Sid, arenaRid, arenaPayload, arenaMsg);
+                            }
+                            arenaVisualRev = arenaRun.VisualBindingsRevision;
+                            arenaModHash = ComputeEffectiveModSetHashLocal(arenaRun.CustomRules?.SelectedModIds, modHost);
+                            arenaRound = arena.RoundIndex + 1;
+                            arenaTotalRounds = arena.TotalRounds;
+                            arenaHero = arenaRun.Hero.ToString();
+                        }
+                        finally
+                        {
+                            arena.Gate.Release();
+                        }
+
+                        log.LogInformation(
+                            "/sessions [ARENA-3D]: sid={sid} account={acc} hero={hero} round={round}/{total} preservedRunId={preserved}",
+                            arena.Sid, account.Username, arenaHero, arenaRound, arenaTotalRounds, arena.PreservedActiveRunId ?? "-");
+
+                        await WriteSerializedPayload(ctx, arenaPayload, arena.Sid, arenaRid, arenaVisualRev, arenaModHash);
+                        return;
+                    }
+                }
+
                 // P0-15 / P0-42：锦标赛请求先短持 L5a 采集只读成员权威快照（严格 L1 -> L5a 锁序）
                 var tourneyLobby = (initIsTourney && tourneyTid != Guid.Empty)
                     ? lobbies?.FindLobbyForRun(tourneyTid, accountIdKey)
@@ -786,15 +857,16 @@ public static class GameServerEndpoints
                     return;
                 }
 
-                // 2. 无可复用的活跃对局 → 开启全新对局
-                log.LogInformation("/sessions [NEW]: sid={sid} account={acc} hero={hero} mode={mode} special={spMode} tournament={tid}",
-                    session.Sid, account.Username, init.SelectedHero, init.PlayMode, desiredRules.SpecialModeId, init.TournamentSessionId);
+                // 2. 无可复用的活跃对局 → 开启全新对局（若为随机英雄 Common，则按 ExcludedRandomHeroes 规则在服务端权威抽角）
+                EHero effectiveHero = ResolveEffectiveStartHero(init.SelectedHero, desiredRules);
+                log.LogInformation("/sessions [NEW]: sid={sid} account={acc} requestedHero={reqHero} hero={hero} mode={mode} special={spMode} tournament={tid}",
+                    session.Sid, account.Username, init.SelectedHero, effectiveHero, init.PlayMode, desiredRules.SpecialModeId, init.TournamentSessionId);
 
                 var run = new RunState
                 {
                     RunId = session.RunId,
                     GameModeId = init.GameModeId ?? pool.DefaultGameModeId,
-                    Hero = init.SelectedHero,
+                    Hero = effectiveHero,
                     PlayMode = init.PlayMode,
                     AccountId = accountIdKey,
                     Username = account.Username,
@@ -862,6 +934,69 @@ public static class GameServerEndpoints
             ILogger<Program> log) =>
         {
             string sid = ctx.Request.Headers["sid"].ToString();
+
+            // 极简 3D 竞技场独立路由（arena_ 前缀）：三禁隔离，绝不写 runs / pvp_ghosts / 排行榜 / 生涯 / 观战帧
+            if (ArenaSessionStore.IsArenaSid(sid))
+            {
+                var arenaStore = ctx.RequestServices.GetService<ArenaSessionStore>();
+                var arenaService = ctx.RequestServices.GetService<ArenaDuelService>();
+                var arena = arenaStore?.GetBySid(sid);
+                if (arena == null || arenaService == null)
+                {
+                    ctx.Response.StatusCode = 410;
+                    return;
+                }
+
+                if (!TryValidateAccountBearerIfPresent(ctx, accounts, arena.AccountId, out var arenaBearerFailure))
+                {
+                    await WriteAuthFailureAsync(ctx, arenaBearerFailure!);
+                    return;
+                }
+
+                byte[] arenaBody = await ReadAll(ctx);
+                INetCommand arenaCmd;
+                try { arenaCmd = Codec.ReadCommand(arenaBody); }
+                catch (Exception ex)
+                {
+                    log.LogError(ex, "/commands [ARENA-3D]: 解码失败 sid={sid} ({n} bytes)", sid, arenaBody.Length);
+                    ctx.Response.StatusCode = 400;
+                    return;
+                }
+
+                string rawArenaRid = ctx.Request.Headers["rid"].ToString();
+                bool hasArenaReqRid = long.TryParse(rawArenaRid, out long arenaReqRid) && arenaReqRid >= 0;
+
+                byte[] arenaRespPayload;
+                long arenaRespRid;
+                long? arenaVisualRev;
+                string arenaModHash;
+
+                await arena.Gate.WaitAsync(ctx.RequestAborted);
+                try
+                {
+                    var (arenaReply, respRid, arenaRun) = arenaService.HandleCommand(arena, arenaCmd, hasArenaReqRid, arenaReqRid);
+                    arenaRespRid = respRid;
+                    arenaRespPayload = Codec.WriteMessage(arenaReply);
+                    if (DebugDump.Enabled)
+                    {
+                        DebugDump.Write(arena.Sid, arenaRespRid, arenaRespPayload, arenaReply);
+                    }
+                    arenaVisualRev = arenaRun?.VisualBindingsRevision;
+                    arenaModHash = ComputeEffectiveModSetHashLocal(arenaRun?.CustomRules?.SelectedModIds, modHost);
+                }
+                finally
+                {
+                    arena.Gate.Release();
+                }
+
+                log.LogInformation(
+                    "/commands [ARENA-3D]: sid={sid} cmd={cmd} round={round}/{total} completed={done} rid={rid}",
+                    sid, arenaCmd.GetType().Name, Math.Min(arena.RoundIndex + 1, Math.Max(1, arena.TotalRounds)), arena.TotalRounds, arena.IsCompleted, arenaRespRid);
+
+                await WriteSerializedPayload(ctx, arenaRespPayload, arena.Sid, arenaRespRid, arenaVisualRev, arenaModHash);
+                return;
+            }
+
             var session = sessions.Get(sid);
             if (session == null)
             {
@@ -1206,6 +1341,22 @@ public static class GameServerEndpoints
         app.MapDelete("/sessions", async (HttpContext ctx, SessionStore sessions, AccountStore accounts, Persistence db) =>
         {
             string sid = ctx.Request.Headers["sid"].ToString();
+
+            // 3D 竞技场会话清理：仅从 ArenaSessionStore 移除，绝不触碰普通/排位活跃局或数据库
+            if (ArenaSessionStore.IsArenaSid(sid))
+            {
+                var arenaStore = ctx.RequestServices.GetService<ArenaSessionStore>();
+                var arena = arenaStore?.GetBySid(sid);
+                if (!TryValidateAccountBearerIfPresent(ctx, accounts, arena?.AccountId, out var arenaDelBearerFailure))
+                {
+                    await WriteAuthFailureAsync(ctx, arenaDelBearerFailure!);
+                    return;
+                }
+                arenaStore?.RemoveBySid(sid);
+                ctx.Response.StatusCode = 200;
+                return;
+            }
+
             var session = sessions.Get(sid);
             if (!TryValidateSessionBearerIfPresent(ctx, accounts, session, out var bearerFailure))
             {
@@ -1779,6 +1930,42 @@ public static class GameServerEndpoints
     }
 
     /// <summary>
+    /// 解析开局最终生效英雄：当客户端选择随机英雄（<see cref="EHero.Common"/>）时，
+    /// 依据 <see cref="CustomRunRuleSet.ExcludedRandomHeroes"/> 过滤后权威随机抽取（全排除自动回退全部合法英雄）。
+    /// </summary>
+    public static EHero ResolveEffectiveStartHero(EHero selectedHero, CustomRunRuleSet? rules, Random? rng = null)
+    {
+        if (selectedHero != EHero.Common)
+            return selectedHero;
+
+        var eligible = rules != null
+            ? rules.GetEligibleRandomHeroes()
+            : CustomRunRuleSet.ResolveEligibleRandomHeroes(null);
+
+        var validHeroes = new List<EHero>(eligible.Count);
+        for (int i = 0; i < eligible.Count; i++)
+        {
+            if (Enum.TryParse<EHero>(eligible[i], ignoreCase: true, out var parsed) && parsed != EHero.Common)
+                validHeroes.Add(parsed);
+        }
+
+        if (validHeroes.Count == 0)
+        {
+            for (int i = 0; i < HeroNames.PlayableHeroes.Length; i++)
+            {
+                if (Enum.TryParse<EHero>(HeroNames.PlayableHeroes[i], ignoreCase: true, out var parsed) && parsed != EHero.Common)
+                    validHeroes.Add(parsed);
+            }
+        }
+
+        if (validHeroes.Count == 0)
+            return EHero.Vanessa;
+
+        var rand = rng ?? Random.Shared;
+        return validHeroes[rand.Next(validHeroes.Count)];
+    }
+
+    /// <summary>
     /// P0-5：校验 /commands 与 DELETE /sessions 请求中若携带 Authorization Bearer 头，则必须合法且与目标 session.AccountId 一致。
     /// 不带 Authorization 头的原生游戏协议客户端仅凭高熵 sid 放行以保持完全兼容。
     /// </summary>
@@ -1786,6 +1973,14 @@ public static class GameServerEndpoints
         HttpContext ctx,
         AccountStore accounts,
         Session? session,
+        out AccountAuthResolver.AuthResolution? failure)
+        => TryValidateAccountBearerIfPresent(ctx, accounts, session?.AccountId, out failure);
+
+    /// <summary>校验请求中可选 Authorization Bearer 令牌是否合法并与目标账号（支持有无横杠 GUID）匹配。</summary>
+    private static bool TryValidateAccountBearerIfPresent(
+        HttpContext ctx,
+        AccountStore accounts,
+        string? expectedAccountId,
         out AccountAuthResolver.AuthResolution? failure)
     {
         string authHeader = ctx.Request.Headers["Authorization"].ToString().Trim();
@@ -1807,17 +2002,20 @@ public static class GameServerEndpoints
             return false;
         }
 
-        if (session != null &&
-            !string.IsNullOrEmpty(session.AccountId) &&
-            !string.Equals(bearerAcc.AccountId.ToString("N"), session.AccountId, StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrEmpty(expectedAccountId))
         {
-            failure = new AccountAuthResolver.AuthResolution(
-                null,
-                AccountAuthResolver.AuthStrength.None,
-                StatusCodes.Status403Forbidden,
-                "SESSION_ACCOUNT_MISMATCH",
-                "登录账号与当前对局会话归属不一致，已拒绝操作。");
-            return false;
+            string expectedNorm = ArenaSessionStore.NormalizeAccountKey(expectedAccountId);
+            string bearerNorm = bearerAcc.AccountId.ToString("N");
+            if (!string.Equals(bearerNorm, expectedNorm, StringComparison.OrdinalIgnoreCase))
+            {
+                failure = new AccountAuthResolver.AuthResolution(
+                    null,
+                    AccountAuthResolver.AuthStrength.None,
+                    StatusCodes.Status403Forbidden,
+                    "SESSION_ACCOUNT_MISMATCH",
+                    "登录账号与当前对局会话归属不一致，已拒绝操作。");
+                return false;
+            }
         }
 
         failure = null;

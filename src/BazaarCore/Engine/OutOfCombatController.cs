@@ -995,7 +995,8 @@ public static class OutOfCombatController
                     // 跳过该卡紧随其后的关联扣金币动作，防止满格空扣金币。
                     if (failedSpawnCards != null
                         && failedSpawnCards.Contains(card)
-                        && string.Equals(ab.Action?.Type, "TActionPlayerModifyAttribute", StringComparison.Ordinal)
+                        && ab.Action != null
+                        && string.Equals(ab.Action.Type, "TActionPlayerModifyAttribute", StringComparison.Ordinal)
                         && string.Equals(ab.Action.Operation, "Subtract", StringComparison.OrdinalIgnoreCase)
                         && string.Equals(ab.Action.ResolvePlayerAttributeName(string.Empty), "Gold", StringComparison.OrdinalIgnoreCase))
                     {

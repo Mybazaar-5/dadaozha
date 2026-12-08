@@ -1324,14 +1324,15 @@ public static class SpawnQueryEngine
             return true;
         bool isSkill = string.Equals(tpl.Type, "Skill", StringComparison.OrdinalIgnoreCase);
         bool isItem = string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase);
-        // AllowPlayerDuplicates 仅豁免 Item；Skill 始终受 ownedLookup 约束（满阶 Diamond 禁重复，低阶不可降级刷新）
+        // AllowPlayerDuplicates 仅豁免 Item；Skill 始终受 ownedLookup 约束（满阶 Diamond 禁重复，已有未满阶仅允许同级融合升级）
         if (!isSkill && (!isItem || allowItemPlayerDup))
             return true;
         if (!ownedLookup.TryGetValue(tpl.Id, out var ownedTier))
             return true;
         if (ownedTier >= CardTier.Diamond)
             return false;
-        return ownedTier <= candidateTier;
+        // 严格同级限制：玩家已拥有的未满阶物品/技能，商店普通刷新只能生成完全相同品阶（仅四叶草等发牌后触发器可将货架同级卡升级）
+        return candidateTier == ownedTier;
     }
 
     private static List<CardTier> GetValidForcedTiersForCandidate(
@@ -1383,7 +1384,7 @@ public static class SpawnQueryEngine
                 var t = inheritSource.Tier;
                 if (downShift && t > CardTier.Bronze) t = (CardTier)((int)t - 1);
                 var clamped = ClampToSupportedTier(c, t);
-                if (ownedTier <= clamped)
+                if (clamped == ownedTier)
                     result.Add(c);
                 continue;
             }
@@ -1391,7 +1392,7 @@ public static class SpawnQueryEngine
             if (forceNative || ignoreTierTable)
             {
                 var nativeClamped = ClampToSupportedTier(c, c.DefaultTier);
-                if (ownedTier <= nativeClamped)
+                if (nativeClamped == ownedTier)
                     result.Add(c);
                 continue;
             }
@@ -1404,7 +1405,7 @@ public static class SpawnQueryEngine
                 if (weights[i] <= 0) continue;
                 var candTier = (CardTier)i;
                 var effective = ClampToSupportedTier(c, candTier < c.DefaultTier ? c.DefaultTier : candTier);
-                if (effective >= ownedTier)
+                if (effective == ownedTier)
                 {
                     anyDayTier = true;
                     break;
@@ -1447,7 +1448,7 @@ public static class SpawnQueryEngine
             if (weights[i] <= 0) continue;
             var candTier = (CardTier)i;
             var effective = ClampToSupportedTier(tpl, candTier < tpl.DefaultTier ? tpl.DefaultTier : candTier);
-            if (effective >= ownedTier)
+            if (effective == ownedTier)
             {
                 validSum += weights[i];
                 validTiers.Add((effective, weights[i]));

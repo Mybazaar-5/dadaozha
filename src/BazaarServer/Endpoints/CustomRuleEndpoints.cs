@@ -214,6 +214,12 @@ public static class CustomRuleEndpoints
                 }
                 if (!Has("ghostOpponentMode"))     incoming.GhostOpponentMode = current.GhostOpponentMode;
                 if (!Has("selectedGhostLineupId")) incoming.SelectedGhostLineupId = current.SelectedGhostLineupId;
+                if (!Has("excludedRandomHeroes"))
+                {
+                    incoming.ExcludedRandomHeroes = current.ExcludedRandomHeroes is { Count: > 0 }
+                        ? new List<string>(current.ExcludedRandomHeroes)
+                        : new List<string>();
+                }
 
                 // 老客户端在旧的整数种子框里填了新值 → 清空文本种子，让旧整数种子按旧行为生效
                 if (!Has("customSeedText") && incoming.FixedRunSeed is int legacy && legacy != 0 && legacy != current.FixedRunSeed)
@@ -295,6 +301,9 @@ public static class CustomRuleEndpoints
             next.CustomSeedText = current.CustomSeedText;
             next.GhostOpponentMode = current.GhostOpponentMode;
             next.SelectedGhostLineupId = current.SelectedGhostLineupId;
+            next.ExcludedRandomHeroes = current.ExcludedRandomHeroes is { Count: > 0 }
+                ? new List<string>(current.ExcludedRandomHeroes)
+                : new List<string>();
             next = next.CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
 
             var updated = store.Set(accountId, next);
@@ -383,6 +392,9 @@ public static class CustomRuleEndpoints
             next.CustomSeedText = current.CustomSeedText;
             next.GhostOpponentMode = current.GhostOpponentMode;
             next.SelectedGhostLineupId = current.SelectedGhostLineupId;
+            next.ExcludedRandomHeroes = current.ExcludedRandomHeroes is { Count: > 0 }
+                ? new List<string>(current.ExcludedRandomHeroes)
+                : new List<string>();
             next = next.CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
 
             var updated = store.Set(accountId, next);

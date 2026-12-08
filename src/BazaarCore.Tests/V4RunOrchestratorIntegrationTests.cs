@@ -644,7 +644,11 @@ public sealed class V4RunOrchestratorIntegrationTests
             .OrderBy(x => x.TemplateId).ThenBy(x => x.Tier).ThenBy(x => x.Item3)
             .ToList();
         Assert.Equal(expectedShelfSig, actualShelfSig);
-        Assert.Contains(afterLvlOut.Events, e => e is GameSimEventInterruptStateExited ixe && ixe.ExitedState == ERunState.LevelUp && ixe.IsInterrupt);
+        // 升级选技弹栈恢复商店时经 ExecutePostActionTransitionWithSplit 拆为首尾两包（PreSplitGameSim + SecondaryGameSimEvents），合并校验完整线缆事件流
+        var allAfterLvlEvents = (afterLvlOut.PreSplitGameSim?.Events ?? Enumerable.Empty<IGameSimEvent>())
+            .Concat(afterLvlOut.SecondaryGameSimEvents ?? afterLvlOut.Events)
+            .ToList();
+        Assert.Contains(allAfterLvlEvents, e => e is GameSimEventInterruptStateExited ixe && ixe.ExitedState == ERunState.LevelUp && ixe.IsInterrupt);
     }
 
     // ── 卖卡 OnSell 先触发后摘除 + 跨小时/跨天临时修饰清理与收入发放 ──
