@@ -670,6 +670,11 @@ public sealed class LobbyStore
         string? modeId = null,
         string? presetId = null)
     {
+        // 在清理旧房间成员身份前先校验锦标赛模式合法性，防止非法模式请求把房主误踢出原大厅
+        var requestedMode = ResolveRequestedMode(rules, modeId);
+        if (!TryValidateTournamentMode(requestedMode, out string? modeErr))
+            throw new ArgumentException(modeErr, nameof(modeId));
+
         string hostAid = host.AccountId.ToString("N");
         CleanupPreviousMembership(hostAid);
 
@@ -772,6 +777,10 @@ public sealed class LobbyStore
                 return new OperationResult(false, 409, "NOT_HOST", "仅房主可以修改房间规则。");
             if (lobby.HasStarted || lobby.CountdownStarted)
                 return new OperationResult(false, 409, "LOBBY_ALREADY_STARTED", "对局已开始，无法再修改房间规则。");
+
+            var requestedMode = ResolveRequestedMode(incomingRules, modeId, lobby.Rules?.SpecialModeId ?? ESpecialModeId.Standard);
+            if (!TryValidateTournamentMode(requestedMode, out string? modeErr))
+                return new OperationResult(false, 400, "UNSUPPORTED_TOURNAMENT_MODE", modeErr);
 
             ApplyNormalizedRulesLocked(
                 lobby,
@@ -1352,9 +1361,18 @@ public sealed class LobbyStore
         {
             string normalized = NormalizeAccountKey(accountId);
             var byMem = GetByMember(accountId) ?? (!string.IsNullOrEmpty(normalized) ? GetByMember(normalized) : null);
+            bool hasExplicitTid = tournamentSessionId.HasValue && tournamentSessionId.Value != Guid.Empty;
             if (byMem != null && !byMem.IsCancelled && byMem.HasStarted &&
-                (!tournamentSessionId.HasValue || tournamentSessionId.Value == Guid.Empty || byMem.TournamentSessionId == tournamentSessionId))
+                (!hasExplicitTid || byMem.TournamentSessionId == tournamentSessionId))
             {
+                // 未显式携带锦标赛会话 ID（普通单人局开局/查询）时，排除成员已完赛（HasFinishedRun == true）的旧大厅，
+                // 彻底防止锦标赛完赛后 30 分钟冷却期内开普通局被旧房规则劫持覆盖个人预设
+                if (!hasExplicitTid)
+                {
+                    var mem = FindMember(byMem, accountId);
+                    if (mem == null || mem.HasFinishedRun)
+                        return null;
+                }
                 return byMem;
             }
         }
@@ -2669,6 +2687,11 @@ public sealed class LobbyStore
         {
             normalized.SpecialModeId = ParseSpecialModeId(modeIdOverride.Trim(), normalized.SpecialModeId);
         }
+        // 纵深兜底校验：严禁与多人同步锦标赛冲突的玩法模式进入大厅规则
+        if (!TryValidateTournamentMode(normalized.SpecialModeId, out string? unsupportedModeErr))
+        {
+            throw new ArgumentException(unsupportedModeErr, nameof(modeIdOverride));
+        }
 
         if (allowUpdatePlayerCap)
         {
@@ -2703,15 +2726,53 @@ public sealed class LobbyStore
         lobby.PresetId = normalized.PresetId.ToString();
     }
 
-    public static ESpecialModeId ParseSpecialModeId(string raw, ESpecialModeId fallback = ESpecialModeId.Standard)
-        => raw.Trim().ToLowerInvariant() switch
+    /// <summary>判断指定玩法模式是否允许在多人锦标赛大厅中启用（禁用 SandboxLab / BossRush / DailyChallenge）。</summary>
+    public static bool IsTournamentAllowedMode(ESpecialModeId mode) =>
+        mode is not (ESpecialModeId.SandboxLab or ESpecialModeId.BossRush or ESpecialModeId.DailyChallenge);
+
+    /// <summary>校验锦标赛玩法模式合法性；若为不兼容模式返回明确中文错误说明。</summary>
+    public static bool TryValidateTournamentMode(ESpecialModeId mode, out string? errorMessageZh)
+    {
+        switch (mode)
         {
-            "standard" => ESpecialModeId.Standard,
+            case ESpecialModeId.SandboxLab:
+                errorMessageZh = "多人锦标赛不支持「沙盒构筑实验室」模式（沙盒允许自由发卡且禁用榜单，请改用单人沙盒模式）。";
+                return false;
+            case ESpecialModeId.BossRush:
+                errorMessageZh = "多人锦标赛不支持「Boss 车轮战」模式（Boss 车轮战与多人同步 PvP 节奏冲突，请改用单人模式）。";
+                return false;
+            case ESpecialModeId.DailyChallenge:
+                errorMessageZh = "多人锦标赛不支持「每日同种子挑战」模式（每日挑战仅限单人角逐当日榜单，请改用单人每日挑战）。";
+                return false;
+            default:
+                errorMessageZh = null;
+                return true;
+        }
+    }
+
+    /// <summary>结合规则对象与可选 modeId 覆写值，解析最终生效的玩法模式枚举。</summary>
+    public static ESpecialModeId ResolveRequestedMode(
+        CustomRunRuleSet? incomingRules,
+        string? modeIdOverride,
+        ESpecialModeId fallback = ESpecialModeId.Standard)
+    {
+        var baseMode = incomingRules != null && Enum.IsDefined(incomingRules.SpecialModeId)
+            ? incomingRules.SpecialModeId
+            : fallback;
+        return !string.IsNullOrWhiteSpace(modeIdOverride)
+            ? ParseSpecialModeId(modeIdOverride.Trim(), baseMode)
+            : baseMode;
+    }
+
+    public static ESpecialModeId ParseSpecialModeId(string raw, ESpecialModeId fallback = ESpecialModeId.Standard)
+        => raw.Trim().ToLowerInvariant().Replace("-", "_") switch
+        {
+            "standard" or "normal" or "classic" => ESpecialModeId.Standard,
             "endless" or "endless_tower" or "endlesstower" => ESpecialModeId.EndlessTower,
-            "cross_hero" or "crossheromayhem" => ESpecialModeId.CrossHeroMayhem,
+            "crosshero" or "cross_hero" or "crossheromayhem" or "cross_hero_mayhem" => ESpecialModeId.CrossHeroMayhem,
             "mutator" or "mutator_challenge" or "mutatorchallenge" => ESpecialModeId.MutatorChallenge,
             "daily" or "daily_challenge" or "dailychallenge" => ESpecialModeId.DailyChallenge,
-            "boss_rush" or "bossrush" => ESpecialModeId.BossRush,
+            "boss" or "boss_rush" or "bossrush" => ESpecialModeId.BossRush,
             "sandbox" or "sandbox_lab" or "sandboxlab" => ESpecialModeId.SandboxLab,
             _ => Enum.TryParse<ESpecialModeId>(raw, ignoreCase: true, out var parsed) ? parsed : fallback,
         };
@@ -2847,6 +2908,18 @@ public static class TournamentEndpoints
             if (!string.IsNullOrEmpty(password) && (password.Trim().Length < 4 || password.Trim().Length > 32))
                 return Results.Json(new { error = "房间密码长度必须在 4 到 32 位之间。", code = "INVALID_PASSWORD_LENGTH" }, Json, statusCode: 400);
 
+            var requestedMode = LobbyStore.ResolveRequestedMode(parsedRules, modeId);
+            if (!LobbyStore.TryValidateTournamentMode(requestedMode, out string? modeErr))
+            {
+                return Results.Json(new
+                {
+                    error = modeErr,
+                    messageZh = modeErr,
+                    code = "UNSUPPORTED_TOURNAMENT_MODE",
+                    modeId = requestedMode.ToString(),
+                }, Json, statusCode: 400);
+            }
+
             if (parsedRules == null && (!string.IsNullOrWhiteSpace(presetId) || !string.IsNullOrWhiteSpace(modeId) || mutatorIds is { Count: > 0 } || selectedModIds is { Count: > 0 }))
             {
                 var pEnum = !string.IsNullOrWhiteSpace(presetId) && Enum.TryParse<EGameModePreset>(presetId.Trim(), true, out var pe)
@@ -2943,7 +3016,7 @@ public static class TournamentEndpoints
                 modeId,
                 presetId);
             if (!updateRes.Ok)
-                return Results.Json(new { error = updateRes.MessageZh, code = updateRes.ErrorCode }, Json, statusCode: updateRes.StatusCode);
+                return Results.Json(new { error = updateRes.MessageZh, messageZh = updateRes.MessageZh, code = updateRes.ErrorCode }, Json, statusCode: updateRes.StatusCode);
             return Results.Json(CoordinatorLobbyDto(lobby), Json);
         });
 

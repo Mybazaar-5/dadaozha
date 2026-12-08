@@ -829,11 +829,13 @@ public static class GameServerEndpoints
                     catch { }
 
                     // D2-P1-04：紧前下发的 NetMessageGameStateSync 已携权威 Board = resumedRun.CurrentBoardId，跳过重复 BoardOverridden 避免撞客户端锁
+                    // 问题 3 修复：Resume 首包 GameStateSync.Cards 排除 ActiveEncounterCard（服务端仍完整保留），
+                    // 使客户端处理紧随其后的 StateTransitioned 时原生触发 EncounterPlacedEvent 正确挂出祭坛/奇遇顶栏肖像
                     var resumeEvents = RunSnapshotSerializer.BuildResumeEvents(resumedRun, stateSyncAlreadyCarriesBoard: true);
                     var resumeMsgs = new List<INetMessage>
                     {
                         resumedRun.BuildRunInitialized(),
-                        new NetMessageGameStateSync(resumedRun.BuildSnapshot()),
+                        new NetMessageGameStateSync(RunSnapshotSerializer.BuildResumeStateSyncSnapshot(resumedRun)),
                         new NetMessageGameSim(resumedRun.BuildFullGameSim(resumeEvents)),
                     };
 

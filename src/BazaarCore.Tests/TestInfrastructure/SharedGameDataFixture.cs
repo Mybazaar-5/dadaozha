@@ -113,7 +113,7 @@ public sealed class SharedGameDataFixture
         string zhPath = TestDataLocator.ResolveZhCnPath();
         string ghostDir = TestDataLocator.ResolveGhostPoolDir();
         string validIdsPath = TestDataLocator.ResolveValidCardIdsPath();
-        string modsRoot = TestDataLocator.ResolveModsRoot();
+        string modsRoot = MaterializeMergedTestModsRoot(repoRoot, mainRepoRoot);
 
         // 显式同时传入仓库 dbPath 与非空仓库 zhPath，彻底阻断 Steam 缓存回退
         var repo = GameDatabaseLoader.Load(dbPath, zhPath);
@@ -189,6 +189,101 @@ public sealed class SharedGameDataFixture
             }
         }
         return ids;
+    }
+
+    /// <summary>
+    /// 构建仅单元测试可见的合并样例 Mod 根目录：
+    /// 聚合 <c>src/BazaarCore.Tests/TestFixtures/mods</c>（已从服务端运行时移除的旧示例夹具）
+    /// 与 <c>mods/clockwork-forge</c>，保证服务端零预设加载的同时所有 Mod 回归测试稳定通过。
+    /// </summary>
+    private static string MaterializeMergedTestModsRoot(string repoRoot, string mainRepoRoot)
+    {
+        string stageRoot = Path.Combine(AppContext.BaseDirectory, "_test_mods_fixture_root");
+        var sources = new List<(string Name, string Dir)>();
+
+        foreach (string root in new[] { repoRoot, mainRepoRoot }.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            string testFixturesMods = Path.Combine(root, "src", "BazaarCore.Tests", "TestFixtures", "mods");
+            if (Directory.Exists(testFixturesMods))
+            {
+                foreach (string sub in Directory.GetDirectories(testFixturesMods))
+                {
+                    string name = Path.GetFileName(sub);
+                    if (File.Exists(Path.Combine(sub, "mod.json")) &&
+                        !sources.Any(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        sources.Add((name, sub));
+                    }
+                }
+            }
+
+            string clockworkDir = Path.Combine(root, "mods", "clockwork-forge");
+            if (Directory.Exists(clockworkDir) &&
+                File.Exists(Path.Combine(clockworkDir, "mod.json")) &&
+                !sources.Any(s => s.Name.Equals("clockwork-forge", StringComparison.OrdinalIgnoreCase)))
+            {
+                sources.Add(("clockwork-forge", clockworkDir));
+            }
+        }
+
+        if (sources.Count == 0)
+            return TestDataLocator.ResolveModsRoot();
+
+        Directory.CreateDirectory(stageRoot);
+        var expectedNames = new HashSet<string>(sources.Select(s => s.Name), StringComparer.OrdinalIgnoreCase);
+        foreach (string existing in Directory.GetDirectories(stageRoot))
+        {
+            if (!expectedNames.Contains(Path.GetFileName(existing)))
+            {
+                try { Directory.Delete(existing, recursive: true); } catch { }
+            }
+        }
+
+        foreach (var (name, srcDir) in sources)
+            SyncDirectoryMirror(srcDir, Path.Combine(stageRoot, name));
+
+        return stageRoot;
+    }
+
+    private static void SyncDirectoryMirror(string srcDir, string dstDir)
+    {
+        Directory.CreateDirectory(dstDir);
+        var srcFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string file in Directory.GetFiles(srcDir))
+        {
+            string name = Path.GetFileName(file);
+            srcFiles.Add(name);
+            string target = Path.Combine(dstDir, name);
+            var srcInfo = new FileInfo(file);
+            var dstInfo = new FileInfo(target);
+            if (!dstInfo.Exists || dstInfo.Length != srcInfo.Length || dstInfo.LastWriteTimeUtc != srcInfo.LastWriteTimeUtc)
+            {
+                File.Copy(file, target, overwrite: true);
+                File.SetLastWriteTimeUtc(target, srcInfo.LastWriteTimeUtc);
+            }
+        }
+        foreach (string existingFile in Directory.GetFiles(dstDir))
+        {
+            if (!srcFiles.Contains(Path.GetFileName(existingFile)))
+            {
+                try { File.Delete(existingFile); } catch { }
+            }
+        }
+
+        var srcDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string sub in Directory.GetDirectories(srcDir))
+        {
+            string name = Path.GetFileName(sub);
+            srcDirs.Add(name);
+            SyncDirectoryMirror(sub, Path.Combine(dstDir, name));
+        }
+        foreach (string existingDir in Directory.GetDirectories(dstDir))
+        {
+            if (!srcDirs.Contains(Path.GetFileName(existingDir)))
+            {
+                try { Directory.Delete(existingDir, recursive: true); } catch { }
+            }
+        }
     }
 }
 

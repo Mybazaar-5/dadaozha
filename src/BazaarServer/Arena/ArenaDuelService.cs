@@ -964,15 +964,43 @@ public sealed class ArenaDuelService
         int roundIdx = arena.RoundIndex;
         int totalRounds = arena.TotalRounds;
 
-        // 1. 清理本轮点击的对手遭遇卡（带入 CombatSpawnSim 事件）
+        // 1. 激活本轮点击的 PvP 对手遭遇卡（100% 对齐 RunEngine.cs L2595-2623 官方 PvP 生命周期）：
+        //    CombatSpawnSim 严禁提前 Dispose 本轮 PvpEncounter，须保留于 run.Cards（Placement 全空、脱离 SelectionSet）
+        //    并设为 ActiveEncounterCardInstanceId / CurrentEncounterId，再发射 CardPurchased(Socket=null)，
+        //    触发客户端 BoardManager.OnCardPurchased -> BeginPVPTransition + AssignNewEncounterToPortrait 挂入顶部对手头像槽；
+        //    待战后 CombatDespawnSim 再统一发射 CardDisposed 销毁回收。
         var spawnEvents = new List<IGameSimEvent>();
-        foreach (string selId in run.SelectionSet.ToList())
+        var selectedEncCard = run.Cards[encId];
+        if (!string.IsNullOrEmpty(run.ActiveEncounterCardInstanceId) &&
+            !string.Equals(run.ActiveEncounterCardInstanceId, selectedEncCard.InstanceId, StringComparison.Ordinal) &&
+            run.Cards.Remove(run.ActiveEncounterCardInstanceId, out var oldActiveEnc))
         {
-            run.Cards.Remove(selId);
-            spawnEvents.Add(new GameSimEventCardDisposed(selId, ECardDisposalReason.Cleared));
+            spawnEvents.Add(new GameSimEventCardDisposed(oldActiveEnc.InstanceId, ECardDisposalReason.Cleared));
+        }
+
+        run.SelectionSet.Remove(selectedEncCard.InstanceId);
+        foreach (string strayId in run.SelectionSet.ToList())
+        {
+            run.Cards.Remove(strayId);
+            spawnEvents.Add(new GameSimEventCardDisposed(strayId, ECardDisposalReason.Cleared));
         }
         run.SelectionSet.Clear();
+
+        selectedEncCard.Owner = null;
+        selectedEncCard.Section = null;
+        selectedEncCard.Socket = null;
+        selectedEncCard.State = ECardState.Alive;
+        run.Cards[selectedEncCard.InstanceId] = selectedEncCard;
+        run.ActiveEncounterCardInstanceId = selectedEncCard.InstanceId;
+        run.CurrentEncounterId = RunState.ResolveCoreTemplateId(selectedEncCard);
         arena.CurrentEncounterInstanceId = null;
+
+        spawnEvents.Add(new GameSimEventCardPurchased(
+            selectedEncCard.InstanceId,
+            0u,
+            null,
+            null,
+            null));
 
         // 2. 克隆全新 Side A 战斗态（保留玩家开打前的拖拽站位，且绝不污染 arena.CurrentRun 的活卡实例）
         var p1BoardEntries = run.Cards.Values
@@ -1072,7 +1100,7 @@ public sealed class ArenaDuelService
             CombatantId = ECombatantId.Opponent,
             Hero = oppHero,
         });
-        spawnEvents.Add(new GameSimEventStateTransitioned(ERunState.PVPCombat, null));
+        spawnEvents.Add(new GameSimEventStateTransitioned(ERunState.PVPCombat, run.ResolveWireCurrentEncounterId()));
         foreach (var oe in oppEntries)
         {
             spawnEvents.Add(new GameSimEventCardSpawned(
@@ -1103,10 +1131,19 @@ public sealed class ArenaDuelService
             spawnP1MaxHp: run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, p1Core.HealthMax),
             spawnP2MaxHp: run.OpponentAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, p2Core.HealthMax));
 
-        // 7. 构造第 3 条消息：CombatDespawnSim（清场 + 恢复全新 Side A + 连播下一轮或完美终局清理）
+        // 7. 构造第 3 条消息：CombatDespawnSim（清场 + 销毁本轮活跃 PvP 遭遇卡 + 恢复全新 Side A + 连播下一轮或完美终局清理）
         var despawnEvents = new List<IGameSimEvent>();
         foreach (var oe in oppEntries)
             despawnEvents.Add(new GameSimEventCardDisposed(oe.InstanceId, ECardDisposalReason.Cleared));
+
+        // 战后统一销毁本轮活跃 PvP 对手遭遇卡，清空 ActiveEncounterCardInstanceId / CurrentEncounterId（对齐 RunEngine.cs L4686/4694）
+        if (!string.IsNullOrEmpty(run.ActiveEncounterCardInstanceId) &&
+            run.Cards.Remove(run.ActiveEncounterCardInstanceId, out var finishedActiveEnc))
+        {
+            despawnEvents.Add(new GameSimEventCardDisposed(finishedActiveEnc.InstanceId, ECardDisposalReason.Cleared));
+        }
+        run.ActiveEncounterCardInstanceId = null;
+        run.CurrentEncounterId = null;
 
         // 清空非战斗态对手属性（避免退战重置 100/100 触发客户端虚假最大生命飘字）
         run.ClearNonCombatOpponentState();
@@ -1140,6 +1177,7 @@ public sealed class ArenaDuelService
 
             var nextPvpInfo = BuildArenaSimPvpOpponent(nextOpp, arena.RoundIndex, arena.TotalRounds, arena.Sid);
             run.CurrentPvpOpponent = nextPvpInfo;
+            run.OpponentHero = nextHero;
 
             var nextEnc = DealRoundOpponentEncounterCard(arena, run, nextOpp, pool, repo);
 

@@ -1738,7 +1738,7 @@ public static class AbilityExecutor
                     for (int i = 0; i < rawTargets.Count; i++)
                     {
                         var c = rawTargets[i];
-                        if (c.IsDestroyed || c.IsDisabled)
+                        if (!c.IsTransformed && (c.IsDestroyed || c.IsDisabled))
                             damaged.Add(c);
                     }
                     if (isRandomRepair)
@@ -2315,6 +2315,7 @@ public static class AbilityExecutor
                             CopyTransformRetentionState(card, rep, effectiveTransformDuration, disableEnchInherit);
                             rep.IsDisabled = false;
                             rep.IsDestroyed = false;
+                            rep.IsTransformed = false;
                         }
 
                         // P0-06：对棋盘容器先执行零副作用只读预检，放不下时直接跳过（不发 Transformed、不置 IsDestroyed、绝不吞卡）
@@ -2351,6 +2352,8 @@ public static class AbilityExecutor
                             if (!primaryGrid.TryReplaceCards(card, gridReplacements, overflowGrid, out var placedPrimary, out var placedOverflow))
                                 continue;
 
+                            // 标记为变形替换离场（同时保持 IsDestroyed=true 以阻断后续目标解析与触发器，协议层通过 IsTransformed 严格发 ECardState.Transformed）
+                            card.IsTransformed = true;
                             card.IsDestroyed = true;
                             var placedGridSet = new HashSet<CardInstance>(ReferenceEqualityComparer.Instance);
                             for (int pi = 0; pi < placedPrimary.Count; pi++) placedGridSet.Add(placedPrimary[pi]);
@@ -2370,6 +2373,7 @@ public static class AbilityExecutor
                         {
                             int sIdx = owner.Skills.IndexOf(card);
                             if (sIdx < 0) continue;
+                            card.IsTransformed = true;
                             card.IsDestroyed = true;
                             owner.Skills[sIdx] = replacements[0];
                             placedAll.Add(replacements[0]);
@@ -2395,6 +2399,7 @@ public static class AbilityExecutor
                         {
                             int seIdx = owner.SocketEffects.IndexOf(card);
                             if (seIdx < 0) continue;
+                            card.IsTransformed = true;
                             card.IsDestroyed = true;
                             replacements[0].StartSlot = slot;
                             owner.SocketEffects[seIdx] = replacements[0];

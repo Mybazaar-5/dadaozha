@@ -79,6 +79,42 @@ public static class CloudGuardUrlFilterCore
 
         return false;
     }
+
+    /// <summary>
+    /// 判断当前 ServerBase 是否指向本地自建服（空值默认本地回环、127.0.0.1/localhost/::1 或 RFC1918 内网地址），
+    /// 用于纯断网/零虚拟网卡 PC 环境下放行联网检测与回环通信。
+    /// </summary>
+    public static bool IsLocalSelfHostedServerBase(string serverBase)
+    {
+        if (string.IsNullOrWhiteSpace(serverBase)) return true;
+        if (!Uri.TryCreate(serverBase.Trim(), UriKind.Absolute, out var uri)) return false;
+
+        string host = uri.Host;
+        if (string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(host, "::1", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            if (IPAddress.IsLoopback(ip)) return true;
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                byte[] bytes = ip.GetAddressBytes();
+                if (bytes.Length == 4)
+                {
+                    if (bytes[0] == 10) return true;
+                    if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return true;
+                    if (bytes[0] == 192 && bytes[1] == 168) return true;
+                    if (bytes[0] == 169 && bytes[1] == 254) return true;
+                }
+            }
+        }
+
+        return false;
+    }
 }
 
 /// <summary>
@@ -130,6 +166,7 @@ internal static class CloudGuard
 
         DisableCrashReporting();
         DisableAnalytics(patcher);
+        PatchOfflineConnectivityBypass(patcher);
         PatchHttpClient(patcher);
         PatchClientWebSocket(patcher);
         PatchUnityWebRequest(patcher);
@@ -185,6 +222,104 @@ internal static class CloudGuard
                 prefix: AccessTools.Method(typeof(CloudGuard), nameof(SkipVoid)),
                 optional: true);
         }
+    }
+
+    /// <summary>
+    /// 问题 8（PC 纯零网卡断网运行）：
+    /// 1. 本地自建服模式下短路 ConnectivityService.IsInternetAvailable() 与 Application.get_internetReachability，
+    ///    杜绝无虚拟网卡纯断网 PC 触发「No Internet」死循环及 HttpGameClient/Cmd 拒发 127.0.0.1 请求；
+    /// 2. 短路 AppLoader.InitializeUnityServices() 直接返回 Task.CompletedTask，避免离线或云端隔离时 UGS 初始化阻塞/报错。
+    /// </summary>
+    private static void PatchOfflineConnectivityBypass(SafeHarmonyPatcher patcher)
+    {
+        try
+        {
+            var connectivityType = GameInspector.FindTypeSafe(
+                "TheBazaar.AppFramework.ConnectivityService",
+                "ConnectivityService");
+            if (connectivityType != null)
+            {
+                patcher.TryPatch(
+                    connectivityType,
+                    "IsInternetAvailable",
+                    Type.EmptyTypes,
+                    prefix: AccessTools.Method(typeof(CloudGuard), nameof(ConnectivityIsInternetAvailablePrefix)),
+                    prefixPriority: Priority.First,
+                    optional: true,
+                    label: "ConnectivityService.IsInternetAvailable");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CloudGuard ConnectivityService: " + ex.Message);
+        }
+
+        try
+        {
+            var reachabilityProp = typeof(UnityEngine.Application).GetProperty(
+                "internetReachability",
+                BindingFlags.Public | BindingFlags.Static);
+            var reachabilityGetter = reachabilityProp?.GetGetMethod(nonPublic: true);
+            if (reachabilityGetter != null)
+            {
+                patcher.TryPatchMethod(
+                    reachabilityGetter,
+                    prefix: AccessTools.Method(typeof(CloudGuard), nameof(ApplicationInternetReachabilityPrefix)),
+                    prefixPriority: Priority.First,
+                    optional: true,
+                    label: "UnityEngine.Application.get_internetReachability");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CloudGuard Application.internetReachability: " + ex.Message);
+        }
+
+        try
+        {
+            var appLoaderType = GameInspector.FindTypeSafe(
+                "TheBazaar.AppFramework.AppLoader",
+                "AppLoader");
+            if (appLoaderType != null)
+            {
+                patcher.TryPatch(
+                    appLoaderType,
+                    "InitializeUnityServices",
+                    Type.EmptyTypes,
+                    prefix: AccessTools.Method(typeof(CloudGuard), nameof(InitializeUnityServicesPrefix)),
+                    prefixPriority: Priority.First,
+                    optional: true,
+                    label: "AppLoader.InitializeUnityServices");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CloudGuard AppLoader.InitializeUnityServices: " + ex.Message);
+        }
+    }
+
+    private static bool IsLocalSelfHostedMode()
+        => CloudGuardUrlFilterCore.IsLocalSelfHostedServerBase(BazaarLauncherPlugin.ServerBase?.Value);
+
+    private static bool ConnectivityIsInternetAvailablePrefix(ref bool __result)
+    {
+        if (!IsLocalSelfHostedMode()) return true;
+        __result = true;
+        return false;
+    }
+
+    private static bool ApplicationInternetReachabilityPrefix(ref UnityEngine.NetworkReachability __result)
+    {
+        if (!IsLocalSelfHostedMode()) return true;
+        __result = UnityEngine.NetworkReachability.ReachableViaLocalAreaNetwork;
+        return false;
+    }
+
+    private static bool InitializeUnityServicesPrefix(ref Task __result)
+    {
+        // 云端隔离防火墙启用后统一短路 UGS 外联初始化，确保零网卡/离线环境秒过启动任务且零异常
+        __result = Task.CompletedTask;
+        return false;
     }
 
     private static void PatchHttpClient(SafeHarmonyPatcher patcher)

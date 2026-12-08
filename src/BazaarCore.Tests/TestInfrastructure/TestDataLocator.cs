@@ -283,9 +283,9 @@ public static class TestDataLocator
     {
         foreach (string repoRoot in DiscoverCandidateRepoRoots(searchStartDirs))
         {
-            string modsDir = Path.Combine(repoRoot, "mods");
-            if (Directory.Exists(modsDir) && Directory.Exists(Path.Combine(modsDir, "bazaar-chronicles-sample")))
-                return Path.GetFullPath(modsDir);
+            string fixtureModsDir = Path.Combine(repoRoot, "src", "BazaarCore.Tests", "TestFixtures", "mods");
+            if (Directory.Exists(fixtureModsDir))
+                return Path.GetFullPath(fixtureModsDir);
         }
 
         foreach (string repoRoot in DiscoverCandidateRepoRoots(searchStartDirs))
@@ -295,7 +295,7 @@ public static class TestDataLocator
                 return Path.GetFullPath(modsDir);
         }
 
-        throw new DirectoryNotFoundException("未在当前仓库或主仓根目录找到 mods/ 目录。");
+        throw new DirectoryNotFoundException("未在当前仓库或主仓根目录找到测试或运行时 mods/ 目录。");
     }
 
     public static string ResolveCompassDistilledPathCore(

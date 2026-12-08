@@ -1659,6 +1659,45 @@ public static class RunSnapshotSerializer
     }
 
     /// <summary>
+    /// 构造 Resume 首包专用的 NetMessageGameStateSync 快照：
+    /// 保留服务端 RunState.Cards 中的 ActiveEncounterCard（绝不修改或误删服务端权威牌库），
+    /// 仅从首包 GameStateSnapshotDTO.Cards 中排除 ActiveEncounterCard（及任何不在 SelectionSet 且与当前 WireEncounterId 同模板的顶栏遭遇卡），
+    /// 确保客户端紧随其后处理 BuildResumeEvents 发出的 GameSimEventStateTransitioned 时在 Data.Entities 中未命中该卡，
+    /// 从而原生触发 EncounterPlacedEvent 挂出祭坛/奇遇/商店/野怪战利品顶栏肖像（根治 Pedestal/Encounter Resume 丢肖像与 CurrentEncounterController 为 null）。
+    /// </summary>
+    public static GameStateSnapshotDTO BuildResumeStateSyncSnapshot(RunState run, bool updateWireTracking = true)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        var snap = run.BuildSnapshot(updateWireTracking: updateWireTracking);
+
+        if (snap.Cards is not { Count: > 0 })
+            return snap;
+
+        string? activeId = run.ActiveEncounterCardInstanceId;
+        string? wireEncId = run.ResolveWireCurrentEncounterId();
+        Guid wireEncGuid = Guid.Empty;
+        bool hasWireEncGuid = !string.IsNullOrWhiteSpace(wireEncId) && Guid.TryParse(wireEncId, out wireEncGuid);
+        var selectionSet = new HashSet<string>(run.SelectionSet, StringComparer.Ordinal);
+
+        snap.Cards.RemoveWhere(c =>
+        {
+            if (c.Owner != null) return false;
+            if (selectionSet.Contains(c.InstanceId)) return false;
+            if (!string.IsNullOrEmpty(activeId) &&
+                string.Equals(c.InstanceId, activeId, StringComparison.Ordinal))
+                return true;
+            // 兜底：若存在与当前 StateTransitioned.CurrentEncounterId 同模板且不在 SelectionSet 中的无主顶栏遭遇卡，一并排除避免阻断 EncounterPlacedEvent
+            if (hasWireEncGuid &&
+                c.TemplateId == wireEncGuid &&
+                c.Type is ECardType.EventEncounter or ECardType.PedestalEncounter or ECardType.CombatEncounter)
+                return true;
+            return false;
+        });
+
+        return snap;
+    }
+
+    /// <summary>
     /// 生成客户端 Resume Run 所需的恢复事件流，使 StartRunAppState + GameSimHandler + BoardManager
     /// 在收到 NetMessageRunInitialized + NetMessageGameStateSync + NetMessageGameSim 后
     /// 无损还原玩家手牌、背包、技能、候选货架与当前状态。

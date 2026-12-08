@@ -1377,6 +1377,36 @@
     }
   }
 
+  function hasNativeArena3D() {
+    return !!(window.BazaarNative && typeof window.BazaarNative.launchArena3D === 'function');
+  }
+
+  function triggerNativeArena3D(hero) {
+    if (!hasNativeArena3D()) return false;
+    try {
+      const raw = window.BazaarNative.launchArena3D(String(hero || ''));
+      let ok = raw !== false;
+      let errMsg = '';
+      if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.ok === false) {
+            ok = false;
+            errMsg = parsed.error || '';
+          }
+        } catch { /* 非 JSON 返回值视为已受理 */ }
+      }
+      if (!ok) {
+        toast(errMsg || '已装载 3D 队列，请收起浮窗在主大厅点开始/继续开打', 'warn', 5000);
+        return false;
+      }
+      return true;
+    } catch (e) {
+      showError(e, '触发原生 3D 进场失败，请收起浮窗手动回游戏点击开始/继续');
+      return false;
+    }
+  }
+
   /** 装载 3D 原生真打队列：POST /api/arena/launch-3d */
   async function launch3D() {
     if (!arenaState.sideA) { toast('请先在第 1 步选定我方阵容', 'warn'); return; }
@@ -1400,6 +1430,18 @@
         message: res.message || `已装载 ${total} 场 3D 连播队列，切回游戏点击开始/继续即开打，原普通存档 100% 完好保留`,
       };
       toast(`⚔ 已装载 ${total} 场原生 3D 连播队列`, 'ok', 6000);
+      const modalFooter = hasNativeArena3D()
+        ? [
+          { label: '留在当前页', kind: 'btn-subtle' },
+          {
+            label: '⚔ 收起浮窗并直进 3D 开打',
+            kind: 'btn-gold',
+            onClick: () => { triggerNativeArena3D(arenaState.activeQueue && arenaState.activeQueue.hero); },
+          },
+        ]
+        : [
+          { label: '知道了，去游戏开打', kind: 'btn-gold' },
+        ];
       openModal({
         title: '⚔ 3D 竞技场队列已就绪',
         size: 'narrow',
@@ -1411,9 +1453,7 @@
             ? h('div', { class: 'hint-box', text: `🔒 已安全冻结保护你当前的普通对局存档（Run ID: ${res.preservedActiveRunId}），绝不顶档。` })
             : null,
         ].filter(Boolean),
-        footer: [
-          { label: '知道了，去游戏开打', kind: 'btn-gold' },
-        ],
+        footer: modalFooter,
       });
     } catch (e) {
       showError(e, '装载 3D 竞技场失败');
@@ -1485,7 +1525,11 @@
         h('div', null,
           h('strong', { text: `⚔ 已装载 ${q.totalRounds || '?'} 场 3D 连播队列` }),
           h('div', { style: { fontSize: '12.5px', marginTop: '2px' }, text: `切回游戏点击开始/继续即开打，原普通存档 100% 完好保留${q.hero ? ` · 我方英雄：${heroName(q.hero)}` : ''}${q.preservedActiveRunId ? ' · 普通存档已保护' : ''}` })),
-        h('button', { type: 'button', class: 'btn btn-danger btn-sm', onclick: abandonActiveQueue }, '放弃竞技场队列')));
+        h('div', { class: 'arena-active-actions' },
+          hasNativeArena3D()
+            ? h('button', { type: 'button', class: 'btn btn-gold btn-sm', onclick: () => triggerNativeArena3D(q.hero) }, '⚔ 收起浮窗进 3D')
+            : null,
+          h('button', { type: 'button', class: 'btn btn-danger btn-sm', onclick: abandonActiveQueue }, '放弃竞技场队列'))));
     }
 
     // 左右双栏

@@ -14,6 +14,8 @@ namespace BazaarCore.Combat;
 public static class CombatSnapshotExtras
 {
     private static readonly ConditionalWeakTable<CardCooldownFrame, IReadOnlyDictionary<string, int>> Table = new();
+    private static readonly ConditionalWeakTable<CardCooldownFrame, object> TransformedFrames = new();
+    private static readonly object TransformedSentinel = new();
 
     public static void Attach(CardCooldownFrame frame, IReadOnlyDictionary<string, int>? attrs)
     {
@@ -31,6 +33,17 @@ public static class CombatSnapshotExtras
         attrs = null;
         return false;
     }
+
+    /// <summary>标记该快照帧中的卡牌处于变形离场态（与真实禁用/摧毁区分，不修改 CombatEventLog.cs 契约）。</summary>
+    public static void MarkTransformed(CardCooldownFrame? frame)
+    {
+        if (frame == null) return;
+        TransformedFrames.AddOrUpdate(frame, TransformedSentinel);
+    }
+
+    /// <summary>查询该快照帧中的卡牌是否处于变形离场态。</summary>
+    public static bool IsTransformed(CardCooldownFrame? frame)
+        => frame != null && TransformedFrames.TryGetValue(frame, out _);
 }
 
 /// <summary>
@@ -475,6 +488,29 @@ public static class CombatSimulator
             }
         }
 
+        // 开战首轮光环结算专用：将双侧 Hand/Stash 弹药补满至光环后有效上限（仅开战收敛期调用，战中常规重算保持 ClampSideAmmo 不误回满已耗弹药）
+        static bool RefillSideAmmoToMax(PlayerState side)
+        {
+            bool anyChanged = false;
+            for (int i = 0; i < side.Hand.Cards.Count; i++)
+            {
+                var c = side.Hand.Cards[i];
+                int prev = c.CurrentAmmo;
+                c.RefillAmmoToMax();
+                if (c.CurrentAmmo != prev)
+                    anyChanged = true;
+            }
+            for (int i = 0; i < side.Stash.Cards.Count; i++)
+            {
+                var c = side.Stash.Cards[i];
+                int prev = c.CurrentAmmo;
+                c.RefillAmmoToMax();
+                if (c.CurrentAmmo != prev)
+                    anyChanged = true;
+            }
+            return anyChanged;
+        }
+
         static void SyncEnragedState(PlayerState side)
         {
             // 修复 P0-03：狂暴态仅写入战斗临时层 CombatAdd（PlayerState.GetAttribute 同时直接派生 EnragedRemainingMs），绝不污染永久 Attributes
@@ -737,14 +773,20 @@ public static class CombatSimulator
         int preAuraHp1 = p1.CurrentHealth;
         int preAuraHp2 = p2.CurrentHealth;
         RecalculateCombatAuras(emitFlyingTriggers: false);
-        // 修复 P0-04：首次光环结算后立即将开战当前生命同步至光环后上限（避免 Belt/Pawn Shop 等 HealthMax 光环导致半血开局）
+        // 修复 P0-04 与弹药上限光环全库开战空槽问题：首次光环结算后立即同步满血并补满双侧 Hand/Stash 弹药
+        // （避免 Belt/Pawn Shop 等 HealthMax 光环半血开局，以及 Gunner/Cannonball/Ammo Stash 等 AmmoMax 光环 0 帧空弹槽）
         p1.CurrentHealth = p1.HealthMax;
         p2.CurrentHealth = p2.HealthMax;
-        if (p1.CurrentHealth != preAuraHp1 || p2.CurrentHealth != preAuraHp2)
+        bool ammoChanged = RefillSideAmmoToMax(p1) | RefillSideAmmoToMax(p2);
+        if (p1.CurrentHealth != preAuraHp1 || p2.CurrentHealth != preAuraHp2 || ammoChanged)
         {
+            // 若生命或任意卡牌 CurrentAmmo 发生变化，执行二轮光环收敛并再次同步满血满弹
+            // （确保 Shuriken/Dive Weights/Nesting Doll/Loaded Fury/Tommoo Gun 等读取 CurrentAmmo/Health 的联动光环按满弹满血生效）
             RecalculateCombatAuras(emitFlyingTriggers: false);
             p1.CurrentHealth = p1.HealthMax;
             p2.CurrentHealth = p2.HealthMax;
+            RefillSideAmmoToMax(p1);
+            RefillSideAmmoToMax(p2);
         }
         // P0-03：光环收敛后再次校验 p2 血量上限，若超 cap 且 postAura2 > 1e-9 则在 double 域单次写入 Combat 临时层
         if (Math.Abs(mod.HealthMultiplierP2 - 1.0) > 1e-6)
@@ -1701,7 +1743,7 @@ public static class CombatSimulator
 
                         if (changeKind.Equals("Repair", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (!targetCard.IsDisabled && !targetCard.IsDestroyed) return;
+                            if (targetCard.IsTransformed || (!targetCard.IsDisabled && !targetCard.IsDestroyed)) return;
                             targetCard.IsDisabled = false;
                             targetCard.IsDestroyed = false;
                             triggerIndexDirty = true;
@@ -2375,6 +2417,8 @@ public static class CombatSimulator
                 {
                     var rep = toRemove[r];
                     revertedIds.Add(rep.InstanceId);
+                    // 临时变形产物到期被还原离场：标记 IsTransformed 以与真实摧毁/禁用区分
+                    rep.IsTransformed = true;
                     rep.IsDestroyed = true;
                     owner.Hand.Remove(rep);
                     owner.Stash.Remove(rep);
@@ -2384,9 +2428,10 @@ public static class CombatSimulator
                     mechanicRuntime?.UnregisterCard(rep);
                 }
 
-                // P0-06：如实恢复原卡变形前销毁/禁用态，杜绝 TransformDestroyed 到期免费复活
+                // P0-06：如实恢复原卡变形前销毁/禁用态并清除变形离场标记，杜绝 TransformDestroyed 到期免费复活
                 orig.IsDestroyed = texp.OriginalWasDestroyed;
                 orig.IsDisabled = texp.OriginalWasDisabled;
+                orig.IsTransformed = false;
                 bool placedBack;
                 switch (texp.OriginalSection)
                 {
@@ -3116,6 +3161,7 @@ public static class CombatSimulator
                 var orig = frame.OriginalCard;
                 orig.IsDestroyed = frame.OriginalWasDestroyed;
                 orig.IsDisabled = frame.OriginalWasDisabled;
+                orig.IsTransformed = false;
                 bool isStash = string.Equals(frame.OriginalSection, "Stash", StringComparison.OrdinalIgnoreCase);
                 bool isSkill = string.Equals(frame.OriginalSection, "Skill", StringComparison.OrdinalIgnoreCase);
                 bool isSocketEffect = string.Equals(frame.OriginalSection, "SocketEffect", StringComparison.OrdinalIgnoreCase);
@@ -4934,9 +4980,9 @@ public static class CombatSimulator
                     IsHasted = c.HasteMs > 0,
                     IsSlowed = c.SlowMs > 0,
                     IsFrozen = c.FreezeMs > 0,
-                    // 修复 P1-6：使用 IsCardFlying 覆盖光环赋予的飞行态
+                    // 修复 P1-6：使用 IsCardFlying 覆盖光环赋予的飞行态；严格区分 IsTransformed 与真实摧毁/禁用
                     IsFlying = IsCardFlying(c),
-                    IsDestroyed = c.IsDestroyed || c.IsDisabled,
+                    IsDestroyed = !c.IsTransformed && (c.IsDestroyed || c.IsDisabled),
                     Ammo = c.CurrentAmmo,
                     HasteMs = c.HasteMs,
                     SlowMs = c.SlowMs,
@@ -4963,6 +5009,8 @@ public static class CombatSimulator
                 };
                 if (cached.ExtraAttrs != null)
                     CombatSnapshotExtras.Attach(frame, cached.ExtraAttrs);
+                if (c.IsTransformed)
+                    CombatSnapshotExtras.MarkTransformed(frame);
                 cards.Add(frame);
             }
         }

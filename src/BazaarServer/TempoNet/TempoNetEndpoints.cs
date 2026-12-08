@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using BazaarCore.Data;
 using BazaarCore.Models;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
+using BazaarGameShared.TempoNet.Enums;
 using BazaarServer.Accounts;
 using BazaarServer.Endpoints;
 using BazaarServer.Game;
@@ -30,6 +33,24 @@ public static class TempoNetEndpoints
         ("Gold", 13),
         ("Diamond", 5),
         ("Legendary", 2),
+    ];
+
+    /// <summary>收藏者每日特惠单日默认展示槽位数。</summary>
+    public const int DailySpecialSlotCount = 6;
+
+    /// <summary>宝箱商店单箱基准宝石价格（非标准礼包数量按单价结算）。</summary>
+    public const int ChestUnitGemCost = 100;
+
+    /// <summary>宝箱商店单次购买数量上限（对齐客户端 PurchaseChestsView.MaxQuantityChests = 500）。</summary>
+    public const int MaxChestStorePurchaseQuantity = 500;
+
+    /// <summary>宝箱商店标准礼包价目表（1/5/10/25 箱阶梯折扣，对齐客户端 PurchaseChestsView）。</summary>
+    public static readonly ChestBundleDto[] OfficialChestStoreBundles =
+    [
+        new ChestBundleDto { quantity = 1,  gemCost = 100,  discount = 0f },
+        new ChestBundleDto { quantity = 5,  gemCost = 475,  discount = 0.05f },
+        new ChestBundleDto { quantity = 10, gemCost = 900,  discount = 0.10f },
+        new ChestBundleDto { quantity = 25, gemCost = 2000, discount = 0.20f },
     ];
 
     /// <summary>
@@ -436,15 +457,7 @@ public static class TempoNetEndpoints
         app.MapGet("/api/Accounts/me/summary", (HttpContext ctx, AccountStore accounts) =>
         {
             if (!TryResolveForRead(ctx, accounts, out var acc, out var err)) return err!;
-            return Results.Json(new AccountSummaryDto
-            {
-                UserName = acc!.Username,
-                Username = acc.Username,
-                Email = ResolveAccountEmail(acc),
-                IsEmailVerified = true,
-                AccountId = acc.AccountId,
-                CountryCode = "CN",
-            }, Json);
+            return Results.Json(BuildAccountSummary(acc!, accounts, ResolveCatalog()), Json);
         });
 
         app.MapGet("/api/Accounts/feature-access", (HttpContext ctx, AccountStore accounts) =>
@@ -732,7 +745,7 @@ public static class TempoNetEndpoints
         });
         app.MapGet("/api/Chests/drop-rates/{seasonId:int}", (int seasonId) =>
             Results.Json(BuildDropRates(seasonId), Json));
-        app.MapGet("/api/Chests/store-prices", () => Results.Json(Array.Empty<object>(), Json));
+        app.MapGet("/api/Chests/store-prices", () => Results.Json(OfficialChestStoreBundles, Json));
         app.MapPost("/api/Chests/grant", async (HttpContext ctx, AccountStore accounts) =>
         {
             var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
@@ -754,42 +767,27 @@ public static class TempoNetEndpoints
             return Results.Json(Array.Empty<ChestResponseDto>(), Json);
         });
         app.MapPost("/api/app/chests/store-purchase", async (HttpContext ctx, AccountStore accounts) =>
-        {
-            var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
-            if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
-
-            // P0-9：复用与 /api/Chests/grant 一致的自由宝箱开关与限流校验，阻断零成本无限刷箱
-            if (!IsFreeChestGrantAllowed())
-            {
-                return Results.Json(new { error = "服务器已关闭自由发放宝箱功能。", code = "CHEST_GRANT_DISABLED" }, Json, statusCode: 403);
-            }
-
-            if (!CheckChestGrantRateLimit(auth.Account!.AccountId))
-            {
-                return Results.Json(new { error = "领取宝箱过于频繁，请稍后再试。", code = "RATE_LIMITED" }, Json, statusCode: 429);
-            }
-
-            string raw = await ReadBoundedBodyAsync(ctx, 4 * 1024);
-            int qty = Math.Clamp(ExtractIntProperty(raw, 1, "quantity", "Quantity", "count", "Count"), 1, 50);
-            accounts.AddUnopenedChests(auth.Account!, qty);
-            return Results.Json(new AppStorePurchaseChestsResponseDto
-            {
-                accountId = auth.Account!.AccountId,
-                cost = new ClientChestCurrencyDto { CurrencyType = "Gem", Amount = 0 },
-                State = new StateDeltaResponseDto
-                {
-                    Wallet = BuildWallet(auth.Account, accounts),
-                    BundledChestsGranted = new BundledChestsGrantDto { count = qty, seasonId = ResolveSeasonId() },
-                },
-            }, Json);
-        });
+            await HandleStorePurchaseChestsAsync(ctx, accounts, ResolveSeasonId()));
+        app.MapPost("/api/Chests/store-purchase", async (HttpContext ctx, AccountStore accounts) =>
+            await HandleStorePurchaseChestsAsync(ctx, accounts, ResolveSeasonId()));
         app.MapPost("/api/app/chests/open", async (HttpContext ctx, AccountStore accounts) =>
             await HandleOpenChestsAsync(ctx, accounts, ResolveCatalog(), ResolveSeasonId()));
         app.MapPost("/api/app/chests/open-bundled", async (HttpContext ctx, AccountStore accounts) =>
             await HandleOpenChestsAsync(ctx, accounts, ResolveCatalog(), ResolveSeasonId()));
         app.MapGet("/api/PendingRewards/me", () => Results.Json(Array.Empty<object>(), Json));
         app.MapGet("/api/RunRewardLevels", () => Results.Json(BuildRunRewardLevels(), Json));
-        app.MapGet("/api/MarketplaceListings/specials/daily/me", () => Results.Json(new DailySpecialsDto(), Json));
+        app.MapGet("/api/MarketplaceListings/specials/daily/me", (HttpContext ctx, AccountStore accounts) =>
+        {
+            if (!TryResolveForRead(ctx, accounts, out var acc, out var err)) return err!;
+            var specials = BuildDailySpecialsForAccount(acc!, accounts, ResolveCatalog(), out string dateKey);
+            accounts.MarkDailySpecialViewed(acc!, dateKey);
+            // 严格遵守客户端 StoreMediator.CacheDailySpecials 契约：全拥有（无候选藏品）时必须返回 HTTP 204 NoContent
+            if (specials == null || specials.Listings.Length == 0)
+                return Results.NoContent();
+            return Results.Json(specials, Json);
+        });
+        app.MapPost("/api/app/marketplacelistings/specials/daily/purchase/gems/{listingId}", (string listingId, HttpContext ctx, AccountStore accounts) =>
+            HandlePurchaseDailySpecialWithGems(listingId, ctx, accounts, ResolveCatalog()));
         app.MapGet("/api/CurrencyListings/{type}", () => Results.Json(new CurrencyListingsDto(), Json));
         app.MapGet("/api/Leaderboards/position/me", () => Results.Json(new LeaderboardPositionDto(), Json));
 
@@ -1822,6 +1820,402 @@ public static class TempoNetEndpoints
         DailyRankedVouchers = 999999,
     };
 
+    private static AccountSummaryDto BuildAccountSummary(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        CollectibleCatalogSnapshot? catalog = null,
+        bool? hasDailySpecials = null)
+    {
+        var (dateKey, _) = GetDailySpecialWindowUtc();
+        bool viewed = accounts.HasViewedDailySpecialToday(acc, dateKey);
+        if (!viewed)
+        {
+            bool anySpecials = hasDailySpecials
+                ?? (catalog == null || BuildDailySpecialsForAccount(acc, accounts, catalog, out _) != null);
+            if (!anySpecials)
+                viewed = true;
+        }
+
+        return new AccountSummaryDto
+        {
+            UserName = acc.Username,
+            Username = acc.Username,
+            Email = ResolveAccountEmail(acc),
+            IsEmailVerified = true,
+            AccountId = acc.AccountId,
+            CountryCode = "CN",
+            HasViewedDailySpecial = viewed,
+        };
+    }
+
+    /// <summary>根据购买数量计算宝箱商店所需宝石总额（命中标准礼包按折扣价，其余按单箱基准价结算）。</summary>
+    public static int ResolveChestStoreGemCost(int quantity)
+    {
+        if (quantity <= 0) return 0;
+        for (int i = 0; i < OfficialChestStoreBundles.Length; i++)
+        {
+            if (OfficialChestStoreBundles[i].quantity == quantity)
+                return OfficialChestStoreBundles[i].gemCost;
+        }
+        return checked(quantity * ChestUnitGemCost);
+    }
+
+    /// <summary>返回当前可进入收藏者每日特惠商店的全部候选藏品规范化 ID 列表（仅含客户端白名单且允许上架藏品）。</summary>
+    public static IReadOnlyList<string> GetDailySpecialCandidateIds(GameDataRepository? repo = null)
+    {
+        var catalog = GetCollectibleCatalog(repo);
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (entry, _, normId) in catalog.AllGuidEntries)
+        {
+            if (entry == null || !entry.InClientWhitelist || !entry.InStore)
+                continue;
+            if (seen.Add(normId))
+                result.Add(normId);
+        }
+        return result;
+    }
+
+    private static (string DateKey, DateTime ExpiresAtUtc) GetDailySpecialWindowUtc(DateTime? utcNow = null)
+    {
+        DateTime now = (utcNow ?? DateTime.UtcNow).ToUniversalTime();
+        DateTime dayStart = new DateTime(now.Year, now.Month, now.Day, 0, 0, 0, DateTimeKind.Utc);
+        return (dayStart.ToString("yyyy-MM-dd"), dayStart.AddDays(1));
+    }
+
+    private static (int GemCost, float Price) ResolveDailySpecialPrice(string? rarity)
+    {
+        return (rarity ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "legendary" => (2500, 24.99f),
+            "diamond"   => (1500, 14.99f),
+            "gold"      => (1000, 9.99f),
+            "silver"    => (500,  4.99f),
+            _           => (250,  2.49f),
+        };
+    }
+
+    private static DailySpecialCollectibleType ResolveDailyCollectibleType(ValidCollectibleEntry entry)
+        => entry.IsFoundInChests
+            ? DailySpecialCollectibleType.Chest
+            : DailySpecialCollectibleType.Season;
+
+    private static (ulong RankKey, int RawListingId) ComputeDailySpecialSlotHash(Guid accountId, string dateKey, string normId)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes($"daily-special:{accountId:N}:{dateKey}:{normId}"));
+        ulong rankKey = BitConverter.ToUInt64(hash, 0);
+        int rawId = (int)(BitConverter.ToUInt32(hash, 8) & 0x7FFF_FFFFu);
+        if (rawId <= 0) rawId = 1;
+        return (rankKey, rawId);
+    }
+
+    /// <summary>
+    /// 为指定账号生成当日 UTC 有效的收藏者每日特惠列表（含次日零点 UTC ExpiresAt）：
+    /// - 严格筛选客户端白名单内允许上架且尚未拥有的藏品（同时保留当日已购槽位以显示已购状态并支撑防重购校验）；
+    /// - 当账号已拥有全部候选藏品且当日无可展示项时返回 null，由调用方严格输出 HTTP 204 NoContent（Bootstrap 侧输出 null）。
+    /// </summary>
+    private static DailySpecialsDto? BuildDailySpecialsForAccount(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        CollectibleCatalogSnapshot catalog,
+        out string dateKey,
+        DateTime? utcNow = null)
+    {
+        var (resolvedDateKey, expiresAtUtc) = GetDailySpecialWindowUtc(utcNow);
+        dateKey = resolvedDateKey;
+
+        if (catalog.AllGuidEntries.Count == 0)
+            return null;
+
+        bool unlockNonCards = IsUnlockAllNonCardSkinsEnabled();
+        var ownedNormIds = new HashSet<string>(accounts.GetOpenedCardSkinIds(acc), StringComparer.OrdinalIgnoreCase);
+        if (unlockNonCards)
+        {
+            foreach (string nonCardNorm in catalog.NonCardSkinNormIds)
+                ownedNormIds.Add(nonCardNorm);
+        }
+
+        var purchasedToday = accounts.GetDailySpecialPurchasedIds(acc, dateKey);
+        bool hasViewedToday = accounts.HasViewedDailySpecialToday(acc, dateKey);
+
+        var eligible = new List<(ValidCollectibleEntry Entry, Guid ParsedGuid, string NormId, bool IsPurchasedToday, ulong RankKey, int RawListingId)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (entry, parsedGuid, normId) in catalog.AllGuidEntries)
+        {
+            if (entry == null || !entry.InClientWhitelist || !entry.InStore)
+                continue;
+            if (!seen.Add(normId))
+                continue;
+
+            bool isPurchasedToday = purchasedToday.Contains(normId);
+            if (!isPurchasedToday && ownedNormIds.Contains(normId))
+                continue;
+
+            var (rankKey, rawListingId) = ComputeDailySpecialSlotHash(acc.AccountId, dateKey, normId);
+            eligible.Add((entry, parsedGuid, normId, isPurchasedToday, rankKey, rawListingId));
+        }
+
+        if (eligible.Count == 0)
+            return null;
+
+        // 按账号 + 当日 UTC 日期的确定性哈希排序，确保同日刷新/重启列表与 ListingID 稳定不变
+        eligible.Sort((a, b) =>
+        {
+            int cmp = a.RankKey.CompareTo(b.RankKey);
+            return cmp != 0 ? cmp : string.Compare(a.NormId, b.NormId, StringComparison.OrdinalIgnoreCase);
+        });
+
+        int takeCount = Math.Min(DailySpecialSlotCount, eligible.Count);
+        var usedListingIds = new HashSet<int>();
+        var listings = new DailySpecialListingDto[takeCount];
+
+        for (int i = 0; i < takeCount; i++)
+        {
+            var item = eligible[i];
+            int listingId = item.RawListingId;
+            while (!usedListingIds.Add(listingId))
+            {
+                listingId = listingId == int.MaxValue ? 1 : listingId + 1;
+            }
+
+            var (gemCost, price) = ResolveDailySpecialPrice(item.Entry.Rarity);
+            listings[i] = new DailySpecialListingDto
+            {
+                SlotNumber = i + 1,
+                ListingID = listingId,
+                CollectionItemID = item.ParsedGuid.ToString("D"),
+                CollectionItemName = string.IsNullOrWhiteSpace(item.Entry.Name) ? item.Entry.InternalName : item.Entry.Name,
+                GemCost = gemCost,
+                Price = price,
+                HasViewed = hasViewedToday,
+                IsPurchased = item.IsPurchasedToday,
+                CollectibleType = ResolveDailyCollectibleType(item.Entry),
+            };
+        }
+
+        return new DailySpecialsDto
+        {
+            Listings = listings,
+            ExpiresAt = expiresAtUtc.ToString("O"),
+        };
+    }
+
+    /// <summary>处理收藏者每日特惠宝石购买：校验鉴权/商品有效性/重复购买/宝石余额，原子扣钻入库并返回标准 StateDelta。</summary>
+    private static IResult HandlePurchaseDailySpecialWithGems(
+        string listingId,
+        HttpContext ctx,
+        AccountStore accounts,
+        CollectibleCatalogSnapshot catalog)
+    {
+        var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
+        if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
+        var acc = auth.Account!;
+
+        if (!int.TryParse(listingId, out int parsedListingId) || parsedListingId <= 0)
+        {
+            return Results.Json(new
+            {
+                error = "无效的每日特惠商品编号。",
+                code = "TN-1010302",
+                errorCode = "TN-1010302",
+                listingId,
+            }, Json, statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        string rawCollectibleType = ctx.Request.Query["collectibleType"].ToString();
+        if (!string.IsNullOrWhiteSpace(rawCollectibleType) &&
+            (!Enum.TryParse<DailySpecialCollectibleType>(rawCollectibleType, ignoreCase: true, out var parsedType) ||
+             !Enum.IsDefined(typeof(DailySpecialCollectibleType), parsedType)))
+        {
+            return Results.Json(new
+            {
+                error = "无效的每日特惠藏品类型参数。",
+                code = "TN-1010302",
+                errorCode = "TN-1010302",
+                collectibleType = rawCollectibleType,
+            }, Json, statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        var daily = BuildDailySpecialsForAccount(acc, accounts, catalog, out string dateKey);
+        var listing = daily?.Listings.FirstOrDefault(x => x.ListingID == parsedListingId);
+        if (listing == null)
+        {
+            return Results.Json(new
+            {
+                error = "该每日特惠商品不存在或已过期。",
+                code = "TN-1010302",
+                errorCode = "TN-1010302",
+                listingId = parsedListingId,
+            }, Json, statusCode: StatusCodes.Status404NotFound);
+        }
+
+        if (listing.IsPurchased)
+        {
+            return Results.Json(new
+            {
+                error = "该每日特惠藏品今日已购买，请勿重复购买。",
+                code = "TN-1010301",
+                errorCode = "TN-1010301",
+                listingId = parsedListingId,
+            }, Json, statusCode: StatusCodes.Status409Conflict);
+        }
+
+        if (!Guid.TryParse(listing.CollectionItemID, out var itemGuid) || itemGuid == Guid.Empty)
+        {
+            return Results.Json(new
+            {
+                error = "每日特惠藏品标识异常，无法完成购买。",
+                code = "TN-1010302",
+                errorCode = "TN-1010302",
+                listingId = parsedListingId,
+            }, Json, statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        string normId = itemGuid.ToString("N");
+        bool alreadyOwnedByDefaultPool = IsUnlockAllNonCardSkinsEnabled() && catalog.NonCardSkinNormIds.Contains(normId);
+
+        var purchase = accounts.TryPurchaseDailySpecial(
+            acc,
+            listing.CollectionItemID,
+            listing.GemCost,
+            dateKey,
+            alreadyOwnedByDefaultPool);
+
+        if (!purchase.Ok)
+        {
+            return purchase.FailReason switch
+            {
+                AccountStore.StorePurchaseFailReason.AlreadyPurchased => Results.Json(new
+                {
+                    error = "您已拥有该藏品，无需重复购买。",
+                    code = "TN-1010301",
+                    errorCode = "TN-1010301",
+                    listingId = parsedListingId,
+                }, Json, statusCode: StatusCodes.Status409Conflict),
+                AccountStore.StorePurchaseFailReason.InsufficientGems => Results.Json(new
+                {
+                    error = $"宝石余额不足，需要 {listing.GemCost} 宝石，当前仅有 {purchase.RemainingGems} 宝石。",
+                    code = "TN-40001",
+                    errorCode = "TN-40001",
+                    requiredGems = listing.GemCost,
+                    currentGems = purchase.RemainingGems,
+                }, Json, statusCode: StatusCodes.Status400BadRequest),
+                _ => Results.Json(new
+                {
+                    error = "每日特惠购买参数无效。",
+                    code = "TN-1010302",
+                    errorCode = "TN-1010302",
+                }, Json, statusCode: StatusCodes.Status400BadRequest),
+            };
+        }
+
+        return Results.Json(new AppPurchaseDailySpecialResponseDto
+        {
+            CollectionItemId = itemGuid.ToString("D"),
+            PurchaseAmount = listing.GemCost,
+            PurchaseDate = DateTime.UtcNow,
+            State = new StateDeltaResponseDto
+            {
+                Wallet = BuildWallet(acc, accounts),
+                CollectionItemsAdded = new[] { itemGuid },
+                DailySpecialPurchased = new DailySpecialPurchasedDeltaDto
+                {
+                    ListingId = listing.ListingID,
+                    CollectibleType = listing.CollectibleType,
+                },
+            },
+        }, Json);
+    }
+
+    /// <summary>处理宝箱商店宝石购买：校验鉴权、数量范围与宝石余额，按标准礼包阶梯价原子扣钻并入库未开宝箱。</summary>
+    private static async Task<IResult> HandleStorePurchaseChestsAsync(
+        HttpContext ctx,
+        AccountStore accounts,
+        int currentSeasonId)
+    {
+        var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
+        if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
+        var acc = auth.Account!;
+
+        string raw = await ReadBoundedBodyAsync(ctx, 4 * 1024);
+        if (!TryExtractRequestedChestQuantity(raw, out int qty))
+        {
+            return Results.Json(new
+            {
+                error = $"购买宝箱数量必须为 1 到 {MaxChestStorePurchaseQuantity} 之间的整数。",
+                code = "INVALID_QUANTITY",
+            }, Json, statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        int gemCost = ResolveChestStoreGemCost(qty);
+        var purchase = accounts.TryPurchaseStoreChests(acc, qty, gemCost);
+        if (!purchase.Ok)
+        {
+            if (purchase.FailReason == AccountStore.StorePurchaseFailReason.InsufficientGems)
+            {
+                return Results.Json(new
+                {
+                    error = $"宝石余额不足，购买 {qty} 个宝箱需要 {gemCost} 宝石，当前仅有 {purchase.RemainingGems} 宝石。",
+                    code = "TN-40001",
+                    errorCode = "TN-40001",
+                    requiredGems = gemCost,
+                    currentGems = purchase.RemainingGems,
+                }, Json, statusCode: StatusCodes.Status400BadRequest);
+            }
+
+            return Results.Json(new
+            {
+                error = "宝箱购买参数无效。",
+                code = "INVALID_PURCHASE",
+            }, Json, statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        return Results.Json(new AppStorePurchaseChestsResponseDto
+        {
+            accountId = acc.AccountId,
+            cost = new ClientChestCurrencyDto { CurrencyType = "Gem", Amount = gemCost },
+            State = new StateDeltaResponseDto
+            {
+                Wallet = BuildWallet(acc, accounts),
+                BundledChestsGranted = new BundledChestsGrantDto { count = qty, seasonId = currentSeasonId },
+            },
+        }, Json);
+    }
+
+    private static bool TryExtractRequestedChestQuantity(string raw, out int quantity)
+    {
+        quantity = 1;
+        if (string.IsNullOrWhiteSpace(raw))
+            return true;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return false;
+
+            foreach (string key in new[] { "quantity", "Quantity", "count", "Count" })
+            {
+                if (doc.RootElement.TryGetProperty(key, out var prop))
+                {
+                    if (prop.ValueKind != JsonValueKind.Number || !prop.TryGetInt32(out int parsed))
+                        return false;
+                    if (parsed < 1 || parsed > MaxChestStorePurchaseQuantity)
+                        return false;
+                    quantity = parsed;
+                    return true;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static UnopenedChestsDto BuildUnopenedChests(AccountStore.Account acc, AccountStore accounts) => new()
     {
         bundledUnopenedCount = accounts.GetUnopenedChestCount(acc),
@@ -2119,15 +2513,7 @@ public static class TempoNetEndpoints
                 ActiveRun = BuildActiveRunDto(acc, sessions, db),
             },
             featureAccess = AllAccess(acc),
-            accountSummary = new AccountSummaryDto
-            {
-                UserName = acc.Username,
-                Username = acc.Username,
-                Email = ResolveAccountEmail(acc),
-                IsEmailVerified = true,
-                AccountId = acc.AccountId,
-                CountryCode = "CN",
-            },
+            accountSummary = BuildAccountSummary(acc, accounts),
             seasonTrack = BuildSeasonTrack(curSeasonId),
             seasonTrackProgression = BuildSeasonTrackProgressionDto(acc, accounts, curSeasonId),
             chests = BuildUnopenedChests(acc, accounts),
@@ -2148,20 +2534,13 @@ public static class TempoNetEndpoints
     {
         var currentSeason = BuildSeasonDto(curSeasonId, repo);
         var allSeasons = BuildAllSeasonDtos(repo);
+        var dailySpecials = BuildDailySpecialsForAccount(acc, accounts, catalog, out _);
         return new BootstrapResponseDto
         {
             serverTime = DateTime.UtcNow,
             account = new BootstrapAccountDto
             {
-                summary = new AccountSummaryDto
-                {
-                    UserName = acc.Username,
-                    Username = acc.Username,
-                    Email = ResolveAccountEmail(acc),
-                    IsEmailVerified = true,
-                    AccountId = acc.AccountId,
-                    CountryCode = "CN",
-                },
+                summary = BuildAccountSummary(acc, accounts, catalog, hasDailySpecials: dailySpecials != null),
                 featureAccess = AllAccess(acc),
             },
             profile = new BootstrapProfileDto
@@ -2198,7 +2577,10 @@ public static class TempoNetEndpoints
                 loadouts = BuildHeroLoadoutsResponse(acc, accounts),
             },
             chests = BuildUnopenedChests(acc, accounts),
-            marketplace = new BootstrapMarketplaceDto(),
+            marketplace = new BootstrapMarketplaceDto
+            {
+                dailySpecials = dailySpecials,
+            },
             leaderboard = new LeaderboardPositionDto(),
             pendingRewards = Array.Empty<object>(),
             runRewardLevels = BuildRunRewardLevels().Cast<object>().ToArray(),

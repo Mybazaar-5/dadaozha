@@ -2068,15 +2068,15 @@ public sealed class V5OfficialParityTests
                 Assert.NotNull(recorded);
             }
 
-            // 单日桶与池总数严格有界，且 5 条内置种子幽灵全部保留未被误淘汰
-            Assert.Equal(PvpGhostPool.MaxBoardsPerDayBucket, pool.Count);
-            Assert.Equal(PvpGhostPool.MaxBoardsPerDayBucket - seedCount, pool.PlayerGhostCount);
+            // 静态底库永不占动态配额、永不被误淘汰；动态真人镜像严格受单桶 MaxBoardsPerDayBucket 上限约束
+            Assert.Equal(seedCount + PvpGhostPool.MaxBoardsPerDayBucket, pool.Count);
+            Assert.Equal(PvpGhostPool.MaxBoardsPerDayBucket, pool.PlayerGhostCount);
 
             // 最旧动态幽灵已被淘汰且其 boardId 已从 _knownBoardIds 移除，允许再次录入；最新动态幽灵仍在池内被去重拒绝
             var reAddedOldest = pool.RecordPlayerGhost(MakePlayerRun("v52_dyn_0000"), db);
             Assert.NotNull(reAddedOldest);
-            Assert.Equal(PvpGhostPool.MaxBoardsPerDayBucket, pool.Count);
-            Assert.Equal(PvpGhostPool.MaxBoardsPerDayBucket - seedCount, pool.PlayerGhostCount);
+            Assert.Equal(seedCount + PvpGhostPool.MaxBoardsPerDayBucket, pool.Count);
+            Assert.Equal(PvpGhostPool.MaxBoardsPerDayBucket, pool.PlayerGhostCount);
 
             var dupNewest = pool.RecordPlayerGhost(MakePlayerRun($"v52_dyn_{totalDynamic - 1:D4}"), db);
             Assert.Null(dupNewest);

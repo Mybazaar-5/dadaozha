@@ -37,6 +37,7 @@ public sealed class RunReportListItemDto
     public string HeroZh { get; init; } = "";
     public string PlayMode { get; init; } = "";
     public string ModeId { get; init; } = "standard";
+    public string ModeZh { get; init; } = "标准模式";
     public int Day { get; init; }
     public int Victories { get; init; }
     public int Defeats { get; init; }
@@ -44,6 +45,16 @@ public sealed class RunReportListItemDto
     public string EndedReason { get; init; } = "";
     public int DaysRecorded { get; init; }
     public DateTime SavedAt { get; init; }
+}
+
+/// <summary>本局生效的肉鸽突变词条摘要（供复盘书 JSON 与离线 HTML 展示真实中文名与效果描述）。</summary>
+public sealed class RunReportMutatorDto
+{
+    public string Id { get; init; } = "";
+    public string NameZh { get; init; } = "";
+    public string DescZh { get; init; } = "";
+    public bool IsPositive { get; init; } = true;
+    public double ScoreMultiplierDelta { get; init; }
 }
 
 /// <summary>GET /api/runs/{runId}/report 整局完整复盘书载荷。</summary>
@@ -54,6 +65,11 @@ public sealed class RunReportDto
     public string HeroZh { get; init; } = "";
     public string PlayMode { get; init; } = "";
     public string ModeId { get; init; } = "standard";
+    public string ModeZh { get; init; } = "标准模式";
+    public string? PresetId { get; init; }
+    public string? PresetZh { get; init; }
+    public List<string>? MutatorIds { get; init; }
+    public List<RunReportMutatorDto>? Mutators { get; init; }
     public int Victories { get; init; }
     public int Defeats { get; init; }
     public int MaxDay { get; init; }
@@ -484,6 +500,65 @@ public static class RunReportBuilder
 
     // ── 2. 整局复盘书聚合（含老对局 run_ghosts 兼容回退）─────────────────────────
 
+    /// <summary>将模式键（snake_case 或枚举名）统一映射为三端一致的中文玩法模式名。</summary>
+    public static string ResolveModeNameZh(string? modeId)
+    {
+        if (string.IsNullOrWhiteSpace(modeId))
+            return "标准模式";
+        return modeId.Trim().ToLowerInvariant().Replace("-", "_") switch
+        {
+            "standard" => "标准模式",
+            "endless_tower" or "endlesstower" => "无尽爬塔",
+            "cross_hero" or "cross_hero_mayhem" or "crossheromayhem" => "跨职业大乱斗",
+            "mutator" or "mutator_challenge" or "mutatorchallenge" => "肉鸽词条挑战",
+            "daily" or "daily_challenge" or "dailychallenge" => "每日同种子挑战",
+            "boss_rush" or "bossrush" => "Boss 车轮战",
+            "sandbox" or "sandbox_lab" or "sandboxlab" => "沙盒构筑实验室",
+            _ => modeId.Trim(),
+        };
+    }
+
+    /// <summary>将规则预设枚举统一映射为三端一致的中文预设名。</summary>
+    public static string ResolvePresetNameZh(EGameModePreset preset) => preset switch
+    {
+        EGameModePreset.EnhancedFun => "爽玩增强",
+        EGameModePreset.ExtremeRoguelike => "极限肉鸽",
+        EGameModePreset.Custom => "自定义",
+        _ => "经典官方",
+    };
+
+    /// <summary>将词条 ID 列表映射为包含中文名与效果描述的词条明细（支持内置 14 条与隔离 Mod 自定义词条）。</summary>
+    public static List<RunReportMutatorDto> ResolveMutatorDetails(
+        IEnumerable<string>? mutatorIds,
+        IReadOnlyDictionary<string, MutatorMetadata>? extraMutators = null)
+    {
+        var list = new List<RunReportMutatorDto>();
+        if (mutatorIds == null)
+            return list;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawId in mutatorIds)
+        {
+            if (string.IsNullOrWhiteSpace(rawId))
+                continue;
+            string id = rawId.Trim();
+            if (!seen.Add(id))
+                continue;
+            var meta = MutatorCatalog.TryGet(id, extraMutators)
+                ?? (extraMutators != null ? MutatorCatalog.TryGet(id, extraMutators: null) : null);
+            string nameZh = meta != null && !string.IsNullOrWhiteSpace(meta.NameZh) ? meta.NameZh.Trim() : id;
+            list.Add(new RunReportMutatorDto
+            {
+                Id = meta?.Id ?? id,
+                NameZh = nameZh,
+                DescZh = meta?.DescZh?.Trim() ?? "",
+                IsPositive = meta?.IsPositive ?? true,
+                ScoreMultiplierDelta = meta?.ScoreMultiplierDelta ?? 0.0,
+            });
+        }
+        return list;
+    }
+
     /// <summary>将持久化列表行转换为 GET /api/runs/reports/mine 响应 DTO。</summary>
     public static RunReportListResponse BuildRunListResponse(IReadOnlyList<Persistence.ReportRunSummaryRow> rows)
     {
@@ -491,13 +566,15 @@ public static class RunReportBuilder
         foreach (var row in rows)
         {
             string heroId = row.Hero == EHero.Common ? "Vanessa" : row.Hero.ToString();
+            string modeId = string.IsNullOrWhiteSpace(row.ModeId) ? "standard" : row.ModeId;
             items.Add(new RunReportListItemDto
             {
                 RunId = row.RunId,
                 Hero = heroId,
                 HeroZh = PlannerCatalogConstants.GetHeroNameZh(heroId),
                 PlayMode = row.PlayMode.ToString(),
-                ModeId = string.IsNullOrWhiteSpace(row.ModeId) ? "standard" : row.ModeId,
+                ModeId = modeId,
+                ModeZh = ResolveModeNameZh(modeId),
                 Day = (int)Math.Max(1u, row.Day),
                 Victories = (int)row.Victories,
                 Defeats = (int)row.Defeats,
@@ -573,13 +650,84 @@ public static class RunReportBuilder
 
         int maxDay = Math.Max((int)runRow.Day, days.Count > 0 ? days.Max(d => d.Day) : 1);
 
+        // 从轻量快照头提取本局锁定的规则预设、特殊模式与肉鸽词条，统一映射真实中文名
+        CustomRunRuleSet? runRules = null;
+        if (!string.IsNullOrWhiteSpace(runRow.Snapshot) && runRow.Snapshot.TrimStart().StartsWith('{'))
+        {
+            try
+            {
+                if (RunSnapshotSerializer.TryReadHeader(runRow.Snapshot, null, out var header) && header?.CustomRules != null)
+                    runRules = header.CustomRules;
+            }
+            catch
+            {
+                // 精简占位快照或历史格式头解析失败时安全回退
+            }
+        }
+
+        string modeId = string.IsNullOrWhiteSpace(runRow.ModeId) ? "standard" : runRow.ModeId;
+        if (string.Equals(modeId, "standard", StringComparison.OrdinalIgnoreCase)
+            && runRules != null
+            && runRules.SpecialModeId != ESpecialModeId.Standard)
+        {
+            modeId = Persistence.ResolveModeKey(runRules.SpecialModeId);
+        }
+
+        string modeZh = ResolveModeNameZh(modeId);
+        if (runRules != null && !string.IsNullOrWhiteSpace(runRules.CustomModeId))
+        {
+            try
+            {
+                string cmId = runRules.CustomModeId.Trim();
+                var effReg = modHost.ResolveEffectiveRegistryForMods(runRules.SelectedModIds);
+                var cm = effReg.GetCustomMode(cmId) ?? modHost.ResolveActiveCustomMode(cmId);
+                if (cm != null && !string.IsNullOrWhiteSpace(cm.NameZh))
+                    modeZh = cm.NameZh.Trim();
+            }
+            catch
+            {
+                // 自定义模式元数据解析异常时保留默认模式中文名
+            }
+        }
+
+        string? presetId = runRules != null ? runRules.PresetId.ToString() : null;
+        string? presetZh = runRules != null ? ResolvePresetNameZh(runRules.PresetId) : null;
+        List<string>? mutatorIds = null;
+        List<RunReportMutatorDto>? mutators = null;
+        if (runRules != null && runRules.MutatorIds is { Count: > 0 })
+        {
+            IReadOnlyDictionary<string, MutatorMetadata>? extraMutators = null;
+            try
+            {
+                var avail = modHost.GetAllAvailableMutators(runRules.SelectedModIds);
+                if (avail.Count > 0)
+                    extraMutators = avail.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                // Mod 词条元数据查询异常时回退内置 MutatorCatalog
+            }
+
+            var resolvedMutators = ResolveMutatorDetails(runRules.MutatorIds, extraMutators);
+            if (resolvedMutators.Count > 0)
+            {
+                mutators = resolvedMutators;
+                mutatorIds = resolvedMutators.Select(m => m.Id).ToList();
+            }
+        }
+
         return new RunReportDto
         {
             RunId = runRow.RunId,
             Hero = heroId,
             HeroZh = PlannerCatalogConstants.GetHeroNameZh(heroId),
             PlayMode = runRow.PlayMode.ToString(),
-            ModeId = string.IsNullOrWhiteSpace(runRow.ModeId) ? "standard" : runRow.ModeId,
+            ModeId = modeId,
+            ModeZh = modeZh,
+            PresetId = presetId,
+            PresetZh = presetZh,
+            MutatorIds = mutatorIds,
+            Mutators = mutators,
             Victories = (int)runRow.Victories,
             Defeats = (int)runRow.Defeats,
             MaxDay = maxDay,
@@ -1492,6 +1640,14 @@ html,body{margin:0;padding:0;background:radial-gradient(1200px 520px at 50% -80p
 .kpi{background:rgba(10,14,23,.65);border:1px solid rgba(216,169,74,.18);border-radius:10px;padding:9px 12px}
 .kpi-l{font-size:11px;color:var(--muted)}
 .kpi-v{font-size:18px;font-weight:800;color:var(--gold-hi);margin-top:2px}
+.mut-bar{margin-top:12px;padding:9px 12px;border-radius:10px;background:rgba(10,14,23,.68);border:1px solid rgba(216,169,74,.22);display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
+.mut-label{font-size:11.5px;font-weight:700;color:var(--gold-hi);padding:3px 0;white-space:nowrap}
+.mut-list{display:flex;flex-wrap:wrap;gap:7px;flex:1;min-width:0}
+.mut-chip{display:inline-flex;flex-wrap:wrap;align-items:center;gap:5px;padding:3px 9px;border-radius:8px;font-size:12px;border:1px solid rgba(216,169,74,.32);background:rgba(216,169,74,.1)}
+.mut-chip.pos{border-color:rgba(63,208,140,.42);background:rgba(63,208,140,.1);color:#9bf5ca}
+.mut-chip.neg{border-color:rgba(235,90,100,.45);background:rgba(235,90,100,.12);color:#ffb0b6}
+.mut-mult{font-size:10.5px;font-weight:700;padding:0 5px;border-radius:999px;background:rgba(9,13,20,.65);color:var(--gold-hi)}
+.mut-desc{font-size:11px;color:var(--muted)}
 .nav-bar{margin-top:14px;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
 .nav-tools{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
 .filter-group{display:flex;gap:6px;flex-wrap:wrap}
@@ -1644,8 +1800,32 @@ const ENCH_ZH = {
   Mossy:"苔藓",Lifesteal:"吸血"
 };
 const MODE_ZH = {
-  standard:"标准模式",endless_tower:"无尽爬塔",cross_hero:"全英雄混战",
-  mutator:"突变词条",daily:"每日挑战",boss_rush:"Boss车轮战",sandbox:"沙盒"
+  standard:"标准模式",Standard:"标准模式",
+  endless_tower:"无尽爬塔",EndlessTower:"无尽爬塔",
+  cross_hero:"跨职业大乱斗",CrossHeroMayhem:"跨职业大乱斗",
+  mutator:"肉鸽词条挑战",MutatorChallenge:"肉鸽词条挑战",
+  daily:"每日同种子挑战",DailyChallenge:"每日同种子挑战",
+  boss_rush:"Boss 车轮战",BossRush:"Boss 车轮战",
+  sandbox:"沙盒构筑实验室",SandboxLab:"沙盒构筑实验室"
+};
+const PRESET_ZH = {
+  PureOfficial:"经典官方",EnhancedFun:"爽玩增强",ExtremeRoguelike:"极限肉鸽",Custom:"自定义"
+};
+const MUTATOR_FALLBACK_ZH = {
+  turbo_frenzy:{nameZh:"极速狂潮",descZh:"全员物品冷却 -35%（下限 500ms），沙暴提前 5 秒启动",isPositive:false,scoreMultiplierDelta:0.25},
+  all_enchanted:{nameZh:"万物附魔",descZh:"商店、战利品、奇遇生成的所有物品 100% 附带合法随机附魔",isPositive:true,scoreMultiplierDelta:0.15},
+  double_economy:{nameZh:"双倍经济",descZh:"初始金币、每日收入、战斗与卖卡金币全部 ×2，物价不变",isPositive:true,scoreMultiplierDelta:-0.10},
+  glass_cannon:{nameZh:"玻璃大炮",descZh:"双方生命上限 -40%，所有伤害、灼烧与剧毒施加量 +80%",isPositive:false,scoreMultiplierDelta:0.35},
+  golden_start:{nameZh:"全金开局",descZh:"Day 1 解锁 8 格手牌，自动发放 2 件随机 Gold 物品与 1 个 Gold 技能",isPositive:true,scoreMultiplierDelta:-0.15},
+  shop_half_off:{nameZh:"商店全折",descZh:"商人买价统一 5 折（最低 1 金），刷新费用 -50%",isPositive:true,scoreMultiplierDelta:-0.10},
+  double_trigger:{nameZh:"双倍触发",descZh:"全员所有主动物品默认 Multicast +1（单卡额外加成封顶 +2）",isPositive:true,scoreMultiplierDelta:0.30},
+  blood_market:{nameZh:"血色黑市",descZh:"商店刷新 0 金币，但每次刷新消耗 5% 当前生命上限（下限 50 HP）",isPositive:false,scoreMultiplierDelta:0.25},
+  titan_vitality:{nameZh:"泰坦巨躯",descZh:"双方生命上限 ×2.5，护盾与再生效能 +50%，沙暴延后 10 秒",isPositive:true,scoreMultiplierDelta:0.20},
+  crit_overload:{nameZh:"暴击过载",descZh:"全员基础暴击率 +50%，暴击倍率由 200% 提升至 275%",isPositive:true,scoreMultiplierDelta:0.25},
+  frozen_wasteland:{nameZh:"冰霜荒原",descZh:"战斗每 4 秒随机冻结双方各 1 件未冻结物品 1.0 秒",isPositive:false,scoreMultiplierDelta:0.30},
+  event_carnival:{nameZh:"奇遇狂欢",descZh:"白昼奇遇事件与附魔/升阶祭坛出现权重 ×2.5",isPositive:true,scoreMultiplierDelta:0.15},
+  ironman_no_fates:{nameZh:"铁人无悔",descZh:"禁用 Fates 濒死复活、初始声望降为 10",isPositive:false,scoreMultiplierDelta:0.60},
+  cross_hero_chaos:{nameZh:"跨界异变",descZh:"每家常规商店额外混入 1~2 件跨英雄高阶物品",isPositive:true,scoreMultiplierDelta:0.20}
 };
 const PLAY_ZH = {Unranked:"普通匹配",Ranked:"排位赛",Normal:"普通匹配"};
 const END_ZH = {victory:"十胜登顶",defeat:"遗憾落败",conceded:"主动投降",shutdown:"对局终止",ended:"已结束"};
@@ -1744,6 +1924,37 @@ function currentDay(){
   return list[state.selectedIdx];
 }
 
+function resolveReportMutators(){
+  if (Array.isArray(DATA.mutators) && DATA.mutators.length){
+    return DATA.mutators.map(m => {
+      const id = String((m && m.id) || "").trim();
+      const fb = MUTATOR_FALLBACK_ZH[id.toLowerCase()];
+      return {
+        id,
+        nameZh: (m && m.nameZh) || (fb && fb.nameZh) || id,
+        descZh: (m && m.descZh) || (fb && fb.descZh) || "",
+        isPositive: m && typeof m.isPositive === "boolean" ? m.isPositive : (fb ? fb.isPositive : true),
+        scoreMultiplierDelta: (m && typeof m.scoreMultiplierDelta === "number") ? m.scoreMultiplierDelta : (fb ? fb.scoreMultiplierDelta : 0)
+      };
+    }).filter(m => m.nameZh);
+  }
+  if (Array.isArray(DATA.mutatorIds) && DATA.mutatorIds.length){
+    return DATA.mutatorIds.map(raw => {
+      const id = String(raw || "").trim();
+      if (!id) return null;
+      const fb = MUTATOR_FALLBACK_ZH[id.toLowerCase()];
+      return {
+        id,
+        nameZh: (fb && fb.nameZh) || id,
+        descZh: (fb && fb.descZh) || "",
+        isPositive: fb ? fb.isPositive : true,
+        scoreMultiplierDelta: fb ? fb.scoreMultiplierDelta : 0
+      };
+    }).filter(Boolean);
+  }
+  return [];
+}
+
 function renderHeader(){
   const h = heroInfo(DATA.hero);
   const days = Array.isArray(DATA.days) ? DATA.days : [];
@@ -1755,8 +1966,19 @@ function renderHeader(){
   const avgDur = durList.length ? durList.reduce((a,b)=>a+b,0)/durList.length : 0;
   const endTag = DATA.isEnded ? (END_ZH[DATA.endedReason] || DATA.endedReason || "已结束") : "进行中";
   const endCls = DATA.endedReason === "victory" ? "win" : (DATA.endedReason === "defeat" || DATA.endedReason === "conceded" ? "lose" : "draw");
-  const modeLabel = MODE_ZH[DATA.modeId] || DATA.modeId || "标准模式";
+  const modeLabel = DATA.modeZh || MODE_ZH[DATA.modeId] || DATA.modeId || "标准模式";
+  const presetLabel = DATA.presetZh || (DATA.presetId ? (PRESET_ZH[DATA.presetId] || DATA.presetId) : "");
   const playLabel = PLAY_ZH[DATA.playMode] || DATA.playMode || "";
+  const mutators = resolveReportMutators();
+  const mutBarHtml = mutators.length
+    ? `<div class="mut-bar"><span class="mut-label">生效词条（${mutators.length}）</span><div class="mut-list">${mutators.map(m => {
+        const cls = m.isPositive === false ? "neg" : "pos";
+        const icon = m.isPositive === false ? "🔥" : "✨";
+        const delta = Number(m.scoreMultiplierDelta) || 0;
+        const deltaStr = delta !== 0 ? `${delta > 0 ? "+" : ""}${delta.toFixed(2)}x` : "";
+        return `<span class="mut-chip ${cls}" title="${esc(m.descZh || m.nameZh)}"><b>${icon} ${esc(m.nameZh)}</b>${deltaStr ? `<span class="mut-mult">${esc(deltaStr)}</span>` : ""}${m.descZh ? `<span class="mut-desc">${esc(m.descZh)}</span>` : ""}</span>`;
+      }).join("")}</div></div>`
+    : "";
 
   document.getElementById("runHeader").innerHTML = `
     <div class="h-top">
@@ -1767,6 +1989,7 @@ function renderHeader(){
             <span>${esc(DATA.heroZh || h.zh)} · 整局离线复盘书</span>
             <span class="pill ${endCls}">${esc(endTag)}</span>
             <span class="pill">${esc(modeLabel)}${playLabel ? " · " + esc(playLabel) : ""}</span>
+            ${presetLabel ? `<span class="pill">${esc(presetLabel)}</span>` : ""}
             ${DATA.legacyFallback ? '<span class="pill draw">历史兼容快照</span>' : ""}
           </div>
           <div class="h-sub">
@@ -1784,6 +2007,7 @@ function renderHeader(){
         <button class="btn" id="btnArena">⚔ 送去竞技场</button>
       </div>
     </div>
+    ${mutBarHtml}
     <div class="kpi-row">
       <div class="kpi"><div class="kpi-l">最终战绩</div><div class="kpi-v">${DATA.victories || 0}W - ${DATA.defeats || 0}L</div></div>
       <div class="kpi"><div class="kpi-l">已归档战斗</div><div class="kpi-v">${days.length} 场</div></div>

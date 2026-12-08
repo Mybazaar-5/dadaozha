@@ -18,6 +18,22 @@
   const KIND_ZH = { event: '奇遇', merchant: '商人', monster: '野怪', pedestal: '祭坛' };
   const POWER_ZH = { Weak: '偏弱', Normal: '普通', Strong: '强', MetaBoss: '超强' };
   const SOURCE_ZH = { custom: '手搓', imported: '导入', sandbox: '沙盒', faced: '收藏', run: '来自对局' };
+  // 统一三端特殊玩法模式与规则预设中文名映射
+  const SPECIAL_MODE_ZH = {
+    Standard: '标准模式',
+    EndlessTower: '无尽爬塔',
+    CrossHeroMayhem: '跨职业大乱斗',
+    MutatorChallenge: '肉鸽词条挑战',
+    DailyChallenge: '每日同种子挑战',
+    BossRush: 'Boss 车轮战',
+    SandboxLab: '沙盒构筑实验室',
+  };
+  const PRESET_ZH = {
+    PureOfficial: '经典官方',
+    EnhancedFun: '爽玩增强',
+    ExtremeRoguelike: '极限肉鸽',
+    Custom: '自定义',
+  };
   const DEFAULT_HEROES = [
     { id: 'Vanessa', nameZh: '瓦内莎' }, { id: 'Pygmalien', nameZh: '皮格马利翁' }, { id: 'Dooley', nameZh: '杜利' },
     { id: 'Mak', nameZh: '马克' }, { id: 'Jules', nameZh: '朱尔斯' }, { id: 'Stelle', nameZh: '斯黛尔' },
@@ -118,6 +134,22 @@
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
   function heroName(id) { return state.heroZh[id] || id || '未知英雄'; }
   function tierZh(t) { return TIER_ZH[t] || t || '青铜'; }
+  function specialModeZh(id) { return SPECIAL_MODE_ZH[id] || id || '标准模式'; }
+  function presetZh(id) { return PRESET_ZH[id] || id || '经典官方'; }
+  /** 检查当前玩法模式与「固定阵容（FixedLineup）」是否存在冲突或静默跳过风险。 */
+  function getFixedLineupModeConflict(r) {
+    const mode = r && r.specialModeId;
+    if (mode === 'BossRush') {
+      if (r.bossRushIncludeMilestonePvp === false) {
+        return `你当前选的是「${specialModeZh('BossRush')}」且已关闭里程碑 PvP：整局不会触发第 6 小时 PvP，固定阵容对手不会出场；如需按固定方案对阵，请开启里程碑 PvP 或切换到其他模式。`;
+      }
+      return `你当前选的是「${specialModeZh('BossRush')}」：仅里程碑波次（第 5、10… 天）会触发第 6 小时 PvP，其余非里程碑天安排的固定对手会静默跳过。`;
+    }
+    if (mode === 'SandboxLab') {
+      return `你当前选的是「${specialModeZh('SandboxLab')}」：沙盒实验室以自由构筑与主动模拟测试为主（三禁隔离），不会按常规每日 PvP 节奏依次对阵固定阵容；如需体验固定对手方案，请切换到其他模式。`;
+    }
+    return '';
+  }
   function fmtDays(days) {
     if (!days || !days.length) return '无';
     const sorted = [...days].sort((a, b) => a - b);
@@ -152,22 +184,87 @@
     setTimeout(() => el.remove(), ms);
   }
 
+  function bytesToBase64(bytes) {
+    const chunkSize = 0x4000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function utf8ToBase64(text) {
+    const str = String(text ?? '');
+    if (typeof TextEncoder !== 'undefined') {
+      return bytesToBase64(new TextEncoder().encode(str));
+    }
+    return btoa(unescape(encodeURIComponent(str)));
+  }
+
+  function hasNativeDownloadBridge() {
+    return !!(window.BazaarNative && typeof window.BazaarNative.saveDownloadFile === 'function');
+  }
+
+  function parseNativeBridgeResult(raw) {
+    if (raw && typeof raw === 'object') return raw;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return { ok: true };
+      try { return JSON.parse(trimmed); } catch { return { ok: true, message: trimmed }; }
+    }
+    return { ok: raw !== false };
+  }
+
+  function saveNativeDownloadFile(filename, mime, base64) {
+    if (!hasNativeDownloadBridge()) return null;
+    const raw = window.BazaarNative.saveDownloadFile(String(filename || 'download.bin'), String(mime || 'application/octet-stream'), String(base64 || ''));
+    const res = parseNativeBridgeResult(raw);
+    if (res && res.ok === false) {
+      throw new Error(res.error || '原生文件保存失败');
+    }
+    return res || { ok: true };
+  }
+
   async function copyText(text, okMsg = '已复制') {
+    const str = String(text ?? '');
+    // 1. 优先尝试 Android WebView 原生剪贴板桥接（http://127.0.0.1 下免权限限制）
     try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = h('textarea', { style: { position: 'fixed', left: '-9999px', top: '0' } });
-        ta.value = text;
-        document.body.appendChild(ta);
-        ta.select();
-        const ok = document.execCommand('copy');
-        ta.remove();
-        if (!ok) throw new Error('copy failed');
+      if (window.BazaarNative && typeof window.BazaarNative.copyText === 'function') {
+        const nativeRes = window.BazaarNative.copyText(str);
+        const parsed = parseNativeBridgeResult(nativeRes);
+        if (parsed.ok !== false) {
+          toast(okMsg);
+          return true;
+        }
       }
+    } catch {
+      // 原生桥接异常时继续回退到标准浏览器剪贴板
+    }
+    // 2. 尝试现代 Clipboard API
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(str);
+        toast(okMsg);
+        return true;
+      } catch {
+        // 失焦或权限受限时回退 execCommand
+      }
+    }
+    // 3. 兜底回退传统 textarea + execCommand('copy')
+    try {
+      const ta = h('textarea', { style: { position: 'fixed', left: '-9999px', top: '0' } });
+      ta.value = str;
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (!ok) throw new Error('copy failed');
       toast(okMsg);
+      return true;
     } catch {
       toast('浏览器不允许自动复制，请手动选中后复制', 'warn');
+      return false;
     }
   }
 
@@ -546,11 +643,16 @@
     const reset = $('gsOppReset');
     if (r.ghostOpponentMode === 'FixedLineup' && r.selectedGhostLineupId) {
       const l = selectedLineupSummary();
-      gsOpp.textContent = l ? `方案「${l.name}」（${l.dayNumbers.length} 天固定）` : '所选方案已不存在（按全随机）';
+      const conflictMsg = l ? getFixedLineupModeConflict(r) : '';
+      gsOpp.textContent = l
+        ? `方案「${l.name}」（${l.dayNumbers.length} 天固定${conflictMsg ? ` · ⚠ 与${specialModeZh(r.specialModeId)}冲突` : ''}）`
+        : '所选方案已不存在（按全随机）';
+      gsOpp.title = conflictMsg || '';
       gsOpp.classList.toggle('off', !l);
       reset.classList.remove('hidden');
     } else {
       gsOpp.textContent = '全随机';
+      gsOpp.title = '';
       gsOpp.classList.add('off');
       reset.classList.add('hidden');
     }
@@ -1048,6 +1150,10 @@
     }
     if (isSelected && state.ctx && state.ctx.activeRun && !state.ctx.activeRun.isFinished) {
       ed.appendChild(h('div', { class: 'hint-box' }, '你有进行中的对局：它开局时已经锁定了当时的方案，这里的修改从下一局开始生效。'));
+    }
+    const modeConflict = getFixedLineupModeConflict(rules());
+    if (modeConflict) {
+      ed.appendChild(h('div', { class: 'warn-box', text: modeConflict }));
     }
 
     // 时间轴
@@ -2968,7 +3074,13 @@
     if (seed) patch.customSeedText = seed; // 方案配了种子：种子一起换上，事件才和方案对得上
     const r = await applyRulesPatch(patch,
       `下一局起：${seed ? `种子 ${seed}，` : ''}${fmtDays(days)}的对手按方案出战，其他天随机`);
-    if (r) { renderEditor(); renderLineupList(); syncSeedInputFromRules(true); }
+    if (r) {
+      renderEditor();
+      renderLineupList();
+      syncSeedInputFromRules(true);
+      const conflictMsg = getFixedLineupModeConflict(rules());
+      if (conflictMsg) toast(conflictMsg, 'warn', 6500);
+    }
   }
 
   /** 给方案配种子：只认固定格式的种子码。 */
@@ -3076,7 +3188,18 @@
   function downloadShareFile(r) {
     const s = r.summary || {};
     const name = `大盗扎分享_${s.seedText || 'seed'}_${(r.shortCode || '').replace(/[^A-Z0-9-]/gi, '')}.txt`;
-    const blob = new Blob([`${r.offlineCode || ''}\r\n`], { type: 'text/plain;charset=utf-8' });
+    const content = `${r.offlineCode || ''}\r\n`;
+    if (hasNativeDownloadBridge()) {
+      try {
+        const res = saveNativeDownloadFile(name, 'text/plain', utf8ToBase64(content));
+        toast(res && res.path ? `分享文件已保存：${res.path}` : '分享文件已保存至下载目录', 'ok', 5000);
+        return;
+      } catch (e) {
+        showError(e, '保存分享文件失败');
+        return;
+      }
+    }
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = h('a', { href: url, download: name });
     document.body.appendChild(a);
@@ -3208,7 +3331,13 @@
       st.appendChild(h('div', { class: 'muted', text: '现在没有设置种子，下一局是普通随机局。' }));
     }
     if (cur && r.specialModeId === 'DailyChallenge') {
-      st.appendChild(h('div', { class: 'warn-box', text: '你当前选的是「每日挑战」模式：每日挑战使用当天的官方种子，这里的种子要切换到其他模式后才会生效。' }));
+      st.appendChild(h('div', { class: 'warn-box', text: `你当前选的是「${specialModeZh('DailyChallenge')}」模式：每日挑战使用当天的官方种子，这里的种子要切换到其他模式后才会生效。` }));
+    }
+    if (r.ghostOpponentMode === 'FixedLineup' && r.selectedGhostLineupId) {
+      const lineupConflict = getFixedLineupModeConflict(r);
+      if (lineupConflict) {
+        st.appendChild(h('div', { class: 'warn-box', text: lineupConflict }));
+      }
     }
     const run = state.ctx && state.ctx.activeRun;
     if (run && !run.isFinished) {
@@ -4150,6 +4279,10 @@
     TIER_ZH,
     ENCH_ZH,
     SIZE_W,
+    SPECIAL_MODE_ZH,
+    PRESET_ZH,
+    specialModeZh,
+    presetZh,
     $,
     h,
     clear,
@@ -4160,6 +4293,10 @@
     openModal,
     confirmDialog,
     copyText,
+    utf8ToBase64,
+    hasNativeDownloadBridge,
+    parseNativeBridgeResult,
+    saveNativeDownloadFile,
     heroName,
     tierZh,
     fmtTime,

@@ -42,6 +42,7 @@ public static class CustomRuleEndpoints
     }
 
     private sealed record SpecialModeCatalogEntry(
+        string Id,
         ESpecialModeId ModeId,
         string Key,
         string Category,
@@ -72,6 +73,7 @@ public static class CustomRuleEndpoints
             object rawBase = catalogProvider?.Invoke() ?? new { };
             var presets = PresetCatalog.All.Select(p => new
             {
+                id = p.PresetId.ToString(),
                 presetId = p.PresetId.ToString(),
                 key = p.Key,
                 nameZh = p.NameZh,
@@ -121,8 +123,24 @@ public static class CustomRuleEndpoints
             var dailySpec = DailyChallengeSeedGenerator.GenerateSpec();
             var dailyMutatorDetails = dailySpec.MutatorIds
                 .Select(id => MutatorCatalog.ById.TryGetValue(id, out var meta)
-                    ? new { id = meta.Id, nameZh = meta.NameZh, descZh = meta.DescZh, scoreMultiplierDelta = meta.ScoreMultiplierDelta }
-                    : new { id, nameZh = id, descZh = "", scoreMultiplierDelta = 0.0 })
+                    ? new
+                    {
+                        id = meta.Id,
+                        nameZh = meta.NameZh,
+                        descZh = meta.DescZh,
+                        scoreMultiplierDelta = meta.ScoreMultiplierDelta,
+                        isPositive = meta.IsPositive,
+                        conflictGroup = meta.ConflictGroup,
+                    }
+                    : new
+                    {
+                        id,
+                        nameZh = id,
+                        descZh = "",
+                        scoreMultiplierDelta = 0.0,
+                        isPositive = true,
+                        conflictGroup = (string?)null,
+                    })
                 .ToList();
             long secondsUntilReset = Math.Max(0, (long)Math.Ceiling((dailySpec.NextResetUtc - DateTimeOffset.UtcNow).TotalSeconds));
 
@@ -175,12 +193,16 @@ public static class CustomRuleEndpoints
 
         app.MapGet("/custom-rules/me", (HttpContext ctx) =>
         {
-            string accountId = ResolveAccountId(ctx, accounts);
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
             return Results.Json(store.Get(accountId), JsonOpts);
         });
 
         app.MapPut("/custom-rules/me", async (HttpContext ctx) =>
         {
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
+
             try
             {
                 using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted);
@@ -191,7 +213,6 @@ public static class CustomRuleEndpoints
                 if (incoming == null)
                     return Results.BadRequest(new { error = "请求体不能为空。" });
 
-                string accountId = ResolveAccountId(ctx, accounts);
                 var current = store.Get(accountId);
                 bool Has(string name)
                 {
@@ -220,10 +241,27 @@ public static class CustomRuleEndpoints
                         ? new List<string>(current.ExcludedRandomHeroes)
                         : new List<string>();
                 }
+                // 部分更新或旧版客户端省略开局预设项时保活，防止意外清零玩家已配好的开局物品、技能与初始经验
+                if (!Has("startingItems"))
+                {
+                    incoming.StartingItems = CloneStartingCardSpecs(current.StartingItems);
+                }
+                if (!Has("startingSkills"))
+                {
+                    incoming.StartingSkills = CloneStartingCardSpecs(current.StartingSkills);
+                }
+                if (!Has("startingExperience"))
+                {
+                    incoming.StartingExperience = current.StartingExperience;
+                }
 
                 // 老客户端在旧的整数种子框里填了新值 → 清空文本种子，让旧整数种子按旧行为生效
                 if (!Has("customSeedText") && incoming.FixedRunSeed is int legacy && legacy != 0 && legacy != current.FixedRunSeed)
                     incoming.CustomSeedText = null;
+
+                // 若用户修改规则使其偏离原声明预设（如微调基础数值、开局卡牌、遭遇倍率、模式专参或在标准模式附带词条），自动标记为 Custom
+                var extraMutators = ResolveAvailableModMutators(modHost, incoming.SelectedModIds);
+                incoming.PresetId = incoming.ResolveEffectivePresetId(extraMutators, preserveUnregisteredMutators: modHost == null);
 
                 var updated = store.Set(accountId, incoming);
                 return Results.Json(updated, JsonOpts);
@@ -237,6 +275,9 @@ public static class CustomRuleEndpoints
         // ── 快捷切换预设档位（PureOfficial / EnhancedFun / ExtremeRoguelike / Custom）──
         app.MapPost("/custom-rules/me/preset/{presetId}", async (HttpContext ctx, string presetId) =>
         {
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
+
             if (!TryParsePresetId(presetId, out var parsedPreset))
             {
                 return Results.BadRequest(new
@@ -264,62 +305,77 @@ public static class CustomRuleEndpoints
             }
             catch { }
 
-            string accountId = ResolveAccountId(ctx, accounts);
             var current = store.Get(accountId);
             bool resetMode = string.Equals(ctx.Request.Query["resetMode"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
             var targetMode = requestedMode ?? (resetMode ? ESpecialModeId.Standard : current.SpecialModeId);
 
-            CustomRunRuleSet next;
-            if (parsedPreset == EGameModePreset.Custom)
+            var noticesZh = new List<string>();
+            var warningsZh = new List<string>();
+            var filteredMutators = new List<FilteredMutatorReason>();
+            var extraMutators = ResolveAvailableModMutators(modHost, current.SelectedModIds);
+
+            // 若当前处于每日同种子挑战且未显式要求留在每日挑战，切换非经典官方预设时自动切回标准经典，避免破坏每日公平配方
+            if (targetMode == ESpecialModeId.DailyChallenge && requestedMode == null && parsedPreset != EGameModePreset.PureOfficial)
             {
-                next = current.CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
+                targetMode = ESpecialModeId.Standard;
+                string note = "「每日同种子挑战」固定使用「经典官方」配方，切换其他档位时已自动回到「标准经典」模式";
+                noticesZh.Add(note);
+                warningsZh.Add(note);
+            }
+
+            CustomRunRuleSet next;
+            if (targetMode == ESpecialModeId.DailyChallenge)
+            {
+                var spec = DailyChallengeSeedGenerator.GenerateSpec();
+                next = spec.RuleSet.CloneNormalized();
+                next.SelectedArchetypeMask = current.SelectedArchetypeMask;
+                if (parsedPreset != EGameModePreset.PureOfficial)
+                {
+                    string note = "「每日同种子挑战」固定锁定为「经典官方」与今日配方";
+                    noticesZh.Add(note);
+                    warningsZh.Add(note);
+                }
+                ApplyMutatorsForModeSwitch(current, next, targetMode, preserveCustomMutators: false, modHost, extraMutators, filteredMutators);
+                if ((current.StartingItems is { Count: > 0 }) || (current.StartingSkills is { Count: > 0 }))
+                {
+                    string note = "「每日同种子挑战」不带入开局固定物品/技能，已自动清空";
+                    noticesZh.Add(note);
+                    warningsZh.Add(note);
+                }
+            }
+            else if (parsedPreset == EGameModePreset.Custom)
+            {
+                next = current.CloneNormalized(extraMutators, preserveUnregisteredMutators: modHost == null);
                 next.PresetId = EGameModePreset.Custom;
                 next.SpecialModeId = targetMode;
+                // Custom 档位保留玩家既有词条，仅做合法性与互斥消解并反馈过滤原因
+                ApplyMutatorsForModeSwitch(current, next, targetMode, preserveCustomMutators: true, modHost, extraMutators, filteredMutators);
             }
             else
             {
                 next = PresetCatalog.Create(parsedPreset, targetMode);
                 next.SelectedArchetypeMask = current.SelectedArchetypeMask;
-                if (current.MutatorIds is { Count: > 0 } && targetMode is ESpecialModeId.MutatorChallenge or ESpecialModeId.EndlessTower or ESpecialModeId.CrossHeroMayhem or ESpecialModeId.BossRush)
-                {
-                    next.MutatorIds = new List<string>(current.MutatorIds);
-                }
+                ApplyMutatorsForModeSwitch(current, next, targetMode, preserveCustomMutators: false, modHost, extraMutators, filteredMutators);
             }
 
-            if (current.SelectedModIds is { Count: > 0 })
-            {
-                next.SelectedModIds = new List<string>(current.SelectedModIds);
-            }
-            // 与客户端 F8 切预设一致：保留玩家已配置的开局固定物品/技能，以及种子与每日对手剧本设置（每日挑战除外）
-            if (targetMode != ESpecialModeId.DailyChallenge)
-            {
-                if (current.StartingItems is { Count: > 0 })
-                    next.StartingItems = new List<PresetCardSpec>(current.StartingItems);
-                if (current.StartingSkills is { Count: > 0 })
-                    next.StartingSkills = new List<PresetCardSpec>(current.StartingSkills);
-            }
-            next.CustomSeedText = current.CustomSeedText;
-            next.GhostOpponentMode = current.GhostOpponentMode;
-            next.SelectedGhostLineupId = current.SelectedGhostLineupId;
-            next.ExcludedRandomHeroes = current.ExcludedRandomHeroes is { Count: > 0 }
-                ? new List<string>(current.ExcludedRandomHeroes)
-                : new List<string>();
-            next = next.CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
+            PreserveUserPreferencesAcrossSwitch(current, next, targetMode);
+            next = next.CloneNormalized(extraMutators, preserveUnregisteredMutators: modHost == null);
 
+            var preSaveMutators = new List<string>(next.MutatorIds);
             var updated = store.Set(accountId, next);
-            return Results.Json(new
-            {
-                ok = true,
-                presetId = updated.PresetId.ToString(),
-                specialModeId = updated.SpecialModeId.ToString(),
-                messageZh = $"已切换至「{ResolvePresetNameZh(updated.PresetId)}」档位",
-                rules = updated,
-            }, JsonOpts);
+            AppendPostStoreStrippedMutators(preSaveMutators, updated.MutatorIds, extraMutators, filteredMutators);
+            FinalizeMutatorFeedback(updated, extraMutators, noticesZh, warningsZh, filteredMutators);
+
+            string baseMsg = $"已切换至「{ResolvePresetNameZh(updated.PresetId)}」档位（{ResolveModeNameZh(updated.SpecialModeId)}）";
+            return BuildSwitchResponse(updated, baseMsg, noticesZh, warningsZh, filteredMutators);
         });
 
         // ── 快捷切换玩法模式（Standard + 5 大新模式 + DailyChallenge）──
         app.MapPost("/custom-rules/me/mode/{modeId}", async (HttpContext ctx, string modeId) =>
         {
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
+
             if (!TryParseSpecialModeId(modeId, out var parsedMode))
             {
                 return Results.BadRequest(new
@@ -349,67 +405,81 @@ public static class CustomRuleEndpoints
             }
             catch
             {
-                // 空体或非 JSON 时安全忽略，回退账号当前预设
+                // 空体或非 JSON 时安全忽略，按下方模式策略确定基础预设
             }
 
-            string accountId = ResolveAccountId(ctx, accounts);
             var current = store.Get(accountId);
-            CustomRunRuleSet next;
+            var noticesZh = new List<string>();
+            var warningsZh = new List<string>();
+            var filteredMutators = new List<FilteredMutatorReason>();
+            var extraMutators = ResolveAvailableModMutators(modHost, current.SelectedModIds);
 
+            CustomRunRuleSet next;
             if (parsedMode == ESpecialModeId.DailyChallenge)
             {
                 var spec = DailyChallengeSeedGenerator.GenerateSpec();
                 next = spec.RuleSet.CloneNormalized();
                 next.SelectedArchetypeMask = current.SelectedArchetypeMask;
+                ApplyMutatorsForModeSwitch(current, next, parsedMode, preserveCustomMutators: false, modHost, extraMutators, filteredMutators);
+                if ((current.StartingItems is { Count: > 0 }) || (current.StartingSkills is { Count: > 0 }))
+                {
+                    string note = "「每日同种子挑战」不带入开局固定物品/技能，已自动清空";
+                    noticesZh.Add(note);
+                    warningsZh.Add(note);
+                }
             }
             else
             {
-                var basePreset = requestedPreset
-                    ?? (current.PresetId == EGameModePreset.Custom ? EGameModePreset.PureOfficial : current.PresetId);
+                EGameModePreset basePreset;
+                if (requestedPreset.HasValue)
+                {
+                    basePreset = requestedPreset.Value;
+                }
+                else if (parsedMode == ESpecialModeId.Standard)
+                {
+                    // 根治 EnhancedFun 粘滞 +1 野怪选卡 Bug：切回标准经典模式且未显式指定预设时，强制回退「经典官方」
+                    basePreset = EGameModePreset.PureOfficial;
+                    if (current.PresetId != EGameModePreset.PureOfficial)
+                    {
+                        string note = $"切回「标准经典」时预设已由「{ResolvePresetNameZh(current.PresetId)}」自动重置为「经典官方」（野怪单选等数值对齐官方）";
+                        noticesZh.Add(note);
+                        warningsZh.Add(note);
+                    }
+                }
+                else if (current.PresetId == EGameModePreset.Custom)
+                {
+                    basePreset = EGameModePreset.PureOfficial;
+                    string note = "原「自定义」数值微调已重置为「经典官方」预设（已选词条按新模式规则保留）";
+                    noticesZh.Add(note);
+                    warningsZh.Add(note);
+                }
+                else
+                {
+                    basePreset = current.PresetId;
+                }
+
                 next = PresetCatalog.Create(basePreset, parsedMode);
                 next.SelectedArchetypeMask = current.SelectedArchetypeMask;
-
-                if (parsedMode == ESpecialModeId.MutatorChallenge && current.MutatorIds is { Count: > 0 })
-                {
-                    next.MutatorIds = new List<string>(current.MutatorIds);
-                }
+                ApplyMutatorsForModeSwitch(current, next, parsedMode, preserveCustomMutators: false, modHost, extraMutators, filteredMutators);
             }
 
-            // 保留玩家勾选的单局/社区 Mod 列表，切模式不丢已选 Mod
-            if (current.SelectedModIds is { Count: > 0 })
-            {
-                next.SelectedModIds = new List<string>(current.SelectedModIds);
-            }
-            // 非每日挑战切换模式时保留玩家已配置的开局固定物品与技能（与 F8 本地切模式逻辑对齐）
-            if (parsedMode != ESpecialModeId.DailyChallenge)
-            {
-                if (current.StartingItems is { Count: > 0 })
-                    next.StartingItems = new List<PresetCardSpec>(current.StartingItems);
-                if (current.StartingSkills is { Count: > 0 })
-                    next.StartingSkills = new List<PresetCardSpec>(current.StartingSkills);
-            }
-            // 保留种子与每日对手剧本设置（切模式不应清掉）
-            next.CustomSeedText = current.CustomSeedText;
-            next.GhostOpponentMode = current.GhostOpponentMode;
-            next.SelectedGhostLineupId = current.SelectedGhostLineupId;
-            next.ExcludedRandomHeroes = current.ExcludedRandomHeroes is { Count: > 0 }
-                ? new List<string>(current.ExcludedRandomHeroes)
-                : new List<string>();
-            next = next.CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
+            PreserveUserPreferencesAcrossSwitch(current, next, parsedMode);
+            next = next.CloneNormalized(extraMutators, preserveUnregisteredMutators: modHost == null);
 
+            var preSaveMutators = new List<string>(next.MutatorIds);
             var updated = store.Set(accountId, next);
-            return Results.Json(new
-            {
-                ok = true,
-                presetId = updated.PresetId.ToString(),
-                specialModeId = updated.SpecialModeId.ToString(),
-                messageZh = $"已切换至「{ResolveModeNameZh(updated.SpecialModeId)}」模式",
-                rules = updated,
-            }, JsonOpts);
+            AppendPostStoreStrippedMutators(preSaveMutators, updated.MutatorIds, extraMutators, filteredMutators);
+            FinalizeMutatorFeedback(updated, extraMutators, noticesZh, warningsZh, filteredMutators);
+
+            string baseMsg = $"已切换至「{ResolveModeNameZh(updated.SpecialModeId)}」模式（{ResolvePresetNameZh(updated.PresetId)}）";
+            return BuildSwitchResponse(updated, baseMsg, noticesZh, warningsZh, filteredMutators);
         });
 
         app.MapPut("/custom-rules/me/tendency", async (HttpContext ctx) =>
         {
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
+
             TendencyUpdateDto? req;
             try
             {
@@ -426,7 +496,6 @@ public static class CustomRuleEndpoints
             if (req == null)
                 return Results.BadRequest(new { error = "请求体不能为空。" });
 
-            string accountId = ResolveAccountId(ctx, accounts);
             var current = store.Get(accountId);
             current.SelectedArchetypeMask = req.SelectedArchetypeMask;
             var updated = store.Set(accountId, current);
@@ -435,14 +504,18 @@ public static class CustomRuleEndpoints
 
         app.MapPost("/custom-rules/me/reset", (HttpContext ctx) =>
         {
-            string accountId = ResolveAccountId(ctx, accounts);
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
+
             var reset = store.Reset(accountId);
             return Results.Json(reset, JsonOpts);
         });
 
         app.MapGet("/custom-rules/me/active-run-tendency", async (HttpContext ctx) =>
         {
-            string accountId = ResolveAccountId(ctx, accounts);
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
+
             var session = FindSessionForAccount(sessions, accountId);
             if (session == null)
             {
@@ -517,7 +590,10 @@ public static class CustomRuleEndpoints
                     hasActiveRun = true,
                     runId = handle.Run.RunId,
                     playMode = handle.Run.PlayMode.ToString(),
+                    presetId = activeRules.PresetId.ToString(),
+                    presetNameZh = ResolvePresetNameZh(activeRules.PresetId),
                     specialModeId = activeRules.SpecialModeId.ToString(),
+                    specialModeNameZh = ResolveModeNameZh(activeRules.SpecialModeId),
                     hero = handle.Run.Hero.ToString(),
                     day = handle.Run.Day,
                     hour = handle.Run.Hour,
@@ -544,7 +620,8 @@ public static class CustomRuleEndpoints
         // 避免反代探测/旧客户端或重定向降级产生 405 Method Not Allowed 噪音。
         app.MapGet("/custom-rules/me/lock-opening-tendency", async (HttpContext ctx) =>
         {
-            string accountId = ResolveAccountId(ctx, accounts);
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
             var session = FindSessionForAccount(sessions, accountId);
             if (session == null)
             {
@@ -605,7 +682,10 @@ public static class CustomRuleEndpoints
                     hasActiveRun = true,
                     runId = handle.Run.RunId,
                     playMode = handle.Run.PlayMode.ToString(),
+                    presetId = activeRules.PresetId.ToString(),
+                    presetNameZh = ResolvePresetNameZh(activeRules.PresetId),
                     specialModeId = activeRules.SpecialModeId.ToString(),
+                    specialModeNameZh = ResolveModeNameZh(activeRules.SpecialModeId),
                     hero = handle.Run.Hero.ToString(),
                     day = handle.Run.Day,
                     hour = handle.Run.Hour,
@@ -627,6 +707,9 @@ public static class CustomRuleEndpoints
 
         app.MapPost("/custom-rules/me/lock-opening-tendency", async (HttpContext ctx) =>
         {
+            if (!TryResolveAuthenticatedAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
+
             LockOpeningTendencyDto? req;
             try
             {
@@ -643,7 +726,6 @@ public static class CustomRuleEndpoints
             if (req == null)
                 return Results.BadRequest(new { error = "请求体不能为空。" });
 
-            string accountId = ResolveAccountId(ctx, accounts);
             var session = FindSessionForAccount(sessions, accountId);
             if (session == null)
             {
@@ -751,70 +833,77 @@ public static class CustomRuleEndpoints
     private static List<SpecialModeCatalogEntry> BuildSpecialModesCatalog() =>
     [
         new(
+            ESpecialModeId.Standard.ToString(),
             ESpecialModeId.Standard,
             "standard",
             GamePlayMode.Standard.ToString(),
-            "标准经典模式",
+            PresetCatalog.GetSpecialModeNameZh(ESpecialModeId.Standard),
             "原汁原味的 10 胜制大巴扎对局，支持搭配三套预设档位",
             "经典",
             AllowsStandardGhostPool: true,
             AllowsLeaderboard: true,
             PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.Standard)),
         new(
+            ESpecialModeId.EndlessTower.ToString(),
             ESpecialModeId.EndlessTower,
             "endless_tower",
             GamePlayMode.EndlessTower.ToString(),
-            "无尽爬塔模式",
+            PresetCatalog.GetSpecialModeNameZh(ESpecialModeId.EndlessTower),
             "10 胜后不停局，持续攀登至最高 99 层！Day 11+ 动态缩放野怪与强敌，每 5 层里程碑回复声望并奖励高额金币",
             "无尽",
             AllowsStandardGhostPool: false,
             AllowsLeaderboard: true,
             PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.EndlessTower)),
         new(
+            ESpecialModeId.CrossHeroMayhem.ToString(),
             ESpecialModeId.CrossHeroMayhem,
             "cross_hero",
             GamePlayMode.CrossHeroMayhem.ToString(),
-            "跨职业大乱斗",
+            PresetCatalog.GetSpecialModeNameZh(ESpecialModeId.CrossHeroMayhem),
             "打破英雄卡池壁垒！保留 40% 本英雄核心保底，其余 60% 全英雄物品与技能跨界混出，创造终极神仙联动",
             "混池",
             AllowsStandardGhostPool: false,
             AllowsLeaderboard: true,
             PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.CrossHeroMayhem)),
         new(
+            ESpecialModeId.MutatorChallenge.ToString(),
             ESpecialModeId.MutatorChallenge,
             "mutator",
             GamePlayMode.MutatorAndDailyChallenge.ToString(),
-            "肉鸽词条挑战",
+            PresetCatalog.GetSpecialModeNameZh(ESpecialModeId.MutatorChallenge),
             "自由搭配 14 条官方肉鸽突变词条与 Mod 词条，自定义刺激对局并按词条危险度叠加积分倍率",
             "词条",
             AllowsStandardGhostPool: false,
             AllowsLeaderboard: true,
             PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.MutatorChallenge)),
         new(
+            ESpecialModeId.DailyChallenge.ToString(),
             ESpecialModeId.DailyChallenge,
             "daily",
             GamePlayMode.MutatorAndDailyChallenge.ToString(),
-            "每日同种子挑战",
+            PresetCatalog.GetSpecialModeNameZh(ESpecialModeId.DailyChallenge),
             "每日零点（UTC+8）全服同步锁定同一随机种子与词条组合，绝对公平角逐每日排行榜榜首",
             "每日",
             AllowsStandardGhostPool: false,
             AllowsLeaderboard: true,
             DailyChallengeSeedGenerator.GenerateSpec().RuleSet),
         new(
+            ESpecialModeId.BossRush.ToString(),
             ESpecialModeId.BossRush,
             "boss_rush",
             GamePlayMode.BossRush.ToString(),
-            "Boss 车轮战",
+            PresetCatalog.GetSpecialModeNameZh(ESpecialModeId.BossRush),
             "连续迎战 10 波强化传奇首领！高额战利品多选、每波强化祭坛加持，第 5/10 波迎接巅峰镜像决战",
             "首领",
             AllowsStandardGhostPool: false,
             AllowsLeaderboard: true,
             PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.BossRush)),
         new(
+            ESpecialModeId.SandboxLab.ToString(),
             ESpecialModeId.SandboxLab,
             "sandbox",
             GamePlayMode.SandboxLab.ToString(),
-            "沙盒构筑实验室",
+            PresetCatalog.GetSpecialModeNameZh(ESpecialModeId.SandboxLab),
             "全 10 格解锁、无限免费刷新，支持直发任意原版/Mod 卡牌、编辑附魔属性与零副作用自镜像/野怪实战测试（严格三禁隔离）",
             "沙盒",
             AllowsStandardGhostPool: false,
@@ -903,24 +992,254 @@ public static class CustomRuleEndpoints
         }
     }
 
-    private static string ResolvePresetNameZh(EGameModePreset preset) => preset switch
-    {
-        EGameModePreset.PureOfficial => "经典官方",
-        EGameModePreset.EnhancedFun => "爽玩增强",
-        EGameModePreset.ExtremeRoguelike => "极限肉鸽",
-        _ => "自定义",
-    };
+    private static string ResolvePresetNameZh(EGameModePreset preset)
+        => PresetCatalog.GetPresetNameZh(preset);
 
-    private static string ResolveModeNameZh(ESpecialModeId mode) => mode switch
+    private static string ResolveModeNameZh(ESpecialModeId mode)
+        => PresetCatalog.GetSpecialModeNameZh(mode);
+
+    /// <summary>判断是否属于支持在切换时一致保留已选肉鸽词条的玩法模式。</summary>
+    private static bool ModePreservesSelectedMutators(ESpecialModeId mode) =>
+        mode is ESpecialModeId.MutatorChallenge
+            or ESpecialModeId.EndlessTower
+            or ESpecialModeId.CrossHeroMayhem
+            or ESpecialModeId.BossRush;
+
+    private static List<PresetCardSpec> CloneStartingCardSpecs(List<PresetCardSpec>? source)
     {
-        ESpecialModeId.EndlessTower => "无尽爬塔",
-        ESpecialModeId.CrossHeroMayhem => "跨职业大乱斗",
-        ESpecialModeId.MutatorChallenge => "肉鸽词条挑战",
-        ESpecialModeId.DailyChallenge => "每日同种子挑战",
-        ESpecialModeId.BossRush => "Boss 车轮战",
-        ESpecialModeId.SandboxLab => "沙盒构筑实验室",
-        _ => "标准经典",
-    };
+        if (source == null || source.Count == 0)
+            return new List<PresetCardSpec>();
+
+        var copy = new List<PresetCardSpec>(source.Count);
+        foreach (var spec in source)
+        {
+            if (spec == null) continue;
+            copy.Add(new PresetCardSpec
+            {
+                TemplateId = spec.TemplateId,
+                Tier = spec.Tier,
+                Enchantment = spec.Enchantment,
+            });
+        }
+        return copy;
+    }
+
+    private static IReadOnlyDictionary<string, MutatorMetadata>? ResolveAvailableModMutators(
+        ServerModHost? modHost,
+        IReadOnlyList<string>? selectedModIds)
+    {
+        if (modHost == null)
+            return null;
+
+        var list = modHost.GetAllAvailableMutators(selectedModIds);
+        if (list == null || list.Count == 0)
+            return null;
+
+        var dict = new Dictionary<string, MutatorMetadata>(list.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var m in list)
+        {
+            if (m != null && !string.IsNullOrWhiteSpace(m.Id))
+                dict[m.Id.Trim()] = m;
+        }
+        return dict;
+    }
+
+    private static string ResolveMutatorNameZh(string id, IReadOnlyDictionary<string, MutatorMetadata>? extraMutators)
+    {
+        var meta = MutatorCatalog.TryGet(id, extraMutators);
+        return meta != null && !string.IsNullOrWhiteSpace(meta.NameZh) ? meta.NameZh : id;
+    }
+
+    /// <summary>
+    /// 统一处理模式/预设切换时的词条保留与过滤，记录每条被移除或冲突词条的明确中文原因，杜绝静默清空。
+    /// </summary>
+    private static void ApplyMutatorsForModeSwitch(
+        CustomRunRuleSet current,
+        CustomRunRuleSet next,
+        ESpecialModeId targetMode,
+        bool preserveCustomMutators,
+        ServerModHost? modHost,
+        IReadOnlyDictionary<string, MutatorMetadata>? extraMutators,
+        List<FilteredMutatorReason> filteredMutators)
+    {
+        if (targetMode == ESpecialModeId.DailyChallenge)
+        {
+            if (current.MutatorIds is { Count: > 0 } && current.SpecialModeId != ESpecialModeId.DailyChallenge)
+            {
+                foreach (var rawId in current.MutatorIds)
+                {
+                    if (string.IsNullOrWhiteSpace(rawId)) continue;
+                    string id = rawId.Trim();
+                    string nameZh = ResolveMutatorNameZh(id, extraMutators);
+                    filteredMutators.Add(new FilteredMutatorReason(
+                        id,
+                        nameZh,
+                        "DAILY_FIXED_MUTATORS",
+                        $"「每日同种子挑战」固定使用当日词条，原已选词条「{nameZh}」未带入"));
+                }
+            }
+            return;
+        }
+
+        if (preserveCustomMutators || ModePreservesSelectedMutators(targetMode))
+        {
+            if (current.MutatorIds is { Count: > 0 })
+            {
+                var report = MutatorCatalog.NormalizeAndResolveConflictsWithReport(
+                    current.MutatorIds,
+                    maxCount: 4,
+                    extraMutators: extraMutators,
+                    preserveUnregistered: modHost == null);
+                next.MutatorIds = report.KeptIds;
+                filteredMutators.AddRange(report.Filtered);
+            }
+            else
+            {
+                next.MutatorIds = new List<string>();
+            }
+            return;
+        }
+
+        // Standard / SandboxLab 非 Custom 档位不自动继承词条，显式列出清空原因
+        next.MutatorIds = new List<string>();
+        if (current.MutatorIds is { Count: > 0 })
+        {
+            string modeNameZh = ResolveModeNameZh(targetMode);
+            foreach (var rawId in current.MutatorIds)
+            {
+                if (string.IsNullOrWhiteSpace(rawId)) continue;
+                string id = rawId.Trim();
+                string nameZh = ResolveMutatorNameZh(id, extraMutators);
+                filteredMutators.Add(new FilteredMutatorReason(
+                    id,
+                    nameZh,
+                    "MODE_UNSUPPORTED",
+                    $"「{modeNameZh}」模式不自动继承词条，已清空「{nameZh}」"));
+            }
+        }
+    }
+
+    private static void PreserveUserPreferencesAcrossSwitch(
+        CustomRunRuleSet current,
+        CustomRunRuleSet next,
+        ESpecialModeId targetMode)
+    {
+        if (current.SelectedModIds is { Count: > 0 })
+        {
+            next.SelectedModIds = new List<string>(current.SelectedModIds);
+        }
+        // 非每日挑战切换模式/预设时保留玩家已配置的开局固定物品与技能（与 F8 本地切模式逻辑对齐）
+        if (targetMode != ESpecialModeId.DailyChallenge)
+        {
+            if (current.StartingItems is { Count: > 0 })
+                next.StartingItems = CloneStartingCardSpecs(current.StartingItems);
+            if (current.StartingSkills is { Count: > 0 })
+                next.StartingSkills = CloneStartingCardSpecs(current.StartingSkills);
+        }
+        // 保留种子、每日对手剧本与随机英雄排除名单
+        next.CustomSeedText = current.CustomSeedText;
+        next.GhostOpponentMode = current.GhostOpponentMode;
+        next.SelectedGhostLineupId = current.SelectedGhostLineupId;
+        next.ExcludedRandomHeroes = current.ExcludedRandomHeroes is { Count: > 0 }
+            ? new List<string>(current.ExcludedRandomHeroes)
+            : new List<string>();
+    }
+
+    private static void AppendPostStoreStrippedMutators(
+        List<string> preSaveMutators,
+        List<string> postSaveMutators,
+        IReadOnlyDictionary<string, MutatorMetadata>? extraMutators,
+        List<FilteredMutatorReason> filteredMutators)
+    {
+        if (preSaveMutators.Count == 0)
+            return;
+
+        var keptSet = new HashSet<string>(postSaveMutators ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+        var alreadyReported = new HashSet<string>(filteredMutators.Select(f => f.Id), StringComparer.OrdinalIgnoreCase);
+        foreach (var id in preSaveMutators)
+        {
+            if (!keptSet.Contains(id) && alreadyReported.Add(id))
+            {
+                string nameZh = ResolveMutatorNameZh(id, extraMutators);
+                filteredMutators.Add(new FilteredMutatorReason(
+                    id,
+                    nameZh,
+                    "UNKNOWN_OR_UNAVAILABLE",
+                    $"词条「{nameZh}」不存在或所属 Mod 未启用，已自动忽略"));
+            }
+        }
+    }
+
+    private static void FinalizeMutatorFeedback(
+        CustomRunRuleSet updated,
+        IReadOnlyDictionary<string, MutatorMetadata>? extraMutators,
+        List<string> noticesZh,
+        List<string> warningsZh,
+        List<FilteredMutatorReason> filteredMutators)
+    {
+        if (updated.MutatorIds is { Count: > 0 })
+        {
+            string names = string.Join("、", updated.MutatorIds.Select(id => ResolveMutatorNameZh(id, extraMutators)));
+            if (updated.SpecialModeId == ESpecialModeId.DailyChallenge)
+                noticesZh.Add($"今日固定词条：{names}");
+            else
+                noticesZh.Add($"已保留 {updated.MutatorIds.Count} 条词条（{names}）");
+        }
+
+        if (filteredMutators.Count > 0)
+        {
+            string filterSummary = string.Join("；", filteredMutators.Select(f => f.ReasonZh));
+            noticesZh.Add(filterSummary);
+            warningsZh.Add(filterSummary);
+        }
+    }
+
+    private static IResult BuildSwitchResponse(
+        CustomRunRuleSet updated,
+        string baseMessageZh,
+        List<string> noticesZh,
+        List<string> warningsZh,
+        List<FilteredMutatorReason> filteredMutators)
+    {
+        string presetNameZh = ResolvePresetNameZh(updated.PresetId);
+        string modeNameZh = ResolveModeNameZh(updated.SpecialModeId);
+        string messageZh = noticesZh.Count > 0
+            ? $"{baseMessageZh}；{string.Join("；", noticesZh)}"
+            : baseMessageZh;
+        string? warningZh = warningsZh.Count > 0
+            ? string.Join("；", warningsZh)
+            : null;
+
+        return Results.Json(new
+        {
+            ok = true,
+            presetId = updated.PresetId.ToString(),
+            presetNameZh,
+            specialModeId = updated.SpecialModeId.ToString(),
+            specialModeNameZh = modeNameZh,
+            messageZh,
+            warningZh,
+            preservedMutatorIds = updated.MutatorIds ?? new List<string>(),
+            filteredMutators = filteredMutators.Select(f => new
+            {
+                id = f.Id,
+                nameZh = f.NameZh,
+                reasonCode = f.ReasonCode,
+                reasonZh = f.ReasonZh,
+            }).ToList(),
+            noticesZh,
+            rules = updated,
+        }, JsonOpts);
+    }
+
+    private static IResult BuildAuthErrorResult(string code, string messageZh) =>
+        Results.Json(new
+        {
+            ok = false,
+            error = messageZh,
+            messageZh,
+            code,
+        }, JsonOpts, statusCode: StatusCodes.Status401Unauthorized);
 
     private static Session? FindSessionForAccount(SessionStore? sessions, string accountId)
     {
@@ -1057,7 +1376,96 @@ public static class CustomRuleEndpoints
     }
 
     /// <summary>
-    /// 按 Bearer Token -> X-Account-Id (aid) -> UTF-8/URL/Base64 用户名头（X-Bazaar-Username-Utf8 / X-Username-B64 / X-Username-Utf8 / X-Username / uid）-> guest 顺序解析账号标识。
+    /// `/custom-rules/me*` 端点专用严格身份解析：
+    /// 1. 携带 Authorization 头时必须命中有效 AccessToken，令牌无效/过期立即返回 HTTP 401，绝不静默降级至 guest 或其他头；
+    /// 2. 开启公网严格鉴权（BAZAAR_STRICT_AUTH=1）时仅接受有效 Bearer Token；
+    /// 3. 默认本地兼容模式下允许已存在的 X-Account-Id / UTF-8 用户名头（账号未开启口令保护且无身份冲突时），
+    ///    完全无凭据或无效凭据一律严格返回 HTTP 401，彻底根除未登录态静默写入 guest 返 200 的问题。
+    /// </summary>
+    public static bool TryResolveAuthenticatedAccountId(
+        HttpContext ctx,
+        AccountStore accounts,
+        out string accountId,
+        out IResult? errorResult)
+    {
+        accountId = string.Empty;
+        errorResult = null;
+
+        if (ctx == null || accounts == null)
+        {
+            errorResult = BuildAuthErrorResult("AUTH_REQUIRED", "尚未登录游戏账号，请先在游戏内登录进入大厅后再试。");
+            return false;
+        }
+
+        string auth = ctx.Request.Headers["Authorization"].ToString().Trim();
+        if (!string.IsNullOrEmpty(auth))
+        {
+            var byToken = accounts.FindByAccessToken(auth);
+            if (byToken != null)
+            {
+                accountId = byToken.AccountId.ToString("D");
+                return true;
+            }
+
+            errorResult = BuildAuthErrorResult("INVALID_TOKEN", "登录令牌无效或已过期，请重新登录游戏后再试。");
+            return false;
+        }
+
+        if (AccountAuthResolver.IsStrictAuthEnabled())
+        {
+            errorResult = BuildAuthErrorResult("AUTH_REQUIRED", "当前服务器已开启严格鉴权，请先登录获取有效令牌后再试。");
+            return false;
+        }
+
+        string rawAccountId = ctx.Request.Headers["X-Account-Id"].ToString().Trim();
+        if (string.IsNullOrEmpty(rawAccountId))
+            rawAccountId = ctx.Request.Headers["aid"].ToString().Trim();
+
+        var byId = !string.IsNullOrEmpty(rawAccountId) ? accounts.FindByAccountId(rawAccountId) : null;
+        string? rawUsername = ResolveUsernameFromHeaders(ctx);
+
+        if (!string.IsNullOrEmpty(rawAccountId) && byId == null && string.IsNullOrEmpty(rawUsername))
+        {
+            errorResult = BuildAuthErrorResult("INVALID_ACCOUNT_ID", "账号标识无效或尚未注册，请先在游戏内登录进入大厅后再试。");
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(rawUsername))
+        {
+            var byName = accounts.FindByUsername(rawUsername);
+            if ((byName != null && byName.HasSecretProtection) || (byId != null && byId.HasSecretProtection))
+            {
+                errorResult = BuildAuthErrorResult("PASSWORD_AUTH_REQUIRED", "该账号已开启口令保护，请使用登录令牌访问。");
+                return false;
+            }
+            if (byId != null && byName != null && byId.AccountId != byName.AccountId)
+            {
+                errorResult = BuildAuthErrorResult("IDENTITY_MISMATCH", "账号标识与用户名不匹配，请使用有效登录令牌重新登录。");
+                return false;
+            }
+
+            var resolved = byName ?? byId ?? accounts.GetOrCreateByName(rawUsername);
+            accountId = resolved.AccountId.ToString("D");
+            return true;
+        }
+
+        if (byId != null)
+        {
+            if (byId.HasSecretProtection)
+            {
+                errorResult = BuildAuthErrorResult("PASSWORD_AUTH_REQUIRED", "该账号已开启口令保护，请使用登录令牌访问。");
+                return false;
+            }
+            accountId = byId.AccountId.ToString("D");
+            return true;
+        }
+
+        errorResult = BuildAuthErrorResult("AUTH_REQUIRED", "尚未登录游戏账号，请先在游戏内登录进入大厅后再修改或读取个人规则。");
+        return false;
+    }
+
+    /// <summary>
+    /// 按 Bearer Token -> X-Account-Id (aid) -> UTF-8/URL/Base64 用户名头（X-Bazaar-Username-Utf8 / X-Username-B64 / X-Username-Utf8 / X-Username / uid）-> guest 顺序解析账号标识（保留用于旧调用方与单测向后兼容）。
     /// </summary>
     public static string ResolveAccountId(HttpContext ctx, AccountStore accounts)
     {

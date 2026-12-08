@@ -87,6 +87,41 @@ internal static partial class CompatAuditPatch
     private static Action<object, Delegate> _btcRemoveOnShowCompletedDelegate;
     private static readonly ConditionalWeakTable<object, Delegate> _ctcOnPrimaryShowDelegateCache = new();
 
+    // 问题 3：ProcessLockedTooltip 回退比对、原生跨局静态交互锁强清与 PedestalState 无合法卡显示退出按钮反射句柄
+    private static PropertyInfo _ccCardTooltipControllerProp;
+    private static PropertyInfo _ccCardDataProp;
+    private static MethodInfo _ccHideCardHintsMethod;
+    private static MethodInfo _tipParentIsLockedMethod;
+    private static MethodInfo _tipParentGetCurrentDataMethod;
+    private static MethodInfo _tipParentAreCardsEqualMethod;
+    private static MethodInfo _tipParentUnlockMethod;
+    private static PropertyInfo _ctcCurrentCardProp;
+    private static MethodInfo _ctcUnlockMethod;
+    private static PropertyInfo _ctdCardInstanceProp;
+    private static int _lockedTooltipFallbackUnlockedCount;
+
+    private static PropertyInfo _ccIsAnyCardDraggingProp;
+    private static MethodInfo _ccIsAnyCardDraggingSetter;
+    private static FieldInfo _ccIsAnyCardDraggingBackingField;
+    private static PropertyInfo _ccDraggedCardProp;
+    private static MethodInfo _ccDraggedCardSetter;
+    private static FieldInfo _ccDraggedCardBackingField;
+    private static PropertyInfo _epmcPickerAnimCompleteProp;
+    private static MethodInfo _epmcPickerAnimCompleteSetter;
+    private static FieldInfo _epmcPickerAnimCompleteBackingField;
+    private static PropertyInfo _epmcIsExitingProp;
+    private static MethodInfo _epmcIsExitingSetter;
+    private static FieldInfo _epmcIsExitingBackingField;
+
+    private static FieldInfo _bmDefaultMerchantButtonsField;
+    private static MethodInfo _bbmToggleExitMethod;
+    private static MethodInfo _bbmToggleRerollMethod;
+    private static MethodInfo _bbmEnableExitMethod;
+    private static PropertyInfo _bbmExitProp;
+    private static MethodInfo _exitBtnShowMethod;
+    private static int _pedestalExitCheckSeq;
+    private static int _pedestalExitFallbackShownCount;
+
     // 性能优化：用存活登记集合与局内标志取代全场景 FindObjectsByType(..., FindObjectsInactive.Include)
     private static readonly HashSet<Component> _liveBoardPresentations = new();
     private static readonly List<Component> _liveBoardPresScratch = new(8);
@@ -332,6 +367,7 @@ internal static partial class CompatAuditPatch
                 _bmIsObservedBoardSyncActiveMethod = bmType.GetMethod("IsObservedBoardSyncActive", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
                 _bmDialogOpenProp = bmType.GetProperty("DialogOpen", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _bmRequestDialogCloseMethod = AccessTools.Method(bmType, "RequestDialogClose", Type.EmptyTypes);
+                _bmDefaultMerchantButtonsField = bmType.GetField("defaultMerchantBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
                 _cardSocketCtrlType = GameInspector.FindTypeSafe("CardSocketController", "TheBazaar.CardSocketController");
                 _cardCtrlBaseType = GameInspector.FindTypeSafe("CardController", "TheBazaar.CardController");
                 _socketEffectCtrlType = GameInspector.FindTypeSafe("SocketEffectController", "TheBazaar.SocketEffectController");
@@ -419,6 +455,17 @@ internal static partial class CompatAuditPatch
                 {
                     _pedestalHintsPatchedCount++;
                 }
+
+                // 问题 3：祭坛预制体不含 NeedBoardButtons 导致 HideBoardButtons 强制隐藏退出键；无合法可附魔/可作用卡且 CanExit==true 时补显退出键防软锁
+                var hideBoardButtons = AccessTools.Method(bmType, "HideBoardButtons", Type.EmptyTypes);
+                if (hideBoardButtons != null && patcher.TryPatchMethod(
+                    hideBoardButtons,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerHideBoardButtonsPostfix)),
+                    optional: true,
+                    label: "BoardManager.HideBoardButtons"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
             }
 
             // P2-32：缓存 Data.CurrentEncounterId（属性）并补丁 AppState.SetState(ERunState)，在 PedestalState.cs:66 清空后写回链式下一跳 ID
@@ -473,7 +520,7 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static TCardEncounterPedestal ResolveActiveUpgradePedestalTemplate(object encounterCard = null, object pedestalStateObj = null)
+    private static TCardEncounterPedestal ResolveActivePedestalTemplate(object encounterCard = null, object pedestalStateObj = null)
     {
         TCardEncounterPedestal pedTpl = null;
         if (encounterCard != null)
@@ -514,6 +561,12 @@ internal static partial class CompatAuditPatch
             }
         }
 
+        return pedTpl;
+    }
+
+    private static TCardEncounterPedestal ResolveActiveUpgradePedestalTemplate(object encounterCard = null, object pedestalStateObj = null)
+    {
+        var pedTpl = ResolveActivePedestalTemplate(encounterCard, pedestalStateObj);
         if (pedTpl == null) return null;
         return pedTpl.Behavior is TPedestalBehaviorUpgrade ? pedTpl : null;
     }
@@ -721,18 +774,18 @@ internal static partial class CompatAuditPatch
                 if (curState != null && !ReferenceEquals(curState, pedestalInstance)) return;
             }
 
-            // 若原生 OnEnter 时 _pedestalTemplate 为空，尝试按 Data.CurrentEncounterId 补全
-            if (_pedestalTemplateField != null && _pedestalTemplateField.GetValue(pedestalInstance) == null)
+            // 若原生 OnEnter 时 _pedestalTemplate 为空，尝试按 Data.CurrentEncounterId 补全（兼容附魔/升级/变形全类祭坛）
+            var resolvedAnyTpl = ResolveActivePedestalTemplate(null, pedestalInstance);
+            if (_pedestalTemplateField != null && _pedestalTemplateField.GetValue(pedestalInstance) == null && resolvedAnyTpl != null)
             {
-                var fallbackTpl = ResolveActiveUpgradePedestalTemplate(null, pedestalInstance);
-                if (fallbackTpl != null)
-                {
-                    _pedestalTemplateField.SetValue(pedestalInstance, fallbackTpl);
-                }
+                _pedestalTemplateField.SetValue(pedestalInstance, resolvedAnyTpl);
             }
 
+            // 问题 3：进入任意祭坛后巡检是否存在合法可作用卡牌；若无合法卡且 CanExit==true 则补显退出按钮防软锁
+            SchedulePedestalNoValidCardExitCheck(GameInspector.GetBoardManagerCached(), pedestalInstance, "PedestalOnEnter", 150, 500, 1100);
+
             var pedTpl = _pedestalTemplateField?.GetValue(pedestalInstance) as TCardEncounterPedestal
-                         ?? ResolveActiveUpgradePedestalTemplate(null, pedestalInstance);
+                         ?? resolvedAnyTpl;
             if (pedTpl?.Behavior is not TPedestalBehaviorUpgrade)
             {
                 _wasInUpgradePedestal = false;
@@ -1325,6 +1378,8 @@ internal static partial class CompatAuditPatch
                         {
                             TrackPedestalPresentation(curPres);
                         }
+                        // 问题 3：DetermineBoardStatePresentation / LoadBoardStatePresentation 落定后若无合法可附魔/可作用卡且 CanExit==true，确保显示退出按钮
+                        SchedulePedestalNoValidCardExitCheck(boardManager, null, sourceTag, 80, 350);
                     }
                     else
                     {
@@ -1604,6 +1659,7 @@ internal static partial class CompatAuditPatch
         _pendingChainedPedestalUntil = 0f;
         _lastPedestalUpgradedCardId = null;
         Interlocked.Increment(ref _uiRefreshGeneration);
+        Interlocked.Increment(ref _pedestalExitCheckSeq);
 
         // 4+ 个拖拽/售卖区悬停去重静态字段
         _activeDraggingItem = null;
@@ -1613,6 +1669,292 @@ internal static partial class CompatAuditPatch
         _lastPreviewFrame = -100;
         _currentSellZoneHovered = false;
         ResetShowCardHintDedupeCache();
+
+        // 问题 3：强清原生跨局残留静态拖拽锁与选卡动画锁（Data.ResetRunData 经 ClearRunScopedCaches 必达此处）
+        ResetVanillaStaticInteractionLocks("ResetPedestalAndDragRunScopedCaches");
+    }
+
+    /// <summary>
+    /// 问题 3：跨局重进 / Data.ResetRunData / StartRunAppState.OnEnter 时强制复位官方未清理的 4 项静态交互锁：
+    /// CardController.IsAnyCardDragging = false、CardController.DraggedCard = null、
+    /// EncounterPickerMapController.PickerAnimationComplete = true、EncounterPickerMapController.IsExiting = false。
+    /// </summary>
+    internal static void ResetVanillaStaticInteractionLocks(string reason)
+    {
+        try
+        {
+            const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+            var cardCtrlType = GameInspector.FindTypeSafe("CardController", "TheBazaar.CardController");
+            if (cardCtrlType != null)
+            {
+                _ccIsAnyCardDraggingProp ??= cardCtrlType.GetProperty("IsAnyCardDragging", anyStatic);
+                _ccIsAnyCardDraggingSetter ??= _ccIsAnyCardDraggingProp?.GetSetMethod(nonPublic: true);
+                _ccIsAnyCardDraggingBackingField ??= cardCtrlType.GetField("<IsAnyCardDragging>k__BackingField", anyStatic);
+
+                _ccDraggedCardProp ??= cardCtrlType.GetProperty("DraggedCard", anyStatic);
+                _ccDraggedCardSetter ??= _ccDraggedCardProp?.GetSetMethod(nonPublic: true);
+                _ccDraggedCardBackingField ??= cardCtrlType.GetField("<DraggedCard>k__BackingField", anyStatic);
+
+                if (_ccIsAnyCardDraggingSetter != null)
+                {
+                    _ccIsAnyCardDraggingSetter.Invoke(null, new object[] { false });
+                }
+                else
+                {
+                    _ccIsAnyCardDraggingBackingField?.SetValue(null, false);
+                }
+
+                if (_ccDraggedCardSetter != null)
+                {
+                    _ccDraggedCardSetter.Invoke(null, new object[] { null });
+                }
+                else
+                {
+                    _ccDraggedCardBackingField?.SetValue(null, null);
+                }
+            }
+
+            var pickerCtrlType = GameInspector.FindTypeSafe(
+                "TheBazaar.UI.EncounterPicker.EncounterPickerMapController",
+                "EncounterPickerMapController");
+            if (pickerCtrlType != null)
+            {
+                _epmcPickerAnimCompleteProp ??= pickerCtrlType.GetProperty("PickerAnimationComplete", anyStatic);
+                _epmcPickerAnimCompleteSetter ??= _epmcPickerAnimCompleteProp?.GetSetMethod(nonPublic: true);
+                _epmcPickerAnimCompleteBackingField ??= pickerCtrlType.GetField("<PickerAnimationComplete>k__BackingField", anyStatic);
+
+                _epmcIsExitingProp ??= pickerCtrlType.GetProperty("IsExiting", anyStatic);
+                _epmcIsExitingSetter ??= _epmcIsExitingProp?.GetSetMethod(nonPublic: true);
+                _epmcIsExitingBackingField ??= pickerCtrlType.GetField("<IsExiting>k__BackingField", anyStatic);
+
+                if (_epmcPickerAnimCompleteSetter != null)
+                {
+                    _epmcPickerAnimCompleteSetter.Invoke(null, new object[] { true });
+                }
+                else
+                {
+                    _epmcPickerAnimCompleteBackingField?.SetValue(null, true);
+                }
+
+                if (_epmcIsExitingSetter != null)
+                {
+                    _epmcIsExitingSetter.Invoke(null, new object[] { false });
+                }
+                else
+                {
+                    _epmcIsExitingBackingField?.SetValue(null, false);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch.ResetVanillaStaticInteractionLocks({reason}): {ex.Message}");
+        }
+    }
+
+    private static void BoardManagerHideBoardButtonsPostfix(object __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return;
+            if (!IsInPedestalContext()) return;
+            SchedulePedestalNoValidCardExitCheck(__instance, null, "HideBoardButtons", 60, 260);
+        }
+        catch { }
+    }
+
+    private static void SchedulePedestalNoValidCardExitCheck(object boardManager, object pedestalStateObj, string reason, params int[] delaysMs)
+    {
+        if (delaysMs == null || delaysMs.Length == 0) return;
+        try
+        {
+            int seq = Interlocked.Increment(ref _pedestalExitCheckSeq);
+            for (int i = 0; i < delaysMs.Length; i++)
+            {
+                int delay = delaysMs[i];
+                _ = Task.Delay(delay).ContinueWith(_ =>
+                {
+                    if (Volatile.Read(ref _pedestalExitCheckSeq) != seq) return;
+                    MainThreadDispatcher.Enqueue(() => EnsurePedestalExitButtonWhenNoValidCardsOnMain(seq, boardManager, pedestalStateObj, $"{reason}({delay}ms)"));
+                }, TaskScheduler.Default);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 问题 3：祭坛预制体不含 NeedBoardButtons 会隐藏默认退出按钮；
+    /// 当 PedestalState 中玩家场上与背包均无任何合法可附魔/可作用物品，且 SelectionContextRules.CanExit == true 时，
+    /// 仅显式激活并启用 Exit 按钮（保持 Reroll 隐藏），防止玩家彻底卡死在祭坛内。
+    /// </summary>
+    private static void EnsurePedestalExitButtonWhenNoValidCardsOnMain(int expectedSeq, object boardManager, object pedestalStateObj, string reason)
+    {
+        try
+        {
+            if (Volatile.Read(ref _pedestalExitCheckSeq) != expectedSeq) return;
+
+            var curAppState = GameInspector.GetCurrentAppState();
+            if (curAppState == null || !string.Equals(curAppState.GetType().Name, "PedestalState", StringComparison.Ordinal))
+                return;
+
+            var dataState = GameInspector.GetDataCurrentState();
+            if (dataState == null) return;
+            if (GameInspector.GetMember(dataState, "StateName") is not ERunState runState || runState != ERunState.Pedestal)
+                return;
+
+            var rules = GameInspector.GetMember(dataState, "SelectionContextRules");
+            bool canExit = rules == null || (GameInspector.GetMember(rules, "CanExit") is bool ce && ce);
+            if (!canExit) return;
+
+            if (HasAnyValidPedestalCard(pedestalStateObj ?? curAppState, out bool templateReady))
+                return;
+            if (!templateReady)
+                return;
+
+            var bm = IsUnityObjectAlive(boardManager) ? boardManager : GameInspector.GetBoardManagerCached();
+            if (!IsUnityObjectAlive(bm)) return;
+
+            _bmDefaultMerchantButtonsField ??= bm.GetType().GetField("defaultMerchantBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(bm);
+            if (!IsUnityObjectAlive(merchantButtons)) return;
+
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var mbType = merchantButtons.GetType();
+            _bbmToggleRerollMethod ??= mbType.GetMethod("ToggleRerollButton", anyInst, null, new[] { typeof(bool) }, null);
+            _bbmToggleExitMethod ??= mbType.GetMethod("ToggleExitButton", anyInst, null, new[] { typeof(bool) }, null);
+            _bbmEnableExitMethod ??= mbType.GetMethod("EnableExitButton", anyInst, null, new[] { typeof(bool) }, null);
+            _bbmExitProp ??= mbType.GetProperty("Exit", anyInst);
+
+            var exitBtn = _bbmExitProp?.GetValue(merchantButtons);
+            bool alreadyVisible = exitBtn is Component exitComp && exitComp != null
+                && exitComp.gameObject != null && exitComp.gameObject.activeInHierarchy;
+
+            _bbmToggleRerollMethod?.Invoke(merchantButtons, new object[] { false });
+            _bbmToggleExitMethod?.Invoke(merchantButtons, new object[] { true });
+            _bbmEnableExitMethod?.Invoke(merchantButtons, new object[] { true });
+
+            if (IsUnityObjectAlive(exitBtn))
+            {
+                _exitBtnShowMethod ??= exitBtn.GetType().GetMethod("Show", anyInst, null, Type.EmptyTypes, null);
+                _exitBtnShowMethod?.Invoke(exitBtn, null);
+            }
+
+            if (!alreadyVisible)
+            {
+                int cnt = Interlocked.Increment(ref _pedestalExitFallbackShownCount);
+                BazaarLauncherPlugin.Log?.LogInfo(
+                    $"CompatAuditPatch[PedestalExit]: 检测到 PedestalState 无合法可作用卡牌且 CanExit=true (reason={reason}, count={cnt})，已兜底显示并启用 Exit 按钮");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.EnsurePedestalExitButtonWhenNoValidCardsOnMain: " + ex.Message);
+        }
+    }
+
+    private static bool HasAnyValidPedestalCard(object pedestalStateObj, out bool templateReady)
+    {
+        templateReady = true;
+        var run = GameInspector.GetDataRun();
+        var playerObj = run != null ? GameInspector.GetMember(run, "Player") : null;
+        if (playerObj == null) return false;
+
+        var items = new List<object>();
+        var seenIds = new HashSet<InstanceId>();
+
+        void TryAddPlayerItem(object cardObj)
+        {
+            if (cardObj is not ICard ic || ic.Type != ECardType.Item) return;
+            if (!ReferenceEquals(ic.Owner, playerObj)) return;
+            var id = ic.GetInstanceId();
+            if (!EqualityComparer<InstanceId>.Default.Equals(id, default) && !seenIds.Add(id)) return;
+            items.Add(cardObj);
+        }
+
+        if (playerObj is IPlayer iPlayer)
+        {
+            var handItems = iPlayer.Hand?.GetItems();
+            if (handItems != null)
+            {
+                for (int i = 0; i < handItems.Count; i++) TryAddPlayerItem(handItems[i]);
+            }
+            var stashItems = iPlayer.Stash?.GetItems();
+            if (stashItems != null)
+            {
+                for (int i = 0; i < stashItems.Count; i++) TryAddPlayerItem(stashItems[i]);
+            }
+        }
+
+        var entities = GameInspector.GetDataEntities();
+        if (entities != null)
+        {
+            foreach (DictionaryEntry kv in entities)
+            {
+                if (kv.Value is ICard ic
+                    && ic.Type == ECardType.Item
+                    && ReferenceEquals(ic.Owner, playerObj)
+                    && ic.Section is EInventorySection.Hand or EInventorySection.Stash)
+                {
+                    TryAddPlayerItem(kv.Value);
+                }
+            }
+        }
+
+        if (items.Count == 0)
+            return false;
+
+        var pedTpl = ResolveActivePedestalTemplate(null, pedestalStateObj);
+        if (pedTpl == null)
+        {
+            // 若玩家手牌/背包非空但祭坛模板尚未就绪，暂不误判为无合法卡，交由后续延迟复核判定
+            templateReady = false;
+            return false;
+        }
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (pedTpl.SelectionCriteria != null && !EvaluatePedestalSelectionCriteria(pedTpl, item))
+                continue;
+
+            if (pedTpl.Behavior is TPedestalBehaviorUpgrade)
+            {
+                if (!IsUpgradeablePlayerItem(item))
+                    continue;
+            }
+            else if (pedTpl.Behavior is TPedestalBehaviorEnchant enchBeh)
+            {
+                if (GameInspector.GetMember(item, "Template") is TCardItem itemTpl
+                    && !itemTpl.TryGetEnchantmentTemplate(enchBeh.Enchantment, out _))
+                {
+                    continue;
+                }
+                if (GameInspector.GetMember(item, "Enchantment") is EEnchantmentType curEnch
+                    && curEnch == enchBeh.Enchantment)
+                {
+                    continue;
+                }
+            }
+            else if (pedTpl.Behavior is TPedestalBehaviorEnchantRandom)
+            {
+                if (GameInspector.GetMember(item, "Template") is TCardItem itemTpl)
+                {
+                    if (itemTpl.Enchantments == null || itemTpl.Enchantments.Count == 0)
+                        continue;
+                    if (itemTpl.Enchantments.Count == 1
+                        && GameInspector.GetMember(item, "Enchantment") is EEnchantmentType curOnlyEnch
+                        && itemTpl.Enchantments.ContainsKey(curOnlyEnch))
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     private static void SweepOrphanPedestalPresentationsInScene(object validKeepPres, bool forceBypassThrottle = false)
@@ -2777,6 +3119,7 @@ internal static partial class CompatAuditPatch
 
             bool hasUpgradeOrEnchant = false;
             bool hasOtherPedestalSuccess = false;
+            bool hasCardRemoved = false;
             bool leavesPedestal = false;
             GameSimEventStateTransitioned lastTransition = null;
             for (int i = 0; i < events.Count; i++)
@@ -2789,6 +3132,10 @@ internal static partial class CompatAuditPatch
                 else if (evt is GameSimEventCardTransformed || evt is GameSimEventPedestalActivated)
                 {
                     hasOtherPedestalSuccess = true;
+                }
+                else if (evt is GameSimEventCardSold || evt is GameSimEventCardDisposed)
+                {
+                    hasCardRemoved = true;
                 }
                 else if (evt is GameSimEventStateTransitioned st)
                 {
@@ -2852,6 +3199,11 @@ internal static partial class CompatAuditPatch
             else if (leavesPedestal && (_hasPendingPedestalCommit || IsPedestalProcessingFlagStuck()))
             {
                 RecoverPendingPedestalCommit("PedestalStateTransitionedWithoutUpgrade");
+            }
+            else if (!leavesPedestal && hasCardRemoved)
+            {
+                // 若玩家在祭坛内卖掉最后一件合法可附魔/可作用物品，及时复检并补显退出按钮防止软锁
+                SchedulePedestalNoValidCardExitCheck(GameInspector.GetBoardManagerCached(), null, "PedestalCardRemoved", 120, 400);
             }
         }
         catch { }
@@ -2961,6 +3313,7 @@ internal static partial class CompatAuditPatch
                 || string.Equals(__instance.GetType().Name, "PedestalState", StringComparison.Ordinal);
             if (!isPedestal) return;
 
+            Interlocked.Increment(ref _pedestalExitCheckSeq);
             if (_hasPendingPedestalCommit || IsPedestalProcessingFlagStuck())
             {
                 RecoverPendingPedestalCommit("PedestalState.OnExit");
@@ -3926,11 +4279,146 @@ internal static partial class CompatAuditPatch
                     _pedestalHintsPatchedCount++;
                 }
             }
+
+            // 问题 3：CardController.ProcessLockedTooltip 引用不等时回退比对卡牌相等（防止预览附魔或重刷重建后锁定 Tooltip 死锁）
+            var cardCtrlTypeForLock = GameInspector.FindTypeSafe("CardController", "TheBazaar.CardController");
+            if (cardCtrlTypeForLock != null)
+            {
+                const BindingFlags anyInstLock = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                _ccCardTooltipControllerProp ??= cardCtrlTypeForLock.GetProperty("CardTooltipController", anyInstLock);
+                _ccCardDataProp ??= cardCtrlTypeForLock.GetProperty("CardData", anyInstLock);
+                _ccHideCardHintsMethod ??= cardCtrlTypeForLock.GetMethod("HideCardHints", anyInstLock, null, Type.EmptyTypes, null);
+
+                var processLockedTooltip = cardCtrlTypeForLock.GetMethod("ProcessLockedTooltip", anyInstLock, null, Type.EmptyTypes, null);
+                if (processLockedTooltip != null && patcher.TryPatchMethod(
+                    processLockedTooltip,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(CardControllerProcessLockedTooltipPostfix)),
+                    optional: true,
+                    label: "CardController.ProcessLockedTooltip"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
+            }
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.PatchTargetingAndHints: " + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// 问题 3：原生 CardController.ProcessLockedTooltip 仅比较 TooltipData 引用相等；
+    /// 切换附魔/品阶预览（ApplyPreviewTooltip）或卡牌重刷重建后会生成新 CardTooltipData 实例，导致点卡本身无法解锁。
+    /// 此处仅在原生返回 false 且 Tooltip 仍处于锁定态时，按卡牌实例/InstanceId 相等回退解锁。
+    /// </summary>
+    private static void CardControllerProcessLockedTooltipPostfix(object __instance, ref bool __result)
+    {
+        if (__result || !IsUnityObjectAlive(__instance)) return;
+        try
+        {
+            var tipParent = GetStaticDataMember("TooltipParentComponent");
+            if (!IsUnityObjectAlive(tipParent)) return;
+
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var tipParentType = tipParent.GetType();
+            _tipParentIsLockedMethod ??= tipParentType.GetMethod("IsCardTooltipControllerLocked", anyInst);
+            _tipParentGetCurrentDataMethod ??= tipParentType.GetMethod("GetCurrentTooltipDataFromCardTooltipController", anyInst);
+            _tipParentAreCardsEqualMethod ??= tipParentType.GetMethod("CardTooltipControllerAreCardsEqual", anyInst);
+            _tipParentUnlockMethod ??= tipParentType.GetMethod("UnlockCardTooltipController", anyInst, null, Type.EmptyTypes, null);
+
+            var cardTooltipCtrl = _ccCardTooltipControllerProp?.GetValue(__instance);
+            if (!IsUnityObjectAlive(cardTooltipCtrl)) return;
+
+            if (_tipParentIsLockedMethod?.Invoke(tipParent, new[] { cardTooltipCtrl }) is not bool isLocked || !isLocked)
+                return;
+
+            var myCard = _ccCardDataProp?.GetValue(__instance) ?? GameInspector.GetMember(__instance, "CardData");
+            if (myCard == null) return;
+
+            bool sameCard = false;
+
+            if (_tipParentAreCardsEqualMethod != null)
+            {
+                var ps = _tipParentAreCardsEqualMethod.GetParameters();
+                if (ps.Length == 2
+                    && ps[0].ParameterType.IsInstanceOfType(myCard)
+                    && ps[1].ParameterType.IsInstanceOfType(cardTooltipCtrl)
+                    && _tipParentAreCardsEqualMethod.Invoke(tipParent, new[] { myCard, cardTooltipCtrl }) is bool eq && eq)
+                {
+                    sameCard = true;
+                }
+            }
+
+            if (!sameCard && _tipParentGetCurrentDataMethod != null)
+            {
+                var lockedData = _tipParentGetCurrentDataMethod.Invoke(tipParent, new[] { cardTooltipCtrl });
+                if (lockedData != null)
+                {
+                    _ctdCardInstanceProp ??= lockedData.GetType().GetProperty("CardInstance", anyInst);
+                    var lockedCard = _ctdCardInstanceProp != null && _ctdCardInstanceProp.DeclaringType.IsInstanceOfType(lockedData)
+                        ? _ctdCardInstanceProp.GetValue(lockedData)
+                        : GameInspector.GetMember(lockedData, "CardInstance");
+                    if (AreSameCardInstance(lockedCard, myCard))
+                    {
+                        sameCard = true;
+                    }
+                }
+            }
+
+            if (!sameCard)
+            {
+                _ctcCurrentCardProp ??= cardTooltipCtrl.GetType().GetProperty("CurrentCard", anyInst);
+                var curCard = _ctcCurrentCardProp != null && _ctcCurrentCardProp.DeclaringType.IsInstanceOfType(cardTooltipCtrl)
+                    ? _ctcCurrentCardProp.GetValue(cardTooltipCtrl)
+                    : GameInspector.GetMember(cardTooltipCtrl, "CurrentCard");
+                if (AreSameCardInstance(curCard, myCard))
+                {
+                    sameCard = true;
+                }
+            }
+
+            if (!sameCard) return;
+
+            if (_ccHideCardHintsMethod != null && _ccHideCardHintsMethod.DeclaringType.IsInstanceOfType(__instance))
+            {
+                _ccHideCardHintsMethod.Invoke(__instance, null);
+            }
+
+            _tipParentUnlockMethod?.Invoke(tipParent, null);
+
+            if (_tipParentIsLockedMethod?.Invoke(tipParent, new[] { cardTooltipCtrl }) is bool stillLocked && stillLocked)
+            {
+                _ctcUnlockMethod ??= cardTooltipCtrl.GetType().GetMethod("Unlock", anyInst, null, Type.EmptyTypes, null);
+                if (_ctcUnlockMethod != null && _ctcUnlockMethod.DeclaringType.IsInstanceOfType(cardTooltipCtrl))
+                {
+                    _ctcUnlockMethod.Invoke(cardTooltipCtrl, null);
+                }
+            }
+
+            __result = true;
+            Interlocked.Increment(ref _lockedTooltipFallbackUnlockedCount);
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.CardControllerProcessLockedTooltipPostfix: " + ex.Message);
+        }
+    }
+
+    private static bool AreSameCardInstance(object a, object b)
+    {
+        if (a == null || b == null) return false;
+        if (ReferenceEquals(a, b)) return true;
+        if (a is ICard ca && b is ICard cb)
+        {
+            var idA = ca.GetInstanceId();
+            var idB = cb.GetInstanceId();
+            if (!EqualityComparer<InstanceId>.Default.Equals(idA, default)
+                && EqualityComparer<InstanceId>.Default.Equals(idA, idB))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void CardTooltipClearCurrentCardPrefix(object __instance)

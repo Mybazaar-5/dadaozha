@@ -69,6 +69,16 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     // 作为局内右上角规则 HUD 的唯一权威事实源，彻底隔离大厅可变 _normalRules
     private CustomRunRuleSet _activeRunRules;
     private bool _activeRunIsCustomRuleRun;
+    private uint _activeRunServerDay;
+    private uint _activeRunServerHour;
+    private int? _activeRunServerVictories;
+    private int? _activeRunBossRushWavesCleared;
+    private string _activeRunSeedText = "";
+    private string _activeRunPinnedLineupName = "";
+    private string _activeRunStartNoticeZh = "";
+    private bool _pendingCloseAutoSave;
+    private float _dailyCatalogFetchedUnscaledTime;
+    private float _nextDailyCountdownRefreshTime;
     private int _rulesFetchSeq;
     private int _activeRunFetchSeq;
     private int _lastSyncedAuthGeneration;
@@ -268,6 +278,13 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         _activeRunFetchedId = "";
         _activeRunRules = null;
         _activeRunIsCustomRuleRun = false;
+        _activeRunServerDay = 0u;
+        _activeRunServerHour = 0u;
+        _activeRunServerVictories = null;
+        _activeRunBossRushWavesCleared = null;
+        _activeRunSeedText = "";
+        _activeRunPinnedLineupName = "";
+        _activeRunStartNoticeZh = "";
         _activeRunFetchSeq++;
         _activeRunFetchInFlight = false;
         _nextActiveRunRetryTime = 0f;
@@ -301,6 +318,15 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         {
             _nextViewportCheckTime = now + 0.5f;
             UpdateSafeViewportRootIfNeeded(force: false);
+        }
+
+        if (_pendingCloseAutoSave && !_isBusy)
+        {
+            _pendingCloseAutoSave = false;
+            if (_normalDirty)
+            {
+                SaveNormalRulesAsync(autoTriggered: true);
+            }
         }
 
         if (_tendencySyncPending && now >= _tendencySyncDueTime && !_isBusy)
@@ -362,6 +388,13 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         {
             _nextPerfTabRefreshTime = now + 0.5f;
             RefreshPerformanceTabLiveMetrics();
+        }
+
+        // 仅当玩家打开「常规规则」页签且存在每日挑战今日配方时，每秒增量刷新倒计时文本
+        if (_isOpen && _activeTab == UiTab.Normal && _catalog?.DailyChallengeInfo != null && now >= _nextDailyCountdownRefreshTime)
+        {
+            _nextDailyCountdownRefreshTime = now + 1.0f;
+            RefreshDailyRecipeCountdownIfOpen();
         }
 
         TickToastBanner(now);
@@ -463,16 +496,26 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         }
         catch { }
 
-        bool needAutoSave = wasOpen && _normalDirty && !_isBusy;
+        bool hasDirtyToSave = wasOpen && _normalDirty;
         SpClosePopup();
         _isOpen = false;
         if (_modalPanelRoot != null)
         {
             _modalPanelRoot.SetActive(false);
         }
-        if (needAutoSave)
+        if (hasDirtyToSave)
         {
-            SaveNormalRulesAsync(autoTriggered: true);
+            if (_isBusy)
+            {
+                // 关窗时若正在拉取目录或执行上一轮保存，排队等待空闲后自动持久化，绝不静默丢弃玩家改动
+                _pendingCloseAutoSave = true;
+                SetStatus("正在等待当前同步完成后自动保存你的规则改动（下局生效）...", isError: false);
+            }
+            else
+            {
+                _pendingCloseAutoSave = false;
+                SaveNormalRulesAsync(autoTriggered: true);
+            }
         }
         RefreshHudOverlays(force: true);
         // P2-41：弹窗关闭且非活跃锦标赛局/大厅上下文时停止闲置 SSE 长连接
@@ -766,8 +809,8 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                             }
                         }
 
-                        // 若用户已打开面板并正在编辑尚未保存的草稿，常规后台拉取不得覆写本地未保存修改（切换账号强刷除外）
-                        if (forceRefreshAfterAuth || !_isOpen || !_normalDirty)
+                        // 若用户存在未保存草稿或排队待存改动（含关窗时 _isBusy 排队自动保存），常规后台拉取不得覆写本地修改（切换账号强刷除外）
+                        if (forceRefreshAfterAuth || (!_normalDirty && !_pendingCloseAutoSave))
                         {
                             _normalRules = parsedRules;
                             _normalRules.NormalizeBounds();
@@ -807,10 +850,11 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private void SaveNormalRulesAsync(bool autoTriggered = false)
     {
         int savedEditSeq = _normalEditSeq;
+        _pendingCloseAutoSave = false;
         var snapshot = _normalRules.Clone();
         snapshot.NormalizeBounds();
         _isBusy = true;
-        SetStatus(autoTriggered ? "关闭面板，正在自动保存个人玩法配置..." : "正在保存普通/排位玩法配置...", isError: false);
+        SetStatus(autoTriggered ? "关闭面板，正在自动保存个人玩法配置（下局生效）..." : "正在保存普通/排位玩法配置（下局生效）...", isError: false);
         RefreshModalContentsIfOpen();
 
         Task.Run(async () =>
@@ -833,7 +877,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                             _normalBuf.SyncFromRules(_normalRules);
                         }
                         Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(_normalRules.SpecialModeId, _normalRules.PresetId);
-                        string okMsg = autoTriggered ? "已自动保存你的自定义规则，下一局生效！" : "配置已保存并生效！";
+                        string okMsg = autoTriggered ? "已自动保存你的自定义规则，将于下局生效！" : "配置已保存，将于下局生效！";
                         SetStatus(okMsg, isError: false);
                         ShowToastBanner(okMsg);
                     }
@@ -841,7 +885,16 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                     {
                         // 保存期间玩家又做了新修改：保留本地最新草稿，不覆写也不清 _normalDirty
                         _normalDirty = true;
-                        SetStatus("上一次保存已完成，但你有新的未保存修改，请再次点击保存", isError: false);
+                        if (!_isOpen)
+                        {
+                            // 若面板已在保存期间关闭，立即排入下一轮自动保存，确保最新改动不丢失
+                            _pendingCloseAutoSave = true;
+                            SetStatus("检测到关闭前有新改动，正在自动续存（下局生效）...", isError: false);
+                        }
+                        else
+                        {
+                            SetStatus("上一次保存已完成，但你有新的未保存修改，请再次点击保存（下局生效）", isError: false);
+                        }
                     }
                 }
                 else
@@ -1205,6 +1258,13 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                     _activeRunFetchedId = "";
                     _activeRunRules = null;
                     _activeRunIsCustomRuleRun = false;
+                    _activeRunServerDay = 0u;
+                    _activeRunServerHour = 0u;
+                    _activeRunServerVictories = null;
+                    _activeRunBossRushWavesCleared = null;
+                    _activeRunSeedText = "";
+                    _activeRunPinnedLineupName = "";
+                    _activeRunStartNoticeZh = "";
                     _activeRunFetchSeq++;
                     _activeRunFetchInFlight = false;
                     _nextActiveRunRetryTime = 0f;
@@ -1316,6 +1376,8 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                 ulong srvMask = (ulong?)obj["selectedArchetypeMask"] ?? 0UL;
                 uint day = (uint?)obj["day"] ?? 1u;
                 uint hour = (uint?)obj["hour"] ?? 1u;
+                int? srvVictories = (int?)(obj["victories"] ?? obj["Victories"]);
+                int? srvBossWavesCleared = (int?)(obj["bossRushWavesCleared"] ?? obj["BossRushWavesCleared"]);
                 string stateName = (string)obj["state"] ?? "";
                 bool srvIsCustomRuleRun = (bool?)obj["isCustomRuleRun"] ?? false;
                 // v4 追加字段：旧服务端没有这些字段时全是空，不会弹任何提示
@@ -1347,6 +1409,13 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                         _activeRunRules = null;
                         _activeRunIsCustomRuleRun = false;
                         _activeRunId = "";
+                        _activeRunServerDay = 0u;
+                        _activeRunServerHour = 0u;
+                        _activeRunServerVictories = null;
+                        _activeRunBossRushWavesCleared = null;
+                        _activeRunSeedText = "";
+                        _activeRunPinnedLineupName = "";
+                        _activeRunStartNoticeZh = "";
                         if (!string.IsNullOrEmpty(observedRunKey))
                         {
                             _activeRunFetchedId = "";
@@ -1356,12 +1425,27 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                         return;
                     }
 
+                    bool changedRun = !string.Equals(_activeRunId, srvRunId, StringComparison.OrdinalIgnoreCase);
+                    if (changedRun)
+                    {
+                        _activeRunStartNoticeZh = "";
+                    }
                     _activeRunId = srvRunId;
                     _activeRunAllowTendency = allowSel;
                     _activeRunLockedMask = srvMask;
                     _activeRunTendencyLocked = locked || !canLockNow;
                     _activeRunRules = parsedActiveRunRules;
                     _activeRunIsCustomRuleRun = srvIsCustomRuleRun;
+                    _activeRunServerDay = day;
+                    _activeRunServerHour = hour;
+                    if (srvVictories.HasValue) _activeRunServerVictories = srvVictories.Value;
+                    if (srvBossWavesCleared.HasValue) _activeRunBossRushWavesCleared = srvBossWavesCleared.Value;
+                    _activeRunSeedText = srvSeedText ?? "";
+                    _activeRunPinnedLineupName = srvPinnedLineup ?? "";
+                    if (!string.IsNullOrWhiteSpace(srvStartToast))
+                    {
+                        _activeRunStartNoticeZh = srvStartToast.Trim();
+                    }
                     if (_activeRunRules != null)
                     {
                         _activeRunRules.AllowTendencySelection = allowSel;
@@ -2072,6 +2156,15 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         _catalog.EncounterCategories ??= new List<EncounterCategoryEntry>();
         _catalog.Items ??= new List<CatalogCardEntry>();
         _catalog.Skills ??= new List<CatalogCardEntry>();
+        _catalog.Mutators ??= new List<MutatorCatalogItem>();
+        _catalog.Presets ??= new List<PresetCatalogItem>();
+        _catalog.SpecialModes ??= new List<SpecialModeCatalogItem>();
+        if (_catalog.DailyChallengeInfo != null)
+        {
+            _catalog.DailyChallengeInfo.MutatorIds ??= new List<string>();
+            _catalog.DailyChallengeInfo.MutatorDetails ??= new List<DailyChallengeMutatorDetail>();
+            _dailyCatalogFetchedUnscaledTime = Time.unscaledTime;
+        }
 
         _itemNameMap.Clear();
         _itemSlotWidthMap.Clear();
@@ -2089,6 +2182,19 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
             if (!string.IsNullOrEmpty(sk.Id)) _skillNameMap[sk.Id] = sk.NameZh ?? sk.Id;
         }
         _catalogLoaded = true;
+    }
+
+    /// <summary>计算每日挑战距次日 UTC+8 零点重置的剩余秒数（优先用 NextResetUtc，缺失时按抓取时刻倒推）。</summary>
+    private long GetDailyChallengeRemainingSeconds()
+    {
+        var info = _catalog?.DailyChallengeInfo;
+        if (info == null) return 0L;
+        if (info.NextResetUtc.HasValue)
+        {
+            return Math.Max(0L, (long)Math.Ceiling((info.NextResetUtc.Value - DateTimeOffset.UtcNow).TotalSeconds));
+        }
+        long elapsed = (long)Math.Max(0f, Time.unscaledTime - _dailyCatalogFetchedUnscaledTime);
+        return Math.Max(0L, info.SecondsUntilReset - elapsed);
     }
 
     private static CustomRunRuleSet TryDeserializeRules(string json)

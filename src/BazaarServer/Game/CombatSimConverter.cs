@@ -65,6 +65,12 @@ public static class CombatSimConverter
         public HashSet<EHiddenTag> PrevHiddenTags { get; } = new();
         public HashSet<EHero> PrevHeroes { get; } = new();
         public bool PrevDestroyed { get; set; }
+        /// <summary>标记该卡当前是否已因战中变形离场（与真实禁用/摧毁 PrevDestroyed 严格拆开追踪，避免误发 Disabled 触发摧毁特效）。</summary>
+        public bool PrevTransformed { get; set; }
+        /// <summary>当前已同步至客户端的权威卡牌状态。</summary>
+        public ECardState CurrentWireState => PrevTransformed
+            ? ECardState.Transformed
+            : (PrevDestroyed ? ECardState.Disabled : ECardState.Alive);
         public int SellPriceBaseOffset { get; set; }
         public bool SellPriceOffsetResolved { get; set; }
         public int LastEmittedCdFrame { get; set; } = -100;
@@ -755,8 +761,9 @@ public static class CombatSimConverter
             EmitAttrIfChangedLazy(state, cardId, ref cu, ECardAttributeType.Chilled, outChilled, ref hasUpdate);
 
             // 战中被禁用/摧毁（如蕉霸 Eat You! 的 TActionCardDisable）的玩家常规卡在战斗收尾帧显式恢复为 ECardState.Alive，
-            // 避免进入 ReplayState / LootState 后客户端残留 Disabled 状态与禁用遮罩特效
-            if (!state.IsRuntimeTransformed && entry.Owner == ECombatantId.Player && state.PrevDestroyed)
+            // 避免进入 ReplayState / LootState 后客户端残留 Disabled 状态与禁用遮罩特效；
+            // 已因战中变形离场的原卡（PrevTransformed == true）严禁被误当成被禁用卡补发 Disabled -> Alive
+            if (!state.IsRuntimeTransformed && !state.PrevTransformed && entry.Owner == ECombatantId.Player && state.PrevDestroyed)
             {
                 cu ??= new CombatSimCardUpdate { CardInstanceId = cardId };
                 cu.State = new CombatSimCardStateUpdate
@@ -1438,7 +1445,7 @@ public static class CombatSimConverter
                         || (prevHaste > 0) != (cf.HasteMs > 0)
                         || (prevSlow > 0) != (cf.SlowMs > 0);
 
-        if (effectiveCdMax > 0)
+        if (effectiveCdMax > 0 && !isLastFrame)
         {
             int curCd = firedThisFrame
                 ? effectiveCdMax
@@ -1450,8 +1457,9 @@ public static class CombatSimConverter
             // V13.2 修复战斗读条 5 FPS 跳帧卡顿：
             // 反编译 ItemVFXController.CooldownEffect.UpdatePosition 直接将 localPosition.y 硬切到服务端下发的 Cooldown 值，
             // 客户端原生没有任何 200ms 间补间插值。必须严格对齐官方 50ms/帧（20 Hz）步进，只要冷却推进变化即逐帧发射 Cooldown。
+            // 战斗尾帧（isLastFrame）紧接着会触发 CardAttributeDeleted(Cooldown) 与 CombatantDied，跳过尾帧冗余 Cooldown 推进避免多余点亮 3D 读条。
             bool cdChanged = curCd != prevCd;
-            if (firedThisFrame || isFirstFrame || isLastFrame || cdMaxChanged || paceChanged || cdChanged)
+            if (firedThisFrame || isFirstFrame || cdMaxChanged || paceChanged || cdChanged)
             {
                 cu ??= new CombatSimCardUpdate { CardInstanceId = cardId };
                 cu.Attributes[ECardAttributeType.Cooldown] = new CombatSimCardAttributeUpdate
@@ -1583,16 +1591,23 @@ public static class CombatSimConverter
             }
         }
 
-        // 5. 销毁状态变化
-        if (cf.IsDestroyed != state.PrevDestroyed)
+        // 5. 卡牌状态变化（严格区分 ECardState.Transformed 与真实禁用/摧毁 ECardState.Disabled，避免触发客户端摧毁特效）
+        bool cfIsTransformed = CombatSnapshotExtras.IsTransformed(cf);
+        bool cfIsDisabled = !cfIsTransformed && cf.IsDestroyed;
+        ECardState prevWireState = state.CurrentWireState;
+        ECardState targetWireState = cfIsTransformed
+            ? ECardState.Transformed
+            : (cfIsDisabled ? ECardState.Disabled : ECardState.Alive);
+        if (targetWireState != prevWireState)
         {
             cu ??= new CombatSimCardUpdate { CardInstanceId = cardId };
             cu.State = new CombatSimCardStateUpdate
             {
-                PreviousValue = state.PrevDestroyed ? ECardState.Disabled : ECardState.Alive,
-                CurrentValue = cf.IsDestroyed ? ECardState.Disabled : ECardState.Alive,
+                PreviousValue = prevWireState,
+                CurrentValue = targetWireState,
             };
-            state.PrevDestroyed = cf.IsDestroyed;
+            state.PrevTransformed = cfIsTransformed;
+            state.PrevDestroyed = cfIsDisabled;
             hasUpdate = true;
         }
 
@@ -1948,7 +1963,7 @@ public static class CombatSimConverter
                 break;
 
             case CombatEventType.CardTransformReverted:
-                HandleCardTransformRevertedEvent(frame, ev, repo, cardEntryByCoreId, resolveWireTemplateGuid);
+                HandleCardTransformRevertedEvent(frame, ev, curSnap, repo, cardEntryByCoreId, resolveWireTemplateGuid);
                 break;
 
             case CombatEventType.AuraExecuted:
@@ -2622,6 +2637,7 @@ public static class CombatSimConverter
     private static void HandleCardTransformRevertedEvent(
         CombatSimFrame frame,
         CombatEvent ev,
+        CombatTickState? curSnap,
         GameDataRepository repo,
         Dictionary<string, CardRenderState> cardEntryByCoreId,
         Func<string, Guid?>? resolveWireTemplateGuid)
@@ -2635,7 +2651,8 @@ public static class CombatSimConverter
             for (int i = 0; i < ev.RevertedTransformedInstanceIds.Count; i++)
             {
                 string rawId = ev.RevertedTransformedInstanceIds[i];
-                string protoId = TryResolveCard(cardEntryByCoreId, rawId, out var repMeta)
+                bool hasRepMeta = TryResolveCard(cardEntryByCoreId, rawId, out var repMeta);
+                string protoId = hasRepMeta
                     ? repMeta.Entry.InstanceId
                     : rawId;
                 if (!string.IsNullOrEmpty(protoId))
@@ -2643,11 +2660,18 @@ public static class CombatSimConverter
                     transformedIds.Add(protoId);
                     var repInstId = new InstanceId(protoId);
                     var repCu = GetOrCreateCardUpdate(frame, repInstId);
+                    var repPrevState = repCu.State?.PreviousValue
+                        ?? (hasRepMeta ? repMeta.CurrentWireState : ECardState.Alive);
+                    // 被替换离场的临时变形产物必须下发 ECardState.Transformed，严禁误发 Disabled 触发客户端摧毁特效
                     repCu.State = new CombatSimCardStateUpdate
                     {
-                        PreviousValue = ECardState.Alive,
-                        CurrentValue = ECardState.Disabled,
+                        PreviousValue = repPrevState,
+                        CurrentValue = ECardState.Transformed,
                     };
+                    if (hasRepMeta)
+                    {
+                        repMeta.PrevTransformed = true;
+                    }
                     frame.CardUpdates[repInstId] = repCu;
                 }
             }
@@ -2655,10 +2679,32 @@ public static class CombatSimConverter
 
         var origInstId = new InstanceId(origMeta.Entry.InstanceId);
         var origUpdate = GetOrCreateCardUpdate(frame, origInstId);
+        // 核对当帧快照以保留 TActionCardTransformDestroyed 还原后的真实销毁/禁用态，常规卡则恢复为 Alive
+        bool restoredAsDisabled = origMeta.PrevDestroyed;
+        if (curSnap != null)
+        {
+            for (int ci = 0; ci < curSnap.Cards.Count; ci++)
+            {
+                var snapCard = curSnap.Cards[ci];
+                if (string.Equals(snapCard.InstanceId, origMeta.Entry.InstanceId, StringComparison.Ordinal) ||
+                    string.Equals(snapCard.InstanceId, origMeta.Entry.CoreCard?.InstanceId, StringComparison.Ordinal))
+                {
+                    restoredAsDisabled = !CombatSnapshotExtras.IsTransformed(snapCard) && snapCard.IsDestroyed;
+                    break;
+                }
+            }
+        }
+        var origPrevState = origUpdate.State?.PreviousValue ?? origMeta.CurrentWireState;
+        if (origPrevState == ECardState.Alive && !origMeta.PrevDestroyed && !origMeta.PrevTransformed)
+        {
+            // 兜底：若事件流未经过变形首帧而直接还原，仍按 Transformed 口径还原
+            origPrevState = ECardState.Transformed;
+        }
+        var origTargetState = restoredAsDisabled ? ECardState.Disabled : ECardState.Alive;
         origUpdate.State = new CombatSimCardStateUpdate
         {
-            PreviousValue = ECardState.Disabled,
-            CurrentValue = ECardState.Alive,
+            PreviousValue = origPrevState,
+            CurrentValue = origTargetState,
         };
         origUpdate.Placement = new CardDeltaPlacement
         {
@@ -2666,7 +2712,8 @@ public static class CombatSimConverter
             Section = origMeta.Entry.Section,
             Socket = origMeta.Entry.Socket,
         };
-        origMeta.PrevDestroyed = false;
+        origMeta.PrevTransformed = false;
+        origMeta.PrevDestroyed = restoredAsDisabled;
         frame.CardUpdates[origInstId] = origUpdate;
 
         string origCoreTemplateId = !string.IsNullOrWhiteSpace(ev.Detail)
@@ -3043,14 +3090,28 @@ public static class CombatSimConverter
         bool isNativeGuid = Guid.TryParse(newCoreTemplateId, out var parsedNative) && parsedNative != Guid.Empty;
         newTpl ??= repo.GetCard(newWireTemplateGuid.ToString());
 
-        // CombatSimHandler 严格要求 frame.CardUpdates 同时包含原卡和新卡条目，否则抛 KeyNotFoundException
+        // CombatSimHandler 严格要求 frame.CardUpdates 同时包含原卡和新卡条目，否则抛 KeyNotFoundException；
+        // 变形原卡必须下发 ECardState.Transformed（严禁误发 ECardState.Disabled 导致客户端触发 destroyEffect 摧毁特效），
+        // 且仅标记 PrevTransformed，不污染真实禁用/摧毁态 PrevDestroyed。
         var origUpdate = GetOrCreateCardUpdate(frame, origInstId);
-        origUpdate.State ??= new CombatSimCardStateUpdate
+        if (!origMeta.PrevTransformed)
         {
-            PreviousValue = origMeta.PrevDestroyed ? ECardState.Disabled : ECardState.Alive,
-            CurrentValue = ECardState.Disabled,
-        };
-        origMeta.PrevDestroyed = true;
+            var prevState = origUpdate.State?.PreviousValue ?? origMeta.CurrentWireState;
+            origUpdate.State = new CombatSimCardStateUpdate
+            {
+                PreviousValue = prevState,
+                CurrentValue = ECardState.Transformed,
+            };
+            origMeta.PrevTransformed = true;
+        }
+        else
+        {
+            origUpdate.State ??= new CombatSimCardStateUpdate
+            {
+                PreviousValue = ECardState.Transformed,
+                CurrentValue = ECardState.Transformed,
+            };
+        }
         frame.CardUpdates[origInstId] = origUpdate;
 
         string? coreReplacementId = null;
@@ -3317,7 +3378,8 @@ public static class CombatSimConverter
                 isLastFrame: isLastFrame,
                 firedThisFrame: false);
         }
-        else if (newEntry.Attributes.TryGetValue(ECardAttributeType.CooldownMax, out int fallbackCdMax)
+        else if (!isLastFrame
+                 && newEntry.Attributes.TryGetValue(ECardAttributeType.CooldownMax, out int fallbackCdMax)
                  && fallbackCdMax > 0
                  && !newCardUpdate.Attributes.ContainsKey(ECardAttributeType.Cooldown))
         {

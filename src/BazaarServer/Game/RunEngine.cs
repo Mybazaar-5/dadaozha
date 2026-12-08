@@ -189,10 +189,13 @@ public sealed class RunEngine
             SettleInterruptedCombatOnResume();
         }
 
-        // Bug #3 RULE 3：恢复会话时若处于 LevelUp 但 SelectionSet 为空，立即按对应待消费目标新等级重发升级选项自愈卡死存档
+        // Bug #3 RULE 3 & 问题 3 修复：恢复会话时若处于 LevelUp 但 SelectionSet 为空，按当前正在消费的升级目标等级重发选项自愈卡死存档；
+        // 进入 LevelUp 时 ConsumeNextPendingLevelUpToEvents 已将 PendingLevelUps 减 1，故当前层级应为 currentLvl - PendingLevelUps，
+        // 避免连升多级（如 9 -> 10 -> 11）触发自愈时误多算 1 级跳过 10 级附魔祭坛。
         if (!_runEnded && _run.State == ERunState.LevelUp && _run.SelectionSet.Count == 0)
         {
-            int healLevel = ResolveNextPendingLevelUpLevel();
+            int currentLvl = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1);
+            int healLevel = Math.Max(1, currentLvl - Math.Max(0, _run.PendingLevelUps));
             _run.SelectionsMadeInCurrentContext = 0;
             _shop.DealLevelUpChoices(healLevel, _levelUps, BuildCorePlayerFromRun());
         }
@@ -282,13 +285,19 @@ public sealed class RunEngine
     {
         var o = new Outcome();
         _run.CustomRules = ResolveEffectiveRulesForStart();
-        // 每日同种子挑战：强制对齐当日 UTC+8 确定性配方（主种子 + 词条集合）
+        // 每日同种子挑战（特殊模式 #3 修复）：强制按今日 UTC+8 刷新 DailyChallengeDate、当日主种子与词条集合（修复跨日复用昨日配方 Bug），
+        // 同时兜底清零个人预设开局物品/技能并同步当日铁人状态，防止个人预设或昨日残留串进每日公平挑战
         if (_run.CustomRules.SpecialModeId == ESpecialModeId.DailyChallenge)
         {
-            var dailySpec = DailyChallengeSeedGenerator.GenerateSpec(_run.CustomRules.DailyChallengeDate);
+            string todayDateKey = DailyChallengeSeedGenerator.GetTodayDateKeyUtc8();
+            var dailySpec = DailyChallengeSeedGenerator.GenerateSpec(todayDateKey);
             _run.CustomRules.DailyChallengeDate = dailySpec.DateKey;
             _run.CustomRules.FixedRunSeed = dailySpec.MasterSeed;
             _run.CustomRules.MutatorIds = new List<string>(dailySpec.MutatorIds);
+            _run.CustomRules.DisableFatesRevive = dailySpec.RuleSet.DisableFatesRevive;
+            _run.CustomRules.StartingPrestige = dailySpec.RuleSet.StartingPrestige;
+            _run.CustomRules.StartingItems = new List<PresetCardSpec>();
+            _run.CustomRules.StartingSkills = new List<PresetCardSpec>();
             if (_run.CustomRules.HasMutator(MutatorCatalog.IronmanNoFates))
             {
                 _run.CustomRules.DisableFatesRevive = true;
@@ -382,6 +391,7 @@ public sealed class RunEngine
         _run.CurrentEncounterCoreCard = null;
         _run.ActiveEncounterCardInstanceId = null;
         _run.ParentEncounterTemplateId = null;
+        _run.PendingStartToastZh = null;
         _run.VisitedSingleSpawnEncounterIds.Clear();
         _run.VisitedDayEncounterIds.Clear();
         _run.ClearOfferedDayEncounters();
@@ -506,7 +516,6 @@ public sealed class RunEngine
         // 4.1 固定对手剧本开局拷贝：先清理同 RunId 旧记录（防 GM 重开残留），再按当前规则将本人剧本写入 run_ghosts(kind='pinned')
         _run.PinnedGhostCache = null;
         _run.PinnedLineupName = null;
-        _run.PendingStartToastZh = null;
         try { _db?.DeleteRunGhosts(_run.RunId); } catch { }
 
         if (!IsTournamentRun() &&
@@ -528,7 +537,7 @@ public sealed class RunEngine
             }
             else
             {
-                _run.PendingStartToastZh = "所选对手方案不存在，本局改为随机对手";
+                AppendPendingStartToast("所选对手方案不存在，本局改为随机对手");
             }
         }
 
@@ -841,9 +850,20 @@ public sealed class RunEngine
         }
     }
 
+    private void AppendPendingStartToast(string messageZh)
+    {
+        if (string.IsNullOrWhiteSpace(messageZh)) return;
+        string trimmed = messageZh.Trim();
+        _run.PendingStartToastZh = string.IsNullOrWhiteSpace(_run.PendingStartToastZh)
+            ? trimmed
+            : $"{_run.PendingStartToastZh}；{trimmed}";
+    }
+
     private void GrantStarterPresets(CustomRunRuleSet rules, List<IGameSimEvent> events)
     {
         bool grantedAny = false;
+        int skippedOverflowItems = 0;
+        int skippedOverflowSkills = 0;
         if (rules.StartingItems is { Count: > 0 })
         {
             foreach (var spec in rules.StartingItems)
@@ -860,6 +880,8 @@ public sealed class RunEngine
                 if (ci == null) continue;
                 if (RegisterSpawnedCoreCard(ci, EInventorySection.Hand, preferredSlot: -1, emitSpawnEvent: true, events) != null)
                     grantedAny = true;
+                else
+                    skippedOverflowItems++;
             }
         }
 
@@ -883,16 +905,30 @@ public sealed class RunEngine
                 grantedSkillIds.Add(ci.Template.Id);
                 if (RegisterSpawnedCoreCard(ci, null, preferredSlot: -1, emitSpawnEvent: true, events) != null)
                     grantedAny = true;
+                else
+                    skippedOverflowSkills++;
             }
         }
 
+        // 问题 4 修复：预设开局物品/技能因槽位已满溢出跳过时写入清晰中文提示，供 active-run-tendency 消费展示
+        if (skippedOverflowItems > 0 || skippedOverflowSkills > 0)
+        {
+            var overflowParts = new List<string>(2);
+            if (skippedOverflowItems > 0)
+                overflowParts.Add($"{skippedOverflowItems} 件预设物品");
+            if (skippedOverflowSkills > 0)
+                overflowParts.Add($"{skippedOverflowSkills} 个预设技能");
+            AppendPendingStartToast($"开局手牌与背包槽位已满，已自动跳过 {string.Join("、", overflowParts)}");
+        }
+
         // 全金开局词条（golden_start）：自动发放 2 件随机 Gold 物品 + 1 个 Gold 技能
+        // 特殊模式 #12 修复：统一基于 _run.MasterSeed 派生确定性随机流（完整兼容 8 位 S 种子码），并在启用 all_enchanted 时赋予合法随机附魔
         if (rules.HasMutator(MutatorCatalog.GoldenStart))
         {
             string heroName = _run.Hero == EHero.Common ? "Vanessa" : _run.Hero.ToString();
-            var startRng = rules.FixedRunSeed is int seed && seed != 0
-                ? DailyChallengeSeedGenerator.CreateStreamRng(seed, "golden_start", 1, 1, 0)
-                : _rng;
+            var startRng = DailyChallengeSeedGenerator.CreateStreamRng(_run.MasterSeed, "golden_start", 1, 1, 0);
+            bool allEnchanted = rules.HasMutator(MutatorCatalog.AllEnchanted);
+            int skippedGoldenItems = 0;
             var itemPool = _pool.AllItems
                 .Where(c => _pool.IsPlayerSpawnable(c) &&
                             (rules.SpecialModeId == ESpecialModeId.CrossHeroMayhem ||
@@ -911,11 +947,33 @@ public sealed class RunEngine
                 var coreTpl = _repo.GetCard(pick.Id);
                 if (coreTpl == null) continue;
                 var tier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, CardTier.Gold);
+                string? goldenEnch = null;
+                if (allEnchanted && coreTpl.Enchantments is { Count: > 0 } supportedEnchs)
+                {
+                    var eligible = new List<string>(supportedEnchs.Count);
+                    for (int eIdx = 0; eIdx < EnchantmentNames.All.Length; eIdx++)
+                    {
+                        string candEnch = EnchantmentNames.All[eIdx];
+                        if (supportedEnchs.ContainsKey(candEnch))
+                            eligible.Add(candEnch);
+                    }
+                    if (eligible.Count == 0)
+                        eligible.AddRange(supportedEnchs.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase));
+                    if (eligible.Count > 0)
+                        goldenEnch = eligible[startRng.Next(eligible.Count)];
+                }
                 // P0-03：全金开局物品强制透传唯一 InstanceId，杜绝 CoreCard 随机 UUID 割裂
                 string instId = _shop.NewId("itm");
-                var ci = new CardInstance(coreTpl, tier, null, instId);
+                var ci = new CardInstance(coreTpl, tier, goldenEnch, instId);
                 if (RegisterSpawnedCoreCard(ci, EInventorySection.Hand, preferredSlot: -1, emitSpawnEvent: true, events) != null)
                     grantedAny = true;
+                else
+                    skippedGoldenItems++;
+            }
+
+            if (skippedGoldenItems > 0)
+            {
+                AppendPendingStartToast($"全金开局因手牌与背包槽位已满，已跳过 {skippedGoldenItems} 件物品");
             }
 
             // D6-P2-03：CrossHeroMayhem 跨英雄全金开局技能池必须包含 Common 通用技能（及无英雄限定技能）
@@ -3136,7 +3194,9 @@ public sealed class RunEngine
         if (_runEnded)
             return NotAllowed($"对局已结束（{_run.State}），无法刷新");
 
-        if (_run.State == ERunState.Loot && (_run.CustomRules.MonsterLootChooseOne || _shop.MonsterLootPages.Count > 1 || _run.MonsterLootPages.Count > 1))
+        // 问题 6 修复：仅当野怪战利品实际存在多页（非空分页 > 1）时放行翻页，杜绝单页进入分页分支
+        if (_run.State == ERunState.Loot &&
+            (_shop.MonsterLootPages.Count(p => p.Count > 0) > 1 || _run.MonsterLootPages.Count(p => p.Count > 0) > 1))
         {
             if (!TryCycleMonsterLootPagePreservingActiveEncounter(out var pageEvents))
                 return NotAllowed("当前野怪战利品没有更多可翻页的选项");
@@ -3170,20 +3230,25 @@ public sealed class RunEngine
             return NotAllowed("当前商店没有可刷新的商品");
 
         bool isSandboxFreeReroll = _run.IsSandboxRun && _run.CustomRules.SandboxFreeInfiniteReroll;
-        bool isBloodMarket = !isSandboxFreeReroll && _run.CustomRules.HasMutator(MutatorCatalog.BloodMarket);
-        bool isFreeFirstReroll = !isSandboxFreeReroll && !isBloodMarket && _run.FreeFirstShopRerollPending;
+        // 特殊模式 #7 修复：免费首刷（BossRush Hour 1 / 自定义词条或模式首刷免费）优先于血色黑市扣血逻辑，免费首刷绝不扣生命上限
+        bool isFreeFirstReroll = !isSandboxFreeReroll && _run.FreeFirstShopRerollPending;
+        bool isBloodMarket = !isSandboxFreeReroll && !isFreeFirstReroll && _run.CustomRules.HasMutator(MutatorCatalog.BloodMarket);
 
         if (!isSandboxFreeReroll && _run.RerollsRemaining == 0)
             return NotAllowed("本商店剩余刷新次数已用尽");
 
         // P1-18：扣费前按最新 RerollCostModifier（含光环与限时层，下限 0）刷新当前有效重随费用
         _shop.RefreshEffectiveRerollCost();
-        int cost = (isSandboxFreeReroll || isBloodMarket || isFreeFirstReroll) ? 0 : (int)_run.RerollCost;
+        int cost = (isSandboxFreeReroll || isFreeFirstReroll || isBloodMarket) ? 0 : (int)_run.RerollCost;
         int gold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
         if (gold < cost) return NotAllowed($"金币不足以刷新商店：需要 {cost}，当前仅有 {gold}");
 
         var o = new Outcome();
-        if (isBloodMarket)
+        if (isFreeFirstReroll)
+        {
+            // 免费首刷既不扣金也不触发血色黑市扣血
+        }
+        else if (isBloodMarket)
         {
             int curMaxHp = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth);
             int hpCost = Math.Max(50, (int)Math.Round(curMaxHp * 0.05));
@@ -3202,19 +3267,27 @@ public sealed class RunEngine
             _run.FreeFirstShopRerollPending = false;
             _run.SetRerollCost(0);
         }
+        else if (isFreeFirstReroll)
+        {
+            // P1-7 & 特殊模式 #7：仅消费本次首次免费刷新；若同时开启血色黑市则后续保持 0 金（转扣生命上限），否则保留原商店 BaseRerollCost 不清零也不递增
+            _run.FreeFirstShopRerollPending = false;
+            if (_run.CustomRules.HasMutator(MutatorCatalog.BloodMarket))
+            {
+                _run.BaseRerollCost = 0;
+                _run.SetRerollCost(0);
+            }
+            else
+            {
+                uint restoredBase = _run.BaseRerollCost ?? 2u;
+                _run.SetRerollCost(_shop.ComputeEffectiveRerollCost(restoredBase));
+            }
+            if (_run.RerollsRemaining > 0) _run.RerollsRemaining--;
+        }
         else if (isBloodMarket)
         {
             _run.BaseRerollCost = 0;
             _run.FreeFirstShopRerollPending = false;
             _run.SetRerollCost(0);
-            if (_run.RerollsRemaining > 0) _run.RerollsRemaining--;
-        }
-        else if (isFreeFirstReroll)
-        {
-            // P1-7：仅消费本次首次免费刷新，保留原商店 BaseRerollCost 不清零也不递增，下次刷新按基价+光环正常计费
-            _run.FreeFirstShopRerollPending = false;
-            uint restoredBase = _run.BaseRerollCost ?? 2u;
-            _run.SetRerollCost(_shop.ComputeEffectiveRerollCost(restoredBase));
             if (_run.RerollsRemaining > 0) _run.RerollsRemaining--;
         }
         else
@@ -3706,19 +3779,18 @@ public sealed class RunEngine
             }
             else
             {
-                int expectedDay = _run.CustomRules.SpecialModeId == ESpecialModeId.EndlessTower
-                    ? (int)_run.Day
-                    : Math.Clamp((int)_run.Day, 1, 15);
                 var lockedGhost = _run.PendingPvpGhost;
                 // V13.2 修复问题 #8：自定义规则模式允许回落抽取标准池幽灵（lockedGhost.PoolPartition="standard" 而 ghostPartition="custom"），
                 // 严禁在此错误比对 PoolPartition 导致点击 Hour 6 对手头像时丢弃已锁定预览幽灵、重抽一名完全不同的英雄！
+                // 镜像池指南 B2：统一按 IsGhostDayValidForRunDay 判定天数合法性（非无尽 Day 16+ 接受全部 Day >= 13，不设 15 天上限），
+                // 并按镜像自身真实天数 Math.Max(1, lockedGhost.Day) 校验血量，防止误杀 Day 13/14 正常盘与 Day 16+ 高血盘。
                 bool partitionCompatible = lockedGhost != null && (
                     string.Equals(lockedGhost.PoolPartition, ghostPartition, StringComparison.OrdinalIgnoreCase)
                     || (_run.IsCustomRuleRun && string.Equals(lockedGhost.PoolPartition, PvpGhostPool.StandardPartition, StringComparison.OrdinalIgnoreCase)));
                 bool canUseLockedGhost = lockedGhost != null
-                                      && lockedGhost.Day == expectedDay
+                                      && IsGhostDayValidForRunDay((int)_run.Day, lockedGhost.Day, _run.CustomRules.SpecialModeId)
                                       && partitionCompatible
-                                      && (_run.IsCustomRuleRun || (!lockedGhost.IsCustomRule && Storage.Persistence.IsSaneGhostForDay(Math.Clamp(expectedDay, 1, 15), lockedGhost.HealthMax)));
+                                      && (_run.IsCustomRuleRun || (!lockedGhost.IsCustomRule && Storage.Persistence.IsSaneGhostForDay(Math.Max(1, lockedGhost.Day), lockedGhost.HealthMax)));
                 var ghostRng = tourneyAssignment != null
                     ? new Random(combatSeed)
                     : (_run.CustomRules.FixedRunSeed is int dSeed && dSeed != 0
@@ -5681,9 +5753,8 @@ public sealed class RunEngine
                 };
             string seasonOrDateKey = modeKey switch
             {
-                "daily" => !string.IsNullOrWhiteSpace(rules.DailyChallengeDate)
-                    ? rules.DailyChallengeDate!
-                    : DailyChallengeSeedGenerator.GetTodayDateKeyUtc8(),
+                // 特殊模式 #3 修复：每日挑战终局落榜强制按今日 UTC+8 日期键归档，杜绝跨日写回昨日榜单
+                "daily" => DailyChallengeSeedGenerator.GetTodayDateKeyUtc8(),
                 "tournament" => "s2",
                 _ => "2",
             };
@@ -9682,6 +9753,21 @@ public sealed class RunEngine
         return JsonSerializer.Serialize(replayBindings);
     }
 
+    /// <summary>
+    /// 镜像池指南 B2：校验 PvP 镜像原始天数对当前对局天数是否合法：
+    /// - 无尽爬塔（EndlessTower）：经 BuildScaledEndlessGhost 产出的镜像 Day 等于目标层数，要求 ghostDay == runDay；
+    /// - 非无尽且 runDay &lt;= 15：精确匹配当天 ghostDay == runDay；
+    /// - 非无尽且 runDay &gt; 15：接受全部 Day &gt;= 13 终局大池镜像（取消 &lt;= 15 截断上限，涵盖 Day 13/14/15 及 Day 16+ 真实盘面）。
+    /// </summary>
+    public static bool IsGhostDayValidForRunDay(int runDay, int ghostDay, ESpecialModeId mode)
+    {
+        if (mode == ESpecialModeId.EndlessTower)
+            return ghostDay == runDay;
+        if (runDay <= 15)
+            return ghostDay == runDay;
+        return ghostDay >= 13;
+    }
+
     private void EnsurePendingHour6PvpOpponentLocked(List<IGameSimEvent>? events = null)
     {
         if (_runEnded || _run.State != ERunState.Choice || _run.Hour != (uint)_mode.HoursInADay)
@@ -9750,16 +9836,14 @@ public sealed class RunEngine
         if (pinned != null)
             _run.PendingPvpGhost = pinned;
 
-        int expectedDay = _run.CustomRules.SpecialModeId == ESpecialModeId.EndlessTower
-            ? day
-            : Math.Clamp(day, 1, 15);
+        // 镜像池指南 B2：预览锁定同样使用 IsGhostDayValidForRunDay + 镜像自身真实天数血量校验，确保 Day 16+ 预览与开战 100% 锁定同一对手
         bool ghostPartitionOk = _run.PendingPvpGhost != null && (
             string.Equals(_run.PendingPvpGhost.PoolPartition, ghostPartition, StringComparison.OrdinalIgnoreCase)
             || (_run.IsCustomRuleRun && string.Equals(_run.PendingPvpGhost.PoolPartition, PvpGhostPool.StandardPartition, StringComparison.OrdinalIgnoreCase)));
         bool ghostValid = _run.PendingPvpGhost != null
-                       && _run.PendingPvpGhost.Day == expectedDay
+                       && IsGhostDayValidForRunDay(day, _run.PendingPvpGhost.Day, _run.CustomRules.SpecialModeId)
                        && ghostPartitionOk
-                       && (_run.IsCustomRuleRun || (!_run.PendingPvpGhost.IsCustomRule && Storage.Persistence.IsSaneGhostForDay(Math.Clamp(expectedDay, 1, 15), _run.PendingPvpGhost.HealthMax)));
+                       && (_run.IsCustomRuleRun || (!_run.PendingPvpGhost.IsCustomRule && Storage.Persistence.IsSaneGhostForDay(Math.Max(1, _run.PendingPvpGhost.Day), _run.PendingPvpGhost.HealthMax)));
         if (pinned == null && !ghostValid)
         {
             var ghostRng = tourneyAssignment != null
@@ -10654,14 +10738,25 @@ public sealed class RunEngine
                 var dealtCards = payload.Cards;
                 if (dealtCards == null || dealtCards.Count == 0) continue;
                 bool replace = !string.Equals(payload.SpawnMode, "Add", StringComparison.OrdinalIgnoreCase);
+                // 问题 6 修复：替换货架前先记下原最大选卡上限；清空后重置已选计数 SelectionsMadeInCurrentContext = 0，
+                // 并在未下发新 SelectionContextRules 时保活最大选卡上限，防止退化为无限拿卡或误拒死锁
+                int? prevMaxSelections = replace ? _shop.CurrentMaxSelections : null;
                 if (replace)
                 {
                     events.AddRange(ClearShelfPreservingActiveEncounter(preserveActiveEncounter: true));
+                    _run.SelectionsMadeInCurrentContext = 0;
                 }
 
                 if (payload.SelectionContextRules != null)
                 {
                     EncounterStepEngine.ApplySelectionRulesData(_run, _shop, payload.SelectionContextRules, defaultSingleFreeForReplace: replace);
+                }
+                else if (replace)
+                {
+                    int? keptMax = prevMaxSelections ?? (_run.SelectionRules.CanSelectMultiple
+                        ? (_run.SelectionRules.SelectionIsFree ? dealtCards.Count : (int?)null)
+                        : 1);
+                    _shop.SetCurrentMaxSelections(keptMax);
                 }
 
                 foreach (var ci in dealtCards)

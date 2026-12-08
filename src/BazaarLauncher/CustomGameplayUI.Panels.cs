@@ -99,12 +99,28 @@ internal sealed partial class CustomGameplayUI
         public string BuiltSelectedSkillsFingerprint = "";
 
         // D6-P1-01/02/03：Wave 2/3 全部扩展字段与动态词条控件
+        public Action OnEdited;
         public TextMeshProUGUI ActiveModePresetLabel;
+        public readonly List<(string PresetId, string ModeId, string LabelZh, NativeUguiFactory.ButtonHandle Btn)> QuickModeButtons = new();
+        public GameObject DailyRecipeCardGo;
+        public Image DailyRecipeCardBg;
+        public Image DailyRecipeCardBorder;
+        public TextMeshProUGUI DailyRecipeHeaderText;
+        public TextMeshProUGUI DailyRecipeCountdownText;
+        public TextMeshProUGUI DailyRecipeMetaText;
+        public TextMeshProUGUI DailyRecipeMutatorsText;
+        public NativeUguiFactory.ButtonHandle DailyRecipeSwitchBtn;
         public TMP_InputField ArchetypeWeightInput;
         public TMP_InputField ArchetypeCapInput;
         public TMP_InputField EndlessMaxDayInput;
+        public GameObject EndlessMaxDayCellGo;
+        public TextMeshProUGUI EndlessMaxDayCellLabel;
         public TMP_InputField CrossHeroBiasInput;
+        public GameObject CrossHeroBiasCellGo;
+        public TextMeshProUGUI CrossHeroBiasCellLabel;
         public TMP_InputField BossRushWavesInput;
+        public GameObject BossRushWavesCellGo;
+        public TextMeshProUGUI BossRushWavesCellLabel;
         public NativeUguiFactory.ToggleHandle BossRushPvpToggle;
         public NativeUguiFactory.ToggleHandle SandboxRerollToggle;
         public NativeUguiFactory.ToggleHandle SandboxZeroPriceToggle;
@@ -115,6 +131,7 @@ internal sealed partial class CustomGameplayUI
         public TMP_InputField EnemyStatMultInput;
         public NativeUguiFactory.ToggleHandle DisableFatesReviveToggle;
         public TMP_InputField FixedSeedInput;
+        public TextMeshProUGUI MutatorsHeaderLabel;
         public Transform MutatorsContainer;
         public string BuiltMutatorsFingerprint = "";
     }
@@ -281,6 +298,9 @@ internal sealed partial class CustomGameplayUI
     private GameObject _normalTabContainer;
     private GameObject _tournamentTabContainer;
 
+    private GameObject _normalActiveRunBannerGo;
+    private TextMeshProUGUI _normalActiveRunBannerTitle;
+    private TextMeshProUGUI _normalActiveRunBannerDetail;
     private ArchetypeGridWidgets _normalArchetypeGrid;
     private RuleEditorWidgets _normalWidgets;
     private NativeUguiFactory.ButtonHandle _btnSaveNormal;
@@ -1116,7 +1136,7 @@ internal sealed partial class CustomGameplayUI
         // 顶部快捷操作条
         var bar = _ui.CreateCard("NormalActionBar", parent, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 8);
         var row = _ui.CreateHorizontalRow("Row", bar.transform, spacing: 8f);
-        var info = _ui.CreateText("Info", row.transform, "个人普通 / 排位对局规则（保存后将在下次开局生效）", 14.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var info = _ui.CreateText("Info", row.transform, "个人普通 / 排位对局规则（所有修改均在下局生效；当局已锁定规则见局内徽章）", 14f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(info.gameObject, flexW: 1f, minH: 30f);
 
         var btnStd = _ui.CreateButton(
@@ -1133,7 +1153,7 @@ internal sealed partial class CustomGameplayUI
                 _normalBuf.SyncFromRules(_normalRules);
                 _normalDirty = true;
                 _normalEditSeq++;
-                SetStatus("已恢复标准默认草稿，点击「保存并应用」或关闭面板自动同步生效。", isError: false);
+                SetStatus("已恢复标准默认草稿，点击「保存并应用」或关闭面板将自动保存（下局生效）。", isError: false);
                 RefreshModalContentsIfOpen();
             });
         NativeUguiFactory.SetLayout(btnStd.Root, minW: 196f, prefW: 204f, minH: 32f);
@@ -1141,7 +1161,7 @@ internal sealed partial class CustomGameplayUI
         _btnSaveNormal = _ui.CreateButton(
             "BtnSaveNormal",
             row.transform,
-            "保存并应用个人配置",
+            "保存配置（下局生效）",
             14f,
             NativeUguiFactory.ColGoldBtn,
             NativeUguiFactory.ColGoldBtnHover,
@@ -1150,6 +1170,12 @@ internal sealed partial class CustomGameplayUI
             borderColor: NativeUguiFactory.ColGold,
             fontStyle: FontStyles.Bold);
         NativeUguiFactory.SetLayout(_btnSaveNormal.Root, minW: 186f, prefW: 196f, minH: 32f);
+
+        // 局内权威只读横幅：当局进行中时清晰区分「本局已锁定规则」与「下方下局草稿」
+        _normalActiveRunBannerGo = _ui.CreateCard("ActiveRunAuthorityBanner", parent, ColRuleActiveBg, ColRuleActiveBorder, padH: 12, padV: 8, spacing: 4f);
+        _normalActiveRunBannerTitle = _ui.CreateText("Title", _normalActiveRunBannerGo.transform, "本局已锁定规则（权威只读，不受下方草稿修改影响）", 14f, ColRuleActiveTitle, FontStyles.Bold);
+        _normalActiveRunBannerDetail = _ui.CreateText("Detail", _normalActiveRunBannerGo.transform, "", 12.5f, NativeUguiFactory.ColCream, wrap: true);
+        _normalActiveRunBannerGo.SetActive(false);
 
         // v4：种子与每日对手（这张卡里的操作即点即生效，不需要再点「保存」）
         BuildSeedPlannerCard(parent);
@@ -1540,6 +1566,7 @@ internal sealed partial class CustomGameplayUI
             IsTournament = isTournament,
             GetRules = getRules,
             GetBuf = getBuf,
+            OnEdited = onEdited,
         };
 
         // 1. 野怪战利品全池自选开关（默认开启）
@@ -1811,7 +1838,7 @@ internal sealed partial class CustomGameplayUI
         w.ActiveModePresetLabel = _ui.CreateText("ActiveMode", hdr.transform, "经典官方", 13f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
         NativeUguiFactory.SetLayout(w.ActiveModePresetLabel.gameObject, minW: 160f, prefW: 200f, minH: 24f);
 
-        // 快捷预设/模式选择排（拆分每日挑战与肉鸽词条为独立按钮）
+        // 快捷预设/模式选择排（拆分每日挑战与肉鸽词条为独立按钮；取消肉鸽词条硬绑极限肉鸽；支持当前选中高亮与锦标赛冲突禁用）
         var modeRow = _ui.CreateHorizontalRow("ModePresetRow", card.transform, spacing: 4f);
         var quickButtons = new (string Label, string PresetId, string ModeId)[]
         {
@@ -1819,29 +1846,100 @@ internal sealed partial class CustomGameplayUI
             ("爽玩增强", "EnhancedFun", "Standard"),
             ("极限肉鸽", "ExtremeRoguelike", "Standard"),
             ("无尽爬塔", "PureOfficial", "EndlessTower"),
-            ("跨职业", "PureOfficial", "CrossHeroMayhem"),
+            ("跨职业大乱斗", "PureOfficial", "CrossHeroMayhem"),
             ("每日挑战", "PureOfficial", "DailyChallenge"),
-            ("肉鸽词条", "ExtremeRoguelike", "MutatorChallenge"),
-            ("Boss车轮", "PureOfficial", "BossRush"),
-            ("沙盒实验", "PureOfficial", "SandboxLab"),
+            ("肉鸽词条", "PureOfficial", "MutatorChallenge"),
+            ("Boss 车轮战", "PureOfficial", "BossRush"),
+            ("沙盒实验室", "PureOfficial", "SandboxLab"),
         };
+        w.QuickModeButtons.Clear();
         for (int i = 0; i < quickButtons.Length; i++)
         {
             var qb = quickButtons[i];
             var btn = _ui.CreateButton("ModeBtn_" + i, modeRow.transform, qb.Label, 11.5f,
                 NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
                 {
+                    if (w.IsTournament && IsTournamentIncompatibleMode(qb.ModeId))
+                    {
+                        string blockMsg = $"锦标赛不支持「{qb.Label}」（与多人同步赛制冲突，仅支持经典/无尽/跨职业大乱斗/肉鸽词条）。";
+                        SetStatus(blockMsg, isError: true);
+                        ShowToastBanner(blockMsg, isError: true);
+                        return;
+                    }
                     var r = getRules();
                     if (r == null) return;
+                    r.EnsureCollections();
+                    int prevMutCount = r.MutatorIds.Count;
                     r.ApplyLocalPresetDefaults(qb.PresetId, qb.ModeId);
+                    int afterMutCount = r.MutatorIds.Count;
                     if (!w.IsTournament)
                     {
                         Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(r.SpecialModeId, r.PresetId);
+                        if (prevMutCount > 0 && afterMutCount == 0)
+                        {
+                            SetStatus($"已切换下局模式为「{qb.Label}」（该模式不支持自选词条，已清空原有 {prevMutCount} 条词条；保存或关窗后下局生效）", isError: false);
+                        }
+                        else if (afterMutCount > 0)
+                        {
+                            SetStatus($"已切换下局模式为「{qb.Label}」（已保留当前 {afterMutCount} 条肉鸽词条；保存或关窗后下局生效）", isError: false);
+                        }
+                        else
+                        {
+                            SetStatus($"已切换下局模式为「{qb.Label}」（保存或关窗后下局生效）", isError: false);
+                        }
+                    }
+                    else
+                    {
+                        SetStatus($"已更新锦标赛房规草稿为「{qb.Label}」（点击「保存并广播」同步全房）", isError: false);
                     }
                     SyncEditorWidgets(w, r, getBuf());
                     onEdited?.Invoke();
-                }, padH: 4, padV: 2);
-            NativeUguiFactory.SetLayout(btn.Root, minW: 78f, flexW: 1f, minH: 26f);
+                }, borderColor: NativeUguiFactory.ColGoldDim, padH: 4, padV: 2);
+            if (btn.Label != null)
+            {
+                btn.Label.enableAutoSizing = true;
+                btn.Label.fontSizeMin = 9.5f;
+                btn.Label.fontSizeMax = 12f;
+            }
+            NativeUguiFactory.SetLayout(btn.Root, minW: 78f, flexW: 1f, minH: 28f);
+            w.QuickModeButtons.Add((qb.PresetId, qb.ModeId, qb.Label, btn));
+        }
+
+        if (w.IsTournament)
+        {
+            _ui.CreateText("TourneyModeNotice", card.transform,
+                "锦标赛模式限制：沙盒实验室、Boss 车轮战与每日同种子挑战与多人同步赛制冲突，已在锦标赛页签禁用。",
+                12f, new Color(0.96f, 0.72f, 0.42f, 1f), wrap: true);
+        }
+        else
+        {
+            // 每日同种子挑战今日配方展示卡（消费 /custom-rules/catalog 的 dailyChallengeInfo）
+            w.DailyRecipeCardGo = _ui.CreateCard("DailyChallengeRecipeCard", card.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 8, spacing: 4f);
+            w.DailyRecipeCardBg = w.DailyRecipeCardGo.GetComponent<Image>();
+            w.DailyRecipeCardBorder = w.DailyRecipeCardGo.transform.Find("Outline")?.GetComponent<Image>();
+
+            var dHdr = _ui.CreateHorizontalRow("Header", w.DailyRecipeCardGo.transform, spacing: 8f);
+            w.DailyRecipeHeaderText = _ui.CreateText("Title", dHdr.transform, "每日同种子挑战 · 今日配方", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+            NativeUguiFactory.SetLayout(w.DailyRecipeHeaderText.gameObject, flexW: 1f, minH: 24f);
+            w.DailyRecipeCountdownText = _ui.CreateText("Countdown", dHdr.transform, "", 12.5f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
+            NativeUguiFactory.SetLayout(w.DailyRecipeCountdownText.gameObject, minW: 136f, prefW: 156f, minH: 24f);
+            w.DailyRecipeSwitchBtn = _ui.CreateButton("BtnSwitchDaily", dHdr.transform, "切至每日挑战", 12f,
+                NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, () =>
+                {
+                    var r = getRules();
+                    if (r == null) return;
+                    r.EnsureCollections();
+                    r.ApplyLocalPresetDefaults("PureOfficial", "DailyChallenge");
+                    Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(r.SpecialModeId, r.PresetId);
+                    SetStatus("已切换下局模式为「每日同种子挑战」（保存或关窗后下局生效）", isError: false);
+                    SyncEditorWidgets(w, r, getBuf());
+                    onEdited?.Invoke();
+                }, borderColor: NativeUguiFactory.ColGold, fontStyle: FontStyles.Bold, padH: 8, padV: 2);
+            NativeUguiFactory.SetLayout(w.DailyRecipeSwitchBtn.Root, minW: 104f, prefW: 112f, minH: 24f);
+
+            w.DailyRecipeMetaText = _ui.CreateText("Meta", w.DailyRecipeCardGo.transform, "", 12.5f, NativeUguiFactory.ColCream, wrap: true);
+            w.DailyRecipeMutatorsText = _ui.CreateText("Mutators", w.DailyRecipeCardGo.transform, "", 12f, NativeUguiFactory.ColMuted, wrap: true);
+            w.DailyRecipeCardGo.SetActive(false);
         }
 
         // 第一行数值：经济与掉率（商店高阶概率 / 商店价格倍率 / 野怪额外选 / 野怪品阶加成 / 敌人数值倍率）
@@ -1852,20 +1950,26 @@ internal sealed partial class CustomGameplayUI
         w.LootTierBonusInput = BuildStatCell(econRow.transform, "战利品升阶", 0, 3, 1, () => getRules().MonsterLootTierBonus, v => getRules().MonsterLootTierBonus = v, onEdited);
         w.EnemyStatMultInput = BuildDoubleStatCell(econRow.transform, "敌人强度倍率", 0.25, 10.0, 0.1, "0.##", () => getRules().EnemyStatMultiplier, v => getRules().EnemyStatMultiplier = v, onEdited);
 
-        // 第二行数值：模式专参 & 流派权重 & 固定种子
+        // 第二行数值：模式专参 & 流派权重（带模式归属标签，非对应模式自动置灰）
         var modeNumRow = _ui.CreateHorizontalRow("ModeNumRow", card.transform, spacing: 6f);
-        w.EndlessMaxDayInput = BuildStatCell(modeNumRow.transform, "无尽最大天", 11, 99, 5, () => getRules().EndlessMaxDay, v => getRules().EndlessMaxDay = v, onEdited);
-        w.CrossHeroBiasInput = BuildDoubleStatCell(modeNumRow.transform, "本职业权重", 0.0, 1.0, 0.05, "0.##", () => getRules().CrossHeroOwnHeroBias, v => getRules().CrossHeroOwnHeroBias = v, onEdited);
-        w.BossRushWavesInput = BuildStatCell(modeNumRow.transform, "Boss总波次", 1, 30, 1, () => getRules().BossRushTotalWaves, v => getRules().BossRushTotalWaves = v, onEdited);
+        w.EndlessMaxDayInput = BuildStatCell(modeNumRow.transform, "[仅无尽] 无尽最大天", 11, 99, 5, () => getRules().EndlessMaxDay, v => getRules().EndlessMaxDay = v, onEdited);
+        CaptureStatCellWidgets(w.EndlessMaxDayInput, out w.EndlessMaxDayCellGo, out w.EndlessMaxDayCellLabel);
+
+        w.CrossHeroBiasInput = BuildDoubleStatCell(modeNumRow.transform, "[仅跨职业] 本职业权重", 0.0, 1.0, 0.05, "0.##", () => getRules().CrossHeroOwnHeroBias, v => getRules().CrossHeroOwnHeroBias = v, onEdited);
+        CaptureStatCellWidgets(w.CrossHeroBiasInput, out w.CrossHeroBiasCellGo, out w.CrossHeroBiasCellLabel);
+
+        w.BossRushWavesInput = BuildStatCell(modeNumRow.transform, "[仅Boss车轮] 总波次", 1, 30, 1, () => getRules().BossRushTotalWaves, v => getRules().BossRushTotalWaves = v, onEdited);
+        CaptureStatCellWidgets(w.BossRushWavesInput, out w.BossRushWavesCellGo, out w.BossRushWavesCellLabel);
+
         w.ArchetypeWeightInput = BuildDoubleStatCell(modeNumRow.transform, "流派权重倍率", 0.0, 10.0, 0.5, "0.#", () => getRules().ArchetypeWeightMultiplier, v => getRules().ArchetypeWeightMultiplier = v, onEdited);
         w.ArchetypeCapInput = BuildDoubleStatCell(modeNumRow.transform, "多流派上限", 0.0, 10.0, 0.5, "0.#", () => getRules().ArchetypeMultiMatchCap, v => getRules().ArchetypeMultiMatchCap = v, onEdited);
 
         // 第三行开关与固定种子
         var flagRow = _ui.CreateHorizontalRow("ModeFlagsRow", card.transform, spacing: 8f);
         w.DisableFatesReviveToggle = _ui.CreateToggle("TogNoRevive", flagRow.transform, "禁用命运复活", false, v => { getRules().DisableFatesRevive = v; onEdited?.Invoke(); }, fontSize: 12.5f);
-        w.BossRushPvpToggle = _ui.CreateToggle("TogBossPvp", flagRow.transform, "Boss战含里程碑PvP", true, v => { getRules().BossRushIncludeMilestonePvp = v; onEdited?.Invoke(); }, fontSize: 12.5f);
-        w.SandboxRerollToggle = _ui.CreateToggle("TogSbReroll", flagRow.transform, "沙盒免费刷新", true, v => { getRules().SandboxFreeInfiniteReroll = v; onEdited?.Invoke(); }, fontSize: 12.5f);
-        w.SandboxZeroPriceToggle = _ui.CreateToggle("TogSbZero", flagRow.transform, "沙盒0金商店", false, v => { getRules().SandboxZeroShopPrice = v; onEdited?.Invoke(); }, fontSize: 12.5f);
+        w.BossRushPvpToggle = _ui.CreateToggle("TogBossPvp", flagRow.transform, "[仅Boss车轮] 含里程碑PvP", true, v => { getRules().BossRushIncludeMilestonePvp = v; onEdited?.Invoke(); }, fontSize: 12.5f);
+        w.SandboxRerollToggle = _ui.CreateToggle("TogSbReroll", flagRow.transform, "[仅沙盒] 免费无限刷新", true, v => { getRules().SandboxFreeInfiniteReroll = v; onEdited?.Invoke(); }, fontSize: 12.5f);
+        w.SandboxZeroPriceToggle = _ui.CreateToggle("TogSbZero", flagRow.transform, "[仅沙盒] 0金商店", false, v => { getRules().SandboxZeroShopPrice = v; onEdited?.Invoke(); }, fontSize: 12.5f);
 
         // 个人规则页的种子改到顶部「种子与每日对手」卡片里填（支持数字、文字和种子码）；这个整数框只留给锦标赛房间规则
         if (w.IsTournament)
@@ -1881,10 +1985,28 @@ internal sealed partial class CustomGameplayUI
             });
         }
 
-        // 第四行：来自 /custom-rules/catalog 的动态肉鸽突变词条勾选区
-        _ui.CreateText("MutTitle", card.transform, "肉鸽突变词条（来自服务端规则目录，点击开关并自动避让冲突组）", 12.5f, NativeUguiFactory.ColMuted);
-        var mutBox = _ui.CreateVerticalGroup("MutatorsBox", card.transform, spacing: 4f);
+        _ui.CreateText("ModeScopeHint", card.transform,
+            w.IsTournament
+                ? "归属说明：带模式标签的专属参数仅在对应玩法模式下生效，非当前模式自动置灰；房主修改需点击「保存并广播」生效。"
+                : "归属说明：带模式标签的专属参数仅在对应玩法模式下生效，非当前模式自动置灰；所有规则修改均在「下局生效」。",
+            11.8f, NativeUguiFactory.ColMuted, wrap: true);
+
+        // 第四行：来自 /custom-rules/catalog 的动态肉鸽突变词条勾选区（双列卡片展示完整中文描述、积分倍率、正负与冲突组）
+        w.MutatorsHeaderLabel = _ui.CreateText("MutTitle", card.transform, "肉鸽突变词条（最多 4 条 · 同冲突组自动替换 · 点击开关）", 13f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var mutBox = _ui.CreateVerticalGroup("MutatorsBox", card.transform, spacing: 5f);
         w.MutatorsContainer = mutBox.transform;
+    }
+
+    private static void CaptureStatCellWidgets(TMP_InputField input, out GameObject cellGo, out TextMeshProUGUI labelTxt)
+    {
+        cellGo = null;
+        labelTxt = null;
+        if (input == null) return;
+        var rowTr = input.transform.parent;
+        var cellTr = rowTr != null ? rowTr.parent : null;
+        if (cellTr == null) return;
+        cellGo = cellTr.gameObject;
+        labelTxt = cellTr.Find("Label")?.GetComponent<TextMeshProUGUI>();
     }
 
     private TMP_InputField BuildDoubleStatCell(
@@ -2541,12 +2663,17 @@ internal sealed partial class CustomGameplayUI
         bool isTourneyRun = inRun && IsActiveRunTournamentMode();
         if (showInRunBadge)
         {
+            var displayRules = ResolveInRunDisplayRules(isTourneyRun);
             var sum = SummarizeInRunDisplayRules(isTourneyRun);
-            string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}|{dockLeft}|{inRunCollapsed}|{dockOffsetYBucket}";
+            ReadCurrentRunProgress(out int runDay, out int runVictories);
+            string mutKey = displayRules?.MutatorIds != null && displayRules.MutatorIds.Count > 0
+                ? string.Join(",", displayRules.MutatorIds)
+                : "";
+            string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}|{dockLeft}|{inRunCollapsed}|{dockOffsetYBucket}|{displayRules?.SpecialModeId}|{displayRules?.PresetId}|{mutKey}|{runDay}|{runVictories}|{_activeRunBossRushWavesCleared}|{_activeRunStartNoticeZh}|{_activeRunSeedText}|{_activeRunPinnedLineupName}|{_catalogLoaded}";
             if (force || !string.Equals(_lastInRunBadgeKey, key, StringComparison.Ordinal))
             {
                 _lastInRunBadgeKey = key;
-                ApplyInRunBadgeVisuals(sum, isTourneyRun, inCombat, hasGlyphs, safeW, dockLeft, inRunCollapsed, dockOffsetY);
+                ApplyInRunBadgeVisuals(displayRules, sum, isTourneyRun, inCombat, hasGlyphs, safeW, dockLeft, inRunCollapsed, dockOffsetY, runDay, runVictories);
             }
         }
 
@@ -2855,7 +2982,131 @@ internal sealed partial class CustomGameplayUI
         }
     }
 
-    private void ApplyInRunBadgeVisuals(RuleActivationSummary sum, bool isTourneyRun, bool inCombat, bool hasGlyphs, float safeW, bool dockLeft, bool collapsed, float offsetY)
+    private void ReadCurrentRunProgress(out int day, out int victories)
+    {
+        day = _activeRunServerDay > 0u ? (int)_activeRunServerDay : 1;
+        victories = _activeRunServerVictories ?? 0;
+        try
+        {
+            var run = GameInspector.GetDataRun();
+            if (run != null)
+            {
+                object rawDay = GameInspector.GetMember(run, "Day");
+                if (rawDay != null)
+                {
+                    int parsedDay = Convert.ToInt32(rawDay);
+                    if (parsedDay > 0) day = parsedDay;
+                }
+                object rawVic = GameInspector.GetMember(run, "Victories");
+                if (rawVic != null)
+                {
+                    int parsedVic = Convert.ToInt32(rawVic);
+                    if (parsedVic >= 0) victories = parsedVic;
+                }
+            }
+        }
+        catch { }
+    }
+
+    private string BuildInRunExpandedDetailText(CustomRunRuleSet displayRules, RuleActivationSummary sum, bool isTourneyRun, int runDay, int runVictories)
+    {
+        var sb = new System.Text.StringBuilder(512);
+        displayRules ??= new CustomRunRuleSet();
+        displayRules.EnsureCollections();
+
+        string modeZh = GetModeDisplayZh(displayRules.SpecialModeId, displayRules.PresetId);
+        string presetZh = GetPresetDisplayZh(displayRules.PresetId);
+        string modeLine = string.Equals(modeZh, presetZh, StringComparison.Ordinal)
+            ? modeZh
+            : $"{modeZh} · {presetZh}";
+        string sourceTag = _activeRunRules != null ? "本局已锁定" : "正在同步当局规则";
+        sb.Append($"<color=#FDE68A>[{sourceTag}]</color> {modeLine}");
+        if (!string.IsNullOrWhiteSpace(_activeRunSeedText))
+            sb.Append($"  |  种子 {_activeRunSeedText}");
+        if (!string.IsNullOrWhiteSpace(_activeRunPinnedLineupName))
+            sb.Append($"  |  对手「{Truncate(_activeRunPinnedLineupName, 12)}」");
+
+        // 无尽爬塔：实时展示层数、胜场、高层动态倍率与里程碑
+        if (string.Equals(displayRules.SpecialModeId, "EndlessTower", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.Append("\n<color=#FCD34D>");
+            sb.Append(BuildEndlessProgressDetailZh(runDay, displayRules.EndlessMaxDay, runVictories));
+            sb.Append("</color>");
+        }
+        // Boss 车轮战：实时展示当前波次、目标波次、首领倍率与超时终局风险
+        else if (string.Equals(displayRules.SpecialModeId, "BossRush", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.Append("\n<color=#FCD34D>");
+            sb.Append(BuildBossRushProgressDetailZh(
+                runDay,
+                displayRules.BossRushTotalWaves,
+                runVictories,
+                displayRules.BossRushIncludeMilestonePvp,
+                _activeRunBossRushWavesCleared));
+            sb.Append("</color>");
+        }
+
+        // 生效词条明细：逐条展示中文名、积分倍率与完整中文效果（血色黑市特别醒目标红提示扣血代价）
+        if (displayRules.MutatorIds.Count > 0)
+        {
+            sb.Append($"\n<color=#86EFAC>本局生效词条（{displayRules.MutatorIds.Count}）：</color>");
+            for (int i = 0; i < displayRules.MutatorIds.Count; i++)
+            {
+                string mutId = displayRules.MutatorIds[i];
+                if (string.IsNullOrWhiteSpace(mutId)) continue;
+                var meta = FindMutatorMetadata(mutId, _catalog);
+                bool isBloodMarket = string.Equals(mutId, "blood_market", StringComparison.OrdinalIgnoreCase);
+                string name = meta != null && !string.IsNullOrWhiteSpace(meta.NameZh) ? meta.NameZh : mutId;
+                string delta = meta != null ? FormatMutatorScoreDelta(meta.ScoreMultiplierDelta) : "";
+                string desc = meta?.DescZh ?? "";
+                string nameColor = isBloodMarket ? "#FCA5A5" : "#FDE68A";
+                string descColor = isBloodMarket ? "#FECACA" : "#D6D3CD";
+                string head = string.IsNullOrEmpty(delta) ? name : $"{name}({delta})";
+                if (!string.IsNullOrEmpty(desc))
+                {
+                    sb.Append($"\n<color={nameColor}>- {head}</color>：<color={descColor}>{desc}</color>");
+                }
+                else
+                {
+                    sb.Append($"\n<color={nameColor}>- {head}</color>");
+                }
+            }
+        }
+
+        // 消费并保留展示来自 active-run-tendency 的一次性开局降级/溢出提示 startToastZh
+        if (!string.IsNullOrWhiteSpace(_activeRunStartNoticeZh))
+        {
+            sb.Append($"\n<color=#FBBF24>[开局提示] {_activeRunStartNoticeZh}</color>");
+        }
+
+        if (sum.IsCustomActive && !string.IsNullOrWhiteSpace(sum.SummaryText))
+        {
+            sb.Append($"\n<size=10.8><color=#A7F3D0>规则总览：{Truncate(sum.SummaryText, 44)}</color></size>");
+        }
+        else if (!sum.IsCustomActive)
+        {
+            sb.Append("\n当前为经典官方标准规则");
+        }
+
+        string footer = isTourneyRun
+            ? "点此打开 F8 查看赛规 · 上下可拖"
+            : "点此打开 F8（配置仅下局生效）· 上下可拖";
+        sb.Append($"\n<size=10.5><color=#9CA3AF>{footer}</color></size>");
+        return sb.ToString();
+    }
+
+    private void ApplyInRunBadgeVisuals(
+        CustomRunRuleSet displayRules,
+        RuleActivationSummary sum,
+        bool isTourneyRun,
+        bool inCombat,
+        bool hasGlyphs,
+        float safeW,
+        bool dockLeft,
+        bool collapsed,
+        float offsetY,
+        int runDay,
+        int runVictories)
     {
         if (_inRunBadgeGo == null || _inRunBadgeRt == null) return;
         _ = hasGlyphs;
@@ -2884,6 +3135,10 @@ internal sealed partial class CustomGameplayUI
         LayoutSideDockControls(_inRunSideBtn, _inRunToggleCollapseBtn, dockLeft, collapsed);
 
         string modePrefix = isTourneyRun ? "[赛]" : "";
+        string specialMode = displayRules?.SpecialModeId ?? "Standard";
+        string modeZh = GetModeDisplayZh(specialMode, displayRules?.PresetId);
+        int mutCount = displayRules?.MutatorIds?.Count ?? 0;
+
         if (collapsed)
         {
             _inRunBadgeRt.sizeDelta = new Vector2(44f, 114f);
@@ -2905,18 +3160,37 @@ internal sealed partial class CustomGameplayUI
             trt.offsetMax = new Vector2(-2f, -22f);
             _inRunBadgeText.alignment = TextAlignmentOptions.Center;
             _inRunBadgeText.textWrappingMode = TextWrappingModes.Normal;
-            _inRunBadgeText.fontSize = 12f;
+            _inRunBadgeText.fontSize = 11.5f;
             _inRunBadgeText.color = titleCol;
-            _inRunBadgeText.text = sum.IsCustomActive
-                ? (isTourneyRun ? $"赛\n规\n{sum.ActiveCount}项" : $"规\n则\n{sum.ActiveCount}项")
-                : (isTourneyRun ? "赛\n规\nF8" : "规\n则\nF8");
+
+            if (string.Equals(specialMode, "EndlessTower", StringComparison.OrdinalIgnoreCase))
+            {
+                _inRunBadgeText.text = $"无\n尽\n{Math.Max(1, runDay)}层";
+            }
+            else if (string.Equals(specialMode, "BossRush", StringComparison.OrdinalIgnoreCase))
+            {
+                _inRunBadgeText.text = $"首\n领\n{Math.Max(1, runDay)}波";
+            }
+            else if (string.Equals(specialMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
+            {
+                _inRunBadgeText.text = "每\n日\n挑战";
+            }
+            else if (mutCount > 0)
+            {
+                _inRunBadgeText.text = isTourneyRun ? $"赛\n词\n{mutCount}条" : $"词\n条\n{mutCount}条";
+            }
+            else
+            {
+                _inRunBadgeText.text = sum.IsCustomActive
+                    ? (isTourneyRun ? $"赛\n规\n{sum.ActiveCount}项" : $"规\n则\n{sum.ActiveCount}项")
+                    : (isTourneyRun ? "赛\n规\nF8" : "规\n则\nF8");
+            }
 
             if (_inRunBadgeSubText != null) _inRunBadgeSubText.gameObject.SetActive(false);
         }
         else
         {
-            float maxCardW = Mathf.Clamp(safeW * 0.16f, 224f, 256f);
-            _inRunBadgeRt.sizeDelta = new Vector2(maxCardW, sum.IsCustomActive ? 86f : 62f);
+            float maxCardW = Mathf.Clamp(safeW * 0.22f, 276f, 348f);
 
             if (_inRunBadgeDot != null)
             {
@@ -2940,22 +3214,37 @@ internal sealed partial class CustomGameplayUI
             _inRunBadgeText.fontSize = 13f;
             _inRunBadgeText.color = titleCol;
             _inRunBadgeText.text = sum.IsCustomActive
-                ? $"{modePrefix}自定义规则 (F8)"
-                : $"{modePrefix}官方标准 (F8)";
+                ? $"{modePrefix}{modeZh} (F8)"
+                : $"{modePrefix}经典官方 (F8)";
 
+            float cardH = sum.IsCustomActive ? 104f : 72f;
             if (_inRunBadgeSubText != null)
             {
                 var srt = _inRunBadgeSubText.rectTransform;
                 srt.anchorMin = Vector2.zero;
                 srt.anchorMax = Vector2.one;
-                srt.offsetMin = new Vector2(12f, 6f);
+                srt.offsetMin = new Vector2(12f, 8f);
                 srt.offsetMax = new Vector2(-10f, -30f);
                 _inRunBadgeSubText.color = subCol;
-                _inRunBadgeSubText.text = sum.IsCustomActive
-                    ? $"已启 {sum.ActiveCount} 项 · {Truncate(sum.SummaryText, 30)}\n可拖上下 · 点此开 F8"
-                    : "点击打开配置 · 可拖上下调整";
+                _inRunBadgeSubText.fontSize = 11.5f;
+                _inRunBadgeSubText.textWrappingMode = TextWrappingModes.Normal;
+                _inRunBadgeSubText.overflowMode = TextOverflowModes.Ellipsis;
+                string detailText = BuildInRunExpandedDetailText(displayRules, sum, isTourneyRun, runDay, runVictories);
+                _inRunBadgeSubText.text = detailText;
                 _inRunBadgeSubText.gameObject.SetActive(true);
+
+                try
+                {
+                    Vector2 pref = _inRunBadgeSubText.GetPreferredValues(detailText, maxCardW - 22f, 0f);
+                    if (pref.y > 10f)
+                    {
+                        cardH = Mathf.Clamp(pref.y + 42f, 76f, 380f);
+                    }
+                }
+                catch { }
             }
+
+            _inRunBadgeRt.sizeDelta = new Vector2(maxCardW, cardH);
         }
     }
 
@@ -3068,6 +3357,7 @@ internal sealed partial class CustomGameplayUI
         bool layoutDirty = tabChanged;
         if (_activeTab == UiTab.Normal)
         {
+            layoutDirty |= RefreshNormalActiveRunBanner();
             layoutDirty |= RefreshArchetypeGrid(_normalArchetypeGrid, _normalRules);
             layoutDirty |= SyncEditorWidgets(_normalWidgets, _normalRules, _normalBuf);
             layoutDirty |= SpRefreshUi();
@@ -3089,6 +3379,39 @@ internal sealed partial class CustomGameplayUI
         {
             LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
         }
+    }
+
+    private bool RefreshNormalActiveRunBanner()
+    {
+        if (_normalActiveRunBannerGo == null) return false;
+        string scene = GameInspector.GetActiveSceneName();
+        bool inRun = !GameInspector.IsMainMenuSceneName(scene)
+            && GameInspector.IsActiveInRunState(scene, GameInspector.GetAppStateName());
+        bool shouldShow = inRun && _activeRunRules != null;
+        bool visibilityChanged = _normalActiveRunBannerGo.activeSelf != shouldShow;
+        if (visibilityChanged)
+        {
+            _normalActiveRunBannerGo.SetActive(shouldShow);
+        }
+        if (!shouldShow) return visibilityChanged;
+
+        ReadCurrentRunProgress(out int runDay, out int runVictories);
+        bool isTourneyRun = IsActiveRunTournamentMode();
+        var displayRules = ResolveInRunDisplayRules(isTourneyRun);
+        var sum = SummarizeInRunDisplayRules(isTourneyRun);
+        string modeZh = GetModeDisplayZh(displayRules.SpecialModeId, displayRules.PresetId);
+        string presetZh = GetPresetDisplayZh(displayRules.PresetId);
+        string modeLine = string.Equals(modeZh, presetZh, StringComparison.Ordinal) ? modeZh : $"{modeZh} · {presetZh}";
+
+        if (_normalActiveRunBannerTitle != null)
+        {
+            _normalActiveRunBannerTitle.text = $"本局已锁定规则（权威只读）：{modeLine} —— 下方所有配置修改仅影响「下局生效」";
+        }
+        if (_normalActiveRunBannerDetail != null)
+        {
+            _normalActiveRunBannerDetail.text = BuildInRunExpandedDetailText(displayRules, sum, isTourneyRun, runDay, runVictories);
+        }
+        return true;
     }
 
     private void MarkNormalRulesDirtyAndRefresh()
@@ -3123,10 +3446,10 @@ internal sealed partial class CustomGameplayUI
             if (btn.Border != null) btn.Border.color = isDirty ? dirtyBorder : NativeUguiFactory.ColGold;
         }
 
-        ApplyBtn(_btnSaveNormal, _normalDirty, "保存并应用个人配置", "● 保存未存改动（立即生效）");
-        ApplyBtn(_btnSaveNormalBottom, _normalDirty, "保存并应用配置", "● 保存未存改动");
-        ApplyBtn(_btnSaveLobbyHeader, _lobbyDirty, "保存并广播规则到全房", "● 保存并广播未存改动");
-        ApplyBtn(_btnSaveLobbyBottom, _lobbyDirty, "保存并广播规则到全房", "● 保存并广播未存改动");
+        ApplyBtn(_btnSaveNormal, _normalDirty, "保存配置（下局生效）", "[未存] 保存改动（下局生效）");
+        ApplyBtn(_btnSaveNormalBottom, _normalDirty, "保存配置（下局生效）", "[未存] 保存改动（下局生效）");
+        ApplyBtn(_btnSaveLobbyHeader, _lobbyDirty, "保存并广播规则到全房", "[未存] 保存并广播未存改动");
+        ApplyBtn(_btnSaveLobbyBottom, _lobbyDirty, "保存并广播规则到全房", "[未存] 保存并广播未存改动");
     }
 
     private void RefreshSummaryIndicators()
@@ -3143,7 +3466,9 @@ internal sealed partial class CustomGameplayUI
                 _overviewLampBorder.color = ColRuleActiveBorder;
                 _overviewLampDot.color = ColRuleActiveDot;
                 _overviewLampTitle.color = ColRuleActiveTitle;
-                _overviewLampTitle.text = $"自定义规则生效（已开启 {sum.ActiveCount} 项）";
+                _overviewLampTitle.text = isTourney
+                    ? $"锦标赛自定义规则（已开启 {sum.ActiveCount} 项）"
+                    : $"下局自定义规则（已开启 {sum.ActiveCount} 项 · 下局生效）";
                 _overviewLampDetail.color = ColRuleActiveSub;
                 _overviewLampDetail.text = sum.IsPowerModified
                     ? $"{sum.SummaryText} · 超模局自动隔离"
@@ -3155,7 +3480,7 @@ internal sealed partial class CustomGameplayUI
                 _overviewLampBorder.color = ColRuleVanillaBorder;
                 _overviewLampDot.color = ColRuleVanillaDot;
                 _overviewLampTitle.color = ColRuleVanillaTitle;
-                _overviewLampTitle.text = "官方标准规则（全部未开启）";
+                _overviewLampTitle.text = "经典官方规则（全部未开启）";
                 _overviewLampDetail.color = ColRuleVanillaSub;
                 _overviewLampDetail.text = "未开启任何自定义项 · 对局镜像进公共池";
             }
@@ -3324,11 +3649,17 @@ internal sealed partial class CustomGameplayUI
                     modStatuses.Add((id, "待同步"));
             }
 
+            // 将锦标赛房间词条 ID 映射为中文名与完整效果描述，彻底消除英文 ID 裸显
+            var mutatorDisplayList = (r.MutatorIds ?? new List<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => FormatMutatorDisplayWithDescZh(id, _catalog))
+                .ToList();
+
             sb.AppendLine();
             sb.AppendLine(LobbyMemberRulesSummaryFormatter.FormatSummary(
                 GetModeDisplayZh(r.SpecialModeId, r.PresetId),
                 GetPresetDisplayZh(r.PresetId),
-                r.MutatorIds,
+                mutatorDisplayList,
                 r.BannedEncounterIds,
                 modStatuses,
                 r.EnemyStatMultiplier,
@@ -3552,19 +3883,172 @@ internal sealed partial class CustomGameplayUI
         return changed;
     }
 
+    private static void ApplyModeScopedControlState(GameObject root, bool isActive, TextMeshProUGUI labelTxt = null, string activeLabel = null, string inactiveLabel = null)
+    {
+        if (root == null) return;
+        var cg = root.GetComponent<CanvasGroup>() ?? root.AddComponent<CanvasGroup>();
+        cg.alpha = isActive ? 1f : 0.42f;
+        cg.interactable = isActive;
+        if (labelTxt != null)
+        {
+            labelTxt.color = isActive ? NativeUguiFactory.ColGold : NativeUguiFactory.ColMuted;
+            if (!string.IsNullOrEmpty(activeLabel) && !string.IsNullOrEmpty(inactiveLabel))
+            {
+                string want = isActive ? activeLabel : inactiveLabel;
+                if (!string.Equals(labelTxt.text, want, StringComparison.Ordinal))
+                    labelTxt.text = want;
+            }
+        }
+    }
+
+    private void RefreshDailyRecipeCountdownIfOpen()
+    {
+        if (!_isOpen || _activeTab != UiTab.Normal || _normalWidgets?.DailyRecipeCountdownText == null) return;
+        if (_normalWidgets.DailyRecipeCardGo == null || !_normalWidgets.DailyRecipeCardGo.activeSelf) return;
+        if (_catalog?.DailyChallengeInfo == null) return;
+        long rem = GetDailyChallengeRemainingSeconds();
+        _normalWidgets.DailyRecipeCountdownText.text = $"距重置：{FormatCountdownZh(rem)}";
+    }
+
+    private bool SyncDailyChallengeRecipeCard(RuleEditorWidgets w, CustomRunRuleSet rules)
+    {
+        if (w?.DailyRecipeCardGo == null) return false;
+        var info = _catalog?.DailyChallengeInfo;
+        bool shouldShow = info != null && !w.IsTournament;
+        bool changed = w.DailyRecipeCardGo.activeSelf != shouldShow;
+        if (changed) w.DailyRecipeCardGo.SetActive(shouldShow);
+        if (!shouldShow) return changed;
+
+        bool isDailySelected = string.Equals(rules?.SpecialModeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase);
+        if (w.DailyRecipeCardBg != null)
+        {
+            w.DailyRecipeCardBg.color = isDailySelected ? NativeUguiFactory.ColAmberBg : NativeUguiFactory.ColSubCardBg;
+        }
+        if (w.DailyRecipeCardBorder != null)
+        {
+            w.DailyRecipeCardBorder.color = isDailySelected ? NativeUguiFactory.ColGold : NativeUguiFactory.ColGoldDim;
+        }
+        if (w.DailyRecipeSwitchBtn?.Root != null)
+        {
+            w.DailyRecipeSwitchBtn.Root.SetActive(!isDailySelected);
+        }
+
+        string dateKey = string.IsNullOrWhiteSpace(info.DateKey) ? "今日" : info.DateKey.Trim();
+        if (w.DailyRecipeHeaderText != null)
+        {
+            w.DailyRecipeHeaderText.text = isDailySelected
+                ? $"每日同种子挑战 · 今日配方（{dateKey} · 当前已选中）"
+                : $"每日同种子挑战 · 今日配方（{dateKey}）";
+        }
+        if (w.DailyRecipeCountdownText != null)
+        {
+            w.DailyRecipeCountdownText.text = $"距重置：{FormatCountdownZh(GetDailyChallengeRemainingSeconds())}";
+        }
+        if (w.DailyRecipeMetaText != null)
+        {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            string heroZh = string.IsNullOrWhiteSpace(info.FeaturedHero) ? "任意英雄" : FormatHeroZh(info.FeaturedHero);
+            w.DailyRecipeMetaText.text = $"种子码：{info.GetDisplaySeedText()}  |  推荐英雄：{heroZh}  |  今日积分倍率：{info.ScoreMultiplier.ToString("0.##", inv)}x（全服同种子，下局开局自动刷新为今日配方）";
+        }
+        if (w.DailyRecipeMutatorsText != null)
+        {
+            var sb = new System.Text.StringBuilder(256);
+            if (info.MutatorDetails != null && info.MutatorDetails.Count > 0)
+            {
+                sb.Append("今日词条组合：");
+                for (int i = 0; i < info.MutatorDetails.Count; i++)
+                {
+                    var d = info.MutatorDetails[i];
+                    if (d == null) continue;
+                    var fallbackMeta = FindMutatorMetadata(d.Id, _catalog);
+                    string name = !string.IsNullOrWhiteSpace(d.NameZh) ? d.NameZh : (fallbackMeta?.NameZh ?? d.Id);
+                    string desc = !string.IsNullOrWhiteSpace(d.DescZh) ? d.DescZh : (fallbackMeta?.DescZh ?? "");
+                    bool isPos = d.IsPositive ?? fallbackMeta?.IsPositive ?? (d.ScoreMultiplierDelta <= 0);
+                    string tag = isPos ? "<color=#6EE7B7>[正面]</color>" : "<color=#FCA5A5>[负面]</color>";
+                    string delta = FormatMutatorScoreDelta(d.ScoreMultiplierDelta);
+                    sb.Append($"\n- <color=#FDE68A>{name}</color> {tag} <color=#FCD34D>[{delta}]</color>");
+                    if (!string.IsNullOrEmpty(desc)) sb.Append($"：{desc}");
+                }
+            }
+            else if (info.MutatorIds != null && info.MutatorIds.Count > 0)
+            {
+                sb.Append("今日词条组合：");
+                for (int i = 0; i < info.MutatorIds.Count; i++)
+                {
+                    sb.Append("\n- ").Append(FormatMutatorDisplayWithDescZh(info.MutatorIds[i], _catalog));
+                }
+            }
+            else
+            {
+                sb.Append("今日无附加突变词条。");
+            }
+            w.DailyRecipeMutatorsText.text = sb.ToString();
+        }
+        return changed;
+    }
+
     private bool SyncWave23AdvancedControlsUi(RuleEditorWidgets w, CustomRunRuleSet rules)
     {
         if (w == null || rules == null) return false;
+        rules.EnsureCollections();
         var inv = System.Globalization.CultureInfo.InvariantCulture;
+        bool layoutChanged = false;
 
         if (w.ActiveModePresetLabel != null)
         {
             string modeZh = GetModeDisplayZh(rules.SpecialModeId, rules.PresetId);
             string presetZh = GetPresetDisplayZh(rules.PresetId);
+            string suffix = w.IsTournament ? "" : "（下局生效）";
             w.ActiveModePresetLabel.text = string.Equals(modeZh, presetZh, StringComparison.Ordinal)
-                ? modeZh
-                : $"{modeZh} · {presetZh}";
+                ? $"{modeZh}{suffix}"
+                : $"{modeZh} · {presetZh}{suffix}";
         }
+
+        // 1. 同步「进阶玩法模式」9 按钮选中高亮与锦标赛冲突模式禁用态
+        string curMode = string.IsNullOrWhiteSpace(rules.SpecialModeId) ? "Standard" : rules.SpecialModeId.Trim();
+        string curPreset = string.IsNullOrWhiteSpace(rules.PresetId) ? "PureOfficial" : rules.PresetId.Trim();
+        for (int i = 0; i < w.QuickModeButtons.Count; i++)
+        {
+            var qb = w.QuickModeButtons[i];
+            if (qb.Btn?.Button == null) continue;
+            bool tourneyBlocked = w.IsTournament && IsTournamentIncompatibleMode(qb.ModeId);
+            bool selected = !tourneyBlocked && (
+                string.Equals(qb.ModeId, "Standard", StringComparison.OrdinalIgnoreCase)
+                    ? (string.Equals(curMode, "Standard", StringComparison.OrdinalIgnoreCase)
+                       && string.Equals(curPreset, qb.PresetId, StringComparison.OrdinalIgnoreCase))
+                    : string.Equals(curMode, qb.ModeId, StringComparison.OrdinalIgnoreCase));
+
+            qb.Btn.Button.interactable = !tourneyBlocked;
+            if (tourneyBlocked)
+            {
+                NativeUguiFactory.ApplyButtonColors(qb.Btn.Button, NativeUguiFactory.ColBtnDisabled, NativeUguiFactory.ColBtnDisabled);
+                qb.Btn.Label.color = new Color(0.50f, 0.50f, 0.54f, 1f);
+                qb.Btn.Label.fontStyle = FontStyles.Normal;
+                qb.Btn.Label.text = qb.LabelZh + "(赛禁)";
+                if (qb.Btn.Border != null) qb.Btn.Border.color = new Color(0.28f, 0.28f, 0.32f, 0.65f);
+            }
+            else if (selected)
+            {
+                NativeUguiFactory.ApplyButtonColors(qb.Btn.Button, NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover);
+                qb.Btn.Label.color = Color.white;
+                qb.Btn.Label.fontStyle = FontStyles.Bold;
+                qb.Btn.Label.text = qb.LabelZh;
+                if (qb.Btn.Border != null) qb.Btn.Border.color = NativeUguiFactory.ColGold;
+            }
+            else
+            {
+                NativeUguiFactory.ApplyButtonColors(qb.Btn.Button, NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover);
+                qb.Btn.Label.color = NativeUguiFactory.ColCream;
+                qb.Btn.Label.fontStyle = FontStyles.Normal;
+                qb.Btn.Label.text = qb.LabelZh;
+                if (qb.Btn.Border != null) qb.Btn.Border.color = NativeUguiFactory.ColGoldDim;
+            }
+        }
+
+        // 2. 同步每日同种子挑战今日配方展示卡
+        layoutChanged |= SyncDailyChallengeRecipeCard(w, rules);
+
+        // 3. 同步数值输入与模式专属参数归属置灰状态
         if (w.ShopHighTierInput != null && !w.ShopHighTierInput.isFocused)
             w.ShopHighTierInput.SetTextWithoutNotify(rules.ShopHighTierBonusPct.ToString("0.#", inv));
         if (w.ShopPriceMultInput != null && !w.ShopPriceMultInput.isFocused)
@@ -3593,10 +4077,47 @@ internal sealed partial class CustomGameplayUI
         w.SandboxRerollToggle?.Toggle?.SetIsOnWithoutNotify(rules.SandboxFreeInfiniteReroll);
         w.SandboxZeroPriceToggle?.Toggle?.SetIsOnWithoutNotify(rules.SandboxZeroShopPrice);
 
-        if (w.MutatorsContainer == null) return false;
-        var mutList = _catalog?.Mutators;
-        string fp = (mutList == null ? "0" : mutList.Count.ToString(inv)) + "|" + string.Join(",", rules.MutatorIds);
-        if (string.Equals(fp, w.BuiltMutatorsFingerprint, StringComparison.Ordinal)) return false;
+        bool isEndlessMode = string.Equals(curMode, "EndlessTower", StringComparison.OrdinalIgnoreCase);
+        bool isCrossHeroMode = string.Equals(curMode, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase);
+        bool isBossRushMode = string.Equals(curMode, "BossRush", StringComparison.OrdinalIgnoreCase);
+        bool isSandboxMode = string.Equals(curMode, "SandboxLab", StringComparison.OrdinalIgnoreCase);
+
+        ApplyModeScopedControlState(w.EndlessMaxDayCellGo, isEndlessMode, w.EndlessMaxDayCellLabel, "[仅无尽] 无尽最大天", "[仅无尽·未激活] 无尽最大天");
+        ApplyModeScopedControlState(w.CrossHeroBiasCellGo, isCrossHeroMode, w.CrossHeroBiasCellLabel, "[仅跨职业] 本职业权重", "[仅跨职业·未激活] 本职业权重");
+        ApplyModeScopedControlState(w.BossRushWavesCellGo, isBossRushMode, w.BossRushWavesCellLabel, "[仅Boss车轮] 总波次", "[仅Boss车轮·未激活] 总波次");
+        ApplyModeScopedControlState(w.BossRushPvpToggle?.Root, isBossRushMode, w.BossRushPvpToggle?.Label, "[仅Boss车轮] 含里程碑PvP", "[仅Boss车轮·未激活] 含里程碑PvP");
+        ApplyModeScopedControlState(w.SandboxRerollToggle?.Root, isSandboxMode, w.SandboxRerollToggle?.Label, "[仅沙盒] 免费无限刷新", "[仅沙盒·未激活] 免费无限刷新");
+        ApplyModeScopedControlState(w.SandboxZeroPriceToggle?.Root, isSandboxMode, w.SandboxZeroPriceToggle?.Label, "[仅沙盒] 0金商店", "[仅沙盒·未激活] 0金商店");
+
+        // 4. 同步动态肉鸽突变词条卡片（含完整中文 DescZh、积分倍率、正负倾向、冲突组标签与 4 条上限提示）
+        var mutList = (_catalog?.Mutators != null && _catalog.Mutators.Count > 0)
+            ? _catalog.Mutators
+            : FallbackOfficialMutators;
+
+        double totalDelta = 0.0;
+        for (int k = 0; k < rules.MutatorIds.Count; k++)
+        {
+            var meta = FindMutatorMetadata(rules.MutatorIds[k], _catalog);
+            if (meta != null) totalDelta += meta.ScoreMultiplierDelta;
+        }
+        bool modeIgnoresSelfMutators =
+            string.Equals(curMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(curMode, "SandboxLab", StringComparison.OrdinalIgnoreCase);
+        if (w.MutatorsHeaderLabel != null)
+        {
+            string capTip = rules.MutatorIds.Count >= MaxSelectedMutators
+                ? " · 已达上限，请先取消一项再改选"
+                : " · 同冲突组自动替换";
+            string ignoreTip = modeIgnoresSelfMutators
+                ? "（提示：当前所选模式不使用自选词条）"
+                : string.Empty;
+            w.MutatorsHeaderLabel.text =
+                $"肉鸽突变词条（已选 {rules.MutatorIds.Count}/{MaxSelectedMutators} · 词条倍率合计 {FormatMutatorScoreDelta(totalDelta)}{capTip}）{ignoreTip}";
+        }
+
+        if (w.MutatorsContainer == null) return layoutChanged;
+        string fp = $"{_catalogLoaded}|{mutList.Count}|{curMode}|{string.Join(",", rules.MutatorIds)}";
+        if (string.Equals(fp, w.BuiltMutatorsFingerprint, StringComparison.Ordinal)) return layoutChanged;
         w.BuiltMutatorsFingerprint = fp;
 
         ClearChildren(w.MutatorsContainer);
@@ -3606,23 +4127,60 @@ internal sealed partial class CustomGameplayUI
             return true;
         }
 
-        GameObject curRow = null;
+        var validMutators = new List<MutatorCatalogItem>(mutList.Count);
         for (int i = 0; i < mutList.Count; i++)
         {
-            if (i % 4 == 0)
+            if (mutList[i] != null && !string.IsNullOrWhiteSpace(mutList[i].Id))
+                validMutators.Add(mutList[i]);
+        }
+
+        bool reachedCap = rules.MutatorIds.Count >= MaxSelectedMutators;
+        GameObject curRow = null;
+        for (int i = 0; i < validMutators.Count; i++)
+        {
+            if (i % 2 == 0)
             {
-                curRow = _ui.CreateHorizontalRow("MutRow_" + (i / 4), w.MutatorsContainer, spacing: 5f);
+                curRow = _ui.CreateHorizontalRow("MutRow_" + (i / 2), w.MutatorsContainer, spacing: 6f);
             }
-            var m = mutList[i];
-            if (m == null || string.IsNullOrWhiteSpace(m.Id)) continue;
+            var m = validMutators[i];
             bool selected = rules.MutatorIds.Exists(id => string.Equals(id, m.Id, StringComparison.OrdinalIgnoreCase));
+            bool sharesConflictWithSelected = !selected && !string.IsNullOrWhiteSpace(m.ConflictGroup)
+                && rules.MutatorIds.Exists(id =>
+                {
+                    var other = FindMutatorMetadata(id, _catalog);
+                    return other != null && string.Equals(other.ConflictGroup, m.ConflictGroup, StringComparison.OrdinalIgnoreCase);
+                });
+            bool blockedByCap = !selected && reachedCap && !sharesConflictWithSelected;
+
+            bool isPos = m.IsPositive ?? (m.ScoreMultiplierDelta <= 0.0);
+            string nameZh = string.IsNullOrWhiteSpace(m.NameZh) ? m.Id : m.NameZh;
+            string descZh = string.IsNullOrWhiteSpace(m.DescZh) ? "（暂无说明）" : m.DescZh;
+            string deltaStr = FormatMutatorScoreDelta(m.ScoreMultiplierDelta);
+            string polarityTag = isPos
+                ? "<color=#6EE7B7>[正面]</color>"
+                : "<color=#FCA5A5>[负面]</color>";
+            string groupZh = TranslateConflictGroupZh(m.ConflictGroup);
+            string groupTag = string.IsNullOrEmpty(groupZh) ? "" : $" <color=#93C5FD>[冲突:{groupZh}]</color>";
+            string modTag = string.Equals(m.Source, "mod", StringComparison.OrdinalIgnoreCase) ? " <color=#C4B5FD>[Mod]</color>" : "";
+            string selMark = selected ? "[已选] " : "";
+            string descColor = selected ? "#F5EFE4" : (blockedByCap ? "#7F7A74" : "#C4BCB0");
+            string labelText = $"{selMark}<b>{nameZh}</b>  {polarityTag}  <color=#FCD34D>[{deltaStr}]</color>{groupTag}{modTag}\n<size=11.5><color={descColor}>{descZh}</color></size>";
+
+            Color bgCol = selected ? NativeUguiFactory.ColGoldBtn
+                : (blockedByCap ? NativeUguiFactory.ColBtnDisabled : NativeUguiFactory.ColSubCardBg);
+            Color hoverCol = selected ? NativeUguiFactory.ColGoldBtnHover
+                : (blockedByCap ? NativeUguiFactory.ColBtnDisabled : NativeUguiFactory.ColBtnHover);
+            Color borderCol = selected ? NativeUguiFactory.ColGold
+                : (sharesConflictWithSelected ? new Color(0.85f, 0.58f, 0.24f, 0.8f) : new Color(0.42f, 0.36f, 0.24f, 0.72f));
+            Color txtCol = selected ? Color.white : (blockedByCap ? new Color(0.55f, 0.54f, 0.56f, 1f) : NativeUguiFactory.ColCream);
+
             var capturedMut = m;
             var btn = _ui.CreateButton("Mut_" + m.Id, curRow.transform,
-                (selected ? "✓ " : "") + (string.IsNullOrWhiteSpace(m.NameZh) ? m.Id : m.NameZh),
-                11.5f,
-                selected ? NativeUguiFactory.ColGoldBtn : NativeUguiFactory.ColBtnNormal,
-                selected ? NativeUguiFactory.ColGoldBtnHover : NativeUguiFactory.ColBtnHover,
-                selected ? Color.white : NativeUguiFactory.ColCream,
+                labelText,
+                12.5f,
+                bgCol,
+                hoverCol,
+                txtCol,
                 () =>
                 {
                     var r = w.GetRules();
@@ -3635,26 +4193,72 @@ internal sealed partial class CustomGameplayUI
                     }
                     else
                     {
-                        if (!string.IsNullOrWhiteSpace(capturedMut.ConflictGroup) && _catalog?.Mutators != null)
+                        var replacedNames = new List<string>();
+                        if (!string.IsNullOrWhiteSpace(capturedMut.ConflictGroup))
                         {
                             for (int k = r.MutatorIds.Count - 1; k >= 0; k--)
                             {
-                                var other = _catalog.Mutators.Find(x => string.Equals(x.Id, r.MutatorIds[k], StringComparison.OrdinalIgnoreCase));
+                                var other = FindMutatorMetadata(r.MutatorIds[k], _catalog);
                                 if (other != null && string.Equals(other.ConflictGroup, capturedMut.ConflictGroup, StringComparison.OrdinalIgnoreCase))
                                 {
+                                    replacedNames.Add(string.IsNullOrWhiteSpace(other.NameZh) ? other.Id : other.NameZh);
                                     r.MutatorIds.RemoveAt(k);
                                 }
                             }
                         }
+
+                        if (r.MutatorIds.Count >= MaxSelectedMutators)
+                        {
+                            string capMsg = $"最多只能同时启用 {MaxSelectedMutators} 条肉鸽词条，请先取消一项后再选。";
+                            SetStatus(capMsg, isError: true);
+                            ShowToastBanner(capMsg, isError: true);
+                            return;
+                        }
+
                         r.MutatorIds.Add(capturedMut.Id);
+                        if (replacedNames.Count > 0)
+                        {
+                            string curName = string.IsNullOrWhiteSpace(capturedMut.NameZh) ? capturedMut.Id : capturedMut.NameZh;
+                            SetStatus($"已启用「{curName}」，自动替换同冲突组词条「{string.Join("、", replacedNames)}」（下局生效）", isError: false);
+                        }
                     }
+
                     r.RefreshPowerFlag();
-                    if (w.IsTournament) _lobbyDirty = true;
+                    // 修复普通模式勾选/取消词条漏标 _normalDirty 导致关窗丢保存的 Bug：统一触发所属页签 onEdited 回调
+                    if (w.OnEdited != null)
+                    {
+                        w.OnEdited();
+                    }
+                    else if (w.IsTournament)
+                    {
+                        _lobbyDirty = true;
+                        RefreshSummaryIndicators();
+                    }
+                    else
+                    {
+                        MarkNormalRulesDirtyAndRefresh();
+                    }
                     SyncWave23AdvancedControlsUi(w, r);
-                    RefreshSummaryIndicators();
-                }, padH: 5, padV: 2);
-            NativeUguiFactory.SetLayout(btn.Root, minW: 110f, flexW: 1f, minH: 25f);
+                    if (_mainScroll?.Content != null)
+                    {
+                        LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+                    }
+                },
+                borderColor: borderCol,
+                align: TextAlignmentOptions.TopLeft,
+                padH: 10,
+                padV: 6);
+            NativeUguiFactory.SetLayout(btn.Root, minW: 260f, flexW: 1f, minH: 64f, prefH: 68f);
         }
+
+        // 若总词条数为奇数，在末行补透明占位避免单张卡片拉满整行宽度
+        if (validMutators.Count % 2 == 1 && curRow != null)
+        {
+            var spacer = new GameObject("MutRowSpacer", typeof(RectTransform));
+            spacer.transform.SetParent(curRow.transform, worldPositionStays: false);
+            NativeUguiFactory.SetLayout(spacer, minW: 260f, flexW: 1f, minH: 64f, prefH: 68f);
+        }
+
         return true;
     }
 

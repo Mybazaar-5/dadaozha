@@ -152,6 +152,15 @@ public sealed class AccountStore : IDisposable
         bool IsDuplicate,
         int GemsAwarded);
 
+    /// <summary>商店原子购买失败原因枚举（用于收藏者每日特惠与宝箱商店精准映射错误码）。</summary>
+    public enum StorePurchaseFailReason
+    {
+        None = 0,
+        InvalidArguments = 1,
+        AlreadyPurchased = 2,
+        InsufficientGems = 3,
+    }
+
     public sealed class CareerSnapshotDto
     {
         public Dictionary<string, HeroCareerStats> Heroes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -161,6 +170,9 @@ public sealed class AccountStore : IDisposable
         public List<string> OpenedCardSkinIds { get; set; } = new();
         public int? Gems { get; set; }
         public string? BoundEmail { get; set; }
+        public string? DailySpecialPurchaseDateUtc { get; set; }
+        public List<string> DailySpecialPurchasedIds { get; set; } = new();
+        public string? DailySpecialViewedDateUtc { get; set; }
     }
 
     public sealed class Account
@@ -188,6 +200,9 @@ public sealed class AccountStore : IDisposable
         public HashSet<string> RecordedRunIds { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, HeroLoadoutState> HeroLoadouts { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> OpenedCardSkinIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public string DailySpecialPurchaseDateUtc { get; set; } = "";
+        public HashSet<string> DailySpecialPurchasedIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public string DailySpecialViewedDateUtc { get; set; } = "";
 
         public bool HasSecretProtection => !string.IsNullOrWhiteSpace(AuthSecretHash);
     }
@@ -591,6 +606,22 @@ public sealed class AccountStore : IDisposable
             {
                 acc.BoundEmail = NormalizeEmail(snap.BoundEmail);
             }
+            if (!string.IsNullOrWhiteSpace(snap.DailySpecialPurchaseDateUtc))
+            {
+                acc.DailySpecialPurchaseDateUtc = snap.DailySpecialPurchaseDateUtc.Trim();
+            }
+            if (snap.DailySpecialPurchasedIds != null)
+            {
+                foreach (string pid in snap.DailySpecialPurchasedIds)
+                {
+                    string norm = NormalizeCollectibleId(pid);
+                    if (!string.IsNullOrEmpty(norm)) acc.DailySpecialPurchasedIds.Add(norm);
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(snap.DailySpecialViewedDateUtc))
+            {
+                acc.DailySpecialViewedDateUtc = snap.DailySpecialViewedDateUtc.Trim();
+            }
         }
         catch { }
     }
@@ -606,6 +637,9 @@ public sealed class AccountStore : IDisposable
             OpenedCardSkinIds = acc.OpenedCardSkinIds.ToList(),
             Gems = acc.Gems,
             BoundEmail = string.IsNullOrWhiteSpace(acc.BoundEmail) ? null : acc.BoundEmail,
+            DailySpecialPurchaseDateUtc = string.IsNullOrWhiteSpace(acc.DailySpecialPurchaseDateUtc) ? null : acc.DailySpecialPurchaseDateUtc,
+            DailySpecialPurchasedIds = acc.DailySpecialPurchasedIds.ToList(),
+            DailySpecialViewedDateUtc = string.IsNullOrWhiteSpace(acc.DailySpecialViewedDateUtc) ? null : acc.DailySpecialViewedDateUtc,
         };
         return JsonSerializer.Serialize(dto, JsonOpts);
     }
@@ -1400,6 +1434,170 @@ public sealed class AccountStore : IDisposable
         }
         SaveAccount(acc);
         return total;
+    }
+
+    /// <summary>原子设置账号宝石余额并立即持久化（用于测试场景与管理调整）。</summary>
+    public int SetGems(Account acc, int gems)
+    {
+        if (acc == null) return 0;
+        int clamped = Math.Max(0, gems);
+        lock (_lock)
+        {
+            acc.Gems = clamped;
+        }
+        SaveAccount(acc);
+        return clamped;
+    }
+
+    /// <summary>原子批量补发账号已拥有藏品 ID 并立即持久化。</summary>
+    public int GrantOwnedCollectibles(Account acc, IEnumerable<string> collectibleIds)
+    {
+        if (acc == null || collectibleIds == null) return 0;
+        int added = 0;
+        lock (_lock)
+        {
+            foreach (string raw in collectibleIds)
+            {
+                string norm = NormalizeCollectibleId(raw);
+                if (!string.IsNullOrEmpty(norm) && acc.OpenedCardSkinIds.Add(norm))
+                {
+                    added++;
+                }
+            }
+        }
+        if (added > 0)
+            SaveAccount(acc);
+        return added;
+    }
+
+    /// <summary>读取账号在指定 UTC 自然日内于收藏者每日特惠商店已购买的规范化藏品 ID 集合。</summary>
+    public HashSet<string> GetDailySpecialPurchasedIds(Account acc, string utcDateKey)
+    {
+        if (acc == null || string.IsNullOrWhiteSpace(utcDateKey))
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        lock (_lock)
+        {
+            if (!string.Equals(acc.DailySpecialPurchaseDateUtc, utcDateKey, StringComparison.Ordinal))
+                return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return new HashSet<string>(acc.DailySpecialPurchasedIds, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>判断账号在指定 UTC 自然日内是否已查看过收藏者每日特惠商店。</summary>
+    public bool HasViewedDailySpecialToday(Account acc, string utcDateKey)
+    {
+        if (acc == null || string.IsNullOrWhiteSpace(utcDateKey)) return false;
+        lock (_lock)
+        {
+            return string.Equals(acc.DailySpecialViewedDateUtc, utcDateKey, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>记录账号在指定 UTC 自然日已查看每日特惠（防抖落盘避免阻塞读请求）。</summary>
+    public void MarkDailySpecialViewed(Account acc, string utcDateKey)
+    {
+        if (acc == null || string.IsNullOrWhiteSpace(utcDateKey)) return;
+        bool changed = false;
+        lock (_lock)
+        {
+            if (!string.Equals(acc.DailySpecialViewedDateUtc, utcDateKey, StringComparison.Ordinal))
+            {
+                acc.DailySpecialViewedDateUtc = utcDateKey;
+                changed = true;
+            }
+        }
+        if (changed)
+            ScheduleAccountSaveDebounced(acc);
+    }
+
+    /// <summary>
+    /// 原子校验并执行收藏者每日特惠宝石购买：
+    /// 单锁内校验是否已拥有/当日已购与宝石余额，扣减宝石、藏品入库、登记当日已购并立即持久化。
+    /// </summary>
+    public (bool Ok, StorePurchaseFailReason FailReason, int RemainingGems) TryPurchaseDailySpecial(
+        Account acc,
+        string collectibleId,
+        int gemCost,
+        string utcDateKey,
+        bool alreadyOwnedByDefaultPool = false)
+    {
+        if (acc == null || string.IsNullOrWhiteSpace(collectibleId) || gemCost < 0 || string.IsNullOrWhiteSpace(utcDateKey))
+            return (false, StorePurchaseFailReason.InvalidArguments, acc != null ? GetGems(acc) : 0);
+
+        string normId = NormalizeCollectibleId(collectibleId);
+        if (string.IsNullOrEmpty(normId))
+            return (false, StorePurchaseFailReason.InvalidArguments, GetGems(acc));
+
+        int remainingGems;
+        lock (_lock)
+        {
+            if (!string.Equals(acc.DailySpecialPurchaseDateUtc, utcDateKey, StringComparison.Ordinal))
+            {
+                acc.DailySpecialPurchaseDateUtc = utcDateKey;
+                acc.DailySpecialPurchasedIds.Clear();
+            }
+
+            if (alreadyOwnedByDefaultPool
+                || acc.DailySpecialPurchasedIds.Contains(normId)
+                || acc.OpenedCardSkinIds.Contains(normId))
+            {
+                return (false, StorePurchaseFailReason.AlreadyPurchased, acc.Gems);
+            }
+
+            if (acc.Gems < gemCost)
+            {
+                return (false, StorePurchaseFailReason.InsufficientGems, acc.Gems);
+            }
+
+            acc.Gems -= gemCost;
+            acc.OpenedCardSkinIds.Add(normId);
+            acc.DailySpecialPurchasedIds.Add(normId);
+            acc.DailySpecialViewedDateUtc = utcDateKey;
+            acc.LastActiveUtc = DateTime.UtcNow;
+            remainingGems = acc.Gems;
+        }
+
+        SaveAccount(acc);
+        return (true, StorePurchaseFailReason.None, remainingGems);
+    }
+
+    /// <summary>
+    /// 原子校验并执行宝箱商店宝石购箱：
+    /// 单锁内校验数量与宝石余额，扣减宝石并增加未开启宝箱库存，最后立即持久化。
+    /// </summary>
+    public (bool Ok, StorePurchaseFailReason FailReason, int RemainingGems, int TotalUnopenedChests) TryPurchaseStoreChests(
+        Account acc,
+        int quantity,
+        int gemCost)
+    {
+        if (acc == null || quantity <= 0 || gemCost < 0)
+        {
+            return (
+                false,
+                StorePurchaseFailReason.InvalidArguments,
+                acc != null ? GetGems(acc) : 0,
+                acc != null ? GetUnopenedChestCount(acc) : 0);
+        }
+
+        int remainingGems;
+        int totalChests;
+        lock (_lock)
+        {
+            if (acc.Gems < gemCost)
+            {
+                return (false, StorePurchaseFailReason.InsufficientGems, acc.Gems, acc.UnopenedChestCount);
+            }
+
+            acc.Gems -= gemCost;
+            acc.UnopenedChestCount = Math.Max(0, acc.UnopenedChestCount + quantity);
+            acc.LastActiveUtc = DateTime.UtcNow;
+            remainingGems = acc.Gems;
+            totalChests = acc.UnopenedChestCount;
+        }
+
+        SaveAccount(acc);
+        return (true, StorePurchaseFailReason.None, remainingGems, totalChests);
     }
 
     /// <summary>读取账号在指定赛季的通行证进度（由 SQLite account_season_progress 持久化驱动）。</summary>

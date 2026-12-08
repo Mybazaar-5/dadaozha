@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using BazaarGameShared.TempoNet.Enums;
 
 namespace BazaarServer.TempoNet;
 
@@ -291,6 +292,12 @@ public sealed class BundledChestsGrantDto
     public int seasonId { get; set; }
 }
 
+public sealed class DailySpecialPurchasedDeltaDto
+{
+    public int ListingId { get; set; }
+    public DailySpecialCollectibleType CollectibleType { get; set; }
+}
+
 public sealed class StateDeltaResponseDto
 {
     public WalletDto? Wallet { get; set; }
@@ -306,12 +313,20 @@ public sealed class StateDeltaResponseDto
     public Guid[]? CollectionItemsRemoved { get; set; }
     public Guid[]? ChestsRemoved { get; set; }
     public int[]? PendingRewardsRemoved { get; set; }
+    public DailySpecialPurchasedDeltaDto? DailySpecialPurchased { get; set; }
 }
 
 public sealed class AppOpenChestsResponseDto
 {
     public ClientChestOpenResponseDto[] Chests { get; set; } = Array.Empty<ClientChestOpenResponseDto>();
     public StateDeltaResponseDto State { get; set; } = new();
+}
+
+public sealed class ChestBundleDto
+{
+    public int quantity { get; set; }
+    public int gemCost { get; set; }
+    public float discount { get; set; }
 }
 
 public sealed class AppStorePurchaseChestsResponseDto
@@ -330,9 +345,31 @@ public sealed class ChestDropRatesResponseDto
     public Dictionary<string, object[]> lootTables { get; set; } = new();
 }
 
+public sealed class DailySpecialListingDto
+{
+    public int SlotNumber { get; set; }
+    public int ListingID { get; set; }
+    public string CollectionItemID { get; set; } = "";
+    public string? CollectionItemName { get; set; }
+    public int GemCost { get; set; }
+    public float Price { get; set; }
+    public bool HasViewed { get; set; }
+    public bool IsPurchased { get; set; }
+    public DailySpecialCollectibleType CollectibleType { get; set; }
+}
+
 public sealed class DailySpecialsDto
 {
-    public object[] listings { get; set; } = Array.Empty<object>();
+    public DailySpecialListingDto[] Listings { get; set; } = Array.Empty<DailySpecialListingDto>();
+    public string ExpiresAt { get; set; } = "";
+}
+
+public sealed class AppPurchaseDailySpecialResponseDto
+{
+    public string CollectionItemId { get; set; } = "";
+    public int PurchaseAmount { get; set; }
+    public DateTime PurchaseDate { get; set; }
+    public StateDeltaResponseDto State { get; set; } = new();
 }
 
 public sealed class CurrencyListingsDto
@@ -413,6 +450,6 @@ public sealed class BootstrapCollectionDto
 
 public sealed class BootstrapMarketplaceDto
 {
-    public DailySpecialsDto dailySpecials { get; set; } = new();
+    public DailySpecialsDto? dailySpecials { get; set; }
     public CurrencyListingsDto currencyListings { get; set; } = new();
 }

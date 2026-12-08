@@ -66,6 +66,7 @@ internal sealed partial class CustomGameplayUI
     private Transform _socialSpectateContainer;
     private Transform _socialReplaysContainer;
     private Transform _socialLeaderboardContainer;
+    private readonly List<(string Key, NativeUguiFactory.ButtonHandle Btn)> _leaderboardTabButtons = new();
     private string _activeLeaderboardKey = "endless";
     private string _activeChatChannel = "lobby";
     private sealed class SocialSseHandle
@@ -198,8 +199,8 @@ internal sealed partial class CustomGameplayUI
         var rulesSnapshot = _normalRules.Clone();
         _rulesVersion++;
         MarkHudDirty();
-        SetStatus($"正在同步玩法模式「{titleZh}」...", isError: false);
-        ShowToastBanner($"已切换至【{titleZh}】，正在同步至服务端...");
+        SetStatus($"正在同步下局玩法模式「{titleZh}」...", isError: false);
+        ShowToastBanner($"正在切换下局玩法：【{titleZh}】...");
 
         _ = Task.Run(async () =>
         {
@@ -219,6 +220,17 @@ internal sealed partial class CustomGameplayUI
                 resp = await NameAuth.PutJsonAsync("/custom-rules/me", rulesSnapshot).ConfigureAwait(false);
             }
 
+            string serverNoticeZh = null;
+            if (resp.Ok && !string.IsNullOrWhiteSpace(resp.Body))
+            {
+                try
+                {
+                    var jo = JObject.Parse(resp.Body);
+                    serverNoticeZh = (string)(jo["noticeZh"] ?? jo["warningZh"] ?? jo["messageZh"]);
+                }
+                catch { }
+            }
+
             _pendingUpdates.Enqueue(() =>
             {
                 if (resp.Ok)
@@ -231,8 +243,9 @@ internal sealed partial class CustomGameplayUI
                         _normalRules.NormalizeBounds();
                         _normalBuf.SyncFromRules(_normalRules);
                     }
-                    SetStatus($"已激活玩法「{titleZh}」并同步服务端（开局即生效）", isError: false);
-                    ShowToastBanner($"玩法已生效：【{titleZh}】");
+                    string noticeSuffix = string.IsNullOrWhiteSpace(serverNoticeZh) ? string.Empty : $"（{Truncate(serverNoticeZh.Trim(), 42)}）";
+                    SetStatus($"已切换下局玩法「{titleZh}」并同步服务端（下局生效）{noticeSuffix}", isError: false);
+                    ShowToastBanner($"已切换下局玩法：【{titleZh}】（下局生效）{noticeSuffix}");
                 }
                 else
                 {
@@ -707,7 +720,7 @@ internal sealed partial class CustomGameplayUI
         NativeUguiFactory.SetLayout(btnRefreshSocial.Root, minW: 148f, prefW: 156f, minH: 28f);
 
         var createRow = _ui.CreateHorizontalRow("CreateRow", roomCard.transform, spacing: 6f);
-        _socialRoomNameInput = _ui.CreateInputField("RoomName", createRow.transform, "房间名称（例如 周末混池赛）", "", fontSize: 13.5f, charLimit: 32);
+        _socialRoomNameInput = _ui.CreateInputField("RoomName", createRow.transform, "房间名称（例如 周末大乱斗赛）", "", fontSize: 13.5f, charLimit: 32);
         NativeUguiFactory.SetLayout(_socialRoomNameInput.gameObject, minW: 200f, flexW: 1f, minH: 28f, prefH: 28f);
         _socialRoomPwdInput = _ui.CreateInputField("RoomPwd", createRow.transform, "可选密码", "", fontSize: 13.5f, charLimit: 32);
         NativeUguiFactory.SetLayout(_socialRoomPwdInput.gameObject, minW: 120f, prefW: 130f, minH: 28f, prefH: 28f);
@@ -775,6 +788,7 @@ internal sealed partial class CustomGameplayUI
 
         var lbRow1 = _ui.CreateHorizontalRow("LbRow1", lbCard.transform, spacing: 6f);
         var lbRow2 = _ui.CreateHorizontalRow("LbRow2", lbCard.transform, spacing: 6f);
+        _leaderboardTabButtons.Clear();
         for (int bi = 0; bi < LeaderboardBoards.Length; bi++)
         {
             string k = LeaderboardBoards[bi].Key;
@@ -785,8 +799,9 @@ internal sealed partial class CustomGameplayUI
                 {
                     _activeLeaderboardKey = k;
                     RefreshLeaderboardAsync();
-                });
+                }, borderColor: NativeUguiFactory.ColGoldDim);
             NativeUguiFactory.SetLayout(b.Root, minW: 100f, flexW: 1f, minH: 26f);
+            _leaderboardTabButtons.Add((k, b));
         }
         _socialLeaderboardContainer = _ui.CreateVerticalGroup("LbList", lbCard.transform, spacing: 4f).transform;
 
@@ -810,8 +825,10 @@ internal sealed partial class CustomGameplayUI
         string pwd = _socialRoomPwdInput?.text?.Trim() ?? string.Empty;
 
         // D4-P1-4：在主线程捕获不可变规则快照，禁止在 Task.Run 后台读取可变 _normalRules / _lobbyRules
+        // 同时过滤锦标赛冲突模式（沙盒/Boss车轮战/每日挑战），回落至 Standard 避免建房被服务端拦截
         int capSnap = Math.Clamp(_lobbyRules?.PlayerCap ?? 8, 2, 16);
-        string modeSnap = _normalRules?.SpecialModeId ?? "Standard";
+        string rawMode = _normalRules?.SpecialModeId ?? "Standard";
+        string modeSnap = IsTournamentIncompatibleMode(rawMode) ? "Standard" : rawMode;
         string presetSnap = _normalRules?.PresetId ?? "PureOfficial";
         var mutatorsSnap = _normalRules?.MutatorIds != null ? new List<string>(_normalRules.MutatorIds) : new List<string>();
         var modsSnap = _lobbyRules?.SelectedModIds != null ? new List<string>(_lobbyRules.SelectedModIds) : new List<string>();
@@ -1479,6 +1496,12 @@ internal sealed partial class CustomGameplayUI
     private void RefreshLeaderboardAsync()
     {
         string key = _activeLeaderboardKey;
+        for (int i = 0; i < _leaderboardTabButtons.Count; i++)
+        {
+            var tb = _leaderboardTabButtons[i];
+            StyleSelectableChip(tb.Btn, string.Equals(tb.Key, key, StringComparison.OrdinalIgnoreCase));
+        }
+
         _ = Task.Run(async () =>
         {
             string url = key == "daily:today"
@@ -1488,6 +1511,7 @@ internal sealed partial class CustomGameplayUI
             _pendingUpdates.Enqueue(() =>
             {
                 if (_socialLeaderboardContainer == null) return;
+                if (!string.Equals(_activeLeaderboardKey, key, StringComparison.OrdinalIgnoreCase)) return;
                 ClearChildren(_socialLeaderboardContainer);
                 if (!resp.Ok || string.IsNullOrWhiteSpace(resp.Body))
                 {
@@ -1497,6 +1521,50 @@ internal sealed partial class CustomGameplayUI
                 try
                 {
                     var tok = JToken.Parse(resp.Body);
+
+                    // 每日挑战榜：先完整渲染今日配方（日期、种子码、推荐英雄、积分倍率、重置倒计时与当日词条中文名及描述）
+                    if (string.Equals(key, "daily:today", StringComparison.OrdinalIgnoreCase) && tok is JObject dailyObj)
+                    {
+                        var inv = System.Globalization.CultureInfo.InvariantCulture;
+                        string dateKey = (string)(dailyObj["dateKey"] ?? dailyObj["DateKey"]) ?? "今日";
+                        int masterSeed = (int?)(dailyObj["masterSeed"] ?? dailyObj["MasterSeed"]) ?? 0;
+                        string seedCode = (string)(dailyObj["seedCode"] ?? dailyObj["SeedCode"]);
+                        string seedText = !string.IsNullOrWhiteSpace(seedCode) ? seedCode.Trim() : (masterSeed != 0 ? $"#{masterSeed}" : "-");
+                        string featHero = (string)(dailyObj["featuredHero"] ?? dailyObj["FeaturedHero"]) ?? "";
+                        string featHeroZh = string.IsNullOrWhiteSpace(featHero) ? "任意英雄" : FormatHeroZh(featHero);
+                        double scoreMult = (double?)(dailyObj["scoreMultiplier"] ?? dailyObj["ScoreMultiplier"]) ?? 1.0;
+                        long resetSec = (long?)(dailyObj["resetInSeconds"] ?? dailyObj["secondsUntilReset"]) ?? 0L;
+
+                        var dailyCard = _ui.CreateCard("DailyTodayRecipeBox", _socialLeaderboardContainer,
+                            NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 10, padV: 7, spacing: 3f);
+                        _ui.CreateText("DailyHdr", dailyCard.transform,
+                            $"今日每日挑战配方（{dateKey}）  |  种子：{seedText}  |  推荐英雄：{featHeroZh}  |  倍率：{scoreMult.ToString("0.##", inv)}x  |  距重置：{FormatCountdownZh(resetSec)}",
+                            12.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: true);
+
+                        var mutArr = (dailyObj["mutators"] ?? dailyObj["mutatorDetails"]) as JArray;
+                        if (mutArr != null && mutArr.Count > 0)
+                        {
+                            var msb = new StringBuilder(256);
+                            msb.Append("当日生效词条：");
+                            for (int mi = 0; mi < mutArr.Count; mi++)
+                            {
+                                if (mutArr[mi] is not JObject mo) continue;
+                                string mid = (string)(mo["id"] ?? mo["Id"]) ?? "";
+                                var fb = FindMutatorMetadata(mid, _catalog);
+                                string mName = (string)(mo["nameZh"] ?? mo["NameZh"]);
+                                if (string.IsNullOrWhiteSpace(mName)) mName = fb?.NameZh ?? mid;
+                                string mDesc = (string)(mo["descZh"] ?? mo["DescZh"]);
+                                if (string.IsNullOrWhiteSpace(mDesc)) mDesc = fb?.DescZh ?? "";
+                                double mDelta = (double?)(mo["scoreMultiplierDelta"] ?? mo["ScoreMultiplierDelta"]) ?? fb?.ScoreMultiplierDelta ?? 0.0;
+                                bool mPos = (bool?)(mo["isPositive"] ?? mo["IsPositive"]) ?? fb?.IsPositive ?? (mDelta <= 0.0);
+                                string tag = mPos ? "<color=#6EE7B7>[正面]</color>" : "<color=#FCA5A5>[负面]</color>";
+                                msb.Append($"\n- <color=#FDE68A>{mName}</color> {tag} <color=#FCD34D>[{FormatMutatorScoreDelta(mDelta)}]</color>");
+                                if (!string.IsNullOrWhiteSpace(mDesc)) msb.Append($"：{mDesc}");
+                            }
+                            _ui.CreateText("DailyMuts", dailyCard.transform, msb.ToString(), 12f, NativeUguiFactory.ColCream, wrap: true);
+                        }
+                    }
+
                     var arr = tok as JArray ?? tok["items"] as JArray ?? tok["topLeaderboard"] as JArray ?? tok["entries"] as JArray ?? tok["leaderboard"] as JArray;
                     if (arr == null || arr.Count == 0)
                     {
@@ -1508,11 +1576,12 @@ internal sealed partial class CustomGameplayUI
                     {
                         if (arr[i] is not JObject eo) continue;
                         string uname = (string)(eo["username"] ?? eo["Username"]) ?? "-";
-                        string hero = (string)(eo["hero"] ?? eo["Hero"]) ?? "-";
+                        string rawHero = (string)(eo["hero"] ?? eo["Hero"]) ?? "-";
+                        string heroZh = string.IsNullOrWhiteSpace(rawHero) || rawHero == "-" ? "-" : FormatHeroZh(rawHero);
                         int score = (int?)(eo["score"] ?? eo["Score"]) ?? 0;
                         int metric = (int?)(eo["primaryMetric"] ?? eo["dayReached"] ?? eo["victories"]) ?? 0;
                         _ui.CreateText("LbRow_" + i, _socialLeaderboardContainer,
-                            $"#{i + 1}  {uname}（{hero}）— 积分 {score} | 成绩 {metric}",
+                            $"#{i + 1}  {uname}（{heroZh}）— 积分 {score} | 成绩 {metric}",
                             12.5f, i < 3 ? NativeUguiFactory.ColGold : NativeUguiFactory.ColCream);
                     }
                 }

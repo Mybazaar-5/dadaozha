@@ -1099,7 +1099,31 @@ public sealed class RunBlueprintService
             : new List<int>();
 
         bool hasRules = package.IncludeRules && package.RuleSetSnapshot != null;
-        string rulesSummaryZh = hasRules ? BuildRulesSummaryZh(package.RuleSetSnapshot!) : "";
+        string rulesSummaryZh = "";
+        if (hasRules)
+        {
+            var ruleSnap = package.RuleSetSnapshot!;
+            var pkgModIds = new List<string>();
+            foreach (var m in package.ModEnvironment.Mods)
+            {
+                if (m != null && !string.IsNullOrWhiteSpace(m.ModId))
+                    pkgModIds.Add(m.ModId.Trim());
+            }
+            var availableMutators = _modHost.GetAllAvailableMutators(pkgModIds)
+                .ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
+
+            string? customModeNameZh = null;
+            if (!string.IsNullOrWhiteSpace(ruleSnap.CustomModeId))
+            {
+                string cmId = ruleSnap.CustomModeId.Trim();
+                var effReg = _modHost.ResolveEffectiveRegistryForMods(pkgModIds);
+                var cm = effReg.GetCustomMode(cmId) ?? _modHost.ResolveActiveCustomMode(cmId);
+                if (cm != null && !string.IsNullOrWhiteSpace(cm.NameZh))
+                    customModeNameZh = cm.NameZh.Trim();
+            }
+
+            rulesSummaryZh = BuildRulesSummaryZh(ruleSnap, availableMutators, customModeNameZh);
+        }
 
         var preview = new BlueprintImportPreview
         {
@@ -2147,17 +2171,21 @@ public sealed class RunBlueprintService
         return result;
     }
 
-    private static string BuildRulesSummaryZh(CustomRunRuleSet rules)
+    /// <summary>生成蓝图附带规则的中文摘要（统一三端模式/预设中文名，并将词条 ID 映射为真实中文词条名）。</summary>
+    private static string BuildRulesSummaryZh(
+        CustomRunRuleSet rules,
+        IReadOnlyDictionary<string, MutatorMetadata>? extraMutators = null,
+        string? customModeNameZh = null)
     {
         var parts = new List<string>(4);
         string modeZh = rules.SpecialModeId switch
         {
             ESpecialModeId.EndlessTower => "无尽爬塔",
-            ESpecialModeId.CrossHeroMayhem => "全英雄混战",
-            ESpecialModeId.MutatorChallenge => "突变词条",
-            ESpecialModeId.DailyChallenge => "每日挑战",
+            ESpecialModeId.CrossHeroMayhem => "跨职业大乱斗",
+            ESpecialModeId.MutatorChallenge => "肉鸽词条挑战",
+            ESpecialModeId.DailyChallenge => "每日同种子挑战",
             ESpecialModeId.BossRush => "Boss 车轮战",
-            ESpecialModeId.SandboxLab => "沙盒实验",
+            ESpecialModeId.SandboxLab => "沙盒构筑实验室",
             _ => "标准模式",
         };
         if (rules.SpecialModeId != ESpecialModeId.Standard)
@@ -2167,15 +2195,35 @@ public sealed class RunBlueprintService
         {
             EGameModePreset.EnhancedFun => "爽玩增强",
             EGameModePreset.ExtremeRoguelike => "极限肉鸽",
-            EGameModePreset.Custom => "自定义规则",
+            EGameModePreset.Custom => "自定义",
             _ => "经典官方",
         };
         parts.Add(presetZh);
 
         if (rules.MutatorIds is { Count: > 0 })
-            parts.Add($"词条×{rules.MutatorIds.Count}");
+        {
+            var mutatorNames = new List<string>(rules.MutatorIds.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rawId in rules.MutatorIds)
+            {
+                if (string.IsNullOrWhiteSpace(rawId)) continue;
+                string id = rawId.Trim();
+                if (!seen.Add(id)) continue;
+                var meta = MutatorCatalog.TryGet(id, extraMutators)
+                    ?? (extraMutators != null ? MutatorCatalog.TryGet(id, extraMutators: null) : null);
+                string nameZh = meta != null && !string.IsNullOrWhiteSpace(meta.NameZh) ? meta.NameZh.Trim() : id;
+                mutatorNames.Add(nameZh);
+            }
+            if (mutatorNames.Count > 0)
+                parts.Add($"词条：{string.Join("、", mutatorNames)}");
+        }
         if (!string.IsNullOrWhiteSpace(rules.CustomModeId))
-            parts.Add($"自定义模式:{rules.CustomModeId}");
+        {
+            string displayCustomMode = !string.IsNullOrWhiteSpace(customModeNameZh)
+                ? customModeNameZh.Trim()
+                : rules.CustomModeId.Trim();
+            parts.Add($"自定义模式：{displayCustomMode}");
+        }
 
         return string.Join(" / ", parts);
     }

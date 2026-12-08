@@ -244,8 +244,15 @@ internal sealed class CustomRunRuleSet
         PresetId = normPreset;
         SpecialModeId = normMode;
 
-        // 切换模式/预设时清理旧模式残留词条、日期、固定种子与事件分类倍率（肉鸽词条模式保留用户当前勾选的 MutatorIds）
-        if (!string.Equals(normMode, "MutatorChallenge", StringComparison.OrdinalIgnoreCase))
+        // 切换模式/预设时清理旧模式残留日期、固定种子与事件分类倍率；
+        // 对齐服务端统一契约：切至肉鸽词条/无尽爬塔/跨职业大乱斗/Boss 车轮战时保留合法已选词条，
+        // 仅切至标准经典/每日挑战/沙盒实验室时清空自选词条（沙盒与每日挑战不允许携带自选词条）
+        bool preservesMutators =
+            string.Equals(normMode, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normMode, "EndlessTower", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normMode, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normMode, "BossRush", StringComparison.OrdinalIgnoreCase);
+        if (!preservesMutators)
         {
             MutatorIds.Clear();
         }
@@ -602,20 +609,84 @@ internal sealed partial class CustomGameplayUI
         [JsonProperty("descZh")] public string DescZh { get; set; } = string.Empty;
         [JsonProperty("conflictGroup")] public string ConflictGroup { get; set; }
         [JsonProperty("scoreMultiplierDelta")] public double ScoreMultiplierDelta { get; set; }
+        [JsonProperty("isPositive")] public bool? IsPositive { get; set; }
+        [JsonProperty("source")] public string Source { get; set; } = string.Empty;
     }
 
     internal sealed class PresetCatalogItem
     {
-        [JsonProperty("id")] public string Id { get; set; } = string.Empty;
+        private string _id = string.Empty;
+
+        /// <summary>兼容服务端 presetId / key 与旧版 id 三种字段名，避免反序列化恒为空。</summary>
+        [JsonProperty("id")]
+        public string Id
+        {
+            get => !string.IsNullOrWhiteSpace(_id) ? _id
+                : (!string.IsNullOrWhiteSpace(PresetId) ? PresetId : Key);
+            set => _id = value ?? string.Empty;
+        }
+
+        [JsonProperty("presetId")] public string PresetId { get; set; } = string.Empty;
+        [JsonProperty("key")] public string Key { get; set; } = string.Empty;
         [JsonProperty("nameZh")] public string NameZh { get; set; } = string.Empty;
         [JsonProperty("descZh")] public string DescZh { get; set; } = string.Empty;
+        [JsonProperty("scoreMultiplier")] public double ScoreMultiplier { get; set; } = 1.0;
+        [JsonProperty("allowsStandardGhostPool")] public bool AllowsStandardGhostPool { get; set; }
     }
 
     internal sealed class SpecialModeCatalogItem
     {
+        private string _id = string.Empty;
+
+        /// <summary>兼容服务端 modeId / key 与旧版 id 三种字段名，避免反序列化恒为空。</summary>
+        [JsonProperty("id")]
+        public string Id
+        {
+            get => !string.IsNullOrWhiteSpace(_id) ? _id
+                : (!string.IsNullOrWhiteSpace(ModeId) ? ModeId : Key);
+            set => _id = value ?? string.Empty;
+        }
+
+        [JsonProperty("modeId")] public string ModeId { get; set; } = string.Empty;
+        [JsonProperty("key")] public string Key { get; set; } = string.Empty;
+        [JsonProperty("category")] public string Category { get; set; } = string.Empty;
+        [JsonProperty("nameZh")] public string NameZh { get; set; } = string.Empty;
+        [JsonProperty("descZh")] public string DescZh { get; set; } = string.Empty;
+        [JsonProperty("badgeZh")] public string BadgeZh { get; set; } = string.Empty;
+        [JsonProperty("allowsStandardGhostPool")] public bool AllowsStandardGhostPool { get; set; }
+        [JsonProperty("allowsLeaderboard")] public bool AllowsLeaderboard { get; set; } = true;
+    }
+
+    /// <summary>每日同种子挑战当日词条详情项（对齐 /custom-rules/catalog 与 /api/daily-challenge/today）。</summary>
+    internal sealed class DailyChallengeMutatorDetail
+    {
         [JsonProperty("id")] public string Id { get; set; } = string.Empty;
         [JsonProperty("nameZh")] public string NameZh { get; set; } = string.Empty;
         [JsonProperty("descZh")] public string DescZh { get; set; } = string.Empty;
+        [JsonProperty("scoreMultiplierDelta")] public double ScoreMultiplierDelta { get; set; }
+        [JsonProperty("isPositive")] public bool? IsPositive { get; set; }
+    }
+
+    /// <summary>每日同种子挑战今日配方元数据（由 /custom-rules/catalog 的 dailyChallengeInfo 下发）。</summary>
+    internal sealed class DailyChallengeCatalogInfo
+    {
+        [JsonProperty("dateKey")] public string DateKey { get; set; } = string.Empty;
+        [JsonProperty("masterSeed")] public int MasterSeed { get; set; }
+        [JsonProperty("seedCode")] public string SeedCode { get; set; } = string.Empty;
+        [JsonProperty("featuredHero")] public string FeaturedHero { get; set; } = string.Empty;
+        [JsonProperty("mutatorIds")] public List<string> MutatorIds { get; set; } = new();
+        [JsonProperty("mutatorDetails")] public List<DailyChallengeMutatorDetail> MutatorDetails { get; set; } = new();
+        [JsonProperty("nextResetUtc")] public DateTimeOffset? NextResetUtc { get; set; }
+        [JsonProperty("secondsUntilReset")] public long SecondsUntilReset { get; set; }
+        [JsonProperty("scoreMultiplier")] public double ScoreMultiplier { get; set; } = 1.0;
+        [JsonProperty("ruleSet")] public CustomRunRuleSet RuleSet { get; set; }
+
+        public string GetDisplaySeedText()
+        {
+            if (!string.IsNullOrWhiteSpace(SeedCode)) return SeedCode.Trim();
+            if (!string.IsNullOrWhiteSpace(RuleSet?.CustomSeedText)) return RuleSet.CustomSeedText.Trim();
+            return MasterSeed != 0 ? $"#{MasterSeed}" : "-";
+        }
     }
 
     internal sealed class CustomRulesCatalog
@@ -627,6 +698,7 @@ internal sealed partial class CustomGameplayUI
         [JsonProperty("mutators")] public List<MutatorCatalogItem> Mutators { get; set; } = new();
         [JsonProperty("presets")] public List<PresetCatalogItem> Presets { get; set; } = new();
         [JsonProperty("specialModes")] public List<SpecialModeCatalogItem> SpecialModes { get; set; } = new();
+        [JsonProperty("dailyChallengeInfo")] public DailyChallengeCatalogInfo DailyChallengeInfo { get; set; }
     }
 
     internal sealed class LobbyMemberSummary
@@ -707,16 +779,19 @@ internal sealed partial class CustomGameplayUI
         }
     }
 
+    internal const int MaxSelectedMutators = 4;
+
     internal static string GetModeDisplayZh(string modeId, string presetId)
     {
         if (string.Equals(modeId, "EndlessTower", StringComparison.OrdinalIgnoreCase)) return "无尽爬塔";
-        if (string.Equals(modeId, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)) return "跨职业混池";
+        if (string.Equals(modeId, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)) return "跨职业大乱斗";
         if (string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)) return "每日同种子挑战";
-        if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "肉鸽突变词条";
-        if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "Boss车轮战";
+        if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "肉鸽词条挑战";
+        if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "Boss 车轮战";
         if (string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)) return "沙盒实验室";
         if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "爽玩增强";
         if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "极限肉鸽";
+        if (string.Equals(presetId, "Custom", StringComparison.OrdinalIgnoreCase)) return "自定义";
         return "经典官方";
     }
 
@@ -724,7 +799,166 @@ internal sealed partial class CustomGameplayUI
     {
         if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "爽玩增强";
         if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "极限肉鸽";
-        return "纯净官方";
+        if (string.Equals(presetId, "Custom", StringComparison.OrdinalIgnoreCase)) return "自定义";
+        return "经典官方";
+    }
+
+    /// <summary>判定指定玩法模式是否与锦标赛多人同步赛制冲突（冲突模式在锦标赛页签禁止选用）。</summary>
+    internal static bool IsTournamentIncompatibleMode(string modeId)
+    {
+        if (string.IsNullOrWhiteSpace(modeId)) return false;
+        return string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>翻译词条冲突组键为中文说明。</summary>
+    internal static string TranslateConflictGroupZh(string conflictGroup)
+    {
+        if (string.IsNullOrWhiteSpace(conflictGroup)) return string.Empty;
+        string key = conflictGroup.Trim();
+        if (string.Equals(key, "pace", StringComparison.OrdinalIgnoreCase)) return "节奏组";
+        if (string.Equals(key, "econ", StringComparison.OrdinalIgnoreCase)) return "经济组";
+        if (string.Equals(key, "vitality", StringComparison.OrdinalIgnoreCase)) return "体魄组";
+        if (string.Equals(key, "start", StringComparison.OrdinalIgnoreCase)) return "开局组";
+        return key + "组";
+    }
+
+    /// <summary>格式化词条积分倍率增量（如 +0.25x / -0.1x / 0x）。</summary>
+    internal static string FormatMutatorScoreDelta(double delta)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (delta > 0.0001) return "+" + delta.ToString("0.##", inv) + "x";
+        if (delta < -0.0001) return delta.ToString("0.##", inv) + "x";
+        return "0x";
+    }
+
+    /// <summary>格式化倒计时秒数为清晰纯中文文本。</summary>
+    internal static string FormatCountdownZh(long remainingSeconds)
+    {
+        if (remainingSeconds <= 0) return "即将重置";
+        long h = remainingSeconds / 3600;
+        long m = (remainingSeconds % 3600) / 60;
+        long s = remainingSeconds % 60;
+        if (h > 0) return $"{h}时{m:00}分{s:00}秒";
+        if (m > 0) return $"{m}分{s:00}秒";
+        return $"{s}秒";
+    }
+
+    /// <summary>优先从服务端实时目录（含 Mod 词条）查找词条元数据，缺失时回落内置 14 条官方词条兜底表。</summary>
+    internal static MutatorCatalogItem FindMutatorMetadata(string mutatorId, CustomRulesCatalog catalog)
+    {
+        if (string.IsNullOrWhiteSpace(mutatorId)) return null;
+        string target = mutatorId.Trim();
+        if (catalog?.Mutators != null)
+        {
+            for (int i = 0; i < catalog.Mutators.Count; i++)
+            {
+                var item = catalog.Mutators[i];
+                if (item != null && string.Equals(item.Id, target, StringComparison.OrdinalIgnoreCase))
+                    return item;
+            }
+        }
+        for (int i = 0; i < FallbackOfficialMutators.Count; i++)
+        {
+            var fb = FallbackOfficialMutators[i];
+            if (string.Equals(fb.Id, target, StringComparison.OrdinalIgnoreCase))
+                return fb;
+        }
+        return null;
+    }
+
+    /// <summary>将词条 ID 格式化为「中文名（倍率 · 效果描述）」，杜绝锦标赛摘要与局内徽章裸显英文 ID。</summary>
+    internal static string FormatMutatorDisplayWithDescZh(string mutatorId, CustomRulesCatalog catalog)
+    {
+        if (string.IsNullOrWhiteSpace(mutatorId)) return string.Empty;
+        var meta = FindMutatorMetadata(mutatorId, catalog);
+        if (meta == null) return mutatorId.Trim();
+        string name = string.IsNullOrWhiteSpace(meta.NameZh) ? meta.Id : meta.NameZh;
+        string delta = FormatMutatorScoreDelta(meta.ScoreMultiplierDelta);
+        if (string.IsNullOrWhiteSpace(meta.DescZh))
+            return $"{name}（{delta}）";
+        return $"{name}（{delta}：{meta.DescZh}）";
+    }
+
+    /// <summary>计算无尽爬塔当前层数、动态倍率与里程碑提示文本（严格对齐服务端 EndlessTowerScaler 公式）。</summary>
+    internal static string BuildEndlessProgressDetailZh(int day, int maxDay, int victories)
+    {
+        int clampedMax = Math.Clamp(maxDay, 11, 99);
+        int clampedDay = Math.Clamp(Math.Max(1, day), 1, clampedMax);
+        int k = Math.Max(0, clampedDay - 10);
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+
+        string line1 = $"无尽进度：第 {clampedDay}/{clampedMax} 层 · 已胜 {Math.Max(0, victories)} 场";
+        if (k <= 0)
+        {
+            return $"{line1}\n第 11 层起激活高层缩放，下个里程碑：第 15 层";
+        }
+
+        double hpMult = Math.Min(120.0, 1.0 + 0.22 * k + 0.018 * k * k);
+        double offMult = Math.Min(35.0, 1.0 + 0.14 * k + 0.008 * k * k);
+        double cdrPct = Math.Min(0.40, (k / 5) * 0.04);
+        string scalePart = cdrPct > 0.001
+            ? $"高层缩放：敌血 {hpMult.ToString("0.##", inv)}x · 攻防 {offMult.ToString("0.##", inv)}x · 冷却 -{Math.Round(cdrPct * 100)}%"
+            : $"高层缩放：敌血 {hpMult.ToString("0.##", inv)}x · 攻防 {offMult.ToString("0.##", inv)}x";
+
+        bool isMilestone = clampedDay >= 15 && clampedDay % 5 == 0;
+        string milestonePart;
+        if (isMilestone)
+        {
+            int bonusGold = 10 + 2 * k;
+            milestonePart = $"本层为里程碑层（+3 声望 / +{bonusGold} 金币）";
+        }
+        else
+        {
+            int nextM = clampedDay < 15 ? 15 : ((clampedDay / 5) + 1) * 5;
+            milestonePart = nextM <= clampedMax
+                ? $"下个里程碑：第 {nextM} 层（回声望与奖金）"
+                : "已进入最终冲顶阶段";
+        }
+        return $"{line1}\n{scalePart}\n{milestonePart}";
+    }
+
+    /// <summary>计算 Boss 车轮战当前波次、倍率与超时终局风险提示（严格对齐服务端 BossRushCatalog 与 RunEngine 规则）。</summary>
+    internal static string BuildBossRushProgressDetailZh(int day, int totalWaves, int victories, bool includeMilestonePvp, int? clearedWaves = null)
+    {
+        int target = Math.Clamp(totalWaves, 1, 30);
+        int curDay = Math.Max(1, day);
+        int deadlineDay = target + 5;
+        int cleared = clearedWaves ?? Math.Max(0, victories);
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+
+        string waveName;
+        double hpMult;
+        double offMult;
+        switch (curDay)
+        {
+            case 1: waveName = "初阶试炼 I"; hpMult = 0.45; offMult = 0.75; break;
+            case 2: waveName = "初阶试炼 II"; hpMult = 0.60; offMult = 0.85; break;
+            case 3: waveName = "初阶试炼 III"; hpMult = 0.75; offMult = 0.95; break;
+            case 4: waveName = "中坚对决 I"; hpMult = 0.85; offMult = 1.00; break;
+            case 5: waveName = "中坚对决 II · 巅峰试炼"; hpMult = 0.98; offMult = 1.05; break;
+            case 6: waveName = "中坚对决 III"; hpMult = 1.10; offMult = 1.12; break;
+            case 7: waveName = "传奇挑战 I"; hpMult = 1.15; offMult = 1.20; break;
+            case 8: waveName = "传奇挑战 II"; hpMult = 1.30; offMult = 1.30; break;
+            case 9: waveName = "传奇挑战 III"; hpMult = 1.45; offMult = 1.40; break;
+            case 10: waveName = "终极守关 · 巅峰决战"; hpMult = 1.65; offMult = 1.55; break;
+            default:
+                int extra = Math.Max(1, curDay - 10);
+                waveName = $"无尽首领第 {curDay} 波";
+                hpMult = Math.Min(120.0, 1.65 + 0.30 * extra + 0.02 * extra * extra);
+                offMult = Math.Min(35.0, 1.55 + 0.18 * extra + 0.01 * extra * extra);
+                break;
+        }
+
+        string pvpTag = (includeMilestonePvp && curDay % 5 == 0) ? " · 本波含巅峰镜像 PvP" : string.Empty;
+        string line1 = $"Boss 车轮：第 {curDay} 波「{waveName}」· 目标 {target} 波（已胜 {cleared}）";
+        string line2 = $"首领倍率：血 {hpMult.ToString("0.##", inv)}x / 攻防 {offMult.ToString("0.##", inv)}x{pvpTag}";
+        if (curDay > target)
+        {
+            return $"{line1}\n{line2}\n超时警示：第 {deadlineDay} 天后未清波将直接判负！";
+        }
+        return $"{line1}\n{line2}\n上限截止：第 {deadlineDay} 天前清满 {target} 波获胜";
     }
 
     internal static string TranslateTierZh(string tier)
@@ -865,7 +1099,7 @@ internal sealed partial class CustomGameplayUI
         ("daily:today", "每日挑战榜"),
         ("ranked", "赛季排位榜"),
         ("mutator", "肉鸽词条榜"),
-        ("cross_hero", "跨职业混池榜"),
+        ("cross_hero", "跨职业大乱斗榜"),
         ("tournament", "锦标赛冠军榜"),
     };
 
@@ -938,6 +1172,25 @@ internal sealed partial class CustomGameplayUI
             ? entry.LabelZh
             : ResolveOfficialZh(entry.Key, entry.LabelZh);
     }
+
+    /// <summary>内置 14 条官方肉鸽突变词条兜底元数据（服务端目录就绪前或冷恢复场景仍可清晰展示中文名与量化描述）。</summary>
+    private static readonly List<MutatorCatalogItem> FallbackOfficialMutators = new()
+    {
+        new() { Id = "turbo_frenzy", NameZh = "极速狂潮", DescZh = "全员物品冷却 -35%（下限 500ms），沙暴提前 5 秒启动", ConflictGroup = "pace", ScoreMultiplierDelta = 0.25, IsPositive = false, Source = "official" },
+        new() { Id = "all_enchanted", NameZh = "万物附魔", DescZh = "商店、战利品、奇遇生成的所有物品 100% 附带合法随机附魔", ConflictGroup = null, ScoreMultiplierDelta = 0.15, IsPositive = true, Source = "official" },
+        new() { Id = "double_economy", NameZh = "双倍经济", DescZh = "初始金币、每日收入、战斗与卖卡金币全部 ×2，物价不变", ConflictGroup = "econ", ScoreMultiplierDelta = -0.10, IsPositive = true, Source = "official" },
+        new() { Id = "glass_cannon", NameZh = "玻璃大炮", DescZh = "双方生命上限 -40%，所有伤害、灼烧与剧毒施加量 +80%", ConflictGroup = "vitality", ScoreMultiplierDelta = 0.35, IsPositive = false, Source = "official" },
+        new() { Id = "golden_start", NameZh = "全金开局", DescZh = "Day 1 解锁 8 格手牌，自动发放 2 件随机 Gold 物品与 1 个 Gold 技能", ConflictGroup = "start", ScoreMultiplierDelta = -0.15, IsPositive = true, Source = "official" },
+        new() { Id = "shop_half_off", NameZh = "商店全折", DescZh = "商人买价统一 5 折（最低 1 金），刷新费用 -50%", ConflictGroup = "econ", ScoreMultiplierDelta = -0.10, IsPositive = true, Source = "official" },
+        new() { Id = "double_trigger", NameZh = "双倍触发", DescZh = "全员所有主动物品默认 Multicast +1（单卡额外加成封顶 +2）", ConflictGroup = null, ScoreMultiplierDelta = 0.30, IsPositive = true, Source = "official" },
+        new() { Id = "blood_market", NameZh = "血色黑市", DescZh = "商店刷新 0 金币，但每次刷新消耗 5% 当前生命上限（下限 50 HP）", ConflictGroup = "econ", ScoreMultiplierDelta = 0.25, IsPositive = false, Source = "official" },
+        new() { Id = "titan_vitality", NameZh = "泰坦巨躯", DescZh = "双方生命上限 ×2.5，护盾与再生效能 +50%，沙暴延后 10 秒", ConflictGroup = "vitality", ScoreMultiplierDelta = 0.20, IsPositive = true, Source = "official" },
+        new() { Id = "crit_overload", NameZh = "暴击过载", DescZh = "全员基础暴击率 +50%，暴击倍率由 200% 提升至 275%", ConflictGroup = null, ScoreMultiplierDelta = 0.25, IsPositive = true, Source = "official" },
+        new() { Id = "frozen_wasteland", NameZh = "冰霜荒原", DescZh = "战斗每 4 秒随机冻结双方各 1 件未冻结物品 1.0 秒", ConflictGroup = null, ScoreMultiplierDelta = 0.30, IsPositive = false, Source = "official" },
+        new() { Id = "event_carnival", NameZh = "奇遇狂欢", DescZh = "白昼奇遇事件与附魔/升阶祭坛出现权重 ×2.5", ConflictGroup = null, ScoreMultiplierDelta = 0.15, IsPositive = true, Source = "official" },
+        new() { Id = "ironman_no_fates", NameZh = "铁人无悔", DescZh = "禁用 Fates 濒死复活、初始声望降为 10", ConflictGroup = null, ScoreMultiplierDelta = 0.60, IsPositive = false, Source = "official" },
+        new() { Id = "cross_hero_chaos", NameZh = "跨界异变", DescZh = "每家常规商店额外混入 1~2 件跨英雄高阶物品", ConflictGroup = null, ScoreMultiplierDelta = 0.20, IsPositive = true, Source = "official" },
+    };
 
     private static readonly List<EncounterCategoryEntry> FallbackEncounterCategories = new()
     {

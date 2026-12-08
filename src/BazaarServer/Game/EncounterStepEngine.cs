@@ -2070,6 +2070,11 @@ public sealed class EncounterStepEngine
     {
         bool anyChanged = false;
         var presentKeys = new HashSet<string>(core.EnumeratePresentAttributeKeys(), StringComparer.OrdinalIgnoreCase);
+        // 补齐独立字段 CurrentAmmo 对应的 "Ammo" 键同步（覆盖扩容弹匣 Extended Magazine 等加 AmmoMax 并补满 CurrentAmmo 的奇遇）
+        if (core.CurrentAmmo != 0 || core.EffectiveAmmoMax > 0 || entry.Attributes.ContainsKey(ECardAttributeType.Ammo))
+        {
+            presentKeys.Add("Ammo");
+        }
 
         void ApplyAttrValue(ECardAttributeType attrType, int newVal)
         {

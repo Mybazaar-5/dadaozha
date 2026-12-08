@@ -69,10 +69,14 @@ if [ -n "${PAYLOAD_SRC}" ]; then
     cp -rf "${PAYLOAD_SRC}/." "${INSTALL_ROOT}/payload/"
 fi
 
-# 可选同步官方示例/预置 mods/
+# 可选同步预置 mods/，并自动清理已废弃的旧示例包 bazaar-chronicles-sample
 if [ -d "${SCRIPT_DIR}/../mods" ]; then
     echo "Copying mods from ${SCRIPT_DIR}/../mods into ${INSTALL_ROOT}/mods ..."
     cp -rf "${SCRIPT_DIR}/../mods/." "${INSTALL_ROOT}/mods/"
+fi
+if [ -d "${INSTALL_ROOT}/mods/bazaar-chronicles-sample" ]; then
+    echo "Removing retired preset mod ${INSTALL_ROOT}/mods/bazaar-chronicles-sample ..."
+    rm -rf "${INSTALL_ROOT}/mods/bazaar-chronicles-sample"
 fi
 
 SERVICE_FILE="/etc/systemd/system/bazaar.service"

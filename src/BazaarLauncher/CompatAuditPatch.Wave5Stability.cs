@@ -2018,8 +2018,17 @@ internal static partial class CompatAuditPatch
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    //  P3-05（RC-PORTRAIT-FAST-EXIT-RACE）：商人立绘被 600ms 延迟 ClearPortrait 误删兜底恢复
+    //  P3-05（RC-PORTRAIT-FAST-EXIT-RACE）：商人/祭坛/战利品立绘被延迟 ClearPortrait 或 Resume 跳过误删兜底恢复
     // ════════════════════════════════════════════════════════════════════════
+
+    private static bool IsWave5PortraitRecoveryAppState(string stateName)
+        => string.Equals(stateName, "EncounterState", StringComparison.Ordinal)
+           || string.Equals(stateName, "CombatState", StringComparison.Ordinal)
+           || string.Equals(stateName, "PedestalState", StringComparison.Ordinal)
+           || string.Equals(stateName, "LootState", StringComparison.Ordinal);
+
+    private static bool IsWave5PortraitRecoveryRunState(ERunState runState)
+        => runState is ERunState.Encounter or ERunState.Combat or ERunState.Pedestal or ERunState.Loot;
 
     private static void Wave5EncounterStatePortraitOnStateChangedPostfix(object obj)
     {
@@ -2028,15 +2037,14 @@ internal static partial class CompatAuditPatch
             if (obj == null) return;
             var cur = GameInspector.GetMember(obj, "CurrentState");
             string curStateName = cur?.GetType().Name ?? "";
-            if (!string.Equals(curStateName, "EncounterState", StringComparison.Ordinal)
-                && !string.Equals(curStateName, "CombatState", StringComparison.Ordinal))
+            if (!IsWave5PortraitRecoveryAppState(curStateName))
             {
                 Interlocked.Increment(ref _w5EncounterPortraitSeq);
                 return;
             }
 
             int seq = Interlocked.Increment(ref _w5EncounterPortraitSeq);
-            // 覆盖前店 ClearBoardTriggerComponent.Show() 600ms 延迟 ClearPortrait 及奇遇链式进 PvE 战斗竞态窗口（300ms / 750ms 双点复核）
+            // 覆盖前店 ClearBoardTriggerComponent.Show() 600ms 延迟 ClearPortrait、Resume 跳 EncounterPlacedEvent 及奇遇链式切换窗口（300ms / 750ms 双点复核）
             foreach (int delayMs in new[] { 300, 750 })
             {
                 _ = Task.Delay(delayMs).ContinueWith(_ =>
@@ -2055,7 +2063,10 @@ internal static partial class CompatAuditPatch
         {
             if (_w5RecoveringEncounterPortrait) return;
             var curAppState = GameInspector.GetCurrentAppState();
-            if (curAppState == null || !string.Equals(curAppState.GetType().Name, "EncounterState", StringComparison.Ordinal))
+            string curAppName = curAppState?.GetType().Name ?? "";
+            if (!string.Equals(curAppName, "EncounterState", StringComparison.Ordinal)
+                && !string.Equals(curAppName, "PedestalState", StringComparison.Ordinal)
+                && !string.Equals(curAppName, "LootState", StringComparison.Ordinal))
                 return;
 
             Guid encId = GameInspector.GetDataCurrentEncounterIdGuid();
@@ -2084,13 +2095,12 @@ internal static partial class CompatAuditPatch
 
             var curAppState = GameInspector.GetCurrentAppState();
             string curAppName = curAppState?.GetType().Name ?? "";
-            if (!string.Equals(curAppName, "EncounterState", StringComparison.Ordinal)
-                && !string.Equals(curAppName, "CombatState", StringComparison.Ordinal))
+            if (!IsWave5PortraitRecoveryAppState(curAppName))
                 return;
 
             var dataState = GameInspector.GetDataCurrentState();
             if (GameInspector.GetMember(dataState, "StateName") is not ERunState runState
-                || (runState != ERunState.Encounter && runState != ERunState.Combat))
+                || !IsWave5PortraitRecoveryRunState(runState))
                 return;
 
             Guid encId = GameInspector.GetDataCurrentEncounterIdGuid();
@@ -2133,7 +2143,7 @@ internal static partial class CompatAuditPatch
 
             int cnt = Interlocked.Increment(ref _w5EncounterPortraitRecoveredCount);
             BazaarLauncherPlugin.Log?.LogInfo(
-                $"CompatAuditPatch[P3-05]: 检测到 EncounterState 商人立绘缺失 (encId={encId}, reason={reason}, count={cnt})，已补调 EnsureCurrentEncounterPortraitAsync()");
+                $"CompatAuditPatch[P3-05]: 检测到 {curAppName} 顶栏遭遇立绘缺失 (encId={encId}, reason={reason}, count={cnt})，已补调 EnsureCurrentEncounterPortraitAsync()");
         }
         catch (Exception ex)
         {

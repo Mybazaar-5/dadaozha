@@ -268,6 +268,38 @@ public static class PresetCatalog
     public static IReadOnlyDictionary<EGameModePreset, PresetMetadata> ById { get; } =
         All.ToDictionary(x => x.PresetId);
 
+    /// <summary>自定义档位元数据描述（不放入 <see cref="All"/> 以保持三套内置预设数量向后兼容）。</summary>
+    public static PresetMetadata Custom { get; } = new(
+        EGameModePreset.Custom,
+        "Custom",
+        "自定义",
+        "已对基础数值、开局卡牌、遭遇倍率、禁用遭遇或词条进行手动微调，自动归入自定义档位与隔离镜像池",
+        1.0,
+        AllowsStandardGhostPool: false);
+
+    /// <summary>返回三端统一的预设档位中文名称。</summary>
+    public static string GetPresetNameZh(EGameModePreset preset) => preset switch
+    {
+        EGameModePreset.PureOfficial => "经典官方",
+        EGameModePreset.EnhancedFun => "爽玩增强",
+        EGameModePreset.ExtremeRoguelike => "极限肉鸽",
+        EGameModePreset.Custom => "自定义",
+        _ => "自定义"
+    };
+
+    /// <summary>返回三端统一的玩法模式中文名称。</summary>
+    public static string GetSpecialModeNameZh(ESpecialModeId mode) => mode switch
+    {
+        ESpecialModeId.Standard => "标准经典",
+        ESpecialModeId.EndlessTower => "无尽爬塔",
+        ESpecialModeId.CrossHeroMayhem => "跨职业大乱斗",
+        ESpecialModeId.MutatorChallenge => "肉鸽词条挑战",
+        ESpecialModeId.DailyChallenge => "每日同种子挑战",
+        ESpecialModeId.BossRush => "Boss 车轮战",
+        ESpecialModeId.SandboxLab => "沙盒构筑实验室",
+        _ => "标准经典"
+    };
+
     /// <summary>
     /// 按预设档位与可选特殊玩法模式一键生成归一化规则集。
     /// </summary>
@@ -392,6 +424,22 @@ public sealed record MutatorMetadata(
     double DifficultyDelta = 0.0,
     bool EnabledByDefault = false,
     IReadOnlyDictionary<string, object?>? Rules = null);
+
+/// <summary>
+/// 单个被过滤或清空的肉鸽突变词条原因明细（用于前后端统一提示）。
+/// </summary>
+public sealed record FilteredMutatorReason(
+    string Id,
+    string NameZh,
+    string ReasonCode,
+    string ReasonZh);
+
+/// <summary>
+/// 肉鸽突变词条清洗与冲突消解完整报告（包含保留 ID 与每条被过滤词条的明确中文原因）。
+/// </summary>
+public sealed record MutatorNormalizationResult(
+    List<string> KeptIds,
+    List<FilteredMutatorReason> Filtered);
 
 /// <summary>
 /// P0-22：自定义突变词条的局外与商店规则聚合结果（供 RunEngine / ShopEngine 通用数据驱动消费，零硬编码单词条 ID）。
@@ -555,12 +603,25 @@ public static class MutatorCatalog
         IReadOnlyDictionary<string, MutatorMetadata>? extraMutators,
         bool preserveUnregistered)
     {
-        var result = new List<string>();
+        return NormalizeAndResolveConflictsWithReport(ids, maxCount, extraMutators, preserveUnregistered).KeptIds;
+    }
+
+    /// <summary>
+    /// 清洗、去重、过滤非法词条并按互斥组消解冲突，同时返回每条被过滤词条的明确中文原因（不静默丢弃）。
+    /// </summary>
+    public static MutatorNormalizationResult NormalizeAndResolveConflictsWithReport(
+        IEnumerable<string>? ids,
+        int maxCount = 4,
+        IReadOnlyDictionary<string, MutatorMetadata>? extraMutators = null,
+        bool preserveUnregistered = false)
+    {
+        var kept = new List<string>();
+        var filtered = new List<FilteredMutatorReason>();
         if (ids == null || maxCount <= 0)
-            return result;
+            return new MutatorNormalizationResult(kept, filtered);
 
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var usedGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedGroups = new Dictionary<string, MutatorMetadata>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var raw in ids)
         {
@@ -571,26 +632,60 @@ public static class MutatorCatalog
             var meta = TryGet(trimmed, extraMutators);
             if (meta == null)
             {
-                if (!preserveUnregistered)
-                    continue;
                 if (!seenIds.Add(trimmed))
                     continue;
-                result.Add(trimmed);
-                if (result.Count >= maxCount)
-                    break;
+                if (!preserveUnregistered)
+                {
+                    filtered.Add(new FilteredMutatorReason(
+                        trimmed,
+                        trimmed,
+                        "UNKNOWN_OR_UNAVAILABLE",
+                        $"词条「{trimmed}」不存在或所属 Mod 未启用，已自动忽略"));
+                    continue;
+                }
+                if (kept.Count >= maxCount)
+                {
+                    filtered.Add(new FilteredMutatorReason(
+                        trimmed,
+                        trimmed,
+                        "MAX_LIMIT_EXCEEDED",
+                        $"词条「{trimmed}」超出最多 {maxCount} 条上限，已自动忽略"));
+                    continue;
+                }
+                kept.Add(trimmed);
                 continue;
             }
+
             if (!seenIds.Add(meta.Id))
                 continue;
-            if (!string.IsNullOrEmpty(meta.ConflictGroup) && !usedGroups.Add(meta.ConflictGroup))
-                continue;
 
-            result.Add(meta.Id);
-            if (result.Count >= maxCount)
-                break;
+            if (!string.IsNullOrEmpty(meta.ConflictGroup) &&
+                usedGroups.TryGetValue(meta.ConflictGroup, out var existingMeta))
+            {
+                filtered.Add(new FilteredMutatorReason(
+                    meta.Id,
+                    meta.NameZh,
+                    "CONFLICT_GROUP",
+                    $"词条「{meta.NameZh}」与已选词条「{existingMeta.NameZh}」同属互斥组（{meta.ConflictGroup}），已自动忽略"));
+                continue;
+            }
+
+            if (kept.Count >= maxCount)
+            {
+                filtered.Add(new FilteredMutatorReason(
+                    meta.Id,
+                    meta.NameZh,
+                    "MAX_LIMIT_EXCEEDED",
+                    $"词条「{meta.NameZh}」超出最多 {maxCount} 条上限，已自动忽略"));
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(meta.ConflictGroup))
+                usedGroups[meta.ConflictGroup] = meta;
+            kept.Add(meta.Id);
         }
 
-        return result;
+        return new MutatorNormalizationResult(kept, filtered);
     }
 
     /// <summary>
@@ -1014,6 +1109,122 @@ public sealed class CustomRunRuleSet
             EncounterCategoryMultipliers.Values.All(v => v >= 0.8 && v <= 1.25);
 
         return !(isStandardStats && noPresetCards && noLootOrBanMods && multipliersInStandardRange);
+    }
+
+    /// <summary>
+    /// 判断当前规则配置是否已偏离指定内置预设档位（忽略纯个人偏好字段：流派倾向掩码、自定义种子、每日对手剧本、随机英雄排除名单、单局 Mod 列表与锦标赛人数配置）。
+    /// </summary>
+    public bool DeviatesFromPreset(
+        EGameModePreset preset,
+        IReadOnlyDictionary<string, MutatorMetadata>? extraMutators = null,
+        bool preserveUnregisteredMutators = true)
+    {
+        if (preset == EGameModePreset.Custom)
+            return true;
+
+        var self = CloneNormalized(extraMutators, preserveUnregisteredMutators);
+        var baseline = self.SpecialModeId == ESpecialModeId.DailyChallenge && preset == EGameModePreset.PureOfficial
+            ? BazaarCore.Engine.DailyChallengeSeedGenerator.GenerateSpec(self.DailyChallengeDate).RuleSet
+            : PresetCatalog.Create(preset, self.SpecialModeId);
+
+        if (self.StartingGold != baseline.StartingGold
+            || self.StartingIncome != baseline.StartingIncome
+            || self.StartingExperience != baseline.StartingExperience
+            || self.StartingPrestige != baseline.StartingPrestige
+            || self.StartingHealth != baseline.StartingHealth
+            || self.MonsterLootChooseOne != baseline.MonsterLootChooseOne
+            || self.MonsterLootBonusChoices != baseline.MonsterLootBonusChoices
+            || self.MonsterLootTierBonus != baseline.MonsterLootTierBonus
+            || Math.Abs(self.ShopHighTierBonusPct - baseline.ShopHighTierBonusPct) > 1e-6
+            || Math.Abs(self.ShopPriceMultiplier - baseline.ShopPriceMultiplier) > 1e-6
+            || Math.Abs(self.EnemyStatMultiplier - baseline.EnemyStatMultiplier) > 1e-6
+            || self.DisableFatesRevive != baseline.DisableFatesRevive
+            || Math.Abs(self.ArchetypeWeightMultiplier - baseline.ArchetypeWeightMultiplier) > 1e-6
+            || Math.Abs(self.ArchetypeMultiMatchCap - baseline.ArchetypeMultiMatchCap) > 1e-6)
+        {
+            return true;
+        }
+
+        if (self.StartingItems.Count > 0
+            || self.StartingSkills.Count > 0
+            || self.BannedEncounterIds.Count > 0
+            || !string.IsNullOrWhiteSpace(self.CustomModeId))
+        {
+            return true;
+        }
+
+        // 比对遭遇分类倍率（缺省键视为默认 1.0，避免显式写入 1.0 误判偏离）
+        var multKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var meta in EncounterWeightCategoryCatalog.All)
+            multKeys.Add(meta.Key);
+        foreach (var k in self.EncounterCategoryMultipliers.Keys)
+            multKeys.Add(k);
+        foreach (var k in baseline.EncounterCategoryMultipliers.Keys)
+            multKeys.Add(k);
+
+        foreach (var key in multKeys)
+        {
+            double curVal = self.EncounterCategoryMultipliers.TryGetValue(key, out double cv) ? cv : 1.0;
+            double baseVal = baseline.EncounterCategoryMultipliers.TryGetValue(key, out double bv) ? bv : 1.0;
+            if (Math.Abs(curVal - baseVal) > 1e-6)
+                return true;
+        }
+
+        // 仅比对当前所选模式自身的专属参数，避免历史切换残留的无关模式参数误判
+        switch (self.SpecialModeId)
+        {
+            case ESpecialModeId.EndlessTower:
+                if (self.EndlessMaxDay != baseline.EndlessMaxDay)
+                    return true;
+                break;
+            case ESpecialModeId.CrossHeroMayhem:
+                if (Math.Abs(self.CrossHeroOwnHeroBias - baseline.CrossHeroOwnHeroBias) > 1e-6)
+                    return true;
+                break;
+            case ESpecialModeId.BossRush:
+                if (self.BossRushTotalWaves != baseline.BossRushTotalWaves
+                    || self.BossRushIncludeMilestonePvp != baseline.BossRushIncludeMilestonePvp)
+                    return true;
+                break;
+            case ESpecialModeId.SandboxLab:
+                if (self.SandboxFreeInfiniteReroll != baseline.SandboxFreeInfiniteReroll
+                    || self.SandboxZeroShopPrice != baseline.SandboxZeroShopPrice)
+                    return true;
+                break;
+        }
+
+        // 词条偏离判定：标准/沙盒模式附加任意词条即偏离预设；每日挑战篡改当日词条即偏离预设；
+        // 四大支持词条叠加模式（肉鸽词条/无尽爬塔/跨职业大乱斗/Boss车轮战）保留基础难度预设（1.0x/0.8x/2.0x）以与词条倍率正交叠加
+        if (self.SpecialModeId is ESpecialModeId.Standard or ESpecialModeId.SandboxLab)
+        {
+            if (self.MutatorIds.Count > 0)
+                return true;
+        }
+        else if (self.SpecialModeId == ESpecialModeId.DailyChallenge)
+        {
+            var selfSet = new HashSet<string>(self.MutatorIds, StringComparer.OrdinalIgnoreCase);
+            var baseSet = new HashSet<string>(baseline.MutatorIds, StringComparer.OrdinalIgnoreCase);
+            if (!selfSet.SetEquals(baseSet))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 在玩家手动保存规则时自动解析生效的预设档位：若规则已偏离原声明预设，自动标记为 <see cref="EGameModePreset.Custom"/>。
+    /// </summary>
+    public EGameModePreset ResolveEffectivePresetId(
+        IReadOnlyDictionary<string, MutatorMetadata>? extraMutators = null,
+        bool preserveUnregisteredMutators = true)
+    {
+        var declared = Enum.IsDefined(PresetId) ? PresetId : EGameModePreset.PureOfficial;
+        if (declared == EGameModePreset.Custom)
+            return EGameModePreset.Custom;
+
+        return DeviatesFromPreset(declared, extraMutators, preserveUnregisteredMutators)
+            ? EGameModePreset.Custom
+            : declared;
     }
 
     /// <summary>

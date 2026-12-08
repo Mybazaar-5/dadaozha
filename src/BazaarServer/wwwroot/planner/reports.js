@@ -13,6 +13,7 @@
   if (!BP || !VIZ) return;
 
   const {
+    API_BASE = '',
     h, clear, clamp, toast, showError, copyText, heroName, tierZh, fmtTime,
     apiRoot, ensureCards, sendBoardToArena, switchAppModule,
   } = BP;
@@ -47,7 +48,18 @@
 
   function getContainer() { return document.getElementById('mod-reports'); }
 
+  let activeOfflineOverlayCleanup = null;
+
+  function closeOfflineOverlay() {
+    if (typeof activeOfflineOverlayCleanup === 'function') {
+      const fn = activeOfflineOverlayCleanup;
+      activeOfflineOverlayCleanup = null;
+      fn();
+    }
+  }
+
   function resetReportsState() {
+    closeOfflineOverlay();
     repState.loadingList = false;
     repState.loadingDetail = false;
     repState.runs = [];
@@ -149,18 +161,174 @@
     }
   }
 
-  /** 带 X-Planner-Session 认证新标签打开单文件离线交互式 HTML。 */
+  function hasNativeBridge() {
+    return !!(window.BazaarNative && typeof window.BazaarNative === 'object');
+  }
+
+  function hasNativeSaveDownload() {
+    return !!(window.BazaarNative && typeof window.BazaarNative.saveDownloadFile === 'function');
+  }
+
+  function encodeUtf8Base64(text) {
+    if (typeof BP.utf8ToBase64 === 'function') return BP.utf8ToBase64(text);
+    const str = String(text ?? '');
+    if (typeof TextEncoder !== 'undefined') {
+      const bytes = new TextEncoder().encode(str);
+      const chunkSize = 0x4000;
+      const parts = [];
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
+      }
+      return btoa(parts.join(''));
+    }
+    return btoa(unescape(encodeURIComponent(str)));
+  }
+
+  function invokeNativeDownload(filename, mime, base64) {
+    const raw = window.BazaarNative.saveDownloadFile(filename, mime, base64);
+    let res = { ok: raw !== false };
+    if (raw && typeof raw === 'object') {
+      res = raw;
+    } else if (typeof raw === 'string' && raw.trim()) {
+      try { res = JSON.parse(raw); } catch { res = { ok: true, message: raw.trim() }; }
+    }
+    if (res && res.ok === false) {
+      throw new Error(res.error || '原生文件保存失败');
+    }
+    return res || { ok: true };
+  }
+
+  async function canLoadDirectReportUrl(reportUrl) {
+    try {
+      const resp = await fetch(reportUrl, { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
+      return !!(resp && resp.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 页内全屏预览离线交互式 HTML（Android WebView 与弹窗受限浏览器通用，严格遵守 CSP 零内联脚本/属性）。 */
+  function openOfflineHtmlOverlay(runId, opts = {}) {
+    closeOfflineOverlay();
+    const { reportUrl = '', html = null } = opts;
+    let cachedHtml = typeof html === 'string' ? html : null;
+    let downloading = false;
+
+    const rep = repState.report && repState.report.runId === runId ? repState.report : null;
+    const titleLabel = rep
+      ? `📖 离线复盘书预览 · ${heroName(rep.hero)} (${String(runId).slice(0, 8)})`
+      : `📖 离线复盘书预览 · ${String(runId).slice(0, 12)}`;
+
+    const btnDownload = h('button', {
+      type: 'button',
+      class: 'btn btn-gold btn-sm',
+      onclick: async () => {
+        if (downloading) return;
+        downloading = true;
+        btnDownload.disabled = true;
+        btnDownload.textContent = '保存中…';
+        try {
+          await downloadOfflineHtml(runId, cachedHtml);
+        } finally {
+          downloading = false;
+          btnDownload.disabled = false;
+          btnDownload.textContent = hasNativeSaveDownload() ? '⬇ 保存离线 HTML' : '⬇ 下载离线 HTML';
+        }
+      },
+    }, hasNativeSaveDownload() ? '⬇ 保存离线 HTML' : '⬇ 下载离线 HTML');
+
+    const btnClose = h('button', {
+      type: 'button',
+      class: 'btn btn-subtle btn-sm',
+      onclick: () => closeOfflineOverlay(),
+    }, '✕ 关闭预览');
+
+    const iframe = h('iframe', {
+      class: 'rep-offline-iframe',
+      title: '单文件离线交互式复盘书预览',
+    });
+    if (reportUrl) {
+      iframe.src = reportUrl;
+    } else if (cachedHtml !== null) {
+      iframe.srcdoc = cachedHtml;
+    }
+
+    const overlay = h('div', {
+      class: 'rep-offline-overlay',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': '离线复盘书全屏预览',
+    },
+      h('div', { class: 'rep-offline-bar' },
+        h('div', { class: 'rep-offline-title', text: titleLabel }),
+        h('div', { class: 'rep-offline-actions' }, btnDownload, btnClose)),
+      h('div', { class: 'rep-offline-frame-wrap' }, iframe));
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeOfflineOverlay();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+
+    activeOfflineOverlayCleanup = () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevOverflow;
+      overlay.remove();
+    };
+
+    document.body.appendChild(overlay);
+  }
+
+  /** 带 X-Planner-Session 认证打开单文件离线交互式 HTML（WebView / 拦截弹窗走页内全屏覆盖层）。 */
   async function openOfflineHtmlTab(runId) {
     if (!runId) return;
+    const reportPath = `/api/runs/${encodeURIComponent(runId)}/report.html`;
+    const reportUrl = `${API_BASE}${reportPath}`;
+
+    // Android WebView 绕开无效的 window.open，直接启用页内全屏覆盖层
+    if (hasNativeBridge()) {
+      try {
+        if (await canLoadDirectReportUrl(reportUrl)) {
+          openOfflineHtmlOverlay(runId, { reportUrl });
+          return;
+        }
+        const html = await apiRoot(reportPath, { responseType: 'text' });
+        openOfflineHtmlOverlay(runId, { html });
+      } catch (e) {
+        showError(e, '打开离线复盘页失败');
+      }
+      return;
+    }
+
+    // 桌面浏览器优先新标签打开，被弹窗拦截时无缝回退页内全屏预览
     const win = window.open('', '_blank');
+    if (!win || win.closed) {
+      try {
+        if (await canLoadDirectReportUrl(reportUrl)) {
+          openOfflineHtmlOverlay(runId, { reportUrl });
+          return;
+        }
+        const html = await apiRoot(reportPath, { responseType: 'text' });
+        openOfflineHtmlOverlay(runId, { html });
+      } catch (e) {
+        showError(e, '打开离线复盘页失败');
+      }
+      return;
+    }
+
     try {
-      const html = await apiRoot(`/api/runs/${encodeURIComponent(runId)}/report.html`, { responseType: 'text' });
+      const html = await apiRoot(reportPath, { responseType: 'text' });
       const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       if (win && !win.closed) {
         win.location.href = url;
       } else {
-        window.open(url, '_blank');
+        openOfflineHtmlOverlay(runId, { html });
       }
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch (e) {
@@ -169,16 +337,32 @@
     }
   }
 
-  /** 带 X-Planner-Session 认证下载单文件离线 HTML（?download=1）。 */
-  async function downloadOfflineHtml(runId) {
+  /** 带 X-Planner-Session 认证下载单文件离线 HTML（?download=1；Android WebView 走原生落盘）。 */
+  async function downloadOfflineHtml(runId, preloadedHtml = null) {
     if (!runId) return;
+    const filename = `bazaar-report-${String(runId).slice(0, 12)}.html`;
     try {
-      const blob = await apiRoot(`/api/runs/${encodeURIComponent(runId)}/report.html`, {
-        query: { download: 1 },
-        responseType: 'blob',
-      });
+      if (hasNativeSaveDownload()) {
+        const html = typeof preloadedHtml === 'string'
+          ? preloadedHtml
+          : await apiRoot(`/api/runs/${encodeURIComponent(runId)}/report.html`, {
+            query: { download: 1 },
+            responseType: 'text',
+          });
+        const base64 = encodeUtf8Base64(html);
+        const res = invokeNativeDownload(filename, 'text/html', base64);
+        toast(res && res.path ? `离线复盘书已保存：${res.path}` : `离线复盘书 ${filename} 已保存至下载目录`, 'ok', 5500);
+        return;
+      }
+
+      const blob = typeof preloadedHtml === 'string'
+        ? new Blob([preloadedHtml], { type: 'text/html;charset=utf-8' })
+        : await apiRoot(`/api/runs/${encodeURIComponent(runId)}/report.html`, {
+          query: { download: 1 },
+          responseType: 'blob',
+        });
       const url = URL.createObjectURL(blob);
-      const a = h('a', { href: url, download: `bazaar-report-${runId.slice(0, 12)}.html`, style: { display: 'none' } });
+      const a = h('a', { href: url, download: filename, style: { display: 'none' } });
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -530,16 +714,32 @@
       ctx.font = '13px "Microsoft YaHei UI", sans-serif';
       ctx.fillText(`大盗扎自建服 · 复盘书导出  |  Run ${rep.runId}  |  ${fmtTime(rep.savedAt) || ''}`, 36, H - 24);
 
-      const blob = await new Promise((resolve, reject) => {
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG 编码失败'))), 'image/png');
-      });
-      const url = URL.createObjectURL(blob);
-      const a = h('a', { href: url, download: `bazaar-day${dayRec.day}-${rep.runId.slice(0, 8)}.png`, style: { display: 'none' } });
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 15000);
-      toast(`第 ${dayRec.day} 天复盘长图 PNG 已导出`);
+      const filename = `bazaar-day${dayRec.day}-${String(rep.runId).slice(0, 8)}.png`;
+      if (hasNativeSaveDownload()) {
+        const dataUrl = canvas.toDataURL('image/png');
+        const commaIdx = dataUrl.indexOf(',');
+        const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+        if (!base64) throw new Error('PNG 编码失败');
+        const res = invokeNativeDownload(filename, 'image/png', base64);
+        toast(
+          res && res.path
+            ? `第 ${dayRec.day} 天复盘长图已保存：${res.path}`
+            : `第 ${dayRec.day} 天复盘长图 PNG 已保存至下载目录`,
+          'ok',
+          5500,
+        );
+      } else {
+        const blob = await new Promise((resolve, reject) => {
+          canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG 编码失败'))), 'image/png');
+        });
+        const url = URL.createObjectURL(blob);
+        const a = h('a', { href: url, download: filename, style: { display: 'none' } });
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 15000);
+        toast(`第 ${dayRec.day} 天复盘长图 PNG 已导出`);
+      }
     } catch (e) {
       showError(e, '导出 PNG 长图失败');
     } finally {
@@ -629,7 +829,7 @@
           h('span', { class: `badge ${st.cls}`, text: `${st.text} · ${rep.victories ?? 0}胜 ${rep.defeats ?? 0}负` }),
           rep.savedAt ? h('span', { class: 'muted', text: fmtTime(rep.savedAt) }) : null),
         h('div', { class: 'btn-row', style: { marginTop: '0' } },
-          h('button', { type: 'button', class: 'btn btn-outline btn-sm', onclick: () => openOfflineHtmlTab(rep.runId) }, '📄 新标签打开离线页'),
+          h('button', { type: 'button', class: 'btn btn-outline btn-sm', onclick: () => openOfflineHtmlTab(rep.runId) }, hasNativeBridge() ? '📄 页内预览离线页' : '📄 新标签打开离线页'),
           h('button', { type: 'button', class: 'btn btn-subtle btn-sm', onclick: () => downloadOfflineHtml(rep.runId) }, '⬇ 下载单文件离线 HTML'),
           dayRec ? h('button', {
             type: 'button', class: 'btn btn-gold btn-sm', disabled: repState.exportingPng,
@@ -748,6 +948,9 @@
       } else if (!repState.listLoaded) {
         loadRunList(null);
       }
+    },
+    onLeave: () => {
+      closeOfflineOverlay();
     },
     onAuthReady: () => {
       repState.listLoaded = false;

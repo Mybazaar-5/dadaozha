@@ -239,6 +239,8 @@ public sealed class CardInstance
     public bool IsFlying { get; set; }
     public bool IsDisabled { get; set; }
     public bool IsDestroyed { get; set; }
+    /// <summary>标记卡牌是否已因变形替换离场（与真实禁用/摧毁区分，避免协议层误发 ECardState.Disabled 触发客户端摧毁特效）。</summary>
+    public bool IsTransformed { get; set; }
     public bool Heated { get; set; }
     public bool Chilled { get; set; }
     /// <summary>D1-P2-01：卡牌是否正在执行施放链路（供 TCardConditionalCardState "Casting" 判定）。</summary>
@@ -2222,6 +2224,7 @@ public sealed class CardInstance
         IsCasting = false;
         IsDisabled = false;
         IsDestroyed = false;
+        IsTransformed = false;
         TimesFiredThisFight = 0;
         CombatCustomFlags.Clear();
         CombatCustomCounters.Clear();
@@ -2364,7 +2367,8 @@ public sealed class CardInstance
         && EffectiveCooldownMs > 0
         && GetAttribute("CooldownDisabled") <= 0
         && !IsDisabled
-        && !IsDestroyed;
+        && !IsDestroyed
+        && !IsTransformed;
 
     public int GetBuyPrice(StandardPricesSettings prices)
         => SafeMath.ToSafeInt(GetAttribute("BuyPrice", prices), 0, SafeMath.DefaultCombatMax);

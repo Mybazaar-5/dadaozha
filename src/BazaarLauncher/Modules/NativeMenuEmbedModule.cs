@@ -18,7 +18,7 @@ namespace BazaarLauncher.Modules;
 /// 原生游戏界面深度嵌入宿主（实现 INativeUiHost，彻底告别割裂浮窗！同时 100% 保留 F8 兜底）：
 ///   锚点一：主大厅模式选择区（PlaymodeSelectionViewComponent / MainMenuBaseView / MainMenuController）
 ///           —— 原生深色鎏金风格的 7 大玩法模式/预设一键直达栏：
-///           「经典官方」「爽玩增强」「无尽爬塔」「跨职业混池」「肉鸽词条/每日挑战」「Boss 车轮战」「沙盒实验室」
+///           「经典官方」「爽玩增强」「极限肉鸽」「无尽爬塔」「跨职业大乱斗」「每日挑战」「肉鸽词条」「Boss 车轮战」「沙盒实验室」
 ///           自动记住上次选择并同步服务端 /custom-rules/me/mode/{id} 或 /preset/{id}；
 ///   锚点二：全局左侧原生导航抽屉（NavigationMenuController + SceneSelectOptionContainer 哨兵 SceneID 9001..9003）
 ///           —— 自然融入「自建工坊 &amp; Mod 中心」「多人社交与观战」「性能监控与诊断」；
@@ -220,16 +220,17 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
 
     private void RegisterBuiltInEntries()
     {
-        // 主大厅 8 大模式与预设直达项（D6-P1-01：拆分「每日挑战」与「肉鸽词条」为独立按钮）
+        // 主大厅玩法模式与预设直达项（取消 MutatorChallenge 硬绑 ExtremeRoguelike，三套核心预设与特殊模式清晰解耦）
         var builtInModes = new[]
         {
             new NativePlaymodeOptionDescriptor { Id = "classic", Title = "经典官方", Subtitle = "1:1 原版平衡", ModeId = "Standard", PresetId = "PureOfficial", Order = 10 },
             new NativePlaymodeOptionDescriptor { Id = "enhanced", Title = "爽玩增强", Subtitle = "高资源快成型", ModeId = "Standard", PresetId = "EnhancedFun", Order = 20 },
+            new NativePlaymodeOptionDescriptor { Id = "extreme", Title = "极限肉鸽", Subtitle = "高压高回报2.0x积分", ModeId = "Standard", PresetId = "ExtremeRoguelike", Order = 25 },
             new NativePlaymodeOptionDescriptor { Id = "endless_tower", Title = "无尽爬塔", Subtitle = "突破10胜冲99层", ModeId = "EndlessTower", PresetId = "PureOfficial", Order = 30 },
-            new NativePlaymodeOptionDescriptor { Id = "cross_hero", Title = "跨职业混池", Subtitle = "8英雄大乱斗", ModeId = "CrossHeroMayhem", PresetId = "PureOfficial", Order = 40 },
+            new NativePlaymodeOptionDescriptor { Id = "cross_hero", Title = "跨职业大乱斗", Subtitle = "全英雄跨界混池", ModeId = "CrossHeroMayhem", PresetId = "PureOfficial", Order = 40 },
             new NativePlaymodeOptionDescriptor { Id = "daily_challenge", Title = "每日挑战", Subtitle = "全服同种子冲榜", ModeId = "DailyChallenge", PresetId = "PureOfficial", Order = 50 },
-            new NativePlaymodeOptionDescriptor { Id = "mutator_challenge", Title = "肉鸽词条", Subtitle = "极限词条自由配", ModeId = "MutatorChallenge", PresetId = "ExtremeRoguelike", Order = 55 },
-            new NativePlaymodeOptionDescriptor { Id = "boss_rush", Title = "Boss车轮战", Subtitle = "10波传奇连战", ModeId = "BossRush", PresetId = "PureOfficial", Order = 60 },
+            new NativePlaymodeOptionDescriptor { Id = "mutator_challenge", Title = "肉鸽词条", Subtitle = "自由搭配最多4条词条", ModeId = "MutatorChallenge", PresetId = "PureOfficial", Order = 55 },
+            new NativePlaymodeOptionDescriptor { Id = "boss_rush", Title = "Boss 车轮战", Subtitle = "10波传奇连战", ModeId = "BossRush", PresetId = "PureOfficial", Order = 60 },
             new NativePlaymodeOptionDescriptor { Id = "sandbox", Title = "沙盒实验室", Subtitle = "无限刷新自由测", ModeId = "SandboxLab", PresetId = "PureOfficial", Order = 70 },
         };
 
@@ -341,8 +342,9 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "mutator_challenge";
         if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "boss_rush";
         if (string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)) return "sandbox";
-        if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "mutator_challenge";
+        if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "extreme";
         if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "enhanced";
+        if (string.Equals(presetId, "Custom", StringComparison.OrdinalIgnoreCase)) return "custom";
         return "classic";
     }
 
@@ -711,7 +713,10 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
                 var lbl = lblGo.AddComponent<TextMeshProUGUI>();
                 if (nativeFont != null) lbl.font = nativeFont;
                 lbl.text = captured.Title;
-                lbl.fontSize = 14f;
+                lbl.fontSize = 13.5f;
+                lbl.enableAutoSizing = true;
+                lbl.fontSizeMin = 10f;
+                lbl.fontSizeMax = 13.5f;
                 lbl.alignment = TextAlignmentOptions.Center;
                 lbl.raycastTarget = false;
                 lbl.textWrappingMode = TextWrappingModes.NoWrap;
@@ -768,12 +773,22 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     {
         if (_embeddedLobbyModeBarGo == null) return;
         var options = GetRegisteredPlaymodeOptions();
-        NativePlaymodeOptionDescriptor active = options.FirstOrDefault(x => string.Equals(x.Id, _selectedQuickModeId, StringComparison.OrdinalIgnoreCase))
-            ?? options.FirstOrDefault();
+        bool isCustomPreset = string.Equals(_selectedQuickModeId, "custom", StringComparison.OrdinalIgnoreCase);
+        NativePlaymodeOptionDescriptor active = isCustomPreset
+            ? null
+            : (options.FirstOrDefault(x => string.Equals(x.Id, _selectedQuickModeId, StringComparison.OrdinalIgnoreCase))
+               ?? options.FirstOrDefault());
 
-        if (_lobbyModeHintText != null && active != null)
+        if (_lobbyModeHintText != null)
         {
-            _lobbyModeHintText.text = $"玩法直达：{active.Title}（{active.Subtitle}）· 点击下方即刻切换并自动记忆";
+            if (isCustomPreset)
+            {
+                _lobbyModeHintText.text = "下局玩法：自定义规则（可在 F8 控制台查看或调整明细）· 切换后下局生效";
+            }
+            else if (active != null)
+            {
+                _lobbyModeHintText.text = $"下局玩法：{active.Title}（{active.Subtitle}）· 切换后下局生效并自动记忆";
+            }
         }
 
         foreach (var kv in _lobbyModeChips)

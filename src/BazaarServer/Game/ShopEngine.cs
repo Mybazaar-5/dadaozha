@@ -2317,6 +2317,11 @@ public sealed class ShopEngine
         bool applySyntheticDiscounts = true,
         int? spawnCountOverride = null)
     {
+        // 问题 6 修复：isReroll == true 时保留刷新前非空 CurrentMaxSelections 与 BaseRerollCost，
+        // 防止 ClearShelf() + ApplySelectionContextRules() 清空多选上限退化为白嫖/死锁，并杜绝刷价光环重复叠价雪球
+        int? preservedMaxSelections = isReroll ? CurrentMaxSelections : null;
+        uint? preservedBaseRerollCost = isReroll ? _run.BaseRerollCost : null;
+
         var events = new List<IGameSimEvent>();
         events.AddRange(ClearShelf());
 
@@ -2326,6 +2331,13 @@ public sealed class ShopEngine
 
         var rules = coreTpl?.SelectionContext?.Rules ?? poolTpl?.SelectionContext?.Rules;
         ApplySelectionContextRules(rules, isMerchant, isReroll);
+        if (isReroll)
+        {
+            if (preservedMaxSelections.HasValue)
+                CurrentMaxSelections = preservedMaxSelections;
+            if (preservedBaseRerollCost.HasValue)
+                _run.BaseRerollCost = preservedBaseRerollCost;
+        }
 
         _run.State = ERunState.Encounter;
         _run.CurrentEncounterId = encounterTemplateId;
@@ -2383,7 +2395,11 @@ public sealed class ShopEngine
             }
             else if (effectiveCustomRules.HasMutator(MutatorCatalog.BloodMarket))
             {
-                _run.FreeFirstShopRerollPending = false;
+                // 特殊模式 #7 修复：血色黑市与 BossRush Hour 1 / 自定义首刷免费并存时保留首次免费标记，首刷不扣血
+                bool hasFreeFirstReroll = (effectiveCustomRules.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
+                    || customMutSummary.FreeFirstShopReroll
+                    || CustomModeFreeFirstShopReroll;
+                _run.FreeFirstShopRerollPending = hasFreeFirstReroll;
                 _run.BaseRerollCost = 0;
                 _run.RerollCost = 0;
                 if (_run.RerollsRemaining == 0)

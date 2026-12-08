@@ -429,8 +429,8 @@ public sealed class ShopSameTierCloverBuybackAndWorkshopTests
     public void PresetModToggle_DisablesHotUnloadsPersistsAcrossRestart_AndWorkshopUiHasToggle()
     {
         var fx = SharedGameDataFixture.Shared;
-        string sampleSrc = Path.Combine(fx.RepoRoot, "mods", "bazaar-chronicles-sample");
-        Assert.True(Directory.Exists(sampleSrc), $"缺少内置示例 Mod 目录: {sampleSrc}");
+        string sampleSrc = Path.Combine(fx.ModsRoot, "bazaar-chronicles-sample");
+        Assert.True(Directory.Exists(sampleSrc), $"缺少测试示例 Mod 夹具目录: {sampleSrc}");
 
         // 严禁写入 C: 盘临时文件，统一落在 E: 仓库测试输出目录下并 finally 清理
         string tempRoot = Path.Combine(fx.RepoRoot, "src", "BazaarCore.Tests", "bin", $"mod_toggle_test_{Guid.NewGuid():N}");

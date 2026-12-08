@@ -29,7 +29,7 @@ import zlib
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_ASSETS_DIR = REPO_ROOT / "mods" / "bazaar-chronicles-sample" / "assets"
+DEFAULT_ASSETS_DIR = REPO_ROOT / "src" / "BazaarCore.Tests" / "TestFixtures" / "mods" / "bazaar-chronicles-sample" / "assets"
 
 ART_SPECS: list[dict[str, Any]] = [
     {

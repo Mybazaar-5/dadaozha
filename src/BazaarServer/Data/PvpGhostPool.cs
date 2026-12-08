@@ -25,6 +25,7 @@ namespace BazaarServer.Data;
 /// </summary>
 public sealed class PvpGhostPool
 {
+    /// <summary>单个 (分区, 天数) 分桶内动态真人镜像的最大保留上限（与静态磁盘/底库镜像彻底解耦，静态盘永不占额、永不被淘汰）。</summary>
     public const int MaxBoardsPerDayBucket = 2500;
     public const string StandardPartition = "standard";
     /// <summary>官方 Jules 厨师炉灶（Heated）插槽效果模板 ID。</summary>
@@ -352,6 +353,7 @@ public sealed class PvpGhostPool
     {
         private GhostIndexEntry[]? _standardAll;
         private GhostIndexEntry[]? _highDayStrongOrMeta;
+        private GhostIndexEntry[]? _lateDay13PlusStrongOrMeta;
         private GhostIndexEntry[]? _allEntries;
 
         public required IReadOnlyDictionary<BucketKey, DayPartitionBucket> Buckets { get; init; }
@@ -373,6 +375,13 @@ public sealed class PvpGhostPool
         {
             get => Volatile.Read(ref _highDayStrongOrMeta) ?? MaterializeHighDayStrongOrMeta();
             init => _highDayStrongOrMeta = value;
+        }
+
+        /// <summary>标准分区所有 Day &gt;= 13 强力/Meta 盘面集合（不设 15 天上限），专供无尽爬塔 Day 16+ 抽底板。</summary>
+        public GhostIndexEntry[] LateDay13PlusStrongOrMeta
+        {
+            get => Volatile.Read(ref _lateDay13PlusStrongOrMeta) ?? MaterializeLateDay13PlusStrongOrMeta();
+            init => _lateDay13PlusStrongOrMeta = value;
         }
 
         public GhostIndexEntry[] AllEntries
@@ -411,13 +420,28 @@ public sealed class PvpGhostPool
             foreach (var (key, bucket) in Buckets)
             {
                 if (string.Equals(key.Partition, StandardPartition, StringComparison.OrdinalIgnoreCase) &&
-                    key.Day is >= 10 and <= 15)
+                    key.Day >= 10)
                 {
                     list.AddRange(bucket.HighPowerBoards.Length > 0 ? bucket.HighPowerBoards : bucket.All);
                 }
             }
             var arr = list.ToArray();
             return Interlocked.CompareExchange(ref _highDayStrongOrMeta, arr, null) ?? arr;
+        }
+
+        private GhostIndexEntry[] MaterializeLateDay13PlusStrongOrMeta()
+        {
+            var list = new List<GhostIndexEntry>();
+            foreach (var (key, bucket) in Buckets)
+            {
+                if (string.Equals(key.Partition, StandardPartition, StringComparison.OrdinalIgnoreCase) &&
+                    key.Day >= 13)
+                {
+                    list.AddRange(bucket.HighPowerBoards.Length > 0 ? bucket.HighPowerBoards : bucket.All);
+                }
+            }
+            var arr = list.ToArray();
+            return Interlocked.CompareExchange(ref _lateDay13PlusStrongOrMeta, arr, null) ?? arr;
         }
 
         private GhostIndexEntry[] MaterializeAllEntries()
@@ -3234,8 +3258,8 @@ public sealed class PvpGhostPool
 
     /// <summary>
     /// 按 <c>(poolPartition, day)</c> 无锁快速匹配对手镜像（零锁竞争，亚毫秒级返回）：
-    /// - 标准模式（<c>partition == "standard"</c>）100% 屏蔽任何非标准/自定义/Mod 镜像；
-    /// - 无尽爬塔 Day 11+ 若同层专属样本不足 5 条，自动基于 Day 10~15 强力镜像按 <see cref="EndlessTowerScaler"/> 升阶附魔强化；
+    /// - 标准模式（<c>partition == "standard"</c>）100% 屏蔽任何非标准/自定义/Mod 镜像，且 Day 16+ 统一聚合全部 <c>Day &gt;= 13</c> 桶 1:1 混抽；
+    /// - 无尽爬塔 Day 11+ 若同层专属样本不足 5 条，Day 11~15 从 <c>Day &gt;= 10</c> 强盘抽底板，Day 16+ 从 <c>Day &gt;= 13</c> 强盘（<c>LateDay13PlusStrongOrMeta</c>）抽底板再按 <see cref="EndlessTowerScaler"/> 相对倍率强化；
     /// - 向后兼容旧 7 参数签名。
     /// </summary>
     public GhostBoard PickOpponent(
@@ -3274,7 +3298,8 @@ public sealed class PvpGhostPool
         int effectiveDay = Math.Max(1, day);
         string targetPartition = NormalizePartition(poolPartition, includeCustomRuleGhosts);
 
-        // 1. 无尽爬塔高层（Day 11+）：优先专属 endless_tower 同层真人池（>=5条），否则由 Day 10~15 Strong/MetaBoss 升阶附魔构造
+        // 1. 无尽爬塔高层（Day 11+）：优先专属 endless_tower 同层真人池（>=5条）；
+        //    不足时 Day 11~15 由 Day >= 10 强盘、Day 16+ 由 Day >= 13 强盘（LateDay13PlusStrongOrMeta，不设 15 天上限）抽底板并升阶附魔构造
         if (string.Equals(targetPartition, "endless_tower", StringComparison.OrdinalIgnoreCase) && effectiveDay > 10)
         {
             if (snap.Buckets.TryGetValue(new BucketKey("endless_tower", effectiveDay), out var endlessBucket)
@@ -3284,8 +3309,20 @@ public sealed class PvpGhostPool
                 if (picked != null) return picked;
             }
 
-            GhostBoard? baseStrong = TryMaterializeRandom(snap.HighDayStrongOrMeta, rng, repo, recentOpponentHeroes)
-                ?? PickStandardBucketOrFallback(snap, Math.Clamp(effectiveDay, 10, 15), playerWins, playerLosses, rng, repo, recentOpponentHeroes);
+            GhostIndexEntry[] strongPool = effectiveDay > 15 && snap.LateDay13PlusStrongOrMeta.Length > 0
+                ? snap.LateDay13PlusStrongOrMeta
+                : snap.HighDayStrongOrMeta;
+            // 兜底直接透传真实 effectiveDay（Day 16+ 自动命中 Day >= 13 合并池）；仅当全标准池完全为空需合成应急底板时保留 10..15 基准天数供相对倍率缩放
+            GhostBoard? baseStrong = TryMaterializeRandom(strongPool, rng, repo, recentOpponentHeroes)
+                ?? PickStandardBucketOrFallback(
+                    snap,
+                    effectiveDay,
+                    playerWins,
+                    playerLosses,
+                    rng,
+                    repo,
+                    recentOpponentHeroes,
+                    fallbackSyntheticDay: Math.Clamp(effectiveDay, 10, 15));
             return BuildScaledEndlessGhost(baseStrong, effectiveDay, rng, repo);
         }
 
@@ -3293,7 +3330,30 @@ public sealed class PvpGhostPool
         if (!string.Equals(targetPartition, StandardPartition, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(targetPartition, "none", StringComparison.OrdinalIgnoreCase))
         {
-            if (snap.Buckets.TryGetValue(new BucketKey(targetPartition, effectiveDay), out var customBucket)
+            if (effectiveDay > 15)
+            {
+                // Day 16+ 一致化：将本分区全部 Day >= 13 样本与标准分区全部 Day >= 13 样本按实际样本量等概率混合
+                int customCount = CountDay13PlusEntries(snap, targetPartition);
+                if (customCount > 0)
+                {
+                    int standardCount = CountDay13PlusEntries(snap, StandardPartition);
+                    int combinedCount = customCount + standardCount;
+                    if (standardCount == 0 || rng.Next(combinedCount) < customCount)
+                    {
+                        var picked = PickFromMergedDay13PlusBuckets(
+                            snap,
+                            targetPartition,
+                            effectiveDay,
+                            playerWins,
+                            playerLosses,
+                            rng,
+                            repo,
+                            recentOpponentHeroes);
+                        if (picked != null) return picked;
+                    }
+                }
+            }
+            else if (snap.Buckets.TryGetValue(new BucketKey(targetPartition, effectiveDay), out var customBucket)
                 && customBucket.All.Length > 0)
             {
                 int customCount = customBucket.All.Length;
@@ -3401,6 +3461,117 @@ public sealed class PvpGhostPool
         return null;
     }
 
+    /// <summary>
+    /// 统计指定分区下全部 <c>Day &gt;= 13</c> 分桶内的镜像样本总数（用于非标准分区在 Day 16+ 与标准终局大池按真实样本量等概率混合）。
+    /// </summary>
+    private static int CountDay13PlusEntries(GhostIndexSnapshot snap, string partition)
+    {
+        int total = 0;
+        foreach (var (key, bucket) in snap.Buckets)
+        {
+            if (key.Day >= 13 && string.Equals(key.Partition, partition, StringComparison.OrdinalIgnoreCase))
+                total += bucket.All.Length;
+        }
+        return total;
+    }
+
+    /// <summary>
+    /// Day 16+ 终局开放池抽取：聚合指定分区下全部 <c>Day &gt;= 13</c> 分桶（涵盖静态 Day 13/14/15/16+ 与本服滚动沉淀的 Day 13+ 真人盘面，不设 15 天上限），
+    /// 按 1:1 盘面等概率混池筛选，沿用战绩分档、英雄防连碰平滑及各盘自身天数中位数血量带评估（避免高天数外推血量挤出 Day 13/14 正常终局盘）。
+    /// </summary>
+    private GhostBoard? PickFromMergedDay13PlusBuckets(
+        GhostIndexSnapshot snap,
+        string partition,
+        int day,
+        int playerWins,
+        int playerLosses,
+        Random rng,
+        GameDataRepository? repo,
+        IReadOnlyList<string>? recentOpponentHeroes)
+    {
+        var day13PlusBuckets = new List<(int Day, DayPartitionBucket Bucket)>();
+        int totalRealCommunityPreferred = 0;
+        int totalAllEntries = 0;
+        foreach (var (key, bucket) in snap.Buckets)
+        {
+            if (key.Day >= 13 && string.Equals(key.Partition, partition, StringComparison.OrdinalIgnoreCase))
+            {
+                day13PlusBuckets.Add((key.Day, bucket));
+                totalRealCommunityPreferred += bucket.RealCommunityPreferred.Length;
+                totalAllEntries += bucket.All.Length;
+            }
+        }
+        if (day13PlusBuckets.Count == 0)
+            return null;
+
+        // 按天数升序固定遍历顺序，保证同种子随机抽样的跨运行确定性
+        day13PlusBuckets.Sort(static (a, b) => a.Day.CompareTo(b.Day));
+
+        bool preferRealCommunity = totalRealCommunityPreferred > 0
+            && (totalRealCommunityPreferred >= 30 || rng.NextDouble() < 0.90);
+
+        string[] preferredBuckets = playerLosses >= playerWins + 2
+            ? ["Weak", "Normal"]
+            : (day >= 3 && playerWins >= day - 1)
+                ? ["Strong", "Normal", "MetaBoss"]
+                : ["Normal", "Strong"];
+
+        int estimatedCapacity = Math.Max(16, preferRealCommunity ? totalRealCommunityPreferred + 32 : totalAllEntries);
+        var tier1 = new List<GhostIndexEntry>(Math.Min(estimatedCapacity, 512));
+        var tier2 = new List<GhostIndexEntry>(Math.Min(estimatedCapacity, 1024));
+        var fallback = new List<GhostIndexEntry>(estimatedCapacity);
+        // preferRealCommunity 为真时 RealCommunityPreferred（!IsPlayerGhost）与 PlayerGhosts（IsPlayerGhost）天然互斥且跨桶 BoardId 全局唯一，免去热路径数千次哈希开销
+        HashSet<string>? seenBoardIds = preferRealCommunity
+            ? null
+            : new HashSet<string>(estimatedCapacity, StringComparer.OrdinalIgnoreCase);
+
+        void ConsiderCandidate(GhostIndexEntry e)
+        {
+            if (seenBoardIds != null && !string.IsNullOrEmpty(e.BoardId) && !seenBoardIds.Add(e.BoardId)) return;
+
+            fallback.Add(e);
+            bool bucketHit = MatchesPowerBucketCode(e.PowerBucketCode, preferredBuckets);
+            int winDiff = Math.Abs(e.Wins - playerWins);
+            if (bucketHit && winDiff <= 1)
+                tier1.Add(e);
+            else if (bucketHit || winDiff <= 2)
+                tier2.Add(e);
+        }
+
+        // 全部 Day >= 13 桶的社区实盘与本服真人镜像汇总到同一候选池，严格按 1:1 盘面等概率混抽
+        for (int bIdx = 0; bIdx < day13PlusBuckets.Count; bIdx++)
+        {
+            var bucket = day13PlusBuckets[bIdx].Bucket;
+            GhostIndexEntry[] staticSource = preferRealCommunity
+                ? bucket.RealCommunityPreferred
+                : (bucket.StaticPreferred.Length > 0 ? bucket.StaticPreferred : bucket.All);
+
+            for (int i = 0; i < staticSource.Length; i++)
+                ConsiderCandidate(staticSource[i]);
+            for (int i = 0; i < bucket.PlayerGhosts.Length; i++)
+                ConsiderCandidate(bucket.PlayerGhosts[i]);
+        }
+
+        if (fallback.Count == 0)
+            return null;
+
+        // 合并 Day >= 13 池时按各盘自身 e.Day 评估中位数血量带宽，绝不用 Day 25 外推血量将 Day 13/14 正常终局盘挤出带宽
+        if (tier1.Count > 0)
+        {
+            var picked = PickByMedianBandDistributionWithDiversity(
+                tier1, day, rng, repo, recentOpponentHeroes, useEntryOwnDayMedian: true);
+            if (picked != null) return picked;
+        }
+        if (tier2.Count > 0)
+        {
+            var picked = PickByMedianBandDistributionWithDiversity(
+                tier2, day, rng, repo, recentOpponentHeroes, useEntryOwnDayMedian: true);
+            if (picked != null) return picked;
+        }
+        return PickByMedianBandDistributionWithDiversity(
+            fallback, day, rng, repo, recentOpponentHeroes, useEntryOwnDayMedian: true);
+    }
+
     private GhostBoard PickStandardBucketOrFallback(
         GhostIndexSnapshot snap,
         int day,
@@ -3408,18 +3579,25 @@ public sealed class PvpGhostPool
         int playerLosses,
         Random rng,
         GameDataRepository? repo,
-        IReadOnlyList<string>? recentOpponentHeroes = null)
+        IReadOnlyList<string>? recentOpponentHeroes = null,
+        int? fallbackSyntheticDay = null)
     {
-        if (snap.Buckets.TryGetValue(new BucketKey(StandardPartition, day), out var exactBucket))
-        {
-            var picked = PickFromBucket(exactBucket, day, playerWins, playerLosses, rng, repo, isStandardPartition: true, recentOpponentHeroes);
-            if (picked != null) return picked;
-        }
-
-        // 若天数超过静态桶上限（如 Day 16+），向前探测最近有样本的标准桶
         if (day > 15)
         {
-            for (int probe = Math.Min(day, 20); probe >= 10; probe--)
+            // Day 16+ 统一进入终局开放池：直接聚合标准分区全部 Day >= 13 桶 1:1 混抽（不设 15 天上限）
+            var mergedPicked = PickFromMergedDay13PlusBuckets(
+                snap,
+                StandardPartition,
+                day,
+                playerWins,
+                playerLosses,
+                rng,
+                repo,
+                recentOpponentHeroes);
+            if (mergedPicked != null) return mergedPicked;
+
+            // 若标准池完全缺少 Day >= 13 合法样本，安全回退至 Day 12..10
+            for (int probe = 12; probe >= 10; probe--)
             {
                 if (snap.Buckets.TryGetValue(new BucketKey(StandardPartition, probe), out var nearBucket))
                 {
@@ -3427,6 +3605,11 @@ public sealed class PvpGhostPool
                     if (picked != null) return picked;
                 }
             }
+        }
+        else if (snap.Buckets.TryGetValue(new BucketKey(StandardPartition, day), out var exactBucket))
+        {
+            var picked = PickFromBucket(exactBucket, day, playerWins, playerLosses, rng, repo, isStandardPartition: true, recentOpponentHeroes);
+            if (picked != null) return picked;
         }
 
         if (day <= 1)
@@ -3445,11 +3628,12 @@ public sealed class PvpGhostPool
         }
         if (eligible.Count > 0)
         {
-            var picked = PickByMedianBandDistributionWithDiversity(eligible, day, rng, repo, recentOpponentHeroes);
+            var picked = PickByMedianBandDistributionWithDiversity(
+                eligible, day, rng, repo, recentOpponentHeroes, useEntryOwnDayMedian: day > 15);
             if (picked != null) return picked;
         }
 
-        return BuildFallbackGhostWithHistory(day, rng, repo, recentOpponentHeroes);
+        return BuildFallbackGhostWithHistory(fallbackSyntheticDay ?? day, rng, repo, recentOpponentHeroes);
     }
 
     private GhostBoard? PickFromBucket(
@@ -3530,7 +3714,8 @@ public sealed class PvpGhostPool
         int day,
         Random rng,
         GameDataRepository? repo,
-        IReadOnlyList<string>? recentOpponentHeroes)
+        IReadOnlyList<string>? recentOpponentHeroes,
+        bool useEntryOwnDayMedian = false)
     {
         if (candidates.Count == 0) return null;
         if (recentOpponentHeroes is { Count: > 0 })
@@ -3538,16 +3723,16 @@ public sealed class PvpGhostPool
             var (bestSmooth, nonConsecutive) = BuildHeroDiversityTiers(candidates, recentOpponentHeroes);
             if (bestSmooth is { Count: > 0 })
             {
-                var picked = PickByMedianBandDistribution(bestSmooth, day, rng, repo);
+                var picked = PickByMedianBandDistribution(bestSmooth, day, rng, repo, useEntryOwnDayMedian);
                 if (picked != null) return picked;
             }
             if (nonConsecutive is { Count: > 0 })
             {
-                var picked = PickByMedianBandDistribution(nonConsecutive, day, rng, repo);
+                var picked = PickByMedianBandDistribution(nonConsecutive, day, rng, repo, useEntryOwnDayMedian);
                 if (picked != null) return picked;
             }
         }
-        return PickByMedianBandDistribution(candidates, day, rng, repo);
+        return PickByMedianBandDistribution(candidates, day, rng, repo, useEntryOwnDayMedian);
     }
 
     private static bool ContainsBucket(string[] buckets, string target)
@@ -3679,13 +3864,14 @@ public sealed class PvpGhostPool
         List<GhostIndexEntry> candidates,
         int day,
         Random rng,
-        GameDataRepository? repo)
+        GameDataRepository? repo,
+        bool useEntryOwnDayMedian = false)
     {
         if (candidates.Count == 0) return null;
-        double median = GetExpectedMedianHealthForDay(day);
-        int normalMin = (int)Math.Round(median * 0.70);
-        int normalMax = (int)Math.Round(median * 1.80);
-        int tailMin = (int)Math.Round(median * 2.20);
+        double fixedMedian = useEntryOwnDayMedian ? 0 : GetExpectedMedianHealthForDay(day);
+        int fixedNormalMin = (int)Math.Round(fixedMedian * 0.70);
+        int fixedNormalMax = (int)Math.Round(fixedMedian * 1.80);
+        int fixedTailMin = (int)Math.Round(fixedMedian * 2.20);
 
         var normalAll = new List<GhostIndexEntry>();
         var ultraTail = new List<GhostIndexEntry>();
@@ -3694,6 +3880,21 @@ public sealed class PvpGhostPool
         for (int i = 0; i < candidates.Count; i++)
         {
             var e = candidates[i];
+            int normalMin, normalMax, tailMin;
+            if (useEntryOwnDayMedian)
+            {
+                double entryMedian = GetExpectedMedianHealthForDay(Math.Max(1, (int)e.Day));
+                normalMin = (int)Math.Round(entryMedian * 0.70);
+                normalMax = (int)Math.Round(entryMedian * 1.80);
+                tailMin = (int)Math.Round(entryMedian * 2.20);
+            }
+            else
+            {
+                normalMin = fixedNormalMin;
+                normalMax = fixedNormalMax;
+                tailMin = fixedTailMin;
+            }
+
             if (e.HealthMax >= normalMin && e.HealthMax <= normalMax)
                 normalAll.Add(e);
             else if (e.HealthMax > tailMin)
@@ -3777,14 +3978,32 @@ public sealed class PvpGhostPool
         }
         list.Add(entry);
         _all.Add(entry);
-        evicted = TrimDayBucketUnlocked(list);
+        // 静态底库镜像永不计入动态配额，仅新写入可淘汰动态真人镜像时才触发单桶配额裁剪（冷启动 O(1) 零扫描）
+        evicted = IsEvictablePlayerEntry(entry) ? TrimDayBucketUnlocked(list) : null;
         return true;
     }
 
+    /// <summary>
+    /// 解耦静态底库与动态真人上限：仅统计并裁剪当前分桶内满足 <see cref="IsEvictablePlayerEntry"/> 的动态真人镜像，
+    /// 超出 <see cref="MaxBoardsPerDayBucket"/> 时按 FIFO 淘汰最老动态真人盘，静态底库盘面永不被占用配额或误淘汰。
+    /// </summary>
     private List<GhostIndexEntry>? TrimDayBucketUnlocked(List<GhostIndexEntry> dayList)
     {
+        if (dayList.Count <= MaxBoardsPerDayBucket)
+            return null;
+
+        int dynamicPlayerCount = 0;
+        for (int i = 0; i < dayList.Count; i++)
+        {
+            if (IsEvictablePlayerEntry(dayList[i]))
+                dynamicPlayerCount++;
+        }
+
+        if (dynamicPlayerCount <= MaxBoardsPerDayBucket)
+            return null;
+
         List<GhostIndexEntry>? evicted = null;
-        while (dayList.Count > MaxBoardsPerDayBucket)
+        while (dynamicPlayerCount > MaxBoardsPerDayBucket)
         {
             int victimIdx = dayList.FindIndex(IsEvictablePlayerEntry);
             if (victimIdx < 0)
@@ -3797,6 +4016,7 @@ public sealed class PvpGhostPool
                 _knownBoardIds.Remove(victim.BoardId);
             evicted ??= new List<GhostIndexEntry>();
             evicted.Add(victim);
+            dynamicPlayerCount--;
         }
         return evicted;
     }
@@ -3916,6 +4136,7 @@ public sealed class PvpGhostPool
         var buckets = new Dictionary<BucketKey, DayPartitionBucket>(_mutableBuckets.Count);
         var standardAll = new List<GhostIndexEntry>();
         var highDayStrong = new List<GhostIndexEntry>();
+        var lateDay13PlusStrong = new List<GhostIndexEntry>();
         int playerCount = 0;
         int customCount = 0;
         int diskCount = 0;
@@ -3928,8 +4149,13 @@ public sealed class PvpGhostPool
             if (string.Equals(key.Partition, StandardPartition, StringComparison.OrdinalIgnoreCase))
             {
                 standardAll.AddRange(bucket.All);
-                if (key.Day is >= 10 and <= 15)
-                    highDayStrong.AddRange(bucket.HighPowerBoards.Length > 0 ? bucket.HighPowerBoards : bucket.All);
+                if (key.Day >= 10)
+                {
+                    var strongOrAll = bucket.HighPowerBoards.Length > 0 ? bucket.HighPowerBoards : bucket.All;
+                    highDayStrong.AddRange(strongOrAll);
+                    if (key.Day >= 13)
+                        lateDay13PlusStrong.AddRange(strongOrAll);
+                }
             }
         }
 
@@ -3949,6 +4175,7 @@ public sealed class PvpGhostPool
             Buckets = buckets.ToFrozenDictionary(),
             StandardAll = standardAll.ToArray(),
             HighDayStrongOrMeta = highDayStrong.ToArray(),
+            LateDay13PlusStrongOrMeta = lateDay13PlusStrong.ToArray(),
             AllEntries = _all.ToArray(),
             BaseByBoardId = byBoardId.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase),
             DynamicByBoardId = null,
@@ -3965,6 +4192,7 @@ public sealed class PvpGhostPool
         Buckets = FrozenDictionary<BucketKey, DayPartitionBucket>.Empty,
         StandardAll = Array.Empty<GhostIndexEntry>(),
         HighDayStrongOrMeta = Array.Empty<GhostIndexEntry>(),
+        LateDay13PlusStrongOrMeta = Array.Empty<GhostIndexEntry>(),
         AllEntries = Array.Empty<GhostIndexEntry>(),
         BaseByBoardId = FrozenDictionary<string, GhostIndexEntry>.Empty,
         DynamicByBoardId = null,

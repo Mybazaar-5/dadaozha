@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Text.Json;
 using BazaarCore.Combat;
 using BazaarCore.Data;
+using BazaarCore.Engine;
 using BazaarCore.Models;
 using BazaarCore.Runtime;
 using BazaarCore.Tests.TestInfrastructure;
@@ -11,6 +13,8 @@ using BazaarGameShared.Infra.Commands;
 using BazaarGameShared.Infra.Messages.GameSimEvents;
 using BazaarServer.Data;
 using BazaarServer.Game;
+using BazaarServer.Storage;
+using Microsoft.Data.Sqlite;
 
 namespace BazaarCore.Tests;
 
@@ -512,5 +516,692 @@ public sealed class PvpGhostPoolGovernanceAndPortraitTests : IClassFixture<Share
         string snapJson = RunSnapshotSerializer.Serialize(run);
         var restored = RunSnapshotSerializer.Deserialize(snapJson, repo);
         Assert.Equal(run.RecentPvpOpponentHeroes, restored.RecentPvpOpponentHeroes);
+    }
+
+    /// <summary>从当前仓库挑选若干不重复合法物品模板，拼装满足 TryIndexUtf8Line 卫生规则的测试盘面物品列表。</summary>
+    private static object[] BuildValidTestGhostItems(GameDataRepository repo, bool full10Slots)
+    {
+        var mediumTpls = repo.CardsById.Values
+            .Where(c => string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                     && c.CardSize == CardSize.Medium
+                     && Guid.TryParse(c.Id, out _))
+            .Take(4)
+            .ToList();
+        var smallTpls = repo.CardsById.Values
+            .Where(c => string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                     && c.CardSize == CardSize.Small
+                     && Guid.TryParse(c.Id, out _))
+            .Take(2)
+            .ToList();
+        Assert.True(mediumTpls.Count >= 4 && smallTpls.Count >= 2, "仓库缺少足够的 Medium/Small 合法测试物品模板");
+
+        if (!full10Slots)
+        {
+            // Day 3 最低总宽度 5（槽位 2..6）
+            return
+            [
+                new { slot = 2, width = 2, templateId = mediumTpls[0].Id, internalName = mediumTpls[0].InternalName, zhName = mediumTpls[0].InternalName, tier = "Bronze" },
+                new { slot = 4, width = 2, templateId = mediumTpls[1].Id, internalName = mediumTpls[1].InternalName, zhName = mediumTpls[1].InternalName, tier = "Bronze" },
+                new { slot = 6, width = 1, templateId = smallTpls[0].Id, internalName = smallTpls[0].InternalName, zhName = smallTpls[0].InternalName, tier = "Bronze" },
+            ];
+        }
+
+        // Day 5+ 满 10 格且零重复模板（4×Medium + 2×Small = 10 格）
+        return
+        [
+            new { slot = 0, width = 2, templateId = mediumTpls[0].Id, internalName = mediumTpls[0].InternalName, zhName = mediumTpls[0].InternalName, tier = "Gold" },
+            new { slot = 2, width = 2, templateId = mediumTpls[1].Id, internalName = mediumTpls[1].InternalName, zhName = mediumTpls[1].InternalName, tier = "Gold" },
+            new { slot = 4, width = 2, templateId = mediumTpls[2].Id, internalName = mediumTpls[2].InternalName, zhName = mediumTpls[2].InternalName, tier = "Gold" },
+            new { slot = 6, width = 2, templateId = mediumTpls[3].Id, internalName = mediumTpls[3].InternalName, zhName = mediumTpls[3].InternalName, tier = "Gold" },
+            new { slot = 8, width = 1, templateId = smallTpls[0].Id, internalName = smallTpls[0].InternalName, zhName = smallTpls[0].InternalName, tier = "Gold" },
+            new { slot = 9, width = 1, templateId = smallTpls[1].Id, internalName = smallTpls[1].InternalName, zhName = smallTpls[1].InternalName, tier = "Gold" },
+        ];
+    }
+
+    private static RunState BuildPlayerRunForGhostRecord(
+        CardTemplate smallTpl,
+        string runId,
+        EHero hero,
+        uint day,
+        int healthMax,
+        int level,
+        uint victories = 1,
+        uint defeats = 1)
+    {
+        var run = new RunState
+        {
+            RunId = runId,
+            Hero = hero,
+            Day = day,
+            Hour = 6,
+            Victories = victories,
+            Defeats = defeats,
+            UnlockedSlots = day >= 4 ? (ushort)1023 : (ushort)510,
+        };
+        run.PlayerAttributes[EPlayerAttributeType.HealthMax] = healthMax;
+        run.PlayerAttributes[EPlayerAttributeType.Health] = healthMax;
+        run.PlayerAttributes[EPlayerAttributeType.Prestige] = 20;
+        run.PlayerAttributes[EPlayerAttributeType.Level] = level;
+
+        var inst = new CardInstance(smallTpl, CardTier.Bronze, null, "itm_" + runId)
+        {
+            StartSlot = 3,
+        };
+        run.Cards[inst.InstanceId] = new RunState.CardEntry
+        {
+            InstanceId = inst.InstanceId,
+            TemplateId = Guid.Parse(smallTpl.Id),
+            Type = ECardType.Item,
+            Size = ECardSize.Small,
+            Tier = ETier.Bronze,
+            Owner = ECombatantId.Player,
+            Section = EInventorySection.Hand,
+            Socket = EContainerSocketId.Socket_3,
+            CoreCard = inst,
+        };
+        return run;
+    }
+
+    /// <summary>
+    /// 验收项 1（指南 3.3）：单日加载 &gt; 3,000 条静态磁盘盘面后，动态真人镜像（含 Day 16/17 真人盘）
+    /// 绝不被 TrimDayBucketUnlocked 秒杀；动态真人超出单桶动态上限后按 FIFO 稳定淘汰且不动静态底库。
+    /// </summary>
+    [Fact]
+    public void DynamicPlayerGhosts_AreNotEvictedWhenStaticBucketExceeds2500_AndEvictFifoAboveCap()
+    {
+        var repo = _fx.Repo;
+        string tempDir = Path.Combine(Path.GetTempPath(), $"bazaar_ghost_decouple_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        Persistence? db = null;
+        try
+        {
+            const int staticCount = 3050;
+            var day3Items = BuildValidTestGhostItems(repo, full10Slots: false);
+            var heroes = HeroNames.PlayableHeroes;
+            var lines = new List<string>(staticCount);
+            for (int i = 0; i < staticCount; i++)
+            {
+                lines.Add(JsonSerializer.Serialize(new
+                {
+                    boardId = $"static_unpruned_d3_{i:D4}",
+                    day = 3,
+                    hero = heroes[i % heroes.Length],
+                    level = 3,
+                    healthMax = 750,
+                    prestige = 20,
+                    wins = 1,
+                    losses = 1,
+                    unlockedSlotsMask = 510,
+                    powerBucket = "Normal",
+                    estimatedWinRate = 0.5,
+                    source = "real_firebazaar",
+                    items = day3Items,
+                    skills = Array.Empty<object>(),
+                }));
+            }
+            File.WriteAllLines(Path.Combine(tempDir, "ghost_pool_balanced.jsonl"), lines);
+
+            var pool = PvpGhostPool.Load(tempDir);
+            Assert.Equal(staticCount, pool.Count);
+            Assert.Equal(staticCount, pool.DiskIndexedCount);
+            Assert.Equal(0, pool.PlayerGhostCount);
+
+            db = new Persistence(Path.Combine(tempDir, "ghosts.db"));
+            var smallTpl = repo.CardsById.Values.First(c =>
+                string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                && c.CardSize == CardSize.Small
+                && Guid.TryParse(c.Id, out _));
+
+            // 1. 静态单日已超过 2500（3050 条），新录同日 Day 3 与高天 Day 16/17 真人盘必须 100% 存活、绝不被秒杀
+            for (int i = 0; i < 10; i++)
+            {
+                var rec = pool.RecordPlayerGhost(BuildPlayerRunForGhostRecord(smallTpl, $"dyn_d3_{i:D4}", EHero.Vanessa, 3, 750, 3), db);
+                Assert.NotNull(rec);
+            }
+            var recD16 = pool.RecordPlayerGhost(BuildPlayerRunForGhostRecord(smallTpl, "dyn_d16_0000", EHero.Mak, 16, 10400, 16, victories: 8, defeats: 7), db);
+            var recD17 = pool.RecordPlayerGhost(BuildPlayerRunForGhostRecord(smallTpl, "dyn_d17_0000", EHero.Pygmalien, 17, 11400, 17, victories: 9, defeats: 7), db);
+            Assert.NotNull(recD16);
+            Assert.NotNull(recD17);
+
+            Assert.Equal(12, pool.PlayerGhostCount);
+            Assert.Equal(staticCount + 12, pool.Count);
+            Assert.NotNull(pool.GetGhostById("player_dyn_d3_0000_d3"));
+            Assert.NotNull(pool.GetGhostById("player_dyn_d16_0000_d16"));
+            Assert.NotNull(pool.GetGhostById("player_dyn_d17_0000_d17"));
+
+            // 2. 继续灌入 Day 3 动态真人至 MaxBoardsPerDayBucket + 25：静态 3050 条纹丝不动，动态按 FIFO 严守 2500 上限
+            int totalDynamicDay3 = PvpGhostPool.MaxBoardsPerDayBucket + 25;
+            for (int i = 10; i < totalDynamicDay3; i++)
+            {
+                var rec = pool.RecordPlayerGhost(BuildPlayerRunForGhostRecord(smallTpl, $"dyn_d3_{i:D4}", EHero.Vanessa, 3, 750, 3), db);
+                Assert.NotNull(rec);
+            }
+
+            Assert.Equal(PvpGhostPool.MaxBoardsPerDayBucket + 2, pool.PlayerGhostCount);
+            Assert.Equal(staticCount + PvpGhostPool.MaxBoardsPerDayBucket + 2, pool.Count);
+            Assert.NotNull(pool.GetGhostById("static_unpruned_d3_0000"));
+            Assert.NotNull(pool.GetGhostById($"static_unpruned_d3_{staticCount - 1:D4}"));
+            Assert.NotNull(pool.GetGhostById("player_dyn_d16_0000_d16"));
+            Assert.NotNull(pool.GetGhostById("player_dyn_d17_0000_d17"));
+
+            // 最老动态盘已被 FIFO 淘汰且可再次录入；最新动态盘仍在池内且去重拒绝
+            Assert.Null(pool.GetGhostById("player_dyn_d3_0000_d3"));
+            Assert.NotNull(pool.GetGhostById($"player_dyn_d3_{totalDynamicDay3 - 1:D4}_d3"));
+            Assert.NotNull(pool.RecordPlayerGhost(BuildPlayerRunForGhostRecord(smallTpl, "dyn_d3_0000", EHero.Vanessa, 3, 750, 3), db));
+            Assert.Equal(PvpGhostPool.MaxBoardsPerDayBucket + 2, pool.PlayerGhostCount);
+            Assert.Equal(staticCount + PvpGhostPool.MaxBoardsPerDayBucket + 2, pool.Count);
+            Assert.Null(pool.RecordPlayerGhost(BuildPlayerRunForGhostRecord(smallTpl, $"dyn_d3_{totalDynamicDay3 - 1:D4}", EHero.Vanessa, 3, 750, 3), db));
+        }
+        finally
+        {
+            db?.Dispose();
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 验收项 2（指南 3.3）：标准局 Day 16+（16/17/20/25）持续从全部 Day &gt;= 13 混抽（含静态 Day 13/14/15/16/18 与本服 Day 17 真人盘，
+    /// 不限 15 天上限、绝不抽到 Day &lt;= 12），且防连续同英雄、英雄轮转平滑与自定义分区混池一致生效。
+    /// </summary>
+    [Fact]
+    public void StandardPool_Day16Plus_DrawsFromAllDay13PlusBuckets_Without15Cap_AndRespectsHeroDiversity()
+    {
+        var repo = _fx.Repo;
+        string tempDir = Path.Combine(Path.GetTempPath(), $"bazaar_ghost_d16plus_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        Persistence? db = null;
+        try
+        {
+            var items10 = BuildValidTestGhostItems(repo, full10Slots: true);
+            var heroes = HeroNames.PlayableHeroes;
+            int[] staticDays = [10, 11, 12, 13, 14, 15, 16, 18];
+            var lines = new List<string>();
+            foreach (int day in staticDays)
+            {
+                for (int hIdx = 0; hIdx < heroes.Length; hIdx++)
+                {
+                    for (int rep = 0; rep < 2; rep++)
+                    {
+                        lines.Add(JsonSerializer.Serialize(new
+                        {
+                            boardId = $"std_d{day:D2}_{heroes[hIdx].ToLowerInvariant()}_{rep}",
+                            day,
+                            hero = heroes[hIdx],
+                            level = day,
+                            healthMax = PvpGhostPool.GetExpectedMedianHealthForDay(day),
+                            prestige = 10,
+                            wins = 8,
+                            losses = 4,
+                            unlockedSlotsMask = 1023,
+                            powerBucket = rep == 0 ? "Normal" : "Strong",
+                            estimatedWinRate = 0.65,
+                            source = "real_firebazaar",
+                            items = items10,
+                            skills = Array.Empty<object>(),
+                        }));
+                    }
+                }
+            }
+            File.WriteAllLines(Path.Combine(tempDir, "ghost_pool_balanced.jsonl"), lines);
+
+            var pool = PvpGhostPool.Load(tempDir);
+            db = new Persistence(Path.Combine(tempDir, "ghosts.db"));
+            var smallTpl = repo.CardsById.Values.First(c =>
+                string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                && c.CardSize == CardSize.Small
+                && Guid.TryParse(c.Id, out _));
+
+            // 额外写入 8 位英雄的本服 Day 17 真人盘，验证实时沉淀的 Day 16+ 真人盘自动汇入终局混抽池
+            foreach (string heroName in heroes)
+            {
+                var hEnum = PvpGhostPool.ParseHero(heroName);
+                var rec = pool.RecordPlayerGhost(
+                    BuildPlayerRunForGhostRecord(smallTpl, $"live_d17_{heroName}", hEnum, 17, PvpGhostPool.GetExpectedMedianHealthForDay(17), 17, victories: 8, defeats: 4),
+                    db);
+                Assert.NotNull(rec);
+            }
+
+            // 1. 对 day = 16, 17, 20, 25 各抽样 300 次：100% 落在 Day >= 13，且 13/14/15/16/17/18 全覆盖
+            int[] queryDays = [16, 17, 20, 25];
+            foreach (int qDay in queryDays)
+            {
+                var rng = new Random(202600 + qDay * 97);
+                var dayHits = new Dictionary<int, int>();
+                for (int i = 0; i < 300; i++)
+                {
+                    var picked = pool.PickOpponent(
+                        qDay,
+                        playerWins: 8,
+                        playerLosses: 4,
+                        rng,
+                        repo,
+                        includeCustomRuleGhosts: false,
+                        poolPartition: PvpGhostPool.StandardPartition);
+
+                    Assert.True(picked.Day >= 13, $"Day {qDay} 匹配误抽到 Day <= 12 盘面: {picked.BoardId} (Day={picked.Day})");
+                    dayHits[picked.Day] = dayHits.GetValueOrDefault(picked.Day, 0) + 1;
+                }
+
+                Assert.False(dayHits.Keys.Any(d => d <= 12), $"Day {qDay} 抽样泄漏低天数桶");
+                foreach (int expectedDay in new[] { 13, 14, 15, 16, 18 })
+                {
+                    Assert.True(dayHits.GetValueOrDefault(expectedDay, 0) >= 10,
+                        $"Day {qDay} 抽样未充分覆盖 Day {expectedDay}（实际命中={dayHits.GetValueOrDefault(expectedDay, 0)}）");
+                }
+                Assert.True(dayHits.GetValueOrDefault(17, 0) >= 5,
+                    $"Day {qDay} 抽样未充分覆盖本服 Day 17 真人盘（实际命中={dayHits.GetValueOrDefault(17, 0)}）");
+            }
+
+            // 2. Day 16..23 连续 8 天带英雄历史抽样：防连续同英雄且 8 位英雄平滑轮转
+            for (int runIdx = 0; runIdx < 20; runIdx++)
+            {
+                var rng = new Random(8800 + runIdx * 31);
+                var history = new List<string>();
+                for (int d = 16; d <= 23; d++)
+                {
+                    var picked = pool.PickOpponent(
+                        d,
+                        playerWins: 8,
+                        playerLosses: 4,
+                        rng,
+                        repo,
+                        includeCustomRuleGhosts: false,
+                        poolPartition: PvpGhostPool.StandardPartition,
+                        recentOpponentHeroes: history);
+
+                    Assert.True(picked.Day >= 13);
+                    string hero = PvpGhostPool.ParseHero(picked.Hero).ToString();
+                    if (history.Count > 0)
+                        Assert.NotEqual(history[^1], hero);
+                    history.Add(hero);
+                }
+                Assert.Equal(8, history.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+            }
+
+            // 3. 非标准分区（custom）在 Day 16+ 仅有少量自录盘面时，按真实样本量与标准 Day >= 13 池混合，不被少量自录盘垄断
+            for (int i = 0; i < 2; i++)
+            {
+                var customRec = pool.RecordPlayerGhost(
+                    BuildPlayerRunForGhostRecord(smallTpl, $"custom_d16_{i}", EHero.Jules, 16, 10400, 16, victories: 8, defeats: 4),
+                    db,
+                    isCustomRule: true,
+                    poolPartition: "custom");
+                Assert.NotNull(customRec);
+            }
+            var customRng = new Random(4242);
+            int stdFromCustom = 0;
+            for (int i = 0; i < 100; i++)
+            {
+                var picked = pool.PickOpponent(
+                    20,
+                    playerWins: 8,
+                    playerLosses: 4,
+                    customRng,
+                    repo,
+                    includeCustomRuleGhosts: true,
+                    poolPartition: "custom");
+                Assert.True(picked.Day >= 13);
+                if (string.Equals(picked.PoolPartition, PvpGhostPool.StandardPartition, StringComparison.OrdinalIgnoreCase))
+                    stdFromCustom++;
+            }
+            Assert.True(stdFromCustom >= 80, $"少量 custom Day 16 盘不应垄断终局抽池（标准盘命中={stdFromCustom}/100）");
+        }
+        finally
+        {
+            db?.Dispose();
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 验收项 3（指南 3.3）：标准局 Day 16 在 Hour 6 预览分别锁定 Day 13 (HP=3100) 与 Day 18 (HP=90000) 镜像后，
+    /// 进入 PvP 战斗保持完全同一 BoardId 与英雄、绝不因 15 天钳制或错误血量上限校验被丢弃重抽。
+    /// </summary>
+    [Fact]
+    public void Day16Plus_PreviewLockedGhost_Day13LowHpAndDay18HighHp_MatchesCombatWithoutReroll()
+    {
+        var repo = _fx.Repo;
+        var cardPool = _fx.Pool;
+        var levelUps = _fx.LevelUps;
+        var mode = _fx.Mode;
+
+        // 先断言血量边界契约：Day 13 HP=3100 合法（但低于 Day 15 下界 3500）；Day 18 HP=90000 合法（但高于 Day 15 上界 80000）
+        Assert.True(Persistence.IsSaneGhostForDay(13, 3100));
+        Assert.True(Persistence.IsSaneGhostForDay(18, 90000));
+        Assert.False(Persistence.IsSaneGhostForDay(15, 90000));
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"bazaar_ghost_preview_lock_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 构造纯 Dooley Day 15 干扰池：若预览或开战发生重抽换人，英雄会立即变成 Dooley 从而被断言捕获
+            var items10 = BuildValidTestGhostItems(repo, full10Slots: true);
+            File.WriteAllLines(Path.Combine(tempDir, "ghost_pool_balanced.jsonl"),
+            [
+                JsonSerializer.Serialize(new
+                {
+                    boardId = "distractor_dooley_d15_01",
+                    day = 15,
+                    hero = "Dooley",
+                    level = 15,
+                    healthMax = 9400,
+                    prestige = 10,
+                    wins = 8,
+                    losses = 6,
+                    unlockedSlotsMask = 1023,
+                    powerBucket = "Normal",
+                    estimatedWinRate = 0.5,
+                    source = "real_firebazaar",
+                    items = items10,
+                    skills = Array.Empty<object>(),
+                }),
+            ]);
+            var ghosts = PvpGhostPool.Load(tempDir);
+
+            var smallTpl = repo.CardsById.Values.First(c =>
+                string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                && c.CardSize == CardSize.Small
+                && Guid.TryParse(c.Id, out _));
+
+            void AssertLockedGhostPersistsIntoCombat(PvpGhostPool.GhostBoard lockedGhost, EHero expectedHero)
+            {
+                Assert.True(PvpGhostPool.IsSaneGhostForDay(lockedGhost, lockedGhost.Day));
+
+                var run = new RunState
+                {
+                    RunId = "d16_lock_" + Guid.NewGuid().ToString("N")[..8],
+                    GameModeId = cardPool.DefaultGameModeId,
+                    Hero = EHero.Vanessa,
+                    PlayMode = EPlayMode.Unranked,
+                    RngSeed = 202616,
+                };
+                var engine = new RunEngine(run, cardPool, _fx.CreateMonstersCopy(), levelUps, mode, repo, ghosts);
+                engine.StartRun();
+
+                run.SetBasePlayerAttribute(EPlayerAttributeType.HealthMax, 50000);
+                run.SetBasePlayerAttribute(EPlayerAttributeType.Health, 50000);
+                run.SetBasePlayerAttribute(EPlayerAttributeType.Prestige, 50);
+
+                Assert.Null(engine.Handle(new CheatCommand { Args = ["day", "16"] }).Error);
+                Assert.Null(engine.Handle(new CheatCommand { Args = ["hour", "6"] }).Error);
+
+                // 锁定待检验的 Day 13 低血 / Day 18 高血镜像，再发 Hour 6 预览与进战指令
+                run.PendingPvpGhost = lockedGhost;
+                Assert.Null(engine.Handle(new CheatCommand { Args = ["deal"] }).Error);
+
+                Assert.NotNull(run.PendingPvpGhost);
+                Assert.Equal(lockedGhost.BoardId, run.PendingPvpGhost!.BoardId);
+                Assert.NotNull(run.CurrentPvpOpponent);
+                Assert.Equal(expectedHero, run.CurrentPvpOpponent!.Hero);
+                string previewAccId = run.CurrentPvpOpponent.PlayerLoadout?.accountId ?? "";
+                Assert.Contains(lockedGhost.BoardId, previewAccId, StringComparison.Ordinal);
+
+                var pvpCard = run.SelectionSet
+                    .Select(id => run.Cards[id])
+                    .First(c => c.Type == ECardType.PvpEncounter);
+                var pvpOut = engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(pvpCard.InstanceId) });
+                Assert.Null(pvpOut.Error);
+                Assert.NotNull(pvpOut.CombatSpawnSim);
+
+                var combatOpp = pvpOut.CombatSpawnSim!.CurrentState!.PvpOpponent;
+                Assert.NotNull(combatOpp);
+                Assert.Equal(expectedHero, combatOpp!.Hero);
+                Assert.Equal(previewAccId, combatOpp.PlayerLoadout?.accountId);
+                Assert.Contains(lockedGhost.BoardId, combatOpp.PlayerLoadout?.accountId ?? "", StringComparison.Ordinal);
+            }
+
+            var ghostDay13LowHp = new PvpGhostPool.GhostBoard
+            {
+                BoardId = "locked_d13_hp3100_mak",
+                Day = 13,
+                Hero = HeroNames.Mak,
+                Level = 13,
+                HealthMax = 3100,
+                Prestige = 10,
+                Wins = 7,
+                Losses = 5,
+                UnlockedSlotsMask = 1023,
+                PowerBucket = "Normal",
+                Source = "real_firebazaar",
+                IsCustomRule = false,
+                PoolPartition = PvpGhostPool.StandardPartition,
+                Items = [new PvpGhostPool.GhostItem { Slot = 0, Width = 1, TemplateId = smallTpl.Id, InternalName = smallTpl.InternalName, Tier = "Gold" }],
+                Skills = [],
+            };
+            var ghostDay18HighHp = new PvpGhostPool.GhostBoard
+            {
+                BoardId = "locked_d18_hp90000_pyg",
+                Day = 18,
+                Hero = HeroNames.Pygmalien,
+                Level = 18,
+                HealthMax = 90000,
+                Prestige = 10,
+                Wins = 9,
+                Losses = 8,
+                UnlockedSlotsMask = 1023,
+                PowerBucket = "Strong",
+                Source = "real_firebazaar",
+                IsCustomRule = false,
+                PoolPartition = PvpGhostPool.StandardPartition,
+                Items = [new PvpGhostPool.GhostItem { Slot = 0, Width = 1, TemplateId = smallTpl.Id, InternalName = smallTpl.InternalName, Tier = "Diamond" }],
+                Skills = [],
+            };
+
+            AssertLockedGhostPersistsIntoCombat(ghostDay13LowHp, EHero.Mak);
+            AssertLockedGhostPersistsIntoCombat(ghostDay18HighHp, EHero.Pygmalien);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 验收项 4（指南 3.3）：无尽爬塔 Day 16/20/30 同层真人不足 5 条时，底板全部来自 Day &gt;= 13 强盘（含 Day 16+ 强盘、
+    /// 不截断在 &lt;= 15），TargetDay == day，且 SourceDay &gt;= TargetDay 时相对倍率恒为 1.0x 绝无双重放大。
+    /// </summary>
+    [Fact]
+    public void EndlessTower_Day16Plus_DrawsFromLateDay13PlusStrongOrMeta_AndNoDoubleScalingWhenSourceGeTarget()
+    {
+        var repo = _fx.Repo;
+        string tempDir = Path.Combine(Path.GetTempPath(), $"bazaar_ghost_endless_d16_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var items10 = BuildValidTestGhostItems(repo, full10Slots: true);
+            var heroes = HeroNames.PlayableHeroes;
+            int[] seedDays = [10, 11, 12, 13, 14, 15, 16, 18, 20];
+            var lines = new List<string>();
+            foreach (int day in seedDays)
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    lines.Add(JsonSerializer.Serialize(new
+                    {
+                        boardId = $"endless_src_d{day:D2}_{i}",
+                        day,
+                        hero = heroes[(day + i) % heroes.Length],
+                        level = day,
+                        healthMax = PvpGhostPool.GetExpectedMedianHealthForDay(day),
+                        prestige = 12,
+                        wins = 9,
+                        losses = 3,
+                        unlockedSlotsMask = 1023,
+                        powerBucket = i % 2 == 0 ? "Strong" : "MetaBoss",
+                        estimatedWinRate = 0.80,
+                        source = "real_firebazaar",
+                        items = items10,
+                        skills = Array.Empty<object>(),
+                    }));
+                }
+            }
+            File.WriteAllLines(Path.Combine(tempDir, "ghost_pool_balanced.jsonl"), lines);
+
+            var pool = PvpGhostPool.Load(tempDir);
+            var endlessRules = CustomRunRuleSet.CreatePreset(EGameModePreset.PureOfficial, ESpecialModeId.EndlessTower);
+
+            foreach (int targetDay in new[] { 16, 20, 30 })
+            {
+                var rng = new Random(7700 + targetDay * 53);
+                var sourceDayHits = new Dictionary<int, int>();
+                int sourceGeTargetCount = 0;
+
+                for (int i = 0; i < 150; i++)
+                {
+                    var picked = pool.PickOpponent(
+                        targetDay,
+                        playerWins: 10,
+                        playerLosses: 0,
+                        rng,
+                        repo,
+                        includeCustomRuleGhosts: true,
+                        poolPartition: "endless_tower");
+
+                    Assert.Equal(targetDay, picked.Day);
+                    Assert.Equal(targetDay, picked.EffectiveTargetDay);
+                    Assert.True(picked.EffectiveSourceDay >= 13,
+                        $"无尽爬塔 Day {targetDay} 底板必须来自 Day >= 13，实际 SourceDay={picked.EffectiveSourceDay} ({picked.BoardId})");
+
+                    sourceDayHits[picked.EffectiveSourceDay] = sourceDayHits.GetValueOrDefault(picked.EffectiveSourceDay, 0) + 1;
+
+                    var rel = EndlessTowerScaler.ComputeRelativeScaling(
+                        picked.EffectiveSourceDay, picked.EffectiveTargetDay, endlessRules.EndlessMaxDay);
+                    var mods = CombatModifiers.FromRulesAndDay(
+                        endlessRules,
+                        day: targetDay,
+                        isBossRush: false,
+                        isPve: false,
+                        bossRushWave: 0,
+                        isSymmetricHumanPvp: false,
+                        endlessGhostSourceDay: picked.EffectiveSourceDay);
+
+                    if (picked.EffectiveSourceDay >= picked.EffectiveTargetDay)
+                    {
+                        sourceGeTargetCount++;
+                        Assert.Equal(1.0, rel.HealthMultiplier, 6);
+                        Assert.Equal(1.0, rel.OffenseMultiplier, 6);
+                        Assert.Equal(0.0, rel.CooldownReductionPct, 6);
+                        Assert.Equal(1.0, mods.HealthMultiplierP2, 6);
+                        Assert.Equal(1.0, mods.OffenseMultiplierP2, 6);
+                        Assert.Equal(0.0, mods.CooldownReductionP2Pct, 6);
+                    }
+                    else
+                    {
+                        var fullTarget = EndlessTowerScaler.Compute(targetDay, endlessRules.EndlessMaxDay);
+                        Assert.True(rel.HealthMultiplier > 1.0 && rel.HealthMultiplier < fullTarget.EnemyHealthMultiplier);
+                        Assert.Equal(rel.HealthMultiplier, mods.HealthMultiplierP2, 4);
+                    }
+                }
+
+                Assert.True(sourceDayHits.Keys.Any(d => d is >= 13 and <= 15),
+                    $"无尽爬塔 Day {targetDay} 应包含 Day 13~15 底板");
+                Assert.True(sourceDayHits.Keys.Any(d => d >= 16),
+                    $"无尽爬塔 Day {targetDay} 不应截断在 <= 15，应命中 Day 16+ 强盘");
+                if (targetDay == 16)
+                {
+                    Assert.True(sourceGeTargetCount > 0, "无尽爬塔 Day 16 应至少命中一次 SourceDay >= 16 的 1.0x 底板");
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 验收项 5（指南 3.3）：全量池冷启加载 &lt; 2s、纯磁盘偏移索引 + 有界 LRU、Day 16+ 平均 PickOpponent 耗时 &lt; 1ms，
+    /// 且在现库 dist/data/ghost_pool_balanced.jsonl 上充分覆盖 Day 13/14/15 终局大池而非卡死 Day 15 单桶。
+    /// </summary>
+    [Fact]
+    public void FullGhostPool_ColdLoadAndDay16PlusPickOpponent_MeetsPerformanceAndDay13PlusCoverage()
+    {
+        var repo = _fx.Repo;
+        string dataDir = LocateDistDataDir();
+
+        var swLoad = Stopwatch.StartNew();
+        var pool = PvpGhostPool.Load(dataDir);
+        swLoad.Stop();
+
+        Assert.True(pool.Count >= 25000, $"全量池加载数量异常: {pool.Count}");
+        Assert.Equal(pool.Count, pool.DiskIndexedCount);
+        Assert.True(swLoad.ElapsedMilliseconds < 2000, $"全量池冷启加载超预算: {swLoad.ElapsedMilliseconds}ms >= 2000ms");
+
+        var rng = new Random(20261208);
+        int[] queryDays = [16, 17, 20, 25];
+
+        // 预热 JIT 与文件句柄
+        for (int w = 0; w < 5; w++)
+        {
+            _ = pool.PickOpponent(16, playerWins: 8, playerLosses: 4, rng, repo, includeCustomRuleGhosts: false, poolPartition: PvpGhostPool.StandardPartition);
+        }
+
+        const int sampleCount = 200;
+        var dayHits = new Dictionary<int, int>();
+        var swPickCold = Stopwatch.StartNew();
+        for (int i = 0; i < sampleCount; i++)
+        {
+            int qDay = queryDays[i % queryDays.Length];
+            var picked = pool.PickOpponent(
+                qDay,
+                playerWins: 8,
+                playerLosses: 4,
+                rng,
+                repo,
+                includeCustomRuleGhosts: false,
+                poolPartition: PvpGhostPool.StandardPartition);
+
+            Assert.True(picked.Day >= 13, $"真实全量库 Day {qDay} 误抽到 Day <= 12: {picked.BoardId} (Day={picked.Day})");
+            dayHits[picked.Day] = dayHits.GetValueOrDefault(picked.Day, 0) + 1;
+        }
+        swPickCold.Stop();
+
+        double coldAvgPickMs = swPickCold.Elapsed.TotalMilliseconds / sampleCount;
+        Assert.True(coldAvgPickMs < 5.0, $"Day 16+ PickOpponent 含冷盘反序列化平均耗时超预算: {coldAvgPickMs:F3}ms >= 5.0ms");
+        Assert.True(pool.CachedMaterializedCount <= pool.LruCapacity);
+        Assert.True(dayHits.GetValueOrDefault(13, 0) > 0, "真实全量库 Day 16+ 应覆盖 Day 13 盘面");
+        Assert.True(dayHits.GetValueOrDefault(14, 0) > 0, "真实全量库 Day 16+ 应覆盖 Day 14 盘面");
+        Assert.True(dayHits.GetValueOrDefault(15, 0) > 0, "真实全量库 Day 16+ 应覆盖 Day 15 盘面");
+
+        // 同种子热缓存复抽：验证 LRU 命中且常规 Day 16+ PickOpponent 耗时稳定 < 1ms
+        long hitsBeforeWarm = pool.LruHitCount;
+        var warmRng = new Random(20261208);
+        for (int w = 0; w < 5; w++)
+        {
+            _ = pool.PickOpponent(16, playerWins: 8, playerLosses: 4, warmRng, repo, includeCustomRuleGhosts: false, poolPartition: PvpGhostPool.StandardPartition);
+        }
+        var swPickWarm = Stopwatch.StartNew();
+        for (int i = 0; i < sampleCount; i++)
+        {
+            int qDay = queryDays[i % queryDays.Length];
+            var picked = pool.PickOpponent(
+                qDay,
+                playerWins: 8,
+                playerLosses: 4,
+                warmRng,
+                repo,
+                includeCustomRuleGhosts: false,
+                poolPartition: PvpGhostPool.StandardPartition);
+            Assert.True(picked.Day >= 13);
+        }
+        swPickWarm.Stop();
+
+        double warmAvgPickMs = swPickWarm.Elapsed.TotalMilliseconds / sampleCount;
+        Assert.True(pool.LruHitCount > hitsBeforeWarm, "复抽应命中热点 LRU 缓存");
+        Assert.True(warmAvgPickMs < 1.0, $"Day 16+ PickOpponent 热路径平均耗时超预算: {warmAvgPickMs:F3}ms >= 1.0ms");
     }
 }

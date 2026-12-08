@@ -264,7 +264,8 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             }
             else if (source is "ghost" or "pvp")
             {
-                int targetDay = Math.Clamp(req.GhostDay ?? (int)run.Day, 1, 15);
+                // 放开 15 天上限，支持沙盒直接测试 Day 16+ 聚合 Day >= 13 终局匹配池
+                int targetDay = Math.Max(1, req.GhostDay ?? (int)run.Day);
                 var ghost = _ghosts.PickOpponent(
                     targetDay,
                     (int)run.Victories,

@@ -1429,23 +1429,58 @@ public sealed class PureNativeFusionServerTests
         var r1Spawn = Assert.IsType<NetMessageGameSim>(r1Agg.Messages[0]);
         var r1Combat = Assert.IsType<NetMessageCombatSim>(r1Agg.Messages[1]);
         var r1Despawn = Assert.IsType<NetMessageGameSim>(r1Agg.Messages[2]);
-        Assert.Contains(r1Spawn.Data.Events.OfType<GameSimEventStateTransitioned>(), e => e.ToState == ERunState.PVPCombat);
+
+        // 回归守卫（3D 竞技场 Bug #4）：对齐 RunEngine 官方 PvP 生命周期，防止第 1 轮头像僵尸滞留遮挡第 2 轮
+        Assert.Contains(r1Spawn.Data.Events.OfType<GameSimEventCardPurchased>(),
+            p => p.InstanceId == round1Dealt.InstanceId && p.LeftSocketId == null);
+        Assert.DoesNotContain(r1Spawn.Data.Events.OfType<GameSimEventCardDisposed>(),
+            d => d.InstanceId == round1Dealt.InstanceId);
+        Assert.True(r1Spawn.Data.Cards.ContainsKey(round1Dealt.InstanceId));
+        var r1EncPlacement = r1Spawn.Data.Cards[round1Dealt.InstanceId].Placement;
+        Assert.NotNull(r1EncPlacement);
+        Assert.Null(r1EncPlacement!.Owner);
+        Assert.Null(r1EncPlacement.Section);
+        Assert.Null(r1EncPlacement.Socket);
+        Assert.Empty(r1Spawn.Data.CurrentState!.SelectionSet);
+        Assert.Equal(round1Dealt.TemplateId, r1Spawn.Data.CurrentState.CurrentEncounterId);
+        Assert.Contains(r1Spawn.Data.Events.OfType<GameSimEventStateTransitioned>(),
+            e => e.ToState == ERunState.PVPCombat && e.CurrentEncounterId == round1Dealt.TemplateId);
+
         Assert.NotNull(r1Combat.Data);
+
+        Assert.Contains(r1Despawn.Data.Events.OfType<GameSimEventCardDisposed>(),
+            d => d.InstanceId == round1Dealt.InstanceId);
+        Assert.False(r1Despawn.Data.Cards.ContainsKey(round1Dealt.InstanceId));
         var round2Dealt = r1Despawn.Data.Events.OfType<GameSimEventCardDealt>()
             .FirstOrDefault(e => e.Type == ECardType.PvpEncounter);
         Assert.NotNull(round2Dealt);
-        Assert.Contains(r1Despawn.Data.Events.OfType<GameSimEventStateTransitioned>(), e => e.ToState == ERunState.Choice);
+        Assert.NotEqual(round1Dealt.InstanceId, round2Dealt!.InstanceId);
+        Assert.Null(r1Despawn.Data.CurrentState!.CurrentEncounterId);
+        Assert.Equal([round2Dealt.InstanceId], r1Despawn.Data.CurrentState.SelectionSet);
+        Assert.Equal(EHero.Pygmalien, r1Despawn.Data.CurrentState.PvpOpponent?.Hero);
+        Assert.Contains(r1Despawn.Data.Events.OfType<GameSimEventStateTransitioned>(),
+            e => e.ToState == ERunState.Choice && e.CurrentEncounterId == null);
 
         // Step 5: 第 2 场 SelectEncounterCommand -> 标准三段包 + 终局事件 + 自动清理 ArenaSessionStore
         var (r2Status, _, r2Msg) = await srv.SendCommandAsync(
             bearer, arenaSid, ridAfterR1,
-            new SelectEncounterCommand { InstanceId = new InstanceId(round2Dealt!.InstanceId) });
+            new SelectEncounterCommand { InstanceId = new InstanceId(round2Dealt.InstanceId) });
         Assert.Equal(HttpStatusCode.OK, r2Status);
         var r2Agg = Assert.IsType<NetMessageAggregate>(r2Msg);
         Assert.Equal(3, r2Agg.Messages.Count);
-        Assert.IsType<NetMessageGameSim>(r2Agg.Messages[0]);
+        var r2Spawn = Assert.IsType<NetMessageGameSim>(r2Agg.Messages[0]);
         Assert.IsType<NetMessageCombatSim>(r2Agg.Messages[1]);
         var r2Despawn = Assert.IsType<NetMessageGameSim>(r2Agg.Messages[2]);
+        Assert.Contains(r2Spawn.Data.Events.OfType<GameSimEventCardPurchased>(),
+            p => p.InstanceId == round2Dealt.InstanceId && p.LeftSocketId == null);
+        Assert.DoesNotContain(r2Spawn.Data.Events.OfType<GameSimEventCardDisposed>(),
+            d => d.InstanceId == round2Dealt.InstanceId);
+        Assert.True(r2Spawn.Data.Cards.ContainsKey(round2Dealt.InstanceId));
+        Assert.Contains(r2Spawn.Data.Events.OfType<GameSimEventStateTransitioned>(),
+            e => e.ToState == ERunState.PVPCombat && e.CurrentEncounterId == round2Dealt.TemplateId);
+        Assert.Contains(r2Despawn.Data.Events.OfType<GameSimEventCardDisposed>(),
+            d => d.InstanceId == round2Dealt.InstanceId);
+        Assert.False(r2Despawn.Data.Cards.ContainsKey(round2Dealt.InstanceId));
         var runCompleted = Assert.Single(r2Despawn.Data.Events.OfType<GameSimEventRunCompleted>());
         Assert.Equal(0, runCompleted.Rewards.XpEarned);
         Assert.Equal(0, runCompleted.Rewards.ChestCount);
