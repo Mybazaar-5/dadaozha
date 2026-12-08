@@ -52,6 +52,12 @@ public sealed class DatasetGenOptions
     /// <summary>若设置则进入真实社区数据导入模式，读取该 JSON/JSONL 路径。</summary>
     public string? ImportRealPath { get; set; }
 
+    /// <summary>若设置则进入 PvP 镜像零双计 PermanentAdd 校准模式，读取含 _observedAttrs 的输入 JSONL 路径。</summary>
+    public string? CalibrateGhostsInputPath { get; set; }
+
+    /// <summary>PvP 镜像校准模式输出 JSONL 路径（与 --calibrate-ghosts 配套使用）。</summary>
+    public string? CalibrateGhostsOutputPath { get; set; }
+
     /// <summary>是否严格要求卡牌具备官方简体中文名称。</summary>
     public bool RequireOfficialZh { get; set; } = true;
 
@@ -119,6 +125,12 @@ public sealed class DatasetGenOptions
                 case "--import-real" when i + 1 < args.Length:
                     opts.ImportRealPath = args[++i];
                     break;
+                case "--calibrate-ghosts" when i + 1 < args.Length:
+                    opts.CalibrateGhostsInputPath = args[++i];
+                    break;
+                case "--calibrate-out" when i + 1 < args.Length:
+                    opts.CalibrateGhostsOutputPath = args[++i];
+                    break;
                 case "--allow-non-zh":
                     opts.RequireOfficialZh = false;
                     break;
@@ -137,6 +149,7 @@ public sealed class DatasetGenOptions
         sb.AppendLine("用法:");
         sb.AppendLine("  BazaarDatasetGen [选项]");
         sb.AppendLine("  BazaarDatasetGen --import-real <json/jsonl路径> [--out <目录>] [--data <db路径>]");
+        sb.AppendLine("  BazaarDatasetGen --calibrate-ghosts <输入jsonl> --calibrate-out <输出jsonl> [--data <GameData.db>] [--threads <N>]");
         sb.AppendLine("选项:");
         sb.AppendLine("  --tournament-size <N>   淘汰赛规模（默认 24000）");
         sb.AppendLine("  --runs / --target-runs <N>  精选完整 Run 数量（默认 12000）");
@@ -152,6 +165,8 @@ public sealed class DatasetGenOptions
         sb.AppendLine("  --zh <路径>             自定义 zh-CN.bytes 路径");
         sb.AppendLine("  --compass <路径>        指定外部天梯统计源四层真值蒸馏包 compass_distilled.json");
         sb.AppendLine("  --import-real <路径>    导入外部脱敏社区玩家数据 JSON/JSONL 至 SQLite");
+        sb.AppendLine("  --calibrate-ghosts <路径>  对含 _observedAttrs 的 PvP 镜像 JSONL 执行 AuraEngine 零双计 PermanentAdd 校准");
+        sb.AppendLine("  --calibrate-out <路径>     镜像校准输出 JSONL 路径（与 --calibrate-ghosts 配套）");
         sb.AppendLine("  --allow-non-zh          允许缺少官方中文名的卡牌（仅调试用）");
         return sb.ToString();
     }

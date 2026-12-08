@@ -1887,9 +1887,17 @@ internal sealed partial class CustomGameplayUI
             });
         NativeUguiFactory.SetLayout(btnClean.Root, minW: 110f, prefW: 118f, minH: 30f);
 
-        var btnExport = _ui.CreateButton("BtnExportDiag", presetRow.transform, "一键导出诊断报告", 12.5f,
+        var btnExport = _ui.CreateButton("BtnExportDiag", presetRow.transform, "一键打包诊断包", 12.5f,
             NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, ExportDiagnosticReportToDisk, NativeUguiFactory.ColGold);
-        NativeUguiFactory.SetLayout(btnExport.Root, minW: 136f, prefW: 146f, minH: 30f);
+        NativeUguiFactory.SetLayout(btnExport.Root, minW: 126f, prefW: 134f, minH: 30f);
+
+        // 仅当存在外置预设云服（hub-presets.json）时展示远端手动上报按钮，开源无预设态优雅隐藏
+        if (PcDiagnosticsBundler.HasPresetRemoteReportTarget())
+        {
+            var btnUploadDiag = _ui.CreateButton("BtnUploadDiag", presetRow.transform, "手动上报诊断包", 12.5f,
+                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, UploadDiagnosticReportToServer);
+            NativeUguiFactory.SetLayout(btnUploadDiag.Root, minW: 122f, prefW: 130f, minH: 30f);
+        }
 
         // 原有运行时 Harmony 性能优化独立开关
         _ui.CreateText("OptsTitle", perfCard.transform, "运行时 Harmony 性能优化开关（全部实时生效、可安全降级）", 14f, NativeUguiFactory.ColGold, FontStyles.Bold);
@@ -2101,43 +2109,22 @@ internal sealed partial class CustomGameplayUI
 
     private void ExportDiagnosticReportToDisk()
     {
-        try
+        SetStatus("正在按需采集 GPU/Unity 异常环/BepInEx 尾部报错与服务端诊断快照...", false);
+        PcDiagnosticsBundler.ExportBundleToDiskAsync((ok, msg) =>
         {
-            string cfgDir = BepInEx.Paths.ConfigPath ?? AppDomain.CurrentDomain.BaseDirectory;
-            string outPath = Path.Combine(cfgDir, "bazaar_diag_report.txt");
-            var sb = new StringBuilder(2048);
-            sb.AppendLine("=== BazaarModKit 客户端诊断报告 ===");
-            sb.AppendLine($"生成时间 (UTC): {DateTime.UtcNow:O}");
-            sb.AppendLine($"服务器地址: {NameAuth.GetServerBaseUrl()}");
-            sb.AppendLine($"玩家身份: {NameAuth.CurrentUsername} ({NameAuth.CurrentAccountId})");
+            SetStatus(msg, !ok);
+            ShowToastBanner(ok ? "脱敏 PC 诊断包已导出并复制剪贴板" : msg, isError: !ok);
+        });
+    }
 
-            var perf = PerfOptimizerModule.Instance?.GetLatestSnapshot();
-            if (perf != null)
-            {
-                sb.AppendLine($"性能摘要: FPS={perf.Fps}, 1%Low={perf.OnePercentLowFps}, FrameMs={perf.FrameTimeMs}, HeapMB={perf.ManagedHeapMb}, PingMs={perf.PingMs}, Profile={perf.ActiveProfile}");
-                sb.AppendLine($"自定义贴图缓存: Count={perf.CachedCustomTextures}, VRAM={perf.CachedCustomTextureVramMb}MB");
-            }
-            sb.AppendLine($"云端防火墙统计: Allowed={CloudGuard.AllowedCount}, Blocked={CloudGuard.BlockedExternalCount}");
-            sb.AppendLine($"四层汉化词典: Revision={LocalizationOverlayModule.Instance?.OverlayRevision}, Entries={LocalizationOverlayModule.Instance?.OverlayEntryCount}");
-            sb.AppendLine();
-            sb.AppendLine("--- 模块健康与 Harmony 补丁明细 ---");
-            foreach (var m in BazaarLauncherPlugin.Host?.GetHealthSnapshots() ?? Array.Empty<ModHealthSnapshot>())
-            {
-                sb.AppendLine($"[{m.Category}] {m.ModId} ({m.Name}) | State={m.State} | Enabled={m.Enabled} | LoadMs={m.LoadDurationMs} | Patch={m.PatchSucceeded}/{m.PatchAttempted} (Degraded={m.PatchDegraded}) | Faults={m.FaultCount} | Err={m.LastError}");
-                foreach (var note in m.DiagnosticNotes)
-                {
-                    sb.AppendLine($"    {note}");
-                }
-            }
-
-            File.WriteAllText(outPath, sb.ToString(), new UTF8Encoding(false));
-            SetStatus($"诊断报告已导出至：{outPath}", false);
-            ShowToastBanner("诊断报告导出成功：BepInEx/config/bazaar_diag_report.txt");
-        }
-        catch (Exception ex)
+    private void UploadDiagnosticReportToServer()
+    {
+        SetStatus("正在打包脱敏 PC 诊断包并手动上报至服务端...", false);
+        PcDiagnosticsBundler.UploadBundleReportAsync((ok, msg) =>
         {
-            SetStatus("导出诊断报告失败：" + ex.Message, true);
-        }
+            SetStatus(msg, !ok);
+            ShowToastBanner(msg, isError: !ok);
+        });
     }
 
     private static string FormatLifecycleStateZh(ModLifecycleState state) => state switch

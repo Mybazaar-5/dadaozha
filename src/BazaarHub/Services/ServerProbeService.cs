@@ -7,7 +7,8 @@ namespace BazaarHub.Services;
 
 /// <summary>
 /// 服务器健康与延迟探测服务。
-/// 优先请求 /api/ping?ts=... 获取精确延迟、在线人数与版本，同时联动 /healthz 确保兼容旧版服务端。
+/// 优先请求 /api/ping?ts=... 获取精确延迟、在线人数与版本；返回 200 OK 且健康时直接跳过冗余 /healthz（消除双倍 RTT），
+/// 仅在 /api/ping 不可用或未就绪时回退探测 /healthz 以兼容旧版服务端。
 /// </summary>
 public sealed class ServerProbeService : IDisposable
 {
@@ -90,47 +91,50 @@ public sealed class ServerProbeService : IDisposable
             // /api/ping 不可用时回退 /healthz
         }
 
-        // 2. 探测 /healthz（确认服务健康）
-        bool healthzOk = false;
+        // 2. 仅当 /api/ping 不可用或返回异常时回退探测 /healthz（/api/ping 已 200 OK 时直接跳过，消除双倍 RTT）
+        bool healthzOk = pingOk;
         string? lastError = null;
-        var healthSw = Stopwatch.StartNew();
-        try
+        if (!pingOk)
         {
-            using var resp = await _http.GetAsync($"{normalized}/healthz", cancellationToken);
-            healthSw.Stop();
-
-            if (resp.IsSuccessStatusCode)
+            var healthSw = Stopwatch.StartNew();
+            try
             {
-                if (latencyMs < 0)
-                {
-                    latencyMs = Math.Max(1, healthSw.ElapsedMilliseconds);
-                }
+                using var resp = await _http.GetAsync($"{normalized}/healthz", cancellationToken);
+                healthSw.Stop();
 
-                string body = await resp.Content.ReadAsStringAsync(cancellationToken);
-                if (!string.IsNullOrWhiteSpace(body))
+                if (resp.IsSuccessStatusCode)
                 {
-                    using JsonDocument doc = JsonDocument.Parse(body);
-                    JsonElement root = doc.RootElement;
-                    healthzOk = !root.TryGetProperty("ok", out JsonElement okProp) || okProp.ValueKind != JsonValueKind.False;
-                    uptimeSec ??= TryGetLong(root, "uptime") ?? TryGetLong(root, "uptimeSec");
+                    if (latencyMs < 0)
+                    {
+                        latencyMs = Math.Max(1, healthSw.ElapsedMilliseconds);
+                    }
+
+                    string body = await resp.Content.ReadAsStringAsync(cancellationToken);
+                    if (!string.IsNullOrWhiteSpace(body))
+                    {
+                        using JsonDocument doc = JsonDocument.Parse(body);
+                        JsonElement root = doc.RootElement;
+                        healthzOk = !root.TryGetProperty("ok", out JsonElement okProp) || okProp.ValueKind != JsonValueKind.False;
+                        uptimeSec ??= TryGetLong(root, "uptime") ?? TryGetLong(root, "uptimeSec");
+                    }
+                    else
+                    {
+                        healthzOk = true;
+                    }
                 }
                 else
                 {
-                    healthzOk = true;
+                    lastError = $"HTTP {(int)resp.StatusCode}";
                 }
             }
-            else
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                lastError = $"HTTP {(int)resp.StatusCode}";
+                throw;
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            lastError = ex.Message;
+            catch (Exception ex)
+            {
+                lastError = ex.Message;
+            }
         }
 
         bool isOnline = pingOk || healthzOk;

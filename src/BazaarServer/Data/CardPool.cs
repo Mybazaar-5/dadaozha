@@ -237,6 +237,11 @@ public sealed class CardPool
         public GuidOnlyHourlyEncounterCatalog? GuidOnlyCatalog { get; set; }
         public ConcurrentDictionary<string, List<CardTemplate>> HourlyEncountersCache { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, List<CardTemplate>> HeroTakeoverCache { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, CardTemplate[]> ValidByTypeCache { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, CardTemplate[]> ShopItemsCache { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, CardTemplate[]> EncountersCache { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, CardTemplate[]> SkillsCache { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public CardTemplate[]? CrossHeroPlayableItemsCache { get; set; }
     }
 
     private volatile PoolSnapshot _snap = new()
@@ -1209,11 +1214,37 @@ public sealed class CardPool
     public CardTemplate? GetIfAssetValid(string id)
         => IsAssetValid(id) ? Get(id) : null;
 
-    /// <summary>按类型查询卡牌（若启用资产白名单则自动过滤无本地资产卡牌）。</summary>
+    /// <summary>按类型查询卡牌（若启用资产白名单则自动过滤无本地资产卡牌，按 PoolSnapshot 缓存为不可变数组）。</summary>
     public IEnumerable<CardTemplate> OfType(string type)
+        => OfTypeSnapshot(type);
+
+    /// <summary>按类型返回不可变快照数组（零重复白名单过滤与 LINQ 分配）。</summary>
+    public IReadOnlyList<CardTemplate> OfTypeSnapshot(string type)
     {
-        if (!_snap.ByType.TryGetValue(type, out var list)) return Enumerable.Empty<CardTemplate>();
-        return WhitelistEnabled ? list.Where(t => IsAssetValid(t.Id)) : list;
+        var snap = _snap;
+        if (!snap.ByType.TryGetValue(type, out var list))
+            return Array.Empty<CardTemplate>();
+        if (!WhitelistEnabled)
+            return list;
+        return snap.ValidByTypeCache.GetOrAdd(type, _ =>
+            list.Where(t => IsAssetValid(t.Id)).ToArray());
+    }
+
+    /// <summary>
+    /// 返回商店可售物品池的不可变快照（零拷贝只读视图，随 PoolSnapshot 自动失效）。
+    /// </summary>
+    public IReadOnlyList<CardTemplate> ShopItemsSnapshot(string hero, bool includeCommon = false)
+    {
+        var snap = _snap;
+        string cacheKey = includeCommon ? $"{hero}|1" : $"{hero}|0";
+        return snap.ShopItemsCache.GetOrAdd(cacheKey, _ =>
+            OfTypeSnapshot("Item")
+                .Where(t => IsPlayerSpawnable(t, allowGuidOnly: false))
+                .Where(t => t.Heroes.Contains(hero, StringComparer.OrdinalIgnoreCase)
+                         || (includeCommon && t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase))
+                         || (t.IsCustomModCard && t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase)
+                             && !t.Tags.Contains("Loot", StringComparer.OrdinalIgnoreCase)))
+                .ToArray());
     }
 
     /// <summary>
@@ -1222,20 +1253,23 @@ public sealed class CardPool
     /// 仅当 <paramref name="includeCommon"/> 为 true 时才显式放行纯 Common 中立池。
     /// </summary>
     public List<CardTemplate> ShopItems(string hero, bool includeCommon = false)
-        => OfType("Item")
-            .Where(t => IsPlayerSpawnable(t, allowGuidOnly: false))
-            .Where(t => t.Heroes.Contains(hero, StringComparer.OrdinalIgnoreCase)
-                     || (includeCommon && t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase))
-                     || (t.IsCustomModCard && t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase)
-                         && !t.Tags.Contains("Loot", StringComparer.OrdinalIgnoreCase)))
-            .ToList();
+        => new List<CardTemplate>(ShopItemsSnapshot(hero, includeCommon));
+
+    /// <summary>返回指定英雄+类型遭遇池的不可变快照（零拷贝只读视图）。</summary>
+    public IReadOnlyList<CardTemplate> EncountersSnapshot(string hero, string kind)
+    {
+        var snap = _snap;
+        string cacheKey = $"{hero}|{kind}";
+        return snap.EncountersCache.GetOrAdd(cacheKey, _ =>
+            OfTypeSnapshot(kind)
+                .Where(t => IsPlayerSpawnable(t, allowGuidOnly: true))
+                .Where(t => t.Heroes.Contains(hero, StringComparer.OrdinalIgnoreCase) || t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase))
+                .ToArray());
+    }
 
     /// <summary>遭遇池：EventEncounter / CombatEncounter / PedestalEncounter（自动过滤缺失资产/Never/未汉化卡）。</summary>
     public List<CardTemplate> Encounters(string hero, string kind)
-        => OfType(kind)
-            .Where(t => IsPlayerSpawnable(t, allowGuidOnly: true))
-            .Where(t => t.Heroes.Contains(hero, StringComparer.OrdinalIgnoreCase) || t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase))
-            .ToList();
+        => new List<CardTemplate>(EncountersSnapshot(hero, kind));
 
     /// <summary>
     /// 每小时随机可抽取的常规遭遇池：仅包含 SpawningEligibility=Always、通过资产白名单与中文词库校验、
@@ -1337,13 +1371,22 @@ public sealed class CardPool
     /// 而 Heroes==["Common"] 的 124 张活跃技能中 123 张为野怪专属技能；
     /// P0-23：默认隔离原版 Common 野怪技能，但始终放行通用自定义 Mod 技能（IsCustomModCard &amp;&amp; Common 或 IsUniversalCustomSkill）。
     /// </summary>
+    /// <summary>返回技能池的不可变快照（零拷贝只读视图）。</summary>
+    public IReadOnlyList<CardTemplate> SkillsSnapshot(string hero, bool includeMonsterCommon = false)
+    {
+        var snap = _snap;
+        string cacheKey = includeMonsterCommon ? $"{hero}|1" : $"{hero}|0";
+        return snap.SkillsCache.GetOrAdd(cacheKey, _ =>
+            OfTypeSnapshot("Skill")
+                .Where(t => IsPlayerSpawnable(t, allowGuidOnly: false))
+                .Where(t => t.Heroes.Contains(hero, StringComparer.OrdinalIgnoreCase)
+                         || t.IsUniversalCustomSkill
+                         || ((includeMonsterCommon || t.IsCustomModCard) && t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase)))
+                .ToArray());
+    }
+
     public List<CardTemplate> Skills(string hero, bool includeMonsterCommon = false)
-        => OfType("Skill")
-            .Where(t => IsPlayerSpawnable(t, allowGuidOnly: false))
-            .Where(t => t.Heroes.Contains(hero, StringComparer.OrdinalIgnoreCase)
-                     || t.IsUniversalCustomSkill
-                     || ((includeMonsterCommon || t.IsCustomModCard) && t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase)))
-            .ToList();
+        => new List<CardTemplate>(SkillsSnapshot(hero, includeMonsterCommon));
 
     // ── 抽样 ────────────────────────────────────────────────────────────────
 
@@ -1736,15 +1779,28 @@ public sealed class CardPool
         Random? rngOverride = null)
     {
         bool isCrossHero = rules?.SpecialModeId == ESpecialModeId.CrossHeroMayhem;
-        List<CardTemplate> ownHeroPool = ShopItems(hero);
-        List<CardTemplate> crossHeroPool = isCrossHero
-            ? OfType("Item")
-                .Where(t => IsPlayerSpawnable(t, allowGuidOnly: false))
-                .Where(t => t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)))
-                .ToList()
-            : ownHeroPool;
+        IReadOnlyList<CardTemplate> ownHeroPool = ShopItemsSnapshot(hero);
+        IReadOnlyList<CardTemplate> crossHeroPool;
+        if (isCrossHero)
+        {
+            var snap = _snap;
+            var cachedCross = snap.CrossHeroPlayableItemsCache;
+            if (cachedCross == null)
+            {
+                cachedCross = OfTypeSnapshot("Item")
+                    .Where(t => IsPlayerSpawnable(t, allowGuidOnly: false))
+                    .Where(t => t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)))
+                    .ToArray();
+                snap.CrossHeroPlayableItemsCache = cachedCross;
+            }
+            crossHeroPool = cachedCross;
+        }
+        else
+        {
+            crossHeroPool = ownHeroPool;
+        }
         // D6-P1-13：拆分互斥的非本英雄池，确保 CrossHeroOwnHeroBias 精确控制本英雄 vs 他英雄抽签比例（与 SpawnQueryEngine:403-420 语义一致）
-        List<CardTemplate> otherHeroPool = isCrossHero
+        IReadOnlyList<CardTemplate> otherHeroPool = isCrossHero
             ? crossHeroPool.Where(t => !t.Heroes.Contains(hero, StringComparer.OrdinalIgnoreCase)).ToList()
             : ownHeroPool;
 
@@ -1786,8 +1842,8 @@ public sealed class CardPool
             }
 
             // D6-P1-13：跨职业混池模式按 ownBias 在互斥的 ownHeroPool / otherHeroPool 之间精确分流
-            List<CardTemplate> activePool;
-            List<CardTemplate> fallbackPool;
+            IReadOnlyList<CardTemplate> activePool;
+            IReadOnlyList<CardTemplate> fallbackPool;
             if (isCrossHero)
             {
                 bool pickOwn = ownHeroPool.Count > 0 && (otherHeroPool.Count == 0 || (ownBias > 0.0 && rng.NextDouble() < ownBias));

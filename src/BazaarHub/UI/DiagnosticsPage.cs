@@ -22,6 +22,8 @@ public sealed class DiagnosticsPage : UserControl
     private readonly StatusPill _pillLogCount;
     private readonly RichTextBox _logBox;
     private readonly GoldButton _btnExportZip;
+    private readonly GoldButton _btnCopyBundle;
+    private readonly GoldButton _btnUploadBundle;
     private readonly List<string> _logBuffer = new();
 
     public event Action? OpenGameDirRequested;
@@ -29,6 +31,8 @@ public sealed class DiagnosticsPage : UserControl
     public event Action? OpenUnityLogDirRequested;
     public event Action? NetworkTestRequested;
     public event Action? ExportDiagnosticsRequested;
+    public event Action? CopyCompactBundleRequested;
+    public event Action? UploadDiagnosticsRequested;
 
     public DiagnosticsPage()
     {
@@ -137,9 +141,15 @@ public sealed class DiagnosticsPage : UserControl
         var btnCopyLogs = new GoldButton { Text = "复制全部日志", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Copy, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
         btnCopyLogs.Click += (_, _) => CopyLogsToClipboard();
 
+        _btnCopyBundle = new GoldButton { Text = "复制精简诊断包", Variant = GoldButtonVariant.OutlineGold, Icon = HubIconKind.Copy, Size = new Size(146, 32), Margin = new Padding(0, 2, 8, 2) };
+        _btnCopyBundle.Click += (_, _) => CopyCompactBundleRequested?.Invoke();
+
+        _btnUploadBundle = new GoldButton { Text = "手动上报诊断包", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Diagnostics, Size = new Size(146, 32), Margin = new Padding(0, 2, 8, 2) };
+        _btnUploadBundle.Click += (_, _) => UploadDiagnosticsRequested?.Invoke();
+
         var btnClear = new GoldButton { Text = "清空视图", Variant = GoldButtonVariant.Ghost, Size = new Size(88, 32), Margin = new Padding(0, 2, 0, 2) };
 
-        flow.Controls.AddRange(new Control[] { btnNetTest, btnOpenGame, btnOpenBep, btnOpenUnity, btnCopyLogs, btnClear });
+        flow.Controls.AddRange(new Control[] { btnNetTest, btnOpenGame, btnOpenBep, btnOpenUnity, btnCopyLogs, _btnCopyBundle, _btnUploadBundle, btnClear });
         barCard.Controls.Add(flow);
         root.Controls.Add(barCard, 0, 2);
 
@@ -275,6 +285,17 @@ public sealed class DiagnosticsPage : UserControl
     {
         _btnExportZip.Enabled = !busy;
         _btnExportZip.Text = busy ? "正在打包诊断 ZIP..." : "导出排错诊断包 (ZIP)";
+        _btnCopyBundle.Enabled = !busy;
+        _btnUploadBundle.Enabled = !busy;
+    }
+
+    /// <summary>
+    /// 控制「手动上报诊断包」按钮可见性：仅当存在外置预设云服（hub-presets.json）时展示，
+    /// 开源无预设态优雅隐藏，避免引导玩家触发必然降级的远端上报。
+    /// </summary>
+    public void SetRemoteUploadAvailable(bool available)
+    {
+        _btnUploadBundle.Visible = available;
     }
 
     public void AppendLog(string message)

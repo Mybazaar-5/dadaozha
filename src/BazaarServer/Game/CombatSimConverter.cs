@@ -55,6 +55,9 @@ public static class CombatSimConverter
         public EEnchantmentType? CurrentEnchantment { get; set; }
         /// <summary>战前权威基线属性快照（P1-04：用于末帧对比删除战中动态新增键与复原临时修改键）。</summary>
         public Dictionary<ECardAttributeType, int> InitialAttributes { get; } = new();
+        /// <summary>战前权威基线标签/隐藏标签快照（#92：用于末帧清除战中临时附魔/光环残留的 Tags/HiddenTags 残影）。</summary>
+        public HashSet<ECardTag> InitialTags { get; } = new();
+        public HashSet<EHiddenTag> InitialHiddenTags { get; } = new();
         /// <summary>战中已同步的任务进度等持久属性键（防止无 PostCombatPermanentSync 合成场景误清）。</summary>
         public HashSet<ECardAttributeType> RuntimePersistentAttributes { get; } = new();
         /// <summary>标识该渲染状态是否源自战中动态变形新产物。</summary>
@@ -733,6 +736,7 @@ public static class CombatSimConverter
         if (cardEntryByCoreId.Count == 0) return;
 
         var persistentAttrsByCardId = BuildPostCombatPersistentAttributesMap(result, repo, opponentCardsByInstanceId, cardEntryByCoreId);
+        var persistentTagCardIds = BuildPostCombatPersistentTagCardIds(result);
         var visited = new HashSet<CardRenderState>(ReferenceEqualityComparer.Instance);
 
         foreach (var state in cardEntryByCoreId.Values)
@@ -863,9 +867,66 @@ public static class CombatSimConverter
                 }
             }
 
+            // Step 4：#92 清除战中临时附魔/光环残留的 Tags / HiddenTags 残影（如 Fiery -> Burn、Dive Weights -> Aquatic），
+            // 仅对未发生永久/当日/本小时附魔、升阶、额外标签或任务完成的卡牌还原至战前基线；
+            // 严禁在此处发射 CombatSimEventCardEnchanted(IsReverted=true)（官方客户端 SoundEventListener 会误播附魔音效，附魔还原统一由战后 DespawnMessage 的 GameSimEventCardEnchanted(IsReverted=true) 承担）。
+            bool hasPersistentTagChange =
+                persistentTagCardIds.Contains(entry.InstanceId) ||
+                (entry.CoreCard != null && persistentTagCardIds.Contains(entry.CoreCard.InstanceId));
+            if (!hasPersistentTagChange)
+            {
+                if (!state.PrevTags.SetEquals(state.InitialTags))
+                {
+                    cu ??= new CombatSimCardUpdate { CardInstanceId = cardId };
+                    cu.Tags = new HashSet<ECardTag>(state.InitialTags);
+                    state.PrevTags.Clear();
+                    foreach (var t in state.InitialTags) state.PrevTags.Add(t);
+                    hasUpdate = true;
+                }
+                if (!state.PrevHiddenTags.SetEquals(state.InitialHiddenTags))
+                {
+                    cu ??= new CombatSimCardUpdate { CardInstanceId = cardId };
+                    cu.HiddenTags = new HashSet<EHiddenTag>(state.InitialHiddenTags);
+                    state.PrevHiddenTags.Clear();
+                    foreach (var ht in state.InitialHiddenTags) state.PrevHiddenTags.Add(ht);
+                    hasUpdate = true;
+                }
+            }
+
             if (hasUpdate && cu != null)
                 targetFrame.CardUpdates[cardId] = cu;
         }
+    }
+
+    private static HashSet<string> BuildPostCombatPersistentTagCardIds(CombatResult result)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        void Collect(PostCombatPermanentSyncResult? sync)
+        {
+            if (sync?.UpdatedCards == null) return;
+            for (int i = 0; i < sync.UpdatedCards.Count; i++)
+            {
+                var d = sync.UpdatedCards[i];
+                if (!d.EnchantmentChanged && !d.DayEnchantmentChanged && !d.HourEnchantmentChanged &&
+                    !d.TierChanged && d.AddedExtraTags.Count == 0 && d.NewlyCompletedQuests.Count == 0)
+                    continue;
+                if (!string.IsNullOrEmpty(d.InstanceId))
+                {
+                    ids.Add(d.InstanceId);
+                    if (d.InstanceId.StartsWith("opp_", StringComparison.Ordinal))
+                        ids.Add(d.InstanceId[4..]);
+                }
+                if (d.SourceCard != null && !string.IsNullOrEmpty(d.SourceCard.InstanceId))
+                {
+                    ids.Add(d.SourceCard.InstanceId);
+                    if (d.SourceCard.InstanceId.StartsWith("opp_", StringComparison.Ordinal))
+                        ids.Add(d.SourceCard.InstanceId[4..]);
+                }
+            }
+        }
+        Collect(result.PostCombatPermanentSync);
+        Collect(result.PostCombatPermanentSyncP2);
+        return ids;
     }
 
     /// <summary>
@@ -1215,6 +1276,8 @@ public static class CombatSimConverter
                     PopulateParsedEnumSet(tpl.Heroes, state.PrevHeroes);
                 }
             }
+            foreach (var t in state.PrevTags) state.InitialTags.Add(t);
+            foreach (var ht in state.PrevHiddenTags) state.InitialHiddenTags.Add(ht);
 
             map[e.InstanceId] = state;
             if (e.CoreCard != null)

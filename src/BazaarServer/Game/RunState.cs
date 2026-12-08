@@ -117,6 +117,18 @@ public sealed class RunState
     [System.Text.Json.Serialization.JsonIgnore]
     public int VisualBindingsRevision { get; set; }
 
+    private long _stateVersion = 1;
+
+    /// <summary>
+    /// 无锁单调递增状态版本号（所有 /commands、/sessions、沙盒修改、投降/终局、规则更新后统一递增）。
+    /// 供军师 SSE 无锁 O(1) 快速判脏，彻底替代 400ms 全盘面深拷贝与抢占 session.Gate。
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long StateVersion => Volatile.Read(ref _stateVersion);
+
+    /// <summary>无锁单调递增对局状态版本号并返回最新版本号。</summary>
+    public long BumpStateVersion() => Interlocked.Increment(ref _stateVersion);
+
     /// <summary>
     /// 当前/最近一场战斗中敌方瞬态卡牌（含 PvP 幽灵/锦标赛对手/自定义野怪的物品与技能）的自定义模板映射（InstanceId -> CustomCardId）。
     /// 供 /api/mods/active-bindings 实时下发对手的自定义贴图、中文文案、详情预览与计数器，并在战后保留以支持复盘界面。
@@ -2420,7 +2432,8 @@ public sealed class RunState
     public List<IGameSimEvent> SyncEntryFromCoreCardAndDiff(
         CardEntry? entry,
         StandardPricesSettings? prices = null,
-        bool emitAuraRefreshEvent = true)
+        bool emitAuraRefreshEvent = true,
+        bool treatEnchantmentChangeAsRevert = false)
     {
         var events = new List<IGameSimEvent>();
         if (entry?.CoreCard == null) return events;
@@ -2431,7 +2444,8 @@ public sealed class RunState
             CustomRules,
             SelectionRules?.SelectionIsFree ?? false,
             events,
-            out bool needsUiCardRefresh);
+            out bool needsUiCardRefresh,
+            treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert);
 
         if (emitAuraRefreshEvent && needsUiCardRefresh && entry.Type == ECardType.Item)
         {
@@ -2464,7 +2478,8 @@ public sealed class RunState
         IEnumerable<CardEntry>? entries = null,
         HashSet<string>? dirtyCardIds = null,
         bool emitSyntheticRefreshEvent = true,
-        IReadOnlySet<string>? alreadyCoveredByRealAuraIds = null)
+        IReadOnlySet<string>? alreadyCoveredByRealAuraIds = null,
+        bool treatEnchantmentChangeAsRevert = false)
     {
         var events = new List<IGameSimEvent>();
         var refreshTargets = new HashSet<IEffectTarget>();
@@ -2479,7 +2494,8 @@ public sealed class RunState
                 CustomRules,
                 SelectionRules?.SelectionIsFree ?? false,
                 events,
-                out bool needsUiCardRefresh);
+                out bool needsUiCardRefresh,
+                treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert);
             if (needsUiCardRefresh)
             {
                 dirtyCardIds?.Add(entry.InstanceId);
@@ -2511,7 +2527,8 @@ public sealed class RunState
         CustomRunRuleSet? customRules,
         bool selectionIsFree,
         List<IGameSimEvent> events,
-        out bool needsUiCardRefresh)
+        out bool needsUiCardRefresh,
+        bool treatEnchantmentChangeAsRevert = false)
     {
         needsUiCardRefresh = false;
         var core = entry.CoreCard;
@@ -2538,7 +2555,8 @@ public sealed class RunState
         bool isEnchantmentReverted = false;
         if (enchantmentChanged)
         {
-            isEnchantmentReverted = entry.Enchantment.HasValue && !newEnch.HasValue;
+            // #92：跨小时/跨日临时附魔到期回退（含原永久附魔 A 被临时附魔 B 覆写后回退 B -> A）显式置 IsReverted=true，避免重播 3 秒附魔动画
+            isEnchantmentReverted = treatEnchantmentChangeAsRevert || (entry.Enchantment.HasValue && !newEnch.HasValue);
             entry.Enchantment = newEnch;
             events.Add(new GameSimEventCardEnchanted
             {

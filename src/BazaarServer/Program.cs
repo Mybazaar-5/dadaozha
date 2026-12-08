@@ -37,6 +37,7 @@ builder.Services.AddSingleton<PlayerRuleStore>(sp =>
         sp.GetRequiredService<ServerModHost>()));
 builder.Services.AddSingleton<SessionStore>();
 builder.Services.AddSingleton<BazaarServer.Tournament.LobbyStore>();
+builder.Services.AddSingleton<DiagnosticsRingBuffer>();
 
 // 性能优化（Wave 3B）：共享单次 GameData.db + zh-CN.bytes 加载，彻底消灭启动期 5 次重复 SQLite 解析与 21.5MB 过期 cards.json 读取
 string dataRoot = ResolveDataRoot();
@@ -283,13 +284,27 @@ catch (Exception ex) { Console.WriteLine("[startup] LoadAllFromDb failed: " + ex
 BazaarStaticDataPipeline.UseBazaarRoutePrefixStrip(app);
 app.UseRouting();
 
+var diagnosticsRing = app.Services.GetRequiredService<DiagnosticsRingBuffer>();
 // 请求日志（只记方法与路径，不记 body；P1-3：正常快速 200 OK 的 /commands 跳过高频同步 Console.WriteLine，慢请求/异常或显式开启 BAZAAR_VERBOSE_HTTP_LOG=1 仍完整输出）
 bool verboseHttpLog = string.Equals(Environment.GetEnvironmentVariable("BAZAAR_VERBOSE_HTTP_LOG"), "1", StringComparison.Ordinal);
 app.Use(async (ctx, next) =>
 {
     var sw = System.Diagnostics.Stopwatch.StartNew();
-    await next();
+    try
+    {
+        await next();
+    }
+    catch (Exception ex)
+    {
+        sw.Stop();
+        diagnosticsRing.RecordException(ctx.Request.Method, ctx.Request.Path.Value ?? "/", ex, sw.ElapsedMilliseconds);
+        throw;
+    }
     sw.Stop();
+    if (ctx.Response.StatusCode >= 400)
+    {
+        diagnosticsRing.RecordHttpError(ctx.Request.Method, ctx.Request.Path.Value ?? "/", ctx.Response.StatusCode, sw.ElapsedMilliseconds);
+    }
     if (!ctx.Request.Path.StartsWithSegments("/api/time"))
     {
         bool isFastNormalCommand = !verboseHttpLog
@@ -335,6 +350,7 @@ app.MapPlannerEndpoints();
 app.MapAdvisorEndpoints();
 app.MapRunReportEndpoints();
 app.MapArenaEndpoints();
+DiagnosticsEndpoints.Map(app, stateDir, serverStartTimestamp);
 
 // 100-CCU 长跑：每 15 分钟驱逐超过 2 小时无活动的空闲会话，同步清理孤儿 RidCaches
 var evictionCts = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
@@ -350,14 +366,16 @@ _ = Task.Run(async () =>
             int purgedCaches = GameServerEndpoints.PurgeOrphanRidCaches(sid => sessionStore.Get(sid) != null);
             int purgedChatBuckets = SocialEndpoints.PurgeStaleRateBuckets();
             int purgedChestBuckets = TempoNetEndpoints.PurgeStaleRateBuckets();
+            int purgedDiagBuckets = DiagnosticsEndpoints.PurgeStaleRateBuckets();
             int evictedChallengeCache = app.Services.GetService<ChallengeService>()?.EvictStaleCacheEntries() ?? 0;
             int prunedPlannerAuth = app.Services.GetService<PlannerSessionStore>()?.PruneExpired() ?? 0;
             int prunedFinderJobs = app.Services.GetService<EventSeedFinderService>()?.PruneExpiredJobs() ?? 0;
             int prunedAdvisorCache = app.Services.GetService<AdvisorService>()?.PruneExpiredCaches() ?? 0;
             int prunedArenaSessions = app.Services.GetService<ArenaSessionStore>()?.PruneExpired() ?? 0;
-            if (evicted > 0 || detachedHandles > 0 || purgedCaches > 0 || purgedChatBuckets > 0 || purgedChestBuckets > 0 || evictedChallengeCache > 0 || prunedPlannerAuth > 0 || prunedFinderJobs > 0 || prunedAdvisorCache > 0 || prunedArenaSessions > 0)
+            bool prunedGhostKwIndex = ghostPool.PruneIdleKeywordIndex(TimeSpan.FromMinutes(10));
+            if (evicted > 0 || detachedHandles > 0 || purgedCaches > 0 || purgedChatBuckets > 0 || purgedChestBuckets > 0 || purgedDiagBuckets > 0 || evictedChallengeCache > 0 || prunedPlannerAuth > 0 || prunedFinderJobs > 0 || prunedAdvisorCache > 0 || prunedArenaSessions > 0 || prunedGhostKwIndex)
             {
-                Console.WriteLine($"[SessionStore] 定时清理完成：驱逐空闲会话={evicted}，回收句柄={detachedHandles}，清理幂等缓存={purgedCaches}，清理限流桶={purgedChatBuckets + purgedChestBuckets}，驱逐挑战缓存={evictedChallengeCache}，清理编排台鉴权={prunedPlannerAuth}，清理搜种任务={prunedFinderJobs}，清理军师缓存={prunedAdvisorCache}，清理竞技场队列={prunedArenaSessions}");
+                Console.WriteLine($"[SessionStore] 定时清理完成：驱逐空闲会话={evicted}，回收句柄={detachedHandles}，清理幂等缓存={purgedCaches}，清理限流桶={purgedChatBuckets + purgedChestBuckets + purgedDiagBuckets}，驱逐挑战缓存={evictedChallengeCache}，清理编排台鉴权={prunedPlannerAuth}，清理搜种任务={prunedFinderJobs}，清理军师缓存={prunedAdvisorCache}，清理竞技场队列={prunedArenaSessions}，释放镜像词典索引={prunedGhostKwIndex}");
             }
         }
     }
@@ -405,36 +423,35 @@ app.UseStaticFiles(new StaticFileOptions
     DefaultContentType = "application/octet-stream",
 });
 
+// 健康检查不可变快照缓存：仅在启动首次或 Mod 热重载（ActiveRepository / ModSetHash 变更）时重建，彻底消除每次请求遍历 3,442 张卡与磁盘 FileInfo 开销
+string healthzDbPath = Path.Combine(dataRoot, "GameData.db");
+long? cachedGameDataDbBytes = File.Exists(healthzDbPath) ? new FileInfo(healthzDbPath).Length : null;
+BazaarServerRuntimeDiagnostics.HealthzStaticSnapshot? healthzCache = null;
+
 // 健康检查（保持原有 ok: true 与 uptime 100% 兼容，并附带完整运行态与卡库版本诊断摘要）
 app.MapGet("/healthz", () =>
 {
     var repo = modHost.ActiveRepository;
-    int hero8Items = 0;
-    foreach (var tpl in repo.CardsById.Values)
+    string modHash = modHost.ModSetHash;
+    var snap = Volatile.Read(ref healthzCache);
+    if (snap == null || !ReferenceEquals(snap.Repo, repo) || !string.Equals(snap.ModSetHash, modHash, StringComparison.Ordinal))
     {
-        if (string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)
-            && tpl.Heroes != null
-            && tpl.Heroes.Any(h => string.Equals(h, "Hero8", StringComparison.OrdinalIgnoreCase)))
-        {
-            hero8Items++;
-        }
+        snap = BazaarServerRuntimeDiagnostics.BuildHealthzStaticSnapshot(repo, modHash, cachedGameDataDbBytes);
+        Volatile.Write(ref healthzCache, snap);
     }
-    string? leechesTier = repo.GetCard("8019736a-bb1e-4cbd-a3f8-2bfa9b943b6f")?.StartingTier;
-    string dbPath = Path.Combine(dataRoot, "GameData.db");
-    long? dbBytes = File.Exists(dbPath) ? new FileInfo(dbPath).Length : null;
 
     return Results.Json(new
     {
         ok = true,
         uptime = BazaarServerRuntimeDiagnostics.ComputeProcessUptimeSeconds(serverStartTimestamp),
         loadedCards = cardPool.TotalCards,
-        totalTemplates = repo.CardsById.Count,
-        hero8Items,
-        leechesStartingTier = leechesTier,
-        gameDataDbBytes = dbBytes,
+        totalTemplates = snap.TotalTemplates,
+        hero8Items = snap.Hero8Items,
+        leechesStartingTier = snap.LeechesStartingTier,
+        gameDataDbBytes = snap.GameDataDbBytes,
         enabledMods = modHost.EnabledModCount,
         communityMods = communityModStore.Count,
-        modSetHash = modHost.ModSetHash,
+        modSetHash = modHash,
         localizationEntries = modHost.ActiveLocalization.EntryCount,
         activeSessions = SessionRegistry.ActiveCount,
         ghostBoards = ghostPool.Count,
@@ -470,6 +487,39 @@ public static class BazaarServerRuntimeDiagnostics
         // Wave 4A #8：抑制 ASP.NET Core / Kestrel / Hosting 框架逐请求 Info 日志刷屏，保留清晰业务日志
         logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         logging.AddFilter("Microsoft.Hosting.Lifetime", LogLevel.Warning);
+    }
+
+    public sealed record HealthzStaticSnapshot(
+        GameDataRepository Repo,
+        string ModSetHash,
+        int TotalTemplates,
+        int Hero8Items,
+        string? LeechesStartingTier,
+        long? GameDataDbBytes);
+
+    public static HealthzStaticSnapshot BuildHealthzStaticSnapshot(
+        GameDataRepository repo,
+        string modSetHash,
+        long? gameDataDbBytes)
+    {
+        int hero8Items = 0;
+        foreach (var tpl in repo.CardsById.Values)
+        {
+            if (string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                && tpl.Heroes != null
+                && tpl.Heroes.Any(h => string.Equals(h, "Hero8", StringComparison.OrdinalIgnoreCase)))
+            {
+                hero8Items++;
+            }
+        }
+        string? leechesTier = repo.GetCard("8019736a-bb1e-4cbd-a3f8-2bfa9b943b6f")?.StartingTier;
+        return new HealthzStaticSnapshot(
+            repo,
+            modSetHash,
+            repo.CardsById.Count,
+            hero8Items,
+            leechesTier,
+            gameDataDbBytes);
     }
 
     public static long ComputeProcessUptimeSeconds(long startTimestamp, long? nowTimestamp = null)

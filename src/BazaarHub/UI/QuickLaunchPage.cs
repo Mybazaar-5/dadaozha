@@ -897,6 +897,16 @@ public sealed class QuickLaunchPage : UserControl
         }
     }
 
+    /// <summary>
+    /// 同步刷新「本地单机离线版」卡片副标题；发生 8080 端口冲突自动避让时清晰提示目标端口。
+    /// </summary>
+    public void UpdateLocalStandaloneEndpoint(int activePort, bool fellBackFromDefault)
+    {
+        _cardLocal.CardSubtitle = fellBackFromDefault && activePort != StandaloneServerHost.DefaultStandalonePort
+            ? $"已自动避让 8080 占用 → 127.0.0.1:{activePort}"
+            : $"127.0.0.1:{activePort} · 自动托管";
+    }
+
     public void SetProbingState(bool probing)
     {
         _btnRefreshPing.Enabled = !probing;

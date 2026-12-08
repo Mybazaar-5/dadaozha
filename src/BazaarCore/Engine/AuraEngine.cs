@@ -32,6 +32,14 @@ public static class AuraEngine
         public readonly AuraStagingBuffer StagingB = new();
         public readonly Dictionary<CardInstance, bool> WasFlying = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<CardInstance, CardInstance> FlyingGranters = new(ReferenceEqualityComparer.Instance);
+        public readonly RuleExecutionContext AuraCtx = RuleExecutionContext.CreatePoolableForAura();
+        public readonly List<CardInstance> TargetCards = new(16);
+        public readonly List<CardInstance> SourceCards = new(8);
+        public readonly List<PlayerState> TargetPlayers = new(2);
+        public readonly HashSet<string> SeenTags = new(StringComparer.OrdinalIgnoreCase);
+        public readonly List<string> TagList = new(8);
+        public readonly HashSet<CardInstance> ExternalDedupSet = new(ReferenceEqualityComparer.Instance);
+        public readonly List<CardInstance> ExternalDedupList = new(8);
     }
 
     [ThreadStatic]
@@ -56,6 +64,14 @@ public static class AuraEngine
         s.StagingB.Clear();
         s.WasFlying.Clear();
         s.FlyingGranters.Clear();
+        s.TargetCards.Clear();
+        s.SourceCards.Clear();
+        s.TargetPlayers.Clear();
+        s.SeenTags.Clear();
+        s.TagList.Clear();
+        s.ExternalDedupSet.Clear();
+        s.ExternalDedupList.Clear();
+        s.AuraCtx.ClearReferencesForPool();
         if (pooled) s.InUse = false;
     }
 
@@ -269,9 +285,11 @@ public static class AuraEngine
                 nextStaging.Clear();
                 prevStaging.TrackSnapshots = trackSnapshots;
 
+                var effectiveRng = rng ?? new Random(0);
+
                 // Pass 1：收集 1 跳光环输出并提交
-                if (hasP1Aura) ApplySideAuras(p1, p2, scope, day, hour, repo, p1.PlayerId, selectionCards, externalAuraCards, currentEncounterId, timeMs, sandstormActive, rng, visitedEncounters, flyingGranters, prevStaging);
-                if (hasP2Aura && p2 != null) ApplySideAuras(p2, p1, scope, day, hour, repo, p1.PlayerId, selectionCards, null, currentEncounterId, timeMs, sandstormActive, rng, visitedEncounters, flyingGranters, prevStaging);
+                if (hasP1Aura) ApplySideAuras(p1, p2, scope, day, hour, repo, p1.PlayerId, selectionCards, externalAuraCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, visitedEncounters, flyingGranters, prevStaging, scratch);
+                if (hasP2Aura && p2 != null) ApplySideAuras(p2, p1, scope, day, hour, repo, p1.PlayerId, selectionCards, null, currentEncounterId, timeMs, sandstormActive, effectiveRng, visitedEncounters, flyingGranters, prevStaging, scratch);
                 prevStaging.Commit();
                 finalCommittedStaging = prevStaging;
 
@@ -283,8 +301,8 @@ public static class AuraEngine
                         nextStaging.Clear();
                         nextStaging.TrackSnapshots = trackSnapshots;
                         flyingGranters?.Clear();
-                        if (hasP1Aura) ApplySideAuras(p1, p2, scope, day, hour, repo, p1.PlayerId, selectionCards, externalAuraCards, currentEncounterId, timeMs, sandstormActive, rng, visitedEncounters, flyingGranters, nextStaging);
-                        if (hasP2Aura && p2 != null) ApplySideAuras(p2, p1, scope, day, hour, repo, p1.PlayerId, selectionCards, null, currentEncounterId, timeMs, sandstormActive, rng, visitedEncounters, flyingGranters, nextStaging);
+                        if (hasP1Aura) ApplySideAuras(p1, p2, scope, day, hour, repo, p1.PlayerId, selectionCards, externalAuraCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, visitedEncounters, flyingGranters, nextStaging, scratch);
+                        if (hasP2Aura && p2 != null) ApplySideAuras(p2, p1, scope, day, hour, repo, p1.PlayerId, selectionCards, null, currentEncounterId, timeMs, sandstormActive, effectiveRng, visitedEncounters, flyingGranters, nextStaging, scratch);
 
                         if (nextStaging.EqualsBuffer(prevStaging))
                             break;
@@ -636,53 +654,62 @@ public static class AuraEngine
         string? currentEncounterId,
         int timeMs,
         bool? sandstormActive,
-        Random? rng,
+        Random effectiveRng,
         IReadOnlyCollection<string>? visitedEncounters,
         Dictionary<CardInstance, CardInstance>? flyingGranters,
-        AuraStagingBuffer staging)
+        AuraStagingBuffer staging,
+        ThreadScratch scratch)
     {
         bool hasExternal = externalAuraCards != null && ListHasActiveAura(externalAuraCards);
         if (!HasAnyActiveAura(owner) && !hasExternal) return;
 
-        var effectiveRng = rng ?? new Random(0);
-        var baseCtx = new RuleExecutionContext(repo!, scope, owner, opponent, effectiveRng)
-        {
-            LocalPlayerId = localPlayerId,
-            CurrentDay = day,
-            CurrentHour = hour,
-            TimeMs = timeMs,
-            CurrentEncounterId = currentEncounterId,
-            VisitedEncounterIds = visitedEncounters,
-            SelectionCards = selectionCards
-        };
-        if (sandstormActive.HasValue)
-            ValueAndConditionEvaluator.SetSandstormActive(baseCtx, sandstormActive.Value);
+        var baseCtx = scratch.AuraCtx;
+        baseCtx.ResetForAuraPass(
+            repo!,
+            scope,
+            owner,
+            opponent,
+            effectiveRng,
+            localPlayerId,
+            day,
+            hour,
+            timeMs,
+            currentEncounterId,
+            visitedEncounters,
+            selectionCards,
+            sandstormActive);
 
-        ApplyCardListAuras(owner.Hand.Cards, inHand: true, scope, baseCtx, flyingGranters, staging);
-        ApplyCardListAuras(owner.Skills, inHand: true, scope, baseCtx, flyingGranters, staging);
-        ApplyCardListAuras(owner.SocketEffects, inHand: true, scope, baseCtx, flyingGranters, staging);
+        ApplyCardListAuras(owner.Hand.Cards, inHand: true, scope, baseCtx, flyingGranters, staging, scratch);
+        ApplyCardListAuras(owner.Skills, inHand: true, scope, baseCtx, flyingGranters, staging, scratch);
+        ApplyCardListAuras(owner.SocketEffects, inHand: true, scope, baseCtx, flyingGranters, staging, scratch);
         // D1-P1-06：移除 InCombat 专属限制，使局外 PlayerEffects 与战中共享统一光环管线
         if (owner.PlayerEffects.Count > 0)
-            ApplyCardListAuras(owner.PlayerEffects, inHand: true, scope, baseCtx, flyingGranters, staging);
-        ApplyCardListAuras(owner.Stash.Cards, inHand: false, scope, baseCtx, flyingGranters, staging);
+            ApplyCardListAuras(owner.PlayerEffects, inHand: true, scope, baseCtx, flyingGranters, staging, scratch);
+        ApplyCardListAuras(owner.Stash.Cards, inHand: false, scope, baseCtx, flyingGranters, staging, scratch);
         // 修复 P2-25 & D1-P1-06：局外活跃遭遇卡与外挂效果卡按对象引用去重后纳入主光环管线，防与 owner.PlayerEffects 重复执行
         if (hasExternal && externalAuraCards != null)
         {
             if (owner.PlayerEffects.Count > 0)
             {
-                var peSet = new HashSet<CardInstance>(owner.PlayerEffects, ReferenceEqualityComparer.Instance);
-                var dedup = new List<CardInstance>(externalAuraCards.Count);
+                var peSet = scratch.ExternalDedupSet;
+                var dedup = scratch.ExternalDedupList;
+                peSet.Clear();
+                dedup.Clear();
+                for (int i = 0; i < owner.PlayerEffects.Count; i++)
+                    peSet.Add(owner.PlayerEffects[i]);
                 for (int i = 0; i < externalAuraCards.Count; i++)
                 {
                     if (!peSet.Contains(externalAuraCards[i]))
                         dedup.Add(externalAuraCards[i]);
                 }
                 if (dedup.Count > 0)
-                    ApplyCardListAuras(dedup, inHand: true, scope, baseCtx, flyingGranters, staging);
+                    ApplyCardListAuras(dedup, inHand: true, scope, baseCtx, flyingGranters, staging, scratch);
+                peSet.Clear();
+                dedup.Clear();
             }
             else
             {
-                ApplyCardListAuras(externalAuraCards, inHand: true, scope, baseCtx, flyingGranters, staging);
+                ApplyCardListAuras(externalAuraCards, inHand: true, scope, baseCtx, flyingGranters, staging, scratch);
             }
         }
     }
@@ -693,7 +720,8 @@ public static class AuraEngine
         RuleScope scope,
         RuleExecutionContext ctx,
         Dictionary<CardInstance, CardInstance>? flyingGranters,
-        AuraStagingBuffer staging)
+        AuraStagingBuffer staging,
+        ThreadScratch scratch)
     {
         for (int i = 0; i < cards.Count; i++)
         {
@@ -716,7 +744,7 @@ public static class AuraEngine
                 var action = aura.Action;
                 if (action == null) continue;
 
-                ApplyAuraAction(action, card, aura, ctx, flyingGranters, staging);
+                ApplyAuraAction(action, card, aura, ctx, flyingGranters, staging, scratch);
             }
         }
         ctx.SelfCard = null;
@@ -739,7 +767,8 @@ public static class AuraEngine
         AuraDefinition aura,
         RuleExecutionContext ctx,
         Dictionary<CardInstance, CardInstance>? flyingGranters,
-        AuraStagingBuffer staging)
+        AuraStagingBuffer staging,
+        ThreadScratch scratch)
     {
         string auraId = aura.Id ?? string.Empty;
         bool isEnchAura = sourceCard.IsEnchantmentAura(aura);
@@ -756,7 +785,8 @@ public static class AuraEngine
                 var attr = action.ResolveCardAttributeName("Custom_0");
                 var op = action.Operation ?? "Add";
                 bool requireExistingOutputAttr = CardInstance.RequiresExistingOutputAttribute(action.Target, attr, op);
-                var targets = TargetResolver.ResolveCards(action.Target, ctx);
+                var targets = scratch.TargetCards;
+                TargetResolver.ResolveCardsInto(action.Target, ctx, targets);
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
@@ -780,6 +810,7 @@ public static class AuraEngine
                         && !string.Equals(op, "Subtract", StringComparison.OrdinalIgnoreCase);
                     if (grantsFlying) flyingGranters![target] = sourceCard;
                 }
+                targets.Clear();
                 break;
             }
             case "TAuraActionPlayerModifyAttribute":
@@ -789,18 +820,21 @@ public static class AuraEngine
                 if (double.IsNaN(val) || double.IsInfinity(val)) val = 0;
                 var attr = action.ResolvePlayerAttributeName("HealthMax");
                 var op = action.Operation ?? "Add";
-                var targets = TargetResolver.ResolvePlayers(action.Target, ctx);
+                var targets = scratch.TargetPlayers;
+                TargetResolver.ResolvePlayersInto(action.Target, ctx, targets);
                 for (int i = 0; i < targets.Count; i++)
                 {
                     staging.PlayerAttrs.Add((targets[i], attr, op, val));
                     staging.RecordPlayerTarget(sourceCard.InstanceId, auraId, targets[i].PlayerId);
                 }
+                targets.Clear();
                 break;
             }
             case "TAuraActionCardAddTagsList":
             {
                 if (action.Tags == null || action.Tags.Count == 0) break;
-                var targets = TargetResolver.ResolveCards(action.Target, ctx);
+                var targets = scratch.TargetCards;
+                TargetResolver.ResolveCardsInto(action.Target, ctx, targets);
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
@@ -808,13 +842,23 @@ public static class AuraEngine
                     for (int t = 0; t < action.Tags.Count; t++)
                         staging.CardTags.Add((target, action.Tags[t]));
                 }
+                targets.Clear();
                 break;
             }
             case "TAuraActionCardAddTagsBySource":
             {
-                var sources = action.Source != null ? TargetResolver.ResolveCards(action.Source, ctx) : [sourceCard];
-                var seenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var tags = new List<string>(8);
+                var sources = scratch.SourceCards;
+                if (action.Source != null)
+                    TargetResolver.ResolveCardsInto(action.Source, ctx, sources);
+                else
+                {
+                    sources.Clear();
+                    sources.Add(sourceCard);
+                }
+                var seenTags = scratch.SeenTags;
+                var tags = scratch.TagList;
+                seenTags.Clear();
+                tags.Clear();
                 for (int s = 0; s < sources.Count; s++)
                 {
                     foreach (var tag in sources[s].GetAllTags())
@@ -823,8 +867,14 @@ public static class AuraEngine
                             tags.Add(tag);
                     }
                 }
-                if (tags.Count == 0) break;
-                var targets = TargetResolver.ResolveCards(action.Target, ctx);
+                sources.Clear();
+                if (tags.Count == 0)
+                {
+                    seenTags.Clear();
+                    break;
+                }
+                var targets = scratch.TargetCards;
+                TargetResolver.ResolveCardsInto(action.Target, ctx, targets);
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
@@ -832,12 +882,16 @@ public static class AuraEngine
                     for (int t = 0; t < tags.Count; t++)
                         staging.CardTags.Add((target, tags[t]));
                 }
+                targets.Clear();
+                seenTags.Clear();
+                tags.Clear();
                 break;
             }
             case "TAuraActionCardRemoveTagsList":
             {
                 if (action.Tags == null || action.Tags.Count == 0) break;
-                var targets = TargetResolver.ResolveCards(action.Target, ctx);
+                var targets = scratch.TargetCards;
+                TargetResolver.ResolveCardsInto(action.Target, ctx, targets);
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
@@ -845,13 +899,23 @@ public static class AuraEngine
                     for (int t = 0; t < action.Tags.Count; t++)
                         staging.CardRemovedTags.Add((target, action.Tags[t]));
                 }
+                targets.Clear();
                 break;
             }
             case "TAuraActionCardRemoveTagsBySource":
             {
-                var sources = action.Source != null ? TargetResolver.ResolveCards(action.Source, ctx) : [sourceCard];
-                var seenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var tags = new List<string>(8);
+                var sources = scratch.SourceCards;
+                if (action.Source != null)
+                    TargetResolver.ResolveCardsInto(action.Source, ctx, sources);
+                else
+                {
+                    sources.Clear();
+                    sources.Add(sourceCard);
+                }
+                var seenTags = scratch.SeenTags;
+                var tags = scratch.TagList;
+                seenTags.Clear();
+                tags.Clear();
                 for (int s = 0; s < sources.Count; s++)
                 {
                     foreach (var tag in sources[s].GetAllTags())
@@ -860,8 +924,14 @@ public static class AuraEngine
                             tags.Add(tag);
                     }
                 }
-                if (tags.Count == 0) break;
-                var targets = TargetResolver.ResolveCards(action.Target, ctx);
+                sources.Clear();
+                if (tags.Count == 0)
+                {
+                    seenTags.Clear();
+                    break;
+                }
+                var targets = scratch.TargetCards;
+                TargetResolver.ResolveCardsInto(action.Target, ctx, targets);
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
@@ -869,6 +939,9 @@ public static class AuraEngine
                     for (int t = 0; t < tags.Count; t++)
                         staging.CardRemovedTags.Add((target, tags[t]));
                 }
+                targets.Clear();
+                seenTags.Clear();
+                tags.Clear();
                 break;
             }
             default:

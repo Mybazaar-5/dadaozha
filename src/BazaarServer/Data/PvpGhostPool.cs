@@ -23,7 +23,7 @@ namespace BazaarServer.Data;
 /// - 加载期即剔除 Day 1 超血/Lv2+ 脏样本与 Day 4/5+ 残缺盘面，直降内存占用并修复 #9 / #25；
 /// - 严格依据 <see cref="ResolveGhostPoolPartitionLocal"/>（合流胶水 #5 委派 ServerModHost）统一隔离标准池与自定义/新模式/Mod/沙盒局。
 /// </summary>
-public sealed class PvpGhostPool
+public sealed class PvpGhostPool : IDisposable
 {
     /// <summary>单个 (分区, 天数) 分桶内动态真人镜像的最大保留上限（与静态磁盘/底库镜像彻底解耦，静态盘永不占额、永不被淘汰）。</summary>
     public const int MaxBoardsPerDayBucket = 2500;
@@ -551,19 +551,179 @@ public sealed class PvpGhostPool
         }
     }
 
+    private sealed class SharedReadHandleState
+    {
+        public required string Path { get; init; }
+        public required SafeFileHandle Handle { get; init; }
+    }
+
     private readonly Dictionary<BucketKey, List<GhostIndexEntry>> _mutableBuckets = new();
     private readonly List<GhostIndexEntry> _all = new();
     private readonly HashSet<string> _knownBoardIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _writeLock = new();
     private readonly BoundedGhostLruCache _lru;
     private volatile string? _sourceFilePath;
+    private readonly object _sharedHandleLock = new();
+    private volatile SharedReadHandleState? _sharedReadHandle;
+    private volatile bool _disposed;
 
     private volatile GhostIndexSnapshot _index = BuildEmptySnapshot();
     private readonly object _keywordIndexLock = new();
     private volatile KeywordIndexData? _keywordIndex;
     private volatile DiskKeywordCache? _diskKeywordCache;
     private bool _keywordIndexBuilding;
+    private long _keywordIndexLastAccessTicks;
     private volatile string _currentGameDataHash = "";
+
+    /// <summary>关键词搜索索引与磁盘模板缓存当前是否常驻内存（便于监控与惰性回收测试）。</summary>
+    public bool HasKeywordIndexCached => _keywordIndex != null || _diskKeywordCache != null;
+
+    /// <summary>
+    /// 惰性回收长时间未使用的关键词搜索索引与磁盘模板缓存（释放 ~8–12 MB 内存），下次搜索时自动按需重建。
+    /// </summary>
+    public bool PruneIdleKeywordIndex(TimeSpan maxIdle)
+    {
+        if (_keywordIndex == null && _diskKeywordCache == null)
+            return false;
+
+        long lastTicks = Volatile.Read(ref _keywordIndexLastAccessTicks);
+        long nowTicks = Environment.TickCount64;
+        if (lastTicks > 0 && nowTicks - lastTicks < (long)Math.Max(0, maxIdle.TotalMilliseconds))
+            return false;
+
+        lock (_keywordIndexLock)
+        {
+            if (_keywordIndexBuilding)
+                return false;
+            if (_keywordIndex == null && _diskKeywordCache == null)
+                return false;
+
+            lastTicks = Volatile.Read(ref _keywordIndexLastAccessTicks);
+            if (lastTicks > 0 && Environment.TickCount64 - lastTicks < (long)Math.Max(0, maxIdle.TotalMilliseconds))
+                return false;
+
+            _keywordIndex = null;
+            _diskKeywordCache = null;
+            Volatile.Write(ref _keywordIndexLastAccessTicks, 0);
+            return true;
+        }
+    }
+
+    private SharedReadHandleState? GetOrOpenSharedReadHandle(string filePath)
+    {
+        if (_disposed || string.IsNullOrEmpty(filePath))
+            return null;
+
+        var current = _sharedReadHandle;
+        if (current != null
+            && string.Equals(current.Path, filePath, StringComparison.Ordinal)
+            && !current.Handle.IsClosed
+            && !current.Handle.IsInvalid)
+        {
+            return current;
+        }
+
+        lock (_sharedHandleLock)
+        {
+            if (_disposed)
+                return null;
+
+            current = _sharedReadHandle;
+            if (current != null
+                && string.Equals(current.Path, filePath, StringComparison.Ordinal)
+                && !current.Handle.IsClosed
+                && !current.Handle.IsInvalid)
+            {
+                return current;
+            }
+
+            if (!File.Exists(filePath))
+                return null;
+
+            SafeFileHandle? opened = null;
+            try
+            {
+                opened = File.OpenHandle(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    FileOptions.RandomAccess);
+                var next = new SharedReadHandleState { Path = filePath, Handle = opened };
+                var prev = _sharedReadHandle;
+                _sharedReadHandle = next;
+                if (prev != null)
+                {
+                    try { prev.Handle.Dispose(); } catch { }
+                }
+                return next;
+            }
+            catch
+            {
+                try { opened?.Dispose(); } catch { }
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 复用单只读 <see cref="SafeFileHandle"/> 通过 <see cref="RandomAccess.Read"/> 无锁并发读取磁盘区间，
+    /// 彻底消除 LRU miss 反复开关 OS 文件句柄的开销（通过 DangerousAddRef/Release 保证与 Dispose 竞态安全）。
+    /// </summary>
+    private bool TryReadDiskRange(long fileOffset, Span<byte> destination)
+    {
+        string? filePath = _sourceFilePath;
+        if (string.IsNullOrEmpty(filePath))
+            return false;
+
+        var state = GetOrOpenSharedReadHandle(filePath);
+        if (state == null)
+            return false;
+
+        bool addedRef = false;
+        try
+        {
+            state.Handle.DangerousAddRef(ref addedRef);
+            if (state.Handle.IsClosed || state.Handle.IsInvalid)
+                return false;
+
+            int totalRead = 0;
+            while (totalRead < destination.Length)
+            {
+                int n = RandomAccess.Read(
+                    state.Handle,
+                    destination.Slice(totalRead),
+                    fileOffset + totalRead);
+                if (n <= 0) break;
+                totalRead += n;
+            }
+            return totalRead == destination.Length;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (addedRef)
+                state.Handle.DangerousRelease();
+        }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        SharedReadHandleState? prev;
+        lock (_sharedHandleLock)
+        {
+            prev = _sharedReadHandle;
+            _sharedReadHandle = null;
+        }
+        if (prev != null)
+        {
+            try { prev.Handle.Dispose(); } catch { }
+        }
+    }
 
     private static volatile string _activeGameDataHash = "";
     private static readonly GhostSanitizationAuditCollector RuntimeSanitizationAudit = new();
@@ -609,8 +769,6 @@ public sealed class PvpGhostPool
         var entries = _index.AllEntries;
         string currentHash = _currentGameDataHash;
 
-        string? filePath = _sourceFilePath;
-        SafeFileHandle? handle = null;
         byte[]? rented = null;
         try
         {
@@ -631,34 +789,13 @@ public sealed class PvpGhostPool
                 }
                 else if (entry.IsLegacyAnchor && entry.IsDiskBacked)
                 {
-                    if (handle == null)
-                    {
-                        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
-                            continue;
-                        handle = File.OpenHandle(
-                            filePath,
-                            FileMode.Open,
-                            FileAccess.Read,
-                            FileShare.ReadWrite | FileShare.Delete,
-                            FileOptions.RandomAccess);
-                    }
                     if (rented == null || rented.Length < entry.ByteLength)
                     {
                         if (rented != null) ArrayPool<byte>.Shared.Return(rented);
                         rented = ArrayPool<byte>.Shared.Rent(Math.Max(entry.ByteLength, 8192));
                     }
-                    int totalRead = 0;
-                    while (totalRead < entry.ByteLength)
-                    {
-                        int n = RandomAccess.Read(
-                            handle,
-                            rented.AsSpan(totalRead, entry.ByteLength - totalRead),
-                            entry.FileOffset + totalRead);
-                        if (n <= 0) break;
-                        totalRead += n;
-                    }
-                    if (totalRead == entry.ByteLength)
-                        board = ParseLineUtf8(rented.AsSpan(0, totalRead));
+                    if (TryReadDiskRange(entry.FileOffset, rented.AsSpan(0, entry.ByteLength)))
+                        board = ParseLineUtf8(rented.AsSpan(0, entry.ByteLength));
                 }
 
                 if (board != null)
@@ -670,7 +807,6 @@ public sealed class PvpGhostPool
         finally
         {
             if (rented != null) ArrayPool<byte>.Shared.Return(rented);
-            handle?.Dispose();
         }
 
         var summary = collector.BuildSummary();
@@ -906,28 +1042,123 @@ public sealed class PvpGhostPool
         return false;
     }
 
-    private static bool MatchesPowerBucketCode(byte code, string[] buckets)
-    {
-        string name = code switch
-        {
-            PowerBucketStrong => "Strong",
-            PowerBucketWeak => "Weak",
-            PowerBucketMetaBoss => "MetaBoss",
-            _ => "Normal",
-        };
-        for (int i = 0; i < buckets.Length; i++)
-        {
-            if (string.Equals(buckets[i], name, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
-    }
-
     private static bool PropEquals(ref Utf8JsonReader reader, ReadOnlySpan<byte> camel, ReadOnlySpan<byte> pascal)
         => reader.ValueTextEquals(camel) || reader.ValueTextEquals(pascal);
 
+    private static ReadOnlySpan<byte> TrimAsciiWhitespace(ReadOnlySpan<byte> span)
+    {
+        int start = 0;
+        int end = span.Length;
+        while (start < end && IsAsciiWhitespace(span[start])) start++;
+        while (end > start && IsAsciiWhitespace(span[end - 1])) end--;
+        return span.Slice(start, end - start);
+    }
+
+    private static bool AsciiEqualsIgnoreCase(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+        {
+            byte ca = a[i];
+            byte cb = b[i];
+            if (ca == cb) continue;
+            if ((uint)(ca - 'A') <= ('Z' - 'A')) ca = (byte)(ca | 0x20);
+            if ((uint)(cb - 'A') <= ('Z' - 'A')) cb = (byte)(cb | 0x20);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+
+    private static bool AsciiStartsWithIgnoreCase(ReadOnlySpan<byte> span, ReadOnlySpan<byte> prefix)
+        => span.Length >= prefix.Length && AsciiEqualsIgnoreCase(span.Slice(0, prefix.Length), prefix);
+
+    private static byte EncodeHeroCodeUtf8(ReadOnlySpan<byte> raw)
+    {
+        var s = TrimAsciiWhitespace(raw);
+        if (s.IsEmpty) return HeroCodeUnknown;
+        if (AsciiEqualsIgnoreCase(s, "Vanessa"u8)) return HeroCodeVanessa;
+        if (AsciiEqualsIgnoreCase(s, "Pygmalien"u8)) return HeroCodePygmalien;
+        if (AsciiEqualsIgnoreCase(s, "Dooley"u8)) return HeroCodeDooley;
+        if (AsciiEqualsIgnoreCase(s, "Mak"u8)) return HeroCodeMak;
+        if (AsciiEqualsIgnoreCase(s, "Jules"u8)) return HeroCodeJules;
+        if (AsciiEqualsIgnoreCase(s, "Stelle"u8)) return HeroCodeStelle;
+        if (AsciiEqualsIgnoreCase(s, "Karnok"u8)) return HeroCodeKarnok;
+        if (AsciiEqualsIgnoreCase(s, "Hero8"u8)) return HeroCodeHero8;
+        return HeroCodeUnknown;
+    }
+
+    private static byte EncodePowerBucketUtf8(ReadOnlySpan<byte> raw)
+    {
+        var s = TrimAsciiWhitespace(raw);
+        if (s.IsEmpty) return PowerBucketNormal;
+        if (AsciiEqualsIgnoreCase(s, "Strong"u8)) return PowerBucketStrong;
+        if (AsciiEqualsIgnoreCase(s, "Weak"u8)) return PowerBucketWeak;
+        if (AsciiEqualsIgnoreCase(s, "MetaBoss"u8)) return PowerBucketMetaBoss;
+        return PowerBucketNormal;
+    }
+
+    private static bool IsRealCommunitySourceUtf8(ReadOnlySpan<byte> s)
+        => !s.IsEmpty
+        && (AsciiStartsWithIgnoreCase(s, "real_"u8)
+            || AsciiStartsWithIgnoreCase(s, "bazaarplusplus"u8)
+            || AsciiStartsWithIgnoreCase(s, "compass"u8)
+            || AsciiStartsWithIgnoreCase(s, "bazaarhub"u8));
+
+    private static void ClassifySourceUtf8(
+        ReadOnlySpan<byte> raw,
+        out byte nonPlayerSourceCode,
+        out bool isRealCommunity,
+        out bool isSyntheticSelfplay,
+        out bool isLegacyAnchor)
+    {
+        isRealCommunity = IsRealCommunitySourceUtf8(raw);
+        isSyntheticSelfplay = AsciiEqualsIgnoreCase(raw, "synthetic_selfplay"u8);
+        isLegacyAnchor = AsciiEqualsIgnoreCase(raw, "real_compass_anchor"u8);
+
+        var s = TrimAsciiWhitespace(raw);
+        if (s.IsEmpty)
+        {
+            nonPlayerSourceCode = SourceCodeUnknown;
+            return;
+        }
+        if (IsRealCommunitySourceUtf8(s) || AsciiEqualsIgnoreCase(s, "community"u8))
+        {
+            nonPlayerSourceCode = SourceCodeCommunity;
+            return;
+        }
+        if (AsciiEqualsIgnoreCase(s, "player"u8) || AsciiStartsWithIgnoreCase(s, "player_"u8))
+        {
+            nonPlayerSourceCode = SourceCodePlayer;
+            return;
+        }
+        if (AsciiEqualsIgnoreCase(s, "ai"u8)
+            || AsciiStartsWithIgnoreCase(s, "ai_"u8)
+            || AsciiStartsWithIgnoreCase(s, "synthetic"u8)
+            || AsciiStartsWithIgnoreCase(s, "selfplay"u8)
+            || AsciiStartsWithIgnoreCase(s, "bot"u8)
+            || AsciiEqualsIgnoreCase(s, "fallback"u8))
+        {
+            nonPlayerSourceCode = SourceCodeAi;
+            return;
+        }
+        nonPlayerSourceCode = SourceCodeUnknown;
+    }
+
+    private static byte ClassifyPersonaUtf8(ReadOnlySpan<byte> raw)
+    {
+        if (raw.IsEmpty) return 0;
+        if (AsciiEqualsIgnoreCase(raw, "CluelessNewbie"u8)
+            || AsciiEqualsIgnoreCase(raw, "GreedyBust"u8)
+            || AsciiEqualsIgnoreCase(raw, "MessyHybrid"u8))
+            return 1;
+        if (AsciiEqualsIgnoreCase(raw, "Casual"u8))
+            return 2;
+        return 0;
+    }
+
     /// <summary>
-    /// 零 JsonDocument 分配的 Utf8JsonReader 单遍行索引器：100% 精确复现 IsCleanStaticGhostForLoad 清洗判定并产出极轻量的 GhostIndexEntry。
+    /// 零 JsonDocument 且近零字符串分配的 Utf8JsonReader 单遍行索引器：
+    /// 100% 精确复现 IsCleanStaticGhostForLoad 清洗判定并产出极轻量的 GhostIndexEntry（全行仅 boardId 分配一次字符串）。
     /// </summary>
     private static GhostIndexEntry? TryIndexUtf8Line(
         ReadOnlySpan<byte> utf8Line,
@@ -943,22 +1174,33 @@ public sealed class PvpGhostPool
 
             string boardId = "";
             int day = 1;
-            string hero = "Vanessa";
+            byte heroCode = HeroCodeVanessa;
+            bool heroSupported = true;
             int level = 1;
             int healthMax = GameDefaults.StartingHealth;
             int wins = 0;
-            string powerBucket = "Normal";
-            string source = "";
-            string persona = "";
+            byte pbCode = PowerBucketNormal;
+            byte nonPlayerSourceCode = SourceCodeUnknown;
+            bool rawIsRealCommunity = false;
+            bool isSyntheticAi = false;
+            bool isLegacyAnchor = false;
+            byte personaKind = 0;
             bool isPlayerGhost = false;
             bool isCustomRule = false;
-            string? poolPartition = null;
+            bool hasPartition = false;
+            bool partitionIsStandard = false;
+            bool partitionIsCustom = false;
+            string? otherPartition = null;
 
             int itemCount = 0;
             int totalWidth = 0;
             bool allWidth1 = true;
             bool hasInvalidOrTripleItem = false;
             int skillCount = 0;
+
+            Span<int> seenTplStarts = stackalloc int[16];
+            Span<int> seenTplLens = stackalloc int[16];
+            Span<byte> seenTplCounts = stackalloc byte[16];
 
             while (reader.Read())
             {
@@ -983,7 +1225,19 @@ public sealed class PvpGhostPool
                 {
                     reader.Read();
                     if (reader.TokenType == JsonTokenType.String)
-                        hero = reader.GetString() ?? "Vanessa";
+                    {
+                        if (!reader.HasValueSequence && !reader.ValueIsEscaped)
+                        {
+                            heroCode = EncodeHeroCodeUtf8(reader.ValueSpan);
+                            heroSupported = heroCode != HeroCodeUnknown;
+                        }
+                        else
+                        {
+                            string h = reader.GetString() ?? "";
+                            heroCode = EncodeHeroCode(h);
+                            heroSupported = IsSupportedClientHero(h);
+                        }
+                    }
                 }
                 else if (PropEquals(ref reader, "level"u8, "Level"u8))
                 {
@@ -1007,19 +1261,53 @@ public sealed class PvpGhostPool
                 {
                     reader.Read();
                     if (reader.TokenType == JsonTokenType.String)
-                        powerBucket = reader.GetString() ?? "Normal";
+                    {
+                        pbCode = (!reader.HasValueSequence && !reader.ValueIsEscaped)
+                            ? EncodePowerBucketUtf8(reader.ValueSpan)
+                            : EncodePowerBucket(reader.GetString());
+                    }
                 }
                 else if (PropEquals(ref reader, "source"u8, "Source"u8))
                 {
                     reader.Read();
                     if (reader.TokenType == JsonTokenType.String)
-                        source = reader.GetString() ?? "";
+                    {
+                        if (!reader.HasValueSequence && !reader.ValueIsEscaped)
+                        {
+                            ClassifySourceUtf8(reader.ValueSpan, out nonPlayerSourceCode, out rawIsRealCommunity, out isSyntheticAi, out isLegacyAnchor);
+                        }
+                        else
+                        {
+                            string src = reader.GetString() ?? "";
+                            rawIsRealCommunity = IsRealCommunitySource(src);
+                            isSyntheticAi = string.Equals(src, "synthetic_selfplay", StringComparison.OrdinalIgnoreCase);
+                            isLegacyAnchor = string.Equals(src, "real_compass_anchor", StringComparison.OrdinalIgnoreCase);
+                            nonPlayerSourceCode = EncodeSourceCode(isPlayerGhost: false, src);
+                        }
+                    }
                 }
                 else if (PropEquals(ref reader, "persona"u8, "Persona"u8))
                 {
                     reader.Read();
                     if (reader.TokenType == JsonTokenType.String)
-                        persona = reader.GetString() ?? "";
+                    {
+                        if (!reader.HasValueSequence && !reader.ValueIsEscaped)
+                        {
+                            personaKind = ClassifyPersonaUtf8(reader.ValueSpan);
+                        }
+                        else
+                        {
+                            string p = reader.GetString() ?? "";
+                            if (string.Equals(p, "CluelessNewbie", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(p, "GreedyBust", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(p, "MessyHybrid", StringComparison.OrdinalIgnoreCase))
+                                personaKind = 1;
+                            else if (string.Equals(p, "Casual", StringComparison.OrdinalIgnoreCase))
+                                personaKind = 2;
+                            else
+                                personaKind = 0;
+                        }
+                    }
                 }
                 else if (PropEquals(ref reader, "isPlayerGhost"u8, "IsPlayerGhost"u8))
                 {
@@ -1037,14 +1325,57 @@ public sealed class PvpGhostPool
                 {
                     reader.Read();
                     if (reader.TokenType == JsonTokenType.String)
-                        poolPartition = reader.GetString();
+                    {
+                        if (!reader.HasValueSequence && !reader.ValueIsEscaped)
+                        {
+                            var trimmed = TrimAsciiWhitespace(reader.ValueSpan);
+                            if (trimmed.IsEmpty)
+                            {
+                                hasPartition = false;
+                            }
+                            else if (AsciiEqualsIgnoreCase(trimmed, "standard"u8))
+                            {
+                                hasPartition = true;
+                                partitionIsStandard = true;
+                                partitionIsCustom = false;
+                                otherPartition = null;
+                            }
+                            else if (AsciiEqualsIgnoreCase(trimmed, "custom"u8))
+                            {
+                                hasPartition = true;
+                                partitionIsStandard = false;
+                                partitionIsCustom = true;
+                                otherPartition = null;
+                            }
+                            else
+                            {
+                                hasPartition = true;
+                                partitionIsStandard = false;
+                                partitionIsCustom = false;
+                                otherPartition = Encoding.UTF8.GetString(trimmed).ToLowerInvariant();
+                            }
+                        }
+                        else
+                        {
+                            string? rawPart = reader.GetString();
+                            if (!string.IsNullOrWhiteSpace(rawPart))
+                            {
+                                string norm = rawPart.Trim().ToLowerInvariant();
+                                hasPartition = true;
+                                partitionIsStandard = string.Equals(norm, StandardPartition, StringComparison.Ordinal);
+                                partitionIsCustom = string.Equals(norm, "custom", StringComparison.Ordinal);
+                                otherPartition = (partitionIsStandard || partitionIsCustom) ? null : norm;
+                            }
+                        }
+                    }
                 }
                 else if (PropEquals(ref reader, "items"u8, "Items"u8))
                 {
                     reader.Read();
                     if (reader.TokenType == JsonTokenType.StartArray)
                     {
-                        reusableItemCounts.Clear();
+                        int seenUnique = 0;
+                        bool overflowToDict = false;
                         while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                         {
                             if (reader.TokenType != JsonTokenType.StartObject)
@@ -1053,7 +1384,11 @@ public sealed class PvpGhostPool
                                 continue;
                             }
                             int itemWidth = 1;
-                            string? tplId = null;
+                            bool hasTpl = false;
+                            int tplStart = -1;
+                            int tplLen = 0;
+                            string? escapedTplId = null;
+
                             while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
                             {
                                 if (reader.TokenType != JsonTokenType.PropertyName) continue;
@@ -1067,7 +1402,32 @@ public sealed class PvpGhostPool
                                 {
                                     reader.Read();
                                     if (reader.TokenType == JsonTokenType.String)
-                                        tplId = reader.GetString();
+                                    {
+                                        if (!reader.HasValueSequence && !reader.ValueIsEscaped)
+                                        {
+                                            var val = reader.ValueSpan;
+                                            int startIdx = (int)reader.TokenStartIndex + 1;
+                                            if (startIdx >= 0 && startIdx + val.Length <= utf8Line.Length && utf8Line.Slice(startIdx, val.Length).SequenceEqual(val))
+                                            {
+                                                hasTpl = true;
+                                                tplStart = startIdx;
+                                                tplLen = val.Length;
+                                                escapedTplId = null;
+                                            }
+                                            else
+                                            {
+                                                escapedTplId = reader.GetString();
+                                                hasTpl = true;
+                                                tplStart = -1;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            escapedTplId = reader.GetString();
+                                            hasTpl = true;
+                                            tplStart = -1;
+                                        }
+                                    }
                                 }
                                 else
                                 {
@@ -1080,15 +1440,80 @@ public sealed class PvpGhostPool
                             totalWidth += clampedW;
                             if (clampedW != 1) allWidth1 = false;
 
-                            if (string.IsNullOrWhiteSpace(tplId))
+                            if (!hasTpl)
                             {
                                 hasInvalidOrTripleItem = true;
                             }
+                            else if (tplStart >= 0 && !overflowToDict)
+                            {
+                                var tplSpan = utf8Line.Slice(tplStart, tplLen);
+                                if (TrimAsciiWhitespace(tplSpan).IsEmpty)
+                                {
+                                    hasInvalidOrTripleItem = true;
+                                }
+                                else
+                                {
+                                    int matchedIdx = -1;
+                                    for (int k = 0; k < seenUnique; k++)
+                                    {
+                                        if (AsciiEqualsIgnoreCase(utf8Line.Slice(seenTplStarts[k], seenTplLens[k]), tplSpan))
+                                        {
+                                            matchedIdx = k;
+                                            break;
+                                        }
+                                    }
+                                    if (matchedIdx >= 0)
+                                    {
+                                        byte nextCnt = (byte)(seenTplCounts[matchedIdx] + 1);
+                                        seenTplCounts[matchedIdx] = nextCnt;
+                                        if (nextCnt >= 3) hasInvalidOrTripleItem = true;
+                                    }
+                                    else if (seenUnique < 16)
+                                    {
+                                        seenTplStarts[seenUnique] = tplStart;
+                                        seenTplLens[seenUnique] = tplLen;
+                                        seenTplCounts[seenUnique] = 1;
+                                        seenUnique++;
+                                    }
+                                    else
+                                    {
+                                        overflowToDict = true;
+                                        reusableItemCounts.Clear();
+                                        for (int k = 0; k < seenUnique; k++)
+                                        {
+                                            string prevKey = Encoding.UTF8.GetString(utf8Line.Slice(seenTplStarts[k], seenTplLens[k]));
+                                            reusableItemCounts[prevKey] = seenTplCounts[k];
+                                        }
+                                        string curKey = Encoding.UTF8.GetString(tplSpan);
+                                        int cnt = reusableItemCounts.GetValueOrDefault(curKey, 0) + 1;
+                                        reusableItemCounts[curKey] = cnt;
+                                        if (cnt >= 3) hasInvalidOrTripleItem = true;
+                                    }
+                                }
+                            }
                             else
                             {
-                                int cnt = reusableItemCounts.GetValueOrDefault(tplId, 0) + 1;
-                                reusableItemCounts[tplId] = cnt;
-                                if (cnt >= 3) hasInvalidOrTripleItem = true;
+                                if (!overflowToDict)
+                                {
+                                    overflowToDict = true;
+                                    reusableItemCounts.Clear();
+                                    for (int k = 0; k < seenUnique; k++)
+                                    {
+                                        string prevKey = Encoding.UTF8.GetString(utf8Line.Slice(seenTplStarts[k], seenTplLens[k]));
+                                        reusableItemCounts[prevKey] = seenTplCounts[k];
+                                    }
+                                }
+                                string? tplId = escapedTplId ?? (tplStart >= 0 ? Encoding.UTF8.GetString(utf8Line.Slice(tplStart, tplLen)) : null);
+                                if (string.IsNullOrWhiteSpace(tplId))
+                                {
+                                    hasInvalidOrTripleItem = true;
+                                }
+                                else
+                                {
+                                    int cnt = reusableItemCounts.GetValueOrDefault(tplId, 0) + 1;
+                                    reusableItemCounts[tplId] = cnt;
+                                    if (cnt >= 3) hasInvalidOrTripleItem = true;
+                                }
                             }
                         }
                     }
@@ -1128,11 +1553,10 @@ public sealed class PvpGhostPool
             int effectiveMaxLv = (isPlayerGhost && day == 1) ? 2 : maxLv;
             if (healthMax < effectiveMinHp || healthMax > effectiveMaxHp || level < 1 || level > effectiveMaxLv)
                 return null;
-            if (!IsSupportedClientHero(hero)) return null;
-            if (!string.IsNullOrEmpty(persona) && IsJunkSyntheticPersona(persona, day))
+            if (!heroSupported) return null;
+            if (personaKind == 1 || (personaKind == 2 && day >= 4))
                 return null;
 
-            bool isSyntheticAi = string.Equals(source, "synthetic_selfplay", StringComparison.OrdinalIgnoreCase);
             if (isSyntheticAi)
             {
                 if (day >= 3 && level < day) return null;
@@ -1150,18 +1574,21 @@ public sealed class PvpGhostPool
             };
             if (!widthOk) return null;
 
-            string normPartition = NormalizePartition(poolPartition, isCustomRule);
-            if (string.Equals(normPartition, StandardPartition, StringComparison.Ordinal))
-                normPartition = StandardPartition; // 共享常量引用减少堆分配
+            string normPartition;
+            if (!hasPartition || partitionIsStandard)
+                normPartition = isCustomRule ? "custom" : StandardPartition;
+            else if (partitionIsCustom)
+                normPartition = "custom";
+            else
+                normPartition = otherPartition!;
 
-            byte pbCode = EncodePowerBucket(powerBucket);
             var flags = GhostEntryFlags.None;
             if (isPlayerGhost) flags |= GhostEntryFlags.IsPlayerGhost;
             if (isCustomRule) flags |= GhostEntryFlags.IsCustomRule;
-            if (!isPlayerGhost && IsRealCommunitySource(source)) flags |= GhostEntryFlags.IsRealCommunityGhost;
+            if (!isPlayerGhost && rawIsRealCommunity) flags |= GhostEntryFlags.IsRealCommunityGhost;
             if (day >= 4 && totalWidth >= 10) flags |= GhostEntryFlags.IsFull10Slots;
             if (pbCode is PowerBucketStrong or PowerBucketMetaBoss) flags |= GhostEntryFlags.IsHighPower;
-            if (string.Equals(source, "real_compass_anchor", StringComparison.OrdinalIgnoreCase)) flags |= GhostEntryFlags.IsLegacyAnchor;
+            if (isLegacyAnchor) flags |= GhostEntryFlags.IsLegacyAnchor;
 
             return new GhostIndexEntry
             {
@@ -1174,8 +1601,8 @@ public sealed class PvpGhostPool
                 Level = (byte)Math.Clamp(level, 1, byte.MaxValue),
                 Wins = (byte)Math.Clamp(wins, 0, byte.MaxValue),
                 PowerBucketCode = pbCode,
-                HeroCode = EncodeHeroCode(hero),
-                SourceCode = EncodeSourceCode(isPlayerGhost, source),
+                HeroCode = heroCode,
+                SourceCode = isPlayerGhost ? SourceCodePlayer : nonPlayerSourceCode,
                 Flags = flags,
                 InMemoryBoard = null,
             };
@@ -1246,34 +1673,13 @@ public sealed class PvpGhostPool
         if (!entry.IsDiskBacked)
             return null;
 
-        string? filePath = _sourceFilePath;
-        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
-            return null;
-
         byte[] rented = ArrayPool<byte>.Shared.Rent(entry.ByteLength);
         try
         {
-            using SafeFileHandle handle = File.OpenHandle(
-                filePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                FileOptions.RandomAccess);
-
-            int totalRead = 0;
-            while (totalRead < entry.ByteLength)
-            {
-                int n = RandomAccess.Read(
-                    handle,
-                    rented.AsSpan(totalRead, entry.ByteLength - totalRead),
-                    entry.FileOffset + totalRead);
-                if (n <= 0) break;
-                totalRead += n;
-            }
-            if (totalRead != entry.ByteLength)
+            if (!TryReadDiskRange(entry.FileOffset, rented.AsSpan(0, entry.ByteLength)))
                 return null;
 
-            return ParseLineUtf8(rented.AsSpan(0, totalRead));
+            return ParseLineUtf8(rented.AsSpan(0, entry.ByteLength));
         }
         catch
         {
@@ -1444,6 +1850,13 @@ public sealed class PvpGhostPool
         if (hasModFilter)
         {
             var existingKw = kwIndex ?? TryGetReadyKeywordIndexWithoutDiskScan(snap);
+            // 大磁盘池（>256 盘面）启用 Mod 过滤且关键词索引未就绪时，走后台单飞顺序扫描建索引，
+            // 绝不在 HTTP 请求线程同步随机读全盘 48,381 行！
+            if (existingKw == null && snap.DiskIndexedCount > 256)
+            {
+                if (!TryGetOrStartKeywordIndex(snap, out existingKw) || existingKw == null)
+                    return EmptyResult(indexBuilding: true);
+            }
             if (existingKw != null && ReferenceEquals(existingKw.BoundSnapshot, snap))
             {
                 modFilterKwIndex = existingKw;
@@ -1470,14 +1883,10 @@ public sealed class PvpGhostPool
         int matchedCount = 0;
         bool truncated = false;
 
-        // 当启用 Mod 过滤且磁盘关键词索引尚未就绪时，按单句柄直检磁盘行模板（不写 LRU），
-        // 避免先把未验证的磁盘项计入 matchedCount 后再在翻页实体化时剔除导致 Total/单页条数错位。
+        // 仅小型磁盘测试池（<=256 行）且无关键词索引时复用共享只读 SafeFileHandle 直检磁盘行模板（不写 LRU、不重复开关句柄）
         bool needDiskModCheck = hasModFilter && modFilterKwIndex == null && snap.DiskIndexedCount > 0;
         Func<string?, bool>? isTemplateAllowedDelegate = needDiskModCheck ? IsTemplateAllowedCached : null;
-        SafeFileHandle? diskModHandle = null;
         byte[]? diskModBuf = null;
-        string? diskFilePath = needDiskModCheck ? _sourceFilePath : null;
-        bool diskFileUnavailable = false;
 
         try
         {
@@ -1521,32 +1930,6 @@ public sealed class PvpGhostPool
                     }
                     else if (e.IsDiskBacked)
                     {
-                        if (diskFileUnavailable)
-                            continue;
-
-                        if (diskModHandle == null)
-                        {
-                            if (string.IsNullOrEmpty(diskFilePath) || !File.Exists(diskFilePath))
-                            {
-                                diskFileUnavailable = true;
-                                continue;
-                            }
-                            try
-                            {
-                                diskModHandle = File.OpenHandle(
-                                    diskFilePath,
-                                    FileMode.Open,
-                                    FileAccess.Read,
-                                    FileShare.ReadWrite | FileShare.Delete,
-                                    FileOptions.RandomAccess);
-                            }
-                            catch
-                            {
-                                diskFileUnavailable = true;
-                                continue;
-                            }
-                        }
-
                         if (diskModBuf == null || diskModBuf.Length < e.ByteLength)
                         {
                             if (diskModBuf != null)
@@ -1554,28 +1937,10 @@ public sealed class PvpGhostPool
                             diskModBuf = ArrayPool<byte>.Shared.Rent(Math.Max(e.ByteLength, 8192));
                         }
 
-                        int totalRead = 0;
-                        try
-                        {
-                            while (totalRead < e.ByteLength)
-                            {
-                                int n = RandomAccess.Read(
-                                    diskModHandle,
-                                    diskModBuf.AsSpan(totalRead, e.ByteLength - totalRead),
-                                    e.FileOffset + totalRead);
-                                if (n <= 0) break;
-                                totalRead += n;
-                            }
-                        }
-                        catch
-                        {
-                            continue;
-                        }
-
-                        if (totalRead != e.ByteLength)
+                        if (!TryReadDiskRange(e.FileOffset, diskModBuf.AsSpan(0, e.ByteLength)))
                             continue;
 
-                        ReadOnlySpan<byte> lineSpan = diskModBuf.AsSpan(0, totalRead);
+                        ReadOnlySpan<byte> lineSpan = diskModBuf.AsSpan(0, e.ByteLength);
                         if (!IsUtf8LineAllowedByMods(lineSpan, isTemplateAllowedDelegate!))
                             continue;
 
@@ -1623,7 +1988,6 @@ public sealed class PvpGhostPool
         }
         finally
         {
-            diskModHandle?.Dispose();
             if (diskModBuf != null)
                 ArrayPool<byte>.Shared.Return(diskModBuf);
         }
@@ -1662,7 +2026,10 @@ public sealed class PvpGhostPool
     {
         var current = _keywordIndex;
         if (current != null && ReferenceEquals(current.BoundSnapshot, snap))
+        {
+            Volatile.Write(ref _keywordIndexLastAccessTicks, Environment.TickCount64);
             return current;
+        }
 
         if (snap.TotalCount == 0 || snap.DiskIndexedCount == 0 || _diskKeywordCache == null)
             return null;
@@ -1671,12 +2038,16 @@ public sealed class PvpGhostPool
         {
             current = _keywordIndex;
             if (current != null && ReferenceEquals(current.BoundSnapshot, snap))
+            {
+                Volatile.Write(ref _keywordIndexLastAccessTicks, Environment.TickCount64);
                 return current;
+            }
 
             var incremental = TryBuildKeywordIndexFromDiskCache(snap, _diskKeywordCache, _sourceFilePath, current);
             if (incremental != null)
             {
                 _keywordIndex = incremental;
+                Volatile.Write(ref _keywordIndexLastAccessTicks, Environment.TickCount64);
                 return incremental;
             }
             return null;
@@ -1685,6 +2056,7 @@ public sealed class PvpGhostPool
 
     private bool TryGetOrStartKeywordIndex(GhostIndexSnapshot snap, out KeywordIndexData? index)
     {
+        Volatile.Write(ref _keywordIndexLastAccessTicks, Environment.TickCount64);
         var current = _keywordIndex;
         if (current != null && ReferenceEquals(current.BoundSnapshot, snap))
         {
@@ -1715,6 +2087,7 @@ public sealed class PvpGhostPool
             if (incremental != null)
             {
                 _keywordIndex = incremental;
+                Volatile.Write(ref _keywordIndexLastAccessTicks, Environment.TickCount64);
                 index = incremental;
                 return true;
             }
@@ -1742,6 +2115,7 @@ public sealed class PvpGhostPool
                             if (builtDiskCache != null)
                                 _diskKeywordCache = builtDiskCache;
                             _keywordIndex = built;
+                            Volatile.Write(ref _keywordIndexLastAccessTicks, Environment.TickCount64);
 
                             var latestSnap = _index;
                             string? afterFilePath = _sourceFilePath;
@@ -1758,6 +2132,7 @@ public sealed class PvpGhostPool
                             if (incremental != null)
                             {
                                 _keywordIndex = incremental;
+                                Volatile.Write(ref _keywordIndexLastAccessTicks, Environment.TickCount64);
                                 _keywordIndexBuilding = false;
                                 return;
                             }
@@ -3510,11 +3885,11 @@ public sealed class PvpGhostPool
         bool preferRealCommunity = totalRealCommunityPreferred > 0
             && (totalRealCommunityPreferred >= 30 || rng.NextDouble() < 0.90);
 
-        string[] preferredBuckets = playerLosses >= playerWins + 2
-            ? ["Weak", "Normal"]
+        int preferredBucketMask = playerLosses >= playerWins + 2
+            ? ((1 << PowerBucketWeak) | (1 << PowerBucketNormal))
             : (day >= 3 && playerWins >= day - 1)
-                ? ["Strong", "Normal", "MetaBoss"]
-                : ["Normal", "Strong"];
+                ? ((1 << PowerBucketStrong) | (1 << PowerBucketNormal) | (1 << PowerBucketMetaBoss))
+                : ((1 << PowerBucketNormal) | (1 << PowerBucketStrong));
 
         int estimatedCapacity = Math.Max(16, preferRealCommunity ? totalRealCommunityPreferred + 32 : totalAllEntries);
         var tier1 = new List<GhostIndexEntry>(Math.Min(estimatedCapacity, 512));
@@ -3530,7 +3905,7 @@ public sealed class PvpGhostPool
             if (seenBoardIds != null && !string.IsNullOrEmpty(e.BoardId) && !seenBoardIds.Add(e.BoardId)) return;
 
             fallback.Add(e);
-            bool bucketHit = MatchesPowerBucketCode(e.PowerBucketCode, preferredBuckets);
+            bool bucketHit = ((preferredBucketMask >> e.PowerBucketCode) & 1) != 0;
             int winDiff = Math.Abs(e.Wins - playerWins);
             if (bucketHit && winDiff <= 1)
                 tier1.Add(e);
@@ -3659,25 +4034,28 @@ public sealed class PvpGhostPool
         }
         if (staticSource.Length == 0) return null;
 
-        string[] preferredBuckets = playerLosses >= playerWins + 2
-            ? ["Weak", "Normal"]
+        // 使用 byte 位掩码替代字符串数组 + MatchesPowerBucketCode(byte->string) 比较
+        int preferredBucketMask = playerLosses >= playerWins + 2
+            ? ((1 << PowerBucketWeak) | (1 << PowerBucketNormal))
             : (day >= 3 && playerWins >= day - 1)
-                ? ["Strong", "Normal", "MetaBoss"]
-                : ["Normal", "Strong"];
+                ? ((1 << PowerBucketStrong) | (1 << PowerBucketNormal) | (1 << PowerBucketMetaBoss))
+                : ((1 << PowerBucketNormal) | (1 << PowerBucketStrong));
 
-        var tier1 = new List<GhostIndexEntry>();
-        var tier2 = new List<GhostIndexEntry>();
-        var fallback = new List<GhostIndexEntry>();
-        var seenBoardIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool includePlayerSeparately = bucket.PlayerGhosts.Length > 0 && !ReferenceEquals(staticSource, bucket.All);
+        int estimatedTotal = staticSource.Length + (includePlayerSeparately ? bucket.PlayerGhosts.Length : 0);
+        var tier1 = new List<GhostIndexEntry>(Math.Min(estimatedTotal, 64));
+        var tier2 = new List<GhostIndexEntry>(Math.Min(estimatedTotal, 128));
+        var fallback = new List<GhostIndexEntry>(estimatedTotal);
+        // 静态池在建桶前已通过 _knownBoardIds 全局去重；仅当 staticSource 含 PlayerGhost 且需追加 PlayerGhosts 时才惰性记录少量重复 ID
+        HashSet<string>? seenStaticPlayerIds = null;
 
         void ConsiderCandidate(GhostIndexEntry e)
         {
-            if (!string.IsNullOrEmpty(e.BoardId) && !seenBoardIds.Add(e.BoardId)) return;
             // D2-P1-10：仅标准分区施加 Day 1 血量/等级上限拦截，允许高血自定义/词条分区正常匹配 Day 1 同分区对手
             if (isStandardPartition && day <= 1 && (e.Level > 2 || e.HealthMax > 550)) return;
 
             fallback.Add(e);
-            bool bucketHit = MatchesPowerBucketCode(e.PowerBucketCode, preferredBuckets);
+            bool bucketHit = ((preferredBucketMask >> e.PowerBucketCode) & 1) != 0;
             int winDiff = Math.Abs(e.Wins - playerWins);
             if (bucketHit && winDiff <= 1)
                 tier1.Add(e);
@@ -3687,9 +4065,26 @@ public sealed class PvpGhostPool
 
         // 所有真实盘面（社区/天梯实盘 + 本服 SQLite 真人镜像）进入同一候选池，严格按 1:1 盘面等概率参与筛选与抽样
         for (int i = 0; i < staticSource.Length; i++)
-            ConsiderCandidate(staticSource[i]);
-        for (int i = 0; i < bucket.PlayerGhosts.Length; i++)
-            ConsiderCandidate(bucket.PlayerGhosts[i]);
+        {
+            var e = staticSource[i];
+            if (includePlayerSeparately && e.IsPlayerGhost && !string.IsNullOrEmpty(e.BoardId))
+            {
+                seenStaticPlayerIds ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                seenStaticPlayerIds.Add(e.BoardId);
+            }
+            ConsiderCandidate(e);
+        }
+
+        if (includePlayerSeparately)
+        {
+            for (int i = 0; i < bucket.PlayerGhosts.Length; i++)
+            {
+                var pe = bucket.PlayerGhosts[i];
+                if (seenStaticPlayerIds != null && !string.IsNullOrEmpty(pe.BoardId) && seenStaticPlayerIds.Contains(pe.BoardId))
+                    continue;
+                ConsiderCandidate(pe);
+            }
+        }
 
         // 按优先级逐级做严格等概率拒绝采样（优先满足防连碰 + 单局英雄频次平滑）
         if (tier1.Count > 0)

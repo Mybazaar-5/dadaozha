@@ -22,6 +22,28 @@ public static class Program
             return 0;
         }
 
+        // 0. PvP 镜像池零双计 PermanentAdd 校准模式 (--calibrate-ghosts <in> --calibrate-out <out> [--data <GameData.db>])
+        if (!string.IsNullOrWhiteSpace(options.CalibrateGhostsInputPath))
+        {
+            if (string.IsNullOrWhiteSpace(options.CalibrateGhostsOutputPath))
+            {
+                Console.Error.WriteLine("[错误] 使用 --calibrate-ghosts 时必须同时指定 --calibrate-out <输出jsonl路径>。");
+                return 2;
+            }
+
+            string? effectiveDataPath = !string.IsNullOrWhiteSpace(options.DataPath)
+                ? options.DataPath
+                : ResolveDefaultDistGameDataPath();
+            var calRepo = GameDatabaseLoader.Load(effectiveDataPath, options.TranslationPath);
+            var calSummary = GhostPoolCalibrator.CalibrateFile(
+                options.CalibrateGhostsInputPath,
+                options.CalibrateGhostsOutputPath,
+                calRepo,
+                options.MaxDegreeOfParallelism,
+                Console.WriteLine);
+            return calSummary.LeakedObservedAttrLines == 0 ? 0 : 1;
+        }
+
         var repo = GameDatabaseLoader.Load(options.DataPath, options.TranslationPath);
 
         // 1. 外部真实社区数据导入模式 (--import-real <path>)
@@ -129,5 +151,26 @@ public static class Program
         totalSw.Stop();
         log?.Invoke($"[管线完成] 总耗时 {totalSw.Elapsed.TotalSeconds:F2}s，报告已写入 {report.ReportPath}");
         return (tournament, grading, sampling, report);
+    }
+
+    /// <summary>
+    /// 为 --calibrate-ghosts 模式默认定位仓库内 dist/data/GameData.db（找不到时回退交给 GameDatabaseLoader 自动探测）。
+    /// </summary>
+    private static string? ResolveDefaultDistGameDataPath()
+    {
+        string cwdCandidate = Path.Combine(Environment.CurrentDirectory, "dist", "data", "GameData.db");
+        if (File.Exists(cwdCandidate))
+            return cwdCandidate;
+
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null)
+        {
+            string cand = Path.Combine(dir.FullName, "dist", "data", "GameData.db");
+            if (File.Exists(cand))
+                return cand;
+            dir = dir.Parent;
+        }
+
+        return null;
     }
 }

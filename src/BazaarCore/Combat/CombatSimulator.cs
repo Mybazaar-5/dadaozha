@@ -391,6 +391,8 @@ public static class CombatSimulator
         var timedTransformExpiries = new List<TimedTransformExpiry>();
         var temporaryTransformStack = new List<TemporaryTransformFrame>();
         var temporaryTransforms = new List<CombatTemporaryTransformRecord>();
+        // 懒分配追踪战中发生附魔变更的战前活卡（不依赖 recordEvents，原生兼容同步 PvP 缓存命中且无附魔战局零分配）
+        Dictionary<(string OwnerPlayerId, string CardInstanceId), (CardInstance SimCard, string? LastCombatEnchantment)>? combatEnchantChanges = null;
         var prevAuraTargets = recordEvents
             ? new Dictionary<(string SourceCardId, string AuraId), (HashSet<string> CardIds, HashSet<string> PlayerIds)>()
             : null;
@@ -1517,6 +1519,22 @@ public static class CombatSimulator
                         DispatchEvent("TTriggerOnSandstorm", p1, null, null, null);
                     }
                 },
+                OnCardEnchanted = (cardOwner, enchantedCard) =>
+                {
+                    triggerIndexDirty = true;
+                    tempoIntervalDirty = true;
+                    RefreshCombatAuraDependencyMask();
+                    auraDirty = true;
+                    FlushDirtyAurasIfNeeded();
+
+                    // 仅追踪战前已存在的卡牌（CombatSourceCard != null），供战后精准还原临时附魔并跳过战中纯临时生成卡
+                    if (cardOwner != null && enchantedCard != null && enchantedCard.CombatSourceCard != null)
+                    {
+                        combatEnchantChanges ??= new Dictionary<(string OwnerPlayerId, string CardInstanceId), (CardInstance SimCard, string? LastCombatEnchantment)>();
+                        var key = (cardOwner.PlayerId, enchantedCard.InstanceId);
+                        combatEnchantChanges[key] = (enchantedCard, enchantedCard.Enchantment);
+                    }
+                },
                 OnBoardTopologyChanged = (_, _) =>
                 {
                     // D1-P1-11：附魔摘除/变形/标签变更/任务完成等导致能力或棋盘拓扑变更时，先刷新光环依赖掩码再强制重算全量光环
@@ -1872,7 +1890,8 @@ public static class CombatSimulator
             CardInstance? savingCard = null;
             List<(CardInstance Card, AbilityDefinition Ability, RuleExecutionContext Ctx)>? localImmediate = null;
             List<(CardInstance Card, AbilityDefinition Ability, RuleExecutionContext Ctx)>? localImmediateTransforms = null;
-            List<(CardInstance Card, AbilityDefinition Ability, RuleExecutionContext Ctx)>? localDeferredCounters = null;
+            List<(CardInstance Card, AbilityDefinition Ability, RuleExecutionContext Ctx, bool ReevaluatePrerequisites)>? localDeferredCounters = null;
+            bool ranInPlaceCounterMutation = false;
 
             for (int i = 0; i < indexedList.Count; i++)
             {
@@ -1893,12 +1912,18 @@ public static class CombatSimulator
                     if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", abCtx))
                         continue;
 
-                    if (IsEndOfEventCounterLimiter(indexedList, card, ab))
+                    var immCounterKind = SelfCounterAbilityClassifier.Classify(card, ab, eventType, isCombat: true);
+                    if (immCounterKind == SelfCounterAbilityKind.ConditionalPostReset)
+                    {
+                        localDeferredCounters ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
+                        localDeferredCounters.Add((card, ab, abCtx, true));
+                    }
+                    else if (immCounterKind == SelfCounterAbilityKind.LimiterIncrement)
                     {
                         if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
                             continue;
-                        localDeferredCounters ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext)>(2);
-                        localDeferredCounters.Add((card, ab, abCtx));
+                        localDeferredCounters ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
+                        localDeferredCounters.Add((card, ab, abCtx, false));
                     }
                     else if (ab.Action?.Type is "TActionCardTransform" or "TActionCardTransformDestroyed")
                     {
@@ -1937,6 +1962,29 @@ public static class CombatSimulator
                     continue;
                 }
 
+                bool isSelfCardFired = eventType == "TTriggerOnCardFired" && sourceCard == card;
+                var counterKind = isSelfCardFired
+                    ? SelfCounterAbilityKind.None
+                    : SelfCounterAbilityClassifier.Classify(card, ab, eventType, isCombat: true);
+
+                if (counterKind == SelfCounterAbilityKind.ConditionalPostReset)
+                {
+                    if (eventType == "TTriggerOnCardAttributeChanged"
+                        && IsSelfArmedHasteLatchReaction(card, ab)
+                        && sourceCard != null
+                        && !ReferenceEquals(sourceCard, card))
+                        continue;
+
+                    if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", abCtx))
+                        continue;
+
+                    // 条件触发后的计数重置（如 28 个战斗技能 Ab[2] Counter Reset）：
+                    // 延迟至同轮末尾并实时重估 Prerequisites，确保先序 ThresholdIncrement 已完成递增且主效果 Ab[0] 已消费阈值。
+                    localDeferredCounters ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
+                    localDeferredCounters.Add((card, ab, abCtx, true));
+                    continue;
+                }
+
                 if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
                     continue;
 
@@ -1949,16 +1997,40 @@ public static class CombatSimulator
                 if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", abCtx))
                     continue;
 
-                if (eventType == "TTriggerOnCardFired" && sourceCard == card)
+                if (isSelfCardFired)
                 {
                     localImmediate ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext)>(4);
                     localImmediate.Add((card, ab, abCtx));
                 }
-                else if (IsSelfCounterIncrementAbility(ab))
+                else if (counterKind == SelfCounterAbilityKind.ThresholdIncrement)
                 {
-                    // 同卡自增计数（Custom_*）在同轮匹配完成后即时更新，避免占用主效果 250ms ICD 槽位或引起首触发重入
-                    localDeferredCounters ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext)>(2);
-                    localDeferredCounters.Add((card, ab, abCtx));
+                    // 阈值触发型自增计数（如 Shield Bash / Flurry of Blows / Alacrity 等 28 个战斗技能 Ab[1]）：
+                    // 在同轮匹配循环内就地立即递增，确保紧随其后的主效果 Ab[0] 在第 N 次事件当刻立即满足阈值（消除每 N 次退化为 N+1 次缺陷）。
+                    FlushDirtyAurasIfNeeded();
+                    var prevAb = activeExec.AbilityId;
+                    var prevAbObj = activeExec.Ability;
+                    var prevTrigSrc = activeExec.TriggerSourceCardInstanceId;
+                    activeExec.AbilityId = ab.Id;
+                    activeExec.Ability = ab;
+                    activeExec.TriggerSourceCardInstanceId = (sourceCard ?? targetCard)?.InstanceId;
+                    try
+                    {
+                        AbilityExecutor.ExecuteAction(ab.Action, card, abCtx);
+                    }
+                    finally
+                    {
+                        activeExec.AbilityId = prevAb;
+                        activeExec.Ability = prevAbObj;
+                        activeExec.TriggerSourceCardInstanceId = prevTrigSrc;
+                    }
+                    ranInPlaceCounterMutation = true;
+                }
+                else if (counterKind == SelfCounterAbilityKind.LimiterIncrement)
+                {
+                    // 限次型自增计数（Equal 0 / LessThan 上界保护，如 Hard Shell / Rigged / Healthy Jolt / Jack of All Trades）：
+                    // 在同轮匹配完成后即时更新，确保首次/前 N 次主效果顺利通过门控，且不占用 250ms ICD 槽位。
+                    localDeferredCounters ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
+                    localDeferredCounters.Add((card, ab, abCtx, false));
                 }
                 else if (string.Equals(card.Template.Type, "PlayerEffect", StringComparison.OrdinalIgnoreCase)
                     || IsStatGainAbility(ab)
@@ -2058,6 +2130,12 @@ public static class CombatSimulator
                     ClampSideAmmo(p2);
                 }
             }
+            else if (!executeAllImmediate && ranInPlaceCounterMutation)
+            {
+                RecalculateCombatAurasIfDynamic();
+                ClampSideAmmo(p1);
+                ClampSideAmmo(p2);
+            }
 
             if (localImmediateTransforms != null)
             {
@@ -2101,9 +2179,11 @@ public static class CombatSimulator
             {
                 for (int i = 0; i < localDeferredCounters.Count; i++)
                 {
-                    var (card, ab, abCtx) = localDeferredCounters[i];
+                    var (card, ab, abCtx, reevaluatePrereqs) = localDeferredCounters[i];
                     if (savingCard != null && !ReferenceEquals(card, savingCard)) continue;
                     if (!executeAllImmediate && (card.IsDestroyed || card.IsDisabled)) continue;
+                    if (reevaluatePrereqs && !ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                        continue;
                     var prevAb = activeExec.AbilityId;
                     var prevAbObj = activeExec.Ability;
                     var prevTrigSrc = activeExec.TriggerSourceCardInstanceId;
@@ -3170,6 +3250,40 @@ public static class CombatSimulator
             }
         }
 
+        // 汇总本场战斗中所有战前卡牌的临时附魔变更（不含纯永久/当日/本小时且表层未被临时覆写的变更），
+        // 在 SyncPermanentChangesBack 回写原卡前完成基线比对，保证同步 PvP（recordEvents=false）与 Green Screen 先附魔后变形均无遗漏。
+        var temporaryEnchantments = combatEnchantChanges != null && combatEnchantChanges.Count > 0
+            ? new List<CombatTemporaryEnchantmentRecord>(combatEnchantChanges.Count)
+            : new List<CombatTemporaryEnchantmentRecord>(0);
+        if (combatEnchantChanges != null && combatEnchantChanges.Count > 0)
+        {
+            foreach (var (key, entry) in combatEnchantChanges)
+            {
+                var simCard = entry.SimCard;
+                var origCard = simCard.CombatSourceCard;
+                if (origCard == null) continue;
+
+                bool nonCombatEnchChanged =
+                    !string.Equals(simCard.PermanentEnchantment, origCard.PermanentEnchantment, StringComparison.Ordinal)
+                    || !string.Equals(simCard.DayEnchantment, origCard.DayEnchantment, StringComparison.Ordinal)
+                    || !string.Equals(simCard.HourEnchantment, origCard.HourEnchantment, StringComparison.Ordinal);
+                string? authoritativePostCombatEnch =
+                    simCard.HourEnchantment ?? simCard.DayEnchantment ?? simCard.PermanentEnchantment;
+
+                if (!nonCombatEnchChanged
+                    || !string.Equals(simCard.Enchantment, authoritativePostCombatEnch, StringComparison.Ordinal))
+                {
+                    temporaryEnchantments.Add(new CombatTemporaryEnchantmentRecord
+                    {
+                        OwnerPlayerId = key.OwnerPlayerId,
+                        CardInstanceId = key.CardInstanceId,
+                        PreCombatEnchantment = authoritativePostCombatEnch,
+                        LastCombatEnchantment = entry.LastCombatEnchantment
+                    });
+                }
+            }
+        }
+
         var result = new CombatResult
         {
             WinnerPlayerId = p1Won ? p1.PlayerId : p2.PlayerId,
@@ -3189,6 +3303,7 @@ public static class CombatSimulator
             Events = events,
             Timeline = timeline,
             TemporaryTransforms = temporaryTransforms,
+            TemporaryEnchantments = temporaryEnchantments,
             PostCombatOps = mechanicRuntime != null ? mechanicRuntime.PostCombatOps : new List<PostCombatMutationOp>(),
             MechanicDiagnostics = mechanicRuntime != null ? mechanicRuntime.Diagnostics : new List<MechanicDiagnostic>(),
             MechanicCircuitBreakerTrips = mechanicRuntime?.TrippedCircuitBreakersCount ?? 0,
@@ -4728,62 +4843,8 @@ public static class CombatSimulator
         return false;
     }
 
-    private static bool IsSelfCounterIncrementAbility(AbilityDefinition ab)
-        => ab.Action != null
-        && string.Equals(ab.Action.Type, "TActionCardModifyAttribute", StringComparison.Ordinal)
-        && string.Equals(ab.Action.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal)
-        && !string.IsNullOrEmpty(ab.Action.AttributeType)
-        && ab.Action.AttributeType.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase)
-        && ((ab.InternalName != null && ab.InternalName.Contains("Counter Increment", StringComparison.OrdinalIgnoreCase))
-            || string.Equals(ab.Priority, "Immediate", StringComparison.OrdinalIgnoreCase));
-
-    private static bool IsEndOfEventCounterLimiter(List<IndexedAbility> indexedList, CardInstance card, AbilityDefinition ab)
-    {
-        if (!IsSelfCounterIncrementAbility(ab)) return false;
-        if (ab.InternalName != null && ab.InternalName.Contains("Counter Increment", StringComparison.OrdinalIgnoreCase))
-            return true;
-        string? attr = ab.Action?.AttributeType;
-        if (string.IsNullOrEmpty(attr)) return false;
-        for (int i = 0; i < indexedList.Count; i++)
-        {
-            var sibling = indexedList[i];
-            if (!ReferenceEquals(sibling.Card, card) || ReferenceEquals(sibling.Ability, ab)) continue;
-            if (HasCounterUpperBoundPrerequisite(sibling.Ability.Prerequisites, attr))
-                return true;
-        }
-        return false;
-    }
-
-    private static bool HasCounterUpperBoundPrerequisite(List<RuleNode>? prerequisites, string attr)
-    {
-        if (prerequisites == null || prerequisites.Count == 0) return false;
-        for (int i = 0; i < prerequisites.Count; i++)
-        {
-            if (NodeChecksUpperBoundOnAttr(prerequisites[i], attr))
-                return true;
-        }
-        return false;
-    }
-
-    private static bool NodeChecksUpperBoundOnAttr(RuleNode? node, string attr, int depth = 0)
-    {
-        if (node == null || depth > 8) return false;
-        if (string.Equals(node.Attribute, attr, StringComparison.OrdinalIgnoreCase)
-            && node.ComparisonOperator is "Equal" or "LessThan" or "LessThanOrEqual")
-        {
-            return true;
-        }
-        if (NodeChecksUpperBoundOnAttr(node.Subject, attr, depth + 1)) return true;
-        if (NodeChecksUpperBoundOnAttr(node.Source, attr, depth + 1)) return true;
-        if (NodeChecksUpperBoundOnAttr(node.Target, attr, depth + 1)) return true;
-        var single = node.GetSingleCondition(GameDatabaseLoader.JsonOptions);
-        if (NodeChecksUpperBoundOnAttr(single, attr, depth + 1)) return true;
-        foreach (var sub in node.GetConditionList(GameDatabaseLoader.JsonOptions))
-        {
-            if (NodeChecksUpperBoundOnAttr(sub, attr, depth + 1)) return true;
-        }
-        return false;
-    }
+    // 注：旧版 IsSelfCounterIncrementAbility / IsEndOfEventCounterLimiter / NodeChecksUpperBoundOnAttr
+    // 已统一收口至 BazaarCore.Engine.SelfCounterAbilityClassifier，消除局外/战斗两套规则分叉。
 
     private static void CollectTriggerTypes(RuleNode trigger, HashSet<string> types)
     {

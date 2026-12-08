@@ -2457,6 +2457,7 @@ public sealed class LobbyStore
                             run.LastCompletedPvpDay = Math.Max(run.LastCompletedPvpDay, action.SimDay);
                             run.SetBasePlayerAttribute(EPlayerAttributeType.Prestige, 0);
                             run.PublishPublicSummary();
+                            run.BumpStateVersion();
 
                             // 严格落盘序（兼顾 W1-A SQL 终态守卫）：先写含 EndRunDefeat 的完整终局快照，再 MarkRunEnded
                             if (_db != null)
@@ -2491,6 +2492,7 @@ public sealed class LobbyStore
                             int curPrestige = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, action.FinalPrestige);
                             run.SetBasePlayerAttribute(EPlayerAttributeType.Prestige, Math.Max(0, Math.Min(curPrestige, action.FinalPrestige)));
                             run.PublishPublicSummary();
+                            run.BumpStateVersion();
 
                             if (_db != null)
                             {

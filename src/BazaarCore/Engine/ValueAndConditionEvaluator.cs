@@ -31,7 +31,7 @@ public static class ValueAndConditionEvaluator
 
     internal static void SetSandstormActive(RuleExecutionContext ctx, bool isActive)
     {
-        SandstormOverrides.AddOrUpdate(ctx, new StrongBox<bool>(isActive));
+        ctx.SandstormActiveOverride = isActive;
     }
 
     public static double EvaluateValue(RuleNode? node, RuleExecutionContext ctx, double fallback = 0)
@@ -186,60 +186,153 @@ public static class ValueAndConditionEvaluator
     private static double EvaluateCardAttr(RuleNode node, RuleExecutionContext ctx, bool unscaled, bool aggregate)
     {
         var attr = node.ResolveCardAttributeName("Ammo");
-        var cards = ResolveValueTargets(node.Target, ctx);
-        if (cards.Count == 0) return node.DefaultValue ?? 0;
-
-        if (aggregate)
+        if (node.Target == null)
         {
-            double sum = 0;
-            for (int i = 0; i < cards.Count; i++)
-            {
-                if (cards[i].HasAttribute(attr))
-                    sum += GetCardAttr(cards[i], attr, ctx, unscaled);
-            }
-            return sum;
+            var cur = ctx.CurrentTargetCard;
+            if (cur == null) return node.DefaultValue ?? 0;
+            if (aggregate)
+                return cur.HasAttribute(attr) ? GetCardAttr(cur, attr, ctx, unscaled) : 0;
+            return cur.HasAttribute(attr) ? GetCardAttr(cur, attr, ctx, unscaled) : (node.DefaultValue ?? 0);
         }
 
-        return cards[0].HasAttribute(attr)
-            ? GetCardAttr(cards[0], attr, ctx, unscaled)
-            : (node.DefaultValue ?? 0);
+        var cards = TargetResolver.RentCardList(out bool pooled);
+        try
+        {
+            AbilityExecutor.ResolveActionTargetsInto(node.Target, ctx, cards, int.MaxValue);
+            if (cards.Count == 0) return node.DefaultValue ?? 0;
+
+            if (aggregate)
+            {
+                double sum = 0;
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    if (cards[i].HasAttribute(attr))
+                        sum += GetCardAttr(cards[i], attr, ctx, unscaled);
+                }
+                return sum;
+            }
+
+            return cards[0].HasAttribute(attr)
+                ? GetCardAttr(cards[0], attr, ctx, unscaled)
+                : (node.DefaultValue ?? 0);
+        }
+        finally
+        {
+            TargetResolver.ReturnCardList(cards, pooled);
+        }
     }
 
     private static double EvaluatePlayerAttr(RuleNode node, RuleExecutionContext ctx, bool unscaled)
     {
         if (node.Target == null) return node.DefaultValue ?? 0;
         var attr = node.ResolvePlayerAttributeName("Burn");
-        var players = TargetResolver.ResolvePlayers(node.Target, ctx);
-        if (players.Count == 0) return node.DefaultValue ?? 0;
-        double raw = unscaled ? players[0].GetAttributeUnscaled(attr) : players[0].GetAttribute(attr);
-        return Math.Round(raw, MidpointRounding.AwayFromZero);
+        var players = TargetResolver.RentPlayerList(out bool pooled);
+        try
+        {
+            TargetResolver.ResolvePlayersInto(node.Target, ctx, players);
+            if (players.Count == 0) return node.DefaultValue ?? 0;
+            double raw = unscaled ? players[0].GetAttributeUnscaled(attr) : players[0].GetAttribute(attr);
+            return Math.Round(raw, MidpointRounding.AwayFromZero);
+        }
+        finally
+        {
+            TargetResolver.ReturnPlayerList(players, pooled);
+        }
     }
 
     private static double EvaluateCardCount(RuleNode node, RuleExecutionContext ctx)
     {
-        var cards = ResolveValueTargets(node.Target, ctx);
-        return cards.Count == 0 ? (node.DefaultValue ?? 0) : cards.Count;
+        if (node.Target == null)
+            return ctx.CurrentTargetCard != null ? 1 : (node.DefaultValue ?? 0);
+        var cards = TargetResolver.RentCardList(out bool pooled);
+        try
+        {
+            AbilityExecutor.ResolveActionTargetsInto(node.Target, ctx, cards, int.MaxValue);
+            return cards.Count == 0 ? (node.DefaultValue ?? 0) : cards.Count;
+        }
+        finally
+        {
+            TargetResolver.ReturnCardList(cards, pooled);
+        }
     }
 
     private static double EvaluateUniqueCardCount(RuleNode node, RuleExecutionContext ctx)
     {
-        var cards = ResolveValueTargets(node.Target, ctx);
-        if (cards.Count == 0) return node.DefaultValue ?? 0;
-        return cards.Select(c => c.Template.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        if (node.Target == null)
+            return ctx.CurrentTargetCard != null ? 1 : (node.DefaultValue ?? 0);
+        var cards = TargetResolver.RentCardList(out bool pooled);
+        try
+        {
+            AbilityExecutor.ResolveActionTargetsInto(node.Target, ctx, cards, int.MaxValue);
+            if (cards.Count == 0) return node.DefaultValue ?? 0;
+            if (cards.Count == 1) return 1;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < cards.Count; i++)
+                seen.Add(cards[i].Template.Id);
+            return seen.Count;
+        }
+        finally
+        {
+            TargetResolver.ReturnCardList(cards, pooled);
+        }
     }
 
     private static double EvaluateTagCount(RuleNode node, RuleExecutionContext ctx)
     {
-        var cards = ResolveValueTargets(node.Target, ctx);
-        if (cards.Count == 0) return node.DefaultValue ?? 0;
-        return CountTags(cards, node.Distinct ?? true);
+        if (node.Target == null)
+        {
+            if (ctx.CurrentTargetCard == null) return node.DefaultValue ?? 0;
+            var single = TargetResolver.RentCardList(out bool sPooled);
+            try
+            {
+                single.Add(ctx.CurrentTargetCard);
+                return CountTags(single, node.Distinct ?? true);
+            }
+            finally
+            {
+                TargetResolver.ReturnCardList(single, sPooled);
+            }
+        }
+        var cards = TargetResolver.RentCardList(out bool pooled);
+        try
+        {
+            AbilityExecutor.ResolveActionTargetsInto(node.Target, ctx, cards, int.MaxValue);
+            if (cards.Count == 0) return node.DefaultValue ?? 0;
+            return CountTags(cards, node.Distinct ?? true);
+        }
+        finally
+        {
+            TargetResolver.ReturnCardList(cards, pooled);
+        }
     }
 
     private static double EvaluateHeroCount(RuleNode node, RuleExecutionContext ctx)
     {
-        var cards = ResolveValueTargets(node.Target, ctx);
-        if (cards.Count == 0) return node.DefaultValue ?? 0;
-        return CountHeroes(cards, node.IncludeCommon ?? true);
+        if (node.Target == null)
+        {
+            if (ctx.CurrentTargetCard == null) return node.DefaultValue ?? 0;
+            var single = TargetResolver.RentCardList(out bool sPooled);
+            try
+            {
+                single.Add(ctx.CurrentTargetCard);
+                return CountHeroes(single, node.IncludeCommon ?? true);
+            }
+            finally
+            {
+                TargetResolver.ReturnCardList(single, sPooled);
+            }
+        }
+        var cards = TargetResolver.RentCardList(out bool pooled);
+        try
+        {
+            AbilityExecutor.ResolveActionTargetsInto(node.Target, ctx, cards, int.MaxValue);
+            if (cards.Count == 0) return node.DefaultValue ?? 0;
+            return CountHeroes(cards, node.IncludeCommon ?? true);
+        }
+        finally
+        {
+            TargetResolver.ReturnCardList(cards, pooled);
+        }
     }
 
     private static int CountTags(IReadOnlyList<CardInstance> cards, bool distinct)
@@ -321,13 +414,29 @@ public static class ValueAndConditionEvaluator
         {
             case "TPrerequisiteCardCount":
             {
-                int count = AbilityExecutor.ResolveActionTargets(p.Subject ?? DefaultSelfCardTarget, ctx, int.MaxValue).Count;
-                return Compare(count, p.ResolveComparisonOperator(preferComparisonField: true), p.Amount ?? 0);
+                var cards = TargetResolver.RentCardList(out bool pooled);
+                try
+                {
+                    AbilityExecutor.ResolveActionTargetsInto(p.Subject ?? DefaultSelfCardTarget, ctx, cards, int.MaxValue);
+                    return Compare(cards.Count, p.ResolveComparisonOperator(preferComparisonField: true), p.Amount ?? 0);
+                }
+                finally
+                {
+                    TargetResolver.ReturnCardList(cards, pooled);
+                }
             }
             case "TPrerequisitePlayer":
             {
-                var players = TargetResolver.ResolvePlayers(p.Subject ?? DefaultAbsPlayerTarget, ctx);
-                return players.Count > 0;
+                var players = TargetResolver.RentPlayerList(out bool pooled);
+                try
+                {
+                    TargetResolver.ResolvePlayersInto(p.Subject ?? DefaultAbsPlayerTarget, ctx, players);
+                    return players.Count > 0;
+                }
+                finally
+                {
+                    TargetResolver.ReturnPlayerList(players, pooled);
+                }
             }
             case "TPrerequisiteRun":
             {
@@ -413,59 +522,65 @@ public static class ValueAndConditionEvaluator
             case "TCardConditionalAnd":
             {
                 var subs = cond.GetConditionList(GameDatabaseLoader.JsonOptions);
-                var normal = new List<RuleNode>();
-                var composite = new List<RuleNode>();
-                var aggregate = new List<RuleNode>();
-                foreach (var sub in subs)
-                {
-                    if (sub.Type is "TCardConditionalAnd" or "TCardConditionalOr")
-                        composite.Add(sub);
-                    else if (sub.Type is "TCardConditionalAttributeHighest" or "TCardConditionalAttributeLowest")
-                        aggregate.Add(sub);
-                    else
-                        normal.Add(sub);
-                }
-
                 var current = new List<(CardInstance Card, PlayerState Owner)>(pairs);
-                foreach (var n in normal) current = FilterCardCandidatePairs(n, current, ctx);
-                foreach (var c in composite) current = FilterCardCandidatePairs(c, current, ctx);
-                foreach (var a in aggregate) current = FilterCardCandidatePairs(a, current, ctx);
+                // 3 遍原位索引分类（Normal -> Composite -> Aggregate），彻底消除 3 个临时 List<RuleNode> 分配
+                for (int i = 0; i < subs.Count && current.Count > 0; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is not ("TCardConditionalAnd" or "TCardConditionalOr" or "TCardConditionalAttributeHighest" or "TCardConditionalAttributeLowest"))
+                        current = FilterCardCandidatePairs(sub, current, ctx);
+                }
+                for (int i = 0; i < subs.Count && current.Count > 0; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is "TCardConditionalAnd" or "TCardConditionalOr")
+                        current = FilterCardCandidatePairs(sub, current, ctx);
+                }
+                for (int i = 0; i < subs.Count && current.Count > 0; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is "TCardConditionalAttributeHighest" or "TCardConditionalAttributeLowest")
+                        current = FilterCardCandidatePairs(sub, current, ctx);
+                }
                 return current;
             }
 
             case "TCardConditionalOr":
             {
                 var subs = cond.GetConditionList(GameDatabaseLoader.JsonOptions);
-                var normal = new List<RuleNode>();
-                var composite = new List<RuleNode>();
-                var aggregate = new List<RuleNode>();
-                foreach (var sub in subs)
-                {
-                    if (sub.Type is "TCardConditionalAnd" or "TCardConditionalOr")
-                        composite.Add(sub);
-                    else if (sub.Type is "TCardConditionalAttributeHighest" or "TCardConditionalAttributeLowest")
-                        aggregate.Add(sub);
-                    else
-                        normal.Add(sub);
-                }
-
                 var matched = new HashSet<CardInstance>(ReferenceEqualityComparer.Instance);
-                void UnionSubList(List<RuleNode> list)
+                for (int i = 0; i < subs.Count; i++)
                 {
-                    foreach (var sub in list)
+                    var sub = subs[i];
+                    if (sub.Type is not ("TCardConditionalAnd" or "TCardConditionalOr" or "TCardConditionalAttributeHighest" or "TCardConditionalAttributeLowest"))
                     {
-                        foreach (var p in FilterCardCandidatePairs(sub, pairs, ctx))
-                            matched.Add(p.Card);
+                        var part = FilterCardCandidatePairs(sub, pairs, ctx);
+                        for (int k = 0; k < part.Count; k++) matched.Add(part[k].Card);
                     }
                 }
-                UnionSubList(normal);
-                UnionSubList(composite);
-                UnionSubList(aggregate);
+                for (int i = 0; i < subs.Count; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is "TCardConditionalAnd" or "TCardConditionalOr")
+                    {
+                        var part = FilterCardCandidatePairs(sub, pairs, ctx);
+                        for (int k = 0; k < part.Count; k++) matched.Add(part[k].Card);
+                    }
+                }
+                for (int i = 0; i < subs.Count; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is "TCardConditionalAttributeHighest" or "TCardConditionalAttributeLowest")
+                    {
+                        var part = FilterCardCandidatePairs(sub, pairs, ctx);
+                        for (int k = 0; k < part.Count; k++) matched.Add(part[k].Card);
+                    }
+                }
 
                 var res = new List<(CardInstance, PlayerState)>(matched.Count);
-                foreach (var p in pairs)
+                for (int i = 0; i < pairs.Count; i++)
                 {
-                    if (matched.Contains(p.Card)) res.Add(p);
+                    if (matched.Contains(pairs[i].Card)) res.Add(pairs[i]);
                 }
                 return res;
             }
@@ -781,59 +896,64 @@ public static class ValueAndConditionEvaluator
             case "TPlayerConditionalAnd":
             {
                 var subs = cond.GetConditionList(GameDatabaseLoader.JsonOptions);
-                var normal = new List<RuleNode>();
-                var composite = new List<RuleNode>();
-                var aggregate = new List<RuleNode>();
-                foreach (var sub in subs)
-                {
-                    if (sub.Type is "TPlayerConditionalAnd" or "TPlayerConditionalOr")
-                        composite.Add(sub);
-                    else if (sub.Type is "TPlayerConditionalAttributeHighest" or "TPlayerConditionalAttributeLowest")
-                        aggregate.Add(sub);
-                    else
-                        normal.Add(sub);
-                }
-
                 var current = new List<PlayerState>(players);
-                foreach (var n in normal) current = FilterPlayerCandidates(n, current, ctx);
-                foreach (var c in composite) current = FilterPlayerCandidates(c, current, ctx);
-                foreach (var a in aggregate) current = FilterPlayerCandidates(a, current, ctx);
+                for (int i = 0; i < subs.Count && current.Count > 0; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is not ("TPlayerConditionalAnd" or "TPlayerConditionalOr" or "TPlayerConditionalAttributeHighest" or "TPlayerConditionalAttributeLowest"))
+                        current = FilterPlayerCandidates(sub, current, ctx);
+                }
+                for (int i = 0; i < subs.Count && current.Count > 0; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is "TPlayerConditionalAnd" or "TPlayerConditionalOr")
+                        current = FilterPlayerCandidates(sub, current, ctx);
+                }
+                for (int i = 0; i < subs.Count && current.Count > 0; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is "TPlayerConditionalAttributeHighest" or "TPlayerConditionalAttributeLowest")
+                        current = FilterPlayerCandidates(sub, current, ctx);
+                }
                 return current;
             }
 
             case "TPlayerConditionalOr":
             {
                 var subs = cond.GetConditionList(GameDatabaseLoader.JsonOptions);
-                var normal = new List<RuleNode>();
-                var composite = new List<RuleNode>();
-                var aggregate = new List<RuleNode>();
-                foreach (var sub in subs)
-                {
-                    if (sub.Type is "TPlayerConditionalAnd" or "TPlayerConditionalOr")
-                        composite.Add(sub);
-                    else if (sub.Type is "TPlayerConditionalAttributeHighest" or "TPlayerConditionalAttributeLowest")
-                        aggregate.Add(sub);
-                    else
-                        normal.Add(sub);
-                }
-
                 var matched = new HashSet<PlayerState>(ReferenceEqualityComparer.Instance);
-                void UnionSubList(List<RuleNode> list)
+                for (int i = 0; i < subs.Count; i++)
                 {
-                    foreach (var sub in list)
+                    var sub = subs[i];
+                    if (sub.Type is not ("TPlayerConditionalAnd" or "TPlayerConditionalOr" or "TPlayerConditionalAttributeHighest" or "TPlayerConditionalAttributeLowest"))
                     {
-                        foreach (var p in FilterPlayerCandidates(sub, players, ctx))
-                            matched.Add(p);
+                        var part = FilterPlayerCandidates(sub, players, ctx);
+                        for (int k = 0; k < part.Count; k++) matched.Add(part[k]);
                     }
                 }
-                UnionSubList(normal);
-                UnionSubList(composite);
-                UnionSubList(aggregate);
+                for (int i = 0; i < subs.Count; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is "TPlayerConditionalAnd" or "TPlayerConditionalOr")
+                    {
+                        var part = FilterPlayerCandidates(sub, players, ctx);
+                        for (int k = 0; k < part.Count; k++) matched.Add(part[k]);
+                    }
+                }
+                for (int i = 0; i < subs.Count; i++)
+                {
+                    var sub = subs[i];
+                    if (sub.Type is "TPlayerConditionalAttributeHighest" or "TPlayerConditionalAttributeLowest")
+                    {
+                        var part = FilterPlayerCandidates(sub, players, ctx);
+                        for (int k = 0; k < part.Count; k++) matched.Add(part[k]);
+                    }
+                }
 
                 var res = new List<PlayerState>(matched.Count);
-                foreach (var p in players)
+                for (int i = 0; i < players.Count; i++)
                 {
-                    if (matched.Contains(p)) res.Add(p);
+                    if (matched.Contains(players[i])) res.Add(players[i]);
                 }
                 return res;
             }
@@ -1018,7 +1138,11 @@ public static class ValueAndConditionEvaluator
     private static bool EvaluateSandstormCondition(RuleNode cond, RuleExecutionContext ctx)
     {
         bool active;
-        if (SandstormOverrides.TryGetValue(ctx, out var box))
+        if (ctx.SandstormActiveOverride.HasValue)
+        {
+            active = ctx.SandstormActiveOverride.Value;
+        }
+        else if (SandstormOverrides.TryGetValue(ctx, out var box))
         {
             active = box.Value;
         }

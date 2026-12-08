@@ -101,6 +101,36 @@ public static class AbilityExecutor
         if (!hasSoldScope && !string.Equals(target.Type, "TTargetCardXMost", StringComparison.Ordinal))
             return ResolveWithTargetingPriorities(target, ctx, maxCount);
 
+        return ResolveActionTargetsSlow(target, ctx, maxCount, hasSoldScope, soldScope);
+    }
+
+    /// <summary>无分配快路径目标解析：95%+ 常规战斗/光环求值直接写入调用方池化 List，遇 SoldScope/XMost 回落兼容路径。</summary>
+    internal static void ResolveActionTargetsInto(RuleNode? target, RuleExecutionContext ctx, List<CardInstance> result, int? maxCount = null)
+    {
+        result.Clear();
+        if (target == null) return;
+        if (maxCount.HasValue && maxCount.Value <= 0) return;
+
+        bool hasSoldScope = SoldCardScopes.TryGetValue(ctx.ActiveExecution, out var soldScope);
+        if (!hasSoldScope && !string.Equals(target.Type, "TTargetCardXMost", StringComparison.Ordinal))
+        {
+            TargetResolver.ResolveCardsInto(target, ctx, result, maxCount);
+            return;
+        }
+
+        var slow = ResolveActionTargetsSlow(target, ctx, maxCount, hasSoldScope, soldScope);
+        for (int i = 0; i < slow.Count; i++)
+            result.Add(slow[i]);
+    }
+
+    private static List<CardInstance> ResolveActionTargetsSlow(
+        RuleNode target,
+        RuleExecutionContext ctx,
+        int? maxCount,
+        bool hasSoldScope,
+        SoldCardScopeInfo? soldScope)
+    {
+
         bool isNeighborsSection = target.Type is "TTargetCardSection" or "TTargetCardRandom"
             && target.TargetSection is "SelfNeighbors" or "TriggerSourceNeighbors";
         bool needsSoldCardInSlot = target.Type is "TTargetCardSelf" or "TTargetCardTriggerSource"
@@ -1841,6 +1871,7 @@ public static class AbilityExecutor
                                 IsSkillSource = sourceCard.Template.Type == "Skill"
                             });
                             ctx.OnCardEnchanted?.Invoke(cardOwner, card);
+                            ctx.OnBoardTopologyChanged?.Invoke(cardOwner, card);
                             DispatchDetailed(ctx, "TTriggerOnCardEnchanted", cardOwner, sourceCard, card, cardOwner);
                         }
                     }
@@ -1942,6 +1973,7 @@ public static class AbilityExecutor
                                 IsSkillSource = sourceCard.Template.Type == "Skill"
                             });
                             ctx.OnCardEnchanted?.Invoke(cardOwner, card);
+                            ctx.OnBoardTopologyChanged?.Invoke(cardOwner, card);
                             DispatchDetailed(ctx, "TTriggerOnCardEnchanted", cardOwner, sourceCard, card, cardOwner);
                         }
                     }
@@ -2084,6 +2116,7 @@ public static class AbilityExecutor
                                         IsSkillSource = sourceCard.Template.Type == "Skill"
                                     });
                                     ctx.OnCardEnchanted?.Invoke(cardOwner, card);
+                                    ctx.OnBoardTopologyChanged?.Invoke(cardOwner, card);
                                     DispatchDetailed(ctx, "TTriggerOnCardEnchanted", cardOwner, sourceCard, card, cardOwner);
                                 }
                             }

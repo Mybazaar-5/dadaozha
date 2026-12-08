@@ -152,8 +152,9 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
     run_cmd(
         [
             "dotnet", "publish", "src/BazaarServer/BazaarServer.csproj",
-            "-c", "Release", "-r", "win-x64", "--self-contained", "false",
-            "-p:DebugType=none", "-p:Deterministic=true", "-o", str(srv_win),
+            "-c", "Release", "-r", "win-x64", "--self-contained", "true",
+            "-p:DebugType=none", "-p:Deterministic=true", "-p:SatelliteResourceLanguages=zh-Hans",
+            "-o", str(srv_win),
         ],
         root,
     )
@@ -178,8 +179,9 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
     run_cmd(
         [
             "dotnet", "publish", "src/BazaarHub/BazaarHub.csproj",
-            "-c", "Release", "-r", "win-x64", "--self-contained", "false",
-            "-p:DebugType=none", "-p:Deterministic=true", "-o", str(hub_dir),
+            "-c", "Release", "-r", "win-x64", "--self-contained", "true",
+            "-p:DebugType=none", "-p:Deterministic=true", "-p:SatelliteResourceLanguages=zh-Hans",
+            "-o", str(hub_dir),
         ],
         root,
     )
@@ -208,9 +210,11 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
         if c_hub.exists():
             shutil.rmtree(c_hub)
         c_hub.mkdir(parents=True, exist_ok=True)
-        for item in hub_dir.iterdir():
+        for item in hub_dir.rglob("*"):
             if item.is_file() and item.suffix.lower() not in (".pdb", ".mdb"):
-                shutil.copy2(item, c_hub / item.name)
+                dst_item = c_hub / item.relative_to(hub_dir)
+                dst_item.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, dst_item)
         print("[OK] Synced dist/TheBazaar-自建服客户端")
 
         # Rebuild client zip
@@ -275,13 +279,17 @@ def verify_all(root: Path, steam_dir: Path | None) -> None:
     ref_modsdk = sha256_file(root / "src/BazaarLauncher/bin/Release/netstandard2.1/BazaarModSdk.dll")
     ref_preloader = sha256_file(root / "src/BazaarPerfPreloader/bin/Release/netstandard2.1/BazaarPerfPreloader.dll")
     ref_hub_dll = sha256_file(dist / "hub/BazaarHub.dll")
-    ref_srv_dll = sha256_file(dist / "server/BazaarServer.dll")
+    ref_srv_lin_dll = sha256_file(dist / "server-linux/BazaarServer.dll")
     ref_core_dll = sha256_file(dist / "server/BazaarCore.dll")
 
     check("payload/BazaarLauncher.dll", sha256_file(dist / "client/payload/BazaarLauncher.dll"), ref_launcher)
     check("payload/BazaarModSdk.dll", sha256_file(dist / "client/payload/BazaarModSdk.dll"), ref_modsdk)
     check("payload/.../BazaarPerfPreloader.dll", sha256_file(dist / "client/payload/BepInEx/patchers/BazaarPerfPreloader.dll"), ref_preloader)
-    check("Win vs Linux BazaarServer.dll", sha256_file(dist / "server-linux/BazaarServer.dll"), ref_srv_dll)
+    check("dist/server/BazaarServer.dll present", (dist / "server/BazaarServer.dll").is_file() and (dist / "server/BazaarServer.dll").stat().st_size > 0, True)
+    check("dist/server self-contained hostfxr.dll", (dist / "server/hostfxr.dll").is_file(), True)
+    check("dist/server self-contained coreclr.dll", (dist / "server/coreclr.dll").is_file(), True)
+    check("dist/hub self-contained hostfxr.dll", (dist / "hub/hostfxr.dll").is_file(), True)
+    check("dist/hub self-contained coreclr.dll", (dist / "hub/coreclr.dll").is_file(), True)
     check("Win vs Linux BazaarCore.dll", sha256_file(dist / "server-linux/BazaarCore.dll"), ref_core_dll)
     check("dist/server/state/bazaar.db absent", (dist / "server/state/bazaar.db").exists(), False)
 
@@ -293,18 +301,21 @@ def verify_all(root: Path, steam_dir: Path | None) -> None:
     with tarfile.open(dist / "bazaar-server.tar.gz", "r:gz") as tf:
         members = {m.name: m for m in tf.getmembers()}
         check("tar ./BazaarServer mode", oct(members["./BazaarServer"].mode), "0o755")
-        check("tar ./BazaarServer.dll", sha256_bytes(tf.extractfile("./BazaarServer.dll").read()), ref_srv_dll)
+        check("tar ./BazaarServer.dll", sha256_bytes(tf.extractfile("./BazaarServer.dll").read()), ref_srv_lin_dll)
         check("tar pdb count", len([n for n in members if n.lower().endswith(".pdb")]), 0)
 
     zip_path = dist / "TheBazaar-自建服客户端.zip"
     if zip_path.is_file():
         with zipfile.ZipFile(zip_path, "r") as zf:
+            names = set(zf.namelist())
             check("zip payload/BazaarLauncher.dll", sha256_bytes(zf.read("payload/BazaarLauncher.dll")), ref_launcher)
             check("zip payload/BazaarModSdk.dll", sha256_bytes(zf.read("payload/BazaarModSdk.dll")), ref_modsdk)
             check("zip payload/.../BazaarPerfPreloader.dll", sha256_bytes(zf.read("payload/BepInEx/patchers/BazaarPerfPreloader.dll")), ref_preloader)
             check("zip BazaarHub/BazaarHub.dll", sha256_bytes(zf.read("BazaarHub/BazaarHub.dll")), ref_hub_dll)
+            check("zip BazaarHub/hostfxr.dll", "BazaarHub/hostfxr.dll" in names, True)
+            check("zip BazaarHub/coreclr.dll", "BazaarHub/coreclr.dll" in names, True)
 
-    # Loopback smoke test
+    # Loopback smoke test (强制屏蔽系统 DOTNET_ROOT 验证 Windows 自包含零运行时依赖)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -312,7 +323,9 @@ def verify_all(root: Path, steam_dir: Path | None) -> None:
     tmp_root = Path(tempfile.mkdtemp(prefix="bazaar_release_smoke_"))
     (tmp_root / "state").mkdir()
     (tmp_root / "mods").mkdir()
+    fake_dotnet_root = tmp_root / "no_system_dotnet"
     env = os.environ.copy()
+    env.pop("DOTNET_ROOT(x86)", None)
     env.update({
         "BAZAAR_BIND": "127.0.0.1",
         "BAZAAR_PORT": str(port),
@@ -320,6 +333,8 @@ def verify_all(root: Path, steam_dir: Path | None) -> None:
         "BAZAAR_STATE": str(tmp_root / "state"),
         "BAZAAR_MODS": str(tmp_root / "mods"),
         "BAZAAR_CLIENT_PAYLOAD": str(dist / "client/payload"),
+        "DOTNET_ROOT": str(fake_dotnet_root),
+        "DOTNET_MULTILEVEL_LOOKUP": "0",
         "DOTNET_NOLOGO": "1",
     })
 

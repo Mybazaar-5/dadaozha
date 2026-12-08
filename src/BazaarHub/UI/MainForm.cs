@@ -452,6 +452,9 @@ public sealed class MainForm : Form
         };
         _diagPage.NetworkTestRequested += async () => await RefreshAllServerProbesAsync();
         _diagPage.ExportDiagnosticsRequested += async () => await ExportDiagnosticsZipAsync();
+        _diagPage.CopyCompactBundleRequested += async () => await CopyCompactDiagnosticsBundleAsync();
+        _diagPage.UploadDiagnosticsRequested += async () => await UploadCompactDiagnosticsBundleAsync();
+        _diagPage.SetRemoteUploadAvailable(DiagnosticsExportService.ResolvePresetRemoteReportEndpoint(_preset) != null);
     }
 
     private void ShowPtrNoticeDialog()
@@ -615,6 +618,13 @@ public sealed class MainForm : Form
         }
     }
 
+    private string ResolveActiveServerBase(ServerMode? modeOverride = null) =>
+        LauncherConfigService.ResolveServerBase(
+            modeOverride ?? _launchPage.SelectedMode,
+            _launchPage.CustomServerUrl,
+            _preset,
+            _standaloneHost.ActiveBaseUrl);
+
     private async Task RefreshAllServerProbesAsync()
     {
         if (IsClosingOrDisposed) return;
@@ -623,10 +633,11 @@ public sealed class MainForm : Form
         try
         {
             string customUrl = _launchPage.CustomServerUrl;
+            string localUrl = _standaloneHost.ActiveBaseUrl;
             Task<ServerProbeResult>? tPreset = _preset.HasPresetRemote
                 ? _probeService.ProbeAsync(_preset.PresetRemoteUrl, ct)
                 : null;
-            Task<ServerProbeResult> tLocal = _probeService.ProbeAsync(LauncherConstants.LocalStandaloneUrl, ct);
+            Task<ServerProbeResult> tLocal = _probeService.ProbeAsync(localUrl, ct);
             Task<ServerProbeResult> tCustom = string.IsNullOrWhiteSpace(customUrl)
                 ? Task.FromResult(new ServerProbeResult { StatusMessage = "未填写自定义地址" })
                 : _probeService.ProbeAsync(customUrl, ct);
@@ -647,17 +658,21 @@ public sealed class MainForm : Form
             _probeResults[ServerMode.LocalStandalone] = tLocal.Result;
             _probeResults[ServerMode.CustomServer] = tCustom.Result;
 
+            _launchPage.UpdateLocalStandaloneEndpoint(_standaloneHost.ActivePort, _standaloneHost.IsPortFallbackActive);
             _launchPage.UpdateServerProbeResult(ServerMode.LocalStandalone, tLocal.Result);
             _launchPage.UpdateServerProbeResult(ServerMode.CustomServer, tCustom.Result);
 
             UpdateGlobalStatusSummary();
+            string localTag = _standaloneHost.IsPortFallbackActive
+                ? $"本地单机(已避让→127.0.0.1:{_standaloneHost.ActivePort})"
+                : "本地单机";
             if (tPreset != null)
             {
-                AppendLog($"[测速] {_preset.PresetRemoteName}：{tPreset.Result.StatusMessage} ｜ 本地单机：{tLocal.Result.StatusMessage}");
+                AppendLog($"[测速] {_preset.PresetRemoteName}：{tPreset.Result.StatusMessage} ｜ {localTag}：{tLocal.Result.StatusMessage}");
             }
             else
             {
-                AppendLog($"[测速] 本地单机：{tLocal.Result.StatusMessage} ｜ 自定义服：{tCustom.Result.StatusMessage}");
+                AppendLog($"[测速] {localTag}：{tLocal.Result.StatusMessage} ｜ 自定义服：{tCustom.Result.StatusMessage}");
             }
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
@@ -693,10 +708,19 @@ public sealed class MainForm : Form
             }
             else
             {
-                _launchPage.SetLaunchBusy(false, "正在拉起本地单机服务端并等待 /healthz 就绪...", 40);
-                (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(8080, AppendLog, ct, _gameInstall?.GameDirectory);
+                _launchPage.SetLaunchBusy(false, "正在拉起本地单机服务端并等待就绪...", 40);
+                (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(
+                    StandaloneServerHost.DefaultStandalonePort,
+                    AppendLog,
+                    ct,
+                    _gameInstall?.GameDirectory);
                 if (IsClosingOrDisposed) return;
                 _launchPage.SetLaunchBusy(false, msg, ready ? 100 : 0);
+                if (ready && _launchPage.SelectedMode == ServerMode.LocalStandalone && _gameInstall?.IsValidGameInstall == true)
+                {
+                    // 发生端口避让时立即把新 ActiveBaseUrl 同步落盘到客户端配置
+                    SaveClientConfigFromUi(showFeedback: false);
+                }
                 if (!ready)
                 {
                     MessageBox.Show(this, msg, "本地单机服务端启动失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -727,6 +751,7 @@ public sealed class MainForm : Form
     {
         if (IsClosingOrDisposed) return;
         _launchPage.SetStandaloneServerRunning(_standaloneHost.IsManagedServerRunning);
+        _launchPage.UpdateLocalStandaloneEndpoint(_standaloneHost.ActivePort, _standaloneHost.IsPortFallbackActive);
         UpdateGlobalStatusSummary();
     }
 
@@ -754,7 +779,9 @@ public sealed class MainForm : Form
                 playerName,
                 bypassSteam: _launchPage.BypassSteam,
                 unlockEverything: _launchPage.UnlockEverything,
-                acceptServerMods: _launchPage.AcceptServerMods);
+                acceptServerMods: _launchPage.AcceptServerMods,
+                preset: _preset,
+                localStandaloneBaseUrl: _standaloneHost.ActiveBaseUrl);
 
             _preferences.SelectedMode = mode;
             if (!string.IsNullOrWhiteSpace(customUrl))
@@ -811,7 +838,7 @@ public sealed class MainForm : Form
         {
             ServerMode mode = _launchPage.SelectedMode;
             string gameDir = _gameInstall!.GameDirectory;
-            string serverBase = LauncherConfigService.ResolveServerBase(mode, _launchPage.CustomServerUrl);
+            string serverBase = ResolveActiveServerBase(mode);
             // 若用户本次未在 Hub 性能页主动改动调优项，启动前先反向同步游戏 .cfg 现有 [Performance] 偏好（如局内 F8 改过的帧率上限），防止静默覆写
             if (!_perfOptionsEditedInHub)
             {
@@ -821,8 +848,12 @@ public sealed class MainForm : Form
 
             if (mode == ServerMode.LocalStandalone)
             {
-                _launchPage.SetLaunchBusy(true, "正在拉起本地单机服务端并等待 /healthz 就绪...", 20);
-                (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(8080, AppendLog, _formCts.Token, gameDir);
+                _launchPage.SetLaunchBusy(true, "正在拉起本地单机服务端并等待就绪...", 20);
+                (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(
+                    StandaloneServerHost.DefaultStandalonePort,
+                    AppendLog,
+                    _formCts.Token,
+                    gameDir);
                 if (IsClosingOrDisposed) return;
                 RefreshStandaloneStatusUi();
                 if (!ready)
@@ -830,6 +861,15 @@ public sealed class MainForm : Form
                     _launchPage.SetLaunchBusy(false, msg, 0);
                     MessageBox.Show(this, msg, "单机服务端启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
+                }
+
+                // 若单机服触发了 8080 端口自动避让，立即将最新 ActiveBaseUrl 落盘至客户端 .cfg 并用于后续增量同步
+                string resolvedLocalBase = _standaloneHost.ActiveBaseUrl;
+                if (!string.Equals(serverBase, resolvedLocalBase, StringComparison.OrdinalIgnoreCase))
+                {
+                    serverBase = resolvedLocalBase;
+                    SaveClientConfigFromUi(showFeedback: false);
+                    AppendLog($"[单机服] 已自动避让 8080 占用 → 客户端配置已切换为 {serverBase}。");
                 }
             }
 
@@ -997,7 +1037,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        string serverBase = LauncherConfigService.ResolveServerBase(_launchPage.SelectedMode, _launchPage.CustomServerUrl);
+        string serverBase = ResolveActiveServerBase();
         if (string.IsNullOrWhiteSpace(serverBase))
         {
             string modeHint = _preset.HasPresetRemote
@@ -1048,7 +1088,7 @@ public sealed class MainForm : Form
 
     private string? ResolveServerBaseForCommunity(bool showWarningIfNone)
     {
-        string serverBase = LauncherConfigService.ResolveServerBase(_launchPage.SelectedMode, _launchPage.CustomServerUrl);
+        string serverBase = ResolveActiveServerBase();
         if (string.IsNullOrWhiteSpace(serverBase))
         {
             if (showWarningIfNone)
@@ -1315,7 +1355,7 @@ public sealed class MainForm : Form
             {
                 urls.Add(_preset.PresetRemoteUrl);
             }
-            urls.Add(LauncherConstants.LocalStandaloneUrl);
+            urls.Add(_standaloneHost.ActiveBaseUrl);
             if (!string.IsNullOrWhiteSpace(_launchPage.CustomServerUrl) &&
                 !urls.Any(u => string.Equals(u, _launchPage.CustomServerUrl, StringComparison.OrdinalIgnoreCase)))
             {
@@ -1349,6 +1389,176 @@ public sealed class MainForm : Form
             if (!IsClosingOrDisposed)
             {
                 _diagPage.SetExportBusy(false);
+            }
+        }
+    }
+
+    private async Task CopyCompactDiagnosticsBundleAsync()
+    {
+        _diagPage.SetExportBusy(true);
+        try
+        {
+            string activeServer = ResolveActiveServerBase();
+            AppendLog("[诊断] 正在按需采集精简 PC 诊断包（自动脱敏，≤140 KB）...");
+
+            string bundle = await _diagService.BuildCompactBundleTextAsync(
+                _gameInstall?.GameDirectory,
+                activeServer,
+                _diagPage.GetAllLogsSnapshot(),
+                cancellationToken: _formCts.Token);
+            if (IsClosingOrDisposed) return;
+
+            int bytes = System.Text.Encoding.UTF8.GetByteCount(bundle);
+            double kb = bytes / 1024.0;
+            bool copied = false;
+            try
+            {
+                Clipboard.SetText(bundle);
+                copied = true;
+            }
+            catch
+            {
+                // 忽略剪贴板被其他进程占用
+            }
+
+            string? savedPath = null;
+            if (!string.IsNullOrWhiteSpace(_gameInstall?.GameDirectory) && Directory.Exists(_gameInstall.GameDirectory))
+            {
+                try
+                {
+                    string cfgDir = Path.Combine(_gameInstall.GameDirectory, "BepInEx", "config");
+                    Directory.CreateDirectory(cfgDir);
+                    string target = Path.Combine(cfgDir, "bazaar_hub_diag_bundle.txt");
+                    File.WriteAllText(target, bundle, new System.Text.UTF8Encoding(false));
+                    savedPath = target;
+                }
+                catch
+                {
+                    // 落盘失败不影响剪贴板复制
+                }
+            }
+
+            string summary = copied
+                ? $"精简 PC 诊断包已复制到剪贴板（{kb:0.0} KB，已自动脱敏）。"
+                : $"已生成精简 PC 诊断包（{kb:0.0} KB，已自动脱敏；剪贴板当前被占用，请从保存路径发送）。";
+            if (!string.IsNullOrWhiteSpace(savedPath))
+            {
+                summary += $"\n同步保存路径：\n{savedPath}";
+            }
+
+            AppendLog($"[成功] 精简 PC 诊断包生成完成（{kb:0.0} KB，剪贴板={(copied ? "已复制" : "未写入")}）。");
+            MessageBox.Show(this, summary, "精简诊断包已就绪", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[错误] 生成精简诊断包失败：{ex.Message}");
+                MessageBox.Show(this, $"生成精简诊断包失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            if (!IsClosingOrDisposed)
+            {
+                _diagPage.SetExportBusy(false);
+            }
+        }
+    }
+
+    private async Task UploadCompactDiagnosticsBundleAsync()
+    {
+        // 上报目标严格锁定外置预设云服（hub-presets.json），不发往玩家连接的第三方自建服，也不硬编码私服 IP
+        string? uploadTarget = DiagnosticsExportService.ResolvePresetRemoteReportEndpoint(_preset);
+        if (string.IsNullOrWhiteSpace(uploadTarget))
+        {
+            DialogResult fallback = MessageBox.Show(
+                this,
+                "当前为开源无预设云服模式（未配置 hub-presets.json），已自动切换为本地导出。\n\n是否立即导出本地脱敏排错诊断包（.zip）？",
+                "无预设云服节点",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+            if (fallback == DialogResult.Yes)
+            {
+                await ExportDiagnosticsZipAsync();
+            }
+            return;
+        }
+
+        // 本地诊断采集仍拉取当前活跃运行中的服务端（单机 127.0.0.1 / 远程 / 第三方自建服）
+        string activeServer = ResolveActiveServerBase();
+        DialogResult confirm = MessageBox.Show(
+            this,
+            $"即将把自动脱敏后的精简 PC 诊断包（≤140 KB，已剥离全部 Token/密码/本机用户路径）上报至开发者预设云服：\n{uploadTarget}/api/diagnostics/report\n\n是否确认本次手动上报？",
+            "确认手动上报诊断包",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question);
+        if (confirm != DialogResult.Yes) return;
+
+        bool offerZipFallback = false;
+        string fallbackReason = string.Empty;
+        _diagPage.SetExportBusy(true);
+        try
+        {
+            AppendLog($"[诊断] 正在采集本机与活跃服诊断快照，并上报至预设云服 {uploadTarget} ...");
+            string bundle = await _diagService.BuildCompactBundleTextAsync(
+                _gameInstall?.GameDirectory,
+                activeServer,
+                _diagPage.GetAllLogsSnapshot(),
+                cancellationToken: _formCts.Token);
+            if (IsClosingOrDisposed) return;
+
+            var (ok, message) = await DiagnosticsExportService.UploadDiagnosticReportAsync(
+                uploadTarget,
+                bundle,
+                _formCts.Token);
+            if (IsClosingOrDisposed) return;
+
+            AppendLog(ok ? $"[成功] {message}" : $"[错误] {message}");
+            if (ok)
+            {
+                MessageBox.Show(this, message, "诊断包上报成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            else
+            {
+                offerZipFallback = true;
+                fallbackReason = message;
+            }
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[错误] 上报诊断包异常：{ex.Message}");
+                offerZipFallback = true;
+                fallbackReason = $"上报异常：{ex.Message}";
+            }
+        }
+        finally
+        {
+            if (!IsClosingOrDisposed)
+            {
+                _diagPage.SetExportBusy(false);
+            }
+        }
+
+        if (offerZipFallback && !IsClosingOrDisposed)
+        {
+            DialogResult exportChoice = MessageBox.Show(
+                this,
+                $"{fallbackReason}\n\n远端云服当前不可达或处于离线状态，是否改为导出本地排错诊断包（.zip）？",
+                "远端上报失败 · 降级本地导出",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (exportChoice == DialogResult.Yes)
+            {
+                await ExportDiagnosticsZipAsync();
             }
         }
     }
@@ -1399,7 +1609,11 @@ public sealed class MainForm : Form
             {
                 srvTone = _standaloneHost.IsManagedServerRunning ? PillTone.Green : PillTone.Amber;
                 srvTitle = _standaloneHost.IsManagedServerRunning ? "单机服运行中" : "单机服待拉起";
-                srvDetail = _standaloneHost.IsManagedServerRunning ? "127.0.0.1:8080 托管就绪" : "点击启动时自动拉起本地服";
+                srvDetail = _standaloneHost.IsManagedServerRunning
+                    ? (_standaloneHost.IsPortFallbackActive
+                        ? $"已自动避让 8080 占用 → 127.0.0.1:{_standaloneHost.ActivePort}"
+                        : $"127.0.0.1:{_standaloneHost.ActivePort} 托管就绪")
+                    : "点击启动时自动拉起本地服";
             }
             else
             {
@@ -1416,13 +1630,18 @@ public sealed class MainForm : Form
         }
 
         _topServerPill.SetState(srvTone, srvTitle, showDot: true);
+        string? standaloneDetail = _standaloneHost.IsManagedServerRunning
+            ? (_standaloneHost.IsPortFallbackActive
+                ? $"已避让 8080 → 127.0.0.1:{_standaloneHost.ActivePort} · {_standaloneHost.ActiveStateDirectory}"
+                : $"127.0.0.1:{_standaloneHost.ActivePort} · {_standaloneHost.ActiveStateDirectory}")
+            : _standaloneHost.ActiveStateDirectory;
         _diagPage.UpdateHealthCards(
             _gameInstall,
             srvTitle,
             srvDetail,
             srvTone,
             _standaloneHost.IsManagedServerRunning,
-            _standaloneHost.ActiveStateDirectory);
+            standaloneDetail);
     }
 
     private void SavePreferencesQuietly()
@@ -1494,29 +1713,33 @@ public sealed class MainForm : Form
         try
         {
             ServerMode mode = _launchPage.SelectedMode;
-            string serverBase = LauncherConfigService.ResolveServerBase(mode, _launchPage.CustomServerUrl);
+            string serverBase = ResolveActiveServerBase(mode);
 
             if (mode == ServerMode.PureOfficial || string.IsNullOrWhiteSpace(serverBase))
             {
                 DialogResult choice = MessageBox.Show(
                     this,
-                    "当前处于「纯净官方原版」模式。是否自动拉起本机单机服务器并打开本地零代码创意工坊（http://127.0.0.1:8080/workshop/）？",
+                    $"当前处于「纯净官方原版」模式。是否自动拉起本机单机服务器并打开本地零代码创意工坊（{_standaloneHost.ActiveBaseUrl}/workshop/）？",
                     "打开创意工坊编辑器",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
                 if (choice != DialogResult.Yes) return;
                 mode = ServerMode.LocalStandalone;
-                serverBase = LauncherConstants.LocalStandaloneUrl;
+                serverBase = _standaloneHost.ActiveBaseUrl;
             }
 
             if (mode == ServerMode.LocalStandalone)
             {
-                ServerProbeResult probe = await _probeService.ProbeAsync(LauncherConstants.LocalStandaloneUrl, _formCts.Token);
+                ServerProbeResult probe = await _probeService.ProbeAsync(_standaloneHost.ActiveBaseUrl, _formCts.Token);
                 if (IsClosingOrDisposed) return;
                 if (!probe.IsOnline)
                 {
                     AppendLog("[工坊] 正在自动拉起本地单机服务端以承载 /workshop/ 创意工坊编辑器...");
-                    (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(8080, AppendLog, _formCts.Token, _gameInstall?.GameDirectory);
+                    (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(
+                        StandaloneServerHost.DefaultStandalonePort,
+                        AppendLog,
+                        _formCts.Token,
+                        _gameInstall?.GameDirectory);
                     if (IsClosingOrDisposed) return;
                     RefreshStandaloneStatusUi();
                     if (!ready)
@@ -1525,6 +1748,7 @@ public sealed class MainForm : Form
                         return;
                     }
                 }
+                serverBase = _standaloneHost.ActiveBaseUrl;
             }
 
             string workshopUrl = $"{serverBase.TrimEnd('/')}/workshop/";

@@ -31,6 +31,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
     private readonly Persistence _persistence;
     private readonly ISocialAndReplaySink _socialSink;
     private readonly ServerModHost _modHost;
+    private readonly BazaarServer.Advisor.AdvisorService? _advisorService;
 
     public SandboxEngineService(
         SessionStore sessions,
@@ -38,7 +39,8 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         PvpGhostPool ghosts,
         Persistence persistence,
         ISocialAndReplaySink socialSink,
-        ServerModHost modHost)
+        ServerModHost modHost,
+        BazaarServer.Advisor.AdvisorService? advisorService = null)
     {
         _sessions = sessions;
         _pool = pool;
@@ -46,6 +48,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         _persistence = persistence;
         _socialSink = socialSink;
         _modHost = modHost;
+        _advisorService = advisorService;
     }
 
     public async Task<SandboxOpResult> GrantCardAsync(string accountId, SandboxGrantCardRequest req, CancellationToken ct)
@@ -57,6 +60,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         if (!ok || session == null || handle == null)
             return new SandboxOpResult(false, err ?? "未找到活跃的沙盒对局");
 
+        bool mutated = false;
         try
         {
             var run = handle.Run;
@@ -92,6 +96,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
 
             handle.Engine.SyncAfterExternalMutation(run.PendingExternalSyncEvents);
             PersistSandboxRun(run, accountId);
+            mutated = true;
 
             return new SandboxOpResult(
                 true,
@@ -101,6 +106,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         finally
         {
             session.Gate.Release();
+            if (mutated) NotifyAdvisorAfterRelease(accountId);
         }
     }
 
@@ -113,6 +119,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         if (!ok || session == null || handle == null)
             return new SandboxOpResult(false, err ?? "未找到活跃的沙盒对局");
 
+        bool mutated = false;
         try
         {
             var run = handle.Run;
@@ -126,6 +133,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
                 run.PendingExternalSyncEvents.Add(new GameSimEventCardDisposed(entry.InstanceId, ECardDisposalReason.Cleared));
                 handle.Engine.SyncAfterExternalMutation(run.PendingExternalSyncEvents);
                 PersistSandboxRun(run, accountId);
+                mutated = true;
                 return new SandboxOpResult(true, $"已移除卡牌 {entry.InstanceId}", BuildBoardSnapshotDto(run, repo));
             }
 
@@ -196,6 +204,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             run.PendingExternalForceStateSync = true;
             handle.Engine.SyncAfterExternalMutation(run.PendingExternalSyncEvents);
             PersistSandboxRun(run, accountId);
+            mutated = true;
 
             return new SandboxOpResult(
                 true,
@@ -205,6 +214,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         finally
         {
             session.Gate.Release();
+            if (mutated) NotifyAdvisorAfterRelease(accountId);
         }
     }
 
@@ -236,6 +246,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         finally
         {
             session.Gate.Release();
+            NotifyAdvisorAfterRelease(accountId);
         }
     }
 
@@ -463,6 +474,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         finally
         {
             session.Gate.Release();
+            NotifyAdvisorAfterRelease(accountId);
         }
     }
 
@@ -1017,6 +1029,8 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
 
     private void PersistSandboxRun(RunState run, string accountId)
     {
+        run.PublishPublicSummary();
+        run.BumpStateVersion();
         try
         {
             string snap = RunSnapshotSerializer.Serialize(run);
@@ -1026,6 +1040,11 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         {
             Console.WriteLine($"[SandboxEngineService] 持久化沙盒对局快照失败（已忽略）: {ex.Message}");
         }
+    }
+
+    private void NotifyAdvisorAfterRelease(string accountId)
+    {
+        try { _advisorService?.NotifyAccountUpdated(accountId); } catch { }
     }
 
     private sealed class MutableSandboxCardStat

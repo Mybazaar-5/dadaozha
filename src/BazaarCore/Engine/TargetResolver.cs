@@ -6,9 +6,104 @@ namespace BazaarCore.Engine;
 
 /// <summary>
 /// 统一目标解析器：完整对齐官方 BazaarGameShared.dll 全部 11 种 TTarget*（卡片自身/分区/邻接/最边缘/随机/触发源/玩家相对或绝对目标）。
+/// 内置深度安全 [ThreadStatic] 栈式缓冲池与原地优先级筛选，消除战斗与蒙特卡洛并发模拟中的高频小 List 与迭代器分配。
 /// </summary>
 public static class TargetResolver
 {
+    private sealed class ThreadScratchPool
+    {
+        private const int MaxDepth = 8;
+        private readonly List<(CardInstance Card, PlayerState Owner)>?[] _pairStack = new List<(CardInstance, PlayerState)>[MaxDepth];
+        private int _pairDepth;
+
+        private readonly List<CardInstance>?[] _cardStack = new List<CardInstance>[MaxDepth];
+        private int _cardDepth;
+
+        private readonly List<PlayerState>?[] _playerStack = new List<PlayerState>[MaxDepth];
+        private int _playerDepth;
+
+        // 仅在 SelectRandomByTargetingPrioritiesInPlace (effectiveTake > 1) 非重入叶子阶段复用
+        public bool PriorityBucketsInUse;
+        public readonly List<CardInstance> Tier0 = new(16);
+        public readonly List<CardInstance> Tier1 = new(16);
+        public readonly List<CardInstance> Tier2 = new(8);
+        public readonly List<CardInstance> Tier3 = new(8);
+
+        public List<(CardInstance Card, PlayerState Owner)> RentPairs(out bool pooled)
+        {
+            int d = _pairDepth;
+            if (d < MaxDepth)
+            {
+                _pairDepth = d + 1;
+                pooled = true;
+                var list = _pairStack[d] ??= new List<(CardInstance, PlayerState)>(16);
+                list.Clear();
+                return list;
+            }
+            pooled = false;
+            return new List<(CardInstance, PlayerState)>(16);
+        }
+
+        public void ReturnPairs(List<(CardInstance Card, PlayerState Owner)> list, bool pooled)
+        {
+            list.Clear();
+            if (pooled) _pairDepth--;
+        }
+
+        public List<CardInstance> RentCards(out bool pooled)
+        {
+            int d = _cardDepth;
+            if (d < MaxDepth)
+            {
+                _cardDepth = d + 1;
+                pooled = true;
+                var list = _cardStack[d] ??= new List<CardInstance>(16);
+                list.Clear();
+                return list;
+            }
+            pooled = false;
+            return new List<CardInstance>(16);
+        }
+
+        public void ReturnCards(List<CardInstance> list, bool pooled)
+        {
+            list.Clear();
+            if (pooled) _cardDepth--;
+        }
+
+        public List<PlayerState> RentPlayers(out bool pooled)
+        {
+            int d = _playerDepth;
+            if (d < MaxDepth)
+            {
+                _playerDepth = d + 1;
+                pooled = true;
+                var list = _playerStack[d] ??= new List<PlayerState>(2);
+                list.Clear();
+                return list;
+            }
+            pooled = false;
+            return new List<PlayerState>(2);
+        }
+
+        public void ReturnPlayers(List<PlayerState> list, bool pooled)
+        {
+            list.Clear();
+            if (pooled) _playerDepth--;
+        }
+    }
+
+    [ThreadStatic]
+    private static ThreadScratchPool? t_pool;
+
+    private static ThreadScratchPool Pool => t_pool ??= new ThreadScratchPool();
+
+    internal static List<CardInstance> RentCardList(out bool pooled) => Pool.RentCards(out pooled);
+    internal static void ReturnCardList(List<CardInstance> list, bool pooled) => Pool.ReturnCards(list, pooled);
+
+    internal static List<PlayerState> RentPlayerList(out bool pooled) => Pool.RentPlayers(out pooled);
+    internal static void ReturnPlayerList(List<PlayerState> list, bool pooled) => Pool.ReturnPlayers(list, pooled);
+
     public static PlayerState GetLocalPlayer(RuleExecutionContext ctx)
     {
         // 单人局外上下文下，SelfPlayer 始终代表当前正在结算的本地玩家，避免 PlayerId 为 GUID 时因默认值 "player" 失配
@@ -41,11 +136,22 @@ public static class TargetResolver
 
     public static List<PlayerState> ResolvePlayers(RuleNode? target, RuleExecutionContext ctx)
     {
+        var result = new List<PlayerState>(2);
+        ResolvePlayersInto(target, ctx, result);
+        return result;
+    }
+
+    /// <summary>将解析得到的玩家目标直接写入 <paramref name="result"/>，供 AuraEngine/求值器复用缓冲以消除高频 List 分配。</summary>
+    internal static void ResolvePlayersInto(RuleNode? target, RuleExecutionContext ctx, List<PlayerState> result)
+    {
+        result.Clear();
         if (target == null)
-            return [ctx.SelfPlayer];
+        {
+            result.Add(ctx.SelfPlayer);
+            return;
+        }
 
         string mode = target.TargetMode ?? string.Empty;
-        var candidates = new List<PlayerState>(2);
 
         switch (target.Type)
         {
@@ -56,11 +162,11 @@ public static class TargetResolver
                 if (mode.Equals("Encounter", StringComparison.OrdinalIgnoreCase)
                     || mode.Equals("Opponent", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (enc != null) candidates.Add(enc);
+                    if (enc != null) result.Add(enc);
                 }
                 else
                 {
-                    candidates.Add(local);
+                    result.Add(local);
                 }
                 break;
             }
@@ -68,28 +174,28 @@ public static class TargetResolver
             case "TTargetPlayer":
             {
                 if (ctx.SelfCard == null)
-                    return [];
+                    return;
                 var owner = FindOwner(ctx.SelfCard, ctx);
                 if (mode.Equals("Opponent", StringComparison.OrdinalIgnoreCase))
                 {
                     var relOpp = GetRelativeOpponent(ctx, owner);
-                    if (relOpp != null) candidates.Add(relOpp);
+                    if (relOpp != null) result.Add(relOpp);
                 }
                 else if (mode.Equals("Both", StringComparison.OrdinalIgnoreCase))
                 {
                     var local = GetLocalPlayer(ctx);
                     var enc = GetEncounterPlayer(ctx);
-                    candidates.Add(local);
+                    result.Add(local);
                     if (enc != null && !ReferenceEquals(enc, local))
-                        candidates.Add(enc);
+                        result.Add(enc);
                 }
                 else if (mode.Equals("AbsolutePlayer", StringComparison.OrdinalIgnoreCase))
                 {
-                    candidates.Add(GetLocalPlayer(ctx));
+                    result.Add(GetLocalPlayer(ctx));
                 }
                 else
                 {
-                    candidates.Add(owner);
+                    result.Add(owner);
                 }
                 break;
             }
@@ -97,16 +203,16 @@ public static class TargetResolver
             case "TTargetPlayerRelative":
             {
                 if (ctx.SelfCard == null && ctx.ActiveExecution.ActionType == null)
-                    return [];
+                    return;
                 var owner = ctx.SelfCard != null ? FindOwner(ctx.SelfCard, ctx) : ctx.SelfPlayer;
                 if (mode.Equals("Opponent", StringComparison.OrdinalIgnoreCase))
                 {
                     var relOpp = ctx.SelfCard != null ? GetRelativeOpponent(ctx, owner) : ctx.OpponentPlayer;
-                    if (relOpp != null) candidates.Add(relOpp);
+                    if (relOpp != null) result.Add(relOpp);
                 }
                 else
                 {
-                    candidates.Add(owner);
+                    result.Add(owner);
                 }
                 break;
             }
@@ -115,38 +221,66 @@ public static class TargetResolver
             {
                 if (mode.Equals("Opponent", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (ctx.OpponentPlayer != null) candidates.Add(ctx.OpponentPlayer);
+                    if (ctx.OpponentPlayer != null) result.Add(ctx.OpponentPlayer);
                 }
                 else if (mode.Equals("Both", StringComparison.OrdinalIgnoreCase))
                 {
-                    candidates.Add(ctx.SelfPlayer);
+                    result.Add(ctx.SelfPlayer);
                     if (ctx.OpponentPlayer != null && !ReferenceEquals(ctx.OpponentPlayer, ctx.SelfPlayer))
-                        candidates.Add(ctx.OpponentPlayer);
+                        result.Add(ctx.OpponentPlayer);
                 }
                 else
                 {
-                    candidates.Add(ctx.SelfPlayer);
+                    result.Add(ctx.SelfPlayer);
                 }
                 break;
             }
         }
 
         var cond = target.GetSingleCondition(GameDatabaseLoader.JsonOptions);
-        if (cond == null)
-            return candidates;
+        if (cond == null || result.Count == 0)
+            return;
 
-        return ValueAndConditionEvaluator.FilterPlayerCandidates(cond, candidates, ctx);
+        if (cond.Type is not ("TPlayerConditionalAnd" or "TPlayerConditionalOr" or "TPlayerConditionalAttributeHighest" or "TPlayerConditionalAttributeLowest"))
+        {
+            int write = 0;
+            for (int i = 0; i < result.Count; i++)
+            {
+                if (ValueAndConditionEvaluator.EvaluatePlayerCondition(cond, result[i], ctx))
+                    result[write++] = result[i];
+            }
+            if (write < result.Count)
+                result.RemoveRange(write, result.Count - write);
+            return;
+        }
+
+        var filtered = ValueAndConditionEvaluator.FilterPlayerCandidates(cond, result, ctx);
+        result.Clear();
+        for (int i = 0; i < filtered.Count; i++)
+            result.Add(filtered[i]);
     }
 
     public static List<CardInstance> ResolveCards(RuleNode? target, RuleExecutionContext ctx, int? maxCount = null)
     {
         var result = new List<CardInstance>();
-        if (target == null) return result;
+        ResolveCardsInto(target, ctx, result, maxCount);
+        return result;
+    }
+
+    /// <summary>
+    /// 将解析得到的卡牌目标写入调用方提供的 <paramref name="result"/>，
+    /// 供 AuraEngine 与 ValueAndConditionEvaluator 复用缓冲，避免战斗高频调用产生细碎 List 与迭代器垃圾。
+    /// </summary>
+    internal static void ResolveCardsInto(RuleNode? target, RuleExecutionContext ctx, List<CardInstance> result, int? maxCount = null)
+    {
+        result.Clear();
+        if (target == null) return;
 
         var cond = target.GetSingleCondition(GameDatabaseLoader.JsonOptions);
         bool excludeSelf = target.ExcludeSelf ?? false;
-        bool isRepairAction = string.Equals(ctx.ActiveExecution.ActionType, "TActionCardRepair", StringComparison.Ordinal);
-        bool isTransformDestroyedAction = string.Equals(ctx.ActiveExecution.ActionType, "TActionCardTransformDestroyed", StringComparison.Ordinal);
+        string? actionType = ctx.ActiveExecution.ActionType;
+        bool isRepairAction = string.Equals(actionType, "TActionCardRepair", StringComparison.Ordinal);
+        bool isTransformDestroyedAction = string.Equals(actionType, "TActionCardTransformDestroyed", StringComparison.Ordinal);
         bool includeDestroyed = HasStateCondition(cond, "Destroyed") || HasStateCondition(cond, "Transformed")
                                 || isTransformDestroyedAction || isRepairAction;
         bool includeDisabled = HasStateCondition(cond, "Disabled") || isRepairAction
@@ -166,7 +300,7 @@ public static class TargetResolver
             case "TTargetCardTriggerSource":
                 if (ctx.TriggerSourceCard != null
                     && (!excludeSelf || !ReferenceEquals(ctx.TriggerSourceCard, ctx.SelfCard))
-                    && (ctx.ActiveExecution.ActionType == null || ((includeDestroyed || !ctx.TriggerSourceCard.IsDestroyed) && (includeDisabled || !ctx.TriggerSourceCard.IsDisabled))))
+                    && (actionType == null || ((includeDestroyed || !ctx.TriggerSourceCard.IsDestroyed) && (includeDisabled || !ctx.TriggerSourceCard.IsDisabled))))
                 {
                     AddIfMatch(result, ctx.TriggerSourceCard, FindOwner(ctx.TriggerSourceCard, ctx), cond, ctx);
                 }
@@ -175,7 +309,7 @@ public static class TargetResolver
             case "TTargetCardTriggerTarget":
                 if (ctx.TriggerTargetCard != null
                     && (!excludeSelf || !ReferenceEquals(ctx.TriggerTargetCard, ctx.SelfCard))
-                    && (ctx.ActiveExecution.ActionType == null || ((includeDestroyed || !ctx.TriggerTargetCard.IsDestroyed) && (includeDisabled || !ctx.TriggerTargetCard.IsDisabled))))
+                    && (actionType == null || ((includeDestroyed || !ctx.TriggerTargetCard.IsDestroyed) && (includeDisabled || !ctx.TriggerTargetCard.IsDisabled))))
                 {
                     AddIfMatch(result, ctx.TriggerTargetCard, FindOwner(ctx.TriggerTargetCard, ctx), cond, ctx);
                 }
@@ -191,30 +325,41 @@ public static class TargetResolver
                     int selfStart = ctx.SelfCard.StartSlot;
                     int selfEnd = selfStart + ctx.SelfCard.SlotWidth;
                     bool isSocketEffect = IsSocketEffectCard(ctx.SelfCard);
-                    var occ = new List<(CardInstance Card, PlayerState Owner)>();
-
-                    if (isSocketEffect)
+                    var pool = Pool;
+                    var occ = pool.RentPairs(out bool pooled);
+                    try
                     {
-                        // D1-P1-06：严格对齐官方 BazaarGameShared.TTargetCardOccupying（仅对 ctx.SelfCard 校验 cardStateFilter，占格目标仅过 Conditions）
-                        foreach (var c in owner.Hand.Cards)
+                        if (isSocketEffect)
                         {
-                            if (ReferenceEquals(c, ctx.SelfCard) || c.StartSlot < 0) continue;
-                            if (c.StartSlot < selfEnd && selfStart < c.StartSlot + c.SlotWidth)
-                                occ.Add((c, owner));
+                            // D1-P1-06：严格对齐官方 BazaarGameShared.TTargetCardOccupying（仅对 ctx.SelfCard 校验 cardStateFilter，占格目标仅过 Conditions）
+                            var handCards = owner.Hand.Cards;
+                            for (int i = 0; i < handCards.Count; i++)
+                            {
+                                var c = handCards[i];
+                                if (ReferenceEquals(c, ctx.SelfCard) || c.StartSlot < 0) continue;
+                                if (c.StartSlot < selfEnd && selfStart < c.StartSlot + c.SlotWidth)
+                                    occ.Add((c, owner));
+                            }
                         }
-                    }
-                    else
-                    {
-                        // 兼容已有单测：当由 Item 反查占据的 SocketEffect 时扫描同槽位 SocketEffects
-                        foreach (var c in owner.SocketEffects)
+                        else
                         {
-                            if (ReferenceEquals(c, ctx.SelfCard) || c.StartSlot < 0) continue;
-                            if (c.StartSlot < selfEnd && selfStart < c.StartSlot + c.SlotWidth)
-                                occ.Add((c, owner));
+                            // 兼容已有单测：当由 Item 反查占据的 SocketEffect 时扫描同槽位 SocketEffects
+                            var socketCards = owner.SocketEffects;
+                            for (int i = 0; i < socketCards.Count; i++)
+                            {
+                                var c = socketCards[i];
+                                if (ReferenceEquals(c, ctx.SelfCard) || c.StartSlot < 0) continue;
+                                if (c.StartSlot < selfEnd && selfStart < c.StartSlot + c.SlotWidth)
+                                    occ.Add((c, owner));
+                            }
                         }
-                    }
 
-                    FilterCandidatePairs(occ, cond, ctx, result);
+                        FilterCandidatePairs(occ, cond, ctx, result);
+                    }
+                    finally
+                    {
+                        pool.ReturnPairs(occ, pooled);
+                    }
                 }
                 break;
 
@@ -222,45 +367,62 @@ public static class TargetResolver
             {
                 if (ctx.SelfCard == null) break;
                 var origin = target.Origin == "TriggerSource" ? ctx.TriggerSourceCard : ctx.SelfCard;
-                var candidates = new List<CardInstance>(4);
-                if (origin != null)
+                var pool = Pool;
+                var candidates = pool.RentCards(out bool cardsPooled);
+                var pairs = pool.RentPairs(out bool pairsPooled);
+                try
                 {
-                    var originOwner = FindOwner(origin, ctx);
-                    candidates.AddRange(ResolvePositionalNeighbors(originOwner, origin, target.TargetMode, includeDestroyed, includeDisabled));
-                }
+                    if (origin != null)
+                    {
+                        var originOwner = FindOwner(origin, ctx);
+                        AppendPositionalNeighbors(candidates, originOwner, origin, target.TargetMode, includeDestroyed, includeDisabled);
+                    }
 
-                // D1-P1-06：严格对齐官方 BazaarGameShared.TTargetCardPositional.cs:33-37（IncludeOrigin 始终附加 ctx.SelfCard 且无前置 cardStateFilter，并与 MatchesCard 双向等价）
-                if (target.IncludeOrigin == true && !candidates.Contains(ctx.SelfCard))
+                    // D1-P1-06：严格对齐官方 BazaarGameShared.TTargetCardPositional.cs:33-37（IncludeOrigin 始终附加 ctx.SelfCard 且无前置 cardStateFilter，并与 MatchesCard 双向等价）
+                    if (target.IncludeOrigin == true && !candidates.Contains(ctx.SelfCard))
+                    {
+                        candidates.Add(ctx.SelfCard);
+                    }
+
+                    for (int i = 0; i < candidates.Count; i++)
+                        pairs.Add((candidates[i], FindOwner(candidates[i], ctx)));
+
+                    FilterCandidatePairs(pairs, cond, ctx, result);
+                }
+                finally
                 {
-                    candidates.Add(ctx.SelfCard);
+                    pool.ReturnPairs(pairs, pairsPooled);
+                    pool.ReturnCards(candidates, cardsPooled);
                 }
-
-                var pairs = new List<(CardInstance Card, PlayerState Owner)>(candidates.Count);
-                for (int i = 0; i < candidates.Count; i++)
-                    pairs.Add((candidates[i], FindOwner(candidates[i], ctx)));
-
-                FilterCandidatePairs(pairs, cond, ctx, result);
                 break;
             }
 
             case "TTargetCardXMost":
             {
-                var pairs = CollectSectionPairs(target.TargetSection, ctx, excludeSelf, includeDestroyed, includeDisabled);
-                var activeSold = AbilityExecutor.GetActiveSoldCard(ctx);
-                // 过滤未入格卡（StartSlot < 0）及正在出售但尚未从分区摘除的卡牌，防止 -1 或已售卡抢占最左/最右目标
-                for (int i = pairs.Count - 1; i >= 0; i--)
+                var pool = Pool;
+                var pairs = pool.RentPairs(out bool pooled);
+                try
                 {
-                    var c = pairs[i].Card;
-                    if (c.StartSlot < 0 || (activeSold != null && ReferenceEquals(c, activeSold)))
-                        pairs.RemoveAt(i);
+                    AppendSectionPairs(pairs, target.TargetSection, ctx, excludeSelf, includeDestroyed, includeDisabled);
+                    var activeSold = AbilityExecutor.GetActiveSoldCard(ctx);
+                    // 过滤未入格卡（StartSlot < 0）及正在出售但尚未从分区摘除的卡牌，防止 -1 或已售卡抢占最左/最右目标
+                    for (int i = pairs.Count - 1; i >= 0; i--)
+                    {
+                        var c = pairs[i].Card;
+                        if (c.StartSlot < 0 || (activeSold != null && ReferenceEquals(c, activeSold)))
+                            pairs.RemoveAt(i);
+                    }
+                    // 先滤条件 -> 按官方 TargetingPriorities 筛选最高非空优先级桶（P1-19）-> 再取最左/最右（对齐 TTargetCardXMost.cs:42-84）
+                    FilterCandidatePairs(pairs, cond, ctx, result);
                 }
-                // 先滤条件 -> 按官方 TargetingPriorities 筛选最高非空优先级桶（P1-19）-> 再取最左/最右（对齐 TTargetCardXMost.cs:42-84）
-                FilterCandidatePairs(pairs, cond, ctx, result);
-                if (result.Count > 0 && HasTargetingPriorities(ctx.ActiveExecution.ActionType))
+                finally
                 {
-                    var prioritized = FilterHighestPriorityBucketForXMost(result, ctx.ActiveExecution.ActionType!);
-                    result.Clear();
-                    result.AddRange(prioritized);
+                    pool.ReturnPairs(pairs, pooled);
+                }
+
+                if (result.Count > 0 && HasTargetingPriorities(actionType))
+                {
+                    FilterHighestPriorityBucketForXMostInPlace(result, actionType!);
                 }
                 if (result.Count > 1)
                 {
@@ -286,48 +448,84 @@ public static class TargetResolver
 
             case "TTargetCardSection":
             {
-                var pairs = CollectSectionPairs(target.TargetSection, ctx, excludeSelf, includeDestroyed, includeDisabled);
-                FilterCandidatePairs(pairs, cond, ctx, result);
+                var pool = Pool;
+                var pairs = pool.RentPairs(out bool pooled);
+                try
+                {
+                    AppendSectionPairs(pairs, target.TargetSection, ctx, excludeSelf, includeDestroyed, includeDisabled);
+                    FilterCandidatePairs(pairs, cond, ctx, result);
+                }
+                finally
+                {
+                    pool.ReturnPairs(pairs, pooled);
+                }
                 break;
             }
 
             case "TTargetCardRandom":
             {
-                if (ctx.SelfCard == null && ctx.ActiveExecution.ActionType == null)
+                if (ctx.SelfCard == null && actionType == null)
                     break;
 
-                var pairs = CollectSectionPairs(target.TargetSection, ctx, excludeSelf, includeDestroyed, includeDisabled);
-                FilterCandidatePairs(pairs, cond, ctx, result);
+                var pool = Pool;
+                var pairs = pool.RentPairs(out bool pooled);
+                try
+                {
+                    AppendSectionPairs(pairs, target.TargetSection, ctx, excludeSelf, includeDestroyed, includeDisabled);
+                    FilterCandidatePairs(pairs, cond, ctx, result);
+                }
+                finally
+                {
+                    pool.ReturnPairs(pairs, pooled);
+                }
 
                 int? effectiveTake = maxCount.HasValue
                     ? maxCount.Value
-                    : (ctx.ActiveExecution.ActionType != null ? 1 : null);
+                    : (actionType != null ? 1 : null);
 
-                if (result.Count > 0 && effectiveTake.HasValue && HasTargetingPriorities(ctx.ActiveExecution.ActionType))
+                if (result.Count > 0 && effectiveTake.HasValue && HasTargetingPriorities(actionType))
                 {
-                    return SelectRandomByTargetingPriorities(result, ctx.ActiveExecution.ActionType!, effectiveTake.Value, ctx.Rng);
+                    SelectRandomByTargetingPrioritiesInPlace(result, actionType!, effectiveTake.Value, ctx.Rng);
+                    return;
                 }
 
                 if (effectiveTake.HasValue && effectiveTake.Value > 0 && effectiveTake.Value < result.Count)
                 {
                     // 对齐官方 TTargetCardRandom.SelectRandomCards：按 SeedManager.GetNumber(cards.Count) 依次抽取并移除
-                    var picked = new List<CardInstance>(effectiveTake.Value);
-                    for (int i = 0; i < effectiveTake.Value; i++)
+                    int take = effectiveTake.Value;
+                    if (take == 1)
                     {
-                        int idx = ctx.Rng.Next(result.Count);
-                        picked.Add(result[idx]);
-                        result.RemoveAt(idx);
+                        var singlePicked = result[ctx.Rng.Next(result.Count)];
+                        result.Clear();
+                        result.Add(singlePicked);
+                        return;
                     }
-                    return picked;
+
+                    var picked = pool.RentCards(out bool pickedPooled);
+                    try
+                    {
+                        for (int i = 0; i < take; i++)
+                        {
+                            int idx = ctx.Rng.Next(result.Count);
+                            picked.Add(result[idx]);
+                            result.RemoveAt(idx);
+                        }
+                        result.Clear();
+                        for (int i = 0; i < picked.Count; i++)
+                            result.Add(picked[i]);
+                    }
+                    finally
+                    {
+                        pool.ReturnCards(picked, pickedPooled);
+                    }
+                    return;
                 }
-                return result;
+                return;
             }
         }
 
         if (maxCount.HasValue && maxCount.Value > 0 && result.Count > maxCount.Value)
             result.RemoveRange(maxCount.Value, result.Count - maxCount.Value);
-
-        return result;
     }
 
     /// <summary>判断是否属于官方声明 TargetingPriorities 的 7 类卡牌动作（P1-19：含 Upgrade 与 ForceUse）。</summary>
@@ -361,78 +559,188 @@ public static class TargetResolver
         _ => card.HasActiveCooldown ? 0 : 1
     };
 
-    private static List<CardInstance> FilterHighestPriorityBucketForXMost(List<CardInstance> pool, string actionType)
+    /// <summary>零分配原地筛选最高优先级桶（严格保持原顺序与 Charge 不回落 tier 2 语义）。</summary>
+    private static void FilterHighestPriorityBucketForXMostInPlace(List<CardInstance> result, string actionType)
     {
-        var tier0 = new List<CardInstance>(pool.Count);
-        var tier1 = new List<CardInstance>(pool.Count);
-        var tier2 = new List<CardInstance>();
-        var tier3 = new List<CardInstance>();
-        for (int i = 0; i < pool.Count; i++)
+        int count = result.Count;
+        int bestTier = int.MaxValue;
+        for (int i = 0; i < count; i++)
         {
-            var c = pool[i];
-            int t = GetTargetingPriorityTier(c, actionType);
-            if (t == 0) tier0.Add(c);
-            else if (t == 1) tier1.Add(c);
-            else if (t == 2) tier2.Add(c);
-            else tier3.Add(c);
+            int t = GetTargetingPriorityTier(result[i], actionType);
+            if (t < bestTier)
+            {
+                bestTier = t;
+                if (bestTier == 0) break;
+            }
         }
 
-        if (tier0.Count > 0) return tier0;
-        if (tier1.Count > 0) return tier1;
-        if (actionType == "TActionCardCharge") return [];
-        if (tier2.Count > 0) return tier2;
-        return tier3;
+        if (actionType == "TActionCardCharge" && bestTier >= 2)
+        {
+            result.Clear();
+            return;
+        }
+
+        int write = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var c = result[i];
+            if (GetTargetingPriorityTier(c, actionType) == bestTier)
+                result[write++] = c;
+        }
+        if (write < count)
+            result.RemoveRange(write, count - write);
     }
 
-    private static List<CardInstance> SelectRandomByTargetingPriorities(
-        List<CardInstance> pool,
+    /// <summary>
+    /// 零分配原地按优先级桶随机抽取：
+    /// - 95% 高频单目标场景（effectiveTake == 1）纯线性双扫描零列表分配，严格保持 RNG 消耗序列一致；
+    /// - 多目标场景（effectiveTake &gt; 1）复用非重入 [ThreadStatic] 桶缓冲（带重入回退保护）。
+    /// </summary>
+    private static void SelectRandomByTargetingPrioritiesInPlace(
+        List<CardInstance> result,
         string actionType,
         int effectiveTake,
         Random rng)
     {
-        if (effectiveTake <= 0 || pool.Count == 0) return [];
-
-        var tier0 = new List<CardInstance>(pool.Count);
-        var tier1 = new List<CardInstance>(pool.Count);
-        var tier2 = new List<CardInstance>();
-        var tier3 = new List<CardInstance>();
-        for (int i = 0; i < pool.Count; i++)
+        if (effectiveTake <= 0 || result.Count == 0)
         {
-            var c = pool[i];
-            int t = GetTargetingPriorityTier(c, actionType);
-            if (t == 0) tier0.Add(c);
-            else if (t == 1) tier1.Add(c);
-            else if (t == 2) tier2.Add(c);
-            else tier3.Add(c);
+            result.Clear();
+            return;
         }
 
-        var picked = new List<CardInstance>(Math.Min(effectiveTake, pool.Count));
-        void DrawFromTier(List<CardInstance> bucket)
+        int count = result.Count;
+        if (effectiveTake == 1)
         {
-            if (bucket.Count == 0 || picked.Count >= effectiveTake) return;
-            int need = effectiveTake - picked.Count;
-            if (need >= bucket.Count)
+            int bestTier = int.MaxValue;
+            int bestCount = 0;
+            CardInstance? firstBest = null;
+            for (int i = 0; i < count; i++)
             {
-                picked.AddRange(bucket);
-                bucket.Clear();
+                var c = result[i];
+                int t = GetTargetingPriorityTier(c, actionType);
+                if (t < bestTier)
+                {
+                    bestTier = t;
+                    bestCount = 1;
+                    firstBest = c;
+                }
+                else if (t == bestTier)
+                {
+                    bestCount++;
+                }
+            }
+
+            if (bestCount == 0 || (actionType == "TActionCardCharge" && bestTier >= 2))
+            {
+                result.Clear();
                 return;
             }
-            for (int i = 0; i < need; i++)
+
+            CardInstance chosen;
+            if (bestCount == 1)
             {
-                int idx = rng.Next(bucket.Count);
-                picked.Add(bucket[idx]);
-                bucket.RemoveAt(idx);
+                chosen = firstBest!;
             }
+            else
+            {
+                int targetOrdinal = rng.Next(bestCount);
+                chosen = firstBest!;
+                int seen = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    var c = result[i];
+                    if (GetTargetingPriorityTier(c, actionType) == bestTier)
+                    {
+                        if (seen == targetOrdinal)
+                        {
+                            chosen = c;
+                            break;
+                        }
+                        seen++;
+                    }
+                }
+            }
+
+            result.Clear();
+            result.Add(chosen);
+            return;
         }
 
-        DrawFromTier(tier0);
-        DrawFromTier(tier1);
-        if (actionType != "TActionCardCharge")
+        // 多目标场景：安全借用 [ThreadStatic] 4 级优先级桶（若发生异常重入则自动回退独立分配）
+        var pool = Pool;
+        bool usePooled = !pool.PriorityBucketsInUse;
+        List<CardInstance> tier0, tier1, tier2, tier3;
+        if (usePooled)
         {
-            DrawFromTier(tier2);
-            DrawFromTier(tier3);
+            pool.PriorityBucketsInUse = true;
+            tier0 = pool.Tier0;
+            tier1 = pool.Tier1;
+            tier2 = pool.Tier2;
+            tier3 = pool.Tier3;
+            tier0.Clear();
+            tier1.Clear();
+            tier2.Clear();
+            tier3.Clear();
         }
-        return picked;
+        else
+        {
+            tier0 = new List<CardInstance>(count);
+            tier1 = new List<CardInstance>(count);
+            tier2 = new List<CardInstance>();
+            tier3 = new List<CardInstance>();
+        }
+
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var c = result[i];
+                int t = GetTargetingPriorityTier(c, actionType);
+                if (t == 0) tier0.Add(c);
+                else if (t == 1) tier1.Add(c);
+                else if (t == 2) tier2.Add(c);
+                else tier3.Add(c);
+            }
+
+            result.Clear();
+            DrawFromTier(tier0, result, effectiveTake, rng);
+            DrawFromTier(tier1, result, effectiveTake, rng);
+            if (actionType != "TActionCardCharge")
+            {
+                DrawFromTier(tier2, result, effectiveTake, rng);
+                DrawFromTier(tier3, result, effectiveTake, rng);
+            }
+        }
+        finally
+        {
+            if (usePooled)
+            {
+                tier0.Clear();
+                tier1.Clear();
+                tier2.Clear();
+                tier3.Clear();
+                pool.PriorityBucketsInUse = false;
+            }
+        }
+    }
+
+    private static void DrawFromTier(List<CardInstance> bucket, List<CardInstance> picked, int effectiveTake, Random rng)
+    {
+        if (bucket.Count == 0 || picked.Count >= effectiveTake) return;
+        int need = effectiveTake - picked.Count;
+        if (need >= bucket.Count)
+        {
+            for (int i = 0; i < bucket.Count; i++)
+                picked.Add(bucket[i]);
+            bucket.Clear();
+            return;
+        }
+        for (int i = 0; i < need; i++)
+        {
+            int idx = rng.Next(bucket.Count);
+            picked.Add(bucket[idx]);
+            bucket.RemoveAt(idx);
+        }
     }
 
     /// <summary>
@@ -445,11 +753,24 @@ public static class TargetResolver
 
         var cond = target.GetSingleCondition(GameDatabaseLoader.JsonOptions);
         if (cond != null && ValueAndConditionEvaluator.ContainsExtremeCondition(cond))
-            return ResolveCards(target, ctx).Contains(candidate);
+        {
+            var pool = Pool;
+            var tmp = pool.RentCards(out bool pooled);
+            try
+            {
+                ResolveCardsInto(target, ctx, tmp);
+                return tmp.Contains(candidate);
+            }
+            finally
+            {
+                pool.ReturnCards(tmp, pooled);
+            }
+        }
 
         bool excludeSelf = target.ExcludeSelf ?? false;
-        bool isRepairAction = string.Equals(ctx.ActiveExecution.ActionType, "TActionCardRepair", StringComparison.Ordinal);
-        bool isTransformDestroyedAction = string.Equals(ctx.ActiveExecution.ActionType, "TActionCardTransformDestroyed", StringComparison.Ordinal);
+        string? actionType = ctx.ActiveExecution.ActionType;
+        bool isRepairAction = string.Equals(actionType, "TActionCardRepair", StringComparison.Ordinal);
+        bool isTransformDestroyedAction = string.Equals(actionType, "TActionCardTransformDestroyed", StringComparison.Ordinal);
         bool includeDestroyed = HasStateCondition(cond, "Destroyed") || HasStateCondition(cond, "Transformed")
                                 || isTransformDestroyedAction || isRepairAction;
         bool includeDisabled = HasStateCondition(cond, "Disabled") || isRepairAction
@@ -467,19 +788,19 @@ public static class TargetResolver
             case "TTargetCardTriggerSource":
                 if (!ReferenceEquals(candidate, ctx.TriggerSourceCard)) return false;
                 if (excludeSelf && ReferenceEquals(candidate, ctx.SelfCard)) return false;
-                if (ctx.ActiveExecution.ActionType != null && !IsEligible(candidate)) return false;
+                if (actionType != null && !IsEligible(candidate)) return false;
                 return cond == null || ValueAndConditionEvaluator.EvaluateCardCondition(cond, candidate, FindOwner(candidate, ctx), ctx);
 
             case "TTargetCardTriggerTarget":
                 if (!ReferenceEquals(candidate, ctx.TriggerTargetCard)) return false;
                 if (excludeSelf && ReferenceEquals(candidate, ctx.SelfCard)) return false;
-                if (ctx.ActiveExecution.ActionType != null && !IsEligible(candidate)) return false;
+                if (actionType != null && !IsEligible(candidate)) return false;
                 return cond == null || ValueAndConditionEvaluator.EvaluateCardCondition(cond, candidate, FindOwner(candidate, ctx), ctx);
 
             case "TTargetCardSection":
             case "TTargetCardRandom":
             {
-                if (target.Type == "TTargetCardRandom" && ctx.SelfCard == null && ctx.ActiveExecution.ActionType == null)
+                if (target.Type == "TTargetCardRandom" && ctx.SelfCard == null && actionType == null)
                     return false;
                 if (excludeSelf && ReferenceEquals(candidate, ctx.SelfCard))
                     return false;
@@ -503,14 +824,7 @@ public static class TargetResolver
                     if (origin != null)
                     {
                         var originOwner = FindOwner(origin, ctx);
-                        foreach (var n in ResolvePositionalNeighbors(originOwner, origin, target.TargetMode, includeDestroyed, includeDisabled))
-                        {
-                            if (ReferenceEquals(n, candidate))
-                            {
-                                hit = true;
-                                break;
-                            }
-                        }
+                        hit = MatchesPositionalNeighbor(originOwner, origin, candidate, target.TargetMode, includeDestroyed, includeDisabled);
                     }
                 }
                 if (!hit) return false;
@@ -537,7 +851,19 @@ public static class TargetResolver
             }
 
             default:
-                return ResolveCards(target, ctx).Contains(candidate);
+            {
+                var pool = Pool;
+                var tmp = pool.RentCards(out bool pooled);
+                try
+                {
+                    ResolveCardsInto(target, ctx, tmp);
+                    return tmp.Contains(candidate);
+                }
+                finally
+                {
+                    pool.ReturnCards(tmp, pooled);
+                }
+            }
         }
     }
 
@@ -615,9 +941,10 @@ public static class TargetResolver
                 if (ctx.SelfCard != null)
                 {
                     var owner = FindOwner(ctx.SelfCard, ctx);
-                    foreach (var c in ResolvePositionalNeighbors(owner, ctx.SelfCard, "Neighbor", includeDestroyed, includeDisabled))
+                    if (MatchesPositionalNeighbor(owner, ctx.SelfCard, candidate, "Neighbor", includeDestroyed, includeDisabled))
                     {
-                        if (ReferenceEquals(c, candidate)) { matchedOwner = owner; return true; }
+                        matchedOwner = owner;
+                        return true;
                     }
                 }
                 return false;
@@ -625,9 +952,10 @@ public static class TargetResolver
                 if (ctx.TriggerSourceCard != null)
                 {
                     var owner = FindOwner(ctx.TriggerSourceCard, ctx);
-                    foreach (var c in ResolvePositionalNeighbors(owner, ctx.TriggerSourceCard, "Neighbor", includeDestroyed, includeDisabled))
+                    if (MatchesPositionalNeighbor(owner, ctx.TriggerSourceCard, candidate, "Neighbor", includeDestroyed, includeDisabled))
                     {
-                        if (ReferenceEquals(c, candidate)) { matchedOwner = owner; return true; }
+                        matchedOwner = owner;
+                        return true;
                     }
                 }
                 return false;
@@ -702,94 +1030,240 @@ public static class TargetResolver
             list.Add(c);
     }
 
-    private static IEnumerable<CardInstance> ResolvePositionalNeighbors(
+    private static bool IsEligibleCard(CardInstance c, bool includeDestroyed, bool includeDisabled)
+        => (includeDestroyed || !c.IsDestroyed) && (includeDisabled || !c.IsDisabled);
+
+    private static void SortCardsByStartSlotStable(List<CardInstance> list, int startIdx)
+    {
+        for (int i = startIdx + 1; i < list.Count; i++)
+        {
+            var key = list[i];
+            int keySlot = key.StartSlot;
+            int j = i - 1;
+            while (j >= startIdx && list[j].StartSlot > keySlot)
+            {
+                list[j + 1] = list[j];
+                j--;
+            }
+            list[j + 1] = key;
+        }
+    }
+
+    /// <summary>无 yield 迭代器分配的邻接卡牌追加器（同步支持普通棋盘与 SocketEffect）。</summary>
+    private static void AppendPositionalNeighbors(
+        List<CardInstance> dest,
         PlayerState owner,
         CardInstance origin,
         string? targetMode,
         bool includeDestroyed,
         bool includeDisabled)
     {
-        bool IsEligible(CardInstance c) => (includeDestroyed || !c.IsDestroyed) && (includeDisabled || !c.IsDisabled);
-
         if (owner.SocketEffects.Contains(origin) || IsSocketEffectCard(origin))
         {
-            if (origin.StartSlot < 0) yield break;
-            var activeSockets = owner.SocketEffects
-                .Where(se => !se.IsDestroyed && se.StartSlot >= 0)
-                .OrderBy(se => se.StartSlot)
-                .ToList();
-
-            int leftIdx = origin.StartSlot - 1;
-            int rightIdx = origin.StartSlot + origin.SlotWidth;
-
-            CardInstance? FindSocketAt(int slot)
-                => activeSockets.FirstOrDefault(se => !ReferenceEquals(se, origin) && slot >= se.StartSlot && slot < se.StartSlot + se.SlotWidth);
-
-            switch (targetMode)
+            if (origin.StartSlot < 0) return;
+            var pool = Pool;
+            var activeSockets = pool.RentCards(out bool pooled);
+            try
             {
-                case "LeftCard":
-                    if (leftIdx >= 0 && FindSocketAt(leftIdx) is { } ls && IsEligible(ls)) yield return ls;
-                    break;
-                case "RightCard":
-                    if (FindSocketAt(rightIdx) is { } rs && IsEligible(rs)) yield return rs;
-                    break;
-                case "AllLeftCards":
-                    foreach (var se in activeSockets)
+                var allSockets = owner.SocketEffects;
+                for (int i = 0; i < allSockets.Count; i++)
+                {
+                    var se = allSockets[i];
+                    if (!se.IsDestroyed && se.StartSlot >= 0)
+                        activeSockets.Add(se);
+                }
+                // 按 StartSlot 稳定插入排序（槽位 <= 10，零委托分配）
+                for (int i = 1; i < activeSockets.Count; i++)
+                {
+                    var key = activeSockets[i];
+                    int j = i - 1;
+                    while (j >= 0 && activeSockets[j].StartSlot > key.StartSlot)
                     {
-                        if (!ReferenceEquals(se, origin) && se.StartSlot + se.SlotWidth <= origin.StartSlot && IsEligible(se))
-                            yield return se;
+                        activeSockets[j + 1] = activeSockets[j];
+                        j--;
                     }
-                    break;
-                case "AllRightCards":
-                    foreach (var se in activeSockets)
+                    activeSockets[j + 1] = key;
+                }
+
+                int leftIdx = origin.StartSlot - 1;
+                int rightIdx = origin.StartSlot + origin.SlotWidth;
+
+                CardInstance? FindSocketAt(int slot)
+                {
+                    for (int i = 0; i < activeSockets.Count; i++)
                     {
-                        if (!ReferenceEquals(se, origin) && se.StartSlot >= rightIdx && IsEligible(se))
-                            yield return se;
+                        var se = activeSockets[i];
+                        if (!ReferenceEquals(se, origin) && slot >= se.StartSlot && slot < se.StartSlot + se.SlotWidth)
+                            return se;
                     }
-                    break;
-                default:
-                    if (leftIdx >= 0 && FindSocketAt(leftIdx) is { } nls && IsEligible(nls)) yield return nls;
-                    if (FindSocketAt(rightIdx) is { } nrs && IsEligible(nrs)) yield return nrs;
-                    break;
+                    return null;
+                }
+
+                switch (targetMode)
+                {
+                    case "LeftCard":
+                        if (leftIdx >= 0 && FindSocketAt(leftIdx) is { } ls && IsEligibleCard(ls, includeDestroyed, includeDisabled))
+                            dest.Add(ls);
+                        break;
+                    case "RightCard":
+                        if (FindSocketAt(rightIdx) is { } rs && IsEligibleCard(rs, includeDestroyed, includeDisabled))
+                            dest.Add(rs);
+                        break;
+                    case "AllLeftCards":
+                        for (int i = 0; i < activeSockets.Count; i++)
+                        {
+                            var se = activeSockets[i];
+                            if (!ReferenceEquals(se, origin) && se.StartSlot + se.SlotWidth <= origin.StartSlot && IsEligibleCard(se, includeDestroyed, includeDisabled))
+                                dest.Add(se);
+                        }
+                        break;
+                    case "AllRightCards":
+                        for (int i = 0; i < activeSockets.Count; i++)
+                        {
+                            var se = activeSockets[i];
+                            if (!ReferenceEquals(se, origin) && se.StartSlot >= rightIdx && IsEligibleCard(se, includeDestroyed, includeDisabled))
+                                dest.Add(se);
+                        }
+                        break;
+                    default:
+                        if (leftIdx >= 0 && FindSocketAt(leftIdx) is { } nls && IsEligibleCard(nls, includeDestroyed, includeDisabled))
+                            dest.Add(nls);
+                        if (FindSocketAt(rightIdx) is { } nrs && IsEligibleCard(nrs, includeDestroyed, includeDisabled))
+                            dest.Add(nrs);
+                        break;
+                }
             }
-            yield break;
+            finally
+            {
+                pool.ReturnCards(activeSockets, pooled);
+            }
+            return;
         }
 
         BoardGrid? grid = owner.Hand.Cards.Contains(origin)
             ? owner.Hand
             : (owner.Stash.Cards.Contains(origin) ? owner.Stash : null);
-        if (grid == null) yield break;
+        if (grid == null) return;
 
         switch (targetMode)
         {
             case "LeftCard":
             {
                 var l = grid.GetLeftNeighbor(origin, includeDestroyed: true);
-                if (l != null && IsEligible(l)) yield return l;
+                if (l != null && IsEligibleCard(l, includeDestroyed, includeDisabled)) dest.Add(l);
                 break;
             }
             case "RightCard":
             {
                 var r = grid.GetRightNeighbor(origin, includeDestroyed: true);
-                if (r != null && IsEligible(r)) yield return r;
+                if (r != null && IsEligibleCard(r, includeDestroyed, includeDisabled)) dest.Add(r);
                 break;
             }
             case "AllLeftCards":
-                foreach (var c in grid.GetAllLeftCards(origin, includeDestroyed: true))
-                    if (IsEligible(c)) yield return c;
+            {
+                if (origin.StartSlot > 0)
+                {
+                    int startIdx = dest.Count;
+                    var gridCards = grid.Cards;
+                    for (int i = 0; i < gridCards.Count; i++)
+                    {
+                        var c = gridCards[i];
+                        if (!ReferenceEquals(c, origin)
+                            && c.StartSlot >= 0
+                            && c.StartSlot + c.SlotWidth <= origin.StartSlot
+                            && IsEligibleCard(c, includeDestroyed, includeDisabled))
+                        {
+                            dest.Add(c);
+                        }
+                    }
+                    SortCardsByStartSlotStable(dest, startIdx);
+                }
                 break;
+            }
             case "AllRightCards":
-                foreach (var c in grid.GetAllRightCards(origin, includeDestroyed: true))
-                    if (IsEligible(c)) yield return c;
+            {
+                if (origin.StartSlot >= 0)
+                {
+                    int startIdx = dest.Count;
+                    int rightEdge = origin.StartSlot + origin.SlotWidth;
+                    var gridCards = grid.Cards;
+                    for (int i = 0; i < gridCards.Count; i++)
+                    {
+                        var c = gridCards[i];
+                        if (!ReferenceEquals(c, origin)
+                            && c.StartSlot >= rightEdge
+                            && IsEligibleCard(c, includeDestroyed, includeDisabled))
+                        {
+                            dest.Add(c);
+                        }
+                    }
+                    SortCardsByStartSlotStable(dest, startIdx);
+                }
                 break;
+            }
             default:
             {
                 var nl = grid.GetLeftNeighbor(origin, includeDestroyed: true);
-                if (nl != null && IsEligible(nl)) yield return nl;
+                if (nl != null && IsEligibleCard(nl, includeDestroyed, includeDisabled)) dest.Add(nl);
                 var nr = grid.GetRightNeighbor(origin, includeDestroyed: true);
-                if (nr != null && IsEligible(nr)) yield return nr;
+                if (nr != null && IsEligibleCard(nr, includeDestroyed, includeDisabled)) dest.Add(nr);
                 break;
             }
+        }
+    }
+
+    /// <summary>零分配邻接命中判断（供 MatchesCard / IsCardInSection 高频触发过滤调用）。</summary>
+    private static bool MatchesPositionalNeighbor(
+        PlayerState owner,
+        CardInstance origin,
+        CardInstance candidate,
+        string? targetMode,
+        bool includeDestroyed,
+        bool includeDisabled)
+    {
+        if (!IsEligibleCard(candidate, includeDestroyed, includeDisabled))
+            return false;
+
+        if (owner.SocketEffects.Contains(origin) || IsSocketEffectCard(origin))
+        {
+            var pool = Pool;
+            var tmp = pool.RentCards(out bool pooled);
+            try
+            {
+                AppendPositionalNeighbors(tmp, owner, origin, targetMode, includeDestroyed, includeDisabled);
+                return tmp.Contains(candidate);
+            }
+            finally
+            {
+                pool.ReturnCards(tmp, pooled);
+            }
+        }
+
+        BoardGrid? grid = owner.Hand.Cards.Contains(origin)
+            ? owner.Hand
+            : (owner.Stash.Cards.Contains(origin) ? owner.Stash : null);
+        if (grid == null) return false;
+
+        switch (targetMode)
+        {
+            case "LeftCard":
+                return ReferenceEquals(grid.GetLeftNeighbor(origin, includeDestroyed: true), candidate);
+            case "RightCard":
+                return ReferenceEquals(grid.GetRightNeighbor(origin, includeDestroyed: true), candidate);
+            case "AllLeftCards":
+                return !ReferenceEquals(candidate, origin)
+                    && origin.StartSlot > 0
+                    && candidate.StartSlot >= 0
+                    && candidate.StartSlot + candidate.SlotWidth <= origin.StartSlot
+                    && grid.Cards.Contains(candidate);
+            case "AllRightCards":
+                return !ReferenceEquals(candidate, origin)
+                    && origin.StartSlot >= 0
+                    && candidate.StartSlot >= origin.StartSlot + origin.SlotWidth
+                    && grid.Cards.Contains(candidate);
+            default:
+                return ReferenceEquals(grid.GetLeftNeighbor(origin, includeDestroyed: true), candidate)
+                    || ReferenceEquals(grid.GetRightNeighbor(origin, includeDestroyed: true), candidate);
         }
     }
 
@@ -825,35 +1299,26 @@ public static class TargetResolver
         if (cond == null) return false;
         if (string.Equals(cond.Type, "TCardConditionalState", StringComparison.Ordinal))
         {
-            return cond.IsNot != true
-                && !string.Equals(cond.Operator, "None", StringComparison.OrdinalIgnoreCase)
-                && cond.States != null
-                && cond.States.Contains(stateName, StringComparer.OrdinalIgnoreCase);
+            if (cond.IsNot == true
+                || string.Equals(cond.Operator, "None", StringComparison.OrdinalIgnoreCase)
+                || cond.States == null)
+                return false;
+            for (int i = 0; i < cond.States.Count; i++)
+            {
+                if (string.Equals(cond.States[i], stateName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
         if (cond.Type is "TCardConditionalAnd" or "TCardConditionalOr")
         {
-            foreach (var sub in cond.GetConditionList(GameDatabaseLoader.JsonOptions))
+            var subs = cond.GetConditionList(GameDatabaseLoader.JsonOptions);
+            for (int i = 0; i < subs.Count; i++)
             {
-                if (HasStateCondition(sub, stateName)) return true;
+                if (HasStateCondition(subs[i], stateName)) return true;
             }
         }
         return false;
-    }
-
-    private static List<(CardInstance Card, PlayerState Owner)> CollectSectionPairs(
-        string? section,
-        RuleExecutionContext ctx,
-        bool excludeSelf,
-        bool includeDestroyed,
-        bool includeDisabled)
-    {
-        var list = new List<(CardInstance, PlayerState)>();
-        foreach (var (c, owner) in EnumerateSection(section, ctx, includeDestroyed, includeDisabled))
-        {
-            if (excludeSelf && ReferenceEquals(c, ctx.SelfCard)) continue;
-            list.Add((c, owner));
-        }
-        return list;
     }
 
     private static void FilterCandidatePairs(
@@ -866,6 +1331,43 @@ public static class TargetResolver
         if (cond == null)
         {
             for (int i = 0; i < pairs.Count; i++) result.Add(pairs[i].Card);
+            return;
+        }
+
+        // 高频单叶子条件快速路径：零中间 List<(CardInstance, PlayerState)> 分配，直接过滤并原位稳定插入排序
+        if (cond.Type is not (
+            "TCardConditionalAnd" or
+            "TCardConditionalOr" or
+            "TCardConditionalAttributeHighest" or
+            "TCardConditionalAttributeLowest" or
+            "TCardConditionalSizeLargest" or
+            "TCardConditionalSizeSmallest"))
+        {
+            int startIdx = result.Count;
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                var (c, owner) = pairs[i];
+                if (ValueAndConditionEvaluator.EvaluateCardCondition(cond, c, owner, ctx))
+                    result.Add(c);
+            }
+            int added = result.Count - startIdx;
+            if (added > 1)
+            {
+                for (int i = startIdx + 1; i < result.Count; i++)
+                {
+                    var key = result[i];
+                    int keySlot = key.StartSlot >= 0 ? key.StartSlot : -1;
+                    int j = i - 1;
+                    while (j >= startIdx)
+                    {
+                        int prevSlot = result[j].StartSlot >= 0 ? result[j].StartSlot : -1;
+                        if (prevSlot <= keySlot) break;
+                        result[j + 1] = result[j];
+                        j--;
+                    }
+                    result[j + 1] = key;
+                }
+            }
             return;
         }
 
@@ -896,43 +1398,41 @@ public static class TargetResolver
             result.Add(filtered[i].Card);
     }
 
-    private static IEnumerable<(CardInstance Card, PlayerState Owner)> EnumerateSection(
+    /// <summary>无 yield 状态机分配的分区收集器：直接循环追加至池化候选列表。</summary>
+    private static void AppendSectionPairs(
+        List<(CardInstance Card, PlayerState Owner)> dest,
         string? section,
         RuleExecutionContext ctx,
-        bool includeDestroyed = false,
-        bool includeDisabled = false)
+        bool excludeSelf,
+        bool includeDestroyed,
+        bool includeDisabled)
     {
-        bool IsEligible(CardInstance c) => (includeDestroyed || !c.IsDestroyed) && (includeDisabled || !c.IsDisabled);
+        var selfCard = excludeSelf ? ctx.SelfCard : null;
 
-        IEnumerable<(CardInstance, PlayerState)> EnumerateHand(PlayerState? p)
+        void AppendList(List<CardInstance> list, PlayerState owner)
         {
-            if (p == null) yield break;
-            foreach (var c in p.Hand.Cards) if (IsEligible(c)) yield return (c, p);
+            for (int i = 0; i < list.Count; i++)
+            {
+                var c = list[i];
+                if ((includeDestroyed || !c.IsDestroyed)
+                    && (includeDisabled || !c.IsDisabled)
+                    && (selfCard == null || !ReferenceEquals(c, selfCard)))
+                {
+                    dest.Add((c, owner));
+                }
+            }
         }
 
-        IEnumerable<(CardInstance, PlayerState)> EnumerateStash(PlayerState? p)
+        void AppendHand(PlayerState? p) { if (p != null) AppendList(p.Hand.Cards, p); }
+        void AppendStash(PlayerState? p) { if (p != null) AppendList(p.Stash.Cards, p); }
+        void AppendSkills(PlayerState? p) { if (p != null) AppendList(p.Skills, p); }
+        void AppendSocketEffects(PlayerState? p) { if (p != null) AppendList(p.SocketEffects, p); }
+        void AppendPlayerBoard(PlayerState? p)
         {
-            if (p == null) yield break;
-            foreach (var c in p.Stash.Cards) if (IsEligible(c)) yield return (c, p);
-        }
-
-        IEnumerable<(CardInstance, PlayerState)> EnumerateSkills(PlayerState? p)
-        {
-            if (p == null) yield break;
-            foreach (var s in p.Skills) if (IsEligible(s)) yield return (s, p);
-        }
-
-        IEnumerable<(CardInstance, PlayerState)> EnumerateSocketEffects(PlayerState? p)
-        {
-            if (p == null) yield break;
-            foreach (var se in p.SocketEffects) if (IsEligible(se)) yield return (se, p);
-        }
-
-        IEnumerable<(CardInstance, PlayerState)> EnumeratePlayerBoard(PlayerState? p)
-        {
-            foreach (var x in EnumerateHand(p)) yield return x;
-            foreach (var x in EnumerateStash(p)) yield return x;
-            foreach (var x in EnumerateSkills(p)) yield return x;
+            if (p == null) return;
+            AppendList(p.Hand.Cards, p);
+            AppendList(p.Stash.Cards, p);
+            AppendList(p.Skills, p);
         }
 
         var local = GetLocalPlayer(ctx);
@@ -951,126 +1451,158 @@ public static class TargetResolver
         switch (section)
         {
             case "SelfHand":
-                foreach (var x in EnumerateHand(selfOwner)) yield return x;
+                AppendHand(selfOwner);
                 break;
             case "SelfBoard":
-                foreach (var x in EnumeratePlayerBoard(selfOwner)) yield return x;
+                AppendPlayerBoard(selfOwner);
                 break;
             case "SelfStash":
-                foreach (var x in EnumerateStash(selfOwner)) yield return x;
+                AppendStash(selfOwner);
                 break;
             case "SelfHandAndStash":
-                foreach (var x in EnumerateHand(selfOwner)) yield return x;
-                foreach (var x in EnumerateStash(selfOwner)) yield return x;
+                AppendHand(selfOwner);
+                AppendStash(selfOwner);
                 break;
             case "SelfSocketEffects":
-                foreach (var x in EnumerateSocketEffects(selfOwner)) yield return x;
+                AppendSocketEffects(selfOwner);
                 break;
             case "SelfSkills":
-                foreach (var x in EnumerateSkills(selfOwner)) yield return x;
+                AppendSkills(selfOwner);
                 break;
             case "AbsolutePlayerHand":
-                foreach (var x in EnumerateHand(local)) yield return x;
+                AppendHand(local);
                 break;
             case "AbsolutePlayerStash":
-                foreach (var x in EnumerateStash(local)) yield return x;
+                AppendStash(local);
                 break;
             case "AbsolutePlayerHandAndStash":
-                foreach (var x in EnumerateHand(local)) yield return x;
-                foreach (var x in EnumerateStash(local)) yield return x;
+                AppendHand(local);
+                AppendStash(local);
                 break;
             case "AbsolutePlayerSkills":
-                foreach (var x in EnumerateSkills(local)) yield return x;
+                AppendSkills(local);
                 break;
             case "AbsolutePlayerSocketEffects":
-                foreach (var x in EnumerateSocketEffects(local)) yield return x;
+                AppendSocketEffects(local);
                 break;
             case "AbsoluteOpponentHand":
-                foreach (var x in EnumerateHand(oppOfLocal)) yield return x;
+                AppendHand(oppOfLocal);
                 break;
             case "AbsoluteOpponentStash":
-                foreach (var x in EnumerateStash(oppOfLocal)) yield return x;
+                AppendStash(oppOfLocal);
                 break;
             case "AbsoluteOpponentHandAndStash":
-                foreach (var x in EnumerateHand(oppOfLocal)) yield return x;
-                foreach (var x in EnumerateStash(oppOfLocal)) yield return x;
+                AppendHand(oppOfLocal);
+                AppendStash(oppOfLocal);
                 break;
             case "SelfNeighbors":
                 if (ctx.SelfCard != null)
                 {
                     var owner = FindOwner(ctx.SelfCard, ctx);
-                    foreach (var c in ResolvePositionalNeighbors(owner, ctx.SelfCard, "Neighbor", includeDestroyed, includeDisabled))
-                        yield return (c, owner);
+                    var pool = Pool;
+                    var neighbors = pool.RentCards(out bool nPooled);
+                    try
+                    {
+                        AppendPositionalNeighbors(neighbors, owner, ctx.SelfCard, "Neighbor", includeDestroyed, includeDisabled);
+                        for (int i = 0; i < neighbors.Count; i++)
+                        {
+                            var c = neighbors[i];
+                            if (selfCard == null || !ReferenceEquals(c, selfCard))
+                                dest.Add((c, owner));
+                        }
+                    }
+                    finally
+                    {
+                        pool.ReturnCards(neighbors, nPooled);
+                    }
                 }
                 break;
             case "TriggerSourceNeighbors":
                 if (ctx.TriggerSourceCard != null)
                 {
                     var owner = FindOwner(ctx.TriggerSourceCard, ctx);
-                    foreach (var c in ResolvePositionalNeighbors(owner, ctx.TriggerSourceCard, "Neighbor", includeDestroyed, includeDisabled))
-                        yield return (c, owner);
+                    var pool = Pool;
+                    var neighbors = pool.RentCards(out bool nPooled);
+                    try
+                    {
+                        AppendPositionalNeighbors(neighbors, owner, ctx.TriggerSourceCard, "Neighbor", includeDestroyed, includeDisabled);
+                        for (int i = 0; i < neighbors.Count; i++)
+                        {
+                            var c = neighbors[i];
+                            if (selfCard == null || !ReferenceEquals(c, selfCard))
+                                dest.Add((c, owner));
+                        }
+                    }
+                    finally
+                    {
+                        pool.ReturnCards(neighbors, nPooled);
+                    }
                 }
                 break;
             case "OpponentHand":
-                foreach (var x in EnumerateHand(relOpponent)) yield return x;
+                AppendHand(relOpponent);
                 break;
             case "OpponentStash":
-                foreach (var x in EnumerateStash(relOpponent)) yield return x;
+                AppendStash(relOpponent);
                 break;
             case "OpponentHandAndStash":
-                foreach (var x in EnumerateHand(relOpponent)) yield return x;
-                foreach (var x in EnumerateStash(relOpponent)) yield return x;
+                AppendHand(relOpponent);
+                AppendStash(relOpponent);
                 break;
             case "OpponentSocketEffects":
-                foreach (var x in EnumerateSocketEffects(relOpponent)) yield return x;
+                AppendSocketEffects(relOpponent);
                 break;
             case "OpponentSkills":
-                foreach (var x in EnumerateSkills(relOpponent)) yield return x;
+                AppendSkills(relOpponent);
                 break;
             case "OpponentBoard":
-                foreach (var x in EnumeratePlayerBoard(relOpponent)) yield return x;
+                AppendPlayerBoard(relOpponent);
                 break;
             case "AllHands":
                 // 对齐 TargetSystem.GetAllHands：OpponentHand 先于 PlayerHand
-                foreach (var x in EnumerateHand(oppOfLocal)) yield return x;
-                foreach (var x in EnumerateHand(local)) yield return x;
+                AppendHand(oppOfLocal);
+                AppendHand(local);
                 break;
             case "AllStashes":
                 // 对齐 TargetSystem.GetAllStashes：OpponentStash 先于 PlayerStash
-                foreach (var x in EnumerateStash(oppOfLocal)) yield return x;
-                foreach (var x in EnumerateStash(local)) yield return x;
+                AppendStash(oppOfLocal);
+                AppendStash(local);
                 break;
             case "AllHandsAndStashes":
                 // 对齐 TargetSystem.GetAllHandsAndStashes：GetAllHands().Concat(GetAllStashes())
-                foreach (var x in EnumerateHand(oppOfLocal)) yield return x;
-                foreach (var x in EnumerateHand(local)) yield return x;
-                foreach (var x in EnumerateStash(oppOfLocal)) yield return x;
-                foreach (var x in EnumerateStash(local)) yield return x;
+                AppendHand(oppOfLocal);
+                AppendHand(local);
+                AppendStash(oppOfLocal);
+                AppendStash(local);
                 break;
             case "AllHandsAndSkills":
-                foreach (var x in EnumerateHand(local)) yield return x;
-                foreach (var x in EnumerateSkills(local)) yield return x;
-                foreach (var x in EnumerateHand(oppOfLocal)) yield return x;
-                foreach (var x in EnumerateSkills(oppOfLocal)) yield return x;
+                AppendHand(local);
+                AppendSkills(local);
+                AppendHand(oppOfLocal);
+                AppendSkills(oppOfLocal);
                 break;
             case "AllSocketEffects":
                 // 对齐 TargetSystem.GetAllSocketEffects：OpponentSocketEffects 先于 PlayerSocketEffects
-                foreach (var x in EnumerateSocketEffects(oppOfLocal)) yield return x;
-                foreach (var x in EnumerateSocketEffects(local)) yield return x;
+                AppendSocketEffects(oppOfLocal);
+                AppendSocketEffects(local);
                 break;
             case "AllBoards":
-                foreach (var x in EnumeratePlayerBoard(local)) yield return x;
-                foreach (var x in EnumeratePlayerBoard(oppOfLocal)) yield return x;
+                AppendPlayerBoard(local);
+                AppendPlayerBoard(oppOfLocal);
                 break;
             case "SelectionSet":
                 if (ctx.SelectionCards != null)
                 {
-                    foreach (var c in ctx.SelectionCards)
-                        yield return (c, FindOwner(c, ctx));
+                    for (int i = 0; i < ctx.SelectionCards.Count; i++)
+                    {
+                        var c = ctx.SelectionCards[i];
+                        if (selfCard == null || !ReferenceEquals(c, selfCard))
+                            dest.Add((c, FindOwner(c, ctx)));
+                    }
                 }
                 break;
             default:
-                foreach (var x in EnumerateHand(selfOwner)) yield return x;
+                AppendHand(selfOwner);
                 break;
         }
     }

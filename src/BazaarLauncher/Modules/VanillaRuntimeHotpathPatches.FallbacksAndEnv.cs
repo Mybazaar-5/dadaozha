@@ -1,22 +1,30 @@
 using System;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Domain.Runs;
 using Coffee.UISoftMask;
+using FMOD.Studio;
 using FMODUnity;
 using HarmonyLib;
 using TheBazaar;
+using TheBazaar.AppFramework;
 using TheBazaar.Game.CardFrames;
 using TheBazaar.Managers;
 using TheBazaar.QualityFramework;
 using TheBazaar.Rendering;
 using TheBazaar.Rendering.PostProcessing;
+using TheBazaar.SequenceFramework.VisualSequences;
 using TheBazaar.UI.Tournaments;
 using UnityEngine;
 using UnityEngine.CrashReportHandler;
+using UnityEngine.InputSystem;
 using UnityEngine.Rendering.Universal;
 using UnityEngine.UI;
 using UnityEngine.UI.Extensions;
@@ -28,6 +36,66 @@ public static partial class VanillaRuntimeHotpathPatches
     // ── 1. SFXPlayer 缺失 FMOD Event 负缓存 ────────────────────────────────────────
     private static readonly ConcurrentDictionary<FMOD.GUID, byte> s_missingFmodEventGuids = new();
     private const int MaxMissingFmodGuidEntries = 4096;
+
+    // ── 1b. AssetLoader.PoolObject 单池上限（防止无尽爬塔后期 VFX/飘字对象池无限膨胀，绝不触碰 InRun 资产缓存）──
+    private const int MaxPooledObjectsPerKey = 24;
+    private static AccessTools.FieldRef<AssetLoader, Dictionary<string, List<GameObject>>> s_assetLoaderPoolField;
+    private static AccessTools.FieldRef<Poolable, AssetScope?> s_poolableScopeField;
+
+    // ── 1c. ItemVisualsController.Update 按 cardFrameAnchor.hasChanged + 帧级相机缓存短路 ──
+    private static AccessTools.FieldRef<ItemVisualsController, Transform> s_visFrameAnchorField;
+    private static AccessTools.FieldRef<ItemVisualsController, Camera> s_visMainCamField;
+    private static AccessTools.FieldRef<ItemVisualsController, bool> s_visBackVisibleField;
+    private static AccessTools.FieldRef<ItemVisualsController, GameObject> s_visCurrentBackField;
+    private static readonly Dictionary<int, int> s_visEvaluatedCamByInst = new(64);
+    private static int s_visCamCheckFrame = -1;
+    private static Camera s_visFrameCam;
+    private static int s_visFrameCamId;
+    private static Vector3 s_visFrameCamPos;
+    private static bool s_visFrameCamMoved;
+
+    // ── 1d. VOIdleHandler 零协程左键计时器（取消每次左键 Stop/StartCoroutine 与 WaitForSeconds 分配）──
+    private static AccessTools.FieldRef<VOIdleHandler, float> s_voIdleTimeField;
+    private static AccessTools.FieldRef<VOIdleHandler, bool> s_voIsRunningField;
+    private static AccessTools.FieldRef<VOIdleHandler, bool> s_voIsHeroField;
+    private static AccessTools.FieldRef<VOIdleHandler, Coroutine> s_voCoroutineField;
+    private static Func<VOPlayer, FMOD.Studio.PLAYBACK_STATE> s_voGetPlaybackStateDelegate;
+    private static Action<VOPlayer, bool> s_voPlayIdleDelegate;
+    private static readonly Dictionary<int, float> s_voIdleDeadlines = new(8);
+    internal static bool IsVoIdleTimerManaged { get; private set; }
+
+    // ── 1e. T0-1 / T0-2 / T1-2 / T2-1 长局零粉卡防泄漏字段与复用缓冲 ──────────────────
+    private static Action<AbilityVFX> s_abilityUnsubscribeDelegate;
+    private static MethodInfo s_abilityOnImpactMi;
+    private static MethodInfo s_abilityOnEndMi;
+    private static MethodInfo s_abilityOnDirectorStoppedMi;
+    private static FieldInfo s_abilityDirectorField;
+    private static EventInfo s_directorStoppedEvent;
+    private static AccessTools.FieldRef<Projectile, Action> s_projImpactField;
+    private static AccessTools.FieldRef<Projectile, Action> s_projEndField;
+    private static AccessTools.FieldRef<VFXManager, Dictionary<string, GameObject>> s_vfxMgrEmittersField;
+    private static FieldInfo s_bazaarVfxMgrEmittersField;
+
+    private static Type s_subscriptionMonitorType;
+    private static FieldInfo s_subMonListenersField;
+    private static readonly List<MonoBehaviour> s_subMonScratch = new(16);
+
+    private static AccessTools.FieldRef<VOPlayer, EventInstance> s_voDialogueEventField;
+    private static AccessTools.FieldRef<VOPlayer, GCHandle> s_voSelfHandleField;
+    private static AccessTools.FieldRef<SFXPlayer, Dictionary<string, EventInstance>> s_sfxInstancesField;
+    private static readonly List<string> s_sfxStoppedKeysScratch = new(32);
+
+    private static FieldInfo s_combatEffectsByFrameField;
+    private static FieldInfo s_combatTransformsByFrameField;
+    private static FieldInfo s_combatTransformedCardsField;
+    private static FieldInfo s_combatTravelTimeField;
+    private static FieldInfo s_combatVfxOverridesField;
+    private static FieldInfo s_gameNumberGosField;
+
+    private static FieldInfo s_appStateCachedCombatSimField;
+    private static FieldInfo s_appStateCachedGameSimField;
+    private static FieldInfo s_appStateCachedRunInitField;
+    private static FieldInfo s_appStateCombatSimHandlerField;
 
     // ── 2. BoardManager.PlayRevealAnimations 同态告警去重 + AllowInteractionIgnoringSimHandlers 自锁修复 ──
     private static AccessTools.FieldRef<BoardManager, bool> s_bmCardsBeingDealtField;
@@ -164,6 +232,24 @@ public static partial class VanillaRuntimeHotpathPatches
         {
             InstallTournamentLockCacheFallback();
         }
+
+        // 6. AssetLoader.PoolObject 单池上限保护（上限 24，绝不触碰 _assetCache / InRun 缓存回收禁区）
+        InstallAssetLoaderPoolCapPatch();
+
+        // 7. ItemVisualsController.Update 按 cardFrameAnchor.hasChanged 与帧级相机位姿短路
+        InstallItemVisualsUpdateThrottlePatch();
+
+        // 8. SFXPlayer 移除每次播放音效的无效 GetComponent<Rigidbody>() 调用
+        InstallSfxPlayerNoRigidbodyTranspilers();
+
+        // 9. VOIdleHandler 取消每次左键重建协程与 WaitForSeconds 分配（与 QoLConvenienceModule 静音开关完全协同）
+        InstallVoIdleHandlerNoCoroutinePatches();
+
+        // 10. Bug 2 同源守卫：重连直进 LootState 且无 EncounterController 时熔断 60Hz ShowEncounterCarpet / UpdateEncounterVisualization 刷错风暴
+        InstallLootStateEmptyEncounterCarpetGuardPatches();
+
+        // 11. #120 长局零粉卡防泄漏全套件（T0-1 AbilityVFX 委托雪球 / T0-2 SubscriptionMonitor / T1-2 VOPlayer FMOD / T2-1 CombatSimHandler & GameNumber）
+        InstallLongSessionAntiLeakPatches();
     }
 
     private static void ResetFallbacksTransientCaches()
@@ -174,10 +260,17 @@ public static partial class VanillaRuntimeHotpathPatches
         s_uipWasNonEmptyFallback.Clear();
         s_visualsLastEnchantFallback.Clear();
         s_bmTournamentCheckedFallback.Clear();
+        s_visEvaluatedCamByInst.Clear();
+        s_visCamCheckFrame = -1;
+        s_visFrameCam = null;
+        s_visFrameCamId = 0;
+        s_visFrameCamMoved = true;
+        s_voIdleDeadlines.Clear();
     }
 
     private static void CleanupFallbacksAndEnvState()
     {
+        IsVoIdleTimerManaged = false;
         ResetFallbacksTransientCaches();
     }
 
@@ -788,5 +881,982 @@ public static partial class VanillaRuntimeHotpathPatches
         }
         __result = sm != null && sm.IsBoardActionLocked;
         return false;
+    }
+
+    // ── 6. AssetLoader.PoolObject 单池上限（24）防止无尽爬塔后期 VFX/飘字对象池无限膨胀 ──
+
+    private static void InstallAssetLoaderPoolCapPatch()
+    {
+        s_assetLoaderPoolField = TryBindFieldRef<AssetLoader, Dictionary<string, List<GameObject>>>("assetPool");
+        s_poolableScopeField = TryBindFieldRef<Poolable, AssetScope?>("Scope");
+        if (s_assetLoaderPoolField == null || s_poolableScopeField == null) return;
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(AssetLoader), "PoolObject", new[] { typeof(GameObject) }),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(AssetLoaderPoolObjectCapPrefix)),
+            label: "Mem.AssetLoader.PoolObject.Cap24");
+    }
+
+    private static bool AssetLoaderPoolObjectCapPrefix(AssetLoader __instance, GameObject go)
+    {
+        try
+        {
+            if (__instance == null || go == null) return false;
+            Poolable poolable = go.GetComponent<Poolable>();
+            if (poolable == null || poolable.InPool) return false;
+
+            Dictionary<string, List<GameObject>> pool = s_assetLoaderPoolField(__instance);
+            if (pool == null) return true;
+
+            AssetScope scope = s_poolableScopeField(poolable) ?? __instance.CurrentScope;
+            string scopedKey = ((int)scope).ToString() + ":" + poolable.AddressableGuidOrAddress;
+            if (!pool.TryGetValue(scopedKey, out List<GameObject> bucket) || bucket == null || bucket.Count < MaxPooledObjectsPerKey)
+            {
+                return true;
+            }
+
+            // 达到上限时先就地清理已被 Unity 销毁的死引用，避免空槽误占配额
+            for (int i = bucket.Count - 1; i >= 0; i--)
+            {
+                if (!bucket[i])
+                {
+                    int last = bucket.Count - 1;
+                    bucket[i] = bucket[last];
+                    bucket.RemoveAt(last);
+                }
+            }
+
+            if (bucket.Count < MaxPooledObjectsPerKey)
+            {
+                return true;
+            }
+
+            // 仅销毁超出单池上限的溢出闲置实例，绝不触碰 _assetCache 与 InRun 资产句柄
+            UnityEngine.Object.Destroy(go);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(AssetLoaderPoolObjectCapPrefix), ex);
+            return true;
+        }
+    }
+
+    // ── 7. ItemVisualsController.Update 按 cardFrameAnchor.hasChanged 与帧级相机缓存短路 ──
+    // 反编译核验：原版 Update() 仅执行 cardFrameAnchor.IsFacingCamera(currentMainCamera, Vector3.up) 切换卡背激活态，
+    // 与闪卡材质、视差控制器及拖拽动画均完全解耦；且全原版 0 处读取 transform.hasChanged。
+
+    private static void InstallItemVisualsUpdateThrottlePatch()
+    {
+        s_visFrameAnchorField = TryBindFieldRef<ItemVisualsController, Transform>("cardFrameAnchor");
+        s_visMainCamField = TryBindFieldRef<ItemVisualsController, Camera>("currentMainCamera");
+        s_visBackVisibleField = TryBindFieldRef<ItemVisualsController, bool>("_backVisible");
+        s_visCurrentBackField = TryBindFieldRef<ItemVisualsController, GameObject>("currentBack");
+
+        if (s_visFrameAnchorField == null || s_visMainCamField == null || s_visBackVisibleField == null || s_visCurrentBackField == null)
+        {
+            return;
+        }
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ItemVisualsController), "Update", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsUpdateFastPrefix)),
+            label: "Render.ItemVisualsController.Update.HasChangedShortCircuit");
+
+        var resetVis = AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsResetFacingCachePostfix));
+        PatchMethodSafe(AccessTools.Method(typeof(ItemVisualsController), "Cleanup", Type.EmptyTypes), postfix: resetVis, label: "Render.ItemVisualsController.Cleanup.ResetFacingCache");
+        PatchMethodSafe(AccessTools.Method(typeof(ItemVisualsController), "OnDestroy", Type.EmptyTypes), postfix: resetVis, label: "Render.ItemVisualsController.OnDestroy.ResetFacingCache");
+    }
+
+    private static void RefreshVisualsCameraStateForFrame()
+    {
+        int frame = Time.frameCount;
+        if (frame == s_visCamCheckFrame) return;
+        s_visCamCheckFrame = frame;
+
+        Camera cam = GetCachedMainCamera();
+        if (cam == null)
+        {
+            s_visFrameCam = null;
+            s_visFrameCamId = 0;
+            s_visFrameCamMoved = true;
+            return;
+        }
+
+        int camId = cam.GetInstanceID();
+        Vector3 pos = cam.transform.position;
+        bool moved = camId != s_visFrameCamId || (pos - s_visFrameCamPos).sqrMagnitude > 1e-6f;
+        s_visFrameCam = cam;
+        s_visFrameCamId = camId;
+        s_visFrameCamPos = pos;
+        s_visFrameCamMoved = moved;
+    }
+
+    private static bool ItemVisualsUpdateFastPrefix(ItemVisualsController __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+
+            RefreshVisualsCameraStateForFrame();
+            Camera cam = s_visFrameCam;
+            if (cam == null) return false;
+
+            Transform anchor = s_visFrameAnchorField(__instance);
+            if (anchor == null) return false;
+
+            int instId = __instance.GetInstanceID();
+            int camId = s_visFrameCamId;
+
+            if (!s_visFrameCamMoved
+                && !anchor.hasChanged
+                && s_visEvaluatedCamByInst.TryGetValue(instId, out int lastCamId)
+                && lastCamId == camId)
+            {
+                return false;
+            }
+
+            s_visMainCamField(__instance) = cam;
+
+            // 等价于 cardFrameAnchor.IsFacingCamera(cam, Vector3.up)，省去重复 camera.transform.position 桥接与开方归一化
+            Vector3 toCam = s_visFrameCamPos - anchor.position;
+            bool facingCamera = Vector3.Dot(anchor.up, toCam) >= 0f;
+
+            ref bool backVisible = ref s_visBackVisibleField(__instance);
+            if (facingCamera == backVisible)
+            {
+                backVisible = !facingCamera;
+                GameObject currentBack = s_visCurrentBackField(__instance);
+                if (currentBack != null)
+                {
+                    currentBack.SetActive(backVisible);
+                }
+            }
+
+            anchor.hasChanged = false;
+            if (s_visEvaluatedCamByInst.Count > 512)
+            {
+                s_visEvaluatedCamByInst.Clear();
+            }
+            s_visEvaluatedCamByInst[instId] = camId;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ItemVisualsUpdateFastPrefix), ex);
+            return true;
+        }
+    }
+
+    private static void ItemVisualsResetFacingCachePostfix(ItemVisualsController __instance)
+    {
+        if (__instance != null)
+        {
+            s_visEvaluatedCamByInst.Remove(__instance.GetInstanceID());
+        }
+    }
+
+    // ── 8. SFXPlayer 移除每播音效的无效 GetComponent<Rigidbody>() ──────────────────
+
+    private static void InstallSfxPlayerNoRigidbodyTranspilers()
+    {
+        MethodInfo transpiler = AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(SfxPlayerStripGetRigidbodyTranspiler));
+        if (transpiler == null) return;
+
+        var targets = new (string Name, Type[] Params, string Label)[]
+        {
+            ("PlayOneShotSfx", new[] { typeof(EventReference), typeof(GameObject), typeof(string), typeof(float) }, "Audio.SFXPlayer.PlayOneShotSfx(float).NoRb"),
+            ("PlayOneShotSfx", new[] { typeof(EventReference), typeof(GameObject), typeof(string), typeof(string) }, "Audio.SFXPlayer.PlayOneShotSfx(string).NoRb"),
+            ("PlaySfxInternal", new[] { typeof(EventReference), typeof(FMOD.Studio.EventInstance), typeof(GameObject), typeof(string) }, "Audio.SFXPlayer.PlaySfxInternal(4).NoRb"),
+            ("PlaySfxInternal", new[] { typeof(EventReference), typeof(FMOD.Studio.EventInstance), typeof(GameObject), typeof(string), typeof(float), typeof(string) }, "Audio.SFXPlayer.PlaySfxInternal(float).NoRb"),
+            ("PlaySfxInternal", new[] { typeof(EventReference), typeof(FMOD.Studio.EventInstance), typeof(GameObject), typeof(string), typeof(string), typeof(string) }, "Audio.SFXPlayer.PlaySfxInternal(string).NoRb"),
+        };
+
+        for (int i = 0; i < targets.Length; i++)
+        {
+            MethodInfo mi = AccessTools.Method(typeof(SFXPlayer), targets[i].Name, targets[i].Params);
+            if (mi != null)
+            {
+                PatchMethodSafe(mi, transpiler: transpiler, label: targets[i].Label);
+            }
+        }
+    }
+
+    private static IEnumerable<CodeInstruction> SfxPlayerStripGetRigidbodyTranspiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var list = new List<CodeInstruction>(instructions);
+        for (int i = 0; i < list.Count; i++)
+        {
+            var ins = list[i];
+            if ((ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Call)
+                && ins.operand is MethodInfo mi
+                && mi.Name == "GetComponent"
+                && mi.IsGenericMethod
+                && mi.GetParameters().Length == 0)
+            {
+                Type[] genArgs = mi.GetGenericArguments();
+                if (genArgs.Length == 1 && genArgs[0] == typeof(Rigidbody))
+                {
+                    // 原栈顶为 GameObject；原地改 Pop + 插入 Ldnull（向 AttachInstanceToGameObject 传入 null Rigidbody），100% 栈平衡并保留跳转标签
+                    ins.opcode = OpCodes.Pop;
+                    ins.operand = null;
+                    list.Insert(i + 1, new CodeInstruction(OpCodes.Ldnull));
+                    i++;
+                }
+            }
+        }
+        return list;
+    }
+
+    // ── 9. VOIdleHandler 取消每次左键 Stop/StartCoroutine 重建协程 ─────────────────
+
+    private static void InstallVoIdleHandlerNoCoroutinePatches()
+    {
+        s_voIdleTimeField = TryBindFieldRef<VOIdleHandler, float>("IdleTime");
+        s_voIsRunningField = TryBindFieldRef<VOIdleHandler, bool>("IsCoroutineRunning");
+        s_voIsHeroField = TryBindFieldRef<VOIdleHandler, bool>("IsHero");
+        s_voCoroutineField = TryBindFieldRef<VOIdleHandler, Coroutine>("idleTimerCoroutine");
+
+        if (s_voIdleTimeField == null || s_voIsRunningField == null || s_voIsHeroField == null || s_voCoroutineField == null)
+        {
+            return;
+        }
+
+        // 编译零分配委托绑定原版 internal VOPlayer.GetVOPlaybackState() 与 PlayVO(bool, AudioHookType.OnIdle, empty)
+        MethodInfo getPlaybackMi = AccessTools.Method(typeof(VOPlayer), "GetVOPlaybackState", Type.EmptyTypes);
+        MethodInfo playVoMi = AccessTools.Method(typeof(VOPlayer), "PlayVO");
+        Type hookEnumType = typeof(CardAudio).GetNestedType("AudioHookType", BindingFlags.NonPublic | BindingFlags.Public);
+        if (getPlaybackMi == null || playVoMi == null || hookEnumType == null)
+        {
+            return;
+        }
+
+        try
+        {
+            s_voGetPlaybackStateDelegate = (Func<VOPlayer, FMOD.Studio.PLAYBACK_STATE>)Delegate.CreateDelegate(
+                typeof(Func<VOPlayer, FMOD.Studio.PLAYBACK_STATE>), getPlaybackMi);
+
+            object onIdleValue = Enum.Parse(hookEnumType, "OnIdle");
+            ParameterInfo[] playParams = playVoMi.GetParameters();
+            var playerParam = Expression.Parameter(typeof(VOPlayer), "player");
+            var isHeroParam = Expression.Parameter(typeof(bool), "isHero");
+
+            var callArgs = new List<Expression>(playParams.Length)
+            {
+                isHeroParam,
+                Expression.Constant(onIdleValue, hookEnumType),
+            };
+            for (int i = 2; i < playParams.Length; i++)
+            {
+                Type pt = playParams[i].ParameterType;
+                object defaultVal = pt.IsArray ? Array.CreateInstance(pt.GetElementType(), 0) : null;
+                callArgs.Add(Expression.Constant(defaultVal, pt));
+            }
+            var callExpr = Expression.Call(playerParam, playVoMi, callArgs);
+            s_voPlayIdleDelegate = Expression.Lambda<Action<VOPlayer, bool>>(callExpr, playerParam, isHeroParam).Compile();
+        }
+        catch (Exception ex)
+        {
+            LogWarnOnce("VOIdle.BindDelegates", $"VOPlayer internal delegate binding failed: {ex.Message}");
+            return;
+        }
+
+        // 统一使用 Priority.LowerThanNormal，确保 QoLConvenienceModule 的 MuteIdleVoice(STFU) 开关始终优先裁决
+        bool okUpdate = PatchMethodSafe(
+            AccessTools.Method(typeof(VOIdleHandler), "Update", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoIdleUpdateNoCoroutinePrefix)),
+            priority: Priority.LowerThanNormal,
+            label: "Audio.VOIdleHandler.Update.NoCoroutine");
+
+        bool okStart = PatchMethodSafe(
+            AccessTools.Method(typeof(VOIdleHandler), "StartIdleTimer", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoIdleStartTimerNoCoroutinePrefix)),
+            priority: Priority.LowerThanNormal,
+            label: "Audio.VOIdleHandler.StartIdleTimer.NoCoroutine");
+
+        bool okStop = PatchMethodSafe(
+            AccessTools.Method(typeof(VOIdleHandler), "StopIdleTimer", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoIdleStopTimerNoCoroutinePrefix)),
+            priority: Priority.LowerThanNormal,
+            label: "Audio.VOIdleHandler.StopIdleTimer.NoCoroutine");
+
+        bool okReset = PatchMethodSafe(
+            AccessTools.Method(typeof(VOIdleHandler), "ResetIdleTimer", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoIdleResetTimerNoCoroutinePrefix)),
+            priority: Priority.LowerThanNormal,
+            label: "Audio.VOIdleHandler.ResetIdleTimer.NoCoroutine");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(VOIdleHandler), "OnDestroy", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoIdleOnDestroyPostfix)),
+            label: "Audio.VOIdleHandler.OnDestroy.Cleanup");
+
+        IsVoIdleTimerManaged = okUpdate && okStart && okStop && okReset;
+    }
+
+    private static float GetSafeVoIdleInterval(VOIdleHandler handler)
+    {
+        float t = s_voIdleTimeField(handler);
+        return t > 0.1f ? t : 30f;
+    }
+
+    private static bool VoIdleStartTimerNoCoroutinePrefix(VOIdleHandler __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            Coroutine existing = s_voCoroutineField(__instance);
+            if (existing != null)
+            {
+                __instance.StopCoroutine(existing);
+                s_voCoroutineField(__instance) = null;
+            }
+            s_voIdleDeadlines[__instance.GetInstanceID()] = Time.time + GetSafeVoIdleInterval(__instance);
+            s_voIsRunningField(__instance) = true;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(VoIdleStartTimerNoCoroutinePrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool VoIdleStopTimerNoCoroutinePrefix(VOIdleHandler __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            s_voIdleDeadlines.Remove(__instance.GetInstanceID());
+            Coroutine existing = s_voCoroutineField(__instance);
+            if (existing != null)
+            {
+                __instance.StopCoroutine(existing);
+                s_voCoroutineField(__instance) = null;
+            }
+            s_voIsRunningField(__instance) = false;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(VoIdleStopTimerNoCoroutinePrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool VoIdleResetTimerNoCoroutinePrefix(VOIdleHandler __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            s_voIdleDeadlines[__instance.GetInstanceID()] = Time.time + GetSafeVoIdleInterval(__instance);
+            s_voIsRunningField(__instance) = true;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(VoIdleResetTimerNoCoroutinePrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool VoIdleUpdateNoCoroutinePrefix(VOIdleHandler __instance)
+    {
+        try
+        {
+            if (__instance == null || !s_voIsRunningField(__instance)) return false;
+
+            bool primaryPressed = (Mouse.current != null && Mouse.current.leftButton.wasPressedThisFrame)
+                || (Touchscreen.current != null && Touchscreen.current.primaryTouch.press.wasPressedThisFrame);
+
+            int id = __instance.GetInstanceID();
+            float now = Time.time;
+            float interval = GetSafeVoIdleInterval(__instance);
+
+            if (primaryPressed)
+            {
+                s_voIdleDeadlines[id] = now + interval;
+                return false;
+            }
+
+            if (!s_voIdleDeadlines.TryGetValue(id, out float due))
+            {
+                s_voIdleDeadlines[id] = now + interval;
+                return false;
+            }
+
+            if (now >= due)
+            {
+                s_voIdleDeadlines[id] = now + interval;
+                if (BazaarLauncherPlugin.MuteIdleVoice?.Value != true)
+                {
+                    SoundManager sm = Services.Get<SoundManager>();
+                    if (sm != null && sm.VOPlayer != null && s_voGetPlaybackStateDelegate(sm.VOPlayer) != FMOD.Studio.PLAYBACK_STATE.PLAYING)
+                    {
+                        s_voPlayIdleDelegate(sm.VOPlayer, s_voIsHeroField(__instance));
+                    }
+                }
+            }
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(VoIdleUpdateNoCoroutinePrefix), ex);
+            return true;
+        }
+    }
+
+    private static void VoIdleOnDestroyPostfix(VOIdleHandler __instance)
+    {
+        if (__instance != null)
+        {
+            s_voIdleDeadlines.Remove(__instance.GetInstanceID());
+        }
+    }
+
+    // ── 10. 重连直进 LootState 无 EncounterController 时熔断 60Hz 刷错风暴 ──────────
+
+    private static void InstallLootStateEmptyEncounterCarpetGuardPatches()
+    {
+        PatchMethodSafe(
+            AccessTools.Method(typeof(TransitionInComponent), "ShowEncounterCarpet", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(LootShowEncounterCarpetGuardPrefix)),
+            label: "Fix.LootState.TransitionInComponent.ShowEncounterCarpet.NullEncounterGuard");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), nameof(BoardManager.UpdateEncounterVisualization), Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(BoardUpdateEncounterVisGuardPrefix)),
+            label: "Fix.LootState.BoardManager.UpdateEncounterVisualization.NullEncounterGuard");
+    }
+
+    /// <summary>
+    /// 零 LINQ 分配判定当前是否存在可用 EncounterController（与原版 BoardManager.UpdateEncounterVisualization 语义等价）。
+    /// 正常击杀进战利品时 Data.CurrentEncounterController 非空，O(1) 立即放行；仅在重连直进 LootState 缺失遭遇控制器时返回 false。
+    /// </summary>
+    private static bool HasResolvableEncounterController()
+    {
+        if (Data.CurrentEncounterController != null)
+        {
+            return true;
+        }
+
+        Guid? encounterId = Data.CurrentEncounterId;
+        var entities = Data.Entities;
+        var lookup = Data.CardAndSkillLookup;
+        if (!encounterId.HasValue || entities == null || lookup == null)
+        {
+            return false;
+        }
+
+        Guid targetId = encounterId.Value;
+        foreach (var kv in entities)
+        {
+            var card = kv.Value;
+            if (card != null && card.TemplateId == targetId)
+            {
+                if (lookup.GetCardController(card) is EncounterController ec && ec != null)
+                {
+                    return true;
+                }
+                break;
+            }
+        }
+        return false;
+    }
+
+    private static bool LootShowEncounterCarpetGuardPrefix()
+    {
+        try
+        {
+            var curState = Data.CurrentState;
+            if (curState != null && curState.StateName == ERunState.Loot && !HasResolvableEncounterController())
+            {
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(LootShowEncounterCarpetGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool BoardUpdateEncounterVisGuardPrefix(ref Task __result)
+    {
+        try
+        {
+            var curState = Data.CurrentState;
+            if (curState != null && curState.StateName == ERunState.Loot && !HasResolvableEncounterController())
+            {
+                __result = Task.CompletedTask;
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(BoardUpdateEncounterVisGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    // ── 11. #120 长局/多局「越玩越卡」零粉卡防泄漏补丁（T0-1 / T0-2 / T1-2 / T2-1 + T1-1 断根） ──
+
+    private static void InstallLongSessionAntiLeakPatches()
+    {
+        // T0-1：AbilityVFX 委托去重、emitter != null 禁订 OnProjectileEnd、Play 早退退订并归池独立弹体
+        MethodInfo unsubMi = AccessTools.Method(typeof(AbilityVFX), "UnsubscribeEvents", Type.EmptyTypes);
+        s_abilityOnImpactMi = AccessTools.Method(typeof(AbilityVFX), "OnProjectileImpact", Type.EmptyTypes);
+        s_abilityOnEndMi = AccessTools.Method(typeof(AbilityVFX), "OnProjectileEnd", Type.EmptyTypes);
+        s_abilityOnDirectorStoppedMi = AccessTools.Method(typeof(AbilityVFX), "OnPlayableDirectorStopped");
+        s_abilityDirectorField = AccessTools.Field(typeof(AbilityVFX), "playableDirector");
+        s_directorStoppedEvent = s_abilityDirectorField?.FieldType?.GetEvent("stopped", BindingFlags.Public | BindingFlags.Instance);
+        s_projImpactField = TryBindFieldRef<Projectile, Action>("OnProjectileImpact");
+        s_projEndField = TryBindFieldRef<Projectile, Action>("OnProjectileEnd");
+        s_vfxMgrEmittersField = TryBindFieldRef<VFXManager, Dictionary<string, GameObject>>("emitters");
+        Type bazaarVfxMgrType = AccessTools.TypeByName("TheBazaar.BazaarVFXManager");
+        s_bazaarVfxMgrEmittersField = bazaarVfxMgrType?.GetField("emitters", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+        if (unsubMi != null && s_abilityOnImpactMi != null && s_abilityOnEndMi != null)
+        {
+            try
+            {
+                s_abilityUnsubscribeDelegate = (Action<AbilityVFX>)Delegate.CreateDelegate(typeof(Action<AbilityVFX>), unsubMi);
+                PatchMethodSafe(
+                    AccessTools.Method(typeof(AbilityVFX), "SubscribeEvents", Type.EmptyTypes),
+                    prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(AbilityVfxSubscribeEventsSafePrefix)),
+                    label: "Leak.T0_1.AbilityVFX.SubscribeEvents.NoSnowball");
+
+                PatchMethodSafe(
+                    AccessTools.Method(typeof(AbilityVFX), "Play", Type.EmptyTypes),
+                    postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(AbilityVfxPlayEarlyReturnPostfix)),
+                    label: "Leak.T0_1.AbilityVFX.Play.EarlyReturnCleanup");
+            }
+            catch (Exception ex)
+            {
+                LogWarnOnce("Leak.T0_1.Bind", $"AbilityVFX anti-leak bind failed: {ex.Message}");
+            }
+        }
+
+        // T0-1 + T2-1：战后 CombatSimHandler.UnsubscribeFromEvents（HandleMessage finally 必经）清空 Emitter Projectile 委托与战斗临时字典
+        Type combatSimHandlerType = typeof(AppState).Assembly.GetType("TheBazaar.CombatSimHandler")
+            ?? AccessTools.TypeByName("TheBazaar.CombatSimHandler");
+        if (combatSimHandlerType != null)
+        {
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            s_combatEffectsByFrameField = combatSimHandlerType.GetField("_effectsByFrame", anyInst);
+            s_combatTransformsByFrameField = combatSimHandlerType.GetField("_transformsByFrame", anyInst);
+            s_combatTransformedCardsField = combatSimHandlerType.GetField("_transformedCards", anyInst);
+            s_combatTravelTimeField = combatSimHandlerType.GetField("_travelTimeByCard", anyInst);
+            s_combatVfxOverridesField = combatSimHandlerType.GetField("_vfxOverrides", anyInst);
+
+            MethodInfo combatUnsubMi = AccessTools.Method(combatSimHandlerType, "UnsubscribeFromEvents", Type.EmptyTypes);
+            if (combatUnsubMi != null)
+            {
+                PatchMethodSafe(
+                    combatUnsubMi,
+                    postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(CombatSimHandlerAfterCombatPostfix)),
+                    label: "Leak.T0_1_T2_1.CombatSimHandler.PostCombatSweep");
+            }
+        }
+
+        // T0-2：CardController.Cleanup（基类覆盖 ItemController / EncounterController / SocketEffectController / SkillController）清空池化 GO 的 SubscriptionMonitor.listeners
+        s_subscriptionMonitorType = typeof(Data).Assembly.GetType("TheBazaar.SubscriptionMonitor")
+            ?? AccessTools.TypeByName("TheBazaar.SubscriptionMonitor");
+        s_subMonListenersField = s_subscriptionMonitorType?.GetField("listeners", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        if (s_subscriptionMonitorType != null && s_subMonListenersField != null)
+        {
+            PatchMethodSafe(
+                AccessTools.Method(typeof(CardController), nameof(CardController.Cleanup), Type.EmptyTypes),
+                postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(CardControllerCleanupSubscriptionMonitorPostfix)),
+                label: "Leak.T0_2.CardController.Cleanup.ClearSubscriptionMonitor");
+        }
+
+        // T1-2：VOPlayer.PlayVO 释放被覆写的旧 FMOD EventInstance 并补齐新实例缺失的 setUserData
+        s_voDialogueEventField = TryBindFieldRef<VOPlayer, EventInstance>("DialogueVOEvent");
+        s_voSelfHandleField = TryBindFieldRef<VOPlayer, GCHandle>("_selfHandle");
+        s_sfxInstancesField = TryBindFieldRef<SFXPlayer, Dictionary<string, EventInstance>>("sfxEventInstances");
+        MethodInfo playVoMi = AccessTools.Method(typeof(VOPlayer), "PlayVO");
+        if (playVoMi != null && s_voDialogueEventField != null && s_voSelfHandleField != null)
+        {
+            PatchMethodSafe(
+                playVoMi,
+                prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoPlayerPlayVoLeakGuardPrefix)),
+                postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoPlayerPlayVoLeakGuardPostfix)),
+                label: "Leak.T1_2.VOPlayer.PlayVO.FmodHandleGuard");
+        }
+
+        // T2-1：GameNumber.InstantiateGameNumberEffect 原地清理 gameNumberEffectGos 中已销毁的 null 死引用
+        Type gameNumberType = AccessTools.TypeByName("TheBazaar.UI.Components.GameNumber");
+        s_gameNumberGosField = gameNumberType?.GetField("gameNumberEffectGos", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        MethodInfo instGameNumMi = gameNumberType != null
+            ? AccessTools.Method(gameNumberType, "InstantiateGameNumberEffect", Type.EmptyTypes)
+            : null;
+        if (instGameNumMi != null && s_gameNumberGosField != null)
+        {
+            PatchMethodSafe(
+                instGameNumMi,
+                postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(GameNumberPruneNullEffectsPostfix)),
+                label: "Leak.T2_1.GameNumber.PruneNullEffects");
+        }
+
+        // T1-1 预绑定 AppState 静态缓存字段（仅跨局回大厅安全窗使用）
+        const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+        s_appStateCachedCombatSimField = typeof(AppState).GetField("_cachedCombatSim", anyStatic);
+        s_appStateCachedGameSimField = typeof(AppState).GetField("_cachedGameSim", anyStatic);
+        s_appStateCachedRunInitField = typeof(AppState).GetField("_cachedRunInitialized", anyStatic);
+        s_appStateCombatSimHandlerField = typeof(AppState).GetField("_combatSimHandler", anyStatic);
+    }
+
+    private static bool AbilityVfxSubscribeEventsSafePrefix(AbilityVFX __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+
+            // 先退订已有委托，根除同一复用对象上的 O(N^2) 多播委托雪球与重入风暴
+            s_abilityUnsubscribeDelegate(__instance);
+
+            if ((bool)__instance.projectile)
+            {
+                var onImpact = (Action)Delegate.CreateDelegate(typeof(Action), __instance, s_abilityOnImpactMi);
+                __instance.projectile.OnProjectileImpact += onImpact;
+
+                // 关键：Emitter 走 emitter.Emit() 彻底绕过 FollowPathAnimation，永不触发 InvokeEndEvent()，禁止订阅 OnProjectileEnd
+                if (!(bool)__instance.emitter)
+                {
+                    var onEnd = (Action)Delegate.CreateDelegate(typeof(Action), __instance, s_abilityOnEndMi);
+                    __instance.projectile.OnProjectileEnd += onEnd;
+                }
+            }
+
+            if (s_abilityDirectorField != null && s_directorStoppedEvent != null && s_abilityOnDirectorStoppedMi != null)
+            {
+                object dirObj = s_abilityDirectorField.GetValue(__instance);
+                if (dirObj is UnityEngine.Object dirUo && dirUo != null)
+                {
+                    Delegate onStopped = Delegate.CreateDelegate(s_directorStoppedEvent.EventHandlerType, __instance, s_abilityOnDirectorStoppedMi);
+                    s_directorStoppedEvent.AddEventHandler(dirObj, onStopped);
+                }
+            }
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(AbilityVfxSubscribeEventsSafePrefix), ex);
+            return true;
+        }
+    }
+
+    private static void AbilityVfxPlayEarlyReturnPostfix(AbilityVFX __instance)
+    {
+        try
+        {
+            if (__instance == null || __instance.initialized) return;
+
+            // Play() 因 SourceTransform / TargetTransform 为空早退：立刻补退订，并回收非 Emitter 孤儿弹体
+            s_abilityUnsubscribeDelegate(__instance);
+            if ((bool)__instance.projectile && !(bool)__instance.emitter && __instance.projectile.gameObject != null)
+            {
+                Poolable poolable = __instance.projectile.gameObject.GetComponent<Poolable>();
+                if (poolable != null && !poolable.InPool)
+                {
+                    __instance.projectile.gameObject.PoolObject();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(AbilityVfxPlayEarlyReturnPostfix), ex);
+        }
+    }
+
+    private static void CombatSimHandlerAfterCombatPostfix(object __instance)
+    {
+        try
+        {
+            ClearCombatSimHandlerTransientDicts(__instance);
+            ClearAllEmitterProjectileDelegates();
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(CombatSimHandlerAfterCombatPostfix), ex);
+        }
+    }
+
+    private static void ClearCombatSimHandlerTransientDicts(object handler)
+    {
+        if (handler == null) return;
+        TryClearCollection(s_combatEffectsByFrameField?.GetValue(handler));
+        TryClearCollection(s_combatTransformsByFrameField?.GetValue(handler));
+        TryClearCollection(s_combatTransformedCardsField?.GetValue(handler));
+        TryClearCollection(s_combatTravelTimeField?.GetValue(handler));
+        TryClearCollection(s_combatVfxOverridesField?.GetValue(handler));
+    }
+
+    private static void TryClearCollection(object col)
+    {
+        if (col == null) return;
+        if (col is IDictionary dict)
+        {
+            dict.Clear();
+            return;
+        }
+        if (col is IList list)
+        {
+            list.Clear();
+            return;
+        }
+        if (col is HashSet<string> hs)
+        {
+            hs.Clear();
+        }
+    }
+
+    private static void ClearAllEmitterProjectileDelegates()
+    {
+        if (s_projImpactField == null || s_projEndField == null) return;
+
+        // 1. VFXManager.emitters
+        if (s_vfxMgrEmittersField != null)
+        {
+            try
+            {
+                VFXManager[] mgrs = UnityEngine.Object.FindObjectsByType<VFXManager>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+                for (int i = 0; i < mgrs.Length; i++)
+                {
+                    if (mgrs[i] == null) continue;
+                    ClearProjectileDelegatesInEmitterMap(s_vfxMgrEmittersField(mgrs[i]));
+                }
+            }
+            catch { }
+        }
+
+        // 2. BazaarVFXManager.emitters（若挂载在战斗场景单例上）
+        if (s_bazaarVfxMgrEmittersField != null)
+        {
+            try
+            {
+                var inst = Singleton<BazaarVFXManager>.Instance;
+                if (inst != null && s_bazaarVfxMgrEmittersField.GetValue(inst) is Dictionary<string, GameObject> map)
+                {
+                    ClearProjectileDelegatesInEmitterMap(map);
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void ClearProjectileDelegatesInEmitterMap(Dictionary<string, GameObject> map)
+    {
+        if (map == null || map.Count == 0) return;
+        foreach (KeyValuePair<string, GameObject> kv in map)
+        {
+            GameObject go = kv.Value;
+            if (!go) continue;
+            Projectile proj = go.GetComponent<Projectile>();
+            if (proj == null) continue;
+            s_projImpactField(proj) = null;
+            s_projEndField(proj) = null;
+        }
+    }
+
+    private static void CardControllerCleanupSubscriptionMonitorPostfix(CardController __instance)
+    {
+        try
+        {
+            if (__instance == null || s_subscriptionMonitorType == null || s_subMonListenersField == null) return;
+            GameObject go = __instance.gameObject;
+            if (!go) return;
+
+            // 仅清空归池 GO 上冗余累积的 SubscriptionMonitor.listeners 列表（不调用 listener.Remove()，绝不误断未归池活对象监听）
+            s_subMonScratch.Clear();
+            go.GetComponentsInChildren(true, s_subMonScratch);
+            for (int i = 0; i < s_subMonScratch.Count; i++)
+            {
+                MonoBehaviour mon = s_subMonScratch[i];
+                if (mon == null || mon.GetType() != s_subscriptionMonitorType) continue;
+                if (s_subMonListenersField.GetValue(mon) is IList listeners && listeners.Count > 0)
+                {
+                    listeners.Clear();
+                }
+            }
+            s_subMonScratch.Clear();
+        }
+        catch (Exception ex)
+        {
+            s_subMonScratch.Clear();
+            LogHookErrorThrottled(nameof(CardControllerCleanupSubscriptionMonitorPostfix), ex);
+        }
+    }
+
+    private static void VoPlayerPlayVoLeakGuardPrefix(VOPlayer __instance, out EventInstance __state)
+    {
+        __state = default;
+        try
+        {
+            if (__instance != null && s_voDialogueEventField != null)
+            {
+                __state = s_voDialogueEventField(__instance);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(VoPlayerPlayVoLeakGuardPrefix), ex);
+        }
+    }
+
+    private static void VoPlayerPlayVoLeakGuardPostfix(VOPlayer __instance, EventInstance __state)
+    {
+        try
+        {
+            if (__instance == null || s_voDialogueEventField == null || s_voSelfHandleField == null) return;
+
+            EventInstance current = s_voDialogueEventField(__instance);
+            // 仅当本次 PlayVO 真正创建并替换了新 EventInstance 时才处理旧句柄，绝不误掐被门控跳过的正在播语音
+            if (current.handle == __state.handle) return;
+
+            if (__state.isValid())
+            {
+                __state.setCallback(null);
+                __state.setUserData(IntPtr.Zero);
+                __state.stop(FMOD.Studio.STOP_MODE.IMMEDIATE);
+                __state.release();
+                __state.clearHandle();
+            }
+
+            // 修复原版 VOPlayer.cs:169：当 _selfHandle 已分配时新实例漏设 setUserData 导致播完回调无法 release() 的永久泄漏
+            if (current.isValid())
+            {
+                current.getUserData(out IntPtr existingUserData);
+                if (existingUserData == IntPtr.Zero)
+                {
+                    ref GCHandle selfHandle = ref s_voSelfHandleField(__instance);
+                    if (!selfHandle.IsAllocated)
+                    {
+                        selfHandle = GCHandle.Alloc(__instance);
+                    }
+                    current.setUserData(GCHandle.ToIntPtr(selfHandle));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(VoPlayerPlayVoLeakGuardPostfix), ex);
+        }
+    }
+
+    private static void GameNumberPruneNullEffectsPostfix(object __instance)
+    {
+        try
+        {
+            if (__instance == null || s_gameNumberGosField == null) return;
+            if (s_gameNumberGosField.GetValue(__instance) is not List<GameObject> gos || gos.Count <= 4) return;
+
+            for (int i = gos.Count - 1; i >= 0; i--)
+            {
+                if (!gos[i])
+                {
+                    gos.RemoveAt(i);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(GameNumberPruneNullEffectsPostfix), ex);
+        }
+    }
+
+    /// <summary>
+    /// T1-1 跨局回大厅安全窗断根入口（严禁在单局内调用！仅由 PerfOptimizerModule 在 GameScene 卸载且大厅稳定 2 帧后调用）：
+    /// 按序执行 AppState.Reset + 清静态回放缓存 -> Data.ResetRunData -> 清 CombatSimHandler 临时字典 -> 释放 SFXPlayer 已停 FMOD 实例 -> 清空 Emitter 残留委托。
+    /// 严禁触碰 AssetLoader._assetCache（InRun 已由官方 OnRunScenesUnloaded 安全释放）。
+    /// </summary>
+    internal static int PerformLobbyPostRunDeepSweep()
+    {
+        int releasedSfx = 0;
+
+        // 1. 断根 AppState 及静态缓存的大体积 CombatSim / GameSim / RunInitialized 强引用
+        try
+        {
+            AppState.Reset();
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled("LobbySweep.AppState.Reset", ex);
+        }
+        try { s_appStateCachedCombatSimField?.SetValue(null, null); } catch { }
+        try { s_appStateCachedGameSimField?.SetValue(null, null); } catch { }
+        try { s_appStateCachedRunInitField?.SetValue(null, null); } catch { }
+
+        // 2. 断根 Data.Entities / CardAndSkillLookup
+        try
+        {
+            Data.ResetRunData();
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled("LobbySweep.Data.ResetRunData", ex);
+        }
+
+        // 3. 清空 CombatSimHandler 临时字典与任何残留 Emitter Projectile 委托
+        try
+        {
+            object csh = s_appStateCombatSimHandlerField?.GetValue(null);
+            ClearCombatSimHandlerTransientDicts(csh);
+        }
+        catch { }
+        try { ClearAllEmitterProjectileDelegates(); } catch { }
+
+        // 4. 释放 SFXPlayer 中全部已停止/失效的 FMOD EventInstance（保留大厅正在播放的 BGM/UI 音效）
+        try
+        {
+            releasedSfx = ReleaseStoppedSfxInstances();
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled("LobbySweep.SFXPlayer", ex);
+        }
+
+        // 5. 清空我方瞬态缓存
+        try { ResetFallbacksTransientCaches(); } catch { }
+
+        return releasedSfx;
+    }
+
+    private static int ReleaseStoppedSfxInstances()
+    {
+        if (s_sfxInstancesField == null) return 0;
+        SoundManager sm = Services.Get<SoundManager>();
+        SFXPlayer sfx = sm?.SFXPlayer;
+        if (sfx == null) return 0;
+
+        Dictionary<string, EventInstance> map = s_sfxInstancesField(sfx);
+        if (map == null || map.Count == 0) return 0;
+
+        s_sfxStoppedKeysScratch.Clear();
+        foreach (KeyValuePair<string, EventInstance> kv in map)
+        {
+            EventInstance inst = kv.Value;
+            if (!inst.isValid())
+            {
+                s_sfxStoppedKeysScratch.Add(kv.Key);
+                continue;
+            }
+            if (inst.getPlaybackState(out PLAYBACK_STATE state) != FMOD.RESULT.OK || state == PLAYBACK_STATE.STOPPED)
+            {
+                try { inst.release(); } catch { }
+                s_sfxStoppedKeysScratch.Add(kv.Key);
+            }
+        }
+
+        int removed = s_sfxStoppedKeysScratch.Count;
+        for (int i = 0; i < removed; i++)
+        {
+            map.Remove(s_sfxStoppedKeysScratch[i]);
+        }
+        s_sfxStoppedKeysScratch.Clear();
+        return removed;
     }
 }

@@ -65,7 +65,7 @@
 
 前往本仓库 **[Releases](https://github.com/Mybazaar-5/dadaozha/releases)** 下载最新完整发布包：
 
-1. **图形启动器一键玩（推荐）**：安装 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) 后双击 **`BazaarHub\BazaarHub.exe`**。程序会自动定位本机 Steam PTR 客户端、首次启动单机服时自动提取运行所需的 4 个只读原版 DLL、`GameData.db` 与多语包，并增量同步插件与 Mod 资产，一键启动本地单机或连接自建远程服。
+1. **图形启动器一键玩（推荐）**：完整解压整包后直接双击 **`BazaarHub\BazaarHub.exe`**（Windows 版启动器与本地单机服务端均已内置完整 .NET 8 运行环境，**免安装任何 .NET Runtime，裸机解压即玩**）。程序会自动定位本机 Steam PTR 客户端、首次启动单机服时自动提取运行所需的 4 个只读原版 DLL、`GameData.db` 与多语包，并增量同步插件与 Mod 资产，一键启动本地单机或连接自建远程服。
 2. **命令行单机离线玩**：解压后直接双击 **`启动本地单机版.bat`**，自动补齐原版资产、部署补丁并在本机 `127.0.0.1:8080` 拉起服务端后启动游戏，退出游戏自动保存并关服。
 3. **搭建自己的云端 / 局域网多人服**：参照 [docs/DEPLOY.md](docs/DEPLOY.md) 使用发布包内的 `server-linux/`（附一键脚本 `deploy-linux.sh`）或 `server/` 部署；好友运行 `install.bat` 选 `[2]` 或在 `BazaarHub.exe` 中填入服务器地址即可联机。
 
@@ -83,8 +83,8 @@ dotnet build src/BazaarServer/BazaarServer.csproj -c Release
 dotnet build src/BazaarModSdk/BazaarModSdk.csproj -c Release
 dotnet build src/BazaarLauncher/BazaarLauncher.csproj -c Release
 
-# 编译 BazaarHub 图形启动器（Windows）
-dotnet publish src/BazaarHub/BazaarHub.csproj -c Release -r win-x64 --self-contained false
+# 编译 BazaarHub 图形启动器（Windows 自包含免运行库版）
+dotnet publish src/BazaarHub/BazaarHub.csproj -c Release -r win-x64 --self-contained true -p:SatelliteResourceLanguages=zh-Hans
 
 # 运行全量自动化测试
 $env:BAZAAR_DATA_DIR = "./dist/data"

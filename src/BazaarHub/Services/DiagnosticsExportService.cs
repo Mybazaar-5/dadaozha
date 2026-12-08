@@ -1,18 +1,24 @@
 using System.IO.Compression;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using BazaarHub.Models;
+using Microsoft.Win32;
 
 namespace BazaarHub.Services;
 
 /// <summary>
-/// 排错诊断包导出服务。
-/// 一键打包：BepInEx\LogOutput.log、Unity Player.log、全部核心配置文件、系统硬件与安装体检信息、
-/// 多服务器实时测速结果以及启动器本次会话日志为标准 ZIP 压缩包。
+/// 排错诊断包导出与轻量一键诊断打包服务（平时零常态开销、零打扰，按需脱敏采集）。
+/// 支持：
+///   1. 轻量精简诊断包（&lt; 140 KB 纯文本）：GPU/OS/插件与 Hub 版本 + 游戏内 Unity 异常环形缓冲 + BepInEx/Unity 尾部报错 + 服务端 /api/diagnostics/bundle；
+///   2. 完整 ZIP 排错包：含上述精简诊断包、系统硬件/GPU、网络测速、全部日志与脱敏配置；
+///   3. 玩家显式点击后的手动上报（POST /api/diagnostics/report）。
 /// </summary>
 public sealed class DiagnosticsExportService
 {
+    private const int MaxCompactBundleUtf8Bytes = 140 * 1024;
+    private const int MaxTailReadBytes = 64 * 1024;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -20,6 +26,262 @@ public sealed class DiagnosticsExportService
         WriteIndented = true,
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
+
+    /// <summary>
+    /// 按需读取本机 Windows 显卡型号与驱动版本（零 WMI/COM 依赖，耗时 &lt; 1ms）。
+    /// </summary>
+    public static List<string> DetectGpuSummary()
+    {
+        var gpus = new List<string>();
+        if (!OperatingSystem.IsWindows()) return gpus;
+
+        try
+        {
+            const string displayClassPath = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+            using RegistryKey? baseKey = Registry.LocalMachine.OpenSubKey(displayClassPath);
+            if (baseKey == null) return gpus;
+
+            foreach (string subName in baseKey.GetSubKeyNames())
+            {
+                if (subName.Length != 4 || !char.IsDigit(subName[0])) continue;
+                try
+                {
+                    using RegistryKey? adapterKey = baseKey.OpenSubKey(subName);
+                    if (adapterKey == null) continue;
+                    string? desc = adapterKey.GetValue("DriverDesc") as string
+                        ?? adapterKey.GetValue("HardwareInformation.AdapterString") as string;
+                    if (string.IsNullOrWhiteSpace(desc)) continue;
+                    string? drv = adapterKey.GetValue("DriverVersion") as string;
+                    string line = string.IsNullOrWhiteSpace(drv) ? desc.Trim() : $"{desc.Trim()} (Driver {drv.Trim()})";
+                    if (!gpus.Contains(line, StringComparer.OrdinalIgnoreCase))
+                    {
+                        gpus.Add(line);
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        return gpus;
+    }
+
+    /// <summary>
+    /// 按需向指定服务端拉取 GET /api/diagnostics/bundle 脱敏快照（超时 3 秒，离线或旧版服务端时静默降级）。
+    /// </summary>
+    public static async Task<string?> TryFetchServerDiagnosticsBundleAsync(string? serverBase, CancellationToken cancellationToken = default)
+    {
+        string normalized = LauncherConfigService.NormalizeServerUrl(serverBase);
+        if (string.IsNullOrWhiteSpace(normalized)) return null;
+
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd($"BazaarHub/{LauncherConstants.HubVersion}");
+            using var resp = await http.GetAsync($"{normalized}/api/diagnostics/bundle", cancellationToken);
+            if (!resp.IsSuccessStatusCode) return null;
+            string body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            return string.IsNullOrWhiteSpace(body) ? null : SanitizeDiagnosticText(body);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 生成轻量化、自动脱敏且严格 ≤ 140 KB 的纯文本 PC 诊断包（含 GPU/OS/插件版本、Unity 异常环、BepInEx 尾部报错与服务端快照）。
+    /// </summary>
+    public async Task<string> BuildCompactBundleTextAsync(
+        string? gameDir,
+        string? primaryServerUrl,
+        IEnumerable<string> sessionLogs,
+        string? unityLogDirOverride = null,
+        string? preFetchedServerBundle = null,
+        CancellationToken cancellationToken = default)
+    {
+        var gpus = DetectGpuSummary();
+        GameInstallInfo? installInfo = null;
+        if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+        {
+            installInfo = new GameLocatorService().InspectGameDirectory(gameDir, "轻量诊断");
+        }
+
+        string? unityLogDir = unityLogDirOverride ?? LocateUnityPlayerLogDirectory();
+        string? serverBundle = preFetchedServerBundle ?? await TryFetchServerDiagnosticsBundleAsync(primaryServerUrl, cancellationToken);
+
+        var sb = new StringBuilder(8192);
+        sb.AppendLine("=== The Bazaar PC 轻量化诊断包 (BazaarHub · 自动脱敏) ===");
+        sb.AppendLine($"GeneratedAtUtc: {DateTime.UtcNow:O}");
+        sb.AppendLine($"HubVersion: BazaarHub v{LauncherConstants.HubVersion} | DotNet: {RuntimeInformation.FrameworkDescription}");
+        sb.AppendLine($"OS: {RuntimeInformation.OSDescription} ({RuntimeInformation.OSArchitecture}) | CPU Cores: {Environment.ProcessorCount}");
+        sb.AppendLine($"GPU: {(gpus.Count > 0 ? string.Join(" ; ", gpus) : "(未检测到独立显示适配器)")}");
+        sb.AppendLine($"GameInstall: Valid={installInfo?.IsValidGameInstall == true}, BepInExReady={installInfo?.IsBepInExReady == true}, PluginVersion={installInfo?.LauncherPluginVersion ?? "(未知)"}");
+        sb.AppendLine($"TargetServer: {LauncherConfigService.NormalizeServerUrl(primaryServerUrl)}");
+        sb.AppendLine();
+
+        // 1. 若游戏内 BazaarLauncher 已导出含 Unity 异常环形缓冲的快照，优先摘录头部摘要
+        if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+        {
+            string inGameBundlePath = Path.Combine(gameDir, "BepInEx", "config", "bazaar_pc_diag_bundle.txt");
+            if (File.Exists(inGameBundlePath))
+            {
+                try
+                {
+                    var fi = new FileInfo(inGameBundlePath);
+                    if ((DateTime.UtcNow - fi.LastWriteTimeUtc).TotalHours <= 24)
+                    {
+                        string rawInGame = ReadAllTextShared(inGameBundlePath);
+                        if (!string.IsNullOrWhiteSpace(rawInGame))
+                        {
+                            sb.AppendLine($"--- 游戏内 Unity 异常环快照 (bazaar_pc_diag_bundle.txt, {fi.LastWriteTimeUtc:O}) ---");
+                            sb.AppendLine(rawInGame.Length <= 24_000 ? rawInGame : rawInGame[..24_000] + "\n...(truncated)");
+                            sb.AppendLine();
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            // 2. BepInEx\LogOutput.log 尾部报错/告警摘录
+            var bepErrors = ExtractTailErrorLines(Path.Combine(gameDir, @"BepInEx\LogOutput.log"), maxLines: 60);
+            sb.AppendLine($"--- BepInEx/LogOutput.log 尾部报错/告警 ({bepErrors.Count} 行) ---");
+            if (bepErrors.Count == 0) sb.AppendLine("(无尾部报错)");
+            else foreach (string line in bepErrors) sb.AppendLine(line);
+            sb.AppendLine();
+        }
+
+        // 3. Unity Player.log 尾部异常摘录
+        if (!string.IsNullOrWhiteSpace(unityLogDir) && Directory.Exists(unityLogDir))
+        {
+            var unityErrors = ExtractTailErrorLines(Path.Combine(unityLogDir, "Player.log"), maxLines: 50);
+            sb.AppendLine($"--- Unity Player.log 尾部异常 ({unityErrors.Count} 行) ---");
+            if (unityErrors.Count == 0) sb.AppendLine("(无尾部异常)");
+            else foreach (string line in unityErrors) sb.AppendLine(line);
+            sb.AppendLine();
+        }
+
+        // 4. 启动器会话尾部日志（最多 40 行）
+        var recentHubLogs = sessionLogs.TakeLast(40).ToList();
+        sb.AppendLine($"--- BazaarHub 会话尾部日志 ({recentHubLogs.Count} 行) ---");
+        foreach (string line in recentHubLogs) sb.AppendLine(line);
+        sb.AppendLine();
+
+        // 5. 服务端 /api/diagnostics/bundle 快照
+        sb.AppendLine("--- 服务端 /api/diagnostics/bundle 快照 ---");
+        if (string.IsNullOrWhiteSpace(serverBundle))
+        {
+            sb.AppendLine("(未获取到服务端诊断快照或服务端离线)");
+        }
+        else
+        {
+            sb.AppendLine(serverBundle.Length <= 28_000 ? serverBundle : serverBundle[..28_000] + "\n...(truncated)");
+        }
+
+        string clean = SanitizeDiagnosticText(sb.ToString());
+        return TruncateUtf8ToBudget(clean, MaxCompactBundleUtf8Bytes);
+    }
+
+    /// <summary>
+    /// 解析官方外置预设云服上报端点（严格仅使用外置 hub-presets.json 中的 PresetRemoteUrl，
+    /// 不发往玩家连接的第三方自建服，不发往回环地址，绝不硬编码任何私服 IP；开源无外置预设时返回 null）。
+    /// </summary>
+    public static string? ResolvePresetRemoteReportEndpoint(HubPresetConfig? preset = null)
+    {
+        HubPresetConfig activePreset = preset ?? HubPresetRegistry.Current;
+        if (!activePreset.HasPresetRemote)
+        {
+            return null;
+        }
+
+        string normalized = LauncherConfigService.NormalizeServerUrl(activePreset.PresetRemoteUrl);
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return null;
+        }
+
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out Uri? uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            HubPresetLoader.IsLoopbackOrAnyHost(uri.Host))
+        {
+            return null;
+        }
+
+        return normalized;
+    }
+
+    /// <summary>
+    /// 仅在用户显式点击后，将脱敏后的精简诊断包（≤140 KB）提交至外置预设云服 POST /api/diagnostics/report
+    /// （不携带任何账号 Authorization/Token 头，提交前强制剥离本机路径/凭据）。
+    /// </summary>
+    public static async Task<(bool Ok, string Message)> UploadDiagnosticReportAsync(
+        string? remoteReportBase,
+        string bundleText,
+        CancellationToken cancellationToken = default)
+    {
+        string normalized = LauncherConfigService.NormalizeServerUrl(remoteReportBase);
+        if (string.IsNullOrWhiteSpace(normalized) ||
+            !Uri.TryCreate(normalized, UriKind.Absolute, out Uri? uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            HubPresetLoader.IsLoopbackOrAnyHost(uri.Host))
+        {
+            return (false, "未配置有效的远端预设云服地址，无法远端上报诊断包。");
+        }
+
+        string clean = TruncateUtf8ToBudget(SanitizeDiagnosticText(bundleText), MaxCompactBundleUtf8Bytes);
+        var gpus = DetectGpuSummary();
+        string device = SanitizeDiagnosticText($"{(gpus.Count > 0 ? gpus[0] : "PC")} | {RuntimeInformation.OSDescription}");
+
+        var payload = new
+        {
+            client = "pc-hub",
+            appVersion = LauncherConstants.HubVersion,
+            device,
+            generatedAtUtc = DateTime.UtcNow.ToString("O"),
+            bundleText = clean
+        };
+
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd($"BazaarHub/{LauncherConstants.HubVersion}");
+            using var content = new StringContent(JsonSerializer.Serialize(payload, JsonOptions), Utf8NoBom, "application/json");
+            using var resp = await http.PostAsync($"{normalized}/api/diagnostics/report", content, cancellationToken);
+            string body = await resp.Content.ReadAsStringAsync(cancellationToken);
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (false, $"上报失败：HTTP {(int)resp.StatusCode}");
+            }
+
+            string? reportId = null;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("reportId", out JsonElement idProp) && idProp.ValueKind == JsonValueKind.String)
+                {
+                    reportId = idProp.GetString();
+                }
+            }
+            catch { }
+
+            return (true, string.IsNullOrWhiteSpace(reportId)
+                ? "脱敏诊断包已成功上报至服务端。"
+                : $"脱敏诊断包已成功上报（报告编号：{reportId}）。");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, $"上报异常：{ex.Message}");
+        }
+    }
 
     /// <summary>
     /// 查找 Unity Player.log 所在目录。
@@ -121,6 +383,24 @@ public sealed class DiagnosticsExportService
         }
 
         string? unityLogDir = unityLogDirOverride ?? LocateUnityPlayerLogDirectory();
+        var detectedGpus = DetectGpuSummary();
+
+        // 优先从任一在线节点拉取一次服务端 /api/diagnostics/bundle（离线或无节点时静默跳过）
+        string? serverDiagBundle = null;
+        string? onlineServerUrl = probeResults.FirstOrDefault(p => p.IsOnline)?.ServerUrl;
+        if (!string.IsNullOrWhiteSpace(onlineServerUrl))
+        {
+            log?.Invoke("[诊断] 正在拉取服务端脱敏诊断快照 (/api/diagnostics/bundle)...");
+            serverDiagBundle = await TryFetchServerDiagnosticsBundleAsync(onlineServerUrl, cancellationToken);
+        }
+
+        string compactBundle = await BuildCompactBundleTextAsync(
+            gameDir,
+            onlineServerUrl,
+            sessionLogs,
+            unityLogDirOverride: unityLogDir,
+            preFetchedServerBundle: serverDiagBundle ?? string.Empty,
+            cancellationToken: cancellationToken);
 
         var systemInfo = new
         {
@@ -131,6 +411,7 @@ public sealed class DiagnosticsExportService
             ProcessArchitecture = RuntimeInformation.ProcessArchitecture.ToString(),
             DotNetVersion = RuntimeInformation.FrameworkDescription,
             ProcessorCount = Environment.ProcessorCount,
+            GpuAdapters = detectedGpus,
             // D7-P2-02：默认对本机主机名、操作系统用户名与本机用户路径脱敏，避免诊断包外传泄露隐私与鉴权凭据
             MachineName = "<REDACTED_HOST>",
             UserName = "<REDACTED_USER>",
@@ -145,6 +426,11 @@ public sealed class DiagnosticsExportService
             WriteTextEntry(zip, "system-info.json", SanitizeDiagnosticText(JsonSerializer.Serialize(systemInfo, JsonOptions)));
             WriteTextEntry(zip, "network-probe.json", SanitizeDiagnosticText(JsonSerializer.Serialize(probeResults, JsonOptions)));
             WriteTextEntry(zip, "hub-session.log", SanitizeDiagnosticText(string.Join(Environment.NewLine, sessionLogs)));
+            WriteTextEntry(zip, "quick-diagnostics-bundle.txt", compactBundle);
+            if (!string.IsNullOrWhiteSpace(serverDiagBundle))
+            {
+                WriteTextEntry(zip, "server-diagnostics-bundle.json", serverDiagBundle);
+            }
 
             if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
             {
@@ -246,5 +532,59 @@ public sealed class DiagnosticsExportService
         {
             // 单个文件不可读时不中断整个诊断包导出
         }
+    }
+
+    private static string ReadAllTextShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return sr.ReadToEnd();
+    }
+
+    private static List<string> ExtractTailErrorLines(string path, int maxLines)
+    {
+        var result = new List<string>(maxLines);
+        if (!File.Exists(path)) return result;
+        try
+        {
+            string tail;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                long len = fs.Length;
+                int toRead = (int)Math.Min(len, MaxTailReadBytes);
+                if (len > toRead) fs.Seek(len - toRead, SeekOrigin.Begin);
+                byte[] buf = new byte[toRead];
+                int read = fs.Read(buf, 0, toRead);
+                tail = Encoding.UTF8.GetString(buf, 0, read);
+            }
+
+            foreach (string line in tail.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (line.Contains("[Error", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("[Fatal", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("Exception", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("[Warning", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("Crash", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (result.Count >= maxLines) result.RemoveAt(0);
+                    result.Add(line.Length <= 300 ? line : line[..300] + "...");
+                }
+            }
+        }
+        catch { }
+        return result;
+    }
+
+    private static string TruncateUtf8ToBudget(string text, int maxBytes)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        byte[] bytes = Utf8NoBom.GetBytes(text);
+        if (bytes.Length <= maxBytes) return text;
+
+        const string suffix = "\n...(truncated to <=140KB budget)";
+        int budget = Math.Max(256, maxBytes - Utf8NoBom.GetByteCount(suffix));
+        int cut = budget;
+        while (cut > 0 && (bytes[cut] & 0xC0) == 0x80) cut--;
+        return Utf8NoBom.GetString(bytes, 0, cut) + suffix;
     }
 }

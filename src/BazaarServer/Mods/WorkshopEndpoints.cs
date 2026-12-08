@@ -34,7 +34,7 @@ public static class WorkshopEndpoints
             if (!string.IsNullOrEmpty(cleaned))
                 return cleaned;
         }
-        return asm.GetName().Version?.ToString(3) ?? "15.9.1";
+        return asm.GetName().Version?.ToString(3) ?? "15.9.2";
     }
     private static readonly JsonSerializerOptions JsonOpts = new()
     {

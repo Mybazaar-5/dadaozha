@@ -191,6 +191,13 @@ public sealed class RunEngine
             SettleInterruptedCombatOnResume();
         }
 
+        // Bug 2 防呆加固：恢复会话前先清洗 SelectionSet 中悬空/已归属/重复/混入顶栏遭遇卡的脏 ID，
+        // 避免表面 SelectionSet.Count > 0 实则货架全空导致跳过下方自愈或欺骗 EnsureEmptyShelfNeverDeadlocks
+        if (!_runEnded)
+        {
+            PruneDanglingSelectionSetOnResume();
+        }
+
         // Bug #3 RULE 3 & 问题 3 修复：恢复会话时若处于 LevelUp 但 SelectionSet 为空，按当前正在消费的升级目标等级重发选项自愈卡死存档；
         // 进入 LevelUp 时 ConsumeNextPendingLevelUpToEvents 已将 PendingLevelUps 减 1，故当前层级应为 currentLvl - PendingLevelUps，
         // 避免连升多级（如 9 -> 10 -> 11）触发自愈时误多算 1 级跳过 10 级附魔祭坛。
@@ -224,6 +231,19 @@ public sealed class RunEngine
                 string anchorEncId = ResolvePortraitAnchorEncounterId(_run.CurrentEncounterId);
                 ActivateEncounterCard(anchorEncId, selectedCard: null, new List<IGameSimEvent>(), emitPurchaseIfSelected: false);
             }
+
+            // Bug 2 防呆加固：恢复会话处于 Loot 但货架为空时，优先从持久化分页缓存还原，其次按当前战斗遭遇野怪重建战利品，绝不下发空战利品货架
+            if (_run.State == ERunState.Loot && _run.SelectionSet.Count == 0)
+            {
+                HealEmptyLootShelfOnResume();
+            }
+
+            // Bug 2 防呆加固：恢复会话处于 Encounter（如商人商店/奇遇）且尚未选购却出现空货架时，按 CurrentEncounterId 重建完整货架
+            if (_run.State == ERunState.Encounter && _run.SelectionSet.Count == 0)
+            {
+                HealEmptyEncounterShelfOnResume();
+            }
+
             if (_run.State == ERunState.Choice)
             {
                 bool isPvpHour = _run.Hour == (uint)_mode.HoursInADay;
@@ -240,6 +260,7 @@ public sealed class RunEngine
                     EnsurePendingHour6PvpOpponentLocked();
                 }
             }
+            EnsureEmptyShelfNeverDeadlocks();
             ReconcileAndVerifyBoardInvariants("ResumeInit");
             // P1-31：恢复会话尾部执行无副作用局外光环重算（重建 CoreCard.AuraAdd/AuraMult/AuraTags 与 PlayerAura，不发射事件、不污染 PermanentAdd）
             if (_run.Cards.Count > 0)
@@ -255,6 +276,89 @@ public sealed class RunEngine
         }
         _run.RefreshImmutableRulesSnapshot(GetEffectiveCustomMutators());
         _run.PublishPublicSummary();
+    }
+
+    /// <summary>
+    /// Bug 2 防呆：清除 SelectionSet 中任何悬空、重复、已归属玩家/对手或指向顶栏 ActiveEncounterCard 的无效条目。
+    /// </summary>
+    private void PruneDanglingSelectionSetOnResume()
+    {
+        if (_run.SelectionSet.Count == 0)
+            return;
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        int write = 0;
+        for (int i = 0; i < _run.SelectionSet.Count; i++)
+        {
+            string id = _run.SelectionSet[i];
+            if (string.IsNullOrWhiteSpace(id)) continue;
+            if (string.Equals(id, _run.ActiveEncounterCardInstanceId, StringComparison.Ordinal)) continue;
+            if (!_run.Cards.TryGetValue(id, out var entry) || entry.Owner != null) continue;
+            if (!seen.Add(id)) continue;
+            _run.SelectionSet[write++] = id;
+        }
+        if (write < _run.SelectionSet.Count)
+            _run.SelectionSet.RemoveRange(write, _run.SelectionSet.Count - write);
+    }
+
+    /// <summary>
+    /// Bug 2 防呆：当 Resume 处于 Loot 但有效战利品货架为空时：
+    /// 1) 优先从持久化分页缓存（MonsterLootPages）重新发牌；
+    /// 2) 若分页缓存为空且尚未领取战利品，按 CurrentEncounterId 对应野怪重建战利品；
+    /// 3) 若仍为空，确保 CanExit = true 杜绝死锁。
+    /// </summary>
+    private void HealEmptyLootShelfOnResume()
+    {
+        var activeProtected = DetachActiveEncounterCardForShelfOp();
+        try
+        {
+            if (_shop.TryDealCurrentMonsterLootPage(out _))
+            {
+                PruneDanglingSelectionSetOnResume();
+                if (_run.SelectionSet.Count > 0)
+                    return;
+            }
+
+            if (_run.SelectionsMadeInCurrentContext == 0 && !string.IsNullOrEmpty(_run.CurrentEncounterId))
+            {
+                var combatTpl = _pool.Get(_run.CurrentEncounterId);
+                if (combatTpl != null && string.Equals(combatTpl.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase))
+                {
+                    Data.MonsterTemplate? monsterTpl = !string.IsNullOrEmpty(combatTpl.MonsterTemplateId)
+                        ? _monsters.FirstOrDefault(m => string.Equals(m.Id, combatTpl.MonsterTemplateId, StringComparison.OrdinalIgnoreCase))
+                        : null;
+                    _shop.DealMonsterVictoryLoot(
+                        combatTpl,
+                        monsterTpl,
+                        BuildCorePlayerFromRun(),
+                        chooseOne: _run.CustomRules.MonsterLootChooseOne);
+                    PruneDanglingSelectionSetOnResume();
+                }
+            }
+        }
+        finally
+        {
+            RestoreActiveEncounterCardAfterShelfOp(activeProtected);
+        }
+    }
+
+    /// <summary>
+    /// Bug 2 防呆：当 Resume 处于 Encounter（商人商店/奇遇）且玩家尚未选购但货架意外为空时，按 CurrentEncounterId 重建完整货架。
+    /// </summary>
+    private void HealEmptyEncounterShelfOnResume()
+    {
+        if (_run.SelectionsMadeInCurrentContext != 0 || string.IsNullOrEmpty(_run.CurrentEncounterId))
+            return;
+
+        if (_pool.Get(_run.CurrentEncounterId) == null && _repo.GetCard(_run.CurrentEncounterId) == null)
+            return;
+
+        DealEncounterShelfPreservingActiveEncounter(
+            _run.CurrentEncounterId,
+            isReroll: false,
+            playerState: BuildCorePlayerFromRun(),
+            ownedMaxTiers: _run.GetOwnedMaxTiers());
+        PruneDanglingSelectionSetOnResume();
     }
 
     public sealed class Outcome
@@ -546,6 +650,7 @@ public sealed class RunEngine
         _rr.Checkpoint();
         _run.RefreshImmutableRulesSnapshot(GetEffectiveCustomMutators());
         _run.PublishPublicSummary();
+        _run.BumpStateVersion();
         return o;
     }
 
@@ -632,6 +737,7 @@ public sealed class RunEngine
         _shop.UpdateActiveArchetypeMask(lockedMask);
         _run.RefreshImmutableRulesSnapshot(effCustomMutators);
         _run.PublishPublicSummary();
+        _run.BumpStateVersion();
         error = null;
         return true;
     }
@@ -1089,6 +1195,7 @@ public sealed class RunEngine
                 {
                     _run.TendencyLocked = true;
                 }
+                _run.BumpStateVersion();
             }
             if (_pendingDeferredPostResponseActions is { Count: > 0 })
             {
@@ -2928,6 +3035,8 @@ public sealed class RunEngine
         if (_shop.HasReachedMaxSelections(_run.SelectionsMadeInCurrentContext))
             return NotAllowed("max selections reached in current context");
 
+        int goldBeforeStep = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
+        int hpMaxBeforeStep = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, _mode.StartingHealth);
         var preStepPlacements = SnapshotPlayerItemPlacements();
         var preStepPlayer = BuildCorePlayerFromRun();
         var activeProtected = DetachActiveEncounterCardForShelfOp();
@@ -2984,6 +3093,15 @@ public sealed class RunEngine
         RecalculateAurasAndSyncBoard(o.Events);
         ReconcileAndVerifyBoardInvariants("EncounterStepPostAura", o.DirtyCardIds, o.Events);
         SyncShelfEntriesDiff(o.Events);
+
+        // #105：补齐奇遇步骤（_stepEngine.ExecuteStep）扣费/得金币/变更最大生命后的 TTriggerOnPlayerAttributeChanged 派发，
+        // 使 Bootstraps（自力更升靴）、Tea Set、Healthy Tip、Hammock 等局外触发器在奇遇花钱后同样完整生效
+        int goldAfterStep = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
+        if (goldAfterStep != goldBeforeStep)
+            DispatchPlayerAttributeChanged("Gold", goldBeforeStep, goldAfterStep, o.Events);
+        int hpMaxAfterStep = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, _mode.StartingHealth);
+        if (hpMaxAfterStep != hpMaxBeforeStep)
+            DispatchPlayerAttributeChanged("HealthMax", hpMaxBeforeStep, hpMaxAfterStep, o.Events);
 
         if (stepResult.TransformedCards.Count > 0 || stepResult.SpawnedCards.Count > 0 || o.DirtyCardIds.Count > 0)
         {
@@ -4564,6 +4682,15 @@ public sealed class RunEngine
             selfSimPlayerId: selfSimPlayerId,
             stripSimIdPrefix: stripPrefix);
 
+        // 7a-0b. #92 动态附魔还原：仅消费当前玩家侧的 TemporaryEnchantments（含敌方灵能扩散/实验车库施加的临时附魔），
+        // 按需剥离 "opp_" 前缀并在 OnFightEnded 前发射 GameSimEventCardEnchanted(IsReverted=true) 还原客户端附魔文字与卡面光效
+        EmitPostCombatTemporaryEnchantmentRevertsWithOwner(
+            result.TemporaryEnchantments,
+            despawnEvents,
+            o.DirtyCardIds,
+            selfSimPlayerId: selfSimPlayerId,
+            stripSimIdPrefix: stripPrefix);
+
         // 7a-1. V14 / P0-40：开放自定义机制战后受控结转（按当前玩家侧归属校验与前缀剥离，绝不串改对手卡）
         ApplyPostCombatMechanicOps(p1Core, result.PostCombatOps, despawnEvents, stripSimIdPrefix: stripPrefix);
 
@@ -5567,7 +5694,7 @@ public sealed class RunEngine
                 if (dayAdj.StartingGoldDelta > 0)
                     MutatePlayerGold(dayAdj.StartingGoldDelta, events, trackCustom3OnGain: true);
                 else if (dayAdj.StartingGoldDelta < 0)
-                    _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, dayAdj.StartingGoldDelta, minBase: 0);
+                    MutatePlayerGold(dayAdj.StartingGoldDelta, events, trackCustom3OnGain: false);
                 if (dayAdj.StartingIncomeDelta != 0)
                 {
                     _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Income, dayAdj.StartingIncomeDelta, minBase: 0);
@@ -6719,6 +6846,12 @@ public sealed class RunEngine
     }
 
     private void RecalculateAurasAndSyncBoard(List<IGameSimEvent> events, HashSet<string>? dirtyCardIds = null)
+        => RecalculateAurasAndSyncBoardCore(events, dirtyCardIds, treatEnchantmentChangeAsRevert: false);
+
+    private void RecalculateAurasAndSyncBoardCore(
+        List<IGameSimEvent> events,
+        HashSet<string>? dirtyCardIds = null,
+        bool treatEnchantmentChangeAsRevert = false)
     {
         var p1Core = BuildCorePlayerFromRun();
         var selectionCards = CollectSelectionCoreCards();
@@ -6728,7 +6861,13 @@ public sealed class RunEngine
             activeEncounterCard: _run.CurrentEncounterCoreCard,
             selectionCards: selectionCards.Count > 0 ? selectionCards : null,
             captureAuraSnapshots: true);
-        ApplyOutOfCombatBatchWithDirty(p1Core, batch, events, syncBoardDiffs: true, dirtyCardIds: dirtyCardIds);
+        ApplyOutOfCombatBatchCore(
+            p1Core,
+            batch,
+            events,
+            syncBoardDiffs: true,
+            dirtyCardIds: dirtyCardIds,
+            treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert);
         if (selectionCards.Count > 0)
             SyncShelfEntriesDiff(events, dirtyCardIds);
     }
@@ -7150,6 +7289,17 @@ public sealed class RunEngine
         bool syncBoardDiffs = true,
         EExperienceType xpType = EExperienceType.Item,
         HashSet<string>? dirtyCardIds = null)
+        => ApplyOutOfCombatBatchCore(ps, batch, events, excludeRemovedInstanceId, syncBoardDiffs, xpType, dirtyCardIds, treatEnchantmentChangeAsRevert: false);
+
+    private void ApplyOutOfCombatBatchCore(
+        PlayerState ps,
+        OutOfCombatBatchResult batch,
+        List<IGameSimEvent> events,
+        string? excludeRemovedInstanceId = null,
+        bool syncBoardDiffs = true,
+        EExperienceType xpType = EExperienceType.Item,
+        HashSet<string>? dirtyCardIds = null,
+        bool treatEnchantmentChangeAsRevert = false)
     {
         var prevLayeredKeys = CollectCurrentRunLayeredAttributeKeys();
         SyncTrackedPlayerTempModifiersFromCore(ps);
@@ -7534,7 +7684,8 @@ public sealed class RunEngine
                 _repo.GameMode.StandardPrices,
                 dirtyCardIds: dirtyCardIds,
                 emitSyntheticRefreshEvent: true,
-                alreadyCoveredByRealAuraIds: realAuraCoveredIds));
+                alreadyCoveredByRealAuraIds: realAuraCoveredIds,
+                treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert));
         }
         else
         {
@@ -7779,8 +7930,8 @@ public sealed class RunEngine
                 var updatedEntry = _run.Cards.GetValueOrDefault(delta.InstanceId) ?? FindEntryByCoreCard(delta.SourceCard);
                 if (updatedEntry?.CoreCard != null)
                 {
-                    updatedEntry.Tier = RunState.MapCoreTier(updatedEntry.CoreCard.Tier);
-                    updatedEntry.Enchantment = Enum.TryParse<EEnchantmentType>(updatedEntry.CoreCard.Enchantment, true, out var updEnch) ? updEnch : null;
+                    // #92：严禁提前原地覆写 updatedEntry.Tier / updatedEntry.Enchantment，
+                    // 统一交由 SyncEntryFromCoreCardAndDiff 原子比对并发射 GameSimEventCardUpgraded / GameSimEventCardEnchanted
                     events.AddRange(_run.SyncEntryFromCoreCardAndDiff(updatedEntry, _repo.GameMode.StandardPrices));
                 }
                 continue;
@@ -8221,12 +8372,21 @@ public sealed class RunEngine
         foreach (var entry in _run.Cards.Values)
         {
             if (entry.CoreCard == null) continue;
-            if (entry.CoreCard.HourAdd.Count > 0 || entry.CoreCard.HourMult.Count > 0 || !string.IsNullOrEmpty(entry.CoreCard.HourEnchantment))
+            var cc = entry.CoreCard;
+            if (cc.HourAdd.Count > 0 || cc.HourMult.Count > 0 || cc.HourAdditiveMult.Count > 0
+                || cc.HourTags.Count > 0 || cc.HourRemovedTags.Count > 0
+                || !string.IsNullOrEmpty(cc.HourEnchantment))
+            {
                 anyCardCleared = true;
-            entry.CoreCard.ClearEndOfHourModifiers();
+            }
+            cc.ClearEndOfHourModifiers();
         }
-        if (anyCardCleared && events != null)
-            events.AddRange(_run.SyncAllEntriesFromCoreCardsAndDiff(_repo.GameMode.StandardPrices));
+        if (anyCardCleared)
+        {
+            // #92：清理 Hour 临时层后必须重算局外光环再差分（如附魔自带光环或按附魔计数的关联光环），
+            // 且到期附魔回退（含 B -> 原永久 A）一律置 IsReverted=true 避免客户端重播 3 秒附魔动画
+            RecalculateAurasAndSyncBoardCore(events ?? new List<IGameSimEvent>(), treatEnchantmentChangeAsRevert: true);
+        }
     }
 
     private void ClearDayModifiersOnRun(List<IGameSimEvent>? events = null)
@@ -8244,12 +8404,24 @@ public sealed class RunEngine
         foreach (var entry in _run.Cards.Values)
         {
             if (entry.CoreCard == null) continue;
-            if (entry.CoreCard.DayAdd.Count > 0 || entry.CoreCard.DayMult.Count > 0 || !string.IsNullOrEmpty(entry.CoreCard.DayEnchantment))
+            var cc = entry.CoreCard;
+            if (cc.DayAdd.Count > 0 || cc.DayMult.Count > 0 || cc.DayAdditiveMult.Count > 0
+                || cc.DayTags.Count > 0 || cc.DayRemovedTags.Count > 0
+                || !string.IsNullOrEmpty(cc.DayEnchantment)
+                || cc.HourAdd.Count > 0 || cc.HourMult.Count > 0 || cc.HourAdditiveMult.Count > 0
+                || cc.HourTags.Count > 0 || cc.HourRemovedTags.Count > 0
+                || !string.IsNullOrEmpty(cc.HourEnchantment))
+            {
                 anyCardCleared = true;
-            entry.CoreCard.ClearEndOfDayModifiers();
+            }
+            cc.ClearEndOfDayModifiers();
         }
-        if (anyCardCleared && events != null)
-            events.AddRange(_run.SyncAllEntriesFromCoreCardsAndDiff(_repo.GameMode.StandardPrices));
+        if (anyCardCleared)
+        {
+            // #92：清理 Day/Hour 临时层后重算局外光环再差分（覆盖神秘口味 Mystery Flavor 等 UntilEndOfDay 附魔），
+            // 到期回退（含 B -> 原永久 A）显式置 IsReverted=true
+            RecalculateAurasAndSyncBoardCore(events ?? new List<IGameSimEvent>(), treatEnchantmentChangeAsRevert: true);
+        }
     }
 
     private void SyncTrackedPlayerTempModifiersFromCore(PlayerState ps)
@@ -10483,6 +10655,68 @@ public sealed class RunEngine
     }
 
     /// <summary>
+    /// #92：战后还原战斗中发生的 UntilEndOfCombat 临时附魔（含敌方灵能扩散/实验车库施加的新增 null->B 与覆写 A->B），
+    /// 发射官方原生 GameSimEventCardEnchanted(IsReverted=true) 彻底清理客户端附魔文字与卡面 Shader 光效且跳过 3 秒附魔动画。
+    /// 仅消费当前玩家侧记录，按需剥离同步 PvP canonicalP2 的 "opp_" 前缀，并跳过本次已在 ApplyPostCombatPermanentSync 产生新永久附魔的卡。
+    /// </summary>
+    public void EmitPostCombatTemporaryEnchantmentRevertsWithOwner(
+        IReadOnlyList<CombatTemporaryEnchantmentRecord>? records,
+        List<IGameSimEvent> despawnEvents,
+        HashSet<string> dirtyCardIds,
+        string selfSimPlayerId,
+        string? stripSimIdPrefix)
+    {
+        if (records == null || records.Count == 0) return;
+
+        HashSet<string>? permanentlyEnchantedIds = null;
+        for (int i = 0; i < despawnEvents.Count; i++)
+        {
+            if (despawnEvents[i] is GameSimEventCardEnchanted enchEv &&
+                !enchEv.IsReverted &&
+                !string.IsNullOrEmpty(enchEv.InstanceId))
+            {
+                permanentlyEnchantedIds ??= new HashSet<string>(StringComparer.Ordinal);
+                permanentlyEnchantedIds.Add(enchEv.InstanceId);
+            }
+        }
+
+        var emittedIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rec in records)
+        {
+            if (rec == null || string.IsNullOrEmpty(rec.CardInstanceId))
+                continue;
+            if (!string.Equals(rec.OwnerPlayerId, selfSimPlayerId, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string localId = !string.IsNullOrEmpty(stripSimIdPrefix) &&
+                rec.CardInstanceId.StartsWith(stripSimIdPrefix, StringComparison.Ordinal)
+                ? rec.CardInstanceId[stripSimIdPrefix.Length..]
+                : rec.CardInstanceId;
+
+            if (!_run.Cards.TryGetValue(localId, out var origEntry))
+            {
+                origEntry = _run.Cards.Values.FirstOrDefault(c =>
+                    c.CoreCard != null &&
+                    string.Equals(c.CoreCard.InstanceId, localId, StringComparison.Ordinal));
+            }
+            if (origEntry == null || origEntry.Owner != ECombatantId.Player)
+                continue;
+            if (!emittedIds.Add(origEntry.InstanceId))
+                continue;
+            if (permanentlyEnchantedIds != null && permanentlyEnchantedIds.Contains(origEntry.InstanceId))
+                continue;
+
+            despawnEvents.Add(new GameSimEventCardEnchanted
+            {
+                InstanceId = origEntry.InstanceId,
+                EnchantmentType = origEntry.Enchantment,
+                IsReverted = true,
+            });
+            dirtyCardIds.Add(origEntry.InstanceId);
+        }
+    }
+
+    /// <summary>
     /// P1-36：PvE 胜利同时触发 Fates 复活时，将本场野怪胜利战利品预生成并压入 SuspendedStates，
     /// 让玩家先完成 Fates 复活，退出 Fates 后自动弹栈恢复并重签战利品卡，避免两者丢弃其一。
     /// </summary>
@@ -10626,6 +10860,10 @@ public sealed class RunEngine
                 batch.SpawnedCards.Count > 0 ||
                 batch.RemovedCards.Count > 0 ||
                 batch.TransformedCards.Count > 0 ||
+                batch.UpgradedCards.Count > 0 ||
+                batch.EnchantedCards.Count > 0 ||
+                batch.CardAttributeChanges.Count > 0 ||
+                batch.QuestLogs.Count > 0 ||
                 batch.RerollRequests.Count > 0 ||
                 batch.DealtSelectionRequests.Count > 0 ||
                 batch.ExitSelectionRequested ||

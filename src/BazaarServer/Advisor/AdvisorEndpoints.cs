@@ -23,7 +23,8 @@ namespace BazaarServer.Advisor;
 public static class AdvisorEndpoints
 {
     public const int MaxRequestBodyBytes = 32 * 1024;
-    public static readonly TimeSpan SsePollInterval = TimeSpan.FromMilliseconds(400);
+    /// <summary>真事件驱动下的低频安全兜底巡检周期（日常变更由 NotifyAccountUpdated 毫秒级唤醒，静默期仅做 O(1) 无锁 StateVersion 校验）。</summary>
+    public static readonly TimeSpan SsePollInterval = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan SseHeartbeatInterval = TimeSpan.FromSeconds(15);
 
     private static readonly byte[] HeartbeatFrameBytes = Encoding.UTF8.GetBytes(": heartbeat\n\n");
@@ -111,7 +112,7 @@ public static class AdvisorEndpoints
                 // 首次连接立刻推送当前 state
                 try
                 {
-                    lastQuickVersion = await advisor.PeekQuickStateVersionAsync(accountId, targetDummyHealth, ct);
+                    lastQuickVersion = advisor.PeekQuickStateVersionFast(accountId, targetDummyHealth);
                     var initialState = await advisor.GetStateAsync(accountId, targetDummyHealth, ct);
                     await WriteSseStateFrameAsync(ctx.Response, initialState, ct);
                     lastSentFingerprint = initialState.Fingerprint;
@@ -119,7 +120,7 @@ public static class AdvisorEndpoints
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
-                    // 若首次恰逢同账号悬停预览抢占，先发一条心跳保活，下一 400ms 周期立即补推
+                    // 若首次恰逢同账号悬停预览抢占，先发一条心跳保活，下一次通知或兜底周期立即补推
                     lastQuickVersion = null;
                     await WriteSseHeartbeatFrameAsync(ctx.Response, ct);
                     lastWriteUtc = DateTime.UtcNow;
@@ -127,7 +128,6 @@ public static class AdvisorEndpoints
 
                 while (!ct.IsCancellationRequested)
                 {
-                    bool notified = false;
                     using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                     {
                         waitCts.CancelAfter(SsePollInterval);
@@ -136,20 +136,21 @@ public static class AdvisorEndpoints
                             if (await notifyReader.WaitToReadAsync(waitCts.Token))
                             {
                                 while (notifyReader.TryRead(out _)) { }
-                                notified = true;
                             }
                         }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                         {
-                            // 400ms 轻量轮询到期
+                            // 低频兜底巡检到期（用于 15s 心跳与无锁版本校验）
                         }
                     }
 
                     if (ct.IsCancellationRequested)
                         break;
 
-                    string quickVersion = await advisor.PeekQuickStateVersionAsync(accountId, targetDummyHealth, ct);
-                    bool changed = notified || !string.Equals(quickVersion, lastQuickVersion, StringComparison.Ordinal);
+                    // O(1) 无锁快速版本比对：无状态变更时绝不获取 session.Gate、绝不深拷贝盘面或计算 SHA-256
+                    string quickVersion = advisor.PeekQuickStateVersionFast(accountId, targetDummyHealth);
+                    bool changed = lastQuickVersion == null
+                        || !string.Equals(quickVersion, lastQuickVersion, StringComparison.Ordinal);
 
                     if (changed)
                     {

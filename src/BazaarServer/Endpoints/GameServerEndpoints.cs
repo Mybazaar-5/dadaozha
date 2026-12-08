@@ -451,6 +451,8 @@ public static class GameServerEndpoints
         var spectateRecorder = app.Services.GetService<ISpectateFrameRecorder>();
         var sseHub = app.Services.GetService<BazaarServer.Tournament.SseEventHub>();
         var modHost = app.Services.GetService<ServerModHost>();
+        var advisorService = app.Services.GetService<BazaarServer.Advisor.AdvisorService>();
+        var diagnosticsRing = app.Services.GetService<DiagnosticsRingBuffer>();
 
         // 自动协同注入 Persistence，在服务启动映射路由时先清理历史超血旧脏标准镜像，再热加载 SQLite 真人 PvP 幽灵镜像池
         try
@@ -817,9 +819,11 @@ public static class GameServerEndpoints
                     resumedEngine.DeferPostResponsePersistence = true;
 
                     resumedRun.PublishPublicSummary();
+                    resumedRun.BumpStateVersion();
                     SessionRegistry.Attach(session.Sid, resumedRun, resumedEngine);
                     MarkSessionReestablished(session.Sid, resumedRun.RunId);
                     try { SaveSnapshotImmediate(db, resumedRun, session, resumedEngine); } catch { }
+                    try { advisorService?.NotifyAccountUpdated(accountIdKey); } catch { }
                     try
                     {
                         var tLobby = lobbies?.FindLobbyForRun(resumedRun.TournamentSessionId, accountIdKey);
@@ -901,9 +905,11 @@ public static class GameServerEndpoints
                     new NetMessageGameSim(run.BuildFullGameSim(startOutcome.Events)),
                 };
 
+                run.BumpStateVersion();
                 SessionRegistry.Attach(session.Sid, run, engine);
                 SidToRunId[session.Sid] = run.RunId;
                 try { SaveSnapshotImmediate(db, run, session, engine); } catch { }
+                try { advisorService?.NotifyAccountUpdated(accountIdKey); } catch { }
                 try
                 {
                     var tLobby = lobbies?.FindLobbyForRun(run.TournamentSessionId, accountIdKey);
@@ -1037,6 +1043,7 @@ public static class GameServerEndpoints
             long responseRid = 0;
             long? responseVisualRev = null;
             string? responseModHash = null;
+            bool shouldNotifyAdvisor = false;
 
             await session.Gate.WaitAsync(ctx.RequestAborted);
             try
@@ -1112,10 +1119,15 @@ public static class GameServerEndpoints
 
                     // 仅保留最近 32 条轻量命令摘要，彻底消除全量 GameSim JSON 序列化造成的 LOH 与内存泄漏
                     AppendBoundedCommandLog(session, rid, cmd, handle.Run, outcome.Error == null);
+                    if (outcome.Error != null)
+                    {
+                        diagnosticsRing?.RecordCommandError(cmd.GetType().Name, handle.Run.State.ToString(), outcome.Error.Message);
+                    }
 
                     PvpGhostPool.PreparedPlayerGhost? preparedGhost = null;
                     if (outcome.Error == null)
                     {
+                        shouldNotifyAdvisor = true;
                         var acc = accounts.FindByAccountId(session.AccountId);
                         bool isSandbox = handle.Run.IsSandboxRun || handle.Run.CustomRules.ShouldSkipGhostPool;
 
@@ -1237,9 +1249,16 @@ public static class GameServerEndpoints
                         }
                         catch { }
                     }
+                    else if (outcome.Error == null && (isCombatSequence || handle.Run.State != stateBefore))
+                    {
+                        // Bug 2 防呆加固：战斗结算（PvE 战利品/PvP 战果）及核心状态跃迁（进入 Loot/Encounter/Pedestal/LevelUp/Choice）
+                        // 立即同步落盘 SQLite，彻底消除客户端在胜利或切店瞬间闪退导致 120ms 防抖快照丢失的窗口
+                        handle.Run.SnapshotDirty = false;
+                        try { SaveSnapshotImmediate(db, handle.Run, session, handle.Engine); } catch { }
+                    }
                     else
                     {
-                        // 常规非终局交互（买/卖/刷新/选事件/战后）走 120ms 惰性防抖写盘：响应前零序列化与零写盘阻塞，连续快操作自动合并
+                        // 同态常规交互（商店内连续买卖/刷新等）走 120ms 惰性防抖写盘：响应前零序列化与零写盘阻塞，连续快操作自动合并
                         handle.Run.SnapshotDirty = true;
                         try
                         {
@@ -1333,6 +1352,11 @@ public static class GameServerEndpoints
                 session.Gate.Release();
             }
 
+            if (shouldNotifyAdvisor)
+            {
+                try { advisorService?.NotifyAccountUpdated(session.AccountId); } catch { }
+            }
+
             if (responsePayload != null)
             {
                 await WriteSerializedPayload(ctx, responsePayload, responseSid, responseRid, responseVisualRev, responseModHash);
@@ -1398,6 +1422,7 @@ public static class GameServerEndpoints
                 {
                     session.Gate.Release();
                 }
+                try { advisorService?.NotifyAccountUpdated(session.AccountId); } catch { }
             }
             else
             {
@@ -1524,6 +1549,7 @@ public static class GameServerEndpoints
                             {
                                 handle.Run.State = ERunState.EndRunDefeat;
                                 handle.Run.PublishPublicSummary();
+                                handle.Run.BumpStateVersion();
                                 try
                                 {
                                     SaveSnapshotImmediate(db, handle.Run, memSession, handle.Engine);
@@ -1551,6 +1577,7 @@ public static class GameServerEndpoints
                     {
                         memSession.Gate.Release();
                     }
+                    try { advisorService?.NotifyAccountUpdated(accountIdKey); } catch { }
                 }
                 else if (db.PendingDebounceCount > 0)
                 {

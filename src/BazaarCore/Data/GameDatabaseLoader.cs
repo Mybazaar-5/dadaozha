@@ -21,8 +21,19 @@ public sealed class GameDatabaseLoader
 
     /// <summary>
     /// 加载并返回只读全量数据仓库；若数据源为 .db 则直接只读打开，若为 .zip 则解压至系统临时缓存目录复用，绝不拷贝进项目目录。
+    /// 默认采用单遍 UTF-8 ReadOnlySpan&lt;byte&gt; 流式反序列化（零 DOM、零双遍 JSON 解析），同步登记全部规则节点与模板 $type。
     /// </summary>
     public static GameDataRepository Load(string? customDataPath = null, string? customTranslationPath = null)
+        => Load(customDataPath, customTranslationPath, auditJsonTypes: false);
+
+    /// <summary>
+    /// 加载并返回只读全量数据仓库；当 <paramref name="auditJsonTypes"/> 为 true 时启用严格原始 JSON 诊断模式，
+    /// 通过零 DOM <see cref="Utf8JsonReader"/> 全量扫描原始 JSON 中每一个 <c>$type</c> 属性以兼容离线审计工具。
+    /// </summary>
+    public static GameDataRepository Load(
+        string? customDataPath,
+        string? customTranslationPath,
+        bool auditJsonTypes)
     {
         var sourcePath = SteamPathResolver.ResolveGameDataSourcePath(customDataPath)
             ?? throw new FileNotFoundException(
@@ -42,17 +53,17 @@ public sealed class GameDatabaseLoader
         using var conn = new SqliteConnection(connStr);
         conn.Open();
 
-        var cards = new Dictionary<string, CardTemplate>(StringComparer.OrdinalIgnoreCase);
-        var monsters = new Dictionary<string, MonsterTemplate>(StringComparer.OrdinalIgnoreCase);
-        var levelUps = new Dictionary<int, LevelUpTemplate>();
-        var gameModes = new List<GameModeData>();
-        var tooltips = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var tooltipSymbols = new Dictionary<string, TooltipSymbolTemplate>(StringComparer.OrdinalIgnoreCase);
-        var challenges = new Dictionary<string, ChallengeTemplate>(StringComparer.OrdinalIgnoreCase);
-        var collectibles = new Dictionary<string, CollectibleTemplate>(StringComparer.OrdinalIgnoreCase);
-        var seasons = new Dictionary<int, SeasonTemplate>();
+        var cards = new Dictionary<string, CardTemplate>(3600, StringComparer.OrdinalIgnoreCase);
+        var monsters = new Dictionary<string, MonsterTemplate>(200, StringComparer.OrdinalIgnoreCase);
+        var levelUps = new Dictionary<int, LevelUpTemplate>(32);
+        var gameModes = new List<GameModeData>(4);
+        var tooltips = new Dictionary<string, string>(160, StringComparer.OrdinalIgnoreCase);
+        var tooltipSymbols = new Dictionary<string, TooltipSymbolTemplate>(160, StringComparer.OrdinalIgnoreCase);
+        var challenges = new Dictionary<string, ChallengeTemplate>(96, StringComparer.OrdinalIgnoreCase);
+        var collectibles = new Dictionary<string, CollectibleTemplate>(1700, StringComparer.OrdinalIgnoreCase);
+        var seasons = new Dictionary<int, SeasonTemplate>(32);
         var unknownTypes = new HashSet<string>(StringComparer.Ordinal);
-        var observedTypes = new HashSet<string>(StringComparer.Ordinal);
+        var observedTypes = new HashSet<string>(256, StringComparer.Ordinal);
 
         var existingTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var tblCmd = conn.CreateCommand())
@@ -65,169 +76,174 @@ public sealed class GameDatabaseLoader
             }
         }
 
-        void AuditJsonTypes(string rawJson)
+        // 单遍加载会话：在流式反序列化 RuleNode 期间零分配去重字符串，并在非诊断模式下零额外开销收集全部 $type
+        using (RuleNodeJsonConverter.BeginLoadSession(
+            auditJsonTypes ? null : observedTypes,
+            auditJsonTypes ? null : unknownTypes))
         {
-            using var doc = JsonDocument.Parse(rawJson);
-            WalkJsonTypes(doc.RootElement, observedTypes, unknownTypes);
-        }
-
-        // 1. cards
-        using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = "SELECT Id, Data FROM cards";
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            // 1. cards
+            using (var cmd = conn.CreateCommand())
             {
-                var id = reader.GetString(0);
-                var raw = reader.GetFieldValue<byte[]>(1);
-                var json = System.Text.Encoding.UTF8.GetString(raw);
-                AuditJsonTypes(json);
-                var card = JsonSerializer.Deserialize<CardTemplate>(json, JsonOptions)
-                    ?? throw new InvalidDataException($"反序列化卡牌失败: {id}");
-                if (string.IsNullOrEmpty(card.Id)) card.Id = id;
-                PrecompileCardTemplateRules(card);
-                cards[card.Id] = card;
-            }
-        }
-
-        // 2. monsters
-        using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = "SELECT Id, Data FROM monsters";
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                var id = reader.GetString(0);
-                var raw = reader.GetFieldValue<byte[]>(1);
-                var json = System.Text.Encoding.UTF8.GetString(raw);
-                AuditJsonTypes(json);
-                var monster = JsonSerializer.Deserialize<MonsterTemplate>(json, JsonOptions)
-                    ?? throw new InvalidDataException($"反序列化怪物失败: {id}");
-                if (string.IsNullOrEmpty(monster.Id)) monster.Id = id;
-                monsters[monster.Id] = monster;
-            }
-        }
-
-        // 3. level_ups
-        using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = "SELECT Id, Data FROM level_ups";
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                var id = reader.GetInt32(0);
-                var raw = reader.GetFieldValue<byte[]>(1);
-                var json = System.Text.Encoding.UTF8.GetString(raw);
-                AuditJsonTypes(json);
-                var lu = JsonSerializer.Deserialize<LevelUpTemplate>(json, JsonOptions)
-                    ?? throw new InvalidDataException($"反序列化等级奖励失败: {id}");
-                if (lu.Level == 0) lu.Level = id;
-                PrecompileRuleNode(lu.Rewards);
-                PrecompileRuleNode(lu.TutorialRewards);
-                levelUps[lu.Level] = lu;
-            }
-        }
-
-        // 4. game_modes
-        using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = "SELECT Id, Data FROM game_modes";
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                var raw = reader.GetFieldValue<byte[]>(1);
-                var json = System.Text.Encoding.UTF8.GetString(raw);
-                AuditJsonTypes(json);
-                var gm = JsonSerializer.Deserialize<GameModeData>(json, JsonOptions);
-                if (gm != null) gameModes.Add(gm);
-            }
-        }
-
-        // 5. tooltips（完整解析全部 136 条 TTooltipSymbol，并同步投影 62 条非空 Keyword 到 TooltipGlossary 兼容视图）
-        if (existingTables.Contains("tooltips"))
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT Data FROM tooltips LIMIT 1";
-            using var reader = cmd.ExecuteReader();
-            if (reader.Read())
-            {
-                var raw = reader.GetFieldValue<byte[]>(0);
-                using var doc = JsonDocument.Parse(raw);
-                foreach (var prop in doc.RootElement.EnumerateObject())
+                cmd.CommandText = "SELECT Id, Data FROM cards";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
                 {
-                    if (prop.Value.ValueKind != JsonValueKind.Object) continue;
-                    var symbol = prop.Value.Deserialize<TooltipSymbolTemplate>(JsonOptions);
-                    if (symbol == null) continue;
-                    if (string.IsNullOrEmpty(symbol.Id))
-                        symbol.Id = prop.Name;
-                    if (string.IsNullOrEmpty(symbol.Tag))
-                        symbol.Tag = prop.Name;
-
-                    tooltipSymbols[prop.Name] = symbol;
-                    if (!string.IsNullOrEmpty(symbol.Keyword))
-                        tooltips[prop.Name] = symbol.Keyword;
+                    var id = reader.GetString(0);
+                    var raw = reader.GetFieldValue<byte[]>(1);
+                    if (auditJsonTypes)
+                        AuditJsonTypesUtf8(raw, observedTypes, unknownTypes);
+                    var card = JsonSerializer.Deserialize<CardTemplate>(raw.AsSpan(), JsonOptions)
+                        ?? throw new InvalidDataException($"反序列化卡牌失败: {id}");
+                    if (string.IsNullOrEmpty(card.Id)) card.Id = id;
+                    if (!auditJsonTypes)
+                        RecordTypeDiscriminator(card.TypeDiscriminator, observedTypes, unknownTypes);
+                    cards[card.Id] = card;
                 }
             }
-        }
 
-        // 6. challenges（整表 80 条每日/每周挑战，完整解析并一次性预编译 Trigger 规则树）
-        if (existingTables.Contains("challenges"))
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT Id, Data FROM challenges";
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            // 2. monsters
+            using (var cmd = conn.CreateCommand())
             {
-                var id = reader.GetString(0);
-                var raw = reader.GetFieldValue<byte[]>(1);
-                var json = System.Text.Encoding.UTF8.GetString(raw);
-                AuditJsonTypes(json);
-                var challenge = JsonSerializer.Deserialize<ChallengeTemplate>(json, JsonOptions)
-                    ?? throw new InvalidDataException($"反序列化挑战失败: {id}");
-                if (string.IsNullOrEmpty(challenge.Id)) challenge.Id = id;
-                PrecompileRuleNode(challenge.Trigger);
-                challenges[challenge.Id] = challenge;
-            }
-        }
-
-        // 7. collectibles（整表 8 类数组共 1,644 条藏品，保留 Rarity / IsFoundInChests / InStore / SeasonId 等全部元数据）
-        if (existingTables.Contains("collectibles"))
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT Id, Data FROM collectibles";
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                var categoryKey = reader.GetString(0);
-                var raw = reader.GetFieldValue<byte[]>(1);
-                var json = System.Text.Encoding.UTF8.GetString(raw);
-                var items = JsonSerializer.Deserialize<List<CollectibleTemplate>>(json, JsonOptions);
-                if (items == null) continue;
-                for (int i = 0; i < items.Count; i++)
+                cmd.CommandText = "SELECT Id, Data FROM monsters";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
                 {
-                    var item = items[i];
-                    if (item == null || string.IsNullOrWhiteSpace(item.Id)) continue;
-                    item.CategoryKey = categoryKey;
-                    collectibles[item.Id] = item;
+                    var id = reader.GetString(0);
+                    var raw = reader.GetFieldValue<byte[]>(1);
+                    if (auditJsonTypes)
+                        AuditJsonTypesUtf8(raw, observedTypes, unknownTypes);
+                    var monster = JsonSerializer.Deserialize<MonsterTemplate>(raw.AsSpan(), JsonOptions)
+                        ?? throw new InvalidDataException($"反序列化怪物失败: {id}");
+                    if (string.IsNullOrEmpty(monster.Id)) monster.Id = id;
+                    if (!auditJsonTypes)
+                        RecordMonsterTypeDiscriminators(monster, observedTypes, unknownTypes);
+                    monsters[monster.Id] = monster;
                 }
             }
-        }
 
-        // 8. seasons（整表 21 个赛季；TSeason 为元进度静态表实体而非规则节点，不计入 UnknownRuleTypes）
-        if (existingTables.Contains("seasons"))
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT Id, Data FROM seasons ORDER BY Id";
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            // 3. level_ups
+            using (var cmd = conn.CreateCommand())
             {
-                var id = reader.GetInt32(0);
-                var raw = reader.GetFieldValue<byte[]>(1);
-                var json = System.Text.Encoding.UTF8.GetString(raw);
-                var season = JsonSerializer.Deserialize<SeasonTemplate>(json, JsonOptions)
-                    ?? throw new InvalidDataException($"反序列化赛季失败: {id}");
-                if (season.Id <= 0) season.Id = id;
-                seasons[season.Id] = season;
+                cmd.CommandText = "SELECT Id, Data FROM level_ups";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var id = reader.GetInt32(0);
+                    var raw = reader.GetFieldValue<byte[]>(1);
+                    if (auditJsonTypes)
+                        AuditJsonTypesUtf8(raw, observedTypes, unknownTypes);
+                    var lu = JsonSerializer.Deserialize<LevelUpTemplate>(raw.AsSpan(), JsonOptions)
+                        ?? throw new InvalidDataException($"反序列化等级奖励失败: {id}");
+                    if (lu.Level == 0) lu.Level = id;
+                    if (!auditJsonTypes)
+                        RecordTypeDiscriminator(lu.TypeDiscriminator, observedTypes, unknownTypes);
+                    levelUps[lu.Level] = lu;
+                }
+            }
+
+            // 4. game_modes
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT Id, Data FROM game_modes";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var raw = reader.GetFieldValue<byte[]>(1);
+                    if (auditJsonTypes)
+                        AuditJsonTypesUtf8(raw, observedTypes, unknownTypes);
+                    var gm = JsonSerializer.Deserialize<GameModeData>(raw.AsSpan(), JsonOptions);
+                    if (gm != null)
+                    {
+                        if (!auditJsonTypes)
+                            RecordTypeDiscriminator(gm.TypeDiscriminator, observedTypes, unknownTypes);
+                        gameModes.Add(gm);
+                    }
+                }
+            }
+
+            // 5. tooltips（完整解析全部 136 条 TTooltipSymbol，并同步投影 62 条非空 Keyword 到 TooltipGlossary 兼容视图）
+            if (existingTables.Contains("tooltips"))
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT Data FROM tooltips LIMIT 1";
+                using var reader = cmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    var raw = reader.GetFieldValue<byte[]>(0);
+                    using var doc = JsonDocument.Parse(raw);
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                        var symbol = prop.Value.Deserialize<TooltipSymbolTemplate>(JsonOptions);
+                        if (symbol == null) continue;
+                        if (string.IsNullOrEmpty(symbol.Id))
+                            symbol.Id = prop.Name;
+                        if (string.IsNullOrEmpty(symbol.Tag))
+                            symbol.Tag = prop.Name;
+
+                        tooltipSymbols[prop.Name] = symbol;
+                        if (!string.IsNullOrEmpty(symbol.Keyword))
+                            tooltips[prop.Name] = symbol.Keyword;
+                    }
+                }
+            }
+
+            // 6. challenges（整表 80 条每日/每周挑战，单遍流式反序列化即完成 Trigger 规则树编译）
+            if (existingTables.Contains("challenges"))
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT Id, Data FROM challenges";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var id = reader.GetString(0);
+                    var raw = reader.GetFieldValue<byte[]>(1);
+                    if (auditJsonTypes)
+                        AuditJsonTypesUtf8(raw, observedTypes, unknownTypes);
+                    var challenge = JsonSerializer.Deserialize<ChallengeTemplate>(raw.AsSpan(), JsonOptions)
+                        ?? throw new InvalidDataException($"反序列化挑战失败: {id}");
+                    if (string.IsNullOrEmpty(challenge.Id)) challenge.Id = id;
+                    challenges[challenge.Id] = challenge;
+                }
+            }
+
+            // 7. collectibles（整表 8 类数组共 1,644 条藏品，保留 Rarity / IsFoundInChests / InStore / SeasonId 等全部元数据）
+            if (existingTables.Contains("collectibles"))
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT Id, Data FROM collectibles";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var categoryKey = reader.GetString(0);
+                    var raw = reader.GetFieldValue<byte[]>(1);
+                    var items = JsonSerializer.Deserialize<List<CollectibleTemplate>>(raw.AsSpan(), JsonOptions);
+                    if (items == null) continue;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        var item = items[i];
+                        if (item == null || string.IsNullOrWhiteSpace(item.Id)) continue;
+                        item.CategoryKey = categoryKey;
+                        collectibles[item.Id] = item;
+                    }
+                }
+            }
+
+            // 8. seasons（整表 21 个赛季；TSeason 为元进度静态表实体而非规则节点，不计入 UnknownRuleTypes）
+            if (existingTables.Contains("seasons"))
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT Id, Data FROM seasons ORDER BY Id";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var id = reader.GetInt32(0);
+                    var raw = reader.GetFieldValue<byte[]>(1);
+                    var season = JsonSerializer.Deserialize<SeasonTemplate>(raw.AsSpan(), JsonOptions)
+                        ?? throw new InvalidDataException($"反序列化赛季失败: {id}");
+                    if (season.Id <= 0) season.Id = id;
+                    seasons[season.Id] = season;
+                }
             }
         }
 
@@ -251,9 +267,33 @@ public sealed class GameDatabaseLoader
             tooltipSymbols);
     }
 
+    private static void RecordTypeDiscriminator(string? typeName, HashSet<string> observed, HashSet<string> unknown)
+    {
+        if (string.IsNullOrEmpty(typeName)) return;
+        if (observed.Add(typeName) && !RuleTypeRegistry.KnownTypes.Contains(typeName))
+            unknown.Add(typeName);
+    }
+
+    private static void RecordMonsterTypeDiscriminators(MonsterTemplate monster, HashSet<string> observed, HashSet<string> unknown)
+    {
+        var p = monster.Player;
+        if (p == null) return;
+        RecordMonsterEntries(p.Hand?.Items, observed, unknown);
+        RecordMonsterEntries(p.Stash?.Items, observed, unknown);
+        RecordMonsterEntries(p.Skills, observed, unknown);
+        RecordMonsterEntries(p.Socket?.Effects, observed, unknown);
+        RecordMonsterEntries(p.SocketEffects, observed, unknown);
+    }
+
+    private static void RecordMonsterEntries(List<MonsterCardEntry>? entries, HashSet<string> observed, HashSet<string> unknown)
+    {
+        if (entries == null) return;
+        for (int i = 0; i < entries.Count; i++)
+            RecordTypeDiscriminator(entries[i].TypeDiscriminator, observed, unknown);
+    }
+
     /// <summary>
-    /// 加载期一次性预编译卡牌模板下所有 RuleNode 的延迟反序列化字段（Value/Conditions/Constraints/ComparisonValue/Enchantments），
-    /// 彻底消除战斗和抽卡热路径上的 JsonElement.Deserialize 与 GC 分配（Top #13）。
+    /// 供 Mod 叠加 / 手动合成卡牌模板在入库前统一完成所有 RuleNode 预编译、SelectionContextRules 缓存与稀疏表压缩。
     /// </summary>
     internal static void PrecompileCardTemplateRules(CardTemplate card)
     {
@@ -299,6 +339,15 @@ public sealed class GameDatabaseLoader
             if (card.Transform.Auras != null)
                 foreach (var au in card.Transform.Auras.Values) PrecompileAura(au);
         }
+        if (card.Localization?.Tooltips != null)
+        {
+            for (int i = 0; i < card.Localization.Tooltips.Count; i++)
+            {
+                var tt = card.Localization.Tooltips[i];
+                PrecompileRuleNode(tt.TooltipCondition);
+                PrecompileRuleList(tt.Prerequisites);
+            }
+        }
         PrecompileRuleNode(card.SelectionContext?.SpawnContext);
         PrecompileRuleNode(card.SelectionRequirements);
         PrecompileRuleNode(card.SelectionCriteria);
@@ -339,9 +388,12 @@ public sealed class GameDatabaseLoader
     {
         if (node == null || depth > 24) return;
 
-        // 触发并缓存全部延迟解析字段
+        node.FinalizePrecompile();
+
         PrecompileRuleNode(node.GetValueNode(JsonOptions), depth + 1);
         PrecompileRuleNode(node.GetComparisonValueNode(JsonOptions), depth + 1);
+        PrecompileRuleNode(node.GetCurrentValueNode(JsonOptions), depth + 1);
+        PrecompileRuleNode(node.GetPreviousValueNode(JsonOptions), depth + 1);
         PrecompileRuleNode(node.GetSingleCondition(JsonOptions), depth + 1);
         var condList = node.GetConditionList(JsonOptions);
         for (int i = 0; i < condList.Count; i++)
@@ -366,6 +418,7 @@ public sealed class GameDatabaseLoader
         PrecompileRuleNode(node.SelectionContextRules, depth + 1);
         PrecompileRuleNode(node.Modifier?.Value, depth + 1);
 
+        PrecompileRuleList(node.CombinedSelectionRequirements);
         PrecompileRuleList(node.Actions);
         PrecompileRuleList(node.Triggers);
         PrecompileRuleList(node.Groups);
@@ -404,34 +457,27 @@ public sealed class GameDatabaseLoader
         return targetDbPath;
     }
 
-    private static void WalkJsonTypes(JsonElement element, HashSet<string> observed, HashSet<string> unknown)
+    /// <summary>
+    /// 诊断模式专用：基于零 DOM <see cref="Utf8JsonReader"/> 单遍扫描原始 UTF-8 JSON 中全部 <c>$type</c> 值，
+    /// 避免建 <see cref="JsonDocument"/> 树造成额外内存尖刺。
+    /// </summary>
+    private static void AuditJsonTypesUtf8(ReadOnlySpan<byte> utf8Json, HashSet<string> observed, HashSet<string> unknown)
     {
-        switch (element.ValueKind)
+        var reader = new Utf8JsonReader(utf8Json, new JsonReaderOptions
         {
-            case JsonValueKind.Object:
-                foreach (var prop in element.EnumerateObject())
+            CommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true
+        });
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("$type"u8))
+            {
+                if (reader.Read() && reader.TokenType == JsonTokenType.String)
                 {
-                    if (prop.NameEquals("$type") && prop.Value.ValueKind == JsonValueKind.String)
-                    {
-                        var typeName = prop.Value.GetString();
-                        if (!string.IsNullOrEmpty(typeName))
-                        {
-                            observed.Add(typeName);
-                            if (!RuleTypeRegistry.KnownTypes.Contains(typeName))
-                                unknown.Add(typeName);
-                        }
-                    }
-                    else
-                    {
-                        WalkJsonTypes(prop.Value, observed, unknown);
-                    }
+                    var typeName = reader.GetString();
+                    RecordTypeDiscriminator(typeName, observed, unknown);
                 }
-                break;
-
-            case JsonValueKind.Array:
-                foreach (var item in element.EnumerateArray())
-                    WalkJsonTypes(item, observed, unknown);
-                break;
+            }
         }
     }
 }

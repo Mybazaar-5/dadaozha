@@ -985,6 +985,7 @@ public static class OutOfCombatController
                 }
 
                 HashSet<CardInstance>? failedSpawnCards = null;
+                List<(CardInstance Card, AbilityDefinition Ability, RuleExecutionContext Ctx, bool ReevaluatePrerequisites)>? deferredSelfCounters = null;
                 for (int pIdx = 0; pIdx < pendingAbilities.Count; pIdx++)
                 {
                     var (card, ab, _, _, _) = pendingAbilities[pIdx];
@@ -1005,6 +1006,29 @@ public static class OutOfCombatController
 
                     var abCtx = baseCtx.WithCards(card, srcCard, tgtCard);
                     abCtx.LastAttributeChangeDelta = delta;
+
+                    // 统一 Custom_* 计数器排序保护：
+                    // 1) ConditionalPostReset（如 Bootstraps Ab[4]「Bootstraps Reset」、Tour Schedule / Treasure Map 重置）：
+                    //    跳过前置门控先核验 Trigger，延迟至同轮主效果执行完后再实时重估 Prerequisites 并重置，
+                    //    避免 Priority=Immediate 在 Priority=Medium 主效果消费前抢先扣减/清零计数；
+                    //    同时 100% 放行 Prerequisites==null 的 Reset-Before-Roll（Assembly Line / Lucky Clover / Salvage Yard / 商人骰点）。
+                    // 2) LimiterIncrement（带 Equal 0 / LessThan 上界限次兄弟的自增）：
+                    //    在触发当刻通过前置条件后延迟至同轮末尾递增，避免首次/前 N 次主效果被拦截。
+                    var counterKind = SelfCounterAbilityClassifier.Classify(card, ab, evName, isCombat: false);
+                    if (counterKind == SelfCounterAbilityKind.ConditionalPostReset)
+                    {
+                        if (!AbilityExecutor.MatchesTrigger(
+                                ab.Trigger, evName, card, player,
+                                srcCard, tgtCard, subjPlayer,
+                                attr, pVal, cVal,
+                                combatType, combatOutcome, abCtx))
+                            continue;
+
+                        deferredSelfCounters ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
+                        deferredSelfCounters.Add((card, ab, abCtx, true));
+                        continue;
+                    }
+
                     if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
                         continue;
 
@@ -1014,6 +1038,13 @@ public static class OutOfCombatController
                             attr, pVal, cVal,
                             combatType, combatOutcome, abCtx))
                         continue;
+
+                    if (counterKind == SelfCounterAbilityKind.LimiterIncrement)
+                    {
+                        deferredSelfCounters ??= new List<(CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
+                        deferredSelfCounters.Add((card, ab, abCtx, false));
+                        continue;
+                    }
 
                     var prevAbId = abCtx.ActiveExecution.AbilityId;
                     var prevAbObj = abCtx.ActiveExecution.Ability;
@@ -1035,6 +1066,36 @@ public static class OutOfCombatController
                     {
                         abCtx.ActiveExecution.AbilityId = prevAbId;
                         abCtx.ActiveExecution.Ability = prevAbObj;
+                    }
+                }
+
+                if (deferredSelfCounters != null)
+                {
+                    for (int dIdx = 0; dIdx < deferredSelfCounters.Count; dIdx++)
+                    {
+                        var (card, ab, abCtx, reevaluatePrereqs) = deferredSelfCounters[dIdx];
+                        if (card.IsDisabled) continue;
+                        if (card.IsDestroyed && evName != "TTriggerOnBeforeCardDestroyed") continue;
+                        if (reevaluatePrereqs && !ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                            continue;
+
+                        var prevAbId = abCtx.ActiveExecution.AbilityId;
+                        var prevAbObj = abCtx.ActiveExecution.Ability;
+                        abCtx.ActiveExecution.AbilityId = ab.Id;
+                        abCtx.ActiveExecution.Ability = ab;
+                        anyMutationAfterPreAura = true;
+                        try
+                        {
+                            if (AbilityExecutor.ExecuteAction(ab.Action, card, abCtx))
+                            {
+                                result.TriggeredAbilityLogs.Add($"{card.Template.InternalName}:{ab.Id}:{evName}");
+                            }
+                        }
+                        finally
+                        {
+                            abCtx.ActiveExecution.AbilityId = prevAbId;
+                            abCtx.ActiveExecution.Ability = prevAbObj;
+                        }
                     }
                 }
 

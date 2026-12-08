@@ -336,17 +336,31 @@ public sealed class AdvisorService
     }
 
     /// <summary>
-    /// 极轻量状态指纹探测（供 SSE 400ms 轮询使用，不触发任何模拟、不抢占在途分析槽位）。
+    /// O(1) 无锁状态版本探测（供 SSE 伴生推送与低频安全兜底巡检使用）：
+    /// 仅读取不可变引用与原子 StateVersion / MonsterMemory.Version，绝不抢占 session.Gate、绝不深拷贝盘面或计算 SHA-256。
     /// </summary>
-    public async Task<string> PeekQuickStateVersionAsync(string accountId, int? targetDummyHealthOverride, CancellationToken ct)
+    public Task<string> PeekQuickStateVersionAsync(string accountId, int? targetDummyHealthOverride, CancellationToken ct)
+        => Task.FromResult(PeekQuickStateVersionFast(accountId, targetDummyHealthOverride));
+
+    /// <summary>
+    /// 同步 O(1) 无锁状态版本探测（零锁、零盘面深拷贝、零野怪列表复制、零 SHA-256）。
+    /// </summary>
+    public string PeekQuickStateVersionFast(string accountId, int? targetDummyHealthOverride = null)
     {
         string normAcc = NormalizeAccountKey(accountId);
-        var snap = await CaptureRunSnapshotAsync(normAcc, targetDummyHealthOverride, includeStashDigest: false, ct);
-        if (snap == null)
+        var session = FindSessionForAccount(_sessions, normAcc);
+        if (session == null)
             return "no_run";
 
+        var handle = SessionRegistry.Get(session.Sid);
+        var run = handle?.Run;
+        if (run == null || run.PublicSummary.IsTerminal)
+            return "no_run";
+
+        long stateVer = run.StateVersion;
         long monsterRev = _monsterMemoryByAccount.TryGetValue(normAcc, out var mem) ? mem.Version : 0;
-        return $"{snap.StateFingerprint}|m{monsterRev}";
+        int dummyOverride = targetDummyHealthOverride is > 0 ? targetDummyHealthOverride.Value : 0;
+        return $"{run.RunId}|s{stateVer}|m{monsterRev}|d{dummyOverride}";
     }
 
     /// <summary>
@@ -752,6 +766,7 @@ public sealed class AdvisorService
 
     private sealed class AccountMonsterMemory
     {
+        private long _version = 1;
         public readonly object Sync = new();
         public required string RunId { get; set; }
         public required int Day { get; set; }
@@ -760,7 +775,11 @@ public sealed class AdvisorService
         public bool IsFrozen { get; set; }
         public string? EngagedEncounterTemplateId { get; set; }
         public List<CachedMonsterEntry> Entries { get; set; } = new();
-        public long Version { get; set; } = 1;
+        public long Version
+        {
+            get => Volatile.Read(ref _version);
+            set => Volatile.Write(ref _version, value);
+        }
         public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
     }
 

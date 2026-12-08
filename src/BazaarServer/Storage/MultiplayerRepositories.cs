@@ -774,21 +774,25 @@ public sealed partial class Persistence
         string SummaryBoardJson,
         DateTime AchievedAt);
 
+    private static string NormalizeLeaderboardAccountId(string? accountId)
+        => string.IsNullOrWhiteSpace(accountId) ? string.Empty : accountId.Trim().ToLowerInvariant();
+
     public void UpsertLeaderboardEntry(LeaderboardEntryRow row)
     {
+        string normAccountId = NormalizeLeaderboardAccountId(row.AccountId);
         ExecuteWrite((conn, tx) =>
         {
-            // D6-P1-11：严格按同一 board_key + LOWER(account_id) 判定首次尝试（保证昨日/他榜完赛不污染今日 daily:* 首次判定）
+            // D6-P1-11：按 board_key + 规范化 account_id（走 idx_lb_board_account_rank 索引，消除 LOWER() 全表扫）判定每日首局
             bool isFirst = row.IsFirstAttempt;
             if (isFirst && row.BoardKey.StartsWith("daily:", StringComparison.OrdinalIgnoreCase))
             {
                 using var chk = conn.CreateCommand();
                 chk.Transaction = tx;
-                chk.CommandText = "SELECT COUNT(*) FROM mode_leaderboards WHERE board_key = $bk AND LOWER(account_id) = LOWER($aid) AND run_id != $rid;";
+                chk.CommandText = "SELECT 1 FROM mode_leaderboards WHERE board_key = $bk AND account_id = $aid COLLATE NOCASE AND run_id != $rid LIMIT 1;";
                 chk.Parameters.AddWithValue("$bk", row.BoardKey);
-                chk.Parameters.AddWithValue("$aid", row.AccountId);
+                chk.Parameters.AddWithValue("$aid", normAccountId);
                 chk.Parameters.AddWithValue("$rid", row.RunId);
-                if (Convert.ToInt32(chk.ExecuteScalar()) > 0)
+                if (chk.ExecuteScalar() != null)
                     isFirst = false;
             }
 
@@ -820,7 +824,7 @@ public sealed partial class Persistence
             cmd.Parameters.AddWithValue("$bk", row.BoardKey);
             cmd.Parameters.AddWithValue("$sid", row.SeasonId);
             cmd.Parameters.AddWithValue("$mid", row.ModeId);
-            cmd.Parameters.AddWithValue("$aid", row.AccountId);
+            cmd.Parameters.AddWithValue("$aid", normAccountId);
             cmd.Parameters.AddWithValue("$u", row.Username);
             cmd.Parameters.AddWithValue("$h", row.Hero);
             cmd.Parameters.AddWithValue("$rid", row.RunId);
@@ -855,15 +859,15 @@ public sealed partial class Persistence
         {
             string where = "WHERE board_key = $bk";
             if (!string.IsNullOrWhiteSpace(heroFilter))
-                where += " AND LOWER(hero) = LOWER($hero)";
+                where += " AND hero = $hero COLLATE NOCASE";
             if (firstAttemptOnly)
                 where += " AND is_first_attempt = 1";
 
-            // D6-P1-11：按 LOWER(account_id) 窗口函数取每账号历史最高分 1 席，total 为去重账号总数
+            // 借助 idx_lb_board_account_rank / idx_lb_board_hero_rank（COLLATE NOCASE）去重计数与分区，避免 LOWER() 令索引失效
             int total;
             using (var cnt = conn.CreateCommand())
             {
-                cnt.CommandText = $"SELECT COUNT(DISTINCT LOWER(account_id)) FROM mode_leaderboards {where};";
+                cnt.CommandText = $"SELECT COUNT(DISTINCT account_id COLLATE NOCASE) FROM mode_leaderboards {where};";
                 cnt.Parameters.AddWithValue("$bk", boardKey);
                 if (!string.IsNullOrWhiteSpace(heroFilter))
                     cnt.Parameters.AddWithValue("$hero", heroFilter.Trim());
@@ -871,6 +875,9 @@ public sealed partial class Persistence
             }
 
             var items = new List<LeaderboardEntryRow>();
+            if (total == 0)
+                return (items, 0);
+
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = $"""
@@ -880,7 +887,7 @@ public sealed partial class Persistence
                                day_reached, victories, defeats, prestige, is_first_attempt,
                                mutators_json, summary_board_json, achieved_at,
                                ROW_NUMBER() OVER (
-                                   PARTITION BY LOWER(account_id)
+                                   PARTITION BY account_id COLLATE NOCASE
                                    ORDER BY score DESC, primary_metric DESC, secondary_metric DESC, elapsed_seconds ASC, achieved_at ASC, id ASC
                                ) AS rn
                         FROM mode_leaderboards
@@ -913,54 +920,78 @@ public sealed partial class Persistence
         string? heroFilter = null,
         bool firstAttemptOnly = false)
     {
-        if (string.IsNullOrWhiteSpace(accountId)) return (null, 0);
+        string normAccountId = NormalizeLeaderboardAccountId(accountId);
+        if (string.IsNullOrEmpty(normAccountId)) return (null, 0);
+
         return ExecuteRead<(LeaderboardEntryRow?, int)>(conn =>
         {
             string extraWhere = "";
             if (!string.IsNullOrWhiteSpace(heroFilter))
-                extraWhere += " AND LOWER(hero) = LOWER($hero)";
+                extraWhere += " AND hero = $hero COLLATE NOCASE";
             if (firstAttemptOnly)
                 extraWhere += " AND is_first_attempt = 1";
 
-            // D6-P1-11：myBest 与 myRank 均基于同一去重窗口 CTE，保证 myRank 与去重榜单名次 100% 一致
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = $"""
-                WITH best_per_account AS (
+            // 步骤 1：通过 idx_lb_board_account_rank / idx_lb_board_hero_rank 直接 O(log N) 取本账号历史最高分 1 席
+            LeaderboardEntryRow? best = null;
+            string bestAchievedAtRaw = "";
+            using (var bestCmd = conn.CreateCommand())
+            {
+                bestCmd.CommandText = $"""
                     SELECT id, board_key, season_id, mode_id, account_id, username, hero, run_id,
                            score, primary_metric, secondary_metric, elapsed_seconds,
                            day_reached, victories, defeats, prestige, is_first_attempt,
-                           mutators_json, summary_board_json, achieved_at,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY LOWER(account_id)
-                               ORDER BY score DESC, primary_metric DESC, secondary_metric DESC, elapsed_seconds ASC, achieved_at ASC, id ASC
-                           ) AS rn
+                           mutators_json, summary_board_json, achieved_at
                     FROM mode_leaderboards
-                    WHERE board_key = $bk{extraWhere}
-                ),
-                ordered_board AS (
-                    SELECT *,
-                           ROW_NUMBER() OVER (
-                               ORDER BY score DESC, primary_metric DESC, secondary_metric DESC, elapsed_seconds ASC, achieved_at ASC, id ASC
-                           ) AS board_rank
-                    FROM best_per_account
-                    WHERE rn = 1
-                )
-                SELECT id, board_key, season_id, mode_id, account_id, username, hero, run_id,
-                       score, primary_metric, secondary_metric, elapsed_seconds,
-                       day_reached, victories, defeats, prestige, is_first_attempt,
-                       mutators_json, summary_board_json, achieved_at, board_rank
-                FROM ordered_board
-                WHERE LOWER(account_id) = LOWER($aid)
-                LIMIT 1;
+                    WHERE board_key = $bk AND account_id = $aid COLLATE NOCASE{extraWhere}
+                    ORDER BY score DESC, primary_metric DESC, secondary_metric DESC, elapsed_seconds ASC, achieved_at ASC, id ASC
+                    LIMIT 1;
+                    """;
+                bestCmd.Parameters.AddWithValue("$bk", boardKey);
+                bestCmd.Parameters.AddWithValue("$aid", normAccountId);
+                if (!string.IsNullOrWhiteSpace(heroFilter))
+                    bestCmd.Parameters.AddWithValue("$hero", heroFilter.Trim());
+                using var r = bestCmd.ExecuteReader();
+                if (!r.Read()) return (null, 0);
+                best = ReadLeaderboardRow(r);
+                bestAchievedAtRaw = r.IsDBNull(19) ? "" : r.GetString(19);
+            }
+
+            // 步骤 2：直接统计存在严格优于 best 记录的不重复他账号数量 + 1（与去重榜单双层窗口排名 100% 数学等价，彻底消除全榜双层排序）
+            using var rankCmd = conn.CreateCommand();
+            rankCmd.CommandText = $"""
+                SELECT COUNT(DISTINCT account_id COLLATE NOCASE) + 1
+                FROM mode_leaderboards
+                WHERE board_key = $bk{extraWhere}
+                  AND account_id != $aid COLLATE NOCASE
+                  AND (
+                      score > $sc
+                      OR (score = $sc AND (
+                          primary_metric > $pm
+                          OR (primary_metric = $pm AND (
+                              secondary_metric > $sm
+                              OR (secondary_metric = $sm AND (
+                                  elapsed_seconds < $es
+                                  OR (elapsed_seconds = $es AND (
+                                      achieved_at < $at
+                                      OR (achieved_at = $at AND id < $id)
+                                  ))
+                              ))
+                          ))
+                      ))
+                  );
                 """;
-            cmd.Parameters.AddWithValue("$bk", boardKey);
-            cmd.Parameters.AddWithValue("$aid", accountId);
+            rankCmd.Parameters.AddWithValue("$bk", boardKey);
+            rankCmd.Parameters.AddWithValue("$aid", normAccountId);
+            rankCmd.Parameters.AddWithValue("$sc", best.Score);
+            rankCmd.Parameters.AddWithValue("$pm", best.PrimaryMetric);
+            rankCmd.Parameters.AddWithValue("$sm", best.SecondaryMetric);
+            rankCmd.Parameters.AddWithValue("$es", best.ElapsedSeconds);
+            rankCmd.Parameters.AddWithValue("$at", bestAchievedAtRaw);
+            rankCmd.Parameters.AddWithValue("$id", best.Id);
             if (!string.IsNullOrWhiteSpace(heroFilter))
-                cmd.Parameters.AddWithValue("$hero", heroFilter.Trim());
-            using var r = cmd.ExecuteReader();
-            if (!r.Read()) return (null, 0);
-            var best = ReadLeaderboardRow(r);
-            int rank = r.GetInt32(20);
+                rankCmd.Parameters.AddWithValue("$hero", heroFilter.Trim());
+
+            int rank = Convert.ToInt32(rankCmd.ExecuteScalar());
             return (best, rank);
         });
     }

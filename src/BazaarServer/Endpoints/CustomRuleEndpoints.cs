@@ -751,6 +751,7 @@ public static class CustomRuleEndpoints
                 }, JsonOpts, statusCode: 409);
             }
 
+            string? notifyAdvisorAccountId = null;
             try
             {
                 var handle = SessionRegistry.Get(session.Sid);
@@ -814,6 +815,7 @@ public static class CustomRuleEndpoints
                 var currentPreset = store.Get(accountId);
                 currentPreset.SelectedArchetypeMask = lockedMask;
                 store.Set(accountId, currentPreset);
+                notifyAdvisorAccountId = session.AccountId;
 
                 return Results.Json(new
                 {
@@ -826,6 +828,10 @@ public static class CustomRuleEndpoints
             finally
             {
                 try { session.Gate.Release(); } catch (ObjectDisposedException) { }
+                if (!string.IsNullOrEmpty(notifyAdvisorAccountId))
+                {
+                    try { ctx.RequestServices.GetService<BazaarServer.Advisor.AdvisorService>()?.NotifyAccountUpdated(notifyAdvisorAccountId); } catch { }
+                }
             }
         });
     }

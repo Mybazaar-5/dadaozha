@@ -14,6 +14,7 @@ using BazaarModSdk;
 using HarmonyLib;
 using TMPro;
 using UnityEngine;
+using UnityEngine.AddressableAssets;
 using UnityEngine.SceneManagement;
 using UnityEngine.Scripting;
 using UnityEngine.UI;
@@ -998,10 +999,14 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
     private static PropertyInfo _soundtrackPathProp;
     private static string _lastLoadedSoundtrackPath;
     private static float _lastSoundtrackLoadUnscaledTime = -100f;
+    private static object _pendingReleaseSoundtrack;
+    private static object _pendingReleaseSoundMgr;
+    private static float _pendingReleaseSoundtrackAt = -1f;
 
     /// <summary>
-    /// A-6 真实音频句柄保护：原版 SoundManager.LoadSoundtrack 每次调用都会 Addressables.LoadAssetAsync 且不释放旧句柄；
-    /// 当短时间内针对同一首正在播放的 SoundtrackPath 重复触发加载时直接跳过，避免重复泄漏异步句柄与重装 FMOD Bank。
+    /// A-6 + T1-2 真实音频句柄保护：原版 SoundManager.LoadSoundtrack 每次调用都会 Addressables.LoadAssetAsync 且不释放旧句柄；
+    /// 1) 短时间内针对同一首正在播放的 SoundtrackPath 重复触发加载时直接跳过；
+    /// 2) 切换至新曲目时记录旧 PlayingSoundTrackSO，待新曲异步替换生效后安全 Addressables.Release 释放旧句柄。
     /// </summary>
     private static bool SoundManagerLoadGuardPrefix(object __instance, object __0)
     {
@@ -1030,6 +1035,15 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
                 {
                     return false;
                 }
+
+                // T1-2：曲目确实切换且旧曲不是本次传入的同一资产实例，排队待新曲接管后安全释放旧 Addressables 句柄
+                if (!ReferenceEquals(curPlaying, __0) && !string.Equals(curPath, reqPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryReleasePendingSoundtrack(forceIfReplaced: true);
+                    _pendingReleaseSoundtrack = curPlaying;
+                    _pendingReleaseSoundMgr = __instance;
+                    _pendingReleaseSoundtrackAt = now + 1.5f;
+                }
             }
 
             _lastLoadedSoundtrackPath = reqPath;
@@ -1037,6 +1051,43 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("PerfOptimizerModule:L963", diagEx); }
         return true;
+    }
+
+    internal static void TryReleasePendingSoundtrack(bool forceIfReplaced)
+    {
+        object oldSo = _pendingReleaseSoundtrack;
+        if (oldSo == null) return;
+        if (!forceIfReplaced && Time.unscaledTime < _pendingReleaseSoundtrackAt) return;
+
+        object sm = _pendingReleaseSoundMgr;
+        try
+        {
+            if (sm != null)
+            {
+                object curPlaying = _soundMgrPlayingProp?.GetValue(sm) ?? _soundMgrPlayingField?.GetValue(sm);
+                // 若新曲仍在异步加载中尚未替换 PlayingSoundTrackSO，暂缓释放绝不误伤正在播放的曲目
+                if (ReferenceEquals(curPlaying, oldSo))
+                {
+                    if (Time.unscaledTime < _pendingReleaseSoundtrackAt + 8f) return;
+                    _pendingReleaseSoundtrack = null;
+                    _pendingReleaseSoundMgr = null;
+                    return;
+                }
+            }
+
+            _pendingReleaseSoundtrack = null;
+            _pendingReleaseSoundMgr = null;
+            if (oldSo is UnityEngine.Object uo && uo != null)
+            {
+                Addressables.Release(uo);
+            }
+        }
+        catch (Exception diagEx)
+        {
+            _pendingReleaseSoundtrack = null;
+            _pendingReleaseSoundMgr = null;
+            global::BazaarLauncher.Core.DiagLog.SwallowOnce("PerfOptimizerModule.ReleaseSoundtrack", diagEx);
+        }
     }
 
     private static bool AssetLoaderDoesAddressExistPrefix(string address, ref bool __result)
@@ -1250,12 +1301,46 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         return true;
     }
 
-    /// <summary>A-10：零装箱静默 TheBazaar.AppLogger.LogType.Debug (=0)，完整保留 Warning(1) / Error(2) 日志。</summary>
-    private static bool AppLoggerLogMessagePrefixGeneric<TLogType>(TLogType logType)
+    private static class AppLoggerEnumCache<TLogType>
+    {
+        public static readonly TLogType WarningValue = ResolveWarningValue();
+
+        private static TLogType ResolveWarningValue()
+        {
+            try
+            {
+                if (typeof(TLogType).IsEnum)
+                {
+                    return (TLogType)Enum.ToObject(typeof(TLogType), 1);
+                }
+            }
+            catch { }
+            return default;
+        }
+    }
+
+    private static bool IsHarmlessHighFreqAppWarning(string message)
+    {
+        if (string.IsNullOrEmpty(message)) return false;
+        return message.StartsWith("[SFXPlayer] Tried to play event with null", StringComparison.Ordinal)
+            || (message.StartsWith("[SFXPlayer] Event ", StringComparison.Ordinal) && message.IndexOf("does not exist in any loaded banks", StringComparison.Ordinal) >= 0)
+            || message.StartsWith("No projectile found for ", StringComparison.Ordinal)
+            || message.StartsWith("Cannot play reveal animations", StringComparison.Ordinal)
+            || message.StartsWith("[VOPlayer]", StringComparison.Ordinal);
+    }
+
+    /// <summary>A-10：零装箱静默生产期 TheBazaar.AppLogger.LogType.Debug (=0) 及高频无害资产/音频 Warning (=1) 同步落盘，完整保留实质 Warning 与全部 Error(2) 日志。</summary>
+    private static bool AppLoggerLogMessagePrefixGeneric<TLogType>(string message, TLogType logType)
     {
         try
         {
-            if (OptMuteVerboseAppLogger && EqualityComparer<TLogType>.Default.Equals(logType, default))
+            if (!OptMuteVerboseAppLogger) return true;
+            if (EqualityComparer<TLogType>.Default.Equals(logType, default))
+            {
+                return false;
+            }
+            if (EqualityComparer<TLogType>.Default.Equals(logType, AppLoggerEnumCache<TLogType>.WarningValue)
+                && IsHarmlessHighFreqAppWarning(message))
             {
                 return false;
             }
@@ -1461,19 +1546,138 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         MainThreadDispatcher.Enqueue(() => ApplyIncrementalGcSlice(_inCombat));
     }
 
+    private bool _hadEnteredRunScene;
+    private int _pendingLobbyDeepSweepFrames;
+
     private void OnSceneChanged(SceneChangedModEvent evt)
     {
         _inCombat = false;
         ResetDragHoverCaches();
+        bool isLobby = IsLobbySafeSceneName(evt.SceneName, evt.IsMainMenu);
+        if (!isLobby && !string.IsNullOrWhiteSpace(evt.SceneName))
+        {
+            _hadEnteredRunScene = true;
+            _pendingLobbyDeepSweepFrames = 0;
+        }
+        else if (isLobby && (_hadEnteredRunScene || IsRunSceneName(evt.PreviousSceneName)))
+        {
+            // T1-1：标记等待 GameScene 完全卸载且大厅场景稳定 2 帧后执行完整跨局大扫除
+            _pendingLobbyDeepSweepFrames = 2;
+        }
+
         // P1-43：CompatAuditPatch 已自主监听 SceneManager.activeSceneChanged 与局生命周期，此处不再耦合触发 ClearRunScopedCaches
         MainThreadDispatcher.Enqueue(() =>
         {
             ApplyIncrementalGcSlice(inCombat: false);
-            if (OptSceneIncrementalGc && evt.IsMainMenu)
+            if (OptSceneIncrementalGc && evt.IsMainMenu && _pendingLobbyDeepSweepFrames <= 0)
             {
                 RunSceneBoundaryCleanup(force: false);
             }
         });
+    }
+
+    internal void NotifySceneUnloaded(string unloadedSceneName)
+    {
+        if (IsRunSceneName(unloadedSceneName))
+        {
+            _hadEnteredRunScene = true;
+            string active = SceneManager.GetActiveScene().name ?? string.Empty;
+            if (IsLobbySafeSceneName(active, GameInspector.IsMainMenuSceneName(active)))
+            {
+                _pendingLobbyDeepSweepFrames = 2;
+            }
+        }
+    }
+
+    internal void TickPostRunLobbyDeepSweep()
+    {
+        TryReleasePendingSoundtrack(forceIfReplaced: false);
+
+        if (_pendingLobbyDeepSweepFrames <= 0) return;
+        if (_inCombat)
+        {
+            _pendingLobbyDeepSweepFrames = 0;
+            return;
+        }
+
+        string active = SceneManager.GetActiveScene().name ?? string.Empty;
+        if (!IsLobbySafeSceneName(active, GameInspector.IsMainMenuSceneName(active)))
+        {
+            // 玩家已重新进入局内场景，立即取消大扫除（严禁单局内执行 Full GC / UnloadUnusedAssets）
+            _pendingLobbyDeepSweepFrames = 0;
+            return;
+        }
+
+        // 等待 GameScene 完全卸载后再开始计 2 帧稳定窗
+        if (IsAnyRunSceneStillLoaded())
+        {
+            _pendingLobbyDeepSweepFrames = 2;
+            return;
+        }
+
+        _pendingLobbyDeepSweepFrames--;
+        if (_pendingLobbyDeepSweepFrames > 0) return;
+
+        _hadEnteredRunScene = false;
+        RunLobbyPostRunDeepSweep();
+    }
+
+    private static bool IsRunSceneName(string name) =>
+        !string.IsNullOrWhiteSpace(name)
+        && (name.IndexOf("Game", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Board", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Combat", StringComparison.OrdinalIgnoreCase) >= 0);
+
+    private static bool IsLobbySafeSceneName(string name, bool isMainMenu) =>
+        isMainMenu
+        || (!string.IsNullOrWhiteSpace(name)
+            && (name.IndexOf("HeroSelect", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("MainMenu", StringComparison.OrdinalIgnoreCase) >= 0));
+
+    private static bool IsAnyRunSceneStillLoaded()
+    {
+        int count = SceneManager.sceneCount;
+        for (int i = 0; i < count; i++)
+        {
+            Scene sc = SceneManager.GetSceneAt(i);
+            if (sc.isLoaded && IsRunSceneName(sc.name))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// T1-1 跨局回大厅安全窗完整大扫除（仅在 GameScene 彻底卸载且 HeroSelect/MainMenu 稳定 2 帧后触发，100% 零粉/黑卡风险）：
+    /// 1. 断根：AppState.Reset + 清静态回放缓存 -> Data.ResetRunData -> 清 CombatSimHandler 临时字典 -> 释放 SFXPlayer 已停实例 -> 清理自定义卡图缓存；
+    /// 2. 强回收：2×GC.Collect() + GC.WaitForPendingFinalizers()；
+    /// 3. 原生资源卸载：Resources.UnloadUnusedAssets()。
+    /// </summary>
+    private void RunLobbyPostRunDeepSweep()
+    {
+        try
+        {
+            long memBeforeMb = GC.GetTotalMemory(false) / (1024L * 1024L);
+            int releasedSfx = VanillaRuntimeHotpathPatches.PerformLobbyPostRunDeepSweep();
+            TryReleasePendingSoundtrack(forceIfReplaced: true);
+            CardTextureCache.Instance.EvictUnreferencedOnSceneChange();
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            _lastUnloadAssetsTime = Time.unscaledTime;
+            _ = Resources.UnloadUnusedAssets();
+
+            long memAfterMb = GC.GetTotalMemory(false) / (1024L * 1024L);
+            BazaarLauncherPlugin.Log?.LogInfo(
+                $"[PerfOptimizer] T1-1 跨局回大厅安全大扫除完成：托管堆 {memBeforeMb}MB → {memAfterMb}MB，释放已停 SFX 实例 {releasedSfx} 个，已触发 UnloadUnusedAssets。");
+        }
+        catch (Exception diagEx)
+        {
+            global::BazaarLauncher.Core.DiagLog.SwallowOnce("PerfOptimizerModule.RunLobbyPostRunDeepSweep", diagEx);
+        }
     }
 
     private static void ApplyIncrementalGcSlice(bool inCombat)
@@ -1629,12 +1833,19 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         private void Awake()
         {
             SceneManager.activeSceneChanged += HandleSceneChanged;
+            SceneManager.sceneUnloaded += HandleSceneUnloaded;
         }
 
         private void OnDestroy()
         {
             SceneManager.activeSceneChanged -= HandleSceneChanged;
+            SceneManager.sceneUnloaded -= HandleSceneUnloaded;
             if (_hudRoot != null) Destroy(_hudRoot);
+        }
+
+        private void HandleSceneUnloaded(Scene unloaded)
+        {
+            _owner?.NotifySceneUnloaded(unloaded.name ?? string.Empty);
         }
 
         private void HandleSceneChanged(Scene prev, Scene next)
@@ -1649,6 +1860,7 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         private void Update()
         {
             if (_owner == null) return;
+            _owner.TickPostRunLobbyDeepSweep();
             _owner.SampleFrame(Time.unscaledDeltaTime);
 
             float now = Time.unscaledTime;

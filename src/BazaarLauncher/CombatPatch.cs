@@ -217,24 +217,33 @@ internal static class CombatPatch
             _manualUiSpeed = 0f;
         }
 
-        if (_inSimulateLoop)
+        PostToMainThread(() =>
         {
-            float target = GetEffectiveTargetSpeed();
-            SyncFixedDeltaTimeForSpeed(target);
-            ApplySpeedToActiveHandler(target);
-            Modules.TimeScaleScopeManager.NotifyCombatSpeedChanged(target);
-        }
-        CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
+            if (_inSimulateLoop)
+            {
+                float target = GetEffectiveTargetSpeed();
+                SyncFixedDeltaTimeForSpeed(target);
+                if (target >= 4f && Time.timeScale > 0.01f && Time.timeScale < 0.99f)
+                {
+                    ResetFinalBlowStateToComplete();
+                    SafeRestoreNormalTimeScale();
+                }
+                ApplySpeedToActiveHandler(target);
+                Modules.TimeScaleScopeManager.NotifyCombatSpeedChanged(target);
+            }
+            CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
+        });
     }
 
     internal static void SetManualUiSpeed(float speed)
     {
-        _manualUiSpeed = speed <= 0.1f ? 0f : Mathf.Clamp(speed, 1f, 5f);
+        float clamped = speed <= 0.1f ? 0f : Mathf.Clamp(speed, 1f, 5f);
+        _manualUiSpeed = clamped;
 
         // 若玩家开启了战斗倍速记忆（RememberCombatSpeed > 0），点击战斗倍速芯片时自动持久化所选倍速
-        if (_manualUiSpeed > 0.1f && GetRememberedCombatSpeed() > 0 && BazaarLauncherPlugin.RememberCombatSpeed != null)
+        if (clamped > 0.1f && GetRememberedCombatSpeed() > 0 && BazaarLauncherPlugin.RememberCombatSpeed != null)
         {
-            int rounded = Modules.QoLDecisionCore.SanitizeRememberCombatSpeed(Mathf.RoundToInt(_manualUiSpeed));
+            int rounded = Modules.QoLDecisionCore.SanitizeRememberCombatSpeed(Mathf.RoundToInt(clamped));
             if (rounded > 0 && BazaarLauncherPlugin.RememberCombatSpeed.Value != rounded)
             {
                 BazaarLauncherPlugin.RememberCombatSpeed.Value = rounded;
@@ -242,16 +251,25 @@ internal static class CombatPatch
             }
         }
 
-        float effTarget = _inSimulateLoop ? GetEffectiveTargetSpeed() : 1f;
-        SyncFixedDeltaTimeForSpeed(effTarget);
-
-        if (_inSimulateLoop && (_speedOverride >= 4f || _manualUiSpeed >= 4f || _currentFramesLeft < 0 || _currentFramesLeft > 40))
+        // 确保 Time.fixedDeltaTime / Time.timeScale / CombatSimHandler.SetSpeed 100% 在 Unity 主线程执行
+        PostToMainThread(() =>
         {
-            float target = _speedOverride > 0.1f ? _speedOverride : GetEffectiveTargetSpeed();
-            ApplySpeedToActiveHandler(target);
-            Modules.TimeScaleScopeManager.NotifyCombatSpeedChanged(target);
-        }
-        CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
+            float effTarget = _inSimulateLoop ? GetEffectiveTargetSpeed() : 1f;
+            SyncFixedDeltaTimeForSpeed(effTarget);
+
+            if (_inSimulateLoop && (_speedOverride >= 4f || _manualUiSpeed >= 4f || _currentFramesLeft < 0 || _currentFramesLeft > 40))
+            {
+                float target = _speedOverride > 0.1f ? _speedOverride : GetEffectiveTargetSpeed();
+                if (target >= 4f && Time.timeScale > 0.01f && Time.timeScale < 0.99f)
+                {
+                    ResetFinalBlowStateToComplete();
+                    SafeRestoreNormalTimeScale();
+                }
+                ApplySpeedToActiveHandler(target);
+                Modules.TimeScaleScopeManager.NotifyCombatSpeedChanged(target);
+            }
+            CustomGameplayUI.Instance?.NotifyCombatSpeedChangedOnMain();
+        });
     }
 
     internal static float GetDisplayCombatSpeed()

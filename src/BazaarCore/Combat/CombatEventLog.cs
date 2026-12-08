@@ -281,6 +281,20 @@ public sealed class CombatTemporaryTransformRecord
     public List<string> TransformedInstanceIds { get; init; } = new();
 }
 
+/// <summary>
+/// 战斗期间发生的临时附魔变更记录（UntilEndOfCombat 新增/覆写/中途移除），
+/// 供战后 RunEngine 发射 GameSimEventCardEnchanted(IsReverted=true) 还原客户端附魔文字与卡面光效。
+/// </summary>
+public sealed class CombatTemporaryEnchantmentRecord
+{
+    public string OwnerPlayerId { get; init; } = string.Empty;
+    public string CardInstanceId { get; init; } = string.Empty;
+    /// <summary>战后应还原到的权威非战斗附魔（Hour ?? Day ?? Permanent；原本无附魔时为 null）。</summary>
+    public string? PreCombatEnchantment { get; init; }
+    /// <summary>战斗期间最后一次变更后的表层附魔（用于诊断与复核）。</summary>
+    public string? LastCombatEnchantment { get; init; }
+}
+
 /// <summary>单张卡牌战后永久同步变更明细。</summary>
 public sealed class CardPermanentSyncDelta
 {
@@ -365,6 +379,8 @@ public sealed class CombatResult
     public PostCombatPermanentSyncResult? PostCombatPermanentSyncP2 { get; set; }
     /// <summary>本场战斗中发生的 UntilEndOfCombat 临时变形清单（P1-10，供战后 RunEngine 还原客户端变形视图）。</summary>
     public List<CombatTemporaryTransformRecord> TemporaryTransforms { get; init; } = new();
+    /// <summary>本场战斗中发生的临时附魔变更清单（含 null-&gt;B、A-&gt;B 覆写及中途移除，供战后 RunEngine 发射 IsReverted=true 还原客户端视图）。</summary>
+    public List<CombatTemporaryEnchantmentRecord> TemporaryEnchantments { get; init; } = new();
     /// <summary>V14 自定义机制经由受控门面登记的战后结转操作（由 RunEngine 统一校验并同步给客户端）。</summary>
     public List<BazaarCore.Mods.PostCombatMutationOp> PostCombatOps { get; init; } = new();
     /// <summary>V14 自定义机制运行时安全诊断与熔断日志。</summary>

@@ -1748,9 +1748,26 @@ public static class RunSnapshotSerializer
             }
         }
 
-        // 2. P2-35：仅下发 SelectionSet 内的合法无主候选卡（跳过顶栏 ActiveEncounterCard），并启动清理不在 SelectionSet 中的孤儿无主卡，
-        //    防止客户端 GameStateHandler 将残留孤儿脏卡错误渲染到货架上变成不可点击的幽灵卡。
-        var activeSelectionSet = new HashSet<string>(run.SelectionSet, StringComparer.Ordinal);
+        // 2. P2-35 & Bug 2 防呆：先清洗 SelectionSet 中任何悬空、重复、已归属或误混入 ActiveEncounterCard 的脏 ID，
+        //    再清理不在有效 SelectionSet 中的孤儿无主卡，确保 GameStateSync.SelectionSet / GameSim.SelectionSet / CardDealt 三方 100% 强一致。
+        var cleanSelectionSet = new List<string>(run.SelectionSet.Count);
+        var activeSelectionSet = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string selId in run.SelectionSet)
+        {
+            if (string.IsNullOrWhiteSpace(selId)) continue;
+            if (string.Equals(selId, run.ActiveEncounterCardInstanceId, StringComparison.Ordinal))
+                continue;
+            if (run.Cards.TryGetValue(selId, out var cand) && cand.Owner == null && activeSelectionSet.Add(selId))
+            {
+                cleanSelectionSet.Add(selId);
+            }
+        }
+        if (cleanSelectionSet.Count != run.SelectionSet.Count)
+        {
+            run.SelectionSet.Clear();
+            run.SelectionSet.AddRange(cleanSelectionSet);
+        }
+
         var orphanOwnerlessIds = run.Cards.Values
             .Where(c => c.Owner == null &&
                         !string.Equals(c.InstanceId, run.ActiveEncounterCardInstanceId, StringComparison.Ordinal) &&
@@ -1762,12 +1779,9 @@ public static class RunSnapshotSerializer
             run.Cards.Remove(orphanId);
         }
 
-        var dealtIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string selId in run.SelectionSet)
+        foreach (string selId in cleanSelectionSet)
         {
-            if (string.Equals(selId, run.ActiveEncounterCardInstanceId, StringComparison.Ordinal))
-                continue;
-            if (run.Cards.TryGetValue(selId, out var cand) && cand.Owner == null && dealtIds.Add(selId))
+            if (run.Cards.TryGetValue(selId, out var cand))
             {
                 events.Add(new GameSimEventCardDealt(cand.InstanceId, cand.TemplateId.ToString(), cand.Type));
             }

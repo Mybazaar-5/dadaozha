@@ -162,10 +162,11 @@ public static class HubPresetLoader
     }
 
     /// <summary>
-    /// 精确判定地址是否为默认本机单机托管端点（回环主机 127.0.0.1 / localhost / ::1 且端口为 8080 且路径为空或 /）。
+    /// 精确判定地址是否为本机单机托管端点（回环主机 127.0.0.1 / localhost / ::1 且路径为空或 /，
+    /// 且端口为默认 8080、自动避让候选池 [18080, 28080, 18081..18099] 或当前托管生效端口）。
     /// 注意：不误抢占 127.0.0.1:9090 等玩家自定义本机端口。
     /// </summary>
-    public static bool IsLocalStandaloneEndpoint(string? normalizedUrl)
+    public static bool IsLocalStandaloneEndpoint(string? normalizedUrl, int? activeStandalonePort = null)
     {
         if (string.IsNullOrWhiteSpace(normalizedUrl))
             return false;
@@ -182,7 +183,10 @@ public static class HubPresetLoader
         if (!isLoopback)
             return false;
 
-        if (uri.Port != 8080)
+        int runtimeActivePort = activeStandalonePort ?? StandaloneServerHost.CurrentActiveStandalonePort;
+        bool portMatched = StandaloneServerHost.IsStandaloneCandidatePort(uri.Port) ||
+                           (runtimeActivePort > 0 && uri.Port == runtimeActivePort);
+        if (!portMatched)
             return false;
 
         string path = uri.AbsolutePath.TrimEnd('/');

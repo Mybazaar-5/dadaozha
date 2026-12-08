@@ -104,9 +104,9 @@ public sealed class LauncherConfigSnapshot
             : PlayerNameFileValue.Trim();
 
     /// <summary>
-    /// 推断当前对应的服务器模式（优先匹配本机 8080 单机回环，彻底杜绝远程预设碰撞）。
+    /// 推断当前对应的服务器模式（优先匹配本机单机回环及自动避让端口，彻底杜绝远程预设碰撞）。
     /// </summary>
-    public ServerMode InferServerMode(HubPresetConfig? preset = null)
+    public ServerMode InferServerMode(HubPresetConfig? preset = null, int? activeStandalonePort = null)
     {
         if (!Enabled)
         {
@@ -114,7 +114,7 @@ public sealed class LauncherConfigSnapshot
         }
 
         string normalized = LauncherConfigService.NormalizeServerUrl(ServerBase);
-        if (string.IsNullOrEmpty(normalized) || HubPresetLoader.IsLocalStandaloneEndpoint(normalized))
+        if (string.IsNullOrEmpty(normalized) || HubPresetLoader.IsLocalStandaloneEndpoint(normalized, activeStandalonePort))
         {
             return ServerMode.LocalStandalone;
         }
@@ -167,7 +167,7 @@ public sealed class ServerProbeResult
 /// </summary>
 public static class LauncherConstants
 {
-    private const string FallbackHubVersion = "15.9.1";
+    private const string FallbackHubVersion = "15.9.2";
 
     /// <summary>
     /// 启动器版本号（D7-P1-01：动态读取根级 Directory.Build.props 注入的 AssemblyInformationalVersion）。

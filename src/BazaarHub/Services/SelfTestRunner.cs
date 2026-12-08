@@ -24,7 +24,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 15 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 17 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -60,6 +60,8 @@ public static class SelfTestRunner
             await RunCase("13. [D7-P2-02] PrivacyRedaction 诊断导出隐私脱敏（MachineName/UserName/Token/路径/URL凭证）", () => TestDiagnosticsPrivacyRedactionAsync(sandboxRoot));
             await RunCase("14. [D7-P2-05] AtomicFileWriter 唯一随机临时文件名 + 异常自动清理 + 原子落盘", () => TestAtomicFileWriterAsync(sandboxRoot));
             await RunCase("15. [V15.5.1] StandaloneServerHost 本地原版运行资产自动提取（4 DLL + GameData.db.zip 解压 + 语言包 + 幂等与缺目录阻断）", () => TestVanillaAssetAutoProvisioningAsync(sandboxRoot));
+            await RunCase("16. [#108] StandaloneServerHost 本地端口冲突自动避让 + 候选池/OS兜底 + 避让回环配置识别", () => TestStandalonePortAutoFallbackAsync(sandboxRoot));
+            await RunCase("17. StandaloneServerHost 提前退出诊断（.NET 0x80008096 识别 + stderr 摘要 + 正确日志页指引）", () => TestStandalonePrematureExitDiagnosticsAsync());
         }
         finally
         {
@@ -1042,15 +1044,21 @@ CustomRuleJsonHash = abcdef123456
 
     private static async Task TestStandaloneHostHealthzAndJobObjectAsync()
     {
-        // 1. /healthz 专属 JSON 指纹校验
+        // 1. /healthz 与 /api/ping 专属 JSON 指纹校验
         Assert(StandaloneServerHost.IsBazaarHealthzPayload("""{"ok":true,"loadedCards":1200,"ghostBoards":50}"""),
             "真实 BazaarServer /healthz 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"15.9.2","activeRuns":0,"uptimeSec":42}"""),
+            "真实 BazaarServer /api/ping 指纹应通过校验");
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
+            "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"15.9.2"}"""),
+            "ok=false 的 /api/ping 必须被拒绝");
 
-        // 2. 模拟端口被第三方非 BazaarServer 程序占用：EnsureStartedAsync 必须明确阻断而非误复用
+        // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
         int occupiedPort = GetFreeTcpPort();
         using var alienListener = new HttpListener();
         alienListener.Prefixes.Add($"http://127.0.0.1:{occupiedPort}/");
@@ -1071,8 +1079,8 @@ CustomRuleJsonHash = abcdef123456
         try
         {
             using var host = new StandaloneServerHost();
-            var (ready, msg) = await host.EnsureStartedAsync(occupiedPort);
-            Assert(!ready, "第三方占端口时 EnsureStartedAsync 绝不可误报就绪");
+            var (ready, msg) = await host.EnsureStartedAsync(occupiedPort, allowPortFallback: false);
+            Assert(!ready, "第三方占端口且禁用避让时 EnsureStartedAsync 绝不可误报就绪");
             Assert(msg.Contains("占用", StringComparison.Ordinal), $"冲突提示应明确指出端口占用：{msg}");
         }
         finally
@@ -1088,7 +1096,7 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "15.9.1", $"HubVersion 应动态读取根级 Directory.Build.props 为 15.9.1，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "15.9.2", $"HubVersion 应动态读取根级 Directory.Build.props 为 15.9.2，实际：{LauncherConstants.HubVersion}");
         string casDir = Path.Combine(sandboxRoot, LauncherConstants.ModCacheRelativeDir, "assets");
         string normalized = casDir.Replace('/', '\\');
         Assert(normalized.EndsWith(@"BepInEx\config\BazaarModCache\assets", StringComparison.OrdinalIgnoreCase),
@@ -1374,6 +1382,147 @@ CustomRuleJsonHash = abcdef123456
         var resFail = StandaloneServerHost.EnsureVanillaRuntimeAssets(brokenSrv, brokenData, emptyGame, fakeLocalLow);
         Assert(!resFail.Ready, "缺少 BazaarGameShared.dll 时应明确返回 Ready=false");
         Assert(resFail.Message.Contains("BazaarGameShared.dll", StringComparison.Ordinal), $"报错信息应点名 BazaarGameShared.dll，实际：{resFail.Message}");
+
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestStandalonePortAutoFallbackAsync(string sandboxRoot)
+    {
+        // 1. 用临时 TcpListener 占住模拟首选端口与候选池首个端口，验证自动避让选出下一个可用端口
+        using var preferredBlocker = new TcpListener(IPAddress.Loopback, 0);
+        preferredBlocker.Start();
+        int preferredPort = ((IPEndPoint)preferredBlocker.LocalEndpoint).Port;
+
+        using var cand1Blocker = new TcpListener(IPAddress.Loopback, 0);
+        cand1Blocker.Start();
+        int cand1Port = ((IPEndPoint)cand1Blocker.LocalEndpoint).Port;
+
+        int cand2Port = GetFreeTcpPort();
+        while (cand2Port == preferredPort || cand2Port == cand1Port)
+        {
+            cand2Port = GetFreeTcpPort();
+        }
+
+        var resFallback = await StandaloneServerHost.ResolveAvailablePortAsync(
+            preferredPort: preferredPort,
+            fallbackCandidates: new[] { cand1Port, cand2Port },
+            allowAutoFallback: true);
+        Assert(resFallback.Success, $"首选端口被占时自动避让应成功：{resFallback.Message}");
+        Assert(!resFallback.ReusedExistingBazaar, "避让到空闲候选端口时不应标记为复用旧服务");
+        Assert(resFallback.FellBackFromPreferred, "避让后应标记 FellBackFromPreferred=true");
+        Assert(resFallback.SelectedPort == cand2Port, $"应跳过已占用的 {cand1Port} 并选中 {cand2Port}，实际：{resFallback.SelectedPort}");
+
+        // 2. 占满全部候选池时，应自动退回 OS 分配的全新空闲回环端口
+        using var cand2Blocker = new TcpListener(IPAddress.Loopback, 0);
+        cand2Blocker.Start();
+        int occupiedCand2 = ((IPEndPoint)cand2Blocker.LocalEndpoint).Port;
+        var resOsFallback = await StandaloneServerHost.ResolveAvailablePortAsync(
+            preferredPort: preferredPort,
+            fallbackCandidates: new[] { cand1Port, occupiedCand2 },
+            allowAutoFallback: true);
+        Assert(resOsFallback.Success && resOsFallback.FellBackFromPreferred, "候选池全满时应成功退回 OS 随机空闲端口");
+        Assert(resOsFallback.SelectedPort > 0
+               && resOsFallback.SelectedPort != preferredPort
+               && resOsFallback.SelectedPort != cand1Port
+               && resOsFallback.SelectedPort != occupiedCand2,
+            $"OS 兜底端口必须避开所有已占端口，实际：{resOsFallback.SelectedPort}");
+
+        // 3. 首选端口上若已有健康 BazaarServer（/api/ping 专属指纹通过），应直接复用而不避让
+        int mockBazaarPort = GetFreeTcpPort();
+        using var mockBazaarListener = new HttpListener();
+        mockBazaarListener.Prefixes.Add($"http://127.0.0.1:{mockBazaarPort}/");
+        mockBazaarListener.Start();
+        using var mockCts = new CancellationTokenSource();
+        Task mockLoop = Task.Run(async () =>
+        {
+            while (!mockCts.IsCancellationRequested)
+            {
+                try
+                {
+                    var ctx = await mockBazaarListener.GetContextAsync();
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"15.9.2","activeRuns":1,"uptimeSec":10}""");
+                    await WriteResponseAsync(ctx, 200, "application/json", payload);
+                }
+                catch { break; }
+            }
+        });
+        try
+        {
+            var resReuse = await StandaloneServerHost.ResolveAvailablePortAsync(
+                preferredPort: mockBazaarPort,
+                fallbackCandidates: new[] { cand2Port },
+                allowAutoFallback: true);
+            Assert(resReuse.Success && resReuse.ReusedExistingBazaar && !resReuse.FellBackFromPreferred && resReuse.SelectedPort == mockBazaarPort,
+                $"已有健康 BazaarServer 时应直接复用 {mockBazaarPort}，实际：{resReuse}");
+        }
+        finally
+        {
+            mockCts.Cancel();
+            mockBazaarListener.Stop();
+            try { await mockLoop; } catch { }
+        }
+
+        // 4. 避让后的单机配置读写与 ServerMode 反解析校验（兼顾原 9090 边界与回环预设防碰撞不变量）
+        var emptyPreset = HubPresetConfig.Empty;
+        Assert(new LauncherConfigSnapshot { Enabled = true, ServerBase = "http://127.0.0.1:18080" }.InferServerMode(emptyPreset) == ServerMode.LocalStandalone,
+            "127.0.0.1:18080 应识别为 LocalStandalone");
+        Assert(new LauncherConfigSnapshot { Enabled = true, ServerBase = "http://127.0.0.1:28080" }.InferServerMode(emptyPreset) == ServerMode.LocalStandalone,
+            "127.0.0.1:28080 应识别为 LocalStandalone");
+        Assert(new LauncherConfigSnapshot { Enabled = true, ServerBase = "http://localhost:18085/" }.InferServerMode(emptyPreset) == ServerMode.LocalStandalone,
+            "localhost:18085 应识别为 LocalStandalone");
+        Assert(new LauncherConfigSnapshot { Enabled = true, ServerBase = $"http://127.0.0.1:{resOsFallback.SelectedPort}" }.InferServerMode(emptyPreset, resOsFallback.SelectedPort) == ServerMode.LocalStandalone,
+            "当前托管 OS 随机避让端口应识别为 LocalStandalone");
+        Assert(new LauncherConfigSnapshot { Enabled = true, ServerBase = "http://127.0.0.1:9090" }.InferServerMode(emptyPreset) == ServerMode.CustomServer,
+            "自定义回环端口 9090 仍须识别为 CustomServer");
+        Assert(!HubPresetLoader.Parse("""{"defaultRemote":{"name":"Loopback","url":"http://127.0.0.1:18080"}}""").HasPresetRemote,
+            "回环地址 18080 预设仍须被 HubPresetLoader 强制拒收");
+
+        string fakeGameDir = Path.Combine(sandboxRoot, "port_fallback_game");
+        Directory.CreateDirectory(Path.Combine(fakeGameDir, "BepInEx", "config"));
+        var cfgService = new LauncherConfigService();
+        cfgService.ApplyServerAndPlayerSettings(
+            fakeGameDir,
+            ServerMode.LocalStandalone,
+            customServerUrl: null,
+            playerName: "PortTester",
+            localStandaloneBaseUrl: "http://127.0.0.1:18080");
+        LauncherConfigSnapshot readBack = cfgService.ReadSnapshot(fakeGameDir, emptyPreset);
+        Assert(readBack.ServerBase == "http://127.0.0.1:18080", $"写入避让单机地址应为 http://127.0.0.1:18080，实际：{readBack.ServerBase}");
+        Assert(readBack.InferServerMode(emptyPreset) == ServerMode.LocalStandalone, "避让地址反解析必须为 LocalStandalone");
+    }
+
+    private static Task TestStandalonePrematureExitDiagnosticsAsync()
+    {
+        // 1. 0x80008096 (-2147450730) 缺框架退出码必须翻译成清晰可执行的中文诊断
+        string msgFrameworkMissing = StandaloneServerHost.FormatPrematureExitMessage(
+            unchecked((int)0x80008096),
+            new[]
+            {
+                "You must install or update .NET to run this application.",
+                "Framework: 'Microsoft.AspNetCore.App', version '8.0.0' (x64) was not found."
+            });
+        Assert(msgFrameworkMissing.Contains("0x80008096", StringComparison.Ordinal), "必须包含十六进制错误码 0x80008096");
+        Assert(msgFrameworkMissing.Contains("ASP.NET Core 8.0 Runtime", StringComparison.Ordinal), "必须提示 ASP.NET Core 8.0 Runtime");
+        Assert(msgFrameworkMissing.Contains("自检与诊断日志", StringComparison.Ordinal), "必须指向左侧「自检与诊断日志」页");
+        Assert(!msgFrameworkMissing.Contains("上方日志", StringComparison.Ordinal), "不应保留误导性的「上方日志」措辞");
+        Assert(msgFrameworkMissing.Contains("Microsoft.AspNetCore.App", StringComparison.Ordinal), "必须附上捕获到的 stderr 摘要");
+
+        // 2. 0x80008083 (-2147450749) hostfxr/corehost 缺失同样识别为运行库受损/缺失
+        string msgHostMissing = StandaloneServerHost.FormatPrematureExitMessage(unchecked((int)0x80008083));
+        Assert(msgHostMissing.Contains("0x80008083", StringComparison.Ordinal), "必须包含 0x80008083");
+        Assert(msgHostMissing.Contains("杀毒软件", StringComparison.Ordinal), "必须提示排查杀软误删或未完整解压");
+
+        // 3. 常规非零退出码只保留最多最后 3 行 stderr 摘要并做单行截断
+        string veryLongLine = new string('E', 240);
+        string msgGeneric = StandaloneServerHost.FormatPrematureExitMessage(
+            1,
+            new[] { "line-1-old", "line-2-kept", "line-3-kept", veryLongLine });
+        Assert(msgGeneric.Contains("退出码 1 / 0x00000001", StringComparison.Ordinal), "必须显示十进制与十六进制退出码");
+        Assert(msgGeneric.Contains("自检与诊断日志", StringComparison.Ordinal), "必须指向「自检与诊断日志」页");
+        Assert(!msgGeneric.Contains("line-1-old", StringComparison.Ordinal), "超过 3 行时应仅保留最后 3 行");
+        Assert(msgGeneric.Contains("line-2-kept", StringComparison.Ordinal) && msgGeneric.Contains("line-3-kept", StringComparison.Ordinal),
+            "应保留最后 3 行中的有效行");
+        Assert(msgGeneric.Contains("...", StringComparison.Ordinal), "超长 stderr 行应截断并附加省略号");
 
         return Task.CompletedTask;
     }

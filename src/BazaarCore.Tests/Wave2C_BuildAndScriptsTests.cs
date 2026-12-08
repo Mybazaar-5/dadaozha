@@ -21,17 +21,17 @@ public sealed class Wave2C_BuildAndScriptsTests
         Assert.True(File.Exists(propsPath), $"缺少根级 Directory.Build.props：{propsPath}");
 
         string propsXml = File.ReadAllText(propsPath, Encoding.UTF8);
-        Assert.Contains("<Version>15.9.1</Version>", propsXml, StringComparison.Ordinal);
+        Assert.Contains("<Version>15.9.2</Version>", propsXml, StringComparison.Ordinal);
         Assert.Contains("<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>", propsXml, StringComparison.Ordinal);
 
-        // 校验当前已编译加载的 BazaarCore 与 BazaarServer 程序集 InformationalVersion 均为精确 15.9.1（无 +gitsha）
+        // 校验当前已编译加载的 BazaarCore 与 BazaarServer 程序集 InformationalVersion 均为精确 15.9.2（无 +gitsha）
         string? coreVer = typeof(BazaarCore.Models.CustomRunRuleSet).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
         string? srvVer = typeof(BazaarServer.Mods.ClientUpdateEndpoints).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
 
-        Assert.Equal("15.9.1", coreVer);
-        Assert.Equal("15.9.1", srvVer);
+        Assert.Equal("15.9.2", coreVer);
+        Assert.Equal("15.9.2", srvVer);
 
         // BazaarHub.csproj 与 BazaarModSdk.csproj 不应保留重复 <Version>
         Assert.DoesNotContain("<Version>", File.ReadAllText(Path.Combine(repoRoot, "src", "BazaarHub", "BazaarHub.csproj")), StringComparison.OrdinalIgnoreCase);
@@ -125,6 +125,19 @@ Ensure-ClientPluginInstalled -TargetGameDir '{gameDir.Replace("'", "''")}' -Repo
         Assert.Contains("Directory.Build.props", syncText, StringComparison.Ordinal);
         Assert.Contains("deploy-linux.sh", syncText, StringComparison.Ordinal);
         Assert.Contains("managedSyncPrefixes", syncText, StringComparison.OrdinalIgnoreCase);
+
+        // 4. Windows 端 BazaarHub 与 BazaarServer 打包必须锁定自包含（--self-contained true），避免裸机玩家报缺 .NET 8 / ASP.NET Core 运行库
+        Assert.Contains("dotnet publish $hubProj -c Release -r win-x64 --self-contained true", syncText, StringComparison.Ordinal);
+        Assert.Contains("dotnet publish $srvProj -c Release -r win-x64 --self-contained true", syncText, StringComparison.Ordinal);
+        Assert.Contains("dotnet publish $srvProj -c Release -r linux-x64 --self-contained false", syncText, StringComparison.Ordinal);
+
+        string pkgPyPath = Path.Combine(repoRoot, ".agents", "skills", "bazaar-release-pipeline", "scripts", "bump_and_package.py");
+        if (File.Exists(pkgPyPath))
+        {
+            string pkgPy = File.ReadAllText(pkgPyPath, Encoding.UTF8);
+            Assert.Contains("\"-r\", \"win-x64\", \"--self-contained\", \"true\"", pkgPy, StringComparison.Ordinal);
+            Assert.Contains("\"-r\", \"linux-x64\", \"--self-contained\", \"false\"", pkgPy, StringComparison.Ordinal);
+        }
     }
 
     private static (int ExitCode, string StdOut, string StdErr) RunPowerShell(string script)

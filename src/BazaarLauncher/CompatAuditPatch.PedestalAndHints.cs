@@ -5178,6 +5178,11 @@ internal static partial class CompatAuditPatch
                     && prevSynced.Hidden.SetEquals(enchAddedHidden);
                 if (!unchanged)
                 {
+                    // T2-1：与 _cardTagSyncStamps 对齐的 256 单局上限，防止无尽/长局中无界累积历史卡牌动态附魔标签集合
+                    if (_enchDynamicSyncedTags.Count >= 256 && !hasPrev)
+                    {
+                        _enchDynamicSyncedTags.Clear();
+                    }
                     _enchDynamicSyncedTags[iid] = (new HashSet<ECardTag>(enchAddedTags), new HashSet<EHiddenTag>(enchAddedHidden));
                 }
             }

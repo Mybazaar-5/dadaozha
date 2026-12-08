@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -186,11 +187,16 @@ internal static class TimeScaleScopeManager
 
     private static readonly object _guardLock = new();
     private static readonly Dictionary<int, float> _activeNetGuards = new();
+    private static readonly List<int> _expiredGuardScratch = new(4);
+    private static volatile int _activeNetGuardCount;
     private static int _nextGuardToken;
-    private static float _netGuardGraceUntil;
+    private static volatile float _netGuardGraceUntil;
 
     private static readonly Dictionary<int, float> _activeVisualScopes = new();
+    private static readonly List<int> _expiredVisualScratch = new(4);
+    private static volatile int _activeVisualScopeCount;
     private static int _nextVisualToken;
+    private static float _nextPickerSelfHealTime;
 
     private static volatile bool _inCombatScope;
     private static volatile bool _inNewDayTransition;
@@ -320,6 +326,7 @@ internal static class TimeScaleScopeManager
         lock (_guardLock)
         {
             _activeNetGuards[token] = expiresAt;
+            _activeNetGuardCount = _activeNetGuards.Count;
         }
         if (_appliedOutOfCombatBoost)
         {
@@ -335,6 +342,7 @@ internal static class TimeScaleScopeManager
         lock (_guardLock)
         {
             _activeNetGuards.Remove(token);
+            _activeNetGuardCount = _activeNetGuards.Count;
             if (graceSeconds > 0f)
             {
                 float until = now + graceSeconds;
@@ -345,23 +353,28 @@ internal static class TimeScaleScopeManager
 
     internal static bool HasActiveNetGuard(float nowRealtime)
     {
+        // 无活跃保护锁且宽限期已过时无锁秒退，消除每帧锁竞争
+        if (_activeNetGuardCount == 0 && nowRealtime >= _netGuardGraceUntil)
+        {
+            return false;
+        }
         lock (_guardLock)
         {
             if (_activeNetGuards.Count > 0)
             {
-                List<int> expired = null;
+                _expiredGuardScratch.Clear();
                 foreach (var kv in _activeNetGuards)
                 {
                     if (nowRealtime >= kv.Value)
                     {
-                        expired ??= new List<int>(4);
-                        expired.Add(kv.Key);
+                        _expiredGuardScratch.Add(kv.Key);
                     }
                 }
-                if (expired != null)
+                for (int i = 0; i < _expiredGuardScratch.Count; i++)
                 {
-                    for (int i = 0; i < expired.Count; i++) _activeNetGuards.Remove(expired[i]);
+                    _activeNetGuards.Remove(_expiredGuardScratch[i]);
                 }
+                _activeNetGuardCount = _activeNetGuards.Count;
             }
             if (_activeNetGuards.Count > 0) return true;
             return nowRealtime < _netGuardGraceUntil;
@@ -375,6 +388,7 @@ internal static class TimeScaleScopeManager
         lock (_guardLock)
         {
             _activeVisualScopes[token] = expiresAt;
+            _activeVisualScopeCount = _activeVisualScopes.Count;
         }
         return token;
     }
@@ -385,27 +399,33 @@ internal static class TimeScaleScopeManager
         lock (_guardLock)
         {
             _activeVisualScopes.Remove(token);
+            _activeVisualScopeCount = _activeVisualScopes.Count;
         }
     }
 
     internal static bool HasActiveVisualScope(float nowRealtime)
     {
+        if (_activeVisualScopeCount == 0) return false;
         lock (_guardLock)
         {
-            if (_activeVisualScopes.Count == 0) return false;
-            List<int> expired = null;
+            if (_activeVisualScopes.Count == 0)
+            {
+                _activeVisualScopeCount = 0;
+                return false;
+            }
+            _expiredVisualScratch.Clear();
             foreach (var kv in _activeVisualScopes)
             {
                 if (nowRealtime >= kv.Value)
                 {
-                    expired ??= new List<int>(4);
-                    expired.Add(kv.Key);
+                    _expiredVisualScratch.Add(kv.Key);
                 }
             }
-            if (expired != null)
+            for (int i = 0; i < _expiredVisualScratch.Count; i++)
             {
-                for (int i = 0; i < expired.Count; i++) _activeVisualScopes.Remove(expired[i]);
+                _activeVisualScopes.Remove(_expiredVisualScratch[i]);
             }
+            _activeVisualScopeCount = _activeVisualScopes.Count;
             return _activeVisualScopes.Count > 0;
         }
     }
@@ -417,8 +437,12 @@ internal static class TimeScaleScopeManager
     {
         float now = Time.realtimeSinceStartup;
 
-        // 1. Encounter Picker 残留超过 2 秒自动安全复位自愈（独立于倍速值，保证任何情况下零卡死）
-        owner?.TickEncounterPickerSelfHeal(now, ref _pickerStuckSince, _lastPickerInstanceRef, PickerStuckResetThresholdSec);
+        // 1. Encounter Picker 残留超过 2 秒自动安全复位自愈（独立于倍速值，降频至 0.15s 消除每帧反射与字符串探测）
+        if (now >= _nextPickerSelfHealTime)
+        {
+            _nextPickerSelfHealTime = now + 0.15f;
+            owner?.TickEncounterPickerSelfHeal(now, ref _pickerStuckSince, _lastPickerInstanceRef, PickerStuckResetThresholdSec);
+        }
 
         // 2. 战斗中完全交由 CombatPatch 控制，绝不干预 Time.timeScale
         if (_inCombatScope)
@@ -581,11 +605,14 @@ internal static class TimeScaleScopeManager
         _inCombatScope = false;
         _inNewDayTransition = false;
         _pickerStuckSince = -1f;
+        _nextPickerSelfHealTime = 0f;
         _lastPickerInstanceRef = null;
         lock (_guardLock)
         {
             _activeNetGuards.Clear();
+            _activeNetGuardCount = 0;
             _activeVisualScopes.Clear();
+            _activeVisualScopeCount = 0;
             _netGuardGraceUntil = 0f;
         }
         RestoreOutOfCombatTimeScaleNow(restoreFixedDelta: true);
@@ -694,6 +721,29 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static Type _fightMenuDialogType;
     private static MethodInfo _fightMenuIsInOptionMethod;
     private static WeakReference<object> _lastFightMenuRef;
+
+    // ── 热路径零装箱编译委托 + 复用缓冲（避免每帧 GetValue 装箱与数组分配）──
+    private static Func<object> _getGsmInstance;
+    private static Func<object, bool> _getGsmGamePaused;
+    private static Func<bool> _getSceneLoaderIsTransitioning;
+    private static Func<bool> _getAppWaitingServer;
+    private static Func<bool> _getAppSimProcessing;
+    private static Func<bool> _getCardAnyDragging;
+    private static Func<object> _getDataTooltipParent;
+    private static Func<object> _getDataNewDayTransition;
+    private static Func<object, bool> _getBmAllowInteraction;
+    private static Func<object, bool> _getBmStorageMoving;
+    private static Func<object, bool> _getBmIsCarpetUnrolling;
+    private static Func<object, object> _getBmBoardStatePresentation;
+    private static Func<object, bool> _getBspIsUpdating;
+    private static Func<object, bool> _getNewDayIsActive;
+    private static Func<bool> _getPickerAnimComplete;
+    private static Func<bool> _getPickerIsExiting;
+
+    private readonly List<Animator> _animatorScanScratch = new(16);
+    private Component[] _cachedDirectors = Array.Empty<Component>();
+    private int _cachedDirectorsBspId;
+    private float _nextDirectorsScanTime;
 
     // VOIdleHandler
     private static Type _voIdleHandlerType;
@@ -804,18 +854,28 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private sealed class QoLRuntimeTicker : MonoBehaviour
     {
         internal QoLConvenienceModule Owner;
+        private ModuleHost _boundHost;
+        private QoLConvenienceModule _boundOwner;
+        private ModuleHost.GuardedInvoker _tickInvoker;
 
         private void Update()
         {
-            if (Owner == null) return;
+            var owner = Owner;
+            if (owner == null) return;
             var host = BazaarLauncherPlugin.Host;
             if (host != null)
             {
-                host.InvokeGuarded(Owner.Manifest.Id, "Tick", Owner.OnMainThreadTick);
+                if (_tickInvoker == null || !ReferenceEquals(_boundHost, host) || !ReferenceEquals(_boundOwner, owner))
+                {
+                    _boundHost = host;
+                    _boundOwner = owner;
+                    _tickInvoker = host.CreateGuardedInvoker(owner.Manifest.Id, "Tick", owner.OnMainThreadTick);
+                }
+                _tickInvoker.Invoke();
             }
             else
             {
-                try { Owner.OnMainThreadTick(); }
+                try { owner.OnMainThreadTick(); }
                 catch (Exception ex) { DiagLog.SwallowOnce("QoLRuntimeTicker.Update", ex); }
             }
         }
@@ -902,6 +962,9 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     {
         TimeScaleScopeManager.SetNewDayTransitionActive(false);
         TimeScaleScopeManager.RestoreOutOfCombatTimeScaleNow(restoreFixedDelta: true);
+        _cachedDirectors = Array.Empty<Component>();
+        _cachedDirectorsBspId = 0;
+        _nextDirectorsScanTime = 0f;
         _quickSurrenderConfirmArmed = false;
         _pveReplayReady = false;
         _pveReplayUserCancelled = false;
@@ -973,12 +1036,15 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         {
             _gsmInstanceProp ??= _gameServiceManagerType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
             _gsmGamePausedProp ??= _gameServiceManagerType.GetProperty("GamePaused", anyInst);
+            _getGsmInstance ??= CompileStaticObjGetter(_gsmInstanceProp);
+            _getGsmGamePaused ??= CompileInstBoolGetter(_gameServiceManagerType, _gsmGamePausedProp);
         }
 
         _sceneLoaderType ??= GameInspector.FindTypeSafe("SceneLoader");
         if (_sceneLoaderType != null)
         {
             _sceneLoaderIsTransitioningProp ??= _sceneLoaderType.GetProperty("IsTransitioning", anyStatic);
+            _getSceneLoaderIsTransitioning ??= CompileStaticBoolGetter(_sceneLoaderIsTransitioningProp);
         }
 
         _appStateType ??= GameInspector.FindTypeSafe("TheBazaar.AppState");
@@ -986,12 +1052,15 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         {
             _appWaitingServerProp ??= _appStateType.GetProperty("IsWaitingForServerResponse", anyStatic);
             _appSimProcessingProp ??= _appStateType.GetProperty("SimHandlersProcessing", anyStatic);
+            _getAppWaitingServer ??= CompileStaticBoolGetter(_appWaitingServerProp);
+            _getAppSimProcessing ??= CompileStaticBoolGetter(_appSimProcessingProp);
         }
 
         _cardControllerType ??= GameInspector.FindTypeSafe("CardController");
         if (_cardControllerType != null)
         {
             _cardAnyDraggingProp ??= _cardControllerType.GetProperty("IsAnyCardDragging", anyStatic);
+            _getCardAnyDragging ??= CompileStaticBoolGetter(_cardAnyDraggingProp);
             _cardShowMethod ??= _cardControllerType.GetMethod("ShowCard", anyInst, null, new[] { typeof(bool) }, null);
             _cardSetDestroyPosMethod ??= _cardControllerType.GetMethod("SetCardDestroyPosition", anyInst, null, Type.EmptyTypes, null);
             _cardAnimatorProp ??= _cardControllerType.GetProperty("Animator", anyInst);
@@ -1003,6 +1072,8 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             _dataTooltipParentProp ??= _dataType.GetProperty("TooltipParentComponent", anyStatic);
             _dataNewDayTransitionProp ??= _dataType.GetProperty("NewDayTransitionController", anyStatic);
             _dataSequenceProcessorProp ??= _dataType.GetProperty("SequenceProcessor", anyStatic);
+            _getDataTooltipParent ??= CompileStaticObjGetter(_dataTooltipParentProp);
+            _getDataNewDayTransition ??= CompileStaticObjGetter(_dataNewDayTransitionProp);
         }
 
         var seqProcType = GameInspector.FindTypeSafe("TheBazaar.SequenceFramework.SequenceProcessor");
@@ -1030,18 +1101,25 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             _bmHasCardsToRevealMethod ??= _boardManagerType.GetMethod("HasCardsToReveal", anyInst, null, Type.EmptyTypes, null);
             _bmIsBoardPresentationReadyMethod ??= _boardManagerType.GetMethod("IsBoardPresentationReady", anyInst, null, Type.EmptyTypes, null);
             _bmOnContinueClickedMethod ??= _boardManagerType.GetMethod("OnBoardRecapReplayButtonsContinueClicked", anyInst, null, Type.EmptyTypes, null);
+
+            _getBmAllowInteraction ??= CompileInstBoolGetter(_boardManagerType, _bmAllowInteractionProp);
+            _getBmStorageMoving ??= CompileInstBoolGetter(_boardManagerType, _bmStorageMovingProp);
+            _getBmIsCarpetUnrolling ??= CompileInstBoolGetter(_boardManagerType, _bmIsCarpetUnrollingProp);
+            _getBmBoardStatePresentation ??= CompileInstObjGetter(_boardManagerType, _bmBoardStatePresentationProp);
         }
 
         _bspType ??= GameInspector.FindTypeSafe("TheBazaar.BoardStatePresentation");
         if (_bspType != null)
         {
             _bspIsUpdatingProp ??= _bspType.GetProperty("IsUpdatingPresentation", anyInst);
+            _getBspIsUpdating ??= CompileInstBoolGetter(_bspType, _bspIsUpdatingProp);
         }
 
         _newDayControllerType ??= GameInspector.FindTypeSafe("NewDayTransitionController");
         if (_newDayControllerType != null)
         {
             _newDayIsActiveProp ??= _newDayControllerType.GetProperty("IsActive", anyInst);
+            _getNewDayIsActive ??= CompileInstBoolGetter(_newDayControllerType, _newDayIsActiveProp);
         }
 
         TimeScaleScopeManager.EnsurePlayableDirectorReflect();
@@ -1052,6 +1130,8 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         {
             _pickerAnimCompleteProp ??= _pickerMapType.GetProperty("PickerAnimationComplete", anyStatic);
             _pickerIsExitingProp ??= _pickerMapType.GetProperty("IsExiting", anyStatic);
+            _getPickerAnimComplete ??= CompileStaticBoolGetter(_pickerAnimCompleteProp);
+            _getPickerIsExiting ??= CompileStaticBoolGetter(_pickerIsExitingProp);
             _pickerIsHiddenProp ??= _pickerMapType.GetProperty("IsHidden", anyInst);
             _pickerVfxRootField ??= _pickerMapType.GetField("vfxRoot", anyInst);
             _pickerPlayableField ??= _pickerMapType.GetField("playable", anyInst);
@@ -1706,14 +1786,51 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         }
     }
 
-    // ── TimeScaleScopeManager 状态探针（由主线程 Ticker 调用）─────────────────
+    // ── TimeScaleScopeManager 状态探针（由主线程 Ticker 调用，优先零装箱编译委托）──
+
+    private static Func<object> CompileStaticObjGetter(PropertyInfo prop)
+    {
+        if (prop == null || prop.GetMethod == null) return null;
+        try { return Expression.Lambda<Func<object>>(Expression.Convert(Expression.Property(null, prop), typeof(object))).Compile(); }
+        catch { return null; }
+    }
+
+    private static Func<bool> CompileStaticBoolGetter(PropertyInfo prop)
+    {
+        if (prop == null || prop.GetMethod == null || prop.PropertyType != typeof(bool)) return null;
+        try { return Expression.Lambda<Func<bool>>(Expression.Property(null, prop)).Compile(); }
+        catch { return null; }
+    }
+
+    private static Func<object, bool> CompileInstBoolGetter(Type declaringType, PropertyInfo prop)
+    {
+        if (declaringType == null || prop == null || prop.GetMethod == null || prop.PropertyType != typeof(bool)) return null;
+        try
+        {
+            var p = Expression.Parameter(typeof(object), "inst");
+            return Expression.Lambda<Func<object, bool>>(Expression.Property(Expression.Convert(p, declaringType), prop), p).Compile();
+        }
+        catch { return null; }
+    }
+
+    private static Func<object, object> CompileInstObjGetter(Type declaringType, PropertyInfo prop)
+    {
+        if (declaringType == null || prop == null || prop.GetMethod == null) return null;
+        try
+        {
+            var p = Expression.Parameter(typeof(object), "inst");
+            return Expression.Lambda<Func<object, object>>(Expression.Convert(Expression.Property(Expression.Convert(p, declaringType), prop), typeof(object)), p).Compile();
+        }
+        catch { return null; }
+    }
 
     internal bool IsGamePausedCached()
     {
         try
         {
-            var inst = _gsmInstanceProp?.GetValue(null);
+            var inst = _getGsmInstance != null ? _getGsmInstance() : _gsmInstanceProp?.GetValue(null);
             if (inst == null || (inst is UnityEngine.Object uo && uo == null)) return false;
+            if (_getGsmGamePaused != null) return _getGsmGamePaused(inst);
             return _gsmGamePausedProp?.GetValue(inst) is bool b && b;
         }
         catch { return false; }
@@ -1721,7 +1838,11 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
     internal bool IsSceneLoaderTransitioning()
     {
-        try { return _sceneLoaderIsTransitioningProp?.GetValue(null) is bool b && b; }
+        try
+        {
+            if (_getSceneLoaderIsTransitioning != null) return _getSceneLoaderIsTransitioning();
+            return _sceneLoaderIsTransitioningProp?.GetValue(null) is bool b && b;
+        }
         catch { return false; }
     }
 
@@ -1729,8 +1850,8 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     {
         try
         {
-            if (_appWaitingServerProp?.GetValue(null) is bool w && w) return true;
-            if (_appSimProcessingProp?.GetValue(null) is bool s && s) return true;
+            if (_getAppWaitingServer != null ? _getAppWaitingServer() : (_appWaitingServerProp?.GetValue(null) is bool w && w)) return true;
+            if (_getAppSimProcessing != null ? _getAppSimProcessing() : (_appSimProcessingProp?.GetValue(null) is bool s && s)) return true;
         }
         catch { }
         return false;
@@ -1738,7 +1859,11 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
     internal bool IsAnyCardDragging()
     {
-        try { return _cardAnyDraggingProp?.GetValue(null) is bool b && b; }
+        try
+        {
+            if (_getCardAnyDragging != null) return _getCardAnyDragging();
+            return _cardAnyDraggingProp?.GetValue(null) is bool b && b;
+        }
         catch { return false; }
     }
 
@@ -1746,7 +1871,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     {
         try
         {
-            var parentObj = _dataTooltipParentProp?.GetValue(null);
+            var parentObj = _getDataTooltipParent != null ? _getDataTooltipParent() : _dataTooltipParentProp?.GetValue(null);
             if (parentObj is Component comp && comp != null && comp.gameObject != null && comp.gameObject.activeInHierarchy)
             {
                 Transform t = comp.transform;
@@ -1780,8 +1905,12 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     {
         try
         {
-            bool complete = _pickerAnimCompleteProp?.GetValue(null) is bool c ? c : true;
-            bool exiting = _pickerIsExitingProp?.GetValue(null) is bool e && e;
+            bool complete = _getPickerAnimComplete != null
+                ? _getPickerAnimComplete()
+                : (_pickerAnimCompleteProp?.GetValue(null) is bool c ? c : true);
+            bool exiting = _getPickerIsExiting != null
+                ? _getPickerIsExiting()
+                : (_pickerIsExitingProp?.GetValue(null) is bool e && e);
             // 若 Picker 正在打开且未退出，视为等待玩家交互，锁定 1x
             if (!complete && !exiting) return true;
         }
@@ -1793,9 +1922,9 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     {
         try
         {
-            var nd = _dataNewDayTransitionProp?.GetValue(null);
+            var nd = _getDataNewDayTransition != null ? _getDataNewDayTransition() : _dataNewDayTransitionProp?.GetValue(null);
             if (nd != null && !(nd is UnityEngine.Object ndUo && ndUo == null)
-                && _newDayIsActiveProp?.GetValue(nd) is bool ndActive && ndActive)
+                && (_getNewDayIsActive != null ? _getNewDayIsActive(nd) : (_newDayIsActiveProp?.GetValue(nd) is bool ndActive && ndActive)))
             {
                 return true;
             }
@@ -1803,20 +1932,22 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             var bm = GameInspector.GetBoardManagerCached();
             if (bm != null && !(bm is UnityEngine.Object bmUo && bmUo == null))
             {
-                if (_bmStorageMovingProp?.GetValue(bm) is bool sm && sm) return true;
-                if (_bmIsCarpetUnrollingProp?.GetValue(bm) is bool cu && cu) return true;
+                if (_getBmStorageMoving != null ? _getBmStorageMoving(bm) : (_bmStorageMovingProp?.GetValue(bm) is bool sm && sm)) return true;
+                if (_getBmIsCarpetUnrolling != null ? _getBmIsCarpetUnrolling(bm) : (_bmIsCarpetUnrollingProp?.GetValue(bm) is bool cu && cu)) return true;
                 if (_bmHasCardsToRevealMethod?.Invoke(bm, null) is bool rev && rev) return true;
                 if (GameInspector.HasCardsPendingRemoval()) return true;
 
-                var bsp = _bmBoardStatePresentationProp?.GetValue(bm);
+                var bsp = _getBmBoardStatePresentation != null ? _getBmBoardStatePresentation(bm) : _bmBoardStatePresentationProp?.GetValue(bm);
                 if (bsp != null && !(bsp is UnityEngine.Object bspUo && bspUo == null)
-                    && _bspIsUpdatingProp?.GetValue(bsp) is bool upd && upd)
+                    && (_getBspIsUpdating != null ? _getBspIsUpdating(bsp) : (_bspIsUpdatingProp?.GetValue(bsp) is bool upd && upd)))
                 {
                     return true;
                 }
 
                 // 若棋盘不允许交互且 Presentation 尚未就绪，属于短期过场窗口
-                bool allowInteraction = _bmAllowInteractionProp?.GetValue(bm) is bool ai && ai;
+                bool allowInteraction = _getBmAllowInteraction != null
+                    ? _getBmAllowInteraction(bm)
+                    : (_bmAllowInteractionProp?.GetValue(bm) is bool ai && ai);
                 bool presReady = _bmIsBoardPresentationReadyMethod?.Invoke(bm, null) is bool pr ? pr : true;
                 if (!allowInteraction && !presReady) return true;
             }
@@ -1877,14 +2008,22 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         {
             var bm = GameInspector.GetBoardManagerCached();
             if (bm == null || (bm is UnityEngine.Object bmUo && bmUo == null)) return;
-            var bsp = _bmBoardStatePresentationProp?.GetValue(bm) as Component;
+            var bsp = (_getBmBoardStatePresentation != null ? _getBmBoardStatePresentation(bm) : _bmBoardStatePresentationProp?.GetValue(bm)) as Component;
             if (bsp == null || bsp.gameObject == null) return;
 
             TimeScaleScopeManager.EnsurePlayableDirectorReflect();
             Type pdType = TimeScaleScopeManager.PlayableDirectorType;
             if (pdType != null)
             {
-                var directors = bsp.GetComponentsInChildren(pdType, includeInactive: false);
+                int bspId = bsp.GetInstanceID();
+                float now = Time.realtimeSinceStartup;
+                if (bspId != _cachedDirectorsBspId || now >= _nextDirectorsScanTime)
+                {
+                    _cachedDirectorsBspId = bspId;
+                    _nextDirectorsScanTime = now + 0.12f;
+                    _cachedDirectors = bsp.GetComponentsInChildren(pdType, includeInactive: false) ?? Array.Empty<Component>();
+                }
+                var directors = _cachedDirectors;
                 for (int i = 0; i < directors.Length; i++)
                 {
                     var dir = directors[i];
@@ -1924,10 +2063,11 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 }
             }
 
-            var animators = bsp.GetComponentsInChildren<Animator>(includeInactive: false);
-            for (int i = 0; i < animators.Length; i++)
+            _animatorScanScratch.Clear();
+            bsp.GetComponentsInChildren(includeInactive: false, _animatorScanScratch);
+            for (int i = 0; i < _animatorScanScratch.Count; i++)
             {
-                var anim = animators[i];
+                var anim = _animatorScanScratch[i];
                 if (anim == null || !anim.isActiveAndEnabled || !anim.isInitialized) continue;
                 if (anim.layerCount <= 0) continue;
                 var st = anim.GetCurrentAnimatorStateInfo(0);
@@ -1995,8 +2135,19 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         try
         {
             if (_pickerMapType == null) return;
-            bool complete = _pickerAnimCompleteProp?.GetValue(null) is bool c ? c : true;
-            bool exiting = _pickerIsExitingProp?.GetValue(null) is bool e && e;
+            bool complete = _getPickerAnimComplete != null
+                ? _getPickerAnimComplete()
+                : (_pickerAnimCompleteProp?.GetValue(null) is bool c ? c : true);
+            bool exiting = _getPickerIsExiting != null
+                ? _getPickerIsExiting()
+                : (_pickerIsExitingProp?.GetValue(null) is bool e && e);
+
+            // 快速路径：Picker 未处于退出态且动画已完成，无需查询 AppState
+            if (complete && !exiting)
+            {
+                stuckSince = -1f;
+                return;
+            }
 
             string appState = GameInspector.GetAppStateName();
             bool notInChoiceState = !string.IsNullOrEmpty(appState)
@@ -2168,6 +2319,10 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             try { StopVoIdleHandlerCoroutine(__instance); }
             catch (Exception diagEx) { DiagLog.SwallowOnce("QoL.VoResetIdleTimerPrefix", diagEx); }
             return false;
+        }
+        if (VanillaRuntimeHotpathPatches.IsVoIdleTimerManaged)
+        {
+            return true;
         }
         try
         {

@@ -661,10 +661,12 @@ public sealed partial class Persistence : IDisposable
 
             ApplyMigration(conn, 8, "v8_xp_migration_and_tourney_last_pvp_day", c =>
             {
-                EnsureColumn(c, "tournament_lobby_members", "last_completed_pvp_day", "INTEGER NOT NULL DEFAULT 0");
+                if (TableExists(c, "tournament_lobby_members"))
+                    EnsureColumn(c, "tournament_lobby_members", "last_completed_pvp_day", "INTEGER NOT NULL DEFAULT 0");
 
                 static int MigrateCustomRulesTable(SqliteConnection dbConn, string tableName)
                 {
+                    if (!TableExists(dbConn, tableName)) return 0;
                     var updates = new List<(string AccountId, string NewJson)>();
                     using (var sel = dbConn.CreateCommand())
                     {
@@ -723,7 +725,31 @@ public sealed partial class Persistence : IDisposable
                     """);
             });
 
-            Console.WriteLine($"[Persistence] SQLite schema ready (latest=v9_run_daily_reports, db={DbPath})");
+            ApplyMigration(conn, 10, "v10_leaderboard_account_norm_and_indexes", c =>
+            {
+                // 兼容极老库：幂等兜底 invite_token_expires_at（因 #5 在后续补加过此列）
+                if (TableExists(c, "tournament_lobbies"))
+                    EnsureColumn(c, "tournament_lobbies", "invite_token_expires_at", "TEXT NOT NULL DEFAULT ''");
+
+                // 一次性规范化历史混合大小写 account_id，彻底解除榜单查询对 LOWER(account_id) 的依赖
+                if (TableExists(c, "mode_leaderboards"))
+                {
+                    ExecuteNonQuery(c, """
+                        UPDATE mode_leaderboards
+                        SET account_id = LOWER(TRIM(account_id))
+                        WHERE account_id != LOWER(TRIM(account_id));
+
+                        CREATE INDEX IF NOT EXISTS idx_lb_board_account_rank
+                            ON mode_leaderboards(board_key, account_id COLLATE NOCASE, score DESC, primary_metric DESC, secondary_metric DESC, elapsed_seconds ASC, achieved_at ASC, id ASC);
+                        CREATE INDEX IF NOT EXISTS idx_lb_board_rank_full
+                            ON mode_leaderboards(board_key, score DESC, primary_metric DESC, secondary_metric DESC, elapsed_seconds ASC, achieved_at ASC, id ASC, account_id COLLATE NOCASE);
+                        CREATE INDEX IF NOT EXISTS idx_lb_board_hero_rank
+                            ON mode_leaderboards(board_key, hero COLLATE NOCASE, account_id COLLATE NOCASE, score DESC, primary_metric DESC, secondary_metric DESC, elapsed_seconds ASC, achieved_at ASC, id ASC);
+                        """);
+                }
+            });
+
+            Console.WriteLine($"[Persistence] SQLite schema ready (latest=v10_leaderboard_account_norm_and_indexes, db={DbPath})");
         }
     }
 
@@ -737,22 +763,22 @@ public sealed partial class Persistence : IDisposable
             alreadyApplied = Convert.ToInt32(check.ExecuteScalar()) > 0;
         }
 
-        // 所有迁移步骤均严格幂等（CREATE IF NOT EXISTS / EnsureColumn），即便重放也安全
+        // 已应用的迁移直接跳过，彻底避免每次启动重复执行 DDL、PRAGMA 与全表扫描 accounts JSON 反序列化
+        if (alreadyApplied)
+            return;
+
         step(conn);
 
-        if (!alreadyApplied)
-        {
-            using var ins = conn.CreateCommand();
-            ins.CommandText = """
-                INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-                VALUES ($v, $n, $at);
-                """;
-            ins.Parameters.AddWithValue("$v", version);
-            ins.Parameters.AddWithValue("$n", name);
-            ins.Parameters.AddWithValue("$at", DateTime.UtcNow.ToString("O"));
-            ins.ExecuteNonQuery();
-            Console.WriteLine($"[Persistence] Applied migration #{version}: {name}");
-        }
+        using var ins = conn.CreateCommand();
+        ins.CommandText = """
+            INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+            VALUES ($v, $n, $at);
+            """;
+        ins.Parameters.AddWithValue("$v", version);
+        ins.Parameters.AddWithValue("$n", name);
+        ins.Parameters.AddWithValue("$at", DateTime.UtcNow.ToString("O"));
+        ins.ExecuteNonQuery();
+        Console.WriteLine($"[Persistence] Applied migration #{version}: {name}");
     }
 
     private static void ExecuteNonQuery(SqliteConnection conn, string sql)
@@ -760,6 +786,14 @@ public sealed partial class Persistence : IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
         cmd.ExecuteNonQuery();
+    }
+
+    private static bool TableExists(SqliteConnection conn, string tableName)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $t LIMIT 1;";
+        cmd.Parameters.AddWithValue("$t", tableName);
+        return cmd.ExecuteScalar() != null;
     }
 
     private static void EnsureColumn(SqliteConnection conn, string table, string column, string definition)
@@ -3454,7 +3488,12 @@ public sealed partial class Persistence : IDisposable
         int TrimmedReplayBlobs,
         int DeletedOldChatMessages,
         int PurgedArchivedLobbies,
-        int DeletedRunGhosts = 0);
+        int DeletedRunGhosts = 0,
+        int TrimmedEndedRunSnapshots = 0,
+        int DeletedOldDailyReports = 0,
+        bool WalCheckpointExecuted = false,
+        int WalCheckpointLogPages = 0,
+        int WalCheckpointCheckpointedPages = 0);
 
     /// <summary>
     /// 执行定期存储空间治理：
@@ -3462,7 +3501,10 @@ public sealed partial class Persistence : IDisposable
     /// 2. 清理超过 30 天或超出 50,000 条上限的旧回放 combat_sim_gzip BLOB（保留轻量摘要 JSON）；
     /// 3. 单频道保留最近 500 条聊天，全服/系统播报保留最近 2,000 条；
     /// 4. 清理结束/取消超过 14 天的历史锦标赛大厅及附属对阵数据；
-    /// 5. 清理对应对局不存在（且记录早于孤儿宽限期，默认 5 分钟，避免与 StartRun 落盘窗口竞态）或已结束超过 30 天的 run_ghosts 行。
+    /// 5. 清理对应对局不存在（且记录早于孤儿宽限期，默认 5 分钟，避免与 StartRun 落盘窗口竞态）或已结束超过 30 天的 run_ghosts 行；
+    /// 6. 置空已终结超过 7 天或超出单账号最近 30 局上限的历史 runs.snapshot 大 JSON（完整保留生涯/榜单统计元数据，严禁触碰进行中对局）；
+    /// 7. 裁剪超过 30 天或超出单账号最近 60 局上限的已终结对局 run_daily_reports（及过宽限期孤儿行）；
+    /// 8. 事务提交后执行无阻塞 PRAGMA wal_checkpoint(PASSIVE)，防止长跑 bazaar.db / -wal 持续膨胀拖慢同步落盘。
     /// </summary>
     public StorageMaintenanceReport RunStorageMaintenance(
         DateTime? nowUtc = null,
@@ -3471,7 +3513,12 @@ public sealed partial class Persistence : IDisposable
         int maxLobbyChatPerChannel = 500,
         int maxGlobalChatMessages = 2000,
         int archivedLobbyRetentionDays = 14,
-        TimeSpan? orphanRunGhostGrace = null)
+        TimeSpan? orphanRunGhostGrace = null,
+        int endedRunSnapshotRetentionDays = 7,
+        int maxRetainedEndedRunSnapshotsPerAccount = 30,
+        int dailyReportRetentionDays = 30,
+        int maxRetainedDailyReportRunsPerAccount = 60,
+        bool runPassiveWalCheckpoint = true)
     {
         DateTime now = nowUtc ?? DateTime.UtcNow;
         string tokenCutoff = now.AddDays(-7).ToString("O");
@@ -3479,12 +3526,16 @@ public sealed partial class Persistence : IDisposable
         string replayCutoff = now.AddDays(-Math.Max(1, replayBlobRetentionDays)).ToString("O");
         string lobbyCutoff = now.AddDays(-Math.Max(1, archivedLobbyRetentionDays)).ToString("O");
         string runGhostCutoff = now.AddDays(-30).ToString("O");
+        string endedRunSnapshotCutoff = now.AddDays(-Math.Max(1, endedRunSnapshotRetentionDays)).ToString("O");
+        string dailyReportCutoff = now.AddDays(-Math.Max(1, dailyReportRetentionDays)).ToString("O");
+        int keepEndedSnapshotsPerAccount = Math.Max(1, maxRetainedEndedRunSnapshotsPerAccount);
+        int keepDailyReportRunsPerAccount = Math.Max(1, maxRetainedDailyReportRunsPerAccount);
         TimeSpan effectiveOrphanGrace = orphanRunGhostGrace ?? TimeSpan.FromMinutes(5);
         string? orphanRunGhostCutoff = effectiveOrphanGrace > TimeSpan.Zero
             ? now.Subtract(effectiveOrphanGrace).ToString("O")
             : null;
 
-        return ExecuteWrite((conn, tx) =>
+        var report = ExecuteWrite((conn, tx) =>
         {
             int deletedTokens;
             using (var cmd = conn.CreateCommand())
@@ -3654,8 +3705,178 @@ public sealed partial class Persistence : IDisposable
                 deletedRunGhosts = delGhosts.ExecuteNonQuery();
             }
 
-            return new StorageMaintenanceReport(deletedTokens, trimmedBlobs, deletedChat, staleLobbyIds.Count, deletedRunGhosts);
+            // 6. T2-2：置空超过保留期（默认 7 天）或超出单账号上限（默认 30 局）的已终结历史 runs.snapshot 大 JSON，
+            //    完整保留 run_id/account_id/hero/day/victories/defeats/score 等基础统计元数据，严禁触碰任何进行中对局
+            int trimmedEndedRunSnapshots = 0;
+            using (var trimAgeCmd = conn.CreateCommand())
+            {
+                trimAgeCmd.Transaction = tx;
+                trimAgeCmd.CommandText = """
+                    UPDATE runs
+                    SET snapshot = NULL
+                    WHERE (is_ended = 1 OR state IN (3, 4, 10))
+                      AND snapshot IS NOT NULL
+                      AND snapshot != ''
+                      AND saved_at < $snapCut;
+                    """;
+                trimAgeCmd.Parameters.AddWithValue("$snapCut", endedRunSnapshotCutoff);
+                trimmedEndedRunSnapshots += trimAgeCmd.ExecuteNonQuery();
+            }
+            using (var trimCapCmd = conn.CreateCommand())
+            {
+                trimCapCmd.Transaction = tx;
+                trimCapCmd.CommandText = """
+                    UPDATE runs
+                    SET snapshot = NULL
+                    WHERE run_id IN (
+                        SELECT run_id FROM (
+                            SELECT run_id,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY LOWER(TRIM(account_id))
+                                       ORDER BY saved_at DESC, run_id DESC
+                                   ) AS rn
+                            FROM runs
+                            WHERE (is_ended = 1 OR state IN (3, 4, 10))
+                              AND snapshot IS NOT NULL
+                              AND snapshot != ''
+                        )
+                        WHERE rn > $keepPerAccount
+                    );
+                    """;
+                trimCapCmd.Parameters.AddWithValue("$keepPerAccount", keepEndedSnapshotsPerAccount);
+                trimmedEndedRunSnapshots += trimCapCmd.ExecuteNonQuery();
+            }
+
+            // 7. T2-2：裁剪过旧已终结对局的 run_daily_reports（及过孤儿宽限期的悬空行），按单账号保留最近 N 局复盘归档
+            int deletedOldDailyReports = 0;
+            if (TableExists(conn, "run_daily_reports"))
+            {
+                using (var delRepAge = conn.CreateCommand())
+                {
+                    delRepAge.Transaction = tx;
+                    if (orphanRunGhostCutoff != null)
+                    {
+                        delRepAge.CommandText = """
+                            DELETE FROM run_daily_reports
+                            WHERE (
+                                recorded_at < $orphanCut
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM runs r WHERE r.run_id = run_daily_reports.run_id
+                                )
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM runs r
+                                WHERE r.run_id = run_daily_reports.run_id
+                                  AND (r.is_ended = 1 OR r.state IN (3, 4, 10))
+                                  AND r.saved_at < $repCut
+                            );
+                            """;
+                        delRepAge.Parameters.AddWithValue("$orphanCut", orphanRunGhostCutoff);
+                    }
+                    else
+                    {
+                        delRepAge.CommandText = """
+                            DELETE FROM run_daily_reports
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM runs r WHERE r.run_id = run_daily_reports.run_id
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM runs r
+                                WHERE r.run_id = run_daily_reports.run_id
+                                  AND (r.is_ended = 1 OR r.state IN (3, 4, 10))
+                                  AND r.saved_at < $repCut
+                            );
+                            """;
+                    }
+                    delRepAge.Parameters.AddWithValue("$repCut", dailyReportCutoff);
+                    deletedOldDailyReports += delRepAge.ExecuteNonQuery();
+                }
+
+                using (var delRepCap = conn.CreateCommand())
+                {
+                    delRepCap.Transaction = tx;
+                    delRepCap.CommandText = """
+                        DELETE FROM run_daily_reports
+                        WHERE run_id IN (
+                            SELECT run_id FROM (
+                                SELECT r.run_id,
+                                       ROW_NUMBER() OVER (
+                                           PARTITION BY LOWER(TRIM(r.account_id))
+                                           ORDER BY r.saved_at DESC, r.run_id DESC
+                                       ) AS rn
+                                FROM runs r
+                                WHERE (r.is_ended = 1 OR r.state IN (3, 4, 10))
+                                  AND EXISTS (
+                                      SELECT 1 FROM run_daily_reports d WHERE d.run_id = r.run_id
+                                  )
+                            )
+                            WHERE rn > $keepReportRuns
+                        );
+                        """;
+                    delRepCap.Parameters.AddWithValue("$keepReportRuns", keepDailyReportRunsPerAccount);
+                    deletedOldDailyReports += delRepCap.ExecuteNonQuery();
+                }
+            }
+
+            return new StorageMaintenanceReport(
+                deletedTokens,
+                trimmedBlobs,
+                deletedChat,
+                staleLobbyIds.Count,
+                deletedRunGhosts,
+                trimmedEndedRunSnapshots,
+                deletedOldDailyReports);
         });
+
+        // 8. T2-2：事务提交后在写通道执行无阻塞 PRAGMA wal_checkpoint(PASSIVE)，防止长跑 -wal 膨胀拖慢 SaveSnapshotImmediate
+        if (runPassiveWalCheckpoint)
+        {
+            var ck = TryPassiveWalCheckpoint();
+            return report with
+            {
+                WalCheckpointExecuted = ck.Executed,
+                WalCheckpointLogPages = ck.LogPages,
+                WalCheckpointCheckpointedPages = ck.CheckpointedPages,
+            };
+        }
+
+        return report;
+    }
+
+    /// <summary>
+    /// T2-2：在写通道执行无阻塞 <c>PRAGMA wal_checkpoint(PASSIVE)</c>（永不阻塞并发读者，遇到活跃写/读锁立即安全让步），
+    /// 供后台定时巡检与 <see cref="RunStorageMaintenance"/> 复用，防止长会话 <c>-wal</c> 持续膨胀。
+    /// </summary>
+    public (bool Executed, int Busy, int LogPages, int CheckpointedPages) TryPassiveWalCheckpoint()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return (false, 0, 0, 0);
+
+        lock (_writeLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return (false, 0, 0, 0);
+
+            try
+            {
+                using var conn = OpenWriteConnectionLocked();
+                using var ck = conn.CreateCommand();
+                ck.CommandText = "PRAGMA wal_checkpoint(PASSIVE);";
+                using var r = ck.ExecuteReader();
+                if (r.Read())
+                {
+                    int busy = r.IsDBNull(0) ? 0 : r.GetInt32(0);
+                    int logPages = r.IsDBNull(1) ? 0 : r.GetInt32(1);
+                    int checkpointedPages = r.IsDBNull(2) ? 0 : r.GetInt32(2);
+                    return (true, busy, logPages, checkpointedPages);
+                }
+                return (true, 0, 0, 0);
+            }
+            catch
+            {
+                return (false, 0, 0, 0);
+            }
+        }
     }
 
     private static DateTime ParseUtc(string? text)

@@ -1,9 +1,11 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading;
 using BazaarHub.Models;
 
 namespace BazaarHub.Services;
@@ -156,6 +158,18 @@ internal sealed class ManagedJobObject : IDisposable
 /// </summary>
 public sealed class StandaloneServerHost : IDisposable
 {
+    public const int DefaultStandalonePort = 8080;
+
+    /// <summary>
+    /// 当首选 8080 端口被第三方程序占用时的自动避让候选池（若全满则退回由操作系统分配随机空闲端口）。
+    /// </summary>
+    public static readonly int[] FallbackCandidatePorts =
+    {
+        18080, 28080,
+        18081, 18082, 18083, 18084, 18085, 18086, 18087, 18088, 18089,
+        18090, 18091, 18092, 18093, 18094, 18095, 18096, 18097, 18098, 18099
+    };
+
     private static readonly string[] BazaarHealthzFingerprintKeys =
     {
         "loadedCards",
@@ -166,12 +180,40 @@ public sealed class StandaloneServerHost : IDisposable
         "enabledMods"
     };
 
+    private static readonly string[] BazaarPingFingerprintKeys =
+    {
+        "serverVersion",
+        "service",
+        "activeRuns",
+        "activeLobbies",
+        "onlinePlayers",
+        "protocolVersion",
+        "uptimeSec",
+        "serverTs"
+    };
+
+    private static int s_currentActiveStandalonePort = DefaultStandalonePort;
+
     private readonly object _gate = new();
     private Process? _serverProcess;
     private ManagedJobObject? _jobObject;
     private bool _startedByUs;
     private Process? _monitoredGameProcess;
     private bool _disposed;
+    private int _activePort = DefaultStandalonePort;
+    private bool _isPortFallbackActive;
+
+    /// <summary>进程级当前生效的单机托管端口（供 InferServerMode / IsLocalStandaloneEndpoint 精准识别避让端口）。</summary>
+    public static int CurrentActiveStandalonePort => Volatile.Read(ref s_currentActiveStandalonePort);
+
+    /// <summary>当前托管实例生效的监听端口（默认 8080，冲突避让后为实际选中的空闲端口）。</summary>
+    public int ActivePort => Volatile.Read(ref _activePort);
+
+    /// <summary>当前托管实例生效的本地单机基址（如 http://127.0.0.1:8080 或避让后的 http://127.0.0.1:18080）。</summary>
+    public string ActiveBaseUrl => $"http://127.0.0.1:{ActivePort}";
+
+    /// <summary>当前是否正处于 8080 冲突自动避让状态。</summary>
+    public bool IsPortFallbackActive => Volatile.Read(ref _isPortFallbackActive);
 
     public bool IsManagedServerRunning
     {
@@ -186,6 +228,36 @@ public sealed class StandaloneServerHost : IDisposable
 
     public string? ActiveServerExePath { get; private set; }
     public string? ActiveStateDirectory { get; private set; }
+
+    /// <summary>
+    /// 端口预检与冲突自动避让结果。
+    /// </summary>
+    public sealed record LocalPortResolution(
+        bool Success,
+        int SelectedPort,
+        bool ReusedExistingBazaar,
+        bool FellBackFromPreferred,
+        string Message);
+
+    /// <summary>
+    /// 判断端口是否属于默认单机端口（8080）或自动避让候选池（18080 / 28080 / 18081..18099）。
+    /// 注意：不包含 9090 等玩家常见自定义端口，避免误抢占用户自定义本机服务。
+    /// </summary>
+    public static bool IsStandaloneCandidatePort(int port)
+    {
+        if (port == DefaultStandalonePort || port == 18080 || port == 28080)
+        {
+            return true;
+        }
+        return port >= 18081 && port <= 18099;
+    }
+
+    private void SetActivePort(int port, bool fellBack)
+    {
+        Volatile.Write(ref _activePort, port);
+        Volatile.Write(ref _isPortFallbackActive, fellBack && port != DefaultStandalonePort);
+        Volatile.Write(ref s_currentActiveStandalonePort, port);
+    }
 
     /// <summary>
     /// 当托管的游戏进程退出且单机服务端完成清理后触发。
@@ -279,6 +351,232 @@ public sealed class StandaloneServerHost : IDisposable
     {
         Timeout = TimeSpan.FromSeconds(2)
     };
+
+    /// <summary>
+    /// 校验 /api/ping 返回体是否确为大巴扎 BazaarServer 响应：
+    /// 要求 JSON 根节点 ok == true 且至少命中 2 个大巴扎 /api/ping 专属字段（如 serverVersion / service / activeRuns / uptimeSec 等），
+    /// 严防 Nginx / Clash / 通用 Web 服务的 200 OK 被误认。
+    /// </summary>
+    public static bool IsBazaarPingPayload(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            bool okTrue = false;
+            bool okFalse = false;
+            int fingerprintHits = 0;
+            bool strongIdentityHit = false;
+
+            foreach (JsonProperty prop in root.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "ok", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.True) okTrue = true;
+                    else if (prop.Value.ValueKind == JsonValueKind.False) okFalse = true;
+                    continue;
+                }
+
+                foreach (string key in BazaarPingFingerprintKeys)
+                {
+                    if (string.Equals(prop.Name, key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        fingerprintHits++;
+                        if ((string.Equals(key, "serverVersion", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(key, "service", StringComparison.OrdinalIgnoreCase)) &&
+                            prop.Value.ValueKind == JsonValueKind.String &&
+                            !string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                        {
+                            strongIdentityHit = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            return okTrue && !okFalse && (fingerprintHits >= 2 || strongIdentityHit);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 通过实际短绑定 TcpListener(IPAddress.Loopback, port) 校验本机回环端口是否真正空闲可用。
+    /// </summary>
+    public static bool CanBindLoopbackPort(int port)
+    {
+        if (port <= 0 || port > 65535) return false;
+        try
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, port);
+            listener.ExclusiveAddressUse = true;
+            listener.Start();
+            listener.Stop();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 向操作系统申请一个当前空闲的本机回环临时端口（兜底方案：当候选池全部被占用时启用）。
+    /// </summary>
+    public static int PickOsFreeLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int freePort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return freePort;
+    }
+
+    /// <summary>
+    /// 请求 http://127.0.0.1:{port}/api/ping 与 /healthz，精准验证该端口是否运行着健康的 BazaarServer。
+    /// 对本机回环采用短超时；若 /api/ping 超时或连接失败（典型非 HTTP 代理/隧道/数据库占端口），直接短路不重复等待 /healthz。
+    /// </summary>
+    public static async Task<bool> VerifyLocalBazaarServerAsync(
+        int port,
+        CancellationToken cancellationToken = default,
+        int probeTimeoutMs = 500)
+    {
+        try
+        {
+            using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            pingCts.CancelAfter(TimeSpan.FromMilliseconds(probeTimeoutMs));
+            using var pingResp = await HealthzHttpClient.GetAsync($"http://127.0.0.1:{port}/api/ping", pingCts.Token);
+            if (pingResp.IsSuccessStatusCode)
+            {
+                string pingBody = await pingResp.Content.ReadAsStringAsync(pingCts.Token);
+                if (IsBazaarPingPayload(pingBody))
+                {
+                    return true;
+                }
+            }
+            // 对端确为 HTTP 服务但 /api/ping 返回 404/非预期内容（兼容旧版 BazaarServer），再回退校验 /healthz
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // 本机回环超时：说明该端口大概率是无 HTTP 响应的非 Bazaar 进程（如代理/隧道/数据库），直接短路
+            return false;
+        }
+        catch (HttpRequestException)
+        {
+            // 非法 HTTP 报文或连接直接断开，不重复请求 /healthz
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+
+        using var healthzCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        healthzCts.CancelAfter(TimeSpan.FromMilliseconds(probeTimeoutMs));
+        return await VerifyLocalBazaarHealthzAsync(port, healthzCts.Token);
+    }
+
+    /// <summary>
+    /// 探测首选端口（默认 8080）并在遇到第三方占用时自动从候选池 [18080, 28080, 18081..18099] 及 OS 随机空闲端口选出可用端口。
+    /// </summary>
+    public static async Task<LocalPortResolution> ResolveAvailablePortAsync(
+        int preferredPort = DefaultStandalonePort,
+        IReadOnlyList<int>? fallbackCandidates = null,
+        bool allowAutoFallback = true,
+        Action<string>? log = null,
+        CancellationToken cancellationToken = default)
+    {
+        // 1. 优先探测首选端口是否已有健康的 BazaarServer（复用零额外开销）
+        bool preferredListening = await IsLocalTcpPortListeningAsync(preferredPort, cancellationToken);
+        if (preferredListening)
+        {
+            if (await VerifyLocalBazaarServerAsync(preferredPort, cancellationToken))
+            {
+                return new LocalPortResolution(
+                    Success: true,
+                    SelectedPort: preferredPort,
+                    ReusedExistingBazaar: true,
+                    FellBackFromPreferred: false,
+                    Message: $"检测到本机单机服务端（BazaarServer）已在 http://127.0.0.1:{preferredPort} 健康运行，直接复用。");
+            }
+        }
+        else if (CanBindLoopbackPort(preferredPort))
+        {
+            return new LocalPortResolution(
+                Success: true,
+                SelectedPort: preferredPort,
+                ReusedExistingBazaar: false,
+                FellBackFromPreferred: false,
+                Message: $"本地端口 127.0.0.1:{preferredPort} 空闲可用。");
+        }
+
+        // 2. 首选端口已被第三方非 BazaarServer 程序占用
+        if (!allowAutoFallback)
+        {
+            string conflictMsg = $"本地端口 127.0.0.1:{preferredPort} 已被其他非 BazaarServer 程序占用（/api/ping 与 /healthz 校验未通过），请先关闭占用该端口的程序后重试。";
+            return new LocalPortResolution(
+                Success: false,
+                SelectedPort: preferredPort,
+                ReusedExistingBazaar: false,
+                FellBackFromPreferred: false,
+                Message: conflictMsg);
+        }
+
+        log?.Invoke($"[单机服] 检测到本地端口 127.0.0.1:{preferredPort} 已被其他程序占用，正在自动避让至空闲端口...");
+
+        IReadOnlyList<int> pool = fallbackCandidates ?? FallbackCandidatePorts;
+        foreach (int candidate in pool)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (candidate == preferredPort || candidate <= 0 || candidate > 65535) continue;
+
+            if (await IsLocalTcpPortListeningAsync(candidate, cancellationToken))
+            {
+                if (await VerifyLocalBazaarServerAsync(candidate, cancellationToken))
+                {
+                    string reuseFallbackMsg = $"已自动避让 {preferredPort} 占用 → 复用已在 http://127.0.0.1:{candidate} 健康运行的本地 BazaarServer。";
+                    return new LocalPortResolution(
+                        Success: true,
+                        SelectedPort: candidate,
+                        ReusedExistingBazaar: true,
+                        FellBackFromPreferred: true,
+                        Message: reuseFallbackMsg);
+                }
+                continue;
+            }
+
+            if (CanBindLoopbackPort(candidate))
+            {
+                return new LocalPortResolution(
+                    Success: true,
+                    SelectedPort: candidate,
+                    ReusedExistingBazaar: false,
+                    FellBackFromPreferred: true,
+                    Message: $"已自动避让 {preferredPort} 占用 → 127.0.0.1:{candidate}");
+            }
+        }
+
+        // 3. 候选池全满：兜底向操作系统申请随机空闲回环端口
+        int osPort = PickOsFreeLoopbackPort();
+        return new LocalPortResolution(
+            Success: true,
+            SelectedPort: osPort,
+            ReusedExistingBazaar: false,
+            FellBackFromPreferred: true,
+            Message: $"已自动避让 {preferredPort} 占用（候选池已满，使用系统空闲端口）→ 127.0.0.1:{osPort}");
+    }
 
     /// <summary>
     /// 请求 http://127.0.0.1:{port}/healthz 并校验其 JSON 指纹是否确为 BazaarServer。
@@ -883,31 +1181,58 @@ public sealed class StandaloneServerHost : IDisposable
     }
 
     /// <summary>
-    /// 确保本机单机服务端就绪（预检端口占用 + /healthz 专属指纹校验；仅复用真实 BazaarServer，遇外部冲突明确报错阻断）。
+    /// 确保本机单机服务端就绪（默认首选 8080；遇本机健康 BazaarServer 直接复用，遇第三方端口占用自动避让候选池/OS 空闲端口）。
     /// 启动前自动检查并从本机 Steam 游戏目录补齐受版权剥离的 4 个原版 DLL、GameData.db 与多语言数据包。
     /// </summary>
     public async Task<(bool Ready, string Message)> EnsureStartedAsync(
-        int port = 8080,
+        int port = DefaultStandalonePort,
         Action<string>? log = null,
         CancellationToken cancellationToken = default,
-        string? gameDir = null)
+        string? gameDir = null,
+        bool allowPortFallback = true)
     {
-        string localBase = $"http://127.0.0.1:{port}";
-
-        // D7-P1-03：TCP 端口预检 + /healthz 专属 JSON 指纹校验
-        bool portOccupied = await IsLocalTcpPortListeningAsync(port, cancellationToken);
-        if (portOccupied)
+        // 若本实例已经托管了一个健康运行中的单机服（含已避让至 18080 等端口），直接复用避免重复拉起
+        if (IsManagedServerRunning)
         {
-            if (await VerifyLocalBazaarHealthzAsync(port, cancellationToken))
+            int runningPort = ActivePort;
+            if (await VerifyLocalBazaarServerAsync(runningPort, cancellationToken))
             {
-                string msg = $"检测到本机单机服务端（BazaarServer）已在 {localBase} 健康运行，直接复用。";
-                log?.Invoke($"[单机服] {msg}");
-                return (true, msg);
+                string reuseSelfMsg = IsPortFallbackActive
+                    ? $"已自动避让 {port} 占用 → 127.0.0.1:{runningPort}（本机托管单机服健康运行中）。"
+                    : $"检测到本机托管单机服务端已在 http://127.0.0.1:{runningPort} 健康运行，直接复用。";
+                log?.Invoke($"[单机服] {reuseSelfMsg}");
+                return (true, reuseSelfMsg);
             }
+        }
 
-            string conflictMsg = $"本地端口 127.0.0.1:{port} 已被其他非 BazaarServer 程序占用（/healthz 校验未通过），请先关闭占用该端口的程序后重试。";
-            log?.Invoke($"[错误] {conflictMsg}");
-            return (false, conflictMsg);
+        // 端口预检 + /api/ping & /healthz 双重指纹校验 + 第三方占用自动避让
+        LocalPortResolution resolution = await ResolveAvailablePortAsync(
+            preferredPort: port,
+            fallbackCandidates: null,
+            allowAutoFallback: allowPortFallback,
+            log: log,
+            cancellationToken: cancellationToken);
+
+        if (!resolution.Success)
+        {
+            log?.Invoke($"[错误] {resolution.Message}");
+            return (false, resolution.Message);
+        }
+
+        int selectedPort = resolution.SelectedPort;
+        bool fellBack = resolution.FellBackFromPreferred;
+        string localBase = $"http://127.0.0.1:{selectedPort}";
+        SetActivePort(selectedPort, fellBack);
+
+        if (resolution.ReusedExistingBazaar)
+        {
+            log?.Invoke($"[单机服] {resolution.Message}");
+            return (true, resolution.Message);
+        }
+
+        if (fellBack)
+        {
+            log?.Invoke($"[单机服] {resolution.Message}");
         }
 
         string? serverExe = LocateServerExecutable();
@@ -925,6 +1250,7 @@ public sealed class StandaloneServerHost : IDisposable
         if (IsManagedServerRunning)
         {
             StopManagedServer(log);
+            SetActivePort(selectedPort, fellBack);
         }
 
         VanillaAssetProvisionResult provision = EnsureVanillaRuntimeAssets(serverDir, dataDir, gameDir, localLowBazaarRoot: null, log: log);
@@ -951,7 +1277,7 @@ public sealed class StandaloneServerHost : IDisposable
 
         // D7-P1-03：强制仅绑定回环地址 127.0.0.1，严禁单机服暴露公网/局域网
         psi.Environment["BAZAAR_BIND"] = "127.0.0.1";
-        psi.Environment["BAZAAR_PORT"] = port.ToString();
+        psi.Environment["BAZAAR_PORT"] = selectedPort.ToString();
         psi.Environment["BAZAAR_STATE"] = stateDir;
         if (!string.IsNullOrWhiteSpace(dataDir))
         {
@@ -963,7 +1289,7 @@ public sealed class StandaloneServerHost : IDisposable
             }
         }
 
-        log?.Invoke($"[单机服] 正在启动本地服务端（127.0.0.1:{port}）：{serverExe}");
+        log?.Invoke($"[单机服] 正在启动本地服务端（127.0.0.1:{selectedPort}）：{serverExe}");
         log?.Invoke($"[单机服] 存档目录：{stateDir} ｜ 数据目录：{dataDir ?? "默认"}");
 
         Process proc = Process.Start(psi) ?? throw new InvalidOperationException("无法拉起 BazaarServer.exe 进程。");
@@ -972,6 +1298,9 @@ public sealed class StandaloneServerHost : IDisposable
         {
             log?.Invoke($"[单机服] 已绑定 Windows Job Object（PID={proc.Id}，防孤儿进程保护已启用）。");
         }
+
+        var stderrTailLock = new object();
+        var stderrTail = new Queue<string>(16);
 
         proc.OutputDataReceived += (_, e) =>
         {
@@ -984,6 +1313,15 @@ public sealed class StandaloneServerHost : IDisposable
         {
             if (!string.IsNullOrWhiteSpace(e.Data))
             {
+                string line = e.Data.Trim();
+                lock (stderrTailLock)
+                {
+                    if (stderrTail.Count >= 12)
+                    {
+                        stderrTail.Dequeue();
+                    }
+                    stderrTail.Enqueue(line);
+                }
                 log?.Invoke($"[单机服/ERR] {e.Data}");
             }
         };
@@ -998,7 +1336,7 @@ public sealed class StandaloneServerHost : IDisposable
             _startedByUs = true;
         }
 
-        // 轮询 /healthz（校验 BazaarServer 专属 JSON 指纹），最长等待 30 秒
+        // 轮询 /api/ping 与 /healthz（校验 BazaarServer 专属 JSON 指纹），最长等待 30 秒
         var deadline = DateTimeOffset.UtcNow.AddSeconds(30);
         while (DateTimeOffset.UtcNow < deadline)
         {
@@ -1006,14 +1344,23 @@ public sealed class StandaloneServerHost : IDisposable
 
             if (proc.HasExited)
             {
-                string exitMsg = $"本地单机服务端提前退出（退出码 {proc.ExitCode}），请查看上方日志。";
+                // 等待异步 ErrorDataReceived 回调短暂排空，确保捕获 .NET apphost / 启动期最后报错行
+                try { proc.WaitForExit(300); } catch { }
+                string[] capturedStderr;
+                lock (stderrTailLock)
+                {
+                    capturedStderr = stderrTail.ToArray();
+                }
+                string exitMsg = FormatPrematureExitMessage(proc.ExitCode, capturedStderr);
                 log?.Invoke($"[错误] {exitMsg}");
                 return (false, exitMsg);
             }
 
-            if (await VerifyLocalBazaarHealthzAsync(port, cancellationToken))
+            if (await VerifyLocalBazaarServerAsync(selectedPort, cancellationToken, probeTimeoutMs: 1500))
             {
-                string okMsg = $"本地单机服务端已就绪（PID={proc.Id}，{localBase}/healthz）。";
+                string okMsg = fellBack
+                    ? $"本地单机服务端已就绪（已自动避让 {port} 占用 → 127.0.0.1:{selectedPort}，PID={proc.Id}）。"
+                    : $"本地单机服务端已就绪（PID={proc.Id}，{localBase}/healthz）。";
                 log?.Invoke($"[成功] {okMsg}");
                 return (true, okMsg);
             }
@@ -1025,6 +1372,70 @@ public sealed class StandaloneServerHost : IDisposable
         const string timeoutMsg = "等待本地单机服务端 /healthz 就绪超时（30 秒），已终止进程。";
         log?.Invoke($"[错误] {timeoutMsg}");
         return (false, timeoutMsg);
+    }
+
+    private const int DotNetFrameworkMissingExitCode = unchecked((int)0x80008096);   // -2147450730 FrameworkMissingFailure
+    private const int DotNetCoreHostMissingExitCode = unchecked((int)0x80008083);    // -2147450749 CoreHostLibMissingFailure
+    private const int DotNetHostUnsupportedExitCode = unchecked((int)0x80008093);    // -2147450733 HostApiUnsupportedVersion
+
+    /// <summary>
+    /// 将本地单机服务端提前退出的退出码与 stderr 尾部格式化为用户可直接行动的中文诊断提示。
+    /// 识别 .NET 宿主缺运行库/文件受损退出码（如 -2147450730 / 0x80008096），并附带关键错误摘要。
+    /// </summary>
+    public static string FormatPrematureExitMessage(int exitCode, IReadOnlyList<string>? stderrLines = null)
+    {
+        string hexCode = $"0x{unchecked((uint)exitCode):X8}";
+        string joinedErr = stderrLines == null || stderrLines.Count == 0
+            ? string.Empty
+            : string.Join("\n", stderrLines);
+
+        bool isMissingRuntime =
+            exitCode == DotNetFrameworkMissingExitCode ||
+            exitCode == DotNetCoreHostMissingExitCode ||
+            exitCode == DotNetHostUnsupportedExitCode ||
+            joinedErr.Contains("Microsoft.AspNetCore.App", StringComparison.OrdinalIgnoreCase) ||
+            joinedErr.Contains("FrameworkMissingFailure", StringComparison.OrdinalIgnoreCase) ||
+            joinedErr.Contains("hostfxr", StringComparison.OrdinalIgnoreCase);
+
+        var sb = new System.Text.StringBuilder();
+        if (isMissingRuntime)
+        {
+            sb.AppendLine($"本地单机服务端启动失败：缺少 .NET 8 / ASP.NET Core 运行环境或内置运行库文件受损（退出码 {exitCode} / {hexCode}）。");
+            sb.AppendLine();
+            sb.AppendLine("建议排查步骤：");
+            sb.AppendLine("1. 若使用最新版自包含发布包，请确认已完整解压整个压缩包（勿仅拷贝单个 exe），并检查杀毒软件是否误删了 server\\ 目录下的 DLL；");
+            sb.AppendLine("2. 若使用旧版非独立包或源码编译目录，请安装「ASP.NET Core 8.0 Runtime (Windows x64)」后重试；");
+            sb.Append("3. 详细错误日志请切换至左侧「自检与诊断日志」页查看。");
+        }
+        else
+        {
+            sb.Append($"本地单机服务端提前退出（退出码 {exitCode} / {hexCode}），请切换至左侧「自检与诊断日志」页查看完整日志。");
+        }
+
+        if (stderrLines != null && stderrLines.Count > 0)
+        {
+            string[] summaryLines = stderrLines
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .TakeLast(3)
+                .Select(l =>
+                {
+                    string trimmed = l.Trim();
+                    return trimmed.Length > 180 ? trimmed[..180] + "..." : trimmed;
+                })
+                .ToArray();
+            if (summaryLines.Length > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine();
+                sb.AppendLine("关键错误输出：");
+                foreach (string line in summaryLines)
+                {
+                    sb.AppendLine($"  {line}");
+                }
+            }
+        }
+
+        return sb.ToString().TrimEnd();
     }
 
     /// <summary>
@@ -1147,6 +1558,7 @@ public sealed class StandaloneServerHost : IDisposable
         {
             proc.Dispose();
             job?.Dispose();
+            SetActivePort(DefaultStandalonePort, fellBack: false);
         }
     }
 

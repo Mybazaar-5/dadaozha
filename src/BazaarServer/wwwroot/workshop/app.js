@@ -396,10 +396,45 @@
     }
   }
 
+  /** 将服务端真实版本号规范化并刷新页面标题与顶栏版本徽章。 */
+  function applyWorkshopVersion(rawVer) {
+    const clean = String(rawVer || '').trim().replace(/^v/i, '');
+    if (!clean) return false;
+    const label = `v${clean}`;
+    const tag = $('workshopVersionTag') || document.querySelector('.ver-tag');
+    if (tag) {
+      tag.textContent = label;
+      tag.title = `当前服务端版本：${label}`;
+    }
+    document.title = `大盗扎全自由创意工坊 · Dadaozha Workshop Studio ${label}`;
+    return true;
+  }
+
+  /** 若 /api/workshop/meta 缺失或不可用，兜底拉取 /api/client-update/manifest 或 /api/mods/manifest 同步真实版本。 */
+  async function syncWorkshopVersionFallback() {
+    for (const ep of ['/api/client-update/manifest', '/api/mods/manifest']) {
+      try {
+        const res = await apiFetch(ep);
+        if (res.ok && res.data && typeof res.data === 'object') {
+          const ver = res.data.serverVersion || res.data.launcherVersion || res.data.version;
+          if (applyWorkshopVersion(ver)) return;
+        }
+      } catch {
+        // 网络不可用时保留优雅静态占位 Dadaozha
+      }
+    }
+  }
+
   async function loadMeta() {
     const res = await apiFetch('/api/workshop/meta');
-    if (!res.ok) return;
+    if (!res.ok) {
+      syncWorkshopVersionFallback();
+      return;
+    }
     state.meta = res.data;
+    if (!applyWorkshopVersion(res.data?.serverVersion)) {
+      syncWorkshopVersionFallback();
+    }
     const badge = $('accessBadge');
     if (res.data.canWrite) {
       badge.classList.remove('readonly');

@@ -61,6 +61,14 @@ public sealed class OfficialSharedOracle
     private static bool _dbTemplatesLoaded;
     private static readonly object DbLoadLock = new();
 
+    [ModuleInitializer]
+    internal static void PreInitializeOfficialJsonTypesBeforeUnityAssembliesLoad()
+    {
+        // 必须在任何测试加载 UnityEngine.UI.dll 之前触发 BazaarJsonDerivedTypeConverter..cctor()，
+        // 避免官方静态构造遍历 AppDomain.GetAssemblies().SelectMany(GetTypes) 时因缺失 UnityEngine.UIModule 抛出 ReflectionTypeLoadException。
+        RuntimeHelpers.RunClassConstructor(typeof(OfficialSharedOracle).TypeHandle);
+    }
+
     static OfficialSharedOracle()
     {
         // 先行触发 BazaarGameShared.dll 程序集加载，保证 BazaarJsonDerivedTypeConverter 静态构造能索引全部派生类型

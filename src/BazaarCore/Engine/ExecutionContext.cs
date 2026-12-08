@@ -63,14 +63,28 @@ public sealed record DealtCardsPayload(
 /// </summary>
 public sealed class RuleExecutionContext
 {
-    public GameDataRepository Repo { get; }
-    public RuleScope Scope { get; }
-    public PlayerState SelfPlayer { get; }
-    public PlayerState? OpponentPlayer { get; }
-    public Random Rng { get; }
+    public GameDataRepository Repo => _repo;
+    public RuleScope Scope => _scope;
+    public PlayerState SelfPlayer => _selfPlayer;
+    public PlayerState? OpponentPlayer => _opponentPlayer;
+    public Random Rng => _rng;
+
+    private GameDataRepository _repo = null!;
+    private RuleScope _scope;
+    private PlayerState _selfPlayer = null!;
+    private PlayerState? _opponentPlayer;
+    private Random _rng = null!;
+    private string _localPlayerId = "player";
 
     /// <summary>标识本地玩家 ID，用于区分 TTargetPlayerAbsolute（始终指向本地玩家）。</summary>
-    public string LocalPlayerId { get; init; } = "player";
+    public string LocalPlayerId
+    {
+        get => _localPlayerId;
+        init => _localPlayerId = value;
+    }
+
+    /// <summary>光环/测试注入的沙暴状态显式覆盖（替代高频 ConditionalWeakTable + StrongBox 分配）。</summary>
+    internal bool? SandstormActiveOverride { get; set; }
 
     public int CurrentDay { get; set; } = 1;
     public int CurrentHour { get; set; } = 1;
@@ -212,13 +226,97 @@ public sealed class RuleExecutionContext
         PlayerState? opponentPlayer = null,
         Random? rng = null)
     {
-        Repo = repo;
-        Scope = scope;
-        SelfPlayer = selfPlayer;
-        OpponentPlayer = opponentPlayer;
-        Rng = rng ?? new Random(12345);
+        _repo = repo;
+        _scope = scope;
+        _selfPlayer = selfPlayer;
+        _opponentPlayer = opponentPlayer;
+        _rng = rng ?? new Random(12345);
         CurrentDay = selfPlayer.Day;
         CurrentHour = selfPlayer.Hour;
+    }
+
+    private RuleExecutionContext() { }
+
+    /// <summary>创建专供 AuraEngine 线程局部缓冲池复用的空壳上下文（仅在 ResetForAuraPass 后使用，Release 前清空全部引用防泄漏）。</summary>
+    internal static RuleExecutionContext CreatePoolableForAura() => new();
+
+    /// <summary>在 AuraEngine 单 Pass 前原位重置全部上下文字段，消除每 Pass 的 RuleExecutionContext + ActiveExecutionState 堆分配。</summary>
+    internal void ResetForAuraPass(
+        GameDataRepository repo,
+        RuleScope scope,
+        PlayerState selfPlayer,
+        PlayerState? opponentPlayer,
+        Random rng,
+        string localPlayerId,
+        int day,
+        int hour,
+        int timeMs,
+        string? currentEncounterId,
+        IReadOnlyCollection<string>? visitedEncounters,
+        IReadOnlyList<CardInstance>? selectionCards,
+        bool? sandstormActive)
+    {
+        _repo = repo;
+        _scope = scope;
+        _selfPlayer = selfPlayer;
+        _opponentPlayer = opponentPlayer;
+        _rng = rng;
+        _localPlayerId = localPlayerId;
+        CurrentDay = day;
+        CurrentHour = hour;
+        TimeMs = timeMs;
+        CombatType = "PVP";
+        PlayMode = "Unranked";
+        CurrentEncounterId = currentEncounterId;
+        VisitedEncounterIds = visitedEncounters;
+        SelfCard = null;
+        TriggerSourceCard = null;
+        TriggerTargetCard = null;
+        CurrentTargetCard = null;
+        LastAttributeChangeDelta = 0;
+        IsFusionUpgrade = false;
+        SelectionCards = selectionCards;
+        ExtremeCandidatePool = null;
+        CombatBonusCritChance = 0;
+        CombatCritPercentMultiplierOverride = null;
+        ArchetypeResolver = null;
+        CustomRules = null;
+        SandstormActiveOverride = sandstormActive;
+
+        var ae = ActiveExecution;
+        ae.AbilityId = null;
+        ae.Ability = null;
+        ae.ActionType = null;
+        ae.TriggerSourceCardInstanceId = null;
+        ae.IncludeDisabledTargets = false;
+        ae.CurrentCastCard = null;
+        ae.InCardFiredExecution = false;
+        ae.CurrentCastCritRoll = null;
+        ae.CurrentCastDidCrit = false;
+        ae.ExecutionContextId = null;
+        ae.LastNonCastCritExecId = null;
+        ae.LastNonCastCritCard = null;
+    }
+
+    /// <summary>释放池化上下文持有的所有对象引用，避免线程闲置时滞留对局/仓库/卡牌实例。</summary>
+    internal void ClearReferencesForPool()
+    {
+        _repo = null!;
+        _selfPlayer = null!;
+        _opponentPlayer = null;
+        _rng = null!;
+        _localPlayerId = "player";
+        CurrentEncounterId = null;
+        VisitedEncounterIds = null;
+        SelfCard = null;
+        TriggerSourceCard = null;
+        TriggerTargetCard = null;
+        CurrentTargetCard = null;
+        SelectionCards = null;
+        ExtremeCandidatePool = null;
+        ArchetypeResolver = null;
+        CustomRules = null;
+        SandstormActiveOverride = null;
     }
 
     public RuleExecutionContext WithCards(CardInstance? selfCard, CardInstance? sourceCard = null, CardInstance? targetCard = null)
@@ -245,6 +343,7 @@ public sealed class RuleExecutionContext
             CombatCritPercentMultiplierOverride = CombatCritPercentMultiplierOverride,
             ArchetypeResolver = ArchetypeResolver,
             CustomRules = CustomRules,
+            SandstormActiveOverride = SandstormActiveOverride,
             ActiveExecution = ActiveExecution,
             OnDealCardsToSelection = OnDealCardsToSelection,
             OnDealCardsToSelectionWithRules = OnDealCardsToSelectionWithRules,

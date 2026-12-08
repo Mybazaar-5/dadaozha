@@ -33,6 +33,8 @@ internal sealed class ModuleHost
     private readonly object _sync = new();
     private readonly List<ModContainer> _containers = new();
     private readonly Dictionary<string, ModContainer> _byId = new(StringComparer.OrdinalIgnoreCase);
+    private volatile Dictionary<string, ModContainer> _byIdSnapshot = new(StringComparer.OrdinalIgnoreCase);
+    private int _registryVersion;
     private readonly HashSet<string> _loadedAssemblySha256 = new(StringComparer.OrdinalIgnoreCase);
 
     internal ModEventBus EventBus { get; } = new();
@@ -113,6 +115,7 @@ internal sealed class ModuleHost
             container = new ModContainer(this, mod, manifest, configuredEnabled);
             _containers.Add(container);
             _byId[manifest.Id] = container;
+            PublishSnapshotLocked();
         }
 
         container.LoadAndActivateIfEnabled();
@@ -178,6 +181,10 @@ internal sealed class ModuleHost
                 _containers.Remove(c);
                 _byId.Remove(c.Manifest.Id);
             }
+            if (externals.Count > 0)
+            {
+                PublishSnapshotLocked();
+            }
         }
 
         foreach (var c in externals)
@@ -236,15 +243,73 @@ internal sealed class ModuleHost
         return container.ResetAndReenable();
     }
 
-    /// <summary>沙箱受保护调用：捕获指定模块运行期异常并在 10 秒内连续异常 5 次时自动熔断。</summary>
+    /// <summary>
+    /// 高频热路径（如每帧 Update Ticker）专用的受保护调用器：
+    /// 一次性缓存 Action 委托与 ModContainer 引用，热路径零委托分配、零锁、零字典查询，
+    /// 并在模块注册表版本变化（热重载/卸载）时自动刷新容器引用。
+    /// </summary>
+    internal sealed class GuardedInvoker
+    {
+        private readonly ModuleHost _host;
+        private readonly string _modId;
+        private readonly string _phase;
+        private readonly Action _action;
+        private ModContainer _cachedContainer;
+        private int _cachedVersion = -1;
+
+        internal GuardedInvoker(ModuleHost host, string modId, string phase, Action action)
+        {
+            _host = host;
+            _modId = modId ?? string.Empty;
+            _phase = phase ?? string.Empty;
+            _action = action;
+        }
+
+        internal void Invoke()
+        {
+            if (_action == null || _host == null) return;
+
+            int ver = Volatile.Read(ref _host._registryVersion);
+            ModContainer container = _cachedContainer;
+            if (ver != _cachedVersion)
+            {
+                _host._byIdSnapshot.TryGetValue(_modId, out container);
+                _cachedContainer = container;
+                _cachedVersion = ver;
+            }
+
+            if (container != null && container.State == ModLifecycleState.Quarantined)
+            {
+                return;
+            }
+
+            try
+            {
+                _action();
+            }
+            catch (Exception ex)
+            {
+                if (container != null)
+                {
+                    container.RecordRuntimeFault(_phase, ex);
+                }
+                else
+                {
+                    BazaarLauncherPlugin.Log?.LogWarning($"[ModSandbox:{_modId}] {_phase} 异常: {ex.Message}");
+                }
+            }
+        }
+    }
+
+    /// <summary>创建供每帧 Ticker 复用的零分配、零锁沙箱调用器。</summary>
+    internal GuardedInvoker CreateGuardedInvoker(string modId, string phase, Action action)
+        => new GuardedInvoker(this, modId, phase, action);
+
+    /// <summary>沙箱受保护调用：捕获指定模块运行期异常并在 10 秒内连续异常 5 次时自动熔断（无锁快照查表）。</summary>
     internal void InvokeGuarded(string modId, string phase, Action action)
     {
         if (action == null) return;
-        ModContainer container = null;
-        lock (_sync)
-        {
-            _byId.TryGetValue(modId ?? string.Empty, out container);
-        }
+        _byIdSnapshot.TryGetValue(modId ?? string.Empty, out ModContainer container);
 
         if (container != null && container.State == ModLifecycleState.Quarantined)
         {
@@ -266,6 +331,40 @@ internal sealed class ModuleHost
                 BazaarLauncherPlugin.Log?.LogWarning($"[ModSandbox:{modId}] {phase} 异常: {ex.Message}");
             }
         }
+    }
+
+    /// <summary>带双参数的零闭包沙箱受保护调用（避免 Harmony 回调每次捕获实例分配闭包与委托）。</summary>
+    internal void InvokeGuarded<T1, T2>(string modId, string phase, T1 arg1, T2 arg2, Action<T1, T2> action)
+    {
+        if (action == null) return;
+        _byIdSnapshot.TryGetValue(modId ?? string.Empty, out ModContainer container);
+
+        if (container != null && container.State == ModLifecycleState.Quarantined)
+        {
+            return;
+        }
+
+        try
+        {
+            action(arg1, arg2);
+        }
+        catch (Exception ex)
+        {
+            if (container != null)
+            {
+                container.RecordRuntimeFault(phase, ex);
+            }
+            else
+            {
+                BazaarLauncherPlugin.Log?.LogWarning($"[ModSandbox:{modId}] {phase} 异常: {ex.Message}");
+            }
+        }
+    }
+
+    private void PublishSnapshotLocked()
+    {
+        _byIdSnapshot = new Dictionary<string, ModContainer>(_byId, StringComparer.OrdinalIgnoreCase);
+        Interlocked.Increment(ref _registryVersion);
     }
 
     /// <summary>获取全部内置与外部模块的健康度快照列表。</summary>
@@ -300,6 +399,7 @@ internal sealed class ModuleHost
             copy = new List<ModContainer>(_containers);
             _containers.Clear();
             _byId.Clear();
+            PublishSnapshotLocked();
         }
 
         for (int i = copy.Count - 1; i >= 0; i--)
@@ -583,8 +683,14 @@ internal sealed class ModuleHost
         private CancellationTokenSource _modCts = new();
         private ModContextImpl _context;
 
+        private volatile int _stateInt = (int)ModLifecycleState.Unloaded;
+
         public ModManifest Manifest { get; }
-        public ModLifecycleState State { get; private set; } = ModLifecycleState.Unloaded;
+        public ModLifecycleState State
+        {
+            get => (ModLifecycleState)_stateInt;
+            private set => _stateInt = (int)value;
+        }
         public bool Enabled { get; private set; }
         public double LoadDurationMs { get; private set; }
         public int FaultCount { get; private set; }

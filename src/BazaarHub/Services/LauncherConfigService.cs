@@ -162,9 +162,13 @@ public sealed class LauncherConfigService
         bool? bypassSteam = null,
         bool? unlockEverything = null,
         bool? acceptServerMods = null,
-        HubPresetConfig? preset = null)
+        HubPresetConfig? preset = null,
+        string? localStandaloneBaseUrl = null)
     {
         HubPresetConfig activePreset = preset ?? HubPresetRegistry.Current;
+        string effectiveLocalBase = string.IsNullOrWhiteSpace(localStandaloneBaseUrl)
+            ? LauncherConstants.LocalStandaloneUrl
+            : NormalizeServerUrl(localStandaloneBaseUrl);
         string cfgPath = GetLauncherConfigPath(gameDir);
         IniDocument doc = File.Exists(cfgPath)
             ? IniDocument.LoadOrEmpty(cfgPath)
@@ -182,12 +186,12 @@ public sealed class LauncherConfigService
                 doc.SetValue(
                     "General",
                     "ServerBase",
-                    activePreset.HasPresetRemote ? activePreset.PresetRemoteUrl : LauncherConstants.LocalStandaloneUrl);
+                    activePreset.HasPresetRemote ? activePreset.PresetRemoteUrl : effectiveLocalBase);
                 break;
 
             case ServerMode.LocalStandalone:
                 doc.SetValue("General", "Enabled", "true");
-                doc.SetValue("General", "ServerBase", LauncherConstants.LocalStandaloneUrl);
+                doc.SetValue("General", "ServerBase", effectiveLocalBase);
                 break;
 
             case ServerMode.CustomServer:
@@ -311,20 +315,27 @@ public sealed class LauncherConfigService
     }
 
     /// <summary>
-    /// 根据所选模式解析有效服务器基址（纯净官方原版返回空字符串；未配置外置预设时回落单机地址）。
+    /// 根据所选模式解析有效服务器基址（纯净官方原版返回空字符串；未配置外置预设时回落当前单机地址）。
     /// </summary>
-    public static string ResolveServerBase(ServerMode mode, string? customServerUrl, HubPresetConfig? preset = null)
+    public static string ResolveServerBase(
+        ServerMode mode,
+        string? customServerUrl,
+        HubPresetConfig? preset = null,
+        string? localStandaloneBaseUrl = null)
     {
         HubPresetConfig activePreset = preset ?? HubPresetRegistry.Current;
+        string effectiveLocalBase = string.IsNullOrWhiteSpace(localStandaloneBaseUrl)
+            ? LauncherConstants.LocalStandaloneUrl
+            : NormalizeServerUrl(localStandaloneBaseUrl);
         return mode switch
         {
             ServerMode.PresetRemote => activePreset.HasPresetRemote
                 ? activePreset.PresetRemoteUrl
-                : LauncherConstants.LocalStandaloneUrl,
-            ServerMode.LocalStandalone => LauncherConstants.LocalStandaloneUrl,
+                : effectiveLocalBase,
+            ServerMode.LocalStandalone => effectiveLocalBase,
             ServerMode.CustomServer => NormalizeServerUrl(customServerUrl),
             ServerMode.PureOfficial => string.Empty,
-            _ => LauncherConstants.LocalStandaloneUrl
+            _ => effectiveLocalBase
         };
     }
 

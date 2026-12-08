@@ -960,6 +960,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private long _lastFallbackPollMs;
     private long _lastContextRefreshMs;
     private int _lastAuthGeneration = -1;
+    private string _lastServerBaseRaw;
     private string _lastServerBase = string.Empty;
 
     // ── 数据状态缓存 ──────────────────────────────────────────────────────────
@@ -968,17 +969,26 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private volatile bool _stateDirty;
     private volatile bool _previewDirty;
     private readonly HashSet<string> _monsterMoreInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private volatile int _monsterMoreInFlightCount;
     private readonly HoverPreviewStateMachine _hoverSm = new(HoverPreviewStateMachine.DefaultDebounceMs);
 
     // ── 实时场景/配置监测状态 ─────────────────────────────────────────────────
     private bool _wasInRun;
+    private bool _cachedInRunState;
+    private float _nextInRunProbeTime;
     private bool _lastStorageOpen;
     private bool _lastInCombat;
-    private string _lastObservedRunStateKey = string.Empty;
+    private bool _lastInPostCombat;
+    private object _lastObservedStateObj;
+    private int _lastObservedStateNameInt = int.MinValue;
+    private float _nextLocalStateProbeTime;
     private int _appliedConfigVersion = -1;
     private float _nextFontCheckTime;
     private float _nextAnchorScanTime;
     private bool _curvePanelExpanded; // 默认贴左侧紧凑折叠，绝不遮挡棋盘
+    private bool _hasStashAnchoredPos;
+    private Vector2 _lastStashAnchoredPos;
+    private const float AnchoredPosDiffThresholdSqr = 0.25f; // 0.5px 阈值 Diff，避免每帧无意义标脏 UGUI Canvas
 
     // ── 面板内曲线可调选项（热同步 ConfigEntry）───────────────────────────────
     private CurveChartMode _chartMode = CurveChartMode.Combined;
@@ -1017,9 +1027,23 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private static PropertyInfo _skillProxyCardProp;
 
+    // ── 热路径零装箱编译委托（避免每帧 PropertyInfo.GetValue 装箱 bool / 拼串）──
+    private static Func<object> _getDataCurrentState;
+    private static Func<bool> _getDataIsStorageOpen;
+    private static Func<bool> _getDataIsInCombat;
+    private static Func<bool> _getDataIsInPostCombat;
+    private static Func<bool> _getCardAnyDragging;
+    private static Func<object> _getBoardMgrInstance;
+    private static Func<object, bool> _getBoardMgrStorageMoving;
+    private static Func<object, Transform> _getBoardMgrPlayerStashAnchor;
+    private static Type _cachedStateNameOwnerType;
+    private static Func<object, int> _getStateNameInt;
+
     // ── 新旧双输入系统热键（F6 / F7 / Tab）────────────────────────────────────
     private static bool _inputChecked;
     private static bool _legacyInputDisabled;
+    private static string _cachedHotkeyRaw;
+    private static int _cachedHotkeyMode = 1; // 0=None, 1=F6, 2=F7, 3=Tab
     private static Func<object> _getKbCurrent;
     private static Func<object, object> _getF6Key;
     private static Func<object, object> _getF7Key;
@@ -1107,7 +1131,16 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         public string BoundInstanceId = string.Empty;
         public int BoundSamples;
         public bool BoundFrozen;
-        public string LastRenderedKey = string.Empty;
+        public bool HasAnchoredPos;
+        public Vector2 LastAnchoredPos;
+        public bool HasRenderedOnce;
+        public string LastRenderedInstanceId = string.Empty;
+        public int LastRenderedSamples;
+        public int LastRenderedWins;
+        public int LastRenderedLosses;
+        public int LastRenderedDraws;
+        public bool LastRenderedFrozen;
+        public bool LastRenderedBusy;
     }
 
     private struct EncounterAnchorEntry
@@ -1137,18 +1170,28 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private sealed class AdvisorHudTicker : MonoBehaviour
     {
         internal CombatAdvisorHudModule Owner;
+        private ModuleHost _boundHost;
+        private CombatAdvisorHudModule _boundOwner;
+        private ModuleHost.GuardedInvoker _tickInvoker;
 
         private void Update()
         {
-            if (Owner == null) return;
+            var owner = Owner;
+            if (owner == null) return;
             var host = BazaarLauncherPlugin.Host;
             if (host != null)
             {
-                host.InvokeGuarded(Owner.Manifest.Id, "Tick", Owner.OnMainThreadTick);
+                if (_tickInvoker == null || !ReferenceEquals(_boundHost, host) || !ReferenceEquals(_boundOwner, owner))
+                {
+                    _boundHost = host;
+                    _boundOwner = owner;
+                    _tickInvoker = host.CreateGuardedInvoker(owner.Manifest.Id, "Tick", owner.OnMainThreadTick);
+                }
+                _tickInvoker.Invoke();
             }
             else
             {
-                try { Owner.OnMainThreadTick(); }
+                try { owner.OnMainThreadTick(); }
                 catch (Exception ex) { DiagLog.SwallowOnce("AdvisorHudTicker.Update", ex); }
             }
         }
@@ -1267,6 +1310,11 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private void OnActiveSceneChanged(Scene prev, Scene next)
     {
         _cachedMainCam = null;
+        _nextInRunProbeTime = 0f;
+        _nextLocalStateProbeTime = 0f;
+        _lastObservedStateObj = null;
+        _lastObservedStateNameInt = int.MinValue;
+        _hasStashAnchoredPos = false;
         CancelPreviewRequestAndClear();
         _hoverSm.Clear();
     }
@@ -1279,6 +1327,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             CancelAndDisposeCts(ref _sseCts);
             CancelAndDisposeCts(ref _moduleCts);
             _monsterMoreInFlight.Clear();
+            _monsterMoreInFlightCount = 0;
         }
         _sseConnected = false;
         Interlocked.Exchange(ref _pollInFlight, 0);
@@ -1319,6 +1368,11 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _dataCardAndSkillLookupProp = dataType.GetProperty("CardAndSkillLookup", anyStatic);
             _dataCardCtrlToBoardTargetProp = dataType.GetProperty("CardControllerToBoardTarget", anyStatic);
             _dataCurrentEncounterCtrlProp = dataType.GetProperty("CurrentEncounterController", anyStatic);
+
+            _getDataCurrentState = CompileStaticObjectGetter(_dataCurrentStateProp);
+            _getDataIsStorageOpen = CompileStaticBoolGetter(_dataIsStorageOpenProp);
+            _getDataIsInCombat = CompileStaticBoolGetter(_dataIsInCombatProp);
+            _getDataIsInPostCombat = CompileStaticBoolGetter(_dataIsInPostCombatProp);
         }
 
         Type cardCtrlType = GameInspector.FindTypeSafe("CardController");
@@ -1326,6 +1380,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             _cardCtrlCardDataProp = cardCtrlType.GetProperty("CardData", anyInst);
             _cardCtrlAnyDraggingProp = cardCtrlType.GetProperty("IsAnyCardDragging", anyStatic);
+            _getCardAnyDragging = CompileStaticBoolGetter(_cardCtrlAnyDraggingProp);
         }
 
         Type encounterCtrlType = GameInspector.FindTypeSafe("EncounterController");
@@ -1341,6 +1396,10 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _boardMgrInstanceProp = boardMgrType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
             _boardMgrStorageMovingProp = boardMgrType.GetProperty("StorageMoving", anyInst);
             _boardMgrPlayerStashAnchorField = boardMgrType.GetField("playerStashAnchor", anyInst);
+
+            _getBoardMgrInstance = CompileStaticObjectGetter(_boardMgrInstanceProp);
+            _getBoardMgrStorageMoving = CompileInstanceBoolGetter(boardMgrType, _boardMgrStorageMovingProp);
+            _getBoardMgrPlayerStashAnchor = CompileInstanceFieldGetter<Transform>(boardMgrType, _boardMgrPlayerStashAnchorField);
         }
 
         Type lookupType = GameInspector.FindTypeSafe("TheBazaar.Tooltips.CardAndSkillLookup");
@@ -1439,48 +1498,55 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         patcher.LogSummary("[CombatAdvisorHud] 补丁安装汇总");
     }
 
-    // ── Harmony 钩子回调（全部经 ModuleHost.InvokeGuarded 沙箱隔离）──────────
+    // ── Harmony 钩子回调（全部经 ModuleHost.InvokeGuarded 沙箱隔离，零闭包分配）──
+
+    private static readonly Action<CombatAdvisorHudModule, object> s_onCardHoverEnter = static (m, o) => m.HandleCardHoverEnter(o, isSkillProxy: false);
+    private static readonly Action<CombatAdvisorHudModule, object> s_onCardHoverExit = static (m, o) => m.HandleCardHoverExit(o, isSkillProxy: false);
+    private static readonly Action<CombatAdvisorHudModule, object> s_onSkillHoverEnter = static (m, o) => m.HandleCardHoverEnter(o, isSkillProxy: true);
+    private static readonly Action<CombatAdvisorHudModule, object> s_onSkillHoverExit = static (m, o) => m.HandleCardHoverExit(o, isSkillProxy: true);
+    private static readonly Action<CombatAdvisorHudModule, object> s_onTooltipRefresh = static (m, o) => m.RefreshTooltipTriggerFooter(o);
+    private static readonly Action<CombatAdvisorHudModule, object> s_onTooltipHide = static (m, o) => m.HideTooltipTriggerFooter(o);
 
     private static void OnCardPointerEnterPostfix(object __instance)
     {
         var inst = Instance;
         if (inst == null || !inst._moduleActive || __instance == null) return;
-        InvokeGuardedStatic(inst, "CardPointerEnter", () => inst.HandleCardHoverEnter(__instance, isSkillProxy: false));
+        InvokeGuardedStatic(inst, "CardPointerEnter", __instance, s_onCardHoverEnter);
     }
 
     private static void OnCardPointerExitPostfix(object __instance)
     {
         var inst = Instance;
         if (inst == null || !inst._moduleActive || __instance == null) return;
-        InvokeGuardedStatic(inst, "CardPointerExit", () => inst.HandleCardHoverExit(__instance, isSkillProxy: false));
+        InvokeGuardedStatic(inst, "CardPointerExit", __instance, s_onCardHoverExit);
     }
 
     private static void OnSkillPointerEnterPostfix(object __instance)
     {
         var inst = Instance;
         if (inst == null || !inst._moduleActive || __instance == null) return;
-        InvokeGuardedStatic(inst, "SkillPointerEnter", () => inst.HandleCardHoverEnter(__instance, isSkillProxy: true));
+        InvokeGuardedStatic(inst, "SkillPointerEnter", __instance, s_onSkillHoverEnter);
     }
 
     private static void OnSkillPointerExitPostfix(object __instance)
     {
         var inst = Instance;
         if (inst == null || !inst._moduleActive || __instance == null) return;
-        InvokeGuardedStatic(inst, "SkillPointerExit", () => inst.HandleCardHoverExit(__instance, isSkillProxy: true));
+        InvokeGuardedStatic(inst, "SkillPointerExit", __instance, s_onSkillHoverExit);
     }
 
     private static void OnTooltipShowPostfix(object __instance)
     {
         var inst = Instance;
         if (inst == null || !inst._moduleActive || __instance == null) return;
-        InvokeGuardedStatic(inst, "TooltipShow", () => inst.RefreshTooltipTriggerFooter(__instance));
+        InvokeGuardedStatic(inst, "TooltipShow", __instance, s_onTooltipRefresh);
     }
 
     private static void OnTooltipRenderPostfix(object __instance)
     {
         var inst = Instance;
         if (inst == null || !inst._moduleActive || __instance == null || _inTooltipResetDepth > 0) return;
-        InvokeGuardedStatic(inst, "TooltipRender", () => inst.RefreshTooltipTriggerFooter(__instance));
+        InvokeGuardedStatic(inst, "TooltipRender", __instance, s_onTooltipRefresh);
     }
 
     private static void OnTooltipResetPrefix()
@@ -1494,7 +1560,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         var inst = Instance;
         if (inst != null && __instance != null)
         {
-            InvokeGuardedStatic(inst, "TooltipReset", () => inst.HideTooltipTriggerFooter(__instance));
+            InvokeGuardedStatic(inst, "TooltipReset", __instance, s_onTooltipHide);
         }
         return __exception;
     }
@@ -1503,19 +1569,19 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     {
         var inst = Instance;
         if (inst == null || __instance == null) return;
-        InvokeGuardedStatic(inst, "TooltipFadeOut", () => inst.HideTooltipTriggerFooter(__instance));
+        InvokeGuardedStatic(inst, "TooltipFadeOut", __instance, s_onTooltipHide);
     }
 
-    private static void InvokeGuardedStatic(CombatAdvisorHudModule inst, string phase, Action action)
+    private static void InvokeGuardedStatic(CombatAdvisorHudModule inst, string phase, object arg, Action<CombatAdvisorHudModule, object> action)
     {
         var host = BazaarLauncherPlugin.Host;
         if (host != null)
         {
-            host.InvokeGuarded(inst.Manifest.Id, phase, action);
+            host.InvokeGuarded(inst.Manifest.Id, phase, inst, arg, action);
         }
         else
         {
-            try { action(); }
+            try { action(inst, arg); }
             catch (Exception ex) { DiagLog.SwallowOnce("CombatAdvisorHud." + phase, ex); }
         }
     }
@@ -1534,15 +1600,26 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             ApplyConfigToUi(force: false);
         }
 
+        float nowUnscaled = Time.unscaledTime;
+
         // 2. 低频刷新原生中文字库（一旦锁定原生 Noto 自动短路）
-        if (Time.unscaledTime >= _nextFontCheckTime)
+        if (nowUnscaled >= _nextFontCheckTime)
         {
-            _nextFontCheckTime = Time.unscaledTime + 2.5f;
+            _nextFontCheckTime = nowUnscaled + 2.5f;
             _ui.RefreshNativeAssetsIfNeeded();
         }
 
         bool hudEnabled = IsHudMasterEnabled();
-        bool inRun = hudEnabled && IsInActiveRun();
+        if (!hudEnabled)
+        {
+            _cachedInRunState = false;
+        }
+        else if (nowUnscaled >= _nextInRunProbeTime)
+        {
+            _nextInRunProbeTime = nowUnscaled + 0.15f;
+            _cachedInRunState = IsInActiveRun();
+        }
+        bool inRun = hudEnabled && _cachedInRunState;
 
         // 3. 进局/离局切换：离局立即断 SSE、取消在途请求并隐藏全部 HUD
         if (inRun != _wasInRun)
@@ -1564,37 +1641,55 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             return;
         }
 
-        // 4. 检测热切服或重登：自动重连 SSE 并刷新
+        // 4. 检测热切服或重登：引用快速路径避免每帧 TrimEnd 分配，变更时自动重连 SSE 并刷新
         int authGen = NameAuth.AuthGeneration;
-        string srvBase = NameAuth.GetServerBaseUrl();
-        if (authGen != _lastAuthGeneration || !string.Equals(srvBase, _lastServerBase, StringComparison.OrdinalIgnoreCase))
+        string rawSrv = BazaarLauncherPlugin.ServerBase?.Value ?? string.Empty;
+        if (authGen != _lastAuthGeneration || !ReferenceEquals(rawSrv, _lastServerBaseRaw))
         {
-            _lastAuthGeneration = authGen;
-            _lastServerBase = srvBase;
-            RestartSseSubscription();
-            TriggerStatePollAsync();
+            _lastServerBaseRaw = rawSrv;
+            string srvBase = NameAuth.GetServerBaseUrl();
+            if (authGen != _lastAuthGeneration || !string.Equals(srvBase, _lastServerBase, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastAuthGeneration = authGen;
+                _lastServerBase = srvBase;
+                RestartSseSubscription();
+                TriggerStatePollAsync();
+            }
         }
 
-        // 5. 快捷键展开/收起曲线面板（F6 默认，避让输入框聚焦）
+        // 5. 快捷键展开/收起曲线面板（F6 默认，仅在按下当帧检查输入框焦点，消除每帧 2 次 GetComponent）
         if (IsCurvePanelFeatureEnabled() && WasToggleHotkeyPressedThisFrame())
         {
             ToggleCurvePanelExpanded();
         }
 
-        // 6. 读取游戏局内状态变更（开背包 / 进战 / 切事件）触发即时同步
+        // 6. 读取游戏局内状态变更（零装箱编译委托 + StateName 0.15s 降频/引用变更触发，彻底消除每帧反射与拼串）
         bool storageOpen = ReadIsStorageOpen();
         bool inCombat = ReadIsInCombat();
         bool inPostCombat = ReadIsInPostCombat();
-        string curStateKey = BuildLocalRunStateKey(storageOpen, inCombat, inPostCombat);
-        bool localStateChanged = storageOpen != _lastStorageOpen
+        bool boolStateChanged = storageOpen != _lastStorageOpen
             || inCombat != _lastInCombat
-            || !string.Equals(curStateKey, _lastObservedRunStateKey, StringComparison.Ordinal);
+            || inPostCombat != _lastInPostCombat;
+
+        bool localStateChanged = boolStateChanged;
+        if (boolStateChanged || nowUnscaled >= _nextLocalStateProbeTime)
+        {
+            _nextLocalStateProbeTime = nowUnscaled + 0.15f;
+            object curState = ReadDataCurrentStateObj();
+            int stateNameInt = ReadRunStateNameInt(curState);
+            if (!ReferenceEquals(curState, _lastObservedStateObj) || stateNameInt != _lastObservedStateNameInt)
+            {
+                _lastObservedStateObj = curState;
+                _lastObservedStateNameInt = stateNameInt;
+                localStateChanged = true;
+            }
+        }
 
         if (localStateChanged)
         {
             _lastStorageOpen = storageOpen;
             _lastInCombat = inCombat;
-            _lastObservedRunStateKey = curStateKey;
+            _lastInPostCombat = inPostCombat;
             long nowMs = NowMonotonicMs();
             if (nowMs - _lastContextRefreshMs >= 800L)
             {
@@ -1648,10 +1743,14 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private void OnEnteredActiveRun()
     {
         _lastAuthGeneration = NameAuth.AuthGeneration;
+        _lastServerBaseRaw = BazaarLauncherPlugin.ServerBase?.Value ?? string.Empty;
         _lastServerBase = NameAuth.GetServerBaseUrl();
         _lastStorageOpen = ReadIsStorageOpen();
         _lastInCombat = ReadIsInCombat();
-        _lastObservedRunStateKey = string.Empty;
+        _lastInPostCombat = ReadIsInPostCombat();
+        _lastObservedStateObj = null;
+        _lastObservedStateNameInt = int.MinValue;
+        _nextLocalStateProbeTime = 0f;
         _stateDirty = true;
         _previewDirty = true;
         RestartSseSubscription();
@@ -1665,10 +1764,14 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             CancelAndDisposeCts(ref _sseCts);
             CancelAndDisposeCts(ref _previewCts);
             _monsterMoreInFlight.Clear();
+            _monsterMoreInFlightCount = 0;
         }
         _sseConnected = false;
         _latestState = null;
         _activePreview = null;
+        _lastObservedStateObj = null;
+        _lastObservedStateNameInt = int.MinValue;
+        _hasStashAnchoredPos = false;
         _hoverSm.Clear();
         _curveGraphic?.ClearAll();
         SetAllHudVisibility(false);
@@ -1915,6 +2018,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             if (_moduleCts == null || _moduleCts.IsCancellationRequested) return;
             if (!_monsterMoreInFlight.Add(encounterInstanceId)) return;
+            _monsterMoreInFlightCount = _monsterMoreInFlight.Count;
             token = _moduleCts.Token;
         }
 
@@ -1949,6 +2053,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
                 lock (_asyncLock)
                 {
                     _monsterMoreInFlight.Remove(encounterInstanceId);
+                    _monsterMoreInFlightCount = _monsterMoreInFlight.Count;
                 }
                 _stateDirty = true;
             }
@@ -2433,6 +2538,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _uiRootGo = null;
             _hudCanvas = null;
             _canvasRt = null;
+            _hasStashAnchoredPos = false;
             _curveGraphic = null;
         }
 
@@ -3056,12 +3162,12 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             if (_collapsedPreviewStripGo.activeSelf != stripVis) _collapsedPreviewStripGo.SetActive(stripVis);
         }
 
-        // 更新 SSE 实时连接指示灯
+        // 更新 SSE 实时连接指示灯（仅颜色变化时赋值，避免每帧标脏 Graphic）
         Color dotCol = _sseConnected
             ? NativeUguiFactory.ColEmeraldText
             : (_latestState != null ? NativeUguiFactory.ColGold : NativeUguiFactory.ColMuted);
-        if (_curveSseDot != null) _curveSseDot.color = dotCol;
-        if (_collapsedEarDot != null) _collapsedEarDot.color = dotCol;
+        if (_curveSseDot != null && _curveSseDot.color != dotCol) _curveSseDot.color = dotCol;
+        if (_collapsedEarDot != null && _collapsedEarDot.color != dotCol) _collapsedEarDot.color = dotCol;
     }
 
     private void SetAllHudVisibility(bool visible)
@@ -3354,7 +3460,13 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
                 float ox = BazaarLauncherPlugin.AdvisorStashDigestOffsetX?.Value ?? 0f;
                 float oy = BazaarLauncherPlugin.AdvisorStashDigestOffsetY?.Value ?? 0f;
-                _stashDigestRt.anchoredPosition = ClampInsideCanvas(baseAnchor + new Vector2(ox, oy), 156f, 90f);
+                Vector2 targetStashPos = ClampInsideCanvas(baseAnchor + new Vector2(ox, oy), 156f, 90f);
+                if (!_hasStashAnchoredPos || (_lastStashAnchoredPos - targetStashPos).sqrMagnitude > AnchoredPosDiffThresholdSqr)
+                {
+                    _stashDigestRt.anchoredPosition = targetStashPos;
+                    _lastStashAnchoredPos = targetStashPos;
+                    _hasStashAnchoredPos = true;
+                }
             }
         }
 
@@ -3438,23 +3550,46 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         var view = _monsterBadges[slotIdx];
         if (view == null || view.Root == null) return;
 
-        view.Rect.anchoredPosition = anchoredPos;
+        // 坐标阈值 Diff（0.5px）：静止时跳过 anchoredPosition 写入，彻底消除每帧标脏 UGUI Canvas
+        if (!view.HasAnchoredPos || (view.LastAnchoredPos - anchoredPos).sqrMagnitude > AnchoredPosDiffThresholdSqr)
+        {
+            view.Rect.anchoredPosition = anchoredPos;
+            view.LastAnchoredPos = anchoredPos;
+            view.HasAnchoredPos = true;
+        }
         view.BoundInstanceId = monster.EncounterInstanceId;
         view.BoundSamples = monster.Samples;
         view.BoundFrozen = monster.Frozen;
 
-        bool busy;
-        lock (_asyncLock)
+        bool busy = false;
+        if (_monsterMoreInFlightCount > 0 && !string.IsNullOrEmpty(monster.EncounterInstanceId))
         {
-            busy = !string.IsNullOrEmpty(monster.EncounterInstanceId)
-                && _monsterMoreInFlight.Contains(monster.EncounterInstanceId);
+            lock (_asyncLock)
+            {
+                busy = _monsterMoreInFlight.Contains(monster.EncounterInstanceId);
+            }
         }
 
         bool canMore = !monster.Frozen && monster.Samples < AdvisorHudCore.MaxMonsterSamples;
-        string renderKey = $"{monster.EncounterInstanceId}|{monster.Samples}|{monster.Wins}|{monster.Losses}|{monster.Draws}|{monster.Frozen}|{busy}";
-        if (!string.Equals(view.LastRenderedKey, renderKey, StringComparison.Ordinal))
+        bool needRedraw = !view.HasRenderedOnce
+            || view.LastRenderedSamples != monster.Samples
+            || view.LastRenderedWins != monster.Wins
+            || view.LastRenderedLosses != monster.Losses
+            || view.LastRenderedDraws != monster.Draws
+            || view.LastRenderedFrozen != monster.Frozen
+            || view.LastRenderedBusy != busy
+            || !string.Equals(view.LastRenderedInstanceId, monster.EncounterInstanceId, StringComparison.Ordinal);
+
+        if (needRedraw)
         {
-            view.LastRenderedKey = renderKey;
+            view.HasRenderedOnce = true;
+            view.LastRenderedInstanceId = monster.EncounterInstanceId ?? string.Empty;
+            view.LastRenderedSamples = monster.Samples;
+            view.LastRenderedWins = monster.Wins;
+            view.LastRenderedLosses = monster.Losses;
+            view.LastRenderedDraws = monster.Draws;
+            view.LastRenderedFrozen = monster.Frozen;
+            view.LastRenderedBusy = busy;
 
             double pct = AdvisorHudCore.NormalizeWinRatePercent(monster.WinRate, monster.Wins, monster.Samples);
             Color rateColor = pct >= 65.0
@@ -3796,21 +3931,42 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         };
     }
 
+    private static object ReadDataCurrentStateObj()
+    {
+        try
+        {
+            return _getDataCurrentState != null ? _getDataCurrentState() : _dataCurrentStateProp?.GetValue(null);
+        }
+        catch { return null; }
+    }
+
     private static bool ReadIsStorageOpen()
     {
-        try { return _dataIsStorageOpenProp?.GetValue(null) is bool b && b; }
+        try
+        {
+            if (_getDataIsStorageOpen != null) return _getDataIsStorageOpen();
+            return _dataIsStorageOpenProp?.GetValue(null) is bool b && b;
+        }
         catch { return false; }
     }
 
     private static bool ReadIsInCombat()
     {
-        try { return _dataIsInCombatProp?.GetValue(null) is bool b && b; }
+        try
+        {
+            if (_getDataIsInCombat != null) return _getDataIsInCombat();
+            return _dataIsInCombatProp?.GetValue(null) is bool b && b;
+        }
         catch { return false; }
     }
 
     private static bool ReadIsInPostCombat()
     {
-        try { return _dataIsInPostCombatProp?.GetValue(null) is bool b && b; }
+        try
+        {
+            if (_getDataIsInPostCombat != null) return _getDataIsInPostCombat();
+            return _dataIsInPostCombatProp?.GetValue(null) is bool b && b;
+        }
         catch { return false; }
     }
 
@@ -3818,9 +3974,10 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     {
         try
         {
-            object bm = _boardMgrInstanceProp?.GetValue(null);
-            if (bm is UnityEngine.Object uo && uo == null) return false;
-            return bm != null && _boardMgrStorageMovingProp?.GetValue(bm) is bool b && b;
+            object bm = _getBoardMgrInstance != null ? _getBoardMgrInstance() : _boardMgrInstanceProp?.GetValue(null);
+            if (bm == null || (bm is UnityEngine.Object uo && uo == null)) return false;
+            if (_getBoardMgrStorageMoving != null) return _getBoardMgrStorageMoving(bm);
+            return _boardMgrStorageMovingProp?.GetValue(bm) is bool b && b;
         }
         catch { return false; }
     }
@@ -3829,17 +3986,113 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     {
         try
         {
-            object bm = _boardMgrInstanceProp?.GetValue(null);
-            if (bm is UnityEngine.Object uo && uo == null) return null;
-            return bm != null ? _boardMgrPlayerStashAnchorField?.GetValue(bm) as Transform : null;
+            object bm = _getBoardMgrInstance != null ? _getBoardMgrInstance() : _boardMgrInstanceProp?.GetValue(null);
+            if (bm == null || (bm is UnityEngine.Object uo && uo == null)) return null;
+            if (_getBoardMgrPlayerStashAnchor != null) return _getBoardMgrPlayerStashAnchor(bm);
+            return _boardMgrPlayerStashAnchorField?.GetValue(bm) as Transform;
         }
         catch { return null; }
     }
 
     private static bool IsAnyCardDragging()
     {
-        try { return _cardCtrlAnyDraggingProp?.GetValue(null) is bool b && b; }
+        try
+        {
+            if (_getCardAnyDragging != null) return _getCardAnyDragging();
+            return _cardCtrlAnyDraggingProp?.GetValue(null) is bool b && b;
+        }
         catch { return false; }
+    }
+
+    private static int ReadRunStateNameInt(object curState)
+    {
+        if (curState == null) return int.MinValue;
+        try
+        {
+            Type stType = curState.GetType();
+            if (!ReferenceEquals(stType, _cachedStateNameOwnerType))
+            {
+                _cachedStateNameOwnerType = stType;
+                _getStateNameInt = CompileEnumOrIntMemberGetter(stType, "StateName");
+            }
+            if (_getStateNameInt != null) return _getStateNameInt(curState);
+            object val = GameInspector.GetMember(curState, "StateName");
+            return val != null ? val.GetHashCode() : int.MinValue;
+        }
+        catch
+        {
+            return int.MinValue;
+        }
+    }
+
+    private static Func<object> CompileStaticObjectGetter(PropertyInfo prop)
+    {
+        if (prop == null || prop.GetMethod == null) return null;
+        try
+        {
+            return Expression.Lambda<Func<object>>(Expression.Convert(Expression.Property(null, prop), typeof(object))).Compile();
+        }
+        catch { return null; }
+    }
+
+    private static Func<bool> CompileStaticBoolGetter(PropertyInfo prop)
+    {
+        if (prop == null || prop.GetMethod == null || prop.PropertyType != typeof(bool)) return null;
+        try
+        {
+            return Expression.Lambda<Func<bool>>(Expression.Property(null, prop)).Compile();
+        }
+        catch { return null; }
+    }
+
+    private static Func<object, bool> CompileInstanceBoolGetter(Type declaringType, PropertyInfo prop)
+    {
+        if (declaringType == null || prop == null || prop.GetMethod == null || prop.PropertyType != typeof(bool)) return null;
+        try
+        {
+            var p = Expression.Parameter(typeof(object), "inst");
+            return Expression.Lambda<Func<object, bool>>(
+                Expression.Property(Expression.Convert(p, declaringType), prop), p).Compile();
+        }
+        catch { return null; }
+    }
+
+    private static Func<object, T> CompileInstanceFieldGetter<T>(Type declaringType, FieldInfo field) where T : class
+    {
+        if (declaringType == null || field == null || !typeof(T).IsAssignableFrom(field.FieldType)) return null;
+        try
+        {
+            var p = Expression.Parameter(typeof(object), "inst");
+            Expression access = Expression.Field(Expression.Convert(p, declaringType), field);
+            if (field.FieldType != typeof(T)) access = Expression.Convert(access, typeof(T));
+            return Expression.Lambda<Func<object, T>>(access, p).Compile();
+        }
+        catch { return null; }
+    }
+
+    private static Func<object, int> CompileEnumOrIntMemberGetter(Type ownerType, string memberName)
+    {
+        if (ownerType == null) return null;
+        try
+        {
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy;
+            var p = Expression.Parameter(typeof(object), "inst");
+            var cast = Expression.Convert(p, ownerType);
+            var prop = ownerType.GetProperty(memberName, flags);
+            if (prop != null && prop.GetMethod != null && (prop.PropertyType.IsEnum || prop.PropertyType == typeof(int)))
+            {
+                return Expression.Lambda<Func<object, int>>(
+                    Expression.Convert(Expression.Property(cast, prop), typeof(int)), p).Compile();
+            }
+            var fld = ownerType.GetField(memberName, flags);
+            if (fld != null && (fld.FieldType.IsEnum || fld.FieldType == typeof(int)))
+            {
+                return Expression.Lambda<Func<object, int>>(
+                    Expression.Convert(Expression.Field(cast, fld), typeof(int)), p).Compile();
+            }
+        }
+        catch { }
+        return null;
     }
 
     private static object ReadCardControllerCardData(object ctrlObj)
@@ -3887,29 +4140,87 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         return false;
     }
 
-    private static string BuildLocalRunStateKey(bool storageOpen, bool inCombat, bool inPostCombat)
+    private static int GetCachedHotkeyMode()
     {
-        try
+        string raw = BazaarLauncherPlugin.AdvisorToggleHotkey?.Value;
+        if (ReferenceEquals(raw, _cachedHotkeyRaw))
         {
-            object curState = _dataCurrentStateProp?.GetValue(null);
-            string stName = curState != null ? (GameInspector.GetMember(curState, "StateName")?.ToString() ?? string.Empty) : string.Empty;
-            return $"{stName}|{(storageOpen ? 1 : 0)}|{(inCombat ? 1 : 0)}|{(inPostCombat ? 1 : 0)}";
+            return _cachedHotkeyMode;
         }
-        catch
+        _cachedHotkeyRaw = raw;
+        string trimmed = (raw ?? "F6").Trim();
+        if (string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, "None", StringComparison.OrdinalIgnoreCase))
         {
-            return $"{(storageOpen ? 1 : 0)}|{(inCombat ? 1 : 0)}|{(inPostCombat ? 1 : 0)}";
+            _cachedHotkeyMode = 0;
         }
+        else if (string.Equals(trimmed, "F7", StringComparison.OrdinalIgnoreCase))
+        {
+            _cachedHotkeyMode = 2;
+        }
+        else if (string.Equals(trimmed, "Tab", StringComparison.OrdinalIgnoreCase))
+        {
+            _cachedHotkeyMode = 3;
+        }
+        else
+        {
+            _cachedHotkeyMode = 1;
+        }
+        return _cachedHotkeyMode;
     }
 
     private static bool WasToggleHotkeyPressedThisFrame()
     {
-        string raw = (BazaarLauncherPlugin.AdvisorToggleHotkey?.Value ?? "F6").Trim();
-        if (string.IsNullOrEmpty(raw) || string.Equals(raw, "None", StringComparison.OrdinalIgnoreCase))
+        int mode = GetCachedHotkeyMode();
+        if (mode == 0)
         {
             return false;
         }
 
-        // 输入框聚焦期间屏蔽快捷键，防止打字误触发
+        if (!_inputChecked)
+        {
+            _inputChecked = true;
+            InitializeInputSystemDelegates();
+        }
+
+        bool pressed = false;
+        bool handledByNewInput = false;
+        if (_getKbCurrent != null && _getKeyPressedThisFrame != null)
+        {
+            try
+            {
+                object kb = _getKbCurrent();
+                if (kb != null)
+                {
+                    object keyCtrl = mode == 2 ? _getF7Key?.Invoke(kb) : (mode == 3 ? _getTabKey?.Invoke(kb) : _getF6Key?.Invoke(kb));
+                    if (keyCtrl != null)
+                    {
+                        handledByNewInput = true;
+                        pressed = _getKeyPressedThisFrame(keyCtrl);
+                    }
+                }
+            }
+            catch { }
+        }
+        if (!handledByNewInput && !_legacyInputDisabled)
+        {
+            try
+            {
+                KeyCode kc = mode == 2 ? KeyCode.F7 : (mode == 3 ? KeyCode.Tab : KeyCode.F6);
+                pressed = Input.GetKeyDown(kc);
+            }
+            catch (InvalidOperationException)
+            {
+                _legacyInputDisabled = true;
+            }
+            catch { }
+        }
+
+        if (!pressed)
+        {
+            return false;
+        }
+
+        // 仅在热键实际按下当帧检查输入框焦点，彻底消除每帧 2 次 GetComponent 开销
         var es = EventSystem.current;
         if (es != null && es.currentSelectedGameObject != null)
         {
@@ -3920,44 +4231,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }
         }
 
-        if (!_inputChecked)
-        {
-            _inputChecked = true;
-            InitializeInputSystemDelegates();
-        }
-
-        bool isF7 = string.Equals(raw, "F7", StringComparison.OrdinalIgnoreCase);
-        bool isTab = string.Equals(raw, "Tab", StringComparison.OrdinalIgnoreCase);
-
-        if (_getKbCurrent != null && _getKeyPressedThisFrame != null)
-        {
-            try
-            {
-                object kb = _getKbCurrent();
-                if (kb != null)
-                {
-                    object keyCtrl = isF7 ? _getF7Key?.Invoke(kb) : (isTab ? _getTabKey?.Invoke(kb) : _getF6Key?.Invoke(kb));
-                    if (keyCtrl != null) return _getKeyPressedThisFrame(keyCtrl);
-                }
-            }
-            catch { }
-        }
-
-        if (!_legacyInputDisabled)
-        {
-            try
-            {
-                KeyCode kc = isF7 ? KeyCode.F7 : (isTab ? KeyCode.Tab : KeyCode.F6);
-                return Input.GetKeyDown(kc);
-            }
-            catch (InvalidOperationException)
-            {
-                _legacyInputDisabled = true;
-            }
-            catch { }
-        }
-
-        return false;
+        return true;
     }
 
     private static void InitializeInputSystemDelegates()
