@@ -215,6 +215,16 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
                 dst_item = c_hub / item.relative_to(hub_dir)
                 dst_item.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(item, dst_item)
+
+        # 同步根目录极简启动入口与 README，并清理已下线的旧命令行脚本
+        for client_doc in ("启动大巴扎.bat", "README.md"):
+            src_doc = dist / "client" / client_doc
+            if src_doc.is_file():
+                shutil.copy2(src_doc, client_pkg_dir / client_doc)
+        for legacy_bat in ("install.bat", "启动本地单机版.bat"):
+            legacy_path = client_pkg_dir / legacy_bat
+            if legacy_path.is_file():
+                legacy_path.unlink()
         print("[OK] Synced dist/TheBazaar-自建服客户端")
 
         # Rebuild client zip
@@ -314,6 +324,9 @@ def verify_all(root: Path, steam_dir: Path | None) -> None:
             check("zip BazaarHub/BazaarHub.dll", sha256_bytes(zf.read("BazaarHub/BazaarHub.dll")), ref_hub_dll)
             check("zip BazaarHub/hostfxr.dll", "BazaarHub/hostfxr.dll" in names, True)
             check("zip BazaarHub/coreclr.dll", "BazaarHub/coreclr.dll" in names, True)
+            check("zip 启动大巴扎.bat present", "启动大巴扎.bat" in names, True)
+            check("zip legacy install.bat absent", "install.bat" in names, False)
+            check("zip legacy 启动本地单机版.bat absent", "启动本地单机版.bat" in names, False)
 
     # Loopback smoke test (强制屏蔽系统 DOTNET_ROOT 验证 Windows 自包含零运行时依赖)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

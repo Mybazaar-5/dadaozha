@@ -186,7 +186,9 @@ public sealed class PlayerRuleStore
 
         bool noPresetCards =
             (rules.StartingItems == null || rules.StartingItems.Count == 0) &&
-            (rules.StartingSkills == null || rules.StartingSkills.Count == 0);
+            (rules.StartingSkills == null || rules.StartingSkills.Count == 0) &&
+            (rules.StartingOfficialEventIds == null || rules.StartingOfficialEventIds.Count == 0) &&
+            !rules.AllowMultiplePartnerPortals;
 
         bool noLootOrBanMods =
             (rules.BannedEncounterIds == null || rules.BannedEncounterIds.Count == 0) &&

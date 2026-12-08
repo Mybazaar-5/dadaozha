@@ -57,8 +57,10 @@ public sealed class ServerProbeService : IDisposable
         long? uptimeSec = null;
         string? serverVersion = null;
         bool pingOk = false;
+        bool isLoopback = IsLoopbackUrl(normalized);
+        string? lastError = null;
 
-        // 1. 尝试 /api/ping?ts=...
+        // 1. 尝试 /api/ping?ts=...（复用大巴扎专属指纹校验，防止第三方 HTTP 服务的 200 OK 被误判在线）
         long clientTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var sw = Stopwatch.StartNew();
         try
@@ -68,18 +70,25 @@ public sealed class ServerProbeService : IDisposable
 
             if (resp.IsSuccessStatusCode)
             {
-                pingSupported = true;
                 latencyMs = Math.Max(1, sw.ElapsedMilliseconds);
                 string body = await resp.Content.ReadAsStringAsync(cancellationToken);
-                using JsonDocument doc = JsonDocument.Parse(body);
-                JsonElement root = doc.RootElement;
+                if (StandaloneServerHost.IsBazaarPingPayload(body))
+                {
+                    pingSupported = true;
+                    pingOk = true;
+                    using JsonDocument doc = JsonDocument.Parse(body);
+                    JsonElement root = doc.RootElement;
 
-                pingOk = !root.TryGetProperty("ok", out JsonElement okProp) || okProp.ValueKind != JsonValueKind.False;
-                onlinePlayers = TryGetInt(root, "onlinePlayers");
-                activeRuns = TryGetInt(root, "activeRuns");
-                activeLobbies = TryGetInt(root, "activeLobbies");
-                uptimeSec = TryGetLong(root, "uptimeSec") ?? TryGetLong(root, "uptime");
-                serverVersion = TryGetString(root, "serverVersion") ?? TryGetString(root, "version");
+                    onlinePlayers = TryGetInt(root, "onlinePlayers");
+                    activeRuns = TryGetInt(root, "activeRuns");
+                    activeLobbies = TryGetInt(root, "activeLobbies");
+                    uptimeSec = TryGetLong(root, "uptimeSec") ?? TryGetLong(root, "uptime");
+                    serverVersion = TryGetString(root, "serverVersion") ?? TryGetString(root, "version");
+                }
+                else
+                {
+                    lastError = isLoopback ? "目标本地端口响应非大巴扎服务(/api/ping)" : "目标服务未通过大巴扎指纹校验(/api/ping)";
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -91,9 +100,8 @@ public sealed class ServerProbeService : IDisposable
             // /api/ping 不可用时回退 /healthz
         }
 
-        // 2. 仅当 /api/ping 不可用或返回异常时回退探测 /healthz（/api/ping 已 200 OK 时直接跳过，消除双倍 RTT）
+        // 2. 仅当 /api/ping 不可用或返回异常时回退探测 /healthz（严格复用大巴扎指纹校验，杜绝第三方占口误判在线）
         bool healthzOk = pingOk;
-        string? lastError = null;
         if (!pingOk)
         {
             var healthSw = Stopwatch.StartNew();
@@ -110,16 +118,17 @@ public sealed class ServerProbeService : IDisposable
                     }
 
                     string body = await resp.Content.ReadAsStringAsync(cancellationToken);
-                    if (!string.IsNullOrWhiteSpace(body))
+                    if (StandaloneServerHost.IsBazaarHealthzPayload(body))
                     {
+                        healthzOk = true;
                         using JsonDocument doc = JsonDocument.Parse(body);
                         JsonElement root = doc.RootElement;
-                        healthzOk = !root.TryGetProperty("ok", out JsonElement okProp) || okProp.ValueKind != JsonValueKind.False;
                         uptimeSec ??= TryGetLong(root, "uptime") ?? TryGetLong(root, "uptimeSec");
                     }
                     else
                     {
-                        healthzOk = true;
+                        healthzOk = false;
+                        lastError = isLoopback ? "目标本地端口被非大巴扎服务占用(/healthz)" : "目标服务未通过大巴扎指纹校验(/healthz)";
                     }
                 }
                 else
@@ -165,6 +174,15 @@ public sealed class ServerProbeService : IDisposable
             StatusMessage = msg,
             CheckedAt = DateTimeOffset.Now
         };
+    }
+
+    private static bool IsLoopbackUrl(string url)
+    {
+        return Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+            && (uri.IsLoopback
+                || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Host, "::1", StringComparison.OrdinalIgnoreCase));
     }
 
     private static int? TryGetInt(JsonElement root, string name)

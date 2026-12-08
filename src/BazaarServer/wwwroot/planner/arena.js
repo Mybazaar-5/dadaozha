@@ -9,9 +9,15 @@
   const {
     h, clear, deepClone, clamp, toast, showError, openModal, confirmDialog, copyText,
     heroName, tierZh, fmtTime, ENCH_ZH, SIZE_W, apiRoot, apiPlanner, ensureCards,
+    MODE_ZH, playModeZh: bpPlayModeZh,
     findSocketCatalog, socketEffectKind, socketEffectIcon, socketEffectDisplayName,
     extractShareCodeFromText, state: plannerState,
   } = BP;
+  const arenaPlayModeZh = (m) => {
+    if (!m) return '常规';
+    if (typeof bpPlayModeZh === 'function') return bpPlayModeZh(m);
+    return (MODE_ZH && MODE_ZH[m]) || m;
+  };
 
   // ════════════════ 共享可视化与格式化工具（window.BazaarViz） ════════════════
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1178,7 +1184,7 @@
         const dayEntries = Array.isArray(r.days)
           ? r.days
           : (r.board || r.shareCode ? [r] : []);
-        const runTitle = `${heroName(r.hero || (r.board && r.board.hero))} · ${r.playMode || '常规'}${r.savedAt ? ` · ${fmtTime(r.savedAt)}` : ''}`;
+        const runTitle = `${heroName(r.hero || (r.board && r.board.hero))} · ${arenaPlayModeZh(r.playMode)}${r.savedAt ? ` · ${fmtTime(r.savedAt)}` : ''}`;
         if (!dayEntries.length) continue;
 
         if (dayEntries.length === 1 && !Array.isArray(r.days)) {

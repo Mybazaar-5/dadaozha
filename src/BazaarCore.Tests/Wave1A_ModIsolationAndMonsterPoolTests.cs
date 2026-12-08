@@ -49,7 +49,8 @@ public sealed class Wave1A_ModIsolationAndMonsterPoolTests
         string mechanicKey,
         string cardKey,
         string carrierId,
-        int shieldAmount = 24)
+        int shieldAmount = 24,
+        bool enabledByDefault = false)
     {
         Directory.CreateDirectory(Path.Combine(modDir, "mechanics"));
         Directory.CreateDirectory(Path.Combine(modDir, "cards"));
@@ -62,7 +63,8 @@ public sealed class Wave1A_ModIsolationAndMonsterPoolTests
             version = "1.0.0",
             author = "wave1a",
             scope = "multiplayer-safe",
-            affectsGhostPool = false
+            affectsGhostPool = false,
+            enabledByDefault
         }), Encoding.UTF8);
 
         string fullMechId = $"{modId}:{mechanicKey}";
@@ -237,7 +239,8 @@ public sealed class Wave1A_ModIsolationAndMonsterPoolTests
         try
         {
             ModRuntimeHooks.ClearAll();
-            WriteMechanicModToDir(Path.Combine(modsDir, "global-alpha"), "global-alpha", "alpha_shield", "alpha_dagger", carrierId);
+            // Bug 8 根治后 ModManifest.EnabledByDefault 默认为 false；此处显式声明 global-alpha 全局启用以验证房间隔离不污染全局钩子
+            WriteMechanicModToDir(Path.Combine(modsDir, "global-alpha"), "global-alpha", "alpha_shield", "alpha_dagger", carrierId, enabledByDefault: true);
             WriteMechanicModToDir(commSrc, "room-beta", "beta_shield", "beta_dagger", carrierId);
 
             var host = new ServerModHost(fx.Repo, fx.DataDir, stateDir, whitelist, modsRootOverride: modsDir);

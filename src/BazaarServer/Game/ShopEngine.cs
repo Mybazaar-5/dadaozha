@@ -171,7 +171,7 @@ public sealed class ShopEngine
         }
     }
 
-    /// <summary>P1-18：计算玩家当前生效的刷新费用修正值 RerollCostModifier（基础 + 光环 + 限时层，杜绝重复叠算）。</summary>
+    /// <summary>P1-18：计算玩家当前生效的刷新费用减免值 RerollCostModifier（官方 GameData.db 约定正数表示降费，如 Arbitrage / Cloche Hat；含基础 + 光环 + 限时层，杜绝重复叠算）。</summary>
     public int GetEffectiveRerollCostModifier()
     {
         if (_run.PlayerAttributes.TryGetValue(EPlayerAttributeType.RerollCostModifier, out int effectiveAttr) &&
@@ -179,13 +179,21 @@ public sealed class ShopEngine
         {
             return effectiveAttr;
         }
-        double layered = _run.PlayerAuraAdd.GetValueOrDefault("RerollCostModifier", 0.0)
-                       + _run.PlayerHourAdd.GetValueOrDefault("RerollCostModifier", 0.0)
-                       + _run.PlayerDayAdd.GetValueOrDefault("RerollCostModifier", 0.0);
-        return (int)Math.Round(layered);
+        double baseVal = _run.BasePlayerAttributes.GetValueOrDefault("RerollCostModifier", 0.0);
+        double add = _run.PlayerAuraAdd.GetValueOrDefault("RerollCostModifier", 0.0)
+                   + _run.PlayerHourAdd.GetValueOrDefault("RerollCostModifier", 0.0)
+                   + _run.PlayerDayAdd.GetValueOrDefault("RerollCostModifier", 0.0);
+        double addMult = _run.PlayerAuraAdditiveMult.GetValueOrDefault("RerollCostModifier", 0.0)
+                       + _run.PlayerHourAdditiveMult.GetValueOrDefault("RerollCostModifier", 0.0)
+                       + _run.PlayerDayAdditiveMult.GetValueOrDefault("RerollCostModifier", 0.0);
+        double pureMult = _run.PlayerAuraMult.GetValueOrDefault("RerollCostModifier", 1.0)
+                        * _run.PlayerHourMult.GetValueOrDefault("RerollCostModifier", 1.0)
+                        * _run.PlayerDayMult.GetValueOrDefault("RerollCostModifier", 1.0);
+        double effectiveMult = Math.Max(0.0, 1.0 + addMult) * pureMult;
+        return (int)Math.Round((baseVal + add) * effectiveMult);
     }
 
-    /// <summary>P1-18：对刷新原始基价叠加玩家 RerollCostModifier（如 Arbitrage / Cloche Hat）并下限钳制为 0。</summary>
+    /// <summary>P1-18：对刷新原始基价减去玩家 RerollCostModifier 减免（如 Arbitrage / Cloche Hat，官方均为正向 Add）并叠加海克斯差值，下限钳制为 0。</summary>
     public uint ComputeEffectiveRerollCost(uint baseCost)
     {
         if (_run.FreeFirstShopRerollPending)
@@ -200,7 +208,7 @@ public sealed class ShopEngine
                 return 0;
             }
         }
-        int adjusted = (int)baseCost + GetEffectiveRerollCostModifier();
+        int adjusted = (int)baseCost - GetEffectiveRerollCostModifier() + ResolveActiveHextechSummary().ShopRerollCostDelta;
         return (uint)Math.Max(0, adjusted);
     }
 
@@ -284,36 +292,82 @@ public sealed class ShopEngine
         return Guid.Parse("5e17cfc3-25c0-4a74-8a33-07ee972e6f6e");
     }
 
-    private static string PickRandomLegalEnchantment(BazaarCore.Models.CardTemplate? coreTpl, Random rng)
+    private static bool IsDeprecatedEnchantmentName(string? name)
+        => string.Equals(name, "Ethereal", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(name, "Mystical", StringComparison.OrdinalIgnoreCase);
+
+    public static bool HasLegalEnchantment(BazaarCore.Models.CardTemplate? coreTpl)
     {
-        if (coreTpl?.Enchantments is { Count: > 0 })
+        if (coreTpl?.Enchantments is not { Count: > 0 } supported)
+            return false;
+        for (int i = 0; i < EnchantmentNames.All.Length; i++)
         {
-            var keys = coreTpl.Enchantments.Keys.ToList();
-            return keys[rng.Next(keys.Count)];
+            if (supported.ContainsKey(EnchantmentNames.All[i]))
+                return true;
+        }
+        foreach (string key in supported.Keys)
+        {
+            if (!IsDeprecatedEnchantmentName(key))
+                return true;
+        }
+        return false;
+    }
+
+    public static string? PickRandomLegalEnchantment(BazaarCore.Models.CardTemplate? coreTpl, Random rng)
+    {
+        if (coreTpl != null)
+        {
+            if (coreTpl.Enchantments is not { Count: > 0 } supported)
+                return null;
+            var eligible = new List<string>(supported.Count);
+            for (int i = 0; i < EnchantmentNames.All.Length; i++)
+            {
+                string e = EnchantmentNames.All[i];
+                if (supported.ContainsKey(e))
+                    eligible.Add(e);
+            }
+            if (eligible.Count > 0)
+                return eligible[rng.Next(eligible.Count)];
+            var customKeys = supported.Keys
+                .Where(k => !IsDeprecatedEnchantmentName(k))
+                .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return customKeys.Count > 0 ? customKeys[rng.Next(customKeys.Count)] : null;
         }
         return ValidRandomEnchantments[rng.Next(ValidRandomEnchantments.Length)];
     }
 
+    private HextechActiveSummary ResolveActiveHextechSummary()
+        => _run.ActiveHextechIds.Count > 0
+            ? HextechAugmentCatalog.ResolveSummary(_run.ActiveHextechIds)
+            : HextechActiveSummary.Empty;
+
     internal void ApplyModeAndMutatorModifiersToEntry(RunState.CardEntry entry, bool isFree, bool isMerchant, Random rng)
     {
         var rules = ActiveRules ?? _run.CustomRules;
-        if (rules == null) return;
+        var hexSummary = ResolveActiveHextechSummary();
+        if (rules == null && _run.ActiveHextechIds.Count == 0) return;
 
-        // 1. 万物附魔（all_enchanted）：商店、战利品、奇遇生成的所有物品 100% 附带合法随机附魔
-        if (entry.Type == ECardType.Item
-            && !entry.Enchantment.HasValue
-            && rules.HasMutator(MutatorCatalog.AllEnchanted))
+        // 1. 万物附魔（all_enchanted）或海克斯附魔概率（秘法锻造 50% / 棱彩军械库 100%）
+        if (entry.Type == ECardType.Item && !entry.Enchantment.HasValue)
         {
-            var coreTpl = entry.CoreCard?.Template ?? _repo.GetCard(RunState.ResolveCoreTemplateId(entry));
-            string chosenEnch = PickRandomLegalEnchantment(coreTpl, rng);
-            ApplyOptionalEnchantment(entry, chosenEnch);
+            bool shouldEnchant = (rules?.HasMutator(MutatorCatalog.AllEnchanted) == true)
+                || hexSummary.ShopEnchantChance >= 1.0 - 1e-9
+                || (hexSummary.ShopEnchantChance > 0.0 && rng.NextDouble() < hexSummary.ShopEnchantChance);
+            if (shouldEnchant)
+            {
+                var coreTpl = entry.CoreCard?.Template ?? _repo.GetCard(RunState.ResolveCoreTemplateId(entry));
+                string? chosenEnch = PickRandomLegalEnchantment(coreTpl, rng);
+                if (!string.IsNullOrWhiteSpace(chosenEnch))
+                    ApplyOptionalEnchantment(entry, chosenEnch);
+            }
         }
 
-        // 2. 商店买价修正：沙盒 0 元商店 / shop_half_off 五折 / 预设物价倍率（如 ExtremeRoguelike 1.10x）
+        // 2. 商店买价修正：沙盒 0 元商店 / shop_half_off 五折 / 预设物价倍率 / 海克斯折扣倍率
         //    直接写入 CoreCard.PermanentMult["BuyPrice"]，防止 SyncShelfEntriesDiff 重算时把五折/倍率/0 元覆盖蒸发
         if (!isFree && isMerchant && entry.Type is ECardType.Item or ECardType.Skill)
         {
-            if (rules.IsSandboxRun && rules.SandboxZeroShopPrice)
+            if (rules != null && rules.IsSandboxRun && rules.SandboxZeroShopPrice)
             {
                 if (entry.CoreCard != null)
                     entry.CoreCard.PermanentMult["BuyPrice"] = 0.0;
@@ -324,13 +378,15 @@ public sealed class ShopEngine
             int baseBuy = entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0);
             if (baseBuy > 0)
             {
-                double mult = rules.ShopPriceMultiplier > 0 ? rules.ShopPriceMultiplier : 1.0;
-                if (rules.HasMutator(MutatorCatalog.ShopHalfOff))
+                double mult = (rules != null && rules.ShopPriceMultiplier > 0) ? rules.ShopPriceMultiplier : 1.0;
+                if (rules?.HasMutator(MutatorCatalog.ShopHalfOff) == true)
                     mult *= 0.50;
                 // P0-22（合流胶水 #4）：叠乘自定义突变词条声明的商店物价倍率
                 var mutSummary = ResolveActiveMutatorSummary(rules);
                 if (Math.Abs(mutSummary.ShopPriceMultiplier - 1.0) > 1e-6)
                     mult *= mutSummary.ShopPriceMultiplier;
+                if (Math.Abs(hexSummary.ShopPriceMultiplier - 1.0) > 1e-6)
+                    mult *= hexSummary.ShopPriceMultiplier;
                 if (Math.Abs(mult - 1.0) > 1e-6)
                 {
                     if (entry.CoreCard != null)
@@ -454,9 +510,11 @@ public sealed class ShopEngine
         _run.ActiveShelfOriginalPrices.Clear();
         if (clearMonsterLootPages)
         {
-            // P1-33：清空货架时默认重置 CurrentMaxSelections 与 BaseRerollCost，防止上游多选上限泄漏至 LevelUp 或下一遭遇
+            // P1-33 / Bug 2：清空货架时默认重置 CurrentMaxSelections、BaseRerollCost 与本次遭遇已见模板集，
+            // 防止上游多选上限或旧商店去重集泄漏至 LevelUp 或下一遭遇
             CurrentMaxSelections = null;
             _run.BaseRerollCost = null;
+            _run.CurrentEncounterSeenTemplateIds.Clear();
             _monsterLootPages.Clear();
             CurrentMonsterLootPageIndex = 0;
             _run.MonsterLootPages.Clear();
@@ -657,6 +715,126 @@ public sealed class ShopEngine
     }
 
     /// <summary>
+    /// 发放原生 3 选 1 海克斯强化货架（零小时消耗，复用原生 ERunState.Encounter + Skill 选卡界面与免费 RerollCommand）。
+    /// 每张海克斯以合法白名单 Skill GUID 借壳，并绑定 CustomCardId = "sys_hextech:&lt;id&gt;" 与零副作用虚拟 CoreCard。
+    /// </summary>
+    public List<IGameSimEvent> DealHextechAugmentOffer(int stage, bool isReroll = false)
+    {
+        var events = new List<IGameSimEvent>();
+        events.AddRange(ClearShelf());
+        CurrentMaxSelections = 1;
+
+        var rules = ActiveRules ?? _run.CustomRules;
+        bool isSandboxUnlimited = rules != null && rules.IsSandboxRun && rules.SandboxFreeInfiniteReroll;
+        if (!isReroll)
+        {
+            _run.PendingHextechStage = Math.Max(1, stage);
+            _run.HextechRerollCountInStage = 0;
+            _run.HextechRerollsLeft = isSandboxUnlimited ? (int)UnlimitedRerollsCount : HextechAugmentCatalog.DefaultRerollsPerStage;
+        }
+
+        // 基于 MasterSeed 派生独立确定性随机流（同 S 种子码同阶段同次刷新结果 100% 一致）
+        int masterSeed = _run.MasterSeed != 0 ? _run.MasterSeed : _run.RngSeed;
+        var hexRng = DailyChallengeSeedGenerator.CreateStreamRng(
+            masterSeed,
+            "hextech",
+            Math.Max(1, (int)_run.Day),
+            Math.Max(1, stage),
+            _run.HextechRerollCountInStage);
+
+        HextechTier? forcedTier = null;
+        if (isReroll && _run.HextechOfferIds.Count > 0)
+        {
+            // 同阶段刷新保持与当前阶段同品阶，确保“白银换白银、棱彩换棱彩”的直觉体验
+            var firstPrev = HextechAugmentCatalog.TryGet(_run.HextechOfferIds[0]);
+            if (firstPrev != null) forcedTier = firstPrev.Tier;
+        }
+
+        var prevOffer = isReroll ? new List<string>(_run.HextechOfferIds) : null;
+        var offered = HextechAugmentCatalog.RollOffer(
+            stage,
+            _run.ActiveHextechIds,
+            prevOffer,
+            hexRng,
+            forcedTier: forcedTier,
+            count: 3);
+
+        string anchorEncId = ResolveValidStarterEncounterId(_run.Hero);
+        _run.State = ERunState.Encounter;
+        _run.CurrentEncounterId = anchorEncId;
+        _run.IsInHextechSelection = true;
+        _run.HextechOfferIds.Clear();
+        _run.BaseRerollCost = 0;
+        _run.FreeFirstShopRerollPending = false;
+        _run.RerollCost = 0;
+        bool isEmptyOffer = offered.Count == 0;
+        int effectiveRerollsLeft = isEmptyOffer ? 0 : Math.Max(0, _run.HextechRerollsLeft);
+        _run.RerollsRemaining = (uint)effectiveRerollsLeft;
+        _run.SelectionRules = new TSelectionContextRules
+        {
+            CanSelectMultiple = false,
+            SelectionIsFree = true,
+            CanExit = isEmptyOffer,
+            RerollRules = effectiveRerollsLeft > 0
+                ? new RerollRules
+                {
+                    TotalAllowedRerolls = effectiveRerollsLeft,
+                    StartingCost = 0,
+                    CostIncrease = 0,
+                    CostMax = 0
+                }
+                : null
+        };
+
+        foreach (var aug in offered)
+        {
+            var entry = CreateHextechSkillCandidate(aug);
+            _run.Cards[entry.InstanceId] = entry;
+            _run.SelectionSet.Add(entry.InstanceId);
+            _run.HextechOfferIds.Add(aug.Id);
+            events.Add(new GameSimEventCardDealt(entry.InstanceId, entry.TemplateId.ToString(), ECardType.Skill));
+        }
+
+        _run.VisualBindingsRevision++;
+        events.Add(new GameSimEventStateTransitioned(ERunState.Encounter, anchorEncId));
+        return events;
+    }
+
+    private RunState.CardEntry CreateHextechSkillCandidate(HextechAugmentMetadata aug)
+    {
+        string instId = NewId("skl");
+        ETier tier = aug.Tier switch
+        {
+            HextechTier.Silver => ETier.Silver,
+            HextechTier.Gold => ETier.Gold,
+            _ => ETier.Diamond
+        };
+        var coreTier = ToCoreTier(tier);
+        var virtualTpl = HextechAugmentCatalog.TryGetVirtualSkillTemplate(aug.Id)!;
+        var coreInst = new CardInstance(virtualTpl, coreTier, enchantment: null, instanceId: instId);
+        coreInst.BaseAttributes["BuyPrice"] = 0;
+        coreInst.BaseAttributes["SellPrice"] = 0;
+
+        var entry = new RunState.CardEntry
+        {
+            InstanceId = instId,
+            TemplateId = Guid.Parse(aug.BaseVisualTemplateId),
+            CustomCardId = aug.VisualBindingId,
+            Type = ECardType.Skill,
+            Size = ECardSize.Small,
+            Tier = tier,
+            Owner = null,
+            Socket = null,
+            Section = null,
+            IsFreeCandidate = true,
+            CoreCard = coreInst,
+        };
+        entry.Attributes[ECardAttributeType.BuyPrice] = 0;
+        entry.Attributes[ECardAttributeType.SellPrice] = 0;
+        return entry;
+    }
+
+    /// <summary>
     /// 官方 1.0.13122 Day 1 Hour 1 开局入口：所有英雄直接进入白昼遭遇 3 选 1（Choice 态）。
     /// （Dooley 的 Core Initialization 为 Lv2 升级必出奖励，Dooley's Crib 为高阶遭遇。）
     /// </summary>
@@ -736,8 +914,10 @@ public sealed class ShopEngine
             : null;
         bool IsBanned(string id) => bannedIds != null && bannedIds.Contains(id);
 
+        var hexSummary = ResolveActiveHextechSummary();
         bool hasMultipliers = (effectiveRules?.EncounterCategoryMultipliers is { Count: > 0 })
-                           || (effectiveRules?.HasMutator(MutatorCatalog.EventCarnival) == true);
+                           || (effectiveRules?.HasMutator(MutatorCatalog.EventCarnival) == true)
+                           || Math.Abs(hexSummary.EventAndPedestalWeightMultiplier - 1.0) > 1e-6;
         var effectiveIndex = hasMultipliers ? (archetypeIndex ?? GetOrBuildArchetypeIndex()) : archetypeIndex;
 
         double GetCategoryMultiplier(EEncounterWeightCategory category)
@@ -751,14 +931,20 @@ public sealed class ShopEngine
                 if (effectiveRules.EncounterCategoryMultipliers.TryGetValue(key, out double m) && double.IsFinite(m))
                     mult = Math.Max(0.0, m);
             }
-            // 肉鸽词条 event_carnival：白昼奇遇事件与附魔/升阶祭坛出现权重 ×2.5
-            if (effectiveRules?.HasMutator(MutatorCatalog.EventCarnival) == true && category is
+            bool isEventOrPedestal = category is
                 EEncounterWeightCategory.PedestalEnchant or EEncounterWeightCategory.PedestalEnchantRandom
                 or EEncounterWeightCategory.PedestalUpgrade or EEncounterWeightCategory.EventCultAndMystery
                 or EEncounterWeightCategory.EventExpeditionAgent or EEncounterWeightCategory.EventEconomyStats
-                or EEncounterWeightCategory.EventFreeDealTransform)
+                or EEncounterWeightCategory.EventFreeDealTransform;
+            // 肉鸽词条 event_carnival：白昼奇遇事件与附魔/升阶祭坛出现权重 ×2.5
+            if (effectiveRules?.HasMutator(MutatorCatalog.EventCarnival) == true && isEventOrPedestal)
             {
                 mult *= 2.5;
+            }
+            // 海克斯强化（行商直通 1.5x / 狂欢通行证 2.0x）
+            if (isEventOrPedestal && Math.Abs(hexSummary.EventAndPedestalWeightMultiplier - 1.0) > 1e-6)
+            {
+                mult *= hexSummary.EventAndPedestalWeightMultiplier;
             }
             return mult;
         }
@@ -936,9 +1122,9 @@ public sealed class ShopEngine
             foreach (var ev in allHourlyEvents)
                 includedEventIds.Add(ev.Id);
 
-            // P0-16：接入数据驱动的 GuidOnly 白昼遭遇目录（37 套右槽四阶免费物品 + 分天事件 + 独立有效特殊事件 + Deadly Duel/Epic Battle）
+            // P0-16 / P2：接入数据驱动的 GuidOnly 白昼遭遇目录（37 套右槽四阶免费物品按确定性 streamRng 重叠天混出 + 分天事件 + 独立有效特殊事件 + Deadly Duel/Epic Battle）
             var guidOnlyBonusChallenges = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (guidCard, guidRole, guidTierExempt) in _pool.GetGuidOnlyHourlyCatalog().ResolveForHeroAndDay(hero, actualDay))
+            foreach (var (guidCard, guidRole, guidTierExempt) in _pool.GetGuidOnlyHourlyCatalog().ResolveForHeroAndDay(hero, actualDay, streamRng, _pool.TierChancesByDay))
             {
                 if (includedEventIds.Contains(guidCard.Id))
                     continue;
@@ -1050,8 +1236,7 @@ public sealed class ShopEngine
                 }
                 else
                 {
-                    if (!isMerch)
-                        nonMerchants.Add(e);
+                    nonMerchants.Add(e);
 
                     if (slot is EOfficialEncounterSlot.RightFreeItem or EOfficialEncounterSlot.RightUtility)
                     {
@@ -1068,6 +1253,10 @@ public sealed class ShopEngine
                 }
             }
 
+            // P0-3 / P2：对右槽同 NormalizedKey 的多阶 Always 变体（Gunpowder Cache / Moonlit Meadow 等）按当天合法品阶
+            // 折叠为【唯一 1 张】入池，彻底消除多变体同池碰撞导致的权重 2~4 倍膨胀
+            CollapseDuplicateRightFreeVariants(rightEvents, actualDay, streamRng);
+
             var activeEventPool = nonZeroEvents.Count > 0 ? nonZeroEvents : allHourlyEvents;
             var activeWeightFn = nonZeroEvents.Count > 0 ? weightFn : null;
 
@@ -1083,7 +1272,9 @@ public sealed class ShopEngine
             }
             else if (!hasMultipliers)
             {
-                var allMerchants = allHourlyEvents.Where(e => IsMerchantEncounter(e)).ToList();
+                var allMerchants = allHourlyEvents
+                    .Where(e => OfficialEncounterSchedule.ClassifySlot(e, IsMerchantEncounter(e)) == EOfficialEncounterSlot.LeftMerchant)
+                    .ToList();
                 m1 = RollEmpiricalSlotEncounterWithDailyDedup(allMerchants, maxMerchantDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: false, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
                   ?? RollEmpiricalSlotEncounterWithDailyDedup(allMerchants, maxMerchantDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
                   ?? RollEmpiricalSlotEncounterWithDailyDedup(allMerchants, maxMerchantDayTier, pickedIds, visitedSingleSpawn: null, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng);
@@ -1111,10 +1302,12 @@ public sealed class ShopEngine
                     return lazyNonMerchantFallback;
                 if (!hasCustomWeights && nonMerchants.Count > 0)
                     return lazyNonMerchantFallback = nonMerchants;
-                var nonMerchantAll = allHourlyEvents.Where(e => !IsMerchantEncounter(e) && HasPlayableEncounterPayload(e)).ToList();
+                var nonMerchantAll = allHourlyEvents
+                    .Where(e => OfficialEncounterSchedule.ClassifySlot(e, IsMerchantEncounter(e)) != EOfficialEncounterSlot.LeftMerchant && HasPlayableEncounterPayload(e))
+                    .ToList();
                 return lazyNonMerchantFallback = nonMerchantAll.Count > 0
                     ? nonMerchantAll
-                    : allHourlyEvents.Where(e => !IsMerchantEncounter(e)).ToList();
+                    : allHourlyEvents.Where(e => OfficialEncounterSchedule.ClassifySlot(e, IsMerchantEncounter(e)) != EOfficialEncounterSlot.LeftMerchant).ToList();
             }
 
             List<CardPool.CardTemplate> effectiveMiddlePool = middleEvents.Count > 0
@@ -1159,7 +1352,8 @@ public sealed class ShopEngine
             {
                 var rawPedestals = _pool.HourlyEncounters(hero, "PedestalEncounter");
                 var eligiblePedestals = guaranteedPedestalHour
-                    ? rawPedestals.Where(p => !IsExcludedInRun(p.Id) && !IsBanned(p.Id) && !CardPool.IsExcludedDevOrStoryTemplate(p)).ToList()
+                    ? rawPedestals.Where(p => !IsExcludedInRun(p.Id) && !IsBanned(p.Id) && !CardPool.IsExcludedDevOrStoryTemplate(p) &&
+                                              (actualDay >= 10 || !CardPool.NonHourlyMilestoneEnchantPedestalIds.Contains(p.Id))).ToList()
                     : rawPedestals.Where(IsEligibleEncounter).ToList();
 
                 // 官方地图基座（Forja Day 9+ / The Artist Day 8+ / B1&B2 / Sterling）豁免 maxDayTier
@@ -1705,7 +1899,8 @@ public sealed class ShopEngine
             return true;
         string? id = tpl?.Id ?? coreTpl?.Id;
         if (string.IsNullOrWhiteSpace(id)) return false;
-        if (id.Equals(CardPool.PedestalTheArtistId, StringComparison.OrdinalIgnoreCase))
+        if (id.Equals(CardPool.PedestalTheArtistId, StringComparison.OrdinalIgnoreCase) ||
+            CardPool.NonHourlyMilestoneEnchantPedestalIds.Contains(id))
             return true;
         return EnforceArtificialSingleSpawnPedestals && ArtificialSingleSpawnPedestalIds.Contains(id);
     }
@@ -1798,9 +1993,91 @@ public sealed class ShopEngine
             ? eligibleTakeovers[0]
             : eligibleTakeovers[streamRng.Next(eligibleTakeovers.Count)];
         double tkMult = getEncounterMultiplier(chosen);
-        return RollTakeoverChanceWithIncrement(chosen, defaultBaseChance: 0.12, tkMult, streamRng, maxChance: 0.95)
+        // P0-1：废弃硬编码 defaultBaseChance=0.12（会导致 ~40%/天），改按 OfficialEncounterSchedule.DailyOfferedPct[day]
+        // 反算单小时独立触发率 p_hour = 1 - (1 - p_day)^0.25，并兼容自定义倍率与 SpawningChance > 0 的卡
+        double scheduleHourChance = OfficialEncounterSchedule.ComputeTakeoverHourChance(
+            chosen,
+            effectiveDay,
+            fallbackHourChance: 0.005);
+        return RollTakeoverChanceWithIncrement(chosen, defaultBaseChance: scheduleHourChance, tkMult, streamRng, maxChance: 0.95)
             ? chosen
             : null;
+    }
+
+    /// <summary>
+    /// P0-3 / P2：对右槽候选池中同 NormalizedKey 的多阶 Always 变体（Gunpowder Cache / Moonlit Meadow 等）
+    /// 按当天合法品阶与确定性 <paramref name="streamRng"/> 折叠为【唯一 1 张】入池，彻底消除同键多卡重复领权重导致的权重膨胀。
+    /// </summary>
+    private void CollapseDuplicateRightFreeVariants(
+        List<CardPool.CardTemplate> rightEvents,
+        int effectiveDay,
+        Random streamRng)
+    {
+        if (rightEvents.Count <= 1) return;
+
+        Dictionary<string, List<CardPool.CardTemplate>>? groupsByKey = null;
+        var seenFirstByKey = new Dictionary<string, CardPool.CardTemplate>(rightEvents.Count, StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < rightEvents.Count; i++)
+        {
+            var ev = rightEvents[i];
+            string key = OfficialEncounterSchedule.NormalizeKey(ev.InternalName);
+            if (string.IsNullOrEmpty(key)) continue;
+
+            if (seenFirstByKey.TryGetValue(key, out var first))
+            {
+                groupsByKey ??= new Dictionary<string, List<CardPool.CardTemplate>>(StringComparer.OrdinalIgnoreCase);
+                if (!groupsByKey.TryGetValue(key, out var list))
+                {
+                    list = new List<CardPool.CardTemplate>(4) { first };
+                    groupsByKey[key] = list;
+                }
+                list.Add(ev);
+            }
+            else
+            {
+                seenFirstByKey[key] = ev;
+            }
+        }
+
+        if (groupsByKey == null) return;
+
+        var chosenByKey = new Dictionary<string, CardPool.CardTemplate>(groupsByKey.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (string key in groupsByKey.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+        {
+            var variants = groupsByKey[key];
+            variants.Sort((a, b) =>
+            {
+                int tc = ParseTier(a.StartingTier).CompareTo(ParseTier(b.StartingTier));
+                return tc != 0 ? tc : StringComparer.OrdinalIgnoreCase.Compare(a.Id, b.Id);
+            });
+            chosenByKey[key] = OfficialEncounterSchedule.PickRightFreeTierVariant(
+                key,
+                variants,
+                effectiveDay,
+                streamRng,
+                _pool.TierChancesByDay);
+        }
+
+        var emittedKeys = new HashSet<string>(chosenByKey.Count, StringComparer.OrdinalIgnoreCase);
+        int writeIdx = 0;
+        for (int i = 0; i < rightEvents.Count; i++)
+        {
+            var ev = rightEvents[i];
+            string key = OfficialEncounterSchedule.NormalizeKey(ev.InternalName);
+            if (!string.IsNullOrEmpty(key) && chosenByKey.TryGetValue(key, out var chosen))
+            {
+                if (emittedKeys.Add(key))
+                    rightEvents[writeIdx++] = chosen;
+            }
+            else
+            {
+                rightEvents[writeIdx++] = ev;
+            }
+        }
+
+        if (writeIdx < rightEvents.Count)
+            rightEvents.RemoveRange(writeIdx, rightEvents.Count - writeIdx);
     }
 
     /// <summary>
@@ -2317,10 +2594,34 @@ public sealed class ShopEngine
         bool applySyntheticDiscounts = true,
         int? spawnCountOverride = null)
     {
-        // 问题 6 修复：isReroll == true 时保留刷新前非空 CurrentMaxSelections 与 BaseRerollCost，
-        // 防止 ClearShelf() + ApplySelectionContextRules() 清空多选上限退化为白嫖/死锁，并杜绝刷价光环重复叠价雪球
+        // 问题 6 & Bug 2 修复：isReroll == true 时保留刷新前非空 CurrentMaxSelections、BaseRerollCost，
+        // 以及本次访问累计已展示过的逻辑模板 ID（含刷新前仍在货架上的商品与此前已买走的商品），
+        // 防止 ClearShelf() 清空状态导致重掷刷出刷新前同卡或刷价/上限异常
         int? preservedMaxSelections = isReroll ? CurrentMaxSelections : null;
         uint? preservedBaseRerollCost = isReroll ? _run.BaseRerollCost : null;
+        HashSet<string>? previousShelfTemplateIds = null;
+        HashSet<string>? preservedSeenTemplateIds = null;
+        if (isReroll)
+        {
+            previousShelfTemplateIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string selId in _run.SelectionSet)
+            {
+                if (string.Equals(selId, _run.ActiveEncounterCardInstanceId, StringComparison.Ordinal))
+                    continue;
+                if (_run.Cards.TryGetValue(selId, out var prevEntry))
+                {
+                    string prevTplId = RunState.ResolveCoreTemplateId(prevEntry);
+                    if (!string.IsNullOrWhiteSpace(prevTplId))
+                        previousShelfTemplateIds.Add(prevTplId);
+                }
+            }
+            bool sameEncounter = string.IsNullOrEmpty(_run.CurrentEncounterId)
+                || string.Equals(_run.CurrentEncounterId, encounterTemplateId, StringComparison.OrdinalIgnoreCase);
+            preservedSeenTemplateIds = sameEncounter
+                ? new HashSet<string>(_run.CurrentEncounterSeenTemplateIds, StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            preservedSeenTemplateIds.UnionWith(previousShelfTemplateIds);
+        }
 
         var events = new List<IGameSimEvent>();
         events.AddRange(ClearShelf());
@@ -2337,6 +2638,11 @@ public sealed class ShopEngine
                 CurrentMaxSelections = preservedMaxSelections;
             if (preservedBaseRerollCost.HasValue)
                 _run.BaseRerollCost = preservedBaseRerollCost;
+            if (preservedSeenTemplateIds != null)
+            {
+                foreach (string seenId in preservedSeenTemplateIds)
+                    _run.CurrentEncounterSeenTemplateIds.Add(seenId);
+            }
         }
 
         _run.State = ERunState.Encounter;
@@ -2359,21 +2665,25 @@ public sealed class ShopEngine
             }
         }
         IReadOnlySet<string>? validAssetIds = _pool.GetEffectiveValidAssetIds();
-        var effectiveCustomRules = customRules ?? ActiveRules;
+        var effectiveCustomRules = customRules ?? ActiveRules ?? _run.CustomRules;
         var archetypeResolver = ResolveArchetypeResolver(effectiveCustomRules, archetypeIndex);
         var shelfRng = ResolveStreamRng(
             isReroll ? DailyChallengeSeedGenerator.StreamReroll : DailyChallengeSeedGenerator.StreamShop,
             isReroll ? _run.DailyRerollSequence : 0);
 
-        // 商店刷新策略扩展：沙盒无限免刷 / 血色黑市 0 金刷（消耗生命上限）/ 商店全折刷费减半 / BossRush Hour 1 首刷免费 / P0-22 自定义词条与模式首刷免费
+        // 商店刷新策略扩展：沙盒无限免刷 / 血色黑市 0 金刷（消耗生命上限）/ 商店全折刷费减半 / BossRush Hour 1 首刷免费 / 海克斯首刷免费 / P0-22 自定义词条与模式首刷免费
         var customMutSummary = ResolveActiveMutatorSummary(effectiveCustomRules);
+        var hexSummary = ResolveActiveHextechSummary();
+        double effectiveHighTierBonusPct = Math.Clamp(
+            (effectiveCustomRules?.ShopHighTierBonusPct ?? 0.0) + hexSummary.ShopHighTierBonusPct,
+            0.0, 100.0);
         if (isReroll)
         {
             _run.FreeFirstShopRerollPending = false;
         }
-        else if (isMerchant && effectiveCustomRules != null)
+        else if (isMerchant && (effectiveCustomRules != null || hexSummary.FreeFirstShopReroll))
         {
-            if (effectiveCustomRules.IsSandboxRun && effectiveCustomRules.SandboxFreeInfiniteReroll)
+            if (effectiveCustomRules?.IsSandboxRun == true && effectiveCustomRules.SandboxFreeInfiniteReroll)
             {
                 _run.FreeFirstShopRerollPending = false;
                 _run.BaseRerollCost = 0;
@@ -2393,11 +2703,12 @@ public sealed class ShopEngine
                     };
                 }
             }
-            else if (effectiveCustomRules.HasMutator(MutatorCatalog.BloodMarket))
+            else if (effectiveCustomRules?.HasMutator(MutatorCatalog.BloodMarket) == true)
             {
-                // 特殊模式 #7 修复：血色黑市与 BossRush Hour 1 / 自定义首刷免费并存时保留首次免费标记，首刷不扣血
+                // 特殊模式 #7 修复：血色黑市与 BossRush Hour 1 / 海克斯 / 自定义首刷免费并存时保留首次免费标记，首刷不扣血
                 bool hasFreeFirstReroll = (effectiveCustomRules.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
                     || customMutSummary.FreeFirstShopReroll
+                    || hexSummary.FreeFirstShopReroll
                     || CustomModeFreeFirstShopReroll;
                 _run.FreeFirstShopRerollPending = hasFreeFirstReroll;
                 _run.BaseRerollCost = 0;
@@ -2418,8 +2729,9 @@ public sealed class ShopEngine
                     };
                 }
             }
-            else if ((effectiveCustomRules.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
+            else if ((effectiveCustomRules?.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
                      || customMutSummary.FreeFirstShopReroll
+                     || hexSummary.FreeFirstShopReroll
                      || CustomModeFreeFirstShopReroll)
             {
                 // P1-7：保留商店原始 BaseRerollCost（为空时默认 2u），通过独立一次性标记实现首刷 0 元而不破坏后续刷新基价递推
@@ -2428,7 +2740,7 @@ public sealed class ShopEngine
                     int ruleStart = _run.SelectionRules.RerollRules?.StartingCost ?? 0;
                     _run.BaseRerollCost = ruleStart > 0 ? (uint)ruleStart : 2u;
                 }
-                if (effectiveCustomRules.HasMutator(MutatorCatalog.ShopHalfOff) && _run.BaseRerollCost.Value > 0)
+                if (effectiveCustomRules?.HasMutator(MutatorCatalog.ShopHalfOff) == true && _run.BaseRerollCost.Value > 0)
                 {
                     _run.BaseRerollCost = (uint)Math.Max(1, (int)Math.Round(_run.BaseRerollCost.Value * 0.5));
                 }
@@ -2450,7 +2762,8 @@ public sealed class ShopEngine
                     };
                 }
             }
-            else if (effectiveCustomRules.HasMutator(MutatorCatalog.ShopHalfOff) && _run.RerollCost > 0)
+            else if (effectiveCustomRules?.HasMutator(MutatorCatalog.ShopHalfOff) == true &&
+                     (_run.BaseRerollCost ?? _run.RerollCost) > 0)
             {
                 _run.FreeFirstShopRerollPending = false;
                 uint halfBase = (uint)Math.Max(1, (int)Math.Round((_run.BaseRerollCost ?? _run.RerollCost) * 0.5));
@@ -2484,6 +2797,7 @@ public sealed class ShopEngine
         };
 
         var spawnContext = coreTpl?.SelectionContext?.SpawnContext ?? poolTpl?.SelectionContext?.SpawnContext;
+        var goodsKind = ResolveMerchantGoodsKind(poolTpl, coreTpl, spawnContext, isMerchant);
 
         // V13.1 问题 #6：无尽/加时天数（Day > NumberOfDays，如 Day 11+）遇 Wishing Fountain 等仅定义 Day 1..10 分支的事件时，
         // 若原始天数无法命中任何 TPrerequisiteRun 天数分支、而钳制至 NumberOfDays（Day 10）可命中，则优雅回退至上限日，
@@ -2511,6 +2825,35 @@ public sealed class ShopEngine
                             || HasAllowDuplicatesBehavior(spawnContext);
         bool allowPlayerDuplicates = HasAllowPlayerDuplicatesBehavior(spawnContext);
 
+        // Bug 2（方案 A1）：同次进店重掷优先排除本次访问累计已见模板（含已买与未买）；
+        // 常规单刷商店（TotalAllowedRerolls == 1）严格对齐官方允许小池少于 3 张（仅在 0 张空店时兜底回退）；
+        // 多次/无限重掷商店（Pearl's Dig Site / Aerodrome / 沙盒无限刷 / 血色黑市）抽干后自动清空更早轮开启新一轮循环，同时尽量避开紧邻上一轮货架。
+        bool useVisitRerollDedup = isReroll && !allowDuplicates && _run.CurrentEncounterSeenTemplateIds.Count > 0;
+        bool isMultiRerollShop =
+            (effectiveCustomRules?.IsSandboxRun == true && effectiveCustomRules.SandboxFreeInfiniteReroll)
+            || effectiveCustomRules?.HasMutator(MutatorCatalog.BloodMarket) == true
+            || _run.SelectionRules.RerollRules == null
+            || _run.SelectionRules.RerollRules.TotalAllowedRerolls == null
+            || _run.SelectionRules.RerollRules.TotalAllowedRerolls > 1;
+        bool didCycleReset = false;
+
+        IReadOnlySet<string>? BuildFilteredValidAssetIds(IReadOnlySet<string>? excludedIds)
+        {
+            if (excludedIds == null || excludedIds.Count == 0)
+                return validAssetIds;
+            return new ExcludedAssetIdSetView(validAssetIds, _repo.CardsById, excludedIds);
+        }
+
+        // 若存在海克斯商店高阶概率加成，为本次 SpawnQueryEngine 与物品商空池回退统一派生叠加后的规则视图
+        CustomRunRuleSet? rulesForSpawn = effectiveCustomRules;
+        if (hexSummary.ShopHighTierBonusPct > 1e-6)
+        {
+            rulesForSpawn = (effectiveCustomRules ?? new CustomRunRuleSet()).CloneNormalized(
+                extraMutators: null,
+                preserveUnregisteredMutators: true);
+            rulesForSpawn.ShopHighTierBonusPct = effectiveHighTierBonusPct;
+        }
+
         if (spawnContext != null && CheckEncounterRequirements(poolTpl, coreTpl, ctx))
         {
             if (string.Equals(spawnContext.Type, "TSpawnContextMirror", StringComparison.OrdinalIgnoreCase))
@@ -2531,21 +2874,57 @@ public sealed class ShopEngine
                     int sj = shelfRng.Next(si + 1);
                     (ownedItems[si], ownedItems[sj]) = (ownedItems[sj], ownedItems[si]);
                 }
-                foreach (var src in ownedItems)
+
+                void DealMirrorPass(IReadOnlySet<string>? excludedIds)
                 {
-                    if (dealtList.Count >= limit) break;
-                    var srcCore = _repo.GetCard(RunState.ResolveCoreTemplateId(src));
-                    if (srcCore == null) continue;
-                    // P0-03：镜像候选卡透传同一 InstanceId，守护 CoreCard.InstanceId == entry.InstanceId 不变量
-                    string copyInstId = NewId("itm");
-                    var copyInst = new CardInstance(srcCore, ToCoreTier(src.Tier), src.Enchantment?.ToString(), copyInstId);
-                    int slotWidth = GetShelfSlotWidth(copyInst);
-                    if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
-                    var entry = CreateEntryFromCoreInstance(copyInst, _run.SelectionRules.SelectionIsFree, explicitInstanceId: copyInstId);
-                    if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
-                        continue;
-                    dealtList.Add(entry);
-                    usedWidth += slotWidth;
+                    foreach (var src in ownedItems)
+                    {
+                        if (dealtList.Count >= limit) break;
+                        string srcTplId = RunState.ResolveCoreTemplateId(src);
+                        if (!allowDuplicates && usedTemplateIds.Contains(srcTplId)) continue;
+                        if (excludedIds != null && excludedIds.Contains(srcTplId)) continue;
+                        var srcCore = _repo.GetCard(srcTplId);
+                        if (srcCore == null) continue;
+                        // P0-03：镜像候选卡透传同一 InstanceId，守护 CoreCard.InstanceId == entry.InstanceId 不变量
+                        string copyInstId = NewId("itm");
+                        var copyInst = new CardInstance(srcCore, ToCoreTier(src.Tier), src.Enchantment?.ToString(), copyInstId);
+                        int slotWidth = GetShelfSlotWidth(copyInst);
+                        if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
+                        var entry = CreateEntryFromCoreInstance(copyInst, _run.SelectionRules.SelectionIsFree, explicitInstanceId: copyInstId);
+                        if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
+                            continue;
+                        if (!allowDuplicates)
+                            usedTemplateIds.Add(srcTplId);
+                        dealtList.Add(entry);
+                        usedWidth += slotWidth;
+                    }
+                }
+
+                DealMirrorPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null);
+                if (useVisitRerollDedup)
+                {
+                    bool hasOlderRounds = previousShelfTemplateIds != null
+                        && _run.CurrentEncounterSeenTemplateIds.Count > previousShelfTemplateIds.Count;
+                    if (isMultiRerollShop)
+                    {
+                        if ((dealtList.Count == 0 || (dealtList.Count < limit && usedWidth < MaxShelfSlotWidth)) && hasOlderRounds)
+                        {
+                            didCycleReset = true;
+                            DealMirrorPass(previousShelfTemplateIds);
+                        }
+                        if (dealtList.Count == 0)
+                        {
+                            didCycleReset = true;
+                            DealMirrorPass(null);
+                        }
+                    }
+                    else if (dealtList.Count == 0)
+                    {
+                        if (hasOlderRounds)
+                            DealMirrorPass(previousShelfTemplateIds);
+                        if (dealtList.Count == 0)
+                            DealMirrorPass(null);
+                    }
                 }
             }
             else
@@ -2570,123 +2949,285 @@ public sealed class ShopEngine
                         Prerequisites = normalizedCtx.Prerequisites,
                     }
                     : normalizedCtx;
+                int targetSpawnCount = spawnCountOverride is > 0
+                    ? spawnCountOverride.Value
+                    : Math.Max(1, (int)Math.Round(ValueAndConditionEvaluator.EvaluateValue(spawnCtxForRoll.Limit, ctx, 3)));
                 // V15.3 问题 1 根治：将后置校验作为 tryAcceptCard 接入 SpawnQueryEngine，
                 // 当商店/事件抽到已拥有更高阶物品、超货架宽度、或 BuyPrice<=0 时自动继续重抽回补至目标 Limit，不再无声缺失货架格子！
-                SpawnQueryEngine.SpawnCards(
-                    spawnCtxForRoll,
-                    ctx,
-                    defaultCountOverride: spawnCountOverride,
-                    ownedMaxTiers: effectiveOwnedMaxTiers,
-                    validAssetIds: validAssetIds,
-                    archetypeResolver,
-                    effectiveCustomRules,
-                    maxItemSlotWidthProvider: () => Math.Max(0, MaxShelfSlotWidth - usedWidth),
-                    spawnAppliesTiny: false,
-                    tryAcceptCard: inst =>
+                void RunSpawnQueryPass(IReadOnlySet<string>? excludedIds, int? countOverrideForPass)
+                {
+                    var passValidAssetIds = BuildFilteredValidAssetIds(excludedIds);
+                    SpawnQueryEngine.SpawnCards(
+                        spawnCtxForRoll,
+                        ctx,
+                        defaultCountOverride: countOverrideForPass,
+                        ownedMaxTiers: effectiveOwnedMaxTiers,
+                        validAssetIds: passValidAssetIds,
+                        archetypeResolver,
+                        rulesForSpawn,
+                        maxItemSlotWidthProvider: () => Math.Max(0, MaxShelfSlotWidth - usedWidth),
+                        spawnAppliesTiny: false,
+                        tryAcceptCard: inst =>
+                        {
+                            var itemPoolTpl = _pool.Get(inst.Template.Id);
+                            if (!_pool.IsPlayerSpawnableId(inst.Template.Id, allowGuidOnly: true) &&
+                                !IsFaraiExplicitPackageOption(encounterTemplateId, inst.Template))
+                            {
+                                return false;
+                            }
+                            // P1-25：过滤已过期探险门票
+                            if (CardPool.IsExpeditionTicketExpired(inst.Template.Id, day, (int)_run.Hour))
+                                return false;
+                            // P0-13 + Patch 20.2：对动态抽出的 EventEncounter / PedestalEncounter（如 Mysterious Portal / Aerodrome / Street Festival）
+                            // 二次拦截 ExclusionSet、已淘汰/限时活动/非白昼系统卡（仅放行显式 TSpawnFilterIdList 指定的剧情或远征子节点）
+                            if (inst.Template.Type is "EventEncounter" or "PedestalEncounter")
+                            {
+                                if (_run.ExclusionSet.Contains(inst.Template.Id)) return false;
+                                if (itemPoolTpl != null && CardPool.IsExcludedDevOrStoryTemplate(itemPoolTpl)) return false;
+                                if (inst.Template.InternalName is string evName &&
+                                    (evName.Contains("DEFUNCT", StringComparison.OrdinalIgnoreCase) ||
+                                     evName.Contains("Tutorial", StringComparison.OrdinalIgnoreCase) ||
+                                     evName.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)))
+                                    return false;
+                                if (!HasExplicitIdListFor(spawnCtxForRoll, inst.Template.Id) &&
+                                    CardPool.IsExcludedFromDynamicEncounterPool(inst.Template.Id, inst.Template.InternalName, itemPoolTpl))
+                                    return false;
+                            }
+                            // 对子遭遇/步骤选项（如 EncounterStep）在发牌阶段即校验天数/局外 Run 前置条件
+                            if (inst.Template.Type is "EncounterStep" or "EventEncounter" or "PedestalEncounter" or "CombatEncounter" &&
+                                !CheckChildOptionRunPrerequisites(itemPoolTpl, inst.Template, ctx))
+                            {
+                                return false;
+                            }
+                            if (isPaidContext && inst.Template.Type is "Item" or "Skill" &&
+                                IsZeroBuyPriceOrFreePackage(itemPoolTpl, inst.Template, inst.Tier.ToString()))
+                            {
+                                return false;
+                            }
+                            if (isMerchant && !allowPlayerDuplicates &&
+                                inst.Template.Type is "Item" or "Skill" &&
+                                IsBlockedByOwnedMaxTiers(inst.Template.Id, inst.Tier, effectiveOwnedMaxTiers))
+                            {
+                                return false;
+                            }
+                            if (excludedIds != null && excludedIds.Contains(inst.Template.Id))
+                                return false;
+                            if (!allowDuplicates && usedTemplateIds.Contains(inst.Template.Id))
+                                return false;
+
+                            bool isItemShelfCard = string.Equals(inst.Template.Type, "Item", StringComparison.OrdinalIgnoreCase);
+                            bool isSkillShelfCard = string.Equals(inst.Template.Type, "Skill", StringComparison.OrdinalIgnoreCase);
+                            int slotWidth = isItemShelfCard ? GetShelfSlotWidth(inst) : (isSkillShelfCard ? 2 : 0);
+                            if (isItemShelfCard && usedWidth + slotWidth > MaxShelfSlotWidth)
+                                return false;
+
+                            var entry = CreateEntryFromCoreInstance(inst, _run.SelectionRules.SelectionIsFree);
+                            if (isPaidContext && entry.Type is ECardType.Item or ECardType.Skill &&
+                                entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
+                            {
+                                return false;
+                            }
+                            if (!allowDuplicates)
+                                usedTemplateIds.Add(inst.Template.Id);
+                            dealtList.Add(entry);
+                            if (slotWidth > 0)
+                                usedWidth += slotWidth;
+                            return true;
+                        });
+                }
+
+                RunSpawnQueryPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null, spawnCountOverride);
+                if (useVisitRerollDedup)
+                {
+                    bool hasOlderRounds = previousShelfTemplateIds != null
+                        && _run.CurrentEncounterSeenTemplateIds.Count > previousShelfTemplateIds.Count;
+                    if (isMultiRerollShop)
                     {
-                        var itemPoolTpl = _pool.Get(inst.Template.Id);
-                        if (!_pool.IsPlayerSpawnableId(inst.Template.Id, allowGuidOnly: true) &&
-                            !IsFaraiExplicitPackageOption(encounterTemplateId, inst.Template))
+                        if ((dealtList.Count == 0 || (dealtList.Count < targetSpawnCount && usedWidth < MaxShelfSlotWidth)) && hasOlderRounds)
                         {
-                            return false;
+                            didCycleReset = true;
+                            int remaining = Math.Max(1, targetSpawnCount - dealtList.Count);
+                            RunSpawnQueryPass(previousShelfTemplateIds, remaining);
                         }
-                        // P1-25：过滤已过期探险门票
-                        if (CardPool.IsExpeditionTicketExpired(inst.Template.Id, day, (int)_run.Hour))
-                            return false;
-                        // P0-13 + Patch 20.2：对动态抽出的 EventEncounter / PedestalEncounter（如 Mysterious Portal / Aerodrome / Street Festival）
-                        // 二次拦截 ExclusionSet、已淘汰/限时活动/非白昼系统卡（仅放行显式 TSpawnFilterIdList 指定的剧情或远征子节点）
-                        if (inst.Template.Type is "EventEncounter" or "PedestalEncounter")
+                        if (dealtList.Count == 0)
                         {
-                            if (_run.ExclusionSet.Contains(inst.Template.Id)) return false;
-                            if (itemPoolTpl != null && CardPool.IsExcludedDevOrStoryTemplate(itemPoolTpl)) return false;
-                            if (inst.Template.InternalName is string evName &&
-                                (evName.Contains("DEFUNCT", StringComparison.OrdinalIgnoreCase) ||
-                                 evName.Contains("Tutorial", StringComparison.OrdinalIgnoreCase) ||
-                                 evName.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)))
-                                return false;
-                            if (!HasExplicitIdListFor(spawnCtxForRoll, inst.Template.Id) &&
-                                CardPool.IsExcludedFromDynamicEncounterPool(inst.Template.Id, inst.Template.InternalName, itemPoolTpl))
-                                return false;
+                            didCycleReset = true;
+                            RunSpawnQueryPass(null, spawnCountOverride);
                         }
-                        // 对子遭遇/步骤选项（如 EncounterStep）在发牌阶段即校验天数/局外 Run 前置条件
-                        if (inst.Template.Type is "EncounterStep" or "EventEncounter" or "PedestalEncounter" or "CombatEncounter" &&
-                            !CheckChildOptionRunPrerequisites(itemPoolTpl, inst.Template, ctx))
-                        {
-                            return false;
-                        }
-                        if (isPaidContext && inst.Template.Type is "Item" or "Skill" &&
-                            IsZeroBuyPriceOrFreePackage(itemPoolTpl, inst.Template, inst.Tier.ToString()))
-                        {
-                            return false;
-                        }
-                        if (isMerchant && !allowPlayerDuplicates &&
-                            inst.Template.Type is "Item" or "Skill" &&
-                            IsBlockedByOwnedMaxTiers(inst.Template.Id, inst.Tier, effectiveOwnedMaxTiers))
-                        {
-                            return false;
-                        }
-                        if (!allowDuplicates && usedTemplateIds.Contains(inst.Template.Id))
-                            return false;
-
-                        bool isItemShelfCard = string.Equals(inst.Template.Type, "Item", StringComparison.OrdinalIgnoreCase);
-                        int slotWidth = isItemShelfCard ? GetShelfSlotWidth(inst) : 0;
-                        if (isItemShelfCard && usedWidth + slotWidth > MaxShelfSlotWidth)
-                            return false;
-
-                        var entry = CreateEntryFromCoreInstance(inst, _run.SelectionRules.SelectionIsFree);
-                        if (isPaidContext && entry.Type is ECardType.Item or ECardType.Skill &&
-                            entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
-                        {
-                            return false;
-                        }
-                        if (!allowDuplicates)
-                            usedTemplateIds.Add(inst.Template.Id);
-                        dealtList.Add(entry);
-                        if (isItemShelfCard)
-                            usedWidth += slotWidth;
-                        return true;
-                    });
+                    }
+                    else if (dealtList.Count == 0)
+                    {
+                        // 常规 1 次重掷商店仅在 0 件全空时兜底回退（小池 1~2 件不补旧货，严格对齐官方）
+                        if (hasOlderRounds)
+                            RunSpawnQueryPass(previousShelfTemplateIds, spawnCountOverride);
+                        if (dealtList.Count == 0)
+                            RunSpawnQueryPass(null, spawnCountOverride);
+                    }
+                }
             }
         }
 
-        // 2. 仅当确为商店模板且池空时回退同英雄商店池（绝不再向非商店随机奇遇塞入普通商店物品！）
-        if (dealtList.Count == 0 && isMerchant)
+        // 2. 仅当确为对应类型商店且池空时按商品类型回退（物品商回退物品池、技能商回退技能池，绝不向技能商或事件遭遇塞入物品！）
+        if (dealtList.Count == 0 && isMerchant && goodsKind == MerchantGoodsKind.Item)
         {
-            var fallback = _pool.RollShopItems(hero, day, 3, _chances, effectiveOwnedMaxTiers, archetypeResolver, effectiveCustomRules, shelfRng);
-            foreach (var (tpl, tierStr) in fallback)
+            void RunHeroShopFallbackPass(IReadOnlySet<string>? excludedIds, int countToRoll)
             {
-                if (isPaidContext && IsZeroBuyPriceOrFreePackage(tpl, _repo.GetCard(tpl.Id), tierStr))
-                    continue;
-                if (!usedTemplateIds.Add(tpl.Id)) continue;
-                int slotWidth = Math.Clamp((int)ParseSize(tpl.Size), 1, 3);
-                if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
-                var entry = CreateItemCandidate(tpl, ParseTier(tierStr), isFree: _run.SelectionRules.SelectionIsFree);
-                if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
-                    continue;
-                dealtList.Add(entry);
-                usedWidth += slotWidth;
+                var fallback = _pool.RollShopItems(hero, day, countToRoll, _chances, effectiveOwnedMaxTiers, archetypeResolver, rulesForSpawn, shelfRng, excludedIds);
+                foreach (var (tpl, tierStr) in fallback)
+                {
+                    if (isPaidContext && IsZeroBuyPriceOrFreePackage(tpl, _repo.GetCard(tpl.Id), tierStr))
+                        continue;
+                    if (excludedIds != null && excludedIds.Contains(tpl.Id)) continue;
+                    if (!usedTemplateIds.Add(tpl.Id)) continue;
+                    int slotWidth = Math.Clamp((int)ParseSize(tpl.Size), 1, 3);
+                    if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
+                    var entry = CreateItemCandidate(tpl, ParseTier(tierStr), isFree: _run.SelectionRules.SelectionIsFree);
+                    if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
+                        continue;
+                    dealtList.Add(entry);
+                    usedWidth += slotWidth;
+                }
+            }
+
+            RunHeroShopFallbackPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null, 3);
+            if (useVisitRerollDedup)
+            {
+                bool hasOlderRounds = previousShelfTemplateIds != null
+                    && _run.CurrentEncounterSeenTemplateIds.Count > previousShelfTemplateIds.Count;
+                if (isMultiRerollShop)
+                {
+                    if ((dealtList.Count == 0 || (dealtList.Count < 3 && usedWidth < MaxShelfSlotWidth)) && hasOlderRounds)
+                    {
+                        didCycleReset = true;
+                        RunHeroShopFallbackPass(previousShelfTemplateIds, Math.Max(1, 3 - dealtList.Count));
+                    }
+                    if (dealtList.Count == 0)
+                    {
+                        didCycleReset = true;
+                        RunHeroShopFallbackPass(null, 3);
+                    }
+                }
+                else if (dealtList.Count == 0)
+                {
+                    if (hasOlderRounds)
+                        RunHeroShopFallbackPass(previousShelfTemplateIds, 3);
+                    if (dealtList.Count == 0)
+                        RunHeroShopFallbackPass(null, 3);
+                }
+            }
+        }
+        else if (dealtList.Count == 0 && isMerchant && goodsKind == MerchantGoodsKind.Skill)
+        {
+            void RunHeroSkillFallbackPass(IReadOnlySet<string>? excludedIds, int countToRoll)
+            {
+                var skillPool = _pool.Skills(hero)
+                    .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
+                             && !usedTemplateIds.Contains(t.Id)
+                             && (excludedIds == null || !excludedIds.Contains(t.Id)))
+                    .ToList();
+                if (skillPool.Count == 0)
+                {
+                    skillPool = _pool.OfType("Skill")
+                        .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
+                                 && !usedTemplateIds.Contains(t.Id)
+                                 && (excludedIds == null || !excludedIds.Contains(t.Id))
+                                 && t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)))
+                        .ToList();
+                }
+
+                int attempts = 0;
+                int maxAttempts = Math.Max(12, skillPool.Count * 2);
+                while (dealtList.Count < countToRoll && skillPool.Count > 0 && usedWidth + 2 <= MaxShelfSlotWidth && attempts++ < maxAttempts)
+                {
+                    var cand = skillPool[shelfRng.Next(skillPool.Count)];
+                    skillPool.Remove(cand);
+                    string tierStr = _chances.Roll(shelfRng, effectiveHighTierBonusPct);
+                    var rolledTier = ClampTierForTemplate(cand, _repo.GetCard(cand.Id), ParseTier(tierStr));
+                    if (!allowPlayerDuplicates && IsBlockedByOwnedMaxTiers(cand.Id, ToCoreTier(rolledTier), effectiveOwnedMaxTiers))
+                        continue;
+                    if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
+                        continue;
+                    var entry = CreateSkillCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
+                    if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
+                        continue;
+                    if (!usedTemplateIds.Add(cand.Id)) continue;
+                    dealtList.Add(entry);
+                    usedWidth += 2;
+                }
+            }
+
+            int fallbackSkillTarget = spawnCountOverride is > 0 ? spawnCountOverride.Value : 3;
+            RunHeroSkillFallbackPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null, fallbackSkillTarget);
+            if (useVisitRerollDedup)
+            {
+                bool hasOlderRounds = previousShelfTemplateIds != null
+                    && _run.CurrentEncounterSeenTemplateIds.Count > previousShelfTemplateIds.Count;
+                if (isMultiRerollShop)
+                {
+                    if ((dealtList.Count == 0 || (dealtList.Count < fallbackSkillTarget && usedWidth + 2 <= MaxShelfSlotWidth)) && hasOlderRounds)
+                    {
+                        didCycleReset = true;
+                        RunHeroSkillFallbackPass(previousShelfTemplateIds, fallbackSkillTarget);
+                    }
+                    if (dealtList.Count == 0)
+                    {
+                        didCycleReset = true;
+                        RunHeroSkillFallbackPass(null, fallbackSkillTarget);
+                    }
+                }
+                else if (dealtList.Count == 0)
+                {
+                    if (hasOlderRounds)
+                        RunHeroSkillFallbackPass(previousShelfTemplateIds, fallbackSkillTarget);
+                    if (dealtList.Count == 0)
+                        RunHeroSkillFallbackPass(null, fallbackSkillTarget);
+                }
             }
         }
 
-        // 2b. 肉鸽词条 cross_hero_chaos：常规商店额外混入 1~2 件跨英雄高阶物品（严守 10 格货架宽度上限）
-        if (isMerchant && effectiveCustomRules?.HasMutator(MutatorCatalog.CrossHeroChaos) == true && usedWidth < MaxShelfSlotWidth)
+        IReadOnlySet<string>? extraSlotExcludedIds = useVisitRerollDedup
+            ? (didCycleReset ? previousShelfTemplateIds : _run.CurrentEncounterSeenTemplateIds)
+            : null;
+
+        // 2b. Bug 7 修复：肉鸽词条 cross_hero_chaos 与海克斯「跨界掮客」仅作用于物品商店（goodsKind == Item），
+        // 严禁向技能商人（Nufu / Statia / Zurphin's Safari / 升级技能商）或事件步骤商店（Advanced Training / Aerodrome / Financial District）混入物品，
+        // 同时排除已归属本英雄的多英雄物品并按剩余货架宽度精确筛选候选，杜绝跨类污染与宽度溢出。
+        int totalExtraCrossHero = 0;
+        if (isMerchant && goodsKind == MerchantGoodsKind.Item && effectiveCustomRules?.HasMutator(MutatorCatalog.CrossHeroChaos) == true)
+            totalExtraCrossHero += shelfRng.Next(1, 3);
+        if (isMerchant && goodsKind == MerchantGoodsKind.Item && hexSummary.ExtraCrossHeroShopItems > 0)
+            totalExtraCrossHero += hexSummary.ExtraCrossHeroShopItems;
+        if (totalExtraCrossHero > 0 && usedWidth < MaxShelfSlotWidth)
         {
-            int extraCount = shelfRng.Next(1, 3);
             var crossPool = _pool.OfType("Item")
                 .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
                          && !usedTemplateIds.Contains(t.Id)
-                         && t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)
-                                           && !string.Equals(h, hero, StringComparison.OrdinalIgnoreCase)))
+                         && (extraSlotExcludedIds == null || !extraSlotExcludedIds.Contains(t.Id))
+                         && !t.Heroes.Contains(hero, StringComparer.OrdinalIgnoreCase)
+                         && t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)))
                 .ToList();
-            for (int x = 0; x < extraCount && crossPool.Count > 0 && usedWidth < MaxShelfSlotWidth; x++)
+            int addedCrossHero = 0;
+            int crossAttempts = 0;
+            int maxCrossAttempts = Math.Max(16, totalExtraCrossHero * 8);
+            while (addedCrossHero < totalExtraCrossHero && crossPool.Count > 0 && usedWidth < MaxShelfSlotWidth && crossAttempts++ < maxCrossAttempts)
             {
-                var cand = crossPool[shelfRng.Next(crossPool.Count)];
-                crossPool.Remove(cand);
-                string tierStr = _chances.Roll(shelfRng, Math.Max(20.0, effectiveCustomRules.ShopHighTierBonusPct));
-                var rolledTier = ParseTier(tierStr);
+                int remainingWidth = MaxShelfSlotWidth - usedWidth;
+                var fittingIndices = new List<int>(crossPool.Count);
+                for (int ci = 0; ci < crossPool.Count; ci++)
+                {
+                    if (Math.Clamp((int)ParseSize(crossPool[ci].Size), 1, 3) <= remainingWidth)
+                        fittingIndices.Add(ci);
+                }
+                if (fittingIndices.Count == 0) break;
+
+                int pickIdx = fittingIndices[shelfRng.Next(fittingIndices.Count)];
+                var cand = crossPool[pickIdx];
+                crossPool.RemoveAt(pickIdx);
+                string tierStr = _chances.Roll(shelfRng, Math.Max(20.0, effectiveHighTierBonusPct));
+                var rolledTier = ClampTierForTemplate(cand, _repo.GetCard(cand.Id), ParseTier(tierStr));
                 if (IsBlockedByOwnedMaxTiers(cand.Id, ToCoreTier(rolledTier), effectiveOwnedMaxTiers))
                     continue;
-                if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), tierStr))
+                if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
                     continue;
                 int slotWidth = Math.Clamp((int)ParseSize(cand.Size), 1, 3);
                 if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
@@ -2696,14 +3237,18 @@ public sealed class ShopEngine
                 usedTemplateIds.Add(cand.Id);
                 dealtList.Add(entry);
                 usedWidth += slotWidth;
+                addedCrossHero++;
             }
         }
 
-        // 2b-mod. P0-22（合流胶水 #4）：自定义突变词条 ExtraShopSlots 与 BoostModCardWeight（加权优先抽取合法商店商品，严守 10 格货架上限）
-        if (isMerchant && spawnCountOverride == null && customMutSummary.ExtraShopSlots > 0 && usedWidth < MaxShelfSlotWidth)
+        // 2b-mod. P0-22（合流胶水 #4）& Bug 7：自定义突变词条 ExtraShopSlots 与 BoostModCardWeight 严格按商店商品类型分流
+        // （物品商追加合法物品、技能商追加合法技能、事件步骤商不注入），严守 10 格货架上限
+        if (isMerchant && goodsKind == MerchantGoodsKind.Item && spawnCountOverride == null && customMutSummary.ExtraShopSlots > 0 && usedWidth < MaxShelfSlotWidth)
         {
             var extraPool = _pool.ShopItems(hero)
-                .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false) && !usedTemplateIds.Contains(t.Id))
+                .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
+                         && !usedTemplateIds.Contains(t.Id)
+                         && (extraSlotExcludedIds == null || !extraSlotExcludedIds.Contains(t.Id)))
                 .ToList();
             double modWeightBoost = Math.Clamp(customMutSummary.BoostModCardWeight, 0.1, 10.0);
             for (int ex = 0; ex < customMutSummary.ExtraShopSlots && extraPool.Count > 0 && usedWidth < MaxShelfSlotWidth; ex++)
@@ -2724,11 +3269,11 @@ public sealed class ShopEngine
                     }
                 }
                 extraPool.Remove(cand);
-                string tierStr = _chances.Roll(shelfRng, effectiveCustomRules?.ShopHighTierBonusPct ?? 0.0);
-                var rolledTier = ParseTier(tierStr);
+                string tierStr = _chances.Roll(shelfRng, effectiveHighTierBonusPct);
+                var rolledTier = ClampTierForTemplate(cand, _repo.GetCard(cand.Id), ParseTier(tierStr));
                 if (IsBlockedByOwnedMaxTiers(cand.Id, ToCoreTier(rolledTier), effectiveOwnedMaxTiers))
                     continue;
-                if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), tierStr))
+                if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
                     continue;
                 int slotWidth = Math.Clamp((int)ParseSize(cand.Size), 1, 3);
                 if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
@@ -2738,6 +3283,46 @@ public sealed class ShopEngine
                 usedTemplateIds.Add(cand.Id);
                 dealtList.Add(entry);
                 usedWidth += slotWidth;
+            }
+        }
+        else if (isMerchant && goodsKind == MerchantGoodsKind.Skill && spawnCountOverride == null && customMutSummary.ExtraShopSlots > 0 && usedWidth + 2 <= MaxShelfSlotWidth)
+        {
+            var extraSkillPool = _pool.Skills(hero)
+                .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
+                         && !usedTemplateIds.Contains(t.Id)
+                         && (extraSlotExcludedIds == null || !extraSlotExcludedIds.Contains(t.Id)))
+                .ToList();
+            double modWeightBoost = Math.Clamp(customMutSummary.BoostModCardWeight, 0.1, 10.0);
+            for (int ex = 0; ex < customMutSummary.ExtraShopSlots && extraSkillPool.Count > 0 && usedWidth + 2 <= MaxShelfSlotWidth; ex++)
+            {
+                double totalW = 0.0;
+                for (int idx = 0; idx < extraSkillPool.Count; idx++)
+                    totalW += extraSkillPool[idx].IsCustomModCard ? modWeightBoost : 1.0;
+                double pickRoll = shelfRng.NextDouble() * Math.Max(1e-6, totalW);
+                double accW = 0.0;
+                var cand = extraSkillPool[0];
+                for (int idx = 0; idx < extraSkillPool.Count; idx++)
+                {
+                    accW += extraSkillPool[idx].IsCustomModCard ? modWeightBoost : 1.0;
+                    if (pickRoll <= accW)
+                    {
+                        cand = extraSkillPool[idx];
+                        break;
+                    }
+                }
+                extraSkillPool.Remove(cand);
+                string tierStr = _chances.Roll(shelfRng, effectiveHighTierBonusPct);
+                var rolledTier = ClampTierForTemplate(cand, _repo.GetCard(cand.Id), ParseTier(tierStr));
+                if (!allowPlayerDuplicates && IsBlockedByOwnedMaxTiers(cand.Id, ToCoreTier(rolledTier), effectiveOwnedMaxTiers))
+                    continue;
+                if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
+                    continue;
+                var entry = CreateSkillCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
+                if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
+                    continue;
+                usedTemplateIds.Add(cand.Id);
+                dealtList.Add(entry);
+                usedWidth += 2;
             }
         }
 
@@ -2823,10 +3408,16 @@ public sealed class ShopEngine
             _run.SelectionRules = unlockedRules;
         }
 
+        if (didCycleReset)
+            _run.CurrentEncounterSeenTemplateIds.Clear();
+
         foreach (var entry in dealtList)
         {
             _run.Cards[entry.InstanceId] = entry;
             _run.SelectionSet.Add(entry.InstanceId);
+            string seenTplId = RunState.ResolveCoreTemplateId(entry);
+            if (!string.IsNullOrWhiteSpace(seenTplId))
+                _run.CurrentEncounterSeenTemplateIds.Add(seenTplId);
             events.Add(new GameSimEventCardDealt(entry.InstanceId, entry.TemplateId.ToString(), entry.Type));
         }
 
@@ -3551,16 +4142,19 @@ public sealed class ShopEngine
         CustomRunRuleSet? effectiveRules,
         Random lootRng)
     {
+        var hexSummary = ResolveActiveHextechSummary();
         ETier upgradedTier = baseTier;
-        int tierBonus = effectiveRules?.MonsterLootTierBonus ?? 0;
+        int tierBonus = Math.Max(0, (effectiveRules?.MonsterLootTierBonus ?? 0) + hexSummary.MonsterLootTierBonus);
         if (tierBonus > 0)
         {
             int nextIdx = Math.Min((int)ETier.Legendary, (int)baseTier + tierBonus);
             upgradedTier = ClampTierForTemplate(tpl, _repo.GetCard(tpl.Id), (ETier)nextIdx);
         }
         string? ench = baseEnchantment;
-        bool forceEnchant = effectiveRules?.HasMutator(MutatorCatalog.AllEnchanted) == true;
-        if (forceEnchant && string.IsNullOrWhiteSpace(ench) && string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase))
+        bool shouldEnchant = (effectiveRules?.HasMutator(MutatorCatalog.AllEnchanted) == true)
+            || hexSummary.ShopEnchantChance >= 1.0 - 1e-9
+            || (hexSummary.ShopEnchantChance > 0.0 && lootRng.NextDouble() < hexSummary.ShopEnchantChance);
+        if (shouldEnchant && string.IsNullOrWhiteSpace(ench) && string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase))
         {
             ench = PickRandomLegalEnchantment(_repo.GetCard(tpl.Id), lootRng);
         }
@@ -3570,7 +4164,8 @@ public sealed class ShopEngine
     private int ResolveConfiguredMonsterLootMaxSelections()
     {
         var effectiveRules = ActiveRules ?? _run.CustomRules;
-        int bonusChoices = Math.Max(0, effectiveRules?.MonsterLootBonusChoices ?? 0);
+        var hexSummary = ResolveActiveHextechSummary();
+        int bonusChoices = Math.Max(0, (effectiveRules?.MonsterLootBonusChoices ?? 0) + hexSummary.MonsterLootBonusChoices);
         // D6-P1-14：BossRush 基础选择数同样叠加 MonsterLootBonusChoices，避免自定义多选被吞
         if (effectiveRules?.SpecialModeId == ESpecialModeId.BossRush)
         {
@@ -3910,14 +4505,32 @@ public sealed class ShopEngine
             CustomRules = effectiveLevelRules,
         };
 
-        // 修复 P1-12：消费 LevelUpTable.RollRewardsWithTier 保留真实掷出品阶（不再丢失品阶强制退回 StartingTier）
-        var rewardPicks = levelUps?.RollRewardsWithTier(level, ctx, id => _pool.IsPlayerSpawnableId(id, allowGuidOnly: true))
-                       ?? new List<(string TemplateId, CardTier Tier)>();
+        // 修复 P1-12 & Bug 1：消费 LevelUpTable.RollRewardsWithTier 保留真实掷出品阶；
+        // 若因外部资产白名单或简中译名漂移触发显式 IdList Pass B 自愈，不再二次因 IsAssetValid/HasZhTranslation 丢弃，
+        // 仍严格保留 tpl!=null、IsExcludedDevOrStoryTemplate、非合成 Never 与去重硬拦截，彻底阻断误坠 L4526 3 技能兜底。
+        bool usedExplicitFallback = false;
+        var rewardPicks = levelUps != null
+            ? levelUps.RollRewardsWithTier(
+                level, ctx, isTutorial: false,
+                id => _pool.IsPlayerSpawnableId(id, allowGuidOnly: true),
+                pickCountOverride: null,
+                out usedExplicitFallback)
+            : new List<(string TemplateId, CardTier Tier)>();
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (id, rolledCoreTier) in rewardPicks)
         {
             var tpl = _pool.Get(id);
-            if (tpl == null || !_pool.IsPlayerSpawnable(tpl, allowGuidOnly: true) || !used.Add(tpl.Id)) continue;
+            if (tpl == null) continue;
+            if (!_pool.IsPlayerSpawnable(tpl, allowGuidOnly: true))
+            {
+                bool isSyntheticEncounterStep = tpl.IsSyntheticTestTemplate
+                    && string.Equals(tpl.Type, "EncounterStep", StringComparison.OrdinalIgnoreCase);
+                bool hardAllowed = usedExplicitFallback
+                    && !CardPool.IsExcludedDevOrStoryTemplate(tpl)
+                    && (isSyntheticEncounterStep || !string.Equals(tpl.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase));
+                if (!hardAllowed) continue;
+            }
+            if (!used.Add(tpl.Id)) continue;
             var coreTpl = _repo.GetCard(tpl.Id);
             if (coreTpl != null)
             {
@@ -3949,10 +4562,25 @@ public sealed class ShopEngine
         }
 
         // 彻底移除对 Lv10/Lv12 等升级奖励硬塞随机青铜/白银垃圾技能的兜底逻辑（对齐官方 BazaarCardDealer.DealLevelUpRewards）；
-        // 仅保留防彻底卡死底线：当整次升级抽卡被过滤到一张不剩（_run.SelectionSet.Count == 0）时，才补 1~3 张同英雄合法技能。
+        // 仅保留防彻底卡死底线：当整次升级抽卡被过滤到一张不剩（_run.SelectionSet.Count == 0）时，才补 1~3 张同英雄合法技能，
+        // 并按当前天数/目标等级限制最高品阶（Lv<=2 / Day 1-2 严格优先 Bronze，绝不越阶发出 Silver/Gold/Diamond）同时打 [WARN] 告警。
         if (_run.SelectionSet.Count == 0)
         {
             string heroStr = _run.Hero.ToString();
+            int day = Math.Max(1, (int)_run.Day);
+            ETier maxTierByDay = day switch
+            {
+                <= 2 => ETier.Bronze,
+                <= 5 => ETier.Silver,
+                <= 8 => ETier.Gold,
+                _ => ETier.Diamond,
+            };
+            ETier maxAllowedTier = level <= 2 ? ETier.Bronze : maxTierByDay;
+            Console.WriteLine(
+                $"[ShopEngine][WARN] DealLevelUpChoices empty selection fallback triggered: " +
+                $"Hero={heroStr}, TargetLevel={level}, Day={day}, LevelUpsCount={levelUps?.Count ?? 0}, " +
+                $"RewardPicksCount={rewardPicks.Count}, UsedExplicitFallback={usedExplicitFallback}, MaxFallbackTier={maxAllowedTier}");
+
             var ownedSkills = BuildOwnedSkillMaxTiers(playerState);
             var rawAllSkills = _pool.Skills(heroStr);
             var eligibleAllSkills = rawAllSkills
@@ -3962,10 +4590,16 @@ public sealed class ShopEngine
             var heroExclusiveSkills = allSkills
                 .Where(s => s.Heroes.Contains(heroStr, StringComparer.OrdinalIgnoreCase))
                 .ToList();
+            var heroTierCapped = heroExclusiveSkills
+                .Where(s => ParseTier(s.StartingTier) <= maxAllowedTier)
+                .ToList();
+            var anyTierCapped = allSkills
+                .Where(s => ParseTier(s.StartingTier) <= maxAllowedTier)
+                .ToList();
 
             var effectiveRules = ActiveRules;
             var archetypeResolver = ResolveArchetypeResolver(effectiveRules);
-            foreach (var fallbackPool in new[] { heroExclusiveSkills, allSkills })
+            foreach (var fallbackPool in new[] { heroTierCapped, anyTierCapped, heroExclusiveSkills, allSkills })
             {
                 while (_run.SelectionSet.Count < 3)
                 {
@@ -3976,7 +4610,7 @@ public sealed class ShopEngine
                     _run.SelectionSet.Add(entry.InstanceId);
                     events.Add(new GameSimEventCardDealt(entry.InstanceId, entry.TemplateId.ToString(), ECardType.Skill));
                 }
-                if (_run.SelectionSet.Count > 0) break;
+                if (_run.SelectionSet.Count >= 3) break;
             }
         }
 
@@ -4351,10 +4985,12 @@ public sealed class ShopEngine
         };
     }
 
-    private const string FaraiEncounterId = "412fb3ec-88de-40b4-a475-10e583189d8a";
+    internal const string FaraiEncounterId = "412fb3ec-88de-40b4-a475-10e583189d8a";
+    internal const string FaraiIGotThisStepId = "c9f2c3e1-2fb1-4d7a-ae95-3a4c51b8a902";
 
-    private bool IsFaraiExplicitPackageOption(string encounterTemplateId, BazaarCore.Models.CardTemplate instTpl)
-        => string.Equals(encounterTemplateId, FaraiEncounterId, StringComparison.OrdinalIgnoreCase)
+    internal bool IsFaraiExplicitPackageOption(string? encounterOrStepTemplateId, BazaarCore.Models.CardTemplate instTpl)
+        => (string.Equals(encounterOrStepTemplateId, FaraiEncounterId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(encounterOrStepTemplateId, FaraiIGotThisStepId, StringComparison.OrdinalIgnoreCase))
         && string.Equals(instTpl.Type, "Item", StringComparison.OrdinalIgnoreCase)
         && (instTpl.InternalName?.Contains("Package", StringComparison.OrdinalIgnoreCase) == true)
         && _pool.IsAssetValid(instTpl.Id);
@@ -4711,6 +5347,116 @@ public sealed class ShopEngine
         Random? rngOverride = null)
         => OfficialDaySchedule.SelectDayMonsters(day, count, _pool, _repo, rngOverride ?? Rng.Main, visitedTodayIds, bannedIds);
 
+    public enum MerchantGoodsKind
+    {
+        None,
+        Item,
+        Skill,
+        EventOrStep,
+    }
+
+    /// <summary>
+    /// Bug 7 根治：基于遭遇模板的 SpawnContext 正向卡种约束与 TSpawnFilterIdList 真实目标类型，
+    /// 严格区分物品商人（Item）、技能商人（Skill）与事件/步骤遭遇（EventOrStep），
+    /// 避免 CrossHeroChaos / ExtraShopSlots / 空货架兜底误把物品塞进技能商人（如 Nufu）或事件步骤遭遇（如 Advanced Training / Financial District）。
+    /// </summary>
+    public MerchantGoodsKind ResolveMerchantGoodsKind(
+        CardPool.CardTemplate? poolTpl,
+        BazaarCore.Models.CardTemplate? coreTpl,
+        RuleNode? spawnContext,
+        bool isMerchant)
+    {
+        if (spawnContext != null)
+        {
+            if (string.Equals(spawnContext.Type, "TSpawnContextMirror", StringComparison.OrdinalIgnoreCase))
+                return MerchantGoodsKind.Item;
+
+            bool hasItem = false;
+            bool hasSkill = false;
+            bool hasEventOrStep = false;
+            if (spawnContext.Groups is { Count: > 0 } groups)
+            {
+                foreach (var grp in groups)
+                {
+                    if (grp.Filters == null) continue;
+                    foreach (var f in grp.Filters)
+                    {
+                        if (string.Equals(f.Type, "TSpawnFilterQuery", StringComparison.OrdinalIgnoreCase) &&
+                            f.RawConstraintsElement.HasValue)
+                        {
+                            var el = f.RawConstraintsElement.Value;
+                            if (CardArchetypeIndex.HasPositiveCardTypeConstraint(el, "Item"))
+                                hasItem = true;
+                            if (CardArchetypeIndex.HasPositiveCardTypeConstraint(el, "Skill"))
+                                hasSkill = true;
+                            if (CardArchetypeIndex.HasPositiveCardTypeConstraint(el, "EventEncounter") ||
+                                CardArchetypeIndex.HasPositiveCardTypeConstraint(el, "EncounterStep") ||
+                                CardArchetypeIndex.HasPositiveCardTypeConstraint(el, "PedestalEncounter") ||
+                                CardArchetypeIndex.HasPositiveCardTypeConstraint(el, "CombatEncounter"))
+                            {
+                                hasEventOrStep = true;
+                            }
+                        }
+                        else if (string.Equals(f.Type, "TSpawnFilterIdList", StringComparison.OrdinalIgnoreCase) &&
+                                 f.Ids is { Count: > 0 })
+                        {
+                            foreach (string refId in f.Ids)
+                            {
+                                string? refType = _repo.GetCard(refId)?.Type ?? _pool.Get(refId)?.Type;
+                                if (string.Equals(refType, "Item", StringComparison.OrdinalIgnoreCase))
+                                    hasItem = true;
+                                else if (string.Equals(refType, "Skill", StringComparison.OrdinalIgnoreCase))
+                                    hasSkill = true;
+                                else if (refType is "EventEncounter" or "EncounterStep" or "PedestalEncounter" or "CombatEncounter")
+                                    hasEventOrStep = true;
+                            }
+                        }
+                        else if (string.Equals(f.Type, "TSpawnFilterUpgrade", StringComparison.OrdinalIgnoreCase) &&
+                                 !string.IsNullOrWhiteSpace(f.CardType))
+                        {
+                            if (string.Equals(f.CardType, "Item", StringComparison.OrdinalIgnoreCase))
+                                hasItem = true;
+                            else if (string.Equals(f.CardType, "Skill", StringComparison.OrdinalIgnoreCase))
+                                hasSkill = true;
+                        }
+                    }
+                }
+            }
+
+            if (hasSkill && !hasItem && !hasEventOrStep)
+                return MerchantGoodsKind.Skill;
+            if (hasItem && !hasSkill && !hasEventOrStep)
+                return MerchantGoodsKind.Item;
+            if (hasEventOrStep && !hasItem && !hasSkill)
+                return MerchantGoodsKind.EventOrStep;
+            if (hasItem || hasSkill || hasEventOrStep)
+                return MerchantGoodsKind.None;
+        }
+
+        if (!isMerchant)
+            return MerchantGoodsKind.None;
+
+        string id = poolTpl?.Id ?? coreTpl?.Id ?? string.Empty;
+        if (id.Equals(CardArchetypeIndex.NufuEncounterId, StringComparison.OrdinalIgnoreCase) ||
+            id.Equals(CardArchetypeIndex.ZurphinsSafariEncounterId, StringComparison.OrdinalIgnoreCase) ||
+            id.Equals(CardArchetypeIndex.StatiaEncounterId, StringComparison.OrdinalIgnoreCase))
+        {
+            return MerchantGoodsKind.Skill;
+        }
+        if (id.Equals(CardArchetypeIndex.AdvancedTrainingEncounterId, StringComparison.OrdinalIgnoreCase))
+        {
+            return MerchantGoodsKind.EventOrStep;
+        }
+
+        if ((poolTpl?.Tags.Any(t => t.Equals("Merchant", StringComparison.OrdinalIgnoreCase)) == true) ||
+            (coreTpl?.Tags.Any(t => t.Equals("Merchant", StringComparison.OrdinalIgnoreCase)) == true))
+        {
+            return MerchantGoodsKind.Item;
+        }
+
+        return MerchantGoodsKind.None;
+    }
+
     private bool IsMerchantEncounter(CardPool.CardTemplate? tpl, BazaarCore.Models.CardTemplate? coreTpl = null)
     {
         string id = tpl?.Id ?? coreTpl?.Id ?? string.Empty;
@@ -4888,4 +5634,124 @@ public sealed class ShopEngine
         ETier.Legendary => CardTier.Legendary,
         _ => CardTier.Bronze,
     };
+
+    /// <summary>
+    /// P2-1：零拷贝只读资产 ID 排除视图（避免每次商店刷新拷贝 3,355+ 条目 HashSet；实现 <see cref="ICaseInsensitiveReadOnlySet"/> 以供 <see cref="SpawnQueryEngine.SpawnCards"/> 零拷贝直通）。
+    /// </summary>
+    internal sealed class ExcludedAssetIdSetView : ICaseInsensitiveReadOnlySet
+    {
+        private readonly IReadOnlySet<string>? _baseSet;
+        private readonly IReadOnlyDictionary<string, BazaarCore.Models.CardTemplate> _fallbackCardsById;
+        private readonly IReadOnlySet<string> _excluded;
+        private int _cachedCount = -1;
+
+        public ExcludedAssetIdSetView(
+            IReadOnlySet<string>? baseSet,
+            IReadOnlyDictionary<string, BazaarCore.Models.CardTemplate> fallbackCardsById,
+            IReadOnlySet<string> excluded)
+        {
+            _baseSet = baseSet is null || (baseSet is HashSet<string> bhs && bhs.Comparer == StringComparer.OrdinalIgnoreCase) || baseSet is ICaseInsensitiveReadOnlySet
+                ? baseSet
+                : new HashSet<string>(baseSet, StringComparer.OrdinalIgnoreCase);
+            _fallbackCardsById = fallbackCardsById;
+            _excluded = (excluded is HashSet<string> ehs && ehs.Comparer == StringComparer.OrdinalIgnoreCase) || excluded is ICaseInsensitiveReadOnlySet
+                ? excluded
+                : new HashSet<string>(excluded, StringComparer.OrdinalIgnoreCase);
+        }
+
+        public int Count
+        {
+            get
+            {
+                if (_cachedCount < 0)
+                {
+                    int baseCount = _baseSet != null ? _baseSet.Count : _fallbackCardsById.Count;
+                    int excludedInBase = 0;
+                    foreach (string ex in _excluded)
+                    {
+                        if (ContainsInBase(ex))
+                            excludedInBase++;
+                    }
+                    _cachedCount = Math.Max(0, baseCount - excludedInBase);
+                }
+                return _cachedCount;
+            }
+        }
+
+        private bool ContainsInBase(string item)
+            => _baseSet != null ? _baseSet.Contains(item) : _fallbackCardsById.ContainsKey(item);
+
+        public bool Contains(string item)
+            => item != null && !_excluded.Contains(item) && ContainsInBase(item);
+
+        public IEnumerator<string> GetEnumerator()
+        {
+            IEnumerable<string> source = _baseSet != null ? _baseSet : _fallbackCardsById.Keys;
+            foreach (string id in source)
+            {
+                if (!_excluded.Contains(id))
+                    yield return id;
+            }
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+        public bool IsSubsetOf(IEnumerable<string> other)
+        {
+            var otherSet = other as IReadOnlySet<string> ?? new HashSet<string>(other, StringComparer.OrdinalIgnoreCase);
+            foreach (string item in this)
+            {
+                if (!otherSet.Contains(item)) return false;
+            }
+            return true;
+        }
+
+        public bool IsSupersetOf(IEnumerable<string> other)
+        {
+            foreach (string item in other)
+            {
+                if (!Contains(item)) return false;
+            }
+            return true;
+        }
+
+        public bool IsProperSubsetOf(IEnumerable<string> other)
+        {
+            var otherSet = other as IReadOnlySet<string> ?? new HashSet<string>(other, StringComparer.OrdinalIgnoreCase);
+            return Count < otherSet.Count && IsSubsetOf(otherSet);
+        }
+
+        public bool IsProperSupersetOf(IEnumerable<string> other)
+        {
+            int uniqueOther = 0;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string item in other)
+            {
+                if (!Contains(item)) return false;
+                if (seen.Add(item)) uniqueOther++;
+            }
+            return Count > uniqueOther;
+        }
+
+        public bool Overlaps(IEnumerable<string> other)
+        {
+            foreach (string item in other)
+            {
+                if (Contains(item)) return true;
+            }
+            return false;
+        }
+
+        public bool SetEquals(IEnumerable<string> other)
+        {
+            int uniqueOther = 0;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string item in other)
+            {
+                if (!Contains(item)) return false;
+                if (seen.Add(item)) uniqueOther++;
+            }
+            return uniqueOther == Count;
+        }
+    }
 }

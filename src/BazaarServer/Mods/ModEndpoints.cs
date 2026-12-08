@@ -388,13 +388,56 @@ public static class ModEndpoints
         else
         {
             string? auth = ctx.Request.Headers.Authorization.FirstOrDefault();
-            var acc = accounts.FindByAccessToken(auth);
+            var acc = !string.IsNullOrWhiteSpace(auth) ? accounts.FindByAccessToken(auth) : null;
             if (acc != null)
             {
-                var mem = sessions.GetByAccount(acc.AccountId.ToString("N"))
-                    ?? sessions.GetByAccount(acc.AccountId.ToString("D"));
-                if (mem != null) handle = SessionRegistry.Get(mem.Sid);
+                handle = TryFindHandleByAccountId(
+                    acc.AccountId.ToString("N"),
+                    acc.AccountId.ToString("D"),
+                    sessions);
             }
+
+            // 兼容非回环联机客户端：当 Bearer Token 尚未就绪或与游戏通道短时失步时，
+            // 回退按 NameAuth 附带的 X-Account-Id / aid / UTF-8 用户名请求头定位本人活跃对局（只读视觉绑定，与 ?accountId= 同等只读口径）。
+            if (handle == null)
+            {
+                string rawHeaderAccountId = ctx.Request.Headers["X-Account-Id"].FirstOrDefault()?.Trim()
+                    ?? ctx.Request.Headers["aid"].FirstOrDefault()?.Trim()
+                    ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(rawHeaderAccountId))
+                {
+                    string normAid = LobbyStore.NormalizeAccountKey(rawHeaderAccountId);
+                    handle = TryFindHandleByAccountId(normAid, rawHeaderAccountId, sessions);
+                    if (handle == null)
+                    {
+                        var byId = accounts.FindByAccountId(rawHeaderAccountId);
+                        if (byId != null)
+                        {
+                            handle = TryFindHandleByAccountId(
+                                byId.AccountId.ToString("N"),
+                                byId.AccountId.ToString("D"),
+                                sessions);
+                        }
+                    }
+                }
+            }
+
+            if (handle == null)
+            {
+                string? rawHeaderUsername = CustomRuleEndpoints.ResolveUsernameFromHeaders(ctx);
+                if (!string.IsNullOrWhiteSpace(rawHeaderUsername))
+                {
+                    var byName = accounts.FindByUsername(rawHeaderUsername);
+                    if (byName != null)
+                    {
+                        handle = TryFindHandleByAccountId(
+                            byName.AccountId.ToString("N"),
+                            byName.AccountId.ToString("D"),
+                            sessions);
+                    }
+                }
+            }
+
             // 本机回环兜底（《巴扎伴侣》离线直连 127.0.0.1:28080 且未走代理截获 Token 时，自动命中本机活跃对局）
             if (handle == null && string.IsNullOrWhiteSpace(auth)
                 && ctx.Connection.RemoteIpAddress != null

@@ -1,4 +1,4 @@
-/* 大盗扎 · 📖 复盘书模块（reports.js）
+/* 大巴扎 · 📖 复盘书模块（reports.js）
  * 接口严格对齐 #6 契约：
  *   GET /api/runs/reports/mine?limit=30
  *   GET /api/runs/{runId}/report
@@ -16,6 +16,7 @@
     API_BASE = '',
     h, clear, clamp, toast, showError, copyText, heroName, tierZh, fmtTime,
     apiRoot, ensureCards, sendBoardToArena, switchAppModule,
+    MODE_ZH: BP_MODE_ZH, playModeZh: bpPlayModeZh,
   } = BP;
   const {
     fmtNum, fmtMs, effectTypeZh, normalizeBoardSpec, resolveCardName,
@@ -27,10 +28,17 @@
     Unranked: '匹配',
     Ranked: '排位',
     Normal: '常规',
-    DailyChallenge: '每日挑战',
-    Endless: '无尽',
     Tournament: '锦标赛',
-    Sandbox: '沙盒',
+    DailyChallenge: '每日挑战',
+    Endless: '无尽爬塔',
+    EndlessTower: '无尽爬塔',
+    CrossHeroMayhem: '跨职业大乱斗',
+    MutatorChallenge: '肉鸽词条挑战',
+    BossRush: 'Boss 车轮战',
+    Sandbox: '沙盒构筑实验室',
+    SandboxLab: '沙盒构筑实验室',
+    HextechAugments: '海克斯强化',
+    ...(BP_MODE_ZH || {}),
   };
 
   const repState = {
@@ -73,7 +81,7 @@
 
   function playModeZh(m) {
     if (!m) return '常规';
-    return MODE_ZH[m] || m;
+    return (typeof bpPlayModeZh === 'function' ? bpPlayModeZh(m) : null) || MODE_ZH[m] || m;
   }
 
   function combatTypeZh(t) {

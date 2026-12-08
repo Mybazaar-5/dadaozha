@@ -21,6 +21,7 @@ using BazaarGameShared.Domain.Targeting;
 using BazaarGameShared.Infra.Messages;
 using BazaarGameShared.Infra.Messages.CombatSimEvents;
 using BazaarGameShared.Infra.Messages.GameSimEvents;
+using BazaarGameShared.TempoNet.Models;
 using HarmonyLib;
 using UnityEngine;
 using BazaarLauncher.Core;
@@ -757,19 +758,122 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    // ── 3.5 SkillPresentationManager：重复 TemplateId/InstanceId 幂等判重防克隆爆炸 + 索引复位 + 贴图备份保护 (P1-44 / P1-11) ──
+    // ── 3.5 SkillPresentationManager：重复 TemplateId/InstanceId 幂等判重 + 40+ 技能动态扩容防越界死锁 + 超时解冻 + 贴图备份保护 (P1-44 / P1-11 / Endless40+) ──
+
+    private const int SkillBoardMaxDynamicCapacity = 200;
+    private const int SkillAddTimeoutWatchdogMs = 4500;
+
+    private struct SkillAnchorBaselineSlot
+    {
+        public int BoardSide;
+        public Vector3 Position;
+        public Vector3 Scale;
+    }
+
+    private struct SkillBoardSideBounds
+    {
+        public float MinX;
+        public float MaxX;
+        public float MinZ;
+        public float MaxZ;
+        public float Y;
+    }
+
+    private sealed class SkillPresentationBaseline
+    {
+        public int BaseMaxSkills;
+        public int BaseColumns;
+        public float BaseAnchorScale;
+        public List<SkillAnchorBaselineSlot> BaseSlots;
+        public SkillBoardSideBounds LeftBounds;
+        public SkillBoardSideBounds RightBounds;
+        public int CurrentCapacity;
+        public WeakReference<UnityEngine.Object> OwnerRef;
+    }
+
+    private readonly struct SkillAddCallCtx
+    {
+        public readonly bool Skip;
+        public readonly Guid TemplateId;
+
+        public SkillAddCallCtx(bool skip, Guid templateId)
+        {
+            Skip = skip;
+            TemplateId = templateId;
+        }
+    }
 
     private static FieldInfo _spmSkillProxyLookupField;
     private static FieldInfo _spmSkillListField;
-    private static MethodInfo _spmUpdateCardMethod;
+    private static FieldInfo _spmEntriesField;
     private static FieldInfo _spmCurrentSkillEntryIndexField;
+    private static FieldInfo _spmTargetIndexField;
+    private static FieldInfo _spmCurrentSkillField;
+    private static FieldInfo _spmAddCompleteField;
+    private static FieldInfo _spmFrontToBackTimelineField;
+    private static FieldInfo _spmBackToFrontTimelineField;
+    private static FieldInfo _spmLeftFrontMarkersField;
+    private static FieldInfo _spmLeftBackMarkersField;
+    private static FieldInfo _spmRightFrontMarkersField;
+    private static FieldInfo _spmRightBackMarkersField;
+    private static MethodInfo _spmSetAnchorParentMethod;
+    private static MethodInfo _spmUpdateCardMethod;
+    private static MethodInfo _spmAddTimelineStoppedMethod;
     private static PropertyInfo _spmIsUpdatingSkillBoardProp;
     private static MethodInfo _spmIsUpdatingSkillBoardSetter;
     private static FieldInfo _spmIsUpdatingSkillBoardBackingField;
     private static FieldInfo _spmTempBoardTextureField;
+
+    // Nested SkillPresentationEntry & AnchorTransformSettings reflection handles
+    private static FieldInfo _spmEntryMaxSkillsField;
+    private static FieldInfo _spmEntryNumColsField;
+    private static FieldInfo _spmEntryAnchorScaleField;
+    private static FieldInfo _spmEntryTransformSettingsField;
+    private static FieldInfo _spmEntrySkillMarkersField;
+    private static FieldInfo _spmEntryAddTimelineField;
+    private static Type _spmAnchorSettingsType;
+    private static FieldInfo _spmAnchorBoardSideField;
+    private static FieldInfo _spmAnchorPositionField;
+    private static FieldInfo _spmAnchorScaleField;
+    private static Type _spmBoardSideEnumType;
+    private static MethodInfo _directorStopMethod;
+    private static EventInfo _directorStoppedEvent;
+    private static MethodInfo _seqProcRemoveModelMethod;
+
+    private static readonly object _spmBaselineLock = new();
+    private static readonly Dictionary<int, SkillPresentationBaseline> _spmBaselines = new();
+
     private static int _activeSkillAddCount;
     private static int _skillDuplicateSkippedCount;
-    [ThreadStatic] private static Stack<bool> _spmSkipOrAlreadyUpdatingStack;
+    private static volatile bool _lastObservedGamePaused;
+    [ThreadStatic] private static bool _suppressingSkillTimelineStop;
+    [ThreadStatic] private static Stack<SkillAddCallCtx> _spmAddCallCtxStack;
+
+    private static void ClearEndlessSkillAndTransitionCaches()
+    {
+        // 仅清理已销毁的 SkillPresentationManager 条目，避免同场景未重建实例时丢失原版 40 格基线把已扩 50 格误作基线
+        lock (_spmBaselineLock)
+        {
+            if (_spmBaselines.Count > 0)
+            {
+                var deadKeys = new List<int>();
+                foreach (var kv in _spmBaselines)
+                {
+                    var ownerRef = kv.Value?.OwnerRef;
+                    if (ownerRef == null || !ownerRef.TryGetTarget(out var owner) || owner == null)
+                    {
+                        deadKeys.Add(kv.Key);
+                    }
+                }
+                for (int i = 0; i < deadKeys.Count; i++)
+                {
+                    _spmBaselines.Remove(deadKeys[i]);
+                }
+            }
+        }
+        _tiProcessingElapsedUnpaused = 0f;
+        _tiProcessingLastSampleTime = -1f;
+    }
 
     private static void PatchSkillPresentationManager(SafeHarmonyPatcher patcher)
     {
@@ -778,13 +882,45 @@ internal static partial class CompatAuditPatch
             var spmType = GameInspector.FindTypeSafe("TheBazaar.SkillPresentationManager", "SkillPresentationManager");
             if (spmType == null) return;
 
-            _spmSkillProxyLookupField = spmType.GetField("_skillProxyLookup", BindingFlags.NonPublic | BindingFlags.Instance);
-            _spmSkillListField = spmType.GetField("_skillList", BindingFlags.NonPublic | BindingFlags.Instance);
-            _spmCurrentSkillEntryIndexField = spmType.GetField("_currentSkillEntryIndex", BindingFlags.NonPublic | BindingFlags.Instance);
-            _spmIsUpdatingSkillBoardProp = spmType.GetProperty("IsUpdatingSkillBoard", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _spmSkillProxyLookupField = spmType.GetField("_skillProxyLookup", anyInst);
+            _spmSkillListField = spmType.GetField("_skillList", anyInst);
+            _spmEntriesField = spmType.GetField("_skillPresentationEntries", anyInst);
+            _spmCurrentSkillEntryIndexField = spmType.GetField("_currentSkillEntryIndex", anyInst);
+            _spmTargetIndexField = spmType.GetField("_targetIndex", anyInst);
+            _spmCurrentSkillField = spmType.GetField("_currentSkill", anyInst);
+            _spmAddCompleteField = spmType.GetField("_addComplete", anyInst);
+            _spmFrontToBackTimelineField = spmType.GetField("_frontToBackTimeline", anyInst);
+            _spmBackToFrontTimelineField = spmType.GetField("_backToFrontTimeline", anyInst);
+            _spmLeftFrontMarkersField = spmType.GetField("_leftFrontMarkers", anyInst);
+            _spmLeftBackMarkersField = spmType.GetField("_leftBackMarkers", anyInst);
+            _spmRightFrontMarkersField = spmType.GetField("_rightFrontMarkers", anyInst);
+            _spmRightBackMarkersField = spmType.GetField("_rightBackMarkers", anyInst);
+            _spmIsUpdatingSkillBoardProp = spmType.GetProperty("IsUpdatingSkillBoard", anyInst);
             _spmIsUpdatingSkillBoardSetter = _spmIsUpdatingSkillBoardProp?.GetSetMethod(nonPublic: true);
-            _spmIsUpdatingSkillBoardBackingField = spmType.GetField("<IsUpdatingSkillBoard>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance);
-            _spmTempBoardTextureField = spmType.GetField("_tempBoardTexture", BindingFlags.NonPublic | BindingFlags.Instance);
+            _spmIsUpdatingSkillBoardBackingField = spmType.GetField("<IsUpdatingSkillBoard>k__BackingField", anyInst);
+            _spmTempBoardTextureField = spmType.GetField("_tempBoardTexture", anyInst);
+            _spmSetAnchorParentMethod = AccessTools.Method(spmType, "SetAnchorParent");
+
+            var entryType = spmType.GetNestedType("SkillPresentationEntry", BindingFlags.Public | BindingFlags.NonPublic);
+            if (entryType != null)
+            {
+                _spmEntryMaxSkillsField = entryType.GetField("MaxSkills", anyInst);
+                _spmEntryNumColsField = entryType.GetField("numberOfColumns", anyInst);
+                _spmEntryAnchorScaleField = entryType.GetField("anchorScale", anyInst);
+                _spmEntryTransformSettingsField = entryType.GetField("SkillMarkerTransformSettings", anyInst);
+                _spmEntrySkillMarkersField = entryType.GetField("SkillMarkers", anyInst);
+                _spmEntryAddTimelineField = entryType.GetField("AddSkillTimeline", anyInst);
+            }
+
+            _spmAnchorSettingsType = spmType.GetNestedType("AnchorTransformSettings", BindingFlags.Public | BindingFlags.NonPublic);
+            if (_spmAnchorSettingsType != null)
+            {
+                _spmAnchorBoardSideField = _spmAnchorSettingsType.GetField("boardSide", anyInst);
+                _spmAnchorPositionField = _spmAnchorSettingsType.GetField("position", anyInst);
+                _spmAnchorScaleField = _spmAnchorSettingsType.GetField("scale", anyInst);
+                _spmBoardSideEnumType = _spmAnchorBoardSideField?.FieldType;
+            }
 
             var cardType = GameInspector.FindTypeSafe("BazaarGameClient.Domain.Models.Cards.Card");
             _spmUpdateCardMethod = cardType != null
@@ -814,6 +950,69 @@ internal static partial class CompatAuditPatch
                         optional: true,
                         label: "Compat.GameSim.SkillPresentationManager.Initialize");
                 }
+
+                var getNewPosMethod = AccessTools.Method(spmType, "GetNewSkillPositionAndScale", new[] { cardType });
+                if (getNewPosMethod != null)
+                {
+                    patcher.TryPatchMethod(
+                        getNewPosMethod,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationGetNewPosPrefix)),
+                        optional: true,
+                        label: "Compat.GameSim.SkillPresentationManager.GetNewSkillPositionAndScale");
+                }
+            }
+
+            if (_spmUpdateCardMethod != null)
+            {
+                patcher.TryPatchMethod(
+                    _spmUpdateCardMethod,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationEnsureCapacityCurrentPrefix)),
+                    optional: true,
+                    label: "Compat.GameSim.SkillPresentationManager.UpdateCard");
+            }
+
+            var slotNotAvailable = AccessTools.Method(spmType, "SlotNotAvailable", Type.EmptyTypes);
+            if (slotNotAvailable != null)
+            {
+                patcher.TryPatchMethod(
+                    slotNotAvailable,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationSlotNotAvailablePostfix)),
+                    optional: true,
+                    label: "Compat.GameSim.SkillPresentationManager.SlotNotAvailable");
+            }
+
+            var addTimelineStopped = AccessTools.Method(spmType, "AddSkillTimeline_stopped");
+            _spmAddTimelineStoppedMethod = addTimelineStopped;
+            if (addTimelineStopped != null)
+            {
+                patcher.TryPatchMethod(
+                    addTimelineStopped,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationAddTimelineStoppedPrefix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationAddTimelineStoppedPostfix)),
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationAddTimelineStoppedFinalizer)),
+                    optional: true,
+                    label: "Compat.GameSim.SkillPresentationManager.AddSkillTimeline_stopped");
+            }
+
+            var skillTransComplete = AccessTools.Method(spmType, "SkillTransitionComplete");
+            if (skillTransComplete != null)
+            {
+                patcher.TryPatchMethod(
+                    skillTransComplete,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationTransitionCompletePrefix)),
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationTransitionCompleteFinalizer)),
+                    optional: true,
+                    label: "Compat.GameSim.SkillPresentationManager.SkillTransitionComplete");
+            }
+
+            var boardUpdateHandler = AccessTools.Method(spmType, "SkillBoardUpdateHandler", Type.EmptyTypes);
+            if (boardUpdateHandler != null)
+            {
+                patcher.TryPatchMethod(
+                    boardUpdateHandler,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationEnsureCapacityCurrentPrefix)),
+                    optional: true,
+                    label: "Compat.GameSim.SkillPresentationManager.SkillBoardUpdateHandler");
             }
 
             var removeSkills = AccessTools.Method(spmType, "RemoveSkills", Type.EmptyTypes);
@@ -864,6 +1063,743 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static int GetSkillListCount(object spm)
+    {
+        if (spm == null || _spmSkillListField == null) return 0;
+        try
+        {
+            return _spmSkillListField.GetValue(spm) is IList list ? list.Count : 0;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>
+    /// 计算超过原版 40 技能（左右各 4×5）时的对称紧凑网格维度与缩放比例（50→60→72→84→98→…），
+    /// 保证全部技能徽章留在原版左右木框坐标包络内且不越界。
+    /// </summary>
+    internal static void ComputeExpandedSkillGrid(
+        int requiredCount,
+        int baseMaxSkills,
+        float baseAnchorScale,
+        out int rows,
+        out int cols,
+        out int capacity,
+        out float anchorScale)
+    {
+        int clampedReq = Math.Min(Math.Max(requiredCount, baseMaxSkills), SkillBoardMaxDynamicCapacity);
+        rows = 5;
+        cols = 5;
+        while (2 * rows * cols < clampedReq)
+        {
+            if (cols <= rows) cols++;
+            else rows++;
+        }
+        capacity = 2 * rows * cols;
+        float safeBaseScale = baseAnchorScale > 0.05f ? baseAnchorScale : 0.5f;
+        float rowScale = safeBaseScale * 4f / rows;
+        float colScale = safeBaseScale * 5f / cols;
+        anchorScale = Mathf.Clamp(Mathf.Min(rowScale, colScale) * 0.98f, 0.16f, safeBaseScale * 0.92f);
+    }
+
+    private static SkillPresentationBaseline GetOrCaptureSkillBaseline(object spm, object lastEntry)
+    {
+        if (spm is not UnityEngine.Object uo || uo == null || lastEntry == null) return null;
+        int key = uo.GetInstanceID();
+        lock (_spmBaselineLock)
+        {
+            if (_spmBaselines.TryGetValue(key, out var existing))
+                return existing;
+        }
+
+        int baseMax = _spmEntryMaxSkillsField?.GetValue(lastEntry) is int m && m > 0 ? m : 40;
+        int baseCols = _spmEntryNumColsField?.GetValue(lastEntry) is int c && c > 0 ? c : 5;
+        float baseScale = _spmEntryAnchorScaleField?.GetValue(lastEntry) is float sc && sc > 0.05f ? sc : 0.5f;
+
+        var slots = new List<SkillAnchorBaselineSlot>(baseMax);
+        bool hasLeft = false, hasRight = false;
+        var lb = new SkillBoardSideBounds { MinX = -1.473f, MaxX = 1.467f, MinZ = -0.842f, MaxZ = 0.835f, Y = 0.10f };
+        var rb = new SkillBoardSideBounds { MinX = -1.469f, MaxX = 1.471f, MinZ = -0.848f, MaxZ = 0.829f, Y = 0.10f };
+
+        if (_spmEntryTransformSettingsField?.GetValue(lastEntry) is IList rawSettings && rawSettings.Count > 0)
+        {
+            for (int i = 0; i < rawSettings.Count; i++)
+            {
+                var item = rawSettings[i];
+                if (item == null) continue;
+                int side = _spmAnchorBoardSideField != null ? Convert.ToInt32(_spmAnchorBoardSideField.GetValue(item)) : 0;
+                Vector3 pos = _spmAnchorPositionField?.GetValue(item) is Vector3 pv ? pv : Vector3.zero;
+                Vector3 scl = _spmAnchorScaleField?.GetValue(item) is Vector3 sv ? sv : new Vector3(baseScale, 1f, baseScale);
+                slots.Add(new SkillAnchorBaselineSlot { BoardSide = side, Position = pos, Scale = scl });
+
+                if (side == 0)
+                {
+                    if (!hasLeft)
+                    {
+                        lb = new SkillBoardSideBounds { MinX = pos.x, MaxX = pos.x, MinZ = pos.z, MaxZ = pos.z, Y = pos.y };
+                        hasLeft = true;
+                    }
+                    else
+                    {
+                        if (pos.x < lb.MinX) lb.MinX = pos.x;
+                        if (pos.x > lb.MaxX) lb.MaxX = pos.x;
+                        if (pos.z < lb.MinZ) lb.MinZ = pos.z;
+                        if (pos.z > lb.MaxZ) lb.MaxZ = pos.z;
+                    }
+                }
+                else
+                {
+                    if (!hasRight)
+                    {
+                        rb = new SkillBoardSideBounds { MinX = pos.x, MaxX = pos.x, MinZ = pos.z, MaxZ = pos.z, Y = pos.y };
+                        hasRight = true;
+                    }
+                    else
+                    {
+                        if (pos.x < rb.MinX) rb.MinX = pos.x;
+                        if (pos.x > rb.MaxX) rb.MaxX = pos.x;
+                        if (pos.z < rb.MinZ) rb.MinZ = pos.z;
+                        if (pos.z > rb.MaxZ) rb.MaxZ = pos.z;
+                    }
+                }
+            }
+        }
+
+        var baseline = new SkillPresentationBaseline
+        {
+            BaseMaxSkills = baseMax,
+            BaseColumns = baseCols,
+            BaseAnchorScale = baseScale,
+            BaseSlots = slots,
+            LeftBounds = lb,
+            RightBounds = rb,
+            CurrentCapacity = baseMax,
+            OwnerRef = new WeakReference<UnityEngine.Object>(uo),
+        };
+
+        lock (_spmBaselineLock)
+        {
+            _spmBaselines[key] = baseline;
+        }
+        return baseline;
+    }
+
+    private static void ParentSkillMarkerAnchor(object spm, int boardSide, Transform anchorTransform, int entryIndex)
+    {
+        if (anchorTransform == null) return;
+        if (_spmSetAnchorParentMethod != null && _spmBoardSideEnumType != null)
+        {
+            try
+            {
+                object sideEnum = Enum.ToObject(_spmBoardSideEnumType, boardSide);
+                _spmSetAnchorParentMethod.Invoke(spm, new[] { sideEnum, (object)anchorTransform, entryIndex });
+                return;
+            }
+            catch { }
+        }
+
+        bool isBack = (entryIndex % 2) != 0;
+        Transform parent = boardSide == 1
+            ? (isBack ? _spmRightBackMarkersField?.GetValue(spm) as Transform : _spmRightFrontMarkersField?.GetValue(spm) as Transform)
+            : (isBack ? _spmLeftBackMarkersField?.GetValue(spm) as Transform : _spmLeftFrontMarkersField?.GetValue(spm) as Transform);
+        if (parent != null)
+        {
+            anchorTransform.SetParent(parent, worldPositionStays: false);
+        }
+    }
+
+    private static object CreateAnchorTransformSettingInstance(int boardSide, Vector3 position, Vector3 scale)
+    {
+        if (_spmAnchorSettingsType == null || _spmBoardSideEnumType == null) return null;
+        var inst = Activator.CreateInstance(_spmAnchorSettingsType, nonPublic: true);
+        if (inst == null) return null;
+        _spmAnchorBoardSideField?.SetValue(inst, Enum.ToObject(_spmBoardSideEnumType, boardSide));
+        _spmAnchorPositionField?.SetValue(inst, position);
+        _spmAnchorScaleField?.SetValue(inst, scale);
+        return inst;
+    }
+
+    private static void ReleaseOrDestroySkillAnchor(GameObject go)
+    {
+        if (go == null) return;
+        go.transform.DetachChildren();
+        try
+        {
+            var poolable = go.GetComponent<TheBazaar.Poolable>();
+            if (poolable != null)
+            {
+                if (!poolable.InPool)
+                {
+                    go.PoolObject();
+                }
+                return;
+            }
+        }
+        catch { }
+        UnityEngine.Object.Destroy(go);
+    }
+
+    private static void ReattachSkillListToMarkers(object spm, List<GameObject> markers, int targetEntryIdx)
+    {
+        if (spm == null || markers == null || markers.Count == 0) return;
+        if (_spmSkillListField?.GetValue(spm) is IList skillList && skillList.Count > 0)
+        {
+            int curEntryIdx = _spmCurrentSkillEntryIndexField?.GetValue(spm) is int cei ? cei : -1;
+            if (curEntryIdx == targetEntryIdx)
+            {
+                for (int k = 0; k < skillList.Count && k < markers.Count; k++)
+                {
+                    if (skillList[k] is Component skComp && skComp != null && markers[k] != null)
+                    {
+                        skComp.transform.SetParent(markers[k].transform, worldPositionStays: false);
+                        skComp.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
+                        skComp.transform.localScale = Vector3.one;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 无尽模式 40+ 技能动态扩容守卫（同时覆盖玩家与对手双侧 SkillPresentationManager）：
+    ///   - 常规局 <= 40 技能 100% 保持原版 4×5 坐标与缩放；
+    ///   - > 40 技能自动将最高档 Entry 扩容至对称紧凑网格（50/60/72/84/98…），同步更新 MaxSkills、
+    ///     SkillMarkerTransformSettings 与在场活 SkillMarkers（含跨列 Left/Right 父节点重挂与现有技能代理重排），
+    ///     彻底根治 AddSkillTimeline_stopped 越界锁死翻牌、Initialize 截断丢新技能、SlotNotAvailable 拦购买三大缺陷。
+    /// </summary>
+    private static bool EnsureSkillPresentationCapacity(object spm, int requiredCount, bool allowShrinkToBaseline)
+    {
+        if (spm == null || (spm is UnityEngine.Object uo && uo == null)) return false;
+        if (_spmEntriesField == null || _spmEntryMaxSkillsField == null || _spmEntryTransformSettingsField == null || _spmEntrySkillMarkersField == null)
+            return false;
+
+        try
+        {
+            if (_spmEntriesField.GetValue(spm) is not IList entries || entries.Count == 0)
+                return false;
+
+            int lastIdx = entries.Count - 1;
+            var lastEntry = entries[lastIdx];
+            if (lastEntry == null) return false;
+
+            var baseline = GetOrCaptureSkillBaseline(spm, lastEntry);
+            if (baseline == null) return false;
+
+            int curMax = _spmEntryMaxSkillsField.GetValue(lastEntry) is int m && m > 0 ? m : baseline.BaseMaxSkills;
+            var transformSettings = _spmEntryTransformSettingsField.GetValue(lastEntry) as IList;
+            var markers = _spmEntrySkillMarkersField.GetValue(lastEntry) as List<GameObject>;
+            if (transformSettings == null || markers == null) return false;
+
+            // 1. 回缩至原版 40 格基线（仅在 Initialize 重建且 <= BaseMaxSkills 时执行）
+            if (allowShrinkToBaseline && requiredCount <= baseline.BaseMaxSkills && baseline.CurrentCapacity > baseline.BaseMaxSkills)
+            {
+                _spmEntryMaxSkillsField.SetValue(lastEntry, baseline.BaseMaxSkills);
+                _spmEntryNumColsField?.SetValue(lastEntry, baseline.BaseColumns);
+                _spmEntryAnchorScaleField?.SetValue(lastEntry, baseline.BaseAnchorScale);
+
+                if (baseline.BaseSlots.Count > 0)
+                {
+                    transformSettings.Clear();
+                    for (int i = 0; i < baseline.BaseSlots.Count; i++)
+                    {
+                        var s = baseline.BaseSlots[i];
+                        var item = CreateAnchorTransformSettingInstance(s.BoardSide, s.Position, s.Scale);
+                        if (item != null) transformSettings.Add(item);
+                    }
+                }
+
+                // 清理超出原版上限的动态锚点前先脱离子代理并优先归池（对齐原版 CleanUpOldAnchors）
+                if (markers.Count > baseline.BaseMaxSkills)
+                {
+                    for (int i = markers.Count - 1; i >= baseline.BaseMaxSkills; i--)
+                    {
+                        var go = markers[i];
+                        markers.RemoveAt(i);
+                        ReleaseOrDestroySkillAnchor(go);
+                    }
+                }
+
+                if (markers.Count > 0 && baseline.BaseSlots.Count >= markers.Count)
+                {
+                    for (int i = 0; i < markers.Count; i++)
+                    {
+                        if (markers[i] == null)
+                        {
+                            markers[i] = new GameObject("SkillMarker_" + (i + 1).ToString("D2"));
+                        }
+                        var go = markers[i];
+                        var s = baseline.BaseSlots[i];
+                        ParentSkillMarkerAnchor(spm, s.BoardSide, go.transform, lastIdx);
+                        go.transform.localPosition = s.Position;
+                        go.transform.localRotation = Quaternion.identity;
+                        go.transform.localScale = s.Scale;
+                        go.transform.SetSiblingIndex(i);
+                    }
+                }
+
+                baseline.CurrentCapacity = baseline.BaseMaxSkills;
+                return true;
+            }
+
+            int effectiveRequired = Math.Min(requiredCount, SkillBoardMaxDynamicCapacity);
+            bool hasNullMarker = false;
+            for (int i = 0; i < markers.Count; i++)
+            {
+                if (markers[i] == null)
+                {
+                    hasNullMarker = true;
+                    break;
+                }
+            }
+            // 原版 SpawnSkillAnchors 要求 SkillMarkers.Count == SkillMarkerTransformSettings.Count，不等即整批翻倍追加并越界
+            bool markersNeedRepair = markers.Count > 0 && (markers.Count != transformSettings.Count || hasNullMarker);
+
+            bool capacitySufficient = effectiveRequired <= curMax && transformSettings.Count >= effectiveRequired;
+            if (capacitySufficient && !markersNeedRepair)
+            {
+                return true;
+            }
+
+            // 若当前容量与 transformSettings 已满足需求（含 <=40 常规局）但活锚点数量失配或存在空洞，就地精准对齐锚点不触发多余扩容
+            if (capacitySufficient && markersNeedRepair)
+            {
+                int targetCount = transformSettings.Count;
+                for (int i = 0; i < markers.Count; i++)
+                {
+                    if (markers[i] == null)
+                    {
+                        markers[i] = new GameObject("SkillMarker_" + (i + 1).ToString("D2"));
+                    }
+                }
+                while (markers.Count < targetCount)
+                {
+                    int newIndex = markers.Count;
+                    markers.Add(new GameObject("SkillMarker_" + (newIndex + 1).ToString("D2")));
+                }
+                while (markers.Count > targetCount)
+                {
+                    int tail = markers.Count - 1;
+                    var go = markers[tail];
+                    markers.RemoveAt(tail);
+                    ReleaseOrDestroySkillAnchor(go);
+                }
+
+                for (int i = 0; i < targetCount; i++)
+                {
+                    var go = markers[i];
+                    var cfg = transformSettings[i];
+                    if (go == null || cfg == null) continue;
+                    int side = _spmAnchorBoardSideField != null ? Convert.ToInt32(_spmAnchorBoardSideField.GetValue(cfg)) : 0;
+                    Vector3 pos = _spmAnchorPositionField?.GetValue(cfg) is Vector3 pv ? pv : Vector3.zero;
+                    Vector3 scl = _spmAnchorScaleField?.GetValue(cfg) is Vector3 sv ? sv : new Vector3(baseline.BaseAnchorScale, 1f, baseline.BaseAnchorScale);
+                    ParentSkillMarkerAnchor(spm, side, go.transform, lastIdx);
+                    go.transform.localPosition = pos;
+                    go.transform.localRotation = Quaternion.identity;
+                    go.transform.localScale = scl;
+                    go.transform.SetSiblingIndex(i);
+                }
+                ReattachSkillListToMarkers(spm, markers, lastIdx);
+                return true;
+            }
+
+            if (effectiveRequired <= baseline.BaseMaxSkills && !markersNeedRepair)
+            {
+                return true;
+            }
+
+            ComputeExpandedSkillGrid(
+                Math.Max(effectiveRequired, curMax),
+                baseline.BaseMaxSkills,
+                baseline.BaseAnchorScale,
+                out int rows,
+                out int cols,
+                out int targetCap,
+                out float newScale);
+
+            var newSlots = new List<SkillAnchorBaselineSlot>(targetCap);
+            var scaleVec = new Vector3(newScale, 1f, newScale);
+            for (int idx = 0; idx < targetCap; idx++)
+            {
+                int r = idx / (2 * cols);
+                int rem = idx % (2 * cols);
+                bool isRight = rem >= cols;
+                int c = isRight ? (rem - cols) : rem;
+                var b = isRight ? baseline.RightBounds : baseline.LeftBounds;
+
+                float tx = cols > 1 ? (float)c / (cols - 1) : 0.5f;
+                float tz = rows > 1 ? (float)r / (rows - 1) : 0.5f;
+                float px = Mathf.Lerp(b.MinX, b.MaxX, tx);
+                float pz = Mathf.Lerp(b.MaxZ, b.MinZ, tz);
+                newSlots.Add(new SkillAnchorBaselineSlot
+                {
+                    BoardSide = isRight ? 1 : 0,
+                    Position = new Vector3(px, b.Y, pz),
+                    Scale = scaleVec,
+                });
+            }
+
+            _spmEntryMaxSkillsField.SetValue(lastEntry, targetCap);
+            _spmEntryNumColsField?.SetValue(lastEntry, cols);
+            _spmEntryAnchorScaleField?.SetValue(lastEntry, newScale);
+
+            transformSettings.Clear();
+            for (int i = 0; i < newSlots.Count; i++)
+            {
+                var s = newSlots[i];
+                var item = CreateAnchorTransformSettingInstance(s.BoardSide, s.Position, s.Scale);
+                if (item != null) transformSettings.Add(item);
+            }
+
+            // 若当前已有活锚点（局内 40→41+ 动态增量场景），原地补齐/裁剪并按新行列重新排布全部锚点，严格保证 markers.Count == transformSettings.Count
+            if (markers.Count > 0)
+            {
+                for (int i = 0; i < markers.Count; i++)
+                {
+                    if (markers[i] == null)
+                    {
+                        markers[i] = new GameObject("SkillMarker_" + (i + 1).ToString("D2"));
+                    }
+                }
+                while (markers.Count < targetCap)
+                {
+                    int newIndex = markers.Count;
+                    var markerGo = new GameObject("SkillMarker_" + (newIndex + 1).ToString("D2"));
+                    markers.Add(markerGo);
+                }
+                while (markers.Count > targetCap)
+                {
+                    int tail = markers.Count - 1;
+                    var go = markers[tail];
+                    markers.RemoveAt(tail);
+                    ReleaseOrDestroySkillAnchor(go);
+                }
+
+                for (int i = 0; i < targetCap; i++)
+                {
+                    var go = markers[i];
+                    var s = newSlots[i];
+                    ParentSkillMarkerAnchor(spm, s.BoardSide, go.transform, lastIdx);
+                    go.transform.localPosition = s.Position;
+                    go.transform.localRotation = Quaternion.identity;
+                    go.transform.localScale = s.Scale;
+                    go.transform.SetSiblingIndex(i);
+                }
+
+                ReattachSkillListToMarkers(spm, markers, lastIdx);
+            }
+
+            if (targetCap != baseline.CurrentCapacity)
+            {
+                baseline.CurrentCapacity = targetCap;
+                int expCnt = Interlocked.Increment(ref _skillBoardExpandedCount);
+                BazaarLauncherPlugin.Log?.LogInfo(
+                    $"CompatAuditPatch[EndlessSkillGuard]: 技能展示栏自动动态扩容 {baseline.BaseMaxSkills} -> {targetCap} ({rows}x{cols}x2, scale={newScale:F3}, req={requiredCount}, liveMarkers={markers.Count}, count={expCnt})");
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.EnsureSkillPresentationCapacity: " + ex.Message);
+            return false;
+        }
+    }
+
+    private static void EnsureSkillProxiesVisible(object spm)
+    {
+        if (spm == null || (spm is UnityEngine.Object uo && uo == null)) return;
+        try
+        {
+            if (_spmSkillListField?.GetValue(spm) is IList skillList)
+            {
+                for (int i = 0; i < skillList.Count; i++)
+                {
+                    if (skillList[i] is Component comp && comp != null)
+                    {
+                        if (!comp.gameObject.activeSelf)
+                            comp.gameObject.SetActive(true);
+                        if (comp.transform.localScale == Vector3.zero)
+                            comp.transform.localScale = Vector3.one;
+                    }
+                }
+            }
+            if (_spmCurrentSkillField?.GetValue(spm) is Component curComp && curComp != null)
+            {
+                if (!curComp.gameObject.activeSelf)
+                    curComp.gameObject.SetActive(true);
+                if (curComp.transform.localScale == Vector3.zero)
+                    curComp.transform.localScale = Vector3.one;
+            }
+        }
+        catch { }
+    }
+
+    private static void TryStopPlayableDirectorSafe(object director)
+    {
+        if (director is UnityEngine.Object dirUo && dirUo != null)
+        {
+            _directorStopMethod ??= director.GetType().GetMethod("Stop", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            try { _directorStopMethod?.Invoke(director, null); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 在抑制 AddSkillTimeline_stopped 执行时，仍先退订 PlayableDirector.stopped 上当前 spm 的 AddSkillTimeline_stopped 委托，
+    /// 对齐原版 SkillPresentationManager.cs:549，严防下一次 Add() 再次 += 导致回调叠挂、双插技能分身与二次 SetResult。
+    /// </summary>
+    private static void UnsubscribeAddSkillTimelineStoppedSafe(object spm, object director)
+    {
+        if (spm == null || director == null || _spmAddTimelineStoppedMethod == null) return;
+        try
+        {
+            _directorStoppedEvent ??= director.GetType().GetEvent("stopped", BindingFlags.Public | BindingFlags.Instance);
+            if (_directorStoppedEvent != null && _directorStoppedEvent.EventHandlerType != null)
+            {
+                var del = Delegate.CreateDelegate(_directorStoppedEvent.EventHandlerType, spm, _spmAddTimelineStoppedMethod, throwOnBindFailure: false);
+                if (del != null)
+                {
+                    _directorStoppedEvent.RemoveEventHandler(director, del);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static bool IsGamePausedForWatchdogSafe()
+    {
+        if (Thread.CurrentThread.ManagedThreadId == _mainThreadId)
+        {
+            bool paused = Time.timeScale <= 0.001f;
+            _lastObservedGamePaused = paused;
+            return paused;
+        }
+        return _lastObservedGamePaused;
+    }
+
+    /// <summary>
+    /// 当 AddSkillTimeline_stopped 异常或 Add() 动画超过 4.5s（非暂停态）未完成时，在主线程安全兜底完成入栏与解锁，
+    /// 同步停掉 AddSkillTimeline 与翻板 Timeline，校验 _addComplete 仍属本次 Add() 并替换防迟到 SetResult 抛 InvalidOperationException。
+    /// </summary>
+    private static void ForceCompletePendingSkillAddOnMain(
+        object spm,
+        string reason,
+        TaskCompletionSource<bool> expectedAddComplete = null)
+    {
+        if (spm == null || (spm is UnityEngine.Object uo && uo == null)) return;
+        try
+        {
+            var curTcs = _spmAddCompleteField?.GetValue(spm) as TaskCompletionSource<bool>;
+            if (expectedAddComplete != null)
+            {
+                if (!ReferenceEquals(curTcs, expectedAddComplete) || expectedAddComplete.Task.IsCompleted)
+                {
+                    return;
+                }
+            }
+
+            // 先停全部相关 Timeline（含升档翻板 _frontToBackTimeline / _backToFrontTimeline），并屏蔽 Stop() 同步回调重入
+            bool prevSuppress = _suppressingSkillTimelineStop;
+            _suppressingSkillTimelineStop = true;
+            try
+            {
+                if (_spmEntriesField?.GetValue(spm) is IList entries && entries.Count > 0)
+                {
+                    int entryIdx = _spmCurrentSkillEntryIndexField?.GetValue(spm) is int cei ? cei : (entries.Count - 1);
+                    entryIdx = Math.Clamp(entryIdx, 0, entries.Count - 1);
+                    var entry = entries[entryIdx];
+                    if (entry != null)
+                    {
+                        var addDir = _spmEntryAddTimelineField?.GetValue(entry);
+                        UnsubscribeAddSkillTimelineStoppedSafe(spm, addDir);
+                        TryStopPlayableDirectorSafe(addDir);
+                    }
+                }
+                TryStopPlayableDirectorSafe(_spmFrontToBackTimelineField?.GetValue(spm));
+                TryStopPlayableDirectorSafe(_spmBackToFrontTimelineField?.GetValue(spm));
+            }
+            finally
+            {
+                _suppressingSkillTimelineStop = prevSuppress;
+            }
+
+            if (_spmEntriesField?.GetValue(spm) is IList entries2 && entries2.Count > 0)
+            {
+                var skillList = _spmSkillListField?.GetValue(spm) as IList;
+                var curSkill = _spmCurrentSkillField?.GetValue(spm);
+                if (skillList != null)
+                {
+                    if (curSkill is Component curComp && curComp != null && !skillList.Contains(curSkill))
+                    {
+                        int targetIdx = _spmTargetIndexField?.GetValue(spm) is int ti ? ti : skillList.Count;
+                        targetIdx = Math.Clamp(targetIdx, 0, skillList.Count);
+                        skillList.Insert(targetIdx, curSkill);
+                    }
+
+                    EnsureSkillPresentationCapacity(spm, skillList.Count, allowShrinkToBaseline: false);
+
+                    // 重新读取当前 entry 的 SkillMarkers
+                    int curIdx = _spmCurrentSkillEntryIndexField?.GetValue(spm) is int cei2 ? cei2 : (entries2.Count - 1);
+                    curIdx = Math.Clamp(curIdx, 0, entries2.Count - 1);
+                    var curEntry = entries2[curIdx];
+                    var markers = curEntry != null ? _spmEntrySkillMarkersField?.GetValue(curEntry) as List<GameObject> : null;
+                    if (markers != null && markers.Count > 0)
+                    {
+                        for (int i = 0; i < skillList.Count; i++)
+                        {
+                            if (skillList[i] is Component sc && sc != null)
+                            {
+                                var markerGo = markers[Math.Min(i, markers.Count - 1)];
+                                if (markerGo != null)
+                                {
+                                    sc.transform.SetParent(markerGo.transform, worldPositionStays: false);
+                                    sc.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
+                                    sc.transform.localScale = Vector3.one;
+                                }
+                                if (!sc.gameObject.activeSelf)
+                                    sc.gameObject.SetActive(true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            EnsureSkillProxiesVisible(spm);
+
+            if (curTcs != null && !curTcs.Task.IsCompleted)
+            {
+                curTcs.TrySetResult(true);
+                // 替换为全新占位 TCS：既唤醒已 await curTcs.Task 的 Add()，又防止正在 await SetupSkillAnchors 的 async void SkillTransitionComplete 迟到调 _addComplete.SetResult(true) 抛 InvalidOperationException
+                try { _spmAddCompleteField?.SetValue(spm, new TaskCompletionSource<bool>()); } catch { }
+            }
+            ResetSkillBoardUpdatingFlag(spm);
+            BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch[EndlessSkillGuard]: 已完成技能入栏兜底收口 (reason={reason})");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch.ForceCompletePendingSkillAddOnMain({reason}): {ex.Message}");
+            try
+            {
+                if (_spmAddCompleteField?.GetValue(spm) is TaskCompletionSource<bool> tcs
+                    && (expectedAddComplete == null || ReferenceEquals(tcs, expectedAddComplete))
+                    && !tcs.Task.IsCompleted)
+                {
+                    tcs.TrySetResult(true);
+                    try { _spmAddCompleteField?.SetValue(spm, new TaskCompletionSource<bool>()); } catch { }
+                }
+                ResetSkillBoardUpdatingFlag(spm);
+            }
+            catch { }
+        }
+    }
+
+    private static void SkillPresentationGetNewPosPrefix(object __instance, object card)
+    {
+        try
+        {
+            int curCount = GetSkillListCount(__instance);
+            bool alreadyInLookup = false;
+            if (card != null
+                && _spmSkillProxyLookupField?.GetValue(__instance) is IDictionary lookup
+                && GameInspector.GetMember(card, "TemplateId") is Guid tplId
+                && tplId != Guid.Empty)
+            {
+                alreadyInLookup = lookup.Contains(tplId);
+            }
+            // 融合/升级现有技能不增加技能总数，保持 <=40 原版 4×5 布局；仅新增第 41+ 个技能才提前扩容
+            int required = alreadyInLookup ? curCount : (curCount + 1);
+            if (required > 40)
+            {
+                EnsureSkillPresentationCapacity(__instance, required, allowShrinkToBaseline: false);
+            }
+        }
+        catch { }
+    }
+
+    private static void SkillPresentationEnsureCapacityCurrentPrefix(object __instance)
+    {
+        try
+        {
+            int curCount = GetSkillListCount(__instance);
+            if (curCount > 40)
+            {
+                EnsureSkillPresentationCapacity(__instance, curCount, allowShrinkToBaseline: false);
+            }
+        }
+        catch { }
+    }
+
+    private static void SkillPresentationSlotNotAvailablePostfix(object __instance, ref bool __result)
+    {
+        if (!__result) return;
+        try
+        {
+            int curCount = GetSkillListCount(__instance);
+            if (curCount < SkillBoardMaxDynamicCapacity)
+            {
+                EnsureSkillPresentationCapacity(__instance, curCount + 1, allowShrinkToBaseline: false);
+                __result = false;
+            }
+        }
+        catch { }
+    }
+
+    private static bool SkillPresentationAddTimelineStoppedPrefix(object __instance, object __0)
+    {
+        if (_suppressingSkillTimelineStop)
+        {
+            UnsubscribeAddSkillTimelineStoppedSafe(__instance, __0);
+            return false;
+        }
+        try
+        {
+            int curCount = GetSkillListCount(__instance);
+            if (curCount >= 24)
+            {
+                EnsureSkillPresentationCapacity(__instance, curCount + 1, allowShrinkToBaseline: false);
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static void SkillPresentationAddTimelineStoppedPostfix(object __instance)
+    {
+        EnsureSkillProxiesVisible(__instance);
+    }
+
+    private static Exception SkillPresentationAddTimelineStoppedFinalizer(object __instance, Exception __exception)
+    {
+        if (__exception == null) return null;
+        int cnt = Interlocked.Increment(ref _skillTimelineBoundsGuardedCount);
+        BazaarLauncherPlugin.Log?.LogWarning(
+            $"CompatAuditPatch[EndlessSkillGuard]: 拦截 AddSkillTimeline_stopped 异常防 _addComplete 永锁 (count={cnt}): {__exception.GetType().Name}: {__exception.Message}");
+        ForceCompletePendingSkillAddOnMain(__instance, "AddSkillTimeline_stopped.Finalizer");
+        return null;
+    }
+
+    private static bool SkillPresentationTransitionCompletePrefix(object __instance)
+    {
+        if (_suppressingSkillTimelineStop) return false;
+        try
+        {
+            if (_spmAddCompleteField?.GetValue(__instance) is TaskCompletionSource<bool> tcs && tcs.Task.IsCompleted)
+            {
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static Exception SkillPresentationTransitionCompleteFinalizer(object __instance, Exception __exception)
+    {
+        if (__exception == null) return null;
+        int cnt = Interlocked.Increment(ref _skillTimelineBoundsGuardedCount);
+        BazaarLauncherPlugin.Log?.LogWarning(
+            $"CompatAuditPatch[EndlessSkillGuard]: 拦截 SkillTransitionComplete 异常防崩溃/锁板 (count={cnt}): {__exception.GetType().Name}: {__exception.Message}");
+        ForceCompletePendingSkillAddOnMain(__instance, "SkillTransitionComplete.Finalizer");
+        return null;
+    }
+
     private static bool IsSkillBoardUpdating(object spm)
     {
         if (spm == null || _spmIsUpdatingSkillBoardProp == null) return false;
@@ -898,17 +1834,18 @@ internal static partial class CompatAuditPatch
     private static bool SkillPresentationAddPrefix(object __instance, object card, ref Task __result)
     {
         bool skipOrAlreadyUpdating = false;
+        Guid tplId = Guid.Empty;
         try
         {
             if (__instance == null || (__instance is UnityEngine.Object uo && uo == null) || card == null)
             {
                 skipOrAlreadyUpdating = true;
                 __result = Task.CompletedTask;
-                (_spmSkipOrAlreadyUpdatingStack ??= new Stack<bool>(2)).Push(skipOrAlreadyUpdating);
+                (_spmAddCallCtxStack ??= new Stack<SkillAddCallCtx>(2)).Push(new SkillAddCallCtx(true, Guid.Empty));
                 return false;
             }
 
-            Guid tplId = GameInspector.GetMember(card, "TemplateId") is Guid g ? g : Guid.Empty;
+            tplId = GameInspector.GetMember(card, "TemplateId") is Guid g ? g : Guid.Empty;
             string instIdStr = GameInspector.GetMember(card, "InstanceId")?.ToString() ?? "";
 
             // P1-11：幂等判重（同时核验 _skillProxyLookup[TemplateId] 与 _skillList 中的 InstanceId/TemplateId），
@@ -960,7 +1897,7 @@ internal static partial class CompatAuditPatch
                         {
                             __result = WrapSafeSkillUpdateTask(updTask, __instance);
                             skipOrAlreadyUpdating = true;
-                            (_spmSkipOrAlreadyUpdatingStack ??= new Stack<bool>(2)).Push(skipOrAlreadyUpdating);
+                            (_spmAddCallCtxStack ??= new Stack<SkillAddCallCtx>(2)).Push(new SkillAddCallCtx(true, tplId));
                             return false;
                         }
                     }
@@ -969,8 +1906,15 @@ internal static partial class CompatAuditPatch
 
                 skipOrAlreadyUpdating = true;
                 __result = Task.CompletedTask;
-                (_spmSkipOrAlreadyUpdatingStack ??= new Stack<bool>(2)).Push(skipOrAlreadyUpdating);
+                (_spmAddCallCtxStack ??= new Stack<SkillAddCallCtx>(2)).Push(new SkillAddCallCtx(true, tplId));
                 return false;
+            }
+
+            // 无尽模式 40+ 技能动态扩容：进入 Add() 前确保最高档容量与活 SkillMarkers >= _skillList.Count + 1
+            int curCount = GetSkillListCount(__instance);
+            if (curCount >= 24)
+            {
+                EnsureSkillPresentationCapacity(__instance, curCount + 1, allowShrinkToBaseline: false);
             }
 
             skipOrAlreadyUpdating = IsSkillBoardUpdating(__instance);
@@ -984,7 +1928,7 @@ internal static partial class CompatAuditPatch
         {
             Interlocked.Increment(ref _activeSkillAddCount);
         }
-        (_spmSkipOrAlreadyUpdatingStack ??= new Stack<bool>(2)).Push(skipOrAlreadyUpdating);
+        (_spmAddCallCtxStack ??= new Stack<SkillAddCallCtx>(2)).Push(new SkillAddCallCtx(skipOrAlreadyUpdating, tplId));
         return true;
     }
 
@@ -1006,20 +1950,22 @@ internal static partial class CompatAuditPatch
 
     private static Exception SkillPresentationAddFinalizer(object __instance, Exception __exception, ref Task __result)
     {
-        bool skipOrAlreadyUpdating = false;
-        if (_spmSkipOrAlreadyUpdatingStack != null && _spmSkipOrAlreadyUpdatingStack.Count > 0)
-        {
-            skipOrAlreadyUpdating = _spmSkipOrAlreadyUpdatingStack.Pop();
-        }
+        var callCtx = (_spmAddCallCtxStack != null && _spmAddCallCtxStack.Count > 0)
+            ? _spmAddCallCtxStack.Pop()
+            : new SkillAddCallCtx(false, Guid.Empty);
+        bool skipOrAlreadyUpdating = callCtx.Skip;
 
         if (skipOrAlreadyUpdating)
             return __exception;
+
+        TaskCompletionSource<bool> expectedAddComplete = null;
+        try { expectedAddComplete = _spmAddCompleteField?.GetValue(__instance) as TaskCompletionSource<bool>; } catch { }
 
         if (__exception != null)
         {
             DecrementActiveSkillAddCount();
             BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch[P1-11]: SkillPresentationManager.Add 同步异常已兜底归零 IsUpdatingSkillBoard: {__exception.Message}");
-            ResetSkillBoardUpdatingFlag(__instance);
+            ForceCompletePendingSkillAddOnMain(__instance, "AddSyncException", expectedAddComplete);
             __result = Task.CompletedTask;
             return null;
         }
@@ -1045,7 +1991,7 @@ internal static partial class CompatAuditPatch
             return null;
         }
 
-        __result = WrapSkillPresentationAddTask(__result, __instance);
+        __result = WrapSkillPresentationAddTask(__result, __instance, expectedAddComplete, callCtx.TemplateId);
         return null;
     }
 
@@ -1057,15 +2003,123 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static async Task WrapSkillPresentationAddTask(Task inner, object spm)
+    private static bool HasSkillEnteredAnimationPhaseOnMain(
+        object spm,
+        TaskCompletionSource<bool> expectedAddComplete,
+        Guid cardTemplateId,
+        out bool stillOwnsAddComplete)
+    {
+        stillOwnsAddComplete = false;
+        if (spm == null || (spm is UnityEngine.Object uo && uo == null)) return false;
+        try
+        {
+            var curTcs = _spmAddCompleteField?.GetValue(spm) as TaskCompletionSource<bool>;
+            if (expectedAddComplete != null)
+            {
+                if (!ReferenceEquals(curTcs, expectedAddComplete) || expectedAddComplete.Task.IsCompleted)
+                {
+                    return false;
+                }
+            }
+            stillOwnsAddComplete = true;
+
+            if (cardTemplateId != Guid.Empty && _spmSkillProxyLookupField?.GetValue(spm) is IDictionary lookup)
+            {
+                return lookup.Contains(cardTemplateId);
+            }
+            return _spmCurrentSkillField?.GetValue(spm) is Component c && c != null;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static async Task WrapSkillPresentationAddTask(
+        Task inner,
+        object spm,
+        TaskCompletionSource<bool> expectedAddComplete,
+        Guid cardTemplateId)
     {
         try
         {
-            await inner;
+            const int pollStepMs = 250;
+            int activeElapsedMs = 0;
+            int hardCeilingMs = SkillAddTimeoutWatchdogMs * 3;
+
+            while (!inner.IsCompleted)
+            {
+                var delayTask = Task.Delay(pollStepMs);
+                var finished = await Task.WhenAny(inner, delayTask);
+                if (finished == inner)
+                {
+                    await inner;
+                    return;
+                }
+
+                // 游戏暂停态（ESC/F8，Time.timeScale <= 0.001f）顺延计时，绝不误杀在途 Timeline
+                if (IsGamePausedForWatchdogSafe())
+                {
+                    continue;
+                }
+
+                activeElapsedMs += pollStepMs;
+                if (activeElapsedMs < SkillAddTimeoutWatchdogMs)
+                {
+                    continue;
+                }
+
+                // 在主线程核对 _addComplete 仍为本次 Add() 创建且已过 Addressables 加载进入动画阶段（或达 13.5s 硬上限）
+                bool shouldForce = false;
+                bool stillOwned = true;
+                var probeDone = new TaskCompletionSource<bool>();
+                PostToMainThread(() =>
+                {
+                    try
+                    {
+                        bool inAnimPhase = HasSkillEnteredAnimationPhaseOnMain(spm, expectedAddComplete, cardTemplateId, out stillOwned);
+                        shouldForce = stillOwned && (inAnimPhase || activeElapsedMs >= hardCeilingMs);
+                    }
+                    finally
+                    {
+                        probeDone.TrySetResult(true);
+                    }
+                });
+                await Task.WhenAny(probeDone.Task, Task.Delay(300));
+
+                if (!stillOwned)
+                {
+                    // _addComplete 已被新一次 Add() 替换或已完成，不再越权强解
+                    break;
+                }
+
+                if (!shouldForce)
+                {
+                    continue;
+                }
+
+                int cnt = Interlocked.Increment(ref _skillAddTimeoutRecoveredCount);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"CompatAuditPatch[EndlessSkillGuard]: SkillPresentationManager.Add 超过 {activeElapsedMs}ms（非暂停态）未完成，强制解冻 _addComplete 防止卡死翻牌 (count={cnt})");
+                var tcsDone = new TaskCompletionSource<bool>();
+                PostToMainThread(() =>
+                {
+                    try { ForceCompletePendingSkillAddOnMain(spm, "AddTimeoutWatchdog", expectedAddComplete); }
+                    finally { tcsDone.TrySetResult(true); }
+                });
+                await Task.WhenAny(tcsDone.Task, Task.Delay(600));
+                break;
+            }
+
+            if (inner.IsCompleted)
+            {
+                await inner;
+            }
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch[P1-11]: SkillPresentationManager.Add 异步异常已拦截并归零 IsUpdatingSkillBoard: {ex.GetType().Name}: {ex.Message}");
+            PostToMainThread(() => ForceCompletePendingSkillAddOnMain(spm, "AddAsyncException", expectedAddComplete));
         }
         finally
         {
@@ -1074,31 +2128,39 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static void SkillPresentationInitializePrefix(IList skills)
+    private static void SkillPresentationInitializePrefix(object __instance, IList skills)
     {
         try
         {
-            if (skills == null || skills.Count <= 1) return;
-            var seen = new HashSet<Guid>();
-            for (int i = 0; i < skills.Count;)
+            if (skills == null) return;
+            if (skills.Count > 1)
             {
-                var sk = skills[i];
-                if (sk == null)
+                var seen = new HashSet<Guid>();
+                for (int i = 0; i < skills.Count;)
                 {
-                    skills.RemoveAt(i);
-                    continue;
-                }
-                if (GameInspector.GetMember(sk, "TemplateId") is Guid tplId && tplId != Guid.Empty)
-                {
-                    if (!seen.Add(tplId))
+                    var sk = skills[i];
+                    if (sk == null)
                     {
-                        BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch[P1-44]: SkillPresentationManager.Initialize 剔除重复 TemplateId ({tplId})");
                         skills.RemoveAt(i);
                         continue;
                     }
+                    if (GameInspector.GetMember(sk, "TemplateId") is Guid tplId && tplId != Guid.Empty)
+                    {
+                        if (!seen.Add(tplId))
+                        {
+                            BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch[P1-44]: SkillPresentationManager.Initialize 剔除重复 TemplateId ({tplId})");
+                            skills.RemoveAt(i);
+                            continue;
+                        }
+                    }
+                    i++;
                 }
-                i++;
             }
+
+            // 无尽模式 40+ 技能重连保活：在原版 Math.Min(skills.Count, MaxSkills) 截断前自动扩容最高档，
+            // 确保第 41+ 个技能（如奥秘之书跨天钻石技能、后期传奇技能）在小退重进后 100% 完整展示不消失；
+            // 若回落至 <= 40 技能则自动恢复原版 4×5 布局。
+            EnsureSkillPresentationCapacity(__instance, skills.Count, allowShrinkToBaseline: true);
         }
         catch (Exception ex)
         {
@@ -2274,7 +3336,10 @@ internal static partial class CompatAuditPatch
     // 后续每帧 ShouldWaitForNewDayTransition() 因 Hour == HoursInADay (6) 永远返回 true，永久冻结翻牌！
 
     private static FieldInfo _tiWaitForNewDayField;
+    private static FieldInfo _tiPendingRemovalModelField;
     private static PropertyInfo _tiIsProcessingProp;
+    private static MethodInfo _tiIsProcessingSetter;
+    private static FieldInfo _tiIsProcessingBackingField;
     private static MethodInfo _tiTryRevealCardsMethod;
     private static PropertyInfo _dataHoursInADayProp;
     private static PropertyInfo _dataNewDayCtrlProp;
@@ -2282,6 +3347,9 @@ internal static partial class CompatAuditPatch
     private static PropertyInfo _newDayHasPendingProp;
     private static MethodInfo _bmHasCardsToRevealMethod;
     private static int _hour6WatchdogSeq;
+    private static float _tiProcessingElapsedUnpaused;
+    private static float _tiProcessingLastSampleTime = -1f;
+    private const float TransitionInProcessingTimeoutSeconds = 12f;
 
     private static void PatchTransitionInHour6Guard(SafeHarmonyPatcher patcher)
     {
@@ -2304,7 +3372,10 @@ internal static partial class CompatAuditPatch
             if (tiType == null) return;
 
             _tiWaitForNewDayField = tiType.GetField("_waitForNewDayTransition", BindingFlags.NonPublic | BindingFlags.Instance);
+            _tiPendingRemovalModelField = tiType.GetField("_cardsPendingRemovalDataModel", BindingFlags.NonPublic | BindingFlags.Instance);
             _tiIsProcessingProp = tiType.GetProperty("IsProcessing", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            _tiIsProcessingSetter = _tiIsProcessingProp?.GetSetMethod(nonPublic: true);
+            _tiIsProcessingBackingField = tiType.GetField("<IsProcessing>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance);
             _tiTryRevealCardsMethod = AccessTools.Method(tiType, "TryRevealCards", Type.EmptyTypes);
 
             var shouldWaitMethod = AccessTools.Method(tiType, "ShouldWaitForNewDayTransition", Type.EmptyTypes);
@@ -2326,11 +3397,265 @@ internal static partial class CompatAuditPatch
                     optional: true,
                     label: "Compat.GameSim.TransitionInComponent.TryUpdateClock");
             }
+
+            // 并发空引用防线：拦截 TryProcessCardsPendingRemoval 在跨天多路触发时 CardsPendingRemovalComponent 为空抛出的 NRE，
+            // 避免打断 BoardManager.SpawnCards 导致新日遭遇卡丢失，并防止无 try/finally 的 Tick() 永久锁死 IsProcessing
+            var tryProcRemoval = AccessTools.Method(tiType, "TryProcessCardsPendingRemoval", new[] { typeof(bool), typeof(bool) });
+            if (tryProcRemoval != null)
+            {
+                patcher.TryPatchMethod(
+                    tryProcRemoval,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(TransitionInTryProcessRemovalPrefix)),
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(TransitionInTryProcessRemovalFinalizer)),
+                    optional: true,
+                    label: "Compat.GameSim.TransitionInComponent.TryProcessCardsPendingRemoval");
+            }
+
+            var tickMethod = AccessTools.Method(tiType, "Tick", Type.EmptyTypes);
+            if (tickMethod != null)
+            {
+                patcher.TryPatchMethod(
+                    tickMethod,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(TransitionInTickWatchdogPrefix)),
+                    optional: true,
+                    label: "Compat.GameSim.TransitionInComponent.Tick.Watchdog");
+            }
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.PatchTransitionInHour6Guard: " + ex.Message);
         }
+    }
+
+    private static bool TransitionInTryProcessRemovalPrefix(object __instance, ref Task __result)
+    {
+        if (__instance == null || (__instance is UnityEngine.Object uo && uo == null))
+        {
+            __result = Task.CompletedTask;
+            return false;
+        }
+        try
+        {
+            if (_tiPendingRemovalModelField != null)
+            {
+                var dm = _tiPendingRemovalModelField.GetValue(__instance);
+                if (dm == null || (dm is UnityEngine.Object dmuo && dmuo == null))
+                {
+                    __result = Task.CompletedTask;
+                    return false;
+                }
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static void PurgePendingRemovalZombieNodeOnMain(object tiInstance, string reason)
+    {
+        if (tiInstance == null || (tiInstance is UnityEngine.Object uo && uo == null) || _tiPendingRemovalModelField == null)
+            return;
+        try
+        {
+            var rawDm = _tiPendingRemovalModelField.GetValue(tiInstance);
+            if (rawDm is not TheBazaar.SequenceFramework.NodeSequenceDataModel dm || dm == null)
+                return;
+
+            var sp = TheBazaar.Data.SequenceProcessor;
+            IList nodes = null;
+            bool inProcessor = false;
+            if (sp != null)
+            {
+                var nodesField = _lsuSeqProcNodeModelsField
+                    ?? sp.GetType().GetField("_nodeSequenceDataModels", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                nodes = nodesField?.GetValue(sp) as IList;
+                inProcessor = nodes != null ? nodes.Contains(dm) : sp.IsNodeActive(dm);
+            }
+
+            bool wasSpawned = dm.IsSpawned;
+            if (!inProcessor && !wasSpawned)
+            {
+                // 节点既不在 SequenceProcessor 队列中也不处于已生成态，无需驱逐亦不刷误告警
+                return;
+            }
+
+            // 严格对齐原版 SequenceProcessor.cs:101, 164-166：先归池存活组件，再移除队列节点与复位状态，避免 Remove 先置空 SpawnedNodeSequenceComponent 导致漏归池
+            var comp = dm.SpawnedNodeSequenceComponent;
+            if (!object.ReferenceEquals(comp, null) && comp != null)
+            {
+                try { comp.NodeSequence?.ReturnToPool(); } catch { }
+            }
+
+            if (nodes != null)
+            {
+                if (inProcessor)
+                {
+                    nodes.Remove(dm);
+                }
+                ResetNodeSequenceModelSafe(dm);
+            }
+            else if (sp != null)
+            {
+                _seqProcRemoveModelMethod ??= AccessTools.Method(sp.GetType(), "RemoveNodeSequenceDataModel", new[] { typeof(TheBazaar.SequenceFramework.NodeSequenceDataModel) });
+                if (_seqProcRemoveModelMethod != null && inProcessor)
+                {
+                    try { _seqProcRemoveModelMethod.Invoke(sp, new object[] { dm }); } catch { }
+                }
+                ResetNodeSequenceModelSafe(dm);
+            }
+            else
+            {
+                ResetNodeSequenceModelSafe(dm);
+            }
+
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"CompatAuditPatch[EndlessSkillGuard]: 已驱逐 SequenceProcessor 残留 _cardsPendingRemovalDataModel 防死等 (reason={reason}, inProc={inProcessor}, wasSpawned={wasSpawned})");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch.PurgePendingRemovalZombieNodeOnMain({reason}): {ex.Message}");
+        }
+    }
+
+    private static Exception TransitionInTryProcessRemovalFinalizer(object __instance, Exception __exception, ref Task __result)
+    {
+        if (__exception != null)
+        {
+            int cnt = Interlocked.Increment(ref _pendingRemovalNreGuardedCount);
+            if (cnt <= 3 || cnt % 25 == 0)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"CompatAuditPatch[EndlessSkillGuard]: TryProcessCardsPendingRemoval 同步异常已拦截防中断发牌 (count={cnt}): {__exception.GetType().Name}: {__exception.Message}");
+            }
+            PurgePendingRemovalZombieNodeOnMain(__instance, "SyncException");
+            __result = Task.CompletedTask;
+            return null;
+        }
+
+        if (__result == null)
+        {
+            __result = Task.CompletedTask;
+            return null;
+        }
+
+        if (__result.IsCompleted)
+        {
+            if (__result.IsFaulted)
+            {
+                int cnt = Interlocked.Increment(ref _pendingRemovalNreGuardedCount);
+                var baseEx = __result.Exception?.GetBaseException();
+                if (cnt <= 3 || cnt % 25 == 0)
+                {
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"CompatAuditPatch[EndlessSkillGuard]: TryProcessCardsPendingRemoval 同步 Fault 已拦截 (count={cnt}): {baseEx?.GetType().Name}: {baseEx?.Message}");
+                }
+                PurgePendingRemovalZombieNodeOnMain(__instance, "SyncFault");
+                __result = Task.CompletedTask;
+            }
+            return null;
+        }
+
+        __result = WrapSafePendingRemovalTask(__result, __instance);
+        return null;
+    }
+
+    private static async Task WrapSafePendingRemovalTask(Task inner, object tiInstance)
+    {
+        try
+        {
+            await inner;
+        }
+        catch (OperationCanceledException)
+        {
+            // 切场/退局取消属正常路径，直接静默收口
+        }
+        catch (Exception ex) when (ex is NullReferenceException or MissingReferenceException or ObjectDisposedException or InvalidOperationException)
+        {
+            int cnt = Interlocked.Increment(ref _pendingRemovalNreGuardedCount);
+            if (cnt <= 3 || cnt % 25 == 0)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"CompatAuditPatch[EndlessSkillGuard]: TryProcessCardsPendingRemoval 异步并发空引用已拦截防中断 SpawnCards/Tick (count={cnt}): {ex.GetType().Name}: {ex.Message}");
+            }
+            PostToMainThread(() => PurgePendingRemovalZombieNodeOnMain(tiInstance, "AsyncException"));
+        }
+    }
+
+    private static void TransitionInTickWatchdogPrefix(object __instance)
+    {
+        if (__instance == null || _tiIsProcessingProp == null) return;
+        try
+        {
+            bool isPaused = Time.timeScale <= 0.001f;
+            _lastObservedGamePaused = isPaused;
+
+            bool isProc = _tiIsProcessingProp.GetValue(__instance) is bool p && p;
+            if (!isProc)
+            {
+                _tiProcessingElapsedUnpaused = 0f;
+                _tiProcessingLastSampleTime = -1f;
+                return;
+            }
+
+            float now = Time.unscaledTime;
+            if (_tiProcessingLastSampleTime < 0f)
+            {
+                _tiProcessingLastSampleTime = now;
+                return;
+            }
+
+            float dt = Mathf.Clamp(now - _tiProcessingLastSampleTime, 0f, 1.0f);
+            _tiProcessingLastSampleTime = now;
+
+            // 玩家按 ESC/F8 暂停时原版 WaitUntil(runWhilePaused: false) 合法挂起，顺延看门狗绝不误触发 Tick 重入
+            if (isPaused)
+            {
+                return;
+            }
+
+            _tiProcessingElapsedUnpaused += dt;
+            if (_tiProcessingElapsedUnpaused < TransitionInProcessingTimeoutSeconds)
+                return;
+
+            // 仅在非战斗/非终局、无新日过场、且棋盘表现未加载时才判定为异常永久卡死并复位 IsProcessing
+            var dataState = GameInspector.GetDataCurrentState();
+            if (GameInspector.GetMember(dataState, "StateName") is ERunState runState &&
+                runState is ERunState.Combat or ERunState.PVPCombat or ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown)
+            {
+                _tiProcessingElapsedUnpaused = 0f;
+                return;
+            }
+
+            if (IsNewDayTransitionActiveOrPending())
+            {
+                _tiProcessingElapsedUnpaused = 0f;
+                return;
+            }
+
+            var bm = GameInspector.GetBoardManagerCached();
+            if (IsUnityObjectAlive(bm) && _bmIsBoardStatePresLoadingProp?.GetValue(bm) is bool loadingPres && loadingPres)
+            {
+                _tiProcessingElapsedUnpaused = 0f;
+                return;
+            }
+
+            // 超时自愈前先驱逐 SequenceProcessor 中残留的僵尸 _cardsPendingRemovalDataModel，防后续每 12s 重入死循环
+            PurgePendingRemovalZombieNodeOnMain(__instance, "TickWatchdogTimeout");
+
+            if (_tiIsProcessingSetter != null)
+            {
+                _tiIsProcessingSetter.Invoke(__instance, new object[] { false });
+            }
+            else if (_tiIsProcessingBackingField != null)
+            {
+                _tiIsProcessingBackingField.SetValue(__instance, false);
+            }
+            _tiProcessingElapsedUnpaused = 0f;
+            _tiProcessingLastSampleTime = -1f;
+            int cnt = Interlocked.Increment(ref _transitionInWatchdogResetCount);
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"CompatAuditPatch[EndlessSkillGuard]: TransitionInComponent.IsProcessing 超过 {TransitionInProcessingTimeoutSeconds:F0}s（非暂停态）未释放，已驱逐僵尸节点并自愈复位恢复翻牌 (count={cnt})");
+        }
+        catch { }
     }
 
     private static int GetHoursInADaySafe()
@@ -2521,6 +3846,331 @@ internal static partial class CompatAuditPatch
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.RunHour6ChoiceRevealWatchdogOnMain: " + ex.Message);
         }
+    }
+
+    // ── 英雄切换全链路韧性防线（HeroSelectDisplay / SkinEditComponent / SoundMenuHandler）──
+    private static FieldInfo _hsdLoadedAssetField;
+    private static MethodInfo _hsdCreateNewSkinMethod;
+    private static FieldInfo _secActiveGameObjectField;
+    private static FieldInfo _secCachedSkinsField;
+    private static readonly ConcurrentDictionary<Type, Func<object, object>> _spineSkeletonGetterCache = new();
+    private static readonly ConcurrentDictionary<string, byte> _heroSwitchGuardLogged = new(StringComparer.Ordinal);
+
+    private static void PatchHeroSwitchResilienceGuards(SafeHarmonyPatcher patcher)
+    {
+        try
+        {
+            // 1) HeroSelectDisplay.CreateNewSkin：非默认皮肤实例/加载异常时自动清空 _loadedAsset 并回退默认皮肤
+            var hsdType = AccessTools.TypeByName("HeroSelectDisplay");
+            if (hsdType != null)
+            {
+                _hsdLoadedAssetField = AccessTools.Field(hsdType, "_loadedAsset");
+                _hsdCreateNewSkinMethod = AccessTools.Method(
+                    hsdType,
+                    "CreateNewSkin",
+                    new[]
+                    {
+                        typeof(EHero),
+                        typeof(BazaarCollectionLoadout),
+                        typeof(bool),
+                        typeof(bool),
+                        typeof(bool),
+                        typeof(CancellationToken),
+                    });
+
+                if (_hsdCreateNewSkinMethod != null)
+                {
+                    patcher.TryPatchMethod(
+                        _hsdCreateNewSkinMethod,
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(HeroSelectDisplayCreateNewSkinPostfix)),
+                        optional: true,
+                        label: "Compat.GameSim.HeroSelectDisplay.CreateNewSkin");
+                }
+            }
+
+            // 2) SkinEdit.SkinEditComponent：切英雄快速销毁或 Spine 骨架缺失时防止 NRE / MissingReferenceException
+            var secType = AccessTools.TypeByName("SkinEdit.SkinEditComponent");
+            if (secType != null)
+            {
+                _secActiveGameObjectField = AccessTools.Field(secType, "_activeGameObject");
+                _secCachedSkinsField = AccessTools.Field(secType, "_cachedSkins");
+
+                var refreshMethod = AccessTools.Method(secType, "RefreshCachedSkins", Type.EmptyTypes);
+                if (refreshMethod != null)
+                {
+                    patcher.TryPatchMethod(
+                        refreshMethod,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkinEditRefreshCachedSkinsPrefix)),
+                        optional: true,
+                        label: "Compat.GameSim.SkinEditComponent.RefreshCachedSkins");
+                }
+
+                var fadeInMethod = AccessTools.Method(secType, "FadeIn", new[] { typeof(float), typeof(float) });
+                if (fadeInMethod != null)
+                {
+                    patcher.TryPatchMethod(
+                        fadeInMethod,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkinEditFadePrefix)),
+                        finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkinEditFadeFinalizer)),
+                        optional: true,
+                        label: "Compat.GameSim.SkinEditComponent.FadeIn");
+                }
+
+                var fadeOutMethod = AccessTools.Method(secType, "FadeOut", new[] { typeof(float), typeof(float) });
+                if (fadeOutMethod != null)
+                {
+                    patcher.TryPatchMethod(
+                        fadeOutMethod,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkinEditFadePrefix)),
+                        finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkinEditFadeFinalizer)),
+                        optional: true,
+                        label: "Compat.GameSim.SkinEditComponent.FadeOut");
+                }
+
+                var setVfxMethod = AccessTools.Method(secType, "SetVFX", new[] { typeof(GameObject), typeof(bool), typeof(List<Transform>) });
+                if (setVfxMethod != null)
+                {
+                    patcher.TryPatchMethod(
+                        setVfxMethod,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkinEditSetVfxPrefix)),
+                        optional: true,
+                        label: "Compat.GameSim.SkinEditComponent.SetVFX");
+                }
+            }
+
+            // 3) TheBazaar.SoundMenuHandler：隔离 FMOD / 菜单切英雄语音异常，防止打断 Events.HeroChanged 广播链
+            var smhType = AccessTools.TypeByName("TheBazaar.SoundMenuHandler");
+            if (smhType != null)
+            {
+                var setHeroMethod = AccessTools.Method(smhType, "SetHero", new[] { typeof(EHero) });
+                if (setHeroMethod != null)
+                {
+                    patcher.TryPatchMethod(
+                        setHeroMethod,
+                        finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(SoundMenuHandlerSetHeroFinalizer)),
+                        optional: true,
+                        label: "Compat.GameSim.SoundMenuHandler.SetHero");
+                }
+
+                var playEquipVoMethod = AccessTools.Method(smhType, "PlayEquipCollectionsVO");
+                if (playEquipVoMethod != null)
+                {
+                    patcher.TryPatchMethod(
+                        playEquipVoMethod,
+                        finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(SoundMenuHandlerPlayEquipVoFinalizer)),
+                        optional: true,
+                        label: "Compat.GameSim.SoundMenuHandler.PlayEquipCollectionsVO");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.PatchHeroSwitchResilienceGuards: " + ex.Message);
+        }
+    }
+
+    private static void LogHeroSwitchGuardOnce(string key, string message)
+    {
+        if (_heroSwitchGuardLogged.Count < 128 && _heroSwitchGuardLogged.TryAdd(key, 1))
+        {
+            BazaarLauncherPlugin.Log?.LogWarning(message);
+        }
+    }
+
+    private static void HeroSelectDisplayCreateNewSkinPostfix(
+        object __instance,
+        EHero __0,
+        BazaarCollectionLoadout __1,
+        bool __2,
+        bool __3,
+        bool __4,
+        CancellationToken __5,
+        ref Task __result)
+    {
+        if (__result == null) return;
+        __result = WrapHeroSelectCreateNewSkinTaskAsync(__instance, __0, __1, __2, __3, __4, __5, __result);
+    }
+
+    private static async Task WrapHeroSelectCreateNewSkinTaskAsync(
+        object instance,
+        EHero hero,
+        BazaarCollectionLoadout loadout,
+        bool forceEnable,
+        bool forceDefault,
+        bool leftView,
+        CancellationToken cancellationToken,
+        Task originalTask)
+    {
+        try
+        {
+            await originalTask;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, $"CreateNewSkin:{hero}:{forceDefault}");
+            LogHeroSwitchGuardOnce(
+                $"createNewSkin:{hero}:{forceDefault}:{ex.GetType().Name}",
+                $"[HeroSwitchGuard] HeroSelectDisplay.CreateNewSkin 异常 (hero={hero}, forceDefault={forceDefault}): {ex.Message}");
+
+            if (!forceDefault &&
+                IsUnityObjectAlive(instance) &&
+                !cancellationToken.IsCancellationRequested &&
+                _hsdCreateNewSkinMethod != null)
+            {
+                try
+                {
+                    _hsdLoadedAssetField?.SetValue(instance, null);
+                    var fallbackTask = _hsdCreateNewSkinMethod.Invoke(
+                        instance,
+                        new object[] { hero, null, forceEnable, true, leftView, cancellationToken }) as Task;
+                    if (fallbackTask != null)
+                    {
+                        await fallbackTask;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception fbEx)
+                {
+                    LogHeroSwitchGuardOnce(
+                        $"createNewSkinFallback:{hero}:{fbEx.GetType().Name}",
+                        $"[HeroSwitchGuard] HeroSelectDisplay 默认皮肤回退异常 (hero={hero}): {fbEx.Message}");
+                }
+            }
+        }
+    }
+
+    private static bool SkinEditRefreshCachedSkinsPrefix(object __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return false;
+            var activeGo = _secActiveGameObjectField?.GetValue(__instance);
+            if (!IsUnityObjectAlive(activeGo))
+            {
+                _secCachedSkinsField?.SetValue(__instance, new List<object>());
+                RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, "SkinEdit.RefreshCachedSkins.NullActiveGO");
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHeroSwitchGuardOnce("skinEditRefresh", $"[HeroSwitchGuard] SkinEdit.RefreshCachedSkins 前置拦截异常: {ex.Message}");
+            return false;
+        }
+        return true;
+    }
+
+    private static bool SkinEditFadePrefix(object __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return false;
+            var activeGo = _secActiveGameObjectField?.GetValue(__instance);
+            if (!IsUnityObjectAlive(activeGo)) return false;
+
+            if (_secCachedSkinsField?.GetValue(__instance) is not IList cachedSkins)
+            {
+                RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, "SkinEdit.Fade.NullCachedSkins");
+                return false;
+            }
+
+            for (int i = cachedSkins.Count - 1; i >= 0; i--)
+            {
+                object item = cachedSkins[i];
+                if (!IsUnityObjectAlive(item))
+                {
+                    cachedSkins.RemoveAt(i);
+                    RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, "SkinEdit.Fade.DeadSkinPruned");
+                    continue;
+                }
+
+                var getter = GetOrBuildSpineSkeletonGetter(item.GetType());
+                if (getter != null && getter(item) == null)
+                {
+                    cachedSkins.RemoveAt(i);
+                    RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, "SkinEdit.Fade.NullSkeletonPruned");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHeroSwitchGuardOnce("skinEditFadePrefix", $"[HeroSwitchGuard] SkinEdit.Fade 前置拦截异常: {ex.Message}");
+            return false;
+        }
+        return true;
+    }
+
+    private static Exception SkinEditFadeFinalizer(Exception __exception)
+    {
+        if (__exception != null)
+        {
+            RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, "SkinEdit.Fade.Exception");
+            LogHeroSwitchGuardOnce(
+                $"skinEditFadeEx:{__exception.GetType().Name}",
+                $"[HeroSwitchGuard] 已拦截 SkinEditComponent Fade 异常: {__exception.Message}");
+        }
+        return null;
+    }
+
+    private static bool SkinEditSetVfxPrefix(object __instance, GameObject __0, List<Transform> __2)
+    {
+        // Unity 销毁后的 GameObject 处于 fake-null 状态，原版 `skinPlacement?.transform` 不会判空而抛 MissingReferenceException
+        if (!IsUnityObjectAlive(__instance) || __0 == null || __2 == null)
+        {
+            RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, "SkinEdit.SetVFX.DestroyedTarget");
+            return false;
+        }
+        return true;
+    }
+
+    private static Func<object, object> GetOrBuildSpineSkeletonGetter(Type runtimeType)
+    {
+        if (runtimeType == null) return null;
+        return _spineSkeletonGetterCache.GetOrAdd(runtimeType, static t =>
+        {
+            var prop = t.GetProperty("Skeleton", BindingFlags.Public | BindingFlags.Instance);
+            if (prop != null && prop.GetIndexParameters().Length == 0)
+            {
+                return obj => prop.GetValue(obj, null);
+            }
+            var field = t.GetField("skeleton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (field != null)
+            {
+                return obj => field.GetValue(obj);
+            }
+            return null;
+        });
+    }
+
+    private static Exception SoundMenuHandlerSetHeroFinalizer(Exception __exception, EHero __0)
+    {
+        if (__exception != null)
+        {
+            RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, $"SoundMenuHandler.SetHero:{__0}");
+            LogHeroSwitchGuardOnce(
+                $"soundSetHero:{__0}:{__exception.GetType().Name}",
+                $"[HeroSwitchGuard] 已拦截 SoundMenuHandler.SetHero({__0}) 音频异常，避免打断英雄切换广播: {__exception.Message}");
+        }
+        return null;
+    }
+
+    private static Exception SoundMenuHandlerPlayEquipVoFinalizer(Exception __exception)
+    {
+        if (__exception != null)
+        {
+            RecordCompatHackHit("HeroSwitch", ref _heroSwitchGuardRecoveredCount, "SoundMenuHandler.PlayEquipCollectionsVO");
+            LogHeroSwitchGuardOnce(
+                $"soundEquipVo:{__exception.GetType().Name}",
+                $"[HeroSwitchGuard] 已拦截 SoundMenuHandler.PlayEquipCollectionsVO 异常: {__exception.Message}");
+        }
+        return null;
     }
 
 }

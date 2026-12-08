@@ -351,9 +351,9 @@ public sealed class Wave2A_MechanicSandboxSafetyTests
         MechanicSafeAttributeWriter.ApplyCardAttribute(active, "CooldownMax", "Set", 999999, DurationTarget.Combat);
         Assert.Equal(60000, active.GetAttribute("CooldownMax"), precision: 3);
 
-        // PercentCooldownReduction ∈ [-200, 90]，Multicast ∈ [1, 10]，非负输出钳底 >= 0
-        MechanicSafeAttributeWriter.ApplyCardAttribute(active, "PercentCooldownReduction", "Set", 99, DurationTarget.Combat);
-        Assert.Equal(90, active.GetAttribute("PercentCooldownReduction"), precision: 3);
+        // PercentCooldownReduction ∈ [-200, 100]，Multicast ∈ [1, 10]，非负输出钳底 >= 0
+        MechanicSafeAttributeWriter.ApplyCardAttribute(active, "PercentCooldownReduction", "Set", 150, DurationTarget.Combat);
+        Assert.Equal(MechanicSafeAttributeWriter.MaxPercentCooldownReduction, active.GetAttribute("PercentCooldownReduction"), precision: 3);
         MechanicSafeAttributeWriter.ApplyCardAttribute(active, "PercentCooldownReduction", "Set", -500, DurationTarget.Combat);
         Assert.Equal(-200, active.GetAttribute("PercentCooldownReduction"), precision: 3);
         MechanicSafeAttributeWriter.ApplyCardAttribute(active, "Multicast", "Set", 50, DurationTarget.Combat);

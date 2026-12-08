@@ -1203,4 +1203,43 @@ public sealed class ServerPerfAndReconnectTests
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
     }
+
+    // =========================================================================
+    // 7. #138 非阻塞后台战斗引擎 JIT 预热：纯内存 1v1 模拟 + 帧转换 + MessagePack 编解码零副作用
+    // =========================================================================
+
+    [Fact]
+    public void CombatJitWarmup_ExecutesCleanlyWithoutSideEffects_AndProducesValidShortCombatSim()
+    {
+        var repo = SharedGameDataFixture.Shared.Repo;
+        int cardsCountBefore = repo.CardsById.Count;
+        int activeSessionsBefore = SessionRegistry.ActiveCount;
+
+        // 1) 取消令牌预置时应安全跳过且不抛异常
+        using (var cts = new CancellationTokenSource())
+        {
+            cts.Cancel();
+            var skipped = CombatJitWarmup.RunWarmup(repo, cts.Token);
+            Assert.True(skipped.Skipped);
+            Assert.False(skipped.Success);
+        }
+
+        // 2) 首次执行应成功跑通 CombatSimulator + CombatSimConverter + Codec.WriteMessage(NetMessageCombatSim)
+        var first = CombatJitWarmup.RunWarmup(repo);
+        Assert.False(first.Skipped);
+        Assert.True(first.Success, $"CombatJitWarmup failed: {first.ErrorMessage}");
+        Assert.True(first.FrameCount >= 12, $"预期至少 12 帧，实际={first.FrameCount}");
+        Assert.True(first.WireBytesLength > 64, $"预期序列化字节 > 64，实际={first.WireBytesLength}");
+
+        // 3) 二次热态执行极速完成，且绝不污染 repo 或 SessionRegistry
+        var second = CombatJitWarmup.RunWarmup(repo);
+        Assert.True(second.Success);
+        Assert.Equal(first.FrameCount, second.FrameCount);
+        Assert.Equal(cardsCountBefore, repo.CardsById.Count);
+        Assert.Equal(activeSessionsBefore, SessionRegistry.ActiveCount);
+        Assert.DoesNotContain("11111111-1111-4111-8111-111111111101", repo.CardsById.Keys);
+        Assert.DoesNotContain("11111111-1111-4111-8111-111111111102", repo.CardsById.Keys);
+
+        _output.WriteLine($"[CombatJitWarmup] first={first.ElapsedMs}ms, second={second.ElapsedMs}ms, frames={first.FrameCount}, bytes={first.WireBytesLength}");
+    }
 }

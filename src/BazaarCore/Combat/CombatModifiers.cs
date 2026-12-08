@@ -17,10 +17,12 @@ public sealed class PeriodicCombatMutatorEffect
     public int BothApplyHeal { get; init; }
     public int BothApplyDamage { get; init; }
     public int AllItemsChargeMsPerTick { get; init; }
+    /// <summary>周期性效果作用方：0 = 双方对称，1 = 仅 P1，2 = 仅 P2（默认 0 保持旧自定义突变词条 100% 兼容）。</summary>
+    public int TargetSide { get; init; } = 0;
 }
 
 /// <summary>
-/// 战斗期规则修正器：统一承载 14 条肉鸽突变词条、自定义 Mod 突变词条、预设档位敌方强化、无尽爬塔高层缩放与 Boss 车轮战缩放，
+/// 战斗期规则修正器：统一承载 14 条肉鸽突变词条、自定义 Mod 突变词条、P1/P2 独立海克斯强化修正、预设档位敌方强化、无尽爬塔高层缩放与 Boss 车轮战缩放，
 /// 并支持按需控制沙暴启停与时间轴快照采样间隔。
 /// </summary>
 public sealed class CombatModifiers
@@ -28,11 +30,26 @@ public sealed class CombatModifiers
     /// <summary>双方统一冷却缩减百分比（0.0..0.8，如 turbo_frenzy = 0.35）。</summary>
     public double CooldownReductionPct { get; init; }
 
+    /// <summary>玩家 1 额外冷却缩减百分比（如 P1 持有的冷却类海克斯强化）。</summary>
+    public double CooldownReductionP1Pct { get; init; }
+
     /// <summary>主动物品冷却下限（默认 1000ms；极速狂潮词条启用时下探至 500ms）。</summary>
     public int MinCooldownFloorMs { get; init; } = 1000;
 
+    /// <summary>玩家 1 独立冷却下限覆盖毫秒（null 时沿用全局 <see cref="MinCooldownFloorMs"/>）。</summary>
+    public int? MinCooldownFloorP1Ms { get; init; }
+
+    /// <summary>玩家 2 独立冷却下限覆盖毫秒（null 时沿用全局 <see cref="MinCooldownFloorMs"/>）。</summary>
+    public int? MinCooldownFloorP2Ms { get; init; }
+
     /// <summary>双方伤害/灼烧/剧毒施加量统一倍率（如 glass_cannon = 1.80）。</summary>
     public double DamageAndDotMultiplier { get; init; } = 1.0;
+
+    /// <summary>玩家 1 独立伤害/灼烧/剧毒施加量倍率（如 P1 持有的攻击类海克斯）。</summary>
+    public double DamageAndDotMultiplierP1 { get; init; } = 1.0;
+
+    /// <summary>玩家 2 独立伤害/灼烧/剧毒施加量倍率（如 P2 持有的攻击类海克斯）。</summary>
+    public double DamageAndDotMultiplierP2 { get; init; } = 1.0;
 
     /// <summary>玩家 1（本地玩家）生命上限倍率。</summary>
     public double HealthMultiplierP1 { get; init; } = 1.0;
@@ -46,11 +63,17 @@ public sealed class CombatModifiers
     /// <summary>玩家 2（对手/野怪/Boss）攻防数值缩放倍率。</summary>
     public double OffenseMultiplierP2 { get; init; } = 1.0;
 
-    /// <summary>玩家 2 额外冷却缩减百分比（如无尽高层敌方急速）。</summary>
+    /// <summary>玩家 2 额外冷却缩减百分比（如无尽高层敌方急速或 P2 持有的冷却类海克斯）。</summary>
     public double CooldownReductionP2Pct { get; init; }
 
     /// <summary>全员所有主动物品默认额外 Multicast 层数（如 double_trigger = +1，单卡加成封顶 +2）。</summary>
     public int BonusMulticastAll { get; init; }
+
+    /// <summary>玩家 1 独立额外 Multicast 层数（如 P1 持有双生回响）。</summary>
+    public int BonusMulticastP1 { get; init; }
+
+    /// <summary>玩家 2 独立额外 Multicast 层数（如 P2 持有双生回响）。</summary>
+    public int BonusMulticastP2 { get; init; }
 
     /// <summary>单卡额外 Multicast 加成封顶（默认 2）。</summary>
     public int MaxBonusMulticastCap { get; init; } = 2;
@@ -58,11 +81,29 @@ public sealed class CombatModifiers
     /// <summary>全员基础暴击率加成（如 crit_overload = +50）。</summary>
     public int BonusCritChance { get; init; }
 
+    /// <summary>玩家 1 独立基础暴击率加成（如 P1 持有暴击奇点/精准打击/锋锐打磨）。</summary>
+    public int BonusCritChanceP1 { get; init; }
+
+    /// <summary>玩家 2 独立基础暴击率加成（如 P2 持有暴击类海克斯）。</summary>
+    public int BonusCritChanceP2 { get; init; }
+
     /// <summary>暴击倍率覆盖百分比（如 crit_overload = 275，null 时使用 GameMode 默认 200%）。</summary>
     public int? CritPercentMultiplierOverride { get; init; }
 
+    /// <summary>玩家 1 独立暴击倍率覆盖百分比（null 时回落至全局 <see cref="CritPercentMultiplierOverride"/>）。</summary>
+    public int? CritPercentMultiplierOverrideP1 { get; init; }
+
+    /// <summary>玩家 2 独立暴击倍率覆盖百分比（null 时回落至全局 <see cref="CritPercentMultiplierOverride"/>）。</summary>
+    public int? CritPercentMultiplierOverrideP2 { get; init; }
+
     /// <summary>护盾与再生效能倍率（如 titan_vitality = 1.50）。</summary>
     public double ShieldAndRegenMultiplier { get; init; } = 1.0;
+
+    /// <summary>玩家 1 独立护盾与再生效能倍率（如 P1 持有钢铁护壳/泰坦祝福）。</summary>
+    public double ShieldAndRegenMultiplierP1 { get; init; } = 1.0;
+
+    /// <summary>玩家 2 独立护盾与再生效能倍率（如 P2 持有防御类海克斯）。</summary>
+    public double ShieldAndRegenMultiplierP2 { get; init; } = 1.0;
 
     /// <summary>沙暴启动时间偏移毫秒（负值提前，如 turbo_frenzy = -5000；正值延后，如 titan_vitality = +10000）。</summary>
     public int SandstormStartOffsetMs { get; init; }
@@ -88,19 +129,72 @@ public sealed class CombatModifiers
     /// <summary>空修正（零额外倍率，对齐纯净官方战斗）。</summary>
     public static CombatModifiers None { get; } = new();
 
+    /// <summary>计算指定一方（P1 或 P2）的最终有效冷却缩减百分比。</summary>
+    public double GetEffectiveCooldownReductionPct(bool isP2)
+        => Math.Clamp(CooldownReductionPct + (isP2 ? CooldownReductionP2Pct : CooldownReductionP1Pct), 0.0, 0.80);
+
+    /// <summary>计算指定一方（P1 或 P2）的最终有效主动物品冷却下限（毫秒）。</summary>
+    public int GetEffectiveMinCooldownFloorMs(bool isP2)
+    {
+        int? sideFloor = isP2 ? MinCooldownFloorP2Ms : MinCooldownFloorP1Ms;
+        int floor = sideFloor.HasValue ? Math.Min(MinCooldownFloorMs, sideFloor.Value) : MinCooldownFloorMs;
+        return Math.Clamp(floor, 200, 1000);
+    }
+
+    /// <summary>计算指定一方（P1 或 P2）的最终有效伤害/灼烧/剧毒倍率。</summary>
+    public double GetEffectiveDamageAndDotMultiplier(bool isP2)
+        => DamageAndDotMultiplier * (isP2 ? DamageAndDotMultiplierP2 * OffenseMultiplierP2 : DamageAndDotMultiplierP1);
+
+    /// <summary>计算指定一方（P1 或 P2）的最终有效护盾/再生效能倍率。</summary>
+    public double GetEffectiveShieldAndRegenMultiplier(bool isP2)
+        => ShieldAndRegenMultiplier * (isP2 ? ShieldAndRegenMultiplierP2 * OffenseMultiplierP2 : ShieldAndRegenMultiplierP1);
+
+    /// <summary>计算指定一方（P1 或 P2）的最终有效基础暴击率加成。</summary>
+    public int GetEffectiveBonusCritChance(bool isP2)
+        => Math.Clamp(BonusCritChance + (isP2 ? BonusCritChanceP2 : BonusCritChanceP1), -100, 200);
+
+    /// <summary>计算指定一方（P1 或 P2）的最终有效暴击倍率覆盖百分比。</summary>
+    public int? GetEffectiveCritPercentMultiplierOverride(bool isP2)
+    {
+        int? sideOverride = isP2 ? CritPercentMultiplierOverrideP2 : CritPercentMultiplierOverrideP1;
+        if (CritPercentMultiplierOverride.HasValue && sideOverride.HasValue)
+            return Math.Max(CritPercentMultiplierOverride.Value, sideOverride.Value);
+        return sideOverride ?? CritPercentMultiplierOverride;
+    }
+
+    /// <summary>计算指定一方（P1 或 P2）的最终有效额外 Multicast 层数（受 <see cref="MaxBonusMulticastCap"/> 封顶）。</summary>
+    public int GetEffectiveBonusMulticast(bool isP2)
+    {
+        int raw = BonusMulticastAll + (isP2 ? BonusMulticastP2 : BonusMulticastP1);
+        return Math.Clamp(raw, 0, Math.Max(0, MaxBonusMulticastCap));
+    }
+
     /// <summary>判断当前是否包含任何非默认战斗修正。</summary>
     public bool HasAnyCombatOverride =>
         Math.Abs(CooldownReductionPct) > 1e-6
+        || Math.Abs(CooldownReductionP1Pct) > 1e-6
         || MinCooldownFloorMs != 1000
+        || MinCooldownFloorP1Ms.HasValue
+        || MinCooldownFloorP2Ms.HasValue
         || Math.Abs(DamageAndDotMultiplier - 1.0) > 1e-6
+        || Math.Abs(DamageAndDotMultiplierP1 - 1.0) > 1e-6
+        || Math.Abs(DamageAndDotMultiplierP2 - 1.0) > 1e-6
         || Math.Abs(HealthMultiplierP1 - 1.0) > 1e-6
         || Math.Abs(HealthMultiplierP2 - 1.0) > 1e-6
         || Math.Abs(OffenseMultiplierP2 - 1.0) > 1e-6
         || Math.Abs(CooldownReductionP2Pct) > 1e-6
         || BonusMulticastAll > 0
+        || BonusMulticastP1 > 0
+        || BonusMulticastP2 > 0
         || BonusCritChance != 0
+        || BonusCritChanceP1 != 0
+        || BonusCritChanceP2 != 0
         || CritPercentMultiplierOverride.HasValue
+        || CritPercentMultiplierOverrideP1.HasValue
+        || CritPercentMultiplierOverrideP2.HasValue
         || Math.Abs(ShieldAndRegenMultiplier - 1.0) > 1e-6
+        || Math.Abs(ShieldAndRegenMultiplierP1 - 1.0) > 1e-6
+        || Math.Abs(ShieldAndRegenMultiplierP2 - 1.0) > 1e-6
         || SandstormStartOffsetMs != 0
         || !SandstormEnabled
         || (PeriodicFreezeIntervalMs > 0 && PeriodicFreezeDurationMs > 0)
@@ -128,7 +222,8 @@ public sealed class CombatModifiers
         => FromRulesAndDay(rules, day, isBossRush, isPve, bossRushWave, isSymmetricHumanPvp: false, endlessGhostSourceDay: null);
 
     /// <summary>
-    /// 依据自定义规则集、当前天数、精确 Boss 车轮战波次、是否真人同步对称 PvP（P0-40）、无尽幽灵源层数（P0-43）及可选单局自定义突变词条（P0-22）构造完整战斗修正对象。
+    /// 依据自定义规则集、当前天数、精确 Boss 车轮战波次、是否真人同步对称 PvP（P0-40）、无尽幽灵源层数（P0-43）、可选单局自定义突变词条（P0-22）及双方各自激活的海克斯强化列表构造完整战斗修正对象。
+    /// 历史参数 <paramref name="activeHextechIds"/> 作为 P1 侧海克斯列表保持 100% 向后兼容，<paramref name="p2HextechIds"/> 为可选 P2 侧海克斯列表。
     /// </summary>
     public static CombatModifiers FromRulesAndDay(
         CustomRunRuleSet? rules,
@@ -138,22 +233,39 @@ public sealed class CombatModifiers
         int bossRushWave,
         bool isSymmetricHumanPvp,
         int? endlessGhostSourceDay = null,
-        IReadOnlyDictionary<string, MutatorMetadata>? customMutators = null)
+        IReadOnlyDictionary<string, MutatorMetadata>? customMutators = null,
+        IReadOnlyCollection<string>? activeHextechIds = null,
+        IReadOnlyCollection<string>? p2HextechIds = null)
     {
-        if (rules == null && !isBossRush)
+        bool hasP1Hex = activeHextechIds is { Count: > 0 };
+        bool hasP2Hex = p2HextechIds is { Count: > 0 };
+        if (rules == null && !isBossRush && !hasP1Hex && !hasP2Hex)
             return None;
 
         double cdrPct = 0.0;
+        double cdrP1 = 0.0;
         int minCdFloor = 1000;
+        int? minCdFloorP1 = null;
+        int? minCdFloorP2 = null;
         double dmgDotMult = 1.0;
+        double dmgDotMultP1 = 1.0;
+        double dmgDotMultP2 = 1.0;
         double hpP1 = 1.0;
         double hpP2 = 1.0;
         double offP2 = 1.0;
         double cdrP2 = 0.0;
         int bonusMulticast = 0;
+        int bonusMulticastP1 = 0;
+        int bonusMulticastP2 = 0;
         int bonusCrit = 0;
+        int bonusCritP1 = 0;
+        int bonusCritP2 = 0;
         int? critOverride = null;
+        int? critOverrideP1 = null;
+        int? critOverrideP2 = null;
         double shieldRegenMult = 1.0;
+        double shieldRegenMultP1 = 1.0;
+        double shieldRegenMultP2 = 1.0;
         int sandstormOffset = 0;
         int freezeInterval = 0;
         int freezeDuration = 0;
@@ -304,6 +416,110 @@ public sealed class CombatModifiers
             }
         }
 
+        // 3c. 海克斯强化双侧独立战斗修正（P0-1 + P1-2）：
+        // 个人强化严格隔离到对应持有方（P1 / P2），绝不送给野怪或对手；
+        // 明文声明双方/全场对称的环境条款（沙暴偏移、双方生命倍率、双方环境冰冻、双方周期充能）全部采用可交换运算合并，守住锦标赛 P0-40 绝对镜像对称。
+        if (hasP1Hex || hasP2Hex)
+        {
+            var hexP1 = hasP1Hex ? HextechAugmentCatalog.ResolveSummary(activeHextechIds) : HextechActiveSummary.Empty;
+            var hexP2 = hasP2Hex ? HextechAugmentCatalog.ResolveSummary(p2HextechIds) : HextechActiveSummary.Empty;
+
+            if (hasP1Hex)
+            {
+                cdrP1 += hexP1.CooldownReductionPct;
+                if (hexP1.MinCooldownFloorMs < 1000)
+                    minCdFloorP1 = minCdFloorP1.HasValue ? Math.Min(minCdFloorP1.Value, hexP1.MinCooldownFloorMs) : hexP1.MinCooldownFloorMs;
+                dmgDotMultP1 *= hexP1.DamageAndDotMultiplier;
+                hpP1 *= hexP1.SelfHealthMultiplier;
+                shieldRegenMultP1 *= hexP1.ShieldAndRegenMultiplier;
+                bonusCritP1 += hexP1.BonusCritChance;
+                if (hexP1.CritPercentMultiplierOverride.HasValue)
+                {
+                    critOverrideP1 = critOverrideP1.HasValue
+                        ? Math.Max(critOverrideP1.Value, hexP1.CritPercentMultiplierOverride.Value)
+                        : hexP1.CritPercentMultiplierOverride.Value;
+                }
+                bonusMulticastP1 = Math.Min(2, bonusMulticastP1 + hexP1.BonusMulticast);
+                if (hexP1.SelfPeriodicAllItemsChargeMs > 0 && hexP1.SelfPeriodicChargeIntervalMs > 0)
+                {
+                    periodicEffects ??= new List<PeriodicCombatMutatorEffect>();
+                    periodicEffects.Add(new PeriodicCombatMutatorEffect
+                    {
+                        SourceMutatorId = "sys_hextech_charge_p1",
+                        TriggerAfterMs = hexP1.SelfPeriodicChargeIntervalMs,
+                        IntervalMs = hexP1.SelfPeriodicChargeIntervalMs,
+                        AllItemsChargeMsPerTick = hexP1.SelfPeriodicAllItemsChargeMs,
+                        TargetSide = 1
+                    });
+                }
+            }
+
+            if (hasP2Hex)
+            {
+                cdrP2 += hexP2.CooldownReductionPct;
+                if (hexP2.MinCooldownFloorMs < 1000)
+                    minCdFloorP2 = minCdFloorP2.HasValue ? Math.Min(minCdFloorP2.Value, hexP2.MinCooldownFloorMs) : hexP2.MinCooldownFloorMs;
+                dmgDotMultP2 *= hexP2.DamageAndDotMultiplier;
+                hpP2 *= hexP2.SelfHealthMultiplier;
+                shieldRegenMultP2 *= hexP2.ShieldAndRegenMultiplier;
+                bonusCritP2 += hexP2.BonusCritChance;
+                if (hexP2.CritPercentMultiplierOverride.HasValue)
+                {
+                    critOverrideP2 = critOverrideP2.HasValue
+                        ? Math.Max(critOverrideP2.Value, hexP2.CritPercentMultiplierOverride.Value)
+                        : hexP2.CritPercentMultiplierOverride.Value;
+                }
+                bonusMulticastP2 = Math.Min(2, bonusMulticastP2 + hexP2.BonusMulticast);
+                if (hexP2.SelfPeriodicAllItemsChargeMs > 0 && hexP2.SelfPeriodicChargeIntervalMs > 0)
+                {
+                    periodicEffects ??= new List<PeriodicCombatMutatorEffect>();
+                    periodicEffects.Add(new PeriodicCombatMutatorEffect
+                    {
+                        SourceMutatorId = "sys_hextech_charge_p2",
+                        TriggerAfterMs = hexP2.SelfPeriodicChargeIntervalMs,
+                        IntervalMs = hexP2.SelfPeriodicChargeIntervalMs,
+                        AllItemsChargeMsPerTick = hexP2.SelfPeriodicAllItemsChargeMs,
+                        TargetSide = 2
+                    });
+                }
+            }
+
+            // 双方/全场明文对称条款（乘法/加法/Min/Max 均满足交换律，P1/P2 互换完全同构）
+            double symHpMult = hexP1.SymmetricHealthMultiplier * hexP2.SymmetricHealthMultiplier;
+            if (Math.Abs(symHpMult - 1.0) > 1e-6)
+            {
+                hpP1 *= symHpMult;
+                hpP2 *= symHpMult;
+            }
+            sandstormOffset += hexP1.SandstormOffsetMs + hexP2.SandstormOffsetMs;
+            if (hexP1.PeriodicFreezeIntervalMs > 0 && hexP1.PeriodicFreezeDurationMs > 0)
+            {
+                freezeInterval = freezeInterval > 0 ? Math.Min(freezeInterval, hexP1.PeriodicFreezeIntervalMs) : hexP1.PeriodicFreezeIntervalMs;
+                freezeDuration = Math.Max(freezeDuration, hexP1.PeriodicFreezeDurationMs);
+            }
+            if (hexP2.PeriodicFreezeIntervalMs > 0 && hexP2.PeriodicFreezeDurationMs > 0)
+            {
+                freezeInterval = freezeInterval > 0 ? Math.Min(freezeInterval, hexP2.PeriodicFreezeIntervalMs) : hexP2.PeriodicFreezeIntervalMs;
+                freezeDuration = Math.Max(freezeDuration, hexP2.PeriodicFreezeDurationMs);
+            }
+            int symChargeMs = Math.Clamp(hexP1.SymmetricPeriodicAllItemsChargeMs + hexP2.SymmetricPeriodicAllItemsChargeMs, 0, 2000);
+            int symChargeInterval = (hexP1.SymmetricPeriodicChargeIntervalMs > 0 && hexP2.SymmetricPeriodicChargeIntervalMs > 0)
+                ? Math.Min(hexP1.SymmetricPeriodicChargeIntervalMs, hexP2.SymmetricPeriodicChargeIntervalMs)
+                : (hexP1.SymmetricPeriodicChargeIntervalMs > 0 ? hexP1.SymmetricPeriodicChargeIntervalMs : hexP2.SymmetricPeriodicChargeIntervalMs);
+            if (symChargeMs > 0 && symChargeInterval > 0)
+            {
+                periodicEffects ??= new List<PeriodicCombatMutatorEffect>();
+                periodicEffects.Add(new PeriodicCombatMutatorEffect
+                {
+                    SourceMutatorId = "sys_hextech_charge",
+                    TriggerAfterMs = symChargeInterval,
+                    IntervalMs = symChargeInterval,
+                    AllItemsChargeMsPerTick = symChargeMs,
+                    TargetSide = 0
+                });
+            }
+        }
+
         // 4. Boss 车轮战 PvE 波次缩放（同步真人 PvP 双保险跳过）
         bool effectiveBossRush = isBossRush || rules?.SpecialModeId == ESpecialModeId.BossRush;
         if (!isSymmetricHumanPvp && effectiveBossRush && isPve)
@@ -317,17 +533,30 @@ public sealed class CombatModifiers
         return new CombatModifiers
         {
             CooldownReductionPct = Math.Clamp(cdrPct, 0.0, 0.80),
+            CooldownReductionP1Pct = Math.Clamp(cdrP1, 0.0, 0.70),
             MinCooldownFloorMs = Math.Clamp(minCdFloor, 200, 1000),
+            MinCooldownFloorP1Ms = minCdFloorP1.HasValue ? Math.Clamp(minCdFloorP1.Value, 200, 1000) : null,
+            MinCooldownFloorP2Ms = minCdFloorP2.HasValue ? Math.Clamp(minCdFloorP2.Value, 200, 1000) : null,
             DamageAndDotMultiplier = Math.Clamp(dmgDotMult, 0.1, 20.0),
+            DamageAndDotMultiplierP1 = Math.Clamp(dmgDotMultP1, 0.1, 20.0),
+            DamageAndDotMultiplierP2 = Math.Clamp(dmgDotMultP2, 0.1, 20.0),
             HealthMultiplierP1 = Math.Clamp(hpP1, 0.1, 20.0),
             HealthMultiplierP2 = Math.Clamp(hpP2, 0.1, EndlessTowerScaler.MaxHealthMultiplier * 2.0),
             EnemyHealthCap = EndlessTowerScaler.MaxEnemyHealthCap,
             OffenseMultiplierP2 = Math.Clamp(offP2, 0.1, EndlessTowerScaler.MaxOffenseMultiplier * 2.0),
             CooldownReductionP2Pct = Math.Clamp(cdrP2, 0.0, 0.70),
             BonusMulticastAll = Math.Clamp(bonusMulticast, 0, 2),
+            BonusMulticastP1 = Math.Clamp(bonusMulticastP1, 0, 2),
+            BonusMulticastP2 = Math.Clamp(bonusMulticastP2, 0, 2),
             BonusCritChance = Math.Clamp(bonusCrit, -100, 200),
+            BonusCritChanceP1 = Math.Clamp(bonusCritP1, -100, 200),
+            BonusCritChanceP2 = Math.Clamp(bonusCritP2, -100, 200),
             CritPercentMultiplierOverride = critOverride,
+            CritPercentMultiplierOverrideP1 = critOverrideP1,
+            CritPercentMultiplierOverrideP2 = critOverrideP2,
             ShieldAndRegenMultiplier = Math.Clamp(shieldRegenMult, 0.1, 10.0),
+            ShieldAndRegenMultiplierP1 = Math.Clamp(shieldRegenMultP1, 0.1, 10.0),
+            ShieldAndRegenMultiplierP2 = Math.Clamp(shieldRegenMultP2, 0.1, 10.0),
             SandstormStartOffsetMs = sandstormOffset,
             SandstormEnabled = true,
             PeriodicFreezeIntervalMs = freezeInterval,

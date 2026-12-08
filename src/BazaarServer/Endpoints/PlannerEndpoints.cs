@@ -2103,6 +2103,7 @@ public static class PlannerEndpoints
         ESpecialModeId.DailyChallenge => "每日同种子挑战",
         ESpecialModeId.BossRush => "Boss 车轮战",
         ESpecialModeId.SandboxLab => "沙盒构筑实验室",
+        ESpecialModeId.HextechAugments => "海克斯强化",
         _ => "经典官方",
     };
 

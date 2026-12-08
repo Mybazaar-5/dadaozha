@@ -585,11 +585,11 @@ internal static class PcDiagnosticsBundler
             {
                 return attrs[0].InformationalVersion.Split('+')[0];
             }
-            return typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.9.1";
+            return typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? BazaarLauncherPlugin.PluginVersion;
         }
         catch
         {
-            return "15.9.1";
+            return BazaarLauncherPlugin.PluginVersion;
         }
     }
 

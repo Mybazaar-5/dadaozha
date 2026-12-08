@@ -4301,8 +4301,33 @@ internal sealed class GameDriver : MonoBehaviour
             case "openchests":
             case "open_chests":
             {
-                int cnt = Math.Clamp((int?)req["count"] ?? 1, 1, 10);
+                int cnt = Math.Clamp((int?)req["count"] ?? 1, 1, 200);
                 int seasonId = (int?)req["seasonId"] ?? 2;
+                bool openAll = (bool?)req["openAll"] == true;
+                bool useFastBatch = openAll || (bool?)req["fastBatch"] == true || cnt > 10;
+                if (useFastBatch)
+                {
+                    var batchRes = await BazaarLauncher.Modules.QoLConvenienceModule
+                        .ExecuteFastBatchOpenChestsAsync(cnt, openAll)
+                        .ConfigureAwait(false);
+                    int remAfter = RunOnMain(ReadClientBundledChestCount);
+                    return new
+                    {
+                        ok = batchRes.Ok,
+                        op = "openChests",
+                        seasonId,
+                        count = batchRes.OpenedCount,
+                        bundledUnopenedCount = remAfter >= 0 ? remAfter : batchRes.RemainingChests,
+                        newCount = batchRes.NewCount,
+                        duplicateCount = batchRes.DuplicateCount,
+                        gemsAwarded = batchRes.GemsAwarded,
+                        totalGems = batchRes.TotalGems,
+                        rarityCounts = batchRes.RarityCounts,
+                        addedCollectionIds = batchRes.AddedCollectionIds,
+                        error = string.IsNullOrEmpty(batchRes.Error) ? null : batchRes.Error,
+                    };
+                }
+
                 Task openTask = RunOnMain(() =>
                 {
                     var chestMgr = ResolveGameService("TheBazaar.Feature.Chest.Scene.ChestManager");
@@ -4312,6 +4337,27 @@ internal sealed class GameDriver : MonoBehaviour
                 if (openTask == null) return new { ok = false, op = "openChests", error = "ChestManager.OpenChests unavailable" };
                 await openTask.ConfigureAwait(false);
                 var rewards = openTask.GetType().GetProperty("Result")?.GetValue(openTask);
+                if (rewards != null)
+                {
+                    var addedIds = new List<string>();
+                    if (rewards is System.Collections.IEnumerable seq)
+                    {
+                        foreach (var item in seq)
+                        {
+                            if (item == null) continue;
+                            var it = item.GetType();
+                            bool isDup = it.GetProperty("IsDuplicate", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(item) is bool d && d;
+                            if (isDup) continue;
+                            object cidObj = it.GetProperty("CollectionItemId", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(item)
+                                ?? it.GetProperty("ItemId", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(item);
+                            string cid = cidObj?.ToString()?.Trim().Replace("-", "").ToLowerInvariant();
+                            if (!string.IsNullOrEmpty(cid)) addedIds.Add(cid);
+                        }
+                    }
+                    await BazaarLauncher.Modules.QoLConvenienceModule
+                        .SyncOpenedCollectiblesToCollectionManagerAsync(addedIds)
+                        .ConfigureAwait(false);
+                }
                 int remaining = RunOnMain(ReadClientBundledChestCount);
                 return new { ok = rewards != null, op = "openChests", seasonId, count = cnt, bundledUnopenedCount = remaining, rewards };
             }

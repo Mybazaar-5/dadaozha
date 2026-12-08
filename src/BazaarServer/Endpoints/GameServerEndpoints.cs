@@ -2242,6 +2242,7 @@ public static class GameServerEndpoints
                 "daily" or "daily_challenge" or "dailychallenge" => nameof(ESpecialModeId.DailyChallenge),
                 "cross_hero" or "cross_hero_mayhem" or "crossheromayhem" => nameof(ESpecialModeId.CrossHeroMayhem),
                 "mutator" or "mutator_challenge" or "mutatorchallenge" => nameof(ESpecialModeId.MutatorChallenge),
+                "hextech" or "hextech_augments" or "hextechaugments" => nameof(ESpecialModeId.HextechAugments),
                 _ => nameof(ESpecialModeId.Standard),
             };
         }

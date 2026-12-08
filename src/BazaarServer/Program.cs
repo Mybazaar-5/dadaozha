@@ -469,6 +469,15 @@ Console.WriteLine($" mods root : {modHost.ModsRootDirectory} (enabled={modHost.E
 Console.WriteLine($" listening : http://{bindHost}:{port}");
 Console.WriteLine("======================================================");
 
+// #138：端口监听与 /healthz 就绪后，在独立后台线程做一次纯内存虚拟 1v1 战斗引擎 JIT 预热，
+// 彻底消除冷启（尤其安卓内嵌 .NET 8）首战 JIT 尖峰导致的 /commands 超时跳战，绝不阻塞启动就绪。
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    _ = CombatJitWarmup.StartBackgroundWarmup(
+        () => modHost.ActiveRepository,
+        app.Lifetime.ApplicationStopping);
+});
+
 app.Run();
 
 /// <summary>Wave 4A #8 / #10：集中管理服务端日志降噪过滤与真实进程运行时长计算（便于单元测试直调验证）。</summary>

@@ -35,13 +35,14 @@ public sealed class PvpGhostPool : IDisposable
 
     private static readonly HashSet<string> SupportedClientHeroes = new(HeroNames.PlayableHeroes, StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>D2-P1-02 / P0-30：精确判断对局是否包含真正的自定义 Mod 卡（排除原版卡与原位 Patch 卡）。</summary>
+    /// <summary>D2-P1-02 / P0-30：精确判断对局是否包含真正的自定义 Mod 卡（排除原版卡、原位 Patch 卡与系统内置海克斯强化卡 sys_hextech:）。</summary>
     public static bool HasTrueCustomCard(RunState? run)
     {
         if (run == null) return false;
         foreach (var c in run.Cards.Values)
         {
             if (!string.IsNullOrWhiteSpace(c.CustomCardId) &&
+                !c.CustomCardId.StartsWith(HextechAugmentCatalog.VisualBindingPrefix, StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(c.CustomCardId, c.TemplateId.ToString(), StringComparison.OrdinalIgnoreCase))
             {
                 return true;
@@ -2867,7 +2868,8 @@ public sealed class PvpGhostPool : IDisposable
                 bool refreshZh = NeedsZhNameRefresh(sk.ZhName, sk.InternalName);
                 if (sanitizePoolBoard || missingInternal || refreshZh)
                 {
-                    var tpl = repo.GetCard(sk.TemplateId);
+                    var tpl = repo.GetCard(sk.TemplateId)
+                        ?? HextechAugmentCatalog.TryGetVirtualSkillTemplate(sk.TemplateId);
                     if (tpl != null)
                     {
                         if (sanitizePoolBoard
@@ -2948,7 +2950,8 @@ public sealed class PvpGhostPool : IDisposable
                 bool refreshZh = NeedsZhNameRefresh(sk.ZhName, sk.InternalName);
                 if (sanitizePoolBoard || missingInternal || refreshZh)
                 {
-                    var tpl = repo.GetCard(sk.TemplateId);
+                    var tpl = repo.GetCard(sk.TemplateId)
+                        ?? HextechAugmentCatalog.TryGetVirtualSkillTemplate(sk.TemplateId);
                     if (tpl != null)
                     {
                         if (sanitizePoolBoard && IsBlockedGhostSkillTemplate(tpl, isExemptCustomOrSandbox: false))
@@ -3399,7 +3402,8 @@ public sealed class PvpGhostPool : IDisposable
                 }
 
                 string templateId = string.IsNullOrWhiteSpace(c.CustomCardId) ? c.TemplateId.ToString() : c.CustomCardId!;
-                CardTemplate? tpl = repo?.GetCard(templateId);
+                CardTemplate? tpl = repo?.GetCard(templateId)
+                    ?? HextechAugmentCatalog.TryGetVirtualSkillTemplate(templateId);
 
                 return new GhostSkill
                 {
@@ -5325,7 +5329,8 @@ public sealed class PvpGhostPool : IDisposable
         {
             foreach (var skCheck in ghost.Skills)
             {
-                var tplCheck = repo.GetCard(skCheck.TemplateId);
+                var tplCheck = repo.GetCard(skCheck.TemplateId)
+                    ?? HextechAugmentCatalog.TryGetVirtualSkillTemplate(skCheck.TemplateId);
                 if (tplCheck == null || IsBlockedGhostSkillTemplate(tplCheck, isExempt)) continue;
                 if (!IsCommonOnlyMonsterSkillTemplate(tplCheck))
                 {
@@ -5338,7 +5343,8 @@ public sealed class PvpGhostPool : IDisposable
         int skillIdx = 0;
         foreach (var sk in ghost.Skills)
         {
-            var tpl = repo.GetCard(sk.TemplateId);
+            var tpl = repo.GetCard(sk.TemplateId)
+                ?? HextechAugmentCatalog.TryGetVirtualSkillTemplate(sk.TemplateId);
             if (tpl == null) continue;
             if (IsBlockedGhostSkillTemplate(tpl, isExempt)) continue;
             string prefix = tpl.Id.Length >= 6 ? tpl.Id[..6] : tpl.Id;

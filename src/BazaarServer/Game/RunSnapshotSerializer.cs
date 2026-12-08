@@ -74,6 +74,15 @@ public static class RunSnapshotSerializer
         public bool PendingLevelUp { get; set; }
         public int PendingLevelUps { get; set; }
         public bool PendingAdvanceHourAfterLevelUp { get; set; }
+        public List<string>? PendingOpeningEventIds { get; set; }
+        public string? ActiveOpeningEventId { get; set; }
+        public List<string>? ActiveHextechIds { get; set; }
+        public int HextechStageIndex { get; set; }
+        public int PendingHextechStage { get; set; }
+        public List<string>? HextechOfferIds { get; set; }
+        public int HextechRerollsLeft { get; set; }
+        public int HextechRerollCountInStage { get; set; }
+        public bool IsInHextechSelection { get; set; }
         public int PendingEncounterExitXp { get; set; }
         public bool GainedHourXpThisHour { get; set; }
         public bool GainedAdvanceHourXpThisHour { get; set; }
@@ -113,6 +122,7 @@ public static class RunSnapshotSerializer
         public List<string> VisitedSingleSpawnEncounterIds { get; set; } = new();
         public List<string> VisitedDayEncounterIds { get; set; } = new();
         public List<string> OfferedDayEncounterIds { get; set; } = new();
+        public List<string>? CurrentEncounterSeenTemplateIds { get; set; }
         public uint OfferedDayEncounterDay { get; set; }
         public uint OfferedDayEncounterLastHour { get; set; }
         public string? ActiveReplacementSetId { get; set; }
@@ -178,6 +188,7 @@ public static class RunSnapshotSerializer
         public List<List<MonsterLootPageItemDto>>? MonsterLootPages { get; set; }
         public int MonsterLootPageIndex { get; set; }
         public int PendingEncounterExitXp { get; set; }
+        public List<string>? CurrentEncounterSeenTemplateIds { get; set; }
         public List<CardSnapshotEntryDto> SuspendedCards { get; set; } = new();
     }
 
@@ -473,6 +484,15 @@ public static class RunSnapshotSerializer
             EndlessTenWinCelebrated = run.EndlessTenWinCelebrated,
             DailyRerollSequence = run.DailyRerollSequence,
             VisualBindingsRevision = run.VisualBindingsRevision,
+            PendingOpeningEventIds = run.PendingOpeningEventIds.Count > 0 ? new List<string>(run.PendingOpeningEventIds) : null,
+            ActiveOpeningEventId = run.ActiveOpeningEventId,
+            ActiveHextechIds = run.ActiveHextechIds.Count > 0 ? new List<string>(run.ActiveHextechIds) : null,
+            HextechStageIndex = run.HextechStageIndex,
+            PendingHextechStage = run.PendingHextechStage,
+            HextechOfferIds = run.HextechOfferIds.Count > 0 ? new List<string>(run.HextechOfferIds) : null,
+            HextechRerollsLeft = run.HextechRerollsLeft,
+            HextechRerollCountInStage = run.HextechRerollCountInStage,
+            IsInHextechSelection = run.IsInHextechSelection,
             PendingPvpGhost = run.PendingPvpGhost,
             ActiveReplacementSetId = run.ActiveReplacementSetId,
             ActiveExpeditionId = run.ActiveExpeditionId,
@@ -553,6 +573,8 @@ public static class RunSnapshotSerializer
 
         foreach (string offeredDay in run.OfferedDayEncounterIds)
             dto.OfferedDayEncounterIds.Add(offeredDay);
+        if (run.CurrentEncounterSeenTemplateIds.Count > 0)
+            dto.CurrentEncounterSeenTemplateIds = run.CurrentEncounterSeenTemplateIds.ToList();
         dto.OfferedDayEncounterDay = run.OfferedDayEncounterDay;
         dto.OfferedDayEncounterLastHour = run.OfferedDayEncounterLastHour;
 
@@ -648,6 +670,10 @@ public static class RunSnapshotSerializer
                     sDto.ActiveShelfOriginalPrices = new Dictionary<string, int>(StringComparer.Ordinal);
                     foreach (var kv in s.ActiveShelfOriginalPrices)
                         sDto.ActiveShelfOriginalPrices[kv.Key] = kv.Value;
+                }
+                if (s.CurrentEncounterSeenTemplateIds.Count > 0)
+                {
+                    sDto.CurrentEncounterSeenTemplateIds = new List<string>(s.CurrentEncounterSeenTemplateIds);
                 }
                 if (s.MonsterLootPages.Count > 0)
                 {
@@ -807,6 +833,12 @@ public static class RunSnapshotSerializer
             EndlessTenWinCelebrated = dto.EndlessTenWinCelebrated,
             DailyRerollSequence = Math.Max(0, dto.DailyRerollSequence),
             VisualBindingsRevision = Math.Max(0, dto.VisualBindingsRevision),
+            ActiveOpeningEventId = string.IsNullOrWhiteSpace(dto.ActiveOpeningEventId) ? null : dto.ActiveOpeningEventId.Trim(),
+            HextechStageIndex = Math.Max(0, dto.HextechStageIndex),
+            PendingHextechStage = Math.Max(0, dto.PendingHextechStage),
+            HextechRerollsLeft = Math.Max(0, dto.HextechRerollsLeft),
+            HextechRerollCountInStage = Math.Max(0, dto.HextechRerollCountInStage),
+            IsInHextechSelection = dto.IsInHextechSelection,
             PendingPvpGhost = dto.PendingPvpGhost,
             ActiveReplacementSetId = dto.ActiveReplacementSetId
                 ?? ShopEngine.TryResolveReplacementSetIdForExpedition(dto.ActiveExpeditionId, dto.ActiveExpeditionVariant),
@@ -821,6 +853,30 @@ public static class RunSnapshotSerializer
             {
                 if (!string.IsNullOrWhiteSpace(h))
                     run.RecentPvpOpponentHeroes.Add(h.Trim());
+            }
+        }
+        if (dto.PendingOpeningEventIds != null)
+        {
+            foreach (string evId in dto.PendingOpeningEventIds)
+            {
+                if (!string.IsNullOrWhiteSpace(evId))
+                    run.PendingOpeningEventIds.Add(evId.Trim());
+            }
+        }
+        if (dto.ActiveHextechIds != null)
+        {
+            foreach (string hxId in dto.ActiveHextechIds)
+            {
+                if (!string.IsNullOrWhiteSpace(hxId) && !run.ActiveHextechIds.Contains(hxId.Trim(), StringComparer.OrdinalIgnoreCase))
+                    run.ActiveHextechIds.Add(hxId.Trim());
+            }
+        }
+        if (dto.HextechOfferIds != null)
+        {
+            foreach (string offerId in dto.HextechOfferIds)
+            {
+                if (!string.IsNullOrWhiteSpace(offerId))
+                    run.HextechOfferIds.Add(offerId.Trim());
             }
         }
         if (dto.ActiveShelfDiscounts != null)
@@ -957,6 +1013,14 @@ public static class RunSnapshotSerializer
                     run.OfferedDayEncounterIds.Add(offeredDay);
             }
         }
+        if (dto.CurrentEncounterSeenTemplateIds != null)
+        {
+            foreach (string seenTplId in dto.CurrentEncounterSeenTemplateIds)
+            {
+                if (!string.IsNullOrWhiteSpace(seenTplId))
+                    run.CurrentEncounterSeenTemplateIds.Add(seenTplId);
+            }
+        }
         run.OfferedDayEncounterDay = dto.OfferedDayEncounterDay;
         run.OfferedDayEncounterLastHour = dto.OfferedDayEncounterLastHour;
 
@@ -1083,6 +1147,14 @@ public static class RunSnapshotSerializer
                     {
                         if (!string.IsNullOrWhiteSpace(kv.Key))
                             snap.ActiveShelfOriginalPrices[kv.Key] = Math.Max(0, kv.Value);
+                    }
+                }
+                if (sDto.CurrentEncounterSeenTemplateIds != null)
+                {
+                    foreach (string seenTplId in sDto.CurrentEncounterSeenTemplateIds)
+                    {
+                        if (!string.IsNullOrWhiteSpace(seenTplId))
+                            snap.CurrentEncounterSeenTemplateIds.Add(seenTplId);
                     }
                 }
                 if (sDto.MonsterLootPages is { Count: > 0 })
@@ -1814,10 +1886,11 @@ public static class RunSnapshotSerializer
         bool isBorrowedShellCustomCard = !string.IsNullOrWhiteSpace(cDto.CustomCardId) &&
             !string.Equals(cDto.CustomCardId, cDto.TemplateId.ToString(), StringComparison.OrdinalIgnoreCase);
 
-        BazaarCore.Models.CardTemplate? coreTpl = isBorrowedShellCustomCard
-            ? repo?.GetCard(cDto.CustomCardId!)
-            : ((!string.IsNullOrWhiteSpace(cDto.CustomCardId) ? repo?.GetCard(cDto.CustomCardId!) : null)
-               ?? repo?.GetCard(cDto.TemplateId.ToString()));
+        BazaarCore.Models.CardTemplate? coreTpl = HextechAugmentCatalog.TryGetVirtualSkillTemplate(cDto.CustomCardId)
+            ?? (isBorrowedShellCustomCard
+                ? repo?.GetCard(cDto.CustomCardId!)
+                : ((!string.IsNullOrWhiteSpace(cDto.CustomCardId) ? repo?.GetCard(cDto.CustomCardId!) : null)
+                   ?? repo?.GetCard(cDto.TemplateId.ToString())));
 
         if (coreTpl == null)
         {

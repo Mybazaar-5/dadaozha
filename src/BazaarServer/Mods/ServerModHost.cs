@@ -608,6 +608,11 @@ public sealed class ServerModHost
         {
             if (string.IsNullOrWhiteSpace(instanceId) || string.IsNullOrWhiteSpace(customId))
                 return;
+            if (HextechAugmentCatalog.TryResolveVisualBinding(customId, out var hexBinding, instanceId) && hexBinding != null)
+            {
+                result[instanceId] = hexBinding;
+                return;
+            }
             if (effRegistry.TryResolveVisualBinding(customId, out var binding, instanceId) && binding != null)
             {
                 result[instanceId] = binding;
@@ -635,9 +640,19 @@ public sealed class ServerModHost
         return result;
     }
 
-    /// <summary>P0-18：返回指定对局有效的全量模板级视觉目录（统一从递归依赖后的隔离 ModRegistry 导出）。</summary>
+    /// <summary>P0-18：返回指定对局有效的全量模板级视觉目录（统一从递归依赖后的隔离 ModRegistry 导出，并自动合入内置系统海克斯绑定）。</summary>
     public IReadOnlyDictionary<string, CustomCardVisualBinding> GetVisualCatalogForRun(RunState? run)
-        => ResolveEffectiveRegistryForMods(run?.CustomRules?.SelectedModIds).VisualBindingsByCustomId;
+    {
+        var modBindings = ResolveEffectiveRegistryForMods(run?.CustomRules?.SelectedModIds).VisualBindingsByCustomId;
+        var merged = new Dictionary<string, CustomCardVisualBinding>(
+            modBindings.Count + HextechAugmentCatalog.AllVisualBindingsByCustomId.Count,
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in HextechAugmentCatalog.AllVisualBindingsByCustomId)
+            merged[kv.Key] = kv.Value;
+        foreach (var kv in modBindings)
+            merged[kv.Key] = kv.Value;
+        return merged;
+    }
 
     /// <summary>P0-18：按指定选中 Mod 集导出同构合并后的四层本地化词典（递归展开依赖）。</summary>
     public MergedLocalizationExport ExportMergedLocalizationForMods(IReadOnlyList<string>? selectedModIds)

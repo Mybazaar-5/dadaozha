@@ -104,29 +104,46 @@ public static class CombatAnalyticsEngine
             ? Math.Min(baseMod.MaxDurationMsOverride.Value, clampedHorizon)
             : clampedHorizon;
 
+        var dummyPeriodicEffects = baseMod.PeriodicEffects.Count == 0
+            ? Array.Empty<PeriodicCombatMutatorEffect>()
+            : baseMod.PeriodicEffects.Where(pe => pe.TargetSide != 2).ToArray();
+
         return new CombatModifiers
         {
             CooldownReductionPct = baseMod.CooldownReductionPct,
+            CooldownReductionP1Pct = baseMod.CooldownReductionP1Pct,
             MinCooldownFloorMs = baseMod.MinCooldownFloorMs,
+            MinCooldownFloorP1Ms = baseMod.MinCooldownFloorP1Ms,
+            MinCooldownFloorP2Ms = null,
             DamageAndDotMultiplier = baseMod.DamageAndDotMultiplier,
+            DamageAndDotMultiplierP1 = baseMod.DamageAndDotMultiplierP1,
+            DamageAndDotMultiplierP2 = 1.0,
             HealthMultiplierP1 = baseMod.HealthMultiplierP1,
-            // 木桩严格保持调用方指定的 TargetHealth，不受敌方血量缩放干扰
+            // 木桩严格保持调用方指定的 TargetHealth 与中性防御/属性，不受敌方血量缩放或 P2 侧海克斯干扰
             HealthMultiplierP2 = 1.0,
             EnemyHealthCap = baseMod.EnemyHealthCap,
             OffenseMultiplierP2 = 1.0,
             CooldownReductionP2Pct = 0.0,
             BonusMulticastAll = baseMod.BonusMulticastAll,
+            BonusMulticastP1 = baseMod.BonusMulticastP1,
+            BonusMulticastP2 = 0,
             MaxBonusMulticastCap = baseMod.MaxBonusMulticastCap,
             BonusCritChance = baseMod.BonusCritChance,
+            BonusCritChanceP1 = baseMod.BonusCritChanceP1,
+            BonusCritChanceP2 = 0,
             CritPercentMultiplierOverride = baseMod.CritPercentMultiplierOverride,
+            CritPercentMultiplierOverrideP1 = baseMod.CritPercentMultiplierOverrideP1,
+            CritPercentMultiplierOverrideP2 = null,
             ShieldAndRegenMultiplier = baseMod.ShieldAndRegenMultiplier,
+            ShieldAndRegenMultiplierP1 = baseMod.ShieldAndRegenMultiplierP1,
+            ShieldAndRegenMultiplierP2 = 1.0,
             SandstormStartOffsetMs = baseMod.SandstormStartOffsetMs,
             SandstormEnabled = sandstormEnabled && baseMod.SandstormEnabled,
             PeriodicFreezeIntervalMs = baseMod.PeriodicFreezeIntervalMs,
             PeriodicFreezeDurationMs = baseMod.PeriodicFreezeDurationMs,
             TimelineSampleIntervalMs = baseMod.TimelineSampleIntervalMs,
             MaxDurationMsOverride = effectiveMaxDur,
-            PeriodicEffects = baseMod.PeriodicEffects
+            PeriodicEffects = dummyPeriodicEffects
         };
     }
 

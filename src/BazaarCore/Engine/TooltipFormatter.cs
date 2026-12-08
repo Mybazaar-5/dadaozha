@@ -331,7 +331,7 @@ public static partial class TooltipFormatter
             else if (kind.Equals("item", StringComparison.OrdinalIgnoreCase))
             {
                 var v = card.GetAttribute(id);
-                if (id.Contains("Cooldown", StringComparison.OrdinalIgnoreCase))
+                if (IsDurationMsAttribute(id))
                     return hasUnitSuffix ? $"{v / 1000.0:0.##}" : $"{v / 1000.0:0.##}s";
                 return $"{Math.Round(v):0.##}";
             }
@@ -364,13 +364,24 @@ public static partial class TooltipFormatter
         return "?";
     }
 
-    private static bool IsDurationMsAttribute(string attrName)
-        => attrName.Contains("Cooldown", StringComparison.OrdinalIgnoreCase)
-           || attrName.Equals("HasteAmount", StringComparison.OrdinalIgnoreCase)
-           || attrName.Equals("SlowAmount", StringComparison.OrdinalIgnoreCase)
-           || attrName.Equals("FreezeAmount", StringComparison.OrdinalIgnoreCase)
-           || attrName.Equals("ChargeAmount", StringComparison.OrdinalIgnoreCase)
-           || attrName.EndsWith("Duration", StringComparison.OrdinalIgnoreCase);
+    /// <summary>对齐官方 TooltipExtensions.RequiresConversionToSeconds 精确毫秒时长白名单，显式排除 PercentCooldownReduction / CooldownDisabled。</summary>
+    private static bool IsDurationMsAttribute(string? attrName)
+    {
+        if (string.IsNullOrEmpty(attrName)) return false;
+        return attrName.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("TempoGainCooldownMax", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("FlatTempoGainCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Haste", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Slow", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Freeze", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("HasteAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("SlowAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("FreezeAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("ChargeAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.EndsWith("Duration", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static RuleNode? ResolveAbilityAction(CardInstance card, string id)
     {
@@ -588,7 +599,7 @@ public static partial class TooltipFormatter
     private static string FormatNumber(double val, RuleNode action, bool hasUnitSuffix, bool isZh)
     {
         if (action.Type is "TActionCardHaste" or "TActionCardSlow" or "TActionCardFreeze" or "TActionCardCharge"
-            || (action.AttributeType != null && action.AttributeType.Contains("Cooldown", StringComparison.OrdinalIgnoreCase)))
+            || IsDurationMsAttribute(action.AttributeType))
         {
             if (Math.Abs(val) >= 100)
             {

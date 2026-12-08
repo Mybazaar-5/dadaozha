@@ -1319,10 +1319,13 @@ public sealed class CardInstance
             if (value > 0 && attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase))
             {
                 var flatRed = SafeMath.ClampFinite(GetAttributeRaw("FlatCooldownReduction"), -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
-                var pctRed = SafeMath.ClampFinite(GetAttributeRaw("PercentCooldownReduction"), -200.0, 90.0, 0.0);
+                // 对齐官方冷却下限：取消旧版 90%（最多降到原物品 10%）人为截断，允许百分比减免达到 100% 并统一由 floorMs（默认 1000ms）钳底；
+                // 同时先对 (value - flatRed) 钳非负，防止超额平减与高百分比减免产生双负反转（且不截断底层原始属性层，保留超额减 CD 抵消敌方减益能力）。
+                var pctRed = SafeMath.ClampFinite(GetAttributeRaw("PercentCooldownReduction"), -200.0, 100.0, 0.0);
                 double floorMs = SafeMath.ClampFinite(minCooldownFloorMs, 0.0, SafeMath.DefaultCombatMax, 1000.0);
+                double afterFlat = Math.Max(0.0, value - flatRed);
                 // P1-04：使用整数百分比缩放并 Math.Round 舍入至整数毫秒，根除 5001ms / 4001ms 1ms 浮点精度毛刺
-                double scaledCooldownMs = Math.Round((value - flatRed) * (100.0 - pctRed) / 100.0, MidpointRounding.AwayFromZero);
+                double scaledCooldownMs = Math.Round(afterFlat * (100.0 - pctRed) / 100.0, MidpointRounding.AwayFromZero);
                 value = SafeMath.ClampFinite(scaledCooldownMs, floorMs, SafeMath.DefaultCombatMax, floorMs);
             }
         }

@@ -316,9 +316,39 @@ public sealed class StateDeltaResponseDto
     public DailySpecialPurchasedDeltaDto? DailySpecialPurchased { get; set; }
 }
 
+public sealed class ChestOpenSummaryItemDto
+{
+    public string id { get; set; } = "";
+    public string normalizedId { get; set; } = "";
+    public string name { get; set; } = "";
+    public string type { get; set; } = "";
+    public string rarity { get; set; } = "Bronze";
+    public string heroId { get; set; } = "";
+    public bool isCardSkin { get; set; }
+}
+
+public sealed class ChestOpenSummaryDto
+{
+    public int openedCount { get; set; }
+    public int remainingChests { get; set; }
+    public int newCount { get; set; }
+    public int duplicateCount { get; set; }
+    public int gemsAwarded { get; set; }
+    public int totalGems { get; set; }
+    public Dictionary<string, int> rarityCounts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public string[] addedCollectionIds { get; set; } = Array.Empty<string>();
+    public ChestOpenSummaryItemDto[] newItems { get; set; } = Array.Empty<ChestOpenSummaryItemDto>();
+}
+
 public sealed class AppOpenChestsResponseDto
 {
     public ClientChestOpenResponseDto[] Chests { get; set; } = Array.Empty<ClientChestOpenResponseDto>();
+    public StateDeltaResponseDto State { get; set; } = new();
+    public ChestOpenSummaryDto? summary { get; set; }
+}
+
+public sealed class AppClaimAllRewardsResponseDto
+{
     public StateDeltaResponseDto State { get; set; } = new();
 }
 

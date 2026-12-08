@@ -148,6 +148,60 @@ public static class SocketPlacementHelper
     }
 
     /// <summary>
+    /// LU-05：收集非音符类 SocketEffect（如厨师灶台 Stove / 冰格 Cooler）当前可落位的已解锁空槽。
+    /// 与音符（MusicNote）不同，非音符 SocketEffect 不可覆盖已有 SocketEffect；
+    /// 当 <paramref name="avoidAdjacent"/> 为 true 时优先返回左右邻槽均无 SocketEffect 的孤立空槽，
+    /// 若无孤立空槽则按 <paramref name="strictIsolated"/> 决定返回空列表或回退任意已解锁空槽。
+    /// </summary>
+    public static List<int> GatherCandidateSocketsForNonNoteSocketEffect(
+        PlayerState player,
+        int width = 1,
+        bool avoidAdjacent = true,
+        bool strictIsolated = true)
+    {
+        width = Math.Max(1, width);
+        var availableSlots = new List<int>(SocketCount);
+        for (int s = 0; s <= SocketCount - width; s++)
+        {
+            bool ok = true;
+            for (int offset = 0; offset < width; offset++)
+            {
+                if (!IsSocketAvailable(player, s + offset))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) availableSlots.Add(s);
+        }
+
+        if (availableSlots.Count == 0 || !avoidAdjacent)
+            return availableSlots;
+
+        var isolated = new List<int>(availableSlots.Count);
+        foreach (int s in availableSlots)
+        {
+            bool leftFree = s == 0 || GetSocketEffectAt(player, s - 1) == null;
+            bool rightFree = s + width >= SocketCount || GetSocketEffectAt(player, s + width) == null;
+            if (leftFree && rightFree)
+                isolated.Add(s);
+        }
+        if (isolated.Count > 0)
+            return isolated;
+        return strictIsolated ? isolated : availableSlots;
+    }
+
+    /// <summary>
+    /// LU-05：判定棋盘是否存在可供非音符 SocketEffect（Stove / Cooler）落位的合法空槽。
+    /// </summary>
+    public static bool CanPlaceNonNoteSocketEffect(
+        PlayerState player,
+        int width = 1,
+        bool avoidAdjacent = true,
+        bool strictIsolated = true)
+        => GatherCandidateSocketsForNonNoteSocketEffect(player, width, avoidAdjacent, strictIsolated).Count > 0;
+
+    /// <summary>
     /// 在棋盘插座层放置 SocketEffect；当 <paramref name="avoidAdjacent"/> 为 true 且 <paramref name="strictIsolated"/> 为 true 时，
     /// 若无可用孤立槽位则严格返回 false（P2-37：对齐官方 SocketedContainer.GetIsolatedSocket 无解返回 null 语义）；
     /// 默认 <paramref name="strictIsolated"/> 为 false 保持兼容回退。
@@ -179,41 +233,13 @@ public static class SocketPlacementHelper
             return true;
         }
 
-        int width = Math.Max(1, card.SlotWidth);
-        var availableSlots = new List<int>(SocketCount);
-        for (int s = 0; s <= SocketCount - width; s++)
-        {
-            bool ok = true;
-            for (int offset = 0; offset < width; offset++)
-            {
-                if (!IsSocketAvailable(receiver, s + offset))
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) availableSlots.Add(s);
-        }
-
-        if (availableSlots.Count == 0)
+        var pickFrom = GatherCandidateSocketsForNonNoteSocketEffect(
+            receiver,
+            card.SlotWidth,
+            avoidAdjacent,
+            strictIsolated);
+        if (pickFrom.Count == 0)
             return false;
-
-        List<int> pickFrom = availableSlots;
-        if (avoidAdjacent)
-        {
-            var isolated = new List<int>(availableSlots.Count);
-            foreach (int s in availableSlots)
-            {
-                bool leftFree = s == 0 || GetSocketEffectAt(receiver, s - 1) == null;
-                bool rightFree = s + width >= SocketCount || GetSocketEffectAt(receiver, s + width) == null;
-                if (leftFree && rightFree)
-                    isolated.Add(s);
-            }
-            if (isolated.Count > 0)
-                pickFrom = isolated;
-            else if (strictIsolated)
-                return false;
-        }
 
         card.StartSlot = pickFrom[rng.Next(pickFrom.Count)];
         receiver.SocketEffects.Add(card);

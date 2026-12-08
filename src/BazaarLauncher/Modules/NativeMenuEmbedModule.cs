@@ -229,7 +229,8 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             new NativePlaymodeOptionDescriptor { Id = "endless_tower", Title = "无尽爬塔", Subtitle = "突破10胜冲99层", ModeId = "EndlessTower", PresetId = "PureOfficial", Order = 30 },
             new NativePlaymodeOptionDescriptor { Id = "cross_hero", Title = "跨职业大乱斗", Subtitle = "全英雄跨界混池", ModeId = "CrossHeroMayhem", PresetId = "PureOfficial", Order = 40 },
             new NativePlaymodeOptionDescriptor { Id = "daily_challenge", Title = "每日挑战", Subtitle = "全服同种子冲榜", ModeId = "DailyChallenge", PresetId = "PureOfficial", Order = 50 },
-            new NativePlaymodeOptionDescriptor { Id = "mutator_challenge", Title = "肉鸽词条", Subtitle = "自由搭配最多4条词条", ModeId = "MutatorChallenge", PresetId = "PureOfficial", Order = 55 },
+            new NativePlaymodeOptionDescriptor { Id = "mutator_challenge", Title = "肉鸽词条", Subtitle = "自由叠加多条突变词条", ModeId = "MutatorChallenge", PresetId = "PureOfficial", Order = 55 },
+            new NativePlaymodeOptionDescriptor { Id = "hextech_augments", Title = "海克斯强化", Subtitle = "三选一银金棱彩强化", ModeId = "HextechAugments", PresetId = "PureOfficial", Order = 58 },
             new NativePlaymodeOptionDescriptor { Id = "boss_rush", Title = "Boss 车轮战", Subtitle = "10波传奇连战", ModeId = "BossRush", PresetId = "PureOfficial", Order = 60 },
             new NativePlaymodeOptionDescriptor { Id = "sandbox", Title = "沙盒实验室", Subtitle = "无限刷新自由测", ModeId = "SandboxLab", PresetId = "PureOfficial", Order = 70 },
         };
@@ -340,6 +341,9 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         if (string.Equals(modeId, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)) return "cross_hero";
         if (string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)) return "daily_challenge";
         if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "mutator_challenge";
+        if (string.Equals(modeId, "HextechAugments", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(modeId, "hextech", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(modeId, "hextech_augments", StringComparison.OrdinalIgnoreCase)) return "hextech_augments";
         if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "boss_rush";
         if (string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)) return "sandbox";
         if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "extreme";
@@ -621,14 +625,14 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             _embeddedLobbyModeBarGo = barGo;
 
             float availW = (parent is RectTransform prt && prt.rect.width > 240f) ? prt.rect.width : 1280f;
-            float clampedBarW = Mathf.Clamp(availW - 48f, 640f, 1040f);
+            float clampedBarW = Mathf.Clamp(availW - 36f, 640f, 880f);
 
             var rt = barGo.GetComponent<RectTransform>();
             rt.anchorMin = new Vector2(1f, 0f);
             rt.anchorMax = new Vector2(1f, 0f);
             rt.pivot = new Vector2(1f, 0f);
             rt.anchoredPosition = new Vector2(-24f, 8f);
-            rt.sizeDelta = new Vector2(clampedBarW, 76f);
+            rt.sizeDelta = new Vector2(clampedBarW, 106f);
 
             var bgImg = barGo.GetComponent<Image>();
             bgImg.color = new Color(0.07f, 0.06f, 0.10f, 0.90f);
@@ -672,25 +676,35 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             CreateCompactNativeActionBtn(topRow.transform, nativeFont, "社交 / 观战", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social), 108f);
             CreateCompactNativeActionBtn(topRow.transform, nativeFont, "体验与性能", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance), 108f);
 
-            // 7 大模式横向原生按钮排
-            var chipRow = new GameObject("ModeChipsRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
-            chipRow.transform.SetParent(barGo.transform, false);
-            var chipLe = chipRow.AddComponent<LayoutElement>();
-            chipLe.preferredHeight = 36f;
-            var chipHlg = chipRow.GetComponent<HorizontalLayoutGroup>();
-            chipHlg.spacing = 6f;
-            chipHlg.childControlWidth = true;
-            chipHlg.childControlHeight = true;
-            chipHlg.childForceExpandWidth = true;
-            chipHlg.childForceExpandHeight = true;
-
+            // 10 大模式 2×5 双行原生按钮排布（含海克斯强化，避免 720p/窄屏下 6 字模式名挤压截断）
             _lobbyModeChips.Clear();
             var options = GetRegisteredPlaymodeOptions();
-            foreach (var opt in options)
+            int firstRowCount = Math.Max(1, (options.Count + 1) / 2);
+
+            HorizontalLayoutGroup CreateChipRow(string rowName)
             {
-                var captured = opt;
+                var rowGo = new GameObject(rowName, typeof(RectTransform), typeof(HorizontalLayoutGroup));
+                rowGo.transform.SetParent(barGo.transform, false);
+                var rowLe = rowGo.AddComponent<LayoutElement>();
+                rowLe.preferredHeight = 32f;
+                var rowHlg = rowGo.GetComponent<HorizontalLayoutGroup>();
+                rowHlg.spacing = 6f;
+                rowHlg.childControlWidth = true;
+                rowHlg.childControlHeight = true;
+                rowHlg.childForceExpandWidth = true;
+                rowHlg.childForceExpandHeight = true;
+                return rowHlg;
+            }
+
+            var chipRowTop = CreateChipRow("ModeChipsRowTop");
+            var chipRowBottom = options.Count > firstRowCount ? CreateChipRow("ModeChipsRowBottom") : chipRowTop;
+
+            for (int optIdx = 0; optIdx < options.Count; optIdx++)
+            {
+                var captured = options[optIdx];
+                Transform targetRow = optIdx < firstRowCount ? chipRowTop.transform : chipRowBottom.transform;
                 var chipGo = new GameObject("ModeChip_" + captured.Id, typeof(RectTransform), typeof(Image), typeof(Button));
-                chipGo.transform.SetParent(chipRow.transform, false);
+                chipGo.transform.SetParent(targetRow, false);
 
                 var chipImg = chipGo.GetComponent<Image>();
                 var borderGo = new GameObject("Border", typeof(RectTransform), typeof(Image));
@@ -708,14 +722,14 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
                 var lRt = lblGo.GetComponent<RectTransform>();
                 lRt.anchorMin = Vector2.zero;
                 lRt.anchorMax = Vector2.one;
-                lRt.offsetMin = new Vector2(4f, 2f);
-                lRt.offsetMax = new Vector2(-4f, -2f);
+                lRt.offsetMin = new Vector2(6f, 2f);
+                lRt.offsetMax = new Vector2(-6f, -2f);
                 var lbl = lblGo.AddComponent<TextMeshProUGUI>();
                 if (nativeFont != null) lbl.font = nativeFont;
                 lbl.text = captured.Title;
                 lbl.fontSize = 13.5f;
                 lbl.enableAutoSizing = true;
-                lbl.fontSizeMin = 10f;
+                lbl.fontSizeMin = 10.5f;
                 lbl.fontSizeMax = 13.5f;
                 lbl.alignment = TextAlignmentOptions.Center;
                 lbl.raycastTarget = false;
@@ -735,7 +749,7 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         }
         catch (Exception ex)
         {
-            BazaarLauncherPlugin.Log?.LogWarning("[NativeMenuEmbed] 挂载主大厅 7 模式直达栏异常: " + ex.Message);
+            BazaarLauncherPlugin.Log?.LogWarning("[NativeMenuEmbed] 挂载主大厅 10 模式直达栏异常: " + ex.Message);
         }
     }
 

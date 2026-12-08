@@ -134,6 +134,12 @@ internal sealed partial class CustomGameplayUI
         public TextMeshProUGUI MutatorsHeaderLabel;
         public Transform MutatorsContainer;
         public string BuiltMutatorsFingerprint = "";
+        public GameObject HextechOverviewCardGo;
+        public TextMeshProUGUI HextechOverviewText;
+        public NativeUguiFactory.ToggleHandle AllowMultiplePartnerPortalsToggle;
+        public TextMeshProUGUI OfficialEventsHeaderLabel;
+        public Transform OfficialEventsContainer;
+        public string BuiltOfficialEventsFingerprint = "";
     }
 
     private sealed class ArchetypeGridWidgets
@@ -291,6 +297,9 @@ internal sealed partial class CustomGameplayUI
     private Image _toolboxRunBadgeBg;
     private TextMeshProUGUI _toolboxRunBadgeText;
     private GameObject _toolboxConcedeRow;
+    private NativeUguiFactory.ButtonHandle _toolboxFastToggleBtn;
+    private NativeUguiFactory.ButtonHandle _toolboxFastOpen10Btn;
+    private NativeUguiFactory.ButtonHandle _toolboxFastOpenAllBtn;
     private readonly List<(string HeroKey, NativeUguiFactory.ButtonHandle Btn)> _toolboxHeroBtns = new();
     private readonly List<NativeUguiFactory.ButtonHandle> _toolboxActionBtns = new();
 
@@ -1129,6 +1138,49 @@ internal sealed partial class CustomGameplayUI
             fontStyle: FontStyles.Bold);
         NativeUguiFactory.SetLayout(btnGrant.Root, minW: 176f, prefW: 180f, minH: 30f);
         _toolboxActionBtns.Add(btnGrant);
+
+        var fastRow = _ui.CreateHorizontalRow("FastChestRow", _cosmeticsToolboxGo.transform, spacing: 8f);
+        _toolboxFastToggleBtn = _ui.CreateButton(
+            "BtnToggleFastChest",
+            fastRow.transform,
+            "极速开箱：关（原版）",
+            13.5f,
+            NativeUguiFactory.ColBtnNormal,
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColCream,
+            ToggleFastChestFromToolbox,
+            borderColor: NativeUguiFactory.ColGoldDim,
+            fontStyle: FontStyles.Bold);
+        NativeUguiFactory.SetLayout(_toolboxFastToggleBtn.Root, minW: 196f, prefW: 210f, minH: 30f);
+        _toolboxActionBtns.Add(_toolboxFastToggleBtn);
+
+        _toolboxFastOpen10Btn = _ui.CreateButton(
+            "BtnFastOpen10",
+            fastRow.transform,
+            "极速开10箱",
+            13.5f,
+            NativeUguiFactory.ColBtnNormal,
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColGold,
+            () => FastOpenChestsFromToolboxAsync(10, openAll: false),
+            borderColor: NativeUguiFactory.ColGoldDim,
+            fontStyle: FontStyles.Bold);
+        NativeUguiFactory.SetLayout(_toolboxFastOpen10Btn.Root, minW: 150f, prefW: 164f, minH: 30f);
+        _toolboxActionBtns.Add(_toolboxFastOpen10Btn);
+
+        _toolboxFastOpenAllBtn = _ui.CreateButton(
+            "BtnFastOpenAll",
+            fastRow.transform,
+            "一键全开（汇总）",
+            13.5f,
+            NativeUguiFactory.ColGoldBtn,
+            NativeUguiFactory.ColGoldBtnHover,
+            Color.white,
+            () => FastOpenChestsFromToolboxAsync(200, openAll: true),
+            borderColor: NativeUguiFactory.ColGold,
+            fontStyle: FontStyles.Bold);
+        NativeUguiFactory.SetLayout(_toolboxFastOpenAllBtn.Root, minW: 176f, prefW: 190f, minH: 30f);
+        _toolboxActionBtns.Add(_toolboxFastOpenAllBtn);
     }
 
     private void BuildNormalTabBody(Transform parent)
@@ -1838,8 +1890,9 @@ internal sealed partial class CustomGameplayUI
         w.ActiveModePresetLabel = _ui.CreateText("ActiveMode", hdr.transform, "经典官方", 13f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
         NativeUguiFactory.SetLayout(w.ActiveModePresetLabel.gameObject, minW: 160f, prefW: 200f, minH: 24f);
 
-        // 快捷预设/模式选择排（拆分每日挑战与肉鸽词条为独立按钮；取消肉鸽词条硬绑极限肉鸽；支持当前选中高亮与锦标赛冲突禁用）
-        var modeRow = _ui.CreateHorizontalRow("ModePresetRow", card.transform, spacing: 4f);
+        // 快捷预设/模式选择排（10 个按钮分两行每行 5 个对称排布，新增海克斯强化；支持选中高亮与锦标赛冲突禁用）
+        var modeRow1 = _ui.CreateHorizontalRow("ModePresetRow1", card.transform, spacing: 4f);
+        var modeRow2 = _ui.CreateHorizontalRow("ModePresetRow2", card.transform, spacing: 4f);
         var quickButtons = new (string Label, string PresetId, string ModeId)[]
         {
             ("经典官方", "PureOfficial", "Standard"),
@@ -1849,6 +1902,7 @@ internal sealed partial class CustomGameplayUI
             ("跨职业大乱斗", "PureOfficial", "CrossHeroMayhem"),
             ("每日挑战", "PureOfficial", "DailyChallenge"),
             ("肉鸽词条", "PureOfficial", "MutatorChallenge"),
+            ("海克斯强化", "PureOfficial", "HextechAugments"),
             ("Boss 车轮战", "PureOfficial", "BossRush"),
             ("沙盒实验室", "PureOfficial", "SandboxLab"),
         };
@@ -1856,12 +1910,13 @@ internal sealed partial class CustomGameplayUI
         for (int i = 0; i < quickButtons.Length; i++)
         {
             var qb = quickButtons[i];
-            var btn = _ui.CreateButton("ModeBtn_" + i, modeRow.transform, qb.Label, 11.5f,
+            Transform targetRow = i < 5 ? modeRow1.transform : modeRow2.transform;
+            var btn = _ui.CreateButton("ModeBtn_" + i, targetRow, qb.Label, 11.5f,
                 NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
                 {
                     if (w.IsTournament && IsTournamentIncompatibleMode(qb.ModeId))
                     {
-                        string blockMsg = $"锦标赛不支持「{qb.Label}」（与多人同步赛制冲突，仅支持经典/无尽/跨职业大乱斗/肉鸽词条）。";
+                        string blockMsg = $"锦标赛不支持「{qb.Label}」（与多人同步赛制冲突，仅支持经典/无尽/跨职业大乱斗/肉鸽词条/海克斯强化）。";
                         SetStatus(blockMsg, isError: true);
                         ShowToastBanner(blockMsg, isError: true);
                         return;
@@ -1904,6 +1959,13 @@ internal sealed partial class CustomGameplayUI
             NativeUguiFactory.SetLayout(btn.Root, minW: 78f, flexW: 1f, minH: 28f);
             w.QuickModeButtons.Add((qb.PresetId, qb.ModeId, qb.Label, btn));
         }
+
+        // 海克斯强化模式说明卡（仅在选中 HextechAugments 时展开）
+        w.HextechOverviewCardGo = _ui.CreateCard("HextechOverviewCard", card.transform, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 10, padV: 7, spacing: 3f);
+        w.HextechOverviewText = _ui.CreateText("HextechDesc", w.HextechOverviewCardGo.transform,
+            "海克斯强化模式：在关键天数自动触发白银 / 黄金 / 棱彩三选一强化奇遇，可叠加自选肉鸽词条与官方活动初始，计入专属「海克斯强化榜」。",
+            12.2f, NativeUguiFactory.ColCream, wrap: true);
+        w.HextechOverviewCardGo.SetActive(false);
 
         if (w.IsTournament)
         {
@@ -1991,8 +2053,60 @@ internal sealed partial class CustomGameplayUI
                 : "归属说明：带模式标签的专属参数仅在对应玩法模式下生效，非当前模式自动置灰；所有规则修改均在「下局生效」。",
             11.8f, NativeUguiFactory.ColMuted, wrap: true);
 
+        // 需求2：官方活动初始（支持多选自由杂交，最多 8 项）+ 多搭档传送门杂交开关
+        var evCard = _ui.CreateCard("OfficialEventsCard", card.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 8, spacing: 5f);
+        var evHdr = _ui.CreateHorizontalRow("EvHdr", evCard.transform, spacing: 8f);
+        w.OfficialEventsHeaderLabel = _ui.CreateText("EvTitle", evHdr.transform,
+            $"官方活动初始（多选自由杂交 · 已选 0/{MaxOfficialStartingEvents}）",
+            13f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        NativeUguiFactory.SetLayout(w.OfficialEventsHeaderLabel.gameObject, flexW: 1f, minH: 24f);
+
+        var btnClearEv = _ui.CreateButton("ClrOfficialEv", evHdr.transform, "清空已选", 12f,
+            NativeUguiFactory.ColDangerBg, new Color(0.56f, 0.16f, 0.18f, 1f), NativeUguiFactory.ColCream, () =>
+            {
+                var r = w.GetRules();
+                if (r == null) return;
+                r.EnsureCollections();
+                if (r.StartingOfficialEventIds.Count == 0) return;
+                r.StartingOfficialEventIds.Clear();
+                r.RefreshPowerFlag();
+                if (w.OnEdited != null) w.OnEdited();
+                else if (w.IsTournament) { _lobbyDirty = true; RefreshSummaryIndicators(); }
+                else MarkNormalRulesDirtyAndRefresh();
+                SyncWave23AdvancedControlsUi(w, r);
+                if (_mainScroll?.Content != null) LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+            }, borderColor: NativeUguiFactory.ColDangerBorder, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnClearEv.Root, minW: 76f, prefW: 82f, minH: 24f);
+
+        var evOptRow = _ui.CreateHorizontalRow("EvOptRow", evCard.transform, spacing: 8f);
+        w.AllowMultiplePartnerPortalsToggle = _ui.CreateToggle(
+            "TogMultiPartnerPortals",
+            evOptRow.transform,
+            "允许杂交多搭档传送门（开启后可叠加多名搭档英雄传送门与对应卡池，关闭仅按原版单搭档互斥）",
+            false,
+            v =>
+            {
+                var r = getRules();
+                if (r == null) return;
+                if (string.Equals(r.SpecialModeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
+                {
+                    w.AllowMultiplePartnerPortalsToggle?.Toggle?.SetIsOnWithoutNotify(false);
+                    ShowToastBanner("每日挑战模式使用统一官方公平规则，不可开启杂交多搭档传送门。", isError: true, seconds: 2.5f);
+                    return;
+                }
+                r.AllowMultiplePartnerPortals = v;
+                r.RefreshPowerFlag();
+                onEdited?.Invoke();
+                SyncWave23AdvancedControlsUi(w, r);
+            },
+            fontSize: 12.2f);
+        NativeUguiFactory.SetLayout(w.AllowMultiplePartnerPortalsToggle.Root, flexW: 1f, minH: 24f);
+
+        var evBox = _ui.CreateVerticalGroup("OfficialEventsBox", evCard.transform, spacing: 5f);
+        w.OfficialEventsContainer = evBox.transform;
+
         // 第四行：来自 /custom-rules/catalog 的动态肉鸽突变词条勾选区（双列卡片展示完整中文描述、积分倍率、正负与冲突组）
-        w.MutatorsHeaderLabel = _ui.CreateText("MutTitle", card.transform, "肉鸽突变词条（最多 4 条 · 同冲突组自动替换 · 点击开关）", 13f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        w.MutatorsHeaderLabel = _ui.CreateText("MutTitle", card.transform, "肉鸽突变词条（支持自由多选 · 同冲突组自动替换 · 点击开关）", 13f, NativeUguiFactory.ColGold, FontStyles.Bold);
         var mutBox = _ui.CreateVerticalGroup("MutatorsBox", card.transform, spacing: 5f);
         w.MutatorsContainer = mutBox.transform;
     }
@@ -2669,7 +2783,18 @@ internal sealed partial class CustomGameplayUI
             string mutKey = displayRules?.MutatorIds != null && displayRules.MutatorIds.Count > 0
                 ? string.Join(",", displayRules.MutatorIds)
                 : "";
-            string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}|{dockLeft}|{inRunCollapsed}|{dockOffsetYBucket}|{displayRules?.SpecialModeId}|{displayRules?.PresetId}|{mutKey}|{runDay}|{runVictories}|{_activeRunBossRushWavesCleared}|{_activeRunStartNoticeZh}|{_activeRunSeedText}|{_activeRunPinnedLineupName}|{_catalogLoaded}";
+            string hexKey = _activeRunHextechIds.Count > 0
+                ? string.Join(",", _activeRunHextechIds)
+                : "";
+            string evKey = _activeRunOpeningEventIds.Count > 0
+                ? string.Join(",", _activeRunOpeningEventIds)
+                : (displayRules?.StartingOfficialEventIds != null && displayRules.StartingOfficialEventIds.Count > 0
+                    ? string.Join(",", displayRules.StartingOfficialEventIds)
+                    : "");
+            string partnerKey = _activeRunPartnerHeroes.Count > 0
+                ? string.Join(",", _activeRunPartnerHeroes)
+                : "";
+            string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}|{dockLeft}|{inRunCollapsed}|{dockOffsetYBucket}|{displayRules?.SpecialModeId}|{displayRules?.PresetId}|{mutKey}|{hexKey}|{_activeRunHextechDetails.Count}|{_activeRunHextechStageIndex}|{evKey}|{partnerKey}|{displayRules?.AllowMultiplePartnerPortals}|{runDay}|{runVictories}|{_activeRunBossRushWavesCleared}|{_activeRunStartNoticeZh}|{_activeRunSeedText}|{_activeRunPinnedLineupName}|{_catalogLoaded}";
             if (force || !string.Equals(_lastInRunBadgeKey, key, StringComparison.Ordinal))
             {
                 _lastInRunBadgeKey = key;
@@ -3046,6 +3171,68 @@ internal sealed partial class CustomGameplayUI
             sb.Append("</color>");
         }
 
+        // 海克斯强化：展示当前海克斯阶段与已选银/金/棱彩强化明细
+        bool isHextechRun = string.Equals(displayRules.SpecialModeId, "HextechAugments", StringComparison.OrdinalIgnoreCase)
+            || _activeRunHextechDetails.Count > 0
+            || _activeRunHextechIds.Count > 0;
+        if (isHextechRun)
+        {
+            int pickedCount = Math.Max(_activeRunHextechDetails.Count, _activeRunHextechIds.Count);
+            sb.Append($"\n<color=#C4B5FD>海克斯强化（阶段 {_activeRunHextechStageIndex} · 已选 {pickedCount} 项）：</color>");
+            if (_activeRunHextechDetails.Count > 0)
+            {
+                for (int i = 0; i < _activeRunHextechDetails.Count; i++)
+                {
+                    var hx = _activeRunHextechDetails[i];
+                    if (hx == null) continue;
+                    string tierColor = string.Equals(hx.Tier, "Prismatic", StringComparison.OrdinalIgnoreCase)
+                        ? "#F0ABFC"
+                        : (string.Equals(hx.Tier, "Gold", StringComparison.OrdinalIgnoreCase) ? "#FCD34D" : "#E5E7EB");
+                    string tierTag = !string.IsNullOrWhiteSpace(hx.TierZh) ? hx.TierZh : hx.Tier;
+                    string name = !string.IsNullOrWhiteSpace(hx.NameZh) ? hx.NameZh : hx.Id;
+                    string desc = !string.IsNullOrWhiteSpace(hx.DescZh) ? $"：{Truncate(hx.DescZh, 36)}" : "";
+                    sb.Append($"\n<color={tierColor}>- [{tierTag}] {name}</color><color=#D6D3CD>{desc}</color>");
+                }
+            }
+            else if (_activeRunHextechIds.Count > 0)
+            {
+                sb.Append("\n<color=#E5E7EB>- ").Append(string.Join("、", _activeRunHextechIds)).Append("</color>");
+            }
+            else
+            {
+                sb.Append("\n<color=#D6D3CD>- 等待首个海克斯三选一奇遇触发</color>");
+            }
+        }
+
+        // 官方活动初始与杂交搭档英雄明细
+        var activeEvIds = _activeRunOpeningEventIds.Count > 0
+            ? _activeRunOpeningEventIds
+            : displayRules.StartingOfficialEventIds;
+        if (activeEvIds != null && activeEvIds.Count > 0)
+        {
+            var evNames = new List<string>(activeEvIds.Count);
+            for (int i = 0; i < activeEvIds.Count; i++)
+            {
+                string eid = activeEvIds[i];
+                if (string.IsNullOrWhiteSpace(eid)) continue;
+                var meta = FindOfficialStartingEventMetadata(eid, _catalog);
+                evNames.Add(meta != null && !string.IsNullOrWhiteSpace(meta.NameZh) ? meta.NameZh : eid);
+            }
+            if (evNames.Count > 0)
+            {
+                sb.Append($"\n<color=#93C5FD>官方活动初始（{evNames.Count}）：</color><color=#E5E7EB>{string.Join("、", evNames)}</color>");
+            }
+        }
+        if (_activeRunPartnerHeroes.Count > 0)
+        {
+            var pNames = new List<string>(_activeRunPartnerHeroes.Count);
+            for (int i = 0; i < _activeRunPartnerHeroes.Count; i++)
+            {
+                pNames.Add(FormatHeroZh(_activeRunPartnerHeroes[i]));
+            }
+            sb.Append($"\n<color=#A7F3D0>杂交搭档英雄：</color><color=#E5E7EB>{string.Join("、", pNames)}</color>");
+        }
+
         // 生效词条明细：逐条展示中文名、积分倍率与完整中文效果（血色黑市特别醒目标红提示扣血代价）
         if (displayRules.MutatorIds.Count > 0)
         {
@@ -3174,6 +3361,11 @@ internal sealed partial class CustomGameplayUI
             else if (string.Equals(specialMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
             {
                 _inRunBadgeText.text = "每\n日\n挑战";
+            }
+            else if (string.Equals(specialMode, "HextechAugments", StringComparison.OrdinalIgnoreCase))
+            {
+                int hexCnt = Math.Max(_activeRunHextechDetails.Count, _activeRunHextechIds.Count);
+                _inRunBadgeText.text = hexCnt > 0 ? $"海\n克\n{hexCnt}强" : "海\n克\n斯";
             }
             else if (mutCount > 0)
             {
@@ -3520,7 +3712,8 @@ internal sealed partial class CustomGameplayUI
         bool hasActiveRun = GameInspector.ReadHasActiveRunFlag();
         string curHero = DetectCurrentHero();
         int chestCount = GameDriver.ReadClientBundledChestCount();
-        string key = $"{hasActiveRun}|{curHero}|{chestCount}|{_isBusy}";
+        bool fastChestOn = BazaarLauncherPlugin.FastChestOpening?.Value == true;
+        string key = $"{hasActiveRun}|{curHero}|{chestCount}|{fastChestOn}|{_isBusy}";
         if (string.Equals(_lastToolboxKey, key, StringComparison.Ordinal)) return;
         _lastToolboxKey = key;
 
@@ -3529,6 +3722,20 @@ internal sealed partial class CustomGameplayUI
         _toolboxRunBadgeText.color = hasActiveRun ? new Color(0.92f, 0.72f, 1.0f, 1f) : NativeUguiFactory.ColEmeraldText;
         _toolboxRunBadgeText.text = hasActiveRun ? "[进行中] 已有对局（原生切英雄已隐藏）" : "[空闲] 主菜单空闲（可随时切英雄/换装/开箱）";
         _toolboxConcedeRow.SetActive(hasActiveRun);
+
+        if (_toolboxFastToggleBtn != null)
+        {
+            _toolboxFastToggleBtn.Label.text = fastChestOn ? "极速开箱：开（8x+全开）" : "极速开箱：关（原版）";
+            StyleSelectableChip(_toolboxFastToggleBtn, fastChestOn);
+        }
+        if (_toolboxFastOpen10Btn != null)
+        {
+            _toolboxFastOpen10Btn.Label.text = chestCount > 0 && chestCount < 10 ? $"极速开 {chestCount} 箱" : "极速开10箱";
+        }
+        if (_toolboxFastOpenAllBtn != null)
+        {
+            _toolboxFastOpenAllBtn.Label.text = chestCount > 0 ? $"一键全开 ({chestCount} 箱)" : "一键全开（汇总）";
+        }
 
         foreach (var (heroKey, btn) in _toolboxHeroBtns)
         {
@@ -3541,7 +3748,12 @@ internal sealed partial class CustomGameplayUI
         }
         foreach (var b in _toolboxActionBtns)
         {
-            b.Button.interactable = !_isBusy;
+            bool canInteract = !_isBusy;
+            if (canInteract && (b == _toolboxFastOpen10Btn || b == _toolboxFastOpenAllBtn) && chestCount == 0)
+            {
+                canInteract = false;
+            }
+            b.Button.interactable = canInteract;
         }
     }
 
@@ -4076,11 +4288,44 @@ internal sealed partial class CustomGameplayUI
         w.BossRushPvpToggle?.Toggle?.SetIsOnWithoutNotify(rules.BossRushIncludeMilestonePvp);
         w.SandboxRerollToggle?.Toggle?.SetIsOnWithoutNotify(rules.SandboxFreeInfiniteReroll);
         w.SandboxZeroPriceToggle?.Toggle?.SetIsOnWithoutNotify(rules.SandboxZeroShopPrice);
+        w.AllowMultiplePartnerPortalsToggle?.Toggle?.SetIsOnWithoutNotify(rules.AllowMultiplePartnerPortals);
 
         bool isEndlessMode = string.Equals(curMode, "EndlessTower", StringComparison.OrdinalIgnoreCase);
         bool isCrossHeroMode = string.Equals(curMode, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase);
         bool isBossRushMode = string.Equals(curMode, "BossRush", StringComparison.OrdinalIgnoreCase);
         bool isSandboxMode = string.Equals(curMode, "SandboxLab", StringComparison.OrdinalIgnoreCase);
+        bool isHextechMode = string.Equals(curMode, "HextechAugments", StringComparison.OrdinalIgnoreCase);
+        bool isDailyMode = string.Equals(curMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase);
+
+        if (w.AllowMultiplePartnerPortalsToggle?.Toggle != null)
+        {
+            w.AllowMultiplePartnerPortalsToggle.Toggle.interactable = !isDailyMode;
+            if (isDailyMode)
+            {
+                w.AllowMultiplePartnerPortalsToggle.Toggle.SetIsOnWithoutNotify(false);
+            }
+            if (w.AllowMultiplePartnerPortalsToggle.Label != null)
+            {
+                w.AllowMultiplePartnerPortalsToggle.Label.color = isDailyMode
+                    ? NativeUguiFactory.ColMuted
+                    : NativeUguiFactory.ColCream;
+            }
+        }
+
+        if (w.HextechOverviewCardGo != null)
+        {
+            if (w.HextechOverviewCardGo.activeSelf != isHextechMode)
+            {
+                w.HextechOverviewCardGo.SetActive(isHextechMode);
+                layoutChanged = true;
+            }
+            if (isHextechMode && w.HextechOverviewText != null)
+            {
+                int poolCnt = _catalog?.HextechAugments?.Count ?? 0;
+                string poolInfo = poolCnt > 0 ? $"当前强化池共 {poolCnt} 枚白银/黄金/棱彩海克斯" : "包含白银/黄金/棱彩多阶段三选一强化";
+                w.HextechOverviewText.text = $"海克斯强化模式已选：{poolInfo}，可叠加自选肉鸽词条与官方活动初始，计入专属「海克斯强化榜」（独立于标准镜像池）。";
+            }
+        }
 
         ApplyModeScopedControlState(w.EndlessMaxDayCellGo, isEndlessMode, w.EndlessMaxDayCellLabel, "[仅无尽] 无尽最大天", "[仅无尽·未激活] 无尽最大天");
         ApplyModeScopedControlState(w.CrossHeroBiasCellGo, isCrossHeroMode, w.CrossHeroBiasCellLabel, "[仅跨职业] 本职业权重", "[仅跨职业·未激活] 本职业权重");
@@ -4089,7 +4334,118 @@ internal sealed partial class CustomGameplayUI
         ApplyModeScopedControlState(w.SandboxRerollToggle?.Root, isSandboxMode, w.SandboxRerollToggle?.Label, "[仅沙盒] 免费无限刷新", "[仅沙盒·未激活] 免费无限刷新");
         ApplyModeScopedControlState(w.SandboxZeroPriceToggle?.Root, isSandboxMode, w.SandboxZeroPriceToggle?.Label, "[仅沙盒] 0金商店", "[仅沙盒·未激活] 0金商店");
 
-        // 4. 同步动态肉鸽突变词条卡片（含完整中文 DescZh、积分倍率、正负倾向、冲突组标签与 4 条上限提示）
+        // 3b. 同步官方活动初始（多选杂交，最多 8 项）
+        var evList = _catalog?.OfficialStartingEvents;
+        int evCount = rules.StartingOfficialEventIds.Count;
+        if (w.OfficialEventsHeaderLabel != null)
+        {
+            string dailyTip = isDailyMode ? "（提示：每日挑战模式将清空自定义官方活动初始）" : "";
+            string hybridTip = rules.AllowMultiplePartnerPortals ? " · 多搭档传送门已开" : "";
+            w.OfficialEventsHeaderLabel.text =
+                $"官方活动初始（多选自由杂交 · 已选 {evCount}/{MaxOfficialStartingEvents}{hybridTip}）{dailyTip}";
+        }
+        if (w.OfficialEventsContainer != null)
+        {
+            string evFp = $"{_catalogLoaded}|{evList?.Count ?? 0}|{isDailyMode}|{string.Join(",", rules.StartingOfficialEventIds)}";
+            if (!string.Equals(evFp, w.BuiltOfficialEventsFingerprint, StringComparison.Ordinal))
+            {
+                w.BuiltOfficialEventsFingerprint = evFp;
+                layoutChanged = true;
+                ClearChildren(w.OfficialEventsContainer);
+                if (evList == null || evList.Count == 0)
+                {
+                    _ui.CreateText("EvEmpty", w.OfficialEventsContainer,
+                        "等待服务端规则目录（/custom-rules/catalog）下发官方活动初始清单后即可自由勾选杂交。",
+                        12f, NativeUguiFactory.ColMuted, wrap: true);
+                }
+                else
+                {
+                    var validEvents = new List<OfficialStartingEventCatalogItem>(evList.Count);
+                    for (int i = 0; i < evList.Count; i++)
+                    {
+                        if (evList[i] != null && !string.IsNullOrWhiteSpace(evList[i].Id))
+                            validEvents.Add(evList[i]);
+                    }
+                    bool reachedEvCap = rules.StartingOfficialEventIds.Count >= MaxOfficialStartingEvents;
+                    GameObject evRow = null;
+                    for (int i = 0; i < validEvents.Count; i++)
+                    {
+                        if (i % 2 == 0)
+                        {
+                            evRow = _ui.CreateHorizontalRow("EvRow_" + (i / 2), w.OfficialEventsContainer, spacing: 6f);
+                        }
+                        var ev = validEvents[i];
+                        bool selected = rules.StartingOfficialEventIds.Exists(id => string.Equals(id, ev.Id, StringComparison.OrdinalIgnoreCase));
+                        bool blocked = isDailyMode || (!selected && reachedEvCap);
+                        string catZh = !string.IsNullOrWhiteSpace(ev.CategoryZh)
+                            ? ev.CategoryZh
+                            : (string.Equals(ev.Category, "seasonal", StringComparison.OrdinalIgnoreCase) ? "赛季活动"
+                                : (string.Equals(ev.Category, "rare_event", StringComparison.OrdinalIgnoreCase) ? "稀有事件" : "开局事件"));
+                        string catColor = string.Equals(ev.Category, "seasonal", StringComparison.OrdinalIgnoreCase)
+                            ? "#FCD34D"
+                            : (string.Equals(ev.Category, "rare_event", StringComparison.OrdinalIgnoreCase) ? "#C4B5FD" : "#93C5FD");
+                        string nameZh = !string.IsNullOrWhiteSpace(ev.NameZh) ? ev.NameZh : ev.Id;
+                        string descZh = !string.IsNullOrWhiteSpace(ev.DescZh) ? ev.DescZh : "（官方开局初始活动效果）";
+                        string selMark = selected ? "[已选] " : "";
+                        string descCol = selected ? "#F5EFE4" : (blocked ? "#7F7A74" : "#C4BCB0");
+                        string btnText = $"{selMark}<b>{nameZh}</b>  <color={catColor}>[{catZh}]</color>\n<size=11.2><color={descCol}>{descZh}</color></size>";
+
+                        Color bgCol = selected ? NativeUguiFactory.ColGoldBtn
+                            : (blocked ? NativeUguiFactory.ColBtnDisabled : NativeUguiFactory.ColCardBg);
+                        Color hoverCol = selected ? NativeUguiFactory.ColGoldBtnHover
+                            : (blocked ? NativeUguiFactory.ColBtnDisabled : NativeUguiFactory.ColBtnHover);
+                        Color borderCol = selected ? NativeUguiFactory.ColGold : new Color(0.42f, 0.36f, 0.24f, 0.72f);
+                        Color txtCol = selected ? Color.white : (blocked ? new Color(0.55f, 0.54f, 0.56f, 1f) : NativeUguiFactory.ColCream);
+
+                        var capturedEv = ev;
+                        var btn = _ui.CreateButton("OffEv_" + ev.Id, evRow.transform, btnText, 12.2f,
+                            bgCol, hoverCol, txtCol, () =>
+                            {
+                                var r = w.GetRules();
+                                if (r == null) return;
+                                if (string.Equals(r.SpecialModeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    ShowToastBanner("每日挑战模式禁止携带自定义官方活动初始，请先切换其他模式。", isError: true);
+                                    return;
+                                }
+                                r.EnsureCollections();
+                                int idx = r.StartingOfficialEventIds.FindIndex(id => string.Equals(id, capturedEv.Id, StringComparison.OrdinalIgnoreCase));
+                                if (idx >= 0)
+                                {
+                                    r.StartingOfficialEventIds.RemoveAt(idx);
+                                }
+                                else
+                                {
+                                    if (r.StartingOfficialEventIds.Count >= MaxOfficialStartingEvents)
+                                    {
+                                        string capMsg = $"最多只能同时选择 {MaxOfficialStartingEvents} 项官方活动初始，请先取消一项后再选。";
+                                        SetStatus(capMsg, isError: true);
+                                        ShowToastBanner(capMsg, isError: true);
+                                        return;
+                                    }
+                                    r.StartingOfficialEventIds.Add(capturedEv.Id);
+                                }
+                                r.RefreshPowerFlag();
+                                if (w.OnEdited != null) w.OnEdited();
+                                else if (w.IsTournament) { _lobbyDirty = true; RefreshSummaryIndicators(); }
+                                else MarkNormalRulesDirtyAndRefresh();
+                                SyncWave23AdvancedControlsUi(w, r);
+                                if (_mainScroll?.Content != null) LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+                            }, borderColor: borderCol, align: TextAlignmentOptions.TopLeft, padH: 9, padV: 5);
+                        NativeUguiFactory.SetLayout(btn.Root, minW: 260f, flexW: 1f, minH: 54f, prefH: 58f);
+                    }
+                    if (validEvents.Count % 2 == 1 && evRow != null)
+                    {
+                        var spacer = new GameObject("EvSpacer", typeof(RectTransform));
+                        spacer.transform.SetParent(evRow.transform, false);
+                        NativeUguiFactory.SetLayout(spacer, minW: 260f, flexW: 1f, minH: 54f);
+                    }
+                }
+            }
+        }
+
+        // 4. 同步动态肉鸽突变词条卡片（遵循服务端 catalog.maxMutators 动态上限，默认 16，彻底解除旧 4 条限制）
+        int maxMutators = ResolveMaxSelectedMutators(_catalog);
         var mutList = (_catalog?.Mutators != null && _catalog.Mutators.Count > 0)
             ? _catalog.Mutators
             : FallbackOfficialMutators;
@@ -4105,18 +4461,18 @@ internal sealed partial class CustomGameplayUI
             || string.Equals(curMode, "SandboxLab", StringComparison.OrdinalIgnoreCase);
         if (w.MutatorsHeaderLabel != null)
         {
-            string capTip = rules.MutatorIds.Count >= MaxSelectedMutators
+            string capTip = rules.MutatorIds.Count >= maxMutators
                 ? " · 已达上限，请先取消一项再改选"
                 : " · 同冲突组自动替换";
             string ignoreTip = modeIgnoresSelfMutators
                 ? "（提示：当前所选模式不使用自选词条）"
                 : string.Empty;
             w.MutatorsHeaderLabel.text =
-                $"肉鸽突变词条（已选 {rules.MutatorIds.Count}/{MaxSelectedMutators} · 词条倍率合计 {FormatMutatorScoreDelta(totalDelta)}{capTip}）{ignoreTip}";
+                $"肉鸽突变词条（已选 {rules.MutatorIds.Count}/{maxMutators} · 词条倍率合计 {FormatMutatorScoreDelta(totalDelta)}{capTip}）{ignoreTip}";
         }
 
         if (w.MutatorsContainer == null) return layoutChanged;
-        string fp = $"{_catalogLoaded}|{mutList.Count}|{curMode}|{string.Join(",", rules.MutatorIds)}";
+        string fp = $"{_catalogLoaded}|{mutList.Count}|{maxMutators}|{curMode}|{string.Join(",", rules.MutatorIds)}";
         if (string.Equals(fp, w.BuiltMutatorsFingerprint, StringComparison.Ordinal)) return layoutChanged;
         w.BuiltMutatorsFingerprint = fp;
 
@@ -4134,7 +4490,7 @@ internal sealed partial class CustomGameplayUI
                 validMutators.Add(mutList[i]);
         }
 
-        bool reachedCap = rules.MutatorIds.Count >= MaxSelectedMutators;
+        bool reachedCap = rules.MutatorIds.Count >= maxMutators;
         GameObject curRow = null;
         for (int i = 0; i < validMutators.Count; i++)
         {
@@ -4207,9 +4563,10 @@ internal sealed partial class CustomGameplayUI
                             }
                         }
 
-                        if (r.MutatorIds.Count >= MaxSelectedMutators)
+                        int liveCap = ResolveMaxSelectedMutators(_catalog);
+                        if (r.MutatorIds.Count >= liveCap)
                         {
-                            string capMsg = $"最多只能同时启用 {MaxSelectedMutators} 条肉鸽词条，请先取消一项后再选。";
+                            string capMsg = $"最多只能同时启用 {liveCap} 条肉鸽词条，请先取消一项后再选。";
                             SetStatus(capMsg, isError: true);
                             ShowToastBanner(capMsg, isError: true);
                             return;

@@ -35,7 +35,7 @@ public static class LeaderboardEndpoints
             {
                 return Results.Json(new
                 {
-                    error = $"不支持的排行榜模式 '{mode}'。可选模式：endless、daily、boss_rush、mutator、cross_hero、tournament、ranked。",
+                    error = $"不支持的排行榜模式 '{mode}'。可选模式：endless、daily、boss_rush、mutator、hextech、cross_hero、tournament、ranked。",
                     code = "UNSUPPORTED_LEADERBOARD_MODE",
                 }, CamelJson, statusCode: 400);
             }
@@ -186,6 +186,13 @@ public static class LeaderboardEndpoints
             case "mutator:all":
                 displayNameZh = "肉鸽突变词条挑战榜";
                 return "mutator:all";
+
+            case "hextech":
+            case "hextech_augments":
+            case "hextechaugments":
+            case "hextech:all":
+                displayNameZh = "海克斯强化排行榜";
+                return "hextech:all";
 
             case "cross_hero":
             case "cross_hero:all":

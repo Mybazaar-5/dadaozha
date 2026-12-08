@@ -161,7 +161,10 @@ public sealed class CardPool
     public const string PedestalTheArtistId = "49717d0f-71de-4291-8af6-d9c41ad3f438";
 
     /// <summary>
-    /// 仅属 Lv10 / Lv19 升级里程碑或 Fates 复活选项的 12 座定向附魔祭坛（严禁在常规小时右槽随机刷出）。
+    /// 12 座 Always 野外定向附魔祭坛 GUID（9 座钻石 + 3 座传奇，均遵守 IsSingleSpawn = true）：
+    /// Day 1–9 禁止入常规白昼池，并永久禁止经 Aerodrome / Mysterious Portal 等动态遭遇池前期偷跑；
+    /// Day 10+ 经 OfficialEncounterSchedule 放行进入常规中槽基座池（MiddlePedestal）。
+    /// （保留原公开符号名以维持向后兼容。）
     /// </summary>
     public static readonly IReadOnlySet<string> NonHourlyMilestoneEnchantPedestalIds =
         new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -180,6 +183,9 @@ public sealed class CardPool
             "e36bfb52-5c63-4f59-815d-912af7917620", // Burning Caldera
         };
 
+    /// <summary>语义清晰的别名：指向 12 座 Day 10+ 野外 Always 定向附魔祭坛 GUID 集合。</summary>
+    public static IReadOnlySet<string> WildDay10EnchantPedestalIds => NonHourlyMilestoneEnchantPedestalIds;
+
     private static readonly IReadOnlySet<string> NonHourlyMilestoneEnchantPedestalNames =
         new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -195,6 +201,15 @@ public sealed class CardPool
             "Arcane Abyss",
             "Sanguine Valley",
             "Yetarian Tomb",
+        };
+
+    /// <summary>DB 中仅存在 (Level Up) / 里程碑升级版的定向附魔祭坛（无野外 Always 版本，严禁入常规中槽）。</summary>
+    private static readonly IReadOnlySet<string> LevelUpOnlyEnchantPedestalNames =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Languid Dunes",
+            "Tranquil Spring",
+            "Frozen Tomb",
         };
 
     /// <summary>
@@ -456,10 +471,16 @@ public sealed class CardPool
         IReadOnlyDictionary<string, CustomCardVisualBinding>? visualBindings)
         => ReferenceEquals(_lastAppliedRepo, repo) && ReferenceEquals(_lastAppliedVisualBindings, visualBindings);
 
-    /// <summary>解析自定义卡或内置缺失白名单官方子卡对应的合法原版视觉载体 GUID；若本身即为原版 GUID 则原样返回。</summary>
+    /// <summary>解析自定义卡、内置系统海克斯卡（sys_hextech:*）或内置缺失白名单官方子卡对应的合法原版视觉载体 GUID；若本身即为原版 GUID 则原样返回。</summary>
     public string ResolveSafeWireTemplateId(string? templateId)
     {
         if (string.IsNullOrWhiteSpace(templateId)) return string.Empty;
+        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(templateId, out var hexId) &&
+            HextechAugmentCatalog.TryGet(hexId) is { } hexMeta &&
+            !string.IsNullOrWhiteSpace(hexMeta.BaseVisualTemplateId))
+        {
+            return hexMeta.BaseVisualTemplateId;
+        }
         var snap = _snap;
         if (snap.CustomToBaseVisualId.TryGetValue(templateId, out var baseId) && !string.IsNullOrWhiteSpace(baseId))
             return baseId;
@@ -1308,15 +1329,14 @@ public sealed class CardPool
             return true;
         }
 
-        // V13.1 问题 #2：彻底剔除 8 个 Partner Portal - Forja 子基座与 12 座 Lv10/Lv19/Fates 定向附魔祭坛，
-        // 使常规白昼小时 PedestalEncounter 仅保留官方 4 座地图基座（B1&B2 / Sterling / Forja / The Artist）。
+        // 剔除 8 个 Partner Portal - Forja 子基座与仅限升级的定向附魔祭坛（Languid Dunes / Tranquil Spring / Frozen Tomb 及全部带 (Level Up) 的 GuidOnly 祭坛）；
+        // 12 座不带 (Level Up) 的 Always 野外定向附魔祭坛不再在此一刀切拦截，改为交由 OfficialEncounterSchedule 严格按 Day 10+ 放行进入中槽基座池，
+        // 同时仍保留在 IsExcludedFromDynamicEncounterPool 中严防经 Aerodrome / Mysterious Portal 前期偷跑。
         if (string.Equals(t.Type, "PedestalEncounter", StringComparison.OrdinalIgnoreCase))
         {
             if (name.StartsWith("Partner Portal - Forja", StringComparison.OrdinalIgnoreCase))
                 return true;
-            if (!string.IsNullOrWhiteSpace(t.Id) && NonHourlyMilestoneEnchantPedestalIds.Contains(t.Id))
-                return true;
-            if (NonHourlyMilestoneEnchantPedestalNames.Contains(name))
+            if (LevelUpOnlyEnchantPedestalNames.Contains(name))
                 return true;
         }
 
@@ -1362,7 +1382,8 @@ public sealed class CardPool
             || name.Contains("Greenheart", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("Trophy Hunt", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("Partner Portal - Forja", StringComparison.OrdinalIgnoreCase)
-            || NonHourlyMilestoneEnchantPedestalNames.Contains(name);
+            || NonHourlyMilestoneEnchantPedestalNames.Contains(name)
+            || LevelUpOnlyEnchantPedestalNames.Contains(name);
     }
 
     /// <summary>
@@ -1776,7 +1797,8 @@ public sealed class CardPool
         IReadOnlyDictionary<string, CardTier>? ownedMaxTiers,
         Func<string, ulong>? archetypeResolver,
         CustomRunRuleSet? rules = null,
-        Random? rngOverride = null)
+        Random? rngOverride = null,
+        IReadOnlySet<string>? excludedTemplateIds = null)
     {
         bool isCrossHero = rules?.SpecialModeId == ESpecialModeId.CrossHeroMayhem;
         IReadOnlyList<CardTemplate> ownHeroPool = ShopItemsSnapshot(hero);
@@ -1866,6 +1888,7 @@ public sealed class CardPool
                 CardTier rolledCoreTier = TierHelper.ParseTier(tier);
                 var candidates = activePool
                     .Where(c => !used.Contains(c.Id)
+                             && (excludedTemplateIds == null || !excludedTemplateIds.Contains(c.Id))
                              && TierOrder(c.StartingTier) <= tierOrder
                              && c.TierAttributes.ContainsKey(tier)
                              && !HasExplicitZeroOrNegativeBuyPrice(c, tier)
@@ -1875,6 +1898,7 @@ public sealed class CardPool
                 {
                     candidates = fallbackPool
                         .Where(c => !used.Contains(c.Id)
+                                 && (excludedTemplateIds == null || !excludedTemplateIds.Contains(c.Id))
                                  && TierOrder(c.StartingTier) <= tierOrder
                                  && c.TierAttributes.ContainsKey(tier)
                                  && !HasExplicitZeroOrNegativeBuyPrice(c, tier)
@@ -2225,10 +2249,20 @@ public sealed class GuidOnlyHourlyEncounterCatalog
 
     private static readonly string[] TierOrder = ["Bronze", "Silver", "Gold", "Diamond", "Legendary"];
 
+    private sealed record OverlappingTieredSuiteSlice(
+        string BaseName,
+        GuidOnlyEncounterRole Role,
+        CardPool.CardTemplate[] LegalVariants);
+
+    private sealed record PrecomputedDayResolution(
+        List<(CardPool.CardTemplate Card, GuidOnlyEncounterRole Role, bool ExemptFromMaxDayTier)> FixedEntries,
+        List<OverlappingTieredSuiteSlice> OverlappingSuites);
+
     public IReadOnlyList<TieredSuite> TieredSuites { get; }
     public IReadOnlyList<DayRangeSuite> DayRangeSuites { get; }
     public IReadOnlyList<StandaloneEntry> StandaloneEntries { get; }
     private readonly ConcurrentDictionary<(string Hero, int Day), List<(CardPool.CardTemplate Card, GuidOnlyEncounterRole Role, bool ExemptFromMaxDayTier)>> _resolveCache = new();
+    private readonly ConcurrentDictionary<(string Hero, int Day), PrecomputedDayResolution> _eligibleDayCache = new();
 
     public int TotalSuiteCount => TieredSuites.Count + DayRangeSuites.Count;
     public int TotalSuiteCardCount =>
@@ -2351,7 +2385,7 @@ public sealed class GuidOnlyHourlyEncounterCatalog
     }
 
     /// <summary>
-    /// 按当前英雄与有效天数投影出当日匹配的 GuidOnly 候选遭遇（每套按阶事件至多投影最匹配的 1 个单阶版本，绝不重复堆叠）。
+    /// 按当前英雄与有效天数投影出当日匹配的 GuidOnly 候选遭遇（无 RNG 向后兼容重载：每套按阶事件确定性投影 1 个主品阶版本，绝不重复堆叠）。
     /// </summary>
     public List<(CardPool.CardTemplate Card, GuidOnlyEncounterRole Role, bool ExemptFromMaxDayTier)> ResolveForHeroAndDay(
         string hero,
@@ -2360,6 +2394,208 @@ public sealed class GuidOnlyHourlyEncounterCatalog
         var key = ((hero ?? string.Empty).ToUpperInvariant(), effectiveDay);
         var cached = _resolveCache.GetOrAdd(key, _ => ComputeResolveForHeroAndDay(hero ?? string.Empty, effectiveDay));
         return new List<(CardPool.CardTemplate, GuidOnlyEncounterRole, bool)>(cached);
+    }
+
+    /// <summary>
+    /// P2 重载：按当前英雄、有效天数与确定性随机数流投影当日匹配的 GuidOnly 候选遭遇。
+    /// 每套右槽多阶免费物品仍严格只产出【唯一 1 张】变体（绝不重复堆叠权重）；
+    /// 当套组在当天存在 ≥2 个合法相邻品阶变体（如 Day 2 铜/银、Day 5–6 银/金、Day 8–10+ 金/钻）时，
+    /// 由 <see cref="OfficialEncounterSchedule.PickRightFreeTierVariant"/> 结合品阶过渡曲线与 <paramref name="tierChancesByDay"/> 按概率选出本小时变体。
+    /// 当 <paramref name="rng"/> 为 null 时退回无 RNG 向后兼容重载。
+    /// </summary>
+    public List<(CardPool.CardTemplate Card, GuidOnlyEncounterRole Role, bool ExemptFromMaxDayTier)> ResolveForHeroAndDay(
+        string hero,
+        int effectiveDay,
+        Random? rng,
+        IReadOnlyList<(double Bronze, double Silver, double Gold, double Diamond)>? tierChancesByDay = null)
+    {
+        if (rng == null)
+            return ResolveForHeroAndDay(hero, effectiveDay);
+
+        var pre = GetPrecomputedDayResolution(hero ?? string.Empty, effectiveDay);
+        var results = new List<(CardPool.CardTemplate, GuidOnlyEncounterRole, bool)>(
+            pre.FixedEntries.Count + pre.OverlappingSuites.Count);
+        results.AddRange(pre.FixedEntries);
+
+        if (pre.OverlappingSuites.Count > 0)
+        {
+            var seenIds = new HashSet<string>(pre.FixedEntries.Count + pre.OverlappingSuites.Count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < pre.FixedEntries.Count; i++)
+                seenIds.Add(pre.FixedEntries[i].Card.Id);
+
+            for (int i = 0; i < pre.OverlappingSuites.Count; i++)
+            {
+                var slice = pre.OverlappingSuites[i];
+                var picked = OfficialEncounterSchedule.PickRightFreeTierVariant(
+                    slice.BaseName,
+                    slice.LegalVariants,
+                    effectiveDay,
+                    rng,
+                    tierChancesByDay);
+                if (seenIds.Add(picked.Id))
+                    results.Add((picked, slice.Role, true));
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// 返回指定英雄与天数下可能出现的所有合法 GuidOnly 候选遭遇（含重叠天全部相邻品阶变体），
+    /// 供 <c>EventSeedFinderService</c> 推导完整可行性目录与天数窗（绝不用于直接塞池抽签）。
+    /// </summary>
+    public List<(CardPool.CardTemplate Card, GuidOnlyEncounterRole Role, bool ExemptFromMaxDayTier)> ResolveAllEligibleForHeroAndDay(
+        string hero,
+        int effectiveDay)
+    {
+        var pre = GetPrecomputedDayResolution(hero ?? string.Empty, effectiveDay);
+        var results = new List<(CardPool.CardTemplate, GuidOnlyEncounterRole, bool)>(
+            pre.FixedEntries.Count + pre.OverlappingSuites.Count * 2);
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < pre.FixedEntries.Count; i++)
+        {
+            var item = pre.FixedEntries[i];
+            if (seenIds.Add(item.Card.Id))
+                results.Add(item);
+        }
+
+        for (int i = 0; i < pre.OverlappingSuites.Count; i++)
+        {
+            var slice = pre.OverlappingSuites[i];
+            for (int j = 0; j < slice.LegalVariants.Length; j++)
+            {
+                var v = slice.LegalVariants[j];
+                if (seenIds.Add(v.Id))
+                    results.Add((v, slice.Role, true));
+            }
+        }
+
+        return results;
+    }
+
+    private PrecomputedDayResolution GetPrecomputedDayResolution(string hero, int effectiveDay)
+    {
+        var key = (hero.ToUpperInvariant(), effectiveDay);
+        return _eligibleDayCache.GetOrAdd(key, _ => ComputePrecomputedDayResolution(hero, effectiveDay));
+    }
+
+    private PrecomputedDayResolution ComputePrecomputedDayResolution(string hero, int effectiveDay)
+    {
+        var fixedEntries = new List<(CardPool.CardTemplate, GuidOnlyEncounterRole, bool)>();
+        var overlappingSuites = new List<OverlappingTieredSuiteSlice>();
+        var seenFixedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        static bool MatchesHero(CardPool.CardTemplate c, string h)
+            => c.Heroes.Contains(h, StringComparer.OrdinalIgnoreCase)
+            || c.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase);
+
+        // 1. 右槽多阶免费物品遭遇：按官服分阶窗口收集当天全部合法相邻品阶变体
+        foreach (var suite in TieredSuites)
+        {
+            var legal = new List<CardPool.CardTemplate>(4);
+            for (int tIdx = 0; tIdx < TierOrder.Length; tIdx++)
+            {
+                string tierName = TierOrder[tIdx];
+                if (suite.VariantsByTier.TryGetValue(tierName, out var cand) &&
+                    MatchesHero(cand, hero) &&
+                    OfficialEncounterSchedule.IsRightFreeTierAllowedOnDay(suite.BaseName, tierName, effectiveDay) &&
+                    OfficialEncounterSchedule.IsWithinWindow(cand, effectiveDay, hour: 1, hero))
+                {
+                    legal.Add(cand);
+                }
+            }
+
+            if (legal.Count == 1)
+            {
+                if (seenFixedIds.Add(legal[0].Id))
+                    fixedEntries.Add((legal[0], suite.Role, true));
+            }
+            else if (legal.Count >= 2)
+            {
+                overlappingSuites.Add(new OverlappingTieredSuiteSlice(suite.BaseName, suite.Role, legal.ToArray()));
+            }
+            else
+            {
+                // 兜底：若为非标准自定义套组（如仅含 Legendary 变体），沿用确定性主阶回退
+                var fallback = PickCanonicalTieredVariant(suite, hero, effectiveDay);
+                if (fallback != null && seenFixedIds.Add(fallback.Id))
+                    fixedEntries.Add((fallback, suite.Role, true));
+            }
+        }
+
+        // 2. 分天拆分白昼奇遇（Invest in Yourself / Deadly Duel / Epic Battle）：严格按 (MinDay..MaxDay) 精确匹配
+        foreach (var suite in DayRangeSuites)
+        {
+            foreach (var v in suite.Variants)
+            {
+                if (effectiveDay >= v.MinDay && effectiveDay <= v.MaxDay && MatchesHero(v.Card, hero))
+                {
+                    if (seenFixedIds.Add(v.Card.Id))
+                        fixedEntries.Add((v.Card, suite.Role, true));
+                }
+            }
+        }
+
+        // 3. 独立有效特殊事件（含 Advanced Training / Borrow (Day 1-2) / Mystery Box / Study / Snack Time / Rest 等）
+        foreach (var entry in StandaloneEntries)
+        {
+            if (effectiveDay < entry.MinDay || effectiveDay > entry.MaxDay)
+                continue;
+            if (!MatchesHero(entry.Card, hero))
+                continue;
+            if (seenFixedIds.Add(entry.Card.Id))
+                fixedEntries.Add((entry.Card, entry.Role, entry.ExemptFromMaxDayTier));
+        }
+
+        return new PrecomputedDayResolution(fixedEntries, overlappingSuites);
+    }
+
+    private static CardPool.CardTemplate? PickCanonicalTieredVariant(TieredSuite suite, string hero, int effectiveDay)
+    {
+        static bool MatchesHero(CardPool.CardTemplate c, string h)
+            => c.Heroes.Contains(h, StringComparer.OrdinalIgnoreCase)
+            || c.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase);
+
+        bool silverStartsDay1 = OfficialEncounterSchedule.IsSilverDay1RightFreeSuite(suite.BaseName);
+        int targetTierIdx = silverStartsDay1
+            ? effectiveDay switch
+            {
+                <= 4 => 1, // Silver (Days 1–5 实测)
+                <= 7 => 2, // Gold   (Days 5–10+ 实测)
+                _ => 3,    // Diamond (Days 8–10+ 实测)
+            }
+            : effectiveDay switch
+            {
+                <= 2 => 0, // Bronze (Days 1–2 实测)
+                <= 5 => 1, // Silver (Days 2–6 实测)
+                <= 8 => 2, // Gold   (Days 6–10+ 实测)
+                _ => 3,    // Diamond (Days 9–10+ 实测)
+            };
+
+        for (int tIdx = targetTierIdx; tIdx >= 0; tIdx--)
+        {
+            if (suite.VariantsByTier.TryGetValue(TierOrder[tIdx], out var cand) &&
+                MatchesHero(cand, hero) &&
+                OfficialEncounterSchedule.IsWithinWindow(cand, effectiveDay, hour: 1, hero))
+            {
+                return cand;
+            }
+        }
+
+        for (int tIdx = targetTierIdx + 1; tIdx < TierOrder.Length; tIdx++)
+        {
+            if (suite.VariantsByTier.TryGetValue(TierOrder[tIdx], out var cand) &&
+                MatchesHero(cand, hero) &&
+                OfficialEncounterSchedule.IsWithinWindow(cand, effectiveDay, hour: 1, hero))
+            {
+                if (tIdx <= targetTierIdx + 1)
+                    return cand;
+                break;
+            }
+        }
+
+        return null;
     }
 
     private List<(CardPool.CardTemplate Card, GuidOnlyEncounterRole Role, bool ExemptFromMaxDayTier)> ComputeResolveForHeroAndDay(
@@ -2374,55 +2610,12 @@ public sealed class GuidOnlyHourlyEncounterCatalog
             || c.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase);
 
         // 1. 按阶拆分常规白昼右槽免费物品遭遇（Patch 16.0 Right Side Options）：
-        //    按 BazaarDB Patch 20.2 实测分阶窗口精准投射唯一最匹配品阶版本，并豁免中槽 maxDayTier 误杀。
+        //    无 RNG 重载保持确定性投射唯一主品阶版本，并豁免中槽 maxDayTier 误杀。
         foreach (var suite in TieredSuites)
         {
-            bool silverStartsDay1 = OfficialEncounterSchedule.IsSilverDay1RightFreeSuite(suite.BaseName);
-            int targetTierIdx = silverStartsDay1
-                ? effectiveDay switch
-                {
-                    <= 4 => 1, // Silver (Days 1–5 实测)
-                    <= 7 => 2, // Gold   (Days 5–10+ 实测)
-                    _ => 3,    // Diamond (Days 8–10+ 实测)
-                }
-                : effectiveDay switch
-                {
-                    <= 2 => 0, // Bronze (Days 1–2 实测)
-                    <= 5 => 1, // Silver (Days 2–6 实测)
-                    <= 8 => 2, // Gold   (Days 6–10+ 实测)
-                    _ => 3,    // Diamond (Days 9–10+ 实测)
-                };
-
-            CardPool.CardTemplate? chosen = null;
-            for (int tIdx = targetTierIdx; tIdx >= 0; tIdx--)
-            {
-                if (suite.VariantsByTier.TryGetValue(TierOrder[tIdx], out var cand) &&
-                    MatchesHero(cand, hero) &&
-                    OfficialEncounterSchedule.IsWithinWindow(cand, effectiveDay, hour: 1, hero))
-                {
-                    chosen = cand;
-                    break;
-                }
-            }
-            // 若该套奇遇起阶高于 Bronze（如 Freezer Day 2+ / Dino Trapping Day 3+ 仅含 Silver/Gold/Diamond），
-            // 在满足官方 MinDay 窗口的前提下放行最低可用阶
-            if (chosen == null)
-            {
-                for (int tIdx = targetTierIdx + 1; tIdx < TierOrder.Length; tIdx++)
-                {
-                    if (suite.VariantsByTier.TryGetValue(TierOrder[tIdx], out var cand) &&
-                        MatchesHero(cand, hero) &&
-                        OfficialEncounterSchedule.IsWithinWindow(cand, effectiveDay, hour: 1, hero))
-                    {
-                        if (tIdx <= targetTierIdx + 1)
-                            chosen = cand;
-                        break;
-                    }
-                }
-            }
+            var chosen = PickCanonicalTieredVariant(suite, hero, effectiveDay);
             if (chosen != null && seenIds.Add(chosen.Id))
             {
-                // Patch 16.0：右槽免费物品事件自带品阶且平均高于同天商店，标记 ExemptFromMaxDayTier=true
                 results.Add((chosen, suite.Role, true));
             }
         }

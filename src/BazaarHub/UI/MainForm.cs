@@ -1730,23 +1730,24 @@ public sealed class MainForm : Form
 
             if (mode == ServerMode.LocalStandalone)
             {
-                ServerProbeResult probe = await _probeService.ProbeAsync(_standaloneHost.ActiveBaseUrl, _formCts.Token);
+                // 单机模式统一走 EnsureStartedAsync，完整具备复用健康实例与 8080 第三方占口自动避让能力
+                AppendLog("[工坊] 正在校验/拉起本地单机服务端以承载 /workshop/ 创意工坊编辑器...");
+                (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(
+                    StandaloneServerHost.DefaultStandalonePort,
+                    AppendLog,
+                    _formCts.Token,
+                    _gameInstall?.GameDirectory);
                 if (IsClosingOrDisposed) return;
-                if (!probe.IsOnline)
+                RefreshStandaloneStatusUi();
+                if (!ready)
                 {
-                    AppendLog("[工坊] 正在自动拉起本地单机服务端以承载 /workshop/ 创意工坊编辑器...");
-                    (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(
-                        StandaloneServerHost.DefaultStandalonePort,
-                        AppendLog,
-                        _formCts.Token,
-                        _gameInstall?.GameDirectory);
-                    if (IsClosingOrDisposed) return;
-                    RefreshStandaloneStatusUi();
-                    if (!ready)
-                    {
-                        MessageBox.Show(this, $"无法启动本地单机服务端：\n{msg}", "创意工坊启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        return;
-                    }
+                    MessageBox.Show(this, $"无法启动本地单机服务端：\n{msg}", "创意工坊启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                if (_gameInstall?.IsValidGameInstall == true)
+                {
+                    // 发生端口避让时立即把新 ActiveBaseUrl 同步落盘到客户端配置
+                    SaveClientConfigFromUi(showFeedback: false);
                 }
                 serverBase = _standaloneHost.ActiveBaseUrl;
             }

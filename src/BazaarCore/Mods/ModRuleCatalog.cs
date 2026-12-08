@@ -535,7 +535,7 @@ public static class ModRuleCatalog
         new("FreezeAmount", "冻结时长（毫秒）", "暂停目标冷却的持续时间，1 秒 = 1000", true, "ms", "控制"),
         new("FreezeTargets", "冻结目标数", "单次冻结影响的敌方卡牌数", false, "张", "控制"),
         new("ChargeAmount", "充能时长（毫秒）", "立即推进目标冷却进度的毫秒数，1 秒 = 1000", true, "ms", "控制"),
-        new("PercentCooldownReduction", "冷却缩减百分比", "按百分比缩短冷却（安全上限 90%）", true, "%", "核心"),
+        new("PercentCooldownReduction", "冷却缩减百分比", "按百分比缩短冷却（最终冷却最低 1 秒）", true, "%", "核心"),
         new("Custom_0", "自定义数值 0", "供技能成长/光环/自定义机制引用的自由数值槽", true, "点", "扩展"),
         new("Custom_1", "自定义数值 1", "供技能成长/经济奖励引用的自由数值槽", true, "点", "扩展"),
         new("Custom_2", "自定义数值 2", "自由数值槽 2", false, "点", "扩展"),

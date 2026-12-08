@@ -175,6 +175,10 @@ public sealed class V13UltimateOverhaulTests
 
             Assert.False(modHost.LastReport.HasErrors, string.Join(" | ", modHost.LastReport.Issues.Select(i => i.Message)));
             Assert.Equal(0, modHost.LastReport.Issues.Count(i => i.Severity == ModValidationSeverity.Error));
+            // Bug 8 根治：示例 Mod 默认关闭防污染标准局，显式启用后校验完整加载
+            Assert.Equal(0, modHost.EnabledModCount);
+            var (sampleFound, sampleEnabled, _) = modHost.ToggleMod("bazaar-chronicles-sample", enabled: true);
+            Assert.True(sampleFound && sampleEnabled);
             Assert.Equal(1, modHost.EnabledModCount);
             // ActiveRepository 中合成 6 张自定义卡 + 2 个事件 + 6 个步骤 = 14 个自定义模板
             Assert.Equal(14, modHost.LastReport.TotalCustomCards);
@@ -1168,6 +1172,9 @@ public sealed class V13UltimateOverhaulTests
         string? prevEnvPayload = Environment.GetEnvironmentVariable("BAZAAR_CLIENT_PAYLOAD");
         Environment.SetEnvironmentVariable("BAZAAR_CLIENT_PAYLOAD", payloadDir);
         var (app, http, _) = await StartIntegrationServerAsync(tempDir, data);
+        // Bug 8 根治：示例 Mod 默认关闭防污染标准局，本测试验证分发端点显式启用后下发 6 张卡/2 个事件/6 个 PNG
+        var (distSampleFound, distSampleEnabled, _) = app.Services.GetRequiredService<ServerModHost>().ToggleMod("bazaar-chronicles-sample", enabled: true);
+        Assert.True(distSampleFound && distSampleEnabled);
         try
         {
             // 1. GET /api/client-update/manifest + ETag 304 + 文件流下载 SHA-256 校验

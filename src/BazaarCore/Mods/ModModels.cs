@@ -129,9 +129,9 @@ public sealed class ModManifest
     [JsonPropertyName("dependencies")]
     public List<string> Dependencies { get; set; } = new();
 
-    /// <summary>是否默认启用（配合 mods/ 自动发现时的启停控制）。</summary>
+    /// <summary>是否默认全局启用（默认 false，防止未显式选择的玩法 Mod 自动注入并污染标准对局；需由管理员显式启用或由玩家在自定义规则/房间中按需选择）。</summary>
     [JsonPropertyName("enabledByDefault")]
-    public bool EnabledByDefault { get; set; } = true;
+    public bool EnabledByDefault { get; set; } = false;
 
     /// <summary>同拓扑层加载顺序权重（数值越小越优先加载，默认 100）。</summary>
     [JsonPropertyName("loadOrder")]

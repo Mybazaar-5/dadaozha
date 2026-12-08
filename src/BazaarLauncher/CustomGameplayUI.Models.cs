@@ -102,6 +102,10 @@ internal sealed class CustomRunRuleSet
     // 随机英雄排除名单：与服务端 account_custom_rules / CustomRunRuleSet.ExcludedRandomHeroes 双向同步（不影响对局强度标记）
     [JsonProperty("excludedRandomHeroes")] public List<string> ExcludedRandomHeroes { get; set; } = new();
 
+    // 需求2：官方活动初始（最多 8 项，跨非每日挑战模式保留）与多搭档传送门杂交开关
+    [JsonProperty("startingOfficialEventIds")] public List<string> StartingOfficialEventIds { get; set; } = new();
+    [JsonProperty("allowMultiplePartnerPortals")] public bool AllowMultiplePartnerPortals { get; set; } = false;
+
     internal bool UsesFixedLineup
         => string.Equals(GhostOpponentMode, "FixedLineup", StringComparison.OrdinalIgnoreCase)
            && !string.IsNullOrWhiteSpace(SelectedGhostLineupId);
@@ -115,6 +119,7 @@ internal sealed class CustomRunRuleSet
         MutatorIds ??= new List<string>();
         SelectedModIds ??= new List<string>();
         ExcludedRandomHeroes ??= new List<string>();
+        StartingOfficialEventIds ??= new List<string>();
         if (string.IsNullOrWhiteSpace(PresetId)) PresetId = "PureOfficial";
         if (string.IsNullOrWhiteSpace(SpecialModeId)) SpecialModeId = "Standard";
         if (string.IsNullOrWhiteSpace(GhostOpponentMode)) GhostOpponentMode = "Random";
@@ -171,6 +176,8 @@ internal sealed class CustomRunRuleSet
         DisableFatesRevive = false;
         SelectedModIds = new List<string>();
         CustomModeId = null;
+        StartingOfficialEventIds = new List<string>();
+        AllowMultiplePartnerPortals = false;
         if (!preserveArchetypeAndLobbyFlags)
         {
             ExcludedRandomHeroes = new List<string>();
@@ -214,8 +221,35 @@ internal sealed class CustomRunRuleSet
         else GhostOpponentMode = "FixedLineup";
         if (SelectedGhostLineupId != null && (SelectedGhostLineupId.Trim().Length == 0 || SelectedGhostLineupId.Length > 64)) SelectedGhostLineupId = null;
         if (string.IsNullOrWhiteSpace(CustomModeId)) CustomModeId = null;
+        if (string.Equals(SpecialModeId, "hextech", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(SpecialModeId, "hextech_augments", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(SpecialModeId, "hextechaugments", StringComparison.OrdinalIgnoreCase))
+        {
+            SpecialModeId = "HextechAugments";
+        }
         NormalizeExcludedRandomHeroesInPlace();
+        NormalizeStartingOfficialEventsInPlace();
         RefreshPowerFlag();
+    }
+
+    /// <summary>规范化并去重官方活动初始列表（大小写无关去重、最多 8 项）。</summary>
+    public void NormalizeStartingOfficialEventsInPlace()
+    {
+        EnsureCollections();
+        if (StartingOfficialEventIds.Count == 0) return;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var clean = new List<string>(Math.Min(StartingOfficialEventIds.Count, CustomGameplayUI.MaxOfficialStartingEvents));
+        for (int i = 0; i < StartingOfficialEventIds.Count; i++)
+        {
+            string raw = (StartingOfficialEventIds[i] ?? string.Empty).Trim();
+            if (raw.Length == 0) continue;
+            if (seen.Add(raw))
+            {
+                clean.Add(raw);
+                if (clean.Count >= CustomGameplayUI.MaxOfficialStartingEvents) break;
+            }
+        }
+        StartingOfficialEventIds = clean;
     }
 
     /// <summary>规范化并去重随机英雄排除名单（大小写无关去重、剔除空白/Common）。</summary>
@@ -245,10 +279,11 @@ internal sealed class CustomRunRuleSet
         SpecialModeId = normMode;
 
         // 切换模式/预设时清理旧模式残留日期、固定种子与事件分类倍率；
-        // 对齐服务端统一契约：切至肉鸽词条/无尽爬塔/跨职业大乱斗/Boss 车轮战时保留合法已选词条，
-        // 仅切至标准经典/每日挑战/沙盒实验室时清空自选词条（沙盒与每日挑战不允许携带自选词条）
+        // 对齐服务端统一契约：切至肉鸽词条/海克斯强化/无尽爬塔/跨职业大乱斗/Boss 车轮战时保留合法已选词条，
+        // 仅切至标准经典/每日挑战/沙盒实验室时清空自选词条；官方活动初始在非每日挑战模式下保留、每日挑战清空
         bool preservesMutators =
             string.Equals(normMode, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normMode, "HextechAugments", StringComparison.OrdinalIgnoreCase)
             || string.Equals(normMode, "EndlessTower", StringComparison.OrdinalIgnoreCase)
             || string.Equals(normMode, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)
             || string.Equals(normMode, "BossRush", StringComparison.OrdinalIgnoreCase);
@@ -256,7 +291,12 @@ internal sealed class CustomRunRuleSet
         {
             MutatorIds.Clear();
         }
-        if (!string.Equals(normMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(normMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
+        {
+            StartingOfficialEventIds.Clear();
+            AllowMultiplePartnerPortals = false;
+        }
+        else
         {
             DailyChallengeDate = null;
         }
@@ -355,6 +395,8 @@ internal sealed class CustomRunRuleSet
             || !string.Equals(PresetId, "PureOfficial", StringComparison.OrdinalIgnoreCase)
             || MutatorIds.Count > 0
             || SelectedModIds.Count > 0
+            || StartingOfficialEventIds.Count > 0
+            || AllowMultiplePartnerPortals
             || !string.IsNullOrWhiteSpace(CustomModeId))
         {
             // 与服务端一致：种子 / 对手剧本不算改强度，只有 Mod 自定义模式算
@@ -432,6 +474,8 @@ internal sealed class CustomRunRuleSet
             SelectedGhostLineupId = SelectedGhostLineupId,
             CustomModeId = CustomModeId,
             ExcludedRandomHeroes = new List<string>(ExcludedRandomHeroes),
+            StartingOfficialEventIds = new List<string>(StartingOfficialEventIds),
+            AllowMultiplePartnerPortals = AllowMultiplePartnerPortals,
         };
 
         for (int i = 0; i < StartingItems.Count; i++)
@@ -689,6 +733,45 @@ internal sealed partial class CustomGameplayUI
         }
     }
 
+    /// <summary>需求2：官方活动初始目录项（对齐 /custom-rules/catalog 的 officialStartingEvents）。</summary>
+    internal sealed class OfficialStartingEventCatalogItem
+    {
+        [JsonProperty("id")] public string Id { get; set; } = string.Empty;
+        [JsonProperty("cardId")] public string CardId { get; set; } = string.Empty;
+        [JsonProperty("nameZh")] public string NameZh { get; set; } = string.Empty;
+        [JsonProperty("nameEn")] public string NameEn { get; set; } = string.Empty;
+        [JsonProperty("descZh")] public string DescZh { get; set; } = string.Empty;
+        [JsonProperty("category")] public string Category { get; set; } = string.Empty;
+        [JsonProperty("categoryZh")] public string CategoryZh { get; set; } = string.Empty;
+        [JsonProperty("iconHint")] public string IconHint { get; set; } = string.Empty;
+        [JsonProperty("supportsHybrid")] public bool SupportsHybrid { get; set; } = true;
+        [JsonProperty("grantType")] public string GrantType { get; set; } = string.Empty;
+    }
+
+    /// <summary>需求3：海克斯强化目录项（对齐 /custom-rules/catalog 的 hextechAugments）。</summary>
+    internal sealed class HextechAugmentCatalogItem
+    {
+        [JsonProperty("id")] public string Id { get; set; } = string.Empty;
+        [JsonProperty("tier")] public string Tier { get; set; } = "Silver";
+        [JsonProperty("tierZh")] public string TierZh { get; set; } = string.Empty;
+        [JsonProperty("nameZh")] public string NameZh { get; set; } = string.Empty;
+        [JsonProperty("nameEn")] public string NameEn { get; set; } = string.Empty;
+        [JsonProperty("descZh")] public string DescZh { get; set; } = string.Empty;
+        [JsonProperty("conflictGroup")] public string ConflictGroup { get; set; }
+        [JsonProperty("scoreMultiplierDelta")] public double ScoreMultiplierDelta { get; set; }
+        [JsonProperty("visualBindingId")] public string VisualBindingId { get; set; } = string.Empty;
+    }
+
+    /// <summary>需求3：活跃局已选海克斯强化详情（对齐 GET /custom-rules/me/active-run-tendency 的 activeHextechDetails）。</summary>
+    internal sealed class ActiveHextechDetailItem
+    {
+        [JsonProperty("id")] public string Id { get; set; } = string.Empty;
+        [JsonProperty("tier")] public string Tier { get; set; } = "Silver";
+        [JsonProperty("tierZh")] public string TierZh { get; set; } = string.Empty;
+        [JsonProperty("nameZh")] public string NameZh { get; set; } = string.Empty;
+        [JsonProperty("descZh")] public string DescZh { get; set; } = string.Empty;
+    }
+
     internal sealed class CustomRulesCatalog
     {
         [JsonProperty("archetypes")] public List<ArchetypeCatalogEntry> Archetypes { get; set; } = new();
@@ -696,9 +779,12 @@ internal sealed partial class CustomGameplayUI
         [JsonProperty("items")] public List<CatalogCardEntry> Items { get; set; } = new();
         [JsonProperty("skills")] public List<CatalogCardEntry> Skills { get; set; } = new();
         [JsonProperty("mutators")] public List<MutatorCatalogItem> Mutators { get; set; } = new();
+        [JsonProperty("maxMutators")] public int MaxMutators { get; set; } = DefaultMaxSelectedMutators;
         [JsonProperty("presets")] public List<PresetCatalogItem> Presets { get; set; } = new();
         [JsonProperty("specialModes")] public List<SpecialModeCatalogItem> SpecialModes { get; set; } = new();
         [JsonProperty("dailyChallengeInfo")] public DailyChallengeCatalogInfo DailyChallengeInfo { get; set; }
+        [JsonProperty("officialStartingEvents")] public List<OfficialStartingEventCatalogItem> OfficialStartingEvents { get; set; } = new();
+        [JsonProperty("hextechAugments")] public List<HextechAugmentCatalogItem> HextechAugments { get; set; } = new();
     }
 
     internal sealed class LobbyMemberSummary
@@ -779,7 +865,27 @@ internal sealed partial class CustomGameplayUI
         }
     }
 
-    internal const int MaxSelectedMutators = 4;
+    internal const int DefaultMaxSelectedMutators = 16;
+    internal const int MaxSelectedMutators = DefaultMaxSelectedMutators;
+    internal const int MaxOfficialStartingEvents = 8;
+
+    internal static int ResolveMaxSelectedMutators(CustomRulesCatalog catalog)
+        => (catalog != null && catalog.MaxMutators > 0)
+            ? Math.Clamp(catalog.MaxMutators, 1, 64)
+            : DefaultMaxSelectedMutators;
+
+    internal static OfficialStartingEventCatalogItem FindOfficialStartingEventMetadata(string eventId, CustomRulesCatalog catalog)
+    {
+        if (string.IsNullOrWhiteSpace(eventId) || catalog?.OfficialStartingEvents == null) return null;
+        string target = eventId.Trim();
+        for (int i = 0; i < catalog.OfficialStartingEvents.Count; i++)
+        {
+            var item = catalog.OfficialStartingEvents[i];
+            if (item != null && string.Equals(item.Id, target, StringComparison.OrdinalIgnoreCase))
+                return item;
+        }
+        return null;
+    }
 
     internal static string GetModeDisplayZh(string modeId, string presetId)
     {
@@ -787,6 +893,9 @@ internal sealed partial class CustomGameplayUI
         if (string.Equals(modeId, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)) return "跨职业大乱斗";
         if (string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)) return "每日同种子挑战";
         if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "肉鸽词条挑战";
+        if (string.Equals(modeId, "HextechAugments", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(modeId, "hextech", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(modeId, "hextech_augments", StringComparison.OrdinalIgnoreCase)) return "海克斯强化";
         if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "Boss 车轮战";
         if (string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)) return "沙盒实验室";
         if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "爽玩增强";
@@ -1009,6 +1118,16 @@ internal sealed partial class CustomGameplayUI
             tags.Add($"词条×{rules.MutatorIds.Count}");
         }
 
+        if (rules.StartingOfficialEventIds.Count > 0)
+        {
+            tags.Add($"官方活动×{rules.StartingOfficialEventIds.Count}");
+        }
+
+        if (rules.AllowMultiplePartnerPortals)
+        {
+            tags.Add("多搭档杂交");
+        }
+
         int archCount = CountBits(rules.SelectedArchetypeMask);
         if (archCount > 0)
         {
@@ -1088,6 +1207,7 @@ internal sealed partial class CustomGameplayUI
         "daily:today",
         "ranked",
         "mutator",
+        "hextech",
         "cross_hero",
         "tournament",
     };
@@ -1099,11 +1219,13 @@ internal sealed partial class CustomGameplayUI
         ("daily:today", "每日挑战榜"),
         ("ranked", "赛季排位榜"),
         ("mutator", "肉鸽词条榜"),
+        ("hextech", "海克斯强化榜"),
         ("cross_hero", "跨职业大乱斗榜"),
         ("tournament", "锦标赛冠军榜"),
     };
 
     // 兜底译名严格对齐官方 zh-CN.bytes；运行时优先通过 ResolveOfficialZh 实时查游戏内 LocalizationService 预载表自动同步官方更新
+    // 包含现行官方有效的 13 种附魔与迷你（Tiny，缩小体积机制）（+无附魔）；Mystical / Ethereal 为废弃零效果附魔，不向玩家选择器暴露
     private static readonly (string Key, string LabelZh)[] Enchantments =
     {
         ("", "无附魔"),
@@ -1120,9 +1242,14 @@ internal sealed partial class CustomGameplayUI
         ("Obsidian", "黑曜石"),
         ("Shiny", "闪亮"),
         ("Mossy", "长青"),
-        ("Mystical", "神秘"),
-        ("Ethereal", "空灵"),
         ("Tiny", "迷你"),
+    };
+
+    // 历史/废弃附魔中文兜底映射：仅供反序列化展示旧规则/旧存档及官方译名查表，不参与玩家附魔选择器
+    private static readonly Dictionary<string, string> LegacyEnchantmentFallbackZh = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Mystical"] = "神秘",
+        ["Ethereal"] = "空灵",
     };
 
     private static readonly (string Key, string ShortZh)[] QuickSwitchHeroes =

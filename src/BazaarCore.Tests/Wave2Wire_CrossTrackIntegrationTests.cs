@@ -249,7 +249,7 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
     /// 1) 主动卡 CooldownMax 极端缩小（Multiply 0.0001）被钳至 >= 1000ms；
     /// 2) 0 CD 被动卡 CooldownMax 不被强拉为 1000ms 主动卡；
     /// 3) 非输出卡 DamageAmount（GrantIfMissing=false）被固有输出守卫拦截；
-    /// 4) PercentCooldownReduction 钳至 <= 90，Multicast 钳至 <= 10，且 PlayerState 经 ClampPlayerInvariants 清洗 NaN。
+    /// 4) PercentCooldownReduction 钳至 <= 100，Multicast 钳至 <= 10，且 PlayerState 经 ClampPlayerInvariants 清洗 NaN。
     /// </summary>
     [Fact]
     public void Wire3_RunEngine_PostCombatMechanicOps_DelegatesToMechanicSafeAttributeWriter()

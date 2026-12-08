@@ -100,12 +100,12 @@ public sealed class Wave5B_VisualsAndOverlayTests : IClassFixture<Wave2CLauncher
         Assert.DoesNotContain("AccessTools.Field(boardMgrType, \"_isRecapViewOpen\")", visSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("_boardManagerIsRecapOpenField", visSrc, StringComparison.Ordinal);
 
-        // 3. 扫描源码中 CustomContentVisualModule 注册的全部 patcher.TryPatch / TryPatchMethod，验证满编 29 项且每个回调方法真实存在
+        // 3. 扫描源码中 CustomContentVisualModule 注册的全部 patcher.TryPatch / TryPatchMethod，验证满编 31 项（含 Bug 8 新增的 2 项 RewardController 钩子）且每个回调方法真实存在
         MatchCollection labelMatches = Regex.Matches(visSrc, @"label:\s*""([^""]+)""");
-        Assert.Equal(29, labelMatches.Count);
+        Assert.Equal(31, labelMatches.Count);
 
         MatchCollection hookNameMatches = Regex.Matches(visSrc, @"AccessTools\.Method\(typeof\(CustomContentVisualModule\),\s*nameof\(([A-Za-z0-9_]+)\)\)");
-        Assert.True(hookNameMatches.Count >= 29, $"预期至少引用 29 个补丁回调方法，实际 {hookNameMatches.Count}");
+        Assert.True(hookNameMatches.Count >= 31, $"预期至少引用 31 个补丁回调方法，实际 {hookNameMatches.Count}");
         foreach (Match m in hookNameMatches)
         {
             string hookName = m.Groups[1].Value;

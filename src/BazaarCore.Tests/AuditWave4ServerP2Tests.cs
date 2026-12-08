@@ -572,8 +572,8 @@ public sealed class AuditWave4ServerP2Tests
         Assert.False(shop.RefreshEffectiveRerollCost(events));
         Assert.Empty(events);
 
-        // 光环降费 -2 后自动发射 GameSimEventRunRerollCostChanged(1)
-        run.PlayerAuraAdd["RerollCostModifier"] = -2;
+        // 光环正向降费 +2（对齐官方 Arbitrage / Cloche Hat 语义）后自动发射 GameSimEventRunRerollCostChanged(1)
+        run.PlayerAuraAdd["RerollCostModifier"] = 2;
         Assert.True(shop.RefreshEffectiveRerollCost(events));
         Assert.Equal(1u, run.RerollCost);
         var rcEv = Assert.Single(events.OfType<GameSimEventRunRerollCostChanged>());
@@ -950,10 +950,13 @@ public sealed class AuditWave4ServerP2Tests
         Assert.False(ShopEngine.IsWithinOfficialDayWindow(curio, day: 1, hour: 1));
         Assert.False(ShopEngine.IsWithinOfficialDayWindow(kevs, day: 1, hour: 1));
 
-        // Day 2 正常解锁 Midsworth / Curio / Kev's Armory；Day 6 起 Curio 封顶关闭
+        // Day 2 正常解锁 Midsworth / Curio / 通用版 Kev's Armory（非 Vanessa）；Vanessa 的 Kev's Armory 延迟至 Day 6+；Day 6 起 Curio 封顶关闭
         Assert.True(ShopEngine.IsWithinOfficialDayWindow(midsworth, day: 2, hour: 1));
         Assert.True(ShopEngine.IsWithinOfficialDayWindow(curio, day: 2, hour: 1));
-        Assert.True(ShopEngine.IsWithinOfficialDayWindow(kevs, day: 2, hour: 1));
+        Assert.True(ShopEngine.IsWithinOfficialDayWindow(kevs, day: 2, hour: 1, HeroNames.Pygmalien));
+        Assert.False(ShopEngine.IsWithinOfficialDayWindow(kevs, day: 2, hour: 1, HeroNames.Vanessa));
+        Assert.False(ShopEngine.IsWithinOfficialDayWindow(kevs, day: 5, hour: 1, HeroNames.Vanessa));
+        Assert.True(ShopEngine.IsWithinOfficialDayWindow(kevs, day: 6, hour: 1, HeroNames.Vanessa));
         Assert.False(ShopEngine.IsWithinOfficialDayWindow(curio, day: 6, hour: 1));
     }
 

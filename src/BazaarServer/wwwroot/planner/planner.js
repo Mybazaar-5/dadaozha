@@ -9,11 +9,19 @@
   const TOKEN_KEY = `bazaar_planner_session:${API_BASE || '/'}`;
   const TIERS = ['Bronze', 'Silver', 'Gold', 'Diamond', 'Legendary'];
   const TIER_ZH = { Bronze: '青铜', Silver: '白银', Gold: '黄金', Diamond: '钻石', Legendary: '传奇' };
+  // 全量附魔中文展示映射（保留 Mystical / Ethereal 仅供历史盘面与回显兜底，不参与玩家附魔下拉选项）
   const ENCH_ZH = {
     Fiery: '炽焰', Toxic: '毒素', Shielded: '护盾', Heavy: '沉重', Icy: '寒冰', Turbo: '疾速', Restorative: '回复',
     Deadly: '致命', Golden: '黄金', Radiant: '辉耀', Obsidian: '黑曜石', Shiny: '闪亮', Mossy: '长青', Mystical: '神秘',
     Ethereal: '空灵', Tiny: '迷你',
   };
+  // 现行有效的 14 种附魔（13 种常规附魔 + Tiny 迷你缩小机制，玩家附魔下拉选择器兜底清单）
+  const SELECTABLE_ENCHANTMENTS = [
+    'Fiery', 'Toxic', 'Shielded', 'Heavy', 'Icy', 'Turbo', 'Restorative',
+    'Deadly', 'Golden', 'Radiant', 'Obsidian', 'Shiny', 'Mossy', 'Tiny',
+  ];
+  // 官方已废弃零效果附魔（仅允许历史存档回显为“不支持”，禁止在下拉选项中提供选择）
+  const DEPRECATED_ENCHANTMENTS = new Set(['mystical', 'ethereal']);
   const SIZE_W = { Small: 1, Medium: 2, Large: 3 };
   const KIND_ZH = { event: '奇遇', merchant: '商人', monster: '野怪', pedestal: '祭坛' };
   const POWER_ZH = { Weak: '偏弱', Normal: '普通', Strong: '强', MetaBoss: '超强' };
@@ -27,6 +35,16 @@
     DailyChallenge: '每日同种子挑战',
     BossRush: 'Boss 车轮战',
     SandboxLab: '沙盒构筑实验室',
+    HextechAugments: '海克斯强化',
+  };
+  const MODE_ZH = {
+    Unranked: '匹配',
+    Ranked: '排位',
+    Normal: '常规',
+    Tournament: '锦标赛',
+    Endless: '无尽爬塔',
+    Sandbox: '沙盒构筑实验室',
+    ...SPECIAL_MODE_ZH,
   };
   const PRESET_ZH = {
     PureOfficial: '经典官方',
@@ -135,6 +153,7 @@
   function heroName(id) { return state.heroZh[id] || id || '未知英雄'; }
   function tierZh(t) { return TIER_ZH[t] || t || '青铜'; }
   function specialModeZh(id) { return SPECIAL_MODE_ZH[id] || id || '标准模式'; }
+  function playModeZh(id) { return MODE_ZH[id] || id || '常规'; }
   function presetZh(id) { return PRESET_ZH[id] || id || '经典官方'; }
   /** 检查当前玩法模式与「固定阵容（FixedLineup）」是否存在冲突或静默跳过风险。 */
   function getFixedLineupModeConflict(r) {
@@ -2359,7 +2378,8 @@
       onclick: () => { retier(it, t); onBoardEdited(day, { rerenderPanel: true }); },
     }, tierZh(t))));
 
-    const enchList = card && Array.isArray(card.enchantments) ? card.enchantments : Object.keys(ENCH_ZH);
+    const rawEnchList = card && Array.isArray(card.enchantments) ? card.enchantments : SELECTABLE_ENCHANTMENTS;
+    const enchList = rawEnchList.filter((k) => !DEPRECATED_ENCHANTMENTS.has(String(k || '').toLowerCase()));
     const enchSummaries = (card && card.enchantmentSummaries && typeof card.enchantmentSummaries === 'object') ? card.enchantmentSummaries : {};
     const getEnchSummary = (k) => {
       if (!k) return '';
@@ -2370,7 +2390,7 @@
       }
       return '';
     };
-    const enchSel = h('select', { dataset: { fk: 'ench' }, disabled: card && Array.isArray(card.enchantments) && card.enchantments.length === 0 },
+    const enchSel = h('select', { dataset: { fk: 'ench' }, disabled: card && Array.isArray(card.enchantments) && enchList.length === 0 && !it.enchantment },
       h('option', { value: '' }, '无附魔'),
       enchList.map((k) => {
         const zh = ENCH_ZH[k] || k;
@@ -4280,8 +4300,10 @@
     ENCH_ZH,
     SIZE_W,
     SPECIAL_MODE_ZH,
+    MODE_ZH,
     PRESET_ZH,
     specialModeZh,
+    playModeZh,
     presetZh,
     $,
     h,

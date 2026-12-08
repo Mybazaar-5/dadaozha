@@ -139,6 +139,11 @@ public sealed class SocialAndReplayService : ISocialAndReplaySink
             case "mutator_challenge":
                 boardKeys.Add("mutator:all");
                 break;
+            case "hextech":
+            case "hextech_augments":
+            case "hextechaugments":
+                boardKeys.Add("hextech:all");
+                break;
             case "cross_hero":
                 boardKeys.Add("cross_hero:all");
                 break;
@@ -285,7 +290,7 @@ public static class SocialEndpoints
         var raw = typeof(SocialEndpoints).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(SocialEndpoints).Assembly.GetName().Version?.ToString(3)
-            ?? "15.9.2";
+            ?? "15.9.3";
         int plusIdx = raw.IndexOf('+');
         return plusIdx > 0 ? raw[..plusIdx] : raw;
     }

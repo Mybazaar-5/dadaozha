@@ -86,7 +86,17 @@ def main() -> int:
     sync_gamedata = args.sync_gamedata or bool(cfg.get("syncGameData", False))
     sync_ghosts = args.sync_ghosts or bool(cfg.get("syncGhosts", False))
     clean_legacy = bool(cfg.get("cleanLegacyJsonExports", True))
-    extra_data_files = list(cfg.get("syncDataFiles", ["valid_card_ids.json", "translations/custom_zh_overlay.json"]))
+    extra_data_files = list(cfg.get(
+        "syncDataFiles",
+        ["valid_card_ids.json", "translations/zh-CN.bytes", "translations/custom_zh_overlay.json"],
+    ))
+    # 防止旧版 ~/.bazaar-deploy.json 仅列 custom_zh_overlay.json 而漏同步基础词库 translations/zh-CN.bytes（~823KB，按 SHA-256 幂等跳过）
+    if (
+        not bool(cfg.get("skipZhCnBytes", False))
+        and "translations/zh-CN.bytes" not in extra_data_files
+        and any(f.replace("\\", "/").lstrip("/").startswith("translations/") for f in extra_data_files)
+    ):
+        extra_data_files.insert(0, "translations/zh-CN.bytes")
 
     root = find_repo_root()
     dist = root / "dist"

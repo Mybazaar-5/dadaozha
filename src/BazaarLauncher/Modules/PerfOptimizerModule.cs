@@ -1861,6 +1861,7 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         {
             if (_owner == null) return;
             _owner.TickPostRunLobbyDeepSweep();
+            VanillaRuntimeHotpathPatches.TickReplayWatchdogAndVfxWarmup();
             _owner.SampleFrame(Time.unscaledDeltaTime);
 
             float now = Time.unscaledTime;

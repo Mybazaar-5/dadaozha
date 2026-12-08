@@ -25,7 +25,7 @@ public static class MechanicSafeAttributeWriter
     public const double MinCooldownMs = 1000.0;
     public const double MaxCooldownMs = 60000.0;
     public const double MinPercentCooldownReduction = -200.0;
-    public const double MaxPercentCooldownReduction = 90.0;
+    public const double MaxPercentCooldownReduction = 100.0;
     public const double MinMulticast = 1.0;
     public const double MaxMulticast = 10.0;
     private const double MaxSafeScalar = 1_000_000.0;
@@ -107,7 +107,7 @@ public static class MechanicSafeAttributeWriter
             return new MechanicAttrWriteResult(true, effBefore, card.GetAttribute(attr));
         }
 
-        // 3. PercentCooldownReduction 强钳制 [-200, 90]
+        // 3. PercentCooldownReduction 强钳制 [-200, 100]（最终冷却由 1000ms 下限统一兜底）
         if (attr.Equals("PercentCooldownReduction", StringComparison.OrdinalIgnoreCase))
         {
             double nextPcr = ComputeClampedTarget(effBefore, op, value, MinPercentCooldownReduction, MaxPercentCooldownReduction);

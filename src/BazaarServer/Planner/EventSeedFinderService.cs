@@ -1100,7 +1100,7 @@ public sealed class EventSeedFinderService : IDisposable
                 }
                 effectiveRules.MutatorIds = MutatorCatalog.NormalizeAndResolveConflicts(
                     merged,
-                    maxCount: 4,
+                    maxCount: MutatorCatalog.MaxSelectedMutators,
                     modCtx.CustomMutatorsById);
             }
 
@@ -1510,8 +1510,8 @@ public sealed class EventSeedFinderService : IDisposable
             for (int i = 0; i < rawHourlyEvents.Count; i++)
                 TryRegisterDaytimeEvent(rawHourlyEvents[i], tierExemptFromSource: false);
 
-            // 2b. GuidOnly 白昼遭遇目录（37 套四阶右槽免费物品 + 分天事件 + 独立特殊事件）
-            foreach (var (guidCard, _, guidTierExempt) in guidCatalog.ResolveForHeroAndDay(hero, day))
+            // 2b. GuidOnly 白昼遭遇目录（37 套四阶右槽免费物品含重叠天全部合法相邻品阶 + 分天事件 + 独立特殊事件）
+            foreach (var (guidCard, _, guidTierExempt) in guidCatalog.ResolveAllEligibleForHeroAndDay(hero, day))
                 TryRegisterDaytimeEvent(guidCard, tierExemptFromSource: guidTierExempt);
 
             // 2c. 右槽 3 套分天经济卡
@@ -1539,13 +1539,15 @@ public sealed class EventSeedFinderService : IDisposable
                 TryRegisterGuidOnlyById(CardPool.TravelAgentEncounterId, tierExemptFromSource: false);
             }
 
-            // 2g. 8 英雄专属 IsTakeover 单次奇遇
+            // 2g. 8 英雄专属 IsTakeover 单次奇遇（同步校验官方概率调度非零或卡面 SpawningChance > 0）
             for (int i = 0; i < heroTakeovers.Count; i++)
             {
                 var tk = heroTakeovers[i];
                 int minUnlock = ShopEngine.ParseTier(tk.StartingTier) <= ETier.Silver ? 3 : 6;
-                if (day >= minUnlock)
-                    TryRegisterDaytimeEvent(tk, tierExemptFromSource: true);
+                if (day < minUnlock) continue;
+                if (tk.SpawningChance <= 0.0 && OfficialEncounterSchedule.ComputeTakeoverHourChance(tk, day) <= 0.0)
+                    continue;
+                TryRegisterDaytimeEvent(tk, tierExemptFromSource: true);
             }
 
             // 3. 常规白昼地图基座（PedestalEncounter）：先汇总当日候选集合再整体计算动态基座触发率
@@ -1565,7 +1567,12 @@ public sealed class EventSeedFinderService : IDisposable
                     if (CardPool.IsExcludedDevOrStoryTemplate(ped)) continue;
                     if (GetEncounterMultiplier(ped, effRules, modCtx) <= 0.0) continue;
 
-                    if (!guaranteedPedestalHour)
+                    if (guaranteedPedestalHour)
+                    {
+                        if (day < 10 && CardPool.NonHourlyMilestoneEnchantPedestalIds.Contains(ped.Id))
+                            continue;
+                    }
+                    else
                     {
                         var corePed = repo.GetCard(ped.Id);
                         if (!PassesDaytimeWindowAndPrerequisites(ped, corePed))

@@ -433,7 +433,10 @@ public static class CombatSimulator
         int sandstormElapsedMs = 0;
         int sandstormCurrentRate = gm.Sandstorm.BaseTickRate; // 250ms
         int sandstormNextDmg = gm.Sandstorm.BaseDamage;       // 1
-        int effectiveMinCooldownFloorMs = Math.Clamp(mod.MinCooldownFloorMs, 200, 1000);
+        int effectiveMinCooldownFloorP1Ms = mod.GetEffectiveMinCooldownFloorMs(isP2: false);
+        int effectiveMinCooldownFloorP2Ms = mod.GetEffectiveMinCooldownFloorMs(isP2: true);
+        double effectiveModCdrP1 = mod.GetEffectiveCooldownReductionPct(isP2: false);
+        double effectiveModCdrP2 = mod.GetEffectiveCooldownReductionPct(isP2: true);
 
         int nextBurnTickMs = 500;
         int nextPoisonTickMs = 1000;
@@ -571,13 +574,11 @@ public static class CombatSimulator
 
         int GetEffectiveCardCooldownMaxMs(CardInstance card, PlayerState owner)
         {
-            double effCd = card.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 0.0);
-            if (!double.IsFinite(effCd) || effCd <= 0) effCd = 1000.0;
-            double totalModCdr = mod.CooldownReductionPct + (owner == p2 ? mod.CooldownReductionP2Pct : 0.0);
-            if (totalModCdr > 1e-6)
-                effCd *= Math.Max(0.1, 1.0 - Math.Min(0.85, totalModCdr));
-            int floorMs = Math.Clamp(mod.MinCooldownFloorMs, 200, 1000);
-            return SafeMath.ToSafeInt(effCd, floorMs, SafeMath.DefaultCombatMax);
+            bool isP2 = ReferenceEquals(owner, p2);
+            double totalModCdr = isP2 ? effectiveModCdrP2 : effectiveModCdrP1;
+            int sideMinFloor = isP2 ? effectiveMinCooldownFloorP2Ms : effectiveMinCooldownFloorP1Ms;
+            int cd = ComputeEffectiveCardCooldownMaxMs(card, totalModCdr, sideMinFloor);
+            return cd > 0 ? cd : sideMinFloor;
         }
 
         void HandleAuraFlyingTransition(AuraEngine.AuraFlyingTransition tr)
@@ -1097,7 +1098,7 @@ public static class CombatSimulator
         void HandleShieldApplied(PlayerState targetPlayer, int amt, bool isCrit, CardInstance? srcCard)
         {
             if (amt <= 0) return;
-            double mult = mod.ShieldAndRegenMultiplier * (targetPlayer == p2 ? mod.OffenseMultiplierP2 : 1.0);
+            double mult = mod.GetEffectiveShieldAndRegenMultiplier(targetPlayer == p2);
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
             if (!RunBeforeStatusHook(targetPlayer, targetPlayer, srcCard, null, "Shield", ref finalAmt)) return;
             if (finalAmt <= 0) return;
@@ -1120,7 +1121,7 @@ public static class CombatSimulator
         {
             if (amt <= 0) return;
             var actor = targetPlayer == p1 ? p2 : p1;
-            double mult = mod.DamageAndDotMultiplier * (actor == p2 ? mod.OffenseMultiplierP2 : 1.0);
+            double mult = mod.GetEffectiveDamageAndDotMultiplier(actor == p2);
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
             if (!RunBeforeStatusHook(actor, targetPlayer, srcCard, null, "Burn", ref finalAmt)) return;
             if (finalAmt <= 0) return;
@@ -1141,7 +1142,7 @@ public static class CombatSimulator
         {
             if (amt <= 0) return;
             var actor = targetPlayer == p1 ? p2 : p1;
-            double mult = mod.DamageAndDotMultiplier * (actor == p2 ? mod.OffenseMultiplierP2 : 1.0);
+            double mult = mod.GetEffectiveDamageAndDotMultiplier(actor == p2);
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
             if (!RunBeforeStatusHook(actor, targetPlayer, srcCard, null, "Poison", ref finalAmt)) return;
             if (finalAmt <= 0) return;
@@ -1161,7 +1162,7 @@ public static class CombatSimulator
         void HandleRegenApplied(PlayerState targetPlayer, int amt, bool isCrit, CardInstance? srcCard, DurationTarget durationTarget)
         {
             if (amt <= 0) return;
-            double mult = mod.ShieldAndRegenMultiplier * (targetPlayer == p2 ? mod.OffenseMultiplierP2 : 1.0);
+            double mult = mod.GetEffectiveShieldAndRegenMultiplier(targetPlayer == p2);
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
             if (!RunBeforeStatusHook(targetPlayer, targetPlayer, srcCard, null, "Regen", ref finalAmt)) return;
             if (finalAmt <= 0) return;
@@ -1258,14 +1259,15 @@ public static class CombatSimulator
 
         RuleExecutionContext CreateBaseContext(PlayerState self, PlayerState opp)
         {
+            bool isSelfP2 = ReferenceEquals(self, p2);
             return new RuleExecutionContext(repo, RuleScope.InCombat, self, opp, rng)
             {
                 LocalPlayerId = p1.PlayerId,
                 CurrentDay = self.Day,
                 CurrentHour = self.Hour,
                 CombatType = combatType,
-                CombatBonusCritChance = mod.BonusCritChance,
-                CombatCritPercentMultiplierOverride = mod.CritPercentMultiplierOverride,
+                CombatBonusCritChance = mod.GetEffectiveBonusCritChance(isSelfP2),
+                CombatCritPercentMultiplierOverride = mod.GetEffectiveCritPercentMultiplierOverride(isSelfP2),
                 ActiveExecution = activeExec,
                 EmitCombatEvent = recordEvents ? Emit : null,
                 OnTimedCardAttributeModifierApplied = (targetCard, attr, op, val, durationMs) =>
@@ -1365,7 +1367,7 @@ public static class CombatSimulator
                 {
                     if (dmg <= 0) return;
                     var attacker = targetPlayer == p1 ? p2 : p1;
-                    double scaledDmg = dmg * mod.DamageAndDotMultiplier * (attacker == p2 ? mod.OffenseMultiplierP2 : 1.0);
+                    double scaledDmg = dmg * mod.GetEffectiveDamageAndDotMultiplier(attacker == p2);
                     int actual = ApplyPlayerDamageReduction(targetPlayer, scaledDmg);
                     if (!RunBeforeDamageHook(attacker, targetPlayer, srcCard, "Direct", ref actual))
                         return;
@@ -1425,7 +1427,7 @@ public static class CombatSimulator
                     if (targetCard == null || targetCard.IsDestroyed || targetCard.IsDisabled || !targetCard.HasActiveCooldown || ms <= 0) return;
                     int chargeAmmoMax = targetCard.EffectiveAmmoMax;
                     if (chargeAmmoMax > 0 && targetCard.CurrentAmmo <= 0) return;
-                    var pctRed = Math.Clamp(targetCard.GetAttribute("PercentChargeReduction"), 0, 90);
+                    var pctRed = Math.Clamp(targetCard.GetAttribute("PercentChargeReduction"), 0, 100);
                     int actual = Math.Max(0, (int)Math.Round(ms * (1.0 - pctRed / 100.0)));
                     var cardOwner = (p1.Hand.Cards.Contains(targetCard) || p1.Skills.Contains(targetCard)) ? p1
                                   : ((p2.Hand.Cards.Contains(targetCard) || p2.Skills.Contains(targetCard)) ? p2 : null);
@@ -2772,8 +2774,9 @@ public static class CombatSimulator
                 FlushDirtyAurasIfNeeded();
                 // D1-P1-18：连发上限提升至 MaxMulticastCasts (50)，不再在 10 发处截断合法构筑
                 int baseMulticast = SafeMath.ToSafeInt(card.GetAttribute("Multicast"), 1, MaxMulticastCasts);
-                int bonusMulticast = (mod.BonusMulticastAll > 0 && card.HasActiveCooldown)
-                    ? Math.Min(mod.BonusMulticastAll, mod.MaxBonusMulticastCap)
+                int sideBonusMulticast = mod.GetEffectiveBonusMulticast(ReferenceEquals(owner, p2));
+                int bonusMulticast = (sideBonusMulticast > 0 && card.HasActiveCooldown)
+                    ? sideBonusMulticast
                     : 0;
                 int multicast = Math.Clamp(baseMulticast + bonusMulticast, 1, MaxMulticastCasts);
 
@@ -3088,17 +3091,23 @@ public static class CombatSimulator
                     }
                     if (pe.AllItemsChargeMsPerTick > 0)
                     {
-                        for (int ci = 0; ci < p1.Hand.Cards.Count; ci++)
+                        if (pe.TargetSide != 2)
                         {
-                            var hc = p1.Hand.Cards[ci];
-                            if (!hc.IsDestroyed && !hc.IsDisabled && hc.HasActiveCooldown)
-                                p1BaseCtx.OnChargeApplied?.Invoke(hc, pe.AllItemsChargeMsPerTick, null);
+                            for (int ci = 0; ci < p1.Hand.Cards.Count; ci++)
+                            {
+                                var hc = p1.Hand.Cards[ci];
+                                if (!hc.IsDestroyed && !hc.IsDisabled && hc.HasActiveCooldown)
+                                    p1BaseCtx.OnChargeApplied?.Invoke(hc, pe.AllItemsChargeMsPerTick, null);
+                            }
                         }
-                        for (int ci = 0; ci < p2.Hand.Cards.Count; ci++)
+                        if (pe.TargetSide != 1)
                         {
-                            var hc = p2.Hand.Cards[ci];
-                            if (!hc.IsDestroyed && !hc.IsDisabled && hc.HasActiveCooldown)
-                                p2BaseCtx.OnChargeApplied?.Invoke(hc, pe.AllItemsChargeMsPerTick, null);
+                            for (int ci = 0; ci < p2.Hand.Cards.Count; ci++)
+                            {
+                                var hc = p2.Hand.Cards[ci];
+                                if (!hc.IsDestroyed && !hc.IsDisabled && hc.HasActiveCooldown)
+                                    p2BaseCtx.OnChargeApplied?.Invoke(hc, pe.AllItemsChargeMsPerTick, null);
+                            }
                         }
                     }
                 }
@@ -3158,7 +3167,7 @@ public static class CombatSimulator
                     || (timeMs + TickMs) > nextSnapshotWindowEndMs;
                 if (shouldCapture)
                 {
-                    timeline.Add(CaptureSnapshot(timeMs, p1, p2, sandstormActive, sandstormNextDmg, gm.StandardPrices, snapshotAttrCache, p1Overkill, p2Overkill, effectiveMinCooldownFloorMs));
+                    timeline.Add(CaptureSnapshot(timeMs, p1, p2, sandstormActive, sandstormNextDmg, gm.StandardPrices, snapshotAttrCache, p1Overkill, p2Overkill, effectiveMinCooldownFloorP1Ms, effectiveModCdrP1, effectiveModCdrP2, effectiveMinCooldownFloorP2Ms));
                     while (nextSnapshotWindowEndMs <= timeMs + TickMs)
                         nextSnapshotWindowEndMs += effectiveSampleInterval;
                 }
@@ -3199,7 +3208,7 @@ public static class CombatSimulator
         }
 
         if (recordTimeline)
-            timeline.Add(CaptureSnapshot(timeMs, p1, p2, sandstormActive, sandstormNextDmg, gm.StandardPrices, snapshotAttrCache, p1Overkill, p2Overkill, effectiveMinCooldownFloorMs));
+            timeline.Add(CaptureSnapshot(timeMs, p1, p2, sandstormActive, sandstormNextDmg, gm.StandardPrices, snapshotAttrCache, p1Overkill, p2Overkill, effectiveMinCooldownFloorP1Ms, effectiveModCdrP1, effectiveModCdrP2, effectiveMinCooldownFloorP2Ms));
 
         if (recordEvents)
         {
@@ -3415,8 +3424,9 @@ public static class CombatSimulator
                 }
 
                 double rawStep = TickMs * speed;
-                // 修复 P1-56：单帧推进上限与 MinCooldownFloorMs（200..1000ms）动态对齐，避免 TurboFrenzy(500ms) 被硬编码 1000ms 腰斩
-                double minCycleCapStep = TickMs * (cdMax / (double)effectiveMinCooldownFloorMs);
+                // 修复 P1-56：单帧推进上限与各侧有效 MinCooldownFloorMs（200..1000ms）动态对齐，避免 TurboFrenzy/海克斯(500ms) 被硬编码 1000ms 腰斩且双方互不干扰
+                int sideMinFloorMs = ReferenceEquals(owner, p2) ? effectiveMinCooldownFloorP2Ms : effectiveMinCooldownFloorP1Ms;
+                double minCycleCapStep = TickMs * (cdMax / (double)sideMinFloorMs);
                 card.CooldownProgressMs += Math.Max(1, (int)Math.Round(Math.Min(rawStep, minCycleCapStep)));
                 if (lastCooldownFireMs.TryGetValue(card, out int prevCdMs) && timeMs - prevCdMs < icdMs)
                 {
@@ -3539,11 +3549,14 @@ public static class CombatSimulator
             double baseMax = side.GetAttribute("TempoGainCooldownMax");
             if (baseMax <= 0) baseMax = 2000.0;
             double flatRed = side.GetAttribute("FlatTempoGainCooldownReduction");
-            double pctRed = Math.Clamp(side.GetAttribute("PercentTempoGainCooldownReduction"), -200.0, 95.0);
-            double effective = (baseMax - flatRed) * (1.0 - pctRed / 100.0);
+            if (!double.IsFinite(flatRed) || flatRed <= -1_000_000.0)
+                return int.MaxValue;
+            double pctRed = Math.Clamp(side.GetAttribute("PercentTempoGainCooldownReduction"), -200.0, 100.0);
+            double afterFlat = Math.Max(0.0, baseMax - flatRed);
+            double effective = afterFlat * (100.0 - pctRed) / 100.0;
             if (double.IsNaN(effective) || double.IsInfinity(effective) || effective >= 1_000_000.0)
                 return int.MaxValue;
-            return Math.Max(100, (int)Math.Round(effective));
+            return Math.Max(100, (int)Math.Round(effective, MidpointRounding.AwayFromZero));
         }
 
         void TickPassiveTempo(PlayerState side, bool wasAliveAtTickStart, ref int elapsedMs)
@@ -4897,6 +4910,32 @@ public static class CombatSimulator
         return false;
     }
 
+    /// <summary>
+    /// 统一计算卡牌在战斗期（含模式/突变词条级冷却缩减 <paramref name="totalModCdr"/> 与动态下限 <paramref name="floorMs"/>）的有效冷却上限（毫秒）。
+    /// 被动卡（无正值基础冷却）恒返回 0；主动卡即使被 100% 缩减或超额平减也不会被误抬回 1000ms，而是精确单调落底至 <paramref name="floorMs"/>。
+    /// 供主循环开火判定与 CaptureSnapshot 快照展示共用，杜绝战中显示 CD / 进度条与实际开火脱节。
+    /// </summary>
+    private static int ComputeEffectiveCardCooldownMaxMs(CardInstance card, double totalModCdr, int floorMs)
+    {
+        int clampedFloor = Math.Clamp(floorMs, 200, 1000);
+        if (totalModCdr <= 1e-6)
+        {
+            double directCd = card.GetAttributeWithCooldownFloor("CooldownMax", clampedFloor);
+            if (!double.IsFinite(directCd) || directCd <= 0.0) return 0;
+            return SafeMath.ToSafeInt(Math.Round(directCd, MidpointRounding.AwayFromZero), clampedFloor, SafeMath.DefaultCombatMax);
+        }
+
+        // 先探测是否为具备正值基础冷却的主动卡（被动卡在任何 floorMs 下都返回 0；主动卡即便被 100% 减 CD 在 floorMs=1 时也返回 >=1）
+        if (card.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 1.0) <= 0.0)
+            return 0;
+
+        double effCd = card.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 0.0);
+        if (!double.IsFinite(effCd) || effCd < 0.0)
+            effCd = 0.0;
+        effCd *= Math.Clamp(1.0 - totalModCdr, 0.0, 1.0);
+        return SafeMath.ToSafeInt(Math.Round(effCd, MidpointRounding.AwayFromZero), clampedFloor, SafeMath.DefaultCombatMax);
+    }
+
     private static CombatTickState CaptureSnapshot(
         int timeMs,
         PlayerState p1,
@@ -4907,8 +4946,14 @@ public static class CombatSimulator
         Dictionary<CardInstance, CachedCardSnapshotAttrs>? attrCache = null,
         int p1Overkill = 0,
         int p2Overkill = 0,
-        int minCooldownFloorMs = 1000)
+        int minCooldownFloorMs = 1000,
+        double p1ModCdr = 0.0,
+        double p2ModCdr = 0.0,
+        int p2MinCooldownFloorMs = -1)
     {
+        int effectiveP1FloorMs = Math.Clamp(minCooldownFloorMs, 200, 1000);
+        int effectiveP2FloorMs = p2MinCooldownFloorMs > 0 ? Math.Clamp(p2MinCooldownFloorMs, 200, 1000) : effectiveP1FloorMs;
+
         static int ReadIntAttr(CardInstance c, string attr)
         {
             double v = c.GetAttribute(attr);
@@ -4916,11 +4961,8 @@ public static class CombatSimulator
             return SafeMath.ToSafeInt(v, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax);
         }
 
-        int ReadCooldownMaxMs(CardInstance c)
-        {
-            double v = c.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs);
-            return SafeMath.ToSafeInt(v, 0, SafeMath.DefaultCombatMax);
-        }
+        static int ReadCooldownMaxMs(CardInstance c, double sideModCdr, int sideMinFloorMs)
+            => ComputeEffectiveCardCooldownMaxMs(c, sideModCdr, sideMinFloorMs);
 
         static int[]? ReadCustomAttrsSparse(CardInstance c)
         {
@@ -4970,7 +5012,7 @@ public static class CombatSimulator
 
         var cards = new List<CardCooldownFrame>(p1.Hand.Cards.Count + p2.Hand.Cards.Count + p1.Skills.Count + p2.Skills.Count);
 
-        void AppendHandFrames(List<CardInstance> handCards)
+        void AppendHandFrames(List<CardInstance> handCards, double sideModCdr, int sideMinFloorMs)
         {
             for (int i = 0; i < handCards.Count; i++)
             {
@@ -4987,7 +5029,7 @@ public static class CombatSimulator
                     {
                         cached.Version = c.AttributeVersion;
                         cached.AmmoMax = c.EffectiveAmmoMax;
-                        cached.CooldownMaxMs = ReadCooldownMaxMs(c);
+                        cached.CooldownMaxMs = ReadCooldownMaxMs(c, sideModCdr, sideMinFloorMs);
                         cached.DamageAmount = ReadIntAttr(c, "DamageAmount");
                         cached.ShieldApplyAmount = ReadIntAttr(c, "ShieldApplyAmount");
                         cached.BurnApplyAmount = ReadIntAttr(c, "BurnApplyAmount");
@@ -5012,7 +5054,7 @@ public static class CombatSimulator
                     cached = new CachedCardSnapshotAttrs
                     {
                         AmmoMax = c.EffectiveAmmoMax,
-                        CooldownMaxMs = ReadCooldownMaxMs(c),
+                        CooldownMaxMs = ReadCooldownMaxMs(c, sideModCdr, sideMinFloorMs),
                         DamageAmount = ReadIntAttr(c, "DamageAmount"),
                         ShieldApplyAmount = ReadIntAttr(c, "ShieldApplyAmount"),
                         BurnApplyAmount = ReadIntAttr(c, "BurnApplyAmount"),
@@ -5033,7 +5075,7 @@ public static class CombatSimulator
                     };
                 }
 
-                double cd = Math.Max(minCooldownFloorMs, cached.CooldownMaxMs > 0 ? cached.CooldownMaxMs : c.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs));
+                double cd = Math.Max(sideMinFloorMs, cached.CooldownMaxMs > 0 ? cached.CooldownMaxMs : ReadCooldownMaxMs(c, sideModCdr, sideMinFloorMs));
                 var frame = new CardCooldownFrame
                 {
                     InstanceId = c.InstanceId,
@@ -5076,11 +5118,11 @@ public static class CombatSimulator
             }
         }
 
-        AppendHandFrames(p1.Hand.Cards);
-        AppendHandFrames(p2.Hand.Cards);
+        AppendHandFrames(p1.Hand.Cards, p1ModCdr, effectiveP1FloorMs);
+        AppendHandFrames(p2.Hand.Cards, p2ModCdr, effectiveP2FloorMs);
         // D2-P1-05 / D3-P1-06：纳入双方 Skills 战中实时快照（支持技能计数器与动态属性同步）
-        AppendHandFrames(p1.Skills);
-        AppendHandFrames(p2.Skills);
+        AppendHandFrames(p1.Skills, p1ModCdr, effectiveP1FloorMs);
+        AppendHandFrames(p2.Skills, p2ModCdr, effectiveP2FloorMs);
 
         static int ReadPlayerIntAttr(PlayerState p, string attr, int fallback = 0)
         {

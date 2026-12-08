@@ -157,6 +157,35 @@ public static class CustomRuleEndpoints
                 ruleSet = dailySpec.RuleSet,
             };
 
+            var officialStartingEvents = OfficialStartingEventCatalog.All.Select(e => new
+            {
+                id = e.Id,
+                cardId = e.CardId,
+                nameZh = e.NameZh,
+                nameEn = e.NameEn,
+                descZh = e.DescZh,
+                category = e.Category,
+                categoryZh = e.CategoryZh,
+                iconHint = e.IconHint,
+                supportsHybrid = e.SupportsHybrid,
+                grantType = e.GrantType,
+            }).ToList();
+
+            var hextechAugments = HextechAugmentCatalog.All.Select(h => new
+            {
+                id = h.Id,
+                tier = h.TierKey,
+                tierZh = h.TierZh,
+                nameZh = h.NameZh,
+                nameEn = h.NameEn,
+                descZh = h.DescZh,
+                conflictGroup = h.ConflictGroup,
+                scoreMultiplierDelta = h.ScoreMultiplierDelta,
+                visualBindingId = h.VisualBindingId,
+            }).ToList();
+
+            int maxMutators = MutatorCatalog.MaxSelectedMutators;
+
             if (rawBase is CardTaxonomyCatalogDto tax)
             {
                 return Results.Json(new
@@ -168,6 +197,9 @@ public static class CustomRuleEndpoints
                     presets,
                     specialModes,
                     mutators,
+                    maxMutators,
+                    officialStartingEvents,
+                    hextechAugments,
                     dailyChallengeInfo,
                 }, JsonOpts);
             }
@@ -186,6 +218,9 @@ public static class CustomRuleEndpoints
             mergedObj["presets"] = JsonSerializer.SerializeToNode(presets, JsonOpts);
             mergedObj["specialModes"] = JsonSerializer.SerializeToNode(specialModes, JsonOpts);
             mergedObj["mutators"] = JsonSerializer.SerializeToNode(mutators, JsonOpts);
+            mergedObj["maxMutators"] = maxMutators;
+            mergedObj["officialStartingEvents"] = JsonSerializer.SerializeToNode(officialStartingEvents, JsonOpts);
+            mergedObj["hextechAugments"] = JsonSerializer.SerializeToNode(hextechAugments, JsonOpts);
             mergedObj["dailyChallengeInfo"] = JsonSerializer.SerializeToNode(dailyChallengeInfo, JsonOpts);
 
             return Results.Json(mergedObj, JsonOpts);
@@ -253,6 +288,16 @@ public static class CustomRuleEndpoints
                 if (!Has("startingExperience"))
                 {
                     incoming.StartingExperience = current.StartingExperience;
+                }
+                if (!Has("startingOfficialEventIds"))
+                {
+                    incoming.StartingOfficialEventIds = current.StartingOfficialEventIds is { Count: > 0 }
+                        ? new List<string>(current.StartingOfficialEventIds)
+                        : new List<string>();
+                }
+                if (!Has("allowMultiplePartnerPortals"))
+                {
+                    incoming.AllowMultiplePartnerPortals = current.AllowMultiplePartnerPortals;
                 }
 
                 // 老客户端在旧的整数种子框里填了新值 → 清空文本种子，让旧整数种子按旧行为生效
@@ -336,12 +381,7 @@ public static class CustomRuleEndpoints
                     warningsZh.Add(note);
                 }
                 ApplyMutatorsForModeSwitch(current, next, targetMode, preserveCustomMutators: false, modHost, extraMutators, filteredMutators);
-                if ((current.StartingItems is { Count: > 0 }) || (current.StartingSkills is { Count: > 0 }))
-                {
-                    string note = "「每日同种子挑战」不带入开局固定物品/技能，已自动清空";
-                    noticesZh.Add(note);
-                    warningsZh.Add(note);
-                }
+                AppendDailyChallengeClearedNotices(current, noticesZh, warningsZh);
             }
             else if (parsedPreset == EGameModePreset.Custom)
             {
@@ -380,7 +420,7 @@ public static class CustomRuleEndpoints
             {
                 return Results.BadRequest(new
                 {
-                    error = $"未知的玩法模式：{modeId}，可选值：Standard、EndlessTower、CrossHeroMayhem、MutatorChallenge、DailyChallenge、BossRush、SandboxLab",
+                    error = $"未知的玩法模式：{modeId}，可选值：Standard、EndlessTower、CrossHeroMayhem、MutatorChallenge、DailyChallenge、BossRush、SandboxLab、HextechAugments",
                 });
             }
 
@@ -421,12 +461,7 @@ public static class CustomRuleEndpoints
                 next = spec.RuleSet.CloneNormalized();
                 next.SelectedArchetypeMask = current.SelectedArchetypeMask;
                 ApplyMutatorsForModeSwitch(current, next, parsedMode, preserveCustomMutators: false, modHost, extraMutators, filteredMutators);
-                if ((current.StartingItems is { Count: > 0 }) || (current.StartingSkills is { Count: > 0 }))
-                {
-                    string note = "「每日同种子挑战」不带入开局固定物品/技能，已自动清空";
-                    noticesZh.Add(note);
-                    warningsZh.Add(note);
-                }
+                AppendDailyChallengeClearedNotices(current, noticesZh, warningsZh);
             }
             else
             {
@@ -585,6 +620,24 @@ public static class CustomRuleEndpoints
                 string? toast = handle.Run.PendingStartToastZh;
                 if (toast != null)
                     handle.Run.PendingStartToastZh = null;
+                var activeHextechIds = handle.Run.ActiveHextechIds.ToArray();
+                var activeHextechDetails = activeHextechIds
+                    .Select(id => HextechAugmentCatalog.TryGet(id))
+                    .Where(m => m != null)
+                    .Select(m => new
+                    {
+                        id = m!.Id,
+                        tier = m.TierKey,
+                        tierZh = m.TierZh,
+                        nameZh = m.NameZh,
+                        descZh = m.DescZh,
+                    })
+                    .ToArray();
+                var activePartnerHeroes = OfficialStartingEventCatalog.CollectPartnerHeroes(
+                    handle.Run.Cards.Values
+                        .Where(c => c.Owner == BazaarGameShared.Domain.Core.Types.ECombatantId.Player && c.Type == BazaarGameShared.Domain.Core.Types.ECardType.Skill)
+                        .Select(RunState.ResolveCoreTemplateId),
+                    handle.Run.Hero.ToString());
                 return Results.Json(new
                 {
                     hasActiveRun = true,
@@ -608,6 +661,11 @@ public static class CustomRuleEndpoints
                     isCustomSeededRun = handle.Run.IsCustomSeededRun,
                     pinnedLineupName = handle.Run.PinnedLineupName,
                     startToastZh = toast,
+                    activeHextechIds,
+                    activeHextechDetails,
+                    activeOpeningEventIds = activeRules.StartingOfficialEventIds.ToArray(),
+                    activePartnerHeroes = activePartnerHeroes.ToArray(),
+                    hextechStageIndex = handle.Run.HextechStageIndex,
                 }, JsonOpts);
             }
             finally
@@ -915,6 +973,17 @@ public static class CustomRuleEndpoints
             AllowsStandardGhostPool: false,
             AllowsLeaderboard: false,
             PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.SandboxLab)),
+        new(
+            ESpecialModeId.HextechAugments.ToString(),
+            ESpecialModeId.HextechAugments,
+            "hextech",
+            GamePlayMode.HextechAugments.ToString(),
+            PresetCatalog.GetSpecialModeNameZh(ESpecialModeId.HextechAugments),
+            "Day 1 / Day 4 / Day 7 三阶段原生三选一海克斯强化（白银/黄金/棱彩，每阶段免费刷新 1 次），选中后常驻技能栏随时查看效果！",
+            "海克斯",
+            AllowsStandardGhostPool: false,
+            AllowsLeaderboard: true,
+            PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.HextechAugments)),
     ];
 
     private static bool TryParsePresetId(string? raw, out EGameModePreset preset)
@@ -993,6 +1062,11 @@ public static class CustomRuleEndpoints
             case "sandbox_lab":
                 mode = ESpecialModeId.SandboxLab;
                 return true;
+            case "hextech":
+            case "hextechaugments":
+            case "hextech_augments":
+                mode = ESpecialModeId.HextechAugments;
+                return true;
             default:
                 return Enum.TryParse(raw.Trim(), ignoreCase: true, out mode);
         }
@@ -1009,7 +1083,8 @@ public static class CustomRuleEndpoints
         mode is ESpecialModeId.MutatorChallenge
             or ESpecialModeId.EndlessTower
             or ESpecialModeId.CrossHeroMayhem
-            or ESpecialModeId.BossRush;
+            or ESpecialModeId.BossRush
+            or ESpecialModeId.HextechAugments;
 
     private static List<PresetCardSpec> CloneStartingCardSpecs(List<PresetCardSpec>? source)
     {
@@ -1093,7 +1168,7 @@ public static class CustomRuleEndpoints
             {
                 var report = MutatorCatalog.NormalizeAndResolveConflictsWithReport(
                     current.MutatorIds,
-                    maxCount: 4,
+                    maxCount: MutatorCatalog.MaxSelectedMutators,
                     extraMutators: extraMutators,
                     preserveUnregistered: modHost == null);
                 next.MutatorIds = report.KeptIds;
@@ -1125,6 +1200,29 @@ public static class CustomRuleEndpoints
         }
     }
 
+    private static void AppendDailyChallengeClearedNotices(
+        CustomRunRuleSet current,
+        List<string> noticesZh,
+        List<string> warningsZh)
+    {
+        var clearedParts = new List<string>(4);
+        if ((current.StartingItems is { Count: > 0 }) || (current.StartingSkills is { Count: > 0 }))
+            clearedParts.Add("开局固定物品/技能");
+        if (current.StartingOfficialEventIds is { Count: > 0 })
+            clearedParts.Add("开局官方活动");
+        if (current.AllowMultiplePartnerPortals)
+            clearedParts.Add("多搭档传送门");
+        if (current.GhostOpponentMode == EGhostOpponentMode.FixedLineup || !string.IsNullOrWhiteSpace(current.SelectedGhostLineupId))
+            clearedParts.Add("固定对手剧本");
+
+        if (clearedParts.Count > 0)
+        {
+            string note = $"「每日同种子挑战」为保证公平同种子榜单，不带入{string.Join("、", clearedParts)}，已自动清空/重置";
+            noticesZh.Add(note);
+            warningsZh.Add(note);
+        }
+    }
+
     private static void PreserveUserPreferencesAcrossSwitch(
         CustomRunRuleSet current,
         CustomRunRuleSet next,
@@ -1134,18 +1232,26 @@ public static class CustomRuleEndpoints
         {
             next.SelectedModIds = new List<string>(current.SelectedModIds);
         }
-        // 非每日挑战切换模式/预设时保留玩家已配置的开局固定物品与技能（与 F8 本地切模式逻辑对齐）
+        // 非每日挑战切换模式/预设时保留玩家已配置的开局固定物品、技能、官方开局活动、多搭档设置与固定对手剧本（与 F8 本地切模式逻辑对齐）
         if (targetMode != ESpecialModeId.DailyChallenge)
         {
             if (current.StartingItems is { Count: > 0 })
                 next.StartingItems = CloneStartingCardSpecs(current.StartingItems);
             if (current.StartingSkills is { Count: > 0 })
                 next.StartingSkills = CloneStartingCardSpecs(current.StartingSkills);
+            if (current.StartingOfficialEventIds is { Count: > 0 })
+                next.StartingOfficialEventIds = new List<string>(current.StartingOfficialEventIds);
+            next.AllowMultiplePartnerPortals = current.AllowMultiplePartnerPortals;
+            next.GhostOpponentMode = current.GhostOpponentMode;
+            next.SelectedGhostLineupId = current.SelectedGhostLineupId;
         }
-        // 保留种子、每日对手剧本与随机英雄排除名单
+        else
+        {
+            next.GhostOpponentMode = EGhostOpponentMode.Random;
+            next.SelectedGhostLineupId = null;
+        }
+        // 保留种子与随机英雄排除名单
         next.CustomSeedText = current.CustomSeedText;
-        next.GhostOpponentMode = current.GhostOpponentMode;
-        next.SelectedGhostLineupId = current.SelectedGhostLineupId;
         next.ExcludedRandomHeroes = current.ExcludedRandomHeroes is { Count: > 0 }
             ? new List<string>(current.ExcludedRandomHeroes)
             : new List<string>();

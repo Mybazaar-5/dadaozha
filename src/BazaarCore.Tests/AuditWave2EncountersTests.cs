@@ -477,6 +477,7 @@ public sealed class AuditWave2EncountersTests
             }
 
             // 达到门槛日后可成功触发，且标记单次访问后不再重出
+            // （P0-1 对齐官服后 7 英雄专属 Takeover 日概率为 ~1.3%~1.8%，单小时约 0.35%~0.45%，需足够抽样轮次避免随机漏检）
             var activeRun = new RunState
             {
                 RunId = $"tk_on_{hero}",
@@ -489,7 +490,7 @@ public sealed class AuditWave2EncountersTests
             };
             var activeShop = new ShopEngine(activeRun, Pool.Value, Repo.Value, activeRun.CustomRules);
             bool triggered = false;
-            for (int i = 0; i < 150; i++)
+            for (int i = 0; i < 4000; i++)
             {
                 activeRun.VisitedDayEncounterIds.Clear();
                 activeRun.VisitedSingleSpawnEncounterIds.Clear();
@@ -503,7 +504,7 @@ public sealed class AuditWave2EncountersTests
             Assert.True(triggered, $"英雄 {hero} 在 Day {minDay} 应当触发专属 IsTakeover 奇遇 {expectedId}");
 
             activeRun.VisitedSingleSpawnEncounterIds.Add(expectedId);
-            for (int i = 0; i < 60; i++)
+            for (int i = 0; i < 200; i++)
             {
                 activeRun.VisitedDayEncounterIds.Clear();
                 activeShop.DealHourEncounters();

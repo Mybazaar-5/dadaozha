@@ -781,9 +781,9 @@ internal sealed partial class CustomGameplayUI
         _socialSpectateContainer = _ui.CreateVerticalGroup("SpectateList", specCard.transform, spacing: 4f).transform;
         _socialReplaysContainer = _ui.CreateVerticalGroup("ReplaysList", specCard.transform, spacing: 4f).transform;
 
-        // 4. 模式排行榜（D6-P1-11：完整补齐全部 7 榜：无尽/Boss车轮/每日/排位/肉鸽词条/跨职业/锦标赛）
+        // 4. 模式排行榜（D6-P1-11：完整补齐全部 8 榜：无尽/Boss车轮/每日/排位/肉鸽词条/跨职业/海克斯强化/锦标赛）
         var lbCard = _ui.CreateCard("SocialLeaderboardCard", _socialTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 6f);
-        var lbTitle = _ui.CreateText("Title", lbCard.transform, "玩法模式排行榜（7 大全模式榜单）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var lbTitle = _ui.CreateText("Title", lbCard.transform, "玩法模式排行榜（8 大全模式榜单）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(lbTitle.gameObject, minH: 24f);
 
         var lbRow1 = _ui.CreateHorizontalRow("LbRow1", lbCard.transform, spacing: 6f);
@@ -832,6 +832,20 @@ internal sealed partial class CustomGameplayUI
         string presetSnap = _normalRules?.PresetId ?? "PureOfficial";
         var mutatorsSnap = _normalRules?.MutatorIds != null ? new List<string>(_normalRules.MutatorIds) : new List<string>();
         var modsSnap = _lobbyRules?.SelectedModIds != null ? new List<string>(_lobbyRules.SelectedModIds) : new List<string>();
+        var startingEventsSnap = _normalRules?.StartingOfficialEventIds != null
+            ? new List<string>(_normalRules.StartingOfficialEventIds)
+            : new List<string>();
+        bool allowMultiPartnerSnap = _normalRules?.AllowMultiplePartnerPortals == true;
+
+        var rulesSnap = _normalRules != null ? _normalRules.Clone() : new CustomRunRuleSet();
+        rulesSnap.SpecialModeId = modeSnap;
+        rulesSnap.PresetId = presetSnap;
+        rulesSnap.PlayerCap = capSnap;
+        rulesSnap.MutatorIds = new List<string>(mutatorsSnap);
+        rulesSnap.SelectedModIds = new List<string>(modsSnap);
+        rulesSnap.StartingOfficialEventIds = new List<string>(startingEventsSnap);
+        rulesSnap.AllowMultiplePartnerPortals = allowMultiPartnerSnap;
+        rulesSnap.RefreshPowerFlag();
 
         _ = Task.Run(async () =>
         {
@@ -845,6 +859,9 @@ internal sealed partial class CustomGameplayUI
                 presetId = presetSnap,
                 mutatorIds = mutatorsSnap,
                 selectedModIds = modsSnap,
+                startingOfficialEventIds = startingEventsSnap,
+                allowMultiplePartnerPortals = allowMultiPartnerSnap,
+                rules = rulesSnap,
             };
             var resp = await NameAuth.PostJsonAsync("/lobbies", payload).ConfigureAwait(false);
             _pendingUpdates.Enqueue(() =>
@@ -1722,7 +1739,7 @@ internal sealed partial class CustomGameplayUI
         AddQoLToggle(qolCard.transform, "[3] 十天票去白闪（仅跳过微缩世界跃迁刺眼白闪，不影响其他必要转场）", () => BazaarLauncherPlugin.SkipTinyWorldFlash);
         AddQoLToggle(qolCard.transform, "[4] 跳过 PvP VS 过场动画（极速进入战斗发牌就绪）", () => BazaarLauncherPlugin.SkipPvpVsIntro);
         AddQoLToggle(qolCard.transform, "[5] 移除棋盘发牌与揭幕冗余特效（卡牌与棋盘即刻清晰可见，零遮罩残留）", () => BazaarLauncherPlugin.SkipBoardRevealEffect);
-        AddQoLToggle(qolCard.transform, "[6] 快速开箱（安全缩放开箱动画延迟与杠杆等待，奖励结算零异常）", () => BazaarLauncherPlugin.FastChestOpening);
+        AddQoLToggle(qolCard.transform, "[6] 极速开箱体验（8x快进开箱与重复动画、自动拉杆、一键十连与全开汇总，关闭即还原原版）", () => BazaarLauncherPlugin.FastChestOpening);
         AddQoLToggle(qolCard.transform, "[7] 局内快捷投降入口（右下角低调暗金按钮 + ESC 栏，必须二次确认防误触）", () => BazaarLauncherPlugin.QuickSurrenderButton);
         AddQoLToggle(qolCard.transform, "[8] 主大厅随机英雄右键/角标排除（同步服务端 ExcludedRandomHeroes）", () => BazaarLauncherPlugin.HeroRandomExclude);
 

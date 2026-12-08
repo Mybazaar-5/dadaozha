@@ -343,7 +343,7 @@ public sealed class LobbyStore
                 if (_byId.ContainsKey(row.LobbyId)) continue;
 
                 CustomRunRuleSet rules;
-                try { rules = JsonSerializer.Deserialize<CustomRunRuleSet>(row.RulesJson, StorageJsonOpts)?.CloneNormalized() ?? new CustomRunRuleSet(); }
+                try { rules = JsonSerializer.Deserialize<CustomRunRuleSet>(row.RulesJson, StorageJsonOpts)?.CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true) ?? new CustomRunRuleSet(); }
                 catch { rules = new CustomRunRuleSet(); }
 
                 List<string> banned;
@@ -2674,7 +2674,7 @@ public sealed class LobbyStore
         string? modeIdOverride = null,
         string? presetIdOverride = null)
     {
-        var normalized = (incomingRules ?? lobby.Rules ?? new CustomRunRuleSet()).CloneNormalized();
+        var normalized = (incomingRules ?? lobby.Rules ?? new CustomRunRuleSet()).CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
         // 锦标赛边界：清空房主个人种子与对手剧本三字段，防止带入锦标赛大厅
         normalized.CustomSeedText = null;
         normalized.GhostOpponentMode = EGhostOpponentMode.Random;
@@ -2713,7 +2713,7 @@ public sealed class LobbyStore
             var merged = new List<string>(normalized.BannedEncounterIds);
             merged.AddRange(bannedEncounterIds);
             normalized.BannedEncounterIds = merged;
-            normalized = normalized.CloneNormalized();
+            normalized = normalized.CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
         }
         lobby.BannedEncounterIds = new List<string>(normalized.BannedEncounterIds);
 
@@ -2776,6 +2776,7 @@ public sealed class LobbyStore
             "daily" or "daily_challenge" or "dailychallenge" => ESpecialModeId.DailyChallenge,
             "boss" or "boss_rush" or "bossrush" => ESpecialModeId.BossRush,
             "sandbox" or "sandbox_lab" or "sandboxlab" => ESpecialModeId.SandboxLab,
+            "hextech" or "hextech_augments" or "hextechaugments" => ESpecialModeId.HextechAugments,
             _ => Enum.TryParse<ESpecialModeId>(raw, ignoreCase: true, out var parsed) ? parsed : fallback,
         };
 
@@ -2929,13 +2930,17 @@ public static class TournamentEndpoints
                 var mEnum = !string.IsNullOrWhiteSpace(modeId) ? LobbyStore.ParseSpecialModeId(modeId) : ESpecialModeId.Standard;
                 parsedRules = PresetCatalog.Create(pEnum, mEnum);
             }
-            if (parsedRules != null && mutatorIds is { Count: > 0 })
-            {
-                parsedRules.MutatorIds = MutatorCatalog.NormalizeAndResolveConflicts(mutatorIds);
-            }
             if (parsedRules != null && selectedModIds is { Count: > 0 })
             {
                 parsedRules.SelectedModIds = selectedModIds;
+            }
+            if (parsedRules != null && mutatorIds is { Count: > 0 })
+            {
+                parsedRules.MutatorIds = MutatorCatalog.NormalizeAndResolveConflicts(
+                    mutatorIds,
+                    maxCount: MutatorCatalog.MaxSelectedMutators,
+                    extraMutators: null,
+                    preserveUnregistered: true);
             }
 
             // 修复 16 人爆房：未携带房主自定义 rules.PlayerCap 时，无视原版客户端硬编码发来的 playerCap=16，统一默认 8 人

@@ -186,7 +186,7 @@ public enum EGameModePreset
 }
 
 /// <summary>
-/// 精细玩法模式枚举（标准模式 + 5 大新玩法模式，其中突变词条与每日同种子细分为两个独立模式 ID 以支持独立排行榜与持久化）。
+/// 精细玩法模式枚举（标准模式 + 6 大新玩法模式，其中突变词条与每日同种子细分为两个独立模式 ID，另新增海克斯强化模式，支持独立排行榜与持久化）。
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum ESpecialModeId
@@ -197,11 +197,12 @@ public enum ESpecialModeId
     MutatorChallenge = 3,
     DailyChallenge = 4,
     BossRush = 5,
-    SandboxLab = 6
+    SandboxLab = 6,
+    HextechAugments = 7
 }
 
 /// <summary>
-/// 顶层玩法模式分组枚举（对齐客户端大厅 UI 6 大入口卡片）。
+/// 顶层玩法模式分组枚举（对齐客户端大厅 UI 玩法入口卡片）。
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum GamePlayMode
@@ -211,7 +212,8 @@ public enum GamePlayMode
     CrossHeroMayhem = 2,
     MutatorAndDailyChallenge = 3,
     BossRush = 4,
-    SandboxLab = 5
+    SandboxLab = 5,
+    HextechAugments = 6
 }
 
 /// <summary>
@@ -297,6 +299,7 @@ public static class PresetCatalog
         ESpecialModeId.DailyChallenge => "每日同种子挑战",
         ESpecialModeId.BossRush => "Boss 车轮战",
         ESpecialModeId.SandboxLab => "沙盒构筑实验室",
+        ESpecialModeId.HextechAugments => "海克斯强化",
         _ => "标准经典"
     };
 
@@ -392,6 +395,7 @@ public static class PresetCatalog
         ESpecialModeId.MutatorChallenge or ESpecialModeId.DailyChallenge => GamePlayMode.MutatorAndDailyChallenge,
         ESpecialModeId.BossRush => GamePlayMode.BossRush,
         ESpecialModeId.SandboxLab => GamePlayMode.SandboxLab,
+        ESpecialModeId.HextechAugments => GamePlayMode.HextechAugments,
         _ => GamePlayMode.Standard
     };
 
@@ -402,6 +406,7 @@ public static class PresetCatalog
         GamePlayMode.MutatorAndDailyChallenge => isDailyChallenge ? ESpecialModeId.DailyChallenge : ESpecialModeId.MutatorChallenge,
         GamePlayMode.BossRush => ESpecialModeId.BossRush,
         GamePlayMode.SandboxLab => ESpecialModeId.SandboxLab,
+        GamePlayMode.HextechAugments => ESpecialModeId.HextechAugments,
         _ => ESpecialModeId.Standard
     };
 }
@@ -463,6 +468,9 @@ public sealed class CustomMutatorRuleSummary
 /// </summary>
 public static class MutatorCatalog
 {
+    /// <summary>单局允许同时勾选的肉鸽突变词条统一上限（解除旧版 4 条硬截断，覆盖全部非互斥内置词条并预留 Mod 词条空间）。</summary>
+    public const int MaxSelectedMutators = 16;
+
     public const string TurboFrenzy = "turbo_frenzy";
     public const string AllEnchanted = "all_enchanted";
     public const string DoubleEconomy = "double_economy";
@@ -579,9 +587,9 @@ public static class MutatorCatalog
     }
 
     /// <summary>
-    /// 清洗、去重、过滤非法词条并按互斥组（ConflictGroup）消解冲突，最多保留 <paramref name="maxCount"/> 条（默认 4 条）。
+    /// 清洗、去重、过滤非法词条并按互斥组（ConflictGroup）消解冲突，最多保留 <paramref name="maxCount"/> 条（默认 <see cref="MaxSelectedMutators"/>）。
     /// </summary>
-    public static List<string> NormalizeAndResolveConflicts(IEnumerable<string>? ids, int maxCount = 4)
+    public static List<string> NormalizeAndResolveConflicts(IEnumerable<string>? ids, int maxCount = MaxSelectedMutators)
         => NormalizeAndResolveConflicts(ids, maxCount, extraMutators: null);
 
     /// <summary>
@@ -611,7 +619,7 @@ public static class MutatorCatalog
     /// </summary>
     public static MutatorNormalizationResult NormalizeAndResolveConflictsWithReport(
         IEnumerable<string>? ids,
-        int maxCount = 4,
+        int maxCount = MaxSelectedMutators,
         IReadOnlyDictionary<string, MutatorMetadata>? extraMutators = null,
         bool preserveUnregistered = false)
     {
@@ -705,7 +713,7 @@ public static class MutatorCatalog
         double baseMult = PresetCatalog.ById.TryGetValue(preset, out var p) ? p.ScoreMultiplier : 1.0;
         if (mutatorIds != null)
         {
-            foreach (var id in NormalizeAndResolveConflicts(mutatorIds, maxCount: 14, extraMutators))
+            foreach (var id in NormalizeAndResolveConflicts(mutatorIds, maxCount: MaxSelectedMutators, extraMutators))
             {
                 var m = TryGet(id, extraMutators);
                 if (m != null)
@@ -733,7 +741,7 @@ public static class MutatorCatalog
         int extraShopSlots = 0;
         var merged = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var id in NormalizeAndResolveConflicts(activeMutatorIds, maxCount: 14, extraMutators))
+        foreach (var id in NormalizeAndResolveConflicts(activeMutatorIds, maxCount: MaxSelectedMutators, extraMutators))
         {
             var m = TryGet(id, extraMutators);
             if (m == null) continue;
@@ -1024,6 +1032,14 @@ public sealed class CustomRunRuleSet
     [JsonPropertyName("excludedRandomHeroes")]
     public List<string> ExcludedRandomHeroes { get; set; } = new();
 
+    /// <summary>开局串联执行的官方活动 ID 列表（支持自由多选与跨模式杂交，Day 1 以 0 小时消耗按序执行，最多 8 项；每日挑战强制忽略）。</summary>
+    [JsonPropertyName("startingOfficialEventIds")]
+    public List<string> StartingOfficialEventIds { get; set; } = new();
+
+    /// <summary>是否允许同一对局多次进入「搭档传送门」并叠加多名跨英雄搭档（默认 false 沿用原版单搭档自锁）。</summary>
+    [JsonPropertyName("allowMultiplePartnerPortals")]
+    public bool AllowMultiplePartnerPortals { get; set; } = false;
+
     [JsonIgnore]
     public GamePlayMode PlayModeCategory => PresetCatalog.ToGamePlayMode(SpecialModeId);
 
@@ -1046,6 +1062,17 @@ public sealed class CustomRunRuleSet
 
     [JsonIgnore]
     public bool ShouldSkipCareerAndLeaderboard => IsSandboxRun;
+
+    /// <summary>
+    /// 判断单人局是否因开启非公平自定义项（沙盒、固定对手剧本、开局免费官方活动或多次搭档传送门）而应跳过正式公平排行榜写入。
+    /// 注意：生涯统计、对局宝箱与挑战进度仍由 <see cref="ShouldSkipCareerAndLeaderboard"/> 单独控制，绝不误伤正常局与锦标赛房间榜。
+    /// </summary>
+    [JsonIgnore]
+    public bool ShouldSkipOfficialLeaderboard =>
+        IsSandboxRun
+        || GhostOpponentMode == EGhostOpponentMode.FixedLineup
+        || (StartingOfficialEventIds is { Count: > 0 })
+        || AllowMultiplePartnerPortals;
 
     /// <summary>
     /// 序列化暴露的强力自定义判定属性：纯 0~3 个流派倾向微调不会脱离标准镜像池；
@@ -1098,7 +1125,9 @@ public sealed class CustomRunRuleSet
 
         bool noPresetCards =
             (StartingItems == null || StartingItems.Count == 0) &&
-            (StartingSkills == null || StartingSkills.Count == 0);
+            (StartingSkills == null || StartingSkills.Count == 0) &&
+            (StartingOfficialEventIds == null || StartingOfficialEventIds.Count == 0) &&
+            !AllowMultiplePartnerPortals;
 
         bool noLootOrBanMods =
             (BannedEncounterIds == null || BannedEncounterIds.Count == 0) &&
@@ -1147,6 +1176,8 @@ public sealed class CustomRunRuleSet
 
         if (self.StartingItems.Count > 0
             || self.StartingSkills.Count > 0
+            || self.StartingOfficialEventIds.Count > 0
+            || self.AllowMultiplePartnerPortals
             || self.BannedEncounterIds.Count > 0
             || !string.IsNullOrWhiteSpace(self.CustomModeId))
         {
@@ -1194,7 +1225,7 @@ public sealed class CustomRunRuleSet
         }
 
         // 词条偏离判定：标准/沙盒模式附加任意词条即偏离预设；每日挑战篡改当日词条即偏离预设；
-        // 四大支持词条叠加模式（肉鸽词条/无尽爬塔/跨职业大乱斗/Boss车轮战）保留基础难度预设（1.0x/0.8x/2.0x）以与词条倍率正交叠加
+        // 五大支持词条叠加模式（肉鸽词条/无尽爬塔/跨职业大乱斗/Boss车轮战/海克斯强化）保留基础难度预设（1.0x/0.8x/2.0x）以与词条倍率正交叠加
         if (self.SpecialModeId is ESpecialModeId.Standard or ESpecialModeId.SandboxLab)
         {
             if (self.MutatorIds.Count > 0)
@@ -1242,6 +1273,7 @@ public sealed class CustomRunRuleSet
             ESpecialModeId.MutatorChallenge => "mutator",
             ESpecialModeId.DailyChallenge => "daily",
             ESpecialModeId.BossRush => "boss_rush",
+            ESpecialModeId.HextechAugments => "hextech",
             _ => !IsCustomPowerModified()
                 ? "standard"
                 : PresetId switch
@@ -1318,7 +1350,7 @@ public sealed class CustomRunRuleSet
             PresetId = Enum.IsDefined(PresetId) ? PresetId : EGameModePreset.PureOfficial,
             SpecialModeId = specialMode,
             CustomModeId = string.IsNullOrWhiteSpace(CustomModeId) ? null : CustomModeId.Trim(),
-            MutatorIds = MutatorCatalog.NormalizeAndResolveConflicts(MutatorIds, maxCount: 4, extraMutators, preserveUnregisteredMutators),
+            MutatorIds = MutatorCatalog.NormalizeAndResolveConflicts(MutatorIds, maxCount: MutatorCatalog.MaxSelectedMutators, extraMutators, preserveUnregisteredMutators),
             DailyChallengeDate = effectiveDailyDate,
             FixedRunSeed = effectiveFixedSeed,
             EndlessMaxDay = Math.Clamp(EndlessMaxDay, 11, 99),
@@ -1335,11 +1367,19 @@ public sealed class CustomRunRuleSet
             DisableFatesRevive = DisableFatesRevive,
             SelectedModIds = CloneDistinctIds(SelectedModIds, maxCount: 16),
             CustomSeedText = seedText,
-            GhostOpponentMode = Enum.IsDefined(GhostOpponentMode) ? GhostOpponentMode : EGhostOpponentMode.Random,
-            SelectedGhostLineupId = string.IsNullOrWhiteSpace(SelectedGhostLineupId) || SelectedGhostLineupId.Trim().Length > 64
+            GhostOpponentMode = specialMode == ESpecialModeId.DailyChallenge
+                ? EGhostOpponentMode.Random
+                : (Enum.IsDefined(GhostOpponentMode) ? GhostOpponentMode : EGhostOpponentMode.Random),
+            SelectedGhostLineupId = specialMode == ESpecialModeId.DailyChallenge
+                || string.IsNullOrWhiteSpace(SelectedGhostLineupId)
+                || SelectedGhostLineupId.Trim().Length > 64
                 ? null
                 : SelectedGhostLineupId.Trim(),
-            ExcludedRandomHeroes = NormalizeExcludedRandomHeroes(ExcludedRandomHeroes)
+            ExcludedRandomHeroes = NormalizeExcludedRandomHeroes(ExcludedRandomHeroes),
+            StartingOfficialEventIds = specialMode == ESpecialModeId.DailyChallenge
+                ? new List<string>()
+                : OfficialStartingEventCatalog.NormalizeIds(StartingOfficialEventIds),
+            AllowMultiplePartnerPortals = specialMode != ESpecialModeId.DailyChallenge && AllowMultiplePartnerPortals
         };
 
         return normalized;
@@ -1549,5 +1589,893 @@ public sealed class CustomRunRuleSet
         }
 
         return result;
+    }
+}
+
+/// <summary>
+/// 官方开局/季节/稀有活动元数据定义（供自定义开局自由多选与跨模式杂交使用）。
+/// </summary>
+public sealed record OfficialStartingEventMetadata(
+    string Id,
+    string CardId,
+    string NameZh,
+    string NameEn,
+    string DescZh,
+    string Category,
+    string CategoryZh,
+    string IconHint,
+    bool SupportsHybrid,
+    string GrantType);
+
+/// <summary>
+/// 官方活动开局与搭档传送门跨英雄混池权威目录（严格对齐双端契约）。
+/// </summary>
+public static class OfficialStartingEventCatalog
+{
+    public const int MaxStartingEvents = 8;
+
+    public const string PartnerPortalId = "partner_portal";
+    public const string PartnerPortalCardId = "d16c204b-33d5-41d8-9621-67b240cd1fd5";
+    public const string BjornGiftExchangeId = "bjorn_gift_exchange";
+    public const string BjornGiftExchangeCardId = "a64974ac-1250-41fe-aada-508b22c93ac4";
+    public const string UndergroundResistanceId = "underground_resistance";
+    public const string UndergroundResistanceSkillCardId = "254017cc-e3b9-486e-9276-850867ceba6b";
+    public const string AnnexianSabotageId = "annexian_sabotage";
+    public const string AnnexianSabotageSkillCardId = "63c3c74e-8a01-44cf-a629-2b12aa842264";
+    public const string StarterSkillChoiceId = "starter_skill_choice";
+    public const string TravelAgentId = "travel_agent";
+    public const string TravelAgentCardId = "002d8f6d-0e36-4921-89ed-3f0f28682d7b";
+    public const string GrandOpeningId = "grand_opening";
+    public const string GrandOpeningCardId = "39e4aeb6-06f8-45af-a5d1-7e0ca01bd194";
+    public const string TrophyHuntId = "trophy_hunt";
+    public const string TrophyHuntCardId = "9ddb3457-d4a5-45ec-913e-ae52fce9cb22";
+    public const string WishingFountainId = "wishing_fountain";
+    public const string WishingFountainCardId = "3212ade4-8e23-49cd-b9b5-f729280ba0b5";
+    public const string MysteryBoxId = "mystery_box";
+    public const string MysteryBoxCardId = "e78da732-de3f-443f-8e3e-94d0dcfb63dd";
+    public const string StreetFestivalId = "street_festival";
+    public const string StreetFestivalCardId = "2ee65e2b-c679-41b6-812d-5dd59a5cb27a";
+    public const string TheCultId = "the_cult";
+    public const string TheCultCardId = "bf1594cc-7f65-4236-b95f-ed2f521739de";
+    public const string MysteriousPortalId = "mysterious_portal";
+    public const string MysteriousPortalCardId = "b7acf32d-79f8-4040-810f-4fb44e16682b";
+    public const string BazaarConId = "bazaarcon";
+    public const string BazaarConCardId = "6e840bf1-1cda-4c20-9c6b-44b4523c31a1";
+
+    /// <summary>全部 14 项可作为开局启动项并自由杂交的官方活动。</summary>
+    public static IReadOnlyList<OfficialStartingEventMetadata> All { get; } =
+    [
+        new(PartnerPortalId, PartnerPortalCardId, "搭档传送门", "Partner Portal",
+            "开局免费选择一位跨英雄搭档技能，常规商店将持续混入该搭档英雄的专属物品，并解锁对应 Forja 跨界祭坛（支持开启多搭档杂交）",
+            "seasonal", "官方赛季活动", "portal", true, "encounter"),
+        new(BjornGiftExchangeId, BjornGiftExchangeCardId, "比约恩的礼物交换", "Bjorn's Gift Exchange",
+            "官方节日限定活动：开局进入比约恩的礼物台，免费挑选或交换一件节日惊喜礼盒与稀有奖励",
+            "seasonal", "官方赛季活动", "gift", true, "encounter"),
+        new(UndergroundResistanceId, UndergroundResistanceSkillCardId, "地下反抗军（快递包裹）", "Underground Resistance",
+            "官方赛季活动技能：开局直接装备「地下反抗军」并立即获赠 1 份反抗军快递包裹，此后每日开始继续派发神秘包裹",
+            "seasonal", "官方赛季活动", "package", true, "skill"),
+        new(AnnexianSabotageId, AnnexianSabotageSkillCardId, "安尼克西亚破坏行动", "Annexian Sabotage",
+            "官方赛季活动技能：开局直接装备传奇词条技能「安尼克西亚破坏行动」，为整局博弈引入充能减半与高风险博弈规则",
+            "seasonal", "官方赛季活动", "sabotage", true, "skill"),
+        new(StarterSkillChoiceId, string.Empty, "经典开局技能三选一", "Starter Skill Selection",
+            "官方经典开局体验：进入 Day 1 Hour 1 前额外进行一次免费本职业起始技能三选一（可与其他官方活动自由叠加）",
+            "opening", "经典开局事件", "skill", true, "starter_skills"),
+        new(TravelAgentId, TravelAgentCardId, "旅行社（开局路线抉择）", "The Travel Agent",
+            "官方经典开局奇遇：从多条特色旅行路线中挑选开局起步礼包（金钱/经验/强力装备等）",
+            "opening", "经典开局事件", "compass", true, "encounter"),
+        new(GrandOpeningId, GrandOpeningCardId, "盛大开业", "Grand Opening",
+            "官方盛大开业活动：开局立刻享受开业庆典特供道具或超值资源起步",
+            "opening", "经典开局事件", "sparkle", true, "encounter"),
+        new(TrophyHuntId, TrophyHuntCardId, "战利品狩猎", "Trophy Hunt",
+            "官方狩猎活动：开局直接获得狩猎挑战与专属战利品补给选择",
+            "opening", "经典开局事件", "trophy", true, "encounter"),
+        new(WishingFountainId, WishingFountainCardId, "许愿池", "Wishing Fountain",
+            "官方稀有奇遇：开局投入金币或许下心愿，抽取高回报装备、技能或属性祝福",
+            "rare_event", "稀有奇遇活动", "fountain", true, "encounter"),
+        new(MysteryBoxId, MysteryBoxCardId, "神秘盲盒", "Mystery Box",
+            "官方稀有奇遇：开局即拆神秘盲盒，赌一件随机惊喜物品或稀有效果",
+            "rare_event", "稀有奇遇活动", "box", true, "encounter"),
+        new(StreetFestivalId, StreetFestivalCardId, "街头庆典", "Street Festival",
+            "官方稀有奇遇：开局进入热闹的街头集市，挑选多位庆典摊主与额外事件",
+            "rare_event", "稀有奇遇活动", "festival", true, "encounter"),
+        new(TheCultId, TheCultCardId, "神秘教派", "The Cult",
+            "官方稀有奇遇：开局直面教派试炼与禁忌契约，以高风险换取逆天构筑核心",
+            "rare_event", "稀有奇遇活动", "cult", true, "encounter"),
+        new(MysteriousPortalId, MysteriousPortalCardId, "神秘传送门", "Mysterious Portal",
+            "官方稀有奇遇：开局穿越未知位面，直通稀有遭遇或强力跨界奖励",
+            "rare_event", "稀有奇遇活动", "vortex", true, "encounter"),
+        new(BazaarConId, BazaarConCardId, "巴扎漫展", "BazaarCON",
+            "官方稀有庆典：开局步入巴扎年度盛会，挑选限定主题装备与庆典增益",
+            "rare_event", "稀有奇遇活动", "convention", true, "encounter")
+    ];
+
+    public static IReadOnlyDictionary<string, OfficialStartingEventMetadata> ById { get; } =
+        All.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+
+    public static IReadOnlyDictionary<string, OfficialStartingEventMetadata> ByCardId { get; } =
+        All.Where(x => !string.IsNullOrWhiteSpace(x.CardId))
+           .ToDictionary(x => x.CardId, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Partner Portal 8 个搭档技能 TemplateId → 对应跨英雄名称（已从 GameData.db 全量精确核验）。
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> PartnerSkillToHero { get; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["afe451fd-7726-4ed6-9ad9-48d917a12012"] = HeroNames.Vanessa,
+            ["645e8d63-24be-4ce8-a633-7df736826d95"] = HeroNames.Pygmalien,
+            ["2f43270c-1f5b-456c-aa86-5c186e6d3fea"] = HeroNames.Dooley,
+            ["3bc339db-f463-4390-bf2e-31f2a5008b3f"] = HeroNames.Mak,
+            ["2e70face-81e0-4d1e-8c03-3bcc3efc2625"] = HeroNames.Jules,
+            ["aff2654a-a1d4-4c04-8438-4e3f18e136cd"] = HeroNames.Stelle,
+            ["84092bda-9617-431a-a12c-6f93edd024a9"] = HeroNames.Karnok,
+            ["c5541759-7bcb-4892-8fa5-b4c865eef40d"] = HeroNames.Hero8
+        };
+
+    /// <summary>尝试通过已知活动 ID 或卡片 GUID 解析元数据。</summary>
+    public static OfficialStartingEventMetadata? TryResolve(string? rawIdOrCardId)
+    {
+        if (string.IsNullOrWhiteSpace(rawIdOrCardId))
+            return null;
+        string trimmed = rawIdOrCardId.Trim();
+        if (ById.TryGetValue(trimmed, out var byId))
+            return byId;
+        if (ByCardId.TryGetValue(trimmed, out var byCard))
+            return byCard;
+        return null;
+    }
+
+    /// <summary>尝试将搭档技能 TemplateId 解析为对应的搭档英雄规范名。</summary>
+    public static bool TryGetPartnerHeroFromSkillId(string? skillTemplateId, out string partnerHero)
+    {
+        if (!string.IsNullOrWhiteSpace(skillTemplateId) &&
+            PartnerSkillToHero.TryGetValue(skillTemplateId.Trim(), out var hero))
+        {
+            partnerHero = hero;
+            return true;
+        }
+        partnerHero = string.Empty;
+        return false;
+    }
+
+    /// <summary>从玩家技能模板 ID 集合中提取所有已激活的搭档英雄列表（排除玩家自身英雄，保序去重）。</summary>
+    public static List<string> CollectPartnerHeroes(IEnumerable<string>? skillTemplateIds, string? selfHero = null)
+    {
+        var result = new List<string>();
+        if (skillTemplateIds == null)
+            return result;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sid in skillTemplateIds)
+        {
+            if (TryGetPartnerHeroFromSkillId(sid, out var hero)
+                && !string.Equals(hero, selfHero, StringComparison.OrdinalIgnoreCase)
+                && seen.Add(hero))
+            {
+                result.Add(hero);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 清洗、规范化开局官方活动 ID 列表（保序去重、最多 8 项；允许已知活动 ID、对应卡片 GUID 以及其它合法 GUID 遭遇卡）。
+    /// </summary>
+    public static List<string> NormalizeIds(IEnumerable<string>? ids)
+    {
+        var result = new List<string>();
+        if (ids == null)
+            return result;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in ids)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                continue;
+            string trimmed = raw.Trim();
+            var known = TryResolve(trimmed);
+            string canonical = known != null
+                ? known.Id
+                : (Guid.TryParse(trimmed, out var g) ? g.ToString("D") : string.Empty);
+            if (string.IsNullOrEmpty(canonical))
+                continue;
+            if (seen.Add(canonical))
+            {
+                result.Add(canonical);
+                if (result.Count >= MaxStartingEvents)
+                    break;
+            }
+        }
+        return result;
+    }
+}
+
+/// <summary>海克斯强化品阶枚举（白银 / 黄金 / 棱彩）。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum HextechTier
+{
+    Silver = 0,
+    Gold = 1,
+    Prismatic = 2
+}
+
+/// <summary>单枚海克斯强化元数据定义（兼顾战斗修正、经济商店修正、即时收益与原生客户端视觉壳）。</summary>
+public sealed record HextechAugmentMetadata(
+    string Id,
+    HextechTier Tier,
+    string TierZh,
+    string NameZh,
+    string NameEn,
+    string DescZh,
+    string? ConflictGroup,
+    double ScoreMultiplierDelta,
+    string BaseVisualTemplateId,
+    string AccentColor,
+    // 即时收益参数（选中瞬间一次性结算）
+    int InstantGold = 0,
+    int InstantIncome = 0,
+    int InstantMaxHealth = 0,
+    int InstantExperience = 0,
+    int InstantLevelUp = 0,
+    int InstantPrestige = 0,
+    int InstantUnlockSlots = 0,
+    bool InstantUnlockAllSlots = false,
+    bool InstantTriggerPartnerPortal = false,
+    int InstantCrossHeroItems = 0,
+    int InstantEnchantedGoldItems = 0,
+    // 持续商店 / 局外修正参数
+    double ShopPriceMultiplier = 1.0,
+    int ShopRerollCostDelta = 0,
+    bool FreeFirstShopReroll = false,
+    double ShopHighTierBonusPct = 0.0,
+    int MonsterLootBonusChoices = 0,
+    int MonsterLootTierBonus = 0,
+    double EventAndPedestalWeightMultiplier = 1.0,
+    double ShopEnchantChance = 0.0,
+    int ExtraCrossHeroShopItems = 0,
+    int CombatWinBonusGold = 0,
+    // 持续战斗修正参数（按持有方 P1 / P2 独立生效；仅明确声明双方/全场的环境条款对称生效）
+    double CooldownReductionPct = 0.0,
+    int MinCooldownFloorMs = 1000,
+    double DamageAndDotMultiplier = 1.0,
+    double HealthMultiplier = 1.0,
+    double ShieldAndRegenMultiplier = 1.0,
+    int BonusCritChance = 0,
+    int? CritPercentMultiplierOverride = null,
+    int BonusMulticast = 0,
+    int SandstormOffsetMs = 0,
+    int PeriodicFreezeIntervalMs = 0,
+    int PeriodicFreezeDurationMs = 0,
+    int PeriodicAllItemsChargeMs = 0,
+    int PeriodicChargeIntervalMs = 0,
+    bool SymmetricHealthMultiplier = false,
+    bool SymmetricPeriodicCharge = false)
+{
+    public string VisualBindingId => HextechAugmentCatalog.VisualBindingPrefix + Id;
+    public string TierKey => Tier.ToString();
+}
+
+/// <summary>当前对局已激活海克斯列表的聚合效果汇总（供 RunEngine / ShopEngine / CombatModifiers 统一消费）。</summary>
+public sealed class HextechActiveSummary
+{
+    public static HextechActiveSummary Empty { get; } = new();
+
+    public double ShopPriceMultiplier { get; init; } = 1.0;
+    public int ShopRerollCostDelta { get; init; }
+    public bool FreeFirstShopReroll { get; init; }
+    public double ShopHighTierBonusPct { get; init; }
+    public int MonsterLootBonusChoices { get; init; }
+    public int MonsterLootTierBonus { get; init; }
+    public double EventAndPedestalWeightMultiplier { get; init; } = 1.0;
+    public double ShopEnchantChance { get; init; }
+    public int ExtraCrossHeroShopItems { get; init; }
+    public int CombatWinBonusGold { get; init; }
+
+    public double CooldownReductionPct { get; init; }
+    public int MinCooldownFloorMs { get; init; } = 1000;
+    public double DamageAndDotMultiplier { get; init; } = 1.0;
+    /// <summary>仅作用于持有者自身的生命上限倍率。</summary>
+    public double SelfHealthMultiplier { get; init; } = 1.0;
+    /// <summary>明确声明“战斗中双方生命上限”的对称生命倍率（如泰坦祝福 ×1.5 / 玻璃利刃 ×0.75）。</summary>
+    public double SymmetricHealthMultiplier { get; init; } = 1.0;
+    /// <summary>持有者综合生命倍率（兼容历史读取）。</summary>
+    public double HealthMultiplier { get; init; } = 1.0;
+    public double ShieldAndRegenMultiplier { get; init; } = 1.0;
+    public int BonusCritChance { get; init; }
+    public int? CritPercentMultiplierOverride { get; init; }
+    public int BonusMulticast { get; init; }
+    public int SandstormOffsetMs { get; init; }
+    public int PeriodicFreezeIntervalMs { get; init; }
+    public int PeriodicFreezeDurationMs { get; init; }
+    /// <summary>仅作用于持有者自身的周期性全物品充能毫秒。</summary>
+    public int SelfPeriodicAllItemsChargeMs { get; init; }
+    public int SelfPeriodicChargeIntervalMs { get; init; }
+    /// <summary>明确声明“双方全物品充能”的对称周期充能毫秒（如时空加速）。</summary>
+    public int SymmetricPeriodicAllItemsChargeMs { get; init; }
+    public int SymmetricPeriodicChargeIntervalMs { get; init; }
+    /// <summary>综合周期充能毫秒（兼容历史读取）。</summary>
+    public int PeriodicAllItemsChargeMs { get; init; }
+    public int PeriodicChargeIntervalMs { get; init; }
+    public double ScoreMultiplierDelta { get; init; }
+}
+
+/// <summary>
+/// 海克斯强化权威目录（27 枚：白银 9 / 黄金 10 / 棱彩 8），提供阶梯抽卡、冲突过滤、效果聚合、零副作用虚拟模板与侧信道视觉绑定构造。
+/// </summary>
+public static class HextechAugmentCatalog
+{
+    public const string VisualBindingPrefix = "sys_hextech:";
+    public const string VisualModId = "sys_hextech";
+
+    /// <summary>经 valid_card_ids.json 校验合法且支持全阶边框的通用白名单 Skill 视觉壳 GUID。</summary>
+    public const string SilverDonorSkillId = "756024f8-ad19-4f9b-a3c1-3a93c285b5d1";     // Aggressive (Common, Bronze..Diamond)
+    public const string GoldDonorSkillId = "870ed8e7-9c1f-4be0-b84c-00ebcf475a74";       // Cosmic Wind (Common, Bronze..Diamond)
+    public const string PrismaticDonorSkillId = "11a262fe-e1e7-4656-a07c-f6a3a1249352";  // Library Arsonist (Common, Diamond/Legendary, 0 abilities)
+
+    public const int DefaultRerollsPerStage = 1;
+
+    /// <summary>全部 27 枚分阶海克斯强化定义。</summary>
+    public static IReadOnlyList<HextechAugmentMetadata> All { get; } =
+    [
+        // ── 白银阶（9 枚）──────────────────────────────────────────
+        new("hex_s_silver_spoon", HextechTier.Silver, "白银", "银匙启程", "Silver Spoon",
+            "立即获得 +12 金币与 +2 每日收入，平稳加速前期节奏。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            InstantGold: 12, InstantIncome: 2),
+
+        new("hex_s_quick_hands", HextechTier.Silver, "白银", "灵巧之手", "Quick Hands",
+            "战斗中己方所有物品冷却时间 -12%（冷却下限降至 800ms）。",
+            ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            CooldownReductionPct: 0.12, MinCooldownFloorMs: 800),
+
+        new("hex_s_iron_shell", HextechTier.Silver, "白银", "钢铁护壳", "Iron Shell",
+            "立即获得 +120 最大生命值；战斗中护盾与再生效能 +25%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            InstantMaxHealth: 120, ShieldAndRegenMultiplier: 1.25),
+
+        new("hex_s_bargain_hunter", HextechTier.Silver, "白银", "砍价达人", "Bargain Hunter",
+            "常规商店物品售价统一 8.5 折（最低 1 金），刷新费用额外 -1 金。",
+            ConflictGroup: "hex_discount", ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            ShopPriceMultiplier: 0.85, ShopRerollCostDelta: -1),
+
+        new("hex_s_lucky_clover", HextechTier.Silver, "白银", "幸运四叶草", "Lucky Clover",
+            "商店高阶物品出现概率 +15%，击败野怪后的战利品可选数量 +1。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            ShopHighTierBonusPct: 15.0, MonsterLootBonusChoices: 1),
+
+        new("hex_s_sharp_edge", HextechTier.Silver, "白银", "锋锐打磨", "Sharp Edge",
+            "战斗中所有伤害、灼烧与剧毒施加量 +20%，暴击率 +15%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            DamageAndDotMultiplier: 1.20, BonusCritChance: 15),
+
+        new("hex_s_fast_learner", HextechTier.Silver, "白银", "博闻强识", "Fast Learner",
+            "立即获得 +6 点经验值与 +4 金币，快速抢占等级与手牌先手。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            InstantGold: 4, InstantExperience: 6),
+
+        new("hex_s_traveling_merch", HextechTier.Silver, "白银", "行商直通", "Traveling Merchant",
+            "白昼奇遇事件与附魔/升阶祭坛权重 ×1.5，并立即获得 +5 金币。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            InstantGold: 5, EventAndPedestalWeightMultiplier: 1.50),
+
+        new("hex_s_pocket_expansion", HextechTier.Silver, "白银", "口袋扩容", "Pocket Expansion",
+            "立即额外解锁 2 格手牌槽位（最高 10 格），并获赠 +6 金币。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            InstantGold: 6, InstantUnlockSlots: 2),
+
+        // ── 黄金阶（10 枚）──────────────────────────────────────────
+        new("hex_g_golden_ticket", HextechTier.Gold, "黄金", "黄金门票", "Golden Ticket",
+            "每家常规商店首次刷新免费（0 金币），并立即获得 +10 金币与 +3 每日收入。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            InstantGold: 10, InstantIncome: 3, FreeFirstShopReroll: true),
+
+        new("hex_g_overclock_core", HextechTier.Gold, "黄金", "超频核心", "Overclock Core",
+            "战斗中己方物品冷却 -25%（下限 600ms），沙暴提前 4 秒席卷全场。",
+            ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.15,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            CooldownReductionPct: 0.25, MinCooldownFloorMs: 600, SandstormOffsetMs: -4000),
+
+        new("hex_g_precision_strike", HextechTier.Gold, "黄金", "精准打击", "Precision Strike",
+            "战斗中暴击率 +35%，暴击伤害倍率由 200% 跃升至 240%。",
+            ConflictGroup: "hex_crit", ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BonusCritChance: 35, CritPercentMultiplierOverride: 240),
+
+        new("hex_g_titan_blessing", HextechTier.Gold, "黄金", "泰坦祝福", "Titan's Blessing",
+            "立即获得 +250 最大生命值；战斗中双方生命上限 ×1.5，己方护盾与再生效能 +35%。",
+            ConflictGroup: "hex_vitality", ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            InstantMaxHealth: 250, HealthMultiplier: 1.50, ShieldAndRegenMultiplier: 1.35,
+            SymmetricHealthMultiplier: true),
+
+        new("hex_g_arcane_forging", HextechTier.Gold, "黄金", "秘法锻造", "Arcane Forging",
+            "商店与战利品生成的物品有 50% 概率自带合法随机附魔，且高阶权重 +20%。",
+            ConflictGroup: "hex_enchant", ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            ShopHighTierBonusPct: 20.0, ShopEnchantChance: 0.50),
+
+        new("hex_g_guild_broker", HextechTier.Gold, "黄金", "跨界掮客", "Guild Broker",
+            "每家常规商店额外混入 1 件跨英雄物品；立即获赠 1 件随机跨英雄白银/黄金装备。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            InstantCrossHeroItems: 1, ExtraCrossHeroShopItems: 1),
+
+        new("hex_g_bounty_contract", HextechTier.Gold, "黄金", "赏金契约", "Bounty Contract",
+            "立即获得 +20 金币；此后每赢得 1 场 PvE 或 PvP 战斗额外领取 +6 赏金金币。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            InstantGold: 20, CombatWinBonusGold: 6),
+
+        new("hex_g_festival_pass", HextechTier.Gold, "黄金", "狂欢通行证", "Festival Pass",
+            "白昼奇遇事件与附魔/升阶祭坛出现权重 ×2.0，野怪战利品品阶 +1。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            MonsterLootTierBonus: 1, EventAndPedestalWeightMultiplier: 2.00),
+
+        new("hex_g_glass_blade", HextechTier.Gold, "黄金", "玻璃利刃", "Glass Blade",
+            "高风险高爆发：战斗中双方生命上限 -25%，己方所有伤害、灼烧与剧毒施加量 +55%。",
+            ConflictGroup: "hex_vitality", ScoreMultiplierDelta: 0.15,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            DamageAndDotMultiplier: 1.55, HealthMultiplier: 0.75,
+            SymmetricHealthMultiplier: true),
+
+        new("hex_g_level_surge", HextechTier.Gold, "黄金", "等级跃迁", "Level Surge",
+            "立即直接提升 1 级（触发原生升级奖励与槽位解锁）并获赠 +8 金币。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            InstantGold: 8, InstantLevelUp: 1),
+
+        // ── 棱彩阶（8 枚）──────────────────────────────────────────
+        new("hex_p_double_cast", HextechTier.Prismatic, "棱彩", "双生回响", "Twin Echo",
+            "质变核心：战斗中己方所有主动物品默认 Multicast +1（单卡额外加成封顶 +2）！",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BonusMulticast: 1),
+
+        new("hex_p_prismatic_armory", HextechTier.Prismatic, "棱彩", "棱彩军械库", "Prismatic Armory",
+            "商店、战利品与奇遇生成的所有物品 100% 附带合法随机附魔，并立即获赠 1 件带附魔随机黄金物品！",
+            ConflictGroup: "hex_enchant", ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            InstantEnchantedGoldItems: 1, ShopEnchantChance: 1.0),
+
+        new("hex_p_infinite_wealth", HextechTier.Prismatic, "棱彩", "黄金帝国", "Golden Empire",
+            "立即获得 +45 金币与 +8 每日收入，且此后所有常规商店购买价格统一 6.5 折（最低 1 金）！",
+            ConflictGroup: "hex_discount", ScoreMultiplierDelta: 0.15,
+            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            InstantGold: 45, InstantIncome: 8, ShopPriceMultiplier: 0.65),
+
+        new("hex_p_hyper_accel", HextechTier.Prismatic, "棱彩", "时空加速", "Chrono Overdrive",
+            "战斗中己方物品冷却 -35%（下限 500ms），且每 2 秒自动为双方全物品充能 200ms！",
+            ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.25,
+            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            CooldownReductionPct: 0.35, MinCooldownFloorMs: 500,
+            PeriodicAllItemsChargeMs: 200, PeriodicChargeIntervalMs: 2000,
+            SymmetricPeriodicCharge: true),
+
+        new("hex_p_crit_singularity", HextechTier.Prismatic, "棱彩", "暴击奇点", "Crit Singularity",
+            "战斗中基础暴击率 +55%，暴击倍率跃升至 285%，并立即获得 +150 最大生命值！",
+            ConflictGroup: "hex_crit", ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            InstantMaxHealth: 150, BonusCritChance: 55, CritPercentMultiplierOverride: 285),
+
+        new("hex_p_partner_summon", HextechTier.Prismatic, "棱彩", "时空搭档召集", "Partner Convergence",
+            "立即解锁全部 10 格手牌，并当场开启 0 耗时「搭档传送门」选择跨英雄搭档加入常规商店混池！",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            InstantUnlockAllSlots: true, InstantTriggerPartnerPortal: true),
+
+        new("hex_p_frost_cataclysm", HextechTier.Prismatic, "棱彩", "凛冬灾变", "Frost Cataclysm",
+            "战斗每 4 秒随机冻结双方各 1 件未冻结物品 1.0 秒，同时己方伤害、灼烧与剧毒 +45%！",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.25,
+            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            DamageAndDotMultiplier: 1.45, PeriodicFreezeIntervalMs: 4000, PeriodicFreezeDurationMs: 1000),
+
+        new("hex_p_ascendant_crown", HextechTier.Prismatic, "棱彩", "飞升王冠", "Ascendant Crown",
+            "立即恢复 +5 声望、获得 +350 最大生命值并直接提升 1 级，同时商店高阶权重 +35%、野怪掉落品阶 +1！",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            InstantMaxHealth: 350, InstantLevelUp: 1, InstantPrestige: 5,
+            ShopHighTierBonusPct: 35.0, MonsterLootTierBonus: 1)
+    ];
+
+    public static IReadOnlyDictionary<string, HextechAugmentMetadata> ById { get; } =
+        All.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+
+    private static readonly IReadOnlyDictionary<string, BazaarCore.Mods.CustomCardVisualBinding> _visualBindingsByCustomId =
+        All.ToDictionary(x => x.VisualBindingId, BuildVisualBindingCore, StringComparer.OrdinalIgnoreCase);
+
+    private static readonly IReadOnlyDictionary<string, CardTemplate> _virtualTemplatesByCustomId =
+        All.ToDictionary(x => x.VisualBindingId, CreateVirtualSkillTemplateCore, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>返回所有 27 枚系统海克斯的模板级视觉绑定字典（键为 "sys_hextech:<id>"）。</summary>
+    public static IReadOnlyDictionary<string, BazaarCore.Mods.CustomCardVisualBinding> AllVisualBindingsByCustomId
+        => _visualBindingsByCustomId;
+
+    /// <summary>尝试从 CustomCardId（"sys_hextech:<id>"）解析出海克斯 ID。</summary>
+    public static bool TryParseAugmentIdFromCustomCardId(string? customCardId, out string augmentId)
+    {
+        if (!string.IsNullOrWhiteSpace(customCardId) &&
+            customCardId.StartsWith(VisualBindingPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            string parsed = customCardId.Substring(VisualBindingPrefix.Length).Trim();
+            if (ById.ContainsKey(parsed))
+            {
+                augmentId = ById[parsed].Id;
+                return true;
+            }
+        }
+        augmentId = string.Empty;
+        return false;
+    }
+
+    /// <summary>按海克斯 ID 或 "sys_hextech:<id>" 检索元数据。</summary>
+    public static HextechAugmentMetadata? TryGet(string? idOrCustomId)
+    {
+        if (string.IsNullOrWhiteSpace(idOrCustomId))
+            return null;
+        string trimmed = idOrCustomId.Trim();
+        if (trimmed.StartsWith(VisualBindingPrefix, StringComparison.OrdinalIgnoreCase))
+            trimmed = trimmed.Substring(VisualBindingPrefix.Length).Trim();
+        return ById.TryGetValue(trimmed, out var meta) ? meta : null;
+    }
+
+    /// <summary>解析指定 "sys_hextech:<id>" 的视觉绑定（可选绑定到特定 InstanceId）。</summary>
+    public static bool TryResolveVisualBinding(
+        string? customId,
+        out BazaarCore.Mods.CustomCardVisualBinding? binding,
+        string? instanceId = null)
+    {
+        binding = null;
+        if (string.IsNullOrWhiteSpace(customId))
+            return false;
+        if (!_visualBindingsByCustomId.TryGetValue(customId.Trim(), out var tplBinding))
+            return false;
+        binding = string.IsNullOrWhiteSpace(instanceId)
+            ? tplBinding
+            : tplBinding.BindToInstance(instanceId);
+        return true;
+    }
+
+    /// <summary>获取零副作用的海克斯虚拟 Skill 模板（空 Abilities/Auras，防止 CombatSimulator/OutOfCombatController 误触发底板原版技能）。</summary>
+    public static CardTemplate? TryGetVirtualSkillTemplate(string? idOrCustomId)
+    {
+        var meta = TryGet(idOrCustomId);
+        if (meta == null) return null;
+        return _virtualTemplatesByCustomId.TryGetValue(meta.VisualBindingId, out var tpl) ? tpl : null;
+    }
+
+    /// <summary>判断指定天数是否到达海克斯强化三选一触发节点（Day 1 / Day 4 / Day 7，及无尽 Day>=11 每 5 天追加）。</summary>
+    public static int ResolveStageForDay(int day, bool allowEndlessExtraStages = false)
+    {
+        if (day == 1) return 1;
+        if (day == 4) return 2;
+        if (day == 7) return 3;
+        if (allowEndlessExtraStages && day >= 11 && (day - 7) % 5 == 0)
+            return 3 + ((day - 7) / 5);
+        return 0;
+    }
+
+    /// <summary>按阶段抽定本轮 3 张同品阶海克斯的品阶（对齐阶段阶梯概率：Stage 1 偏白银/黄金、Stage 2 偏黄金/棱彩、Stage 3+ 高概率棱彩）。</summary>
+    public static HextechTier RollTierForStage(int stage, Random rng)
+    {
+        double roll = rng.NextDouble();
+        return stage switch
+        {
+            <= 1 => roll < 0.60 ? HextechTier.Silver : (roll < 0.95 ? HextechTier.Gold : HextechTier.Prismatic),
+            2 => roll < 0.15 ? HextechTier.Silver : (roll < 0.80 ? HextechTier.Gold : HextechTier.Prismatic),
+            3 => roll < 0.40 ? HextechTier.Gold : HextechTier.Prismatic,
+            _ => HextechTier.Prismatic
+        };
+    }
+
+    /// <summary>
+    /// 抽取 3 枚海克斯候选：自动排除已持有海克斯及其冲突组，刷新时尽量避开上一轮已展示的 3 张。
+    /// 若本品阶剩余不足 3 枚，自动跨相近品阶补足，确保稳定三选一。
+    /// </summary>
+    public static List<HextechAugmentMetadata> RollOffer(
+        int stage,
+        IReadOnlyCollection<string>? alreadyChosenIds,
+        IReadOnlyCollection<string>? excludeCurrentOfferIds,
+        Random rng,
+        HextechTier? forcedTier = null,
+        int count = 3)
+    {
+        var chosenSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (alreadyChosenIds != null)
+        {
+            foreach (var cid in alreadyChosenIds)
+            {
+                var m = TryGet(cid);
+                if (m == null) continue;
+                chosenSet.Add(m.Id);
+                if (!string.IsNullOrWhiteSpace(m.ConflictGroup))
+                    usedGroups.Add(m.ConflictGroup!);
+            }
+        }
+
+        var prevOffer = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (excludeCurrentOfferIds != null)
+        {
+            foreach (var pid in excludeCurrentOfferIds)
+            {
+                if (!string.IsNullOrWhiteSpace(pid))
+                    prevOffer.Add(pid.Trim());
+            }
+        }
+
+        var targetTier = forcedTier ?? RollTierForStage(stage, rng);
+        bool IsEligible(HextechAugmentMetadata m)
+            => !chosenSet.Contains(m.Id)
+            && (string.IsNullOrWhiteSpace(m.ConflictGroup) || !usedGroups.Contains(m.ConflictGroup!));
+
+        var picked = new List<HextechAugmentMetadata>(count);
+        var pickedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pickedGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void FillFromPool(IEnumerable<HextechAugmentMetadata> pool, bool avoidPrevOffer)
+        {
+            if (picked.Count >= count) return;
+            var candidates = pool
+                .Where(m => IsEligible(m)
+                    && !pickedIds.Contains(m.Id)
+                    && (string.IsNullOrWhiteSpace(m.ConflictGroup) || !pickedGroups.Contains(m.ConflictGroup!))
+                    && (!avoidPrevOffer || !prevOffer.Contains(m.Id)))
+                .ToList();
+
+            while (candidates.Count > 0 && picked.Count < count)
+            {
+                int idx = rng.Next(candidates.Count);
+                var chosen = candidates[idx];
+                candidates.RemoveAt(idx);
+                if (!pickedIds.Add(chosen.Id)) continue;
+                if (!string.IsNullOrWhiteSpace(chosen.ConflictGroup))
+                {
+                    pickedGroups.Add(chosen.ConflictGroup!);
+                    candidates.RemoveAll(c => string.Equals(c.ConflictGroup, chosen.ConflictGroup, StringComparison.OrdinalIgnoreCase));
+                }
+                picked.Add(chosen);
+            }
+        }
+
+        // 1. 优先同阶且不重复上次展示
+        FillFromPool(All.Where(m => m.Tier == targetTier), avoidPrevOffer: true);
+        // 2. 若刷新后同阶不足，允许回退到同阶上次展示过的（只要未选）
+        FillFromPool(All.Where(m => m.Tier == targetTier), avoidPrevOffer: false);
+        // 3. 仍不足则按临近品阶补足
+        HextechTier[] fallbackOrder = targetTier switch
+        {
+            HextechTier.Silver => [HextechTier.Gold, HextechTier.Prismatic],
+            HextechTier.Gold => [HextechTier.Prismatic, HextechTier.Silver],
+            _ => [HextechTier.Gold, HextechTier.Silver]
+        };
+        foreach (var ft in fallbackOrder)
+            FillFromPool(All.Where(m => m.Tier == ft), avoidPrevOffer: true);
+        foreach (var ft in fallbackOrder)
+            FillFromPool(All.Where(m => m.Tier == ft), avoidPrevOffer: false);
+
+        return picked;
+    }
+
+    /// <summary>将玩家已激活的全部海克斯聚合为统一数值摘要。</summary>
+    public static HextechActiveSummary ResolveSummary(IEnumerable<string>? activeHextechIds)
+    {
+        if (activeHextechIds == null)
+            return HextechActiveSummary.Empty;
+
+        double shopPriceMult = 1.0;
+        int shopRerollDelta = 0;
+        bool freeFirstReroll = false;
+        double shopHighTierBonus = 0.0;
+        int lootBonusChoices = 0;
+        int lootTierBonus = 0;
+        double eventWeightMult = 1.0;
+        double shopEnchantChance = 0.0;
+        int extraCrossHeroShop = 0;
+        int combatWinGold = 0;
+
+        double cdrPct = 0.0;
+        int minCdFloor = 1000;
+        double dmgDotMult = 1.0;
+        double selfHpMult = 1.0;
+        double symHpMult = 1.0;
+        double shieldRegenMult = 1.0;
+        int bonusCrit = 0;
+        int? critOverride = null;
+        int bonusMulticast = 0;
+        int sandstormOffset = 0;
+        int freezeInterval = 0;
+        int freezeDuration = 0;
+        int selfPeriodicChargeMs = 0;
+        int selfPeriodicChargeInterval = 0;
+        int symPeriodicChargeMs = 0;
+        int symPeriodicChargeInterval = 0;
+        double scoreDelta = 0.0;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool any = false;
+        foreach (var rawId in activeHextechIds)
+        {
+            var m = TryGet(rawId);
+            if (m == null || !seen.Add(m.Id))
+                continue;
+            any = true;
+
+            shopPriceMult *= m.ShopPriceMultiplier;
+            shopRerollDelta += m.ShopRerollCostDelta;
+            if (m.FreeFirstShopReroll) freeFirstReroll = true;
+            shopHighTierBonus += m.ShopHighTierBonusPct;
+            lootBonusChoices += m.MonsterLootBonusChoices;
+            lootTierBonus += m.MonsterLootTierBonus;
+            eventWeightMult *= m.EventAndPedestalWeightMultiplier;
+            shopEnchantChance = Math.Max(shopEnchantChance, m.ShopEnchantChance);
+            extraCrossHeroShop += m.ExtraCrossHeroShopItems;
+            combatWinGold += m.CombatWinBonusGold;
+
+            cdrPct += m.CooldownReductionPct;
+            minCdFloor = Math.Min(minCdFloor, m.MinCooldownFloorMs);
+            dmgDotMult *= m.DamageAndDotMultiplier;
+            if (m.SymmetricHealthMultiplier)
+                symHpMult *= m.HealthMultiplier;
+            else
+                selfHpMult *= m.HealthMultiplier;
+            shieldRegenMult *= m.ShieldAndRegenMultiplier;
+            bonusCrit += m.BonusCritChance;
+            if (m.CritPercentMultiplierOverride.HasValue)
+                critOverride = critOverride.HasValue ? Math.Max(critOverride.Value, m.CritPercentMultiplierOverride.Value) : m.CritPercentMultiplierOverride.Value;
+            bonusMulticast = Math.Min(2, bonusMulticast + m.BonusMulticast);
+            sandstormOffset += m.SandstormOffsetMs;
+            if (m.PeriodicFreezeIntervalMs > 0 && m.PeriodicFreezeDurationMs > 0)
+            {
+                freezeInterval = freezeInterval > 0 ? Math.Min(freezeInterval, m.PeriodicFreezeIntervalMs) : m.PeriodicFreezeIntervalMs;
+                freezeDuration = Math.Max(freezeDuration, m.PeriodicFreezeDurationMs);
+            }
+            if (m.PeriodicAllItemsChargeMs > 0 && m.PeriodicChargeIntervalMs > 0)
+            {
+                if (m.SymmetricPeriodicCharge)
+                {
+                    symPeriodicChargeMs += m.PeriodicAllItemsChargeMs;
+                    symPeriodicChargeInterval = symPeriodicChargeInterval > 0
+                        ? Math.Min(symPeriodicChargeInterval, m.PeriodicChargeIntervalMs)
+                        : m.PeriodicChargeIntervalMs;
+                }
+                else
+                {
+                    selfPeriodicChargeMs += m.PeriodicAllItemsChargeMs;
+                    selfPeriodicChargeInterval = selfPeriodicChargeInterval > 0
+                        ? Math.Min(selfPeriodicChargeInterval, m.PeriodicChargeIntervalMs)
+                        : m.PeriodicChargeIntervalMs;
+                }
+            }
+            scoreDelta += m.ScoreMultiplierDelta;
+        }
+
+        if (!any) return HextechActiveSummary.Empty;
+
+        double clampedSelfHp = Math.Clamp(selfHpMult, 0.25, 10.0);
+        double clampedSymHp = Math.Clamp(symHpMult, 0.25, 10.0);
+        int combinedChargeMs = Math.Clamp(selfPeriodicChargeMs + symPeriodicChargeMs, 0, 2000);
+        int combinedChargeInterval = (selfPeriodicChargeInterval > 0 && symPeriodicChargeInterval > 0)
+            ? Math.Min(selfPeriodicChargeInterval, symPeriodicChargeInterval)
+            : (selfPeriodicChargeInterval > 0 ? selfPeriodicChargeInterval : symPeriodicChargeInterval);
+
+        return new HextechActiveSummary
+        {
+            ShopPriceMultiplier = Math.Clamp(shopPriceMult, 0.25, 2.0),
+            ShopRerollCostDelta = Math.Clamp(shopRerollDelta, -5, 5),
+            FreeFirstShopReroll = freeFirstReroll,
+            ShopHighTierBonusPct = Math.Clamp(shopHighTierBonus, 0.0, 100.0),
+            MonsterLootBonusChoices = Math.Clamp(lootBonusChoices, 0, 5),
+            MonsterLootTierBonus = Math.Clamp(lootTierBonus, 0, 3),
+            EventAndPedestalWeightMultiplier = Math.Clamp(eventWeightMult, 0.25, 10.0),
+            ShopEnchantChance = Math.Clamp(shopEnchantChance, 0.0, 1.0),
+            ExtraCrossHeroShopItems = Math.Clamp(extraCrossHeroShop, 0, 4),
+            CombatWinBonusGold = Math.Clamp(combatWinGold, 0, 100),
+            CooldownReductionPct = Math.Clamp(cdrPct, 0.0, 0.70),
+            MinCooldownFloorMs = Math.Clamp(minCdFloor, 500, 1000),
+            DamageAndDotMultiplier = Math.Clamp(dmgDotMult, 0.25, 10.0),
+            SelfHealthMultiplier = clampedSelfHp,
+            SymmetricHealthMultiplier = clampedSymHp,
+            HealthMultiplier = Math.Clamp(clampedSelfHp * clampedSymHp, 0.25, 10.0),
+            ShieldAndRegenMultiplier = Math.Clamp(shieldRegenMult, 0.25, 10.0),
+            BonusCritChance = Math.Clamp(bonusCrit, 0, 150),
+            CritPercentMultiplierOverride = critOverride,
+            BonusMulticast = Math.Clamp(bonusMulticast, 0, 2),
+            SandstormOffsetMs = Math.Clamp(sandstormOffset, -20000, 30000),
+            PeriodicFreezeIntervalMs = freezeInterval,
+            PeriodicFreezeDurationMs = freezeDuration,
+            SelfPeriodicAllItemsChargeMs = Math.Clamp(selfPeriodicChargeMs, 0, 2000),
+            SelfPeriodicChargeIntervalMs = selfPeriodicChargeInterval,
+            SymmetricPeriodicAllItemsChargeMs = Math.Clamp(symPeriodicChargeMs, 0, 2000),
+            SymmetricPeriodicChargeIntervalMs = symPeriodicChargeInterval,
+            PeriodicAllItemsChargeMs = combinedChargeMs,
+            PeriodicChargeIntervalMs = combinedChargeInterval,
+            ScoreMultiplierDelta = Math.Round(scoreDelta, 2)
+        };
+    }
+
+    /// <summary>从玩家/幽灵技能列表中的虚拟海克斯技能（"sys_hextech:&lt;id&gt;"）提取去重后的激活海克斯 ID 列表。</summary>
+    public static List<string> ExtractActiveIdsFromSkills(IEnumerable<BazaarCore.Runtime.CardInstance>? skills)
+    {
+        var result = new List<string>();
+        if (skills == null) return result;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sk in skills)
+        {
+            string? tplId = sk?.Template?.Id;
+            if (TryParseAugmentIdFromCustomCardId(tplId, out string hexId) && seen.Add(hexId))
+                result.Add(hexId);
+        }
+        return result;
+    }
+
+    private static BazaarCore.Mods.CustomCardVisualBinding BuildVisualBindingCore(HextechAugmentMetadata meta) => new()
+    {
+        CustomTemplateId = meta.VisualBindingId,
+        ModId = VisualModId,
+        BaseVisualTemplateId = meta.BaseVisualTemplateId,
+        CardType = "Skill",
+        Size = "Small",
+        TitleZh = $"【{meta.TierZh}海克斯】{meta.NameZh}",
+        TitleEn = $"[{meta.Tier}] {meta.NameEn}",
+        DescZh = meta.DescZh,
+        DescEn = meta.DescZh,
+        PassiveTooltipsZh = new List<string> { meta.DescZh },
+        PassiveTooltipsEn = new List<string> { meta.DescZh },
+        Tags = new List<string> { "Hextech", meta.Tier.ToString() },
+        AccentColor = meta.AccentColor,
+        IsCustomBorrowShell = true,
+        VisualTarget = "SkillIcon"
+    };
+
+    private static CardTemplate CreateVirtualSkillTemplateCore(HextechAugmentMetadata meta)
+    {
+        string startTier = meta.Tier switch
+        {
+            HextechTier.Silver => "Silver",
+            HextechTier.Gold => "Gold",
+            _ => "Diamond"
+        };
+        var tiers = new Dictionary<string, TierData>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Bronze"] = new TierData(),
+            ["Silver"] = new TierData(),
+            ["Gold"] = new TierData(),
+            ["Diamond"] = new TierData(),
+            ["Legendary"] = new TierData()
+        };
+        return new CardTemplate
+        {
+            Id = meta.VisualBindingId,
+            Type = "Skill",
+            Size = "Small",
+            StartingTier = startTier,
+            InternalName = $"[Hextech:{meta.Tier}] {meta.NameEn}",
+            InternalDescription = meta.DescZh,
+            Heroes = new List<string> { HeroNames.Common },
+            Tags = new List<string> { "Hextech", meta.Tier.ToString() },
+            SpawningEligibility = "GuidOnly",
+            IsCustomModCard = true,
+            CustomModOrigin = VisualModId,
+            Tiers = tiers,
+            Localization = new LocalizationBlock
+            {
+                Title = new LocalizedText { Text = $"【{meta.TierZh}海克斯】{meta.NameZh}" },
+                Description = new LocalizedText { Text = meta.DescZh },
+                Tooltips = new List<TooltipEntry>
+                {
+                    new() { Content = new LocalizedText { Text = meta.DescZh }, TooltipType = "Passive" }
+                }
+            }
+        };
     }
 }

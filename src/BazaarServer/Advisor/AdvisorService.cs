@@ -851,7 +851,8 @@ public sealed class AdvisorService
                 bossRushWave: day,
                 isSymmetricHumanPvp: false,
                 endlessGhostSourceDay: null,
-                customMutators: modRuntime?.EffectiveCustomMutatorsById);
+                customMutators: modRuntime?.EffectiveCustomMutatorsById,
+                activeHextechIds: run.ActiveHextechIds);
             ApplyGameModeHookModifiersSafe(modRuntime, rules, pveModifiers, day);
 
             // 3. 识别当前活跃基座信息（用于 Pedestal 态附魔/升阶预览）

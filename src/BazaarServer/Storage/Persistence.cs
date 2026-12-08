@@ -1942,6 +1942,7 @@ public sealed partial class Persistence : IDisposable
         ESpecialModeId.DailyChallenge => "daily",
         ESpecialModeId.BossRush => "boss_rush",
         ESpecialModeId.SandboxLab => "sandbox",
+        ESpecialModeId.HextechAugments => "hextech",
         _ => "standard",
     };
 

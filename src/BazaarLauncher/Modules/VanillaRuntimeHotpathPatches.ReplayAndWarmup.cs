@@ -1,0 +1,1551 @@
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Threading.Tasks;
+using BazaarGameShared.Domain.Cards;
+using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Infra.Messages;
+using FMODUnity;
+using HarmonyLib;
+using TMPro;
+using TheBazaar;
+using TheBazaar.AppFramework;
+using TheBazaar.SequenceFramework.VisualSequences;
+using TheBazaar.UI.Components.ScrollingText;
+using TheBazaar.UI.Tooltips;
+using UnityEngine;
+using UnityEngine.AddressableAssets;
+using UnityEngine.ResourceManagement.AsyncOperations;
+
+namespace BazaarLauncher.Modules;
+
+public static partial class VanillaRuntimeHotpathPatches
+{
+    // ── P0-2：PC 端「回放（Replay）卡死」全防线与零分配看门狗状态 ──────────────────
+    private static AccessTools.FieldRef<BoardManager, bool> s_bmShowReplayButtonsRunningField;
+    private static PropertyInfo s_bmIsBoardFlippedProp;
+    private static PropertyInfo s_replayIsReplayingProp;
+    private static FieldInfo s_appStateBlockInputBackingField;
+    private static PropertyInfo s_appStateBlockInputProp;
+    private static FieldInfo s_appStateInputBlocksField;
+    private static AccessTools.FieldRef<CardsPendingRemovalTriggerComponent, bool> s_pendingRemovalPerformingField;
+
+    private static bool s_showRecapInFlight;
+    private static float s_showRecapStartedAt = -1f;
+    private static float s_showReplayButtonsStartedAt = -1f;
+
+    private static float s_replayStartedAt = -1f;
+    private static bool s_replaySimulateEntered;
+    private static float s_replaySimulateEndedAt = -1f;
+    private static float s_replayPausedSince = -1f;
+    private static float s_nextReplayWatchdogCheckAt;
+
+    private static CardsPendingRemovalTriggerComponent s_activePendingRemovalComp;
+    private static float s_activePendingRemovalStartedAt = -1f;
+
+    // ── P0-3：战前翻牌空窗分帧预热 VFX / ScrollingText 预热 / VO 异步预载 ───────────
+    private static readonly ActionType[] s_coreCombatPrewarmActions =
+    {
+        ActionType.PlayerDamage,
+        ActionType.PlayerBurnApply,
+        ActionType.PlayerPoisonApply,
+        ActionType.PlayerShieldApply,
+        ActionType.PlayerHeal,
+    };
+
+    private readonly struct VfxWarmupWorkItem
+    {
+        public readonly string Key;
+        public readonly AssetReference AssetRef;
+        public readonly string Address;
+
+        public VfxWarmupWorkItem(string key, AssetReference assetRef, string address)
+        {
+            Key = key;
+            AssetRef = assetRef;
+            Address = address;
+        }
+    }
+
+    private static readonly Queue<VfxWarmupWorkItem> s_vfxWarmupQueue = new(64);
+    private static readonly HashSet<string> s_vfxWarmupEnqueuedOrDone = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> s_psoWarmedVfxKeys = new(StringComparer.Ordinal);
+    private static readonly List<ParticleSystem> s_psWarmScratch = new(16);
+    private static int s_vfxWarmupInFlight;
+    private static bool s_coreVfxQueuedThisRun;
+    private static bool s_eventsSubscribedForWarmup;
+
+    private static Func<VFXManager, string, Task<GameObject>> s_vfxMgrInstantiateByAddrDelegate;
+    private static FieldInfo s_vfxMgrAssetLoaderField;
+    private static Type s_vfxPlayableDirectorType;
+    private static FieldInfo s_sctTypeConfigField;
+    private static FieldInfo s_sctPrefabPoolsField;
+    private static FieldInfo s_sctPoolInactiveField;
+    private static FieldInfo s_sctContainerTextField;
+    private static FieldInfo s_sctContainerPrefixTextField;
+    private static MethodInfo s_sctContainerSetMatMi;
+    private static bool s_sctTmpCharsWarmed;
+
+    // VOPlayer / CardAudio / SoundManager 异步 VO Bank 预载缓存（斩断战斗中同步 WaitForCompletion）
+    private static FieldInfo s_voLateCardAudioLoadField;
+    private static FieldInfo s_voLateCardAudioCardField;
+    private static FieldInfo s_voIsSilentEncounterField;
+    private static FieldInfo s_voNonTutorialEnabledField;
+    private static MethodInfo s_voGetPlaybackStateMi;
+    private static MethodInfo s_voIsTutorialPlayingMi;
+    private static FieldInfo s_cardAudioCharBankField;
+    private static FieldInfo s_cardAudioCharBankAssetField;
+    private static FieldInfo s_cardAudioMetaUnloadedField;
+    private static FieldInfo s_smBanksField;
+    private static FieldInfo s_smBanksVoMetaField;
+    private static MethodInfo s_smAddBankMi;
+    private static FieldInfo s_smQuittingField;
+    private static Type s_fmodBankEnumType;
+    private static object s_fmodBankTypeVoValue;
+    private static FieldInfo s_cahPreloadAudioField;
+    private static FieldInfo s_cahActiveAudioField;
+    private static FieldInfo s_cahHeroAudioField;
+    private static MethodInfo s_cahDismissAudioMi;
+    private static MethodInfo s_cardAudioInitMi;
+    private static readonly ConcurrentDictionary<string, Task<bool>> s_voBankAsyncLoading = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<int, byte> s_voPromoteInFlightIds = new();
+
+    private static void InstallReplayAndWarmupPatches()
+    {
+        InstallReplayFreezeGuardPatches();
+        InstallFirstHitVfxAndAudioWarmupPatches();
+    }
+
+    private static void CleanupReplayAndWarmupState()
+    {
+        UnsubscribeWarmupEvents();
+        ResetReplayAndWarmupTransientCaches();
+        s_psoWarmedVfxKeys.Clear();
+        s_vfxWarmupEnqueuedOrDone.Clear();
+        s_voBankAsyncLoading.Clear();
+        s_voPromoteInFlightIds.Clear();
+        s_sctTmpCharsWarmed = false;
+    }
+
+    private static void ResetReplayAndWarmupTransientCaches()
+    {
+        s_showRecapInFlight = false;
+        s_showRecapStartedAt = -1f;
+        s_showReplayButtonsStartedAt = -1f;
+        ResetReplayWatchdogState();
+        s_activePendingRemovalComp = null;
+        s_activePendingRemovalStartedAt = -1f;
+
+        s_vfxWarmupQueue.Clear();
+        s_vfxWarmupInFlight = 0;
+        s_coreVfxQueuedThisRun = false;
+        s_vfxWarmupEnqueuedOrDone.Clear();
+        s_psoWarmedVfxKeys.Clear();
+        s_psWarmScratch.Clear();
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 一、P0-2：彻底根治 PC 端「回放（Replay）卡死」与 Recap / PendingRemoval 竞态
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private static void InstallReplayFreezeGuardPatches()
+    {
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+        s_bmShowReplayButtonsRunningField = TryBindFieldRef<BoardManager, bool>("_showReplayAndRecapButtonsRunning");
+        s_bmIsBoardFlippedProp = typeof(BoardManager).GetProperty(nameof(BoardManager.IsBoardFlipped), anyInst);
+        s_replayIsReplayingProp = typeof(ReplayState).GetProperty(nameof(ReplayState.IsReplaying), anyInst);
+        s_appStateBlockInputProp = typeof(AppState).GetProperty(nameof(AppState.BlockInput), anyStatic);
+        s_appStateBlockInputBackingField = typeof(AppState).GetField("<BlockInput>k__BackingField", anyStatic);
+        s_appStateInputBlocksField = typeof(AppState).GetField("_inputBlocks", anyStatic);
+        s_pendingRemovalPerformingField = TryBindFieldRef<CardsPendingRemovalTriggerComponent, bool>("_isPerformingTask");
+
+        // 1. 前置拦截 Replay / Recap / Back 按钮点击竞态（Priority.High 排在 QoL 之前）
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), "OnBoardRecapReplayButtonsReplayClicked", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(OnReplayClickedGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.BoardManager.OnReplayClicked.Guard");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), "OnBoardRecapReplayButtonsOnRecapClicked", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(OnRecapClickedGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.BoardManager.OnRecapClicked.Guard");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), "OnBoardRecapReplayButtonsOnBackClicked", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(OnBackClickedGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.BoardManager.OnBackClicked.Guard");
+
+        // 2. ShowRecapView 防重入锁 + FlipBoard / HideRecapView 精准解锁
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), "ShowRecapView", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ShowRecapViewReentryGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.BoardManager.ShowRecapView.ReentryGuard");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), "FlipBoard", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(FlipBoardReleaseRecapLockPostfix)),
+            label: "Fix.Replay.BoardManager.FlipBoard.ReleaseRecapLock");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), "HideRecapView", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(HideRecapViewReleaseLockPostfix)),
+            label: "Fix.Replay.BoardManager.HideRecapView.ReleaseRecapLock");
+
+        // 3. ShowReplayAndRecapButtons Prefix + Finalizer（同步异常立复 + 4s 异步兜底）
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), nameof(BoardManager.ShowReplayAndRecapButtons), new[] { typeof(bool), typeof(bool) }),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ShowReplayButtonsTrackPrefix)),
+            finalizer: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ShowReplayButtonsFinalizer)),
+            label: "Fix.Replay.BoardManager.ShowReplayAndRecapButtons.Finalizer");
+
+        // 4. ReplayState.Replay 入口清除悬停暂停 + 启动看门狗计时；Exit / OnExit 清理看门狗
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ReplayState), nameof(ReplayState.Replay), Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ReplayStateReplayEntryPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.ReplayState.Replay.EntryGuard");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ReplayState), nameof(ReplayState.Exit), Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ReplayStateExitResetWatchdogPostfix)),
+            label: "Fix.Replay.ReplayState.Exit.ResetWatchdog");
+
+        // 5. IsReplaying == true 期间阻断悬停暂停（CardTooltipController.TryPause + GameServiceManager.StartCountdownToLerpOrResetIt）
+        PatchMethodSafe(
+            AccessTools.Method(typeof(CardTooltipController), nameof(CardTooltipController.TryPause), Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(BlockHoverPauseDuringReplayPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.CardTooltipController.TryPause.BlockDuringReplay");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(GameServiceManager), "StartCountdownToLerpOrResetIt", new[] { typeof(bool) }),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(BlockLerpPauseDuringReplayPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.GameServiceManager.StartCountdownToLerpOrResetIt.BlockDuringReplay");
+
+        // 6. CardsPendingRemovalTriggerComponent.Show 追踪在途任务（ReplayState 下 5s 看门狗兜底）
+        if (s_pendingRemovalPerformingField != null)
+        {
+            PatchMethodSafe(
+                AccessTools.Method(typeof(CardsPendingRemovalTriggerComponent), nameof(CardsPendingRemovalTriggerComponent.Show), Type.EmptyTypes),
+                postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(PendingRemovalShowTrackPostfix)),
+                label: "Fix.Replay.CardsPendingRemovalTriggerComponent.Show.Watchdog");
+        }
+    }
+
+    private static bool IsRecapViewLoading()
+    {
+        if (!s_showRecapInFlight) return false;
+        if (s_showRecapStartedAt > 0f && (Time.realtimeSinceStartup - s_showRecapStartedAt) > 4.5f)
+        {
+            s_showRecapInFlight = false;
+            s_showRecapStartedAt = -1f;
+            return false;
+        }
+        return true;
+    }
+
+    private static bool IsReplayActiveOrSpawning()
+    {
+        if (CombatPatch.IsReplaySpawningCombatCards) return true;
+        if (AppState.CurrentState is ReplayState rs && rs.IsReplaying) return true;
+        return false;
+    }
+
+    private static bool OnReplayClickedGuardPrefix(BoardManager __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            if (__instance.StorageMoving
+                || __instance.IsRecapViewOpen
+                || IsReplayActiveOrSpawning()
+                || IsRecapViewLoading())
+            {
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(OnReplayClickedGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool OnRecapClickedGuardPrefix(BoardManager __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            if (__instance.StorageMoving
+                || __instance.IsRecapViewOpen
+                || IsReplayActiveOrSpawning()
+                || IsRecapViewLoading())
+            {
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(OnRecapClickedGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool OnBackClickedGuardPrefix(BoardManager __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            if (IsRecapViewLoading() || IsReplayActiveOrSpawning())
+            {
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(OnBackClickedGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool ShowRecapViewReentryGuardPrefix(BoardManager __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            if (IsRecapViewLoading()
+                || __instance.StorageMoving
+                || __instance.IsRecapViewOpen
+                || IsReplayActiveOrSpawning())
+            {
+                return false;
+            }
+            s_showRecapInFlight = true;
+            s_showRecapStartedAt = Time.realtimeSinceStartup;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ShowRecapViewReentryGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static void FlipBoardReleaseRecapLockPostfix(BoardManager __instance)
+    {
+        if (s_showRecapInFlight && __instance != null && __instance.IsRecapViewOpen)
+        {
+            s_showRecapInFlight = false;
+            s_showRecapStartedAt = -1f;
+        }
+    }
+
+    private static void HideRecapViewReleaseLockPostfix()
+    {
+        s_showRecapInFlight = false;
+        s_showRecapStartedAt = -1f;
+    }
+
+    private static void ShowReplayButtonsTrackPrefix(BoardManager __instance)
+    {
+        if (__instance != null && s_bmShowReplayButtonsRunningField != null && !s_bmShowReplayButtonsRunningField(__instance))
+        {
+            s_showReplayButtonsStartedAt = Time.realtimeSinceStartup;
+        }
+    }
+
+    private static Exception ShowReplayButtonsFinalizer(BoardManager __instance, Exception __exception)
+    {
+        if (__exception != null)
+        {
+            try
+            {
+                if (__instance != null && s_bmShowReplayButtonsRunningField != null)
+                {
+                    s_bmShowReplayButtonsRunningField(__instance) = false;
+                }
+                s_showReplayButtonsStartedAt = -1f;
+                LogHookErrorThrottled("BoardManager.ShowReplayAndRecapButtons.Finalizer", __exception);
+            }
+            catch { }
+        }
+        return __exception;
+    }
+
+    private static void ReplayStateReplayEntryPrefix()
+    {
+        try
+        {
+            // 入口强制清除残留悬停暂停，杜绝 ReplayState.Replay() 卡死在 GamePauseHandler() / ToggleIsMoving()
+            GameServiceManager gsm = Singleton<GameServiceManager>.Instance;
+            if (gsm != null && gsm.GamePaused)
+            {
+                gsm.PauseOrUnpauseGame(toPauseOrUnpause: false);
+            }
+            if (Time.timeScale <= 0.01f)
+            {
+                Time.timeScale = 1f;
+            }
+
+            s_replayStartedAt = Time.realtimeSinceStartup;
+            s_replaySimulateEntered = false;
+            s_replaySimulateEndedAt = -1f;
+            s_replayPausedSince = -1f;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ReplayStateReplayEntryPrefix), ex);
+        }
+    }
+
+    private static void ReplayStateExitResetWatchdogPostfix()
+    {
+        ResetReplayWatchdogState();
+        s_showRecapInFlight = false;
+        s_showRecapStartedAt = -1f;
+    }
+
+    private static void ResetReplayWatchdogState()
+    {
+        s_replayStartedAt = -1f;
+        s_replaySimulateEntered = false;
+        s_replaySimulateEndedAt = -1f;
+        s_replayPausedSince = -1f;
+    }
+
+    internal static void NotifyReplayCombatSimulateEnded()
+    {
+        if (AppState.CurrentState is ReplayState rs && rs.IsReplaying)
+        {
+            s_replaySimulateEntered = true;
+            s_replaySimulateEndedAt = Time.realtimeSinceStartup;
+        }
+    }
+
+    private static bool BlockHoverPauseDuringReplayPrefix()
+    {
+        try
+        {
+            if (AppState.CurrentState is ReplayState rs && rs.IsReplaying)
+            {
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static bool BlockLerpPauseDuringReplayPrefix(bool startCountdown)
+    {
+        try
+        {
+            if (startCountdown && AppState.CurrentState is ReplayState rs && rs.IsReplaying)
+            {
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static void PendingRemovalShowTrackPostfix(CardsPendingRemovalTriggerComponent __instance)
+    {
+        if (__instance != null && AppState.CurrentState is ReplayState)
+        {
+            s_activePendingRemovalComp = __instance;
+            s_activePendingRemovalStartedAt = Time.realtimeSinceStartup;
+        }
+    }
+
+    private static bool IsAnyModalPopupOpen()
+    {
+        try
+        {
+            PopupManager pm = Services.Get<PopupManager>();
+            if (pm != null && pm.IsAnyPopupOpen)
+            {
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static void ForceRecoverStuckReplay(ReplayState rs, string reason)
+    {
+        try
+        {
+            s_log?.LogWarning($"[VanillaHotpath] Replay 看门狗触发强恢复（原因：{reason}），正在解冻暂停与回放按钮...");
+
+            GameServiceManager gsm = Singleton<GameServiceManager>.Instance;
+            if (gsm != null && gsm.GamePaused)
+            {
+                gsm.PauseOrUnpauseGame(toPauseOrUnpause: false);
+            }
+            if (Time.timeScale <= 0.01f)
+            {
+                Time.timeScale = 1f;
+            }
+
+            // 复位 AppState.BlockInput 与 _inputBlocks
+            try
+            {
+                s_appStateInputBlocksField?.SetValue(null, 0);
+                if (s_appStateBlockInputProp != null && s_appStateBlockInputProp.SetMethod != null)
+                {
+                    s_appStateBlockInputProp.SetValue(null, false);
+                }
+                else
+                {
+                    s_appStateBlockInputBackingField?.SetValue(null, false);
+                }
+            }
+            catch { }
+
+            // 复位 ReplayState.IsReplaying = false
+            try
+            {
+                s_replayIsReplayingProp?.SetValue(rs, false);
+            }
+            catch { }
+
+            // 复位 BoardManager 状态并重新展示 Replay / Recap / Continue 按钮
+            BoardManager bm = Singleton<BoardManager>.Instance;
+            if (bm != null)
+            {
+                try { bm.StorageMoving = false; } catch { }
+                try
+                {
+                    if (bm.IsBoardFlipped && !bm.IsRecapViewOpen)
+                    {
+                        bm.FlipBoard();
+                        // 若 FlipBoard 异常未能翻回，直接归位属性
+                        if (bm.IsBoardFlipped && s_bmIsBoardFlippedProp != null && s_bmIsBoardFlippedProp.SetMethod != null)
+                        {
+                            s_bmIsBoardFlippedProp.SetValue(bm, false);
+                        }
+                    }
+                }
+                catch
+                {
+                    try { s_bmIsBoardFlippedProp?.SetValue(bm, false); } catch { }
+                }
+
+                if (s_bmShowReplayButtonsRunningField != null)
+                {
+                    s_bmShowReplayButtonsRunningField(bm) = false;
+                }
+                s_showReplayButtonsStartedAt = -1f;
+                s_showRecapInFlight = false;
+                s_showRecapStartedAt = -1f;
+
+                try { bm.ShowReplayAndRecapButtons(show: true); } catch { }
+                try { bm.ShowCurrentEncounterPortrait(show: true); } catch { }
+                try { bm.ToggleOpponentPortrait(isVisible: true); } catch { }
+            }
+
+            ResetReplayWatchdogState();
+        }
+        catch (Exception ex)
+        {
+            ResetReplayWatchdogState();
+            LogHookErrorThrottled(nameof(ForceRecoverStuckReplay), ex);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 二、P0-3：消除 PC 端「每场战斗第一次出伤特效超级卡顿」
+    //     1) 盘活 Events.PrePoolEmitters + 战前翻牌空窗分帧预热 VFX + 幕后 PSO 预编
+    //     2) ScrollingTextController 核心飘字对象池与 TMP 材质/常用字符预热
+    //     3) 斩断战斗中 VOPlayer 同步 Addressables.WaitForCompletion() 阻塞
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private static void InstallFirstHitVfxAndAudioWarmupPatches()
+    {
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+        // 1. 绑定 VFXManager.InstantiateVFX(string) + 监听战前空窗期入口与 Events.PrePoolEmitters
+        s_vfxMgrAssetLoaderField = typeof(VFXManager).GetField("_assetLoader", anyInst);
+        s_vfxPlayableDirectorType = s_abilityDirectorField?.FieldType ?? AccessTools.TypeByName("UnityEngine.Playables.PlayableDirector");
+        MethodInfo instByAddrMi = AccessTools.Method(typeof(VFXManager), "InstantiateVFX", new[] { typeof(string) });
+        if (instByAddrMi != null)
+        {
+            try
+            {
+                s_vfxMgrInstantiateByAddrDelegate = (Func<VFXManager, string, Task<GameObject>>)Delegate.CreateDelegate(
+                    typeof(Func<VFXManager, string, Task<GameObject>>), instByAddrMi);
+            }
+            catch { }
+        }
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(CombatState), "OnEnter", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(CombatStateOnEnterWarmupPostfix)),
+            label: "Warmup.P0_3.CombatState.OnEnter.PrewarmVfx");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(PVPCombatState), "OnEnter", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(CombatStateOnEnterWarmupPostfix)),
+            label: "Warmup.P0_3.PVPCombatState.OnEnter.PrewarmVfx");
+
+        Type combatSimHandlerType = typeof(AppState).Assembly.GetType("TheBazaar.CombatSimHandler")
+            ?? AccessTools.TypeByName("TheBazaar.CombatSimHandler");
+        if (combatSimHandlerType != null)
+        {
+            MethodInfo handleMsgMi = AccessTools.Method(combatSimHandlerType, "HandleMessage", new[] { typeof(NetMessageCombatSim) });
+            if (handleMsgMi != null)
+            {
+                PatchMethodSafe(
+                    handleMsgMi,
+                    prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(CombatSimHandleMessageWarmupPrefix)),
+                    label: "Warmup.P0_3.CombatSimHandler.HandleMessage.PrewarmVfx");
+            }
+        }
+
+        SubscribeWarmupEvents();
+
+        // 2. ScrollingTextController.Awake 兜底核心飘字 prewarmCount >= 4 + TMP 材质与常用字符预热
+        s_sctTypeConfigField = typeof(ScrollingTextController).GetField("_typeConfig", anyInst);
+        s_sctPrefabPoolsField = typeof(ScrollingTextController).GetField("_prefabPoolsByGuid", anyInst);
+        s_sctContainerTextField = typeof(ScrollingTextContainer).GetField("text", anyInst);
+        s_sctContainerPrefixTextField = typeof(ScrollingTextContainer).GetField("prefixText", anyInst);
+        s_sctContainerSetMatMi = AccessTools.Method(typeof(ScrollingTextContainer), "SetTextMaterial", new[] { typeof(Material) });
+        Type poolStateType = typeof(ScrollingTextController).GetNestedType("PrefabPoolState", BindingFlags.NonPublic | BindingFlags.Public);
+        s_sctPoolInactiveField = poolStateType?.GetField("InactivePool", anyInst);
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ScrollingTextController), "Awake", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ScrollingTextAwakeBoostPrewarmPrefix)),
+            label: "Warmup.P0_3.ScrollingTextController.Awake.MinPrewarm4");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ScrollingTextController), "PrewarmPoolsAsync", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ScrollingTextPrewarmPoolsPostfix)),
+            label: "Warmup.P0_3.ScrollingTextController.PrewarmPoolsAsync.WarmTmpAndMat");
+
+        // 3. VOPlayer / CardAudioHandler 异步预载遭遇 VO Bank（斩断战斗中同步 WaitForCompletion）
+        s_voLateCardAudioLoadField = typeof(VOPlayer).GetField("LateCardAudioLoad", anyStatic);
+        s_voLateCardAudioCardField = typeof(VOPlayer).GetField("LateCardAudioBazaarCard", anyStatic);
+        s_voIsSilentEncounterField = typeof(VOPlayer).GetField("IsSilentEncounter", anyInst);
+        s_voNonTutorialEnabledField = typeof(VOPlayer).GetField("NonTutorialVOEnabled", anyInst);
+        s_voGetPlaybackStateMi = AccessTools.Method(typeof(VOPlayer), "GetVOPlaybackState", Type.EmptyTypes);
+        s_voIsTutorialPlayingMi = AccessTools.Method(typeof(VOPlayer), "IsTutorialVOPlaying", Type.EmptyTypes);
+        s_cardAudioCharBankField = typeof(CardAudio).GetField("CharacterBank", anyInst);
+        s_cardAudioCharBankAssetField = typeof(CardAudio).GetField("CharacterBankAsset", anyInst);
+        s_cardAudioMetaUnloadedField = typeof(CardAudio).GetField("isMetadataBankUnloaded", anyInst);
+        s_cardAudioInitMi = AccessTools.Method(typeof(CardAudio), "InitializeCardAudio", Type.EmptyTypes);
+        s_cahPreloadAudioField = typeof(CardAudioHandler).GetField("PreloadCardAudio", anyInst);
+        s_cahActiveAudioField = typeof(CardAudioHandler).GetField("ActiveCardAudio", anyInst);
+        s_cahHeroAudioField = typeof(CardAudioHandler).GetField("HeroCardAudio", anyInst);
+        s_cahDismissAudioMi = AccessTools.Method(typeof(CardAudioHandler), "DismissCardAudio", Type.EmptyTypes);
+
+        s_smBanksField = typeof(SoundManager).GetField("Banks", anyInst);
+        s_smBanksVoMetaField = typeof(SoundManager).GetField("BanksVOMetadata", anyInst);
+        s_smQuittingField = typeof(SoundManager).GetField("_quitting", anyInst);
+        s_smAddBankMi = AccessTools.Method(typeof(SoundManager), "AddBank");
+        if (s_smAddBankMi != null)
+        {
+            ParameterInfo[] addParams = s_smAddBankMi.GetParameters();
+            if (addParams.Length > 0 && addParams[0].ParameterType.IsEnum)
+            {
+                s_fmodBankEnumType = addParams[0].ParameterType;
+                try { s_fmodBankTypeVoValue = Enum.Parse(s_fmodBankEnumType, "Vo", ignoreCase: true); } catch { }
+            }
+        }
+
+        MethodInfo latePrepMi = AccessTools.Method(typeof(VOPlayer), "LateCardAudioPrep", new[] { typeof(ITCard) });
+        if (latePrepMi != null)
+        {
+            PatchMethodSafe(
+                latePrepMi,
+                postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoPlayerLatePrepAsyncPreloadPostfix)),
+                label: "Warmup.P0_3.VOPlayer.LateCardAudioPrep.AsyncBankPreload");
+        }
+    }
+
+    private static readonly Action<HashSet<string>> s_onPrePoolEmittersAction = OnPrePoolEmittersWarmup;
+    private static readonly Action s_onCombatStartedAction = OnCombatStartedTrackReplay;
+    private static readonly Action s_onCombatEndedAction = OnCombatEndedTrackReplay;
+    private static readonly Action s_onReplayEndedAction = OnReplayEndedTrackReset;
+    private static object s_evtPrePoolEmittersObj;
+    private static object s_evtCombatStartedObj;
+    private static object s_evtCombatEndedObj;
+    private static object s_evtReplayEndedObj;
+
+    private static void SubscribeWarmupEvents()
+    {
+        if (s_eventsSubscribedForWarmup) return;
+        try
+        {
+            Type eventsType = typeof(Data).Assembly.GetType("TheBazaar.Events") ?? AccessTools.TypeByName("TheBazaar.Events");
+            if (eventsType == null) return;
+
+            const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            s_evtPrePoolEmittersObj = eventsType.GetField("PrePoolEmitters", anyStatic)?.GetValue(null);
+            s_evtCombatStartedObj = eventsType.GetField("CombatStarted", anyStatic)?.GetValue(null);
+            s_evtCombatEndedObj = eventsType.GetField("CombatEnded", anyStatic)?.GetValue(null);
+            s_evtReplayEndedObj = eventsType.GetField("ReplayEnded", anyStatic)?.GetValue(null);
+
+            TryInvokeEventAddRemove(s_evtPrePoolEmittersObj, "AddListener", s_onPrePoolEmittersAction, includeNullSubscriber: true);
+            TryInvokeEventAddRemove(s_evtCombatStartedObj, "AddListener", s_onCombatStartedAction, includeNullSubscriber: true);
+            TryInvokeEventAddRemove(s_evtCombatEndedObj, "AddListener", s_onCombatEndedAction, includeNullSubscriber: true);
+            TryInvokeEventAddRemove(s_evtReplayEndedObj, "AddListener", s_onReplayEndedAction, includeNullSubscriber: true);
+            s_eventsSubscribedForWarmup = true;
+        }
+        catch (Exception ex)
+        {
+            LogWarnOnce("Warmup.SubscribeEvents", $"Failed to subscribe PrePoolEmitters/Replay events: {ex.Message}");
+        }
+    }
+
+    private static void UnsubscribeWarmupEvents()
+    {
+        if (!s_eventsSubscribedForWarmup) return;
+        s_eventsSubscribedForWarmup = false;
+        try { TryInvokeEventAddRemove(s_evtPrePoolEmittersObj, "RemoveListener", s_onPrePoolEmittersAction, includeNullSubscriber: false); } catch { }
+        try { TryInvokeEventAddRemove(s_evtCombatStartedObj, "RemoveListener", s_onCombatStartedAction, includeNullSubscriber: false); } catch { }
+        try { TryInvokeEventAddRemove(s_evtCombatEndedObj, "RemoveListener", s_onCombatEndedAction, includeNullSubscriber: false); } catch { }
+        try { TryInvokeEventAddRemove(s_evtReplayEndedObj, "RemoveListener", s_onReplayEndedAction, includeNullSubscriber: false); } catch { }
+        s_evtPrePoolEmittersObj = null;
+        s_evtCombatStartedObj = null;
+        s_evtCombatEndedObj = null;
+        s_evtReplayEndedObj = null;
+    }
+
+    private static void TryInvokeEventAddRemove(object eventObj, string methodName, Delegate handler, bool includeNullSubscriber)
+    {
+        if (eventObj == null || handler == null) return;
+        Type t = eventObj.GetType();
+        Type handlerType = handler.GetType();
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        if (includeNullSubscriber)
+        {
+            MethodInfo mi = t.GetMethod(methodName, anyInst, null, new[] { handlerType, typeof(MonoBehaviour) }, null);
+            mi?.Invoke(eventObj, new object[] { handler, null });
+        }
+        else
+        {
+            MethodInfo mi = t.GetMethod(methodName, anyInst, null, new[] { handlerType }, null);
+            mi?.Invoke(eventObj, new object[] { handler });
+        }
+    }
+
+    private static void OnCombatStartedTrackReplay()
+    {
+        if (AppState.CurrentState is ReplayState rs && rs.IsReplaying)
+        {
+            s_replaySimulateEntered = true;
+            s_replaySimulateEndedAt = -1f;
+        }
+    }
+
+    private static void OnCombatEndedTrackReplay()
+    {
+        try
+        {
+            // ReplayState.Replay() 直接调用 CombatSimHandler.Simulate() 不经过 HandleMessage()/UnsubscribeFromEvents()，
+            // 仅在此处 Events.CombatEnded 回调里才能激活判据 B 并同步执行轻量 Emitter 委托与临时字典清扫。
+            if (AppState.CurrentState is ReplayState rs && rs.IsReplaying)
+            {
+                NotifyReplayCombatSimulateEnded();
+                ClearAllEmitterProjectileDelegates();
+                object handler = s_appStateCombatSimHandlerField?.GetValue(null);
+                if (handler != null)
+                {
+                    ClearCombatSimHandlerTransientDicts(handler);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(OnCombatEndedTrackReplay), ex);
+        }
+    }
+
+    private static void OnReplayEndedTrackReset()
+    {
+        ResetReplayWatchdogState();
+    }
+
+    private static void OnPrePoolEmittersWarmup(HashSet<string> vfxOverrides)
+    {
+        try
+        {
+            EnqueueCoreCombatVfxIfNeeded();
+            if (vfxOverrides != null && vfxOverrides.Count > 0)
+            {
+                foreach (string key in vfxOverrides)
+                {
+                    EnqueueVfxAddressForWarmup(key);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(OnPrePoolEmittersWarmup), ex);
+        }
+    }
+
+    private static void CombatStateOnEnterWarmupPostfix()
+    {
+        try
+        {
+            EnqueueCoreCombatVfxIfNeeded();
+            object cachedSim = s_appStateCachedCombatSimField?.GetValue(null);
+            if (cachedSim is NetMessageCombatSim msg)
+            {
+                EnqueueCombatMessageVfxKeys(msg);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(CombatStateOnEnterWarmupPostfix), ex);
+        }
+    }
+
+    private static void CombatSimHandleMessageWarmupPrefix(NetMessageCombatSim message)
+    {
+        try
+        {
+            EnqueueCoreCombatVfxIfNeeded();
+            EnqueueCombatMessageVfxKeys(message);
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(CombatSimHandleMessageWarmupPrefix), ex);
+        }
+    }
+
+    private static void EnqueueCombatMessageVfxKeys(NetMessageCombatSim message)
+    {
+        var vfxKeys = message?.Data?.VfxKeys;
+        if (vfxKeys == null || vfxKeys.Count == 0) return;
+
+        for (int i = 0; i < vfxKeys.Count; i++)
+        {
+            string key = vfxKeys[i];
+            if (!string.IsNullOrWhiteSpace(key))
+            {
+                EnqueueVfxAddressForWarmup(key);
+            }
+        }
+    }
+
+    private static VFXManager ResolveVfxManager()
+    {
+        try
+        {
+            VFXManager mgr = Services.Get<VFXManager>();
+            if (mgr != null) return mgr;
+        }
+        catch { }
+
+        try
+        {
+            return UnityEngine.Object.FindFirstObjectByType<VFXManager>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void EnqueueCoreCombatVfxIfNeeded()
+    {
+        if (s_coreVfxQueuedThisRun) return;
+        VFXManager mgr = ResolveVfxManager();
+        if (mgr == null) return;
+
+        s_coreVfxQueuedThisRun = true;
+        for (int i = 0; i < s_coreCombatPrewarmActions.Length; i++)
+        {
+            try
+            {
+                AssetReference assetRef = mgr.GetVFX(s_coreCombatPrewarmActions[i]);
+                if (assetRef == null) continue;
+                string key = assetRef.ToString();
+                if (string.IsNullOrEmpty(key) || !s_vfxWarmupEnqueuedOrDone.Add("ref:" + key)) continue;
+                s_vfxWarmupQueue.Enqueue(new VfxWarmupWorkItem("ref:" + key, assetRef, null));
+            }
+            catch { }
+        }
+    }
+
+    private static void EnqueueVfxAddressForWarmup(string address)
+    {
+        if (string.IsNullOrWhiteSpace(address)) return;
+        string trimmed = address.Trim();
+        if (!s_vfxWarmupEnqueuedOrDone.Add("addr:" + trimmed)) return;
+        s_vfxWarmupQueue.Enqueue(new VfxWarmupWorkItem("addr:" + trimmed, null, trimmed));
+    }
+
+    /// <summary>
+    /// 主线程每帧极轻入口（由 PerfOptimizerModule.PerfRuntimeBehaviour.Update 调用）：
+    ///   1) 若有待预热的战斗 VFX，每帧最多派发 2 个异步预加载入池 + 幕后静默 PSO 预编；
+    ///   2) 仅在 ReplayState 期间每 0.25s 跑一次零分配 Replay/Buttons/PendingRemoval 卡死看门狗。
+    /// </summary>
+    internal static void TickReplayWatchdogAndVfxWarmup()
+    {
+        if (!s_installed) return;
+
+        // A. 分帧排空战前 VFX 预热队列（队列空时 1 条整型判断秒退，零开销）
+        if (s_vfxWarmupQueue.Count > 0 && s_vfxWarmupInFlight < 3)
+        {
+            DrainVfxWarmupQueueThisFrame();
+        }
+
+        // B. 仅在 ReplayState 时启用低频零分配看门狗（每 0.25s 检查一次）
+        if (AppState.CurrentState is not ReplayState rs) return;
+
+        float now = Time.realtimeSinceStartup;
+        if (now < s_nextReplayWatchdogCheckAt) return;
+        s_nextReplayWatchdogCheckAt = now + 0.25f;
+
+        TickReplayStateWatchdog(rs, now);
+    }
+
+    private static void DrainVfxWarmupQueueThisFrame()
+    {
+        VFXManager mgr = ResolveVfxManager();
+        if (mgr == null) return;
+
+        int dispatched = 0;
+        while (dispatched < 2 && s_vfxWarmupInFlight < 3 && s_vfxWarmupQueue.Count > 0)
+        {
+            VfxWarmupWorkItem item = s_vfxWarmupQueue.Dequeue();
+            dispatched++;
+            s_vfxWarmupInFlight++;
+            _ = ExecuteSingleVfxWarmupAsync(mgr, item);
+        }
+    }
+
+    private static bool DoesVfxAddressExist(VFXManager mgr, string address)
+    {
+        if (string.IsNullOrWhiteSpace(address)) return false;
+        try
+        {
+            AssetLoader loader = (mgr != null ? s_vfxMgrAssetLoaderField?.GetValue(mgr) as AssetLoader : null)
+                ?? Services.Get<AssetLoader>();
+            if (loader == null) return true;
+
+            if (loader.DoesAddressExist(address)) return true;
+            string emitterAddr = address.Replace("/Projectiles/", "/Emitters/");
+            if (!string.Equals(emitterAddr, address, StringComparison.Ordinal) && loader.DoesAddressExist(emitterAddr))
+            {
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static async Task ExecuteSingleVfxWarmupAsync(VFXManager mgr, VfxWarmupWorkItem item)
+    {
+        try
+        {
+            if (mgr == null) return;
+
+            GameObject go = null;
+            if (item.AssetRef != null)
+            {
+                go = await mgr.InstantiateVFX(item.AssetRef);
+            }
+            else if (!string.IsNullOrEmpty(item.Address) && s_vfxMgrInstantiateByAddrDelegate != null)
+            {
+                if (!DoesVfxAddressExist(mgr, item.Address)) return;
+                go = await s_vfxMgrInstantiateByAddrDelegate(mgr, item.Address);
+            }
+
+            if (!go) return;
+
+            // 对首次新实例化 VFX 做一次幕后静默 Simulate(0.01f) + Clear() 以提前触发 GPU Shader/PSO 预编
+            if (s_psoWarmedVfxKeys.Add(item.Key))
+            {
+                WarmParticleSystemsOffscreen(go);
+            }
+
+            // 若既无 Emitter 也无 PlayableDirector（不在 VFXManager 缓存字典中）：
+            // 有 Poolable 则归池，无 Poolable 则在完成 PSO 预热后立即 Destroy，严禁孤儿激活态残留场景根
+            Type directorType = s_vfxPlayableDirectorType ?? s_abilityDirectorField?.FieldType;
+            bool isCachedEmitterOrDirector = go.GetComponent<Emitter>() != null
+                || (directorType != null && go.GetComponent(directorType) != null);
+            if (!isCachedEmitterOrDirector)
+            {
+                Poolable poolable = go.GetComponent<Poolable>();
+                if (poolable != null)
+                {
+                    if (!poolable.InPool)
+                    {
+                        go.PoolObject();
+                    }
+                }
+                else
+                {
+                    UnityEngine.Object.Destroy(go);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled("VfxWarmup.Execute", ex);
+        }
+        finally
+        {
+            if (s_vfxWarmupInFlight > 0) s_vfxWarmupInFlight--;
+        }
+    }
+
+    private static void WarmParticleSystemsOffscreen(GameObject go)
+    {
+        if (!go) return;
+        Transform tr = go.transform;
+        Vector3 savedPos = tr.position;
+        try
+        {
+            s_psWarmScratch.Clear();
+            go.GetComponentsInChildren(true, s_psWarmScratch);
+            if (s_psWarmScratch.Count == 0) return;
+
+            tr.position = new Vector3(0f, -9999f, 0f);
+            for (int i = 0; i < s_psWarmScratch.Count; i++)
+            {
+                ParticleSystem ps = s_psWarmScratch[i];
+                if (ps == null) continue;
+                ps.Simulate(0.01f, withChildren: false, restart: true, fixedTimeStep: false);
+                ps.Clear(withChildren: false);
+            }
+        }
+        catch { }
+        finally
+        {
+            s_psWarmScratch.Clear();
+            if (tr != null)
+            {
+                tr.position = savedPos;
+            }
+        }
+    }
+
+    private static void TickReplayStateWatchdog(ReplayState rs, float now)
+    {
+        // 1. ShowReplayAndRecapButtons 异步异常防永久锁死（> 4.0s 自动复位）
+        BoardManager bm = Singleton<BoardManager>.Instance;
+        if (bm != null && s_bmShowReplayButtonsRunningField != null)
+        {
+            if (s_bmShowReplayButtonsRunningField(bm))
+            {
+                if (s_showReplayButtonsStartedAt < 0f) s_showReplayButtonsStartedAt = now;
+                else if ((now - s_showReplayButtonsStartedAt) > 4.0f)
+                {
+                    s_bmShowReplayButtonsRunningField(bm) = false;
+                    s_showReplayButtonsStartedAt = -1f;
+                    s_log?.LogWarning("[VanillaHotpath] BoardManager._showReplayAndRecapButtonsRunning 超时 4.0s 未复位，已自动解锁。");
+                }
+            }
+            else
+            {
+                s_showReplayButtonsStartedAt = -1f;
+            }
+        }
+
+        // 2. CardsPendingRemovalTriggerComponent 在 ReplayState 下 5.0s 看门狗
+        if (s_activePendingRemovalComp != null && s_pendingRemovalPerformingField != null)
+        {
+            if (!s_activePendingRemovalComp || !s_pendingRemovalPerformingField(s_activePendingRemovalComp))
+            {
+                s_activePendingRemovalComp = null;
+                s_activePendingRemovalStartedAt = -1f;
+            }
+            else if (s_activePendingRemovalStartedAt > 0f && (now - s_activePendingRemovalStartedAt) > 5.0f)
+            {
+                s_pendingRemovalPerformingField(s_activePendingRemovalComp) = false;
+                s_activePendingRemovalComp = null;
+                s_activePendingRemovalStartedAt = -1f;
+                s_log?.LogWarning("[VanillaHotpath] ReplayState 下 CardsPendingRemovalTriggerComponent 超时 5.0s，已重置 _isPerformingTask=false 打破死等。");
+            }
+        }
+
+        // 3. ReplayState.IsReplaying == true 三重死锁判定
+        if (!rs.IsReplaying)
+        {
+            if (s_replayStartedAt > 0f) ResetReplayWatchdogState();
+            return;
+        }
+
+        if (s_replayStartedAt < 0f)
+        {
+            s_replayStartedAt = now;
+        }
+
+        // 判据 A：无模态弹窗打开却 GamePaused == true 超过 3.0s
+        GameServiceManager gsm = Singleton<GameServiceManager>.Instance;
+        if (gsm != null && gsm.GamePaused && !IsAnyModalPopupOpen())
+        {
+            if (s_replayPausedSince < 0f) s_replayPausedSince = now;
+            else if ((now - s_replayPausedSince) > 3.0f)
+            {
+                ForceRecoverStuckReplay(rs, "GamePaused 无弹窗持续 > 3.0s");
+                return;
+            }
+        }
+        else
+        {
+            s_replayPausedSince = -1f;
+        }
+
+        // 判据 B：Simulate() 已结束但 > 3.5s 仍未退出 IsReplaying
+        if (s_replaySimulateEndedAt > 0f && (now - s_replaySimulateEndedAt) > 3.5f)
+        {
+            ForceRecoverStuckReplay(rs, "Simulate 结束后 > 3.5s 仍卡在 IsReplaying");
+            return;
+        }
+
+        // 判据 C：触发 Replay 后 > 4.5s 仍未进入 Simulate()
+        if (!s_replaySimulateEntered && (now - s_replayStartedAt) > 4.5f)
+        {
+            ForceRecoverStuckReplay(rs, "点击 Replay 后 > 4.5s 未进入 Simulate");
+        }
+    }
+
+    // ── ScrollingTextController 对象池与 TMP 预热 ─────────────────────────────────
+
+    private static void ScrollingTextAwakeBoostPrewarmPrefix(ScrollingTextController __instance)
+    {
+        try
+        {
+            if (__instance == null || s_sctTypeConfigField == null) return;
+            if (s_sctTypeConfigField.GetValue(__instance) is not ScrollingTextTypeConfigSO cfg || cfg.Entries == null) return;
+
+            for (int i = 0; i < cfg.Entries.Count; i++)
+            {
+                var entry = cfg.Entries[i];
+                if (entry == null || entry.maxTotalInstances <= 0) continue;
+
+                // 兜底核心战斗飘字类型：Health(Loss/Gain)、Shield、Burn、Poison 至少预热 4 个
+                bool isCore = entry.attributeType == EPlayerAttributeType.Health
+                    || entry.attributeType == EPlayerAttributeType.Shield
+                    || entry.attributeType == EPlayerAttributeType.Burn
+                    || entry.attributeType == EPlayerAttributeType.Poison;
+                if (isCore && entry.prewarmCount < 4)
+                {
+                    entry.prewarmCount = Mathf.Min(4, entry.maxTotalInstances);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ScrollingTextAwakeBoostPrewarmPrefix), ex);
+        }
+    }
+
+    private static void ScrollingTextPrewarmPoolsPostfix(ScrollingTextController __instance, Task __result)
+    {
+        if (__instance == null || __result == null) return;
+        _ = WarmScrollingTextTmpAfterPrewarmAsync(__instance, __result);
+    }
+
+    private static async Task WarmScrollingTextTmpAfterPrewarmAsync(ScrollingTextController controller, Task prewarmTask)
+    {
+        try
+        {
+            await prewarmTask;
+            if (controller == null || s_sctPrefabPoolsField == null || s_sctPoolInactiveField == null) return;
+
+            IDictionary pools = s_sctPrefabPoolsField.GetValue(controller) as IDictionary;
+            if (pools == null || pools.Count == 0) return;
+
+            ScrollingTextTypeConfigSO cfg = s_sctTypeConfigField?.GetValue(controller) as ScrollingTextTypeConfigSO;
+            Material sampleMat = null;
+            if (cfg != null && cfg.Entries != null)
+            {
+                for (int i = 0; i < cfg.Entries.Count; i++)
+                {
+                    var st = cfg.Entries[i]?.settings;
+                    if (st == null) continue;
+                    PropertyInfo matProp = st.GetType().GetProperty("TextMaterial", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (matProp?.GetValue(st) is Material m && m != null)
+                    {
+                        sampleMat = m;
+                        break;
+                    }
+                }
+            }
+
+            foreach (DictionaryEntry de in pools)
+            {
+                object poolState = de.Value;
+                if (poolState == null) continue;
+                if (s_sctPoolInactiveField.GetValue(poolState) is not Stack<ScrollingTextContainer> stack || stack.Count == 0) continue;
+
+                ScrollingTextContainer container = stack.Peek();
+                if (container == null) continue;
+
+                // 1. 预热 TMP 字体常用数字与暴击字符到动态图集（仅执行一次）
+                if (!s_sctTmpCharsWarmed)
+                {
+                    s_sctTmpCharsWarmed = true;
+                    TryWarmTmpFontChars(s_sctContainerTextField?.GetValue(container) as TextMeshProUGUI);
+                    TryWarmTmpFontChars(s_sctContainerPrefixTextField?.GetValue(container) as TextMeshProUGUI);
+                }
+
+                // 2. 提前触发 _prefixMaterial 克隆与 Shader 变体准备（对池内每个闲置容器）
+                if (sampleMat != null && s_sctContainerSetMatMi != null)
+                {
+                    foreach (ScrollingTextContainer c in stack)
+                    {
+                        if (c == null) continue;
+                        try { s_sctContainerSetMatMi.Invoke(c, new object[] { sampleMat }); } catch { }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(WarmScrollingTextTmpAfterPrewarmAsync), ex);
+        }
+    }
+
+    private static void TryWarmTmpFontChars(TextMeshProUGUI tmp)
+    {
+        if (tmp == null || tmp.font == null) return;
+        try
+        {
+            tmp.font.TryAddCharacters("0123456789+-Crit暴击");
+        }
+        catch { }
+    }
+
+    // ── 斩断战斗中 VOPlayer 同步 Addressables.WaitForCompletion() 阻塞 ─────────────
+
+    private static void VoPlayerLatePrepAsyncPreloadPostfix(ITCard itCard)
+    {
+        try
+        {
+            if (itCard == null) return;
+            SoundManager sm = Services.Get<SoundManager>();
+            CardAudioHandler cah = sm?.CardAudioHandler;
+            if (sm == null || cah == null) return;
+
+            CardAudio preload = s_cahPreloadAudioField?.GetValue(cah) as CardAudio;
+            if (preload != null)
+            {
+                _ = PreloadCardAudioVoBanksAsync(sm, preload, promoteToActiveIfMatch: false, cah: cah, expectedCard: itCard);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(VoPlayerLatePrepAsyncPreloadPostfix), ex);
+        }
+    }
+
+    /// <summary>
+    /// 在 VOPlayer.PlayVO Prefix 中协同调用：
+    ///   1) 若遭遇 VO 两张 Bank 均已预载就绪，原地安全完成 PreloadCardAudio -> ActiveCardAudio 晋升并置 LateCardAudioLoad=false，
+    ///      随后放行原版 PlayVO 直接播音（既零卡顿、绝不静音，也彻底规避原版 CardAudio.LoadVOBank 的重复键 Debug.LogError）；
+    ///   2) 若战斗中 Bank 尚未就绪，复用/启动后台异步预载并保持 LateCardAudioLoad=true 直到晋升完成（杜绝串音与永久静音），
+    ///      跳过本句 VO 严禁主线程同步 WaitForCompletion()。
+    /// 返回 true 表示已拦截（应跳过原版 PlayVO）；返回 false 表示放行原版继续播音。
+    /// </summary>
+    private static bool TryPreventSyncVoLoadInCombat(VOPlayer player, bool isHero)
+    {
+        try
+        {
+            if (isHero || s_voLateCardAudioLoadField == null) return false;
+            if (s_voLateCardAudioLoadField.GetValue(null) is not bool lateLoad || !lateLoad) return false;
+
+            // 与原版 VOPlayer.PlayVO 入口早退条件对齐：静音遭遇/关闭 VO/教程播音/回放态直接放行原版早退，不误动 LateCardAudioLoad
+            if (player != null)
+            {
+                if (s_voIsSilentEncounterField?.GetValue(player) is bool isSilent && isSilent) return false;
+                if (s_voNonTutorialEnabledField?.GetValue(player) is bool voEnabled && !voEnabled) return false;
+                if (s_voIsTutorialPlayingMi != null && s_voIsTutorialPlayingMi.Invoke(player, null) is bool tutPlaying && tutPlaying) return false;
+            }
+            if (AppState.CurrentState != null && AppState.CurrentState.IsReplayActive()) return false;
+
+            SoundManager sm = Services.Get<SoundManager>();
+            CardAudioHandler cah = sm?.CardAudioHandler;
+            if (sm == null || cah == null) return false;
+
+            CardAudio preload = s_cahPreloadAudioField?.GetValue(cah) as CardAudio;
+            ITCard lateCard = s_voLateCardAudioCardField?.GetValue(null) as ITCard;
+            if (preload == null || lateCard == null) return false;
+            if (string.IsNullOrEmpty(lateCard.AudioKey) || lateCard.AudioKey == "Invalid") return false;
+            if (lateCard.Type == ECardType.EncounterStep) return false;
+
+            // 若上一句 VO 尚未播完，原版会直接 return 并保留 LateCardAudioLoad=true 等下次再切；仅确保后台预载已启动，不提前清标志
+            if (player != null && s_voGetPlaybackStateMi != null)
+            {
+                object stateObj = s_voGetPlaybackStateMi.Invoke(player, null);
+                if (stateObj is FMOD.Studio.PLAYBACK_STATE pbState && pbState != FMOD.Studio.PLAYBACK_STATE.STOPPED)
+                {
+                    _ = PreloadCardAudioVoBanksAsync(sm, preload, promoteToActiveIfMatch: false, cah: cah, expectedCard: lateCard);
+                    return false;
+                }
+            }
+
+            string metaBank = s_cardAudioCharBankField?.GetValue(preload) as string;
+            string assetBank = s_cardAudioCharBankAssetField?.GetValue(preload) as string;
+            bool metaReady = string.IsNullOrEmpty(metaBank) || sm.IsBankLoaded(metaBank, isMetadata: true);
+            bool assetReady = string.IsNullOrEmpty(assetBank) || sm.IsBankLoaded(assetBank, isMetadata: false);
+
+            // 两张 Bank 均已就绪：原地安全晋升 PreloadCardAudio -> ActiveCardAudio 并置 LateCardAudioLoad=false，
+            // 放行原版 PlayVO 直接用新 ActiveCardAudio 播音，完全避开原版 CardAudio.LoadVOBank() 的重复键 LogError
+            if (metaReady && assetReady)
+            {
+                PromotePreloadedCardAudioSafe(cah, preload, lateCard, clearLateLoadIfMatched: true);
+                return false;
+            }
+
+            bool inCombatOrReplay = Data.IsInCombat || AppState.CurrentState is ReplayState;
+            if (!inCombatOrReplay) return false;
+
+            // 战斗中 Bank 尚未就绪：保持 LateCardAudioLoad=true 防止加载期间串音播成旧遭遇，
+            // 复用在途异步加载并在完成后自动安全晋升及清理 LateCardAudioLoad
+            int cardAudioId = preload.GetInstanceID();
+            if (s_voPromoteInFlightIds.TryAdd(cardAudioId, 1))
+            {
+                _ = PreloadAndPromoteWithCleanupAsync(sm, preload, cah, lateCard, cardAudioId);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(TryPreventSyncVoLoadInCombat), ex);
+            return false;
+        }
+    }
+
+    private static async Task PreloadAndPromoteWithCleanupAsync(
+        SoundManager sm,
+        CardAudio preload,
+        CardAudioHandler cah,
+        ITCard expectedCard,
+        int cardAudioId)
+    {
+        try
+        {
+            await PreloadCardAudioVoBanksAsync(sm, preload, promoteToActiveIfMatch: true, cah: cah, expectedCard: expectedCard);
+        }
+        finally
+        {
+            s_voPromoteInFlightIds.TryRemove(cardAudioId, out _);
+        }
+    }
+
+    private static bool SharesVoBank(CardAudio a, CardAudio b)
+    {
+        if (a == null || b == null) return false;
+        if (ReferenceEquals(a, b)) return true;
+
+        string aMeta = s_cardAudioCharBankField?.GetValue(a) as string;
+        string bMeta = s_cardAudioCharBankField?.GetValue(b) as string;
+        if (!string.IsNullOrEmpty(aMeta) && string.Equals(aMeta, bMeta, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string aAsset = s_cardAudioCharBankAssetField?.GetValue(a) as string;
+        string bAsset = s_cardAudioCharBankAssetField?.GetValue(b) as string;
+        return !string.IsNullOrEmpty(aAsset) && string.Equals(aAsset, bAsset, StringComparison.Ordinal);
+    }
+
+    private static bool PromotePreloadedCardAudioSafe(
+        CardAudioHandler cah,
+        CardAudio cardAudio,
+        ITCard expectedCard,
+        bool clearLateLoadIfMatched)
+    {
+        if (cah == null || cardAudio == null) return false;
+        if (expectedCard != null && expectedCard.Type == ECardType.EncounterStep) return false;
+
+        try
+        {
+            CardAudio curPreload = s_cahPreloadAudioField?.GetValue(cah) as CardAudio;
+            if (!ReferenceEquals(curPreload, cardAudio))
+            {
+                return false;
+            }
+
+            try { s_cardAudioMetaUnloadedField?.SetValue(cardAudio, false); } catch { }
+
+            CardAudio curActive = s_cahActiveAudioField?.GetValue(cah) as CardAudio;
+            if (curActive != null)
+            {
+                CardAudio heroAudio = s_cahHeroAudioField?.GetValue(cah) as CardAudio;
+                if (SharesVoBank(curActive, cardAudio) || SharesVoBank(curActive, heroAudio))
+                {
+                    // 新旧遭遇（或与英雄）共享同一 VO Bank：禁止调用 DismissCardAudio() 误卸载刚载入的共享 Bank
+                    s_cahActiveAudioField?.SetValue(cah, null);
+                }
+                else
+                {
+                    s_cahDismissAudioMi?.Invoke(cah, null);
+                }
+            }
+
+            s_cahPreloadAudioField.SetValue(cah, null);
+            s_cahActiveAudioField?.SetValue(cah, cardAudio);
+            s_cardAudioInitMi?.Invoke(cardAudio, null);
+
+            if (clearLateLoadIfMatched && s_voLateCardAudioLoadField != null)
+            {
+                ITCard curLateCard = s_voLateCardAudioCardField?.GetValue(null) as ITCard;
+                if (expectedCard == null || curLateCard == null || ReferenceEquals(curLateCard, expectedCard))
+                {
+                    s_voLateCardAudioLoadField.SetValue(null, false);
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(PromotePreloadedCardAudioSafe), ex);
+            return false;
+        }
+    }
+
+    private static async Task PreloadCardAudioVoBanksAsync(
+        SoundManager sm,
+        CardAudio cardAudio,
+        bool promoteToActiveIfMatch,
+        CardAudioHandler cah,
+        ITCard expectedCard)
+    {
+        if (sm == null || cardAudio == null) return;
+        string metaBank = s_cardAudioCharBankField?.GetValue(cardAudio) as string;
+        string assetBank = s_cardAudioCharBankAssetField?.GetValue(cardAudio) as string;
+
+        bool assetOk = string.IsNullOrEmpty(assetBank)
+            || sm.IsBankLoaded(assetBank, isMetadata: false)
+            || await LoadSingleVoBankAsync(sm, assetBank, isMetadata: false);
+
+        bool metaOk = string.IsNullOrEmpty(metaBank)
+            || sm.IsBankLoaded(metaBank, isMetadata: true)
+            || await LoadSingleVoBankAsync(sm, metaBank, isMetadata: true);
+
+        if (assetOk && metaOk && cardAudio != null)
+        {
+            try { s_cardAudioMetaUnloadedField?.SetValue(cardAudio, false); } catch { }
+
+            if (promoteToActiveIfMatch && cah != null && expectedCard != null && expectedCard.Type != ECardType.EncounterStep)
+            {
+                PromotePreloadedCardAudioSafe(cah, cardAudio, expectedCard, clearLateLoadIfMatched: true);
+            }
+        }
+        else if (promoteToActiveIfMatch && cah != null && cardAudio != null && s_voLateCardAudioLoadField != null)
+        {
+            // 若异步加载失败且仍为当前预载遭遇，释放 LateCardAudioLoad 避免后续反复卡在失败重试循环
+            try
+            {
+                CardAudio curPreload = s_cahPreloadAudioField?.GetValue(cah) as CardAudio;
+                ITCard curLateCard = s_voLateCardAudioCardField?.GetValue(null) as ITCard;
+                if (ReferenceEquals(curPreload, cardAudio)
+                    && (expectedCard == null || curLateCard == null || ReferenceEquals(curLateCard, expectedCard)))
+                {
+                    s_voLateCardAudioLoadField.SetValue(null, false);
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static Task<bool> LoadSingleVoBankAsync(SoundManager sm, string bankName, bool isMetadata)
+    {
+        if (sm == null || string.IsNullOrEmpty(bankName) || s_smAddBankMi == null || s_fmodBankTypeVoValue == null)
+        {
+            return Task.FromResult(false);
+        }
+        if (sm.IsBankLoaded(bankName, isMetadata))
+        {
+            return Task.FromResult(true);
+        }
+
+        string inflightKey = (isMetadata ? "meta:" : "asset:") + bankName;
+        var tcs = new TaskCompletionSource<bool>();
+        Task<bool> activeTask = s_voBankAsyncLoading.GetOrAdd(inflightKey, tcs.Task);
+        if (!ReferenceEquals(activeTask, tcs.Task))
+        {
+            // 并发调用者共享同一在途 Task<bool>，等待加载完成后再执行安全晋升
+            return activeTask;
+        }
+
+        _ = LoadSingleVoBankCoreAsync(sm, bankName, isMetadata, inflightKey, tcs);
+        return tcs.Task;
+    }
+
+    private static async Task LoadSingleVoBankCoreAsync(
+        SoundManager sm,
+        string bankName,
+        bool isMetadata,
+        string inflightKey,
+        TaskCompletionSource<bool> tcs)
+    {
+        AsyncOperationHandle<TextAsset> handle = default;
+        bool registered = false;
+        bool succeeded = false;
+        try
+        {
+            object targetDict = isMetadata ? s_smBanksVoMetaField?.GetValue(sm) : s_smBanksField?.GetValue(sm);
+            if (targetDict == null) return;
+            if (sm.IsBankLoaded(bankName, isMetadata))
+            {
+                succeeded = true;
+                return;
+            }
+
+            handle = Addressables.LoadAssetAsync<TextAsset>(bankName);
+            await handle.Task;
+
+            if (sm == null || (s_smQuittingField?.GetValue(sm) is bool q && q))
+            {
+                return;
+            }
+            if (handle.Status != AsyncOperationStatus.Succeeded || handle.Result == null)
+            {
+                return;
+            }
+            if (sm.IsBankLoaded(bankName, isMetadata))
+            {
+                succeeded = true;
+                return;
+            }
+
+            RuntimeManager.LoadBank(handle.Result);
+            object res = s_smAddBankMi.Invoke(sm, new object[] { s_fmodBankTypeVoValue, bankName, targetDict, handle });
+            registered = res is bool b && b;
+            succeeded = registered;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled("VoBankAsyncPreload:" + bankName, ex);
+        }
+        finally
+        {
+            if (!registered && handle.IsValid())
+            {
+                try { Addressables.Release(handle); } catch { }
+            }
+            if (s_voBankAsyncLoading.TryGetValue(inflightKey, out Task<bool> cur) && ReferenceEquals(cur, tcs.Task))
+            {
+                s_voBankAsyncLoading.TryRemove(inflightKey, out _);
+            }
+            tcs.TrySetResult(succeeded);
+        }
+    }
+}

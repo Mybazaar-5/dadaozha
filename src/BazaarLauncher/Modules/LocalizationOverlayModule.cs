@@ -2297,7 +2297,14 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         ov = null;
         cardInst = null;
         var inst = Instance;
-        if (inst == null || !inst._hasAnyCardOverrides || tooltipData == null)
+        if (inst == null || tooltipData == null)
+        {
+            return false;
+        }
+
+        var syncClient = ModContentSyncClient.Instance;
+        bool hasDonorTemplates = syncClient != null && syncClient.HasAnyDonorTemplates;
+        if (!inst._hasAnyCardOverrides && !hasDonorTemplates)
         {
             return false;
         }
@@ -2312,17 +2319,17 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         if (cardInst != null)
         {
             var members = GetCardMemberCache(cardInst.GetType());
-            if (inst._hasAnyInstanceIdOverrides)
+            if (inst._hasAnyInstanceIdOverrides || hasDonorTemplates)
             {
                 iid = members.GetInstanceId?.Invoke(cardInst)?.ToString();
             }
-            if (inst._hasAnyTemplateIdOverrides)
+            if (inst._hasAnyTemplateIdOverrides || hasDonorTemplates)
             {
                 tplId = members.GetTemplateId?.Invoke(cardInst)?.ToString();
             }
         }
 
-        if (inst._hasAnyTemplateIdOverrides && string.IsNullOrEmpty(tplId))
+        if ((inst._hasAnyTemplateIdOverrides || hasDonorTemplates) && string.IsNullOrEmpty(tplId))
         {
             object tpl = _getTooltipCardTemplate != null
                 ? _getTooltipCardTemplate(tooltipData)
@@ -2334,7 +2341,19 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             }
         }
 
-        return inst.TryResolveCardMetadata(iid, customId, tplId, out ov) && ov != null;
+        if (inst._hasAnyCardOverrides && inst.TryResolveCardMetadata(iid, customId, tplId, out ov) && ov != null)
+        {
+            return true;
+        }
+
+        // Bug 8 根治：当悬停的借壳卡牌（含 EncounterStep / EventEncounter）尚未命中本地实例绑定，
+        // 且模板属于当前服/房间的自定义借壳底板时，立即触发防抖按需补拉 /api/mods/active-bindings。
+        if (hasDonorTemplates && !string.IsNullOrEmpty(iid) && !string.IsNullOrEmpty(tplId))
+        {
+            syncClient.NotifyUnboundInstanceSeen(iid, tplId);
+        }
+
+        return false;
     }
 
     private static bool TryExtractCardOverride(object tooltipData, string locale, out CardTextOverride ov, out object cardInst)

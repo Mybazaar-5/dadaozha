@@ -163,6 +163,9 @@ public sealed class SandboxModGrantAndSyncTests
         var ghosts = TestInfrastructure.SharedGameDataFixture.Shared.Ghosts;
         var archetypes = CardArchetypeIndex.Build(cardPool, modHost.ActiveRepository);
         modHost.BindPools(cardPool, monsters);
+        // 示例 Mod 默认关闭（Bug 8 根治），本测试专门覆盖「全局启用 Mod + 单局自选 Mod」双路径，显式启用全局示例包
+        var (sampleFound, sampleEnabled, _) = modHost.ToggleMod("bazaar-chronicles-sample", enabled: true);
+        Assert.True(sampleFound && sampleEnabled);
         var communityStore = new CommunityModStore(modHost, stateDir);
 
         builder.Services.AddSingleton(db);

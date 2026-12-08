@@ -87,6 +87,77 @@ public sealed class OfficialZhTranslationParityTests : IClassFixture<Wave2CLaunc
     }
 
     [Fact]
+    public void PlayerSelectableEnchantmentLists_ExcludeDeprecatedZeroEffectEnchantments()
+    {
+        string[] deprecated = ["Ethereal", "Mystical"];
+        string[] active14WithTiny =
+        [
+            "Fiery", "Toxic", "Shielded", "Heavy", "Icy", "Turbo", "Restorative",
+            "Deadly", "Golden", "Radiant", "Obsidian", "Shiny", "Mossy", "Tiny"
+        ];
+
+        // 1. BazaarLauncher CustomGameplayUI 玩家附魔下拉选项：保留 ""（无附魔）+ 13 种常规附魔 + Tiny（迷你），仅隐藏 Ethereal / Mystical
+        Type uiType = _fx.LauncherAssembly.GetType("BazaarLauncher.CustomGameplayUI", throwOnError: true)!;
+        FieldInfo? enchField = uiType.GetField("Enchantments", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(enchField);
+        var entries = ((Array)enchField!.GetValue(null)!).Cast<object>().ToList();
+        var keys = new List<string>(entries.Count);
+        foreach (object entry in entries)
+        {
+            var item1 = entry.GetType().GetField("Item1")!.GetValue(entry) as string ?? string.Empty;
+            keys.Add(item1);
+        }
+
+        Assert.Equal(15, keys.Count);
+        Assert.Equal(string.Empty, keys[0]);
+        foreach (string active in active14WithTiny)
+        {
+            Assert.Contains(active, keys, StringComparer.OrdinalIgnoreCase);
+        }
+        foreach (string dep in deprecated)
+        {
+            Assert.DoesNotContain(dep, keys, StringComparer.OrdinalIgnoreCase);
+        }
+
+        // 2. BazaarCore ModRuleCatalog / EnchantmentNames.All 仅含 13 种官方常规附魔，不含 Ethereal / Mystical
+        Assert.Equal(13, EnchantmentNames.All.Length);
+        foreach (string dep in deprecated)
+        {
+            Assert.DoesNotContain(dep, EnchantmentNames.All, StringComparer.OrdinalIgnoreCase);
+        }
+
+        // 3. 编排器前端（src/BazaarServer 与 dist/server-linux 两份 planner.js）保留 Tiny 且排除 Ethereal / Mystical
+        string repoRoot = TestDataLocator.ResolveRepoRoot();
+        foreach (string relPath in new[]
+        {
+            Path.Combine("src", "BazaarServer", "wwwroot", "planner", "planner.js"),
+            Path.Combine("dist", "server-linux", "wwwroot", "planner", "planner.js"),
+        })
+        {
+            string fullPath = Path.Combine(repoRoot, relPath);
+            if (!File.Exists(fullPath)) continue;
+            string js = File.ReadAllText(fullPath, Encoding.UTF8);
+
+            var match = System.Text.RegularExpressions.Regex.Match(
+                js,
+                @"const\s+SELECTABLE_ENCHANTMENTS\s*=\s*\[(?<body>[^\]]+)\]",
+                System.Text.RegularExpressions.RegexOptions.Singleline);
+            Assert.True(match.Success, $"{relPath} 应声明 SELECTABLE_ENCHANTMENTS 列表");
+            string body = match.Groups["body"].Value;
+            foreach (string active in active14WithTiny)
+            {
+                Assert.Contains($"'{active}'", body, StringComparison.OrdinalIgnoreCase);
+            }
+            foreach (string dep in deprecated)
+            {
+                Assert.DoesNotContain($"'{dep}'", body, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain($"\"{dep}\"", body, StringComparison.OrdinalIgnoreCase);
+            }
+            Assert.Contains("DEPRECATED_ENCHANTMENTS", js, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void AllHeroesTiersTagsAndKeywords_MatchOfficialZhBytes()
     {
         string[] keys =

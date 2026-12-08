@@ -1806,7 +1806,8 @@ const MODE_ZH = {
   mutator:"肉鸽词条挑战",MutatorChallenge:"肉鸽词条挑战",
   daily:"每日同种子挑战",DailyChallenge:"每日同种子挑战",
   boss_rush:"Boss 车轮战",BossRush:"Boss 车轮战",
-  sandbox:"沙盒构筑实验室",SandboxLab:"沙盒构筑实验室"
+  sandbox:"沙盒构筑实验室",SandboxLab:"沙盒构筑实验室",
+  hextech:"海克斯强化",HextechAugments:"海克斯强化"
 };
 const PRESET_ZH = {
   PureOfficial:"经典官方",EnhancedFun:"爽玩增强",ExtremeRoguelike:"极限肉鸽",Custom:"自定义"

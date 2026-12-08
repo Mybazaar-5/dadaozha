@@ -165,6 +165,9 @@ public sealed class EncounterStepEngine
         // D2-P1-09：订阅 AbilityExecutor 局外 1:N / 链式 / Skill 因果变形回调，彻底消灭“销毁 A + 独立新生 B 误配对变形”
         var transformBatches = new Dictionary<CardInstance, List<CardInstance>>();
         var producedToRoot = new Dictionary<CardInstance, CardInstance>();
+        // Bug 5：追踪本步 TActionGameSpawnCards 实落位与满槽溢出物品，避免手牌+仓库空位不足时白吞剩余物品与金币
+        int stepDirectSpawnPlacedItemCount = 0;
+        var stepSpawnOverflowCards = new List<CardInstance>();
 
         var stepArchetypeResolver = ResolveStepArchetypeResolver();
         var stepRng = _rr.Stream(DailyChallengeSeedGenerator.StreamEncounterStep) ?? _rr.Main;
@@ -179,6 +182,12 @@ public sealed class EncounterStepEngine
             SelectionCards = shelfCards,
             ArchetypeResolver = stepArchetypeResolver,
             CustomRules = _run.CustomRules,
+            OnCardSpawned = (ownerPs, spawnedCard) =>
+            {
+                if (!ReferenceEquals(ownerPs, playerState) || spawnedCard == null) return;
+                if (string.Equals(spawnedCard.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                    stepDirectSpawnPlacedItemCount++;
+            },
             OnCardTransformBatch = (ownerPs, oldCard, placedAll, _, _, _, _) =>
             {
                 if (!ReferenceEquals(ownerPs, playerState) || oldCard == null) return;
@@ -283,34 +292,98 @@ public sealed class EncounterStepEngine
             .Select(x => x.Ability)
             .ToList();
 
-        for (int abIdx = 0; abIdx < abilitiesToRun.Count; abIdx++)
+        AbilityExecutor.SetOutOfCombatSpawnOverflowHandler(ctx, (ownerPs, overflowCard) =>
         {
-            var ability = abilitiesToRun[abIdx];
-            if (ability.Trigger == null) continue;
-            bool matchesSelected = AbilityExecutor.MatchesTrigger(
-                ability.Trigger,
-                "TTriggerOnCardSelected",
-                stepInstance,
-                playerState,
-                stepInstance,
-                stepInstance,
-                playerState,
-                null,
-                0,
-                0,
-                "OutOfCombat",
-                "",
-                ctx);
+            if (!ReferenceEquals(ownerPs, playerState) || overflowCard == null) return;
+            stepSpawnOverflowCards.Add(overflowCard);
+        });
+        try
+        {
+            for (int abIdx = 0; abIdx < abilitiesToRun.Count; abIdx++)
+            {
+                var ability = abilitiesToRun[abIdx];
+                if (ability.Trigger == null) continue;
+                bool matchesSelected = AbilityExecutor.MatchesTrigger(
+                    ability.Trigger,
+                    "TTriggerOnCardSelected",
+                    stepInstance,
+                    playerState,
+                    stepInstance,
+                    stepInstance,
+                    playerState,
+                    null,
+                    0,
+                    0,
+                    "OutOfCombat",
+                    "",
+                    ctx);
 
-            if (!matchesSelected) continue;
-            if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ability.Prerequisites, ctx)) continue;
+                if (!matchesSelected) continue;
+                if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ability.Prerequisites, ctx)) continue;
 
-            ExecuteStepAction(ability.Action, stepInstance, ctx, result, () => RefreshShelfCards(shelfCards, shelfByCore));
+                ExecuteStepAction(ability.Action, stepInstance, ctx, result, () => RefreshShelfCards(shelfCards, shelfByCore));
 
-            // P0-02：同一步骤包含多条顺序 Ability 时（如 You Awaken Later 先清 Custom_13 再 TActionCardDestroy 销毁 Depleted Device），
-            // 需在下一条 Ability 前重算局外光环，防止前一条已清除前提但旧 AuraAdd（如 DestroyImmunity）仍残留阻断后续动作。
-            if (abIdx + 1 < abilitiesToRun.Count)
-                OutOfCombatController.RecalculateOutOfCombatAuras(playerState, _repo, _run.CurrentEncounterCoreCard);
+                // P0-02：同一步骤包含多条顺序 Ability 时（如 You Awaken Later 先清 Custom_13 再 TActionCardDestroy 销毁 Depleted Device），
+                // 需在下一条 Ability 前重算局外光环，防止前一条已清除前提但旧 AuraAdd（如 DestroyImmunity）仍残留阻断后续动作。
+                if (abIdx + 1 < abilitiesToRun.Count)
+                    OutOfCombatController.RecalculateOutOfCombatAuras(playerState, _repo, _run.CurrentEncounterCoreCard);
+            }
+        }
+        finally
+        {
+            AbilityExecutor.SetOutOfCombatSpawnOverflowHandler(ctx, null);
+        }
+
+        // Bug 5：结算本步 TActionGameSpawnCards 满槽溢出物品，避免手牌+仓库空位不足时白吞物品与金币：
+        // 1) 有卖价物品按权威 SellPrice（含 Value 与双倍经济）自动折卖入账；
+        // 2) 付费步骤中原生 SellPrice==0 的消耗品（如口香糖球/巧克力棒）按未落位占比补齐等额金币返还（封顶不超过本步已付 buyPrice 减折卖额，严防刷金套利）。
+        if (stepSpawnOverflowCards.Count > 0)
+        {
+            int totalAutoSellGold = 0;
+            int zeroSellOverflowCount = 0;
+            foreach (var overflowCore in stepSpawnOverflowCards)
+            {
+                var overflowType = ShopEngine.ParseCardType(overflowCore.Template.Type);
+                var tempEntry = new RunState.CardEntry
+                {
+                    InstanceId = overflowCore.InstanceId,
+                    Type = overflowType,
+                    Size = ResolveEffectiveCardSize(overflowCore, overflowType),
+                    Tier = ShopEngine.ParseTier(overflowCore.Tier.ToString()),
+                    CoreCard = overflowCore,
+                };
+                int autoSellGold = RunState.ResolveAuthoritativeSellPrice(
+                    tempEntry, overflowCore, _repo.GameMode.StandardPrices, _run.CustomRules);
+                if (autoSellGold > 0)
+                {
+                    totalAutoSellGold += autoSellGold;
+                    playerState.ModifyAttribute("Gold", "Add", autoSellGold);
+                    result.ChangeLogs.Add($"OverflowAutoSell:{overflowCore.Template.Id}:+{autoSellGold}g");
+                }
+                else
+                {
+                    zeroSellOverflowCount++;
+                    result.ChangeLogs.Add($"OverflowAutoSell:{overflowCore.Template.Id}:+0g");
+                }
+            }
+
+            if (buyPrice > 0 && zeroSellOverflowCount > 0)
+            {
+                int totalAttempted = stepDirectSpawnPlacedItemCount + stepSpawnOverflowCards.Count;
+                int maxRefundBudget = Math.Max(0, buyPrice - totalAutoSellGold);
+                if (totalAttempted > 0 && maxRefundBudget > 0)
+                {
+                    int proportionalRefund = (int)Math.Round(
+                        (double)buyPrice * zeroSellOverflowCount / totalAttempted,
+                        MidpointRounding.AwayFromZero);
+                    int refundGold = Math.Clamp(proportionalRefund, 0, maxRefundBudget);
+                    if (refundGold > 0)
+                    {
+                        playerState.ModifyAttribute("Gold", "Add", refundGold);
+                        result.ChangeLogs.Add($"OverflowPaidRefund:{zeroSellOverflowCount}/{totalAttempted}:+{refundGold}g");
+                    }
+                }
+            }
         }
 
         // P1-17：遵循 TActionGameReroll 的 RerollType 与 SpawnCount 覆盖
@@ -539,7 +612,9 @@ public sealed class EncounterStepEngine
                     spawnAppliesTiny: false,
                     tryAcceptCard: inst =>
                     {
-                        if (!_pool.IsPlayerSpawnableId(inst.Template.Id, allowGuidOnly: true))
+                        if (!_pool.IsPlayerSpawnableId(inst.Template.Id, allowGuidOnly: true) &&
+                            !_shop.IsFaraiExplicitPackageOption(stepCard.Template.Id, inst.Template) &&
+                            !_shop.IsFaraiExplicitPackageOption(_run.CurrentEncounterId, inst.Template))
                             return false;
                         if (CardPool.IsExpeditionTicketExpired(inst.Template.Id, (int)_run.Day, (int)_run.Hour))
                             return false;
@@ -705,7 +780,10 @@ public sealed class EncounterStepEngine
 
         foreach (var inst in dealtCards)
         {
-            if (!_pool.IsPlayerSpawnableId(inst.Template.Id, allowGuidOnly: true)) continue;
+            if (!_pool.IsPlayerSpawnableId(inst.Template.Id, allowGuidOnly: true) &&
+                !_shop.IsFaraiExplicitPackageOption(_run.CurrentEncounterId, inst.Template) &&
+                !_shop.IsFaraiExplicitPackageOption(runPrereqCtx.SelfCard?.Template.Id, inst.Template))
+                continue;
             // D2-P1-09：补齐动态遭遇池（含 PedestalEncounter）与 ExclusionSet 过滤，防已淘汰/调试/非白昼遭遇混入
             var dealtPoolTpl = _pool.Get(inst.Template.Id);
             if (inst.Template.Type is "EventEncounter" or "PedestalEncounter")

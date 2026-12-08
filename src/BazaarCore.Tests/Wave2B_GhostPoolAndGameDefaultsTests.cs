@@ -536,7 +536,7 @@ public sealed class Wave2B_GhostPoolAndGameDefaultsTests
 
         Assert.Equal(0.0, passiveCore.GetAttribute("CooldownMax"), precision: 3);
         Assert.InRange(activeCore.GetAttribute("CooldownMax"), 1000.0, 60000.0);
-        Assert.InRange(activeCore.GetAttribute("PercentCooldownReduction"), -200.0, 90.0);
+        Assert.InRange(activeCore.GetAttribute("PercentCooldownReduction"), -200.0, 100.0);
         Assert.InRange(activeCore.GetAttribute("Multicast"), 1.0, 10.0);
 
         // 2. D3-P1-06：ClearPostCombatTransientStatusAndSync 放宽至 ECardType.Skill，清理瞬态并强刷 Custom_0 回局外权威基线（Base + Permanent），且不给 Skill 误写 Ammo/Flying

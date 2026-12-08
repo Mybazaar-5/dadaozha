@@ -6,6 +6,14 @@ using BazaarCore.Runtime;
 namespace BazaarCore.Engine;
 
 /// <summary>
+/// P2-1：声明底层实现已保证 O(1) 大小写不敏感查找（OrdinalIgnoreCase）的只读字符串集合，
+/// 供 <see cref="SpawnQueryEngine.SpawnCards"/> 零拷贝直接复用而无需枚举重建 <see cref="HashSet{T}"/>。
+/// </summary>
+public interface ICaseInsensitiveReadOnlySet : IReadOnlySet<string>
+{
+}
+
+/// <summary>
 /// 生成查询引擎：完整实现 TSpawnContextQuery / TSpawnGroup / 全 Filter / 全 Behavior 与每日品质概率表。
 /// </summary>
 public static class SpawnQueryEngine
@@ -177,8 +185,9 @@ public static class SpawnQueryEngine
         IReadOnlySet<string>? validAssetLookup = null;
         if (validAssetIds != null)
         {
-            validAssetLookup = validAssetIds is HashSet<string> hs && hs.Comparer == StringComparer.OrdinalIgnoreCase
-                ? hs
+            validAssetLookup = (validAssetIds is ICaseInsensitiveReadOnlySet
+                                || (validAssetIds is HashSet<string> hs && hs.Comparer == StringComparer.OrdinalIgnoreCase))
+                ? validAssetIds
                 : new HashSet<string>(validAssetIds, StringComparer.OrdinalIgnoreCase);
         }
 
@@ -302,11 +311,25 @@ public static class SpawnQueryEngine
             if (eligibleGroups.Count == 0) return results;
 
             var groupRemaining = new Dictionary<RuleNode, int>();
+            HashSet<RuleNode>? nativePartnerGroups = null;
+            HashSet<string>? distinctPartnerHeroes = null;
             foreach (var g in eligibleGroups)
             {
                 if (g.Limit != null)
                     groupRemaining[g] = Math.Max(0, (int)Math.Round(ValueAndConditionEvaluator.EvaluateValue(g.Limit, ctx, 1)));
+
+                if (TryResolveNativePartnerGroupHero(g, ctx.SelfPlayer.Hero, out var partnerHero))
+                {
+                    nativePartnerGroups ??= new HashSet<RuleNode>(ReferenceEqualityComparer.Instance);
+                    nativePartnerGroups.Add(g);
+                    distinctPartnerHeroes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    distinctPartnerHeroes.Add(partnerHero);
+                }
             }
+
+            // 单搭档（K <= 1）保持 1.0 严格对齐官方 GameData.db 原生权重（大商 33.3%、细分商 14.3%–33.3% + Limit=1、Luxe ~2.0%）；
+            // 多搭档杂交（K >= 2）按 distinctPartnerCount 平滑归一化总搭档组权重，防止累加权重反超淹没本英雄主力池。
+            double partnerGroupWeightScale = ComputeMultiPartnerGroupWeightScale(distinctPartnerHeroes?.Count ?? 0);
 
             int safety = 0;
             int rndConsecutiveRejects = 0;
@@ -317,7 +340,7 @@ public static class SpawnQueryEngine
                     .ToList();
                 if (activeGroups.Count == 0) break;
 
-                var grp = PickWeightedGroup(activeGroups, ctx.Rng);
+                var grp = PickWeightedGroup(activeGroups, ctx.Rng, nativePartnerGroups, partnerGroupWeightScale);
                 if (grp == null) break;
                 int? curMaxWidth = maxItemSlotWidthProvider?.Invoke();
                 int grpTarget = groupRemaining.TryGetValue(grp, out int gRem) ? gRem : totalLimit;
@@ -438,8 +461,129 @@ public static class SpawnQueryEngine
             rng)!;
     }
 
-    private static RuleNode? PickWeightedGroup(List<RuleNode> groups, Random rng)
-        => PickWeighted(groups, g => g.RandomWeight ?? 100, rng);
+    /// <summary>
+    /// 计算多搭档杂交（AllowMultiplePartnerPortals）时原生搭档 TSpawnGroup 的权重缩放系数：
+    /// - K &lt;= 1（单搭档）：返回 1.0，100% 保持官方 GameData.db 原生权重（大商 33.3%、细分商 14.3%–33.3%、Luxe ~2.0%）。
+    /// - K &gt;= 2（多搭档）：总搭档相对权重平滑递增至上限 1.5x 并均摊到 K 位搭档，保证常规大商总搭档占比封顶于 42.9%（本英雄恒保持 ≥57.1% 主力）。
+    /// </summary>
+    internal static double ComputeMultiPartnerGroupWeightScale(int distinctPartnerHeroCount)
+    {
+        if (distinctPartnerHeroCount <= 1)
+            return 1.0;
+        double targetTotalMultiplier = Math.Min(1.0 + 0.20 * (distinctPartnerHeroCount - 1), 1.50);
+        return targetTotalMultiplier / distinctPartnerHeroCount;
+    }
+
+    /// <summary>
+    /// 判断指定 TSpawnGroup 是否为官方搭档传送门原生分组（Prerequisites 含持有某位非本英雄搭档技能的正向 TPrerequisiteCardCount），
+    /// 并输出对应搭档英雄名。用于多搭档杂交时按去重后的搭档英雄数归一化权重（兼顾双主组商人如 Hef/Luxe 单搭档不被误判为 2 搭档）。
+    /// </summary>
+    private static bool TryResolveNativePartnerGroupHero(RuleNode grp, string? playerHero, out string partnerHero)
+    {
+        partnerHero = string.Empty;
+        if (grp.Prerequisites is not { Count: > 0 } prereqs)
+            return false;
+
+        for (int i = 0; i < prereqs.Count; i++)
+        {
+            var p = prereqs[i];
+            if (!string.Equals(p.Type, "TPrerequisiteCardCount", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (p.Subject == null)
+                continue;
+
+            var sec = p.Subject.TargetSection;
+            if (!string.Equals(sec, "SelfSkills", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(sec, "AbsolutePlayerSkills", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // 仅识别正向“持有 >= 1 张搭档技能”前提，跳过反向排除（如 LessThan / Equal 0）
+            var op = p.ResolveComparisonOperator(preferComparisonField: true);
+            double amt = p.Amount ?? 0;
+            bool isPositiveRequirement = op switch
+            {
+                "GreaterThanOrEqual" => amt >= 1,
+                "GreaterThan" => amt >= 0,
+                "Equal" => amt >= 1,
+                _ => false,
+            };
+            if (!isPositiveRequirement)
+                continue;
+
+            var cond = p.Subject.GetSingleCondition(GameDatabaseLoader.JsonOptions);
+            if (TryExtractPartnerHeroFromSkillCondition(cond, playerHero, out partnerHero))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryExtractPartnerHeroFromSkillCondition(RuleNode? cond, string? playerHero, out string partnerHero)
+    {
+        partnerHero = string.Empty;
+        if (cond == null || cond.IsNot == true)
+            return false;
+
+        if (string.Equals(cond.Type, "TCardConditionalId", StringComparison.OrdinalIgnoreCase))
+        {
+            if (cond.Ids is { Count: > 0 } ids)
+            {
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    if (OfficialStartingEventCatalog.TryGetPartnerHeroFromSkillId(ids[i], out var h)
+                        && !string.Equals(h, playerHero, StringComparison.OrdinalIgnoreCase))
+                    {
+                        partnerHero = h;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (!string.IsNullOrEmpty(cond.Id)
+                && OfficialStartingEventCatalog.TryGetPartnerHeroFromSkillId(cond.Id, out var hero)
+                && !string.Equals(hero, playerHero, StringComparison.OrdinalIgnoreCase))
+            {
+                partnerHero = hero;
+                return true;
+            }
+            return false;
+        }
+
+        if (string.Equals(cond.Type, "TCardConditionalAnd", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(cond.Type, "TCardConditionalOr", StringComparison.OrdinalIgnoreCase))
+        {
+            var list = cond.GetConditionList(GameDatabaseLoader.JsonOptions);
+            if (list != null)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (TryExtractPartnerHeroFromSkillCondition(list[i], playerHero, out partnerHero))
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static RuleNode? PickWeightedGroup(
+        List<RuleNode> groups,
+        Random rng,
+        HashSet<RuleNode>? nativePartnerGroups = null,
+        double partnerGroupWeightScale = 1.0)
+    {
+        if (nativePartnerGroups == null || Math.Abs(partnerGroupWeightScale - 1.0) < 1e-9)
+            return PickWeighted(groups, g => g.RandomWeight ?? 100, rng);
+
+        return PickWeighted(
+            groups,
+            g =>
+            {
+                double w = g.RandomWeight ?? 100;
+                return nativePartnerGroups.Contains(g) ? w * partnerGroupWeightScale : w;
+            },
+            rng);
+    }
 
     /// <summary>
     /// 判断 Sequential 分组是否具备跨多次抽取产出不同卡牌的潜力（含 Query / Target / 多 ID 列表），
@@ -461,7 +605,7 @@ public static class SpawnQueryEngine
     }
 
     private const string FaraiEncounterId = "412fb3ec-88de-40b4-a475-10e583189d8a";
-    private const string UndergroundResistanceSkillId = "254017cc-190a-47df-8717-8b648f2205dd";
+    private const string UndergroundResistanceSkillId = OfficialStartingEventCatalog.UndergroundResistanceSkillCardId;
 
     private static CardInstance? PickFromGroup(
         RuleNode grp,

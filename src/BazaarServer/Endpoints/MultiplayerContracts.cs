@@ -14,7 +14,7 @@ public interface ISpectateFrameRecorder
 }
 
 /// <summary>
-/// 真人同步 PvP 当日锁定盘面快照。
+/// 真人同步 PvP 当日锁定盘面快照（ActiveHextechIds 为可选末尾字段，100% 兼容历史序列化快照）。
 /// </summary>
 public sealed record LockedPvpBoard(
     string AccountId,
@@ -27,7 +27,8 @@ public sealed record LockedPvpBoard(
     uint Victories,
     int Gold,
     int Income,
-    string RunSnapshotJson);
+    string RunSnapshotJson,
+    IReadOnlyList<string>? ActiveHextechIds = null);
 
 /// <summary>
 /// 真人同步 PvP 对称裁决结果（保证 A 胜 &lt;=&gt; B 负且双方使用同一种子与盘面）。

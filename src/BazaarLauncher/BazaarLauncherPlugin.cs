@@ -15,10 +15,36 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "15.9.2")]
+[BepInPlugin(Guid, "BazaarLauncher", "15.9.3")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
+
+    /// <summary>权威插件版本号（从程序集元数据与 [BepInPlugin] 动态解析，随构建版本自动同步，零硬编码漂移）。</summary>
+    public static string PluginVersion { get; } = ResolveAuthoritativePluginVersion();
+
+    private static string ResolveAuthoritativePluginVersion()
+    {
+        try
+        {
+            if (typeof(BazaarLauncherPlugin).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
+                && !string.IsNullOrWhiteSpace(attrs[0].InformationalVersion))
+            {
+                return attrs[0].InformationalVersion.Split('+')[0];
+            }
+            if (Attribute.GetCustomAttribute(typeof(BazaarLauncherPlugin), typeof(BepInPlugin)) is BepInPlugin meta
+                && meta.Version != null)
+            {
+                return meta.Version.ToString(3);
+            }
+            return typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+        }
+        catch
+        {
+            return "0.0.0";
+        }
+    }
 
     internal static ManualLogSource Log;
     internal static ModuleHost Host { get; private set; }
@@ -178,7 +204,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.9.2");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.9.3");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
     }
@@ -231,7 +257,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         SkipBoardRevealEffect = Config.Bind("QoL", "SkipBoardRevealEffect", false,
             "移除棋盘发牌与揭幕冗余特效，卡牌与棋盘即时可见无残留遮罩。");
         FastChestOpening = Config.Bind("QoL", "FastChestOpening", false,
-            "快速开箱：安全缩放开箱动画延迟与杠杆等待，奖励结算零异常。");
+            "极速开箱体验（默认关闭=100%原版）：开启后 8x 快进开箱与重复转钻动画、自动拉杆连开、3D 场景内置单开/十连/一键全开汇总浮条、局后宝箱/挑战加速，并实时热同步新获卡牌皮肤。");
         QuickSurrenderButton = Config.Bind("QoL", "QuickSurrenderButton", false,
             "启用局内快捷投降入口（带二次确认防误触，确认后安全走官方放弃对局链路）。");
         HeroRandomExclude = Config.Bind("QoL", "HeroRandomExclude", true,
@@ -385,7 +411,8 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         }
         if (!accept)
         {
-            ModContentSyncClient.Instance.ClearSyncedServerMods();
+            ModContentSyncClient.Instance.ClearThirdPartyServerModsKeepSystemActive();
+            ModContentSyncClient.Instance.TriggerActiveBindingsSyncInBackground();
         }
         else
         {

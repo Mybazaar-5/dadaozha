@@ -44,6 +44,9 @@ public static class TempoNetEndpoints
     /// <summary>宝箱商店单次购买数量上限（对齐客户端 PurchaseChestsView.MaxQuantityChests = 500）。</summary>
     public const int MaxChestStorePurchaseQuantity = 500;
 
+    /// <summary>单次批量开箱请求数量上限（放宽至 200 以支持一键全开/大批量秒开，向后兼容官方 1/10 协议）。</summary>
+    public const int MaxChestOpenBatchCount = 200;
+
     /// <summary>宝箱商店标准礼包价目表（1/5/10/25 箱阶梯折扣，对齐客户端 PurchaseChestsView）。</summary>
     public static readonly ChestBundleDto[] OfficialChestStoreBundles =
     [
@@ -596,6 +599,28 @@ public static class TempoNetEndpoints
             int seasonId = int.TryParse(ctx.Request.Query["seasonId"], out int qid) && qid > 0 ? qid : ResolveSeasonId();
             return Results.Json(BuildSeasonTrackProgressionDto(acc!, accounts, seasonId), Json);
         });
+        // 注意（P2-2）：当前 BuildSeasonTrack 全部 50 档均为 EmptyReward()，以下 claimall / claim 两条 POST 路由仅作为客户端协议兼容的只读状态回显桩，
+        // 不会修改账户已领档位或发放资产。后续若填充真实通行证奖励，务必在此处持久化已领档位并做幂等防重领校验，切勿直接复用无状态回显！
+        app.MapPost("/api/app/seasontrackprogressions/claimall/{seasonId:int}", (int seasonId, HttpContext ctx, AccountStore accounts) =>
+        {
+            var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
+            if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
+            int resolvedSeasonId = seasonId > 0 ? seasonId : ResolveSeasonId();
+            return Results.Json(BuildClaimAllSeasonRewardsResponse(auth.Account!, accounts, resolvedSeasonId), Json);
+        });
+        app.MapPost("/api/app/seasontrackprogressions/claim", async (HttpContext ctx, AccountStore accounts) =>
+        {
+            var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
+            if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
+            string raw = await ReadBoundedBodyAsync(ctx, 4 * 1024);
+            int reqSeasonId = ExtractIntProperty(raw, 0, "seasonId", "SeasonId");
+            int resolvedSeasonId = reqSeasonId > 0 ? reqSeasonId : ResolveSeasonId();
+            return Results.Json(new StateDeltaResponseDto
+            {
+                Wallet = BuildWallet(auth.Account!, accounts),
+                SeasonTrackProgression = BuildSeasonTrackProgressionDto(auth.Account!, accounts, resolvedSeasonId),
+            }, Json);
+        });
         app.MapGet("/api/SeasonRankRewards", () => Results.Json(Array.Empty<object>(), Json));
 
         // ── 挑战（P1-02：由 GameData.db challenges 80 条 + ChallengeService 持久化驱动全部 5 接口）──
@@ -691,32 +716,49 @@ public static class TempoNetEndpoints
         app.MapGet("/api/Loadouts/me", (HttpContext ctx, AccountStore accounts) =>
         {
             if (!TryResolveForRead(ctx, accounts, out var acc, out var err)) return err!;
-            return Results.Json(BuildHeroLoadoutsResponse(acc!, accounts), Json);
+            return Results.Json(BuildHeroLoadoutsResponse(acc!, accounts, ResolveCatalog()), Json);
         });
         app.MapGet("/api/Loadouts/me/{heroId}", (string heroId, HttpContext ctx, AccountStore accounts) =>
         {
             if (!TryResolveForRead(ctx, accounts, out var acc, out var err)) return err!;
+            var catalog = ResolveCatalog();
             var state = accounts.GetHeroLoadout(acc!, heroId);
-            return Results.Json(ToHeroLoadoutDto(acc!, state), Json);
+            return Results.Json(ToHeroLoadoutDto(acc!, state, catalog), Json);
         });
         app.MapPost("/api/Loadouts/hero/{heroId}/equip/{collectibleId}", (string heroId, string collectibleId, HttpContext ctx, AccountStore accounts) =>
         {
             var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
             if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
-            var entry = FindCollectible(collectibleId, ResolveCatalog());
-            if (entry == null)
+            var catalog = ResolveCatalog();
+            var entry = FindCollectible(collectibleId, catalog);
+            if (entry == null || !entry.InClientWhitelist)
             {
-                return Results.Json(new { error = "藏品不在有效资产目录中。", collectibleId }, Json, statusCode: 404);
+                return Results.Json(new { error = "藏品不在客户端有效资产目录中。", collectibleId }, Json, statusCode: 404);
+            }
+            string canonicalType = CanonicalizeCollectibleSlotType(entry.Type);
+            if (string.IsNullOrEmpty(canonicalType))
+            {
+                return Results.Json(new { error = "该藏品类型不支持装备到英雄配装槽位。", collectibleId, type = entry.Type }, Json, statusCode: 400);
+            }
+            if (canonicalType == "hero_skin" &&
+                !string.IsNullOrWhiteSpace(entry.HeroId) &&
+                !string.Equals(entry.HeroId.Trim(), (heroId ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return Results.Json(
+                    new { error = "英雄皮肤与目标英雄不匹配。", collectibleId, heroId, expectedHeroId = entry.HeroId },
+                    Json,
+                    statusCode: 400);
             }
             var state = accounts.EquipCollectible(auth.Account!, heroId, entry.Id, entry.Type);
-            return Results.Json(ToHeroLoadoutDto(auth.Account!, state), Json);
+            return Results.Json(ToHeroLoadoutDto(auth.Account!, state, catalog), Json);
         });
         app.MapPost("/api/Loadouts/hero/{heroId}/unequip/{collectibleId}", (string heroId, string collectibleId, HttpContext ctx, AccountStore accounts) =>
         {
             var auth = AccountAuthResolver.Resolve(ctx, accounts, requireAuth: true);
             if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
+            var catalog = ResolveCatalog();
             var state = accounts.UnequipCollectible(auth.Account!, heroId, collectibleId);
-            return Results.Json(ToHeroLoadoutDto(auth.Account!, state), Json);
+            return Results.Json(ToHeroLoadoutDto(auth.Account!, state, catalog), Json);
         });
         app.MapPost("/api/Loadouts/hero/{heroId}/equip-loadout", async (string heroId, HttpContext ctx, AccountStore accounts) =>
         {
@@ -730,11 +772,18 @@ public static class TempoNetEndpoints
                 catch { }
             }
             req ??= new EquipLoadoutRequestDto();
+            var catalog = ResolveCatalog();
             var state = accounts.ApplyEquipLoadout(
                 auth.Account!, heroId,
-                req.boardId, req.carpetId, req.cardBackId, req.toyId,
-                req.stashId, req.bankId, req.albumId, req.heroSkinId);
-            return Results.Json(ToHeroLoadoutDto(auth.Account!, state), Json);
+                SanitizeEquipLoadoutRequestSlot(req.boardId, "board", heroId, catalog),
+                SanitizeEquipLoadoutRequestSlot(req.carpetId, "carpet", heroId, catalog),
+                SanitizeEquipLoadoutRequestSlot(req.cardBackId, "card_back", heroId, catalog),
+                SanitizeEquipLoadoutRequestSlot(req.toyId, "toy", heroId, catalog),
+                SanitizeEquipLoadoutRequestSlot(req.stashId, "stash", heroId, catalog),
+                SanitizeEquipLoadoutRequestSlot(req.bankId, "bank", heroId, catalog),
+                SanitizeEquipLoadoutRequestSlot(req.albumId, "album", heroId, catalog),
+                SanitizeEquipLoadoutRequestSlot(req.heroSkinId, "hero_skin", heroId, catalog));
+            return Results.Json(ToHeroLoadoutDto(auth.Account!, state, catalog), Json);
         });
 
         // ── 箱子 / 商店 / 待领奖励（加固 MP-P1-10：鉴权 + 频率与开关限制）────────
@@ -1771,43 +1820,133 @@ public static class TempoNetEndpoints
         return set.ToArray();
     }
 
-    private static HeroLoadoutDto ToHeroLoadoutDto(AccountStore.Account acc, AccountStore.HeroLoadoutState s) => new()
+    internal static string CanonicalizeCollectibleSlotType(string? rawType)
     {
-        accountId = acc.AccountId.ToString("N"),
-        heroId = s.HeroId,
-        boardId = s.BoardId ?? "",
-        carpetId = s.CarpetId ?? "",
-        cardBackId = s.CardBackId ?? "",
-        toyId = s.ToyId ?? "",
-        stashId = s.StashId ?? "",
-        bankId = s.BankId ?? "",
-        albumId = s.AlbumId ?? "",
-        heroSkinId = s.HeroSkinId ?? "",
-        cardSkinIds = s.CardSkinIds?.ToArray() ?? Array.Empty<string>(),
-        randomizeLoadout = s.RandomizeLoadout,
-    };
+        return (rawType ?? "").Trim().ToLowerInvariant() switch
+        {
+            "hero_skin" or "heroskin" or "heroskins" => "hero_skin",
+            "board" or "boards" => "board",
+            "carpet" or "carpets" => "carpet",
+            "card_back" or "cardback" or "cardbacks" => "card_back",
+            "toy" or "toys" => "toy",
+            "stash" or "stashes" => "stash",
+            "bank" or "banks" => "bank",
+            "album" or "albums" => "album",
+            "card_skin" or "cardskin" or "cardskins" => "card_skin",
+            _ => "",
+        };
+    }
 
-    private static HeroLoadoutsResponseDto BuildHeroLoadoutsResponse(AccountStore.Account acc, AccountStore accounts)
+    internal static bool IsCollectibleValidForLoadoutSlot(
+        ValidCollectibleEntry? entry,
+        string expectedSlotType,
+        string? heroId)
     {
+        if (entry == null || !entry.InClientWhitelist) return false;
+        string canonicalExpected = CanonicalizeCollectibleSlotType(expectedSlotType);
+        string canonicalActual = CanonicalizeCollectibleSlotType(entry.Type);
+        if (string.IsNullOrEmpty(canonicalExpected) ||
+            !string.Equals(canonicalExpected, canonicalActual, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (canonicalExpected == "hero_skin" &&
+            !string.IsNullOrWhiteSpace(entry.HeroId) &&
+            !string.IsNullOrWhiteSpace(heroId) &&
+            !string.Equals(entry.HeroId.Trim(), heroId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string SanitizeLoadoutSlotValue(
+        string? rawId,
+        string expectedSlotType,
+        string? heroId,
+        CollectibleCatalogSnapshot catalog)
+    {
+        string norm = AccountStore.NormalizeCollectibleId(rawId);
+        if (string.IsNullOrEmpty(norm)) return "";
+        if (catalog.ByNormalizedId.Count == 0) return norm;
+        var entry = FindCollectible(norm, catalog);
+        return IsCollectibleValidForLoadoutSlot(entry, expectedSlotType, heroId) ? norm : "";
+    }
+
+    private static string? SanitizeEquipLoadoutRequestSlot(
+        string? rawId,
+        string expectedSlotType,
+        string? heroId,
+        CollectibleCatalogSnapshot catalog)
+    {
+        // null 表示本次批量配装未修改该槽位；空串表示显式卸下回默认；非法/非白名单/错槽位/跨英雄 ID 自动清空回默认
+        if (rawId == null) return null;
+        if (string.IsNullOrWhiteSpace(rawId)) return "";
+        return SanitizeLoadoutSlotValue(rawId, expectedSlotType, heroId, catalog);
+    }
+
+    private static HeroLoadoutDto ToHeroLoadoutDto(
+        AccountStore.Account acc,
+        AccountStore.HeroLoadoutState s,
+        CollectibleCatalogSnapshot? catalog = null)
+    {
+        catalog ??= GetCollectibleCatalog(null);
+        string heroId = s.HeroId ?? "";
+        var sanitizedCardSkins = (s.CardSkinIds ?? new List<string>())
+            .Select(x => SanitizeLoadoutSlotValue(x, "card_skin", null, catalog))
+            .Where(x => !string.IsNullOrEmpty(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        return new HeroLoadoutDto
+        {
+            accountId = acc.AccountId.ToString("N"),
+            heroId = heroId,
+            boardId = SanitizeLoadoutSlotValue(s.BoardId, "board", heroId, catalog),
+            carpetId = SanitizeLoadoutSlotValue(s.CarpetId, "carpet", heroId, catalog),
+            cardBackId = SanitizeLoadoutSlotValue(s.CardBackId, "card_back", heroId, catalog),
+            toyId = SanitizeLoadoutSlotValue(s.ToyId, "toy", heroId, catalog),
+            stashId = SanitizeLoadoutSlotValue(s.StashId, "stash", heroId, catalog),
+            bankId = SanitizeLoadoutSlotValue(s.BankId, "bank", heroId, catalog),
+            albumId = SanitizeLoadoutSlotValue(s.AlbumId, "album", heroId, catalog),
+            heroSkinId = SanitizeLoadoutSlotValue(s.HeroSkinId, "hero_skin", heroId, catalog),
+            cardSkinIds = sanitizedCardSkins,
+            randomizeLoadout = s.RandomizeLoadout,
+        };
+    }
+
+    private static HeroLoadoutsResponseDto BuildHeroLoadoutsResponse(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        CollectibleCatalogSnapshot? catalog = null)
+    {
+        catalog ??= GetCollectibleCatalog(null);
         var states = accounts.GetAllHeroLoadouts(acc, PlayableHeroes.Select(h => h.Id));
-        var primary = states.FirstOrDefault(s => string.Equals(s.HeroId, "Vanessa", StringComparison.OrdinalIgnoreCase))
-                      ?? states.FirstOrDefault()
-                      ?? new AccountStore.HeroLoadoutState { HeroId = "Vanessa" };
+        var loadoutDtos = states.Select(s => ToHeroLoadoutDto(acc, s, catalog)).ToList();
+        var primary = loadoutDtos.FirstOrDefault(s => string.Equals(s.heroId, "Vanessa", StringComparison.OrdinalIgnoreCase))
+                      ?? loadoutDtos.FirstOrDefault()
+                      ?? new HeroLoadoutDto { heroId = "Vanessa" };
+        var sanitizedOpenedCardSkins = accounts.GetOpenedCardSkinIds(acc)
+            .Select(x => SanitizeLoadoutSlotValue(x, "card_skin", null, catalog))
+            .Where(x => !string.IsNullOrEmpty(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
         return new HeroLoadoutsResponseDto
         {
-            loadouts = states.Select(s => ToHeroLoadoutDto(acc, s)).ToList(),
+            loadouts = loadoutDtos,
             collection = new CollectionLoadoutDto
             {
                 accountId = acc.AccountId.ToString("N"),
-                boardId = primary.BoardId ?? "",
-                carpetId = primary.CarpetId ?? "",
-                cardBackId = primary.CardBackId ?? "",
-                toyId = primary.ToyId ?? "",
-                stashId = primary.StashId ?? "",
-                bankId = primary.BankId ?? "",
-                albumId = primary.AlbumId ?? "",
-                heroSkinIds = states.Select(s => s.HeroSkinId).Where(x => !string.IsNullOrEmpty(x)).Distinct().ToArray(),
-                cardSkinIds = accounts.GetOpenedCardSkinIds(acc).ToArray(),
+                boardId = primary.boardId ?? "",
+                carpetId = primary.carpetId ?? "",
+                cardBackId = primary.cardBackId ?? "",
+                toyId = primary.toyId ?? "",
+                stashId = primary.stashId ?? "",
+                bankId = primary.bankId ?? "",
+                albumId = primary.albumId ?? "",
+                heroSkinIds = loadoutDtos.Select(s => s.heroSkinId).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                cardSkinIds = sanitizedOpenedCardSkins,
             },
         };
     }
@@ -2331,6 +2470,106 @@ public static class TempoNetEndpoints
         return (rawPick.Value.Entry, rawPick.Value.ParsedGuid, rawPick.Value.NormId, IsDuplicate: isDup);
     }
 
+    /// <summary>
+    /// 赛季通行证「一键领取」响应构造桩（P2-2 防误用提醒：当前全 50 档奖励均为 EmptyReward()，本方法仅为只读状态回显，不落盘已领档位也不发放资产；
+    /// 后续若接入真实奖励，必须先在持久化层原子记录已领档位再发奖，杜绝重复刷奖）。
+    /// </summary>
+    internal static AppClaimAllRewardsResponseDto BuildClaimAllSeasonRewardsResponse(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        int seasonId)
+    {
+        int resolvedSeasonId = seasonId > 0 ? seasonId : 2;
+        return new AppClaimAllRewardsResponseDto
+        {
+            State = new StateDeltaResponseDto
+            {
+                Wallet = BuildWallet(acc, accounts),
+                SeasonTrackProgression = BuildSeasonTrackProgressionDto(acc, accounts, resolvedSeasonId),
+            },
+        };
+    }
+
+    internal static ChestOpenSummaryDto BuildChestOpenSummary(
+        IReadOnlyList<AccountStore.ChestOpenDraw> draws,
+        int remainingChests,
+        int totalGems,
+        IReadOnlyDictionary<string, ValidCollectibleEntry>? catalogByNormalizedId)
+    {
+        var rarityCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Bronze"] = 0,
+            ["Silver"] = 0,
+            ["Gold"] = 0,
+            ["Diamond"] = 0,
+            ["Legendary"] = 0,
+        };
+
+        var newItems = new List<ChestOpenSummaryItemDto>();
+        var addedIds = new List<string>();
+        var seenAdded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int duplicateCount = 0;
+        int gemsAwarded = 0;
+
+        for (int i = 0; i < draws.Count; i++)
+        {
+            var d = draws[i];
+            ValidCollectibleEntry? entry = null;
+            if (catalogByNormalizedId != null && !string.IsNullOrEmpty(d.NormalizedId))
+            {
+                catalogByNormalizedId.TryGetValue(d.NormalizedId, out entry);
+            }
+
+            string rarity = string.IsNullOrWhiteSpace(entry?.Rarity) ? "Bronze" : entry.Rarity;
+            rarityCounts[rarity] = rarityCounts.TryGetValue(rarity, out int prevCnt) ? prevCnt + 1 : 1;
+
+            if (d.IsDuplicate)
+            {
+                duplicateCount++;
+                gemsAwarded += Math.Max(0, d.GemsAwarded);
+            }
+            else
+            {
+                string norm = d.NormalizedId ?? string.Empty;
+                if (!string.IsNullOrEmpty(norm) && seenAdded.Add(norm))
+                {
+                    addedIds.Add(norm);
+                }
+
+                string displayName = !string.IsNullOrWhiteSpace(entry?.Name)
+                    ? entry.Name
+                    : (!string.IsNullOrWhiteSpace(entry?.InternalName) ? entry.InternalName : d.CollectibleGuid.ToString("D"));
+                string itemType = !string.IsNullOrWhiteSpace(entry?.Type)
+                    ? entry.Type
+                    : (d.IsCardSkin ? "card_skin" : "collectible");
+
+                newItems.Add(new ChestOpenSummaryItemDto
+                {
+                    id = d.CollectibleGuid.ToString("D"),
+                    normalizedId = norm,
+                    name = displayName,
+                    type = itemType,
+                    rarity = rarity,
+                    heroId = entry?.HeroId ?? "",
+                    isCardSkin = d.IsCardSkin,
+                });
+            }
+        }
+
+        return new ChestOpenSummaryDto
+        {
+            openedCount = draws.Count,
+            remainingChests = Math.Max(0, remainingChests),
+            newCount = newItems.Count,
+            duplicateCount = duplicateCount,
+            gemsAwarded = gemsAwarded,
+            totalGems = Math.Max(0, totalGems),
+            rarityCounts = rarityCounts,
+            addedCollectionIds = addedIds.ToArray(),
+            newItems = newItems.ToArray(),
+        };
+    }
+
     private static async Task<IResult> HandleOpenChestsAsync(
         HttpContext ctx,
         AccountStore accounts,
@@ -2352,7 +2591,7 @@ public static class TempoNetEndpoints
         }
 
         bool unlockAllNonCards = IsUnlockAllNonCardSkinsEnabled();
-        var (ok, draws, _, _) = accounts.TryOpenChests(acc, requested, ownedOpenedIds =>
+        var (ok, draws, remainingChests, totalGems) = accounts.TryOpenChests(acc, requested, ownedOpenedIds =>
         {
             var effectiveOwned = new HashSet<string>(ownedOpenedIds, StringComparer.OrdinalIgnoreCase);
             if (unlockAllNonCards)
@@ -2406,6 +2645,8 @@ public static class TempoNetEndpoints
             .Distinct()
             .ToArray();
 
+        var summary = BuildChestOpenSummary(draws, remainingChests, totalGems, snap.ByNormalizedId);
+
         return Results.Json(new AppOpenChestsResponseDto
         {
             Chests = chests,
@@ -2414,10 +2655,11 @@ public static class TempoNetEndpoints
                 Wallet = BuildWallet(acc, accounts),
                 CollectionItemsAdded = addedGuids,
             },
+            summary = summary,
         }, Json);
     }
 
-    private static int ExtractOpenChestCount(string raw)
+    internal static int ExtractOpenChestCount(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return 1;
         try
@@ -2428,12 +2670,12 @@ public static class TempoNetEndpoints
                 foreach (string key in new[] { "count", "Count", "quantity", "Quantity" })
                 {
                     if (doc.RootElement.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int v) && v > 0)
-                        return Math.Clamp(v, 1, 50);
+                        return Math.Clamp(v, 1, MaxChestOpenBatchCount);
                 }
                 if (doc.RootElement.TryGetProperty("IncludedChestIDs", out var arr) && arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
-                    return Math.Clamp(arr.GetArrayLength(), 1, 50);
+                    return Math.Clamp(arr.GetArrayLength(), 1, MaxChestOpenBatchCount);
                 if (doc.RootElement.TryGetProperty("includedChestIDs", out var arr2) && arr2.ValueKind == JsonValueKind.Array && arr2.GetArrayLength() > 0)
-                    return Math.Clamp(arr2.GetArrayLength(), 1, 50);
+                    return Math.Clamp(arr2.GetArrayLength(), 1, MaxChestOpenBatchCount);
             }
         }
         catch { }
@@ -2574,7 +2816,7 @@ public static class TempoNetEndpoints
             collection = new BootstrapCollectionDto
             {
                 items = GetOwnedCollectionGuids(acc, accounts, catalog),
-                loadouts = BuildHeroLoadoutsResponse(acc, accounts),
+                loadouts = BuildHeroLoadoutsResponse(acc, accounts, catalog),
             },
             chests = BuildUnopenedChests(acc, accounts),
             marketplace = new BootstrapMarketplaceDto

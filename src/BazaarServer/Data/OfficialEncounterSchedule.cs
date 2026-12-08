@@ -10,13 +10,13 @@ namespace BazaarServer.Data;
 public enum EOfficialEncounterSlot
 {
     Unknown = 0,
-    /// <summary>左槽：常规商人 + 白昼常规技能商（Nufu / Zurphin's Safari），日均 ~400%。</summary>
+    /// <summary>左槽：常规商人（日均 ~400%）。</summary>
     LeftMerchant = 1,
-    /// <summary>中槽：常规奇遇事件 + 稀有/特殊中槽奇遇，与地图基座共享日均 ~400% 配额。</summary>
+    /// <summary>中槽：常规奇遇事件 + 技能训练师（Nufu / Zurphin's Safari / Advanced Training）+ 稀有/特殊中槽奇遇，与地图基座共享日均 ~400% 配额。</summary>
     MiddleEvent = 2,
-    /// <summary>中槽配额：4 座常规白昼地图基座（B1&amp;B2 / Sterling / Forja / The Artist）。</summary>
+    /// <summary>中槽配额：4 座常规白昼地图基座（B1&amp;B2 / Sterling / Forja / The Artist）+ Day 10+ 12 座 Always 野外定向附魔祭坛。</summary>
     MiddlePedestal = 3,
-    /// <summary>右槽：37 组 4 阶免费物品遭遇（Patch 16.0 Right Side Options）。</summary>
+    /// <summary>右槽：37 组 4 阶免费物品遭遇 + Gunpowder Cache / Moonlit Meadow / Mystery Box（Patch 16.0 Right Side Options）。</summary>
     RightFreeItem = 4,
     /// <summary>右槽：10 组免费恢复 / 经济 / 成长保底选项（Regenerative Tincture / Snack Time / Rest / Study 等）。</summary>
     RightUtility = 5,
@@ -57,6 +57,36 @@ public static class OfficialEncounterSchedule
     private static readonly Regex ExplicitDayTagRegex = new(
         @"\(Day\s+(\d+)(?:(?:\s*-\s*|\s+to\s+)(\d+)|(\+))?\)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex TrailingTierSuffixRegex = new(
+        @"\((Bronze|Silver|Gold|Diamond|Legendary)\)\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly int[] DaytimeHours = [1, 2, 4, 5];
+
+    /// <summary>
+    /// Day 10+ 常规地图中槽 12 座 Always 野外定向附魔祭坛精确 GUID -> 规则键映射表
+    /// （严格按 GUID 匹配，绝不让同名 GuidOnly (Level Up) 变体命中中槽基座规则）。
+    /// </summary>
+    private static readonly Dictionary<string, string> WildEnchantPedestalKeyById = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["22b1eb02-1133-4120-afe3-85f6e9a5aba2"] = "plainsofedin",      // Plains of Edin (Diamond)
+        ["181c3701-c473-480a-b113-9befff77474b"] = "gravitysaltar",     // Gravity's Altar (Diamond)
+        ["48462c74-567d-4e1e-a441-f0fa62617e47"] = "bladebornbadlands", // Bladeborn Badlands (Diamond)
+        ["e36bfb52-5c63-4f59-815d-912af7917620"] = "burningcaldera",    // Burning Caldera (Diamond)
+        ["3b9b8d2d-37bf-4742-8d9f-4c05c6d2a000"] = "celestialconduit",  // Celestial Conduit (Diamond)
+        ["cce12722-7c66-4030-8a2d-b7b8260a847d"] = "guardiansgorge",    // Guardian's Gorge (Diamond)
+        ["ce8b4112-39eb-419a-b65e-56f5b7c6aebd"] = "mossyridge",        // Mossy Ridge (Diamond)
+        ["099c544c-6833-407d-8d38-d4d1bb488f72"] = "murkwoodbayou",     // Murkwood Bayou (Diamond)
+        ["8e1fe6b3-d96d-4587-a09d-1bf656d9b364"] = "siroccosteppe",     // Sirocco Steppe (Diamond)
+        ["4874450b-1595-4bc2-b9e1-5b03e72a8cf6"] = "arcaneabyss",       // Arcane Abyss (Legendary)
+        ["943d17eb-e3d9-4349-97cd-b29d50be5197"] = "sanguinevalley",    // Sanguine Valley (Legendary)
+        ["04f879e5-94fe-42ae-aa7a-273edbd6d410"] = "yetariantomb",      // Yetarian Tomb (Legendary)
+    };
+
+    private static readonly HashSet<string> WildEnchantPedestalRuleKeys = new(
+        WildEnchantPedestalKeyById.Values,
+        StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Patch 20.2 官方 Day 1 合法放行的 10 位银阶商人 GUID（Curio/Midsworth/Quixel 为 Day 2+，Barkun/Silvia 为 Day 3+，Orion 为 Day 4+）。</summary>
     public static readonly IReadOnlySet<string> Day1AllowedSilverMerchantIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -142,7 +172,7 @@ public static class OfficialEncounterSchedule
         rule = null;
         if (tpl == null) return false;
 
-        // 明确按 GUID 精确映射 4 座地图基座与核心奇遇，避免名称歧义
+        // 明确按 GUID 精确映射 4 座地图基座、12 座 Day 10+ Always 野外附魔祭坛与核心奇遇，避免与同名 (Level Up) 变体混淆
         if (!string.IsNullOrWhiteSpace(tpl.Id))
         {
             if (tpl.Id.Equals(CardPool.PedestalB1B2Id, StringComparison.OrdinalIgnoreCase))
@@ -153,6 +183,8 @@ public static class OfficialEncounterSchedule
                 return RulesByKey.TryGetValue("forja", out rule);
             if (tpl.Id.Equals(CardPool.PedestalTheArtistId, StringComparison.OrdinalIgnoreCase))
                 return RulesByKey.TryGetValue("theartist", out rule);
+            if (WildEnchantPedestalKeyById.TryGetValue(tpl.Id, out string? wildPedKey))
+                return RulesByKey.TryGetValue(wildPedKey, out rule);
             if (tpl.Id.Equals(CardPool.TravelAgentEncounterId, StringComparison.OrdinalIgnoreCase))
                 return RulesByKey.TryGetValue("thetravelagent", out rule);
             if (tpl.Id.Equals(CardPool.GrandOpeningEncounterId, StringComparison.OrdinalIgnoreCase))
@@ -163,6 +195,20 @@ public static class OfficialEncounterSchedule
         if (string.IsNullOrEmpty(key)) return false;
         if (RulesByKey.TryGetValue(key, out rule))
         {
+            // 12 座野外附魔祭坛仅允许精确 GUID 命中；同名 GuidOnly (Level Up) 升级版绝不命中 MiddlePedestal 规则
+            if (WildEnchantPedestalRuleKeys.Contains(key))
+            {
+                rule = null;
+                return false;
+            }
+            // 带 (Level Up) 后缀的升级基座（如 The Artist (Level Up) / Forja (Level Up)）绝不命中常规白昼基座规则
+            if (rule.Slot == EOfficialEncounterSlot.MiddlePedestal &&
+                !string.IsNullOrWhiteSpace(tpl.InternalName) &&
+                tpl.InternalName.Contains("(Level Up)", StringComparison.OrdinalIgnoreCase))
+            {
+                rule = null;
+                return false;
+            }
             // Partner Portal 同时存在中槽 EventEncounter 与 8 张 PedestalEncounter 子基座；仅主事件归中槽
             if (key == "partnerportal" && string.Equals(tpl.Type, "PedestalEncounter", StringComparison.OrdinalIgnoreCase))
             {
@@ -214,14 +260,14 @@ public static class OfficialEncounterSchedule
                 return day is >= 2 and <= 9;
             }
 
-            // 同名多品阶 Always 奇遇（Gunpowder Cache / Moonlit Meadow）按 BazaarDB 实测分阶窗口门控：
-            // (Silver) 限 Days 1–5，(Gold)/(Diamond) 限 Day 5+，防止 Day 1–4 越阶刷出高阶变体
-            if (rule.NormalizedKey is "gunpowdercache" or "moonlitmeadow" && !string.IsNullOrWhiteSpace(tpl.InternalName))
+            // 右槽多阶免费物品遭遇（含 37 套 GuidOnly 与 Gunpowder Cache / Moonlit Meadow Always 多阶卡）统一按官服分阶窗口门控：
+            // - Moonlit Meadow：Bronze(D1–2) / Silver(D1–5) / Gold(D5–10+) / Diamond(D8–10+)
+            // - Silver-D1 套组 & Gunpowder Cache：Silver(D1–5) / Gold(D5–10+) / Diamond(D8–10+)
+            // - 其余常规 4 阶套组：Bronze(D1–2) / Silver(D2–6) / Gold(D6–10+) / Diamond(D9–10+)
+            if (rule.Slot == EOfficialEncounterSlot.RightFreeItem &&
+                TryExtractTierSuffix(tpl.InternalName, out string tierSuffix))
             {
-                if (tpl.InternalName.Contains("(Silver)", StringComparison.OrdinalIgnoreCase) && day > 5)
-                    return false;
-                if ((tpl.InternalName.Contains("(Gold)", StringComparison.OrdinalIgnoreCase) ||
-                     tpl.InternalName.Contains("(Diamond)", StringComparison.OrdinalIgnoreCase)) && day < 5)
+                if (!IsRightFreeTierAllowedOnDay(rule.NormalizedKey, tierSuffix, day))
                     return false;
             }
 
@@ -284,10 +330,27 @@ public static class OfficialEncounterSchedule
         && !string.IsNullOrWhiteSpace(tpl.InternalName)
         && tpl.InternalName.StartsWith("Partner Portal - Forja", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>计算指定官方规则在当天白昼 4 小时（1, 2, 4, 5）中合法允许出池的有效小时数。</summary>
+    public static int GetAvailableDaytimeHours(OfficialEncounterRule rule, int day)
+    {
+        int avail = 0;
+        for (int i = 0; i < DaytimeHours.Length; i++)
+        {
+            int h = DaytimeHours[i];
+            if (rule.DisallowDay1EarlyHours && day == 1 && h <= 2)
+                continue;
+            if (rule.DisallowedHours is { Length: > 0 } && Array.Exists(rule.DisallowedHours, dh => dh == h))
+                continue;
+            avail++;
+        }
+        return avail;
+    }
+
     /// <summary>
     /// 计算指定遭遇在指定天数的单小时抽签权重：
     /// 采用 Plackett-Luce 一阶精确 Hazard 变换 <c>w = -ln(1 - min(p, 0.96))</c>，
-    /// 使 4 次无放回同日去重抽签的日级出现率逼近 BazaarDB 21.3 万局实测曲线（MAE 0.7–1.4 pp）。
+    /// 若当天存在小时禁令（如 Bex / Wink 禁 Hour 4–5、Day 1 Tiny Furry Monster 禁 Hour 1–2），
+    /// 则按有效白昼小时数乘以 <c>4.0 / availHours</c> 补偿，使日级出现率贴合 BazaarDB 21.3 万局实测曲线。
     /// </summary>
     public static double GetEmpiricalDrawWeight(CardPool.CardTemplate? tpl, int day, double fallbackWeight = 1.0)
     {
@@ -315,14 +378,42 @@ public static class OfficialEncounterSchedule
         }
 
         double p = Math.Clamp(pct / 100.0, 0.002, 0.96);
-        return -Math.Log(1.0 - p);
+        double hazard = -Math.Log(1.0 - p);
+        int availHours = GetAvailableDaytimeHours(rule, day);
+        if (availHours > 0 && availHours < DaytimeHours.Length)
+        {
+            hazard *= (double)DaytimeHours.Length / availHours;
+        }
+        return hazard;
     }
 
     /// <summary>
-    /// 根据当前剩余未访问的合法常规地图基座列表，动态折算本小时中槽刷出基座的触发概率：
+    /// 计算 IsTakeover 英雄专属奇遇在指定天数的单小时独立触发概率：
+    /// 优先查官方规则表 <c>DailyOfferedPct[day]</c>，按 <c>p_hour = 1 - (1 - p_day)^(1/4)</c> 反算；
+    /// 未收录于官方规则表的自定义 Mod Takeover 卡回退至 <paramref name="fallbackHourChance"/>。
+    /// </summary>
+    public static double ComputeTakeoverHourChance(
+        CardPool.CardTemplate? tpl,
+        int day,
+        double fallbackHourChance = 0.005)
+    {
+        if (tpl == null) return 0.0;
+        if (TryGetRule(tpl, out var rule) && rule != null && rule.DailyOfferedPct.Length > 0)
+        {
+            int idx = Math.Clamp(day, 1, rule.DailyOfferedPct.Length) - 1;
+            double pct = rule.DailyOfferedPct[idx];
+            if (pct <= 0.0) return 0.0;
+            double pDay = Math.Clamp(pct / 100.0, 0.0, 0.99);
+            return 1.0 - Math.Pow(1.0 - pDay, 0.25);
+        }
+        return Math.Clamp(fallbackHourChance, 0.0, 1.0);
+    }
+
+    /// <summary>
+    /// 根据当前剩余未访问的合法常规地图基座列表（含 Day 10+ 12 座 Always 野外附魔祭坛），动态折算本小时中槽刷出基座的触发概率：
     /// <c>p_hour = 1 - (1 - sum(DailyOfferedPct[day]))^(1/4)</c>。
     /// 彻底避免 Day 8 抽走 Sterling 后剩余小时仍用 24.8% 高概率强刷 The Artist（使 Artist 精确保持 ~1.8%），
-    /// 并允许 Day 2 动态解锁的 Partner Portal - Forja 子基座正常出池。
+    /// 并通过合理上限钳制（0.75）防止后期基座或 Mod 基座堆叠挤爆中槽常规奇遇。
     /// </summary>
     public static double ComputeDynamicMiddlePedestalHourChance(IReadOnlyList<CardPool.CardTemplate> remainingPedestals, int day)
     {
@@ -350,8 +441,187 @@ public static class OfficialEncounterSchedule
             }
         }
         if (sumPct <= 0.0) return 0.0;
-        double clampedDaily = Math.Clamp(sumPct / 100.0, 0.0, 0.90);
+        double clampedDaily = Math.Clamp(sumPct / 100.0, 0.0, 0.75);
         return 1.0 - Math.Pow(1.0 - clampedDaily, 0.25);
+    }
+
+    /// <summary>提取遭遇名称末尾括号中的品阶名（如 "(Bronze)" / "(Silver)" / "(Gold)" / "(Diamond)"）。</summary>
+    public static bool TryExtractTierSuffix(string? internalName, out string tierName)
+    {
+        tierName = string.Empty;
+        if (string.IsNullOrWhiteSpace(internalName))
+            return false;
+        var m = TrailingTierSuffixRegex.Match(internalName);
+        if (!m.Success)
+            return false;
+        tierName = m.Groups[1].Value;
+        return true;
+    }
+
+    /// <summary>
+    /// 判断右槽多阶免费物品遭遇的指定品阶变体在当天是否处于官服实测分阶窗口内：
+    /// - Moonlit Meadow：Bronze(D1–2) / Silver(D1–5) / Gold(D5–10+) / Diamond(D8–10+)
+    /// - Silver-D1 套组（含 Gunpowder Cache）：Silver(D1–5) / Gold(D5–10+) / Diamond(D8–10+)
+    /// - 其余常规 4 阶套组：Bronze(D1–2) / Silver(D2–6) / Gold(D6–10+) / Diamond(D9–10+)
+    /// </summary>
+    public static bool IsRightFreeTierAllowedOnDay(string normalizedKeyOrBaseName, string tierName, int day)
+    {
+        if (day < 1 || string.IsNullOrWhiteSpace(tierName))
+            return false;
+
+        string key = NormalizeKey(normalizedKeyOrBaseName);
+        bool isMoonlit = string.Equals(key, "moonlitmeadow", StringComparison.OrdinalIgnoreCase);
+        bool isSilverD1 = string.Equals(key, "gunpowdercache", StringComparison.OrdinalIgnoreCase)
+            || SilverDay1RightFreeSuites.Contains(key);
+
+        if (isMoonlit)
+        {
+            return tierName.ToLowerInvariant() switch
+            {
+                "bronze" => day <= 2,
+                "silver" => day <= 5,
+                "gold" => day >= 5,
+                "diamond" => day >= 8,
+                _ => false,
+            };
+        }
+
+        if (isSilverD1)
+        {
+            return tierName.ToLowerInvariant() switch
+            {
+                "silver" => day <= 5,
+                "gold" => day >= 5,
+                "diamond" => day >= 8,
+                _ => false,
+            };
+        }
+
+        return tierName.ToLowerInvariant() switch
+        {
+            "bronze" => day <= 2,
+            "silver" => day is >= 2 and <= 6,
+            "gold" => day >= 6,
+            "diamond" => day >= 9,
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// 在右槽同键多阶合法候选变体中，按当天品阶混合权重（融合平滑过渡曲线与 GameData TierChancesByDay）
+    /// 使用确定性 RNG 选出唯一 1 张本小时投射变体，保证单套仅占 1 份权重、绝不重复堆叠。
+    /// </summary>
+    public static CardPool.CardTemplate PickRightFreeTierVariant(
+        string normalizedKeyOrBaseName,
+        IReadOnlyList<CardPool.CardTemplate> legalVariants,
+        int day,
+        Random rng,
+        IReadOnlyList<(double Bronze, double Silver, double Gold, double Diamond)>? tierChancesByDay = null)
+    {
+        if (legalVariants.Count == 1)
+            return legalVariants[0];
+
+        string key = NormalizeKey(normalizedKeyOrBaseName);
+        bool isMoonlit = string.Equals(key, "moonlitmeadow", StringComparison.OrdinalIgnoreCase);
+        bool isSilverD1 = string.Equals(key, "gunpowdercache", StringComparison.OrdinalIgnoreCase)
+            || SilverDay1RightFreeSuites.Contains(key);
+
+        (double Bronze, double Silver, double Gold, double Diamond) tcRow = default;
+        bool hasTc = tierChancesByDay is { Count: > 0 };
+        if (hasTc)
+        {
+            // Silver-D1 套组节奏较常规套组提前 1 天，读取对应日品阶权重表
+            int tcDay = isSilverD1 ? day + 1 : day;
+            int tcIdx = Math.Clamp(tcDay, 1, tierChancesByDay!.Count) - 1;
+            tcRow = tierChancesByDay[tcIdx];
+        }
+
+        double[] smoothWeights = new double[legalVariants.Count];
+        double[] tcWeights = new double[legalVariants.Count];
+        double smoothSum = 0.0;
+        double tcSum = 0.0;
+
+        for (int i = 0; i < legalVariants.Count; i++)
+        {
+            string tier = TryExtractTierSuffix(legalVariants[i].InternalName, out var sfx)
+                ? sfx
+                : legalVariants[i].StartingTier;
+            double sw = GetSmoothRightFreeTierWeight(isSilverD1, isMoonlit, tier, day);
+            smoothWeights[i] = sw;
+            smoothSum += sw;
+
+            if (hasTc)
+            {
+                double tw = tier.ToLowerInvariant() switch
+                {
+                    "bronze" => tcRow.Bronze,
+                    "silver" => tcRow.Silver,
+                    "gold" => tcRow.Gold,
+                    "diamond" => tcRow.Diamond,
+                    _ => 0.0,
+                };
+                tcWeights[i] = Math.Max(0.0, tw);
+                tcSum += tcWeights[i];
+            }
+        }
+
+        double total = 0.0;
+        double[] finalWeights = new double[legalVariants.Count];
+        for (int i = 0; i < legalVariants.Count; i++)
+        {
+            double normSmooth = smoothSum > 0.0 ? smoothWeights[i] / smoothSum : 1.0 / legalVariants.Count;
+            double w = tcSum > 0.0
+                ? (0.70 * normSmooth + 0.30 * (tcWeights[i] / tcSum))
+                : normSmooth;
+            finalWeights[i] = w;
+            total += w;
+        }
+
+        double roll = rng.NextDouble() * total;
+        double acc = 0.0;
+        for (int i = 0; i < legalVariants.Count; i++)
+        {
+            acc += finalWeights[i];
+            if (roll < acc)
+                return legalVariants[i];
+        }
+        return legalVariants[^1];
+    }
+
+    private static double GetSmoothRightFreeTierWeight(bool isSilverD1, bool isMoonlit, string tier, int day)
+    {
+        string t = tier.ToLowerInvariant();
+        if (isMoonlit)
+        {
+            return t switch
+            {
+                "bronze" => day <= 1 ? 0.70 : 0.45,
+                "silver" => day switch { <= 1 => 0.30, 2 => 0.55, 5 => 0.65, _ => 1.00 },
+                "gold" => day switch { 5 => 0.35, 8 => 0.80, 9 => 0.70, >= 10 => 0.60, _ => 1.00 },
+                "diamond" => day switch { 8 => 0.20, 9 => 0.30, >= 10 => 0.40, _ => 0.00 },
+                _ => 0.05,
+            };
+        }
+
+        if (isSilverD1)
+        {
+            return t switch
+            {
+                "silver" => day == 5 ? 0.65 : 1.00,
+                "gold" => day switch { 5 => 0.35, 8 => 0.80, 9 => 0.70, >= 10 => 0.60, _ => 1.00 },
+                "diamond" => day switch { 8 => 0.20, 9 => 0.30, >= 10 => 0.40, _ => 0.00 },
+                _ => 0.05,
+            };
+        }
+
+        return t switch
+        {
+            "bronze" => day == 2 ? 0.65 : 1.00,
+            "silver" => day switch { 2 => 0.35, 6 => 0.65, _ => 1.00 },
+            "gold" => day switch { 6 => 0.35, 9 => 0.75, >= 10 => 0.65, _ => 1.00 },
+            "diamond" => day switch { 9 => 0.25, >= 10 => 0.35, _ => 0.00 },
+            _ => 0.05,
+        };
     }
 
     /// <summary>判断右槽 4 阶免费物品套组在指定天数是否应优先投射 Silver 变体（供 CardPool.GuidOnlyHourlyEncounterCatalog 使用）。</summary>
@@ -414,7 +684,7 @@ public static class OfficialEncounterSchedule
         Add("jayjay", "Jay Jay", EOfficialEncounterSlot.LeftMerchant, 1, int.MaxValue, null, null, false, null, true, new double[] { 58.90, 50.93, 45.21, 44.79, 45.29, 38.50, 41.81, 41.82, 39.39, 40.68 }, "Bronze 全天");
         Add("jules", "Jules", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.52, 1.56, 1.55, 1.60, 1.80 }, "跨英雄钻商 Day 6+");
         Add("karnok", "Karnok", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.61, 2.11, 1.50, 1.52, 1.72 }, "跨英雄钻商 Day 6+");
-        Add("kevsarmory", "Kev's Armory", EOfficialEncounterSlot.LeftMerchant, 2, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 16.04, 12.14, 10.96, 11.70, 10.52, 12.90, 11.95, 11.08, 11.57 }, "BazaarDB 实测 Day 2+ (Vanessa 变体 Day 6+ 或通用 Day 2+)");
+        Add("kevsarmory", "Kev's Armory", EOfficialEncounterSlot.LeftMerchant, 2, int.MaxValue, null, null, false, new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["Vanessa"] = 6 }, true, new double[] { 0.00, 16.04, 12.14, 10.96, 11.70, 10.52, 12.90, 11.95, 11.08, 11.57 }, "BazaarDB 实测：通用版 Day 2+，Kev's Armory (Vanessa) Day 6+");
         Add("kina", "Kina", EOfficialEncounterSlot.LeftMerchant, 1, int.MaxValue, null, null, false, null, true, new double[] { 59.46, 49.96, 45.73, 43.80, 43.54, 38.32, 42.39, 42.52, 39.00, 40.30 }, "Bronze 全天");
         Add("knightshade", "Knightshade", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.55, 1.63, 1.51, 1.57, 1.80 }, "BazaarDB 实测 Day 6+");
         Add("laurel", "Laurel", EOfficialEncounterSlot.LeftMerchant, 1, int.MaxValue, null, null, false, null, true, new double[] { 35.65, 20.97, 19.52, 15.16, 18.06, 11.94, 15.65, 13.55, 13.55, 12.74 }, "BazaarDB 实测 Day 1+");
@@ -426,7 +696,7 @@ public static class OfficialEncounterSchedule
         Add("nautica", "Nautica", EOfficialEncounterSlot.LeftMerchant, 1, int.MaxValue, null, null, false, null, true, new double[] { 28.81, 21.67, 19.94, 15.71, 17.68, 12.26, 14.82, 13.93, 11.73, 12.50 }, "Patch 7.0 Day 1+");
         Add("orion", "Orion", EOfficialEncounterSlot.LeftMerchant, 4, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 15.81, 16.75, 13.21, 13.95, 14.02, 13.14, 13.34 }, "BazaarDB 实测 Day 4+");
         Add("pinfeather", "Pinfeather", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 4.83, 5.67, 5.67, 5.06, 5.64 }, "BazaarDB 实测 Day 6+");
-        Add("pol", "Pol", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["Pygmalien"] = 4 }, true, new double[] { 0.00, 0.00, 0.00, 2.51, 2.24, 11.17, 12.51, 12.29, 10.60, 11.84 }, "Patch 17.0：Pyg Day 4+，其余英雄 Day 6+");
+        Add("pol", "Pol", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["Pygmalien"] = 4 }, true, new double[] { 0.00, 0.00, 0.00, 16.00, 15.50, 11.17, 12.51, 12.29, 10.60, 11.84 }, "Patch 17.0：Pyg Day 4+（英雄归一化 16.0%/15.5%），其余英雄 Day 6+");
         Add("privatepitchfork", "Private Pitchfork", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 5.07, 5.68, 5.60, 5.13, 5.79 }, "Patch 16.0 Day 6+");
         Add("prospero", "Prospero", EOfficialEncounterSlot.LeftMerchant, 3, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 17.64, 15.74, 15.47, 14.19, 13.04, 15.47, 12.91, 13.65 }, "Hotfix 13.2 Day 3+");
         Add("pygmalien", "Pygmalien", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.53, 1.95, 1.75, 1.91, 1.88 }, "跨英雄钻商 Day 6+");
@@ -445,8 +715,8 @@ public static class OfficialEncounterSchedule
         Add("uitarcenter", "Uitar Center", EOfficialEncounterSlot.LeftMerchant, 3, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 18.44, 15.10, 15.10, 13.44, 15.00, 15.21, 12.71, 13.75 }, "Patch 20.0 修复为 Day 3+");
         Add("valpak", "Valpak", EOfficialEncounterSlot.LeftMerchant, 1, int.MaxValue, null, null, false, null, true, new double[] { 33.77, 18.24, 18.49, 16.18, 16.80, 12.84, 14.30, 13.90, 12.96, 13.65 }, "Patch 9.2 全天刷新，必带25%折扣");
         Add("vanessa", "Vanessa", EOfficialEncounterSlot.LeftMerchant, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.85, 1.63, 1.68, 1.60, 1.77 }, "跨英雄钻商 Day 6+");
-        Add("nufu", "Nufu", EOfficialEncounterSlot.LeftMerchant, 3, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 8.62, 9.89, 6.79, 5.61, 5.98, 6.69, 6.78, 6.89 }, "BazaarDB 实测常规白昼技能商 Day 3+");
-        Add("zurphinssafari", "Zurphin's Safari", EOfficialEncounterSlot.LeftMerchant, 5, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 1.92, 1.79, 1.93, 1.96, 1.64, 1.86 }, "BazaarDB 实测常规白昼技能商 Day 5+");
+        Add("nufu", "Nufu", EOfficialEncounterSlot.MiddleEvent, 3, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 8.62, 9.89, 6.79, 5.61, 5.98, 6.69, 6.78, 6.89 }, "BazaarDB 实测中槽技能训练师 Day 3+");
+        Add("zurphinssafari", "Zurphin's Safari", EOfficialEncounterSlot.MiddleEvent, 5, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 1.92, 1.79, 1.93, 1.96, 1.64, 1.86 }, "BazaarDB 实测中槽技能训练师 Day 5+");
         Add("astrangemushroom", "A Strange Mushroom", EOfficialEncounterSlot.MiddleEvent, 1, 3, null, null, false, null, true, new double[] { 89.67, 78.00, 66.50, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 }, "Patch 15.0 Days 1–3");
         Add("advancedtraining", "Advanced Training", EOfficialEncounterSlot.MiddleEvent, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.50, 1.59, 1.85, 1.59, 1.34 }, "Patch 7.0 Day 6+");
         Add("aerodrome", "Aerodrome", EOfficialEncounterSlot.MiddleEvent, 5, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 6.83, 5.46, 5.72, 6.01, 6.81, 6.80 }, "Patch 8.0 Day 5+");
@@ -477,7 +747,7 @@ public static class OfficialEncounterSchedule
         Add("grandopening", "Grand Opening", EOfficialEncounterSlot.MiddleEvent, 3, 9, null, null, false, null, true, new double[] { 0.00, 0.00, 3.09, 3.45, 2.22, 1.55, 1.71, 1.45, 1.44, 0.00 }, "BazaarDB 实测 Days 3–9");
         Add("grandmaster", "Grandmaster", EOfficialEncounterSlot.MiddleEvent, 5, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 6.61, 5.73, 5.80, 6.47, 6.54, 6.93 }, "BazaarDB 实测 Day 5+");
         Add("gumballmachine", "Gumball Machine", EOfficialEncounterSlot.MiddleEvent, 3, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 28.56, 59.79, 48.34, 44.18, 48.31, 65.77, 73.03, 75.68 }, "BazaarDB 实测 Day 3+");
-        Add("gunpowdercache", "Gunpowder Cache", EOfficialEncounterSlot.MiddleEvent, 1, int.MaxValue, null, null, false, null, true, new double[] { 7.70, 6.20, 10.05, 12.75, 15.00, 3.16, 5.18, 6.55, 5.61, 6.11 }, "Patch 15.0 All Days");
+        Add("gunpowdercache", "Gunpowder Cache", EOfficialEncounterSlot.RightFreeItem, 1, int.MaxValue, null, null, false, null, true, new double[] { 7.70, 6.20, 10.05, 12.75, 15.00, 3.16, 5.18, 6.55, 5.61, 6.11 }, "Patch 15.0 右槽免费火药物品 All Days (Silver D1-5 / Gold D5-10+ / Diamond D8-10+)");
         Add("haddy", "Haddy", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.53, 1.83, 1.59 }, "BazaarDB 实测 Day 8+，单局唯一");
         Add("investmentpitch", "Investment Pitch", EOfficialEncounterSlot.MiddleEvent, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.58, 2.09, 1.58, 1.58, 1.08 }, "BazaarDB 实测 Day 6+ (Pyg)");
         Add("julescafe", "Jules' Cafe", EOfficialEncounterSlot.MiddleEvent, 5, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 47.96, 45.08, 47.85, 66.04, 73.76, 75.90 }, "BazaarDB 实测 Day 5+");
@@ -490,10 +760,10 @@ public static class OfficialEncounterSchedule
         Add("madmaddie", "Mad Maddie", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.70, 1.73, 1.77 }, "BazaarDB 实测 Day 8+，单局唯一");
         Add("mandala", "Mandala", EOfficialEncounterSlot.MiddleEvent, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 44.45, 48.59, 65.30, 72.68, 75.69 }, "Patch 5.1 Day 6+");
         Add("monsterranch", "Monster Ranch", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 6.45, 6.72, 7.03 }, "BazaarDB 实测 Day 8+");
-        Add("moonlitmeadow", "Moonlit Meadow", EOfficialEncounterSlot.MiddleEvent, 1, int.MaxValue, null, null, false, null, true, new double[] { 9.32, 7.03, 9.55, 12.61, 16.13, 2.93, 6.22, 6.53, 5.86, 5.99 }, "Patch 15.0 All Days");
+        Add("moonlitmeadow", "Moonlit Meadow", EOfficialEncounterSlot.RightFreeItem, 1, int.MaxValue, null, null, false, null, true, new double[] { 9.32, 7.03, 9.55, 12.61, 16.13, 2.93, 6.22, 6.53, 5.86, 5.99 }, "Patch 15.0 右槽免费再生草药 All Days (Bronze D1-2 / Silver D1-5 / Gold D5-10+ / Diamond D8-10+)");
         Add("mountainpass", "Mountain Pass", EOfficialEncounterSlot.MiddleEvent, 4, 7, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 59.27, 47.69, 43.93, 48.10, 0.00, 0.00, 0.00 }, "Patch 2.5 + 实测 Days 4–7");
         Add("mysteriousportal", "Mysterious Portal", EOfficialEncounterSlot.MiddleEvent, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 5.59, 5.74, 5.91, 6.49, 6.44 }, "BazaarDB 实测 Day 6+");
-        Add("mysterybox", "Mystery Box", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.26, 0.81, 0.99 }, "BazaarDB 实测常态 Day 8+");
+        Add("mysterybox", "Mystery Box", EOfficialEncounterSlot.RightFreeItem, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.26, 0.81, 0.99 }, "BazaarDB 实测右槽稀有免费附魔物品 Day 8+");
         Add("partnerportal", "Partner Portal", EOfficialEncounterSlot.MiddleEvent, 2, 5, null, null, false, null, true, new double[] { 0.00, 4.55, 2.49, 2.61, 1.75, 0.00, 0.00, 0.00, 0.00, 0.00 }, "BazaarDB 21.3万局实测 Day 2–5（Day 1 为 0%；Patch 20.0 公告称 Days 1–5）");
         Add("pearlsdigsite", "Pearl's Dig Site", EOfficialEncounterSlot.MiddleEvent, 5, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 6.62, 5.54, 6.26, 6.60, 6.91, 7.10 }, "BazaarDB 实测 Day 5+");
         Add("photobooth", "Photo Booth", EOfficialEncounterSlot.MiddleEvent, 2, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 4.87, 2.55, 2.77, 2.10, 1.54, 2.05, 1.76, 1.83, 1.79 }, "Patch 18.0 Day 3+ / 实测 Day 2+");
@@ -516,6 +786,19 @@ public static class OfficialEncounterSchedule
         Add("sterling", "Sterling", EOfficialEncounterSlot.MiddlePedestal, 6, 8, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 44.59, 48.57, 66.25, 0.00, 0.00 }, "Hotfix 2025-07-09 Days 6–8，取消单局唯一");
         Add("forja", "Forja", EOfficialEncounterSlot.MiddlePedestal, 9, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.55, 1.34 }, "Hotfix 2025-07-09 Day 9+，取消单局唯一；亦属 Lv13/16 升级奖励");
         Add("theartist", "The Artist", EOfficialEncounterSlot.MiddlePedestal, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.75, 1.49, 1.34 }, "常规白昼地图实测 Day 8+，单局唯一");
+        // Day 10+ 常规地图中槽 12 座 Always 野外定向附魔祭坛（9 座钻石 1.25% + 3 座传奇 0.50%，均遵守 IsSingleSpawn = true）
+        Add("plainsofedin", "Plains of Edin", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("gravitysaltar", "Gravity's Altar", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("bladebornbadlands", "Bladeborn Badlands", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("burningcaldera", "Burning Caldera", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("celestialconduit", "Celestial Conduit", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("guardiansgorge", "Guardian's Gorge", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("mossyridge", "Mossy Ridge", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("murkwoodbayou", "Murkwood Bayou", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("siroccosteppe", "Sirocco Steppe", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.25 }, "BazaarDB 实测 Day 10+ 野外钻石定向附魔祭坛，单局唯一");
+        Add("arcaneabyss", "Arcane Abyss", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.50 }, "BazaarDB 实测 Day 10+ 野外传奇定向附魔祭坛，单局唯一");
+        Add("sanguinevalley", "Sanguine Valley", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.50 }, "BazaarDB 实测 Day 10+ 野外传奇定向附魔祭坛，单局唯一");
+        Add("yetariantomb", "Yetarian Tomb", EOfficialEncounterSlot.MiddlePedestal, 10, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.50 }, "BazaarDB 实测 Day 10+ 野外传奇定向附魔祭坛，单局唯一");
         Add("borrow", "Borrow", EOfficialEncounterSlot.RightUtility, 1, 2, null, null, false, null, true, new double[] { 9.09, 5.04, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00 }, "Patch 16.0 Days 1–2 only");
         Add("cacheofriches", "Cache of Riches", EOfficialEncounterSlot.RightUtility, 1, int.MaxValue, null, null, false, null, true, new double[] { 20.84, 15.32, 9.93, 14.06, 3.05, 2.83, 5.49, 4.60, 4.15, 4.63 }, "右槽经济选项 All Days");
         Add("candystash", "Candy Stash", EOfficialEncounterSlot.RightUtility, 1, int.MaxValue, null, null, false, null, true, new double[] { 21.51, 20.45, 67.97, 13.25, 13.29, 17.68, 5.49, 5.00, 4.15, 0.98 }, "右槽分天四档 (1-3/4-6/7-9/10+)");

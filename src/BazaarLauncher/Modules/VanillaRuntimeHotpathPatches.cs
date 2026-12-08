@@ -106,6 +106,7 @@ public static partial class VanillaRuntimeHotpathPatches
             TryRunModule("DataAndL10n", InstallDataAndL10nPatches);
             TryRunModule("CombatAndUi", InstallCombatAndUiPatches);
             TryRunModule("FallbacksAndEnv", InstallFallbacksAndEnvPatches);
+            TryRunModule("ReplayAndWarmup", InstallReplayAndWarmupPatches);
 
             // 4. 挂载切场景轻量清理事件，防止长局跨场景残留实例 ID 缓存
             try
@@ -181,6 +182,7 @@ public static partial class VanillaRuntimeHotpathPatches
             CleanupDataAndL10nState();
             CleanupCombatAndUiState();
             CleanupFallbacksAndEnvState();
+            CleanupReplayAndWarmupState();
 
             s_cachedMainCamera = null;
             s_cachedSocketsMask = int.MinValue;
@@ -409,6 +411,7 @@ public static partial class VanillaRuntimeHotpathPatches
         MethodInfo prefix = null,
         MethodInfo postfix = null,
         MethodInfo transpiler = null,
+        MethodInfo finalizer = null,
         int priority = Priority.Normal,
         string label = null)
     {
@@ -426,12 +429,14 @@ public static partial class VanillaRuntimeHotpathPatches
             HarmonyMethod hPrefix = prefix != null ? new HarmonyMethod(prefix) { priority = priority } : null;
             HarmonyMethod hPostfix = postfix != null ? new HarmonyMethod(postfix) { priority = priority } : null;
             HarmonyMethod hTranspiler = transpiler != null ? new HarmonyMethod(transpiler) { priority = priority } : null;
+            HarmonyMethod hFinalizer = finalizer != null ? new HarmonyMethod(finalizer) { priority = priority } : null;
 
-            s_harmony.Patch(original, prefix: hPrefix, postfix: hPostfix, transpiler: hTranspiler);
+            s_harmony.Patch(original, prefix: hPrefix, postfix: hPostfix, transpiler: hTranspiler, finalizer: hFinalizer, ilmanipulator: null);
 
             if (prefix != null) s_appliedPatches.Add((original, prefix));
             if (postfix != null) s_appliedPatches.Add((original, postfix));
             if (transpiler != null) s_appliedPatches.Add((original, transpiler));
+            if (finalizer != null) s_appliedPatches.Add((original, finalizer));
             return true;
         }
         catch (Exception ex)
@@ -498,6 +503,7 @@ public static partial class VanillaRuntimeHotpathPatches
         ResetDragAndHintTransientCaches();
         ResetCombatAndUiTransientCaches();
         ResetFallbacksTransientCaches();
+        ResetReplayAndWarmupTransientCaches();
     }
 
     // ── ProfilerRecorder 管理 ──────────────────────────────────────────────────────

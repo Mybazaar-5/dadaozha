@@ -129,6 +129,13 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _tooltipCtrlQuestDataField;
     private static int _hour6TransitionUnblockedCount;
     private static int _hour6WatchdogRevealCount;
+    private static int _heroSwitchGuardRecoveredCount;
+    private static int _levelUpStashGuardRecoveredCount;
+    private static int _skillBoardExpandedCount;
+    private static int _skillAddTimeoutRecoveredCount;
+    private static int _skillTimelineBoundsGuardedCount;
+    private static int _pendingRemovalNreGuardedCount;
+    private static int _transitionInWatchdogResetCount;
     // P2-15 (H-1~H-6)：客户端防御性兜底命中低频诊断计数（便于验证服务端修复后是否已归零）
     private static int _hackH3VfxTargetFallbackCount;
     private static int _hackH4TransformShellCount;
@@ -197,6 +204,13 @@ internal static partial class CompatAuditPatch
         ["w5FusionAbortedOnCombat"] = Volatile.Read(ref _w5FusionAbortedOnCombatCount),
         ["w5MovedHandReactivated"] = Volatile.Read(ref _w5MovedHandReactivatedCount),
         ["w5EncounterPortraitRecovered"] = Volatile.Read(ref _w5EncounterPortraitRecoveredCount),
+        ["heroSwitchGuardRecovered"] = Volatile.Read(ref _heroSwitchGuardRecoveredCount),
+        ["levelUpStashGuardRecovered"] = Volatile.Read(ref _levelUpStashGuardRecoveredCount),
+        ["skillBoardExpanded"] = Volatile.Read(ref _skillBoardExpandedCount),
+        ["skillAddTimeoutRecovered"] = Volatile.Read(ref _skillAddTimeoutRecoveredCount),
+        ["skillTimelineBoundsGuarded"] = Volatile.Read(ref _skillTimelineBoundsGuardedCount),
+        ["pendingRemovalNreGuarded"] = Volatile.Read(ref _pendingRemovalNreGuardedCount),
+        ["transitionInWatchdogReset"] = Volatile.Read(ref _transitionInWatchdogResetCount),
     };
 
     /// <summary>P2-15 (H-1~H-6)：低频记录客户端防御兜底命中诊断日志（第 1、5 次及每 25 次输出），便于验证服务端修完后零触发。</summary>
@@ -221,6 +235,8 @@ internal static partial class CompatAuditPatch
         CancelPendingRunScopedWatchdogs();
         ClearStartingEntitiesReconcileCaches();
         ClearWave5StabilityRunCaches();
+        ClearLevelUpStashGuardCaches();
+        ClearEndlessSkillAndTransitionCaches();
         TryUnsubscribeSceneCleanupIfIdle();
     }
 
@@ -295,6 +311,8 @@ internal static partial class CompatAuditPatch
             ClearEndOfRunChallengeGuards();
             ClearCardQuestSubscribedGroups(reason);
             ClearWave5StabilityRunCaches();
+            ClearLevelUpStashGuardCaches();
+            ClearEndlessSkillAndTransitionCaches();
             Interlocked.Exchange(ref _activeSkillAddCount, 0);
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch:L279", diagEx); }
@@ -325,6 +343,8 @@ internal static partial class CompatAuditPatch
         PatchCardRevealAnimationDriver(patcher);
         PatchDataApplySimPvpOpponent(patcher);
         PatchTransitionInHour6Guard(patcher);
+        PatchHeroSwitchResilienceGuards(patcher);
+        PatchLevelUpStashAndSequenceResilienceGuards(patcher);
         PatchUserFeedbackFixes(patcher);
         PatchWave5Stability(patcher);
         Interlocked.Exchange(ref _gameSimPatchedCount, Math.Max(0, patcher.SucceededCount - before));

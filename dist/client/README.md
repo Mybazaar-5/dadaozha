@@ -1,36 +1,71 @@
-# 大盗扎（《The Bazaar》开源自建服）客户端使用指南
+# 《The Bazaar》双模自建服客户端（云端服 + 本地单机离线版 · BazaarHub 图形启动器）
 
 > [!IMPORTANT]
-> **客户端版本要求（必看）**：本项目**必须使用官方测试服（PTR 分支）客户端，暂不支持官方正式服最新版！**
-> 请先在 Steam 库中右键《The Bazaar》→ **属性** → **测试版（Betas）**，切换为官方测试服分支（PTR，例如 `1.0.13122-ptr`）完成游戏更新后再进行安装游玩。
+> **客户端版本要求（必看）**：本项目 **必须使用 Steam 官方测试服（PTR 分支）客户端，暂不支持官方正式服最新版！**  
+> 请先在 Steam 库中右键《The Bazaar》→ **属性** → **测试版（Betas）**，切换为官方测试服分支（PTR）并更新完成后，再安装启动游玩。
 
-## 一、推荐方式：使用 `BazaarHub.exe` 图形启动器
+## 快速开始：2 步直接开玩（统一使用 `BazaarHub` 图形启动器）
 
-1. 解压发布包到任意文件夹（建议路径不含特殊符号），确保本机已安装 **.NET 8 Desktop Runtime**。
-2. 双击 **`BazaarHub\BazaarHub.exe`**：
-   - 自动扫描全盘与 Steam 游戏库定位《The Bazaar》，首次启动单机服时**自动**从本机 Steam PTR 客户端提取原版 4 个 DLL、`GameData.db` 与语言包，真正开箱即玩；
-   - 自动增量同步最新 `BazaarModSdk.dll`、`BazaarLauncher.dll`、服务端中文热更词典与 Mod 贴图；
-   - 一键点击 **「打开创意工坊编辑器（Web）」** 直达 `http://127.0.0.1:8080/workshop`，零代码改原版卡、做新卡/奇遇、拖拽换 PNG 卡图并一键跑 10 道防 Bug 铁闸 + 50 场真实战斗试跑；
-   - 游戏内按 `F8 → 常规规则 → 种子与对手` 可设置自定义种子、粘贴/生成跨服分享码，并一键免密打开 Web 编排台（`/planner`）安排每日对手或按期望事件搜种子；
-   - 一键切换本地单机或你自建的远程服务器，支持 4 项可逆底层性能调优与一键还原官方原版。
+1. **完整解压到任意文件夹**：把本压缩包完整解压到任意目录（支持中文路径与空格，请勿只拖出单个文件运行）。
+2. **双击根目录的 `启动大巴扎.bat`**（或直接进入文件夹双击 `BazaarHub\BazaarHub.exe`）：
+   - **免装运行库**：`BazaarHub.exe` 与本地单机服务端均已内置完整 .NET 8 运行环境，Windows 解压即开；
+   - **全盘自动寻路**：自动扫描全盘与 Steam 游戏库定位《The Bazaar》，首次启动本地单机服时自动从本机 Steam PTR 客户端提取原版 DLL、`GameData.db` 与多语包；
+   - **端口防冲突与防残留**：自动检测本机 `8080` 端口占用（冲突时自动避让空闲端口），托管进程随退出自动优雅保存并关闭；
+   - **增量热更新**：启动前自动同步最新 `BazaarLauncher.dll`、`BazaarModSdk.dll`、服务端中文热更词典（`custom_zh_overlay.json`）及 Mod 贴图；
+   - **一站式切换与优化**：界面内一键切换「云端自有服 / 本地单机离线版 / 自定义远程服」、设置防撞号专属昵称、开关 4 项可逆底层性能调优，以及「一键还原纯净官方原版」。
 
-## 二、命令行本地单机离线游玩（开箱即玩）
+> 本补丁包不修改《The Bazaar》原版二进制与资源文件，通过 BepInEx 注入接入自建生态：
+> - **脱离 Steam 依赖**：无需运行 Steam 客户端与正版票据
+> - **名字即账号**：同一玩家名永久绑定独立账号、断线续玩（Resume Run）与实时生涯统计
+> - **全英雄 / 皮肤 / 藏品解锁**：支持全英雄多样化开局、全奇遇分支事件与完整战斗加速体验
+> - **BazaarModKit & 全量汉化**：内置 `BazaarModSdk.dll` 与服务端热更词典/Mod 资产同步，游戏内按 **F8** 可打开自建工坊、Mod 中心、新模式切换、排行榜与大厅聊天
 
-1. 确保本机已安装 **.NET 8 Desktop / ASP.NET Core Runtime**。
-2. 双击 **`启动本地单机版.bat`**：
-   - 自动全盘扫描或引导选择《The Bazaar》Steam 游戏目录；
-   - 自动部署 `BepInEx + BazaarModSdk.dll + BazaarLauncher.dll` 并生成防撞号专属玩家名；
-   - 自动在后台拉起本机 `server\BazaarServer.exe`（`http://127.0.0.1:8080`），存档保存在同级 `state\bazaar.db`；
-   - 游戏退出后自动关闭服务端并保存全部进度。
+---
 
-## 三、连接你自己部署的远程服务器（多人联机 / 锦标赛 / Mod 同步）
+## 改玩家名与多朋友防撞号机制
 
-1. 按 [DEPLOY.md](./DEPLOY.md) 将包内 `server-linux/`（或 `server/`）、`data/`、`mods/` 与 `client-payload/` 部署到你自己的云服务器或局域网主机。
-2. 你和同服好友各自双击运行 **`install.bat`**（或使用 `BazaarHub.exe`）：
-   - 选 **`[2] 连接自建远程服`**，填入你的服务器地址（如 `http://<你的服务器IP>:8080` 或反代路径）；
-   - 输入各自的专属昵称（名字即账号与独立存档，请勿重名）。
-3. 以后直接双击游戏目录的 **`TheBazaar.exe`** 即可连接你的服务器联机与打锦标赛（无需打开 Steam）。
+1. 在 `BazaarHub` 主界面直接填写你的专属昵称即可生效（推荐中文或唯一英文昵称，避免多人使用 `Player`/`Admin` 撞号串档）。
+2. 玩家名解析优先级：`游戏目录\BepInEx\config\local.thebazaar.bazaarlauncher.cfg` 的 `PlayerName` ＞ `游戏目录\player-name.txt` ＞ 系统用户名。
+3. **同一个名字永远对应同一个独立账号与断点续玩存档**，随时可在启动器内切换。
 
-## 四、恢复原版官方服
+---
 
-重新运行 `install.bat` 选择 **`[3] 恢复原版官方服`**（或在 `BazaarHub.exe` 中点击「一键还原纯净官方原版」，亦或直接删除游戏目录下的 `winhttp.dll`、`doorstop_config.ini`、`.doorstop_version`、`BepInEx\`、`player-name.txt`）即可 100% 还原原版游戏文件。
+## 配置文件说明
+
+配置文件位于：`游戏目录\BepInEx\config\local.thebazaar.bazaarlauncher.cfg`（由 `BazaarHub` 自动维护，一般无需手改）：
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `Enabled` | `true` | 总开关。设为 `false` 恢复原版连接行为 |
+| `ServerBase` | `http://<YOUR_SERVER_IP>:8080/` | 云端服或本地单机服务基址（如 `http://127.0.0.1:8080`） |
+| `PlayerName` | 空 | 玩家名（留空读 `player-name.txt`） |
+| `BypassSteam` | `true` | 摘除 Steam 客户端与票据依赖 |
+| `UnlockEverything` | `true` | 全英雄、全皮肤、全藏品、赛季全解锁 |
+| `FastForwardFirstFight` | `true` | 首场战斗默认开启 3x 加速（游戏内选项可随时记忆切换） |
+| `DumpTraffic` | `false` | 抓包调试开关，日常游玩请保持关闭 |
+
+---
+
+## 卸载还原纯净原版
+
+直接在 `BazaarHub` 启动器点击 **「一键还原纯净官方原版」**，或手动删除游戏目录里的以下文件及文件夹即可 100% 还原官方原版（游戏原始二进制未被修改）：
+
+```text
+winhttp.dll
+doorstop_config.ini
+.doorstop_version
+BepInEx\
+player-name.txt
+```
+
+---
+
+## 常见排错
+
+| 现象 | 原因 | 解决方法 |
+|---|---|---|
+| 双击 `启动大巴扎.bat` 提示找不到 `BazaarHub.exe` | 未完整解压压缩包，或单独拖出了 `.bat` 文件 | 重新将整个压缩包完整解压到文件夹后再双击 `启动大巴扎.bat` |
+| 单机服务端启动失败或被杀毒软件拦截 | `server\` 内置运行库被杀软误删，或权限受限 | 将解压目录加入杀毒软件白名单后重新解压；详细报错可在启动器左侧「自检与诊断日志」页一键查看与导出 |
+| 提示 "Failed to connect with Steam" 或插件未加载 | BepInEx 或双 DLL 未完整部署 | 在 `BazaarHub` 启动器点击启动/同步修复插件，确认 `winhttp.dll`、`BepInEx\plugins\BazaarModSdk.dll` 与 `BazaarLauncher.dll` 存在，并查看 `BepInEx\LogOutput.log` |
+| 卡在初始化加载界面 | 目标服务器未启动、连不上或游戏客户端不是 PTR 测试服 | 确认 Steam 已切至官方测试服（PTR 分支）；在 `BazaarHub` 中测速/检查节点连通状态 |
+| 登录后和朋友串档或进了新账号 | 玩家名重复或变动 | 在 `BazaarHub` 中核对并固定你的专属昵称 |

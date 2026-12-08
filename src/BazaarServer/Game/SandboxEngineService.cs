@@ -317,7 +317,22 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
                 oppLabel = "自镜像对手";
             }
 
-            var modifiers = CombatModifiers.FromRulesAndDay(run.CustomRules, (int)run.Day, isBossRush: false, isPve: isPve);
+            IReadOnlyCollection<string>? p2HextechIds = isPve
+                ? null
+                : (source is "ghost" or "pvp"
+                    ? HextechAugmentCatalog.ExtractActiveIdsFromSkills(p2Core.Skills)
+                    : run.ActiveHextechIds);
+            var modifiers = CombatModifiers.FromRulesAndDay(
+                run.CustomRules,
+                (int)run.Day,
+                isBossRush: false,
+                isPve: isPve,
+                bossRushWave: 0,
+                isSymmetricHumanPvp: false,
+                endlessGhostSourceDay: null,
+                customMutators: runtimeCtx.EffectiveCustomMutatorsById,
+                activeHextechIds: run.ActiveHextechIds,
+                p2HextechIds: p2HextechIds);
             // P0-17：显式透传局级不可变机制与管线拦截器快照（非 null），杜绝沙盒回退偷读全局静态 ModRuntimeHooks
             var simResult = CombatSimulator.Simulate(
                 repo,

@@ -404,6 +404,10 @@ public sealed class RunEngine
             _run.CustomRules.StartingPrestige = dailySpec.RuleSet.StartingPrestige;
             _run.CustomRules.StartingItems = new List<PresetCardSpec>();
             _run.CustomRules.StartingSkills = new List<PresetCardSpec>();
+            _run.CustomRules.StartingOfficialEventIds = new List<string>();
+            _run.CustomRules.AllowMultiplePartnerPortals = false;
+            _run.CustomRules.GhostOpponentMode = EGhostOpponentMode.Random;
+            _run.CustomRules.SelectedGhostLineupId = null;
             if (_run.CustomRules.HasMutator(MutatorCatalog.IronmanNoFates))
             {
                 _run.CustomRules.DisableFatesRevive = true;
@@ -473,6 +477,15 @@ public sealed class RunEngine
         _run.MonsterLootPageIndex = 0;
         _run.SuspendedStates.Clear();
         _run.PendingLevelUps = 0;
+        _run.PendingOpeningEventIds.Clear();
+        _run.ActiveOpeningEventId = null;
+        _run.ActiveHextechIds.Clear();
+        _run.HextechStageIndex = 0;
+        _run.PendingHextechStage = 0;
+        _run.HextechOfferIds.Clear();
+        _run.HextechRerollsLeft = 0;
+        _run.HextechRerollCountInStage = 0;
+        _run.IsInHextechSelection = false;
         _run.PendingEncounterExitXp = 0;
         _run.GainedHourXpThisHour = false;
         _run.GainedAdvanceHourXpThisHour = false;
@@ -535,6 +548,7 @@ public sealed class RunEngine
         var preInitEvents = new List<IGameSimEvent>();
         GrantHeroInherentStartingSkills(preInitEvents);
         GrantStarterPresets(_run.CustomRules, preInitEvents);
+        PrepareStartingOfficialEventsAndHextech(_run.CustomRules, preInitEvents);
 
         // 先派发开局生命周期触发（Q45：先注入官方开局 PlayerEffect 以触发 Jules 冰火插座 15d06ad8 等），
         // 确保所有开局属性与经验变动全部结算后再决定首屏状态，避免同帧先发 Choice 遭遇再立刻销毁切 LevelUp 导致客户端残留僵尸事件！
@@ -578,13 +592,15 @@ public sealed class RunEngine
             commitPreInitTracking = commitPreInit;
         }
 
-        if (_run.PendingLevelUp)
+        if (_run.PendingLevelUp || _run.PendingOpeningEventIds.Count > 0 || _run.PendingHextechStage > 0)
         {
-            // 开局即满足升级条件（如自定义初始经验 >= 8）：压入空 Choice 快照直接进入 LevelUp，
-            // 升级选完后再由 AdvanceAfterSubState 正常发出 Day 1 Hour 1 的 3 个事件，绝不同帧双切发废卡
+            // 开局存在待消费升级、官方开局活动串联或海克斯阶段 1：统一先压入 Day 1 Hour 1 空 Choice 快照，
+            // 再按「升级 → 官方活动串联 → 海克斯阶段 1 → 弹栈进入 Day 1 Hour 1 Choice」0 小时消耗顺序执行，
+            // 绝不同帧双切发废卡，也不会触发旧版 !StartSelectionDone 误拦。
             StartSelectionDone = true;
             _run.SelectionsMadeInCurrentContext = 0;
-            PushChoiceAndEnterLevelUp(o.Events);
+            PushHourChoiceSnapshot();
+            AdvanceAfterSubStateToEventsCore(o.Events, splitTarget: null);
         }
         else
         {
@@ -625,6 +641,7 @@ public sealed class RunEngine
         try { _db?.DeleteRunGhosts(_run.RunId); } catch { }
 
         if (!IsTournamentRun() &&
+            rules.SpecialModeId != ESpecialModeId.DailyChallenge &&
             rules.GhostOpponentMode == EGhostOpponentMode.FixedLineup &&
             !string.IsNullOrWhiteSpace(rules.SelectedGhostLineupId) &&
             _db != null &&
@@ -850,7 +867,7 @@ public sealed class RunEngine
                 if (!string.IsNullOrWhiteSpace(mid) && !merged.Contains(mid.Trim(), StringComparer.OrdinalIgnoreCase))
                     merged.Add(mid.Trim());
             }
-            rules.MutatorIds = MutatorCatalog.NormalizeAndResolveConflicts(merged, maxCount: 4, GetEffectiveCustomMutators());
+            rules.MutatorIds = MutatorCatalog.NormalizeAndResolveConflicts(merged, maxCount: MutatorCatalog.MaxSelectedMutators, GetEffectiveCustomMutators());
         }
 
         if (Math.Abs(adj.ShopPriceMultiplier - 1.0) > 1e-6)
@@ -1137,6 +1154,381 @@ public sealed class RunEngine
         if (grantedAny)
         {
             RecalculateAurasAndSyncBoard(events);
+        }
+    }
+
+    /// <summary>
+    /// 开局预处理官方活动（需求 2）与海克斯强化阶段 1（需求 3）：
+    /// · 技能型官方活动（地下反抗军 / 安尼克西亚破坏行动）立即装备进玩家技能栏，地下反抗军额外在 Day 1 发 1 份快递包裹；
+    /// · 交互型官方活动（搭档传送门 / 比约恩礼物 / 旅行社 / 许愿池 / 经典开局技能三选一等）按序排入 PendingOpeningEventIds 以 0 小时消耗串联执行；
+    /// · 海克斯强化模式登记 PendingHextechStage = 1，在全部开局活动完成后以 0 小时消耗弹出原生三选一。
+    /// 每日挑战强制忽略自定义官方开局活动以维持公平种子。
+    /// </summary>
+    private void PrepareStartingOfficialEventsAndHextech(CustomRunRuleSet rules, List<IGameSimEvent> events)
+    {
+        bool grantedAny = false;
+        if (rules.SpecialModeId != ESpecialModeId.DailyChallenge && rules.StartingOfficialEventIds is { Count: > 0 })
+        {
+            var ownedSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var existing in _run.Cards.Values)
+            {
+                if (existing.Owner == ECombatantId.Player && existing.Type == ECardType.Skill)
+                    ownedSkillIds.Add(RunState.ResolveCoreTemplateId(existing));
+            }
+
+            foreach (string rawId in rules.StartingOfficialEventIds)
+            {
+                if (string.IsNullOrWhiteSpace(rawId)) continue;
+                var meta = OfficialStartingEventCatalog.TryResolve(rawId);
+                if (meta != null && string.Equals(meta.GrantType, "skill", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(meta.CardId) && ownedSkillIds.Add(meta.CardId))
+                    {
+                        var coreTpl = _repo.GetCard(meta.CardId);
+                        if (coreTpl != null && string.Equals(coreTpl.Type, "Skill", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var tier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, coreTpl.DefaultTier);
+                            var ci = new CardInstance(coreTpl, tier, enchantment: null, instanceId: _shop.NewId("skl"));
+                            if (RegisterSpawnedCoreCard(ci, null, preferredSlot: -1, emitSpawnEvent: true, events) != null)
+                                grantedAny = true;
+                        }
+                    }
+
+                    // 地下反抗军技能原版触发器为 TTriggerOnDayStarted，开局直接补发 1 份官方快递包裹兑现文案承诺
+                    if (string.Equals(meta.Id, OfficialStartingEventCatalog.UndergroundResistanceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (GrantUndergroundResistanceStarterPackage(events))
+                            grantedAny = true;
+                    }
+                }
+                else
+                {
+                    string cardId = meta != null && !string.IsNullOrWhiteSpace(meta.CardId) ? meta.CardId : rawId.Trim();
+                    if (TryExecuteDirectEffectOpeningEvent(cardId, events))
+                    {
+                        grantedAny = true;
+                        continue;
+                    }
+                    string queueId = meta != null ? meta.Id : rawId.Trim();
+                    if (!_run.PendingOpeningEventIds.Contains(queueId, StringComparer.OrdinalIgnoreCase))
+                        _run.PendingOpeningEventIds.Add(queueId);
+                }
+            }
+        }
+
+        if (rules.SpecialModeId == ESpecialModeId.HextechAugments)
+        {
+            _run.PendingHextechStage = 1;
+        }
+
+        if (grantedAny)
+        {
+            RecalculateAurasAndSyncBoard(events);
+        }
+    }
+
+    private bool GrantUndergroundResistanceStarterPackage(List<IGameSimEvent> events)
+    {
+        // 官方 Underground Resistance Ab[0] Day 1 包裹池：419fe627 (Small Package) / 19f99c8c (Medium Package)
+        string[] starterPackageIds =
+        [
+            "419fe627-2d31-422c-848a-b944cf51e73a",
+            "19f99c8c-0984-4024-a350-43665eff2380"
+        ];
+        int masterSeed = _run.MasterSeed != 0 ? _run.MasterSeed : _run.RngSeed;
+        var pkgRng = DailyChallengeSeedGenerator.CreateStreamRng(masterSeed, "underground_pkg", 1, 1, 0);
+        string chosenId = starterPackageIds[pkgRng.Next(starterPackageIds.Length)];
+        var pkgTpl = _repo.GetCard(chosenId) ?? _repo.GetCard(starterPackageIds[0]);
+        if (pkgTpl == null) return false;
+
+        var tier = SpawnQueryEngine.ClampToSupportedTier(pkgTpl, pkgTpl.DefaultTier);
+        var ci = new CardInstance(pkgTpl, tier, enchantment: null, instanceId: _shop.NewId("itm"));
+        return RegisterSpawnedCoreCard(ci, EInventorySection.Hand, preferredSlot: -1, emitSpawnEvent: true, events) != null;
+    }
+
+    /// <summary>
+    /// 识别并执行无 SelectionContext 的直效官方开局活动（例如 Trophy Hunt 9ddb3457，直接通过 TTriggerOnCardSelected 发放 3 件青铜野怪战利品），
+    /// 彻底避免送入 DealEncounterShelf 产空货架后被静默跳过。
+    /// </summary>
+    private bool TryExecuteDirectEffectOpeningEvent(string cardId, List<IGameSimEvent> events)
+    {
+        if (string.IsNullOrWhiteSpace(cardId)) return false;
+        var coreTpl = _repo.GetCard(cardId);
+        if (coreTpl == null || !string.Equals(coreTpl.Type, "EventEncounter", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (coreTpl.SelectionContext != null)
+            return false;
+        if (coreTpl.Abilities == null || !coreTpl.Abilities.Values.Any(a => TriggerContainsType(a.Trigger, "TTriggerOnCardSelected")))
+            return false;
+
+        var encCore = CreateEncounterCoreCard(cardId);
+        if (encCore == null) return false;
+        var p1Sel = BuildCorePlayerFromRun();
+        var selBatch = OutOfCombatController.OnCardSelected(
+            p1Sel,
+            encCore,
+            _repo,
+            _rng,
+            currentEncounterId: cardId,
+            activeEncounterCard: encCore);
+        ApplyOutOfCombatBatch(p1Sel, selBatch, events, syncBoardDiffs: true);
+        return true;
+    }
+
+    /// <summary>
+    /// 消费 PendingOpeningEventIds 队头 1 个官方开局活动（0 小时消耗），直效活动立即触发、交互活动切入原生货架。
+    /// </summary>
+    private bool TryStartNextPendingOpeningEventToEvents(List<IGameSimEvent> events, Outcome? splitTarget)
+    {
+        while (_run.PendingOpeningEventIds.Count > 0)
+        {
+            string rawId = _run.PendingOpeningEventIds[0];
+            _run.PendingOpeningEventIds.RemoveAt(0);
+            if (string.IsNullOrWhiteSpace(rawId))
+                continue;
+
+            var meta = OfficialStartingEventCatalog.TryResolve(rawId);
+            if (meta != null && string.Equals(meta.GrantType, "starter_skills", StringComparison.OrdinalIgnoreCase))
+            {
+                SplitPendingSpawnedBeforeDeal(events, splitTarget);
+                _run.ActiveOpeningEventId = meta.Id;
+                _run.SelectionsMadeInCurrentContext = 0;
+                _run.ParentEncounterTemplateId = null;
+                _run.CurrentEncounterCoreCard = null;
+                events.AddRange(_shop.DealStarterSkills(3));
+                ActivateEncounterCard(_run.CurrentEncounterId, selectedCard: null, events, emitPurchaseIfSelected: false);
+                return true;
+            }
+
+            string cardId = meta != null && !string.IsNullOrWhiteSpace(meta.CardId) ? meta.CardId : rawId.Trim();
+            if (_repo.GetCard(cardId) == null && _pool.Get(cardId) == null)
+                continue;
+
+            // 兜底直效型官方活动（如运行时动态入队的 Trophy Hunt）：直接结算其 OnCardSelected 效果后继续消费队列
+            if (TryExecuteDirectEffectOpeningEvent(cardId, events))
+            {
+                SplitPendingSpawnedBeforeDeal(events, splitTarget);
+                continue;
+            }
+
+            bool isPartnerPortal = string.Equals(cardId, OfficialStartingEventCatalog.PartnerPortalCardId, StringComparison.OrdinalIgnoreCase);
+            if (isPartnerPortal && _run.CustomRules.AllowMultiplePartnerPortals)
+            {
+                _run.ExclusionSet.Remove(OfficialStartingEventCatalog.PartnerPortalCardId);
+            }
+
+            SplitPendingSpawnedBeforeDeal(events, splitTarget);
+            _run.ActiveOpeningEventId = meta?.Id ?? cardId;
+            _run.SelectionsMadeInCurrentContext = 0;
+            _run.ParentEncounterTemplateId = cardId;
+            _run.CurrentEncounterCoreCard = CreateEncounterCoreCard(cardId);
+            var shelfEvents = DealEncounterShelfPreservingActiveEncounter(
+                cardId,
+                isReroll: false,
+                playerState: BuildCorePlayerFromRun(),
+                ownedMaxTiers: _run.GetOwnedMaxTiers());
+
+            if (_run.SelectionSet.Count == 0)
+            {
+                _run.ActiveOpeningEventId = null;
+                _run.ParentEncounterTemplateId = null;
+                _run.CurrentEncounterCoreCard = null;
+                continue;
+            }
+
+            events.AddRange(shelfEvents);
+            ActivateEncounterCard(cardId, selectedCard: null, events, emitPurchaseIfSelected: false);
+            int custom13BeforePortal = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_13, 0);
+            TriggerOnEncounterEnteredAndDealt(cardId, events);
+            // P2 隔离保护：Partner Portal 仅在非微缩世界时开局/重入，避免其 Ab[0] Custom_13 += 1 与微缩世界 Depleted Device / You Awaken Later 串扰
+            if (isPartnerPortal && !string.Equals(_run.ActiveReplacementSetId, CardPool.ReplacementSetTinyWorldId, StringComparison.OrdinalIgnoreCase))
+            {
+                _run.SetBasePlayerAttribute(EPlayerAttributeType.Custom_13, custom13BeforePortal);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private void EnterPendingHextechSelectionToEvents(List<IGameSimEvent> events, Outcome? splitTarget)
+    {
+        SplitPendingSpawnedBeforeDeal(events, splitTarget);
+        int stage = Math.Max(1, _run.PendingHextechStage);
+        _run.SelectionsMadeInCurrentContext = 0;
+        _run.ParentEncounterTemplateId = null;
+        _run.CurrentEncounterCoreCard = null;
+        events.AddRange(_shop.DealHextechAugmentOffer(stage, isReroll: false));
+        ActivateEncounterCard(_run.CurrentEncounterId, selectedCard: null, events, emitPurchaseIfSelected: false);
+    }
+
+    /// <summary>
+    /// 结算玩家刚选中的海克斯强化即时收益（金币/收入/生命上限/声望/槽位解锁/跨英雄赠卡/带附魔金卡/搭档传送门/经验/直接升级）。
+    /// </summary>
+    private void ApplyHextechInstantEffects(HextechAugmentMetadata aug, List<IGameSimEvent> events, HashSet<string> dirtyCardIds)
+    {
+        if (aug.InstantGold != 0)
+        {
+            MutatePlayerGold(aug.InstantGold, events, trackCustom3OnGain: aug.InstantGold > 0);
+        }
+
+        if (aug.InstantIncome != 0)
+        {
+            _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Income, aug.InstantIncome, minBase: 0);
+            if (aug.InstantIncome > 0)
+                events.Add(new GameSimEventPlayerIncomeGained((uint)aug.InstantIncome));
+        }
+
+        if (aug.InstantMaxHealth != 0)
+        {
+            int nextMax = _run.AdjustBasePlayerAttribute(EPlayerAttributeType.HealthMax, aug.InstantMaxHealth, minBase: 50);
+            int curHp = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Health, nextMax);
+            int nextHp = aug.InstantMaxHealth > 0
+                ? Math.Min(nextMax, curHp + aug.InstantMaxHealth)
+                : Math.Clamp(curHp, 1, nextMax);
+            _run.SetBasePlayerAttribute(EPlayerAttributeType.Health, nextHp);
+        }
+
+        if (aug.InstantPrestige != 0)
+        {
+            int curPrestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, _mode.PrestigeInitial);
+            int nextPrestige = _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Prestige, aug.InstantPrestige, minBase: 1);
+            if (nextPrestige != curPrestige)
+                events.Add(new GameSimEventPlayerPrestigeChanged(nextPrestige - curPrestige));
+        }
+
+        if (aug.InstantUnlockAllSlots || aug.InstantUnlockSlots > 0)
+        {
+            UnlockHandSlotsForHextech(aug.InstantUnlockAllSlots ? 10 : aug.InstantUnlockSlots, events);
+        }
+
+        if (aug.InstantCrossHeroItems > 0)
+        {
+            GrantRandomBonusItemsForHextech(aug.InstantCrossHeroItems, crossHeroOnly: true, forceGoldEnchanted: false, aug.Id, events);
+        }
+
+        if (aug.InstantEnchantedGoldItems > 0)
+        {
+            GrantRandomBonusItemsForHextech(aug.InstantEnchantedGoldItems, crossHeroOnly: false, forceGoldEnchanted: true, aug.Id, events);
+        }
+
+        if (aug.InstantTriggerPartnerPortal)
+        {
+            bool canOpenPartnerPortal = _run.CustomRules.AllowMultiplePartnerPortals
+                || !_run.ExclusionSet.Contains(OfficialStartingEventCatalog.PartnerPortalCardId);
+            if (canOpenPartnerPortal && _repo.GetCard(OfficialStartingEventCatalog.PartnerPortalCardId) != null)
+            {
+                _run.PendingOpeningEventIds.Insert(0, OfficialStartingEventCatalog.PartnerPortalId);
+            }
+            else
+            {
+                MutatePlayerGold(15, events, trackCustom3OnGain: true);
+                GrantRandomBonusItemsForHextech(2, crossHeroOnly: true, forceGoldEnchanted: false, aug.Id + "_fb", events);
+            }
+        }
+
+        if (aug.InstantExperience > 0)
+        {
+            GrantExperienceToList(events, aug.InstantExperience, EExperienceType.Item);
+        }
+
+        if (aug.InstantLevelUp > 0)
+        {
+            ApplyDirectLevelUps(aug.InstantLevelUp, events, dirtyCardIds, EExperienceType.Item);
+        }
+
+        RecalculateAurasAndSyncBoard(events);
+    }
+
+    private void UnlockHandSlotsForHextech(int countToUnlock, List<IGameSimEvent> events)
+    {
+        if (countToUnlock <= 0) return;
+        // 按原版从中间向两侧对称展开顺序解锁手牌槽（2, 7, 1, 8, 0, 9, 3, 4, 5, 6）
+        int[] unlockOrder = [2, 7, 1, 8, 0, 9, 3, 4, 5, 6];
+        var newlyUnlocked = new HashSet<EContainerSocketId>();
+        foreach (int slot in unlockOrder)
+        {
+            if (newlyUnlocked.Count >= countToUnlock) break;
+            ushort bit = (ushort)(1 << slot);
+            if ((_run.UnlockedSlots & bit) == 0)
+            {
+                _run.UnlockedSlots |= bit;
+                newlyUnlocked.Add((EContainerSocketId)slot);
+            }
+        }
+        if (newlyUnlocked.Count > 0)
+        {
+            _run.HandGrid.UnlockedMask = _run.UnlockedSlots;
+            _run.HandSocketUnlockMask = _run.UnlockedSlots;
+            events.Add(new GameSimEventSocketsUnlocked(newlyUnlocked, _run.UnlockedSlots, EInventorySection.Hand));
+        }
+    }
+
+    private void GrantRandomBonusItemsForHextech(
+        int count,
+        bool crossHeroOnly,
+        bool forceGoldEnchanted,
+        string seedSalt,
+        List<IGameSimEvent> events)
+    {
+        string heroName = _run.Hero == EHero.Common ? "Vanessa" : _run.Hero.ToString();
+        int masterSeed = _run.MasterSeed != 0 ? _run.MasterSeed : _run.RngSeed;
+        var rng = DailyChallengeSeedGenerator.CreateStreamRng(masterSeed, "hex_grant_" + seedSalt, Math.Max(1, (int)_run.Day), Math.Max(1, (int)_run.Hour), _run.ActiveHextechIds.Count);
+
+        var pool = _pool.AllItems
+            .Where(c => _pool.IsPlayerSpawnable(c)
+                && (crossHeroOnly
+                    ? c.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)
+                                     && !string.Equals(h, heroName, StringComparison.OrdinalIgnoreCase))
+                    : (c.Heroes.Length == 0
+                        || c.Heroes.Contains(heroName, StringComparer.OrdinalIgnoreCase)
+                        || _run.CustomRules.SpecialModeId == ESpecialModeId.CrossHeroMayhem))
+                && (!forceGoldEnchanted || ShopEngine.HasLegalEnchantment(_repo.GetCard(c.Id))))
+            .ToList();
+
+        for (int i = 0; i < count && pool.Count > 0; i++)
+        {
+            var pick = pool[rng.Next(pool.Count)];
+            pool.Remove(pick);
+            var coreTpl = _repo.GetCard(pick.Id);
+            if (coreTpl == null) continue;
+
+            var targetTier = forceGoldEnchanted
+                ? CardTier.Gold
+                : (_run.Day >= 4 ? CardTier.Gold : CardTier.Silver);
+            var clampedTier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, targetTier);
+
+            string? ench = null;
+            if (forceGoldEnchanted || _run.CustomRules.HasMutator(MutatorCatalog.AllEnchanted))
+            {
+                // P1-1：统一复用 ShopEngine.PickRandomLegalEnchantment，绝不塞废附魔（Mystical/Ethereal），绝不伪造附魔，保留合法 Tiny
+                ench = ShopEngine.PickRandomLegalEnchantment(coreTpl, rng);
+            }
+
+            var ci = new CardInstance(coreTpl, clampedTier, ench, _shop.NewId("itm"));
+            var registered = RegisterSpawnedCoreCard(ci, EInventorySection.Hand, preferredSlot: -1, emitSpawnEvent: true, events);
+            if (registered == null)
+            {
+                // P1-1：手牌与仓库全满时按单一权威卖价自动折卖入账并产出金币变更触发，绝不静默吞卡
+                var overflowEntry = new RunState.CardEntry
+                {
+                    InstanceId = ci.InstanceId,
+                    TemplateId = Guid.TryParse(coreTpl.Id, out var g) ? g : Guid.Empty,
+                    Type = ECardType.Item,
+                    Size = ShopEngine.ParseSize(coreTpl.Size),
+                    Tier = ShopEngine.ParseTier(clampedTier.ToString()),
+                    CoreCard = ci,
+                };
+                int autoSellGold = RunState.ResolveAuthoritativeSellPrice(
+                    overflowEntry,
+                    ci,
+                    _repo.GameMode.StandardPrices,
+                    _run.CustomRules);
+                if (autoSellGold > 0)
+                {
+                    MutatePlayerGold(autoSellGold, events, trackCustom3OnGain: true);
+                }
+                LogBoardAudit("HextechBonusOverflow", seedSalt, coreTpl.Id, "AutoSell", $"+{autoSellGold}g");
+            }
         }
     }
 
@@ -2062,7 +2454,8 @@ public sealed class RunEngine
         }
 
         string coreTplId = RunState.ResolveCoreTemplateId(entry);
-        var coreTpl = _repo.GetCard(coreTplId);
+        var coreTpl = HextechAugmentCatalog.TryGetVirtualSkillTemplate(coreTplId)
+            ?? _repo.GetCard(coreTplId);
         if (coreTpl == null)
         {
             coreTpl = new BazaarCore.Models.CardTemplate
@@ -2411,6 +2804,42 @@ public sealed class RunEngine
     private Outcome EquipCandidateSkill(RunState.CardEntry card, bool isStarterOrFree)
     {
         var o = new Outcome();
+        // 海克斯模式虚拟强化卡选择：零费用、不融合、装备进技能栏随时悬停查看，并立即结算即时收益后弹栈推进
+        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(card.CustomCardId, out string chosenHexId) &&
+            HextechAugmentCatalog.TryGet(chosenHexId) is { } chosenHexMeta)
+        {
+            _run.SelectionSet.Remove(card.InstanceId);
+            card.Owner = ECombatantId.Player;
+            card.IsFreeCandidate = false;
+            card.Socket = null;
+            card.Section = null;
+            card.Attributes[ECardAttributeType.BuyPrice] = 0;
+
+            var hexCore = EnsureCoreCard(card);
+            hexCore.BaseAttributes["BuyPrice"] = 0;
+            o.DirtyCardIds.Add(card.InstanceId);
+
+            if (!_run.ActiveHextechIds.Contains(chosenHexMeta.Id, StringComparer.OrdinalIgnoreCase))
+                _run.ActiveHextechIds.Add(chosenHexMeta.Id);
+            _run.HextechStageIndex = Math.Max(_run.HextechStageIndex, Math.Max(1, _run.PendingHextechStage));
+            _run.PendingHextechStage = 0;
+            _run.IsInHextechSelection = false;
+            _run.HextechOfferIds.Clear();
+            _run.HextechRerollsLeft = 0;
+            _run.HextechRerollCountInStage = 0;
+            _run.VisualBindingsRevision++;
+
+            o.Events.Add(new GameSimEventCardPurchased(card.InstanceId, 0u, null, null, ECombatantId.Player));
+            o.Events.Add(new GameSimEventPlayerSkillEquipped(card.InstanceId, ECombatantId.Player));
+
+            ApplyHextechInstantEffects(chosenHexMeta, o.Events, o.DirtyCardIds);
+            _run.CurrentEncounterCoreCard = null;
+            o.Events.AddRange(ClearShelfPreservingActiveEncounter(preserveActiveEncounter: false));
+            _run.SelectionsMadeInCurrentContext = 0;
+            ExecutePostActionTransitionWithSplit(o, AdvanceAfterSubState);
+            return o;
+        }
+
         // P1-41：与官方客户端 CardOperationUtility 严格对齐：缺 BuyPrice 键时按 0 金免费放行（ShopEngine/EncounterStepEngine 对收费技能均显式写入 BuyPrice）
         int buyPrice = isStarterOrFree
             ? 0
@@ -3152,6 +3581,69 @@ public sealed class RunEngine
                 _run.CurrentMaxSelections = _run.SelectionSet.Count;
             else
                 _run.CurrentMaxSelections = null;
+
+            // Bug 5 / P1-11：当奇遇步骤同时执行“直接产卡/赐技（TActionGameSpawnCards -> CardSpawned/PlayerSkillEquipped）”与
+            // “原遭遇替换发牌（TActionGameDealCards -> CardDealt）”（涵盖口香糖机全部 14 步与全库 21 张同模式步骤卡）时，
+            // 严禁同包混发 CardSpawned 与 CardDealt（否则 Unity 客户端 BoardManager.SpawnCards 异步并发重入并触发揭示跳过/槽位错乱）。
+            // 拆分为两帧独立 NetMessageGameSim：
+            //   包 1（PreSplitGameSim）：旧货架 CardDisposed + 玩家新产卡 CardSpawned/PlayerSkillEquipped + 属性/棋盘同步（暂摘除新货架卡，不泄新货架）；
+            //   包 2（SecondaryGameSimEvents）：恢复新货架完整 SelectionSet 顺序 + CardDealt + OnEncounterCardsDealt 触发。
+            bool hasStepSpawn = o.Events.Any(e => e is GameSimEventCardSpawned or GameSimEventPlayerSkillEquipped);
+            bool hasStepDeal = o.Events.Any(e => e is GameSimEventCardDealt);
+            if (hasStepSpawn && hasStepDeal && o.PreSplitGameSim == null)
+            {
+                var dealtIds = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var ev in o.Events)
+                {
+                    if (ev is GameSimEventCardDealt dl && !string.IsNullOrEmpty(dl.InstanceId))
+                        dealtIds.Add(dl.InstanceId);
+                }
+                foreach (var dc in stepResult.DealtCards)
+                {
+                    if (!string.IsNullOrEmpty(dc.InstanceId))
+                        dealtIds.Add(dc.InstanceId);
+                }
+
+                var preEvents = new List<IGameSimEvent>(o.Events.Count);
+                var dealEvents = new List<IGameSimEvent>(dealtIds.Count + 2);
+                foreach (var ev in o.Events)
+                {
+                    if (ev is GameSimEventCardDealt)
+                        dealEvents.Add(ev);
+                    else
+                        preEvents.Add(ev);
+                }
+
+                var savedSelectionSet = new List<string>(_run.SelectionSet);
+                var detachedDealtEntries = new List<(string Id, RunState.CardEntry Entry)>(dealtIds.Count);
+                try
+                {
+                    _run.SelectionSet.RemoveAll(id => dealtIds.Contains(id));
+                    foreach (string dId in dealtIds)
+                    {
+                        if (_run.Cards.Remove(dId, out var entry))
+                            detachedDealtEntries.Add((dId, entry));
+                    }
+
+                    var preExtraCards = o.ExtraSimCards.Count > 0 ? o.ExtraSimCards : null;
+                    o.PreSplitGameSim = _run.BuildFullGameSim(preEvents, preExtraCards);
+                    o.ExtraSimCards.Clear();
+                }
+                finally
+                {
+                    foreach (var (dId, entry) in detachedDealtEntries)
+                        _run.Cards[dId] = entry;
+                    _run.SelectionSet.Clear();
+                    _run.SelectionSet.AddRange(savedSelectionSet);
+                }
+
+                TriggerOnEncounterCardsDealtOnly(_run.CurrentEncounterId, dealEvents);
+                o.Events.Clear();
+                o.Events.AddRange(dealEvents);
+                o.SecondaryGameSimEvents = o.Events;
+                return o;
+            }
+
             TriggerOnEncounterCardsDealtOnly(_run.CurrentEncounterId, o.Events);
             return o;
         }
@@ -3420,6 +3912,25 @@ public sealed class RunEngine
 
         if (_run.State != ERunState.Encounter)
             return NotAllowed($"当前状态（{_run.State}）不支持刷新商店");
+
+        // 海克斯模式三选一免费刷新通道（绝不被 !StartSelectionDone 或血色黑市误拦）
+        if (_run.IsInHextechSelection)
+        {
+            bool isSandboxFreeHex = _run.IsSandboxRun && _run.CustomRules.SandboxFreeInfiniteReroll;
+            if (!isSandboxFreeHex && _run.HextechRerollsLeft <= 0)
+                return NotAllowed("本阶段海克斯免费刷新次数已用尽");
+
+            if (!isSandboxFreeHex)
+                _run.HextechRerollsLeft--;
+            _run.HextechRerollCountInStage++;
+            int activeStage = Math.Max(1, _run.PendingHextechStage);
+
+            var hexOutcome = new Outcome();
+            hexOutcome.Events.AddRange(_shop.DealHextechAugmentOffer(activeStage, isReroll: true));
+            _run.SetRerollCost(0, hexOutcome.Events, forceEmit: true);
+            return hexOutcome;
+        }
+
         if (!StartSelectionDone)
             return NotAllowed("开局选择阶段不允许刷新");
 
@@ -3643,6 +4154,32 @@ public sealed class RunEngine
             }
         }
 
+        // P1-4：海克斯空货架退场收尾分支（防退出后因 PendingHextechStage 未清零导致死循环重入海克斯选择界面）
+        if (_run.IsInHextechSelection)
+        {
+            _run.HextechStageIndex = Math.Max(_run.HextechStageIndex, Math.Max(1, _run.PendingHextechStage));
+            _run.PendingHextechStage = 0;
+            _run.IsInHextechSelection = false;
+            _run.HextechOfferIds.Clear();
+            _run.HextechRerollsLeft = 0;
+            _run.HextechRerollCountInStage = 0;
+            _run.VisualBindingsRevision++;
+            if (string.IsNullOrEmpty(_run.ActiveReplacementSetId) && string.IsNullOrEmpty(_run.ActiveExpeditionId))
+                ResetBoardOverrideIfNeeded(o.Events);
+            AdvanceAfterSubState(o);
+            return;
+        }
+
+        // 开局串联官方活动退场：强制 0 小时消耗并交由 AdvanceAfterSubState 衔接下一项开局活动 / 海克斯 / Day 1 Choice
+        if (!string.IsNullOrWhiteSpace(_run.ActiveOpeningEventId))
+        {
+            _run.ActiveOpeningEventId = null;
+            if (string.IsNullOrEmpty(_run.ActiveReplacementSetId) && string.IsNullOrEmpty(_run.ActiveExpeditionId))
+                ResetBoardOverrideIfNeeded(o.Events);
+            AdvanceAfterSubState(o);
+            return;
+        }
+
         if (!ShouldProgressHourOnExit(exitingRootId, exitingStepId))
         {
             if (string.IsNullOrEmpty(_run.ActiveReplacementSetId) && string.IsNullOrEmpty(_run.ActiveExpeditionId))
@@ -3742,6 +4279,19 @@ public sealed class RunEngine
             return;
         }
 
+        // 开局串联官方活动队列：以 0 小时消耗逐个弹出执行
+        if (_run.PendingOpeningEventIds.Count > 0 && TryStartNextPendingOpeningEventToEvents(events, splitTarget))
+        {
+            return;
+        }
+
+        // 海克斯强化三选一待触发阶段（Day 1 / Day 4 / Day 7 及无尽追加阶段）：0 小时消耗弹出原生三选一
+        if (_run.PendingHextechStage > 0)
+        {
+            EnterPendingHextechSelectionToEvents(events, splitTarget);
+            return;
+        }
+
         // 优先从 SuspendedStates 弹出恢复原商店/奇遇/Day-start Hour 1 Choice 现场
         if (_run.SuspendedStates.Count > 0)
         {
@@ -3761,6 +4311,9 @@ public sealed class RunEngine
             _run.SelectionsMadeInCurrentContext = restored.SelectionsMadeInCurrentContext;
             _run.CurrentMaxSelections = restored.CurrentMaxSelections;
             _run.PendingEncounterExitXp = restored.PendingEncounterExitXp;
+            _run.CurrentEncounterSeenTemplateIds.Clear();
+            foreach (string seenTplId in restored.CurrentEncounterSeenTemplateIds)
+                _run.CurrentEncounterSeenTemplateIds.Add(seenTplId);
             _run.SelectionSet.Clear();
 
             // D2-P1-04：恢复挂起栈持久化 CurrentBoardId，仅当与弹栈前不同时发射 BoardOverridden
@@ -3801,6 +4354,12 @@ public sealed class RunEngine
             }
 
             string? transitionEncId = ResolveClientTransitionEncounterId(restored.CurrentEncounterId);
+
+            if (restored.State == ERunState.Choice)
+            {
+                // P2 兜底：弹栈回归 Choice 态时清空可能因深层子战斗/战利品路径残留的开局活动标记，避免后续正常商店 0 小时退场
+                _run.ActiveOpeningEventId = null;
+            }
 
             // V13.1 Hour 6 保底（根因 #5）：若恢复目标是 Hour 6 Choice（如在 Hour 6 桌面卖经验道具触发中途升级后返回），
             // 严禁复用已被 GameSimEventCardDisposed 销毁过的旧 pvp_xxxx InstanceId（避免与客户端 DisposedCards 竞态吞卡），
@@ -4150,6 +4709,9 @@ public sealed class RunEngine
         int? endlessGhostSourceDay = (isPvp && !isSymmetricHumanPvp)
             ? (usedPinnedGhost ? (int)_run.Day : _run.PendingPvpGhost?.EffectiveSourceDay)
             : null;
+        IReadOnlyCollection<string>? nonSymP2HextechIds = (isPvp && !isSymmetricHumanPvp)
+            ? HextechAugmentCatalog.ExtractActiveIdsFromSkills(p2Core.Skills)
+            : null;
         var combatModifiers = CombatModifiers.FromRulesAndDay(
             _run.CustomRules,
             (int)_run.Day,
@@ -4158,12 +4720,14 @@ public sealed class RunEngine
             bossRushWave: (int)_run.Day,
             isSymmetricHumanPvp: isSymmetricHumanPvp,
             endlessGhostSourceDay: endlessGhostSourceDay,
-            customMutators: GetEffectiveCustomMutators());
+            customMutators: GetEffectiveCustomMutators(),
+            activeHextechIds: _run.ActiveHextechIds,
+            p2HextechIds: nonSymP2HextechIds);
         bool sandstormEnabled = (encTpl?.SandstormEnabled ?? true) && combatModifiers.SandstormEnabled;
 
-        // P0-22（合流胶水 #4）：自定义模式钩子战前修正回调（异常隔离）
+        // P0-22（合流胶水 #4）：自定义模式钩子战前修正回调（异常隔离；同步 PvP 改在规范 (canonP1, canonP2) 与规范修正器上触发以确保双端严格对称）
         var combatModeHook = ResolveActiveGameModeHook();
-        if (combatModeHook != null)
+        if (combatModeHook != null && !isSymmetricHumanPvp)
         {
             try
             {
@@ -4229,6 +4793,35 @@ public sealed class RunEngine
             reportSimP2 = canonP2;
             var p1ToP2CardIdMap = BuildSymmetricCardIdRemap(canonP1, canonP2);
 
+            // P0-1 + P0-40：锦标赛同步真人 PvP 严格从不可变双端锁板 (canonP1Board, canonP2Board) 构造唯一规范 CombatModifiers，
+            // 确保双方各自海克斯严格绑定到对应的 P1 / P2 侧，无论谁先结算、缓存命中或服务重启重跑，双端模拟结果 100% 镜像对称。
+            var canonP1HexIds = ResolveHextechIdsFromLockedBoard(canonP1Board, canonP1);
+            var canonP2HexIds = ResolveHextechIdsFromLockedBoard(canonP2Board, canonP2);
+            var symmetricCombatModifiers = CombatModifiers.FromRulesAndDay(
+                _run.CustomRules,
+                (int)_run.Day,
+                isBossRush: isBossRush,
+                isPve: false,
+                bossRushWave: (int)_run.Day,
+                isSymmetricHumanPvp: true,
+                endlessGhostSourceDay: null,
+                customMutators: GetEffectiveCustomMutators(),
+                activeHextechIds: canonP1HexIds,
+                p2HextechIds: canonP2HexIds);
+            bool symmetricSandstormEnabled = (encTpl?.SandstormEnabled ?? true) && symmetricCombatModifiers.SandstormEnabled;
+            if (combatModeHook != null)
+            {
+                try
+                {
+                    combatModeHook.OnCombatModifiersBuilt(symmetricCombatModifiers, (int)_run.Day, isPvp: true);
+                    combatModeHook.OnCombatStarting(canonP1, canonP2, ref symmetricSandstormEnabled);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[RunEngine] IGameModeHook({combatModeHook.ModeId}).OnCombat* (symmetric) failed: {ex.Message}");
+                }
+            }
+
             static CombatSim? TryReadCachedCombatSim(byte[]? cachedBytes)
             {
                 if (cachedBytes == null || cachedBytes.Length == 0) return null;
@@ -4255,7 +4848,7 @@ public sealed class RunEngine
 
                 if (prebuiltSymmetricSim != null)
                 {
-                    // 后手命中缓存：使用完全相同的双端不可变锁板 (canonP1, canonP2) + authSeed 跑轻量规范模拟仅提取 permSync / TemporaryTransforms / PostCombatOps，
+                    // 后手命中缓存：使用完全相同的双端不可变锁板 (canonP1, canonP2) + 规范 symmetricCombatModifiers + authSeed 跑轻量规范模拟仅提取 permSync / TemporaryTransforms / PostCombatOps，
                     // 并顺手挂接零分配 CombatMetricsSink 采集每日复盘摘要（严格零二次模拟）
                     bool collectCachedReport = _db != null && !_run.IsSandboxRun && _run.CustomRules.SpecialModeId != ESpecialModeId.SandboxLab;
                     var cachedReportSink = collectCachedReport ? new CombatMetricsSink(trackCardAndEdgeDetails: true) : null;
@@ -4268,8 +4861,8 @@ public sealed class RunEngine
                         recordTimeline: false,
                         recordEvents: false,
                         syncPermanentChanges: false,
-                        modifiers: combatModifiers,
-                        sandstormEnabled: sandstormEnabled,
+                        modifiers: symmetricCombatModifiers,
+                        sandstormEnabled: symmetricSandstormEnabled,
                         mechanicDefinitionsOverride: _modRuntimeContext?.MechanicsById,
                         pipelineInterceptorsOverride: _modRuntimeContext?.PipelineInterceptors,
                         metricsSink: cachedReportSink);
@@ -4278,7 +4871,7 @@ public sealed class RunEngine
                 }
                 else
                 {
-                    // 服务重启 DB 回源缓存为空：按双端不可变锁板 + authSeed + 规范序确定性重跑并精确镜像
+                    // 服务重启 DB 回源缓存为空：按双端不可变锁板 + 规范 symmetricCombatModifiers + authSeed + 规范序确定性重跑并精确镜像
                     result = CombatSimulator.Simulate(
                         _repo,
                         canonP1,
@@ -4288,8 +4881,8 @@ public sealed class RunEngine
                         recordTimeline: true,
                         recordEvents: true,
                         syncPermanentChanges: false,
-                        modifiers: combatModifiers,
-                        sandstormEnabled: sandstormEnabled,
+                        modifiers: symmetricCombatModifiers,
+                        sandstormEnabled: symmetricSandstormEnabled,
                         timelineSampleIntervalMs: CombatSimConverter.FrameStepMs,
                         mechanicDefinitionsOverride: _modRuntimeContext?.MechanicsById,
                         pipelineInterceptorsOverride: _modRuntimeContext?.PipelineInterceptors);
@@ -4320,8 +4913,8 @@ public sealed class RunEngine
                     recordTimeline: true,
                     recordEvents: true,
                     syncPermanentChanges: false,
-                    modifiers: combatModifiers,
-                    sandstormEnabled: sandstormEnabled,
+                    modifiers: symmetricCombatModifiers,
+                    sandstormEnabled: symmetricSandstormEnabled,
                     timelineSampleIntervalMs: CombatSimConverter.FrameStepMs,
                     mechanicDefinitionsOverride: _modRuntimeContext?.MechanicsById,
                     pipelineInterceptorsOverride: _modRuntimeContext?.PipelineInterceptors);
@@ -4741,6 +5334,16 @@ public sealed class RunEngine
 
         // 7b-2. 清除战斗临时状态（Freeze/Slow/Haste/Flying/Heated/Chilled/CombatAdd），并登记战后首帧显式归零下发
         ClearPostCombatTransientStatusAndSync(despawnEvents, o.DirtyCardIds);
+
+        // 7b-3. 海克斯「赏金契约」：每赢得 1 场 PvE 或 PvP 战斗额外发放赏金金币
+        if (win && !isSyncDraw && _run.ActiveHextechIds.Count > 0)
+        {
+            int bountyGold = HextechAugmentCatalog.ResolveSummary(_run.ActiveHextechIds).CombatWinBonusGold;
+            if (bountyGold > 0)
+            {
+                MutatePlayerGold(bountyGold, despawnEvents, trackCustom3OnGain: true);
+            }
+        }
 
         // 7c. 结算胜负、Fates（Scheme A 1-声望 AI Bot 锁血）与本场金币/经验
         // #80 & P1-36：锦标赛达到 Day 25 硬上限（isPvp && Day >= maxAllowedDay）时直接跳过 Fates 复活走安全帽完赛，
@@ -5719,6 +6322,14 @@ public sealed class RunEngine
                 currentEncounterId: _run.CurrentEncounterId,
                 activeEncounterCard: _run.CurrentEncounterCoreCard);
             ApplyOutOfCombatBatch(p1Day, dayBatch, events, syncBoardDiffs: true, xpType: EExperienceType.Hour);
+
+            // 5) 海克斯强化模式跨天节点（Day 4 / Day 7，以及 Day>=11 每 5 天追加彩阶）：登记待触发阶段，零小时消耗弹出三选一
+            if (_run.CustomRules.SpecialModeId == ESpecialModeId.HextechAugments)
+            {
+                int nextStage = HextechAugmentCatalog.ResolveStageForDay((int)_run.Day, allowEndlessExtraStages: true);
+                if (nextStage > _run.HextechStageIndex)
+                    _run.PendingHextechStage = nextStage;
+            }
         }
 
         bool isEnteringPvpHour = !newDay && _run.Hour == (uint)_mode.HoursInADay;
@@ -5780,11 +6391,12 @@ public sealed class RunEngine
             SplitPendingSpawnedBeforeDeal(events, splitTarget);
         }
 
-        // 4. 若小时推进时升级经验足够，先把新小时的 Choice 现场压入 SuspendedStates 再进入 LevelUp，
-        //    确保升级结束后恢复至新小时 Choice；Day 6/9/10 Hour 1 持对应探险门票时直接在 Choice 下发第 4 张探险入口卡。
-        if (_run.PendingLevelUp)
+        // 4. 若小时推进时升级经验足够或到达海克斯阶段节点（Day 4/7），先把新小时的 Choice 现场压入 SuspendedStates 再进入子态，
+        //    确保升级与海克斯全部完成后弹栈恢复至新小时 Choice；Day 6/9/10 Hour 1 持对应探险门票时直接在 Choice 下发第 4 张探险入口卡。
+        if (_run.PendingLevelUp || _run.PendingHextechStage > 0)
         {
-            PushChoiceAndEnterLevelUp(events);
+            PushHourChoiceSnapshot();
+            AdvanceAfterSubStateToEventsCore(events, splitTarget);
             return;
         }
 
@@ -5945,6 +6557,10 @@ public sealed class RunEngine
         {
             var rules = _run.CustomRules;
             double mult = MutatorCatalog.CalculateTotalScoreMultiplier(rules.PresetId, rules.MutatorIds, extraMutators: GetEffectiveCustomMutators());
+            if (_run.ActiveHextechIds.Count > 0)
+            {
+                mult = Math.Max(0.25, Math.Round(mult + HextechAugmentCatalog.ResolveSummary(_run.ActiveHextechIds).ScoreMultiplierDelta, 2));
+            }
             int dayReached = (int)_run.Day;
             int victories = (int)_run.Victories;
             int defeats = (int)_run.Defeats;
@@ -5955,6 +6571,7 @@ public sealed class RunEngine
                 ESpecialModeId.EndlessTower => dayReached * 150 + victories * 100 + prestigeRem * 10,
                 ESpecialModeId.BossRush => _run.BossRushWavesCleared * 220 + victories * 100 + prestigeRem * 15 + (isVictory ? 500 : 0),
                 ESpecialModeId.DailyChallenge => victories * 200 + prestigeRem * 25 + Math.Max(0, 15 - dayReached) * 20 + (isVictory ? 300 : 0),
+                ESpecialModeId.HextechAugments => victories * 190 + dayReached * 35 + prestigeRem * 15 + _run.ActiveHextechIds.Count * 40 + (isVictory ? 280 : 0),
                 _ => victories * 180 + dayReached * 30 + prestigeRem * 15 + (isVictory ? 250 : 0),
             };
             int finalScore = Math.Max(0, (int)Math.Round(rawScore * mult));
@@ -5969,6 +6586,7 @@ public sealed class RunEngine
                     ESpecialModeId.MutatorChallenge => "mutator",
                     ESpecialModeId.DailyChallenge => "daily",
                     ESpecialModeId.BossRush => "boss_rush",
+                    ESpecialModeId.HextechAugments => "hextech",
                     _ => rules.PresetId == EGameModePreset.PureOfficial ? "standard" : rules.PresetId.ToString().ToLowerInvariant(),
                 };
             string seasonOrDateKey = modeKey switch
@@ -5995,7 +6613,10 @@ public sealed class RunEngine
                 .ToList();
             string boardJson = JsonSerializer.Serialize(boardSummary);
 
-            if (!isConceded || victories >= 4 || rules.SpecialModeId == ESpecialModeId.EndlessTower || modeKey == "tournament")
+            // P1-7：非锦标赛单人局开启固定对手剧本（FixedLineup）或叠加免费开局官方活动 / 多次搭档传送门时，禁止写入正式公平排行榜
+            // （锦标赛按房间统一规则入 tournament 榜；单人生涯统计与宝箱进度不受影响）
+            bool skipOfficialLeaderboard = !IsTournamentRun() && rules.ShouldSkipOfficialLeaderboard;
+            if (!skipOfficialLeaderboard && (!isConceded || victories >= 4 || rules.SpecialModeId == ESpecialModeId.EndlessTower || modeKey == "tournament"))
             {
                 _socialSink.RecordRunLeaderboard(new RunLeaderboardSubmission(
                     ModeKey: modeKey,
@@ -6831,9 +7452,16 @@ public sealed class RunEngine
         return list;
     }
 
-    /// <summary>将原版卡 ID 或 Mod 自定义卡 ID 安全映射为客户端白名单内的合法 Guid。</summary>
+    /// <summary>将原版卡 ID、内置系统海克斯卡（sys_hextech:*）或 Mod 自定义卡 ID 安全映射为客户端白名单内的合法 Guid。</summary>
     private Guid ResolveSafeWireGuid(string? templateId, ECardType fallbackType)
     {
+        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(templateId, out var hexId) &&
+            HextechAugmentCatalog.TryGet(hexId) is { } hexMeta &&
+            Guid.TryParse(hexMeta.BaseVisualTemplateId, out var hexGuid) &&
+            hexGuid != Guid.Empty)
+        {
+            return hexGuid;
+        }
         string safe = _pool.ResolveSafeWireTemplateId(templateId);
         if (Guid.TryParse(safe, out var g) && g != Guid.Empty)
             return g;
@@ -7239,6 +7867,8 @@ public sealed class RunEngine
             snapshot.ActiveShelfDiscounts[kv.Key] = kv.Value;
         foreach (var kv in _run.ActiveShelfOriginalPrices)
             snapshot.ActiveShelfOriginalPrices[kv.Key] = kv.Value;
+        if (_run.CurrentEncounterSeenTemplateIds.Count > 0)
+            snapshot.CurrentEncounterSeenTemplateIds.AddRange(_run.CurrentEncounterSeenTemplateIds);
         foreach (var page in _run.MonsterLootPages)
             snapshot.MonsterLootPages.Add(new List<RunState.MonsterLootPageItemState>(page));
 
@@ -7346,7 +7976,7 @@ public sealed class RunEngine
             if (hasInitBaseSnap)
             {
                 string attrKey = pa.ToString();
-                double effBefore = initBaseSnap!.EffectiveAttributes.GetValueOrDefault(attrKey, ps.GetAttribute(attrKey));
+                double effBefore = initBaseSnap!.EffectiveAttributes.GetValueOrDefault(attrKey, 0.0);
                 double effAfter = ps.GetAttribute(attrKey);
                 if (Math.Abs(effAfter - effBefore) > 1e-6)
                 {
@@ -8456,6 +9086,8 @@ public sealed class RunEngine
             _run.ExclusionSet.Clear();
             foreach (string exId in ps.ExclusionSet)
                 _run.ExclusionSet.Add(exId);
+            if (_run.CustomRules?.AllowMultiplePartnerPortals == true)
+                _run.ExclusionSet.Remove(OfficialStartingEventCatalog.PartnerPortalCardId);
             _run.ExclusionSetInitialized = true;
         }
     }
@@ -8924,22 +9556,9 @@ public sealed class RunEngine
             if (entry.CoreCard == null) continue;
 
             var core = entry.CoreCard;
-            core.FreezeMs = 0;
-            core.SlowMs = 0;
-            core.HasteMs = 0;
-            core.IsFlying = false;
-            core.IsDisabled = false;
-            core.IsDestroyed = false;
-            core.Heated = false;
-            core.Chilled = false;
-            core.CooldownProgressMs = 0;
-            core.TimesFiredThisFight = 0;
-            core.CombatAdd.Clear();
-            core.CombatMult.Clear();
-            core.CombatZeroMultCount.Clear();
-            core.CombatTags.Clear();
-            core.CombatCustomFlags.Clear();
-            core.CombatCustomCounters.Clear();
+            // T4 完整清理：调用 CardInstance.ResetForCombat 一次性清零 CombatAdd / CombatMult / CombatAdditiveMult /
+            // CombatZeroMultCount / CombatTags / CombatRemovedTags / EffectiveCombatWidthCap / 定时战斗修饰与全部战中状态
+            core.ResetForCombat(_repo);
             core.TransformedFromInstanceId = null;
         }
 
@@ -9420,8 +10039,13 @@ public sealed class RunEngine
                 {
                     foreach (string id in node.Ids)
                     {
-                        if (!string.IsNullOrWhiteSpace(id))
-                            _run.ExclusionSet.Add(id);
+                        if (string.IsNullOrWhiteSpace(id)) continue;
+                        if (_run.CustomRules?.AllowMultiplePartnerPortals == true &&
+                            string.Equals(id, OfficialStartingEventCatalog.PartnerPortalCardId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        _run.ExclusionSet.Add(id);
                     }
                 }
                 break;
@@ -9601,7 +10225,36 @@ public sealed class RunEngine
             Victories: _run.Victories,
             Gold: Math.Max(0, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0)),
             Income: Math.Max(0, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, _run.CustomRules?.StartingIncome ?? GameDefaults.StartingIncome)),
-            RunSnapshotJson: RunSnapshotSerializer.Serialize(_run, extraMutators: GetEffectiveCustomMutators()));
+            RunSnapshotJson: RunSnapshotSerializer.Serialize(_run, extraMutators: GetEffectiveCustomMutators()),
+            ActiveHextechIds: _run.ActiveHextechIds.Count > 0 ? _run.ActiveHextechIds.ToArray() : null);
+    }
+
+    /// <summary>
+    /// 从锁定盘面快照提取玩家激活的海克斯 ID 列表：优先读取持久化字段 <see cref="LockedPvpBoard.ActiveHextechIds"/>，
+    /// 若为旧版锁板（null）则自动回退扫描已重建盘面中的虚拟海克斯技能与 RunSnapshotJson，确保 100% 向后兼容。
+    /// </summary>
+    private IReadOnlyList<string> ResolveHextechIdsFromLockedBoard(LockedPvpBoard board, PlayerState? builtPlayerState)
+    {
+        if (board.ActiveHextechIds is { Count: > 0 })
+            return board.ActiveHextechIds;
+
+        var fromSkills = HextechAugmentCatalog.ExtractActiveIdsFromSkills(builtPlayerState?.Skills);
+        if (fromSkills.Count > 0)
+            return fromSkills;
+
+        if (!string.IsNullOrWhiteSpace(board.RunSnapshotJson))
+        {
+            try
+            {
+                if (RunSnapshotSerializer.TryDeserialize(board.RunSnapshotJson, _repo, out var restoredRun, out _, extraMutators: GetEffectiveCustomMutators())
+                    && restoredRun is { ActiveHextechIds.Count: > 0 })
+                {
+                    return restoredRun.ActiveHextechIds.ToArray();
+                }
+            }
+            catch { }
+        }
+        return Array.Empty<string>();
     }
 
     private PlayerState BuildPlayerStateFromLockedBoard(
@@ -10402,15 +11055,15 @@ public sealed class RunEngine
             }
         }
 
+        var aiExistingSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var existing in p2Core.Skills)
+        {
+            if (!string.IsNullOrWhiteSpace(existing?.Template?.Id))
+                aiExistingSkillIds.Add(existing.Template.Id);
+        }
+
         if (rules.StartingSkills is { Count: > 0 })
         {
-            var aiExistingSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var existing in p2Core.Skills)
-            {
-                if (!string.IsNullOrWhiteSpace(existing?.Template?.Id))
-                    aiExistingSkillIds.Add(existing.Template.Id);
-            }
-
             int skillSeq = 0;
             foreach (var spec in rules.StartingSkills)
             {
@@ -10423,6 +11076,31 @@ public sealed class RunEngine
                 if (MonsterPool.IsBlockedDebugOrBlankArtSkill(ci.Template))
                     continue;
                 aiExistingSkillIds.Add(ci.Template.Id);
+                p2Core.Skills.Add(ci);
+                mutated = true;
+            }
+        }
+
+        // P2-3：同步房间规则中技能型开局官方活动（如地下反抗军 / 安尼克西亚破坏者），保证锦标赛人机对抗双方开局活动技能对称
+        if (rules.StartingOfficialEventIds is { Count: > 0 })
+        {
+            int evSkillSeq = 0;
+            foreach (string rawEventId in rules.StartingOfficialEventIds)
+            {
+                var evMeta = OfficialStartingEventCatalog.TryResolve(rawEventId);
+                if (evMeta == null
+                    || !string.Equals(evMeta.GrantType, "skill", StringComparison.OrdinalIgnoreCase)
+                    || string.IsNullOrWhiteSpace(evMeta.CardId))
+                    continue;
+                if (!aiExistingSkillIds.Add(evMeta.CardId))
+                    continue;
+                var evTpl = _repo.GetCard(evMeta.CardId);
+                if (evTpl == null || !string.Equals(evTpl.Type, "Skill", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (MonsterPool.IsBlockedDebugOrBlankArtSkill(evTpl))
+                    continue;
+                var tier = ShopEngine.ToCoreTier(ShopEngine.ParseTier(evTpl.StartingTier));
+                var ci = new CardInstance(evTpl, tier, null, $"ai_evskl_{evSkillSeq++}");
                 p2Core.Skills.Add(ci);
                 mutated = true;
             }

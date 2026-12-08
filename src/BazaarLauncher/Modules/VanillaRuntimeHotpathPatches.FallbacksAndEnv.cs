@@ -1576,6 +1576,7 @@ public static partial class VanillaRuntimeHotpathPatches
     {
         try
         {
+            NotifyReplayCombatSimulateEnded();
             ClearCombatSimHandlerTransientDicts(__instance);
             ClearAllEmitterProjectileDelegates();
         }
@@ -1657,8 +1658,39 @@ public static partial class VanillaRuntimeHotpathPatches
             if (!go) continue;
             Projectile proj = go.GetComponent<Projectile>();
             if (proj == null) continue;
-            s_projImpactField(proj) = null;
-            s_projEndField(proj) = null;
+
+            // #133 P0：仅剔除 Target is AbilityVFX 的委托，完整保留 SoundProjectile 等受击音效监听，避免第 2 场战斗起受击音效永久丢失
+            RemoveAbilityVfxDelegatesOnly(ref s_projImpactField(proj));
+            RemoveAbilityVfxDelegatesOnly(ref s_projEndField(proj));
+        }
+    }
+
+    private static void RemoveAbilityVfxDelegatesOnly(ref Action multicast)
+    {
+        Action cur = multicast;
+        if (cur == null) return;
+
+        // 单播快路径（零数组分配）
+        if (cur.Target is AbilityVFX && cur.GetInvocationList().Length == 1)
+        {
+            multicast = null;
+            return;
+        }
+
+        Delegate[] list = cur.GetInvocationList();
+        Action updated = cur;
+        bool changed = false;
+        for (int i = 0; i < list.Length; i++)
+        {
+            if (list[i] != null && list[i].Target is AbilityVFX)
+            {
+                updated = (Action)Delegate.Remove(updated, list[i]);
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            multicast = updated;
         }
     }
 
@@ -1691,7 +1723,7 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
-    private static void VoPlayerPlayVoLeakGuardPrefix(VOPlayer __instance, out EventInstance __state)
+    private static bool VoPlayerPlayVoLeakGuardPrefix(VOPlayer __instance, bool isHero, out EventInstance __state)
     {
         __state = default;
         try
@@ -1700,11 +1732,18 @@ public static partial class VanillaRuntimeHotpathPatches
             {
                 __state = s_voDialogueEventField(__instance);
             }
+
+            // #133 P0-3：已预载就绪时原地晋升避免 CardAudio.LoadVOBank 重复键 LogError；战斗中未就绪时转后台异步并跳过本句，绝不主线程 WaitForCompletion()
+            if (TryPreventSyncVoLoadInCombat(__instance, isHero))
+            {
+                return false;
+            }
         }
         catch (Exception ex)
         {
             LogHookErrorThrottled(nameof(VoPlayerPlayVoLeakGuardPrefix), ex);
         }
+        return true;
     }
 
     private static void VoPlayerPlayVoLeakGuardPostfix(VOPlayer __instance, EventInstance __state)

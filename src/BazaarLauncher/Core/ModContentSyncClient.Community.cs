@@ -117,6 +117,8 @@ internal sealed partial class ModContentSyncClient
             _lastModSetHash = string.Empty;
             _lastOverlaySha256 = string.Empty;
             _lastVisualBindingsRev = string.Empty;
+            _lastRequestedRev = string.Empty;
+            _pendingObservedRev = string.Empty;
             _lastSyncedRoomModKey = string.Empty;
         }
         TriggerFullSyncInBackground(forceDownload: false);
@@ -152,7 +154,9 @@ internal sealed partial class ModContentSyncClient
         {
             DisposeHandlesLocked(_syncedVisualHandles);
             DisposeHandlesLocked(_syncedActiveBindingHandles);
+            DisposeHandlesLocked(_syncedSystemActiveBindingHandles);
             DisposeHandlesLocked(_syncedReplayBindingHandles);
+            DisposeHandlesLocked(_syncedSystemReplayBindingHandles);
             DisposeHandlesLocked(_syncedRoomBundleVisualHandles);
             DisposeHandlesLocked(_syncedRoomBundleTextHandles);
             DisposeHandlesLocked(_syncedCardTextHandles);
@@ -161,9 +165,14 @@ internal sealed partial class ModContentSyncClient
             _globalDonorTemplateIds.Clear();
             _roomDonorTemplateIds.Clear();
             _activeDonorTemplateIds.Clear();
+            _activeSystemDonorTemplateIds.Clear();
             RebuildDonorTemplateIdsLocked();
             _lastSyncedRoomModKey = string.Empty;
             _lastVisualBindingsRev = string.Empty;
+            _lastRequestedRev = string.Empty;
+            _pendingObservedRev = string.Empty;
+            _lastAppliedManifestSignature = string.Empty;
+            _lastAppliedActiveSignature = string.Empty;
         }
         NotifyVisualAndLocaleChanged("clear-server-mods");
     }

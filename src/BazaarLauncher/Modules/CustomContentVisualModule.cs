@@ -105,6 +105,11 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     private static Type _previewSkillType;
     private static Type _previewEncounterType;
     private static Type _encounterControllerType;
+    private static Type _rewardControllerType;
+    private static FieldInfo _rewardIconRendererField;
+    private static FieldInfo _rewardInstancedMaterialField;
+    private static PropertyInfo _rewardCardDataProp;
+    private static Func<object, object> _getRewardCardData;
     private static Type _skillControllerType;
     private static Type _skillProxyRendererType;
     private static MethodInfo _skillUpdateIconMethod;
@@ -682,6 +687,22 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                         }
                         TryApplySkillVisual(host, ag, ag.Epoch, triggerSyncIfMissing: false);
                     }
+                    else if (_rewardControllerType != null && _rewardControllerType.IsInstanceOfType(host))
+                    {
+                        object liveCard = _getRewardCardData != null
+                            ? _getRewardCardData(host)
+                            : _rewardCardDataProp?.GetValue(host);
+                        if (liveCard != null)
+                        {
+                            var liveQuery = BuildQueryFromCard(liveCard, CardVisualTarget.EncounterPortrait);
+                            if (!ag.MatchesQuery(in liveQuery))
+                            {
+                                ag.BoundCardObj = liveCard;
+                                ag.SetContext(liveQuery);
+                            }
+                        }
+                        TryApplyRewardVisual(host, ag, ag.Epoch, triggerSyncIfMissing: false);
+                    }
                     else if (ag.LastQuery.Target == CardVisualTarget.EncounterPortrait)
                     {
                         TryApplyEncounterVisual(host, ag, ag.Epoch, triggerSyncIfMissing: false);
@@ -730,6 +751,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             // P1-01：同步扫描全场景 SkillProxyRenderer 与 SkillController（含非激活对象），彻底消除开局预设与重连后技能贴图遗漏
             ReapplyMissingSkillAgentsOnMainThread(_skillProxyRendererType, visited);
             ReapplyMissingSkillAgentsOnMainThread(_skillControllerType, visited);
+            // Bug 8：同步扫描全场景 RewardController（ECardType.EncounterStep 奇遇选项球），确保 active-bindings 异步回包后补刷步骤自定义贴图
+            ReapplyMissingRewardAgentsOnMainThread(visited);
         }
         catch (Exception ex)
         {
@@ -773,6 +796,41 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             {
                 TryApplySkillVisual(skillComp, ag, ag.Epoch, triggerSyncIfMissing: false);
             }
+        }
+    }
+
+    /// <summary>Bug 8：兜底扫描全场景 RewardController（EncounterStep 步骤球），补刷自定义图标并登记代理。</summary>
+    private void ReapplyMissingRewardAgentsOnMainThread(HashSet<int> visited)
+    {
+        if (_rewardControllerType == null) return;
+        var rewardObjs = UnityEngine.Object.FindObjectsByType(
+            _rewardControllerType,
+            FindObjectsInactive.Include,
+            FindObjectsSortMode.None);
+        if (rewardObjs == null) return;
+
+        for (int i = 0; i < rewardObjs.Length; i++)
+        {
+            if (rewardObjs[i] is not Component rewardComp || rewardComp == null) continue;
+            if (!visited.Add(rewardComp.GetInstanceID())) continue;
+
+            object liveCard = _getRewardCardData != null
+                ? _getRewardCardData(rewardComp)
+                : _rewardCardDataProp?.GetValue(rewardComp);
+            if (liveCard == null) continue;
+
+            var q = BuildQueryFromCard(liveCard, CardVisualTarget.EncounterPortrait);
+            bool hasVisual = TryResolveVisual(in q, out _);
+            if (!hasVisual) continue;
+
+            var ag = GetOrAddAgent(rewardComp);
+            ag.HostController = rewardComp;
+            ag.BoundCardObj = liveCard;
+            if (!ag.HasContext || !ag.MatchesQuery(in q))
+            {
+                ag.SetContext(q);
+            }
+            TryApplyRewardVisual(rewardComp, ag, ag.Epoch, triggerSyncIfMissing: false);
         }
     }
 
@@ -1098,6 +1156,37 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 prefix: AccessTools.Method(typeof(CustomContentVisualModule), nameof(EncounterControllerCleanupPrefix)),
                 optional: true,
                 label: "Visual.P4.EncounterController.Cleanup");
+        }
+
+        // 通路 4b（Bug 8 根治）：奇遇选项步骤球 (RewardController / ECardType.EncounterStep)
+        var rewardCtrl = GameInspector.FindTypeSafe("RewardController", "TheBazaar.RewardController");
+        if (rewardCtrl != null)
+        {
+            _rewardControllerType = rewardCtrl;
+            _rewardIconRendererField = AccessTools.Field(rewardCtrl, "iconRenderer");
+            _rewardInstancedMaterialField = AccessTools.Field(rewardCtrl, "instancedMaterial");
+            _rewardCardDataProp = AccessTools.Property(rewardCtrl, "CardData");
+            _getRewardCardData = CompilePropertyGetter(_rewardCardDataProp);
+
+            var cardTypeForReward = GameInspector.FindTypeSafe("BazaarGameClient.Domain.Models.Cards.Card");
+            MethodInfo rewardSetupMethod = cardTypeForReward != null
+                ? AccessTools.Method(rewardCtrl, "Setup", new[] { typeof(string), cardTypeForReward })
+                : AccessTools.Method(rewardCtrl, "Setup");
+            if (rewardSetupMethod != null)
+            {
+                patcher.TryPatchMethod(
+                    rewardSetupMethod,
+                    postfix: AccessTools.Method(typeof(CustomContentVisualModule), nameof(RewardControllerSetupPostfix)),
+                    optional: true,
+                    label: "Visual.P4b.RewardController.Setup");
+            }
+
+            patcher.TryPatch(
+                rewardCtrl,
+                "Cleanup",
+                prefix: AccessTools.Method(typeof(CustomContentVisualModule), nameof(RewardControllerCleanupPrefix)),
+                optional: true,
+                label: "Visual.P4b.RewardController.Cleanup");
         }
     }
 
@@ -3129,6 +3218,139 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         }
     }
 
+    // ── 通路 4b 回调：奇遇步骤球（RewardController / ECardType.EncounterStep，Bug 8 根治）──
+
+    private static void RewardControllerSetupPostfix(Component __instance, object __1, Task __result)
+    {
+        try
+        {
+            if (__instance == null || Instance == null) return;
+            object cardObj = __1
+                ?? (_getRewardCardData != null ? _getRewardCardData(__instance) : _rewardCardDataProp?.GetValue(__instance));
+            if (cardObj == null) return;
+            ScheduleRewardVisual(__instance, cardObj, __result);
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(RewardControllerSetupPostfix), ex);
+        }
+    }
+
+    private static void RewardControllerCleanupPrefix(Component __instance)
+    {
+        try
+        {
+            if (__instance == null) return;
+            var agent = __instance.GetComponent<CardVisualOverrideAgent>();
+            if (agent != null)
+            {
+                RestoreOriginalRewardVisual(__instance, agent);
+                agent.ClearContext();
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(RewardControllerCleanupPrefix), ex);
+        }
+    }
+
+    private static void ScheduleRewardVisual(Component rewardComp, object cardObj, Task pendingTask)
+    {
+        var agent = GetOrAddAgent(rewardComp);
+        agent.HostController = rewardComp;
+        agent.BoundCardObj = cardObj;
+        var rewardQuery = BuildQueryFromCard(cardObj, CardVisualTarget.EncounterPortrait);
+        if (!agent.HasContext || !agent.MatchesQuery(in rewardQuery))
+        {
+            agent.SetContext(rewardQuery);
+        }
+        uint epoch = agent.Epoch;
+
+        // 同步立即探测一次：即使原生 Addressables 纹理尚未加载完毕，也能立刻触发 NotifyUnboundInstanceSeen 补拉步骤卡文案与贴图绑定
+        TryApplyRewardVisual(rewardComp, agent, epoch, triggerSyncIfMissing: true);
+
+        // 原生 RewardController.Setup 为 async Task，会在加载完原版 artKey 后覆写 _MainTex；
+        // 任务完成后回到主线程再补刷一次，确保自定义步骤卡图不被原版纹理覆盖
+        if (pendingTask != null && !pendingTask.IsCompleted)
+        {
+            _ = pendingTask.ContinueWith(
+                _ => MainThreadDispatcher.Enqueue(() => TryApplyRewardVisual(rewardComp, agent, epoch, triggerSyncIfMissing: true)),
+                TaskScheduler.Default);
+        }
+    }
+
+    private static void RestoreOriginalRewardVisual(Component rewardComp, CardVisualOverrideAgent agent)
+    {
+        Material mat = rewardComp != null ? _rewardInstancedMaterialField?.GetValue(rewardComp) as Material : null;
+        agent?.RestoreOriginalMaterialIfApplied(mat);
+    }
+
+    private static void TryApplyRewardVisual(Component rewardComp, CardVisualOverrideAgent agent, uint epoch, bool triggerSyncIfMissing)
+    {
+        try
+        {
+            if (rewardComp == null || agent == null || agent.Epoch != epoch || Instance == null) return;
+
+            var rewardQuery = agent.LastQuery;
+            if (Instance.TryResolveVisual(in rewardQuery, out var binding)
+                && binding != null
+                && !string.IsNullOrEmpty(binding.LocalImagePath))
+            {
+                CardTextureCache.Instance.AcquireTextureAsync(binding.LocalImagePath, binding.ContentSha256, incomingLease =>
+                {
+                    TextureLease<CardTextureCache.CacheEntry> lease = incomingLease;
+                    try
+                    {
+                        if (lease == null || lease.Asset == null || lease.Asset.Texture == null)
+                        {
+                            BareClientAuditRuntime.NotifyCardArtLoadFailure("CustomContentVisualModule.RewardStep", binding.LocalImagePath, "texture_lease_null", binding.CustomCardId ?? binding.TemplateId);
+                            return;
+                        }
+                        if (rewardComp == null || agent == null || agent.Epoch != epoch) return;
+
+                        Material mat = _rewardInstancedMaterialField?.GetValue(rewardComp) as Material;
+                        if (mat == null && _rewardIconRendererField?.GetValue(rewardComp) is Renderer iconRenderer && iconRenderer != null)
+                        {
+                            mat = iconRenderer.material;
+                            if (mat != null)
+                            {
+                                _rewardInstancedMaterialField?.SetValue(rewardComp, mat);
+                            }
+                        }
+                        if (mat == null) return;
+
+                        agent.EnsureOriginalMaterialSnapshot(mat);
+                        if (mat.HasProperty(MainTexPropId)) mat.SetTexture(MainTexPropId, lease.Asset.Texture);
+                        if (mat.HasProperty(BaseMapPropId)) mat.SetTexture(BaseMapPropId, lease.Asset.Texture);
+                        else mat.mainTexture = lease.Asset.Texture;
+
+                        agent.MarkApplied(mat.GetInstanceID(), binding.LocalImagePath);
+                        agent.TakePrimaryLease(ref lease);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogHookErrorThrottled("TryApplyRewardVisual.Callback", ex);
+                    }
+                    finally
+                    {
+                        lease?.Dispose();
+                    }
+                });
+                return;
+            }
+
+            RestoreOriginalRewardVisual(rewardComp, agent);
+            if (triggerSyncIfMissing && !string.IsNullOrEmpty(rewardQuery.InstanceId))
+            {
+                ModContentSyncClient.Instance?.NotifyUnboundInstanceSeen(rewardQuery.InstanceId, rewardQuery.TemplateId);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(TryApplyRewardVisual), ex);
+        }
+    }
+
     // ── 辅助工具与防异步竞态代理组件 ─────────────────────────────────────────
 
     private static void LogHookErrorThrottled(string hookName, Exception ex)
@@ -3751,6 +3973,10 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 if (_encounterControllerType != null && _encounterControllerType.IsInstanceOfType(HostController))
                 {
                     RestoreOriginalEncounterVisuals(HostController);
+                }
+                if (_rewardControllerType != null && _rewardControllerType.IsInstanceOfType(HostController))
+                {
+                    RestoreOriginalRewardVisual(HostController, this);
                 }
             }
             RestoreOriginalSkillTextureIfApplied();

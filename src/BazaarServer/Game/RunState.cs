@@ -43,6 +43,8 @@ public sealed class SuspendedStateSnapshot
     public int MonsterLootPageIndex { get; set; }
     /// <summary>P1-32：挂起时刻母遭遇暂存的退出奖励经验，弹栈时无损还原。</summary>
     public int PendingEncounterExitXp { get; set; }
+    /// <summary>Bug 2：挂起时刻当前商店/遭遇本次访问累计已展示过的模板 ID 集合，弹栈时无损保留。</summary>
+    public List<string> CurrentEncounterSeenTemplateIds { get; } = new();
     /// <summary>挂起时刻留在货架上的候选卡牌条目（供内存恢复重放时无损放回 RunState.Cards 并重发 CardDealt）。</summary>
     public List<RunState.CardEntry> SuspendedCards { get; } = new();
 }
@@ -181,6 +183,8 @@ public sealed class RunState
     public bool FreeFirstShopRerollPending { get; set; }
     public uint RerollsRemaining { get; set; } = 3;
     public List<string> SelectionSet { get; set; } = new();
+    /// <summary>Bug 2：当前商店/遭遇单次访问期间累计已展示过的逻辑模板 ID（含刷新前未买与已买商品；进新遭遇/离店清货架时重置，重连持久化）。</summary>
+    public HashSet<string> CurrentEncounterSeenTemplateIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     public TSelectionContextRules SelectionRules { get; set; } = new()
     {
@@ -194,6 +198,33 @@ public sealed class RunState
 
     /// <summary>待消费的升级奖励次数（支持单次连升多级逐级发放，以及在遭遇战内延后至退场结算）。</summary>
     public int PendingLevelUps { get; set; }
+
+    /// <summary>开局官方活动串联待执行队列（Day 1 以 0 小时消耗按序逐个弹出，断线持久化）。</summary>
+    public List<string> PendingOpeningEventIds { get; } = new();
+
+    /// <summary>当前正在执行的开局官方活动 ID（用于精确追踪与状态展示）。</summary>
+    public string? ActiveOpeningEventId { get; set; }
+
+    /// <summary>本局已选中的海克斯强化 ID 列表（按选择顺序持久化，供战斗/商店/状态接口消费）。</summary>
+    public List<string> ActiveHextechIds { get; } = new();
+
+    /// <summary>本局已完成的海克斯三选一阶段计数（0=未完成任何阶段，1=完成 Day 1，2=完成 Day 4，3=完成 Day 7...）。</summary>
+    public int HextechStageIndex { get; set; }
+
+    /// <summary>当前待执行/正在执行的海克斯阶段编号（0=无待执行阶段，1/2/3/...=对应阶段）。</summary>
+    public int PendingHextechStage { get; set; }
+
+    /// <summary>当前海克斯三选一货架展示的 3 个海克斯 ID（用于免费刷新避重与断线重连恢复）。</summary>
+    public List<string> HextechOfferIds { get; } = new();
+
+    /// <summary>当前海克斯阶段剩余的免费刷新次数。</summary>
+    public int HextechRerollsLeft { get; set; }
+
+    /// <summary>当前海克斯阶段已执行的刷新次数（用于基于 MasterSeed 的确定性随机流派生）。</summary>
+    public int HextechRerollCountInStage { get; set; }
+
+    /// <summary>当前是否正处于海克斯三选一交互界面。</summary>
+    public bool IsInHextechSelection { get; set; }
 
     /// <summary>Wave 4A #1：Hour 5→6 推进因触发升级而暂缓切至 HoursInADay，待全部连升结束后再推进至 Hour 6 PvP。</summary>
     public bool PendingAdvanceHourAfterLevelUp { get; set; }
@@ -467,7 +498,17 @@ public sealed class RunState
     {
         ArgumentNullException.ThrowIfNull(ps);
         var effSnap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-        foreach (var k in ps.Attributes.Keys)
+        var snapKeys = new HashSet<string>(ps.Attributes.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (var k in ps.HourAdd.Keys) snapKeys.Add(k);
+        foreach (var k in ps.HourMult.Keys) snapKeys.Add(k);
+        foreach (var k in ps.HourAdditiveMult.Keys) snapKeys.Add(k);
+        foreach (var k in ps.DayAdd.Keys) snapKeys.Add(k);
+        foreach (var k in ps.DayMult.Keys) snapKeys.Add(k);
+        foreach (var k in ps.DayAdditiveMult.Keys) snapKeys.Add(k);
+        foreach (var k in ps.AuraAdd.Keys) snapKeys.Add(k);
+        foreach (var k in ps.AuraMult.Keys) snapKeys.Add(k);
+        foreach (var k in ps.AuraAdditiveMult.Keys) snapKeys.Add(k);
+        foreach (var k in snapKeys)
             effSnap[k] = ps.GetAttribute(k);
         CoreBuildBaseSnapshots.AddOrUpdate(ps, new CoreBuildAttributeSnapshot(
             new Dictionary<string, double>(ps.Attributes, StringComparer.OrdinalIgnoreCase),
@@ -777,14 +818,21 @@ public sealed class RunState
         return eff;
     }
 
-    /// <summary>按当前已落盘的永久基础值与 9 张修饰层正向重算指定玩家属性的展示值（不动 BasePlayerAttributes）。</summary>
+    /// <summary>按当前已落盘的永久基础值与 9 张修饰层正向重算指定玩家属性的展示值（缺省基底初始化为当前无修饰基值，绝不烘焙修饰层）。</summary>
     public int RecomputeDerivedPlayerAttribute(EPlayerAttributeType attr)
     {
         SyncExternalPlayerAttributeMutationIfNeeded(attr);
         string key = attr.ToString();
-        double curBase = BasePlayerAttributes.TryGetValue(key, out double b) && double.IsFinite(b)
-            ? b
-            : PlayerAttributes.GetValueOrDefault(attr, 0);
+        double curBase;
+        if (BasePlayerAttributes.TryGetValue(key, out double b) && double.IsFinite(b))
+        {
+            curBase = b;
+        }
+        else
+        {
+            curBase = PlayerAttributes.GetValueOrDefault(attr, 0);
+            BasePlayerAttributes[key] = curBase;
+        }
         int eff = ComputeDerivedPlayerAttribute(attr, curBase);
         PlayerAttributes[attr] = eff;
         LastDerivedPlayerAttributes[attr] = eff;

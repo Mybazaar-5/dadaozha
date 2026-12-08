@@ -5,9 +5,15 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.TempoNet.Models;
 using BazaarLauncher.Core;
 using HarmonyLib;
+using TheBazaar;
+using TheBazaar.Assets.Scripts.ScriptableObjectsScripts;
+using TheBazaar.Collection;
 using UnityEngine;
+using UnityEngine.AddressableAssets;
+using UnityEngine.ResourceManagement.AsyncOperations;
 
 namespace BazaarLauncher;
 
@@ -26,12 +32,18 @@ internal static class Unlocker
     private static readonly object _lazySync = new();
     private static readonly HashSet<string> _lazyOnDemandLoading = new(StringComparer.OrdinalIgnoreCase);
     private static readonly List<object> _trackedAddressableHandles = new();
+    private static readonly Dictionary<string, AsyncOperationHandle<SkinAssetDataSO>> _pinnedHeroSkinHandles = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> _loggedHeroSkinFallbackKeys = new(StringComparer.OrdinalIgnoreCase);
     private static FieldInfo _cmIsLoadingField;
     private static FieldInfo _cmLoadCtsField;
     private static FieldInfo _cmSaleMapField;
     private static FieldInfo _cmUnavailableField;
+    private static FieldInfo _cmOwnedIdsField;
     private static MethodInfo _cmRebuildEquippedMethod;
     private static MethodInfo _cmLoadItemAsyncMethod;
+    private static MethodInfo _cmGetCollectibleItemIdMethod;
+    private static FieldInfo _saleItemAssetDataField;
+    private static PropertyInfo _saleItemAssetDataProp;
 
     private static readonly string[] Hero8SoAddressablesKeys =
     {
@@ -236,8 +248,13 @@ internal static class Unlocker
         _cmLoadCtsField = AccessTools.Field(cmType, "_collectionLoadCts");
         _cmSaleMapField = AccessTools.Field(cmType, "_guidSaleItemMap");
         _cmUnavailableField = AccessTools.Field(cmType, "_unavailableItemIds");
+        _cmOwnedIdsField = AccessTools.Field(cmType, "_ownedItemIds");
         _cmRebuildEquippedMethod = AccessTools.Method(cmType, "RebuildEquippedCards");
         _cmLoadItemAsyncMethod = AccessTools.Method(cmType, "LoadCollectionItemAsync", new[] { typeof(string), typeof(CancellationToken) });
+        _cmGetCollectibleItemIdMethod = AccessTools.Method(cmType, "GetCollectibleItemId", new[] { typeof(string) });
+        // 原版 BazaarSaleItem.AssetData 为结构体字段（非 Property），保留 Property 兼容回退
+        _saleItemAssetDataField = AccessTools.Field(typeof(BazaarSaleItem), "AssetData");
+        _saleItemAssetDataProp = AccessTools.Property(typeof(BazaarSaleItem), "AssetData");
 
         if (patcher.TryPatch(
                 cmType,
@@ -264,6 +281,39 @@ internal static class Unlocker
                 new[] { typeof(string), typeof(CancellationToken) },
                 prefix: AccessTools.Method(typeof(Unlocker), nameof(WaitForCollectionItemPrefix)),
                 label: "CollectionManager.WaitForCollectionItemAsync"))
+        {
+            count++;
+        }
+
+        // 修复英雄切换/皮肤加载崩溃：原版 GetEquippedHeroSkin / GetHeroSkinByAssetId 在加载 SkinAssetDataSO 后立即
+        // Addressables.Release 释放唯一引用（在 LazyLoadCosmetics=true 未预加载全部藏品时会导致 AssetBundle 立即卸载
+        // 触发释放后使用/原生崩溃），且缺失目录存在性检查与异常兜底。
+        if (patcher.TryPatch(
+                cmType,
+                "GetEquippedHeroSkin",
+                new[] { typeof(EHero) },
+                prefix: AccessTools.Method(typeof(Unlocker), nameof(GetEquippedHeroSkinByHeroPrefix)),
+                label: "CollectionManager.GetEquippedHeroSkin(EHero)"))
+        {
+            count++;
+        }
+
+        if (patcher.TryPatch(
+                cmType,
+                "GetEquippedHeroSkin",
+                new[] { typeof(EHero), typeof(BazaarCollectionLoadout) },
+                prefix: AccessTools.Method(typeof(Unlocker), nameof(GetEquippedHeroSkinWithLoadoutPrefix)),
+                label: "CollectionManager.GetEquippedHeroSkin(EHero, BazaarCollectionLoadout)"))
+        {
+            count++;
+        }
+
+        if (patcher.TryPatch(
+                cmType,
+                "GetHeroSkinByAssetId",
+                new[] { typeof(EHero), typeof(string) },
+                prefix: AccessTools.Method(typeof(Unlocker), nameof(GetHeroSkinByAssetIdPrefix)),
+                label: "CollectionManager.GetHeroSkinByAssetId(EHero, string)"))
         {
             count++;
         }
@@ -392,6 +442,465 @@ internal static class Unlocker
         catch
         {
             lock (_lazySync) { if (!string.IsNullOrEmpty(id)) _lazyOnDemandLoading.Remove(id); }
+        }
+    }
+
+    private static bool GetEquippedHeroSkinByHeroPrefix(
+        CollectionManager __instance,
+        EHero __0,
+        ref Task<SkinAssetDataSO> __result)
+    {
+        if (IsDeadUnityObj(__instance))
+        {
+            __result = Task.FromResult<SkinAssetDataSO>(null);
+            return false;
+        }
+        __result = SafeGetEquippedHeroSkinAsync(__instance, __0);
+        return false;
+    }
+
+    private static bool GetEquippedHeroSkinWithLoadoutPrefix(
+        CollectionManager __instance,
+        EHero __0,
+        BazaarCollectionLoadout __1,
+        ref Task<SkinAssetDataSO> __result)
+    {
+        if (IsDeadUnityObj(__instance))
+        {
+            __result = Task.FromResult<SkinAssetDataSO>(null);
+            return false;
+        }
+        __result = SafeGetEquippedHeroSkinWithLoadoutAsync(__instance, __0, __1);
+        return false;
+    }
+
+    private static bool GetHeroSkinByAssetIdPrefix(
+        CollectionManager __instance,
+        EHero __0,
+        string __1,
+        ref Task<SkinAssetDataSO> __result)
+    {
+        if (IsDeadUnityObj(__instance))
+        {
+            __result = Task.FromResult<SkinAssetDataSO>(null);
+            return false;
+        }
+        __result = SafeGetHeroSkinByAssetIdAsync(__instance, __0, __1);
+        return false;
+    }
+
+    private static async Task<SkinAssetDataSO> SafeGetEquippedHeroSkinAsync(CollectionManager cm, EHero hero)
+    {
+        try
+        {
+            if (IsDeadUnityObj(cm)) return null;
+            BazaarHeroLoadout heroLoadout = cm.GetHeroLoadout(hero);
+            if (heroLoadout == null || string.IsNullOrWhiteSpace(heroLoadout.heroSkinId))
+            {
+                return SafeGetDefaultHeroSkin(cm, hero);
+            }
+
+            string collectibleItemId = ResolveCollectibleItemIdSafe(cm, heroLoadout.heroSkinId);
+            if (string.IsNullOrWhiteSpace(collectibleItemId))
+            {
+                return SafeGetDefaultHeroSkin(cm, hero);
+            }
+
+            SkinAssetDataSO loaded = await SafeLoadHeroSkinAssetAsync(cm, hero, collectibleItemId, preferCollectionHandles: true);
+            return loaded != null ? loaded : SafeGetDefaultHeroSkin(cm, hero);
+        }
+        catch (Exception ex)
+        {
+            LogHeroSkinFallbackOnce($"equipped:{hero}", $"[Unlocker] GetEquippedHeroSkin({hero}) 异常已回退默认皮肤: {ex.Message}");
+            return SafeGetDefaultHeroSkin(cm, hero);
+        }
+    }
+
+    private static async Task<SkinAssetDataSO> SafeGetEquippedHeroSkinWithLoadoutAsync(
+        CollectionManager cm,
+        EHero hero,
+        BazaarCollectionLoadout loadout)
+    {
+        try
+        {
+            if (IsDeadUnityObj(cm)) return null;
+            if (loadout == null)
+            {
+                return await SafeGetEquippedHeroSkinAsync(cm, hero);
+            }
+            if (loadout.heroSkinIds == null || loadout.heroSkinIds.Length == 0)
+            {
+                return SafeGetDefaultHeroSkin(cm, hero);
+            }
+
+            for (int i = 0; i < loadout.heroSkinIds.Length; i++)
+            {
+                string rawId = loadout.heroSkinIds[i];
+                if (string.IsNullOrWhiteSpace(rawId)) continue;
+
+                string collectibleItemId = ResolveCollectibleItemIdSafe(cm, rawId);
+                if (string.IsNullOrWhiteSpace(collectibleItemId)) continue;
+
+                SkinAssetDataSO loaded = await SafeLoadHeroSkinAssetAsync(cm, hero, collectibleItemId, preferCollectionHandles: true);
+                if (loaded != null)
+                {
+                    return loaded;
+                }
+            }
+
+            return SafeGetDefaultHeroSkin(cm, hero);
+        }
+        catch (Exception ex)
+        {
+            LogHeroSkinFallbackOnce($"loadout:{hero}", $"[Unlocker] GetEquippedHeroSkin({hero}, loadout) 异常已回退默认皮肤: {ex.Message}");
+            return SafeGetDefaultHeroSkin(cm, hero);
+        }
+    }
+
+    private static async Task<SkinAssetDataSO> SafeGetHeroSkinByAssetIdAsync(
+        CollectionManager cm,
+        EHero hero,
+        string assetId)
+    {
+        try
+        {
+            if (IsDeadUnityObj(cm)) return null;
+            if (string.IsNullOrWhiteSpace(assetId))
+            {
+                return SafeGetDefaultHeroSkin(cm, hero);
+            }
+
+            SkinAssetDataSO loaded = await SafeLoadHeroSkinAssetAsync(cm, hero, assetId, preferCollectionHandles: true);
+            return loaded != null ? loaded : SafeGetDefaultHeroSkin(cm, hero);
+        }
+        catch (Exception ex)
+        {
+            LogHeroSkinFallbackOnce($"asset:{hero}:{assetId}", $"[Unlocker] GetHeroSkinByAssetId({hero}, {assetId}) 异常已回退默认皮肤: {ex.Message}");
+            return SafeGetDefaultHeroSkin(cm, hero);
+        }
+    }
+
+    private static async Task<SkinAssetDataSO> SafeLoadHeroSkinAssetAsync(
+        CollectionManager cm,
+        EHero hero,
+        string rawAddress,
+        bool preferCollectionHandles)
+    {
+        if (IsDeadUnityObj(cm) || string.IsNullOrWhiteSpace(rawAddress)) return null;
+
+        string normalized = FixGuidNamingSafe(rawAddress);
+
+        try
+        {
+            // 1) 优先命中已驻留的 _guidSaleItemMap（零 Addressables 开销且受 _collectionHandles 持有）
+            if (TryGetCachedHeroSkinFromSaleMap(cm, rawAddress, normalized, out SkinAssetDataSO mapSkin))
+            {
+                return mapSkin.hero == hero ? mapSkin : null;
+            }
+
+            // 2) 优先命中我们已持有的去重皮肤句柄缓存（防重复加载与过早释放卸载）
+            AsyncOperationHandle<SkinAssetDataSO> staleHandleToRelease = default;
+            bool hasStaleHandle = false;
+            lock (_lazySync)
+            {
+                if (TryGetPinnedHeroSkinLocked(rawAddress, out var pinned, out bool staleKeyRaw))
+                {
+                    if (pinned.IsValid() && pinned.IsDone && pinned.Status == AsyncOperationStatus.Succeeded && pinned.Result != null)
+                    {
+                        return pinned.Result.hero == hero ? pinned.Result : null;
+                    }
+                    if (staleKeyRaw)
+                    {
+                        _pinnedHeroSkinHandles.Remove(rawAddress);
+                        staleHandleToRelease = pinned;
+                        hasStaleHandle = true;
+                    }
+                }
+                else if (!string.Equals(normalized, rawAddress, StringComparison.OrdinalIgnoreCase) &&
+                         TryGetPinnedHeroSkinLocked(normalized, out var pinnedNorm, out bool staleKeyNorm))
+                {
+                    if (pinnedNorm.IsValid() && pinnedNorm.IsDone && pinnedNorm.Status == AsyncOperationStatus.Succeeded && pinnedNorm.Result != null)
+                    {
+                        return pinnedNorm.Result.hero == hero ? pinnedNorm.Result : null;
+                    }
+                    if (staleKeyNorm)
+                    {
+                        _pinnedHeroSkinHandles.Remove(normalized);
+                        staleHandleToRelease = pinnedNorm;
+                        hasStaleHandle = true;
+                    }
+                }
+            }
+            if (hasStaleHandle && staleHandleToRelease.IsValid())
+            {
+                SafeReleaseTypedHandle(staleHandleToRelease);
+            }
+
+            // 3) 校验客户端 Addressables 目录是否存在目标键，缺失则直接安全回退默认皮肤
+            string loadKey = ResolveExistingAddressableKey(rawAddress, normalized, typeof(SkinAssetDataSO));
+            if (string.IsNullOrEmpty(loadKey))
+            {
+                LogHeroSkinFallbackOnce(
+                    $"missing:{hero}:{rawAddress}",
+                    $"[Unlocker] HeroSkin 地址不存在于客户端 Addressables 目录，已回退默认皮肤: hero={hero}, key={rawAddress}");
+                return null;
+            }
+
+            // 4) 已拥有藏品走 CollectionManager.GetCollectibleAssetDataSO，使句柄长期驻留 _collectionHandles，
+            // 彻底消除 LazyLoadCosmetics=true 下的 refcount 1->0 立即卸载竞态与释放后使用崩溃
+            if (preferCollectionHandles && IsOwnedCollectibleIdSafe(cm, normalized))
+            {
+                var asset = await cm.GetCollectibleAssetDataSO(normalized, CancellationToken.None);
+                if (IsDeadUnityObj(cm)) return null;
+                if (asset is SkinAssetDataSO ownedSkin && ownedSkin != null)
+                {
+                    return ownedSkin.hero == hero ? ownedSkin : null;
+                }
+                if (asset != null)
+                {
+                    LogHeroSkinFallbackOnce(
+                        $"wrongtype:{hero}:{normalized}",
+                        $"[Unlocker] HeroSkin 槽位指向非皮肤藏品类型 ({asset.GetType().Name})，已回退默认皮肤: hero={hero}, key={normalized}");
+                }
+                return null;
+            }
+
+            // 5) 非自有/对手/直传 assetId：异步加载并在匹配目标英雄时托管驻留，切勿在返回前立刻 Release
+            AsyncOperationHandle<SkinAssetDataSO> handle = Addressables.LoadAssetAsync<SkinAssetDataSO>(loadKey);
+            SkinAssetDataSO loaded = await handle.Task;
+            if (IsDeadUnityObj(cm) || handle.Status != AsyncOperationStatus.Succeeded || loaded == null)
+            {
+                if (!IsDeadUnityObj(cm))
+                {
+                    LogHeroSkinFallbackOnce(
+                        $"loadfail:{hero}:{loadKey}",
+                        $"[Unlocker] HeroSkin 异步加载失败，已回退默认皮肤: hero={hero}, key={loadKey}, status={handle.Status}");
+                }
+                SafeReleaseTypedHandle(handle);
+                return null;
+            }
+
+            if (loaded.hero != hero)
+            {
+                SafeReleaseTypedHandle(handle);
+                return null;
+            }
+
+            SkinAssetDataSO resultToReturn = loaded;
+            bool releaseDuplicate = false;
+            lock (_lazySync)
+            {
+                if (_pinnedHeroSkinHandles.TryGetValue(loadKey, out var existing) &&
+                    existing.IsValid() &&
+                    existing.Status == AsyncOperationStatus.Succeeded &&
+                    existing.Result != null)
+                {
+                    resultToReturn = existing.Result;
+                    releaseDuplicate = true;
+                }
+                else
+                {
+                    _pinnedHeroSkinHandles[loadKey] = handle;
+                }
+            }
+            if (releaseDuplicate)
+            {
+                SafeReleaseTypedHandle(handle);
+            }
+
+            return resultToReturn;
+        }
+        catch (Exception ex)
+        {
+            LogHeroSkinFallbackOnce(
+                $"ex:{hero}:{rawAddress}",
+                $"[Unlocker] 加载英雄皮肤异常已安全回退默认皮肤: hero={hero}, key={rawAddress}, err={ex.Message}");
+            return null;
+        }
+    }
+
+    private static bool TryGetPinnedHeroSkinLocked(
+        string key,
+        out AsyncOperationHandle<SkinAssetDataSO> handle,
+        out bool isStale)
+    {
+        isStale = false;
+        if (_pinnedHeroSkinHandles.TryGetValue(key, out handle))
+        {
+            if (!handle.IsValid() || (handle.IsDone && (handle.Status != AsyncOperationStatus.Succeeded || handle.Result == null)))
+            {
+                isStale = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static SkinAssetDataSO SafeGetDefaultHeroSkin(CollectionManager cm, EHero hero)
+    {
+        if (IsDeadUnityObj(cm)) return null;
+        try
+        {
+            return cm.GetDefaultHeroSkin(hero);
+        }
+        catch (Exception ex)
+        {
+            LogHeroSkinFallbackOnce($"default:{hero}", $"[Unlocker] GetDefaultHeroSkin({hero}) 异常: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static string FixGuidNamingSafe(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        try
+        {
+            return CollectionUtility.FixGuidNaming(raw);
+        }
+        catch
+        {
+            return raw.Trim();
+        }
+    }
+
+    private static string ResolveCollectibleItemIdSafe(CollectionManager cm, string rawId)
+    {
+        if (IsDeadUnityObj(cm) || string.IsNullOrWhiteSpace(rawId)) return null;
+        try
+        {
+            if (_cmGetCollectibleItemIdMethod != null)
+            {
+                return _cmGetCollectibleItemIdMethod.Invoke(cm, new object[] { rawId }) as string;
+            }
+        }
+        catch { }
+        return FixGuidNamingSafe(rawId);
+    }
+
+    private static bool TryGetCachedHeroSkinFromSaleMap(
+        CollectionManager cm,
+        string rawAddress,
+        string normalized,
+        out SkinAssetDataSO skin)
+    {
+        skin = null;
+        try
+        {
+            if (_cmSaleMapField?.GetValue(cm) is not IDictionary saleMap) return false;
+            object entry = null;
+            if (!string.IsNullOrEmpty(rawAddress) && saleMap.Contains(rawAddress))
+            {
+                entry = saleMap[rawAddress];
+            }
+            else if (!string.IsNullOrEmpty(normalized) &&
+                     !string.Equals(normalized, rawAddress, StringComparison.OrdinalIgnoreCase) &&
+                     saleMap.Contains(normalized))
+            {
+                entry = saleMap[normalized];
+            }
+            if (entry is BazaarSaleItem saleItem)
+            {
+                object assetObj = (_saleItemAssetDataField ?? AccessTools.Field(typeof(BazaarSaleItem), "AssetData"))?.GetValue(saleItem)
+                    ?? (_saleItemAssetDataProp ?? AccessTools.Property(typeof(BazaarSaleItem), "AssetData"))?.GetValue(saleItem, null);
+                if (assetObj is SkinAssetDataSO cached && cached != null)
+                {
+                    skin = cached;
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsOwnedCollectibleIdSafe(CollectionManager cm, string normalizedId)
+    {
+        if (IsDeadUnityObj(cm) || string.IsNullOrWhiteSpace(normalizedId)) return false;
+        try
+        {
+            object ownedObj = _cmOwnedIdsField?.GetValue(cm);
+            if (ownedObj is HashSet<string> hs)
+            {
+                return hs.Contains(normalizedId);
+            }
+            if (ownedObj is IEnumerable enumerable)
+            {
+                foreach (var item in enumerable)
+                {
+                    if (string.Equals(item?.ToString(), normalizedId, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static string ResolveExistingAddressableKey(string rawAddress, string normalized, Type assetType)
+    {
+        try
+        {
+            var locators = Addressables.ResourceLocators;
+            if (locators == null) return rawAddress;
+
+            int locatorCount = 0;
+            bool checkNormalized = !string.IsNullOrWhiteSpace(normalized) &&
+                                   !string.Equals(normalized, rawAddress, StringComparison.OrdinalIgnoreCase);
+
+            foreach (var loc in locators)
+            {
+                if (loc == null) continue;
+                locatorCount++;
+                try
+                {
+                    if (loc.Locate(rawAddress, assetType, out var locs) && locs != null && locs.Count > 0)
+                        return rawAddress;
+                    if (assetType != typeof(UnityEngine.Object) &&
+                        loc.Locate(rawAddress, typeof(UnityEngine.Object), out var objLocs) && objLocs != null && objLocs.Count > 0)
+                        return rawAddress;
+                    if (checkNormalized)
+                    {
+                        if (loc.Locate(normalized, assetType, out var normLocs) && normLocs != null && normLocs.Count > 0)
+                            return normalized;
+                        if (assetType != typeof(UnityEngine.Object) &&
+                            loc.Locate(normalized, typeof(UnityEngine.Object), out var normObjLocs) && normObjLocs != null && normObjLocs.Count > 0)
+                            return normalized;
+                    }
+                }
+                catch { }
+            }
+
+            // Addressables 尚未挂载任何 locator 时不做误杀，放行原始键
+            return locatorCount == 0 ? rawAddress : null;
+        }
+        catch
+        {
+            return rawAddress;
+        }
+    }
+
+    private static void SafeReleaseTypedHandle(AsyncOperationHandle<SkinAssetDataSO> handle)
+    {
+        try
+        {
+            if (handle.IsValid())
+            {
+                Addressables.Release(handle);
+            }
+        }
+        catch { }
+    }
+
+    private static void LogHeroSkinFallbackOnce(string dedupKey, string message)
+    {
+        bool shouldLog;
+        lock (_lazySync)
+        {
+            shouldLog = _loggedHeroSkinFallbackKeys.Count < 256 && _loggedHeroSkinFallbackKeys.Add(dedupKey);
+        }
+        if (shouldLog)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning(message);
         }
     }
 
@@ -531,7 +1040,7 @@ internal static class Unlocker
             {
                 __result.ContinueWith(_ =>
                 {
-                    MainThreadDispatcher.Enqueue(() =>
+                    BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() =>
                     {
                         try
                         {
@@ -832,13 +1341,32 @@ internal static class Unlocker
 
     internal static void ReleaseTrackedAddressableHandles()
     {
-        List<object> handles;
+        List<object> handles = null;
+        List<AsyncOperationHandle<SkinAssetDataSO>> pinnedSkins = null;
         lock (_lazySync)
         {
-            if (_trackedAddressableHandles.Count == 0) return;
-            handles = new List<object>(_trackedAddressableHandles);
-            _trackedAddressableHandles.Clear();
+            if (_trackedAddressableHandles.Count > 0)
+            {
+                handles = new List<object>(_trackedAddressableHandles);
+                _trackedAddressableHandles.Clear();
+            }
+            if (_pinnedHeroSkinHandles.Count > 0)
+            {
+                pinnedSkins = new List<AsyncOperationHandle<SkinAssetDataSO>>(_pinnedHeroSkinHandles.Values);
+                _pinnedHeroSkinHandles.Clear();
+            }
+            _loggedHeroSkinFallbackKeys.Clear();
         }
+
+        if (pinnedSkins != null)
+        {
+            foreach (var skinHandle in pinnedSkins)
+            {
+                SafeReleaseTypedHandle(skinHandle);
+            }
+        }
+
+        if (handles == null || handles.Count == 0) return;
 
         var addrType = AccessTools.TypeByName("UnityEngine.AddressableAssets.Addressables");
         if (addrType == null) return;

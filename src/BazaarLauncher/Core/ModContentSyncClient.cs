@@ -50,15 +50,18 @@ internal sealed partial class ModContentSyncClient
     private readonly object _sync = new();
     private readonly List<IDisposable> _syncedVisualHandles = new();
     private readonly List<IDisposable> _syncedActiveBindingHandles = new();
+    private readonly List<IDisposable> _syncedSystemActiveBindingHandles = new();
     private readonly List<IDisposable> _syncedRoomBundleVisualHandles = new();
     private readonly List<IDisposable> _syncedRoomBundleTextHandles = new();
     private readonly List<IDisposable> _syncedCardTextHandles = new();
     private List<ServerModEntry> _serverMods = new();
     private readonly List<IDisposable> _syncedReplayBindingHandles = new();
+    private readonly List<IDisposable> _syncedSystemReplayBindingHandles = new();
     private List<ServerCustomContentItem> _customContents = new();
     private HashSet<string> _globalDonorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _roomDonorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _activeDonorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _activeSystemDonorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _donorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
     private long _syncGeneration;
     private long _roomBundleSyncEpoch;
@@ -68,6 +71,12 @@ internal sealed partial class ModContentSyncClient
     private long _lastAutoBindingsTickMs;
     private long _lastRevSyncTickMs;
     private string _lastVisualBindingsRev = string.Empty;
+    private string _lastRequestedRev = string.Empty;
+    private string _pendingObservedRev = string.Empty;
+    private int _revResyncScheduled;
+    private volatile bool _hasAnyDonorTemplates;
+    internal int RevSyncThrottleWindowMs { get; set; } = 1500;
+    internal bool HasAnyDonorTemplates => _hasAnyDonorTemplates;
     private string _lastModSetHash = string.Empty;
     private string _lastOverlaySha256 = string.Empty;
     private string _lastSyncSummary = "尚未同步";
@@ -102,6 +111,104 @@ internal sealed partial class ModContentSyncClient
     private readonly ConcurrentDictionary<string, VerifiedAssetCacheEntry> _verifiedAssetCache = new(StringComparer.OrdinalIgnoreCase);
     private string _lastAppliedManifestSignature = string.Empty;
     private string _lastAppliedActiveSignature = string.Empty;
+    private bool _lastActiveBindingsSystemOnly;
+
+    /// <summary>
+    /// 严格判断视觉/文案绑定是否属于系统内置海克斯玩法（仅放行 ModId="sys_hextech" 或 "sys_hextech:" 前缀，绝不放行泛化 sys_*）。
+    /// 当玩家关闭 AcceptServerMods 时仅屏蔽第三方服务器 Mod，仍零闪断保留系统自带海克斯玩法绑定。
+    /// </summary>
+    internal static bool IsSystemBuiltinModId(string modId)
+    {
+        if (string.IsNullOrWhiteSpace(modId)) return false;
+        return string.Equals(modId.Trim(), "sys_hextech", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsSystemBuiltinBindingKey(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return false;
+        return key.Trim().StartsWith("sys_hextech:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsSystemBuiltinBindingObject(JObject bo, string keyHint)
+    {
+        if (bo == null) return false;
+        if (IsSystemBuiltinModId((string)(bo["modId"] ?? bo["ModId"]))) return true;
+        if (IsSystemBuiltinBindingKey((string)(bo["customId"] ?? bo["customCardId"] ?? bo["id"] ?? bo["visualBindingId"]))) return true;
+        if (IsSystemBuiltinBindingKey((string)(bo["instanceId"] ?? bo["InstanceId"]))) return true;
+        if (IsSystemBuiltinBindingKey(keyHint)) return true;
+        return false;
+    }
+
+    private static bool IsSystemBuiltinVisual(CardVisualBinding v)
+        => v != null && (IsSystemBuiltinModId(v.ModId)
+            || IsSystemBuiltinBindingKey(v.CustomCardId)
+            || IsSystemBuiltinBindingKey(v.InstanceId)
+            || IsSystemBuiltinBindingKey(v.TemplateId));
+
+    private static bool IsSystemBuiltinText(CardTextOverride t)
+        => t != null && (IsSystemBuiltinModId(t.ModId)
+            || IsSystemBuiltinBindingKey(t.CustomCardId)
+            || IsSystemBuiltinBindingKey(t.InstanceId)
+            || IsSystemBuiltinBindingKey(t.TemplateId));
+
+    /// <summary>
+    /// 关闭 AcceptServerMods 时同步卸载全部第三方服务器/房间/活跃/回放绑定，同时零闪断保留系统内置 sys_hextech:* 句柄，
+    /// 杜绝网络失败或取消导致的旧第三方绑定残留，亦不破坏海克斯局内已有技能卡展示。
+    /// </summary>
+    internal void ClearThirdPartyServerModsKeepSystemActive()
+    {
+        bool hadAny;
+        bool hadActiveCleared;
+        lock (_sync)
+        {
+            hadActiveCleared = _syncedActiveBindingHandles.Count > 0 || _activeDonorTemplateIds.Count > 0;
+            hadAny = _syncedVisualHandles.Count > 0
+                || _syncedCardTextHandles.Count > 0
+                || _syncedRoomBundleVisualHandles.Count > 0
+                || _syncedRoomBundleTextHandles.Count > 0
+                || _syncedActiveBindingHandles.Count > 0
+                || _syncedReplayBindingHandles.Count > 0
+                || _serverMods.Count > 0
+                || _customContents.Count > 0
+                || _globalDonorTemplateIds.Count > 0
+                || _roomDonorTemplateIds.Count > 0
+                || _activeDonorTemplateIds.Count > 0
+                || !string.IsNullOrEmpty(_lastSyncedRoomModKey);
+            DisposeHandlesLocked(_syncedVisualHandles);
+            DisposeHandlesLocked(_syncedCardTextHandles);
+            DisposeHandlesLocked(_syncedRoomBundleVisualHandles);
+            DisposeHandlesLocked(_syncedRoomBundleTextHandles);
+            DisposeHandlesLocked(_syncedActiveBindingHandles);
+            DisposeHandlesLocked(_syncedReplayBindingHandles);
+            _serverMods = new List<ServerModEntry>();
+            _customContents = new List<ServerCustomContentItem>();
+            _globalDonorTemplateIds.Clear();
+            _roomDonorTemplateIds.Clear();
+            _activeDonorTemplateIds.Clear();
+            RebuildDonorTemplateIdsLocked();
+            _lastSyncedRoomModKey = string.Empty;
+            _lastAppliedManifestSignature = string.Empty;
+            if (hadActiveCleared)
+            {
+                _lastAppliedActiveSignature = string.Empty;
+                _lastVisualBindingsRev = string.Empty;
+                _lastRequestedRev = string.Empty;
+                _pendingObservedRev = string.Empty;
+                ClearActiveBindingsEtagsLocked();
+            }
+        }
+        if (hadAny)
+        {
+            NotifyVisualAndLocaleChanged("clear-third-party-server-mods");
+            if (hadActiveCleared)
+            {
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    BazaarLauncher.Modules.CustomContentVisualModule.Instance?.ReapplyActiveVisualsOnMainThread();
+                });
+            }
+        }
+    }
 
     internal static ModContentSyncClient Instance { get; } = new();
 
@@ -168,7 +275,9 @@ internal sealed partial class ModContentSyncClient
         foreach (string id in _globalDonorTemplateIds) merged.Add(id);
         foreach (string id in _roomDonorTemplateIds) merged.Add(id);
         foreach (string id in _activeDonorTemplateIds) merged.Add(id);
+        foreach (string id in _activeSystemDonorTemplateIds) merged.Add(id);
         _donorTemplateIds = merged;
+        _hasAnyDonorTemplates = merged.Count > 0;
     }
 
     private (long Generation, CancellationToken Token) BeginNewServerSyncGeneration()
@@ -244,6 +353,8 @@ internal sealed partial class ModContentSyncClient
             _pendingProbeInstanceIds.Clear();
             _inFlightProbeInstanceIds.Clear();
             _checkedVanillaRev = string.Empty;
+            _lastRequestedRev = string.Empty;
+            _pendingObservedRev = string.Empty;
         }
     }
 
@@ -327,30 +438,100 @@ internal sealed partial class ModContentSyncClient
         }
     }
 
-    /// <summary>D3-P1-13：由常驻 CloudGuard 响应头感知 X-Visual-Bindings-Rev 变更，节流触发活跃绑定同步。</summary>
+    /// <summary>D3-P1-13 + Bug 8 根治：由常驻 CloudGuard 响应头感知 X-Visual-Bindings-Rev 变更，节流触发活跃绑定同步；节流窗内收到新 rev 暂存并调度尾随补拉，绝不静默丢失。</summary>
     internal void NotifyVisualBindingsRevObserved(string observedRev)
     {
         if (string.IsNullOrWhiteSpace(observedRev)) return;
-        if (BazaarLauncherPlugin.AcceptServerMods != null && !BazaarLauncherPlugin.AcceptServerMods.Value) return;
-        if (string.Equals(_lastVisualBindingsRev, observedRev, StringComparison.Ordinal)) return;
+        string cleanRev = observedRev.Trim();
 
         long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+        int throttleMs = Math.Max(0, RevSyncThrottleWindowMs);
         long prevMs = Interlocked.Read(ref _lastRevSyncTickMs);
-        if (nowMs - prevMs < 1500)
-        {
-            return;
-        }
+        long elapsedMs = nowMs - prevMs;
 
-        Interlocked.Exchange(ref _lastRevSyncTickMs, nowMs);
+        bool shouldTriggerNow = false;
+        int trailingDelayMs = 0;
+        long capturedGen = Volatile.Read(ref _syncGeneration);
+
         lock (_sync)
         {
             EnsureEtagScopeLocked();
-            _lastVisualBindingsRev = observedRev;
-            // revision 已推进，立即失效旧 revision 的原版壳卡记忆，避免遮蔽新产生的 Mod 实例绑定
-            _checkedVanillaInstances.Clear();
-            _checkedVanillaRev = string.Empty;
+            if (string.Equals(_lastVisualBindingsRev, cleanRev, StringComparison.Ordinal))
+            {
+                if (string.Equals(_pendingObservedRev, cleanRev, StringComparison.Ordinal))
+                {
+                    _pendingObservedRev = string.Empty;
+                }
+                return;
+            }
+
+            // 仅当收到未同步且未请求过的新 revision 时清空旧原版壳卡记忆，避免节流窗内重复清理
+            if (!string.Equals(_lastRequestedRev, cleanRev, StringComparison.Ordinal))
+            {
+                _checkedVanillaInstances.Clear();
+                _checkedVanillaRev = string.Empty;
+            }
+
+            if (throttleMs > 0 && elapsedMs >= 0 && elapsedMs < throttleMs)
+            {
+                _pendingObservedRev = cleanRev;
+                long remain = throttleMs - elapsedMs + 30;
+                trailingDelayMs = (int)Math.Min(Math.Max(remain, 50L), throttleMs + 50L);
+            }
+            else
+            {
+                // 仅推进请求去重字段 _lastRequestedRev，保留 _lastVisualBindingsRev 由服务端 200 回包权威更新，避免网络失败后静默跳过同 rev
+                _lastRequestedRev = cleanRev;
+                _pendingObservedRev = string.Empty;
+                Interlocked.Exchange(ref _lastRevSyncTickMs, nowMs);
+                shouldTriggerNow = true;
+            }
         }
-        TriggerActiveBindingsSyncInBackground();
+
+        if (shouldTriggerNow)
+        {
+            TriggerActiveBindingsSyncInBackground();
+            return;
+        }
+
+        if (trailingDelayMs > 0 && Interlocked.CompareExchange(ref _revResyncScheduled, 1, 0) == 0)
+        {
+            CancellationToken syncCt = GetCurrentServerSyncToken();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(trailingDelayMs, syncCt).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Exchange(ref _revResyncScheduled, 0);
+                    return;
+                }
+
+                bool fireTrailing = false;
+                lock (_sync)
+                {
+                    Interlocked.Exchange(ref _revResyncScheduled, 0);
+                    if (IsSyncGenerationCurrent(capturedGen)
+                        && !string.IsNullOrWhiteSpace(_pendingObservedRev)
+                        && !string.Equals(_pendingObservedRev, _lastVisualBindingsRev, StringComparison.Ordinal))
+                    {
+                        _lastRequestedRev = _pendingObservedRev;
+                        _pendingObservedRev = string.Empty;
+                        _checkedVanillaInstances.Clear();
+                        _checkedVanillaRev = string.Empty;
+                        Interlocked.Exchange(ref _lastRevSyncTickMs, DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond);
+                        fireTrailing = true;
+                    }
+                }
+
+                if (fireTrailing)
+                {
+                    TriggerActiveBindingsSyncInBackground();
+                }
+            });
+        }
     }
 
     /// <summary>P0-29：退出对局返回主大厅时清理局内活跃绑定与回放绑定快照，防止跨局残留。</summary>
@@ -361,12 +542,21 @@ internal sealed partial class ModContentSyncClient
         {
             EnsureEtagScopeLocked();
             hadAny = _syncedActiveBindingHandles.Count > 0
+                || _syncedSystemActiveBindingHandles.Count > 0
                 || _syncedReplayBindingHandles.Count > 0
-                || _activeDonorTemplateIds.Count > 0;
+                || _syncedSystemReplayBindingHandles.Count > 0
+                || _activeDonorTemplateIds.Count > 0
+                || _activeSystemDonorTemplateIds.Count > 0;
             DisposeHandlesLocked(_syncedActiveBindingHandles);
+            DisposeHandlesLocked(_syncedSystemActiveBindingHandles);
             DisposeHandlesLocked(_syncedReplayBindingHandles);
+            DisposeHandlesLocked(_syncedSystemReplayBindingHandles);
             _activeDonorTemplateIds.Clear();
+            _activeSystemDonorTemplateIds.Clear();
             _lastVisualBindingsRev = string.Empty;
+            _lastRequestedRev = string.Empty;
+            _pendingObservedRev = string.Empty;
+            _lastAppliedActiveSignature = string.Empty;
             _checkedVanillaRev = string.Empty;
             _checkedVanillaInstances.Clear();
             _pendingProbeInstanceIds.Clear();
@@ -385,8 +575,8 @@ internal sealed partial class ModContentSyncClient
     {
         if (BazaarLauncherPlugin.AcceptServerMods != null && !BazaarLauncherPlugin.AcceptServerMods.Value)
         {
-            ClearSyncedServerMods();
-            return;
+            // 仅清理第三方服务器 Mod，保留并在下文继续拉取 sys_hextech:* 系统内置活跃绑定
+            ClearThirdPartyServerModsKeepSystemActive();
         }
 
         if (Interlocked.CompareExchange(ref _activeBindingsInFlight, 1, 0) != 0)
@@ -505,11 +695,13 @@ internal sealed partial class ModContentSyncClient
         await SyncLocalizationOverlayAsync(forceRefresh, capturedGen, ct).ConfigureAwait(false);
         if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return false;
 
-        // 若用户关闭「允许接收服务器下发的 Mod」，清掉已注册的服务端 Mod 贴图与文案并直接结束
+        // 若用户关闭「允许接收服务器下发的 Mod」，卸载第三方服务器 Mod 贴图与文案，但仍放行系统内置海克斯活跃绑定（sys_hextech:*）
         if (BazaarLauncherPlugin.AcceptServerMods != null && !BazaarLauncherPlugin.AcceptServerMods.Value)
         {
-            ClearSyncedServerMods();
-            _lastSyncSummary = "已关闭接收服务器 Mod（仅同步中文词典）";
+            ClearThirdPartyServerModsKeepSystemActive();
+            await SyncActiveBindingsInternalAsync(null, null, null, capturedGen, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return false;
+            _lastSyncSummary = "已关闭接收第三方服务器 Mod（仅同步中文词典与系统海克斯视觉绑定）";
             _lastSyncUtc = DateTime.UtcNow;
             return true;
         }
@@ -687,11 +879,11 @@ internal sealed partial class ModContentSyncClient
         long capturedGen,
         CancellationToken ct)
     {
-        // D3-P1-13：严格尊重 AcceptServerMods = false
-        if (BazaarLauncherPlugin.AcceptServerMods != null && !BazaarLauncherPlugin.AcceptServerMods.Value)
+        // D3-P1-13 + 需求3豁免：当 AcceptServerMods = false 时屏蔽所有第三方 Mod，但仍放行 sys_hextech:* 等系统内置玩法绑定
+        bool systemOnly = BazaarLauncherPlugin.AcceptServerMods != null && !BazaarLauncherPlugin.AcceptServerMods.Value;
+        if (systemOnly)
         {
-            ClearSyncedServerMods();
-            return;
+            ClearThirdPartyServerModsKeepSystemActive();
         }
 
         if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return;
@@ -710,8 +902,14 @@ internal sealed partial class ModContentSyncClient
         {
             EnsureEtagScopeLocked();
             revBeforeRequest = _lastVisualBindingsRev;
-            // 若 _lastVisualBindingsRev 为空（如刚回主菜单或 ClearSyncedServerMods 清空句柄），先清除旧活跃绑定 ETag 强制拉 200
-            hasActiveCacheState = !string.IsNullOrEmpty(revBeforeRequest);
+            bool filterModeChanged = _lastActiveBindingsSystemOnly != systemOnly;
+            if (filterModeChanged)
+            {
+                _lastActiveBindingsSystemOnly = systemOnly;
+                _lastAppliedActiveSignature = string.Empty;
+            }
+            // 若 _lastVisualBindingsRev 为空或 AcceptServerMods 过滤模式切换，清空旧活跃绑定 ETag 强制拉 200 重新过滤
+            hasActiveCacheState = !filterModeChanged && !string.IsNullOrEmpty(revBeforeRequest);
             if (!hasActiveCacheState)
             {
                 ClearActiveBindingsEtagsLocked();
@@ -768,8 +966,22 @@ internal sealed partial class ModContentSyncClient
             if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return;
 
             var root = JObject.Parse(resp.Body);
-            string rev = (string)(root["revision"] ?? root["visualBindingsRev"]);
-            if (!string.IsNullOrWhiteSpace(rev)) _lastVisualBindingsRev = rev;
+            string rev = ((string)(root["revision"] ?? root["visualBindingsRev"]))?.Trim();
+            if (!string.IsNullOrWhiteSpace(rev))
+            {
+                lock (_sync)
+                {
+                    if (IsSyncGenerationCurrent(capturedGen))
+                    {
+                        _lastVisualBindingsRev = rev;
+                        _lastRequestedRev = rev;
+                        if (string.Equals(_pendingObservedRev, rev, StringComparison.Ordinal))
+                        {
+                            _pendingObservedRev = string.Empty;
+                        }
+                    }
+                }
+            }
 
             var shaToPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var visuals = new List<CardVisualBinding>();
@@ -784,6 +996,7 @@ internal sealed partial class ModContentSyncClient
                 foreach (var prop in catObj.Properties())
                 {
                     if (prop.Value is not JObject bo) continue;
+                    if (systemOnly && !IsSystemBuiltinBindingObject(bo, prop.Name)) continue;
                     await ExtractBindingObjectAsync(bo, prop.Name, isActiveBinding: false, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
                 }
             }
@@ -792,6 +1005,7 @@ internal sealed partial class ModContentSyncClient
                 foreach (var token in catArr)
                 {
                     if (token is not JObject bo) continue;
+                    if (systemOnly && !IsSystemBuiltinBindingObject(bo, null)) continue;
                     await ExtractBindingObjectAsync(bo, null, isActiveBinding: false, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
                 }
             }
@@ -802,6 +1016,7 @@ internal sealed partial class ModContentSyncClient
                 foreach (var prop in mapObj.Properties())
                 {
                     if (prop.Value is not JObject bo) continue;
+                    if (systemOnly && !IsSystemBuiltinBindingObject(bo, prop.Name)) continue;
                     await ExtractBindingObjectAsync(bo, prop.Name, isActiveBinding: true, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
                 }
             }
@@ -810,17 +1025,22 @@ internal sealed partial class ModContentSyncClient
                 foreach (var token in arr)
                 {
                     if (token is not JObject bo) continue;
+                    if (systemOnly && !IsSystemBuiltinBindingObject(bo, null)) continue;
                     await ExtractBindingObjectAsync(bo, null, isActiveBinding: true, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
                 }
             }
 
             if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return;
 
+            var activeSystemDonors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in activeContents)
             {
                 if (!string.IsNullOrWhiteSpace(item.BaseVisualTemplateId))
                 {
-                    activeDonors.Add(item.BaseVisualTemplateId.Trim());
+                    if (IsSystemBuiltinModId(item.ModId) || IsSystemBuiltinBindingKey(item.CustomId))
+                        activeSystemDonors.Add(item.BaseVisualTemplateId.Trim());
+                    else
+                        activeDonors.Add(item.BaseVisualTemplateId.Trim());
                 }
             }
 
@@ -828,6 +1048,7 @@ internal sealed partial class ModContentSyncClient
             {
                 if (!IsSyncGenerationCurrent(capturedGen)) return;
                 _activeDonorTemplateIds = activeDonors;
+                _activeSystemDonorTemplateIds = activeSystemDonors;
                 RebuildDonorTemplateIdsLocked();
             }
 
@@ -881,10 +1102,7 @@ internal sealed partial class ModContentSyncClient
             ClearReplayVisualBindings();
             return;
         }
-        if (BazaarLauncherPlugin.AcceptServerMods != null && !BazaarLauncherPlugin.AcceptServerMods.Value)
-        {
-            return;
-        }
+        bool systemOnly = BazaarLauncherPlugin.AcceptServerMods != null && !BazaarLauncherPlugin.AcceptServerMods.Value;
 
         JToken parsed = visualBindingsToken;
         if (visualBindingsToken.Type == JTokenType.String)
@@ -913,6 +1131,7 @@ internal sealed partial class ModContentSyncClient
             foreach (var prop in mapObj.Properties())
             {
                 if (prop.Value is not JObject bo) continue;
+                if (systemOnly && !IsSystemBuiltinBindingObject(bo, prop.Name)) continue;
                 await ExtractBindingObjectAsync(bo, prop.Name, isActiveBinding: true, shaToPath, dummy, visuals, texts, false, ct).ConfigureAwait(false);
             }
         }
@@ -921,6 +1140,7 @@ internal sealed partial class ModContentSyncClient
             foreach (var token in arr)
             {
                 if (token is not JObject bo) continue;
+                if (systemOnly && !IsSystemBuiltinBindingObject(bo, null)) continue;
                 await ExtractBindingObjectAsync(bo, null, isActiveBinding: true, shaToPath, dummy, visuals, texts, false, ct).ConfigureAwait(false);
             }
         }
@@ -930,12 +1150,14 @@ internal sealed partial class ModContentSyncClient
         lock (_sync)
         {
             DisposeHandlesLocked(_syncedReplayBindingHandles);
+            DisposeHandlesLocked(_syncedSystemReplayBindingHandles);
             if (visualReg != null)
             {
                 foreach (var v in visuals)
                 {
                     v.Priority = Math.Max(v.Priority, 600);
-                    _syncedReplayBindingHandles.Add(visualReg.RegisterVisualBinding(v));
+                    var targetList = IsSystemBuiltinVisual(v) ? _syncedSystemReplayBindingHandles : _syncedReplayBindingHandles;
+                    targetList.Add(visualReg.RegisterVisualBinding(v));
                 }
             }
             if (l10nReg != null)
@@ -943,7 +1165,8 @@ internal sealed partial class ModContentSyncClient
                 foreach (var t in texts)
                 {
                     t.Priority = Math.Max(t.Priority, 600);
-                    _syncedReplayBindingHandles.Add(l10nReg.RegisterCardTextOverride(t));
+                    var targetList = IsSystemBuiltinText(t) ? _syncedSystemReplayBindingHandles : _syncedReplayBindingHandles;
+                    targetList.Add(l10nReg.RegisterCardTextOverride(t));
                 }
             }
         }
@@ -955,8 +1178,9 @@ internal sealed partial class ModContentSyncClient
         bool hadAny;
         lock (_sync)
         {
-            hadAny = _syncedReplayBindingHandles.Count > 0;
+            hadAny = _syncedReplayBindingHandles.Count > 0 || _syncedSystemReplayBindingHandles.Count > 0;
             DisposeHandlesLocked(_syncedReplayBindingHandles);
+            DisposeHandlesLocked(_syncedSystemReplayBindingHandles);
         }
         if (hadAny)
         {
@@ -1321,7 +1545,8 @@ internal sealed partial class ModContentSyncClient
             if (!IsSyncGenerationCurrent(expectedGeneration)) return;
 
             var targetVisualList = isActiveBinding ? _syncedActiveBindingHandles : _syncedVisualHandles;
-            bool oldEmpty = targetVisualList.Count == 0 && (isActiveBinding || _syncedCardTextHandles.Count == 0);
+            bool oldEmpty = targetVisualList.Count == 0
+                && (isActiveBinding ? _syncedSystemActiveBindingHandles.Count == 0 : _syncedCardTextHandles.Count == 0);
             bool newEmpty = (visuals == null || visuals.Count == 0) && (texts == null || texts.Count == 0);
             string prevSignature = isActiveBinding ? _lastAppliedActiveSignature : _lastAppliedManifestSignature;
 
@@ -1338,13 +1563,17 @@ internal sealed partial class ModContentSyncClient
             }
 
             DisposeHandlesLocked(targetVisualList);
-            if (!isActiveBinding) DisposeHandlesLocked(_syncedCardTextHandles);
+            if (isActiveBinding) DisposeHandlesLocked(_syncedSystemActiveBindingHandles);
+            else DisposeHandlesLocked(_syncedCardTextHandles);
 
             if (visualReg != null && visuals != null)
             {
                 foreach (var v in visuals)
                 {
-                    targetVisualList.Add(visualReg.RegisterVisualBinding(v));
+                    var dest = (isActiveBinding && IsSystemBuiltinVisual(v))
+                        ? _syncedSystemActiveBindingHandles
+                        : targetVisualList;
+                    dest.Add(visualReg.RegisterVisualBinding(v));
                 }
             }
 
@@ -1353,7 +1582,10 @@ internal sealed partial class ModContentSyncClient
                 var targetTextList = isActiveBinding ? _syncedActiveBindingHandles : _syncedCardTextHandles;
                 foreach (var t in texts)
                 {
-                    targetTextList.Add(l10nReg.RegisterCardTextOverride(t));
+                    var dest = (isActiveBinding && IsSystemBuiltinText(t))
+                        ? _syncedSystemActiveBindingHandles
+                        : targetTextList;
+                    dest.Add(l10nReg.RegisterCardTextOverride(t));
                 }
             }
 

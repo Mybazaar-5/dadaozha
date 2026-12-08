@@ -67,6 +67,32 @@ public sealed class LevelUpTable
         CardTier.Bronze, CardTier.Silver, CardTier.Gold, CardTier.Diamond, CardTier.Legendary
     ];
 
+    // LU-01：厨师 Jules 第 2 次 Chef Brolin (Level Up) 在 Patch 20.2 Hotfix (2026-11-20) 从 Lv9(DB Id=8) 移至 Lv8(DB Id=7)
+    private const string ChefBrolinLevelUpId = "7a4f9be7-9132-45a2-9885-6f2ce40a59be";
+
+    // LU-04：Hero8 的 4 张同名同图 Add a Random Note (Level Up) 变体归属同一互斥候选族：
+    // 同屏绝不重复出 2 张（根治 Lv15 lim=2 重复），且随机抽样按族归一权重 1（消除 4 倍权重膨胀）。
+    private static readonly HashSet<string> Hero8RandomNoteLevelUpIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "89a23d96-b41c-462b-8513-0ef7a0d666a3", // Add a Random Note (Level Up)
+        "c9a6b5ee-fb0e-42fb-9613-41ae3c75b940", // Add a Random Note (Level Up C Start)
+        "76f14255-0093-44b4-b8f3-e295460c8ef4", // Add a Random Note (Level Up E Start)
+        "6068cb90-fbbb-4000-beaa-561084a5222a", // Add a Random Note (Level Up G Start)
+    };
+    private const string Hero8RandomNoteFamilyKey = "family:hero8_add_random_note";
+
+    // LU-05：非 Jules 英雄的 Inspired by Jules: Stove / Cooler 步骤卡依赖非音符 SocketEffect 孤立空槽
+    private static readonly HashSet<string> InspiredByJulesSocketStepIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "74d5ddf6-3654-45e7-8859-483bd8c84ff7", // [EncounterStep] Inspired by Jules: Stove
+        "52456039-5450-40e5-bc72-1d2591932549", // [EncounterStep] Inspired by Jules: Cooler
+    };
+
+    private static string ResolveCandidateFamilyKey(string templateId)
+        => Hero8RandomNoteLevelUpIds.Contains(templateId)
+            ? Hero8RandomNoteFamilyKey
+            : templateId;
+
     private readonly Dictionary<int, LevelUpEntry> _byLevel = new();
 
     public int Count => _byLevel.Count;
@@ -86,6 +112,7 @@ public sealed class LevelUpTable
             if (entry != null)
                 table._byLevel[entry.Level] = entry;
         }
+        ApplyOfficialLevelUpPatches(table._byLevel);
         Console.WriteLine($"[LevelUpTable] (shared repo) mapped {table._byLevel.Count} level-ups");
         return table;
     }
@@ -207,8 +234,88 @@ public sealed class LevelUpTable
             var entry = Parse(level, System.Text.Encoding.UTF8.GetString(blob));
             if (entry != null) table._byLevel[entry.Level] = entry;
         }
+        ApplyOfficialLevelUpPatches(table._byLevel);
         Console.WriteLine($"[LevelUpTable] loaded {table._byLevel.Count} level-ups");
         return table;
+    }
+
+    /// <summary>
+    /// 官服 Patch 20.2 Hotfix (2026-11-20) 升级表幂等纠偏（LU-01）：
+    /// 将厨师 Jules 第 2 次 Chef Brolin (Level Up) (7a4f9be7) 必出组（w=0, lim=1）从 DB Id=8（TargetLv=9）
+    /// 迁至 DB Id=7（TargetLv=8，恰好补满 Lv8 TopLimit=4）；若未来 DB 已原生完成迁移则自动幂等跳过。
+    /// </summary>
+    private static void ApplyOfficialLevelUpPatches(Dictionary<int, LevelUpEntry> byLevel)
+    {
+        RewardGroup? extractedBrolinGroup = null;
+        if (byLevel.TryGetValue(8, out var dbId8Entry) && dbId8Entry.Groups.Count > 0)
+        {
+            for (int i = dbId8Entry.Groups.Count - 1; i >= 0; i--)
+            {
+                var grp = dbId8Entry.Groups[i];
+                if (IsPureChefBrolinGroup(grp))
+                {
+                    extractedBrolinGroup ??= grp;
+                    dbId8Entry.Groups.RemoveAt(i);
+                }
+            }
+        }
+
+        if (byLevel.TryGetValue(7, out var dbId7Entry))
+        {
+            bool alreadyHasBrolin = dbId7Entry.Groups.Any(g =>
+                g.CardIds.Contains(ChefBrolinLevelUpId, StringComparer.OrdinalIgnoreCase));
+            if (!alreadyHasBrolin)
+            {
+                var brolinGroup = extractedBrolinGroup ?? CreateChefBrolinGroupFallback();
+                int insertAt = dbId7Entry.Groups.FindLastIndex(g => g.RandomWeight <= 0);
+                if (insertAt >= 0)
+                    dbId7Entry.Groups.Insert(insertAt + 1, brolinGroup);
+                else
+                    dbId7Entry.Groups.Insert(0, brolinGroup);
+            }
+        }
+    }
+
+    private static bool IsPureChefBrolinGroup(RewardGroup grp)
+        => grp.CardIds.Count == 1
+        && string.Equals(grp.CardIds[0], ChefBrolinLevelUpId, StringComparison.OrdinalIgnoreCase);
+
+    private static RewardGroup CreateChefBrolinGroupFallback()
+    {
+        const string fallbackGroupJson = """
+            {
+              "$type": "TSpawnGroup",
+              "Filters": [
+                {
+                  "$type": "TSpawnFilterIdList",
+                  "Ids": ["7a4f9be7-9132-45a2-9885-6f2ce40a59be"]
+                }
+              ],
+              "SelectionMethod": "Random",
+              "Limit": { "$type": "TFixedValue", "Value": 1.0 },
+              "Prerequisites": null,
+              "RandomWeight": 0,
+              "Behaviors": [
+                { "$type": "TSpawnBehaviorIgnoreTierTable", "IgnoreTierTable": true }
+              ]
+            }
+            """;
+        RuleNode? grpNode = null;
+        try
+        {
+            grpNode = JsonSerializer.Deserialize<RuleNode>(fallbackGroupJson, GameDatabaseLoader.JsonOptions);
+        }
+        catch { /* 保留 null，仍按 CardIds/Limit/RandomWeight 正常工作 */ }
+
+        return new RewardGroup
+        {
+            CardIds = [ChefBrolinLevelUpId],
+            Limit = 1,
+            ExplicitLimit = 1,
+            RandomWeight = 0,
+            SelectionMethod = "Random",
+            GroupNode = grpNode,
+        };
     }
 
     private static LevelUpEntry? Parse(int fallbackLevel, string json)
@@ -468,8 +575,21 @@ public sealed class LevelUpTable
         bool isTutorial,
         Func<string, bool>? isAssetValid = null,
         int? pickCountOverride = null)
+        => RollRewardsWithTier(level, ctx, isTutorial, isAssetValid, pickCountOverride, out _);
+
+    /// <summary>
+    /// 官方完整规则升级奖励抽取（并输出是否命中显式 IdList 白名单/译名漂移自愈保底，供 ShopEngine 衔接放行且严守硬黑名单）。
+    /// </summary>
+    public List<(string TemplateId, CardTier Tier)> RollRewardsWithTier(
+        int level,
+        RuleExecutionContext ctx,
+        bool isTutorial,
+        Func<string, bool>? isAssetValid,
+        int? pickCountOverride,
+        out bool usedExplicitFallback)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        usedExplicitFallback = false;
 
         var result = new List<(string TemplateId, CardTier Tier)>();
         var entry = ResolveLevelEntry(level);
@@ -491,33 +611,59 @@ public sealed class LevelUpTable
             totalLimit = 3;
 
         var groupStates = new List<GroupDrawState>();
-        foreach (var grp in activeGroups)
+        void PopulateGroupStates(bool onlyExplicitIdList, bool relaxAssetAndL10nFilters)
         {
-            if (grp.GroupNode?.Prerequisites is { Count: > 0 } &&
-                !ValueAndConditionEvaluator.EvaluatePrerequisites(grp.GroupNode.Prerequisites, ctx))
+            foreach (var grp in activeGroups)
             {
-                continue;
-            }
+                if (onlyExplicitIdList && !HasExplicitIdList(grp))
+                    continue;
 
-            var (candidates, allowDuplicates) = ResolveGroupCandidates(grp, topBehaviors, ctx, isAssetValid);
-            if (candidates.Count == 0) continue;
+                if (grp.GroupNode?.Prerequisites is { Count: > 0 } &&
+                    !ValueAndConditionEvaluator.EvaluatePrerequisites(grp.GroupNode.Prerequisites, ctx))
+                {
+                    continue;
+                }
 
-            int grpLimit;
-            if (grp.GroupNode?.Limit != null)
-            {
-                grpLimit = Math.Max(1, (int)Math.Round(ValueAndConditionEvaluator.EvaluateValue(grp.GroupNode.Limit, ctx, grp.Limit)));
-            }
-            else if (grp.ExplicitLimit.HasValue)
-            {
-                grpLimit = Math.Max(1, grp.ExplicitLimit.Value);
-            }
-            else
-            {
-                // 分组未声明 Limit（例如 Id=9 / Id=18 附魔台组）时不设单组次数上限，由顶层 totalLimit 与候选去重收口
-                grpLimit = int.MaxValue;
-            }
+                var (candidates, allowDuplicates) = ResolveGroupCandidates(
+                    grp, topBehaviors, ctx, isAssetValid, relaxAssetAndL10nFilters);
+                if (candidates.Count == 0) continue;
 
-            groupStates.Add(new GroupDrawState(grp, candidates, grpLimit, allowDuplicates));
+                int grpLimit;
+                if (grp.GroupNode?.Limit != null)
+                {
+                    grpLimit = Math.Max(1, (int)Math.Round(ValueAndConditionEvaluator.EvaluateValue(grp.GroupNode.Limit, ctx, grp.Limit)));
+                }
+                else if (grp.ExplicitLimit.HasValue)
+                {
+                    grpLimit = Math.Max(1, grp.ExplicitLimit.Value);
+                }
+                else
+                {
+                    // 分组未声明 Limit（例如 Id=9 / Id=18 附魔台组）时不设单组次数上限，由顶层 totalLimit 与候选去重收口
+                    grpLimit = int.MaxValue;
+                }
+
+                groupStates.Add(new GroupDrawState(grp, candidates, grpLimit, allowDuplicates));
+            }
+        }
+
+        PopulateGroupStates(onlyExplicitIdList: false, relaxAssetAndL10nFilters: false);
+
+        // Bug 1 自愈保底：若外部资产白名单或本地化表与 GameData.db 版本漂移导致当前等级全部组被滤空，
+        // 严禁直接返回空池并坠入 ShopEngine 随机 3 技能兜底（例如 Lv1->Lv2 退化为 3 技能三选一）；
+        // 仅对显式 TSpawnFilterIdList 里程碑组放宽资产白名单与简中译名过滤，仍严格保留 Prerequisites / ExclusionSet / Never / Heroes / SelectionRequirements / 高阶上限。
+        if (groupStates.Count == 0)
+        {
+            PopulateGroupStates(onlyExplicitIdList: true, relaxAssetAndL10nFilters: true);
+            if (groupStates.Count > 0)
+            {
+                usedExplicitFallback = true;
+                int recoveredCandidates = groupStates.Sum(s => s.Candidates.Count);
+                Console.WriteLine(
+                    $"[LevelUpTable][WARN] TargetLevel={level} (DbId={entry.Level}, Hero={ctx.SelfPlayer.Hero}) " +
+                    $"strict asset/l10n filtering emptied all reward groups; recovered {groupStates.Count} explicit IdList group(s) " +
+                    $"({recoveredCandidates} candidate(s)) to prevent unintended skill fallback.");
+            }
         }
 
         if (groupStates.Count == 0) return result;
@@ -592,11 +738,17 @@ public sealed class LevelUpTable
         }
     }
 
+    private static bool HasExplicitIdList(RewardGroup grp)
+        => grp.CardIds.Count > 0
+        || (grp.GroupNode?.Filters?.Any(f =>
+            string.Equals(f.Type, "TSpawnFilterIdList", StringComparison.Ordinal) && f.Ids is { Count: > 0 }) ?? false);
+
     private static (List<(string TemplateId, CardTier Tier)> Candidates, bool AllowDuplicates) ResolveGroupCandidates(
         RewardGroup grp,
         List<RuleNode> topBehaviors,
         RuleExecutionContext ctx,
-        Func<string, bool>? isAssetValid)
+        Func<string, bool>? isAssetValid,
+        bool relaxAssetAndL10nFilters = false)
     {
         var behaviors = new List<RuleNode>(topBehaviors);
         if (grp.GroupNode?.Behaviors != null)
@@ -674,7 +826,7 @@ public sealed class LevelUpTable
         {
             if (string.IsNullOrWhiteSpace(id) || !baseSeen.Add(id)) continue;
             if (ctx.SelfPlayer.ExclusionSet.Contains(id) || (ctx.Repo?.IsExcluded(id) ?? false)) continue;
-            if (isAssetValid != null && !isAssetValid(id)) continue;
+            if (!relaxAssetAndL10nFilters && isAssetValid != null && !isAssetValid(id)) continue;
 
             var tpl = ctx.Repo?.GetCard(id);
             CardTier resolvedTier = CardTier.Bronze;
@@ -690,7 +842,8 @@ public sealed class LevelUpTable
                     !GameDataRepository.IsSyntheticTestTemplate(tpl))
                     continue;
 
-                if (ctx.Repo != null &&
+                if (!relaxAssetAndL10nFilters &&
+                    ctx.Repo != null &&
                     ctx.Repo.HasLocalizationLoaded &&
                     !GameDataRepository.IsSyntheticTestTemplate(tpl) &&
                     tpl.Type is "Item" or "Skill" or "EventEncounter" or "EncounterStep" or "PedestalEncounter" &&
@@ -715,6 +868,15 @@ public sealed class LevelUpTable
                             ? ValueAndConditionEvaluator.EvaluatePrerequisite(tpl.SelectionRequirements, ctx)
                             : ValueAndConditionEvaluator.EvaluateRunOrPlayerCondition(tpl.SelectionRequirements, ctx));
                     if (!reqOk) continue;
+                }
+
+                // LU-05：Inspired by Jules: Stove / Cooler 在官服 DB 中借用了 TRunConditionalMusicNoteHasValidSocket 检查槽位，
+                // 但音符允许覆盖旧 Stove/Cooler 且无孤立约束；而 Stove/Cooler 实际要求非相邻的已解锁空槽。
+                // 此处追加真实非音符 SocketEffect 孤立空槽门控，避免满槽或相邻受限棋盘误发选项导致点选静默失效。
+                if (InspiredByJulesSocketStepIds.Contains(id) &&
+                    !SocketPlacementHelper.CanPlaceNonNoteSocketEffect(ctx.SelfPlayer, width: 1, avoidAdjacent: true, strictIsolated: true))
+                {
+                    continue;
                 }
 
                 // 关键修复（V13.1 问题 #5）：GameData.db 中 Heroes==["Common"] 的 124 张活跃技能有 123 张是野怪专属技能，
@@ -879,8 +1041,36 @@ public sealed class LevelUpTable
             Random rng,
             GameDataRepository? repo)
         {
-            if (repo == null || avail.Count <= 1 || alreadyPicked.Count == 0)
-                return avail[rng.Next(avail.Count)];
+            if (avail.Count <= 1)
+                return avail[0];
+
+            // LU-04：按候选互斥族归桶（如 Hero8 4 张 Add a Random Note 变体共占 1 份等权桶），
+            // 既消除 16 卡池中 4 倍权重膨胀，又保证单族多变体（如 Lv3 G5）内部等概率轮换 A/C/E/G 起始音。
+            var familyBuckets = new List<List<(string TemplateId, CardTier Tier)>>(avail.Count);
+            var familyIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < avail.Count; i++)
+            {
+                string key = ResolveCandidateFamilyKey(avail[i].TemplateId);
+                if (!familyIndex.TryGetValue(key, out int idx))
+                {
+                    idx = familyBuckets.Count;
+                    familyIndex[key] = idx;
+                    familyBuckets.Add(new List<(string TemplateId, CardTier Tier)>(1));
+                }
+                familyBuckets[idx].Add(avail[i]);
+            }
+
+            if (familyBuckets.Count == 1)
+            {
+                var onlyBucket = familyBuckets[0];
+                return onlyBucket[rng.Next(onlyBucket.Count)];
+            }
+
+            if (repo == null || alreadyPicked.Count == 0)
+            {
+                var chosenBucket = familyBuckets[rng.Next(familyBuckets.Count)];
+                return chosenBucket[rng.Next(chosenBucket.Count)];
+            }
 
             var artKeyCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (var picked in alreadyPicked)
@@ -892,40 +1082,45 @@ public sealed class LevelUpTable
                 }
             }
             if (artKeyCounts.Count == 0)
-                return avail[rng.Next(avail.Count)];
+            {
+                var chosenBucket = familyBuckets[rng.Next(familyBuckets.Count)];
+                return chosenBucket[rng.Next(chosenBucket.Count)];
+            }
 
             int minCount = int.MaxValue;
-            for (int i = 0; i < avail.Count; i++)
+            var bucketCounts = new int[familyBuckets.Count];
+            for (int i = 0; i < familyBuckets.Count; i++)
             {
-                string? artKey = repo.GetCard(avail[i].TemplateId)?.ArtKey;
+                string? artKey = repo.GetCard(familyBuckets[i][0].TemplateId)?.ArtKey;
                 int count = !string.IsNullOrWhiteSpace(artKey)
                     ? artKeyCounts.GetValueOrDefault(artKey, 0)
                     : 0;
+                bucketCounts[i] = count;
                 if (count < minCount)
                     minCount = count;
             }
 
-            var diversePool = new List<(string TemplateId, CardTier Tier)>(avail.Count);
-            for (int i = 0; i < avail.Count; i++)
+            var diverseBuckets = new List<List<(string TemplateId, CardTier Tier)>>(familyBuckets.Count);
+            for (int i = 0; i < familyBuckets.Count; i++)
             {
-                string? artKey = repo.GetCard(avail[i].TemplateId)?.ArtKey;
-                int count = !string.IsNullOrWhiteSpace(artKey)
-                    ? artKeyCounts.GetValueOrDefault(artKey, 0)
-                    : 0;
-                if (count == minCount)
-                    diversePool.Add(avail[i]);
+                if (bucketCounts[i] == minCount)
+                    diverseBuckets.Add(familyBuckets[i]);
             }
 
-            return diversePool.Count > 0
-                ? diversePool[rng.Next(diversePool.Count)]
-                : avail[rng.Next(avail.Count)];
+            var finalBucket = diverseBuckets.Count > 0
+                ? diverseBuckets[rng.Next(diverseBuckets.Count)]
+                : familyBuckets[rng.Next(familyBuckets.Count)];
+            return finalBucket[rng.Next(finalBucket.Count)];
         }
 
         private List<(string TemplateId, CardTier Tier)> AvailableCandidates(IReadOnlyCollection<(string TemplateId, CardTier Tier)> alreadyPicked)
         {
-            if (AllowDuplicates) return Candidates;
+            if (AllowDuplicates || alreadyPicked.Count == 0) return Candidates;
+            var pickedFamilies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in alreadyPicked)
+                pickedFamilies.Add(ResolveCandidateFamilyKey(p.TemplateId));
             return Candidates
-                .Where(c => !alreadyPicked.Any(p => string.Equals(p.TemplateId, c.TemplateId, StringComparison.OrdinalIgnoreCase)))
+                .Where(c => !pickedFamilies.Contains(ResolveCandidateFamilyKey(c.TemplateId)))
                 .ToList();
         }
     }
@@ -968,13 +1163,16 @@ public sealed class LevelUpTable
                 continue;
             }
 
-            var (candidates, _) = ResolveGroupCandidates(grp, topBehaviors, ctx, isAssetValid: isAssetValid);
+            var (candidates, allowDuplicates) = ResolveGroupCandidates(grp, topBehaviors, ctx, isAssetValid: isAssetValid);
             if (candidates.Count == 0) continue;
 
+            int distinctCandidateCap = allowDuplicates
+                ? candidates.Count
+                : candidates.Select(c => ResolveCandidateFamilyKey(c.TemplateId)).Distinct(StringComparer.OrdinalIgnoreCase).Count();
             int grpCap = grp.GroupNode?.Limit != null
                 ? Math.Max(1, (int)Math.Round(ValueAndConditionEvaluator.EvaluateValue(grp.GroupNode.Limit, ctx, grp.Limit)))
-                : (grp.ExplicitLimit ?? candidates.Count);
-            maxPossiblePicks += Math.Min(Math.Max(1, grpCap), candidates.Count);
+                : (grp.ExplicitLimit ?? distinctCandidateCap);
+            maxPossiblePicks += Math.Min(Math.Max(1, grpCap), distinctCandidateCap);
         }
 
         return Math.Min(limit, maxPossiblePicks) >= 3;

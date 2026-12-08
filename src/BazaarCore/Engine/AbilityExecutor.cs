@@ -22,6 +22,45 @@ public static class AbilityExecutor
 
     private static readonly ConditionalWeakTable<ActiveExecutionState, SoldCardScopeInfo> SoldCardScopes = new();
     private static readonly ConditionalWeakTable<ActiveExecutionState, List<CardInstance>> LastSpawnedCardsMap = new();
+    private static readonly ConditionalWeakTable<ActiveExecutionState, Action<PlayerState, CardInstance>> OutOfCombatSpawnOverflowHandlers = new();
+
+    /// <summary>
+    /// 登记或清除当前执行上下文的局外直接生卡（TActionGameSpawnCards / TActionCardSpawn）满槽溢出回调。
+    /// 仅在显式挂载时（如 EncounterStepEngine 奇遇/付费多张生卡）接管满槽溢出卡，
+    /// 未挂载时完全保留既有空格过滤与截断语义（与 V12_Hardening_02 / OutOfCombatController P1-5 零回归）。
+    /// </summary>
+    public static void SetOutOfCombatSpawnOverflowHandler(
+        RuleExecutionContext ctx,
+        Action<PlayerState, CardInstance>? handler)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+        OutOfCombatSpawnOverflowHandlers.Remove(ctx.ActiveExecution);
+        if (handler != null)
+            OutOfCombatSpawnOverflowHandlers.Add(ctx.ActiveExecution, handler);
+    }
+
+    private static bool HasOnlyExplicitIdListGroups(RuleNode? spawnContext)
+    {
+        if (spawnContext?.Groups is not { Count: > 0 } groups)
+            return false;
+        for (int i = 0; i < groups.Count; i++)
+        {
+            var filters = groups[i].Filters;
+            if (filters is not { Count: > 0 })
+                return false;
+            bool hasIdList = false;
+            for (int j = 0; j < filters.Count; j++)
+            {
+                if (string.Equals(filters[j].Type, "TSpawnFilterIdList", StringComparison.Ordinal))
+                    hasIdList = true;
+                else if (string.Equals(filters[j].Type, "TSpawnFilterQuery", StringComparison.Ordinal))
+                    return false;
+            }
+            if (!hasIdList)
+                return false;
+        }
+        return true;
+    }
 
     private static readonly (string Enchantment, double Weight)[] DefaultRandomEnchantments =
     [
@@ -1630,7 +1669,7 @@ public static class AbilityExecutor
                         }
                         else if (card.HasActiveCooldown)
                         {
-                            var pctRed = Math.Clamp(card.GetAttribute("PercentChargeReduction"), 0, 90);
+                            var pctRed = Math.Clamp(card.GetAttribute("PercentChargeReduction"), 0, 100);
                             int actual = SafeMath.ToSafeInt(ms * (1.0 - pctRed / 100.0), 0, SafeMath.DefaultCombatMax);
                             if (actual > 0)
                             {
@@ -2696,7 +2735,11 @@ public static class AbilityExecutor
                     bool ignoreSpace = SpawnQueryEngine.HasBehavior(effectiveSpawnCtx, "TSpawnBehaviorIgnoreSpaceConstraint");
                     bool isTemporary = ctx.Scope == RuleScope.InCombat
                                        && ResolveDurationTarget(action.Duration, ctx.Scope) != DurationTarget.Permanent;
+                    Action<PlayerState, CardInstance>? overflowHandler = null;
+                    if (ctx.Scope == RuleScope.OutOfCombat)
+                        OutOfCombatSpawnOverflowHandlers.TryGetValue(ctx.ActiveExecution, out overflowHandler);
                     var addedSpawned = new List<CardInstance>(defaultSpawnLimit ?? 4);
+                    int overflowedCount = 0;
                     var attrDurTarget = isTemporary ? DurationTarget.Combat : DurationTarget.Permanent;
 
                     bool TryFinalizeAndPlaceSpawned(CardInstance c)
@@ -2744,6 +2787,14 @@ public static class AbilityExecutor
                             receiver.Stash.Cards.Add(c);
                             added = true;
                         }
+                        else if (overflowHandler != null)
+                        {
+                            // Bug 5：局外奇遇步骤多张生卡满槽溢出时不再静默丢弃，交由调用方执行权威溢出折卖/等比退费，
+                            // 并返回 true 令 SpawnQueryEngine 继续结算同批剩余配额（不计入 addedSpawned，不触发 OnCardSpawned）。
+                            overflowedCount++;
+                            overflowHandler(receiver, c);
+                            return true;
+                        }
                         else
                         {
                             added = false;
@@ -2779,6 +2830,16 @@ public static class AbilityExecutor
                     else
                     {
                         bool spawnsTiny = HasTinySpawnAttribute(action, spawnCtx);
+                        bool explicitIdListOnly = overflowHandler != null && HasOnlyExplicitIdListGroups(effectiveSpawnCtx);
+                        Func<int?> maxWidthProvider = overflowHandler != null
+                            ? (explicitIdListOnly
+                                ? () => null
+                                : () =>
+                                {
+                                    int fit = GetMaxFitItemSlotWidth(receiver);
+                                    return fit > 0 ? fit : null;
+                                })
+                            : () => GetMaxFitItemSlotWidth(receiver);
                         spawned = SpawnQueryEngine.SpawnCards(
                             effectiveSpawnCtx,
                             spawnCtx,
@@ -2787,7 +2848,7 @@ public static class AbilityExecutor
                             validAssetIds: null,
                             archetypeResolver: null,
                             rules: null,
-                            maxItemSlotWidthProvider: () => GetMaxFitItemSlotWidth(receiver),
+                            maxItemSlotWidthProvider: maxWidthProvider,
                             spawnAppliesTiny: spawnsTiny,
                             tryAcceptCard: TryFinalizeAndPlaceSpawned,
                             defaultInheritTier: false,
@@ -2800,7 +2861,7 @@ public static class AbilityExecutor
                         LastSpawnedCardsMap.Add(ctx.ActiveExecution, addedSpawned);
                         return true;
                     }
-                    return false;
+                    return overflowedCount > 0;
                 }
 
                 case "TActionGameDealCards":

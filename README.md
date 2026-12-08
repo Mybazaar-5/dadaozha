@@ -65,9 +65,8 @@
 
 前往本仓库 **[Releases](https://github.com/Mybazaar-5/dadaozha/releases)** 下载最新完整发布包：
 
-1. **图形启动器一键玩（推荐）**：完整解压整包后直接双击 **`BazaarHub\BazaarHub.exe`**（Windows 版启动器与本地单机服务端均已内置完整 .NET 8 运行环境，**免安装任何 .NET Runtime，裸机解压即玩**）。程序会自动定位本机 Steam PTR 客户端、首次启动单机服时自动提取运行所需的 4 个只读原版 DLL、`GameData.db` 与多语包，并增量同步插件与 Mod 资产，一键启动本地单机或连接自建远程服。
-2. **命令行单机离线玩**：解压后直接双击 **`启动本地单机版.bat`**，自动补齐原版资产、部署补丁并在本机 `127.0.0.1:8080` 拉起服务端后启动游戏，退出游戏自动保存并关服。
-3. **搭建自己的云端 / 局域网多人服**：参照 [docs/DEPLOY.md](docs/DEPLOY.md) 使用发布包内的 `server-linux/`（附一键脚本 `deploy-linux.sh`）或 `server/` 部署；好友运行 `install.bat` 选 `[2]` 或在 `BazaarHub.exe` 中填入服务器地址即可联机。
+1. **一键图形启动器开玩（推荐）**：完整解压整包后，直接双击根目录的 **`启动大巴扎.bat`**（即 `BazaarHub\BazaarHub.exe` 快捷入口；Windows 版启动器与本地单机服务端均已内置完整 .NET 8 运行环境，**免安装任何 .NET Runtime，裸机解压即玩**）。程序会自动定位本机 Steam PTR 客户端、首次启动单机服时自动提取运行所需的 4 个只读原版 DLL、`GameData.db` 与多语包，自动避让本地端口冲突并增量同步插件与 Mod 资产，一键启动本地单机或连接自建远程服。
+2. **搭建自己的云端 / 局域网多人服**：参照 [docs/DEPLOY.md](docs/DEPLOY.md) 使用发布包内的 `server-linux/`（附一键脚本 `deploy-linux.sh`）或 `server/` 部署；好友解压后双击 **`启动大巴扎.bat`** 在 `BazaarHub` 启动器中填入你的服务器地址即可联机。
 
 ### 方式二：从源码编译运行
 
@@ -105,7 +104,7 @@ dotnet test Bazaar.sln -c Release
 | `src/BazaarProbe` / `src/EngineSmoke` | 协议高压压测器与引擎冒烟工具 |
 | `mods/bazaar-chronicles-sample` | 官方端到端示例扩展包（自定义卡牌/技能/奇遇/词条/PNG 贴图） |
 | `tools/` | Mod SDK CLI、离线兼容体检器 `compat_doctor.py`、汉化热更词典 `tools/data/`、单机与部署脚本 |
-| `dist/client/` | 防撞号安装器（双 DLL 部署）、单机引导脚本与客户端默认配置模板 |
+| `dist/client/` | 根目录一键引导入口（`启动大巴扎.bat`）、客户端说明文档与默认配置模板 |
 | `docs/` | 部署运维指南、Mod 创作标准手册、JSON Schema 与 AI 创作 Skill |
 
 </details>

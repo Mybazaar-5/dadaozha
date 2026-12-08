@@ -81,6 +81,7 @@ public sealed class GameDataRepository
         SourceDataPath = string.IsNullOrEmpty(sourceDataPath) ? sourceZipPath : sourceDataPath;
         Localization = localization;
         GameMode = gameMode;
+        ApplyOfficialHeroEligibilityPatches(cards);
         CardsById = cards;
         MonstersById = monsters;
         LevelUps = levelUps;
@@ -255,6 +256,32 @@ public sealed class GameDataRepository
             kv => kv.Key,
             kv => (IReadOnlyList<CardTemplate>)kv.Value,
             StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 官服 Patch 20.2 英雄升级资格幂等补齐（LU-02 / LU-03）：
+    /// 1) Lv3 Bronze item (1453be13) / Bronze Loot (146907bc) 前置条件放行了 Karnok 但旧 DB 卡牌 Heroes 遗漏 Karnok；
+    /// 2) Patch 20.2 Hotfix (2026-11-20) 为暴击训练师 Vermir (Level Up) (922b9031) 补入 Stelle。
+    /// 幂等去重，未来 DB 升级自带后自动无操作。
+    /// </summary>
+    private static void ApplyOfficialHeroEligibilityPatches(Dictionary<string, CardTemplate> cards)
+    {
+        EnsureHeroTag(cards, "1453be13-1d81-45ea-82a5-7d1ef35ec78b", HeroNames.Karnok); // Bronze item (Level Up)
+        EnsureHeroTag(cards, "146907bc-135e-4d54-bf13-f530605ee673", HeroNames.Karnok); // Bronze Loot (Level Up)
+        EnsureHeroTag(cards, "922b9031-c859-479c-95c4-18234a366c63", HeroNames.Stelle); // Vermir (Level Up)
+    }
+
+    private static void EnsureHeroTag(Dictionary<string, CardTemplate> cards, string cardId, string heroName)
+    {
+        if (!cards.TryGetValue(cardId, out var tpl) || tpl == null)
+            return;
+        tpl.Heroes ??= new List<string>();
+        for (int i = 0; i < tpl.Heroes.Count; i++)
+        {
+            if (string.Equals(tpl.Heroes[i], heroName, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        tpl.Heroes.Add(heroName);
     }
 
     /// <summary>

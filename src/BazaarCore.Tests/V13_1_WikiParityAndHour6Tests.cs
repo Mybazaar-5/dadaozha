@@ -266,20 +266,33 @@ public sealed class V13_1_WikiParityAndHour6Tests
     {
         var fx = Fx.Value;
 
-        // 1. 校验 CardPool.HourlyEncounters 彻底清除 12 座附魔祭坛与 8 个 Partner Portal - Forja
+        // 1. 校验 CardPool.HourlyEncounters 仅包含官方 4 座常规地图基座 + Day 10+ 12 座 Always 野外定向附魔祭坛（<= 16 座），
+        //    彻底排除全部 (Level Up) 升级版祭坛、仅限升级的 Languid Dunes / Tranquil Spring / Frozen Tomb 与 8 个 Partner Portal - Forja
+        var allowedBasePedestalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            CardPool.PedestalB1B2Id,
+            CardPool.PedestalSterlingId,
+            CardPool.PedestalForjaId,
+            CardPool.PedestalTheArtistId,
+        };
         foreach (string hero in HeroNames.PlayableHeroes)
         {
             var hourlyPeds = fx.Pool.HourlyEncounters(hero, "PedestalEncounter");
             Assert.NotEmpty(hourlyPeds);
             foreach (var ped in hourlyPeds)
             {
-                Assert.DoesNotContain(ped.Id, CardPool.NonHourlyMilestoneEnchantPedestalIds);
+                Assert.True(
+                    allowedBasePedestalIds.Contains(ped.Id) || CardPool.WildDay10EnchantPedestalIds.Contains(ped.Id),
+                    $"常规小时基座池出现非白名单基座: {ped.InternalName} ({ped.Id})");
+                Assert.False(
+                    ped.InternalName.Contains("(Level Up)", StringComparison.OrdinalIgnoreCase),
+                    $"常规小时基座池不应包含 (Level Up) 升级祭坛: {ped.InternalName}");
                 Assert.False(
                     ped.InternalName.StartsWith("Partner Portal - Forja", StringComparison.OrdinalIgnoreCase),
                     $"常规小时基座池不应包含 Partner Portal 子基座: {ped.InternalName}");
             }
-            // 仅保留官方 4 座地图基座（B1&B2 / Sterling / Forja / The Artist）
-            Assert.True(hourlyPeds.Count <= 4, $"常规小时 PedestalEncounter 应 <= 4 座，实际 {hourlyPeds.Count}");
+            // 官方 4 座常规基座 + 12 座 Day 10+ Always 野外附魔祭坛 = 至多 16 座
+            Assert.True(hourlyPeds.Count <= 16, $"常规小时 PedestalEncounter 应 <= 16 座（4 常规 + 12 野外 Day10+），实际 {hourlyPeds.Count}");
         }
 
         // 2. 跨 Day 1..10 × Hour 1/2/4/5 共 400 轮发牌统计
@@ -322,12 +335,18 @@ public sealed class V13_1_WikiParityAndHour6Tests
                         var tpl = fx.Pool.Get(tplId);
                         Assert.NotNull(tpl);
 
-                        // 绝对不允许误刷 12 座 Lv10/Fates 定向附魔台或 Partner Portal - Forja
-                        Assert.DoesNotContain(tplId, CardPool.NonHourlyMilestoneEnchantPedestalIds);
-                        Assert.False(tpl!.InternalName.StartsWith("Partner Portal - Forja", StringComparison.OrdinalIgnoreCase));
+                        // Day 1–9 严禁刷出 12 座 Day 10+ 野外附魔祭坛；全天严禁 (Level Up) 祭坛、Languid Dunes/Tranquil Spring 与 Partner Portal - Forja
+                        if (d <= 9)
+                        {
+                            Assert.DoesNotContain(tplId, CardPool.WildDay10EnchantPedestalIds);
+                        }
+                        Assert.False(tpl!.InternalName.Contains("(Level Up)", StringComparison.OrdinalIgnoreCase));
+                        Assert.False(tpl.InternalName.StartsWith("Languid Dunes", StringComparison.OrdinalIgnoreCase));
+                        Assert.False(tpl.InternalName.StartsWith("Tranquil Spring", StringComparison.OrdinalIgnoreCase));
+                        Assert.False(tpl.InternalName.StartsWith("Partner Portal - Forja", StringComparison.OrdinalIgnoreCase));
 
-                        // 校验单卡天数窗与单局唯一门禁
-                        Assert.True(ShopEngine.IsWithinOfficialDayWindow(tpl, (int)d, (int)h),
+                        // 校验单卡天数窗（含英雄差异门控）与单局唯一门禁
+                        Assert.True(ShopEngine.IsWithinOfficialDayWindow(tpl, (int)d, (int)h, run.Hero.ToString()),
                             $"Day {d} Hour {h} 违规刷出窗口外遭遇: {tpl.InternalName}");
 
                         if (ce.Type == ECardType.PedestalEncounter)

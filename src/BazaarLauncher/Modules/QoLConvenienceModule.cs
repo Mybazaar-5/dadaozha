@@ -10,6 +10,7 @@ using BazaarGameShared.Domain.Runs;
 using BazaarLauncher.Core;
 using BazaarModSdk;
 using HarmonyLib;
+using Newtonsoft.Json.Linq;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -123,18 +124,24 @@ internal static class QoLDecisionCore
         return true;
     }
 
-    internal static int ScaleChestDelayMs(int originalMs, bool fastEnabled, int minSafeMs = 15)
+    internal static int ScaleChestDelayMs(int originalMs, bool fastEnabled, int minSafeMs = 5)
     {
         if (!fastEnabled || originalMs <= minSafeMs) return originalMs;
-        int scaled = (int)Math.Round(originalMs * 0.18);
+        int scaled = (int)Math.Round(originalMs * 0.05);
         return Math.Max(minSafeMs, Math.Min(originalMs, scaled));
     }
 
-    internal static float ScaleChestDurationSec(float originalSec, bool fastEnabled, float minSafeSec = 0.12f)
+    internal static float ScaleChestDurationSec(float originalSec, bool fastEnabled, float minSafeSec = 0.05f)
     {
         if (!fastEnabled || originalSec <= minSafeSec) return originalSec;
-        float scaled = originalSec * 0.20f;
+        float scaled = originalSec * 0.08f;
         return Math.Max(minSafeSec, Math.Min(originalSec, scaled));
+    }
+
+    internal static float ComputeFastChestEndOfRunClaimDelay(float originalDelaySec, bool fastEnabled)
+    {
+        if (!fastEnabled || originalDelaySec <= 0.35f) return originalDelaySec;
+        return 0.35f;
     }
 
     /// <summary>
@@ -662,6 +669,32 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private readonly List<WeakReference<GameObject>> _spawnedHeroExcludeBadges = new();
     private readonly Dictionary<int, ChestOriginalTimings> _chestOriginalTimings = new();
     private readonly List<WeakReference<object>> _trackedChestControllers = new();
+    private readonly List<WeakReference<object>> _trackedSingleChests = new();
+    private readonly List<WeakReference<Component>> _trackedEorChestDirectors = new();
+
+    // ── 3D 开箱场景极速暗金控制浮条与汇总弹窗运行时引用 ────────────────────────
+    private GameObject _chestOverlayCanvasGo;
+    private GameObject _chestOverlayBarGo;
+    private TextMeshProUGUI _chestOverlayCountText;
+    private Button _chestOverlayOpen1Btn;
+    private Button _chestOverlayOpen10Btn;
+    private TextMeshProUGUI _chestOverlayOpen10Text;
+    private Button _chestOverlayOpenAllBtn;
+    private TextMeshProUGUI _chestOverlayToggleText;
+    private GameObject _chestSummaryCanvasGo;
+    private GameObject _chestSummaryModalGo;
+    private TextMeshProUGUI _chestSummaryTitleText;
+    private TextMeshProUGUI _chestSummaryStatsText;
+    private TextMeshProUGUI _chestSummaryBodyText;
+    private volatile bool _chestBatchBusy;
+    private static int _batchOpenInFlight;
+    private bool _pendingExitEmptyChestScene;
+    private float _pendingExitEmptyChestSceneAt;
+    private float _nextChestBarRefreshAt;
+    private bool _summaryEscLegacyDisabled;
+
+    internal static bool IsBatchOpenInFlight => Volatile.Read(ref _batchOpenInFlight) != 0;
+    internal bool IsFastChestSummaryOpen => _chestSummaryModalGo != null && _chestSummaryModalGo.activeSelf;
 
     // ── PvE 战后自动跳过状态 ─────────────────────────────────────────────────
     private static volatile bool _pveReplayReady;
@@ -825,7 +858,45 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static FieldInfo[] _chestIntDelayFields;
     private static FieldInfo[] _chestFloatDurationFields;
     private static PropertyInfo[] _chestTimelineProps;
+    private static PropertyInfo _chestSceneIsTransitioningProp;
+    private static FieldInfo _chestSceneIsTransitioningField;
+    private static int _multiSelectAutoPullToken;
+    private static int _multiSelectAutoPullConsumedToken;
     private static PropertyInfo _chestStateMachineProp;
+
+    // ChestController（单箱自身 12 个 PlayableDirector）与状态机快捷操作反射句柄
+    private static Type _chestControllerType;
+    private static readonly string[] SingleChestTimelineFieldNames =
+    {
+        "selectionTimelineDirector",
+        "closedTimelineDirector",
+        "fallTimelineDirector",
+        "fallNextTimelineDirector",
+        "fallNoLandTimelineDirector",
+        "fallMultiOpenTimelineDirectorA",
+        "fallMultiOpenTimelineDirectorB",
+        "fallMultiOpenTimelineDirectorC",
+        "multiOpenTimelineDirector",
+        "openTimelineDirector",
+        "_showDuplicateTimelineDirector",
+        "removeTimelineDirector",
+    };
+    private static FieldInfo[] _singleChestTimelineFields;
+    private static MethodInfo _chestSceneCurrentStateNameMethod;
+    private static PropertyInfo _chestSceneWheelProp;
+    private static PropertyInfo _chestSceneLeverProp;
+    private static FieldInfo _chestSceneCanShowDetailsField;
+    private static MethodInfo _chestSceneMultiSelectClickMethod;
+    private static MethodInfo _chestWheelOpenSelectedMethod;
+    private static MethodInfo _chestLeverShowLeverMethod;
+    private static MethodInfo _chestLeverShowCtaMethod;
+    private static MethodInfo _chestLeverToggleColliderMethod;
+    private static MethodInfo _chestLeverPullMethod;
+    private static PropertyInfo _chestLeverCanPullProp;
+    private static EventInfo _chestLeverOnPulledEvent;
+    private static MethodInfo _stateMultiSelectTriggerMethod;
+    private static MethodInfo _stateMultiOpenNextMultiMethod;
+    private static FieldInfo _eorChestDropDirectorField;
 
     // RunManager / Services（快捷投降官方链路）
     private static Type _servicesType;
@@ -1013,6 +1084,28 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             _quickSurrenderBtnBg = null;
             _quickSurrenderBtnText = null;
         }
+        if (_chestOverlayCanvasGo != null)
+        {
+            UnityEngine.Object.Destroy(_chestOverlayCanvasGo);
+            _chestOverlayCanvasGo = null;
+            _chestOverlayBarGo = null;
+            _chestOverlayCountText = null;
+            _chestOverlayOpen1Btn = null;
+            _chestOverlayOpen10Btn = null;
+            _chestOverlayOpen10Text = null;
+            _chestOverlayOpenAllBtn = null;
+            _chestOverlayToggleText = null;
+        }
+        if (_chestSummaryCanvasGo != null)
+        {
+            UnityEngine.Object.Destroy(_chestSummaryCanvasGo);
+            _chestSummaryCanvasGo = null;
+            _chestSummaryModalGo = null;
+            _chestSummaryTitleText = null;
+            _chestSummaryStatsText = null;
+            _chestSummaryBodyText = null;
+        }
+        _pendingExitEmptyChestScene = false;
     }
 
     // ── 主线程轻量化心跳 ─────────────────────────────────────────────────────
@@ -1022,6 +1115,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         TimeScaleScopeManager.TickOnMainThread(this);
         TickPveAutoSkip();
         TickQuickSurrenderUi();
+        TickFastChestRuntime();
     }
 
     // ── 反射成员一次性解析（严格对齐 docs/recon/src_runtime/）────────────────
@@ -1238,6 +1332,59 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             {
                 _chestTimelineProps[i] = _chestSceneControllerType.GetProperty(ChestTimelinePropNames[i], anyInst);
             }
+            _chestSceneCurrentStateNameMethod ??= _chestSceneControllerType.GetMethod("CurrentStateName", anyInst, null, Type.EmptyTypes, null);
+            _chestSceneIsTransitioningProp ??= _chestSceneControllerType.GetProperty("IsTransitioning", anyInst | BindingFlags.FlattenHierarchy);
+            _chestSceneIsTransitioningField ??= _chestSceneControllerType.GetField("_isTransitioning", anyInst | BindingFlags.FlattenHierarchy)
+                ?? _chestSceneControllerType.GetField("isTransitioning", anyInst | BindingFlags.FlattenHierarchy);
+            _chestSceneWheelProp ??= _chestSceneControllerType.GetProperty("ChestWheel", anyInst);
+            _chestSceneLeverProp ??= _chestSceneControllerType.GetProperty("MultiOpenLever", anyInst);
+            _chestSceneCanShowDetailsField ??= _chestSceneControllerType.GetField("canShowDetailsPanel", anyInst);
+            _chestSceneMultiSelectClickMethod ??= _chestSceneControllerType.GetMethod("OnMultiSelectButtonClickedHandler", anyInst, null, Type.EmptyTypes, null);
+        }
+
+        _chestControllerType ??= GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.ChestController");
+        if (_chestControllerType != null && _singleChestTimelineFields == null)
+        {
+            _singleChestTimelineFields = new FieldInfo[SingleChestTimelineFieldNames.Length];
+            for (int i = 0; i < SingleChestTimelineFieldNames.Length; i++)
+            {
+                _singleChestTimelineFields[i] = _chestControllerType.GetField(SingleChestTimelineFieldNames[i], anyInst);
+            }
+        }
+
+        var chestWheelType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.ChestWheelController");
+        if (chestWheelType != null)
+        {
+            _chestWheelOpenSelectedMethod ??= chestWheelType.GetMethod("OpenSelectedChest", anyInst, null, Type.EmptyTypes, null);
+        }
+
+        var chestLeverType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.ChestLever");
+        if (chestLeverType != null)
+        {
+            _chestLeverShowLeverMethod ??= chestLeverType.GetMethod("ShowLever", anyInst, null, new[] { typeof(bool), typeof(bool) }, null);
+            _chestLeverShowCtaMethod ??= chestLeverType.GetMethod("ShowCallToAction", anyInst, null, Type.EmptyTypes, null);
+            _chestLeverToggleColliderMethod ??= chestLeverType.GetMethod("ToggleCircleCollider", anyInst, null, new[] { typeof(bool) }, null);
+            _chestLeverPullMethod ??= chestLeverType.GetMethod("Pull", anyInst, null, Type.EmptyTypes, null);
+            _chestLeverCanPullProp ??= chestLeverType.GetProperty("CanPull", anyInst);
+            _chestLeverOnPulledEvent ??= chestLeverType.GetEvent("OnAnimationLeverPulled", anyInst);
+        }
+
+        var stateMultiSelType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.States.StateMultiSelect");
+        if (stateMultiSelType != null)
+        {
+            _stateMultiSelectTriggerMethod ??= stateMultiSelType.GetMethod("OnMultiOpenTriggered", anyInst, null, Type.EmptyTypes, null);
+        }
+
+        var stateMultiOpenTypeRef = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.States.StateMultiOpen");
+        if (stateMultiOpenTypeRef != null)
+        {
+            _stateMultiOpenNextMultiMethod ??= stateMultiOpenTypeRef.GetMethod("OpenNextMulti", anyInst, null, Type.EmptyTypes, null);
+        }
+
+        var eorChestType = GameInspector.FindTypeSafe("TheBazaar.EndOfRunChestController");
+        if (eorChestType != null)
+        {
+            _eorChestDropDirectorField ??= eorChestType.GetField("chestDropDirector", anyInst);
         }
 
         var chestStateBaseType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.States.ChestSceneState");
@@ -1618,7 +1765,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             }
         }
 
-        // 8. [减负 6] FastChestOpening（快速开箱）
+        // 8. [减负 6] FastChestOpening（极速开箱：场景 14 + 单箱 12 Timeline 实时 8x / 延迟压缩 / 免 VFX / 跳过重复转钻 / 自动拉杆 / 局后领奖加速）
         var chestType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.ChestSceneController");
         if (chestType != null)
         {
@@ -1630,6 +1777,112 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                     postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestSceneStartPostfix)),
                     optional: true,
                     label: "QoL.ChestSceneController.Start");
+            }
+            var spawnChestM = AccessTools.Method(chestType, "SpawnChest");
+            if (spawnChestM != null)
+            {
+                patcher.TryPatchMethod(
+                    spawnChestM,
+                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestSceneSpawnChestPostfix)),
+                    optional: true,
+                    label: "QoL.ChestSceneController.SpawnChest");
+            }
+        }
+
+        var chestCtrlType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.ChestController");
+        if (chestCtrlType != null)
+        {
+            var cStart = AccessTools.Method(chestCtrlType, "Start", Type.EmptyTypes);
+            if (cStart != null)
+            {
+                patcher.TryPatchMethod(
+                    cStart,
+                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestControllerStartPostfix)),
+                    optional: true,
+                    label: "QoL.ChestController.Start");
+            }
+            var loadVfxM = AccessTools.Method(chestCtrlType, "LoadOpenVFX");
+            if (loadVfxM != null)
+            {
+                patcher.TryPatchMethod(
+                    loadVfxM,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestControllerLoadOpenVfxPrefix)),
+                    optional: true,
+                    label: "QoL.ChestController.LoadOpenVFX");
+            }
+            var playDupM = AccessTools.Method(chestCtrlType, "PlayDisplayDuplicateAsync", Type.EmptyTypes);
+            if (playDupM != null)
+            {
+                patcher.TryPatchMethod(
+                    playDupM,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestControllerPlayDisplayDuplicatePrefix)),
+                    optional: true,
+                    label: "QoL.ChestController.PlayDisplayDuplicateAsync");
+            }
+        }
+
+        var chestRewardType = AccessTools.TypeByName("TheBazaar.ChestRewardController");
+        if (chestRewardType != null)
+        {
+            var showVfxM = AccessTools.Method(chestRewardType, "ShowVFX");
+            if (showVfxM != null)
+            {
+                patcher.TryPatchMethod(
+                    showVfxM,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestRewardShowVfxPrefix)),
+                    optional: true,
+                    label: "QoL.ChestRewardController.ShowVFX");
+            }
+        }
+
+        var chestStateBase = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.ChestSceneState");
+        if (chestStateBase != null)
+        {
+            var updGemsM = AccessTools.Method(chestStateBase, "UpdateGemsWithDelay", new[] { typeof(int) });
+            if (updGemsM != null)
+            {
+                patcher.TryPatchMethod(
+                    updGemsM,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestUpdateGemsDelayPrefix)),
+                    optional: true,
+                    label: "QoL.ChestSceneState.UpdateGemsWithDelay");
+            }
+        }
+
+        var stateSelectType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.StateSelect");
+        if (stateSelectType != null)
+        {
+            var enterM = AccessTools.Method(stateSelectType, "Enter", Type.EmptyTypes);
+            if (enterM != null)
+            {
+                patcher.TryPatchMethod(
+                    enterM,
+                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                    optional: true,
+                    label: "QoL.StateSelect.Enter");
+            }
+        }
+
+        var stateMultiSelectType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.StateMultiSelect");
+        if (stateMultiSelectType != null)
+        {
+            var enterM = AccessTools.Method(stateMultiSelectType, "Enter", Type.EmptyTypes);
+            if (enterM != null)
+            {
+                patcher.TryPatchMethod(
+                    enterM,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                    optional: true,
+                    label: "QoL.StateMultiSelect.Enter");
+            }
+            var showUiM = AccessTools.Method(stateMultiSelectType, "ShowUI", Type.EmptyTypes);
+            if (showUiM != null)
+            {
+                patcher.TryPatchMethod(
+                    showUiM,
+                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestMultiSelectShowUiPostfix)),
+                    optional: true,
+                    label: "QoL.StateMultiSelect.ShowUI");
             }
         }
 
@@ -1645,6 +1898,15 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                     optional: true,
                     label: "QoL.StateOpen.Enter");
             }
+            var exitM = AccessTools.Method(stateOpenType, "Exit", Type.EmptyTypes);
+            if (exitM != null)
+            {
+                patcher.TryPatchMethod(
+                    exitM,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                    optional: true,
+                    label: "QoL.StateOpen.Exit");
+            }
         }
 
         var stateMultiOpenType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.StateMultiOpen");
@@ -1658,6 +1920,53 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                     prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
                     optional: true,
                     label: "QoL.StateMultiOpen.Enter");
+            }
+            var exitM = AccessTools.Method(stateMultiOpenType, "Exit", Type.EmptyTypes);
+            if (exitM != null)
+            {
+                patcher.TryPatchMethod(
+                    exitM,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                    optional: true,
+                    label: "QoL.StateMultiOpen.Exit");
+            }
+            var showLeverM = AccessTools.Method(stateMultiOpenType, "ShowLeverAfterTimeline", new[] { typeof(double) });
+            if (showLeverM != null)
+            {
+                patcher.TryPatchMethod(
+                    showLeverM,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestShowLeverAfterTimelinePrefix)),
+                    optional: true,
+                    label: "QoL.StateMultiOpen.ShowLeverAfterTimeline");
+            }
+        }
+
+        // 触类旁通：开启极速开箱时同步加速局后结算宝箱掉落与挑战 3s 领奖等待
+        var eorChestType = AccessTools.TypeByName("TheBazaar.EndOfRunChestController");
+        if (eorChestType != null)
+        {
+            var playFallM = AccessTools.Method(eorChestType, "PlayFallAsync", Type.EmptyTypes);
+            if (playFallM != null)
+            {
+                patcher.TryPatchMethod(
+                    playFallM,
+                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(EndOfRunChestPlayFallPostfix)),
+                    optional: true,
+                    label: "QoL.EndOfRunChestController.PlayFallAsync");
+            }
+        }
+
+        var eorChallengesType = AccessTools.TypeByName("TheBazaar.EndOfRunChallengesController");
+        if (eorChallengesType != null)
+        {
+            var tryClaimM = AccessTools.Method(eorChallengesType, "TryClaimAllChallenges", Type.EmptyTypes);
+            if (tryClaimM != null)
+            {
+                patcher.TryPatchMethod(
+                    tryClaimM,
+                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(EndOfRunTryClaimAllPostfix)),
+                    optional: true,
+                    label: "QoL.EndOfRunChallengesController.TryClaimAllChallenges");
             }
         }
 
@@ -2299,6 +2608,10 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static bool VoStopIdleTimerPrefix(MonoBehaviour __instance)
     {
         if (__instance == null) return false;
+        if (VanillaRuntimeHotpathPatches.IsVoIdleTimerManaged)
+        {
+            return true;
+        }
         try
         {
             if (_voIdleCoroutineField?.GetValue(__instance) == null)
@@ -2596,12 +2909,226 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         }
     }
 
-    // ── [减负 6] FastChestOpening（快速开箱） ────────────────────────────────
+    // ── [减负 6] FastChestOpening（极速开箱全链路加速 + 场景浮条 + 批量直开汇总 + 藏品热同步）──
+
+    internal sealed class FastChestItemSummary
+    {
+        public string Id { get; set; } = "";
+        public string NormalizedId { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string Type { get; set; } = "";
+        public string Rarity { get; set; } = "Bronze";
+        public string HeroId { get; set; } = "";
+        public bool IsCardSkin { get; set; }
+    }
+
+    internal sealed class FastChestBatchResult
+    {
+        public bool Ok { get; set; }
+        public string Error { get; set; } = "";
+        public int OpenedCount { get; set; }
+        public int RemainingChests { get; set; } = -1;
+        public int NewCount { get; set; }
+        public int DuplicateCount { get; set; }
+        public int GemsAwarded { get; set; }
+        public int TotalGems { get; set; } = -1;
+        public Dictionary<string, int> RarityCounts { get; } = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Legendary"] = 0,
+            ["Diamond"] = 0,
+            ["Gold"] = 0,
+            ["Silver"] = 0,
+            ["Bronze"] = 0,
+        };
+        public List<string> AddedCollectionIds { get; } = new();
+        public List<FastChestItemSummary> NewItems { get; } = new();
+    }
 
     private static void ChestSceneStartPostfix(object __instance)
     {
         if (__instance == null) return;
         Instance?.TrackAndApplyChestTimings(__instance);
+        Instance?.RefreshChestSceneOverlayUi(force: true);
+    }
+
+    private static void ChestSceneSpawnChestPostfix(object __result)
+    {
+        if (__result == null) return;
+        Instance?.TrackSingleChest(__result);
+    }
+
+    private static void ChestControllerStartPostfix(object __instance)
+    {
+        if (__instance == null) return;
+        Instance?.TrackSingleChest(__instance);
+    }
+
+    private static bool ChestControllerLoadOpenVfxPrefix(ref Task __result)
+    {
+        if (BazaarLauncherPlugin.FastChestOpening?.Value != true) return true;
+        __result = Task.CompletedTask;
+        return false;
+    }
+
+    private static bool ChestRewardShowVfxPrefix(ref Task __result)
+    {
+        if (BazaarLauncherPlugin.FastChestOpening?.Value != true) return true;
+        __result = Task.CompletedTask;
+        return false;
+    }
+
+    private static bool ChestControllerPlayDisplayDuplicatePrefix(ref Task __result)
+    {
+        if (BazaarLauncherPlugin.FastChestOpening?.Value != true) return true;
+        __result = Task.CompletedTask;
+        return false;
+    }
+
+    private static void ChestUpdateGemsDelayPrefix(ref int delay)
+    {
+        if (BazaarLauncherPlugin.FastChestOpening?.Value != true) return;
+        if (delay > 50) delay = 50;
+    }
+
+    private static bool IsChestSceneTransitioning(object sm)
+    {
+        if (sm == null) return true;
+        try
+        {
+            if (_chestSceneIsTransitioningProp?.GetValue(sm) is bool p) return p;
+            if (_chestSceneIsTransitioningField?.GetValue(sm) is bool f) return f;
+        }
+        catch { }
+        return false;
+    }
+
+    private static string GetChestSceneStateName(object sm)
+    {
+        if (sm == null || _chestSceneCurrentStateNameMethod == null) return string.Empty;
+        try
+        {
+            return _chestSceneCurrentStateNameMethod.Invoke(sm, null)?.ToString() ?? string.Empty;
+        }
+        catch { return string.Empty; }
+    }
+
+    private static void ChestMultiSelectShowUiPostfix(object __instance)
+    {
+        if (BazaarLauncherPlugin.FastChestOpening?.Value != true) return;
+        if (__instance == null || _stateMultiSelectTriggerMethod == null) return;
+        try
+        {
+            var smProp = _chestStateMachineProp
+                ?? __instance.GetType().GetProperty("_stateMachine", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+            var sm = smProp?.GetValue(__instance);
+            if (sm == null || (sm is UnityEngine.Object smUo && smUo == null)) return;
+
+            // 先立即禁用拉杆碰撞体并解绑 OnAnimationLeverPulled，消除与玩家手动并发拉杆的重入竞态
+            var lever = _chestSceneLeverProp?.GetValue(sm);
+            if (lever != null && !(lever is UnityEngine.Object lvUo && lvUo == null))
+            {
+                _chestLeverToggleColliderMethod?.Invoke(lever, new object[] { false });
+                if (_chestLeverOnPulledEvent != null)
+                {
+                    var handler = Delegate.CreateDelegate(typeof(Action), __instance, _stateMultiSelectTriggerMethod);
+                    _chestLeverOnPulledEvent.RemoveEventHandler(lever, handler);
+                }
+            }
+
+            // 通过主线程队列延迟到本帧 ResetPull() + CompleteEnter() 完成后再安全触发，且严格防重入与状态校验
+            int token = Interlocked.Increment(ref _multiSelectAutoPullToken);
+            object capturedState = __instance;
+            object capturedSm = sm;
+            MainThreadDispatcher.Enqueue(() =>
+            {
+                try
+                {
+                    if (BazaarLauncherPlugin.FastChestOpening?.Value != true) return;
+                    if (Volatile.Read(ref _multiSelectAutoPullToken) != token) return;
+                    if (Interlocked.Exchange(ref _multiSelectAutoPullConsumedToken, token) == token) return;
+                    if (capturedSm == null || (capturedSm is UnityEngine.Object uo && uo == null)) return;
+                    if (!string.Equals(GetChestSceneStateName(capturedSm), "MultiSelect", StringComparison.OrdinalIgnoreCase)) return;
+                    if (IsChestSceneTransitioning(capturedSm)) return;
+
+                    _stateMultiSelectTriggerMethod.Invoke(capturedState, null);
+                }
+                catch (Exception ex) { DiagLog.SwallowOnce("QoL.ChestMultiSelectAutoPullDeferred", ex); }
+            });
+        }
+        catch (Exception diagEx) { DiagLog.SwallowOnce("QoL.ChestMultiSelectAutoPull", diagEx); }
+    }
+
+    private static bool ChestShowLeverAfterTimelinePrefix(object __instance, ref double playtime, ref IEnumerator __result)
+    {
+        if (BazaarLauncherPlugin.FastChestOpening?.Value != true) return true;
+        try
+        {
+            var smProp = _chestStateMachineProp
+                ?? __instance?.GetType().GetProperty("_stateMachine", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+            var sm = smProp?.GetValue(__instance);
+            if (sm != null && _chestSceneLeverProp != null && _chestLeverShowLeverMethod != null
+                && _chestLeverShowCtaMethod != null && _chestLeverOnPulledEvent != null && _stateMultiOpenNextMultiMethod != null)
+            {
+                __result = FastShowLeverAfterTimelineCoroutine(__instance, sm);
+                return false;
+            }
+            playtime = 0.0;
+        }
+        catch (Exception diagEx)
+        {
+            DiagLog.SwallowOnce("QoL.ChestShowLeverAfterTimelinePrefix", diagEx);
+            playtime = 0.0;
+        }
+        return true;
+    }
+
+    private static IEnumerator FastShowLeverAfterTimelineCoroutine(object stateMultiOpen, object sm)
+    {
+        yield return new WaitForSeconds(0.08f);
+        try
+        {
+            if (sm == null || (sm is UnityEngine.Object smUo && smUo == null)) yield break;
+            // 退场保护：80ms 后若玩家已离开 MultiOpen 状态或正在切换场景，严禁误显示拉杆或重绑事件
+            if (!string.Equals(GetChestSceneStateName(sm), "MultiOpen", StringComparison.OrdinalIgnoreCase))
+            {
+                yield break;
+            }
+            var lever = _chestSceneLeverProp?.GetValue(sm);
+            if (lever != null && !(lever is UnityEngine.Object lvUo && lvUo == null))
+            {
+                _chestLeverShowLeverMethod?.Invoke(lever, new object[] { true, true });
+                _chestLeverShowCtaMethod?.Invoke(lever, null);
+                if (_chestLeverOnPulledEvent != null && _stateMultiOpenNextMultiMethod != null)
+                {
+                    var handler = Delegate.CreateDelegate(typeof(Action), stateMultiOpen, _stateMultiOpenNextMultiMethod);
+                    _chestLeverOnPulledEvent.RemoveEventHandler(lever, handler);
+                    _chestLeverOnPulledEvent.AddEventHandler(lever, handler);
+                }
+            }
+            _chestSceneCanShowDetailsField?.SetValue(sm, true);
+        }
+        catch (Exception diagEx) { DiagLog.SwallowOnce("QoL.FastShowLeverCoroutine", diagEx); }
+    }
+
+    private static void EndOfRunChestPlayFallPostfix(object __instance)
+    {
+        if (BazaarLauncherPlugin.FastChestOpening?.Value != true) return;
+        if (__instance == null || _eorChestDropDirectorField == null) return;
+        try
+        {
+            if (_eorChestDropDirectorField.GetValue(__instance) is Component dir && dir != null)
+            {
+                Instance?.TrackAndBoostEorChestDirector(dir);
+            }
+        }
+        catch (Exception diagEx) { DiagLog.SwallowOnce("QoL.EndOfRunChestPlayFallPostfix", diagEx); }
+    }
+
+    private static void EndOfRunTryClaimAllPostfix(ref float __result)
+    {
+        __result = QoLDecisionCore.ComputeFastChestEndOfRunClaimDelay(
+            __result,
+            BazaarLauncherPlugin.FastChestOpening?.Value == true);
     }
 
     private static void ChestStateEnterPrefix(object __instance)
@@ -2615,9 +3142,172 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             if (sm != null)
             {
                 Instance?.TrackAndApplyChestTimings(sm);
+                Instance?.RefreshChestSceneOverlayUi(force: true);
             }
         }
         catch { }
+    }
+
+    private void TrackSingleChest(object chestCtrl)
+    {
+        if (chestCtrl == null || (chestCtrl is UnityEngine.Object uo && uo == null)) return;
+        bool exists = false;
+        for (int i = _trackedSingleChests.Count - 1; i >= 0; i--)
+        {
+            if (!_trackedSingleChests[i].TryGetTarget(out var t) || t == null || (t is UnityEngine.Object tuo && tuo == null))
+            {
+                _trackedSingleChests.RemoveAt(i);
+            }
+            else if (ReferenceEquals(t, chestCtrl))
+            {
+                exists = true;
+            }
+        }
+        if (!exists) _trackedSingleChests.Add(new WeakReference<object>(chestCtrl));
+        if (BazaarLauncherPlugin.FastChestOpening?.Value == true)
+        {
+            ApplySpeedToSingleChestTimelines(chestCtrl, 8.0);
+        }
+    }
+
+    private void TrackAndBoostEorChestDirector(Component dir)
+    {
+        if (dir == null) return;
+        bool exists = false;
+        for (int i = _trackedEorChestDirectors.Count - 1; i >= 0; i--)
+        {
+            if (!_trackedEorChestDirectors[i].TryGetTarget(out var t) || t == null)
+            {
+                _trackedEorChestDirectors.RemoveAt(i);
+            }
+            else if (ReferenceEquals(t, dir))
+            {
+                exists = true;
+            }
+        }
+        if (!exists) _trackedEorChestDirectors.Add(new WeakReference<Component>(dir));
+        TrySetDirectorSpeedIfPlaying(dir, 6.0, onlyIfPlaying: false);
+    }
+
+    private static void TrySetDirectorSpeedIfPlaying(Component dir, double targetSpeed, bool onlyIfPlaying)
+    {
+        if (dir == null) return;
+        if (onlyIfPlaying && TimeScaleScopeManager.GetDirectorPlayState(dir) != PlayState.Playing) return;
+        if (TimeScaleScopeManager.TryGetPlayableGraph(dir, out var g) && g.IsValid() && g.GetRootPlayableCount() > 0)
+        {
+            var root = g.GetRootPlayable(0);
+            if (Math.Abs(root.GetSpeed() - targetSpeed) > 0.05)
+            {
+                root.SetSpeed(targetSpeed);
+            }
+        }
+    }
+
+    private static void ApplySpeedToSingleChestTimelines(object singleChest, double speed, bool onlyIfPlaying = false)
+    {
+        if (singleChest == null || (singleChest is UnityEngine.Object uo && uo == null) || _singleChestTimelineFields == null) return;
+        for (int i = 0; i < _singleChestTimelineFields.Length; i++)
+        {
+            if (_singleChestTimelineFields[i]?.GetValue(singleChest) is Component dir && dir != null)
+            {
+                TrySetDirectorSpeedIfPlaying(dir, speed, onlyIfPlaying);
+            }
+        }
+    }
+
+    private void TickFastChestRuntime()
+    {
+        // 0. 汇总弹窗开启时支持按 Escape 优先关闭（不误关 F8 主面板，且与 CustomGameplayUI 同帧去重）
+        if (IsFastChestSummaryOpen
+            && CustomGameplayUI.LastEscConsumedFrame != Time.frameCount
+            && WasEscapePressedForSummaryModal())
+        {
+            CustomGameplayUI.MarkEscapeConsumedThisFrame();
+            CloseFastChestSummaryPopup();
+        }
+        else if (_pendingExitEmptyChestScene
+            && !IsFastChestSummaryOpen
+            && !IsBatchOpenInFlight
+            && !_chestBatchBusy
+            && (Time.unscaledTime - _pendingExitEmptyChestSceneAt) >= 0.6f)
+        {
+            // 非弹窗入口（如 GameDriver）在 3D 场景抽空全部宝箱后安全退出空轮盘
+            _pendingExitEmptyChestScene = false;
+            TryExitEmptyChestSceneIfNeeded();
+        }
+
+        bool fast = BazaarLauncherPlugin.FastChestOpening?.Value == true;
+        bool hasAnyTrackedScene = false;
+
+        // 1. 实时维护 14 个场景 Timeline 速率（彻底绕开 PlayableDirector.Play() 重建 PlayableGraph 复原 1x 的问题）
+        for (int i = _trackedChestControllers.Count - 1; i >= 0; i--)
+        {
+            if (!_trackedChestControllers[i].TryGetTarget(out var inst) || inst == null || (inst is UnityEngine.Object uo && uo == null))
+            {
+                _trackedChestControllers.RemoveAt(i);
+                continue;
+            }
+            hasAnyTrackedScene = true;
+            if (fast && _chestTimelineProps != null)
+            {
+                for (int k = 0; k < _chestTimelineProps.Length; k++)
+                {
+                    if (_chestTimelineProps[k]?.GetValue(inst) is Component dir && dir != null)
+                    {
+                        TrySetDirectorSpeedIfPlaying(dir, 8.0, onlyIfPlaying: true);
+                    }
+                }
+            }
+        }
+
+        // 2. 实时维护所有存活单箱（ChestController）12 个 Timeline 速率
+        if (_trackedSingleChests.Count > 0)
+        {
+            for (int i = _trackedSingleChests.Count - 1; i >= 0; i--)
+            {
+                if (!_trackedSingleChests[i].TryGetTarget(out var sc) || sc == null || (sc is UnityEngine.Object suo && suo == null))
+                {
+                    _trackedSingleChests.RemoveAt(i);
+                    continue;
+                }
+                if (fast)
+                {
+                    ApplySpeedToSingleChestTimelines(sc, 8.0, onlyIfPlaying: true);
+                }
+            }
+        }
+
+        // 3. 维护局后宝箱掉落 Timeline 速率
+        if (_trackedEorChestDirectors.Count > 0)
+        {
+            for (int i = _trackedEorChestDirectors.Count - 1; i >= 0; i--)
+            {
+                if (!_trackedEorChestDirectors[i].TryGetTarget(out var dir) || dir == null)
+                {
+                    _trackedEorChestDirectors.RemoveAt(i);
+                    continue;
+                }
+                if (fast)
+                {
+                    TrySetDirectorSpeedIfPlaying(dir, 6.0, onlyIfPlaying: true);
+                }
+            }
+        }
+
+        // 4. 节流刷新 3D 开箱场景暗金浮条显隐与余箱数
+        float now = Time.unscaledTime;
+        if (!hasAnyTrackedScene || !fast)
+        {
+            if (_chestOverlayBarGo != null && _chestOverlayBarGo.activeSelf)
+            {
+                _chestOverlayBarGo.SetActive(false);
+            }
+        }
+        else if (now >= _nextChestBarRefreshAt)
+        {
+            _nextChestBarRefreshAt = now + 0.25f;
+            RefreshChestSceneOverlayUi(force: false);
+        }
     }
 
     private void TrackAndApplyChestTimings(object chestCtrl)
@@ -2665,29 +3355,25 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             {
                 var f = _chestIntDelayFields[i];
                 if (f == null) continue;
-                int val = QoLDecisionCore.ScaleChestDelayMs(orig.IntDelays[i], fast, minSafeMs: i == 0 ? 10 : 25);
+                int val = QoLDecisionCore.ScaleChestDelayMs(orig.IntDelays[i], fast, minSafeMs: 5);
                 f.SetValue(chestCtrl, val);
             }
             for (int i = 0; i < _chestFloatDurationFields.Length; i++)
             {
                 var f = _chestFloatDurationFields[i];
                 if (f == null) continue;
-                float val = QoLDecisionCore.ScaleChestDurationSec(orig.FloatDurations[i], fast, minSafeSec: i == 2 ? 0.03f : 0.14f);
+                float val = QoLDecisionCore.ScaleChestDurationSec(orig.FloatDurations[i], fast, minSafeSec: i == 2 ? 0.01f : 0.05f);
                 f.SetValue(chestCtrl, val);
             }
 
             if (_chestTimelineProps != null)
             {
-                double timelineSpeed = fast ? 4.0 : 1.0;
+                double timelineSpeed = fast ? 8.0 : 1.0;
                 for (int i = 0; i < _chestTimelineProps.Length; i++)
                 {
-                    if (_chestTimelineProps[i]?.GetValue(chestCtrl) is Component dir
-                        && dir != null
-                        && TimeScaleScopeManager.TryGetPlayableGraph(dir, out var g)
-                        && g.IsValid()
-                        && g.GetRootPlayableCount() > 0)
+                    if (_chestTimelineProps[i]?.GetValue(chestCtrl) is Component dir && dir != null)
                     {
-                        g.GetRootPlayable(0).SetSpeed(timelineSpeed);
+                        TrySetDirectorSpeedIfPlaying(dir, timelineSpeed, onlyIfPlaying: false);
                     }
                 }
             }
@@ -2695,7 +3381,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         catch (Exception diagEx) { DiagLog.SwallowOnce("QoL.ApplyChestTimings", diagEx); }
     }
 
-    private void ApplyFastChestHotState()
+    internal void ApplyFastChestHotState()
     {
         bool fast = BazaarLauncherPlugin.FastChestOpening?.Value == true;
         for (int i = _trackedChestControllers.Count - 1; i >= 0; i--)
@@ -2711,6 +3397,27 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 ApplyChestTimingsToInstance(inst, orig, fast);
             }
         }
+        double singleSpeed = fast ? 8.0 : 1.0;
+        for (int i = _trackedSingleChests.Count - 1; i >= 0; i--)
+        {
+            if (!_trackedSingleChests[i].TryGetTarget(out var sc) || sc == null || (sc is UnityEngine.Object suo && suo == null))
+            {
+                _trackedSingleChests.RemoveAt(i);
+                continue;
+            }
+            ApplySpeedToSingleChestTimelines(sc, singleSpeed, onlyIfPlaying: false);
+        }
+        double eorSpeed = fast ? 6.0 : 1.0;
+        for (int i = _trackedEorChestDirectors.Count - 1; i >= 0; i--)
+        {
+            if (!_trackedEorChestDirectors[i].TryGetTarget(out var dir) || dir == null)
+            {
+                _trackedEorChestDirectors.RemoveAt(i);
+                continue;
+            }
+            TrySetDirectorSpeedIfPlaying(dir, eorSpeed, onlyIfPlaying: false);
+        }
+        RefreshChestSceneOverlayUi(force: true);
     }
 
     private void RestoreAllTrackedChestsToOriginal()
@@ -2726,8 +3433,883 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 }
             }
         }
+        for (int i = _trackedSingleChests.Count - 1; i >= 0; i--)
+        {
+            if (_trackedSingleChests[i].TryGetTarget(out var sc) && sc != null && !(sc is UnityEngine.Object suo && suo == null))
+            {
+                ApplySpeedToSingleChestTimelines(sc, 1.0, onlyIfPlaying: false);
+            }
+        }
+        for (int i = _trackedEorChestDirectors.Count - 1; i >= 0; i--)
+        {
+            if (_trackedEorChestDirectors[i].TryGetTarget(out var dir) && dir != null)
+            {
+                TrySetDirectorSpeedIfPlaying(dir, 1.0, onlyIfPlaying: false);
+            }
+        }
         _trackedChestControllers.Clear();
+        _trackedSingleChests.Clear();
+        _trackedEorChestDirectors.Clear();
         _chestOriginalTimings.Clear();
+        if (_chestOverlayBarGo != null) _chestOverlayBarGo.SetActive(false);
+    }
+
+    private object GetLiveChestSceneController()
+    {
+        for (int i = _trackedChestControllers.Count - 1; i >= 0; i--)
+        {
+            if (_trackedChestControllers[i].TryGetTarget(out var inst) && inst != null && !(inst is UnityEngine.Object uo && uo == null))
+            {
+                if (inst is Behaviour bh && bh.isActiveAndEnabled) return inst;
+            }
+        }
+        return null;
+    }
+
+    private void RefreshChestSceneOverlayUi(bool force)
+    {
+        bool fast = BazaarLauncherPlugin.FastChestOpening?.Value == true;
+        object activeSceneCtrl = fast ? GetLiveChestSceneController() : null;
+        bool visible = fast && activeSceneCtrl != null
+            && !(CustomGameplayUI.Instance != null && CustomGameplayUI.Instance.IsModalPanelOpen);
+
+        if (!visible)
+        {
+            if (_chestOverlayBarGo != null && _chestOverlayBarGo.activeSelf)
+            {
+                _chestOverlayBarGo.SetActive(false);
+            }
+            return;
+        }
+
+        EnsureChestOverlayCanvasBuilt();
+        if (_chestOverlayBarGo == null) return;
+        if (!_chestOverlayBarGo.activeSelf) _chestOverlayBarGo.SetActive(true);
+
+        int count = GameDriver.ReadClientBundledChestCount();
+        bool busy = _chestBatchBusy || IsBatchOpenInFlight;
+
+        if (_chestOverlayCountText != null)
+        {
+            _chestOverlayCountText.text = busy
+                ? "极速开箱中..."
+                : (count >= 0 ? $"剩余宝箱：{count} 个" : "剩余宝箱：同步中");
+        }
+        if (_chestOverlayOpen1Btn != null) _chestOverlayOpen1Btn.interactable = !busy && count != 0;
+        if (_chestOverlayOpen10Btn != null) _chestOverlayOpen10Btn.interactable = !busy && count != 0;
+        if (_chestOverlayOpen10Text != null)
+        {
+            _chestOverlayOpen10Text.text = (count > 0 && count < 10) ? $"开剩余 {count} 箱" : "一键十连";
+        }
+        if (_chestOverlayOpenAllBtn != null) _chestOverlayOpenAllBtn.interactable = !busy && count != 0;
+        if (_chestOverlayToggleText != null) _chestOverlayToggleText.text = "极速开箱：开";
+    }
+
+    private void EnsureChestOverlayCanvasBuilt()
+    {
+        if (_chestOverlayCanvasGo != null) return;
+
+        _chestOverlayCanvasGo = new GameObject("BazaarFastChestOverlayCanvas", typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
+        UnityEngine.Object.DontDestroyOnLoad(_chestOverlayCanvasGo);
+
+        var canvas = _chestOverlayCanvasGo.GetComponent<Canvas>();
+        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+        canvas.sortingOrder = 485;
+
+        var scaler = _chestOverlayCanvasGo.GetComponent<CanvasScaler>();
+        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        scaler.referenceResolution = new Vector2(1920f, 1080f);
+        scaler.matchWidthOrHeight = 0.5f;
+
+        var font = CustomGameplayUI.Instance?.GetActiveUiFont() ?? TMP_Settings.defaultFontAsset;
+
+        // 1. 底部居中暗金快捷浮条（不遮挡中央宝箱与左上角返回）
+        _chestOverlayBarGo = new GameObject("FastChestControlBar", typeof(RectTransform), typeof(Image), typeof(HorizontalLayoutGroup));
+        _chestOverlayBarGo.transform.SetParent(_chestOverlayCanvasGo.transform, false);
+        var brt = _chestOverlayBarGo.GetComponent<RectTransform>();
+        brt.anchorMin = new Vector2(0.5f, 0f);
+        brt.anchorMax = new Vector2(0.5f, 0f);
+        brt.pivot = new Vector2(0.5f, 0f);
+        brt.anchoredPosition = new Vector2(0f, 18f);
+        brt.sizeDelta = new Vector2(760f, 44f);
+
+        var barBg = _chestOverlayBarGo.GetComponent<Image>();
+        barBg.color = new Color(0.08f, 0.07f, 0.11f, 0.92f);
+        var barOutline = _chestOverlayBarGo.AddComponent<Outline>();
+        barOutline.effectColor = NativeUguiFactory.ColGoldDim;
+        barOutline.effectDistance = new Vector2(1.2f, -1.2f);
+
+        var hlg = _chestOverlayBarGo.GetComponent<HorizontalLayoutGroup>();
+        hlg.padding = new RectOffset(14, 14, 6, 6);
+        hlg.spacing = 8f;
+        hlg.childAlignment = TextAnchor.MiddleCenter;
+        hlg.childControlWidth = true;
+        hlg.childControlHeight = true;
+        hlg.childForceExpandWidth = false;
+        hlg.childForceExpandHeight = true;
+
+        var countGo = new GameObject("CountLabel", typeof(RectTransform), typeof(LayoutElement));
+        countGo.transform.SetParent(_chestOverlayBarGo.transform, false);
+        countGo.GetComponent<LayoutElement>().minWidth = 148f;
+        countGo.GetComponent<LayoutElement>().preferredWidth = 158f;
+        _chestOverlayCountText = countGo.AddComponent<TextMeshProUGUI>();
+        if (font != null) _chestOverlayCountText.font = font;
+        _chestOverlayCountText.fontSize = 14f;
+        _chestOverlayCountText.fontStyle = FontStyles.Bold;
+        _chestOverlayCountText.color = NativeUguiFactory.ColGold;
+        _chestOverlayCountText.alignment = TextAlignmentOptions.MidlineLeft;
+        _chestOverlayCountText.textWrappingMode = TextWrappingModes.NoWrap;
+        _chestOverlayCountText.raycastTarget = false;
+        _chestOverlayCountText.text = "剩余宝箱：--";
+
+        (_chestOverlayOpen1Btn, _) = CreateChestBarButton(_chestOverlayBarGo.transform, "BtnOpen1", "一键单开", 104f,
+            new Color(0.20f, 0.17f, 0.25f, 0.96f), NativeUguiFactory.ColCream, font, OnChestBarOpenSingleClicked);
+        (_chestOverlayOpen10Btn, _chestOverlayOpen10Text) = CreateChestBarButton(_chestOverlayBarGo.transform, "BtnOpen10", "一键十连", 122f,
+            NativeUguiFactory.ColGoldBtn, Color.white, font, OnChestBarOpenTenClicked);
+        (_chestOverlayOpenAllBtn, _) = CreateChestBarButton(_chestOverlayBarGo.transform, "BtnOpenAll", "一键全开(汇总)", 142f,
+            new Color(0.62f, 0.36f, 0.10f, 0.96f), Color.white, font, OnChestBarOpenAllClicked);
+        (_, _chestOverlayToggleText) = CreateChestBarButton(_chestOverlayBarGo.transform, "BtnToggleFast", "极速开箱：开", 126f,
+            new Color(0.14f, 0.30f, 0.20f, 0.95f), NativeUguiFactory.ColGold, font, OnChestBarToggleOffClicked);
+
+        _chestOverlayBarGo.SetActive(false);
+    }
+
+    private void EnsureChestSummaryCanvasBuilt()
+    {
+        if (_chestSummaryCanvasGo != null && _chestSummaryModalGo != null) return;
+
+        // 2. 暗金开箱汇总弹窗拆至独立 Canvas（sortingOrder = 535，高于 F8 主面板 500 且低于 Toast 560，彻底杜绝遮挡）
+        _chestSummaryCanvasGo = new GameObject("BazaarFastChestSummaryCanvas", typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
+        UnityEngine.Object.DontDestroyOnLoad(_chestSummaryCanvasGo);
+
+        var summaryCanvas = _chestSummaryCanvasGo.GetComponent<Canvas>();
+        summaryCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
+        summaryCanvas.sortingOrder = 535;
+
+        var summaryScaler = _chestSummaryCanvasGo.GetComponent<CanvasScaler>();
+        summaryScaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        summaryScaler.referenceResolution = new Vector2(1920f, 1080f);
+        summaryScaler.matchWidthOrHeight = 0.5f;
+
+        var font = CustomGameplayUI.Instance?.GetActiveUiFont() ?? TMP_Settings.defaultFontAsset;
+
+        _chestSummaryModalGo = new GameObject("FastChestSummaryModal", typeof(RectTransform), typeof(Image));
+        _chestSummaryModalGo.transform.SetParent(_chestSummaryCanvasGo.transform, false);
+        var mrt = _chestSummaryModalGo.GetComponent<RectTransform>();
+        mrt.anchorMin = Vector2.zero;
+        mrt.anchorMax = Vector2.one;
+        mrt.offsetMin = Vector2.zero;
+        mrt.offsetMax = Vector2.zero;
+        _chestSummaryModalGo.GetComponent<Image>().color = new Color(0f, 0f, 0f, 0.68f);
+
+        var cardGo = new GameObject("Card", typeof(RectTransform), typeof(Image), typeof(VerticalLayoutGroup));
+        cardGo.transform.SetParent(_chestSummaryModalGo.transform, false);
+        var crt = cardGo.GetComponent<RectTransform>();
+        crt.anchorMin = new Vector2(0.5f, 0.5f);
+        crt.anchorMax = new Vector2(0.5f, 0.5f);
+        crt.pivot = new Vector2(0.5f, 0.5f);
+        crt.sizeDelta = new Vector2(760f, 520f);
+        cardGo.GetComponent<Image>().color = new Color(0.09f, 0.08f, 0.13f, 0.98f);
+        var cardOut = cardGo.AddComponent<Outline>();
+        cardOut.effectColor = NativeUguiFactory.ColGold;
+        cardOut.effectDistance = new Vector2(1.5f, -1.5f);
+
+        var vlg = cardGo.GetComponent<VerticalLayoutGroup>();
+        vlg.padding = new RectOffset(20, 20, 16, 16);
+        vlg.spacing = 10f;
+        vlg.childControlWidth = true;
+        vlg.childControlHeight = true;
+        vlg.childForceExpandWidth = true;
+        vlg.childForceExpandHeight = false;
+
+        var titleGo = new GameObject("Title", typeof(RectTransform), typeof(LayoutElement));
+        titleGo.transform.SetParent(cardGo.transform, false);
+        titleGo.GetComponent<LayoutElement>().minHeight = 32f;
+        _chestSummaryTitleText = titleGo.AddComponent<TextMeshProUGUI>();
+        if (font != null) _chestSummaryTitleText.font = font;
+        _chestSummaryTitleText.fontSize = 20f;
+        _chestSummaryTitleText.fontStyle = FontStyles.Bold;
+        _chestSummaryTitleText.color = NativeUguiFactory.ColGold;
+        _chestSummaryTitleText.alignment = TextAlignmentOptions.MidlineLeft;
+        _chestSummaryTitleText.raycastTarget = false;
+
+        var statsGo = new GameObject("Stats", typeof(RectTransform), typeof(LayoutElement));
+        statsGo.transform.SetParent(cardGo.transform, false);
+        statsGo.GetComponent<LayoutElement>().minHeight = 46f;
+        _chestSummaryStatsText = statsGo.AddComponent<TextMeshProUGUI>();
+        if (font != null) _chestSummaryStatsText.font = font;
+        _chestSummaryStatsText.fontSize = 14f;
+        _chestSummaryStatsText.color = NativeUguiFactory.ColCream;
+        _chestSummaryStatsText.alignment = TextAlignmentOptions.TopLeft;
+        _chestSummaryStatsText.textWrappingMode = TextWrappingModes.Normal;
+        _chestSummaryStatsText.raycastTarget = false;
+
+        var scrollBox = new GameObject("BodyBox", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+        scrollBox.transform.SetParent(cardGo.transform, false);
+        scrollBox.GetComponent<Image>().color = new Color(0.05f, 0.05f, 0.08f, 0.85f);
+        var boxLe = scrollBox.GetComponent<LayoutElement>();
+        boxLe.flexibleHeight = 1f;
+        boxLe.minHeight = 300f;
+
+        var bodyGo = new GameObject("BodyText", typeof(RectTransform));
+        bodyGo.transform.SetParent(scrollBox.transform, false);
+        var bodyRt = bodyGo.GetComponent<RectTransform>();
+        bodyRt.anchorMin = Vector2.zero;
+        bodyRt.anchorMax = Vector2.one;
+        bodyRt.offsetMin = new Vector2(12f, 10f);
+        bodyRt.offsetMax = new Vector2(-12f, -10f);
+        _chestSummaryBodyText = bodyGo.AddComponent<TextMeshProUGUI>();
+        if (font != null) _chestSummaryBodyText.font = font;
+        _chestSummaryBodyText.fontSize = 13.5f;
+        _chestSummaryBodyText.color = NativeUguiFactory.ColCream;
+        _chestSummaryBodyText.alignment = TextAlignmentOptions.TopLeft;
+        _chestSummaryBodyText.textWrappingMode = TextWrappingModes.Normal;
+        _chestSummaryBodyText.overflowMode = TextOverflowModes.Truncate;
+        _chestSummaryBodyText.raycastTarget = false;
+
+        var footerGo = new GameObject("Footer", typeof(RectTransform), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
+        footerGo.transform.SetParent(cardGo.transform, false);
+        footerGo.GetComponent<LayoutElement>().minHeight = 36f;
+        var fhlg = footerGo.GetComponent<HorizontalLayoutGroup>();
+        fhlg.childAlignment = TextAnchor.MiddleRight;
+        fhlg.childControlWidth = true;
+        fhlg.childControlHeight = true;
+        fhlg.childForceExpandWidth = false;
+
+        CreateChestBarButton(footerGo.transform, "BtnCloseSummary", "收下全部并关闭 (ESC)", 196f,
+            NativeUguiFactory.ColGoldBtn, Color.white, font, CloseFastChestSummaryPopup);
+
+        _chestSummaryModalGo.SetActive(false);
+    }
+
+    internal void CloseFastChestSummaryPopup()
+    {
+        if (_chestSummaryModalGo != null && _chestSummaryModalGo.activeSelf)
+        {
+            _chestSummaryModalGo.SetActive(false);
+        }
+        if (_pendingExitEmptyChestScene)
+        {
+            _pendingExitEmptyChestScene = false;
+            TryExitEmptyChestSceneIfNeeded();
+        }
+    }
+
+    private bool WasEscapePressedForSummaryModal()
+    {
+        try
+        {
+            var kb = UnityEngine.InputSystem.Keyboard.current;
+            if (kb != null && kb.escapeKey != null)
+            {
+                return kb.escapeKey.wasPressedThisFrame;
+            }
+        }
+        catch { }
+
+        if (!_summaryEscLegacyDisabled)
+        {
+            try
+            {
+                return Input.GetKeyDown(KeyCode.Escape);
+            }
+            catch (InvalidOperationException)
+            {
+                _summaryEscLegacyDisabled = true;
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    private void DisableStaleChestWheelInteractions(object ctrl)
+    {
+        if (ctrl == null) return;
+        try
+        {
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            object wheel = _chestSceneWheelProp?.GetValue(ctrl);
+            if (wheel != null)
+            {
+                var wheelType = wheel.GetType();
+                // 原版 ChestWheelController.ControlPlatform 为 public bool 字段（保留 Property 兼容回退）
+                var ctrlPlatformField = wheelType.GetField("ControlPlatform", anyInst);
+                if (ctrlPlatformField != null && ctrlPlatformField.FieldType == typeof(bool))
+                {
+                    ctrlPlatformField.SetValue(wheel, false);
+                }
+                else
+                {
+                    var ctrlPlatformProp = wheelType.GetProperty("ControlPlatform", anyInst);
+                    if (ctrlPlatformProp != null && ctrlPlatformProp.CanWrite)
+                    {
+                        ctrlPlatformProp.SetValue(wheel, false);
+                    }
+                }
+                var dropzoneField = wheelType.GetField("dropzoneCollider", anyInst);
+                if (dropzoneField?.GetValue(wheel) is Component col && col != null && col.gameObject != null)
+                {
+                    col.gameObject.SetActive(false);
+                }
+            }
+        }
+        catch (Exception ex) { DiagLog.SwallowOnce("QoL.DisableStaleChestWheel", ex); }
+    }
+
+    private void TryExitEmptyChestSceneIfNeeded()
+    {
+        try
+        {
+            var ctrl = GetLiveChestSceneController();
+            if (ctrl == null) return;
+
+            string stateName = _chestSceneCurrentStateNameMethod?.Invoke(ctrl, null)?.ToString() ?? string.Empty;
+            if (string.Equals(stateName, "Exit", StringComparison.OrdinalIgnoreCase)) return;
+
+            DisableStaleChestWheelInteractions(ctrl);
+            var mHome = ctrl.GetType().GetMethod("OnHomeButtonClickedHandler", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (mHome != null)
+            {
+                mHome.Invoke(ctrl, null);
+                CustomGameplayUI.Instance?.ShowToastBanner("全部宝箱已开启完毕，已自动退出空轮盘返回主大厅", isError: false, seconds: 3f);
+            }
+            else
+            {
+                CustomGameplayUI.Instance?.ShowToastBanner("全部宝箱已开启完毕，请点击左上角返回主大厅", isError: false, seconds: 3.5f);
+            }
+        }
+        catch (Exception ex) { DiagLog.SwallowOnce("QoL.ExitEmptyChestScene", ex); }
+    }
+
+    private static (Button Btn, TextMeshProUGUI Label) CreateChestBarButton(
+        Transform parent, string name, string text, float width, Color bgCol, Color txtCol, TMP_FontAsset font, Action onClick)
+    {
+        var go = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(Button), typeof(LayoutElement));
+        go.transform.SetParent(parent, false);
+        var le = go.GetComponent<LayoutElement>();
+        le.minWidth = width;
+        le.preferredWidth = width;
+        le.minHeight = 30f;
+
+        var img = go.GetComponent<Image>();
+        img.color = bgCol;
+        var outline = go.AddComponent<Outline>();
+        outline.effectColor = NativeUguiFactory.ColGoldDim;
+        outline.effectDistance = new Vector2(1f, -1f);
+
+        var lblGo = new GameObject("Label", typeof(RectTransform));
+        lblGo.transform.SetParent(go.transform, false);
+        var lrt = lblGo.GetComponent<RectTransform>();
+        lrt.anchorMin = Vector2.zero;
+        lrt.anchorMax = Vector2.one;
+        lrt.offsetMin = new Vector2(6f, 2f);
+        lrt.offsetMax = new Vector2(-6f, -2f);
+
+        var tmp = lblGo.AddComponent<TextMeshProUGUI>();
+        if (font != null) tmp.font = font;
+        tmp.fontSize = 13.5f;
+        tmp.fontStyle = FontStyles.Bold;
+        tmp.color = txtCol;
+        tmp.alignment = TextAlignmentOptions.Center;
+        tmp.textWrappingMode = TextWrappingModes.NoWrap;
+        tmp.raycastTarget = false;
+        tmp.text = text;
+
+        var btn = go.GetComponent<Button>();
+        btn.onClick.AddListener(() => onClick?.Invoke());
+        return (btn, tmp);
+    }
+
+    private void OnChestBarOpenSingleClicked()
+    {
+        if (_chestBatchBusy || IsBatchOpenInFlight) return;
+        var ctrl = GetLiveChestSceneController();
+        if (ctrl == null) return;
+        try
+        {
+            string stateName = _chestSceneCurrentStateNameMethod?.Invoke(ctrl, null)?.ToString() ?? string.Empty;
+            if (string.Equals(stateName, "Select", StringComparison.OrdinalIgnoreCase))
+            {
+                var wheel = _chestSceneWheelProp?.GetValue(ctrl);
+                if (wheel != null && _chestWheelOpenSelectedMethod != null)
+                {
+                    _chestWheelOpenSelectedMethod.Invoke(wheel, null);
+                    return;
+                }
+            }
+            var lever = _chestSceneLeverProp?.GetValue(ctrl);
+            if (lever != null && _chestLeverCanPullProp?.GetValue(lever) is bool canPull && canPull && _chestLeverPullMethod != null)
+            {
+                _chestLeverPullMethod.Invoke(lever, null);
+                return;
+            }
+        }
+        catch (Exception ex) { DiagLog.SwallowOnce("QoL.ChestBarOpenSingle", ex); }
+
+        // 兜底直开 1 箱并弹汇总
+        RunFastBatchOpenFromUi(1, openAll: false);
+    }
+
+    private void OnChestBarOpenTenClicked()
+    {
+        if (_chestBatchBusy || IsBatchOpenInFlight) return;
+        int count = GameDriver.ReadClientBundledChestCount();
+        if (count > 0 && count < 10)
+        {
+            RunFastBatchOpenFromUi(count, openAll: false);
+            return;
+        }
+        var ctrl = GetLiveChestSceneController();
+        if (ctrl != null)
+        {
+            try
+            {
+                string stateName = _chestSceneCurrentStateNameMethod?.Invoke(ctrl, null)?.ToString() ?? string.Empty;
+                if (string.Equals(stateName, "Select", StringComparison.OrdinalIgnoreCase) && _chestSceneMultiSelectClickMethod != null)
+                {
+                    _chestSceneMultiSelectClickMethod.Invoke(ctrl, null);
+                    return;
+                }
+                if (string.Equals(stateName, "MultiOpen", StringComparison.OrdinalIgnoreCase))
+                {
+                    var lever = _chestSceneLeverProp?.GetValue(ctrl);
+                    if (lever != null && _chestLeverCanPullProp?.GetValue(lever) is bool canPull && canPull && _chestLeverPullMethod != null)
+                    {
+                        _chestLeverPullMethod.Invoke(lever, null);
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex) { DiagLog.SwallowOnce("QoL.ChestBarOpenTen", ex); }
+        }
+        RunFastBatchOpenFromUi(10, openAll: false);
+    }
+
+    private void OnChestBarOpenAllClicked()
+    {
+        if (_chestBatchBusy || IsBatchOpenInFlight) return;
+        RunFastBatchOpenFromUi(200, openAll: true);
+    }
+
+    private void OnChestBarToggleOffClicked()
+    {
+        if (BazaarLauncherPlugin.FastChestOpening != null)
+        {
+            BazaarLauncherPlugin.FastChestOpening.Value = false;
+            try { BazaarLauncherPlugin.FastChestOpening.ConfigFile?.Save(); } catch { }
+        }
+        ApplyFastChestHotState();
+        CustomGameplayUI.Instance?.ShowToastBanner("已关闭极速开箱：已恢复原版开箱演出与特效（可在 F8 体验与性能页重新开启）", isError: false, seconds: 3f);
+    }
+
+    internal void RunFastBatchOpenFromUi(int requestedCount, bool openAll, Action<FastChestBatchResult> onCompleted = null)
+    {
+        if (_chestBatchBusy || IsBatchOpenInFlight) return;
+        _chestBatchBusy = true;
+        RefreshChestSceneOverlayUi(force: true);
+
+        Task.Run(async () =>
+        {
+            var res = await ExecuteFastBatchOpenChestsAsync(requestedCount, openAll).ConfigureAwait(false);
+            MainThreadDispatcher.Enqueue(() =>
+            {
+                _chestBatchBusy = false;
+                RefreshChestSceneOverlayUi(force: true);
+                if (res.Ok)
+                {
+                    ShowFastChestSummaryPopup(res);
+                }
+                else
+                {
+                    CustomGameplayUI.Instance?.ShowToastBanner("极速开箱失败：" + (string.IsNullOrEmpty(res.Error) ? "当前没有可开启的宝箱" : res.Error), isError: true, seconds: 3f);
+                }
+                try { onCompleted?.Invoke(res); } catch { }
+            });
+        });
+    }
+
+    internal void ShowFastChestSummaryPopup(FastChestBatchResult res)
+    {
+        if (res == null) return;
+        EnsureChestSummaryCanvasBuilt();
+        if (_chestSummaryModalGo == null) return;
+
+        bool emptied3dScene = res.RemainingChests == 0 && GetLiveChestSceneController() != null;
+        if (emptied3dScene)
+        {
+            _pendingExitEmptyChestScene = true;
+            _pendingExitEmptyChestSceneAt = Time.unscaledTime;
+            DisableStaleChestWheelInteractions(GetLiveChestSceneController());
+        }
+
+        _chestSummaryTitleText.text = $"极速开箱完成 · 共开启 {res.OpenedCount} 箱";
+        int leg = res.RarityCounts.TryGetValue("Legendary", out var vL) ? vL : 0;
+        int dia = res.RarityCounts.TryGetValue("Diamond", out var vD) ? vD : 0;
+        int gld = res.RarityCounts.TryGetValue("Gold", out var vG) ? vG : 0;
+        int slv = res.RarityCounts.TryGetValue("Silver", out var vS) ? vS : 0;
+        int brz = res.RarityCounts.TryGetValue("Bronze", out var vB) ? vB : 0;
+
+        string remStr = res.RemainingChests >= 0 ? res.RemainingChests.ToString() : "--";
+        string gemStr = res.TotalGems >= 0 ? res.TotalGems.ToString() : "--";
+        _chestSummaryStatsText.text =
+            $"新获藏品/卡牌皮肤：{res.NewCount} 件  |  重复返钻：{res.DuplicateCount} 箱 (+{res.GemsAwarded} 宝石)  |  余箱：{remStr}  |  宝石：{gemStr}\n" +
+            $"稀有度分布：传说 {leg} · 钻石 {dia} · 黄金 {gld} · 白银 {slv} · 青铜 {brz}";
+
+        if (res.NewItems.Count == 0)
+        {
+            _chestSummaryBodyText.text = emptied3dScene
+                ? "本次开启的宝箱藏品均已拥有，已全部自动转化为宝石并同步至钱包。\n\n当前 3D 开箱轮盘余箱已清零，关闭此窗口后将自动返回主大厅。"
+                : "本次开启的宝箱藏品均已拥有，已全部自动转化为宝石并同步至钱包。";
+        }
+        else
+        {
+            var sorted = new List<FastChestItemSummary>(res.NewItems);
+            sorted.Sort((a, b) => GetRarityOrder(b.Rarity).CompareTo(GetRarityOrder(a.Rarity)));
+
+            var sb = new System.Text.StringBuilder();
+            int limit = Math.Min(sorted.Count, 28);
+            for (int i = 0; i < limit; i++)
+            {
+                var item = sorted[i];
+                string rarZh = FormatRarityZh(item.Rarity);
+                string typeZh = item.IsCardSkin ? "卡牌皮肤" : "藏品";
+                string heroSuffix = string.IsNullOrWhiteSpace(item.HeroId) ? "" : $" ({item.HeroId})";
+                sb.AppendLine($"[{rarZh}] {item.Name}{heroSuffix} - {typeZh}");
+            }
+            if (sorted.Count > limit)
+            {
+                sb.AppendLine($"......其余 {sorted.Count - limit} 件新藏品已全部自动同步至藏品柜与局内装备");
+            }
+            else
+            {
+                sb.AppendLine();
+                sb.Append("全部新获得卡牌皮肤已实时同步至藏品柜与局内装备，无需重启即可生效。");
+            }
+            if (emptied3dScene)
+            {
+                sb.AppendLine();
+                sb.Append("提示：当前 3D 开箱轮盘余箱已清零，关闭此窗口后将自动返回主大厅。");
+            }
+            _chestSummaryBodyText.text = sb.ToString();
+        }
+
+        _chestSummaryModalGo.SetActive(true);
+    }
+
+    private static int GetRarityOrder(string rarity) => (rarity ?? "").Trim().ToLowerInvariant() switch
+    {
+        "legendary" => 5,
+        "diamond" => 4,
+        "gold" => 3,
+        "silver" => 2,
+        _ => 1,
+    };
+
+    private static string FormatRarityZh(string rarity) => (rarity ?? "").Trim().ToLowerInvariant() switch
+    {
+        "legendary" => "传说",
+        "diamond" => "钻石",
+        "gold" => "黄金",
+        "silver" => "白银",
+        _ => "青铜",
+    };
+
+    /// <summary>
+    /// 批量极速直开接口（支持 1..200 单批及 openAll 循环连开），开完后自动热同步至 ChestManager 与 CollectionManager。
+    /// </summary>
+    internal static async Task<FastChestBatchResult> ExecuteFastBatchOpenChestsAsync(int requestedCount, bool openAll)
+    {
+        var agg = new FastChestBatchResult();
+        if (Interlocked.CompareExchange(ref _batchOpenInFlight, 1, 0) != 0)
+        {
+            agg.Ok = false;
+            agg.Error = "已有批量开箱任务正在进行中，请稍候完成后再试。";
+            return agg;
+        }
+        try
+        {
+            await NameAuth.EnsureAccountIdentityAsync().ConfigureAwait(false);
+            int remainingGoal = openAll ? int.MaxValue : Math.Max(1, requestedCount);
+            const int maxBatch = 200;
+            const int maxLoops = 25;
+            var seenAdded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int loop = 0; loop < maxLoops && remainingGoal > 0; loop++)
+            {
+                int batchCount = openAll ? maxBatch : Math.Min(remainingGoal, maxBatch);
+                var resp = await NameAuth.PostJsonAsync("/api/app/chests/open-bundled", new { count = batchCount }).ConfigureAwait(false);
+                if (!resp.Ok || string.IsNullOrWhiteSpace(resp.Body))
+                {
+                    if (agg.OpenedCount == 0)
+                    {
+                        agg.Ok = false;
+                        agg.Error = string.IsNullOrWhiteSpace(resp.Error) ? $"HTTP {resp.StatusCode}" : resp.Error;
+                        return agg;
+                    }
+                    break;
+                }
+
+                var root = JObject.Parse(resp.Body);
+                var sumObj = root["summary"] as JObject;
+                int batchOpened = 0;
+                int batchRemaining = -1;
+
+                if (sumObj != null)
+                {
+                    batchOpened = (int?)sumObj["openedCount"] ?? 0;
+                    batchRemaining = (int?)sumObj["remainingChests"] ?? -1;
+                    agg.OpenedCount += batchOpened;
+                    agg.NewCount += (int?)sumObj["newCount"] ?? 0;
+                    agg.DuplicateCount += (int?)sumObj["duplicateCount"] ?? 0;
+                    agg.GemsAwarded += (int?)sumObj["gemsAwarded"] ?? 0;
+                    int tg = (int?)sumObj["totalGems"] ?? -1;
+                    if (tg >= 0) agg.TotalGems = tg;
+                    if (batchRemaining >= 0) agg.RemainingChests = batchRemaining;
+
+                    if (sumObj["rarityCounts"] is JObject rcObj)
+                    {
+                        foreach (var prop in rcObj.Properties())
+                        {
+                            int add = (int?)prop.Value ?? 0;
+                            if (add > 0)
+                            {
+                                agg.RarityCounts[prop.Name] = agg.RarityCounts.TryGetValue(prop.Name, out int cur) ? cur + add : add;
+                            }
+                        }
+                    }
+                    if (sumObj["addedCollectionIds"] is JArray addArr)
+                    {
+                        foreach (var tok in addArr)
+                        {
+                            string nid = tok?.ToString()?.Trim().Replace("-", "").ToLowerInvariant();
+                            if (!string.IsNullOrEmpty(nid) && seenAdded.Add(nid)) agg.AddedCollectionIds.Add(nid);
+                        }
+                    }
+                    if (sumObj["newItems"] is JArray itemsArr)
+                    {
+                        foreach (var tok in itemsArr)
+                        {
+                            if (tok is not JObject io) continue;
+                            agg.NewItems.Add(new FastChestItemSummary
+                            {
+                                Id = (string)io["id"] ?? "",
+                                NormalizedId = (string)io["normalizedId"] ?? "",
+                                Name = (string)io["name"] ?? "",
+                                Type = (string)io["type"] ?? "",
+                                Rarity = (string)io["rarity"] ?? "Bronze",
+                                HeroId = (string)io["heroId"] ?? "",
+                                IsCardSkin = (bool?)io["isCardSkin"] ?? false,
+                            });
+                        }
+                    }
+                }
+                else
+                {
+                    // 兼容无 summary 扩展的旧服务端
+                    var chestsArr = root["Chests"] as JArray;
+                    batchOpened = chestsArr?.Count ?? 0;
+                    agg.OpenedCount += batchOpened;
+                    if (chestsArr != null)
+                    {
+                        foreach (var tok in chestsArr)
+                        {
+                            if (tok is not JObject co) continue;
+                            bool isDup = (bool?)co["isDuplicate"] ?? false;
+                            if (isDup)
+                            {
+                                agg.DuplicateCount++;
+                                agg.GemsAwarded += (int?)co["gemsAwarded"] ?? 0;
+                            }
+                            else
+                            {
+                                agg.NewCount++;
+                                string cid = ((string)co["collectionItemId"] ?? "").Replace("-", "").ToLowerInvariant();
+                                if (!string.IsNullOrEmpty(cid) && seenAdded.Add(cid))
+                                {
+                                    agg.AddedCollectionIds.Add(cid);
+                                    agg.NewItems.Add(new FastChestItemSummary { Id = cid, NormalizedId = cid, Name = cid, IsCardSkin = true });
+                                }
+                            }
+                        }
+                    }
+                    int? wGems = (int?)root["State"]?["Wallet"]?["Gems"];
+                    if (wGems.HasValue) agg.TotalGems = wGems.Value;
+                }
+
+                if (batchOpened <= 0) break;
+                if (!openAll)
+                {
+                    remainingGoal -= batchOpened;
+                }
+                if (batchRemaining == 0 || batchOpened < batchCount) break;
+            }
+
+            agg.Ok = agg.OpenedCount > 0;
+            if (!agg.Ok && string.IsNullOrEmpty(agg.Error))
+            {
+                agg.Error = "当前没有可开启的宝箱。";
+            }
+
+            if (agg.Ok)
+            {
+                await SyncOpenedCollectiblesToCollectionManagerAsync(
+                    agg.AddedCollectionIds,
+                    agg.RemainingChests >= 0 ? agg.RemainingChests : null,
+                    agg.TotalGems >= 0 ? agg.TotalGems : null).ConfigureAwait(false);
+            }
+            return agg;
+        }
+        catch (Exception ex)
+        {
+            agg.Ok = false;
+            agg.Error = ex.Message;
+            return agg;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _batchOpenInFlight, 0);
+        }
+    }
+
+    /// <summary>
+    /// 触类旁通核心修复：脱离 3D ChestRewardController 批量直开后，主动刷新 ChestManager、Wallet 与 CollectionManager（含 _ownedItemIds + LoadCollectionItemAsync + RebuildEquippedCards），确保新开卡牌皮肤当次会话立即可见且局内装备生效。
+    /// </summary>
+    internal static async Task SyncOpenedCollectiblesToCollectionManagerAsync(
+        IReadOnlyList<string> addedNormalizedIds,
+        int? remainingChests = null,
+        int? totalGems = null)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        MainThreadDispatcher.Enqueue(() =>
+        {
+            _ = SyncOpenedCollectiblesOnMainAsync(addedNormalizedIds, remainingChests, totalGems, tcs);
+        });
+        try { await tcs.Task.ConfigureAwait(false); } catch { }
+    }
+
+    private static async Task SyncOpenedCollectiblesOnMainAsync(
+        IReadOnlyList<string> addedNormalizedIds,
+        int? remainingChests,
+        int? totalGems,
+        TaskCompletionSource<bool> tcs)
+    {
+        try
+        {
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+            // 1. 刷新客户端宝箱库存缓存（同步驱动 ChestWheel 与主大厅箱数角标）
+            try
+            {
+                var chestMgr = GameDriver.ResolveGameService("TheBazaar.Feature.Chest.Scene.ChestManager");
+                var mGetUnopened = chestMgr?.GetType().GetMethod("GetUnopenedChests", BindingFlags.Public | BindingFlags.Instance);
+                if (mGetUnopened?.Invoke(chestMgr, new object[] { true }) is Task tChests)
+                {
+                    await tChests;
+                }
+            }
+            catch (Exception ex) { DiagLog.SwallowOnce("QoL.SyncChestsAfterOpen", ex); }
+
+            // 2. 同步更新客户端钱包宝石数缓存
+            if (totalGems.HasValue)
+            {
+                try
+                {
+                    var cacheType = GameInspector.FindTypeSafe("Core.Data.Providers.ClientCache", "ClientCache");
+                    var walletObs = cacheType?.GetField("Wallet", BindingFlags.Public | BindingFlags.Static)?.GetValue(null)
+                        ?? cacheType?.GetProperty("Wallet", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+                    if (walletObs != null)
+                    {
+                        var valProp = walletObs.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance);
+                        object curWallet = valProp?.GetValue(walletObs);
+                        if (curWallet != null)
+                        {
+                            var wt = curWallet.GetType();
+                            var gemsProp = wt.GetProperty("Gems", anyInst);
+                            var gemsFld = wt.GetField("Gems", anyInst);
+                            if (gemsProp != null && gemsProp.CanWrite) gemsProp.SetValue(curWallet, totalGems.Value);
+                            else if (gemsFld != null) gemsFld.SetValue(curWallet, totalGems.Value);
+                            valProp.SetValue(walletObs, curWallet);
+                        }
+                    }
+                }
+                catch (Exception ex) { DiagLog.SwallowOnce("QoL.SyncWalletAfterOpen", ex); }
+            }
+
+            // 3. 同步新开藏品/卡牌皮肤进 CollectionManager（弥补 StateDeltaApplier 未订阅 ClientCache.CollectionItems 的原版盲区）
+            if (addedNormalizedIds != null && addedNormalizedIds.Count > 0)
+            {
+                try
+                {
+                    var cm = GameDriver.ResolveGameService("TheBazaar.CollectionManager");
+                    if (cm != null && !(cm is UnityEngine.Object cmUo && cmUo == null))
+                    {
+                        var cmType = cm.GetType();
+                        var ownedSet = cmType.GetField("_ownedItemIds", anyInst)?.GetValue(cm) as HashSet<string>;
+                        var saleMap = cmType.GetField("_guidSaleItemMap", anyInst)?.GetValue(cm) as IDictionary;
+                        var mLoadItem = cmType.GetMethod("LoadCollectionItemAsync", anyInst, null, new[] { typeof(string), typeof(CancellationToken) }, null);
+                        var mRebuild = cmType.GetMethod("RebuildEquippedCards", anyInst, null, Type.EmptyTypes, null);
+
+                        var toLoad = new List<string>();
+                        for (int i = 0; i < addedNormalizedIds.Count; i++)
+                        {
+                            string nid = (addedNormalizedIds[i] ?? "").Trim().Replace("-", "").ToLowerInvariant();
+                            if (string.IsNullOrEmpty(nid)) continue;
+                            ownedSet?.Add(nid);
+                            if (saleMap == null || !saleMap.Contains(nid))
+                            {
+                                toLoad.Add(nid);
+                            }
+                        }
+
+                        if (mLoadItem != null && toLoad.Count > 0)
+                        {
+                            const int batchConcurrency = 4;
+                            for (int idx = 0; idx < toLoad.Count; idx += batchConcurrency)
+                            {
+                                int take = Math.Min(batchConcurrency, toLoad.Count - idx);
+                                var tasks = new List<Task>(take);
+                                for (int k = 0; k < take; k++)
+                                {
+                                    if (mLoadItem.Invoke(cm, new object[] { toLoad[idx + k], CancellationToken.None }) is Task lt)
+                                    {
+                                        tasks.Add(lt);
+                                    }
+                                }
+                                if (tasks.Count > 0)
+                                {
+                                    try { await Task.WhenAll(tasks); } catch { }
+                                }
+                            }
+                        }
+
+                        try { mRebuild?.Invoke(cm, null); } catch { }
+                        GameEventsBridge.TryTrigger("CollectionAssetsUpdated");
+                        GameEventsBridge.TryTrigger("CollectionsPopulated");
+                    }
+                }
+                catch (Exception ex) { DiagLog.SwallowOnce("QoL.SyncCollectionAfterOpen", ex); }
+            }
+            // 4. 若在 3D 开箱场景将全部宝箱抽空（remainingChests == 0），立刻禁用残留 3D 轮盘碰撞防点击空箱报错，并标记待退出空轮盘
+            if (remainingChests.HasValue && remainingChests.Value == 0)
+            {
+                try
+                {
+                    var inst = Instance;
+                    var ctrl = inst?.GetLiveChestSceneController();
+                    if (inst != null && ctrl != null)
+                    {
+                        inst.DisableStaleChestWheelInteractions(ctrl);
+                        inst._pendingExitEmptyChestScene = true;
+                        inst._pendingExitEmptyChestSceneAt = Time.unscaledTime;
+                    }
+                }
+                catch (Exception ex) { DiagLog.SwallowOnce("QoL.MarkEmptyChestScene", ex); }
+            }
+        }
+        finally
+        {
+            tcs.TrySetResult(true);
+        }
     }
 
     // ── [减负 7] QuickSurrenderButton（局内快捷投降，带二次确认防误触） ───────

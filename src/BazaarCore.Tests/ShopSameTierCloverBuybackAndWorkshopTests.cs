@@ -447,8 +447,14 @@ public sealed class ShopSameTierCloverBuybackAndWorkshopTests
             host1.BindPools(boundPool, (MonsterPoolStore?)null);
 
             var initialStatus = host1.GetAllModStatuses().Single(s => s.Id == "bazaar-chronicles-sample");
-            Assert.True(initialStatus.Enabled);
-            Assert.True(initialStatus.Loaded);
+            // Bug 8 根治：示例 Mod 默认关闭防污染标准局；先验证默认关闭，再显式开启进入后续热卸载与持久化验证
+            Assert.False(initialStatus.Enabled);
+            Assert.False(initialStatus.Loaded);
+            var (initFound, initOn, _) = host1.ToggleMod("bazaar-chronicles-sample", enabled: true);
+            Assert.True(initFound && initOn);
+            var enabledStatus = host1.GetAllModStatuses().Single(s => s.Id == "bazaar-chronicles-sample");
+            Assert.True(enabledStatus.Enabled);
+            Assert.True(enabledStatus.Loaded);
             var sampleCustomCardIds = host1.Registry.LoadedPackages
                 .Single(p => p.Manifest.Id == "bazaar-chronicles-sample")
                 .Cards.Select(c => c.CustomId)

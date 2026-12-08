@@ -474,24 +474,27 @@ public sealed class AuditWave3ServerStateTests
         var (run, engine) = CreateRun(state: ERunState.Encounter, gold: 20);
         var shop = new ShopEngine(run, Pool.Value, Repo.Value, run.CustomRules);
 
-        // 纯光环层负修正：基础 2 + 光环 -5 => effective 0（不得为负）
+        // 官方 GameData.db 约定 RerollCostModifier 正数表示降费（如 Arbitrage / Cloche Hat 均为 Operation="Add", Value=+N）：
+        // 纯光环层正向减免 +5：基础 2 - 光环 5 => effective 0（不得为负）
         run.BaseRerollCost = 2;
-        run.PlayerAuraAdd["RerollCostModifier"] = -5;
+        run.PlayerAuraAdd["RerollCostModifier"] = 5;
         Assert.Equal(0u, shop.ComputeEffectiveRerollCost(2));
         shop.RefreshEffectiveRerollCost();
         Assert.Equal(0u, run.RerollCost);
 
-        // 有效总修正为 -2 时：基础 4 + (-2) => effective 2
-        run.PlayerAttributes[EPlayerAttributeType.RerollCostModifier] = -2;
+        // 有效总减免为 +2 时：基础 4 - 2 => effective 2；负向修正 -2 时：基础 4 - (-2) => effective 6
+        run.PlayerAttributes[EPlayerAttributeType.RerollCostModifier] = 2;
         Assert.Equal(2u, shop.ComputeEffectiveRerollCost(4));
+        run.PlayerAttributes[EPlayerAttributeType.RerollCostModifier] = -2;
+        Assert.Equal(6u, shop.ComputeEffectiveRerollCost(4));
 
         // 验证 SyncEffectivePlayerAttributesFromCore 不漏同步仅存在于 AuraAdd 的 RerollCostModifier
         run.PlayerAttributes.Remove(EPlayerAttributeType.RerollCostModifier);
         var ps = new PlayerState("player", "P1", "Vanessa", 400, 20, 20, 5);
-        ps.AuraAdd["RerollCostModifier"] = -2;
+        ps.AuraAdd["RerollCostModifier"] = 2;
         var syncMethod = typeof(RunEngine).GetMethod("SyncEffectivePlayerAttributesFromCore", BindingFlags.Instance | BindingFlags.NonPublic)!;
         syncMethod.Invoke(engine, new object[] { ps });
-        Assert.Equal(-2, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.RerollCostModifier, 0));
+        Assert.Equal(2, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.RerollCostModifier, 0));
     }
 
     // ── P1-26：聚合包 [GameSim, GameStateSync] 顺序 & cheat restart 终局拦截与彻底清理 ─

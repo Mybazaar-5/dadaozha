@@ -76,6 +76,11 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private string _activeRunSeedText = "";
     private string _activeRunPinnedLineupName = "";
     private string _activeRunStartNoticeZh = "";
+    private readonly List<string> _activeRunHextechIds = new();
+    private readonly List<ActiveHextechDetailItem> _activeRunHextechDetails = new();
+    private readonly List<string> _activeRunOpeningEventIds = new();
+    private readonly List<string> _activeRunPartnerHeroes = new();
+    private int _activeRunHextechStageIndex;
     private bool _pendingCloseAutoSave;
     private float _dailyCatalogFetchedUnscaledTime;
     private float _nextDailyCountdownRefreshTime;
@@ -92,6 +97,15 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private static BazaarLauncher.Core.SafeHarmonyPatcher _fallbackPatcher;
     private static int _lastEscConsumedFrame = -1;
     internal static int LastEscConsumedFrame => _lastEscConsumedFrame;
+    internal static void MarkEscapeConsumedThisFrame() => _lastEscConsumedFrame = Time.frameCount;
+
+    private bool HasAnyEscapableModalOpen()
+    {
+        return BazaarLauncher.Modules.QoLConvenienceModule.Instance?.IsFastChestSummaryOpen == true
+            || _isOpen
+            || _showPreRunPrompt
+            || SpIsPopupOpen();
+    }
     private readonly List<IDisposable> _eventSubscriptions = new();
     private int _rulesVersion;
     private bool _hudDirty = true;
@@ -344,7 +358,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                 ToggleOpen();
             }
         }
-        else if ((_isOpen || _showPreRunPrompt || SpIsPopupOpen())
+        else if (HasAnyEscapableModalOpen()
             && _lastEscConsumedFrame != Time.frameCount
             && WasKeyPressedThisFrame(isEscape: true))
         {
@@ -1195,6 +1209,54 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         });
     }
 
+    private void ToggleFastChestFromToolbox()
+    {
+        var entry = BazaarLauncherPlugin.FastChestOpening;
+        if (entry == null) return;
+        bool next = !entry.Value;
+        entry.Value = next;
+        try { entry.ConfigFile?.Save(); } catch { }
+        BazaarLauncher.Modules.QoLConvenienceModule.Instance?.ApplyFastChestHotState();
+        _lastToolboxKey = "";
+        RefreshExperienceControlsUi();
+        RefreshModalContentsIfOpen();
+        SetStatus(next
+            ? "已开启「极速开箱体验」：3D 开箱 8x 快进/自动拉杆，支持单开/十连/一键全开汇总"
+            : "已关闭「极速开箱体验」：已 100% 恢复原版开箱动画、特效与手动拉杆流程", isError: false);
+    }
+
+    private void FastOpenChestsFromToolboxAsync(int count, bool openAll)
+    {
+        if (_isBusy || BazaarLauncher.Modules.QoLConvenienceModule.IsBatchOpenInFlight) return;
+        _isBusy = true;
+        _lastToolboxKey = "";
+        SetStatus(openAll ? "正在一键全开全部未开宝箱并热同步新藏品..." : $"正在极速开启 {count} 个宝箱并热同步新藏品...", isError: false);
+        RefreshModalContentsIfOpen();
+
+        Task.Run(async () =>
+        {
+            var res = await BazaarLauncher.Modules.QoLConvenienceModule
+                .ExecuteFastBatchOpenChestsAsync(count, openAll)
+                .ConfigureAwait(false);
+            _pendingUpdates.Enqueue(() =>
+            {
+                _isBusy = false;
+                _lastToolboxKey = "";
+                if (res.Ok)
+                {
+                    string remText = res.RemainingChests >= 0 ? $"，余箱 {res.RemainingChests}" : "";
+                    SetStatus($"极速开箱完成：共开 {res.OpenedCount} 箱，新获 {res.NewCount} 件藏品，重复返钻 +{res.GemsAwarded}{remText}（已热同步至藏品柜）", isError: false);
+                    BazaarLauncher.Modules.QoLConvenienceModule.Instance?.ShowFastChestSummaryPopup(res);
+                }
+                else
+                {
+                    SetStatus("极速开箱失败：" + Truncate(res.Error, 64), isError: true);
+                }
+                RefreshModalContentsIfOpen();
+            });
+        });
+    }
+
     private void GrantFreeChestsFromToolboxAsync(int count)
     {
         _isBusy = true;
@@ -1386,6 +1448,52 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                 string srvPinnedLineup = obj["pinnedLineupName"]?.Type == JTokenType.String ? (string)obj["pinnedLineupName"] : null;
                 string srvStartToast = obj["startToastZh"]?.Type == JTokenType.String ? (string)obj["startToastZh"] : null;
 
+                // 需求 2/3 追加字段：活跃局海克斯强化、官方开局活动与多搭档英雄状态（旧服务端缺失时全部安全为空）
+                var srvHextechIds = new List<string>();
+                if (obj["activeHextechIds"] is JArray hexIdArr)
+                {
+                    foreach (var tok in hexIdArr)
+                    {
+                        string s = tok?.ToString()?.Trim();
+                        if (!string.IsNullOrEmpty(s)) srvHextechIds.Add(s);
+                    }
+                }
+                var srvHextechDetails = new List<ActiveHextechDetailItem>();
+                if (obj["activeHextechDetails"] is JArray hexDetArr)
+                {
+                    foreach (var tok in hexDetArr)
+                    {
+                        if (tok is not JObject ho) continue;
+                        srvHextechDetails.Add(new ActiveHextechDetailItem
+                        {
+                            Id = (string)ho["id"] ?? "",
+                            Tier = (string)ho["tier"] ?? "Silver",
+                            TierZh = (string)ho["tierZh"] ?? "",
+                            NameZh = (string)ho["nameZh"] ?? "",
+                            DescZh = (string)ho["descZh"] ?? "",
+                        });
+                    }
+                }
+                var srvOpeningEventIds = new List<string>();
+                if (obj["activeOpeningEventIds"] is JArray openEvArr)
+                {
+                    foreach (var tok in openEvArr)
+                    {
+                        string s = tok?.ToString()?.Trim();
+                        if (!string.IsNullOrEmpty(s)) srvOpeningEventIds.Add(s);
+                    }
+                }
+                var srvPartnerHeroes = new List<string>();
+                if (obj["activePartnerHeroes"] is JArray partnerArr)
+                {
+                    foreach (var tok in partnerArr)
+                    {
+                        string s = tok?.ToString()?.Trim();
+                        if (!string.IsNullOrEmpty(s)) srvPartnerHeroes.Add(s);
+                    }
+                }
+                int srvHextechStage = (int?)obj["hextechStageIndex"] ?? 0;
+
                 // P1-15：严格对齐服务端契约，解析 GET /custom-rules/me/active-run-tendency 下发的权威 customRules
                 CustomRunRuleSet parsedActiveRunRules = null;
                 if (hasRun
@@ -1416,6 +1524,11 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                         _activeRunSeedText = "";
                         _activeRunPinnedLineupName = "";
                         _activeRunStartNoticeZh = "";
+                        _activeRunHextechIds.Clear();
+                        _activeRunHextechDetails.Clear();
+                        _activeRunOpeningEventIds.Clear();
+                        _activeRunPartnerHeroes.Clear();
+                        _activeRunHextechStageIndex = 0;
                         if (!string.IsNullOrEmpty(observedRunKey))
                         {
                             _activeRunFetchedId = "";
@@ -1442,6 +1555,15 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                     if (srvBossWavesCleared.HasValue) _activeRunBossRushWavesCleared = srvBossWavesCleared.Value;
                     _activeRunSeedText = srvSeedText ?? "";
                     _activeRunPinnedLineupName = srvPinnedLineup ?? "";
+                    _activeRunHextechIds.Clear();
+                    _activeRunHextechIds.AddRange(srvHextechIds);
+                    _activeRunHextechDetails.Clear();
+                    _activeRunHextechDetails.AddRange(srvHextechDetails);
+                    _activeRunOpeningEventIds.Clear();
+                    _activeRunOpeningEventIds.AddRange(srvOpeningEventIds);
+                    _activeRunPartnerHeroes.Clear();
+                    _activeRunPartnerHeroes.AddRange(srvPartnerHeroes);
+                    _activeRunHextechStageIndex = srvHextechStage;
                     if (!string.IsNullOrWhiteSpace(srvStartToast))
                     {
                         _activeRunStartNoticeZh = srvStartToast.Trim();
@@ -1580,6 +1702,13 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
     private bool TryConsumeEscapeForCustomModal()
     {
+        // 极速开箱汇总弹窗（sortingOrder=535）在最顶层：Esc 仅关它，不误关 F8 主面板
+        if (BazaarLauncher.Modules.QoLConvenienceModule.Instance?.IsFastChestSummaryOpen == true)
+        {
+            _lastEscConsumedFrame = Time.frameCount;
+            BazaarLauncher.Modules.QoLConvenienceModule.Instance.CloseFastChestSummaryPopup();
+            return true;
+        }
         // 二级弹窗（分享码 / 收藏对手等）开着时，Esc 先只关它
         if (SpIsPopupOpen())
         {
@@ -1766,7 +1895,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
             }
 
             var inst = Instance;
-            if (inst != null && (inst._isOpen || inst._showPreRunPrompt || inst.SpIsPopupOpen()))
+            if (inst != null && inst.HasAnyEscapableModalOpen())
             {
                 inst.TryConsumeEscapeForCustomModal();
                 return false;
@@ -1787,7 +1916,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
             var inst = Instance;
             // 顺序 2：正在我们面板的输入框里打字时按 Esc，只取消输入，不弹原生暂停菜单
-            if (inst != null && (inst._isOpen || inst._showPreRunPrompt || inst.SpIsPopupOpen()) && IsAnyTmpInputFieldFocused())
+            if (inst != null && inst.HasAnyEscapableModalOpen() && IsAnyTmpInputFieldFocused())
             {
                 _lastEscConsumedFrame = frame;
                 try { EventSystem.current?.SetSelectedGameObject(null); } catch { }
@@ -1795,7 +1924,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
             }
 
             // 顺序 3：PopupManager.HandleEscape 先于 CustomGameplayUI.Update() 执行，立即消费 Esc 关闭自定义弹窗并拦截原生暂停菜单
-            if (inst != null && (inst._isOpen || inst._showPreRunPrompt || inst.SpIsPopupOpen()))
+            if (inst != null && inst.HasAnyEscapableModalOpen())
             {
                 inst.TryConsumeEscapeForCustomModal();
                 return false;
@@ -2157,8 +2286,11 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         _catalog.Items ??= new List<CatalogCardEntry>();
         _catalog.Skills ??= new List<CatalogCardEntry>();
         _catalog.Mutators ??= new List<MutatorCatalogItem>();
+        if (_catalog.MaxMutators <= 0) _catalog.MaxMutators = DefaultMaxSelectedMutators;
         _catalog.Presets ??= new List<PresetCatalogItem>();
         _catalog.SpecialModes ??= new List<SpecialModeCatalogItem>();
+        _catalog.OfficialStartingEvents ??= new List<OfficialStartingEventCatalogItem>();
+        _catalog.HextechAugments ??= new List<HextechAugmentCatalogItem>();
         if (_catalog.DailyChallengeInfo != null)
         {
             _catalog.DailyChallengeInfo.MutatorIds ??= new List<string>();
@@ -2451,6 +2583,10 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
             {
                 return string.IsNullOrEmpty(e.Key) ? e.LabelZh : ResolveOfficialZh(e.Key, e.LabelZh);
             }
+        }
+        if (LegacyEnchantmentFallbackZh.TryGetValue(key, out string legacyZh))
+        {
+            return ResolveOfficialZh(key, legacyZh);
         }
         return ResolveOfficialZh(key, key);
     }
