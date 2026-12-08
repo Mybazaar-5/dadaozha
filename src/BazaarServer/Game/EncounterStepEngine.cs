@@ -41,6 +41,8 @@ public sealed class EncounterStepResult
     public int DirectLevelsGained { get; set; }
     /// <summary>D2-P1-09：奇遇步骤内声望扣至 &lt;= 0，交由 RunEngine 统一触发 Fates 救援或判负。</summary>
     public bool PrestigeReachedZero { get; set; }
+    /// <summary>S-P1-2：奇遇步骤内衍生/送卡/变形触发了同区邻卡挤位，需由 RunEngine 在命令尾部追加 GameStateSync 对齐客户端容器。</summary>
+    public bool NeedsTailStateSync { get; set; }
     public int? MaxSelections { get; set; }
 
     public List<string> ChangeLogs { get; } = new();
@@ -1845,8 +1847,10 @@ public sealed class EncounterStepEngine
             if (overwrittenSocketEffect != null)
                 RemoveEntryFromGridsAndDict(overwrittenSocketEffect);
         }
-        else if (cardType != ECardType.Skill && section.HasValue)
+        else if (cardType != ECardType.Skill)
         {
+            // S-P2：非技能/非 SocketEffect 卡（如物品变形或奇遇发卡）缺省分区时兜底落入 Hand，防止跳过网格注册 Socket=null 幽灵卡
+            section ??= EInventorySection.Hand;
             _run.HandGrid.UnlockedMask = _run.UnlockedSlots;
             _run.StashGrid.UnlockedMask = 1023;
             var primary = section == EInventorySection.Stash ? _run.StashGrid : _run.HandGrid;
@@ -1965,6 +1969,12 @@ public sealed class EncounterStepEngine
         }
 
         _run.Cards[instId] = entry;
+        if (displacedNeighbors.Count > 0)
+        {
+            // S-P1-2：单包同时出现邻卡挤位 CardMoved 与衍生/变形落槽时，客户端先执行 Spawn 会触发 TryAddToContainer(force:true) 误删旧邻卡，
+            // 标记 NeedsTailStateSync 交由 RunEngine 在命令尾部追加 GameStateSync 强对齐容器
+            result.NeedsTailStateSync = true;
+        }
         foreach (var mv in displacedNeighbors)
         {
             result.Events.Add(new GameSimEventCardMoved(mv.Entry.InstanceId, ECombatantId.Player, mv.Section, mv.NewSocket));

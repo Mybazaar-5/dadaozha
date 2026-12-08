@@ -10,6 +10,7 @@ using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
 using BazaarGameShared.Infra.Commands;
+using BazaarGameShared.Infra.Messages;
 using BazaarGameShared.Infra.Messages.GameSimEvents;
 using BazaarGameShared.TempoNet.Enums;
 using BazaarServer.Data;
@@ -666,5 +667,219 @@ public sealed class FeedbackWaveServerFixesTests
             Assert.Contains(boardId, spawnPvp.PlayerLoadout?.accountId ?? "", StringComparison.Ordinal);
             Assert.Contains(PvpGhostPool.ParseHero(ghostHero).ToString(), run.RecentPvpOpponentHeroes);
         }
+    }
+
+    [Fact]
+    public void HotfixB_SP1_1_SamePacketSocketsUnlockedAndPlayerBoardSpawn_TriggersTailStateSync()
+    {
+        // 1. 静态帧顺序守卫判定：同包同时出现 SocketsUnlocked + 落入玩家 Hand/Stash 的 CardSpawned 必须触发尾部同步
+        var unlockEv = new GameSimEventSocketsUnlocked(
+            new HashSet<EContainerSocketId> { EContainerSocketId.Socket_2, EContainerSocketId.Socket_7 },
+            0b00_1111_1100,
+            EInventorySection.Hand);
+        var boardSpawnEv = new GameSimEventCardSpawned(
+            "itm_sp11",
+            Guid.NewGuid().ToString(),
+            ECardType.Item,
+            ECombatantId.Player,
+            EInventorySection.Hand,
+            EContainerSocketId.Socket_2);
+        var skillSpawnEv = new GameSimEventCardSpawned(
+            "skl_sp11",
+            Guid.NewGuid().ToString(),
+            ECardType.Skill,
+            ECombatantId.Player,
+            null,
+            null);
+
+        Assert.True(RunEngine.FrameNeedsTailStateSyncForClientOrdering(new IGameSimEvent[] { unlockEv, boardSpawnEv }));
+        Assert.False(RunEngine.FrameNeedsTailStateSyncForClientOrdering(new IGameSimEvent[] { unlockEv }));
+        Assert.False(RunEngine.FrameNeedsTailStateSyncForClientOrdering(new IGameSimEvent[] { unlockEv, skillSpawnEv }));
+
+        // 2. 结合 BuildCommandReply 验证 AppendStateSyncAtTail = true 时聚合包末尾必带 NetMessageGameStateSync
+        var (run, engine) = CreateRunAndEngine(EHero.Vanessa, seed: 88101);
+        Assert.Null(engine.StartRun().Error);
+
+        var syntheticOutcome = new RunEngine.Outcome();
+        syntheticOutcome.Events.Add(unlockEv);
+        syntheticOutcome.Events.Add(boardSpawnEv);
+        syntheticOutcome.AppendStateSyncAtTail = RunEngine.FrameNeedsTailStateSyncForClientOrdering(syntheticOutcome.Events);
+        Assert.True(syntheticOutcome.AppendStateSyncAtTail);
+
+        var reply = GameServerEndpoints.BuildCommandReply(
+            new ExitCurrentStateCommand(),
+            run,
+            syntheticOutcome,
+            run.State,
+            isOwnedSelectMove: false,
+            isFirstAfterReestablish: false,
+            out _,
+            out _);
+        var agg = Assert.IsType<NetMessageAggregate>(reply);
+        Assert.IsType<NetMessageGameStateSync>(agg.Messages[^1]);
+    }
+
+    [Fact]
+    public void HotfixB_SP1_2_And_SP2_DisplacedNeighborsAndNullSectionFallback_SetTailStateSyncAndAvoidGhostCards()
+    {
+        var smallTpl = Pool.Value.AllItems.First(c =>
+            Pool.Value.IsPlayerSpawnable(c) &&
+            string.Equals(c.Size, "Small", StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(c.Id, out _) &&
+            Repo.Value.GetCard(c.Id) != null);
+        var mediumTpl = Pool.Value.AllItems.First(c =>
+            Pool.Value.IsPlayerSpawnable(c) &&
+            string.Equals(c.Size, "Medium", StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(c.Id, out _) &&
+            Repo.Value.GetCard(c.Id) != null);
+
+        // ── Part A：RunEngine.RegisterSpawnedCoreCard 挤位同包发 CardMoved + CardSpawned 触发 _needsTailStateSyncThisCommand ──
+        var (runA, engineA) = CreateRunAndEngine(EHero.Vanessa, seed: 88201);
+        Assert.Null(engineA.StartRun().Error);
+        // Day 1 解锁 4 格：Socket_3, 4, 5, 6
+        var registerMethod = typeof(RunEngine).GetMethod(
+            "RegisterSpawnedCoreCard",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(registerMethod);
+        var tailSyncField = typeof(RunEngine).GetField(
+            "_needsTailStateSyncThisCommand",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(tailSyncField);
+
+        var initEvents = new List<IGameSimEvent>();
+        var firstSmall = new CardInstance(Repo.Value.GetCard(smallTpl.Id)!, CardTier.Bronze, null, "itm_sp12_base");
+        var firstEntry = (RunState.CardEntry?)registerMethod!.Invoke(
+            engineA,
+            new object?[] { firstSmall, EInventorySection.Hand, 3, true, initEvents });
+        Assert.NotNull(firstEntry);
+        Assert.Equal(EContainerSocketId.Socket_3, firstEntry!.Socket);
+
+        // 归零标记后在已被占用的 preferredSlot=3 插入 Medium 物品，强制触发邻卡挤位
+        tailSyncField!.SetValue(engineA, false);
+        var displaceEvents = new List<IGameSimEvent>();
+        var secondMedium = new CardInstance(Repo.Value.GetCard(mediumTpl.Id)!, CardTier.Bronze, null, "itm_sp12_new");
+        var secondEntry = (RunState.CardEntry?)registerMethod.Invoke(
+            engineA,
+            new object?[] { secondMedium, EInventorySection.Hand, 3, true, displaceEvents });
+        Assert.NotNull(secondEntry);
+        Assert.Contains(displaceEvents, e => e is GameSimEventCardMoved mv && mv.InstanceId == "itm_sp12_base");
+        Assert.Contains(displaceEvents, e => e is GameSimEventCardSpawned sp && sp.InstanceId == "itm_sp12_new");
+        Assert.True((bool)tailSyncField.GetValue(engineA)!);
+        Assert.True(RunEngine.FrameNeedsTailStateSyncForClientOrdering(displaceEvents));
+
+        // ── Part B：EncounterStepEngine.RegisterNewOwnedCoreCard（section == null 兜底 Hand + 挤位触发 NeedsTailStateSync） ──
+        var (runB, engineB) = CreateRunAndEngine(EHero.Vanessa, seed: 88202);
+        Assert.Null(engineB.StartRun().Error);
+        var shopField = typeof(RunEngine).GetField("_shop", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(shopField);
+        var shopB = (ShopEngine)shopField!.GetValue(engineB)!;
+        var stepEngine = new EncounterStepEngine(runB, Pool.Value, Repo.Value, shopB, new RunRandom(runB));
+        var stepRegisterMethod = typeof(EncounterStepEngine).GetMethod(
+            "RegisterNewOwnedCoreCard",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(stepRegisterMethod);
+
+        // 先在 Socket_3 放 1 件 Small 物品
+        var stepInitRes = new EncounterStepResult { Success = true };
+        var existingCard = new CardInstance(Repo.Value.GetCard(smallTpl.Id)!, CardTier.Bronze, null, "itm_step_base")
+        {
+            StartSlot = 3,
+        };
+        var existingEntry = (RunState.CardEntry?)stepRegisterMethod!.Invoke(
+            stepEngine,
+            new object?[] { existingCard, EInventorySection.Hand, stepInitRes, false });
+        Assert.NotNull(existingEntry);
+        Assert.Equal(EContainerSocketId.Socket_3, existingEntry!.Socket);
+
+        // S-P2 & S-P1-2：传 section = null 且 isTransform = true 落入被占用的 StartSlot = 3，
+        // 必须自动兜底至 Hand 进网格（绝不注册 Socket=null 幽灵卡），并挤位已有邻卡同时置 NeedsTailStateSync = true
+        var stepDisplaceRes = new EncounterStepResult { Success = true };
+        var transformedCard = new CardInstance(Repo.Value.GetCard(mediumTpl.Id)!, CardTier.Silver, null, "itm_step_tr")
+        {
+            StartSlot = 3,
+        };
+        var transformedEntry = (RunState.CardEntry?)stepRegisterMethod.Invoke(
+            stepEngine,
+            new object?[] { transformedCard, null, stepDisplaceRes, true });
+        Assert.NotNull(transformedEntry);
+        Assert.Equal(EInventorySection.Hand, transformedEntry!.Section);
+        Assert.NotNull(transformedEntry.Socket);
+        Assert.True(stepDisplaceRes.NeedsTailStateSync);
+        Assert.Contains(stepDisplaceRes.Events, e => e is GameSimEventCardMoved mv && mv.InstanceId == "itm_step_base");
+    }
+
+    [Fact]
+    public void HotfixB_SP2_GoldenStartSkillDedupAndFilter_AndDealtShelfUsesEffectiveSize()
+    {
+        // ── Part A：Karnok + golden_start + StartingItems 混入技能 + StartingSkills 重复项 → 严格零重复且过滤调试技能 ──
+        var validSkill = Pool.Value.AllSkills.First(c =>
+            Pool.Value.IsPlayerSpawnable(c) &&
+            !string.Equals(c.Id, RunEngine.KarnokInherentStartingSkillId, StringComparison.OrdinalIgnoreCase) &&
+            Repo.Value.GetCard(c.Id) is { } skTpl &&
+            !MonsterPool.IsBlockedDebugOrBlankArtSkill(skTpl));
+
+        var rules = new CustomRunRuleSet
+        {
+            SpecialModeId = ESpecialModeId.MutatorChallenge,
+            MutatorIds = new List<string> { MutatorCatalog.GoldenStart },
+            // 故意把同一技能混进 StartingItems，并同时放进 StartingSkills 与 Karnok 固有技能重复配置
+            StartingItems = new List<PresetCardSpec>
+            {
+                new() { TemplateId = validSkill.Id, Tier = "Gold" },
+                new() { TemplateId = RunEngine.KarnokInherentStartingSkillId, Tier = "Diamond" },
+            },
+            StartingSkills = new List<PresetCardSpec>
+            {
+                new() { TemplateId = validSkill.Id, Tier = "Gold" },
+                new() { TemplateId = RunEngine.KarnokInherentStartingSkillId, Tier = "Diamond" },
+            },
+        };
+
+        var (run, engine) = CreateRunAndEngine(EHero.Karnok, rules, seed: 88301);
+        Assert.Null(engine.StartRun().Error);
+
+        var ownedSkills = run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Skill)
+            .ToList();
+        // 应包含：1 份 Karnok 固有技 + 1 份预设技能 + 1 份 golden_start 不重复随机金技能 = 3 份唯一技能
+        Assert.Equal(3, ownedSkills.Count);
+        var distinctSkillIds = ownedSkills
+            .Select(RunState.ResolveCoreTemplateId)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        Assert.Equal(ownedSkills.Count, distinctSkillIds.Count);
+        Assert.All(ownedSkills, sk =>
+        {
+            Assert.Null(sk.Section);
+            Assert.Null(sk.Socket);
+            var tpl = Repo.Value.GetCard(RunState.ResolveCoreTemplateId(sk));
+            Assert.NotNull(tpl);
+            Assert.False(MonsterPool.IsBlockedDebugOrBlankArtSkill(tpl!));
+        });
+
+        // ── Part B：ConsumeOutOfCombatBatchRequests 货架发卡 Size 必须取 ci.EffectiveSize（Tiny 缩格同步生效） ──
+        var largeTpl = Repo.Value.CardsById.Values.First(c =>
+            string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase) &&
+            c.CardSize == CardSize.Large &&
+            Guid.TryParse(c.Id, out _));
+        var tinyLargeCard = new CardInstance(largeTpl, CardTier.Gold, null, "dealt_tiny_lg");
+        tinyLargeCard.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
+        Assert.Equal(CardSize.Medium, tinyLargeCard.EffectiveSize);
+
+        var batch = new OutOfCombatBatchResult();
+        batch.DealtSelectionPayloads.Add(new DealtCardsPayload(
+            Cards: new List<CardInstance> { tinyLargeCard },
+            SpawnMode: "Replace",
+            SelectionContextRules: null));
+
+        var consumeMethod = typeof(RunEngine).GetMethod(
+            "ConsumeOutOfCombatBatchRequests",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(consumeMethod);
+        consumeMethod!.Invoke(engine, new object[] { batch, new List<IGameSimEvent>() });
+
+        string dealtInstId = Assert.Single(run.SelectionSet);
+        var dealtEntry = run.Cards[dealtInstId];
+        Assert.Equal(ECardSize.Medium, dealtEntry.Size);
     }
 }

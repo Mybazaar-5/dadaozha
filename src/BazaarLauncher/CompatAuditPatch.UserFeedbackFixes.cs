@@ -112,6 +112,16 @@ internal static partial class CompatAuditPatch
     private static int _fusedEarlyReturnCleanedCount;
     private static int _socketOpsDifferentCarpetDedupedCount;
 
+    // 方案 B（PC-P0-1/2/3 & PC-P1-1）：防拖拽/动画/切仓竞态守卫及 MoveCardCommand 前置去重反射句柄
+    private static PropertyInfo _ufCardCtrlIsAnyDraggingProp;
+    private static PropertyInfo _bmStorageMovingProp;
+    private static PropertyInfo _bmIsUpdatingPresentationProp;
+    private static FieldInfo _bmIsUpdatingPresentationField;
+    private static FieldInfo _bmIsRemovingCardsField;
+    private static PropertyInfo _appStateIsWaitingForServerProp;
+    private static int _moveCardCommandDedupedCount;
+    private static int _processCardMovedSyncedCount;
+
     /// <summary>D4-P1-8：插件卸载时在主线程释放动态 CJK 字体图集、材质与字体资产 GPU 显存。</summary>
     internal static void ReleasePrivateCjkFontOnMain()
     {
@@ -238,6 +248,12 @@ internal static partial class CompatAuditPatch
                 _bmSkillsForPlayerPresField = bmType.GetField("skillsForPlayerPresentation", instFlags);
                 _bmSkillsForOpponentPresField = bmType.GetField("skillsForOpponentPresentation", instFlags);
                 _bmCardsForFuseField = bmType.GetField("cardsForFuse", instFlags);
+                _bmStorageMovingProp = bmType.GetProperty("StorageMoving", instFlags);
+                _bmIsUpdatingPresentationProp = bmType.GetProperty("isUpdatingPresentation", instFlags);
+                _bmIsUpdatingPresentationField = bmType.GetField("isUpdatingPresentation", instFlags);
+                _bmIsRemovingCardsField = bmType.GetField("_isRemovingCards", instFlags);
+                _bmIsPlayingUpgradeOrFuseAnimProp ??= bmType.GetProperty("IsPlayingUpgradeOrFuseAnimation", instFlags);
+                _bmIsProcessingUpgradeProp ??= bmType.GetProperty("IsProcessingUpgradeOrFuseOrEnchant", instFlags);
 
                 // 1. 待删卡清理扩展至 Encounter / LevelUp / Loot / Pedestal（防止旧货架卡与新选项/商店卡错位重叠）
                 var pendingRemovalMethod = AccessTools.Method(bmType, "ProcessPendingRemovalBeforeChoiceLayout", new[] { typeof(bool) });
@@ -354,6 +370,15 @@ internal static partial class CompatAuditPatch
                         optional: true,
                         label: "UserFix.GameSimHandler.ProcessCardDealtEvents");
                 }
+                // PC-P0-1：服务端移牌事件 ProcessCardMovedEvents 仅改 Card 元数据不搬 Sockets[]，补齐 Postfix 同步 Hand/Stash 容器
+                var procMoved = gshType.GetMethod("ProcessCardMovedEvents", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (procMoved != null)
+                {
+                    patcher.TryPatchMethod(procMoved,
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(ProcessCardMovedEventsSyncContainersPostfix)),
+                        optional: true,
+                        label: "UserFix.GameSimHandler.ProcessCardMovedEvents");
+                }
             }
         }
         catch (Exception ex)
@@ -371,6 +396,34 @@ internal static partial class CompatAuditPatch
                 _appStateSimHandlersProcessingProp = appStateType.GetProperty("SimHandlersProcessing", staticFlags);
                 _appStateGameSimHandlerProcessingProp = appStateType.GetProperty("GameSimHandlerProcessing", staticFlags);
                 _appStateCachedRunInitializedField = appStateType.GetField("_cachedRunInitialized", staticFlags);
+                _appStateIsWaitingForServerProp = appStateType.GetProperty("IsWaitingForServerResponse", staticFlags);
+
+                // PC-P1-1：前置跨区+同区容器去重到 AppState.MoveCardCommand Prefix（早于 CardOperationUtility.MoveItem:76 满格拦截与回滚快照）
+                MethodInfo moveCardCmdMethod = null;
+                foreach (var m in appStateType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                {
+                    if (m.Name != "MoveCardCommand") continue;
+                    var ps = m.GetParameters();
+                    if (ps.Length == 3
+                        && ps[1].ParameterType == typeof(List<EContainerSocketId>)
+                        && ps[2].ParameterType == typeof(EInventorySection))
+                    {
+                        moveCardCmdMethod = m;
+                        break;
+                    }
+                }
+                if (moveCardCmdMethod != null)
+                {
+                    patcher.TryPatchMethod(moveCardCmdMethod,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(AppStateMoveCardCommandPrefix)),
+                        optional: true,
+                        label: "UserFix.AppState.MoveCardCommand");
+                }
+            }
+            var cardCtrlStaticType = GameInspector.FindTypeSafe("CardController", "TheBazaar.CardController");
+            if (cardCtrlStaticType != null)
+            {
+                _ufCardCtrlIsAnyDraggingProp = cardCtrlStaticType.GetProperty("IsAnyCardDragging", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
             }
             var socketEffectCtrlType = GameInspector.FindTypeSafe("SocketEffectController", "TheBazaar.SocketEffectController");
             _seCheckInitialSocketStateMethod = socketEffectCtrlType?.GetMethod("CheckInitialSocketState", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
@@ -1460,6 +1513,7 @@ internal static partial class CompatAuditPatch
 
             var bm = GameInspector.GetBoardManagerCached();
             if (!IsUnityObjectAlive(bm) || IsBoardManagerBusy(bm)) return;
+            if (!IsSafeForContainerReconcile(bm, allowInServerSimHandler: false)) return;
 
             var run = GameInspector.GetDataRun();
             var player = GameInspector.GetMember(run, "Player");
@@ -1471,6 +1525,7 @@ internal static partial class CompatAuditPatch
             if (_getCardControllerMethod == null) return;
 
             bool storageOpen = _dataIsStorageOpenProp?.GetValue(null) is bool so && so;
+            var allPlayerBoardItems = new List<object>();
             var missingPlayerItems = new List<object>();
             int revealedCount = 0;
 
@@ -1480,6 +1535,11 @@ internal static partial class CompatAuditPatch
                 if (cardObj is not ICard ic || ic.Type != ECardType.Item) continue;
                 var owner = GameInspector.GetMember(cardObj, "Owner");
                 if (!ReferenceEquals(owner, player)) continue;
+
+                if (ic.LeftSocketId.HasValue && ic.Section is EInventorySection.Hand or EInventorySection.Stash)
+                {
+                    allPlayerBoardItems.Add(cardObj);
+                }
 
                 var ctrl = _getCardControllerMethod.Invoke(lookup, new[] { cardObj });
                 if (!IsUnityObjectAlive(ctrl))
@@ -1503,6 +1563,12 @@ internal static partial class CompatAuditPatch
                 }
             }
 
+            // PC-P0-2：对全部在场玩家 Hand/Stash 物品（含已有 3D 卡但容器缺失者）先做一次安全容器对齐
+            if (allPlayerBoardItems.Count > 0 && player is IPlayer iPlayerPostSpawn)
+            {
+                EnsurePlayerItemsInContainersSafe(iPlayerPostSpawn, allPlayerBoardItems, entities);
+            }
+
             if (revealedCount > 0)
             {
                 Interlocked.Add(ref _resumeCardsRecoveredCount, revealedCount);
@@ -1513,7 +1579,7 @@ internal static partial class CompatAuditPatch
             {
                 Interlocked.Add(ref _resumeCardsRecoveredCount, missingPlayerItems.Count);
                 BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] Post-spawn sweep respawning {missingPlayerItems.Count} missing player item controller(s)");
-                TryRespawnMissingCards(bm, missingPlayerItems, rebuildSkills: false);
+                TryRespawnMissingCardsAndMarkDirty(bm, missingPlayerItems, rebuildSkills: false, expectedSeq: expectedSeq, isPlayerSpawnSweep: true);
             }
         }
         catch (Exception ex)
@@ -1550,6 +1616,7 @@ internal static partial class CompatAuditPatch
             if (IsSimHandlersProcessing()) return false;
             if (!GameInspector.GetDataCanWeDisplaySeqNodes()) return false;
             if (IsBoardManagerBusy(bm)) return false;
+            if (!IsSafeForContainerReconcile(bm, allowInServerSimHandler: false)) return false;
             if (_bmIsCarpetUnrollingProp?.GetValue(bm) is bool unrolling && unrolling) return false;
             if (_bmIsUpdatingSkillBoardProp?.GetValue(bm) is bool updSkill && updSkill) return false;
             if (!allowCardsToReveal && _bmHasCardsToRevealMethod != null
@@ -1723,6 +1790,7 @@ internal static partial class CompatAuditPatch
                 return;
 
             var missingSocketEffects = new List<object>();
+            var allPlayerBoardItems = new List<object>();
             var missingItems = new List<object>();
             var allPlayerSkills = new List<object>();
 
@@ -1758,6 +1826,7 @@ internal static partial class CompatAuditPatch
                     if (!ic.LeftSocketId.HasValue || !ic.Section.HasValue) continue;
                     if (ic.Section.Value is not (EInventorySection.Hand or EInventorySection.Stash)) continue;
 
+                    allPlayerBoardItems.Add(cardObj);
                     var ctrl = _getCardControllerMethod.Invoke(lookup, new[] { cardObj });
                     if (!IsUnityObjectAlive(ctrl))
                     {
@@ -1786,6 +1855,13 @@ internal static partial class CompatAuditPatch
                 }
             }
 
+            // PC-P0-2：即便全部物品已有 3D 控制器，也先对全部在场玩家 Hand/Stash 物品执行一次容器对齐（防“已有 3D 卡但不在容器”）
+            var iPlayer = playerObj as IPlayer;
+            if (allPlayerBoardItems.Count > 0 && iPlayer != null)
+            {
+                EnsurePlayerItemsInContainersSafe(iPlayer, allPlayerBoardItems, entities);
+            }
+
             // 快路径：Resume Run 或无开局预生成实体时所有控制器/技能代理已就绪，标记本局已幂等收口后零额外开销直接返回
             if (missingSocketEffects.Count == 0 && missingItems.Count == 0 && missingSkillsCount == 0)
             {
@@ -1804,18 +1880,12 @@ internal static partial class CompatAuditPatch
                 }
             }
 
-            // 1. 容器真源对齐（仅在存在缺失实体时执行）：
+            // 1. 容器真源对齐（全部在场玩家物品已在上方完成双遍安全对齐）：
             //    - SocketEffect：复用 P2-39 逻辑，同时安全写入 Player.Socket.Container 并对齐 Player.SocketEffects.Container
-            //    - Item：按 Section/LeftSocketId/Size 解锁掩码并检查占位后安全写入 Hand/Stash 容器
             //    - Skill：幂等同步至 Player.Skills 集合（供融合/光环检索）
-            var iPlayer = playerObj as IPlayer;
             if (missingSocketEffects.Count > 0 && iPlayer != null)
             {
                 SyncPlayerSocketEffectContainers(iPlayer, entities, syncLegacySocketEffectsContainer: true);
-            }
-            if (missingItems.Count > 0 && iPlayer != null)
-            {
-                EnsurePlayerItemsInContainersSafe(iPlayer, missingItems, entities);
             }
             if (missingSkillsCount > 0)
             {
@@ -2030,13 +2100,63 @@ internal static partial class CompatAuditPatch
         return existingSkillIds;
     }
 
+    private readonly struct ContainerPlacementTarget
+    {
+        public readonly ICard Card;
+        public readonly ISocketable Socketable;
+        public readonly InstanceId ItemId;
+        public readonly EInventorySection Section;
+        public readonly SocketedContainer Container;
+        public readonly SocketedContainer OppositeContainer;
+        public readonly int Left;
+        public readonly int Width;
+
+        public ContainerPlacementTarget(
+            ICard card,
+            ISocketable socketable,
+            InstanceId itemId,
+            EInventorySection section,
+            SocketedContainer container,
+            SocketedContainer oppositeContainer,
+            int left,
+            int width)
+        {
+            Card = card;
+            Socketable = socketable;
+            ItemId = itemId;
+            Section = section;
+            Container = container;
+            OppositeContainer = oppositeContainer;
+            Left = left;
+            Width = width;
+        }
+    }
+
     /// <summary>
-    /// JS-01：安全检查占位并将开局缺失的预设 Item 写入 Player.Hand.Container / Player.Stash.Container。
-    /// 若目标槽位被过期/脏引用占据则先清理，若被其它合法在场玩家物品占据则绝不强行覆盖。
+    /// JS-01 & 方案 B（PC-P0-3）：双遍冲突安全将玩家 Item 写入 Player.Hand.Container / Player.Stash.Container。
+    /// 入口执行完整防拖拽/切仓/动画/待删竞态守卫；双遍放置避免换位互锁与失败蒸发；
+    /// 严格校验 sockId >= 0 &amp;&amp; sockId + width &lt;= 10、脏占位用 RemoveSocketableCompletely 清理、校验 PlaceOnSocket 返回值。
     /// </summary>
-    private static void EnsurePlayerItemsInContainersSafe(IPlayer player, List<object> items, IDictionary entities)
+    private static void EnsurePlayerItemsInContainersSafe(
+        IPlayer player,
+        List<object> items,
+        IDictionary entities,
+        bool allowInServerSimHandler = false)
     {
         if (player == null || items == null || items.Count == 0) return;
+
+        var bm = GameInspector.GetBoardManagerCached();
+        if (!IsSafeForContainerReconcile(bm, allowInServerSimHandler)) return;
+
+        var handContainer = player.Hand?.Container;
+        var stashContainer = player.Stash?.Container;
+
+        var pendingMoves = new List<ContainerPlacementTarget>(items.Count);
+        var movingIds = new HashSet<InstanceId>();
+        var movingRefs = new HashSet<ISocketable>();
+        // 追踪本批次已预留的目标槽位，防止同批次内两张卡声明重叠区间互相踩踏
+        int reservedHandMask = 0;
+        int reservedStashMask = 0;
 
         for (int i = 0; i < items.Count; i++)
         {
@@ -2047,28 +2167,30 @@ internal static partial class CompatAuditPatch
             EInventorySection section = ic.Section.Value;
             SocketedContainer container = section switch
             {
-                EInventorySection.Hand => player.Hand?.Container,
-                EInventorySection.Stash => player.Stash?.Container,
+                EInventorySection.Hand => handContainer,
+                EInventorySection.Stash => stashContainer,
                 _ => null,
             };
             SocketedContainer oppositeContainer = section switch
             {
-                EInventorySection.Hand => player.Stash?.Container,
-                EInventorySection.Stash => player.Hand?.Container,
+                EInventorySection.Hand => stashContainer,
+                EInventorySection.Stash => handContainer,
                 _ => null,
             };
             if (container?.Sockets == null) continue;
 
             int left = (int)ic.LeftSocketId.Value;
             int width = Math.Clamp((int)ic.Size, 1, 3);
-            if (left < 0 || left + width > container.Sockets.Length) continue;
+            int maxSockets = Math.Min(container.Sockets.Length, 10);
+            // PC-P0-3：严格校验边界 [0, 10]，杜绝越界解锁 bit 10..15 或传非法槽位给 PlaceOnSocket
+            if (left < 0 || left + width > maxSockets) continue;
 
             InstanceId itemId = ic.GetInstanceId();
 
-            // 问题 7：无论目标容器是否已落位，先摘除对侧容器中的残留双占（彻底防止 Hand/Stash 双容器同时持有同一物品）
+            // 无论目标容器是否已落位，先摘除对侧容器中的残留双占（彻底防止 Hand/Stash 双容器同时持有同一物品）
             RemoveSocketableCompletely(oppositeContainer, socketable, itemId);
 
-            // 若目标区间已全部准确指向同一实例且容器内无区外残影槽位，则无需改动
+            // 若目标区间已全部准确指向同一实例，仅清理区外残影槽位后直接跳过
             bool alreadyPlaced = true;
             for (int s = left; s < left + width; s++)
             {
@@ -2080,22 +2202,62 @@ internal static partial class CompatAuditPatch
             }
             if (alreadyPlaced)
             {
-                // 清理目标区间之外可能残留的同实例/同 InstanceId 重复槽位
                 ClearStraySocketableOutsideRange(container, socketable, itemId, left, width);
                 continue;
             }
 
-            // 校验目标槽位占用：仅允许清理过期脏引用；若存在合法在场的不同玩家物品则跳过，严禁覆盖破坏棋盘
-            bool blockedByLiveItem = false;
-            List<ISocketable> staleOccupants = null;
+            int targetMask = 0;
             for (int s = left; s < left + width; s++)
             {
-                var occ = container.Sockets[s];
-                if (occ == null || ReferenceEquals(occ, socketable)) continue;
+                targetMask |= (1 << s);
+            }
+
+            if (section == EInventorySection.Hand)
+            {
+                if ((reservedHandMask & targetMask) != 0) continue;
+                reservedHandMask |= targetMask;
+            }
+            else if (section == EInventorySection.Stash)
+            {
+                if ((reservedStashMask & targetMask) != 0) continue;
+                reservedStashMask |= targetMask;
+            }
+
+            pendingMoves.Add(new ContainerPlacementTarget(ic, socketable, itemId, section, container, oppositeContainer, left, width));
+            movingRefs.Add(socketable);
+            if (!EqualityComparer<InstanceId>.Default.Equals(itemId, default))
+            {
+                movingIds.Add(itemId);
+            }
+        }
+
+        if (pendingMoves.Count == 0) return;
+
+        // 冲突预检：识别可安全放置的项与需清理的脏占位；对被“非本批移动中的合法在场物品”占用的项予以跳过，绝不强行覆盖或提前摘除
+        var approvedMoves = new List<ContainerPlacementTarget>(pendingMoves.Count);
+        var staleToEvict = new List<(SocketedContainer Container, ISocketable Occupant, InstanceId OccupantId)>(4);
+
+        for (int i = 0; i < pendingMoves.Count; i++)
+        {
+            var move = pendingMoves[i];
+            bool blockedByLiveItem = false;
+            List<(ISocketable Occupant, InstanceId OccupantId)> localStale = null;
+
+            for (int s = move.Left; s < move.Left + move.Width; s++)
+            {
+                var occ = move.Container.Sockets[s];
+                if (occ == null || ReferenceEquals(occ, move.Socketable)) continue;
+
+                InstanceId occId = occ is ICard occIdCard ? occIdCard.GetInstanceId() : default;
+                bool hasOccId = !EqualityComparer<InstanceId>.Default.Equals(occId, default);
+
+                // 同批次内互换位置（如 A <-> B）的合法伙伴会在 Pass 1 同步让位，不构成阻塞
+                if (movingRefs.Contains(occ) || (hasOccId && movingIds.Contains(occId)))
+                    continue;
 
                 bool isLiveValidOccupant = false;
                 if (occ is ICard occCard && ReferenceEquals(occCard.Owner, player)
-                    && occCard.Section == section && occCard.LeftSocketId.HasValue
+                    && occCard.Section == move.Section && occCard.LeftSocketId.HasValue
                     && entities != null && entities.Contains(occCard.GetInstanceId()))
                 {
                     int occLeft = (int)occCard.LeftSocketId.Value;
@@ -2112,47 +2274,131 @@ internal static partial class CompatAuditPatch
                     break;
                 }
 
-                staleOccupants ??= new List<ISocketable>(2);
-                if (!staleOccupants.Contains(occ))
-                {
-                    staleOccupants.Add(occ);
-                }
+                localStale ??= new List<(ISocketable, InstanceId)>(2);
+                localStale.Add((occ, occId));
             }
 
             if (blockedByLiveItem)
             {
                 BazaarLauncherPlugin.Log?.LogWarning(
-                    $"[JS-01] Skipping container placement for item {ic.GetInstanceId()} at {section}:{ic.LeftSocketId} because target slot is occupied by another live item.");
+                    $"[JS-01] Skipping container placement for item {move.ItemId} at {move.Section}:{move.Left} because target slot is occupied by another live item.");
                 continue;
             }
 
-            if (staleOccupants != null)
+            approvedMoves.Add(move);
+            if (localStale != null)
             {
-                for (int r = 0; r < staleOccupants.Count; r++)
+                for (int r = 0; r < localStale.Count; r++)
                 {
-                    container.Remove(staleOccupants[r]);
+                    staleToEvict.Add((move.Container, localStale[r].Occupant, localStale[r].OccupantId));
                 }
             }
+        }
 
-            // 若该物品此前残留在对侧或当前容器其它槽位，彻底摘除后再放置，防止跨容器双占与容器内自我克隆
-            RemoveSocketableCompletely(oppositeContainer, socketable, itemId);
-            RemoveSocketableCompletely(container, socketable, itemId);
+        if (approvedMoves.Count == 0) return;
 
-            // 确保目标槽位在容器掩码中处于已解锁态（防 PlaceOnSocket 静默拒放）
+        // 备份改动前槽位快照，若 Pass 2 中任一 PlaceOnSocket 失败可按原槽位恢复，彻底杜绝卡牌蒸发
+        ISocketable[] handBackup = handContainer?.Sockets != null ? (ISocketable[])handContainer.Sockets.Clone() : null;
+        ISocketable[] stashBackup = stashContainer?.Sockets != null ? (ISocketable[])stashContainer.Sockets.Clone() : null;
+
+        // Pass 1：统一清理脏占位（改用 RemoveSocketableCompletely 扫清多槽/重复残影）并摘除本批待移动物品的旧占位
+        for (int r = 0; r < staleToEvict.Count; r++)
+        {
+            var entry = staleToEvict[r];
+            RemoveSocketableCompletely(entry.Container, entry.Occupant, entry.OccupantId);
+        }
+
+        for (int i = 0; i < approvedMoves.Count; i++)
+        {
+            var move = approvedMoves[i];
+            RemoveSocketableCompletely(move.OppositeContainer, move.Socketable, move.ItemId);
+            RemoveSocketableCompletely(move.Container, move.Socketable, move.ItemId);
+        }
+
+        // Pass 2：按合法区间 [0, 10) 解锁掩码并放置，严格校验 PlaceOnSocket 返回值，失败时回补原槽位防止蒸发
+        for (int i = 0; i < approvedMoves.Count; i++)
+        {
+            var move = approvedMoves[i];
+            int maxSockets = Math.Min(move.Container.Sockets.Length, 10);
+            if (move.Left < 0 || move.Left + move.Width > maxSockets)
+            {
+                RestoreSocketableFromBackupIfFree(move.Socketable, move.ItemId, handContainer, handBackup, stashContainer, stashBackup);
+                continue;
+            }
+
             int neededMask = 0;
-            for (int s = left; s < left + width; s++)
+            for (int s = move.Left; s < move.Left + move.Width; s++)
             {
                 neededMask |= (1 << s);
             }
-            ushort curMask = container.UnlockedSockets;
+            neededMask &= 0x03FF;
+            ushort curMask = move.Container.UnlockedSockets;
             ushort nextMask = (ushort)(curMask | neededMask);
             if (nextMask != curMask)
             {
-                container.UnlockedSockets = nextMask;
+                move.Container.UnlockedSockets = nextMask;
             }
 
-            container.PlaceOnSocket(socketable, ic.LeftSocketId.Value);
+            bool placed = move.Container.PlaceOnSocket(move.Socketable, move.Card.LeftSocketId.Value);
+            if (!placed)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[JS-01] PlaceOnSocket returned false for item {move.ItemId} at {move.Section}:{move.Left} (width={move.Width}); restoring prior container slots to prevent evaporation.");
+                RestoreSocketableFromBackupIfFree(move.Socketable, move.ItemId, handContainer, handBackup, stashContainer, stashBackup);
+            }
         }
+    }
+
+    private static void RestoreSocketableFromBackupIfFree(
+        ISocketable socketable,
+        InstanceId itemId,
+        SocketedContainer handContainer,
+        ISocketable[] handBackup,
+        SocketedContainer stashContainer,
+        ISocketable[] stashBackup)
+    {
+        if (socketable == null) return;
+        if (TryRestoreInSingleContainer(socketable, itemId, handContainer, handBackup)) return;
+        TryRestoreInSingleContainer(socketable, itemId, stashContainer, stashBackup);
+    }
+
+    private static bool TryRestoreInSingleContainer(
+        ISocketable socketable,
+        InstanceId itemId,
+        SocketedContainer container,
+        ISocketable[] backup)
+    {
+        if (container?.Sockets == null || backup == null) return false;
+        bool hasValidId = !EqualityComparer<InstanceId>.Default.Equals(itemId, default);
+        int len = Math.Min(container.Sockets.Length, backup.Length);
+        bool foundAny = false;
+        for (int i = 0; i < len; i++)
+        {
+            var prev = backup[i];
+            if (prev == null) continue;
+            if (ReferenceEquals(prev, socketable)
+                || (hasValidId && prev is ICard pc && EqualityComparer<InstanceId>.Default.Equals(pc.GetInstanceId(), itemId)))
+            {
+                foundAny = true;
+                if (container.Sockets[i] != null && !ReferenceEquals(container.Sockets[i], socketable))
+                {
+                    return false;
+                }
+            }
+        }
+        if (!foundAny) return false;
+
+        for (int i = 0; i < len; i++)
+        {
+            var prev = backup[i];
+            if (prev == null) continue;
+            if (ReferenceEquals(prev, socketable)
+                || (hasValidId && prev is ICard pc && EqualityComparer<InstanceId>.Default.Equals(pc.GetInstanceId(), itemId)))
+            {
+                container.Sockets[i] = socketable;
+            }
+        }
+        return true;
     }
 
     /// <summary>JS-01：幂等同步玩家开局技能至 Data.Run.Player.Skills，避免缺失 PlayerSkillEquipped 事件导致融合/光环检测漏判。</summary>
@@ -2269,6 +2515,7 @@ internal static partial class CompatAuditPatch
 
             var bm = GameInspector.GetBoardManagerCached();
             if (!IsUnityObjectAlive(bm) || IsBoardManagerBusy(bm)) return;
+            if (!IsSafeForContainerReconcile(bm, allowInServerSimHandler: false)) return;
 
             // 若仍处于开局启动窗口且首帧待揭示卡尚未播完，暂缓巡检以免抢在 JS-01 前提前补建漏写容器
             if (Time.unscaledTime <= _js01StartupWindowUntil
@@ -2303,6 +2550,7 @@ internal static partial class CompatAuditPatch
             _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             if (_getCardControllerMethod == null) return;
 
+            var allPlayerBoardItems = new List<object>();
             var missingPlayerItems = new List<object>();
             var allPlayerSkills = new List<object>();
             int revealedHiddenHand = 0;
@@ -2321,6 +2569,11 @@ internal static partial class CompatAuditPatch
                 }
 
                 if (ic.Type != ECardType.Item) continue;
+
+                if (ic.LeftSocketId.HasValue && ic.Section is EInventorySection.Hand or EInventorySection.Stash)
+                {
+                    allPlayerBoardItems.Add(cardObj);
+                }
 
                 var ctrl = _getCardControllerMethod.Invoke(lookup, new[] { cardObj });
                 if (!IsUnityObjectAlive(ctrl))
@@ -2343,6 +2596,12 @@ internal static partial class CompatAuditPatch
                 }
             }
 
+            // PC-P0-2：对全部在场玩家 Hand/Stash 物品（含已有 3D 卡但容器缺失者）统一先执行一次安全容器对齐
+            if (allPlayerBoardItems.Count > 0 && player is IPlayer iPlayerResume)
+            {
+                EnsurePlayerItemsInContainersSafe(iPlayerResume, allPlayerBoardItems, entities);
+            }
+
             if (revealedHiddenHand > 0)
             {
                 Interlocked.Add(ref _resumeCardsRecoveredCount, revealedHiddenHand);
@@ -2351,13 +2610,9 @@ internal static partial class CompatAuditPatch
 
             if (missingPlayerItems.Count > 0)
             {
-                if (player is IPlayer iPlayer)
-                {
-                    EnsurePlayerItemsInContainersSafe(iPlayer, missingPlayerItems, entities);
-                }
                 Interlocked.Add(ref _resumeCardsRecoveredCount, missingPlayerItems.Count);
                 BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] Resume sweep respawning {missingPlayerItems.Count} missing player item controller(s)");
-                TryRespawnMissingCards(bm, missingPlayerItems, rebuildSkills: false);
+                TryRespawnMissingCardsAndMarkDirty(bm, missingPlayerItems, rebuildSkills: false, expectedSeq: expectedSeq, isPlayerSpawnSweep: false);
             }
 
             // 核验全部玩家技能在 PlayerSkillPresentationManager 中均有对应代理渲染器，缺失则批量 Initialize 重建
@@ -2387,6 +2642,43 @@ internal static partial class CompatAuditPatch
     private static void TryRespawnMissingCards(object bm, List<object> cards, bool rebuildSkills)
     {
         _ = TryRespawnMissingCardsTask(bm, cards, rebuildSkills);
+    }
+
+    /// <summary>
+    /// PC-P0-2：补建缺失控制器并在 SpawnCards 完成后于主线程补调 BoardManager.MarkBoardAsDirty()，确保 3D 棋盘槽位与交互即时生效。
+    /// </summary>
+    private static void TryRespawnMissingCardsAndMarkDirty(object bm, List<object> cards, bool rebuildSkills, int expectedSeq, bool isPlayerSpawnSweep)
+    {
+        Task spawnTask = TryRespawnMissingCardsTask(bm, cards, rebuildSkills);
+        if (spawnTask == null) return;
+
+        if (spawnTask.IsCompleted)
+        {
+            if (!spawnTask.IsFaulted && !spawnTask.IsCanceled && IsUnityObjectAlive(bm))
+            {
+                try { _bmMarkBoardAsDirtyMethod?.Invoke(bm, null); } catch { }
+            }
+            return;
+        }
+
+        var capturedBm = bm;
+        spawnTask.ContinueWith(completedTask =>
+        {
+            if (completedTask.IsFaulted || completedTask.IsCanceled) return;
+            MainThreadDispatcher.Enqueue(() =>
+            {
+                try
+                {
+                    int curSeq = isPlayerSpawnSweep
+                        ? Volatile.Read(ref _playerSpawnSweepSeq)
+                        : Volatile.Read(ref _resumeReconcileSeq);
+                    if (curSeq != expectedSeq) return;
+                    if (!IsUnityObjectAlive(capturedBm)) return;
+                    _bmMarkBoardAsDirtyMethod?.Invoke(capturedBm, null);
+                }
+                catch { }
+            });
+        }, TaskScheduler.Default);
     }
 
     private static Task TryRespawnMissingCardsTask(object bm, List<object> cards, bool rebuildSkills)
@@ -2690,6 +2982,10 @@ internal static partial class CompatAuditPatch
             if (!selectedInPending)
                 return;
 
+            // PC-P1-2：防与正在进行的清牌或玩家拖拽并发冲突（命中时等待下一次延迟复核）
+            if (IsBoardRemovingCardsSafe(bm) || IsAnyCardDraggingSafe())
+                return;
+
             var ti = GameInspector.GetDataTransitionIn();
             if (IsUnityObjectAlive(ti))
             {
@@ -2708,11 +3004,14 @@ internal static partial class CompatAuditPatch
                     $"[UserFix] OnCardFusedHandler 早退残留清理：已触发 TryProcessCardsPendingRemoval (selectedId={selectedId}, reason={reason}, count={cnt})");
             }
 
-            // 仅在确认命中早退残留时补刷融合目标卡 3D 视图（防止早退跳过 fusedItemController.UpdateCard() 导致品阶/数值不更新）
+            // PC-P1-2：仅在确认命中早退残留且棋盘空闲（非动画/非更新/非删卡/非拖拽）时，反射 2 参 ItemController.UpdateCard(Card, bool) 并以 (null, false) 补刷 3D 视图
             bool animBusy = _bmIsPlayingUpgradeOrFuseAnimProp != null
                 && _bmIsPlayingUpgradeOrFuseAnimProp.DeclaringType.IsInstanceOfType(bm)
                 && _bmIsPlayingUpgradeOrFuseAnimProp.GetValue(bm) is bool playing && playing;
             if (!animBusy
+                && !IsBoardUpdatingSafe(bm)
+                && !IsBoardRemovingCardsSafe(bm)
+                && !IsAnyCardDraggingSafe()
                 && !EqualityComparer<InstanceId>.Default.Equals(fusedId, default)
                 && entities != null && entities.Contains(fusedId)
                 && lookup != null)
@@ -2726,11 +3025,15 @@ internal static partial class CompatAuditPatch
                     {
                         if (_itemCtrlUpdateCardMethod == null || !_itemCtrlUpdateCardMethod.DeclaringType.IsInstanceOfType(fusedCtrl))
                         {
-                            _itemCtrlUpdateCardMethod = fusedCtrl.GetType().GetMethod("UpdateCard", anyInst, null, Type.EmptyTypes, null);
+                            _itemCtrlUpdateCardMethod = ResolveItemUpdateCardMethod(fusedCtrl.GetType());
                         }
                         if (_itemCtrlUpdateCardMethod != null && _itemCtrlUpdateCardMethod.DeclaringType.IsInstanceOfType(fusedCtrl))
                         {
-                            _itemCtrlUpdateCardMethod.Invoke(fusedCtrl, null);
+                            var updResult = _itemCtrlUpdateCardMethod.Invoke(fusedCtrl, new object[] { null, false });
+                            if (updResult is Task updTask)
+                            {
+                                _ = ObserveDeferredPendingRemovalTask(updTask);
+                            }
                         }
                     }
                 }
@@ -2740,6 +3043,24 @@ internal static partial class CompatAuditPatch
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.CleanupStrandedFusedCardPendingRemovalOnMain: " + ex.Message);
         }
+    }
+
+    private static MethodInfo ResolveItemUpdateCardMethod(Type ctrlType)
+    {
+        if (ctrlType == null) return null;
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        foreach (var m in ctrlType.GetMethods(anyInst))
+        {
+            if (m.Name != "UpdateCard") continue;
+            var ps = m.GetParameters();
+            if (ps.Length == 2
+                && !ps[0].ParameterType.IsValueType
+                && ps[1].ParameterType == typeof(bool))
+            {
+                return m;
+            }
+        }
+        return null;
     }
 
     private static async Task ObserveDeferredPendingRemovalTask(Task task)
@@ -2752,5 +3073,386 @@ internal static partial class CompatAuditPatch
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.ObserveDeferredPendingRemovalTask: " + ex.Message);
         }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  6. 方案 B（PC-P0-1 / PC-P0-3 / PC-P1-1）：竞态守卫、ProcessCardMovedEvents 同步与 MoveCardCommand 前置去重
+    // ════════════════════════════════════════════════════════════════════════
+
+    private static bool IsAnyCardDraggingSafe()
+    {
+        try
+        {
+            if (_ufCardCtrlIsAnyDraggingProp == null)
+            {
+                var cardCtrlType = GameInspector.FindTypeSafe("CardController", "TheBazaar.CardController");
+                _ufCardCtrlIsAnyDraggingProp = cardCtrlType?.GetProperty("IsAnyCardDragging", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            return _ufCardCtrlIsAnyDraggingProp?.GetValue(null) is bool dragging && dragging;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsBoardStorageMovingSafe(object bm)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(bm)) return false;
+            _bmStorageMovingProp ??= bm.GetType().GetProperty("StorageMoving", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            return _bmStorageMovingProp != null
+                && _bmStorageMovingProp.DeclaringType.IsInstanceOfType(bm)
+                && _bmStorageMovingProp.GetValue(bm) is bool moving && moving;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsAppStateWaitingForServerResponseSafe()
+    {
+        try
+        {
+            if (_appStateIsWaitingForServerProp == null)
+            {
+                var appStateType = GameInspector.FindTypeSafe("TheBazaar.AppState", "AppState");
+                _appStateIsWaitingForServerProp = appStateType?.GetProperty("IsWaitingForServerResponse", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            return _appStateIsWaitingForServerProp?.GetValue(null) is bool waiting && waiting;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasCardsPendingRemovalSafe()
+    {
+        try
+        {
+            var cardRemoval = GameInspector.GetDataCardRemoval();
+            if (cardRemoval == null) return false;
+            _cardRemovalHasPendingMethod ??= cardRemoval.GetType().GetMethod(
+                "HasCardsPendingRemoval",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                Type.EmptyTypes,
+                null);
+            return _cardRemovalHasPendingMethod?.Invoke(cardRemoval, null) is bool pending && pending;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsBoardUpdatingPresentationSafe(object bm)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(bm)) return false;
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            if (_bmIsUpdatingPresentationProp == null && _bmIsUpdatingPresentationField == null)
+            {
+                var t = bm.GetType();
+                _bmIsUpdatingPresentationProp = t.GetProperty("isUpdatingPresentation", anyInst);
+                _bmIsUpdatingPresentationField = t.GetField("isUpdatingPresentation", anyInst);
+            }
+            if (_bmIsUpdatingPresentationProp != null && _bmIsUpdatingPresentationProp.DeclaringType.IsInstanceOfType(bm))
+            {
+                return _bmIsUpdatingPresentationProp.GetValue(bm) is bool pVal && pVal;
+            }
+            if (_bmIsUpdatingPresentationField != null && _bmIsUpdatingPresentationField.DeclaringType.IsInstanceOfType(bm))
+            {
+                return _bmIsUpdatingPresentationField.GetValue(bm) is bool fVal && fVal;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsBoardRemovingCardsSafe(object bm)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(bm)) return false;
+            _bmIsRemovingCardsField ??= bm.GetType().GetField("_isRemovingCards", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            return _bmIsRemovingCardsField != null
+                && _bmIsRemovingCardsField.DeclaringType.IsInstanceOfType(bm)
+                && _bmIsRemovingCardsField.GetValue(bm) is bool removing && removing;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsBoardUpdatingSafe(object bm)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(bm)) return false;
+            _bmIsUpdatingBoardProp ??= bm.GetType().GetProperty("IsUpdatingBoard", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            return _bmIsUpdatingBoardProp != null
+                && _bmIsUpdatingBoardProp.DeclaringType.IsInstanceOfType(bm)
+                && _bmIsUpdatingBoardProp.GetValue(bm) is bool updating && updating;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsBoardPlayingOrProcessingUpgradeOrFuseSafe(object bm)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(bm)) return false;
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _bmIsPlayingUpgradeOrFuseAnimProp ??= bm.GetType().GetProperty("IsPlayingUpgradeOrFuseAnimation", anyInst);
+            _bmIsProcessingUpgradeProp ??= bm.GetType().GetProperty("IsProcessingUpgradeOrFuseOrEnchant", anyInst);
+
+            if (_bmIsPlayingUpgradeOrFuseAnimProp != null
+                && _bmIsPlayingUpgradeOrFuseAnimProp.DeclaringType.IsInstanceOfType(bm)
+                && _bmIsPlayingUpgradeOrFuseAnimProp.GetValue(bm) is bool playing && playing)
+            {
+                return true;
+            }
+            if (_bmIsProcessingUpgradeProp != null
+                && _bmIsProcessingUpgradeProp.DeclaringType.IsInstanceOfType(bm)
+                && _bmIsProcessingUpgradeProp.GetValue(bm) is bool proc && proc)
+            {
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// PC-P0-3：容器对账统一防竞态守卫（完整覆盖 8 项标志）。
+    /// allowInServerSimHandler == true 仅用于 GameSimHandler.ProcessCardMovedEvents 权威响应同步路径，
+    /// 放行在 Cmd.ExecuteAndProcess 内必然为 true 的 IsWaitingForServerResponse / SimHandlersProcessing 与同包待删队列，
+    /// 同时仍严格阻断拖拽、切仓、呈现更新、删卡与升级/融合动画期竞态。
+    /// </summary>
+    private static bool IsSafeForContainerReconcile(object bm, bool allowInServerSimHandler)
+    {
+        if (IsAnyCardDraggingSafe()) return false;
+        if (IsBoardStorageMovingSafe(bm)) return false;
+        if (IsBoardUpdatingPresentationSafe(bm)) return false;
+        if (IsBoardRemovingCardsSafe(bm)) return false;
+        if (IsBoardPlayingOrProcessingUpgradeOrFuseSafe(bm)) return false;
+
+        if (!allowInServerSimHandler)
+        {
+            if (IsAppStateWaitingForServerResponseSafe()) return false;
+            if (HasCardsPendingRemovalSafe()) return false;
+            if (IsSimHandlersProcessing()) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// PC-P0-1：原生 GameSimHandler.ProcessCardMovedEvents 只改写 Card.Section / LeftSocketId 而不搬运 Hand/Stash.Container.Sockets[]；
+    /// 此处 Postfix 在非拖拽、非切仓动画态下同步全量在场玩家物品容器，杜绝后续拖拽报 Failed to move card / 弹回 / 卖不掉。
+    /// </summary>
+    private static void ProcessCardMovedEventsSyncContainersPostfix()
+    {
+        try
+        {
+            if (IsAnyCardDraggingSafe()) return;
+            var bm = GameInspector.GetBoardManagerCached();
+            if (IsBoardStorageMovingSafe(bm)) return;
+
+            var run = GameInspector.GetDataRun();
+            var playerObj = run != null ? GameInspector.GetMember(run, "Player") : null;
+            if (playerObj is not IPlayer iPlayer) return;
+
+            var entities = GameInspector.GetDataEntities();
+            if (entities == null) return;
+
+            var playerItems = new List<object>();
+            foreach (DictionaryEntry kv in entities)
+            {
+                var cardObj = kv.Value;
+                if (cardObj is not ICard ic || ic.Type != ECardType.Item) continue;
+                if (!ReferenceEquals(ic.Owner, playerObj)) continue;
+                if (!ic.LeftSocketId.HasValue || !ic.Section.HasValue) continue;
+                if (ic.Section.Value is not (EInventorySection.Hand or EInventorySection.Stash)) continue;
+                playerItems.Add(cardObj);
+            }
+
+            if (playerItems.Count > 0)
+            {
+                EnsurePlayerItemsInContainersSafe(iPlayer, playerItems, entities, allowInServerSimHandler: true);
+                Interlocked.Increment(ref _processCardMovedSyncedCount);
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.ProcessCardMovedEventsSyncContainersPostfix: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// PC-P1-1：在 AppState.MoveCardCommand 入口前置执行跨区 + 同区容器去重，
+    /// 早于 AppState.cs:777 回滚快照与 CardOperationUtility.MoveItem:76 满格拦截，同时保留 SocketOperations 底层兜底。
+    /// </summary>
+    private static void AppStateMoveCardCommandPrefix(object card, EInventorySection section)
+    {
+        try
+        {
+            if (card is not ICard ic || card is not ISocketable socketable) return;
+            if (section is not (EInventorySection.Hand or EInventorySection.Stash)) return;
+
+            var run = GameInspector.GetDataRun();
+            var playerObj = run != null ? GameInspector.GetMember(run, "Player") : null;
+            if (playerObj is not IPlayer player || !ReferenceEquals(ic.Owner, playerObj)) return;
+
+            var handCont = player.Hand?.Container;
+            var stashCont = player.Stash?.Container;
+            SocketedContainer targetCont = section == EInventorySection.Hand ? handCont : stashCont;
+            SocketedContainer oppositeOfTarget = section == EInventorySection.Hand ? stashCont : handCont;
+
+            InstanceId itemId = ic.GetInstanceId();
+            int width = Math.Clamp((int)ic.Size, 1, 3);
+            bool cleaned = false;
+
+            if (ic.Section.HasValue && ic.Section.Value != section)
+            {
+                // 跨区移动（Hand <-> Stash）：先清除目标容器中的残留双占，再对源容器做同区多余副本去重
+                if (targetCont?.Sockets != null && ClearSocketableMatchesFromSockets(targetCont.Sockets, socketable, itemId))
+                {
+                    cleaned = true;
+                }
+                SocketedContainer fromCont = ic.Section.Value == EInventorySection.Hand
+                    ? handCont
+                    : ic.Section.Value == EInventorySection.Stash ? stashCont : null;
+                if (fromCont?.Sockets != null && DeduplicateCardInsideSingleContainer(fromCont, socketable, itemId, ic.LeftSocketId, width))
+                {
+                    cleaned = true;
+                }
+            }
+            else
+            {
+                // 同区移动（Hand -> Hand 或 Stash -> Stash）：先清除对侧容器双占，再清理当前容器内多余/散落克隆槽位
+                if (oppositeOfTarget?.Sockets != null && ClearSocketableMatchesFromSockets(oppositeOfTarget.Sockets, socketable, itemId))
+                {
+                    cleaned = true;
+                }
+                if (targetCont?.Sockets != null && DeduplicateCardInsideSingleContainer(targetCont, socketable, itemId, ic.LeftSocketId, width))
+                {
+                    cleaned = true;
+                }
+            }
+
+            if (cleaned)
+            {
+                int cnt = Interlocked.Increment(ref _moveCardCommandDedupedCount);
+                BazaarLauncherPlugin.Log?.LogInfo(
+                    $"[UserFix] AppState.MoveCardCommand 前置容器去重：已摘除跨区/同区重复槽位 (id={itemId}, from={ic.Section}, to={section}, count={cnt})");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.AppStateMoveCardCommandPrefix: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 对单个容器内同一卡牌的多余克隆槽位去重：优先保留 ic.LeftSocketId 对应的合法区间（若存在匹配），
+    /// 否则保留首个连续匹配段（最多 width 格），并将保留槽位统一归正为当前 socketable 实例引用，清除其余所有重复槽位。
+    /// </summary>
+    private static bool DeduplicateCardInsideSingleContainer(
+        SocketedContainer container,
+        ISocketable socketable,
+        InstanceId itemId,
+        EContainerSocketId? preferredLeft,
+        int width)
+    {
+        var sockets = container?.Sockets;
+        if (sockets == null || socketable == null) return false;
+
+        bool hasValidId = !EqualityComparer<InstanceId>.Default.Equals(itemId, default);
+        int len = sockets.Length;
+        int matchCount = 0;
+        int firstMatchIdx = -1;
+
+        for (int i = 0; i < len; i++)
+        {
+            var slot = sockets[i];
+            if (slot == null) continue;
+            if (ReferenceEquals(slot, socketable)
+                || (hasValidId && slot is ICard sc && EqualityComparer<InstanceId>.Default.Equals(sc.GetInstanceId(), itemId)))
+            {
+                if (firstMatchIdx < 0) firstMatchIdx = i;
+                matchCount++;
+            }
+        }
+
+        if (matchCount == 0) return false;
+
+        int keepStart = -1;
+        if (preferredLeft.HasValue)
+        {
+            int pref = (int)preferredLeft.Value;
+            if (pref >= 0 && pref + width <= len)
+            {
+                bool prefHasMatch = false;
+                for (int s = pref; s < pref + width; s++)
+                {
+                    var slot = sockets[s];
+                    if (slot != null && (ReferenceEquals(slot, socketable)
+                        || (hasValidId && slot is ICard sc && EqualityComparer<InstanceId>.Default.Equals(sc.GetInstanceId(), itemId))))
+                    {
+                        prefHasMatch = true;
+                        break;
+                    }
+                }
+                if (prefHasMatch) keepStart = pref;
+            }
+        }
+
+        if (keepStart < 0)
+        {
+            keepStart = firstMatchIdx;
+        }
+        int keepEnd = Math.Min(keepStart + width, len);
+
+        bool modified = false;
+        for (int i = 0; i < len; i++)
+        {
+            var slot = sockets[i];
+            if (slot == null) continue;
+            bool isMatch = ReferenceEquals(slot, socketable)
+                || (hasValidId && slot is ICard sc && EqualityComparer<InstanceId>.Default.Equals(sc.GetInstanceId(), itemId));
+            if (!isMatch) continue;
+
+            if (i >= keepStart && i < keepEnd)
+            {
+                if (!ReferenceEquals(slot, socketable))
+                {
+                    sockets[i] = socketable;
+                    modified = true;
+                }
+            }
+            else
+            {
+                sockets[i] = null;
+                modified = true;
+            }
+        }
+
+        return modified;
     }
 }

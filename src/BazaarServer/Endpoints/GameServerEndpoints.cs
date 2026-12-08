@@ -889,6 +889,11 @@ public static class GameServerEndpoints
                 var startOutcome = engine.StartRun();
 
                 // 首次响应：RunInitialized + 全量快照 + 首个 GameSim（含开局事件）
+                // S-P0-1 协议稳定说明（详见 docs/audit/v15_7_starting_attrs_and_jules_socket_audit.md 2.4-2.5 节）：
+                // 官方客户端 StartRunAppState.OnGameSimMessage 采用单字段覆写（AppState._cachedGameSim = message），
+                // 严禁将 startOutcome.PreSplitGameSim 作为第二条 NetMessageGameSim 插入同包（会被后一条直接覆写丢弃），
+                // 亦严禁撤回 P1-10 把开局 Item/Skill 的 CardSpawned 混回 Choice CardDealt（会触发客户端并发重入崩溃并破坏 Wave5A 契约）；
+                // 开局权威实体已全部写入下方 NetMessageGameStateSync，由 PC/安卓双端方案 A1 在 StartRunAppState 就绪后安全补建并完成双遍容器对齐。
                 var msgs = new List<INetMessage>
                 {
                     run.BuildRunInitialized(),

@@ -95,6 +95,8 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _tipParentGetCurrentDataMethod;
     private static MethodInfo _tipParentAreCardsEqualMethod;
     private static MethodInfo _tipParentUnlockMethod;
+    private static PropertyInfo _tipParentPrimaryTooltipCtrlProp;
+    private static PropertyInfo _tipParentSecondaryTooltipCtrlProp;
     private static PropertyInfo _ctcCurrentCardProp;
     private static MethodInfo _ctcUnlockMethod;
     private static PropertyInfo _ctdCardInstanceProp;
@@ -4325,73 +4327,117 @@ internal static partial class CompatAuditPatch
             _tipParentGetCurrentDataMethod ??= tipParentType.GetMethod("GetCurrentTooltipDataFromCardTooltipController", anyInst);
             _tipParentAreCardsEqualMethod ??= tipParentType.GetMethod("CardTooltipControllerAreCardsEqual", anyInst);
             _tipParentUnlockMethod ??= tipParentType.GetMethod("UnlockCardTooltipController", anyInst, null, Type.EmptyTypes, null);
-
-            var cardTooltipCtrl = _ccCardTooltipControllerProp?.GetValue(__instance);
-            if (!IsUnityObjectAlive(cardTooltipCtrl)) return;
-
-            if (_tipParentIsLockedMethod?.Invoke(tipParent, new[] { cardTooltipCtrl }) is not bool isLocked || !isLocked)
-                return;
+            _tipParentPrimaryTooltipCtrlProp ??= tipParentType.GetProperty("CardTooltipController", anyInst);
+            _tipParentSecondaryTooltipCtrlProp ??= tipParentType.GetProperty("SecondaryCardTooltipController", anyInst);
 
             var myCard = _ccCardDataProp?.GetValue(__instance) ?? GameInspector.GetMember(__instance, "CardData");
             if (myCard == null) return;
 
-            bool sameCard = false;
-
-            if (_tipParentAreCardsEqualMethod != null)
+            // PC-P1-2：卡牌重建后引用不等会使 __instance.CardTooltipController（经 GetCardTooltipController 引用比对）返回 null，
+            // 故当其为 null 或未命中时回退遍历 TooltipParentComponent.CardTooltipController 与 SecondaryCardTooltipController，使 InstanceId 兜底真正可达
+            object directCtrl = _ccCardTooltipControllerProp?.GetValue(__instance);
+            object primaryCtrl = null;
+            object secondaryCtrl = null;
+            if (!IsUnityObjectAlive(directCtrl))
             {
-                var ps = _tipParentAreCardsEqualMethod.GetParameters();
-                if (ps.Length == 2
-                    && ps[0].ParameterType.IsInstanceOfType(myCard)
-                    && ps[1].ParameterType.IsInstanceOfType(cardTooltipCtrl)
-                    && _tipParentAreCardsEqualMethod.Invoke(tipParent, new[] { myCard, cardTooltipCtrl }) is bool eq && eq)
+                primaryCtrl = _tipParentPrimaryTooltipCtrlProp?.GetValue(tipParent);
+                secondaryCtrl = _tipParentSecondaryTooltipCtrlProp?.GetValue(tipParent);
+            }
+            else
+            {
+                // 若直接获取的控制器非锁定态，也把主/次控制器纳入兜底候选，避免双控制器场景漏判
+                if (_tipParentIsLockedMethod?.Invoke(tipParent, new[] { directCtrl }) is not bool directLocked || !directLocked)
                 {
-                    sameCard = true;
+                    primaryCtrl = _tipParentPrimaryTooltipCtrlProp?.GetValue(tipParent);
+                    secondaryCtrl = _tipParentSecondaryTooltipCtrlProp?.GetValue(tipParent);
                 }
             }
 
-            if (!sameCard && _tipParentGetCurrentDataMethod != null)
+            object matchedLockedCtrl = null;
+            for (int cIdx = 0; cIdx < 3; cIdx++)
             {
-                var lockedData = _tipParentGetCurrentDataMethod.Invoke(tipParent, new[] { cardTooltipCtrl });
-                if (lockedData != null)
+                object candidate = cIdx switch
                 {
-                    _ctdCardInstanceProp ??= lockedData.GetType().GetProperty("CardInstance", anyInst);
-                    var lockedCard = _ctdCardInstanceProp != null && _ctdCardInstanceProp.DeclaringType.IsInstanceOfType(lockedData)
-                        ? _ctdCardInstanceProp.GetValue(lockedData)
-                        : GameInspector.GetMember(lockedData, "CardInstance");
-                    if (AreSameCardInstance(lockedCard, myCard))
+                    0 => directCtrl,
+                    1 => primaryCtrl,
+                    _ => secondaryCtrl,
+                };
+                if (!IsUnityObjectAlive(candidate)) continue;
+                if (cIdx == 1 && ReferenceEquals(candidate, directCtrl)) continue;
+                if (cIdx == 2 && (ReferenceEquals(candidate, directCtrl) || ReferenceEquals(candidate, primaryCtrl))) continue;
+
+                if (_tipParentIsLockedMethod?.Invoke(tipParent, new[] { candidate }) is not bool isLocked || !isLocked)
+                    continue;
+
+                bool sameCard = false;
+
+                if (_tipParentAreCardsEqualMethod != null)
+                {
+                    var ps = _tipParentAreCardsEqualMethod.GetParameters();
+                    if (ps.Length == 2
+                        && ps[0].ParameterType.IsInstanceOfType(myCard)
+                        && ps[1].ParameterType.IsInstanceOfType(candidate)
+                        && _tipParentAreCardsEqualMethod.Invoke(tipParent, new[] { myCard, candidate }) is bool eq && eq)
                     {
                         sameCard = true;
                     }
                 }
-            }
 
-            if (!sameCard)
-            {
-                _ctcCurrentCardProp ??= cardTooltipCtrl.GetType().GetProperty("CurrentCard", anyInst);
-                var curCard = _ctcCurrentCardProp != null && _ctcCurrentCardProp.DeclaringType.IsInstanceOfType(cardTooltipCtrl)
-                    ? _ctcCurrentCardProp.GetValue(cardTooltipCtrl)
-                    : GameInspector.GetMember(cardTooltipCtrl, "CurrentCard");
-                if (AreSameCardInstance(curCard, myCard))
+                if (!sameCard && _tipParentGetCurrentDataMethod != null)
                 {
-                    sameCard = true;
+                    var lockedData = _tipParentGetCurrentDataMethod.Invoke(tipParent, new[] { candidate });
+                    if (lockedData != null)
+                    {
+                        _ctdCardInstanceProp ??= lockedData.GetType().GetProperty("CardInstance", anyInst);
+                        var lockedCard = _ctdCardInstanceProp != null && _ctdCardInstanceProp.DeclaringType.IsInstanceOfType(lockedData)
+                            ? _ctdCardInstanceProp.GetValue(lockedData)
+                            : GameInspector.GetMember(lockedData, "CardInstance");
+                        if (AreSameCardInstance(lockedCard, myCard))
+                        {
+                            sameCard = true;
+                        }
+                    }
+                }
+
+                if (!sameCard)
+                {
+                    _ctcCurrentCardProp ??= candidate.GetType().GetProperty("CurrentCard", anyInst);
+                    var curCard = _ctcCurrentCardProp != null && _ctcCurrentCardProp.DeclaringType.IsInstanceOfType(candidate)
+                        ? _ctcCurrentCardProp.GetValue(candidate)
+                        : GameInspector.GetMember(candidate, "CurrentCard");
+                    if (AreSameCardInstance(curCard, myCard))
+                    {
+                        sameCard = true;
+                    }
+                }
+
+                if (sameCard)
+                {
+                    matchedLockedCtrl = candidate;
+                    break;
                 }
             }
 
-            if (!sameCard) return;
+            if (matchedLockedCtrl == null) return;
 
             if (_ccHideCardHintsMethod != null && _ccHideCardHintsMethod.DeclaringType.IsInstanceOfType(__instance))
             {
                 _ccHideCardHintsMethod.Invoke(__instance, null);
             }
 
-            _tipParentUnlockMethod?.Invoke(tipParent, null);
-
-            if (_tipParentIsLockedMethod?.Invoke(tipParent, new[] { cardTooltipCtrl }) is bool stillLocked && stillLocked)
+            // 优先通过主入口解锁，若命中对象为 SecondaryCardTooltipController（或仍处于锁定态）则直接对其补调 Unlock()
+            object resolvedPrimary = primaryCtrl ?? _tipParentPrimaryTooltipCtrlProp?.GetValue(tipParent);
+            if (resolvedPrimary == null || ReferenceEquals(matchedLockedCtrl, resolvedPrimary))
             {
-                _ctcUnlockMethod ??= cardTooltipCtrl.GetType().GetMethod("Unlock", anyInst, null, Type.EmptyTypes, null);
-                if (_ctcUnlockMethod != null && _ctcUnlockMethod.DeclaringType.IsInstanceOfType(cardTooltipCtrl))
+                _tipParentUnlockMethod?.Invoke(tipParent, null);
+            }
+
+            if (_tipParentIsLockedMethod?.Invoke(tipParent, new[] { matchedLockedCtrl }) is bool stillLocked && stillLocked)
+            {
+                _ctcUnlockMethod ??= matchedLockedCtrl.GetType().GetMethod("Unlock", anyInst, null, Type.EmptyTypes, null);
+                if (_ctcUnlockMethod != null && _ctcUnlockMethod.DeclaringType.IsInstanceOfType(matchedLockedCtrl))
                 {
-                    _ctcUnlockMethod.Invoke(cardTooltipCtrl, null);
+                    _ctcUnlockMethod.Invoke(matchedLockedCtrl, null);
                 }
             }
 

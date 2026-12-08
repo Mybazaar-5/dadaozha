@@ -82,6 +82,9 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
                     new HashSet<EContainerSocketId>(Enum.GetValues<EContainerSocketId>()),
                     run.UnlockedSlots,
                     EInventorySection.Hand));
+                // S-P1-1：客户端 GameSimHandler.ProcessEvents 先处理 CardSpawned 后处理 SocketsUnlocked；
+                // 同包扩展槽位并发卡时强制置 PendingExternalForceStateSync=true，根治客户端按旧掩码静默拒放（看得见、拖不动、卖不掉）。
+                run.PendingExternalForceStateSync = true;
             }
             AppendSpawnEvents(run.PendingExternalSyncEvents, entry);
             if (displacedOthers)
@@ -149,8 +152,26 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
                 }
                 else if (Enum.TryParse<EEnchantmentType>(trimmedEnch, true, out var parsedEnch))
                 {
-                    coreCard.ApplyEnchantment(parsedEnch.ToString(), DurationTarget.Permanent, preventOverride: false);
-                    entry.Enchantment = parsedEnch;
+                    if (parsedEnch == EEnchantmentType.Tiny)
+                    {
+                        // S-P1-3：对齐 RunEngine.TryCreatePresetCoreCard 口径——官方 Tiny 为永久状态属性（PermanentAdd["Tiny"]=1）
+                        // 而非占用普通附魔槽，避免客户端渲染重复「微型 · 微型」并同步缩减 EffectiveSize/SlotWidth。
+                        coreCard.RemoveEnchantment();
+                        entry.Enchantment = null;
+                        if (entry.Type == ECardType.Item)
+                        {
+                            if (!coreCard.PermanentAdd.TryGetValue("Tiny", out double permTiny) || permTiny < 1)
+                            {
+                                double delta = 1.0 - Math.Max(0.0, permTiny);
+                                coreCard.ModifyAttribute("Tiny", "Add", delta, DurationTarget.Permanent);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        coreCard.ApplyEnchantment(parsedEnch.ToString(), DurationTarget.Permanent, preventOverride: false);
+                        entry.Enchantment = parsedEnch;
+                    }
                 }
                 else
                 {
@@ -170,6 +191,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
                 coreCard.RefillAmmoToMax();
             }
 
+            SyncEntrySizeFromCore(entry, coreCard);
             run.SyncEntryFromCoreCardAndDiff(entry, repo.GameMode.StandardPrices, emitAuraRefreshEvent: false);
             run.PendingExternalForceStateSync = true;
             handle.Engine.SyncAfterExternalMutation(run.PendingExternalSyncEvents);
@@ -613,11 +635,21 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         var clampedTier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, TierHelper.ParseTier(req.Tier));
         string? enchName = null;
         EEnchantmentType? enchEnum = null;
+        bool applyPermanentTiny = false;
         if (!isSkill && !string.IsNullOrWhiteSpace(req.Enchantment) &&
             Enum.TryParse<EEnchantmentType>(req.Enchantment.Trim(), true, out var parsedEnch))
         {
-            enchEnum = parsedEnch;
-            enchName = parsedEnch.ToString();
+            if (parsedEnch == EEnchantmentType.Tiny)
+            {
+                // S-P1-3：对齐 RunEngine.TryCreatePresetCoreCard 口径——官方 Tiny 写入 PermanentAdd["Tiny"]=1 且不占普通附魔槽，
+                // 避免客户端渲染重复「微型 · 微型」，同时缩减 EffectiveSize/SlotWidth 与排布占格保持一致。
+                applyPermanentTiny = true;
+            }
+            else
+            {
+                enchEnum = parsedEnch;
+                enchName = parsedEnch.ToString();
+            }
         }
 
         string safeWireId = pool.ResolveSafeWireTemplateId(coreTpl.Id);
@@ -636,6 +668,10 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
 
         string instId = $"{(isSkill ? "sbskl" : "sbitm")}_{Guid.NewGuid():N}"[..16];
         var coreCard = new CardInstance(coreTpl, clampedTier, enchName, instId);
+        if (applyPermanentTiny)
+        {
+            coreCard.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
+        }
 
         EInventorySection? section = null;
         EContainerSocketId? socket = null;
@@ -697,7 +733,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             TemplateId = wireGuid,
             CustomCardId = customCardId,
             Type = isSkill ? ECardType.Skill : ECardType.Item,
-            Size = ShopEngine.ParseSize(coreTpl.Size),
+            Size = isSkill ? ShopEngine.ParseSize(coreTpl.Size) : ToEntryCardSize(coreCard.EffectiveSize),
             Tier = ShopEngine.ParseTier(coreCard.Tier.ToString()),
             Enchantment = enchEnum,
             Owner = ECombatantId.Player,
@@ -706,9 +742,26 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             CoreCard = coreCard,
         };
         RunState.PopulateMetaFromTemplate(entry, pool.Get(coreTpl.Id), coreTpl);
+        SyncEntrySizeFromCore(entry, coreCard);
         run.SyncEntryFromCoreCardAndDiff(entry, repo.GameMode.StandardPrices, emitAuraRefreshEvent: false);
         run.Cards[instId] = entry;
         return (true, null, entry, displacedOthers);
+    }
+
+    private static ECardSize ToEntryCardSize(CardSize size) => size switch
+    {
+        CardSize.Large => ECardSize.Large,
+        CardSize.Medium => ECardSize.Medium,
+        _ => ECardSize.Small,
+    };
+
+    /// <summary>
+    /// S-P1-3：对齐 RunEngine.SyncEntrySizeFromCore 口径，按 coreCard.EffectiveSize（含 Tiny 缩格）同步刷新 entry.Size。
+    /// </summary>
+    private static void SyncEntrySizeFromCore(RunState.CardEntry entry, CardInstance coreCard)
+    {
+        if (entry.Type != ECardType.Item) return;
+        entry.Size = ToEntryCardSize(coreCard.EffectiveSize);
     }
 
     private static CardInstance EnsureSandboxCoreCard(RunState.CardEntry entry, GameDataRepository repo)

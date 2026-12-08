@@ -81,6 +81,8 @@ public sealed class RunEngine
     private int _attrChangeDispatchDepth;
     /// <summary>P0-14：记录当前单条命令内是否经 ActivateEncounterCard 内部合成了全新顶栏遭遇实体，供 Handle 收口附加尾部 GameStateSync。</summary>
     private bool _synthesizedEncounterCardThisCommand;
+    /// <summary>S-P1-1 / S-P1-2：记录当前单条命令内是否触发了同包解锁槽位+发卡或衍生/变形邻卡挤位，需在 Handle 收口附加尾部 GameStateSync。</summary>
+    private bool _needsTailStateSyncThisCommand;
     private Data.MonsterTemplate? _lastCombatMonster;
     private readonly List<string> _boardAuditLogs = new();
     /// <summary>P0-19（合流胶水 #6）：本场战斗内经 CombatSimConverter 运行期变形新出现的自定义逻辑模板 ID 集合，供战报视觉绑定打包采集。</summary>
@@ -864,15 +866,41 @@ public sealed class RunEngine
         bool grantedAny = false;
         int skippedOverflowItems = 0;
         int skippedOverflowSkills = 0;
+
+        // P1-44 & S-P2：全局共享已持有技能集合（含 Karnok 固有技能、StartingItems 混入技能、StartingSkills 与 golden_start 随机金技能），
+        // 严格保证开局阶段任意路径绝不重复发放同名技能
+        var grantedSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var existing in _run.Cards.Values)
+        {
+            if (existing.Owner == ECombatantId.Player && existing.Type == ECardType.Skill)
+                grantedSkillIds.Add(RunState.ResolveCoreTemplateId(existing));
+        }
+
         if (rules.StartingItems is { Count: > 0 })
         {
             foreach (var spec in rules.StartingItems)
             {
                 // P0-03：预设开局物品构造时即透传服务端前缀 InstanceId，彻底避免 CoreCard 退化为随机 32 位 UUID
                 var presetTpl = !string.IsNullOrWhiteSpace(spec?.TemplateId) ? _repo.GetCard(spec.TemplateId) : null;
-                string presetPrefix = ShopEngine.ParseCardType(presetTpl?.Type) switch
+                var presetCardType = ShopEngine.ParseCardType(presetTpl?.Type);
+                if (presetCardType == ECardType.Skill)
                 {
-                    ECardType.Skill => "skl",
+                    string normSkillId = spec?.TemplateId?.Trim() ?? "";
+                    if (string.IsNullOrEmpty(normSkillId) || !grantedSkillIds.Add(normSkillId))
+                        continue;
+                    var skillCi = TryCreatePresetCoreCard(spec, instanceId: _shop.NewId("skl"), allowEnchantment: false);
+                    if (skillCi == null || MonsterPool.IsBlockedDebugOrBlankArtSkill(skillCi.Template))
+                        continue;
+                    grantedSkillIds.Add(skillCi.Template.Id);
+                    if (RegisterSpawnedCoreCard(skillCi, null, preferredSlot: -1, emitSpawnEvent: true, events) != null)
+                        grantedAny = true;
+                    else
+                        skippedOverflowSkills++;
+                    continue;
+                }
+
+                string presetPrefix = presetCardType switch
+                {
                     ECardType.SocketEffect => "skt",
                     _ => "itm",
                 };
@@ -887,13 +915,6 @@ public sealed class RunEngine
 
         if (rules.StartingSkills is { Count: > 0 })
         {
-            // P1-44：按规范化 TemplateId 对开局预设技能去重，防止重复技能绕过技能唯一约束
-            var grantedSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var existing in _run.Cards.Values)
-            {
-                if (existing.Owner == ECombatantId.Player && existing.Type == ECardType.Skill)
-                    grantedSkillIds.Add(RunState.ResolveCoreTemplateId(existing));
-            }
             foreach (var spec in rules.StartingSkills)
             {
                 string normId = spec?.TemplateId?.Trim() ?? "";
@@ -976,9 +997,13 @@ public sealed class RunEngine
                 AppendPendingStartToast($"全金开局因手牌与背包槽位已满，已跳过 {skippedGoldenItems} 件物品");
             }
 
-            // D6-P2-03：CrossHeroMayhem 跨英雄全金开局技能池必须包含 Common 通用技能（及无英雄限定技能）
+            // D6-P2-03 & S-P2：CrossHeroMayhem 跨英雄全金开局技能池必须包含 Common 通用技能（及无英雄限定技能），
+            // 同时共享 grantedSkillIds 排除已持有技能（含 Karnok 固有技能与 StartingSkills）并过滤调试/空白图技能
             var skillPool = _pool.AllSkills
                 .Where(c => _pool.IsPlayerSpawnable(c) &&
+                            !grantedSkillIds.Contains(c.Id) &&
+                            _repo.GetCard(c.Id) is { } candidateSkillTpl &&
+                            !MonsterPool.IsBlockedDebugOrBlankArtSkill(candidateSkillTpl) &&
                             (rules.SpecialModeId == ESpecialModeId.CrossHeroMayhem
                                 ? (c.Heroes.Length == 0
                                     || c.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase)
@@ -991,7 +1016,7 @@ public sealed class RunEngine
             {
                 var skPick = skillPool[startRng.Next(skillPool.Count)];
                 var coreTpl = _repo.GetCard(skPick.Id);
-                if (coreTpl != null)
+                if (coreTpl != null && grantedSkillIds.Add(coreTpl.Id))
                 {
                     var tier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, CardTier.Gold);
                     // P0-03：全金开局技能强制透传唯一 InstanceId，杜绝 CoreCard 随机 UUID 割裂
@@ -1020,6 +1045,7 @@ public sealed class RunEngine
 
         string? boardIdBeforeCommand = _run.CurrentBoardId;
         _synthesizedEncounterCardThisCommand = false;
+        _needsTailStateSyncThisCommand = false;
         _pendingDeferredPostResponseActions = null;
         try
         {
@@ -1051,6 +1077,13 @@ public sealed class RunEngine
                 {
                     outcome.AppendStateSyncAtTail = true;
                 }
+                // S-P1-1 / S-P1-2：若本条命令内发生了同包槽位解锁+发卡或邻卡挤位+发卡/变形，追加尾部 GameStateSync
+                // 避免客户端 GameSimHandler.ProcessEvents 先处理 CardSpawned 后处理 SocketsUnlocked/CardMoved 引发旧掩码拒放或误删旧邻卡
+                if ((_needsTailStateSyncThisCommand || OutcomeNeedsTailStateSyncForClientOrdering(outcome)) &&
+                    _run.State is not (ERunState.Combat or ERunState.PVPCombat or ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown))
+                {
+                    outcome.AppendStateSyncAtTail = true;
+                }
                 if (!_run.TendencyLocked &&
                     (_run.Day > 1 || _run.Hour > 1 || _run.StartSelectionDone || _run.SelectionsMadeInCurrentContext > 0))
                 {
@@ -1067,10 +1100,67 @@ public sealed class RunEngine
         finally
         {
             _synthesizedEncounterCardThisCommand = false;
+            _needsTailStateSyncThisCommand = false;
             _pendingDeferredPostResponseActions = null;
             _rr.Checkpoint();
             _run.PublishPublicSummary();
         }
+    }
+
+    /// <summary>
+    /// S-P1-1 / S-P1-2：检测单个 GameSim 帧内是否存在客户端事件顺序倒置高危组合：
+    /// 1) 同帧兼有 SocketsUnlocked 与落入玩家 Hand/Stash 的 CardSpawned（先 Spawn 后 Unlock 易被旧掩码拒放）；
+    /// 2) 同帧兼有玩家区 CardMoved（挤位）与玩家区 CardSpawned（先 Spawn 后 Move 会触发 TryAddToContainer(force:true) 误删旧邻卡）。
+    /// </summary>
+    public static bool FrameNeedsTailStateSyncForClientOrdering(IReadOnlyList<IGameSimEvent>? frameEvents)
+    {
+        if (frameEvents == null || frameEvents.Count < 2)
+            return false;
+
+        bool hasSocketsUnlocked = false;
+        bool hasPlayerBoardSpawn = false;
+        bool hasPlayerBoardMove = false;
+        for (int i = 0; i < frameEvents.Count; i++)
+        {
+            switch (frameEvents[i])
+            {
+                case GameSimEventSocketsUnlocked:
+                    hasSocketsUnlocked = true;
+                    break;
+                case GameSimEventCardSpawned sp
+                    when sp.CombatantId == ECombatantId.Player
+                         && (sp.Section is EInventorySection.Hand or EInventorySection.Stash || sp.Socket.HasValue):
+                    hasPlayerBoardSpawn = true;
+                    break;
+                case GameSimEventCardMoved mv
+                    when mv.Owner == ECombatantId.Player
+                         && mv.ToInventory is EInventorySection.Hand or EInventorySection.Stash:
+                    hasPlayerBoardMove = true;
+                    break;
+            }
+            if (hasPlayerBoardSpawn && (hasSocketsUnlocked || hasPlayerBoardMove))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool OutcomeNeedsTailStateSyncForClientOrdering(Outcome outcome)
+    {
+        if (FrameNeedsTailStateSyncForClientOrdering(outcome.Events))
+            return true;
+        if (FrameNeedsTailStateSyncForClientOrdering(outcome.PreSplitGameSim?.Events))
+            return true;
+        if (FrameNeedsTailStateSyncForClientOrdering(outcome.SecondaryGameSimEvents))
+            return true;
+        if (outcome.AdditionalPreSplitGameSims is { Count: > 0 })
+        {
+            foreach (var extra in outcome.AdditionalPreSplitGameSims)
+            {
+                if (FrameNeedsTailStateSyncForClientOrdering(extra?.Events))
+                    return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>D2-P1-03：状态机硬不变量——处于非终局 Encounter/Loot 且货架与剩余分页均为空时强制允许退出，杜绝死锁。</summary>
@@ -2863,7 +2953,10 @@ public sealed class RunEngine
         NormalizeChildStepTransitionEvents(stepResult.Events, _run.CurrentEncounterId);
 
         _run.SelectionsMadeInCurrentContext++;
-        var o = new Outcome();
+        var o = new Outcome
+        {
+            AppendStateSyncAtTail = stepResult.NeedsTailStateSync,
+        };
         o.Events.AddRange(stepResult.Events);
         if (stepResult.ModifiedCardIds.Count > 0)
         {
@@ -7479,6 +7572,8 @@ public sealed class RunEngine
         EExperienceType xpType = EExperienceType.Item)
     {
         if (levelsGainedDirectly <= 0) return;
+        int startEventIndex = events.Count;
+        bool unlockedAnySocket = false;
         var directLeveledTo = new List<int>(levelsGainedDirectly);
         int curLvl = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1);
         for (int i = 0; i < levelsGainedDirectly; i++)
@@ -7498,6 +7593,7 @@ public sealed class RunEngine
             _run.HandSocketUnlockMask = _run.UnlockedSlots;
             if (unlocked.Count > 0)
             {
+                unlockedAnySocket = true;
                 _run.LevelUpEntryUnlockedSlots ??= beforeDirectUnlock;
                 events.Add(new GameSimEventSocketsUnlocked(unlocked, _run.UnlockedSlots, EInventorySection.Hand));
             }
@@ -7519,6 +7615,22 @@ public sealed class RunEngine
                 activeEncounterCard: _run.CurrentEncounterCoreCard ?? encCore);
             ApplyOutOfCombatBatchWithDirty(p1Lvl, lvlBatch, events, syncBoardDiffs: true, xpType: xpType, dirtyCardIds: dirtyCardIds);
             RecordChallengeLevelUp(reachedLvl);
+        }
+
+        // S-P1-1：若直接升级同批次既解锁新手牌槽（SocketsUnlocked）又发射落入玩家区的新卡（CardSpawned），
+        // 因客户端先处理 CardSpawned 后处理 SocketsUnlocked 会被旧掩码拒放，自动标记追加尾部 GameStateSync
+        if (unlockedAnySocket)
+        {
+            for (int idx = startEventIndex; idx < events.Count; idx++)
+            {
+                if (events[idx] is GameSimEventCardSpawned sp &&
+                    sp.CombatantId == ECombatantId.Player &&
+                    (sp.Section is EInventorySection.Hand or EInventorySection.Stash || sp.Socket.HasValue))
+                {
+                    _needsTailStateSyncThisCommand = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -8000,6 +8112,12 @@ public sealed class RunEngine
         }
 
         _run.Cards[instId] = entry;
+        if (displacedNeighbors.Count > 0)
+        {
+            // S-P1-2：衍生/变形发卡触发邻卡挤位时，客户端先执行 CardSpawned 会触发 TryAddToContainer(force:true) 误删旧邻卡，
+            // 自动标记追加尾部 GameStateSync 强对齐玩家容器
+            _needsTailStateSyncThisCommand = true;
+        }
         foreach (var mv in displacedNeighbors)
         {
             events.Add(new GameSimEventCardMoved(mv.Entry.InstanceId, ECombatantId.Player, mv.Section, mv.NewSocket));
@@ -10773,13 +10891,22 @@ public sealed class RunEngine
                     {
                         dealtEnch = parsedDealtEnch;
                     }
+                    // S-P2：货架发卡为物品时按 ci.EffectiveSize 落盘真实尺寸（完整兼容 Tiny 缩格等动态尺寸），避免客户端与服务端尺寸错配
+                    ECardSize dealtWireSize = cardType == ECardType.Item
+                        ? ci.EffectiveSize switch
+                        {
+                            CardSize.Large => ECardSize.Large,
+                            CardSize.Medium => ECardSize.Medium,
+                            _ => ECardSize.Small,
+                        }
+                        : ShopEngine.ParseSize(ci.Template.Size);
                     var entry = new RunState.CardEntry
                     {
                         InstanceId = instId,
                         TemplateId = wireGuid,
                         CustomCardId = customCardId,
                         Type = cardType,
-                        Size = ShopEngine.ParseSize(ci.Template.Size),
+                        Size = dealtWireSize,
                         Tier = RunState.MapCoreTier(ci.Tier),
                         Enchantment = dealtEnch,
                         Owner = null,
