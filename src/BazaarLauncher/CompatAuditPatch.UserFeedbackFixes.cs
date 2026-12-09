@@ -293,6 +293,18 @@ internal static partial class CompatAuditPatch
                         label: "UserFix.BoardManager.LayoutChoicesEvenlySpaced");
                 }
 
+                // 2b. 问题 #13：补挂 BoardManager.LayoutChoicesChoice(in List<Card>)，前置卡槽回挂 + 无条件 Physics.SyncTransforms()，
+                //     后置以确定性本地坐标归一化彻底根治“世界 Z 写局部 Z / 零宽碰撞体”导致的 ChoiceState 头像错位
+                var layoutChoiceMethod = bmType.GetMethod("LayoutChoicesChoice", instFlags);
+                if (layoutChoiceMethod != null)
+                {
+                    patcher.TryPatchMethod(layoutChoiceMethod,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutChoicesChoiceGuardPrefix)),
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutChoicesChoiceGuardPostfix)),
+                        optional: true,
+                        label: "UserFix.Issue13.BoardManager.LayoutChoicesChoice");
+                }
+
                 // 3. SpawnCards：Resume 期间强制走技能快照批量 Initialize，并挂载 Finalizer 兜底清理 skillsForPlayerPresentation 与 IsUpdatingSkillBoard (P1-11)
                 foreach (var m in bmType.GetMethods(instFlags))
                 {
@@ -848,6 +860,27 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
+    private static void LayoutChoicesChoiceGuardPrefix(object __instance, object[] __args, out ChoiceLayoutGuardState __state)
+    {
+        __state = null;
+        try
+        {
+            if (__args == null || __args.Length == 0 || __args[0] is not IEnumerable list) return;
+            PrepareChoiceSocketsBeforeLayout(__instance, list, out __state);
+        }
+        catch { }
+    }
+
+    private static void LayoutChoicesChoiceGuardPostfix(object __instance, object[] __args, ChoiceLayoutGuardState __state)
+    {
+        try
+        {
+            IEnumerable list = (__args != null && __args.Length > 0) ? __args[0] as IEnumerable : null;
+            FinalizeChoiceSocketsAfterLayout(__instance, list, __state);
+        }
+        catch { }
+    }
+
     private static void ProcessCardDealtGeneralWatchdogPostfix()
     {
         ScheduleGeneralShelfRevealWatchdog();
@@ -874,7 +907,7 @@ internal static partial class CompatAuditPatch
             if (Volatile.Read(ref _generalShelfWatchdogSeq) != expectedSeq) return;
             var dataState = GameInspector.GetDataCurrentState();
             if (GameInspector.GetMember(dataState, "StateName") is not ERunState runState) return;
-            if (runState is not (ERunState.Choice or ERunState.TournamentPvpChoice or ERunState.Encounter or ERunState.LevelUp or ERunState.Loot))
+            if (runState is not (ERunState.Choice or ERunState.TournamentPvpChoice or ERunState.Encounter or ERunState.LevelUp or ERunState.Loot or ERunState.Pedestal))
                 return;
 
             if (IsNewDayTransitionActiveOrPending()) return;
@@ -882,20 +915,45 @@ internal static partial class CompatAuditPatch
 
             var bm = GameInspector.GetBoardManagerCached();
             if (!IsUnityObjectAlive(bm) || _bmHasCardsToRevealMethod == null) return;
-            if (IsBoardManagerBusy(bm)) return;
-            if (_bmHasCardsToRevealMethod.Invoke(bm, null) is not bool hasToReveal || !hasToReveal) return;
+            if (IsBoardManagerBusy(bm) || IsSerializedNetMessageQueueBusy) return;
 
-            var ti = GetStaticDataMember("TransitionIn");
-            if (!IsUnityObjectAlive(ti)) return;
-            if (_tiIsProcessingProp != null && _tiIsProcessingProp.DeclaringType.IsInstanceOfType(ti)
-                && _tiIsProcessingProp.GetValue(ti) is bool proc && proc)
-                return;
-
-            if (_tiTryRevealCardsMethod != null && _tiTryRevealCardsMethod.DeclaringType.IsInstanceOfType(ti))
+            bool hasToReveal = _bmHasCardsToRevealMethod.Invoke(bm, null) is bool h && h;
+            if (hasToReveal)
             {
-                _ = _tiTryRevealCardsMethod.Invoke(ti, null);
-                BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] General shelf reveal watchdog nudged TryRevealCards in state={runState}");
+                var ti = GetStaticDataMember("TransitionIn");
+                if (IsUnityObjectAlive(ti))
+                {
+                    if (_tiIsProcessingProp != null && _tiIsProcessingProp.DeclaringType.IsInstanceOfType(ti)
+                        && _tiIsProcessingProp.GetValue(ti) is bool proc && proc)
+                    {
+                        return;
+                    }
+
+                    // 先清理已销毁的僵尸 SequenceProcessor 节点，避免 _cardRevealDataModel 卡死导致 TryRevealCards 无效
+                    if (TheBazaar.Data.SequenceProcessor is TheBazaar.SequenceFramework.SequenceProcessor sp)
+                    {
+                        PurgeZombieSequenceNodes(sp, includeAllNonPersistent: false, reason: "GeneralShelfWatchdog");
+                    }
+                    if (ti is TheBazaar.SequenceFramework.VisualSequences.TransitionInComponent tiComp)
+                    {
+                        PurgeSingleZombieModelFromProcessor(_lsuTiCardRevealDataModelField?.GetValue(tiComp) as TheBazaar.SequenceFramework.NodeSequenceDataModel);
+                    }
+
+                    if (_tiTryRevealCardsMethod != null && _tiTryRevealCardsMethod.DeclaringType.IsInstanceOfType(ti))
+                    {
+                        _ = _tiTryRevealCardsMethod.Invoke(ti, null);
+                        BazaarLauncherPlugin.Log?.LogInfo($"[UserFix] General shelf reveal watchdog nudged TryRevealCards in state={runState}");
+                    }
+                }
+
+                // 延后复核一次：若 TryRevealCards 未能成功翻出或翻牌被中途清空，继续由统一稳态自愈兜底
+                ScheduleWave5HandVisibilitySettleSweep($"GeneralShelfWatchdog:{runState}");
+                return;
             }
+
+            // 问题 #12：若待翻牌队列已被清空（例如 PlayRevealAnimations 提前结束/异常/BoardStatePresentation 中断），
+            // 仍必须巡检并恢复隐身/背面/Rig偏斜/Reward未Spawn/Skill未完成揭示的选卡
+            ReconcileBoardAndSelectionVisibilityOnMain($"GeneralShelfWatchdog({runState})", allowRevealRetry: true, allowForceRevealStranded: false);
         }
         catch { }
     }

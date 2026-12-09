@@ -27,7 +27,7 @@ public sealed record ClientUpdateFilePolicy(
 /// </summary>
 public static class ClientUpdateEndpoints
 {
-    private const string DefaultFallbackVersion = "15.9.4";
+    private const string DefaultFallbackVersion = "15.9.5";
 
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;

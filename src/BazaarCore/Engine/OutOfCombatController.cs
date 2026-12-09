@@ -365,8 +365,13 @@ public static class OutOfCombatController
     }
 
     /// <summary>
-    /// 购买物品或技能后调用（支持 buy-fusion 计为购买；<paramref name="isFree"/> 为 true 的免费发牌不计为购买）：
-    /// 先触发 TTriggerOnCardPurchased 并推进 Quest，再重算局外光环。
+    /// 购买或从免费选卡货架（如藏宝箱 Treasure Chest、免费奇遇、野怪战利品、升级奖励等 SelectionIsFree=true 货架）获取物品/技能后调用：
+    /// - 付费购买（<paramref name="isFree"/> 为 false，支持 buy-fusion 计为购买）：全盘派发 TTriggerOnCardPurchased 并推进购卡 Quest，再重算局外光环；
+    /// - 免费选卡（<paramref name="isFree"/> 为 true）：不触发他卡购卡监听（Arms Dealer / Property Mogul / Satchel / Beehive Ab[3] 等）、
+    ///   不推进购卡 Quest（Regal Blade 等）也不计入 Weapons/Aquatic Bought 追踪器，但仍为被获取卡牌自身派发自指向购卡能力
+    ///   （TTriggerOnCardPurchased 且 Subject 为 TTargetCardSelf 或空，如 Ledger 给松露、Beehive 给小蜜蜂、ATM 加收入、Caracal/Wig Closet 获随机标签等）；
+    ///   免费二合一融合（<paramref name="isFree"/> &amp;&amp; <paramref name="isFusion"/>）时跳过同时监听 TTriggerOnCardUpgraded 的联合触发能力（交由紧随其后的
+    ///   OnCardUpgraded(isFusion: false) 触发一次，防双触），纯 TTriggerOnCardPurchased(Self) 能力仍正常触发一次。
     /// </summary>
     public static OutOfCombatBatchResult OnItemPurchased(
         PlayerState player,
@@ -380,8 +385,27 @@ public static class OutOfCombatController
         IReadOnlyList<CardInstance>? selectionCards = null,
         bool captureAuraSnapshots = false)
     {
-        if (isFree)
+        if (boughtCard == null)
             return RecalculateOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, captureAuraSnapshots);
+
+        if (isFree)
+        {
+            bool hasEligibleSelfPurchase = false;
+            if (!boughtCard.IsDisabled && !boughtCard.IsDestroyed)
+            {
+                for (int a = 0; a < boughtCard.ActiveAbilities.Count; a++)
+                {
+                    if (IsEligibleFreeSelfPurchaseAbility(boughtCard.ActiveAbilities[a], isFusion))
+                    {
+                        hasEligibleSelfPurchase = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasEligibleSelfPurchase)
+                return RecalculateOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, captureAuraSnapshots);
+        }
 
         bool isOwned = player.Hand.Cards.Contains(boughtCard)
                     || player.Stash.Cards.Contains(boughtCard)
@@ -398,7 +422,8 @@ public static class OutOfCombatController
             selectionCards: selectionCards,
             extraCardsForTrigger: extra,
             activeEncounterCard: activeEncounterCard,
-            captureAuraSnapshots: captureAuraSnapshots);
+            captureAuraSnapshots: captureAuraSnapshots,
+            restrictRootEventToSourceSelfPurchase: isFree);
     }
 
     /// <summary>
@@ -918,7 +943,8 @@ public static class OutOfCombatController
         IReadOnlyList<string>? secondaryEventTypes = null,
         CardInstance? secondarySourceCard = null,
         CardInstance? secondaryTargetCard = null,
-        bool captureAuraSnapshots = false)
+        bool captureAuraSnapshots = false,
+        bool restrictRootEventToSourceSelfPurchase = false)
     {
         var result = new OutOfCombatBatchResult();
         player.EnsureExclusionSetInitialized(repo.GameMode);
@@ -947,6 +973,9 @@ public static class OutOfCombatController
             try
             {
                 // 收集当前有资格触发的拥有卡牌（快照遍历防止 Spawn/Transform/Destroy 修改集合）
+                bool restrictToSelfPurchase = restrictRootEventToSourceSelfPurchase
+                    && dispatchDepth == 1
+                    && string.Equals(evName, eventType, StringComparison.Ordinal);
                 var candidates = CollectTriggerCandidates(player, extraCardsForTrigger, activeEncounterCard);
                 double delta = Math.Abs(cVal - pVal);
 
@@ -955,6 +984,7 @@ public static class OutOfCombatController
                 for (int i = 0; i < candidates.Count; i++)
                 {
                     var (card, activeInMismatchAllowed) = candidates[i];
+                    if (restrictToSelfPurchase && !ReferenceEquals(card, srcCard)) continue;
                     if (card.IsDisabled) continue;
                     if (card.IsDestroyed && evName != "TTriggerOnBeforeCardDestroyed") continue;
 
@@ -963,6 +993,7 @@ public static class OutOfCombatController
                         var ab = card.ActiveAbilities[a];
                         if (ab.Trigger == null) continue;
                         if (string.Equals(ab.WorksIn, "CombatOnly", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (restrictToSelfPurchase && !IsEligibleFreeSelfPurchaseAbility(ab, isFusionUpgrade)) continue;
                         bool allowDirectCardMismatch = activeInMismatchAllowed && evName == eventType && card == srcCard;
                         bool isEncounter = activeEncounterCard != null && card == activeEncounterCard;
                         bool inHand = player.Hand.Cards.Contains(card) || isEncounter;
@@ -1130,7 +1161,7 @@ public static class OutOfCombatController
 
                                 extraRound++;
 
-                                List<AbilityDefinition>? carrySiblings = null;
+                                List<(AbilityDefinition Ability, int AbilityOrder)>? carrySiblings = null;
                                 for (int a = 0; a < card.ActiveAbilities.Count; a++)
                                 {
                                     var sib = card.ActiveAbilities[a];
@@ -1138,8 +1169,8 @@ public static class OutOfCombatController
                                         continue;
                                     if (!IsAbilityActiveInOutOfCombat(sib.ActiveIn, inHand, inStash))
                                         continue;
-                                    carrySiblings ??= new List<AbilityDefinition>(2);
-                                    carrySiblings.Add(sib);
+                                    carrySiblings ??= new List<(AbilityDefinition, int)>(2);
+                                    carrySiblings.Add((sib, a));
                                 }
 
                                 if (carrySiblings != null)
@@ -1147,13 +1178,16 @@ public static class OutOfCombatController
                                     if (carrySiblings.Count > 1)
                                     {
                                         carrySiblings.Sort(static (x, y) =>
-                                            GetAbilityPriorityRank(x.Priority).CompareTo(GetAbilityPriorityRank(y.Priority)));
+                                        {
+                                            int prioCmp = GetAbilityPriorityRank(x.Ability.Priority).CompareTo(GetAbilityPriorityRank(y.Ability.Priority));
+                                            return prioCmp != 0 ? prioCmp : x.AbilityOrder.CompareTo(y.AbilityOrder);
+                                        });
                                     }
 
                                     for (int s = 0; s < carrySiblings.Count; s++)
                                     {
                                         if (card.IsDisabled || card.IsDestroyed) break;
-                                        var sib = carrySiblings[s];
+                                        var sib = carrySiblings[s].Ability;
                                         if (!ValueAndConditionEvaluator.EvaluatePrerequisites(sib.Prerequisites, abCtx))
                                             continue;
                                         if (!AbilityExecutor.MatchesTrigger(
@@ -1219,14 +1253,17 @@ public static class OutOfCombatController
                     }
                 }
 
-                // 推进任务进度（对全局拥有卡）
-                var qCtx = baseCtx.WithCards(null, srcCard, tgtCard);
-                qCtx.LastAttributeChangeDelta = delta;
-                AbilityExecutor.TryAdvanceQuests(
-                    evName, player,
-                    srcCard, tgtCard, subjPlayer,
-                    attr, pVal, cVal,
-                    combatType, combatOutcome, qCtx);
+                // 推进任务进度（对全局拥有卡；免费选卡根事件不推进“购买 X 件物品”类 Quest，但其自身能力触发的嵌套事件如附魔/升级仍正常推进）
+                if (!restrictToSelfPurchase)
+                {
+                    var qCtx = baseCtx.WithCards(null, srcCard, tgtCard);
+                    qCtx.LastAttributeChangeDelta = delta;
+                    AbilityExecutor.TryAdvanceQuests(
+                        evName, player,
+                        srcCard, tgtCard, subjPlayer,
+                        attr, pVal, cVal,
+                        combatType, combatOutcome, qCtx);
+                }
             }
             finally
             {
@@ -1499,7 +1536,8 @@ public static class OutOfCombatController
                 snapshotSink: snapshotSink,
                 externalAuraCards: externalAuras,
                 currentEncounterId: encId,
-                visitedEncounters: visitedEnc);
+                visitedEncounters: visitedEnc,
+                allowCyclicStep: false);
             if (secondTransitions.Count > 0)
             {
                 if (transitions.Count == 0)
@@ -1525,6 +1563,41 @@ public static class OutOfCombatController
             if (seen.Add(c)) list.Add((c, allowAnyActiveIn));
         }
 
+        void AddSlotOrdered(List<CardInstance> cards)
+        {
+            if (cards.Count <= 1)
+            {
+                if (cards.Count == 1) Add(cards[0], false);
+                return;
+            }
+            bool sorted = true;
+            int prevSlot = cards[0].StartSlot >= 0 ? cards[0].StartSlot : int.MaxValue;
+            for (int i = 1; i < cards.Count; i++)
+            {
+                int curSlot = cards[i].StartSlot >= 0 ? cards[i].StartSlot : int.MaxValue;
+                if (curSlot < prevSlot)
+                {
+                    sorted = false;
+                    break;
+                }
+                prevSlot = curSlot;
+            }
+            if (sorted)
+            {
+                for (int i = 0; i < cards.Count; i++) Add(cards[i], false);
+                return;
+            }
+            var ordered = new List<(CardInstance Card, int Slot, int OrigIdx)>(cards.Count);
+            for (int i = 0; i < cards.Count; i++)
+                ordered.Add((cards[i], cards[i].StartSlot >= 0 ? cards[i].StartSlot : int.MaxValue, i));
+            ordered.Sort(static (a, b) =>
+            {
+                int slotCmp = a.Slot.CompareTo(b.Slot);
+                return slotCmp != 0 ? slotCmp : a.OrigIdx.CompareTo(b.OrigIdx);
+            });
+            for (int i = 0; i < ordered.Count; i++) Add(ordered[i].Card, false);
+        }
+
         // 先加入正在被交互的额外卡（如刚选中的 EncounterStep / 正在出售但仍在网格上的消耗品）
         if (extraCardsForTrigger != null)
         {
@@ -1536,16 +1609,17 @@ public static class OutOfCombatController
         if (activeEncounterCard != null)
             Add(activeEncounterCard, allowAnyActiveIn: false);
 
-        for (int i = 0; i < player.Hand.Cards.Count; i++) Add(player.Hand.Cards[i], false);
-        for (int i = 0; i < player.Skills.Count; i++) Add(player.Skills[i], false);
-        for (int i = 0; i < player.SocketEffects.Count; i++) Add(player.SocketEffects[i], false);
-        for (int i = 0; i < player.Stash.Cards.Count; i++) Add(player.Stash.Cards[i], false);
+        // 对齐战斗端 TriggerZoneRank：PlayerEffect -> Hand(左到右) -> Skill(列表序) -> SocketEffect(左到右) -> Stash(左到右)
         for (int i = 0; i < player.PlayerEffects.Count; i++) Add(player.PlayerEffects[i], false);
         if (AttachedPlayerEffects.TryGetValue(player, out var attachedEffects))
         {
             for (int i = 0; i < attachedEffects.Count; i++)
                 Add(attachedEffects[i], false);
         }
+        AddSlotOrdered(player.Hand.Cards);
+        for (int i = 0; i < player.Skills.Count; i++) Add(player.Skills[i], false);
+        AddSlotOrdered(player.SocketEffects);
+        AddSlotOrdered(player.Stash.Cards);
 
         return list;
     }
@@ -1595,6 +1669,44 @@ public static class OutOfCombatController
         "Lowest" => 5,
         _ => 3
     };
+
+    private static bool IsEligibleFreeSelfPurchaseAbility(AbilityDefinition ab, bool isFusionUpgrade)
+    {
+        if (ab.Trigger == null) return false;
+        if (string.Equals(ab.WorksIn, "CombatOnly", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!HasSelfTargetedPurchaseTrigger(ab.Trigger)) return false;
+        // 免费二合一融合时，上层 RunEngine 会紧随其后以 isFusion=false 派发 OnCardUpgraded，
+        // 跳过同时声明 TTriggerOnCardUpgraded 的联合触发能力以避免双触，仍放行纯 TTriggerOnCardPurchased(Self) 能力。
+        if (isFusionUpgrade && TriggerContainsType(ab.Trigger, "TTriggerOnCardUpgraded"))
+            return false;
+        return true;
+    }
+
+    private static bool HasSelfTargetedPurchaseTrigger(RuleNode? trigger)
+    {
+        if (trigger == null) return false;
+        if (string.Equals(trigger.Type, "TTriggerOr", StringComparison.Ordinal))
+            return trigger.Triggers != null && trigger.Triggers.Any(HasSelfTargetedPurchaseTrigger);
+        if (string.Equals(trigger.Type, "TTriggerOnCardPurchased", StringComparison.Ordinal))
+            return trigger.Subject == null || string.Equals(trigger.Subject.Type, "TTargetCardSelf", StringComparison.Ordinal);
+        return false;
+    }
+
+    private static bool TriggerContainsType(RuleNode? trigger, string expectedType)
+    {
+        if (trigger == null) return false;
+        if (string.Equals(trigger.Type, expectedType, StringComparison.Ordinal))
+            return true;
+        if (string.Equals(trigger.Type, "TTriggerOr", StringComparison.Ordinal) && trigger.Triggers != null)
+        {
+            for (int i = 0; i < trigger.Triggers.Count; i++)
+            {
+                if (TriggerContainsType(trigger.Triggers[i], expectedType))
+                    return true;
+            }
+        }
+        return false;
+    }
 
     private static bool IsAbilityActiveInOutOfCombat(string? activeIn, bool inHand, bool inStash)
     {

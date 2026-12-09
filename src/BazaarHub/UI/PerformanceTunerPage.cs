@@ -49,6 +49,7 @@ public sealed class PerformanceTunerPage : UserControl
 
     private bool _suppressPresetRefresh;
     private int? _customForegroundFps;
+    private int? _customBackgroundFps;
 
     public event Action<PerformanceTuningOptions>? ApplyTuningRequested;
     public event Action? RestorePureOfficialRequested;
@@ -254,11 +255,11 @@ public sealed class PerformanceTunerPage : UserControl
         _chkNativeGfxJobs = new GoldToggleSwitch { Checked = true };
         _chkNativeMemAlloc = new GoldToggleSwitch { Checked = true };
 
-        _cmbGcSlice = new GoldComboBox { Width = 140, Height = 30 };
+        _cmbGcSlice = new GoldComboBox { Width = 156, Height = 30 };
         _cmbGcSlice.Items.AddRange(new object[] { "2 ms（推荐）", "3 ms（原版）", "1 ms（极致）" });
         _cmbGcSlice.SelectedIndex = 0;
 
-        _cmbJobWorkers = new GoldComboBox { Width = 140, Height = 30 };
+        _cmbJobWorkers = new GoldComboBox { Width = 148, Height = 30 };
         _cmbJobWorkers.Items.AddRange(new object[] { "4 线程", "5 线程", "6 线程", "7 线程", "8 线程" });
         _cmbJobWorkers.SelectedIndex = Math.Clamp(PerformanceTuningOptions.DefaultRecommendedJobWorkerCount() - 4, 0, 4);
 
@@ -386,11 +387,11 @@ public sealed class PerformanceTunerPage : UserControl
             "前台稳帧省电、切后台自动降频释放 GPU、按需懒加载 396 套 3D 藏品及高倍速战斗特效降载。");
 
         _chkLauncherPerf = new GoldToggleSwitch { Checked = true };
-        _cmbForegroundFps = new GoldComboBox { Width = 196, Height = 30 };
+        _cmbForegroundFps = new GoldComboBox { Width = 248, Height = 30 };
         _cmbForegroundFps.Items.AddRange(new object[] { "0（自动对齐刷新率 · 推荐）", "60 FPS（省电稳帧）", "90 FPS（高刷流畅）", "120 FPS（极速高刷）" });
         _cmbForegroundFps.SelectedIndex = 0;
 
-        _cmbBackgroundFps = new GoldComboBox { Width = 172, Height = 30 };
+        _cmbBackgroundFps = new GoldComboBox { Width = 188, Height = 30 };
         _cmbBackgroundFps.Items.AddRange(new object[] { "20 FPS（推荐）", "15 FPS（极省电）", "30 FPS", "0（后台不降频）" });
         _cmbBackgroundFps.SelectedIndex = 0;
 
@@ -452,15 +453,25 @@ public sealed class PerformanceTunerPage : UserControl
 
         foreach (GoldComboBox cmb in new[] { _cmbGcSlice, _cmbJobWorkers, _cmbForegroundFps, _cmbBackgroundFps })
         {
-            cmb.SelectedIndexChanged += (_, _) =>
+            void OnComboOptionApplied()
             {
-                if (!_suppressPresetRefresh && ReferenceEquals(cmb, _cmbForegroundFps))
+                if (!_suppressPresetRefresh)
                 {
-                    _customForegroundFps = null;
+                    if (ReferenceEquals(cmb, _cmbForegroundFps))
+                    {
+                        _customForegroundFps = null;
+                    }
+                    else if (ReferenceEquals(cmb, _cmbBackgroundFps))
+                    {
+                        _customBackgroundFps = null;
+                    }
                 }
                 UpdatePresetSelectionHighlight();
                 if (!_suppressPresetRefresh) UserModifiedOptions?.Invoke();
-            };
+            }
+
+            cmb.SelectedIndexChanged += (_, _) => OnComboOptionApplied();
+            cmb.SelectionCommitted += (_, _) => OnComboOptionApplied();
         }
     }
 
@@ -486,6 +497,7 @@ public sealed class PerformanceTunerPage : UserControl
 
             _chkLauncherPerf.Checked = options.ApplyLauncherPerfSettings;
             _customForegroundFps = options.MaxForegroundFps is 0 or 60 or 90 or 120 ? null : options.MaxForegroundFps;
+            _customBackgroundFps = options.BackgroundFps is 20 or 15 or 30 or 0 ? null : options.BackgroundFps;
             _cmbForegroundFps.SelectedIndex = options.MaxForegroundFps switch { 60 => 1, 90 => 2, 120 => 3, _ => 0 };
             _cmbBackgroundFps.SelectedIndex = options.BackgroundFps switch { 15 => 1, 30 => 2, 0 => 3, _ => 0 };
             _chkLazyCosmetics.Checked = options.LazyLoadCosmetics;
@@ -502,13 +514,14 @@ public sealed class PerformanceTunerPage : UserControl
 
     public PerformanceTuningOptions CollectOptions()
     {
+        int workerIndex = _cmbJobWorkers.SelectedIndex >= 0 ? _cmbJobWorkers.SelectedIndex : 0;
         return new PerformanceTuningOptions
         {
             OptimizeBootConfig = _chkBootConfig.Checked,
             EnableNativeGfxJobs = _chkNativeGfxJobs.Checked,
             TuneNativeMemoryAllocators = _chkNativeMemAlloc.Checked,
             GcMaxTimeSliceMs = _cmbGcSlice.SelectedIndex switch { 1 => 3, 2 => 1, _ => 2 },
-            JobWorkerCount = _cmbJobWorkers.SelectedIndex + 4,
+            JobWorkerCount = Math.Clamp(workerIndex + 4, 4, 8),
             ArgNoLog = _chkArgNoLog.Checked,
             ArgGcIncremental = _chkArgGcInc.Checked,
             ArgWindowModeBorderless = _chkArgBorderless.Checked,
@@ -518,7 +531,7 @@ public sealed class PerformanceTunerPage : UserControl
             OptimizeBepInExLogging = _chkBepLogging.Checked,
             ApplyLauncherPerfSettings = _chkLauncherPerf.Checked,
             MaxForegroundFps = _customForegroundFps ?? (_cmbForegroundFps.SelectedIndex switch { 1 => 60, 2 => 90, 3 => 120, _ => 0 }),
-            BackgroundFps = _cmbBackgroundFps.SelectedIndex switch { 1 => 15, 2 => 30, 3 => 0, _ => 20 },
+            BackgroundFps = _customBackgroundFps ?? (_cmbBackgroundFps.SelectedIndex switch { 1 => 15, 2 => 30, 3 => 0, _ => 20 }),
             LazyLoadCosmetics = _chkLazyCosmetics.Checked,
             ReduceHighConcurrencyVfx = _chkReduceVfx.Checked
         };

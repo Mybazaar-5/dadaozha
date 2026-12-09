@@ -749,7 +749,86 @@ public sealed partial class Persistence : IDisposable
                 }
             });
 
-            Console.WriteLine($"[Persistence] SQLite schema ready (latest=v10_leaderboard_account_norm_and_indexes, db={DbPath})");
+            ApplyMigration(conn, 11, "v11_pvp_ghosts_owner_account_and_run", c =>
+            {
+                if (!TableExists(c, "pvp_ghosts"))
+                    return;
+
+                EnsureColumn(c, "pvp_ghosts", "account_id", "TEXT NOT NULL DEFAULT ''");
+                EnsureColumn(c, "pvp_ghosts", "run_id", "TEXT NOT NULL DEFAULT ''");
+
+                // 兼容老库回填：从既有 board_json.BoardId ("player_<runId>_d<day>") 解析 run_id，
+                // 若 runs 表存在则进一步关联回填规范化 account_id，使升级前已入库的玩家镜像立即具备防撞自身归属。
+                bool hasRunsTable = TableExists(c, "runs");
+                var runAccountCache = new Dictionary<string, string>(StringComparer.Ordinal);
+                var backfillRows = new List<(long Id, string RunId, string AccountId)>();
+
+                using (var sel = c.CreateCommand())
+                {
+                    sel.CommandText = "SELECT id, board_json, run_id, account_id FROM pvp_ghosts WHERE run_id = '' OR account_id = '';";
+                    using var r = sel.ExecuteReader();
+                    while (r.Read())
+                    {
+                        long id = r.GetInt64(0);
+                        string boardJson = r.IsDBNull(1) ? "" : r.GetString(1);
+                        string curRunId = r.IsDBNull(2) ? "" : r.GetString(2);
+                        string curAccId = r.IsDBNull(3) ? "" : r.GetString(3);
+
+                        string resolvedRunId = string.IsNullOrWhiteSpace(curRunId)
+                            ? TryExtractRunIdFromGhostBoardJson(boardJson)
+                            : curRunId.Trim();
+                        string resolvedAccId = NormalizeGhostAccountId(curAccId);
+
+                        if (string.IsNullOrEmpty(resolvedAccId) && !string.IsNullOrEmpty(resolvedRunId) && hasRunsTable)
+                        {
+                            if (!runAccountCache.TryGetValue(resolvedRunId, out resolvedAccId))
+                            {
+                                using var accCmd = c.CreateCommand();
+                                accCmd.CommandText = "SELECT account_id FROM runs WHERE run_id = $rid LIMIT 1;";
+                                accCmd.Parameters.AddWithValue("$rid", resolvedRunId);
+                                string? rawAcc = accCmd.ExecuteScalar() as string;
+                                resolvedAccId = NormalizeGhostAccountId(rawAcc);
+                                runAccountCache[resolvedRunId] = resolvedAccId;
+                            }
+                        }
+
+                        if (!string.Equals(resolvedRunId, curRunId, StringComparison.Ordinal)
+                            || !string.Equals(resolvedAccId, curAccId, StringComparison.Ordinal))
+                        {
+                            backfillRows.Add((id, resolvedRunId, resolvedAccId));
+                        }
+                    }
+                }
+
+                if (backfillRows.Count > 0)
+                {
+                    using var upd = c.CreateCommand();
+                    upd.CommandText = "UPDATE pvp_ghosts SET run_id = $rid, account_id = $aid WHERE id = $id;";
+                    var pRid = upd.CreateParameter(); pRid.ParameterName = "$rid";
+                    var pAid = upd.CreateParameter(); pAid.ParameterName = "$aid";
+                    var pId = upd.CreateParameter(); pId.ParameterName = "$id";
+                    upd.Parameters.Add(pRid);
+                    upd.Parameters.Add(pAid);
+                    upd.Parameters.Add(pId);
+
+                    foreach (var (id, rid, aid) in backfillRows)
+                    {
+                        pRid.Value = rid;
+                        pAid.Value = aid;
+                        pId.Value = id;
+                        upd.ExecuteNonQuery();
+                    }
+                }
+
+                ExecuteNonQuery(c, """
+                    CREATE INDEX IF NOT EXISTS idx_pvp_ghosts_account_day
+                        ON pvp_ghosts(account_id, day);
+                    CREATE INDEX IF NOT EXISTS idx_pvp_ghosts_run_day
+                        ON pvp_ghosts(run_id, day);
+                    """);
+            });
+
+            Console.WriteLine($"[Persistence] SQLite schema ready (latest=v11_pvp_ghosts_owner_account_and_run, db={DbPath})");
         }
     }
 
@@ -2302,7 +2381,58 @@ public sealed partial class Persistence : IDisposable
         int HealthMax, int Prestige, int Level, int UnlockedSlots,
         string BoardJson, DateTime CreatedAt, bool IsCustomRule = false,
         string ModeId = "standard", string PoolPartition = "standard",
-        string GameDataHash = "");
+        string GameDataHash = "", string AccountId = "", string SourceRunId = "");
+
+    /// <summary>统一规范化 PvP 镜像归属账号 ID（兼容 Guid("D")/Guid("N") 与大小写差异，保证防撞自身比对 100% 命中）。</summary>
+    public static string NormalizeGhostAccountId(string? accountId)
+    {
+        if (string.IsNullOrWhiteSpace(accountId)) return "";
+        string trimmed = accountId.Trim();
+        if (Guid.TryParse(trimmed, out var g))
+            return g.ToString("D");
+        return trimmed.ToLowerInvariant();
+    }
+
+    /// <summary>从 player_&lt;runId&gt;_d&lt;day&gt; 形态的镜像 BoardId 反解析出原始 RunId（兼容历史未落库 run_id 的旧行）。</summary>
+    public static string TryExtractRunIdFromGhostBoardId(string? boardId)
+    {
+        if (string.IsNullOrWhiteSpace(boardId)) return "";
+        string trimmed = boardId.Trim();
+        const string prefix = "player_";
+        if (!trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return "";
+        int marker = trimmed.LastIndexOf("_d", StringComparison.OrdinalIgnoreCase);
+        if (marker <= prefix.Length || marker + 2 >= trimmed.Length)
+            return "";
+        for (int i = marker + 2; i < trimmed.Length; i++)
+        {
+            if (trimmed[i] < '0' || trimmed[i] > '9')
+                return "";
+        }
+        string candidate = trimmed.Substring(prefix.Length, marker - prefix.Length);
+        // 排除兜底伪造的 player_db_<id>_d<day>（其并非真实对局 RunId）
+        if (candidate.StartsWith("db_", StringComparison.OrdinalIgnoreCase))
+            return "";
+        return candidate;
+    }
+
+    private static string TryExtractRunIdFromGhostBoardJson(string? boardJson)
+    {
+        if (string.IsNullOrWhiteSpace(boardJson)) return "";
+        try
+        {
+            using var doc = JsonDocument.Parse(boardJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                if (doc.RootElement.TryGetProperty("BoardId", out var bProp) && bProp.ValueKind == JsonValueKind.String)
+                    return TryExtractRunIdFromGhostBoardId(bProp.GetString());
+                if (doc.RootElement.TryGetProperty("boardId", out var bPropCamel) && bPropCamel.ValueKind == JsonValueKind.String)
+                    return TryExtractRunIdFromGhostBoardId(bPropCamel.GetString());
+            }
+        }
+        catch { }
+        return "";
+    }
 
     /// <summary>返回指定天数对应的标准镜像合理生命上限（直接与 PvpGhostPool.GetSaneBoundsForDay 对齐）。</summary>
     public static int MaxSaneGhostHealthForDay(int day)
@@ -2342,6 +2472,10 @@ public sealed partial class Persistence : IDisposable
         string effectiveGameDataHash = string.IsNullOrWhiteSpace(row.GameDataHash)
             ? ""
             : row.GameDataHash.Trim().ToLowerInvariant();
+        string effectiveAccountId = NormalizeGhostAccountId(row.AccountId);
+        string effectiveRunId = string.IsNullOrWhiteSpace(row.SourceRunId)
+            ? TryExtractRunIdFromGhostBoardJson(row.BoardJson)
+            : row.SourceRunId.Trim();
 
         return ExecuteWrite((conn, tx) =>
         {
@@ -2349,8 +2483,9 @@ public sealed partial class Persistence : IDisposable
             cmd.Transaction = tx;
             cmd.CommandText = """
                 INSERT INTO pvp_ghosts (day, hero, wins, losses, health_max, prestige, level,
-                                        unlocked_slots, board_json, created_at, is_custom_rule, mode_id, pool_partition, game_data_hash)
-                VALUES ($d, $h, $w, $l, $hm, $p, $lvl, $us, $bj, $ca, $icr, $mid, $part, $gdh);
+                                        unlocked_slots, board_json, created_at, is_custom_rule, mode_id, pool_partition, game_data_hash,
+                                        account_id, run_id)
+                VALUES ($d, $h, $w, $l, $hm, $p, $lvl, $us, $bj, $ca, $icr, $mid, $part, $gdh, $aid, $rid);
                 SELECT last_insert_rowid();
                 """;
             cmd.Parameters.AddWithValue("$d", row.Day);
@@ -2367,6 +2502,8 @@ public sealed partial class Persistence : IDisposable
             cmd.Parameters.AddWithValue("$mid", effectiveMode);
             cmd.Parameters.AddWithValue("$part", partition);
             cmd.Parameters.AddWithValue("$gdh", effectiveGameDataHash);
+            cmd.Parameters.AddWithValue("$aid", effectiveAccountId);
+            cmd.Parameters.AddWithValue("$rid", effectiveRunId);
             return Convert.ToInt64(cmd.ExecuteScalar());
         });
     }
@@ -2438,7 +2575,8 @@ public sealed partial class Persistence : IDisposable
 
             cmd.CommandText = $"""
                 SELECT id, day, hero, wins, losses, health_max, prestige, level,
-                       unlocked_slots, board_json, created_at, is_custom_rule, mode_id, pool_partition, game_data_hash
+                       unlocked_slots, board_json, created_at, is_custom_rule, mode_id, pool_partition, game_data_hash,
+                       account_id, run_id
                 FROM pvp_ghosts
                 {filter}
                 ORDER BY id DESC
@@ -2456,6 +2594,8 @@ public sealed partial class Persistence : IDisposable
                     ? r.GetString(13)
                     : (rowIsCustom ? "custom" : "standard");
                 string rowGameDataHash = r.FieldCount > 14 && !r.IsDBNull(14) ? r.GetString(14) : "";
+                string rowAccountId = r.FieldCount > 15 && !r.IsDBNull(15) ? NormalizeGhostAccountId(r.GetString(15)) : "";
+                string rowRunId = r.FieldCount > 16 && !r.IsDBNull(16) ? r.GetString(16).Trim() : "";
 
                 if (!rowIsCustom && string.Equals(rowPart, "standard", StringComparison.OrdinalIgnoreCase) && !IsSaneGhostForDay(day, healthMax))
                     continue;
@@ -2475,7 +2615,9 @@ public sealed partial class Persistence : IDisposable
                     rowIsCustom,
                     rowMode,
                     rowPart,
-                    rowGameDataHash));
+                    rowGameDataHash,
+                    rowAccountId,
+                    rowRunId));
             }
             return list;
         });

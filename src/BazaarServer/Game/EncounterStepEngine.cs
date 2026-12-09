@@ -1386,6 +1386,8 @@ public sealed class EncounterStepEngine
             effectiveBase -= ci.HourAdd.GetValueOrDefault(key, 0.0)
                            + ci.DayAdd.GetValueOrDefault(key, 0.0)
                            + ci.AuraAdd.GetValueOrDefault(key, 0.0);
+            if (CardInstance.IsOutputMagnitudeAttribute(key) && !ci.HasNativeOutputAttribute(key))
+                continue;
             double baseV = ci.BaseAttributes.GetValueOrDefault(key, 0);
             double desiredPermAdd = effectiveBase - baseV;
             if (Math.Abs(desiredPermAdd - ci.PermanentAdd.GetValueOrDefault(key, 0.0)) > 1e-6)

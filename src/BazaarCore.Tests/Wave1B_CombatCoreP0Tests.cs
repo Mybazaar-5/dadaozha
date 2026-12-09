@@ -250,36 +250,64 @@ public sealed class Wave1B_CombatCoreP0Tests
     public void P0_10_DotAndSandstorm_FlushIcdQueuesBeforeDeathCheck()
     {
         var repo = Repo.Value;
-        // 玩家 1000 HP，开局挂 500 Poison -> t=1000ms 单跳降至 500 -> 下跳或同帧被 1000 Burn 打穿至 0 前，
-        // 非 Immediate 优先级（High）的 Healthy Heart 必须在 DoT 后、CheckEndOfTickDeath 前出队救活玩家！
-        var p1 = CreatePlayer("p1", HeroNames.Vanessa, 1000);
-        var p2 = CreatePlayer("p2", HeroNames.Vanessa, 5000);
-        var healthyHeart = new CardInstance(repo.GetCard(HealthyHeartId)!, CardTier.Diamond, null, "hh_save");
-        p1.Skills.Add(healthyHeart);
-        // 施加 1000 剧毒（单跳直接从满血跨过半血打到 0 HP -> 必须在判死前出队触发 Healthy Heart 救活至 300 HP！）
-        p2.Hand.TryAddAuto(CreateItem(
-            "p2_lethal_poison",
-            abilities: new()
-            {
-                ["0"] = new AbilityDefinition
+
+        // 1. 方案 3-A（非一击秒杀过半血）：P1 1000 HP 吃 700 Poison -> t=1000ms 降至 300 HP (<50% 未致死)，
+        //    High 优先级 Healthy Heart 不抢帧而是于次帧 t=1050ms 出队回血并清毒，绝不触发也不销毁 Elixir of Immortality！
+        {
+            var p1 = CreatePlayer("p1", HeroNames.Vanessa, 1000);
+            var p2 = CreatePlayer("p2", HeroNames.Vanessa, 5000);
+            var healthyHeart = new CardInstance(repo.GetCard(HealthyHeartId)!, CardTier.Diamond, null, "hh_save");
+            p1.Skills.Add(healthyHeart);
+            p2.Hand.TryAddAuto(CreateItem(
+                "p2_nonlethal_poison",
+                abilities: new()
                 {
-                    Id = "0",
-                    Trigger = ParseNode("""{"$type":"TTriggerOnFightStarted"}"""),
-                    Action = ParseNode("""{"$type":"TActionPlayerPoisonApply","ReferenceValue":{"$type":"TFixedValue","Value":1000},"Target":{"$type":"TTargetPlayerRelative","TargetMode":"Opponent"}}""")
-                }
-            }));
+                    ["0"] = new AbilityDefinition
+                    {
+                        Id = "0",
+                        Trigger = ParseNode("""{"$type":"TTriggerOnFightStarted"}"""),
+                        Action = ParseNode("""{"$type":"TActionPlayerPoisonApply","ReferenceValue":{"$type":"TFixedValue","Value":700},"Target":{"$type":"TTargetPlayerRelative","TargetMode":"Opponent"}}""")
+                    }
+                }));
+            var elixir = new CardInstance(repo.GetCard(ElixirOfImmortalityId)!, CardTier.Gold, null, "p10_elixir_safe");
+            p1.Hand.TryAddAuto(elixir);
 
-        // 同侧额外携带 Elixir of Immortality：若 DoT 后未先 ProcessIcdQueues()，旧代码会先误触发 OnPlayerDied 消耗并销毁 Elixir；
-        // 修复 P0-10 后 Healthy Heart 必须在 CheckEndOfTickDeath 前出队救活，Elixir 完好无损不被触发！
-        var elixir = new CardInstance(repo.GetCard(ElixirOfImmortalityId)!, CardTier.Gold, null, "p10_elixir");
-        p1.Hand.TryAddAuto(elixir);
+            var res = CombatSimulator.Simulate(repo, p1, p2, seed: 1001, combatType: "PVP", recordTimeline: true, recordEvents: true, syncPermanentChanges: false, modifiers: null, sandstormEnabled: false);
+            Assert.Contains(res.Events, e => e.Type == CombatEventType.HealApplied && e.SourceCardInstanceId == healthyHeart.InstanceId && e.TimeMs == 1050);
+            Assert.DoesNotContain(res.Events, e => e.Type is CombatEventType.HealApplied or CombatEventType.CardDestroyed && (e.SourceCardInstanceId == elixir.InstanceId || e.TargetCardInstanceId == elixir.InstanceId) && e.TimeMs <= 1050);
+            var snap1050 = res.Timeline.First(t => t.TimeMs == 1050);
+            Assert.True(snap1050.P1Hp > 300, $"非秒杀过半血后次帧 t=1050ms Healthy Heart 应出队奶回，实际 HP={snap1050.P1Hp}");
+            Assert.False(snap1050.Cards.First(c => c.InstanceId == elixir.InstanceId).IsDestroyed, "非秒杀场景绝不应误销毁 Elixir of Immortality");
+        }
 
-        var res = CombatSimulator.Simulate(repo, p1, p2, seed: 1001, combatType: "PVP", recordTimeline: true, recordEvents: true, syncPermanentChanges: false, modifiers: null, sandstormEnabled: false);
-        Assert.Contains(res.Events, e => e.Type == CombatEventType.HealApplied && e.SourceCardInstanceId == healthyHeart.InstanceId && e.TimeMs == 1000);
-        Assert.DoesNotContain(res.Events, e => e.SourceCardInstanceId == elixir.InstanceId && e.TimeMs == 1000);
-        var snap1000 = res.Timeline.First(t => t.TimeMs == 1000);
-        Assert.True(snap1000.P1Hp > 0, $"DoT 跨过半血致死帧 Healthy Heart 应在判死前出队救活玩家，实际 t=1000 HP={snap1000.P1Hp}");
-        Assert.False(snap1000.Cards.First(c => c.InstanceId == elixir.InstanceId).IsDestroyed, "Healthy Heart 提前出队救活后绝不应触发销毁 Elixir of Immortality");
+        // 2. 方案 3-A（满血一击归零秒杀）：P1 1000 HP 吃单跳 1000 Poison 于 t=1000ms 直接归零 ->
+        //    High 优先级 Healthy Heart 落于次帧 t=1050ms 赶不上本帧判死，由同步 TTriggerOnPlayerDied（Elixir of Immortality）接管救活！
+        {
+            var p1 = CreatePlayer("p1", HeroNames.Vanessa, 1000);
+            var p2 = CreatePlayer("p2", HeroNames.Vanessa, 5000);
+            var healthyHeart = new CardInstance(repo.GetCard(HealthyHeartId)!, CardTier.Diamond, null, "hh_oneshot");
+            p1.Skills.Add(healthyHeart);
+            p2.Hand.TryAddAuto(CreateItem(
+                "p2_lethal_poison",
+                abilities: new()
+                {
+                    ["0"] = new AbilityDefinition
+                    {
+                        Id = "0",
+                        Trigger = ParseNode("""{"$type":"TTriggerOnFightStarted"}"""),
+                        Action = ParseNode("""{"$type":"TActionPlayerPoisonApply","ReferenceValue":{"$type":"TFixedValue","Value":1000},"Target":{"$type":"TTargetPlayerRelative","TargetMode":"Opponent"}}""")
+                    }
+                }));
+            var elixir = new CardInstance(repo.GetCard(ElixirOfImmortalityId)!, CardTier.Gold, null, "p10_elixir_revive");
+            p1.Hand.TryAddAuto(elixir);
+
+            var res = CombatSimulator.Simulate(repo, p1, p2, seed: 1002, combatType: "PVP", recordTimeline: true, recordEvents: true, syncPermanentChanges: false, modifiers: null, sandstormEnabled: false);
+            Assert.DoesNotContain(res.Events, e => e.Type == CombatEventType.HealApplied && e.SourceCardInstanceId == healthyHeart.InstanceId && e.TimeMs == 1000);
+            Assert.Contains(res.Events, e => e.Type == CombatEventType.HealApplied && e.SourceCardInstanceId == elixir.InstanceId && e.TimeMs == 1000);
+            var snap1000 = res.Timeline.First(t => t.TimeMs == 1000);
+            Assert.True(snap1000.P1Hp > 0, $"一击秒杀时应由 TTriggerOnPlayerDied 复活技能接管救活，实际 t=1000 HP={snap1000.P1Hp}");
+            Assert.True(snap1000.Cards.First(c => c.InstanceId == elixir.InstanceId).IsDestroyed, "一击秒杀场景应由 Elixir of Immortality 触发复活并消耗");
+        }
     }
 
     [Fact]
@@ -846,7 +874,8 @@ public sealed class Wave1B_CombatCoreP0Tests
             }));
 
         var res = CombatSimulator.Simulate(repo, p1, p2, seed: 7001, recordTimeline: true, recordEvents: false);
-        var f0 = res.Timeline.First(t => t.TimeMs == 0);
-        Assert.Equal(199, f0.P2Burn);
+        // small_heal_10 监听 TTriggerOnPlayerDamaged（二级非 Immediate 被动），于次帧 t=50ms 生效
+        var f50 = res.Timeline.First(t => t.TimeMs == 50);
+        Assert.Equal(199, f50.P2Burn);
     }
 }

@@ -15,15 +15,22 @@ public static class Codec
     /// <summary>客户端单条命令请求体最大字节数（256 KB）。</summary>
     public const int MaxCommandPayloadBytes = 256 * 1024;
 
-    /// <summary>单条服务端消息/回放反序列化最大字节数（4 MB）。</summary>
-    public const int MaxMessagePayloadBytes = 4 * 1024 * 1024;
+    /// <summary>单条服务端消息/回放反序列化最大字节数（16 MB，兼容无尽 150+ 技能超长回放与观战合并包）。</summary>
+    public const int MaxMessagePayloadBytes = 16 * 1024 * 1024;
 
     /// <summary>与客户端对齐的编码选项。</summary>
     public static readonly MessagePackSerializerOptions Options = MessagePackConfig.Options;
 
-    /// <summary>用于不可信网络输入的加固反序列化选项（含深度上限与抗碰撞哈希）。</summary>
+    /// <summary>用于不可信网络输入的加固反序列化选项（含深度上限与抗碰撞哈希，专供 ReadCommand）。</summary>
     public static readonly MessagePackSerializerOptions UntrustedReadOptions =
         MessagePackConfig.Options.WithSecurity(MessagePackSecurity.UntrustedData);
+
+    /// <summary>
+    /// 用于服务端已落盘/已签发消息（NetMessageCombatSim 回放恢复与观战合并）的安全反序列化选项：
+    /// 保留 UntrustedData 最大嵌套深度防护，同时关闭 HashCollisionResistant（避免官方 CombatSimEventEffectAuraExecuted 内的 HashSet&lt;IEffectTarget&gt; 触发 TypeAccessException 导致断线重连/观战合包失败）。
+    /// </summary>
+    public static readonly MessagePackSerializerOptions ServerMessageReadOptions =
+        MessagePackConfig.Options.WithSecurity(MessagePackSecurity.UntrustedData.WithHashCollisionResistant(false));
 
     /// <summary>反序列化客户端指令（强制检查长度上限与反序列化安全边界）。</summary>
     public static INetCommand ReadCommand(byte[] body)
@@ -89,7 +96,7 @@ public static class Codec
 
         try
         {
-            var msg = MessagePackSerializer.Deserialize<INetMessage>(body, UntrustedReadOptions);
+            var msg = MessagePackSerializer.Deserialize<INetMessage>(body, ServerMessageReadOptions);
             if (msg == null)
                 throw new InvalidDataException("消息数据包内容为空。");
             return msg;

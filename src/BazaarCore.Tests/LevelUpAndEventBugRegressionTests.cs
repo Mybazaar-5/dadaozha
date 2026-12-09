@@ -713,6 +713,186 @@ public sealed class LevelUpAndEventBugRegressionTests
         Assert.DoesNotContain("99999999-9999-9999-9999-999999999999", run.CurrentEncounterSeenTemplateIds);
     }
 
+    [Fact(DisplayName = "Pygmalien_Lv5To6_CandyAndCoinCollector_AllTiersAndSpaceScenarios_WorkCleanly")]
+    public void Pygmalien_Lv5To6_CandyAndCoinCollector_AllTiersAndSpaceScenarios_WorkCleanly()
+    {
+        const string candySilverId = "5b15c6d9-ce41-44d7-bb8a-6aebf60383cc";
+        const string chocolateBarId = "1a3d4cde-333c-4936-b147-263d73f6d200";
+        var tpl = Fx.Repo.GetCard(candySilverId);
+        Assert.NotNull(tpl);
+
+        // 1. 校验猪 5 升 6（TargetLv=6 -> DB Id=5）的升级表确含 Candy Collector (Silver)，且在资产白名单与简中翻译内
+        var lv5Entry = Fx.LevelUps.GetEntryForTargetLevel(6);
+        Assert.NotNull(lv5Entry);
+        Assert.Contains(lv5Entry!.Groups, g => g.CardIds.Contains(candySilverId, StringComparer.OrdinalIgnoreCase));
+        Assert.True(Fx.Pool.IsPlayerSpawnableId(candySilverId, allowGuidOnly: true));
+
+        // 2. 校验猪 4 档 Candy Collector + 4 档 Coin Collector 均按预期品阶生成 5 件对应物品
+        (string Id, ETier ExpectedTier)[] collectors =
+        [
+            ("b43b3aab-b64e-4a37-a3b1-e8143b626cf3", ETier.Bronze),
+            ("5b15c6d9-ce41-44d7-bb8a-6aebf60383cc", ETier.Silver),
+            ("1c35aafb-c4f0-48f1-8f73-523687366e26", ETier.Gold),
+            ("680a72b5-0f42-42d8-a183-a3267651d77f", ETier.Diamond),
+            ("4f5ce836-a555-4906-82d2-7bdb61fd3b55", ETier.Bronze),
+            ("8ed16f5c-ee20-4cc9-acec-c84831701b6b", ETier.Silver),
+            ("92b623d7-774e-4360-a196-0ada932138e9", ETier.Gold),
+            ("d51be6d6-8cd6-4a82-8a00-fdf309166aac", ETier.Diamond),
+        ];
+        foreach (var (cid, expTier) in collectors)
+        {
+            var cTpl = Fx.Repo.GetCard(cid);
+            Assert.NotNull(cTpl);
+            var cRun = new RunState
+            {
+                RunId = "collector_" + cid[..8],
+                GameModeId = Fx.Pool.DefaultGameModeId,
+                Hero = EHero.Pygmalien,
+                Day = 5,
+                Hour = 2,
+                RngSeed = 5060,
+            };
+            var cEng = CreateEngine(cRun);
+            Assert.Null(cEng.StartRun().Error);
+            UnlockAllHandSlotsAndSetGold(cRun, 30);
+            ClearPlayerItems(cRun);
+            cRun.State = ERunState.LevelUp;
+            cRun.SelectionSet.Clear();
+            cRun.SelectionRules = new TSelectionContextRules { CanSelectMultiple = false, SelectionIsFree = true, CanExit = true };
+            cRun.SelectionsMadeInCurrentContext = 0;
+            cRun.CurrentMaxSelections = 1;
+
+            var cShop = new ShopEngine(cRun, Fx.Pool, Fx.Repo);
+            var cInst = new CardInstance(cTpl!, ShopEngine.ToCoreTier(expTier), null, "enc_col");
+            var cEntry = cShop.CreateEntryFromCoreInstance(cInst, isFree: true, explicitInstanceId: "enc_col");
+            cRun.Cards[cEntry.InstanceId] = cEntry;
+            cRun.SelectionSet.Add(cEntry.InstanceId);
+
+            var cOut = cEng.Handle(new SelectEncounterCommand { InstanceId = new InstanceId("enc_col") });
+            Assert.Null(cOut.Error);
+            var owned = cRun.Cards.Values.Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Item).ToList();
+            Assert.Equal(5, owned.Count);
+            Assert.All(owned, item => Assert.Equal(expTier, item.Tier));
+        }
+
+        // 3. 覆盖空盘/满手牌入仓库/恰好 5 格/仅剩 2 格/全满/已持钻石同类卡/重连恢复/万物附魔/无压栈直推 9 组真实场景
+        var scenarios = new (string Name, int HandFill, int StashFill, bool PreOwnAll5, bool ResumeSnapshot, bool SuspendedChoice, CustomRunRuleSet? Rules)[]
+        {
+            ("EmptyBoard_SuspendedChoice", 0, 0, false, false, true, null),
+            ("FullHand10_EmptyStash_SuspendedChoice", 10, 0, false, false, true, null),
+            ("Hand8_Stash7_Exact5Free", 8, 7, false, false, true, null),
+            ("FullHand10_Stash8_Only2Free", 10, 8, false, false, true, null),
+            ("FullHand10_FullStash10_0Free", 10, 10, false, false, true, null),
+            ("AlreadyOwnsAll5Candy_Diamond", 5, 0, true, false, true, null),
+            ("SnapshotResumed_OnLevelUp", 6, 0, false, true, true, null),
+            ("AllEnchanted_CrossHeroMayhem", 4, 0, false, false, true, new CustomRunRuleSet { SpecialModeId = ESpecialModeId.CrossHeroMayhem, MutatorIds = [MutatorCatalog.AllEnchanted] }),
+            ("NoSuspended_AdvanceHour", 10, 0, false, false, false, null),
+        };
+
+        string[] candyIds = [chocolateBarId, "73998555-1f68-440b-b28f-84c0f9f07579", "acbddaec-41a7-452e-b4aa-357e75553d55", "6d6199b4-82a4-441d-9329-f4164737ac6b", "d0a15bf6-fc3a-47c5-84c5-7c34c6996598"];
+        var dummyTpl = Fx.Repo.CardsById.Values.First(c => c.Type == "Item" && c.Size == "Small" && !candyIds.Contains(c.Id));
+
+        foreach (var sc in scenarios)
+        {
+            var run = new RunState
+            {
+                RunId = "pyg_lv6_" + sc.Name,
+                GameModeId = Fx.Pool.DefaultGameModeId,
+                Hero = EHero.Pygmalien,
+                Day = 5,
+                Hour = 2,
+                RngSeed = 5060,
+                CustomRules = sc.Rules?.CloneNormalized() ?? new CustomRunRuleSet(),
+            };
+            var eng = CreateEngine(run);
+            Assert.Null(eng.StartRun().Error);
+            UnlockAllHandSlotsAndSetGold(run, 30);
+            ClearPlayerItems(run);
+
+            for (int i = 0; i < sc.HandFill; i++)
+            {
+                var useTpl = sc.PreOwnAll5 && i < candyIds.Length ? Fx.Repo.GetCard(candyIds[i])! : dummyTpl;
+                var tier = sc.PreOwnAll5 ? CardTier.Diamond : CardTier.Bronze;
+                string iid = $"h_{i}";
+                var ci = new CardInstance(useTpl, tier, null, iid) { StartSlot = i };
+                Assert.True(run.HandGrid.TryPlaceOrShift(ci, i));
+                run.Cards[iid] = new RunState.CardEntry { InstanceId = iid, TemplateId = Guid.Parse(useTpl.Id), Type = ECardType.Item, Size = ECardSize.Small, Tier = sc.PreOwnAll5 ? ETier.Diamond : ETier.Bronze, Owner = ECombatantId.Player, Section = EInventorySection.Hand, Socket = (EContainerSocketId)i, CoreCard = ci };
+            }
+            for (int i = 0; i < sc.StashFill; i++)
+            {
+                string iid = $"s_{i}";
+                var ci = new CardInstance(dummyTpl, CardTier.Bronze, null, iid) { StartSlot = i };
+                Assert.True(run.StashGrid.TryPlaceOrShift(ci, i));
+                run.Cards[iid] = new RunState.CardEntry { InstanceId = iid, TemplateId = Guid.Parse(dummyTpl.Id), Type = ECardType.Item, Size = ECardSize.Small, Tier = ETier.Bronze, Owner = ECombatantId.Player, Section = EInventorySection.Stash, Socket = (EContainerSocketId)i, CoreCard = ci };
+            }
+
+            if (sc.SuspendedChoice)
+            {
+                run.SuspendedStates.Push(new SuspendedStateSnapshot
+                {
+                    State = ERunState.Choice,
+                    SelectionSet = new List<string>(),
+                    SelectionRules = new TSelectionContextRules { CanSelectMultiple = false, SelectionIsFree = true, CanExit = false },
+                });
+            }
+
+            run.SetBasePlayerAttribute(EPlayerAttributeType.Level, 6);
+            run.State = ERunState.LevelUp;
+            run.SelectionSet.Clear();
+            run.SelectionRules = new TSelectionContextRules { CanSelectMultiple = false, SelectionIsFree = true, CanExit = true };
+            run.SelectionsMadeInCurrentContext = 0;
+            run.CurrentMaxSelections = 1;
+
+            var shop = new ShopEngine(run, Fx.Pool, Fx.Repo);
+            var inst = new CardInstance(tpl!, CardTier.Silver, null, "enc_candy_lv6");
+            var entry = shop.CreateEntryFromCoreInstance(inst, isFree: true, explicitInstanceId: "enc_candy_lv6");
+            run.Cards[entry.InstanceId] = entry;
+            run.SelectionSet.Add(entry.InstanceId);
+
+            if (sc.ResumeSnapshot)
+            {
+                string snap = RunSnapshotSerializer.Serialize(run, startSelectionDone: true, pendingLevelUp: false);
+                run = RunSnapshotSerializer.Deserialize(snap, Fx.Repo)!;
+                eng = CreateEngine(run);
+            }
+
+            int itemsBefore = CountOwnedItems(run);
+            int expectedAdd = Math.Min(5, 20 - sc.HandFill - sc.StashFill);
+            var outcome = eng.Handle(new SelectEncounterCommand { InstanceId = new InstanceId("enc_candy_lv6") });
+            Assert.Null(outcome.Error);
+
+            int itemsAfter = CountOwnedItems(run);
+            Assert.Equal(expectedAdd, itemsAfter - itemsBefore);
+
+            var preEvs = outcome.PreSplitGameSim?.Events ?? outcome.Events;
+            var spawnedEvs = preEvs.OfType<GameSimEventCardSpawned>().ToList();
+            Assert.Equal(expectedAdd, spawnedEvs.Count);
+
+            if (outcome.PreSplitGameSim != null)
+            {
+                foreach (var sp in spawnedEvs)
+                {
+                    Assert.True(outcome.PreSplitGameSim.Cards.TryGetValue(sp.InstanceId, out var wc));
+                    Assert.Equal(ETier.Silver, wc!.Tier);
+                }
+            }
+
+            // 验证售出生成的银级巧克力棒确实正确增加 +20 最大生命值
+            if (sc.Name == "EmptyBoard_SuspendedChoice")
+            {
+                var choco = run.Cards.Values.FirstOrDefault(c =>
+                    c.Owner == ECombatantId.Player &&
+                    string.Equals(RunState.ResolveCoreTemplateId(c), chocolateBarId, StringComparison.OrdinalIgnoreCase));
+                Assert.NotNull(choco);
+                int hpMaxBefore = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, 0);
+                var sellOut = eng.Handle(new SellCardCommand { InstanceId = new InstanceId(choco!.InstanceId) });
+                Assert.Null(sellOut.Error);
+                int hpMaxAfter = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, 0);
+                Assert.Equal(hpMaxBefore + 20, hpMaxAfter);
+            }
+        }
+    }
+
     // ── 辅助方法 ──────────────────────────────────────────────────────────────────
 
     private static RunEngine CreateEngine(RunState run)

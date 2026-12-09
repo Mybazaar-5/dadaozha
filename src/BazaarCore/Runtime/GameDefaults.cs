@@ -13,6 +13,12 @@ public static class GameDefaults
     public const int StartingExperience = 2;
     public const int StartingPrestige = 20;
     public const ushort InitialUnlockedSlotsMask = 0b00_0111_1000;
+
+    /// <summary>官方原版主动物品冷却硬下限（1000ms = 1.0s，对齐反编译 BazaarCardDealer 50ms×20 帧底线）。</summary>
+    public const int OfficialMinCooldownFloorMs = 1000;
+
+    /// <summary>特殊模式/海克斯/自定义词条允许下探的引擎绝对冷却下限安全底线（200ms）。</summary>
+    public const int AbsoluteMinCooldownFloorMs = 200;
 }
 
 /// <summary>

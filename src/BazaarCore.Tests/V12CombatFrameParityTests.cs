@@ -222,7 +222,7 @@ public sealed class V12CombatFrameParityTests
         var fullRes = CombatSimulator.Simulate(repo, p1, p2, seed: 1204);
         var hasteEvents = fullRes.Events.Where(e => e.Type == CombatEventType.HasteApplied && e.TargetCardInstanceId == targetWeapon.InstanceId).ToList();
         Assert.Single(hasteEvents);
-        Assert.Equal(950, hasteEvents[0].TimeMs);
+        Assert.Equal(1000, hasteEvents[0].TimeMs); // 950ms 触发过量治疗，非 Immediate 的 Healthy Jolt 于次帧 1000ms 结算
         Assert.Equal(1000, (int)hasteEvents[0].Value);
 
         // 2. 未满血时治疗恰好补满 HealthMax（reaching HealthMax: 1000 - 100 + 100 = 1000）应触发 OverHeal
@@ -655,13 +655,26 @@ public sealed class V12CombatFrameParityTests
             Assert.Equal(run1.Events[i].Value, run2.Events[i].Value);
         }
 
-        // t=0 的触发顺序严格遵循：P1 StartSlot=1 (Shield) -> P1 StartSlot=4 (Damage) -> P2 StartSlot=1 -> P2 StartSlot=4
+        // t=0 同优先级跨阵营由 IsP1FirstForTick(seed, 0) 确定性破平，同侧严格遵循 StartSlot 升序（slot1 -> slot4）
+        bool p1First777 = CombatSimulator.IsP1FirstForTick(777, 0);
         var t0Actions = run1.Events.Where(e => e.TimeMs == 0 && e.Type is CombatEventType.ShieldApplied or CombatEventType.DamageApplied).ToList();
         Assert.Equal(4, t0Actions.Count);
-        Assert.Equal("p1_slot1", t0Actions[0].SourceCardInstanceId);
-        Assert.Equal("p1_slot4", t0Actions[1].SourceCardInstanceId);
-        Assert.Equal("p2_slot1", t0Actions[2].SourceCardInstanceId);
-        Assert.Equal("p2_slot4", t0Actions[3].SourceCardInstanceId);
+        string firstPrefix = p1First777 ? "p1" : "p2";
+        string secondPrefix = p1First777 ? "p2" : "p1";
+        Assert.Equal($"{firstPrefix}_slot1", t0Actions[0].SourceCardInstanceId);
+        Assert.Equal($"{firstPrefix}_slot4", t0Actions[1].SourceCardInstanceId);
+        Assert.Equal($"{secondPrefix}_slot1", t0Actions[2].SourceCardInstanceId);
+        Assert.Equal($"{secondPrefix}_slot4", t0Actions[3].SourceCardInstanceId);
+
+        // 增测 seed=1（IsP1FirstForTick(1, 0) == true），验证双侧对称确定性
+        var runSeed1 = CombatSimulator.Simulate(repo, BuildSide("p1"), BuildSide("p2"), seed: 1, recordTimeline: false, recordEvents: true);
+        Assert.True(CombatSimulator.IsP1FirstForTick(1, 0));
+        var t0Seed1 = runSeed1.Events.Where(e => e.TimeMs == 0 && e.Type is CombatEventType.ShieldApplied or CombatEventType.DamageApplied).ToList();
+        Assert.Equal(4, t0Seed1.Count);
+        Assert.Equal("p1_slot1", t0Seed1[0].SourceCardInstanceId);
+        Assert.Equal("p1_slot4", t0Seed1[1].SourceCardInstanceId);
+        Assert.Equal("p2_slot1", t0Seed1[2].SourceCardInstanceId);
+        Assert.Equal("p2_slot4", t0Seed1[3].SourceCardInstanceId);
     }
 
     [Fact]

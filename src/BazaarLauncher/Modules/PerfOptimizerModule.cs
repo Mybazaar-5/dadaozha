@@ -91,6 +91,8 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
     private float _lastVfxFrameTime;
     private int _vfxSpawnedThisSecond;
     private int _vfxLastSecondBucket;
+    private int _vfxLastUnityFrame = -1;
+    private int _vfxSpawnedThisFrame;
     private bool _inCombat;
     private float _lastUnloadAssetsTime = -120f;
     private float _nextPingProbeTime;
@@ -549,12 +551,28 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
             inst._vfxSpawnedThisSecond = 0;
         }
 
+        int frameNow = Time.frameCount;
+        if (frameNow != inst._vfxLastUnityFrame)
+        {
+            inst._vfxLastUnityFrame = frameNow;
+            inst._vfxSpawnedThisFrame = 0;
+        }
+
         int baseLimit = Math.Max(12, OptMaxConcurrentVfx);
+        bool highSpeed = CombatPatch.GetDisplayCombatSpeed() >= 3.9f;
         // 高倍速战斗 (>= 4x) 收紧并发上限防止满屏粒子雪崩
-        if (CombatPatch.GetDisplayCombatSpeed() >= 3.9f)
+        if (highSpeed)
         {
             baseLimit = Math.Max(10, baseLimit / 2);
         }
+
+        // 100+ 技能开战同帧爆发防护：在秒级分级配额之外增加单 Unity 帧突发上限，杜绝单帧实例化数十套粒子卡死主线程
+        int perFrameLimit = priority switch
+        {
+            CombatVfxPriority.Critical => int.MaxValue,
+            CombatVfxPriority.Core => highSpeed ? 6 : 10,
+            _ => highSpeed ? 2 : 4,
+        };
 
         // P2-15 (O-5)：分级配额——Critical 永不丢弃；Minor 在达到基础配额 2/3 时率先节流，把余量留给 Core 主激活演出
         int tierLimit = priority switch
@@ -566,12 +584,14 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
 
         inst._lastVfxFrameTime = Time.unscaledTime;
 
-        if (priority != CombatVfxPriority.Critical && inst._vfxSpawnedThisSecond >= tierLimit)
+        if (priority != CombatVfxPriority.Critical
+            && (inst._vfxSpawnedThisFrame >= perFrameLimit || inst._vfxSpawnedThisSecond >= tierLimit))
         {
             Interlocked.Increment(ref inst._throttledVfxCount);
             return true;
         }
 
+        inst._vfxSpawnedThisFrame++;
         inst._vfxSpawnedThisSecond++;
         inst._activeVfxEstimate = Math.Min(Math.Max(baseLimit, (baseLimit * 3) / 2), inst._vfxSpawnedThisSecond);
         return false;

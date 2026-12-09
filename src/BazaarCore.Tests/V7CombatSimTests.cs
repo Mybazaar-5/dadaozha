@@ -54,10 +54,11 @@ public sealed class V7CombatSimTests
         }));
 
         var smallRes = CombatSimulator.Simulate(repo, sp1, sp2, seed: 101);
-        var snap0Small = smallRes.Timeline.First(t => t.TimeMs == 0);
-        Assert.Equal(99, snap0Small.P2Burn);
-        Assert.Equal(99, snap0Small.P2Poison);
-        Assert.Equal(410, snap0Small.P2Hp);
+        // t0_small_heal 监听 TTriggerOnPlayerDamaged（二级非 Immediate 被动），于次帧 t=50ms 结算
+        var snap50Small = smallRes.Timeline.First(t => t.TimeMs == 50);
+        Assert.Equal(99, snap50Small.P2Burn);
+        Assert.Equal(99, snap50Small.P2Poison);
+        Assert.Equal(410, snap50Small.P2Hp);
         Assert.True(smallRes.Player2TotalShieldGained >= 15, "普通治疗应触发 TTriggerOnCardPerformedHeal");
 
         // 2. 大额治疗（100 HP）：净化 max(1, floor(100 * 0.05)) = 5 点 Burn 与 Poison
@@ -81,10 +82,10 @@ public sealed class V7CombatSimTests
         }));
 
         var largeRes = CombatSimulator.Simulate(repo, lp1, lp2, seed: 103);
-        var snap0Large = largeRes.Timeline.First(t => t.TimeMs == 0);
-        Assert.Equal(95, snap0Large.P2Burn);
-        Assert.Equal(95, snap0Large.P2Poison);
-        Assert.Equal(400, snap0Large.P2Hp);
+        var snap50Large = largeRes.Timeline.First(t => t.TimeMs == 50);
+        Assert.Equal(95, snap50Large.P2Burn);
+        Assert.Equal(95, snap50Large.P2Poison);
+        Assert.Equal(400, snap50Large.P2Hp);
     }
 
     [Fact]
@@ -128,12 +129,13 @@ public sealed class V7CombatSimTests
         p1.Hand.TryAddAuto(watcherT0);
 
         var t0Res = CombatSimulator.Simulate(repo, p1, p2, seed: 201);
-        var snap0 = t0Res.Timeline.First(t => t.TimeMs == 0);
-        Assert.Equal(800, snap0.P1Hp); // 1000 - 300 + 100
-        Assert.Equal(40, snap0.P1Burn);
-        Assert.Equal(40, snap0.P1Poison);
+        // ls_t0 监听 TTriggerOnPlayerDamaged（二级非 Immediate 被动），于次帧 t=50ms 触发吸血反击
+        var snap50 = t0Res.Timeline.First(t => t.TimeMs == 50);
+        Assert.Equal(800, snap50.P1Hp); // 1000 - 300 + 100
+        Assert.Equal(40, snap50.P1Burn);
+        Assert.Equal(40, snap50.P1Poison);
         Assert.Equal(0, t0Res.Player1TotalShieldGained); // Lifesteal 不触发 TTriggerOnCardPerformedHeal
-        var lsEv = Assert.Single(t0Res.Events, e => e.TimeMs == 0 && e.Type == CombatEventType.HealApplied && e.SourceCardInstanceId == lsT0.InstanceId);
+        var lsEv = Assert.Single(t0Res.Events, e => e.TimeMs == 50 && e.Type == CombatEventType.HealApplied && e.SourceCardInstanceId == lsT0.InstanceId);
         Assert.Equal("Lifesteal", lsEv.Detail);
 
         // 2. CombatSimConverter：Lifesteal 不计入 HealAdded，也不生成 PlayerHeal EffectExecuted；普通治疗才计入 HealAdded
@@ -402,7 +404,7 @@ public sealed class V7CombatSimTests
             Type = "TActionCardFreeze",
             Target = new RuleNode { Type = "TTargetCardSection", TargetSection = "OpponentHand" },
             ReferenceValue = Fixed(1000)
-        });
+        }, priority: "High"); // 显式高优先级保证跨阵营严格先冻后充，不依赖 t=0 阵营破平
         fcFreezer.StartSlot = 0;
         fcp1.Hand.TryAddAuto(fcFreezer);
 
@@ -527,11 +529,11 @@ public sealed class V7CombatSimTests
         var sharedRes = CombatSimulator.Simulate(repo, p1, p2, seed: 601);
         var firstBurn = sharedRes.Events.First(e => e.Type == CombatEventType.BurnApplied && e.SourceCardInstanceId == dualCard.InstanceId);
         var firstPoison = sharedRes.Events.First(e => e.Type == CombatEventType.PoisonApplied && e.SourceCardInstanceId == dualCard.InstanceId);
-        // P1-21 新契约：对齐官方单能力粒度 ICD，同卡双被动能力 "a"/"b" 拥有独立 ICD 槽位，首触发均于 950ms 同帧结算不互相挤占
-        Assert.Equal(950, firstBurn.TimeMs);
-        Assert.Equal(950, firstPoison.TimeMs);
+        // P1-21 + 次帧模型新契约：同卡双非 Immediate 被动能力 "a"/"b" 拥有独立 ICD 槽位，950ms 入队后均于次帧 1000ms 并行结算不互相挤占
+        Assert.Equal(1000, firstBurn.TimeMs);
+        Assert.Equal(1000, firstPoison.TimeMs);
 
-        // 2. 确定性排序：Player < Opponent, StartSlot 升序, InstanceId 字典序
+        // 2. 确定性排序：跨阵营同级按 IsP1FirstForTick(seed, 0) 公平破平，同侧按 StartSlot 升序
         var op1 = CreatePlayer("p1", HeroNames.Vanessa, 2000);
         var op2 = CreatePlayer("p2", HeroNames.Vanessa, 2000);
 
@@ -565,9 +567,18 @@ public sealed class V7CombatSimTests
         var detRes = CombatSimulator.Simulate(repo, op1, op2, seed: 602);
         var t0Dmgs = detRes.Events.Where(e => e.TimeMs == 0 && e.Type == CombatEventType.DamageApplied).ToList();
         Assert.Equal(3, t0Dmgs.Count);
-        Assert.Equal(p1Slot1.InstanceId, t0Dmgs[0].SourceCardInstanceId); // P1 StartSlot=1 最先
-        Assert.Equal(p1Slot5.InstanceId, t0Dmgs[1].SourceCardInstanceId); // P1 StartSlot=5 其次
-        Assert.Equal(p2Slot0.InstanceId, t0Dmgs[2].SourceCardInstanceId); // P2 StartSlot=0 最后
+        if (CombatSimulator.IsP1FirstForTick(602, 0))
+        {
+            Assert.Equal(p1Slot1.InstanceId, t0Dmgs[0].SourceCardInstanceId);
+            Assert.Equal(p1Slot5.InstanceId, t0Dmgs[1].SourceCardInstanceId);
+            Assert.Equal(p2Slot0.InstanceId, t0Dmgs[2].SourceCardInstanceId);
+        }
+        else
+        {
+            Assert.Equal(p2Slot0.InstanceId, t0Dmgs[0].SourceCardInstanceId);
+            Assert.Equal(p1Slot1.InstanceId, t0Dmgs[1].SourceCardInstanceId);
+            Assert.Equal(p1Slot5.InstanceId, t0Dmgs[2].SourceCardInstanceId);
+        }
     }
 
     [Fact]
@@ -790,7 +801,8 @@ public sealed class V7CombatSimTests
     private static CardInstance CreateStartFightItem(
         string id,
         RuleNode action,
-        Dictionary<string, double>? extraAttrs = null)
+        Dictionary<string, double>? extraAttrs = null,
+        string? priority = null)
     {
         var attrs = extraAttrs != null ? new Dictionary<string, double>(extraAttrs) : new Dictionary<string, double>();
         var tpl = new CardTemplate
@@ -806,6 +818,7 @@ public sealed class V7CombatSimTests
                 ["0"] = new()
                 {
                     Id = "0",
+                    Priority = priority ?? "Medium",
                     Trigger = new RuleNode { Type = "TTriggerOnFightStarted" },
                     Action = action
                 }

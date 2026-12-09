@@ -516,6 +516,7 @@ public sealed class AdvisorService
 
         var merged = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
         {
+            int skillCount = CountBoardSkills(simBoard);
             var opts = new MonsterAnalysisOptions
             {
                 SampleCount = deltaSamples,
@@ -523,7 +524,7 @@ public sealed class AdvisorService
                 BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
                 SandstormEnabled = snap.PveModifiers.SandstormEnabled,
                 Modifiers = snap.PveModifiers,
-                MaxDegreeOfParallelism = ResolveAdaptiveParallelism(),
+                MaxDegreeOfParallelism = ResolveAdaptiveParallelism(skillCount),
                 MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
                 PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
             };
@@ -643,7 +644,7 @@ public sealed class AdvisorService
                     string.IsNullOrWhiteSpace(actionNote) ? "该候选对当前上阵盘面无直接战斗数值变化" : actionNote);
             }
 
-            // 刷新局外光环与弹药，使附魔/新卡/升级/事件带来的跨卡光环立即生效
+            // 刷新局外光环与弹药，使附魔/新卡/升级/事件带来的跨卡光环立即生效（局外只读预览传 allowCyclicStep: false 防重复步进）
             try
             {
                 AuraEngine.RecalculateAuras(
@@ -652,11 +653,13 @@ public sealed class AdvisorService
                     RuleScope.OutOfCombat,
                     snap.Day,
                     snap.Hour,
-                    snap.Repo);
+                    snap.Repo,
+                    selectionCards: null,
+                    allowCyclicStep: false);
             }
             catch { }
 
-            var previewOpts = BuildBoardAnalysisOptions(snap, ResolveAdaptiveParallelism());
+            var previewOpts = BuildBoardAnalysisOptions(snap, ResolveAdaptiveParallelism(CountBoardSkills(candidateBoard)), CountBoardSkills(candidateBoard));
             var preview = CombatAnalyticsEngine.AnalyzeCandidatePreview(
                 snap.Repo,
                 baseline,
@@ -1143,7 +1146,8 @@ public sealed class AdvisorService
 
         var computed = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
         {
-            var opts = BuildBoardAnalysisOptions(snap, ResolveAdaptiveParallelism());
+            int skillCount = CountBoardSkills(snap.PlayerBoard);
+            var opts = BuildBoardAnalysisOptions(snap, ResolveAdaptiveParallelism(skillCount), skillCount);
             return CombatAnalyticsEngine.AnalyzeBoard(snap.Repo, snap.PlayerBoard, opts, linkedCt);
         }, linkedCt), ct);
 
@@ -1151,10 +1155,10 @@ public sealed class AdvisorService
         return computed;
     }
 
-    private static BoardAnalysisOptions BuildBoardAnalysisOptions(AdvisorRunSnapshot snap, int maxDop) => new()
+    private static BoardAnalysisOptions BuildBoardAnalysisOptions(AdvisorRunSnapshot snap, int maxDop, int skillCount = 0) => new()
     {
         TargetHealth = snap.TargetDummyHealth,
-        SampleCount = DefaultBoardSamples,
+        SampleCount = ResolveAdaptiveBoardSamples(skillCount),
         BaseSeed = ComputeBoardBaseSeed(snap.RunId, snap.Day),
         HorizonMs = CombatMetricsSink.HorizonMs,
         SandstormEnabled = false,
@@ -1230,14 +1234,15 @@ public sealed class AdvisorService
 
                 var analysis = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
                 {
+                    int skillCount = CountBoardSkills(snap.PlayerBoard);
                     var opts = new MonsterAnalysisOptions
                     {
-                        SampleCount = DefaultMonsterSamples,
+                        SampleCount = ResolveAdaptiveMonsterSamples(skillCount),
                         SeedOffset = 0,
                         BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
                         SandstormEnabled = snap.PveModifiers.SandstormEnabled,
                         Modifiers = snap.PveModifiers,
-                        MaxDegreeOfParallelism = ResolveAdaptiveParallelism(),
+                        MaxDegreeOfParallelism = ResolveAdaptiveParallelism(skillCount),
                         MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
                         PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
                     };
@@ -1337,14 +1342,15 @@ public sealed class AdvisorService
 
                 var analysis = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
                 {
+                    int skillCount = CountBoardSkills(snap.PlayerBoard);
                     var opts = new MonsterAnalysisOptions
                     {
-                        SampleCount = DefaultMonsterSamples,
+                        SampleCount = ResolveAdaptiveMonsterSamples(skillCount),
                         SeedOffset = 0,
                         BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
                         SandstormEnabled = snap.PveModifiers.SandstormEnabled,
                         Modifiers = snap.PveModifiers,
-                        MaxDegreeOfParallelism = ResolveAdaptiveParallelism(),
+                        MaxDegreeOfParallelism = ResolveAdaptiveParallelism(skillCount),
                         MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
                         PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
                     };
@@ -1793,6 +1799,27 @@ public sealed class AdvisorService
     // 并发控制与账号单在途槽位（第二层 & 第三层保护）
     // =========================================================================
 
+    /// <summary>单次军师模拟软预算超时（防止极端无尽百技盘面长时间独占线程池并挤占 /commands 进战算力）。</summary>
+    private static readonly TimeSpan SoftComputeTimeout = TimeSpan.FromSeconds(12);
+
+    private static int CountBoardSkills(PlayerState? board) => board?.Skills.Count ?? 0;
+
+    /// <summary>按技能规模自适应缩放盘面模拟样本数（&lt;40 技能零变化，40+ 与 80+ 爽局自动降载护航 /commands）。</summary>
+    public static int ResolveAdaptiveBoardSamples(int skillCount) => skillCount switch
+    {
+        >= 80 => 6,
+        >= 40 => 10,
+        _ => DefaultBoardSamples,
+    };
+
+    /// <summary>按技能规模自适应缩放野怪三选一初始样本数（&lt;40 技能零变化，仍支持玩家手动 +更多采样）。</summary>
+    public static int ResolveAdaptiveMonsterSamples(int skillCount) => skillCount switch
+    {
+        >= 80 => 12,
+        >= 40 => 24,
+        _ => DefaultMonsterSamples,
+    };
+
     private async Task<T> RunWithAccountSlotAsync<T>(
         string normAcc,
         Func<CancellationToken, Task<T>> work,
@@ -1824,6 +1851,7 @@ public sealed class AdvisorService
             await _computeGate.WaitAsync(linkedCts.Token);
             gateAcquired = true;
             linkedCts.Token.ThrowIfCancellationRequested();
+            linkedCts.CancelAfter(SoftComputeTimeout);
             return await work(linkedCts.Token);
         }
         finally
@@ -1836,12 +1864,17 @@ public sealed class AdvisorService
         }
     }
 
-    private int ResolveAdaptiveParallelism()
+    private int ResolveAdaptiveParallelism(int skillCount = 0)
     {
-        // 单人请求时吃满配额实现 < 15ms 响应；多人并发抢占门控时自动退避避免 ThreadPool 过载
-        return _computeGate.CurrentCount == 0
+        // 单人请求时吃满配额实现 < 15ms 响应；多人并发抢占门控或 40+/80+ 技能爽局时自动退避，为 /commands 进战留足 CPU 核心
+        int baseDop = _computeGate.CurrentCount == 0
             ? Math.Max(1, _maxAnalysisConcurrency / 2)
             : _maxAnalysisConcurrency;
+        if (skillCount >= 80)
+            return Math.Min(baseDop, Environment.ProcessorCount <= 4 ? 1 : 2);
+        if (skillCount >= 40)
+            return Math.Min(baseDop, 2);
+        return baseDop;
     }
 
     // =========================================================================
@@ -2211,7 +2244,7 @@ public sealed class AdvisorService
         for (int i = 0; i < monsters.Count; i++)
             sb.Append(monsters[i].EncounterInstanceId).Append(':').Append(monsters[i].MonsterId).Append(',');
         sb.Append("]ST[");
-        // 将背包槽位与关键属性纳入指纹，确保移动背包/加密货币调价/任务进度推进时 SSE 自动刷新
+        // 将背包槽位与关键属性（含模板/附魔/变值上限/任务进度）纳入指纹，确保移动背包/加密货币调价或附魔/锤子进度推进时 SSE 自动刷新
         foreach (var card in run.Cards.Values
                      .Where(c => c.Owner == ECombatantId.Player && c.Section == EInventorySection.Stash)
                      .OrderBy(c => c.Socket.HasValue ? (int)c.Socket.Value : 99)
@@ -2219,10 +2252,15 @@ public sealed class AdvisorService
         {
             int sell = card.Attributes.GetValueOrDefault(ECardAttributeType.SellPrice, 0);
             int counter = card.Attributes.GetValueOrDefault(ECardAttributeType.Counter, 0);
+            int custom0 = card.Attributes.GetValueOrDefault(ECardAttributeType.Custom_0, 0);
+            int quest2 = card.Attributes.GetValueOrDefault(ECardAttributeType.Quest_2, 0);
             int qCnt = card.CoreCard?.CompletedQuests.Count ?? 0;
             double qSum = card.CoreCard != null ? card.CoreCard.QuestProgress.Values.Sum() : 0;
+            string ench = card.Enchantment?.ToString() ?? card.CoreCard?.Enchantment ?? string.Empty;
             sb.Append(card.InstanceId).Append('@').Append(card.Socket.HasValue ? (int)card.Socket.Value : -1)
-              .Append(':').Append((int)card.Tier).Append(':').Append(sell).Append(':')
+              .Append(':').Append(RunState.ResolveCoreTemplateId(card))
+              .Append(':').Append((int)card.Tier).Append(':').Append(ench).Append(':')
+              .Append(sell).Append(':').Append(custom0).Append(':').Append(quest2).Append(':')
               .Append(counter).Append(':').Append(qCnt).Append(':')
               .Append(qSum.ToString("0.#", CultureInfo.InvariantCulture)).Append(';');
         }
@@ -2281,6 +2319,7 @@ public sealed class AdvisorService
 
     private static int ResolveNextSampleTier(int currentSamples) => currentSamples switch
     {
+        < 50 => 50,
         < 100 => 100,
         < 200 => 200,
         < 500 => 500,

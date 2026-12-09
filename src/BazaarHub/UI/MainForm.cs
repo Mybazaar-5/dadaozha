@@ -50,16 +50,22 @@ public sealed class MainForm : Form
     private readonly CancellationTokenSource _formCts = new();
     private HubPreferences _preferences = new();
     private GameInstallInfo? _gameInstall;
+    private volatile bool _isClosing;
+    private bool _isProbing;
     private bool _isLaunching;
     private bool _isSyncing;
     private bool _isTogglingStandalone;
+    private bool _isApplyingPerf;
+    private bool _isExportingDiagnostics;
+    private bool _isTransferringMod;
+    private bool _resourcesDisposed;
     private bool _communityModsLoadedOnce;
     private bool _perfOptionsEditedInHub;
     private int _currentPageIndex = -1;
-    private readonly Bitmap? _brandIconBitmap;
-    private readonly Icon? _appWindowIcon;
+    private Bitmap? _brandIconBitmap;
+    private Icon? _appWindowIcon;
 
-    private bool IsClosingOrDisposed => _formCts.IsCancellationRequested || IsDisposed || Disposing;
+    private bool IsClosingOrDisposed => _isClosing || IsDisposed || Disposing;
 
     public MainForm()
     {
@@ -383,7 +389,16 @@ public sealed class MainForm : Form
             AppendLog($"[托管] {msg}");
             if (IsHandleCreated && !IsClosingOrDisposed)
             {
-                try { BeginInvoke(RefreshStandaloneStatusUi); } catch (ObjectDisposedException) { }
+                try
+                {
+                    BeginInvoke(RefreshStandaloneStatusUi);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (InvalidOperationException)
+                {
+                }
             }
         };
 
@@ -475,12 +490,26 @@ public sealed class MainForm : Form
 
     private async Task InitializeOnStartupAsync()
     {
-        AppendLog($"[信息] 大盗扎自建服启动器 BazaarHub v{LauncherConstants.HubVersion} 已就绪（需使用 Steam 官方测试服 PTR 分支客户端）。");
-        _preferences = _configService.LoadHubPreferences();
-        _perfPage.LoadOptions(_preferences.PerformanceOptions);
+        if (IsClosingOrDisposed) return;
+        try
+        {
+            AppendLog($"[信息] 大盗扎自建服启动器 BazaarHub v{LauncherConstants.HubVersion} 已就绪（需使用 Steam 官方测试服 PTR 分支客户端）。");
+            _preferences = _configService.LoadHubPreferences();
+            _perfPage.LoadOptions(_preferences.PerformanceOptions);
 
-        LocateGame(forceFullScan: false);
-        await RefreshAllServerProbesAsync();
+            LocateGame(forceFullScan: false);
+            await RefreshAllServerProbesAsync();
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[错误] 启动初始化异常：{ex.Message}");
+            }
+        }
     }
 
     private void LocateGame(bool forceFullScan)
@@ -627,7 +656,8 @@ public sealed class MainForm : Form
 
     private async Task RefreshAllServerProbesAsync()
     {
-        if (IsClosingOrDisposed) return;
+        if (_isProbing || IsClosingOrDisposed) return;
+        _isProbing = true;
         CancellationToken ct = _formCts.Token;
         _launchPage.SetProbingState(true);
         try
@@ -687,6 +717,7 @@ public sealed class MainForm : Form
         }
         finally
         {
+            _isProbing = false;
             if (!IsClosingOrDisposed)
             {
                 _launchPage.SetProbingState(false);
@@ -826,7 +857,7 @@ public sealed class MainForm : Form
 
     private async Task LaunchWorkflowAsync()
     {
-        if (_isLaunching) return;
+        if (_isLaunching || IsClosingOrDisposed) return;
         if (!SaveClientConfigFromUi(showFeedback: false))
         {
             MessageBox.Show(this, "请先在下方定位有效的《The Bazaar》游戏安装目录。", "无法启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -939,6 +970,7 @@ public sealed class MainForm : Form
                         };
 
                         TaskDialogButton clicked = TaskDialog.ShowDialog(this, dlgPage);
+                        if (IsClosingOrDisposed) return;
                         if (clicked == btnRetry)
                         {
                             AppendLog("[同步] 用户选择重新尝试同步核心插件...");
@@ -967,6 +999,7 @@ public sealed class MainForm : Form
                             MessageBoxButtons.YesNo,
                             MessageBoxIcon.Warning,
                             MessageBoxDefaultButton.Button2);
+                        if (IsClosingOrDisposed) return;
                         if (choice != DialogResult.Yes)
                         {
                             _launchPage.SetLaunchBusy(false, "已取消启动，可在「更新与 Mod 同步」页排查失败资源。", 0);
@@ -1146,7 +1179,7 @@ public sealed class MainForm : Form
 
     private async Task DownloadHubCommunityModAsync(string modId)
     {
-        if (IsClosingOrDisposed) return;
+        if (_isTransferringMod || IsClosingOrDisposed) return;
         if (_gameInstall == null || !_gameInstall.IsValidGameInstall)
         {
             MessageBox.Show(this, "请先在「快速启动与选服」定位有效的游戏目录。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1156,6 +1189,7 @@ public sealed class MainForm : Form
         string? serverBase = ResolveServerBaseForCommunity(showWarningIfNone: true);
         if (string.IsNullOrWhiteSpace(serverBase)) return;
 
+        _isTransferringMod = true;
         _syncPage.SetBusy(true, $"正在下载 {modId} 到本地 BepInEx\\mods\\...", 40);
         try
         {
@@ -1165,7 +1199,10 @@ public sealed class MainForm : Form
             if (ok)
             {
                 MessageBox.Show(this, $"{msg}\n\n以后开单机或离线也能直接用，也可以重新上传分享给别的服务器。", "下载完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                await RefreshHubCommunityModsAsync();
+                if (!IsClosingOrDisposed)
+                {
+                    await RefreshHubCommunityModsAsync();
+                }
             }
             else
             {
@@ -1185,6 +1222,7 @@ public sealed class MainForm : Form
         }
         finally
         {
+            _isTransferringMod = false;
             if (!IsClosingOrDisposed)
             {
                 _syncPage.SetBusy(false, "操作已完成。", 100);
@@ -1194,6 +1232,7 @@ public sealed class MainForm : Form
 
     private async Task UploadHubLocalModAsync()
     {
+        if (_isTransferringMod || IsClosingOrDisposed) return;
         string? serverBase = ResolveServerBaseForCommunity(showWarningIfNone: true);
         if (string.IsNullOrWhiteSpace(serverBase)) return;
 
@@ -1212,13 +1251,14 @@ public sealed class MainForm : Form
             }
         }
 
-        if (ofd.ShowDialog(this) != DialogResult.OK) return;
+        if (ofd.ShowDialog(this) != DialogResult.OK || IsClosingOrDisposed) return;
 
         string selected = ofd.FileName;
         string targetPath = string.Equals(Path.GetFileName(selected), "mod.json", StringComparison.OrdinalIgnoreCase)
             ? (Path.GetDirectoryName(selected) ?? selected)
             : selected;
 
+        _isTransferringMod = true;
         _syncPage.SetBusy(true, "正在上传并等待服务器做安全校验和模拟对战检验...", 35);
         try
         {
@@ -1231,7 +1271,10 @@ public sealed class MainForm : Form
             if (ok)
             {
                 MessageBox.Show(this, $"{msg}\n\n现在大家都能在列表里下载，锦标赛房主也可以勾选它开赛。", "上传成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                await RefreshHubCommunityModsAsync();
+                if (!IsClosingOrDisposed)
+                {
+                    await RefreshHubCommunityModsAsync();
+                }
             }
             else
             {
@@ -1251,6 +1294,7 @@ public sealed class MainForm : Form
         }
         finally
         {
+            _isTransferringMod = false;
             if (!IsClosingOrDisposed)
             {
                 _syncPage.SetBusy(false, "操作已完成。", 100);
@@ -1260,25 +1304,29 @@ public sealed class MainForm : Form
 
     private async Task ApplyPerformanceTuningAsync(PerformanceTuningOptions options)
     {
+        if (_isApplyingPerf || IsClosingOrDisposed) return;
         if (_gameInstall == null || !_gameInstall.IsValidGameInstall)
         {
             MessageBox.Show(this, "请先在「快速启动与选服」定位有效的游戏目录。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
+        _isApplyingPerf = true;
         try
         {
-            PerformanceOperationResult res = await _perfService.ApplyAsync(_gameInstall.GameDirectory, options, AppendLog);
+            string gameDir = _gameInstall.GameDirectory;
+            PerformanceOperationResult res = await _perfService.ApplyAsync(gameDir, options, AppendLog);
+            if (IsClosingOrDisposed) return;
             if (options.OptimizeBootConfig || options.ApplyLauncherPerfSettings)
             {
-                PerformanceTunerService.SyncPreloaderIfAvailable(_gameInstall.GameDirectory, AppendLog);
+                PerformanceTunerService.SyncPreloaderIfAvailable(gameDir, AppendLog);
             }
             _preferences.PerformanceOptions = options;
             _perfOptionsEditedInHub = false;
             SavePreferencesQuietly();
 
-            BackupManifest manifest = _perfService.LoadBackupManifest(_gameInstall.GameDirectory);
-            _perfPage.UpdateBackupBanner(_gameInstall.GameDirectory, manifest);
+            BackupManifest manifest = _perfService.LoadBackupManifest(gameDir);
+            _perfPage.UpdateBackupBanner(gameDir, manifest);
 
             string detail = res.Summary + (res.AppliedItems.Count > 0
                 ? "\n\n已生效项：\n• " + string.Join("\n• ", res.AppliedItems)
@@ -1287,13 +1335,21 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            AppendLog($"[错误] 应用性能调优失败：{ex.Message}");
-            MessageBox.Show(this, $"应用性能调优失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[错误] 应用性能调优失败：{ex.Message}");
+                MessageBox.Show(this, $"应用性能调优失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            _isApplyingPerf = false;
         }
     }
 
     private async Task RestorePureOfficialAsync()
     {
+        if (_isApplyingPerf || IsClosingOrDisposed) return;
         if (_gameInstall == null || !_gameInstall.IsValidGameInstall)
         {
             MessageBox.Show(this, "请先在「快速启动与选服」定位有效的游戏目录。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1307,14 +1363,17 @@ public sealed class MainForm : Form
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question);
 
-        if (confirm != DialogResult.Yes) return;
+        if (confirm != DialogResult.Yes || IsClosingOrDisposed) return;
 
+        _isApplyingPerf = true;
         try
         {
+            string gameDir = _gameInstall.GameDirectory;
             PerformanceOperationResult res = await _perfService.RestorePureOfficialAsync(
-                _gameInstall.GameDirectory,
+                gameDir,
                 disableBazaarLauncher: true,
                 log: AppendLog);
+            if (IsClosingOrDisposed) return;
 
             PerformanceTuningOptions pureOpt = PerformanceTuningOptions.CreatePureOfficialDefault();
             _perfPage.LoadOptions(pureOpt);
@@ -1324,20 +1383,28 @@ public sealed class MainForm : Form
             SavePreferencesQuietly();
 
             _launchPage.SelectServerMode(ServerMode.PureOfficial, notify: false);
-            _perfPage.UpdateBackupBanner(_gameInstall.GameDirectory, _perfService.LoadBackupManifest(_gameInstall.GameDirectory));
+            _perfPage.UpdateBackupBanner(gameDir, _perfService.LoadBackupManifest(gameDir));
             UpdateGlobalStatusSummary();
 
             MessageBox.Show(this, res.Summary, "还原完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
         {
-            AppendLog($"[错误] 还原纯净官方原版失败：{ex.Message}");
-            MessageBox.Show(this, $"还原失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[错误] 还原纯净官方原版失败：{ex.Message}");
+                MessageBox.Show(this, $"还原失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            _isApplyingPerf = false;
         }
     }
 
     private async Task ExportDiagnosticsZipAsync()
     {
+        if (_isExportingDiagnostics || IsClosingOrDisposed) return;
         using var sfd = new SaveFileDialog
         {
             Title = "导出排错诊断包 (ZIP)",
@@ -1345,8 +1412,9 @@ public sealed class MainForm : Form
             FileName = $"BazaarHub_Diagnostics_{DateTime.Now:yyyyMMdd_HHmmss}.zip"
         };
 
-        if (sfd.ShowDialog(this) != DialogResult.OK) return;
+        if (sfd.ShowDialog(this) != DialogResult.OK || IsClosingOrDisposed) return;
 
+        _isExportingDiagnostics = true;
         _diagPage.SetExportBusy(true);
         try
         {
@@ -1386,6 +1454,7 @@ public sealed class MainForm : Form
         }
         finally
         {
+            _isExportingDiagnostics = false;
             if (!IsClosingOrDisposed)
             {
                 _diagPage.SetExportBusy(false);
@@ -1395,6 +1464,8 @@ public sealed class MainForm : Form
 
     private async Task CopyCompactDiagnosticsBundleAsync()
     {
+        if (_isExportingDiagnostics || IsClosingOrDisposed) return;
+        _isExportingDiagnostics = true;
         _diagPage.SetExportBusy(true);
         try
         {
@@ -1462,6 +1533,7 @@ public sealed class MainForm : Form
         }
         finally
         {
+            _isExportingDiagnostics = false;
             if (!IsClosingOrDisposed)
             {
                 _diagPage.SetExportBusy(false);
@@ -1471,6 +1543,7 @@ public sealed class MainForm : Form
 
     private async Task UploadCompactDiagnosticsBundleAsync()
     {
+        if (_isExportingDiagnostics || IsClosingOrDisposed) return;
         // 上报目标严格锁定外置预设云服（hub-presets.json），不发往玩家连接的第三方自建服，也不硬编码私服 IP
         string? uploadTarget = DiagnosticsExportService.ResolvePresetRemoteReportEndpoint(_preset);
         if (string.IsNullOrWhiteSpace(uploadTarget))
@@ -1481,7 +1554,7 @@ public sealed class MainForm : Form
                 "无预设云服节点",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Information);
-            if (fallback == DialogResult.Yes)
+            if (fallback == DialogResult.Yes && !IsClosingOrDisposed)
             {
                 await ExportDiagnosticsZipAsync();
             }
@@ -1496,10 +1569,11 @@ public sealed class MainForm : Form
             "确认手动上报诊断包",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question);
-        if (confirm != DialogResult.Yes) return;
+        if (confirm != DialogResult.Yes || IsClosingOrDisposed) return;
 
         bool offerZipFallback = false;
         string fallbackReason = string.Empty;
+        _isExportingDiagnostics = true;
         _diagPage.SetExportBusy(true);
         try
         {
@@ -1542,6 +1616,7 @@ public sealed class MainForm : Form
         }
         finally
         {
+            _isExportingDiagnostics = false;
             if (!IsClosingOrDisposed)
             {
                 _diagPage.SetExportBusy(false);
@@ -1556,7 +1631,7 @@ public sealed class MainForm : Form
                 "远端上报失败 · 降级本地导出",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
-            if (exportChoice == DialogResult.Yes)
+            if (exportChoice == DialogResult.Yes && !IsClosingOrDisposed)
             {
                 await ExportDiagnosticsZipAsync();
             }
@@ -1710,6 +1785,7 @@ public sealed class MainForm : Form
 
     private async Task OpenWorkshopInBrowserAsync()
     {
+        if (IsClosingOrDisposed) return;
         try
         {
             ServerMode mode = _launchPage.SelectedMode;
@@ -1723,7 +1799,7 @@ public sealed class MainForm : Form
                     "打开创意工坊编辑器",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
-                if (choice != DialogResult.Yes) return;
+                if (choice != DialogResult.Yes || IsClosingOrDisposed) return;
                 mode = ServerMode.LocalStandalone;
                 serverBase = _standaloneHost.ActiveBaseUrl;
             }
@@ -1814,9 +1890,10 @@ public sealed class MainForm : Form
         int embY = (panel.Height - embSz) / 2;
 
         RectangleF emblem = new(padX, embY, embSz, embSz);
-        if (_brandIconBitmap != null)
+        Bitmap? brandBmp = _brandIconBitmap;
+        if (brandBmp != null)
         {
-            g.DrawImage(_brandIconBitmap, emblem);
+            g.DrawImage(brandBmp, emblem);
         }
         else
         {
@@ -1876,6 +1953,7 @@ public sealed class MainForm : Form
             }
         }
 
+        _isClosing = true;
         try
         {
             _formCts.Cancel();
@@ -1885,14 +1963,42 @@ public sealed class MainForm : Form
             // 忽略窗体关闭时的取消竞态异常
         }
 
+        if (_perfOptionsEditedInHub && !_perfPage.IsDisposed)
+        {
+            _preferences.PerformanceOptions = _perfPage.CollectOptions();
+        }
         SavePreferencesQuietly();
-        _toolTip.Dispose();
         _standaloneHost.Dispose();
-        _probeService.Dispose();
-        _syncService.Dispose();
-        _brandIconBitmap?.Dispose();
-        _appWindowIcon?.Dispose();
-        _communityClient.Dispose();
-        _formCts.Dispose();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _isClosing = true;
+            try { _formCts.Cancel(); } catch { }
+        }
+
+        base.Dispose(disposing);
+
+        if (disposing && !_resourcesDisposed)
+        {
+            _resourcesDisposed = true;
+
+            Bitmap? bmp = _brandIconBitmap;
+            _brandIconBitmap = null;
+            bmp?.Dispose();
+
+            Icon? ico = _appWindowIcon;
+            _appWindowIcon = null;
+            ico?.Dispose();
+
+            _toolTip.Dispose();
+            _standaloneHost.Dispose();
+            _probeService.Dispose();
+            _syncService.Dispose();
+            _communityClient.Dispose();
+            _formCts.Dispose();
+        }
     }
 }

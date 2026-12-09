@@ -58,11 +58,19 @@ internal sealed class NativeUguiFactory
     private Material _uiMaterial;
     private Texture2D _texRounded;
     private Texture2D _texBorder;
+    private Texture2D _texLeftEdgeTab;
+    private Texture2D _texLeftEdgeTabBorder;
+    private Texture2D _texRightEdgeTab;
+    private Texture2D _texRightEdgeTabBorder;
     private Texture2D _texCircle;
     private Texture2D _texCheck;
 
     internal Sprite RoundedSprite { get; private set; }
     internal Sprite BorderSprite { get; private set; }
+    internal Sprite LeftEdgeTabSprite { get; private set; }
+    internal Sprite LeftEdgeTabBorderSprite { get; private set; }
+    internal Sprite RightEdgeTabSprite { get; private set; }
+    internal Sprite RightEdgeTabBorderSprite { get; private set; }
     internal Sprite CircleSprite { get; private set; }
     internal Sprite CheckSprite { get; private set; }
 
@@ -188,10 +196,18 @@ internal sealed class NativeUguiFactory
 
         DestroyObj(RoundedSprite);
         DestroyObj(BorderSprite);
+        DestroyObj(LeftEdgeTabSprite);
+        DestroyObj(LeftEdgeTabBorderSprite);
+        DestroyObj(RightEdgeTabSprite);
+        DestroyObj(RightEdgeTabBorderSprite);
         DestroyObj(CircleSprite);
         DestroyObj(CheckSprite);
         DestroyObj(_texRounded);
         DestroyObj(_texBorder);
+        DestroyObj(_texLeftEdgeTab);
+        DestroyObj(_texLeftEdgeTabBorder);
+        DestroyObj(_texRightEdgeTab);
+        DestroyObj(_texRightEdgeTabBorder);
         DestroyObj(_texCircle);
         DestroyObj(_texCheck);
         DestroyObj(_osFallbackFont);
@@ -199,10 +215,18 @@ internal sealed class NativeUguiFactory
         DestroyObj(_osSystemFont);
         RoundedSprite = null;
         BorderSprite = null;
+        LeftEdgeTabSprite = null;
+        LeftEdgeTabBorderSprite = null;
+        RightEdgeTabSprite = null;
+        RightEdgeTabBorderSprite = null;
         CircleSprite = null;
         CheckSprite = null;
         _texRounded = null;
         _texBorder = null;
+        _texLeftEdgeTab = null;
+        _texLeftEdgeTabBorder = null;
+        _texRightEdgeTab = null;
+        _texRightEdgeTabBorder = null;
         _texCircle = null;
         _texCheck = null;
         _osFallbackFont = null;
@@ -543,6 +567,27 @@ internal sealed class NativeUguiFactory
             100f, 0, SpriteMeshType.FullRect, new Vector4(radius + 2, radius + 2, radius + 2, radius + 2));
         BorderSprite.hideFlags = HideFlags.HideAndDontSave;
 
+        // 贴边收纳极窄半露耳标专用 9-slice 精灵：贴屏侧平直（无外侧废边线），内侧圆角（r=8）
+        _texLeftEdgeTab = CreateEdgeTabTexture(size, radius, borderWidth: 0, fill: true, flatLeft: true);
+        LeftEdgeTabSprite = Sprite.Create(_texLeftEdgeTab, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
+            100f, 0, SpriteMeshType.FullRect, new Vector4(2, radius + 2, radius + 2, radius + 2));
+        LeftEdgeTabSprite.hideFlags = HideFlags.HideAndDontSave;
+
+        _texLeftEdgeTabBorder = CreateEdgeTabTexture(size, radius, borderWidth: 2, fill: false, flatLeft: true);
+        LeftEdgeTabBorderSprite = Sprite.Create(_texLeftEdgeTabBorder, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
+            100f, 0, SpriteMeshType.FullRect, new Vector4(2, radius + 2, radius + 2, radius + 2));
+        LeftEdgeTabBorderSprite.hideFlags = HideFlags.HideAndDontSave;
+
+        _texRightEdgeTab = CreateEdgeTabTexture(size, radius, borderWidth: 0, fill: true, flatLeft: false);
+        RightEdgeTabSprite = Sprite.Create(_texRightEdgeTab, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
+            100f, 0, SpriteMeshType.FullRect, new Vector4(radius + 2, radius + 2, 2, radius + 2));
+        RightEdgeTabSprite.hideFlags = HideFlags.HideAndDontSave;
+
+        _texRightEdgeTabBorder = CreateEdgeTabTexture(size, radius, borderWidth: 2, fill: false, flatLeft: false);
+        RightEdgeTabBorderSprite = Sprite.Create(_texRightEdgeTabBorder, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
+            100f, 0, SpriteMeshType.FullRect, new Vector4(radius + 2, radius + 2, 2, radius + 2));
+        RightEdgeTabBorderSprite.hideFlags = HideFlags.HideAndDontSave;
+
         _texCircle = CreateCircleTexture(24);
         CircleSprite = Sprite.Create(_texCircle, new Rect(0, 0, 24, 24), new Vector2(0.5f, 0.5f), 100f);
         CircleSprite.hideFlags = HideFlags.HideAndDontSave;
@@ -583,6 +628,71 @@ internal sealed class NativeUguiFactory
                 {
                     float outerA = Mathf.Clamp01(0.5f - dist);
                     float innerA = Mathf.Clamp01(0.5f - (dist + borderWidth));
+                    alpha = Mathf.Clamp01(outerA - innerA);
+                }
+                tex.SetPixel(x, y, new Color(1f, 1f, 1f, alpha));
+            }
+        }
+        tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+        return tex;
+    }
+
+    /// <summary>
+    /// 生成单侧平直、另一侧圆角的贴边耳标纹理（flatLeft=true 表示贴左屏边缘，仅右侧两角圆角且描边开放左侧）。
+    /// </summary>
+    private static Texture2D CreateEdgeTabTexture(int size, int radius, int borderWidth, bool fill, bool flatLeft)
+    {
+        var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+        {
+            hideFlags = HideFlags.HideAndDontSave,
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp,
+        };
+        float r = radius;
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float px = x + 0.5f;
+                float py = y + 0.5f;
+
+                float dLeft = -px;
+                float dRight = px - size;
+                float dBottom = -py;
+                float dTop = py - size;
+
+                bool inRoundedX = flatLeft ? (px > size - r) : (px < r);
+                bool inRoundedY = (py < r) || (py > size - r);
+
+                float dist;
+                float distOpen;
+                if (inRoundedX && inRoundedY)
+                {
+                    float cx = flatLeft ? (size - r) : r;
+                    float cy = (py < r) ? r : (size - r);
+                    float dx = px - cx;
+                    float dy = py - cy;
+                    dist = Mathf.Sqrt(dx * dx + dy * dy) - r;
+                    distOpen = dist;
+                }
+                else
+                {
+                    dist = Mathf.Max(Mathf.Max(dLeft, dRight), Mathf.Max(dBottom, dTop));
+                    float openLeft = flatLeft ? -100f : dLeft;
+                    float openRight = flatLeft ? dRight : -100f;
+                    distOpen = Mathf.Max(Mathf.Max(openLeft, openRight), Mathf.Max(dBottom, dTop));
+                }
+
+                float alpha;
+                if (fill)
+                {
+                    alpha = Mathf.Clamp01(0.5f - dist);
+                }
+                else
+                {
+                    float outerA = Mathf.Clamp01(0.5f - dist);
+                    float innerA = Mathf.Clamp01(0.5f - (distOpen + borderWidth));
                     alpha = Mathf.Clamp01(outerA - innerA);
                 }
                 tex.SetPixel(x, y, new Color(1f, 1f, 1f, alpha));

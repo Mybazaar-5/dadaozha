@@ -993,8 +993,8 @@ public static class BazaarStaticDataPipeline
                 ["breakingChange"] = false,
                 ["httpGameClientTimeouts"] = new JsonObject
                 {
-                    ["defaultRequestSeconds"] = 60,
-                    ["inRunCommandSeconds"] = 60,
+                    ["defaultRequestSeconds"] = 90,
+                    ["inRunCommandSeconds"] = 120,
                     ["deleteSessionSeconds"] = 60,
                 },
             };
@@ -1012,15 +1012,38 @@ public static class BazaarStaticDataPipeline
         };
         if (rootObj["breakingChange"] == null)
             rootObj["breakingChange"] = false;
-        if (rootObj["httpGameClientTimeouts"] == null)
+
+        // 纵深防断连：统一兜底抬升局内命令与默认请求超时（兼容旧磁盘 maintenance.json 沿用 60s），避免弱网/移动端无尽百技极端战斗误判超时断连
+        static int ReadSafeTimeoutInt(JsonNode? node)
         {
-            rootObj["httpGameClientTimeouts"] = new JsonObject
-            {
-                ["defaultRequestSeconds"] = 60,
-                ["inRunCommandSeconds"] = 60,
-                ["deleteSessionSeconds"] = 60,
-            };
+            if (node is not JsonValue jv) return 0;
+            if (jv.TryGetValue<int>(out int iv)) return iv;
+            if (jv.TryGetValue<long>(out long lv)) return (int)Math.Clamp(lv, int.MinValue, int.MaxValue);
+            if (jv.TryGetValue<double>(out double dv) && double.IsFinite(dv))
+                return (int)Math.Clamp(Math.Round(dv), int.MinValue, int.MaxValue);
+            if (jv.TryGetValue<string>(out string? sv) && int.TryParse(sv, out int parsed))
+                return parsed;
+            return 0;
         }
+
+        static void EnsureTimeoutFloors(JsonObject container)
+        {
+            var timeouts = container["httpGameClientTimeouts"] as JsonObject;
+            if (timeouts == null)
+            {
+                timeouts = new JsonObject();
+                container["httpGameClientTimeouts"] = timeouts;
+            }
+            int curDefault = ReadSafeTimeoutInt(timeouts["defaultRequestSeconds"]);
+            int curInRun = ReadSafeTimeoutInt(timeouts["inRunCommandSeconds"]);
+            int curDelete = ReadSafeTimeoutInt(timeouts["deleteSessionSeconds"]);
+            timeouts["defaultRequestSeconds"] = Math.Max(90, curDefault);
+            timeouts["inRunCommandSeconds"] = Math.Max(120, curInRun);
+            timeouts["deleteSessionSeconds"] = Math.Max(60, curDelete);
+        }
+
+        EnsureTimeoutFloors(statusObj);
+        EnsureTimeoutFloors(rootObj);
 
         return System.Text.Encoding.UTF8.GetBytes(rootObj.ToJsonString());
     }

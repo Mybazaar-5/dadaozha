@@ -72,6 +72,7 @@ internal static partial class CompatAuditPatch
         _lsuIsHidingStorageObservedSince = -1f;
         Interlocked.Increment(ref _lsuStashCloseSweepSeq);
         Interlocked.Increment(ref _lsuLevelUpWatchdogSeq);
+        ClearUpperAreaRootFixCaches();
     }
 
     private static void PatchLevelUpStashAndSequenceResilienceGuards(SafeHarmonyPatcher patcher)
@@ -139,15 +140,8 @@ internal static partial class CompatAuditPatch
                     label: "Compat.LevelUpStash.EncounterController.PullFromSocket");
             }
 
-            var playStashIn = AccessTools.Method(ecType, "PlayStashIn", Type.EmptyTypes);
-            if (playStashIn != null)
-            {
-                patcher.TryPatchMethod(
-                    playStashIn,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EncounterPlayStashInGuardPrefix)),
-                    optional: true,
-                    label: "Compat.LevelUpStash.EncounterController.PlayStashIn");
-            }
+            // 注意：EncounterController.PlayStashIn / PlayStashOut 已由 CompatAuditPatch.UpperAreaRootFix.cs
+            // 统一以“单调代际令牌 + CancellationTokenSource”彻底重构接管，废弃旧 StopTimeline 反噬写法。
 
             if (_lsuEcTimelineIsCompletedMethod != null)
             {
@@ -233,6 +227,9 @@ internal static partial class CompatAuditPatch
                     optional: true,
                     label: "Compat.LevelUpStash.TransitionInComponent.CheckForReloadIntoLevelUpState");
             }
+
+            // 4. 挂载四层上半区空羊皮卷彻底根治补丁（FIFO 串行队列 + 双 SetState/Picker 破死锁 + 代际令牌 + 终态不变量重建）
+            PatchUpperAreaRootFix(patcher);
         }
         catch (Exception ex)
         {
@@ -428,67 +425,6 @@ internal static partial class CompatAuditPatch
         return true;
     }
 
-    private static void EncounterPlayStashInGuardPrefix(EncounterController __instance)
-    {
-        try
-        {
-            if (!IsUnityObjectAlive(__instance)) return;
-            var bm = Singleton<BoardManager>.Instance;
-
-            // 1. 若 _stashOutTimeline 仍在播放或残留非 0 时间，先安全停止并归零，避免与入场时间线互踩
-            object outDir = _lsuEcStashOutTimelineField?.GetValue(__instance);
-            if (IsUnityObjectAlive(outDir)
-                && (IsPlayableDirectorPlayingSafe(outDir) || Math.Abs(GetPlayableDirectorTimeSafe(outDir)) > 1e-6))
-            {
-                StopEncounterTimelineSafe(__instance, outDir);
-                RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "StoppedStaleStashOutOnPlayStashIn");
-            }
-
-            // 2. 若 _stashInTimeline 非播放态但 time != 0.0（历史异常跳过归零导致 L288 永久静默 return），先复位 time = 0.0
-            object inDir = _lsuEcStashInTimelineField?.GetValue(__instance);
-            if (IsUnityObjectAlive(inDir)
-                && !IsPlayableDirectorPlayingSafe(inDir)
-                && Math.Abs(GetPlayableDirectorTimeSafe(inDir)) > 1e-6)
-            {
-                SetPlayableDirectorTimeSafe(inDir, 0.0);
-                RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "ResetDirtyStashInTimelineTime");
-            }
-
-            // 3. 校验并恢复有效的 socketAnchor（避免空锚点、指向 BoardManager 或已被归池失活的卡槽）
-            if (_lsuEcSocketAnchorField != null)
-            {
-                var anchor = _lsuEcSocketAnchorField.GetValue(__instance) as Transform;
-                bool anchorInvalid = !IsUnityObjectAlive(anchor)
-                    || (IsUnityObjectAlive(bm) && anchor == bm.transform)
-                    || !anchor.gameObject.activeInHierarchy;
-
-                if (anchorInvalid)
-                {
-                    Transform authSocket = ResolveAuthoritativeSocketTransform(__instance);
-                    if (IsUnityObjectAlive(authSocket))
-                    {
-                        EnsureSocketAnchorActiveAndMounted(bm, authSocket);
-                        _lsuEcSocketAnchorField.SetValue(__instance, authSocket);
-                        RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "RecoveredSocketAnchorOnPlayStashIn");
-                    }
-                    else if (IsUnityObjectAlive(anchor) && (!IsUnityObjectAlive(bm) || anchor != bm.transform))
-                    {
-                        EnsureSocketAnchorActiveAndMounted(bm, anchor);
-                    }
-                }
-            }
-
-            if (!__instance.gameObject.activeSelf)
-            {
-                __instance.gameObject.SetActive(true);
-            }
-        }
-        catch (Exception ex)
-        {
-            BazaarLauncherPlugin.Log?.LogWarning("[LevelUpStashGuard] PlayStashInPrefix 异常: " + ex.Message);
-        }
-    }
-
     private static bool EncounterTimelineIsCompletedSafePrefix(EncounterController __instance, object __0)
     {
         try
@@ -546,6 +482,16 @@ internal static partial class CompatAuditPatch
     private static bool ShouldBlockOpeningStorageNow(BoardManager bm, out string reason)
     {
         reason = string.Empty;
+        if (AppState.IsWaitingForServerResponse)
+        {
+            reason = "WaitingForServerResponse";
+            return true;
+        }
+        if (AppState.SimHandlersProcessing || IsSerializedNetMessageQueueBusy)
+        {
+            reason = "SimHandlersProcessing";
+            return true;
+        }
         if (Data.TransitionOut != null && Data.TransitionOut.IsProcessing)
         {
             reason = "TransitionOutProcessing";
@@ -556,9 +502,19 @@ internal static partial class CompatAuditPatch
             reason = "TransitionInProcessing";
             return true;
         }
+        if (EncounterPickerMapController.IsExiting)
+        {
+            reason = "EncounterPickerExiting";
+            return true;
+        }
         if (Data.CardRemoval != null && Data.CardRemoval.HasCardsPendingRemoval())
         {
             reason = "CardsPendingRemoval";
+            return true;
+        }
+        if (IsBoardManagerBusy(bm) || bm.IsBoardStatePresentationLoading)
+        {
+            reason = "BoardManagerBusy";
             return true;
         }
         try
@@ -577,7 +533,7 @@ internal static partial class CompatAuditPatch
             return true;
         }
 
-        // 升级横幅入场动画前 1.1s 禁止开包，稳态后允许正常开关背包
+        // 升级横幅入场动画前 1.15s 禁止开包，稳态后允许正常开关背包
         if (Data.CurrentState != null && Data.CurrentState.StateName == ERunState.LevelUp)
         {
             float elapsedSinceLvlStart = Time.unscaledTime - _lsuLastLevelUpStartRealtime;
@@ -877,6 +833,10 @@ internal static partial class CompatAuditPatch
         if (!IsUnityObjectAlive(socketTransform)) return;
         try
         {
+            bool inChoiceState = Data.CurrentState != null
+                && (Data.CurrentState.StateName == ERunState.Choice || Data.CurrentState.StateName == ERunState.TournamentPvpChoice);
+
+            bool remountedInChoice = false;
             if (IsUnityObjectAlive(bm))
             {
                 Transform oppBoardAnchor = bm.GetAnchor(AnchorSide.Opponent, AnchorType.Board);
@@ -885,12 +845,29 @@ internal static partial class CompatAuditPatch
                     && (!socketTransform.gameObject.activeInHierarchy
                         || (socketTransform.parent != null && string.Equals(socketTransform.parent.name, "ObjectPoolCollectionAnchor", StringComparison.Ordinal))))
                 {
-                    socketTransform.SetParent(oppBoardAnchor, worldPositionStays: true);
+                    // 问题 #13：ChoiceState 下禁止以 worldPositionStays=true 将错位世界坐标焊死；回挂后必走确定性重排自愈
+                    socketTransform.SetParent(oppBoardAnchor, worldPositionStays: !inChoiceState);
+                    if (inChoiceState)
+                    {
+                        socketTransform.SetLocalPositionAndRotation(new Vector3(0f, 0.21f, 0.745f), Quaternion.identity);
+                        socketTransform.localScale = Vector3.one;
+                        remountedInChoice = true;
+                    }
                 }
             }
             if (!socketTransform.gameObject.activeSelf)
             {
                 socketTransform.gameObject.SetActive(true);
+            }
+            if (inChoiceState && IsUnityObjectAlive(bm))
+            {
+                Transform oppBoardAnchor = bm.GetAnchor(AnchorSide.Opponent, AnchorType.Board);
+                if (IsUnityObjectAlive(oppBoardAnchor)
+                    && socketTransform.parent == oppBoardAnchor
+                    && (remountedInChoice || IsChoiceSocketOutOfBounds(socketTransform, CountLiveChoiceSelectionCards())))
+                {
+                    NormalizeChoiceSocketsDeterministic(bm, cardsOrNull: null, reason: "EnsureSocketAnchorActiveAndMounted");
+                }
             }
         }
         catch { }
@@ -938,9 +915,10 @@ internal static partial class CompatAuditPatch
         if (!goInactive && ec.IsCardVisible && !colliderDisabled && !visualsBroken && !detachedOrDeadParent && !dirtyTimeline)
             return false;
 
-        // 1. 停止并归零双 Timeline，消除残留缩放到 0 的动画驱动与脏 time
-        StopEncounterTimelineSafe(ec, outDir);
-        StopEncounterTimelineSafe(ec, inDir);
+        // 1. 递增代际令牌立即作废所有在途旧 PlayStashOut/In 任务，再静默停止双 Timeline，杜绝旧任务醒来反杀 ShowCard(false)
+        BeginNextStashAnimGeneration(ec);
+        SilentStopDirectorWithoutWakingLegacyTcs(ec, outDir);
+        SilentStopDirectorWithoutWakingLegacyTcs(ec, inDir);
 
         // 2. 恢复有效卡槽父节点与 mapOffset 局部坐标
         if (detachedOrDeadParent)
@@ -998,7 +976,10 @@ internal static partial class CompatAuditPatch
     {
         try
         {
-            if (!IsUnityObjectAlive(bm) || Data.IsStorageOpen || bm.StorageMoving || bm.IsRevealing) return;
+            if (!IsUnityObjectAlive(bm) || Data.IsStorageOpen || bm.IsRevealing) return;
+
+            RecoverStuckStorageMovingIfNeeded(bm);
+            if (bm.StorageMoving) return;
 
             RecoverStuckIsHidingStorageIfNeeded(bm);
             if (bm.IsHidingStorageItems) return;
@@ -1047,12 +1028,13 @@ internal static partial class CompatAuditPatch
 
                 if (ctrl is RewardController rc)
                 {
-                    bool colliderDisabled = rc.BoxCollider != null && !rc.BoxCollider.enabled;
-                    if (!rc.IsCardVisible || colliderDisabled)
+                    Transform authSock = ResolveAuthoritativeSocketTransform(rc);
+                    if (IsUnityObjectAlive(authSock))
                     {
-                        if (rc.BoxCollider != null) rc.BoxCollider.enabled = true;
-                        rc.ShowCard(true);
-                        _ = rc.PlaySpawnAnimation();
+                        EnsureSocketAnchorActiveAndMounted(bm, authSock);
+                    }
+                    if (EnsureRewardCardVisuallyRestored(rc))
+                    {
                         recovered++;
                     }
                 }
@@ -1435,12 +1417,13 @@ internal static partial class CompatAuditPatch
 
                 if (ctrl is RewardController rc)
                 {
-                    bool colliderDisabled = rc.BoxCollider != null && !rc.BoxCollider.enabled;
-                    if (!rc.IsCardVisible || colliderDisabled)
+                    Transform authSock = ResolveAuthoritativeSocketTransform(rc);
+                    if (IsUnityObjectAlive(authSock))
                     {
-                        if (rc.BoxCollider != null) rc.BoxCollider.enabled = true;
-                        rc.ShowCard(true);
-                        _ = rc.PlaySpawnAnimation();
+                        EnsureSocketAnchorActiveAndMounted(bm, authSock);
+                    }
+                    if (EnsureRewardCardVisuallyRestored(rc))
+                    {
                         recovered++;
                     }
                 }

@@ -1631,6 +1631,9 @@ internal sealed partial class CustomGameplayUI
         // ── 卡片 3：局内军师 HUD 设置（全量 BepInEx 配置热绑定，供 Wave 2 读取） ──
         BuildAdvisorHudConfigCard(_performanceTabRoot.transform);
 
+        // ── 侧边浮窗停靠与贴边收纳设置（极窄半露耳标 · 自由拖动吸边 · 零遮挡） ──
+        BuildHudDockConfigCard(_performanceTabRoot.transform);
+
         // ── 卡片 4：底层性能遥测、10 项引擎优化与模块健康诊断 ──────────────────
         BuildLegacyPerformanceAndDiagnosticsCard(_performanceTabRoot.transform);
 
@@ -1870,6 +1873,98 @@ internal sealed partial class CustomGameplayUI
             _advisorOpacitySlider?.SetValueWithoutNotify(cur);
             if (_advisorOpacityValText != null) _advisorOpacityValText.text = $"{Mathf.RoundToInt(cur * 100f)}%";
         });
+    }
+
+    private void BuildHudDockConfigCard(Transform parent)
+    {
+        var dockCard = _ui.CreateCard("HudDockConfigCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 6f);
+        var hdr = _ui.CreateHorizontalRow("Header", dockCard.transform, spacing: 8f);
+        var title = _ui.CreateText("Title", hdr.transform, "侧边规则浮窗 · 贴边收纳设置（自由拖动吸边 · 右键快速切换）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 26f);
+
+        var btnResetDock = _ui.CreateButton("BtnResetHudDock", hdr.transform, "复位右侧贴边", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColGold, () =>
+            {
+                ResetHudDockPosition();
+                SetStatus("侧边浮窗已复位至屏幕右侧中段并切换为极窄贴边耳标", false);
+                RefreshExperienceControlsUi();
+                ShowToastBanner("侧边浮窗已复位至右侧极窄贴边耳标");
+            }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnResetDock.Root, minW: 106f, prefW: 116f, minH: 26f);
+
+        _ui.CreateText("Desc", dockCard.transform,
+            "收纳态仅在屏幕边缘露出 18×76 极窄半透明小耳标（空闲 42% 透明度，绝不遮挡金币/设置/卡面详情）；左键点击或向内划出即可展开，拖至左右边缘或右键随时贴边收纳。",
+            12.2f, NativeUguiFactory.ColCream);
+
+        var sideRow = _ui.CreateHorizontalRow("DockSideRow", dockCard.transform, spacing: 6f);
+        var sideLbl = _ui.CreateText("Lbl", sideRow.transform, "默认停靠边：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        NativeUguiFactory.SetLayout(sideLbl.gameObject, minW: 112f, prefW: 118f, minH: 26f);
+
+        var btnLeft = _ui.CreateButton("DockSideLeft", sideRow.transform, "贴屏幕左侧", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+            {
+                SetHudDockSide(dockLeft: true);
+                RefreshExperienceControlsUi();
+            }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnLeft.Root, minW: 92f, prefW: 98f, minH: 26f);
+        _experienceControlRefreshers.Add(() => StyleSelectableChip(btnLeft, IsHudDockedLeft()));
+
+        var btnRight = _ui.CreateButton("DockSideRight", sideRow.transform, "贴屏幕右侧 (默认)", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+            {
+                SetHudDockSide(dockLeft: false);
+                RefreshExperienceControlsUi();
+            }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnRight.Root, minW: 124f, prefW: 132f, minH: 26f);
+        _experienceControlRefreshers.Add(() => StyleSelectableChip(btnRight, !IsHudDockedLeft()));
+
+        var stateRow = _ui.CreateHorizontalRow("DockStateRow", dockCard.transform, spacing: 6f);
+        var stateLbl = _ui.CreateText("Lbl", stateRow.transform, "当前收纳态：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        NativeUguiFactory.SetLayout(stateLbl.gameObject, minW: 112f, prefW: 118f, minH: 26f);
+
+        var btnTuck = _ui.CreateButton("DockTuckNow", stateRow.transform, "极窄贴边耳标", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+            {
+                SetHudDockCollapsed(IsActiveHudContextInRun(), collapsed: true, persist: true);
+                RefreshExperienceControlsUi();
+            }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnTuck.Root, minW: 108f, prefW: 116f, minH: 26f);
+        _experienceControlRefreshers.Add(() => StyleSelectableChip(btnTuck, IsEffectiveHudDockCollapsed(IsActiveHudContextInRun())));
+
+        var btnExpand = _ui.CreateButton("DockExpandNow", stateRow.transform, "展开规则卡片", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+            {
+                SetHudDockCollapsed(IsActiveHudContextInRun(), collapsed: false, persist: true);
+                RefreshExperienceControlsUi();
+            }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnExpand.Root, minW: 108f, prefW: 116f, minH: 26f);
+        _experienceControlRefreshers.Add(() => StyleSelectableChip(btnExpand, !IsEffectiveHudDockCollapsed(IsActiveHudContextInRun())));
+
+        AddSimpleConfigToggle(
+            dockCard.transform,
+            "空闲 6 秒自动贴边半隐收纳（展开卡片后鼠标移开 6 秒自动缩回极窄耳标，悬停时保持展开）",
+            IsHudDockAutoTuckIdleEnabled,
+            SetHudDockAutoTuckIdle);
+
+        AddSimpleConfigToggle(
+            dockCard.transform,
+            "主菜单默认保持贴边收纳（浏览英雄/藏品/图鉴时始终以极窄耳标停靠边缘）",
+            () => IsHudDockCollapsed(isInRun: false),
+            val =>
+            {
+                SetHudDockCollapsed(isInRun: false, collapsed: val, persist: true);
+                RefreshExperienceControlsUi();
+            });
+
+        AddSimpleConfigToggle(
+            dockCard.transform,
+            "局内默认保持贴边收纳（推荐开启，确保不遮挡卡牌、商店、技能与详情面板）",
+            () => IsHudDockCollapsed(isInRun: true),
+            val =>
+            {
+                SetHudDockCollapsed(isInRun: true, collapsed: val, persist: true);
+                RefreshExperienceControlsUi();
+            });
     }
 
     private void BuildLegacyPerformanceAndDiagnosticsCard(Transform parent)

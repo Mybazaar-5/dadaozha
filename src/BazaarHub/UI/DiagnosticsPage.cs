@@ -211,6 +211,7 @@ public sealed class DiagnosticsPage : UserControl
 
         btnClear.Click += (_, _) =>
         {
+            if (IsDisposed || Disposing || _logBox.IsDisposed || _pillLogCount.IsDisposed) return;
             _logBox.Clear();
             _pillLogCount.SetState(PillTone.Neutral, "视图已清空", showDot: false, icon: HubIconKind.Diagnostics);
         };
@@ -312,9 +313,24 @@ public sealed class DiagnosticsPage : UserControl
             totalCount = _logBuffer.Count;
         }
 
-        if (InvokeRequired)
+        if (IsDisposed || Disposing) return;
+
+        Control marshaler = FindForm() ?? (Control)this;
+        if (marshaler.IsDisposed || marshaler.Disposing) return;
+
+        if (marshaler.InvokeRequired)
         {
-            BeginInvoke(() => AppendLogOnUiThread(stamped, totalCount));
+            if (!marshaler.IsHandleCreated) return;
+            try
+            {
+                marshaler.BeginInvoke(new Action(() => AppendLogOnUiThread(stamped, totalCount)));
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
         }
         else
         {
@@ -324,7 +340,7 @@ public sealed class DiagnosticsPage : UserControl
 
     private void AppendLogOnUiThread(string line, int totalCount)
     {
-        if (IsDisposed) return;
+        if (IsDisposed || Disposing || _logBox.IsDisposed || _pillLogCount.IsDisposed) return;
 
         Color color = HubTheme.TextPrimary;
         if (line.Contains("[错误]", StringComparison.Ordinal) || line.Contains("/ERR]", StringComparison.Ordinal))
@@ -364,6 +380,7 @@ public sealed class DiagnosticsPage : UserControl
 
     private void CopyLogsToClipboard()
     {
+        if (IsDisposed || Disposing || _logBox.IsDisposed) return;
         string text = _logBox.Text;
         if (string.IsNullOrWhiteSpace(text)) return;
         try

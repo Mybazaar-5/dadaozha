@@ -42,6 +42,7 @@ public sealed class QuickLaunchPage : UserControl
     private readonly Dictionary<ServerMode, ServerProbeResult> _latestProbes = new();
     private ServerMode _selectedMode;
     private bool _standaloneRunning;
+    private bool _suppressSavedServerSelection;
 
     public event Action? AutoLocateRequested;
     public event Action? BrowseGameDirRequested;
@@ -421,13 +422,16 @@ public sealed class QuickLaunchPage : UserControl
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 2, 8, 2)
         };
-        _cmbSavedServers.SelectedIndexChanged += (_, _) =>
+        void ApplyPickedSavedServer()
         {
+            if (_suppressSavedServerSelection) return;
             if (_cmbSavedServers.SelectedItem is string picked && !string.IsNullOrWhiteSpace(picked))
             {
                 _txtCustomUrl.Text = picked;
             }
-        };
+        }
+        _cmbSavedServers.SelectedIndexChanged += (_, _) => ApplyPickedSavedServer();
+        _cmbSavedServers.SelectionCommitted += (_, _) => ApplyPickedSavedServer();
 
         var btnTestCustom = new GoldButton
         {
@@ -766,24 +770,63 @@ public sealed class QuickLaunchPage : UserControl
 
     public void UpdateSavedServerDropdown(IEnumerable<string>? servers, string? currentUrl)
     {
-        _cmbSavedServers.Items.Clear();
-        if (servers != null)
+        static bool ContainsIgnoreCase(GoldComboBox.ItemCollection items, string candidate)
         {
-            foreach (string s in servers)
+            for (int i = 0; i < items.Count; i++)
             {
-                if (!string.IsNullOrWhiteSpace(s) && !_cmbSavedServers.Items.Contains(s))
+                if (items[i] is string existing && string.Equals(existing, candidate, StringComparison.OrdinalIgnoreCase))
                 {
-                    _cmbSavedServers.Items.Add(s);
+                    return true;
                 }
             }
+            return false;
         }
-        if (!string.IsNullOrWhiteSpace(currentUrl) && !_cmbSavedServers.Items.Contains(currentUrl))
+
+        _suppressSavedServerSelection = true;
+        try
         {
-            _cmbSavedServers.Items.Add(currentUrl);
+            _cmbSavedServers.Items.Clear();
+            if (servers != null)
+            {
+                foreach (string s in servers)
+                {
+                    if (!string.IsNullOrWhiteSpace(s) && !ContainsIgnoreCase(_cmbSavedServers.Items, s))
+                    {
+                        _cmbSavedServers.Items.Add(s);
+                    }
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(currentUrl) && !ContainsIgnoreCase(_cmbSavedServers.Items, currentUrl))
+            {
+                _cmbSavedServers.Items.Add(currentUrl);
+            }
+
+            int matchedIdx = -1;
+            if (!string.IsNullOrWhiteSpace(currentUrl))
+            {
+                for (int i = 0; i < _cmbSavedServers.Items.Count; i++)
+                {
+                    if (_cmbSavedServers.Items[i] is string item &&
+                        string.Equals(item, currentUrl, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedIdx = i;
+                        break;
+                    }
+                }
+            }
+
+            if (matchedIdx >= 0)
+            {
+                _cmbSavedServers.SelectedIndex = matchedIdx;
+            }
+            else if (_cmbSavedServers.Items.Count > 0)
+            {
+                _cmbSavedServers.SelectedIndex = 0;
+            }
         }
-        if (_cmbSavedServers.Items.Count > 0 && _cmbSavedServers.SelectedIndex < 0)
+        finally
         {
-            _cmbSavedServers.SelectedIndex = 0;
+            _suppressSavedServerSelection = false;
         }
     }
 

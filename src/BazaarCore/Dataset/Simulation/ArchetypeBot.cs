@@ -2125,14 +2125,14 @@ public sealed class ArchetypeBot
                     {
                         if (card.BaseAttributes.GetValueOrDefault("CooldownMax", 0) > 0)
                         {
-                            double unscaled = card.GetAttributeUnscaled("CooldownMax");
+                            double unscaled = card.GetPermanentAttributeBase("CooldownMax");
                             if (unscaled < 1000)
                                 card.PermanentAdd["CooldownMax"] = card.PermanentAdd.GetValueOrDefault("CooldownMax", 0) + (1000 - unscaled);
                         }
                     }
                     else if (isPerm && string.Equals(attr, "PercentCooldownReduction", StringComparison.OrdinalIgnoreCase))
                     {
-                        double unscaled = card.GetAttributeUnscaled("PercentCooldownReduction");
+                        double unscaled = card.GetPermanentAttributeBase("PercentCooldownReduction");
                         if (unscaled > 75)
                             card.PermanentAdd["PercentCooldownReduction"] = card.PermanentAdd.GetValueOrDefault("PercentCooldownReduction", 0) + (75 - unscaled);
                         else if (unscaled < 0)

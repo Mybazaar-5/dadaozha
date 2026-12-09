@@ -86,6 +86,12 @@ public sealed class RuleExecutionContext
     /// <summary>光环/测试注入的沙暴状态显式覆盖（替代高频 ConditionalWeakTable + StrongBox 分配）。</summary>
     internal bool? SandstormActiveOverride { get; set; }
 
+    /// <summary>卡牌归属快表条目（Section: 0=Hand, 1=Stash, 2=Skills, 3=SocketEffects, 4=PlayerEffects）。</summary>
+    internal readonly record struct CardOwnerLocation(PlayerState Owner, byte Section);
+
+    /// <summary>可选 O(1) 卡牌归属与容器快表（由 AuraEngine/CombatSimulator 在拓扑稳定期内维护，消除 TargetResolver 对 100+ 技能的 O(S) 线性扫描）。</summary>
+    internal Dictionary<CardInstance, CardOwnerLocation>? CardOwnerMap { get; set; }
+
     public int CurrentDay { get; set; } = 1;
     public int CurrentHour { get; set; } = 1;
     public int TimeMs { get; set; }
@@ -240,6 +246,14 @@ public sealed class RuleExecutionContext
     /// <summary>创建专供 AuraEngine 线程局部缓冲池复用的空壳上下文（仅在 ResetForAuraPass 后使用，Release 前清空全部引用防泄漏）。</summary>
     internal static RuleExecutionContext CreatePoolableForAura() => new();
 
+    /// <summary>光环引擎单条真随机节点求值期间临时切换独立确定性 RNG，严禁推进/污染主战斗 RNG。</summary>
+    internal Random SwapRngForAura(Random replacement)
+    {
+        var prev = _rng;
+        _rng = replacement;
+        return prev;
+    }
+
     /// <summary>在 AuraEngine 单 Pass 前原位重置全部上下文字段，消除每 Pass 的 RuleExecutionContext + ActiveExecutionState 堆分配。</summary>
     internal void ResetForAuraPass(
         GameDataRepository repo,
@@ -317,6 +331,7 @@ public sealed class RuleExecutionContext
         ArchetypeResolver = null;
         CustomRules = null;
         SandstormActiveOverride = null;
+        CardOwnerMap = null;
     }
 
     public RuleExecutionContext WithCards(CardInstance? selfCard, CardInstance? sourceCard = null, CardInstance? targetCard = null)
@@ -344,6 +359,7 @@ public sealed class RuleExecutionContext
             ArchetypeResolver = ArchetypeResolver,
             CustomRules = CustomRules,
             SandstormActiveOverride = SandstormActiveOverride,
+            CardOwnerMap = CardOwnerMap,
             ActiveExecution = ActiveExecution,
             OnDealCardsToSelection = OnDealCardsToSelection,
             OnDealCardsToSelectionWithRules = OnDealCardsToSelectionWithRules,

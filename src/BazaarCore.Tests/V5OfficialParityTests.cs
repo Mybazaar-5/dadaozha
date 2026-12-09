@@ -1320,12 +1320,14 @@ public sealed class V5OfficialParityTests
         p2.Skills.Add(new CardInstance(MakeOnShieldDamageSkill("p2_lethal", 60), CardTier.Bronze, null, "p2_lethal"));
 
         var result = CombatSimulator.Simulate(fx.Repo, p1, p2, seed: 7, combatType: "PVP", recordEvents: true);
-        var tick1950Dmgs = result.Events
-            .Where(e => e.TimeMs == 1950 && e.Type == CombatEventType.DamageApplied)
+        // 1950ms 双方施盾触发非 Immediate 的 TTriggerOnCardPerformedShield，均于次帧 2000ms 出队互杀，按 IsP1FirstForTick(7, 2000) 公平破平，同帧双死仍判玩家胜
+        var tick2000Dmgs = result.Events
+            .Where(e => e.TimeMs == 2000 && e.Type == CombatEventType.DamageApplied)
             .ToList();
-        Assert.Equal(2, tick1950Dmgs.Count);
-        Assert.Equal("player", tick1950Dmgs[0].SourcePlayerId);
-        Assert.Equal("opp", tick1950Dmgs[1].SourcePlayerId);
+        Assert.Equal(2, tick2000Dmgs.Count);
+        bool p1First2000 = CombatSimulator.IsP1FirstForTick(7, 2000);
+        Assert.Equal(p1First2000 ? "player" : "opp", tick2000Dmgs[0].SourcePlayerId);
+        Assert.Equal(p1First2000 ? "opp" : "player", tick2000Dmgs[1].SourcePlayerId);
         Assert.Equal("player", result.WinnerPlayerId);
         Assert.False(result.IsDraw);
         Assert.Equal(0, result.Player1RemainingHp);

@@ -1,5 +1,6 @@
 using BazaarCore.Engine;
 using BazaarCore.Models;
+using BazaarCore.Runtime;
 
 namespace BazaarCore.Combat;
 
@@ -34,7 +35,7 @@ public sealed class CombatModifiers
     public double CooldownReductionP1Pct { get; init; }
 
     /// <summary>主动物品冷却下限（默认 1000ms；极速狂潮词条启用时下探至 500ms）。</summary>
-    public int MinCooldownFloorMs { get; init; } = 1000;
+    public int MinCooldownFloorMs { get; init; } = GameDefaults.OfficialMinCooldownFloorMs;
 
     /// <summary>玩家 1 独立冷却下限覆盖毫秒（null 时沿用全局 <see cref="MinCooldownFloorMs"/>）。</summary>
     public int? MinCooldownFloorP1Ms { get; init; }
@@ -133,12 +134,19 @@ public sealed class CombatModifiers
     public double GetEffectiveCooldownReductionPct(bool isP2)
         => Math.Clamp(CooldownReductionPct + (isP2 ? CooldownReductionP2Pct : CooldownReductionP1Pct), 0.0, 0.80);
 
-    /// <summary>计算指定一方（P1 或 P2）的最终有效主动物品冷却下限（毫秒）。</summary>
+    private static int NormalizeFloorMs(int rawFloor)
+        => rawFloor <= 0
+            ? GameDefaults.OfficialMinCooldownFloorMs
+            : Math.Clamp(rawFloor, GameDefaults.AbsoluteMinCooldownFloorMs, GameDefaults.OfficialMinCooldownFloorMs);
+
+    /// <summary>计算指定一方（P1 或 P2）的最终有效主动物品冷却下限（毫秒；<=0 视为未覆盖并安全回退官方 1000ms，严防静默塌缩至 200ms）。</summary>
     public int GetEffectiveMinCooldownFloorMs(bool isP2)
     {
+        int globalFloor = NormalizeFloorMs(MinCooldownFloorMs);
         int? sideFloor = isP2 ? MinCooldownFloorP2Ms : MinCooldownFloorP1Ms;
-        int floor = sideFloor.HasValue ? Math.Min(MinCooldownFloorMs, sideFloor.Value) : MinCooldownFloorMs;
-        return Math.Clamp(floor, 200, 1000);
+        if (sideFloor.HasValue && sideFloor.Value > 0)
+            return Math.Min(globalFloor, NormalizeFloorMs(sideFloor.Value));
+        return globalFloor;
     }
 
     /// <summary>计算指定一方（P1 或 P2）的最终有效伤害/灼烧/剧毒倍率。</summary>
@@ -173,9 +181,8 @@ public sealed class CombatModifiers
     public bool HasAnyCombatOverride =>
         Math.Abs(CooldownReductionPct) > 1e-6
         || Math.Abs(CooldownReductionP1Pct) > 1e-6
-        || MinCooldownFloorMs != 1000
-        || MinCooldownFloorP1Ms.HasValue
-        || MinCooldownFloorP2Ms.HasValue
+        || GetEffectiveMinCooldownFloorMs(isP2: false) != GameDefaults.OfficialMinCooldownFloorMs
+        || GetEffectiveMinCooldownFloorMs(isP2: true) != GameDefaults.OfficialMinCooldownFloorMs
         || Math.Abs(DamageAndDotMultiplier - 1.0) > 1e-6
         || Math.Abs(DamageAndDotMultiplierP1 - 1.0) > 1e-6
         || Math.Abs(DamageAndDotMultiplierP2 - 1.0) > 1e-6
@@ -244,7 +251,7 @@ public sealed class CombatModifiers
 
         double cdrPct = 0.0;
         double cdrP1 = 0.0;
-        int minCdFloor = 1000;
+        int minCdFloor = GameDefaults.OfficialMinCooldownFloorMs;
         int? minCdFloorP1 = null;
         int? minCdFloorP2 = null;
         double dmgDotMult = 1.0;
@@ -427,7 +434,7 @@ public sealed class CombatModifiers
             if (hasP1Hex)
             {
                 cdrP1 += hexP1.CooldownReductionPct;
-                if (hexP1.MinCooldownFloorMs < 1000)
+                if (hexP1.MinCooldownFloorMs is > 0 and < GameDefaults.OfficialMinCooldownFloorMs)
                     minCdFloorP1 = minCdFloorP1.HasValue ? Math.Min(minCdFloorP1.Value, hexP1.MinCooldownFloorMs) : hexP1.MinCooldownFloorMs;
                 dmgDotMultP1 *= hexP1.DamageAndDotMultiplier;
                 hpP1 *= hexP1.SelfHealthMultiplier;
@@ -457,7 +464,7 @@ public sealed class CombatModifiers
             if (hasP2Hex)
             {
                 cdrP2 += hexP2.CooldownReductionPct;
-                if (hexP2.MinCooldownFloorMs < 1000)
+                if (hexP2.MinCooldownFloorMs is > 0 and < GameDefaults.OfficialMinCooldownFloorMs)
                     minCdFloorP2 = minCdFloorP2.HasValue ? Math.Min(minCdFloorP2.Value, hexP2.MinCooldownFloorMs) : hexP2.MinCooldownFloorMs;
                 dmgDotMultP2 *= hexP2.DamageAndDotMultiplier;
                 hpP2 *= hexP2.SelfHealthMultiplier;
@@ -534,9 +541,9 @@ public sealed class CombatModifiers
         {
             CooldownReductionPct = Math.Clamp(cdrPct, 0.0, 0.80),
             CooldownReductionP1Pct = Math.Clamp(cdrP1, 0.0, 0.70),
-            MinCooldownFloorMs = Math.Clamp(minCdFloor, 200, 1000),
-            MinCooldownFloorP1Ms = minCdFloorP1.HasValue ? Math.Clamp(minCdFloorP1.Value, 200, 1000) : null,
-            MinCooldownFloorP2Ms = minCdFloorP2.HasValue ? Math.Clamp(minCdFloorP2.Value, 200, 1000) : null,
+            MinCooldownFloorMs = NormalizeFloorMs(minCdFloor),
+            MinCooldownFloorP1Ms = minCdFloorP1.HasValue && minCdFloorP1.Value > 0 ? NormalizeFloorMs(minCdFloorP1.Value) : null,
+            MinCooldownFloorP2Ms = minCdFloorP2.HasValue && minCdFloorP2.Value > 0 ? NormalizeFloorMs(minCdFloorP2.Value) : null,
             DamageAndDotMultiplier = Math.Clamp(dmgDotMult, 0.1, 20.0),
             DamageAndDotMultiplierP1 = Math.Clamp(dmgDotMultP1, 0.1, 20.0),
             DamageAndDotMultiplierP2 = Math.Clamp(dmgDotMultP2, 0.1, 20.0),

@@ -78,6 +78,18 @@ public sealed class PlayerState
     public Dictionary<string, double> AuraAdditiveMult { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, double> AuraMult { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 成环光环（左脚踩右脚）粘性步进运行态；无成环光环时保持 null 零开销。
+    /// 严禁在 CloneForCombat() 中共享引用，战斗克隆体始终拥有独立干净实例以保障多线程军师分析安全。
+    /// </summary>
+    public AuraEngine.CyclicAuraState? CyclicAuraRuntime { get; set; }
+
+    /// <summary>
+    /// 真随机目标光环粘性锁定表；无真随机光环时保持 null 零开销。
+    /// 严禁在 CloneForCombat() 中共享引用，保障多线程军师并发安全。
+    /// </summary>
+    public AuraEngine.AuraRandomLockState? RandomAuraLocks { get; set; }
+
     // 各层纯乘法因子与最近一次同步到公开 *Mult 字典的组合值镜像：
     // 既保证 AdditiveMultiply（加权初值 0.0）与 Multiply（连乘初值 1.0）彻底解耦、遍历顺序无关，
     // 又使 RunEngine/EncounterStepEngine 读取公开 HourMult/DayMult/AuraMult 时获得完整等效乘区且支持外部直写。
@@ -188,16 +200,75 @@ public sealed class PlayerState
     public bool IsEnraged => EnragedRemainingMs > 0;
     public bool IsAlive => CurrentHealth > 0;
 
-    public double GetAttributeUnscaled(string attr) => attr switch
+    private static bool IsOfficialTempoSuppression(string key, double value)
+        => double.IsFinite(value) && value <= -1e12
+           && (key.Equals("TempoGainCooldownMax", StringComparison.OrdinalIgnoreCase)
+               || key.Equals("Tempo", StringComparison.OrdinalIgnoreCase));
+
+    private static double ClampAddValue(string attr, double value)
+        => IsOfficialTempoSuppression(attr, value)
+            ? value
+            : SafeMath.ClampFinite(value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
+
+    /// <summary>
+    /// 仅返回玩家永久属性字典中的基础值（不含 Hour/Day/Combat/Aura 临时与光环层，供永久修改写回与局外快照提取使用）。
+    /// </summary>
+    public double GetPermanentAttribute(string attr)
+        => string.IsNullOrEmpty(attr) ? 0 : Attributes.GetValueOrDefault(attr, 0);
+
+    /// <summary>
+    /// 对齐官方 IPlayer.GetUnscaledAttributeValue 语义：返回玩家当前未乘以倍率缩放层（AdditiveMult / PureMult）的加法净值
+    /// （基础/实时池 + HourAdd + DayAdd + CombatAdd + AuraAdd）。
+    /// 供 TReferenceValuePlayerAttributeUnscaled（Windmill / Eat You! / Wild Bear / Shrinking Potion / Needler / Relax / In-Flight Meal 等）使用。
+    /// </summary>
+    public double GetAttributeUnscaled(string attr)
     {
-        "Enraged" => EnragedRemainingMs > 0
-            ? 1.0
-            : (CombatAdd.TryGetValue("Enraged", out var cEnr) ? cEnr : Attributes.GetValueOrDefault("Enraged", 0)),
-        "EnragedDuration" => EnragedRemainingMs > 0
-            ? EnragedRemainingMs
-            : (CombatAdd.TryGetValue("EnragedDuration", out var cDur) ? cDur : Attributes.GetValueOrDefault("EnragedDuration", 0)),
-        _ => Attributes.GetValueOrDefault(attr, 0)
-    };
+        if (string.IsNullOrEmpty(attr)) return 0;
+
+        double basePoolVal;
+        switch (attr)
+        {
+            case "Health":
+                return CurrentHealth;
+            case "Shield":
+                basePoolVal = Shield;
+                break;
+            case "Burn":
+                basePoolVal = Burn;
+                break;
+            case "Poison":
+                basePoolVal = Poison;
+                break;
+            case "Rage":
+                basePoolVal = Rage;
+                break;
+            case "Tempo":
+                basePoolVal = Tempo;
+                break;
+            case "Enraged":
+                return EnragedRemainingMs > 0
+                    ? 1.0
+                    : (CombatAdd.TryGetValue("Enraged", out var cEnr) ? cEnr : Attributes.GetValueOrDefault("Enraged", 0));
+            case "EnragedDuration":
+                return EnragedRemainingMs > 0
+                    ? EnragedRemainingMs
+                    : (CombatAdd.TryGetValue("EnragedDuration", out var cDur) ? cDur : Attributes.GetValueOrDefault("EnragedDuration", 0));
+            default:
+                basePoolVal = Attributes.GetValueOrDefault(attr, 0);
+                break;
+        }
+
+        double sum = basePoolVal
+                   + HourAdd.GetValueOrDefault(attr, 0)
+                   + DayAdd.GetValueOrDefault(attr, 0)
+                   + CombatAdd.GetValueOrDefault(attr, 0)
+                   + AuraAdd.GetValueOrDefault(attr, 0);
+
+        if (attr.Equals("HealthMax", StringComparison.OrdinalIgnoreCase))
+            return SafeMath.ClampFinite(sum, 0.0, SafeMath.DefaultCombatMax, 0.0);
+
+        return ClampAddValue(attr, sum);
+    }
 
     private static (double Additive, double Pure) GetLayerMultipliers(
         string attr,
@@ -460,15 +531,15 @@ public sealed class PlayerState
 
         if (target == DurationTarget.Permanent)
         {
-            double cur = GetAttributeUnscaled(attr);
-            double next = operation switch
+            double cur = GetPermanentAttribute(attr);
+            double next = ClampAddValue(attr, operation switch
             {
                 "Subtract" => cur - value,
                 "Multiply" => cur * value,
                 "AdditiveMultiply" => cur * (1.0 + value),
                 "Set" => value,
                 _ => cur + value
-            };
+            });
 
             Attributes[attr] = next;
             if (attr.Equals("HealthMax", StringComparison.OrdinalIgnoreCase))
@@ -572,7 +643,7 @@ public sealed class PlayerState
                 break;
             }
             case "Subtract":
-                addDict[attr] = addDict.GetValueOrDefault(attr, 0) - value;
+                addDict[attr] = ClampAddValue(attr, addDict.GetValueOrDefault(attr, 0) - value);
                 break;
             case "Multiply":
                 if (!hasActiveTimedForAttr)
@@ -604,7 +675,7 @@ public sealed class PlayerState
                 break;
             }
             default:
-                addDict[attr] = addDict.GetValueOrDefault(attr, 0) + value;
+                addDict[attr] = ClampAddValue(attr, addDict.GetValueOrDefault(attr, 0) + value);
                 break;
         }
         if (hasActiveTimedForAttr)
@@ -644,11 +715,6 @@ public sealed class PlayerState
     /// </summary>
     public void SanitizeAllAttributeLayers()
     {
-        static bool IsOfficialTempoSuppression(string key, double value)
-            => double.IsFinite(value) && value <= -1e12
-               && (key.Equals("TempoGainCooldownMax", StringComparison.OrdinalIgnoreCase)
-                   || key.Equals("Tempo", StringComparison.OrdinalIgnoreCase));
-
         static void CleanAddDict(Dictionary<string, double> dict, bool isBaseAttributes)
         {
             if (dict.Count == 0) return;
@@ -843,6 +909,7 @@ public sealed class PlayerState
             }
         }
 
+        add = ClampAddValue(attr, add);
         if (Math.Abs(add) < 1e-9) CombatAdd.Remove(attr); else CombatAdd[attr] = add;
         if (Math.Abs(addMult) < 1e-9) CombatAdditiveMult.Remove(attr); else CombatAdditiveMult[attr] = addMult;
         if (Math.Abs(pureMult - 1.0) < 1e-9) _combatPureMult.Remove(attr); else _combatPureMult[attr] = pureMult;
@@ -936,6 +1003,72 @@ public sealed class PlayerState
         }
     }
 
+    /// <summary>
+    /// 成环光环（左脚踩右脚）玩家属性上限钳制：仅限制成环光环叠加后的数值不超过 <c>Math.Max(cap, nonCyclicValue)</c>，
+    /// 绝不倒扣原本非环基线已高于 cap 的合法数值（例如无尽模式百万级 MaxHealth）。
+    /// </summary>
+    internal bool ClampAuraContributionToCap(string attr, double nonCyclicValue, double cap)
+    {
+        attr = NormalizeAttributeName(attr);
+        if (string.IsNullOrEmpty(attr) || !double.IsFinite(cap) || cap <= 0)
+            return false;
+
+        double safeNonCyclic = double.IsFinite(nonCyclicValue) ? nonCyclicValue : 0.0;
+        double effectiveCap = Math.Max(cap, safeNonCyclic);
+        double cur = GetAttribute(attr);
+        if (!double.IsFinite(cur) || cur <= effectiveCap + 1e-9)
+            return false;
+
+        // 优先缩减 AuraAdd，避免误伤其他层；若仍超标再缩放 Aura 纯乘区
+        if (AuraAdd.TryGetValue(attr, out double curAuraAdd) && curAuraAdd > 0)
+        {
+            // 用 (cur - nonCyclic) 与 AuraAdd 的线性敏感度估算减量，并循环最多 2 次精确收敛
+            double totalMult = Math.Max(1e-9, GetEffectiveTotalMultForAuraClamp(attr));
+            double reduce = Math.Min(curAuraAdd, (cur - effectiveCap) / totalMult);
+            double nextAdd = curAuraAdd - reduce;
+            if (Math.Abs(nextAdd) < 1e-9) AuraAdd.Remove(attr);
+            else AuraAdd[attr] = nextAdd;
+            cur = GetAttribute(attr);
+        }
+
+        if (cur > effectiveCap + 1e-9 && cur > 0)
+        {
+            SeedPureMultIfExternallySet(attr, AuraAdditiveMult, _auraPureMult, _auraSyncedMult, AuraMult);
+            double scale = effectiveCap / cur;
+            double curPure = _auraPureMult.GetValueOrDefault(attr, 1.0);
+            if (curPure > 1.0 + 1e-9 || AuraAdditiveMult.GetValueOrDefault(attr, 0.0) > 1e-9)
+            {
+                _auraPureMult[attr] = Math.Max(0.0, curPure * scale);
+                SyncLayerExposedMult(attr, AuraAdditiveMult, _auraPureMult, _auraSyncedMult, AuraMult, 0);
+            }
+        }
+
+        return true;
+    }
+
+    private double GetEffectiveTotalMultForAuraClamp(string attr)
+    {
+        double totalAddMult = 0.0;
+        if (HourAdditiveMult.TryGetValue(attr, out var ham)) totalAddMult += ham;
+        if (DayAdditiveMult.TryGetValue(attr, out var dam)) totalAddMult += dam;
+        if (CombatAdditiveMult.TryGetValue(attr, out var cam)) totalAddMult += cam;
+        if (AuraAdditiveMult.TryGetValue(attr, out var aam)) totalAddMult += aam;
+        double additiveFactor = Math.Max(0.0, 1.0 + totalAddMult);
+
+        if (CombatZeroMultCount.GetValueOrDefault(attr, 0) > 0)
+            return 0.0;
+
+        double pureMult = 1.0;
+        if (_hourPureMult.TryGetValue(attr, out var hpm)) pureMult *= hpm;
+        if (_dayPureMult.TryGetValue(attr, out var dpm)) pureMult *= dpm;
+        if (_combatPureMult.TryGetValue(attr, out var cpm)) pureMult *= cpm;
+        if (_auraPureMult.TryGetValue(attr, out var apm)) pureMult *= apm;
+        return additiveFactor * pureMult;
+    }
+
+    internal double GetAuraPureMult(string attr)
+        => _auraPureMult.GetValueOrDefault(NormalizeAttributeName(attr), 1.0);
+
     public void ClearAuraModifiers()
     {
         AuraAdd.Clear();
@@ -952,6 +1085,7 @@ public sealed class PlayerState
         HourMult.Clear();
         _hourPureMult.Clear();
         _hourSyncedMult.Clear();
+        CyclicAuraRuntime?.Reset();
         foreach (var c in EnumerateAllOwnedCards())
             c.ClearEndOfHourModifiers();
         CurrentHealth = Math.Min(CurrentHealth, HealthMax);
@@ -970,6 +1104,8 @@ public sealed class PlayerState
         HourMult.Clear();
         _hourPureMult.Clear();
         _hourSyncedMult.Clear();
+        CyclicAuraRuntime?.Reset();
+        RandomAuraLocks?.Clear();
         foreach (var c in EnumerateAllOwnedCards())
             c.ClearEndOfDayModifiers();
         CurrentHealth = Math.Min(CurrentHealth, HealthMax);
@@ -988,6 +1124,9 @@ public sealed class PlayerState
         _combatBasePureMult.Clear();
         _combatBaseZeroMultCount.Clear();
         _activeTimedCombatModifiers.Clear();
+        // 战前重置瞬态成环步进与随机光环锁定，保证每次战斗副本从干净确定性基线起步且零跨场残留
+        CyclicAuraRuntime = null;
+        RandomAuraLocks = null;
         CurrentHealth = HealthMax;
         Shield = Math.Max(0, InitialCombatShield);
         Burn = Math.Max(0, InitialCombatBurn);

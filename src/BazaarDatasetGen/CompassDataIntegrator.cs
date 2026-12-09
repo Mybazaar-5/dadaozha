@@ -853,7 +853,7 @@ public static class CompassDataIntegrator
         foreach (var c in ps.Hand.Cards) c.ClearAuraModifiers();
         foreach (var s in ps.Skills) s.ClearAuraModifiers();
 
-        int unscaledHp = (int)Math.Round(ps.GetAttributeUnscaled("HealthMax"));
+        int unscaledHp = (int)Math.Round(ps.GetPermanentAttribute("HealthMax"));
         int healthMax = Math.Max(200, unscaledHp > 0 ? unscaledHp : ps.HealthMax);
 
         var snap = new PvpBoardSnapshot
@@ -920,7 +920,7 @@ public static class CompassDataIntegrator
 
         foreach (var attr in keys)
         {
-            double unscaled = card.GetAttributeUnscaled(attr);
+            double unscaled = card.GetPermanentAttributeBase(attr);
             if (card.PermanentMult.TryGetValue(attr, out var mult) && Math.Abs(mult - 1.0) > 1e-6)
                 unscaled *= mult;
             result[attr] = Math.Round(unscaled, 4);

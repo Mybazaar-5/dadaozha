@@ -54,6 +54,127 @@ public static class LobbyMemberRulesSummaryFormatter
 }
 
 /// <summary>
+/// 零 Unity UI 依赖的侧边浮窗贴边收纳几何与状态转换纯 .NET 内核：
+/// 统一约束不同分辨率/缩放下的安全纵向范围、2D 自由拖动吸边、推边收纳/划出展开手势与半隐透明度，便于纯 .NET 单测验证。
+/// </summary>
+public static class HudEdgeDockMath
+{
+    public const float TuckedWidth = 18f;
+    public const float TuckedHeight = 76f;
+    public const float TuckedEdgeMargin = 0f;
+    public const float ExpandedEdgeMargin = 6f;
+    public const float TopSafeMargin = 76f;
+    public const float BottomSafeMargin = 52f;
+    public const float ShareButtonReserveHeight = 34f;
+    public const float IdleTuckedAlpha = 0.42f;
+    public const float IdleExpandedAlpha = 0.95f;
+    public const float ActiveAlpha = 0.98f;
+    public const float AutoTuckIdleSeconds = 6.0f;
+    public const float DragStartThresholdPx = 6f;
+    public const float PullOutExpandDistance = 42f;
+    public const float EdgePushTuckThreshold = 26f;
+    public const float EdgePushOverscrollPx = 44f;
+    public const float EdgePushStrongOutwardDelta = 48f;
+    public const float SnapAnimDurationSeconds = 0.16f;
+
+    public static (float MinY, float MaxY) ComputeSafeYRange(float safeHeight, float widgetHeight, float extraBottomReserve = 0f)
+    {
+        float effectiveH = safeHeight > 200f ? safeHeight : 1080f;
+        float halfSafeH = effectiveH * 0.5f;
+        float halfWidgetH = Math.Max(20f, widgetHeight * 0.5f);
+        float maxY = halfSafeH - TopSafeMargin - halfWidgetH;
+        float minY = -halfSafeH + BottomSafeMargin + Math.Max(0f, extraBottomReserve) + halfWidgetH;
+        if (minY > maxY)
+        {
+            float mid = (minY + maxY) * 0.5f;
+            return (mid, mid);
+        }
+        return (minY, maxY);
+    }
+
+    public static float ClampOffsetY(float offsetY, float safeHeight, float widgetHeight, float extraBottomReserve = 0f)
+    {
+        if (float.IsNaN(offsetY) || float.IsInfinity(offsetY)) offsetY = 60f;
+        var (minY, maxY) = ComputeSafeYRange(safeHeight, widgetHeight, extraBottomReserve);
+        if (offsetY < minY) return minY;
+        if (offsetY > maxY) return maxY;
+        return offsetY;
+    }
+
+    /// <summary>
+    /// 解析 2D 拖动松手后的最终停靠边、收纳态与安全 Y 偏移：
+    /// - 中心 X 小于 0 自动吸附左侧，大于等于 0 自动吸附右侧；
+    /// - 展开态向贴靠边缘推进（指针距边 &lt;= 22px，或同侧外推 &gt;= 28px 且距边 &lt;= 38px）自动收纳为极窄耳标；
+    /// - 收纳态向屏幕内划出 &gt;= 42px（同侧且指针距边 &gt;= 36px）自动展开卡片；跨屏拖到对侧保持收纳态贴对侧边。
+    /// </summary>
+    public static (bool NextDockLeft, bool NextCollapsed, float NextOffsetY) ResolveDragRelease(
+        float safeWidth,
+        float safeHeight,
+        float widgetHeight,
+        bool startDockLeft,
+        bool startCollapsed,
+        float centerLocalX,
+        float pointerLocalX,
+        float pointerDeltaX,
+        float rawOffsetY,
+        float extraBottomReserve = 0f)
+    {
+        float effectiveW = safeWidth > 200f ? safeWidth : 1920f;
+        float halfW = effectiveW * 0.5f;
+        bool nextDockLeft = centerLocalX < 0f;
+        float distFromSnappedEdge = nextDockLeft
+            ? (pointerLocalX - (-halfW))
+            : (halfW - pointerLocalX);
+
+        bool nextCollapsed;
+        if (startCollapsed)
+        {
+            float inwardDelta = startDockLeft ? pointerDeltaX : -pointerDeltaX;
+            bool pulledOutOnSameSide = (nextDockLeft == startDockLeft)
+                && inwardDelta >= PullOutExpandDistance
+                && distFromSnappedEdge >= 36f;
+            nextCollapsed = !pulledOutOnSameSide;
+        }
+        else
+        {
+            float outwardDelta = startDockLeft ? -pointerDeltaX : pointerDeltaX;
+            bool pushedToEdge = distFromSnappedEdge <= EdgePushTuckThreshold
+                || (nextDockLeft == startDockLeft && outwardDelta >= EdgePushStrongOutwardDelta)
+                || (nextDockLeft == startDockLeft && outwardDelta >= 24f && distFromSnappedEdge <= 96f);
+            nextCollapsed = pushedToEdge;
+        }
+
+        float targetH = nextCollapsed ? TuckedHeight : Math.Max(TuckedHeight, widgetHeight);
+        float targetBottomReserve = nextCollapsed ? 0f : extraBottomReserve;
+        float clampedY = ClampOffsetY(rawOffsetY, safeHeight, targetH, targetBottomReserve);
+        return (nextDockLeft, nextCollapsed, clampedY);
+    }
+
+    public static float ComputeTargetAlpha(bool collapsed, bool hovered, bool dragging)
+    {
+        if (dragging || hovered) return ActiveAlpha;
+        return collapsed ? IdleTuckedAlpha : IdleExpandedAlpha;
+    }
+
+    public static float ComputeSnapStartX(float safeWidth, float nextWidgetWidth, bool nextDockLeft, float centerLocalX)
+    {
+        float effectiveW = safeWidth > 200f ? safeWidth : 1920f;
+        float halfW = effectiveW * 0.5f;
+        float maxTravel = Math.Max(0f, effectiveW - nextWidgetWidth);
+        if (nextDockLeft)
+        {
+            float raw = halfW + centerLocalX - nextWidgetWidth * 0.5f;
+            return Math.Max(0f, Math.Min(maxTravel, raw));
+        }
+        else
+        {
+            float raw = centerLocalX + nextWidgetWidth * 0.5f - halfW;
+            return Math.Min(0f, Math.Max(-maxTravel, raw));
+        }
+    }
+}
+
+/// <summary>
 /// CustomGameplayUI 原生 uGUI 界面装配与零每帧开销刷新逻辑：
 /// - 全部控件基于 UnityEngine.UI + TextMeshProUGUI 构建；
 /// - 弹窗闭合时 _modalPanelRoot.SetActive(false)，不触发任何布局、字符串拼接或 GC；
@@ -200,12 +321,13 @@ internal sealed partial class CustomGameplayUI
     private static readonly Color ColRuleVanillaTitle = new(0.80f, 0.86f, 0.90f, 1f);
     private static readonly Color ColRuleVanillaSub = new(0.64f, 0.70f, 0.76f, 1f);
 
-    // ── HUD 常驻轻量组件（侧边贴边停靠设置浮窗：主菜单 / 局内收起耳标 + 战斗倍速芯片） ──
+    // ── HUD 常驻轻量组件（侧边贴边停靠设置浮窗：极窄半露收纳耳标 / 展开规则卡 + 战斗倍速芯片） ──
     private NativeUguiFactory.ButtonHandle _menuRulePillBtn;
     private Image _pillStatusDot;
     private TextMeshProUGUI _pillSubText;
     private NativeUguiFactory.ButtonHandle _menuToggleCollapseBtn;
     private NativeUguiFactory.ButtonHandle _menuSideBtn;
+    private CanvasGroup _menuDockCanvasGroup;
     private HudEdgeDragBehavior _menuDockDrag;
 
     private NativeUguiFactory.ButtonHandle _menuShareBtn;   // 主菜单展开态侧边卡下方：「分享码」（导入朋友的 / 分享自己的）
@@ -220,37 +342,155 @@ internal sealed partial class CustomGameplayUI
     private TextMeshProUGUI _inRunBadgeSubText;
     private NativeUguiFactory.ButtonHandle _inRunToggleCollapseBtn;
     private NativeUguiFactory.ButtonHandle _inRunSideBtn;
+    private CanvasGroup _inRunDockCanvasGroup;
     private HudEdgeDragBehavior _inRunDockDrag;
+    private NativeUguiFactory.ButtonHandle _btnModalDockToggle;
 
-    private sealed class HudEdgeDragBehavior : MonoBehaviour, IBeginDragHandler, IDragHandler, IEndDragHandler
+    // 侧边浮窗贴边收纳动态交互态（悬停高亮 / 空闲自动半隐贴边 / 松手平滑吸边动画）
+    private static BepInEx.Configuration.ConfigEntry<bool> _hudDockAutoTuckIdleEntry;
+    private static bool _hudDockAutoTuckIdleBound;
+    private static bool _hudDockAutoTuckIdleFallback = true;
+    private bool _menuIdleAutoTucked;
+    private bool _inRunIdleAutoTucked;
+    private float _dockLastInteractTime;
+    private bool _menuShareHovered;
+    private bool _inRunShareHovered;
+    private bool _dockSnapAnimActive;
+    private RectTransform _dockSnapAnimRt;
+    private bool _dockSnapAnimIsInRun;
+    private bool _dockSnapAnimDockLeft;
+    private float _dockSnapAnimStartTime;
+    private float _dockSnapAnimStartX;
+    private float _dockSnapAnimTargetX;
+
+    private sealed class HudDockHoverProxy : MonoBehaviour, IPointerEnterHandler, IPointerExitHandler
     {
-        private float _startPointerY;
-        private float _startOffsetY;
-        private bool _dragging;
-        internal float LastDragEndTime = -10f;
-        internal Func<float> GetCurrentOffsetY;
-        internal Action<float, bool> OnOffsetChanged;
+        internal Action<bool> OnHoverChanged;
+        public void OnPointerEnter(PointerEventData eventData) => OnHoverChanged?.Invoke(true);
+        public void OnPointerExit(PointerEventData eventData) => OnHoverChanged?.Invoke(false);
+        private void OnDisable() => OnHoverChanged?.Invoke(false);
+    }
 
+    private sealed class HudEdgeDragBehavior : MonoBehaviour,
+        IBeginDragHandler, IDragHandler, IEndDragHandler,
+        IPointerEnterHandler, IPointerExitHandler, IPointerClickHandler
+    {
+        private Vector2 _startPointerScreen;
+        private Vector2 _startPointerLocal;
+        private Vector2 _startAnchoredPos;
+        private bool _startDockLeft;
+        private bool _startCollapsed;
+        private bool _dragging;
+        private bool _hovered;
+        internal float LastDragEndTime = -10f;
+        internal RectTransform SafeViewportRoot;
+        internal Func<bool> GetStartDockLeft;
+        internal Func<bool> GetStartCollapsed;
+        internal Action OnDragStarted;
+        internal Action<Vector2, float> OnDragMoved;
+        internal Action<float, float, float, float, bool, bool> OnDragFinished;
+        internal Action OnRightClickToggle;
+        internal Action<bool> OnHoverChanged;
+
+        internal bool IsDragging => _dragging;
+        internal bool IsHovered => _hovered;
         internal bool WasRecentlyDragged() => _dragging || (Time.unscaledTime - LastDragEndTime) < 0.16f;
+
+        private void OnDisable()
+        {
+            bool wasHovered = _hovered;
+            _dragging = false;
+            _hovered = false;
+            if (wasHovered) OnHoverChanged?.Invoke(false);
+        }
+
+        public void OnPointerEnter(PointerEventData eventData)
+        {
+            _hovered = true;
+            OnHoverChanged?.Invoke(true);
+        }
+
+        public void OnPointerExit(PointerEventData eventData)
+        {
+            _hovered = false;
+            OnHoverChanged?.Invoke(false);
+        }
+
+        public void OnPointerClick(PointerEventData eventData)
+        {
+            if (eventData == null) return;
+            if (eventData.button == PointerEventData.InputButton.Right && !WasRecentlyDragged())
+            {
+                OnRightClickToggle?.Invoke();
+            }
+        }
 
         public void OnBeginDrag(PointerEventData eventData)
         {
             if (eventData == null) return;
-            _startPointerY = eventData.position.y;
-            _startOffsetY = GetCurrentOffsetY != null ? GetCurrentOffsetY() : 60f;
+            var rt = transform as RectTransform;
+            _startPointerScreen = eventData.position;
+            _startAnchoredPos = rt != null ? rt.anchoredPosition : Vector2.zero;
+            _startDockLeft = GetStartDockLeft != null && GetStartDockLeft();
+            _startCollapsed = GetStartCollapsed != null && GetStartCollapsed();
+            if (SafeViewportRoot != null)
+            {
+                RectTransformUtility.ScreenPointToLocalPointInRectangle(
+                    SafeViewportRoot, eventData.position, eventData.pressEventCamera, out _startPointerLocal);
+            }
+            else
+            {
+                _startPointerLocal = eventData.position;
+            }
             _dragging = false;
         }
 
         public void OnDrag(PointerEventData eventData)
         {
             if (eventData == null) return;
-            float dyScreen = eventData.position.y - _startPointerY;
-            if (!_dragging && Mathf.Abs(dyScreen) < 6f) return;
-            _dragging = true;
-            var canvas = GetComponentInParent<Canvas>();
-            float scale = canvas != null && canvas.scaleFactor > 0.01f ? canvas.scaleFactor : 1f;
-            float nextY = Mathf.Clamp(_startOffsetY + (dyScreen / scale), -260f, 260f);
-            OnOffsetChanged?.Invoke(nextY, false);
+            var rt = transform as RectTransform;
+            if (rt == null) return;
+
+            Vector2 screenDelta = eventData.position - _startPointerScreen;
+            if (!_dragging)
+            {
+                if (screenDelta.sqrMagnitude < HudEdgeDockMath.DragStartThresholdPx * HudEdgeDockMath.DragStartThresholdPx)
+                    return;
+                _dragging = true;
+                OnDragStarted?.Invoke();
+            }
+
+            Vector2 localDelta;
+            if (SafeViewportRoot != null && RectTransformUtility.ScreenPointToLocalPointInRectangle(
+                SafeViewportRoot, eventData.position, eventData.pressEventCamera, out var curLocal))
+            {
+                localDelta = curLocal - _startPointerLocal;
+            }
+            else
+            {
+                var canvas = GetComponentInParent<Canvas>();
+                float scale = canvas != null && canvas.scaleFactor > 0.01f ? canvas.scaleFactor : 1f;
+                localDelta = screenDelta / scale;
+            }
+
+            float safeW = SafeViewportRoot != null && SafeViewportRoot.rect.width > 200f ? SafeViewportRoot.rect.width : 1920f;
+            float safeH = SafeViewportRoot != null && SafeViewportRoot.rect.height > 200f ? SafeViewportRoot.rect.height : 1080f;
+            float w = Mathf.Max(HudEdgeDockMath.TuckedWidth, rt.sizeDelta.x);
+            float h = Mathf.Max(HudEdgeDockMath.TuckedHeight, rt.sizeDelta.y);
+            float maxTravelX = Mathf.Max(0f, safeW - w);
+            float overscroll = _startCollapsed ? 0f : HudEdgeDockMath.EdgePushOverscrollPx;
+
+            float nextX = _startAnchoredPos.x + localDelta.x;
+            nextX = _startDockLeft
+                ? Mathf.Clamp(nextX, -overscroll, maxTravelX + overscroll)
+                : Mathf.Clamp(nextX, -maxTravelX - overscroll, overscroll);
+            float nextY = HudEdgeDockMath.ClampOffsetY(_startAnchoredPos.y + localDelta.y, safeH, h);
+
+            float centerLocalX = _startDockLeft
+                ? (-safeW * 0.5f + nextX + w * 0.5f)
+                : (safeW * 0.5f + nextX - w * 0.5f);
+
+            OnDragMoved?.Invoke(new Vector2(nextX, nextY), centerLocalX);
         }
 
         public void OnEndDrag(PointerEventData eventData)
@@ -258,11 +498,23 @@ internal sealed partial class CustomGameplayUI
             if (!_dragging) return;
             _dragging = false;
             LastDragEndTime = Time.unscaledTime;
-            float dyScreen = eventData != null ? (eventData.position.y - _startPointerY) : 0f;
-            var canvas = GetComponentInParent<Canvas>();
-            float scale = canvas != null && canvas.scaleFactor > 0.01f ? canvas.scaleFactor : 1f;
-            float finalY = Mathf.Clamp(_startOffsetY + (dyScreen / scale), -260f, 260f);
-            OnOffsetChanged?.Invoke(finalY, true);
+
+            var rt = transform as RectTransform;
+            float safeW = SafeViewportRoot != null && SafeViewportRoot.rect.width > 200f ? SafeViewportRoot.rect.width : 1920f;
+            float w = rt != null ? Mathf.Max(HudEdgeDockMath.TuckedWidth, rt.sizeDelta.x) : HudEdgeDockMath.TuckedWidth;
+            Vector2 curPos = rt != null ? rt.anchoredPosition : _startAnchoredPos;
+            float centerLocalX = _startDockLeft
+                ? (-safeW * 0.5f + curPos.x + w * 0.5f)
+                : (safeW * 0.5f + curPos.x - w * 0.5f);
+
+            Vector2 endLocal = _startPointerLocal;
+            if (eventData != null && SafeViewportRoot != null)
+            {
+                RectTransformUtility.ScreenPointToLocalPointInRectangle(
+                    SafeViewportRoot, eventData.position, eventData.pressEventCamera, out endLocal);
+            }
+            float pointerDeltaX = endLocal.x - _startPointerLocal.x;
+            OnDragFinished?.Invoke(centerLocalX, endLocal.x, pointerDeltaX, curPos.y, _startDockLeft, _startCollapsed);
         }
     }
 
@@ -383,10 +635,11 @@ internal sealed partial class CustomGameplayUI
         var safeGo = new GameObject("SafeViewportRoot", typeof(RectTransform));
         safeGo.transform.SetParent(_hudCanvas.transform, worldPositionStays: false);
         _safeViewportRoot = (RectTransform)safeGo.transform;
+        _safeViewportRoot.pivot = new Vector2(0.5f, 0.5f);
         NativeUguiFactory.StretchFill(_safeViewportRoot);
         UpdateSafeViewportRootIfNeeded(force: true);
 
-        // 1. 主菜单 / 英雄选择页 / 卡牌图鉴 侧边贴边停靠设置浮窗（贴屏幕右侧/左侧中段，绝不压住中央与顶栏卡牌/货币）
+        // 1. 主菜单 / 英雄选择页 / 卡牌图鉴 侧边贴边停靠设置浮窗（贴屏幕右侧/左侧中段，支持极窄贴边耳标与 2D 拖动吸边）
         _menuRulePillBtn = _ui.CreateButton(
             "MenuRuleStatusPill",
             _safeViewportRoot,
@@ -408,9 +661,17 @@ internal sealed partial class CustomGameplayUI
         pillRt.pivot = new Vector2(1f, 0.5f);
         pillRt.anchoredPosition = new Vector2(-6f, 60f);
         pillRt.sizeDelta = new Vector2(264f, 88f);
+        _menuDockCanvasGroup = _menuRulePillBtn.Root.AddComponent<CanvasGroup>();
+        _menuDockCanvasGroup.alpha = HudEdgeDockMath.ActiveAlpha;
         _menuDockDrag = _menuRulePillBtn.Root.AddComponent<HudEdgeDragBehavior>();
-        _menuDockDrag.GetCurrentOffsetY = GetHudDockOffsetY;
-        _menuDockDrag.OnOffsetChanged = OnHudDockOffsetDragged;
+        _menuDockDrag.SafeViewportRoot = _safeViewportRoot;
+        _menuDockDrag.GetStartDockLeft = IsHudDockedLeft;
+        _menuDockDrag.GetStartCollapsed = () => IsEffectiveHudDockCollapsed(isInRun: false);
+        _menuDockDrag.OnDragStarted = () => OnHudDockDragStarted(isInRun: false);
+        _menuDockDrag.OnDragMoved = (pos, _) => OnHudDockDragged2D(isInRun: false, pos);
+        _menuDockDrag.OnDragFinished = (cx, px, dx, y, sLeft, sCol) => OnHudDockDragFinished(isInRun: false, cx, px, dx, y, sLeft, sCol);
+        _menuDockDrag.OnRightClickToggle = () => ToggleHudDockCollapsed(isInRun: false);
+        _menuDockDrag.OnHoverChanged = h => OnHudDockHoverChanged(isInRun: false, h);
 
         // 左侧双态圆灯
         var pillDotGo = new GameObject("StatusDot", typeof(RectTransform));
@@ -510,11 +771,19 @@ internal sealed partial class CustomGameplayUI
         _inRunBadgeRt.anchorMin = new Vector2(1f, 0.5f);
         _inRunBadgeRt.anchorMax = new Vector2(1f, 0.5f);
         _inRunBadgeRt.pivot = new Vector2(1f, 0.5f);
-        _inRunBadgeRt.anchoredPosition = new Vector2(-6f, 60f);
-        _inRunBadgeRt.sizeDelta = new Vector2(44f, 112f);
+        _inRunBadgeRt.anchoredPosition = new Vector2(0f, 60f);
+        _inRunBadgeRt.sizeDelta = new Vector2(HudEdgeDockMath.TuckedWidth, HudEdgeDockMath.TuckedHeight);
+        _inRunDockCanvasGroup = _inRunBadgeGo.AddComponent<CanvasGroup>();
+        _inRunDockCanvasGroup.alpha = HudEdgeDockMath.IdleTuckedAlpha;
         _inRunDockDrag = _inRunBadgeGo.AddComponent<HudEdgeDragBehavior>();
-        _inRunDockDrag.GetCurrentOffsetY = GetHudDockOffsetY;
-        _inRunDockDrag.OnOffsetChanged = OnHudDockOffsetDragged;
+        _inRunDockDrag.SafeViewportRoot = _safeViewportRoot;
+        _inRunDockDrag.GetStartDockLeft = IsHudDockedLeft;
+        _inRunDockDrag.GetStartCollapsed = () => IsEffectiveHudDockCollapsed(isInRun: true);
+        _inRunDockDrag.OnDragStarted = () => OnHudDockDragStarted(isInRun: true);
+        _inRunDockDrag.OnDragMoved = (pos, _) => OnHudDockDragged2D(isInRun: true, pos);
+        _inRunDockDrag.OnDragFinished = (cx, px, dx, y, sLeft, sCol) => OnHudDockDragFinished(isInRun: true, cx, px, dx, y, sLeft, sCol);
+        _inRunDockDrag.OnRightClickToggle = () => ToggleHudDockCollapsed(isInRun: true);
+        _inRunDockDrag.OnHoverChanged = h => OnHudDockHoverChanged(isInRun: true, h);
 
         var ibDotGo = new GameObject("Dot", typeof(RectTransform));
         ibDotGo.transform.SetParent(_inRunBadgeGo.transform, worldPositionStays: false);
@@ -629,6 +898,12 @@ internal sealed partial class CustomGameplayUI
         msRt.anchorMax = new Vector2(1f, 0.5f);
         msRt.pivot = new Vector2(1f, 1f);
         msRt.sizeDelta = new Vector2(170f, 28f);
+        var menuShareHover = _menuShareBtn.Root.AddComponent<HudDockHoverProxy>();
+        menuShareHover.OnHoverChanged = h =>
+        {
+            _menuShareHovered = h;
+            if (h) _dockLastInteractTime = Time.unscaledTime;
+        };
         _menuShareBtn.Root.SetActive(false);
 
         // 局内「分享这局」：仅在侧边卡展开且非战斗/非锦标赛时紧贴侧边卡下方显示（默认收起态隐藏，绝不悬在卡牌上方）
@@ -651,6 +926,12 @@ internal sealed partial class CustomGameplayUI
         isRt.anchorMax = new Vector2(1f, 0.5f);
         isRt.pivot = new Vector2(1f, 1f);
         isRt.sizeDelta = new Vector2(104f, 26f);
+        var inRunShareHover = _inRunShareBtn.Root.AddComponent<HudDockHoverProxy>();
+        inRunShareHover.OnHoverChanged = h =>
+        {
+            _inRunShareHovered = h;
+            if (h) _dockLastInteractTime = Time.unscaledTime;
+        };
         _inRunShareBtn.Root.SetActive(false);
 
         // 3. 战斗界面右上角轻量倍速切换小芯片（规则浮窗移到侧边后，倍速条直接上移贴顶栏齿轮旁，不压卡牌）
@@ -1013,6 +1294,21 @@ internal sealed partial class CustomGameplayUI
         var spacer = new GameObject("Spacer", typeof(RectTransform));
         spacer.transform.SetParent(row.transform, worldPositionStays: false);
         NativeUguiFactory.SetLayout(spacer, flexW: 1f);
+
+        _btnModalDockToggle = _ui.CreateButton(
+            "BtnModalDockToggle",
+            row.transform,
+            "浮窗：贴边收纳",
+            12.5f,
+            NativeUguiFactory.ColBtnNormal,
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColGold,
+            OnModalDockToggleClicked,
+            borderColor: NativeUguiFactory.ColGoldDim,
+            fontStyle: FontStyles.Bold,
+            padH: 8,
+            padV: 2);
+        NativeUguiFactory.SetLayout(_btnModalDockToggle.Root, minW: 112f, prefW: 122f, minH: 34f, prefH: 36f);
 
         _btnRefreshCatalog = _ui.CreateButton(
             "BtnRefresh",
@@ -2584,6 +2880,20 @@ internal sealed partial class CustomGameplayUI
         return 1920f;
     }
 
+    private float ResolveSafeViewportCanvasHeight()
+    {
+        if (_safeViewportRoot != null && _safeViewportRoot.rect.height > 200f)
+        {
+            return _safeViewportRoot.rect.height;
+        }
+        if (_hudCanvas != null)
+        {
+            var crt = (RectTransform)_hudCanvas.transform;
+            if (crt.rect.height > 200f) return crt.rect.height;
+        }
+        return 1080f;
+    }
+
     private bool HasCircleIndicatorGlyphs()
     {
         if (_cachedCircleGlyphsSupported.HasValue && _ui.HasVerifiedChineseFont)
@@ -2688,7 +2998,9 @@ internal sealed partial class CustomGameplayUI
         bool inRun = !inMainMenu && GameInspector.IsActiveInRunState(activeScene, GameInspector.GetAppStateName());
         bool hasGlyphs = HasCircleIndicatorGlyphs();
         float safeW = ResolveSafeViewportCanvasWidth();
+        float safeH = ResolveSafeViewportCanvasHeight();
         int safeWidthBucket = Mathf.RoundToInt(safeW);
+        int safeHeightBucket = Mathf.RoundToInt(safeH);
 
         if (inRun)
         {
@@ -2736,26 +3048,28 @@ internal sealed partial class CustomGameplayUI
         }
 
         bool dockLeft = IsHudDockedLeft();
-        bool menuCollapsed = IsHudDockCollapsed(isInRun: false);
-        bool inRunCollapsed = IsHudDockCollapsed(isInRun: true);
+        bool menuCollapsed = IsEffectiveHudDockCollapsed(isInRun: false);
+        bool inRunCollapsed = IsEffectiveHudDockCollapsed(isInRun: true);
+        bool menuDragging = _menuDockDrag != null && _menuDockDrag.IsDragging;
+        bool inRunDragging = _inRunDockDrag != null && _inRunDockDrag.IsDragging;
         float dockOffsetY = GetHudDockOffsetY();
         int dockOffsetYBucket = Mathf.RoundToInt(dockOffsetY);
 
         bool tourneyContext = showPill && IsTournamentUiContext();
-        if (showPill)
+        bool showMenuShare = showPill && !tourneyContext && !menuCollapsed && !menuDragging;
+        if (showPill && !menuDragging)
         {
             var targetRules = ResolveHudDisplayRules(tourneyContext);
             var sum = SummarizeRules(targetRules, tourneyContext);
-            string key = $"{tourneyContext}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{_isOpen}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{dockLeft}|{menuCollapsed}|{dockOffsetYBucket}";
+            string key = $"{tourneyContext}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{_isOpen}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{safeHeightBucket}|{dockLeft}|{menuCollapsed}|{dockOffsetYBucket}|{showMenuShare}";
             if (force || !string.Equals(_lastPillKey, key, StringComparison.Ordinal))
             {
                 _lastPillKey = key;
-                ApplyDualStatePillVisuals(sum, tourneyContext, hasGlyphs, safeW, dockLeft, menuCollapsed, dockOffsetY);
+                ApplyDualStatePillVisuals(sum, tourneyContext, hasGlyphs, safeW, safeH, dockLeft, menuCollapsed, dockOffsetY, showMenuShare);
             }
         }
 
-        // 1b. 主菜单「分享码」按钮：仅在侧边卡展开时紧贴侧边卡正下方显示（收起或锦标赛大厅时隐藏）
-        bool showMenuShare = showPill && !tourneyContext && !menuCollapsed;
+        // 1b. 主菜单「分享码」按钮：仅在侧边卡展开且未拖动时紧贴侧边卡正下方显示（收起或锦标赛大厅时隐藏）
         if (_menuShareBtn != null)
         {
             if (_menuShareBtn.Root.activeSelf != showMenuShare) _menuShareBtn.Root.SetActive(showMenuShare);
@@ -2767,7 +3081,7 @@ internal sealed partial class CustomGameplayUI
             }
         }
 
-        // 2. 局内侧边贴边停靠规则浮标（默认收起为 44×112 超窄贴边耳标，零遮挡卡牌/商店/技能）
+        // 2. 局内侧边贴边停靠规则浮标（默认收起为 18×76 极窄半露贴边耳标，零遮挡卡牌/商店/技能/详情）
         bool showInRunBadge = inRun && !_isOpen;
         if (_inRunBadgeGo != null && _inRunBadgeGo.activeSelf != showInRunBadge)
         {
@@ -2775,7 +3089,8 @@ internal sealed partial class CustomGameplayUI
         }
 
         bool isTourneyRun = inRun && IsActiveRunTournamentMode();
-        if (showInRunBadge)
+        bool showRunShare = showInRunBadge && !inRunCollapsed && !inCombat && !isTourneyRun && !inRunDragging;
+        if (showInRunBadge && !inRunDragging)
         {
             var displayRules = ResolveInRunDisplayRules(isTourneyRun);
             var sum = SummarizeInRunDisplayRules(isTourneyRun);
@@ -2794,16 +3109,15 @@ internal sealed partial class CustomGameplayUI
             string partnerKey = _activeRunPartnerHeroes.Count > 0
                 ? string.Join(",", _activeRunPartnerHeroes)
                 : "";
-            string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}|{dockLeft}|{inRunCollapsed}|{dockOffsetYBucket}|{displayRules?.SpecialModeId}|{displayRules?.PresetId}|{mutKey}|{hexKey}|{_activeRunHextechDetails.Count}|{_activeRunHextechStageIndex}|{evKey}|{partnerKey}|{displayRules?.AllowMultiplePartnerPortals}|{runDay}|{runVictories}|{_activeRunBossRushWavesCleared}|{_activeRunStartNoticeZh}|{_activeRunSeedText}|{_activeRunPinnedLineupName}|{_catalogLoaded}";
+            string key = $"{isTourneyRun}|{sum.IsCustomActive}|{sum.ActiveCount}|{sum.SummaryText}|{inCombat}|{hasGlyphs}|{_ui.HasVerifiedChineseFont}|{safeWidthBucket}|{safeHeightBucket}|{_activeRunTendencyLocked}|{_activeRunRules != null}|{_activeRunIsCustomRuleRun}|{dockLeft}|{inRunCollapsed}|{dockOffsetYBucket}|{showRunShare}|{displayRules?.SpecialModeId}|{displayRules?.PresetId}|{mutKey}|{hexKey}|{_activeRunHextechDetails.Count}|{_activeRunHextechStageIndex}|{evKey}|{partnerKey}|{displayRules?.AllowMultiplePartnerPortals}|{runDay}|{runVictories}|{_activeRunBossRushWavesCleared}|{_activeRunStartNoticeZh}|{_activeRunSeedText}|{_activeRunPinnedLineupName}|{_catalogLoaded}";
             if (force || !string.Equals(_lastInRunBadgeKey, key, StringComparison.Ordinal))
             {
                 _lastInRunBadgeKey = key;
-                ApplyInRunBadgeVisuals(displayRules, sum, isTourneyRun, inCombat, hasGlyphs, safeW, dockLeft, inRunCollapsed, dockOffsetY, runDay, runVictories);
+                ApplyInRunBadgeVisuals(displayRules, sum, isTourneyRun, inCombat, hasGlyphs, safeW, safeH, dockLeft, inRunCollapsed, dockOffsetY, runDay, runVictories, showRunShare);
             }
         }
 
-        // 2b. 局内「分享这局」按钮：仅在侧边卡展开且非战斗/非锦标赛时紧贴侧边卡正下方显示
-        bool showRunShare = showInRunBadge && !inRunCollapsed && !inCombat && !isTourneyRun;
+        // 2b. 局内「分享这局」按钮：仅在侧边卡展开且非战斗/非锦标赛/未拖动时紧贴侧边卡正下方显示
         if (_inRunShareBtn != null)
         {
             if (_inRunShareBtn.Root.activeSelf != showRunShare) _inRunShareBtn.Root.SetActive(showRunShare);
@@ -2974,6 +3288,27 @@ internal sealed partial class CustomGameplayUI
         return sum;
     }
 
+    private static BepInEx.Configuration.ConfigEntry<bool> EnsureAutoTuckConfigEntry()
+    {
+        if (_hudDockAutoTuckIdleBound) return _hudDockAutoTuckIdleEntry;
+        var cfg = BazaarLauncherPlugin.HudDockSide?.ConfigFile;
+        if (cfg == null) return null;
+        _hudDockAutoTuckIdleBound = true;
+        try
+        {
+            _hudDockAutoTuckIdleEntry = cfg.Bind(
+                "UI",
+                "HudDockAutoTuckIdle",
+                true,
+                "展开侧边浮窗后空闲 6 秒（鼠标未悬停时）自动收纳为极窄半透明贴边耳标，避免遮挡画面。");
+        }
+        catch
+        {
+            _hudDockAutoTuckIdleEntry = null;
+        }
+        return _hudDockAutoTuckIdleEntry;
+    }
+
     private static bool IsHudDockedLeft()
         => string.Equals(BazaarLauncherPlugin.HudDockSide?.Value, "Left", StringComparison.OrdinalIgnoreCase);
 
@@ -2982,71 +3317,412 @@ internal sealed partial class CustomGameplayUI
             ? (BazaarLauncherPlugin.HudDockInRunCollapsed?.Value ?? true)
             : (BazaarLauncherPlugin.HudDockMenuCollapsed?.Value ?? false);
 
-    private static float GetHudDockOffsetY()
-        => Mathf.Clamp(BazaarLauncherPlugin.HudDockOffsetY?.Value ?? 60f, -260f, 260f);
+    private bool IsEffectiveHudDockCollapsed(bool isInRun)
+        => IsHudDockCollapsed(isInRun) || (isInRun ? _inRunIdleAutoTucked : _menuIdleAutoTucked);
 
-    private void ToggleHudDockSide()
+    private static bool IsHudDockAutoTuckIdleEnabled()
+    {
+        var entry = EnsureAutoTuckConfigEntry();
+        return entry != null ? entry.Value : _hudDockAutoTuckIdleFallback;
+    }
+
+    private void SetHudDockAutoTuckIdle(bool enabled)
+    {
+        _hudDockAutoTuckIdleFallback = enabled;
+        var entry = EnsureAutoTuckConfigEntry();
+        if (entry != null)
+        {
+            entry.Value = enabled;
+            try { entry.ConfigFile?.Save(); } catch { }
+        }
+        if (!enabled)
+        {
+            _menuIdleAutoTucked = false;
+            _inRunIdleAutoTucked = false;
+        }
+        _dockLastInteractTime = Time.unscaledTime;
+        RefreshHudOverlays(force: true);
+        RefreshModalDockToggleVisual();
+    }
+
+    private float GetHudDockOffsetY(float widgetHeight = HudEdgeDockMath.TuckedHeight, float extraBottomReserve = 0f)
+    {
+        float raw = BazaarLauncherPlugin.HudDockOffsetY?.Value ?? 60f;
+        return HudEdgeDockMath.ClampOffsetY(raw, ResolveSafeViewportCanvasHeight(), widgetHeight, extraBottomReserve);
+    }
+
+    private static void SaveHudDockConfig()
+    {
+        try { BazaarLauncherPlugin.HudDockSide?.ConfigFile?.Save(); } catch { }
+    }
+
+    private void SetHudDockSide(bool dockLeft)
     {
         if (BazaarLauncherPlugin.HudDockSide != null)
         {
-            BazaarLauncherPlugin.HudDockSide.Value = IsHudDockedLeft() ? "Right" : "Left";
+            BazaarLauncherPlugin.HudDockSide.Value = dockLeft ? "Left" : "Right";
+            SaveHudDockConfig();
         }
+        _dockSnapAnimActive = false;
+        _dockLastInteractTime = Time.unscaledTime;
         RefreshHudOverlays(force: true);
+        RefreshModalDockToggleVisual();
+    }
+
+    private void ToggleHudDockSide() => SetHudDockSide(!IsHudDockedLeft());
+
+    private void SetHudDockCollapsed(bool isInRun, bool collapsed, bool persist)
+    {
+        if (isInRun)
+        {
+            _inRunIdleAutoTucked = false;
+            if (persist && BazaarLauncherPlugin.HudDockInRunCollapsed != null)
+            {
+                BazaarLauncherPlugin.HudDockInRunCollapsed.Value = collapsed;
+                SaveHudDockConfig();
+            }
+            else if (!persist)
+            {
+                _inRunIdleAutoTucked = collapsed;
+            }
+        }
+        else
+        {
+            _menuIdleAutoTucked = false;
+            if (persist && BazaarLauncherPlugin.HudDockMenuCollapsed != null)
+            {
+                BazaarLauncherPlugin.HudDockMenuCollapsed.Value = collapsed;
+                SaveHudDockConfig();
+            }
+            else if (!persist)
+            {
+                _menuIdleAutoTucked = collapsed;
+            }
+        }
+        _dockSnapAnimActive = false;
+        _dockLastInteractTime = Time.unscaledTime;
+        RefreshHudOverlays(force: true);
+        RefreshModalDockToggleVisual();
     }
 
     private void ToggleHudDockCollapsed(bool isInRun)
     {
+        bool nextCollapsed = !IsEffectiveHudDockCollapsed(isInRun);
+        SetHudDockCollapsed(isInRun, nextCollapsed, persist: true);
+    }
+
+    private void ResetHudDockPosition()
+    {
+        if (BazaarLauncherPlugin.HudDockSide != null) BazaarLauncherPlugin.HudDockSide.Value = "Right";
+        if (BazaarLauncherPlugin.HudDockOffsetY != null) BazaarLauncherPlugin.HudDockOffsetY.Value = 60f;
+        if (BazaarLauncherPlugin.HudDockInRunCollapsed != null) BazaarLauncherPlugin.HudDockInRunCollapsed.Value = true;
+        if (BazaarLauncherPlugin.HudDockMenuCollapsed != null) BazaarLauncherPlugin.HudDockMenuCollapsed.Value = true;
+        SaveHudDockConfig();
+        _menuIdleAutoTucked = false;
+        _inRunIdleAutoTucked = false;
+        _dockSnapAnimActive = false;
+        _dockLastInteractTime = Time.unscaledTime;
+        RefreshHudOverlays(force: true);
+        RefreshModalDockToggleVisual();
+    }
+
+    private bool IsActiveHudContextInRun()
+    {
+        string scene = GameInspector.GetActiveSceneName();
+        return !GameInspector.IsMainMenuSceneName(scene)
+            && GameInspector.IsActiveInRunState(scene, GameInspector.GetAppStateName());
+    }
+
+    private void OnModalDockToggleClicked()
+    {
+        bool inRun = IsActiveHudContextInRun();
+        bool nextCollapsed = !IsEffectiveHudDockCollapsed(inRun);
+        SetHudDockCollapsed(inRun, nextCollapsed, persist: true);
+        SetStatus(nextCollapsed
+            ? "已将侧边浮窗切换为「极窄贴边收纳耳标」（左键点耳标/向内划出可展开，右键亦可快速切换）"
+            : "已展开侧边规则浮窗（拖至左右屏幕边缘或右键可随时贴边收纳）", isError: false);
+        RefreshStatusBarUi();
+        if (_activeTab == UiTab.Performance)
+        {
+            RefreshExperienceControlsUi();
+        }
+    }
+
+    private void RefreshModalDockToggleVisual()
+    {
+        if (_btnModalDockToggle == null) return;
+        bool inRun = IsActiveHudContextInRun();
+        bool collapsed = IsEffectiveHudDockCollapsed(inRun);
+        _btnModalDockToggle.Label.text = collapsed ? "浮窗：已贴边" : "浮窗：已展开";
+        NativeUguiFactory.ApplyButtonColors(
+            _btnModalDockToggle.Button,
+            collapsed ? NativeUguiFactory.ColCustomPillBg : NativeUguiFactory.ColBtnNormal,
+            collapsed ? NativeUguiFactory.ColGoldBtnHover : NativeUguiFactory.ColBtnHover);
+        if (_btnModalDockToggle.Border != null)
+        {
+            _btnModalDockToggle.Border.color = collapsed ? NativeUguiFactory.ColGold : NativeUguiFactory.ColGoldDim;
+        }
+        _btnModalDockToggle.Label.color = collapsed ? NativeUguiFactory.ColEmeraldText : NativeUguiFactory.ColCream;
+    }
+
+    private void OnHudDockHoverChanged(bool isInRun, bool hovered)
+    {
+        _ = isInRun;
+        if (hovered)
+        {
+            _dockLastInteractTime = Time.unscaledTime;
+        }
+    }
+
+    private void OnHudDockDragStarted(bool isInRun)
+    {
+        _dockSnapAnimActive = false;
+        _dockLastInteractTime = Time.unscaledTime;
+        // 拖动期间临时隐藏下方分享按钮并恢复全圆角，视觉平滑跟手
         if (isInRun)
         {
-            if (BazaarLauncherPlugin.HudDockInRunCollapsed != null)
-                BazaarLauncherPlugin.HudDockInRunCollapsed.Value = !BazaarLauncherPlugin.HudDockInRunCollapsed.Value;
+            if (_inRunShareBtn?.Root != null && _inRunShareBtn.Root.activeSelf)
+                _inRunShareBtn.Root.SetActive(false);
+            ApplyDockRoundedSprites(_inRunBadgeBg, _inRunBadgeBorder, dockLeft: false, useEdgeTab: false);
+            if (_inRunDockCanvasGroup != null) _inRunDockCanvasGroup.alpha = HudEdgeDockMath.ActiveAlpha;
         }
         else
         {
-            if (BazaarLauncherPlugin.HudDockMenuCollapsed != null)
-                BazaarLauncherPlugin.HudDockMenuCollapsed.Value = !BazaarLauncherPlugin.HudDockMenuCollapsed.Value;
-        }
-        RefreshHudOverlays(force: true);
-    }
-
-    private void OnHudDockOffsetDragged(float newOffsetY, bool commit)
-    {
-        float clamped = Mathf.Clamp(newOffsetY, -260f, 260f);
-        if (commit && BazaarLauncherPlugin.HudDockOffsetY != null)
-        {
-            BazaarLauncherPlugin.HudDockOffsetY.Value = clamped;
-        }
-        bool dockLeft = IsHudDockedLeft();
-        if (_menuRulePillBtn?.Root != null && _menuRulePillBtn.Root.activeSelf)
-        {
-            var pr = (RectTransform)_menuRulePillBtn.Root.transform;
-            pr.anchoredPosition = new Vector2(dockLeft ? 6f : -6f, clamped);
             if (_menuShareBtn?.Root != null && _menuShareBtn.Root.activeSelf)
-            {
-                PositionShareButtonUnderSideDock((RectTransform)_menuShareBtn.Root.transform, pr, dockLeft);
-            }
-        }
-        if (_inRunBadgeRt != null && _inRunBadgeGo != null && _inRunBadgeGo.activeSelf)
-        {
-            _inRunBadgeRt.anchoredPosition = new Vector2(dockLeft ? 6f : -6f, clamped);
-            if (_inRunShareBtn?.Root != null && _inRunShareBtn.Root.activeSelf)
-            {
-                PositionShareButtonUnderSideDock((RectTransform)_inRunShareBtn.Root.transform, _inRunBadgeRt, dockLeft);
-            }
-        }
-        if (commit)
-        {
-            RefreshHudOverlays(force: true);
+                _menuShareBtn.Root.SetActive(false);
+            ApplyDockRoundedSprites(_menuRulePillBtn?.Background, _menuRulePillBtn?.Border, dockLeft: false, useEdgeTab: false);
+            if (_menuDockCanvasGroup != null) _menuDockCanvasGroup.alpha = HudEdgeDockMath.ActiveAlpha;
         }
     }
 
-    private static void ApplySideDockAnchor(RectTransform rt, bool dockLeft, float offsetY)
+    private void OnHudDockDragged2D(bool isInRun, Vector2 anchoredPos)
     {
+        _dockLastInteractTime = Time.unscaledTime;
+        RectTransform rt = isInRun
+            ? _inRunBadgeRt
+            : (_menuRulePillBtn?.Root != null ? (RectTransform)_menuRulePillBtn.Root.transform : null);
+        if (rt != null)
+        {
+            rt.anchoredPosition = anchoredPos;
+            // 展开卡片被推入左右屏边过冲区时给予轻微半透明提示，直观反馈“松手即贴边收纳”
+            CanvasGroup cg = isInRun ? _inRunDockCanvasGroup : _menuDockCanvasGroup;
+            if (cg != null && !IsEffectiveHudDockCollapsed(isInRun))
+            {
+                bool dockLeft = IsHudDockedLeft();
+                float safeW = ResolveSafeViewportCanvasWidth();
+                float maxTravel = Mathf.Max(0f, safeW - rt.sizeDelta.x);
+                bool inPushTuckZone = dockLeft
+                    ? (anchoredPos.x < -8f || anchoredPos.x > maxTravel + 8f)
+                    : (anchoredPos.x > 8f || anchoredPos.x < -maxTravel - 8f);
+                cg.alpha = inPushTuckZone ? 0.68f : HudEdgeDockMath.ActiveAlpha;
+            }
+        }
+    }
+
+    private void OnHudDockDragFinished(
+        bool isInRun,
+        float centerLocalX,
+        float pointerLocalX,
+        float pointerDeltaX,
+        float finalOffsetY,
+        bool startDockLeft,
+        bool startCollapsed)
+    {
+        float safeW = ResolveSafeViewportCanvasWidth();
+        float safeH = ResolveSafeViewportCanvasHeight();
+        RectTransform rt = isInRun
+            ? _inRunBadgeRt
+            : (_menuRulePillBtn?.Root != null ? (RectTransform)_menuRulePillBtn.Root.transform : null);
+        float curH = rt != null ? rt.sizeDelta.y : HudEdgeDockMath.TuckedHeight;
+        float shareReserve = !isInRun || (!IsInActiveCombatPlayback() && !IsActiveRunTournamentMode())
+            ? HudEdgeDockMath.ShareButtonReserveHeight
+            : 0f;
+
+        var (nextDockLeft, nextCollapsed, clampedY) = HudEdgeDockMath.ResolveDragRelease(
+            safeW,
+            safeH,
+            curH,
+            startDockLeft,
+            startCollapsed,
+            centerLocalX,
+            pointerLocalX,
+            pointerDeltaX,
+            finalOffsetY,
+            shareReserve);
+
+        if (BazaarLauncherPlugin.HudDockSide != null)
+            BazaarLauncherPlugin.HudDockSide.Value = nextDockLeft ? "Left" : "Right";
+        if (BazaarLauncherPlugin.HudDockOffsetY != null)
+            BazaarLauncherPlugin.HudDockOffsetY.Value = clampedY;
+        if (isInRun)
+        {
+            _inRunIdleAutoTucked = false;
+            if (BazaarLauncherPlugin.HudDockInRunCollapsed != null)
+                BazaarLauncherPlugin.HudDockInRunCollapsed.Value = nextCollapsed;
+        }
+        else
+        {
+            _menuIdleAutoTucked = false;
+            if (BazaarLauncherPlugin.HudDockMenuCollapsed != null)
+                BazaarLauncherPlugin.HudDockMenuCollapsed.Value = nextCollapsed;
+        }
+        SaveHudDockConfig();
+        _dockLastInteractTime = Time.unscaledTime;
+
+        RefreshHudOverlays(force: true);
+        RefreshModalDockToggleVisual();
+
+        // 从当前水平中心位置平滑缓动吸附到目标屏幕边缘（纯垂直拖动几乎无横向距离时直接跳过动画）
+        if (rt != null && rt.gameObject.activeSelf)
+        {
+            float targetX = nextCollapsed
+                ? HudEdgeDockMath.TuckedEdgeMargin
+                : (nextDockLeft ? HudEdgeDockMath.ExpandedEdgeMargin : -HudEdgeDockMath.ExpandedEdgeMargin);
+            float startX = HudEdgeDockMath.ComputeSnapStartX(safeW, rt.sizeDelta.x, nextDockLeft, centerLocalX);
+            if (Mathf.Abs(startX - targetX) > 2f)
+            {
+                rt.anchoredPosition = new Vector2(startX, rt.anchoredPosition.y);
+                var shareBtn = isInRun ? _inRunShareBtn : _menuShareBtn;
+                if (shareBtn?.Root != null && shareBtn.Root.activeSelf)
+                {
+                    PositionShareButtonUnderSideDock((RectTransform)shareBtn.Root.transform, rt, nextDockLeft);
+                }
+                _dockSnapAnimActive = true;
+                _dockSnapAnimRt = rt;
+                _dockSnapAnimIsInRun = isInRun;
+                _dockSnapAnimDockLeft = nextDockLeft;
+                _dockSnapAnimStartTime = Time.unscaledTime;
+                _dockSnapAnimStartX = startX;
+                _dockSnapAnimTargetX = targetX;
+            }
+        }
+    }
+
+    private void TickHudDockVisuals(float now)
+    {
+        if (!_hudBuilt || _isOpen) return;
+
+        bool menuActive = _menuRulePillBtn?.Root != null && _menuRulePillBtn.Root.activeSelf;
+        bool inRunActive = _inRunBadgeGo != null && _inRunBadgeGo.activeSelf;
+        if (!menuActive && !inRunActive)
+        {
+            _dockSnapAnimActive = false;
+            return;
+        }
+
+        // 1. 松手吸边 0.16s 三次缓出平滑动画
+        if (_dockSnapAnimActive)
+        {
+            if (_dockSnapAnimRt == null || !_dockSnapAnimRt.gameObject.activeSelf)
+            {
+                _dockSnapAnimActive = false;
+            }
+            else
+            {
+                float t = Mathf.Clamp01((now - _dockSnapAnimStartTime) / HudEdgeDockMath.SnapAnimDurationSeconds);
+                float ease = 1f - (1f - t) * (1f - t) * (1f - t);
+                float x = Mathf.Lerp(_dockSnapAnimStartX, _dockSnapAnimTargetX, ease);
+                _dockSnapAnimRt.anchoredPosition = new Vector2(x, _dockSnapAnimRt.anchoredPosition.y);
+
+                var shareBtn = _dockSnapAnimIsInRun ? _inRunShareBtn : _menuShareBtn;
+                if (shareBtn?.Root != null && shareBtn.Root.activeSelf)
+                {
+                    PositionShareButtonUnderSideDock((RectTransform)shareBtn.Root.transform, _dockSnapAnimRt, _dockSnapAnimDockLeft);
+                }
+
+                if (t >= 1f)
+                {
+                    _dockSnapAnimActive = false;
+                }
+            }
+        }
+
+        // 2. 平滑透明度过渡（收纳态空闲淡半透明 0.42f，悬停/拖动立刻提亮 0.98f）
+        if (menuActive && _menuDockCanvasGroup != null)
+        {
+            bool collapsed = IsEffectiveHudDockCollapsed(isInRun: false);
+            bool hovered = (_menuDockDrag != null && _menuDockDrag.IsHovered) || _menuShareHovered;
+            bool dragging = _menuDockDrag != null && _menuDockDrag.IsDragging;
+            if (!dragging)
+            {
+                float targetAlpha = HudEdgeDockMath.ComputeTargetAlpha(collapsed, hovered, dragging: false);
+                if (Mathf.Abs(_menuDockCanvasGroup.alpha - targetAlpha) > 0.005f)
+                {
+                    _menuDockCanvasGroup.alpha = Mathf.MoveTowards(_menuDockCanvasGroup.alpha, targetAlpha, Time.unscaledDeltaTime * 5.2f);
+                }
+            }
+
+            if (!collapsed && !hovered && !dragging && IsHudDockAutoTuckIdleEnabled()
+                && (now - _dockLastInteractTime) >= HudEdgeDockMath.AutoTuckIdleSeconds)
+            {
+                _menuIdleAutoTucked = true;
+                RefreshHudOverlays(force: true);
+            }
+        }
+
+        if (inRunActive && _inRunDockCanvasGroup != null)
+        {
+            bool collapsed = IsEffectiveHudDockCollapsed(isInRun: true);
+            bool hovered = (_inRunDockDrag != null && _inRunDockDrag.IsHovered) || _inRunShareHovered;
+            bool dragging = _inRunDockDrag != null && _inRunDockDrag.IsDragging;
+            if (!dragging)
+            {
+                float targetAlpha = HudEdgeDockMath.ComputeTargetAlpha(collapsed, hovered, dragging: false);
+                if (Mathf.Abs(_inRunDockCanvasGroup.alpha - targetAlpha) > 0.005f)
+                {
+                    _inRunDockCanvasGroup.alpha = Mathf.MoveTowards(_inRunDockCanvasGroup.alpha, targetAlpha, Time.unscaledDeltaTime * 5.2f);
+                }
+            }
+
+            if (!collapsed && !hovered && !dragging && IsHudDockAutoTuckIdleEnabled()
+                && (now - _dockLastInteractTime) >= HudEdgeDockMath.AutoTuckIdleSeconds)
+            {
+                _inRunIdleAutoTucked = true;
+                RefreshHudOverlays(force: true);
+            }
+        }
+    }
+
+    private void ApplyDockRoundedSprites(Image bgImg, Image borderImg, bool dockLeft, bool useEdgeTab)
+    {
+        if (bgImg != null)
+        {
+            Sprite targetBg = useEdgeTab
+                ? (dockLeft ? _ui.LeftEdgeTabSprite : _ui.RightEdgeTabSprite)
+                : _ui.RoundedSprite;
+            if (targetBg != null && bgImg.sprite != targetBg)
+            {
+                bgImg.sprite = targetBg;
+                bgImg.type = Image.Type.Sliced;
+            }
+        }
+        if (borderImg != null)
+        {
+            Sprite targetBorder = useEdgeTab
+                ? (dockLeft ? _ui.LeftEdgeTabBorderSprite : _ui.RightEdgeTabBorderSprite)
+                : _ui.BorderSprite;
+            if (targetBorder != null && borderImg.sprite != targetBorder)
+            {
+                borderImg.sprite = targetBorder;
+                borderImg.type = Image.Type.Sliced;
+            }
+        }
+    }
+
+    private void ApplySideDockAnchor(RectTransform rt, bool dockLeft, float offsetY, bool collapsed)
+    {
+        if (_dockSnapAnimActive && _dockSnapAnimRt == rt)
+        {
+            _dockSnapAnimActive = false;
+        }
         float ax = dockLeft ? 0f : 1f;
+        float marginX = collapsed
+            ? HudEdgeDockMath.TuckedEdgeMargin
+            : (dockLeft ? HudEdgeDockMath.ExpandedEdgeMargin : -HudEdgeDockMath.ExpandedEdgeMargin);
         rt.anchorMin = new Vector2(ax, 0.5f);
         rt.anchorMax = new Vector2(ax, 0.5f);
         rt.pivot = new Vector2(ax, 0.5f);
-        rt.anchoredPosition = new Vector2(dockLeft ? 6f : -6f, offsetY);
+        rt.anchoredPosition = new Vector2(marginX, offsetY);
     }
 
     private static void PositionShareButtonUnderSideDock(RectTransform shareRt, RectTransform dockRt, bool dockLeft)
@@ -3055,7 +3731,7 @@ internal sealed partial class CustomGameplayUI
         shareRt.anchorMin = new Vector2(ax, 0.5f);
         shareRt.anchorMax = new Vector2(ax, 0.5f);
         shareRt.pivot = new Vector2(ax, 1f);
-        var want = new Vector2(dockLeft ? 6f : -6f, dockRt.anchoredPosition.y - dockRt.sizeDelta.y * 0.5f - 5f);
+        var want = new Vector2(dockRt.anchoredPosition.x, dockRt.anchoredPosition.y - dockRt.sizeDelta.y * 0.5f - 5f);
         if ((shareRt.anchoredPosition - want).sqrMagnitude > 0.25f)
         {
             shareRt.anchoredPosition = want;
@@ -3078,31 +3754,25 @@ internal sealed partial class CustomGameplayUI
                 sRt.anchorMin = new Vector2(1f, 1f);
                 sRt.anchorMax = new Vector2(1f, 1f);
                 sRt.pivot = new Vector2(1f, 1f);
-                sRt.anchoredPosition = new Vector2(-30f, -5f);
-                sRt.sizeDelta = new Vector2(38f, 20f);
+                sRt.anchoredPosition = new Vector2(-49f, -5f);
+                sRt.sizeDelta = new Vector2(36f, 20f);
             }
         }
 
         if (toggleBtn != null)
         {
-            var tRt = (RectTransform)toggleBtn.Root.transform;
-            if (collapsed)
+            // 贴边收纳态（18×76 极窄耳标）由整体耳标直接承担点击展开，彻底隐藏多余子按钮、消除窄热区重叠
+            toggleBtn.Root.SetActive(!collapsed);
+            if (!collapsed)
             {
-                toggleBtn.Label.text = dockLeft ? ">" : "<";
-                tRt.anchorMin = new Vector2(0f, 0f);
-                tRt.anchorMax = new Vector2(1f, 0f);
-                tRt.pivot = new Vector2(0.5f, 0f);
-                tRt.anchoredPosition = new Vector2(0f, 3f);
-                tRt.sizeDelta = new Vector2(-8f, 22f);
-            }
-            else
-            {
-                toggleBtn.Label.text = dockLeft ? "<" : ">";
+                toggleBtn.Label.text = dockLeft ? "<贴边" : "贴边>";
+                toggleBtn.Label.fontSize = 10.5f;
+                var tRt = (RectTransform)toggleBtn.Root.transform;
                 tRt.anchorMin = new Vector2(1f, 1f);
                 tRt.anchorMax = new Vector2(1f, 1f);
                 tRt.pivot = new Vector2(1f, 1f);
                 tRt.anchoredPosition = new Vector2(-5f, -5f);
-                tRt.sizeDelta = new Vector2(22f, 20f);
+                tRt.sizeDelta = new Vector2(40f, 20f);
             }
         }
     }
@@ -3276,8 +3946,8 @@ internal sealed partial class CustomGameplayUI
         }
 
         string footer = isTourneyRun
-            ? "点此打开 F8 查看赛规 · 上下可拖"
-            : "点此打开 F8（配置仅下局生效）· 上下可拖";
+            ? "点击打开 F8 · 拖动吸边 / 右键贴边收纳"
+            : "点击打开 F8（下局生效）· 拖动吸边 / 右键贴边收纳";
         sb.Append($"\n<size=10.5><color=#9CA3AF>{footer}</color></size>");
         return sb.ToString();
     }
@@ -3289,18 +3959,20 @@ internal sealed partial class CustomGameplayUI
         bool inCombat,
         bool hasGlyphs,
         float safeW,
+        float safeH,
         bool dockLeft,
         bool collapsed,
         float offsetY,
         int runDay,
-        int runVictories)
+        int runVictories,
+        bool showRunShare)
     {
         if (_inRunBadgeGo == null || _inRunBadgeRt == null) return;
         _ = hasGlyphs;
 
-        // 主体始终开启射线以支持上下拖动与展开/收起；战斗期间 OnInRunRuleBadgeClicked 自动拦截打开弹窗
+        // 贴边收纳态始终允许点击展开规则卡（含战斗期间）；展开态战斗中仍屏蔽打开 F8 弹窗
         if (_inRunBadgeBg != null) _inRunBadgeBg.raycastTarget = true;
-        if (_inRunBadgeBtn != null) _inRunBadgeBtn.interactable = !inCombat;
+        if (_inRunBadgeBtn != null) _inRunBadgeBtn.interactable = collapsed || !inCombat;
 
         Color bg = sum.IsCustomActive ? ColRuleActiveBg : ColRuleVanillaBg;
         Color hoverBg = sum.IsCustomActive ? ColRuleActiveHoverBg : ColRuleVanillaHoverBg;
@@ -3310,6 +3982,7 @@ internal sealed partial class CustomGameplayUI
         Color subCol = sum.IsCustomActive ? ColRuleActiveSub : ColRuleVanillaSub;
 
         if (_inRunBadgeBg != null) _inRunBadgeBg.color = Color.white;
+        ApplyDockRoundedSprites(_inRunBadgeBg, _inRunBadgeBorder, dockLeft, useEdgeTab: collapsed);
         if (_inRunBadgeBtn != null) ApplyInRunPillButtonColors(_inRunBadgeBtn, bg, hoverBg);
         if (_inRunBadgeBorder != null) _inRunBadgeBorder.color = border;
         if (_inRunBadgeDot != null)
@@ -3318,17 +3991,17 @@ internal sealed partial class CustomGameplayUI
             _inRunBadgeDot.color = dot;
         }
 
-        ApplySideDockAnchor(_inRunBadgeRt, dockLeft, offsetY);
         LayoutSideDockControls(_inRunSideBtn, _inRunToggleCollapseBtn, dockLeft, collapsed);
 
         string modePrefix = isTourneyRun ? "[赛]" : "";
         string specialMode = displayRules?.SpecialModeId ?? "Standard";
         string modeZh = GetModeDisplayZh(specialMode, displayRules?.PresetId);
-        int mutCount = displayRules?.MutatorIds?.Count ?? 0;
 
         if (collapsed)
         {
-            _inRunBadgeRt.sizeDelta = new Vector2(44f, 114f);
+            float clampedY = HudEdgeDockMath.ClampOffsetY(offsetY, safeH, HudEdgeDockMath.TuckedHeight);
+            ApplySideDockAnchor(_inRunBadgeRt, dockLeft, clampedY, collapsed: true);
+            _inRunBadgeRt.sizeDelta = new Vector2(HudEdgeDockMath.TuckedWidth, HudEdgeDockMath.TuckedHeight);
 
             if (_inRunBadgeDot != null)
             {
@@ -3336,47 +4009,20 @@ internal sealed partial class CustomGameplayUI
                 drt.anchorMin = new Vector2(0.5f, 1f);
                 drt.anchorMax = new Vector2(0.5f, 1f);
                 drt.pivot = new Vector2(0.5f, 0.5f);
-                drt.anchoredPosition = new Vector2(0f, -13f);
-                drt.sizeDelta = new Vector2(10f, 10f);
+                drt.anchoredPosition = new Vector2(0f, -14f);
+                drt.sizeDelta = new Vector2(6f, 6f);
             }
 
             var trt = _inRunBadgeText.rectTransform;
             trt.anchorMin = Vector2.zero;
             trt.anchorMax = Vector2.one;
-            trt.offsetMin = new Vector2(2f, 27f);
-            trt.offsetMax = new Vector2(-2f, -22f);
+            trt.offsetMin = new Vector2(1f, 8f);
+            trt.offsetMax = new Vector2(-1f, -22f);
             _inRunBadgeText.alignment = TextAlignmentOptions.Center;
-            _inRunBadgeText.textWrappingMode = TextWrappingModes.Normal;
-            _inRunBadgeText.fontSize = 11.5f;
+            _inRunBadgeText.textWrappingMode = TextWrappingModes.NoWrap;
+            _inRunBadgeText.fontSize = 12.5f;
             _inRunBadgeText.color = titleCol;
-
-            if (string.Equals(specialMode, "EndlessTower", StringComparison.OrdinalIgnoreCase))
-            {
-                _inRunBadgeText.text = $"无\n尽\n{Math.Max(1, runDay)}层";
-            }
-            else if (string.Equals(specialMode, "BossRush", StringComparison.OrdinalIgnoreCase))
-            {
-                _inRunBadgeText.text = $"首\n领\n{Math.Max(1, runDay)}波";
-            }
-            else if (string.Equals(specialMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
-            {
-                _inRunBadgeText.text = "每\n日\n挑战";
-            }
-            else if (string.Equals(specialMode, "HextechAugments", StringComparison.OrdinalIgnoreCase))
-            {
-                int hexCnt = Math.Max(_activeRunHextechDetails.Count, _activeRunHextechIds.Count);
-                _inRunBadgeText.text = hexCnt > 0 ? $"海\n克\n{hexCnt}强" : "海\n克\n斯";
-            }
-            else if (mutCount > 0)
-            {
-                _inRunBadgeText.text = isTourneyRun ? $"赛\n词\n{mutCount}条" : $"词\n条\n{mutCount}条";
-            }
-            else
-            {
-                _inRunBadgeText.text = sum.IsCustomActive
-                    ? (isTourneyRun ? $"赛\n规\n{sum.ActiveCount}项" : $"规\n则\n{sum.ActiveCount}项")
-                    : (isTourneyRun ? "赛\n规\nF8" : "规\n则\nF8");
-            }
+            _inRunBadgeText.text = dockLeft ? ">" : "<";
 
             if (_inRunBadgeSubText != null) _inRunBadgeSubText.gameObject.SetActive(false);
         }
@@ -3400,7 +4046,7 @@ internal sealed partial class CustomGameplayUI
             trt.pivot = new Vector2(0.5f, 1f);
             trt.anchoredPosition = Vector2.zero;
             trt.offsetMin = new Vector2(26f, -30f);
-            trt.offsetMax = new Vector2(-72f, -4f);
+            trt.offsetMax = new Vector2(-90f, -4f);
             _inRunBadgeText.alignment = TextAlignmentOptions.MidlineLeft;
             _inRunBadgeText.textWrappingMode = TextWrappingModes.NoWrap;
             _inRunBadgeText.fontSize = 13f;
@@ -3436,17 +4082,29 @@ internal sealed partial class CustomGameplayUI
                 catch { }
             }
 
+            float extraBottom = showRunShare ? HudEdgeDockMath.ShareButtonReserveHeight : 0f;
+            float clampedY = HudEdgeDockMath.ClampOffsetY(offsetY, safeH, cardH, extraBottom);
+            ApplySideDockAnchor(_inRunBadgeRt, dockLeft, clampedY, collapsed: false);
             _inRunBadgeRt.sizeDelta = new Vector2(maxCardW, cardH);
         }
     }
 
-    private void ApplyDualStatePillVisuals(RuleActivationSummary sum, bool isTourney, bool hasGlyphs, float safeW, bool dockLeft, bool collapsed, float offsetY)
+    private void ApplyDualStatePillVisuals(
+        RuleActivationSummary sum,
+        bool isTourney,
+        bool hasGlyphs,
+        float safeW,
+        float safeH,
+        bool dockLeft,
+        bool collapsed,
+        float offsetY,
+        bool showMenuShare)
     {
         if (_menuRulePillBtn == null) return;
         _ = hasGlyphs;
 
         var pillRt = (RectTransform)_menuRulePillBtn.Root.transform;
-        ApplySideDockAnchor(pillRt, dockLeft, offsetY);
+        ApplyDockRoundedSprites(_menuRulePillBtn.Background, _menuRulePillBtn.Border, dockLeft, useEdgeTab: collapsed);
         LayoutSideDockControls(_menuSideBtn, _menuToggleCollapseBtn, dockLeft, collapsed);
 
         Color bg = sum.IsCustomActive ? ColRuleActiveBg : ColRuleVanillaBg;
@@ -3465,33 +4123,37 @@ internal sealed partial class CustomGameplayUI
         string modePrefix = isTourney ? "[赛]" : "";
         if (collapsed)
         {
-            pillRt.sizeDelta = new Vector2(44f, 114f);
+            float clampedY = HudEdgeDockMath.ClampOffsetY(offsetY, safeH, HudEdgeDockMath.TuckedHeight);
+            ApplySideDockAnchor(pillRt, dockLeft, clampedY, collapsed: true);
+            pillRt.sizeDelta = new Vector2(HudEdgeDockMath.TuckedWidth, HudEdgeDockMath.TuckedHeight);
 
             var drt = _pillStatusDot.rectTransform;
             drt.anchorMin = new Vector2(0.5f, 1f);
             drt.anchorMax = new Vector2(0.5f, 1f);
             drt.pivot = new Vector2(0.5f, 0.5f);
-            drt.anchoredPosition = new Vector2(0f, -13f);
-            drt.sizeDelta = new Vector2(10f, 10f);
+            drt.anchoredPosition = new Vector2(0f, -14f);
+            drt.sizeDelta = new Vector2(6f, 6f);
 
             var pTitleRt = _menuRulePillBtn.Label.rectTransform;
             pTitleRt.anchorMin = Vector2.zero;
             pTitleRt.anchorMax = Vector2.one;
-            pTitleRt.offsetMin = new Vector2(2f, 27f);
-            pTitleRt.offsetMax = new Vector2(-2f, -22f);
+            pTitleRt.offsetMin = new Vector2(1f, 8f);
+            pTitleRt.offsetMax = new Vector2(-1f, -22f);
             _menuRulePillBtn.Label.alignment = TextAlignmentOptions.Center;
-            _menuRulePillBtn.Label.textWrappingMode = TextWrappingModes.Normal;
-            _menuRulePillBtn.Label.fontSize = 12f;
-            _menuRulePillBtn.Label.text = sum.IsCustomActive
-                ? (isTourney ? $"赛\n规\n{sum.ActiveCount}项" : $"规\n则\n{sum.ActiveCount}项")
-                : (isTourney ? "赛\n规\nF8" : "规\n则\nF8");
+            _menuRulePillBtn.Label.textWrappingMode = TextWrappingModes.NoWrap;
+            _menuRulePillBtn.Label.fontSize = 12.5f;
+            _menuRulePillBtn.Label.text = dockLeft ? ">" : "<";
 
             _pillSubText.gameObject.SetActive(false);
         }
         else
         {
-            float targetW = Mathf.Clamp(safeW * 0.16f, 236f, 268f);
-            pillRt.sizeDelta = new Vector2(targetW, 88f);
+            float targetW = Mathf.Clamp(safeW * 0.16f, 244f, 272f);
+            const float cardH = 88f;
+            float extraBottom = showMenuShare ? HudEdgeDockMath.ShareButtonReserveHeight : 0f;
+            float clampedY = HudEdgeDockMath.ClampOffsetY(offsetY, safeH, cardH, extraBottom);
+            ApplySideDockAnchor(pillRt, dockLeft, clampedY, collapsed: false);
+            pillRt.sizeDelta = new Vector2(targetW, cardH);
 
             var drt = _pillStatusDot.rectTransform;
             drt.anchorMin = new Vector2(0f, 1f);
@@ -3506,7 +4168,7 @@ internal sealed partial class CustomGameplayUI
             pTitleRt.pivot = new Vector2(0.5f, 1f);
             pTitleRt.anchoredPosition = Vector2.zero;
             pTitleRt.offsetMin = new Vector2(26f, -30f);
-            pTitleRt.offsetMax = new Vector2(-72f, -4f);
+            pTitleRt.offsetMax = new Vector2(-90f, -4f);
             _menuRulePillBtn.Label.alignment = TextAlignmentOptions.MidlineLeft;
             _menuRulePillBtn.Label.textWrappingMode = TextWrappingModes.NoWrap;
             _menuRulePillBtn.Label.fontSize = 13.5f;
@@ -3521,8 +4183,8 @@ internal sealed partial class CustomGameplayUI
             pSubRt.offsetMax = new Vector2(-10f, -32f);
             _pillSubText.color = subCol;
             _pillSubText.text = sum.IsCustomActive
-                ? $"已启 {sum.ActiveCount} 项 · {Truncate(sum.SummaryText, 30)}\n点此配置 · 上下可拖"
-                : "当前官方标准规则\n点此自定义 · 上下可拖";
+                ? $"已启 {sum.ActiveCount} 项 · {Truncate(sum.SummaryText, 28)}\n点击打开 F8 · 拖动吸边 / 右键贴边"
+                : "当前官方标准规则\n点击打开 F8 · 拖动吸边 / 右键贴边";
             _pillSubText.gameObject.SetActive(true);
         }
     }
@@ -3538,6 +4200,7 @@ internal sealed partial class CustomGameplayUI
 
         RefreshSummaryIndicators();
         RefreshTabButtonsVisual();
+        RefreshModalDockToggleVisual();
         RefreshMainMenuToolboxUi();
 
         bool tabChanged = _lastModalTab != _activeTab;
@@ -5048,6 +5711,11 @@ internal sealed partial class CustomGameplayUI
     private void OnMenuPillClicked()
     {
         if (_menuDockDrag != null && _menuDockDrag.WasRecentlyDragged()) return;
+        if (IsEffectiveHudDockCollapsed(isInRun: false))
+        {
+            SetHudDockCollapsed(isInRun: false, collapsed: false, persist: true);
+            return;
+        }
         if (IsTournamentUiContext())
         {
             _activeTab = UiTab.Tournament;
@@ -5058,6 +5726,11 @@ internal sealed partial class CustomGameplayUI
     private void OnInRunRuleBadgeClicked()
     {
         if (_inRunDockDrag != null && _inRunDockDrag.WasRecentlyDragged()) return;
+        if (IsEffectiveHudDockCollapsed(isInRun: true))
+        {
+            SetHudDockCollapsed(isInRun: true, collapsed: false, persist: true);
+            return;
+        }
         if (IsInActiveCombatPlayback()) return;
         _activeTab = IsActiveRunTournamentMode() ? UiTab.Tournament : UiTab.Normal;
         ToggleOpen();

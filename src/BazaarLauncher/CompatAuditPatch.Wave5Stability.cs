@@ -6,15 +6,23 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using BazaarBattleService.Models;
 using BazaarGameShared.Domain.Cards;
 using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
 using BazaarLauncher.Core;
 using HarmonyLib;
+using TheBazaar;
+using TheBazaar.Game.CardFrames;
+using TheBazaar.SequenceFramework;
+using TheBazaar.SequenceFramework.VisualSequences;
+using TheBazaar.UI.EncounterPicker;
 using TMPro;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using Behaviour = UnityEngine.Behaviour;
+using MainThreadDispatcher = BazaarLauncher.Core.MainThreadDispatcher;
 
 namespace BazaarLauncher;
 
@@ -32,6 +40,9 @@ internal static partial class CompatAuditPatch
 {
     // ── 诊断计数（供 GetSuppressedStats 输出与回归核验）──
     private static int _w5HandVisibilityRecoveredCount;
+    private static int _w5SelectionVisibilityRecoveredCount;
+    private static int _w5ChoiceLayoutNormalizedCount;
+    private static int _w5PvpPortraitAnchorFixedCount;
     private static int _w5RevealQueueSnapshotCount;
     private static int _w5RevealFaceUpRestoredCount;
     private static int _w5SceneUnloadNreGuardedCount;
@@ -41,7 +52,11 @@ internal static partial class CompatAuditPatch
 
     // ── 跨帧序列号与缓存（切局/切场景统一清理）──
     private static int _w5HandVisibilitySweepSeq;
+    private static int _w5PostRevealVerifySeq;
     private static int _w5EncounterPortraitSeq;
+    private static int _w5PvpPortraitCheckSeq;
+    private static bool _w5NormalizingChoiceSockets;
+    private static float _w5LastForceRevealRetryRealtime = -999f;
     private static volatile bool _w5RecoveringEncounterPortrait;
     private static readonly object _w5AnimatorCacheLock = new();
     private static readonly Dictionary<int, object> _w5SavedRuntimeAnimators = new();
@@ -56,6 +71,24 @@ internal static partial class CompatAuditPatch
     private static PropertyInfo _w5CardCtrlRigProp;
     private static MethodInfo _w5CardCtrlSetArtLayerDefaultMethod;
     private static MethodInfo _w5CardCtrlRestoreArtLayerMethod;
+    private static FieldInfo _w5CardCtrlParentAnchorField;
+    private static FieldInfo _w5CardCtrlMoveSequenceField;
+    private static FieldInfo _w5CardCtrlMovementEnabledField;
+    private static PropertyInfo _w5CardCtrlHasVisualProxyProp;
+    private static FieldInfo _w5IvcCardFrameAnchorField;
+    private static FieldInfo _w5IvcCardIllustrationRendererField;
+    private static FieldInfo _w5IvcCurrentFrameField;
+    private static FieldInfo _w5SkillRevealCompleteField;
+    private static FieldInfo _w5SkillCurrentFrameField;
+    private static FieldInfo _w5RewardIconRendererField;
+    private static FieldInfo _w5RewardWasPurchasedField;
+    private static FieldInfo _w5RewardHideCompleteField;
+    private static MethodInfo _w5RewardOnSpawnCompleteMethod;
+    private static FieldInfo _w5EcPortraitRendererField;
+    private static FieldInfo _w5EcAnimatedPortraitInstanceField;
+    private static readonly int _w5RewardAnimIsVisibleHash = Animator.StringToHash("isVisible");
+    private static readonly int _w5RewardAnimIsHoveringHash = Animator.StringToHash("isHovering");
+    private static readonly int _w5RewardAnimSelectedHash = Animator.StringToHash("selected");
     private static MethodInfo _w5PlayableGraphIsValidMethod;
     private static MethodInfo _w5PlayableGraphDestroyMethod;
     private static PropertyInfo _w5AnimatorRuntimeCtrlProp;
@@ -69,8 +102,9 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _w5FusionPlayableGraphField;
     private static FieldInfo _w5FusionAnimatorCacheField;
 
-    // ── 立绘补齐（P3-05）反射缓存 ──
+    // ── 立绘补齐（P3-05）与 PvP 顶栏锚点（问题 #13）反射缓存 ──
     private static MethodInfo _w5BmEnsurePortraitAsyncMethod;
+    private static FieldInfo _w5BmOpponentPortraitBattleField;
 
     // ── P2-08（7 处场景卸载异步 NRE 保护）反射缓存 ──
     private static FieldInfo _w5SchSoundManagerField;
@@ -102,7 +136,11 @@ internal static partial class CompatAuditPatch
     private static void ClearWave5StabilityRunCaches()
     {
         Interlocked.Increment(ref _w5HandVisibilitySweepSeq);
+        Interlocked.Increment(ref _w5PostRevealVerifySeq);
         Interlocked.Increment(ref _w5EncounterPortraitSeq);
+        Interlocked.Increment(ref _w5PvpPortraitCheckSeq);
+        _w5NormalizingChoiceSockets = false;
+        _w5LastForceRevealRetryRealtime = -999f;
         _w5RecoveringEncounterPortrait = false;
         lock (_w5AnimatorCacheLock)
         {
@@ -113,7 +151,9 @@ internal static partial class CompatAuditPatch
     private static void CancelWave5Watchdogs()
     {
         Interlocked.Increment(ref _w5HandVisibilitySweepSeq);
+        Interlocked.Increment(ref _w5PostRevealVerifySeq);
         Interlocked.Increment(ref _w5EncounterPortraitSeq);
+        Interlocked.Increment(ref _w5PvpPortraitCheckSeq);
     }
 
     /// <summary>由 ApplyGameSimGroup 安装：P1-14、P2-06、P2-07、P2-08、P2-09、P2-11。</summary>
@@ -141,8 +181,28 @@ internal static partial class CompatAuditPatch
                 _w5CardCtrlRigProp = cardCtrlType.GetProperty("Rig", anyInst);
                 _w5CardCtrlSetArtLayerDefaultMethod = cardCtrlType.GetMethod("SetArtLayerDefault", anyInst, null, Type.EmptyTypes, null);
                 _w5CardCtrlRestoreArtLayerMethod = cardCtrlType.GetMethod("RestoreArtLayerAfterHover", anyInst, null, Type.EmptyTypes, null);
+                _w5CardCtrlParentAnchorField = cardCtrlType.GetField("parentAnchor", anyInst);
+                _w5CardCtrlMoveSequenceField = cardCtrlType.GetField("MoveSequence", anyInst);
+                _w5CardCtrlMovementEnabledField = cardCtrlType.GetField("movementEnabled", anyInst);
+                _w5CardCtrlHasVisualProxyProp = cardCtrlType.GetProperty("HasVisualProxy", anyInst);
                 _w5CcCardDataProp = cardCtrlType.GetProperty("CardData", anyInst);
                 _w5CcGetCardDataDelegate = GameInspector.CompileInstanceGetter<object>(cardCtrlType, "CardData");
+            }
+
+            {
+                const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                _w5IvcCardFrameAnchorField = typeof(ItemVisualsController).GetField("cardFrameAnchor", anyInst);
+                _w5IvcCardIllustrationRendererField = typeof(ItemVisualsController).GetField("cardIllustrationRenderer", anyInst);
+                _w5IvcCurrentFrameField = typeof(ItemVisualsController).GetField("currentFrame", anyInst);
+                _w5SkillRevealCompleteField = typeof(SkillController).GetField("_revealComplete", anyInst);
+                _w5SkillCurrentFrameField = typeof(SkillController).GetField("_currentFrame", anyInst);
+                _w5RewardIconRendererField = typeof(RewardController).GetField("iconRenderer", anyInst);
+                _w5RewardWasPurchasedField = typeof(RewardController).GetField("_wasPurchased", anyInst);
+                _w5RewardHideCompleteField = typeof(RewardController).GetField("hideComplete", anyInst);
+                _w5RewardOnSpawnCompleteMethod = typeof(RewardController).GetMethod("OnSpawnComplete", anyInst, null, new[] { typeof(string) }, null);
+                _w5EcPortraitRendererField = typeof(EncounterController).GetField("portrait", anyInst);
+                _w5EcAnimatedPortraitInstanceField = typeof(EncounterController).GetField("_currentAnimatedPortraitInstance", anyInst);
+                _w5RcRevealCompleteField ??= typeof(RewardController).GetField("revealComplete", anyInst);
             }
 
             PatchWave5RevealQueueAndFaceUp(patcher, cardCtrlType);
@@ -267,6 +327,55 @@ internal static partial class CompatAuditPatch
                         optional: true,
                         label: "Wave5.P2_06.ItemBoardAnimationController.PlaySkippedRevealSequence");
                 }
+            }
+
+            // 2b. 问题 #12：Skill / Reward / Encounter 揭示序列收尾兜底（原版 SkillBoardAnimationController 完全无 try/finally）
+            var skillBoardAnimType = typeof(SkillBoardAnimationController);
+            var skillPlayReveal = AccessTools.Method(skillBoardAnimType, "PlayRevealSequence", Type.EmptyTypes);
+            if (skillPlayReveal != null)
+            {
+                patcher.TryPatchMethod(
+                    skillPlayReveal,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ItemBoardPlayRevealPrefix)),
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5SkillBoardPlayRevealFinalizer)),
+                    optional: true,
+                    label: "Wave5.Issue12.SkillBoardAnimationController.PlayRevealSequence");
+            }
+
+            var rewardBoardAnimType = typeof(RewardBoardAnimationController);
+            var rewardPlayReveal = AccessTools.Method(rewardBoardAnimType, "PlayRevealSequence", Type.EmptyTypes);
+            if (rewardPlayReveal != null)
+            {
+                patcher.TryPatchMethod(
+                    rewardPlayReveal,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ItemBoardPlayRevealPrefix)),
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5RewardBoardPlayRevealFinalizer)),
+                    optional: true,
+                    label: "Wave5.Issue12.RewardBoardAnimationController.PlayRevealSequence");
+            }
+
+            var encounterBoardAnimType = typeof(EncounterBoardAnimationController);
+            var encounterPlayReveal = AccessTools.Method(encounterBoardAnimType, "PlayRevealSequence", Type.EmptyTypes);
+            if (encounterPlayReveal != null)
+            {
+                patcher.TryPatchMethod(
+                    encounterPlayReveal,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ItemBoardPlayRevealPrefix)),
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5EncounterBoardPlayRevealFinalizer)),
+                    optional: true,
+                    label: "Wave5.Issue12.EncounterBoardAnimationController.PlayRevealSequence");
+            }
+
+            // 2c. 问题 #12：RewardController.PlaySpawnAnimation 对象池复用前重置残留 selected / isHovering 参数，
+            //     防止 keepAnimatorStateOnDisable=true 导致 Animator 状态卡死 10s 并阻塞后续 Skill 揭示
+            var rewardPlaySpawn = AccessTools.Method(typeof(RewardController), nameof(RewardController.PlaySpawnAnimation), Type.EmptyTypes);
+            if (rewardPlaySpawn != null)
+            {
+                patcher.TryPatchMethod(
+                    rewardPlaySpawn,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5RewardPlaySpawnPrefix)),
+                    optional: true,
+                    label: "Wave5.Issue12.RewardController.PlaySpawnAnimation");
             }
 
             // 3. BaseCardRevealAnimationDriver.Play：快照保护 + 保留 runtimeAnimatorController + Finalizer 兜底翻面/归正/手牌显形 (P1-14 + P2-06 + P2-07)
@@ -454,6 +563,66 @@ internal static partial class CompatAuditPatch
         {
             MainThreadDispatcher.Enqueue(() => EnsureRevealedCardsFaceUpAndUprightOnMain(snapshotCards, "ItemBoardAnimationController.PlayRevealSequence:Async"));
         }
+    }
+
+    private static Exception Wave5SkillBoardPlayRevealFinalizer(List<object> __state, Exception __exception, ref Task __result)
+        => HandleGenericBoardPlayRevealFinalizer(__state, __exception, ref __result, "SkillBoardAnimationController.PlayRevealSequence");
+
+    private static Exception Wave5RewardBoardPlayRevealFinalizer(List<object> __state, Exception __exception, ref Task __result)
+        => HandleGenericBoardPlayRevealFinalizer(__state, __exception, ref __result, "RewardBoardAnimationController.PlayRevealSequence");
+
+    private static Exception Wave5EncounterBoardPlayRevealFinalizer(List<object> __state, Exception __exception, ref Task __result)
+        => HandleGenericBoardPlayRevealFinalizer(__state, __exception, ref __result, "EncounterBoardAnimationController.PlayRevealSequence");
+
+    private static Exception HandleGenericBoardPlayRevealFinalizer(List<object> snapshotCards, Exception exception, ref Task result, string tag)
+    {
+        try
+        {
+            if (snapshotCards == null || snapshotCards.Count == 0)
+                return exception;
+
+            if (exception != null || result == null || result.IsCompleted)
+            {
+                MainThreadDispatcher.Enqueue(() => EnsureRevealedCardsFaceUpAndUprightOnMain(snapshotCards, tag + ":Sync"));
+                return exception;
+            }
+
+            result = WrapGenericBoardPlayRevealTask(result, snapshotCards, tag);
+        }
+        catch { }
+        return exception;
+    }
+
+    private static async Task WrapGenericBoardPlayRevealTask(Task inner, List<object> snapshotCards, string tag)
+    {
+        try
+        {
+            await inner;
+        }
+        finally
+        {
+            MainThreadDispatcher.Enqueue(() => EnsureRevealedCardsFaceUpAndUprightOnMain(snapshotCards, tag + ":Async"));
+        }
+    }
+
+    private static void Wave5RewardPlaySpawnPrefix(RewardController __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return;
+            if (_w5RewardWasPurchasedField?.GetValue(__instance) is bool purchased && purchased) return;
+
+            var anim = __instance.Animator;
+            if (anim != null && anim.isActiveAndEnabled && anim.runtimeAnimatorController != null)
+            {
+                anim.ResetTrigger(_w5RewardAnimSelectedHash);
+                if (!__instance.IsHovering)
+                {
+                    anim.SetBool(_w5RewardAnimIsHoveringHash, false);
+                }
+            }
+        }
+        catch { }
     }
 
     private static bool Wave5ItemBoardPlaySkippedRevealPrefix(object __instance, ref Task __result)
@@ -749,42 +918,1010 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static bool IsSelectionRecoveryAppState(string appStateName)
+        => appStateName is "LootState" or "ChoiceState" or "TournamentPvpChoiceState" or "EncounterState" or "LevelUpState" or "PedestalState";
+
+    private static bool IsSelectionRecoveryRunState(ERunState runState)
+        => runState is ERunState.Loot or ERunState.Choice or ERunState.TournamentPvpChoice or ERunState.Encounter or ERunState.LevelUp or ERunState.Pedestal;
+
+    private static bool IsCardInAnyRevealQueue(BoardManager bm, CardController ctrl)
+    {
+        if (!IsUnityObjectAlive(bm) || ctrl == null) return false;
+        try
+        {
+            var items = bm.cardItemBoardAnimationController?.GetCardsForReveal();
+            if (items != null && items.Contains(ctrl)) return true;
+
+            var skills = bm.skillItemBoardAnimationController?.GetCardsForReveal();
+            if (skills != null && skills.Contains(ctrl)) return true;
+
+            var rewards = bm.rewardItemBoardAnimationController?.GetCardsForReveal();
+            if (rewards != null && rewards.Contains(ctrl)) return true;
+
+            var encs = bm.encounterItemBoardAnimationController?.GetCardsForReveal();
+            if (encs != null && encs.Contains(ctrl)) return true;
+
+            var dataEncs = Data.EncounterItemBoardAnimationController?.GetCardsForReveal();
+            if (dataEncs != null && dataEncs.Contains(ctrl)) return true;
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsCardPendingRemoval(CardController ctrl)
+    {
+        try
+        {
+            var cardData = ctrl?.CardData;
+            if (cardData == null) return false;
+            var pending = Data.CardRemoval?.CardsPendingRemoval;
+            if (pending == null || pending.Count == 0) return false;
+            for (int i = 0; i < pending.Count; i++)
+            {
+                var p = pending[i];
+                if (p != null && (ReferenceEquals(p, cardData) || p.InstanceId == cardData.InstanceId))
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool AnimatorHasBoolParam(Animator anim, int paramHash)
+    {
+        if (anim == null || !anim.isActiveAndEnabled || anim.runtimeAnimatorController == null)
+            return false;
+        try
+        {
+            var parameters = anim.parameters;
+            if (parameters == null) return false;
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                if (parameters[i].nameHash == paramHash && parameters[i].type == AnimatorControllerParameterType.Bool)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool TryGetCardFaceUpParamHash(out int hash)
+    {
+        hash = 0;
+        try
+        {
+            if (_ufAnimCardFaceUpParamField == null)
+            {
+                var defType = AccessTools.TypeByName("TheBazaar.AnimationParameterDefinitions") ?? GameInspector.FindTypeSafe("AnimationParameterDefinitions");
+                _ufAnimCardFaceUpParamField = defType?.GetField("CardFaceUpParam", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            var val = _ufAnimCardFaceUpParamField?.GetValue(null);
+            if (val is int h)
+            {
+                hash = h;
+                return true;
+            }
+            if (val is string s && !string.IsNullOrEmpty(s))
+            {
+                hash = Animator.StringToHash(s);
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool HasDisabledCoreFrameRenderers(GameObject frameRoot)
+    {
+        if (frameRoot == null) return false;
+        try
+        {
+            var renderers = frameRoot.GetComponentsInChildren<Renderer>(includeInactive: false);
+            if (renderers == null || renderers.Length == 0) return false;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                var r = renderers[i];
+                if (r == null || r.enabled) continue;
+                if (r is not (MeshRenderer or SkinnedMeshRenderer or SpriteRenderer)) continue;
+                string rn = r.name ?? "";
+                if (rn.IndexOf("shadow", StringComparison.OrdinalIgnoreCase) >= 0
+                    || rn.IndexOf("debug", StringComparison.OrdinalIgnoreCase) >= 0
+                    || rn.IndexOf("vfx", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    continue;
+                }
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static void EnableCoreFrameRenderers(GameObject frameRoot)
+    {
+        if (frameRoot == null) return;
+        try
+        {
+            var renderers = frameRoot.GetComponentsInChildren<Renderer>(includeInactive: false);
+            if (renderers == null) return;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                var r = renderers[i];
+                if (r == null || r.enabled) continue;
+                if (r is not (MeshRenderer or SkinnedMeshRenderer or SpriteRenderer)) continue;
+                string rn = r.name ?? "";
+                if (rn.IndexOf("shadow", StringComparison.OrdinalIgnoreCase) >= 0
+                    || rn.IndexOf("debug", StringComparison.OrdinalIgnoreCase) >= 0
+                    || rn.IndexOf("vfx", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    continue;
+                }
+                r.enabled = true;
+            }
+        }
+        catch { }
+    }
+
     /// <summary>
-    /// P2-07（RC-CLIENT-REVEAL-DOUBLE-VFX-FACEDOWN）：翻牌收尾或被中途打断后，
-    /// 兜底恢复丢失的 runtimeAnimatorController、强置 FaceUp=true、归正 Rig 旋转与图层并确保可见。
+    /// 问题 #12：ItemController 真视觉恢复（活跃态、Animator、Rig、缩放、CardFaceUp、cardFrameAnchor、卡图/边框渲染器、uiLayer、碰撞体及极端偏位）。
+    /// 绝不唤醒位于未激活对象池内的卡牌，不干扰正在拖拽或悬停的卡牌。
+    /// </summary>
+    private static bool EnsureItemCardVisuallyRestored(ItemController ic, bool forceRigReset)
+    {
+        if (!IsUnityObjectAlive(ic) || ic.IsDragging || ic.IsPurchasedFromClick)
+            return false;
+        if (_w5CardCtrlHasVisualProxyProp?.GetValue(ic) is bool hasProxy && hasProxy)
+            return false;
+
+        Transform parent = ic.transform.parent;
+        if (parent == null || !parent.gameObject.activeInHierarchy)
+            return false;
+
+        bool changed = false;
+
+        if (!ic.gameObject.activeSelf)
+        {
+            ic.gameObject.SetActive(true);
+            changed = true;
+        }
+
+        bool restoredAnim = RestoreCardRuntimeAnimatorControllerIfMissing(ic);
+        if (restoredAnim) changed = true;
+
+        if (!ic.IsHovering && ResetCardRigPoseIfSkewed(ic, forceReset: forceRigReset || restoredAnim))
+        {
+            changed = true;
+        }
+
+        if (IsVisualScaleCollapsed(ic.transform.localScale))
+        {
+            Vector3 targetScale = IsVisualScaleCollapsed(ic.SocketScale) ? Vector3.one : ic.SocketScale;
+            ic.transform.localScale = targetScale;
+            changed = true;
+        }
+
+        var ivc = ic.VisualsController;
+        Transform frameAnchor = ivc != null ? _w5IvcCardFrameAnchorField?.GetValue(ivc) as Transform : null;
+        Renderer illusRenderer = ivc != null ? _w5IvcCardIllustrationRendererField?.GetValue(ivc) as Renderer : null;
+        GameObject curFrame = ivc != null ? _w5IvcCurrentFrameField?.GetValue(ivc) as GameObject : null;
+
+        bool faceDown = false;
+        if (ic.Animator != null && TryGetCardFaceUpParamHash(out int faceUpHash) && AnimatorHasBoolParam(ic.Animator, faceUpHash))
+        {
+            try { faceDown = !ic.Animator.GetBool(faceUpHash); } catch { }
+        }
+
+        bool anchorInactive = frameAnchor != null && !frameAnchor.gameObject.activeSelf;
+        if (!ic.IsCardVisible || anchorInactive || faceDown)
+        {
+            EnsureCardControllerVisibleCache(ic);
+            ForceShowCardController(ic);
+            if (frameAnchor != null && !frameAnchor.gameObject.activeSelf)
+            {
+                frameAnchor.gameObject.SetActive(true);
+            }
+            changed = true;
+        }
+
+        if (illusRenderer != null && !illusRenderer.enabled)
+        {
+            illusRenderer.enabled = true;
+            changed = true;
+        }
+
+        if (curFrame != null)
+        {
+            if (!curFrame.activeSelf)
+            {
+                curFrame.SetActive(true);
+                changed = true;
+            }
+            if (HasDisabledCoreFrameRenderers(curFrame))
+            {
+                EnableCoreFrameRenderers(curFrame);
+                changed = true;
+            }
+        }
+
+        if (!ic.IsHovering && !ic.IsDragging && !ic.IsLockedToSocket)
+        {
+            int expectedLayer = ObjectLayers.uiLayer;
+            bool badLayer = (frameAnchor != null && frameAnchor.gameObject.layer != expectedLayer)
+                || (curFrame != null && curFrame.layer != expectedLayer);
+            if (badLayer)
+            {
+                try { ic.SetArtLayerDefault(); } catch { }
+                changed = true;
+            }
+        }
+
+        if (ic.BoxCollider != null && !ic.BoxCollider.enabled)
+        {
+            ic.BoxCollider.enabled = true;
+            changed = true;
+        }
+
+        bool hasActiveMove = _w5CardCtrlMoveSequenceField?.GetValue(ic) != null;
+        bool moveEnabled = _w5CardCtrlMovementEnabledField?.GetValue(ic) is not bool me || me;
+        bool inPedestal = Data.CurrentState != null && Data.CurrentState.StateName == ERunState.Pedestal;
+        if (!ic.IsHovering && !ic.IsDragging && !ic.IsLockedToSocket && !inPedestal && !hasActiveMove && moveEnabled)
+        {
+            Vector3 expectedLocal = ic.GetDestinationOffset();
+            if ((ic.transform.localPosition - expectedLocal).sqrMagnitude > 25f)
+            {
+                try { ic.MoveToSocket(); } catch { }
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// 问题 #12：SkillController 真视觉恢复（含 _revealComplete 标记、TokenAnchor、_currentFrame 渲染器、SkillMerchantScale 缩放、Rig 与 uiLayer）。
+    /// </summary>
+    private static bool EnsureSkillCardVisuallyRestored(SkillController sc, bool forceRigReset)
+    {
+        if (!IsUnityObjectAlive(sc) || sc.IsDragging || sc.IsLockedToSocket || sc.IsPurchasedFromClick)
+            return false;
+
+        Transform parent = sc.transform.parent;
+        if (parent == null || !parent.gameObject.activeInHierarchy)
+            return false;
+
+        bool changed = false;
+
+        if (!sc.gameObject.activeSelf)
+        {
+            sc.gameObject.SetActive(true);
+            changed = true;
+        }
+
+        bool restoredAnim = RestoreCardRuntimeAnimatorControllerIfMissing(sc);
+        if (restoredAnim) changed = true;
+
+        if (!sc.IsHovering && ResetCardRigPoseIfSkewed(sc, forceReset: forceRigReset || restoredAnim))
+        {
+            changed = true;
+        }
+
+        if (IsVisualScaleCollapsed(sc.transform.localScale))
+        {
+            Vector3 targetScale = IsVisualScaleCollapsed(sc.SocketScale) ? new Vector3(2.2f, 2.2f, 2.2f) : sc.SocketScale;
+            sc.transform.localScale = targetScale;
+            changed = true;
+        }
+
+        bool revealDone = _w5SkillRevealCompleteField?.GetValue(sc) is bool rc && rc;
+        bool tokenInactive = sc.TokenAnchor != null && !sc.TokenAnchor.gameObject.activeSelf;
+        if (!sc.IsCardVisible || tokenInactive || !revealDone)
+        {
+            try
+            {
+                sc.ShowCard(true);
+                sc.CheckHighlightVFX();
+                sc.ShowVFX();
+            }
+            catch { }
+            changed = true;
+        }
+
+        GameObject curFrame = _w5SkillCurrentFrameField?.GetValue(sc) as GameObject;
+        if (curFrame != null)
+        {
+            if (!curFrame.activeSelf)
+            {
+                curFrame.SetActive(true);
+                changed = true;
+            }
+            if (HasDisabledCoreFrameRenderers(curFrame))
+            {
+                EnableCoreFrameRenderers(curFrame);
+                changed = true;
+            }
+        }
+
+        if (!sc.IsHovering && !sc.IsDragging && !sc.IsLockedToSocket)
+        {
+            if (sc.TokenAnchor != null && sc.TokenAnchor.gameObject.layer != ObjectLayers.uiLayer)
+            {
+                try { sc.SetArtLayerDefault(); } catch { }
+                changed = true;
+            }
+        }
+
+        if (sc.BoxCollider != null && !sc.BoxCollider.enabled)
+        {
+            sc.BoxCollider.enabled = true;
+            changed = true;
+        }
+
+        bool hasActiveMove = _w5CardCtrlMoveSequenceField?.GetValue(sc) != null;
+        bool moveEnabled = _w5CardCtrlMovementEnabledField?.GetValue(sc) is not bool me || me;
+        if (!sc.IsHovering && !sc.IsDragging && !hasActiveMove && moveEnabled)
+        {
+            Vector3 expectedLocal = sc.GetDestinationOffset();
+            if ((sc.transform.localPosition - expectedLocal).sqrMagnitude > 25f)
+            {
+                try { sc.MoveToSocket(); } catch { }
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// 问题 #12：RewardController 真视觉恢复（解除对象池复用导致的 isVisible=false / revealComplete=false 卡死，保留已购/退场保护）。
+    /// </summary>
+    private static bool EnsureRewardCardVisuallyRestored(RewardController rc)
+    {
+        if (!IsUnityObjectAlive(rc) || rc.IsPurchasedFromClick)
+            return false;
+        if (_w5RewardWasPurchasedField?.GetValue(rc) is bool purchased && purchased)
+            return false;
+        if (_w5RewardHideCompleteField?.GetValue(rc) is bool hidden && hidden)
+            return false;
+
+        Transform parent = rc.transform.parent;
+        if (parent == null || !parent.gameObject.activeInHierarchy)
+            return false;
+
+        bool changed = false;
+
+        if (!rc.gameObject.activeSelf)
+        {
+            rc.gameObject.SetActive(true);
+            changed = true;
+        }
+
+        if (_w5CardCtrlParentAnchorField?.GetValue(rc) is GameObject parentAnchor && parentAnchor != null && !parentAnchor.activeSelf)
+        {
+            parentAnchor.SetActive(true);
+            changed = true;
+        }
+
+        if (IsVisualScaleCollapsed(rc.transform.localScale))
+        {
+            Vector3 targetScale = IsVisualScaleCollapsed(rc.SocketScale) ? Vector3.one : rc.SocketScale;
+            rc.transform.localScale = targetScale;
+            changed = true;
+        }
+
+        if (_w5RewardIconRendererField?.GetValue(rc) is Renderer iconRenderer && iconRenderer != null && !iconRenderer.enabled)
+        {
+            iconRenderer.enabled = true;
+            changed = true;
+        }
+
+        var anim = rc.Animator;
+        bool animInvisible = false;
+        if (anim != null && anim.isActiveAndEnabled && anim.runtimeAnimatorController != null)
+        {
+            if (AnimatorHasBoolParam(anim, _w5RewardAnimIsVisibleHash))
+            {
+                try { animInvisible = !anim.GetBool(_w5RewardAnimIsVisibleHash); } catch { }
+            }
+            if (animInvisible)
+            {
+                try
+                {
+                    anim.ResetTrigger(_w5RewardAnimSelectedHash);
+                    if (!rc.IsHovering)
+                    {
+                        anim.SetBool(_w5RewardAnimIsHoveringHash, false);
+                    }
+                    anim.SetBool(_w5RewardAnimIsVisibleHash, true);
+                }
+                catch { }
+                changed = true;
+            }
+        }
+
+        bool revealDone = _w5RcRevealCompleteField?.GetValue(rc) is bool done && done;
+        if (!rc.IsCardVisible || !revealDone)
+        {
+            try
+            {
+                _w5RewardOnSpawnCompleteMethod?.Invoke(rc, new object[] { "Spawn_Complete" });
+            }
+            catch { }
+
+            if (_w5RcRevealCompleteField?.GetValue(rc) is not bool doneNow || !doneNow)
+            {
+                try { _w5RcRevealCompleteField?.SetValue(rc, true); } catch { }
+            }
+            if (!rc.IsCardVisible)
+            {
+                try { rc.ShowCard(true); } catch { }
+            }
+            changed = true;
+        }
+
+        if (rc.BoxCollider != null && !rc.BoxCollider.enabled)
+        {
+            rc.BoxCollider.enabled = true;
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// 问题 #12：EncounterController 选卡真视觉恢复（复用 LevelUpStashGuard 恢复并补充根缩放、uiLayer 与静态立绘 Renderer 校验）。
+    /// </summary>
+    private static bool EnsureSelectionEncounterCardVisuallyRestored(BoardManager bm, EncounterController ec, bool allowForceStopTimelines)
+    {
+        if (!IsUnityObjectAlive(ec) || ec == Data.CurrentEncounterController || ec.IsPurchasedFromClick)
+            return false;
+
+        bool changed = EnsureEncounterCardVisuallyRestored(bm, ec, allowForceStopTimelines);
+
+        if (!allowForceStopTimelines && IsEncounterStashTimelineActivelyPlaying(ec.gameObject))
+            return changed;
+
+        if (IsVisualScaleCollapsed(ec.transform.localScale))
+        {
+            Vector3 targetScale = IsVisualScaleCollapsed(ec.SocketScale) ? Vector3.one : ec.SocketScale;
+            ec.transform.localScale = targetScale;
+            changed = true;
+        }
+
+        if (!ec.IsHovering && !ec.IsLockedToSocket && ec.CardVisuals != null && ec.CardVisuals.layer != ObjectLayers.uiLayer)
+        {
+            try { ec.SetArtLayerDefault(); } catch { }
+            changed = true;
+        }
+
+        if (_w5EcPortraitRendererField?.GetValue(ec) is SpriteRenderer sr && sr != null && sr.sprite != null && !sr.enabled)
+        {
+            // IPortraitAssetData.UseAnimatedPortrait 在 EncounterAssetDataSO 上为显式接口实现，必须强类型接口判别并同步校验动态 Spine 实例
+            bool useAnimated = ec.CurrentEncounterDataObject is TheBazaar.Assets.Scripts.ScriptableObjectsScripts.IPortraitAssetData portraitData
+                && portraitData.UseAnimatedPortrait;
+            bool hasLiveAnimatedPortrait = _w5EcAnimatedPortraitInstanceField?.GetValue(ec) is GameObject animPortrait
+                && IsUnityObjectAlive(animPortrait);
+            if (!useAnimated && !hasLiveAnimatedPortrait)
+            {
+                sr.enabled = true;
+                changed = true;
+            }
+        }
+
+        // 问题 #13：ChoiceState / TournamentPvpChoiceState 稳态下校验卡槽位于 opponentBoardAnchor、局部坐标未越界且 ec 贴合 mapOffset
+        if (!ec.IsHovering
+            && !ec.IsLockedToSocket
+            && _w5CardCtrlMoveSequenceField?.GetValue(ec) == null
+            && Data.CurrentState != null
+            && (Data.CurrentState.StateName == ERunState.Choice || Data.CurrentState.StateName == ERunState.TournamentPvpChoice)
+            && IsUnityObjectAlive(bm))
+        {
+            Transform oppBoardAnchor = bm.GetAnchor(AnchorSide.Opponent, AnchorType.Board);
+            Transform socket = ResolveAuthoritativeSocketTransform(ec) ?? ec.transform.parent;
+            if (IsUnityObjectAlive(oppBoardAnchor) && IsUnityObjectAlive(socket))
+            {
+                if (socket.parent != oppBoardAnchor || IsChoiceSocketOutOfBounds(socket, CountLiveChoiceSelectionCards()))
+                {
+                    if (NormalizeChoiceSocketsDeterministic(bm, cardsOrNull: null, reason: "EnsureSelectionEncounter"))
+                    {
+                        changed = true;
+                    }
+                }
+
+                if (ec.transform.parent != socket)
+                {
+                    ec.transform.SetParent(socket, worldPositionStays: false);
+                    changed = true;
+                }
+
+                Vector3 mapOffset = GetEncounterMapOffsetSafe(ec);
+                if ((ec.transform.localPosition - mapOffset).sqrMagnitude > 0.01f)
+                {
+                    ec.transform.SetLocalPositionAndRotation(mapOffset, Quaternion.identity);
+                    changed = true;
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  问题 #13：ChoiceState 确定性本地排版归一化 + PvP 战中顶栏头像锚点守卫
+    // ════════════════════════════════════════════════════════════════════════
+
+    private sealed class ChoiceLayoutGuardState
+    {
+        public List<object> EnabledColliders;
+        public bool HadDisabledColliderWhileStorageOpen;
+    }
+
+    private static bool IsEligibleChoiceLayoutCard(object cardObj, object opponent)
+    {
+        if (cardObj == null) return false;
+        if (cardObj is ICard ic)
+        {
+            if (ic.LeftSocketId.HasValue) return false;
+            if (ic.Type == ECardType.Skill && opponent != null && ReferenceEquals(ic.Owner, opponent))
+                return false;
+            return true;
+        }
+        if (GameInspector.GetMember(cardObj, "LeftSocketId") != null) return false;
+        if (GameInspector.GetMember(cardObj, "Type") is ECardType ct && ct == ECardType.Skill)
+        {
+            var owner = GameInspector.GetMember(cardObj, "Owner");
+            if (opponent != null && ReferenceEquals(owner, opponent)) return false;
+        }
+        return true;
+    }
+
+    private static float ResolveChoiceCardFallbackWidth(CardController ctrl, object cardObj)
+    {
+        if (ctrl is EncounterController) return 2.517f;
+        ECardSize size = ECardSize.Small;
+        if (cardObj is ICard ic) size = ic.Size;
+        else if (ctrl?.CardData != null) size = ctrl.CardData.Size;
+
+        return size switch
+        {
+            ECardSize.Small => 1.64f,
+            ECardSize.Medium => 3.28f,
+            ECardSize.Large => 4.92f,
+            _ => 2.517f,
+        };
+    }
+
+    private static bool IsChoiceSocketOutOfBounds(Transform socket, int choiceCount)
+    {
+        if (!IsUnityObjectAlive(socket)) return false;
+        Vector3 lp = socket.localPosition;
+        if (!float.IsFinite(lp.x) || !float.IsFinite(lp.y) || !float.IsFinite(lp.z))
+            return true;
+        float maxZ = choiceCount >= 5 ? 3.20f : 2.50f;
+        if (lp.z < 0.20f || lp.z > maxZ || Mathf.Abs(lp.x) > 8.0f)
+            return true;
+        if (choiceCount <= 1 && Mathf.Abs(lp.x) > 0.35f)
+            return true;
+        return false;
+    }
+
+    private static int CountLiveChoiceSelectionCards()
+    {
+        try
+        {
+            var lookup = Data.CardAndSkillLookup;
+            var entities = Data.Entities;
+            if (lookup?.CardControllerDictionary == null || entities == null) return 0;
+
+            var opponent = Data.Run?.Opponent;
+            int count = 0;
+            foreach (var kv in lookup.CardControllerDictionary)
+            {
+                CardController ctrl = kv.Value;
+                if (!IsUnityObjectAlive(ctrl) || ctrl == Data.CurrentEncounterController) continue;
+                if (ctrl.boardSection != BazaarBoard.ESections.Opponent) continue;
+                var cardData = ctrl.CardData;
+                if (cardData == null || !entities.ContainsKey(cardData.InstanceId)) continue;
+                if (IsCardPendingRemoval(ctrl)) continue;
+                if (!IsEligibleChoiceLayoutCard(cardData, opponent)) continue;
+                if (ctrl is EncounterController or ItemController or SkillController or RewardController)
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static void PrepareChoiceSocketsBeforeLayout(object bmObj, IEnumerable cards, out ChoiceLayoutGuardState state)
+    {
+        state = null;
+        if (bmObj is not BoardManager bm || !IsUnityObjectAlive(bm) || cards == null) return;
+        if (!EnsureColliderLayoutGuardDelegates()) return;
+
+        var lookup = Data.CardAndSkillLookup;
+        if (lookup == null) return;
+
+        Transform oppBoardAnchor = bm.GetAnchor(AnchorSide.Opponent, AnchorType.Board);
+        var opponent = Data.Run?.Opponent;
+        bool storageOpen = Data.IsStorageOpen;
+        bool hasEligibleCard = false;
+
+        foreach (var cardObj in cards)
+        {
+            if (!IsEligibleChoiceLayoutCard(cardObj, opponent)) continue;
+
+            var ctrlObj = GameInspector.GetCardControllerFast(lookup, cardObj);
+            if (ctrlObj == null)
+            {
+                _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                ctrlObj = _getCardControllerMethod?.Invoke(lookup, new[] { cardObj });
+            }
+            if (ctrlObj is not CardController ctrl || !IsUnityObjectAlive(ctrl) || ctrl == Data.CurrentEncounterController)
+                continue;
+
+            hasEligibleCard = true;
+
+            Transform socket = ResolveAuthoritativeSocketTransform(ctrl);
+            if (IsUnityObjectAlive(oppBoardAnchor) && IsUnityObjectAlive(socket) && socket.parent != oppBoardAnchor)
+            {
+                socket.SetParent(oppBoardAnchor, worldPositionStays: false);
+                socket.SetLocalPositionAndRotation(new Vector3(0f, 0.21f, 0f), Quaternion.identity);
+                socket.localScale = Vector3.one;
+            }
+            if (!storageOpen && IsUnityObjectAlive(socket) && !socket.gameObject.activeSelf)
+            {
+                socket.gameObject.SetActive(true);
+            }
+
+            var col = ctrl.gameObject.GetComponent(_ufUnityColliderType);
+            if (col != null && !_ufColliderGetEnabledDelegate(col))
+            {
+                _ufColliderSetEnabledDelegate(col, true);
+                state ??= new ChoiceLayoutGuardState();
+                state.EnabledColliders ??= new List<object>(8);
+                state.EnabledColliders.Add(col);
+                if (storageOpen)
+                {
+                    state.HadDisabledColliderWhileStorageOpen = true;
+                }
+            }
+        }
+
+        if (hasEligibleCard)
+        {
+            // 只要存在选卡即强制 Physics.SyncTransforms()，杜绝同帧回挂/启用 Collider 后读取到 0 宽 bounds
+            _ufPhysicsSyncTransformsDelegate?.Invoke();
+            if (state?.EnabledColliders != null && state.EnabledColliders.Count > 0)
+            {
+                Interlocked.Increment(ref _layoutColliderGuardCount);
+            }
+        }
+    }
+
+    private static void FinalizeChoiceSocketsAfterLayout(object bmObj, IEnumerable cards, ChoiceLayoutGuardState state)
+    {
+        try
+        {
+            if (bmObj is BoardManager bm && IsUnityObjectAlive(bm))
+            {
+                NormalizeChoiceSocketsDeterministic(bm, cards, reason: "LayoutChoicesChoice");
+
+                // 根因 RC3B：严禁在开包排布期间置 bm.RerollWithStashOpen = true，
+                // 否则原版 EncounterController.PlayStashIn 会跳过 SetParent(socketAnchor) 将卡牌写到 BoardManager.transform 下的错位坐标。
+            }
+        }
+        finally
+        {
+            if (state?.EnabledColliders != null && state.EnabledColliders.Count > 0)
+            {
+                LayoutGuardCardsPostfix(state.EnabledColliders);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 问题 #13 根治核心：使用与世界 Z 完全解耦的确定性本地坐标公式重排 Choice 选卡卡槽。
+    /// 彻底根治原版 BoardManager.LayoutChoicesChoice 将 world.z - 1f 写入 local.z 与零宽碰撞体导致的 (+1.26, -1.00) 漂移错位。
+    /// </summary>
+    private static bool NormalizeChoiceSocketsDeterministic(BoardManager bm, IEnumerable cardsOrNull, string reason)
+    {
+        if (_w5NormalizingChoiceSockets || !IsUnityObjectAlive(bm)) return false;
+
+        _w5NormalizingChoiceSockets = true;
+        List<object> tempEnabledCols = null;
+        try
+        {
+            Transform oppBoardAnchor = bm.GetAnchor(AnchorSide.Opponent, AnchorType.Board);
+            var lookup = Data.CardAndSkillLookup;
+            if (!IsUnityObjectAlive(oppBoardAnchor) || lookup == null) return false;
+
+            var opponent = Data.Run?.Opponent;
+            var entries = new List<(object CardObj, CardController Ctrl, Transform Socket, Collider Col)>(8);
+            var seen = new HashSet<CardController>();
+
+            if (cardsOrNull != null)
+            {
+                foreach (var cardObj in cardsOrNull)
+                {
+                    if (!IsEligibleChoiceLayoutCard(cardObj, opponent)) continue;
+
+                    var ctrlObj = GameInspector.GetCardControllerFast(lookup, cardObj);
+                    if (ctrlObj == null)
+                    {
+                        _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        ctrlObj = _getCardControllerMethod?.Invoke(lookup, new[] { cardObj });
+                    }
+                    if (ctrlObj is not CardController ctrl || !IsUnityObjectAlive(ctrl) || ctrl == Data.CurrentEncounterController)
+                        continue;
+                    if (!seen.Add(ctrl)) continue;
+
+                    Transform socket = ResolveAuthoritativeSocketTransform(ctrl);
+                    if (!IsUnityObjectAlive(socket)) continue;
+
+                    Collider col = ctrl.gameObject.GetComponent<Collider>();
+                    entries.Add((cardObj, ctrl, socket, col));
+                }
+            }
+            else if (lookup.CardControllerDictionary != null && Data.Entities != null)
+            {
+                foreach (var kv in lookup.CardControllerDictionary)
+                {
+                    CardController ctrl = kv.Value;
+                    if (!IsUnityObjectAlive(ctrl) || ctrl == Data.CurrentEncounterController) continue;
+                    if (ctrl.boardSection != BazaarBoard.ESections.Opponent) continue;
+                    var cardData = ctrl.CardData;
+                    if (cardData == null || !Data.Entities.ContainsKey(cardData.InstanceId)) continue;
+                    if (IsCardPendingRemoval(ctrl)) continue;
+                    if (!IsEligibleChoiceLayoutCard(cardData, opponent)) continue;
+                    if (ctrl is not (EncounterController or ItemController or SkillController or RewardController))
+                        continue;
+                    if (!seen.Add(ctrl)) continue;
+
+                    Transform socket = ResolveAuthoritativeSocketTransform(ctrl);
+                    if (!IsUnityObjectAlive(socket)) continue;
+
+                    Collider col = ctrl.gameObject.GetComponent<Collider>();
+                    entries.Add((cardData, ctrl, socket, col));
+                }
+
+                // 自愈扫描路径按当前本地 X 稳定升序（同坐标按 InstanceId 兜底），维持原有左右顺序
+                entries.Sort((a, b) =>
+                {
+                    int cmp = a.Socket.localPosition.x.CompareTo(b.Socket.localPosition.x);
+                    if (cmp != 0) return cmp;
+                    string idA = a.Ctrl.CardData != null ? a.Ctrl.CardData.InstanceId.ToString() : string.Empty;
+                    string idB = b.Ctrl.CardData != null ? b.Ctrl.CardData.InstanceId.ToString() : string.Empty;
+                    return string.CompareOrdinal(idA, idB);
+                });
+            }
+
+            int m = entries.Count;
+            if (m == 0) return false;
+
+            if (EnsureColliderLayoutGuardDelegates())
+            {
+                if (cardsOrNull == null)
+                {
+                    for (int i = 0; i < m; i++)
+                    {
+                        var col = entries[i].Col;
+                        if (col != null && !col.enabled)
+                        {
+                            col.enabled = true;
+                            tempEnabledCols ??= new List<object>(4);
+                            tempEnabledCols.Add(col);
+                        }
+                    }
+                }
+                _ufPhysicsSyncTransformsDelegate?.Invoke();
+            }
+
+            var widths = new float[m];
+            float totalW = 0f;
+            float maxExtZ = 0f;
+            for (int i = 0; i < m; i++)
+            {
+                var (cardObj, ctrl, _, col) = entries[i];
+                float w = (col != null && col.bounds.size.x >= 0.5f)
+                    ? col.bounds.size.x
+                    : ResolveChoiceCardFallbackWidth(ctrl, cardObj);
+                float extZ = (col != null && col.bounds.extents.z >= 0.5f)
+                    ? col.bounds.extents.z
+                    : 1.0945f;
+                widths[i] = w;
+                totalW += w;
+                if (extZ > maxExtZ) maxExtZ = extZ;
+            }
+
+            const float gap = 0.8f;
+            const float baseLocalZ = 0.745f;
+            totalW += gap * (m - 1);
+            float zArc = Mathf.Max(0f, maxExtZ - 0.2f);
+            float mid = (m + 1) * 0.5f;
+            float cursorX = -0.5f * totalW;
+
+            bool adjustedAny = false;
+            for (int i = 0; i < m; i++)
+            {
+                var (_, ctrl, socket, _) = entries[i];
+                bool wrongParent = socket.parent != oppBoardAnchor;
+                if (wrongParent)
+                {
+                    socket.SetParent(oppBoardAnchor, worldPositionStays: false);
+                }
+
+                float curY = socket.localPosition.y;
+                float localY = (float.IsFinite(curY) && curY >= 0.01f && curY <= 1.0f) ? curY : 0.21f;
+                float localX = cursorX + widths[i] * 0.5f;
+                float localZ = baseLocalZ + (ctrl is EncounterController ? zArc * Mathf.Floor(Mathf.Abs(mid - (i + 1))) : 0f);
+                Vector3 targetLocalPos = new Vector3(localX, localY, localZ);
+
+                if (wrongParent
+                    || (socket.localPosition - targetLocalPos).sqrMagnitude > 1e-4f
+                    || Quaternion.Angle(socket.localRotation, Quaternion.identity) > 0.5f
+                    || (socket.localScale - Vector3.one).sqrMagnitude > 1e-4f)
+                {
+                    socket.SetLocalPositionAndRotation(targetLocalPos, Quaternion.identity);
+                    socket.localScale = Vector3.one;
+                    adjustedAny = true;
+                }
+
+                cursorX += widths[i] + gap;
+            }
+
+            if (adjustedAny)
+            {
+                int cnt = Interlocked.Increment(ref _w5ChoiceLayoutNormalizedCount);
+                if (cnt == 1 || cnt <= 5 || cnt % 20 == 0 || !string.Equals(reason, "LayoutChoicesChoice", StringComparison.Ordinal))
+                {
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"CompatAuditPatch[Issue13]: 确定性本地坐标归一化 {m} 个 Choice 卡槽 (reason={reason}, count={cnt})");
+                }
+            }
+
+            return adjustedAny;
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.NormalizeChoiceSocketsDeterministic: " + ex.Message);
+            return false;
+        }
+        finally
+        {
+            if (tempEnabledCols != null && tempEnabledCols.Count > 0)
+            {
+                LayoutGuardCardsPostfix(tempEnabledCols);
+            }
+            _w5NormalizingChoiceSockets = false;
+        }
+    }
+
+    /// <summary>
+    /// 问题 #13 战中顶栏防线：在 PVPCombatState / ReplayState（非 Recap / 非悬停 / 无 MoveSequence）下，
+    /// 确保 CurrentEncounterController 正确挂在 opponentPortraitBattle 且 localPosition/Rotation/Scale 归零归一。
+    /// </summary>
+    private static void EnsurePvpBattlePortraitAnchoredOnMain(BoardManager bm, string reason)
+    {
+        try
+        {
+            if (AppState.CurrentState is not (PVPCombatState or ReplayState))
+                return;
+            if (!IsUnityObjectAlive(bm) || bm.IsRecapViewOpen)
+                return;
+
+            EncounterController cur = Data.CurrentEncounterController;
+            if (!IsUnityObjectAlive(cur)) return;
+            if (cur.IsHovering || _w5CardCtrlMoveSequenceField?.GetValue(cur) != null)
+                return;
+
+            Transform battleAnchor = _w5BmOpponentPortraitBattleField?.GetValue(bm) as Transform;
+            if (!IsUnityObjectAlive(battleAnchor)) return;
+
+            bool wrongParent = cur.transform.parent != battleAnchor;
+            bool badPos = cur.transform.localPosition.sqrMagnitude > 0.0004f;
+            bool badRot = Quaternion.Angle(cur.transform.localRotation, Quaternion.identity) > 0.5f;
+            bool badScale = (cur.transform.localScale - Vector3.one).sqrMagnitude > 0.0025f;
+            if (!wrongParent && !badPos && !badRot && !badScale)
+                return;
+
+            if (wrongParent)
+            {
+                cur.transform.SetParent(battleAnchor, worldPositionStays: false);
+            }
+            cur.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
+            cur.transform.localScale = Vector3.one;
+
+            int cnt = Interlocked.Increment(ref _w5PvpPortraitAnchorFixedCount);
+            BazaarLauncherPlugin.Log?.LogInfo(
+                $"CompatAuditPatch[Issue13]: 归正 PvP 战中顶栏对手头像锚点 (reason={reason}, wrongParent={wrongParent}, badPos={badPos}, badScale={badScale}, count={cnt})");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.EnsurePvpBattlePortraitAnchoredOnMain: " + ex.Message);
+        }
+    }
+
+    private static void ScheduleWave5PvpPortraitAnchorCheck(string reason)
+    {
+        try
+        {
+            int seq = Interlocked.Increment(ref _w5PvpPortraitCheckSeq);
+            EnsurePvpBattlePortraitAnchoredOnMain(Singleton<BoardManager>.Instance, reason + ":Immediate");
+            _ = Task.Delay(300).ContinueWith(_ =>
+            {
+                if (Volatile.Read(ref _w5PvpPortraitCheckSeq) != seq) return;
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    if (Volatile.Read(ref _w5PvpPortraitCheckSeq) != seq) return;
+                    EnsurePvpBattlePortraitAnchoredOnMain(Singleton<BoardManager>.Instance, reason + ":Delayed300ms");
+                });
+            }, TaskScheduler.Default);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// P2-07 + 问题 #12：翻牌收尾或被中途打断后，
+    /// 兜底恢复四类卡牌（Item / Skill / Reward / Encounter）的动画控制器、FaceUp=true、Rig 姿态、缩放、渲染器与默认图层。
     /// </summary>
     private static void EnsureRevealedCardsFaceUpAndUprightOnMain(List<object> cards, string reason)
     {
         if (cards == null || cards.Count == 0) return;
         try
         {
+            var bm = Singleton<BoardManager>.Instance;
+            bool storageOpen = Data.IsStorageOpen;
             int fixedCount = 0;
+
             for (int i = 0; i < cards.Count; i++)
             {
                 var ctrl = cards[i];
-                if (ctrl is not Component comp || comp == null || comp.gameObject == null || !comp.gameObject.activeInHierarchy)
+                if (ctrl is not CardController cc || !IsUnityObjectAlive(cc))
+                    continue;
+                if (cc == Data.CurrentEncounterController || IsCardPendingRemoval(cc))
+                    continue;
+                if (storageOpen && cc.boardSection == BazaarBoard.ESections.Opponent)
                     continue;
 
-                // 跳过正在拖拽中的卡牌，避免干扰玩家拖拽倾角
-                if (string.Equals(ctrl.GetType().Name, "ItemController", StringComparison.Ordinal)
-                    && GameInspector.GetMember(ctrl, "IsDragging") is bool dragging && dragging)
+                bool repaired = false;
+                if (cc is ItemController ic)
                 {
-                    continue;
+                    repaired = EnsureItemCardVisuallyRestored(ic, forceRigReset: false);
+                }
+                else if (cc is SkillController sc)
+                {
+                    repaired = EnsureSkillCardVisuallyRestored(sc, forceRigReset: false);
+                }
+                else if (cc is RewardController rc)
+                {
+                    repaired = EnsureRewardCardVisuallyRestored(rc);
+                }
+                else if (cc is EncounterController ec)
+                {
+                    repaired = EnsureSelectionEncounterCardVisuallyRestored(bm, ec, allowForceStopTimelines: false);
+                }
+                else if (cc.gameObject != null && cc.gameObject.activeInHierarchy)
+                {
+                    bool restoredAnim = RestoreCardRuntimeAnimatorControllerIfMissing(cc);
+                    bool resetPose = ResetCardRigPoseIfSkewed(cc, forceReset: restoredAnim);
+                    EnsureCardControllerVisibleCache(cc);
+                    bool wasInvisible = _ufCardCtrlIsVisibleProp?.GetValue(cc) is bool vis && !vis;
+                    if (wasInvisible || restoredAnim || resetPose)
+                    {
+                        ForceShowCardController(cc);
+                        if (!cc.IsHovering && _w5CardCtrlSetArtLayerDefaultMethod != null && _w5CardCtrlSetArtLayerDefaultMethod.DeclaringType.IsInstanceOfType(cc))
+                        {
+                            try { _w5CardCtrlSetArtLayerDefaultMethod.Invoke(cc, null); } catch { }
+                        }
+                        repaired = true;
+                    }
                 }
 
-                bool restoredAnim = RestoreCardRuntimeAnimatorControllerIfMissing(ctrl);
-                bool resetPose = ResetCardRigPoseIfSkewed(ctrl, forceReset: restoredAnim);
-
-                EnsureCardControllerVisibleCache(ctrl);
-                bool wasInvisible = _ufCardCtrlIsVisibleProp?.GetValue(ctrl) is bool vis && !vis;
-                ForceShowCardController(ctrl);
-
-                if (_w5CardCtrlSetArtLayerDefaultMethod != null && _w5CardCtrlSetArtLayerDefaultMethod.DeclaringType.IsInstanceOfType(ctrl))
-                {
-                    try { _w5CardCtrlSetArtLayerDefaultMethod.Invoke(ctrl, null); } catch { }
-                }
-
-                if (restoredAnim || resetPose || wasInvisible)
+                if (repaired)
                 {
                     fixedCount++;
                 }
@@ -794,7 +1931,7 @@ internal static partial class CompatAuditPatch
             {
                 Interlocked.Add(ref _w5RevealFaceUpRestoredCount, fixedCount);
                 BazaarLauncherPlugin.Log?.LogInfo(
-                    $"CompatAuditPatch[P2-07]: 翻牌收尾兜底恢复 {fixedCount} 张卡牌 FaceUp=true / 旋转归正 / 动画控制器 ({reason})");
+                    $"CompatAuditPatch[P2-07/Issue12]: 翻牌收尾兜底恢复 {fixedCount} 张卡牌可见性/正面/姿态/图层 ({reason})");
             }
         }
         catch (Exception ex)
@@ -804,68 +1941,171 @@ internal static partial class CompatAuditPatch
     }
 
     /// <summary>
-    /// P1-14（RC-PEDESTAL-HAND-VISIBILITY-STRANDED）：在翻牌结束及切入 PedestalState/EncounterState/ChoiceState 稳态点，
-    /// 对所有位于玩家 Hand 且 activeInHierarchy && !IsCardVisible 的卡牌统一补调 ShowCard(true) 与 SetArtLayerDefault()。
+    /// P1-14 兼容入口：转调统一的棋盘手牌 + 选卡区稳态自愈。
     /// </summary>
     private static void ReconcilePlayerHandVisibilityOnMain(string reason)
+        => ReconcileBoardAndSelectionVisibilityOnMain(reason, allowRevealRetry: false, allowForceRevealStranded: false);
+
+    /// <summary>
+    /// P1-14 + 问题 #12（打完小怪点继续后选卡隐身但悬停可见）：
+    /// 在 LootState / ChoiceState / TournamentPvpChoiceState / EncounterState / LevelUpState / PedestalState 稳态点：
+    ///   1. 若待翻牌队列停滞且棋盘已空闲，清理僵尸 SequenceProcessor 节点并补调 PlayRevealAnimations；
+    ///   2. 巡检玩家 Hand 物品与 Opponent 选卡区全部活卡（Item / Skill / Reward / Encounter），修复隐藏/背面/Rig偏斜/缩零/渲染器关闭/错层/Reward未Spawn/Skill未完成揭示。
+    /// </summary>
+    private static void ReconcileBoardAndSelectionVisibilityOnMain(string reason, bool allowRevealRetry, bool allowForceRevealStranded)
     {
         try
         {
             var curAppState = GameInspector.GetCurrentAppState();
             string appStateName = curAppState?.GetType().Name ?? "";
-            if (appStateName is not ("PedestalState" or "EncounterState" or "ChoiceState" or "TournamentPvpChoiceState" or "LevelUpState" or "LootState"))
+            if (!IsSelectionRecoveryAppState(appStateName))
+                return;
+
+            var dataState = Data.CurrentState;
+            if (dataState == null || !IsSelectionRecoveryRunState(dataState.StateName))
                 return;
 
             if (IsNewDayTransitionActiveOrPending())
                 return;
 
-            var run = GameInspector.GetDataRun();
-            var player = run is IRun iRun ? iRun.GetPlayer() : (run != null ? GameInspector.GetMember(run, "Player") : null);
-            var entities = GameInspector.GetDataEntities();
-            var lookup = GameInspector.GetDataLookup();
-            if (player == null || entities == null || lookup == null) return;
+            var bm = Singleton<BoardManager>.Instance;
+            if (!IsUnityObjectAlive(bm) || !bm.IsInitialized)
+                return;
 
-            int recovered = 0;
-            foreach (DictionaryEntry kv in entities)
+            if (IsBoardManagerBusy(bm) || bm.IsBoardStatePresentationLoading || bm.IsCarpetUnrolling)
+                return;
+
+            if (Data.CardRemoval != null && Data.CardRemoval.HasCardsPendingRemoval())
+                return;
+
+            if (Data.TransitionOut != null && Data.TransitionOut.IsProcessing)
+                return;
+
+            if (EncounterPickerMapController.IsExiting)
+                return;
+
+            if (CardController.IsAnyCardDragging)
+                return;
+
+            bool storageBlockingOpponent = Data.IsStorageOpen || bm.StorageMoving || bm.IsHidingStorageItems;
+
+            // 阶段 1：若仍有卡滞留在待翻牌队列且当前允许重试，清理僵尸序列节点后补调 PlayRevealAnimations
+            bool hasQueuedReveal = bm.HasCardsToReveal();
+            if (hasQueuedReveal && allowRevealRetry && !storageBlockingOpponent && Data.CanWeDisplaySequenceNodes)
             {
-                var cardObj = kv.Value;
-                if (cardObj is not ICard ic || ic.Type != ECardType.Item) continue;
-                if (!ReferenceEquals(ic.Owner, player)) continue;
-                if (ic.Section != EInventorySection.Hand) continue;
-
-                var ctrl = GameInspector.GetCardControllerFast(lookup, cardObj);
-                if (ctrl == null)
+                bool tiBusy = Data.TransitionIn is TransitionInComponent tiCheck && tiCheck.IsProcessing;
+                float now = Time.unscaledTime;
+                if ((!tiBusy || allowForceRevealStranded) && (now - _w5LastForceRevealRetryRealtime) >= 1.25f)
                 {
-                    _getCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                    ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { cardObj });
-                }
-                if (ctrl is not Component comp || comp == null || comp.gameObject == null || !comp.gameObject.activeInHierarchy)
-                    continue;
-
-                EnsureCardControllerVisibleCache(ctrl);
-                if (_ufCardCtrlIsVisibleProp?.GetValue(ctrl) is bool visible && !visible)
-                {
-                    RestoreCardRuntimeAnimatorControllerIfMissing(ctrl);
-                    ResetCardRigPoseIfSkewed(ctrl, forceReset: false);
-                    ForceShowCardController(ctrl);
-                    if (_w5CardCtrlSetArtLayerDefaultMethod != null && _w5CardCtrlSetArtLayerDefaultMethod.DeclaringType.IsInstanceOfType(ctrl))
+                    _w5LastForceRevealRetryRealtime = now;
+                    if (Data.SequenceProcessor is SequenceProcessor sp)
                     {
-                        try { _w5CardCtrlSetArtLayerDefaultMethod.Invoke(ctrl, null); } catch { }
+                        PurgeZombieSequenceNodes(sp, includeAllNonPersistent: false, reason: "SelectionRevealRetry:" + appStateName);
                     }
-                    recovered++;
+                    if (Data.TransitionIn is TransitionInComponent tiComp)
+                    {
+                        PurgeSingleZombieModelFromProcessor(_lsuTiCardRevealDataModelField?.GetValue(tiComp) as NodeSequenceDataModel);
+                        PurgeSingleZombieModelFromProcessor(_lsuTiPlayerCarpetDataModelField?.GetValue(tiComp) as NodeSequenceDataModel);
+                    }
+
+                    _ = bm.PlayRevealAnimations();
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"CompatAuditPatch[Issue12]: 检测到待翻牌队列停滞，主动补调 PlayRevealAnimations (state={appStateName}, reason={reason})");
+                    ScheduleWave5PostRevealVerify($"RetryReveal:{appStateName}");
+                    if (!allowForceRevealStranded)
+                    {
+                        return;
+                    }
                 }
             }
 
-            if (recovered > 0)
+            // 阶段 2：逐张核验玩家手牌与对手选卡区全部活卡
+            var run = Data.Run;
+            var player = run?.Player;
+            var entities = Data.Entities;
+            var lookup = Data.CardAndSkillLookup;
+            if (player == null || entities == null || lookup?.CardControllerDictionary == null)
+                return;
+
+            bool hasLiveStashLock = !storageBlockingOpponent && (HasLiveEncounterChoicesToStash(bm) || HasAnyActiveEncounterStashTimeline(bm));
+            bool withinStashGrace = hasLiveStashLock
+                && _lsuLastToggleStorageRealtime > 0f
+                && (Time.unscaledTime - _lsuLastToggleStorageRealtime) < ZombieStashLockTimeoutSec;
+
+            int handRecovered = 0;
+            int selectionRecovered = 0;
+
+            foreach (var kv in lookup.CardControllerDictionary)
             {
-                Interlocked.Add(ref _w5HandVisibilityRecoveredCount, recovered);
+                CardController ctrl = kv.Value;
+                if (!IsUnityObjectAlive(ctrl) || ctrl == Data.CurrentEncounterController)
+                    continue;
+
+                var cardData = ctrl.CardData;
+                if (cardData == null || !entities.ContainsKey(cardData.InstanceId))
+                    continue;
+                if (IsCardPendingRemoval(ctrl))
+                    continue;
+
+                bool isPlayerHandItem = ctrl is ItemController
+                    && ReferenceEquals(cardData.Owner, player)
+                    && cardData.Section == EInventorySection.Hand
+                    && ctrl.boardSection == BazaarBoard.ESections.Player;
+
+                bool isOpponentSelectionCard = ctrl.boardSection == BazaarBoard.ESections.Opponent
+                    && !storageBlockingOpponent
+                    && ctrl is ItemController or SkillController or RewardController or EncounterController;
+
+                if (!isPlayerHandItem && !isOpponentSelectionCard)
+                    continue;
+
+                // 尚在合法待翻牌队列且未到最终强制兜底检查点时，跳过避免抢跑正常入场翻牌动画
+                if (hasQueuedReveal && !allowForceRevealStranded && IsCardInAnyRevealQueue(bm, ctrl))
+                    continue;
+
+                bool repaired = false;
+                if (ctrl is ItemController ic)
+                {
+                    repaired = EnsureItemCardVisuallyRestored(ic, forceRigReset: false);
+                }
+                else if (ctrl is SkillController sc)
+                {
+                    repaired = EnsureSkillCardVisuallyRestored(sc, forceRigReset: false);
+                }
+                else if (ctrl is RewardController rc)
+                {
+                    repaired = EnsureRewardCardVisuallyRestored(rc);
+                }
+                else if (ctrl is EncounterController ec)
+                {
+                    if (withinStashGrace)
+                        continue;
+                    repaired = EnsureSelectionEncounterCardVisuallyRestored(bm, ec, allowForceStopTimelines: allowForceRevealStranded && !withinStashGrace);
+                }
+
+                if (repaired)
+                {
+                    if (isPlayerHandItem) handRecovered++;
+                    else selectionRecovered++;
+                }
+            }
+
+            if (handRecovered > 0)
+            {
+                Interlocked.Add(ref _w5HandVisibilityRecoveredCount, handRecovered);
                 BazaarLauncherPlugin.Log?.LogInfo(
-                    $"CompatAuditPatch[P1-14]: 稳态点补调 ShowCard(true) 恢复 {recovered} 张隐身手牌 (state={appStateName}, reason={reason})");
+                    $"CompatAuditPatch[P1-14]: 稳态点恢复 {handRecovered} 张隐身/异常手牌 (state={appStateName}, reason={reason})");
+            }
+            if (selectionRecovered > 0)
+            {
+                Interlocked.Add(ref _w5SelectionVisibilityRecoveredCount, selectionRecovered);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"CompatAuditPatch[Issue12]: 稳态点恢复 {selectionRecovered} 张隐身/异常选卡 (state={appStateName}, reason={reason})");
             }
         }
         catch (Exception ex)
         {
-            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.ReconcilePlayerHandVisibilityOnMain: " + ex.Message);
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.ReconcileBoardAndSelectionVisibilityOnMain: " + ex.Message);
         }
     }
 
@@ -877,10 +2117,11 @@ internal static partial class CompatAuditPatch
             var bm = GameInspector.GetBoardManagerCached();
             if (IsUnityObjectAlive(bm) && !IsBoardManagerBusy(bm))
             {
-                ReconcilePlayerHandVisibilityOnMain("StateEnterImmediate:" + stateName);
+                ReconcileBoardAndSelectionVisibilityOnMain("StateEnterImmediate:" + stateName, allowRevealRetry: false, allowForceRevealStranded: false);
             }
 
-            foreach (int delayMs in new[] { 350, 1100 })
+            // 三点渐进复核：400ms（常规短翻牌结束）、1250ms（覆盖战后清场/Addressables 加载后重试翻牌）、2500ms（最终兜底强恢复）
+            foreach (var (delayMs, retryReveal, forceStranded) in new[] { (400, false, false), (1250, true, false), (2500, true, true) })
             {
                 _ = Task.Delay(delayMs).ContinueWith(_ =>
                 {
@@ -888,9 +2129,34 @@ internal static partial class CompatAuditPatch
                     MainThreadDispatcher.Enqueue(() =>
                     {
                         if (Volatile.Read(ref _w5HandVisibilitySweepSeq) != seq) return;
-                        var curBm = GameInspector.GetBoardManagerCached();
-                        if (!IsUnityObjectAlive(curBm) || IsBoardManagerBusy(curBm)) return;
-                        ReconcilePlayerHandVisibilityOnMain($"StateEnterSettled({delayMs}ms):{stateName}");
+                        ReconcileBoardAndSelectionVisibilityOnMain(
+                            $"StateEnterSettled({delayMs}ms):{stateName}",
+                            allowRevealRetry: retryReveal,
+                            allowForceRevealStranded: forceStranded);
+                    });
+                }, TaskScheduler.Default);
+            }
+        }
+        catch { }
+    }
+
+    private static void ScheduleWave5PostRevealVerify(string reason)
+    {
+        try
+        {
+            int seq = Interlocked.Increment(ref _w5PostRevealVerifySeq);
+            foreach (var (delayMs, retryReveal, forceStranded) in new[] { (250, false, false), (950, true, true) })
+            {
+                _ = Task.Delay(delayMs).ContinueWith(_ =>
+                {
+                    if (Volatile.Read(ref _w5PostRevealVerifySeq) != seq) return;
+                    MainThreadDispatcher.Enqueue(() =>
+                    {
+                        if (Volatile.Read(ref _w5PostRevealVerifySeq) != seq) return;
+                        ReconcileBoardAndSelectionVisibilityOnMain(
+                            $"PostRevealVerify({delayMs}ms):{reason}",
+                            allowRevealRetry: retryReveal,
+                            allowForceRevealStranded: forceStranded);
                     });
                 }, TaskScheduler.Default);
             }
@@ -1785,9 +3051,11 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static void Wave5CombatStateOnEnterPrefix()
+    private static void Wave5CombatStateOnEnterPrefix(object __instance)
     {
         ForceFinishActiveCardFusionAnimationsOnMain("CombatState.OnEnter");
+        bool isPvp = __instance != null && string.Equals(__instance.GetType().Name, "PVPCombatState", StringComparison.Ordinal);
+        ForceCleanupUpperAreaForCombatOnMain(isPvp ? "PVPCombatState.OnEnter" : "CombatState.OnEnter", isPvp);
     }
 
     /// <summary>
@@ -1923,7 +3191,7 @@ internal static partial class CompatAuditPatch
                     label: "Wave5.P2_11.BoardManager.HandleCardMoved");
             }
 
-            // P1-14：切入 PedestalState / EncounterState / ChoiceState 稳态点手牌可见性兜底
+            // P1-14 + 问题 #12：切入 LootState / ChoiceState / LevelUpState / EncounterState / PedestalState 稳态点手牌与选卡可见性兜底
             var onStateChanged = AccessTools.Method(bmType, "OnStateChanged");
             if (onStateChanged != null)
             {
@@ -1931,7 +3199,52 @@ internal static partial class CompatAuditPatch
                     onStateChanged,
                     postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5HandVisibilityOnStateChangedPostfix)),
                     optional: true,
-                    label: "Wave5.P1_14.BoardManager.OnStateChanged.HandVisibility");
+                    label: "Wave5.P1_14_Issue12.BoardManager.OnStateChanged.Visibility");
+            }
+
+            // 问题 #12：监听 PlayRevealAnimations 忙态早退（HasCardsPendingRemoval / IsLoadingCardsOrCollectibles）及异步结束复核
+            var playRevealAnims = AccessTools.Method(bmType, nameof(BoardManager.PlayRevealAnimations), Type.EmptyTypes);
+            if (playRevealAnims != null)
+            {
+                patcher.TryPatchMethod(
+                    playRevealAnims,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5BoardPlayRevealAnimationsPostfix)),
+                    optional: true,
+                    label: "Wave5.Issue12.BoardManager.PlayRevealAnimations");
+            }
+
+            // 问题 #12：打完小怪点继续（ReplayState.Exit）立即布设战后选卡揭示与可见性稳态巡检
+            var replayExit = AccessTools.Method(typeof(ReplayState), nameof(ReplayState.Exit), Type.EmptyTypes);
+            if (replayExit != null)
+            {
+                patcher.TryPatchMethod(
+                    replayExit,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ReplayExitSelectionVisibilityPostfix)),
+                    optional: true,
+                    label: "Wave5.Issue12.ReplayState.Exit.SelectionVisibility");
+            }
+
+            // 问题 #13：PvP 战中顶栏对手头像锚点归正守卫（AssignNewEncounterToPortrait / SetPortraitFrame）
+            _w5BmOpponentPortraitBattleField = bmType.GetField("opponentPortraitBattle", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var assignPortrait = AccessTools.Method(bmType, nameof(BoardManager.AssignNewEncounterToPortrait));
+            if (assignPortrait != null)
+            {
+                patcher.TryPatchMethod(
+                    assignPortrait,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5AssignNewEncounterToPortraitPostfix)),
+                    optional: true,
+                    label: "Wave5.Issue13.BoardManager.AssignNewEncounterToPortrait");
+            }
+
+            var setPortraitFrame = AccessTools.Method(bmType, "SetPortraitFrame", new[] { typeof(bool), typeof(bool) })
+                ?? AccessTools.Method(bmType, "SetPortraitFrame");
+            if (setPortraitFrame != null)
+            {
+                patcher.TryPatchMethod(
+                    setPortraitFrame,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5SetPortraitFramePostfix)),
+                    optional: true,
+                    label: "Wave5.Issue13.BoardManager.SetPortraitFrame");
             }
         }
         catch (Exception ex)
@@ -2009,10 +3322,94 @@ internal static partial class CompatAuditPatch
             if (obj == null) return;
             var cur = GameInspector.GetMember(obj, "CurrentState");
             string curStateName = cur?.GetType().Name ?? "";
-            if (curStateName is "PedestalState" or "EncounterState" or "ChoiceState" or "TournamentPvpChoiceState")
+            if (IsSelectionRecoveryAppState(curStateName))
             {
+                Interlocked.Increment(ref _w5PvpPortraitCheckSeq);
                 ScheduleWave5HandVisibilitySettleSweep(curStateName);
             }
+            else
+            {
+                // 离开选卡/布阵态（例如进战/进回放/终局）立即取消在途延迟巡检
+                Interlocked.Increment(ref _w5HandVisibilitySweepSeq);
+                Interlocked.Increment(ref _w5PostRevealVerifySeq);
+                if (curStateName is "PVPCombatState" or "ReplayState")
+                {
+                    ScheduleWave5PvpPortraitAnchorCheck("OnStateChanged:" + curStateName);
+                }
+                else
+                {
+                    Interlocked.Increment(ref _w5PvpPortraitCheckSeq);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void Wave5AssignNewEncounterToPortraitPostfix(BoardManager __instance)
+    {
+        try
+        {
+            EnsurePvpBattlePortraitAnchoredOnMain(__instance, "AssignNewEncounterToPortrait");
+        }
+        catch { }
+    }
+
+    private static void Wave5SetPortraitFramePostfix(BoardManager __instance, bool isCombat)
+    {
+        try
+        {
+            if (isCombat)
+            {
+                EnsurePvpBattlePortraitAnchoredOnMain(__instance, "SetPortraitFrame(true)");
+            }
+        }
+        catch { }
+    }
+
+    private static void Wave5ReplayExitSelectionVisibilityPostfix()
+    {
+        try
+        {
+            ScheduleWave5HandVisibilitySettleSweep("ReplayState.Exit");
+        }
+        catch { }
+    }
+
+    private static void Wave5BoardPlayRevealAnimationsPostfix(BoardManager __instance, Task __result)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return;
+            string curStateName = GameInspector.GetAppStateName();
+            if (!IsSelectionRecoveryAppState(curStateName)) return;
+
+            if (__result == null || __result.IsCompleted)
+            {
+                if (__instance.HasCardsToReveal())
+                {
+                    // PlayRevealAnimations 因 HasCardsPendingRemoval / IsLoadingCardsOrCollectibles 提前返回：
+                    // 立即布设多点稳态巡检，待清场/发卡结束后自动补翻与自愈
+                    ScheduleWave5HandVisibilitySettleSweep($"PlayRevealEarlyReturn:{curStateName}");
+                }
+                else
+                {
+                    ScheduleWave5PostRevealVerify($"PlayRevealSync:{curStateName}");
+                }
+                return;
+            }
+
+            long simVer = Volatile.Read(ref _gameSimVersion);
+            _ = __result.ContinueWith(_ =>
+            {
+                if (Volatile.Read(ref _gameSimVersion) != simVer) return;
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    if (Volatile.Read(ref _gameSimVersion) != simVer) return;
+                    string stateNow = GameInspector.GetAppStateName();
+                    if (!IsSelectionRecoveryAppState(stateNow)) return;
+                    ScheduleWave5PostRevealVerify($"PlayRevealAsync:{stateNow}");
+                });
+            }, TaskScheduler.Default);
         }
         catch { }
     }

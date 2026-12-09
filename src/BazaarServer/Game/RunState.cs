@@ -158,6 +158,9 @@ public sealed class RunState
     /// <summary>本局已交手过的 PvP 对手英雄按天序记录（持久化至快照，用于防连续同英雄与单局英雄频次平滑）。</summary>
     public List<string> RecentPvpOpponentHeroes { get; } = new();
 
+    /// <summary>本局已交手过的 PvP 镜像 BoardId 历史（持久化至快照，供 PvpGhostPool 做单局去重）。</summary>
+    public List<string> RecentPvpOpponentBoardIds { get; } = new();
+
     /// <summary>P0-16：本局已完成 PvP 结算的最高天数（覆盖胜/负/平局与托管结算，根治 BossRush/同步平局跨天循环）。</summary>
     public uint LastCompletedPvpDay { get; set; }
 

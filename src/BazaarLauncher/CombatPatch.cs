@@ -118,6 +118,21 @@ internal static class CombatPatch
     private static Func<object, Transform> _getCdAnimatedTransformDelegate;
     private static MethodInfo _cdRendererSetCooldownMethod;
     private static Action<object, string, bool, string> _cdRendererSetCooldownDelegate;
+    private static MethodInfo _critRendererSetTextMethod;
+    private static Action<object, string> _critRendererSetTextDelegate;
+    private static FieldInfo _critRendererCtrlField;
+    private static FieldInfo _cardEffectTmpTextField;
+    private static bool? _lastCritTooltipWasChinese;
+    private static readonly ECardAttributeType[] _critDamageAttrTypes =
+    {
+        ECardAttributeType.DamageCrit,
+        ECardAttributeType.ShieldCrit,
+        ECardAttributeType.HealCrit,
+        ECardAttributeType.BurnCrit,
+        ECardAttributeType.PoisonCrit,
+        ECardAttributeType.RegenCrit,
+        ECardAttributeType.JoyCrit,
+    };
     private static MethodInfo _tooltipGetCurAttrMethod;
     private static Func<object, ECardAttributeType, float> _tooltipGetCurAttrDelegate;
     private static MethodInfo _tooltipNextTierHasAttrMethod;
@@ -438,6 +453,7 @@ internal static class CombatPatch
         PatchDisableTutorials(patcher);
         PatchSmoothCooldownBars(patcher);
         PatchPrecisionCooldownTooltip(patcher);
+        PatchCritDamageTooltip(patcher);
     }
 
     // ── 1. CombatState.GoToNextState 安全切态兜底（P1-29：移除盲切 Loot）───────
@@ -1958,6 +1974,21 @@ internal static class CombatPatch
 
         if (GameInspector.GetMember(cur, "IsReplaying") is bool isRep && isRep) return;
 
+        // Bug 5：玩家已打开战报（Recap）或正在加载/翻转战报牌桌时，立即取消自动跳过，避免强退导致跨态 RecapView 泄漏
+        if (BazaarLauncher.Modules.VanillaRuntimeHotpathPatches.IsRecapViewLoading())
+        {
+            _replayReadyToExit = false;
+            return;
+        }
+        var bmRecapCheck = GameInspector.GetBoardManagerCached();
+        if (bmRecapCheck != null
+            && ((GameInspector.GetMember(bmRecapCheck, "IsRecapViewOpen") is bool recapOpen && recapOpen)
+                || (GameInspector.GetMember(bmRecapCheck, "IsBoardFlipped") is bool boardFlipped && boardFlipped)))
+        {
+            _replayReadyToExit = false;
+            return;
+        }
+
         // P1-02：等待当前 SpawnCombatCards 异步任务完结后再退场（2.5s 安全上限防卡死，超时后由退出取消标记兜底拦截并清理）
         if (Volatile.Read(ref _replaySpawningCount) > 0 && elapsed < 2.5f)
             return;
@@ -3250,5 +3281,133 @@ internal static class CombatPatch
             _cdRendererSetCooldownDelegate(__instance, curText, canFuse && fusedHasAttr, fusedText);
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L2378", diagEx); }
+    }
+
+    // ── 问题 #1（海克斯暴击/爆伤显示）：CritRenderer.RenderFromTooltip 补齐非零 *Crit 爆伤倍率文本 ──
+    private static void PatchCritDamageTooltip(SafeHarmonyPatcher patcher)
+    {
+        try
+        {
+            var critRendererType = AccessTools.TypeByName("TheBazaar.UI.Tooltips.CritRenderer");
+            var tooltipDataType = AccessTools.TypeByName("TheBazaar.Tooltips.CardTooltipData");
+            if (critRendererType == null || tooltipDataType == null) return;
+
+            var renderM = AccessTools.Method(critRendererType, "RenderFromTooltip", new[] { tooltipDataType })
+                ?? AccessTools.Method(critRendererType, "RenderFromTooltip");
+            _critRendererSetTextMethod = AccessTools.Method(critRendererType, "SetCritText", new[] { typeof(string) });
+            _critRendererCtrlField = critRendererType.GetField("_crit", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            if (_critRendererCtrlField != null)
+            {
+                _cardEffectTmpTextField = _critRendererCtrlField.FieldType.GetField("textObject", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            }
+
+            if (_critRendererSetTextMethod != null)
+            {
+                try
+                {
+                    var pInst = Expression.Parameter(typeof(object), "r");
+                    var pText = Expression.Parameter(typeof(string), "txt");
+                    _critRendererSetTextDelegate = Expression.Lambda<Action<object, string>>(
+                        Expression.Call(Expression.Convert(pInst, critRendererType), _critRendererSetTextMethod, pText),
+                        pInst, pText).Compile();
+                }
+                catch
+                {
+                    _critRendererSetTextDelegate = (r, t) => _critRendererSetTextMethod.Invoke(r, new object[] { t });
+                }
+            }
+
+            if (renderM != null && _critRendererSetTextDelegate != null && _tooltipGetCurAttrDelegate != null)
+            {
+                if (patcher.TryPatchMethod(
+                    renderM,
+                    postfix: AccessTools.Method(typeof(CombatPatch), nameof(CritRendererRenderPostfix)),
+                    optional: true,
+                    label: "CritRenderer.RenderFromTooltip.CritDamageBonus"))
+                {
+                    BazaarLauncherPlugin.Log?.LogInfo("Patched CritRenderer.RenderFromTooltip (display non-zero *Crit multiplier bonus alongside crit chance)");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("PatchCritDamageTooltip: " + ex.Message);
+        }
+    }
+
+    private static bool ContainsCjkChar(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c >= '\u4E00' && c <= '\u9FFF') return true;
+        }
+        return false;
+    }
+
+    private static bool IsCritTooltipChineseFallback()
+    {
+        if (_lastCritTooltipWasChinese.HasValue)
+            return _lastCritTooltipWasChinese.Value;
+        var lang = Application.systemLanguage;
+        if (lang == SystemLanguage.Chinese || lang == SystemLanguage.ChineseSimplified || lang == SystemLanguage.ChineseTraditional)
+            return true;
+        return System.Globalization.CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void CritRendererRenderPostfix(object __instance, object tooltipData)
+    {
+        try
+        {
+            if (__instance == null || tooltipData == null || _tooltipGetCurAttrDelegate == null || _critRendererSetTextDelegate == null)
+                return;
+
+            int maxPos = 0;
+            int minNeg = 0;
+            for (int i = 0; i < _critDamageAttrTypes.Length; i++)
+            {
+                int v = Mathf.RoundToInt(_tooltipGetCurAttrDelegate(tooltipData, _critDamageAttrTypes[i]));
+                if (v > maxPos) maxPos = v;
+                else if (v < minNeg) minNeg = v;
+            }
+
+            int bonus = maxPos > 0 ? maxPos : minNeg;
+            if (bonus == 0) return;
+
+            string curText = string.Empty;
+            var critCtrl = _critRendererCtrlField?.GetValue(__instance);
+            if (critCtrl != null && _cardEffectTmpTextField?.GetValue(critCtrl) is TMP_Text tmp && tmp != null)
+            {
+                curText = tmp.text ?? string.Empty;
+            }
+
+            if (curText.IndexOf("爆伤", StringComparison.Ordinal) >= 0
+                || curText.IndexOf("Crit Dmg", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return;
+            }
+
+            int totalPct = Math.Max(0, 200 + bonus);
+            string newText;
+            if (!string.IsNullOrWhiteSpace(curText))
+            {
+                bool isZh = ContainsCjkChar(curText);
+                _lastCritTooltipWasChinese = isZh;
+                newText = isZh
+                    ? $"{curText}（爆伤 {totalPct}%）"
+                    : $"{curText} (Crit Dmg {totalPct}%)";
+            }
+            else
+            {
+                bool isZh = IsCritTooltipChineseFallback();
+                newText = isZh
+                    ? $"爆伤：{totalPct}%"
+                    : $"Crit Dmg: {totalPct}%";
+            }
+
+            _critRendererSetTextDelegate(__instance, newText);
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:CritDamageTooltip", diagEx); }
     }
 }

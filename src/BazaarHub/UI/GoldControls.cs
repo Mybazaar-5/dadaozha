@@ -401,8 +401,10 @@ public sealed class GoldButton : Control
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        if (e.KeyCode is Keys.Enter or Keys.Space)
+        if (Enabled && e.KeyCode is Keys.Enter or Keys.Space)
         {
+            e.Handled = true;
+            e.SuppressKeyPress = true;
             OnClick(EventArgs.Empty);
         }
     }
@@ -434,6 +436,7 @@ public sealed class GoldButton : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
@@ -541,7 +544,7 @@ public sealed class GoldButton : Control
             }
         }
 
-        if (drawTopGloss && rect.Height > 12f)
+        if (drawTopGloss && rect.Height > 12f && rect.Right - r > rect.X + r)
         {
             using var glossPen = new Pen(Color.FromArgb(95, 255, 252, 238), 1f);
             g.DrawLine(glossPen, rect.X + r, rect.Y + 1.2f, rect.Right - r, rect.Y + 1.2f);
@@ -870,7 +873,7 @@ public sealed class StatusPill : Control
 
     private void RecalcWidth()
     {
-        if (!_autoWidth) return;
+        if (!_autoWidth || IsDisposed || Disposing) return;
         Size sz = TextRenderer.MeasureText(
             string.IsNullOrEmpty(Text) ? " " : Text,
             Font,
@@ -899,6 +902,7 @@ public sealed class StatusPill : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
@@ -1004,9 +1008,10 @@ public sealed class GoldTextBox : Control
     [AllowNull]
     public override string Text
     {
-        get => _inner.Text;
+        get => _inner.IsDisposed ? string.Empty : _inner.Text;
         set
         {
+            if (_inner.IsDisposed) return;
             string next = value ?? string.Empty;
             if (_inner.Text != next)
             {
@@ -1019,9 +1024,10 @@ public sealed class GoldTextBox : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool ReadOnly
     {
-        get => _inner.ReadOnly;
+        get => !_inner.IsDisposed && _inner.ReadOnly;
         set
         {
+            if (_inner.IsDisposed) return;
             _inner.ReadOnly = value;
             _inner.BackColor = value ? ColorTranslator.FromHtml("#0D1119") : HubTheme.BgInput;
             _inner.ForeColor = value ? HubTheme.TextSecondary : HubTheme.TextPrimary;
@@ -1033,8 +1039,12 @@ public sealed class GoldTextBox : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string PlaceholderText
     {
-        get => _inner.PlaceholderText;
-        set => _inner.PlaceholderText = value;
+        get => _inner.IsDisposed ? string.Empty : _inner.PlaceholderText;
+        set
+        {
+            if (_inner.IsDisposed) return;
+            _inner.PlaceholderText = value;
+        }
     }
 
     protected override void OnResize(EventArgs e)
@@ -1046,7 +1056,7 @@ public sealed class GoldTextBox : Control
     protected override void OnFontChanged(EventArgs e)
     {
         base.OnFontChanged(e);
-        if (_inner is null) return;
+        if (_inner is null || _inner.IsDisposed) return;
         _inner.Font = Font;
         LayoutInner();
     }
@@ -1054,12 +1064,15 @@ public sealed class GoldTextBox : Control
     protected override void OnClick(EventArgs e)
     {
         base.OnClick(e);
-        _inner?.Focus();
+        if (_inner is not null && !_inner.IsDisposed)
+        {
+            _inner.Focus();
+        }
     }
 
     private void LayoutInner()
     {
-        if (_inner is null) return;
+        if (_inner is null || _inner.IsDisposed) return;
         int padX = HubTheme.Scale(this, 10);
         int innerH = _inner.PreferredHeight;
         int y = Math.Max(4, (Height - innerH) / 2);
@@ -1068,6 +1081,7 @@ public sealed class GoldTextBox : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2 || _inner.IsDisposed) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
@@ -1107,21 +1121,33 @@ public sealed class GoldComboBox : Control
 
         public void Add(object item)
         {
+            _owner.CloseDropDown();
             _items.Add(item);
-            _owner.Invalidate();
+            if (!_owner.IsDisposed && !_owner.Disposing)
+            {
+                _owner.Invalidate();
+            }
         }
 
         public void AddRange(object[] items)
         {
+            _owner.CloseDropDown();
             _items.AddRange(items);
-            _owner.Invalidate();
+            if (!_owner.IsDisposed && !_owner.Disposing)
+            {
+                _owner.Invalidate();
+            }
         }
 
         public void Clear()
         {
+            _owner.CloseDropDown();
             _items.Clear();
             _owner._selectedIndex = -1;
-            _owner.Invalidate();
+            if (!_owner.IsDisposed && !_owner.Disposing)
+            {
+                _owner.Invalidate();
+            }
         }
 
         internal IReadOnlyList<object> Snapshot() => _items;
@@ -1133,6 +1159,7 @@ public sealed class GoldComboBox : Control
 
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
         {
+            if (e.Item.Width <= 4 || e.Item.Height <= 2) return;
             Rectangle rect = new(2, 1, e.Item.Width - 4, e.Item.Height - 2);
             bool hot = e.Item.Selected || e.Item.Pressed;
             Color fill = hot ? ColorTranslator.FromHtml("#263044") : HubTheme.Surface2;
@@ -1149,12 +1176,15 @@ public sealed class GoldComboBox : Control
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = e.Item.Selected ? HubTheme.GoldBright : HubTheme.TextPrimary;
+            e.TextColor = e.Item.Selected
+                ? HubTheme.GoldBright
+                : (e.Item.ForeColor.IsEmpty ? HubTheme.TextPrimary : e.Item.ForeColor);
             base.OnRenderItemText(e);
         }
 
         protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
         {
+            if (e.AffectedBounds.Width <= 1 || e.AffectedBounds.Height <= 1) return;
             using var pen = new Pen(HubTheme.BorderSubtle, 1f);
             e.Graphics.DrawRectangle(pen, 0, 0, e.AffectedBounds.Width - 1, e.AffectedBounds.Height - 1);
         }
@@ -1171,11 +1201,20 @@ public sealed class GoldComboBox : Control
         public override Color MenuItemSelected => HubTheme.Surface3;
     }
 
+    private readonly DarkDropdownRenderer _dropdownRenderer = new();
+    private ContextMenuStrip? _dropDownMenu;
     private int _selectedIndex = -1;
     private bool _hovered;
     private bool _droppedDown;
+    private bool _isHandlingMenuClick;
+    private long _lastSelfToggleCloseTick;
 
     public event EventHandler? SelectedIndexChanged;
+
+    /// <summary>
+    /// 当用户从下拉菜单显式点击并确认某一项时触发（即使与当前 SelectedIndex 相同也会触发，用于覆盖外部自定义值）。
+    /// </summary>
+    public event EventHandler? SelectionCommitted;
 
     public GoldComboBox()
     {
@@ -1206,6 +1245,7 @@ public sealed class GoldComboBox : Control
         get => _selectedIndex;
         set
         {
+            if (IsDisposed || Disposing) return;
             int next = (value >= 0 && value < Items.Count) ? value : -1;
             if (_selectedIndex == next) return;
             _selectedIndex = next;
@@ -1218,6 +1258,24 @@ public sealed class GoldComboBox : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public object? SelectedItem =>
         (_selectedIndex >= 0 && _selectedIndex < Items.Count) ? Items[_selectedIndex] : null;
+
+    /// <summary>
+    /// 安全收起当前下拉菜单（绝不在关闭回调链路内销毁 ContextMenuStrip，避免 WinForms 访问已释放对象）。
+    /// </summary>
+    public void CloseDropDown()
+    {
+        if (_dropDownMenu != null && !_dropDownMenu.IsDisposed && _dropDownMenu.Visible)
+        {
+            try
+            {
+                _dropDownMenu.Close(ToolStripDropDownCloseReason.CloseCalled);
+            }
+            catch
+            {
+                // 忽略窗口句柄销毁过程中的关闭异常
+            }
+        }
+    }
 
     protected override void OnMouseEnter(EventArgs e)
     {
@@ -1233,49 +1291,90 @@ public sealed class GoldComboBox : Control
         Invalidate();
     }
 
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        Invalidate();
+    }
+
+    protected override void OnLostFocus(EventArgs e)
+    {
+        base.OnLostFocus(e);
+        Invalidate();
+    }
+
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        base.OnEnabledChanged(e);
+        Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+        if (!Enabled)
+        {
+            CloseDropDown();
+        }
+        Invalidate();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible)
+        {
+            CloseDropDown();
+        }
+    }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
         if (e.Button == MouseButtons.Left && Enabled)
         {
             Focus();
-            ShowDropDownMenu();
+            ShowDropDownMenu(triggeredByMouse: true);
         }
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
-        if (!Enabled || Items.Count == 0) return;
+        // 仅在获焦且下拉收起时响应滚轮，防止滚动设置页时鼠标滑过误改选项
+        if (!Enabled || !Focused || _droppedDown || Items.Count == 0) return;
         int delta = e.Delta > 0 ? -1 : 1;
-        SelectedIndex = Math.Clamp(_selectedIndex + delta, 0, Items.Count - 1);
+        int baseIdx = _selectedIndex < 0 ? 0 : _selectedIndex;
+        SelectedIndex = Math.Clamp(baseIdx + delta, 0, Items.Count - 1);
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
         if (!Enabled || Items.Count == 0) return;
-        if (e.KeyCode == Keys.Down)
+        if (e.KeyCode == Keys.Down && !e.Alt)
         {
+            e.Handled = true;
             SelectedIndex = Math.Min(Items.Count - 1, _selectedIndex + 1);
         }
         else if (e.KeyCode == Keys.Up)
         {
+            e.Handled = true;
             SelectedIndex = Math.Max(0, _selectedIndex - 1);
         }
-        else if (e.KeyCode is Keys.Space or Keys.Enter)
+        else if (e.KeyCode is Keys.Space or Keys.Enter or Keys.F4 || (e.Alt && e.KeyCode == Keys.Down))
         {
-            ShowDropDownMenu();
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            ShowDropDownMenu(triggeredByMouse: false);
         }
     }
 
-    private void ShowDropDownMenu()
+    private ContextMenuStrip EnsureDropDownMenu()
     {
-        if (Items.Count == 0) return;
+        if (_dropDownMenu != null && !_dropDownMenu.IsDisposed)
+        {
+            return _dropDownMenu;
+        }
 
         var menu = new ContextMenuStrip
         {
-            Renderer = new DarkDropdownRenderer(),
+            Renderer = _dropdownRenderer,
             ShowImageMargin = false,
             BackColor = HubTheme.Surface2,
             ForeColor = HubTheme.TextPrimary,
@@ -1283,40 +1382,201 @@ public sealed class GoldComboBox : Control
             AutoSize = false,
             Padding = new Padding(2, 4, 2, 4)
         };
+        menu.Closed += OnDropDownClosed;
+        _dropDownMenu = menu;
+        return menu;
+    }
 
-        int itemHeight = HubTheme.Scale(this, 28);
-        IReadOnlyList<object> snap = Items.Snapshot();
-        for (int i = 0; i < snap.Count; i++)
+    private void OnDropDownClosed(object? sender, ToolStripDropDownClosedEventArgs e)
+    {
+        _droppedDown = false;
+        // 若用户在展开状态下再次点击本控件本体，AutoClose 先关闭菜单；记录防抖时间戳避免紧随的 MouseDown 立刻重弹
+        if (e.CloseReason == ToolStripDropDownCloseReason.AppClicked &&
+            !IsDisposed && !Disposing && IsHandleCreated)
         {
-            int idx = i;
-            string label = snap[i]?.ToString() ?? string.Empty;
-            var mi = new ToolStripMenuItem(label)
+            try
             {
-                AutoSize = false,
-                Width = Math.Max(Width - 4, HubTheme.Scale(this, 120)),
-                Height = itemHeight,
-                Font = idx == _selectedIndex ? HubTheme.FontBodyBold : Font,
-                ForeColor = idx == _selectedIndex ? HubTheme.GoldLight : HubTheme.TextPrimary
-            };
-            mi.Click += (_, _) => SelectedIndex = idx;
-            menu.Items.Add(mi);
+                if (ClientRectangle.Contains(PointToClient(MousePosition)))
+                {
+                    _lastSelfToggleCloseTick = Environment.TickCount64;
+                }
+            }
+            catch
+            {
+                // 忽略句柄失效瞬间的坐标转换异常
+            }
         }
 
-        menu.Size = new Size(Math.Max(Width, HubTheme.Scale(this, 124)), snap.Count * itemHeight + 10);
-        menu.Closed += (_, _) =>
+        if (!IsDisposed && !Disposing)
         {
-            _droppedDown = false;
             Invalidate();
-            menu.Dispose();
-        };
+        }
+    }
+
+    private void CommitSelectionFromMenu(int index)
+    {
+        if (IsDisposed || Disposing || index < 0 || index >= Items.Count) return;
+
+        _isHandlingMenuClick = true;
+        try
+        {
+            SelectedIndex = index;
+            SelectionCommitted?.Invoke(this, EventArgs.Empty);
+        }
+        finally
+        {
+            _isHandlingMenuClick = false;
+        }
+    }
+
+    private static void ClearAndDisposeMenuItems(ContextMenuStrip menu)
+    {
+        if (menu.Items.Count == 0) return;
+
+        var stale = new ToolStripItem[menu.Items.Count];
+        menu.Items.CopyTo(stale, 0);
+        menu.Items.Clear();
+
+        foreach (ToolStripItem item in stale)
+        {
+            try
+            {
+                if (!item.IsDisposed)
+                {
+                    item.Dispose();
+                }
+            }
+            catch
+            {
+                // 忽略历史菜单项释放异常
+            }
+        }
+    }
+
+    private void ShowDropDownMenu(bool triggeredByMouse)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated || !Enabled || _isHandlingMenuClick || Items.Count == 0)
+        {
+            return;
+        }
+
+        if (_dropDownMenu != null && !_dropDownMenu.IsDisposed && _dropDownMenu.Visible)
+        {
+            CloseDropDown();
+            return;
+        }
+
+        if (triggeredByMouse && Environment.TickCount64 - _lastSelfToggleCloseTick < 250)
+        {
+            _lastSelfToggleCloseTick = 0;
+            return;
+        }
+
+        // 复用控件独占的 ContextMenuStrip 实例，绝不在 Closed 回调内同步 Dispose，根治 ObjectDisposedException
+        ContextMenuStrip menu = EnsureDropDownMenu();
+        menu.SuspendLayout();
+        try
+        {
+            ClearAndDisposeMenuItems(menu);
+            menu.Font = Font;
+
+            int itemHeight = HubTheme.Scale(this, 28);
+            int horizontalPad = HubTheme.Scale(this, 28);
+            int minMenuWidth = Math.Max(Width, HubTheme.Scale(this, 124));
+            IReadOnlyList<object> snap = Items.Snapshot();
+
+            int maxTextWidth = 0;
+            for (int i = 0; i < snap.Count; i++)
+            {
+                string label = snap[i]?.ToString() ?? string.Empty;
+                Font measureFont = i == _selectedIndex ? HubTheme.FontBodyBold : Font;
+                Size sz = TextRenderer.MeasureText(
+                    string.IsNullOrEmpty(label) ? " " : label,
+                    measureFont,
+                    new Size(2000, itemHeight),
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                if (sz.Width > maxTextWidth)
+                {
+                    maxTextWidth = sz.Width;
+                }
+            }
+
+            Rectangle workArea = Screen.FromControl(this).WorkingArea;
+            int maxAllowedWidth = Math.Max(minMenuWidth, workArea.Width / 2);
+            int menuWidth = Math.Min(maxAllowedWidth, Math.Max(minMenuWidth, maxTextWidth + horizontalPad));
+            int itemWidth = Math.Max(40, menuWidth - 4);
+
+            for (int i = 0; i < snap.Count; i++)
+            {
+                int idx = i;
+                string label = snap[i]?.ToString() ?? string.Empty;
+                var mi = new ToolStripMenuItem(label)
+                {
+                    AutoSize = false,
+                    Width = itemWidth,
+                    Height = itemHeight,
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    Font = idx == _selectedIndex ? HubTheme.FontBodyBold : Font,
+                    ForeColor = idx == _selectedIndex ? HubTheme.GoldLight : HubTheme.TextPrimary
+                };
+                mi.Click += (_, _) => CommitSelectionFromMenu(idx);
+                menu.Items.Add(mi);
+            }
+
+            int maxMenuHeight = Math.Max(itemHeight * 3, (workArea.Height * 3) / 5);
+            int desiredHeight = snap.Count * itemHeight + 10;
+            menu.MaximumSize = new Size(maxAllowedWidth, maxMenuHeight);
+            menu.Size = new Size(menuWidth, Math.Min(desiredHeight, maxMenuHeight));
+        }
+        finally
+        {
+            menu.ResumeLayout(true);
+        }
+
+        Point screenOrigin = PointToScreen(new Point(0, Height + 2));
+        Rectangle screenWorkArea = Screen.FromControl(this).WorkingArea;
+        int offsetX = 0;
+        if (screenOrigin.X + menu.Width > screenWorkArea.Right)
+        {
+            offsetX = Math.Max(Width - menu.Width, screenWorkArea.Right - screenOrigin.X - menu.Width);
+        }
 
         _droppedDown = true;
         Invalidate();
-        menu.Show(this, new Point(0, Height + 2));
+        menu.Show(this, new Point(offsetX, Height + 2));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && _dropDownMenu != null)
+        {
+            ContextMenuStrip menu = _dropDownMenu;
+            _dropDownMenu = null;
+            menu.Closed -= OnDropDownClosed;
+            if (!menu.IsDisposed)
+            {
+                try
+                {
+                    if (menu.Visible)
+                    {
+                        menu.Close(ToolStripDropDownCloseReason.CloseCalled);
+                    }
+                }
+                catch
+                {
+                    // 忽略释放阶段的关闭异常
+                }
+
+                menu.Dispose();
+            }
+        }
+
+        base.Dispose(disposing);
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
@@ -1439,6 +1699,7 @@ public sealed class GoldToggleSwitch : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
@@ -1467,7 +1728,7 @@ public sealed class GoldToggleSwitch : Control
         }
 
         float pad = 3f;
-        float knobD = trackH - pad * 2f;
+        float knobD = Math.Max(2f, trackH - pad * 2f);
         float knobX = _checked ? (trackRect.Right - pad - knobD) : (trackRect.X + pad);
         float knobY = trackRect.Y + pad;
 
@@ -1545,6 +1806,7 @@ public sealed class GoldToggleChip : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
@@ -1658,6 +1920,7 @@ public sealed class NavSidebarButton : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
@@ -1826,6 +2089,7 @@ public sealed class ServerModeCard : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
@@ -2000,6 +2264,7 @@ public sealed class PresetOptionCard : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
@@ -2119,6 +2384,7 @@ public sealed class GoldProgressBar : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (Width <= 2 || Height <= 2) return;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;

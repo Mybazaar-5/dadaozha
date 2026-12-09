@@ -139,12 +139,15 @@ public sealed class CardInstance
         => !string.IsNullOrEmpty(attr) && OutputMagnitudeAttributes.Contains(attr);
 
     /// <summary>
-    /// 判断一次卡牌属性修改（光环或行动）是否必须受「目标卡原本已拥有该非光环属性」存在性守卫约束（P1-05 / P1-06）。
-    /// 豁免场景：
+    /// 判断一次卡牌属性修改（光环或行动）是否必须受「目标卡原本已拥有该非光环属性」存在性守卫约束（P1-05 / P1-06 / 问题 #6）。
+    /// 仅豁免：
     /// 1) 非输出量级属性（如 Heated/Chilled/SellPrice/PercentCooldownReduction/CritChance/Ammo/Multicast/Lifesteal 等通用状态或效用属性）；
     /// 2) 显式赋值操作（Set）；
-    /// 3) 显式自身定向修饰（TTargetCardSelf，包含全部附魔自光环与自身公式光环）；
-    /// 4) 目标节点带有显式筛选条件（Target.Conditions != null）。
+    /// 3) 显式自身定向加减修饰（TTargetCardSelf 且非 Multiply/AdditiveMultiply，包含全部附魔自光环与自身公式光环）；
+    ///    注意：Multiply / AdditiveMultiply 对不存在的输出属性恒为 0，即使目标为 TTargetCardSelf（如 Waystones/Blank Slate/Soulstone 等未解锁任务卡附魔倍增光环）
+    ///    也必须受存在性守卫约束，杜绝写入幽灵 AuraMult/PermanentMult/CombatMult 键污染暴击投影与零键清理。
+    /// 不再因为目标节点带有任意筛选条件（如 Crook 仅筛 Medium、Boar Market 筛 Weapon|Shield|Heal、Favorite Toy 仅筛 Toy、Well-Oiled Machine 仅筛 Core、Diana-Saur 仅筛 Dinosaur|Relic）就豁免，
+    /// 彻底根除向非武器/非对应能力卡牌凭空写入假伤害/假护盾/假治疗面板标的问题。
     /// </summary>
     public static bool RequiresExistingOutputAttribute(RuleNode? target, string? attr, string? operation)
     {
@@ -152,10 +155,10 @@ public sealed class CardInstance
             return false;
         if (string.Equals(operation, "Set", StringComparison.OrdinalIgnoreCase))
             return false;
+        if (string.Equals(operation, "Multiply", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(operation, "AdditiveMultiply", StringComparison.OrdinalIgnoreCase))
+            return true;
         if (target == null || string.Equals(target.Type, "TTargetCardSelf", StringComparison.Ordinal))
-            return false;
-        if (target.GetSingleCondition(GameDatabaseLoader.JsonOptions) != null
-            || target.GetConditionList(GameDatabaseLoader.JsonOptions).Count > 0)
             return false;
         return true;
     }
@@ -692,6 +695,14 @@ public sealed class CardInstance
         || EnchantmentAuraAdditiveMult.ContainsKey(attr);
 
     /// <summary>
+    /// 判断卡牌当前原生基模/当前附魔/已完成任务层是否已声明该属性键（不含 Permanent/Day/Hour/Combat/Aura 外部叠层）。
+    /// 用于变形、融合、换/卸附魔与存档恢复时精准识别并清理孤立输出量级属性。
+    /// </summary>
+    public bool HasNativeOutputAttribute(string attr)
+        => !string.IsNullOrEmpty(attr)
+        && (BaseAttributes.ContainsKey(attr) || EnchantmentBaseAttributes.ContainsKey(attr));
+
+    /// <summary>
     /// 判断指定属性键是否存在于该卡牌任一非光环属性层（BaseAttributes、EnchantmentBaseAttributes 及 Permanent/Hour/Day/Combat 各层）。
     /// 刻意排除 AuraAdd/AuraMult/AuraAdditiveMult 及 EnchantmentAura*，避免无条件光环或行动为不具备该能力的卡牌凭空新建输出量级属性（P1-05 / P1-06）。
     /// </summary>
@@ -775,6 +786,7 @@ public sealed class CardInstance
     {
         if (string.IsNullOrEmpty(enchantment)) return;
         if (preventOverride && !string.IsNullOrEmpty(Enchantment)) return;
+        var prevNativeOutputs = CaptureNativeOutputAttributes();
         switch (duration)
         {
             case DurationTarget.Permanent:
@@ -794,6 +806,7 @@ public sealed class CardInstance
                 break;
         }
         RebuildTierAndEnchantmentData();
+        PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
         if (CombatSourceCard == null)
             RefillAmmoToMax();
     }
@@ -829,11 +842,13 @@ public sealed class CardInstance
     /// <summary>P0-04/P0-07：一次性无损同步三层非战斗附魔并按 Hour ?? Day ?? Permanent 收敛表层附魔。</summary>
     internal void SyncNonCombatEnchantments(string? perm, string? day, string? hour)
     {
+        var prevNativeOutputs = CaptureNativeOutputAttributes();
         PermanentEnchantment = string.IsNullOrEmpty(perm) ? null : perm;
         DayEnchantment = string.IsNullOrEmpty(day) ? null : day;
         HourEnchantment = string.IsNullOrEmpty(hour) ? null : hour;
         Enchantment = HourEnchantment ?? DayEnchantment ?? PermanentEnchantment;
         RebuildTierAndEnchantmentData();
+        PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
     }
 
     public void RemoveEnchantment() => RemoveEnchantment(DurationTarget.Permanent);
@@ -844,6 +859,7 @@ public sealed class CardInstance
     /// <summary>按持续时间层级移除附魔并自动回退至外层持久附魔。</summary>
     public void RemoveEnchantment(DurationTarget duration)
     {
+        var prevNativeOutputs = CaptureNativeOutputAttributes();
         switch (duration)
         {
             case DurationTarget.Permanent:
@@ -865,6 +881,7 @@ public sealed class CardInstance
                 break;
         }
         RebuildTierAndEnchantmentData();
+        PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
         if (CombatSourceCard == null)
             RefillAmmoToMax();
     }
@@ -1089,10 +1106,15 @@ public sealed class CardInstance
         }
     }
 
-    public double GetAttributeUnscaled(string attr) => GetAttributeUnscaled(attr, AttachedStandardPrices);
+    public double GetPermanentAttributeBase(string attr) => GetPermanentAttributeBase(attr, AttachedStandardPrices);
 
-    public double GetAttributeUnscaled(string attr, StandardPricesSettings? prices)
+    /// <summary>
+    /// 仅返回模板基础值（含标准买卖价回退）与永久加法层之和，不含 Hour/Day/Combat/Aura 临时与光环层。
+    /// 供局外盘面快照（BoardSnapshotMapper 等）与永久冷却护栏使用，确保与 BoardValidator 往返 100% 无损。
+    /// </summary>
+    public double GetPermanentAttributeBase(string attr, StandardPricesSettings? prices)
     {
+        if (string.IsNullOrEmpty(attr)) return 0;
         if ((attr.Equals("SellPrice", StringComparison.OrdinalIgnoreCase)
              || attr.Equals("BuyPrice", StringComparison.OrdinalIgnoreCase))
             && !BaseAttributes.ContainsKey(attr)
@@ -1107,6 +1129,111 @@ public sealed class CardInstance
         }
         var baseVal = BaseAttributes.GetValueOrDefault(attr, 0);
         return baseVal + PermanentAdd.GetValueOrDefault(attr, 0);
+    }
+
+    public double GetAttributeUnscaled(string attr) => GetAttributeUnscaled(attr, AttachedStandardPrices);
+
+    /// <summary>
+    /// 对齐官方 ICard.GetUnscaledAttributeValue 语义：返回卡牌当前未乘以倍率缩放层（AdditiveMult / PureMult 与冷却/节奏百分比缩减）的加法净值
+    /// （Base + PermanentAdd + HourAdd + DayAdd + CombatAdd + AuraAdd）。
+    /// 供 TReferenceValueCardAttributeUnscaled 翻倍/百分比增减规则使用，使 (sum + k * unscaled) * M == (1 + k) * (sum * M) 严格成立：
+    /// 既正确计入战中累加、临时层与平加光环（如 Cheese Wheel / Atlas Stone / Bottled Explosion / Runic Blade / Fruit Press / Torch / Momma-Saur / Spotlight / Drag Racer / Amp / Double Down / Caustic Solvent / Billboard / Sunderer），
+    /// 又绝不重复放大光环或战中乘区（如 Shielded ×2 / Big Guns ×2 / Golden ×2 / Dragon Heart ×2）。
+    /// </summary>
+    public double GetAttributeUnscaled(string attr, StandardPricesSettings? prices)
+    {
+        if (string.IsNullOrEmpty(attr)) return 0;
+
+        char c0 = attr[0];
+        if (c0 is 'A' or 'a')
+        {
+            if (attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase))
+                return CurrentAmmo;
+        }
+        else if (c0 is 'C' or 'c')
+        {
+            if (attr.Equals("Counter", StringComparison.OrdinalIgnoreCase))
+                return TimesFiredThisFight;
+            if (attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase))
+            {
+                double cdMax = GetAttributeUnscaled("CooldownMax", prices);
+                if (cdMax <= 0) return 0;
+                return (CombatSourceCard != null || CooldownProgressMs > 0)
+                    ? Math.Max(0.0, cdMax - CooldownProgressMs)
+                    : cdMax;
+            }
+        }
+        else if (c0 is 'Q' or 'q')
+        {
+            if (attr.StartsWith("Quest_", StringComparison.OrdinalIgnoreCase))
+            {
+                bool hasExplicitAttr = BaseAttributes.ContainsKey(attr)
+                    || PermanentAdd.ContainsKey(attr)
+                    || HourAdd.ContainsKey(attr)
+                    || DayAdd.ContainsKey(attr)
+                    || CombatAdd.ContainsKey(attr)
+                    || AuraAdd.ContainsKey(attr);
+                if (!hasExplicitAttr && HasQuestProgress(attr))
+                    return GetQuestProgress(attr);
+            }
+        }
+        else if (c0 is 'T' or 't')
+        {
+            if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
+            {
+                double rawTiny = Math.Max(0.0, GetAdditiveSumAllLayers("Tiny", prices));
+                if (rawTiny > 0) return rawTiny;
+                return HasExplicitTag("Tiny") ? 1.0 : 0.0;
+            }
+        }
+        else if (c0 is 'F' or 'f')
+        {
+            if (attr.Equals("Flying", StringComparison.OrdinalIgnoreCase))
+            {
+                double rawFly = GetAdditiveSumAllLayers("Flying", prices);
+                if (IsFlying)
+                    return Math.Max(1.0, 1.0 + rawFly);
+                return Math.Max(0.0, rawFly);
+            }
+            if (attr.Equals("Freeze", StringComparison.OrdinalIgnoreCase))
+                return FreezeMs > 0 ? FreezeMs : Math.Max(0.0, GetAdditiveSumAllLayers("Freeze", prices));
+        }
+        else if (c0 is 'H' or 'h')
+        {
+            if (attr.Equals("Haste", StringComparison.OrdinalIgnoreCase))
+                return HasteMs > 0 ? HasteMs : Math.Max(0.0, GetAdditiveSumAllLayers("Haste", prices));
+        }
+        else if (c0 is 'S' or 's')
+        {
+            if (attr.Equals("Slow", StringComparison.OrdinalIgnoreCase))
+                return SlowMs > 0 ? SlowMs : Math.Max(0.0, GetAdditiveSumAllLayers("Slow", prices));
+        }
+
+        double sum = GetAdditiveSumAllLayers(attr, prices);
+        bool allowNegative = AllowsNegativeCardAttribute(attr);
+        if (!double.IsFinite(sum))
+            sum = SafeMath.ClampFinite(sum, allowNegative ? -SafeMath.DefaultCombatMax : 0.0, SafeMath.DefaultCombatMax, 0.0);
+
+        if (c0 is 'H' or 'h' && Heated && sum <= 0 && attr.Equals("Heated", StringComparison.OrdinalIgnoreCase))
+            return 1;
+        if (c0 is 'C' or 'c' && Chilled && sum <= 0 && attr.Equals("Chilled", StringComparison.OrdinalIgnoreCase))
+            return 1;
+
+        if (!allowNegative && sum < 0)
+            return 0;
+
+        return SafeMath.ClampFinite(sum, allowNegative ? -SafeMath.DefaultCombatMax : 0.0, SafeMath.DefaultCombatMax, 0.0);
+    }
+
+    private double GetAdditiveSumAllLayers(string attr, StandardPricesSettings? prices = null)
+    {
+        double sum = GetEffectiveBaseAttribute(attr, prices);
+        if (PermanentAdd.Count > 0 && PermanentAdd.TryGetValue(attr, out var pa)) sum += pa;
+        if (HourAdd.Count > 0 && HourAdd.TryGetValue(attr, out var ha)) sum += ha;
+        if (DayAdd.Count > 0 && DayAdd.TryGetValue(attr, out var da)) sum += da;
+        if (CombatAdd.Count > 0 && CombatAdd.TryGetValue(attr, out var ca)) sum += ca;
+        if (AuraAdd.Count > 0 && AuraAdd.TryGetValue(attr, out var aa)) sum += aa;
+        return sum;
     }
 
     /// <summary>P0-02：判断卡牌是否在基础/附魔/任意修饰层中显式声明了该属性键。</summary>
@@ -1193,15 +1320,15 @@ public sealed class CardInstance
         return false;
     }
 
-    public double GetAttribute(string attr) => GetAttributeWithCooldownFloor(attr, 1000.0, AttachedStandardPrices);
+    public double GetAttribute(string attr) => GetAttributeWithCooldownFloor(attr, GameDefaults.OfficialMinCooldownFloorMs, AttachedStandardPrices);
 
     public double GetAttribute(string attr, StandardPricesSettings? prices)
-        => GetAttributeWithCooldownFloor(attr, 1000.0, prices);
+        => GetAttributeWithCooldownFloor(attr, GameDefaults.OfficialMinCooldownFloorMs, prices);
 
     /// <summary>
     /// D1-P1-16：允许调用方传入自定义冷却下限（默认 1000ms，战斗模拟支持 200..1000ms 词条动态下限而不被提前硬钳）。
     /// </summary>
-    public double GetAttributeWithCooldownFloor(string attr, double minCooldownFloorMs = 1000.0, StandardPricesSettings? prices = null)
+    public double GetAttributeWithCooldownFloor(string attr, double minCooldownFloorMs = GameDefaults.OfficialMinCooldownFloorMs, StandardPricesSettings? prices = null)
     {
         if (string.IsNullOrEmpty(attr)) return 0;
 
@@ -1322,7 +1449,11 @@ public sealed class CardInstance
                 // 对齐官方冷却下限：取消旧版 90%（最多降到原物品 10%）人为截断，允许百分比减免达到 100% 并统一由 floorMs（默认 1000ms）钳底；
                 // 同时先对 (value - flatRed) 钳非负，防止超额平减与高百分比减免产生双负反转（且不截断底层原始属性层，保留超额减 CD 抵消敌方减益能力）。
                 var pctRed = SafeMath.ClampFinite(GetAttributeRaw("PercentCooldownReduction"), -200.0, 100.0, 0.0);
-                double floorMs = SafeMath.ClampFinite(minCooldownFloorMs, 0.0, SafeMath.DefaultCombatMax, 1000.0);
+                // 显式 0.0 仅用于内部无下限预探测（供 CombatSimulator.ComputeEffectiveCardCooldownMaxMs 叠加模式 CDR 后统一钳底）；
+                // 负数哨兵（如 -1）与非有限数（NaN/Infinity）一律安全回退官方 1000ms，杜绝静默取消冷却下限。
+                double floorMs = (!double.IsFinite(minCooldownFloorMs) || minCooldownFloorMs < 0.0)
+                    ? GameDefaults.OfficialMinCooldownFloorMs
+                    : SafeMath.ClampFinite(minCooldownFloorMs, 0.0, SafeMath.DefaultCombatMax, GameDefaults.OfficialMinCooldownFloorMs);
                 double afterFlat = Math.Max(0.0, value - flatRed);
                 // P1-04：使用整数百分比缩放并 Math.Round 舍入至整数毫秒，根除 5001ms / 4001ms 1ms 浮点精度毛刺
                 double scaledCooldownMs = Math.Round(afterFlat * (100.0 - pctRed) / 100.0, MidpointRounding.AwayFromZero);
@@ -1537,15 +1668,20 @@ public sealed class CardInstance
             case "Subtract":
                 if (!AllowsNegativeCardAttribute(attr) && value > 0 && clampNonNegativeSubtract)
                 {
-                    double layerPositiveSum = Math.Max(0.0, GetAdditiveSumUpToLayerWithoutAura(attr, target));
+                    // 持久层（Permanent/Day/Hour）严格排除瞬态 AuraAdd 防光环烘焙；战中临时 Subtract 允许抵减当前 AuraAdd（如 Sunderer 削减 Billboard/Spacescraper 光环盾），
+                    // 且目标原本既无非光环值又无光环值时仍严格早退不写入 0 幽灵键（守住 P0-02 × D1-P1-08 × D1-P1-17）。
+                    double layerPositiveSum = GetAdditiveSumUpToLayerWithoutAura(attr, target);
+                    if (target == DurationTarget.Combat && AuraAdd.Count > 0 && AuraAdd.TryGetValue(attr, out var combatAuraAdd))
+                        layerPositiveSum += combatAuraAdd;
+                    layerPositiveSum = Math.Max(0.0, layerPositiveSum);
                     double clamped = Math.Min(value, layerPositiveSum);
                     if (clamped <= 1e-9)
                         return;
-                    addDict[attr] = addDict.GetValueOrDefault(attr, 0) - clamped;
+                    addDict[attr] = SafeMath.ClampFinite(addDict.GetValueOrDefault(attr, 0) - clamped, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 }
                 else
                 {
-                    addDict[attr] = addDict.GetValueOrDefault(attr, 0) - value;
+                    addDict[attr] = SafeMath.ClampFinite(addDict.GetValueOrDefault(attr, 0) - value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 }
                 break;
             case "Multiply":
@@ -1618,7 +1754,7 @@ public sealed class CardInstance
                 break;
             }
             default: // Add
-                addDict[attr] = addDict.GetValueOrDefault(attr, 0) + value;
+                addDict[attr] = SafeMath.ClampFinite(addDict.GetValueOrDefault(attr, 0) + value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 break;
         }
 
@@ -1744,6 +1880,7 @@ public sealed class CardInstance
             }
         }
 
+        add = SafeMath.ClampFinite(add, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
         if (Math.Abs(add) < 1e-9) CombatAdd.Remove(attr); else CombatAdd[attr] = add;
         if (Math.Abs(mult - 1.0) < 1e-9) CombatMult.Remove(attr); else CombatMult[attr] = mult;
         if (Math.Abs(addMult) < 1e-9) CombatAdditiveMult.Remove(attr); else CombatAdditiveMult[attr] = addMult;
@@ -2049,6 +2186,103 @@ public sealed class CardInstance
         }
     }
 
+    /// <summary>
+    /// 成环光环（左脚踩右脚）专用面板上限钳制：仅限制成环光环叠加后的数值不超过 <c>Math.Max(cap, nonCyclicValue)</c>，
+    /// 绝不倒扣原本非环基线已高于 cap 的合法数值，也不触碰冷却/飞行/弹药/连发等结构性属性。
+    /// 返回是否发生了实际钳制调整。
+    /// </summary>
+    internal bool ClampAuraContributionToCap(string attr, double nonCyclicValue, double cap, bool isEnchantmentIsolated = false)
+    {
+        if (string.IsNullOrEmpty(attr) || !double.IsFinite(cap) || cap <= 0)
+            return false;
+
+        // 结构/时间/状态类属性不参与 999999 数值面板封顶
+        if (attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Flying", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Freeze", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Haste", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Slow", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("TempoCost", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("FlatTempoCostReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentTempoCostReduction", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        double safeNonCyclic = double.IsFinite(nonCyclicValue) ? nonCyclicValue : 0.0;
+        double effectiveCap = Math.Max(cap, safeNonCyclic);
+        double cur = isEnchantmentIsolated ? GetEnchantmentAttribute(attr) : GetAttribute(attr);
+        if (!double.IsFinite(cur) || cur <= effectiveCap + 1e-9)
+            return false;
+
+        var addDict = isEnchantmentIsolated ? EnchantmentAuraAdd : AuraAdd;
+        var addMultDict = isEnchantmentIsolated ? EnchantmentAuraAdditiveMult : AuraAdditiveMult;
+        var multDict = isEnchantmentIsolated ? EnchantmentAuraMult : AuraMult;
+
+        // 算出当前生效总乘区（与 GetAttribute / GetEnchantmentAttribute 严格同口径）
+        double totalAddMult = isEnchantmentIsolated
+            ? EnchantmentAuraAdditiveMult.GetValueOrDefault(attr, 0.0)
+            : 0.0;
+        if (PermanentAdditiveMult.Count > 0 && PermanentAdditiveMult.TryGetValue(attr, out var pam)) totalAddMult += pam;
+        if (HourAdditiveMult.Count > 0 && HourAdditiveMult.TryGetValue(attr, out var ham)) totalAddMult += ham;
+        if (DayAdditiveMult.Count > 0 && DayAdditiveMult.TryGetValue(attr, out var dam)) totalAddMult += dam;
+        if (CombatAdditiveMult.Count > 0 && CombatAdditiveMult.TryGetValue(attr, out var cam)) totalAddMult += cam;
+        if (AuraAdditiveMult.Count > 0 && AuraAdditiveMult.TryGetValue(attr, out var aam)) totalAddMult += aam;
+        double additiveFactor = Math.Max(0.0, 1.0 + totalAddMult);
+
+        double totalPureMult = isEnchantmentIsolated
+            ? EnchantmentAuraMult.GetValueOrDefault(attr, 1.0)
+            : 1.0;
+        if (CombatZeroMultCount.Count > 0 && CombatZeroMultCount.GetValueOrDefault(attr, 0) > 0)
+        {
+            totalPureMult = 0.0;
+        }
+        else
+        {
+            if (PermanentMult.Count > 0 && PermanentMult.TryGetValue(attr, out var pm)) totalPureMult *= pm;
+            if (HourMult.Count > 0 && HourMult.TryGetValue(attr, out var hm)) totalPureMult *= hm;
+            if (DayMult.Count > 0 && DayMult.TryGetValue(attr, out var dm)) totalPureMult *= dm;
+            if (CombatMult.Count > 0 && CombatMult.TryGetValue(attr, out var cm)) totalPureMult *= cm;
+            if (!isEnchantmentIsolated && AuraMult.Count > 0 && AuraMult.TryGetValue(attr, out var am)) totalPureMult *= am;
+            else if (isEnchantmentIsolated && AuraMult.Count > 0 && AuraMult.TryGetValue(attr, out var am2)) totalPureMult *= am2;
+        }
+
+        double combinedMult = additiveFactor * totalPureMult;
+        if (combinedMult <= 1e-9 || !double.IsFinite(combinedMult))
+            return false;
+
+        double excess = cur - effectiveCap;
+        if (addDict.TryGetValue(attr, out double curAuraAdd) && curAuraAdd > 0)
+        {
+            double reduceAdd = Math.Min(curAuraAdd, excess / combinedMult);
+            double nextAdd = curAuraAdd - reduceAdd;
+            if (Math.Abs(nextAdd) < 1e-9) addDict.Remove(attr);
+            else addDict[attr] = nextAdd;
+            AttributeVersion++;
+            cur = isEnchantmentIsolated ? GetEnchantmentAttribute(attr) : GetAttribute(attr);
+        }
+
+        // 若经由成环乘法光环导致仍超过上限，则等比收敛光环纯乘区
+        if (cur > effectiveCap + 1e-9 && cur > 0)
+        {
+            double scale = effectiveCap / cur;
+            double curMult = multDict.GetValueOrDefault(attr, 1.0);
+            if (curMult > 1.0 + 1e-9 || addMultDict.GetValueOrDefault(attr, 0.0) > 1e-9)
+            {
+                multDict[attr] = Math.Max(0.0, curMult * scale);
+                AttributeVersion++;
+            }
+        }
+
+        return true;
+    }
+
     public void ClearAuraModifiers()
     {
         if (AuraAdd.Count > 0 || AuraMult.Count > 0 || AuraAdditiveMult.Count > 0
@@ -2203,7 +2437,12 @@ public sealed class CardInstance
             needRebuild = true;
         }
         CombatQuestProgress.Clear();
-        if (needRebuild) RebuildTierAndEnchantmentData();
+        if (needRebuild)
+        {
+            var prevNativeOutputs = CaptureNativeOutputAttributes();
+            RebuildTierAndEnchantmentData();
+            PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
+        }
 
         CombatAdd.Clear();
         CombatMult.Clear();
@@ -2307,8 +2546,154 @@ public sealed class CardInstance
         WasTransformed = true;
         TransformedFromInstanceId = original.InstanceId;
         RebuildTierAndEnchantmentData();
+        // 清理目标新模板（含继承附魔后）不再原生具备的输出量级属性（如加攻武器变形成无直伤护盾/治疗/工具卡时，绝不把原卡 DamageAmount 残留到新卡上显示假红标）
+        PruneOrphanedOutputAttributes(prunePermanent: true, pruneDay: true, pruneHour: true, pruneCombat: true);
         RefillAmmoToMax();
         MarkAttributeDirty();
+    }
+
+    private List<string>? CaptureNativeOutputAttributes()
+    {
+        List<string>? list = null;
+        void AddIfOutput(string k)
+        {
+            if (IsOutputMagnitudeAttribute(k) && (list == null || !list.Contains(k, StringComparer.OrdinalIgnoreCase)))
+            {
+                list ??= new List<string>(4);
+                list.Add(k);
+            }
+        }
+        void ScanEnch(string? enchName)
+        {
+            if (string.IsNullOrEmpty(enchName) || Template.Enchantments == null) return;
+            if (Template.Enchantments.TryGetValue(enchName, out var ench))
+            {
+                foreach (var k in ench.Attributes.Keys)
+                    AddIfOutput(k);
+            }
+        }
+        foreach (var k in BaseAttributes.Keys) AddIfOutput(k);
+        foreach (var k in EnchantmentBaseAttributes.Keys) AddIfOutput(k);
+        ScanEnch(Enchantment);
+        ScanEnch(HourEnchantment);
+        ScanEnch(DayEnchantment);
+        ScanEnch(PermanentEnchantment);
+        return list;
+    }
+
+    private bool EnchantmentDeclaresAttribute(string? enchName, string attr)
+        => !string.IsNullOrEmpty(enchName)
+        && Template.Enchantments != null
+        && Template.Enchantments.TryGetValue(enchName, out var ench)
+        && ench.Attributes.ContainsKey(attr);
+
+    private void PruneLostNativeOutputAttributesAfterRebuild(List<string>? prevNativeOutputs)
+    {
+        if (prevNativeOutputs == null || prevNativeOutputs.Count == 0) return;
+        for (int i = 0; i < prevNativeOutputs.Count; i++)
+        {
+            string attr = prevNativeOutputs[i];
+            if (HasNativeOutputAttribute(attr)) continue;
+
+            // 附魔变更/撤销或战中临时任务失效后，按外层附魔仍否声明该输出属性做精准分层清理：
+            // 避免永久黑曜石被战中临时附魔短时覆盖时误伤 PermanentAdd，同时彻底消除永久换附魔/临时附魔过期遗留的孤立输出属性。
+            bool permProvides = EnchantmentDeclaresAttribute(PermanentEnchantment, attr);
+            bool dayProvides = EnchantmentDeclaresAttribute(DayEnchantment, attr);
+            bool hourProvides = EnchantmentDeclaresAttribute(HourEnchantment, attr);
+            RemoveOutputAttributeFromLayers(
+                attr,
+                prunePermanent: !permProvides,
+                pruneDay: !permProvides && !dayProvides,
+                pruneHour: !permProvides && !dayProvides && !hourProvides,
+                pruneCombat: true);
+        }
+    }
+
+    /// <summary>清理指定层中所有当前卡牌不再原生具备的输出量级属性，防止变形/融合/换附魔后挂出假伤害/假护盾/假治疗宝石。</summary>
+    public void PruneOrphanedOutputAttributes(bool prunePermanent, bool pruneDay, bool pruneHour, bool pruneCombat)
+    {
+        HashSet<string>? toRemove = null;
+        void Scan(Dictionary<string, double> dict)
+        {
+            foreach (var k in dict.Keys)
+            {
+                if (IsOutputMagnitudeAttribute(k) && !HasNativeOutputAttribute(k))
+                {
+                    toRemove ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    toRemove.Add(k);
+                }
+            }
+        }
+
+        if (prunePermanent) { Scan(PermanentAdd); Scan(PermanentMult); Scan(PermanentAdditiveMult); }
+        if (pruneDay) { Scan(DayAdd); Scan(DayMult); Scan(DayAdditiveMult); }
+        if (pruneHour) { Scan(HourAdd); Scan(HourMult); Scan(HourAdditiveMult); }
+        if (pruneCombat)
+        {
+            Scan(CombatAdd); Scan(CombatMult); Scan(CombatAdditiveMult);
+            Scan(_combatBaseAdd); Scan(_combatBaseMult); Scan(_combatBaseAdditiveMult);
+            foreach (var k in CombatZeroMultCount.Keys)
+            {
+                if (IsOutputMagnitudeAttribute(k) && !HasNativeOutputAttribute(k))
+                {
+                    toRemove ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    toRemove.Add(k);
+                }
+            }
+            for (int i = 0; i < _activeTimedCombatModifiers.Count; i++)
+            {
+                string k = _activeTimedCombatModifiers[i].Attr;
+                if (IsOutputMagnitudeAttribute(k) && !HasNativeOutputAttribute(k))
+                {
+                    toRemove ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    toRemove.Add(k);
+                }
+            }
+        }
+
+        if (toRemove == null) return;
+        foreach (var attr in toRemove)
+            RemoveOutputAttributeFromLayers(attr, prunePermanent, pruneDay, pruneHour, pruneCombat);
+    }
+
+    private void RemoveOutputAttributeFromLayers(string attr, bool prunePermanent, bool pruneDay, bool pruneHour, bool pruneCombat)
+    {
+        bool removed = false;
+        if (prunePermanent)
+        {
+            removed |= PermanentAdd.Remove(attr);
+            removed |= PermanentMult.Remove(attr);
+            removed |= PermanentAdditiveMult.Remove(attr);
+        }
+        if (pruneDay)
+        {
+            removed |= DayAdd.Remove(attr);
+            removed |= DayMult.Remove(attr);
+            removed |= DayAdditiveMult.Remove(attr);
+        }
+        if (pruneHour)
+        {
+            removed |= HourAdd.Remove(attr);
+            removed |= HourMult.Remove(attr);
+            removed |= HourAdditiveMult.Remove(attr);
+        }
+        if (pruneCombat)
+        {
+            removed |= CombatAdd.Remove(attr);
+            removed |= CombatMult.Remove(attr);
+            removed |= CombatAdditiveMult.Remove(attr);
+            removed |= CombatZeroMultCount.Remove(attr);
+            removed |= _combatBaseAdd.Remove(attr);
+            removed |= _combatBaseMult.Remove(attr);
+            removed |= _combatBaseAdditiveMult.Remove(attr);
+            removed |= _combatBaseZeroMultCount.Remove(attr);
+            if (_activeTimedCombatModifiers.Count > 0)
+            {
+                int n = _activeTimedCombatModifiers.RemoveAll(m => m.Attr.Equals(attr, StringComparison.OrdinalIgnoreCase));
+                if (n > 0) removed = true;
+            }
+        }
+        if (removed) AttributeVersion++;
     }
 
     /// <summary>
@@ -2358,6 +2743,7 @@ public sealed class CardInstance
         foreach (var t in consumed.HourTags) { HourRemovedTags.Remove(t); HourTags.Add(t); }
 
         RebuildTierAndEnchantmentData();
+        PruneOrphanedOutputAttributes(prunePermanent: true, pruneDay: true, pruneHour: true, pruneCombat: false);
         if (CombatSourceCard == null)
             RefillAmmoToMax();
         MarkAttributeDirty();

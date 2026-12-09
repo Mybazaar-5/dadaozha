@@ -243,6 +243,12 @@ public sealed class CombatTickState
     public int P1TempoGainCooldownMax { get; init; }
     public int P1Joy { get; init; }
     public int P1PercentDamageReduction { get; init; }
+    public int P1FlatDamageReduction { get; init; }
+    public int P1CritChance { get; init; }
+    public int P1DamageCrit { get; init; }
+    public int P1ShieldCrit { get; init; }
+    public int P1HealCrit { get; init; }
+    public int P1JoyCrit { get; init; }
     public int P1PortraitIndex { get; init; }
 
     public int P2Hp { get; init; }
@@ -260,6 +266,12 @@ public sealed class CombatTickState
     public int P2TempoGainCooldownMax { get; init; }
     public int P2Joy { get; init; }
     public int P2PercentDamageReduction { get; init; }
+    public int P2FlatDamageReduction { get; init; }
+    public int P2CritChance { get; init; }
+    public int P2DamageCrit { get; init; }
+    public int P2ShieldCrit { get; init; }
+    public int P2HealCrit { get; init; }
+    public int P2JoyCrit { get; init; }
     public int P2PortraitIndex { get; init; }
 
     public bool SandstormActive { get; init; }
@@ -387,6 +399,11 @@ public sealed class CombatResult
     public List<BazaarCore.Mods.MechanicDiagnostic> MechanicDiagnostics { get; init; } = new();
     public int MechanicCircuitBreakerTrips { get; init; }
     public int MechanicBudgetViolations { get; init; }
+    /// <summary>本场战斗由 CombatModifiers（海克斯/突变词条）注入的 P1/P2 战中纯临时暴击率与爆伤倍率增量（供回放转换器在 Frame 0 触发首帧属性同步并在末帧干净复原）。</summary>
+    public int P1CombatBonusCritChance { get; init; }
+    public int P2CombatBonusCritChance { get; init; }
+    public int P1CombatCritPercentDelta { get; init; }
+    public int P2CombatCritPercentDelta { get; init; }
     internal PlayerState? SimPlayer1 { get; init; }
     /// <summary>P0-40：同步真人 PvP 规范模拟下保存的模拟态 P2，用于 canonicalP2 无损同步战后永久/当日/本小时变更。</summary>
     internal PlayerState? SimPlayer2 { get; init; }

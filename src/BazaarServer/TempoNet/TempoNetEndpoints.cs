@@ -1689,6 +1689,9 @@ public static class TempoNetEndpoints
 
         void RegisterEntry(ValidCollectibleEntry entry, Guid parsedGuid, string norm)
         {
+            if (IsNonEquippableHeroSkin(norm, entry.Type, entry.InternalName))
+                entry.InClientWhitelist = false;
+
             merged.Add(entry);
             byNorm[norm] = entry;
             allGuids.Add((entry, parsedGuid, norm));
@@ -1837,12 +1840,41 @@ public static class TempoNetEndpoints
         };
     }
 
-    internal static bool IsCollectibleValidForLoadoutSlot(
+    /// <summary>问题 #4：仅供战内变身演出、严禁玩家/对手装备的内部英雄形态皮肤黑名单（规范化无横杠小写）。</summary>
+    public const string KarnokBeastFormNonEquippableSkinNormId = "a416f9477a147134cb1274f1c402bcd6";
+
+    /// <summary>判定指定藏品 ID 是否属于严禁装备的内部变身皮肤黑名单（保留战斗内 PortraitSwapSystem 变身，仅阻断藏品/配装/宝箱/特惠）。</summary>
+    public static bool IsBlockedNonEquippableHeroSkinId(string? collectibleId)
+    {
+        string norm = AccountStore.NormalizeCollectibleId(collectibleId);
+        return string.Equals(norm, KarnokBeastFormNonEquippableSkinNormId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>判定藏品条目是否为不可装备的内部变身英雄皮肤（显式黑名单或 hero_skin 且 InternalName 含 _Creature 变身形态标记）。</summary>
+    public static bool IsNonEquippableHeroSkin(string? collectibleId, string? rawType, string? internalName)
+    {
+        if (IsBlockedNonEquippableHeroSkinId(collectibleId))
+            return true;
+        if (string.Equals(CanonicalizeCollectibleSlotType(rawType), "hero_skin", StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(internalName))
+        {
+            string name = internalName.Trim();
+            if (name.EndsWith("_Creature", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("_Creature_", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static bool IsCollectibleValidForLoadoutSlot(
         ValidCollectibleEntry? entry,
         string expectedSlotType,
         string? heroId)
     {
         if (entry == null || !entry.InClientWhitelist) return false;
+        if (IsNonEquippableHeroSkin(entry.Id, entry.Type, entry.InternalName)) return false;
         string canonicalExpected = CanonicalizeCollectibleSlotType(expectedSlotType);
         string canonicalActual = CanonicalizeCollectibleSlotType(entry.Type);
         if (string.IsNullOrEmpty(canonicalExpected) ||
@@ -1870,6 +1902,7 @@ public static class TempoNetEndpoints
     {
         string norm = AccountStore.NormalizeCollectibleId(rawId);
         if (string.IsNullOrEmpty(norm)) return "";
+        if (IsBlockedNonEquippableHeroSkinId(norm)) return "";
         if (catalog.ByNormalizedId.Count == 0) return norm;
         var entry = FindCollectible(norm, catalog);
         return IsCollectibleValidForLoadoutSlot(entry, expectedSlotType, heroId) ? norm : "";

@@ -878,19 +878,61 @@ public static class TargetResolver
         matchedOwner = null;
         bool eligible = (includeDestroyed || !candidate.IsDestroyed) && (includeDisabled || !candidate.IsDisabled);
 
-        bool InHand(PlayerState? p) => p != null && eligible && p.Hand.Cards.Contains(candidate);
-        bool InStash(PlayerState? p) => p != null && eligible && p.Stash.Cards.Contains(candidate);
-        bool InSkills(PlayerState? p) => p != null && eligible && p.Skills.Contains(candidate);
-        bool InSocketEffects(PlayerState? p) => p != null && eligible && p.SocketEffects.Contains(candidate);
-        bool InBoard(PlayerState? p) => InHand(p) || InStash(p) || InSkills(p);
+        var ownerMap = ctx.CardOwnerMap;
+        bool InHand(PlayerState? p)
+        {
+            if (p == null || !eligible) return false;
+            if (ownerMap != null) return ownerMap.TryGetValue(candidate, out var loc) && loc.Section == 0 && ReferenceEquals(loc.Owner, p);
+            return p.Hand.Cards.Contains(candidate);
+        }
+        bool InStash(PlayerState? p)
+        {
+            if (p == null || !eligible) return false;
+            if (ownerMap != null) return ownerMap.TryGetValue(candidate, out var loc) && loc.Section == 1 && ReferenceEquals(loc.Owner, p);
+            return p.Stash.Cards.Contains(candidate);
+        }
+        bool InSkills(PlayerState? p)
+        {
+            if (p == null || !eligible) return false;
+            if (ownerMap != null) return ownerMap.TryGetValue(candidate, out var loc) && loc.Section == 2 && ReferenceEquals(loc.Owner, p);
+            return p.Skills.Contains(candidate);
+        }
+        bool InSocketEffects(PlayerState? p)
+        {
+            if (p == null || !eligible) return false;
+            if (ownerMap != null) return ownerMap.TryGetValue(candidate, out var loc) && loc.Section == 3 && ReferenceEquals(loc.Owner, p);
+            return p.SocketEffects.Contains(candidate);
+        }
+        bool InBoard(PlayerState? p)
+        {
+            if (p == null || !eligible) return false;
+            if (ownerMap != null) return ownerMap.TryGetValue(candidate, out var loc) && loc.Section <= 2 && ReferenceEquals(loc.Owner, p);
+            return p.Hand.Cards.Contains(candidate) || p.Stash.Cards.Contains(candidate) || p.Skills.Contains(candidate);
+        }
 
         var local = GetLocalPlayer(ctx);
         var oppOfLocal = GetEncounterPlayer(ctx);
-        bool selfCardUnowned = ctx.SelfCard != null
-            && (IsUnownedSystemCard(ctx.SelfCard) || (!OwnsCard(ctx.SelfPlayer, ctx.SelfCard) && !OwnsCard(ctx.OpponentPlayer, ctx.SelfCard)));
-        var selfOwner = ctx.SelfCard != null
-            ? (selfCardUnowned ? ctx.SelfPlayer : FindOwner(ctx.SelfCard, ctx))
-            : (ctx.Scope == RuleScope.OutOfCombat ? ctx.SelfPlayer : local);
+        PlayerState selfOwner;
+        if (ctx.SelfCard == null)
+        {
+            selfOwner = ctx.Scope == RuleScope.OutOfCombat ? ctx.SelfPlayer : local;
+        }
+        else if (IsUnownedSystemCard(ctx.SelfCard))
+        {
+            selfOwner = ctx.SelfPlayer;
+        }
+        else if (ownerMap != null)
+        {
+            selfOwner = ownerMap.TryGetValue(ctx.SelfCard, out var loc)
+                && (ReferenceEquals(loc.Owner, ctx.SelfPlayer) || ReferenceEquals(loc.Owner, ctx.OpponentPlayer))
+                ? loc.Owner
+                : ctx.SelfPlayer;
+        }
+        else
+        {
+            bool selfCardUnowned = !OwnsCardLinear(ctx.SelfPlayer, ctx.SelfCard) && !OwnsCardLinear(ctx.OpponentPlayer, ctx.SelfCard);
+            selfOwner = selfCardUnowned ? ctx.SelfPlayer : FindOwner(ctx.SelfCard, ctx);
+        }
         var relOpponent = ctx.SelfCard != null ? GetRelativeOpponent(ctx, selfOwner) : local;
 
         switch (section)
@@ -1267,13 +1309,22 @@ public static class TargetResolver
         }
     }
 
-    private static bool OwnsCard(PlayerState? player, CardInstance card)
+    private static bool OwnsCardLinear(PlayerState? player, CardInstance card)
         => player != null && (
             player.Hand.Cards.Contains(card) ||
             player.Stash.Cards.Contains(card) ||
             player.Skills.Contains(card) ||
             player.SocketEffects.Contains(card) ||
             player.PlayerEffects.Contains(card));
+
+    private static bool OwnsCard(PlayerState? player, CardInstance card, RuleExecutionContext? ctx = null)
+    {
+        if (player == null) return false;
+        var map = ctx?.CardOwnerMap;
+        if (map != null)
+            return map.TryGetValue(card, out var loc) && ReferenceEquals(loc.Owner, player);
+        return OwnsCardLinear(player, card);
+    }
 
     private static bool IsUnownedSystemCard(CardInstance card)
         => card.Template.Type is "EncounterStep" or "EventEncounter" or "PedestalEncounter" or "CombatEncounter" or "PvpEncounter" or "PlayerEffect";
@@ -1285,11 +1336,18 @@ public static class TargetResolver
             || (string.Equals(ctx.OpponentPlayer?.PlayerId, "shelf", StringComparison.Ordinal) && ReferenceEquals(card, ctx.SelfCard)))
         {
             // 若玩家/对手容器意外显式持有 PlayerEffect，仍尊重所在容器；否则回落到 SelfPlayer
-            if (card.Template.Type == "PlayerEffect" && OwnsCard(ctx.OpponentPlayer, card))
+            if (card.Template.Type == "PlayerEffect" && OwnsCard(ctx.OpponentPlayer, card, ctx))
                 return ctx.OpponentPlayer!;
             return ctx.SelfPlayer;
         }
-        if (OwnsCard(ctx.OpponentPlayer, card))
+        var map = ctx.CardOwnerMap;
+        if (map != null)
+        {
+            if (map.TryGetValue(card, out var loc) && ReferenceEquals(loc.Owner, ctx.OpponentPlayer))
+                return ctx.OpponentPlayer!;
+            return ctx.SelfPlayer;
+        }
+        if (OwnsCardLinear(ctx.OpponentPlayer, card))
             return ctx.OpponentPlayer!;
         return ctx.SelfPlayer;
     }
@@ -1439,11 +1497,27 @@ public static class TargetResolver
         var oppOfLocal = GetEncounterPlayer(ctx);
         // 无主事件/步骤/临时卡（SelfCard 无棋盘所属）回退到 ctx.SelfPlayer；
         // 当 SelfCard == null 时：局外（OutOfCombat）安全回退到 ctx.SelfPlayer，局内（InCombat）对齐官方 TargetSystem.GetPlayer*(run, null) 使用 local。
-        bool selfCardUnowned = ctx.SelfCard != null
-            && (IsUnownedSystemCard(ctx.SelfCard) || (!OwnsCard(ctx.SelfPlayer, ctx.SelfCard) && !OwnsCard(ctx.OpponentPlayer, ctx.SelfCard)));
-        var selfOwner = ctx.SelfCard != null
-            ? (selfCardUnowned ? ctx.SelfPlayer : FindOwner(ctx.SelfCard, ctx))
-            : (ctx.Scope == RuleScope.OutOfCombat ? ctx.SelfPlayer : local);
+        PlayerState selfOwner;
+        if (ctx.SelfCard == null)
+        {
+            selfOwner = ctx.Scope == RuleScope.OutOfCombat ? ctx.SelfPlayer : local;
+        }
+        else if (IsUnownedSystemCard(ctx.SelfCard))
+        {
+            selfOwner = ctx.SelfPlayer;
+        }
+        else if (ctx.CardOwnerMap != null)
+        {
+            selfOwner = ctx.CardOwnerMap.TryGetValue(ctx.SelfCard, out var loc)
+                && (ReferenceEquals(loc.Owner, ctx.SelfPlayer) || ReferenceEquals(loc.Owner, ctx.OpponentPlayer))
+                ? loc.Owner
+                : ctx.SelfPlayer;
+        }
+        else
+        {
+            bool selfCardUnowned = !OwnsCardLinear(ctx.SelfPlayer, ctx.SelfCard) && !OwnsCardLinear(ctx.OpponentPlayer, ctx.SelfCard);
+            selfOwner = selfCardUnowned ? ctx.SelfPlayer : FindOwner(ctx.SelfCard, ctx);
+        }
         // 对齐官方 TargetSystem.GetRelativeOpponent(run, ctx.TargetingCard?.Owner)：
         // 当 SelfCard == null 时 targetingPlayer 为 null，官方判定 null != run.GetPlayer()，故相对对手回落为绝对本地玩家 local
         var relOpponent = ctx.SelfCard != null ? GetRelativeOpponent(ctx, selfOwner) : local;

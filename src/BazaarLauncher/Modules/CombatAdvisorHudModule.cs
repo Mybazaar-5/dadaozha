@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarLauncher.Core;
 using BazaarModSdk;
+using BepInEx.Configuration;
 using HarmonyLib;
 using Newtonsoft.Json.Linq;
 using TMPro;
@@ -120,7 +121,59 @@ internal sealed class AdvisorMonsterDto
 internal sealed class AdvisorStashDigestDto
 {
     public int StashCount;
+    public bool IsPvePlanning;
+    public bool IsPvpPlanning;
+    public bool IsCombatPlanning;
+    public bool HasHintsField;
+    public List<AdvisorStashHintRowDto> Hints = new();
+    public List<AdvisorStashDeployReminderDto> DeployReminders = new();
+    public List<AdvisorStashCurrencyTrackerDto> CurrencyTrackers = new();
     public List<AdvisorStashDigestItemDto> Items = new();
+}
+
+internal sealed class AdvisorStashHintRowDto
+{
+    public string Kind = string.Empty;
+    public string Tone = string.Empty;
+    public string InstanceId = string.Empty;
+    public string TemplateId = string.Empty;
+    public string Name = string.Empty;
+    public string Text = string.Empty;
+    public string Detail = string.Empty;
+    public bool Highlight;
+    public bool IsValueBar;
+    public int CurrentValue;
+    public int MaxValue;
+    public bool IsMax;
+    public string Tier = string.Empty;
+    public string ValueText = string.Empty;
+}
+
+internal sealed class AdvisorStashDeployReminderDto
+{
+    public string Kind = string.Empty;
+    public string InstanceId = string.Empty;
+    public string TemplateId = string.Empty;
+    public string Name = string.Empty;
+    public string Prompt = string.Empty;
+    public string Reason = string.Empty;
+    public string CombatScope = string.Empty;
+    public bool ActiveNow;
+}
+
+internal sealed class AdvisorStashCurrencyTrackerDto
+{
+    public string Kind = string.Empty;
+    public string InstanceId = string.Empty;
+    public string TemplateId = string.Empty;
+    public string Name = string.Empty;
+    public string Label = string.Empty;
+    public string Tier = string.Empty;
+    public int CurrentValue;
+    public int MaxValue;
+    public bool IsMax;
+    public string DisplayValue = string.Empty;
+    public string Detail = string.Empty;
 }
 
 internal sealed class AdvisorStashDigestItemDto
@@ -365,6 +418,18 @@ internal static class AdvisorHudCore
         if (float.IsNaN(val) || float.IsInfinity(val)) return "0";
         float abs = Math.Abs(val);
         string sign = val < 0f ? "-" : string.Empty;
+        if (abs >= 1_000_000_000f)
+        {
+            return sign + (abs / 1_000_000_000f).ToString(abs >= 100_000_000_000f ? "0" : "0.#", CultureInfo.InvariantCulture) + "B";
+        }
+        if (abs >= 100_000_000f)
+        {
+            return sign + (abs / 1_000_000f).ToString("0", CultureInfo.InvariantCulture) + "M";
+        }
+        if (abs >= 1_000_000f)
+        {
+            return sign + (abs / 1_000_000f).ToString("0.#", CultureInfo.InvariantCulture) + "M";
+        }
         if (abs >= 100000f)
         {
             return sign + (abs / 1000f).ToString("0", CultureInfo.InvariantCulture) + "k";
@@ -430,6 +495,190 @@ internal static class AdvisorHudCore
         return hpRem > 0
             ? $"均时 {avgSec} · 余血 {hpRem} · {monster.Samples}场"
             : $"均时 {avgSec} · {monster.Samples}场";
+    }
+
+    internal static readonly int[] CombatSpeedSteps = { 1, 2, 3, 4, 5 };
+
+    // LKI 精准视觉配色（与服务端 #26 规范及安卓端保持一致）
+    internal static readonly Color ColLkiCardBg = new(0.043f, 0.059f, 0.071f, 0.88f);       // #0B0F12 @ 88%
+    internal static readonly Color ColLkiCardBorder = new(1f, 1f, 1f, 0.11f);
+    internal static readonly Color ColLkiDotGold = new(1.00f, 0.780f, 0.318f, 1f);           // #FFC751
+    internal static readonly Color ColLkiDotWarm = new(1.00f, 0.478f, 0.431f, 1f);           // #FF7A6E
+    internal static readonly Color ColLkiBarTitle = new(0.929f, 0.941f, 0.937f, 1f);         // #EDF0EF
+    internal static readonly Color ColLkiBarTrack = new(1f, 1f, 1f, 0.16f);
+    internal static readonly Color ColLkiTierBronze = new(0.804f, 0.537f, 0.345f, 1f);       // #CD8958
+    internal static readonly Color ColLkiTierSilver = new(0.769f, 0.827f, 0.902f, 1f);       // #C4D3E6
+    internal static readonly Color ColLkiTierGold = new(0.949f, 0.788f, 0.361f, 1f);         // #F2C95C
+    internal static readonly Color ColLkiTierDiamond = new(0.408f, 0.847f, 1.00f, 1f);       // #68D8FF
+    internal static readonly Color ColLkiTierLegendary = new(1.00f, 0.420f, 0.302f, 1f);     // #FF6B4D
+
+    internal static readonly Color ColCombatPanelBg = new(0.094f, 0.075f, 0.063f, 0.88f);    // #181310 @ 88%
+    internal static readonly Color ColCombatPanelBorder = new(0.353f, 0.290f, 0.243f, 0.82f);// #5A4A3E
+    internal static readonly Color ColCombatPanelDivider = new(1f, 1f, 1f, 0.14f);
+    internal static readonly Color ColCombatTimerIdle = new(0.957f, 0.929f, 0.886f, 1f);     // #F4EDE2
+    internal static readonly Color ColCombatTimerSandstorm = new(1.00f, 0.706f, 0.431f, 1f); // #FFB46E
+
+    /// <summary>格式化战斗计时器为 LKI 等宽样式 M:SS.ff（如 0:00.00 / 0:33.80 / 1:05.25）。</summary>
+    internal static string FormatCombatTimer(double elapsedSeconds)
+    {
+        if (double.IsNaN(elapsedSeconds) || double.IsInfinity(elapsedSeconds) || elapsedSeconds <= 0.0)
+        {
+            return "0:00.00";
+        }
+        long totalHundredths = (long)Math.Floor(elapsedSeconds * 100.0 + 1e-6);
+        long minutes = totalHundredths / 6000L;
+        long rem = totalHundredths % 6000L;
+        long seconds = rem / 100L;
+        long hundredths = rem % 100L;
+        return string.Format(CultureInfo.InvariantCulture, "{0}:{1:00}.{2:00}", minutes, seconds, hundredths);
+    }
+
+    /// <summary>战斗控制栏倍速步进：1× → 2× → 3× → 4× → 5× → 1×。</summary>
+    internal static int GetNextCombatSpeedStep(float currentSpeed)
+    {
+        if (float.IsNaN(currentSpeed) || float.IsInfinity(currentSpeed) || currentSpeed < 1.5f) return 2;
+        if (currentSpeed < 2.5f) return 3;
+        if (currentSpeed < 3.5f) return 4;
+        if (currentSpeed < 4.5f) return 5;
+        return 1;
+    }
+
+    internal static string FormatCombatSpeedLabel(float speed)
+    {
+        int rounded = (float.IsNaN(speed) || float.IsInfinity(speed))
+            ? 1
+            : Math.Max(1, Math.Min(5, (int)Math.Round(speed)));
+        return rounded.ToString(CultureInfo.InvariantCulture) + "×";
+    }
+
+    internal static Color GetStashDotColor(string tone, string kind)
+    {
+        if (string.Equals(tone, "Warm", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(kind, "LeftEmpty", StringComparison.OrdinalIgnoreCase))
+        {
+            return ColLkiDotWarm;
+        }
+        return ColLkiDotGold;
+    }
+
+    internal static Color GetStashTierColor(string tier, bool isMax)
+    {
+        if (isMax) return ColLkiDotGold;
+        if (string.IsNullOrWhiteSpace(tier)) return ColLkiTierSilver;
+        string t = tier.Trim().ToLowerInvariant();
+        if (t.Contains("bronze") || t.Contains("铜")) return ColLkiTierBronze;
+        if (t.Contains("silver") || t.Contains("银")) return ColLkiTierSilver;
+        if (t.Contains("gold") || t.Contains("金")) return ColLkiTierGold;
+        if (t.Contains("diamond") || t.Contains("钻")) return ColLkiTierDiamond;
+        if (t.Contains("legend") || t.Contains("传")) return ColLkiTierLegendary;
+        return ColLkiTierSilver;
+    }
+
+    /// <summary>
+    /// 解析最终左下角渲染行：
+    /// 新版服务端下发了 hints 字段时严格以 hints 为准（空即隐藏，零噪音）；
+    /// 仅当连接旧版未升级服务端（无 hints 字段）时，才从 deployReminders/currencyTrackers/items 过滤降级生成。
+    /// </summary>
+    internal static void ResolveEffectiveStashHints(AdvisorStashDigestDto digest, List<AdvisorStashHintRowDto> output)
+    {
+        output.Clear();
+        if (digest == null) return;
+
+        if (digest.HasHintsField)
+        {
+            if (digest.Hints != null)
+            {
+                for (int i = 0; i < digest.Hints.Count; i++)
+                {
+                    var h = digest.Hints[i];
+                    if (h != null && (!string.IsNullOrWhiteSpace(h.Text) || !string.IsNullOrWhiteSpace(h.Name)))
+                    {
+                        output.Add(h);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 兼容未包含 hints 但包含分层数组的中间版本
+        if (digest.DeployReminders != null && digest.DeployReminders.Count > 0)
+        {
+            for (int i = 0; i < digest.DeployReminders.Count; i++)
+            {
+                var r = digest.DeployReminders[i];
+                if (r == null || !r.ActiveNow) continue;
+                string txt = !string.IsNullOrWhiteSpace(r.Prompt) ? r.Prompt : (r.Name + "不上场?");
+                output.Add(new AdvisorStashHintRowDto
+                {
+                    Kind = "DeployReminder",
+                    Tone = "Gold",
+                    InstanceId = r.InstanceId,
+                    TemplateId = r.TemplateId,
+                    Name = r.Name,
+                    Text = txt,
+                    Detail = r.Reason,
+                    Highlight = true,
+                    IsValueBar = false,
+                });
+            }
+        }
+        if (digest.CurrencyTrackers != null && digest.CurrencyTrackers.Count > 0)
+        {
+            for (int i = 0; i < digest.CurrencyTrackers.Count; i++)
+            {
+                var c = digest.CurrencyTrackers[i];
+                if (c == null) continue;
+                output.Add(new AdvisorStashHintRowDto
+                {
+                    Kind = "ValueTracker",
+                    Tone = "Tier",
+                    InstanceId = c.InstanceId,
+                    TemplateId = c.TemplateId,
+                    Name = !string.IsNullOrWhiteSpace(c.Label) ? c.Label : c.Name,
+                    Text = c.DisplayValue,
+                    Detail = c.Detail,
+                    Highlight = c.IsMax,
+                    IsValueBar = true,
+                    CurrentValue = c.CurrentValue,
+                    MaxValue = c.MaxValue,
+                    IsMax = c.IsMax,
+                    Tier = c.Tier,
+                    ValueText = !string.IsNullOrWhiteSpace(c.DisplayValue)
+                        ? c.DisplayValue
+                        : (c.MaxValue > 0 ? $"{c.CurrentValue} / {c.MaxValue}" : c.CurrentValue.ToString(CultureInfo.InvariantCulture)),
+                });
+            }
+        }
+        if (output.Count > 0) return;
+
+        // 兜底兼容旧版服务端：主动滤除 Utility 泛噪音，仅保留高价值提示并去除 [估值] 前缀
+        if (digest.Items == null || digest.Items.Count == 0) return;
+        for (int i = 0; i < digest.Items.Count; i++)
+        {
+            var it = digest.Items[i];
+            if (it == null) continue;
+            string cat = (it.Category ?? string.Empty).Trim().ToLowerInvariant();
+            if (cat.Contains("util") || cat.Contains("tool") || cat.Contains("econ") || cat.Contains("loot"))
+            {
+                continue;
+            }
+            string name = string.IsNullOrWhiteSpace(it.Name) ? string.Empty : it.Name.Trim();
+            string badge = string.IsNullOrWhiteSpace(it.Badge) ? string.Empty : it.Badge.Trim();
+            string text = string.IsNullOrEmpty(badge) ? name : (string.IsNullOrEmpty(name) ? badge : $"{name} {badge}");
+            if (string.IsNullOrWhiteSpace(text)) continue;
+
+            output.Add(new AdvisorStashHintRowDto
+            {
+                Kind = cat.Contains("parcel") ? "Delivery" : (cat.Contains("assembly") ? "AssemblyLine" : "DeployReminder"),
+                Tone = "Gold",
+                InstanceId = it.InstanceId,
+                Name = name,
+                Text = text,
+                Detail = it.Detail,
+                Highlight = it.Highlight,
+                IsValueBar = false,
+            });
+        }
     }
 
     internal static string FormatStashCategoryTag(string category)
@@ -501,12 +750,14 @@ internal static class AdvisorHudCore
 
     /// <summary>
     /// 零额外模拟，直接从缓存的 AdvisorBoardDto 为己方场上物品/技能生成 1-2 行 0-X 秒实战触发链摘要。
+    /// 默认严格按 InstanceId 精确匹配（allowTemplateFallback = false），严禁把敌方/合成预览卡按模板名误标为己方卡。
     /// </summary>
     internal static string BuildTooltipTriggerSummary(
         AdvisorBoardDto board,
         string instanceId,
         string templateId,
-        int windowSec)
+        int windowSec,
+        bool allowTemplateFallback = false)
     {
         if (board == null || board.Cards == null || board.Cards.Count == 0) return string.Empty;
 
@@ -524,7 +775,7 @@ internal static class AdvisorHudCore
             }
         }
 
-        if (matched == null && !string.IsNullOrWhiteSpace(templateId))
+        if (matched == null && allowTemplateFallback && !string.IsNullOrWhiteSpace(templateId))
         {
             int hits = 0;
             AdvisorCardStatDto candidate = null;
@@ -675,10 +926,78 @@ internal static class AdvisorHudCore
 
             if ((root["stashDigest"] ?? root["StashDigest"]) is JObject sObj)
             {
+                var hintsTok = sObj["hints"] ?? sObj["Hints"];
                 var sd = new AdvisorStashDigestDto
                 {
                     StashCount = ReadInt(sObj, "stashCount", "StashCount"),
+                    IsPvePlanning = ReadBool(sObj, "isPvePlanning", "IsPvePlanning"),
+                    IsPvpPlanning = ReadBool(sObj, "isPvpPlanning", "IsPvpPlanning"),
+                    IsCombatPlanning = ReadBool(sObj, "isCombatPlanning", "IsCombatPlanning"),
+                    HasHintsField = hintsTok is JArray,
                 };
+                if (hintsTok is JArray hArr)
+                {
+                    for (int i = 0; i < hArr.Count; i++)
+                    {
+                        if (hArr[i] is not JObject hObj) continue;
+                        sd.Hints.Add(new AdvisorStashHintRowDto
+                        {
+                            Kind = ReadStr(hObj, "kind", "Kind"),
+                            Tone = ReadStr(hObj, "tone", "Tone"),
+                            InstanceId = ReadStr(hObj, "instanceId", "InstanceId"),
+                            TemplateId = ReadStr(hObj, "templateId", "TemplateId"),
+                            Name = ReadStr(hObj, "name", "Name"),
+                            Text = ReadStr(hObj, "text", "Text"),
+                            Detail = ReadStr(hObj, "detail", "Detail"),
+                            Highlight = ReadBool(hObj, "highlight", "Highlight"),
+                            IsValueBar = ReadBool(hObj, "isValueBar", "IsValueBar"),
+                            CurrentValue = ReadInt(hObj, "currentValue", "CurrentValue"),
+                            MaxValue = ReadInt(hObj, "maxValue", "MaxValue"),
+                            IsMax = ReadBool(hObj, "isMax", "IsMax"),
+                            Tier = ReadStr(hObj, "tier", "Tier"),
+                            ValueText = ReadStr(hObj, "valueText", "ValueText"),
+                        });
+                    }
+                }
+                if ((sObj["deployReminders"] ?? sObj["DeployReminders"]) is JArray drArr)
+                {
+                    for (int i = 0; i < drArr.Count; i++)
+                    {
+                        if (drArr[i] is not JObject drObj) continue;
+                        sd.DeployReminders.Add(new AdvisorStashDeployReminderDto
+                        {
+                            Kind = ReadStr(drObj, "kind", "Kind"),
+                            InstanceId = ReadStr(drObj, "instanceId", "InstanceId"),
+                            TemplateId = ReadStr(drObj, "templateId", "TemplateId"),
+                            Name = ReadStr(drObj, "name", "Name"),
+                            Prompt = ReadStr(drObj, "prompt", "Prompt"),
+                            Reason = ReadStr(drObj, "reason", "Reason"),
+                            CombatScope = ReadStr(drObj, "combatScope", "CombatScope"),
+                            ActiveNow = ReadBool(drObj, "activeNow", "ActiveNow"),
+                        });
+                    }
+                }
+                if ((sObj["currencyTrackers"] ?? sObj["CurrencyTrackers"]) is JArray ctArr)
+                {
+                    for (int i = 0; i < ctArr.Count; i++)
+                    {
+                        if (ctArr[i] is not JObject ctObj) continue;
+                        sd.CurrencyTrackers.Add(new AdvisorStashCurrencyTrackerDto
+                        {
+                            Kind = ReadStr(ctObj, "kind", "Kind"),
+                            InstanceId = ReadStr(ctObj, "instanceId", "InstanceId"),
+                            TemplateId = ReadStr(ctObj, "templateId", "TemplateId"),
+                            Name = ReadStr(ctObj, "name", "Name"),
+                            Label = ReadStr(ctObj, "label", "Label"),
+                            Tier = ReadStr(ctObj, "tier", "Tier"),
+                            CurrentValue = ReadInt(ctObj, "currentValue", "CurrentValue"),
+                            MaxValue = ReadInt(ctObj, "maxValue", "MaxValue"),
+                            IsMax = ReadBool(ctObj, "isMax", "IsMax"),
+                            DisplayValue = ReadStr(ctObj, "displayValue", "DisplayValue"),
+                            Detail = ReadStr(ctObj, "detail", "Detail"),
+                        });
+                    }
+                }
                 if ((sObj["items"] ?? sObj["Items"]) is JArray siArr)
                 {
                     for (int i = 0; i < siArr.Count; i++)
@@ -1006,9 +1325,11 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private static PropertyInfo _dataCardAndSkillLookupProp;
     private static PropertyInfo _dataCardCtrlToBoardTargetProp;
     private static PropertyInfo _dataCurrentEncounterCtrlProp;
+    private static PropertyInfo _dataTooltipParentProp;
 
     private static PropertyInfo _cardCtrlCardDataProp;
     private static PropertyInfo _cardCtrlAnyDraggingProp;
+    private static Type _cardPreviewBaseType;
 
     private static Type _encounterCtrlType;
     private static FieldInfo _encounterPortraitField;
@@ -1019,25 +1340,59 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private static PropertyInfo _lookupCardCtrlDictProp;
 
+    private static Type _tooltipParentType;
+    private static MethodInfo _tooltipParentHasLockedMethod;
+
     private static PropertyInfo _tooltipCurrentCardProp;
     private static PropertyInfo _tooltipCanvasContentRtProp;
+    private static PropertyInfo _tooltipIsLockedProp;
+    private static PropertyInfo _tooltipPrimaryCtrlProp;
     private static FieldInfo _tooltipCurrentCardField;
     private static FieldInfo _tooltipActiveParentField;
     private static FieldInfo _tooltipPassiveParentField;
 
     private static PropertyInfo _skillProxyCardProp;
 
+    private static Type _gsmType;
+    private static PropertyInfo _gsmInstanceProp;
+    private static PropertyInfo _gsmGamePausedProp;
+    private static MethodInfo _gsmPauseOrUnpauseMethod;
+
+    private static Type _eventsType;
+    private static FieldInfo _eventsCombatStartedField;
+    private static FieldInfo _eventsCombatEndedField;
+    private static FieldInfo _eventsCombatSimFrameField;
+    private static MethodInfo _eventVoidAddListenerMethod;
+    private static MethodInfo _eventVoidRemoveListenerMethod;
+    private static MethodInfo _eventIntAddListenerMethod;
+    private static MethodInfo _eventIntRemoveListenerMethod;
+
     // ── 热路径零装箱编译委托（避免每帧 PropertyInfo.GetValue 装箱 bool / 拼串）──
     private static Func<object> _getDataCurrentState;
     private static Func<bool> _getDataIsStorageOpen;
     private static Func<bool> _getDataIsInCombat;
     private static Func<bool> _getDataIsInPostCombat;
+    private static Func<object> _getDataTooltipParent;
+    private static Func<object, bool> _callTooltipParentHasLocked;
+    private static Func<object, bool> _getTooltipIsLocked;
+    private static Func<object, object> _getTooltipPrimaryCtrl;
     private static Func<bool> _getCardAnyDragging;
     private static Func<object> _getBoardMgrInstance;
     private static Func<object, bool> _getBoardMgrStorageMoving;
     private static Func<object, Transform> _getBoardMgrPlayerStashAnchor;
+    private static Func<object> _getGsmInstance;
+    private static Func<object, bool> _getGsmGamePaused;
+    private static Action<object, bool> _callGsmPauseOrUnpause;
     private static Type _cachedStateNameOwnerType;
     private static Func<object, int> _getStateNameInt;
+    private static Type _cachedOwnerCombatantType;
+    private static Func<object, int> _getOwnerCombatantIdInt;
+
+    // ── 右下角战斗控制栏惰性配置（复用 AdvisorHudEnabled.ConfigFile，不改动 BazaarLauncherPlugin.cs）──
+    private static ConfigEntry<bool> _cfgShowCombatControlPanel;
+    private static ConfigEntry<float> _cfgCombatControlOffsetX;
+    private static ConfigEntry<float> _cfgCombatControlOffsetY;
+    private static bool _combatControlConfigBound;
 
     // ── 新旧双输入系统热键（F6 / F7 / Tab）────────────────────────────────────
     private static bool _inputChecked;
@@ -1053,6 +1408,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     // ── uGUI 资产与控件句柄 ───────────────────────────────────────────────────
     private readonly NativeUguiFactory _ui = new();
     private GameObject _tickerGo;
+    private AdvisorHudTicker _tickerComp;
     private GameObject _uiRootGo;
     private Canvas _hudCanvas;
     private RectTransform _canvasRt;
@@ -1064,13 +1420,47 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private readonly List<EncounterAnchorEntry> _encounterAnchorScratch = new(8);
     private readonly HashSet<int> _encounterSeenScratch = new();
 
-    // 2. 背包关闭摘要 HUD
-    private const int StashDigestMaxRows = 6;
+    // 2. 背包关闭实时提醒胶囊（LKI 风格：最多 2 列 × 5 行，无标题无噪音，空即隐藏）
+    private const int StashDigestRowsPerCol = 5;
+    private const int StashDigestMaxCols = 2;
+    private const int StashDigestMaxRows = StashDigestRowsPerCol * StashDigestMaxCols;
     private GameObject _stashDigestGo;
     private RectTransform _stashDigestRt;
     private Image _stashDigestBg;
-    private TextMeshProUGUI _stashDigestTitleText;
+    private readonly GameObject[] _stashDigestCols = new GameObject[StashDigestMaxCols];
     private readonly StashDigestRowView[] _stashDigestRows = new StashDigestRowView[StashDigestMaxRows];
+    private readonly List<AdvisorStashHintRowDto> _effectiveStashHints = new(StashDigestMaxRows);
+    private int _renderedStashHintCount;
+
+    // 2.5 右下角常驻战斗计时与倍速/暂停控制栏（对齐 LKI 截图 1/2）
+    private GameObject _combatControlGo;
+    private RectTransform _combatControlRt;
+    private Image _combatControlBg;
+    private TextMeshProUGUI _combatTimerText;
+    private Button _combatSpeedBtn;
+    private TextMeshProUGUI _combatSpeedText;
+    private Button _combatPauseBtn;
+    private GameObject _combatPauseBarsGo;
+    private Image _combatPauseBarLeft;
+    private Image _combatPauseBarRight;
+    private TextMeshProUGUI _combatResumeGlyphText;
+    private bool _combatEventsSubscribed;
+    private Action _onCombatStartedHandler;
+    private Action _onCombatEndedHandler;
+    private Action<int> _onCombatSimFrameHandler;
+    private bool _combatClockRunning;
+    private int _combatSimMs;
+    private float _combatSubFrameSec;
+    private double _combatFrozenSeconds;
+    private long _lastRenderedTimerHundredths = -1L;
+    private Color _lastRenderedTimerColor;
+    private int _lastRenderedSpeedInt = -1;
+    private bool _lastRenderedPausedState;
+    private bool _lastRenderedPauseInteractable;
+    private bool _hasRenderedCombatControlOnce;
+    private bool _userPausedViaControlPanel;
+    private bool _lastQuickSurrenderAvoidState;
+    private string _lastClockRunId = string.Empty;
 
     // 3. 左侧暗金曲线面板（折叠耳标 + 折叠态悬停差值条 + 展开态主卡片）
     private GameObject _collapsedEarGo;
@@ -1114,8 +1504,10 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     // 5. 原生 Tooltip 底部挂载行追踪（OnDisable 彻底销毁）
     private static int _inTooltipResetDepth;
+    private static int _inTooltipFooterRefreshDepth;
     private const string TooltipFooterName = "BazaarAdvisorTooltipFooter";
     private readonly Dictionary<int, TooltipFooterEntry> _tooltipFooters = new();
+    private readonly List<int> _deadTooltipKeysScratch = new(8);
 
     // ── 内部视图结构 ──────────────────────────────────────────────────────────
 
@@ -1154,9 +1546,15 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private sealed class StashDigestRowView
     {
         public GameObject Root;
-        public Image Bg;
-        public Image Border;
-        public TextMeshProUGUI Text;
+        public GameObject DotContainer;
+        public Image DotImage;
+        public TextMeshProUGUI DotText;
+        public GameObject BarContainer;
+        public TextMeshProUGUI BarNameText;
+        public TextMeshProUGUI BarValueText;
+        public Image BarTrackBg;
+        public Image BarFillImage;
+        public RectTransform BarFillRt;
     }
 
     private sealed class TooltipFooterEntry
@@ -1165,6 +1563,22 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         public RectTransform BoxRect;
         public TextMeshProUGUI Text;
         public RectTransform LayoutParent;
+        public string LastText = string.Empty;
+        public float LastFontSize = -1f;
+    }
+
+    /// <summary>轻量右键监听组件（用于倍速一键恢复 1× 或空闲态重置计时器）。</summary>
+    private sealed class RightClickRelay : MonoBehaviour, IPointerClickHandler
+    {
+        internal Action OnRightClick;
+
+        public void OnPointerClick(PointerEventData eventData)
+        {
+            if (eventData != null && eventData.button == PointerEventData.InputButton.Right)
+            {
+                OnRightClick?.Invoke();
+            }
+        }
     }
 
     private sealed class AdvisorHudTicker : MonoBehaviour
@@ -1255,12 +1669,14 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     {
         _ctx = context;
         Instance = this;
+        EnsureCombatControlConfigBound();
         ResolveReflectionHandles();
     }
 
     public void OnEnable()
     {
         _moduleActive = true;
+        EnsureCombatControlConfigBound();
         ResolveReflectionHandles();
 
         lock (_asyncLock)
@@ -1278,6 +1694,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             if (!_moduleActive) return;
             EnsureTickerAndUiInstalled();
+            SubscribeCombatClockEvents();
             ApplyConfigToUi(force: true);
         });
 
@@ -1298,7 +1715,12 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         _hoverSm.Clear();
         _wasInRun = false;
 
-        MainThreadDispatcher.Enqueue(DestroyAllUiAndInjectedFooters);
+        MainThreadDispatcher.Enqueue(() =>
+        {
+            ReleaseUserCombatPauseIfNeeded();
+            UnsubscribeCombatClockEvents();
+            DestroyAllUiAndInjectedFooters();
+        });
     }
 
     public void OnUnload()
@@ -1368,11 +1790,13 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _dataCardAndSkillLookupProp = dataType.GetProperty("CardAndSkillLookup", anyStatic);
             _dataCardCtrlToBoardTargetProp = dataType.GetProperty("CardControllerToBoardTarget", anyStatic);
             _dataCurrentEncounterCtrlProp = dataType.GetProperty("CurrentEncounterController", anyStatic);
+            _dataTooltipParentProp = dataType.GetProperty("TooltipParentComponent", anyStatic);
 
             _getDataCurrentState = CompileStaticObjectGetter(_dataCurrentStateProp);
             _getDataIsStorageOpen = CompileStaticBoolGetter(_dataIsStorageOpenProp);
             _getDataIsInCombat = CompileStaticBoolGetter(_dataIsInCombatProp);
             _getDataIsInPostCombat = CompileStaticBoolGetter(_dataIsInPostCombatProp);
+            _getDataTooltipParent = CompileStaticObjectGetter(_dataTooltipParentProp);
         }
 
         Type cardCtrlType = GameInspector.FindTypeSafe("CardController");
@@ -1382,6 +1806,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _cardCtrlAnyDraggingProp = cardCtrlType.GetProperty("IsAnyCardDragging", anyStatic);
             _getCardAnyDragging = CompileStaticBoolGetter(_cardCtrlAnyDraggingProp);
         }
+
+        _cardPreviewBaseType = GameInspector.FindTypeSafe("TheBazaar.UI.CardPreviewBase");
 
         Type encounterCtrlType = GameInspector.FindTypeSafe("EncounterController");
         _encounterCtrlType = encounterCtrlType;
@@ -1408,20 +1834,68 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _lookupCardCtrlDictProp = lookupType.GetProperty("CardControllerDictionary", anyInst);
         }
 
+        Type tooltipParentType = GameInspector.FindTypeSafe("TheBazaar.UI.Tooltips.TooltipParentComponent");
+        _tooltipParentType = tooltipParentType;
+        if (tooltipParentType != null)
+        {
+            _tooltipParentHasLockedMethod = tooltipParentType.GetMethod("HasAnyLockedTooltipControllers", anyInst, null, Type.EmptyTypes, null);
+            _callTooltipParentHasLocked = CompileInstanceNoArgBoolCall(tooltipParentType, _tooltipParentHasLockedMethod);
+        }
+
         Type tooltipCtrlType = GameInspector.FindTypeSafe("TheBazaar.UI.Tooltips.CardTooltipController");
         if (tooltipCtrlType != null)
         {
             _tooltipCurrentCardProp = tooltipCtrlType.GetProperty("CurrentCard", anyInst);
             _tooltipCanvasContentRtProp = tooltipCtrlType.GetProperty("CanvasContentRectTransform", anyInst);
+            _tooltipIsLockedProp = tooltipCtrlType.GetProperty("IsLocked", anyInst);
+            _tooltipPrimaryCtrlProp = tooltipCtrlType.GetProperty("PrimaryTooltipController", anyInst);
             _tooltipCurrentCardField = tooltipCtrlType.GetField("_currentCard", anyInst);
             _tooltipActiveParentField = tooltipCtrlType.GetField("activeTooltipParent", anyInst);
             _tooltipPassiveParentField = tooltipCtrlType.GetField("passiveEffectParent", anyInst);
+
+            _getTooltipIsLocked = CompileInstanceBoolGetter(tooltipCtrlType, _tooltipIsLockedProp);
+            _getTooltipPrimaryCtrl = CompileInstanceObjectGetter(tooltipCtrlType, _tooltipPrimaryCtrlProp);
         }
 
         Type skillProxyType = GameInspector.FindTypeSafe("TheBazaar.SkillProxyRenderer");
         if (skillProxyType != null)
         {
             _skillProxyCardProp = skillProxyType.GetProperty("Card", anyInst);
+        }
+
+        Type gsmType = GameInspector.FindTypeSafe("GameServiceManager");
+        _gsmType = gsmType;
+        if (gsmType != null)
+        {
+            _gsmInstanceProp = gsmType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+            _gsmGamePausedProp = gsmType.GetProperty("GamePaused", anyInst);
+            _gsmPauseOrUnpauseMethod = gsmType.GetMethod("PauseOrUnpauseGame", anyInst, null, new[] { typeof(bool) }, null);
+
+            _getGsmInstance = CompileStaticObjectGetter(_gsmInstanceProp);
+            _getGsmGamePaused = CompileInstanceBoolGetter(gsmType, _gsmGamePausedProp);
+            _callGsmPauseOrUnpause = CompileInstanceOneBoolAction(gsmType, _gsmPauseOrUnpauseMethod);
+        }
+
+        Type eventsType = GameInspector.FindTypeSafe("TheBazaar.Events");
+        _eventsType = eventsType;
+        if (eventsType != null)
+        {
+            _eventsCombatStartedField = eventsType.GetField("CombatStarted", anyStatic);
+            _eventsCombatEndedField = eventsType.GetField("CombatEnded", anyStatic);
+            _eventsCombatSimFrameField = eventsType.GetField("CombatSimFrameAdvanced", anyStatic);
+
+            if (_eventsCombatStartedField != null)
+            {
+                Type evVoidType = _eventsCombatStartedField.FieldType;
+                _eventVoidAddListenerMethod = evVoidType.GetMethod("AddListener", anyInst, null, new[] { typeof(Action), typeof(MonoBehaviour) }, null);
+                _eventVoidRemoveListenerMethod = evVoidType.GetMethod("RemoveListener", anyInst, null, new[] { typeof(Action) }, null);
+            }
+            if (_eventsCombatSimFrameField != null)
+            {
+                Type evIntType = _eventsCombatSimFrameField.FieldType;
+                _eventIntAddListenerMethod = evIntType.GetMethod("AddListener", anyInst, null, new[] { typeof(Action<int>), typeof(MonoBehaviour) }, null);
+                _eventIntRemoveListenerMethod = evIntType.GetMethod("RemoveListener", anyInst, null, new[] { typeof(Action<int>) }, null);
+            }
         }
     }
 
@@ -1735,9 +2209,11 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             ApplyActivePreviewToUi();
         }
 
-        // 10. 更新世界投影锚点（野怪徽标 & 背包摘要条）与可见性
+        // 10. 更新世界投影锚点（野怪徽标 & LKI 背包提醒）与右下角战斗计时/倍速/暂停控制栏
+        bool tooltipLocked = HasAnyLockedTooltipControllersSafe();
         UpdateCurvePanelVisibility();
-        UpdateWorldAnchoredOverlays(storageOpen, inCombat, inPostCombat);
+        UpdateWorldAnchoredOverlays(storageOpen, inCombat, inPostCombat, tooltipLocked);
+        TickCombatControlPanel(inCombat, tooltipLocked);
     }
 
     private void OnEnteredActiveRun()
@@ -1753,12 +2229,16 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         _nextLocalStateProbeTime = 0f;
         _stateDirty = true;
         _previewDirty = true;
+        _lastClockRunId = string.Empty;
+        ResetCombatClock();
+        SubscribeCombatClockEvents();
         RestartSseSubscription();
         TriggerStatePollAsync();
     }
 
     private void OnExitedActiveRun()
     {
+        ReleaseUserCombatPauseIfNeeded();
         lock (_asyncLock)
         {
             CancelAndDisposeCts(ref _sseCts);
@@ -1772,8 +2252,13 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         _lastObservedStateObj = null;
         _lastObservedStateNameInt = int.MinValue;
         _hasStashAnchoredPos = false;
+        _effectiveStashHints.Clear();
+        _renderedStashHintCount = 0;
+        _lastClockRunId = string.Empty;
+        ResetCombatClock();
         _hoverSm.Clear();
         _curveGraphic?.ClearAll();
+        HideAllTooltipFootersSafe();
         SetAllHudVisibility(false);
     }
 
@@ -2083,7 +2568,9 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private void HandleCardHoverEnter(object ctrlObj, bool isSkillProxy)
     {
         if (!_wasInRun || !IsHudMasterEnabled() || !IsHoverPreviewFeatureEnabled()) return;
-        if (IsAnyCardDragging()) return;
+        if (IsAnyCardDragging() || HasAnyLockedTooltipControllersSafe()) return;
+        if (ctrlObj is not Component ctrlComp || !ctrlComp || !ctrlComp.gameObject || !ctrlComp.gameObject.activeInHierarchy) return;
+        if (_cardPreviewBaseType != null && _cardPreviewBaseType.IsInstanceOfType(ctrlComp)) return;
 
         object cardObj = isSkillProxy
             ? ReadSkillProxyCard(ctrlObj)
@@ -2146,6 +2633,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void HandleCardHoverExit(object ctrlObj, bool isSkillProxy)
     {
+        if (ctrlObj is not Component ctrlComp || !ctrlComp) return;
         object cardObj = isSkillProxy
             ? ReadSkillProxyCard(ctrlObj)
             : ReadCardControllerCardData(ctrlObj);
@@ -2223,90 +2711,135 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     }
 
     // ═════════════════════════════════════════════════════════════════════════
-    // Part 4: 原生 CardTooltipController 底部 0-X 秒触发链子行（能力 ⑤）
+    // Part 4: 原生 CardTooltipController 底部 0-X 秒触发链子行（能力 ⑤，#8 全链路加固）
     // ═════════════════════════════════════════════════════════════════════════
 
     private void RefreshTooltipTriggerFooter(object tooltipCtrlObj)
     {
-        if (tooltipCtrlObj is not Component ctrlComp || ctrlComp == null) return;
-
-        if (!IsHudMasterEnabled() || !IsTooltipTriggerChainFeatureEnabled() || !IsInActiveRun())
+        if (_inTooltipResetDepth > 0 || _inTooltipFooterRefreshDepth > 0) return;
+        if (tooltipCtrlObj is not Component ctrlComp || !ctrlComp || !ctrlComp.gameObject || !ctrlComp.gameObject.activeInHierarchy)
         {
-            HideTooltipTriggerFooter(tooltipCtrlObj);
             return;
         }
 
-        var st = _latestState;
-        if (st?.Board == null || st.Board.Cards == null || st.Board.Cards.Count == 0)
+        _inTooltipFooterRefreshDepth++;
+        try
         {
-            HideTooltipTriggerFooter(tooltipCtrlObj);
-            return;
+            if (!IsHudMasterEnabled() || !IsTooltipTriggerChainFeatureEnabled() || !_wasInRun || !IsInActiveRun())
+            {
+                HideTooltipTriggerFooter(tooltipCtrlObj);
+                return;
+            }
+
+            // #8 防护：绝不向次级 Tooltip（MonsterBoardTooltip 长按/点击查看敌方物品/技能）或锁定全屏查卡面板注入自定义子块
+            if (IsSecondaryTooltipController(ctrlComp)
+                || IsTooltipControllerLocked(ctrlComp)
+                || HasAnyLockedTooltipControllersSafe())
+            {
+                HideTooltipTriggerFooter(tooltipCtrlObj);
+                return;
+            }
+
+            var st = _latestState;
+            if (st?.Board == null || st.Board.Cards == null || st.Board.Cards.Count == 0)
+            {
+                HideTooltipTriggerFooter(tooltipCtrlObj);
+                return;
+            }
+
+            object cardObj = ReadTooltipCurrentCard(tooltipCtrlObj);
+            if (cardObj == null || !IsStrictlyPlayerOwnedBoardCard(cardObj))
+            {
+                HideTooltipTriggerFooter(tooltipCtrlObj);
+                return;
+            }
+
+            string instanceId = GameInspector.GetMember(cardObj, "InstanceId")?.ToString() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(instanceId))
+            {
+                HideTooltipTriggerFooter(tooltipCtrlObj);
+                return;
+            }
+
+            int windowSec = GetConfiguredWindowSeconds();
+            // #8 防护：仅按 InstanceId 精确匹配己方场上卡，严禁按 TemplateId 回退误标敌方/预览卡
+            string summary = AdvisorHudCore.BuildTooltipTriggerSummary(
+                st.Board,
+                instanceId,
+                templateId: string.Empty,
+                windowSec,
+                allowTemplateFallback: false);
+            if (string.IsNullOrWhiteSpace(summary))
+            {
+                HideTooltipTriggerFooter(tooltipCtrlObj);
+                return;
+            }
+
+            var footer = GetOrCreateTooltipFooter(ctrlComp);
+            if (footer == null || !footer.Root || !footer.Text) return;
+
+            _ui.RefreshNativeAssetsIfNeeded();
+            if (_ui.Font != null && footer.Text.font != _ui.Font)
+            {
+                footer.Text.font = _ui.Font;
+            }
+
+            float nativeFontSize = ResolveNativeTooltipFontSize(ctrlComp);
+            float baseTooltipSize = Mathf.Clamp(nativeFontSize * 0.80f, 18f, 24f);
+            int fontMode = BazaarLauncherPlugin.AdvisorFontSizeMode?.Value ?? 1;
+            float adjustedSize = Mathf.Round(fontMode == 0
+                ? Mathf.Clamp(baseTooltipSize - 2f, 16f, 24f)
+                : (fontMode == 2 ? Mathf.Clamp(baseTooltipSize + 2f, 18f, 26f) : baseTooltipSize));
+
+            bool changed = false;
+            if (!Mathf.Approximately(footer.LastFontSize, adjustedSize))
+            {
+                footer.LastFontSize = adjustedSize;
+                footer.Text.fontSize = adjustedSize;
+                changed = true;
+            }
+            if (!string.Equals(footer.LastText, summary, StringComparison.Ordinal))
+            {
+                footer.LastText = summary;
+                footer.Text.text = summary;
+                changed = true;
+            }
+            if (!footer.Root.activeSelf)
+            {
+                footer.Root.SetActive(true);
+                changed = true;
+            }
+
+            Transform tr = footer.Root.transform;
+            if (tr.parent != null && tr.GetSiblingIndex() != tr.parent.childCount - 1)
+            {
+                tr.SetAsLastSibling();
+                changed = true;
+            }
+
+            // #8 防护：严禁在 Harmony Postfix 内同步调用 ForceMeshUpdate / ForceRebuildLayoutImmediate
+            // （防止在 Tooltip 锁定切屏或嵌套布局期间触发重入崩溃/死循环），统一改为安全的帧末延迟标脏
+            if (changed)
+            {
+                if (footer.BoxRect != null && footer.BoxRect.gameObject.activeInHierarchy)
+                {
+                    LayoutRebuilder.MarkLayoutForRebuild(footer.BoxRect);
+                }
+                if (footer.LayoutParent != null && footer.LayoutParent.gameObject.activeInHierarchy)
+                {
+                    LayoutRebuilder.MarkLayoutForRebuild(footer.LayoutParent);
+                }
+            }
         }
-
-        object cardObj = ReadTooltipCurrentCard(tooltipCtrlObj);
-        if (cardObj == null)
+        finally
         {
-            HideTooltipTriggerFooter(tooltipCtrlObj);
-            return;
-        }
-
-        // 仅对己方场上物品/技能展示触发链（拒绝敌方/商店/遭遇卡误标）
-        object owner = GameInspector.GetMember(cardObj, "Owner");
-        string ownerId = owner != null ? GameInspector.GetMember(owner, "CombatantId")?.ToString() : null;
-        if (!string.IsNullOrEmpty(ownerId) && !string.Equals(ownerId, "Player", StringComparison.OrdinalIgnoreCase))
-        {
-            HideTooltipTriggerFooter(tooltipCtrlObj);
-            return;
-        }
-
-        string instanceId = GameInspector.GetMember(cardObj, "InstanceId")?.ToString() ?? string.Empty;
-        string templateId = GameInspector.GetMember(cardObj, "TemplateId")?.ToString() ?? string.Empty;
-        int windowSec = GetConfiguredWindowSeconds();
-
-        string summary = AdvisorHudCore.BuildTooltipTriggerSummary(st.Board, instanceId, templateId, windowSec);
-        if (string.IsNullOrWhiteSpace(summary))
-        {
-            HideTooltipTriggerFooter(tooltipCtrlObj);
-            return;
-        }
-
-        var footer = GetOrCreateTooltipFooter(ctrlComp);
-        if (footer == null || footer.Root == null || footer.Text == null) return;
-
-        _ui.RefreshNativeAssetsIfNeeded();
-        if (_ui.Font != null && footer.Text.font != _ui.Font)
-        {
-            footer.Text.font = _ui.Font;
-        }
-
-        float nativeFontSize = ResolveNativeTooltipFontSize(ctrlComp);
-        float baseTooltipSize = Mathf.Clamp(nativeFontSize * 0.80f, 18f, 24f);
-        int fontMode = BazaarLauncherPlugin.AdvisorFontSizeMode?.Value ?? 1;
-        float adjustedSize = fontMode == 0
-            ? Mathf.Clamp(baseTooltipSize - 2f, 16f, 24f)
-            : (fontMode == 2 ? Mathf.Clamp(baseTooltipSize + 2f, 18f, 26f) : baseTooltipSize);
-        footer.Text.fontSize = Mathf.Round(adjustedSize);
-        footer.Text.text = summary;
-        if (!footer.Root.activeSelf)
-        {
-            footer.Root.SetActive(true);
-        }
-        footer.Root.transform.SetAsLastSibling();
-        footer.Text.ForceMeshUpdate();
-
-        if (footer.BoxRect != null)
-        {
-            LayoutRebuilder.ForceRebuildLayoutImmediate(footer.BoxRect);
-        }
-        if (footer.LayoutParent != null)
-        {
-            LayoutRebuilder.ForceRebuildLayoutImmediate(footer.LayoutParent);
+            _inTooltipFooterRefreshDepth--;
         }
     }
 
     private float ResolveNativeTooltipFontSize(Component tooltipCtrl)
     {
-        if (tooltipCtrl == null) return 24f;
+        if (!tooltipCtrl || !tooltipCtrl.gameObject) return 24f;
         try
         {
             GameObject activeParent = _tooltipActiveParentField?.GetValue(tooltipCtrl) as GameObject;
@@ -2326,13 +2859,13 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private static float TryFindFirstNativeTmpFontSize(GameObject root)
     {
-        if (root == null) return 0f;
+        if (!root) return 0f;
         var texts = root.GetComponentsInChildren<TMP_Text>(includeInactive: true);
         if (texts == null) return 0f;
         for (int i = 0; i < texts.Length; i++)
         {
             var t = texts[i];
-            if (t == null || t.fontSize < 10f) continue;
+            if (!t || t.fontSize < 10f) continue;
             if (IsUnderAdvisorTooltipFooter(t.transform)) continue;
             return t.fontSize;
         }
@@ -2352,28 +2885,78 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void HideTooltipTriggerFooter(object tooltipCtrlObj)
     {
-        if (tooltipCtrlObj is not Component ctrlComp || ctrlComp == null) return;
+        if (tooltipCtrlObj is not Component ctrlComp || !ctrlComp) return;
         int key = ctrlComp.GetInstanceID();
         if (_tooltipFooters.TryGetValue(key, out var entry))
         {
-            if (entry?.Root != null && entry.Root.activeSelf)
+            if (entry == null || !entry.Root)
+            {
+                _tooltipFooters.Remove(key);
+                return;
+            }
+            if (entry.Root.activeSelf)
             {
                 entry.Root.SetActive(false);
-                if (entry.LayoutParent != null)
+                // ResetValues 析构/重置流程中严禁触发布局重建；仅在活跃场景下异步标脏
+                if (_inTooltipResetDepth == 0 && entry.LayoutParent != null && entry.LayoutParent.gameObject.activeInHierarchy)
                 {
-                    LayoutRebuilder.ForceRebuildLayoutImmediate(entry.LayoutParent);
+                    LayoutRebuilder.MarkLayoutForRebuild(entry.LayoutParent);
                 }
             }
         }
     }
 
+    private void HideAllTooltipFootersSafe()
+    {
+        if (_tooltipFooters.Count == 0) return;
+        _deadTooltipKeysScratch.Clear();
+        foreach (var kv in _tooltipFooters)
+        {
+            var entry = kv.Value;
+            if (entry == null || !entry.Root)
+            {
+                _deadTooltipKeysScratch.Add(kv.Key);
+                continue;
+            }
+            if (entry.Root.activeSelf)
+            {
+                entry.Root.SetActive(false);
+            }
+        }
+        for (int i = 0; i < _deadTooltipKeysScratch.Count; i++)
+        {
+            _tooltipFooters.Remove(_deadTooltipKeysScratch[i]);
+        }
+        _deadTooltipKeysScratch.Clear();
+    }
+
     private TooltipFooterEntry GetOrCreateTooltipFooter(Component tooltipCtrl)
     {
+        if (!tooltipCtrl || !tooltipCtrl.gameObject) return null;
+
         int key = tooltipCtrl.GetInstanceID();
         if (_tooltipFooters.TryGetValue(key, out var existing))
         {
-            if (existing?.Root != null) return existing;
+            if (existing?.Root != null && existing.Text != null) return existing;
             _tooltipFooters.Remove(key);
+        }
+
+        // 顺手清理已销毁的历史 Tooltip 引用，防止长期游玩字典增长
+        if (_tooltipFooters.Count > 12)
+        {
+            _deadTooltipKeysScratch.Clear();
+            foreach (var kv in _tooltipFooters)
+            {
+                if (kv.Value == null || !kv.Value.Root || !kv.Value.Text)
+                {
+                    _deadTooltipKeysScratch.Add(kv.Key);
+                }
+            }
+            for (int i = 0; i < _deadTooltipKeysScratch.Count; i++)
+            {
+                _tooltipFooters.Remove(_deadTooltipKeysScratch[i]);
+            }
+            _deadTooltipKeysScratch.Clear();
         }
 
         _ui.EnsureInitialized();
@@ -2395,14 +2978,30 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             RectTransform contentRt = _tooltipCanvasContentRtProp?.GetValue(tooltipCtrl) as RectTransform;
             attachParent = contentRt != null ? contentRt : tooltipCtrl.transform;
-            insideLayoutGroup = attachParent.GetComponent<LayoutGroup>() != null;
+            insideLayoutGroup = attachParent != null && attachParent.GetComponent<LayoutGroup>() != null;
         }
 
-        if (attachParent == null) return null;
+        if (!attachParent) return null;
 
+        // 若同父级下已有历史注入节点，优先复用避免同帧 Destroy + 重名重建冲突
         var existingChild = attachParent.Find(TooltipFooterName);
         if (existingChild != null)
         {
+            var existingTmp = existingChild.GetComponentInChildren<TextMeshProUGUI>(includeInactive: true);
+            if (existingTmp != null && existingChild is RectTransform existingBoxRt)
+            {
+                var reused = new TooltipFooterEntry
+                {
+                    Root = existingChild.gameObject,
+                    BoxRect = existingBoxRt,
+                    Text = existingTmp,
+                    LayoutParent = attachParent as RectTransform,
+                };
+                _tooltipFooters[key] = reused;
+                return reused;
+            }
+            existingChild.gameObject.name = TooltipFooterName + "_Obsolete";
+            existingChild.gameObject.SetActive(false);
             UnityEngine.Object.Destroy(existingChild.gameObject);
         }
 
@@ -2415,48 +3014,34 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         _ui.AddOutlineOverlay(box.transform, new Color(0.70f, 0.56f, 0.20f, 0.72f));
 
         var boxRt = (RectTransform)box.transform;
-        if (insideLayoutGroup)
-        {
-            var vlg = box.AddComponent<VerticalLayoutGroup>();
-            vlg.padding = new RectOffset(10, 10, 6, 6);
-            vlg.childAlignment = TextAnchor.UpperLeft;
-            vlg.childControlWidth = true;
-            vlg.childControlHeight = true;
-            vlg.childForceExpandWidth = true;
-            vlg.childForceExpandHeight = false;
-
-            var csf = box.AddComponent<ContentSizeFitter>();
-            csf.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
-            csf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
-
-            var le = box.AddComponent<LayoutElement>();
-            le.flexibleWidth = 1f;
-            le.flexibleHeight = 0f;
-        }
-        else
+        if (!insideLayoutGroup)
         {
             boxRt.anchorMin = new Vector2(0f, 0f);
             boxRt.anchorMax = new Vector2(1f, 0f);
             boxRt.pivot = new Vector2(0.5f, 1f);
             boxRt.anchoredPosition = new Vector2(0f, -4f);
             boxRt.sizeDelta = new Vector2(0f, 0f);
+        }
 
-            var vlg = box.AddComponent<VerticalLayoutGroup>();
-            vlg.padding = new RectOffset(10, 10, 6, 6);
-            vlg.childAlignment = TextAnchor.UpperLeft;
-            vlg.childControlWidth = true;
-            vlg.childControlHeight = true;
-            vlg.childForceExpandWidth = true;
-            vlg.childForceExpandHeight = false;
+        var vlg = box.AddComponent<VerticalLayoutGroup>();
+        vlg.padding = new RectOffset(10, 10, 6, 6);
+        vlg.childAlignment = TextAnchor.UpperLeft;
+        vlg.childControlWidth = true;
+        vlg.childControlHeight = true;
+        vlg.childForceExpandWidth = true;
+        vlg.childForceExpandHeight = false;
 
+        if (!insideLayoutGroup)
+        {
+            // 仅非 LayoutGroup 宿主打底时加 ContentSizeFitter，避免与原版父级 VerticalLayoutGroup 产生驱动冲突
             var csf = box.AddComponent<ContentSizeFitter>();
             csf.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
             csf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
-
-            var le = box.AddComponent<LayoutElement>();
-            le.flexibleWidth = 1f;
-            le.flexibleHeight = 0f;
         }
+
+        var le = box.AddComponent<LayoutElement>();
+        le.flexibleWidth = 1f;
+        le.flexibleHeight = 0f;
 
         var tmp = _ui.CreateText(
             "TriggerSummaryText",
@@ -2496,8 +3081,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             _tickerGo = new GameObject("BazaarCombatAdvisorHudTicker");
             UnityEngine.Object.DontDestroyOnLoad(_tickerGo);
-            var ticker = _tickerGo.AddComponent<AdvisorHudTicker>();
-            ticker.Owner = this;
+            _tickerComp = _tickerGo.AddComponent<AdvisorHudTicker>();
+            _tickerComp.Owner = this;
         }
 
         if (_uiRootGo != null) return;
@@ -2512,6 +3097,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
         BuildMonsterWinRateBadgePool(_hudCanvas.transform);
         BuildStashDigestHud(_hudCanvas.transform);
+        BuildCombatControlPanelHud(_hudCanvas.transform);
         BuildCurvePanelHud(_hudCanvas.transform);
         SetAllHudVisibility(false);
     }
@@ -2531,6 +3117,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             UnityEngine.Object.Destroy(_tickerGo);
             _tickerGo = null;
+            _tickerComp = null;
         }
         if (_uiRootGo != null)
         {
@@ -2540,9 +3127,25 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _canvasRt = null;
             _hasStashAnchoredPos = false;
             _curveGraphic = null;
+            _stashDigestGo = null;
+            _stashDigestRt = null;
+            _stashDigestBg = null;
+            _combatControlGo = null;
+            _combatControlRt = null;
+            _combatControlBg = null;
+            _combatTimerText = null;
+            _combatSpeedBtn = null;
+            _combatSpeedText = null;
+            _combatPauseBtn = null;
+            _combatPauseBarsGo = null;
+            _combatPauseBarLeft = null;
+            _combatPauseBarRight = null;
+            _combatResumeGlyphText = null;
+            _hasRenderedCombatControlOnce = false;
         }
 
         Array.Clear(_monsterBadges, 0, _monsterBadges.Length);
+        Array.Clear(_stashDigestCols, 0, _stashDigestCols.Length);
         Array.Clear(_stashDigestRows, 0, _stashDigestRows.Length);
         _ui.Dispose();
     }
@@ -2630,36 +3233,39 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         RequestMonsterMoreSamples(view.BoundInstanceId, view.BoundSamples);
     }
 
-    // ── UI ②：背包关闭实时摘要 HUD ───────────────────────────────────────────
+    // ── UI ②：左下角 LKI 风格背包精准提醒 & 变值货币追踪胶囊 ─────────────────
 
     private void BuildStashDigestHud(Transform parent)
     {
-        _stashDigestGo = _ui.CreateCard(
+        _stashDigestGo = _ui.CreateBox(
             "AdvisorStashDigestHud",
             parent,
-            NativeUguiFactory.ColPanelBg,
-            NativeUguiFactory.ColGoldDim,
-            padH: 10,
-            padV: 7,
-            spacing: 4f);
+            AdvisorHudCore.ColLkiCardBg,
+            rounded: true,
+            raycastTarget: true);
         _stashDigestBg = _stashDigestGo.GetComponent<Image>();
+        _ui.AddOutlineOverlay(_stashDigestGo.transform, AdvisorHudCore.ColLkiCardBorder);
+
         _stashDigestRt = (RectTransform)_stashDigestGo.transform;
         _stashDigestRt.anchorMin = new Vector2(0.5f, 0.5f);
         _stashDigestRt.anchorMax = new Vector2(0.5f, 0.5f);
-        _stashDigestRt.pivot = new Vector2(0.5f, 0f);
-        _stashDigestRt.sizeDelta = new Vector2(288f, 64f);
+        _stashDigestRt.pivot = new Vector2(0f, 0f);
+        _stashDigestRt.sizeDelta = new Vector2(210f, 36f);
+
+        var rootHlg = _stashDigestGo.AddComponent<HorizontalLayoutGroup>();
+        rootHlg.padding = new RectOffset(13, 14, 9, 9);
+        rootHlg.spacing = 16f;
+        rootHlg.childAlignment = TextAnchor.UpperLeft;
+        rootHlg.childControlWidth = true;
+        rootHlg.childControlHeight = true;
+        rootHlg.childForceExpandWidth = false;
+        rootHlg.childForceExpandHeight = false;
 
         var csf = _stashDigestGo.AddComponent<ContentSizeFitter>();
-        csf.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+        csf.horizontalFit = ContentSizeFitter.FitMode.PreferredSize;
         csf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
-        var hdrRow = _ui.CreateHorizontalRow("Header", _stashDigestGo.transform, spacing: 6f);
-        _stashDigestTitleText = _ui.CreateText("Title", hdrRow.transform, "背包实时摘要", 12.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
-        NativeUguiFactory.SetLayout(_stashDigestTitleText.gameObject, flexW: 1f, minH: 18f);
-
-        var dragHint = _ui.CreateText("DragHint", hdrRow.transform, "拖动", 11f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineRight, wrap: false);
-        NativeUguiFactory.SetLayout(dragHint.gameObject, minW: 30f, minH: 18f);
-
+        // 整张胶囊可直接拖动保存偏移，无需冗余「背包(N) / 拖动」标题占空间
         var drag = _stashDigestGo.AddComponent<HudFreeDragBehavior>();
         drag.GetCurrentOffset = () => new Vector2(
             BazaarLauncherPlugin.AdvisorStashDigestOffsetX?.Value ?? 0f,
@@ -2671,32 +3277,300 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             if (save) BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
         };
 
-        for (int i = 0; i < StashDigestMaxRows; i++)
+        for (int col = 0; col < StashDigestMaxCols; col++)
         {
-            var rowGo = _ui.CreateBox($"StashRow_{i}", _stashDigestGo.transform, NativeUguiFactory.ColSubCardBg, rounded: true, raycastTarget: false);
-            var rowBorder = _ui.AddOutlineOverlay(rowGo.transform, new Color(0.70f, 0.56f, 0.20f, 0.35f));
+            var colGo = _ui.CreateVerticalGroup($"StashCol_{col}", _stashDigestGo.transform, spacing: 7f);
+            colGo.SetActive(col == 0);
+            _stashDigestCols[col] = colGo;
 
-            var vlg = rowGo.AddComponent<VerticalLayoutGroup>();
-            vlg.padding = new RectOffset(7, 7, 3, 3);
-            vlg.childControlWidth = true;
-            vlg.childControlHeight = true;
-            vlg.childForceExpandWidth = true;
-            vlg.childForceExpandHeight = false;
-
-            var txt = _ui.CreateText("Txt", rowGo.transform, "", 11.5f, NativeUguiFactory.ColCream, FontStyles.Normal, TextAlignmentOptions.MidlineLeft, wrap: true, raycastTarget: false);
-            NativeUguiFactory.SetLayout(txt.gameObject, minH: 16f);
-
-            rowGo.SetActive(false);
-            _stashDigestRows[i] = new StashDigestRowView
+            for (int r = 0; r < StashDigestRowsPerCol; r++)
             {
-                Root = rowGo,
-                Bg = rowGo.GetComponent<Image>(),
-                Border = rowBorder,
-                Text = txt,
-            };
+                int idx = col * StashDigestRowsPerCol + r;
+                var rowGo = new GameObject($"StashHintRow_{idx}", typeof(RectTransform));
+                rowGo.transform.SetParent(colGo.transform, worldPositionStays: false);
+                var rowVlg = rowGo.AddComponent<VerticalLayoutGroup>();
+                rowVlg.spacing = 0f;
+                rowVlg.childAlignment = TextAnchor.UpperLeft;
+                rowVlg.childControlWidth = true;
+                rowVlg.childControlHeight = true;
+                rowVlg.childForceExpandWidth = true;
+                rowVlg.childForceExpandHeight = false;
+
+                // 模式 A：圆点提示行（8px 圆点 + 9px 间距 + 单行文本，对齐 LKI ● 美食家巧克力不上场?）
+                var dotRow = _ui.CreateHorizontalRow("DotRow", rowGo.transform, spacing: 9f);
+                var dotHlg = dotRow.GetComponent<HorizontalLayoutGroup>();
+                dotHlg.childAlignment = TextAnchor.MiddleLeft;
+                dotHlg.childForceExpandWidth = false;
+
+                var dotGo = new GameObject("Dot", typeof(RectTransform));
+                dotGo.transform.SetParent(dotRow.transform, worldPositionStays: false);
+                NativeUguiFactory.SetLayout(dotGo, minW: 8f, prefW: 8f, minH: 8f, prefH: 8f);
+                var dotImg = dotGo.AddComponent<Image>();
+                dotImg.sprite = _ui.CircleSprite;
+                dotImg.color = AdvisorHudCore.ColLkiDotGold;
+                dotImg.raycastTarget = false;
+
+                var dotTxt = _ui.CreateText(
+                    "DotTxt",
+                    dotRow.transform,
+                    string.Empty,
+                    13.5f,
+                    AdvisorHudCore.ColLkiDotGold,
+                    FontStyles.Normal,
+                    TextAlignmentOptions.MidlineLeft,
+                    wrap: false,
+                    raycastTarget: false);
+                NativeUguiFactory.SetLayout(dotTxt.gameObject, minH: 19f);
+
+                // 模式 B：动态货币/核心进度条行（上行左名右值 + MAX，下行 4px 品级色进度条）
+                var barRow = _ui.CreateVerticalGroup("BarRow", rowGo.transform, spacing: 4f);
+                NativeUguiFactory.SetLayout(barRow, minW: 176f, prefW: 186f);
+
+                var barHdr = _ui.CreateHorizontalRow("BarHdr", barRow.transform, spacing: 8f);
+                var barNameTxt = _ui.CreateText(
+                    "BarName",
+                    barHdr.transform,
+                    string.Empty,
+                    13f,
+                    AdvisorHudCore.ColLkiBarTitle,
+                    FontStyles.Normal,
+                    TextAlignmentOptions.MidlineLeft,
+                    wrap: false,
+                    raycastTarget: false);
+                NativeUguiFactory.SetLayout(barNameTxt.gameObject, flexW: 1f, minH: 18f);
+
+                var barValTxt = _ui.CreateText(
+                    "BarVal",
+                    barHdr.transform,
+                    string.Empty,
+                    12.5f,
+                    AdvisorHudCore.ColLkiTierSilver,
+                    FontStyles.Bold,
+                    TextAlignmentOptions.MidlineRight,
+                    wrap: false,
+                    raycastTarget: false);
+                NativeUguiFactory.SetLayout(barValTxt.gameObject, minW: 48f, minH: 18f);
+
+                var trackGo = _ui.CreateBox("BarTrack", barRow.transform, AdvisorHudCore.ColLkiBarTrack, rounded: true, raycastTarget: false);
+                NativeUguiFactory.SetLayout(trackGo, minH: 4f, prefH: 4f);
+                var trackImg = trackGo.GetComponent<Image>();
+
+                var fillGo = _ui.CreateBox("BarFill", trackGo.transform, AdvisorHudCore.ColLkiTierSilver, rounded: true, raycastTarget: false);
+                var fillRt = (RectTransform)fillGo.transform;
+                fillRt.anchorMin = new Vector2(0f, 0f);
+                fillRt.anchorMax = new Vector2(0f, 1f);
+                fillRt.offsetMin = Vector2.zero;
+                fillRt.offsetMax = Vector2.zero;
+                var fillImg = fillGo.GetComponent<Image>();
+
+                dotRow.SetActive(false);
+                barRow.SetActive(false);
+                rowGo.SetActive(false);
+
+                _stashDigestRows[idx] = new StashDigestRowView
+                {
+                    Root = rowGo,
+                    DotContainer = dotRow,
+                    DotImage = dotImg,
+                    DotText = dotTxt,
+                    BarContainer = barRow,
+                    BarNameText = barNameTxt,
+                    BarValueText = barValTxt,
+                    BarTrackBg = trackImg,
+                    BarFillImage = fillImg,
+                    BarFillRt = fillRt,
+                };
+            }
         }
 
         _stashDigestGo.SetActive(false);
+    }
+
+    // ── UI ②.5：右下角常驻战斗计时与倍速/暂停控制栏（对齐 LKI 截图 1/2）──────
+
+    private void BuildCombatControlPanelHud(Transform parent)
+    {
+        _combatControlGo = _ui.CreateBox(
+            "AdvisorCombatControlPanel",
+            parent,
+            AdvisorHudCore.ColCombatPanelBg,
+            rounded: true,
+            raycastTarget: true);
+        _combatControlBg = _combatControlGo.GetComponent<Image>();
+        _ui.AddOutlineOverlay(_combatControlGo.transform, AdvisorHudCore.ColCombatPanelBorder);
+
+        _combatControlRt = (RectTransform)_combatControlGo.transform;
+        _combatControlRt.anchorMin = new Vector2(1f, 0f);
+        _combatControlRt.anchorMax = new Vector2(1f, 0f);
+        _combatControlRt.pivot = new Vector2(1f, 0f);
+        _combatControlRt.sizeDelta = new Vector2(114f, 64f);
+
+        var vlg = _combatControlGo.AddComponent<VerticalLayoutGroup>();
+        vlg.padding = new RectOffset(6, 6, 4, 4);
+        vlg.spacing = 2f;
+        vlg.childAlignment = TextAnchor.MiddleCenter;
+        vlg.childControlWidth = true;
+        vlg.childControlHeight = true;
+        vlg.childForceExpandWidth = true;
+        vlg.childForceExpandHeight = false;
+
+        // 整块面板支持拖拽微调位置（自动持久化，不阻挡下方按钮点击）
+        var drag = _combatControlGo.AddComponent<HudFreeDragBehavior>();
+        drag.GetCurrentOffset = GetCombatControlPanelOffset;
+        drag.OnOffsetChanged = SetCombatControlPanelOffset;
+
+        // 上半区：等宽战斗计时器（如 0:33.80 / 0:00.00），右键非战斗态可一键清零
+        var timerRow = new GameObject("TimerArea", typeof(RectTransform));
+        timerRow.transform.SetParent(_combatControlGo.transform, worldPositionStays: false);
+        NativeUguiFactory.SetLayout(timerRow, minH: 26f, prefH: 26f);
+        var timerImg = timerRow.AddComponent<Image>();
+        timerImg.color = new Color(0f, 0f, 0f, 0.001f);
+        timerImg.raycastTarget = true;
+        var timerRightClick = timerRow.AddComponent<RightClickRelay>();
+        timerRightClick.OnRightClick = () =>
+        {
+            if (!_combatClockRunning) ResetCombatClock();
+        };
+
+        _combatTimerText = _ui.CreateText(
+            "TimerTxt",
+            timerRow.transform,
+            "<mspace=0.58em>0:00.00</mspace>",
+            18f,
+            AdvisorHudCore.ColCombatTimerIdle,
+            FontStyles.Bold,
+            TextAlignmentOptions.Center,
+            wrap: false,
+            raycastTarget: false);
+        var timerTxtRt = _combatTimerText.rectTransform;
+        timerTxtRt.anchorMin = Vector2.zero;
+        timerTxtRt.anchorMax = Vector2.one;
+        timerTxtRt.offsetMin = Vector2.zero;
+        timerTxtRt.offsetMax = Vector2.zero;
+
+        // 水平细分割线
+        var hDivGo = new GameObject("HDivider", typeof(RectTransform));
+        hDivGo.transform.SetParent(_combatControlGo.transform, worldPositionStays: false);
+        NativeUguiFactory.SetLayout(hDivGo, minH: 1f, prefH: 1f);
+        var hDivImg = hDivGo.AddComponent<Image>();
+        hDivImg.color = AdvisorHudCore.ColCombatPanelDivider;
+        hDivImg.raycastTarget = false;
+
+        // 下半区：左侧倍速切换（1×~5×） + 竖分割线 + 右侧暂停/继续（|| / ▶）
+        var ctrlRow = _ui.CreateHorizontalRow("ControlRow", _combatControlGo.transform, spacing: 2f);
+        var ctrlHlg = ctrlRow.GetComponent<HorizontalLayoutGroup>();
+        ctrlHlg.childAlignment = TextAnchor.MiddleCenter;
+        ctrlHlg.childForceExpandWidth = false;
+        ctrlHlg.childForceExpandHeight = true;
+        NativeUguiFactory.SetLayout(ctrlRow, minH: 26f, prefH: 26f);
+
+        // 左按钮：倍速循环（左键步进 1×→2×→3×→4×→5×→1×，右键直接复归 1×）
+        var speedGo = _ui.CreateBox("BtnCombatSpeed", ctrlRow.transform, new Color(1f, 1f, 1f, 0.01f), rounded: true, raycastTarget: true);
+        NativeUguiFactory.SetLayout(speedGo, flexW: 1f, minH: 24f);
+        _combatSpeedBtn = speedGo.AddComponent<Button>();
+        _combatSpeedBtn.targetGraphic = speedGo.GetComponent<Image>();
+        NativeUguiFactory.ApplyButtonColors(
+            _combatSpeedBtn,
+            new Color(1f, 1f, 1f, 0.01f),
+            new Color(1f, 1f, 1f, 0.12f));
+        _combatSpeedBtn.onClick.AddListener(() =>
+        {
+            if (drag.WasRecentlyDragged()) return;
+            OnCombatSpeedCycleClicked();
+        });
+        var speedRightClick = speedGo.AddComponent<RightClickRelay>();
+        speedRightClick.OnRightClick = OnCombatSpeedResetClicked;
+
+        _combatSpeedText = _ui.CreateText(
+            "SpeedLabel",
+            speedGo.transform,
+            "1×",
+            13.5f,
+            AdvisorHudCore.ColCombatTimerIdle,
+            FontStyles.Bold,
+            TextAlignmentOptions.Center,
+            wrap: false,
+            raycastTarget: false);
+        var speedTxtRt = _combatSpeedText.rectTransform;
+        speedTxtRt.anchorMin = Vector2.zero;
+        speedTxtRt.anchorMax = Vector2.one;
+        speedTxtRt.offsetMin = Vector2.zero;
+        speedTxtRt.offsetMax = Vector2.zero;
+
+        // 中央竖分割线
+        var vDivGo = new GameObject("VDivider", typeof(RectTransform));
+        vDivGo.transform.SetParent(ctrlRow.transform, worldPositionStays: false);
+        NativeUguiFactory.SetLayout(vDivGo, minW: 1f, prefW: 1f, minH: 16f, prefH: 16f);
+        var vDivImg = vDivGo.AddComponent<Image>();
+        vDivImg.color = AdvisorHudCore.ColCombatPanelDivider;
+        vDivImg.raycastTarget = false;
+
+        // 右按钮：战斗暂停/继续（使用几何双竖条绘制 ||，清晰锐利，暂停态切为 ▶ 并亮金色）
+        var pauseGo = _ui.CreateBox("BtnCombatPause", ctrlRow.transform, new Color(1f, 1f, 1f, 0.01f), rounded: true, raycastTarget: true);
+        NativeUguiFactory.SetLayout(pauseGo, flexW: 1f, minH: 24f);
+        _combatPauseBtn = pauseGo.AddComponent<Button>();
+        _combatPauseBtn.targetGraphic = pauseGo.GetComponent<Image>();
+        NativeUguiFactory.ApplyButtonColors(
+            _combatPauseBtn,
+            new Color(1f, 1f, 1f, 0.01f),
+            new Color(1f, 1f, 1f, 0.12f));
+        _combatPauseBtn.onClick.AddListener(() =>
+        {
+            if (drag.WasRecentlyDragged()) return;
+            OnCombatPauseToggleClicked();
+        });
+
+        _combatPauseBarsGo = new GameObject("PauseIconBars", typeof(RectTransform));
+        _combatPauseBarsGo.transform.SetParent(pauseGo.transform, worldPositionStays: false);
+        var barsRt = (RectTransform)_combatPauseBarsGo.transform;
+        barsRt.anchorMin = new Vector2(0.5f, 0.5f);
+        barsRt.anchorMax = new Vector2(0.5f, 0.5f);
+        barsRt.pivot = new Vector2(0.5f, 0.5f);
+        barsRt.sizeDelta = new Vector2(10f, 12f);
+
+        var barL = new GameObject("BarL", typeof(RectTransform));
+        barL.transform.SetParent(_combatPauseBarsGo.transform, worldPositionStays: false);
+        var barLRt = (RectTransform)barL.transform;
+        barLRt.anchorMin = new Vector2(0f, 0f);
+        barLRt.anchorMax = new Vector2(0f, 1f);
+        barLRt.pivot = new Vector2(0f, 0.5f);
+        barLRt.anchoredPosition = Vector2.zero;
+        barLRt.sizeDelta = new Vector2(3f, 0f);
+        _combatPauseBarLeft = barL.AddComponent<Image>();
+        _combatPauseBarLeft.color = AdvisorHudCore.ColCombatTimerIdle;
+        _combatPauseBarLeft.raycastTarget = false;
+
+        var barR = new GameObject("BarR", typeof(RectTransform));
+        barR.transform.SetParent(_combatPauseBarsGo.transform, worldPositionStays: false);
+        var barRRt = (RectTransform)barR.transform;
+        barRRt.anchorMin = new Vector2(1f, 0f);
+        barRRt.anchorMax = new Vector2(1f, 1f);
+        barRRt.pivot = new Vector2(1f, 0.5f);
+        barRRt.anchoredPosition = Vector2.zero;
+        barRRt.sizeDelta = new Vector2(3f, 0f);
+        _combatPauseBarRight = barR.AddComponent<Image>();
+        _combatPauseBarRight.color = AdvisorHudCore.ColCombatTimerIdle;
+        _combatPauseBarRight.raycastTarget = false;
+
+        _combatResumeGlyphText = _ui.CreateText(
+            "ResumeGlyph",
+            pauseGo.transform,
+            "▶",
+            12.5f,
+            AdvisorHudCore.ColLkiDotGold,
+            FontStyles.Bold,
+            TextAlignmentOptions.Center,
+            wrap: false,
+            raycastTarget: false);
+        var resRt = _combatResumeGlyphText.rectTransform;
+        resRt.anchorMin = Vector2.zero;
+        resRt.anchorMax = Vector2.one;
+        resRt.offsetMin = new Vector2(1f, 0f);
+        resRt.offsetMax = Vector2.zero;
+        _combatResumeGlyphText.gameObject.SetActive(false);
+
+        ApplyCombatControlPanelOffset();
+        _combatControlGo.SetActive(false);
     }
 
     // ── UI ③：左侧默认折叠暗金曲线面板 + 折叠耳标 + 折叠悬停差值条 ──────────
@@ -3044,9 +3918,15 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         }
         if (_stashDigestBg != null)
         {
-            var c = NativeUguiFactory.ColPanelBg;
-            c.a = opacity;
+            var c = AdvisorHudCore.ColLkiCardBg;
+            c.a = Mathf.Clamp(opacity, 0.45f, 0.96f);
             _stashDigestBg.color = c;
+        }
+        if (_combatControlBg != null)
+        {
+            var c = AdvisorHudCore.ColCombatPanelBg;
+            c.a = Mathf.Clamp(opacity, 0.45f, 0.96f);
+            _combatControlBg.color = c;
         }
         for (int i = 0; i < _monsterBadges.Length; i++)
         {
@@ -3070,11 +3950,17 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         if (_previewBannerTitleText != null) _previewBannerTitleText.fontSize = Mathf.Round(11.5f * fs);
         if (_previewBannerDetailText != null) _previewBannerDetailText.fontSize = Mathf.Round(11f * fs);
         if (_collapsedPreviewStripText != null) _collapsedPreviewStripText.fontSize = Mathf.Round(12f * fs);
-        if (_stashDigestTitleText != null) _stashDigestTitleText.fontSize = Mathf.Round(12.5f * fs);
         for (int i = 0; i < _stashDigestRows.Length; i++)
         {
-            if (_stashDigestRows[i]?.Text != null) _stashDigestRows[i].Text.fontSize = Mathf.Round(11.5f * fs);
+            var r = _stashDigestRows[i];
+            if (r == null) continue;
+            if (r.DotText != null) r.DotText.fontSize = Mathf.Round(13.5f * fs);
+            if (r.BarNameText != null) r.BarNameText.fontSize = Mathf.Round(13f * fs);
+            if (r.BarValueText != null) r.BarValueText.fontSize = Mathf.Round(12.5f * fs);
         }
+        if (_combatTimerText != null) _combatTimerText.fontSize = Mathf.Round(18f * fs);
+        if (_combatSpeedText != null) _combatSpeedText.fontSize = Mathf.Round(13.5f * fs);
+        if (_combatResumeGlyphText != null) _combatResumeGlyphText.fontSize = Mathf.Round(12.5f * fs);
         for (int i = 0; i < _monsterBadges.Length; i++)
         {
             if (_monsterBadges[i]?.HeadlineText != null) _monsterBadges[i].HeadlineText.fontSize = Mathf.Round(13.5f * fs);
@@ -3096,6 +3982,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         }
 
         ApplyCurvePanelOffsetsToRects();
+        ApplyCombatControlPanelOffset();
         RefreshChartControlsAndAxisLabels();
         if (force)
         {
@@ -3176,12 +4063,17 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         if (_collapsedPreviewStripGo != null && _collapsedPreviewStripGo.activeSelf) _collapsedPreviewStripGo.SetActive(false);
         if (_curvePanelGo != null && _curvePanelGo.activeSelf != visible) _curvePanelGo.SetActive(visible);
         if (_stashDigestGo != null && _stashDigestGo.activeSelf != visible) _stashDigestGo.SetActive(visible);
+        if (_combatControlGo != null && _combatControlGo.activeSelf != visible) _combatControlGo.SetActive(visible);
         for (int i = 0; i < _monsterBadges.Length; i++)
         {
             if (_monsterBadges[i]?.Root != null && _monsterBadges[i].Root.activeSelf != visible)
             {
                 _monsterBadges[i].Root.SetActive(visible);
             }
+        }
+        if (!visible)
+        {
+            HideAllTooltipFootersSafe();
         }
     }
 
@@ -3197,6 +4089,17 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _curveGraphic?.ClearAll();
             RefreshStashDigestRows(null);
             return;
+        }
+
+        // 检测到开启新一局（RunId 切换）时自动清零战斗计时器（对齐 LKI 开局 0:00.00）
+        if (!string.IsNullOrEmpty(st.RunId) && !string.Equals(st.RunId, _lastClockRunId, StringComparison.Ordinal))
+        {
+            bool hadPrevRun = !string.IsNullOrEmpty(_lastClockRunId);
+            _lastClockRunId = st.RunId;
+            if (hadPrevRun && !_combatClockRunning)
+            {
+                ResetCombatClock();
+            }
         }
 
         if (_curveHeaderMetaText != null)
@@ -3383,84 +4286,128 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void RefreshStashDigestRows(AdvisorStashDigestDto digest)
     {
+        AdvisorHudCore.ResolveEffectiveStashHints(digest, _effectiveStashHints);
+        _renderedStashHintCount = Math.Min(StashDigestMaxRows, _effectiveStashHints.Count);
+
         if (_stashDigestGo == null) return;
-        if (digest == null || digest.Items == null || digest.Items.Count == 0)
+
+        bool needSecondCol = _renderedStashHintCount > StashDigestRowsPerCol;
+        if (_stashDigestCols[0] != null)
         {
-            for (int i = 0; i < _stashDigestRows.Length; i++)
-            {
-                if (_stashDigestRows[i]?.Root != null) _stashDigestRows[i].Root.SetActive(false);
-            }
-            return;
+            bool col0Vis = _renderedStashHintCount > 0;
+            if (_stashDigestCols[0].activeSelf != col0Vis) _stashDigestCols[0].SetActive(col0Vis);
+        }
+        if (_stashDigestCols[1] != null && _stashDigestCols[1].activeSelf != needSecondCol)
+        {
+            _stashDigestCols[1].SetActive(needSecondCol);
         }
 
-        if (_stashDigestTitleText != null)
-        {
-            _stashDigestTitleText.text = digest.StashCount > 0
-                ? $"背包实时摘要 ({digest.StashCount})"
-                : "背包实时摘要";
-        }
-
-        int count = Math.Min(StashDigestMaxRows, digest.Items.Count);
         for (int i = 0; i < StashDigestMaxRows; i++)
         {
             var row = _stashDigestRows[i];
             if (row?.Root == null) continue;
-            if (i >= count)
+            if (i >= _renderedStashHintCount)
             {
                 if (row.Root.activeSelf) row.Root.SetActive(false);
                 continue;
             }
 
-            var item = digest.Items[i];
-            row.Text.text = AdvisorHudCore.FormatStashDigestLine(item);
-            if (item.Highlight)
+            var hint = _effectiveStashHints[i];
+            if (hint.IsValueBar)
             {
-                row.Bg.color = NativeUguiFactory.ColAmberBg;
-                row.Border.color = NativeUguiFactory.ColGold;
-                row.Text.color = NativeUguiFactory.ColCustomPillText;
+                if (row.DotContainer != null && row.DotContainer.activeSelf) row.DotContainer.SetActive(false);
+                if (row.BarContainer != null && !row.BarContainer.activeSelf) row.BarContainer.SetActive(true);
+
+                string label = !string.IsNullOrWhiteSpace(hint.Name) ? hint.Name.Trim() : hint.Text.Trim();
+                string valStr = !string.IsNullOrWhiteSpace(hint.ValueText)
+                    ? hint.ValueText.Trim()
+                    : (hint.MaxValue > 0
+                        ? $"{hint.CurrentValue} / {hint.MaxValue}"
+                        : hint.CurrentValue.ToString(CultureInfo.InvariantCulture));
+                if (hint.IsMax && valStr.IndexOf("MAX", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    valStr += "  <color=#FFC751><b>MAX</b></color>";
+                }
+
+                Color fillCol = AdvisorHudCore.GetStashTierColor(hint.Tier, hint.IsMax);
+                if (row.BarNameText != null) row.BarNameText.text = label;
+                if (row.BarValueText != null)
+                {
+                    row.BarValueText.text = valStr;
+                    row.BarValueText.color = hint.IsMax ? AdvisorHudCore.ColLkiDotGold : AdvisorHudCore.ColLkiBarTitle;
+                }
+                if (row.BarFillImage != null) row.BarFillImage.color = fillCol;
+                if (row.BarFillRt != null)
+                {
+                    float ratio = hint.MaxValue > 0
+                        ? Mathf.Clamp01((float)hint.CurrentValue / hint.MaxValue)
+                        : (hint.IsMax ? 1f : Mathf.Clamp01(hint.CurrentValue > 0 ? 0.5f : 0f));
+                    row.BarFillRt.anchorMax = new Vector2(ratio, 1f);
+                }
             }
             else
             {
-                row.Bg.color = NativeUguiFactory.ColSubCardBg;
-                row.Border.color = new Color(0.70f, 0.56f, 0.20f, 0.35f);
-                row.Text.color = NativeUguiFactory.ColCream;
+                if (row.BarContainer != null && row.BarContainer.activeSelf) row.BarContainer.SetActive(false);
+                if (row.DotContainer != null && !row.DotContainer.activeSelf) row.DotContainer.SetActive(true);
+
+                Color dotCol = AdvisorHudCore.GetStashDotColor(hint.Tone, hint.Kind);
+                string text = !string.IsNullOrWhiteSpace(hint.Text) ? hint.Text.Trim() : hint.Name.Trim();
+                if (row.DotImage != null) row.DotImage.color = dotCol;
+                if (row.DotText != null)
+                {
+                    row.DotText.text = text;
+                    row.DotText.color = dotCol;
+                }
             }
+
             if (!row.Root.activeSelf) row.Root.SetActive(true);
+        }
+
+        if (_stashDigestRt != null && _stashDigestGo.activeInHierarchy)
+        {
+            LayoutRebuilder.MarkLayoutForRebuild(_stashDigestRt);
         }
     }
 
-    // ── 世界坐标投影更新（野怪徽标 & 背包摘要条）────────────────────────────
+    // ── 世界坐标投影更新（野怪徽标 & LKI 背包提醒胶囊）────────────────────────
 
-    private void UpdateWorldAnchoredOverlays(bool storageOpen, bool inCombat, bool inPostCombat)
+    private void UpdateWorldAnchoredOverlays(bool storageOpen, bool inCombat, bool inPostCombat, bool tooltipLocked)
     {
         Camera cam = GetMainCameraSafe();
         bool storageMoving = ReadIsStorageMoving();
 
-        // 1. 背包关闭实时摘要条（开背包或进战斗自动隐藏）
-        var digest = _latestState?.StashDigest;
+        // 1. 左下角 LKI 背包精准提醒（空提示、开背包、进战斗或全屏锁卡查敌时彻底隐藏）
         bool showStash = IsStashDigestFeatureEnabled()
             && !storageOpen
             && !storageMoving
             && !inCombat
-            && digest != null
-            && digest.Items != null
-            && digest.Items.Count > 0;
+            && !tooltipLocked
+            && _renderedStashHintCount > 0;
 
         if (_stashDigestGo != null)
         {
             if (_stashDigestGo.activeSelf != showStash) _stashDigestGo.SetActive(showStash);
             if (showStash && _stashDigestRt != null)
             {
-                Vector2 baseAnchor = new Vector2(-600f, -350f);
+                Rect canvasRect = _canvasRt != null ? _canvasRt.rect : new Rect(-960f, -540f, 1920f, 1080f);
+                Vector2 baseAnchor = new Vector2(canvasRect.xMin + 24f, canvasRect.yMin + 150f);
                 Transform stashTr = ReadPlayerStashAnchor();
                 if (stashTr != null && cam != null && TryProjectWorldToCanvas(cam, stashTr.position, out Vector2 projected))
                 {
-                    baseAnchor = projected + new Vector2(0f, 76f);
+                    // 贴合左下角背包图标上方偏左（对齐 LKI 截图 1 位置）
+                    float bx = Mathf.Clamp(projected.x - 110f, canvasRect.xMin + 16f, canvasRect.xMin + 280f);
+                    float by = Mathf.Clamp(projected.y + 68f, canvasRect.yMin + 96f, canvasRect.yMin + 260f);
+                    baseAnchor = new Vector2(bx, by);
                 }
 
                 float ox = BazaarLauncherPlugin.AdvisorStashDigestOffsetX?.Value ?? 0f;
                 float oy = BazaarLauncherPlugin.AdvisorStashDigestOffsetY?.Value ?? 0f;
-                Vector2 targetStashPos = ClampInsideCanvas(baseAnchor + new Vector2(ox, oy), 156f, 90f);
+                float cardW = Mathf.Max(140f, _stashDigestRt.rect.width);
+                float cardH = Mathf.Max(36f, _stashDigestRt.rect.height);
+                Vector2 rawTarget = baseAnchor + new Vector2(ox, oy);
+                float clampedX = Mathf.Clamp(rawTarget.x, canvasRect.xMin + 12f, Mathf.Max(canvasRect.xMin + 12f, canvasRect.xMax - cardW - 12f));
+                float clampedY = Mathf.Clamp(rawTarget.y, canvasRect.yMin + 12f, Mathf.Max(canvasRect.yMin + 12f, canvasRect.yMax - cardH - 12f));
+                Vector2 targetStashPos = new Vector2(clampedX, clampedY);
                 if (!_hasStashAnchoredPos || (_lastStashAnchoredPos - targetStashPos).sqrMagnitude > AnchoredPosDiffThresholdSqr)
                 {
                     _stashDigestRt.anchoredPosition = targetStashPos;
@@ -3470,11 +4417,12 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }
         }
 
-        // 2. 野怪三选一战前胜率徽标（开背包自动隐藏；战后保留冻结结果）
+        // 2. 野怪三选一战前胜率徽标（开背包或全屏长按锁卡查看敌人物品技能时自动隐藏；战后保留冻结结果）
         var monsters = _latestState?.Monsters;
         bool showMonster = IsMonsterWinRateFeatureEnabled()
             && !storageOpen
             && !storageMoving
+            && !tooltipLocked
             && monsters != null
             && monsters.Count > 0;
 
@@ -3737,8 +4685,16 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     {
         canvasLocalPos = Vector2.zero;
         if (cam == null || _canvasRt == null) return false;
+        if (float.IsNaN(worldPos.x) || float.IsNaN(worldPos.y) || float.IsNaN(worldPos.z)
+            || float.IsInfinity(worldPos.x) || float.IsInfinity(worldPos.y) || float.IsInfinity(worldPos.z))
+        {
+            return false;
+        }
         Vector3 sp = cam.WorldToScreenPoint(worldPos);
-        if (sp.z <= 0.1f) return false;
+        if (sp.z <= 0.1f || float.IsNaN(sp.x) || float.IsNaN(sp.y) || float.IsInfinity(sp.x) || float.IsInfinity(sp.y))
+        {
+            return false;
+        }
         return RectTransformUtility.ScreenPointToLocalPointInRectangle(_canvasRt, new Vector2(sp.x, sp.y), null, out canvasLocalPos);
     }
 
@@ -3926,9 +4882,455 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             ["monsterBadgeCount"] = monsterBadgeCount,
             ["stashDigestVisible"] = inst?._stashDigestGo != null && inst._stashDigestGo.activeInHierarchy,
             ["stashDigestItemCount"] = inst?._latestState?.StashDigest?.Items?.Count ?? 0,
+            ["stashHintCount"] = inst?._renderedStashHintCount ?? 0,
+            ["combatControlVisible"] = inst?._combatControlGo != null && inst._combatControlGo.activeInHierarchy,
+            ["combatTimer"] = inst != null
+                ? AdvisorHudCore.FormatCombatTimer(inst._combatClockRunning ? (inst._combatSimMs / 1000.0 + inst._combatSubFrameSec) : inst._combatFrozenSeconds)
+                : "0:00.00",
+            ["combatSpeed"] = AdvisorHudCore.FormatCombatSpeedLabel(CombatPatch.GetDisplayCombatSpeed()),
+            ["combatPaused"] = ReadIsGamePaused(),
             ["activePreviewSummary"] = previewSummary,
             ["tooltipFooterVisible"] = tooltipFooterVisible,
         };
+    }
+
+    // ── 右下角战斗计时 / 倍速 / 暂停控制栏逻辑与原版事件时钟 ─────────────────
+
+    private static void EnsureCombatControlConfigBound()
+    {
+        if (_combatControlConfigBound) return;
+        var cfgFile = BazaarLauncherPlugin.AdvisorHudEnabled?.ConfigFile;
+        if (cfgFile == null) return;
+        _combatControlConfigBound = true;
+        try
+        {
+            _cfgShowCombatControlPanel = cfgFile.Bind(
+                "AdvisorHud",
+                "ShowCombatControlPanel",
+                true,
+                "在局内右下角常驻显示 LKI 风格战斗计时器与倍速/暂停控制面板");
+            _cfgCombatControlOffsetX = cfgFile.Bind(
+                "AdvisorHud",
+                "CombatControlPanelOffsetX",
+                0f,
+                "右下角战斗计时与倍速控制面板横向偏移（像素）");
+            _cfgCombatControlOffsetY = cfgFile.Bind(
+                "AdvisorHud",
+                "CombatControlPanelOffsetY",
+                0f,
+                "右下角战斗计时与倍速控制面板纵向偏移（像素）");
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("CombatAdvisorHud.BindCombatControlConfig", ex);
+        }
+    }
+
+    private static bool IsCombatControlPanelFeatureEnabled()
+    {
+        EnsureCombatControlConfigBound();
+        return _cfgShowCombatControlPanel == null || _cfgShowCombatControlPanel.Value;
+    }
+
+    private Vector2 GetCombatControlPanelOffset()
+    {
+        EnsureCombatControlConfigBound();
+        return new Vector2(
+            _cfgCombatControlOffsetX?.Value ?? 0f,
+            _cfgCombatControlOffsetY?.Value ?? 0f);
+    }
+
+    private void SetCombatControlPanelOffset(Vector2 off, bool save)
+    {
+        EnsureCombatControlConfigBound();
+        if (_cfgCombatControlOffsetX != null) _cfgCombatControlOffsetX.Value = off.x;
+        if (_cfgCombatControlOffsetY != null) _cfgCombatControlOffsetY.Value = off.y;
+        ApplyCombatControlPanelOffset();
+        if (save) BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
+    }
+
+    private void ApplyCombatControlPanelOffset()
+    {
+        if (_combatControlRt == null) return;
+        bool avoidQuickSurrender = BazaarLauncherPlugin.QuickSurrenderButton?.Value == true;
+        _lastQuickSurrenderAvoidState = avoidQuickSurrender;
+        Vector2 off = GetCombatControlPanelOffset();
+        float baseX = -16f;
+        float baseY = avoidQuickSurrender ? 46f : 14f;
+        _combatControlRt.anchoredPosition = new Vector2(
+            Mathf.Clamp(baseX + off.x, -1720f, -4f),
+            Mathf.Clamp(baseY + off.y, 4f, 960f));
+    }
+
+    private void SubscribeCombatClockEvents()
+    {
+        if (_combatEventsSubscribed) return;
+        if (_eventsCombatStartedField == null || _eventsCombatEndedField == null || _eventsCombatSimFrameField == null)
+        {
+            return;
+        }
+        if (_eventVoidAddListenerMethod == null || _eventIntAddListenerMethod == null)
+        {
+            return;
+        }
+
+        try
+        {
+            _onCombatStartedHandler ??= OnCombatStartedEvent;
+            _onCombatEndedHandler ??= OnCombatEndedEvent;
+            _onCombatSimFrameHandler ??= OnCombatSimFrameAdvancedEvent;
+
+            object evStart = _eventsCombatStartedField.GetValue(null);
+            object evEnd = _eventsCombatEndedField.GetValue(null);
+            object evFrame = _eventsCombatSimFrameField.GetValue(null);
+
+            if (evStart != null) _eventVoidAddListenerMethod.Invoke(evStart, new object[] { _onCombatStartedHandler, _tickerComp });
+            if (evEnd != null) _eventVoidAddListenerMethod.Invoke(evEnd, new object[] { _onCombatEndedHandler, _tickerComp });
+            if (evFrame != null) _eventIntAddListenerMethod.Invoke(evFrame, new object[] { _onCombatSimFrameHandler, _tickerComp });
+            _combatEventsSubscribed = evStart != null && evEnd != null && evFrame != null;
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("CombatAdvisorHud.SubscribeCombatClockEvents", ex);
+        }
+    }
+
+    private void UnsubscribeCombatClockEvents()
+    {
+        if (!_combatEventsSubscribed) return;
+        _combatEventsSubscribed = false;
+        try
+        {
+            object evStart = _eventsCombatStartedField?.GetValue(null);
+            object evEnd = _eventsCombatEndedField?.GetValue(null);
+            object evFrame = _eventsCombatSimFrameField?.GetValue(null);
+
+            if (evStart != null && _onCombatStartedHandler != null) _eventVoidRemoveListenerMethod?.Invoke(evStart, new object[] { _onCombatStartedHandler });
+            if (evEnd != null && _onCombatEndedHandler != null) _eventVoidRemoveListenerMethod?.Invoke(evEnd, new object[] { _onCombatEndedHandler });
+            if (evFrame != null && _onCombatSimFrameHandler != null) _eventIntRemoveListenerMethod?.Invoke(evFrame, new object[] { _onCombatSimFrameHandler });
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("CombatAdvisorHud.UnsubscribeCombatClockEvents", ex);
+        }
+    }
+
+    private void ResetCombatClock()
+    {
+        _combatClockRunning = false;
+        _combatSimMs = 0;
+        _combatSubFrameSec = 0f;
+        _combatFrozenSeconds = 0.0;
+        _lastRenderedTimerHundredths = -1L;
+    }
+
+    private void OnCombatStartedEvent()
+    {
+        _combatClockRunning = true;
+        _combatSimMs = 0;
+        _combatSubFrameSec = 0f;
+        _combatFrozenSeconds = 0.0;
+        _lastRenderedTimerHundredths = -1L;
+    }
+
+    private void OnCombatSimFrameAdvancedEvent(int deltaMs)
+    {
+        if (!_combatClockRunning)
+        {
+            _combatClockRunning = true;
+            _combatSimMs = 0;
+        }
+        _combatSimMs += deltaMs > 0 ? deltaMs : 50;
+        _combatSubFrameSec = 0f;
+    }
+
+    private void OnCombatEndedEvent()
+    {
+        _combatClockRunning = false;
+        _combatSubFrameSec = 0f;
+        _combatFrozenSeconds = _combatSimMs / 1000.0;
+        _lastRenderedTimerHundredths = -1L;
+        ReleaseUserCombatPauseIfNeeded();
+    }
+
+    private void TickCombatControlPanel(bool inCombat, bool tooltipLocked)
+    {
+        if (_combatControlGo == null) return;
+
+        bool show = _wasInRun && IsHudMasterEnabled() && IsCombatControlPanelFeatureEnabled() && !tooltipLocked;
+        if (_combatControlGo.activeSelf != show)
+        {
+            _combatControlGo.SetActive(show);
+        }
+
+        // 若未在战斗中但残留手动暂停标志，自动兜底释放，防止切回商店后 TimeScale 卡 0
+        if (!inCombat && !_combatClockRunning && _userPausedViaControlPanel)
+        {
+            ReleaseUserCombatPauseIfNeeded();
+        }
+
+        // 若原版事件未成功挂载，兜底跟随 Data.IsInCombat 启停计时
+        if (!_combatEventsSubscribed)
+        {
+            if (inCombat && !_combatClockRunning)
+            {
+                OnCombatStartedEvent();
+            }
+            else if (!inCombat && _combatClockRunning)
+            {
+                OnCombatEndedEvent();
+            }
+        }
+
+        if (!show) return;
+
+        bool avoidQs = BazaarLauncherPlugin.QuickSurrenderButton?.Value == true;
+        if (avoidQs != _lastQuickSurrenderAvoidState)
+        {
+            ApplyCombatControlPanelOffset();
+        }
+
+        float curSpeed = CombatPatch.GetDisplayCombatSpeed();
+        bool isPaused = ReadIsGamePaused();
+
+        // 实时推进子帧插值（暂停时立即冻结；有原版 50ms 帧事件时限制在单帧 49ms 内平滑过渡）
+        if (_combatClockRunning && !isPaused)
+        {
+            float effSpeed = Mathf.Clamp(curSpeed, 1f, 8f);
+            float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0f, 0.1f);
+            if (_combatEventsSubscribed)
+            {
+                _combatSubFrameSec = Mathf.Min(_combatSubFrameSec + dt * effSpeed, 0.049f);
+            }
+            else
+            {
+                _combatFrozenSeconds += dt * effSpeed;
+            }
+        }
+
+        double displaySec = _combatClockRunning
+            ? (_combatEventsSubscribed ? (_combatSimMs / 1000.0 + _combatSubFrameSec) : _combatFrozenSeconds)
+            : _combatFrozenSeconds;
+
+        long hundredths = displaySec <= 0.0 ? 0L : (long)Math.Floor(displaySec * 100.0 + 1e-6);
+        Color timerCol = isPaused
+            ? AdvisorHudCore.ColLkiDotGold
+            : (displaySec >= 30.0 ? AdvisorHudCore.ColCombatTimerSandstorm : AdvisorHudCore.ColCombatTimerIdle);
+
+        if (!_hasRenderedCombatControlOnce || hundredths != _lastRenderedTimerHundredths || timerCol != _lastRenderedTimerColor)
+        {
+            _lastRenderedTimerHundredths = hundredths;
+            _lastRenderedTimerColor = timerCol;
+            if (_combatTimerText != null)
+            {
+                _combatTimerText.text = "<mspace=0.58em>" + AdvisorHudCore.FormatCombatTimer(displaySec) + "</mspace>";
+                _combatTimerText.color = timerCol;
+            }
+        }
+
+        int speedInt = Mathf.Clamp(Mathf.RoundToInt(curSpeed), 1, 5);
+        if (!_hasRenderedCombatControlOnce || speedInt != _lastRenderedSpeedInt)
+        {
+            _lastRenderedSpeedInt = speedInt;
+            if (_combatSpeedText != null)
+            {
+                _combatSpeedText.text = AdvisorHudCore.FormatCombatSpeedLabel(speedInt);
+                _combatSpeedText.color = speedInt > 1 ? AdvisorHudCore.ColLkiDotGold : AdvisorHudCore.ColCombatTimerIdle;
+            }
+        }
+
+        bool canTogglePause = inCombat || _combatClockRunning || isPaused;
+        if (!_hasRenderedCombatControlOnce || isPaused != _lastRenderedPausedState || canTogglePause != _lastRenderedPauseInteractable)
+        {
+            _lastRenderedPausedState = isPaused;
+            _lastRenderedPauseInteractable = canTogglePause;
+            if (_combatPauseBtn != null) _combatPauseBtn.interactable = canTogglePause;
+
+            if (_combatPauseBarsGo != null) _combatPauseBarsGo.SetActive(!isPaused);
+            if (_combatResumeGlyphText != null) _combatResumeGlyphText.gameObject.SetActive(isPaused);
+
+            Color barCol = canTogglePause
+                ? AdvisorHudCore.ColCombatTimerIdle
+                : new Color(AdvisorHudCore.ColCombatTimerIdle.r, AdvisorHudCore.ColCombatTimerIdle.g, AdvisorHudCore.ColCombatTimerIdle.b, 0.36f);
+            if (_combatPauseBarLeft != null) _combatPauseBarLeft.color = barCol;
+            if (_combatPauseBarRight != null) _combatPauseBarRight.color = barCol;
+        }
+
+        _hasRenderedCombatControlOnce = true;
+    }
+
+    private void OnCombatSpeedCycleClicked()
+    {
+        float cur = CombatPatch.GetDisplayCombatSpeed();
+        int next = AdvisorHudCore.GetNextCombatSpeedStep(cur);
+        CombatPatch.SetManualUiSpeed(next);
+        _lastRenderedSpeedInt = -1;
+    }
+
+    private void OnCombatSpeedResetClicked()
+    {
+        CombatPatch.SetManualUiSpeed(1f);
+        _lastRenderedSpeedInt = -1;
+    }
+
+    private void OnCombatPauseToggleClicked()
+    {
+        bool currentlyPaused = ReadIsGamePaused();
+        bool inCombat = ReadIsInCombat() || _combatClockRunning;
+        if (!currentlyPaused && !inCombat)
+        {
+            return;
+        }
+
+        bool nextPaused = !currentlyPaused;
+        if (SetGamePausedSafe(nextPaused))
+        {
+            _userPausedViaControlPanel = nextPaused;
+            _hasRenderedCombatControlOnce = false;
+        }
+    }
+
+    private void ReleaseUserCombatPauseIfNeeded()
+    {
+        if (!_userPausedViaControlPanel) return;
+        _userPausedViaControlPanel = false;
+        if (ReadIsGamePaused())
+        {
+            SetGamePausedSafe(false);
+        }
+    }
+
+    // ── #8 安全只读判定（锁卡、次级 Tooltip、严格己方卡牌归属）─────────────────
+
+    private static bool HasAnyLockedTooltipControllersSafe()
+    {
+        try
+        {
+            object parent = _getDataTooltipParent != null
+                ? _getDataTooltipParent()
+                : _dataTooltipParentProp?.GetValue(null);
+            if (parent == null || (parent is UnityEngine.Object uo && !uo)) return false;
+            if (_callTooltipParentHasLocked != null) return _callTooltipParentHasLocked(parent);
+            return _tooltipParentHasLockedMethod?.Invoke(parent, null) is bool b && b;
+        }
+        catch { return false; }
+    }
+
+    private static bool IsTooltipControllerLocked(Component ctrlComp)
+    {
+        if (!ctrlComp) return false;
+        try
+        {
+            if (_getTooltipIsLocked != null) return _getTooltipIsLocked(ctrlComp);
+            return _tooltipIsLockedProp?.GetValue(ctrlComp) is bool b && b;
+        }
+        catch { return false; }
+    }
+
+    private static bool IsSecondaryTooltipController(Component ctrlComp)
+    {
+        if (!ctrlComp) return false;
+        try
+        {
+            if (string.Equals(ctrlComp.gameObject.name, "SecondaryCardTooltipController", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            object primary = _getTooltipPrimaryCtrl != null
+                ? _getTooltipPrimaryCtrl(ctrlComp)
+                : _tooltipPrimaryCtrlProp?.GetValue(ctrlComp);
+            return primary != null && (!(primary is UnityEngine.Object puo) || puo);
+        }
+        catch { return false; }
+    }
+
+    private static bool IsStrictlyPlayerOwnedBoardCard(object cardObj)
+    {
+        if (cardObj == null) return false;
+        try
+        {
+            // 1. 严格要求 Owner 非空（直接拦截 MonsterBoardTooltip -> CardPreviewBase.SetUp 的合成预览卡及商店/遭遇卡）
+            object owner = GameInspector.GetMember(cardObj, "Owner");
+            if (owner == null) return false;
+
+            // 2. 优先按引用比对当前局 Player；否则读取整型 ECombatantId（彻底消除对敌方 IPlayer 的 Enum.ToString() 反射）
+            object run = GameInspector.GetDataRun();
+            object runPlayer = run != null ? GameInspector.GetMember(run, "Player") : null;
+            if (runPlayer == null || !ReferenceEquals(owner, runPlayer))
+            {
+                Type ownerType = owner.GetType();
+                if (!ReferenceEquals(ownerType, _cachedOwnerCombatantType))
+                {
+                    _cachedOwnerCombatantType = ownerType;
+                    _getOwnerCombatantIdInt = CompileEnumOrIntMemberGetter(ownerType, "CombatantId");
+                }
+                if (_getOwnerCombatantIdInt != null)
+                {
+                    if (_getOwnerCombatantIdInt(owner) != (int)ECombatantId.Player) return false;
+                }
+                else
+                {
+                    object cidObj = GameInspector.GetMember(owner, "CombatantId");
+                    if (cidObj is not ECombatantId cid || cid != ECombatantId.Player) return false;
+                }
+            }
+
+            // 3. 仅允许 Item 与 Skill 类型（拒绝 CombatEncounter / PvpEncounter / EventEncounter / EncounterStep）
+            object typeVal = GameInspector.GetMember(cardObj, "Type");
+            if (typeVal is ECardType ct)
+            {
+                if (ct != ECardType.Item && ct != ECardType.Skill) return false;
+            }
+
+            // 4. 校验 Section 非背包区（物品卡必须非 Stash；技能卡 Section 可能为 null/Hand，由后续精确 InstanceId 兜底）
+            object secObj = GameInspector.GetMember(cardObj, "Section");
+            if (secObj is EInventorySection sec && sec == EInventorySection.Stash)
+            {
+                return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool ReadIsGamePaused()
+    {
+        try
+        {
+            object gsm = _getGsmInstance != null ? _getGsmInstance() : _gsmInstanceProp?.GetValue(null);
+            if (gsm == null || (gsm is UnityEngine.Object uo && !uo)) return false;
+            if (_getGsmGamePaused != null) return _getGsmGamePaused(gsm);
+            return _gsmGamePausedProp?.GetValue(gsm) is bool b && b;
+        }
+        catch { return false; }
+    }
+
+    private static bool SetGamePausedSafe(bool paused)
+    {
+        try
+        {
+            object gsm = _getGsmInstance != null ? _getGsmInstance() : _gsmInstanceProp?.GetValue(null);
+            if (gsm == null || (gsm is UnityEngine.Object uo && !uo)) return false;
+            if (_callGsmPauseOrUnpause != null)
+            {
+                _callGsmPauseOrUnpause(gsm, paused);
+                return true;
+            }
+            if (_gsmPauseOrUnpauseMethod != null)
+            {
+                _gsmPauseOrUnpauseMethod.Invoke(gsm, new object[] { paused });
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("CombatAdvisorHud.SetGamePausedSafe", ex);
+        }
+        return false;
     }
 
     private static object ReadDataCurrentStateObj()
@@ -4053,6 +5455,43 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             var p = Expression.Parameter(typeof(object), "inst");
             return Expression.Lambda<Func<object, bool>>(
                 Expression.Property(Expression.Convert(p, declaringType), prop), p).Compile();
+        }
+        catch { return null; }
+    }
+
+    private static Func<object, object> CompileInstanceObjectGetter(Type declaringType, PropertyInfo prop)
+    {
+        if (declaringType == null || prop == null || prop.GetMethod == null) return null;
+        try
+        {
+            var p = Expression.Parameter(typeof(object), "inst");
+            return Expression.Lambda<Func<object, object>>(
+                Expression.Convert(Expression.Property(Expression.Convert(p, declaringType), prop), typeof(object)), p).Compile();
+        }
+        catch { return null; }
+    }
+
+    private static Func<object, bool> CompileInstanceNoArgBoolCall(Type declaringType, MethodInfo method)
+    {
+        if (declaringType == null || method == null || method.ReturnType != typeof(bool)) return null;
+        try
+        {
+            var p = Expression.Parameter(typeof(object), "inst");
+            return Expression.Lambda<Func<object, bool>>(
+                Expression.Call(Expression.Convert(p, declaringType), method), p).Compile();
+        }
+        catch { return null; }
+    }
+
+    private static Action<object, bool> CompileInstanceOneBoolAction(Type declaringType, MethodInfo method)
+    {
+        if (declaringType == null || method == null) return null;
+        try
+        {
+            var p = Expression.Parameter(typeof(object), "inst");
+            var b = Expression.Parameter(typeof(bool), "val");
+            return Expression.Lambda<Action<object, bool>>(
+                Expression.Call(Expression.Convert(p, declaringType), method, b), p, b).Compile();
         }
         catch { return null; }
     }

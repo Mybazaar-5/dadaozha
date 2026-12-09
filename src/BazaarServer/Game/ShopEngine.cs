@@ -796,7 +796,12 @@ public sealed class ShopEngine
         }
 
         _run.VisualBindingsRevision++;
-        events.Add(new GameSimEventStateTransitioned(ERunState.Encounter, anchorEncId));
+        // R1：海克斯免费刷新（isReroll=true）保持在同一 Encounter 内换货，严禁发射冗余 StateTransitioned(Encounter)，
+        // 避免客户端 GameSimHandler.ProcessEvents 先于 CardDisposed 触发 TransitionOut/ClearBoard 导致旧海克斯火焰球残影叠压。
+        if (!isReroll)
+        {
+            events.Add(new GameSimEventStateTransitioned(ERunState.Encounter, anchorEncId));
+        }
         return events;
     }
 
@@ -4147,8 +4152,10 @@ public sealed class ShopEngine
         int tierBonus = Math.Max(0, (effectiveRules?.MonsterLootTierBonus ?? 0) + hexSummary.MonsterLootTierBonus);
         if (tierBonus > 0)
         {
-            int nextIdx = Math.Min((int)ETier.Legendary, (int)baseTier + tierBonus);
-            upgradedTier = ClampTierForTemplate(tpl, _repo.GetCard(tpl.Id), (ETier)nextIdx);
+            var coreTpl = _repo.GetCard(tpl.Id);
+            ETier maxUpgradeTier = ResolveMaxUpgradeableTier(tpl, coreTpl, baseTier);
+            int nextIdx = Math.Min((int)maxUpgradeTier, (int)baseTier + tierBonus);
+            upgradedTier = ClampTierForTemplate(tpl, coreTpl, (ETier)nextIdx);
         }
         string? ench = baseEnchantment;
         bool shouldEnchant = (effectiveRules?.HasMutator(MutatorCatalog.AllEnchanted) == true)
@@ -4324,7 +4331,7 @@ public sealed class ShopEngine
         if (monster == null) return result;
 
         var ownedSkills = BuildOwnedSkillMaxTiers(p1Core);
-        int tierBonus = effectiveRules?.MonsterLootTierBonus ?? 0;
+        int tierBonus = Math.Max(0, (effectiveRules?.MonsterLootTierBonus ?? 0) + ResolveActiveHextechSummary().MonsterLootTierBonus);
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var cand in monster.AllLootCandidates())
         {
@@ -4333,8 +4340,9 @@ public sealed class ShopEngine
             if (tpl.Type != "Item" && tpl.Type != "Skill") continue;
 
             var tier = ParseTier(!string.IsNullOrEmpty(cand.Tier) ? cand.Tier : tpl.StartingTier);
+            var coreTpl = _repo.GetCard(tpl.Id);
             var effectiveOfferTier = tierBonus > 0
-                ? ClampTierForTemplate(tpl, _repo.GetCard(tpl.Id), (ETier)Math.Min((int)ETier.Legendary, (int)tier + tierBonus))
+                ? ClampTierForTemplate(tpl, coreTpl, (ETier)Math.Min((int)ResolveMaxUpgradeableTier(tpl, coreTpl, tier), (int)tier + tierBonus))
                 : tier;
             if (tpl.Type == "Skill" && !CanOfferOwnedSkill(tpl.Id, effectiveOfferTier, ownedSkills)) continue;
             if (!seenIds.Add(tpl.Id)) continue;
@@ -4638,6 +4646,38 @@ public sealed class ShopEngine
         };
         RunState.PopulateMetaFromTemplate(entry, tpl, coreTpl);
         return entry;
+    }
+
+    /// <summary>
+    /// 返回卡牌通过战利品品阶加成（MonsterLootTierBonus）可升阶的最高合法品阶（与 CardInstance.CanUpgrade 同源）：
+    /// 仅当模板 Tiers 显式包含 Legendary（如 5 阶特例卡 Maker's Mark 或原生传说卡）时允许升至 Legendary，
+    /// 常规 4 阶卡与纯 Diamond 卡（如 Fairy Statue 仙女雕像）封顶于其最高已定义品阶 Diamond，严禁造出非法伪传说卡。
+    /// </summary>
+    private static ETier ResolveMaxUpgradeableTier(
+        CardPool.CardTemplate? poolTpl,
+        BazaarCore.Models.CardTemplate? coreTpl,
+        ETier baseTier)
+    {
+        ETier maxTier = baseTier;
+        if (coreTpl?.Tiers is { Count: > 0 } coreTiers)
+        {
+            foreach (var key in coreTiers.Keys)
+            {
+                ETier parsed = ParseTier(key);
+                if (parsed > maxTier) maxTier = parsed;
+            }
+            return maxTier;
+        }
+        if (poolTpl?.TierAttributes is { Count: > 0 } poolTiers)
+        {
+            foreach (var key in poolTiers.Keys)
+            {
+                ETier parsed = ParseTier(key);
+                if (parsed > maxTier) maxTier = parsed;
+            }
+            return maxTier;
+        }
+        return maxTier > ETier.Diamond ? maxTier : ETier.Diamond;
     }
 
     private ETier ClampTierForTemplate(CardPool.CardTemplate? poolTpl, BazaarCore.Models.CardTemplate? coreTpl, ETier requestedTier)

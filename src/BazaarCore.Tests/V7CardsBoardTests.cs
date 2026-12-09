@@ -270,6 +270,7 @@ public sealed class V7CardsBoardTests
 
         var origin = new CardInstance(originTpl, enchantment: "Fiery");
         origin.ModifyAttribute("DamageAmount", "Add", 35, DurationTarget.Permanent);
+        origin.ModifyAttribute("ShieldApplyAmount", "Add", 12, DurationTarget.Permanent);
         origin.ModifyAttribute("Custom_0", "Add", 4, DurationTarget.Permanent);
         origin.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
         origin.ExtraTags.Add("Relic");
@@ -286,11 +287,14 @@ public sealed class V7CardsBoardTests
         Assert.True(AbilityExecutor.ExecuteAction(upgradeAction, origin, ctx));
         Assert.Equal(CardTier.Silver, origin.Tier);
         Assert.Equal(35, origin.PermanentAdd["DamageAmount"]);
+        Assert.Equal(12, origin.PermanentAdd["ShieldApplyAmount"]);
         Assert.True(origin.IsTiny);
         Assert.Equal("Fiery", origin.Enchantment);
         Assert.Contains("Relic", origin.ExtraTags);
 
-        // 2. Transform 为支持 Fiery 的真实模板 (Duct Tape)：保留 PermanentAdd / ExtraTags / Tiny / 兼容 Enchantment
+        // 2. Transform 为支持 Fiery 的真实模板 (Duct Tape，纯护盾卡无原生 DamageAmount)：
+        //    保留目标原生具备的输出属性（ShieldApplyAmount）与通用 PermanentAdd（Custom_0）/ ExtraTags / Tiny / 兼容 Enchantment，
+        //    同时自动清理目标卡不具备的孤立输出属性（DamageAmount），防止非直伤卡冒出假伤害红标。
         var transformAction = new RuleNode
         {
             Type = "TActionCardTransform",
@@ -302,7 +306,8 @@ public sealed class V7CardsBoardTests
         Assert.True(AbilityExecutor.ExecuteAction(transformAction, origin, ctx));
         Assert.NotNull(transformed);
         Assert.Equal(ductTapeTpl.Id, transformed!.Template.Id);
-        Assert.Equal(35, transformed.PermanentAdd["DamageAmount"]);
+        Assert.False(transformed.HasAnyAttributeKey("DamageAmount"));
+        Assert.Equal(12, transformed.PermanentAdd["ShieldApplyAmount"]);
         Assert.Equal(4, transformed.PermanentAdd["Custom_0"]);
         Assert.True(transformed.IsTiny);
         Assert.Contains("Tiny", transformed.ExtraTags);

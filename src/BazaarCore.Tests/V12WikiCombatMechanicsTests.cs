@@ -171,19 +171,22 @@ public sealed class V12WikiCombatMechanicsTests
 
         var res = CombatSimulator.Simulate(Repo.Value, p1, p2, seed: 42, recordTimeline: true, recordEvents: true);
 
-        // t=950ms (50ms 步长满 1000ms) 时 3 把快武器同帧触发 -> statScaler 应在 t=950ms 即时叠加到 Damage=40 (10 + 3*10)
+        // 方案 2-B：t=950ms 时 3 把快武器同帧触发 -> 非 Immediate 的 statScaler 不在同帧抢跑（t=950 保持 10），
+        // 而在次帧 t=1000ms 按优先级出队且免 250ms ICD 一次性叠加到 Damage=40 (10 + 3*10)
         var frame950 = res.Timeline.First(t => t.TimeMs == 950);
-        var scalerFrame = frame950.Cards.First(c => c.InstanceId == statScaler.InstanceId);
+        Assert.Equal(10, frame950.Cards.First(c => c.InstanceId == statScaler.InstanceId).DamageAmount);
+        var frame1000 = res.Timeline.First(t => t.TimeMs == 1000);
+        var scalerFrame = frame1000.Cards.First(c => c.InstanceId == statScaler.InstanceId);
         Assert.Equal(40, scalerFrame.DamageAmount);
 
-        // 输出型被动 outputWatcher 的 3 次 20 伤害应在 950ms, 1200ms, 1450ms 分步排队结算，而非单帧全打出
+        // 输出型被动 outputWatcher 的 3 次 20 伤害应在次帧起按 250ms ICD 分步排队结算（1000ms, 1250ms, 1500ms）
         var watcherDmgEvents = res.Events
             .Where(e => e.Type == CombatEventType.DamageApplied && e.SourceCardInstanceId == outputWatcher.InstanceId && e.TimeMs < 1800)
             .ToList();
         Assert.Equal(3, watcherDmgEvents.Count);
-        Assert.Equal(950, watcherDmgEvents[0].TimeMs);
-        Assert.Equal(1200, watcherDmgEvents[1].TimeMs);
-        Assert.Equal(1450, watcherDmgEvents[2].TimeMs);
+        Assert.Equal(1000, watcherDmgEvents[0].TimeMs);
+        Assert.Equal(1250, watcherDmgEvents[1].TimeMs);
+        Assert.Equal(1500, watcherDmgEvents[2].TimeMs);
     }
 
     [Fact]
@@ -295,9 +298,9 @@ public sealed class V12WikiCombatMechanicsTests
             .Where(e => e.Type == CombatEventType.ShieldApplied && e.SourceCardInstanceId == useCounter.InstanceId)
             .ToList();
 
-        // Bottled Lightning 仅 1 发弹药于第 100 帧(4950ms)激活 1 次（同时造成伤害与灼烧），仅产生 1 次 Use；开场被动与技能均不计 Use
+        // Bottled Lightning 仅 1 发弹药于第 100 帧(4950ms)激活 1 次（同时造成伤害与灼烧），非 Immediate 被动 useCounter 于次帧 5000ms 结算 1 次；开场被动与技能均不计 Use
         Assert.Single(counterTriggers);
-        Assert.Equal(4950, counterTriggers[0].TimeMs);
+        Assert.Equal(5000, counterTriggers[0].TimeMs);
     }
 
     [Fact]
@@ -1151,12 +1154,12 @@ public sealed class V12WikiCombatMechanicsTests
         Assert.Equal(5, t3900);
         Assert.Equal(6, t3950);
 
-        // 双 [G Note] 光环累加 -20% CDR：10000ms -> 8000ms (第 160 帧 7950ms) 发射，且单次使用从占据的 2 个插座同时各触发 +3 Tempo（共 +6）
+        // 双 [G Note] 光环累加 -20% CDR：10000ms -> 8000ms (第 160 帧 7950ms) 发射，跨 2 个插座的非 Immediate 被动于次帧 8000ms 叠加触发 2 次 G Minor（共 +6 Tempo）
         var itemFires = res.Events.Where(e => e.Type == CombatEventType.CardFired && e.SourceCardInstanceId == multiSlotTempoCard.InstanceId).Select(e => e.TimeMs).ToList();
         Assert.Contains(7950, itemFires);
         var beforeFire = res.Timeline.First(t => t.TimeMs == 7900).P1Tempo;
-        var atFire = res.Timeline.First(t => t.TimeMs == 7950).P1Tempo;
-        Assert.True(atFire - beforeFire >= 6, $"多格卡跨两个 G Note 插座应叠加触发 2 次 G Minor (+6 Tempo)，实际增量={atFire - beforeFire}");
+        var afterFireNextTick = res.Timeline.First(t => t.TimeMs == 8000).P1Tempo;
+        Assert.True(afterFireNextTick - beforeFire >= 6, $"多格卡跨两个 G Note 插座应叠加触发 2 次 G Minor (+6 Tempo)，实际增量={afterFireNextTick - beforeFire}");
 
         // 卖出 Obsidian G Note 应生成 G Note 插座与 Obsidian 小物品
         var pNote = new PlayerState("pn", "PN", "Hero8", initialHealthMax: 500, unlockedHandSlots: 10);

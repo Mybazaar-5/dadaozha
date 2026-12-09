@@ -67,6 +67,12 @@ public static class CombatSimConverter
         public HashSet<ECardTag> PrevTags { get; } = new();
         public HashSet<EHiddenTag> PrevHiddenTags { get; } = new();
         public HashSet<EHero> PrevHeroes { get; } = new();
+        // 引用级快路径缓存：CombatSimulator 在 AttributeVersion 未变时跨帧复用同一 string[]/Dictionary 引用，避免 67k+ 帧重复 HashSet/Enum.TryParse 分配
+        public IReadOnlyList<string>? LastCheckedTagsRef { get; set; }
+        public IReadOnlyList<string>? LastCheckedHiddenTagsRef { get; set; }
+        public IReadOnlyList<string>? LastCheckedHeroesRef { get; set; }
+        public IReadOnlyDictionary<string, int>? LastCheckedExtrasRef { get; set; }
+        public bool LastCheckedExtrasWasEmpty { get; set; }
         public bool PrevDestroyed { get; set; }
         /// <summary>标记该卡当前是否已因战中变形离场（与真实禁用/摧毁 PrevDestroyed 严格拆开追踪，避免误发 Disabled 触发摧毁特效）。</summary>
         public bool PrevTransformed { get; set; }
@@ -493,12 +499,20 @@ public static class CombatSimConverter
         int oppMaxHp = timeline.Count > 0 ? Math.Max(1, timeline[0].P2MaxHp) : 100;
         var rewardTracker = BuildRewardTracker(sim, oppMaxHp, result.Player2RemainingHp, pveGoldReceived, pveXpReceived);
 
-        // Wave 4A #5 + P1-03：首帧玩家基线默认严格对齐 firstSnap（包含 CombatSpawnSim 同步后的倍率血量 P1MaxHp/P2MaxHp），
-        // 并依据 TimeMs == 0 的开战瞬发事件精确回推开战前基线；若外部调用方显式传入未乘倍的 spawnP1MaxHp/spawnP2MaxHp，
-        // 则在 Frame 0 自动发射权威 HealthMax/Health 校准更新。
-        CombatTickState? prevSnap = timeline.Count > 0
-            ? CreateInitialPlayerBaseline(timeline[0], result.Events, spawnP1MaxHp, spawnP2MaxHp)
+        // Wave 4A #5 + P1-03 + 问题 #1：首帧玩家基线默认严格对齐 firstSnap（包含 CombatSpawnSim 同步后的倍率血量 P1MaxHp/P2MaxHp），
+        // 并依据 TimeMs == 0 的开战瞬发事件及海克斯/词条纯战中暴击/爆伤增量精确回推开战前基线，确保 Frame 0 准确发射属性差分。
+        CombatTickState? initialPlayerBaseline = timeline.Count > 0
+            ? CreateInitialPlayerBaseline(
+                timeline[0],
+                result.Events,
+                spawnP1MaxHp,
+                spawnP2MaxHp,
+                result.P1CombatBonusCritChance,
+                result.P2CombatBonusCritChance,
+                result.P1CombatCritPercentDelta,
+                result.P2CombatCritPercentDelta)
             : null;
+        CombatTickState? prevSnap = initialPlayerBaseline;
         var prevQuestProgress = new Dictionary<(string CardId, int GroupIdx, int EntryIdx), int>();
         var questCompletedCount = new Dictionary<string, int>(StringComparer.Ordinal);
         var itemActionCredits = new Dictionary<(int TimeMs, string CardInstanceId, EActionCommandType ActionType), int>();
@@ -662,6 +676,16 @@ public static class CombatSimConverter
                         CurrentValue = 0,
                     };
                     lastP2PercentDamageReduction = 0;
+                }
+                // 问题 #1：战末复原战中纯临时玩家属性（海克斯/词条/战中临时暴击率、爆伤加成与固定减伤），避免战后残留至商店视图
+                if (curSnap != null && initialPlayerBaseline != null)
+                {
+                    RestoreTemporaryCombatPlayerAttributes(
+                        frame,
+                        curSnap,
+                        initialPlayerBaseline,
+                        result.PostCombatPermanentSync,
+                        result.PostCombatPermanentSyncP2);
                 }
                 EmitCrossedMonsterRewards(frame, rewardTracker, result.Player2RemainingHp, forceFlushRemaining: true);
                 EmitPostCombatCleanupIntoFrame(frame, cardEntryByCoreId, opponentCardsByInstanceId, result, repo);
@@ -1295,9 +1319,13 @@ public static class CombatSimConverter
         CombatTickState firstSnap,
         IReadOnlyList<CombatEvent>? events = null,
         int? spawnP1MaxHp = null,
-        int? spawnP2MaxHp = null)
+        int? spawnP2MaxHp = null,
+        int p1CombatBonusCritChance = 0,
+        int p2CombatBonusCritChance = 0,
+        int p1CombatCritPercentDelta = 0,
+        int p2CombatCritPercentDelta = 0)
     {
-        // 仅对 TimeMs == 0 实际发生过的开战瞬发事件逆推开战前基线；无 TimeMs == 0 变更的字段全部严格对齐 firstSnap，彻底消灭首帧虚假差分。
+        // 仅对 TimeMs == 0 实际发生过的开战瞬发事件及战中纯临时海克斯/词条增量逆推开战前基线；无变更的字段严格对齐 firstSnap，彻底消灭首帧虚假差分。
         int p1ShieldDelta = 0, p2ShieldDelta = 0;
         int p1BurnDelta = 0, p2BurnDelta = 0;
         int p1PoisonDelta = 0, p2PoisonDelta = 0;
@@ -1306,6 +1334,12 @@ public static class CombatSimConverter
         int p1TempoDelta = 0, p2TempoDelta = 0;
         int p1JoyDelta = 0, p2JoyDelta = 0;
         int p1PdrDelta = 0, p2PdrDelta = 0;
+        int p1FlatDrDelta = 0, p2FlatDrDelta = 0;
+        int p1CritChanceDelta = 0, p2CritChanceDelta = 0;
+        int p1DamageCritDelta = 0, p2DamageCritDelta = 0;
+        int p1ShieldCritDelta = 0, p2ShieldCritDelta = 0;
+        int p1HealCritDelta = 0, p2HealCritDelta = 0;
+        int p1JoyCritDelta = 0, p2JoyCritDelta = 0;
         int p1MaxHpDelta = 0, p2MaxHpDelta = 0;
         int p1HpNetDelta = 0, p2HpNetDelta = 0;
         bool p1EnragedAtStart = false, p2EnragedAtStart = false;
@@ -1375,6 +1409,30 @@ public static class CombatSimConverter
                             else if (string.Equals(effectiveAttr, "PercentDamageReduction", StringComparison.OrdinalIgnoreCase) && signedDelta != 0)
                             {
                                 if (isP1) p1PdrDelta += signedDelta; else p2PdrDelta += signedDelta;
+                            }
+                            else if (string.Equals(effectiveAttr, "FlatDamageReduction", StringComparison.OrdinalIgnoreCase) && signedDelta != 0)
+                            {
+                                if (isP1) p1FlatDrDelta += signedDelta; else p2FlatDrDelta += signedDelta;
+                            }
+                            else if (string.Equals(effectiveAttr, "CritChance", StringComparison.OrdinalIgnoreCase) && signedDelta != 0)
+                            {
+                                if (isP1) p1CritChanceDelta += signedDelta; else p2CritChanceDelta += signedDelta;
+                            }
+                            else if (string.Equals(effectiveAttr, "DamageCrit", StringComparison.OrdinalIgnoreCase) && signedDelta != 0)
+                            {
+                                if (isP1) p1DamageCritDelta += signedDelta; else p2DamageCritDelta += signedDelta;
+                            }
+                            else if (string.Equals(effectiveAttr, "ShieldCrit", StringComparison.OrdinalIgnoreCase) && signedDelta != 0)
+                            {
+                                if (isP1) p1ShieldCritDelta += signedDelta; else p2ShieldCritDelta += signedDelta;
+                            }
+                            else if (string.Equals(effectiveAttr, "HealCrit", StringComparison.OrdinalIgnoreCase) && signedDelta != 0)
+                            {
+                                if (isP1) p1HealCritDelta += signedDelta; else p2HealCritDelta += signedDelta;
+                            }
+                            else if (string.Equals(effectiveAttr, "JoyCrit", StringComparison.OrdinalIgnoreCase) && signedDelta != 0)
+                            {
+                                if (isP1) p1JoyCritDelta += signedDelta; else p2JoyCritDelta += signedDelta;
                             }
                             break;
                         }
@@ -1446,6 +1504,12 @@ public static class CombatSimConverter
             P1TempoGainCooldownMax = firstSnap.P1TempoGainCooldownMax,
             P1Joy = Math.Max(0, firstSnap.P1Joy - p1JoyDelta),
             P1PercentDamageReduction = Math.Clamp(firstSnap.P1PercentDamageReduction - p1PdrDelta, 0, 100),
+            P1FlatDamageReduction = Math.Max(0, firstSnap.P1FlatDamageReduction - p1FlatDrDelta),
+            P1CritChance = Math.Max(0, firstSnap.P1CritChance - p1CritChanceDelta - p1CombatBonusCritChance),
+            P1DamageCrit = firstSnap.P1DamageCrit - p1DamageCritDelta - p1CombatCritPercentDelta,
+            P1ShieldCrit = firstSnap.P1ShieldCrit - p1ShieldCritDelta - p1CombatCritPercentDelta,
+            P1HealCrit = firstSnap.P1HealCrit - p1HealCritDelta - p1CombatCritPercentDelta,
+            P1JoyCrit = firstSnap.P1JoyCrit - p1JoyCritDelta - p1CombatCritPercentDelta,
             P1PortraitIndex = p1EnragedAtStart ? 0 : firstSnap.P1PortraitIndex,
             P2Hp = p2InitHp,
             P2MaxHp = p2InitMaxHp,
@@ -1462,6 +1526,12 @@ public static class CombatSimConverter
             P2TempoGainCooldownMax = firstSnap.P2TempoGainCooldownMax,
             P2Joy = Math.Max(0, firstSnap.P2Joy - p2JoyDelta),
             P2PercentDamageReduction = Math.Clamp(firstSnap.P2PercentDamageReduction - p2PdrDelta, 0, 100),
+            P2FlatDamageReduction = Math.Max(0, firstSnap.P2FlatDamageReduction - p2FlatDrDelta),
+            P2CritChance = Math.Max(0, firstSnap.P2CritChance - p2CritChanceDelta - p2CombatBonusCritChance),
+            P2DamageCrit = firstSnap.P2DamageCrit - p2DamageCritDelta - p2CombatCritPercentDelta,
+            P2ShieldCrit = firstSnap.P2ShieldCrit - p2ShieldCritDelta - p2CombatCritPercentDelta,
+            P2HealCrit = firstSnap.P2HealCrit - p2HealCritDelta - p2CombatCritPercentDelta,
+            P2JoyCrit = firstSnap.P2JoyCrit - p2JoyCritDelta - p2CombatCritPercentDelta,
             P2PortraitIndex = p2EnragedAtStart ? 0 : firstSnap.P2PortraitIndex,
             SandstormActive = firstSnap.SandstormActive,
             SandstormNextDamage = firstSnap.SandstormNextDamage,
@@ -1577,30 +1647,42 @@ public static class CombatSimConverter
         }
 
         // D2-P1-05：消费 CombatSnapshotExtras 稀疏扩展属性并做差分与归零同步（覆盖 Item 与 Skill）
-        HashSet<ECardAttributeType>? seenExtraKeys = null;
-        if (CombatSnapshotExtras.TryGet(cf, out var extras) && extras != null && extras.Count > 0)
+        bool hasExtras = CombatSnapshotExtras.TryGet(cf, out var extras) && extras != null && extras.Count > 0;
+        if (hasExtras)
         {
-            seenExtraKeys = new HashSet<ECardAttributeType>();
-            foreach (var (extraKey, extraVal) in extras)
+            if (!ReferenceEquals(extras, state.LastCheckedExtrasRef))
             {
-                if (Enum.TryParse<ECardAttributeType>(extraKey, ignoreCase: true, out var attrEnum))
+                var seenExtraKeys = new HashSet<ECardAttributeType>(extras!.Count);
+                foreach (var (extraKey, extraVal) in extras)
                 {
-                    seenExtraKeys.Add(attrEnum);
-                    state.PrevExtraAttrKeys.Add(attrEnum);
-                    EmitAttrIfChangedLazy(state, cardId, ref cu, attrEnum, extraVal, ref hasUpdate);
+                    if (Enum.TryParse<ECardAttributeType>(extraKey, ignoreCase: true, out var attrEnum))
+                    {
+                        seenExtraKeys.Add(attrEnum);
+                        state.PrevExtraAttrKeys.Add(attrEnum);
+                        EmitAttrIfChangedLazy(state, cardId, ref cu, attrEnum, extraVal, ref hasUpdate);
+                    }
                 }
+                if (state.PrevExtraAttrKeys.Count > 0)
+                {
+                    foreach (var trackedAttr in state.PrevExtraAttrKeys)
+                    {
+                        if (!seenExtraKeys.Contains(trackedAttr))
+                            EmitAttrIfChangedLazy(state, cardId, ref cu, trackedAttr, 0, ref hasUpdate);
+                    }
+                }
+                state.LastCheckedExtrasRef = extras;
+                state.LastCheckedExtrasWasEmpty = false;
             }
         }
-
-        if (state.PrevExtraAttrKeys.Count > 0)
+        else if (!state.LastCheckedExtrasWasEmpty)
         {
-            foreach (var trackedAttr in state.PrevExtraAttrKeys)
+            if (state.PrevExtraAttrKeys.Count > 0)
             {
-                if (seenExtraKeys == null || !seenExtraKeys.Contains(trackedAttr))
-                {
+                foreach (var trackedAttr in state.PrevExtraAttrKeys)
                     EmitAttrIfChangedLazy(state, cardId, ref cu, trackedAttr, 0, ref hasUpdate);
-                }
             }
+            state.LastCheckedExtrasRef = null;
+            state.LastCheckedExtrasWasEmpty = true;
         }
 
         // 兼容 Core 侧可能使用 GetAttribute("SellPrice") 或 GetSellPrice() 两种初始价口径，防止把商店售价误归零
@@ -1616,8 +1698,8 @@ public static class CombatSimConverter
         }
         EmitAttrIfChangedLazy(state, cardId, ref cu, ECardAttributeType.SellPrice, state.SellPriceBaseOffset + cf.SellPrice, ref hasUpdate);
 
-        // 4. 动态标签 / 隐藏标签 / 英雄集合差分（P1-12）
-        if (cf.Tags != null)
+        // 4. 动态标签 / 隐藏标签 / 英雄集合差分（P1-12，结合引用短路消除未变帧重复 Enum.TryParse 与 HashSet 分配）
+        if (cf.Tags != null && !ReferenceEquals(cf.Tags, state.LastCheckedTagsRef))
         {
             var curTags = ParseEnumSet<ECardTag>(cf.Tags);
             if (!curTags.SetEquals(state.PrevTags))
@@ -1628,8 +1710,9 @@ public static class CombatSimConverter
                 foreach (var t in curTags) state.PrevTags.Add(t);
                 hasUpdate = true;
             }
+            state.LastCheckedTagsRef = cf.Tags;
         }
-        if (cf.HiddenTags != null)
+        if (cf.HiddenTags != null && !ReferenceEquals(cf.HiddenTags, state.LastCheckedHiddenTagsRef))
         {
             var curHidden = ParseEnumSet<EHiddenTag>(cf.HiddenTags);
             if (!curHidden.SetEquals(state.PrevHiddenTags))
@@ -1640,8 +1723,9 @@ public static class CombatSimConverter
                 foreach (var ht in curHidden) state.PrevHiddenTags.Add(ht);
                 hasUpdate = true;
             }
+            state.LastCheckedHiddenTagsRef = cf.HiddenTags;
         }
-        if (cf.Heroes != null)
+        if (cf.Heroes != null && !ReferenceEquals(cf.Heroes, state.LastCheckedHeroesRef))
         {
             var curHeroes = ParseEnumSet<EHero>(cf.Heroes);
             if (!curHeroes.SetEquals(state.PrevHeroes))
@@ -1652,6 +1736,7 @@ public static class CombatSimConverter
                 foreach (var h in curHeroes) state.PrevHeroes.Add(h);
                 hasUpdate = true;
             }
+            state.LastCheckedHeroesRef = cf.Heroes;
         }
 
         // 5. 卡牌状态变化（严格区分 ECardState.Transformed 与真实禁用/摧毁 ECardState.Disabled，避免触发客户端摧毁特效）
@@ -2529,7 +2614,13 @@ public static class CombatSimConverter
         EPlayerAttributeType.Tempo or
         EPlayerAttributeType.TempoGainCooldownMax or
         EPlayerAttributeType.Joy or
-        EPlayerAttributeType.PercentDamageReduction;
+        EPlayerAttributeType.PercentDamageReduction or
+        EPlayerAttributeType.FlatDamageReduction or
+        EPlayerAttributeType.CritChance or
+        EPlayerAttributeType.DamageCrit or
+        EPlayerAttributeType.ShieldCrit or
+        EPlayerAttributeType.HealCrit or
+        EPlayerAttributeType.JoyCrit;
 
     private static void HandleCardUpgradedEvent(
         CombatSim sim,
@@ -3741,6 +3832,12 @@ public static class CombatSimConverter
             Check(EPlayerAttributeType.TempoGainCooldownMax, prev.P1TempoGainCooldownMax, cur.P1TempoGainCooldownMax);
             Check(EPlayerAttributeType.Joy, prev.P1Joy, cur.P1Joy);
             Check(EPlayerAttributeType.PercentDamageReduction, prev.P1PercentDamageReduction, cur.P1PercentDamageReduction);
+            Check(EPlayerAttributeType.FlatDamageReduction, prev.P1FlatDamageReduction, cur.P1FlatDamageReduction);
+            Check(EPlayerAttributeType.CritChance, prev.P1CritChance, cur.P1CritChance);
+            Check(EPlayerAttributeType.DamageCrit, prev.P1DamageCrit, cur.P1DamageCrit);
+            Check(EPlayerAttributeType.ShieldCrit, prev.P1ShieldCrit, cur.P1ShieldCrit);
+            Check(EPlayerAttributeType.HealCrit, prev.P1HealCrit, cur.P1HealCrit);
+            Check(EPlayerAttributeType.JoyCrit, prev.P1JoyCrit, cur.P1JoyCrit);
             prevPortraitIdx = prev.P1PortraitIndex;
             curPortraitIdx = cur.P1PortraitIndex;
         }
@@ -3761,6 +3858,12 @@ public static class CombatSimConverter
             Check(EPlayerAttributeType.TempoGainCooldownMax, prev.P2TempoGainCooldownMax, cur.P2TempoGainCooldownMax);
             Check(EPlayerAttributeType.Joy, prev.P2Joy, cur.P2Joy);
             Check(EPlayerAttributeType.PercentDamageReduction, prev.P2PercentDamageReduction, cur.P2PercentDamageReduction);
+            Check(EPlayerAttributeType.FlatDamageReduction, prev.P2FlatDamageReduction, cur.P2FlatDamageReduction);
+            Check(EPlayerAttributeType.CritChance, prev.P2CritChance, cur.P2CritChance);
+            Check(EPlayerAttributeType.DamageCrit, prev.P2DamageCrit, cur.P2DamageCrit);
+            Check(EPlayerAttributeType.ShieldCrit, prev.P2ShieldCrit, cur.P2ShieldCrit);
+            Check(EPlayerAttributeType.HealCrit, prev.P2HealCrit, cur.P2HealCrit);
+            Check(EPlayerAttributeType.JoyCrit, prev.P2JoyCrit, cur.P2JoyCrit);
             prevPortraitIdx = prev.P2PortraitIndex;
             curPortraitIdx = cur.P2PortraitIndex;
         }
@@ -3791,6 +3894,75 @@ public static class CombatSimConverter
             Attributes = attrs,
             Portrait = portrait,
         };
+    }
+
+    /// <summary>
+    /// 战末将战中纯临时玩家属性（海克斯/词条/临时暴击率、爆伤加成与固定减伤）归位至战前基线，
+    /// 同时保护战中真实产生的永久/当日/本小时玩家属性变更不被误回滚。
+    /// </summary>
+    private static void RestoreTemporaryCombatPlayerAttributes(
+        CombatSimFrame frame,
+        CombatTickState curSnap,
+        CombatTickState initialBaseline,
+        PostCombatPermanentSyncResult? p1Sync,
+        PostCombatPermanentSyncResult? p2Sync)
+    {
+        static bool HasPersistentPlayerChange(PostCombatPermanentSyncResult? sync, string attrName)
+            => sync != null && (
+                sync.PlayerAttributeDeltas.ContainsKey(attrName)
+                || sync.PlayerDayAddDeltas.ContainsKey(attrName)
+                || sync.PlayerDayAdditiveMultDeltas.ContainsKey(attrName)
+                || sync.PlayerDayPureMultChanges.ContainsKey(attrName)
+                || sync.PlayerHourAddDeltas.ContainsKey(attrName)
+                || sync.PlayerHourAdditiveMultDeltas.ContainsKey(attrName)
+                || sync.PlayerHourPureMultChanges.ContainsKey(attrName));
+
+        static void RestoreOne(
+            ref CombatSimPlayerUpdate? targetUpdate,
+            EPlayerAttributeType attrType,
+            int curVal,
+            int baselineVal,
+            PostCombatPermanentSyncResult? sync)
+        {
+            if (curVal == baselineVal) return;
+            if (HasPersistentPlayerChange(sync, attrType.ToString())) return;
+
+            targetUpdate ??= new CombatSimPlayerUpdate();
+            if (targetUpdate.Attributes.TryGetValue(attrType, out var existing))
+            {
+                if (existing.PreviousValue == baselineVal)
+                    targetUpdate.Attributes.Remove(attrType);
+                else
+                    existing.CurrentValue = baselineVal;
+            }
+            else
+            {
+                targetUpdate.Attributes[attrType] = new CombatSimPlayerAttributeUpdate
+                {
+                    AttributeType = attrType,
+                    PreviousValue = curVal,
+                    CurrentValue = baselineVal,
+                };
+            }
+        }
+
+        var p1Upd = frame.PlayerUpdates;
+        RestoreOne(ref p1Upd, EPlayerAttributeType.FlatDamageReduction, curSnap.P1FlatDamageReduction, initialBaseline.P1FlatDamageReduction, p1Sync);
+        RestoreOne(ref p1Upd, EPlayerAttributeType.CritChance, curSnap.P1CritChance, initialBaseline.P1CritChance, p1Sync);
+        RestoreOne(ref p1Upd, EPlayerAttributeType.DamageCrit, curSnap.P1DamageCrit, initialBaseline.P1DamageCrit, p1Sync);
+        RestoreOne(ref p1Upd, EPlayerAttributeType.ShieldCrit, curSnap.P1ShieldCrit, initialBaseline.P1ShieldCrit, p1Sync);
+        RestoreOne(ref p1Upd, EPlayerAttributeType.HealCrit, curSnap.P1HealCrit, initialBaseline.P1HealCrit, p1Sync);
+        RestoreOne(ref p1Upd, EPlayerAttributeType.JoyCrit, curSnap.P1JoyCrit, initialBaseline.P1JoyCrit, p1Sync);
+        frame.PlayerUpdates = p1Upd;
+
+        var p2Upd = frame.OpponentUpdates;
+        RestoreOne(ref p2Upd, EPlayerAttributeType.FlatDamageReduction, curSnap.P2FlatDamageReduction, initialBaseline.P2FlatDamageReduction, p2Sync);
+        RestoreOne(ref p2Upd, EPlayerAttributeType.CritChance, curSnap.P2CritChance, initialBaseline.P2CritChance, p2Sync);
+        RestoreOne(ref p2Upd, EPlayerAttributeType.DamageCrit, curSnap.P2DamageCrit, initialBaseline.P2DamageCrit, p2Sync);
+        RestoreOne(ref p2Upd, EPlayerAttributeType.ShieldCrit, curSnap.P2ShieldCrit, initialBaseline.P2ShieldCrit, p2Sync);
+        RestoreOne(ref p2Upd, EPlayerAttributeType.HealCrit, curSnap.P2HealCrit, initialBaseline.P2HealCrit, p2Sync);
+        RestoreOne(ref p2Upd, EPlayerAttributeType.JoyCrit, curSnap.P2JoyCrit, initialBaseline.P2JoyCrit, p2Sync);
+        frame.OpponentUpdates = p2Upd;
     }
 
     private static string? ResolveAlternatePortraitArtKey(string? hero, int portraitIndex)

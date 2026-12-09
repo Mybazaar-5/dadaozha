@@ -278,9 +278,9 @@ internal static class TimeScaleScopeManager
         }
     }
 
-    // EncounterPicker 自愈计时
+    // EncounterPicker 自愈计时（多实例集合追踪，覆盖主/副双 EncounterPickerMapController）
     private static float _pickerStuckSince = -1f;
-    private static WeakReference<object> _lastPickerInstanceRef;
+    private static readonly List<WeakReference<object>> _trackedPickerRefs = new(4);
 
     internal static bool IsInCombatScope => _inCombatScope;
     internal static bool IsOutOfCombatBoostActive => _appliedOutOfCombatBoost && _currentOutOfCombatScale > 1.05f;
@@ -319,10 +319,24 @@ internal static class TimeScaleScopeManager
 
     internal static void TrackEncounterPickerInstance(object picker)
     {
-        if (picker != null)
+        if (picker == null) return;
+        for (int i = _trackedPickerRefs.Count - 1; i >= 0; i--)
         {
-            _lastPickerInstanceRef = new WeakReference<object>(picker);
+            if (!_trackedPickerRefs[i].TryGetTarget(out var target) || target == null || (target is UnityEngine.Object uo && uo == null))
+            {
+                _trackedPickerRefs.RemoveAt(i);
+                continue;
+            }
+            if (ReferenceEquals(target, picker))
+            {
+                return;
+            }
         }
+        if (_trackedPickerRefs.Count >= 16)
+        {
+            _trackedPickerRefs.RemoveAt(0);
+        }
+        _trackedPickerRefs.Add(new WeakReference<object>(picker));
     }
 
     /// <summary>压入嵌套 1x 权威网络保护锁（返回令牌；即使调用方漏弹也会在 4 秒后安全超时自愈）。</summary>
@@ -448,7 +462,7 @@ internal static class TimeScaleScopeManager
         if (now >= _nextPickerSelfHealTime)
         {
             _nextPickerSelfHealTime = now + 0.15f;
-            owner?.TickEncounterPickerSelfHeal(now, ref _pickerStuckSince, _lastPickerInstanceRef, PickerStuckResetThresholdSec);
+            owner?.TickEncounterPickerSelfHeal(now, ref _pickerStuckSince, _trackedPickerRefs, PickerStuckResetThresholdSec);
         }
 
         // 2. 战斗中完全交由 CombatPatch 控制，绝不干预 Time.timeScale
@@ -614,7 +628,7 @@ internal static class TimeScaleScopeManager
         _inNewDayTransition = false;
         _pickerStuckSince = -1f;
         _nextPickerSelfHealTime = 0f;
-        _lastPickerInstanceRef = null;
+        _trackedPickerRefs.Clear();
         lock (_guardLock)
         {
             _activeNetGuards.Clear();
@@ -2460,17 +2474,20 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     }
 
     /// <summary>
-    /// Encounter Picker 残留超过 2 秒自动安全复位自愈。
+    /// Encounter Picker 残留超过阈值自动安全复位自愈（覆盖全部追踪的主/副 Picker 实例并联动清理 SequenceProcessor 节点）。
     /// </summary>
     internal void TickEncounterPickerSelfHeal(
         float nowRealtime,
         ref float stuckSince,
-        WeakReference<object> pickerRef,
+        List<WeakReference<object>> pickerRefs,
         float thresholdSec)
     {
         try
         {
             if (_pickerMapType == null) return;
+            // 暂停期间顺延，不误触发
+            if (Time.timeScale <= 0.01f) return;
+
             bool complete = _getPickerAnimComplete != null
                 ? _getPickerAnimComplete()
                 : (_pickerAnimCompleteProp?.GetValue(null) is bool c ? c : true);
@@ -2488,6 +2505,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             string appState = GameInspector.GetAppStateName();
             bool notInChoiceState = !string.IsNullOrEmpty(appState)
                 && !string.Equals(appState, "ChoiceState", StringComparison.Ordinal)
+                && !string.Equals(appState, "TournamentPvpChoiceState", StringComparison.Ordinal)
                 && !string.Equals(appState, "StartRunAppState", StringComparison.Ordinal);
 
             bool suspectStuck = exiting || (!complete && notInChoiceState);
@@ -2505,27 +2523,37 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
             if (nowRealtime - stuckSince < thresholdSec) return;
 
-            // 超过 2 秒仍未收尾：执行安全自愈复位
+            // 超过阈值仍未收尾：对全部已追踪 Picker 实例执行安全自愈复位，并联动清理 SequenceProcessor 僵尸节点
             stuckSince = -1f;
-            if (pickerRef != null && pickerRef.TryGetTarget(out var inst)
-                && inst != null && !(inst is UnityEngine.Object uo && uo == null))
+            if (pickerRefs != null)
             {
-                var playable = _pickerPlayableField?.GetValue(inst) as Component;
-                if (playable != null && _pickerOnPlayableCompleteMethod != null)
+                for (int i = pickerRefs.Count - 1; i >= 0; i--)
                 {
-                    TimeScaleScopeManager.StopDirectorSafe(playable);
-                    _pickerOnPlayableCompleteMethod.Invoke(inst, new object[] { playable });
-                }
-                var vfxRoot = _pickerVfxRootField?.GetValue(inst) as GameObject;
-                if (vfxRoot != null && vfxRoot.activeSelf)
-                {
-                    vfxRoot.SetActive(false);
+                    if (!pickerRefs[i].TryGetTarget(out var inst)
+                        || inst == null
+                        || (inst is UnityEngine.Object uo && uo == null))
+                    {
+                        pickerRefs.RemoveAt(i);
+                        continue;
+                    }
+                    var playable = _pickerPlayableField?.GetValue(inst) as Component;
+                    if (playable != null && _pickerOnPlayableCompleteMethod != null)
+                    {
+                        TimeScaleScopeManager.StopDirectorSafe(playable);
+                        _pickerOnPlayableCompleteMethod.Invoke(inst, new object[] { playable });
+                    }
+                    var vfxRoot = _pickerVfxRootField?.GetValue(inst) as GameObject;
+                    if (vfxRoot != null && vfxRoot.activeSelf)
+                    {
+                        vfxRoot.SetActive(false);
+                    }
                 }
             }
 
             _pickerAnimCompleteProp?.GetSetMethod(nonPublic: true)?.Invoke(null, new object[] { true });
             _pickerIsExitingProp?.GetSetMethod(nonPublic: true)?.Invoke(null, new object[] { false });
-            BazaarLauncherPlugin.Log?.LogWarning("[QoLConvenience] 检测到 EncounterPicker 残留超过 2 秒，已自动安全复位自愈。");
+            CompatAuditPatch.ForceCompleteAllEncounterPickersOnMain("QoL.PickerSelfHeal", purgeSequenceNodes: true);
+            BazaarLauncherPlugin.Log?.LogWarning("[QoLConvenience] 检测到 EncounterPicker 残留超过阈值，已全面安全复位全部实例并清理序列节点。");
         }
         catch (Exception diagEx) { DiagLog.SwallowOnce("QoL.PickerSelfHeal", diagEx); }
     }

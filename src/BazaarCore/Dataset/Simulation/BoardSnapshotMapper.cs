@@ -26,7 +26,7 @@ public static class BoardSnapshotMapper
         string hero = participant.Hero;
         string version = string.IsNullOrWhiteSpace(repo.GameMode.Version) ? "5.0.0" : repo.GameMode.Version;
 
-        int unscaledHp = (int)Math.Round(ps.GetAttributeUnscaled("HealthMax"));
+        int unscaledHp = (int)Math.Round(ps.GetPermanentAttribute("HealthMax"));
         int healthMax = Math.Max(1, unscaledHp > 0 ? unscaledHp : ps.HealthMax);
 
         var snapshot = new PvpBoardSnapshot
@@ -105,7 +105,7 @@ public static class BoardSnapshotMapper
 
         foreach (var attr in changedKeys)
         {
-            double unscaled = card.GetAttributeUnscaled(attr);
+            double unscaled = card.GetPermanentAttributeBase(attr);
             if (card.PermanentMult.TryGetValue(attr, out var mult) && Math.Abs(mult - 1.0) > 1e-6)
                 unscaled *= mult;
 

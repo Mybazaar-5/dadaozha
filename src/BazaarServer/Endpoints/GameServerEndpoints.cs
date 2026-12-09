@@ -400,11 +400,11 @@ public static class GameServerEndpoints
             });
         }
 
-        if (outcome.PreSplitGameSim != null && outcome.SecondaryGameSimEvents is { Count: > 0 })
+        if (outcome.PreSplitGameSim != null)
         {
             isPureBoardMove = false;
             // P2-32 & 多段拆包守卫：依序发送 PreSplitGameSim -> AdditionalPreSplitGameSims -> SecondaryGameSimEvents，
-            // 避免 Pedestal 链式跳转被吞并，且确保 CardSpawned/PlayerSkillEquipped 与 CardDealt 永不同包混发。
+            // 避免 Pedestal 链式跳转或嵌套拆包在尾帧为空时被丢弃，同时透传 ExtraSimCards，且确保 CardSpawned/PlayerSkillEquipped 与 CardDealt 永不同包混发。
             var splitList = new List<INetMessage>
             {
                 new NetMessageGameSim(outcome.PreSplitGameSim),
@@ -414,7 +414,11 @@ public static class GameServerEndpoints
                 foreach (var extraPre in outcome.AdditionalPreSplitGameSims)
                     splitList.Add(new NetMessageGameSim(extraPre));
             }
-            splitList.Add(new NetMessageGameSim(run.BuildFullGameSim(outcome.SecondaryGameSimEvents, incremental: true)));
+            if (outcome.SecondaryGameSimEvents is { Count: > 0 })
+            {
+                var splitExtraCards = outcome.ExtraSimCards.Count > 0 ? outcome.ExtraSimCards : null;
+                splitList.Add(new NetMessageGameSim(run.BuildFullGameSim(outcome.SecondaryGameSimEvents, splitExtraCards, incremental: true)));
+            }
             if (outcome.Combat != null) splitList.Add(new NetMessageCombatSim(outcome.Combat));
             if ((outcome.ForceStateSync || outcome.AppendStateSyncAtTail) &&
                 run.State is not (ERunState.Combat or ERunState.PVPCombat or ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown))

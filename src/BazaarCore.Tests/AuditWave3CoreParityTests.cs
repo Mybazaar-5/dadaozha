@@ -309,12 +309,12 @@ public sealed class AuditWave3CoreParityTests
         var burns = dualRes.Events.Where(e => e.Type == CombatEventType.BurnApplied && e.SourceCardInstanceId == dualCard.InstanceId).ToList();
         var poisons = dualRes.Events.Where(e => e.Type == CombatEventType.PoisonApplied && e.SourceCardInstanceId == dualCard.InstanceId).ToList();
         Assert.True(burns.Count >= 2 && poisons.Count >= 2);
-        // 能力 "a" 与 "b" 各自独立槽位 -> 首次均在 950ms 同帧结算
-        Assert.Equal(950, burns[0].TimeMs);
-        Assert.Equal(950, poisons[0].TimeMs);
-        // 同一能力连续两次入队仍严格遵守 250ms 自身 ICD（950ms + 250ms = 1200ms）
-        Assert.Equal(1200, burns[1].TimeMs);
-        Assert.Equal(1200, poisons[1].TimeMs);
+        // 能力 "a" 与 "b" 各自独立槽位 -> 950ms 入队后于次帧 1000ms 并行结算，不互相挤占
+        Assert.Equal(1000, burns[0].TimeMs);
+        Assert.Equal(1000, poisons[0].TimeMs);
+        // 同一能力连续两次入队仍严格遵守 250ms 自身 ICD（1000ms + 250ms = 1250ms）
+        Assert.Equal(1250, burns[1].TimeMs);
+        Assert.Equal(1250, poisons[1].TimeMs);
 
         // 3. ProcessIcdQueues 出队实时重检 Prerequisites：
         // 950ms 时我方两把武器同时触发 watcher（前提 Self.Shield > 0），第 1 次在 950ms 执行，第 2 次排入 1200ms；
@@ -363,7 +363,7 @@ public sealed class AuditWave3CoreParityTests
             .Where(e => e.Type == CombatEventType.BurnApplied && e.SourceCardInstanceId == shieldGatedWatcher.InstanceId)
             .ToList();
         Assert.Single(gatedBurns);
-        Assert.Equal(950, gatedBurns[0].TimeMs); // 仅第 1 次 950ms 有盾生效，第 2 次 1200ms 时护盾已被 1050ms 击穿而被出队重检拦截
+        Assert.Equal(1000, gatedBurns[0].TimeMs); // 仅第 1 次次帧 1000ms 有盾生效，第 2 次 1250ms 时护盾已被 1050ms 击穿而被出队重检拦截
 
         // 4. OutOfCombatController 跨卡全局 Priority 稳定排序：slot 0 (Low) 必须晚于 slot 1 (Highest) 执行
         // 验证方法：slot 1 (Highest) 给 Gold +10（0->10），slot 0 (Low) 要求 Gold >= 10 时给 HealthMax +50；

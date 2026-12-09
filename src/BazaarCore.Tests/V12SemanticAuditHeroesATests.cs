@@ -323,6 +323,10 @@ public sealed class V12SemanticAuditHeroesATests
                 ["PoisonApplyAmount"] = 6,
                 ["HealAmount"] = 25,
                 ["RegenApplyAmount"] = 5,
+                ["HasteAmount"] = 1000,
+                ["SlowAmount"] = 1000,
+                ["FreezeAmount"] = 1000,
+                ["ChargeAmount"] = 1000,
                 ["CritChance"] = 20,
                 ["AmmoMax"] = 5,
                 ["SellPrice"] = 6,
@@ -356,6 +360,10 @@ public sealed class V12SemanticAuditHeroesATests
                 ["PoisonApplyAmount"] = 4,
                 ["HealAmount"] = 18,
                 ["RegenApplyAmount"] = 4,
+                ["HasteAmount"] = 1000,
+                ["SlowAmount"] = 1000,
+                ["FreezeAmount"] = 1000,
+                ["ChargeAmount"] = 1000,
                 ["CritChance"] = 15,
                 ["Lifesteal"] = 1,
                 ["AmmoMax"] = 4,
@@ -384,6 +392,10 @@ public sealed class V12SemanticAuditHeroesATests
                 ["PoisonApplyAmount"] = 4,
                 ["HealAmount"] = 15,
                 ["RegenApplyAmount"] = 4,
+                ["HasteAmount"] = 1000,
+                ["SlowAmount"] = 1000,
+                ["FreezeAmount"] = 1000,
+                ["ChargeAmount"] = 1000,
                 ["CritChance"] = 10,
                 ["AmmoMax"] = 3,
                 ["SellPrice"] = 12
@@ -405,6 +417,7 @@ public sealed class V12SemanticAuditHeroesATests
             {
                 ["CooldownMax"] = 4000,
                 ["HealAmount"] = 20,
+                ["RegenApplyAmount"] = 4,
                 ["DamageAmount"] = 15,
                 ["AmmoMax"] = 3,
                 ["SellPrice"] = 6
@@ -827,6 +840,18 @@ public sealed class V12SemanticAuditHeroesATests
         {
             rec.Status = "IntentionalZero";
             rec.Detail = "模板 JSON 自身 Aura Action 为 null";
+            return rec;
+        }
+
+        if (aura.Action.Type == "TAuraActionCardModifyAttribute"
+            && string.Equals(aura.Action.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal)
+            && CardInstance.IsOutputMagnitudeAttribute(aura.Action.AttributeType)
+            && !string.IsNullOrEmpty(aura.InternalName)
+            && (aura.InternalName.Contains("Tooltip Handling", StringComparison.OrdinalIgnoreCase)
+                || aura.InternalName.EndsWith("Tooltip Aura", StringComparison.OrdinalIgnoreCase)))
+        {
+            rec.Status = "IntentionalZero";
+            rec.Detail = "纯展示用 Tooltip Handling 占位光环，刻意跳过实体写回以防非直伤卡产生假伤害红标（Tooltip 仍直读光环数值）";
             return rec;
         }
 

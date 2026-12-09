@@ -231,6 +231,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
     private void Start()
     {
+        _dockLastInteractTime = Time.unscaledTime;
         EnsureHudBuilt();
         RefreshHudOverlays(force: true);
         StartInitialBackgroundFetch();
@@ -268,6 +269,10 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         _lastSpeedTenths = -1;
         _lastTourneyWaitKey = "";
         _lastToolboxKey = "";
+        _menuIdleAutoTucked = false;
+        _inRunIdleAutoTucked = false;
+        _dockSnapAnimActive = false;
+        _dockLastInteractTime = Time.unscaledTime;
         if (GameInspector.IsMainMenuSceneName(next.name))
         {
             _latestTourneyStatus = null;
@@ -412,6 +417,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         }
 
         TickToastBanner(now);
+        TickHudDockVisuals(now);
 
         if (_isOpen && !_catalogLoaded && !_isBusy && now - _lastAutoDetectTry > 4f)
         {
@@ -531,6 +537,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                 SaveNormalRulesAsync(autoTriggered: true);
             }
         }
+        _dockLastInteractTime = Time.unscaledTime;
         RefreshHudOverlays(force: true);
         // P2-41：弹窗关闭且非活跃锦标赛局/大厅上下文时停止闲置 SSE 长连接
         SyncSocialSseForLobbyOrPanelState();
@@ -1632,6 +1639,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     {
         _showPreRunPrompt = false;
         if (_preRunPromptRoot != null) _preRunPromptRoot.SetActive(false);
+        _dockLastInteractTime = Time.unscaledTime;
         RefreshHudOverlays(force: true);
         // P2-41：弹窗关闭且非活跃锦标赛局/大厅上下文时停止闲置 SSE 长连接
         SyncSocialSseForLobbyOrPanelState();

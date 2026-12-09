@@ -46,6 +46,8 @@ internal static partial class CompatAuditPatch
     private static int _pvpOpponentChangedFixedCount;
     private static int _pedestalPreviewFallbackCount;
     private static int _pedestalPresentationCleanedCount;
+    private static int _staleEncounterSoClearedCount;
+    private static int _upperAreaOverlayRecoveredCount;
     private static int _encounterPortraitFallbackCount;
     private static int _encounterTooltipFallbackCount;
     private static volatile bool _pedestalCommitRequested;
@@ -172,6 +174,8 @@ internal static partial class CompatAuditPatch
         ["pvpOpponentChangedFixed"] = Volatile.Read(ref _pvpOpponentChangedFixedCount),
         ["pedestalPreviewFallback"] = Volatile.Read(ref _pedestalPreviewFallbackCount),
         ["pedestalPresentationCleaned"] = Volatile.Read(ref _pedestalPresentationCleanedCount),
+        ["staleEncounterSoCleared"] = Volatile.Read(ref _staleEncounterSoClearedCount),
+        ["upperAreaOverlayRecovered"] = Volatile.Read(ref _upperAreaOverlayRecoveredCount),
         ["encounterPortraitFallback"] = Volatile.Read(ref _encounterPortraitFallbackCount),
         ["encounterTooltipFallback"] = Volatile.Read(ref _encounterTooltipFallbackCount),
         ["hour6TransitionUnblocked"] = Volatile.Read(ref _hour6TransitionUnblockedCount),
@@ -198,6 +202,9 @@ internal static partial class CompatAuditPatch
         ["skillDuplicateSkipped"] = Volatile.Read(ref _skillDuplicateSkippedCount),
         ["spawnCardsQueueCleaned"] = Volatile.Read(ref _spawnCardsQueueCleanedCount),
         ["w5HandVisibilityRecovered"] = Volatile.Read(ref _w5HandVisibilityRecoveredCount),
+        ["w5SelectionVisibilityRecovered"] = Volatile.Read(ref _w5SelectionVisibilityRecoveredCount),
+        ["w5ChoiceLayoutNormalized"] = Volatile.Read(ref _w5ChoiceLayoutNormalizedCount),
+        ["w5PvpPortraitAnchorFixed"] = Volatile.Read(ref _w5PvpPortraitAnchorFixedCount),
         ["w5RevealQueueSnapshots"] = Volatile.Read(ref _w5RevealQueueSnapshotCount),
         ["w5RevealFaceUpRestored"] = Volatile.Read(ref _w5RevealFaceUpRestoredCount),
         ["w5SceneUnloadNreGuarded"] = Volatile.Read(ref _w5SceneUnloadNreGuardedCount),

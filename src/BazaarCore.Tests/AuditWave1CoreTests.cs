@@ -541,6 +541,7 @@ public sealed class AuditWave1CoreTests
                 {
                     Id = "0",
                     ActiveIn = "HandOnly",
+                    Priority = "Immediate",
                     Trigger = ParseNode("""
                         {"$type":"TTriggerOnCardCritted",
                          "Subject":{"$type":"TTargetCardSection","TargetSection":"SelfHand"}}

@@ -54,6 +54,8 @@ public static class RunSnapshotSerializer
         public uint? LastCompletedPvpDay { get; set; }
         /// <summary>本局已交手 PvP 对手英雄历史（用于断线重连后延续防连碰同英雄约束）。</summary>
         public List<string>? RecentPvpOpponentHeroes { get; set; }
+        /// <summary>本局已交手 PvP 镜像 BoardId 历史（用于断线重连后延续单局去重约束）。</summary>
+        public List<string>? RecentPvpOpponentBoardIds { get; set; }
         public bool HasVisitedFates { get; set; }
         public bool FatesUsed { get; set; }
         public string DataVersion { get; set; } = "5.0.0";
@@ -447,6 +449,7 @@ public static class RunSnapshotSerializer
             Defeats = run.Defeats,
             LastCompletedPvpDay = run.LastCompletedPvpDay,
             RecentPvpOpponentHeroes = run.RecentPvpOpponentHeroes.Count > 0 ? new List<string>(run.RecentPvpOpponentHeroes) : null,
+            RecentPvpOpponentBoardIds = run.RecentPvpOpponentBoardIds.Count > 0 ? new List<string>(run.RecentPvpOpponentBoardIds) : null,
             HasVisitedFates = run.FatesUsed,
             FatesUsed = run.FatesUsed,
             DataVersion = string.IsNullOrEmpty(run.DataVersion) ? "5.0.0" : run.DataVersion,
@@ -855,6 +858,14 @@ public static class RunSnapshotSerializer
                     run.RecentPvpOpponentHeroes.Add(h.Trim());
             }
         }
+        if (dto.RecentPvpOpponentBoardIds != null)
+        {
+            foreach (string boardId in dto.RecentPvpOpponentBoardIds)
+            {
+                if (!string.IsNullOrWhiteSpace(boardId))
+                    run.RecentPvpOpponentBoardIds.Add(boardId.Trim());
+            }
+        }
         if (dto.PendingOpeningEventIds != null)
         {
             foreach (string evId in dto.PendingOpeningEventIds)
@@ -1060,6 +1071,11 @@ public static class RunSnapshotSerializer
             BazaarGameShared.TempoNet.Models.BazaarCollectionLoadout? loadout = null;
             if (oppDto.PlayerLoadout != null)
             {
+                var safeHeroSkinIds = oppDto.PlayerLoadout.HeroSkinIds?
+                    .Select(RunEngine.SanitizeEquippableHeroSkinId)
+                    .Where(id => id != null)
+                    .Cast<string>()
+                    .ToArray();
                 loadout = new BazaarGameShared.TempoNet.Models.BazaarCollectionLoadout
                 {
                     accountId = oppDto.PlayerLoadout.AccountId ?? oppDto.AccountId,
@@ -1070,7 +1086,7 @@ public static class RunSnapshotSerializer
                     stashId = oppDto.PlayerLoadout.StashId,
                     bankId = oppDto.PlayerLoadout.BankId,
                     albumId = oppDto.PlayerLoadout.AlbumId,
-                    heroSkinIds = oppDto.PlayerLoadout.HeroSkinIds?.ToArray(),
+                    heroSkinIds = safeHeroSkinIds is { Length: > 0 } ? safeHeroSkinIds : null,
                     cardSkinIds = oppDto.PlayerLoadout.CardSkinIds?.ToArray(),
                 };
             }
@@ -1087,6 +1103,7 @@ public static class RunSnapshotSerializer
             if (oppDto.PlayerCollection is { Count: > 0 })
             {
                 collection = oppDto.PlayerCollection
+                    .Where(ci => !RunEngine.IsNonEquippableHeroSkinId(ci.ItemId.ToString("N")))
                     .Select(ci => new BazaarGameShared.TempoNet.Responses.CollectionItemInstanceResponse
                     {
                         Id = ci.Id,
@@ -1255,8 +1272,26 @@ public static class RunSnapshotSerializer
                 run.NextInstanceSeq = maxSeq + 1;
         }
 
+        // Bug 2 / 上半区防脏态：非遭遇态（Choice / LevelUp / TournamentPvpChoice / 终局态）严禁继承历史快照残留的
+        // CurrentEncounterId / ParentEncounterTemplateId / 游离 ActiveEncounterCard（防重连加载旧祭坛 BoardStatePresentation 遮屏）
+        if (IsNonEncounterRunState(run.State))
+        {
+            run.CurrentEncounterId = null;
+            run.ParentEncounterTemplateId = null;
+            if (!string.IsNullOrEmpty(run.ActiveEncounterCardInstanceId))
+            {
+                if (!run.SelectionSet.Contains(run.ActiveEncounterCardInstanceId) &&
+                    run.Cards.TryGetValue(run.ActiveEncounterCardInstanceId, out var staleActive) &&
+                    staleActive.Owner == null)
+                {
+                    run.Cards.Remove(run.ActiveEncounterCardInstanceId);
+                }
+                run.ActiveEncounterCardInstanceId = null;
+            }
+        }
+
         // 兜底校验（D2-P1-14 + D3-P1-10）：兼容非 GUID 自定义 Mod 遭遇，按逻辑模板 ID 或 Wire GUID 字符串忽略大小写匹配回填
-        if (string.IsNullOrEmpty(run.ActiveEncounterCardInstanceId))
+        if (!IsNonEncounterRunState(run.State) && string.IsNullOrEmpty(run.ActiveEncounterCardInstanceId))
         {
             string? lookupId = !string.IsNullOrWhiteSpace(run.ParentEncounterTemplateId)
                 ? run.ParentEncounterTemplateId
@@ -1730,6 +1765,15 @@ public static class RunSnapshotSerializer
         return false;
     }
 
+    private static bool IsNonEncounterRunState(ERunState state)
+        => state is ERunState.Choice
+            or ERunState.LevelUp
+            or ERunState.TournamentPvpChoice
+            or ERunState.TournamentWaitingRoom
+            or ERunState.EndRunVictory
+            or ERunState.EndRunDefeat
+            or ERunState.Shutdown;
+
     /// <summary>
     /// 构造 Resume 首包专用的 NetMessageGameStateSync 快照：
     /// 保留服务端 RunState.Cards 中的 ActiveEncounterCard（绝不修改或误删服务端权威牌库），
@@ -1742,19 +1786,32 @@ public static class RunSnapshotSerializer
         ArgumentNullException.ThrowIfNull(run);
         var snap = run.BuildSnapshot(updateWireTracking: updateWireTracking);
 
+        bool nonEncounterState = IsNonEncounterRunState(run.State);
+        if (nonEncounterState && snap.CurrentState != null)
+        {
+            snap.CurrentState.CurrentEncounterId = null;
+        }
+
         if (snap.Cards is not { Count: > 0 })
             return snap;
 
         string? activeId = run.ActiveEncounterCardInstanceId;
-        string? wireEncId = run.ResolveWireCurrentEncounterId();
+        string? wireEncId = nonEncounterState ? null : run.ResolveWireCurrentEncounterId();
         Guid wireEncGuid = Guid.Empty;
         bool hasWireEncGuid = !string.IsNullOrWhiteSpace(wireEncId) && Guid.TryParse(wireEncId, out wireEncGuid);
         var selectionSet = new HashSet<string>(run.SelectionSet, StringComparer.Ordinal);
+        bool combatOrLootState = run.State is ERunState.Combat or ERunState.PVPCombat or ERunState.Loot;
 
         snap.Cards.RemoveWhere(c =>
         {
             if (c.Owner != null) return false;
             if (selectionSet.Contains(c.InstanceId)) return false;
+            // 非遭遇态或战斗/战利品态严禁从快照携带不在 SelectionSet 中的游离祭坛/遭遇卡
+            if (nonEncounterState &&
+                c.Type is ECardType.EventEncounter or ECardType.PedestalEncounter or ECardType.CombatEncounter or ECardType.PvpEncounter)
+                return true;
+            if (combatOrLootState && c.Type == ECardType.PedestalEncounter)
+                return true;
             if (!string.IsNullOrEmpty(activeId) &&
                 string.Equals(c.InstanceId, activeId, StringComparison.Ordinal))
                 return true;
@@ -1865,8 +1922,11 @@ public static class RunSnapshotSerializer
             events.Add(new GameSimEventBoardOverridden(run.CurrentBoardId, null));
         }
 
-        // 4. 恢复当前真实状态与当前遭遇（P1-28：统一复用 RunState.ResolveWireCurrentEncounterId，防止空串/子步/非 GUID Mod 遭遇崩溃）
-        string? resumeEncounterId = run.ResolveWireCurrentEncounterId();
+        // 4. 恢复当前真实状态与当前遭遇（P1-28：统一复用 RunState.ResolveWireCurrentEncounterId，防止空串/子步/非 GUID Mod 遭遇崩溃；
+        //    Bug 2 防呆：非遭遇态强制置空 resumeEncounterId，严禁把残留祭坛模板 ID 带入 Choice/LevelUp/终局态）
+        string? resumeEncounterId = IsNonEncounterRunState(run.State)
+            ? null
+            : run.ResolveWireCurrentEncounterId();
         events.Add(new GameSimEventStateTransitioned(run.State, resumeEncounterId));
 
         // 5. P1-35：若断线恢复结算中断战斗直接进入终局，补发终局结算事件使客户端弹出 RunCompleted 结算面板

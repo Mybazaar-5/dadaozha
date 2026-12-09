@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Threading.Tasks;
+using BazaarBattleService.Models;
 using BazaarGameShared.Domain.Cards;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Infra.Messages;
@@ -23,10 +24,20 @@ namespace BazaarLauncher.Modules;
 
 public static partial class VanillaRuntimeHotpathPatches
 {
-    // ── P0-2：PC 端「回放（Replay）卡死」全防线与零分配看门狗状态 ──────────────────
+    // ── P0-2：PC 端「回放（Replay）卡死」与「RecapView 跨态泄漏」全防线与零分配看门狗状态 ──
     private static AccessTools.FieldRef<BoardManager, bool> s_bmShowReplayButtonsRunningField;
     private static PropertyInfo s_bmIsBoardFlippedProp;
+    private static PropertyInfo s_bmIsRecapViewOpenProp;
+    private static AccessTools.FieldRef<BoardManager, List<RecapItemVisualController>> s_bmRecapControllersField;
+    private static AccessTools.FieldRef<BoardManager, BoardDeckVisualController> s_bmOpponentBoardDeckField;
+    private static AccessTools.FieldRef<BoardManager, BoardDeckVisualController> s_bmPlayerBoardDeckField;
+    private static MethodInfo s_bmSetBoardSocketEffectsVisibleMi;
     private static PropertyInfo s_replayIsReplayingProp;
+    private static AccessTools.FieldRef<ReplayState, bool> s_replayExitRequestedField;
+    private static MethodInfo s_buttonsShowBackMi;
+    private static MethodInfo s_buttonsShowMainMi;
+    private static object s_evtRecapEndedObj;
+    private static MethodInfo s_evtRecapEndedTriggerMi;
     private static FieldInfo s_appStateBlockInputBackingField;
     private static PropertyInfo s_appStateBlockInputProp;
     private static FieldInfo s_appStateInputBlocksField;
@@ -34,6 +45,8 @@ public static partial class VanillaRuntimeHotpathPatches
 
     private static bool s_showRecapInFlight;
     private static float s_showRecapStartedAt = -1f;
+    private static bool s_isForceClosingRecap;
+    private static float s_crossStateRecapMovingSince = -1f;
     private static float s_showReplayButtonsStartedAt = -1f;
 
     private static float s_replayStartedAt = -1f;
@@ -133,6 +146,8 @@ public static partial class VanillaRuntimeHotpathPatches
     {
         s_showRecapInFlight = false;
         s_showRecapStartedAt = -1f;
+        s_isForceClosingRecap = false;
+        s_crossStateRecapMovingSince = -1f;
         s_showReplayButtonsStartedAt = -1f;
         ResetReplayWatchdogState();
         s_activePendingRemovalComp = null;
@@ -147,7 +162,7 @@ public static partial class VanillaRuntimeHotpathPatches
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 一、P0-2：彻底根治 PC 端「回放（Replay）卡死」与 Recap / PendingRemoval 竞态
+    // 一、P0-2：彻底根治 PC 端「回放（Replay）卡死」与「RecapView 跨态泄漏」竞态
     // ═══════════════════════════════════════════════════════════════════════════
 
     private static void InstallReplayFreezeGuardPatches()
@@ -157,13 +172,56 @@ public static partial class VanillaRuntimeHotpathPatches
 
         s_bmShowReplayButtonsRunningField = TryBindFieldRef<BoardManager, bool>("_showReplayAndRecapButtonsRunning");
         s_bmIsBoardFlippedProp = typeof(BoardManager).GetProperty(nameof(BoardManager.IsBoardFlipped), anyInst);
+        s_bmIsRecapViewOpenProp = typeof(BoardManager).GetProperty(nameof(BoardManager.IsRecapViewOpen), anyInst);
+        s_bmRecapControllersField = TryBindFieldRef<BoardManager, List<RecapItemVisualController>>("_recapItemVisualControllers");
+        s_bmOpponentBoardDeckField = TryBindFieldRef<BoardManager, BoardDeckVisualController>("opponentBoardDeck");
+        s_bmPlayerBoardDeckField = TryBindFieldRef<BoardManager, BoardDeckVisualController>("playerBoardDeck");
+        s_bmSetBoardSocketEffectsVisibleMi = AccessTools.Method(typeof(BoardManager), "SetBoardSocketEffectsVisible", new[] { typeof(bool), typeof(bool) });
         s_replayIsReplayingProp = typeof(ReplayState).GetProperty(nameof(ReplayState.IsReplaying), anyInst);
+        s_replayExitRequestedField = TryBindFieldRef<ReplayState, bool>("_exitRequested");
+        s_buttonsShowBackMi = AccessTools.Method(typeof(BoardRecapReplayButtonsController), "ShowBackButtons", Type.EmptyTypes);
+        s_buttonsShowMainMi = AccessTools.Method(typeof(BoardRecapReplayButtonsController), "ShowMainButtons", Type.EmptyTypes);
         s_appStateBlockInputProp = typeof(AppState).GetProperty(nameof(AppState.BlockInput), anyStatic);
         s_appStateBlockInputBackingField = typeof(AppState).GetField("<BlockInput>k__BackingField", anyStatic);
         s_appStateInputBlocksField = typeof(AppState).GetField("_inputBlocks", anyStatic);
         s_pendingRemovalPerformingField = TryBindFieldRef<CardsPendingRemovalTriggerComponent, bool>("_isPerformingTask");
 
-        // 1. 前置拦截 Replay / Recap / Back 按钮点击竞态（Priority.High 排在 QoL 之前）
+        try
+        {
+            Type eventsType = typeof(Data).Assembly.GetType("TheBazaar.Events") ?? AccessTools.TypeByName("TheBazaar.Events");
+            s_evtRecapEndedObj = eventsType?.GetField("RecapEnded", anyStatic)?.GetValue(null);
+            s_evtRecapEndedTriggerMi = s_evtRecapEndedObj?.GetType().GetMethod("Trigger", anyInst, null, Type.EmptyTypes, null);
+        }
+        catch { }
+
+        // 0. 源头前置拦截 BoardRecapReplayButtonsController.Back / Recap / Replay / Continue：
+        //    原版 Back()/Recap() 先无条件切换按钮（ShowMainButtons/ShowBackButtons）再触发事件，
+        //    若仅拦截下游 BoardManager 回调会导致 Recap 未关却露出 Continue 按钮，引发跨态泄漏与翻板死锁！
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardRecapReplayButtonsController), "Back", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(RecapButtonsBackGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.Buttons.Back.SourceGuard");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardRecapReplayButtonsController), "Recap", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(RecapButtonsRecapGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.Buttons.Recap.SourceGuard");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardRecapReplayButtonsController), "Replay", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(RecapButtonsReplayGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.Buttons.Replay.SourceGuard");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardRecapReplayButtonsController), "Continue", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(RecapButtonsContinueGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.Buttons.Continue.SourceGuard");
+
+        // 1. 下游纵深防线：拦截 Replay / Recap / Back / Continue 按钮回调竞态（Priority.High 排在 QoL 之前）
         PatchMethodSafe(
             AccessTools.Method(typeof(BoardManager), "OnBoardRecapReplayButtonsReplayClicked", Type.EmptyTypes),
             prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(OnReplayClickedGuardPrefix)),
@@ -182,7 +240,13 @@ public static partial class VanillaRuntimeHotpathPatches
             priority: Priority.High,
             label: "Fix.Replay.BoardManager.OnBackClicked.Guard");
 
-        // 2. ShowRecapView 防重入锁 + FlipBoard / HideRecapView 精准解锁
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), "OnBoardRecapReplayButtonsContinueClicked", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(OnContinueClickedGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.BoardManager.OnContinueClicked.CloseRecapGuard");
+
+        // 2. ShowRecapView 防重入锁 + FlipBoard 跨态防翻/解锁 + ShowRecapDeck 僵尸协程拦截 + HideRecapView 解锁
         PatchMethodSafe(
             AccessTools.Method(typeof(BoardManager), "ShowRecapView", Type.EmptyTypes),
             prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ShowRecapViewReentryGuardPrefix)),
@@ -190,9 +254,17 @@ public static partial class VanillaRuntimeHotpathPatches
             label: "Fix.Replay.BoardManager.ShowRecapView.ReentryGuard");
 
         PatchMethodSafe(
-            AccessTools.Method(typeof(BoardManager), "FlipBoard", Type.EmptyTypes),
+            AccessTools.Method(typeof(BoardManager), nameof(BoardManager.FlipBoard), Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(FlipBoardCrossStateGuardPrefix)),
             postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(FlipBoardReleaseRecapLockPostfix)),
-            label: "Fix.Replay.BoardManager.FlipBoard.ReleaseRecapLock");
+            priority: Priority.High,
+            label: "Fix.Replay.BoardManager.FlipBoard.CrossStateGuardAndUnlock");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(BoardManager), "ShowRecapDeck", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ShowRecapDeckGuardPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.BoardManager.ShowRecapDeck.Guard");
 
         PatchMethodSafe(
             AccessTools.Method(typeof(BoardManager), "HideRecapView", Type.EmptyTypes),
@@ -206,7 +278,7 @@ public static partial class VanillaRuntimeHotpathPatches
             finalizer: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ShowReplayButtonsFinalizer)),
             label: "Fix.Replay.BoardManager.ShowReplayAndRecapButtons.Finalizer");
 
-        // 4. ReplayState.Replay 入口清除悬停暂停 + 启动看门狗计时；Exit / OnExit 清理看门狗
+        // 4. ReplayState.Replay 入口清除悬停暂停 + 启动看门狗计时；Exit / OnExit 强制收口遗留 Recap 并清理看门狗
         PatchMethodSafe(
             AccessTools.Method(typeof(ReplayState), nameof(ReplayState.Replay), Type.EmptyTypes),
             prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ReplayStateReplayEntryPrefix)),
@@ -217,6 +289,12 @@ public static partial class VanillaRuntimeHotpathPatches
             AccessTools.Method(typeof(ReplayState), nameof(ReplayState.Exit), Type.EmptyTypes),
             postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ReplayStateExitResetWatchdogPostfix)),
             label: "Fix.Replay.ReplayState.Exit.ResetWatchdog");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ReplayState), "OnExit", Type.EmptyTypes),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ReplayStateOnExitCloseRecapPrefix)),
+            priority: Priority.High,
+            label: "Fix.Replay.ReplayState.OnExit.CloseRecapGuard");
 
         // 5. IsReplaying == true 期间阻断悬停暂停（CardTooltipController.TryPause + GameServiceManager.StartCountdownToLerpOrResetIt）
         PatchMethodSafe(
@@ -241,7 +319,7 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
-    private static bool IsRecapViewLoading()
+    internal static bool IsRecapViewLoading()
     {
         if (!s_showRecapInFlight) return false;
         if (s_showRecapStartedAt > 0f && (Time.realtimeSinceStartup - s_showRecapStartedAt) > 4.5f)
@@ -260,6 +338,254 @@ public static partial class VanillaRuntimeHotpathPatches
         return false;
     }
 
+    private static bool IsReplayExitingOrInactive()
+    {
+        if (AppState.CurrentState is not ReplayState rs) return true;
+        if (s_replayExitRequestedField != null && s_replayExitRequestedField(rs)) return true;
+        return false;
+    }
+
+    private static bool HasResidualRecapVisuals(BoardManager bm)
+    {
+        if (bm == null || s_bmRecapControllersField == null) return false;
+        List<RecapItemVisualController> list = s_bmRecapControllersField(bm);
+        return list != null && list.Count > 0;
+    }
+
+    private static IEnumerator EmptyCoroutine()
+    {
+        yield break;
+    }
+
+    private static void TryRestoreRecapButtonsMode(BoardManager bm, bool showBackButtons)
+    {
+        if (bm == null) return;
+        try
+        {
+            BoardRecapReplayButtonsController btns = bm.RecapReplayButtons;
+            if (btns == null) return;
+            MethodInfo mi = showBackButtons ? s_buttonsShowBackMi : s_buttonsShowMainMi;
+            mi?.Invoke(btns, null);
+        }
+        catch { }
+    }
+
+    private static void TryTriggerRecapEndedEvent()
+    {
+        if (s_evtRecapEndedObj == null || s_evtRecapEndedTriggerMi == null) return;
+        try { s_evtRecapEndedTriggerMi.Invoke(s_evtRecapEndedObj, null); } catch { }
+    }
+
+    /// <summary>
+    /// Bug 5 跨态/异常 RecapView 即时同步收口：归池残留 RecapItemVisualController、复位 IsRecapViewOpen/IsBoardFlipped、
+    /// 翻回牌桌正面与卡槽地毯旋转、恢复默认 Deck 与被 ShowRecapDeck() 隐藏的真实手牌/对手卡，避免永久锁死交互与自愈看门狗。
+    /// </summary>
+    private static void ForceCloseRecapViewImmediate(BoardManager bm, string reason)
+    {
+        if (bm == null || s_isForceClosingRecap) return;
+
+        s_isForceClosingRecap = true;
+        try
+        {
+            bool wasRecapOpen = bm.IsRecapViewOpen;
+            bool wasFlipped = bm.IsBoardFlipped;
+            List<RecapItemVisualController> recapList = s_bmRecapControllersField != null ? s_bmRecapControllersField(bm) : null;
+            int recapCount = recapList != null ? recapList.Count : 0;
+
+            s_log?.LogWarning(
+                $"[VanillaHotpath] 触发 RecapView 跨态/异常即时收口（原因：{reason}，IsRecapViewOpen={wasRecapOpen}，IsBoardFlipped={wasFlipped}，RecapCards={recapCount}）");
+
+            s_showRecapInFlight = false;
+            s_showRecapStartedAt = -1f;
+            s_crossStateRecapMovingSince = -1f;
+
+            if (wasRecapOpen && s_bmIsRecapViewOpenProp != null && s_bmIsRecapViewOpenProp.SetMethod != null)
+            {
+                try { s_bmIsRecapViewOpenProp.SetValue(bm, false); } catch { }
+            }
+
+            if (wasFlipped)
+            {
+                try { bm.FlipBoard(); } catch { }
+                if (bm.IsBoardFlipped && s_bmIsBoardFlippedProp != null && s_bmIsBoardFlippedProp.SetMethod != null)
+                {
+                    try { s_bmIsBoardFlippedProp.SetValue(bm, false); } catch { }
+                }
+            }
+
+            try { bm.FlipSocketsAndCarpet(); } catch { }
+
+            if (recapList != null && recapList.Count > 0)
+            {
+                for (int i = 0; i < recapList.Count; i++)
+                {
+                    RecapItemVisualController ctrl = recapList[i];
+                    if (ctrl == null) continue;
+                    GameObject go = ctrl.gameObject;
+                    if (!go) continue;
+                    try
+                    {
+                        Poolable poolable = go.GetComponent<Poolable>();
+                        if (poolable != null)
+                        {
+                            if (!poolable.InPool) go.PoolObject();
+                        }
+                        else
+                        {
+                            go.SetActive(false);
+                        }
+                    }
+                    catch
+                    {
+                        try { go.SetActive(false); } catch { }
+                    }
+                }
+                recapList.Clear();
+            }
+
+            try
+            {
+                BoardDeckVisualController oppDeck = s_bmOpponentBoardDeckField != null ? s_bmOpponentBoardDeckField(bm) : null;
+                if (oppDeck != null) oppDeck.ShowDefault();
+            }
+            catch { }
+
+            try
+            {
+                BoardDeckVisualController plyDeck = s_bmPlayerBoardDeckField != null ? s_bmPlayerBoardDeckField(bm) : null;
+                if (plyDeck != null) plyDeck.ShowDefault();
+            }
+            catch { }
+
+            try
+            {
+                var lookup = Data.CardAndSkillLookup;
+                if (lookup != null)
+                {
+                    bool storageOpen = Data.IsStorageOpen;
+                    foreach (CardController cc in lookup.GetCardControllerCollection())
+                    {
+                        if (cc == null || cc is EncounterController || cc is SocketEffectController) continue;
+                        if (cc.boardSection == BazaarBoard.ESections.Player
+                            || (!storageOpen && cc.boardSection == BazaarBoard.ESections.Opponent))
+                        {
+                            try { cc.ClearVisualProxy(); } catch { }
+                            if (cc.gameObject && !cc.gameObject.activeSelf)
+                            {
+                                cc.gameObject.SetActive(true);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (s_bmSetBoardSocketEffectsVisibleMi != null)
+            {
+                try { s_bmSetBoardSocketEffectsVisibleMi.Invoke(bm, new object[] { true, false }); } catch { }
+            }
+
+            if (wasRecapOpen)
+            {
+                TryTriggerRecapEndedEvent();
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ForceCloseRecapViewImmediate), ex);
+        }
+        finally
+        {
+            s_isForceClosingRecap = false;
+        }
+    }
+
+    private static bool RecapButtonsBackGuardPrefix()
+    {
+        try
+        {
+            BoardManager bm = Singleton<BoardManager>.Instance;
+            if (bm == null
+                || IsRecapViewLoading()
+                || IsReplayActiveOrSpawning()
+                || bm.StorageMoving
+                || Data.IsStorageOpen)
+            {
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(RecapButtonsBackGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool RecapButtonsRecapGuardPrefix()
+    {
+        try
+        {
+            BoardManager bm = Singleton<BoardManager>.Instance;
+            if (bm == null
+                || bm.StorageMoving
+                || bm.IsRecapViewOpen
+                || IsReplayActiveOrSpawning()
+                || IsRecapViewLoading()
+                || IsReplayExitingOrInactive())
+            {
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(RecapButtonsRecapGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool RecapButtonsReplayGuardPrefix()
+    {
+        try
+        {
+            BoardManager bm = Singleton<BoardManager>.Instance;
+            if (bm == null
+                || bm.StorageMoving
+                || bm.IsRecapViewOpen
+                || IsReplayActiveOrSpawning()
+                || IsRecapViewLoading()
+                || IsReplayExitingOrInactive())
+            {
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(RecapButtonsReplayGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool RecapButtonsContinueGuardPrefix()
+    {
+        try
+        {
+            BoardManager bm = Singleton<BoardManager>.Instance;
+            if (IsRecapViewLoading() || (bm != null && bm.StorageMoving))
+            {
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(RecapButtonsContinueGuardPrefix), ex);
+            return true;
+        }
+    }
+
     private static bool OnReplayClickedGuardPrefix(BoardManager __instance)
     {
         try
@@ -268,7 +594,8 @@ public static partial class VanillaRuntimeHotpathPatches
             if (__instance.StorageMoving
                 || __instance.IsRecapViewOpen
                 || IsReplayActiveOrSpawning()
-                || IsRecapViewLoading())
+                || IsRecapViewLoading()
+                || IsReplayExitingOrInactive())
             {
                 return false;
             }
@@ -289,8 +616,14 @@ public static partial class VanillaRuntimeHotpathPatches
             if (__instance.StorageMoving
                 || __instance.IsRecapViewOpen
                 || IsReplayActiveOrSpawning()
-                || IsRecapViewLoading())
+                || IsRecapViewLoading()
+                || IsReplayExitingOrInactive())
             {
+                if (!__instance.IsRecapViewOpen && !IsReplayExitingOrInactive()
+                    && __instance.RecapReplayButtons != null && __instance.RecapReplayButtons.ShownBack != null)
+                {
+                    TryRestoreRecapButtonsMode(__instance, showBackButtons: false);
+                }
                 return false;
             }
             return true;
@@ -307,8 +640,13 @@ public static partial class VanillaRuntimeHotpathPatches
         try
         {
             if (__instance == null) return false;
-            if (IsRecapViewLoading() || IsReplayActiveOrSpawning())
+            if (IsRecapViewLoading() || IsReplayActiveOrSpawning() || __instance.StorageMoving || Data.IsStorageOpen)
             {
+                // 纵深防线：若通过非 Back() 路径触发并被拦截且 Recap 仍处于打开态，立即还原 Back 按钮防止 Continue 误露
+                if (__instance.IsRecapViewOpen)
+                {
+                    TryRestoreRecapButtonsMode(__instance, showBackButtons: true);
+                }
                 return false;
             }
             return true;
@@ -316,6 +654,28 @@ public static partial class VanillaRuntimeHotpathPatches
         catch (Exception ex)
         {
             LogHookErrorThrottled(nameof(OnBackClickedGuardPrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool OnContinueClickedGuardPrefix(BoardManager __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            if (IsRecapViewLoading() || __instance.StorageMoving)
+            {
+                return false;
+            }
+            if (__instance.IsRecapViewOpen || __instance.IsBoardFlipped || HasResidualRecapVisuals(__instance))
+            {
+                ForceCloseRecapViewImmediate(__instance, "ContinueClicked");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(OnContinueClickedGuardPrefix), ex);
             return true;
         }
     }
@@ -328,7 +688,8 @@ public static partial class VanillaRuntimeHotpathPatches
             if (IsRecapViewLoading()
                 || __instance.StorageMoving
                 || __instance.IsRecapViewOpen
-                || IsReplayActiveOrSpawning())
+                || IsReplayActiveOrSpawning()
+                || IsReplayExitingOrInactive())
             {
                 return false;
             }
@@ -343,6 +704,29 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
+    private static bool FlipBoardCrossStateGuardPrefix(BoardManager __instance)
+    {
+        try
+        {
+            if (__instance == null) return false;
+            if (s_isForceClosingRecap) return true;
+            // 严禁已退出 ReplayState 后由在途异步 ShowRecapView() 触发 FlipOver 翻转牌桌
+            if (!__instance.IsBoardFlipped && IsReplayExitingOrInactive())
+            {
+                s_showRecapInFlight = false;
+                s_showRecapStartedAt = -1f;
+                LogWarnOnce("Replay.FlipBoardCrossStateBlocked", "[VanillaHotpath] 已拦截非活跃 ReplayState 期间的 FlipBoard(FlipOver) 防止牌桌跨态倒置。");
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(FlipBoardCrossStateGuardPrefix), ex);
+            return true;
+        }
+    }
+
     private static void FlipBoardReleaseRecapLockPostfix(BoardManager __instance)
     {
         if (s_showRecapInFlight && __instance != null && __instance.IsRecapViewOpen)
@@ -352,10 +736,46 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
+    private static bool ShowRecapDeckGuardPrefix(BoardManager __instance, ref IEnumerator __result)
+    {
+        try
+        {
+            if (__instance == null || !__instance.IsRecapViewOpen || IsReplayExitingOrInactive())
+            {
+                __result = EmptyCoroutine();
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ShowRecapDeckGuardPrefix), ex);
+            return true;
+        }
+    }
+
     private static void HideRecapViewReleaseLockPostfix()
     {
         s_showRecapInFlight = false;
         s_showRecapStartedAt = -1f;
+    }
+
+    private static void ReplayStateOnExitCloseRecapPrefix()
+    {
+        try
+        {
+            s_showRecapInFlight = false;
+            s_showRecapStartedAt = -1f;
+            BoardManager bm = Singleton<BoardManager>.Instance;
+            if (bm != null && (bm.IsRecapViewOpen || bm.IsBoardFlipped || HasResidualRecapVisuals(bm)))
+            {
+                ForceCloseRecapViewImmediate(bm, "ReplayState.OnExit");
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ReplayStateOnExitCloseRecapPrefix), ex);
+        }
     }
 
     private static void ShowReplayButtonsTrackPrefix(BoardManager __instance)
@@ -895,7 +1315,8 @@ public static partial class VanillaRuntimeHotpathPatches
     /// <summary>
     /// 主线程每帧极轻入口（由 PerfOptimizerModule.PerfRuntimeBehaviour.Update 调用）：
     ///   1) 若有待预热的战斗 VFX，每帧最多派发 2 个异步预加载入池 + 幕后静默 PSO 预编；
-    ///   2) 仅在 ReplayState 期间每 0.25s 跑一次零分配 Replay/Buttons/PendingRemoval 卡死看门狗。
+    ///   2) 每 0.25s 跑一次零分配看门狗：ReplayState 下守护 Replay/Buttons/PendingRemoval/按钮失步，
+    ///      非 ReplayState 下兜底自愈跨态泄漏的 RecapView/IsBoardFlipped 翻板死锁。
     /// </summary>
     internal static void TickReplayWatchdogAndVfxWarmup()
     {
@@ -907,14 +1328,53 @@ public static partial class VanillaRuntimeHotpathPatches
             DrainVfxWarmupQueueThisFrame();
         }
 
-        // B. 仅在 ReplayState 时启用低频零分配看门狗（每 0.25s 检查一次）
-        if (AppState.CurrentState is not ReplayState rs) return;
-
+        // B. 0.25s 低频零分配看门狗（ReplayState 内防回放软锁；非 ReplayState 兜底清扫跨态泄漏 RecapView）
         float now = Time.realtimeSinceStartup;
         if (now < s_nextReplayWatchdogCheckAt) return;
         s_nextReplayWatchdogCheckAt = now + 0.25f;
 
-        TickReplayStateWatchdog(rs, now);
+        if (AppState.CurrentState is ReplayState rs)
+        {
+            s_crossStateRecapMovingSince = -1f;
+            TickReplayStateWatchdog(rs, now);
+            return;
+        }
+
+        TickCrossStateRecapLeakWatchdog(now);
+    }
+
+    private static void TickCrossStateRecapLeakWatchdog(float now)
+    {
+        BoardManager bm = Singleton<BoardManager>.Instance;
+        if (bm == null)
+        {
+            s_crossStateRecapMovingSince = -1f;
+            return;
+        }
+
+        bool leaked = bm.IsRecapViewOpen || bm.IsBoardFlipped || HasResidualRecapVisuals(bm);
+        if (!leaked)
+        {
+            s_crossStateRecapMovingSince = -1f;
+            return;
+        }
+
+        if (bm.StorageMoving)
+        {
+            if (s_crossStateRecapMovingSince < 0f)
+            {
+                s_crossStateRecapMovingSince = now;
+                return;
+            }
+            if ((now - s_crossStateRecapMovingSince) < 2.5f)
+            {
+                return;
+            }
+            try { bm.StorageMoving = false; } catch { }
+        }
+
+        string curStateName = AppState.CurrentState != null ? AppState.CurrentState.GetType().Name : "null";
+        ForceCloseRecapViewImmediate(bm, "CrossStateWatchdog:" + curStateName);
     }
 
     private static void DrainVfxWarmupQueueThisFrame()
@@ -1078,6 +1538,17 @@ public static partial class VanillaRuntimeHotpathPatches
                 s_activePendingRemovalComp = null;
                 s_activePendingRemovalStartedAt = -1f;
                 s_log?.LogWarning("[VanillaHotpath] ReplayState 下 CardsPendingRemovalTriggerComponent 超时 5.0s，已重置 _isPerformingTask=false 打破死等。");
+            }
+        }
+
+        // 2b. ReplayState 按钮失步兜底：Recap 打开且非异步造卡/翻板期间，若 Back 按钮缺失却露出 Continue，自动恢复 Back 按钮
+        if (!rs.IsReplaying && bm != null && !bm.StorageMoving && !IsRecapViewLoading() && bm.IsRecapViewOpen)
+        {
+            BoardRecapReplayButtonsController btns = bm.RecapReplayButtons;
+            if (btns != null && btns.ShownBack == null && btns.ShownContinue != null)
+            {
+                TryRestoreRecapButtonsMode(bm, showBackButtons: true);
+                s_log?.LogWarning("[VanillaHotpath] 检测到 ReplayState 下 Recap 打开但按钮失步露出 Continue，已自动恢复 Back 按钮。");
             }
         }
 

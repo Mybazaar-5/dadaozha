@@ -213,8 +213,8 @@ public sealed class FastRunSimulatorTests
         Assert.Equal("syn_d06_vanessa_run_rt", snap.BoardId);
         Assert.Equal(1850, snap.HealthMax);
         Assert.Single(snap.Items);
-        Assert.Equal(card.GetAttributeUnscaled("DamageAmount"), snap.Items[0].PermanentAttributes["DamageAmount"]);
-        Assert.Equal(card.GetAttributeUnscaled("CritChance"), snap.Items[0].PermanentAttributes["CritChance"]);
+        Assert.Equal(card.GetPermanentAttributeBase("DamageAmount"), snap.Items[0].PermanentAttributes["DamageAmount"]);
+        Assert.Equal(card.GetPermanentAttributeBase("CritChance"), snap.Items[0].PermanentAttributes["CritChance"]);
 
         var restored = validator.ToPlayerState(snap, repo);
         Assert.Equal(1850, restored.HealthMax);
@@ -226,8 +226,8 @@ public sealed class FastRunSimulatorTests
         var restoredCard = Assert.Single(restored.Hand.Cards);
         Assert.Equal(4, restoredCard.StartSlot);
         Assert.Equal(ench, restoredCard.Enchantment);
-        Assert.Equal(card.GetAttributeUnscaled("DamageAmount"), restoredCard.GetAttributeUnscaled("DamageAmount"), precision: 3);
-        Assert.Equal(card.GetAttributeUnscaled("CritChance"), restoredCard.GetAttributeUnscaled("CritChance"), precision: 3);
+        Assert.Equal(card.GetPermanentAttributeBase("DamageAmount"), restoredCard.GetPermanentAttributeBase("DamageAmount"), precision: 3);
+        Assert.Equal(card.GetPermanentAttributeBase("CritChance"), restoredCard.GetPermanentAttributeBase("CritChance"), precision: 3);
         Assert.Equal(37.0, restoredCard.PermanentAdd["DamageAmount"], precision: 3);
 
         // 指纹稳定性校验
@@ -847,8 +847,8 @@ public sealed class FastRunSimulatorTests
                     {
                         double baseCd = c.BaseAttributes.GetValueOrDefault("CooldownMax", 0);
                         if (baseCd > 0)
-                            Assert.True(c.GetAttributeUnscaled("CooldownMax") >= 1000, $"{c.Template.InternalName} 永久冷却越界 < 1000ms");
-                        Assert.True(c.GetAttributeUnscaled("PercentCooldownReduction") <= 75.01, $"{c.Template.InternalName} 永久冷却缩减越界 > 75%");
+                            Assert.True(c.GetPermanentAttributeBase("CooldownMax") >= 1000, $"{c.Template.InternalName} 永久冷却越界 < 1000ms");
+                        Assert.True(c.GetPermanentAttributeBase("PercentCooldownReduction") <= 75.01, $"{c.Template.InternalName} 永久冷却缩减越界 > 75%");
                     }
 
                     if (d >= 8) lateSnaps.Add(snap);

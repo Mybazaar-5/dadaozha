@@ -648,7 +648,7 @@ public static class SpawnQueryEngine
         bool hasExplicitInheritEnch = behaviors.Any(b => b.Type == "TSpawnBehaviorInheritEnchantment");
         bool inheritEnch = hasExplicitInheritEnch
             ? behaviors.Any(b => b.Type == "TSpawnBehaviorInheritEnchantment" && (b.Inherits ?? true))
-            : defaultInheritEnchantment;
+            : (defaultInheritEnchantment || HasPassThroughEnchantment(ctx.SelfCard));
         bool inheritSize = behaviors.Any(b => b.Type == "TSpawnBehaviorInheritSize" && (b.Inherits ?? true));
         bool downShiftTier = behaviors.Any(b => b.Type == "TSpawnBehaviorDownShiftTier");
 
@@ -1092,16 +1092,22 @@ public static class SpawnQueryEngine
 
             if (candidates.Any(c => c.Type is "Item" or "Skill"))
             {
-                // 按继承品阶起从低到高逐阶向上查找（Bronze -> Silver -> Gold -> Diamond），确保目标阶空池时优先落入最低可用阶而非跨阶随机抽取
-                var tryTiers = new List<CardTier>(4);
+                // 按继承品阶起从低到高逐阶向上查找（Bronze -> Silver -> Gold -> Diamond），
+                // 若基阶为 Legendary（例如升至传说的仙女雕像 / 5 阶 Maker's Mark / 沙盒传说卡）或向上全空，
+                // 则按近阶优先向下回退（Legendary -> Diamond -> Gold -> Silver -> Bronze），
+                // 杜绝目标池排除 Legendary（如 Fairy Statue 的 ConstraintTier(Legendary, IsNot:true)）时返回空池导致转化/衍生静默失效。
+                var tryTiers = new List<CardTier>(5);
                 if (baseTargetTier <= CardTier.Diamond)
                 {
                     for (int t = (int)baseTargetTier; t <= (int)CardTier.Diamond; t++)
                         tryTiers.Add((CardTier)t);
+                    for (int t = (int)baseTargetTier - 1; t >= (int)CardTier.Bronze; t--)
+                        tryTiers.Add((CardTier)t);
                 }
                 else
                 {
-                    tryTiers.Add(CardTier.Legendary);
+                    for (int t = (int)CardTier.Legendary; t >= (int)CardTier.Bronze; t--)
+                        tryTiers.Add((CardTier)t);
                 }
 
                 List<CardTemplate>? matchedTierPool = null;
@@ -1119,9 +1125,12 @@ public static class SpawnQueryEngine
                                  && SupportsTier(c, tryTier)
                                  && IsItemAllowedByOwnedTier(c, tryTier, ownedLookup, allowPlayerDup))
                         .ToList();
-                    // P1-3：同阶去重滤空但合法规则池存在非自身同阶卡时，优先同阶回退，防止隐式去重导致免费越阶升阶
+                    // P1-3：同阶去重滤空但合法规则池存在非自身同阶卡时，优先同阶回退，防止隐式去重导致免费越阶升阶；
+                    // 当 Legendary 源卡向下钳位至最高常规阶 Diamond 时，同样允许在 Diamond 阶回退到合法规则池。
+                    bool isEffectiveBaseTier = tryTier == baseTargetTier
+                        || (baseTargetTier > CardTier.Diamond && tryTier == CardTier.Diamond);
                     if (tierPool.Count == 0
-                        && tryTier == baseTargetTier
+                        && isEffectiveBaseTier
                         && !explicitForbidPlayerDup
                         && (defaultAllowPlayerDuplicates || excludeSelfTemplateOnTransform))
                     {
@@ -1195,6 +1204,33 @@ public static class SpawnQueryEngine
         {
             AttachedStandardPrices = ctx.Repo?.GameMode.StandardPrices
         };
+    }
+
+    /// <summary>
+    /// 判断源卡牌当前激活的附魔是否为官方“纯透传型”附魔（附魔自身无独立能力、无光环、无属性与标签，
+    /// 如 Piggles / Boomerang / Pinata / Shipment / Shovel / Fishing Rod / Fishing Net / Pitchfork /
+    /// Pasta Maker / Sat-Comm / Schematics / Soda Machine（非 Shiny） / Vending Machine 等；
+    /// 官方在本地化文本中标注 "...and Enchant the item with &lt;E&gt; if able" 而省略了显式 TSpawnBehaviorInheritEnchantment）。
+    /// 显式声明 TSpawnBehaviorInheritEnchantment(Inherits=false) 或自带独立能力/光环/属性的附魔（如 Shiny Soda Machine / Mini Fridge / Junkyard Club）不受影响。
+    /// </summary>
+    internal static bool HasPassThroughEnchantment(CardInstance? sourceCard)
+    {
+        if (sourceCard == null || !string.Equals(sourceCard.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string? enchName = sourceCard.Enchantment;
+        if (string.IsNullOrEmpty(enchName))
+            return false;
+
+        if (sourceCard.Template.Enchantments == null ||
+            !sourceCard.Template.Enchantments.TryGetValue(enchName, out var enchDef))
+            return false;
+
+        return enchDef.Abilities.Count == 0
+            && enchDef.Auras.Count == 0
+            && enchDef.Attributes.Count == 0
+            && enchDef.Tags.Count == 0
+            && enchDef.HiddenTags.Count == 0;
     }
 
     private static string? BuildSpawnEnchantment(

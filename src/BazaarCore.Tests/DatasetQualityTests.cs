@@ -1090,7 +1090,7 @@ public sealed class DatasetQualityTests
                     foreach (var (k, addVal) in c.PermanentAdd)
                     {
                         if (Math.Abs(addVal) > 1e-6)
-                            perm[k] = c.GetAttributeUnscaled(k);
+                            perm[k] = c.GetPermanentAttributeBase(k);
                     }
                     return new PvpItemSnapshot
                     {

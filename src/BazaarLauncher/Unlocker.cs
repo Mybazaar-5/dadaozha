@@ -8,6 +8,7 @@ using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.TempoNet.Models;
 using BazaarLauncher.Core;
 using HarmonyLib;
+using SkinEdit;
 using TheBazaar;
 using TheBazaar.Assets.Scripts.ScriptableObjectsScripts;
 using TheBazaar.Collection;
@@ -18,16 +19,29 @@ using UnityEngine.ResourceManagement.AsyncOperations;
 namespace BazaarLauncher;
 
 /// <summary>
-/// 全解锁与 396 套藏品按需懒加载模块（修复 P1-7 与 Wave 1 审计 2 处死补丁 + 1 处多重载未锁签名）：
+/// 全解锁与 396 套藏品按需懒加载模块（修复 P1-7 与 Wave 1 审计 2 处死补丁 + 1 处多重载未锁签名 + 问题 #4 非玩家穿戴变身皮肤过滤）：
 ///   1. 彻底消除 CollectionManager.Awake / Start 2 处现存死补丁与不存在的 TheBazaar.ProfileData.PlayerProfile；
 ///   2. 精确按参数类型锁定 HeroManager.TryGetHeroSO(EHero, out HeroSO) 与 TryGetHeroSO(string, out HeroSO) 两个重载；
 ///   3. 去除与 NoSteam 重复的 SteamDLCService / SteamApps 补丁；
 ///   4. 扫描所有权方法时严格跳过含 out/ref 参数的方法，避免下游 NRE；
-///   5. 后台回调统一通过 MainThreadDispatcher 派发至主线程，并对加载的 Addressables 句柄进行托管释放。
+///   5. 后台回调统一通过 MainThreadDispatcher 派发至主线程，并对加载的 Addressables 句柄进行托管释放；
+///   6. 屏蔽仅供战斗内变身立绘使用的非可穿戴英雄皮肤（如 Karnok Beast Form / Skin_KAR_01_Creature），防止在藏品/大厅/PvP 对手中加载异常巨大模型，同时保持战斗内 PortraitSwapSystem 狂暴变身不受影响。
 /// </summary>
 internal static class Unlocker
 {
     private static bool _applied;
+
+    /// <summary>
+    /// 非可穿戴内部形态/变身皮肤黑名单（无横杠小写 32 位 GUID）：
+    /// - a416f9477a147134cb1274f1c402bcd6 = Skin_KAR_01_Creature（Karnok Beast Form），
+    ///   官方仅供战斗内 PortraitSwapSystem 狂暴变身立绘使用（IsFoundInChests=false, SeasonId=""），
+    ///   其 Skin_KAR_Creature_01a_SE_P.prefab 全部 5 个 UI Placement 节点均停留在未调优模板值 pos=(0,0,0), scale=(0.4,0.4,1.0)，
+    ///   且 animatedPortraitPrefabReference 与 skinEditSkinPrefab 指向同一 GUID，直接作为常驻皮肤穿戴会在收藏/大厅与 PvP 对手界面变得异常巨大。
+    /// </summary>
+    private static readonly HashSet<string> NonEquippableHeroSkinIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "a416f9477a147134cb1274f1c402bcd6",
+    };
 
     private static readonly object _lazySync = new();
     private static readonly HashSet<string> _lazyOnDemandLoading = new(StringComparer.OrdinalIgnoreCase);
@@ -39,11 +53,16 @@ internal static class Unlocker
     private static FieldInfo _cmSaleMapField;
     private static FieldInfo _cmUnavailableField;
     private static FieldInfo _cmOwnedIdsField;
+    private static FieldInfo _cmDisplayItemsField;
+    private static FieldInfo _cmDisplayHeroesField;
+    private static FieldInfo _cmCollectionItemIdsField;
+    private static MethodInfo _cmCompleteCollectionItemMethod;
     private static MethodInfo _cmRebuildEquippedMethod;
     private static MethodInfo _cmLoadItemAsyncMethod;
     private static MethodInfo _cmGetCollectibleItemIdMethod;
     private static FieldInfo _saleItemAssetDataField;
     private static PropertyInfo _saleItemAssetDataProp;
+    private static FieldInfo _skinEditActiveGoField;
 
     private static readonly string[] Hero8SoAddressablesKeys =
     {
@@ -151,6 +170,7 @@ internal static class Unlocker
 
         // 藏品 / 皮肤 / 装扮 / 英雄所有权白名单判定（去除与 NoSteam 重复项和已不存在类型，严格跳过 out/ref 参数方法）
         var returnTrueHook = AccessTools.Method(typeof(Unlocker), nameof(ReturnTrue));
+        var returnTrueUnlessBlockedCollectibleHook = AccessTools.Method(typeof(Unlocker), nameof(ReturnTrueUnlessBlockedCollectiblePrefix));
         var ownsHeroEnumHook = AccessTools.Method(typeof(Unlocker), nameof(OwnsPlayableHeroByEnumPrefix));
         var ownsHeroStringHook = AccessTools.Method(typeof(Unlocker), nameof(OwnsPlayableHeroByStringPrefix));
         var ownsHeroFallbackHook = AccessTools.Method(typeof(Unlocker), nameof(OwnsPlayableHeroPrefix));
@@ -207,7 +227,12 @@ internal static class Unlocker
 
                 if (!isOwnershipCheck) continue;
 
-                if (patcher.TryPatchMethod(m, prefix: returnTrueHook, optional: true, label: $"{t.Name}.{n}"))
+                ParameterInfo[] ownParams = m.GetParameters();
+                MethodInfo selectedOwnHook = (ownParams.Length > 0 && ownParams[0].ParameterType == typeof(string))
+                    ? returnTrueUnlessBlockedCollectibleHook
+                    : returnTrueHook;
+
+                if (patcher.TryPatchMethod(m, prefix: selectedOwnHook, optional: true, label: $"{t.Name}.{n}"))
                 {
                     patched++;
                 }
@@ -249,12 +274,78 @@ internal static class Unlocker
         _cmSaleMapField = AccessTools.Field(cmType, "_guidSaleItemMap");
         _cmUnavailableField = AccessTools.Field(cmType, "_unavailableItemIds");
         _cmOwnedIdsField = AccessTools.Field(cmType, "_ownedItemIds");
+        _cmDisplayItemsField = AccessTools.Field(cmType, "_displayItems");
+        _cmDisplayHeroesField = AccessTools.Field(cmType, "_displayHeroes");
+        _cmCollectionItemIdsField = AccessTools.Field(cmType, "_collectionItemIds");
+        _cmCompleteCollectionItemMethod = AccessTools.Method(cmType, "CompleteCollectionItem", new[] { typeof(string) });
         _cmRebuildEquippedMethod = AccessTools.Method(cmType, "RebuildEquippedCards");
         _cmLoadItemAsyncMethod = AccessTools.Method(cmType, "LoadCollectionItemAsync", new[] { typeof(string), typeof(CancellationToken) });
         _cmGetCollectibleItemIdMethod = AccessTools.Method(cmType, "GetCollectibleItemId", new[] { typeof(string) });
         // 原版 BazaarSaleItem.AssetData 为结构体字段（非 Property），保留 Property 兼容回退
         _saleItemAssetDataField = AccessTools.Field(typeof(BazaarSaleItem), "AssetData");
         _saleItemAssetDataProp = AccessTools.Property(typeof(BazaarSaleItem), "AssetData");
+        _skinEditActiveGoField = AccessTools.Field(typeof(SkinEditComponent), "_activeGameObject");
+
+        // 问题 #4 防线 1：在 PrepareDisplayItems 阶段将非可穿戴内部形态皮肤（如 Karnok Beast Form / Skin_KAR_01_Creature）
+        // 标记为不可用并从展示列表剔除，使其不会出现在藏品列表、不会触发预加载、不会被随机配装抽中，且不破坏 RefreshCollectionIfChanged 的 _ownedItemIds 集合比对。
+        if (patcher.TryPatch(
+                cmType,
+                "PrepareDisplayItems",
+                Type.EmptyTypes,
+                postfix: AccessTools.Method(typeof(Unlocker), nameof(PrepareDisplayItemsPostfix)),
+                optional: true,
+                label: "CollectionManager.PrepareDisplayItems"))
+        {
+            count++;
+        }
+
+        // 问题 #4 防线 2：在藏品落入 _heroSkins / _guidSaleItemMap 前二次校验资产结构，拦截任何运行时发现的异常形态皮肤
+        if (patcher.TryPatch(
+                cmType,
+                "AddCollectibleToCollection",
+                new[] { typeof(BazaarSaleItem) },
+                prefix: AccessTools.Method(typeof(Unlocker), nameof(AddCollectibleToCollectionPrefix)),
+                optional: true,
+                label: "CollectionManager.AddCollectibleToCollection"))
+        {
+            count++;
+        }
+
+        // 问题 #4 防线 3：清洗本地/历史遗留 HeroLoadout 与 CollectionLoadout 中已误穿的异常皮肤，自动回退默认皮肤
+        if (patcher.TryPatch(
+                cmType,
+                "SanitizeHeroLoadout",
+                new[] { typeof(BazaarHeroLoadout) },
+                postfix: AccessTools.Method(typeof(Unlocker), nameof(SanitizeHeroLoadoutPostfix)),
+                optional: true,
+                label: "CollectionManager.SanitizeHeroLoadout"))
+        {
+            count++;
+        }
+
+        if (patcher.TryPatch(
+                cmType,
+                "SanitizeLoadout",
+                new[] { typeof(BazaarCollectionLoadout).MakeByRefType() },
+                postfix: AccessTools.Method(typeof(Unlocker), nameof(SanitizeLoadoutPostfix)),
+                optional: true,
+                label: "CollectionManager.SanitizeLoadout"))
+        {
+            count++;
+        }
+
+        // 问题 #4 末级视觉安全网：若任何外部入口绕过 CollectionManager 直接实例化了未调优模板缩放（pos=(0,0,0), scale=(0.4,0.4,1.0)）
+        // 的 SkinEditComponent（如 Skin_KAR_Creature_01a_SE_P），自动归一到标准场景尺寸与锚点，杜绝遮挡半个屏幕。
+        if (patcher.TryPatch(
+                typeof(SkinEditComponent),
+                "SetPlacement",
+                new[] { typeof(ESkinPlacement) },
+                postfix: AccessTools.Method(typeof(Unlocker), nameof(SkinEditSetPlacementPostfix)),
+                optional: true,
+                label: "SkinEditComponent.SetPlacement"))
+        {
+            count++;
+        }
 
         if (patcher.TryPatch(
                 cmType,
@@ -408,6 +499,7 @@ internal static class Unlocker
     {
         try
         {
+            if (IsNonEquippableHeroSkinId(id)) return;
             if (BazaarLauncherPlugin.LazyLoadCosmetics?.Value != true) return;
             if (IsDeadUnityObj(__instance) || string.IsNullOrWhiteSpace(id) || _cmLoadItemAsyncMethod == null) return;
 
@@ -489,6 +581,258 @@ internal static class Unlocker
         return false;
     }
 
+    internal static bool IsNonEquippableHeroSkinId(string rawId)
+    {
+        if (string.IsNullOrWhiteSpace(rawId)) return false;
+        string normalized = FixGuidNamingSafe(rawId);
+        return !string.IsNullOrEmpty(normalized) && NonEquippableHeroSkinIds.Contains(normalized);
+    }
+
+    /// <summary>
+    /// 触类旁通运行时结构校验（覆盖全英雄 176 套 SkinAssetDataSO 及未来版本新增变身形态）：
+    /// 1) 内部名包含 _Creature 变身形态标记（如 Skin_KAR_01_Creature）；
+    /// 2) animatedPortraitPrefabReference 与 skinEditSkinPrefab 指向同一非空 GUID（全库 176 套皮肤中仅 Karnok Beast Form 符合该内部变身资产特征，普通动态立绘皮肤如 Skin_KAR_04a 使用独立 Portrait_PV Prefab）。
+    /// 注意：战斗内狂暴变身由 PortraitSwapSystem 直接经 AssetLoader 加载，不经过 CollectionManager，因此 100% 不受本拦截影响。
+    /// </summary>
+    internal static bool IsNonEquippableHeroSkinAsset(SkinAssetDataSO skin)
+    {
+        if (skin == null) return false;
+        try
+        {
+            string internalName = skin.InternalName ?? string.Empty;
+            string assetName = skin.name ?? string.Empty;
+            if (IsCreatureFormSkinName(internalName) || IsCreatureFormSkinName(assetName))
+            {
+                return true;
+            }
+
+            var seRef = skin.skinEditSkinPrefab;
+            var animRef = skin.animatedPortraitPrefabReference;
+            if (seRef != null && animRef != null &&
+                seRef.RuntimeKeyIsValid() && animRef.RuntimeKeyIsValid())
+            {
+                string seGuid = seRef.AssetGUID;
+                string animGuid = animRef.AssetGUID;
+                if (!string.IsNullOrWhiteSpace(seGuid) &&
+                    string.Equals(seGuid, animGuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsCreatureFormSkinName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        return name.EndsWith("_Creature", StringComparison.OrdinalIgnoreCase)
+            || name.IndexOf("_Creature_", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static void MarkCollectibleUnavailable(object cm, string id)
+    {
+        if (IsDeadUnityObj(cm) || string.IsNullOrWhiteSpace(id)) return;
+        try
+        {
+            if (_cmUnavailableField?.GetValue(cm) is HashSet<string> unavailableSet)
+            {
+                unavailableSet.Add(id);
+            }
+            if (_cmDisplayItemsField?.GetValue(cm) is IDictionary displayItems && displayItems.Contains(id))
+            {
+                displayItems.Remove(id);
+            }
+            if (_cmDisplayHeroesField?.GetValue(cm) is IDictionary displayHeroes && displayHeroes.Contains(id))
+            {
+                displayHeroes.Remove(id);
+            }
+            _cmCompleteCollectionItemMethod?.Invoke(cm, new object[] { id });
+        }
+        catch { }
+    }
+
+    private static void PrepareDisplayItemsPostfix(object __instance)
+    {
+        try
+        {
+            if (IsDeadUnityObj(__instance)) return;
+            var ids = _cmCollectionItemIdsField?.GetValue(__instance) as string[];
+            if (ids == null || ids.Length == 0) return;
+
+            for (int i = 0; i < ids.Length; i++)
+            {
+                string id = ids[i];
+                if (IsNonEquippableHeroSkinId(id))
+                {
+                    MarkCollectibleUnavailable(__instance, id);
+                    LogHeroSkinFallbackOnce(
+                        $"hide_display:{id}",
+                        $"[Unlocker] 已从藏品展示与随机配装池隐藏非可穿戴变身皮肤: id={id}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[Unlocker] PrepareDisplayItemsPostfix 异常已隔离: " + ex.Message);
+        }
+    }
+
+    private static object GetSaleItemAssetData(BazaarSaleItem saleItem)
+    {
+        try
+        {
+            return (_saleItemAssetDataField ?? AccessTools.Field(typeof(BazaarSaleItem), "AssetData"))?.GetValue(saleItem)
+                ?? (_saleItemAssetDataProp ?? AccessTools.Property(typeof(BazaarSaleItem), "AssetData"))?.GetValue(saleItem, null);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool AddCollectibleToCollectionPrefix(object __instance, BazaarSaleItem __0)
+    {
+        try
+        {
+            if (IsDeadUnityObj(__instance)) return true;
+
+            string id = __0.CollectionItemID;
+            bool isBlockedById = IsNonEquippableHeroSkinId(id);
+            SkinAssetDataSO skinAsset = GetSaleItemAssetData(__0) as SkinAssetDataSO;
+            bool isBlockedByAsset = skinAsset != null && IsNonEquippableHeroSkinAsset(skinAsset);
+
+            if (!isBlockedById && !isBlockedByAsset)
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                MarkCollectibleUnavailable(__instance, id);
+            }
+
+            LogHeroSkinFallbackOnce(
+                $"block_add:{id ?? skinAsset?.InternalName ?? "unknown"}",
+                $"[Unlocker] 已拦截非可穿戴变身皮肤入库藏品列表: id={id}, asset={skinAsset?.InternalName ?? skinAsset?.name}");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[Unlocker] AddCollectibleToCollectionPrefix 异常已隔离: " + ex.Message);
+            return true;
+        }
+    }
+
+    private static void SanitizeHeroLoadoutPostfix(BazaarHeroLoadout __0)
+    {
+        try
+        {
+            if (__0 == null || string.IsNullOrWhiteSpace(__0.heroSkinId)) return;
+            if (IsNonEquippableHeroSkinId(__0.heroSkinId))
+            {
+                string badId = __0.heroSkinId;
+                __0.heroSkinId = string.Empty;
+                LogHeroSkinFallbackOnce(
+                    $"sanitize_hero_loadout:{__0.heroId}:{badId}",
+                    $"[Unlocker] 已自动清洗英雄 {__0.heroId} 配装中的非可穿戴变身皮肤 ({badId})，回退默认皮肤");
+            }
+        }
+        catch { }
+    }
+
+    private static void SanitizeLoadoutPostfix(ref BazaarCollectionLoadout __0)
+    {
+        try
+        {
+            if (__0?.heroSkinIds == null || __0.heroSkinIds.Length == 0) return;
+            for (int i = 0; i < __0.heroSkinIds.Length; i++)
+            {
+                string rawId = __0.heroSkinIds[i];
+                if (IsNonEquippableHeroSkinId(rawId))
+                {
+                    __0.heroSkinIds[i] = string.Empty;
+                    LogHeroSkinFallbackOnce(
+                        $"sanitize_collection_loadout:{rawId}",
+                        $"[Unlocker] 已自动清洗 CollectionLoadout 中的非可穿戴变身皮肤 ({rawId})");
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void SkinEditSetPlacementPostfix(SkinEditComponent __instance, ESkinPlacement __0)
+    {
+        try
+        {
+            if (IsDeadUnityObj(__instance)) return;
+            if (__0 == ESkinPlacement.PurchaseScreen) return;
+
+            var activeGo = _skinEditActiveGoField?.GetValue(__instance) as GameObject;
+            if (activeGo == null) return;
+
+            Transform activeTr = activeGo.transform;
+            int childCount = activeTr.childCount;
+            if (childCount <= 0) return;
+
+            for (int i = 0; i < childCount; i++)
+            {
+                Transform child = activeTr.GetChild(i);
+                if (child == null) continue;
+                Vector3 lp = child.localPosition;
+                Vector3 ls = child.localScale;
+                if (__0 == ESkinPlacement.CareersScreen)
+                {
+                    if (__instance.name != null &&
+                        __instance.name.IndexOf("Creature", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        Mathf.Abs(ls.x - 0.004f) < 0.0005f &&
+                        Mathf.Abs(ls.y - 0.004f) < 0.0005f)
+                    {
+                        child.localScale = new Vector3(0.001f, 0.001f, 0.268f);
+                    }
+                    continue;
+                }
+                // 精确命中未调优模板默认值：pos=(0,0,0) 且 scale=(0.4, 0.4, 1.0)（全库 176 套皮肤中 0 套正常皮肤符合，100% 精准零误伤）
+                bool isUnconfiguredTemplate =
+                    Mathf.Abs(lp.x) < 0.001f && Mathf.Abs(lp.y) < 0.001f && Mathf.Abs(lp.z) < 0.001f &&
+                    Mathf.Abs(Mathf.Abs(ls.x) - 0.4f) < 0.005f &&
+                    Mathf.Abs(ls.y - 0.4f) < 0.005f &&
+                    Mathf.Abs(ls.z - 1.0f) < 0.005f;
+                if (!isUnconfiguredTemplate) continue;
+
+                switch (__0)
+                {
+                    case ESkinPlacement.MainMenu:
+                        child.localPosition = new Vector3(-0.03f, -3.53f, 0f);
+                        child.localScale = new Vector3(0.171f, 0.171f, 0.428f);
+                        break;
+                    case ESkinPlacement.CollectionsScreen:
+                        child.localPosition = new Vector3(-2.35f, -4.32f, 0f);
+                        child.localScale = new Vector3(0.191f, 0.191f, 0.479f);
+                        break;
+                    case ESkinPlacement.EndOfDayScreen:
+                        child.localPosition = new Vector3(-2.46f, -4.45f, 0f);
+                        child.localScale = new Vector3(-0.198f, 0.198f, 0.496f);
+                        break;
+                    case ESkinPlacement.EndOfGameScreen:
+                        child.localPosition = new Vector3(-6.17f, -4.48f, 0f);
+                        child.localScale = new Vector3(-0.163f, 0.163f, 0.408f);
+                        break;
+                    case ESkinPlacement.PvpScreen:
+                        child.localPosition = new Vector3(-4.49f, -6.19f, 0f);
+                        child.localScale = new Vector3(-0.237f, 0.237f, 0.593f);
+                        break;
+                }
+
+                LogHeroSkinFallbackOnce(
+                    $"skinedit_clamp:{__instance.name}:{__0}",
+                    $"[Unlocker] SkinEditComponent({__instance.name}) 在 {__0} 检测到未调优超大模板缩放(0.4,0.4,1.0)@原点，已自动归一标准比例");
+            }
+        }
+        catch { }
+    }
+
     private static async Task<SkinAssetDataSO> SafeGetEquippedHeroSkinAsync(CollectionManager cm, EHero hero)
     {
         try
@@ -500,8 +844,16 @@ internal static class Unlocker
                 return SafeGetDefaultHeroSkin(cm, hero);
             }
 
+            if (IsNonEquippableHeroSkinId(heroLoadout.heroSkinId))
+            {
+                LogHeroSkinFallbackOnce(
+                    $"blocked_equipped:{hero}:{heroLoadout.heroSkinId}",
+                    $"[Unlocker] GetEquippedHeroSkin({hero}) 拦截非可穿戴变身皮肤 ({heroLoadout.heroSkinId})，已回退默认皮肤");
+                return SafeGetDefaultHeroSkin(cm, hero);
+            }
+
             string collectibleItemId = ResolveCollectibleItemIdSafe(cm, heroLoadout.heroSkinId);
-            if (string.IsNullOrWhiteSpace(collectibleItemId))
+            if (string.IsNullOrWhiteSpace(collectibleItemId) || IsNonEquippableHeroSkinId(collectibleItemId))
             {
                 return SafeGetDefaultHeroSkin(cm, hero);
             }
@@ -537,9 +889,16 @@ internal static class Unlocker
             {
                 string rawId = loadout.heroSkinIds[i];
                 if (string.IsNullOrWhiteSpace(rawId)) continue;
+                if (IsNonEquippableHeroSkinId(rawId))
+                {
+                    LogHeroSkinFallbackOnce(
+                        $"blocked_loadout:{hero}:{rawId}",
+                        $"[Unlocker] 对手/Loadout 皮肤命中非可穿戴变身皮肤 ({rawId})，已安全回退默认皮肤: hero={hero}");
+                    continue;
+                }
 
                 string collectibleItemId = ResolveCollectibleItemIdSafe(cm, rawId);
-                if (string.IsNullOrWhiteSpace(collectibleItemId)) continue;
+                if (string.IsNullOrWhiteSpace(collectibleItemId) || IsNonEquippableHeroSkinId(collectibleItemId)) continue;
 
                 SkinAssetDataSO loaded = await SafeLoadHeroSkinAssetAsync(cm, hero, collectibleItemId, preferCollectionHandles: true);
                 if (loaded != null)
@@ -565,8 +924,14 @@ internal static class Unlocker
         try
         {
             if (IsDeadUnityObj(cm)) return null;
-            if (string.IsNullOrWhiteSpace(assetId))
+            if (string.IsNullOrWhiteSpace(assetId) || IsNonEquippableHeroSkinId(assetId))
             {
+                if (!string.IsNullOrWhiteSpace(assetId))
+                {
+                    LogHeroSkinFallbackOnce(
+                        $"blocked_asset:{hero}:{assetId}",
+                        $"[Unlocker] GetHeroSkinByAssetId({hero}, {assetId}) 拦截非可穿戴变身皮肤，已回退默认皮肤");
+                }
                 return SafeGetDefaultHeroSkin(cm, hero);
             }
 
@@ -589,12 +954,26 @@ internal static class Unlocker
         if (IsDeadUnityObj(cm) || string.IsNullOrWhiteSpace(rawAddress)) return null;
 
         string normalized = FixGuidNamingSafe(rawAddress);
+        if (IsNonEquippableHeroSkinId(rawAddress) || IsNonEquippableHeroSkinId(normalized))
+        {
+            LogHeroSkinFallbackOnce(
+                $"blocked_load:{hero}:{normalized}",
+                $"[Unlocker] 拒绝将非可穿戴变身皮肤作为常规英雄皮肤加载，回退默认皮肤: hero={hero}, key={rawAddress}");
+            return null;
+        }
 
         try
         {
             // 1) 优先命中已驻留的 _guidSaleItemMap（零 Addressables 开销且受 _collectionHandles 持有）
             if (TryGetCachedHeroSkinFromSaleMap(cm, rawAddress, normalized, out SkinAssetDataSO mapSkin))
             {
+                if (IsNonEquippableHeroSkinAsset(mapSkin))
+                {
+                    LogHeroSkinFallbackOnce(
+                        $"blocked_asset_map:{hero}:{normalized}",
+                        $"[Unlocker] 检测到缓存皮肤 {mapSkin.InternalName ?? mapSkin.name} 为非可穿戴内部变身形态，已回退默认皮肤");
+                    return null;
+                }
                 return mapSkin.hero == hero ? mapSkin : null;
             }
 
@@ -607,6 +986,7 @@ internal static class Unlocker
                 {
                     if (pinned.IsValid() && pinned.IsDone && pinned.Status == AsyncOperationStatus.Succeeded && pinned.Result != null)
                     {
+                        if (IsNonEquippableHeroSkinAsset(pinned.Result)) return null;
                         return pinned.Result.hero == hero ? pinned.Result : null;
                     }
                     if (staleKeyRaw)
@@ -621,6 +1001,7 @@ internal static class Unlocker
                 {
                     if (pinnedNorm.IsValid() && pinnedNorm.IsDone && pinnedNorm.Status == AsyncOperationStatus.Succeeded && pinnedNorm.Result != null)
                     {
+                        if (IsNonEquippableHeroSkinAsset(pinnedNorm.Result)) return null;
                         return pinnedNorm.Result.hero == hero ? pinnedNorm.Result : null;
                     }
                     if (staleKeyNorm)
@@ -654,6 +1035,13 @@ internal static class Unlocker
                 if (IsDeadUnityObj(cm)) return null;
                 if (asset is SkinAssetDataSO ownedSkin && ownedSkin != null)
                 {
+                    if (IsNonEquippableHeroSkinAsset(ownedSkin))
+                    {
+                        LogHeroSkinFallbackOnce(
+                            $"blocked_asset_owned:{hero}:{normalized}",
+                            $"[Unlocker] 检测到已拥有皮肤 {ownedSkin.InternalName ?? ownedSkin.name} 为非可穿戴变身形态，已回退默认皮肤");
+                        return null;
+                    }
                     return ownedSkin.hero == hero ? ownedSkin : null;
                 }
                 if (asset != null)
@@ -680,8 +1068,14 @@ internal static class Unlocker
                 return null;
             }
 
-            if (loaded.hero != hero)
+            if (loaded.hero != hero || IsNonEquippableHeroSkinAsset(loaded))
             {
+                if (IsNonEquippableHeroSkinAsset(loaded))
+                {
+                    LogHeroSkinFallbackOnce(
+                        $"blocked_asset_addr:{hero}:{loadKey}",
+                        $"[Unlocker] 检测到对手/远端皮肤 {loaded.InternalName ?? loaded.name} 为非可穿戴变身形态，已回退默认皮肤");
+                }
                 SafeReleaseTypedHandle(handle);
                 return null;
             }
@@ -1465,6 +1859,17 @@ internal static class Unlocker
         {
             return true;
         }
+    }
+
+    private static bool ReturnTrueUnlessBlockedCollectiblePrefix(string __0, ref bool __result)
+    {
+        if (IsNonEquippableHeroSkinId(__0))
+        {
+            __result = false;
+            return false;
+        }
+        __result = true;
+        return false;
     }
 
     private static bool ReturnTrue(ref bool __result)

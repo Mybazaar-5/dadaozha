@@ -825,7 +825,7 @@ public sealed class AuditWave4CoreP2Tests
     {
         var repo = Repo.Value;
         var player = CreatePlayer("p1", HeroNames.Vanessa, 500);
-        var itemA = CreateCustomItem("p225_a", "ItemA", attrs: new() { ["DamageAmount"] = 10, ["Custom_0"] = 10 });
+        var itemA = CreateCustomItem("p225_a", "ItemA", attrs: new() { ["DamageAmount"] = 10, ["ShieldApplyAmount"] = 0, ["Custom_0"] = 10 });
         var itemB = CreateCustomItem("p225_b", "ItemB", attrs: new() { ["DamageAmount"] = 10, ["Custom_0"] = 30 });
         player.Hand.TryPlaceOrShift(itemA, 0);
         player.Hand.TryPlaceOrShift(itemB, 1);

@@ -46,11 +46,15 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _itemCtrlMoveBackMethod;
     private static FieldInfo _cmdIsProcessingField;
 
-    // P1-42：祭坛呈现原生 CleanUp + 1.8s 看门狗、DialogOpen/EnableMovement 兜底复位及 Animator PlayableGraph 竞态延后句柄
+    // P1-42 + Bug 2：祭坛呈现原生 CleanUp + 1.8s 看门狗、DialogOpen/EnableMovement 兜底复位、
+    // 过期清理锁自动解封（2.2s）、_encounterAssetDataSO 归属 GUID 校验与上半区域系统性防遮挡句柄
     private const int PresentationCleanUpWatchdogMs = 1800;
+    private const float CleaningUpPresentationMaxAgeSec = 2.2f;
     private static PropertyInfo _bspCleanupCompleteProp;
     private static PropertyInfo _bmDialogOpenProp;
     private static MethodInfo _bmRequestDialogCloseMethod;
+    private static MethodInfo _bmHasPresFeatureMethod;
+    private static object _boardTransitionFeatureValue;
     private static FieldInfo _cardCtrlAnimatorField;
     private static PropertyInfo _cardCtrlAnimatorProp;
     private static PropertyInfo _animatorRuntimeControllerProp;
@@ -58,8 +62,26 @@ internal static partial class CompatAuditPatch
     private static PropertyInfo _popupMgrIsAnyPopupOpenProp;
     private static PropertyInfo _popupMgrIsSettingsOpenProp;
     private static MethodInfo _servicesGetMethod;
-    private static readonly HashSet<int> _cleaningUpPresentationIds = new();
+    private static readonly Dictionary<int, float> _cleaningUpPresentationSince = new();
     private static int _uiRefreshGeneration;
+    private static int _encounterSoLoadGen;
+    private static Guid _loadedEncounterSoGuid;
+    private static int _upperAreaWatchdogSeq;
+    private static readonly HashSet<Component> _livePickerControllers = new();
+    private static readonly object _upperAreaTrackLock = new();
+    private static WeakReference<object> _cachedLevelUpVisualCtrlRef;
+    private static FieldInfo _lvlVisMainObjectField;
+    private static FieldInfo _lvlVisHealthBarObjectField;
+    private static MethodInfo _lvlVisResetMethod;
+    private static FieldInfo _epmcVfxRootField;
+    private static FieldInfo _epmcPlayableField;
+    private static FieldInfo _tiEncounterPickerModelField;
+    private static FieldInfo _tiAltEncounterPickerModelField;
+    private static MethodInfo _bbmHideButtonsMethod;
+    private static PropertyInfo _sotSingletonInstanceProp;
+    private static PropertyInfo _sotIsInTransitionProp;
+    private static FieldInfo _sotSceneRootField;
+    private static MethodInfo _sotHideScreenImmediateMethod;
 
     // P1-13：祭坛升级视觉品阶一致性校验句柄（ItemVisualsController.currentTier vs CardData.Tier）
     private static string _lastPedestalUpgradedCardId;
@@ -294,9 +316,14 @@ internal static partial class CompatAuditPatch
                     if (featParams.Length == 1 && featParams[0].ParameterType.IsEnum)
                     {
                         _pedestalFeatureValues.Clear();
+                        _boardTransitionFeatureValue = null;
                         foreach (var enumVal in Enum.GetValues(featParams[0].ParameterType))
                         {
                             string enumName = enumVal?.ToString() ?? "";
+                            if (string.Equals(enumName, "BoardTransition", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _boardTransitionFeatureValue = enumVal;
+                            }
                             if (enumName.IndexOf("Pedestal", StringComparison.OrdinalIgnoreCase) >= 0
                                 || enumName.IndexOf("Enchant", StringComparison.OrdinalIgnoreCase) >= 0
                                 || enumName.IndexOf("Upgrade", StringComparison.OrdinalIgnoreCase) >= 0
@@ -377,6 +404,8 @@ internal static partial class CompatAuditPatch
             if (bmType != null)
             {
                 _bmShouldLoadPresMethod = AccessTools.Method(bmType, "ShouldLoadBoardStatePresentation", Type.EmptyTypes);
+                _bmHasPresFeatureMethod = AccessTools.Method(bmType, "HasPresentationFeature");
+                _bmTryLoadCurrentEncounterSoMethod = AccessTools.Method(bmType, "TryLoadCurrentEncounterSO", Type.EmptyTypes);
                 _bmRemovePresMethod = AccessTools.Method(bmType, "RemoveBoardStatePresentation", Type.EmptyTypes);
                 _bmInvalidateLoadRequestsMethod = AccessTools.Method(bmType, "InvalidateBoardStatePresentationLoadRequests", Type.EmptyTypes);
                 _bmBoardStatePresProp = bmType.GetProperty("BoardStatePresentation", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -486,6 +515,27 @@ internal static partial class CompatAuditPatch
                     _pedestalHintsPatchedCount++;
                 }
 
+                // Bug 2：BoardManager.TryLoadCurrentEncounterSO 异步加载代次与归属 GUID 校验，杜绝前序祭坛 SO 慢回调覆写战斗/选项态
+                if (_bmTryLoadCurrentEncounterSoMethod != null && patcher.TryPatchMethod(
+                    _bmTryLoadCurrentEncounterSoMethod,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(TryLoadCurrentEncounterSoPrefix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(TryLoadCurrentEncounterSoPostfix)),
+                    optional: true,
+                    label: "BoardManager.TryLoadCurrentEncounterSO"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
+
+                // Bug 2：ShouldLoadBoardStatePresentation 硬守卫，禁止非呈现态或过期祭坛 SO 放行加载（同步终止在途实例化）
+                if (_bmShouldLoadPresMethod != null && patcher.TryPatchMethod(
+                    _bmShouldLoadPresMethod,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(ShouldLoadBoardStatePresentationPostfix)),
+                    optional: true,
+                    label: "BoardManager.ShouldLoadBoardStatePresentation"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
+
                 // 问题 3：祭坛预制体不含 NeedBoardButtons 导致 HideBoardButtons 强制隐藏退出键；无合法可附魔/可作用卡且 CanExit==true 时补显退出键防软锁
                 var hideBoardButtons = AccessTools.Method(bmType, "HideBoardButtons", Type.EmptyTypes);
                 if (hideBoardButtons != null && patcher.TryPatchMethod(
@@ -497,6 +547,22 @@ internal static partial class CompatAuditPatch
                     _pedestalHintsPatchedCount++;
                 }
             }
+
+            // Bug 2（触类旁通）：ClearBoardTriggerComponent.Show 补盲（加载中 IsBoardStatePresentationLoading==true 时原版漏取消）
+            var clearBoardType = GameInspector.FindTypeSafe(
+                "TheBazaar.SequenceFramework.VisualSequences.ClearBoardTriggerComponent",
+                "ClearBoardTriggerComponent");
+            var clearBoardShow = clearBoardType == null ? null : AccessTools.Method(clearBoardType, "Show", Type.EmptyTypes);
+            if (clearBoardShow != null && patcher.TryPatchMethod(
+                clearBoardShow,
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(ClearBoardTriggerShowPresentationGuardPrefix)),
+                optional: true,
+                label: "ClearBoardTriggerComponent.Show.PresentationLoadingGuard"))
+            {
+                _pedestalHintsPatchedCount++;
+            }
+
+            PatchUpperAreaOverlayGuards(patcher);
 
             // P2-32：缓存 Data.CurrentEncounterId（属性）并补丁 AppState.SetState(ERunState)，在 PedestalState.cs:66 清空后写回链式下一跳 ID
             var dataType = GameInspector.FindTypeSafe("TheBazaar.Data");
@@ -930,6 +996,10 @@ internal static partial class CompatAuditPatch
                 ReconcilePedestalUpgradedItemVisuals(_lastPedestalUpgradedCardId, "BoardManager.OnStateChanged:LeavePedestal", scanAllPlayerItems: true);
             }
 
+            bool isHardNonPres = IsHardNonPresentationStateName(curStateName) || IsHardNonPresentationRunState();
+            bool isCombatEntry = curStateName is "CombatState" or "PVPCombatState" or "ReplayState";
+            bool isLootEntry = curStateName == "LootState";
+
             if ((wasPedestal || _wasInAnyPedestal || _pedestalVerifyNonPedestalExit) && !nowPedestalContext)
             {
                 _wasInAnyPedestal = false;
@@ -937,54 +1007,65 @@ internal static partial class CompatAuditPatch
                 {
                     RecoverPendingPedestalCommit("BoardManager.OnStateChanged:LeavePedestal");
                 }
-                // V13.2 修复问题 #4（根因 2）：PedestalState.OnGameSimMessage 移除了 GameSimEventStateTransitioned，
+                // V13.2 + Bug 2：PedestalState.OnGameSimMessage 移除了 GameSimEventStateTransitioned，
                 // 导致 GameSimHandler 不会调用 TryLoadCurrentEncounterSO()，BoardManager._encounterAssetDataSO 会残留指向旧基座资产！
-                // 离开基座或无当前遭遇 ID 时立即置空 _encounterAssetDataSO，杜绝旧附魔/升级台被后续事件二次加载！
-                if (!HasActiveCurrentEncounterId())
+                // 离开基座进入非呈现态/Loot/无遭遇 ID 或 SO 归属 GUID 失配时立即置空 _encounterAssetDataSO 并作废加载请求！
+                if (!HasActiveCurrentEncounterId() || isHardNonPres || isLootEntry
+                    || IsEncounterAssetSoMismatchedWithCurrentEncounter(__instance)
+                    || HasCurrentEncounterAssetPedestalFeature(__instance))
                 {
-                    ClearStaleBoardManagerEncounterAssetSo(__instance);
+                    ClearStaleBoardManagerEncounterAssetSo(__instance, "OnStateChanged:LeavePedestal");
                 }
-                // P0-02：离开祭坛切入其他态时兜底清扫孤儿 3D 祭坛对象并确保退出升级预览高光
+                // P0-02 + Bug 2：进入战斗/回放态采取强制同步清理（零帧遮挡），其余态走安全清理 + 孤儿清扫
                 ExitAllUpgradePreviewsSafely();
-                CleanupStalePedestalBoardPresentation(__instance, "OnStateChanged", forceImmediate: false, allowWhileInPedestalState: false);
+                CleanupStalePedestalBoardPresentation(__instance, "OnStateChanged:" + curStateName, forceImmediate: isCombatEntry, allowWhileInPedestalState: false);
                 var keepOnLeave = GetBoardStatePresentationObj(__instance);
                 SweepOrphanPedestalPresentationsInScene(
-                    keepOnLeave != null && !IsTrackedOrPedestalPresentation(keepOnLeave) ? keepOnLeave : null,
+                    !isHardNonPres && keepOnLeave != null && !IsTrackedOrPedestalPresentation(keepOnLeave) ? keepOnLeave : null,
                     forceBypassThrottle: true);
                 SweepOrphanPedestalChildrenUnderOpponentAnchor(__instance);
             }
-            else if (curStateName is "EncounterState" or "ChoiceState" or "CombatState" or "PVPCombatState" or "LootState")
+            else if (curStateName is "EncounterState" or "ChoiceState" or "TournamentPvpChoiceState"
+                or "CombatState" or "PVPCombatState" or "ReplayState" or "LootState"
+                or "LevelUpState" or "EndRunVictoryState" or "EndRunDefeatState")
             {
-                // P0-02：进入非祭坛态时仅当本局曾进过祭坛或存在已登记呈现对象才执行兜底清扫，常规 Choice <-> Encounter 零全表扫描
+                // Bug 2（触类旁通）：补齐 LevelUpState / ReplayState / TournamentPvpChoiceState / EndRun* 全量非祭坛态守护
                 if (!nowPedestalContext)
                 {
                     if (_anyUpgradePreviewEntered)
                     {
                         ExitAllUpgradePreviewsSafely();
                     }
-                    if (!HasActiveCurrentEncounterId())
+                    if (!HasActiveCurrentEncounterId() || isHardNonPres
+                        || IsEncounterAssetSoMismatchedWithCurrentEncounter(__instance)
+                        || HasCurrentEncounterAssetPedestalFeature(__instance))
                     {
-                        ClearStaleBoardManagerEncounterAssetSo(__instance);
+                        ClearStaleBoardManagerEncounterAssetSo(__instance, "OnStateChanged:" + curStateName);
                     }
                     var curPres = GetBoardStatePresentationObj(__instance);
-                    bool needCleanup = _everEnteredPedestalInRun || curPres != null || HasAnyLiveBoardPresentations();
+                    bool isLoading = _bmIsBoardStatePresLoadingProp?.GetValue(__instance) is bool lb && lb;
+                    bool needCleanup = _everEnteredPedestalInRun || curPres != null || isLoading || HasAnyLiveBoardPresentations();
                     if (needCleanup)
                     {
-                        if (curPres != null && (IsTrackedOrPedestalPresentation(curPres) || curStateName is "ChoiceState" or "CombatState" or "PVPCombatState" or "LootState"))
+                        bool shouldCleanCur = curPres != null && (IsTrackedOrPedestalPresentation(curPres) || isHardNonPres || isLootEntry);
+                        if (shouldCleanCur || (isLoading && (isHardNonPres || isLootEntry)))
                         {
-                            CleanupStalePedestalBoardPresentation(__instance, "OnStateChanged:" + curStateName, forceImmediate: false, allowWhileInPedestalState: false);
+                            CleanupStalePedestalBoardPresentation(__instance, "OnStateChanged:" + curStateName, forceImmediate: isCombatEntry, allowWhileInPedestalState: false);
                         }
                         var keepPres = GetBoardStatePresentationObj(__instance);
                         SweepOrphanPedestalPresentationsInScene(
-                            keepPres != null && !IsTrackedOrPedestalPresentation(keepPres) ? keepPres : null,
-                            forceBypassThrottle: false);
-                        if (_everEnteredPedestalInRun)
+                            !isHardNonPres && keepPres != null && !IsTrackedOrPedestalPresentation(keepPres) ? keepPres : null,
+                            forceBypassThrottle: isCombatEntry || isHardNonPres);
+                        if (_everEnteredPedestalInRun || isCombatEntry || isLootEntry)
                         {
                             SweepOrphanPedestalChildrenUnderOpponentAnchor(__instance);
                         }
                     }
                 }
             }
+
+            // Bug 2（上半区域系统性体检）：切态时联动清理残留升级横幅、PvP 匹配遮罩、战斗态旧商户按钮，并预约地图沙尘卡滞看门狗
+            EnforceUpperAreaHygieneOnStateChanged(__instance, curStateName);
         }
         catch (Exception ex)
         {
@@ -1035,7 +1116,7 @@ internal static partial class CompatAuditPatch
                     _liveBoardPresentations.Remove(comp);
                     _pedestalPresentationIds.Remove(id);
                     _forceCleanedPresentationIds.Remove(id);
-                    _cleaningUpPresentationIds.Remove(id);
+                    _cleaningUpPresentationSince.Remove(id);
                     if (_lastPedestalPresentationId == id)
                     {
                         _lastPedestalPresentationId = 0;
@@ -1062,9 +1143,18 @@ internal static partial class CompatAuditPatch
     private static bool IsPresentationCleaningUp(int instanceId)
     {
         if (instanceId == 0) return false;
+        float now = Time.unscaledTime;
         lock (_pedestalPresLock)
         {
-            return _cleaningUpPresentationIds.Contains(instanceId);
+            if (!_cleaningUpPresentationSince.TryGetValue(instanceId, out float since))
+                return false;
+            // Bug 2：防止 RemoveBoardStatePresentation 取消/早退导致清理锁永生，超过 2.2s 自动失效
+            if (now - since > CleaningUpPresentationMaxAgeSec)
+            {
+                _cleaningUpPresentationSince.Remove(instanceId);
+                return false;
+            }
+            return true;
         }
     }
 
@@ -1072,10 +1162,11 @@ internal static partial class CompatAuditPatch
     {
         if (presObj is not Component comp || comp == null) return;
         int id = comp.GetInstanceID();
+        float now = Time.unscaledTime;
         lock (_pedestalPresLock)
         {
-            if (_cleaningUpPresentationIds.Count > 128) _cleaningUpPresentationIds.Clear();
-            _cleaningUpPresentationIds.Add(id);
+            if (_cleaningUpPresentationSince.Count > 128) _cleaningUpPresentationSince.Clear();
+            _cleaningUpPresentationSince[id] = now;
         }
     }
 
@@ -1085,7 +1176,7 @@ internal static partial class CompatAuditPatch
         int id = comp.GetInstanceID();
         lock (_pedestalPresLock)
         {
-            _cleaningUpPresentationIds.Remove(id);
+            _cleaningUpPresentationSince.Remove(id);
         }
     }
 
@@ -1320,19 +1411,41 @@ internal static partial class CompatAuditPatch
             // P0-02：捕获加载前的原 BoardStatePresentation 局部引用，防止 LoadBoardStatePresentation 内 await CleanUp() 并发覆写漏毁旧 3D 祭坛
             __state = GetBoardStatePresentationObj(__instance);
 
-            // V13.2 修复问题 #4：无激活遭遇 ID（例如刚退出附魔/升级台回到 ChoiceState）时，立即清掉陈旧 _encounterAssetDataSO
-            // 与残留 BoardStatePresentation，阻止把上一跳的附魔/升级台再次加载到中间 3 格！
-            if (!HasActiveCurrentEncounterId())
+            // V13.2 + Bug 2：
+            // 1) 无激活遭遇 ID（如退出祭坛回到 Choice/LevelUp）；
+            // 2) 当前处于硬性非呈现态（Combat/PVPCombat/Replay/Choice/LevelUp/EndRun*）；
+            // 3) _encounterAssetDataSO 归属 GUID 与当前 Data.CurrentEncounterId 失配（含 SelectEncounterCommand 乐观写入窗口与 PedestalState 剥离切态包残留）；
+            // 4) 非祭坛态却挂载了含 PedestalCollection 特征的旧基座资产（如进野怪战/Loot/商店前残留升级台 SO）；
+            // 以上任一命中时立即清掉陈旧 _encounterAssetDataSO、作废在途加载请求（含 IsBoardStatePresentationLoading==true 并发场景）、
+            // 回收旧 BoardStatePresentation 并短路，彻底杜绝升级/附魔台被重新实例化到战斗或选项画面中央！
+            bool inHardNonPres = IsHardNonPresentationState(out string nonPresState);
+            bool inPedestalCtx = IsInPedestalContext();
+            bool noEncounter = !HasActiveCurrentEncounterId();
+            bool staleSoMismatch = IsEncounterAssetSoMismatchedWithCurrentEncounter(__instance);
+            bool stalePedestalSoOutsidePedestal = !inPedestalCtx && HasCurrentEncounterAssetPedestalFeature(__instance);
+
+            if (noEncounter || inHardNonPres || staleSoMismatch || stalePedestalSoOutsidePedestal)
             {
-                ClearStaleBoardManagerEncounterAssetSo(__instance);
+                ClearStaleBoardManagerEncounterAssetSo(__instance,
+                    $"LoadBoardStatePresentationPrefix(noEnc={noEncounter},nonPres={nonPresState},mismatch={staleSoMismatch},pedOut={stalePedestalSoOutsidePedestal})");
+                InvalidatePresentationLoads(__instance);
+
                 var curPres = __state;
                 bool isLoading = _bmIsBoardStatePresLoadingProp?.GetValue(__instance) is bool b && b;
+                bool forceImmediate = inHardNonPres && IsCombatOrReplayState();
                 if (curPres != null || isLoading)
                 {
-                    CleanupStalePedestalBoardPresentation(__instance, "LoadBoardStatePresentationPrefix:NoEncounter", forceImmediate: false, allowWhileInPedestalState: false);
+                    CleanupStalePedestalBoardPresentation(__instance,
+                        "LoadBoardStatePresentationPrefix:" + (string.IsNullOrEmpty(nonPresState) ? "StaleOrNoEncounter" : nonPresState),
+                        forceImmediate: forceImmediate,
+                        allowWhileInPedestalState: false);
                 }
                 SweepOrphanPedestalPresentationsInScene(null, forceBypassThrottle: true);
                 SweepOrphanPedestalChildrenUnderOpponentAnchor(__instance);
+                if (!inPedestalCtx)
+                {
+                    ExitAllUpgradePreviewsSafely();
+                }
                 __state = null;
                 __result = Task.CompletedTask;
                 return false;
@@ -1413,11 +1526,28 @@ internal static partial class CompatAuditPatch
                     }
                     else
                     {
-                        // P0-02：同步恢复/切换至非祭坛态后，兜底清理一切残留孤儿 3D 祭坛并执行 ExitUpgradePreview()
-                        CleanupStalePedestalBoardPresentation(boardManager, sourceTag, forceImmediate: false, allowWhileInPedestalState: false);
+                        bool inHardNonPres = IsHardNonPresentationState(out _);
+                        bool inCombatOrReplay = IsCombatOrReplayState();
+                        if (!HasActiveCurrentEncounterId() || inHardNonPres
+                            || IsEncounterAssetSoMismatchedWithCurrentEncounter(boardManager)
+                            || HasCurrentEncounterAssetPedestalFeature(boardManager))
+                        {
+                            ClearStaleBoardManagerEncounterAssetSo(boardManager, sourceTag);
+                        }
+                        else if (string.Equals(sourceTag, "ReconcilePresentationAfterStateSync", StringComparison.Ordinal)
+                            && HasActiveCurrentEncounterId()
+                            && _bmEncounterAssetSoField?.GetValue(boardManager) == null
+                            && _bmTryLoadCurrentEncounterSoMethod != null)
+                        {
+                            // 重连/状态同步进入有效 Encounter 且尚未加载 SO 时补载当前遭遇 SO
+                            _ = _bmTryLoadCurrentEncounterSoMethod.Invoke(boardManager, null) as Task;
+                        }
+
+                        // P0-02 + Bug 2：同步恢复/切换至非祭坛态后，兜底清理一切残留孤儿 3D 祭坛并执行 ExitUpgradePreview()
+                        CleanupStalePedestalBoardPresentation(boardManager, sourceTag, forceImmediate: inCombatOrReplay, allowWhileInPedestalState: false);
                         var keepPres = GetBoardStatePresentationObj(boardManager);
                         SweepOrphanPedestalPresentationsInScene(
-                            keepPres != null && !IsTrackedOrPedestalPresentation(keepPres) ? keepPres : null,
+                            !inHardNonPres && keepPres != null && !IsTrackedOrPedestalPresentation(keepPres) ? keepPres : null,
                             forceBypassThrottle: true);
                         SweepOrphanPedestalChildrenUnderOpponentAnchor(boardManager);
                         ExitAllUpgradePreviewsSafely();
@@ -1566,14 +1696,17 @@ internal static partial class CompatAuditPatch
 
             var curPres = GetBoardStatePresentationObj(boardManager);
             bool isLoading = _bmIsBoardStatePresLoadingProp?.GetValue(boardManager) is bool b && b;
-            bool shouldLoad = _bmShouldLoadPresMethod != null
+            bool inHardNonPres = !inPedestalCtx && IsHardNonPresentationState(out _);
+            bool shouldLoad = !inHardNonPres
+                && _bmShouldLoadPresMethod != null
                 && _bmShouldLoadPresMethod.Invoke(boardManager, null) is bool sl && sl;
 
             bool isPedestalPres = curPres != null
                 && (IsTrackedOrPedestalPresentation(curPres) || IsForceCleanedPresentation(curPres));
 
-            // 二层保险：切换到非基座状态后，若新遭遇模板无独立中央 Presentation（如葵仙子等商店），任何尚未销毁的旧 BoardStatePresentation 均按陈旧卷轴回收
-            bool staleUnreplacedPres = !inPedestalCtx && curPres != null && !shouldLoad && _pedestalVerifyNonPedestalExit;
+            // 二层保险：切换到非基座状态后，若新遭遇模板无独立中央 Presentation（如葵仙子等商店）或处于硬性非呈现态（战斗/选卡/升级），
+            // 任何尚未销毁的旧 BoardStatePresentation 均按陈旧卷轴回收
+            bool staleUnreplacedPres = !inPedestalCtx && curPres != null && (!shouldLoad && (_pedestalVerifyNonPedestalExit || inHardNonPres));
 
             // 若当前已合法进入带独立呈现的后续非基座奇遇，且当前持有的是新呈现而非基座卷轴，仅清扫场景孤立基座实例，不破坏当前正常加载
             if (!inPedestalCtx && shouldLoad && !forceImmediate && !isPedestalPres)
@@ -1584,7 +1717,7 @@ internal static partial class CompatAuditPatch
                 return;
             }
 
-            if (!forceImmediate && !isPedestalPres && !staleUnreplacedPres && !(_pendingPedestalExitAbort && !shouldLoad))
+            if (!forceImmediate && !isPedestalPres && !staleUnreplacedPres && !inHardNonPres && !(_pendingPedestalExitAbort && !shouldLoad))
             {
                 if (!inPedestalCtx && curPres == null && !isLoading)
                 {
@@ -1595,11 +1728,12 @@ internal static partial class CompatAuditPatch
             }
 
             // 若退出基座时资源仍在异步加载且暂未实例化出展示对象，保留中止标志以便异步回调后兜底收尾
-            _pendingPedestalExitAbort = forceImmediate && curPres == null && isLoading;
+            _pendingPedestalExitAbort = (forceImmediate || inHardNonPres) && curPres == null && isLoading;
 
             if (curPres != null || isLoading)
             {
-                // P1-42：若当前呈现仍活跃且非强制同步路径，优先委托原生 RemoveBoardStatePresentation()（由 1.8s 看门狗护航）优雅退出，绝不同帧强拆蓝图
+                // P1-42：若当前呈现仍活跃且非强制同步路径（非进战急清），优先委托原生 RemoveBoardStatePresentation()（由 1.8s 看门狗护航）优雅退出；
+                // 并挂载 ContinueWith 保证无论成功/取消/异常均必定解绑 _cleaningUpPresentationSince，彻底杜绝清理锁泄漏。
                 int curPresId = curPres is Component presComp && presComp != null ? presComp.GetInstanceID() : 0;
                 bool curPresActive = curPres is Component activeComp && activeComp != null && activeComp.gameObject != null && activeComp.gameObject.activeInHierarchy;
                 if (!forceImmediate && curPres != null && curPresActive && _bmRemovePresMethod != null)
@@ -1607,7 +1741,24 @@ internal static partial class CompatAuditPatch
                     if (!IsPresentationCleaningUp(curPresId))
                     {
                         MarkPresentationCleaningUp(curPres);
-                        _ = _bmRemovePresMethod.Invoke(boardManager, null) as Task;
+                        Task removeTask = null;
+                        try
+                        {
+                            removeTask = _bmRemovePresMethod.Invoke(boardManager, null) as Task;
+                        }
+                        catch
+                        {
+                            UnmarkPresentationCleaningUp(curPres);
+                        }
+                        if (removeTask == null || removeTask.IsCompleted)
+                        {
+                            UnmarkPresentationCleaningUp(curPres);
+                        }
+                        else
+                        {
+                            var presRef = curPres;
+                            _ = removeTask.ContinueWith(_ => UnmarkPresentationCleaningUp(presRef), TaskScheduler.Default);
+                        }
                         BazaarLauncherPlugin.Log?.LogInfo(
                             $"CompatAuditPatch[P1-42]: triggered graceful RemoveBoardStatePresentation via {reason} (presId={curPresId})");
                     }
@@ -1616,16 +1767,9 @@ internal static partial class CompatAuditPatch
                 }
 
                 // 仅当新奇遇不加载或正在移除旧基座呈现时才作废加载请求，避免误伤新奇遇正在发起的异步加载
-                if (!shouldLoad || isPedestalPres || staleUnreplacedPres || forceImmediate)
+                if (!shouldLoad || isPedestalPres || staleUnreplacedPres || inHardNonPres || forceImmediate)
                 {
-                    if (_bmInvalidateLoadRequestsMethod != null)
-                    {
-                        _bmInvalidateLoadRequestsMethod.Invoke(boardManager, null);
-                    }
-                    else
-                    {
-                        BumpBoardStatePresentationLoadVersion(boardManager);
-                    }
+                    InvalidatePresentationLoads(boardManager);
                     _bmPresRefField?.SetValue(boardManager, null);
                     _bmIsBoardStatePresLoadingProp?.SetValue(boardManager, false);
                 }
@@ -1640,7 +1784,7 @@ internal static partial class CompatAuditPatch
                 {
                     int cnt = Interlocked.Increment(ref _pedestalPresentationCleanedCount);
                     BazaarLauncherPlugin.Log?.LogInfo(
-                        $"CompatAuditPatch: recycled stale pedestal presentation via {reason} (hasPres={curPres != null}, wasLoading={isLoading}, allowInPedestal={allowWhileInPedestalState}, count={cnt})");
+                        $"CompatAuditPatch: recycled stale pedestal presentation via {reason} (hasPres={curPres != null}, wasLoading={isLoading}, allowInPedestal={allowWhileInPedestalState}, force={forceImmediate}, count={cnt})");
                 }
             }
 
@@ -1679,7 +1823,15 @@ internal static partial class CompatAuditPatch
             _liveBoardPresentations.Clear();
             _pedestalPresentationIds.Clear();
             _forceCleanedPresentationIds.Clear();
-            _cleaningUpPresentationIds.Clear();
+            _cleaningUpPresentationSince.Clear();
+        }
+        _loadedEncounterSoGuid = Guid.Empty;
+        Interlocked.Increment(ref _encounterSoLoadGen);
+        Interlocked.Increment(ref _upperAreaWatchdogSeq);
+        lock (_upperAreaTrackLock)
+        {
+            _livePickerControllers.Clear();
+            _cachedLevelUpVisualCtrlRef = null;
         }
         ResetPendingPedestalCommitTracking();
         _hasLastRecoveredPedestalCardId = false;
@@ -2024,7 +2176,10 @@ internal static partial class CompatAuditPatch
                 }
             }
 
-            if (!hasTrackedPedestals && !forceBypassThrottle && !_everEnteredPedestalInRun)
+            bool inHardNonPres = IsHardNonPresentationState(out _);
+            bool inCombatOrReplay = IsCombatOrReplayState();
+
+            if (!hasTrackedPedestals && !forceBypassThrottle && !_everEnteredPedestalInRun && !inHardNonPres)
             {
                 _liveBoardPresScratch.Clear();
                 return;
@@ -2052,12 +2207,17 @@ internal static partial class CompatAuditPatch
                 if (id == 0) continue;
                 if (keepId != 0 && id == keepId) continue;
 
-                // P1-42：正在走原生 CleanUp() + 1.8s 看门狗优雅退出的实例不提前强拆
-                if (IsPresentationCleaningUp(id)) continue;
+                // 保护切板过场正在运行的 BoardTransition 临时呈现，但切板结束后的残留照常清扫
+                bool isBoardTransPres = HasBoardTransitionFeature(comp);
+                if (isBoardTransitioning && isBoardTransPres) continue;
+
+                // P1-42：非进战急清下，正在走原生 CleanUp() + 1.8s 看门狗优雅退出的实例不提前强拆
+                if (!inCombatOrReplay && IsPresentationCleaningUp(id)) continue;
 
                 bool isTracked = IsTrackedPedestalPresentationId(id);
                 bool hasPedestalFeat = !inPedestalCtx && HasPedestalFeature(comp);
-                if (isTracked || (forceBypassThrottle && hasPedestalFeat))
+                bool staleInNonPres = !inPedestalCtx && inHardNonPres && (!isBoardTransPres || !isBoardTransitioning);
+                if (isTracked || staleInNonPres || (forceBypassThrottle && hasPedestalFeat))
                 {
                     if (ShortCircuitAndDestroyPresentation(comp))
                     {
@@ -2093,14 +2253,720 @@ internal static partial class CompatAuditPatch
         return GameInspector.GetDataCurrentEncounterIdGuid() != Guid.Empty;
     }
 
-    private static void ClearStaleBoardManagerEncounterAssetSo(object boardManager)
+    private static void ClearStaleBoardManagerEncounterAssetSo(object boardManager, string reason = null)
     {
         if (boardManager == null || _bmEncounterAssetSoField == null) return;
         try
         {
+            _loadedEncounterSoGuid = Guid.Empty;
             if (_bmEncounterAssetSoField.GetValue(boardManager) != null)
             {
                 _bmEncounterAssetSoField.SetValue(boardManager, null);
+                int cnt = Interlocked.Increment(ref _staleEncounterSoClearedCount);
+                if (cnt == 1 || cnt <= 5 || cnt % 20 == 0)
+                {
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"CompatAuditPatch[Bug2]: 已清空陈旧 BoardManager._encounterAssetDataSO (reason={reason ?? "?"}, count={cnt})");
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void InvalidatePresentationLoads(object boardManager)
+    {
+        if (boardManager == null) return;
+        try
+        {
+            if (_bmInvalidateLoadRequestsMethod != null)
+            {
+                _bmInvalidateLoadRequestsMethod.Invoke(boardManager, null);
+            }
+            else
+            {
+                BumpBoardStatePresentationLoadVersion(boardManager);
+            }
+        }
+        catch { }
+    }
+
+    private static bool IsHardNonPresentationStateName(string appStateName)
+    {
+        return appStateName is "CombatState"
+            or "PVPCombatState"
+            or "ReplayState"
+            or "ChoiceState"
+            or "TournamentPvpChoiceState"
+            or "LevelUpState"
+            or "EndRunVictoryState"
+            or "EndRunDefeatState";
+    }
+
+    private static bool IsHardNonPresentationRunState()
+    {
+        var dataState = GameInspector.GetDataCurrentState();
+        if (GameInspector.GetMember(dataState, "StateName") is ERunState rs)
+        {
+            return rs is ERunState.Combat
+                or ERunState.PVPCombat
+                or ERunState.Choice
+                or ERunState.TournamentPvpChoice
+                or ERunState.TournamentWaitingRoom
+                or ERunState.LevelUp
+                or ERunState.EndRunVictory
+                or ERunState.EndRunDefeat
+                or ERunState.Shutdown;
+        }
+        return false;
+    }
+
+    private static bool IsHardNonPresentationState(out string stateName)
+    {
+        var appState = GameInspector.GetCurrentAppState();
+        stateName = appState?.GetType().Name ?? "";
+        if (IsHardNonPresentationStateName(stateName))
+            return true;
+        if (IsHardNonPresentationRunState())
+        {
+            var dataState = GameInspector.GetDataCurrentState();
+            stateName = GameInspector.GetMember(dataState, "StateName")?.ToString() ?? stateName;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsCombatOrReplayState()
+    {
+        var appState = GameInspector.GetCurrentAppState();
+        string appName = appState?.GetType().Name ?? "";
+        if (appName is "CombatState" or "PVPCombatState" or "ReplayState")
+            return true;
+        var dataState = GameInspector.GetDataCurrentState();
+        return GameInspector.GetMember(dataState, "StateName") is ERunState rs
+            && (rs == ERunState.Combat || rs == ERunState.PVPCombat);
+    }
+
+    private static bool HasBoardTransitionFeature(object presObj)
+    {
+        if (presObj == null || (presObj is UnityEngine.Object uo && uo == null)) return false;
+        try
+        {
+            if (_bspHasFeatureMethod != null && _boardTransitionFeatureValue != null)
+            {
+                return _bspHasFeatureMethod.Invoke(presObj, new[] { _boardTransitionFeatureValue }) is bool hasFeat && hasFeat;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool HasCurrentEncounterAssetPedestalFeature(object boardManager)
+    {
+        if (boardManager == null || _bmHasPresFeatureMethod == null || _pedestalFeatureValues.Count == 0)
+            return false;
+        try
+        {
+            if (_bmEncounterAssetSoField?.GetValue(boardManager) == null)
+                return false;
+            for (int i = 0; i < _pedestalFeatureValues.Count; i++)
+            {
+                if (_bmHasPresFeatureMethod.Invoke(boardManager, new[] { _pedestalFeatureValues[i] }) is bool hasFeat && hasFeat)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsEncounterAssetSoMismatchedWithCurrentEncounter(object boardManager)
+    {
+        if (boardManager == null || _bmEncounterAssetSoField == null) return false;
+        try
+        {
+            var curSo = _bmEncounterAssetSoField.GetValue(boardManager);
+            if (curSo == null || (curSo is UnityEngine.Object suo && suo == null))
+                return false;
+
+            Guid curEncGuid = GameInspector.GetDataCurrentEncounterIdGuid();
+            if (curEncGuid == Guid.Empty)
+                return true;
+
+            if (_loadedEncounterSoGuid != Guid.Empty && _loadedEncounterSoGuid != curEncGuid)
+                return true;
+
+            // 若当前 Encounter 模板类型本身为 CombatEncounter/PvpEncounter，绝不允许加载祭坛或残留 SO
+            var cardTpl = GameInspector.GetDataCardById(curEncGuid);
+            if (cardTpl != null && GameInspector.GetMember(cardTpl, "Type") is ECardType ct
+                && (ct == ECardType.CombatEncounter || ct == ECardType.PvpEncounter))
+            {
+                return HasCurrentEncounterAssetPedestalFeature(boardManager);
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static void TryLoadCurrentEncounterSoPrefix(object __instance, out (int Gen, Guid ExpectedGuid) __state)
+    {
+        int gen = Interlocked.Increment(ref _encounterSoLoadGen);
+        Guid curGuid = GameInspector.GetDataCurrentEncounterIdGuid();
+        __state = (gen, curGuid);
+        _loadedEncounterSoGuid = Guid.Empty;
+        try
+        {
+            if (curGuid == Guid.Empty || IsHardNonPresentationState(out _))
+            {
+                InvalidatePresentationLoads(__instance);
+            }
+        }
+        catch { }
+    }
+
+    private static void TryLoadCurrentEncounterSoPostfix(object __instance, (int Gen, Guid ExpectedGuid) __state, ref Task __result)
+    {
+        try
+        {
+            if (__instance == null || (__instance is UnityEngine.Object uo && uo == null)) return;
+            if (__result == null || __result.IsCompleted)
+            {
+                ValidateLoadedEncounterSoOnMain(__instance, __state.Gen, __state.ExpectedGuid);
+                return;
+            }
+            __result = WrapTryLoadCurrentEncounterSoTask(__result, __instance, __state.Gen, __state.ExpectedGuid);
+        }
+        catch { }
+    }
+
+    private static async Task WrapTryLoadCurrentEncounterSoTask(Task inner, object boardManager, int gen, Guid expectedGuid)
+    {
+        try
+        {
+            await inner;
+        }
+        finally
+        {
+            PostToMainThread(() => ValidateLoadedEncounterSoOnMain(boardManager, gen, expectedGuid));
+        }
+    }
+
+    private static void ValidateLoadedEncounterSoOnMain(object boardManager, int gen, Guid expectedGuid)
+    {
+        try
+        {
+            if (boardManager == null || (boardManager is UnityEngine.Object uo && uo == null) || _bmEncounterAssetSoField == null)
+                return;
+
+            var curSo = _bmEncounterAssetSoField.GetValue(boardManager);
+            if (curSo == null || (curSo is UnityEngine.Object suo && suo == null))
+            {
+                if (gen == Volatile.Read(ref _encounterSoLoadGen))
+                    _loadedEncounterSoGuid = Guid.Empty;
+                return;
+            }
+
+            Guid nowGuid = GameInspector.GetDataCurrentEncounterIdGuid();
+            bool superseded = gen != Volatile.Read(ref _encounterSoLoadGen);
+            bool guidChanged = expectedGuid == Guid.Empty || nowGuid != expectedGuid;
+            bool forbidden = IsHardNonPresentationState(out _) || (!IsInPedestalContext() && HasCurrentEncounterAssetPedestalFeature(boardManager));
+
+            if (superseded || guidChanged || forbidden)
+            {
+                ClearStaleBoardManagerEncounterAssetSo(boardManager,
+                    $"TryLoadCurrentEncounterSO:StaleCallback(superseded={superseded},guidChanged={guidChanged},forbidden={forbidden})");
+                InvalidatePresentationLoads(boardManager);
+                return;
+            }
+
+            _loadedEncounterSoGuid = expectedGuid;
+        }
+        catch { }
+    }
+
+    private static void ShouldLoadBoardStatePresentationPostfix(object __instance, ref bool __result)
+    {
+        if (!__result || __instance == null) return;
+        try
+        {
+            if (IsHardNonPresentationState(out _)
+                || IsEncounterAssetSoMismatchedWithCurrentEncounter(__instance)
+                || (!IsInPedestalContext() && HasCurrentEncounterAssetPedestalFeature(__instance)))
+            {
+                __result = false;
+            }
+        }
+        catch { }
+    }
+
+    private static void ClearBoardTriggerShowPresentationGuardPrefix()
+    {
+        try
+        {
+            // Bug 2（触类旁通）：原版 ClearBoardTriggerComponent.Show 仅检查 BoardStatePresentation != null，
+            // 若在途加载尚未落地（IsBoardStatePresentationLoading == true && BoardStatePresentation == null）会漏掉取消，导致稍后旧祭坛冒出！
+            var bm = GameInspector.GetBoardManagerCached();
+            if (!IsUnityObjectAlive(bm)) return;
+            bool isLoading = _bmIsBoardStatePresLoadingProp?.GetValue(bm) is bool lb && lb;
+            var curPres = GetBoardStatePresentationObj(bm);
+            if (isLoading && curPres == null && !IsInPedestalContext())
+            {
+                InvalidatePresentationLoads(bm);
+                _bmPresRefField?.SetValue(bm, null);
+                if (!HasActiveCurrentEncounterId() || IsHardNonPresentationState(out _) || HasCurrentEncounterAssetPedestalFeature(bm))
+                {
+                    ClearStaleBoardManagerEncounterAssetSo(bm, "ClearBoardTriggerComponent.Show:LoadingGuard");
+                }
+            }
+        }
+        catch { }
+    }
+
+    // ── Bug 2 触类旁通：屏幕上半区域遮挡物系统性自愈（地图沙尘 / 升级横幅 / PvP 遮罩 / 战斗态旧商户按钮 / 进战自动收包）──
+
+    private static void PatchUpperAreaOverlayGuards(SafeHarmonyPatcher patcher)
+    {
+        try
+        {
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+            var pickerType = GameInspector.FindTypeSafe("TheBazaar.UI.EncounterPicker.EncounterPickerMapController", "EncounterPickerMapController");
+            if (pickerType != null)
+            {
+                _epmcVfxRootField = pickerType.GetField("vfxRoot", anyInst);
+                _epmcPlayableField = pickerType.GetField("playable", anyInst);
+
+                var showM = AccessTools.Method(pickerType, "Show", Type.EmptyTypes);
+                if (showM != null && patcher.TryPatchMethod(
+                    showM,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EncounterPickerTrackPostfix)),
+                    optional: true,
+                    label: "UpperArea.EncounterPickerMapController.Show"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
+
+                var destroyM = AccessTools.Method(pickerType, "OnDestroy", Type.EmptyTypes);
+                if (destroyM != null && patcher.TryPatchMethod(
+                    destroyM,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EncounterPickerOnDestroyPostfix)),
+                    optional: true,
+                    label: "UpperArea.EncounterPickerMapController.OnDestroy"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
+            }
+
+            var lvlType = GameInspector.FindTypeSafe("TheBazaar.LevelUpVisualController", "LevelUpVisualController");
+            if (lvlType != null)
+            {
+                _lvlVisMainObjectField = lvlType.GetField("MainLevelUpObject", anyInst);
+                _lvlVisHealthBarObjectField = lvlType.GetField("HealthBarLevelUpObject", anyInst);
+                _lvlVisResetMethod = AccessTools.Method(lvlType, "ResetLevelUpVisuals", Type.EmptyTypes);
+
+                var startM = AccessTools.Method(lvlType, "Start", Type.EmptyTypes);
+                if (startM != null && patcher.TryPatchMethod(
+                    startM,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LevelUpVisualTrackPostfix)),
+                    optional: true,
+                    label: "UpperArea.LevelUpVisualController.Start"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
+
+                var startLvlM = AccessTools.Method(lvlType, "StartLevelUp", Type.EmptyTypes);
+                if (startLvlM != null && patcher.TryPatchMethod(
+                    startLvlM,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LevelUpVisualTrackPostfix)),
+                    optional: true,
+                    label: "UpperArea.LevelUpVisualController.StartLevelUp.Track"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
+            }
+
+            var tiType = GameInspector.FindTypeSafe("TheBazaar.SequenceFramework.VisualSequences.TransitionInComponent", "TransitionInComponent");
+            if (tiType != null)
+            {
+                _tiEncounterPickerModelField = tiType.GetField("_encounterPickerDataModel", anyInst);
+                _tiAltEncounterPickerModelField = tiType.GetField("_alternateEncounterPickerDataModel", anyInst);
+            }
+
+            var sotType = GameInspector.FindTypeSafe("SearchOpponentTransition", "TheBazaar.SearchOpponentTransition");
+            if (sotType != null)
+            {
+                _sotSingletonInstanceProp = sotType.GetProperty("Instance", anyStatic | BindingFlags.FlattenHierarchy);
+                _sotIsInTransitionProp = sotType.GetProperty("IsInTransition", anyStatic);
+                _sotSceneRootField = sotType.GetField("_sceneRoot", anyInst);
+                _sotHideScreenImmediateMethod = AccessTools.Method(sotType, "HideScreenImmediate", Type.EmptyTypes);
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.PatchUpperAreaOverlayGuards: " + ex.Message);
+        }
+    }
+
+    private static void EncounterPickerTrackPostfix(object __instance)
+    {
+        if (__instance is not Component comp || comp == null) return;
+        lock (_upperAreaTrackLock)
+        {
+            if (_livePickerControllers.Count > 16) _livePickerControllers.Clear();
+            _livePickerControllers.Add(comp);
+        }
+    }
+
+    private static void EncounterPickerOnDestroyPostfix(object __instance)
+    {
+        if (__instance is not Component comp) return;
+        lock (_upperAreaTrackLock)
+        {
+            _livePickerControllers.Remove(comp);
+        }
+    }
+
+    private static void LevelUpVisualTrackPostfix(object __instance)
+    {
+        if (!IsUnityObjectAlive(__instance)) return;
+        lock (_upperAreaTrackLock)
+        {
+            _cachedLevelUpVisualCtrlRef = new WeakReference<object>(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Bug 2：进入战斗（CombatState / PVPCombatState.OnEnter）零帧强制清场：
+    /// 1) 立即清掉陈旧 _encounterAssetDataSO、作废在途加载、强制销毁任何残余升级/附魔祭坛与孤儿对象；
+    /// 2) 若玩家开着背包进战，平滑收起背包避免储物箱托盘盖住敌方战区；
+    /// 3) 隐藏残留商户按钮（绝不误关 defaultCombatBoardButtons）、残留升级横幅、非 PvP 的搜索对手遮罩，并预约地图沙尘卡滞复核。
+    /// </summary>
+    internal static void ForceCleanupUpperAreaForCombatOnMain(string reason, bool isPvp)
+    {
+        try
+        {
+            var bm = GameInspector.GetBoardManagerCached();
+            if (IsUnityObjectAlive(bm))
+            {
+                ClearStaleBoardManagerEncounterAssetSo(bm, reason);
+                InvalidatePresentationLoads(bm);
+                CleanupStalePedestalBoardPresentation(bm, reason, forceImmediate: true, allowWhileInPedestalState: false);
+                SweepOrphanPedestalPresentationsInScene(null, forceBypassThrottle: true);
+                SweepOrphanPedestalChildrenUnderOpponentAnchor(bm);
+                ExitAllUpgradePreviewsSafely();
+                HideDefaultMerchantButtonsSafely(bm);
+                TryCloseOpenStorageOnCombatEnter(bm, reason);
+            }
+            else
+            {
+                SweepOrphanPedestalPresentationsInScene(null, forceBypassThrottle: true);
+            }
+
+            HideStaleLevelUpVisualsIfOutsideLevelUp(reason);
+            if (!isPvp)
+            {
+                HideStaleSearchOpponentTransitionIfNonPvp(reason);
+            }
+            ScheduleUpperAreaOverlayWatchdog(isPvp ? "PVPCombatState" : "CombatState");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.ForceCleanupUpperAreaForCombatOnMain: " + ex.Message);
+        }
+    }
+
+    private static void EnforceUpperAreaHygieneOnStateChanged(object boardManager, string curStateName)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(curStateName)) return;
+
+            if (curStateName is "CombatState" or "PVPCombatState")
+            {
+                HideDefaultMerchantButtonsSafely(boardManager);
+                TryCloseOpenStorageOnCombatEnter(boardManager, "OnStateChanged:" + curStateName);
+            }
+
+            if (curStateName != "LevelUpState")
+            {
+                HideStaleLevelUpVisualsIfOutsideLevelUp("OnStateChanged:" + curStateName);
+            }
+
+            if (curStateName is "CombatState" or "ChoiceState" or "EncounterState" or "PedestalState" or "LootState" or "LevelUpState")
+            {
+                HideStaleSearchOpponentTransitionIfNonPvp("OnStateChanged:" + curStateName);
+            }
+
+            if (curStateName is "CombatState" or "PVPCombatState" or "PedestalState" or "EncounterState" or "LootState" or "LevelUpState")
+            {
+                ScheduleUpperAreaOverlayWatchdog(curStateName);
+            }
+        }
+        catch { }
+    }
+
+    private static void HideDefaultMerchantButtonsSafely(object boardManager)
+    {
+        if (!IsUnityObjectAlive(boardManager)) return;
+        try
+        {
+            _bmDefaultMerchantButtonsField ??= boardManager.GetType().GetField("defaultMerchantBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(boardManager);
+            if (!IsUnityObjectAlive(merchantButtons)) return;
+            _bbmHideButtonsMethod ??= merchantButtons.GetType().GetMethod("HideButtons", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            _bbmHideButtonsMethod?.Invoke(merchantButtons, null);
+        }
+        catch { }
+    }
+
+    private static void TryCloseOpenStorageOnCombatEnter(object boardManager, string reason)
+    {
+        try
+        {
+            if (!TheBazaar.Data.IsStorageOpen) return;
+            if (boardManager is not BoardManager bm || !IsUnityObjectAlive(bm) || !bm.IsInitialized) return;
+
+            if (bm.StorageMoving)
+            {
+                int waitMs = Math.Max(320, (int)(bm.StorageAnimationTime * 1000f) + 120);
+                _ = Task.Delay(waitMs).ContinueWith(_ =>
+                {
+                    MainThreadDispatcher.Enqueue(() =>
+                    {
+                        if (!IsUnityObjectAlive(bm) || !bm.IsInitialized || !TheBazaar.Data.IsStorageOpen) return;
+                        if (!IsCombatOrReplayState()) return;
+                        CloseStorageFromSystemSafe(bm, "AutoCloseStorageOnCombatDeferred:" + reason);
+                    });
+                }, TaskScheduler.Default);
+            }
+            else
+            {
+                CloseStorageFromSystemSafe(bm, "AutoCloseStorageOnCombat:" + reason);
+            }
+        }
+        catch { }
+    }
+
+    private static void HideStaleLevelUpVisualsIfOutsideLevelUp(string reason)
+    {
+        try
+        {
+            var appState = GameInspector.GetCurrentAppState();
+            if (appState != null && string.Equals(appState.GetType().Name, "LevelUpState", StringComparison.Ordinal))
+                return;
+            var dataState = GameInspector.GetDataCurrentState();
+            if (GameInspector.GetMember(dataState, "StateName") is ERunState rs && rs == ERunState.LevelUp)
+                return;
+
+            object lvlCtrl = null;
+            lock (_upperAreaTrackLock)
+            {
+                if (_cachedLevelUpVisualCtrlRef != null && _cachedLevelUpVisualCtrlRef.TryGetTarget(out var target))
+                {
+                    lvlCtrl = target;
+                }
+            }
+            if (!IsUnityObjectAlive(lvlCtrl)) return;
+
+            var mainGo = _lvlVisMainObjectField?.GetValue(lvlCtrl) as GameObject;
+            var hpGo = _lvlVisHealthBarObjectField?.GetValue(lvlCtrl) as GameObject;
+            bool mainActive = mainGo != null && mainGo.activeInHierarchy;
+            bool hpActive = hpGo != null && hpGo.activeInHierarchy;
+            if (!mainActive && !hpActive) return;
+
+            if (_lvlVisResetMethod != null && _lvlVisResetMethod.DeclaringType.IsInstanceOfType(lvlCtrl))
+            {
+                _lvlVisResetMethod.Invoke(lvlCtrl, null);
+            }
+            if (mainGo != null && mainGo.activeSelf) mainGo.SetActive(false);
+            if (hpGo != null && hpGo.activeSelf) hpGo.SetActive(false);
+
+            int cnt = Interlocked.Increment(ref _upperAreaOverlayRecoveredCount);
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"CompatAuditPatch[UpperArea]: 非升级态检测到残留 LevelUpVisualController 横幅 ({reason}, count={cnt})，已兜底复位隐藏");
+        }
+        catch { }
+    }
+
+    private static void HideStaleSearchOpponentTransitionIfNonPvp(string reason)
+    {
+        try
+        {
+            var appState = GameInspector.GetCurrentAppState();
+            string appName = appState?.GetType().Name ?? "";
+            if (appName is "PVPCombatState" or "TournamentPvpChoiceState") return;
+            var dataState = GameInspector.GetDataCurrentState();
+            if (GameInspector.GetMember(dataState, "StateName") is ERunState rs
+                && (rs == ERunState.PVPCombat || rs == ERunState.TournamentPvpChoice))
+                return;
+
+            if (_sotSingletonInstanceProp == null) return;
+            var sot = _sotSingletonInstanceProp.GetValue(null);
+            if (!IsUnityObjectAlive(sot)) return;
+
+            bool inTrans = _sotIsInTransitionProp?.GetValue(null) is bool b && b;
+            var rootGo = _sotSceneRootField?.GetValue(sot) as GameObject;
+            bool rootActive = rootGo != null && rootGo.activeInHierarchy;
+            if (!inTrans && !rootActive) return;
+
+            _sotHideScreenImmediateMethod?.Invoke(sot, null);
+            int cnt = Interlocked.Increment(ref _upperAreaOverlayRecoveredCount);
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"CompatAuditPatch[UpperArea]: 非 PvP 态检测到残留 SearchOpponentTransition 遮罩 ({reason}, inTrans={inTrans}, rootActive={rootActive}, count={cnt})，已强制 HideScreenImmediate");
+        }
+        catch { }
+    }
+
+    private static void ScheduleUpperAreaOverlayWatchdog(string targetStateName)
+    {
+        try
+        {
+            int seq = Interlocked.Increment(ref _upperAreaWatchdogSeq);
+            _ = Task.Delay(2500).ContinueWith(_ =>
+            {
+                if (Volatile.Read(ref _upperAreaWatchdogSeq) != seq) return;
+                MainThreadDispatcher.Enqueue(() => RunUpperAreaOverlayWatchdogOnMain(seq, targetStateName));
+            }, TaskScheduler.Default);
+        }
+        catch { }
+    }
+
+    private static void RunUpperAreaOverlayWatchdogOnMain(int expectedSeq, string expectedStateName)
+    {
+        try
+        {
+            if (Volatile.Read(ref _upperAreaWatchdogSeq) != expectedSeq) return;
+            if (GameInspector.GetDataRun() == null) return;
+
+            var appState = GameInspector.GetCurrentAppState();
+            string curAppName = appState?.GetType().Name ?? "";
+            if (string.IsNullOrEmpty(curAppName) || curAppName is "ChoiceState" or "TournamentPvpChoiceState" or "StartRunAppState" or "EmptyState")
+                return;
+
+            var bm = GameInspector.GetBoardManagerCached();
+            if (!IsUnityObjectAlive(bm)) return;
+
+            // 1. 复核非呈现态是否仍有漏网祭坛/呈现（覆盖慢异步加载与重连边缘窗口）
+            if (!IsInPedestalContext() && (IsHardNonPresentationState(out _) || curAppName == "LootState"))
+            {
+                var curPres = GetBoardStatePresentationObj(bm);
+                bool hasLive = HasAnyLiveBoardPresentations();
+                if (curPres != null || hasLive)
+                {
+                    bool isCombat = IsCombatOrReplayState();
+                    if (curPres != null && (isCombat || IsTrackedOrPedestalPresentation(curPres)))
+                    {
+                        CleanupStalePedestalBoardPresentation(bm, "UpperAreaWatchdog:" + curAppName, forceImmediate: isCombat, allowWhileInPedestalState: false);
+                    }
+                    SweepOrphanPedestalPresentationsInScene(null, forceBypassThrottle: true);
+                    SweepOrphanPedestalChildrenUnderOpponentAnchor(bm);
+                }
+            }
+
+            // 2. 复核非升级态残留升级横幅、非 PvP 态残留搜索遮罩
+            if (curAppName != "LevelUpState")
+            {
+                HideStaleLevelUpVisualsIfOutsideLevelUp("UpperAreaWatchdog:" + curAppName);
+            }
+            if (curAppName != "PVPCombatState")
+            {
+                HideStaleSearchOpponentTransitionIfNonPvp("UpperAreaWatchdog:" + curAppName);
+            }
+
+            // 3. 复核非选卡态（含 Boss 战 CombatState / Pedestal / Encounter / Loot / LevelUp）卡滞的 EncounterPickerMapController（地图沙尘覆盖上半区且阻断 PickerAnimationComplete）
+            if (IsNewDayTransitionActiveOrPending()) return;
+            if (curAppName == "PVPCombatState" && _sotIsInTransitionProp?.GetValue(null) is bool pvpTrans && pvpTrans)
+                return;
+
+            RecoverStuckEncounterPickerInNonChoiceStateOnMain("UpperAreaWatchdog:" + expectedStateName + "->" + curAppName);
+        }
+        catch { }
+    }
+
+    private static void RecoverStuckEncounterPickerInNonChoiceStateOnMain(string reason)
+    {
+        try
+        {
+            var dataState = GameInspector.GetDataCurrentState();
+            if (GameInspector.GetMember(dataState, "StateName") is ERunState rs
+                && (rs == ERunState.Choice || rs == ERunState.TournamentPvpChoice))
+                return;
+
+            bool stuckStatic = !TheBazaar.UI.EncounterPicker.EncounterPickerMapController.PickerAnimationComplete
+                || TheBazaar.UI.EncounterPicker.EncounterPickerMapController.IsExiting;
+
+            bool recoveredAny = false;
+            List<Component> pickers = null;
+            lock (_upperAreaTrackLock)
+            {
+                if (_livePickerControllers.Count > 0)
+                {
+                    pickers = new List<Component>(_livePickerControllers);
+                }
+            }
+
+            if (pickers != null)
+            {
+                for (int i = 0; i < pickers.Count; i++)
+                {
+                    var p = pickers[i];
+                    if (p == null)
+                    {
+                        lock (_upperAreaTrackLock) { _livePickerControllers.Remove(p); }
+                        continue;
+                    }
+                    var vfxRoot = _epmcVfxRootField?.GetValue(p) as GameObject;
+                    if (vfxRoot != null && vfxRoot.activeInHierarchy)
+                    {
+                        var dirObj = _epmcPlayableField?.GetValue(p);
+                        if (IsUnityObjectAlive(dirObj))
+                        {
+                            try
+                            {
+                                EnsurePlayableDirectorReflectionCached(dirObj.GetType());
+                                _lsuPdStopMethod?.Invoke(dirObj, null);
+                            }
+                            catch { }
+                        }
+                        vfxRoot.SetActive(false);
+                        recoveredAny = true;
+                    }
+                }
+            }
+
+            if (stuckStatic || recoveredAny)
+            {
+                // 复位 PickerAnimationComplete = true, IsExiting = false，解救被阻断的 ProcessPVECombatState / LoadBoardStatePresentation
+                var pickerType = typeof(TheBazaar.UI.EncounterPicker.EncounterPickerMapController);
+                const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                _epmcPickerAnimCompleteProp ??= pickerType.GetProperty("PickerAnimationComplete", anyStatic);
+                _epmcPickerAnimCompleteSetter ??= _epmcPickerAnimCompleteProp?.GetSetMethod(nonPublic: true);
+                _epmcPickerAnimCompleteBackingField ??= pickerType.GetField("<PickerAnimationComplete>k__BackingField", anyStatic);
+                _epmcIsExitingProp ??= pickerType.GetProperty("IsExiting", anyStatic);
+                _epmcIsExitingSetter ??= _epmcIsExitingProp?.GetSetMethod(nonPublic: true);
+                _epmcIsExitingBackingField ??= pickerType.GetField("<IsExiting>k__BackingField", anyStatic);
+
+                if (_epmcPickerAnimCompleteSetter != null) _epmcPickerAnimCompleteSetter.Invoke(null, new object[] { true });
+                else _epmcPickerAnimCompleteBackingField?.SetValue(null, true);
+
+                if (_epmcIsExitingSetter != null) _epmcIsExitingSetter.Invoke(null, new object[] { false });
+                else _epmcIsExitingBackingField?.SetValue(null, false);
+
+                // 同时清洗卡在 SequenceProcessor 中的 _encounterPickerDataModel / _alternateEncounterPickerDataModel
+                if (TheBazaar.Data.TransitionIn is TheBazaar.SequenceFramework.VisualSequences.TransitionInComponent tiComp)
+                {
+                    if (_tiEncounterPickerModelField?.GetValue(tiComp) is TheBazaar.SequenceFramework.NodeSequenceDataModel pm)
+                    {
+                        PurgeSingleZombieModelFromProcessor(pm);
+                    }
+                    if (_tiAltEncounterPickerModelField?.GetValue(tiComp) is TheBazaar.SequenceFramework.NodeSequenceDataModel apm)
+                    {
+                        PurgeSingleZombieModelFromProcessor(apm);
+                    }
+                }
+
+                int cnt = Interlocked.Increment(ref _upperAreaOverlayRecoveredCount);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"CompatAuditPatch[UpperArea]: 非选卡态检测到卡滞 EncounterPickerMapController ({reason}, stuckStatic={stuckStatic}, hidVfx={recoveredAny}, count={cnt})，已隐藏沙尘地图并复位 PickerAnimationComplete=true");
             }
         }
         catch { }

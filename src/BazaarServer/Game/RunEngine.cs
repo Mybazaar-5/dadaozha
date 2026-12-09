@@ -492,6 +492,7 @@ public sealed class RunEngine
         _run.PendingPvpGhost = null;
         _run.CurrentPvpOpponent = null;
         _run.RecentPvpOpponentHeroes.Clear();
+        _run.RecentPvpOpponentBoardIds.Clear();
         _run.SelectionsMadeInCurrentContext = 0;
         _run.CurrentMaxSelections = null;
         _run.BaseRerollCost = null;
@@ -1563,10 +1564,22 @@ public sealed class RunEngine
             };
             if (outcome.Error == null)
             {
-                // D2-P1-04：同包折叠多余 BoardOverridden 事件，确保客户端 .First() 必命中最终目标板
+                // D2-P1-04：同包折叠多余 BoardOverridden 事件，确保客户端 .First() 必命中最终目标板（同步覆盖拆包尾帧）
                 CoalesceBoardOverriddenEvents(outcome.Events, boardIdBeforeCommand);
+                if (outcome.SecondaryGameSimEvents != null && !ReferenceEquals(outcome.SecondaryGameSimEvents, outcome.Events))
+                {
+                    CoalesceBoardOverriddenEvents(outcome.SecondaryGameSimEvents, boardIdBeforeCommand);
+                }
                 // D2-P1-03：空货架状态机硬不变量，确保任意空 Encounter/Loot 货架绝不锁死
                 EnsureEmptyShelfNeverDeadlocks();
+                // 上半区洁净不变量：非遭遇态（Choice / LevelUp）严禁携带残留 CurrentEncounterId / ActiveEncounterCardInstanceId
+                if (!_runEnded && _run.State is ERunState.Choice or ERunState.LevelUp)
+                {
+                    _run.CurrentEncounterId = null;
+                    _run.ParentEncounterTemplateId = null;
+                    _run.ActiveEncounterCardInstanceId = null;
+                    _run.CurrentEncounterCoreCard = null;
+                }
 
                 // P0-14：若本条命令内经 ActivateEncounterCard 内部合成了新顶栏遭遇卡（非货架点选），
                 // 在命令出口处于 Encounter/Pedestal/Loot 态时追加尾部 GameStateSync，由客户端原生对齐顶栏且中央货架 0 幽灵卡。
@@ -2495,6 +2508,9 @@ public sealed class RunEngine
                 continue;
             }
             double baseVal = ci.BaseAttributes.GetValueOrDefault(key, 0);
+            // 防止历史污染存档中的孤立输出量级属性（卡牌模板/附魔/任务均无该输出能力）被永久固化进 PermanentAdd，导致无直伤卡持续挂出假红标伤害
+            if (CardInstance.IsOutputMagnitudeAttribute(key) && !ci.HasNativeOutputAttribute(key))
+                continue;
             if (Math.Abs(av - baseVal) > 1e-6)
                 ci.PermanentAdd[key] = av - baseVal;
         }
@@ -3943,7 +3959,21 @@ public sealed class RunEngine
             int activeStage = Math.Max(1, _run.PendingHextechStage);
 
             var hexOutcome = new Outcome();
-            hexOutcome.Events.AddRange(_shop.DealHextechAugmentOffer(activeStage, isReroll: true));
+            // P1：海克斯免费刷新同普通商店一样保护顶栏 ActiveEncounterCard 不被 ClearShelf() 误删发出 CardDisposed，
+            // 避免刷新后顶栏遭遇头像框变空拱门（且 GameStateSync 无法在 Data.Entities 找回）。
+            var activeEnc = DetachActiveEncounterCardForShelfOp();
+            try
+            {
+                hexOutcome.Events.AddRange(_shop.DealHextechAugmentOffer(activeStage, isReroll: true));
+            }
+            finally
+            {
+                RestoreActiveEncounterCardAfterShelfOp(activeEnc);
+            }
+            if (activeEnc == null && !string.IsNullOrEmpty(_run.CurrentEncounterId))
+            {
+                ActivateEncounterCard(_run.CurrentEncounterId, selectedCard: null, hexOutcome.Events, emitPurchaseIfSelected: false);
+            }
             _run.SetRerollCost(0, hexOutcome.Events, forceEmit: true);
             return hexOutcome;
         }
@@ -4316,8 +4346,13 @@ public sealed class RunEngine
             string? boardBeforePop = _run.CurrentBoardId;
             var restored = _run.SuspendedStates.Pop();
             _run.State = restored.State;
-            _run.CurrentEncounterId = restored.CurrentEncounterId;
-            _run.ParentEncounterTemplateId = restored.ParentEncounterTemplateId;
+            bool restoringNonEncounterChoice = restored.State is ERunState.Choice or ERunState.LevelUp;
+            _run.CurrentEncounterId = restoringNonEncounterChoice ? null : restored.CurrentEncounterId;
+            _run.ParentEncounterTemplateId = restoringNonEncounterChoice ? null : restored.ParentEncounterTemplateId;
+            if (restoringNonEncounterChoice)
+            {
+                _run.ActiveEncounterCardInstanceId = null;
+            }
             _run.CurrentEncounterCoreCard = restored.State is ERunState.Encounter or ERunState.Pedestal && !string.IsNullOrEmpty(restored.CurrentEncounterId)
                 ? CreateEncounterCoreCard(restored.CurrentEncounterId)
                 : null;
@@ -4359,18 +4394,18 @@ public sealed class RunEngine
                 events.Add(new GameSimEventInterruptStateExited(ERunState.LevelUp, true));
             }
 
-            if (!string.IsNullOrEmpty(restored.CurrentEncounterId))
-            {
-                string anchorEncId = ResolvePortraitAnchorEncounterId(restored.CurrentEncounterId);
-                ActivateEncounterCard(anchorEncId, selectedCard: null, events, emitPurchaseIfSelected: false);
-            }
-            else
-            {
-                _run.ParentEncounterTemplateId = null;
-                ActivateEncounterCard(null, selectedCard: null, events, emitPurchaseIfSelected: false);
-            }
+        if (!restoringNonEncounterChoice && !string.IsNullOrEmpty(restored.CurrentEncounterId))
+        {
+            string anchorEncId = ResolvePortraitAnchorEncounterId(restored.CurrentEncounterId);
+            ActivateEncounterCard(anchorEncId, selectedCard: null, events, emitPurchaseIfSelected: false);
+        }
+        else
+        {
+            _run.ParentEncounterTemplateId = null;
+            ActivateEncounterCard(null, selectedCard: null, events, emitPurchaseIfSelected: false);
+        }
 
-            string? transitionEncId = ResolveClientTransitionEncounterId(restored.CurrentEncounterId);
+        string? transitionEncId = restoringNonEncounterChoice ? null : ResolveClientTransitionEncounterId(restored.CurrentEncounterId);
 
             if (restored.State == ERunState.Choice)
             {
@@ -4595,7 +4630,8 @@ public sealed class RunEngine
                         _repo,
                         includeCustomRuleGhosts: _run.IsCustomRuleRun,
                         poolPartition: ghostPartition,
-                        recentOpponentHeroes: _run.RecentPvpOpponentHeroes));
+                        recentOpponentHeroes: _run.RecentPvpOpponentHeroes,
+                        filter: BuildGhostMatchFilter()));
                 _run.PendingPvpGhost = ghost;
                 p2Core = PvpGhostPool.ToPlayerState(ghost, _repo);
                 oppGold = Math.Max(0, p2Core.Gold);
@@ -5251,6 +5287,12 @@ public sealed class RunEngine
         }
         if (isPvp && !IsTournamentRun() && _run.PendingPvpGhost is { } faced)
         {
+            if (!string.IsNullOrWhiteSpace(faced.BoardId))
+            {
+                _run.RecentPvpOpponentBoardIds.Add(faced.BoardId.Trim());
+                if (_run.RecentPvpOpponentBoardIds.Count > 64)
+                    _run.RecentPvpOpponentBoardIds.RemoveRange(0, _run.RecentPvpOpponentBoardIds.Count - 64);
+            }
             if (DeferPostResponsePersistence && _db != null)
             {
                 var dbRef = _db;
@@ -7719,6 +7761,10 @@ public sealed class RunEngine
         if (_run.State == ERunState.LevelUp)
             events.Add(new GameSimEventInterruptStateExited(ERunState.LevelUp, true));
         events.Add(new GameSimEventInterruptStateEntered(ERunState.LevelUp, true));
+        _run.CurrentEncounterId = null;
+        _run.ParentEncounterTemplateId = null;
+        _run.ActiveEncounterCardInstanceId = null;
+        _run.CurrentEncounterCoreCard = null;
         int lvl = ResolveNextPendingLevelUpLevel();
         _run.PendingLevelUps = Math.Max(0, _run.PendingLevelUps - 1);
         _run.SelectionsMadeInCurrentContext = 0;
@@ -9676,13 +9722,26 @@ public sealed class RunEngine
                 if (core != null)
                 {
                     string attrName = attrType.ToString();
-                    bool existsOnCard = entry.Attributes.ContainsKey(attrType)
-                        || core.BaseAttributes.ContainsKey(attrName)
-                        || core.PermanentAdd.ContainsKey(attrName)
-                        || core.HourAdd.ContainsKey(attrName)
-                        || core.DayAdd.ContainsKey(attrName)
-                        || core.AuraAdd.ContainsKey(attrName);
-                    if (!existsOnCard) continue;
+                    bool existsOnCore = core.HasAnyAttributeKey(attrName);
+                    if (!existsOnCore)
+                    {
+                        if (entry.Attributes.ContainsKey(attrType))
+                        {
+                            if (CardInstance.IsOutputMagnitudeAttribute(attrName))
+                            {
+                                // 战后 CoreCard 已无该输出量级属性（如战中临时附魔或光环撤销）：直接移除该键并交由 ToSimCard 下发 Delete，
+                                // 绝不强刷 0 值触发官方 CardGemGroupController 渲染假「0」伤害/护盾/治疗宝石。
+                                entry.Attributes.Remove(attrType);
+                                entry.PendingForceSyncAttributes.Remove(attrType);
+                            }
+                            else
+                            {
+                                entry.Attributes[attrType] = 0;
+                                entry.PendingForceSyncAttributes[attrType] = 0;
+                            }
+                        }
+                        continue;
+                    }
 
                     int restored = attrType == ECardAttributeType.SellPrice
                         ? _run.ResolveAuthoritativeSellPrice(entry, _repo.GameMode.StandardPrices)
@@ -10834,7 +10893,8 @@ public sealed class RunEngine
                     _repo,
                     includeCustomRuleGhosts: _run.IsCustomRuleRun,
                     poolPartition: ghostPartition,
-                    recentOpponentHeroes: _run.RecentPvpOpponentHeroes);
+                    recentOpponentHeroes: _run.RecentPvpOpponentHeroes,
+                    filter: BuildGhostMatchFilter());
             }
             catch (Exception ex)
             {
@@ -12128,6 +12188,8 @@ public sealed class RunEngine
                 ? new List<string>(heroLoadout.CardSkinIds)
                 : acc.OpenedCardSkinIds.Take(12).ToList();
 
+            string? safeHeroSkinId = SanitizeEquippableHeroSkinId(heroLoadout?.HeroSkinId);
+
             loadout = new BazaarGameShared.TempoNet.Models.BazaarCollectionLoadout
             {
                 accountId = accountId,
@@ -12138,8 +12200,8 @@ public sealed class RunEngine
                 stashId = NullIfEmpty(heroLoadout?.StashId),
                 bankId = NullIfEmpty(heroLoadout?.BankId),
                 albumId = NullIfEmpty(heroLoadout?.AlbumId),
-                heroSkinIds = !string.IsNullOrWhiteSpace(heroLoadout?.HeroSkinId)
-                    ? [heroLoadout.HeroSkinId]
+                heroSkinIds = safeHeroSkinId != null
+                    ? [safeHeroSkinId]
                     : null,
                 cardSkinIds = cardSkins.Count > 0 ? cardSkins.ToArray() : null,
             };
@@ -12202,11 +12264,45 @@ public sealed class RunEngine
         return (BazaarGameShared.TempoNet.Enums.ERank.Bronze, 5, "Wandering", "Challenger");
     }
 
+    private PvpGhostPool.GhostMatchFilter BuildGhostMatchFilter()
+        => new(
+            ExcludeAccountId: _run.AccountId,
+            ExcludeRunId: _run.RunId,
+            ExcludeBoardIds: _run.RecentPvpOpponentBoardIds.Count > 0 ? _run.RecentPvpOpponentBoardIds : null);
+
     private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+
+    /// <summary>
+    /// 判定英雄皮肤 ID 是否为仅供战斗内变身/特效使用的不可装备内部皮肤（如卡恩克狂暴野兽形态
+    /// <c>Skin_KAR_01_Creature</c> = <c>a416f947-7a14-7134-cb12-74f1c402bcd6</c>）。
+    /// 该类皮肤 Prefab 未做局外 UI 节点缩放调优，严禁下发至 PvP 对手 Loadout/Collection；
+    /// 战斗内变身仍直读 <see cref="CombatSimConverter.KarnokBeastFormPortraitArtKey"/>，不受影响。
+    /// </summary>
+    public static bool IsNonEquippableHeroSkinId(string? rawSkinId)
+    {
+        if (string.IsNullOrWhiteSpace(rawSkinId)) return false;
+        string trimmed = rawSkinId.Trim();
+        string normalized = trimmed.Replace("-", "", StringComparison.Ordinal).ToLowerInvariant();
+        if (string.Equals(normalized, CombatSimConverter.KarnokBeastFormPortraitArtKey, StringComparison.Ordinal))
+            return true;
+        if (trimmed.EndsWith("_Creature", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("_Creature_", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
+    }
+
+    public static string? SanitizeEquippableHeroSkinId(string? rawSkinId)
+    {
+        string? trimmed = NullIfEmpty(rawSkinId);
+        if (trimmed == null || IsNonEquippableHeroSkinId(trimmed))
+            return null;
+        return trimmed;
+    }
 
     private static void AddCollectionEntryIfValid(List<CollectionItemInstanceResponse> list, string? rawItemId)
     {
         if (string.IsNullOrWhiteSpace(rawItemId)) return;
+        if (IsNonEquippableHeroSkinId(rawItemId)) return;
         Guid itemGuid = Guid.TryParse(rawItemId, out var parsed)
             ? parsed
             : CreateDeterministicGuid("col:" + rawItemId);

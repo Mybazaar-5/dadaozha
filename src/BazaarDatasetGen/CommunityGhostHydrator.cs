@@ -56,7 +56,7 @@ public static class CommunityGhostHydrator
                     string runId = $"comm_run_v{variant}_{spec.BlueprintId}";
                     string boardId = $"comm_d{day:00}_v{variant}_{spec.BlueprintId}";
 
-                    int unscaledHp = (int)Math.Round(ps.GetAttributeUnscaled("HealthMax"));
+                    int unscaledHp = (int)Math.Round(ps.GetPermanentAttribute("HealthMax"));
                     int healthMax = Math.Max(200, unscaledHp > 0 ? unscaledHp : ps.HealthMax);
 
                     var snap = new PvpBoardSnapshot
@@ -155,7 +155,7 @@ public static class CommunityGhostHydrator
 
         foreach (var attr in keys)
         {
-            double unscaled = card.GetAttributeUnscaled(attr);
+            double unscaled = card.GetPermanentAttributeBase(attr);
             if (card.PermanentMult.TryGetValue(attr, out var mult) && Math.Abs(mult - 1.0) > 1e-6)
                 unscaled *= mult;
             result[attr] = Math.Round(unscaled, 4);
