@@ -7,7 +7,7 @@
 ## 快速开始：2 步直接开玩（统一使用 `BazaarHub` 图形启动器）
 
 1. **完整解压到任意文件夹**：把本压缩包完整解压到任意目录（支持中文路径与空格，请勿只拖出单个文件运行）。
-2. **双击根目录的 `启动大巴扎.bat`**（或直接进入文件夹双击 `BazaarHub\BazaarHub.exe`）：
+2. **进入 `BazaarHub` 文件夹，直接双击 `BazaarHub\BazaarHub.exe`**：
    - **免装运行库**：`BazaarHub.exe` 与本地单机服务端均已内置完整 .NET 8 运行环境，Windows 解压即开；
    - **全盘自动寻路**：自动扫描全盘与 Steam 游戏库定位《The Bazaar》，首次启动本地单机服时自动从本机 Steam PTR 客户端提取原版 DLL、`GameData.db` 与多语包；
    - **端口防冲突与防残留**：自动检测本机 `8080` 端口占用（冲突时自动避让空闲端口），托管进程随退出自动优雅保存并关闭；
@@ -64,7 +64,7 @@ player-name.txt
 
 | 现象 | 原因 | 解决方法 |
 |---|---|---|
-| 双击 `启动大巴扎.bat` 提示找不到 `BazaarHub.exe` | 未完整解压压缩包，或单独拖出了 `.bat` 文件 | 重新将整个压缩包完整解压到文件夹后再双击 `启动大巴扎.bat` |
+| 双击 `BazaarHub\BazaarHub.exe` 无法启动或提示缺少依赖 | 未完整解压压缩包，或单独拖出了 `BazaarHub.exe` | 重新将整个压缩包完整解压到文件夹后再直接双击 `BazaarHub\BazaarHub.exe` |
 | 单机服务端启动失败或被杀毒软件拦截 | `server\` 内置运行库被杀软误删，或权限受限 | 将解压目录加入杀毒软件白名单后重新解压；详细报错可在启动器左侧「自检与诊断日志」页一键查看与导出 |
 | 提示 "Failed to connect with Steam" 或插件未加载 | BepInEx 或双 DLL 未完整部署 | 在 `BazaarHub` 启动器点击启动/同步修复插件，确认 `winhttp.dll`、`BepInEx\plugins\BazaarModSdk.dll` 与 `BazaarLauncher.dll` 存在，并查看 `BepInEx\LogOutput.log` |
 | 卡在初始化加载界面 | 目标服务器未启动、连不上或游戏客户端不是 PTR 测试服 | 确认 Steam 已切至官方测试服（PTR 分支）；在 `BazaarHub` 中测速/检查节点连通状态 |

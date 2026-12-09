@@ -68,6 +68,16 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _itemCtrlVisualsField;
     private static FieldInfo _ivcCurrentTierField;
 
+    // Bug 3：非基座接管态升阶且 CanFuse()==true 时原版 BoardManager.OnCardUpgradedHandler 静默漏刷的兜底反射句柄与并发去重表（复用分部类 _bmIsUpdatingBoardProp）
+    private static PropertyInfo _pedestalCanHandleUpgradeProp;
+    private static FieldInfo _pedestalCanHandleUpgradeField;
+    private static MethodInfo _cardExtensionsCanFuseMethod;
+    private static PropertyInfo _cardCtrlVfxControllerProp;
+    private static PropertyInfo _itemCtrlCardVfxControllerProp;
+    private static MethodInfo _vfxPlayCardUpgradeMethod;
+    private static readonly ConcurrentDictionary<string, int> _pendingDeferredNonPedestalUpgrades = new(StringComparer.Ordinal);
+    private static int _nonPedestalFuseableUpgradeFixedCount;
+
     // P2-32：Mod 链式祭坛（Pedestal -> Pedestal/Encounter）在 AppState.SetState 前写回有效下一跳 CurrentEncounterId
     private static PropertyInfo _dataCurrentEncounterIdProp;
     private static MethodInfo _bmTryLoadCurrentEncounterSoMethod;
@@ -365,6 +375,7 @@ internal static partial class CompatAuditPatch
                 _bmIsProcessingUpgradeProp = bmType.GetProperty("IsProcessingUpgradeOrFuseOrEnchant", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _bmIsProcessingUpgradeSetter = _bmIsProcessingUpgradeProp?.GetSetMethod(nonPublic: true);
                 _bmIsPlayingUpgradeOrFuseAnimProp = bmType.GetProperty("IsPlayingUpgradeOrFuseAnimation", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _bmIsUpdatingBoardProp = bmType.GetProperty("IsUpdatingBoard", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _bmEnchantManagerField = bmType.GetField("_enchantManager", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
                 _bmIsObservedBoardSyncActiveMethod = bmType.GetMethod("IsObservedBoardSyncActive", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
                 _bmDialogOpenProp = bmType.GetProperty("DialogOpen", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -437,10 +448,12 @@ internal static partial class CompatAuditPatch
                     _pedestalHintsPatchedCount++;
                 }
 
-                // P1-13：当 PedestalState 中 BoardStatePresentation == null 时，BoardManager.OnCardUpgradedHandler 会跳过 UpdateCard()，此处补兜底刷新
+                // P1-13 & Bug 3：Prefix 捕获调用前棋盘忙状态（规避 WaitUntil 挂起期间 Postfix 同步抢跑导致双播 VFX），
+                // Postfix 覆盖 PedestalState 缺 BoardStatePresentation 兜底及非基座接管态 CanFuse()==true 升阶视觉漏刷恢复
                 var onCardUpgraded = AccessTools.Method(bmType, "OnCardUpgradedHandler", new[] { typeof(GameSimEventCardUpgraded) });
                 if (onCardUpgraded != null && patcher.TryPatchMethod(
                     onCardUpgraded,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerOnCardUpgradedPrefix)),
                     postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerOnCardUpgradedPostfix)),
                     optional: true,
                     label: "BoardManager.OnCardUpgradedHandler"))
@@ -1660,6 +1673,7 @@ internal static partial class CompatAuditPatch
         _pendingChainedPedestalEncounterId = Guid.Empty;
         _pendingChainedPedestalUntil = 0f;
         _lastPedestalUpgradedCardId = null;
+        _pendingDeferredNonPedestalUpgrades.Clear();
         Interlocked.Increment(ref _uiRefreshGeneration);
         Interlocked.Increment(ref _pedestalExitCheckSeq);
 
@@ -2436,29 +2450,319 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
-    private static void BoardManagerOnCardUpgradedPostfix(object __instance, GameSimEventCardUpgraded data)
+    private static void BoardManagerOnCardUpgradedPrefix(object __instance, out bool __state)
+    {
+        // 在原版 OnCardUpgradedHandler 执行前采样忙标志，精准区分 TaskUtils.WaitUntil 同步快路径 vs 异步挂起路径
+        __state = IsBoardBusyForCardUpgrade(__instance);
+    }
+
+    private static void BoardManagerOnCardUpgradedPostfix(object __instance, GameSimEventCardUpgraded data, bool __state)
     {
         try
         {
             if (data == null || string.IsNullOrEmpty(data.InstanceId)) return;
-            _lastPedestalUpgradedCardId = data.InstanceId;
+            string cardId = data.InstanceId;
 
-            // P1-13：若处于 PedestalState 且 BoardStatePresentation 缺失（BoardManager.cs:3770 分支全跳过），立即兜底刷新目标 ItemController
+            bool pedestalHandlesUpgrade = IsPedestalHandlingCurrentUpgrade();
             bool inPedestal = IsInPedestalContext();
-            if (inPedestal && GetBoardStatePresentationObj(__instance) == null)
+
+            // P1-13：当 PedestalState 正式接管升级消息（BoardManager.cs:3746 flag==true）且 BoardStatePresentation 缺失时兜底刷新
+            if (pedestalHandlesUpgrade)
             {
-                string cardId = data.InstanceId;
-                PostToMainThread(() => ForceRefreshItemControllerUi(cardId));
-                SchedulePedestalVisualTierReconcile(cardId, 250, 1200);
+                _lastPedestalUpgradedCardId = cardId;
+                if (GetBoardStatePresentationObj(__instance) == null)
+                {
+                    PostToMainThread(() => ForceRefreshItemControllerUi(cardId));
+                    SchedulePedestalVisualTierReconcile(cardId, 250, 1200);
+                }
+                else
+                {
+                    SchedulePedestalVisualTierReconcile(cardId, 800, 6200);
+                }
+                return;
             }
-            else if (inPedestal)
+
+            if (inPedestal)
             {
-                SchedulePedestalVisualTierReconcile(data.InstanceId, 800, 6200);
+                _lastPedestalUpgradedCardId = cardId;
+                SchedulePedestalVisualTierReconcile(cardId, 800, 6200);
+            }
+
+            // Bug 3（非基座接管态下 CanFuse()==true 升阶视觉静默漏刷，如商店内自力更升靴把卡升到与货架同名同阶）：
+            // 原版 BoardManager.OnCardUpgradedHandler (L3727-3773) 在 !flag && value.CanFuse() && cardController is ItemController
+            // 时三个分支全部落空。此处严格按入场前忙态分流：
+            // 1) !wasBusyBefore：原版 WaitUntil 同步快路径已完成，在主线程直接复核 CanFuse()==true 并补刷（与原版 !CanFuse() 严格互斥）；
+            // 2) wasBusyBefore：原版挂起在 WaitUntil（例如同包 CardFused 已置忙但 CardDisposed 尚未执行，或连升/附魔并发中），
+            //    严禁此时抢跑引发双播 VFX；改为异步轮询等待 !IsPlayingUpgradeOrFuseAnimation && !_enchantManager.IsEnchanting && !IsUpdatingBoard
+            //    连续稳定 >= 200ms（覆盖 TaskUtils.WaitUntil 100ms 轮询周期）后再回主线程复核 CanFuse()==true 并补刷。
+            if (!__state)
+            {
+                PostToMainThread(() => TryRecoverNonPedestalFuseableItemUpgradeVisual(cardId, "Immediate"));
+            }
+            else
+            {
+                int gen = Volatile.Read(ref _uiRefreshGeneration);
+                _ = DeferRecoverNonPedestalFuseableItemUpgradeVisualAsync(__instance, cardId, gen);
             }
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.BoardManagerOnCardUpgradedPostfix: " + ex.Message);
+        }
+    }
+
+    private static bool IsBoardBusyForCardUpgrade(object boardManager)
+    {
+        if (boardManager == null || (boardManager is UnityEngine.Object buo && buo == null))
+            return false;
+        try
+        {
+            var bmType = boardManager.GetType();
+            if (_bmIsPlayingUpgradeOrFuseAnimProp == null || !_bmIsPlayingUpgradeOrFuseAnimProp.DeclaringType.IsInstanceOfType(boardManager))
+                _bmIsPlayingUpgradeOrFuseAnimProp = bmType.GetProperty("IsPlayingUpgradeOrFuseAnimation", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_bmIsPlayingUpgradeOrFuseAnimProp?.GetValue(boardManager) is bool playing && playing)
+                return true;
+
+            if (_bmIsUpdatingBoardProp == null || !_bmIsUpdatingBoardProp.DeclaringType.IsInstanceOfType(boardManager))
+                _bmIsUpdatingBoardProp = bmType.GetProperty("IsUpdatingBoard", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_bmIsUpdatingBoardProp?.GetValue(boardManager) is bool updating && updating)
+                return true;
+
+            if (_bmEnchantManagerField == null || !_bmEnchantManagerField.DeclaringType.IsInstanceOfType(boardManager))
+                _bmEnchantManagerField = bmType.GetField("_enchantManager", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            var enchMgr = _bmEnchantManagerField?.GetValue(boardManager);
+            if (enchMgr != null && !(enchMgr is UnityEngine.Object euo && euo == null))
+            {
+                if (_enchantMgrIsEnchantingProp == null || !_enchantMgrIsEnchantingProp.DeclaringType.IsInstanceOfType(enchMgr))
+                    _enchantMgrIsEnchantingProp = enchMgr.GetType().GetProperty("IsEnchanting", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_enchantMgrIsEnchantingProp?.GetValue(enchMgr) is bool enchanting && enchanting)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>
+    /// 严格对齐原版 BoardManager.cs:3746：AppState.CurrentState is PedestalState pedestalState &amp;&amp; pedestalState.CanHandleCurrentUpgradeMessage。
+    /// 非 PedestalState 一律返回 false；PedestalState 下属性/后端字段均不可解析时保守返回 true，防与基座接管冲突。
+    /// </summary>
+    private static bool IsPedestalHandlingCurrentUpgrade()
+    {
+        try
+        {
+            var appState = GameInspector.GetCurrentAppState();
+            if (appState == null) return false;
+            var stateType = appState.GetType();
+            if (!string.Equals(stateType.Name, "PedestalState", StringComparison.Ordinal))
+                return false;
+
+            if (_pedestalCanHandleUpgradeProp == null || !_pedestalCanHandleUpgradeProp.DeclaringType.IsInstanceOfType(appState))
+            {
+                _pedestalCanHandleUpgradeProp = stateType.GetProperty(
+                    "CanHandleCurrentUpgradeMessage",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            }
+            if (_pedestalCanHandleUpgradeProp?.GetValue(appState) is bool propVal)
+                return propVal;
+
+            if (_pedestalCanHandleUpgradeField == null || !_pedestalCanHandleUpgradeField.DeclaringType.IsInstanceOfType(appState))
+            {
+                _pedestalCanHandleUpgradeField = stateType.GetField(
+                    "<CanHandleCurrentUpgradeMessage>k__BackingField",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+            }
+            if (_pedestalCanHandleUpgradeField?.GetValue(appState) is bool fieldVal)
+                return fieldVal;
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task DeferRecoverNonPedestalFuseableItemUpgradeVisualAsync(object boardManager, string cardId, int generation)
+    {
+        if (string.IsNullOrEmpty(cardId)) return;
+        if (_pendingDeferredNonPedestalUpgrades.TryGetValue(cardId, out int existingGen) && existingGen == generation)
+            return;
+        _pendingDeferredNonPedestalUpgrades[cardId] = generation;
+
+        try
+        {
+            const int pollIntervalMs = 50;
+            const int requiredStableIdleMs = 200;
+            const int maxTotalWaitMs = 12000;
+
+            var totalSw = System.Diagnostics.Stopwatch.StartNew();
+            var idleSw = new System.Diagnostics.Stopwatch();
+
+            // 至少让出首轮事件循环，确保同包 CardDisposed 与前序融合/附魔状态全部落定
+            await Task.Delay(pollIntervalMs);
+
+            while (totalSw.ElapsedMilliseconds < maxTotalWaitMs)
+            {
+                if (generation != Volatile.Read(ref _uiRefreshGeneration))
+                    return;
+
+                int outcome = 0; // 0=继续等待, 1=已完成, 2=中止
+                var tcs = new TaskCompletionSource<int>();
+                PostToMainThread(() =>
+                {
+                    try
+                    {
+                        if (generation != Volatile.Read(ref _uiRefreshGeneration)
+                            || boardManager == null
+                            || (boardManager is UnityEngine.Object buo && buo == null))
+                        {
+                            outcome = 2;
+                            return;
+                        }
+
+                        if (IsBoardBusyForCardUpgrade(boardManager))
+                        {
+                            idleSw.Reset();
+                            outcome = 0;
+                            return;
+                        }
+
+                        if (!idleSw.IsRunning)
+                        {
+                            idleSw.Start();
+                            outcome = 0;
+                            return;
+                        }
+
+                        if (idleSw.ElapsedMilliseconds >= requiredStableIdleMs)
+                        {
+                            TryRecoverNonPedestalFuseableItemUpgradeVisual(cardId, "DeferredAfterBusy");
+                            outcome = 1;
+                            return;
+                        }
+
+                        outcome = 0;
+                    }
+                    catch
+                    {
+                        outcome = 2;
+                    }
+                    finally
+                    {
+                        tcs.TrySetResult(outcome);
+                    }
+                });
+
+                int status = await tcs.Task;
+                if (status != 0)
+                    return;
+
+                await Task.Delay(pollIntervalMs);
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.DeferRecoverNonPedestalFuseableItemUpgradeVisualAsync: " + ex.Message);
+        }
+        finally
+        {
+            if (_pendingDeferredNonPedestalUpgrades.TryGetValue(cardId, out int curGen) && curGen == generation)
+                _pendingDeferredNonPedestalUpgrades.TryRemove(cardId, out _);
+        }
+    }
+
+    private static void TryRecoverNonPedestalFuseableItemUpgradeVisual(string cardId, string triggerTag)
+    {
+        if (string.IsNullOrEmpty(cardId)) return;
+        try
+        {
+            if (IsPedestalHandlingCurrentUpgrade()) return;
+
+            var entities = GameInspector.GetDataEntities();
+            var lookup = GameInspector.GetDataLookup();
+            if (entities == null || lookup == null) return;
+
+            var iid = new InstanceId(cardId);
+            if (!entities.Contains(iid)) return;
+            var entity = entities[iid];
+            if (entity == null) return;
+            if (!string.Equals(entity.GetType().Name, "ItemCard", StringComparison.Ordinal)) return;
+
+            if (!TryEvaluateCardCanFuse(entity)) return;
+
+            _getCardControllerMethod ??= lookup.GetType().GetMethod(
+                "GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { entity });
+            if (ctrl == null || (ctrl is UnityEngine.Object cuo && cuo == null)) return;
+            if (!string.Equals(ctrl.GetType().Name, "ItemController", StringComparison.Ordinal)) return;
+
+            TryPlayItemCardUpgradeVfx(ctrl);
+            ForceRefreshItemControllerUi(cardId);
+            int fixedCount = Interlocked.Increment(ref _nonPedestalFuseableUpgradeFixedCount);
+            BazaarLauncherPlugin.Log?.LogInfo(
+                $"CompatAuditPatch[Bug3]: 非基座接管态升阶后命中 CanFuse()==true 漏刷分支 (card={cardId}, path={triggerTag}, count={fixedCount})，已补播升级 VFX 并强制刷新 ItemController UI");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.TryRecoverNonPedestalFuseableItemUpgradeVisual: " + ex.Message);
+        }
+    }
+
+    private static bool TryEvaluateCardCanFuse(object cardEntity)
+    {
+        if (cardEntity == null) return false;
+        try
+        {
+            if (_cardExtensionsCanFuseMethod == null)
+            {
+                var extType = GameInspector.FindTypeSafe("TheBazaar.CardExtensions", "CardExtensions");
+                if (extType != null)
+                {
+                    _cardExtensionsCanFuseMethod = extType
+                        .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                        .FirstOrDefault(m => m.Name == "CanFuse" && m.GetParameters().Length == 1 && m.ReturnType == typeof(bool));
+                }
+            }
+            if (_cardExtensionsCanFuseMethod == null) return false;
+            return _cardExtensionsCanFuseMethod.Invoke(null, new[] { cardEntity }) is bool canFuse && canFuse;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryPlayItemCardUpgradeVfx(object itemCtrl)
+    {
+        if (itemCtrl == null || (itemCtrl is UnityEngine.Object uo && uo == null)) return;
+        try
+        {
+            var ctrlType = itemCtrl.GetType();
+            if (_cardCtrlVfxControllerProp == null || !_cardCtrlVfxControllerProp.DeclaringType.IsInstanceOfType(itemCtrl))
+            {
+                _cardCtrlVfxControllerProp = ctrlType.GetProperty("VFXController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+            }
+            object vfxCtrl = _cardCtrlVfxControllerProp?.GetValue(itemCtrl);
+            if (vfxCtrl == null || (vfxCtrl is UnityEngine.Object vuo1 && vuo1 == null))
+            {
+                if (_itemCtrlCardVfxControllerProp == null || !_itemCtrlCardVfxControllerProp.DeclaringType.IsInstanceOfType(itemCtrl))
+                {
+                    _itemCtrlCardVfxControllerProp = ctrlType.GetProperty("CardVFXController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                }
+                vfxCtrl = _itemCtrlCardVfxControllerProp?.GetValue(itemCtrl);
+            }
+            if (vfxCtrl == null || (vfxCtrl is UnityEngine.Object vuo2 && vuo2 == null)) return;
+
+            if (_vfxPlayCardUpgradeMethod == null || !_vfxPlayCardUpgradeMethod.DeclaringType.IsInstanceOfType(vfxCtrl))
+            {
+                _vfxPlayCardUpgradeMethod = vfxCtrl.GetType().GetMethod("PlayCardUpgradeVFX", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            }
+            _vfxPlayCardUpgradeMethod?.Invoke(vfxCtrl, null);
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.TryPlayItemCardUpgradeVfx: " + ex.Message);
         }
     }
 

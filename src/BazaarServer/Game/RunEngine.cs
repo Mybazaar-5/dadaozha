@@ -1798,6 +1798,7 @@ public sealed class RunEngine
             int goldBeforeFuse = gold;
             if (buyPrice > 0)
                 _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, -buyPrice, minBase: 0);
+            int goldAfterFuseSpend = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
             _run.SelectionSet.Remove(id);
             _run.Cards.Remove(id); // 客户端 OnCardFusedHandler 自行清理选中源卡控制器
             if (_run.State == ERunState.Loot)
@@ -1862,7 +1863,7 @@ public sealed class RunEngine
             }
 
             if (buyPrice > 0)
-                DispatchPlayerAttributeChanged("Gold", goldBeforeFuse, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0), o.Events);
+                DispatchPlayerAttributeChanged("Gold", goldBeforeFuse, goldAfterFuseSpend, o.Events);
 
             RecordChallengeForCard("TTriggerOnCardPurchased", fuseTarget, buyPriceOverride: buyPrice, isFusion: true);
             RecordChallengeForCard("TTriggerOnCardUpgraded", fuseTarget, isFusion: true);
@@ -1900,6 +1901,7 @@ public sealed class RunEngine
         int goldBeforeBuy = gold;
         if (buyPrice > 0)
             _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, -buyPrice, minBase: 0);
+        int goldAfterSpend = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
         card.Owner = ECombatantId.Player;
         card.IsFreeCandidate = false;
         card.Section = targetSection;
@@ -1952,7 +1954,7 @@ public sealed class RunEngine
         }
 
         if (buyPrice > 0)
-            DispatchPlayerAttributeChanged("Gold", goldBeforeBuy, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0), o.Events);
+            DispatchPlayerAttributeChanged("Gold", goldBeforeBuy, goldAfterSpend, o.Events);
 
         RecordChallengeForCard("TTriggerOnCardPurchased", card, buyPriceOverride: buyPrice, isFusion: false);
 
@@ -2873,6 +2875,7 @@ public sealed class RunEngine
         int goldBeforeSkill = gold;
         if (buyPrice > 0)
             _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, -buyPrice, minBase: 0);
+        int goldAfterSpend = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
 
         if (fuseTarget != null)
         {
@@ -2963,7 +2966,7 @@ public sealed class RunEngine
             }
 
             if (buyPrice > 0)
-                DispatchPlayerAttributeChanged("Gold", goldBeforeSkill, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0), o.Events);
+                DispatchPlayerAttributeChanged("Gold", goldBeforeSkill, goldAfterSpend, o.Events);
 
             RecordChallengeForCard("TTriggerOnCardPurchased", fuseTarget, buyPriceOverride: buyPrice, isFusion: true);
             RecordChallengeForCard("TTriggerOnCardUpgraded", fuseTarget, isFusion: true);
@@ -3026,7 +3029,7 @@ public sealed class RunEngine
             }
 
             if (buyPrice > 0)
-                DispatchPlayerAttributeChanged("Gold", goldBeforeSkill, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0), o.Events);
+                DispatchPlayerAttributeChanged("Gold", goldBeforeSkill, goldAfterSpend, o.Events);
 
             RecordChallengeForCard("TTriggerOnCardPurchased", card, buyPriceOverride: buyPrice, isFusion: false);
 
@@ -3523,11 +3526,25 @@ public sealed class RunEngine
         ReconcileAndVerifyBoardInvariants("EncounterStepPostAura", o.DirtyCardIds, o.Events);
         SyncShelfEntriesDiff(o.Events);
 
-        // #105：补齐奇遇步骤（_stepEngine.ExecuteStep）扣费/得金币/变更最大生命后的 TTriggerOnPlayerAttributeChanged 派发，
-        // 使 Bootstraps（自力更升靴）、Tea Set、Healthy Tip、Hammock 等局外触发器在奇遇花钱后同样完整生效
+        // #105 & Bug 1：奇遇步骤扣费/步骤动作扣金/步骤加金/满槽自动折卖按结构化双向明细分流派发 TTriggerOnPlayerAttributeChanged("Gold")：
+        // - OverflowPaidRefund（未买到卡退费）从 buyPrice 中抵减，不误计为真实 Gold Loss 或 Gold Gain；
+        // - OverflowAutoSell（满槽自动折卖入账）作为独立 Gold Gain 派发，绝不抵消真实花出的 buyPrice（确保 Bootstraps 等触发器完整生效）；
+        // - 经验升级回调内产生的金币变化已由嵌套 ApplyOutOfCombatBatch 独立派发，此处不拿总余额做净差避免双算。
+        int effectiveStepGoldLoss = Math.Max(0, stepResult.GoldSpent - stepResult.OverflowPaidRefundGold)
+                                  + Math.Max(0, stepResult.StepActionGoldLost);
+        int effectiveStepGoldGain = Math.Max(0, stepResult.StepActionGoldGained)
+                                  + Math.Max(0, stepResult.OverflowAutoSellGold);
         int goldAfterStep = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
-        if (goldAfterStep != goldBeforeStep)
-            DispatchPlayerAttributeChanged("Gold", goldBeforeStep, goldAfterStep, o.Events);
+        if (effectiveStepGoldLoss > 0)
+        {
+            int prevForLoss = Math.Max(goldBeforeStep, effectiveStepGoldLoss);
+            DispatchPlayerAttributeChanged("Gold", prevForLoss, prevForLoss - effectiveStepGoldLoss, o.Events);
+        }
+        if (effectiveStepGoldGain > 0)
+        {
+            int baseForGain = Math.Max(0, goldAfterStep - effectiveStepGoldGain);
+            DispatchPlayerAttributeChanged("Gold", baseForGain, baseForGain + effectiveStepGoldGain, o.Events);
+        }
         int hpMaxAfterStep = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, _mode.StartingHealth);
         if (hpMaxAfterStep != hpMaxBeforeStep)
             DispatchPlayerAttributeChanged("HealthMax", hpMaxBeforeStep, hpMaxAfterStep, o.Events);
@@ -6741,6 +6758,7 @@ public sealed class RunEngine
         {
             _run.AddPlayerGold(sell);
         }
+        int goldAfterSell = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
 
         // 关键顺序：必须在把 card 从 HandGrid/StashGrid 摘除前，携带原始 StartSlot、已到账的 Gold 与货架卡调用 OutOfCombatController.OnCardSoldOrConsumed
         var p1Core = BuildCorePlayerFromRun();
@@ -6763,8 +6781,8 @@ public sealed class RunEngine
 
         if (sell > 0)
         {
-            // P1-16：卖卡金币增长驱动 TTriggerOnPlayerAttributeChanged（如 Bootstraps / Tea Set 等监听 Gold 变化）
-            DispatchPlayerAttributeChanged("Gold", goldBeforeSell, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0), o.Events);
+            // P1-16：卖卡金币增长驱动 TTriggerOnPlayerAttributeChanged（仅传本次卖价入账差值，避免与 soldBatch 同帧扣金/加金混算）
+            DispatchPlayerAttributeChanged("Gold", goldBeforeSell, goldAfterSell, o.Events);
         }
         RecordChallengeForCard("TTriggerOnCardSold", card);
 
@@ -8032,6 +8050,9 @@ public sealed class RunEngine
             _run.SetBasePlayerAttribute(EPlayerAttributeType.Health, clampedHp);
         }
 
+        int goldAfterStep1 = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
+        int hpMaxAfterStep1 = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, _mode.StartingHealth);
+
         if (levelsGainedDirectly > 0)
         {
             ApplyDirectLevelUps(levelsGainedDirectly, events, dirtyCardIds, xpType);
@@ -8041,6 +8062,7 @@ public sealed class RunEngine
         {
             GrantExperienceToList(events, xpDeltaToGrant, xpType);
         }
+        int goldDeltaFromLevelUps = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0) - goldAfterStep1;
 
         // 2. 同步局外卡牌变形（Transform）：严格先摘除旧卡，再放置新卡并全量校准邻卡坐标
         var handledOldCards = new HashSet<CardInstance>();
@@ -8330,13 +8352,21 @@ public sealed class RunEngine
         // P2-07：局外技能/物品直接修改单卡或玩家非 PvP 声望且未附带其他光环刷新/PlayerPrestigeChanged 时，按需补发 GameSimEventEffectExecuted（不填客户端 0 消费的 GameSim.VfxKeys）
         EmitOutOfCombatEffectExecutedIfNeeded(batch, events);
 
-        // 6. P1-16：若批次本身改动了玩家 Gold 或 HealthMax，在重入守卫保护下补发 TTriggerOnPlayerAttributeChanged
+        // 6. P1-16 & Bug 1：若批次本身产生了尚未由 OutOfCombatController.OnDetailedTriggeredEvent 就地派发过的
+        //    Gold / HealthMax 改动（如手动构造批次、光环/升级血量变动等），在重入守卫保护下补发 TTriggerOnPlayerAttributeChanged；
+        //    已被本批次内 OnDetailedTriggeredEvent 或嵌套升级批次派发过的改动绝不二次重放，杜绝额外扣金双算。
         int goldAfterBatch = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
-        if (goldAfterBatch != goldBeforeBatch)
-            DispatchPlayerAttributeChanged("Gold", goldBeforeBatch, goldAfterBatch, events);
+        int goldDispatchBase = batch.DispatchedPlayerAttributeChangeEvents.Contains("Gold")
+            ? goldAfterStep1 + goldDeltaFromLevelUps
+            : goldBeforeBatch + goldDeltaFromLevelUps;
+        if (goldAfterBatch != goldDispatchBase)
+            DispatchPlayerAttributeChanged("Gold", goldDispatchBase, goldAfterBatch, events);
         int hpMaxAfterBatch = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, _mode.StartingHealth);
-        if (hpMaxAfterBatch != hpMaxBeforeBatch)
-            DispatchPlayerAttributeChanged("HealthMax", hpMaxBeforeBatch, hpMaxAfterBatch, events);
+        int hpMaxDispatchBase = batch.DispatchedPlayerAttributeChangeEvents.Contains("HealthMax")
+            ? hpMaxAfterStep1
+            : hpMaxBeforeBatch;
+        if (hpMaxAfterBatch != hpMaxDispatchBase)
+            DispatchPlayerAttributeChanged("HealthMax", hpMaxDispatchBase, hpMaxAfterBatch, events);
 
         // 7. P1-17：消费 OutOfCombatBatchResult 中的 RerollRequests / DealtSelectionRequests / ExitSelectionRequested
         ConsumeOutOfCombatBatchRequests(batch, events);

@@ -27,7 +27,7 @@ public sealed record ClientUpdateFilePolicy(
 /// </summary>
 public static class ClientUpdateEndpoints
 {
-    private const string DefaultFallbackVersion = "15.9.3";
+    private const string DefaultFallbackVersion = "15.9.4";
 
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -378,7 +378,7 @@ public static class ClientUpdateEndpoints
                     candidates.Add(Path.Combine(p2, "client-payload"));
                     candidates.Add(Path.Combine(p2, "dist", "client", "payload"));
                 }
-                // 兼容 Release 整包根目录 payload/（供 启动大巴扎.bat / BazaarHub.exe 与服务端热更新共用）
+                // 兼容 Release 整包根目录 payload/（供 BazaarHub.exe 与服务端热更新共用）
                 candidates.Add(Path.Combine(p1, "payload"));
             }
         }

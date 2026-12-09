@@ -4,8 +4,8 @@
 
 > [!IMPORTANT]
 > **自建服务端前置要求（必看）**：开源发布包严格不包含受版权保护的原版商业 DLL（`BazaarGameShared.dll`、`BazaarBattleService.dll`、`BazaarGameClient.dll`、`BazaarUnityTools.dll`）、`GameData.db` 与 `translations/*.bytes`。
-> - **Windows 本地单机玩家**：完整解压后直接双击根目录的 **`启动大巴扎.bat`**（或 `BazaarHub\BazaarHub.exe`），程序会自动从你本机的 Steam 官方测试服（PTR）客户端目录提取补齐上述文件（并顺便补齐同级 `server-linux\`），无需手动操作。
-> - **Linux 云服务器 / 独立服务器部署**：上传前请先在安装了 Steam PTR 客户端的 Windows 电脑上运行一次 **`启动大巴扎.bat`** / `BazaarHub.exe`（或按包内 `LOCAL_ASSET_EXTRACTION.md` 一步脚本提取），确认 `server-linux/`（或 `server/`）已含上述 4 个 DLL 且 `data/` 已含 `GameData.db` 与 `translations/*.bytes` 后再上传部署。
+> - **Windows 本地单机玩家**：完整解压后直接双击 **`BazaarHub\BazaarHub.exe`**，程序会自动从你本机的 Steam 官方测试服（PTR）客户端目录提取补齐上述文件（并顺便补齐同级 `server-linux\`），无需手动操作。
+> - **Linux 云服务器 / 独立服务器部署**：上传前请先在安装了 Steam PTR 客户端的 Windows 电脑上运行一次 **`BazaarHub\BazaarHub.exe`**（或按包内 `LOCAL_ASSET_EXTRACTION.md` 一步脚本提取），确认 `server-linux/`（或 `server/`）已含上述 4 个 DLL 且 `data/` 已含 `GameData.db` 与 `translations/*.bytes` 后再上传部署。
 
 ---
 
@@ -13,8 +13,8 @@
 
 | 模式 | 适用场景 | 服务端地址 | 操作方式 |
 |---|---|---|---|
-| **1. 本地单机离线版** | 个人游玩、断网游玩 | `http://127.0.0.1:8080`（冲突自动避让） | 下载 Release 整包完整解压 -> 双击根目录 **`启动大巴扎.bat`** -> 在 `BazaarHub` 启动器中选择本地单机并启动 |
-| **2. 自建联机服务器** | 朋友开黑 / 8 人或 10 人锦标赛 | `http://<你的服务器IP>:8080` 或域名反代路径 | 先在自己的 Linux/Windows 服务器启动服务端 -> 大家各自双击 **`启动大巴扎.bat`** 在 `BazaarHub` 中填入你的服务器地址即可联机 |
+| **1. 本地单机离线版** | 个人游玩、断网游玩 | `http://127.0.0.1:8080`（冲突自动避让） | 下载 Release 整包完整解压 -> 直接双击 **`BazaarHub\BazaarHub.exe`** -> 在 `BazaarHub` 启动器中选择本地单机并启动 |
+| **2. 自建联机服务器** | 朋友开黑 / 8 人或 10 人锦标赛 | `http://<你的服务器IP>:8080` 或域名反代路径 | 先在自己的 Linux/Windows 服务器启动服务端 -> 大家各自直接双击 **`BazaarHub\BazaarHub.exe`** 在 `BazaarHub` 中填入你的服务器地址即可联机 |
 
 ---
 
@@ -41,7 +41,7 @@
    ```
    返回 `{"ok":true,...}` 即代表服务端就绪。
 
-3. **客户端接入**：让你和朋友在各自电脑上解压整包、双击根目录 **`启动大巴扎.bat`** 打开 `BazaarHub` -> 填入 `http://<你的服务器公网IP>:8080`（或你的 Nginx 域名地址）并设置各自专属昵称，点击启动即可联机与打锦标赛！
+3. **客户端接入**：让你和朋友在各自电脑上解压整包、直接双击 **`BazaarHub\BazaarHub.exe`** 打开 `BazaarHub` -> 填入 `http://<你的服务器公网IP>:8080`（或你的 Nginx 域名地址）并设置各自专属昵称，点击启动即可联机与打锦标赛！
 
 ### 可选：使用 Nginx 路径反代（如挂在二级路径 `/bz/`）
 如果服务器通过 Nginx 统一暴露端口，需要特别关闭缓冲以保证 **SSE 事件流实时推送与 MessagePack 二进制传输**：

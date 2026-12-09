@@ -131,6 +131,44 @@ internal static class SelfCounterAbilityClassifier
         return SelfCounterAbilityKind.None;
     }
 
+    /// <summary>
+    /// 提取自修改 <c>Custom_*</c> 计数器能力所操作的目标属性名（如 <c>Custom_1</c>）。
+    /// 供局外多阈值连续结算（Carry-Over）识别并追踪计数器的单调收敛。
+    /// </summary>
+    public static bool TryGetSelfCustomModifierAttribute(AbilityDefinition ab, out string customAttr)
+    {
+        return TryGetSelfCustomModifier(ab, out customAttr, out _, out _, out _);
+    }
+
+    /// <summary>
+    /// 判断 <paramref name="candidateAb"/> 是否为同一卡牌在同事件下、读取同一计数器 <paramref name="customAttr"/>
+    /// 下界阈值（<c>GreaterThanOrEqual</c> / <c>GreaterThan</c>）的非重置、非累加器消费兄弟能力
+    /// （如 Bootstraps 的 Ab[2]/Ab[3]，严格排除 Ab[0] 累加器、限次器与任意自修改该计数器的能力）。
+    /// </summary>
+    public static bool IsLowerThresholdConsumerSibling(
+        CardInstance card,
+        AbilityDefinition resetAb,
+        AbilityDefinition candidateAb,
+        string customAttr,
+        string eventType,
+        bool isCombat)
+    {
+        if (ReferenceEquals(candidateAb, resetAb)) return false;
+        if (!IsSiblingCompatible(resetAb, candidateAb, eventType, isCombat)) return false;
+
+        // 严禁重跑任何自修改该计数器的能力（如 Ab[0] 累加器或同属性重置能力）以及限次器/重置器
+        if (TryGetSelfCustomModifier(candidateAb, out string candAttr, out _, out _, out _)
+            && string.Equals(candAttr, customAttr, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (Classify(card, candidateAb, eventType, isCombat) != SelfCounterAbilityKind.None)
+            return false;
+
+        CounterBoundFlags candFlags = InspectPrereqBoundsOnAttr(candidateAb.Prerequisites, customAttr);
+        return (candFlags & CounterBoundFlags.LowerThreshold) != 0;
+    }
+
     private static bool TryGetSelfCustomModifier(
         AbilityDefinition ab,
         out string customAttr,

@@ -78,6 +78,8 @@ public sealed class OutOfCombatBatchResult
     public bool ExitSelectionRequested { get; set; }
     /// <summary>P1-1：若调用方开启 captureAuraSnapshots，透传本次局外最终收敛光环快照，供 RunEngine 直接发射差量事件而无需重复重算第 3 遍光环。</summary>
     public IReadOnlyList<AuraEngine.AuraEffectTargetsSnapshot>? FinalAuraSnapshots { get; set; }
+    /// <summary>本批次内已通过 OnDetailedTriggeredEvent 就地派发过 TTriggerOnPlayerAttributeChanged 的玩家属性名集合，避免上层 ApplyOutOfCombatBatch 重复派发导致双算。</summary>
+    public HashSet<string> DispatchedPlayerAttributeChangeEvents { get; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -1071,6 +1073,7 @@ public static class OutOfCombatController
 
                 if (deferredSelfCounters != null)
                 {
+                    const int MaxConditionalPostResetCarryOverRounds = 16;
                     for (int dIdx = 0; dIdx < deferredSelfCounters.Count; dIdx++)
                     {
                         var (card, ab, abCtx, reevaluatePrereqs) = deferredSelfCounters[dIdx];
@@ -1079,14 +1082,21 @@ public static class OutOfCombatController
                         if (reevaluatePrereqs && !ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
                             continue;
 
+                        string counterAttr = string.Empty;
+                        bool trackCarryOver = reevaluatePrereqs
+                            && SelfCounterAbilityClassifier.TryGetSelfCustomModifierAttribute(ab, out counterAttr);
+                        double beforeResetVal = trackCarryOver ? card.GetAttribute(counterAttr) : 0.0;
+
                         var prevAbId = abCtx.ActiveExecution.AbilityId;
                         var prevAbObj = abCtx.ActiveExecution.Ability;
                         abCtx.ActiveExecution.AbilityId = ab.Id;
                         abCtx.ActiveExecution.Ability = ab;
                         anyMutationAfterPreAura = true;
+                        bool executedReset;
                         try
                         {
-                            if (AbilityExecutor.ExecuteAction(ab.Action, card, abCtx))
+                            executedReset = AbilityExecutor.ExecuteAction(ab.Action, card, abCtx);
+                            if (executedReset)
                             {
                                 result.TriggeredAbilityLogs.Add($"{card.Template.InternalName}:{ab.Id}:{evName}");
                             }
@@ -1095,6 +1105,116 @@ public static class OutOfCombatController
                         {
                             abCtx.ActiveExecution.AbilityId = prevAbId;
                             abCtx.ActiveExecution.Ability = prevAbObj;
+                        }
+
+                        // 多阈值跨档连续结算（如 Bootstraps 单次花 60+45=105 或 120 金币跨 2 个 50 金阈值）：
+                        // 仅当 ConditionalPostReset 扣减后计数器严格下降（afterResetVal < beforeResetVal）且重置前提依然满足，
+                        // 在最大额外轮次上限（16）+ 存活与激活区守卫下，同帧补跑下界阈值消费兄弟（严禁重跑累加器）与该重置能力直至收敛。
+                        if (trackCarryOver && executedReset)
+                        {
+                            double afterResetVal = card.GetAttribute(counterAttr);
+                            int extraRound = 0;
+                            while (extraRound < MaxConditionalPostResetCarryOverRounds
+                                   && afterResetVal < beforeResetVal - 1e-9
+                                   && !card.IsDisabled
+                                   && !card.IsDestroyed)
+                            {
+                                bool isEncounter = activeEncounterCard != null && card == activeEncounterCard;
+                                bool inHand = player.Hand.Cards.Contains(card) || isEncounter;
+                                bool inStash = player.Stash.Cards.Contains(card);
+                                if (!IsAbilityActiveInOutOfCombat(ab.ActiveIn, inHand, inStash))
+                                    break;
+
+                                if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                                    break;
+
+                                extraRound++;
+
+                                List<AbilityDefinition>? carrySiblings = null;
+                                for (int a = 0; a < card.ActiveAbilities.Count; a++)
+                                {
+                                    var sib = card.ActiveAbilities[a];
+                                    if (!SelfCounterAbilityClassifier.IsLowerThresholdConsumerSibling(card, ab, sib, counterAttr, evName, isCombat: false))
+                                        continue;
+                                    if (!IsAbilityActiveInOutOfCombat(sib.ActiveIn, inHand, inStash))
+                                        continue;
+                                    carrySiblings ??= new List<AbilityDefinition>(2);
+                                    carrySiblings.Add(sib);
+                                }
+
+                                if (carrySiblings != null)
+                                {
+                                    if (carrySiblings.Count > 1)
+                                    {
+                                        carrySiblings.Sort(static (x, y) =>
+                                            GetAbilityPriorityRank(x.Priority).CompareTo(GetAbilityPriorityRank(y.Priority)));
+                                    }
+
+                                    for (int s = 0; s < carrySiblings.Count; s++)
+                                    {
+                                        if (card.IsDisabled || card.IsDestroyed) break;
+                                        var sib = carrySiblings[s];
+                                        if (!ValueAndConditionEvaluator.EvaluatePrerequisites(sib.Prerequisites, abCtx))
+                                            continue;
+                                        if (!AbilityExecutor.MatchesTrigger(
+                                                sib.Trigger, evName, card, player,
+                                                srcCard, tgtCard, subjPlayer,
+                                                attr, pVal, cVal,
+                                                combatType, combatOutcome, abCtx))
+                                            continue;
+
+                                        var sibPrevId = abCtx.ActiveExecution.AbilityId;
+                                        var sibPrevObj = abCtx.ActiveExecution.Ability;
+                                        abCtx.ActiveExecution.AbilityId = sib.Id;
+                                        abCtx.ActiveExecution.Ability = sib;
+                                        anyMutationAfterPreAura = true;
+                                        try
+                                        {
+                                            if (AbilityExecutor.ExecuteAction(sib.Action, card, abCtx))
+                                            {
+                                                result.TriggeredAbilityLogs.Add($"{card.Template.InternalName}:{sib.Id}:{evName}");
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            abCtx.ActiveExecution.AbilityId = sibPrevId;
+                                            abCtx.ActiveExecution.Ability = sibPrevObj;
+                                        }
+                                    }
+                                }
+
+                                if (card.IsDisabled || card.IsDestroyed) break;
+                                inHand = player.Hand.Cards.Contains(card) || isEncounter;
+                                inStash = player.Stash.Cards.Contains(card);
+                                if (!IsAbilityActiveInOutOfCombat(ab.ActiveIn, inHand, inStash))
+                                    break;
+                                if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                                    break;
+
+                                beforeResetVal = card.GetAttribute(counterAttr);
+                                var loopPrevId = abCtx.ActiveExecution.AbilityId;
+                                var loopPrevObj = abCtx.ActiveExecution.Ability;
+                                abCtx.ActiveExecution.AbilityId = ab.Id;
+                                abCtx.ActiveExecution.Ability = ab;
+                                anyMutationAfterPreAura = true;
+                                bool nextExecuted;
+                                try
+                                {
+                                    nextExecuted = AbilityExecutor.ExecuteAction(ab.Action, card, abCtx);
+                                    if (nextExecuted)
+                                    {
+                                        result.TriggeredAbilityLogs.Add($"{card.Template.InternalName}:{ab.Id}:{evName}");
+                                    }
+                                }
+                                finally
+                                {
+                                    abCtx.ActiveExecution.AbilityId = loopPrevId;
+                                    abCtx.ActiveExecution.Ability = loopPrevObj;
+                                }
+
+                                if (!nextExecuted) break;
+                                afterResetVal = card.GetAttribute(counterAttr);
+                            }
                         }
                     }
                 }
@@ -1222,6 +1342,13 @@ public static class OutOfCombatController
             OnDetailedTriggeredEvent = (evName, actor, src, tgt, subj, attr, prev, cur) =>
             {
                 if (dispatchDepth >= MaxDispatchDepth) return;
+                if (string.Equals(evName, "TTriggerOnPlayerAttributeChanged", StringComparison.Ordinal)
+                    && !string.IsNullOrEmpty(attr)
+                    && (subj == null || ReferenceEquals(subj, player))
+                    && Math.Abs(cur - prev) > 1e-6)
+                {
+                    result.DispatchedPlayerAttributeChangeEvents.Add(attr);
+                }
                 DispatchOutOfCombat(evName, src, tgt, subj ?? actor, attr, prev, cur);
             }
         };

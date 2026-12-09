@@ -36,6 +36,14 @@ public sealed class EncounterStepResult
     public bool TransitionsToPedestal { get; set; }
     public bool TransitionsToSubEncounter { get; set; }
     public int GoldSpent { get; set; }
+    /// <summary>奇遇步骤满槽溢出且为付费零卖价卡时的退费金额（不属于真实花钱，也不属于真实赚金）。</summary>
+    public int OverflowPaidRefundGold { get; set; }
+    /// <summary>奇遇步骤满槽溢出物品按权威卖价自动折卖入账的金币（属于真实 Gold Gain，不得抵消 buyPrice 的 Gold Loss）。</summary>
+    public int OverflowAutoSellGold { get; set; }
+    /// <summary>奇遇步骤自身动作（不含 buyPrice）造成的真实金币扣减总额。</summary>
+    public int StepActionGoldLost { get; set; }
+    /// <summary>奇遇步骤自身动作（不含 OverflowAutoSell 与 OverflowPaidRefund）造成的真实金币增益总额。</summary>
+    public int StepActionGoldGained { get; set; }
     public int ExperienceAwarded { get; set; }
     /// <summary>D2-P1-09：奇遇步骤内直接 +Level 的级数，交由 RunEngine 统一执行升级加血/解锁格/OnPlayerLeveledUp 闭环。</summary>
     public int DirectLevelsGained { get; set; }
@@ -276,6 +284,22 @@ public sealed class EncounterStepEngine
             playerState.ModifyAttribute("Gold", "Subtract", buyPrice);
             result.GoldSpent = buyPrice;
         }
+        int goldBeforeStepAbilities = Math.Max(0, (int)Math.Round(ComputeEffectivePlayerAttr(playerState, EPlayerAttributeType.Gold)));
+        int trackedAbilityGoldLost = 0;
+        int trackedAbilityGoldGained = 0;
+        ctx.OnDetailedTriggeredEvent = (evName, _, _, _, subj, attr, prev, cur) =>
+        {
+            if (!string.Equals(evName, "TTriggerOnPlayerAttributeChanged", StringComparison.Ordinal)) return;
+            if (!string.Equals(attr, "Gold", StringComparison.OrdinalIgnoreCase)) return;
+            if (subj != null && !ReferenceEquals(subj, playerState)) return;
+
+            int prevClamped = Math.Max(0, (int)Math.Round(prev));
+            int curClamped = Math.Max(0, (int)Math.Round(cur));
+            if (curClamped < prevClamped)
+                trackedAbilityGoldLost += prevClamped - curClamped;
+            else if (curClamped > prevClamped)
+                trackedAbilityGoldGained += curClamped - prevClamped;
+        };
 
         // P2-06：消费 TSelectionRequirement.Consumes 指定的消耗卡（如门票/钥匙）
         ConsumeSelectionRequirementCards(poolTpl, coreTpl, ctx, playerState, result);
@@ -332,7 +356,20 @@ public sealed class EncounterStepEngine
         finally
         {
             AbilityExecutor.SetOutOfCombatSpawnOverflowHandler(ctx, null);
+            ctx.OnDetailedTriggeredEvent = null;
         }
+
+        // 校准步骤动作期间全部非经 AbilityExecutor 的金币改动（如 EmptyFreeDealFallbackGold 或光环修正），保留先扣后加的双向明细
+        int goldAfterStepAbilities = Math.Max(0, (int)Math.Round(ComputeEffectivePlayerAttr(playerState, EPlayerAttributeType.Gold)));
+        int actualAbilityGoldNet = goldAfterStepAbilities - goldBeforeStepAbilities;
+        int trackedAbilityGoldNet = trackedAbilityGoldGained - trackedAbilityGoldLost;
+        int residualAbilityGold = actualAbilityGoldNet - trackedAbilityGoldNet;
+        if (residualAbilityGold > 0)
+            trackedAbilityGoldGained += residualAbilityGold;
+        else if (residualAbilityGold < 0)
+            trackedAbilityGoldLost += -residualAbilityGold;
+        result.StepActionGoldLost = trackedAbilityGoldLost;
+        result.StepActionGoldGained = trackedAbilityGoldGained;
 
         // Bug 5：结算本步 TActionGameSpawnCards 满槽溢出物品，避免手牌+仓库空位不足时白吞物品与金币：
         // 1) 有卖价物品按权威 SellPrice（含 Value 与双倍经济）自动折卖入账；
@@ -357,6 +394,7 @@ public sealed class EncounterStepEngine
                 if (autoSellGold > 0)
                 {
                     totalAutoSellGold += autoSellGold;
+                    result.OverflowAutoSellGold += autoSellGold;
                     playerState.ModifyAttribute("Gold", "Add", autoSellGold);
                     result.ChangeLogs.Add($"OverflowAutoSell:{overflowCore.Template.Id}:+{autoSellGold}g");
                 }
@@ -380,6 +418,7 @@ public sealed class EncounterStepEngine
                     if (refundGold > 0)
                     {
                         playerState.ModifyAttribute("Gold", "Add", refundGold);
+                        result.OverflowPaidRefundGold += refundGold;
                         result.ChangeLogs.Add($"OverflowPaidRefund:{zeroSellOverflowCount}/{totalAttempted}:+{refundGold}g");
                     }
                 }
@@ -1977,7 +2016,10 @@ public sealed class EncounterStepEngine
                 };
                 int autoSellGold = RunState.ResolveAuthoritativeSellPrice(tempEntry, core, _repo.GameMode.StandardPrices, _run.CustomRules);
                 if (autoSellGold > 0)
+                {
                     _run.AddPlayerGold(autoSellGold);
+                    result.OverflowAutoSellGold += autoSellGold;
+                }
                 result.ChangeLogs.Add($"OverflowAutoSell:{core.Template.Id}:+{autoSellGold}g");
                 return null;
             }

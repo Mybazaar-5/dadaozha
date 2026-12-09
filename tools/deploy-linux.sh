@@ -34,7 +34,7 @@ done
 if [ ${#MISSING_DLLS[@]} -gt 0 ]; then
     echo "[ERROR] 缺少原版游戏共享库: ${MISSING_DLLS[*]}"
     echo "[ERROR] 开源发布包依版权规范不含上述原版商业 DLL，请先在您的 Windows 电脑上："
-    echo "        1) 运行一次根目录的 启动大巴扎.bat（或 BazaarHub\\BazaarHub.exe，会自动补齐到 server-linux/ 与 data/），或按 LOCAL_ASSET_EXTRACTION.md 手动提取；"
+    echo "        1) 运行一次压缩包内的 BazaarHub\\BazaarHub.exe（会自动补齐到 server-linux/ 与 data/），或按 LOCAL_ASSET_EXTRACTION.md 手动提取；"
     echo "        2) 再将补齐后的 server-linux/ 与 data/ 上传到本机后重新执行 deploy-linux.sh。"
     exit 1
 fi

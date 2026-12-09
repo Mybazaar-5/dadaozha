@@ -165,6 +165,139 @@ public sealed class CounterAndBootstrapsRegressionTests
     }
 
     // ════════════════════════════════════════════════════════════════════════
+    // 2b. Bootstraps Bug 2：单次消费跨越多个 50 金阈值（45+60=105 / 单次 120）同帧连升 2 件并精准留余
+    // ════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void Bootstraps_Gold_SingleSpendCrossingMultipleThresholds_45Plus60_UpgradesTwiceAndLeavesRemainder5()
+    {
+        var repo = Repo.Value;
+        var bootsTpl = repo.GetCard(BootstrapsId)!;
+        var silverItems = repo.AlwaysSpawnableItems
+            .Where(c => c.Id != BootstrapsId
+                && c.CardSize == CardSize.Small
+                && c.Tiers != null
+                && c.Tiers.ContainsKey("Silver")
+                && c.Tiers.ContainsKey("Gold"))
+            .Take(2)
+            .ToList();
+        Assert.Equal(2, silverItems.Count);
+
+        var p = CreatePlayer("p1", "Pyg", HeroNames.Pygmalien, 500, gold: 200, income: 5);
+        var boots = new CardInstance(bootsTpl, CardTier.Gold, instanceId: "boots_carry_105");
+        var itemA = new CardInstance(silverItems[0], CardTier.Silver, instanceId: "silver_a");
+        var itemB = new CardInstance(silverItems[1], CardTier.Silver, instanceId: "silver_b");
+        Assert.True(p.Hand.TryPlaceAtFirstContiguousEmptySlot(boots));
+        Assert.True(p.Hand.TryPlaceAtFirstContiguousEmptySlot(itemA));
+        Assert.True(p.Stash.TryPlaceAtFirstContiguousEmptySlot(itemB));
+
+        // 第 1 次花 45 金：Custom_1 = 45，未满 50 不升阶
+        p.Gold = 155;
+        var r1 = OutOfCombatController.OnPlayerAttributeChanged(p, "Gold", 200, 155, repo, new Random(19));
+        Assert.Empty(r1.UpgradedCards);
+        Assert.Equal(45, boots.GetAttribute("Custom_1"));
+
+        // 第 2 次单次花 60 金（累计 45 + 60 = 105，跨越 2 个 50 金阈值）：同帧连升 2 件银卡为金卡，余数精准为 5！
+        p.Gold = 95;
+        var r2 = OutOfCombatController.OnPlayerAttributeChanged(p, "Gold", 155, 95, repo, new Random(19));
+        Assert.Equal(CardTier.Gold, itemA.Tier);
+        Assert.Equal(CardTier.Gold, itemB.Tier);
+        Assert.Contains(itemA, r2.UpgradedCards);
+        Assert.Contains(itemB, r2.UpgradedCards);
+        Assert.Equal(5, boots.GetAttribute("Custom_1"));
+    }
+
+    [Fact]
+    public void Bootstraps_Gold_SingleSpend120_UpgradesTwoItemsInSingleEventAndLeavesRemainder20()
+    {
+        var repo = Repo.Value;
+        var bootsTpl = repo.GetCard(BootstrapsId)!;
+        var silverItems = repo.AlwaysSpawnableItems
+            .Where(c => c.Id != BootstrapsId
+                && c.CardSize == CardSize.Small
+                && c.Tiers != null
+                && c.Tiers.ContainsKey("Silver")
+                && c.Tiers.ContainsKey("Gold"))
+            .Take(2)
+            .ToList();
+        Assert.Equal(2, silverItems.Count);
+
+        var p = CreatePlayer("p1", "Pyg", HeroNames.Pygmalien, 500, gold: 200, income: 5);
+        var boots = new CardInstance(bootsTpl, CardTier.Gold, instanceId: "boots_carry_120");
+        var itemA = new CardInstance(silverItems[0], CardTier.Silver, instanceId: "silver_120_a");
+        var itemB = new CardInstance(silverItems[1], CardTier.Silver, instanceId: "silver_120_b");
+        Assert.True(p.Hand.TryPlaceAtFirstContiguousEmptySlot(boots));
+        Assert.True(p.Hand.TryPlaceAtFirstContiguousEmptySlot(itemA));
+        Assert.True(p.Stash.TryPlaceAtFirstContiguousEmptySlot(itemB));
+
+        // 单次消费 120 金：跨 2 档 50 金，同帧升 2 件银卡至金卡且精准余 20
+        p.Gold = 80;
+        var res = OutOfCombatController.OnPlayerAttributeChanged(p, "Gold", 200, 80, repo, new Random(23));
+        Assert.Equal(CardTier.Gold, itemA.Tier);
+        Assert.Equal(CardTier.Gold, itemB.Tier);
+        Assert.Contains(itemA, res.UpgradedCards);
+        Assert.Contains(itemB, res.UpgradedCards);
+        Assert.Equal(20, boots.GetAttribute("Custom_1"));
+    }
+
+    [Fact]
+    public void Bootstraps_Gold_SingleSpend120_NoEligibleLowerTierTargets_ConvergesSafelyWithoutInfiniteLoop()
+    {
+        var repo = Repo.Value;
+        var bootsTpl = repo.GetCard(BootstrapsId)!;
+        var goldOnlyTarget = repo.AlwaysSpawnableItems.First(c =>
+            c.Id != BootstrapsId
+            && c.CardSize == CardSize.Small
+            && c.Tiers != null
+            && c.Tiers.ContainsKey("Gold")
+            && c.Tiers.ContainsKey("Diamond"));
+
+        var p = CreatePlayer("p1", "Pyg", HeroNames.Pygmalien, 500, gold: 400, income: 5);
+        var boots = new CardInstance(bootsTpl, CardTier.Gold, instanceId: "boots_no_target");
+        // 仅放一件同为 Gold 阶的物品（对 Gold 阶 Bootstraps 无可升低阶目标）
+        var alreadyGold = new CardInstance(goldOnlyTarget, CardTier.Gold, instanceId: "already_gold");
+        Assert.True(p.Hand.TryPlaceAtFirstContiguousEmptySlot(boots));
+        Assert.True(p.Hand.TryPlaceAtFirstContiguousEmptySlot(alreadyGold));
+
+        p.Gold = 280;
+        var res = OutOfCombatController.OnPlayerAttributeChanged(p, "Gold", 400, 280, repo, new Random(29));
+        Assert.Empty(res.UpgradedCards);
+        Assert.Equal(CardTier.Gold, alreadyGold.Tier);
+        Assert.Equal(20, boots.GetAttribute("Custom_1"));
+    }
+
+    [Fact]
+    public void AntiRegression_TourSchedule_And_TreasureMap_ResetToZeroInSinglePass()
+    {
+        var repo = Repo.Value;
+        const string tourScheduleId = "b4e92058-e5e7-4490-8fd8-2a7a18976359";
+        const string treasureMapId = "d54ad2ca-0c6b-4ea6-b38d-1f4cc6c12d84";
+
+        foreach (var candidateId in new[] { tourScheduleId, treasureMapId })
+        {
+            var tpl = repo.CardsById.Values.FirstOrDefault(c =>
+                c.Id.StartsWith(candidateId[..8], StringComparison.OrdinalIgnoreCase));
+            if (tpl == null) continue;
+
+            var tier = Enum.Parse<CardTier>(tpl.StartingTier ?? "Silver", ignoreCase: true);
+            var card = new CardInstance(tpl, tier, instanceId: "ctrl_" + candidateId[..8]);
+            var resetAb = card.ActiveAbilities.FirstOrDefault(a =>
+                SelfCounterAbilityClassifier.Classify(card, a, "TTriggerOnFightEnded", isCombat: false)
+                == SelfCounterAbilityKind.ConditionalPostReset);
+            Assert.NotNull(resetAb);
+
+            var p = CreatePlayer("p1", "P1", HeroNames.Vanessa, 500, gold: 20, income: 5);
+            Assert.True(p.Hand.TryPlaceAtFirstContiguousEmptySlot(card));
+            // 预置超出阈值的计数，确认单次战斗结束清零归 0 且只触发 1 次重置
+            card.PermanentAdd["Custom_2"] = 10;
+            var batch = OutOfCombatController.OnFightEnded(p, "PVP", "Win", repo, new Random(31));
+            Assert.Equal(0, card.GetAttribute("Custom_2"));
+            int resetCount = batch.TriggeredAbilityLogs.Count(l => l.Contains($":{resetAb!.Id}:TTriggerOnFightEnded", StringComparison.Ordinal));
+            Assert.Equal(1, resetCount);
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
     // 3. Shield Bash（Gold，每 5 次护盾充能）：精确第 5 次与第 10 次触发（非第 6/12 次）
     // ════════════════════════════════════════════════════════════════════════
 
