@@ -493,10 +493,11 @@ internal static class TimeScaleScopeManager
         bool isPickerWaiting = owner != null && owner.IsEncounterPickerWaitingForInput();
         bool isModalOpen = (CustomGameplayUI.Instance != null && CustomGameplayUI.Instance.IsModalPanelOpen)
             || (owner != null && owner.IsFightMenuDialogOpen());
+        bool isStorageMoving = owner != null && owner.IsStorageMoving();
 
         bool hasShortTransition = false;
         if (!inCombatOrReplay && !isPaused && !isSceneTransitioning && !netGuard
-            && !isDragging && !isTooltipVisible && !isPickerWaiting && !isModalOpen)
+            && !isDragging && !isTooltipVisible && !isPickerWaiting && !isModalOpen && !isStorageMoving)
         {
             hasShortTransition = _inNewDayTransition
                 || HasActiveVisualScope(now)
@@ -2227,10 +2228,38 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         return false;
     }
 
+    internal bool IsStorageMoving()
+    {
+        try
+        {
+            var bm = GameInspector.GetBoardManagerCached();
+            if (bm != null && !(bm is UnityEngine.Object bmUo && bmUo == null))
+            {
+                return _getBmStorageMoving != null
+                    ? _getBmStorageMoving(bm)
+                    : (_bmStorageMovingProp?.GetValue(bm) is bool sm && sm);
+            }
+        }
+        catch { }
+        return false;
+    }
+
     internal bool HasActiveNonCombatVisualTransition()
     {
         try
         {
+            var bm = GameInspector.GetBoardManagerCached();
+            bool bmAlive = bm != null && !(bm is UnityEngine.Object bmUo && bmUo == null);
+            if (bmAlive)
+            {
+                // 排除 StorageMoving：官服 ToggleIsMoving() 使用受 Time.timeScale 缩放的 WaitForSeconds(0.60f)，
+                // 而 HideStorageItems() 使用挂钟 Task.Delay(250ms)；背包翻板期间维持 1x 可彻底根除时钟撕裂与提前归池卡槽
+                bool storageMoving = _getBmStorageMoving != null
+                    ? _getBmStorageMoving(bm)
+                    : (_bmStorageMovingProp?.GetValue(bm) is bool sm && sm);
+                if (storageMoving) return false;
+            }
+
             var nd = _getDataNewDayTransition != null ? _getDataNewDayTransition() : _dataNewDayTransitionProp?.GetValue(null);
             if (nd != null && !(nd is UnityEngine.Object ndUo && ndUo == null)
                 && (_getNewDayIsActive != null ? _getNewDayIsActive(nd) : (_newDayIsActiveProp?.GetValue(nd) is bool ndActive && ndActive)))
@@ -2238,10 +2267,8 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 return true;
             }
 
-            var bm = GameInspector.GetBoardManagerCached();
-            if (bm != null && !(bm is UnityEngine.Object bmUo && bmUo == null))
+            if (bmAlive)
             {
-                if (_getBmStorageMoving != null ? _getBmStorageMoving(bm) : (_bmStorageMovingProp?.GetValue(bm) is bool sm && sm)) return true;
                 if (_getBmIsCarpetUnrolling != null ? _getBmIsCarpetUnrolling(bm) : (_bmIsCarpetUnrollingProp?.GetValue(bm) is bool cu && cu)) return true;
                 if (_bmHasCardsToRevealMethod?.Invoke(bm, null) is bool rev && rev) return true;
                 if (GameInspector.HasCardsPendingRemoval()) return true;

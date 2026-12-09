@@ -118,6 +118,21 @@ internal static partial class CompatAuditPatch
     private static PropertyInfo _ccDraggedCardProp;
     private static MethodInfo _ccDraggedCardSetter;
     private static FieldInfo _ccDraggedCardBackingField;
+
+    // P0-2 / P1-1 / P1-2：GameStateSync 状态对齐、OnErrorMessageReceived 脏 CurrentEncounterId 清理与 CanBeClicked 僵尸 MoveSequence 清理
+    private static FieldInfo _appStateSemaphoreField;
+    private static FieldInfo _appStateCachedCombatSimField;
+    private static FieldInfo _ccMoveSequenceField;
+    private static int _stateSyncAppStateReconcileInFlight;
+    private static int _stateSyncAppStateReconcileGen;
+    private static int _stateSyncAppStateReconciledCount;
+    private static int _dirtyCurrentEncounterIdClearedCount;
+    private static int _staleMoveSequenceClearedCount;
+    private static bool _hasOptimisticSelectEncounter;
+    private static Guid? _optimisticPrevEncounterId;
+    private static Guid _optimisticSelectedTemplateId;
+    private static ERunState _optimisticStateAtSend;
+    private static float _optimisticSelectedAtRealtime = -999f;
     private static PropertyInfo _epmcPickerAnimCompleteProp;
     private static MethodInfo _epmcPickerAnimCompleteSetter;
     private static FieldInfo _epmcPickerAnimCompleteBackingField;
@@ -1686,6 +1701,14 @@ internal static partial class CompatAuditPatch
         _currentSellZoneHovered = false;
         ResetShowCardHintDedupeCache();
 
+        // P0-2 / P1-2 跨局复位：清空状态对齐重入锁、递增代次取消遗留重试并清空发包前乐观选卡快照
+        Interlocked.Increment(ref _stateSyncAppStateReconcileGen);
+        Interlocked.Exchange(ref _stateSyncAppStateReconcileInFlight, 0);
+        _hasOptimisticSelectEncounter = false;
+        _optimisticPrevEncounterId = null;
+        _optimisticSelectedTemplateId = Guid.Empty;
+        _optimisticSelectedAtRealtime = -999f;
+
         // 问题 3：强清原生跨局残留静态拖拽锁与选卡动画锁（Data.ResetRunData 经 ClearRunScopedCaches 必达此处）
         ResetVanillaStaticInteractionLocks("ResetPedestalAndDragRunScopedCaches");
     }
@@ -2995,12 +3018,27 @@ internal static partial class CompatAuditPatch
             // 关键：当服务端返回 NetMessageAggregate([NetMessageError, NetMessageGameStateSync]) 时，
             // Cmd.ExecuteAndProcess 不会调用 NetworkManager.HandleCommandErrorMessage，而是经 NetMessageProcessor 分发至 AppState.OnErrorMessageReceived
             var appStateType = GameInspector.FindTypeSafe("TheBazaar.AppState");
+            _appStateSemaphoreField = appStateType?.GetField("_stateSemaphore", BindingFlags.NonPublic | BindingFlags.Static);
+            _appStateCachedCombatSimField = appStateType?.GetField("_cachedCombatSim", BindingFlags.NonPublic | BindingFlags.Static);
+
             var onErrMsg = appStateType == null ? null : AccessTools.Method(appStateType, "OnErrorMessageReceived", new[] { typeof(NetMessageError) });
             if (onErrMsg != null && patcher.TryPatchMethod(
                 onErrMsg,
                 postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(AppStateOnErrorMessageReceivedPostfix)),
                 optional: true,
                 label: "AppState.OnErrorMessageReceived"))
+            {
+                _pedestalHintsPatchedCount++;
+            }
+
+            // P1-2：记录 SelectEncounterCommand 发包前脏写的 Data.CurrentEncounterId，服务端报错未切态时安全回滚
+            var selectEncounterCmd = appStateType == null ? null : AccessTools.Method(appStateType, "SelectEncounterCommand", new[] { typeof(InstanceId) });
+            if (selectEncounterCmd != null && patcher.TryPatchMethod(
+                selectEncounterCmd,
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(AppStateSelectEncounterCommandTrackPrefix)),
+                postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(AppStateSelectEncounterCommandTrackPostfix)),
+                optional: true,
+                label: "AppState.SelectEncounterCommand.DirtyIdTrack"))
             {
                 _pedestalHintsPatchedCount++;
             }
@@ -3013,6 +3051,19 @@ internal static partial class CompatAuditPatch
                 postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(GameStateHandlerHandleMessagePostfix)),
                 optional: true,
                 label: "GameStateHandler.HandleMessage"))
+            {
+                _pedestalHintsPatchedCount++;
+            }
+
+            // P1-1：CardController.CanBeClicked 清理已失活/被 DOKill 杀死的僵尸 MoveSequence，避免永久静默拒点
+            var ccMoveSeqType = typeof(CardController);
+            _ccMoveSequenceField = ccMoveSeqType.GetField("MoveSequence", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var canBeClicked = AccessTools.Method(ccMoveSeqType, "CanBeClicked", new[] { typeof(UnityEngine.EventSystems.PointerEventData) });
+            if (canBeClicked != null && _ccMoveSequenceField != null && patcher.TryPatchMethod(
+                canBeClicked,
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(CardControllerCanBeClickedMoveSeqGuardPrefix)),
+                optional: true,
+                label: "CardController.CanBeClicked.StaleMoveSeqGuard"))
             {
                 _pedestalHintsPatchedCount++;
             }
@@ -3640,6 +3691,7 @@ internal static partial class CompatAuditPatch
             {
                 RecoverPendingPedestalCommit($"NetworkManager.HandleCommandErrorMessage({message?.ErrorType})");
             }
+            TryClearDirtyCurrentEncounterIdOnError($"NetworkManager.HandleCommandErrorMessage({message?.ErrorType})");
         }
         catch { }
     }
@@ -3668,6 +3720,34 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
+    private static void AppStateSelectEncounterCommandTrackPrefix(InstanceId instanceId)
+    {
+        try
+        {
+            if (TheBazaar.Data.Entities != null
+                && TheBazaar.Data.Entities.TryGetValue(instanceId, out var card)
+                && card != null)
+            {
+                _optimisticPrevEncounterId = TheBazaar.Data.CurrentEncounterId;
+                _optimisticSelectedTemplateId = card.TemplateId;
+                _optimisticStateAtSend = TheBazaar.Data.CurrentState != null
+                    ? TheBazaar.Data.CurrentState.StateName
+                    : (TheBazaar.AppState.CurrentState is TheBazaar.RunAppState ras ? ras.StateName : ERunState.Choice);
+                _optimisticSelectedAtRealtime = Time.unscaledTime;
+                _hasOptimisticSelectEncounter = true;
+            }
+        }
+        catch { }
+    }
+
+    private static void AppStateSelectEncounterCommandTrackPostfix(bool __result)
+    {
+        if (!__result)
+        {
+            _hasOptimisticSelectEncounter = false;
+        }
+    }
+
     private static void AppStateOnErrorMessageReceivedPostfix(NetMessageError message)
     {
         try
@@ -3675,6 +3755,85 @@ internal static partial class CompatAuditPatch
             if (_hasPendingPedestalCommit || _pedestalCommitInFlight || (IsInPedestalContext() && IsPedestalProcessingFlagStuck()))
             {
                 RecoverPendingPedestalCommit($"AppState.OnErrorMessageReceived({message?.ErrorType})");
+            }
+            TryClearDirtyCurrentEncounterIdOnError($"AppState.OnErrorMessageReceived({message?.ErrorType})");
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// P1-2：AppState.SelectEncounterCommand 发包前会乐观脏写 Data.CurrentEncounterId，
+    /// 若服务端返回错误且未切换状态，安全回滚/清理脏写值，防止后续 CardController.UpdateData 将同模板选项误锁为 IsLockedToSocket=true。
+    /// </summary>
+    private static void TryClearDirtyCurrentEncounterIdOnError(string source)
+    {
+        try
+        {
+            Guid? curEncId = TheBazaar.Data.CurrentEncounterId;
+            if (!curEncId.HasValue)
+            {
+                _hasOptimisticSelectEncounter = false;
+                return;
+            }
+
+            var curEncCtrl = TheBazaar.Data.CurrentEncounterController;
+            var curAppState = TheBazaar.AppState.CurrentState;
+            var curDataState = TheBazaar.Data.CurrentState;
+
+            // 路径 A：精确命中刚刚 SelectEncounterCommand 的发包前脏写，且服务端未切态、未真正进入该遭遇
+            if (_hasOptimisticSelectEncounter
+                && (Time.unscaledTime - _optimisticSelectedAtRealtime) <= 6.0f
+                && curEncId.Value == _optimisticSelectedTemplateId)
+            {
+                bool dataUnchanged = curDataState == null || curDataState.StateName == _optimisticStateAtSend;
+                bool appUnchanged = curAppState is not TheBazaar.RunAppState curRas || curRas.StateName == _optimisticStateAtSend;
+                bool notEnteredTarget = !IsUnityObjectAlive(curEncCtrl)
+                    || curEncCtrl.CardData == null
+                    || curEncCtrl.CardData.TemplateId != _optimisticSelectedTemplateId;
+
+                if (dataUnchanged && appUnchanged && notEnteredTarget)
+                {
+                    TheBazaar.Data.CurrentEncounterId = _optimisticPrevEncounterId;
+                    _hasOptimisticSelectEncounter = false;
+                    RecordCompatHackHit("P1-DirtyEncId", ref _dirtyCurrentEncounterIdClearedCount, source);
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[CompatAuditPatch] {source} 后检测到发包前脏写 Data.CurrentEncounterId={curEncId.Value} 且未切态，已安全回滚为 {(_optimisticPrevEncounterId?.ToString() ?? "null")}。");
+                    return;
+                }
+            }
+
+            // 路径 B：停留在纯选项态（Choice/LevelUp/TournamentPvpChoice）且无活跃遭遇控制器，直接清理残留脏值
+            bool inChoiceSelectionAppState = curAppState is TheBazaar.ChoiceState
+                or TheBazaar.LevelUpState
+                or TheBazaar.TournamentPvpChoiceState;
+            bool inChoiceSelectionDataState = curDataState == null
+                || curDataState.StateName is ERunState.Choice or ERunState.LevelUp or ERunState.TournamentPvpChoice;
+
+            if (!IsUnityObjectAlive(curEncCtrl) && inChoiceSelectionAppState && inChoiceSelectionDataState)
+            {
+                TheBazaar.Data.CurrentEncounterId = null;
+                _hasOptimisticSelectEncounter = false;
+                RecordCompatHackHit("P1-DirtyEncId", ref _dirtyCurrentEncounterIdClearedCount, source + ":ChoiceFallback");
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[CompatAuditPatch] {source} 后在选项态 ({curAppState?.GetType().Name}) 检测到残留 Data.CurrentEncounterId={curEncId.Value} 且无活跃遭遇控制器，已安全清零。");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.TryClearDirtyCurrentEncounterIdOnError: " + ex.Message);
+        }
+    }
+
+    private static void CardControllerCanBeClickedMoveSeqGuardPrefix(CardController __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance) || _ccMoveSequenceField == null) return;
+            if (_ccMoveSequenceField.GetValue(__instance) is DG.Tweening.Sequence seq
+                && !DG.Tweening.TweenExtensions.IsActive(seq))
+            {
+                _ccMoveSequenceField.SetValue(__instance, null);
+                RecordCompatHackHit("P1-MoveSeq", ref _staleMoveSequenceClearedCount, "ClearedInactiveMoveSequence");
             }
         }
         catch { }
@@ -3701,17 +3860,22 @@ internal static partial class CompatAuditPatch
         try
         {
             bool recentRecovery = _hasLastRecoveredPedestalCardId && (Time.unscaledTime - _lastRecoveredPedestalAt <= 3f);
-            if (!_hasPendingPedestalCommit && !_pedestalCommitInFlight && !recentRecovery && !IsPedestalProcessingFlagStuck())
-                return;
+            bool needPedestalVerify = _hasPendingPedestalCommit || _pedestalCommitInFlight || recentRecovery || IsPedestalProcessingFlagStuck();
+            InstanceId verifyCardId = needPedestalVerify
+                ? (_pendingPedestalCardId != default ? _pendingPedestalCardId : _lastRecoveredPedestalCardId)
+                : default;
 
-            InstanceId verifyCardId = _pendingPedestalCardId != default ? _pendingPedestalCardId : _lastRecoveredPedestalCardId;
             if (__result == null || __result.IsCompleted)
             {
-                PostToMainThread(() => VerifyPedestalPostStateSyncRecovery(verifyCardId));
+                if (needPedestalVerify)
+                {
+                    PostToMainThread(() => VerifyPedestalPostStateSyncRecovery(verifyCardId));
+                }
+                ScheduleAppStateReconcileAfterGameStateSync();
                 return;
             }
 
-            __result = WrapPedestalStateSyncRecoveryTask(__result, verifyCardId);
+            __result = WrapGameStateSyncPostActionsTask(__result, needPedestalVerify, verifyCardId);
         }
         catch (Exception ex)
         {
@@ -3719,7 +3883,7 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static async Task WrapPedestalStateSyncRecoveryTask(Task inner, InstanceId verifyCardId)
+    private static async Task WrapGameStateSyncPostActionsTask(Task inner, bool needPedestalVerify, InstanceId verifyCardId)
     {
         try
         {
@@ -3727,7 +3891,117 @@ internal static partial class CompatAuditPatch
         }
         finally
         {
-            PostToMainThread(() => VerifyPedestalPostStateSyncRecovery(verifyCardId));
+            if (needPedestalVerify)
+            {
+                PostToMainThread(() => VerifyPedestalPostStateSyncRecovery(verifyCardId));
+            }
+            ScheduleAppStateReconcileAfterGameStateSync();
+        }
+    }
+
+    private static void ScheduleAppStateReconcileAfterGameStateSync()
+    {
+        int gen = Interlocked.Increment(ref _stateSyncAppStateReconcileGen);
+        // 必须强制推迟至下一主线程帧（EnqueueNextFrame），确保外层 GameMessageHandler<T>.Handle 的 finally { IsProcessing = false; } 先落盘
+        MainThreadDispatcher.EnqueueNextFrame(() => TryReconcileAppStateAfterGameStateSyncOnMain(gen, retryIndex: 0));
+    }
+
+    private static bool IsExplicitInteractiveRunState(ERunState state)
+    {
+        return state == ERunState.LevelUp
+            || state == ERunState.Choice
+            || state == ERunState.Encounter
+            || state == ERunState.Loot
+            || state == ERunState.Pedestal
+            || state == ERunState.TournamentPvpChoice;
+    }
+
+    /// <summary>
+    /// P0-2：GameStateHandler.HandleMessage 仅同步 Data 与卡牌视图、从未调用 AppState.SetState。
+    /// 同步完成后延迟到下一主线程帧，在严格守卫（非战斗/非回放/非切态/非观战/防重入）下将滞留旧态的 AppState 对齐至 Data.CurrentState.StateName；
+    /// 若遇 1 帧瞬态锁/过场标志，自动补最多 2 次短延迟重试（150ms / 400ms）防漏对齐。
+    /// </summary>
+    private static void TryReconcileAppStateAfterGameStateSyncOnMain(int gen, int retryIndex)
+    {
+        if (Volatile.Read(ref _stateSyncAppStateReconcileGen) != gen)
+            return;
+
+        if (Interlocked.CompareExchange(ref _stateSyncAppStateReconcileInFlight, 1, 0) != 0)
+            return;
+
+        bool releaseImmediately = true;
+        try
+        {
+            if (IsObservedBoardSyncActiveSafe()) return;
+
+            var dataStateObj = TheBazaar.Data.CurrentState;
+            if (dataStateObj == null) return;
+
+            ERunState dataState = dataStateObj.StateName;
+            if (!IsExplicitInteractiveRunState(dataState)) return;
+
+            var curAppState = TheBazaar.AppState.CurrentState;
+            if (curAppState == null) return;
+
+            string curAppTypeName = curAppState.GetType().Name;
+            if (curAppState is TheBazaar.CombatState
+                || curAppState is TheBazaar.PVPCombatState
+                || curAppState is TheBazaar.ReplayState
+                || curAppState is TheBazaar.EndRunVictoryState
+                || curAppState is TheBazaar.EndRunDefeatState
+                || string.Equals(curAppTypeName, "StartRunAppState", StringComparison.Ordinal)
+                || string.Equals(curAppTypeName, "StartTournamentSpectateAppState", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (curAppState is not TheBazaar.RunAppState curRunAppState) return;
+            if (curRunAppState.StateName == dataState) return;
+            if (_appStateCachedCombatSimField?.GetValue(null) != null) return;
+
+            // 严格避开活跃消息处理、正在进行的 SetState 切态信号量及棋盘过场；若仅为瞬态忙标志则短延迟重试最多 2 次
+            bool transientBusy = TheBazaar.AppState.SimHandlersProcessing
+                || (_appStateSemaphoreField?.GetValue(null) is SemaphoreSlim sem && sem.CurrentCount == 0)
+                || IsBoardTransitioning()
+                || (TheBazaar.Data.TransitionOut?.IsProcessing ?? false)
+                || (TheBazaar.Data.TransitionIn?.IsProcessing ?? false);
+
+            if (transientBusy)
+            {
+                if (retryIndex < 2)
+                {
+                    int delayMs = retryIndex == 0 ? 150 : 400;
+                    int nextRetry = retryIndex + 1;
+                    _ = Task.Delay(delayMs).ContinueWith(_ =>
+                    {
+                        if (Volatile.Read(ref _stateSyncAppStateReconcileGen) != gen) return;
+                        MainThreadDispatcher.EnqueueNextFrame(() => TryReconcileAppStateAfterGameStateSyncOnMain(gen, nextRetry));
+                    }, TaskScheduler.Default);
+                }
+                return;
+            }
+
+            RecordCompatHackHit("P0-StateSyncAlign", ref _stateSyncAppStateReconciledCount, $"{curRunAppState.StateName}->{dataState}");
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"[CompatAuditPatch] GameStateSync 完成后检测到状态机分裂 (AppState={curRunAppState.StateName}, Data={dataState}, retry={retryIndex})，自动调用 AppState.SetState({dataState}) 对齐。");
+
+            Task setTask = TheBazaar.AppState.SetState(dataState);
+            if (setTask != null && !setTask.IsCompleted)
+            {
+                releaseImmediately = false;
+                _ = setTask.ContinueWith(_ => Interlocked.Exchange(ref _stateSyncAppStateReconcileInFlight, 0), TaskScheduler.Default);
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.TryReconcileAppStateAfterGameStateSyncOnMain: " + ex.Message);
+        }
+        finally
+        {
+            if (releaseImmediately)
+            {
+                Interlocked.Exchange(ref _stateSyncAppStateReconcileInFlight, 0);
+            }
         }
     }
 

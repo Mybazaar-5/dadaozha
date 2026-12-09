@@ -19,15 +19,19 @@ using UnityEngine;
 namespace BazaarLauncher;
 
 /// <summary>
-/// Bug 9 专项防护（离店 +1 XP 触发升级与按背包动画并发互锁 + 小退重连跨局静态残留死锁）：
+/// Bug 9 与背包开关稳态专项防护（离店 +1 XP 触发升级与按背包并发互锁 + 开关背包防吞事件选项 + 触类旁通卡槽防提前归池 + 小退重连跨局静态残留死锁）：
 ///   1. 阻断离店清场 / 经验球飞入 / 升级入场动画期间打开背包（仅拦开包、永不拦关包），避免双动画相撞把新发升级卡孤儿化；
-///   2. 清理 BoardManager.EncounterChoicesToStash 中的销毁/卡死残留，解除 ToggleStorage() L2596 永久锁死，并在关包后兜底恢复隐身/失活的 EncounterController 与 RewardController；
-///   3. 清理 Data.SequenceProcessor 中因场景卸载导致 SpawnedNodeSequenceComponent==null 而卡在 TryPool()==false 的僵尸节点，并在 Data.Reset() 复位 IsStorageEnabled / VisualSequenceGate / EncounterPickerMapController 静态锁，彻底根治「小退不行」；
-///   4. 为进入或重连至 LevelUpState 挂载轻量稳态翻牌与显形看门狗，确保手牌与全部升级选项必然可见可点。
+///   2. 严格尊重官服 BoardManager.EncounterChoicesToStash 并发锁：仅清理 null/已销毁/!activeInHierarchy 项，或距最近实际 ToggleStorage >3.5s 且 !IsHidingStorageItems 且无活跃 Timeline 的真僵尸锁；
+///   3. 加固 EncounterController 开关包幂等性（PullFromSocket 防覆盖 socketAnchor、PlayStashIn 停旧时间线/归零脏 time/找回激活卡槽、TimelineIsCompleted 改用 TrySetResult 保证 director.time=0 必执行）与真视觉恢复（localScale / BoxCollider / 父节点与 mapOffset / Timeline 归零）；
+///   4. 守卫 BoardManager.CleanUpOpponentBoardAnchorSockets 在背包过渡与隐藏期短路跳过，并兜底超时复位卡死的 _isHidingStorageItems 与存活对手区卡可见性；
+///   5. 清理 Data.SequenceProcessor 僵尸节点、复位 Data.Reset() 静态锁，并维持 LevelUpState 稳态翻牌与真视觉恢复看门狗。
 /// </summary>
 internal static partial class CompatAuditPatch
 {
+    private const float ZombieStashLockTimeoutSec = 3.5f;
+
     private static FieldInfo _lsuBmEncounterChoicesToStashField;
+    private static FieldInfo _lsuBmIsHidingStorageItemsField;
     private static MethodInfo _lsuBmSetStorageOpenFromSystemMethod;
     private static FieldInfo _lsuSeqProcNodeModelsField;
     private static FieldInfo _lsuGateActivatorsField;
@@ -37,13 +41,24 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _lsuPickerSetIsExitingMethod;
     private static FieldInfo _lsuEcStashInTimelineField;
     private static FieldInfo _lsuEcStashOutTimelineField;
+    private static FieldInfo _lsuEcSocketAnchorField;
+    private static FieldInfo _lsuEcMapOffsetField;
+    private static FieldInfo _lsuEcTimelineCompleteField;
+    private static MethodInfo _lsuEcStopTimelineMethod;
+    private static MethodInfo _lsuEcTimelineIsCompletedMethod;
+    private static PropertyInfo _lsuPdStateProp;
+    private static PropertyInfo _lsuPdTimeProp;
+    private static MethodInfo _lsuPdStopMethod;
+    private static EventInfo _lsuPdStoppedEvent;
     private static FieldInfo _lsuTiCardRevealDataModelField;
     private static FieldInfo _lsuTiPlayerCarpetDataModelField;
     private static MethodInfo _lsuNodeModelResetSpawnStateMethod;
     private static MethodInfo _lsuNodeModelDisableBehavioursMethod;
 
     private static float _lsuLastLevelUpStartRealtime = -999f;
+    private static float _lsuLastToggleStorageRealtime = -999f;
     private static float _lsuStorageMovingObservedSince = -1f;
+    private static float _lsuIsHidingStorageObservedSince = -1f;
     private static int _lsuStashCloseSweepSeq;
     private static int _lsuLevelUpWatchdogSeq;
     private static readonly HashSet<string> _lsuGuardLogOnce = new(StringComparer.Ordinal);
@@ -52,7 +67,9 @@ internal static partial class CompatAuditPatch
     private static void ClearLevelUpStashGuardCaches()
     {
         _lsuLastLevelUpStartRealtime = -999f;
+        _lsuLastToggleStorageRealtime = -999f;
         _lsuStorageMovingObservedSince = -1f;
+        _lsuIsHidingStorageObservedSince = -1f;
         Interlocked.Increment(ref _lsuStashCloseSweepSeq);
         Interlocked.Increment(ref _lsuLevelUpWatchdogSeq);
     }
@@ -64,9 +81,10 @@ internal static partial class CompatAuditPatch
 
         try
         {
-            // 1. BoardManager：储物箱开关竞态防线 + 残留锁清理 + 关包恢复
+            // 1. BoardManager：储物箱开关竞态防线 + 残留锁超时清理 + 卡槽防提前归池 + 关包稳态恢复
             var bmType = typeof(BoardManager);
             _lsuBmEncounterChoicesToStashField = bmType.GetField("EncounterChoicesToStash", anyInst);
+            _lsuBmIsHidingStorageItemsField = bmType.GetField("_isHidingStorageItems", anyInst);
             _lsuBmSetStorageOpenFromSystemMethod = AccessTools.Method(bmType, "SetStorageOpenFromSystemAsync", new[] { typeof(bool) });
 
             var tryToggleStorage = AccessTools.Method(bmType, "TryToggleStorage", Type.EmptyTypes);
@@ -90,10 +108,56 @@ internal static partial class CompatAuditPatch
                     label: "Compat.LevelUpStash.BoardManager.ToggleStorage");
             }
 
-            // EncounterController 储物箱时间线字段缓存（判断条目是否真正在播放动画）
+            var cleanUpOppSockets = AccessTools.Method(bmType, "CleanUpOpponentBoardAnchorSockets", Type.EmptyTypes);
+            if (cleanUpOppSockets != null)
+            {
+                patcher.TryPatchMethod(
+                    cleanUpOppSockets,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardCleanUpOpponentSocketsGuardPrefix)),
+                    optional: true,
+                    label: "Compat.LevelUpStash.BoardManager.CleanUpOpponentBoardAnchorSockets");
+            }
+
+            // EncounterController 储物箱时间线、卡槽锚点与开关包幂等性防线
             var ecType = typeof(EncounterController);
             _lsuEcStashInTimelineField = ecType.GetField("_stashInTimeline", anyInst);
             _lsuEcStashOutTimelineField = ecType.GetField("_stashOutTimeline", anyInst);
+            _lsuEcSocketAnchorField = ecType.GetField("socketAnchor", anyInst);
+            _lsuEcMapOffsetField = ecType.GetField("mapOffset", anyInst);
+            _lsuEcTimelineCompleteField = ecType.GetField("timelineComplete", anyInst);
+            _lsuEcStopTimelineMethod = AccessTools.Method(ecType, "StopTimeline");
+            _lsuEcTimelineIsCompletedMethod = AccessTools.Method(ecType, "TimelineIsCompleted");
+            EnsurePlayableDirectorReflectionCached(_lsuEcStashInTimelineField?.FieldType ?? _lsuEcStashOutTimelineField?.FieldType);
+
+            var pullFromSocket = AccessTools.Method(ecType, "PullFromSocket", Type.EmptyTypes);
+            if (pullFromSocket != null)
+            {
+                patcher.TryPatchMethod(
+                    pullFromSocket,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EncounterPullFromSocketGuardPrefix)),
+                    optional: true,
+                    label: "Compat.LevelUpStash.EncounterController.PullFromSocket");
+            }
+
+            var playStashIn = AccessTools.Method(ecType, "PlayStashIn", Type.EmptyTypes);
+            if (playStashIn != null)
+            {
+                patcher.TryPatchMethod(
+                    playStashIn,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EncounterPlayStashInGuardPrefix)),
+                    optional: true,
+                    label: "Compat.LevelUpStash.EncounterController.PlayStashIn");
+            }
+
+            if (_lsuEcTimelineIsCompletedMethod != null)
+            {
+                patcher.TryPatchMethod(
+                    _lsuEcTimelineIsCompletedMethod,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EncounterTimelineIsCompletedSafePrefix)),
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(EncounterTimelineIsCompletedFinalizer)),
+                    optional: true,
+                    label: "Compat.LevelUpStash.EncounterController.TimelineIsCompleted");
+            }
 
             // 2. SequenceProcessor & Data.Reset：根治「小退不行」跨重连视觉序列僵尸节点与静态锁残留
             var spType = typeof(SequenceProcessor);
@@ -189,7 +253,7 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    // ── 防线 1：BoardManager.TryToggleStorage / ToggleStorage ────────────────
+    // ── 防线 1：BoardManager.TryToggleStorage / ToggleStorage / 卡槽防提前归池 ──
 
     private static bool LevelUpStashTryToggleStoragePrefix(BoardManager __instance)
     {
@@ -210,11 +274,12 @@ internal static partial class CompatAuditPatch
                     return false;
                 }
 
-                SanitizeEncounterChoicesToStash(__instance, forceClearIfIdle: true);
+                RecoverStuckIsHidingStorageIfNeeded(__instance);
+                SanitizeEncounterChoicesToStash(__instance, allowTimedOutZombieClear: true);
             }
             else
             {
-                // 背包已打开时必须保证永远能关上：修复 IsStorageEnabled 遗留 false、StorageMoving 超时卡死与 EncounterChoicesToStash 残留
+                // 背包已打开时必须保证永远能关上：仅清理已销毁项或 >3.5s 真僵尸锁，绝不提前拆毁正常在途 VFX/Timeline 锁
                 if (!Data.IsStorageEnabled)
                 {
                     Data.EnableStorage(enable: true);
@@ -222,7 +287,8 @@ internal static partial class CompatAuditPatch
                 }
 
                 RecoverStuckStorageMovingIfNeeded(__instance);
-                SanitizeEncounterChoicesToStash(__instance, forceClearIfIdle: true);
+                RecoverStuckIsHidingStorageIfNeeded(__instance);
+                SanitizeEncounterChoicesToStash(__instance, allowTimedOutZombieClear: true);
             }
         }
         catch (Exception ex)
@@ -244,7 +310,8 @@ internal static partial class CompatAuditPatch
             {
                 Data.EnableStorage(enable: true);
             }
-            SanitizeEncounterChoicesToStash(__instance, forceClearIfIdle: true);
+            RecoverStuckIsHidingStorageIfNeeded(__instance);
+            SanitizeEncounterChoicesToStash(__instance, allowTimedOutZombieClear: true);
         }
         catch (Exception ex)
         {
@@ -258,26 +325,222 @@ internal static partial class CompatAuditPatch
         {
             if (!IsUnityObjectAlive(__instance)) return;
 
-            // __state == true 表示本次是由开包转为关包（且 Data.IsStorageOpen 已切回 false）
-            if (__state && !Data.IsStorageOpen)
+            // 仅当 Data.IsStorageOpen 实际发生翻转时刷新时间戳（若原版 L2596 因并发锁早退，不续命 3.5s 僵尸计时）
+            bool isNowOpen = Data.IsStorageOpen;
+            if (isNowOpen != __state)
             {
-                int delayMs = Math.Max(450, (int)(__instance.StorageAnimationTime * 1000f) + 450);
-                int seq = Interlocked.Increment(ref _lsuStashCloseSweepSeq);
-                _ = Task.Delay(delayMs).ContinueWith(_ =>
+                _lsuLastToggleStorageRealtime = Time.unscaledTime;
+                if (isNowOpen)
                 {
-                    if (Volatile.Read(ref _lsuStashCloseSweepSeq) != seq) return;
-                    BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() =>
-                    {
-                        if (Volatile.Read(ref _lsuStashCloseSweepSeq) != seq) return;
-                        RecoverOpponentAndLevelUpCardsAfterStorageClose(__instance);
-                    });
-                }, TaskScheduler.Default);
+                    // 重新开包时取消此前关包预约的稳态恢复检查
+                    Interlocked.Increment(ref _lsuStashCloseSweepSeq);
+                }
+            }
+
+            // __state == true && !isNowOpen 表示本次已由开包切回关包：预约分阶段稳态兜底检查
+            if (__state && !isNowOpen)
+            {
+                int animMs = Math.Max(250, (int)(__instance.StorageAnimationTime * 1000f));
+                int stage1Ms = Math.Max(1000, animMs + 750);
+                int stage2Ms = Math.Max(2200, animMs + 1950);
+                int stage3Ms = Math.Max(3800, animMs + 3550);
+                int seq = Interlocked.Increment(ref _lsuStashCloseSweepSeq);
+
+                ScheduleStorageCloseSteadyCheck(__instance, seq, stage1Ms, allowTimeoutForceRecover: false);
+                ScheduleStorageCloseSteadyCheck(__instance, seq, stage2Ms, allowTimeoutForceRecover: false);
+                ScheduleStorageCloseSteadyCheck(__instance, seq, stage3Ms, allowTimeoutForceRecover: true);
             }
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("[LevelUpStashGuard] ToggleStoragePostfix 异常: " + ex.Message);
         }
+    }
+
+    private static void ScheduleStorageCloseSteadyCheck(BoardManager bm, int seq, int delayMs, bool allowTimeoutForceRecover)
+    {
+        _ = Task.Delay(delayMs).ContinueWith(_ =>
+        {
+            if (Volatile.Read(ref _lsuStashCloseSweepSeq) != seq) return;
+            BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() =>
+            {
+                if (Volatile.Read(ref _lsuStashCloseSweepSeq) != seq) return;
+                RecoverOpponentAndLevelUpCardsAfterStorageClose(bm, allowTimeoutForceRecover);
+            });
+        }, TaskScheduler.Default);
+    }
+
+    private static bool BoardCleanUpOpponentSocketsGuardPrefix(BoardManager __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return false;
+
+            // 在背包开启、翻板动画、HideStorageItems 隐藏期或仍有存活 EncounterChoicesToStash 尚未归位时，
+            // 严禁提前将 childCount==0 或暂隐对手卡的卡槽剥离/归池失活
+            if (Data.IsStorageOpen || __instance.StorageMoving || __instance.IsHidingStorageItems)
+            {
+                return false;
+            }
+            if (HasLiveEncounterChoicesToStash(__instance))
+            {
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[LevelUpStashGuard] CleanUpOpponentSocketsGuardPrefix 异常: " + ex.Message);
+        }
+        return true;
+    }
+
+    private static bool EncounterPullFromSocketGuardPrefix(EncounterController __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return false;
+            var bm = Singleton<BoardManager>.Instance;
+            if (!IsUnityObjectAlive(bm)) return true;
+
+            // 若卡牌父节点已是 BoardManager（说明上次 PullFromSocket 后尚未归位），禁止重复覆写 socketAnchor
+            if (__instance.transform.parent == bm.transform)
+            {
+                if (_lsuEcSocketAnchorField != null)
+                {
+                    var existingAnchor = _lsuEcSocketAnchorField.GetValue(__instance) as Transform;
+                    if (!IsUnityObjectAlive(existingAnchor) || existingAnchor == bm.transform)
+                    {
+                        Transform authSocket = ResolveAuthoritativeSocketTransform(__instance);
+                        if (IsUnityObjectAlive(authSocket))
+                        {
+                            _lsuEcSocketAnchorField.SetValue(__instance, authSocket);
+                        }
+                    }
+                }
+                RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "BlockedDuplicatePullFromSocket");
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[LevelUpStashGuard] PullFromSocketPrefix 异常: " + ex.Message);
+        }
+        return true;
+    }
+
+    private static void EncounterPlayStashInGuardPrefix(EncounterController __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return;
+            var bm = Singleton<BoardManager>.Instance;
+
+            // 1. 若 _stashOutTimeline 仍在播放或残留非 0 时间，先安全停止并归零，避免与入场时间线互踩
+            object outDir = _lsuEcStashOutTimelineField?.GetValue(__instance);
+            if (IsUnityObjectAlive(outDir)
+                && (IsPlayableDirectorPlayingSafe(outDir) || Math.Abs(GetPlayableDirectorTimeSafe(outDir)) > 1e-6))
+            {
+                StopEncounterTimelineSafe(__instance, outDir);
+                RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "StoppedStaleStashOutOnPlayStashIn");
+            }
+
+            // 2. 若 _stashInTimeline 非播放态但 time != 0.0（历史异常跳过归零导致 L288 永久静默 return），先复位 time = 0.0
+            object inDir = _lsuEcStashInTimelineField?.GetValue(__instance);
+            if (IsUnityObjectAlive(inDir)
+                && !IsPlayableDirectorPlayingSafe(inDir)
+                && Math.Abs(GetPlayableDirectorTimeSafe(inDir)) > 1e-6)
+            {
+                SetPlayableDirectorTimeSafe(inDir, 0.0);
+                RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "ResetDirtyStashInTimelineTime");
+            }
+
+            // 3. 校验并恢复有效的 socketAnchor（避免空锚点、指向 BoardManager 或已被归池失活的卡槽）
+            if (_lsuEcSocketAnchorField != null)
+            {
+                var anchor = _lsuEcSocketAnchorField.GetValue(__instance) as Transform;
+                bool anchorInvalid = !IsUnityObjectAlive(anchor)
+                    || (IsUnityObjectAlive(bm) && anchor == bm.transform)
+                    || !anchor.gameObject.activeInHierarchy;
+
+                if (anchorInvalid)
+                {
+                    Transform authSocket = ResolveAuthoritativeSocketTransform(__instance);
+                    if (IsUnityObjectAlive(authSocket))
+                    {
+                        EnsureSocketAnchorActiveAndMounted(bm, authSocket);
+                        _lsuEcSocketAnchorField.SetValue(__instance, authSocket);
+                        RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "RecoveredSocketAnchorOnPlayStashIn");
+                    }
+                    else if (IsUnityObjectAlive(anchor) && (!IsUnityObjectAlive(bm) || anchor != bm.transform))
+                    {
+                        EnsureSocketAnchorActiveAndMounted(bm, anchor);
+                    }
+                }
+            }
+
+            if (!__instance.gameObject.activeSelf)
+            {
+                __instance.gameObject.SetActive(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[LevelUpStashGuard] PlayStashInPrefix 异常: " + ex.Message);
+        }
+    }
+
+    private static bool EncounterTimelineIsCompletedSafePrefix(EncounterController __instance, object __0)
+    {
+        try
+        {
+            // 若必要反射句柄不完整则回退原方法，由下方 Finalizer 兜底保证 director.time = 0.0
+            if (_lsuEcTimelineCompleteField == null || _lsuEcTimelineIsCompletedMethod == null)
+                return true;
+
+            if (__0 != null && IsUnityObjectAlive(__0))
+            {
+                EnsurePlayableDirectorReflectionCached(__0.GetType());
+                if (_lsuPdStoppedEvent == null)
+                    return true;
+
+                UnsubscribeTimelineCompletedSafe(__instance, __0);
+            }
+
+            // 用 TrySetResult(true) 替代原版 SetResult(true)，避免并发重叠完成抛 InvalidOperationException 跳过 director.time = 0.0
+            if (IsUnityObjectAlive(__instance) && _lsuEcTimelineCompleteField.GetValue(__instance) is TaskCompletionSource<bool> tcs)
+            {
+                if (!tcs.TrySetResult(true))
+                {
+                    RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "TimelineTrySetResultAlreadyCompleted");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[LevelUpStashGuard] TimelineIsCompletedSafePrefix 异常: " + ex.Message);
+        }
+        finally
+        {
+            if (__0 != null && IsUnityObjectAlive(__0))
+            {
+                SetPlayableDirectorTimeSafe(__0, 0.0);
+            }
+        }
+        return false;
+    }
+
+    private static Exception EncounterTimelineIsCompletedFinalizer(object __0, Exception __exception)
+    {
+        if (__0 != null && IsUnityObjectAlive(__0))
+        {
+            SetPlayableDirectorTimeSafe(__0, 0.0);
+        }
+        if (__exception is InvalidOperationException)
+        {
+            RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "TimelineFinalizerSwallowedDuplicateResult");
+            return null;
+        }
+        return __exception;
     }
 
     private static bool ShouldBlockOpeningStorageNow(BoardManager bm, out string reason)
@@ -352,33 +615,137 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static void SanitizeEncounterChoicesToStash(BoardManager bm, bool forceClearIfIdle)
+    private static void RecoverStuckIsHidingStorageIfNeeded(BoardManager bm)
     {
-        if (_lsuBmEncounterChoicesToStashField?.GetValue(bm) is not IList list || list.Count == 0)
+        if (!IsUnityObjectAlive(bm) || !bm.IsHidingStorageItems)
+        {
+            _lsuIsHidingStorageObservedSince = -1f;
+            return;
+        }
+
+        // 翻板动画仍在进行或背包处于打开态时属于正常过渡，不计超时
+        if (bm.StorageMoving || Data.IsStorageOpen)
+        {
+            _lsuIsHidingStorageObservedSince = -1f;
+            return;
+        }
+
+        float now = Time.unscaledTime;
+        if (_lsuIsHidingStorageObservedSince < 0f)
+        {
+            _lsuIsHidingStorageObservedSince = now;
+        }
+
+        bool exceededSinceToggle = _lsuLastToggleStorageRealtime > 0f
+            && (now - _lsuLastToggleStorageRealtime) >= ZombieStashLockTimeoutSec;
+        bool exceededSinceObserved = (now - _lsuIsHidingStorageObservedSince) >= ZombieStashLockTimeoutSec;
+
+        if (exceededSinceToggle || exceededSinceObserved)
+        {
+            _lsuBmIsHidingStorageItemsField?.SetValue(bm, false);
+            _lsuIsHidingStorageObservedSince = -1f;
+            RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "ResetStuckIsHidingStorageItems");
+            BazaarLauncherPlugin.Log?.LogWarning("[LevelUpStashGuard] 检测到 BoardManager._isHidingStorageItems 持续卡死 >3.5s，已强制复位为 false");
+        }
+    }
+
+    private static bool HasLiveEncounterChoicesToStash(BoardManager bm)
+    {
+        if (!IsUnityObjectAlive(bm) || _lsuBmEncounterChoicesToStashField?.GetValue(bm) is not IList list || list.Count == 0)
+            return false;
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i] is GameObject go && go != null && go.activeInHierarchy)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasAnyActiveEncounterStashTimeline(BoardManager bm)
+    {
+        if (!IsUnityObjectAlive(bm) || _lsuBmEncounterChoicesToStashField?.GetValue(bm) is not IList list || list.Count == 0)
+            return false;
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i] is GameObject go && go != null && IsEncounterStashTimelineActivelyPlaying(go))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void SanitizeEncounterChoicesToStash(BoardManager bm, bool allowTimedOutZombieClear)
+    {
+        if (!IsUnityObjectAlive(bm) || _lsuBmEncounterChoicesToStashField?.GetValue(bm) is not IList list || list.Count == 0)
             return;
 
-        int removed = 0;
+        float now = Time.unscaledTime;
+        if (_lsuLastToggleStorageRealtime < 0f)
+        {
+            // 若在未观测到 ToggleStorage 前即存在残留条目，以当前时刻作为起算基准，仍严格给足 3.5s 宽限期
+            _lsuLastToggleStorageRealtime = now;
+        }
+
+        bool timedOutZombieWindow = allowTimedOutZombieClear
+            && !bm.StorageMoving
+            && !bm.IsHidingStorageItems
+            && (now - _lsuLastToggleStorageRealtime) >= ZombieStashLockTimeoutSec;
+
+        int removedDead = 0;
+        int removedZombie = 0;
         for (int i = list.Count - 1; i >= 0; i--)
         {
             object item = list[i];
             if (item is not GameObject go || go == null || !go.activeInHierarchy)
             {
                 list.RemoveAt(i);
-                removed++;
+                removedDead++;
                 continue;
             }
 
-            if (forceClearIfIdle && !IsEncounterStashTimelineActivelyPlaying(go))
+            if (timedOutZombieWindow && !IsEncounterStashTimelineActivelyPlaying(go))
             {
+                // 超过 3.5s 仍滞留且无活跃 Timeline、无隐藏期：确认为真僵尸锁，清理并归零空闲脏时间线
+                var ec = go.GetComponent<EncounterController>();
+                if (IsUnityObjectAlive(ec))
+                {
+                    ResetIdleEncounterTimelinesTimeSafe(ec);
+                }
                 list.RemoveAt(i);
-                removed++;
+                removedZombie++;
             }
         }
 
-        if (removed > 0)
+        if (removedDead > 0)
         {
-            RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, $"PrunedEncounterChoicesToStash:{removed}");
+            RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, $"PrunedDeadEncounterChoicesToStash:{removedDead}");
         }
+        if (removedZombie > 0)
+        {
+            RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, $"PrunedTimedOutZombieStashLock:{removedZombie}");
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"[LevelUpStashGuard] 清理 {removedZombie} 项超时(>3.5s)僵尸 EncounterChoicesToStash 锁条目，解除卡死。");
+        }
+    }
+
+    private static void EnsurePlayableDirectorReflectionCached(Type directorType)
+    {
+        if (_lsuPdStateProp != null && _lsuPdTimeProp != null && _lsuPdStopMethod != null && _lsuPdStoppedEvent != null)
+            return;
+
+        directorType ??= GameInspector.FindTypeSafe("UnityEngine.Playables.PlayableDirector");
+        if (directorType == null) return;
+
+        const BindingFlags pubInst = BindingFlags.Public | BindingFlags.Instance;
+        _lsuPdStateProp ??= directorType.GetProperty("state", pubInst);
+        _lsuPdTimeProp ??= directorType.GetProperty("time", pubInst);
+        _lsuPdStopMethod ??= directorType.GetMethod("Stop", pubInst, null, Type.EmptyTypes, null);
+        _lsuPdStoppedEvent ??= directorType.GetEvent("stopped", pubInst);
     }
 
     private static bool IsEncounterStashTimelineActivelyPlaying(GameObject go)
@@ -395,8 +762,8 @@ internal static partial class CompatAuditPatch
         if (!IsUnityObjectAlive(directorObj)) return false;
         try
         {
-            var stateProp = directorObj.GetType().GetProperty("state", BindingFlags.Public | BindingFlags.Instance);
-            object stateVal = stateProp?.GetValue(directorObj, null);
+            EnsurePlayableDirectorReflectionCached(directorObj.GetType());
+            object stateVal = _lsuPdStateProp?.GetValue(directorObj, null);
             return stateVal != null && string.Equals(stateVal.ToString(), "Playing", StringComparison.Ordinal);
         }
         catch
@@ -405,12 +772,248 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static void RecoverOpponentAndLevelUpCardsAfterStorageClose(BoardManager bm)
+    private static double GetPlayableDirectorTimeSafe(object directorObj)
+    {
+        if (!IsUnityObjectAlive(directorObj)) return 0.0;
+        try
+        {
+            EnsurePlayableDirectorReflectionCached(directorObj.GetType());
+            return _lsuPdTimeProp?.GetValue(directorObj, null) is double t ? t : 0.0;
+        }
+        catch
+        {
+            return 0.0;
+        }
+    }
+
+    private static void SetPlayableDirectorTimeSafe(object directorObj, double time)
+    {
+        if (!IsUnityObjectAlive(directorObj)) return;
+        try
+        {
+            EnsurePlayableDirectorReflectionCached(directorObj.GetType());
+            _lsuPdTimeProp?.SetValue(directorObj, time, null);
+        }
+        catch { }
+    }
+
+    private static void UnsubscribeTimelineCompletedSafe(EncounterController ec, object directorObj)
+    {
+        if (!IsUnityObjectAlive(ec) || !IsUnityObjectAlive(directorObj) || _lsuEcTimelineIsCompletedMethod == null)
+            return;
+        try
+        {
+            EnsurePlayableDirectorReflectionCached(directorObj.GetType());
+            if (_lsuPdStoppedEvent?.EventHandlerType == null) return;
+            Delegate handler = Delegate.CreateDelegate(_lsuPdStoppedEvent.EventHandlerType, ec, _lsuEcTimelineIsCompletedMethod);
+            _lsuPdStoppedEvent.RemoveEventHandler(directorObj, handler);
+        }
+        catch { }
+    }
+
+    private static void StopEncounterTimelineSafe(EncounterController ec, object directorObj)
+    {
+        if (!IsUnityObjectAlive(directorObj)) return;
+        try
+        {
+            if (IsUnityObjectAlive(ec) && _lsuEcStopTimelineMethod != null)
+            {
+                _lsuEcStopTimelineMethod.Invoke(ec, new[] { directorObj });
+            }
+            else
+            {
+                UnsubscribeTimelineCompletedSafe(ec, directorObj);
+                EnsurePlayableDirectorReflectionCached(directorObj.GetType());
+                _lsuPdStopMethod?.Invoke(directorObj, null);
+                if (IsUnityObjectAlive(ec) && _lsuEcTimelineCompleteField?.GetValue(ec) is TaskCompletionSource<bool> tcs)
+                {
+                    tcs.TrySetResult(true);
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            SetPlayableDirectorTimeSafe(directorObj, 0.0);
+        }
+    }
+
+    private static void ResetIdleEncounterTimelinesTimeSafe(EncounterController ec)
+    {
+        if (!IsUnityObjectAlive(ec)) return;
+        object inDir = _lsuEcStashInTimelineField?.GetValue(ec);
+        if (IsUnityObjectAlive(inDir) && !IsPlayableDirectorPlayingSafe(inDir) && Math.Abs(GetPlayableDirectorTimeSafe(inDir)) > 1e-6)
+        {
+            SetPlayableDirectorTimeSafe(inDir, 0.0);
+        }
+        object outDir = _lsuEcStashOutTimelineField?.GetValue(ec);
+        if (IsUnityObjectAlive(outDir) && !IsPlayableDirectorPlayingSafe(outDir) && Math.Abs(GetPlayableDirectorTimeSafe(outDir)) > 1e-6)
+        {
+            SetPlayableDirectorTimeSafe(outDir, 0.0);
+        }
+    }
+
+    private static Transform ResolveAuthoritativeSocketTransform(CardController ctrl)
+    {
+        if (!IsUnityObjectAlive(ctrl)) return null;
+        try
+        {
+            var dict = Data.CardControllerToSocketTransforms;
+            if (dict != null && dict.TryGetValue(ctrl, out var sockets) && sockets != null && sockets.Count > 0)
+            {
+                var sock = sockets[0];
+                if (IsUnityObjectAlive(sock))
+                {
+                    return sock.transform;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static void EnsureSocketAnchorActiveAndMounted(BoardManager bm, Transform socketTransform)
+    {
+        if (!IsUnityObjectAlive(socketTransform)) return;
+        try
+        {
+            if (IsUnityObjectAlive(bm))
+            {
+                Transform oppBoardAnchor = bm.GetAnchor(AnchorSide.Opponent, AnchorType.Board);
+                if (IsUnityObjectAlive(oppBoardAnchor)
+                    && socketTransform.parent != oppBoardAnchor
+                    && (!socketTransform.gameObject.activeInHierarchy
+                        || (socketTransform.parent != null && string.Equals(socketTransform.parent.name, "ObjectPoolCollectionAnchor", StringComparison.Ordinal))))
+                {
+                    socketTransform.SetParent(oppBoardAnchor, worldPositionStays: true);
+                }
+            }
+            if (!socketTransform.gameObject.activeSelf)
+            {
+                socketTransform.gameObject.SetActive(true);
+            }
+        }
+        catch { }
+    }
+
+    private static Vector3 GetEncounterMapOffsetSafe(EncounterController ec)
+    {
+        if (IsUnityObjectAlive(ec) && _lsuEcMapOffsetField?.GetValue(ec) is Vector3 offset)
+        {
+            return offset;
+        }
+        return new Vector3(0f, 0.3f, 0f);
+    }
+
+    private static bool IsVisualScaleCollapsed(Vector3 scale)
+    {
+        return Mathf.Abs(scale.x) < 0.05f || Mathf.Abs(scale.y) < 0.05f || Mathf.Abs(scale.z) < 0.05f;
+    }
+
+    /// <summary>
+    /// 真实视觉恢复单个对手区/升级区 EncounterController：
+    /// 不只调用 ShowCard(true)，而是同步复位两根 Timeline、cardVisuals.localScale、BoxCollider、权威卡槽父节点与 mapOffset。
+    /// </summary>
+    private static bool EnsureEncounterCardVisuallyRestored(BoardManager bm, EncounterController ec, bool allowForceStopTimelines)
+    {
+        if (!IsUnityObjectAlive(ec) || ec == Data.CurrentEncounterController) return false;
+
+        bool timelinePlaying = IsEncounterStashTimelineActivelyPlaying(ec.gameObject);
+        if (timelinePlaying && !allowForceStopTimelines)
+            return false;
+
+        bool goInactive = !ec.gameObject.activeSelf || !ec.gameObject.activeInHierarchy;
+        bool colliderDisabled = ec.BoxCollider != null && !ec.BoxCollider.enabled;
+        GameObject visuals = ec.CardVisuals;
+        bool visualsBroken = visuals != null && (!visuals.activeSelf || IsVisualScaleCollapsed(visuals.transform.localScale));
+        Transform parent = ec.transform.parent;
+        bool detachedOrDeadParent = (IsUnityObjectAlive(bm) && parent == bm.transform)
+            || parent == null
+            || !parent.gameObject.activeInHierarchy;
+        object inDir = _lsuEcStashInTimelineField?.GetValue(ec);
+        object outDir = _lsuEcStashOutTimelineField?.GetValue(ec);
+        bool dirtyTimeline = (!IsPlayableDirectorPlayingSafe(inDir) && Math.Abs(GetPlayableDirectorTimeSafe(inDir)) > 1e-6)
+            || (!IsPlayableDirectorPlayingSafe(outDir) && Math.Abs(GetPlayableDirectorTimeSafe(outDir)) > 1e-6);
+
+        if (!goInactive && ec.IsCardVisible && !colliderDisabled && !visualsBroken && !detachedOrDeadParent && !dirtyTimeline)
+            return false;
+
+        // 1. 停止并归零双 Timeline，消除残留缩放到 0 的动画驱动与脏 time
+        StopEncounterTimelineSafe(ec, outDir);
+        StopEncounterTimelineSafe(ec, inDir);
+
+        // 2. 恢复有效卡槽父节点与 mapOffset 局部坐标
+        if (detachedOrDeadParent)
+        {
+            Transform targetSocket = _lsuEcSocketAnchorField?.GetValue(ec) as Transform;
+            if (!IsUnityObjectAlive(targetSocket) || (IsUnityObjectAlive(bm) && targetSocket == bm.transform))
+            {
+                targetSocket = ResolveAuthoritativeSocketTransform(ec);
+            }
+            if (!IsUnityObjectAlive(targetSocket)
+                && IsUnityObjectAlive(parent)
+                && (!IsUnityObjectAlive(bm) || parent != bm.transform))
+            {
+                // 兜底：若原父卡槽对象仍存活且仅为失活/归池态，回退激活并重新挂载该父节点
+                targetSocket = parent;
+            }
+            if (IsUnityObjectAlive(targetSocket))
+            {
+                EnsureSocketAnchorActiveAndMounted(bm, targetSocket);
+                ec.transform.SetParent(targetSocket, worldPositionStays: true);
+                ec.transform.SetLocalPositionAndRotation(GetEncounterMapOffsetSafe(ec), Quaternion.identity);
+                _lsuEcSocketAnchorField?.SetValue(ec, null);
+            }
+        }
+
+        // 3. 完整恢复节点激活、cardVisuals 缩放、碰撞体与显隐标记
+        if (!ec.gameObject.activeSelf)
+        {
+            ec.gameObject.SetActive(true);
+        }
+        if (visuals != null)
+        {
+            if (IsVisualScaleCollapsed(visuals.transform.localScale))
+            {
+                visuals.transform.localScale = Vector3.one;
+            }
+            if (!visuals.activeSelf)
+            {
+                visuals.SetActive(true);
+            }
+        }
+        if (ec.BoxCollider != null)
+        {
+            ec.BoxCollider.enabled = true;
+        }
+        ec.ShowCard(true);
+        if (IsUnityObjectAlive(bm))
+        {
+            bm.TryRemoveFromEncounterChoicesList(ec.gameObject);
+        }
+        return true;
+    }
+
+    private static void RecoverOpponentAndLevelUpCardsAfterStorageClose(BoardManager bm, bool allowTimeoutForceRecover)
     {
         try
         {
             if (!IsUnityObjectAlive(bm) || Data.IsStorageOpen || bm.StorageMoving || bm.IsRevealing) return;
-            SanitizeEncounterChoicesToStash(bm, forceClearIfIdle: true);
+
+            RecoverStuckIsHidingStorageIfNeeded(bm);
+            if (bm.IsHidingStorageItems) return;
+
+            if (allowTimeoutForceRecover)
+            {
+                SanitizeEncounterChoicesToStash(bm, allowTimedOutZombieClear: true);
+            }
+            else
+            {
+                // 未到 3.5s 超时前仅清理已销毁/失活条目，绝不误拆正在等待 GenerateNonCombatVFX 的合法锁
+                SanitizeEncounterChoicesToStash(bm, allowTimedOutZombieClear: false);
+            }
+
+            bool encounterStashStillInFlight = HasLiveEncounterChoicesToStash(bm) || HasAnyActiveEncounterStashTimeline(bm);
 
             var lookup = Data.CardAndSkillLookup;
             if (lookup?.CardControllerDictionary == null) return;
@@ -422,27 +1025,30 @@ internal static partial class CompatAuditPatch
                 if (!IsUnityObjectAlive(ctrl) || ctrl == Data.CurrentEncounterController) continue;
                 if (ctrl.boardSection != BazaarBoard.ESections.Opponent) continue;
 
-                // 恢复被 HideOpponentItems SetActive(false) 停用但漏恢复的对手区 / 升级区卡
+                if (ctrl is EncounterController ec)
+                {
+                    // 在途动画（含 GenerateNonCombatVFX）尚未超时前不介入 EncounterController，避免抢跑打断入场动画
+                    if (!allowTimeoutForceRecover && encounterStashStillInFlight)
+                        continue;
+
+                    if (EnsureEncounterCardVisuallyRestored(bm, ec, allowForceStopTimelines: allowTimeoutForceRecover))
+                    {
+                        recovered++;
+                    }
+                    continue;
+                }
+
+                // 触类旁通容错：若 HideStorageItems 因单卡销毁中途抛异常中断，补齐其余存活对手区卡（商店/技能/奖励/战利品）可见性
                 if (!ctrl.gameObject.activeSelf)
                 {
                     ctrl.gameObject.SetActive(true);
                     recovered++;
                 }
 
-                if (ctrl is EncounterController ec)
+                if (ctrl is RewardController rc)
                 {
-                    bool colliderDisabled = ec.BoxCollider != null && !ec.BoxCollider.enabled;
-                    if (!ec.IsCardVisible || colliderDisabled)
-                    {
-                        if (ec.BoxCollider != null) ec.BoxCollider.enabled = true;
-                        ec.ShowCard(true);
-                        bm.TryRemoveFromEncounterChoicesList(ec.gameObject);
-                        recovered++;
-                    }
-                }
-                else if (ctrl is RewardController rc)
-                {
-                    if (!rc.IsCardVisible)
+                    bool colliderDisabled = rc.BoxCollider != null && !rc.BoxCollider.enabled;
+                    if (!rc.IsCardVisible || colliderDisabled)
                     {
                         if (rc.BoxCollider != null) rc.BoxCollider.enabled = true;
                         rc.ShowCard(true);
@@ -450,18 +1056,23 @@ internal static partial class CompatAuditPatch
                         recovered++;
                     }
                 }
-                else if (!ctrl.IsCardVisible)
+                else
                 {
-                    if (ctrl.BoxCollider != null) ctrl.BoxCollider.enabled = true;
-                    ctrl.ShowCard(true);
-                    recovered++;
+                    bool colliderDisabled = ctrl.BoxCollider != null && !ctrl.BoxCollider.enabled;
+                    if (!ctrl.IsCardVisible || colliderDisabled)
+                    {
+                        if (ctrl.BoxCollider != null) ctrl.BoxCollider.enabled = true;
+                        ctrl.ShowCard(true);
+                        recovered++;
+                    }
                 }
             }
 
             if (recovered > 0)
             {
                 RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, $"StorageCloseRecovered:{recovered}");
-                BazaarLauncherPlugin.Log?.LogInfo($"[LevelUpStashGuard] 关包后兜底恢复 {recovered} 处隐身/失活对手或升级选项卡。");
+                BazaarLauncherPlugin.Log?.LogInfo(
+                    $"[LevelUpStashGuard] 关包稳态兜底恢复 {recovered} 处隐身/缩零/失活对手或升级选项卡 (timeoutStage={allowTimeoutForceRecover})。");
             }
         }
         catch (Exception ex)
@@ -692,7 +1303,8 @@ internal static partial class CompatAuditPatch
     {
         try
         {
-            SanitizeEncounterChoicesToStash(bm, forceClearIfIdle: true);
+            RecoverStuckIsHidingStorageIfNeeded(bm);
+            SanitizeEncounterChoicesToStash(bm, allowTimedOutZombieClear: true);
             if (!Data.IsStorageEnabled) Data.EnableStorage(enable: true);
             if (_lsuBmSetStorageOpenFromSystemMethod != null)
             {
@@ -758,6 +1370,8 @@ internal static partial class CompatAuditPatch
             var bm = Singleton<BoardManager>.Instance;
             if (!IsUnityObjectAlive(bm) || !bm.IsInitialized) return;
             if (Data.IsStorageOpen || bm.StorageMoving) return;
+            RecoverStuckIsHidingStorageIfNeeded(bm);
+            if (bm.IsHidingStorageItems) return;
             if (Data.TransitionOut != null && Data.TransitionOut.IsProcessing) return;
             if (bm.IsUpdatingBoard || bm.IsRevealing) return;
 
@@ -780,7 +1394,16 @@ internal static partial class CompatAuditPatch
                 return;
             }
 
-            // 2. 巡检玩家 Hand 物品与无主升级选项卡，恢复任何被 HideOpponentItems / PlayStashOut 误隐身或停用的控制器
+            // 2. 巡检玩家 Hand 物品与无主升级选项卡，执行真视觉恢复（同步复位 localScale / 父节点 / mapOffset / Timeline）
+            // 若刚自动收包且仍处于 3.5s 合法在途动画/VFX 宽限期，跳过介入 EncounterController，避免 1.6s 提前拆锁
+            bool hasLiveStashLock = HasLiveEncounterChoicesToStash(bm) || HasAnyActiveEncounterStashTimeline(bm);
+            if (hasLiveStashLock && _lsuLastToggleStorageRealtime < 0f)
+            {
+                _lsuLastToggleStorageRealtime = Time.unscaledTime;
+            }
+            bool withinStashGrace = hasLiveStashLock
+                && (Time.unscaledTime - _lsuLastToggleStorageRealtime) < ZombieStashLockTimeoutSec;
+
             var lookup = Data.CardAndSkillLookup;
             if (lookup?.CardControllerDictionary == null) return;
 
@@ -792,25 +1415,28 @@ internal static partial class CompatAuditPatch
                 if (ctrl.boardSection != BazaarBoard.ESections.Opponent && ctrl.boardSection != BazaarBoard.ESections.Player)
                     continue;
 
+                if (ctrl is EncounterController ec)
+                {
+                    if (withinStashGrace)
+                        continue;
+
+                    if (EnsureEncounterCardVisuallyRestored(bm, ec, allowForceStopTimelines: !withinStashGrace))
+                    {
+                        recovered++;
+                    }
+                    continue;
+                }
+
                 if (!ctrl.gameObject.activeSelf)
                 {
                     ctrl.gameObject.SetActive(true);
                     recovered++;
                 }
 
-                if (ctrl is EncounterController ec)
+                if (ctrl is RewardController rc)
                 {
-                    if (!ec.IsCardVisible || (ec.BoxCollider != null && !ec.BoxCollider.enabled))
-                    {
-                        if (ec.BoxCollider != null) ec.BoxCollider.enabled = true;
-                        ec.ShowCard(true);
-                        bm.TryRemoveFromEncounterChoicesList(ec.gameObject);
-                        recovered++;
-                    }
-                }
-                else if (ctrl is RewardController rc)
-                {
-                    if (!rc.IsCardVisible)
+                    bool colliderDisabled = rc.BoxCollider != null && !rc.BoxCollider.enabled;
+                    if (!rc.IsCardVisible || colliderDisabled)
                     {
                         if (rc.BoxCollider != null) rc.BoxCollider.enabled = true;
                         rc.ShowCard(true);

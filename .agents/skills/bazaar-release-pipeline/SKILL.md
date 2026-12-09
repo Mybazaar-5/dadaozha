@@ -134,6 +134,35 @@ python .agents/skills/bazaar-release-pipeline/scripts/deploy_remote.py --tag v<X
 
 ---
 
+## 阶段 7：夸克网盘版本归档（可选，读取本机私有配置，安卓大包谨慎触发）
+
+仅当本机用户目录存在 `~/.bazaar-quark-release.json`（**仅存放于本机用户目录，严禁提交到任何仓库**）且本机已安装并授权 `quarkclouddrive` 技能时启用。配置文件结构模板：
+
+```json
+{
+  "rootFolderName": "<ROOT_FOLDER_NAME>",
+  "rootFid": "<ROOT_FOLDER_FID>",
+  "androidDirFid": "<ANDROID_FOLDER_FID>",
+  "pcDirFid": "<PC_FOLDER_FID>",
+  "shareUrl": "<PERMANENT_SHARE_URL>",
+  "passcode": "<OPTIONAL_PASSCODE>",
+  "uploadPolicy": {
+    "pcDefaultUpload": true,
+    "pcArtifactKind": "FullZipOnly",
+    "androidRequireExplicitConfirm": true,
+    "androidArch": "arm64Only"
+  }
+}
+```
+
+执行规则：
+1. **目录与命名约定**：在 `pcDirFid` / `androidDirFid` 下按版本号创建 `v<X.Y.Z>` 子目录，使用本地硬链接临时改名后上传（零磁盘复制、不污染原产物）：
+   - **PC 端**（体量小，仅传完整包）：`大巴扎-PC完整版-v<X.Y.Z>（单机+联机免环境）.zip`（对应 `TheBazaar-SelfHosted-Full-v<X.Y.Z>.zip`）；
+   - **安卓端**（包体较大，**谨慎按需触发**）：除非用户明确要求同步上传安卓包（或未来切换为轻量化框架 APK 后），小版本修补默认跳过上传安卓整包以节省空间与时间；上传时仅传 `arm64` 手机版 `大巴扎-安卓手机版-v<X.Y.Z>.apk`（不传模拟器版）。
+2. **动态永久分享复核**：上传完毕后清理本地硬链接暂存目录，沿用配置中的唯一永久分享链接（夸克文件夹分享自动实时同步新版本，无需重新创建分享），并在最终汇报中附上分享链接（私密链接附提取码）。
+
+---
+
 ## 验收与汇报模板
 
 完成后必须向用户汇报：

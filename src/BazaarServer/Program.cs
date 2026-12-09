@@ -345,6 +345,7 @@ ModEndpoints.Map(app);
 WorkshopEndpoints.Map(app);
 CommunityModEndpoints.Map(app);
 ClientUpdateEndpoints.Map(app, dataRoot);
+AndroidBasePackConfigEndpoints.Map(app, dataRoot);
 MultiplayerEndpointModule.MapEndpoints(app);
 app.MapPlannerEndpoints();
 app.MapAdvisorEndpoints();
@@ -401,13 +402,17 @@ var blockedLegacyJsonPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCas
 };
 app.Use(async (ctx, next) =>
 {
-    if (blockedLegacyJsonPaths.Contains(ctx.Request.Path.Value ?? ""))
+    string reqPath = ctx.Request.Path.Value ?? "";
+    if (blockedLegacyJsonPaths.Contains(reqPath))
     {
         ctx.Response.StatusCode = StatusCodes.Status410Gone;
         return;
     }
     await next();
 });
+
+// 禁止绕过 /api/android/base-pack-config.json 白名单端点直接静态读取原始外置配置
+AndroidBasePackConfigEndpoints.UseBlockDirectStaticConfigAccess(app);
 
 // 动态叠加中文词库（合并 custom_zh_overlay.json 与已启 Mod 哈希词条至 zh-CN.bytes，支持稳定 SHA-256 ETag/304）
 BazaarStaticDataPipeline.UseBazaarDynamicZhCnOverlay(app, dataRoot, stateDir, modHost);
