@@ -163,6 +163,10 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _epmcIsExitingBackingField;
 
     private static FieldInfo _bmDefaultMerchantButtonsField;
+    private static FieldInfo _bmDefaultCombatButtonsField;
+    private static FieldInfo _bmButtonsForRevealField;
+    private static MethodInfo _bmDetermineBoardStatePresMethod;
+    private static MethodInfo _bbmShowButtonsMethod;
     private static MethodInfo _bbmToggleExitMethod;
     private static MethodInfo _bbmToggleRerollMethod;
     private static MethodInfo _bbmEnableExitMethod;
@@ -170,6 +174,8 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _exitBtnShowMethod;
     private static int _pedestalExitCheckSeq;
     private static int _pedestalExitFallbackShownCount;
+    private static int _pedestalMissingSoSelfHealGen;
+    private static int _pedestalMissingSoSelfHealCount;
 
     // 性能优化：用存活登记集合与局内标志取代全场景 FindObjectsByType(..., FindObjectsInactive.Include)
     private static readonly HashSet<Component> _liveBoardPresentations = new();
@@ -425,6 +431,8 @@ internal static partial class CompatAuditPatch
                 _bmDialogOpenProp = bmType.GetProperty("DialogOpen", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _bmRequestDialogCloseMethod = AccessTools.Method(bmType, "RequestDialogClose", Type.EmptyTypes);
                 _bmDefaultMerchantButtonsField = bmType.GetField("defaultMerchantBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                _bmDefaultCombatButtonsField = bmType.GetField("defaultCombatBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                _bmButtonsForRevealField = bmType.GetField("buttonsForReveal", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
                 _cardSocketCtrlType = GameInspector.FindTypeSafe("CardSocketController", "TheBazaar.CardSocketController");
                 _cardCtrlBaseType = GameInspector.FindTypeSafe("CardController", "TheBazaar.CardController");
                 _socketEffectCtrlType = GameInspector.FindTypeSafe("SocketEffectController", "TheBazaar.SocketEffectController");
@@ -462,6 +470,7 @@ internal static partial class CompatAuditPatch
                 }
 
                 var determinePres = AccessTools.Method(bmType, "DetermineBoardStatePresentation", Type.EmptyTypes);
+                _bmDetermineBoardStatePresMethod = determinePres;
                 if (determinePres != null && patcher.TryPatchMethod(
                     determinePres,
                     postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(DetermineBoardStatePresentationPostfix)),
@@ -543,6 +552,17 @@ internal static partial class CompatAuditPatch
                     postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerHideBoardButtonsPostfix)),
                     optional: true,
                     label: "BoardManager.HideBoardButtons"))
+                {
+                    _pedestalHintsPatchedCount++;
+                }
+
+                // B015：RevealBoardButtons 前按当前权威 ERunState 过滤 buttonsForReveal，杜绝残留 defaultMerchantBoardButtons 覆在 3 选 1 界面上方
+                var revealBoardButtons = AccessTools.Method(bmType, "RevealBoardButtons", Type.EmptyTypes);
+                if (revealBoardButtons != null && patcher.TryPatchMethod(
+                    revealBoardButtons,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerRevealBoardButtonsPrefix)),
+                    optional: true,
+                    label: "UpperArea.BoardManager.RevealBoardButtons.StateFilter"))
                 {
                     _pedestalHintsPatchedCount++;
                 }
@@ -877,8 +897,21 @@ internal static partial class CompatAuditPatch
                 _pedestalTemplateField.SetValue(pedestalInstance, resolvedAnyTpl);
             }
 
+            // B012/B015 纵深自愈：PedestalState.OnEnter 落定后若 _encounterAssetDataSO 仍为空且尚未加载出祭坛呈现，主动补载 SO 并重跑 DetermineBoardStatePresentation
+            var bm = GameInspector.GetBoardManagerCached();
+            if (checkStillCurrent && IsUnityObjectAlive(bm) && HasActiveCurrentEncounterId())
+            {
+                bool hasSo = _bmEncounterAssetSoField?.GetValue(bm) is UnityEngine.Object soObj && soObj != null;
+                bool hasPres = IsUnityObjectAlive(GetBoardStatePresentationObj(bm));
+                bool isLoading = _bmIsBoardStatePresLoadingProp?.GetValue(bm) is bool lb && lb;
+                if (!hasSo && !hasPres && !isLoading)
+                {
+                    ScheduleMissingPedestalPresentationSelfHeal(bm, GameInspector.GetDataCurrentEncounterIdGuid());
+                }
+            }
+
             // 问题 3：进入任意祭坛后巡检是否存在合法可作用卡牌；若无合法卡且 CanExit==true 则补显退出按钮防软锁
-            SchedulePedestalNoValidCardExitCheck(GameInspector.GetBoardManagerCached(), pedestalInstance, "PedestalOnEnter", 150, 500, 1100);
+            SchedulePedestalNoValidCardExitCheck(bm, pedestalInstance, "PedestalOnEnter", 150, 500, 1100);
 
             var pedTpl = _pedestalTemplateField?.GetValue(pedestalInstance) as TCardEncounterPedestal
                          ?? resolvedAnyTpl;
@@ -996,7 +1029,8 @@ internal static partial class CompatAuditPatch
                 ReconcilePedestalUpgradedItemVisuals(_lastPedestalUpgradedCardId, "BoardManager.OnStateChanged:LeavePedestal", scanAllPlayerItems: true);
             }
 
-            bool isHardNonPres = IsHardNonPresentationStateName(curStateName) || IsHardNonPresentationRunState();
+            bool isHardNonPres = IsHardNonPresentationRunState()
+                || (IsHardNonPresentationStateName(curStateName) && !IsAppStateTransitioningIntoActivePresentation(curStateName));
             bool isCombatEntry = curStateName is "CombatState" or "PVPCombatState" or "ReplayState";
             bool isLootEntry = curStateName == "LootState";
 
@@ -1551,6 +1585,11 @@ internal static partial class CompatAuditPatch
                             forceBypassThrottle: true);
                         SweepOrphanPedestalChildrenUnderOpponentAnchor(boardManager);
                         ExitAllUpgradePreviewsSafely();
+                    }
+
+                    if (string.Equals(sourceTag, "ReconcilePresentationAfterStateSync", StringComparison.Ordinal))
+                    {
+                        RecoverRewardsAndButtonsAfterStateSyncOnMain(boardManager);
                     }
                 }
                 catch (Exception ex)
@@ -2320,18 +2359,232 @@ internal static partial class CompatAuditPatch
         return false;
     }
 
+    /// <summary>
+    /// B012/B015：识别 GameSimHandler 切态过渡窗口（Data.CurrentState.StateName 已更新为 Pedestal/Encounter 且已写入合法非战斗 EncounterId，
+    /// 但随后一步 AppState.SetState(toState) 尚未执行，导致 AppState.CurrentState 暂时滞留在 ChoiceState / LevelUpState / TournamentPvpChoiceState）。
+    /// 此窗口内绝不可把刚加载的祭坛/事件 SO 当作旧残留清空。
+    /// </summary>
+    private static bool IsAppStateTransitioningIntoActivePresentation(string appStateName)
+    {
+        if (appStateName is not ("ChoiceState" or "TournamentPvpChoiceState" or "LevelUpState"))
+            return false;
+
+        var dataState = GameInspector.GetDataCurrentState();
+        if (GameInspector.GetMember(dataState, "StateName") is not ERunState rs)
+            return false;
+        if (rs != ERunState.Pedestal && rs != ERunState.Encounter)
+            return false;
+
+        Guid curEncGuid = GameInspector.GetDataCurrentEncounterIdGuid();
+        if (curEncGuid == Guid.Empty)
+            return false;
+
+        var cardTpl = GameInspector.GetDataCardById(curEncGuid);
+        if (cardTpl != null && GameInspector.GetMember(cardTpl, "Type") is ECardType ct
+            && (ct == ECardType.CombatEncounter || ct == ECardType.PvpEncounter))
+        {
+            return false;
+        }
+        return true;
+    }
+
     private static bool IsHardNonPresentationState(out string stateName)
     {
         var appState = GameInspector.GetCurrentAppState();
         stateName = appState?.GetType().Name ?? "";
-        if (IsHardNonPresentationStateName(stateName))
-            return true;
         if (IsHardNonPresentationRunState())
         {
             var dataState = GameInspector.GetDataCurrentState();
             stateName = GameInspector.GetMember(dataState, "StateName")?.ToString() ?? stateName;
             return true;
         }
+        if (IsHardNonPresentationStateName(stateName))
+        {
+            if (IsAppStateTransitioningIntoActivePresentation(stateName))
+                return false;
+            return true;
+        }
+        return false;
+    }
+
+    private static void ScheduleMissingPedestalPresentationSelfHeal(object boardManager, Guid expectedEncounterGuid)
+    {
+        if (!IsUnityObjectAlive(boardManager) || expectedEncounterGuid == Guid.Empty) return;
+        if (_bmTryLoadCurrentEncounterSoMethod == null || _bmDetermineBoardStatePresMethod == null) return;
+        int gen = Interlocked.Increment(ref _pedestalMissingSoSelfHealGen);
+        _ = RunMissingPedestalPresentationSelfHealAsync(boardManager, expectedEncounterGuid, gen);
+    }
+
+    private static async Task RunMissingPedestalPresentationSelfHealAsync(object boardManager, Guid expectedEncounterGuid, int gen)
+    {
+        try
+        {
+            await Task.Delay(120);
+            var tcs = new TaskCompletionSource<bool>();
+            PostToMainThread(() =>
+            {
+                try
+                {
+                    if (gen != Volatile.Read(ref _pedestalMissingSoSelfHealGen)
+                        || !IsUnityObjectAlive(boardManager)
+                        || !IsInPedestalContext()
+                        || GameInspector.GetDataCurrentEncounterIdGuid() != expectedEncounterGuid
+                        || IsUnityObjectAlive(GetBoardStatePresentationObj(boardManager))
+                        || (_bmIsBoardStatePresLoadingProp?.GetValue(boardManager) is bool lb && lb))
+                    {
+                        tcs.TrySetResult(false);
+                        return;
+                    }
+                    int count = Interlocked.Increment(ref _pedestalMissingSoSelfHealCount);
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"CompatAuditPatch[B012/B015]: 检测到进入 PedestalState 后 _encounterAssetDataSO 缺失，触发自愈补载 (enc={expectedEncounterGuid}, count={count})");
+                    tcs.TrySetResult(true);
+                }
+                catch
+                {
+                    tcs.TrySetResult(false);
+                }
+            });
+
+            if (!await tcs.Task) return;
+
+            var loadTcs = new TaskCompletionSource<Task>();
+            PostToMainThread(() =>
+            {
+                try
+                {
+                    if (gen != Volatile.Read(ref _pedestalMissingSoSelfHealGen) || !IsUnityObjectAlive(boardManager))
+                    {
+                        loadTcs.TrySetResult(null);
+                        return;
+                    }
+                    loadTcs.TrySetResult(_bmTryLoadCurrentEncounterSoMethod.Invoke(boardManager, null) as Task);
+                }
+                catch
+                {
+                    loadTcs.TrySetResult(null);
+                }
+            });
+
+            var loadTask = await loadTcs.Task;
+            if (loadTask != null)
+            {
+                await loadTask;
+            }
+
+            PostToMainThread(() =>
+            {
+                try
+                {
+                    if (gen != Volatile.Read(ref _pedestalMissingSoSelfHealGen)
+                        || !IsUnityObjectAlive(boardManager)
+                        || !IsInPedestalContext()
+                        || GameInspector.GetDataCurrentEncounterIdGuid() != expectedEncounterGuid
+                        || IsUnityObjectAlive(GetBoardStatePresentationObj(boardManager))
+                        || (_bmIsBoardStatePresLoadingProp?.GetValue(boardManager) is bool lb && lb))
+                    {
+                        return;
+                    }
+                    if (_bmEncounterAssetSoField?.GetValue(boardManager) is UnityEngine.Object soObj && soObj != null)
+                    {
+                        _ = _bmDetermineBoardStatePresMethod.Invoke(boardManager, null) as Task;
+                    }
+                }
+                catch { }
+            });
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// B013 纵深兜底：当真正发生 NetMessageGameStateSync / 重连时，GameStateHandler.SyncItems 以 playRevealAnimation=false 重建 RewardController
+    /// 会跳过 PlaySpawnAnimation/OnSpawnComplete（导致糖果球等 EncounterStep 无价格标、IsCardVisible=false 无法点击），同时 ResetTransientBoardPresentation 可能隐藏按钮。
+    /// 此处在 ReconcilePresentationAfterStateSyncAsync 收尾后统一补齐可见性、价格标与退出键可点态。
+    /// </summary>
+    private static void RecoverRewardsAndButtonsAfterStateSyncOnMain(object boardManager)
+    {
+        if (boardManager is not BoardManager bm || !IsUnityObjectAlive(bm)) return;
+        try
+        {
+            var lookup = TheBazaar.Data.CardAndSkillLookup;
+            var ctrlDict = lookup?.CardControllerDictionary;
+            if (ctrlDict != null && ctrlDict.Count > 0)
+            {
+                List<RewardController> rewardsToHeal = null;
+                foreach (var kv in ctrlDict)
+                {
+                    if (kv.Value is RewardController rc
+                        && IsUnityObjectAlive(rc)
+                        && rc.isActiveAndEnabled
+                        && rc.CardData != null
+                        && rc.boardSection == BazaarBattleService.Models.BazaarBoard.ESections.Opponent
+                        && !IsCardPendingRemoval(rc))
+                    {
+                        rewardsToHeal ??= new List<RewardController>(4);
+                        rewardsToHeal.Add(rc);
+                    }
+                }
+
+                if (rewardsToHeal != null)
+                {
+                    int healed = 0;
+                    for (int i = 0; i < rewardsToHeal.Count; i++)
+                    {
+                        if (EnsureRewardControllerVisibleAfterSync(bm, rewardsToHeal[i]))
+                        {
+                            healed++;
+                        }
+                    }
+                    if (healed > 0)
+                    {
+                        BazaarLauncherPlugin.Log?.LogWarning(
+                            $"CompatAuditPatch[B013]: GameStateSync 后已补齐 {healed} 个 RewardController 的可见性、价格标与点击态");
+                    }
+                }
+            }
+
+            // 仅在普通 Encounter（无全接管自定义 BoardStatePresentation）下确保商店/事件按钮与 Exit 按钮状态同步
+            var curState = TheBazaar.Data.CurrentState;
+            if (curState != null
+                && curState.StateName == ERunState.Encounter
+                && !IsUnityObjectAlive(GetBoardStatePresentationObj(bm)))
+            {
+                var rules = GameInspector.GetMember(curState, "SelectionContextRules");
+                bool canExit = rules == null || (GameInspector.GetMember(rules, "CanExit") is bool ce && ce);
+                _bmDefaultMerchantButtonsField ??= bm.GetType().GetField("defaultMerchantBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(bm);
+                if (IsUnityObjectAlive(merchantButtons))
+                {
+                    var mbType = merchantButtons.GetType();
+                    _bbmShowButtonsMethod ??= mbType.GetMethod("ShowButtons", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                    _bbmEnableExitMethod ??= mbType.GetMethod("EnableExitButton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(bool) }, null);
+                    if (canExit && !IsBoardButtonsManagerVisiblyActive(merchantButtons))
+                    {
+                        _bbmShowButtonsMethod?.Invoke(merchantButtons, null);
+                    }
+                    _bbmEnableExitMethod?.Invoke(merchantButtons, new object[] { canExit });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.RecoverRewardsAndButtonsAfterStateSyncOnMain: " + ex.Message);
+        }
+    }
+
+    private static bool IsBoardButtonsManagerVisiblyActive(object buttonsManager)
+    {
+        if (!IsUnityObjectAlive(buttonsManager)) return false;
+        try
+        {
+            if (buttonsManager is Component comp && comp.gameObject != null && !comp.gameObject.activeInHierarchy)
+                return false;
+            _bbmExitProp ??= buttonsManager.GetType().GetProperty("ExitButton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var exitBtn = _bbmExitProp?.GetValue(buttonsManager) as Component;
+            if (exitBtn != null && exitBtn.gameObject != null && exitBtn.gameObject.activeInHierarchy)
+                return true;
+        }
+        catch { }
         return false;
     }
 
@@ -2683,7 +2936,23 @@ internal static partial class CompatAuditPatch
             if (curStateName is "CombatState" or "PVPCombatState")
             {
                 HideDefaultMerchantButtonsSafely(boardManager);
+                PruneButtonsForReveal(boardManager, removeMerchant: true, removeCombat: false);
                 TryCloseOpenStorageOnCombatEnter(boardManager, "OnStateChanged:" + curStateName);
+            }
+            else if (curStateName == "LootState")
+            {
+                HideDefaultMerchantButtonsSafely(boardManager);
+                PruneButtonsForReveal(boardManager, removeMerchant: true, removeCombat: false);
+            }
+            else if (curStateName is "ChoiceState" or "TournamentPvpChoiceState" or "LevelUpState" or "EndRunVictoryState" or "EndRunDefeatState")
+            {
+                // B015：切入选项/升级/结算态时同步清理残留商户帘幕、刷新/退出按钮以及待揭示队列 buttonsForReveal
+                if (!IsAppStateTransitioningIntoActivePresentation(curStateName))
+                {
+                    HideDefaultMerchantButtonsSafely(boardManager);
+                    HideDefaultCombatButtonsSafely(boardManager);
+                    PruneButtonsForReveal(boardManager, removeMerchant: true, removeCombat: true);
+                }
             }
 
             if (curStateName != "LevelUpState")
@@ -2714,6 +2983,80 @@ internal static partial class CompatAuditPatch
             if (!IsUnityObjectAlive(merchantButtons)) return;
             _bbmHideButtonsMethod ??= merchantButtons.GetType().GetMethod("HideButtons", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
             _bbmHideButtonsMethod?.Invoke(merchantButtons, null);
+        }
+        catch { }
+    }
+
+    private static void HideDefaultCombatButtonsSafely(object boardManager)
+    {
+        if (!IsUnityObjectAlive(boardManager)) return;
+        try
+        {
+            _bmDefaultCombatButtonsField ??= boardManager.GetType().GetField("defaultCombatBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            var combatButtons = _bmDefaultCombatButtonsField?.GetValue(boardManager);
+            if (!IsUnityObjectAlive(combatButtons)) return;
+            _bbmHideButtonsMethod ??= combatButtons.GetType().GetMethod("HideButtons", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            _bbmHideButtonsMethod?.Invoke(combatButtons, null);
+        }
+        catch { }
+    }
+
+    private static void PruneButtonsForReveal(object boardManager, bool removeMerchant, bool removeCombat)
+    {
+        if (!IsUnityObjectAlive(boardManager) || (!removeMerchant && !removeCombat)) return;
+        try
+        {
+            _bmButtonsForRevealField ??= boardManager.GetType().GetField("buttonsForReveal", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            if (_bmButtonsForRevealField?.GetValue(boardManager) is not IList list || list.Count == 0)
+                return;
+
+            _bmDefaultMerchantButtonsField ??= boardManager.GetType().GetField("defaultMerchantBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            _bmDefaultCombatButtonsField ??= boardManager.GetType().GetField("defaultCombatBoardButtons", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            var merchantButtons = removeMerchant ? _bmDefaultMerchantButtonsField?.GetValue(boardManager) : null;
+            var combatButtons = removeCombat ? _bmDefaultCombatButtonsField?.GetValue(boardManager) : null;
+
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                object item = list[i];
+                if ((removeMerchant && merchantButtons != null && ReferenceEquals(item, merchantButtons))
+                    || (removeCombat && combatButtons != null && ReferenceEquals(item, combatButtons)))
+                {
+                    list.RemoveAt(i);
+                }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// B015：BoardManager.RevealBoardButtons 前置过滤，杜绝前序商店切态遗留在 buttonsForReveal 中的 defaultMerchantBoardButtons
+    /// 在 ChoiceState/LevelUpState/CombatState 下被再次 ShowButtons() 覆在顶栏上方。
+    /// </summary>
+    private static void BoardManagerRevealBoardButtonsPrefix(object __instance)
+    {
+        if (!IsUnityObjectAlive(__instance)) return;
+        try
+        {
+            var dataState = GameInspector.GetDataCurrentState();
+            if (GameInspector.GetMember(dataState, "StateName") is not ERunState rs)
+                return;
+
+            if (rs is ERunState.Choice or ERunState.TournamentPvpChoice or ERunState.LevelUp or ERunState.EndRunVictory or ERunState.EndRunDefeat)
+            {
+                PruneButtonsForReveal(__instance, removeMerchant: true, removeCombat: true);
+                HideDefaultMerchantButtonsSafely(__instance);
+                HideDefaultCombatButtonsSafely(__instance);
+            }
+            else if (rs is ERunState.Combat or ERunState.PVPCombat or ERunState.Loot)
+            {
+                PruneButtonsForReveal(__instance, removeMerchant: true, removeCombat: false);
+                HideDefaultMerchantButtonsSafely(__instance);
+            }
+            else if (rs is ERunState.Encounter or ERunState.Pedestal)
+            {
+                PruneButtonsForReveal(__instance, removeMerchant: false, removeCombat: true);
+                HideDefaultCombatButtonsSafely(__instance);
+            }
         }
         catch { }
     }

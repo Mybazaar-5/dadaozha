@@ -720,12 +720,24 @@ internal static partial class CompatAuditPatch
     {
         try
         {
-            if (!repositionExistingCards || __instance == null) return true;
+            if (__instance == null) return true;
             if (_bmCurrentStateProp?.GetValue(__instance) is not ERunState state) return true;
 
-            // 原版仅对 Choice/TournamentPvpChoice 清理待删卡，此处补齐 Encounter / LevelUp / Loot / Pedestal
-            if (state is not (ERunState.Encounter or ERunState.LevelUp or ERunState.Loot or ERunState.Pedestal))
+            bool isChoiceState = state is ERunState.Choice or ERunState.TournamentPvpChoice;
+            // 原版仅在 repositionExistingCards==true 且 Choice/TournamentPvpChoice 下清理待删卡；
+            // 此处补齐：1) Encounter/LevelUp/Loot/Pedestal（repositionExistingCards==true）；
+            //          2) Choice/TournamentPvpChoice 即使 repositionExistingCards==false 也先清空待删旧遭遇卡，防止与新选项同屏叠压。
+            if (!isChoiceState)
+            {
+                if (!repositionExistingCards) return true;
+                if (state is not (ERunState.Encounter or ERunState.LevelUp or ERunState.Loot or ERunState.Pedestal))
+                    return true;
+            }
+            else if (repositionExistingCards)
+            {
+                // Choice + repositionExistingCards==true 原版自身就会调 TryProcessCardsPendingRemoval，放行原版即可
                 return true;
+            }
 
             var cardRemoval = GameInspector.GetDataCardRemoval();
             if (cardRemoval == null) return true;

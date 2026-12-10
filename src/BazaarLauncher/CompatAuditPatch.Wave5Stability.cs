@@ -91,6 +91,8 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _w5RewardWasPurchasedField;
     private static FieldInfo _w5RewardHideCompleteField;
     private static MethodInfo _w5RewardOnSpawnCompleteMethod;
+    private static MethodInfo _w5RewardRegisterAnimBehavMethod;
+    private static MethodInfo _w5RewardUnregisterAnimBehavMethod;
     private static FieldInfo _w5EcPortraitRendererField;
     private static FieldInfo _w5EcAnimatedPortraitInstanceField;
     private static readonly int _w5RewardAnimIsVisibleHash = Animator.StringToHash("isVisible");
@@ -211,6 +213,8 @@ internal static partial class CompatAuditPatch
                 _w5RewardWasPurchasedField = typeof(RewardController).GetField("_wasPurchased", anyInst);
                 _w5RewardHideCompleteField = typeof(RewardController).GetField("hideComplete", anyInst);
                 _w5RewardOnSpawnCompleteMethod = typeof(RewardController).GetMethod("OnSpawnComplete", anyInst, null, new[] { typeof(string) }, null);
+                _w5RewardRegisterAnimBehavMethod = typeof(RewardController).GetMethod("RegisterAnimatorBehaviours", anyInst, null, Type.EmptyTypes, null);
+                _w5RewardUnregisterAnimBehavMethod = typeof(RewardController).GetMethod("UnregisterAnimatorBehaviours", anyInst, null, Type.EmptyTypes, null);
                 _w5EcPortraitRendererField = typeof(EncounterController).GetField("portrait", anyInst);
                 _w5EcAnimatedPortraitInstanceField = typeof(EncounterController).GetField("_currentAnimatedPortraitInstance", anyInst);
                 _w5RcRevealCompleteField ??= typeof(RewardController).GetField("revealComplete", anyInst);
@@ -377,16 +381,17 @@ internal static partial class CompatAuditPatch
                     label: "Wave5.Issue12.EncounterBoardAnimationController.PlayRevealSequence");
             }
 
-            // 2c. 问题 #12：RewardController.PlaySpawnAnimation 对象池复用前重置残留 selected / isHovering 参数，
-            //     防止 keepAnimatorStateOnDisable=true 导致 Animator 状态卡死 10s 并阻塞后续 Skill 揭示
+            // 2c. 问题 #12 + B013：RewardController.PlaySpawnAnimation 对象池复用前彻底复位标志与 Animator 状态机并重绑 AnimatorNotifyBehaviour，
+            //     防止 keepAnimatorStateOnDisable=true / Cleanup 取消残留导致 10s 卡死或跳过 OnSpawnComplete 变不可点；Postfix 配 1.8s 兜底显形
             var rewardPlaySpawn = AccessTools.Method(typeof(RewardController), nameof(RewardController.PlaySpawnAnimation), Type.EmptyTypes);
             if (rewardPlaySpawn != null)
             {
                 patcher.TryPatchMethod(
                     rewardPlaySpawn,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5RewardPlaySpawnPrefix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5RewardPlaySpawnPostfix)),
                     optional: true,
-                    label: "Wave5.Issue12.RewardController.PlaySpawnAnimation");
+                    label: "Wave5.Issue12_B013.RewardController.PlaySpawnAnimation");
             }
 
             // 3. BaseCardRevealAnimationDriver.Play：快照保护 + 保留 runtimeAnimatorController + Finalizer 兜底翻面/归正/手牌显形 (P1-14 + P2-06 + P2-07)
@@ -621,19 +626,121 @@ internal static partial class CompatAuditPatch
         try
         {
             if (!IsUnityObjectAlive(__instance)) return;
-            if (_w5RewardWasPurchasedField?.GetValue(__instance) is bool purchased && purchased) return;
+            // 若已处于无卡数据的退场态，不干扰已触发购买的回收流程；若持有新 CardData，则属于对象池复用新发牌，必须清空前一次残留状态
+            if (__instance.CardData == null && _w5RewardWasPurchasedField?.GetValue(__instance) is bool purchased && purchased)
+                return;
+
+            try { _w5RewardWasPurchasedField?.SetValue(__instance, false); } catch { }
+            try { _w5RcRevealCompleteField?.SetValue(__instance, false); } catch { }
+            try { _w5RewardHideCompleteField?.SetValue(__instance, false); } catch { }
 
             var anim = __instance.Animator;
             if (anim != null && anim.isActiveAndEnabled && anim.runtimeAnimatorController != null)
             {
                 anim.ResetTrigger(_w5RewardAnimSelectedHash);
-                if (!__instance.IsHovering)
-                {
-                    anim.SetBool(_w5RewardAnimIsHoveringHash, false);
-                }
+                anim.SetBool(_w5RewardAnimIsHoveringHash, false);
+                anim.SetBool(_w5RewardAnimIsVisibleHash, false);
+                // B013：keepAnimatorStateOnDisable=true 会把前一次 Selected/Despawn 态带入二次复用，
+                // 必须先注销旧行为监听 -> Rebind()+Update(0f) 复位至 Entry -> 重新注册 AnimatorNotifyBehaviour，
+                // 保证随后原版 SetBool("isVisible", true) 必触发 Spawn_Complete 回调（同时保留 Setup 的 keepAnimatorStateOnDisable=true 防开背包隐藏）。
+                try { _w5RewardUnregisterAnimBehavMethod?.Invoke(__instance, null); } catch { }
+                anim.Rebind();
+                anim.Update(0f);
+                try { _w5RewardRegisterAnimBehavMethod?.Invoke(__instance, null); } catch { }
             }
         }
         catch { }
+    }
+
+    private static void Wave5RewardPlaySpawnPostfix(RewardController __instance, ref Task __result)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance) || __result == null) return;
+            if (__result.IsCompleted)
+            {
+                EnsureRewardControllerVisibleAfterPlaySpawnOnMain(__instance, "PlaySpawnAnimation:Sync");
+                return;
+            }
+            __result = WrapRewardPlaySpawnTask(__result, __instance);
+        }
+        catch { }
+    }
+
+    private static async Task WrapRewardPlaySpawnTask(Task inner, RewardController reward)
+    {
+        try
+        {
+            // B013：若因极端时序 Spawn_Complete 动画事件在 1.8s 内仍未回调，主动在主线程补调 OnSpawnComplete("Spawn_Complete")
+            // 立即释放原版 10s WaitUntil(() => revealComplete) 阻塞并点亮价格标与点击态
+            var timeoutTask = Task.Delay(1800);
+            var finished = await Task.WhenAny(inner, timeoutTask);
+            if (finished == timeoutTask && !inner.IsCompleted)
+            {
+                MainThreadDispatcher.Enqueue(() => EnsureRewardControllerVisibleAfterPlaySpawnOnMain(reward, "PlaySpawnAnimation:1.8sTimeout"));
+            }
+            await inner;
+        }
+        finally
+        {
+            MainThreadDispatcher.Enqueue(() => EnsureRewardControllerVisibleAfterPlaySpawnOnMain(reward, "PlaySpawnAnimation:Done"));
+        }
+    }
+
+    private static void EnsureRewardControllerVisibleAfterPlaySpawnOnMain(RewardController rc, string tag)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(rc) || !rc.isActiveAndEnabled || rc.CardData == null) return;
+            if (_w5RewardWasPurchasedField?.GetValue(rc) is bool purchased && purchased) return;
+            if (IsCardPendingRemoval(rc)) return;
+
+            bool revealDone = _w5RcRevealCompleteField?.GetValue(rc) is bool rd && rd;
+            if (revealDone && rc.IsCardVisible) return;
+
+            var anim = rc.Animator;
+            if (anim != null && anim.isActiveAndEnabled && anim.runtimeAnimatorController != null)
+            {
+                anim.SetBool(_w5RewardAnimIsVisibleHash, true);
+            }
+            _w5RewardOnSpawnCompleteMethod?.Invoke(rc, new object[] { "Spawn_Complete" });
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"CompatAuditPatch[B013]: RewardController 兜底补齐 OnSpawnComplete (tag={tag}, revealDone={revealDone}, visible={rc.IsCardVisible})");
+        }
+        catch { }
+    }
+
+    /// <summary>供 PedestalAndHints 在 GameStateSync 收尾后兜底补齐未走揭示动画的 RewardController。</summary>
+    internal static bool EnsureRewardControllerVisibleAfterSync(BoardManager bm, RewardController rc)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(rc) || !rc.isActiveAndEnabled || rc.CardData == null) return false;
+            if (_w5RewardWasPurchasedField?.GetValue(rc) is bool purchased && purchased) return false;
+
+            bool revealDone = _w5RcRevealCompleteField?.GetValue(rc) is bool rd && rd;
+            if (revealDone && rc.IsCardVisible)
+            {
+                try { _uafBmRemoveCardFromAnimQueuesMethod?.Invoke(bm, new object[] { rc }); } catch { }
+                return false;
+            }
+
+            var anim = rc.Animator;
+            if (anim != null && anim.isActiveAndEnabled && anim.runtimeAnimatorController != null)
+            {
+                anim.ResetTrigger(_w5RewardAnimSelectedHash);
+                anim.SetBool(_w5RewardAnimIsHoveringHash, false);
+                anim.SetBool(_w5RewardAnimIsVisibleHash, true);
+            }
+
+            _w5RewardOnSpawnCompleteMethod?.Invoke(rc, new object[] { "Spawn_Complete" });
+            try { _uafBmRemoveCardFromAnimQueuesMethod?.Invoke(bm, new object[] { rc }); } catch { }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool Wave5ItemBoardPlaySkippedRevealPrefix(object __instance, ref Task __result)
@@ -1518,6 +1625,55 @@ internal static partial class CompatAuditPatch
         };
     }
 
+    /// <summary>
+    /// 校验碰撞体宽度是否处于该类卡牌的合理稳态区间，杜绝入场缩放/翻牌动画中缩水的 bounds.size.x（如 0.85f）
+    /// 绕过 >=0.5f 阈值导致遭遇卡或货架卡被压缩至半宽横向重叠（M8E3909C861BF）。
+    /// </summary>
+    private static float ResolveSanitizedLayoutWidth(CardController ctrl, object cardObj, Collider col, out bool usedFallback)
+    {
+        float fallbackW = ResolveChoiceCardFallbackWidth(ctrl, cardObj);
+        if (col != null)
+        {
+            float bx = col.bounds.size.x;
+            if (float.IsFinite(bx))
+            {
+                if (ctrl is EncounterController)
+                {
+                    if (bx >= 2.10f && bx <= 3.10f)
+                    {
+                        usedFallback = false;
+                        return bx;
+                    }
+                }
+                else if (bx >= fallbackW * 0.75f && bx <= fallbackW * 1.35f)
+                {
+                    usedFallback = false;
+                    return bx;
+                }
+            }
+        }
+        usedFallback = true;
+        return fallbackW;
+    }
+
+    private static float ResolveSanitizedEncounterExtZ(CardController ctrl, Collider col)
+    {
+        if (col != null)
+        {
+            float bz = col.bounds.extents.z;
+            if (float.IsFinite(bz))
+            {
+                if (ctrl is EncounterController)
+                {
+                    if (bz >= 0.85f && bz <= 1.35f) return bz;
+                    return 1.0945f;
+                }
+                if (bz >= 0.50f && bz <= 2.20f) return bz;
+            }
+        }
+        return ctrl is EncounterController ? 1.0945f : 0.5f;
+    }
+
     private static bool IsChoiceSocketOutOfBounds(Transform socket, int choiceCount)
     {
         if (!IsUnityObjectAlive(socket)) return false;
@@ -1676,6 +1832,11 @@ internal static partial class CompatAuditPatch
                 foreach (var cardObj in cardsOrNull)
                 {
                     if (!IsEligibleChoiceLayoutCard(cardObj, opponent)) continue;
+                    if (cardObj is Card typedCard)
+                    {
+                        if (Data.Entities != null && !Data.Entities.ContainsKey(typedCard.InstanceId)) continue;
+                        if (IsCardPendingRemovalByCard(typedCard)) continue;
+                    }
 
                     var ctrlObj = GameInspector.GetCardControllerFast(lookup, cardObj);
                     if (ctrlObj == null)
@@ -1685,6 +1846,7 @@ internal static partial class CompatAuditPatch
                     }
                     if (ctrlObj is not CardController ctrl || !IsUnityObjectAlive(ctrl) || ctrl == Data.CurrentEncounterController)
                         continue;
+                    if (IsCardPendingRemoval(ctrl)) continue;
                     if (!seen.Add(ctrl)) continue;
 
                     Transform socket = ResolveAuthoritativeSocketTransform(ctrl);
@@ -1754,12 +1916,8 @@ internal static partial class CompatAuditPatch
             for (int i = 0; i < m; i++)
             {
                 var (cardObj, ctrl, _, col) = entries[i];
-                float w = (col != null && col.bounds.size.x >= 0.5f)
-                    ? col.bounds.size.x
-                    : ResolveChoiceCardFallbackWidth(ctrl, cardObj);
-                float extZ = (col != null && col.bounds.extents.z >= 0.5f)
-                    ? col.bounds.extents.z
-                    : 1.0945f;
+                float w = ResolveSanitizedLayoutWidth(ctrl, cardObj, col, out _);
+                float extZ = ResolveSanitizedEncounterExtZ(ctrl, col);
                 widths[i] = w;
                 totalW += w;
                 if (extZ > maxExtZ) maxExtZ = extZ;
@@ -1908,10 +2066,8 @@ internal static partial class CompatAuditPatch
             for (int i = 0; i < m; i++)
             {
                 var (card, ctrl, _, col, _) = entries[i];
-                float w = (col != null && col.bounds.size.x >= 0.5f)
-                    ? col.bounds.size.x
-                    : ResolveChoiceCardFallbackWidth(ctrl, card);
-                if (col == null || col.bounds.size.x < 0.5f)
+                float w = ResolveSanitizedLayoutWidth(ctrl, card, col, out bool usedFallback);
+                if (usedFallback)
                 {
                     hadZeroWidthCollider = true;
                 }

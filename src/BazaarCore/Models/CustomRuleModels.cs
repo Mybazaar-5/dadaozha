@@ -1906,157 +1906,162 @@ public static class HextechAugmentCatalog
     public const string VisualBindingPrefix = "sys_hextech:";
     public const string VisualModId = "sys_hextech";
 
-    /// <summary>经 valid_card_ids.json 校验合法且支持全阶边框的通用白名单 Skill 视觉壳 GUID。</summary>
-    public const string SilverDonorSkillId = "756024f8-ad19-4f9b-a3c1-3a93c285b5d1";     // Aggressive (Common, Bronze..Diamond)
-    public const string GoldDonorSkillId = "870ed8e7-9c1f-4be0-b84c-00ebcf475a74";       // Cosmic Wind (Common, Bronze..Diamond)
-    public const string PrismaticDonorSkillId = "11a262fe-e1e7-4656-a07c-f6a3a1249352";  // Library Arsonist (Common, Diamond/Legendary, 0 abilities)
+    /// <summary>
+    /// 经 GameData.db + valid_card_ids.json 全量核验的通用默认白名单 Skill 视觉壳 GUID（均取自 SpawningEligibility=="Never"、
+    /// 零引用、中立英雄、纯 Passive Tooltip 且具备独立实图 ArtKey 的官方废弃技能，保留常量以维持对外 API 兼容）。
+    /// 全部 27 枚海克斯均使用彼此互不重复的独立 Never 视觉壳 GUID，彻底消除官方原版 SkillPresentationManager._skillProxyLookup
+    /// 以 TemplateId 为唯一键导致的同阶多选冲突、P1-11/P1-44 判重拦截及 CanFuse 误亮融合特效。
+    /// </summary>
+    public const string SilverDonorSkillId = "8c9cdd4e-d494-42d9-918a-bf994fdecf3e";     // Small Gains (Never, Bronze..Diamond)
+    public const string GoldDonorSkillId = "fe8e65e6-69c7-4e1e-b92f-b23af65cb819";       // Quick Protection (Never, Bronze..Diamond)
+    public const string PrismaticDonorSkillId = "549bc8cf-3d6b-48b8-ae61-2ce416c2daeb";  // Suppressing Fire (Never, Gold..Diamond)
 
     public const int DefaultRerollsPerStage = 1;
 
-    /// <summary>全部 27 枚分阶海克斯强化定义。</summary>
+    /// <summary>全部 27 枚分阶海克斯强化定义（27 枚各自绑定唯一 Never 白名单 Skill 视觉壳 GUID 与唯一 ArtKey）。</summary>
     public static IReadOnlyList<HextechAugmentMetadata> All { get; } =
     [
-        // ── 白银阶（9 枚）──────────────────────────────────────────
+        // ── 白银阶（9 枚，均支持 Silver 品阶）──────────────────────────────────────────
         new("hex_s_silver_spoon", HextechTier.Silver, "白银", "银匙启程", "Silver Spoon",
             "立即获得 +12 金币与 +2 每日收入，平稳加速前期节奏。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "8c9cdd4e-d494-42d9-918a-bf994fdecf3e", AccentColor: "#C0C8D4", // Small Gains
             InstantGold: 12, InstantIncome: 2),
 
         new("hex_s_quick_hands", HextechTier.Silver, "白银", "灵巧之手", "Quick Hands",
             "战斗中己方所有物品冷却时间 -12%（冷却下限降至 800ms）。",
             ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "f1078e92-7092-4674-a279-b8d9962e7752", AccentColor: "#C0C8D4", // Speed (Skill)
             CooldownReductionPct: 0.12, MinCooldownFloorMs: 800),
 
         new("hex_s_iron_shell", HextechTier.Silver, "白银", "钢铁护壳", "Iron Shell",
             "立即获得 +120 最大生命值；战斗中护盾与再生效能 +25%。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "b7c2ce67-0da5-4360-9eda-b328817affe6", AccentColor: "#C0C8D4", // Heavy Shielding
             InstantMaxHealth: 120, ShieldAndRegenMultiplier: 1.25),
 
         new("hex_s_bargain_hunter", HextechTier.Silver, "白银", "砍价达人", "Bargain Hunter",
             "常规商店物品售价统一 8.5 折（最低 1 金），刷新费用额外 -1 金。",
             ConflictGroup: "hex_discount", ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "883043eb-5a5f-4fa2-9cae-185f51019b11", AccentColor: "#C0C8D4", // Microfiber
             ShopPriceMultiplier: 0.85, ShopRerollCostDelta: -1),
 
         new("hex_s_lucky_clover", HextechTier.Silver, "白银", "幸运四叶草", "Lucky Clover",
             "商店高阶物品出现概率 +15%，击败野怪后的战利品可选数量 +1。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "35cd34d4-80f5-48bd-95ed-5bb7fde3d21c", AccentColor: "#C0C8D4", // Flanking Aid
             ShopHighTierBonusPct: 15.0, MonsterLootBonusChoices: 1),
 
         new("hex_s_sharp_edge", HextechTier.Silver, "白银", "锋锐打磨", "Sharp Edge",
             "战斗中所有伤害、灼烧与剧毒施加量 +20%，暴击率 +15%。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "5b393f5e-2c86-40c6-b210-1a215c1ccd51", AccentColor: "#C0C8D4", // High Impact
             DamageAndDotMultiplier: 1.20, BonusCritChance: 15),
 
         new("hex_s_fast_learner", HextechTier.Silver, "白银", "博闻强识", "Fast Learner",
             "立即获得 +6 点经验值与 +4 金币，快速抢占等级与手牌先手。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "1ab0b3dc-5c68-4bb8-8614-c7adf1d9b192", AccentColor: "#C0C8D4", // Balanced Specialist
             InstantGold: 4, InstantExperience: 6),
 
         new("hex_s_traveling_merch", HextechTier.Silver, "白银", "行商直通", "Traveling Merchant",
             "白昼奇遇事件与附魔/升阶祭坛权重 ×1.5，并立即获得 +5 金币。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "786299fc-450a-4a81-9838-d468143cf514", AccentColor: "#C0C8D4", // On The Prowl
             InstantGold: 5, EventAndPedestalWeightMultiplier: 1.50),
 
         new("hex_s_pocket_expansion", HextechTier.Silver, "白银", "口袋扩容", "Pocket Expansion",
             "立即额外解锁 2 格手牌槽位（最高 10 格），并获赠 +6 金币。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: SilverDonorSkillId, AccentColor: "#C0C8D4",
+            BaseVisualTemplateId: "62368886-ce2f-4503-9d34-c8bb8b3829a3", AccentColor: "#C0C8D4", // Large Item Specialist
             InstantGold: 6, InstantUnlockSlots: 2),
 
-        // ── 黄金阶（10 枚）──────────────────────────────────────────
+        // ── 黄金阶（10 枚，均支持 Gold 品阶）──────────────────────────────────────────
         new("hex_g_golden_ticket", HextechTier.Gold, "黄金", "黄金门票", "Golden Ticket",
             "每家常规商店首次刷新免费（0 金币），并立即获得 +10 金币与 +3 每日收入。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "fe8e65e6-69c7-4e1e-b92f-b23af65cb819", AccentColor: "#F5C242", // Quick Protection
             InstantGold: 10, InstantIncome: 3, FreeFirstShopReroll: true),
 
         new("hex_g_overclock_core", HextechTier.Gold, "黄金", "超频核心", "Overclock Core",
             "战斗中己方物品冷却 -25%（下限 600ms），沙暴提前 4 秒席卷全场。",
             ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.15,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "d08bdeb9-ef08-48be-9df7-0edd9fcff6cf", AccentColor: "#F5C242", // Stout Fire
             CooldownReductionPct: 0.25, MinCooldownFloorMs: 600, SandstormOffsetMs: -4000),
 
         new("hex_g_precision_strike", HextechTier.Gold, "黄金", "精准打击", "Precision Strike",
             "战斗中暴击率 +35%，暴击伤害倍率由 200% 跃升至 240%。",
             ConflictGroup: "hex_crit", ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "f2782115-1920-4bf2-9306-32697bcfee15", AccentColor: "#F5C242", // Critical Captain
             BonusCritChance: 35, CritPercentMultiplierOverride: 240),
 
         new("hex_g_titan_blessing", HextechTier.Gold, "黄金", "泰坦祝福", "Titan's Blessing",
             "立即获得 +250 最大生命值；战斗中双方生命上限 ×1.5，己方护盾与再生效能 +35%。",
             ConflictGroup: "hex_vitality", ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "279ca038-9f02-45ea-a946-7bd05be37d57", AccentColor: "#F5C242", // Defender
             InstantMaxHealth: 250, HealthMultiplier: 1.50, ShieldAndRegenMultiplier: 1.35,
             SymmetricHealthMultiplier: true),
 
         new("hex_g_arcane_forging", HextechTier.Gold, "黄金", "秘法锻造", "Arcane Forging",
             "商店与战利品生成的物品有 50% 概率自带合法随机附魔，且高阶权重 +20%。",
             ConflictGroup: "hex_enchant", ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "530f34ea-250a-476c-ac4e-417b37841c8a", AccentColor: "#F5C242", // Concentrated Defense
             ShopHighTierBonusPct: 20.0, ShopEnchantChance: 0.50),
 
         new("hex_g_guild_broker", HextechTier.Gold, "黄金", "跨界掮客", "Guild Broker",
             "每家常规商店额外混入 1 件跨英雄物品；立即获赠 1 件随机跨英雄白银/黄金装备。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "8370ff26-ceb7-4342-a0ae-bd306fa80780", AccentColor: "#F5C242", // Sword and Board
             InstantCrossHeroItems: 1, ExtraCrossHeroShopItems: 1),
 
         new("hex_g_bounty_contract", HextechTier.Gold, "黄金", "赏金契约", "Bounty Contract",
             "立即获得 +20 金币；此后每赢得 1 场 PvE 或 PvP 战斗额外领取 +6 赏金金币。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "07fbd5ab-c52a-42d8-801d-8992c44714de", AccentColor: "#F5C242", // Standardized Toxins
             InstantGold: 20, CombatWinBonusGold: 6),
 
         new("hex_g_festival_pass", HextechTier.Gold, "黄金", "狂欢通行证", "Festival Pass",
             "白昼奇遇事件与附魔/升阶祭坛出现权重 ×2.0，野怪战利品品阶 +1。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "83d940dd-4b3d-4b0c-9f46-43d0041f5626", AccentColor: "#F5C242", // Combat Medic
             MonsterLootTierBonus: 1, EventAndPedestalWeightMultiplier: 2.00),
 
         new("hex_g_glass_blade", HextechTier.Gold, "黄金", "玻璃利刃", "Glass Blade",
             "高风险高爆发：战斗中双方生命上限 -25%，己方所有伤害、灼烧与剧毒施加量 +55%。",
             ConflictGroup: "hex_vitality", ScoreMultiplierDelta: 0.15,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "94b80fbf-4d21-4439-beb2-e1bdf56cea03", AccentColor: "#F5C242", // Flanking Shots
             DamageAndDotMultiplier: 1.55, HealthMultiplier: 0.75,
             SymmetricHealthMultiplier: true),
 
         new("hex_g_level_surge", HextechTier.Gold, "黄金", "等级跃迁", "Level Surge",
             "立即直接提升 1 级（触发原生升级奖励与槽位解锁）并获赠 +8 金币。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: GoldDonorSkillId, AccentColor: "#F5C242",
+            BaseVisualTemplateId: "6a332b72-d300-486b-9659-1ca83e064ed2", AccentColor: "#F5C242", // Staying Power
             InstantGold: 8, InstantLevelUp: 1),
 
-        // ── 棱彩阶（8 枚）──────────────────────────────────────────
+        // ── 棱彩阶（8 枚，均支持 Diamond 品阶）──────────────────────────────────────────
         new("hex_p_double_cast", HextechTier.Prismatic, "棱彩", "双生回响", "Twin Echo",
             "质变核心：战斗中己方所有主动物品默认 Multicast +1（单卡额外加成封顶 +2）！",
             ConflictGroup: null, ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BaseVisualTemplateId: "549bc8cf-3d6b-48b8-ae61-2ce416c2daeb", AccentColor: "#D966FF", // Suppressing Fire
             BonusMulticast: 1),
 
         new("hex_p_prismatic_armory", HextechTier.Prismatic, "棱彩", "棱彩军械库", "Prismatic Armory",
             "商店、战利品与奇遇生成的所有物品 100% 附带合法随机附魔，并立即获赠 1 件带附魔随机黄金物品！",
             ConflictGroup: "hex_enchant", ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BaseVisualTemplateId: "5e193004-5e5f-4166-96a0-9a51a3ef8443", AccentColor: "#D966FF", // Flanking Shield
             InstantEnchantedGoldItems: 1, ShopEnchantChance: 1.0),
 
         new("hex_p_infinite_wealth", HextechTier.Prismatic, "棱彩", "黄金帝国", "Golden Empire",
             "立即获得 +45 金币与 +8 每日收入，且此后所有常规商店购买价格统一 6.5 折（最低 1 金）！",
             ConflictGroup: "hex_discount", ScoreMultiplierDelta: 0.15,
-            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BaseVisualTemplateId: "17b06564-f267-4fea-9549-f953fa872673", AccentColor: "#D966FF", // Steady Defender
             InstantGold: 45, InstantIncome: 8, ShopPriceMultiplier: 0.65),
 
         new("hex_p_hyper_accel", HextechTier.Prismatic, "棱彩", "时空加速", "Chrono Overdrive",
             "战斗中己方物品冷却 -35%（下限 500ms），且每 2 秒自动为双方全物品充能 200ms！",
             ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.25,
-            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BaseVisualTemplateId: "915b9236-6d91-47f6-ad06-ec00c8ce7018", AccentColor: "#D966FF", // Pole Position
             CooldownReductionPct: 0.35, MinCooldownFloorMs: 500,
             PeriodicAllItemsChargeMs: 200, PeriodicChargeIntervalMs: 2000,
             SymmetricPeriodicCharge: true),
@@ -2064,25 +2069,25 @@ public static class HextechAugmentCatalog
         new("hex_p_crit_singularity", HextechTier.Prismatic, "棱彩", "暴击奇点", "Crit Singularity",
             "战斗中基础暴击率 +55%，暴击倍率跃升至 285%，并立即获得 +150 最大生命值！",
             ConflictGroup: "hex_crit", ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BaseVisualTemplateId: "fb4a4bf9-581c-4e36-aed7-b77ec7e515bb", AccentColor: "#D966FF", // Wild Strength
             InstantMaxHealth: 150, BonusCritChance: 55, CritPercentMultiplierOverride: 285),
 
         new("hex_p_partner_summon", HextechTier.Prismatic, "棱彩", "时空搭档召集", "Partner Convergence",
             "立即解锁全部 10 格手牌，并当场开启 0 耗时「搭档传送门」选择跨英雄搭档加入常规商店混池！",
             ConflictGroup: null, ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BaseVisualTemplateId: "1eebbbc3-595a-485c-be96-0755c9c7c2a5", AccentColor: "#D966FF", // Toxic Spores
             InstantUnlockAllSlots: true, InstantTriggerPartnerPortal: true),
 
         new("hex_p_frost_cataclysm", HextechTier.Prismatic, "棱彩", "凛冬灾变", "Frost Cataclysm",
             "战斗每 4 秒随机冻结双方各 1 件未冻结物品 1.0 秒，同时己方伤害、灼烧与剧毒 +45%！",
             ConflictGroup: null, ScoreMultiplierDelta: 0.25,
-            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BaseVisualTemplateId: "4589a64c-fdc8-4334-a2c7-05a3a8b2c5da", AccentColor: "#D966FF", // Rapid Thaw
             DamageAndDotMultiplier: 1.45, PeriodicFreezeIntervalMs: 4000, PeriodicFreezeDurationMs: 1000),
 
         new("hex_p_ascendant_crown", HextechTier.Prismatic, "棱彩", "飞升王冠", "Ascendant Crown",
             "立即恢复 +5 声望、获得 +350 最大生命值并直接提升 1 级，同时商店高阶权重 +35%、野怪掉落品阶 +1！",
             ConflictGroup: null, ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: PrismaticDonorSkillId, AccentColor: "#D966FF",
+            BaseVisualTemplateId: "8c36b532-0eb5-49f8-9128-a50b17ef3eed", AccentColor: "#D966FF", // Flanking Toxins
             InstantMaxHealth: 350, InstantLevelUp: 1, InstantPrestige: 5,
             ShopHighTierBonusPct: 35.0, MonsterLootTierBonus: 1)
     ];
@@ -2126,6 +2131,24 @@ public static class HextechAugmentCatalog
         if (trimmed.StartsWith(VisualBindingPrefix, StringComparison.OrdinalIgnoreCase))
             trimmed = trimmed.Substring(VisualBindingPrefix.Length).Trim();
         return ById.TryGetValue(trimmed, out var meta) ? meta : null;
+    }
+
+    /// <summary>
+    /// 根据 CustomCardId（"sys_hextech:&lt;id&gt;"）解析该海克斯的权威唯一白名单 Wire 模板 GUID。
+    /// 供 RunSnapshotSerializer（老存档自动迁移自愈）、RunEngine、ShopEngine 统一调用，确保任何新旧存档下每枚海克斯均持有唯一 TemplateId。
+    /// </summary>
+    public static bool TryResolveCanonicalWireTemplateGuid(string? customCardId, out Guid wireTemplateId)
+    {
+        if (TryParseAugmentIdFromCustomCardId(customCardId, out string augmentId) &&
+            ById.TryGetValue(augmentId, out var meta) &&
+            Guid.TryParse(meta.BaseVisualTemplateId, out var parsed) &&
+            parsed != Guid.Empty)
+        {
+            wireTemplateId = parsed;
+            return true;
+        }
+        wireTemplateId = Guid.Empty;
+        return false;
     }
 
     /// <summary>解析指定 "sys_hextech:<id>" 的视觉绑定（可选绑定到特定 InstanceId）。</summary>

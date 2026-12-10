@@ -142,6 +142,22 @@ internal static class CombatPatch
     private static GameObject _smoothTickerGo;
     private static volatile bool _needsPostCombatVfxCleanup;
 
+    // B008 战中动态 Tiny / Size 视觉同步反射句柄（补齐原生 CombatSimHandler.ProcessCardUpdate 缺失的尺寸切框与 _ISTINY_ON 刷新）
+    private static Type _sizeSyncItemControllerType;
+    private static PropertyInfo _itemCtrlVisualsProp;
+    private static MethodInfo _itemCtrlApplyTinyMethod;
+    private static MethodInfo _itemVisualsGetCardSizeMethod;
+    private static object _cardSizePresentationChangedEventObj;
+    private static MethodInfo _cardSizePresentationChangedTriggerMethod;
+    private static MethodInfo _sizeSyncLookupGetCardControllerMethod;
+
+    private struct CombatCardSizeSyncState
+    {
+        public object Card;
+        public ECardSize PrevSize;
+        public bool PrevTiny;
+    }
+
     private sealed class CooldownBarTrack
     {
         public Transform Transform;
@@ -454,6 +470,7 @@ internal static class CombatPatch
         PatchSmoothCooldownBars(patcher);
         PatchPrecisionCooldownTooltip(patcher);
         PatchCritDamageTooltip(patcher);
+        PatchCombatTinyAndSizeVisualSync(patcher);
     }
 
     // ── 1. CombatState.GoToNextState 安全切态兜底（P1-29：移除盲切 Loot）───────
@@ -3409,5 +3426,126 @@ internal static class CombatPatch
             _critRendererSetTextDelegate(__instance, newText);
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:CritDamageTooltip", diagEx); }
+    }
+
+    // ── B008 战中动态 Tiny / Size 视觉同步补丁 ──────────────────────────────
+    private static void PatchCombatTinyAndSizeVisualSync(SafeHarmonyPatcher patcher)
+    {
+        try
+        {
+            var handlerType = AccessTools.TypeByName("TheBazaar.CombatSimHandler");
+            if (handlerType == null) return;
+
+            var processCardUpdate = AccessTools.Method(handlerType, "ProcessCardUpdate", new[] { typeof(CombatSimCardUpdate) });
+            if (processCardUpdate == null) return;
+
+            _sizeSyncItemControllerType = GameInspector.FindTypeSafe("ItemController");
+            _itemCtrlVisualsProp = _sizeSyncItemControllerType?.GetProperty("VisualsController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            _itemCtrlApplyTinyMethod = _sizeSyncItemControllerType?.GetMethod("ApplyIsTinyVisual", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            _itemVisualsGetCardSizeMethod = _itemCtrlVisualsProp?.PropertyType.GetMethod("GetCardSize", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+
+            var eventsType = GameInspector.FindTypeSafe("TheBazaar.Events");
+            var evtField = eventsType?.GetField("CardSizePresentationChanged", BindingFlags.Public | BindingFlags.Static);
+            _cardSizePresentationChangedEventObj = evtField?.GetValue(null);
+            if (_cardSizePresentationChangedEventObj != null)
+            {
+                _cardSizePresentationChangedTriggerMethod = _cardSizePresentationChangedEventObj.GetType()
+                    .GetMethod("Trigger", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            }
+
+            patcher.TryPatchMethod(
+                processCardUpdate,
+                prefix: AccessTools.Method(typeof(CombatPatch), nameof(ProcessCardUpdateSizeSyncPrefix)),
+                postfix: AccessTools.Method(typeof(CombatPatch), nameof(ProcessCardUpdateSizeSyncPostfix)),
+                optional: true,
+                label: "CombatSimHandler.ProcessCardUpdate.TinySizeSync");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("PatchCombatTinyAndSizeVisualSync: " + ex.Message);
+        }
+    }
+
+    private static bool ReadCardTinyFlag(object card)
+    {
+        if (card == null) return false;
+        if (GameInspector.GetMember(card, "Attributes") is IDictionary attrs
+            && attrs.Contains(ECardAttributeType.Tiny)
+            && attrs[ECardAttributeType.Tiny] is int tinyVal)
+        {
+            return tinyVal > 0;
+        }
+        return false;
+    }
+
+    private static void ProcessCardUpdateSizeSyncPrefix(CombatSimCardUpdate cardUpdate, out CombatCardSizeSyncState __state)
+    {
+        __state = default;
+        try
+        {
+            if (cardUpdate == null) return;
+            bool hasSizeUpdate = cardUpdate.Size.HasValue;
+            bool hasTinyUpdate = cardUpdate.Attributes != null && cardUpdate.Attributes.ContainsKey(ECardAttributeType.Tiny);
+            if (!hasSizeUpdate && !hasTinyUpdate) return;
+
+            var entities = GameInspector.GetDataEntities();
+            if (entities == null) return;
+
+            object key = cardUpdate.CardInstanceId;
+            if (!entities.Contains(key)) return;
+            var card = entities[key];
+            if (card is not BazaarGameShared.Domain.Cards.ICard ic || ic.Type != ECardType.Item) return;
+
+            ECardSize prevSize = GameInspector.GetMember(card, "Size") is ECardSize sz ? sz : ECardSize.Small;
+            __state = new CombatCardSizeSyncState
+            {
+                Card = card,
+                PrevSize = prevSize,
+                PrevTiny = ReadCardTinyFlag(card),
+            };
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:TinySizeSyncPrefix", diagEx); }
+    }
+
+    private static void ProcessCardUpdateSizeSyncPostfix(CombatSimCardUpdate cardUpdate, CombatCardSizeSyncState __state)
+    {
+        try
+        {
+            var card = __state.Card;
+            if (card == null || cardUpdate == null) return;
+            if (cardUpdate.State?.CurrentValue == ECardState.Transformed) return;
+
+            ECardSize curSize = GameInspector.GetMember(card, "Size") is ECardSize sz ? sz : __state.PrevSize;
+            bool curTiny = ReadCardTinyFlag(card);
+
+            var lookup = GameInspector.GetDataLookup();
+            if (lookup == null) return;
+            _sizeSyncLookupGetCardControllerMethod ??= lookup.GetType().GetMethod("GetCardController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_sizeSyncLookupGetCardControllerMethod == null) return;
+
+            var ctrl = _sizeSyncLookupGetCardControllerMethod.Invoke(lookup, new[] { card });
+            if (ctrl == null || (ctrl is UnityEngine.Object uo && uo == null)) return;
+            if (_sizeSyncItemControllerType != null && !_sizeSyncItemControllerType.IsInstanceOfType(ctrl)) return;
+
+            var visuals = _itemCtrlVisualsProp?.GetValue(ctrl);
+            if (visuals == null || (visuals is UnityEngine.Object vuo && vuo == null)) return;
+
+            ECardSize visualSize = _itemVisualsGetCardSizeMethod?.Invoke(visuals, null) is ECardSize vs ? vs : curSize;
+            if (curSize != visualSize)
+            {
+                // 仅当卡牌仍在棋盘槽位中时触发官方尺寸表现切框，避免对已移除或未落盘卡误触发
+                if (GameInspector.GetMember(card, "LeftSocketId") != null
+                    && _cardSizePresentationChangedEventObj != null
+                    && _cardSizePresentationChangedTriggerMethod != null)
+                {
+                    _cardSizePresentationChangedTriggerMethod.Invoke(_cardSizePresentationChangedEventObj, new[] { card });
+                }
+            }
+            else if (curTiny != __state.PrevTiny || curTiny)
+            {
+                _itemCtrlApplyTinyMethod?.Invoke(ctrl, null);
+            }
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:TinySizeSyncPostfix", diagEx); }
     }
 }

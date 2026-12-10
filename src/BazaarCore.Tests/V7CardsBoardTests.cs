@@ -605,7 +605,7 @@ public sealed class V7CardsBoardTests
     // =========================================================================
 
     [Fact]
-    public void PurchaseQuests_ShouldCountBuyFusion_AndIgnoreFreeDealtCards()
+    public void PurchaseQuests_ShouldCountBuyFusionAndFreeShelfAcquisition_AndIgnorePassiveDealt()
     {
         var repo = Repo.Value;
         var player = new PlayerState("p1", "P1", HeroNames.Pygmalien, 500, 30, 10, 10);
@@ -617,21 +617,21 @@ public sealed class V7CardsBoardTests
         player.Hand.TryPlaceWithDisplaceOrSwap(regalBlade, 0);
         player.Hand.TryPlaceWithDisplaceOrSwap(sandsOfTime, 2);
 
-        // 1. 免费发牌（isFree = true、OnEncounterCardsDealt、TActionGameSpawnCards）一律不得计为购买
+        // 1. 仅翻开货架（OnEncounterCardsDealt）不得计为购买；从免费货架/宝箱/战利品/升级拖入（OnItemPurchased isFree=true）按购买计数
         var freeWeapon = new CardInstance(MakeItemTemplate("v7_free_weapon", tags: ["Weapon"]));
-        OutOfCombatController.OnItemPurchased(player, freeWeapon, repo, new Random(1), isFree: true);
-        Assert.Equal(0, regalBlade.QuestProgress.GetValueOrDefault("Quest_1", 0));
-
         var dealtList = new List<CardInstance> { freeWeapon };
         OutOfCombatController.OnEncounterCardsDealt(player, null, dealtList, repo, new Random(2));
         Assert.Equal(0, regalBlade.QuestProgress.GetValueOrDefault("Quest_1", 0));
+
+        OutOfCombatController.OnItemPurchased(player, freeWeapon, repo, new Random(1), isFree: true);
+        Assert.Equal(1, regalBlade.QuestProgress.GetValueOrDefault("Quest_1", 0));
 
         // 2. buy-fusion 融合购买应正常计为购买 1 次
         var fusedWeapon = new CardInstance(MakeItemTemplate("v7_fused_weapon", tags: ["Weapon"]));
         player.Hand.TryPlaceWithDisplaceOrSwap(fusedWeapon, 4);
         OutOfCombatController.OnItemPurchased(player, fusedWeapon, repo, new Random(3), isFree: false, isFusion: true);
         OutOfCombatController.OnCardUpgraded(player, fusedWeapon, repo, new Random(3), isFusion: true);
-        Assert.Equal(1, regalBlade.QuestProgress.GetValueOrDefault("Quest_1", 0));
+        Assert.Equal(2, regalBlade.QuestProgress.GetValueOrDefault("Quest_1", 0));
 
         // 3. 结合 Task 3：购买 Heavy 附魔（原本非 Slow 的武器）同样应同时推进 Regal Blade(Weapon) 与 Sands of Time(Slow)
         var heavyWeapon = new CardInstance(repo.GetCard("0966f887-5aaf-44a5-90fa-ecb194270513")!); // Duct Tape
@@ -640,7 +640,7 @@ public sealed class V7CardsBoardTests
             MakeItemTemplate("v7_heavy_weapon", tags: ["Weapon"], enchantments: new() { ["Heavy"] = new() { HiddenTags = ["Slow"] } }),
             enchantment: "Heavy");
         OutOfCombatController.OnItemPurchased(player, customSlowWeapon, repo, new Random(4));
-        Assert.Equal(2, regalBlade.QuestProgress.GetValueOrDefault("Quest_1", 0));
+        Assert.Equal(3, regalBlade.QuestProgress.GetValueOrDefault("Quest_1", 0));
         Assert.Equal(1, sandsOfTime.QuestProgress.GetValueOrDefault("Quest_1", 0));
     }
 

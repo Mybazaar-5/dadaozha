@@ -521,28 +521,28 @@ public sealed class V7IntegrationTests
         // 5c. 每日跨小时去重 VisitedDayEncounterIds：选中即登记，跨天清零
         Assert.Contains(dupShopId, dupRun.VisitedDayEncounterIds);
 
-        // 5d. Quest 购买计数：免费发牌不计买，付费二合一融合计为购买 +1
+        // 5d. Quest 购买计数：凡从上方货架/免费选卡拖入及付费二合一融合均按购买计 +1
         var (qRun, qEngine) = CreateStartedEngine(ov.Pool, ov.Monsters, ov.LevelUps, ov.Mode, ov.Repo, ov.Ghosts, seed: 9);
         qEngine.Handle(new CheatCommand { Args = new List<string> { "slots" } });
         qEngine.Handle(new CheatCommand { Args = new List<string> { "gold", "100" } });
         var regalBlade = AddOwnedItem(qRun, ov.Repo, ov.Pool, RegalBladeId, EInventorySection.Hand, slot: 0, ETier.Bronze);
         var bronzeCutlass = AddOwnedItem(qRun, ov.Repo, ov.Pool, CutlassId, EInventorySection.Hand, slot: 2, ETier.Bronze);
 
-        // 免费选择武器 -> Quest_1 必须保持 0
+        // 从免费选卡货架拖入武器 -> 按官服购卡规则推进 Quest_1 至 1
         var freeOpt = InjectChoiceEncounter(qRun, ov.Pool, freeWeaponEventId);
         Assert.Null(qEngine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(freeOpt.InstanceId) }).Error);
         string freeWeapInst = qRun.SelectionSet.Single();
         Assert.Null(qEngine.Handle(new SelectItemCommand { InstanceId = new InstanceId(freeWeapInst), Section = EInventorySection.Stash }).Error);
-        Assert.Equal(0, regalBlade.CoreCard!.QuestProgress.GetValueOrDefault("Quest_1", 0));
+        Assert.Equal(1, regalBlade.CoreCard!.QuestProgress.GetValueOrDefault("Quest_1", 0));
 
-        // 付费购买同名同阶 Cutlass 二合一升阶 -> Quest_1 必须推进至 1
+        // 付费购买同名同阶 Cutlass 二合一升阶 -> Quest_1 必须推进至 2
         var fuseOpt = InjectChoiceEncounter(qRun, ov.Pool, fuseCutlassShopId);
         Assert.Null(qEngine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(fuseOpt.InstanceId) }).Error);
         string paidCutlassInst = qRun.SelectionSet.Single();
         var fuseBuyOut = qEngine.Handle(new SelectItemCommand { InstanceId = new InstanceId(paidCutlassInst) });
         Assert.Null(fuseBuyOut.Error);
         Assert.Equal(ETier.Silver, bronzeCutlass.Tier);
-        Assert.Equal(1, regalBlade.CoreCard.QuestProgress.GetValueOrDefault("Quest_1", 0));
+        Assert.Equal(2, regalBlade.CoreCard.QuestProgress.GetValueOrDefault("Quest_1", 0));
     }
 
     // ── 6. Day-Start 远征门票流转（单票直入 / 多票选房 + 消耗对应门票 + Hour 1 干净恢复） ──

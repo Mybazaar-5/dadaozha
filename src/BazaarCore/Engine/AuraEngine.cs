@@ -1205,27 +1205,32 @@ public static class AuraEngine
             bool anyAuraWritesFlying = false;
             bool anyAuraWritesAmmoMax = false;
 
-            void RecordWrites(CardInstance card, AuraCompiledMeta meta, ref bool wAnyTag, ref bool wFlying, ref bool wAmmoMax)
+            void RecordWrites(CardInstance card, AuraCompiledMeta meta, bool isEnchAura, ref bool wAnyTag, ref bool wFlying, ref bool wAmmoMax)
             {
+                string? effectiveCardAttr = meta.ActionKind == AuraActionKind.CardModifyAttribute
+                    ? ResolveEffectiveCardModifyAttribute(card, meta, isEnchAura)
+                    : meta.WritesCardAttr;
+                bool redirectedCardAttr = !string.Equals(effectiveCardAttr, meta.WritesCardAttr, StringComparison.OrdinalIgnoreCase);
+
                 if (meta.WritesFlying) wFlying = true;
-                if (meta.WritesAmmoMax) wAmmoMax = true;
+                if (meta.WritesAmmoMax && !redirectedCardAttr) wAmmoMax = true;
                 if (meta.WritesAnyTag) wAnyTag = true;
                 var wTags = meta.WritesTagNames;
                 for (int t = 0; t < wTags.Length; t++)
                     writtenTagNames.Add(wTags[t]);
 
-                if (meta.WritesCardAttr != null)
+                if (effectiveCardAttr != null)
                 {
                     if (meta.WritesSelfCardOnly)
                     {
-                        writtenSelfCardAttrs.Add((card, meta.WritesCardAttr));
-                        if (meta.WritesValueOrPrice)
+                        writtenSelfCardAttrs.Add((card, effectiveCardAttr));
+                        if (!redirectedCardAttr && meta.WritesValueOrPrice)
                         {
                             writtenSelfCardAttrs.Add((card, "Value"));
                             writtenSelfCardAttrs.Add((card, "SellPrice"));
                             writtenSelfCardAttrs.Add((card, "BuyPrice"));
                         }
-                        if (meta.WritesCooldown)
+                        if (!redirectedCardAttr && meta.WritesCooldown)
                         {
                             writtenSelfCardAttrs.Add((card, "CooldownMax"));
                             writtenSelfCardAttrs.Add((card, "Cooldown"));
@@ -1233,7 +1238,7 @@ public static class AuraEngine
                             writtenSelfCardAttrs.Add((card, "PercentCooldownReduction"));
                             writtenSelfCardAttrs.Add((card, "CooldownDisabled"));
                         }
-                        if (meta.WritesTempoCost)
+                        if (!redirectedCardAttr && meta.WritesTempoCost)
                         {
                             writtenSelfCardAttrs.Add((card, "TempoCost"));
                             writtenSelfCardAttrs.Add((card, "FlatTempoCostReduction"));
@@ -1242,14 +1247,14 @@ public static class AuraEngine
                     }
                     else
                     {
-                        writtenGlobalCardAttrs.Add(meta.WritesCardAttr);
-                        if (meta.WritesValueOrPrice)
+                        writtenGlobalCardAttrs.Add(effectiveCardAttr);
+                        if (!redirectedCardAttr && meta.WritesValueOrPrice)
                         {
                             writtenGlobalCardAttrs.Add("Value");
                             writtenGlobalCardAttrs.Add("SellPrice");
                             writtenGlobalCardAttrs.Add("BuyPrice");
                         }
-                        if (meta.WritesCooldown)
+                        if (!redirectedCardAttr && meta.WritesCooldown)
                         {
                             writtenGlobalCardAttrs.Add("CooldownMax");
                             writtenGlobalCardAttrs.Add("Cooldown");
@@ -1257,7 +1262,7 @@ public static class AuraEngine
                             writtenGlobalCardAttrs.Add("PercentCooldownReduction");
                             writtenGlobalCardAttrs.Add("CooldownDisabled");
                         }
-                        if (meta.WritesTempoCost)
+                        if (!redirectedCardAttr && meta.WritesTempoCost)
                         {
                             writtenGlobalCardAttrs.Add("TempoCost");
                             writtenGlobalCardAttrs.Add("FlatTempoCostReduction");
@@ -1328,8 +1333,9 @@ public static class AuraEngine
                         if (!activeInOk) continue;
                         if (meta.IsSelectionSetTarget && !hasSelectionCards) continue;
 
-                        activeAuras.Add(new ActiveAuraEntry(card, aura, meta, isP1, card.IsEnchantmentAura(aura)));
-                        RecordWrites(card, meta, ref wroteAnyTag, ref anyAuraWritesFlying, ref anyAuraWritesAmmoMax);
+                        bool isEnchAura = card.IsEnchantmentAura(aura);
+                        activeAuras.Add(new ActiveAuraEntry(card, aura, meta, isP1, isEnchAura));
+                        RecordWrites(card, meta, isEnchAura, ref wroteAnyTag, ref anyAuraWritesFlying, ref anyAuraWritesAmmoMax);
                     }
                 }
             }
@@ -1482,7 +1488,7 @@ public static class AuraEngine
                     bool restWroteFlying = false;
                     bool restWroteAmmoMax = false;
                     for (int i = 0; i < restAuras.Count; i++)
-                        RecordWrites(restAuras[i].SourceCard, restAuras[i].Meta, ref restWroteAnyTag, ref restWroteFlying, ref restWroteAmmoMax);
+                        RecordWrites(restAuras[i].SourceCard, restAuras[i].Meta, restAuras[i].IsEnchAura, ref restWroteAnyTag, ref restWroteFlying, ref restWroteAmmoMax);
 
                     for (int i = 0; i < restAuras.Count; i++)
                     {
@@ -3261,6 +3267,79 @@ public static class AuraEngine
         return SafeMath.ToSafeInt(value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, MidpointRounding.AwayFromZero);
     }
 
+    /// <summary>
+    /// B010 通用运行时修补：针对上游数据复制粘贴错误（如闪亮阿肯的戒指 Arken's Ring 的 Shiny 光环误复制为
+    /// "Shiny Vitality Potion Aura" → Multiply AmmoMax by 2，而卡本身无任何弹药属性、仅通过 Custom_0 恢复声望），
+    /// 在严格确保不破坏任何正常弹药卡的前提下，自动将「无 AmmoMax/Ammo 卡牌的附魔自指向 Multiply AmmoMax」
+    /// 重定向到该卡基础能力唯一引用的自身 Custom_* 属性（如 Custom_0）。
+    /// </summary>
+    internal static string ResolveEffectiveCardModifyAttribute(
+        CardInstance sourceCard,
+        AuraCompiledMeta meta,
+        bool isEnchAura)
+    {
+        string attr = meta.AttrName;
+        if (!isEnchAura
+            || !meta.WritesSelfCardOnly
+            || !string.Equals(meta.Operation, "Multiply", StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(attr, "AmmoMax", StringComparison.OrdinalIgnoreCase))
+        {
+            return attr;
+        }
+
+        // 正常弹药卡（具备 AmmoMax 或 Ammo）严禁重定向，100% 保持原样
+        if (sourceCard.HasNonAuraAttribute("AmmoMax") || sourceCard.HasNonAuraAttribute("Ammo"))
+            return attr;
+
+        string? uniqueSelfCustomAttr = FindUniqueReferencedSelfCustomAttribute(sourceCard);
+        return uniqueSelfCustomAttr ?? attr;
+    }
+
+    private static string? FindUniqueReferencedSelfCustomAttribute(CardInstance card)
+    {
+        string? found = null;
+        bool ambiguous = false;
+
+        void CollectFromNode(RuleNode? node, int depth)
+        {
+            if (node == null || ambiguous || depth > 8) return;
+            if (node.Type is "TReferenceValueCardAttribute" or "TReferenceValueCardAttributeUnscaled"
+                && (node.Target == null || string.Equals(node.Target.Type, "TTargetCardSelf", StringComparison.Ordinal)))
+            {
+                string refAttr = node.ResolveCardAttributeName("Ammo");
+                if (refAttr.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase)
+                    && card.HasNonAuraAttribute(refAttr))
+                {
+                    if (found == null)
+                        found = refAttr;
+                    else if (!string.Equals(found, refAttr, StringComparison.OrdinalIgnoreCase))
+                        ambiguous = true;
+                }
+            }
+
+            CollectFromNode(node.GetValueNode(GameDatabaseLoader.JsonOptions), depth + 1);
+            if (node.ReferenceValue != null)
+                CollectFromNode(node.ReferenceValue, depth + 1);
+            if (node.Modifier?.Value != null)
+                CollectFromNode(node.Modifier.Value, depth + 1);
+            if (node.Actions != null)
+            {
+                for (int i = 0; i < node.Actions.Count && !ambiguous; i++)
+                    CollectFromNode(node.Actions[i], depth + 1);
+            }
+        }
+
+        var abilities = card.ActiveAbilities;
+        for (int i = 0; i < abilities.Count && !ambiguous; i++)
+        {
+            var ab = abilities[i];
+            if (card.IsEnchantmentAbility(ab)) continue;
+            CollectFromNode(ab.Action, 0);
+        }
+
+        return ambiguous ? null : found;
+    }
+
     private static void ApplyAuraAction(
         RuleNode action,
         CardInstance sourceCard,
@@ -3283,7 +3362,7 @@ public static class AuraEngine
                     break;
                 var valNode = meta.ValNode;
                 bool perTargetEval = meta.PerTargetEval;
-                var attr = meta.AttrName;
+                var attr = ResolveEffectiveCardModifyAttribute(sourceCard, meta, isEnchAura);
                 var op = meta.Operation;
                 bool requireExistingOutputAttr = meta.RequireExistingOutputAttr;
                 var targets = scratch.TargetCards;

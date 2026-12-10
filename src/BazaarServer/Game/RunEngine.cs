@@ -1595,13 +1595,36 @@ public sealed class RunEngine
                 }
                 // D2-P1-03：空货架状态机硬不变量，确保任意空 Encounter/Loot 货架绝不锁死
                 EnsureEmptyShelfNeverDeadlocks();
-                // 上半区洁净不变量：非遭遇态（Choice / LevelUp）严禁携带残留 CurrentEncounterId / ActiveEncounterCardInstanceId
+                // 上半区洁净不变量：非遭遇态（Choice / LevelUp）严禁携带残留 CurrentEncounterId / ActiveEncounterCardInstanceId 或游离无主卡
                 if (!_runEnded && _run.State is ERunState.Choice or ERunState.LevelUp)
                 {
                     _run.CurrentEncounterId = null;
                     _run.ParentEncounterTemplateId = null;
                     _run.ActiveEncounterCardInstanceId = null;
                     _run.CurrentEncounterCoreCard = null;
+
+                    var activeSel = new HashSet<string>(_run.SelectionSet, StringComparer.Ordinal);
+                    List<string>? orphanIds = null;
+                    foreach (var kv in _run.Cards)
+                    {
+                        if (kv.Value.Owner == null && !activeSel.Contains(kv.Key))
+                        {
+                            orphanIds ??= new List<string>(2);
+                            orphanIds.Add(kv.Key);
+                        }
+                    }
+                    if (orphanIds != null)
+                    {
+                        var tailEvs = outcome.SecondaryGameSimEvents ?? outcome.Events;
+                        foreach (string orphanId in orphanIds)
+                        {
+                            _run.Cards.Remove(orphanId);
+                            bool alreadyDisposed = tailEvs.Any(e => e is GameSimEventCardDisposed d && string.Equals(d.InstanceId, orphanId, StringComparison.Ordinal))
+                                || (outcome.PreSplitGameSim?.Events.Any(e => e is GameSimEventCardDisposed d && string.Equals(d.InstanceId, orphanId, StringComparison.Ordinal)) ?? false);
+                            if (!alreadyDisposed)
+                                tailEvs.Add(new GameSimEventCardDisposed(orphanId, ECardDisposalReason.Cleared));
+                        }
+                    }
                 }
 
                 // P0-14：若本条命令内经 ActivateEncounterCard 内部合成了新顶栏遭遇卡（非货架点选），
@@ -1645,7 +1668,8 @@ public sealed class RunEngine
     /// <summary>
     /// S-P1-1 / S-P1-2：检测单个 GameSim 帧内是否存在客户端事件顺序倒置高危组合：
     /// 1) 同帧兼有 SocketsUnlocked 与落入玩家 Hand/Stash 的 CardSpawned（先 Spawn 后 Unlock 易被旧掩码拒放）；
-    /// 2) 同帧兼有玩家区 CardMoved（挤位）与玩家区 CardSpawned（先 Spawn 后 Move 会触发 TryAddToContainer(force:true) 误删旧邻卡）。
+    /// 2) 同帧兼有“非新产卡自身”的同容器玩家区 CardMoved（邻卡挤位）与玩家区 CardSpawned（先 Spawn 后 Move 会触发 TryAddToContainer(force:true) 误删旧邻卡）。
+    /// 排除自移动（mv.InstanceId == sp.InstanceId）与跨容器移动（Hand vs Stash），根除 B011/B013 买产卡商品或吃糖果时的多余 GameStateSync。
     /// </summary>
     public static bool FrameNeedsTailStateSyncForClientOrdering(IReadOnlyList<IGameSimEvent>? frameEvents)
     {
@@ -1653,8 +1677,8 @@ public sealed class RunEngine
             return false;
 
         bool hasSocketsUnlocked = false;
-        bool hasPlayerBoardSpawn = false;
-        bool hasPlayerBoardMove = false;
+        List<(string InstanceId, EInventorySection? Section)>? playerBoardSpawns = null;
+        List<(string InstanceId, EInventorySection Section)>? playerBoardMoves = null;
         for (int i = 0; i < frameEvents.Count; i++)
         {
             switch (frameEvents[i])
@@ -1665,16 +1689,35 @@ public sealed class RunEngine
                 case GameSimEventCardSpawned sp
                     when sp.CombatantId == ECombatantId.Player
                          && (sp.Section is EInventorySection.Hand or EInventorySection.Stash || sp.Socket.HasValue):
-                    hasPlayerBoardSpawn = true;
+                    playerBoardSpawns ??= new List<(string, EInventorySection?)>(2);
+                    playerBoardSpawns.Add((sp.InstanceId, sp.Section));
                     break;
                 case GameSimEventCardMoved mv
                     when mv.Owner == ECombatantId.Player
                          && mv.ToInventory is EInventorySection.Hand or EInventorySection.Stash:
-                    hasPlayerBoardMove = true;
+                    playerBoardMoves ??= new List<(string, EInventorySection)>(2);
+                    playerBoardMoves.Add((mv.InstanceId, mv.ToInventory));
                     break;
             }
-            if (hasPlayerBoardSpawn && (hasSocketsUnlocked || hasPlayerBoardMove))
-                return true;
+        }
+
+        if (playerBoardSpawns == null || playerBoardSpawns.Count == 0)
+            return false;
+        if (hasSocketsUnlocked)
+            return true;
+        if (playerBoardMoves == null || playerBoardMoves.Count == 0)
+            return false;
+
+        for (int s = 0; s < playerBoardSpawns.Count; s++)
+        {
+            var (spawnId, spawnSec) = playerBoardSpawns[s];
+            var effectiveSpawnSec = spawnSec ?? EInventorySection.Hand;
+            for (int m = 0; m < playerBoardMoves.Count; m++)
+            {
+                var (moveId, moveSec) = playerBoardMoves[m];
+                if (moveSec == effectiveSpawnSec && !string.Equals(moveId, spawnId, StringComparison.Ordinal))
+                    return true;
+            }
         }
         return false;
     }
@@ -1862,12 +1905,12 @@ public sealed class RunEngine
             o.Events.Add(new GameSimEventCardFused(id, fuseTarget.InstanceId, nextTier, finalEnchantment));
             o.Events.Add(new GameSimEventCardDisposed(id, ECardDisposalReason.Cleared));
 
-            // 触发购买钩子 + 升阶钩子 + 附魔钩子 + 全局光环重算与全盘同步（P0-3：传透货架卡激活商店光环）
-            if (!_run.SelectionRules.SelectionIsFree)
+            // 触发购买钩子 + 升阶钩子 + 附魔钩子 + 全局光环重算与全盘同步（P0-3：传透货架卡激活商店光环；凡从货架/宝箱/战利品/升级拖入融合均视作购买，统一抑制 Upgraded 防双触）
+            if (StartSelectionDone)
                 _run.TrackItemPurchasedTags(card, card.CoreCard ?? fuseTarget.CoreCard);
             if (fuseTarget.CoreCard != null)
             {
-                bool suppressUpgradedBecausePurchased = !_run.SelectionRules.SelectionIsFree;
+                bool suppressUpgradedBecausePurchased = true;
                 var selCards = CollectSelectionCoreCards();
                 var p1Buy = BuildCorePlayerFromRun();
                 var buyBatch = OutOfCombatController.OnItemPurchased(
@@ -1962,8 +2005,8 @@ public sealed class RunEngine
             EmitMoveEventIfNotPresent(o.Events, mv.Entry.InstanceId, mv.Section, mv.NewSocket);
         }
 
-        // 购买完成后调用 OutOfCombatController.OnItemPurchased（含 activeEncounterCard、selectionCards、isFree、isFusion）+ 光环重算
-        if (!_run.SelectionRules.SelectionIsFree)
+        // 购买完成后调用 OutOfCombatController.OnItemPurchased（凡从上方货架/战利品/升级/宝箱拖入均视作购买）+ 光环重算
+        if (StartSelectionDone)
             _run.TrackItemPurchasedTags(card, coreCard);
         var p1Core = BuildCorePlayerFromRun();
         var selectionCardsAfterBuy = CollectSelectionCoreCards();
@@ -2961,7 +3004,7 @@ public sealed class RunEngine
 
             if (fuseTarget.CoreCard != null)
             {
-                bool suppressUpgradedBecausePurchased = !isStarterOrFree;
+                bool suppressUpgradedBecausePurchased = StartSelectionDone;
                 var selCards = CollectSelectionCoreCards();
                 var p1Buy = BuildCorePlayerFromRun();
                 var buyBatch = OutOfCombatController.OnItemPurchased(
@@ -7056,9 +7099,163 @@ public sealed class RunEngine
             }
         }
 
-        // 若祭坛升阶/附魔/变形触发了 CardSpawned 或 PlayerSkillEquipped，经拆包隔离杜绝与后续小时 CardDealt 同包混发
-        ExecutePostActionTransitionWithSplit(o, next => ExitEncounterOrAdvance(next, nextOnExit, exitingRootId, exitingStepId));
+        // B012 / B015：若祭坛升阶/附魔/变形触发了 CardSpawned 或 PlayerSkillEquipped 且退场会发新货架 CardDealt，
+        // 必须在 StateTransitioned 之后拆出 CardDealt（包 1 保有 CardUpgraded/CardEnchanted + CardSpawned + StateTransitioned 且 SelectionSet=[]，
+        // 包 2 纯发 CardDealt），既杜绝 CardSpawned+CardDealt 同包混发，又保证原版 PedestalState.OnGameSimMessage 拿到 stateEvt 正常播放升级动画！
+        ExecutePedestalExitWithSplit(o, next => ExitEncounterOrAdvance(next, nextOnExit, exitingRootId, exitingStepId));
         return o;
+    }
+
+    private void ExecutePedestalExitWithSplit(Outcome o, Action<Outcome> transitionAction)
+    {
+        bool hasPreSpawnOrSkill = o.Events.Any(e => e is GameSimEventCardSpawned or GameSimEventPlayerSkillEquipped);
+        if (!hasPreSpawnOrSkill || o.PreSplitGameSim != null)
+        {
+            transitionAction(o);
+            return;
+        }
+
+        var nextOutcome = new Outcome();
+        transitionAction(nextOutcome);
+
+        // 若退场直接进入真实战斗，保持三段式战斗序列完整并将祭坛前置事件并入 CombatSpawnSim
+        if (nextOutcome.CombatSpawnSim != null || nextOutcome.Combat != null || nextOutcome.CombatDespawnSim != null)
+        {
+            if (nextOutcome.CombatSpawnSim != null && o.Events.Count > 0)
+            {
+                for (int i = 0; i < o.Events.Count; i++)
+                    nextOutcome.CombatSpawnSim.Events.Insert(i, o.Events[i]);
+            }
+            o.Events.AddRange(nextOutcome.Events);
+            o.CombatSpawnSim = nextOutcome.CombatSpawnSim;
+            o.Combat = nextOutcome.Combat;
+            o.CombatDespawnSim = nextOutcome.CombatDespawnSim;
+            foreach (string id in nextOutcome.DirtyCardIds) o.DirtyCardIds.Add(id);
+            if (nextOutcome.ExtraSimCards.Count > 0) o.ExtraSimCards.AddRange(nextOutcome.ExtraSimCards);
+            o.ForceStateSync |= nextOutcome.ForceStateSync;
+            o.AppendStateSyncAtTail |= nextOutcome.AppendStateSyncAtTail;
+            return;
+        }
+
+        // 若内部过渡自身已执行了嵌套拆包（如跨天 StartOfDay 产卡 + 发牌），将祭坛前置事件前置并入其第一包 PreSplitGameSim
+        if (nextOutcome.PreSplitGameSim != null)
+        {
+            var mergedPreEvents = new List<IGameSimEvent>(o.Events.Count + nextOutcome.PreSplitGameSim.Events.Count);
+            mergedPreEvents.AddRange(o.Events);
+            mergedPreEvents.AddRange(nextOutcome.PreSplitGameSim.Events);
+            nextOutcome.PreSplitGameSim.Events = mergedPreEvents;
+            o.PreSplitGameSim = nextOutcome.PreSplitGameSim;
+            if (nextOutcome.AdditionalPreSplitGameSims is { Count: > 0 })
+            {
+                o.AdditionalPreSplitGameSims ??= new List<GameSim>();
+                o.AdditionalPreSplitGameSims.AddRange(nextOutcome.AdditionalPreSplitGameSims);
+            }
+            o.SecondaryGameSimEvents = nextOutcome.SecondaryGameSimEvents ?? nextOutcome.Events;
+            foreach (string id in nextOutcome.DirtyCardIds) o.DirtyCardIds.Add(id);
+            if (nextOutcome.ExtraSimCards.Count > 0) o.ExtraSimCards.AddRange(nextOutcome.ExtraSimCards);
+            o.ForceStateSync |= nextOutcome.ForceStateSync;
+            o.AppendStateSyncAtTail |= nextOutcome.AppendStateSyncAtTail;
+            return;
+        }
+
+        int firstDealIdx = nextOutcome.Events.FindIndex(e => e is GameSimEventCardDealt);
+        if (firstDealIdx < 0)
+        {
+            o.Events.AddRange(nextOutcome.Events);
+            foreach (string id in nextOutcome.DirtyCardIds) o.DirtyCardIds.Add(id);
+            if (nextOutcome.ExtraSimCards.Count > 0) o.ExtraSimCards.AddRange(nextOutcome.ExtraSimCards);
+            o.ForceStateSync |= nextOutcome.ForceStateSync;
+            o.AppendStateSyncAtTail |= nextOutcome.AppendStateSyncAtTail;
+            return;
+        }
+
+        var preEvents = new List<IGameSimEvent>(o.Events.Count + nextOutcome.Events.Count);
+        preEvents.AddRange(o.Events);
+        var dealEvents = new List<IGameSimEvent>(nextOutcome.Events.Count);
+        var dealtIds = new HashSet<string>(StringComparer.Ordinal);
+        GameSimEventStateTransitioned? encounterTransitionToReplay = null;
+
+        for (int i = 0; i < nextOutcome.Events.Count; i++)
+        {
+            var ev = nextOutcome.Events[i];
+            if (ev is GameSimEventCardDealt dl)
+            {
+                dealEvents.Add(dl);
+                if (!string.IsNullOrEmpty(dl.InstanceId))
+                    dealtIds.Add(dl.InstanceId);
+                continue;
+            }
+
+            bool isPreFrameLifecycle =
+                ev is GameSimEventStateTransitioned
+                    or GameSimEventRunHourChanged
+                    or GameSimEventRunDayChanged
+                    or GameSimEventSocketsUnlocked
+                    or GameSimEventInterruptStateEntered
+                    or GameSimEventInterruptStateExited
+                    or GameSimEventBoardOverridden
+                    or GameSimEventCardDisposed
+                    or GameSimEventPlayerExperienceGained
+                    or GameSimEventPlayerIncomeGained
+                    or GameSimEventPlayerPrestigeChanged
+                    or GameSimEventCardSpawned
+                    or GameSimEventPlayerSkillEquipped;
+
+            if (i < firstDealIdx || isPreFrameLifecycle)
+            {
+                preEvents.Add(ev);
+                if (ev is GameSimEventStateTransitioned st &&
+                    st.ToState == ERunState.Encounter &&
+                    !string.IsNullOrEmpty(st.CurrentEncounterId))
+                {
+                    encounterTransitionToReplay = st;
+                }
+            }
+            else
+            {
+                dealEvents.Add(ev);
+            }
+        }
+
+        // 原版 PedestalState.cs:66 在包 1 末尾会先清空 Data.CurrentEncounterId = null 再切状态；
+        // 若退场目标是有 CurrentEncounterId 的父遭遇（ERunState.Encounter），在包 2 头部补发一次 StateTransitioned 以恢复 CurrentEncounterId
+        if (encounterTransitionToReplay != null)
+        {
+            dealEvents.Insert(0, new GameSimEventStateTransitioned(
+                encounterTransitionToReplay.ToState,
+                encounterTransitionToReplay.CurrentEncounterId));
+        }
+
+        var savedSelectionSet = new List<string>(_run.SelectionSet);
+        var detachedDealtEntries = new List<(string Id, RunState.CardEntry Entry)>(dealtIds.Count);
+        try
+        {
+            _run.SelectionSet.RemoveAll(id => dealtIds.Contains(id));
+            foreach (string dId in dealtIds)
+            {
+                if (_run.Cards.Remove(dId, out var entry))
+                    detachedDealtEntries.Add((dId, entry));
+            }
+
+            var preExtraCards = o.ExtraSimCards.Count > 0 ? o.ExtraSimCards : null;
+            o.PreSplitGameSim = _run.BuildFullGameSim(preEvents, preExtraCards);
+            o.ExtraSimCards.Clear();
+        }
+        finally
+        {
+            foreach (var (dId, entry) in detachedDealtEntries)
+                _run.Cards[dId] = entry;
+            _run.SelectionSet.Clear();
+            _run.SelectionSet.AddRange(savedSelectionSet);
+        }
+
+        o.Events.Clear();
+        o.Events.AddRange(dealEvents);
+        o.SecondaryGameSimEvents = o.Events;
+        foreach (string id in nextOutcome.DirtyCardIds) o.DirtyCardIds.Add(id);
+        if (nextOutcome.ExtraSimCards.Count > 0) o.ExtraSimCards.AddRange(nextOutcome.ExtraSimCards);
+        o.ForceStateSync |= nextOutcome.ForceStateSync;
+        o.AppendStateSyncAtTail |= nextOutcome.AppendStateSyncAtTail;
     }
 
     private bool TryApplyTransformPedestal(
@@ -9418,6 +9615,33 @@ public sealed class RunEngine
             events.Add(new GameSimEventCardMoved(instanceId, ECombatantId.Player, section, socket));
     }
 
+    private static HashSet<string>? CollectNewlyIntroducedCardIds(List<IGameSimEvent>? events)
+    {
+        if (events == null || events.Count == 0)
+            return null;
+        HashSet<string>? ids = null;
+        for (int i = 0; i < events.Count; i++)
+        {
+            switch (events[i])
+            {
+                case GameSimEventCardSpawned sp when !string.IsNullOrEmpty(sp.InstanceId):
+                    ids ??= new HashSet<string>(StringComparer.Ordinal);
+                    ids.Add(sp.InstanceId);
+                    break;
+                case GameSimEventCardTransformed tr when tr.TransformedCards is { Count: > 0 }:
+                    ids ??= new HashSet<string>(StringComparer.Ordinal);
+                    for (int k = 0; k < tr.TransformedCards.Count; k++)
+                    {
+                        string tid = tr.TransformedCards[k].InstanceId;
+                        if (!string.IsNullOrEmpty(tid))
+                            ids.Add(tid);
+                    }
+                    break;
+            }
+        }
+        return ids;
+    }
+
     private void SyncDisplacedCorePlacementsAndEmitDiffs(
         PlayerState corePlayer,
         IReadOnlyDictionary<string, (EInventorySection? Section, EContainerSocketId? Socket)> preSnapshot,
@@ -9425,6 +9649,9 @@ public sealed class RunEngine
         List<IGameSimEvent>? events,
         string? skipMoveEventForId = null)
     {
+        var newlyIntroducedIds = CollectNewlyIntroducedCardIds(events);
+        bool repairedNewlyIntroduced = false;
+
         void CheckSection(IEnumerable<CardInstance> cards, EInventorySection sec)
         {
             foreach (var core in cards)
@@ -9442,20 +9669,34 @@ public sealed class RunEngine
                     entry.Socket = socket;
                 }
 
-                bool movedFromPre = !preSnapshot.TryGetValue(entry.InstanceId, out var prev)
-                                    || prev.Section != sec
-                                    || prev.Socket != socket;
+                // B011 / B013：仅当卡牌在操作前快照 preSnapshot 中已存在且槽位/容器确实变化时才算“位移”；
+                // 本帧新生成（CardSpawned）或新变形（CardTransformed）的衍生卡原本就不在 preSnapshot 中，严禁为其误发 GameSimEventCardMoved！
+                bool existedInPre = preSnapshot.TryGetValue(entry.InstanceId, out var prev);
+                bool movedFromPre = existedInPre && (prev.Section != sec || prev.Socket != socket);
+                bool isNewlyIntroduced = !existedInPre || (newlyIntroducedIds != null && newlyIntroducedIds.Contains(entry.InstanceId));
                 if (entryDesync || movedFromPre)
                 {
                     dirtyCardIds?.Add(entry.InstanceId);
-                    if (!string.Equals(entry.InstanceId, skipMoveEventForId, StringComparison.Ordinal))
+                    if (isNewlyIntroduced)
+                    {
+                        if (entryDesync) repairedNewlyIntroduced = true;
+                    }
+                    else if (!string.Equals(entry.InstanceId, skipMoveEventForId, StringComparison.Ordinal))
+                    {
                         EmitMoveEventIfNotPresent(events, entry.InstanceId, sec, socket);
+                    }
                 }
             }
         }
 
         CheckSection(corePlayer.Hand.Cards, EInventorySection.Hand);
         CheckSection(corePlayer.Stash.Cards, EInventorySection.Stash);
+
+        if (repairedNewlyIntroduced && events != null)
+        {
+            ReconcileSpawnedEventPlacements(events);
+            ReconcileTransformedEventPlacements(events);
+        }
     }
 
     private List<IGameSimEvent> ReconcileAndVerifyBoardInvariants(
@@ -9562,7 +9803,11 @@ public sealed class RunEngine
             }
         }
 
-        // 5. 将唯一真值（HandGrid/StashGrid）写回 RunState.Cards，并为全部槽位变动卡牌记录 Dirty + GameSimEventCardMoved
+        // 5. 将唯一真值（HandGrid/StashGrid）写回 RunState.Cards，并为全部已有槽位变动卡牌记录 Dirty + GameSimEventCardMoved；
+        //    对本帧新生成（CardSpawned）或新变形（CardTransformed）且原本不在 baseline 的新卡严禁误发 CardMoved（改由下方事件坐标校准同步终态）
+        var newlyIntroducedIds = CollectNewlyIntroducedCardIds(events);
+        bool repairedNewlyIntroduced = false;
+
         void CommitGrid(BoardGrid grid, EInventorySection sec)
         {
             foreach (var gridCard in grid.Cards)
@@ -9576,13 +9821,18 @@ public sealed class RunEngine
                 item.Section = sec;
                 item.Socket = newSocket;
 
-                bool changedFromBaseline = !baseline.TryGetValue(item.InstanceId, out var prev)
-                                           || prev.Section != sec
-                                           || prev.Socket != newSocket;
+                bool existedInBaseline = baseline.TryGetValue(item.InstanceId, out var prev);
+                bool changedFromBaseline = existedInBaseline
+                                           && (prev.Section != sec || prev.Socket != newSocket);
+                bool isNewlyIntroduced = !existedInBaseline || (newlyIntroducedIds != null && newlyIntroducedIds.Contains(item.InstanceId));
                 if (changed || changedFromBaseline)
                 {
                     dirtyCardIds?.Add(item.InstanceId);
-                    if (!string.Equals(item.InstanceId, skipMoveEventForId, StringComparison.Ordinal))
+                    if (isNewlyIntroduced)
+                    {
+                        if (changed) repairedNewlyIntroduced = true;
+                    }
+                    else if (!string.Equals(item.InstanceId, skipMoveEventForId, StringComparison.Ordinal))
                     {
                         bool alreadyEmitted = events != null && events.Any(ev =>
                             ev is GameSimEventCardMoved mv &&
@@ -9602,6 +9852,11 @@ public sealed class RunEngine
 
         CommitGrid(_run.HandGrid, EInventorySection.Hand);
         CommitGrid(_run.StashGrid, EInventorySection.Stash);
+        if (repairedNewlyIntroduced && events != null)
+        {
+            ReconcileSpawnedEventPlacements(events);
+            ReconcileTransformedEventPlacements(events);
+        }
         return emittedEvents;
     }
 
@@ -9632,6 +9887,27 @@ public sealed class RunEngine
                     if (entry != null)
                         entry.Section = targetSection == EInventorySection.Hand ? EInventorySection.Stash : EInventorySection.Hand;
                 }
+            }
+        }
+    }
+
+    private void ReconcileSpawnedEventPlacements(List<IGameSimEvent> events)
+    {
+        for (int i = 0; i < events.Count; i++)
+        {
+            if (events[i] is not GameSimEventCardSpawned sp || string.IsNullOrEmpty(sp.InstanceId))
+                continue;
+            if (_run.Cards.TryGetValue(sp.InstanceId, out var entry) &&
+                entry.Type == ECardType.Item &&
+                (entry.Section != sp.Section || entry.Socket != sp.Socket))
+            {
+                events[i] = new GameSimEventCardSpawned(
+                    sp.InstanceId,
+                    entry.TemplateId.ToString(),
+                    sp.Type,
+                    sp.CombatantId,
+                    entry.Section,
+                    entry.Socket);
             }
         }
     }
@@ -10809,8 +11085,6 @@ public sealed class RunEngine
         var sourceBindings = _runModContext?.GetMergedVisualCatalog()
             ?? _runVisualBindings
             ?? _modHost?.VisualBindingsByCustomId;
-        if (sourceBindings == null || sourceBindings.Count == 0)
-            return null;
 
         var usedCustomIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in _run.Cards.Values)
@@ -10843,7 +11117,9 @@ public sealed class RunEngine
         var replayBindings = new Dictionary<string, BazaarCore.Mods.CustomCardVisualBinding>(StringComparer.OrdinalIgnoreCase);
         foreach (string cid in usedCustomIds)
         {
-            if (sourceBindings.TryGetValue(cid, out var binding) && binding != null)
+            if (BazaarCore.Models.HextechAugmentCatalog.TryResolveVisualBinding(cid, out var hexBinding) && hexBinding != null)
+                replayBindings[cid] = hexBinding;
+            else if (sourceBindings != null && sourceBindings.TryGetValue(cid, out var binding) && binding != null)
                 replayBindings[cid] = binding;
         }
         if (replayBindings.Count == 0)

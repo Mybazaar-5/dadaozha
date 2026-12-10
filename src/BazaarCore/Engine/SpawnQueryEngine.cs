@@ -680,16 +680,54 @@ public static class SpawnQueryEngine
             n => n.Type is "ConstraintHero" or "ConstraintIsOnlyHero" && n.Heroes is { Count: > 0 });
 
         HashSet<string>? targetTemplateIds = null;
+        Dictionary<string, List<CardInstance>>? targetInstancesByTemplateId = null;
         if (targetFilters.Count > 0)
         {
             foreach (var tf in targetFilters)
             {
                 var resolvedTargets = TargetResolver.ResolveCards(tf.Target, ctx);
-                var ids = new HashSet<string>(resolvedTargets.Select(c => c.Template.Id), StringComparer.OrdinalIgnoreCase);
+                var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var instancesMap = new Dictionary<string, List<CardInstance>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var rc in resolvedTargets)
+                {
+                    ids.Add(rc.Template.Id);
+                    if (!instancesMap.TryGetValue(rc.Template.Id, out var list))
+                    {
+                        list = new List<CardInstance>();
+                        instancesMap[rc.Template.Id] = list;
+                    }
+                    list.Add(rc);
+                }
+
                 if (targetTemplateIds == null)
+                {
                     targetTemplateIds = ids;
+                    targetInstancesByTemplateId = instancesMap;
+                }
                 else
+                {
                     targetTemplateIds.IntersectWith(ids);
+                    if (targetInstancesByTemplateId != null)
+                    {
+                        var toRemove = targetInstancesByTemplateId.Keys
+                            .Where(k => !targetTemplateIds.Contains(k))
+                            .ToList();
+                        foreach (string rk in toRemove)
+                            targetInstancesByTemplateId.Remove(rk);
+                        foreach (var kv in instancesMap)
+                        {
+                            if (targetTemplateIds.Contains(kv.Key) &&
+                                targetInstancesByTemplateId.TryGetValue(kv.Key, out var existing))
+                            {
+                                foreach (var inst in kv.Value)
+                                {
+                                    if (!existing.Contains(inst))
+                                        existing.Add(inst);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if (targetTemplateIds == null || targetTemplateIds.Count == 0)
                 return null;
@@ -708,9 +746,15 @@ public static class SpawnQueryEngine
                 return false;
 
             if (maxItemSlotWidth.HasValue &&
-                string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase) &&
-                GetEffectiveSpawnItemSlotWidth(tpl, spawnAppliesTiny) > maxItemSlotWidth.Value)
-                return false;
+                string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase))
+            {
+                bool effectiveAppliesTiny = spawnAppliesTiny
+                    || (targetInstancesByTemplateId != null
+                        && targetInstancesByTemplateId.TryGetValue(tpl.Id, out var tgtInsts)
+                        && tgtInsts.Any(c => c.IsTiny));
+                if (GetEffectiveSpawnItemSlotWidth(tpl, effectiveAppliesTiny) > maxItemSlotWidth.Value)
+                    return false;
+            }
 
             if (!isOwnedTarget)
             {
@@ -1200,10 +1244,39 @@ public static class SpawnQueryEngine
 
         string? enchant = BuildSpawnEnchantment(chosen, behaviors, filters, inheritEnch ? ctx.SelfCard : null, ctx.Rng, rules);
 
-        return new CardInstance(chosen, tier, enchant)
+        var spawnedCard = new CardInstance(chosen, tier, enchant)
         {
             AttachedStandardPrices = ctx.Repo?.GameMode.StandardPrices
         };
+
+        // B008：通过 TSpawnFilterTarget 复制场上已有缩小（Tiny）物品时（如 Hologram Projector / Quicksilver / 3D Printer /
+        // Mirror / Green Screen / Grabinator / Magician's Top Hat），完整继承源卡实例的 Tiny 尺寸标记，避免复制品暴涨原尺寸
+        if (targetInstancesByTemplateId != null
+            && string.Equals(chosen.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && !spawnedCard.IsTiny
+            && targetInstancesByTemplateId.TryGetValue(chosen.Id, out var matchedSources)
+            && matchedSources.Count > 0)
+        {
+            var pickedSource = matchedSources.Count == 1
+                ? matchedSources[0]
+                : (isSequentialGroup
+                    ? matchedSources[alreadyPicked.Count % matchedSources.Count]
+                    : matchedSources[ctx.Rng.Next(matchedSources.Count)]);
+            if (pickedSource.IsTiny)
+            {
+                bool sourceHasPersistentTiny =
+                    pickedSource.PermanentAdd.GetValueOrDefault("Tiny", 0) > 0
+                    || pickedSource.BaseAttributes.GetValueOrDefault("Tiny", 0) > 0
+                    || string.Equals(pickedSource.PermanentEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                    || pickedSource.ExtraTags.Contains("Tiny");
+                DurationTarget tinyDur = (ctx.Scope == RuleScope.OutOfCombat || sourceHasPersistentTiny)
+                    ? DurationTarget.Permanent
+                    : DurationTarget.Combat;
+                spawnedCard.ModifyAttribute("Tiny", "Add", 1, tinyDur);
+            }
+        }
+
+        return spawnedCard;
     }
 
     /// <summary>

@@ -5333,6 +5333,16 @@ public static class CombatSimulator
             for (int ei = 0; ei < ExtraSnapshotAttrNames.Length; ei++)
             {
                 string key = ExtraSnapshotAttrNames[ei];
+                if (key.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (c.IsTiny)
+                    {
+                        int tinyVal = Math.Max(1, ReadIntAttr(c, key));
+                        dict ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        dict[key] = tinyVal;
+                    }
+                    continue;
+                }
                 if (!c.HasAnyAttributeKey(key)) continue;
                 int v = ReadIntAttr(c, key);
                 if (v != 0)

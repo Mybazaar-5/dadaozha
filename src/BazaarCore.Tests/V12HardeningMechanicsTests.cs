@@ -1185,12 +1185,16 @@ public sealed class V12HardeningMechanicsTests
         }
 
         // 6. 快照序列化往返后 Custom_3..Custom_11 与 Langxian DamageAmount 保持完整
+        int expectedCustom4 = tourneyRun.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_4, 0);
+        int expectedCustom10 = tourneyRun.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_10, 0);
+        Assert.True(expectedCustom4 >= 1);
+        Assert.True(expectedCustom10 >= 1);
         string snapJson = RunSnapshotSerializer.Serialize(tourneyRun);
         var restored = RunSnapshotSerializer.Deserialize(snapJson, ov.Repo)!;
         Assert.Equal(1, restored.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_11, 0));
         Assert.Equal(realWins, restored.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_5, 0));
-        Assert.Equal(1, restored.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_4, 0));
-        Assert.Equal(1, restored.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_10, 0));
+        Assert.Equal(expectedCustom4, restored.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_4, 0));
+        Assert.Equal(expectedCustom10, restored.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_10, 0));
         Assert.Equal(1, restored.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0));
         Assert.True(restored.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_3, 0) > 0);
         Assert.Equal(

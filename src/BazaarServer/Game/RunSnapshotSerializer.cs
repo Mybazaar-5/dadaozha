@@ -1409,10 +1409,14 @@ public static class RunSnapshotSerializer
         if (cDto == null || string.IsNullOrWhiteSpace(cDto.InstanceId))
             return null;
 
+        Guid resolvedTemplateId = BazaarCore.Models.HextechAugmentCatalog.TryResolveCanonicalWireTemplateGuid(cDto.CustomCardId, out var canonicalHexTpl)
+            ? canonicalHexTpl
+            : cDto.TemplateId;
+
         var entry = new RunState.CardEntry
         {
             InstanceId = cDto.InstanceId,
-            TemplateId = cDto.TemplateId,
+            TemplateId = resolvedTemplateId,
             CustomCardId = cDto.CustomCardId,
             Type = cDto.Type,
             Size = cDto.Size,
@@ -1774,6 +1778,19 @@ public static class RunSnapshotSerializer
             or ERunState.EndRunDefeat
             or ERunState.Shutdown;
 
+    /// <summary>老存档/热恢复海克斯模板自愈：将历史复用底板 GUID 原位归一化为 27 枚独立海克斯官方线缆模板 GUID。</summary>
+    private static void NormalizeHextechCardTemplateIds(RunState run)
+    {
+        foreach (var card in run.Cards.Values)
+        {
+            if (BazaarCore.Models.HextechAugmentCatalog.TryResolveCanonicalWireTemplateGuid(card.CustomCardId, out var canonicalHexTpl)
+                && card.TemplateId != canonicalHexTpl)
+            {
+                card.TemplateId = canonicalHexTpl;
+            }
+        }
+    }
+
     /// <summary>
     /// 构造 Resume 首包专用的 NetMessageGameStateSync 快照：
     /// 保留服务端 RunState.Cards 中的 ActiveEncounterCard（绝不修改或误删服务端权威牌库），
@@ -1784,6 +1801,7 @@ public static class RunSnapshotSerializer
     public static GameStateSnapshotDTO BuildResumeStateSyncSnapshot(RunState run, bool updateWireTracking = true)
     {
         ArgumentNullException.ThrowIfNull(run);
+        NormalizeHextechCardTemplateIds(run);
         var snap = run.BuildSnapshot(updateWireTracking: updateWireTracking);
 
         bool nonEncounterState = IsNonEncounterRunState(run.State);
@@ -1860,7 +1878,8 @@ public static class RunSnapshotSerializer
             events.Add(new GameSimEventSocketsUnlocked(unlockedSockets, run.UnlockedSlots, EInventorySection.Hand));
         }
 
-        // 1. 恢复玩家已拥有的物品与技能
+        // 1. 恢复玩家已拥有的物品与技能（先归一化老存档海克斯线缆模板 GUID，防止同品阶海克斯客户端键冲突）
+        NormalizeHextechCardTemplateIds(run);
         foreach (var card in run.Cards.Values.Where(c => c.Owner == ECombatantId.Player))
         {
             events.Add(new GameSimEventCardSpawned(

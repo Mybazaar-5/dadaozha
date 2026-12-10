@@ -51,6 +51,9 @@ public static class CombatSimConverter
         public RunState.CardEntry Entry { get; set; } = null!;
         public string? CoreTemplateId { get; set; }
         public ECombatantId Owner { get; init; }
+        /// <summary>B008：模板原始尺寸与当前已下发至客户端的线缆物理尺寸（供战中动态 Tiny 缩框/还原差分）。</summary>
+        public ECardSize BaseTemplateSize { get; init; }
+        public ECardSize CurrentSize { get; set; }
         /// <summary>P1-9：转换器内部独立追踪的实时附魔态（初始化自 Entry.Enchantment），严禁原地修改活 CardEntry.Enchantment。</summary>
         public EEnchantmentType? CurrentEnchantment { get; set; }
         /// <summary>战前权威基线属性快照（P1-04：用于末帧对比删除战中动态新增键与复原临时修改键）。</summary>
@@ -86,6 +89,13 @@ public static class CombatSimConverter
         public int LastEmittedCdValue { get; set; } = -1;
         public double LastEmittedCdRate { get; set; } = 1.0;
     }
+
+    private static ECardSize ShrinkWireSize(ECardSize sz) => sz switch
+    {
+        ECardSize.Large => ECardSize.Medium,
+        ECardSize.Medium => ECardSize.Small,
+        _ => ECardSize.Small,
+    };
 
     private sealed class TransformBatchItem
     {
@@ -891,6 +901,20 @@ public static class CombatSimConverter
                 }
             }
 
+            // B008：若战中临时 Tiny 在末帧被回滚/删键导致最终物理尺寸恢复，同步下发 cu.Size 还原客户端 3D 卡框
+            if (!state.IsRuntimeTransformed && entry.Type == ECardType.Item)
+            {
+                bool endTiny = state.PrevAttributes.GetValueOrDefault(ECardAttributeType.Tiny, 0) > 0;
+                ECardSize endSize = endTiny ? ShrinkWireSize(state.BaseTemplateSize) : state.BaseTemplateSize;
+                if (endSize != state.CurrentSize)
+                {
+                    cu ??= new CombatSimCardUpdate { CardInstanceId = cardId };
+                    cu.Size = endSize;
+                    state.CurrentSize = endSize;
+                    hasUpdate = true;
+                }
+            }
+
             // Step 4：#92 清除战中临时附魔/光环残留的 Tags / HiddenTags 残影（如 Fiery -> Burn、Dive Weights -> Aquatic），
             // 仅对未发生永久/当日/本小时附魔、升阶、额外标签或任务完成的卡牌还原至战前基线；
             // 严禁在此处发射 CombatSimEventCardEnchanted(IsReverted=true)（官方客户端 SoundEventListener 会误播附魔音效，附魔还原统一由战后 DespawnMessage 的 GameSimEventCardEnchanted(IsReverted=true) 承担）。
@@ -1271,17 +1295,25 @@ public static class CombatSimConverter
                 ? coreCard!.Template.Id
                 : (!string.IsNullOrWhiteSpace(e.CustomCardId) ? e.CustomCardId! : e.TemplateId.ToString());
 
+            var tplForSize = coreCard?.Template ?? repo.GetCard(coreTplId);
             var state = new CardRenderState
             {
                 Entry = e,
                 CoreTemplateId = coreTplId,
                 Owner = owner,
+                BaseTemplateSize = tplForSize != null ? ParseCoreCardSize(tplForSize.Size) : e.Size,
+                CurrentSize = e.Size,
                 CurrentEnchantment = e.Enchantment,
             };
             foreach (var kv in e.Attributes)
             {
                 state.InitialAttributes[kv.Key] = kv.Value;
                 state.PrevAttributes[kv.Key] = kv.Value;
+            }
+            if (e.Type == ECardType.Item && coreCard != null && coreCard.IsTiny)
+            {
+                state.InitialAttributes.TryAdd(ECardAttributeType.Tiny, 1);
+                state.PrevAttributes.TryAdd(ECardAttributeType.Tiny, 1);
             }
 
             if (coreCard != null)
@@ -1683,6 +1715,20 @@ public static class CombatSimConverter
             }
             state.LastCheckedExtrasRef = null;
             state.LastCheckedExtrasWasEmpty = true;
+        }
+
+        // B008：动态 Tiny 属性导致战中实时物理尺寸变化时，显式写入 cu.Size 同步客户端 3D 尺寸框
+        if (entry.Type == ECardType.Item)
+        {
+            bool curTiny = state.PrevAttributes.GetValueOrDefault(ECardAttributeType.Tiny, 0) > 0;
+            ECardSize expectedSize = curTiny ? ShrinkWireSize(state.BaseTemplateSize) : state.BaseTemplateSize;
+            if (expectedSize != state.CurrentSize)
+            {
+                cu ??= new CombatSimCardUpdate { CardInstanceId = cardId };
+                cu.Size = expectedSize;
+                state.CurrentSize = expectedSize;
+                hasUpdate = true;
+            }
         }
 
         // 兼容 Core 侧可能使用 GetAttribute("SellPrice") 或 GetSellPrice() 两种初始价口径，防止把商店售价误归零
@@ -2861,6 +2907,8 @@ public static class CombatSimConverter
             PreviousValue = origPrevState,
             CurrentValue = origTargetState,
         };
+        origUpdate.Size = origMeta.Entry.Size;
+        origMeta.CurrentSize = origMeta.Entry.Size;
         origUpdate.Placement = new CardDeltaPlacement
         {
             Owner = origMeta.Owner,
@@ -3306,6 +3354,11 @@ public static class CombatSimConverter
         ECardType newCardType = ParseCoreCardType(productCard?.Template.Type ?? newTpl?.Type, origMeta.Entry.Type);
 
         // 1) 真实物理尺寸（严格尊重 productCard.EffectiveSize 与快照/Detail Tiny 标记）
+        bool productIsTiny = productCard != null
+            ? productCard.IsTiny
+            : (detailTiny
+               || HasTagIgnoreCase(transformedCf?.Tags, "Tiny")
+               || HasTagIgnoreCase(transformedCf?.HiddenTags, "Tiny"));
         ECardSize newSize;
         if (productCard != null)
         {
@@ -3316,17 +3369,9 @@ public static class CombatSimConverter
         else
         {
             newSize = newTpl != null ? ParseCoreCardSize(newTpl.Size) : origMeta.Entry.Size;
-            bool isTiny = detailTiny
-                || HasTagIgnoreCase(transformedCf?.Tags, "Tiny")
-                || HasTagIgnoreCase(transformedCf?.HiddenTags, "Tiny");
-            if (newCardType == ECardType.Item && isTiny)
+            if (newCardType == ECardType.Item && productIsTiny)
             {
-                newSize = newSize switch
-                {
-                    ECardSize.Large => ECardSize.Medium,
-                    ECardSize.Medium => ECardSize.Small,
-                    _ => ECardSize.Small,
-                };
+                newSize = ShrinkWireSize(newSize);
             }
         }
 
@@ -3428,12 +3473,18 @@ public static class CombatSimConverter
             Socket = resolvedSocket,
         };
         PopulateTemplateAttributesForTier(newEntry.Attributes, newTpl, newTier);
+        if (newCardType == ECardType.Item && productIsTiny)
+        {
+            newEntry.Attributes[ECardAttributeType.Tiny] = 1;
+        }
 
         var newState = new CardRenderState
         {
             Entry = newEntry,
             CoreTemplateId = newCoreTemplateId,
             Owner = origMeta.Owner,
+            BaseTemplateSize = newTpl != null ? ParseCoreCardSize(newTpl.Size) : newSize,
+            CurrentSize = newSize,
             CurrentEnchantment = newEnchantment,
             IsRuntimeTransformed = true,
         };

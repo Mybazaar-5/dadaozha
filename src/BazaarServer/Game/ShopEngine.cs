@@ -2983,11 +2983,14 @@ public sealed class ShopEngine
         }
 
         // 2. 仅当确为对应类型商店且池空时按商品类型回退（物品商回退物品池、技能商回退技能池，绝不向技能商或事件遭遇塞入物品！）
-        if (dealtList.Count == 0 && isMerchant && goodsKind == MerchantGoodsKind.Item)
+        if (dealtList.Count == 0 && isMerchant && goodsKind is MerchantGoodsKind.Item or MerchantGoodsKind.None)
         {
-            void RunHeroShopFallbackPass(IReadOnlySet<string>? excludedIds, int countToRoll)
+            void RunHeroShopFallbackPass(
+                IReadOnlySet<string>? excludedIds,
+                int countToRoll,
+                IReadOnlyDictionary<string, CardTier>? ownedMaxTiersOverride)
             {
-                var fallback = _pool.RollShopItems(hero, day, countToRoll, _chances, effectiveOwnedMaxTiers, archetypeResolver, rulesForSpawn, shelfRng, excludedIds);
+                var fallback = _pool.RollShopItems(hero, day, countToRoll, _chances, ownedMaxTiersOverride, archetypeResolver, rulesForSpawn, shelfRng, excludedIds);
                 foreach (var (tpl, tierStr) in fallback)
                 {
                     if (isPaidContext && IsZeroBuyPriceOrFreePackage(tpl, _repo.GetCard(tpl.Id), tierStr))
@@ -3004,7 +3007,7 @@ public sealed class ShopEngine
                 }
             }
 
-            RunHeroShopFallbackPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null, 3);
+            RunHeroShopFallbackPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null, 3, effectiveOwnedMaxTiers);
             if (useVisitRerollDedup)
             {
                 bool hasOlderRounds = previousShelfTemplateIds != null
@@ -3014,60 +3017,117 @@ public sealed class ShopEngine
                     if ((dealtList.Count == 0 || (dealtList.Count < 3 && usedWidth < MaxShelfSlotWidth)) && hasOlderRounds)
                     {
                         didCycleReset = true;
-                        RunHeroShopFallbackPass(previousShelfTemplateIds, Math.Max(1, 3 - dealtList.Count));
+                        RunHeroShopFallbackPass(previousShelfTemplateIds, Math.Max(1, 3 - dealtList.Count), effectiveOwnedMaxTiers);
                     }
                     if (dealtList.Count == 0)
                     {
                         didCycleReset = true;
-                        RunHeroShopFallbackPass(null, 3);
+                        RunHeroShopFallbackPass(null, 3, effectiveOwnedMaxTiers);
                     }
                 }
                 else if (dealtList.Count == 0)
                 {
                     if (hasOlderRounds)
-                        RunHeroShopFallbackPass(previousShelfTemplateIds, 3);
+                        RunHeroShopFallbackPass(previousShelfTemplateIds, 3, effectiveOwnedMaxTiers);
                     if (dealtList.Count == 0)
-                        RunHeroShopFallbackPass(null, 3);
+                        RunHeroShopFallbackPass(null, 3, effectiveOwnedMaxTiers);
+                }
+            }
+
+            // #238 防空商店终极兜底：若高天/无尽模式下本英雄物品池全部被已有满阶限制或轮询过滤掏空，
+            // 依次放宽 ownedMaxTiers 与跨职业可玩物品池，杜绝进入/刷新物品商出现 0 件商品的空货架。
+            if (dealtList.Count == 0 && effectiveOwnedMaxTiers != null)
+            {
+                didCycleReset = true;
+                RunHeroShopFallbackPass(null, 3, ownedMaxTiersOverride: null);
+            }
+            if (dealtList.Count == 0)
+            {
+                didCycleReset = true;
+                var crossItems = _pool.OfType("Item")
+                    .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
+                             && !usedTemplateIds.Contains(t.Id)
+                             && t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)))
+                    .ToList();
+                int attempts = 0;
+                int maxAttempts = Math.Max(12, crossItems.Count * 2);
+                while (dealtList.Count < 3 && crossItems.Count > 0 && usedWidth < MaxShelfSlotWidth && attempts++ < maxAttempts)
+                {
+                    var cand = crossItems[shelfRng.Next(crossItems.Count)];
+                    crossItems.Remove(cand);
+                    string tierStr = _chances.Roll(shelfRng, effectiveHighTierBonusPct);
+                    var rolledTier = ClampTierForTemplate(cand, _repo.GetCard(cand.Id), ParseTier(tierStr));
+                    if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
+                        continue;
+                    int slotWidth = Math.Clamp((int)ParseSize(cand.Size), 1, 3);
+                    if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
+                    var entry = CreateItemCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
+                    if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
+                        continue;
+                    if (!usedTemplateIds.Add(cand.Id)) continue;
+                    dealtList.Add(entry);
+                    usedWidth += slotWidth;
                 }
             }
         }
         else if (dealtList.Count == 0 && isMerchant && goodsKind == MerchantGoodsKind.Skill)
         {
-            void RunHeroSkillFallbackPass(IReadOnlySet<string>? excludedIds, int countToRoll)
+            void RunHeroSkillFallbackPass(
+                IReadOnlySet<string>? excludedIds,
+                int countToRoll,
+                bool ignoreOwnedMaxTiers = false)
             {
-                var skillPool = _pool.Skills(hero)
+                void FillFromPool(List<CardPool.CardTemplate> pool)
+                {
+                    int attempts = 0;
+                    int maxAttempts = Math.Max(12, pool.Count * 2);
+                    while (dealtList.Count < countToRoll && pool.Count > 0 && usedWidth + 2 <= MaxShelfSlotWidth && attempts++ < maxAttempts)
+                    {
+                        var cand = pool[shelfRng.Next(pool.Count)];
+                        pool.Remove(cand);
+                        var candCore = _repo.GetCard(cand.Id);
+                        string tierStr = _chances.Roll(shelfRng, effectiveHighTierBonusPct);
+                        var rolledTier = ClampTierForTemplate(cand, candCore, ParseTier(tierStr));
+                        if (!ignoreOwnedMaxTiers && !allowPlayerDuplicates && effectiveOwnedMaxTiers != null &&
+                            effectiveOwnedMaxTiers.TryGetValue(cand.Id, out var ownedTier))
+                        {
+                            if (ownedTier >= CardTier.Diamond)
+                                continue;
+                            // 若玩家已有非满阶同名技能，对齐至可融合的同品阶而非直接丢弃
+                            rolledTier = ClampTierForTemplate(cand, candCore, ParseTier(ownedTier.ToString()));
+                        }
+                        if (!ignoreOwnedMaxTiers && !allowPlayerDuplicates &&
+                            IsBlockedByOwnedMaxTiers(cand.Id, ToCoreTier(rolledTier), effectiveOwnedMaxTiers))
+                            continue;
+                        if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, candCore, rolledTier.ToString()))
+                            continue;
+                        var entry = CreateSkillCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
+                        if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
+                            continue;
+                        if (!usedTemplateIds.Add(cand.Id)) continue;
+                        dealtList.Add(entry);
+                        usedWidth += 2;
+                    }
+                }
+
+                // #238 修复：先尝试本英雄技能池；若在无尽后期因已拥有大量满阶技能导致本英雄未凑满货架，
+                // 必须自动继续向跨职业可玩技能池补位（此前因未先过滤已满阶技能导致 skillPool.Count > 0 永远不走跨职业回退，直接刷出空技能商！）
+                var heroSkillPool = _pool.Skills(hero)
                     .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
                              && !usedTemplateIds.Contains(t.Id)
                              && (excludedIds == null || !excludedIds.Contains(t.Id)))
                     .ToList();
-                if (skillPool.Count == 0)
+                FillFromPool(heroSkillPool);
+
+                if (dealtList.Count < countToRoll && usedWidth + 2 <= MaxShelfSlotWidth)
                 {
-                    skillPool = _pool.OfType("Skill")
+                    var crossSkillPool = _pool.OfType("Skill")
                         .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
                                  && !usedTemplateIds.Contains(t.Id)
                                  && (excludedIds == null || !excludedIds.Contains(t.Id))
                                  && t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)))
                         .ToList();
-                }
-
-                int attempts = 0;
-                int maxAttempts = Math.Max(12, skillPool.Count * 2);
-                while (dealtList.Count < countToRoll && skillPool.Count > 0 && usedWidth + 2 <= MaxShelfSlotWidth && attempts++ < maxAttempts)
-                {
-                    var cand = skillPool[shelfRng.Next(skillPool.Count)];
-                    skillPool.Remove(cand);
-                    string tierStr = _chances.Roll(shelfRng, effectiveHighTierBonusPct);
-                    var rolledTier = ClampTierForTemplate(cand, _repo.GetCard(cand.Id), ParseTier(tierStr));
-                    if (!allowPlayerDuplicates && IsBlockedByOwnedMaxTiers(cand.Id, ToCoreTier(rolledTier), effectiveOwnedMaxTiers))
-                        continue;
-                    if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
-                        continue;
-                    var entry = CreateSkillCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
-                    if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
-                        continue;
-                    if (!usedTemplateIds.Add(cand.Id)) continue;
-                    dealtList.Add(entry);
-                    usedWidth += 2;
+                    FillFromPool(crossSkillPool);
                 }
             }
 
@@ -3097,6 +3157,13 @@ public sealed class ShopEngine
                     if (dealtList.Count == 0)
                         RunHeroSkillFallbackPass(null, fallbackSkillTarget);
                 }
+            }
+
+            // 终极防空：即使全职业技能均已满阶，也放宽 ownedMaxTiers 保底发牌，严禁技能商出现 0 张技能卡
+            if (dealtList.Count == 0)
+            {
+                didCycleReset = true;
+                RunHeroSkillFallbackPass(null, fallbackSkillTarget, ignoreOwnedMaxTiers: true);
             }
         }
 

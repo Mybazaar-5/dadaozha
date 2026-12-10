@@ -1921,6 +1921,18 @@ internal static partial class CompatAuditPatch
             {
                 SweepZombieAndOrphanCardControllers(__instance, now);
                 HealStaleLockedSelectionEncounters(__instance, dataStateName, curAppState);
+
+                // B015：Choice/LevelUp 稳态下若残留可见的商店默认按钮（帘幕/刷新/退出），立即兜底收起
+                if (!stateDesync
+                    && (isChoiceState || dataStateName == ERunState.LevelUp))
+                {
+                    var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(__instance);
+                    if (IsBoardButtonsManagerVisiblyActive(merchantButtons))
+                    {
+                        HideDefaultMerchantButtonsSafely(__instance);
+                        PruneButtonsForReveal(__instance, removeMerchant: true, removeCombat: true);
+                    }
+                }
             }
 
             // 异常 C：非 Choice 态滞留金色羊皮卷
@@ -2812,8 +2824,13 @@ internal static partial class CompatAuditPatch
         }
 
         // 3. R2b：扫描 opponentBoardAnchor 子树下 activeInHierarchy 且 CardData==null 或不在字典中的脱管节点
+        //    B015：同步纳入 EncounterController（保留立绘锚点 / 活跃实体 / 合法 Stash 选项保护），清扫商店货架上残留的旧遭遇大卡（如 B1&B2）
         Transform oppAnchor = _bmOpponentBoardAnchorField?.GetValue(bm) as Transform;
         if (!IsUnityObjectAlive(oppAnchor)) return;
+
+        ERunState curRunStateForOrphan = Data.CurrentState?.StateName ?? ERunState.Choice;
+        bool inEncounterPortraitStateForOrphan = curRunStateForOrphan is ERunState.Encounter or ERunState.Pedestal or ERunState.Loot;
+        IList stashEncounterList = _lsuBmEncounterChoicesToStashField?.GetValue(bm) as IList;
 
         _uafSeenZombieIdsScratch.Clear();
         int orphanEvicted = 0;
@@ -2822,17 +2839,33 @@ internal static partial class CompatAuditPatch
         {
             CardController ctrl = activeSubtreeCtrls[i];
             if (!IsUnityObjectAlive(ctrl)) continue;
-            if (ctrl is not (SkillController or RewardController or ItemController)) continue;
+            if (ctrl is not (SkillController or RewardController or ItemController or EncounterController)) continue;
             if (IsPortraitAnchoredController(bm, ctrl)) continue;
 
             Card ctrlCard = ctrl.CardData;
+            // 若在 Encounter/Pedestal/Loot 态下，一张指向 Socket_5 立绘锚点的非当前主立绘 EncounterController 滞留在 opponentBoardAnchor 货架子树中，
+            // 属于典型的切店幽灵残留（如 B1&B2 叠在默兰德先生货架上），允许进入宽限回收
+            bool isStalePortraitSocketEncounterOnShelf = inEncounterPortraitStateForOrphan
+                && ctrl is EncounterController
+                && ctrl != Data.CurrentEncounterController
+                && ctrlCard != null
+                && ctrlCard.LeftSocketId == EContainerSocketId.Socket_5
+                && ctrlCard.Type is ECardType.EventEncounter or ECardType.PedestalEncounter or ECardType.CombatEncounter or ECardType.PvpEncounter;
+
             // 若该控制器持有合法存活的实体引用（哪怕正处于 SpawnCard 注册前窗口），绝不误杀
-            if (ctrlCard != null && _uafLiveEntityRefsScratch.Contains(ctrlCard))
+            if (!isStalePortraitSocketEncounterOnShelf && ctrlCard != null && _uafLiveEntityRefsScratch.Contains(ctrlCard))
                 continue;
             if (IsCardInCardsForFuse(bm, ctrlCard) || IsCardCurrentlyDragging(ctrlCard, ctrl))
                 continue;
+            if (!isStalePortraitSocketEncounterOnShelf
+                && ctrl is EncounterController
+                && stashEncounterList != null
+                && stashEncounterList.Contains(ctrl.gameObject)
+                && ctrlCard != null
+                && entities.ContainsKey(ctrlCard.InstanceId))
+                continue;
 
-            bool isDetached = ctrlCard == null || !_uafDictCtrlRefsScratch.Contains(ctrl);
+            bool isDetached = isStalePortraitSocketEncounterOnShelf || ctrlCard == null || !_uafDictCtrlRefsScratch.Contains(ctrl);
             if (!isDetached)
                 continue;
 

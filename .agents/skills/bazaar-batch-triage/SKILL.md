@@ -6,13 +6,18 @@ description: >-
 
 # 大巴扎批量排查与双端同步 SOP
 
-## 1. 并行编排原则（零文件冲突优先）
+## 1. 并行编排与滚动流水线原则（细粒度零冲突 + 零空等）
 
-- **拆单粒度**：尽量按独立模块与文件边界做到“一题一专人”；**严禁两个并行作者同时编辑同一个文件**。若两题天然共享同一核心文件（如同一 HUD 模块或同一事件引擎），合并给同一专人或在看板/协调层明确先后交接顺序。
+- **细粒度按文件切权（反“整目录垄断”）**：尽量按**具体文件**而非整目录划分写权限，做到“一题一专人、谁查实谁直改”；**严禁两个并行作者同时编辑同一个文件**。只有当多个问题真正命中同一热点枢纽文件（如 `RunEngine.cs`）时，才将该单文件设为单写者协调合入；其余周边文件（如 `OutOfCombatController.cs`、`SpawnQueryEngine.cs`、`CombatSimConverter.cs`、`RunSnapshotSerializer.cs`）必须按问题归属直接下放，严禁整包锁死导致多名已完工专员空等代合。
 - **执行模式选择**：
   - 用户显式使用 `/swarm` 时：按 `native_swarm` + `swarm_pane` 组建 Swarm，配置专属 `verifier`（只审查、构建与跑测，不改业务代码）与 `monitor`。
   - 未显式使用 `/swarm` 时：使用 `invoke_subagent` 并行派发独立研发子代理（同样遵守严格文件所有权切分），由主对话统一收口与验证。
-- **节奏要求**：每个专员一旦用源码、反编译参考（`docs/recon/`）或实库数据（`dist/data/GameData.db`、`dist/data/ghost_pool_balanced.jsonl`）把根因实锤，**立即稳妥修改并补齐针对性回归测试**，无需等待其他问题查完。
+- **查实即改 + Verifier 滚动预审**：
+  - 每个专员一旦用源码、反编译参考（`docs/recon/`）或实库数据（`dist/data/GameData.db`、`dist/data/ghost_pool_balanced.jsonl`）把根因实锤，**立即稳妥修改并补齐针对性回归测试**，无需等待其他问题查完；
+  - 专员每完成一项独立修复或交接热点文件补丁，**立即发简报并唤醒 `verifier` 提前执行只读 `git diff` 滚动预审**（无需等全员收尾才启动审阅；编译/单测仍由 `verifier` 统一串行跑以防 `obj/` 锁冲突）；专员若名下还有其他独立工单，交接后须立刻推进剩余工单，严禁整人停摆干等。
+- **协调者动态解耦与增量纠偏**：
+  - 协调者须在发现多名专员 `waiting` 时主动核对 `git status` 与看板，及时释放未发生冲突的文件写权限、提前派发 `verifier` 预审；
+  - 任务中途如有新现场截图/录屏补充，第一时间比对是否推翻窄前提并广播全体相关专员同步纠偏。
 
 ## 2. 推荐模块与独占文件切分参考
 
@@ -30,17 +35,25 @@ description: >-
 | 军师前端 HUD | 长按查敌防崩、Tooltip 注入、战中计时/倍速/暂停栏 | `src/BazaarLauncher/Modules/CombatAdvisorHudModule.cs`、`QoLConvenienceModule.cs`、`VectorCurveGraphic.cs`、`CardMechanismBadgeView.cs` |
 | 安卓端同步适配 | Native Hook、Java 浮窗/HUD、控制台网页、内嵌运行时 | `.-android/**` |
 
-## 3. 触类旁通强制核查清单
+## 3. 第一性原理与触类旁通强制核查清单
 
+### 3.1 真相源优先级与反“旧单测绿灯绑架”门禁（改代码前必检）
+1. **真相源排序**：**原版反编译（`docs/recon/`）+ 全库实数据（`GameData.db` 触发器/结构全集）+ 官服实测规则 > 现行自建服代码与注释 > 既有旧单测断言**。
+2. **禁止妥协式窄口补丁**：遇到旧回归测试与真实原版机制/玩家反馈冲突时，**先审旧测试前提，再动业务代码**。若旧断言固化的是早期错误假设，必须连根推翻并在同一提交内同步修正旧单测断言，严禁为保旧单测不动而加造原版不存在的“半截特例开关”（历史反例：`restrictRootEventToSourceSelfPurchase`）。
+3. **先机制边界、后模板横扫**：动代码前先回答“原版顶层事件/状态边界究竟是什么？”，把分界线（如「上方拖入 vs 被动 Spawn/Transform」「权威 RunState vs 滞后 AppState」）对齐原版后，再做全库/全仓横向扫描，禁止只在表象切面做“假触类旁通”。
+
+### 3.2 分域横向扫描清单
 每解决一个问题必须额外完成对应维度的横向扫描：
-- **卡牌/附魔/光环**：扫描全量 `dist/data/GameData.db`（3,400+ 模板），找出所有具备同构条件的卡牌一并修复，并核查负向用例（如显式 `Inherits:false`、被动卡不污染）。
+- **卡牌/附魔/光环**：扫描全量 `dist/data/GameData.db`（3,400+ 模板），核对全部触发器全集与同类结构一并修复，并核查负向用例（如被动 Spawn/Transform 隔离、显式 `Inherits:false`、被动卡不污染）。
 - **皮肤/藏品**：核查全英雄皮肤列表及 AssetBundle 资产，保护战内 `PortraitSwapSystem` 等特殊演出不被误伤。
 - **UI/WinForms/Unity 生命周期**：核查同类 `ContextMenuStrip`/控件 `Dispose`、显式接口反射（如 `IPortraitAssetData.UseAnimatedPortrait`）、重入守卫、对象池残留状态、以及动态 Spine 立绘防重影。
 - **跨端协议**：新增 JSON 字段保持向后兼容，冻结契约后同步给 PC 与 Android 前端。
 
-## 4. 双端全链路最终验收门禁
+## 4. 分层测试提速与双端全链路最终验收门禁
 
-所有修改落盘后，按顺序执行（避免多进程并发锁 `obj/` 目录）：
+- **迭代期提速原则（禁重复全测）**：单题/分批校验阶段，只做最小增量编译并仅跑 `--filter` 定向单测（新补回归测试 + 直接受影响的测试类）；**全量 Debug+Release 双编、全量 `dotnet test` 及安卓内嵌运行时刷新只在全部改动收尾时统一执行一次**，避免把时间耗费在重复全量测试上。
+
+全部修改落盘后，按顺序一次性执行最终验收门禁（避免多进程并发锁 `obj/` 目录）：
 
 1. **主仓全解决方案构建（Debug & Release 均须 0 警告 0 错误）**：
    - `dotnet build ./Bazaar.sln -c Debug --nologo`

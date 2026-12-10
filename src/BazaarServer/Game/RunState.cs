@@ -1007,8 +1007,8 @@ public sealed class RunState
     public sealed class CardEntry
     {
         public string InstanceId { get; init; }
-        /// <summary>下发给官方客户端的合法原版白名单模板 GUID（Mod 自定义卡时为 BaseVisualTemplateId，确保 0 白块 0 崩溃）。</summary>
-        public Guid TemplateId { get; init; }
+        /// <summary>下发给官方客户端的合法原版白名单模板 GUID（Mod 自定义卡时为 BaseVisualTemplateId，确保 0 白块 0 崩溃；允许老存档迁移原位归一化）。</summary>
+        public Guid TemplateId { get; set; }
         /// <summary>若本实例为 Mod 自定义卡，记录其逻辑模板 ID（如 bazaar-chronicles-sample:starport_compass_blade）；原版卡为 null。</summary>
         public string? CustomCardId { get; set; }
         public ECardType Type { get; init; } = ECardType.Item;

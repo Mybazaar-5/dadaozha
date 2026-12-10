@@ -303,9 +303,10 @@ public sealed class ChestAndAcquisitionFixesTests
     public void FreeAcquisition_EndToEnd_BeehiveAtmCaracalLightbulbAdvancedSynthetics_AndIsolation()
     {
         // 1. 黄金藏宝箱拿 Beehive（带 Property 标签）：
+        //    凡从上方货架/战利品/升级/宝箱拖入均视作购买：
         //    - 自指向 Ab[2] 必须触发（生成 1 只黄金 Busy Bee）
-        //    - 全局监听 Ab[3]（购买地产给小无人机加伤）不得触发
-        //    - Property Mogul 技能（购买地产加最大生命）与 Regal Blade（购买地产任务）不得触发
+        //    - 全局监听 Ab[3]（购买地产给小蜜蜂加伤）同步触发
+        //    - Property Mogul 技能（购买地产加最大生命）与 Regal Blade（购买地产任务 Quest_3）同步推进
         var (runBee, engBee) = CreateStartedEngine(EHero.Pygmalien, seed: 9201);
         var existingBee = AddOwnedItem(runBee, BusyBeeId, EInventorySection.Hand, slot: 0, tier: ETier.Silver);
         var regalBlade = AddOwnedItem(runBee, RegalBladeId, EInventorySection.Stash, slot: 0, tier: ETier.Bronze);
@@ -330,9 +331,9 @@ public sealed class ChestAndAcquisitionFixesTests
             .ToList();
         Assert.Equal(2, busyBees.Count); // 原 1 只 + Beehive 产出的 1 只黄金 Busy Bee
         Assert.Contains(busyBees, b => b.InstanceId != existingBee.InstanceId && b.Tier == ETier.Gold);
-        Assert.Equal(existingBeeDmgBefore, existingBee.Attributes.GetValueOrDefault(ECardAttributeType.DamageAmount, 0));
-        Assert.Equal(maxHpBefore, runBee.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, 0));
-        Assert.Equal(0, regalBlade.CoreCard!.QuestProgress.GetValueOrDefault("Quest_3", 0));
+        Assert.True(existingBee.Attributes.GetValueOrDefault(ECardAttributeType.DamageAmount, 0) > existingBeeDmgBefore);
+        Assert.True(runBee.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, 0) > maxHpBefore);
+        Assert.Equal(1, regalBlade.CoreCard!.QuestProgress.GetValueOrDefault("Quest_3", 0));
 
         // 2. 藏宝箱拿 ATM -> 永久增加 Income
         var (runAtm, engAtm) = CreateStartedEngine(EHero.Pygmalien, seed: 9202);
@@ -462,7 +463,9 @@ public sealed class ChestAndAcquisitionFixesTests
         Assert.DoesNotContain(runFull.Cards.Values, c =>
             c.Owner == ECombatantId.Player && string.Equals(c.TemplateId.ToString(), TrufflesId, StringComparison.OrdinalIgnoreCase));
 
-        // 2. 负向隔离：免费拿取武器/药水/水生卡不得触发 Arms Dealer / Satchel / Ambergris / Regal Blade Quest / Weapons Bought(Custom_4)
+        // 2. 免费货架拿取（isFree=true）与被动发牌/变形边界校验：
+        //    - 从免费货架拖入 Caracal（Weapon+Friend）应完整触发自身自指向买卡能力 + 全局 Weapon 购卡监听（Arms Dealer / Regal Blade Quest_1 / Custom_4）
+        //    - 仅翻开货架（OnEncounterCardsDealt）或被动直接产卡（TActionGameSpawnCards）仍严格隔离，不得触发购卡监听
         var repo = Fx.Repo;
         var player = new PlayerState("p_iso", "Iso", HeroNames.Vanessa, 500, 10, 50, 10) { Day = 4, Hour = 2 };
         OutOfCombatController.InjectOfficialPlayerEffects(player, repo);
@@ -477,22 +480,24 @@ public sealed class ChestAndAcquisitionFixesTests
         player.Skills.Add(armsDealer);
 
         double hpBefore = player.HealthMax;
-        double satchelRegenBefore = satchel.GetAttribute("RegenApplyAmount");
-        double amberValBefore = ambergris.GetAttribute("SellPrice");
 
         var freeCaracal = new CardInstance(repo.GetCard(CaracalId)!, CardTier.Bronze, instanceId: "iso_caracal"); // Weapon + Friend + 自指向买卡获标签
+        // 2a. 仅翻开货架（未拖入购买）不得触发任何购卡监听
+        OutOfCombatController.OnEncounterCardsDealt(player, null, [freeCaracal], repo, new Random(9401));
+        Assert.Equal(0, regal.QuestProgress.GetValueOrDefault("Quest_1", 0));
+        Assert.Equal(0.0, player.GetAttribute("Custom_4"));
+        Assert.Equal(hpBefore, player.HealthMax);
+
+        // 2b. 从免费货架拖入 Caracal：自指向能力（+2 随机标签）与全局 Weapon 购卡监听（Regal Blade / Custom_4 / Arms Dealer）全部生效
         Assert.True(player.Stash.TryPlaceOrShift(freeCaracal, 0));
         int caracalTagsBefore = freeCaracal.GetAllTags().Count();
 
         OutOfCombatController.OnItemPurchased(player, freeCaracal, repo, new Random(9402), isFree: true);
 
-        // Caracal 自身自指向买卡能力生效（+2 随机标签），但全局 Weapon 购卡监听与追踪器全部保持 0 增长
         Assert.Equal(caracalTagsBefore + 2, freeCaracal.GetAllTags().Count());
-        Assert.Equal(0, regal.QuestProgress.GetValueOrDefault("Quest_1", 0));
-        Assert.Equal(0.0, player.GetAttribute("Custom_4"));
-        Assert.Equal(hpBefore, player.HealthMax);
-        Assert.Equal(satchelRegenBefore, satchel.GetAttribute("RegenApplyAmount"));
-        Assert.Equal(amberValBefore, ambergris.GetAttribute("SellPrice"));
+        Assert.Equal(1, regal.QuestProgress.GetValueOrDefault("Quest_1", 0));
+        Assert.Equal(1.0, player.GetAttribute("Custom_4"));
+        Assert.True(player.HealthMax > hpBefore);
 
         // 3. 嵌套事件验证：免费获取 Fortune Cookie 触发自身附魔时，仍正常派发嵌套 TTriggerOnCardEnchanted
         var pNest = new PlayerState("p_nest", "Nest", HeroNames.Pygmalien, 500, 10, 50, 10) { Day = 4, Hour = 2 };

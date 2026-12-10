@@ -377,7 +377,7 @@ public sealed class V12CorePlayerEffectsTests
 
         p.Hand.TryAddAuto(freeWeapon);
         OutOfCombatController.OnItemPurchased(p, freeWeapon, repo, new Random(15), isFree: true);
-        Assert.Equal(2.0, p.GetAttribute("Custom_4")); // 免费获得不计购买
+        Assert.Equal(3.0, p.GetAttribute("Custom_4")); // 免费货架/战利品/升级/宝箱拖入同样按购买计入 Custom_4
 
         // (3) Fights Won / Lost / Monster Lost / Player Lost -> Custom_5..Custom_8
         OutOfCombatController.OnFightEnded(p, "PVE", "Win", repo, new Random(20));

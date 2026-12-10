@@ -785,7 +785,45 @@ public sealed class CardInstance
     public void ApplyEnchantment(string? enchantment, DurationTarget duration, bool preventOverride = false)
     {
         if (string.IsNullOrEmpty(enchantment)) return;
-        if (preventOverride && !string.IsNullOrEmpty(Enchantment)) return;
+        // 官方 Tiny 为正交缩格状态属性，不占普通附魔槽也不得覆盖既有普通附魔（如 Shiny/Fiery）
+        if (string.Equals(enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+        {
+            if (GetRawScalar("Tiny") < 1)
+                ModifyAttribute("Tiny", "Add", 1, duration);
+            return;
+        }
+        if (preventOverride && !string.IsNullOrEmpty(Enchantment)
+            && !string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        // 若此前以 Enchantment="Tiny" 构造/写入过缩格态，在叠加普通附魔前先将其无损落盘至对应属性层，避免 Rebuild 后缩格反弹
+        if (string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(PermanentEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(DayEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(HourEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)))
+        {
+            DurationTarget tinyLayer = string.Equals(PermanentEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                ? DurationTarget.Permanent
+                : (string.Equals(DayEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                    ? DurationTarget.Day
+                    : (string.Equals(HourEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                        ? DurationTarget.Hour
+                        : DurationTarget.Combat));
+            if (PermanentAdd.GetValueOrDefault("Tiny", 0) <= 0
+                && DayAdd.GetValueOrDefault("Tiny", 0) <= 0
+                && HourAdd.GetValueOrDefault("Tiny", 0) <= 0
+                && CombatAdd.GetValueOrDefault("Tiny", 0) <= 0)
+            {
+                ModifyAttribute("Tiny", "Add", 1, tinyLayer);
+            }
+            if (string.Equals(PermanentEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)) PermanentEnchantment = null;
+            if (string.Equals(DayEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)) DayEnchantment = null;
+            if (string.Equals(HourEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)) HourEnchantment = null;
+            if (string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)) Enchantment = null;
+        }
+
         var prevNativeOutputs = CaptureNativeOutputAttributes();
         switch (duration)
         {
@@ -2603,6 +2641,14 @@ public sealed class CardInstance
     {
         if (original == null) return;
 
+        // 记录产物在构造/TSpawnFilterTarget 复制阶段已继承的 Tiny 缩格态（防止被 original 的 0 值键覆盖丢失）
+        bool isItemTemplate = string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase);
+        bool spawnedAsTiny = isItemTemplate && IsTiny;
+        bool spawnedPermTiny = spawnedAsTiny
+            && (PermanentAdd.GetValueOrDefault("Tiny", 0) > 0
+                || BaseAttributes.GetValueOrDefault("Tiny", 0) > 0
+                || ExtraTags.Contains("Tiny"));
+
         bool copyDay = maxDuration != DurationTarget.Permanent || original.DayAdd.Count > 0 || original.DayMult.Count > 0 || original.DayAdditiveMult.Count > 0 || original.DayTags.Count > 0 || original.DayRemovedTags.Count > 0;
         bool copyHour = maxDuration != DurationTarget.Permanent || original.HourAdd.Count > 0 || original.HourMult.Count > 0 || original.HourAdditiveMult.Count > 0 || original.HourTags.Count > 0 || original.HourRemovedTags.Count > 0;
         bool copyCombat = maxDuration == DurationTarget.Combat;
@@ -2637,6 +2683,46 @@ public sealed class CardInstance
             foreach (var (k, v) in original.CombatZeroMultCount) CombatZeroMultCount[k] = v;
             foreach (var t in original.CombatTags) CombatTags.Add(t);
             foreach (var t in original.CombatRemovedTags) CombatRemovedTags.Add(t);
+        }
+
+        // B008 触类旁通：兜底迁移源自 BaseAttributes["Tiny"] / Enchantment="Tiny" 或 TSpawnFilterTarget 目标实例的 Tiny 缩格态，
+        // 避免任意变形链路（Hologram Projector / Quicksilver / 3D Printer / Mirror / Green Screen / Grabinator / Catalyst / Echo Crystal）丢失 Tiny 导致尺寸暴涨
+        if (isItemTemplate && (original.IsTiny || spawnedAsTiny) && !IsTiny)
+        {
+            DurationTarget tinyLayer;
+            if (spawnedPermTiny
+                || original.BaseAttributes.GetValueOrDefault("Tiny", 0) > 0
+                || original.PermanentAdd.GetValueOrDefault("Tiny", 0) > 0
+                || string.Equals(original.PermanentEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                || original.ExtraTags.Contains("Tiny"))
+            {
+                tinyLayer = ShorterDuration(DurationTarget.Permanent, maxDuration);
+            }
+            else if (original.DayAdd.GetValueOrDefault("Tiny", 0) > 0
+                || string.Equals(original.DayEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                || original.DayTags.Contains("Tiny"))
+            {
+                tinyLayer = ShorterDuration(DurationTarget.Day, maxDuration);
+            }
+            else if (original.HourAdd.GetValueOrDefault("Tiny", 0) > 0
+                || string.Equals(original.HourEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                || original.HourTags.Contains("Tiny"))
+            {
+                tinyLayer = ShorterDuration(DurationTarget.Hour, maxDuration);
+            }
+            else
+            {
+                tinyLayer = DurationTarget.Combat;
+            }
+            ModifyAttribute("Tiny", "Set", 1, tinyLayer);
+        }
+        // 避免战中复制源卡与变形原卡各自携带 Tiny 而在 PermanentAdd + CombatAdd 双层叠加出 Tiny=2
+        if (isItemTemplate
+            && PermanentAdd.GetValueOrDefault("Tiny", 0) > 0
+            && CombatAdd.TryGetValue("Tiny", out double dupCombatTiny) && dupCombatTiny > 0)
+        {
+            CombatAdd.Remove("Tiny");
+            CombatTags.Remove("Tiny");
         }
 
         if (inheritEnchantment)
