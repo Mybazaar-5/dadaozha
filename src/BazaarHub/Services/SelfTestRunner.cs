@@ -967,11 +967,11 @@ CustomRuleJsonHash = abcdef123456
                 object manifest = new
                 {
                     schemaVersion = 2,
-                    serverVersion = requireHighMinVer ? "16.1.0" : "14.0.0",
+                    serverVersion = requireHighMinVer ? "99.1" : "14.0.0",
                     launcherVersion = "14.0.0",
-                    hubVersion = requireHighMinVer ? "16.1.0" : "14.0.0",
-                    minRequiredVersion = requireHighMinVer ? "16.0.0" : "14.0.0",
-                    minHubVersion = requireHighMinVer ? "16.0.0" : "",
+                    hubVersion = requireHighMinVer ? "99.1" : "14.0.0",
+                    minRequiredVersion = requireHighMinVer ? "99.0" : "14.0.0",
+                    minHubVersion = requireHighMinVer ? "99.0" : "",
                     files = new object[]
                     {
                         new
@@ -1032,13 +1032,13 @@ CustomRuleJsonHash = abcdef123456
             Assert(repOld.Warnings.Any(w => w.Contains("WebP", StringComparison.OrdinalIgnoreCase)), "应记录 WebP 不支持告警");
             Assert(!File.Exists(Path.Combine(gameDir, LauncherConstants.ModCacheRelativeDir, "assets", webpSha + ".webp")), "WebP 不得落盘");
 
-            // 2. 连接要求更高 MinRequiredVersion(16.0.0) & MinHubVersion(16.0.0) 的新服：必须触发硬阻断与 Hub 升级提示
+            // 2. 连接要求更高 MinRequiredVersion(99.0) & MinHubVersion(99.0) 的新服：必须触发硬阻断与 Hub 升级提示
             requireHighMinVer = true;
             UpdateSyncReport repHigh = await sync.SyncAsync(gameDir, baseUrl, applyDownloads: false, null, null, () => false, null);
             Assert(repHigh.BlockedByMinVersion, "低于 MinRequiredVersion 时 BlockedByMinVersion 必须为 true");
             Assert(LaunchSyncGate.Evaluate(repHigh) == LaunchGateAction.BlockCoreFailure, "低于 MinRequiredVersion 时 LaunchSyncGate 必须阻断启动");
-            Assert(repHigh.HubUpgradeRequired && repHigh.HubUpgradeRecommended && repHigh.RecommendedHubVersion == "16.0.0",
-                "低于 MinHubVersion 时应标记 HubUpgradeRequired 并提示 16.0.0");
+            Assert(repHigh.HubUpgradeRequired && repHigh.HubUpgradeRecommended && repHigh.RecommendedHubVersion == "99.0",
+                "低于 MinHubVersion 时应标记 HubUpgradeRequired 并提示 99.0");
         });
     }
 
@@ -1051,11 +1051,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"15.9.9","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"16.0","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"15.9.9"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"16.0"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1096,10 +1096,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "15.9.9", $"HubVersion 应动态读取根级 Directory.Build.props 为 15.9.9，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "16.0", $"HubVersion 应动态读取根级 Directory.Build.props 为 16.0，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("15.9.9+a972971") == "15.9.9", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("15.9.9.2") == "15.9.9.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("16.0+a972971") == "16.0", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("16.0.2") == "16.0.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1138,9 +1138,9 @@ CustomRuleJsonHash = abcdef123456
             $"最新版展示串应为 {LauncherConstants.HubVersion}，实际：{syncedInstall.DisplayPluginVersion}");
         Assert(!syncedInstall.IsPluginOutdated, "与 HubVersion 等价的四段 .0 插件版本不得误判为旧版");
         string syncedSummary = syncedInstall.BuildSummaryText();
-        Assert(syncedSummary.Contains($"BazaarLauncher v{LauncherConstants.HubVersion}", StringComparison.Ordinal) &&
-               !syncedSummary.Contains(".0）", StringComparison.Ordinal),
-            $"最新版插件摘要文案应展示干净三段版本号，实际：{syncedSummary}");
+        Assert(syncedSummary.Contains($"BazaarLauncher v{LauncherConstants.HubVersion}）", StringComparison.Ordinal) &&
+               !syncedSummary.Contains(".0.0）", StringComparison.Ordinal),
+            $"最新版插件摘要文案应展示干净版本号，实际：{syncedSummary}");
 
         string casDir = Path.Combine(sandboxRoot, LauncherConstants.ModCacheRelativeDir, "assets");
         string normalized = casDir.Replace('/', '\\');
@@ -1485,7 +1485,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"15.9.9","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"16.0","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }

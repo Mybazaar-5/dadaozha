@@ -250,6 +250,9 @@ def collect_db_coverage(
                         for tt in q["Reward"].get("Tooltips") or []:
                             if isinstance(tt, dict) and isinstance(tt.get("Content"), dict):
                                 record_text(tt["Content"].get("Text"), in_wl, is_active)
+                        for tt in (q["Reward"].get("Localization") or {}).get("Tooltips") or []:
+                            if isinstance(tt, dict) and isinstance(tt.get("Content"), dict):
+                                record_text(tt["Content"].get("Text"), in_wl, is_active)
 
         for _, blob in conn.execute("SELECT Id, Data FROM challenges"):
             ch = json.loads(blob.decode("utf-8"))

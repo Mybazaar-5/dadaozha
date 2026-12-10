@@ -83,6 +83,8 @@ public sealed class RunEngine
     private bool _synthesizedEncounterCardThisCommand;
     /// <summary>S-P1-1 / S-P1-2：记录当前单条命令内是否触发了同包解锁槽位+发卡或衍生/变形邻卡挤位，需在 Handle 收口附加尾部 GameStateSync。</summary>
     private bool _needsTailStateSyncThisCommand;
+    /// <summary>B35：经验/直接升级回调期间优先使用的升级前已解锁手牌掩码，避免新产卡（如摇钱树零钱）优先落入刚解锁槽位在无尾同步的 CombatDespawnSim 中被客户端旧掩码拒放。</summary>
+    private ushort? _preLevelUnlockHandMask;
     private Data.MonsterTemplate? _lastCombatMonster;
     private readonly List<string> _boardAuditLogs = new();
     /// <summary>P0-19（合流胶水 #6）：本场战斗内经 CombatSimConverter 运行期变形新出现的自定义逻辑模板 ID 集合，供战报视觉绑定打包采集。</summary>
@@ -3725,10 +3727,10 @@ public sealed class RunEngine
                 }
 
                 var preEvents = new List<IGameSimEvent>(o.Events.Count);
-                var dealEvents = new List<IGameSimEvent>(dealtIds.Count + 2);
+                var dealEvents = new List<IGameSimEvent>(dealtIds.Count + 4);
                 foreach (var ev in o.Events)
                 {
-                    if (ev is GameSimEventCardDealt)
+                    if (ev is GameSimEventCardDealt || ev is GameSimEventBoardOverridden)
                         dealEvents.Add(ev);
                     else
                         preEvents.Add(ev);
@@ -3898,8 +3900,25 @@ public sealed class RunEngine
         if (!events.Any(e => e is GameSimEventCardSpawned or GameSimEventPlayerSkillEquipped))
             return;
 
+        // B36：若前置事件流已含 GameSimEventBoardOverridden（例如退出神庙/探险后立即跨小时产卡或触发升级），
+        // 拆包时绝不能把它滞留在无 StateTransitioned 的首包内（客户端 GameSimHandler.cs:388 会静默丢弃），
+        // 先暂存移出再放回尾包 events，与后续 StateTransitioned 同包送达客户端。
+        List<GameSimEventBoardOverridden>? deferredBoardOverrides = null;
+        for (int i = events.Count - 1; i >= 0; i--)
+        {
+            if (events[i] is GameSimEventBoardOverridden bo)
+            {
+                deferredBoardOverrides ??= new List<GameSimEventBoardOverridden>();
+                deferredBoardOverrides.Add(bo);
+                events.RemoveAt(i);
+            }
+        }
+        deferredBoardOverrides?.Reverse();
+
         AppendPreSplitSnapshot(splitTarget, events);
         events.Clear();
+        if (deferredBoardOverrides is { Count: > 0 })
+            events.Add(deferredBoardOverrides[^1]);
         if (ReferenceEquals(events, splitTarget.Events))
             splitTarget.SecondaryGameSimEvents = events;
     }
@@ -5629,6 +5648,14 @@ public sealed class RunEngine
                 {
                     SuspendMonsterVictoryLootForFates(encTpl, p1Core);
                 }
+                else if (!isPvp && !win &&
+                         (!string.IsNullOrEmpty(_run.ActiveReplacementSetId) || !string.IsNullOrEmpty(_run.ActiveExpeditionId)))
+                {
+                    // B36：神庙/探险战败若同时触发 Fates 濒死救援，必须对称清理替换集与棋盘覆盖，
+                    // 防止离开 Fates 后仍被锁在探险棋盘或后续探险房间中卡死
+                    _run.ClearActiveReplacementSet();
+                    ResetBoardOverrideIfNeeded(despawnEvents);
+                }
                 if (isPvp)
                 {
                     ActivateEncounterCard(null, selectedCard: null, despawnEvents, emitPurchaseIfSelected: false);
@@ -6222,6 +6249,9 @@ public sealed class RunEngine
 
         int req = Math.Max(1, _mode.ExperiencePerLevel);
         var leveledTo = new List<int>();
+        int startEventIndex = events.Count;
+        bool unlockedAnySocket = false;
+        ushort initialBeforeUnlockMask = _run.UnlockedSlots;
         while (xp >= req)
         {
             xp -= req;
@@ -6239,6 +6269,7 @@ public sealed class RunEngine
             _run.HandSocketUnlockMask = _run.UnlockedSlots;
             if (unlocked.Count > 0)
             {
+                unlockedAnySocket = true;
                 _run.LevelUpEntryUnlockedSlots ??= beforeUnlockMask;
                 events.Add(new GameSimEventSocketsUnlocked(unlocked, _run.UnlockedSlots, EInventorySection.Hand));
             }
@@ -6250,20 +6281,44 @@ public sealed class RunEngine
         _run.SetBasePlayerAttribute(EPlayerAttributeType.Experience, xp);
 
         // 先落盘最新 Level / Experience，再按升阶顺序逐级触发局外升级效应与面板同步（避免回调嵌套加经验时被外层覆盖）
-        foreach (int reachedLvl in leveledTo)
+        ushort? savedPreUnlockMask = _preLevelUnlockHandMask;
+        if (unlockedAnySocket && initialBeforeUnlockMask != 0)
+            _preLevelUnlockHandMask = initialBeforeUnlockMask;
+        try
         {
-            var p1Lvl = BuildCorePlayerFromRun();
-            p1Lvl.Level = reachedLvl;
-            var encCore = GetOrCreateCurrentEncounterCoreCard(_run.CurrentEncounterId);
-            var lvlBatch = OutOfCombatController.OnPlayerLeveledUp(
-                p1Lvl,
-                _repo,
-                _rng,
-                newLevel: reachedLvl,
-                currentEncounterId: _run.CurrentEncounterId,
-                activeEncounterCard: _run.CurrentEncounterCoreCard ?? encCore);
-            ApplyOutOfCombatBatch(p1Lvl, lvlBatch, events, syncBoardDiffs: true, xpType: expType);
-            RecordChallengeLevelUp(reachedLvl);
+            foreach (int reachedLvl in leveledTo)
+            {
+                var p1Lvl = BuildCorePlayerFromRun();
+                p1Lvl.Level = reachedLvl;
+                var encCore = GetOrCreateCurrentEncounterCoreCard(_run.CurrentEncounterId);
+                var lvlBatch = OutOfCombatController.OnPlayerLeveledUp(
+                    p1Lvl,
+                    _repo,
+                    _rng,
+                    newLevel: reachedLvl,
+                    currentEncounterId: _run.CurrentEncounterId,
+                    activeEncounterCard: _run.CurrentEncounterCoreCard ?? encCore);
+                ApplyOutOfCombatBatch(p1Lvl, lvlBatch, events, syncBoardDiffs: true, xpType: expType);
+                RecordChallengeLevelUp(reachedLvl);
+            }
+        }
+        finally
+        {
+            _preLevelUnlockHandMask = savedPreUnlockMask;
+        }
+
+        if (unlockedAnySocket)
+        {
+            for (int idx = startEventIndex; idx < events.Count; idx++)
+            {
+                if (events[idx] is GameSimEventCardSpawned sp &&
+                    sp.CombatantId == ECombatantId.Player &&
+                    (sp.Section is EInventorySection.Hand or EInventorySection.Stash || sp.Socket.HasValue))
+                {
+                    _needsTailStateSyncThisCommand = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -8679,6 +8734,7 @@ public sealed class RunEngine
         if (levelsGainedDirectly <= 0) return;
         int startEventIndex = events.Count;
         bool unlockedAnySocket = false;
+        ushort initialBeforeUnlockMask = _run.UnlockedSlots;
         var directLeveledTo = new List<int>(levelsGainedDirectly);
         int curLvl = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1);
         for (int i = 0; i < levelsGainedDirectly; i++)
@@ -8706,20 +8762,30 @@ public sealed class RunEngine
         }
         _run.SetBasePlayerAttribute(EPlayerAttributeType.Level, curLvl);
 
-        foreach (int reachedLvl in directLeveledTo)
+        ushort? savedPreUnlockMask = _preLevelUnlockHandMask;
+        if (unlockedAnySocket && initialBeforeUnlockMask != 0)
+            _preLevelUnlockHandMask = initialBeforeUnlockMask;
+        try
         {
-            var p1Lvl = BuildCorePlayerFromRun();
-            p1Lvl.Level = reachedLvl;
-            var encCore = GetOrCreateCurrentEncounterCoreCard(_run.CurrentEncounterId);
-            var lvlBatch = OutOfCombatController.OnPlayerLeveledUp(
-                p1Lvl,
-                _repo,
-                _rng,
-                newLevel: reachedLvl,
-                currentEncounterId: _run.CurrentEncounterId,
-                activeEncounterCard: _run.CurrentEncounterCoreCard ?? encCore);
-            ApplyOutOfCombatBatchWithDirty(p1Lvl, lvlBatch, events, syncBoardDiffs: true, xpType: xpType, dirtyCardIds: dirtyCardIds);
-            RecordChallengeLevelUp(reachedLvl);
+            foreach (int reachedLvl in directLeveledTo)
+            {
+                var p1Lvl = BuildCorePlayerFromRun();
+                p1Lvl.Level = reachedLvl;
+                var encCore = GetOrCreateCurrentEncounterCoreCard(_run.CurrentEncounterId);
+                var lvlBatch = OutOfCombatController.OnPlayerLeveledUp(
+                    p1Lvl,
+                    _repo,
+                    _rng,
+                    newLevel: reachedLvl,
+                    currentEncounterId: _run.CurrentEncounterId,
+                    activeEncounterCard: _run.CurrentEncounterCoreCard ?? encCore);
+                ApplyOutOfCombatBatchWithDirty(p1Lvl, lvlBatch, events, syncBoardDiffs: true, xpType: xpType, dirtyCardIds: dirtyCardIds);
+                RecordChallengeLevelUp(reachedLvl);
+            }
+        }
+        finally
+        {
+            _preLevelUnlockHandMask = savedPreUnlockMask;
         }
 
         // S-P1-1：若直接升级同批次既解锁新手牌槽（SocketsUnlocked）又发射落入玩家区的新卡（CardSpawned），
@@ -9101,7 +9167,16 @@ public sealed class RunEngine
             BoardGrid fallback = actualSection == EInventorySection.Stash ? _run.HandGrid : _run.StashGrid;
 
             bool placed = false;
-            if (primary.CountFreeUnlockedSlots() >= core.SlotWidth)
+            if (_preLevelUnlockHandMask is ushort preMask && preMask != 0 &&
+                actualSection == EInventorySection.Hand &&
+                (preferredSlot < 0 || preferredSlot >= BoardGrid.Capacity || (preMask & (1 << preferredSlot)) == 0))
+            {
+                _run.HandGrid.UnlockedMask = preMask;
+                if (primary.CountFreeUnlockedSlots() >= core.SlotWidth)
+                    placed = primary.TryAddAuto(core);
+                _run.HandGrid.UnlockedMask = _run.UnlockedSlots;
+            }
+            if (!placed && primary.CountFreeUnlockedSlots() >= core.SlotWidth)
             {
                 placed = preferredSlot >= 0 && primary.TryPlaceWithDisplaceOrSwap(core, preferredSlot);
                 if (!placed)

@@ -472,6 +472,9 @@ public sealed class PedestalAndUpperAreaTests
         Assert.Contains("UpperAreaEncounterCreatePvpSkinPostfix", upperSrc);
         Assert.Contains("UpperAreaEncounterSetupControllerSanitizePrefix", upperSrc);
         Assert.Contains("SanitizeEncounterControllerVisuals", upperSrc);
+        Assert.Contains("cardVisTr.IsChildOf(child)", upperSrc);
+        Assert.Contains("portraitSr.transform.IsChildOf(child)", upperSrc);
+        Assert.Contains("HasSpineAnimatedPortraitComponent(cgo)", upperSrc);
         Assert.Contains("UpperAreaItemVisualsSetTierPrefix", upperSrc);
         Assert.Contains("UpperAreaItemVisualsCleanupPostfix", upperSrc);
         Assert.Contains("UpperAreaSkillSetupSanitizePrefix", upperSrc);
@@ -502,6 +505,48 @@ public sealed class PedestalAndUpperAreaTests
             Assert.Contains("SpawnCardsStaleNoSlotDup", androidSrc);
             Assert.Contains("R6.GhostPortraitInNonEncounter", androidSrc);
             Assert.Contains("[UpperAreaRootFix][R9c]", androidSrc);
+        }
+    }
+
+    [Fact]
+    public void CustomZhOverlay_CoversClientWordingDriftAndSteamDbGaps()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string[] overlayPaths =
+        {
+            Path.Combine(repoRoot, "tools", "data", "custom_zh_overlay.json"),
+            Path.Combine(repoRoot, "dist", "data", "translations", "custom_zh_overlay.json"),
+        };
+
+        string[] expectedEnglishTexts =
+        {
+            // 玩家 PC/安卓实机反馈的客户端版本措辞漂移模板（麻醉镖 / 灼烧狂怒 / 舱底蠕虫 / 月光宝珠 / 厨师机）
+            "This has +1 Multicast if an enemy has a Friend",
+            "When you become Enraged, your items gain {ability.0}",
+            "When an enemy uses their fastest item, deal {ability.0} Damage",
+            "When one of an enemy's items is Hasted, Slow it {ability.0} second(s)",
+            "When you Haste a Food, your items gain {ability.1}% Crit Chance",
+            // Steam GameData.db.zip 与深层 Quest Reward 补齐项
+            "This gains 3 random Types",
+            "Heal {aura.0.mod} for each Tempo you have",
+            "Sells Burn items from any Hero",
+            "For every {aura.9} times you Crit, Charge an item {ability.0} second(s)",
+        };
+
+        using var md5 = System.Security.Cryptography.MD5.Create();
+        foreach (string path in overlayPaths)
+        {
+            Assert.True(File.Exists(path), $"缺少外挂词典文件: {path}");
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var hashes = doc.RootElement.GetProperty("hashOverrides");
+            foreach (string en in expectedEnglishTexts)
+            {
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes(en);
+                string key = Convert.ToHexString(md5.ComputeHash(bytes)).ToLowerInvariant();
+                Assert.True(
+                    hashes.TryGetProperty(key, out var zhVal) && !string.IsNullOrWhiteSpace(zhVal.GetString()),
+                    $"外挂词典 {path} 缺少关键补齐译文: {en} (md5={key})");
+            }
         }
     }
 }

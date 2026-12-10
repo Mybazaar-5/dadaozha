@@ -136,9 +136,20 @@ public static class SemVerComparer
 
         if (TryParse(raw, out SemVerVersion ver))
         {
-            string core = ver.Revision == 0
-                ? $"{ver.Major}.{ver.Minor}.{ver.Patch}"
-                : $"{ver.Major}.{ver.Minor}.{ver.Patch}.{ver.Revision}";
+            string core;
+            if (ver.Revision != 0)
+            {
+                core = $"{ver.Major}.{ver.Minor}.{ver.Patch}.{ver.Revision}";
+            }
+            else if (ver.Patch != 0)
+            {
+                core = $"{ver.Major}.{ver.Minor}.{ver.Patch}";
+            }
+            else
+            {
+                // 统一采用两段简洁展示（如 "16.0" / "16.0.0" / "16.0+sha" -> "16.0"）
+                core = $"{ver.Major}.{ver.Minor}";
+            }
             return string.IsNullOrEmpty(ver.PreRelease) ? core : $"{core}-{ver.PreRelease}";
         }
 

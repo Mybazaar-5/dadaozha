@@ -297,8 +297,8 @@ public sealed class V13UltimateOverhaulTests
         var overlayStore = new OverlayLocalizationStore(data.RawRepo.Localization, data.OverlayPath);
         var export = overlayStore.ExportMergedOverlay();
 
-        // 1. 精确验证 1,416 条全部无损反序列化（957 hash + 5 card + 343 uiExact + 10 uiContext + 20 uiRegex + 48 serverExact + 33 serverRegex）
-        Assert.Equal(1416, export.TotalOverlayEntryCount);
+        // 1. 精确验证 1,850 条全部无损反序列化
+        Assert.Equal(1850, export.TotalOverlayEntryCount);
         Assert.False(string.IsNullOrWhiteSpace(export.Sha256));
 
         // 2. 验证外挂词典对活跃缺口（卡牌标题、UI 精确词条、上下文消歧、服务端报错精确与正则）100% 命中

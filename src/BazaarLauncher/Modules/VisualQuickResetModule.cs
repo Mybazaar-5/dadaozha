@@ -143,6 +143,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
     private static FieldInfo _rcWasPurchasedField;
     private static FieldInfo _giSharedVariablesField;
     private static MethodInfo _giGoBackToMainMenuMethod;
+    private static MethodInfo _giStartNewRunMethod;
     private static MethodInfo _nmGetProcessorMethod;
     private static MethodInfo _appStateInitializeMethod;
     private static MethodInfo _appStateTryPushStartRunMethod;
@@ -273,6 +274,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
 
             _giSharedVariablesField = typeof(GameInstance).GetField("_sharedVariablesSo", anyInst);
             _giGoBackToMainMenuMethod = AccessTools.Method(typeof(GameInstance), "GoBackToMainMenu", Type.EmptyTypes);
+            _giStartNewRunMethod = AccessTools.Method(typeof(GameInstance), "StartNewRun", Type.EmptyTypes);
             _nmGetProcessorMethod = AccessTools.Method(typeof(NetworkManager), "GetProcessor", Type.EmptyTypes);
 
             var netProcessorType = GameInspector.FindTypeSafe("TheBazaar.NetMessageProcessor");
@@ -300,179 +302,85 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
     }
 
     /// <summary>
-    /// 评估当前是否处于可安全执行 L1 无感视觉重置的稳态。
+    /// 评估当前是否适合原位执行 L1 无感轻刷（仅判断硬性前置：是否在局内稳态棋盘；若卡在战斗/过渡/非棋盘则自动升级为 L2 退回并重进，绝不拒按）。
     /// </summary>
     internal bool CanRunL1Now(out string blockReasonZh)
     {
         if (_isDeepReentering)
         {
-            blockReasonZh = "正在无缝重进当前对局，请稍候";
+            blockReasonZh = "正在重进当前对局，请稍候";
             return false;
         }
         if (_isResetting)
         {
-            blockReasonZh = "正在刷新画面，请勿重复点击";
+            blockReasonZh = "正在刷新画面，请稍候";
             return false;
         }
-        if (VisualQuickResetPolicy.IsInCooldown(Time.unscaledTime, _lastCompletedUnscaled))
+        if (Time.unscaledTime - _lastCompletedUnscaled < 0.35f)
         {
-            blockReasonZh = "刚刚已刷新过画面，请 1 秒后再试";
+            blockReasonZh = string.Empty;
             return false;
         }
 
         string activeScene = SceneManager.GetActiveScene().name ?? string.Empty;
-        if (!GameInspector.IsActiveInRunState(activeScene, GameInspector.GetAppStateName()))
+        string appStateName = GameInspector.GetAppStateName() ?? string.Empty;
+        if (IsInMainMenuSceneOrState(activeScene, appStateName))
         {
-            blockReasonZh = "仅在对局内可用";
+            blockReasonZh = "当前已在主菜单";
             return false;
         }
 
         var bm = Singleton<BoardManager>.Instance;
-        if (bm == null || !bm.IsInitialized)
+        if (bm == null || !bm.IsInitialized || Data.Run == null || Data.Run.Player == null || Data.Entities == null || Data.CardAndSkillLookup == null)
         {
-            blockReasonZh = "棋盘尚未就绪，请稍候";
-            return false;
-        }
-
-        if (Data.Run == null || Data.Run.Player == null || Data.Entities == null || Data.CardAndSkillLookup == null)
-        {
-            blockReasonZh = "对局数据尚未就绪，请稍候";
+            blockReasonZh = "UPGRADE_TO_L2";
             return false;
         }
 
         var appState = AppState.CurrentState;
-        if (appState == null)
+        if (appState == null || appState.IsCombatState() || appState is ReplayState || appState.IsEndOfRunState())
         {
-            blockReasonZh = "当前游戏状态未就绪";
+            blockReasonZh = "UPGRADE_TO_L2";
             return false;
         }
-
-        if (appState.IsCombatState() || appState is ReplayState)
+        if (VisualQuickResetPolicy.IsBlockedAppOrRunStateName(appState.GetType().Name, out _))
         {
-            blockReasonZh = appState is ReplayState ? "回放中暂不可刷新画面" : "战斗中暂不可刷新画面";
-            return false;
-        }
-        if (appState.IsEndOfRunState())
-        {
-            blockReasonZh = "对局结算中暂不可刷新画面";
-            return false;
-        }
-        if (VisualQuickResetPolicy.IsBlockedAppOrRunStateName(appState.GetType().Name, out blockReasonZh))
-        {
+            blockReasonZh = "UPGRADE_TO_L2";
             return false;
         }
 
         try
         {
             string runStateName = Data.CurrentState != null ? Data.CurrentState.StateName.ToString() : string.Empty;
-            if (VisualQuickResetPolicy.IsBlockedAppOrRunStateName(runStateName, out blockReasonZh))
+            if (VisualQuickResetPolicy.IsBlockedAppOrRunStateName(runStateName, out _))
             {
+                blockReasonZh = "UPGRADE_TO_L2";
                 return false;
             }
         }
         catch { }
-
-        if (CardController.IsAnyCardDragging)
-        {
-            blockReasonZh = "请松开拖拽中的卡牌后再刷新";
-            return false;
-        }
-        if (bm.IsRecapViewOpen)
-        {
-            blockReasonZh = "请先关闭战后统计面板后再刷新";
-            return false;
-        }
-        if (bm.DialogOpen)
-        {
-            blockReasonZh = "请先关闭当前弹窗后再刷新";
-            return false;
-        }
-        if (bm.IsPlayingUpgradeOrFuseAnimation || bm.IsProcessingUpgradeOrFuseOrEnchant)
-        {
-            blockReasonZh = "升级/融合/附魔演出进行中，请稍候";
-            return false;
-        }
-        if (bm.StorageMoving || bm.IsBoardFlipped)
-        {
-            blockReasonZh = "背包正在切换动画中，请稍候";
-            return false;
-        }
-        if (bm.IsUpdatingBoard || bm.IsUpdatingSkillBoard || bm.isUpdatingPresentation || bm.IsBoardStatePresentationLoading
-            || ReadBoolField(_bmIsRevealingField, bm)
-            || ReadBoolField(_bmCardsBeingDealtField, bm)
-            || ReadBoolField(_bmCardsBeingSpawnedField, bm)
-            || ReadBoolField(_bmIsLoadingCollectiblesField, bm)
-            || ReadBoolField(_bmIsUnrollingField, bm))
-        {
-            blockReasonZh = "棋盘动画正在进行中，请稍候 1 秒";
-            return false;
-        }
-
-        try
-        {
-            var boardTransition = _bmBoardTransitionField?.GetValue(bm);
-            if (boardTransition != null && _boardTransitionIsTransitioningProp?.GetValue(boardTransition) is bool transitioning && transitioning)
-            {
-                blockReasonZh = "棋盘切换过渡中，请稍候 1 秒";
-                return false;
-            }
-        }
-        catch { }
-
-        try
-        {
-            var enchantMgr = _bmEnchantManagerField?.GetValue(bm);
-            if (enchantMgr != null && _enchantMgrIsEnchantingProp?.GetValue(enchantMgr) is bool enchanting && enchanting)
-            {
-                blockReasonZh = "附魔演出进行中，请稍候";
-                return false;
-            }
-        }
-        catch { }
-
-        if (AppState.IsWaitingForServerResponse
-            || AppState.SimHandlersProcessing
-            || CompatAuditPatch.IsSerializedNetMessageQueueBusy
-            || (Data.TransitionIn != null && Data.TransitionIn.IsProcessing)
-            || (Data.TransitionOut != null && Data.TransitionOut.IsProcessing))
-        {
-            blockReasonZh = "正在同步服务端状态，请稍候 1 秒";
-            return false;
-        }
 
         blockReasonZh = string.Empty;
         return true;
     }
 
+    private static bool IsInMainMenuSceneOrState(string activeScene, string appStateName)
+    {
+        if (!string.IsNullOrEmpty(appStateName) && appStateName.IndexOf("MainMenu", StringComparison.OrdinalIgnoreCase) >= 0)
+            return true;
+        if (!string.IsNullOrEmpty(activeScene) && activeScene.IndexOf("MainMenu", StringComparison.OrdinalIgnoreCase) >= 0)
+            return true;
+        return false;
+    }
+
     /// <summary>
-    /// 评估当前是否可安全执行 L2 深度无缝重进（比 L1 稍宽，允许在界面轻度卡死时解围，但仍严格拦截战斗与回放）。
+    /// 评估当前是否可执行 L2 深度重进：只要不在主菜单且未在重进中，任何局内状态（含战斗/回放/卡死/过渡态）全部无条件放行。
     /// </summary>
     internal bool CanRunL2Now(out string blockReasonZh)
     {
         if (_isDeepReentering)
         {
-            blockReasonZh = "正在无缝重进当前对局，请稍候";
-            return false;
-        }
-        if (_isResetting)
-        {
-            blockReasonZh = "正在执行无感刷新，请稍候";
-            return false;
-        }
-        string activeScene = SceneManager.GetActiveScene().name ?? string.Empty;
-        if (!GameInspector.IsActiveInRunState(activeScene, GameInspector.GetAppStateName()))
-        {
-            blockReasonZh = "仅在对局内可用";
-            return false;
-        }
-        var appState = AppState.CurrentState;
-        if (appState != null && (appState.IsCombatState() || appState is ReplayState || appState.IsEndOfRunState()))
-        {
-            blockReasonZh = "战斗/回放/结算期间不可重进对局";
-            return false;
-        }
-        if (appState != null && VisualQuickResetPolicy.IsBlockedAppOrRunStateName(appState.GetType().Name, out blockReasonZh))
-        {
+            blockReasonZh = "正在重进当前对局，请稍候";
             return false;
         }
         blockReasonZh = string.Empty;
@@ -483,12 +391,21 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
     {
         BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() =>
         {
-            if (!CanRunL1Now(out string reason))
+            if (CanRunL1Now(out string reason))
             {
-                ShowFeedbackToast(reason, isError: true, seconds: 2.2f);
+                _ = ExecuteL1QuickResetAsync(triggerSource);
                 return;
             }
-            _ = ExecuteL1QuickResetAsync(triggerSource);
+            if (string.Equals(reason, "UPGRADE_TO_L2", StringComparison.Ordinal))
+            {
+                BazaarLauncherPlugin.Log?.LogInfo("[VisualQuickReset] 当前处于战斗/过渡/非稳态棋盘，自动升级为 L2 退回并重进对局");
+                _ = ExecuteL2DeepReenterAsync(triggerSource + "_auto_l2");
+                return;
+            }
+            if (!string.IsNullOrEmpty(reason))
+            {
+                ShowFeedbackToast(reason, isError: false, seconds: 1.8f);
+            }
         });
     }
 
@@ -498,7 +415,8 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
         {
             if (!CanRunL2Now(out string reason))
             {
-                ShowFeedbackToast(reason, isError: true, seconds: 2.4f);
+                if (!string.IsNullOrEmpty(reason))
+                    ShowFeedbackToast(reason, isError: false, seconds: 1.8f);
                 return;
             }
             _ = ExecuteL2DeepReenterAsync(triggerSource);
@@ -741,16 +659,8 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
 
             if (!canDirectReenter)
             {
-                BazaarLauncherPlugin.Log?.LogWarning("[VisualQuickReset][L2] 直连续局条件不足，回退至官方 ReturnToMainMenu");
-                var fallbackRunMgr = Services.Get<RunManager>();
-                if (fallbackRunMgr != null)
-                {
-                    fallbackRunMgr.ReturnToMainMenu();
-                }
-                else
-                {
-                    _giGoBackToMainMenuMethod?.Invoke(GameInstance.Instance, null);
-                }
+                BazaarLauncherPlugin.Log?.LogWarning("[VisualQuickReset][L2] 直连续局条件不足，退回主菜单并自动续局");
+                await FallbackReturnMainMenuAndAutoResumeAsync();
                 return;
             }
 
@@ -806,8 +716,8 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
                 : null;
             if (processor == null)
             {
-                BazaarLauncherPlugin.Log?.LogWarning("[VisualQuickReset][L2] 卸载后未获取到新 NetMessageProcessor，回退主菜单");
-                _giGoBackToMainMenuMethod?.Invoke(GameInstance.Instance, null);
+                BazaarLauncherPlugin.Log?.LogWarning("[VisualQuickReset][L2] 卸载后未获取到新 NetMessageProcessor，退回主菜单并自动续局");
+                await FallbackReturnMainMenuAndAutoResumeAsync();
                 return;
             }
 
@@ -820,15 +730,59 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
         }
         catch (Exception ex)
         {
-            BazaarLauncherPlugin.Log?.LogError("[VisualQuickReset][L2] 深度重进异常，回退主菜单: " + ex);
-            ShowFeedbackToast("深度重进异常，正在安全返回主菜单", isError: true, seconds: 3.2f);
-            try { _giGoBackToMainMenuMethod?.Invoke(GameInstance.Instance, null); } catch { }
+            BazaarLauncherPlugin.Log?.LogError("[VisualQuickReset][L2] 深度重进异常，退回主菜单并自动续局: " + ex);
+            ShowFeedbackToast("正在通过主菜单自动重进本局...", isError: false, seconds: 2.4f);
+            try { await FallbackReturnMainMenuAndAutoResumeAsync(); } catch { }
         }
         finally
         {
             _isDeepReentering = false;
             _lastCompletedUnscaled = Time.unscaledTime;
             CustomGameplayUI.Instance?.MarkHudDirty();
+        }
+    }
+
+    /// <summary>
+    /// 兜底：退回主菜单并在旧连接释放完毕后自动调用 GameInstance.StartNewRun() 把玩家无缝送回当前对局，绝不把人晾在主菜单。
+    /// </summary>
+    private static async Task FallbackReturnMainMenuAndAutoResumeAsync()
+    {
+        try
+        {
+            string sceneNow = SceneManager.GetActiveScene().name ?? string.Empty;
+            string stateNow = GameInspector.GetAppStateName() ?? string.Empty;
+            if (!IsInMainMenuSceneOrState(sceneNow, stateNow))
+            {
+                var fallbackRunMgr = Services.Get<RunManager>();
+                if (fallbackRunMgr != null) fallbackRunMgr.ReturnToMainMenu();
+                else _giGoBackToMainMenuMethod?.Invoke(GameInstance.Instance, null);
+            }
+        }
+        catch { }
+
+        float deadline = Time.unscaledTime + 15f;
+        while (Time.unscaledTime < deadline)
+        {
+            await Task.Delay(200);
+            try
+            {
+                var nm = NetworkManager.GetInstance();
+                bool netInit = nm != null && nm.IsInitialized;
+                var bm = Singleton<BoardManager>.Instance;
+                string sceneNow = SceneManager.GetActiveScene().name ?? string.Empty;
+                string stateNow = GameInspector.GetAppStateName() ?? string.Empty;
+                if (!netInit && bm == null && IsInMainMenuSceneOrState(sceneNow, stateNow))
+                {
+                    await Task.Delay(350);
+                    if (GameInstance.Instance != null && _giStartNewRunMethod != null)
+                    {
+                        BazaarLauncherPlugin.Log?.LogInfo("[VisualQuickReset][L2] 已回到主菜单，自动调用 GameInstance.StartNewRun() 重进对局");
+                        _giStartNewRunMethod.Invoke(GameInstance.Instance, null);
+                    }
+                    return;
+                }
+            }
+            catch { }
         }
     }
 

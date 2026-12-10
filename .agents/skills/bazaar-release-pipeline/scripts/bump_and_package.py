@@ -69,15 +69,22 @@ def sha256_file(p: Path) -> str:
 
 def read_current_version(root: Path) -> str:
     props = (root / "Directory.Build.props").read_text(encoding="utf-8")
-    m = re.search(r"<Version>(\d+\.\d+\.\d+)</Version>", props)
+    m = re.search(r"<Version>(\d+\.\d+(?:\.\d+)?)</Version>", props)
     if not m:
         raise RuntimeError("无法从 Directory.Build.props 解析 <Version>")
     return m.group(1)
 
 
+def to_four_part_version(ver: str) -> str:
+    parts = ver.split(".")
+    while len(parts) < 4:
+        parts.append("0")
+    return ".".join(parts[:4])
+
+
 def bump_version(root: Path, new_ver: str) -> None:
-    if not re.fullmatch(r"\d+\.\d+\.\d+", new_ver):
-        raise ValueError(f"版本号必须符合 X.Y.Z 格式: {new_ver}")
+    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", new_ver):
+        raise ValueError(f"版本号必须符合 X.Y 或 X.Y.Z 格式: {new_ver}")
     old_ver = read_current_version(root)
     if old_ver == new_ver:
         print(f"[INFO] 当前版本已是 {new_ver}，跳过替换。")
@@ -87,14 +94,16 @@ def bump_version(root: Path, new_ver: str) -> None:
     new_parts = new_ver.split(".")
     old_short = f"V{old_parts[0]}.{old_parts[1]}"
     new_short = f"V{new_parts[0]}.{new_parts[1]}"
+    old_four = to_four_part_version(old_ver)
+    new_four = to_four_part_version(new_ver)
 
-    print(f"[BUMP] {old_ver} -> {new_ver} (short tag: {old_short} -> {new_short})")
+    print(f"[BUMP] {old_ver} -> {new_ver} (4-part: {old_four} -> {new_four}, short tag: {old_short} -> {new_short})")
     for rel in VERSION_EXACT_FILES:
         p = root / rel
         if not p.is_file():
             raise FileNotFoundError(f"缺少版本对齐文件: {p}")
         raw = p.read_text(encoding="utf-8")
-        updated = raw.replace(f"{old_ver}.0", f"{new_ver}.0").replace(old_ver, new_ver)
+        updated = raw.replace(old_four, new_four).replace(old_ver, new_ver)
         if updated != raw:
             p.write_text(updated, encoding="utf-8", newline="")
             print(f"  [UPDATED] {rel}")

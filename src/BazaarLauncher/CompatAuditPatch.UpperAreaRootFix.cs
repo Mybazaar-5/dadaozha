@@ -5299,21 +5299,28 @@ internal static partial class CompatAuditPatch
                 cleaned++;
             }
 
-            // 清扫 portrait.transform.parent 下残留的脱管 Spine 动态立绘实例（严格排除 portrait / cardVisuals / probe / background）
+            // 清扫 portrait.transform.parent 下残留的脱管 Spine 动态立绘实例（严格排除 portrait / cardVisuals / probe / background 及任何主体视觉祖先链）
+            var myAnim = _uafEcMyAnimatorField?.GetValue(ec) as Animator;
+            Transform bannerHost = IsUnityObjectAlive(myAnim) ? myAnim.transform : ec.transform;
+            Transform cardVisTr = IsUnityObjectAlive(cardVisGo) ? cardVisGo.transform : null;
+            Transform ecTr = ec.transform;
             if (IsUnityObjectAlive(portraitParent))
             {
                 for (int i = portraitParent.childCount - 1; i >= 0; i--)
                 {
                     Transform child = portraitParent.GetChild(i);
                     if (!IsUnityObjectAlive(child)) continue;
-                    if (IsUnityObjectAlive(portraitSr) && child == portraitSr.transform) continue;
+                    if (child == ecTr) continue;
+                    if (IsUnityObjectAlive(portraitSr) && (child == portraitSr.transform || portraitSr.transform.IsChildOf(child))) continue;
                     GameObject cgo = child.gameObject;
                     if (ReferenceEquals(cgo, cardVisGo) || ReferenceEquals(cgo, probeGo)) continue;
+                    if (cardVisTr != null && cardVisTr.IsChildOf(child)) continue;
                     if (bgTr != null && (child == bgTr || bgTr.IsChildOf(child))) continue;
-                    bool isSpine = HasSpineAnimatedPortraitComponent(cgo);
-                    if (isSpine || cgo.GetComponent<Poolable>() != null)
+                    if (cgo.GetComponent<CardController>() != null) continue;
+                    // 仅清理确认携带 Spine 骨骼组件的动态立绘实例，绝不误毁其他非 Spine 视觉子件
+                    if (HasSpineAnimatedPortraitComponent(cgo))
                     {
-                        DetachAndPoolOrDestroyChildSafe(cgo, preferDestroy: isSpine);
+                        DetachAndPoolOrDestroyChildSafe(cgo, preferDestroy: true);
                         cleaned++;
                     }
                 }
@@ -5327,19 +5334,20 @@ internal static partial class CompatAuditPatch
                 cleaned++;
             }
 
-            // 清扫 myAnimator.transform 下脱管残留的 Poolable Banner（严格跳过 cardVisuals / probe / portrait / background）
-            var myAnim = _uafEcMyAnimatorField?.GetValue(ec) as Animator;
-            Transform bannerHost = IsUnityObjectAlive(myAnim) ? myAnim.transform : ec.transform;
+            // 清扫 myAnimator.transform 下脱管残留的 Poolable Banner（严格跳过 cardVisuals / probe / portrait / background 及任何祖先链）
             if (IsUnityObjectAlive(bannerHost))
             {
                 for (int i = bannerHost.childCount - 1; i >= 0; i--)
                 {
                     Transform child = bannerHost.GetChild(i);
                     if (!IsUnityObjectAlive(child)) continue;
+                    if (child == ecTr) continue;
                     GameObject cgo = child.gameObject;
                     if (ReferenceEquals(cgo, cardVisGo) || ReferenceEquals(cgo, probeGo)) continue;
-                    if (IsUnityObjectAlive(portraitSr) && (child == portraitSr.transform || child == portraitParent)) continue;
+                    if (cardVisTr != null && cardVisTr.IsChildOf(child)) continue;
+                    if (IsUnityObjectAlive(portraitSr) && (child == portraitSr.transform || child == portraitParent || portraitSr.transform.IsChildOf(child))) continue;
                     if (bgTr != null && (child == bgTr || bgTr.IsChildOf(child))) continue;
+                    if (cgo.GetComponent<CardController>() != null || HasSpineAnimatedPortraitComponent(cgo)) continue;
                     if (cgo.GetComponent<Poolable>() != null)
                     {
                         DetachAndPoolOrDestroyChildSafe(cgo, preferDestroy: false);
