@@ -1965,6 +1965,75 @@ internal sealed partial class CustomGameplayUI
                 SetHudDockCollapsed(isInRun: true, collapsed: val, persist: true);
                 RefreshExperienceControlsUi();
             });
+
+        // ── 局内「无感极速视觉重置」快捷刷新配置（防偶发叠图/残影/错位兜底） ──
+        var qrTitle = _ui.CreateText("QrTitle", dockCard.transform,
+            "画面无感极速重置（兜底一键刷新 · 不退主菜单 · 零丢失对局状态）",
+            13.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        NativeUguiFactory.SetLayout(qrTitle.gameObject, minH: 22f);
+
+        _ui.CreateText("QrDesc", dockCard.transform,
+            "轻点侧边「刷新」或按快捷键立即清空脏对象池并原位重建纯净视图（约 0.2 秒无黑屏）；若遇极端原生卡死，可长按侧边按钮 1.1 秒触发无缝跳过大厅重进。",
+            11.8f, NativeUguiFactory.ColCream);
+
+        AddSimpleConfigToggle(
+            dockCard.transform,
+            "局内侧边常驻「刷新」快捷按钮（贴在 F8 按钮上方，轻点 L1 无感刷新 / 长按 L2 无缝重进）",
+            BazaarLauncher.Modules.VisualQuickResetModule.IsSideButtonEnabled,
+            val =>
+            {
+                BazaarLauncher.Modules.VisualQuickResetModule.SetSideButtonEnabled(val);
+                RefreshHudOverlays(force: true);
+                RefreshExperienceControlsUi();
+            });
+
+        var qrHkRow = _ui.CreateHorizontalRow("QrHotkeyRow", dockCard.transform, spacing: 6f);
+        var qrHkLbl = _ui.CreateText("Lbl", qrHkRow.transform, "刷新快捷键：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        NativeUguiFactory.SetLayout(qrHkLbl.gameObject, minW: 112f, prefW: 118f, minH: 26f);
+
+        (string Key, string Label)[] qrKeyOpts =
+        {
+            ("F5", "F5 (默认)"),
+            ("F7", "F7"),
+            ("F9", "F9"),
+            ("None", "关闭热键"),
+        };
+        for (int i = 0; i < qrKeyOpts.Length; i++)
+        {
+            var opt = qrKeyOpts[i];
+            var btn = _ui.CreateButton("QrHk_" + opt.Key, qrHkRow.transform, opt.Label, 12f,
+                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+                {
+                    BazaarLauncher.Modules.VisualQuickResetModule.SetConfiguredHotkey(opt.Key);
+                    MarkHudDirty();
+                    RefreshHudOverlays(force: true);
+                    RefreshExperienceControlsUi();
+                    SetStatus(opt.Key == "None" ? "已关闭局内快捷刷新热键" : $"局内一键无感刷新快捷键已设为 {opt.Key}", false);
+                }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
+            NativeUguiFactory.SetLayout(btn.Root, minW: 78f, prefW: 88f, minH: 26f);
+            _experienceControlRefreshers.Add(() => StyleSelectableChip(btn,
+                string.Equals(BazaarLauncher.Modules.VisualQuickResetModule.GetConfiguredHotkey(), opt.Key, StringComparison.Ordinal)));
+        }
+
+        var qrActRow = _ui.CreateHorizontalRow("QrActionRow", dockCard.transform, spacing: 8f);
+        var qrActLbl = _ui.CreateText("Lbl", qrActRow.transform, "立即执行：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        NativeUguiFactory.SetLayout(qrActLbl.gameObject, minW: 112f, prefW: 118f, minH: 28f);
+
+        var btnQrL1 = _ui.CreateButton("BtnQrL1Now", qrActRow.transform, "立即无感刷新 (L1)", 12.2f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColGold, () =>
+            {
+                if (_isOpen) ClosePanel();
+                BazaarLauncher.Modules.VisualQuickResetModule.Instance?.TriggerL1QuickReset("f8_panel");
+            }, NativeUguiFactory.ColGold, padH: 10, padV: 2);
+        NativeUguiFactory.SetLayout(btnQrL1.Root, minW: 138f, prefW: 148f, minH: 28f);
+
+        var btnQrL2 = _ui.CreateButton("BtnQrL2Now", qrActRow.transform, "深度无缝重进 (L2)", 12.2f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, new Color(1f, 0.80f, 0.42f, 1f), () =>
+            {
+                if (_isOpen) ClosePanel();
+                BazaarLauncher.Modules.VisualQuickResetModule.Instance?.TriggerL2DeepReenter("f8_panel");
+            }, NativeUguiFactory.ColGoldDim, padH: 10, padV: 2);
+        NativeUguiFactory.SetLayout(btnQrL2.Root, minW: 138f, prefW: 148f, minH: 28f);
     }
 
     private void BuildLegacyPerformanceAndDiagnosticsCard(Transform parent)

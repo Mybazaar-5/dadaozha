@@ -16,7 +16,7 @@ public sealed class SponsorDialog : Form
     public const string VoluntaryNoticeText =
         "本项目永久开源免费，赞助完全自愿、无任何付费门槛，感谢请作者喝杯咖啡，支持项目长期更新与维护";
     public const string DonorWallText =
-        "平福（捐赠两次）、知命不保、木叶的秋、Mr.WaveYerh";
+        "平福（捐赠两次）、知命不保、木叶的秋、Mr.WaveYerh、Mbird🈷鳥、花瓣脱离花蕊，以及三位没留名字的好心人";
     public const string DonorNoteText =
         "排名不分先后，赞助时欢迎备注昵称，将录入下期致谢墙";
 

@@ -460,6 +460,24 @@ public sealed class PedestalAndUpperAreaTests
         Assert.Contains("MonitorAndHealStuckCardPoseAndZoom", upperSrc);
         Assert.Contains("DOPunchPosition(tr, offset,", upperSrc);
 
+        // R12（实机三槽叠图 / 铜银框错叠 / 立绘与黄皇冠残留）全链路根因修复契约
+        Assert.Contains("UpperAreaLookupAddCardControllerPrefix", upperSrc);
+        Assert.Contains("TryEvictDisplacedControllerOnAdd", upperSrc);
+        Assert.Contains("isSupersededDuplicateCtrl", upperSrc);
+        Assert.Contains("R12b.BoardRootOrphanEncounter", upperSrc);
+        Assert.Contains("UpperAreaEncounterHideBannerPrefix", upperSrc);
+        Assert.Contains("UpperAreaEncounterCleanupPostfix", upperSrc);
+        Assert.Contains("UpperAreaEncounterSetupSanitizePrefix", upperSrc);
+        Assert.Contains("UpperAreaEncounterLoadDataStaleGuardPostfix", upperSrc);
+        Assert.Contains("UpperAreaEncounterCreatePvpSkinPostfix", upperSrc);
+        Assert.Contains("UpperAreaEncounterSetupControllerSanitizePrefix", upperSrc);
+        Assert.Contains("SanitizeEncounterControllerVisuals", upperSrc);
+        Assert.Contains("UpperAreaItemVisualsSetTierPrefix", upperSrc);
+        Assert.Contains("UpperAreaItemVisualsCleanupPostfix", upperSrc);
+        Assert.Contains("UpperAreaSkillSetupSanitizePrefix", upperSrc);
+        Assert.Contains("UpperAreaSkillUpdateCardSanitizePostfix", upperSrc);
+        Assert.Contains("SweepDuplicatePoolableFramesUnderAnchor", upperSrc);
+
         // #526 PC 军师野怪胜率徽标与背包提醒模态弹窗防穿透契约
         string advisorHudPath = Path.Combine(repoRoot, "src", "BazaarLauncher", "Modules", "CombatAdvisorHudModule.cs");
         string advisorHudSrc = File.ReadAllText(advisorHudPath);

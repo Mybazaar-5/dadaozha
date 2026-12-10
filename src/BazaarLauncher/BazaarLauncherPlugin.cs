@@ -15,7 +15,7 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "15.9.8")]
+[BepInPlugin(Guid, "BazaarLauncher", "15.9.9")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
@@ -71,6 +71,8 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
     internal static ConfigEntry<bool> FastChestOpening;
     internal static ConfigEntry<bool> QuickSurrenderButton;
     internal static ConfigEntry<bool> HeroRandomExclude;
+    internal static ConfigEntry<string> VisualQuickResetHotkey;
+    internal static ConfigEntry<bool> VisualQuickResetShowSideButton;
 
     // 局内军师 HUD 配置（供 Wave 2 CombatAdvisorHudModule 直接读取并由「体验与性能」卡片统一绑定）
     internal static ConfigEntry<bool> AdvisorHudEnabled;
@@ -183,6 +185,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 
         Host.RegisterAndLoad(new CombatSyncModule());
         Host.RegisterAndLoad(new QoLConvenienceModule());
+        Host.RegisterAndLoad(new VisualQuickResetModule());
         Host.RegisterAndLoad(new CombatAdvisorHudModule());
         Host.RegisterAndLoad(new ArenaAndReportBridgeModule());
         Host.RegisterAndLoad(new CompatGameSimModule(), enabledOverride: compatSelfHealingOverride);
@@ -204,7 +207,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.9.8");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "15.9.9");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
     }
@@ -262,6 +265,10 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             "启用局内快捷投降入口（带二次确认防误触，确认后安全走官方放弃对局链路）。");
         HeroRandomExclude = Config.Bind("QoL", "HeroRandomExclude", true,
             "在主大厅英雄选择界面支持右键/紧凑角标排除随机英雄，并与服务端 ExcludedRandomHeroes 同步。");
+        VisualQuickResetHotkey = Config.Bind("QoL", "VisualQuickResetHotkey", "F5",
+            "局内一键无感刷新画面（清空脏对象池并原位重建纯净视图）快捷键（F5 / F7 / F9 / None）。");
+        VisualQuickResetShowSideButton = Config.Bind("QoL", "VisualQuickResetShowSideButton", true,
+            "局内侧边停靠耳标旁显示超紧凑「刷新」快捷按钮（轻点 L1 无感刷新，长按 1.1 秒 L2 深度无缝重进）。");
 
         AdvisorHudEnabled = Config.Bind("AdvisorHud", "Enabled", true,
             "局内军师 HUD 总开关（控制野怪胜率徽标、背包摘要、伤害/防御曲线、悬停预览曲线与 Tooltip 触发链）。");

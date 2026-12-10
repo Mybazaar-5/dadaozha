@@ -332,6 +332,10 @@ internal sealed partial class CustomGameplayUI
 
     private NativeUguiFactory.ButtonHandle _menuShareBtn;   // 主菜单展开态侧边卡下方：「分享码」（导入朋友的 / 分享自己的）
     private NativeUguiFactory.ButtonHandle _inRunShareBtn;  // 局内展开态侧边卡下方：「分享这局」（收起态隐藏，零遮挡卡牌）
+    private NativeUguiFactory.ButtonHandle _inRunQuickResetBtn; // 局内侧边常驻「刷新」快捷钮（轻点 L1 无感刷新 / 长按 1.1s L2 无缝重进）
+    private CanvasGroup _inRunQuickResetCg;
+    private HudQuickResetPressBehavior _inRunQuickResetPress;
+    private bool _inRunQuickResetHovered;
     private GameObject _inRunBadgeGo;
     private RectTransform _inRunBadgeRt;
     private Button _inRunBadgeBtn;
@@ -369,6 +373,79 @@ internal sealed partial class CustomGameplayUI
         public void OnPointerEnter(PointerEventData eventData) => OnHoverChanged?.Invoke(true);
         public void OnPointerExit(PointerEventData eventData) => OnHoverChanged?.Invoke(false);
         private void OnDisable() => OnHoverChanged?.Invoke(false);
+    }
+
+    private sealed class HudQuickResetPressBehavior : MonoBehaviour,
+        IPointerEnterHandler, IPointerExitHandler, IPointerDownHandler, IPointerUpHandler
+    {
+        internal Action<bool> OnHoverChanged;
+        internal Action OnShortClick;
+        internal Action OnLongPress;
+        internal Action<bool, float> OnHoldVisualChanged;
+
+        private bool _pressing;
+        private bool _longPressFired;
+        private float _pressStartUnscaled;
+
+        public void OnPointerEnter(PointerEventData eventData) => OnHoverChanged?.Invoke(true);
+
+        public void OnPointerExit(PointerEventData eventData)
+        {
+            OnHoverChanged?.Invoke(false);
+            if (_pressing)
+            {
+                _pressing = false;
+                _longPressFired = false;
+                OnHoldVisualChanged?.Invoke(false, 0f);
+            }
+        }
+
+        public void OnPointerDown(PointerEventData eventData)
+        {
+            if (eventData != null && eventData.button != PointerEventData.InputButton.Left) return;
+            _pressing = true;
+            _longPressFired = false;
+            _pressStartUnscaled = Time.unscaledTime;
+        }
+
+        public void OnPointerUp(PointerEventData eventData)
+        {
+            if (!_pressing) return;
+            bool firedLong = _longPressFired;
+            _pressing = false;
+            _longPressFired = false;
+            OnHoldVisualChanged?.Invoke(false, 0f);
+            if (!firedLong && (eventData == null || eventData.button == PointerEventData.InputButton.Left))
+            {
+                OnShortClick?.Invoke();
+            }
+        }
+
+        private void Update()
+        {
+            if (!_pressing || _longPressFired) return;
+            float elapsed = Time.unscaledTime - _pressStartUnscaled;
+            float threshold = BazaarLauncher.Modules.VisualQuickResetPolicy.LongPressThresholdSeconds;
+            if (elapsed >= threshold)
+            {
+                _longPressFired = true;
+                _pressing = false;
+                OnHoldVisualChanged?.Invoke(false, 0f);
+                OnLongPress?.Invoke();
+            }
+            else if (elapsed >= 0.30f)
+            {
+                OnHoldVisualChanged?.Invoke(true, Mathf.Clamp01(elapsed / threshold));
+            }
+        }
+
+        private void OnDisable()
+        {
+            _pressing = false;
+            _longPressFired = false;
+            OnHoverChanged?.Invoke(false);
+            OnHoldVisualChanged?.Invoke(false, 0f);
+        }
     }
 
     private sealed class HudEdgeDragBehavior : MonoBehaviour,
@@ -933,6 +1010,47 @@ internal sealed partial class CustomGameplayUI
             if (h) _dockLastInteractTime = Time.unscaledTime;
         };
         _inRunShareBtn.Root.SetActive(false);
+
+        // 局内侧边常驻「刷新」微型快捷按钮：贴在 F8 侧边耳标正上方，轻点 L1 无感刷新（<300ms），长按 1.1s L2 无缝重进
+        _inRunQuickResetBtn = _ui.CreateButton(
+            "InRunQuickResetBtn",
+            _safeViewportRoot,
+            "刷新",
+            12f,
+            ColRuleVanillaBg,
+            ColRuleVanillaHoverBg,
+            NativeUguiFactory.ColGold,
+            null,
+            borderColor: ColRuleVanillaBorder,
+            fontStyle: FontStyles.Bold,
+            align: TextAlignmentOptions.Center,
+            padH: 4,
+            padV: 2);
+        var qrRt = (RectTransform)_inRunQuickResetBtn.Root.transform;
+        qrRt.anchorMin = new Vector2(1f, 0.5f);
+        qrRt.anchorMax = new Vector2(1f, 0.5f);
+        qrRt.pivot = new Vector2(1f, 0f);
+        qrRt.sizeDelta = new Vector2(HudEdgeDockMath.TuckedWidth, 38f);
+        _inRunQuickResetCg = _inRunQuickResetBtn.Root.AddComponent<CanvasGroup>();
+        _inRunQuickResetPress = _inRunQuickResetBtn.Root.AddComponent<HudQuickResetPressBehavior>();
+        _inRunQuickResetPress.OnHoverChanged = h =>
+        {
+            _inRunQuickResetHovered = h;
+            if (h) _dockLastInteractTime = Time.unscaledTime;
+        };
+        _inRunQuickResetPress.OnShortClick = () =>
+        {
+            BazaarLauncher.Modules.VisualQuickResetModule.Instance?.TriggerL1QuickReset("side_btn");
+        };
+        _inRunQuickResetPress.OnLongPress = () =>
+        {
+            BazaarLauncher.Modules.VisualQuickResetModule.Instance?.TriggerL2DeepReenter("side_btn_longpress");
+        };
+        _inRunQuickResetPress.OnHoldVisualChanged = (holding, progress) =>
+        {
+            UpdateQuickResetButtonLabel(holding, progress);
+        };
+        _inRunQuickResetBtn.Root.SetActive(false);
 
         // 3. 战斗界面右上角轻量倍速切换小芯片（规则浮窗移到侧边后，倍速条直接上移贴顶栏齿轮旁，不压卡牌）
         _speedChipGo = _ui.CreateBox("CombatSpeedChip", _safeViewportRoot, NativeUguiFactory.ColPanelBg, rounded: true, raycastTarget: true);
@@ -3128,6 +3246,27 @@ internal sealed partial class CustomGameplayUI
             }
         }
 
+        // 2c. 局内侧边常驻「刷新」快捷按钮：紧贴侧边耳标/卡片正上方，一眼可见一步直达（不与下方分享钮冲突）
+        bool showQuickReset = showInRunBadge && !inRunDragging
+            && BazaarLauncher.Modules.VisualQuickResetModule.IsSideButtonEnabled();
+        if (_inRunQuickResetBtn != null)
+        {
+            if (_inRunQuickResetBtn.Root.activeSelf != showQuickReset)
+            {
+                _inRunQuickResetBtn.Root.SetActive(showQuickReset);
+            }
+            if (showQuickReset && _inRunBadgeRt != null)
+            {
+                var qrt = (RectTransform)_inRunQuickResetBtn.Root.transform;
+                ApplyDockRoundedSprites(_inRunQuickResetBtn.Background, _inRunQuickResetBtn.Border, dockLeft, useEdgeTab: inRunCollapsed);
+                qrt.sizeDelta = inRunCollapsed
+                    ? new Vector2(HudEdgeDockMath.TuckedWidth, 38f)
+                    : new Vector2(126f, 26f);
+                UpdateQuickResetButtonLabel(holding: false, progress: 0f, collapsedOverride: inRunCollapsed);
+                PositionQuickResetButtonAboveSideDock(qrt, _inRunBadgeRt, dockLeft);
+            }
+        }
+
         // 规则浮标已迁至屏幕侧边，战斗倍速条与锦标赛等待横幅统一贴右上角设置齿轮旁顶栏（y=-10），不侵入卡牌区
         const float topBarY = -10f;
         if (_speedChipRt != null)
@@ -3483,6 +3622,8 @@ internal sealed partial class CustomGameplayUI
         {
             if (_inRunShareBtn?.Root != null && _inRunShareBtn.Root.activeSelf)
                 _inRunShareBtn.Root.SetActive(false);
+            if (_inRunQuickResetBtn?.Root != null && _inRunQuickResetBtn.Root.activeSelf)
+                _inRunQuickResetBtn.Root.SetActive(false);
             ApplyDockRoundedSprites(_inRunBadgeBg, _inRunBadgeBorder, dockLeft: false, useEdgeTab: false);
             if (_inRunDockCanvasGroup != null) _inRunDockCanvasGroup.alpha = HudEdgeDockMath.ActiveAlpha;
         }
@@ -3587,6 +3728,10 @@ internal sealed partial class CustomGameplayUI
                 {
                     PositionShareButtonUnderSideDock((RectTransform)shareBtn.Root.transform, rt, nextDockLeft);
                 }
+                if (isInRun && _inRunQuickResetBtn?.Root != null && _inRunQuickResetBtn.Root.activeSelf)
+                {
+                    PositionQuickResetButtonAboveSideDock((RectTransform)_inRunQuickResetBtn.Root.transform, rt, nextDockLeft);
+                }
                 _dockSnapAnimActive = true;
                 _dockSnapAnimRt = rt;
                 _dockSnapAnimIsInRun = isInRun;
@@ -3629,6 +3774,10 @@ internal sealed partial class CustomGameplayUI
                 {
                     PositionShareButtonUnderSideDock((RectTransform)shareBtn.Root.transform, _dockSnapAnimRt, _dockSnapAnimDockLeft);
                 }
+                if (_dockSnapAnimIsInRun && _inRunQuickResetBtn?.Root != null && _inRunQuickResetBtn.Root.activeSelf)
+                {
+                    PositionQuickResetButtonAboveSideDock((RectTransform)_inRunQuickResetBtn.Root.transform, _dockSnapAnimRt, _dockSnapAnimDockLeft);
+                }
 
                 if (t >= 1f)
                 {
@@ -3663,7 +3812,7 @@ internal sealed partial class CustomGameplayUI
         if (inRunActive && _inRunDockCanvasGroup != null)
         {
             bool collapsed = IsEffectiveHudDockCollapsed(isInRun: true);
-            bool hovered = (_inRunDockDrag != null && _inRunDockDrag.IsHovered) || _inRunShareHovered;
+            bool hovered = (_inRunDockDrag != null && _inRunDockDrag.IsHovered) || _inRunShareHovered || _inRunQuickResetHovered;
             bool dragging = _inRunDockDrag != null && _inRunDockDrag.IsDragging;
             if (!dragging)
             {
@@ -3671,6 +3820,16 @@ internal sealed partial class CustomGameplayUI
                 if (Mathf.Abs(_inRunDockCanvasGroup.alpha - targetAlpha) > 0.005f)
                 {
                     _inRunDockCanvasGroup.alpha = Mathf.MoveTowards(_inRunDockCanvasGroup.alpha, targetAlpha, Time.unscaledDeltaTime * 5.2f);
+                }
+                if (_inRunQuickResetCg != null && _inRunQuickResetBtn?.Root != null && _inRunQuickResetBtn.Root.activeSelf)
+                {
+                    float qrTargetAlpha = IsInActiveCombatPlayback()
+                        ? (_inRunQuickResetHovered ? 0.72f : 0.45f)
+                        : targetAlpha;
+                    if (Mathf.Abs(_inRunQuickResetCg.alpha - qrTargetAlpha) > 0.005f)
+                    {
+                        _inRunQuickResetCg.alpha = Mathf.MoveTowards(_inRunQuickResetCg.alpha, qrTargetAlpha, Time.unscaledDeltaTime * 5.2f);
+                    }
                 }
             }
 
@@ -3735,6 +3894,47 @@ internal sealed partial class CustomGameplayUI
         if ((shareRt.anchoredPosition - want).sqrMagnitude > 0.25f)
         {
             shareRt.anchoredPosition = want;
+        }
+    }
+
+    private static void PositionQuickResetButtonAboveSideDock(RectTransform qrRt, RectTransform dockRt, bool dockLeft)
+    {
+        float ax = dockLeft ? 0f : 1f;
+        qrRt.anchorMin = new Vector2(ax, 0.5f);
+        qrRt.anchorMax = new Vector2(ax, 0.5f);
+        qrRt.pivot = new Vector2(ax, 0f);
+        var want = new Vector2(dockRt.anchoredPosition.x, dockRt.anchoredPosition.y + dockRt.sizeDelta.y * 0.5f + 5f);
+        if ((qrRt.anchoredPosition - want).sqrMagnitude > 0.25f)
+        {
+            qrRt.anchoredPosition = want;
+        }
+    }
+
+    private void UpdateQuickResetButtonLabel(bool holding, float progress, bool? collapsedOverride = null)
+    {
+        if (_inRunQuickResetBtn?.Label == null) return;
+        bool collapsed = collapsedOverride ?? IsEffectiveHudDockCollapsed(isInRun: true);
+        if (holding)
+        {
+            int pct = Mathf.Clamp(Mathf.RoundToInt(progress * 100f), 1, 99);
+            _inRunQuickResetBtn.Label.fontSize = collapsed ? 11f : 11.8f;
+            _inRunQuickResetBtn.Label.color = new Color(1f, 0.78f, 0.36f, 1f);
+            _inRunQuickResetBtn.Label.text = collapsed ? $"重进\n{pct}%" : $"长按重进 {pct}%";
+            return;
+        }
+
+        string hk = BazaarLauncher.Modules.VisualQuickResetModule.GetConfiguredHotkey();
+        bool hasHk = !string.Equals(hk, "None", StringComparison.Ordinal);
+        _inRunQuickResetBtn.Label.color = NativeUguiFactory.ColGold;
+        if (collapsed)
+        {
+            _inRunQuickResetBtn.Label.fontSize = hasHk ? 11f : 12f;
+            _inRunQuickResetBtn.Label.text = hasHk ? $"{hk}\n刷新" : "刷新";
+        }
+        else
+        {
+            _inRunQuickResetBtn.Label.fontSize = 11.8f;
+            _inRunQuickResetBtn.Label.text = hasHk ? $"无感刷新 ({hk})" : "无感刷新画面";
         }
     }
 

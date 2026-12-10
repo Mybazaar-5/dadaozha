@@ -29,11 +29,11 @@
 
 ---
 
-## 🔥 为什么选择大盗扎？（V15.9.8 主打体验）
+## 🔥 为什么选择大盗扎？（V15.9.9 主打体验）
 
 - **⚡ 极致流畅，甚至超越官服，并顺手根治了一堆官服祖传 Bug**：
   - 全链路深度降载优化（-69% 内存占用、启动零重复解析、零 Nagle 延迟、PC 4 项可逆性能调优 + 安卓 M1–M9 深度流畅引擎：干掉官服帧率绞肉机压帧、砍掉 SMAA/TAA 离屏抗锯齿、消除开局 667ms 发牌死冻、粒子 Overdraw 封顶、高频文本同值跳过防 Canvas 重合批、翻牌错峰分帧预热）。
-  - **集中根治官服也长期存在的恶性体验 Bug**：安卓玩几分钟/切后台 3D 贴图变糊、手机版卡牌/野怪 2 倍放大悬浮卡死、战中触发上下跳后卡牌永久错位、升级技能商漏刷新/继续按钮、空地图/空事件/四卡叠罗汉、战后重放/回顾失效等。
+  - **集中根治官服也长期存在的恶性体验 Bug**：安卓玩几分钟/切后台 3D 贴图变糊、三槽事件卡双影叠图与错框、手机版卡牌/野怪 2 倍放大悬浮卡死、战中触发上下跳后卡牌永久错位、升级技能商漏刷新/继续按钮、空地图/空事件/四卡叠罗汉、安卓战后重放/回顾失效等，并额外提供双端**一步直达 L1 无感极速视觉重置 + L2 深度无缝重进**兜底。
 - **🎲 玩法丰富度拉满（10 大模式 × 肉鸽词条 × 官方活动全还原）**：
   - 内置 **经典官方、爽玩增强、极限肉鸽、无尽爬塔（40+ 无尽专属技能）、跨职业大乱斗、每日挑战、16 肉鸽词条、海克斯强化（银/金/棱彩三选一）、Boss 车轮战、沙盒实验室** 10 大模式，完整还原 14 项官方开局活动与 8 英雄全皮肤藏品自由解锁。
 - **🛠️ 极高自定义自由度（零代码造卡 + 手搓对手 + 确定性搜种）**：
@@ -70,7 +70,7 @@
   - 严格对齐 Patch 20.2 全量白昼遭遇天数窗、三槽权重曲线、134 只常规 PvE 野怪机制级隔离（自动剔除事件/远征独占怪误入日表）、14 项官方开局活动与 13 种官方附魔结构化预览。
   - 内置词典健康基线校验与跨版本白名单自动降级护栏，以及全库 31 个尺寸/标签约束商人的分级兜底机制，彻底消灭空事件与跨尺寸乱发卡。
 - **客户端状态机与渲染自愈（PC `BazaarLauncher` & 安卓 Native Hook 1:1 同步）**：
-  - 以 `Data.CurrentState + Data.Entities + SelectionSet` 为唯一声明式真相源，建立 **R1–R11 完整闭环**：Layer 1 队列串行与战斗首包旁路、R5–R9c 销毁查重强一致与外围锁 `try/finally` 超时自愈、R10 `LevelUp → Encounter` 补齐刷新/退出按钮、R11 根治 `HoverMove` 2x 放大粘滞与 `TweenAVFXMod` 触发基准漂移错位、战后活体 `ReplayState._exitRequested` 权威化恢复 Replay/Recap。
+  - 以 `Data.CurrentState + Data.Entities + SelectionSet` 为唯一声明式真相源，建立 **R1–R12 完整闭环**：Layer 1 队列串行与战斗首包旁路、R5–R9c 销毁查重强一致与外围锁 `try/finally` 超时自愈、R10 `LevelUp → Encounter` 补齐刷新/退出按钮、R11 根治 `HoverMove` 2x 放大粘滞与 `TweenAVFXMod` 触发基准漂移错位、**R12 根治 `SpawnCards`/`AddCardController` 并发双生叠图与对象池/异步立绘竞态**，并内置双端 **L1（0.2s 原位清脏池无感热重置）+ L2（长按无缝重进）** 一键兜底；安卓战后非播期自动收起倍速栏并解封粘滞退出锁，彻底恢复 Replay/Recap。
   - 安卓端深度流畅度引擎（`bazaar_android_smooth.hpp` + `bazaar_mobile_perf.hpp`）：拦截 `PerformanceResolutionScaler.DecreaseResolutionScale` 根治贴图变模糊、拦截 `PerformanceFrameCappingScaler.DecrementFPS` 与 `PerformanceController.Update` 根治误砍帧率、默认 `High → Medium` + URP 降载 + 2K 屏 `>=0.85` 智能等效缩放、战斗入场去 667ms 蓝光死冻、翻牌 `PreLoadVFXAssets` 改 GC 安全弱引用每 125ms 错峰预热（完整保留原版翻牌爽感）、以及战中血条/TMP 文本同值跳过与极端无限流次要浮字温和限流。
 - **Mod 创作全链路与质量门禁**：
   - 附带 [docs/MOD_AUTHORING_STANDARD.md](docs/MOD_AUTHORING_STANDARD.md)、JSON Schema [docs/schemas/bazaar-mod.schema.json](docs/schemas/bazaar-mod.schema.json)、流水线 CLI [tools/mod_sdk_cli.py](tools/mod_sdk_cli.py)、公共契约库 `src/BazaarModSdk`、黄金示例包 `mods/bazaar-chronicles-sample/` 与离线兼容体检器 `tools/compat_doctor.py`。
@@ -161,7 +161,7 @@ dotnet test Bazaar.sln -c Release
 
 衷心感谢以下小伙伴请作者喝咖啡：
 
-- **平福（捐赠两次）、知命不保、木叶的秋、Mr.WaveYerh**
+- **平福（捐赠两次）、知命不保、木叶的秋、Mr.WaveYerh、Mbird🈷鳥、花瓣脱离花蕊，以及三位没留名字的好心人**
 
 > 排名不分先后，赞助时欢迎备注昵称，将录入下期致谢墙。
 
