@@ -734,10 +734,20 @@ public sealed class QuickLaunchPage : UserControl
             _lblGameStatus.ForeColor = HubTheme.StatusRed;
             _pillGameBadge.SetState(PillTone.Red, "目录无效", showDot: true);
         }
+        else if (info.IsBepInExReady && info.IsPluginOutdated)
+        {
+            _lblGameStatus.ForeColor = HubTheme.StatusYellow;
+            string oldVer = string.IsNullOrWhiteSpace(info.DisplayPluginVersion)
+                ? "插件待更新"
+                : $"待更新 v{info.DisplayPluginVersion}";
+            _pillGameBadge.SetState(PillTone.Amber, oldVer, showDot: true);
+        }
         else if (info.IsBepInExReady)
         {
             _lblGameStatus.ForeColor = HubTheme.StatusGreen;
-            string ver = string.IsNullOrWhiteSpace(info.LauncherPluginVersion) ? "插件就绪" : $"v{info.LauncherPluginVersion}";
+            string ver = string.IsNullOrWhiteSpace(info.DisplayPluginVersion)
+                ? "插件就绪"
+                : $"插件 v{info.DisplayPluginVersion}";
             _pillGameBadge.SetState(PillTone.Green, ver, showDot: true);
         }
         else

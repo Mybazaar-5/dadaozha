@@ -1322,7 +1322,18 @@ internal static partial class CompatAuditPatch
 
         Transform parent = sc.transform.parent;
         if (parent == null || !parent.gameObject.activeInHierarchy)
-            return false;
+        {
+            var bm = Singleton<BoardManager>.Instance;
+            Transform authSock = ResolveAuthoritativeSocketTransform(sc);
+            if (!IsUnityObjectAlive(bm) || !IsUnityObjectAlive(authSock))
+                return false;
+            EnsureSocketAnchorActiveAndMounted(bm, authSock);
+            if (sc.transform.parent != authSock)
+            {
+                sc.transform.SetParent(authSock, worldPositionStays: false);
+            }
+            parent = authSock;
+        }
 
         bool changed = false;
 
@@ -1354,6 +1365,7 @@ internal static partial class CompatAuditPatch
             try
             {
                 sc.ShowCard(true);
+                _w5SkillRevealCompleteField?.SetValue(sc, true);
                 sc.CheckHighlightVFX();
                 sc.ShowVFX();
             }

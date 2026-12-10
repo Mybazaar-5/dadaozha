@@ -345,4 +345,145 @@ public sealed class PedestalAndUpperAreaTests
         var postCombatSnap = RunSnapshotSerializer.BuildResumeStateSyncSnapshot(run, updateWireTracking: false);
         Assert.DoesNotContain(postCombatSnap.Cards, c => c.Type == ECardType.PedestalEncounter && !run.SelectionSet.Contains(c.InstanceId));
     }
+
+    [Fact]
+    public void HextechStart_PickInstantGrantAugment_TransitionsToCleanDay1ChoiceWithThreeEncounters()
+    {
+        var rules = new CustomRunRuleSet
+        {
+            SpecialModeId = ESpecialModeId.HextechAugments,
+        }.CloneNormalized();
+
+        var run = new RunState
+        {
+            RunId = "hex_start_" + Guid.NewGuid().ToString("N")[..10],
+            GameModeId = Pool.Value.DefaultGameModeId,
+            Hero = EHero.Karnok,
+            PlayMode = EPlayMode.Unranked,
+            CustomRules = rules,
+            RngSeed = 20261210,
+        };
+
+        var engine = new RunEngine(
+            run,
+            Pool.Value,
+            Monsters.Value,
+            LevelUps.Value,
+            Mode.Value,
+            Repo.Value,
+            new PvpGhostPool());
+
+        var startOut = engine.StartRun();
+        Assert.Null(startOut.Error);
+        Assert.Equal(ERunState.Encounter, run.State);
+        Assert.True(run.IsInHextechSelection);
+        Assert.Equal(3, run.SelectionSet.Count);
+
+        // 将首张海克斯候选替换为带即时赠金卡的棱彩军械库，完整复现 Karnok 选海克斯后同命令产卡 + 切 Choice 发 3 张 EventEncounter 的场景
+        string pickedHexInstId = run.SelectionSet[0];
+        var pickedCard = run.Cards[pickedHexInstId];
+        var armoryMeta = HextechAugmentCatalog.TryGet("hex_p_prismatic_armory");
+        Assert.NotNull(armoryMeta);
+        pickedCard.CustomCardId = armoryMeta!.VisualBindingId;
+        pickedCard.TemplateId = Guid.Parse(armoryMeta.BaseVisualTemplateId);
+        pickedCard.Tier = ETier.Diamond;
+
+        var pickOut = engine.Handle(new SelectSkillCommand { InstanceId = new InstanceId(pickedHexInstId) });
+        Assert.Null(pickOut.Error);
+        Assert.Equal(ERunState.Choice, run.State);
+        Assert.False(run.IsInHextechSelection);
+        Assert.Null(run.CurrentEncounterId);
+        Assert.Null(run.ActiveEncounterCardInstanceId);
+        Assert.Equal(3, run.SelectionSet.Count);
+
+        // 必拆包隔离（PreSplitGameSim 含购技/产金卡，SecondaryGameSimEvents 含 Choice 切态 + 3 张遭遇卡）
+        Assert.NotNull(pickOut.PreSplitGameSim);
+        Assert.NotNull(pickOut.SecondaryGameSimEvents);
+        Assert.Contains(pickOut.PreSplitGameSim!.Events, e => e is GameSimEventCardSpawned);
+        Assert.Contains(pickOut.PreSplitGameSim.Events, e => e is GameSimEventPlayerSkillEquipped);
+        Assert.Equal(3, pickOut.SecondaryGameSimEvents!.OfType<GameSimEventCardDealt>().Count());
+        Assert.Contains(pickOut.SecondaryGameSimEvents, e => e is GameSimEventStateTransitioned st && st.ToState == ERunState.Choice && st.CurrentEncounterId == null);
+
+        // Choice 态不得残留任何不在 SelectionSet 中的无主孤儿卡
+        var selSet = new HashSet<string>(run.SelectionSet, StringComparer.Ordinal);
+        Assert.DoesNotContain(run.Cards.Values, c => c.Owner == null && !selSet.Contains(c.InstanceId));
+    }
+
+    [Fact]
+    public void UpperAreaEmptyChoiceFix_DualPlatformContract_CoversRemoveExistingPendingDrainAndGhostPortraitGuard()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string upperAreaPath = Path.Combine(repoRoot, "src", "BazaarLauncher", "CompatAuditPatch.UpperAreaRootFix.cs");
+        string gameSimPath = Path.Combine(repoRoot, "src", "BazaarLauncher", "CompatAuditPatch.GameSim.cs");
+        string compatRootPath = Path.Combine(repoRoot, "src", "BazaarLauncher", "CompatAuditPatch.cs");
+        string pedestalPath = Path.Combine(repoRoot, "src", "BazaarLauncher", "CompatAuditPatch.PedestalAndHints.cs");
+        string wave5Path = Path.Combine(repoRoot, "src", "BazaarLauncher", "CompatAuditPatch.Wave5Stability.cs");
+
+        string upperSrc = File.ReadAllText(upperAreaPath);
+        string gameSimSrc = File.ReadAllText(gameSimPath);
+        string compatSrc = File.ReadAllText(compatRootPath);
+        string pedestalSrc = File.ReadAllText(pedestalPath);
+        string wave5Src = File.ReadAllText(wave5Path);
+
+        // PC 端 R5/R6/R7/R8/R9/R10 契约校验
+        Assert.Contains("UpperAreaBoardRemoveExistingCardsPrefix", upperSrc);
+        Assert.Contains("DrainStaleCardsPendingRemovalOnMain", upperSrc);
+        Assert.Contains("PurgeStaleSynthesizedPortraitEntitiesInNonEncounterState", upperSrc);
+        Assert.Contains("R6.StaleCurrentEncounterCtrl", upperSrc);
+        Assert.Contains("R2.PostZombieEvict", upperSrc);
+        Assert.Contains("MonitorAndHealStuckPendingRemovalOnMain", upperSrc);
+        Assert.Contains("MonitorAndHealStuckBoardBusyForMissingCards", upperSrc);
+        Assert.Contains("UpperAreaLoadBoardStatePresentationFinalizer", upperSrc);
+        Assert.Contains("UpperAreaRevealCarpetFinalizer", upperSrc);
+        Assert.Contains("MonitorAndHealStuckOuterEntryLocks", upperSrc);
+        Assert.Contains("UpperAreaProcessEncounterStatePostfix", upperSrc);
+        Assert.Contains("MonitorAndHealMissingEncounterButtons", upperSrc);
+        Assert.Contains("else if (ctrl is SkillController sc)", upperSrc);
+        Assert.Contains("GetUpperAreaLockSnapshot", upperSrc);
+        Assert.DoesNotContain("p != null && p.InstanceId == card.InstanceId", upperSrc);
+        Assert.Contains("PurgePendingRemovalAndDrainStaleNowOrMain", gameSimSrc);
+        Assert.Contains("uafPendingRemovalDrained", compatSrc);
+        Assert.Contains("uafStaleRemoveExistingEvicted", compatSrc);
+        Assert.Contains("uafGhostGuidEncounterCleaned", compatSrc);
+        Assert.Contains("uafOuterLockRecovered", compatSrc);
+        Assert.Contains("uafEncounterButtonsRecovered", compatSrc);
+        Assert.Contains("uafCardPoseHealed", compatSrc);
+        Assert.Contains("uafTweenDriftGuarded", compatSrc);
+
+        // R11（#520/#528 缩放悬浮卡死 + #532–#538 触发上下跳永久错位）源头根治与全态自愈契约
+        Assert.Contains("UpperAreaTweenAvfxApplyModifierPrefix", upperSrc);
+        Assert.Contains("UpperAreaCardHoverMovePrefix", upperSrc);
+        Assert.Contains("UpperAreaCardResetPositionPostfix", upperSrc);
+        Assert.Contains("UpperAreaItemOnDisablePrefix", upperSrc);
+        Assert.Contains("UpperAreaLockModeLockPrefix", upperSrc);
+        Assert.Contains("UpperAreaLockModeUnlockPostfix", upperSrc);
+        Assert.Contains("MonitorAndHealStuckCardPoseAndZoom", upperSrc);
+        Assert.Contains("DOPunchPosition(tr, offset,", upperSrc);
+
+        // #526 PC 军师野怪胜率徽标与背包提醒模态弹窗防穿透契约
+        string advisorHudPath = Path.Combine(repoRoot, "src", "BazaarLauncher", "Modules", "CombatAdvisorHudModule.cs");
+        string advisorHudSrc = File.ReadAllText(advisorHudPath);
+        Assert.Contains("ReadIsModalOverlayBlockingWorldOverlays", advisorHudSrc);
+        Assert.Contains("pm.IsAnyPopupOpen", advisorHudSrc);
+        Assert.Contains("bm.DialogOpen || bm.IsRecapViewOpen", advisorHudSrc);
+
+        // B015/B022 按钮可见性属性名回归护栏（BoardButtonsManager 真实属性为 Exit/Reroll，严禁回归成不存在的 ExitButton）
+        Assert.DoesNotContain("GetProperty(\"ExitButton\"", pedestalSrc);
+        Assert.Contains("IsBoardButtonsManagerBothButtonsActive", pedestalSrc);
+        Assert.Contains("_w5SkillRevealCompleteField?.SetValue(sc, true)", wave5Src);
+
+        string inspectorPath = Path.Combine(repoRoot, "src", "BazaarLauncher", "GameInspector.cs");
+        Assert.Contains("\"upperAreaLocks\"", File.ReadAllText(inspectorPath));
+
+        // 安卓端同源修复契约校验（若本地双端工作区存在）
+        string androidPatchPath = @".-android\native-hook\bazaar_compat_patches.hpp";
+        if (File.Exists(androidPatchPath))
+        {
+            string androidSrc = File.ReadAllText(androidPatchPath);
+            Assert.Contains("DrainStaleCardsPendingRemovalAndroid", androidSrc);
+            Assert.Contains("SpawnCardsStaleNoSlotDup", androidSrc);
+            Assert.Contains("R6.GhostPortraitInNonEncounter", androidSrc);
+            Assert.Contains("[UpperAreaRootFix][R9c]", androidSrc);
+        }
+    }
 }

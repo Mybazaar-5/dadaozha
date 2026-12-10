@@ -1056,6 +1056,8 @@ public static class CombatSimulator
             }
         }
 
+        List<(PlayerState Owner, CardInstance Card, string AttrName, double PrevValue, double CurValue)>? pendingInitAuraQuestChanges = null;
+
         void RecalculateCombatAuras(bool emitFlyingTriggers = true, bool allowCyclicStep = true)
         {
             auraDirty = false;
@@ -1063,6 +1065,21 @@ public static class CombatSimulator
             bool hasPrevTrackedAuras = prevAuraTargets != null && prevAuraTargets.Count > 0;
             if (!auraTracker.HasAnyCombatAura && !AuraEngine.HasAnyAuraSource(p1, p2) && !AuraEngine.HasAnyAppliedAuraModifiers(p1, p2) && !hasPrevTrackedAuras)
                 return;
+            List<(PlayerState Owner, CardInstance Card, string AttrName, double PrevValue)>? watchedQuestAttrs = null;
+            if (questDispatchDepth < 4 && (p1HasQuests || p2HasQuests))
+            {
+                if (p1HasQuests)
+                    watchedQuestAttrs = AbilityExecutor.CollectWatchedAttributeQuestSnapshots(p1, repo.GameMode.StandardPrices);
+                if (p2HasQuests)
+                {
+                    var p2Watched = AbilityExecutor.CollectWatchedAttributeQuestSnapshots(p2, repo.GameMode.StandardPrices);
+                    if (p2Watched != null)
+                    {
+                        if (watchedQuestAttrs == null) watchedQuestAttrs = p2Watched;
+                        else watchedQuestAttrs.AddRange(p2Watched);
+                    }
+                }
+            }
             auraRecalcDepth++;
             try
             {
@@ -1103,8 +1120,50 @@ public static class CombatSimulator
             {
                 auraRecalcDepth--;
             }
+
+            if (watchedQuestAttrs != null && questDispatchDepth < 4)
+            {
+                for (int wi = 0; wi < watchedQuestAttrs.Count; wi++)
+                {
+                    var (wOwner, wCard, wAttr, wPrev) = watchedQuestAttrs[wi];
+                    if (wCard.IsDestroyed) continue;
+                    double wCur = wCard.GetAttribute(wAttr, repo.GameMode.StandardPrices);
+                    if (Math.Abs(wCur - wPrev) <= 1e-6) continue;
+                    var wCtx = ReferenceEquals(wOwner, p1) ? p1BaseCtx : p2BaseCtx;
+                    if (wCtx == null)
+                    {
+                        pendingInitAuraQuestChanges ??= new List<(PlayerState, CardInstance, string, double, double)>(2);
+                        pendingInitAuraQuestChanges.Add((wOwner, wCard, wAttr, wPrev, wCur));
+                        continue;
+                    }
+                    questDispatchDepth++;
+                    try
+                    {
+                        wCtx.TimeMs = timeMs;
+                        wCtx.LastAttributeChangeDelta = Math.Abs(wCur - wPrev);
+                        AbilityExecutor.TryAdvanceQuests(
+                            "TTriggerOnCardAttributeChanged",
+                            wOwner,
+                            wCard,
+                            wCard,
+                            wOwner,
+                            wAttr,
+                            wPrev,
+                            wCur,
+                            combatType,
+                            "",
+                            wCtx);
+                    }
+                    finally
+                    {
+                        questDispatchDepth--;
+                    }
+                }
+            }
         }
 
+        p1HasQuests = HasAnyQuests(p1);
+        p2HasQuests = HasAnyQuests(p2);
         RefreshCombatAuraDependencyMask();
         int preAuraHp1 = p1.CurrentHealth;
         int preAuraHp2 = p2.CurrentHealth;
@@ -1956,6 +2015,10 @@ public static class CombatSimulator
                 OnQuestCompleted = completedCard =>
                 {
                     triggerIndexDirty = true;
+                    // #29：任务完成可能解锁纯光环奖励（如 Life Conduit / Idol of Decay / Eternal Torch 的 q2 +1 Multicast），
+                    // 即使 OnBoardTopologyChanged 未被外部重算兜底，也即时刷新依赖掩码并重算光环（已有 auraRecalcDepth 防环）
+                    RefreshCombatAuraDependencyMask();
+                    RecalculateCombatAuras();
                     if (questDispatchDepth < 4)
                     {
                         questDispatchDepth++;
@@ -2173,6 +2236,42 @@ public static class CombatSimulator
         ValueAndConditionEvaluator.SetSandstormActive(p1BaseCtx, sandstormActive);
         ValueAndConditionEvaluator.SetSandstormActive(p2BaseCtx, sandstormActive);
 
+        // #29：补派 t=0 初始光环收敛阶段（p1BaseCtx/p2BaseCtx 构造前）缓存的属性阈值 Quest 变动（如开战即达 75+ 的 Life Conduit / Idol of Decay / Eternal Torch）
+        if (pendingInitAuraQuestChanges != null)
+        {
+            var pendingList = pendingInitAuraQuestChanges;
+            pendingInitAuraQuestChanges = null;
+            for (int wi = 0; wi < pendingList.Count; wi++)
+            {
+                var (wOwner, wCard, wAttr, wPrev, wCur) = pendingList[wi];
+                if (wCard.IsDestroyed) continue;
+                var wCtx = ReferenceEquals(wOwner, p1) ? p1BaseCtx : p2BaseCtx;
+                if (wCtx == null || questDispatchDepth >= 4) continue;
+                questDispatchDepth++;
+                try
+                {
+                    wCtx.TimeMs = timeMs;
+                    wCtx.LastAttributeChangeDelta = Math.Abs(wCur - wPrev);
+                    AbilityExecutor.TryAdvanceQuests(
+                        "TTriggerOnCardAttributeChanged",
+                        wOwner,
+                        wCard,
+                        wCard,
+                        wOwner,
+                        wAttr,
+                        wPrev,
+                        wCur,
+                        combatType,
+                        "",
+                        wCtx);
+                }
+                finally
+                {
+                    questDispatchDepth--;
+                }
+            }
+        }
+
         if (CombatMechanicRuntime.ShouldActivate(p1, p2, activeMechDefs, activeInterceptors is { Count: > 0 }))
         {
             EnsureMechanicRuntime();
@@ -2225,8 +2324,197 @@ public static class CombatSimulator
             // 2. TTriggerOnPlayerDied 的 savingCard 严格限缩在 ReferenceEquals(owner, subjectPlayer) 单侧，绝不拦截对手监听卡（如 Artificial Heart）；
             // 3. TTriggerOnBeforeCardDestroyed 将双方变形动作与延迟计数统一合并到全局末尾，避免一侧提前变形离场截断跨阵营亡语。
             bool executeAllImmediate = eventType is "TTriggerOnPlayerDied" or "TTriggerOnBeforeCardDestroyed";
-            // 第一层开战初始化（t=0）与沙暴启动（3 张卡）保持同步执行（跨阵营按全局 PriorityRank 排定），其诱发的二级非 Immediate 被动正常进入次帧队列
+            // 第一层开战初始化（t=0）与沙暴启动（3 张卡）保持同步执行（跨阵营按全局 PriorityRank 排定），其诱发的二级非 Immediate 被动正常进入次帧队列；
+            // 同时支持动态重索引（#28：如全息投影仪 Hologram Projector 开战变形为冰片 Icicle、实验车库/核心涌流开战附魔出带 TTriggerOnFightStarted 的附魔、
+            // 或开战衍生带开战触发的新卡时，按严格优先级 + 从左到右顺序动态补触新增的开战能力）。
             bool isSyncRootEvent = eventType is "TTriggerOnFightStarted" or "TTriggerOnSandstorm";
+            if (isSyncRootEvent)
+            {
+                const int MaxSyncRootExecs = 128;
+                bool p1FirstSync = IsP1FirstForTick(seed, timeMs);
+                var executedSyncAbilities = new List<(CardInstance Card, AbilityDefinition Ability)>(16);
+                List<(PlayerState Owner, CardInstance Card, AbilityDefinition Ability, RuleExecutionContext Ctx, bool ReevaluatePrerequisites)>? syncDeferredCounters = null;
+                bool ranAnySync = false;
+
+                bool HasExecutedSync(CardInstance c, AbilityDefinition a)
+                {
+                    for (int k = 0; k < executedSyncAbilities.Count; k++)
+                    {
+                        if (ReferenceEquals(executedSyncAbilities[k].Card, c) && ReferenceEquals(executedSyncAbilities[k].Ability, a))
+                            return true;
+                    }
+                    return false;
+                }
+
+                bool TryPickNextSyncEntry(
+                    List<IndexedAbility>? curP1,
+                    List<IndexedAbility>? curP2,
+                    out PlayerState pickedOwner,
+                    out CardInstance pickedCard,
+                    out AbilityDefinition pickedAb,
+                    out RuleExecutionContext pickedCtx,
+                    out SelfCounterAbilityKind pickedCounterKind)
+                {
+                    pickedOwner = null!;
+                    pickedCard = null!;
+                    pickedAb = null!;
+                    pickedCtx = null!;
+                    pickedCounterKind = SelfCounterAbilityKind.None;
+
+                    bool TryCandidate(IndexedAbility entry, PlayerState owner, RuleExecutionContext baseCtx,
+                        out PlayerState o, out CardInstance c, out AbilityDefinition a, out RuleExecutionContext ctx, out SelfCounterAbilityKind ck)
+                    {
+                        o = owner;
+                        c = entry.Card;
+                        a = entry.Ability;
+                        ctx = null!;
+                        ck = SelfCounterAbilityKind.None;
+                        if (c.IsDestroyed || c.IsDisabled) return false;
+                        if (HasExecutedSync(c, a)) return false;
+
+                        var abCtx = baseCtx.WithCards(c, sourceCard, targetCard);
+                        ValueAndConditionEvaluator.SetSandstormActive(abCtx, sandstormActive);
+                        var kind = SelfCounterAbilityClassifier.Classify(c, a, eventType, isCombat: true);
+                        if (kind == SelfCounterAbilityKind.ConditionalPostReset)
+                        {
+                            if (!AbilityExecutor.MatchesTrigger(a.Trigger, eventType, c, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", abCtx))
+                                return false;
+                            ctx = abCtx;
+                            ck = kind;
+                            return true;
+                        }
+                        if (!ValueAndConditionEvaluator.EvaluatePrerequisites(a.Prerequisites, abCtx))
+                            return false;
+                        if (!AbilityExecutor.MatchesTrigger(a.Trigger, eventType, c, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", abCtx))
+                            return false;
+                        ctx = abCtx;
+                        ck = kind;
+                        return true;
+                    }
+
+                    int i1 = 0, n1 = curP1?.Count ?? 0;
+                    int i2 = 0, n2 = curP2?.Count ?? 0;
+                    while (i1 < n1 || i2 < n2)
+                    {
+                        int r1 = i1 < n1 ? GetAbilityPriorityRank(curP1![i1].Ability.Priority) : int.MaxValue;
+                        int r2 = i2 < n2 ? GetAbilityPriorityRank(curP2![i2].Ability.Priority) : int.MaxValue;
+                        int curRank = r1 < r2 ? r1 : r2;
+                        if (p1FirstSync)
+                        {
+                            while (i1 < n1 && GetAbilityPriorityRank(curP1![i1].Ability.Priority) == curRank)
+                            {
+                                if (TryCandidate(curP1[i1++], p1, p1BaseCtx, out pickedOwner, out pickedCard, out pickedAb, out pickedCtx, out pickedCounterKind))
+                                    return true;
+                            }
+                            while (i2 < n2 && GetAbilityPriorityRank(curP2![i2].Ability.Priority) == curRank)
+                            {
+                                if (TryCandidate(curP2[i2++], p2, p2BaseCtx, out pickedOwner, out pickedCard, out pickedAb, out pickedCtx, out pickedCounterKind))
+                                    return true;
+                            }
+                        }
+                        else
+                        {
+                            while (i2 < n2 && GetAbilityPriorityRank(curP2![i2].Ability.Priority) == curRank)
+                            {
+                                if (TryCandidate(curP2[i2++], p2, p2BaseCtx, out pickedOwner, out pickedCard, out pickedAb, out pickedCtx, out pickedCounterKind))
+                                    return true;
+                            }
+                            while (i1 < n1 && GetAbilityPriorityRank(curP1![i1].Ability.Priority) == curRank)
+                            {
+                                if (TryCandidate(curP1[i1++], p1, p1BaseCtx, out pickedOwner, out pickedCard, out pickedAb, out pickedCtx, out pickedCounterKind))
+                                    return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+
+                for (int syncStep = 0; syncStep < MaxSyncRootExecs; syncStep++)
+                {
+                    FlushDirtyAurasIfNeeded();
+                    EnsureTriggerIndex();
+                    p1TriggerIndex.TryGetValue(eventType, out var curP1List);
+                    p2TriggerIndex.TryGetValue(eventType, out var curP2List);
+                    if (!TryPickNextSyncEntry(curP1List, curP2List, out var syncOwner, out var syncCard, out var syncAb, out var syncCtx, out var syncCounterKind))
+                        break;
+
+                    executedSyncAbilities.Add((syncCard, syncAb));
+
+                    if (syncCounterKind == SelfCounterAbilityKind.ConditionalPostReset)
+                    {
+                        syncDeferredCounters ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
+                        syncDeferredCounters.Add((syncOwner, syncCard, syncAb, syncCtx, true));
+                        continue;
+                    }
+                    if (syncCounterKind == SelfCounterAbilityKind.LimiterIncrement)
+                    {
+                        syncDeferredCounters ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
+                        syncDeferredCounters.Add((syncOwner, syncCard, syncAb, syncCtx, false));
+                        continue;
+                    }
+
+                    var prevAb = activeExec.AbilityId;
+                    var prevAbObj = activeExec.Ability;
+                    var prevTrigSrc = activeExec.TriggerSourceCardInstanceId;
+                    bool prevInCardFired = activeExec.InCardFiredExecution;
+                    activeExec.AbilityId = syncAb.Id;
+                    activeExec.Ability = syncAb;
+                    activeExec.TriggerSourceCardInstanceId = (sourceCard ?? targetCard)?.InstanceId;
+                    activeExec.InCardFiredExecution = false;
+                    try
+                    {
+                        AbilityExecutor.ExecuteAction(syncAb.Action, syncCard, syncCtx);
+                        ranAnySync = true;
+                    }
+                    finally
+                    {
+                        activeExec.AbilityId = prevAb;
+                        activeExec.Ability = prevAbObj;
+                        activeExec.TriggerSourceCardInstanceId = prevTrigSrc;
+                        activeExec.InCardFiredExecution = prevInCardFired;
+                    }
+                    SyncEnragedState(p1);
+                    SyncEnragedState(p2);
+                    RecalculateCombatAurasIfDynamic();
+                    ClampSideAmmo(p1);
+                    ClampSideAmmo(p2);
+                }
+
+                if (syncDeferredCounters != null)
+                {
+                    for (int i = 0; i < syncDeferredCounters.Count; i++)
+                    {
+                        var (_, card, ab, abCtx, reevaluatePrereqs) = syncDeferredCounters[i];
+                        if (card.IsDestroyed || card.IsDisabled) continue;
+                        if (reevaluatePrereqs && !ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                            continue;
+                        var prevAb = activeExec.AbilityId;
+                        var prevAbObj = activeExec.Ability;
+                        var prevTrigSrc = activeExec.TriggerSourceCardInstanceId;
+                        activeExec.AbilityId = ab.Id;
+                        activeExec.Ability = ab;
+                        activeExec.TriggerSourceCardInstanceId = (sourceCard ?? targetCard)?.InstanceId;
+                        try
+                        {
+                            AbilityExecutor.ExecuteAction(ab.Action, card, abCtx);
+                        }
+                        finally
+                        {
+                            activeExec.AbilityId = prevAb;
+                            activeExec.Ability = prevAbObj;
+                            activeExec.TriggerSourceCardInstanceId = prevTrigSrc;
+                        }
+                    }
+                }
+
+                if (ranAnySync)
+                {
+                    RecalculateCombatAurasIfDynamic();
+                    ClampSideAmmo(p1);
+                    ClampSideAmmo(p2);
+                }
+                return;
+            }
             bool enforceSingleSaveStop = eventType == "TTriggerOnPlayerDied"
                 && subjectPlayer != null
                 && !subjectPlayer.IsAlive;

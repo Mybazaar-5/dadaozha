@@ -77,7 +77,8 @@ git commit -m "release(v<X.Y.Z>): <简明中文发布摘要>"
 
 ## 阶段 5：同步 GitHub 公开仓并发布 Release
 
-1. 在临时目录编写包含 **Steam 官方测试服（PTR 分支）前置声明** 的发版说明文件 `release_notes_v<X.Y.Z>.md`。
+1. **发版前必检公开仓 `dist/github-public-repo/README.md`**：核对核心亮点、版本架构折叠块（如 `V15.9`）、自动化测试总数、QQ 交流群链接及捐赠致谢墙是否为当前最新状态，严禁沿用旧版本过时文案；
+2. 在临时目录编写包含 **Steam 官方测试服（PTR 分支）前置声明** 与 **💖 捐赠致谢墙** 的发版说明文件 `release_notes_v<X.Y.Z>.md`。
 2. 执行官方脱敏同步与发布脚本：
 
 ```powershell
@@ -160,9 +161,9 @@ python .agents/skills/bazaar-release-pipeline/scripts/deploy_remote.py --tag v<X
 ```
 
 执行规则：
-1. **目录与命名约定**：使用本地硬链接临时改名后上传（零磁盘复制、不污染原产物）：
-   - **PC 端**（放 `pcDirFid/v<X.Y.Z>/`，仅传完整包）：`大巴扎-PC完整版-v<X.Y.Z>（单机+联机免环境）.zip`（对应 `TheBazaar-SelfHosted-Full-v<X.Y.Z>.zip`）；
-   - **安卓端轻量化壳包**（放 `androidDirFid/v<X.Y.Z>/`，仅传 `arm64` 手机版）：`大巴扎-安卓轻量版Lite-v<X.Y.Z>（推荐）.apk`（约 130 MB；**不再单独下发 1.7 GB 完整大包**，亦不传模拟器版）；
+1. **目录与命名约定（全线统一精简「大盗扎」命名）**：使用本地硬链接临时改名后上传（零磁盘复制、不污染原产物）：
+   - **PC 端**（放 `pcDirFid/v<X.Y.Z>/`，仅传完整包）：`大盗扎-win版-v<X.Y.Z>.zip`（对应 `TheBazaar-SelfHosted-Full-v<X.Y.Z>.zip`）；
+   - **安卓端轻量化壳包**（放 `androidDirFid/v<X.Y.Z>/`，仅传 `arm64` 手机版）：`大盗扎-安卓-v<X.Y.Z>.apk`（约 130 MB；**不再单独下发 1.7 GB 完整大包**，亦不传模拟器版，文件名不加「轻量版Lite」或「推荐」）；
    - **安卓基础资源包**（直放 `androidDirFid/` 顶层便于所有版本共用）：`大盗扎基础资源包_v<底包号>.bzpack`（**除非官方底包换代导致 `.bzpack` 有更新，日常发版一律不再重复上传**）。
 2. **使用说明与动态永久分享复核**：若目录结构、底包版本或使用方式有变，将旧版 `必看-使用说明.txt` 移入归档后上传新版至 `rootFid` 并刷新 `guideFileFid`；上传完毕清理本地硬链接暂存目录，沿用配置中的唯一永久分享链接（夸克文件夹分享自动实时同步新版本，无需重新创建分享），并在最终汇报中附上分享链接（私密链接附提取码）。
 

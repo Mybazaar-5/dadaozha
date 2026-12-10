@@ -2983,14 +2983,25 @@ public sealed class ShopEngine
         }
 
         // 2. 仅当确为对应类型商店且池空时按商品类型回退（物品商回退物品池、技能商回退技能池，绝不向技能商或事件遭遇塞入物品！）
+        //    B024 根治：当 Mittel / Ande / Pol / Barkun / Quixel / Midsworth 或标签专卖商触发兜底时，
+        //    必须先严格保留原商人的 ConstraintSize 与标签约束（本英雄 -> 跨职业同尺寸），严禁中型商店兜底直接乱发小型物品；
+        //    仅当所有保留约束层级均为空时才逐级放宽并输出明确告警日志。
         if (dealtList.Count == 0 && isMerchant && goodsKind is MerchantGoodsKind.Item or MerchantGoodsKind.None)
         {
+            var fallbackConstraints = ExtractMerchantFallbackConstraints(spawnContext, ctx);
+            Console.WriteLine(
+                $"[ShopEngine][WARN] 商人主查询返回 0 件商品，进入约束保留兜底：encounter={encounterTemplateId} ({poolTpl?.InternalName ?? coreTpl?.InternalName ?? "?"}), " +
+                $"hero={hero}, day={day}, isReroll={isReroll}, sizes=[{(fallbackConstraints.AllowedSizes != null ? string.Join(",", fallbackConstraints.AllowedSizes) : "any")}], " +
+                $"tags=[{(fallbackConstraints.AllowedTags != null ? string.Join(",", fallbackConstraints.AllowedTags) : "")}{(fallbackConstraints.AllowedHiddenTags != null ? (fallbackConstraints.AllowedTags != null ? "|" : "") + string.Join(",", fallbackConstraints.AllowedHiddenTags) : "")}], " +
+                $"zhFilter={_pool.ZhTranslationLoaded}, whitelist={_pool.WhitelistEnabled}");
+
             void RunHeroShopFallbackPass(
                 IReadOnlySet<string>? excludedIds,
                 int countToRoll,
-                IReadOnlyDictionary<string, CardTier>? ownedMaxTiersOverride)
+                IReadOnlyDictionary<string, CardTier>? ownedMaxTiersOverride,
+                Func<CardPool.CardTemplate, bool>? constraintFilter = null)
             {
-                var fallback = _pool.RollShopItems(hero, day, countToRoll, _chances, ownedMaxTiersOverride, archetypeResolver, rulesForSpawn, shelfRng, excludedIds);
+                var fallback = _pool.RollShopItems(hero, day, countToRoll, _chances, ownedMaxTiersOverride, archetypeResolver, rulesForSpawn, shelfRng, excludedIds, constraintFilter);
                 foreach (var (tpl, tierStr) in fallback)
                 {
                     if (isPaidContext && IsZeroBuyPriceOrFreePackage(tpl, _repo.GetCard(tpl.Id), tierStr))
@@ -3007,46 +3018,12 @@ public sealed class ShopEngine
                 }
             }
 
-            RunHeroShopFallbackPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null, 3, effectiveOwnedMaxTiers);
-            if (useVisitRerollDedup)
+            void RunCrossHeroItemFallbackPass(Func<CardPool.CardTemplate, bool>? constraintFilter)
             {
-                bool hasOlderRounds = previousShelfTemplateIds != null
-                    && _run.CurrentEncounterSeenTemplateIds.Count > previousShelfTemplateIds.Count;
-                if (isMultiRerollShop)
-                {
-                    if ((dealtList.Count == 0 || (dealtList.Count < 3 && usedWidth < MaxShelfSlotWidth)) && hasOlderRounds)
-                    {
-                        didCycleReset = true;
-                        RunHeroShopFallbackPass(previousShelfTemplateIds, Math.Max(1, 3 - dealtList.Count), effectiveOwnedMaxTiers);
-                    }
-                    if (dealtList.Count == 0)
-                    {
-                        didCycleReset = true;
-                        RunHeroShopFallbackPass(null, 3, effectiveOwnedMaxTiers);
-                    }
-                }
-                else if (dealtList.Count == 0)
-                {
-                    if (hasOlderRounds)
-                        RunHeroShopFallbackPass(previousShelfTemplateIds, 3, effectiveOwnedMaxTiers);
-                    if (dealtList.Count == 0)
-                        RunHeroShopFallbackPass(null, 3, effectiveOwnedMaxTiers);
-                }
-            }
-
-            // #238 防空商店终极兜底：若高天/无尽模式下本英雄物品池全部被已有满阶限制或轮询过滤掏空，
-            // 依次放宽 ownedMaxTiers 与跨职业可玩物品池，杜绝进入/刷新物品商出现 0 件商品的空货架。
-            if (dealtList.Count == 0 && effectiveOwnedMaxTiers != null)
-            {
-                didCycleReset = true;
-                RunHeroShopFallbackPass(null, 3, ownedMaxTiersOverride: null);
-            }
-            if (dealtList.Count == 0)
-            {
-                didCycleReset = true;
                 var crossItems = _pool.OfType("Item")
                     .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
                              && !usedTemplateIds.Contains(t.Id)
+                             && (constraintFilter == null || constraintFilter(t))
                              && t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)))
                     .ToList();
                 int attempts = 0;
@@ -3068,6 +3045,81 @@ public sealed class ShopEngine
                     dealtList.Add(entry);
                     usedWidth += slotWidth;
                 }
+            }
+
+            void RunTieredHeroFallbackWithDedup(Func<CardPool.CardTemplate, bool>? constraintFilter)
+            {
+                RunHeroShopFallbackPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null, 3, effectiveOwnedMaxTiers, constraintFilter);
+                if (useVisitRerollDedup)
+                {
+                    bool hasOlderRounds = previousShelfTemplateIds != null
+                        && _run.CurrentEncounterSeenTemplateIds.Count > previousShelfTemplateIds.Count;
+                    if (isMultiRerollShop)
+                    {
+                        if ((dealtList.Count == 0 || (dealtList.Count < 3 && usedWidth < MaxShelfSlotWidth)) && hasOlderRounds)
+                        {
+                            didCycleReset = true;
+                            RunHeroShopFallbackPass(previousShelfTemplateIds, Math.Max(1, 3 - dealtList.Count), effectiveOwnedMaxTiers, constraintFilter);
+                        }
+                        if (dealtList.Count == 0)
+                        {
+                            didCycleReset = true;
+                            RunHeroShopFallbackPass(null, 3, effectiveOwnedMaxTiers, constraintFilter);
+                        }
+                    }
+                    else if (dealtList.Count == 0)
+                    {
+                        if (hasOlderRounds)
+                            RunHeroShopFallbackPass(previousShelfTemplateIds, 3, effectiveOwnedMaxTiers, constraintFilter);
+                        if (dealtList.Count == 0)
+                            RunHeroShopFallbackPass(null, 3, effectiveOwnedMaxTiers, constraintFilter);
+                    }
+                }
+                if (dealtList.Count == 0 && effectiveOwnedMaxTiers != null)
+                {
+                    didCycleReset = true;
+                    RunHeroShopFallbackPass(null, 3, ownedMaxTiersOverride: null, constraintFilter);
+                }
+            }
+
+            // 第 1 级：完整保留原商人的尺寸 + 标签约束（本英雄 -> 跨职业同约束）
+            if (fallbackConstraints.HasAnyConstraint)
+            {
+                RunTieredHeroFallbackWithDedup(fallbackConstraints.MatchesAll);
+                if (dealtList.Count == 0)
+                {
+                    didCycleReset = true;
+                    RunCrossHeroItemFallbackPass(fallbackConstraints.MatchesAll);
+                }
+            }
+
+            // 第 2 级：若同时带尺寸与标签约束仍为空，优先保留尺寸约束（绝不让 Mittel/Pol/Ande 等尺寸商人优先破尺寸）
+            if (dealtList.Count == 0 && fallbackConstraints.HasSizeConstraint && fallbackConstraints.HasTagConstraint)
+            {
+                Console.WriteLine(
+                    $"[ShopEngine][WARN] 商人尺寸+标签联合兜底为空，放宽标签并继续严守尺寸约束：encounter={encounterTemplateId}, sizes=[{string.Join(",", fallbackConstraints.AllowedSizes!)}]");
+                RunTieredHeroFallbackWithDedup(fallbackConstraints.MatchesSize);
+                if (dealtList.Count == 0)
+                {
+                    didCycleReset = true;
+                    RunCrossHeroItemFallbackPass(fallbackConstraints.MatchesSize);
+                }
+            }
+
+            // 第 3 级：终极防空兜底（常规无约束商人直接走此层；带约束商人仅在全英雄池均无合法尺寸/标签商品时才放宽并告警）
+            if (dealtList.Count == 0)
+            {
+                if (fallbackConstraints.HasAnyConstraint)
+                {
+                    Console.WriteLine(
+                        $"[ShopEngine][WARN] 商人保留约束兜底后货架仍为空，降级放宽全部尺寸/标签约束以防空商店：encounter={encounterTemplateId} ({poolTpl?.InternalName ?? coreTpl?.InternalName ?? "?"}), hero={hero}, day={day}");
+                }
+                RunTieredHeroFallbackWithDedup(constraintFilter: null);
+            }
+            if (dealtList.Count == 0)
+            {
+                didCycleReset = true;
+                RunCrossHeroItemFallbackPass(constraintFilter: null);
             }
         }
         else if (dealtList.Count == 0 && isMerchant && goodsKind == MerchantGoodsKind.Skill)
@@ -5561,6 +5613,186 @@ public sealed class ShopEngine
         ISet<string>? bannedIds = null,
         Random? rngOverride = null)
         => OfficialDaySchedule.SelectDayMonsters(day, count, _pool, _repo, rngOverride ?? Rng.Main, visitedTodayIds, bannedIds);
+
+    private sealed class MerchantFallbackConstraints
+    {
+        public static readonly MerchantFallbackConstraints Empty = new(null, null, null);
+
+        public HashSet<string>? AllowedSizes { get; }
+        public HashSet<string>? AllowedTags { get; }
+        public HashSet<string>? AllowedHiddenTags { get; }
+
+        public bool HasSizeConstraint => AllowedSizes is { Count: > 0 };
+        public bool HasTagConstraint => AllowedTags is { Count: > 0 } || AllowedHiddenTags is { Count: > 0 };
+        public bool HasAnyConstraint => HasSizeConstraint || HasTagConstraint;
+
+        public MerchantFallbackConstraints(
+            HashSet<string>? allowedSizes,
+            HashSet<string>? allowedTags,
+            HashSet<string>? allowedHiddenTags)
+        {
+            AllowedSizes = allowedSizes is { Count: > 0 } ? allowedSizes : null;
+            AllowedTags = allowedTags is { Count: > 0 } ? allowedTags : null;
+            AllowedHiddenTags = allowedHiddenTags is { Count: > 0 } ? allowedHiddenTags : null;
+        }
+
+        public bool MatchesSize(CardPool.CardTemplate tpl)
+            => AllowedSizes == null || AllowedSizes.Contains(tpl.Size);
+
+        public bool MatchesTags(CardPool.CardTemplate tpl)
+        {
+            if (!HasTagConstraint) return true;
+            if (AllowedTags != null && tpl.Tags.Any(t => AllowedTags.Contains(t)))
+                return true;
+            if (AllowedHiddenTags != null && tpl.HiddenTags.Any(ht => AllowedHiddenTags.Contains(ht)))
+                return true;
+            return false;
+        }
+
+        public bool MatchesAll(CardPool.CardTemplate tpl)
+            => MatchesSize(tpl) && MatchesTags(tpl);
+    }
+
+    private static MerchantFallbackConstraints ExtractMerchantFallbackConstraints(
+        RuleNode? spawnContext,
+        RuleExecutionContext ctx)
+    {
+        if (spawnContext?.Groups is not { Count: > 0 } allGroups)
+            return MerchantFallbackConstraints.Empty;
+
+        var eligibleGroups = allGroups
+            .Where(g => g.Prerequisites == null || ValueAndConditionEvaluator.EvaluatePrerequisites(g.Prerequisites, ctx))
+            .ToList();
+        var targetGroups = eligibleGroups.Count > 0 ? eligibleGroups : allGroups;
+
+        var groupSizesList = new List<HashSet<string>?>();
+        var groupTagsList = new List<HashSet<string>?>();
+        var groupHiddenTagsList = new List<HashSet<string>?>();
+
+        foreach (var grp in targetGroups)
+        {
+            if (grp.Filters == null) continue;
+            foreach (var f in grp.Filters)
+            {
+                if (!string.Equals(f.Type, "TSpawnFilterQuery", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var rootCons = f.GetSingleConstraint(GameDatabaseLoader.JsonOptions);
+                if (rootCons == null) continue;
+
+                var posSizes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var negSizes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var posTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var posHiddenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool hasItemType = false;
+
+                void WalkConstraint(RuleNode? node, bool inverted)
+                {
+                    if (node == null) return;
+                    bool curInv = inverted ^ (node.IsNot == true);
+                    switch (node.Type)
+                    {
+                        case "ConstraintCardType":
+                            if (!curInv && node.Types != null && node.Types.Contains("Item", StringComparer.OrdinalIgnoreCase))
+                                hasItemType = true;
+                            break;
+                        case "ConstraintSize":
+                            if (node.Sizes != null)
+                            {
+                                foreach (var sz in node.Sizes)
+                                {
+                                    if (string.IsNullOrWhiteSpace(sz)) continue;
+                                    if (curInv) negSizes.Add(sz);
+                                    else posSizes.Add(sz);
+                                }
+                            }
+                            break;
+                        case "ConstraintTag":
+                            if (!curInv && node.Tags != null)
+                            {
+                                foreach (var tg in node.Tags)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(tg)) posTags.Add(tg);
+                                }
+                            }
+                            break;
+                        case "ConstraintHiddenTag":
+                            if (!curInv && node.HiddenTags != null)
+                            {
+                                foreach (var ht in node.HiddenTags)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(ht)) posHiddenTags.Add(ht);
+                                }
+                            }
+                            break;
+                        case "ConstraintAnd":
+                        case "ConstraintOr":
+                            foreach (var child in node.GetConstraintList(GameDatabaseLoader.JsonOptions))
+                                WalkConstraint(child, curInv);
+                            break;
+                    }
+                }
+
+                WalkConstraint(rootCons, inverted: false);
+                if (!hasItemType)
+                    continue;
+
+                HashSet<string>? effSizes = null;
+                if (posSizes.Count > 0)
+                {
+                    effSizes = posSizes;
+                }
+                else if (negSizes.Count > 0)
+                {
+                    effSizes = new HashSet<string>(new[] { "Small", "Medium", "Large" }, StringComparer.OrdinalIgnoreCase);
+                    effSizes.ExceptWith(negSizes);
+                }
+
+                groupSizesList.Add(effSizes);
+                groupTagsList.Add(posTags.Count > 0 ? posTags : null);
+                groupHiddenTagsList.Add(posHiddenTags.Count > 0 ? posHiddenTags : null);
+            }
+        }
+
+        if (groupSizesList.Count == 0)
+            return MerchantFallbackConstraints.Empty;
+
+        HashSet<string>? finalSizes = null;
+        if (groupSizesList.All(s => s is { Count: > 0 }))
+        {
+            finalSizes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var s in groupSizesList)
+                finalSizes.UnionWith(s!);
+        }
+
+        HashSet<string>? finalTags = null;
+        HashSet<string>? finalHiddenTags = null;
+        bool everyGroupHasTagOrHiddenTag = true;
+        for (int i = 0; i < groupTagsList.Count; i++)
+        {
+            if (groupTagsList[i] == null && groupHiddenTagsList[i] == null)
+            {
+                everyGroupHasTagOrHiddenTag = false;
+                break;
+            }
+        }
+        if (everyGroupHasTagOrHiddenTag)
+        {
+            foreach (var t in groupTagsList)
+            {
+                if (t == null) continue;
+                finalTags ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                finalTags.UnionWith(t);
+            }
+            foreach (var ht in groupHiddenTagsList)
+            {
+                if (ht == null) continue;
+                finalHiddenTags ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                finalHiddenTags.UnionWith(ht);
+            }
+        }
+
+        return new MerchantFallbackConstraints(finalSizes, finalTags, finalHiddenTags);
+    }
 
     public enum MerchantGoodsKind
     {

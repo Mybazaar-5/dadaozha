@@ -913,6 +913,8 @@ public static class SpawnQueryEngine
             foreach (var owned in ctx.SelfPlayer.EnumerateAllOwnedCards())
             {
                 if (owned.IsDestroyed || !owned.CanUpgrade()) continue;
+                // B022：海克斯虚拟技能载体（sys_hextech:*）不参与任何升阶抽取（如 Grandmaster 技能升级事件）
+                if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(owned.Template.Id, out _)) continue;
                 if (!string.IsNullOrEmpty(upgradeFilter.CardType) &&
                     !string.Equals(owned.Template.Type, upgradeFilter.CardType, StringComparison.OrdinalIgnoreCase))
                     continue;

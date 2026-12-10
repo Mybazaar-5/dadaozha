@@ -22,6 +22,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Resources\brand_icon.png" LogicalName="BazaarHub.Resources.brand_icon.png" />
     <EmbeddedResource Include="Resources\app.ico" LogicalName="BazaarHub.Resources.app.ico" />
+    <EmbeddedResource Include="..\..\docs\assets\sponsor_qr.png" Link="Resources\sponsor_qr.png" LogicalName="BazaarHub.Resources.sponsor_qr.png" />
   </ItemGroup>
 
 </Project>

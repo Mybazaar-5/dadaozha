@@ -41,6 +41,7 @@ internal static class CombatPatch
     private static volatile bool _replayExitRequested;
     private static int _replaySpawnGeneration;
     private static int _replaySpawningCount;
+    private static float _replaySpawnStartedAt = -1f;
     private static float _replayEnteredAt;
     private static FieldInfo _replayExitRequestedField;
     private static Type _endBattleDialogType;
@@ -411,6 +412,7 @@ internal static class CombatPatch
         _needsPostCombatVfxCleanup = false;
         Interlocked.Increment(ref _replaySpawnGeneration);
         Interlocked.Exchange(ref _replaySpawningCount, 0);
+        _replaySpawnStartedAt = -1f;
         _lastLiveCombatWinner = null;
         _lastLiveCombatMessageId = null;
         _lastLiveCombatWasPvp = false;
@@ -1487,8 +1489,21 @@ internal static class CombatPatch
 
     // ── 5. ReplayState 自动退出回放、重生竞态守卫 (P1-02) 与胜负横幅复位 (P2-04) ──
 
-    /// <summary>供外部查询当前是否正处于 ReplayState.SpawnCombatCards 异步重生窗口。</summary>
-    internal static bool IsReplaySpawningCombatCards => Volatile.Read(ref _replaySpawningCount) > 0;
+    /// <summary>供外部查询当前是否正处于 ReplayState.SpawnCombatCards 异步重生窗口（带 10s 超时自愈，防止异常挂起永久封死 Replay/Recap 按钮）。</summary>
+    internal static bool IsReplaySpawningCombatCards
+    {
+        get
+        {
+            if (Volatile.Read(ref _replaySpawningCount) <= 0) return false;
+            if (_replaySpawnStartedAt > 0f && (Time.realtimeSinceStartup - _replaySpawnStartedAt) > 10f)
+            {
+                Interlocked.Exchange(ref _replaySpawningCount, 0);
+                _replaySpawnStartedAt = -1f;
+                return false;
+            }
+            return true;
+        }
+    }
 
     private static void PatchReplayAutoExit(SafeHarmonyPatcher patcher)
     {
@@ -1584,6 +1599,8 @@ internal static class CombatPatch
             _needsPostCombatVfxCleanup = true;
             _replayEnteredAt = Time.realtimeSinceStartup;
             Interlocked.Increment(ref _replaySpawnGeneration);
+            Interlocked.Exchange(ref _replaySpawningCount, 0);
+            _replaySpawnStartedAt = -1f;
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:L1163", diagEx); }
     }
@@ -1628,6 +1645,7 @@ internal static class CombatPatch
             int gen = Volatile.Read(ref _replaySpawnGeneration);
             if (gen <= 0) gen = 1;
             Interlocked.Increment(ref _replaySpawningCount);
+            _replaySpawnStartedAt = Time.realtimeSinceStartup;
             __state = gen;
             return true;
         }
@@ -1644,9 +1662,11 @@ internal static class CombatPatch
 
         if (__result == null || __result.IsCompleted)
         {
-            if (Interlocked.Decrement(ref _replaySpawningCount) < 0)
+            int rem = Interlocked.Decrement(ref _replaySpawningCount);
+            if (rem <= 0)
             {
-                Interlocked.Exchange(ref _replaySpawningCount, 0);
+                if (rem < 0) Interlocked.Exchange(ref _replaySpawningCount, 0);
+                _replaySpawnStartedAt = -1f;
             }
             if (ShouldAbortReplaySpawn(__instance) || Volatile.Read(ref _replaySpawnGeneration) != __state)
             {
@@ -1666,9 +1686,11 @@ internal static class CombatPatch
         }
         finally
         {
-            if (Interlocked.Decrement(ref _replaySpawningCount) < 0)
+            int rem = Interlocked.Decrement(ref _replaySpawningCount);
+            if (rem <= 0)
             {
-                Interlocked.Exchange(ref _replaySpawningCount, 0);
+                if (rem < 0) Interlocked.Exchange(ref _replaySpawningCount, 0);
+                _replaySpawnStartedAt = -1f;
             }
 
             if (ShouldAbortReplaySpawn(replayInstance) || Volatile.Read(ref _replaySpawnGeneration) != expectedGen)

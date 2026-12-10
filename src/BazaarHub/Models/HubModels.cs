@@ -43,6 +43,16 @@ public sealed class GameInstallInfo
     /// <summary>核心本体文件是否完整。</summary>
     public bool IsValidGameInstall => Exists && HasGameExecutable && HasManagedDirectory;
 
+    /// <summary>规范化展示的已安装客户端插件版本号（去除四段末尾 .0 与 +metadata）。</summary>
+    public string? DisplayPluginVersion
+    {
+        get
+        {
+            string formatted = SemVerComparer.FormatDisplayVersion(LauncherPluginVersion);
+            return string.IsNullOrWhiteSpace(formatted) ? null : formatted;
+        }
+    }
+
     /// <summary>BepInEx 引导与核心自建服插件是否完整就绪（D7-P1-07：补检 doorstop_config.ini 与 BazaarModSdk.dll）。</summary>
     public bool IsBepInExReady =>
         HasWinhttpProxy &&
@@ -51,6 +61,12 @@ public sealed class GameInstallInfo
         HasBazaarLauncherPlugin &&
         HasBazaarModSdk;
 
+    /// <summary>游戏目录中已安装的 BazaarLauncher.dll 版本是否低于当前 BazaarHub 版本（待同步升级）。</summary>
+    public bool IsPluginOutdated =>
+        IsBepInExReady &&
+        !string.IsNullOrWhiteSpace(LauncherPluginVersion) &&
+        SemVerComparer.IsLessThan(LauncherPluginVersion, LauncherConstants.HubVersion);
+
     public string BuildSummaryText()
     {
         if (!IsValidGameInstall)
@@ -58,12 +74,19 @@ public sealed class GameInstallInfo
             return "未检测到有效的《The Bazaar》游戏目录（缺少 TheBazaar.exe 或 TheBazaar_Data\\Managed）";
         }
 
-        string pluginVer = string.IsNullOrWhiteSpace(LauncherPluginVersion)
+        string? displayVer = DisplayPluginVersion;
+        string pluginVer = string.IsNullOrWhiteSpace(displayVer)
             ? (HasBazaarLauncherPlugin ? "已安装" : "未安装")
-            : $"v{LauncherPluginVersion}";
+            : $"v{displayVer}";
 
         if (IsBepInExReady)
         {
+            if (IsPluginOutdated)
+            {
+                string targetVer = SemVerComparer.FormatDisplayVersion(LauncherConstants.HubVersion);
+                return $"已定位游戏本体 ｜ 游戏内旧版插件（{pluginVer}），启动或同步将自动升级至 v{targetVer}";
+            }
+
             return $"已定位游戏本体 ｜ BepInEx 与插件就绪（BazaarLauncher {pluginVer}）";
         }
 
@@ -167,7 +190,7 @@ public sealed class ServerProbeResult
 /// </summary>
 public static class LauncherConstants
 {
-    private const string FallbackHubVersion = "15.9.7";
+    private const string FallbackHubVersion = "15.9.8";
 
     /// <summary>
     /// 启动器版本号（D7-P1-01：动态读取根级 Directory.Build.props 注入的 AssemblyInformationalVersion）。

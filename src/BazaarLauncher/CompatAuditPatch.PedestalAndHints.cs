@@ -171,6 +171,7 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _bbmToggleRerollMethod;
     private static MethodInfo _bbmEnableExitMethod;
     private static PropertyInfo _bbmExitProp;
+    private static PropertyInfo _bbmRerollProp;
     private static MethodInfo _exitBtnShowMethod;
     private static int _pedestalExitCheckSeq;
     private static int _pedestalExitFallbackShownCount;
@@ -2579,10 +2580,36 @@ internal static partial class CompatAuditPatch
         {
             if (buttonsManager is Component comp && comp.gameObject != null && !comp.gameObject.activeInHierarchy)
                 return false;
-            _bbmExitProp ??= buttonsManager.GetType().GetProperty("ExitButton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var mbType = buttonsManager.GetType();
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _bbmExitProp ??= mbType.GetProperty("Exit", anyInst);
+            _bbmRerollProp ??= mbType.GetProperty("Reroll", anyInst);
             var exitBtn = _bbmExitProp?.GetValue(buttonsManager) as Component;
             if (exitBtn != null && exitBtn.gameObject != null && exitBtn.gameObject.activeInHierarchy)
                 return true;
+            var rerollBtn = _bbmRerollProp?.GetValue(buttonsManager) as Component;
+            if (rerollBtn != null && rerollBtn.gameObject != null && rerollBtn.gameObject.activeInHierarchy)
+                return true;
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsBoardButtonsManagerBothButtonsActive(object buttonsManager)
+    {
+        if (!IsUnityObjectAlive(buttonsManager)) return false;
+        try
+        {
+            if (buttonsManager is Component comp && comp.gameObject != null && !comp.gameObject.activeInHierarchy)
+                return false;
+            var mbType = buttonsManager.GetType();
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _bbmExitProp ??= mbType.GetProperty("Exit", anyInst);
+            _bbmRerollProp ??= mbType.GetProperty("Reroll", anyInst);
+            var exitBtn = _bbmExitProp?.GetValue(buttonsManager) as Component;
+            var rerollBtn = _bbmRerollProp?.GetValue(buttonsManager) as Component;
+            return exitBtn != null && exitBtn.gameObject != null && exitBtn.gameObject.activeInHierarchy
+                && rerollBtn != null && rerollBtn.gameObject != null && rerollBtn.gameObject.activeInHierarchy;
         }
         catch { }
         return false;

@@ -852,6 +852,7 @@ internal static class GameInspector
             result["cloudGuard"] = CloudGuard.GetStats();
             result["compatGuards"] = CompatAuditPatch.PatchedCount;
             result["compatSuppressed"] = CompatAuditPatch.GetSuppressedStats();
+            result["upperAreaLocks"] = CompatAuditPatch.GetUpperAreaLockSnapshot();
             result["timestampUtc"] = DateTime.UtcNow.ToString("O");
         }
 

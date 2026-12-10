@@ -2085,7 +2085,23 @@ public static class AbilityExecutor
                     bool isTemporary = upgradeDuration != DurationTarget.Permanent;
                     // P2-23：按 TActionCardUpgrade.InheritEnchantment（默认 true）分流处理源卡附魔向未附魔目标的继承
                     bool inheritEnchantment = action.InheritEnchantment ?? true;
-                    foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
+                    // B022：排除海克斯虚拟技能载体（sys_hextech:*），防止“随机升级一个技能”把升级名额浪费在海克斯虚拟载体上
+                    List<CardInstance> upgradeTargets;
+                    if (string.Equals(action.Target?.Type, "TTargetCardRandom", StringComparison.Ordinal))
+                    {
+                        var allCandidates = ResolveActionTargets(action.Target, ctx, int.MaxValue);
+                        allCandidates.RemoveAll(c => HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(c.Template.Id, out _));
+                        int limit = targetCount ?? 1;
+                        upgradeTargets = limit > 0 && allCandidates.Count > limit
+                            ? allCandidates.GetRange(0, limit)
+                            : allCandidates;
+                    }
+                    else
+                    {
+                        upgradeTargets = ResolveActionTargets(action.Target, ctx, targetCount);
+                        upgradeTargets.RemoveAll(c => HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(c.Template.Id, out _));
+                    }
+                    foreach (var card in upgradeTargets)
                     {
                         var prevTier = card.Tier;
                         if (!string.IsNullOrEmpty(action.UpgradeToTier))
@@ -3169,6 +3185,72 @@ public static class AbilityExecutor
             ctx.OnQuestCompleted.Invoke(card);
         else
             DispatchDetailed(ctx, "TTriggerOnCardQuestCompleted", ownerPlayer, card, card, ownerPlayer);
+    }
+
+    /// <summary>
+    /// 采集某侧玩家所有未完成且监听 <c>TTriggerOnCardAttributeChanged</c> 的 Quest 属性快照
+    /// （覆盖 Life Conduit 的 RegenApplyAmount、Idol of Decay 的 PoisonApplyAmount、Eternal Torch 的 BurnApplyAmount 及全部同构任务）。
+    /// 无此类任务时返回 null（零分配快路径），供光环重算前后做差值派发。
+    /// </summary>
+    internal static List<(PlayerState Owner, CardInstance Card, string AttrName, double PrevValue)>? CollectWatchedAttributeQuestSnapshots(
+        PlayerState owner,
+        StandardPricesSettings? prices = null)
+    {
+        List<(PlayerState Owner, CardInstance Card, string AttrName, double PrevValue)>? snapshots = null;
+        void ScanList(List<CardInstance> cards)
+        {
+            for (int i = 0; i < cards.Count; i++)
+            {
+                var card = cards[i];
+                if (card.IsDestroyed || card.Template.Quests == null || card.Template.Quests.Count == 0)
+                    continue;
+                for (int qi = 0; qi < card.Template.Quests.Count; qi++)
+                {
+                    var q = card.Template.Quests[qi];
+                    if (IsQuestGroupCompleted(card, q)) continue;
+                    for (int ei = 0; ei < q.Entries.Count; ei++)
+                    {
+                        var entry = q.Entries[ei];
+                        if (card.IsQuestCompleted(entry.AttributeType) || entry.Trigger == null)
+                            continue;
+                        CollectTriggerWatchedAttributes(entry.Trigger, owner, card, prices, ref snapshots);
+                    }
+                }
+            }
+        }
+        ScanList(owner.Hand.Cards);
+        ScanList(owner.Stash.Cards);
+        ScanList(owner.Skills);
+        ScanList(owner.SocketEffects);
+        return snapshots;
+    }
+
+    private static void CollectTriggerWatchedAttributes(
+        RuleNode trigger,
+        PlayerState owner,
+        CardInstance card,
+        StandardPricesSettings? prices,
+        ref List<(PlayerState Owner, CardInstance Card, string AttrName, double PrevValue)>? snapshots)
+    {
+        if (string.Equals(trigger.Type, "TTriggerOr", StringComparison.Ordinal) && trigger.Triggers != null)
+        {
+            for (int i = 0; i < trigger.Triggers.Count; i++)
+                CollectTriggerWatchedAttributes(trigger.Triggers[i], owner, card, prices, ref snapshots);
+            return;
+        }
+        if (!string.Equals(trigger.Type, "TTriggerOnCardAttributeChanged", StringComparison.Ordinal))
+            return;
+        string? attr = trigger.ResolveAttributeChangedFilter(isPlayer: false);
+        if (string.IsNullOrEmpty(attr) || attr.Equals("Flying", StringComparison.OrdinalIgnoreCase))
+            return;
+        snapshots ??= new List<(PlayerState, CardInstance, string, double)>(2);
+        for (int i = 0; i < snapshots.Count; i++)
+        {
+            if (ReferenceEquals(snapshots[i].Card, card)
+                && string.Equals(snapshots[i].AttrName, attr, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        snapshots.Add((owner, card, attr, card.GetAttribute(attr, prices)));
     }
 
     private static bool TryPayCost(RuleNode cost, CardInstance sourceCard, RuleExecutionContext ctx)

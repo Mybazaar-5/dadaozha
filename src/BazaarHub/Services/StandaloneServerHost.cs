@@ -702,6 +702,11 @@ public sealed class StandaloneServerHost : IDisposable
     };
 
     /// <summary>
+    /// 发布包内置健康 zh-CN.bytes 最小体积阈值（完整官库约 800KB+；低于 256KB 视为残缺/占位文件，可由本机缓存补齐）。
+    /// </summary>
+    public const long HealthyBundledZhCnMinBytes = 256 * 1024;
+
+    /// <summary>
     /// 本机原版运行资产自动补齐结果。
     /// </summary>
     public sealed record VanillaAssetProvisionResult(
@@ -710,7 +715,10 @@ public sealed class StandaloneServerHost : IDisposable
         bool ExtractedGameDataDb,
         bool CopiedGameDataZip,
         int CopiedTranslationCount,
-        string Message);
+        string Message,
+        bool HasZhCnTranslation = true,
+        bool UsingNonPtrGameDataFallback = false,
+        string? DiagnosticWarning = null);
 
     /// <summary>
     /// 在拉起本地单机服务端前，自动检测 server\ 与 data\ 是否缺少原版受版权运行资产；
@@ -833,15 +841,20 @@ public sealed class StandaloneServerHost : IDisposable
         bool extractedDb = false;
         bool copiedZip = false;
 
+        string ptrCacheDbPath = Path.Combine(localLowRoot, "ptr", "cache", "GameData.db");
+        string prodCacheDbPath = Path.Combine(localLowRoot, "prod", "cache", "GameData.db");
+        string ptrCacheZipPath = Path.Combine(localLowRoot, "ptr", "cache", "GameData.db.zip");
+        string prodCacheZipPath = Path.Combine(localLowRoot, "prod", "cache", "GameData.db.zip");
+
         var dbCandidates = new List<string>
         {
-            Path.Combine(localLowRoot, "ptr", "cache", "GameData.db"),
-            Path.Combine(localLowRoot, "prod", "cache", "GameData.db")
+            ptrCacheDbPath,
+            prodCacheDbPath
         };
         var zipCandidates = new List<string>
         {
-            Path.Combine(localLowRoot, "ptr", "cache", "GameData.db.zip"),
-            Path.Combine(localLowRoot, "prod", "cache", "GameData.db.zip")
+            ptrCacheZipPath,
+            prodCacheZipPath
         };
         if (!string.IsNullOrWhiteSpace(streamingDir))
         {
@@ -851,9 +864,13 @@ public sealed class StandaloneServerHost : IDisposable
 
         string? foundDb = dbCandidates.FirstOrDefault(IsNonEmptyFile);
         string? foundZip = zipCandidates.FirstOrDefault(IsNonEmptyFile);
+        bool usingNonPtrGameDataFallback = false;
+        string? selectedGameDataSource = null;
 
         if (!string.IsNullOrWhiteSpace(foundDb))
         {
+            selectedGameDataSource = foundDb;
+            usingNonPtrGameDataFallback = !string.Equals(foundDb, ptrCacheDbPath, StringComparison.OrdinalIgnoreCase);
             if (NeedsFileSync(foundDb, targetDbPath))
             {
                 CopyFileAtomically(foundDb, targetDbPath);
@@ -863,6 +880,8 @@ public sealed class StandaloneServerHost : IDisposable
         }
         else if (!string.IsNullOrWhiteSpace(foundZip))
         {
+            selectedGameDataSource = foundZip;
+            usingNonPtrGameDataFallback = !string.Equals(foundZip, ptrCacheZipPath, StringComparison.OrdinalIgnoreCase);
             if (NeedsZipEntryExtract(foundZip, "GameData.db", targetDbPath))
             {
                 if (!TryExtractGameDataDbFromZip(foundZip, targetDbPath))
@@ -948,6 +967,17 @@ public sealed class StandaloneServerHost : IDisposable
         foreach ((string leaf, string srcBytes) in resolvedTransSources)
         {
             string dstBytes = Path.Combine(targetTransDir, leaf);
+
+            // 若发布包已内置健康体积的官方简体中文词库 zh-CN.bytes（>= 256KB），优先原样保全，
+            // 防止本机陈旧/缩小版 prod 缓存或被动态 overlay 污染过的 ptr 缓存反向覆写破坏发布包底库。
+            if (string.Equals(leaf, "zh-CN.bytes", StringComparison.OrdinalIgnoreCase) &&
+                TryGetFileLength(dstBytes, out long existingZhLen) &&
+                existingZhLen >= HealthyBundledZhCnMinBytes)
+            {
+                log?.Invoke($"[内置词库] 检测到发布包已内置健康简体中文词库 {dstBytes}（{existingZhLen:N0} 字节），优先保全不被本机缓存覆写。");
+                continue;
+            }
+
             if (NeedsFileSync(srcBytes, dstBytes))
             {
                 CopyFileAtomically(srcBytes, dstBytes);
@@ -960,10 +990,42 @@ public sealed class StandaloneServerHost : IDisposable
             log?.Invoke($"[自动提取] 已从本机客户端同步 {copiedTranslations} 个原版多语言数据包至 {targetTransDir}。");
         }
 
+        bool hasZhCnTranslation = IsNonEmptyFile(Path.Combine(targetTransDir, "zh-CN.bytes"));
+        var warnings = new List<string>();
+        if (!hasZhCnTranslation)
+        {
+            string zhWarn =
+                "未在本机找到官方中文词库 zh-CN.bytes（Steam 游戏内置 StreamingAssets 不含该文件，仅在启动过官方客户端中文界面后缓存于 LocalLow）。" +
+                "服务端已自动禁用官库中文白名单过滤（仍会加载外挂补缺词典 custom_zh_overlay.json），不会再出现事件或商店全空；" +
+                "如需完整官方中文界面，请先通过 Steam 启动一次官方测试服（PTR）并切换简体中文。";
+            warnings.Add(zhWarn);
+            log?.Invoke($"[警告] {zhWarn}");
+        }
+
+        if (usingNonPtrGameDataFallback && !string.IsNullOrWhiteSpace(selectedGameDataSource))
+        {
+            string dbWarn =
+                $"当前 GameData.db 来自非 PTR 缓存或内置包（{selectedGameDataSource}），未检测到 ptr\\cache\\GameData.db。" +
+                "若本机 Steam 仍停留在正式服（非 PTR 测试分支）或从未启动过 PTR 更新，部分卡牌数值可能与 PTR 有差异；" +
+                "建议在 Steam 右键《The Bazaar》→ 属性 → 测试版 中切换至官方测试服（PTR）分支并更新一次。";
+            warnings.Add(dbWarn);
+            log?.Invoke($"[警告] {dbWarn}");
+        }
+
+        string? combinedWarning = warnings.Count > 0 ? string.Join(" ", warnings) : null;
         string summary = (copiedDlls > 0 || extractedDb || copiedZip || copiedTranslations > 0)
             ? $"已自动补齐本机原版运行资产（DLL={copiedDlls}，GameData.db={(extractedDb ? "已提取" : "已就绪")}，语言包={copiedTranslations}）。"
             : "本地服务端原版运行资产已完整就绪。";
-        return new VanillaAssetProvisionResult(true, copiedDlls, extractedDb, copiedZip, copiedTranslations, summary);
+        return new VanillaAssetProvisionResult(
+            true,
+            copiedDlls,
+            extractedDb,
+            copiedZip,
+            copiedTranslations,
+            summary,
+            HasZhCnTranslation: hasZhCnTranslation,
+            UsingNonPtrGameDataFallback: usingNonPtrGameDataFallback,
+            DiagnosticWarning: combinedWarning);
     }
 
     private static string? ResolveValidGameDirForAssets(string? preferredGameDir)
@@ -992,6 +1054,24 @@ public sealed class StandaloneServerHost : IDisposable
         }
 
         return null;
+    }
+
+    private static bool TryGetFileLength(string path, out long length)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (fi.Exists && fi.Length > 0)
+            {
+                length = fi.Length;
+                return true;
+            }
+        }
+        catch
+        {
+        }
+        length = 0;
+        return false;
     }
 
     private static bool IsNonEmptyFile(string path)

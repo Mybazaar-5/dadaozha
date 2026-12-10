@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using BazaarCore.Data;
 using BazaarCore.Models;
@@ -176,8 +177,121 @@ public static class MonsterPool
     }
 
     /// <summary>
+    /// 官方 GameData.db 中虽标注 SpawningEligibility="Always"、但实为事件/远征独占的非常规 PvE 野怪兜底集合：
+    /// - b988bbe5（Aleppa Tantius）：Stelle 专属单次奇遇 Family Reunion（d0697c4c）独占怪；
+    /// - 2048fa32（Bananniboss）：微型世界远征 Day 10 Hour 4 首领基础卡（与 GuidOnly 远征版 1a3f7d6a 共享同一 MonsterTemplateId）。
+    /// </summary>
+    public static readonly IReadOnlySet<string> KnownEventOrExpeditionExclusiveCombatIds =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "b988bbe5-35cf-445e-bea5-ec54b8daf54a", // Aleppa Tantius (Family Reunion, Stelle-only)
+            "2048fa32-9254-4858-8ec4-ad2815977e0b", // Bananniboss (Tiny World Expedition Boss base card)
+        };
+
+    private static readonly ConditionalWeakTable<CardPool, HashSet<string>> EventOrExpeditionExclusiveCache = new();
+
+    /// <summary>
+    /// 机制层判定某张 <c>CombatEncounter</c> 是否为事件/远征独占怪（严禁进入常规 Hour 3 PvE 三选一与回退野怪池）：
+    /// 1. 命中已知事件/远征独占兜底集合；
+    /// 2. 与任一非 Always 的远征（InternalName 含 Expedition）CombatEncounter 共享同一 MonsterTemplateId；
+    /// 3. 仅被英雄专属（Heroes 非空且不含 Common）EventEncounter 引用、未被任何 Common 通用战斗事件引用。
+    /// 注：显式事件入口（如 Family Reunion）、远征 ReplacementSet、BossRush 等路径使用 requireAlwaysSpawning: false 或按 ID 直发，不受影响。
+    /// </summary>
+    public static bool IsEventOrExpeditionExclusiveCombatEncounter(CardPool.CardTemplate? card, CardPool? pool)
+    {
+        if (card == null || string.IsNullOrWhiteSpace(card.Id))
+            return false;
+        if (KnownEventOrExpeditionExclusiveCombatIds.Contains(card.Id))
+            return true;
+        if (pool == null)
+            return false;
+        var excluded = EventOrExpeditionExclusiveCache.GetValue(pool, BuildEventOrExpeditionExclusiveCombatIds);
+        return excluded.Contains(card.Id);
+    }
+
+    private static HashSet<string> BuildEventOrExpeditionExclusiveCombatIds(CardPool pool)
+    {
+        var excluded = new HashSet<string>(KnownEventOrExpeditionExclusiveCombatIds, StringComparer.OrdinalIgnoreCase);
+
+        // 规则 1：收集所有非 Always 远征 CombatEncounter（如 [Tiny World Expedition] Bananniboss / [Jungle Expedition] *）的 MonsterTemplateId
+        var expeditionMonsterTemplateIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var alwaysCombats = new List<CardPool.CardTemplate>();
+        foreach (var c in pool.OfType("CombatEncounter"))
+        {
+            if (string.Equals(c.SpawningEligibility, "Always", StringComparison.OrdinalIgnoreCase))
+            {
+                alwaysCombats.Add(c);
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(c.MonsterTemplateId) &&
+                !string.IsNullOrWhiteSpace(c.InternalName) &&
+                c.InternalName.Contains("Expedition", StringComparison.OrdinalIgnoreCase))
+            {
+                expeditionMonsterTemplateIds.Add(c.MonsterTemplateId);
+            }
+        }
+
+        if (expeditionMonsterTemplateIds.Count > 0)
+        {
+            foreach (var c in alwaysCombats)
+            {
+                if (!string.IsNullOrWhiteSpace(c.MonsterTemplateId) &&
+                    expeditionMonsterTemplateIds.Contains(c.MonsterTemplateId))
+                {
+                    excluded.Add(c.Id);
+                }
+            }
+        }
+
+        // 规则 2：扫描所有 EventEncounter 的 SelectionContext.SpawnContext.Groups[*].Filters[*].Ids：
+        // 若某张 Always CombatEncounter 仅被非 Common 英雄专属事件（如 Stelle 的 Family Reunion）引用，则视为事件独占怪。
+        var alwaysCombatIdSet = new HashSet<string>(alwaysCombats.Select(c => c.Id), StringComparer.OrdinalIgnoreCase);
+        var commonEventCombatIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var heroOnlyEventCombatIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var ev in pool.OfType("EventEncounter"))
+        {
+            var groups = ev.SelectionContext?.SpawnContext?.Groups;
+            if (groups == null || groups.Count == 0) continue;
+
+            bool isHeroExclusiveEvent = ev.Heroes is { Length: > 0 } &&
+                !ev.Heroes.Any(h => string.Equals(h, "Common", StringComparison.OrdinalIgnoreCase));
+
+            foreach (var grp in groups)
+            {
+                var filters = grp?.Filters;
+                if (filters == null) continue;
+                foreach (var flt in filters)
+                {
+                    var ids = flt?.Ids;
+                    if (ids == null) continue;
+                    foreach (var refId in ids)
+                    {
+                        if (string.IsNullOrWhiteSpace(refId) || !alwaysCombatIdSet.Contains(refId))
+                            continue;
+                        if (isHeroExclusiveEvent)
+                            heroOnlyEventCombatIds.Add(refId);
+                        else
+                            commonEventCombatIds.Add(refId);
+                    }
+                }
+            }
+        }
+
+        foreach (var id in heroOnlyEventCombatIds)
+        {
+            if (!commonEventCombatIds.Contains(id))
+                excluded.Add(id);
+        }
+
+        return excluded;
+    }
+
+    /// <summary>
     /// 判断一张 <c>CombatEncounter</c> 卡牌是否为正式可实战野怪：
-    /// 必须存在于 DB、通过资源白名单校验、非测试/教学/占位名、对应真实 MonsterTemplate 且拥有非空 Hand 盘面及合理 HP（31..9999）。
+    /// 必须存在于 DB、通过资源白名单校验、非测试/教学/占位名、对应真实 MonsterTemplate 且拥有非空 Hand 盘面及合理 HP（31..9999）；
+    /// 当 <paramref name="requireAlwaysSpawning"/> 为 true（常规 Hour 3 PvE 选怪与回退池）时，还必须为 Always 且非事件/远征独占怪。
     /// </summary>
     public static bool IsPlayableCombatEncounter(
         CardPool.CardTemplate? card,
@@ -189,8 +303,13 @@ public static class MonsterPool
             return false;
         if (!string.Equals(card.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase))
             return false;
-        if (requireAlwaysSpawning && !string.Equals(card.SpawningEligibility, "Always", StringComparison.OrdinalIgnoreCase))
-            return false;
+        if (requireAlwaysSpawning)
+        {
+            if (!string.Equals(card.SpawningEligibility, "Always", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (IsEventOrExpeditionExclusiveCombatEncounter(card, pool))
+                return false;
+        }
         if (!pool.IsAssetValid(card.Id))
             return false;
         if (string.IsNullOrWhiteSpace(card.MonsterTemplateId) ||

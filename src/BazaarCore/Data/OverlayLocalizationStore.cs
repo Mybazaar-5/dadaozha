@@ -242,6 +242,28 @@ public sealed class OverlayLocalizationStore : ILocalizationStore
     }
 
     /// <inheritdoc />
+    public int OfficialBaseEntryCount => _officialBase.OfficialBaseEntryCount;
+
+    /// <inheritdoc />
+    public int OverlayEntryCount
+    {
+        get
+        {
+            var snap = _snapshot;
+            return snap.FileOverlay.EntryCount + snap.ModOverlay.EntryCount;
+        }
+    }
+
+    /// <inheritdoc />
+    public bool HasOfficialBaseLoaded => _officialBase.HasOfficialBaseLoaded;
+
+    /// <inheritdoc />
+    public bool IsFileBackedOfficialBase => _officialBase.IsFileBackedOfficialBase;
+
+    /// <inheritdoc />
+    public string? OfficialBaseSourcePath => _officialBase.OfficialBaseSourcePath;
+
+    /// <inheritdoc />
     public string? SourcePath => _officialBase.SourcePath ?? _snapshot.OverlayFilePath;
 
     /// <summary>计算与官方 LocalizationUtility.GetHash 100% 一致的 UTF-8 32 位小写十六进制 MD5 哈希。</summary>

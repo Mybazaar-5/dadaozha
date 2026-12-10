@@ -4375,13 +4375,15 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     {
         Camera cam = GetMainCameraSafe();
         bool storageMoving = ReadIsStorageMoving();
+        bool modalBlocked = ReadIsModalOverlayBlockingWorldOverlays();
 
-        // 1. 左下角 LKI 背包精准提醒（空提示、开背包、进战斗或全屏锁卡查敌时彻底隐藏）
+        // 1. 左下角 LKI 背包精准提醒（空提示、开背包、进战斗、全屏锁卡或任意模态弹窗/Recap/新一天过场时彻底隐藏）
         bool showStash = IsStashDigestFeatureEnabled()
             && !storageOpen
             && !storageMoving
             && !inCombat
             && !tooltipLocked
+            && !modalBlocked
             && _renderedStashHintCount > 0;
 
         if (_stashDigestGo != null)
@@ -4417,12 +4419,13 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }
         }
 
-        // 2. 野怪三选一战前胜率徽标（开背包或全屏长按锁卡查看敌人物品技能时自动隐藏；战后保留冻结结果）
+        // 2. 野怪三选一战前胜率徽标（开背包、全屏锁卡或任意模态弹窗/技能总览/设置/Recap/新一天过场时自动隐藏；关闭后立即恢复）
         var monsters = _latestState?.Monsters;
         bool showMonster = IsMonsterWinRateFeatureEnabled()
             && !storageOpen
             && !storageMoving
             && !tooltipLocked
+            && !modalBlocked
             && monsters != null
             && monsters.Count > 0;
 
@@ -5382,6 +5385,41 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             return _boardMgrStorageMovingProp?.GetValue(bm) is bool b && b;
         }
         catch { return false; }
+    }
+
+    private static bool ReadIsModalOverlayBlockingWorldOverlays()
+    {
+        try
+        {
+            object bmObj = _getBoardMgrInstance != null ? _getBoardMgrInstance() : _boardMgrInstanceProp?.GetValue(null);
+            if (bmObj is BoardManager bm && bm != null && (bm.DialogOpen || bm.IsRecapViewOpen))
+            {
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            var nd = TheBazaar.Data.NewDayTransitionController;
+            if (nd != null && nd.IsActive)
+            {
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            TheBazaar.PopupManager pm = TheBazaar.AppFramework.Services.Get<TheBazaar.PopupManager>();
+            if (pm != null && (pm.IsAnyPopupOpen || pm.IsSettingsOpen))
+            {
+                return true;
+            }
+        }
+        catch { }
+
+        return false;
     }
 
     private static Transform ReadPlayerStashAnchor()

@@ -59,16 +59,16 @@ public static class LobbyMemberRulesSummaryFormatter
 /// </summary>
 public static class HudEdgeDockMath
 {
-    public const float TuckedWidth = 18f;
-    public const float TuckedHeight = 76f;
+    public const float TuckedWidth = 46f;
+    public const float TuckedHeight = 98f;
     public const float TuckedEdgeMargin = 0f;
-    public const float ExpandedEdgeMargin = 6f;
+    public const float ExpandedEdgeMargin = 8f;
     public const float TopSafeMargin = 76f;
     public const float BottomSafeMargin = 52f;
     public const float ShareButtonReserveHeight = 34f;
-    public const float IdleTuckedAlpha = 0.42f;
-    public const float IdleExpandedAlpha = 0.95f;
-    public const float ActiveAlpha = 0.98f;
+    public const float IdleTuckedAlpha = 0.88f;
+    public const float IdleExpandedAlpha = 0.96f;
+    public const float ActiveAlpha = 0.99f;
     public const float AutoTuckIdleSeconds = 6.0f;
     public const float DragStartThresholdPx = 6f;
     public const float PullOutExpandDistance = 42f;
@@ -314,12 +314,12 @@ internal sealed partial class CustomGameplayUI
     private static readonly Color ColRuleActiveTitle = new(0.78f, 1.0f, 0.88f, 1f);
     private static readonly Color ColRuleActiveSub = new(0.56f, 0.95f, 0.74f, 1f);
 
-    private static readonly Color ColRuleVanillaBg = new(0.10f, 0.13f, 0.17f, 0.92f);
-    private static readonly Color ColRuleVanillaHoverBg = new(0.15f, 0.20f, 0.25f, 0.96f);
-    private static readonly Color ColRuleVanillaBorder = new(0.36f, 0.44f, 0.52f, 0.86f);
-    private static readonly Color ColRuleVanillaDot = new(0.50f, 0.58f, 0.66f, 0.90f);
-    private static readonly Color ColRuleVanillaTitle = new(0.80f, 0.86f, 0.90f, 1f);
-    private static readonly Color ColRuleVanillaSub = new(0.64f, 0.70f, 0.76f, 1f);
+    private static readonly Color ColRuleVanillaBg = new(0.11f, 0.12f, 0.18f, 0.95f);
+    private static readonly Color ColRuleVanillaHoverBg = new(0.18f, 0.17f, 0.25f, 0.98f);
+    private static readonly Color ColRuleVanillaBorder = new(0.78f, 0.65f, 0.30f, 0.94f);
+    private static readonly Color ColRuleVanillaDot = new(0.94f, 0.78f, 0.32f, 1.0f);
+    private static readonly Color ColRuleVanillaTitle = new(0.98f, 0.93f, 0.78f, 1f);
+    private static readonly Color ColRuleVanillaSub = new(0.82f, 0.80f, 0.76f, 1f);
 
     // ── HUD 常驻轻量组件（侧边贴边停靠设置浮窗：极窄半露收纳耳标 / 展开规则卡 + 战斗倍速芯片） ──
     private NativeUguiFactory.ButtonHandle _menuRulePillBtn;
@@ -3299,8 +3299,8 @@ internal sealed partial class CustomGameplayUI
             _hudDockAutoTuckIdleEntry = cfg.Bind(
                 "UI",
                 "HudDockAutoTuckIdle",
-                true,
-                "展开侧边浮窗后空闲 6 秒（鼠标未悬停时）自动收纳为极窄半透明贴边耳标，避免遮挡画面。");
+                false,
+                "展开侧边浮窗后空闲 6 秒（鼠标未悬停时）自动收纳为侧边 F8 入口按钮（默认关闭，保持清晰常驻）。");
         }
         catch
         {
@@ -3416,7 +3416,7 @@ internal sealed partial class CustomGameplayUI
         if (BazaarLauncherPlugin.HudDockSide != null) BazaarLauncherPlugin.HudDockSide.Value = "Right";
         if (BazaarLauncherPlugin.HudDockOffsetY != null) BazaarLauncherPlugin.HudDockOffsetY.Value = 60f;
         if (BazaarLauncherPlugin.HudDockInRunCollapsed != null) BazaarLauncherPlugin.HudDockInRunCollapsed.Value = true;
-        if (BazaarLauncherPlugin.HudDockMenuCollapsed != null) BazaarLauncherPlugin.HudDockMenuCollapsed.Value = true;
+        if (BazaarLauncherPlugin.HudDockMenuCollapsed != null) BazaarLauncherPlugin.HudDockMenuCollapsed.Value = false;
         SaveHudDockConfig();
         _menuIdleAutoTucked = false;
         _inRunIdleAutoTucked = false;
@@ -3439,8 +3439,8 @@ internal sealed partial class CustomGameplayUI
         bool nextCollapsed = !IsEffectiveHudDockCollapsed(inRun);
         SetHudDockCollapsed(inRun, nextCollapsed, persist: true);
         SetStatus(nextCollapsed
-            ? "已将侧边浮窗切换为「极窄贴边收纳耳标」（左键点耳标/向内划出可展开，右键亦可快速切换）"
-            : "已展开侧边规则浮窗（拖至左右屏幕边缘或右键可随时贴边收纳）", isError: false);
+            ? "已将侧边浮窗收起为「F8 贴边常驻入口按钮」（左键点击即可展开，右键或拖动可切换停靠边）"
+            : "已展开侧边规则浮窗（点击「收起」或拖至左右屏幕边缘可随时收起为常驻入口按钮）", isError: false);
         RefreshStatusBarUi();
         if (_activeTab == UiTab.Performance)
         {
@@ -3453,7 +3453,7 @@ internal sealed partial class CustomGameplayUI
         if (_btnModalDockToggle == null) return;
         bool inRun = IsActiveHudContextInRun();
         bool collapsed = IsEffectiveHudDockCollapsed(inRun);
-        _btnModalDockToggle.Label.text = collapsed ? "浮窗：已贴边" : "浮窗：已展开";
+        _btnModalDockToggle.Label.text = collapsed ? "浮窗：贴边按钮" : "浮窗：展开卡片";
         NativeUguiFactory.ApplyButtonColors(
             _btnModalDockToggle.Button,
             collapsed ? NativeUguiFactory.ColCustomPillBg : NativeUguiFactory.ColBtnNormal,
@@ -3761,11 +3761,11 @@ internal sealed partial class CustomGameplayUI
 
         if (toggleBtn != null)
         {
-            // 贴边收纳态（18×76 极窄耳标）由整体耳标直接承担点击展开，彻底隐藏多余子按钮、消除窄热区重叠
+            // 贴边收纳态（46×98 清晰 F8 入口按钮）由整体按钮直接承担点击展开，隐藏子按钮避免窄热区重叠
             toggleBtn.Root.SetActive(!collapsed);
             if (!collapsed)
             {
-                toggleBtn.Label.text = dockLeft ? "<贴边" : "贴边>";
+                toggleBtn.Label.text = dockLeft ? "<收起" : "收起>";
                 toggleBtn.Label.fontSize = 10.5f;
                 var tRt = (RectTransform)toggleBtn.Root.transform;
                 tRt.anchorMin = new Vector2(1f, 1f);
@@ -4009,20 +4009,22 @@ internal sealed partial class CustomGameplayUI
                 drt.anchorMin = new Vector2(0.5f, 1f);
                 drt.anchorMax = new Vector2(0.5f, 1f);
                 drt.pivot = new Vector2(0.5f, 0.5f);
-                drt.anchoredPosition = new Vector2(0f, -14f);
-                drt.sizeDelta = new Vector2(6f, 6f);
+                drt.anchoredPosition = new Vector2(0f, -13f);
+                drt.sizeDelta = new Vector2(8f, 8f);
             }
 
             var trt = _inRunBadgeText.rectTransform;
             trt.anchorMin = Vector2.zero;
             trt.anchorMax = Vector2.one;
-            trt.offsetMin = new Vector2(1f, 8f);
-            trt.offsetMax = new Vector2(-1f, -22f);
+            trt.offsetMin = new Vector2(2f, 6f);
+            trt.offsetMax = new Vector2(-2f, -22f);
             _inRunBadgeText.alignment = TextAlignmentOptions.Center;
             _inRunBadgeText.textWrappingMode = TextWrappingModes.NoWrap;
             _inRunBadgeText.fontSize = 12.5f;
+            _inRunBadgeText.lineSpacing = 4f;
             _inRunBadgeText.color = titleCol;
-            _inRunBadgeText.text = dockLeft ? ">" : "<";
+            string tabTag = sum.IsCustomActive ? "规则" : "菜单";
+            _inRunBadgeText.text = $"F8\n{tabTag}\n{(dockLeft ? ">" : "<")}";
 
             if (_inRunBadgeSubText != null) _inRunBadgeSubText.gameObject.SetActive(false);
         }
@@ -4131,18 +4133,20 @@ internal sealed partial class CustomGameplayUI
             drt.anchorMin = new Vector2(0.5f, 1f);
             drt.anchorMax = new Vector2(0.5f, 1f);
             drt.pivot = new Vector2(0.5f, 0.5f);
-            drt.anchoredPosition = new Vector2(0f, -14f);
-            drt.sizeDelta = new Vector2(6f, 6f);
+            drt.anchoredPosition = new Vector2(0f, -13f);
+            drt.sizeDelta = new Vector2(8f, 8f);
 
             var pTitleRt = _menuRulePillBtn.Label.rectTransform;
             pTitleRt.anchorMin = Vector2.zero;
             pTitleRt.anchorMax = Vector2.one;
-            pTitleRt.offsetMin = new Vector2(1f, 8f);
-            pTitleRt.offsetMax = new Vector2(-1f, -22f);
+            pTitleRt.offsetMin = new Vector2(2f, 6f);
+            pTitleRt.offsetMax = new Vector2(-2f, -22f);
             _menuRulePillBtn.Label.alignment = TextAlignmentOptions.Center;
             _menuRulePillBtn.Label.textWrappingMode = TextWrappingModes.NoWrap;
             _menuRulePillBtn.Label.fontSize = 12.5f;
-            _menuRulePillBtn.Label.text = dockLeft ? ">" : "<";
+            _menuRulePillBtn.Label.lineSpacing = 4f;
+            string tabTag = sum.IsCustomActive ? "规则" : "菜单";
+            _menuRulePillBtn.Label.text = $"F8\n{tabTag}\n{(dockLeft ? ">" : "<")}";
 
             _pillSubText.gameObject.SetActive(false);
         }

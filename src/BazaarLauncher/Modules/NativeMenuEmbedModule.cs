@@ -598,6 +598,74 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("NativeMenuEmbedModule:L581", diagEx); }
     }
 
+    private sealed class HeaderRowSyncBehavior : MonoBehaviour
+    {
+        public Action OnChildrenChanged;
+        private void OnTransformChildrenChanged() => OnChildrenChanged?.Invoke();
+    }
+
+    private readonly HashSet<int> _nudgedPlayClusterParentIds = new();
+
+    private void EnsurePlayClusterClearance(Transform parent, Component playmodeAnchor, float barTopY)
+    {
+        if (parent == null) return;
+        int parentId = parent.GetInstanceID();
+        if (_nudgedPlayClusterParentIds.Contains(parentId)) return;
+
+        try
+        {
+            if (parent is not RectTransform parentRt) return;
+
+            // 查找同级或祖先 MainMenuBaseView 上的 _playButton 与 playmodeAnchor，按实际像素间隙做一次性温和上移，
+            // 确保放大后的模式选择面板绝不遮挡「就绪」主按钮。
+            RectTransform playBtnRt = null;
+            var mainMenuViewType = GameInspector.FindTypeSafe("TheBazaar.UI.MainMenu.MainMenuBaseView", "MainMenuBaseView");
+            if (mainMenuViewType != null)
+            {
+                Component menuView = parent.GetComponentInParent(mainMenuViewType);
+                if (menuView != null)
+                {
+                    var playField = AccessTools.Field(mainMenuViewType, "_playButton");
+                    if (playField?.GetValue(menuView) is Component playComp && playComp != null)
+                    {
+                        playBtnRt = playComp.transform as RectTransform;
+                    }
+                }
+            }
+
+            if (playBtnRt == null) return;
+
+            var corners = new Vector3[4];
+            playBtnRt.GetWorldCorners(corners);
+            float minLocalY = float.MaxValue;
+            for (int i = 0; i < 4; i++)
+            {
+                Vector3 localPt = parentRt.InverseTransformPoint(corners[i]);
+                if (localPt.y < minLocalY) minLocalY = localPt.y;
+            }
+
+            float playBottomFromParentBottom = minLocalY - parentRt.rect.yMin;
+            const float desiredGap = 12f;
+            float neededLift = (barTopY + desiredGap) - playBottomFromParentBottom;
+            if (neededLift > 2f && neededLift <= 120f)
+            {
+                float lift = Mathf.Min(neededLift, 86f);
+                playBtnRt.anchoredPosition = new Vector2(playBtnRt.anchoredPosition.x, playBtnRt.anchoredPosition.y + lift);
+
+                if (playmodeAnchor != null && playmodeAnchor.transform is RectTransform pmRt && pmRt != playBtnRt && !pmRt.IsChildOf(playBtnRt))
+                {
+                    pmRt.anchoredPosition = new Vector2(pmRt.anchoredPosition.x, pmRt.anchoredPosition.y + lift);
+                }
+
+                _nudgedPlayClusterParentIds.Add(parentId);
+            }
+        }
+        catch (Exception diagEx)
+        {
+            global::BazaarLauncher.Core.DiagLog.SwallowOnce("NativeMenuEmbedModule:EnsurePlayClusterClearance", diagEx);
+        }
+    }
+
     private void MountLobbyModeSelector(Component playmodeAnchor)
     {
         if (playmodeAnchor == null) return;
@@ -614,7 +682,8 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
                 return;
             }
 
-            // D4-P1-11：优先使用含 CJK 回退链的字体防止中文按钮变豆腐块，并按父容器安全区宽度钳制，杜绝低分辨率/超宽屏裁切
+            // D4-P1-11 + B024-UI：优先使用含 CJK 回退链的字体防止中文按钮变豆腐块，并按父容器安全区尺寸自适应放大，
+            // 彻底根治大厅右下角模式面板字小、矮扁、拥挤费眼的问题，同时确保不遮挡「就绪」主按钮、不超出底边。
             TMP_Text sampleTmp = playmodeAnchor.GetComponentInChildren<TMP_Text>(true);
             TMP_FontAsset nativeFont = CustomGameplayUI.Instance?.GetActiveUiFont()
                 ?? (sampleTmp != null ? sampleTmp.font : null)
@@ -624,71 +693,88 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             barGo.transform.SetParent(parent, worldPositionStays: false);
             _embeddedLobbyModeBarGo = barGo;
 
-            float availW = (parent is RectTransform prt && prt.rect.width > 240f) ? prt.rect.width : 1280f;
-            float clampedBarW = Mathf.Clamp(availW - 36f, 640f, 880f);
+            float availW = (parent is RectTransform prt && prt.rect.width > 240f) ? prt.rect.width : 1920f;
+            float availH = (parent is RectTransform prtH && prtH.rect.height > 240f) ? prtH.rect.height : 1080f;
+            float clampedBarW = Mathf.Clamp(availW - 48f, 720f, 980f);
+            float barH = Mathf.Clamp(availH * 0.162f, 158f, 178f);
+            const float bottomMargin = 14f;
 
             var rt = barGo.GetComponent<RectTransform>();
             rt.anchorMin = new Vector2(1f, 0f);
             rt.anchorMax = new Vector2(1f, 0f);
             rt.pivot = new Vector2(1f, 0f);
-            rt.anchoredPosition = new Vector2(-24f, 8f);
-            rt.sizeDelta = new Vector2(clampedBarW, 106f);
+            rt.anchoredPosition = new Vector2(-24f, bottomMargin);
+            rt.sizeDelta = new Vector2(clampedBarW, barH);
+
+            EnsurePlayClusterClearance(parent, playmodeAnchor, bottomMargin + barH);
 
             var bgImg = barGo.GetComponent<Image>();
-            bgImg.color = new Color(0.07f, 0.06f, 0.10f, 0.90f);
+            bgImg.color = new Color(0.06f, 0.055f, 0.095f, 0.95f);
 
             var outline = barGo.AddComponent<Outline>();
-            outline.effectColor = new Color(0.83f, 0.69f, 0.22f, 0.72f);
-            outline.effectDistance = new Vector2(1.2f, -1.2f);
+            outline.effectColor = new Color(0.88f, 0.72f, 0.26f, 0.90f);
+            outline.effectDistance = new Vector2(1.8f, -1.8f);
 
             var vlg = barGo.GetComponent<VerticalLayoutGroup>();
-            vlg.padding = new RectOffset(10, 10, 6, 6);
-            vlg.spacing = 4f;
+            vlg.padding = new RectOffset(14, 14, 10, 10);
+            vlg.spacing = 8f;
             vlg.childAlignment = TextAnchor.MiddleCenter;
             vlg.childControlWidth = true;
             vlg.childControlHeight = true;
             vlg.childForceExpandWidth = true;
             vlg.childForceExpandHeight = false;
 
-            // 顶栏标题与当前选中说明 + 一键打开工坊入口
+            // 顶栏标题与当前选中说明 + 一键直达功能入口
             var topRow = new GameObject("HeaderRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             topRow.transform.SetParent(barGo.transform, false);
+            var topSync = topRow.AddComponent<HeaderRowSyncBehavior>();
+            topSync.OnChildrenChanged = NormalizeExternalHeaderButtons;
             var topLe = topRow.AddComponent<LayoutElement>();
-            topLe.preferredHeight = 22f;
+            topLe.preferredHeight = 34f;
             var topHlg = topRow.GetComponent<HorizontalLayoutGroup>();
             topHlg.spacing = 8f;
+            topHlg.childAlignment = TextAnchor.MiddleLeft;
             topHlg.childControlWidth = true;
             topHlg.childControlHeight = true;
             topHlg.childForceExpandWidth = false;
+            topHlg.childForceExpandHeight = true;
 
             var hintGo = new GameObject("ModeHint", typeof(RectTransform));
             hintGo.transform.SetParent(topRow.transform, false);
             var hintLe = hintGo.AddComponent<LayoutElement>();
             hintLe.flexibleWidth = 1f;
+            hintLe.minWidth = 200f;
             _lobbyModeHintText = hintGo.AddComponent<TextMeshProUGUI>();
             if (nativeFont != null) _lobbyModeHintText.font = nativeFont;
-            _lobbyModeHintText.fontSize = 14f;
+            _lobbyModeHintText.fontSize = 16.5f;
+            _lobbyModeHintText.fontStyle = FontStyles.Bold;
+            _lobbyModeHintText.enableAutoSizing = true;
+            _lobbyModeHintText.fontSizeMin = 13.5f;
+            _lobbyModeHintText.fontSizeMax = 16.5f;
+            _lobbyModeHintText.textWrappingMode = TextWrappingModes.NoWrap;
+            _lobbyModeHintText.overflowMode = TextOverflowModes.Ellipsis;
             _lobbyModeHintText.color = NativeUguiFactory.ColGold;
             _lobbyModeHintText.alignment = TextAlignmentOptions.MidlineLeft;
             _lobbyModeHintText.raycastTarget = false;
 
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "工坊 & Mod", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop), 108f);
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "社交 / 观战", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social), 108f);
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "体验与性能", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance), 108f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "工坊 & Mod", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop), 114f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "社交 / 观战", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social), 114f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "体验与性能", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance), 114f);
 
-            // 10 大模式 2×5 双行原生按钮排布（含海克斯强化，避免 720p/窄屏下 6 字模式名挤压截断）
+            // 10 大模式 2×5 舒展双行原生按钮排布（含海克斯强化，高对比度 + 大字号 + 充足点击热区）
             _lobbyModeChips.Clear();
             var options = GetRegisteredPlaymodeOptions();
             int firstRowCount = Math.Max(1, (options.Count + 1) / 2);
+            float chipRowH = Mathf.Clamp((barH - 20f - 34f - 16f) * 0.5f, 44f, 54f);
 
             HorizontalLayoutGroup CreateChipRow(string rowName)
             {
                 var rowGo = new GameObject(rowName, typeof(RectTransform), typeof(HorizontalLayoutGroup));
                 rowGo.transform.SetParent(barGo.transform, false);
                 var rowLe = rowGo.AddComponent<LayoutElement>();
-                rowLe.preferredHeight = 32f;
+                rowLe.preferredHeight = chipRowH;
                 var rowHlg = rowGo.GetComponent<HorizontalLayoutGroup>();
-                rowHlg.spacing = 6f;
+                rowHlg.spacing = 8f;
                 rowHlg.childControlWidth = true;
                 rowHlg.childControlHeight = true;
                 rowHlg.childForceExpandWidth = true;
@@ -707,14 +793,20 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
                 chipGo.transform.SetParent(targetRow, false);
 
                 var chipImg = chipGo.GetComponent<Image>();
-                var borderGo = new GameObject("Border", typeof(RectTransform), typeof(Image));
-                borderGo.transform.SetParent(chipGo.transform, false);
-                var bRt = borderGo.GetComponent<RectTransform>();
-                bRt.anchorMin = Vector2.zero;
-                bRt.anchorMax = Vector2.one;
-                bRt.offsetMin = Vector2.zero;
-                bRt.offsetMax = Vector2.zero;
-                var bImg = borderGo.GetComponent<Image>();
+                var chipOutline = chipGo.AddComponent<Outline>();
+                chipOutline.effectColor = new Color(0.50f, 0.45f, 0.58f, 0.72f);
+                chipOutline.effectDistance = new Vector2(1.4f, -1.4f);
+
+                // 底部 3px 选中金条（替代旧版覆盖整张按钮的半透明纯色 Border，确保文字锐利清晰）
+                var accentGo = new GameObject("Border", typeof(RectTransform), typeof(Image));
+                accentGo.transform.SetParent(chipGo.transform, false);
+                var bRt = accentGo.GetComponent<RectTransform>();
+                bRt.anchorMin = new Vector2(0f, 0f);
+                bRt.anchorMax = new Vector2(1f, 0f);
+                bRt.pivot = new Vector2(0.5f, 0f);
+                bRt.anchoredPosition = Vector2.zero;
+                bRt.sizeDelta = new Vector2(0f, 3.5f);
+                var bImg = accentGo.GetComponent<Image>();
                 bImg.raycastTarget = false;
 
                 var lblGo = new GameObject("Label", typeof(RectTransform));
@@ -722,21 +814,30 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
                 var lRt = lblGo.GetComponent<RectTransform>();
                 lRt.anchorMin = Vector2.zero;
                 lRt.anchorMax = Vector2.one;
-                lRt.offsetMin = new Vector2(6f, 2f);
-                lRt.offsetMax = new Vector2(-6f, -2f);
+                lRt.offsetMin = new Vector2(8f, 4f);
+                lRt.offsetMax = new Vector2(-8f, -4f);
                 var lbl = lblGo.AddComponent<TextMeshProUGUI>();
                 if (nativeFont != null) lbl.font = nativeFont;
                 lbl.text = captured.Title;
-                lbl.fontSize = 13.5f;
+                lbl.fontSize = 17f;
+                lbl.fontStyle = FontStyles.Bold;
                 lbl.enableAutoSizing = true;
-                lbl.fontSizeMin = 10.5f;
-                lbl.fontSizeMax = 13.5f;
+                lbl.fontSizeMin = 14f;
+                lbl.fontSizeMax = 17.5f;
                 lbl.alignment = TextAlignmentOptions.Center;
                 lbl.raycastTarget = false;
                 lbl.textWrappingMode = TextWrappingModes.NoWrap;
                 lbl.overflowMode = TextOverflowModes.Ellipsis;
 
                 var btn = chipGo.GetComponent<Button>();
+                btn.targetGraphic = chipImg;
+                var cb = btn.colors;
+                cb.normalColor = Color.white;
+                cb.highlightedColor = new Color(1.16f, 1.12f, 1.06f, 1f);
+                cb.pressedColor = new Color(0.88f, 0.84f, 0.78f, 1f);
+                cb.selectedColor = Color.white;
+                cb.fadeDuration = 0.08f;
+                btn.colors = cb;
                 btn.onClick.AddListener(() =>
                 {
                     captured.OnSelected?.Invoke();
@@ -759,33 +860,72 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         go.transform.SetParent(parent, false);
         var le = go.AddComponent<LayoutElement>();
         le.preferredWidth = width;
-        le.preferredHeight = 22f;
+        le.preferredHeight = 32f;
 
         var img = go.GetComponent<Image>();
-        img.color = new Color(0.24f, 0.19f, 0.10f, 0.95f);
+        img.color = new Color(0.24f, 0.19f, 0.10f, 0.96f);
+
+        var outline = go.AddComponent<Outline>();
+        outline.effectColor = new Color(0.86f, 0.70f, 0.28f, 0.72f);
+        outline.effectDistance = new Vector2(1.1f, -1.1f);
 
         var txtGo = new GameObject("Txt", typeof(RectTransform));
         txtGo.transform.SetParent(go.transform, false);
         var rt = txtGo.GetComponent<RectTransform>();
         rt.anchorMin = Vector2.zero;
         rt.anchorMax = Vector2.one;
-        rt.offsetMin = Vector2.zero;
-        rt.offsetMax = Vector2.zero;
+        rt.offsetMin = new Vector2(4f, 2f);
+        rt.offsetMax = new Vector2(-4f, -2f);
 
         var tmp = txtGo.AddComponent<TextMeshProUGUI>();
         if (font != null) tmp.font = font;
         tmp.text = label;
-        tmp.fontSize = 12f;
+        tmp.fontSize = 14.5f;
+        tmp.fontStyle = FontStyles.Bold;
         tmp.color = NativeUguiFactory.ColGold;
         tmp.alignment = TextAlignmentOptions.Center;
         tmp.raycastTarget = false;
+        tmp.textWrappingMode = TextWrappingModes.NoWrap;
 
-        go.GetComponent<Button>().onClick.AddListener(() => onClick?.Invoke());
+        var btn = go.GetComponent<Button>();
+        btn.targetGraphic = img;
+        var cb = btn.colors;
+        cb.normalColor = Color.white;
+        cb.highlightedColor = new Color(1.18f, 1.12f, 1.0f, 1f);
+        cb.pressedColor = new Color(0.85f, 0.80f, 0.72f, 1f);
+        cb.fadeDuration = 0.08f;
+        btn.colors = cb;
+        btn.onClick.AddListener(() => onClick?.Invoke());
+    }
+
+    private void NormalizeExternalHeaderButtons()
+    {
+        if (_embeddedLobbyModeBarGo == null) return;
+        Transform headerRow = _embeddedLobbyModeBarGo.transform.Find("HeaderRow");
+        if (headerRow == null) return;
+
+        Transform arenaBtn = headerRow.Find("QuickBtn_ArenaBridge");
+        if (arenaBtn == null) return;
+
+        var le = arenaBtn.GetComponent<LayoutElement>();
+        if (le != null)
+        {
+            if (le.preferredWidth < 96f) le.preferredWidth = 98f;
+            if (le.preferredHeight < 32f) le.preferredHeight = 32f;
+        }
+        var tmp = arenaBtn.GetComponentInChildren<TextMeshProUGUI>(true);
+        if (tmp != null && tmp.fontSize < 14.5f)
+        {
+            tmp.fontSize = 14.5f;
+            tmp.fontStyle = FontStyles.Bold;
+        }
     }
 
     internal void RefreshLobbyModeBarVisuals()
     {
         if (_embeddedLobbyModeBarGo == null) return;
+        NormalizeExternalHeaderButtons();
+
         var options = GetRegisteredPlaymodeOptions();
         bool isCustomPreset = string.Equals(_selectedQuickModeId, "custom", StringComparison.OrdinalIgnoreCase);
         NativePlaymodeOptionDescriptor active = isCustomPreset
@@ -797,11 +937,11 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         {
             if (isCustomPreset)
             {
-                _lobbyModeHintText.text = "下局玩法：自定义规则（可在 F8 控制台查看或调整明细）· 切换后下局生效";
+                _lobbyModeHintText.text = "<color=#F4D37A>下局玩法：</color><color=#6EE7B7>自定义规则</color>  <color=#C8C2B4>· 按 F8 查看明细</color>";
             }
             else if (active != null)
             {
-                _lobbyModeHintText.text = $"下局玩法：{active.Title}（{active.Subtitle}）· 切换后下局生效并自动记忆";
+                _lobbyModeHintText.text = $"<color=#F4D37A>下局玩法：</color><color=#FFFFFF>{active.Title}</color>  <color=#D6CFC2>· {active.Subtitle}</color>";
             }
         }
 
@@ -811,19 +951,27 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             if (kv.Value.Bg != null)
             {
                 kv.Value.Bg.color = selected
-                    ? new Color(0.46f, 0.34f, 0.09f, 0.98f)
-                    : new Color(0.15f, 0.13f, 0.20f, 0.92f);
+                    ? new Color(0.60f, 0.43f, 0.10f, 0.99f)
+                    : new Color(0.14f, 0.14f, 0.21f, 0.96f);
+
+                var chipOutline = kv.Value.Bg.GetComponent<Outline>();
+                if (chipOutline != null)
+                {
+                    chipOutline.effectColor = selected
+                        ? new Color(1.0f, 0.86f, 0.36f, 1.0f)
+                        : new Color(0.48f, 0.43f, 0.56f, 0.72f);
+                }
             }
             if (kv.Value.Border != null)
             {
                 kv.Value.Border.color = selected
-                    ? new Color(0.95f, 0.80f, 0.30f, 0.25f)
-                    : new Color(0.38f, 0.34f, 0.45f, 0.12f);
+                    ? new Color(1.0f, 0.88f, 0.40f, 1.0f)
+                    : new Color(0.45f, 0.40f, 0.54f, 0.35f);
             }
             if (kv.Value.Label != null)
             {
-                kv.Value.Label.color = selected ? Color.white : NativeUguiFactory.ColCream;
-                kv.Value.Label.fontStyle = selected ? FontStyles.Bold : FontStyles.Normal;
+                kv.Value.Label.color = selected ? Color.white : new Color(0.95f, 0.93f, 0.87f, 1f);
+                kv.Value.Label.fontStyle = FontStyles.Bold;
             }
         }
     }

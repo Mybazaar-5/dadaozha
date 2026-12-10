@@ -385,7 +385,7 @@ public sealed class UpdateSyncPage : UserControl
     public void RenderReport(UpdateSyncReport report)
     {
         string pluginVer = !string.IsNullOrWhiteSpace(report.ClientManifest?.LauncherVersion)
-            ? $"v{report.ClientManifest.LauncherVersion}"
+            ? $"v{SemVerComparer.FormatDisplayVersion(report.ClientManifest.LauncherVersion)}"
             : (report.DegradedOffline ? "离线缓存" : "服务端未发布");
         _lblPluginVer.Text = pluginVer;
 

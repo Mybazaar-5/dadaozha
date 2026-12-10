@@ -50,7 +50,7 @@ public static partial class SteamPathResolver
             if (File.Exists(distDb)) return Path.GetFullPath(distDb);
         }
 
-        foreach (var cacheDir in DiscoverProdCacheDirs())
+        foreach (var cacheDir in DiscoverBazaarCacheDirs(preferPtr: true))
         {
             var prodDb = Path.Combine(cacheDir, "GameData.db");
             if (File.Exists(prodDb)) return Path.GetFullPath(prodDb);
@@ -90,7 +90,7 @@ public static partial class SteamPathResolver
             if (File.Exists(distZh)) return Path.GetFullPath(distZh);
         }
 
-        foreach (var cacheDir in DiscoverProdCacheDirs())
+        foreach (var cacheDir in DiscoverBazaarCacheDirs(preferPtr: false))
         {
             var prodZh = Path.Combine(cacheDir, "translations", "zh-CN.bytes");
             if (File.Exists(prodZh)) return Path.GetFullPath(prodZh);
@@ -158,32 +158,43 @@ public static partial class SteamPathResolver
         foreach (var d in WalkUp(AppContext.BaseDirectory)) yield return d;
     }
 
-    private static IEnumerable<string> DiscoverProdCacheDirs()
+    private static IEnumerable<string> DiscoverBazaarCacheDirs(bool preferPtr)
     {
         var profiles = new HashSet<string>(PathComparer);
         var special = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrWhiteSpace(special)) profiles.Add(special);
 
+        string[] branches = preferPtr ? ["ptr", "prod"] : ["prod", "ptr"];
+
         if (OperatingSystem.IsWindows())
         {
             var envProfile = Environment.GetEnvironmentVariable("USERPROFILE");
             if (!string.IsNullOrWhiteSpace(envProfile)) profiles.Add(envProfile);
-            foreach (var profile in profiles)
-                yield return Path.Combine(profile, "AppData", "LocalLow", "Tempo Storm", "The Bazaar", "prod", "cache");
+            foreach (var branch in branches)
+            {
+                foreach (var profile in profiles)
+                    yield return Path.Combine(profile, "AppData", "LocalLow", "Tempo Storm", "The Bazaar", branch, "cache");
+            }
         }
         else if (OperatingSystem.IsMacOS())
         {
             var home = Environment.GetEnvironmentVariable("HOME");
             if (!string.IsNullOrWhiteSpace(home)) profiles.Add(home);
-            foreach (var profile in profiles)
-                yield return Path.Combine(profile, "Library", "Application Support", "Tempo Storm", "The Bazaar", "prod", "cache");
+            foreach (var branch in branches)
+            {
+                foreach (var profile in profiles)
+                    yield return Path.Combine(profile, "Library", "Application Support", "Tempo Storm", "The Bazaar", branch, "cache");
+            }
         }
         else
         {
             var home = Environment.GetEnvironmentVariable("HOME");
             if (!string.IsNullOrWhiteSpace(home)) profiles.Add(home);
-            foreach (var profile in profiles)
-                yield return Path.Combine(profile, ".config", "unity3d", "Tempo Storm", "The Bazaar", "prod", "cache");
+            foreach (var branch in branches)
+            {
+                foreach (var profile in profiles)
+                    yield return Path.Combine(profile, ".config", "unity3d", "Tempo Storm", "The Bazaar", branch, "cache");
+            }
         }
     }
 

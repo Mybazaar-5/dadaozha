@@ -839,11 +839,11 @@ public sealed class UpdateSyncService : IDisposable
         try
         {
             FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(filePath);
-            string? raw = !string.IsNullOrWhiteSpace(fvi.FileVersion)
-                ? fvi.FileVersion
-                : fvi.ProductVersion;
+            string? raw = !string.IsNullOrWhiteSpace(fvi.ProductVersion) && SemVerComparer.TryParse(fvi.ProductVersion, out _)
+                ? fvi.ProductVersion
+                : (!string.IsNullOrWhiteSpace(fvi.FileVersion) ? fvi.FileVersion : fvi.ProductVersion);
             if (string.IsNullOrWhiteSpace(raw)) return null;
-            string clean = raw.Trim();
+            string clean = SemVerComparer.FormatDisplayVersion(raw);
             return SemVerComparer.TryParse(clean, out _) ? clean : null;
         }
         catch

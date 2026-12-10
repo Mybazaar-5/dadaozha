@@ -218,6 +218,23 @@ internal static partial class CompatAuditPatch
         ["skillTimelineBoundsGuarded"] = Volatile.Read(ref _skillTimelineBoundsGuardedCount),
         ["pendingRemovalNreGuarded"] = Volatile.Read(ref _pendingRemovalNreGuardedCount),
         ["transitionInWatchdogReset"] = Volatile.Read(ref _transitionInWatchdogResetCount),
+        ["uafSerializedQueued"] = Volatile.Read(ref _uafSerializedQueuedCount),
+        ["uafDedupedSetState"] = Volatile.Read(ref _uafDedupedSetStateCount),
+        ["uafPickerDeadlockBroken"] = Volatile.Read(ref _uafPickerDeadlockBrokenCount),
+        ["uafStashGenAborted"] = Volatile.Read(ref _uafStashGenAbortedCount),
+        ["uafInvariantHeal"] = Volatile.Read(ref _uafInvariantHealCount),
+        ["uafInvariantRespawn"] = Volatile.Read(ref _uafInvariantRespawnCount),
+        ["uafZombieDictEvicted"] = Volatile.Read(ref _uafZombieDictEvictedCount),
+        ["uafOrphanSubtreeEvicted"] = Volatile.Read(ref _uafOrphanSubtreeEvictedCount),
+        ["uafRewardCleanupEvicted"] = Volatile.Read(ref _uafRewardCleanupEvictedCount),
+        ["uafPendingRemovalDrained"] = Volatile.Read(ref _uafPendingRemovalDrainedCount),
+        ["uafStaleRemoveExistingEvicted"] = Volatile.Read(ref _uafStaleRemoveExistingEvictedCount),
+        ["uafGhostGuidEncounterCleaned"] = Volatile.Read(ref _uafGhostGuidEncounterCleanedCount),
+        ["uafBusyLockRecovered"] = Volatile.Read(ref _uafBusyLockRecoveredCount),
+        ["uafOuterLockRecovered"] = Volatile.Read(ref _uafOuterLockRecoveredCount),
+        ["uafEncounterButtonsRecovered"] = Volatile.Read(ref _uafEncounterButtonsRecoveredCount),
+        ["uafCardPoseHealed"] = Volatile.Read(ref _uafCardPoseHealedCount),
+        ["uafTweenDriftGuarded"] = Volatile.Read(ref _uafTweenDriftGuardedCount),
     };
 
     /// <summary>P2-15 (H-1~H-6)：低频记录客户端防御兜底命中诊断日志（第 1、5 次及每 25 次输出），便于验证服务端修完后零触发。</summary>

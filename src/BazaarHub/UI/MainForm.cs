@@ -34,6 +34,9 @@ public sealed class MainForm : Form
 
     private readonly Label _lblSidebarMode;
     private readonly Label _lblSidebarGame;
+    private readonly GoldButton _btnSidebarSponsor;
+    private readonly GoldButton _btnSidebarQqGroup;
+    private readonly System.Windows.Forms.Timer _qqCopyResetTimer;
 
     private readonly StatusPill _topPtrPill;
     private readonly StatusPill _topServerPill;
@@ -214,7 +217,69 @@ public sealed class MainForm : Form
         footerCard.Controls.Add(_lblSidebarMode);
         footerWrap.Controls.Add(footerCard);
 
+        // 侧边栏社区与自愿赞助快捷入口（固定位于底部状态卡正上方，全页面常驻可见）
+        _qqCopyResetTimer = new System.Windows.Forms.Timer { Interval = 2500 };
+
+        var communityWrap = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 88,
+            BackColor = HubTheme.BgSidebar,
+            Padding = new Padding(12, 4, 12, 4)
+        };
+
+        _btnSidebarSponsor = new GoldButton
+        {
+            Text = "☕ 请作者喝杯咖啡",
+            Variant = GoldButtonVariant.PrimaryGold,
+            Dock = DockStyle.Top,
+            Height = 36,
+            CornerRadius = 8,
+            Margin = new Padding(0)
+        };
+        _btnSidebarSponsor.Click += (_, _) => ShowSponsorDialog();
+        _toolTip.SetToolTip(
+            _btnSidebarSponsor,
+            "本项目永久开源免费，赞助完全自愿、无任何付费门槛。\n点击查看支付宝 / 微信赞赏码与捐赠致谢墙。");
+
+        var communitySpacer = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 6,
+            BackColor = Color.Transparent
+        };
+
+        _btnSidebarQqGroup = new GoldButton
+        {
+            Text = $"💬 QQ群 {SponsorDialog.QqGroupNumber}",
+            Variant = GoldButtonVariant.OutlineGold,
+            Dock = DockStyle.Top,
+            Height = 34,
+            CornerRadius = 8,
+            Margin = new Padding(0)
+        };
+        _btnSidebarQqGroup.Click += (_, _) => CopyQqGroupToClipboard(showDialogFeedback: true);
+        _qqCopyResetTimer.Tick += (_, _) =>
+        {
+            _qqCopyResetTimer.Stop();
+            if (!IsClosingOrDisposed && !_btnSidebarQqGroup.IsDisposed)
+            {
+                _btnSidebarQqGroup.Variant = GoldButtonVariant.OutlineGold;
+                _btnSidebarQqGroup.Text = $"💬 QQ群 {SponsorDialog.QqGroupNumber}";
+            }
+        };
+        _toolTip.SetToolTip(
+            _btnSidebarQqGroup,
+            $"点击一键复制 QQ 群号 {SponsorDialog.QqGroupNumber} 并唤起【大盗扎交流群】加群页面");
+
+        // DockStyle.Top 按添加逆序自上而下排布：先添加下方的 QQ 群按钮与间隔，再添加上方的赞助按钮
+        communityWrap.Controls.Add(_btnSidebarQqGroup);
+        communityWrap.Controls.Add(communitySpacer);
+        communityWrap.Controls.Add(_btnSidebarSponsor);
+
+        // DockStyle.Bottom 按添加顺序从下往上堆叠：footerWrap 贴底，communityWrap 紧贴其上
         sidebar.Controls.Add(footerWrap);
+        sidebar.Controls.Add(communityWrap);
         sidebar.Controls.Add(navContainer);
         sidebar.Controls.Add(brandPanel);
 
@@ -488,6 +553,60 @@ public sealed class MainForm : Form
             MessageBoxIcon.Information);
     }
 
+    private void ShowSponsorDialog()
+    {
+        using var dialog = new SponsorDialog(group =>
+        {
+            AppendLog($"[信息] 已复制大盗扎 QQ 交流群号：{group}");
+        });
+        dialog.ShowDialog(this);
+    }
+
+    private void CopyQqGroupToClipboard(bool showDialogFeedback)
+    {
+        const string groupNumber = SponsorDialog.QqGroupNumber;
+        bool copied = false;
+        try
+        {
+            Clipboard.SetText(groupNumber);
+            copied = true;
+            AppendLog($"[信息] 已复制大盗扎 QQ 交流群号：{groupNumber}");
+
+            _btnSidebarQqGroup.Variant = GoldButtonVariant.SuccessGreen;
+            _btnSidebarQqGroup.Text = $"✓ 已复制 {groupNumber}";
+            _qqCopyResetTimer.Stop();
+            _qqCopyResetTimer.Start();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[警告] 复制 QQ 群号失败：{ex.Message}");
+        }
+
+        bool launched = SponsorDialog.TryOpenQqGroupJoinUrl();
+        if (launched)
+        {
+            AppendLog($"[信息] 已唤起【大盗扎交流群】加群页面：{SponsorDialog.QqGroupJoinUrl}");
+        }
+
+        if (showDialogFeedback)
+        {
+            string tipBody = copied
+                ? (launched
+                    ? $"已复制 QQ 交流群号：{groupNumber}，并正在为您打开【大盗扎交流群】一键加群页面。\n\n若浏览器未弹出，可直接在 QQ 中搜索群号 {groupNumber} 加入！"
+                    : $"已复制 QQ 交流群号：{groupNumber}。\n\n欢迎在 QQ 中搜索加入【大盗扎交流群】，一起交流构筑玩法、Mod 创作与反馈问题！")
+                : (launched
+                    ? $"正在为您打开【大盗扎交流群】一键加群页面（群号：{groupNumber}）。"
+                    : $"未能写入系统剪贴板，请手动搜索 QQ 交流群号：{groupNumber}（大盗扎交流群）。");
+
+            MessageBox.Show(
+                this,
+                tipBody,
+                "大盗扎 QQ 交流群",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+    }
+
     private async Task InitializeOnStartupAsync()
     {
         if (IsClosingOrDisposed) return;
@@ -574,6 +693,30 @@ public sealed class MainForm : Form
         }
 
         UpdateGlobalStatusSummary();
+    }
+
+    /// <summary>
+    /// 在增量同步或启动流程结束后静默重检游戏目录中的插件版本，仅更新卡片、顶栏、侧边栏与诊断页展示，
+    /// 绝不覆盖用户尚未保存的界面输入项。
+    /// </summary>
+    private void RefreshGameInstallSnapshotQuietly()
+    {
+        if (IsClosingOrDisposed || _gameInstall == null || string.IsNullOrWhiteSpace(_gameInstall.GameDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            GameInstallInfo refreshed = _locator.InspectGameDirectory(_gameInstall.GameDirectory, _gameInstall.SourceHint);
+            _gameInstall = refreshed;
+            _launchPage.SetGameInstallInfo(refreshed);
+            UpdateGlobalStatusSummary();
+        }
+        catch
+        {
+            // 静默重检失败不打断主流程
+        }
     }
 
     /// <summary>
@@ -925,6 +1068,7 @@ public sealed class MainForm : Form
                         cancellationToken: _formCts.Token);
                     if (IsClosingOrDisposed) return;
                     _syncPage.RenderReport(syncReport);
+                    RefreshGameInstallSnapshotQuietly();
 
                     LaunchGateAction gate = LaunchSyncGate.Evaluate(syncReport);
                     if (gate == LaunchGateAction.AllowLaunch)
@@ -1058,6 +1202,7 @@ public sealed class MainForm : Form
         {
             _isLaunching = false;
             RefreshStandaloneStatusUi();
+            RefreshGameInstallSnapshotQuietly();
         }
     }
 
@@ -1097,6 +1242,7 @@ public sealed class MainForm : Form
                 cancellationToken: _formCts.Token);
             if (IsClosingOrDisposed) return;
             _syncPage.RenderReport(report);
+            RefreshGameInstallSnapshotQuietly();
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
         {
@@ -1647,12 +1793,27 @@ public sealed class MainForm : Form
         _lblSidebarMode.Text = $"模式：{modeName}";
         if (_gameInstall?.IsValidGameInstall == true)
         {
-            _lblSidebarGame.Text = _gameInstall.IsBepInExReady ? "游戏：本体与插件就绪" : "游戏：本体就绪（缺插件）";
-            _lblSidebarGame.ForeColor = _gameInstall.IsBepInExReady ? HubTheme.StatusGreen : HubTheme.StatusYellow;
-            _topGamePill.SetState(
-                _gameInstall.IsBepInExReady ? PillTone.Green : PillTone.Amber,
-                _gameInstall.IsBepInExReady ? "游戏与插件就绪" : "缺 BepInEx 插件",
-                showDot: true);
+            if (_gameInstall.IsBepInExReady && _gameInstall.IsPluginOutdated)
+            {
+                string oldVer = string.IsNullOrWhiteSpace(_gameInstall.DisplayPluginVersion)
+                    ? "旧版"
+                    : $"v{_gameInstall.DisplayPluginVersion}";
+                _lblSidebarGame.Text = $"游戏：插件待更新（{oldVer}）";
+                _lblSidebarGame.ForeColor = HubTheme.StatusYellow;
+                _topGamePill.SetState(PillTone.Amber, $"插件待更新 {oldVer}", showDot: true);
+            }
+            else if (_gameInstall.IsBepInExReady)
+            {
+                _lblSidebarGame.Text = "游戏：本体与插件就绪";
+                _lblSidebarGame.ForeColor = HubTheme.StatusGreen;
+                _topGamePill.SetState(PillTone.Green, "游戏与插件就绪", showDot: true);
+            }
+            else
+            {
+                _lblSidebarGame.Text = "游戏：本体就绪（缺插件）";
+                _lblSidebarGame.ForeColor = HubTheme.StatusYellow;
+                _topGamePill.SetState(PillTone.Amber, "缺 BepInEx 插件", showDot: true);
+            }
         }
         else
         {
@@ -1993,6 +2154,8 @@ public sealed class MainForm : Form
             _appWindowIcon = null;
             ico?.Dispose();
 
+            _qqCopyResetTimer.Stop();
+            _qqCopyResetTimer.Dispose();
             _toolTip.Dispose();
             _standaloneHost.Dispose();
             _probeService.Dispose();

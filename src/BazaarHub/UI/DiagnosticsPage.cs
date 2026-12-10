@@ -1,5 +1,6 @@
 using System.Drawing;
 using BazaarHub.Models;
+using BazaarHub.Services;
 
 namespace BazaarHub.UI;
 
@@ -244,9 +245,20 @@ public sealed class DiagnosticsPage : UserControl
             _pillCheckGame.SetState(PillTone.Green, "本体有效", showDot: true);
             _lblCheckGameDetail.Text = install.GameDirectory;
 
-            if (install.IsBepInExReady)
+            if (install.IsBepInExReady && install.IsPluginOutdated)
             {
-                string ver = string.IsNullOrWhiteSpace(install.LauncherPluginVersion) ? "已就绪" : $"v{install.LauncherPluginVersion}";
+                string oldVer = string.IsNullOrWhiteSpace(install.DisplayPluginVersion)
+                    ? "插件待更新"
+                    : $"待更新 v{install.DisplayPluginVersion}";
+                string targetVer = SemVerComparer.FormatDisplayVersion(LauncherConstants.HubVersion);
+                _pillCheckBep.SetState(PillTone.Amber, oldVer, showDot: true);
+                _lblCheckBepDetail.Text = $"游戏内旧版插件 v{install.DisplayPluginVersion}（当前 Hub v{targetVer}），启动或同步后自动升级";
+            }
+            else if (install.IsBepInExReady)
+            {
+                string ver = string.IsNullOrWhiteSpace(install.DisplayPluginVersion)
+                    ? "已就绪"
+                    : $"插件 v{install.DisplayPluginVersion}";
                 _pillCheckBep.SetState(PillTone.Green, ver, showDot: true);
                 _lblCheckBepDetail.Text = "winhttp.dll + BepInEx + BazaarLauncher 均就绪";
             }

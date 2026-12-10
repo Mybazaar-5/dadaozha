@@ -330,9 +330,11 @@ public sealed class CardPool
         if (repo.HasLocalizationLoaded)
         {
             pool.ZhTranslationLoaded = true;
-            pool.ZhTranslationLoadedFrom = repo.Localization?.SourcePath ?? "<repo-localization>";
+            pool.ZhTranslationLoadedFrom = repo.Localization?.OfficialBaseSourcePath
+                ?? repo.Localization?.SourcePath
+                ?? "<repo-localization>";
         }
-        else if (!string.IsNullOrWhiteSpace(probeBase))
+        else if (repo.Localization == null && !string.IsNullOrWhiteSpace(probeBase))
         {
             pool.TryLoadZhTranslations(probeBase);
         }
@@ -348,8 +350,19 @@ public sealed class CardPool
 
         pool.LoadedFrom = repo.SourceDataPath ?? repo.SourceZipPath ?? "<repository>";
         pool.ApplyRepositoryOverlay(repo, visualBindings);
+        pool.AuditAndGuardWhitelistMismatch(repo);
+
+        int officialBaseCount = repo.OfficialBaseLocalizationEntryCount;
+        int overlayCount = repo.OverlayLocalizationEntryCount;
         Console.WriteLine(
-            $"[CardPool] (shared repo) mapped {pool.TotalRawCards} raw cards ({pool.TotalCards} asset-valid, whitelist={pool.WhitelistEnabled})");
+            $"[CardPool] (shared repo) mapped {pool.TotalRawCards} raw cards ({pool.TotalCards} asset-valid, whitelist={pool.WhitelistEnabled}), " +
+            $"localization(officialBase={officialBaseCount}, overlay={overlayCount}, zhFilter={pool.ZhTranslationLoaded})");
+        if (officialBaseCount == 0 && overlayCount > 0)
+        {
+            Console.WriteLine(
+                $"[CardPool][WARN] 检测到未加载官方 zh-CN.bytes，仅加载了外挂补缺词典（officialBase=0, overlay={overlayCount}）；" +
+                "已自动禁用中文标题白名单过滤，避免事件/商店因 95% 原版卡不在补缺词典中而变空。");
+        }
         return pool;
     }
 
@@ -436,10 +449,21 @@ public sealed class CardPool
             }
         }
 
-        if (activeRepo.HasLocalizationLoaded)
+        if (activeRepo.Localization != null)
         {
-            ZhTranslationLoaded = true;
-            ZhTranslationLoadedFrom ??= activeRepo.Localization?.SourcePath ?? "<overlay>";
+            if (activeRepo.HasLocalizationLoaded)
+            {
+                ZhTranslationLoaded = true;
+                ZhTranslationLoadedFrom = activeRepo.Localization.OfficialBaseSourcePath
+                    ?? activeRepo.Localization.SourcePath
+                    ?? ZhTranslationLoadedFrom
+                    ?? "<overlay>";
+            }
+            else
+            {
+                ZhTranslationLoaded = false;
+                ZhTranslationLoadedFrom = null;
+            }
         }
 
         var referencedIds = CollectRepositoryReferencedCardIds(activeRepo);
@@ -871,11 +895,19 @@ public sealed class CardPool
                     _zhTranslatedKeys.Add(hash);
             }
 
-            if (_zhTranslatedKeys.Count > 0)
+            if (_zhTranslatedKeys.Count >= LocalizationLoader.HealthyOfficialEntryBaseline)
             {
                 ZhTranslationLoaded = true;
                 ZhTranslationLoadedFrom = candidatePath;
                 Console.WriteLine($"[CardPool] loaded {_zhTranslatedKeys.Count} zh-CN translation keys from {candidatePath}");
+            }
+            else
+            {
+                Console.WriteLine(
+                    $"[CardPool][WARN] zh-CN.bytes 词条数低于健康基线（{_zhTranslatedKeys.Count} < {LocalizationLoader.HealthyOfficialEntryBaseline}，路径：{candidatePath}），已自动禁用中文标题白名单过滤以防误杀原版卡池。");
+                _zhTranslatedKeys.Clear();
+                ZhTranslationLoaded = false;
+                ZhTranslationLoadedFrom = null;
             }
         }
         catch (Exception ex)
@@ -1789,6 +1821,50 @@ public sealed class CardPool
         IReadOnlyDictionary<string, CardTier>? ownedMaxTiers)
         => RollShopItems(hero, day, count, chances, ownedMaxTiers, archetypeResolver: null, rules: null);
 
+    /// <summary>
+    /// 启动期校验 valid_card_ids.json 与当前 GameData.db 的匹配度：
+    /// 若玩家使用非 PTR / 过期 GameData.db 导致超过半数 Always 物品与事件被资产白名单误杀，
+    /// 打印明确诊断告警并自动关闭严苛资产白名单过滤，避免事件全空或商店异常兜底。
+    /// </summary>
+    private void AuditAndGuardWhitelistMismatch(GameDataRepository repo)
+    {
+        if (!WhitelistEnabled || repo == null)
+            return;
+
+        // 单元测试常通过 validWhitelistOverride 注入极小定制白名单（如 10~200 张），仅对真实规模白名单或磁盘文件启用防失配自愈
+        bool isLargeOrFileBacked = _validCardIds.Count >= 500
+            || !string.Equals(WhitelistLoadedFrom, "<injected>", StringComparison.Ordinal);
+        if (!isLargeOrFileBacked)
+            return;
+
+        int alwaysTotal = repo.AlwaysSpawnableItems.Count + repo.AlwaysSpawnableEvents.Count;
+        if (alwaysTotal < 50)
+            return;
+
+        int alwaysValid = 0;
+        foreach (var item in repo.AlwaysSpawnableItems)
+        {
+            if (IsAssetValid(item.Id))
+                alwaysValid++;
+        }
+        foreach (var ev in repo.AlwaysSpawnableEvents)
+        {
+            if (IsAssetValid(ev.Id))
+                alwaysValid++;
+        }
+
+        double ratio = (double)alwaysValid / alwaysTotal;
+        if (ratio < 0.50)
+        {
+            Console.WriteLine(
+                $"[CardPool][WARN] 检测到资产白名单（{WhitelistLoadedFrom}，{_validCardIds.Count} 条）与当前 GameData.db 严重失配" +
+                $"（Always 物品+事件命中率 {alwaysValid}/{alwaysTotal} = {ratio:P1} < 50%），疑似运行在非 PTR 或过期数据库上；" +
+                "已自动关闭资产白名单过滤以防止事件与商店空池，建议在 Steam 切换至官方测试服（PTR）分支后同步更新。");
+            WhitelistEnabled = false;
+            ApplyRepositoryOverlay(repo, _lastAppliedVisualBindings);
+        }
+    }
+
     public List<(CardTemplate Card, string Tier)> RollShopItems(
         string hero,
         int day,
@@ -1798,7 +1874,8 @@ public sealed class CardPool
         Func<string, ulong>? archetypeResolver,
         CustomRunRuleSet? rules = null,
         Random? rngOverride = null,
-        IReadOnlySet<string>? excludedTemplateIds = null)
+        IReadOnlySet<string>? excludedTemplateIds = null,
+        Func<CardTemplate, bool>? itemFilter = null)
     {
         bool isCrossHero = rules?.SpecialModeId == ESpecialModeId.CrossHeroMayhem;
         IReadOnlyList<CardTemplate> ownHeroPool = ShopItemsSnapshot(hero);
@@ -1820,6 +1897,11 @@ public sealed class CardPool
         else
         {
             crossHeroPool = ownHeroPool;
+        }
+        if (itemFilter != null)
+        {
+            ownHeroPool = ownHeroPool.Where(itemFilter).ToList();
+            crossHeroPool = isCrossHero ? crossHeroPool.Where(itemFilter).ToList() : ownHeroPool;
         }
         // D6-P1-13：拆分互斥的非本英雄池，确保 CrossHeroOwnHeroBias 精确控制本英雄 vs 他英雄抽签比例（与 SpawnQueryEngine:403-420 语义一致）
         IReadOnlyList<CardTemplate> otherHeroPool = isCrossHero

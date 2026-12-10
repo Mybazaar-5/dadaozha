@@ -47,6 +47,13 @@ internal static partial class CompatAuditPatch
     private const float UafZombieDictCtrlGraceSec = 1.5f;
     private const float UafOrphanSubtreeGraceSec = 1.2f;
     private const float UafRewardCleanupZombieTimeoutSec = 1.0f;
+    private const float UafPendingRemovalRetrySec = 2.0f;
+    private const float UafPendingRemovalHardDrainSec = 3.5f;
+    private const float UafBusyLockHardTimeoutSec = 8.0f;
+    private const float UafWaitingServerOrphanTimeoutSec = 6.0f;
+    private const float UafOuterLockHardTimeoutSec = 12.0f;
+    private const float UafMissingEncounterButtonsGraceSec = 1.2f;
+    private const float UafCardPoseDriftGraceSec = 0.9f;
 
     // ── Layer 1：FIFO 异步串行消息队列 ────────────────────────────────────────
     private readonly struct SerializedNetEnvelope
@@ -79,8 +86,13 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _uafAppStateCachedCombatSimField;
     private static FieldInfo _uafAppStateCachedGameSimField;
     private static FieldInfo _uafAppStateGameSimHandlerField;
+    private static FieldInfo _uafAppStateGameStateHandlerField;
     private static MethodInfo _uafGameSimHandlerHandleMethod;
+    private static MethodInfo _uafGameSimHandlerSetProcMethod;
+    private static MethodInfo _uafGameStateHandlerSetProcMethod;
+    private static FieldInfo _uafGameStateHandlerPrivateProcField;
     private static PropertyInfo _uafPedestalCanHandleUpgradeProp;
+    private static float _uafPumpLastProgressUnscaled = -1f;
 
     // ── Layer 2：双 SetState 去重 & EncounterPicker 死锁破除 ──────────────────
     private static Type _uafLastSetStateType;
@@ -100,6 +112,9 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _uafBmCleanUpOppSocketsMethod;
     private static MethodInfo _uafVfxGenerateNonCombatMethod;
     private static FieldInfo _uafBmIsBoardStatePresLoadingField;
+    private static MethodInfo _uafBmSetBoardStatePresLoadingMethod;
+    private static FieldInfo _uafBmIsUnrollingField;
+    private static MethodInfo _uafBmResetCarpetRollMethod;
 
     // ── Layer 3：每张 EncounterController 独立单调代际令牌 ────────────────────
     private sealed class StashAnimGenBox
@@ -117,6 +132,15 @@ internal static partial class CompatAuditPatch
     private static bool _uafWasPausedOnLastTick;
     private static float _uafPickerExitingObservedSince = -1f;
     private static float _uafAnomalyObservedSince = -1f;
+    private static float _uafPendingRemovalObservedSince = -1f;
+    private static bool _uafPendingRemovalRetried;
+    private static float _uafBoardBusyObservedSince = -1f;
+    private static float _uafWaitingServerOrphanObservedSince = -1f;
+    private static float _uafSimHandlerStuckObservedSince = -1f;
+    private static float _uafPresLoadingObservedSince = -1f;
+    private static float _uafCarpetUnrollingObservedSince = -1f;
+    private static float _uafMissingEncounterButtonsSince = -1f;
+    private static float _uafLastEncounterButtonsRecoverUnscaled = -999f;
     private static float _uafLastRespawnUnscaled = -999f;
     private static float _uafLastReconcileUnscaled = -999f;
     private static float _uafLastStateDesyncFixUnscaled = -999f;
@@ -162,6 +186,13 @@ internal static partial class CompatAuditPatch
     private static PropertyInfo _uafTooltipCurrentCardProp;
     private static MethodInfo _uafRewardSoundStopLoopMethod;
     private static MethodInfo _uafCardCtrlIsLockedSetter;
+    private static MethodInfo _uafCardCtrlIsHoveringSetter;
+    private static MethodInfo _uafEcEndFullscreenInspMethod;
+    private static MethodInfo _uafEcRestoreBannerInspMethod;
+    private static WeakReference<CardController> _uafLockedCardRef;
+    private static readonly Dictionary<int, float> _uafPoseDriftObservedSince = new();
+    private static readonly Dictionary<int, float> _uafCardTriggerTweenActiveUntil = new();
+    private static readonly List<CardController> _uafHoverResetScratch = new(8);
 
     // 诊断计数
     private static int _uafSerializedQueuedCount;
@@ -175,6 +206,14 @@ internal static partial class CompatAuditPatch
     private static int _uafOrphanSubtreeEvictedCount;
     private static int _uafRewardCleanupEvictedCount;
     private static int _uafLockedTooltipPreUnlockCount;
+    private static int _uafPendingRemovalDrainedCount;
+    private static int _uafStaleRemoveExistingEvictedCount;
+    private static int _uafGhostGuidEncounterCleanedCount;
+    private static int _uafBusyLockRecoveredCount;
+    private static int _uafOuterLockRecoveredCount;
+    private static int _uafEncounterButtonsRecoveredCount;
+    private static int _uafCardPoseHealedCount;
+    private static int _uafTweenDriftGuardedCount;
 
     internal static bool IsSerializedNetMessageQueueBusy
         => _uafPumpActive || _uafMsgQueue.Count > 0;
@@ -211,6 +250,16 @@ internal static partial class CompatAuditPatch
         _uafWasPausedOnLastTick = false;
         _uafPickerExitingObservedSince = -1f;
         _uafAnomalyObservedSince = -1f;
+        _uafPendingRemovalObservedSince = -1f;
+        _uafPendingRemovalRetried = false;
+        _uafBoardBusyObservedSince = -1f;
+        _uafWaitingServerOrphanObservedSince = -1f;
+        _uafSimHandlerStuckObservedSince = -1f;
+        _uafPresLoadingObservedSince = -1f;
+        _uafCarpetUnrollingObservedSince = -1f;
+        _uafMissingEncounterButtonsSince = -1f;
+        _uafLastEncounterButtonsRecoverUnscaled = -999f;
+        _uafPumpLastProgressUnscaled = -1f;
         _uafLastRespawnUnscaled = -999f;
         _uafLastReconcileUnscaled = -999f;
         _uafLastStateDesyncFixUnscaled = -999f;
@@ -221,6 +270,9 @@ internal static partial class CompatAuditPatch
         _uafStaleDictCtrlObservedSince.Clear();
         _uafOrphanSubtreeObservedSince.Clear();
         _uafTrackedRewardCleanups.Clear();
+        _uafPoseDriftObservedSince.Clear();
+        _uafCardTriggerTweenActiveUntil.Clear();
+        _uafLockedCardRef = null;
     }
 
     private static void PatchUpperAreaRootFix(SafeHarmonyPatcher patcher)
@@ -237,12 +289,20 @@ internal static partial class CompatAuditPatch
             _uafAppStateCachedCombatSimField = appStateType.GetField("_cachedCombatSim", anyStatic);
             _uafAppStateCachedGameSimField = appStateType.GetField("_cachedGameSim", anyStatic);
             _uafAppStateGameSimHandlerField = appStateType.GetField("_gameSimHandler", anyStatic);
+            _uafAppStateGameStateHandlerField = appStateType.GetField("_gameStateHandler", anyStatic);
             _uafPedestalCanHandleUpgradeProp = typeof(PedestalState).GetProperty("CanHandleCurrentUpgradeMessage", anyInst);
 
             var gshType = GameInspector.FindTypeSafe("TheBazaar.GameSimHandler");
             if (gshType != null)
             {
                 _uafGameSimHandlerHandleMethod = AccessTools.Method(gshType, "Handle", new[] { typeof(NetMessageGameSim) });
+                _uafGameSimHandlerSetProcMethod = gshType.GetProperty("IsProcessing", anyInst)?.GetSetMethod(nonPublic: true);
+            }
+            var gsthTypePre = GameInspector.FindTypeSafe("TheBazaar.GameStateHandler");
+            if (gsthTypePre != null)
+            {
+                _uafGameStateHandlerSetProcMethod = gsthTypePre.GetProperty("IsProcessing", anyInst)?.GetSetMethod(nonPublic: true);
+                _uafGameStateHandlerPrivateProcField = gsthTypePre.GetField("_isProcessing", anyInst);
             }
 
             var pickerType = typeof(EncounterPickerMapController);
@@ -275,6 +335,9 @@ internal static partial class CompatAuditPatch
                 "GenerateNonCombatVFX",
                 new[] { typeof(CardController), typeof(CardController), typeof(ActionType) });
             _uafBmIsBoardStatePresLoadingField = bmType.GetField("_isLoadingCollectibles", anyInst);
+            _uafBmSetBoardStatePresLoadingMethod = bmType.GetProperty("IsBoardStatePresentationLoading", anyInst)?.GetSetMethod(nonPublic: true);
+            _uafBmIsUnrollingField = bmType.GetField("_isUnrolling", anyInst);
+            _uafBmResetCarpetRollMethod = AccessTools.Method(bmType, "ResetCarpetRoll", Type.EmptyTypes);
 
             var tipParentType = typeof(TooltipParentComponent);
             _uafTooltipPrimaryCtrlProp = tipParentType.GetProperty("CardTooltipController", anyInst);
@@ -285,6 +348,11 @@ internal static partial class CompatAuditPatch
             _uafCardCtrlIsLockedSetter = typeof(CardController)
                 .GetProperty(nameof(CardController.IsLockedToSocket), anyInst)?
                 .GetSetMethod(nonPublic: true);
+            _uafCardCtrlIsHoveringSetter = typeof(CardController)
+                .GetProperty(nameof(CardController.IsHovering), anyInst)?
+                .GetSetMethod(nonPublic: true);
+            _uafEcEndFullscreenInspMethod = AccessTools.Method(typeof(EncounterController), "EndFullscreenInspection", Type.EmptyTypes);
+            _uafEcRestoreBannerInspMethod = AccessTools.Method(typeof(EncounterController), "RestoreBannerAfterFullscreenInspection", Type.EmptyTypes);
 
             var rcType = typeof(RewardController);
             _w5RewardWasPurchasedField ??= rcType.GetField("_wasPurchased", anyInst);
@@ -522,6 +590,53 @@ internal static partial class CompatAuditPatch
                     label: "Compat.UpperAreaRootFix.BoardManager.OnCardDisposed");
             }
 
+            // R5：BoardManager.RemoveExistingCards(List<Card>, bool) 前置驱逐已脱离 Data.Entities 引用或滞留 CardsPendingRemoval 的同 InstanceId 旧控制器，
+            // 彻底根治 GameStateSync + TryProcessCardsPendingRemoval 竞态/NRE 时原版按 InstanceId 查重把全部新 EventEncounter/商品卡过滤跳过的「永久空地图」缺陷！
+            var bmRemoveExistingCards = AccessTools.Method(bmType, "RemoveExistingCards", new[] { typeof(List<Card>), typeof(bool) });
+            if (bmRemoveExistingCards != null)
+            {
+                patcher.TryPatchMethod(
+                    bmRemoveExistingCards,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaBoardRemoveExistingCardsPrefix)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.BoardManager.RemoveExistingCards");
+            }
+
+            // R9a：为原版缺少 try/finally 的 BoardManager.LoadBoardStatePresentation() 补齐异常/取消复位 IsBoardStatePresentationLoading = false
+            var bmLoadBoardPres = AccessTools.Method(bmType, "LoadBoardStatePresentation", Type.EmptyTypes);
+            if (bmLoadBoardPres != null)
+            {
+                patcher.TryPatchMethod(
+                    bmLoadBoardPres,
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaLoadBoardStatePresentationFinalizer)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.BoardManager.LoadBoardStatePresentation");
+            }
+
+            // R9b：为原版缺少 try/finally 的 BoardManager.RevealCarpet(CarpetController) 补齐异常/取消调用 ResetCarpetRoll() 复位 _isUnrolling = false
+            var bmRevealCarpet = AccessTools.Method(bmType, "RevealCarpet", new[] { typeof(CarpetController) });
+            if (bmRevealCarpet != null)
+            {
+                patcher.TryPatchMethod(
+                    bmRevealCarpet,
+                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaRevealCarpetFinalizer)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.BoardManager.RevealCarpet");
+            }
+
+            // R10a（B022）：修复原版 TransitionInComponent.ProcessEncounterState 与 TransitionOutComponent.HandleOnStateChanged 的组合盲区：
+            // 从 LevelUpState / LootState / CombatState（EncounterPicker 早已关闭且 IsEncounterToEncounterTransition()==false）切入无自定义 BoardStatePresentation 的普通遭遇（如 Argenta/Pip/Bjorn 等 13+ 升级技能商）时，
+            // 原版两条路径都跳过 ShowBoardState()，导致 defaultMerchantBoardButtons（左刷新+右退出/继续按钮）永久隐藏！
+            var tiProcessEncounter = AccessTools.Method(tiType, "ProcessEncounterState", Type.EmptyTypes);
+            if (tiProcessEncounter != null)
+            {
+                patcher.TryPatchMethod(
+                    tiProcessEncounter,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaProcessEncounterStatePostfix)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.TransitionInComponent.ProcessEncounterState");
+            }
+
             // 升级/三选一候选卡防锁死（根治 PedestalState.cs:64-66 先 Handle 再清 CurrentEncounterId 致同模板卡如 B1&B2 被误置 IsLockedToSocket=true 点不动）
             var ecProceedClick = AccessTools.Method(ecType, "ProceedClick", new[] { typeof(PointerEventData) });
             if (ecProceedClick != null)
@@ -531,6 +646,73 @@ internal static partial class CompatAuditPatch
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaEncounterProceedClickPrefix)),
                     optional: true,
                     label: "Compat.UpperAreaRootFix.EncounterController.ProceedClick");
+            }
+
+            // ════════════════════════════════════════════════════════════════
+            //  R11（#520/#528 缩放悬浮卡死 + #532–#538 触发上下跳永久错位）源头根治
+            // ════════════════════════════════════════════════════════════════
+            var tweenAvfxApply = AccessTools.Method(typeof(TweenAVFXMod), nameof(TweenAVFXMod.ApplyModifier), new[] { typeof(AbilityVFX), typeof(ModEntry) });
+            if (tweenAvfxApply != null)
+            {
+                patcher.TryPatchMethod(
+                    tweenAvfxApply,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaTweenAvfxApplyModifierPrefix)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.R11.TweenAVFXMod.ApplyModifier");
+            }
+
+            var ccHoverMove = AccessTools.Method(typeof(CardController), nameof(CardController.HoverMove), Type.EmptyTypes);
+            if (ccHoverMove != null)
+            {
+                patcher.TryPatchMethod(
+                    ccHoverMove,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaCardHoverMovePrefix)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.R11.CardController.HoverMove");
+            }
+
+            var ccResetPos = AccessTools.Method(typeof(CardController), nameof(CardController.ResetPosition), new[] { typeof(bool) });
+            if (ccResetPos != null)
+            {
+                patcher.TryPatchMethod(
+                    ccResetPos,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaCardResetPositionPostfix)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.R11.CardController.ResetPosition");
+            }
+
+            var icOnDisable = AccessTools.Method(typeof(ItemController), "OnDisable", Type.EmptyTypes);
+            if (icOnDisable != null)
+            {
+                patcher.TryPatchMethod(
+                    icOnDisable,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaItemOnDisablePrefix)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.R11.ItemController.OnDisable");
+            }
+
+            foreach (string lockCtrlName in new[] { "TheBazaar.UI.Tooltips.DesktopLockModeController", "TheBazaar.UI.Tooltips.MobileLockModeController" })
+            {
+                var lockCtrlType = GameInspector.FindTypeSafe(lockCtrlName);
+                if (lockCtrlType == null) continue;
+                var lockMi = AccessTools.Method(lockCtrlType, "Lock", new[] { typeof(CardTooltipController) });
+                if (lockMi != null)
+                {
+                    patcher.TryPatchMethod(
+                        lockMi,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaLockModeLockPrefix)),
+                        optional: true,
+                        label: $"Compat.UpperAreaRootFix.R11.{lockCtrlType.Name}.Lock");
+                }
+                var unlockMi = AccessTools.Method(lockCtrlType, "Unlock", new[] { typeof(CardTooltipController) });
+                if (unlockMi != null)
+                {
+                    patcher.TryPatchMethod(
+                        unlockMi,
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaLockModeUnlockPostfix)),
+                        optional: true,
+                        label: $"Compat.UpperAreaRootFix.R11.{lockCtrlType.Name}.Unlock");
+                }
             }
         }
         catch (Exception ex)
@@ -734,10 +916,12 @@ internal static partial class CompatAuditPatch
     {
         if (_uafPumpActive) return;
         _uafPumpActive = true;
+        _uafPumpLastProgressUnscaled = Time.unscaledTime;
         try
         {
             while (_uafMsgQueue.Count > 0)
             {
+                _uafPumpLastProgressUnscaled = Time.unscaledTime;
                 if (startedRunGen != Volatile.Read(ref _uafQueueRunGen))
                 {
                     _uafMsgQueue.Clear();
@@ -828,6 +1012,7 @@ internal static partial class CompatAuditPatch
             _uafActiveSimTask = null;
             _uafActiveStateTask = null;
             _uafPumpActive = false;
+            _uafPumpLastProgressUnscaled = -1f;
 
             if (_uafRaisedWaitingForServer)
             {
@@ -1820,6 +2005,14 @@ internal static partial class CompatAuditPatch
                     float pausedDelta = Mathf.Max(0f, now - _uafLastUnpausedTickUnscaled);
                     if (_uafPickerExitingObservedSince > 0f) _uafPickerExitingObservedSince += pausedDelta;
                     if (_uafAnomalyObservedSince > 0f) _uafAnomalyObservedSince += pausedDelta;
+                    if (_uafPendingRemovalObservedSince > 0f) _uafPendingRemovalObservedSince += pausedDelta;
+                    if (_uafBoardBusyObservedSince > 0f) _uafBoardBusyObservedSince += pausedDelta;
+                    if (_uafWaitingServerOrphanObservedSince > 0f) _uafWaitingServerOrphanObservedSince += pausedDelta;
+                    if (_uafSimHandlerStuckObservedSince > 0f) _uafSimHandlerStuckObservedSince += pausedDelta;
+                    if (_uafPresLoadingObservedSince > 0f) _uafPresLoadingObservedSince += pausedDelta;
+                    if (_uafCarpetUnrollingObservedSince > 0f) _uafCarpetUnrollingObservedSince += pausedDelta;
+                    if (_uafMissingEncounterButtonsSince > 0f) _uafMissingEncounterButtonsSince += pausedDelta;
+                    if (_uafPumpLastProgressUnscaled > 0f) _uafPumpLastProgressUnscaled += pausedDelta;
                     if (_lsuStorageMovingObservedSince > 0f) _lsuStorageMovingObservedSince += pausedDelta;
                     if (_lsuIsHidingStorageObservedSince > 0f) _lsuIsHidingStorageObservedSince += pausedDelta;
                     AdvanceTrackedZombieTimestampsByPauseDelta(pausedDelta);
@@ -1854,6 +2047,9 @@ internal static partial class CompatAuditPatch
                 RecoverStuckIsHidingStorageIfNeeded(__instance);
             }
 
+            // R11b（#520/#528 缩放悬浮卡死 + #532–#538 触发上下错位）全态稳态自愈（覆盖战斗中与选怪/商店/升级全态）
+            MonitorAndHealStuckCardPoseAndZoom(__instance, now);
+
             // 以下进入稳态终态不变量自检
             ERunState dataStateName = Data.CurrentState.StateName;
             if (dataStateName != _uafLastObservedRunState)
@@ -1867,8 +2063,16 @@ internal static partial class CompatAuditPatch
             if (!IsSelectionRecoveryRunState(dataStateName))
             {
                 _uafAnomalyObservedSince = -1f;
+                _uafPendingRemovalObservedSince = -1f;
+                _uafPendingRemovalRetried = false;
+                _uafBoardBusyObservedSince = -1f;
+                ResetOuterLockWatchdogTimers();
                 return;
             }
+
+            // R9c：在 Layer 4 入口早退之前，对可能因原版缺 finally 或底层异常永挂的 5 类外围锁做安全超时观测与自愈
+            // （严格排除合法暂停/过场/真实在途网络请求，彻底消灭「底层外围锁卡死令 Layer 4 永远早退」的最后一道盲区）
+            MonitorAndHealStuckOuterEntryLocks(__instance, now);
 
             if (Data.IsStorageOpen
                 || __instance.IsRecapViewOpen
@@ -1881,6 +2085,9 @@ internal static partial class CompatAuditPatch
                 || __instance.IsCarpetUnrolling)
             {
                 _uafAnomalyObservedSince = -1f;
+                _uafPendingRemovalObservedSince = -1f;
+                _uafPendingRemovalRetried = false;
+                _uafBoardBusyObservedSince = -1f;
                 return;
             }
 
@@ -1888,6 +2095,10 @@ internal static partial class CompatAuditPatch
             if (IsStartupAppState(curAppState))
             {
                 _uafAnomalyObservedSince = -1f;
+                _uafPendingRemovalObservedSince = -1f;
+                _uafPendingRemovalRetried = false;
+                _uafBoardBusyObservedSince = -1f;
+                ResetOuterLockWatchdogTimers();
                 return;
             }
 
@@ -1895,6 +2106,13 @@ internal static partial class CompatAuditPatch
             {
                 return;
             }
+
+            // R6：非遭遇态（Choice / LevelUp 且 CurrentEncounterId==null）立即清扫客户端 DTOUtils.CreateCard 本地合成、服务端不知情的 Socket_5 幽灵 GUID 遭遇实体与控制器
+            // （根除海克斯/传送门开局切回 Choice 后误点幽灵卡触发 400 + GameStateSync 的导火索）
+            PurgeStaleSynthesizedPortraitEntitiesInNonEncounterState(__instance, dataStateName, "Layer4Update");
+
+            // R7：非战斗交互态 CardsPendingRemoval 卡死看门狗（2.0s 重试，3.5s 强制驱逐节点并同步排空过期卡，打破永久锁死 Layer 4 / PlayRevealAnimations）
+            MonitorAndHealStuckPendingRemovalOnMain(__instance, now);
 
             // R3：独立于 1.8s 正向异常聚合，凡已触发 OnCardPurchased/Cleanup 且持续活跃 >= 1.0s 的 RewardController 立即强制归池（消灭 10s 死等与光柱残留）
             SweepTimedOutRewardCleanups(__instance, now);
@@ -1933,6 +2151,14 @@ internal static partial class CompatAuditPatch
                         PruneButtonsForReveal(__instance, removeMerchant: true, removeCombat: true);
                     }
                 }
+
+                // R10b（B022）：普通 Encounter 稳态下（无自定义 BoardStatePresentation 且 EncounterPicker 已退场）若 defaultMerchantBoardButtons 仍未显示，
+                // 持续 >= 1.2s 自动补调 ShowBoardState()/DetermineBoardStatePresentation() 恢复刷新与退出/继续按钮
+                MonitorAndHealMissingEncounterButtons(__instance, dataStateName, curAppState, stateDesync, now);
+            }
+            else
+            {
+                _uafMissingEncounterButtonsSince = -1f;
             }
 
             // 异常 C：非 Choice 态滞留金色羊皮卷
@@ -1944,6 +2170,10 @@ internal static partial class CompatAuditPatch
             // 异常 D：权威 Data.Entities 存在应显无主选项/奖励卡但 CardControllerDictionary 缺失对应控制器
             int expectedUpperCardCount = CollectMissingUpperAreaCards(__instance, _uafMissingCardsScratch);
             bool hasMissingControllers = _uafMissingCardsScratch.Count > 0;
+
+            // R8：若 BoardManager 忙态标志（_cardsBeingDealt / _cardsBeingSpawned / _isRevealing）在无网络等待下持续卡死 >= 8.0s 且存在缺失选卡，
+            // 自动解封忙态标志并清空重试计数，打破 Layer 4 自愈被卡死异步 SpawnCards 永久阻断的盲区
+            MonitorAndHealStuckBoardBusyForMissingCards(__instance, now, hasMissingControllers);
 
             // 异常 E：揭示队列卡死，或存在隐身/缩 0/脱父/禁碰撞/Reward未Spawn 的已创建选卡
             bool hasStuckReveal = __instance.HasCardsToReveal();
@@ -2008,10 +2238,10 @@ internal static partial class CompatAuditPatch
             var removal = Data.CardRemoval;
             var pending = removal?.CardsPendingRemoval;
             if (pending == null || pending.Count == 0) return false;
+            // 必须严格按对象引用 ReferenceEquals 匹配，严禁按 InstanceId 匹配把 GameStateSync 新建的权威 Card 误判为待删旧卡！
             for (int i = 0; i < pending.Count; i++)
             {
-                var p = pending[i];
-                if (ReferenceEquals(p, card) || (p != null && p.InstanceId == card.InstanceId))
+                if (ReferenceEquals(pending[i], card))
                 {
                     return true;
                 }
@@ -2022,6 +2252,876 @@ internal static partial class CompatAuditPatch
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// R5：在原版 BoardManager.RemoveExistingCards 按 InstanceId 查重之前，
+    /// 扫描即将生成的 cards 列表：若 CardControllerDictionary 中存在同 InstanceId 但 CardData 已脱离当前权威 Data.Entities 引用
+    /// 或仍在 Data.CardRemoval.CardsPendingRemoval 中的过期旧控制器，立即同步驱逐归池，
+    /// 彻底杜绝 GameStateSync + TryProcessCardsPendingRemoval 竞态/NRE 下把新 EventEncounter / 商品 / 玩家卡全部过滤跳过导致「空地图」。
+    /// </summary>
+    private static void UpperAreaBoardRemoveExistingCardsPrefix(BoardManager __instance, List<Card> cards)
+    {
+        if (!IsUnityObjectAlive(__instance) || cards == null || cards.Count == 0)
+            return;
+        try
+        {
+            var entities = Data.Entities;
+            var lookup = Data.CardAndSkillLookup;
+            var ctrlDict = lookup?.CardControllerDictionary;
+            if (entities == null || ctrlDict == null || ctrlDict.Count == 0)
+                return;
+
+            var incomingById = new Dictionary<InstanceId, Card>(cards.Count);
+            for (int i = 0; i < cards.Count; i++)
+            {
+                var c = cards[i];
+                if (c != null) incomingById[c.InstanceId] = c;
+            }
+            if (incomingById.Count == 0) return;
+
+            List<(Card DictKey, CardController Ctrl)> staleToEvict = null;
+            foreach (var kv in ctrlDict)
+            {
+                CardController ctrl = kv.Value;
+                if (!IsUnityObjectAlive(ctrl)) continue;
+                if (ctrl is SocketEffectController) continue;
+                if (ctrl == Data.CurrentEncounterController) continue;
+
+                Card ctrlCard = ctrl.CardData ?? kv.Key;
+                if (ctrlCard == null) continue;
+                if (!incomingById.TryGetValue(ctrlCard.InstanceId, out Card incomingCard))
+                    continue;
+
+                // 严格引用相同且不在待删列表中的是合法现存控制器，放行原版去重
+                bool isSameAuthorityRef = ReferenceEquals(ctrlCard, incomingCard)
+                    && (!entities.TryGetValue(ctrlCard.InstanceId, out var liveCard) || ReferenceEquals(liveCard, ctrlCard));
+                bool isMarkedPendingRemoval = IsCardPendingRemovalByCard(ctrlCard);
+                if (isSameAuthorityRef && !isMarkedPendingRemoval)
+                    continue;
+
+                if (IsCardInCardsForFuse(__instance, ctrlCard) || IsCardCurrentlyDragging(ctrlCard, ctrl))
+                    continue;
+
+                staleToEvict ??= new List<(Card, CardController)>(4);
+                staleToEvict.Add((kv.Key ?? ctrlCard, ctrl));
+            }
+
+            if (staleToEvict == null || staleToEvict.Count == 0)
+                return;
+
+            int evicted = 0;
+            for (int i = 0; i < staleToEvict.Count; i++)
+            {
+                var (dictKey, ctrl) = staleToEvict[i];
+                if (ForceEvictZombieCardController(__instance, dictKey, ctrl, "RemoveExistingCards.StaleRef"))
+                {
+                    evicted++;
+                }
+            }
+
+            if (evicted > 0)
+            {
+                int total = Interlocked.Add(ref _uafStaleRemoveExistingEvictedCount, evicted);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][R5] RemoveExistingCards 前置驱逐 {evicted} 个同 InstanceId 过期旧控制器，防止 GameStateSync 吞掉新发选项/商品卡 (total={total})");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[UpperAreaRootFix][R5] UpperAreaBoardRemoveExistingCardsPrefix 异常: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 同步安全排空 Data.CardRemoval.CardsPendingRemoval 中已脱离当前权威 Data.Entities 对象引用的过期待删卡及其旧控制器。
+    /// 专供 TryProcessCardsPendingRemoval 发生 NRE / Fault 或非战斗态滞留超时后立即收口，杜绝永久锁死 SpawnCards / PlayRevealAnimations / Layer 4。
+    /// </summary>
+    internal static int DrainStaleCardsPendingRemovalOnMain(string reason)
+    {
+        try
+        {
+            var removal = Data.CardRemoval;
+            var pending = removal?.CardsPendingRemoval;
+            if (removal == null || pending == null || pending.Count == 0)
+                return 0;
+
+            var entities = Data.Entities;
+            var liveRefs = new HashSet<Card>(ReferenceEqualityComparer<Card>.Instance);
+            if (entities != null)
+            {
+                foreach (var kv in entities)
+                {
+                    if (kv.Value != null) liveRefs.Add(kv.Value);
+                }
+            }
+
+            var bm = GameInspector.GetBoardManagerCached() as BoardManager;
+            var ctrlDict = Data.CardAndSkillLookup?.CardControllerDictionary;
+            var snapshot = new List<Card>(pending.Count);
+            for (int i = 0; i < pending.Count; i++)
+            {
+                snapshot.Add(pending[i]);
+            }
+
+            int drained = 0;
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                Card staleCard = snapshot[i];
+                if (staleCard == null)
+                {
+                    try { removal.GetCardsPendingRemoval()?.Remove(null); } catch { }
+                    continue;
+                }
+
+                // 若仍指向当前权威 Data.Entities 存活对象（非过期旧引用），跳过不误杀
+                if (liveRefs.Contains(staleCard))
+                    continue;
+
+                CardController ctrl = null;
+                if (ctrlDict != null)
+                {
+                    if (!ctrlDict.TryGetValue(staleCard, out ctrl) || !IsUnityObjectAlive(ctrl))
+                    {
+                        ctrl = null;
+                        foreach (var kv in ctrlDict)
+                        {
+                            if (IsUnityObjectAlive(kv.Value) && ReferenceEquals(kv.Value.CardData, staleCard))
+                            {
+                                ctrl = kv.Value;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (IsUnityObjectAlive(ctrl) && IsUnityObjectAlive(bm))
+                {
+                    if (!IsCardInCardsForFuse(bm, staleCard) && !IsCardCurrentlyDragging(staleCard, ctrl))
+                    {
+                        if (ctrl == Data.CurrentEncounterController && !Data.KeepPortraitActive)
+                        {
+                            try { Data.ClearCurrentEncounterController(); } catch { }
+                        }
+                        ForceEvictZombieCardController(bm, staleCard, ctrl, "DrainPendingRemoval:" + reason);
+                    }
+                    else
+                    {
+                        try { removal.RemoveCard(staleCard); } catch { }
+                    }
+                }
+                else
+                {
+                    try { removal.RemoveCard(staleCard); } catch { }
+                    try { Data.CardAndSkillLookup?.RemoveCardController(staleCard); } catch { }
+                }
+                drained++;
+            }
+
+            if (drained > 0)
+            {
+                if (!removal.HasCardsPendingRemoval())
+                {
+                    try { removal.CardRemovalComplete(); } catch { }
+                }
+                _uafRespawnAttemptsByKey.Clear();
+                int total = Interlocked.Add(ref _uafPendingRemovalDrainedCount, drained);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][R7] 已同步排空 {drained} 张滞留 CardsPendingRemoval 过期旧卡并回收旧控制器 (reason={reason}, remaining={removal.CardsPendingRemoval?.Count ?? 0}, total={total})");
+            }
+            return drained;
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning($"[UpperAreaRootFix][R7] DrainStaleCardsPendingRemovalOnMain({reason}) 异常: {ex.Message}");
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// R6：非遭遇态（Choice / TournamentPvpChoice / LevelUp 且 CurrentEncounterId==null）清扫客户端本地合成的 Socket_5 幽灵遭遇实体与控制器。
+    /// 根治 StartRun/Resume 海克斯或传送门开局经 GameSimHandler DTOUtils.CreateCard 合成随机 GUID 锚点卡后，切回 Choice 无法被服务端 CardDisposed 清除的隐患。
+    /// </summary>
+    private static void PurgeStaleSynthesizedPortraitEntitiesInNonEncounterState(BoardManager bm, ERunState dataStateName, string reason)
+    {
+        if (dataStateName is not (ERunState.Choice or ERunState.TournamentPvpChoice or ERunState.LevelUp))
+            return;
+        if (Data.CurrentEncounterId.HasValue && Data.CurrentEncounterId.Value != Guid.Empty)
+            return;
+
+        HashSet<string> selectionIds = null;
+        var selSet = Data.CurrentState?.SelectionSet;
+        if (selSet != null && selSet.Count > 0)
+        {
+            selectionIds = new HashSet<string>(selSet, StringComparer.Ordinal);
+        }
+
+        var entities = Data.Entities;
+        if (entities != null && entities.Count > 0)
+        {
+            List<Card> ghostPortraits = null;
+            foreach (var kv in entities)
+            {
+                Card card = kv.Value;
+                if (card == null || card.Owner != null) continue;
+                if (card.LeftSocketId != EContainerSocketId.Socket_5) continue;
+                if (card.Type is not (ECardType.EventEncounter or ECardType.PedestalEncounter or ECardType.CombatEncounter or ECardType.PvpEncounter))
+                    continue;
+                string instVal = card.InstanceId.Value ?? string.Empty;
+                if (selectionIds != null && selectionIds.Contains(instVal))
+                    continue;
+
+                ghostPortraits ??= new List<Card>(2);
+                ghostPortraits.Add(card);
+            }
+
+            if (ghostPortraits != null && ghostPortraits.Count > 0)
+            {
+                var ctrlDict = Data.CardAndSkillLookup?.CardControllerDictionary;
+                int cleaned = 0;
+                for (int i = 0; i < ghostPortraits.Count; i++)
+                {
+                    Card ghost = ghostPortraits[i];
+                    entities.Remove(ghost.InstanceId);
+
+                    CardController ctrl = null;
+                    if (ctrlDict != null && ctrlDict.TryGetValue(ghost, out var found) && IsUnityObjectAlive(found))
+                    {
+                        ctrl = found;
+                    }
+                    if (IsUnityObjectAlive(Data.CurrentEncounterController)
+                        && (ReferenceEquals(Data.CurrentEncounterController.CardData, ghost)
+                            || (Data.CurrentEncounterController.CardData != null && Data.CurrentEncounterController.CardData.InstanceId == ghost.InstanceId)))
+                    {
+                        ctrl ??= Data.CurrentEncounterController;
+                        try { Data.ClearCurrentEncounterController(); } catch { }
+                    }
+
+                    if (IsUnityObjectAlive(ctrl))
+                    {
+                        ForceEvictZombieCardController(bm, ghost, ctrl, "R6.GhostPortraitInNonEncounter:" + reason);
+                    }
+                    else
+                    {
+                        try { Data.CardRemoval?.RemoveCard(ghost); } catch { }
+                        try { Data.CardAndSkillLookup?.RemoveCardController(ghost); } catch { }
+                    }
+                    cleaned++;
+                }
+
+                if (cleaned > 0)
+                {
+                    int total = Interlocked.Add(ref _uafGhostGuidEncounterCleanedCount, cleaned);
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[UpperAreaRootFix][R6] 已在 {dataStateName} 态清扫 {cleaned} 张客户端残留 Socket_5 幽灵顶栏遭遇实体 (reason={reason}, total={total})");
+                }
+            }
+        }
+
+        // R6 补充（B025 残余漏口）：非遭遇态（CurrentEncounterId==null 且非过场动画期）若 Data.CurrentEncounterController 仍存活且其 CardData 已被 CardDisposed 移出 Data.Entities，
+        // R2a/R2b 会因 IsPortraitAnchoredController 无条件豁免它而无法回收；此处同步解除 KeepPortraitActive 并驱逐该过期主立绘控制器。
+        bool transBusy = (Data.TransitionOut != null && Data.TransitionOut.IsProcessing)
+            || (Data.TransitionIn != null && Data.TransitionIn.IsProcessing);
+        var staleCurEnc = transBusy ? null : Data.CurrentEncounterController;
+        if (IsUnityObjectAlive(staleCurEnc))
+        {
+            Card encCard = staleCurEnc.CardData;
+            string encInst = encCard?.InstanceId.Value ?? string.Empty;
+            bool inSelection = !string.IsNullOrEmpty(encInst) && selectionIds != null && selectionIds.Contains(encInst);
+            if (!inSelection)
+            {
+                try { Data.SetKeepPortraitActive(false); } catch { }
+                try { Data.ClearCurrentEncounterController(); } catch { }
+                if (ForceEvictZombieCardController(bm, encCard, staleCurEnc, "R6.StaleCurrentEncounterCtrl:" + reason))
+                {
+                    int total = Interlocked.Increment(ref _uafGhostGuidEncounterCleanedCount);
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[UpperAreaRootFix][R6] 已在 {dataStateName} 态清扫残留过期 Data.CurrentEncounterController (inst={encInst}, reason={reason}, total={total})");
+                    if (dataStateName is ERunState.Choice or ERunState.TournamentPvpChoice)
+                    {
+                        NormalizeChoiceSocketsDeterministic(bm, cardsOrNull: null, reason: "R6.StaleCurrentEncounterCtrl");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void MonitorAndHealStuckPendingRemovalOnMain(BoardManager bm, float now)
+    {
+        var removal = Data.CardRemoval;
+        if (removal == null || !removal.HasCardsPendingRemoval())
+        {
+            _uafPendingRemovalObservedSince = -1f;
+            _uafPendingRemovalRetried = false;
+            return;
+        }
+
+        if (_uafPendingRemovalObservedSince < 0f)
+        {
+            _uafPendingRemovalObservedSince = now;
+            _uafPendingRemovalRetried = false;
+            return;
+        }
+
+        float elapsed = now - _uafPendingRemovalObservedSince;
+        if (!_uafPendingRemovalRetried && elapsed >= UafPendingRemovalRetrySec)
+        {
+            _uafPendingRemovalRetried = true;
+            if (Data.TransitionIn is TransitionInComponent ti && IsUnityObjectAlive(ti))
+            {
+                try { _ = ti.TryProcessCardsPendingRemoval(wasSold: false, playRemovalVFX: false); } catch { }
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][R7] 非战斗态 CardsPendingRemoval 滞留 {elapsed:0.0}s，已补调 TryProcessCardsPendingRemoval(false, false)");
+            }
+        }
+        else if (elapsed >= UafPendingRemovalHardDrainSec)
+        {
+            if (Data.TransitionIn is TransitionInComponent ti && IsUnityObjectAlive(ti))
+            {
+                PurgePendingRemovalZombieNodeOnMain(ti, "Layer4PendingRemTimeout");
+            }
+            DrainStaleCardsPendingRemovalOnMain("Layer4PendingRemTimeout");
+            _uafPendingRemovalObservedSince = -1f;
+            _uafPendingRemovalRetried = false;
+        }
+    }
+
+    private static void MonitorAndHealStuckBoardBusyForMissingCards(BoardManager bm, float now, bool hasMissingControllers)
+    {
+        if (!hasMissingControllers || !IsBoardManagerBusy(bm))
+        {
+            _uafBoardBusyObservedSince = -1f;
+            return;
+        }
+
+        // 若正在加载藏品资源，保守不介入
+        if (_bmIsLoadingCollectiblesField?.GetValue(bm) is bool lc && lc)
+        {
+            _uafBoardBusyObservedSince = -1f;
+            return;
+        }
+
+        if (_uafBoardBusyObservedSince < 0f)
+        {
+            _uafBoardBusyObservedSince = now;
+            return;
+        }
+
+        if (now - _uafBoardBusyObservedSince < UafBusyLockHardTimeoutSec)
+            return;
+
+        bool resetAny = false;
+        try
+        {
+            if (_bmCardsBeingDealtField?.GetValue(bm) is bool bd && bd)
+            {
+                _bmCardsBeingDealtField.SetValue(bm, false);
+                resetAny = true;
+            }
+            if (_bmCardsBeingSpawnedField?.GetValue(bm) is bool bs && bs)
+            {
+                _bmCardsBeingSpawnedField.SetValue(bm, false);
+                resetAny = true;
+            }
+            if (_bmIsRevealingField?.GetValue(bm) is bool rvf && rvf)
+            {
+                _bmIsRevealingField.SetValue(bm, false);
+                resetAny = true;
+            }
+        }
+        catch { }
+
+        _uafBoardBusyObservedSince = -1f;
+        if (resetAny)
+        {
+            _uafRespawnAttemptsByKey.Clear();
+            int cnt = Interlocked.Increment(ref _uafBusyLockRecoveredCount);
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"[UpperAreaRootFix][R8] 检测到 BoardManager 忙态标志在缺卡状态下卡死超过 {UafBusyLockHardTimeoutSec:0.0}s，已安全复位解封 Layer 4 重建 (count={cnt})");
+        }
+    }
+
+    private static void ResetOuterLockWatchdogTimers()
+    {
+        _uafWaitingServerOrphanObservedSince = -1f;
+        _uafSimHandlerStuckObservedSince = -1f;
+        _uafPresLoadingObservedSince = -1f;
+        _uafCarpetUnrollingObservedSince = -1f;
+        _uafMissingEncounterButtonsSince = -1f;
+    }
+
+    /// <summary>
+    /// R10a（B022）：TransitionInComponent.ProcessEncounterState Postfix。
+    /// 根治从 LevelUpState / LootState / CombatState 等非 Choice 态（或 EncounterPicker 已提前关闭）切入无自定义 BoardStatePresentation
+    /// 的普通遭遇（如 Argenta/Pip/Bjorn 等 13+ 升级技能商）时，原版 TransitionOutComponent 与 ProcessEncounterState 双向跳过 ShowBoardState()
+    /// 导致 defaultMerchantBoardButtons（左刷新 + 右退出/继续按钮）永久缺失的原生缺陷。
+    /// </summary>
+    private static void UpperAreaProcessEncounterStatePostfix(TransitionInComponent __instance, ref Task __result)
+    {
+        if (!IsUnityObjectAlive(__instance)) return;
+        if (__result == null || __result.IsCompleted)
+        {
+            TryRecoverMissingEncounterButtonsAfterProcess(__instance, "ProcessEncounterState:Sync");
+            return;
+        }
+        __result = WrapProcessEncounterStateButtonsAsync(__result, __instance);
+    }
+
+    private static async Task WrapProcessEncounterStateButtonsAsync(Task inner, TransitionInComponent ti)
+    {
+        await inner;
+        TryRecoverMissingEncounterButtonsAfterProcess(ti, "ProcessEncounterState:Async");
+    }
+
+    private static bool IsSequenceModelInProcessor(NodeSequenceDataModel target)
+    {
+        if (target == null) return false;
+        var models = Data.SequenceProcessor?.NodeSequenceDataModels;
+        if (models == null) return false;
+        foreach (var m in models)
+        {
+            if (ReferenceEquals(m, target))
+                return true;
+        }
+        return false;
+    }
+
+    private static void TryRecoverMissingEncounterButtonsAfterProcess(TransitionInComponent ti, string reason)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(ti) || Data.Run == null) return;
+            if (Data.CurrentState?.StateName != ERunState.Encounter || AppState.CurrentState is not EncounterState)
+                return;
+            if (Data.IsStorageOpen || IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes)
+                return;
+            if (EncounterPickerMapController.IsExiting)
+                return;
+
+            var pickerModel = _tiEncounterPickerModelField?.GetValue(ti) as NodeSequenceDataModel;
+            if (IsSequenceModelInProcessor(pickerModel))
+            {
+                return;
+            }
+
+            var bm = Singleton<BoardManager>.Instance;
+            if (!IsUnityObjectAlive(bm) || !bm.IsInitialized || bm.IsBoardStatePresentationLoading)
+                return;
+            if (bm.ShouldLoadBoardStatePresentation())
+                return;
+
+            bool stalePres = bm.IsBoardStatePresentationLoaded();
+            var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(bm);
+            bool buttonsMissing = !IsBoardButtonsManagerBothButtonsActive(merchantButtons);
+            if (!stalePres && !buttonsMissing)
+                return;
+
+            float now = Time.unscaledTime;
+            if (now - _uafLastEncounterButtonsRecoverUnscaled < 0.8f)
+                return;
+            _uafLastEncounterButtonsRecoverUnscaled = now;
+
+            if (_uafTiShowBoardStateMethod != null)
+            {
+                _ = _uafTiShowBoardStateMethod.Invoke(ti, null);
+                int cnt = Interlocked.Increment(ref _uafEncounterButtonsRecoveredCount);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][R10a] 普通 Encounter 态检测到缺失商店按钮/残留呈现，已补调 ShowBoardState() 恢复刷新与继续按钮 " +
+                    $"(reason={reason}, stalePres={stalePres}, buttonsMissing={buttonsMissing}, enc={Data.CurrentEncounterId}, total={cnt})");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning($"[UpperAreaRootFix][R10a] TryRecoverMissingEncounterButtonsAfterProcess({reason}) 异常: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// R10b（B022）：Layer 4 稳态自愈 — 若普通 Encounter（无自定义 BoardStatePresentation 且 EncounterPicker 已退场）
+    /// 持续 >= 1.2s 仍缺失 defaultMerchantBoardButtons（左刷新 / 右退出按钮），自动通过官方 ShowBoardState() 或 ShowButtons() 恢复。
+    /// </summary>
+    private static void MonitorAndHealMissingEncounterButtons(
+        BoardManager bm,
+        ERunState dataStateName,
+        AppState curAppState,
+        bool stateDesync,
+        float now)
+    {
+        try
+        {
+            if (stateDesync
+                || dataStateName != ERunState.Encounter
+                || curAppState is not EncounterState
+                || bm.IsBoardStatePresentationLoading
+                || bm.ShouldLoadBoardStatePresentation()
+                || EncounterPickerMapController.IsExiting
+                || HasAnyTrackedActivePickerVfx())
+            {
+                _uafMissingEncounterButtonsSince = -1f;
+                return;
+            }
+
+            if (Data.TransitionIn is TransitionInComponent tiCheck && IsUnityObjectAlive(tiCheck))
+            {
+                var pickerModel = _tiEncounterPickerModelField?.GetValue(tiCheck) as NodeSequenceDataModel;
+                if (IsSequenceModelInProcessor(pickerModel))
+                {
+                    _uafMissingEncounterButtonsSince = -1f;
+                    return;
+                }
+            }
+
+            bool stalePres = bm.IsBoardStatePresentationLoaded();
+            var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(bm);
+            bool buttonsMissing = !IsBoardButtonsManagerBothButtonsActive(merchantButtons);
+            if (!stalePres && !buttonsMissing)
+            {
+                _uafMissingEncounterButtonsSince = -1f;
+                return;
+            }
+
+            if (_uafMissingEncounterButtonsSince < 0f)
+            {
+                _uafMissingEncounterButtonsSince = now;
+                return;
+            }
+
+            if (now - _uafMissingEncounterButtonsSince < UafMissingEncounterButtonsGraceSec)
+                return;
+            if (now - _uafLastEncounterButtonsRecoverUnscaled < 1.5f)
+                return;
+
+            _uafLastEncounterButtonsRecoverUnscaled = now;
+            _uafMissingEncounterButtonsSince = now;
+
+            if (stalePres && Data.TransitionIn is TransitionInComponent ti && IsUnityObjectAlive(ti) && _uafTiShowBoardStateMethod != null)
+            {
+                _ = _uafTiShowBoardStateMethod.Invoke(ti, null);
+            }
+            else if (IsUnityObjectAlive(merchantButtons))
+            {
+                HideDefaultCombatButtonsSafely(bm);
+                _bbmShowButtonsMethod ??= merchantButtons.GetType().GetMethod("ShowButtons", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                _bbmShowButtonsMethod?.Invoke(merchantButtons, null);
+            }
+            else if (Data.TransitionIn is TransitionInComponent tiFallback && IsUnityObjectAlive(tiFallback) && _uafTiShowBoardStateMethod != null)
+            {
+                _ = _uafTiShowBoardStateMethod.Invoke(tiFallback, null);
+            }
+
+            int cnt = Interlocked.Increment(ref _uafEncounterButtonsRecoveredCount);
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"[UpperAreaRootFix][R10b] Layer 4 稳态自愈：Encounter 态缺失刷新/继续按钮已持续 {UafMissingEncounterButtonsGraceSec:0.0}s，已自动恢复 " +
+                $"(stalePres={stalePres}, buttonsMissing={buttonsMissing}, enc={Data.CurrentEncounterId}, total={cnt})");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[UpperAreaRootFix][R10b] MonitorAndHealMissingEncounterButtons 异常: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// R9a：为原版缺少 try/finally 的 BoardManager.LoadBoardStatePresentation() 挂载同步/异步 Finalizer，
+    /// 一旦出现异常或取消，立刻复位 IsBoardStatePresentationLoading = false 杜绝永久锁死交互与 Layer 4。
+    /// </summary>
+    private static Exception UpperAreaLoadBoardStatePresentationFinalizer(BoardManager __instance, Exception __exception, ref Task __result)
+    {
+        if (__exception != null)
+        {
+            ResetBoardStatePresentationLoadingSafe(__instance, "SyncException:" + __exception.GetType().Name);
+            return __exception;
+        }
+        if (__result == null) return null;
+        if (__result.IsCompleted)
+        {
+            if (__result.IsFaulted || __result.IsCanceled)
+            {
+                ResetBoardStatePresentationLoadingSafe(__instance, __result.IsCanceled ? "SyncCanceled" : "SyncFault");
+            }
+            return null;
+        }
+        __result = WrapSafeLoadBoardStatePresentationTask(__result, __instance);
+        return null;
+    }
+
+    private static async Task WrapSafeLoadBoardStatePresentationTask(Task inner, BoardManager bm)
+    {
+        try
+        {
+            await inner;
+        }
+        catch (OperationCanceledException)
+        {
+            ResetBoardStatePresentationLoadingSafe(bm, "AsyncCanceled");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            ResetBoardStatePresentationLoadingSafe(bm, "AsyncFault:" + ex.GetType().Name);
+            throw;
+        }
+    }
+
+    private static void ResetBoardStatePresentationLoadingSafe(BoardManager bm, string reason)
+    {
+        if (!IsUnityObjectAlive(bm)) return;
+        try
+        {
+            if (bm.IsBoardStatePresentationLoading && _uafBmSetBoardStatePresLoadingMethod != null)
+            {
+                _uafBmSetBoardStatePresLoadingMethod.Invoke(bm, new object[] { false });
+                int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][R9a] 已兜底复位 IsBoardStatePresentationLoading=false (reason={reason}, total={cnt})");
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// R9b：为原版缺少 try/finally 的 BoardManager.RevealCarpet() 挂载同步/异步 Finalizer，
+    /// 异常/取消时自动调用 ResetCarpetRoll() 取消事件订阅并复位 _isUnrolling = false。
+    /// </summary>
+    private static Exception UpperAreaRevealCarpetFinalizer(BoardManager __instance, Exception __exception, ref Task __result)
+    {
+        if (__exception != null)
+        {
+            ResetCarpetUnrollingSafe(__instance, "SyncException:" + __exception.GetType().Name);
+            return __exception;
+        }
+        if (__result == null) return null;
+        if (__result.IsCompleted)
+        {
+            if (__result.IsFaulted || __result.IsCanceled)
+            {
+                ResetCarpetUnrollingSafe(__instance, __result.IsCanceled ? "SyncCanceled" : "SyncFault");
+            }
+            return null;
+        }
+        __result = WrapSafeRevealCarpetTask(__result, __instance);
+        return null;
+    }
+
+    private static async Task WrapSafeRevealCarpetTask(Task inner, BoardManager bm)
+    {
+        try
+        {
+            await inner;
+        }
+        catch (OperationCanceledException)
+        {
+            ResetCarpetUnrollingSafe(bm, "AsyncCanceled");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            ResetCarpetUnrollingSafe(bm, "AsyncFault:" + ex.GetType().Name);
+            throw;
+        }
+    }
+
+    private static void ResetCarpetUnrollingSafe(BoardManager bm, string reason)
+    {
+        if (!IsUnityObjectAlive(bm)) return;
+        try
+        {
+            if (bm.IsCarpetUnrolling)
+            {
+                if (_uafBmResetCarpetRollMethod != null)
+                {
+                    _uafBmResetCarpetRollMethod.Invoke(bm, null);
+                }
+                else
+                {
+                    _uafBmIsUnrollingField?.SetValue(bm, false);
+                }
+                int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][R9b] 已兜底复位 IsCarpetUnrolling=false (reason={reason}, total={cnt})");
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// R9c：监控并解封会永久阻止 Layer 4 进入的 5 类外围锁：
+    /// 1) 假 AppState.IsWaitingForServerResponse（无在途 Cmd 且无排队包持续 >= 6s）；
+    /// 2) Layer 1 串行队列泵无推进卡死（>= 12s）；
+    /// 3) AppState.SimHandlersProcessing 卡死（无在途 Cmd 持续 >= 12s）；
+    /// 4) IsBoardStatePresentationLoading 卡死（非新日过场持续 >= 12s）；
+    /// 5) IsCarpetUnrolling 卡死（非新日过场持续 >= 12s）。
+    /// </summary>
+    private static void MonitorAndHealStuckOuterEntryLocks(BoardManager bm, float now)
+    {
+        if (IsNewDayTransitionActiveOrPending() || IsStartupAppState(AppState.CurrentState))
+        {
+            ResetOuterLockWatchdogTimers();
+            return;
+        }
+
+        bool cmdBusy = IsCmdProcessingSafe();
+
+        // 1. Layer 1 串行泵超时卡滞自愈（>= 12s 无任何队列推进）
+        if (_uafPumpActive && _uafPumpLastProgressUnscaled > 0f && (now - _uafPumpLastProgressUnscaled) >= UafOuterLockHardTimeoutSec)
+        {
+            _uafPumpActive = false;
+            _uafActiveSimTask = null;
+            _uafActiveStateTask = null;
+            _uafPumpLastProgressUnscaled = -1f;
+            int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"[UpperAreaRootFix][R9c] Layer 1 串行消息泵超过 {UafOuterLockHardTimeoutSec:0.0}s 无推进，已强制解封 (queueLen={_uafMsgQueue.Count}, total={cnt})");
+            if (_uafMsgQueue.Count > 0 && Data.Run != null)
+            {
+                _ = PumpSerializedNetMessagesAsync(Volatile.Read(ref _uafQueueRunGen));
+            }
+        }
+
+        // 2. 孤儿 AppState.IsWaitingForServerResponse（无真实在途 HTTP Cmd 且串行队列空闲 >= 6s）
+        if (AppState.IsWaitingForServerResponse && !cmdBusy && !IsSerializedNetMessageQueueBusy)
+        {
+            if (_uafWaitingServerOrphanObservedSince < 0f)
+            {
+                _uafWaitingServerOrphanObservedSince = now;
+            }
+            else if ((now - _uafWaitingServerOrphanObservedSince) >= UafWaitingServerOrphanTimeoutSec)
+            {
+                AppState.IsWaitingForServerResponse = false;
+                _uafRaisedWaitingForServer = false;
+                _uafWaitingServerOrphanObservedSince = -1f;
+                int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][R9c] 检测到孤儿 IsWaitingForServerResponse=true（无在途 Cmd）超过 {UafWaitingServerOrphanTimeoutSec:0.0}s，已安全复位 (total={cnt})");
+            }
+        }
+        else
+        {
+            _uafWaitingServerOrphanObservedSince = -1f;
+        }
+
+        // 3. AppState.SimHandlersProcessing 超过原版全部 10s WaitUntil 极限仍未释放（>= 12s 且无在途 Cmd）
+        if (AppState.SimHandlersProcessing && !cmdBusy)
+        {
+            if (_uafSimHandlerStuckObservedSince < 0f)
+            {
+                _uafSimHandlerStuckObservedSince = now;
+            }
+            else if ((now - _uafSimHandlerStuckObservedSince) >= UafOuterLockHardTimeoutSec)
+            {
+                bool clearedAny = false;
+                try
+                {
+                    var gsh = _uafAppStateGameSimHandlerField?.GetValue(null);
+                    if (gsh != null && _uafGameSimHandlerSetProcMethod != null)
+                    {
+                        _uafGameSimHandlerSetProcMethod.Invoke(gsh, new object[] { false });
+                        clearedAny = true;
+                    }
+                    var gsth = _uafAppStateGameStateHandlerField?.GetValue(null);
+                    if (gsth != null)
+                    {
+                        if (_uafGameStateHandlerSetProcMethod != null)
+                        {
+                            _uafGameStateHandlerSetProcMethod.Invoke(gsth, new object[] { false });
+                            clearedAny = true;
+                        }
+                        if (_uafGameStateHandlerPrivateProcField != null)
+                        {
+                            _uafGameStateHandlerPrivateProcField.SetValue(gsth, false);
+                            clearedAny = true;
+                        }
+                    }
+                }
+                catch { }
+                _uafActiveSimTask = null;
+                _uafActiveStateTask = null;
+                _uafSimHandlerStuckObservedSince = -1f;
+                if (clearedAny)
+                {
+                    _uafRespawnAttemptsByKey.Clear();
+                    int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[UpperAreaRootFix][R9c] 检测到 SimHandlersProcessing 持续超过 {UafOuterLockHardTimeoutSec:0.0}s 未释放，已安全解封恢复交互与自愈 (total={cnt})");
+                }
+            }
+        }
+        else
+        {
+            _uafSimHandlerStuckObservedSince = -1f;
+        }
+
+        // 4. IsBoardStatePresentationLoading 持续超过 12s
+        if (bm.IsBoardStatePresentationLoading)
+        {
+            if (_uafPresLoadingObservedSince < 0f)
+            {
+                _uafPresLoadingObservedSince = now;
+            }
+            else if ((now - _uafPresLoadingObservedSince) >= UafOuterLockHardTimeoutSec)
+            {
+                _uafPresLoadingObservedSince = -1f;
+                ResetBoardStatePresentationLoadingSafe(bm, "Watchdog12s");
+            }
+        }
+        else
+        {
+            _uafPresLoadingObservedSince = -1f;
+        }
+
+        // 5. IsCarpetUnrolling 持续超过 12s
+        if (bm.IsCarpetUnrolling)
+        {
+            if (_uafCarpetUnrollingObservedSince < 0f)
+            {
+                _uafCarpetUnrollingObservedSince = now;
+            }
+            else if ((now - _uafCarpetUnrollingObservedSince) >= UafOuterLockHardTimeoutSec)
+            {
+                _uafCarpetUnrollingObservedSince = -1f;
+                ResetCarpetUnrollingSafe(bm, "Watchdog12s");
+            }
+        }
+        else
+        {
+            _uafCarpetUnrollingObservedSince = -1f;
+        }
+    }
+
+    /// <summary>供 GameInspector (/inspect) 输出全部上半区实时锁状态，彻底消灭 -nolog 模式下的黑盒排查。</summary>
+    internal static Dictionary<string, object> GetUpperAreaLockSnapshot()
+    {
+        var bm = GameInspector.GetBoardManagerCached() as BoardManager;
+        bool bmAlive = IsUnityObjectAlive(bm);
+        return new Dictionary<string, object>
+        {
+            ["waitingForServer"] = SafeReadBool(() => AppState.IsWaitingForServerResponse),
+            ["cmdProcessing"] = IsCmdProcessingSafe(),
+            ["simHandlersProcessing"] = SafeReadBool(() => AppState.SimHandlersProcessing),
+            ["serializedQueueBusy"] = IsSerializedNetMessageQueueBusy,
+            ["serializedQueueLen"] = _uafMsgQueue.Count,
+            ["canDisplaySequenceNodes"] = SafeReadBool(() => Data.CanWeDisplaySequenceNodes),
+            ["hasCardsPendingRemoval"] = SafeReadBool(() => Data.CardRemoval != null && Data.CardRemoval.HasCardsPendingRemoval()),
+            ["pendingRemovalCount"] = SafeReadInt(() => Data.CardRemoval?.CardsPendingRemoval?.Count ?? 0),
+            ["transitionInProcessing"] = SafeReadBool(() => Data.TransitionIn != null && Data.TransitionIn.IsProcessing),
+            ["transitionOutProcessing"] = SafeReadBool(() => Data.TransitionOut != null && Data.TransitionOut.IsProcessing),
+            ["pickerExiting"] = SafeReadBool(() => EncounterPickerMapController.IsExiting),
+            ["pickerAnimComplete"] = SafeReadBool(() => EncounterPickerMapController.PickerAnimationComplete),
+            ["boardBusy"] = bmAlive && IsBoardManagerBusy(bm),
+            ["boardStatePresLoading"] = bmAlive && SafeReadBool(() => bm.IsBoardStatePresentationLoading),
+            ["carpetUnrolling"] = bmAlive && SafeReadBool(() => bm.IsCarpetUnrolling),
+            ["respawnInFlight"] = _uafRespawnInFlight,
+            ["newDayTransitionActive"] = IsNewDayTransitionActiveOrPending(),
+        };
+    }
+
+    private static bool SafeReadBool(Func<bool> getter)
+    {
+        try { return getter(); } catch { return false; }
+    }
+
+    private static int SafeReadInt(Func<int> getter)
+    {
+        try { return getter(); } catch { return 0; }
     }
 
     /// <summary>
@@ -2136,6 +3236,27 @@ internal static partial class CompatAuditPatch
                     || !revealDone
                     || (rc.BoxCollider != null && !rc.BoxCollider.enabled)
                     || IsVisualScaleCollapsed(rc.transform.localScale))
+                {
+                    return true;
+                }
+            }
+            else if (ctrl is SkillController sc)
+            {
+                if (sc.IsDragging || sc.IsLockedToSocket || sc.IsPurchasedFromClick) continue;
+
+                bool revealDone = _w5SkillRevealCompleteField == null || (_w5SkillRevealCompleteField.GetValue(sc) is bool done && done);
+                bool tokenInactive = sc.TokenAnchor != null && !sc.TokenAnchor.gameObject.activeInHierarchy;
+                GameObject curFrame = _w5SkillCurrentFrameField?.GetValue(sc) as GameObject;
+                bool frameInactive = curFrame != null && !curFrame.activeInHierarchy;
+                if (!sc.gameObject.activeInHierarchy
+                    || !sc.IsCardVisible
+                    || !revealDone
+                    || tokenInactive
+                    || frameInactive
+                    || sc.transform.parent == null
+                    || !sc.transform.parent.gameObject.activeInHierarchy
+                    || (sc.BoxCollider != null && !sc.BoxCollider.enabled)
+                    || IsVisualScaleCollapsed(sc.transform.localScale))
                 {
                     return true;
                 }
@@ -2419,6 +3540,18 @@ internal static partial class CompatAuditPatch
                 var entry = _uafTrackedRewardCleanups[k];
                 entry.ObservedSince += pausedDelta;
                 _uafTrackedRewardCleanups[k] = entry;
+            }
+        }
+
+        if (_uafPoseDriftObservedSince.Count > 0)
+        {
+            _uafStaleKeyPruneScratch.Clear();
+            foreach (var kv in _uafPoseDriftObservedSince)
+                _uafStaleKeyPruneScratch.Add(kv.Key);
+            for (int i = 0; i < _uafStaleKeyPruneScratch.Count; i++)
+            {
+                int k = _uafStaleKeyPruneScratch[i];
+                _uafPoseDriftObservedSince[k] += pausedDelta;
             }
         }
     }
@@ -2906,6 +4039,14 @@ internal static partial class CompatAuditPatch
                 $"[UpperAreaRootFix][R2b] 已回收 opponentBoardAnchor 下 {orphanEvicted} 个脱管活跃幽灵控制器 (totalEvicted={total})");
             try { _uafBmCleanUpOppSocketsMethod?.Invoke(bm, null); } catch { }
         }
+
+        // B025 残余漏口修复：在 Choice / TournamentPvpChoice 态下，一旦 R2a/R2b 驱逐了僵尸遭遇卡，
+        // 立即用确定性本地坐标重排剩余存活选卡，防止剩余 3 卡滞留在原 4 卡非对称弧形坐标上。
+        if ((dictEvicted > 0 || orphanEvicted > 0)
+            && curRunStateForOrphan is ERunState.Choice or ERunState.TournamentPvpChoice)
+        {
+            NormalizeChoiceSocketsDeterministic(bm, cardsOrNull: null, reason: "R2.PostZombieEvict");
+        }
     }
 
     private static bool ForceEvictZombieCardController(BoardManager bm, Card card, CardController ctrl, string reason)
@@ -3135,6 +4276,465 @@ internal static partial class CompatAuditPatch
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("[UpperAreaRootFix] HealStaleLockedSelectionEncounters 异常: " + ex.Message);
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  R11（#520/#528 卡牌/野怪 2x 放大悬浮卡死 + #532–#538 触发上下跳永久错位）
+    // ════════════════════════════════════════════════════════════════════════
+
+    private static Vector3 ResolveExpectedCardScale(CardController cc)
+    {
+        if (!IsUnityObjectAlive(cc)) return Vector3.one;
+        Vector3 sockScale = cc.SocketScale;
+        if (IsVisualScaleCollapsed(sockScale) || float.IsNaN(sockScale.x) || float.IsNaN(sockScale.y) || float.IsNaN(sockScale.z))
+            return Vector3.one;
+        return sockScale;
+    }
+
+    private static bool IsCardControllerHasVisualProxySafe(CardController cc)
+    {
+        try
+        {
+            return cc != null && _w5CardCtrlHasVisualProxyProp?.GetValue(cc) is bool hp && hp;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsCardCurrentlyShownInTooltip(CardController cc)
+    {
+        if (!IsUnityObjectAlive(cc) || cc.CardData == null) return false;
+        try
+        {
+            var tp = Data.TooltipParentComponent;
+            if (!IsUnityObjectAlive(tp) || !tp.IsPrimaryTooltipDisplayed) return false;
+
+            bool Matches(object ctrlObj)
+            {
+                if (ctrlObj == null) return false;
+                if (ctrlObj is UnityEngine.Object uo && uo == null) return false;
+                Card shown = (_uafTooltipCurrentCardProp?.GetValue(ctrlObj) ?? _uafTooltipCurrentCardField?.GetValue(ctrlObj)) as Card;
+                if (shown == null) return false;
+                return ReferenceEquals(shown, cc.CardData) || shown.InstanceId == cc.CardData.InstanceId;
+            }
+
+            if (Matches(_uafTooltipPrimaryCtrlProp?.GetValue(tp))) return true;
+            if (Matches(_uafTooltipSecondaryCtrlProp?.GetValue(tp))) return true;
+        }
+        catch { }
+        return false;
+    }
+
+    private static void ForceRestoreCardPoseToSocket(CardController cc, bool hideTooltips, string reason)
+    {
+        if (!IsUnityObjectAlive(cc) || cc.transform.parent == null || cc.IsPurchasedFromClick) return;
+        if (cc is ItemController ic && ic.IsDragging) return;
+        if (IsCardControllerHasVisualProxySafe(cc)) return;
+
+        Transform t = cc.transform;
+        try { DOTween.Kill(t, complete: false); } catch { }
+        try { DOTween.Kill($"{t.GetInstanceID()}-Move", complete: false); } catch { }
+
+        if (cc.IsHovering)
+        {
+            try { cc.ResetPosition(hideTooltips); } catch { }
+            if (cc.IsHovering)
+            {
+                try { _uafCardCtrlIsHoveringSetter?.Invoke(cc, new object[] { false }); } catch { }
+            }
+        }
+
+        Vector3 expectedLocal = cc.GetDestinationOffset();
+        Vector3 expectedScale = ResolveExpectedCardScale(cc);
+        t.localPosition = expectedLocal;
+        t.localScale = expectedScale;
+
+        try { cc.SetArtLayerDefault(); } catch { }
+
+        if (cc is EncounterController ec)
+        {
+            try { _uafEcEndFullscreenInspMethod?.Invoke(ec, null); } catch { }
+            try { _uafEcRestoreBannerInspMethod?.Invoke(ec, null); } catch { }
+        }
+
+        int cnt = Interlocked.Increment(ref _uafCardPoseHealedCount);
+        if (cnt <= 10 || cnt % 20 == 0)
+        {
+            BazaarLauncherPlugin.Log?.LogInfo(
+                $"[UpperAreaRootFix][R11] 已恢复异常放大/错位卡牌 ({reason}, type={cc.GetType().Name}, inst={cc.CardData?.InstanceId}, total={cnt})");
+        }
+    }
+
+    /// <summary>
+    /// R11a（#532–#538 源头根治）：接管 TweenAVFXMod.ApplyModifier 的 ProjectileSource 分支。
+    /// 解决原版 4 处根因缺陷：
+    ///   1) 高频触发二次 DelayedCall 调 DOTween.Kill(text) (complete:false) 后，modEntry.forceReset==false 导致 ResetPosition 空跑、新 DOMove/DOPunch 从半空叠加；
+    ///   2) 原版 DOPunchPosition(offset + target.position) 误把世界坐标叠加进相对 punch 向量；
+    ///   3) 原版 ResetPosition 误用 target.parent.position + cardController.socketOffset（忽略父节点旋转/缩放），改为本地坐标 target.localPosition = cardController.GetDestinationOffset()；
+    ///   4) 补齐 OnComplete + OnKill 无条件本地归位与交互/拖拽/悬停/锁卡期保护，彻底消灭触发上下跳后永久错位。
+    /// </summary>
+    private static bool UpperAreaTweenAvfxApplyModifierPrefix(AbilityVFX abilityVFX, ModEntry modEntry)
+    {
+        if (abilityVFX == null || modEntry == null || modEntry.tweenTarget != TweenTarget.ProjectileSource)
+            return true;
+
+        try
+        {
+            Card srcCard = abilityVFX.data?.SourceCard;
+            CardController cardController = srcCard != null ? Data.CardAndSkillLookup?.GetCardController(srcCard) : null;
+            if (!IsUnityObjectAlive(cardController))
+                return false;
+
+            Transform target = cardController.transform;
+            if (target == null)
+                return false;
+
+            float mirrorSign = (modEntry.mirror && abilityVFX.sourcePosition.z > 0f) ? -1f : 1f;
+            Vector3 offset = new Vector3(
+                modEntry.position.x * mirrorSign,
+                modEntry.position.y * mirrorSign,
+                modEntry.position.z * mirrorSign);
+
+            LoopType loopType = modEntry.loopType switch
+            {
+                TweenLoop.Incremental => LoopType.Incremental,
+                TweenLoop.Restart => LoopType.Restart,
+                TweenLoop.Yoyo => LoopType.Yoyo,
+                _ => LoopType.Restart,
+            };
+            int loops = modEntry.loopType != TweenLoop.None ? modEntry.loops : 0;
+            float delay = Mathf.Max(0f, modEntry.delay);
+            float duration = Mathf.Max(0.01f, modEntry.duration);
+            TheBazaar.TweenType tweenType = modEntry.tweenType;
+            bool isShake = modEntry.shake;
+            bool isPunch = modEntry.punch;
+            float strength = modEntry.strength;
+            int vibrate = modEntry.vibrate;
+            float randomness = modEntry.randomness;
+            bool fadeOut = modEntry.fadeOut;
+            float elasticity = modEntry.elasticity;
+            Ease ease = modEntry.ease;
+
+            int targetInstId = target.GetInstanceID();
+            float activeSpan = Mathf.Clamp(delay + duration * Mathf.Max(1, loops + 1) + 0.25f, 0.25f, 2.5f);
+            _uafCardTriggerTweenActiveUntil[targetInstId] = Time.unscaledTime + activeSpan;
+            Interlocked.Increment(ref _uafTweenDriftGuardedCount);
+
+            void ResetCardToAuthoritativeSocket()
+            {
+                if (!IsUnityObjectAlive(cardController)) return;
+                Transform tr = cardController.transform;
+                if (tr == null || tr.parent == null) return;
+                if (cardController.IsHovering || cardController.HoveredTooltipIsLocked()) return;
+                if (cardController is ItemController ic && ic.IsDragging) return;
+                if (IsCardControllerHasVisualProxySafe(cardController)) return;
+                if (_w5CardCtrlMoveSequenceField?.GetValue(cardController) != null) return;
+                tr.localPosition = cardController.GetDestinationOffset();
+            }
+
+            DOVirtual.DelayedCall(delay, () =>
+            {
+                try
+                {
+                    if (!IsUnityObjectAlive(cardController)) return;
+                    Transform tr = cardController.transform;
+                    if (tr == null || tr.parent == null || !cardController.gameObject.activeInHierarchy) return;
+                    if (cardController.IsHovering || cardController.HoveredTooltipIsLocked()) return;
+                    if (cardController is ItemController ic && ic.IsDragging) return;
+                    if (IsCardControllerHasVisualProxySafe(cardController)) return;
+                    if (_w5CardCtrlMoveSequenceField?.GetValue(cardController) != null) return;
+
+                    string tweenId = $"{tr.GetInstanceID()}-{tweenType}";
+                    DOTween.Kill(tweenId, complete: false);
+                    // 关键：每次新触发前无条件本地归位到权威卡槽基准，彻底杜绝半空起点累计偏移
+                    ResetCardToAuthoritativeSocket();
+
+                    if (tweenType != TheBazaar.TweenType.Move) return;
+
+                    _uafCardTriggerTweenActiveUntil[tr.GetInstanceID()] = Time.unscaledTime + Mathf.Clamp(duration * Mathf.Max(1, loops + 1) + 0.2f, 0.2f, 2.2f);
+
+                    if (isShake)
+                    {
+                        DG.Tweening.ShortcutExtensions.DOShakePosition(tr, duration, strength, vibrate, randomness, snapping: false, fadeOut)
+                            .SetEase(ease)
+                            .SetLoops(loops, loopType)
+                            .SetId(tweenId)
+                            .OnComplete(ResetCardToAuthoritativeSocket)
+                            .OnKill(ResetCardToAuthoritativeSocket);
+                    }
+                    else if (isPunch)
+                    {
+                        // 修正原版把世界坐标 target.position 错加进相对 punch 向量的缺陷
+                        DG.Tweening.ShortcutExtensions.DOPunchPosition(tr, offset, duration, vibrate, elasticity)
+                            .SetEase(ease)
+                            .SetLoops(loops, loopType)
+                            .SetId(tweenId)
+                            .OnComplete(ResetCardToAuthoritativeSocket)
+                            .OnKill(ResetCardToAuthoritativeSocket);
+                    }
+                    else
+                    {
+                        Vector3 baseWorldPos = tr.position;
+                        DG.Tweening.ShortcutExtensions.DOMove(tr, baseWorldPos + offset, duration)
+                            .SetEase(ease)
+                            .SetLoops(loops, loopType)
+                            .SetId(tweenId)
+                            .OnComplete(ResetCardToAuthoritativeSocket)
+                            .OnKill(ResetCardToAuthoritativeSocket);
+                    }
+                    DOTween.Restart(tweenId);
+                }
+                catch { }
+            });
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[UpperAreaRootFix][R11] UpperAreaTweenAvfxApplyModifierPrefix 异常: " + ex.Message);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// R11a（#520/#528 源头根治 1）：全局 Hover 互斥——任意卡牌进入 HoverMove() 前，
+    /// 自动归位其余处于 IsHovering 且未锁卡检视的卡牌，彻底杜绝多张卡同时 2x 放大悬浮叠压。
+    /// </summary>
+    private static void UpperAreaCardHoverMovePrefix(CardController __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return;
+            var dict = Data.CardAndSkillLookup?.CardControllerDictionary;
+            if (dict == null || dict.Count == 0) return;
+
+            _uafHoverResetScratch.Clear();
+            foreach (var kv in dict)
+            {
+                CardController other = kv.Value;
+                if (!IsUnityObjectAlive(other) || ReferenceEquals(other, __instance)) continue;
+                if (!other.IsHovering) continue;
+                if (other.HoveredTooltipIsLocked()) continue;
+                if (other is ItemController ic && ic.IsDragging) continue;
+                _uafHoverResetScratch.Add(other);
+            }
+
+            for (int i = 0; i < _uafHoverResetScratch.Count; i++)
+            {
+                ForceRestoreCardPoseToSocket(_uafHoverResetScratch[i], hideTooltips: false, "HoverMutex");
+            }
+            _uafHoverResetScratch.Clear();
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// R11a（#520/#528 源头根治 2）：补齐原版 CardController.ResetPosition() 漏还原 transform.localScale 的缺口。
+    /// </summary>
+    private static void UpperAreaCardResetPositionPostfix(CardController __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance) || __instance.IsPurchasedFromClick) return;
+            if (__instance is ItemController ic && ic.IsDragging) return;
+            Vector3 expectedScale = ResolveExpectedCardScale(__instance);
+            if ((__instance.transform.localScale - expectedScale).sqrMagnitude > 0.0025f)
+            {
+                __instance.transform.localScale = expectedScale;
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// R11a（#520/#528 源头根治 3）：原版 ItemController.OnDisable() 仅调 MoveSequence?.Kill()（complete:false），
+    /// 开关背包/进冒险/Recap 隐藏再显示后悬停卡会永久卡在镜头前 2x 位置；在禁用前强制复位至卡槽与正常缩放。
+    /// </summary>
+    private static void UpperAreaItemOnDisablePrefix(ItemController __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance) || __instance.IsPurchasedFromClick || __instance.IsDragging) return;
+            if (__instance.transform.parent == null || IsCardControllerHasVisualProxySafe(__instance)) return;
+
+            bool needsSnap = __instance.IsHovering
+                || (__instance.transform.localPosition - __instance.GetDestinationOffset()).sqrMagnitude > 0.04f
+                || (__instance.transform.localScale - ResolveExpectedCardScale(__instance)).sqrMagnitude > 0.01f;
+            if (!needsSnap) return;
+
+            ForceRestoreCardPoseToSocket(__instance, hideTooltips: false, "ItemOnDisable");
+        }
+        catch { }
+    }
+
+    private static Card ResolveTooltipCurrentCard(CardTooltipController controller)
+    {
+        if (!IsUnityObjectAlive(controller)) return null;
+        try
+        {
+            return (_uafTooltipCurrentCardProp?.GetValue(controller) ?? _uafTooltipCurrentCardField?.GetValue(controller)) as Card;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// R11a（#520/#528 源头根治 4）：Desktop/Mobile LockModeController 追踪上次锁卡对象，
+    /// 切卡锁定或 Unlock 时 CurrentCard 已变/清空仍能 100% 归位旧放大卡。
+    /// </summary>
+    private static void UpperAreaLockModeLockPrefix(CardTooltipController controller)
+    {
+        try
+        {
+            Card curCard = ResolveTooltipCurrentCard(controller);
+            CardController incoming = curCard != null
+                ? Data.CardAndSkillLookup?.GetCardController(curCard)
+                : null;
+
+            if (_uafLockedCardRef != null && _uafLockedCardRef.TryGetTarget(out var prev) && IsUnityObjectAlive(prev)
+                && !ReferenceEquals(prev, incoming))
+            {
+                ForceRestoreCardPoseToSocket(prev, hideTooltips: false, "LockSwitchPrev");
+            }
+
+            _uafLockedCardRef = IsUnityObjectAlive(incoming) ? new WeakReference<CardController>(incoming) : null;
+        }
+        catch { }
+    }
+
+    private static void UpperAreaLockModeUnlockPostfix(CardTooltipController controller)
+    {
+        try
+        {
+            if (_uafLockedCardRef == null) return;
+            if (_uafLockedCardRef.TryGetTarget(out var tracked) && IsUnityObjectAlive(tracked))
+            {
+                Card curCard = ResolveTooltipCurrentCard(controller);
+                CardController current = curCard != null
+                    ? Data.CardAndSkillLookup?.GetCardController(curCard)
+                    : null;
+                if (!ReferenceEquals(tracked, current) || !tracked.PositionedInSocket || tracked.IsHovering)
+                {
+                    if (!tracked.HoveredTooltipIsLocked())
+                    {
+                        ForceRestoreCardPoseToSocket(tracked, hideTooltips: false, "UnlockTrackedFallback");
+                    }
+                }
+            }
+            _uafLockedCardRef = null;
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// R11b（#520/#528 + #532–#538 全态稳态自愈）：每 0.5s 巡检存活 ItemController 与 EncounterController，
+    /// 严守零误伤原则（放行拖拽中、合法锁卡检视、当前鼠标/触控正悬停且 Tooltip 正展示该卡、在途 MoveSequence、
+    /// 及合法战斗短时触发跳动窗），仅对持续 >= 0.9s 的异常残余放大/悬浮/纵轴偏移自动回正。
+    /// </summary>
+    private static void MonitorAndHealStuckCardPoseAndZoom(BoardManager bm, float now)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(bm)
+                || Data.IsStorageOpen
+                || bm.IsRecapViewOpen
+                || bm.IsBoardFlipped
+                || bm.IsUpdatingBoard
+                || bm.StorageMoving
+                || CardController.IsAnyCardDragging
+                || IsNewDayTransitionActiveOrPending())
+            {
+                _uafPoseDriftObservedSince.Clear();
+                return;
+            }
+
+            var dict = Data.CardAndSkillLookup?.CardControllerDictionary;
+            if (dict == null || dict.Count == 0)
+            {
+                _uafPoseDriftObservedSince.Clear();
+                return;
+            }
+
+            ERunState runState = Data.CurrentState?.StateName ?? ERunState.Choice;
+            bool inCombat = runState is ERunState.Combat or ERunState.PVPCombat;
+            bool inPedestal = runState == ERunState.Pedestal;
+            var curEncCtrl = Data.CurrentEncounterController;
+
+            _uafSeenZombieIdsScratch.Clear();
+            _uafHoverResetScratch.Clear();
+
+            foreach (var kv in dict)
+            {
+                CardController cc = kv.Value;
+                if (!IsUnityObjectAlive(cc)) continue;
+                if (cc is not ItemController && cc is not EncounterController) continue;
+                if (inCombat && cc is EncounterController) continue;
+                if (ReferenceEquals(cc, curEncCtrl)) continue;
+                if (!cc.gameObject.activeInHierarchy || cc.transform.parent == null) continue;
+                if (cc.IsPurchasedFromClick || cc.IsLockedToSocket || IsCardControllerHasVisualProxySafe(cc)) continue;
+                if (cc is ItemController ic && ic.IsDragging) continue;
+                if (_w5CardCtrlMoveSequenceField?.GetValue(cc) != null) continue;
+                if (cc.HoveredTooltipIsLocked()) continue;
+
+                bool legitimatelyHovered = cc.IsCursorOverCard && IsCardCurrentlyShownInTooltip(cc);
+                if (legitimatelyHovered) continue;
+
+                int instId = cc.transform.GetInstanceID();
+                if (_uafCardTriggerTweenActiveUntil.TryGetValue(instId, out float activeUntil))
+                {
+                    if (now < activeUntil) continue;
+                    _uafCardTriggerTweenActiveUntil.Remove(instId);
+                }
+
+                bool staleHover = cc.IsHovering;
+                Vector3 expectedScale = ResolveExpectedCardScale(cc);
+                bool badScale = (cc.transform.localScale - expectedScale).sqrMagnitude > 0.01f;
+                Vector3 expectedLocal = cc.GetDestinationOffset();
+                bool posDrifted = (!inPedestal || cc is EncounterController)
+                    && (cc.transform.localPosition - expectedLocal).sqrMagnitude > 0.04f;
+
+                if (!staleHover && !badScale && !posDrifted) continue;
+
+                _uafSeenZombieIdsScratch.Add(instId);
+                if (!_uafPoseDriftObservedSince.TryGetValue(instId, out float since))
+                {
+                    _uafPoseDriftObservedSince[instId] = now;
+                }
+                else if ((now - since) >= UafCardPoseDriftGraceSec)
+                {
+                    _uafHoverResetScratch.Add(cc);
+                    _uafPoseDriftObservedSince.Remove(instId);
+                }
+            }
+
+            if (_uafPoseDriftObservedSince.Count > 0)
+            {
+                _uafStaleKeyPruneScratch.Clear();
+                foreach (var kv in _uafPoseDriftObservedSince)
+                {
+                    if (!_uafSeenZombieIdsScratch.Contains(kv.Key))
+                        _uafStaleKeyPruneScratch.Add(kv.Key);
+                }
+                for (int i = 0; i < _uafStaleKeyPruneScratch.Count; i++)
+                {
+                    _uafPoseDriftObservedSince.Remove(_uafStaleKeyPruneScratch[i]);
+                }
+            }
+
+            for (int i = 0; i < _uafHoverResetScratch.Count; i++)
+            {
+                ForceRestoreCardPoseToSocket(_uafHoverResetScratch[i], hideTooltips: false, "SteadyStatePoseHeal");
+            }
+            _uafHoverResetScratch.Clear();
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[UpperAreaRootFix][R11] MonitorAndHealStuckCardPoseAndZoom 异常: " + ex.Message);
         }
     }
 }

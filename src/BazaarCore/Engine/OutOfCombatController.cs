@@ -253,10 +253,24 @@ public static class OutOfCombatController
         var cardsSnap = SnapshotOwnedCards(player);
 
         List<AuraEngine.AuraEffectTargetsSnapshot>? snapSink = captureAuraSnapshots ? new List<AuraEngine.AuraEffectTargetsSnapshot>() : null;
+        var watchedBefore = AbilityExecutor.CollectWatchedAttributeQuestSnapshots(player, repo.GameMode.StandardPrices);
         var transitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, snapSink);
         if (captureAuraSnapshots)
             result.FinalAuraSnapshots = snapSink ?? (IReadOnlyList<AuraEngine.AuraEffectTargetsSnapshot>)Array.Empty<AuraEngine.AuraEffectTargetsSnapshot>();
-        if (transitions.Count > 0)
+        bool hasWatchedAttrChanges = false;
+        if (watchedBefore != null)
+        {
+            for (int wi = 0; wi < watchedBefore.Count; wi++)
+            {
+                var w = watchedBefore[wi];
+                if (!w.Card.IsDestroyed && Math.Abs(w.Card.GetAttribute(w.AttrName, repo.GameMode.StandardPrices) - w.PrevValue) > 1e-6)
+                {
+                    hasWatchedAttrChanges = true;
+                    break;
+                }
+            }
+        }
+        if (transitions.Count > 0 || hasWatchedAttrChanges)
         {
             var visitedEnc = GetAttachedVisitedEncounters(player);
             var qCtx = new RuleExecutionContext(repo, RuleScope.OutOfCombat, player, null, new Random(0))
@@ -295,6 +309,27 @@ public static class OutOfCombatController
                 AbilityExecutor.TryAdvanceQuests("TTriggerOnCardStartedFlying", player, tr.SourceCard, tr.TargetCard, player, "Flying", 0, 1, "PVP", "", ctx);
                 AbilityExecutor.TryAdvanceQuests("TTriggerOnCardStartsFlying", player, tr.SourceCard, tr.TargetCard, player, "Flying", 0, 1, "PVP", "", ctx);
                 AbilityExecutor.TryAdvanceQuests("TTriggerOnCardAttributeChanged", player, tr.SourceCard, tr.TargetCard, player, "Flying", 0, 1, "PVP", "", ctx);
+            }
+            if (hasWatchedAttrChanges && watchedBefore != null)
+            {
+                int completedBefore = result.QuestCompletedCards.Count;
+                for (int wi = 0; wi < watchedBefore.Count; wi++)
+                {
+                    var w = watchedBefore[wi];
+                    if (w.Card.IsDestroyed) continue;
+                    double curVal = w.Card.GetAttribute(w.AttrName, repo.GameMode.StandardPrices);
+                    if (Math.Abs(curVal - w.PrevValue) <= 1e-6) continue;
+                    var ctx = qCtx.WithCards(null, w.Card, w.Card);
+                    ctx.LastAttributeChangeDelta = Math.Abs(curVal - w.PrevValue);
+                    AbilityExecutor.TryAdvanceQuests("TTriggerOnCardAttributeChanged", player, w.Card, w.Card, player, w.AttrName, w.PrevValue, curVal, "PVP", "", ctx);
+                }
+                if (result.QuestCompletedCards.Count > completedBefore)
+                {
+                    snapSink?.Clear();
+                    RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, snapSink);
+                    if (captureAuraSnapshots)
+                        result.FinalAuraSnapshots = snapSink ?? (IReadOnlyList<AuraEngine.AuraEffectTargetsSnapshot>)Array.Empty<AuraEngine.AuraEffectTargetsSnapshot>();
+                }
             }
         }
 
@@ -1378,6 +1413,23 @@ public static class OutOfCombatController
             }
         }
 
+        bool DispatchWatchedAuraQuestChanges(
+            List<(PlayerState Owner, CardInstance Card, string AttrName, double PrevValue)>? watched)
+        {
+            if (watched == null || watched.Count == 0) return false;
+            bool dispatchedAny = false;
+            for (int wi = 0; wi < watched.Count; wi++)
+            {
+                var w = watched[wi];
+                if (w.Card.IsDestroyed) continue;
+                double curVal = w.Card.GetAttribute(w.AttrName, repo.GameMode.StandardPrices);
+                if (Math.Abs(curVal - w.PrevValue) <= 1e-6) continue;
+                DispatchOutOfCombat("TTriggerOnCardAttributeChanged", w.Card, w.Card, player, w.AttrName, w.PrevValue, curVal);
+                dispatchedAny = true;
+            }
+            return dispatchedAny;
+        }
+
         bool trackSoldScope = string.Equals(eventType, "TTriggerOnCardSold", StringComparison.Ordinal) && sourceCard != null;
         if (trackSoldScope)
             AbilityExecutor.PushSoldCardScope(baseCtx, sourceCard, player);
@@ -1387,11 +1439,16 @@ public static class OutOfCombatController
             // 在派发前先确保光环已处于最新状态（被卖卡仍位于原槽位以锁定最新光环属性）
             List<AuraEngine.AuraEffectTargetsSnapshot>? preSnapSink =
                 captureAuraSnapshots ? new List<AuraEngine.AuraEffectTargetsSnapshot>() : null;
+            var preWatched = AbilityExecutor.CollectWatchedAttributeQuestSnapshots(player, repo.GameMode.StandardPrices);
             var preTransitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, preSnapSink);
             if (preTransitions.Count > 0)
             {
                 anyMutationAfterPreAura = true;
                 DispatchAuraFlyingTransitions(preTransitions);
+            }
+            if (DispatchWatchedAuraQuestChanges(preWatched))
+            {
+                anyMutationAfterPreAura = true;
             }
 
             // 若需在派发前腾出被卖卡槽位（已由 SoldCardScope 保留原网格与原槽位），在此先摘除再触发
@@ -1431,13 +1488,18 @@ public static class OutOfCombatController
             {
                 List<AuraEngine.AuraEffectTargetsSnapshot>? postSnapSink =
                     captureAuraSnapshots ? new List<AuraEngine.AuraEffectTargetsSnapshot>() : null;
+                var postWatched = AbilityExecutor.CollectWatchedAttributeQuestSnapshots(player, repo.GameMode.StandardPrices);
                 var postTransitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, postSnapSink);
-                // P2-3：末次光环若触发局外 Flying 跃迁，派发跃迁事件后补跑收敛重算（最多 4 轮防环），确保最终光环与快照均最新
-                for (int flyPass = 0; flyPass < 4 && postTransitions.Count > 0; flyPass++)
+                bool postWatchedChanged = DispatchWatchedAuraQuestChanges(postWatched);
+                // P2-3：末次光环若触发局外 Flying 跃迁或属性阈值任务推进，派发后补跑收敛重算（最多 4 轮防环），确保最终光环与快照均最新
+                for (int flyPass = 0; flyPass < 4 && (postTransitions.Count > 0 || postWatchedChanged); flyPass++)
                 {
-                    DispatchAuraFlyingTransitions(postTransitions);
+                    if (postTransitions.Count > 0)
+                        DispatchAuraFlyingTransitions(postTransitions);
                     postSnapSink?.Clear();
+                    postWatched = AbilityExecutor.CollectWatchedAttributeQuestSnapshots(player, repo.GameMode.StandardPrices);
                     postTransitions = RecalculateAllOutOfCombatAuras(player, repo, activeEncounterCard, selectionCards, postSnapSink);
+                    postWatchedChanged = DispatchWatchedAuraQuestChanges(postWatched);
                 }
                 if (captureAuraSnapshots)
                     result.FinalAuraSnapshots = postSnapSink ?? (IReadOnlyList<AuraEngine.AuraEffectTargetsSnapshot>)Array.Empty<AuraEngine.AuraEffectTargetsSnapshot>();

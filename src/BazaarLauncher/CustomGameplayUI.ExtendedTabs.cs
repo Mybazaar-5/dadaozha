@@ -1882,18 +1882,18 @@ internal sealed partial class CustomGameplayUI
         var title = _ui.CreateText("Title", hdr.transform, "侧边规则浮窗 · 贴边收纳设置（自由拖动吸边 · 右键快速切换）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 26f);
 
-        var btnResetDock = _ui.CreateButton("BtnResetHudDock", hdr.transform, "复位右侧贴边", 12f,
+        var btnResetDock = _ui.CreateButton("BtnResetHudDock", hdr.transform, "复位右侧默认", 12f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColGold, () =>
             {
                 ResetHudDockPosition();
-                SetStatus("侧边浮窗已复位至屏幕右侧中段并切换为极窄贴边耳标", false);
+                SetStatus("侧边浮窗已复位至屏幕右侧默认位置（主菜单展开 / 局内 F8 贴边常驻入口）", false);
                 RefreshExperienceControlsUi();
-                ShowToastBanner("侧边浮窗已复位至右侧极窄贴边耳标");
+                ShowToastBanner("侧边浮窗已复位至右侧默认位置");
             }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
         NativeUguiFactory.SetLayout(btnResetDock.Root, minW: 106f, prefW: 116f, minH: 26f);
 
         _ui.CreateText("Desc", dockCard.transform,
-            "收纳态仅在屏幕边缘露出 18×76 极窄半透明小耳标（空闲 42% 透明度，绝不遮挡金币/设置/卡面详情）；左键点击或向内划出即可展开，拖至左右边缘或右键随时贴边收纳。",
+            "收起态在屏幕边缘清晰展示 46×98「F8 菜单」暗金常驻按钮（绝不遮挡卡牌/商店/金币/设置）；左键点击或向内划出即可展开规则卡，再次点击打开 F8 控制台，拖动可自由吸边。",
             12.2f, NativeUguiFactory.ColCream);
 
         var sideRow = _ui.CreateHorizontalRow("DockSideRow", dockCard.transform, spacing: 6f);
@@ -1919,10 +1919,10 @@ internal sealed partial class CustomGameplayUI
         _experienceControlRefreshers.Add(() => StyleSelectableChip(btnRight, !IsHudDockedLeft()));
 
         var stateRow = _ui.CreateHorizontalRow("DockStateRow", dockCard.transform, spacing: 6f);
-        var stateLbl = _ui.CreateText("Lbl", stateRow.transform, "当前收纳态：", 13f, NativeUguiFactory.ColCream, wrap: false);
+        var stateLbl = _ui.CreateText("Lbl", stateRow.transform, "当前形态：", 13f, NativeUguiFactory.ColCream, wrap: false);
         NativeUguiFactory.SetLayout(stateLbl.gameObject, minW: 112f, prefW: 118f, minH: 26f);
 
-        var btnTuck = _ui.CreateButton("DockTuckNow", stateRow.transform, "极窄贴边耳标", 12f,
+        var btnTuck = _ui.CreateButton("DockTuckNow", stateRow.transform, "F8 贴边按钮", 12f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
             {
                 SetHudDockCollapsed(IsActiveHudContextInRun(), collapsed: true, persist: true);
@@ -1942,13 +1942,13 @@ internal sealed partial class CustomGameplayUI
 
         AddSimpleConfigToggle(
             dockCard.transform,
-            "空闲 6 秒自动贴边半隐收纳（展开卡片后鼠标移开 6 秒自动缩回极窄耳标，悬停时保持展开）",
+            "空闲 6 秒自动收起为贴边按钮（可选；关闭时展开的卡片保持常驻可见）",
             IsHudDockAutoTuckIdleEnabled,
             SetHudDockAutoTuckIdle);
 
         AddSimpleConfigToggle(
             dockCard.transform,
-            "主菜单默认保持贴边收纳（浏览英雄/藏品/图鉴时始终以极窄耳标停靠边缘）",
+            "主菜单默认收起为贴边 F8 按钮（浏览英雄/藏品/图鉴时更清爽）",
             () => IsHudDockCollapsed(isInRun: false),
             val =>
             {
@@ -1958,7 +1958,7 @@ internal sealed partial class CustomGameplayUI
 
         AddSimpleConfigToggle(
             dockCard.transform,
-            "局内默认保持贴边收纳（推荐开启，确保不遮挡卡牌、商店、技能与详情面板）",
+            "局内默认收起为贴边 F8 按钮（推荐开启，清晰可见且不遮挡卡牌、商店与技能）",
             () => IsHudDockCollapsed(isInRun: true),
             val =>
             {

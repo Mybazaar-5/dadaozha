@@ -8,21 +8,52 @@ namespace BazaarCore.Data;
 /// </summary>
 public sealed class LocalizationLoader : ILocalizationStore
 {
+    /// <summary>
+    /// 磁盘官方简体中文词库（zh-CN.bytes）健康词条数最低基线：
+    /// 官方完整 zh-CN.bytes 约 9,200+ 条，外挂补缺词典 custom_zh_overlay.json 仅 ~957 条；
+    /// 若磁盘文件低于此阈值则判定为残缺/错配词库，自动禁用会误杀原版池的中文标题白名单过滤。
+    /// </summary>
+    public const int HealthyOfficialEntryBaseline = 2000;
+
     private readonly Dictionary<string, string> _translations;
 
     /// <summary>空词库实例（当本地不存在 zh-CN.bytes 时使用）。</summary>
-    public static LocalizationLoader Empty { get; } = new(null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+    public static LocalizationLoader Empty { get; } = new(null, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), loadedFromFile: false);
 
     /// <inheritdoc />
     public int EntryCount => _translations.Count;
 
     /// <inheritdoc />
+    public int OfficialBaseEntryCount => _translations.Count;
+
+    /// <inheritdoc />
+    public int OverlayEntryCount => 0;
+
+    /// <inheritdoc />
+    public bool IsFileBackedOfficialBase { get; }
+
+    /// <inheritdoc />
+    public bool HasOfficialBaseLoaded
+        => IsFileBackedOfficialBase
+            ? _translations.Count >= HealthyOfficialEntryBaseline
+            : _translations.Count > 0;
+
+    /// <inheritdoc />
     public string? SourcePath { get; }
 
+    /// <inheritdoc />
+    public string? OfficialBaseSourcePath => SourcePath;
+
     public LocalizationLoader(string? sourcePath, Dictionary<string, string> translations)
+        : this(sourcePath, translations, loadedFromFile: false)
+    {
+    }
+
+    internal LocalizationLoader(string? sourcePath, Dictionary<string, string> translations, bool loadedFromFile)
     {
         SourcePath = sourcePath;
         _translations = translations ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        IsFileBackedOfficialBase = loadedFromFile;
     }
 
     /// <summary>
@@ -57,7 +88,13 @@ public sealed class LocalizationLoader : ILocalizationStore
                 dict[hash] = text;
         }
 
-        return new LocalizationLoader(resolvedPath, dict);
+        if (dict.Count < HealthyOfficialEntryBaseline)
+        {
+            Console.WriteLine(
+                $"[LocalizationLoader][WARN] 检测到 zh-CN.bytes 词条数异常偏低（{dict.Count} < 健康基线 {HealthyOfficialEntryBaseline}，路径：{resolvedPath}），将自动关闭中文标题白名单过滤以防止误杀原版卡池。");
+        }
+
+        return new LocalizationLoader(resolvedPath, dict, loadedFromFile: true);
     }
 
     /// <summary>

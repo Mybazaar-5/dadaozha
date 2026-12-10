@@ -396,7 +396,7 @@ public sealed class V13_1_WikiParityAndHour6Tests
     {
         var fx = Fx.Value;
 
-        // 1. 全表覆盖全部 136 只官方可实战野怪（含原漏 9 只），零调试怪/空手牌/失效白名单
+        // 1. 全表覆盖全部 134 只官方常规 PvE 可实战野怪，严格排除事件独占怪（Aleppa Tantius）与远征首领（Bananniboss），零调试怪/空手牌/失效白名单
         var allScheduledIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var roster in OfficialDaySchedule.CuratedDayRosters.Values)
         {
@@ -406,7 +406,9 @@ public sealed class V13_1_WikiParityAndHour6Tests
         foreach (string id in OfficialDaySchedule.LateGameRoster.AllIds())
             allScheduledIds.Add(id);
 
-        Assert.Equal(136, allScheduledIds.Count);
+        Assert.Equal(134, allScheduledIds.Count);
+        Assert.DoesNotContain("b988bbe5-35cf-445e-bea5-ec54b8daf54a", allScheduledIds); // Aleppa Tantius (Family Reunion 事件独占)
+        Assert.DoesNotContain("2048fa32-9254-4858-8ec4-ad2815977e0b", allScheduledIds); // Bananniboss (Tiny World 远征首领)
         foreach (string id in allScheduledIds)
         {
             var tpl = fx.Pool.Get(id);
@@ -414,8 +416,8 @@ public sealed class V13_1_WikiParityAndHour6Tests
                 $"精选野怪 {id} ({tpl?.InternalName}) 未通过实战合法性校验");
         }
 
-        // 核验全部原漏 9 只官方正式怪均已归位
-        string[] restoredMissing9 =
+        // 核验全部原漏 8 只官方常规正式怪均已归位（Aleppa Tantius 属 Stelle 事件 Family Reunion 独占，不得进入常规池）
+        string[] restoredRegularMissing8 =
         [
             "b79845a7-f806-4e7a-9011-d98ebd22a323", // Viper (Day 1 Right Silver)
             "f6962ffe-efdf-4da2-9803-6671f42d9811", // Happy Camper (Day 1 Right Silver)
@@ -424,10 +426,9 @@ public sealed class V13_1_WikiParityAndHour6Tests
             "f9e17ce4-c82d-44c2-8406-ad33277a3b1c", // Sergeant Suds (Day 6 Right Gold 1200HP)
             "69af3106-78fd-4a74-b150-ec41442cdbba", // Lich (Day 8 Right Legendary 1800HP)
             "74173ad7-8fea-442d-a7ec-ba0b604629c9", // Bloodreef Captain (Bronze) (Day 10 Left)
-            "b988bbe5-35cf-445e-bea5-ec54b8daf54a", // Aleppa Tantius (Day 9 Right Diamond)
             "265d1068-e90d-49c4-8013-ed2e856ead8f", // Property Baron (Day 11 Right Diamond)
         ];
-        foreach (string id in restoredMissing9)
+        foreach (string id in restoredRegularMissing8)
             Assert.Contains(id, allScheduledIds);
 
         // 2. Day 1 抽样 100 次：严格 3 只不重复，2 只 Lv1 Bronze + 1 只 Lv2 Silver（且低血 Viper 75HP 可正常出场）

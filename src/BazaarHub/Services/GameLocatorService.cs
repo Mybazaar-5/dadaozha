@@ -109,9 +109,12 @@ public sealed partial class GameLocatorService
             try
             {
                 FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(pluginPath);
-                pluginVer = !string.IsNullOrWhiteSpace(fvi.FileVersion)
-                    ? fvi.FileVersion
-                    : fvi.ProductVersion;
+                // 优先取 ProductVersion（三段 InformationalVersion），兼容四段 FileVersion 并去掉尾部 .0
+                string? rawVer = !string.IsNullOrWhiteSpace(fvi.ProductVersion) && SemVerComparer.TryParse(fvi.ProductVersion, out _)
+                    ? fvi.ProductVersion
+                    : (!string.IsNullOrWhiteSpace(fvi.FileVersion) ? fvi.FileVersion : fvi.ProductVersion);
+                string formatted = SemVerComparer.FormatDisplayVersion(rawVer);
+                pluginVer = string.IsNullOrWhiteSpace(formatted) ? null : formatted;
             }
             catch
             {

@@ -61,6 +61,15 @@ public sealed class GameDataRepository
 
     private readonly FrozenDictionary<string, CardTemplate> _startRunByHero;
 
+    /// <summary>磁盘官方词库对 Always 物品的最低健康命中率；低于该值自动关闭中文白名单过滤以防错配库误杀全池。</summary>
+    public const double MinimumHealthyOfficialZhItemCoverage = 0.50;
+
+    private readonly bool _hasHealthyLocalizationForFilter;
+    public int OfficialBaseLocalizationEntryCount { get; }
+    public int OverlayLocalizationEntryCount { get; }
+    public double? OfficialZhAlwaysItemCoverage { get; }
+    public string? LocalizationWhitelistDisabledReason { get; }
+
     public GameDataRepository(
         string sourceZipPath,
         GameModeData gameMode,
@@ -256,6 +265,54 @@ public sealed class GameDataRepository
             kv => kv.Key,
             kv => (IReadOnlyList<CardTemplate>)kv.Value,
             StringComparer.OrdinalIgnoreCase);
+
+        OfficialBaseLocalizationEntryCount = localization?.OfficialBaseEntryCount ?? 0;
+        OverlayLocalizationEntryCount = localization?.OverlayEntryCount ?? 0;
+
+        if (localization == null)
+        {
+            _hasHealthyLocalizationForFilter = false;
+            LocalizationWhitelistDisabledReason = "localization-null";
+        }
+        else if (!localization.HasOfficialBaseLoaded)
+        {
+            _hasHealthyLocalizationForFilter = false;
+            LocalizationWhitelistDisabledReason = OfficialBaseLocalizationEntryCount == 0
+                ? $"missing-official-zh-bytes (officialBase=0, overlay={OverlayLocalizationEntryCount})"
+                : $"below-healthy-baseline (officialBase={OfficialBaseLocalizationEntryCount}, overlay={OverlayLocalizationEntryCount})";
+            if (OverlayLocalizationEntryCount > 0 || localization.IsFileBackedOfficialBase)
+            {
+                Console.WriteLine(
+                    $"[GameDataRepository][WARN] 未加载健康官方 zh-CN.bytes（officialBase={OfficialBaseLocalizationEntryCount}, overlay={OverlayLocalizationEntryCount}），已自动关闭中文标题白名单过滤，避免补缺型 custom_zh_overlay.json 误杀原版事件与物品池；外挂中文展示仍正常生效。");
+            }
+        }
+        else if (localization.IsFileBackedOfficialBase && alwaysItems.Count >= 50)
+        {
+            int matchedAlwaysItems = 0;
+            for (int i = 0; i < alwaysItems.Count; i++)
+            {
+                if (localization.HasOfficialTitle(alwaysItems[i]))
+                    matchedAlwaysItems++;
+            }
+            double coverage = (double)matchedAlwaysItems / alwaysItems.Count;
+            OfficialZhAlwaysItemCoverage = coverage;
+            if (coverage < MinimumHealthyOfficialZhItemCoverage)
+            {
+                _hasHealthyLocalizationForFilter = false;
+                LocalizationWhitelistDisabledReason =
+                    $"low-zh-coverage ({matchedAlwaysItems}/{alwaysItems.Count} = {coverage:P1} < {MinimumHealthyOfficialZhItemCoverage:P0})";
+                Console.WriteLine(
+                    $"[GameDataRepository][WARN] 检测到官方 zh-CN.bytes 与当前 GameData.db 翻译严重失配（officialBase={OfficialBaseLocalizationEntryCount}, overlay={OverlayLocalizationEntryCount}, Always 物品命中率={matchedAlwaysItems}/{alwaysItems.Count} = {coverage:P1}），已自动关闭中文标题白名单过滤以防止事件/商店空池！");
+            }
+            else
+            {
+                _hasHealthyLocalizationForFilter = true;
+            }
+        }
+        else
+        {
+            _hasHealthyLocalizationForFilter = true;
+        }
     }
 
     /// <summary>
@@ -331,8 +388,11 @@ public sealed class GameDataRepository
             new Dictionary<string, TooltipSymbolTemplate>(TooltipSymbolsById, StringComparer.OrdinalIgnoreCase));
     }
 
-    /// <summary>当前仓库是否已加载有效的官方中文翻译词库。</summary>
-    public bool HasLocalizationLoaded => Localization != null && Localization.EntryCount > 0;
+    /// <summary>
+    /// 当前仓库是否已加载健康且可用于白名单过滤的官方中文翻译词库（zh-CN.bytes）；
+    /// 仅加载补缺型 custom_zh_overlay.json / Mod 词典、或磁盘官库条数/命中率异常时一律返回 false，绝不误杀原版卡池。
+    /// </summary>
+    public bool HasLocalizationLoaded => _hasHealthyLocalizationForFilter;
 
     /// <summary>判断指定卡牌模板是否拥有官方简体中文标题。</summary>
     public bool HasOfficialZhTitle(CardTemplate card) => Localization?.HasOfficialTitle(card) ?? false;

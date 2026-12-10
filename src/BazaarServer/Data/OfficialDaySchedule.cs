@@ -33,7 +33,7 @@ public sealed record DayMonsterRoster(
 }
 
 /// <summary>
-/// V13.1 官方权威每日（Day 1..12+）PvE 野怪调度表（100% 覆盖 GameData.db 全库 136 只可实战野怪）。
+/// V13.1 官方权威每日（Day 1..12+）PvE 野怪调度表（覆盖 GameData.db 全库 134 只常规 PvE 可实战野怪，严格排除事件独占怪 Aleppa Tantius 与远征首领 Bananniboss）。
 ///
 /// 权威映射规律（经 BazaarDB / Mobalytics / SteamDB Patch 14.0 与 GameData.db 三方核验）：
 ///   1. 标准公式（Day 2..10）：左 = Lv(D) Bronze / 中 = Lv(D+1) Silver / 右 = Lv(D+2) Gold+；
@@ -70,7 +70,6 @@ public static class OfficialDaySchedule
             "8f73d2d6-6071-4464-bb19-8e0783de4df0", // Lord Arken（阿肯领主, Lv15 Legendary, 4700HP）
             "20863550-960f-4713-99eb-2ff2e4cfb3ef", // Morguloth（魔古洛斯, Lv15 Legendary, 4700HP）
             "568d3090-6703-4c42-bd65-ba50f883e869", // Void Golem（虚空魔像, Lv15 Legendary, 4700HP）
-            "2048fa32-9254-4858-8ec4-ad2815977e0b", // Bananniboss（食蕉首领, Lv15 Legendary, 5500HP）
         ]);
 
     private static readonly IReadOnlyDictionary<int, DayMonsterRoster> _curatedRosters =
@@ -286,7 +285,6 @@ public static class OfficialDaySchedule
                 [
                     "21a485af-8811-4d38-bccb-be03a2dcca7f", // Ferros Khan (Gold)（菲罗斯汗, Lv11 Gold, 2750HP）
                     "d63f985a-2960-408e-97ea-f023d4afd440", // Weapons Platform（武器平台, Lv11 Gold, 2750HP）
-                    "b988bbe5-35cf-445e-bea5-ec54b8daf54a", // Aleppa Tantius（阿莱帕·坦提乌斯, Lv11 Diamond, 2500HP）
                     "a44c3d18-8968-4956-b3a2-5cbf3b4c12c2", // Yerdan（耶丹, Lv11 Diamond, 2750HP）
                 ]),
 

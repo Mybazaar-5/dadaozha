@@ -122,4 +122,36 @@ public static class SemVerComparer
 
     public static bool IsGreaterThan(string? left, string? right)
         => TryParse(left, out var lv) && TryParse(right, out var rv) && lv.CompareTo(rv) > 0;
+
+    /// <summary>
+    /// 将原始版本号规范为统一展示串：去除前导 v/V、构建元数据（+sha）以及 Windows 四段 FileVersion 末尾的 .0。
+    /// 例如 "v15.9.1.0" / "15.9.1+abc123" 均规范为 "15.9.1"；若第四段非零（如 "15.9.1.2"）则保留。
+    /// </summary>
+    public static string FormatDisplayVersion(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        if (TryParse(raw, out SemVerVersion ver))
+        {
+            string core = ver.Revision == 0
+                ? $"{ver.Major}.{ver.Minor}.{ver.Patch}"
+                : $"{ver.Major}.{ver.Minor}.{ver.Patch}.{ver.Revision}";
+            return string.IsNullOrEmpty(ver.PreRelease) ? core : $"{core}-{ver.PreRelease}";
+        }
+
+        string s = raw.Trim();
+        if (s.StartsWith('v') || s.StartsWith('V'))
+        {
+            s = s[1..].Trim();
+        }
+        int plusIdx = s.IndexOf('+');
+        if (plusIdx >= 0)
+        {
+            s = s[..plusIdx].Trim();
+        }
+        return s;
+    }
 }

@@ -3712,6 +3712,23 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static void PurgePendingRemovalAndDrainStaleNowOrMain(object tiInstance, string reason)
+    {
+        if (Thread.CurrentThread.ManagedThreadId == _mainThreadId)
+        {
+            PurgePendingRemovalZombieNodeOnMain(tiInstance, reason);
+            DrainStaleCardsPendingRemovalOnMain(reason);
+        }
+        else
+        {
+            PostToMainThread(() =>
+            {
+                PurgePendingRemovalZombieNodeOnMain(tiInstance, reason);
+                DrainStaleCardsPendingRemovalOnMain(reason);
+            });
+        }
+    }
+
     private static Exception TransitionInTryProcessRemovalFinalizer(object __instance, Exception __exception, ref Task __result)
     {
         if (__exception != null)
@@ -3722,7 +3739,7 @@ internal static partial class CompatAuditPatch
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"CompatAuditPatch[EndlessSkillGuard]: TryProcessCardsPendingRemoval 同步异常已拦截防中断发牌 (count={cnt}): {__exception.GetType().Name}: {__exception.Message}");
             }
-            PurgePendingRemovalZombieNodeOnMain(__instance, "SyncException");
+            PurgePendingRemovalAndDrainStaleNowOrMain(__instance, "SyncException");
             __result = Task.CompletedTask;
             return null;
         }
@@ -3744,7 +3761,7 @@ internal static partial class CompatAuditPatch
                     BazaarLauncherPlugin.Log?.LogWarning(
                         $"CompatAuditPatch[EndlessSkillGuard]: TryProcessCardsPendingRemoval 同步 Fault 已拦截 (count={cnt}): {baseEx?.GetType().Name}: {baseEx?.Message}");
                 }
-                PurgePendingRemovalZombieNodeOnMain(__instance, "SyncFault");
+                PurgePendingRemovalAndDrainStaleNowOrMain(__instance, "SyncFault");
                 __result = Task.CompletedTask;
             }
             return null;
@@ -3772,7 +3789,8 @@ internal static partial class CompatAuditPatch
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"CompatAuditPatch[EndlessSkillGuard]: TryProcessCardsPendingRemoval 异步并发空引用已拦截防中断 SpawnCards/Tick (count={cnt}): {ex.GetType().Name}: {ex.Message}");
             }
-            PostToMainThread(() => PurgePendingRemovalZombieNodeOnMain(tiInstance, "AsyncException"));
+            // 在主线程时立即原地驱逐并同步排空过期待删旧控制器，严禁推迟到下一帧与后续 SpawnCards/GameStateSync 撞车导致 RemoveExistingCards 按 InstanceId 吞新卡！
+            PurgePendingRemovalAndDrainStaleNowOrMain(tiInstance, "AsyncException");
         }
     }
 
@@ -3834,8 +3852,9 @@ internal static partial class CompatAuditPatch
                 return;
             }
 
-            // 超时自愈前先驱逐 SequenceProcessor 中残留的僵尸 _cardsPendingRemovalDataModel，防后续每 12s 重入死循环
+            // 超时自愈前先驱逐 SequenceProcessor 中残留的僵尸 _cardsPendingRemovalDataModel 并排空过期待删卡，防后续每 12s 重入死循环
             PurgePendingRemovalZombieNodeOnMain(__instance, "TickWatchdogTimeout");
+            DrainStaleCardsPendingRemovalOnMain("TickWatchdogTimeout");
 
             if (_tiIsProcessingSetter != null)
             {

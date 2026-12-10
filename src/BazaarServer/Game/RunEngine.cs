@@ -2160,6 +2160,9 @@ public sealed class RunEngine
         nextTier = entry.Tier;
         if (entry.Type is not (ECardType.Item or ECardType.Skill))
             return false;
+        // B022：海克斯虚拟技能载体（sys_hextech:*）不可升阶/不可融合
+        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(RunState.ResolveCoreTemplateId(entry), out _))
+            return false;
         var core = entry.CoreCard ?? EnsureCoreCard(entry);
         if (core == null || !core.CanUpgrade())
             return false;
