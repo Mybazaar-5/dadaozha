@@ -109,7 +109,9 @@ public static class BoardSnapshotMapper
             if (card.PermanentMult.TryGetValue(attr, out var mult) && Math.Abs(mult - 1.0) > 1e-6)
                 unscaled *= mult;
 
-            result[attr] = Math.Round(unscaled, 4);
+            double cap = card.GetCardAttributeCap(attr);
+            double clamped = SafeMath.ClampFinite(unscaled, -cap, cap, 0.0);
+            result[attr] = Math.Round(clamped, 4);
         }
 
         return result;

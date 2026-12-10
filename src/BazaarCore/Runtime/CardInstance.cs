@@ -1115,6 +1115,7 @@ public sealed class CardInstance
     public double GetPermanentAttributeBase(string attr, StandardPricesSettings? prices)
     {
         if (string.IsNullOrEmpty(attr)) return 0;
+        double attrCap = GetCardAttributeCap(attr);
         if ((attr.Equals("SellPrice", StringComparison.OrdinalIgnoreCase)
              || attr.Equals("BuyPrice", StringComparison.OrdinalIgnoreCase))
             && !BaseAttributes.ContainsKey(attr)
@@ -1125,10 +1126,10 @@ public sealed class CardInstance
             double basePrice = Template.Type == "Skill"
                 ? (isBuy ? effectivePrices.GetSkillBuyPrice(Tier) : effectivePrices.GetSkillSellPrice(Tier))
                 : (isBuy ? effectivePrices.GetItemBuyPrice(Template.CardSize, Tier) : effectivePrices.GetItemSellPrice(Template.CardSize, Tier));
-            return basePrice + PermanentAdd.GetValueOrDefault(attr, 0);
+            return SafeMath.ClampFinite(basePrice + PermanentAdd.GetValueOrDefault(attr, 0), -attrCap, attrCap, 0.0);
         }
         var baseVal = BaseAttributes.GetValueOrDefault(attr, 0);
-        return baseVal + PermanentAdd.GetValueOrDefault(attr, 0);
+        return SafeMath.ClampFinite(baseVal + PermanentAdd.GetValueOrDefault(attr, 0), -attrCap, attrCap, 0.0);
     }
 
     public double GetAttributeUnscaled(string attr) => GetAttributeUnscaled(attr, AttachedStandardPrices);
@@ -1153,7 +1154,7 @@ public sealed class CardInstance
         else if (c0 is 'C' or 'c')
         {
             if (attr.Equals("Counter", StringComparison.OrdinalIgnoreCase))
-                return TimesFiredThisFight;
+                return Math.Clamp(TimesFiredThisFight, 0, SafeMath.CardAttributeCap);
             if (attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase))
             {
                 double cdMax = GetAttributeUnscaled("CooldownMax", prices);
@@ -1174,7 +1175,7 @@ public sealed class CardInstance
                     || CombatAdd.ContainsKey(attr)
                     || AuraAdd.ContainsKey(attr);
                 if (!hasExplicitAttr && HasQuestProgress(attr))
-                    return GetQuestProgress(attr);
+                    return SafeMath.ClampFinite(GetQuestProgress(attr), 0.0, SafeMath.CardAttributeCapDouble, 0.0);
             }
         }
         else if (c0 is 'T' or 't')
@@ -1211,8 +1212,10 @@ public sealed class CardInstance
 
         double sum = GetAdditiveSumAllLayers(attr, prices);
         bool allowNegative = AllowsNegativeCardAttribute(attr);
+        double attrCap = GetCardAttributeCap(attr);
+        double attrMin = allowNegative ? -attrCap : 0.0;
         if (!double.IsFinite(sum))
-            sum = SafeMath.ClampFinite(sum, allowNegative ? -SafeMath.DefaultCombatMax : 0.0, SafeMath.DefaultCombatMax, 0.0);
+            sum = SafeMath.ClampFinite(sum, attrMin, attrCap, 0.0);
 
         if (c0 is 'H' or 'h' && Heated && sum <= 0 && attr.Equals("Heated", StringComparison.OrdinalIgnoreCase))
             return 1;
@@ -1222,7 +1225,7 @@ public sealed class CardInstance
         if (!allowNegative && sum < 0)
             return 0;
 
-        return SafeMath.ClampFinite(sum, allowNegative ? -SafeMath.DefaultCombatMax : 0.0, SafeMath.DefaultCombatMax, 0.0);
+        return SafeMath.ClampFinite(sum, attrMin, attrCap, 0.0);
     }
 
     private double GetAdditiveSumAllLayers(string attr, StandardPricesSettings? prices = null)
@@ -1320,6 +1323,62 @@ public sealed class CardInstance
         return false;
     }
 
+    /// <summary>
+    /// 判断指定卡牌属性是否豁免官方 999,999 卡面数值上限（冷却/毫秒时长状态/百分比抗性/弹药/连发/飞行等结构与状态属性沿用 DefaultCombatMax 防溢出）。
+    /// </summary>
+    public static bool IsExemptFromCardAttributeCap(string? attr)
+    {
+        if (string.IsNullOrEmpty(attr)) return false;
+        return attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Flying", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Heated", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Chilled", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("DestroyImmunity", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Freeze", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Haste", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Slow", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("FreezeAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("HasteAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("SlowAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("ChargeAmount", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentChargeReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentHasteReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentSlowReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentFreezeReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("TempoCost", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("FlatTempoCostReduction", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("PercentTempoCostReduction", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 返回指定卡牌属性的面板数值封顶上限：
+    /// 常规卡面数值属性统一对齐官方上限 <see cref="SafeMath.CardAttributeCap"/>（999,999）；
+    /// 结构/时间/毫秒状态类属性，以及非物品/非技能（或原生配置超 999,999 占位高价，如 EventEncounter 9,999,999 探险门票）的 BuyPrice 沿用 <see cref="SafeMath.DefaultCombatMax"/>。
+    /// </summary>
+    public double GetCardAttributeCap(string? attr)
+    {
+        if (IsExemptFromCardAttributeCap(attr))
+            return SafeMath.DefaultCombatMax;
+
+        if (!string.IsNullOrEmpty(attr) && attr.Equals("BuyPrice", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Template.Type is not ("Item" or "Skill"))
+                return SafeMath.DefaultCombatMax;
+            if (BaseAttributes.TryGetValue("BuyPrice", out double baseBuy) && baseBuy > SafeMath.CardAttributeCapDouble)
+                return SafeMath.DefaultCombatMax;
+        }
+
+        return SafeMath.CardAttributeCapDouble;
+    }
+
     public double GetAttribute(string attr) => GetAttributeWithCooldownFloor(attr, GameDefaults.OfficialMinCooldownFloorMs, AttachedStandardPrices);
 
     public double GetAttribute(string attr, StandardPricesSettings? prices)
@@ -1342,7 +1401,7 @@ public sealed class CardInstance
         else if (c0 is 'C' or 'c')
         {
             if (attr.Equals("Counter", StringComparison.OrdinalIgnoreCase))
-                return TimesFiredThisFight;
+                return Math.Clamp(TimesFiredThisFight, 0, SafeMath.CardAttributeCap);
             // D1-P2-07：支持 "Cooldown" 别名返回剩余冷却毫秒（战中实时剩余，战外未计时回退 CooldownMax）
             if (attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase))
             {
@@ -1365,7 +1424,7 @@ public sealed class CardInstance
                     || CombatAdd.ContainsKey(attr)
                     || AuraAdd.ContainsKey(attr);
                 if (!hasExplicitAttr && HasQuestProgress(attr))
-                    return GetQuestProgress(attr);
+                    return SafeMath.ClampFinite(GetQuestProgress(attr), 0.0, SafeMath.CardAttributeCapDouble, 0.0);
             }
         }
         else if (c0 is 'T' or 't')
@@ -1433,9 +1492,11 @@ public sealed class CardInstance
         }
 
         bool allowNegative = AllowsNegativeCardAttribute(attr);
+        double attrCap = GetCardAttributeCap(attr);
+        double attrMin = allowNegative ? -attrCap : 0.0;
         var value = sum * additiveFactor * totalPureMult;
         if (!double.IsFinite(value))
-            value = SafeMath.ClampFinite(value, allowNegative ? -SafeMath.DefaultCombatMax : 0.0, SafeMath.DefaultCombatMax, 0.0);
+            value = SafeMath.ClampFinite(value, attrMin, attrCap, 0.0);
 
         if (c0 is 'H' or 'h' && Heated && value <= 0 && attr.Equals("Heated", StringComparison.OrdinalIgnoreCase))
             return 1;
@@ -1471,7 +1532,7 @@ public sealed class CardInstance
         if (!allowNegative && (!double.IsFinite(value) || value < 0))
             return 0;
 
-        return value;
+        return SafeMath.ClampFinite(value, attrMin, attrCap, 0.0);
     }
 
     /// <summary>
@@ -1554,7 +1615,8 @@ public sealed class CardInstance
             if (AuraMult.Count > 0 && AuraMult.TryGetValue(attr, out var am)) totalPureMult *= am;
         }
 
-        return SafeMath.ClampFinite(sum * additiveFactor * totalPureMult, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
+        double attrCap = GetCardAttributeCap(attr);
+        return SafeMath.ClampFinite(sum * additiveFactor * totalPureMult, -attrCap, attrCap, 0.0);
     }
 
     /// <summary>
@@ -1663,10 +1725,14 @@ public sealed class CardInstance
         };
         var zeroDict = hasActiveTimedForAttr ? _combatBaseZeroMultCount : CombatZeroMultCount;
 
+        double attrCap = GetCardAttributeCap(attr);
+        bool allowNeg = AllowsNegativeCardAttribute(attr);
+        double attrMin = allowNeg ? -attrCap : 0.0;
+
         switch (operation)
         {
             case "Subtract":
-                if (!AllowsNegativeCardAttribute(attr) && value > 0 && clampNonNegativeSubtract)
+                if (!allowNeg && value > 0 && clampNonNegativeSubtract)
                 {
                     // 持久层（Permanent/Day/Hour）严格排除瞬态 AuraAdd 防光环烘焙；战中临时 Subtract 允许抵减当前 AuraAdd（如 Sunderer 削减 Billboard/Spacescraper 光环盾），
                     // 且目标原本既无非光环值又无光环值时仍严格早退不写入 0 幽灵键（守住 P0-02 × D1-P1-08 × D1-P1-17）。
@@ -1677,11 +1743,11 @@ public sealed class CardInstance
                     double clamped = Math.Min(value, layerPositiveSum);
                     if (clamped <= 1e-9)
                         return;
-                    addDict[attr] = SafeMath.ClampFinite(addDict.GetValueOrDefault(attr, 0) - clamped, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
+                    addDict[attr] = SafeMath.ClampFinite(addDict.GetValueOrDefault(attr, 0) - clamped, -attrCap, attrCap, 0.0);
                 }
                 else
                 {
-                    addDict[attr] = SafeMath.ClampFinite(addDict.GetValueOrDefault(attr, 0) - value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
+                    addDict[attr] = SafeMath.ClampFinite(addDict.GetValueOrDefault(attr, 0) - value, -attrCap, attrCap, 0.0);
                 }
                 break;
             case "Multiply":
@@ -1691,12 +1757,13 @@ public sealed class CardInstance
                 }
                 else
                 {
-                    multDict[attr] = multDict.GetValueOrDefault(attr, 1.0) * value;
+                    double nextMult = multDict.GetValueOrDefault(attr, 1.0) * value;
+                    multDict[attr] = SafeMath.ClampFinite(nextMult, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 1.0);
                 }
                 break;
             case "AdditiveMultiply":
             {
-                double nextAddMult = addMultDict.GetValueOrDefault(attr, 0.0) + value;
+                double nextAddMult = SafeMath.ClampFinite(addMultDict.GetValueOrDefault(attr, 0.0) + value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 if (Math.Abs(nextAddMult) < 1e-9) addMultDict.Remove(attr);
                 else addMultDict[attr] = nextAddMult;
                 break;
@@ -1749,13 +1816,25 @@ public sealed class CardInstance
                 }
 
                 double otherLayers = GetAdditiveSumUpToLayerWithoutAura(attr, target) - CombatOrLayerAddValue(attr, target, addDict);
-                double safeTarget = SafeMath.ClampFinite(value, AllowsNegativeCardAttribute(attr) ? -SafeMath.DefaultCombatMax : 0.0, SafeMath.DefaultCombatMax, 0.0);
+                double safeTarget = SafeMath.ClampFinite(value, attrMin, attrCap, 0.0);
                 addDict[attr] = SafeMath.ClampFinite((safeTarget / otherMult) - otherLayers, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 break;
             }
             default: // Add
-                addDict[attr] = SafeMath.ClampFinite(addDict.GetValueOrDefault(attr, 0) + value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
+            {
+                double curAdd = addDict.GetValueOrDefault(attr, 0.0);
+                double rawNext = curAdd + value;
+                if (attrCap < SafeMath.DefaultCombatMax && value > 0)
+                {
+                    // 杜绝翻倍/触发累加在写层囤积超过 999,999 的“隐形溢出蓄水池”，保证满额后遭受 Subtract 立即真实扣减面板
+                    double otherLayers = GetAdditiveSumUpToLayerWithoutAura(attr, target) - CombatOrLayerAddValue(attr, target, addDict);
+                    double ceiling = Math.Max(curAdd, Math.Min(attrCap, attrCap - otherLayers));
+                    if (rawNext > ceiling)
+                        rawNext = ceiling;
+                }
+                addDict[attr] = SafeMath.ClampFinite(rawNext, -attrCap, attrCap, 0.0);
                 break;
+            }
         }
 
         if (hasActiveTimedForAttr)
@@ -1880,7 +1959,10 @@ public sealed class CardInstance
             }
         }
 
-        add = SafeMath.ClampFinite(add, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
+        double attrCap = GetCardAttributeCap(attr);
+        add = SafeMath.ClampFinite(add, -attrCap, attrCap, 0.0);
+        mult = SafeMath.ClampFinite(mult, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 1.0);
+        addMult = SafeMath.ClampFinite(addMult, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
         if (Math.Abs(add) < 1e-9) CombatAdd.Remove(attr); else CombatAdd[attr] = add;
         if (Math.Abs(mult - 1.0) < 1e-9) CombatMult.Remove(attr); else CombatMult[attr] = mult;
         if (Math.Abs(addMult) < 1e-9) CombatAdditiveMult.Remove(attr); else CombatAdditiveMult[attr] = addMult;
@@ -2025,20 +2107,20 @@ public sealed class CardInstance
         switch (operation)
         {
             case "Subtract":
-                AuraAdd[attr] = AuraAdd.GetValueOrDefault(attr, 0) - value;
+                AuraAdd[attr] = SafeMath.ClampFinite(AuraAdd.GetValueOrDefault(attr, 0) - value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 break;
             case "Multiply":
-                AuraMult[attr] = AuraMult.GetValueOrDefault(attr, 1.0) * value;
+                AuraMult[attr] = SafeMath.ClampFinite(AuraMult.GetValueOrDefault(attr, 1.0) * value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 1.0);
                 break;
             case "AdditiveMultiply":
             {
-                double next = AuraAdditiveMult.GetValueOrDefault(attr, 0.0) + value;
+                double next = SafeMath.ClampFinite(AuraAdditiveMult.GetValueOrDefault(attr, 0.0) + value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 if (Math.Abs(next) < 1e-9) AuraAdditiveMult.Remove(attr);
                 else AuraAdditiveMult[attr] = next;
                 break;
             }
             default:
-                AuraAdd[attr] = AuraAdd.GetValueOrDefault(attr, 0) + value;
+                AuraAdd[attr] = SafeMath.ClampFinite(AuraAdd.GetValueOrDefault(attr, 0) + value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 break;
         }
 
@@ -2100,10 +2182,10 @@ public sealed class CardInstance
         }
 
         bool allowNegative = AllowsNegativeCardAttribute(attr);
+        double attrCap = GetCardAttributeCap(attr);
+        double attrMin = allowNegative ? -attrCap : 0.0;
         double res = sum * additiveFactor * pureMult;
-        if (!double.IsFinite(res))
-            return SafeMath.ClampFinite(res, allowNegative ? -SafeMath.DefaultCombatMax : 0.0, SafeMath.DefaultCombatMax, 0.0);
-        return (!allowNegative && res < 0) ? 0.0 : res;
+        return SafeMath.ClampFinite(res, attrMin, attrCap, 0.0);
     }
 
     /// <summary>按当前执行能力归属读取对应域的属性值（兼容字符串重载，供存量单测无缝复用）。</summary>
@@ -2168,22 +2250,70 @@ public sealed class CardInstance
         switch (operation)
         {
             case "Subtract":
-                EnchantmentAuraAdd[attr] = EnchantmentAuraAdd.GetValueOrDefault(attr, 0) - value;
+                EnchantmentAuraAdd[attr] = SafeMath.ClampFinite(EnchantmentAuraAdd.GetValueOrDefault(attr, 0) - value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 break;
             case "Multiply":
-                EnchantmentAuraMult[attr] = EnchantmentAuraMult.GetValueOrDefault(attr, 1.0) * value;
+                EnchantmentAuraMult[attr] = SafeMath.ClampFinite(EnchantmentAuraMult.GetValueOrDefault(attr, 1.0) * value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 1.0);
                 break;
             case "AdditiveMultiply":
             {
-                double next = EnchantmentAuraAdditiveMult.GetValueOrDefault(attr, 0.0) + value;
+                double next = SafeMath.ClampFinite(EnchantmentAuraAdditiveMult.GetValueOrDefault(attr, 0.0) + value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 if (Math.Abs(next) < 1e-9) EnchantmentAuraAdditiveMult.Remove(attr);
                 else EnchantmentAuraAdditiveMult[attr] = next;
                 break;
             }
             default:
-                EnchantmentAuraAdd[attr] = EnchantmentAuraAdd.GetValueOrDefault(attr, 0) + value;
+                EnchantmentAuraAdd[attr] = SafeMath.ClampFinite(EnchantmentAuraAdd.GetValueOrDefault(attr, 0) + value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 break;
         }
+    }
+
+    /// <summary>
+    /// 仅供成环光环裁剪（<see cref="ClampAuraContributionToCap"/>）使用的未封顶当前数值计算：
+    /// 严格与 GetAttribute / GetEnchantmentAttribute 相同公式，但跳过 999,999 读端封顶，
+    /// 确保成环光环超限时能够精确反推并裁剪 AuraAdd / AuraMult，使 AuraEngine 撞顶后准确停机短路。
+    /// </summary>
+    private double GetUncappedAttributeForAuraClamp(string attr, bool isEnchantmentIsolated)
+    {
+        double sum = isEnchantmentIsolated
+            ? EnchantmentBaseAttributes.GetValueOrDefault(attr, 0) + EnchantmentAuraAdd.GetValueOrDefault(attr, 0)
+            : GetEffectiveBaseAttribute(attr, AttachedStandardPrices);
+        if (PermanentAdd.Count > 0 && PermanentAdd.TryGetValue(attr, out var pa)) sum += pa;
+        if (HourAdd.Count > 0 && HourAdd.TryGetValue(attr, out var ha)) sum += ha;
+        if (DayAdd.Count > 0 && DayAdd.TryGetValue(attr, out var da)) sum += da;
+        if (CombatAdd.Count > 0 && CombatAdd.TryGetValue(attr, out var ca)) sum += ca;
+        if (AuraAdd.Count > 0 && AuraAdd.TryGetValue(attr, out var aa)) sum += aa;
+
+        double totalAddMult = isEnchantmentIsolated
+            ? EnchantmentAuraAdditiveMult.GetValueOrDefault(attr, 0.0)
+            : 0.0;
+        if (PermanentAdditiveMult.Count > 0 && PermanentAdditiveMult.TryGetValue(attr, out var pam)) totalAddMult += pam;
+        if (HourAdditiveMult.Count > 0 && HourAdditiveMult.TryGetValue(attr, out var ham)) totalAddMult += ham;
+        if (DayAdditiveMult.Count > 0 && DayAdditiveMult.TryGetValue(attr, out var dam)) totalAddMult += dam;
+        if (CombatAdditiveMult.Count > 0 && CombatAdditiveMult.TryGetValue(attr, out var cam)) totalAddMult += cam;
+        if (AuraAdditiveMult.Count > 0 && AuraAdditiveMult.TryGetValue(attr, out var aam)) totalAddMult += aam;
+        double additiveFactor = Math.Max(0.0, 1.0 + totalAddMult);
+
+        double totalPureMult = isEnchantmentIsolated
+            ? EnchantmentAuraMult.GetValueOrDefault(attr, 1.0)
+            : 1.0;
+        if (CombatZeroMultCount.Count > 0 && CombatZeroMultCount.GetValueOrDefault(attr, 0) > 0)
+        {
+            totalPureMult = 0.0;
+        }
+        else
+        {
+            if (PermanentMult.Count > 0 && PermanentMult.TryGetValue(attr, out var pm)) totalPureMult *= pm;
+            if (HourMult.Count > 0 && HourMult.TryGetValue(attr, out var hm)) totalPureMult *= hm;
+            if (DayMult.Count > 0 && DayMult.TryGetValue(attr, out var dm)) totalPureMult *= dm;
+            if (CombatMult.Count > 0 && CombatMult.TryGetValue(attr, out var cm)) totalPureMult *= cm;
+            if (AuraMult.Count > 0 && AuraMult.TryGetValue(attr, out var am)) totalPureMult *= am;
+        }
+
+        double raw = sum * additiveFactor * totalPureMult;
+        if (!double.IsFinite(raw))
+            return SafeMath.ClampFinite(raw, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
+        return (!AllowsNegativeCardAttribute(attr) && raw < 0) ? 0.0 : raw;
     }
 
     /// <summary>
@@ -2197,27 +2327,12 @@ public sealed class CardInstance
             return false;
 
         // 结构/时间/状态类属性不参与 999999 数值面板封顶
-        if (attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("PercentCooldownReduction", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Flying", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Freeze", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Haste", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Slow", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("TempoCost", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("FlatTempoCostReduction", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("PercentTempoCostReduction", StringComparison.OrdinalIgnoreCase))
+        if (IsExemptFromCardAttributeCap(attr))
             return false;
 
         double safeNonCyclic = double.IsFinite(nonCyclicValue) ? nonCyclicValue : 0.0;
         double effectiveCap = Math.Max(cap, safeNonCyclic);
-        double cur = isEnchantmentIsolated ? GetEnchantmentAttribute(attr) : GetAttribute(attr);
+        double cur = GetUncappedAttributeForAuraClamp(attr, isEnchantmentIsolated);
         if (!double.IsFinite(cur) || cur <= effectiveCap + 1e-9)
             return false;
 
@@ -2265,7 +2380,7 @@ public sealed class CardInstance
             if (Math.Abs(nextAdd) < 1e-9) addDict.Remove(attr);
             else addDict[attr] = nextAdd;
             AttributeVersion++;
-            cur = isEnchantmentIsolated ? GetEnchantmentAttribute(attr) : GetAttribute(attr);
+            cur = GetUncappedAttributeForAuraClamp(attr, isEnchantmentIsolated);
         }
 
         // 若经由成环乘法光环导致仍超过上限，则等比收敛光环纯乘区
@@ -2373,11 +2488,12 @@ public sealed class CardInstance
     public void RevertCombatAttributeModifier(string attr, string operation, double value)
     {
         AttributeVersion++;
+        double attrCap = GetCardAttributeCap(attr);
         switch (operation)
         {
             case "Subtract":
             {
-                double next = CombatAdd.GetValueOrDefault(attr, 0) + value;
+                double next = SafeMath.ClampFinite(CombatAdd.GetValueOrDefault(attr, 0) + value, -attrCap, attrCap, 0.0);
                 if (Math.Abs(next) < 1e-9) CombatAdd.Remove(attr);
                 else CombatAdd[attr] = next;
                 break;
@@ -2394,7 +2510,7 @@ public sealed class CardInstance
                 }
                 else
                 {
-                    double next = CombatMult.GetValueOrDefault(attr, 1.0) / value;
+                    double next = SafeMath.ClampFinite(CombatMult.GetValueOrDefault(attr, 1.0) / value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 1.0);
                     if (Math.Abs(next - 1.0) < 1e-9) CombatMult.Remove(attr);
                     else CombatMult[attr] = next;
                 }
@@ -2402,14 +2518,14 @@ public sealed class CardInstance
             }
             case "AdditiveMultiply":
             {
-                double next = CombatAdditiveMult.GetValueOrDefault(attr, 0.0) - value;
+                double next = SafeMath.ClampFinite(CombatAdditiveMult.GetValueOrDefault(attr, 0.0) - value, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 0.0);
                 if (Math.Abs(next) < 1e-9) CombatAdditiveMult.Remove(attr);
                 else CombatAdditiveMult[attr] = next;
                 break;
             }
             default: // Add
             {
-                double next = CombatAdd.GetValueOrDefault(attr, 0) - value;
+                double next = SafeMath.ClampFinite(CombatAdd.GetValueOrDefault(attr, 0) - value, -attrCap, attrCap, 0.0);
                 if (Math.Abs(next) < 1e-9) CombatAdd.Remove(attr);
                 else CombatAdd[attr] = next;
                 break;
@@ -2712,7 +2828,8 @@ public sealed class CardInstance
             foreach (var (k, v) in src)
             {
                 if (skipPriceAttributes && IsPriceAttr(k)) continue;
-                double next = dst.GetValueOrDefault(k, 0.0) + v;
+                double cap = GetCardAttributeCap(k);
+                double next = SafeMath.ClampFinite(dst.GetValueOrDefault(k, 0.0) + v, -cap, cap, 0.0);
                 if (Math.Abs(next) < 1e-9) dst.Remove(k);
                 else dst[k] = next;
             }
@@ -2722,7 +2839,7 @@ public sealed class CardInstance
             foreach (var (k, v) in src)
             {
                 if (skipPriceAttributes && IsPriceAttr(k)) continue;
-                double next = dst.GetValueOrDefault(k, 1.0) * v;
+                double next = SafeMath.ClampFinite(dst.GetValueOrDefault(k, 1.0) * v, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax, 1.0);
                 if (Math.Abs(next - 1.0) < 1e-9) dst.Remove(k);
                 else dst[k] = next;
             }
@@ -2760,10 +2877,13 @@ public sealed class CardInstance
         && !IsTransformed;
 
     public int GetBuyPrice(StandardPricesSettings prices)
-        => SafeMath.ToSafeInt(GetAttribute("BuyPrice", prices), 0, SafeMath.DefaultCombatMax);
+    {
+        int cap = (int)GetCardAttributeCap("BuyPrice");
+        return SafeMath.ToSafeInt(GetAttribute("BuyPrice", prices), 0, cap);
+    }
 
     public int GetSellPrice(StandardPricesSettings prices)
-        => SafeMath.ToSafeInt(GetAttribute("SellPrice", prices), 0, SafeMath.DefaultCombatMax);
+        => SafeMath.ToSafeInt(GetAttribute("SellPrice", prices), 0, SafeMath.CardAttributeCap);
 
     private static double ApplyScalar(double cur, string op, double val) => op switch
     {

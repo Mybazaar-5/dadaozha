@@ -2771,7 +2771,8 @@ public sealed class RunState
             }
             else
             {
-                newVal = (int)Math.Round(core.GetAttribute(key));
+                int attrCap = (int)core.GetCardAttributeCap(key);
+                newVal = SafeMath.ToSafeInt(core.GetAttribute(key), -attrCap, attrCap);
             }
 
             bool existed = entry.Attributes.TryGetValue(attrType, out int oldVal);
@@ -2890,10 +2891,11 @@ public sealed class RunState
         if (mult <= 1e-9)
             return 0;
 
-        int computed = (int)Math.Round((rawBase + add) * mult);
+        int buyCap = (int)core.GetCardAttributeCap("BuyPrice");
+        int computed = SafeMath.ToSafeInt((rawBase + add) * mult, 0, buyCap);
         return entry.Type is ECardType.Item or ECardType.Skill
-            ? Math.Max(1, computed)
-            : Math.Max(0, computed);
+            ? Math.Clamp(computed, 1, buyCap)
+            : Math.Clamp(computed, 0, buyCap);
     }
 
     /// <summary>
@@ -2946,7 +2948,7 @@ public sealed class RunState
                     existingSell > 0)
                 {
                     // 注意：若缺失 prices 且直接复用卡面 SellPrice，卡面可能已包含 DoubleEconomy 翻倍，直接返回防二次翻倍
-                    return existingSell;
+                    return Math.Clamp(existingSell, 0, SafeMath.CardAttributeCap);
                 }
 
                 int stdSell = entry.Type == ECardType.Skill
@@ -2962,14 +2964,14 @@ public sealed class RunState
                            + core.DayAdd.GetValueOrDefault("SellPrice", 0)
                            + core.AuraAdd.GetValueOrDefault("SellPrice", 0)
                            + valueBonus;
-                baseSellPrice = Math.Max(0, (int)Math.Round((stdSell + add) * mult));
+                baseSellPrice = SafeMath.ToSafeInt((stdSell + add) * mult, 0, SafeMath.CardAttributeCap);
             }
         }
         else
         {
             // 无 CoreCard 兜底：若卡面已有 SellPrice 直接采用（不再重复叠加 DoubleEconomy，避免二次翻倍）
             if (entry.Attributes.TryGetValue(ECardAttributeType.SellPrice, out int attrSell) && attrSell >= 0)
-                return attrSell;
+                return Math.Clamp(attrSell, 0, SafeMath.CardAttributeCap);
             baseSellPrice = entry.Type == ECardType.Item
                 ? ShopEngine.PriceFor(entry.Size, entry.Tier, prices).Sell
                 : (entry.Type == ECardType.Skill ? (prices ?? new StandardPricesSettings()).GetSkillSellPrice(ShopEngine.ToCoreTier(entry.Tier)) : 0);
@@ -2979,9 +2981,9 @@ public sealed class RunState
             entry.Type is ECardType.Item or ECardType.Skill &&
             rules?.HasMutator(MutatorCatalog.DoubleEconomy) == true)
         {
-            baseSellPrice *= 2;
+            baseSellPrice = SafeMath.SaturatingAddInt(baseSellPrice, baseSellPrice, 0, SafeMath.CardAttributeCap);
         }
-        return Math.Max(0, baseSellPrice);
+        return Math.Clamp(baseSellPrice, 0, SafeMath.CardAttributeCap);
     }
 
     private static (int GroupIdx, int EntryIdx) ResolveQuestIndices(CardInstance core, string questAttr)

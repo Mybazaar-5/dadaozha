@@ -260,15 +260,15 @@ public sealed class CheeseWheelAndDoublingTests
         double finalShield = wheel.GetAttribute("ShieldApplyAmount");
         Assert.True(double.IsFinite(finalUnscaled));
         Assert.True(double.IsFinite(finalShield));
-        Assert.Equal(SafeMath.DefaultCombatMax, finalUnscaled);
-        Assert.Equal(SafeMath.DefaultCombatMax, SafeMath.ToSafeInt(finalShield));
+        Assert.Equal(SafeMath.CardAttributeCap, finalUnscaled);
+        Assert.Equal(SafeMath.CardAttributeCap, SafeMath.ToSafeInt(finalShield));
 
         // 限时修饰叠加反复翻倍时 RecomputeCombatAttributeFromBaseline 同样不得写入 Infinity
         var timedWheel = MakeCard(repo, CheeseWheelId, CardTier.Silver, instanceId: "cw_timed_cap");
         timedWheel.ApplyTimedCombatModifier("ShieldApplyAmount", "Add", 500_000_000);
         timedWheel.ApplyTimedCombatModifier("ShieldApplyAmount", "Add", 900_000_000);
         Assert.True(double.IsFinite(timedWheel.CombatAdd["ShieldApplyAmount"]));
-        Assert.Equal(SafeMath.DefaultCombatMax, timedWheel.CombatAdd["ShieldApplyAmount"]);
+        Assert.Equal(SafeMath.CardAttributeCap, timedWheel.CombatAdd["ShieldApplyAmount"]);
 
         // PlayerState 永久层 / 非永久 Subtract / 限时重算对称饱和保护，同时豁免官方 -1e15 TempoGainCooldownMax 压制
         var satPlayer = CreatePlayer("sat_p", HeroNames.Pygmalien, 1000);

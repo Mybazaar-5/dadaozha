@@ -985,7 +985,7 @@ public static class AbilityExecutor
 
                 case "TActionPlayerRageApply":
                 {
-                    int amount = Math.Max(0, (int)Math.Round(EvalActionAmount(action, sourceCard, ctx, "RageApplyAmount")));
+                    int amount = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "RageApplyAmount"), 0, SafeMath.DefaultCombatMax);
                     foreach (var target in TargetResolver.ResolvePlayers(action.Target, ctx))
                     {
                         // D1-P2-03：狂暴期间冻结 Rage 叠加，仅当 amount > 0 时派发 TTriggerOnPlayerRagedWhileEnraged
@@ -1078,7 +1078,7 @@ public static class AbilityExecutor
 
                 case "TActionPlayerJoyRemove":
                 {
-                    int amount = Math.Max(0, (int)Math.Round(EvalActionAmount(action, sourceCard, ctx, "JoyRemoveAmount")));
+                    int amount = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "JoyRemoveAmount"), 0, SafeMath.DefaultCombatMax);
                     var joyDur = ResolveDurationTarget(action.Duration, ctx.Scope);
                     foreach (var target in TargetResolver.ResolvePlayers(action.Target, ctx))
                     {
@@ -1096,7 +1096,7 @@ public static class AbilityExecutor
 
                 case "TActionPlayerTempoApply":
                 {
-                    int amount = Math.Max(0, (int)Math.Round(EvalActionAmount(action, sourceCard, ctx, "TempoApplyAmount")));
+                    int amount = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "TempoApplyAmount"), 0, SafeMath.DefaultCombatMax);
                     foreach (var target in TargetResolver.ResolvePlayers(action.Target, ctx))
                     {
                         double prevTempo = target.GetAttribute("Tempo");
@@ -1126,7 +1126,7 @@ public static class AbilityExecutor
 
                 case "TActionPlayerTempoRemove":
                 {
-                    int amount = Math.Max(0, (int)Math.Round(EvalActionAmount(action, sourceCard, ctx, "TempoRemoveAmount")));
+                    int amount = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "TempoRemoveAmount"), 0, SafeMath.DefaultCombatMax);
                     foreach (var target in TargetResolver.ResolvePlayers(action.Target, ctx))
                     {
                         double prevTempo = target.GetAttribute("Tempo");
@@ -1156,7 +1156,7 @@ public static class AbilityExecutor
 
                 case "TActionPlayerBurnRemove":
                 {
-                    int amount = Math.Max(0, (int)Math.Round(EvalActionAmount(action, sourceCard, ctx, "BurnRemoveAmount")));
+                    int amount = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "BurnRemoveAmount"), 0, SafeMath.DefaultCombatMax);
                     foreach (var target in TargetResolver.ResolvePlayers(action.Target, ctx))
                     {
                         int prevBurn = target.Burn;
@@ -1187,7 +1187,7 @@ public static class AbilityExecutor
 
                 case "TActionPlayerPoisonRemove":
                 {
-                    int amount = Math.Max(0, (int)Math.Round(EvalActionAmount(action, sourceCard, ctx, "PoisonRemoveAmount")));
+                    int amount = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "PoisonRemoveAmount"), 0, SafeMath.DefaultCombatMax);
                     foreach (var target in TargetResolver.ResolvePlayers(action.Target, ctx))
                     {
                         int prevPoison = target.Poison;
@@ -1692,7 +1692,7 @@ public static class AbilityExecutor
 
                 case "TActionCardReload":
                 {
-                    int amt = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "ReloadAmount", 0), 0, 1_000_000);
+                    int amt = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "ReloadAmount", 0), 0, SafeMath.CardAttributeCap);
                     if (amt <= 0) return true;
                     foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
                     {

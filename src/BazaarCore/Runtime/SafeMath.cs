@@ -8,9 +8,20 @@ namespace BazaarCore.Runtime;
 public static class SafeMath
 {
     /// <summary>
-    /// 战斗属性与状态池默认饱和上限（10 亿），确保多次累加与乘法缩放绝不触发 int32 符号翻转或下溢。
+    /// 战斗状态池与玩家级属性（如无尽高塔血量、护盾/灼烧/剧毒累计池、单次暴击实际伤害、时间毫秒与结构类属性）默认饱和上限（10 亿），
+    /// 确保多次累加与乘法缩放绝不触发 int32 符号翻转或下溢。
     /// </summary>
     public const int DefaultCombatMax = 1_000_000_000;
+
+    /// <summary>
+    /// 官方《The Bazaar》卡面数值面板硬封顶上限（999,999）：
+    /// 适用于卡牌输出量级（伤害/护盾/治疗/灼烧/剧毒/再生/愉悦等）、经济价值（SellPrice / 普通物品与技能 BuyPrice）、
+    /// 暴击率/暴伤加成、计数与 Custom_* 属性；严禁用于玩家生命/状态池或冷却/毫秒控制/弹药/连发等结构属性。
+    /// </summary>
+    public const int CardAttributeCap = 999_999;
+
+    /// <summary>官方卡面数值上限的双精度常量视图（999,999.0），与 <see cref="CardAttributeCap"/> 保持单一真相源。</summary>
+    public const double CardAttributeCapDouble = CardAttributeCap;
 
     /// <summary>
     /// 在 64 位整型域执行求和并饱和钳制到 [min, max]，彻底杜绝 int32 溢出回绕。

@@ -5281,7 +5281,8 @@ public static class CombatSimulator
         {
             double v = c.GetAttribute(attr);
             if (!double.IsFinite(v)) return 0;
-            return SafeMath.ToSafeInt(v, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax);
+            int cap = (int)c.GetCardAttributeCap(attr);
+            return SafeMath.ToSafeInt(v, -cap, cap);
         }
 
         static int ReadPlayerIntAttr(PlayerState p, string attr, int fallback = 0)
@@ -5293,8 +5294,9 @@ public static class CombatSimulator
 
         static int ScalePositiveDisplayInt(int raw, double mult)
         {
-            if (raw <= 0 || Math.Abs(mult - 1.0) <= 1e-6) return raw;
-            return SafeMath.ToSafeInt(raw * mult, 0, SafeMath.DefaultCombatMax);
+            if (raw <= 0) return raw;
+            if (Math.Abs(mult - 1.0) <= 1e-6) return Math.Min(raw, SafeMath.CardAttributeCap);
+            return SafeMath.ToSafeInt(raw * mult, 0, SafeMath.CardAttributeCap);
         }
 
         static bool CardCanCritInCombat(CardInstance c)
@@ -5352,7 +5354,7 @@ public static class CombatSimulator
                 int cardCrit = cardHasCritKey ? ReadIntAttr(c, critAttr) : 0;
                 int ownerCrit = ReadPlayerIntAttr(owner, critAttr);
                 int modDelta = canCrit ? sideCritPctDelta : 0;
-                int totalCritBonus = cardCrit + ownerCrit + modDelta;
+                int totalCritBonus = SafeMath.ToSafeInt((double)cardCrit + ownerCrit + modDelta, -SafeMath.CardAttributeCap, SafeMath.CardAttributeCap);
                 if (totalCritBonus != 0)
                 {
                     dict ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -5441,8 +5443,8 @@ public static class CombatSimulator
                         cached.HealAmount = ScalePositiveDisplayInt(ReadIntAttr(c, "HealAmount"), sideHealMult);
                         cached.RegenApplyAmount = ScalePositiveDisplayInt(ReadIntAttr(c, "RegenApplyAmount"), sideShieldRegenMult);
                         cached.CritChance = canCrit
-                            ? Math.Max(0, rawCrit + ownerCritChance + sideBonusCrit)
-                            : Math.Max(0, rawCrit);
+                            ? SafeMath.ToSafeInt((double)rawCrit + ownerCritChance + sideBonusCrit, 0, SafeMath.CardAttributeCap)
+                            : Math.Clamp(rawCrit, 0, SafeMath.CardAttributeCap);
                         cached.Multicast = (sideBonusMulticast > 0 && c.HasActiveCooldown)
                             ? Math.Clamp(Math.Max(1, rawMulticast) + sideBonusMulticast, 1, MaxMulticastCasts)
                             : rawMulticast;
@@ -5474,8 +5476,8 @@ public static class CombatSimulator
                         HealAmount = ScalePositiveDisplayInt(ReadIntAttr(c, "HealAmount"), sideHealMult),
                         RegenApplyAmount = ScalePositiveDisplayInt(ReadIntAttr(c, "RegenApplyAmount"), sideShieldRegenMult),
                         CritChance = canCrit
-                            ? Math.Max(0, rawCrit + ownerCritChance + sideBonusCrit)
-                            : Math.Max(0, rawCrit),
+                            ? SafeMath.ToSafeInt((double)rawCrit + ownerCritChance + sideBonusCrit, 0, SafeMath.CardAttributeCap)
+                            : Math.Clamp(rawCrit, 0, SafeMath.CardAttributeCap),
                         Multicast = (sideBonusMulticast > 0 && c.HasActiveCooldown)
                             ? Math.Clamp(Math.Max(1, rawMulticast) + sideBonusMulticast, 1, MaxMulticastCasts)
                             : rawMulticast,

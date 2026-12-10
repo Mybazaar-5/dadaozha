@@ -990,14 +990,14 @@ public sealed class EncounterStepEngine
         if (rules.RerollRules != null)
         {
             var (resolvedRules, startingCost, rerollsRemaining) = ShopEngine.ResolveRerollSettings(rules.RerollRules);
-            reroll = resolvedRules;
-            run.BaseRerollCost = startingCost;
-            run.RerollCost = shop.ComputeEffectiveRerollCost(startingCost);
-            run.RerollsRemaining = rerollsRemaining;
+            reroll = resolvedRules != null
+                ? shop.ApplyMutatorOverridesToStepRerollRules(resolvedRules, startingCost, rerollsRemaining)
+                : null;
         }
         else
         {
             run.BaseRerollCost = null;
+            run.FreeFirstShopRerollPending = false;
             run.RerollCost = 0;
             run.RerollsRemaining = 0;
         }
@@ -1086,10 +1086,9 @@ public sealed class EncounterStepEngine
                 if (rrData != null)
                 {
                     var (resolvedRules, startingCost, rerollsRemaining) = ShopEngine.ResolveRerollSettings(rrData);
-                    reroll = resolvedRules;
-                    _run.BaseRerollCost = startingCost;
-                    _run.RerollCost = _shop.ComputeEffectiveRerollCost(startingCost);
-                    _run.RerollsRemaining = rerollsRemaining;
+                    reroll = resolvedRules != null
+                        ? _shop.ApplyMutatorOverridesToStepRerollRules(resolvedRules, startingCost, rerollsRemaining)
+                        : null;
                 }
             }
             catch { /* ignore malformed optional reroll node */ }
@@ -1097,6 +1096,7 @@ public sealed class EncounterStepEngine
         if (reroll == null)
         {
             _run.BaseRerollCost = null;
+            _run.FreeFirstShopRerollPending = false;
             _run.RerollCost = 0;
             _run.RerollsRemaining = 0;
         }

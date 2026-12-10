@@ -1696,7 +1696,8 @@ public static class CombatSimConverter
                 state.SellPriceBaseOffset = entrySell;
             }
         }
-        EmitAttrIfChangedLazy(state, cardId, ref cu, ECardAttributeType.SellPrice, state.SellPriceBaseOffset + cf.SellPrice, ref hasUpdate);
+        int syncedSell = SafeMath.SaturatingAddInt(state.SellPriceBaseOffset, cf.SellPrice, 0, SafeMath.CardAttributeCap);
+        EmitAttrIfChangedLazy(state, cardId, ref cu, ECardAttributeType.SellPrice, syncedSell, ref hasUpdate);
 
         // 4. 动态标签 / 隐藏标签 / 英雄集合差分（P1-12，结合引用短路消除未变帧重复 Enum.TryParse 与 HashSet 分配）
         if (cf.Tags != null && !ReferenceEquals(cf.Tags, state.LastCheckedTagsRef))

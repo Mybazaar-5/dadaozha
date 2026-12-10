@@ -22,6 +22,7 @@ using BazaarGameShared.Infra.Messages;
 using BazaarGameShared.Infra.Messages.CombatSimEvents;
 using BazaarGameShared.Infra.Messages.GameSimEvents;
 using BazaarGameShared.TempoNet.Models;
+using DG.Tweening;
 using HarmonyLib;
 using UnityEngine;
 using BazaarLauncher.Core;
@@ -838,7 +839,15 @@ internal static partial class CompatAuditPatch
     private static Type _spmBoardSideEnumType;
     private static MethodInfo _directorStopMethod;
     private static EventInfo _directorStoppedEvent;
+    private static PropertyInfo _directorStateProp;
+    private static PropertyInfo _directorPlayableAssetProp;
+    private static MethodInfo _directorClearBindingMethod;
+    private static PropertyInfo _timelineOutputTrackCountProp;
+    private static MethodInfo _timelineGetOutputTrackMethod;
+    private static PropertyInfo _timelineDurationProp;
+    private static PropertyInfo _trackMutedProp;
     private static MethodInfo _seqProcRemoveModelMethod;
+    private static int _skillOverflowTimelineShiftedCount;
 
     private static readonly object _spmBaselineLock = new();
     private static readonly Dictionary<int, SkillPresentationBaseline> _spmBaselines = new();
@@ -992,6 +1001,18 @@ internal static partial class CompatAuditPatch
                     finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationAddTimelineStoppedFinalizer)),
                     optional: true,
                     label: "Compat.GameSim.SkillPresentationManager.AddSkillTimeline_stopped");
+            }
+
+            // B004 根治：原版 AddSkillFortyTimeline 仅有 Skill00..Skill38 共 39 条位移轨道；
+            // 超出 40 技能后禁用残缺位移轨道并改由统一 DOTween 对全部受影响技能（含 39+）平滑补间，消除重叠与瞬间乱跳。
+            var configureTimeline = AccessTools.Method(spmType, "ConfigureTimeline", new[] { typeof(int) });
+            if (configureTimeline != null)
+            {
+                patcher.TryPatchMethod(
+                    configureTimeline,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationConfigureTimelinePostfix)),
+                    optional: true,
+                    label: "Compat.GameSim.SkillPresentationManager.ConfigureTimeline");
             }
 
             var skillTransComplete = AccessTools.Method(spmType, "SkillTransitionComplete");
@@ -1250,6 +1271,7 @@ internal static partial class CompatAuditPatch
                 {
                     if (skillList[k] is Component skComp && skComp != null && markers[k] != null)
                     {
+                        try { skComp.transform.DOKill(); } catch { }
                         skComp.transform.SetParent(markers[k].transform, worldPositionStays: false);
                         skComp.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
                         skComp.transform.localScale = Vector3.one;
@@ -1691,10 +1713,166 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static bool IsDirectorPlayingSafe(object director)
+    {
+        if (director is not UnityEngine.Object dirUo || dirUo == null) return false;
+        try
+        {
+            _directorStateProp ??= director.GetType().GetProperty("state", BindingFlags.Public | BindingFlags.Instance);
+            var st = _directorStateProp?.GetValue(director);
+            return st != null && string.Equals(st.ToString(), "Playing", StringComparison.Ordinal);
+        }
+        catch { return false; }
+    }
+
+    private static bool IsAnySkillTimelinePlaying(object spm)
+    {
+        if (spm == null || (spm is UnityEngine.Object uo && uo == null)) return false;
+        try
+        {
+            if (IsDirectorPlayingSafe(_spmFrontToBackTimelineField?.GetValue(spm))
+                || IsDirectorPlayingSafe(_spmBackToFrontTimelineField?.GetValue(spm)))
+            {
+                return true;
+            }
+            if (_spmEntriesField?.GetValue(spm) is IList entries && entries.Count > 0)
+            {
+                int idx = _spmCurrentSkillEntryIndexField?.GetValue(spm) is int cei ? cei : (entries.Count - 1);
+                idx = Math.Clamp(idx, 0, entries.Count - 1);
+                var entry = entries[idx];
+                if (entry != null && IsDirectorPlayingSafe(_spmEntryAddTimelineField?.GetValue(entry)))
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>
+    /// B004：计算 40+ 扩容态下在 targetIndex 插入新技能（或升级重排）时，当前 _skillList[existingIndex] 应平滑移动至的目标锚点序号。
+    /// </summary>
+    internal static int ComputeOverflowShiftDestinationIndex(int existingIndex, int targetIndex)
+    {
+        return existingIndex < targetIndex ? existingIndex : existingIndex + 1;
+    }
+
+    /// <summary>
+    /// B004 根治：原版 AddSkillFortyTimeline 仅有 Skill00..Skill38 共 39 条 MarkerMovementTrack；
+    /// 当 _skillList.Count >= 39 或最高档 MaxSkills > 40 时，静音全部 Skill00..Skill38 截断轨道（保留 CurrentSkill 揭示演出与 stopped 回调），
+    /// 并以统一 DOTween 对全部受影响技能（含 39+ 槽位，兼容 Add 与 UpdateCard）执行零碰撞平滑移位，彻底消除重叠与收尾瞬间乱跳。
+    /// </summary>
+    private static void SkillPresentationConfigureTimelinePostfix(object __instance, int targetIndex)
+    {
+        try
+        {
+            if (__instance == null || (__instance is UnityEngine.Object uo && uo == null)) return;
+            if (_spmEntriesField?.GetValue(__instance) is not IList entries || entries.Count == 0) return;
+
+            int lastIdx = entries.Count - 1;
+            int curEntryIdx = _spmCurrentSkillEntryIndexField?.GetValue(__instance) is int cei ? cei : 0;
+            if (curEntryIdx != lastIdx) return;
+
+            var lastEntry = entries[lastIdx];
+            if (lastEntry == null) return;
+
+            var skillList = _spmSkillListField?.GetValue(__instance) as IList;
+            if (skillList == null || skillList.Count == 0) return;
+
+            int curMax = _spmEntryMaxSkillsField?.GetValue(lastEntry) is int m ? m : 40;
+            // 常规局（<=38 技能且未扩容）100% 保持原版 Timeline 移位，零开销早退
+            if (skillList.Count < 39 && curMax <= 40) return;
+
+            var markers = _spmEntrySkillMarkersField?.GetValue(lastEntry) as List<GameObject>;
+            if (markers == null || markers.Count < skillList.Count + 1)
+            {
+                EnsureSkillPresentationCapacity(__instance, skillList.Count + 1, allowShrinkToBaseline: false);
+                markers = _spmEntrySkillMarkersField?.GetValue(lastEntry) as List<GameObject>;
+            }
+            if (markers == null || markers.Count == 0) return;
+
+            float shiftDuration = 0.28f;
+            var addDirector = _spmEntryAddTimelineField?.GetValue(lastEntry);
+            if (addDirector is UnityEngine.Object dirUo && dirUo != null)
+            {
+                var dirType = addDirector.GetType();
+                _directorPlayableAssetProp ??= dirType.GetProperty("playableAsset", BindingFlags.Public | BindingFlags.Instance);
+                _directorClearBindingMethod ??= dirType.GetMethod("ClearGenericBinding", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(UnityEngine.Object) }, null);
+
+                var timelineAsset = _directorPlayableAssetProp?.GetValue(addDirector);
+                if (timelineAsset != null)
+                {
+                    var tlType = timelineAsset.GetType();
+                    _timelineOutputTrackCountProp ??= tlType.GetProperty("outputTrackCount", BindingFlags.Public | BindingFlags.Instance);
+                    _timelineGetOutputTrackMethod ??= tlType.GetMethod("GetOutputTrack", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int) }, null);
+                    _timelineDurationProp ??= tlType.GetProperty("duration", BindingFlags.Public | BindingFlags.Instance);
+
+                    if (_timelineDurationProp?.GetValue(timelineAsset) is double dDur && double.IsFinite(dDur) && dDur > 0.05)
+                    {
+                        shiftDuration = Mathf.Clamp((float)dDur * 0.85f, 0.20f, 0.42f);
+                    }
+
+                    int trackCount = _timelineOutputTrackCountProp?.GetValue(timelineAsset) is int tc ? tc : 0;
+                    for (int i = 0; i < trackCount; i++)
+                    {
+                        var trackObj = _timelineGetOutputTrackMethod?.Invoke(timelineAsset, new object[] { i });
+                        if (trackObj is not UnityEngine.Object trackUo || trackUo == null) continue;
+                        string trackName = trackUo.name ?? string.Empty;
+                        if (trackName.Length >= 5 && trackName.StartsWith("Skill", StringComparison.Ordinal))
+                        {
+                            try { _directorClearBindingMethod?.Invoke(addDirector, new object[] { trackUo }); } catch { }
+                            _trackMutedProp ??= trackObj.GetType().GetProperty("muted", BindingFlags.Public | BindingFlags.Instance);
+                            try { _trackMutedProp?.SetValue(trackObj, true); } catch { }
+                        }
+                    }
+                }
+            }
+
+            int movedCount = 0;
+            for (int i = 0; i < skillList.Count; i++)
+            {
+                if (skillList[i] is not Component skComp || skComp == null) continue;
+                int destIdx = ComputeOverflowShiftDestinationIndex(i, targetIndex);
+                if (destIdx < 0 || destIdx >= markers.Count) continue;
+                var destMarker = markers[destIdx];
+                if (destMarker == null) continue;
+
+                try { ShortcutExtensions.DOKill(skComp.transform); } catch { }
+                Vector3 destWorld = destMarker.transform.position;
+                if ((skComp.transform.position - destWorld).sqrMagnitude > 1e-5f)
+                {
+                    ShortcutExtensions.DOMove(skComp.transform, destWorld, shiftDuration).SetEase(Ease.OutQuad);
+                    movedCount++;
+                }
+            }
+
+            if (movedCount > 0)
+            {
+                int cnt = Interlocked.Increment(ref _skillOverflowTimelineShiftedCount);
+                if (cnt == 1 || cnt <= 5 || cnt % 20 == 0)
+                {
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"CompatAuditPatch[B004]: 40+ 技能扩容态已屏蔽 39 轨截断动画，改用统一 DOTween 平滑移位 {movedCount} 个技能 (targetIdx={targetIndex}, count={skillList.Count}, total={cnt})");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.SkillPresentationConfigureTimelinePostfix: " + ex.Message);
+        }
+    }
+
     private static void SkillPresentationGetNewPosPrefix(object __instance, object card)
     {
         try
         {
+            // B004 防中途改锚点抖动：若当前已有技能入栏/翻板 Timeline 正在播，延后至 AddPrefix 落地再扩容，避免 MarkerMovementBehaviour 中途偏移
+            if (IsAnySkillTimelinePlaying(__instance))
+            {
+                return;
+            }
+
             int curCount = GetSkillListCount(__instance);
             bool alreadyInLookup = false;
             if (card != null
@@ -1763,6 +1941,24 @@ internal static partial class CompatAuditPatch
 
     private static void SkillPresentationAddTimelineStoppedPostfix(object __instance)
     {
+        try
+        {
+            if (__instance != null && !(__instance is UnityEngine.Object uo && uo == null)
+                && _spmSkillListField?.GetValue(__instance) is IList skillList)
+            {
+                // B004 收尾对齐：终止残留补间并补齐原版 AddSkillTimeline_stopped 遗漏的 localScale = Vector3.one 复位
+                for (int i = 0; i < skillList.Count; i++)
+                {
+                    if (skillList[i] is Component comp && comp != null)
+                    {
+                        try { comp.transform.DOKill(); } catch { }
+                        comp.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
+                        comp.transform.localScale = Vector3.one;
+                    }
+                }
+            }
+        }
+        catch { }
         EnsureSkillProxiesVisible(__instance);
     }
 

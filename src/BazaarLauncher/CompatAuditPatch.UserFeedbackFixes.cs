@@ -122,6 +122,14 @@ internal static partial class CompatAuditPatch
     private static int _moveCardCommandDedupedCount;
     private static int _processCardMovedSyncedCount;
 
+    // B002：GetOpponentBoardTargets 溢出兜底 + PlayRevealAnimations 忙态跳过即时补翻标记
+    private static FieldInfo _bmOpponentBoardTargetsField;
+    private static volatile bool _ufRevealSkippedWhileBusy;
+    private static float _ufRevealSkippedAtRealtime = -100f;
+    private static float _ufLastImmediateRevealRetryRealtime = -100f;
+    private static int _ufOpponentTargetOverflowGuardedCount;
+    private static int _ufImmediateRevealRetriedCount;
+
     /// <summary>D4-P1-8：插件卸载时在主线程释放动态 CJK 字体图集、材质与字体资产 GPU 显存。</summary>
     internal static void ReleasePrivateCjkFontOnMain()
     {
@@ -254,6 +262,7 @@ internal static partial class CompatAuditPatch
                 _bmIsRemovingCardsField = bmType.GetField("_isRemovingCards", instFlags);
                 _bmIsPlayingUpgradeOrFuseAnimProp ??= bmType.GetProperty("IsPlayingUpgradeOrFuseAnimation", instFlags);
                 _bmIsProcessingUpgradeProp ??= bmType.GetProperty("IsProcessingUpgradeOrFuseOrEnchant", instFlags);
+                _bmOpponentBoardTargetsField = bmType.GetField("opponentBoardTargets", instFlags);
 
                 // 1. 待删卡清理扩展至 Encounter / LevelUp / Loot / Pedestal（防止旧货架卡与新选项/商店卡错位重叠）
                 var pendingRemovalMethod = AccessTools.Method(bmType, "ProcessPendingRemovalBeforeChoiceLayout", new[] { typeof(bool) });
@@ -288,9 +297,19 @@ internal static partial class CompatAuditPatch
                         : AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefix));
                     patcher.TryPatchMethod(layoutEvenMethod,
                         prefix: lPrefix,
-                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPostfix)),
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutChoicesEvenlySpacedGuardPostfix)),
                         optional: true,
                         label: "UserFix.BoardManager.LayoutChoicesEvenlySpaced");
+                }
+
+                // 2a-2. B002：GetOpponentBoardTargets(int cardCount) 超过 10 时原版返回 null 导致 SpawnCard 整店跳过（首店全空）
+                var getOppTargetsMethod = AccessTools.Method(bmType, "GetOpponentBoardTargets", new[] { typeof(int) });
+                if (getOppTargetsMethod != null)
+                {
+                    patcher.TryPatchMethod(getOppTargetsMethod,
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerGetOpponentBoardTargetsPostfix)),
+                        optional: true,
+                        label: "UserFix.B002.BoardManager.GetOpponentBoardTargets");
                 }
 
                 // 2b. 问题 #13：补挂 BoardManager.LayoutChoicesChoice(in List<Card>)，前置卡槽回挂 + 无条件 Physics.SyncTransforms()，
@@ -322,11 +341,12 @@ internal static partial class CompatAuditPatch
                     }
                 }
 
-                // 4. PlayRevealAnimations 结束后补一次 Resume 手牌与对手物品显隐巡检
+                // 4. PlayRevealAnimations 前置记录忙态跳过标记 + 结束后补一次 Resume 手牌与对手物品显隐巡检
                 var playRevealMethod = AccessTools.Method(bmType, "PlayRevealAnimations");
                 if (playRevealMethod != null)
                 {
                     patcher.TryPatchMethod(playRevealMethod,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerPlayRevealPrefix)),
                         postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerPlayRevealPostfix)),
                         optional: true,
                         label: "UserFix.BoardManager.PlayRevealAnimations");
@@ -860,6 +880,123 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
+    private static void LayoutChoicesEvenlySpacedGuardPostfix(object __instance, object[] __args, List<object> __state)
+    {
+        try
+        {
+            NormalizeEvenlySpacedShelfSockets(__instance, __args, reason: "LayoutChoicesEvenlySpaced");
+        }
+        catch { }
+        finally
+        {
+            LayoutGuardCardsPostfix(__state);
+        }
+    }
+
+    private static void BoardManagerGetOpponentBoardTargetsPostfix(
+        object __instance,
+        int cardCount,
+        ref BazaarBattleService.Models.EBoardTargets[] __result)
+    {
+        try
+        {
+            if (__result != null || cardCount <= 0 || !IsUnityObjectAlive(__instance)) return;
+            if (_bmOpponentBoardTargetsField?.GetValue(__instance) is not BazaarBattleService.Models.EBoardTargets[] baseTargets
+                || baseTargets.Length == 0)
+            {
+                return;
+            }
+
+            int baseLen = baseTargets.Length;
+            var extended = new BazaarBattleService.Models.EBoardTargets[cardCount];
+            for (int i = 0; i < cardCount; i++)
+            {
+                extended[i] = baseTargets[i % baseLen];
+            }
+            __result = extended;
+
+            int cnt = Interlocked.Increment(ref _ufOpponentTargetOverflowGuardedCount);
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"[UserFix][B002] BoardManager.GetOpponentBoardTargets({cardCount}) 超出原版上限 {baseLen}，已安全扩容返回目标槽位防止空店跳过 (count={cnt})");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.BoardManagerGetOpponentBoardTargetsPostfix: " + ex.Message);
+        }
+    }
+
+    private static void BoardManagerPlayRevealPrefix(object __instance)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance)) return;
+            bool hasPendingRemoval = HasCardsPendingRemovalSafe();
+            bool dealt = _bmCardsBeingDealtField?.GetValue(__instance) is bool d && d;
+            bool spawned = _bmCardsBeingSpawnedField?.GetValue(__instance) is bool s && s;
+            bool loadingCol = _bmIsLoadingCollectiblesField?.GetValue(__instance) is bool c && c;
+            bool revealing = _bmIsRevealingField?.GetValue(__instance) is bool r && r;
+
+            if (hasPendingRemoval || dealt || spawned || loadingCol || revealing)
+            {
+                bool hasToReveal = _bmHasCardsToRevealMethod?.Invoke(__instance, null) is bool h && h;
+                if (hasToReveal || dealt || spawned)
+                {
+                    _ufRevealSkippedWhileBusy = true;
+                    _ufRevealSkippedAtRealtime = Time.unscaledTime;
+                }
+            }
+            else
+            {
+                _ufRevealSkippedWhileBusy = false;
+            }
+        }
+        catch { }
+    }
+
+    private static void TryRetrySkippedRevealAfterSpawnOnMain(object bm)
+    {
+        try
+        {
+            if (!_ufRevealSkippedWhileBusy || !IsUnityObjectAlive(bm)) return;
+            float now = Time.unscaledTime;
+            if (now - _ufRevealSkippedAtRealtime > 6f)
+            {
+                _ufRevealSkippedWhileBusy = false;
+                return;
+            }
+            if (now - _ufLastImmediateRevealRetryRealtime < 0.12f) return;
+
+            if (IsBoardUpdatingSafe(bm) || HasCardsPendingRemovalSafe()) return;
+            if (_bmCardsBeingDealtField?.GetValue(bm) is bool d && d) return;
+            if (_bmCardsBeingSpawnedField?.GetValue(bm) is bool s && s) return;
+            if (_bmIsLoadingCollectiblesField?.GetValue(bm) is bool c && c) return;
+            if (_bmIsRevealingField?.GetValue(bm) is bool r && r) return;
+            if (_dataIsStorageOpenProp?.GetValue(null) is bool stOpen && stOpen) return;
+            if (!GameInspector.GetDataCanWeDisplaySeqNodes()) return;
+
+            bool hasToReveal = _bmHasCardsToRevealMethod?.Invoke(bm, null) is bool h && h;
+            if (!hasToReveal)
+            {
+                _ufRevealSkippedWhileBusy = false;
+                return;
+            }
+
+            _ufRevealSkippedWhileBusy = false;
+            _ufLastImmediateRevealRetryRealtime = now;
+            if (bm is global::BoardManager typedBm)
+            {
+                _ = typedBm.PlayRevealAnimations();
+                int cnt = Interlocked.Increment(ref _ufImmediateRevealRetriedCount);
+                if (cnt == 1 || cnt <= 5 || cnt % 20 == 0)
+                {
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"[UserFix][B002] SpawnCards 落地后立即补调被忙态跳过的 PlayRevealAnimations，消除刷新隐形窗 (count={cnt})");
+                }
+            }
+        }
+        catch { }
+    }
+
     private static void LayoutChoicesChoiceGuardPrefix(object __instance, object[] __args, out ChoiceLayoutGuardState __state)
     {
         __state = null;
@@ -1237,6 +1374,7 @@ internal static partial class CompatAuditPatch
                 bool faulted = __result != null && (__result.IsFaulted || __result.IsCanceled);
                 CleanupSpawnCardsSkillQueuesOnMain(__instance, forceResetSkillUpdating: faulted);
                 RunPostSpawnCardsCombatOpponentSweep();
+                MainThreadDispatcher.Enqueue(() => TryRetrySkippedRevealAfterSpawnOnMain(__instance));
                 return null;
             }
 
@@ -1273,6 +1411,7 @@ internal static partial class CompatAuditPatch
             {
                 CleanupSpawnCardsSkillQueuesOnMain(bm, forceResetSkillUpdating: hadError);
                 RunPostSpawnCardsCombatOpponentSweep();
+                TryRetrySkippedRevealAfterSpawnOnMain(bm);
             });
         }
     }

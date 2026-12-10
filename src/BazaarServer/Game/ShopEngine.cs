@@ -342,7 +342,7 @@ public sealed class ShopEngine
             ? HextechAugmentCatalog.ResolveSummary(_run.ActiveHextechIds)
             : HextechActiveSummary.Empty;
 
-    internal void ApplyModeAndMutatorModifiersToEntry(RunState.CardEntry entry, bool isFree, bool isMerchant, Random rng)
+    public void ApplyModeAndMutatorModifiersToEntry(RunState.CardEntry entry, bool isFree, bool isMerchant, Random rng)
     {
         var rules = ActiveRules ?? _run.CustomRules;
         var hexSummary = ResolveActiveHextechSummary();
@@ -2688,97 +2688,7 @@ public sealed class ShopEngine
         }
         else if (isMerchant && (effectiveCustomRules != null || hexSummary.FreeFirstShopReroll))
         {
-            if (effectiveCustomRules?.IsSandboxRun == true && effectiveCustomRules.SandboxFreeInfiniteReroll)
-            {
-                _run.FreeFirstShopRerollPending = false;
-                _run.BaseRerollCost = 0;
-                _run.RerollCost = 0;
-                _run.RerollsRemaining = UnlimitedRerollsCount;
-                if (_run.SelectionRules.RerollRules == null)
-                {
-                    _run.SelectionRules = _run.SelectionRules with
-                    {
-                        RerollRules = new RerollRules
-                        {
-                            TotalAllowedRerolls = (int)_run.RerollsRemaining,
-                            StartingCost = 0,
-                            CostIncrease = 0,
-                            CostMax = 0,
-                        },
-                    };
-                }
-            }
-            else if (effectiveCustomRules?.HasMutator(MutatorCatalog.BloodMarket) == true)
-            {
-                // 特殊模式 #7 修复：血色黑市与 BossRush Hour 1 / 海克斯 / 自定义首刷免费并存时保留首次免费标记，首刷不扣血
-                bool hasFreeFirstReroll = (effectiveCustomRules.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
-                    || customMutSummary.FreeFirstShopReroll
-                    || hexSummary.FreeFirstShopReroll
-                    || CustomModeFreeFirstShopReroll;
-                _run.FreeFirstShopRerollPending = hasFreeFirstReroll;
-                _run.BaseRerollCost = 0;
-                _run.RerollCost = 0;
-                if (_run.RerollsRemaining == 0)
-                    _run.RerollsRemaining = UnlimitedRerollsCount;
-                if (_run.SelectionRules.RerollRules == null)
-                {
-                    _run.SelectionRules = _run.SelectionRules with
-                    {
-                        RerollRules = new RerollRules
-                        {
-                            TotalAllowedRerolls = (int)_run.RerollsRemaining,
-                            StartingCost = 0,
-                            CostIncrease = 0,
-                            CostMax = 0,
-                        },
-                    };
-                }
-            }
-            else if ((effectiveCustomRules?.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
-                     || customMutSummary.FreeFirstShopReroll
-                     || hexSummary.FreeFirstShopReroll
-                     || CustomModeFreeFirstShopReroll)
-            {
-                // P1-7：保留商店原始 BaseRerollCost（为空时默认 2u），通过独立一次性标记实现首刷 0 元而不破坏后续刷新基价递推
-                if (!_run.BaseRerollCost.HasValue)
-                {
-                    int ruleStart = _run.SelectionRules.RerollRules?.StartingCost ?? 0;
-                    _run.BaseRerollCost = ruleStart > 0 ? (uint)ruleStart : 2u;
-                }
-                if (effectiveCustomRules?.HasMutator(MutatorCatalog.ShopHalfOff) == true && _run.BaseRerollCost.Value > 0)
-                {
-                    _run.BaseRerollCost = (uint)Math.Max(1, (int)Math.Round(_run.BaseRerollCost.Value * 0.5));
-                }
-                _run.FreeFirstShopRerollPending = true;
-                _run.RerollCost = 0;
-                if (_run.RerollsRemaining == 0)
-                    _run.RerollsRemaining = 3;
-                if (_run.SelectionRules.RerollRules == null)
-                {
-                    _run.SelectionRules = _run.SelectionRules with
-                    {
-                        RerollRules = new RerollRules
-                        {
-                            TotalAllowedRerolls = (int)_run.RerollsRemaining,
-                            StartingCost = (int)_run.BaseRerollCost.Value,
-                            CostIncrease = 1,
-                            CostMax = null,
-                        },
-                    };
-                }
-            }
-            else if (effectiveCustomRules?.HasMutator(MutatorCatalog.ShopHalfOff) == true &&
-                     (_run.BaseRerollCost ?? _run.RerollCost) > 0)
-            {
-                _run.FreeFirstShopRerollPending = false;
-                uint halfBase = (uint)Math.Max(1, (int)Math.Round((_run.BaseRerollCost ?? _run.RerollCost) * 0.5));
-                _run.BaseRerollCost = halfBase;
-                _run.RerollCost = ComputeEffectiveRerollCost(halfBase);
-            }
-            else
-            {
-                _run.FreeFirstShopRerollPending = false;
-            }
+            ApplyMerchantEntryRerollMutators(effectiveCustomRules, customMutSummary, hexSummary);
         }
         else
         {
@@ -3592,8 +3502,11 @@ public sealed class ShopEngine
         if (basePrice <= 0) return null;
 
         double multiplier = Math.Clamp(1.0 - discountPercent / 100.0, 0.0, 1.0);
+        bool hadPrevHourMult = false;
+        double prevHourMult = 1.0;
         if (entry.CoreCard != null)
         {
+            hadPrevHourMult = entry.CoreCard.HourMult.TryGetValue("BuyPrice", out prevHourMult);
             // 仅写入 HourMult 折扣乘区，避免向未显式配置正基价的卡重复写入 HourAdd["BuyPrice"] 导致同步重算时价格翻倍
             entry.CoreCard.HourMult["BuyPrice"] = multiplier;
         }
@@ -3601,6 +3514,20 @@ public sealed class ShopEngine
         int discountedPrice = entry.CoreCard != null
             ? RunState.ComputeCardBuyPrice(entry, entry.CoreCard, _repo.GameMode.StandardPrices)
             : ComputeDiscountedBuyPrice(basePrice, discountPercent);
+
+        // 商店全折（shop_half_off）等低价场景下 1 金商品叠加 25% 折扣受下限 1 钳制绝不可能降价，
+        // 若为 1 金商品且折后未降价则撤回 HourMult 并放弃注册 1g->1g 伪绿标折扣（保留 2g 银行家舍入契约）。
+        if (discountedPrice <= 0 || (basePrice <= 1 && discountedPrice >= basePrice))
+        {
+            if (entry.CoreCard != null)
+            {
+                if (hadPrevHourMult)
+                    entry.CoreCard.HourMult["BuyPrice"] = prevHourMult;
+                else
+                    entry.CoreCard.HourMult.Remove("BuyPrice");
+            }
+            return null;
+        }
 
         entry.Attributes[ECardAttributeType.BuyPrice] = discountedPrice;
 
@@ -3636,6 +3563,187 @@ public sealed class ShopEngine
         };
         uint rerollsRemaining = allowed.HasValue ? (uint)allowed.Value : UnlimitedRerollsCount;
         return (mapped, (uint)startingCost, rerollsRemaining);
+    }
+
+    private void ApplyMerchantEntryRerollMutators(
+        CustomRunRuleSet? effectiveCustomRules,
+        CustomMutatorRuleSummary customMutSummary,
+        HextechActiveSummary hexSummary)
+    {
+        if (effectiveCustomRules?.IsSandboxRun == true && effectiveCustomRules.SandboxFreeInfiniteReroll)
+        {
+            _run.FreeFirstShopRerollPending = false;
+            _run.BaseRerollCost = 0;
+            _run.RerollCost = 0;
+            _run.RerollsRemaining = UnlimitedRerollsCount;
+            _run.SelectionRules = _run.SelectionRules with
+            {
+                RerollRules = new RerollRules
+                {
+                    TotalAllowedRerolls = (int)_run.RerollsRemaining,
+                    StartingCost = 0,
+                    CostIncrease = 0,
+                    CostMax = 0,
+                },
+            };
+        }
+        else if (effectiveCustomRules?.HasMutator(MutatorCatalog.BloodMarket) == true)
+        {
+            // 特殊模式 #7 修复：血色黑市与 BossRush Hour 1 / 海克斯 / 自定义首刷免费并存时保留首次免费标记，首刷不扣血
+            bool hasFreeFirstReroll = (effectiveCustomRules.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
+                || customMutSummary.FreeFirstShopReroll
+                || hexSummary.FreeFirstShopReroll
+                || CustomModeFreeFirstShopReroll;
+            _run.FreeFirstShopRerollPending = hasFreeFirstReroll;
+            _run.BaseRerollCost = 0;
+            _run.RerollCost = 0;
+            if (_run.RerollsRemaining == 0)
+                _run.RerollsRemaining = UnlimitedRerollsCount;
+            // 同步覆盖已有 RerollRules 的 StartingCost/CostIncrease/CostMax 为 0，避免客户端读到旧金币起始价与 RerollCost=0 冲突
+            var existingRr = _run.SelectionRules.RerollRules;
+            _run.SelectionRules = _run.SelectionRules with
+            {
+                RerollRules = new RerollRules
+                {
+                    TotalAllowedRerolls = existingRr?.TotalAllowedRerolls ?? (int)_run.RerollsRemaining,
+                    StartingCost = 0,
+                    CostIncrease = 0,
+                    CostMax = 0,
+                },
+            };
+        }
+        else if ((effectiveCustomRules?.SpecialModeId == ESpecialModeId.BossRush && _run.Hour == 1)
+                 || customMutSummary.FreeFirstShopReroll
+                 || hexSummary.FreeFirstShopReroll
+                 || CustomModeFreeFirstShopReroll)
+        {
+            // P1-7：保留商店原始 BaseRerollCost（为空时默认 2u），通过独立一次性标记实现首刷 0 元而不破坏后续刷新基价递推
+            if (!_run.BaseRerollCost.HasValue)
+            {
+                int ruleStart = _run.SelectionRules.RerollRules?.StartingCost ?? 0;
+                _run.BaseRerollCost = ruleStart > 0 ? (uint)ruleStart : 2u;
+            }
+            if (effectiveCustomRules?.HasMutator(MutatorCatalog.ShopHalfOff) == true && _run.BaseRerollCost.Value > 0)
+            {
+                _run.BaseRerollCost = (uint)Math.Max(1, (int)Math.Round(_run.BaseRerollCost.Value * 0.5));
+            }
+            _run.FreeFirstShopRerollPending = true;
+            _run.RerollCost = 0;
+            if (_run.RerollsRemaining == 0)
+                _run.RerollsRemaining = 3;
+            if (_run.SelectionRules.RerollRules == null)
+            {
+                _run.SelectionRules = _run.SelectionRules with
+                {
+                    RerollRules = new RerollRules
+                    {
+                        TotalAllowedRerolls = (int)_run.RerollsRemaining,
+                        StartingCost = (int)_run.BaseRerollCost.Value,
+                        CostIncrease = 1,
+                        CostMax = null,
+                    },
+                };
+            }
+            else if (effectiveCustomRules?.HasMutator(MutatorCatalog.ShopHalfOff) == true)
+            {
+                // 仅同步 StartingCost 至减半后的 BaseRerollCost；保留原 CostIncrease/CostMax 交由 OnReroll 统一折半防二次折算
+                var prevRr = _run.SelectionRules.RerollRules;
+                _run.SelectionRules = _run.SelectionRules with
+                {
+                    RerollRules = new RerollRules
+                    {
+                        TotalAllowedRerolls = prevRr.TotalAllowedRerolls,
+                        StartingCost = (int)_run.BaseRerollCost.Value,
+                        CostIncrease = prevRr.CostIncrease,
+                        CostMax = prevRr.CostMax,
+                    },
+                };
+            }
+        }
+        else if (effectiveCustomRules?.HasMutator(MutatorCatalog.ShopHalfOff) == true &&
+                 (_run.BaseRerollCost ?? _run.RerollCost) > 0)
+        {
+            _run.FreeFirstShopRerollPending = false;
+            uint halfBase = (uint)Math.Max(1, (int)Math.Round((_run.BaseRerollCost ?? _run.RerollCost) * 0.5));
+            _run.BaseRerollCost = halfBase;
+            _run.RerollCost = ComputeEffectiveRerollCost(halfBase);
+            if (_run.SelectionRules.RerollRules is { } prevRr)
+            {
+                // 同步线缆 SelectionContextRules.RerollRules.StartingCost 与实际 RerollCost 一致（保留原 CostIncrease/CostMax 防二次折半）
+                _run.SelectionRules = _run.SelectionRules with
+                {
+                    RerollRules = new RerollRules
+                    {
+                        TotalAllowedRerolls = prevRr.TotalAllowedRerolls,
+                        StartingCost = (int)halfBase,
+                        CostIncrease = prevRr.CostIncrease,
+                        CostMax = prevRr.CostMax,
+                    },
+                };
+            }
+        }
+        else
+        {
+            _run.FreeFirstShopRerollPending = false;
+        }
+    }
+
+    /// <summary>
+    /// 统一将当前局的沙盒免刷 / 血色黑市 / 商店全折词条同步到 EncounterStep 子步下发的 RerollRules，
+    /// 消除子步货架（TActionGameDealCards）与主商店（DealEncounterShelf）的词条口径差异。
+    /// </summary>
+    internal RerollRules ApplyMutatorOverridesToStepRerollRules(
+        RerollRules resolvedRules,
+        uint startingCost,
+        uint rerollsRemaining)
+    {
+        var effectiveCustomRules = ActiveRules ?? _run.CustomRules;
+        _run.FreeFirstShopRerollPending = false;
+
+        if (effectiveCustomRules?.IsSandboxRun == true && effectiveCustomRules.SandboxFreeInfiniteReroll)
+        {
+            _run.BaseRerollCost = 0;
+            _run.RerollCost = 0;
+            _run.RerollsRemaining = UnlimitedRerollsCount;
+            return new RerollRules
+            {
+                TotalAllowedRerolls = (int)UnlimitedRerollsCount,
+                StartingCost = 0,
+                CostIncrease = 0,
+                CostMax = 0,
+            };
+        }
+
+        if (effectiveCustomRules?.HasMutator(MutatorCatalog.BloodMarket) == true)
+        {
+            _run.BaseRerollCost = 0;
+            _run.RerollCost = 0;
+            _run.RerollsRemaining = rerollsRemaining > 0 ? rerollsRemaining : UnlimitedRerollsCount;
+            return new RerollRules
+            {
+                TotalAllowedRerolls = resolvedRules.TotalAllowedRerolls ?? (int)_run.RerollsRemaining,
+                StartingCost = 0,
+                CostIncrease = 0,
+                CostMax = 0,
+            };
+        }
+
+        uint effectiveBase = startingCost;
+        if (effectiveCustomRules?.HasMutator(MutatorCatalog.ShopHalfOff) == true && startingCost > 0)
+        {
+            effectiveBase = (uint)Math.Max(1, (int)Math.Round(startingCost * 0.5));
+        }
+
+        _run.BaseRerollCost = effectiveBase;
+        _run.RerollCost = ComputeEffectiveRerollCost(effectiveBase);
+        _run.RerollsRemaining = rerollsRemaining;
+        return new RerollRules
+        {
+            TotalAllowedRerolls = resolvedRules.TotalAllowedRerolls,
+            StartingCost = (int)effectiveBase,
+            CostIncrease = resolvedRules.CostIncrease,
+            CostMax = resolvedRules.CostMax,
+        };
     }
 
     /// <summary>

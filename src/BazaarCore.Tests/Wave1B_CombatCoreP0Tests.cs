@@ -474,8 +474,8 @@ public sealed class Wave1B_CombatCoreP0Tests
         hugeCard.CombatMult["BuyPrice"] = 1e12;
         hugeCard.CombatMult["SellPrice"] = 1e12;
         Assert.Equal(SafeMath.DefaultCombatMax, hugeCard.EffectiveAmmoMax);
-        Assert.Equal(SafeMath.DefaultCombatMax, hugeCard.GetBuyPrice(repo.GameMode.StandardPrices));
-        Assert.Equal(SafeMath.DefaultCombatMax, hugeCard.GetSellPrice(repo.GameMode.StandardPrices));
+        Assert.Equal(SafeMath.CardAttributeCap, hugeCard.GetBuyPrice(repo.GameMode.StandardPrices));
+        Assert.Equal(SafeMath.CardAttributeCap, hugeCard.GetSellPrice(repo.GameMode.StandardPrices));
     }
 
     [Fact]

@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using BazaarBattleService.Models;
+using BazaarGameClient.Domain.Models.Cards;
 using BazaarGameShared.Domain.Cards;
 using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
@@ -78,6 +79,12 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _w5IvcCardFrameAnchorField;
     private static FieldInfo _w5IvcCardIllustrationRendererField;
     private static FieldInfo _w5IvcCurrentFrameField;
+    private static FieldInfo _w5IvcCurrentBackField;
+    private static FieldInfo _w5IvcBackVisibleField;
+    private static FieldInfo _w5BmCarpetLengthField;
+    private static FieldInfo _w5BmOpponentItemSocketsField;
+    private static bool _w5NormalizingEvenlySpacedSockets;
+    private static int _w5ShelfLayoutNormalizedCount;
     private static FieldInfo _w5SkillRevealCompleteField;
     private static FieldInfo _w5SkillCurrentFrameField;
     private static FieldInfo _w5RewardIconRendererField;
@@ -194,6 +201,10 @@ internal static partial class CompatAuditPatch
                 _w5IvcCardFrameAnchorField = typeof(ItemVisualsController).GetField("cardFrameAnchor", anyInst);
                 _w5IvcCardIllustrationRendererField = typeof(ItemVisualsController).GetField("cardIllustrationRenderer", anyInst);
                 _w5IvcCurrentFrameField = typeof(ItemVisualsController).GetField("currentFrame", anyInst);
+                _w5IvcCurrentBackField = typeof(ItemVisualsController).GetField("currentBack", anyInst);
+                _w5IvcBackVisibleField = typeof(ItemVisualsController).GetField("_backVisible", anyInst);
+                _w5BmCarpetLengthField = typeof(BoardManager).GetField("_carpetLength", anyInst);
+                _w5BmOpponentItemSocketsField = typeof(BoardManager).GetField("opponentItemSockets", anyInst);
                 _w5SkillRevealCompleteField = typeof(SkillController).GetField("_revealComplete", anyInst);
                 _w5SkillCurrentFrameField = typeof(SkillController).GetField("_currentFrame", anyInst);
                 _w5RewardIconRendererField = typeof(RewardController).GetField("iconRenderer", anyInst);
@@ -1143,6 +1154,23 @@ internal static partial class CompatAuditPatch
             }
         }
 
+        // B002 双保险：正面朝向相机的物品卡绝不允许 currentBack 保持激活遮挡卡面正面
+        if (ivc != null)
+        {
+            GameObject curBack = _w5IvcCurrentBackField?.GetValue(ivc) as GameObject;
+            if (curBack != null && curBack.activeSelf && frameAnchor != null)
+            {
+                Camera mainCam = Camera.main;
+                if (mainCam != null && Vector3.Dot(frameAnchor.up, mainCam.transform.position - frameAnchor.position) >= 0f)
+                {
+                    curBack.SetActive(false);
+                    try { _w5IvcBackVisibleField?.SetValue(ivc, false); } catch { }
+                    changed = true;
+                }
+            }
+            BazaarLauncher.Modules.VanillaRuntimeHotpathPatches.SyncItemVisualsCardBackNow(ivc);
+        }
+
         if (!ic.IsHovering && !ic.IsDragging && !ic.IsLockedToSocket)
         {
             int expectedLayer = ObjectLayers.uiLayer;
@@ -1797,6 +1825,190 @@ internal static partial class CompatAuditPatch
                 LayoutGuardCardsPostfix(tempEnabledCols);
             }
             _w5NormalizingChoiceSockets = false;
+        }
+    }
+
+    /// <summary>
+    /// B002 商店/升级/战利品货架排版根治：
+    /// 修复原版 BoardManager.GetCombinedWidthOfCardsToLayout 未跳过 LeftSocketId.HasValue / 待删卡导致
+    /// combinedItemWidth 与 cards.Count 失真留空隙，以及 LayoutChoicesEvenlySpaced 保留动态卡槽旧 localPosition.y/z
+    /// 导致神秘传送门/海克斯切换后卡牌上下漂移错位的问题。
+    /// </summary>
+    private static bool NormalizeEvenlySpacedShelfSockets(object bmObj, object[] layoutArgs, string reason)
+    {
+        if (_w5NormalizingEvenlySpacedSockets || bmObj is not BoardManager bm || !IsUnityObjectAlive(bm))
+            return false;
+
+        var runState = Data.CurrentState?.StateName;
+        if (runState is not (ERunState.Encounter or ERunState.LevelUp or ERunState.Loot or ERunState.Pedestal))
+            return false;
+
+        if (layoutArgs == null || layoutArgs.Length == 0 || layoutArgs[0] is not IEnumerable rawCards)
+            return false;
+
+        _w5NormalizingEvenlySpacedSockets = true;
+        try
+        {
+            Transform oppBoardAnchor = bm.GetAnchor(AnchorSide.Opponent, AnchorType.Board);
+            var lookup = Data.CardAndSkillLookup;
+            if (!IsUnityObjectAlive(oppBoardAnchor) || lookup == null)
+                return false;
+
+            var opponent = Data.Run?.Opponent;
+            var fixedOppSockets = new HashSet<Transform>();
+            if (_w5BmOpponentItemSocketsField?.GetValue(bm) is IList rawFixed)
+            {
+                for (int i = 0; i < rawFixed.Count; i++)
+                {
+                    if (rawFixed[i] is Component sc && IsUnityObjectAlive(sc))
+                    {
+                        fixedOppSockets.Add(sc.transform);
+                    }
+                }
+            }
+
+            int rawCount = 0;
+            var entries = new List<(Card CardData, CardController Ctrl, Transform Socket, Collider Col, bool IsFixedSocket)>(8);
+            var seen = new HashSet<CardController>();
+            bool allSameType = true;
+            ECardType? firstType = null;
+
+            foreach (var cardObj in rawCards)
+            {
+                rawCount++;
+                if (cardObj is not Card card) continue;
+                if (card.LeftSocketId.HasValue) continue;
+                if (card.Type == ECardType.Skill && opponent != null && ReferenceEquals(card.Owner, opponent)) continue;
+                if (IsCardPendingRemovalByCard(card)) continue;
+
+                CardController ctrl = lookup.GetCardController(card);
+                if (!IsUnityObjectAlive(ctrl) || ctrl == Data.CurrentEncounterController) continue;
+                if (!seen.Add(ctrl)) continue;
+
+                Transform socket = ResolveAuthoritativeSocketTransform(ctrl);
+                if (!IsUnityObjectAlive(socket)) continue;
+
+                if (!firstType.HasValue) firstType = card.Type;
+                else if (firstType.Value != card.Type) allSameType = false;
+
+                Collider col = ctrl.gameObject.GetComponent<Collider>();
+                entries.Add((card, ctrl, socket, col, fixedOppSockets.Contains(socket)));
+            }
+
+            int m = entries.Count;
+            if (m == 0) return false;
+
+            float carpetLength = _w5BmCarpetLengthField?.GetValue(bm) is float cl && float.IsFinite(cl) && cl > 1f
+                ? cl
+                : 16.4f;
+
+            var widths = new float[m];
+            float combinedWidth = 0f;
+            bool hadZeroWidthCollider = false;
+            for (int i = 0; i < m; i++)
+            {
+                var (card, ctrl, _, col, _) = entries[i];
+                float w = (col != null && col.bounds.size.x >= 0.5f)
+                    ? col.bounds.size.x
+                    : ResolveChoiceCardFallbackWidth(ctrl, card);
+                if (col == null || col.bounds.size.x < 0.5f)
+                {
+                    hadZeroWidthCollider = true;
+                }
+                widths[i] = w;
+                combinedWidth += w;
+            }
+
+            // 还原原版各态 padding，仅当原版 rawCount/混入干扰卡/零宽碰撞体导致失真时重算对齐
+            float incomingPadding = (layoutArgs.Length >= 2 && layoutArgs[1] is float fp && float.IsFinite(fp)) ? fp : 0.4f;
+            float padding;
+            if (!allSameType)
+            {
+                padding = Mathf.Clamp((carpetLength - combinedWidth) / (m - 1 + 4), 0.15f, 1.8f);
+            }
+            else if (rawCount != m || hadZeroWidthCollider)
+            {
+                padding = runState.Value switch
+                {
+                    ERunState.Encounter => firstType == ECardType.Item ? 0.26f : 1.25f,
+                    ERunState.LevelUp => 1.25f,
+                    _ => 0.4f,
+                };
+            }
+            else
+            {
+                padding = Mathf.Clamp(incomingPadding, 0.15f, 2.0f);
+            }
+
+            float totalW = combinedWidth + padding * (m - 1);
+            float cursorX = -0.5f * totalW;
+            bool adjustedAny = false;
+
+            for (int i = 0; i < m; i++)
+            {
+                var (_, ctrl, socket, _, isFixedSocket) = entries[i];
+                Vector3 destOffset = ctrl.GetDestinationOffset();
+                float targetX = cursorX + widths[i] * 0.5f - destOffset.x;
+
+                Vector3 curLp = socket.localPosition;
+                float targetY;
+                float targetZ;
+                Quaternion targetRot;
+
+                if (!isFixedSocket && socket.parent == oppBoardAnchor)
+                {
+                    // 原版 CreateSocketAnchor 固定 _socketAnchorOffset = (0, 0.21, 0)，归正 Y/Z 与旋转杜绝跨态上下漂移
+                    targetY = 0.21f;
+                    targetZ = 0f;
+                    targetRot = Quaternion.identity;
+                }
+                else
+                {
+                    targetY = (float.IsFinite(curLp.y) && Mathf.Abs(curLp.y) <= 0.6f) ? curLp.y : 0f;
+                    targetZ = (float.IsFinite(curLp.z) && Mathf.Abs(curLp.z) <= 2.5f) ? curLp.z : 0f;
+                    targetRot = (!bm.IsBoardFlipped && Quaternion.Angle(socket.localRotation, Quaternion.identity) > 1f)
+                        ? Quaternion.identity
+                        : socket.localRotation;
+                }
+
+                Vector3 targetLp = new Vector3(targetX, targetY, targetZ);
+                if ((curLp - targetLp).sqrMagnitude > 1e-4f
+                    || Quaternion.Angle(socket.localRotation, targetRot) > 0.5f)
+                {
+                    socket.SetLocalPositionAndRotation(targetLp, targetRot);
+                    adjustedAny = true;
+                }
+
+                if ((ctrl.transform.localPosition - destOffset).sqrMagnitude > 1e-4f
+                    || Quaternion.Angle(ctrl.transform.localRotation, Quaternion.identity) > 0.5f)
+                {
+                    ctrl.transform.SetLocalPositionAndRotation(destOffset, Quaternion.identity);
+                    adjustedAny = true;
+                }
+
+                cursorX += widths[i] + padding;
+            }
+
+            if (adjustedAny)
+            {
+                int cnt = Interlocked.Increment(ref _w5ShelfLayoutNormalizedCount);
+                if (cnt == 1 || cnt <= 5 || cnt % 20 == 0)
+                {
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"CompatAuditPatch[B002]: 货架等距排版已归一化 {m}/{rawCount} 张卡 (state={runState}, reason={reason}, count={cnt})");
+                }
+            }
+
+            return adjustedAny;
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.NormalizeEvenlySpacedShelfSockets: " + ex.Message);
+            return false;
+        }
+        finally
+        {
+            _w5NormalizingEvenlySpacedSockets = false;
         }
     }
 

@@ -28,7 +28,7 @@ public static class MechanicSafeAttributeWriter
     public const double MaxPercentCooldownReduction = 100.0;
     public const double MinMulticast = 1.0;
     public const double MaxMulticast = 10.0;
-    private const double MaxSafeScalar = 1_000_000.0;
+    private const double MaxSafeScalar = SafeMath.CardAttributeCap;
 
     /// <summary>受保护输出/核心能力属性集合（D3-P1-05：扩充覆盖 AmmoMax / RageApplyAmount / TempoApplyAmount / JoyApplyAmount / CritChance / Lifesteal）。</summary>
     public static readonly IReadOnlySet<string> ProtectedOutputAttributes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

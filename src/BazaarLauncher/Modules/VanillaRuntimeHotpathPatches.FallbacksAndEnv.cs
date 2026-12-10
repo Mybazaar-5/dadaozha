@@ -15,6 +15,7 @@ using FMODUnity;
 using HarmonyLib;
 using TheBazaar;
 using TheBazaar.AppFramework;
+using TheBazaar.Assets.Scripts.ScriptableObjectsScripts;
 using TheBazaar.Game.CardFrames;
 using TheBazaar.Managers;
 using TheBazaar.QualityFramework;
@@ -48,6 +49,7 @@ public static partial class VanillaRuntimeHotpathPatches
     private static AccessTools.FieldRef<ItemVisualsController, bool> s_visBackVisibleField;
     private static AccessTools.FieldRef<ItemVisualsController, GameObject> s_visCurrentBackField;
     private static readonly Dictionary<int, int> s_visEvaluatedCamByInst = new(64);
+    private static readonly Dictionary<int, int> s_visCardBackGenByInst = new(64);
     private static int s_visCamCheckFrame = -1;
     private static Camera s_visFrameCam;
     private static int s_visFrameCamId;
@@ -261,6 +263,7 @@ public static partial class VanillaRuntimeHotpathPatches
         s_visualsLastEnchantFallback.Clear();
         s_bmTournamentCheckedFallback.Clear();
         s_visEvaluatedCamByInst.Clear();
+        s_visCardBackGenByInst.Clear();
         s_visCamCheckFrame = -1;
         s_visFrameCam = null;
         s_visFrameCamId = 0;
@@ -963,9 +966,31 @@ public static partial class VanillaRuntimeHotpathPatches
             prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsUpdateFastPrefix)),
             label: "Render.ItemVisualsController.Update.HasChangedShortCircuit");
 
-        var resetVis = AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsResetFacingCachePostfix));
-        PatchMethodSafe(AccessTools.Method(typeof(ItemVisualsController), "Cleanup", Type.EmptyTypes), postfix: resetVis, label: "Render.ItemVisualsController.Cleanup.ResetFacingCache");
-        PatchMethodSafe(AccessTools.Method(typeof(ItemVisualsController), "OnDestroy", Type.EmptyTypes), postfix: resetVis, label: "Render.ItemVisualsController.OnDestroy.ResetFacingCache");
+        // 修复 B002：挂钩 SetCardback 与 Setup(Material) 完成回调，第一时间按相机朝向同步 currentBack.SetActive(!facingCamera)，
+        // 彻底根除异步实例化 currentBack 晚于首帧 Update 或对象池复用相同卡背时“卡背永久盖住卡面正面（买包/切包才恢复）”的视觉串图缺陷。
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ItemVisualsController), nameof(ItemVisualsController.SetCardback), new[] { typeof(CardBackAssetDataSO) }),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsSetCardbackPrefix)),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsSetCardbackPostfix)),
+            label: "Render.ItemVisualsController.SetCardback.SyncVisibility");
+
+        PatchMethodSafe(
+            AccessTools.Method(
+                typeof(ItemVisualsController),
+                nameof(ItemVisualsController.Setup),
+                new[] { typeof(Material), typeof(ETier), typeof(CardBackAssetDataSO), typeof(bool), typeof(EEnchantmentType?) }),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsSetupMaterialSyncBackPostfix)),
+            label: "Render.ItemVisualsController.Setup(Material).SyncBackVisibility");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ItemVisualsController), "Cleanup", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsCleanupResetStatePostfix)),
+            label: "Render.ItemVisualsController.Cleanup.ResetFacingCache");
+
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ItemVisualsController), "OnDestroy", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsOnDestroyCleanupPostfix)),
+            label: "Render.ItemVisualsController.OnDestroy.ResetFacingCache");
     }
 
     private static void RefreshVisualsCameraStateForFrame()
@@ -1008,8 +1033,15 @@ public static partial class VanillaRuntimeHotpathPatches
             int instId = __instance.GetInstanceID();
             int camId = s_visFrameCamId;
 
+            // B002 根治：仅当 currentBack 已就绪且实际 activeSelf 与 _backVisible 一致时才允许走短路缓存；
+            // 若 currentBack 尚未加载完成（null）或刚异步落盘但仍保持激活态（activeSelf != _backVisible），必须放行立即同步！
+            GameObject currentBack = s_visCurrentBackField(__instance);
+            ref bool backVisible = ref s_visBackVisibleField(__instance);
+            bool backStateSynced = currentBack != null && currentBack.activeSelf == backVisible;
+
             if (!s_visFrameCamMoved
                 && !anchor.hasChanged
+                && backStateSynced
                 && s_visEvaluatedCamByInst.TryGetValue(instId, out int lastCamId)
                 && lastCamId == camId)
             {
@@ -1021,24 +1053,35 @@ public static partial class VanillaRuntimeHotpathPatches
             // 等价于 cardFrameAnchor.IsFacingCamera(cam, Vector3.up)，省去重复 camera.transform.position 桥接与开方归一化
             Vector3 toCam = s_visFrameCamPos - anchor.position;
             bool facingCamera = Vector3.Dot(anchor.up, toCam) >= 0f;
+            bool wantBackVisible = !facingCamera;
 
-            ref bool backVisible = ref s_visBackVisibleField(__instance);
-            if (facingCamera == backVisible)
+            if (backVisible != wantBackVisible)
             {
-                backVisible = !facingCamera;
-                GameObject currentBack = s_visCurrentBackField(__instance);
+                backVisible = wantBackVisible;
                 if (currentBack != null)
                 {
-                    currentBack.SetActive(backVisible);
+                    currentBack.SetActive(wantBackVisible);
                 }
+            }
+            else if (currentBack != null && currentBack.activeSelf != wantBackVisible)
+            {
+                // 异步 SetCardback 完成时 _backVisible 已先行翻转为 false，直接纠偏 currentBack 防止卡背永久遮挡正面
+                currentBack.SetActive(wantBackVisible);
             }
 
             anchor.hasChanged = false;
-            if (s_visEvaluatedCamByInst.Count > 512)
+            if (currentBack != null)
             {
-                s_visEvaluatedCamByInst.Clear();
+                if (s_visEvaluatedCamByInst.Count > 512)
+                {
+                    s_visEvaluatedCamByInst.Clear();
+                }
+                s_visEvaluatedCamByInst[instId] = camId;
             }
-            s_visEvaluatedCamByInst[instId] = camId;
+            else
+            {
+                s_visEvaluatedCamByInst.Remove(instId);
+            }
             return false;
         }
         catch (Exception ex)
@@ -1048,12 +1091,159 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
-    private static void ItemVisualsResetFacingCachePostfix(ItemVisualsController __instance)
+    internal static void SyncItemVisualsCardBackNow(ItemVisualsController ivc)
     {
-        if (__instance != null)
+        if (ivc == null || s_visFrameAnchorField == null || s_visBackVisibleField == null || s_visCurrentBackField == null)
         {
-            s_visEvaluatedCamByInst.Remove(__instance.GetInstanceID());
+            return;
         }
+
+        try
+        {
+            int instId = ivc.GetInstanceID();
+            s_visEvaluatedCamByInst.Remove(instId);
+
+            GameObject currentBack = s_visCurrentBackField(ivc);
+            if (currentBack == null) return;
+
+            Transform anchor = s_visFrameAnchorField(ivc);
+            Camera cam = GetCachedMainCamera() ?? (s_visMainCamField != null ? s_visMainCamField(ivc) : null);
+            if (anchor == null || cam == null)
+            {
+                bool expected = s_visBackVisibleField(ivc);
+                if (currentBack.activeSelf != expected)
+                {
+                    currentBack.SetActive(expected);
+                }
+                return;
+            }
+
+            Vector3 toCam = cam.transform.position - anchor.position;
+            bool facingCamera = Vector3.Dot(anchor.up, toCam) >= 0f;
+            bool wantBackVisible = !facingCamera;
+            s_visBackVisibleField(ivc) = wantBackVisible;
+            if (currentBack.activeSelf != wantBackVisible)
+            {
+                currentBack.SetActive(wantBackVisible);
+            }
+            anchor.hasChanged = true;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(SyncItemVisualsCardBackNow), ex);
+        }
+    }
+
+    private static int NextItemVisualsCardBackGen(ItemVisualsController ivc)
+    {
+        if (ivc == null) return 0;
+        int instId = ivc.GetInstanceID();
+        if (s_visCardBackGenByInst.Count > 512)
+        {
+            s_visCardBackGenByInst.Clear();
+        }
+        s_visCardBackGenByInst.TryGetValue(instId, out int cur);
+        int next = unchecked(cur + 1);
+        s_visCardBackGenByInst[instId] = next;
+        return next;
+    }
+
+    private static void ItemVisualsSetCardbackPrefix(ItemVisualsController __instance, out int __state)
+    {
+        __state = 0;
+        if (__instance == null) return;
+        s_visEvaluatedCamByInst.Remove(__instance.GetInstanceID());
+        __state = NextItemVisualsCardBackGen(__instance);
+    }
+
+    private static void ItemVisualsSetCardbackPostfix(ItemVisualsController __instance, int __state, ref Task __result)
+    {
+        if (__instance == null || __result == null) return;
+        if (__result.IsCompleted)
+        {
+            SyncItemVisualsCardBackNow(__instance);
+            return;
+        }
+        __result = FinalizeSetCardbackVisibilityAsync(__instance, __result, __state);
+    }
+
+    private static async Task FinalizeSetCardbackVisibilityAsync(ItemVisualsController ivc, Task innerTask, int expectedGen)
+    {
+        await innerTask;
+        if (ivc == null) return;
+
+        int instId = ivc.GetInstanceID();
+        if (s_visCardBackGenByInst.TryGetValue(instId, out int latestGen) && latestGen != expectedGen)
+        {
+            // 实例在异步加载期间已被 Cleanup 归池或被新一次 SetCardback 取代：确保卡背不误留激活遮挡，且交由最新态接管
+            GameObject staleBack = s_visCurrentBackField != null ? s_visCurrentBackField(ivc) : null;
+            if (staleBack != null && !ivc.gameObject.activeInHierarchy)
+            {
+                staleBack.SetActive(false);
+            }
+            s_visEvaluatedCamByInst.Remove(instId);
+            return;
+        }
+
+        SyncItemVisualsCardBackNow(ivc);
+    }
+
+    private static void ItemVisualsSetupMaterialSyncBackPostfix(ItemVisualsController __instance, ref Task __result)
+    {
+        if (__instance == null || __result == null) return;
+        if (__result.IsCompleted)
+        {
+            SyncItemVisualsCardBackNow(__instance);
+            return;
+        }
+        __result = FinalizeSetupMaterialBackSyncAsync(__instance, __result);
+    }
+
+    private static async Task FinalizeSetupMaterialBackSyncAsync(ItemVisualsController ivc, Task innerTask)
+    {
+        await innerTask;
+        if (ivc != null)
+        {
+            SyncItemVisualsCardBackNow(ivc);
+        }
+    }
+
+    private static void ItemVisualsCleanupResetStatePostfix(ItemVisualsController __instance)
+    {
+        if (__instance == null) return;
+        int instId = __instance.GetInstanceID();
+        s_visEvaluatedCamByInst.Remove(instId);
+        NextItemVisualsCardBackGen(__instance);
+
+        // 修复原版 Cleanup 漏重置 _backVisible 与卡背激活态导致对象池复用后卡背残留错乱
+        if (s_visBackVisibleField != null)
+        {
+            s_visBackVisibleField(__instance) = true;
+        }
+        if (s_visCurrentBackField != null)
+        {
+            GameObject curBack = s_visCurrentBackField(__instance);
+            if (curBack != null && curBack.activeSelf)
+            {
+                curBack.SetActive(false);
+            }
+        }
+        if (s_visFrameAnchorField != null)
+        {
+            Transform anchor = s_visFrameAnchorField(__instance);
+            if (anchor != null)
+            {
+                anchor.hasChanged = true;
+            }
+        }
+    }
+
+    private static void ItemVisualsOnDestroyCleanupPostfix(ItemVisualsController __instance)
+    {
+        if (__instance == null) return;
+        int instId = __instance.GetInstanceID();
+        s_visEvaluatedCamByInst.Remove(instId);
+        s_visCardBackGenByInst.Remove(instId);
     }
 
     // ── 8. SFXPlayer 移除每播音效的无效 GetComponent<Rigidbody>() ──────────────────

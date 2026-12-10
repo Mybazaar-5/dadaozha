@@ -902,10 +902,12 @@ public static class GameServerEndpoints
                 // 严禁将 startOutcome.PreSplitGameSim 作为第二条 NetMessageGameSim 插入同包（会被后一条直接覆写丢弃），
                 // 亦严禁撤回 P1-10 把开局 Item/Skill 的 CardSpawned 混回 Choice CardDealt（会触发客户端并发重入崩溃并破坏 Wave5A 契约）；
                 // 开局权威实体已全部写入下方 NetMessageGameStateSync，由 PC/安卓双端方案 A1 在 StartRunAppState 就绪后安全补建并完成双遍容器对齐。
+                // 与 /sessions [RESUME] 对齐：若 StartRun 开局直接落入 Encounter/Pedestal（如神秘传送门/海克斯），
+                // 首包 GameStateSync.Cards 排除 ActiveEncounterCard，使紧随其后的 GameSim StateTransitioned 原生触发 EncounterPlacedEvent
                 var msgs = new List<INetMessage>
                 {
                     run.BuildRunInitialized(),
-                    new NetMessageGameStateSync(run.BuildSnapshot()),
+                    new NetMessageGameStateSync(RunSnapshotSerializer.BuildResumeStateSyncSnapshot(run)),
                     new NetMessageGameSim(run.BuildFullGameSim(startOutcome.Events)),
                 };
 

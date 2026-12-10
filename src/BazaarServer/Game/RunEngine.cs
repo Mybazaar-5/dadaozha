@@ -1093,19 +1093,9 @@ public sealed class RunEngine
                 if (coreTpl == null) continue;
                 var tier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, CardTier.Gold);
                 string? goldenEnch = null;
-                if (allEnchanted && coreTpl.Enchantments is { Count: > 0 } supportedEnchs)
+                if (allEnchanted)
                 {
-                    var eligible = new List<string>(supportedEnchs.Count);
-                    for (int eIdx = 0; eIdx < EnchantmentNames.All.Length; eIdx++)
-                    {
-                        string candEnch = EnchantmentNames.All[eIdx];
-                        if (supportedEnchs.ContainsKey(candEnch))
-                            eligible.Add(candEnch);
-                    }
-                    if (eligible.Count == 0)
-                        eligible.AddRange(supportedEnchs.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase));
-                    if (eligible.Count > 0)
-                        goldenEnch = eligible[startRng.Next(eligible.Count)];
+                    goldenEnch = ShopEngine.PickRandomLegalEnchantment(coreTpl, startRng);
                 }
                 // P0-03：全金开局物品强制透传唯一 InstanceId，杜绝 CoreCard 随机 UUID 割裂
                 string instId = _shop.NewId("itm");
@@ -1296,8 +1286,22 @@ public sealed class RunEngine
                 _run.SelectionsMadeInCurrentContext = 0;
                 _run.ParentEncounterTemplateId = null;
                 _run.CurrentEncounterCoreCard = null;
-                events.AddRange(_shop.DealStarterSkills(3));
-                ActivateEncounterCard(_run.CurrentEncounterId, selectedCard: null, events, emitPurchaseIfSelected: false);
+                // 先切换顶栏遭遇卡（使旧卡 CardDisposed 严格位于新货架 CardDealt 与 StateTransitioned 之前），再发牌并保护该顶栏卡
+                string starterEncId = _shop.ResolveValidStarterEncounterId(_run.Hero);
+                ActivateEncounterCard(starterEncId, selectedCard: null, events, emitPurchaseIfSelected: false);
+                var starterActive = DetachActiveEncounterCardForShelfOp();
+                try
+                {
+                    events.AddRange(_shop.DealStarterSkills(3));
+                }
+                finally
+                {
+                    RestoreActiveEncounterCardAfterShelfOp(starterActive);
+                }
+                if (starterActive == null && !string.IsNullOrEmpty(_run.CurrentEncounterId))
+                {
+                    ActivateEncounterCard(_run.CurrentEncounterId, selectedCard: null, events, emitPurchaseIfSelected: false);
+                }
                 return true;
             }
 
@@ -1337,8 +1341,11 @@ public sealed class RunEngine
                 continue;
             }
 
+            // 先追加顶栏遭遇卡切换事件（旧顶栏卡 CardDisposed 必须严格早于新货架 CardDealt 与 StateTransitioned），再追加货架事件
+            var activeEncEvents = new List<IGameSimEvent>();
+            ActivateEncounterCard(cardId, selectedCard: null, activeEncEvents, emitPurchaseIfSelected: false);
+            events.AddRange(activeEncEvents);
             events.AddRange(shelfEvents);
-            ActivateEncounterCard(cardId, selectedCard: null, events, emitPurchaseIfSelected: false);
             int custom13BeforePortal = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_13, 0);
             TriggerOnEncounterEnteredAndDealt(cardId, events);
             // P2 隔离保护：Partner Portal 仅在非微缩世界时开局/重入，避免其 Ab[0] Custom_13 += 1 与微缩世界 Depleted Device / You Awaken Later 串扰
@@ -1355,11 +1362,27 @@ public sealed class RunEngine
     {
         SplitPendingSpawnedBeforeDeal(events, splitTarget);
         int stage = Math.Max(1, _run.PendingHextechStage);
+        // 清空可能因开局活动深层战斗/战利品路径残留的 ActiveOpeningEventId，防止后续正常商店误按开局活动 0 小时退场
+        _run.ActiveOpeningEventId = null;
         _run.SelectionsMadeInCurrentContext = 0;
         _run.ParentEncounterTemplateId = null;
         _run.CurrentEncounterCoreCard = null;
-        events.AddRange(_shop.DealHextechAugmentOffer(stage, isReroll: false));
-        ActivateEncounterCard(_run.CurrentEncounterId, selectedCard: null, events, emitPurchaseIfSelected: false);
+        // 先挂载海克斯锚点顶栏卡（确保旧顶栏卡 CardDisposed 排在新海克斯 CardDealt 与 StateTransitioned 之前），再发牌并保护该顶栏卡
+        string anchorEncId = _shop.ResolveValidStarterEncounterId(_run.Hero);
+        ActivateEncounterCard(anchorEncId, selectedCard: null, events, emitPurchaseIfSelected: false);
+        var hexActive = DetachActiveEncounterCardForShelfOp();
+        try
+        {
+            events.AddRange(_shop.DealHextechAugmentOffer(stage, isReroll: false));
+        }
+        finally
+        {
+            RestoreActiveEncounterCardAfterShelfOp(hexActive);
+        }
+        if (hexActive == null && !string.IsNullOrEmpty(_run.CurrentEncounterId))
+        {
+            ActivateEncounterCard(_run.CurrentEncounterId, selectedCard: null, events, emitPurchaseIfSelected: false);
+        }
     }
 
     /// <summary>
@@ -3233,7 +3256,7 @@ public sealed class RunEngine
             if (leavingLevelUp && _run.State != ERunState.LevelUp)
             {
                 if (!o.Events.Any(e => e is GameSimEventInterruptStateExited ixe && ixe.ExitedState == ERunState.LevelUp))
-                    o.Events.Add(new GameSimEventInterruptStateExited(ERunState.LevelUp, true));
+                    InsertEventBeforeFirstStateTransition(o.Events, new GameSimEventInterruptStateExited(ERunState.LevelUp, true));
                 EmitPostLevelUpSocketsUnlockedIfNeeded(ERunState.LevelUp, o.Events);
             }
             return o;
@@ -3247,7 +3270,7 @@ public sealed class RunEngine
                 || (o.SecondaryGameSimEvents?.Any(e => e is GameSimEventInterruptStateExited ixe && ixe.ExitedState == ERunState.LevelUp) ?? false)
                 || (o.CombatSpawnSim?.Events.Any(e => e is GameSimEventInterruptStateExited ixe && ixe.ExitedState == ERunState.LevelUp) ?? false);
             if (!alreadyExited)
-                levelExitTarget.Add(new GameSimEventInterruptStateExited(ERunState.LevelUp, true));
+                InsertEventBeforeFirstStateTransition(levelExitTarget, new GameSimEventInterruptStateExited(ERunState.LevelUp, true));
             EmitPostLevelUpSocketsUnlockedIfNeeded(ERunState.LevelUp, levelExitTarget);
         }
         return o;
@@ -3255,6 +3278,7 @@ public sealed class RunEngine
 
     private void TransitionToEncounterById(string encId, Outcome o, RunState.CardEntry? selectedCard = null)
     {
+        string? prevEncounterId = _run.CurrentEncounterId;
         var tpl = _pool.Get(encId);
         var coreTpl = _repo.GetCard(encId);
         string typeStr = tpl?.Type ?? coreTpl?.Type ?? "EventEncounter";
@@ -3389,6 +3413,23 @@ public sealed class RunEngine
                     ExitEncounterOrAdvance(next, nextOnExit: null, exitingRootId: encId, exitingStepId: encId);
                 });
                 return;
+            }
+        }
+
+        // 若前置 OnEncounterSelected / OnCardSelected 已产出玩家新卡或技能（CardSpawned / PlayerSkillEquipped），
+        // 在切入新遭遇并发出新货架 CardDealt 前先拆包隔离，杜绝同包混发 CardSpawned + CardDealt 触发客户端并发重入；
+        // 拍 PreSplitGameSim 前暂复原旧 CurrentEncounterId（Choice/LevelUp 为 null），防止提前泄漏目标遭遇 ID。
+        if (cardType != ECardType.PedestalEncounter &&
+            o.Events.Any(e => e is GameSimEventCardSpawned or GameSimEventPlayerSkillEquipped))
+        {
+            _run.CurrentEncounterId = _run.State is ERunState.Choice or ERunState.LevelUp ? null : prevEncounterId;
+            try
+            {
+                SplitPendingSpawnedBeforeDeal(o.Events, o);
+            }
+            finally
+            {
+                _run.CurrentEncounterId = encId;
             }
         }
 
@@ -4062,12 +4103,17 @@ public sealed class RunEngine
         else
         {
             int costIncrease = _run.SelectionRules.RerollRules?.CostIncrease ?? 1;
-            if (_run.CustomRules.HasMutator(MutatorCatalog.ShopHalfOff))
+            bool hasShopHalfOff = _run.CustomRules.HasMutator(MutatorCatalog.ShopHalfOff);
+            // B005 修复：全库 107 个官方商人 RerollRules.CostIncrease 均为 0；严禁对 0 涨价应用 Math.Max(1, ...) 导致开启「商店全折」反而越刷越贵！
+            if (costIncrease > 0 && hasShopHalfOff)
                 costIncrease = Math.Max(1, (int)Math.Floor(costIncrease * 0.5));
             uint currentBase = _run.BaseRerollCost ?? _run.RerollCost;
             uint nextBase = (uint)Math.Max(0, (int)currentBase + costIncrease);
             if (_run.SelectionRules.RerollRules?.CostMax is int costMax && costMax > 0)
-                nextBase = Math.Min(nextBase, (uint)costMax);
+            {
+                int effectiveCostMax = hasShopHalfOff ? Math.Max(1, (int)Math.Round(costMax * 0.5)) : costMax;
+                nextBase = Math.Min(nextBase, (uint)effectiveCostMax);
+            }
             _run.BaseRerollCost = nextBase;
             _run.SetRerollCost(_shop.ComputeEffectiveRerollCost(nextBase));
             if (_run.RerollsRemaining > 0) _run.RerollsRemaining--;
@@ -6978,6 +7024,7 @@ public sealed class RunEngine
         {
             _run.ParentEncounterTemplateId = null;
             ActivateEncounterCard(null, selectedCard: null, o.Events, emitPurchaseIfSelected: false);
+            ClearInactiveRerollRulesForExit();
         }
 
         // P2-32：若 Pedestal 存在 NextEncounterOnExit 跳往 EventEncounter / PedestalEncounter，
@@ -7009,7 +7056,8 @@ public sealed class RunEngine
             }
         }
 
-        ExitEncounterOrAdvance(o, nextOnExit, exitingRootId, exitingStepId);
+        // 若祭坛升阶/附魔/变形触发了 CardSpawned 或 PlayerSkillEquipped，经拆包隔离杜绝与后续小时 CardDealt 同包混发
+        ExecutePostActionTransitionWithSplit(o, next => ExitEncounterOrAdvance(next, nextOnExit, exitingRootId, exitingStepId));
         return o;
     }
 
@@ -8596,7 +8644,8 @@ public sealed class RunEngine
                     continue;
                 if (Enum.TryParse<ECardAttributeType>(op.Attribute, true, out var attrEnum))
                 {
-                    entry.Attributes[attrEnum] = (int)Math.Round(coreCard.GetAttribute(op.Attribute));
+                    int attrCap = (int)coreCard.GetCardAttributeCap(op.Attribute);
+                    entry.Attributes[attrEnum] = SafeMath.ToSafeInt(coreCard.GetAttribute(op.Attribute), -attrCap, attrCap);
                 }
             }
         }
@@ -9743,9 +9792,10 @@ public sealed class RunEngine
                         continue;
                     }
 
+                    int attrCap = (int)core.GetCardAttributeCap(attrName);
                     int restored = attrType == ECardAttributeType.SellPrice
                         ? _run.ResolveAuthoritativeSellPrice(entry, _repo.GameMode.StandardPrices)
-                        : (int)Math.Round(core.GetAttribute(attrName));
+                        : SafeMath.ToSafeInt(core.GetAttribute(attrName), -attrCap, attrCap);
                     entry.Attributes[attrType] = restored;
                     entry.PendingForceSyncAttributes[attrType] = restored;
                 }
@@ -9929,8 +9979,25 @@ public sealed class RunEngine
         {
             _run.ActiveEncounterCardInstanceId = null;
             _run.ParentEncounterTemplateId = null;
+            ClearInactiveRerollRulesForExit();
         }
         return evs;
+    }
+
+    /// <summary>
+    /// 彻底离开当前遭遇/战利品/海克斯上下文时清理失效重随规则与计数，
+    /// 防止随后拆包拍下的 PreSplitGameSim 携带已销毁遭遇的脏 RerollRules / RerollsRemaining 污染客户端状态机。
+    /// </summary>
+    private void ClearInactiveRerollRulesForExit()
+    {
+        _run.BaseRerollCost = null;
+        _run.FreeFirstShopRerollPending = false;
+        _run.RerollCost = 0;
+        _run.RerollsRemaining = 0;
+        if (_run.SelectionRules.RerollRules != null)
+        {
+            _run.SelectionRules = RunState.CloneRules(_run.SelectionRules) with { RerollRules = null };
+        }
     }
 
     private List<IGameSimEvent> DealEncounterShelfPreservingActiveEncounter(
@@ -11244,10 +11311,8 @@ public sealed class RunEngine
             foreach (var item in p2Core.Hand.Cards)
             {
                 if (!string.IsNullOrWhiteSpace(item.Enchantment)) continue;
-                if (item.Template.Enchantments is not { Count: > 0 } enchs) continue;
-                var keys = enchs.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
-                if (keys.Count == 0) continue;
-                string pickEnch = keys[aiRuleRng.Next(keys.Count)];
+                string? pickEnch = ShopEngine.PickRandomLegalEnchantment(item.Template, aiRuleRng);
+                if (string.IsNullOrWhiteSpace(pickEnch)) continue;
                 item.ApplyEnchantment(pickEnch, DurationTarget.Permanent, preventOverride: false);
                 mutated = true;
             }
@@ -11958,9 +12023,22 @@ public sealed class RunEngine
         }
     }
 
+    private static void InsertEventBeforeFirstStateTransition(List<IGameSimEvent> events, IGameSimEvent ev)
+    {
+        for (int i = 0; i < events.Count; i++)
+        {
+            if (events[i] is GameSimEventStateTransitioned)
+            {
+                events.Insert(i, ev);
+                return;
+            }
+        }
+        events.Add(ev);
+    }
+
     /// <summary>
     /// P1-40：彻底离开 LevelUpState 切回 Choice/Encounter 等非升级态时，
-    /// 若本轮升级期间发生了手牌槽位解锁，补发一次幂等 GameSimEventSocketsUnlocked 驱动 CarpetController 展开地毯。
+    /// 若本轮升级期间发生了手牌槽位解锁，在 StateTransitioned 之前补发一次幂等 GameSimEventSocketsUnlocked 驱动 CarpetController 展开地毯。
     /// </summary>
     private void EmitPostLevelUpSocketsUnlockedIfNeeded(ERunState exitingState, List<IGameSimEvent> events)
     {
@@ -11978,7 +12056,9 @@ public sealed class RunEngine
             }
             if (newlyUnlocked.Count > 0)
             {
-                events.Add(new GameSimEventSocketsUnlocked(newlyUnlocked, _run.UnlockedSlots, EInventorySection.Hand));
+                InsertEventBeforeFirstStateTransition(
+                    events,
+                    new GameSimEventSocketsUnlocked(newlyUnlocked, _run.UnlockedSlots, EInventorySection.Hand));
             }
         }
         _run.LevelUpEntryUnlockedSlots = null;

@@ -12,8 +12,8 @@ namespace BazaarCore.Engine;
 /// </summary>
 public static class AuraEngine
 {
-    /// <summary>成环光环（左脚踩右脚）单属性面板封顶上限，仅作用于成环步进层而不影响非环高数值或无尽百万血量。</summary>
-    public const double CyclicAuraCap = 999_999.0;
+    /// <summary>成环光环（左脚踩右脚）单属性面板封顶上限（与 <see cref="SafeMath.CardAttributeCap"/> 单一真相源对齐为 999,999），不影响无尽百万血量或结构类属性。</summary>
+    public const double CyclicAuraCap = SafeMath.CardAttributeCap;
 
     private static readonly List<AuraFlyingTransition> EmptyFlyingTransitions = new(0);
     private static readonly ConditionalWeakTable<AuraDefinition, AuraCompiledMeta> CompiledMetaCache = new();
