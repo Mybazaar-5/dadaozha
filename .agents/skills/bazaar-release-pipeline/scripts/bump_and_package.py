@@ -126,6 +126,18 @@ def run_cmd(cmd, cwd: Path):
         raise RuntimeError(f"命令执行失败 (exit={res.returncode}): {' '.join(str(c) for c in cmd)}")
 
 
+def run_architecture_gate(root: Path) -> None:
+    doctor = root / "tools" / "compat_doctor.py"
+    db = root / "dist" / "data" / "GameData.db"
+    if not doctor.is_file():
+        return
+    if not db.is_file():
+        print("[WARN] 未检测到本地 dist/data/GameData.db，跳过 compat_doctor --strict 前置门禁。")
+        return
+    print("[GATE] 执行五阶段兼容与双端统一收敛架构硬门禁 (compat_doctor.py --strict)...")
+    run_cmd([sys.executable, str(doctor), "--strict"], root)
+
+
 def detect_steam_dir(explicit: str | None) -> Path | None:
     if explicit:
         p = Path(explicit)
@@ -421,10 +433,14 @@ def main() -> int:
     parser.add_argument("--verify", action="store_true", help="执行全量 SHA-256 交叉校验与本地回环冒烟自检")
     parser.add_argument("--steam-dir", help="显式指定本机 Steam 游戏目录（默认自动探测或读取 BAZAAR_STEAM_DIR）")
     parser.add_argument("--no-steam", action="store_true", help="跳过本机 Steam 客户端同步安装")
+    parser.add_argument("--skip-compat-doctor", action="store_true", help="仅限特殊离线调试时跳过前置 compat_doctor --strict 门禁")
     args = parser.parse_args()
 
     root = find_repo_root()
     steam_dir = None if args.no_steam else detect_steam_dir(args.steam_dir)
+
+    if (args.bump or args.package or args.verify) and not args.skip_compat_doctor:
+        run_architecture_gate(root)
 
     if args.bump:
         bump_version(root, args.bump)

@@ -463,9 +463,10 @@ internal static partial class CompatAuditPatch
                 var onStateChanged = AccessTools.Method(bmType, "OnStateChanged");
                 if (onStateChanged != null && patcher.TryPatchMethod(
                     onStateChanged,
-                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(BoardManagerOnStateChangedPostfix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UnifiedBoardManagerOnStateChangedPostfix)),
+                    postfixPriority: Priority.High,
                     optional: true,
-                    label: "BoardManager.OnStateChanged"))
+                    label: "Compat.Unified.BoardManager.OnStateChanged"))
                 {
                     _pedestalHintsPatchedCount++;
                 }

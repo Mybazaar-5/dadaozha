@@ -291,12 +291,8 @@ internal static partial class CompatAuditPatch
                 var layoutEvenMethod = bmType.GetMethod("LayoutChoicesEvenlySpaced", instFlags);
                 if (layoutEvenMethod != null)
                 {
-                    var lPs = layoutEvenMethod.GetParameters();
-                    MethodInfo lPrefix = (lPs.Length > 0 && typeof(IEnumerable).IsAssignableFrom(lPs[0].ParameterType))
-                        ? AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefixTyped))
-                        : AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutGuardCardsPrefix));
                     patcher.TryPatchMethod(layoutEvenMethod,
-                        prefix: lPrefix,
+                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutChoicesEvenlySpacedUnifiedPrefix)),
                         postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LayoutChoicesEvenlySpacedGuardPostfix)),
                         optional: true,
                         label: "UserFix.BoardManager.LayoutChoicesEvenlySpaced");
@@ -887,6 +883,28 @@ internal static partial class CompatAuditPatch
                 {
                     _ufColliderSetEnabledDelegate(col, false);
                 }
+            }
+        }
+        catch { }
+    }
+
+    private static void LayoutChoicesEvenlySpacedUnifiedPrefix(
+        BoardManager __instance,
+        in List<BazaarGameClient.Domain.Models.Cards.Card> cards,
+        ref float padding,
+        float combinedItemWidth,
+        out List<object> __state)
+    {
+        __state = null;
+        try
+        {
+            LayoutGuardCardsCore(cards, out __state);
+            if (__instance != null && cards != null && cards.Count > 1 && combinedItemWidth > 0.1f)
+            {
+                float carpetLength = _w5BmCarpetLengthField?.GetValue(__instance) is float cl && float.IsFinite(cl) && cl > 1f
+                    ? cl
+                    : 16.4f;
+                padding = ComputeCarpetFittedShelfPadding(carpetLength, combinedItemWidth, cards.Count, padding);
             }
         }
         catch { }
@@ -1597,7 +1615,7 @@ internal static partial class CompatAuditPatch
         try
         {
             int seq = Interlocked.Increment(ref _opponentRevealSweepSeq);
-            foreach (int delay in new[] { 250, 750, 1400 })
+            foreach (int delay in new[] { 250, 750, 1400, 2200 })
             {
                 _ = Task.Delay(delay).ContinueWith(_ =>
                 {
@@ -1622,6 +1640,10 @@ internal static partial class CompatAuditPatch
 
             var bm = GameInspector.GetBoardManagerCached();
             if (!IsUnityObjectAlive(bm)) return;
+
+            // B037：统一走客户端呈现总忙态门控（含场景过渡/消息管线/地毯未铺或展开中/官方翻牌队列），杜绝抢先强翻
+            if (IsUnifiedPresentationBusy(bm, requireOpponentCarpetReady: true, requireRevealQueueIdle: true))
+                return;
 
             var run = GameInspector.GetDataRun();
             var opponent = GameInspector.GetMember(run, "Opponent");
@@ -2695,6 +2717,30 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    /// <summary>
+    /// B051-A (#1002/#1005)：玩家装备技能（尤其每日海克斯/升级技能紧跟拆包切 Choice 态）后武装短窗巡检，
+    /// 兜底修复因跨态打断 PlaySkillPurchaseAnimation 导致新技能代理停留在 SetActive(false) 或 NewDay 遮罩期漏建而不显示。
+    /// </summary>
+    internal static void ArmPostSkillEquippedVerificationWindow()
+    {
+        try
+        {
+            _resumeIntegritySweepWindowUntil = Math.Max(_resumeIntegritySweepWindowUntil, Time.unscaledTime + 4.5f);
+            ScheduleResumeIntegritySweep(420, 1150, 2200);
+        }
+        catch { }
+    }
+
+    internal static void SchedulePostReplayPlayerBoardSync()
+    {
+        try
+        {
+            _resumeIntegritySweepWindowUntil = Math.Max(_resumeIntegritySweepWindowUntil, Time.unscaledTime + 3.0f);
+            ScheduleResumeIntegritySweep(80, 320);
+        }
+        catch { }
+    }
+
     private static void ScheduleResumeIntegritySweep(params int[] delaysMs)
     {
         if (delaysMs == null || delaysMs.Length == 0) return;
@@ -2824,9 +2870,34 @@ internal static partial class CompatAuditPatch
                 TryRespawnMissingCardsAndMarkDirty(bm, missingPlayerItems, rebuildSkills: false, expectedSeq: expectedSeq, isPlayerSpawnSweep: false);
             }
 
-            // 核验全部玩家技能在 PlayerSkillPresentationManager 中均有对应代理渲染器，缺失则批量 Initialize 重建
+            // 核验全部玩家技能在 PlayerSkillPresentationManager 中均有对应代理渲染器，缺失则批量 Initialize 重建；
+            // B051-A：若代理已进 _skillList 但因跨态拆包打断 PlaySkillPurchaseAnimation 遗留在 SetActive(false) / zero-scale，就地激活显形！
             if (allPlayerSkills.Count > 0)
             {
+                EnsurePlayerSkillsListSynced(player, allPlayerSkills);
+                var spmCheck = GetStaticDataMember("PlayerSkillPresentationManager");
+                if (!IsSkillBoardUpdating(spmCheck))
+                {
+                    _lookupGetSkillProxiesMethod ??= lookup.GetType().GetMethod("GetSkillProxyRendererCollection", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (_lookupGetSkillProxiesMethod?.Invoke(lookup, null) is IEnumerable skillProxies)
+                    {
+                        foreach (var proxy in skillProxies)
+                        {
+                            if (proxy is not Component pc || pc == null || pc.gameObject == null) continue;
+                            var c = GameInspector.GetMember(proxy, "Card");
+                            if (c == null || !ReferenceEquals(GameInspector.GetMember(c, "Owner"), player)) continue;
+                            if (!pc.gameObject.activeSelf)
+                            {
+                                pc.gameObject.SetActive(true);
+                            }
+                            if (pc.transform.localScale.sqrMagnitude < 0.001f)
+                            {
+                                pc.transform.localScale = Vector3.one;
+                            }
+                        }
+                    }
+                }
+
                 var existingSkillIds = CollectAliveSkillProxyInstanceIds(lookup);
                 int missingSkills = 0;
                 foreach (var sk in allPlayerSkills)
@@ -2837,7 +2908,6 @@ internal static partial class CompatAuditPatch
 
                 if (missingSkills > 0)
                 {
-                    EnsurePlayerSkillsListSynced(player, allPlayerSkills);
                     TryRebuildPlayerSkillPresentation(allPlayerSkills, missingSkills, isJs01Starting: false);
                 }
             }

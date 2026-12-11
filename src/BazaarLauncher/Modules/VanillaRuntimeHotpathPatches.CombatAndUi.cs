@@ -1497,6 +1497,7 @@ public static partial class VanillaRuntimeHotpathPatches
         if (__instance != null)
         {
             s_tooltipUnblockedWaiters.Remove(__instance);
+            BazaarLauncher.Core.ClientLifecycleTruth.ReconcileCardPreviewStateOnExitOrDisable(__instance);
         }
     }
 

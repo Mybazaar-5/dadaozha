@@ -212,17 +212,17 @@ public sealed class V7CardsBoardTests
         Assert.Equal(CardSize.Small, small.EffectiveSize);
         Assert.Equal(1, small.SlotWidth);
 
-        // 检查属性与标签同步
+        // 检查属性真相源与只读标签视图（对齐原版 GameData.db + CardTagContract：Tiny 由属性层承载，不污染 ExtraTags/CombatTags）
         Assert.Equal(1, large.GetAttribute("Tiny"));
         Assert.True(large.HasTag("Tiny"));
-        Assert.Contains("Tiny", large.ExtraTags);
+        Assert.DoesNotContain("Tiny", large.ExtraTags);
         Assert.Contains("Tiny", large.GetAllTags());
 
-        // 战斗临时 Tiny 应在 ResetForCombat 后清理
+        // 战斗临时 Tiny 应在 ResetForCombat 后清理（同样不污染 CombatTags）
         var combatTiny = new CardInstance(MakeItemTemplate("v7_combat_tiny", size: "Large"));
         combatTiny.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Combat);
         Assert.Equal(2, combatTiny.SlotWidth);
-        Assert.Contains("Tiny", combatTiny.CombatTags);
+        Assert.DoesNotContain("Tiny", combatTiny.CombatTags);
         combatTiny.ResetForCombat(null);
         Assert.False(combatTiny.IsTiny);
         Assert.Equal(3, combatTiny.SlotWidth);
@@ -310,7 +310,8 @@ public sealed class V7CardsBoardTests
         Assert.Equal(12, transformed.PermanentAdd["ShieldApplyAmount"]);
         Assert.Equal(4, transformed.PermanentAdd["Custom_0"]);
         Assert.True(transformed.IsTiny);
-        Assert.Contains("Tiny", transformed.ExtraTags);
+        Assert.Equal(1, transformed.PermanentAdd["Tiny"]);
+        Assert.DoesNotContain("Tiny", transformed.ExtraTags);
         Assert.Contains("Relic", transformed.ExtraTags);
         Assert.Equal("Fiery", transformed.Enchantment);
         // 严格对齐官方规则（P0-5）：Fiery 提供的 Burn 为 HiddenTag，不污染可见 HasTag

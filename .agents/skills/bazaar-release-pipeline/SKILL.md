@@ -20,7 +20,8 @@ description: >-
    - 若存在待合并的特性分支，先将其合并回 `main` 并确认无冲突。
    - 若本机存在运行中的游戏或服务端进程（`TheBazaar` / `BazaarServer` / `BazaarHub`），提示或先安全结束，避免替换 DLL 时文件锁冲突。
 2. 读取 `Directory.Build.props` 中的当前版本号 `<Version>`，按语义化版本确定本次目标版本 `<X.Y.Z>`（若用户指定则用指定版本，否则补丁/次版本递增：`major.minor.patch`）。
-3. 核对数据与脚本健康检查：
+3. 核对双端统一收敛架构、钩子存活与数据/脚本健康硬门禁（任一非 0 退出立即中止发版）：
+   - `python tools/compat_doctor.py --strict`（必须 `100/100` GREEN：PC Harmony 钩子 + 反射字段 + MessagePack DTO + Android IL2CPP 钩子 100% 存活、0 死补丁、0 重复挂载、0 架构契约违规）
    - `python tools/build_zh_overlay.py --verify-only`
    - `python tools/sync_gamedata_exports.py --check`
    - `node --check src/BazaarServer/wwwroot/planner/planner.js`
@@ -46,7 +47,8 @@ python .agents/skills/bazaar-release-pipeline/scripts/bump_and_package.py --bump
    - 重建 `dist/bazaar-server.tar.gz`（显式写入 `./BazaarServer` POSIX `0755` 权限）；
    - 重建 `dist/TheBazaar-自建服客户端.zip`。
 4. **本地客户端安装**：自动探测本机 Steam 游戏目录（或环境变量 `BAZAAR_STEAM_DIR`），将最新 3 个客户端 DLL 安装到 `BepInEx/plugins/` 与 `BepInEx/patchers/`（**绝不覆盖**玩家既有 `BepInEx/config/local.thebazaar.bazaarlauncher.cfg`）。
-5. **交叉哈希与回环冒烟自检**：核验所有副本及压缩包内成员 SHA-256 100% 一致，并以临时状态目录启动 `dist/server/BazaarServer.exe` 验证 `/healthz` 与 `/api/client-update/manifest` 后优雅回收进程。
+5. **前置架构体检 + 交叉哈希与回环冒烟自检**：脚本启动时自动前置运行 `tools/compat_doctor.py --strict` 硬门禁（未达 `GREEN` 拒绝升版本号与打包），打包后核验所有副本及压缩包内成员 SHA-256 100% 一致，并以临时状态目录启动 `dist/server/BazaarServer.exe` 验证 `/healthz` 与 `/api/client-update/manifest` 后优雅回收进程。
+   - **双端联动提醒**：完成版本号递增（`--bump`）后，若同步发布安卓端 Lite APK，必须先在安卓端仓库重跑一次 `scripts/build_companion_runtime.py` 再打 APK，确保内嵌服务端版本号与主仓严格一致。
 
 ---
 

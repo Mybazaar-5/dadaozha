@@ -1502,6 +1502,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                     prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(NetGuardSyncVoidPrefix)),
                     postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(NetGuardSyncVoidPostfix)),
                     optional: true,
+                    prefixPriority: Priority.Low,
                     label: "QoL.AppState.OnGameStateSyncMessageReceived");
             }
         }
@@ -1761,6 +1762,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 patcher.TryPatchMethod(
                     playItemRev,
                     prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ItemBoardPlayRevealPrefix)),
+                    prefixPriority: Priority.Low,
                     optional: true,
                     label: "QoL.ItemBoardAnimationController.PlayRevealSequence");
             }
@@ -1775,6 +1777,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 patcher.TryPatchMethod(
                     playSkillRev,
                     prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(SkillBoardPlayRevealPrefix)),
+                    prefixPriority: Priority.Low,
                     optional: true,
                     label: "QoL.SkillBoardAnimationController.PlayRevealSequence");
             }

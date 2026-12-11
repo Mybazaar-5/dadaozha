@@ -456,6 +456,7 @@ public static class AuraEngine
         else if (meta.ActionKind is AuraActionKind.CardAddTagsList or AuraActionKind.CardRemoveTagsList)
         {
             meta.WritesCardTags = true;
+            meta.WritesSelfCardOnly = string.Equals(action.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal);
             if (action.Tags != null && action.Tags.Count > 0)
             {
                 var wt = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -470,6 +471,7 @@ public static class AuraEngine
         else if (meta.ActionKind is AuraActionKind.CardAddTagsBySource or AuraActionKind.CardRemoveTagsBySource)
         {
             meta.WritesCardTags = true;
+            meta.WritesSelfCardOnly = string.Equals(action.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal);
             meta.WritesAnyTag = true;
             meta.ReadsCardTags = true;
             meta.ReadsAnyTag = true;
@@ -1174,9 +1176,12 @@ public static class AuraEngine
         bool hasExternalAura = externalAuraCards != null && ListHasActiveAura(externalAuraCards);
         bool hasP1Aura = HasAnyActiveAura(p1) || hasExternalAura;
         bool hasP2Aura = p2 != null && HasAnyActiveAura(p2);
+        bool hasSelectionSelfAura = scope == RuleScope.OutOfCombat
+            && selectionCards != null
+            && ListHasActiveSelfOutOfCombatAura(selectionCards);
 
         // 零光环且零残留修饰时直接早停，零分配
-        if (!hasP1Aura && !hasP2Aura && !HasAnyAppliedAuraModifiers(p1, p2, selectionCards)
+        if (!hasP1Aura && !hasP2Aura && !hasSelectionSelfAura && !HasAnyAppliedAuraModifiers(p1, p2, selectionCards)
             && !(externalAuraCards != null && ListHasAppliedAura(externalAuraCards)))
         {
             (cyclicAuraState ?? p1.CyclicAuraRuntime)?.Reset();
@@ -1383,6 +1388,26 @@ public static class AuraEngine
                 if (p2.PlayerEffects.Count > 0)
                     CollectList(p2.PlayerEffects, inHand: true, isP1: false);
                 CollectList(p2.Stash.Cards, inHand: false, isP1: false);
+            }
+            // B030 源头契约：货架未拥有候选卡（selectionCards）仅采集 WritesSelfCardOnly（TTargetCardSelf）的局外自身面板光环
+            // （如尖刺圆盾 Damage=Shield、广告牌 Shield=SellPrice*Custom_0 等全库 314 张自算面板物品），严格零跨卡/零玩家属性泄漏。
+            if (hasSelectionSelfAura && selectionCards != null)
+            {
+                for (int i = 0; i < selectionCards.Count; i++)
+                {
+                    var card = selectionCards[i];
+                    if (card.IsDestroyed || card.IsDisabled || card.ActiveAuras.Count == 0) continue;
+                    var auras = card.ActiveAuras;
+                    for (int j = 0; j < auras.Count; j++)
+                    {
+                        var aura = auras[j];
+                        var meta = GetCompiledMeta(aura);
+                        if (!meta.WritesSelfCardOnly || !meta.WorksInOutOfCombat || !meta.ActiveInHand) continue;
+                        bool isEnchAura = card.IsEnchantmentAura(aura);
+                        activeAuras.Add(new ActiveAuraEntry(card, aura, meta, true, isEnchAura));
+                        RecordWrites(card, meta, isEnchAura, ref wroteAnyTag, ref anyAuraWritesFlying, ref anyAuraWritesAmmoMax);
+                    }
+                }
             }
 
             bool trackFlying = anyAuraWritesFlying
@@ -2768,6 +2793,23 @@ public static class AuraEngine
         return false;
     }
 
+    private static bool ListHasActiveSelfOutOfCombatAura(IReadOnlyList<CardInstance> cards)
+    {
+        for (int i = 0; i < cards.Count; i++)
+        {
+            var c = cards[i];
+            if (c.IsDestroyed || c.IsDisabled) continue;
+            var auras = c.ActiveAuras;
+            for (int j = 0; j < auras.Count; j++)
+            {
+                var meta = GetCompiledMeta(auras[j]);
+                if (meta.WritesSelfCardOnly && meta.WorksInOutOfCombat && meta.ActiveInHand)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     private sealed class AuraStagingBuffer
     {
         public readonly List<(CardInstance Target, string Attr, string Op, double Value)> CardAttrs = new(32);
@@ -3448,7 +3490,7 @@ public static class AuraEngine
                 tags.Clear();
                 for (int s = 0; s < sources.Count; s++)
                 {
-                    foreach (var tag in sources[s].GetAllTags())
+                    foreach (var tag in sources[s].GetOfficialVisibleTags())
                     {
                         if (seenTags.Add(tag))
                             tags.Add(tag);
@@ -3505,7 +3547,7 @@ public static class AuraEngine
                 tags.Clear();
                 for (int s = 0; s < sources.Count; s++)
                 {
-                    foreach (var tag in sources[s].GetAllTags())
+                    foreach (var tag in sources[s].GetOfficialVisibleTags())
                     {
                         if (seenTags.Add(tag))
                             tags.Add(tag);

@@ -4705,10 +4705,12 @@ public sealed class PvpGhostPool : IDisposable
     {
         if (tpl?.Enchantments is { Count: > 0 })
         {
-            var keys = tpl.Enchantments.Keys.ToList();
-            return keys[rng.Next(keys.Count)];
+            var keys = tpl.Enchantments.Keys
+                .Where(k => !Game.ShopEngine.IsDeprecatedEnchantmentName(k))
+                .ToList();
+            return keys.Count > 0 ? keys[rng.Next(keys.Count)] : null;
         }
-        return ValidFallbackEnchantments[rng.Next(ValidFallbackEnchantments.Length)];
+        return null;
     }
 
     private GhostBoard? PickByMedianBandDistribution(
@@ -5652,9 +5654,10 @@ public sealed class PvpGhostPool : IDisposable
             if (tpl == null) continue;
             string prefix = tpl.Id.Length >= 6 ? tpl.Id[..6] : tpl.Id;
 
-            // 1. 构造 CardInstance 前先做附魔合法性清洗（仅跨版本/旧锚点触发）
+            // 1. B050：构造 CardInstance 前无条件执行模板级附魔合法性校验（覆盖同版本历史落库镜像与跨版本镜像），
+            //    严禁目标模板不支持的越权附魔（如闪亮草叉 Shiny Pitchfork）流入战斗引发表里分裂。
             string? effectiveEnchantment = it.Enchantment;
-            if (shouldSanitize && !string.IsNullOrWhiteSpace(effectiveEnchantment))
+            if (!string.IsNullOrWhiteSpace(effectiveEnchantment))
             {
                 if (TryResolveValidEnchantment(tpl, effectiveEnchantment, out string canonicalEnch))
                 {

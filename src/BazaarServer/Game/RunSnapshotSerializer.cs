@@ -1388,11 +1388,27 @@ public static class RunSnapshotSerializer
             }
 
             foreach (string tag in core.ExtraTags)
+            {
+                if (CardTagContract.IsAttributeBackedStatePseudoTag(tag))
+                {
+                    if (!cDto.PermanentAdd.TryGetValue("Tiny", out double pt) || pt <= 0)
+                        cDto.PermanentAdd["Tiny"] = 1.0;
+                    continue;
+                }
                 cDto.ExtraTags.Add(tag);
+            }
             if (core.PermanentRemovedTags.Count > 0) cDto.PermanentRemovedTags = core.PermanentRemovedTags.ToList();
-            if (core.DayTags.Count > 0) cDto.DayTags = core.DayTags.ToList();
+            if (core.DayTags.Count > 0)
+            {
+                var cleanDay = core.DayTags.Where(t => !CardTagContract.IsAttributeBackedStatePseudoTag(t)).ToList();
+                if (cleanDay.Count > 0) cDto.DayTags = cleanDay;
+            }
             if (core.DayRemovedTags.Count > 0) cDto.DayRemovedTags = core.DayRemovedTags.ToList();
-            if (core.HourTags.Count > 0) cDto.HourTags = core.HourTags.ToList();
+            if (core.HourTags.Count > 0)
+            {
+                var cleanHour = core.HourTags.Where(t => !CardTagContract.IsAttributeBackedStatePseudoTag(t)).ToList();
+                if (cleanHour.Count > 0) cDto.HourTags = cleanHour;
+            }
             if (core.HourRemovedTags.Count > 0) cDto.HourRemovedTags = core.HourRemovedTags.ToList();
             CopyDoubleDict(core.QuestProgress, cDto.QuestProgress);
             foreach (string q in core.CompletedQuests)
@@ -2040,16 +2056,36 @@ public static class RunSnapshotSerializer
         if (cDto.ExtraTags != null)
         {
             foreach (string tag in cDto.ExtraTags)
+            {
+                if (CardTagContract.IsAttributeBackedStatePseudoTag(tag))
+                {
+                    if (!core.PermanentAdd.TryGetValue("Tiny", out double pt) || pt <= 0)
+                        core.PermanentAdd["Tiny"] = 1.0;
+                    continue;
+                }
                 core.ExtraTags.Add(tag);
+            }
         }
         if (cDto.PermanentRemovedTags != null)
             foreach (string tag in cDto.PermanentRemovedTags) core.PermanentRemovedTags.Add(tag);
         if (cDto.DayTags != null)
-            foreach (string tag in cDto.DayTags) core.DayTags.Add(tag);
+        {
+            foreach (string tag in cDto.DayTags)
+            {
+                if (CardTagContract.IsAttributeBackedStatePseudoTag(tag)) continue;
+                core.DayTags.Add(tag);
+            }
+        }
         if (cDto.DayRemovedTags != null)
             foreach (string tag in cDto.DayRemovedTags) core.DayRemovedTags.Add(tag);
         if (cDto.HourTags != null)
-            foreach (string tag in cDto.HourTags) core.HourTags.Add(tag);
+        {
+            foreach (string tag in cDto.HourTags)
+            {
+                if (CardTagContract.IsAttributeBackedStatePseudoTag(tag)) continue;
+                core.HourTags.Add(tag);
+            }
+        }
         if (cDto.HourRemovedTags != null)
             foreach (string tag in cDto.HourRemovedTags) core.HourRemovedTags.Add(tag);
         core.MarkAttributeDirty();

@@ -253,8 +253,18 @@ public static class OfficialEncounterSchedule
             }
         }
 
+        if (tpl.Id.Equals(CardPool.TravelAgentEncounterId, StringComparison.OrdinalIgnoreCase) &&
+            !CardPool.HasAnyUnexpiredExpeditionTicket(day, hour))
+        {
+            return false;
+        }
+
         if (TryGetRule(tpl, out var rule) && rule != null)
         {
+            if (rule.NormalizedKey == "thetravelagent" && !CardPool.HasAnyUnexpiredExpeditionTicket(day, hour))
+            {
+                return false;
+            }
             if (allowAmplifiedTravelAgent && rule.NormalizedKey == "thetravelagent")
             {
                 return day is >= 2 and <= 9;

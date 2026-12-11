@@ -637,6 +637,12 @@ public sealed class RunEngine
 
         var startAuditEvents = hasDealtInStart ? new List<IGameSimEvent>() : o.Events;
         ReconcileAndVerifyBoardInvariants("StartRun", o.DirtyCardIds, startAuditEvents);
+        WireProtocolReconciler.ReconcileStartRunExit(
+            _run,
+            o,
+            _runEnded,
+            () => _shop.HasRemainingMonsterLootCandidates(),
+            (_, dirty) => ReconcileShelfEntriesAuraDiffs(startAuditEvents, dirty));
 
         // 4.1 固定对手剧本开局拷贝：先清理同 RunId 旧记录（防 GM 重开残留），再按当前规则将本人剧本写入 run_ghosts(kind='pinned')
         _run.PinnedGhostCache = null;
@@ -1567,7 +1573,7 @@ public sealed class RunEngine
             return NotAllowed($"对局已结束（{_run.State}），无法执行指令 {command.GetType().Name}");
         }
 
-        string? boardIdBeforeCommand = _run.CurrentBoardId;
+        var wireSnapshotBefore = WireProtocolReconciler.WireFrameSnapshot.Capture(_run);
         _synthesizedEncounterCardThisCommand = false;
         _needsTailStateSyncThisCommand = false;
         _pendingDeferredPostResponseActions = null;
@@ -1589,60 +1595,16 @@ public sealed class RunEngine
             };
             if (outcome.Error == null)
             {
-                // D2-P1-04：同包折叠多余 BoardOverridden 事件，确保客户端 .First() 必命中最终目标板（同步覆盖拆包尾帧）
-                CoalesceBoardOverriddenEvents(outcome.Events, boardIdBeforeCommand);
-                if (outcome.SecondaryGameSimEvents != null && !ReferenceEquals(outcome.SecondaryGameSimEvents, outcome.Events))
-                {
-                    CoalesceBoardOverriddenEvents(outcome.SecondaryGameSimEvents, boardIdBeforeCommand);
-                }
-                // D2-P1-03：空货架状态机硬不变量，确保任意空 Encounter/Loot 货架绝不锁死
-                EnsureEmptyShelfNeverDeadlocks();
-                // 上半区洁净不变量：非遭遇态（Choice / LevelUp）严禁携带残留 CurrentEncounterId / ActiveEncounterCardInstanceId 或游离无主卡
-                if (!_runEnded && _run.State is ERunState.Choice or ERunState.LevelUp)
-                {
-                    _run.CurrentEncounterId = null;
-                    _run.ParentEncounterTemplateId = null;
-                    _run.ActiveEncounterCardInstanceId = null;
-                    _run.CurrentEncounterCoreCard = null;
+                WireProtocolReconciler.ReconcileCommandExit(
+                    _run,
+                    outcome,
+                    in wireSnapshotBefore,
+                    _runEnded,
+                    _synthesizedEncounterCardThisCommand,
+                    _needsTailStateSyncThisCommand,
+                    () => _shop.HasRemainingMonsterLootCandidates(),
+                    (evs, dirty) => ReconcileShelfEntriesAuraDiffs(evs, dirty));
 
-                    var activeSel = new HashSet<string>(_run.SelectionSet, StringComparer.Ordinal);
-                    List<string>? orphanIds = null;
-                    foreach (var kv in _run.Cards)
-                    {
-                        if (kv.Value.Owner == null && !activeSel.Contains(kv.Key))
-                        {
-                            orphanIds ??= new List<string>(2);
-                            orphanIds.Add(kv.Key);
-                        }
-                    }
-                    if (orphanIds != null)
-                    {
-                        var tailEvs = outcome.SecondaryGameSimEvents ?? outcome.Events;
-                        foreach (string orphanId in orphanIds)
-                        {
-                            _run.Cards.Remove(orphanId);
-                            bool alreadyDisposed = tailEvs.Any(e => e is GameSimEventCardDisposed d && string.Equals(d.InstanceId, orphanId, StringComparison.Ordinal))
-                                || (outcome.PreSplitGameSim?.Events.Any(e => e is GameSimEventCardDisposed d && string.Equals(d.InstanceId, orphanId, StringComparison.Ordinal)) ?? false);
-                            if (!alreadyDisposed)
-                                tailEvs.Add(new GameSimEventCardDisposed(orphanId, ECardDisposalReason.Cleared));
-                        }
-                    }
-                }
-
-                // P0-14：若本条命令内经 ActivateEncounterCard 内部合成了新顶栏遭遇卡（非货架点选），
-                // 在命令出口处于 Encounter/Pedestal/Loot 态时追加尾部 GameStateSync，由客户端原生对齐顶栏且中央货架 0 幽灵卡。
-                if (_synthesizedEncounterCardThisCommand &&
-                    _run.State is ERunState.Encounter or ERunState.Pedestal or ERunState.Loot)
-                {
-                    outcome.AppendStateSyncAtTail = true;
-                }
-                // S-P1-1 / S-P1-2：若本条命令内发生了同包槽位解锁+发卡或邻卡挤位+发卡/变形，追加尾部 GameStateSync
-                // 避免客户端 GameSimHandler.ProcessEvents 先处理 CardSpawned 后处理 SocketsUnlocked/CardMoved 引发旧掩码拒放或误删旧邻卡
-                if ((_needsTailStateSyncThisCommand || OutcomeNeedsTailStateSyncForClientOrdering(outcome)) &&
-                    _run.State is not (ERunState.Combat or ERunState.PVPCombat or ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown))
-                {
-                    outcome.AppendStateSyncAtTail = true;
-                }
                 if (!_run.TendencyLocked &&
                     (_run.Day > 1 || _run.Hour > 1 || _run.StartSelectionDone || _run.SelectionsMadeInCurrentContext > 0))
                 {
@@ -1674,119 +1636,13 @@ public sealed class RunEngine
     /// 排除自移动（mv.InstanceId == sp.InstanceId）与跨容器移动（Hand vs Stash），根除 B011/B013 买产卡商品或吃糖果时的多余 GameStateSync。
     /// </summary>
     public static bool FrameNeedsTailStateSyncForClientOrdering(IReadOnlyList<IGameSimEvent>? frameEvents)
-    {
-        if (frameEvents == null || frameEvents.Count < 2)
-            return false;
+        => WireProtocolReconciler.FrameNeedsTailStateSyncForClientOrdering(frameEvents);
 
-        bool hasSocketsUnlocked = false;
-        List<(string InstanceId, EInventorySection? Section)>? playerBoardSpawns = null;
-        List<(string InstanceId, EInventorySection Section)>? playerBoardMoves = null;
-        for (int i = 0; i < frameEvents.Count; i++)
-        {
-            switch (frameEvents[i])
-            {
-                case GameSimEventSocketsUnlocked:
-                    hasSocketsUnlocked = true;
-                    break;
-                case GameSimEventCardSpawned sp
-                    when sp.CombatantId == ECombatantId.Player
-                         && (sp.Section is EInventorySection.Hand or EInventorySection.Stash || sp.Socket.HasValue):
-                    playerBoardSpawns ??= new List<(string, EInventorySection?)>(2);
-                    playerBoardSpawns.Add((sp.InstanceId, sp.Section));
-                    break;
-                case GameSimEventCardMoved mv
-                    when mv.Owner == ECombatantId.Player
-                         && mv.ToInventory is EInventorySection.Hand or EInventorySection.Stash:
-                    playerBoardMoves ??= new List<(string, EInventorySection)>(2);
-                    playerBoardMoves.Add((mv.InstanceId, mv.ToInventory));
-                    break;
-            }
-        }
-
-        if (playerBoardSpawns == null || playerBoardSpawns.Count == 0)
-            return false;
-        if (hasSocketsUnlocked)
-            return true;
-        if (playerBoardMoves == null || playerBoardMoves.Count == 0)
-            return false;
-
-        for (int s = 0; s < playerBoardSpawns.Count; s++)
-        {
-            var (spawnId, spawnSec) = playerBoardSpawns[s];
-            var effectiveSpawnSec = spawnSec ?? EInventorySection.Hand;
-            for (int m = 0; m < playerBoardMoves.Count; m++)
-            {
-                var (moveId, moveSec) = playerBoardMoves[m];
-                if (moveSec == effectiveSpawnSec && !string.Equals(moveId, spawnId, StringComparison.Ordinal))
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool OutcomeNeedsTailStateSyncForClientOrdering(Outcome outcome)
-    {
-        if (FrameNeedsTailStateSyncForClientOrdering(outcome.Events))
-            return true;
-        if (FrameNeedsTailStateSyncForClientOrdering(outcome.PreSplitGameSim?.Events))
-            return true;
-        if (FrameNeedsTailStateSyncForClientOrdering(outcome.SecondaryGameSimEvents))
-            return true;
-        if (outcome.AdditionalPreSplitGameSims is { Count: > 0 })
-        {
-            foreach (var extra in outcome.AdditionalPreSplitGameSims)
-            {
-                if (FrameNeedsTailStateSyncForClientOrdering(extra?.Events))
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    /// <summary>D2-P1-03：状态机硬不变量——处于非终局 Encounter/Loot 且货架与剩余分页均为空时强制允许退出，杜绝死锁。</summary>
-    private void EnsureEmptyShelfNeverDeadlocks()
-    {
-        if (_runEnded) return;
-        if (_run.State is not (ERunState.Encounter or ERunState.Loot)) return;
-        if (_run.SelectionSet.Count > 0) return;
-        if (_run.State == ERunState.Loot && _shop.HasRemainingMonsterLootCandidates()) return;
-        if (_run.SelectionRules.CanExit) return;
-
-        var unlocked = RunState.CloneRules(_run.SelectionRules);
-        unlocked.CanExit = true;
-        _run.SelectionRules = unlocked;
-    }
-
-    /// <summary>D2-P1-04：折叠同包内连续多次 BoardOverridden（客户端 GameSimHandler 仅消费 .First()），确保最终目标板生效且零冗余闪烁。</summary>
     public static void CoalesceBoardOverriddenEvents(List<IGameSimEvent> events, string? boardIdBeforeCommand)
-    {
-        if (events == null || events.Count == 0) return;
-        int lastIdx = -1;
-        int count = 0;
-        for (int i = 0; i < events.Count; i++)
-        {
-            if (events[i] is GameSimEventBoardOverridden)
-            {
-                count++;
-                lastIdx = i;
-            }
-        }
-        if (count == 0) return;
+        => WireProtocolReconciler.CoalesceBoardOverriddenEvents(events, boardIdBeforeCommand);
 
-        var finalEv = (GameSimEventBoardOverridden)events[lastIdx];
-        bool sameAsBefore = string.Equals(finalEv.Board ?? "", boardIdBeforeCommand ?? "", StringComparison.OrdinalIgnoreCase);
-        if (count == 1 && !sameAsBefore)
-            return;
-
-        for (int i = events.Count - 1; i >= 0; i--)
-        {
-            if (events[i] is GameSimEventBoardOverridden)
-            {
-                if (sameAsBefore || i != lastIdx)
-                    events.RemoveAt(i);
-            }
-        }
-    }
+    private void EnsureEmptyShelfNeverDeadlocks()
+        => WireProtocolReconciler.EnsureEmptyShelfNeverDeadlocks(_run, _runEnded, () => _shop.HasRemainingMonsterLootCandidates());
 
     /// <summary>P2-11：官方客户端 NetErrorHandler 静默忽略锦标赛等待轮询的精确英文白名单文案。</summary>
     public const string OfficialTournamentPvpWaitMessage = "Waiting for the remaining tournament players to finish PvP.";
@@ -1949,7 +1805,7 @@ public sealed class RunEngine
             RecordChallengeForCard("TTriggerOnCardPurchased", fuseTarget, buyPriceOverride: buyPrice, isFusion: true);
             RecordChallengeForCard("TTriggerOnCardUpgraded", fuseTarget, isFusion: true);
 
-            RecalculateAurasAndSyncBoard(o.Events);
+            RecalculateAurasAndSyncBoard(o.Events, o.DirtyCardIds);
             ReconcileAndVerifyBoardInvariants("BuyFuse", o.DirtyCardIds, o.Events);
             LogBoardAudit("BuyFuse", fuseTarget.InstanceId, fuseTarget.TemplateId.ToString(), $"Shelf:{id}", $"{fuseTarget.Section}:{fuseTarget.Socket}");
             Console.WriteLine($"[RunEngine] FUSE {card.TemplateId} -> {fuseTarget.InstanceId} tier={nextTier} ench={finalEnchantment}");
@@ -2019,9 +1875,9 @@ public sealed class RunEngine
             isFusion: false,
             selectionCards: selectionCardsAfterBuy,
             captureAuraSnapshots: true);
-        ApplyOutOfCombatBatch(p1Core, purchaseBatch, o.Events, syncBoardDiffs: true);
+        ApplyOutOfCombatBatchWithDirty(p1Core, purchaseBatch, o.Events, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds);
         if (selectionCardsAfterBuy.Count > 0)
-            SyncShelfEntriesDiff(o.Events);
+            SyncShelfEntriesDiff(o.Events, o.DirtyCardIds);
 
         if (_run.SelectionRules.SelectionIsFree &&
             coreCard.Template.Abilities.Values.Any(a => TriggerContainsType(a.Trigger, "TTriggerOnCardSelected")))
@@ -2031,7 +1887,7 @@ public sealed class RunEngine
                 p1Sel, coreCard, _repo, _rng,
                 currentEncounterId: _run.CurrentEncounterId,
                 activeEncounterCard: _run.CurrentEncounterCoreCard);
-            ApplyOutOfCombatBatch(p1Sel, selBatch, o.Events, syncBoardDiffs: true);
+            ApplyOutOfCombatBatchWithDirty(p1Sel, selBatch, o.Events, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds);
         }
 
         if (buyPrice > 0)
@@ -3235,6 +3091,7 @@ public sealed class RunEngine
     {
         var o = new Outcome();
         bool leavingLevelUp = _run.State == ERunState.LevelUp;
+        bool enteringFromHourChoice = _run.State == ERunState.Choice;
         string encId = RunState.ResolveCoreTemplateId(card);
 
         // 若选中的是 PvP 战斗卡且处于多真人锦标赛同步屏障期，优先校验拦截，绝不破坏当前 Choice 与棋盘
@@ -3248,7 +3105,7 @@ public sealed class RunEngine
             }
         }
 
-        // D2-P1-07：探险房前置只读校验必须位于 OnEncounterSelected/OnCardSelected、修改 Visited* 与 ActivateEncounterCard 摘卡之前，
+        // D2-P1-07：探险房前置只读校验必须位于 OnHourStarted/OnEncounterSelected/OnCardSelected、修改 Visited* 与 ActivateEncounterCard 摘卡之前，
         // 既避免无票时产生副作用或误摘卡，又避免官方探险入口卡在 OnCardSelected 先消耗门票导致后置复检误报无票
         if (CardPool.IsExpeditionRoomTemplate(encId))
         {
@@ -3258,14 +3115,34 @@ public sealed class RunEngine
                 return NotAllowed(preCheckErr ?? $"进入探险房间 {encId} 失败");
         }
 
-        // 1. 先派发 TTriggerOnEncounterSelected，若该遭遇卡自带 TTriggerOnCardSelected（例如 Pip / Bronze Loot +2 Gold）也同步触发
         var encCore = CreateEncounterCoreCard(encId, card.InstanceId);
+
+        // 0. B052-2：严格对齐官方时机 —— 在三选一 Choice 界面点击选定/进入当前小时的具体事件时才派发 TTriggerOnHourStarted
+        //    （如汽水机产药水、图章戒指成长等），以 (Day, Hour) 幂等保护，且前置只读校验通过后才触发。
+        if (enteringFromHourChoice)
+        {
+            var currentDayHour = (_run.Day, _run.Hour);
+            if (_run.HourStartEffectsDispatchedFor != currentDayHour)
+            {
+                _run.HourStartEffectsDispatchedFor = currentDayHour;
+                var p1Hour = BuildCorePlayerFromRun();
+                var hourBatch = OutOfCombatController.OnHourStarted(
+                    p1Hour, _repo, _rng, clearEndOfHourModifiers: false,
+                    currentEncounterId: encId,
+                    activeEncounterCard: encCore);
+                ApplyOutOfCombatBatchWithDirty(
+                    p1Hour, hourBatch, o.Events, syncBoardDiffs: true,
+                    xpType: EExperienceType.Hour, dirtyCardIds: o.DirtyCardIds);
+            }
+        }
+
+        // 1. 先派发 TTriggerOnEncounterSelected，若该遭遇卡自带 TTriggerOnCardSelected（例如 Pip / Bronze Loot +2 Gold）也同步触发
         if (encCore != null)
         {
             var p1Sel = BuildCorePlayerFromRun();
             var selBatch = OutOfCombatController.OnEncounterSelected(
                 p1Sel, encCore, _repo, _rng, encId, activeEncounterCard: encCore);
-            ApplyOutOfCombatBatch(p1Sel, selBatch, o.Events, syncBoardDiffs: true);
+            ApplyOutOfCombatBatchWithDirty(p1Sel, selBatch, o.Events, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds);
 
             if (encCore.Template.Abilities.Values.Any(a =>
                     string.Equals(a.Trigger?.Type, "TTriggerOnCardSelected", StringComparison.OrdinalIgnoreCase)))
@@ -3273,44 +3150,58 @@ public sealed class RunEngine
                 var p1CardSel = BuildCorePlayerFromRun();
                 var cardSelBatch = OutOfCombatController.OnCardSelected(
                     p1CardSel, encCore, _repo, _rng, currentEncounterId: encId, activeEncounterCard: encCore);
-                ApplyOutOfCombatBatch(p1CardSel, cardSelBatch, o.Events, syncBoardDiffs: true);
+                ApplyOutOfCombatBatchWithDirty(p1CardSel, cardSelBatch, o.Events, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds);
             }
         }
 
         if (CardPool.IsExpeditionRoomTemplate(encId))
         {
-            _run.VisitedSingleSpawnEncounterIds.Add(encId);
-            _run.VisitedDayEncounterIds.Add(encId);
-            _run.ParentEncounterTemplateId = encId;
-            ActivateEncounterCard(encId, card, o.Events, emitPurchaseIfSelected: true);
-            var activeProtected = DetachActiveEncounterCardForShelfOp();
-            var expRes = _stepEngine.EnterExpeditionRoom(encId, consumeMatchingTicket: true);
-            RestoreActiveEncounterCardAfterShelfOp(activeProtected);
-            if (!expRes.Success)
-                return NotAllowed(expRes.ErrorMessage ?? $"进入探险房间 {encId} 失败");
-
-            o.Events.AddRange(expRes.Events);
-            _run.SelectionsMadeInCurrentContext = 0;
-            var expTpl = _pool.Get(encId);
-            _run.PendingEncounterExitXp = Math.Max(0, expTpl?.ExperienceAwardUponSelection ?? 0);
-            _run.CurrentEncounterCoreCard = CreateEncounterCoreCard(encId);
-            TriggerOnEncounterEnteredAndDealt(encId, o.Events);
-            if (_run.State == ERunState.Encounter && _run.SelectionSet.Count == 0 && !_run.SelectionRules.CanExit)
+            string? expErr = null;
+            ExecutePostActionTransitionWithSplit(o, next =>
             {
-                var rules = RunState.CloneRules(_run.SelectionRules);
-                rules.CanExit = true;
-                _run.SelectionRules = rules;
-            }
+                _run.VisitedSingleSpawnEncounterIds.Add(encId);
+                _run.VisitedDayEncounterIds.Add(encId);
+                _run.ParentEncounterTemplateId = encId;
+                ActivateEncounterCard(encId, card, next.Events, emitPurchaseIfSelected: true);
+                var activeProtected = DetachActiveEncounterCardForShelfOp();
+                var expRes = _stepEngine.EnterExpeditionRoom(encId, consumeMatchingTicket: true);
+                RestoreActiveEncounterCardAfterShelfOp(activeProtected);
+                if (!expRes.Success)
+                {
+                    expErr = expRes.ErrorMessage ?? $"进入探险房间 {encId} 失败";
+                    return;
+                }
+
+                next.Events.AddRange(expRes.Events);
+                _run.SelectionsMadeInCurrentContext = 0;
+                var expTpl = _pool.Get(encId);
+                _run.PendingEncounterExitXp = Math.Max(0, expTpl?.ExperienceAwardUponSelection ?? 0);
+                _run.CurrentEncounterCoreCard = CreateEncounterCoreCard(encId);
+                TriggerOnEncounterEnteredAndDealt(encId, next.Events);
+                if (_run.State == ERunState.Encounter && _run.SelectionSet.Count == 0 && !_run.SelectionRules.CanExit)
+                {
+                    var rules = RunState.CloneRules(_run.SelectionRules);
+                    rules.CanExit = true;
+                    _run.SelectionRules = rules;
+                }
+            });
+            if (expErr != null)
+                return NotAllowed(expErr);
+
             if (leavingLevelUp && _run.State != ERunState.LevelUp)
             {
-                if (!o.Events.Any(e => e is GameSimEventInterruptStateExited ixe && ixe.ExitedState == ERunState.LevelUp))
-                    InsertEventBeforeFirstStateTransition(o.Events, new GameSimEventInterruptStateExited(ERunState.LevelUp, true));
-                EmitPostLevelUpSocketsUnlockedIfNeeded(ERunState.LevelUp, o.Events);
+                var expExitTarget = o.SecondaryGameSimEvents ?? o.Events;
+                if (!expExitTarget.Any(e => e is GameSimEventInterruptStateExited ixe && ixe.ExitedState == ERunState.LevelUp))
+                    InsertEventBeforeFirstStateTransition(expExitTarget, new GameSimEventInterruptStateExited(ERunState.LevelUp, true));
+                EmitPostLevelUpSocketsUnlockedIfNeeded(ERunState.LevelUp, expExitTarget);
             }
             return o;
         }
 
-        TransitionToEncounterById(encId, o, selectedCard: card);
+        // 若 OnHourStarted / OnEncounterSelected / OnCardSelected 产出了衍生卡或技能（如汽水机产药水），
+        // 经 ExecutePostActionTransitionWithSplit 自动拆出前置产卡包（进战斗时自动前置并入 CombatSpawnSim.Events），
+        // 彻底杜绝同包混发 CardSpawned + CardDealt 导致客户端货架翻牌跳过。
+        ExecutePostActionTransitionWithSplit(o, next => TransitionToEncounterById(encId, next, selectedCard: card));
         if (leavingLevelUp && o.Error == null && _run.State != ERunState.LevelUp)
         {
             var levelExitTarget = o.CombatSpawnSim?.Events ?? o.SecondaryGameSimEvents ?? o.Events;
@@ -4812,6 +4703,12 @@ public sealed class RunEngine
         // 统一保障敌方（PvP 镜像与野怪）所有上阵物品/技能/槽位效果具备唯一 InstanceId，
         // 避免同模板多实例或外部传入重复键在战斗模拟及构表阶段发生碰撞；同时严禁任何 Encounter 卡混入 oppEntries。
         EnsureUniqueOpponentCardIds(p2Core);
+
+        // #865-#872 战前快照光环预求值契约：
+        // 原版客户端战后 ReplayState.OnEnter() 销毁战中卡后直接从 CombatSpawnSim.Cards 重建对手卡牌与悬停数值。
+        // 必须在构造 oppEntries 前先行对 (p1Core, p2Core) 执行局外光环求值，确保敌方任务奖励光环（如丝绸围巾 Quest_1 +275 护盾）、
+        // 自算光环（如广告牌 SellPrice*Custom_0 护盾、尖刺圆盾 Damage=Shield）及邻位技能加成准确写入 CombatSpawnSim.Cards！
+        AuraEngine.RecalculateAuras(p1Core, p2Core, RuleScope.OutOfCombat, (int)_run.Day, (int)_run.Hour, _repo);
         var usedOppEntryIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var c in p2Core.Hand.Cards)
         {
@@ -4897,6 +4794,8 @@ public sealed class RunEngine
             {
                 combatModeHook.OnCombatModifiersBuilt(combatModifiers, (int)_run.Day, isPvp);
                 combatModeHook.OnCombatStarting(p1Core, p2Core, ref sandstormEnabled);
+                AuraEngine.RecalculateAuras(p1Core, p2Core, RuleScope.OutOfCombat, (int)_run.Day, (int)_run.Hour, _repo);
+                _run.SyncAllEntriesFromCoreCardsAndDiff(_repo.GameMode.StandardPrices, oppEntries, emitSyntheticRefreshEvent: false);
             }
             catch (Exception ex)
             {
@@ -4951,6 +4850,7 @@ public sealed class RunEngine
             // 先对双端完成唯一 ID 保障，再构建双射映射表 p1ToP2CardIdMap（战中新生成未在表内 ID 将由 FlipPerspective 原样透传）
             EnsureUniquePlayerCardIds(canonP1, "p1");
             EnsureUniquePlayerCardIds(canonP2, "opp");
+            AuraEngine.RecalculateAuras(canonP1, canonP2, RuleScope.OutOfCombat, (int)_run.Day, (int)_run.Hour, _repo);
             RefreshBoardEntriesAndMapFromPlayer(canonP1, ECombatantId.Player, canonP1Entries, canonP1CoreMap);
             RefreshBoardEntriesAndMapFromPlayer(canonP2, ECombatantId.Opponent, canonP2Entries, canonP2CoreMap);
             reportSimP1 = canonP1;
@@ -6541,26 +6441,14 @@ public sealed class RunEngine
         bool isEnteringPvpHour = !newDay && _run.Hour == (uint)_mode.HoursInADay;
         var hourEffects = new List<IGameSimEvent>();
 
-        // 2. 新小时开始派发 TTriggerOnHourStarted（产衍生卡/涨属性/重算光环；同 (Day, Hour) 去重避免极端升级延迟重试时双发）
-        var currentDayHour = (_run.Day, _run.Hour);
-        if (_run.HourStartEffectsDispatchedFor != currentDayHour)
-        {
-            _run.HourStartEffectsDispatchedFor = currentDayHour;
-            var p1Hour = BuildCorePlayerFromRun();
-            var hourBatch = OutOfCombatController.OnHourStarted(
-                p1Hour, _repo, _rng, clearEndOfHourModifiers: false,
-                currentEncounterId: _run.CurrentEncounterId,
-                activeEncounterCard: _run.CurrentEncounterCoreCard);
-            ApplyOutOfCombatBatch(p1Hour, hourBatch, hourEffects, syncBoardDiffs: true, xpType: EExperienceType.Hour);
-        }
-
-        // 3. 若刚结束的旧小时尚未获得过小时推进经验，则发放固定 ExperiencePerHour（+1 XP）
+        // 2. B052-2：TTriggerOnHourStarted 已严格对齐官方机制移至三选一 Choice 界面点击选定/进入具体事件时触发（ExecuteEncounterCardSelection），
+        //    此处仅结算刚结束的旧小时推进固定经验 ExperiencePerHour（+1 XP），绝不在退回 Choice 时提前触发汽水机/图章戒指等小时初被动。
         if (needAdvanceHourXp && _mode.ExperiencePerHour > 0)
         {
             GrantExperienceToList(hourEffects, _mode.ExperiencePerHour, EExperienceType.Hour);
         }
 
-        // Wave 4A #1 极端边界保护：若进入 Hour 6 时 OnHourStarted 自身触发了升级，暂不发送 RunHourChanged(6) 且回退旧小时先进入 LevelUp，
+        // Wave 4A #1 极端边界保护：若进入 Hour 6 时小时推进经验触发了升级，暂不发送 RunHourChanged(6) 且回退旧小时先进入 LevelUp，
         // 避免客户端在非 Choice 态见到 Hour == HoursInADay 提前锁死 _waitForNewDayTransition。
         if (isEnteringPvpHour && _run.PendingLevelUp)
         {
@@ -7080,7 +6968,7 @@ public sealed class RunEngine
                     p1Core, coreCard, _repo, _rng, isFusion: false,
                     currentEncounterId: encId,
                     activeEncounterCard: _run.CurrentEncounterCoreCard);
-                ApplyOutOfCombatBatch(p1Core, upgBatch, o.Events, syncBoardDiffs: true);
+                ApplyOutOfCombatBatchWithDirty(p1Core, upgBatch, o.Events, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds);
             }
             else
             {
@@ -7103,7 +6991,7 @@ public sealed class RunEngine
                     p1Core, coreCard, _repo, _rng,
                     currentEncounterId: encId,
                     activeEncounterCard: _run.CurrentEncounterCoreCard);
-                ApplyOutOfCombatBatch(p1Core, enchBatch, o.Events, syncBoardDiffs: true);
+                ApplyOutOfCombatBatchWithDirty(p1Core, enchBatch, o.Events, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds);
             }
         }
 
@@ -7838,6 +7726,26 @@ public sealed class RunEngine
 
     private void RecalculateAurasAndSyncBoard(List<IGameSimEvent> events, HashSet<string>? dirtyCardIds = null)
         => RecalculateAurasAndSyncBoardCore(events, dirtyCardIds, treatEnchantmentChangeAsRevert: false);
+
+    /// <summary>
+    /// W7 协议出口货架光环幂等同步屏障（B030）：
+    /// 仅当当前 SelectionSet 真实存在未拥有的 Item/Skill 候选卡时，计算局外光环并将差分仅同步至货架条目（SyncShelfEntriesDiff），
+    /// 绝不在协议出口重复覆写 PlayerAttributes 或触发已拥有棋盘飞行/变形副作用。
+    /// </summary>
+    private void ReconcileShelfEntriesAuraDiffs(List<IGameSimEvent> events, HashSet<string>? dirtyCardIds = null)
+    {
+        var selectionCards = CollectSelectionCoreCards();
+        if (selectionCards.Count == 0) return;
+
+        var p1Core = BuildCorePlayerFromRun();
+        OutOfCombatController.RecalculateOutOfCombatAuras(
+            p1Core,
+            _repo,
+            activeEncounterCard: _run.CurrentEncounterCoreCard,
+            selectionCards: selectionCards,
+            captureAuraSnapshots: false);
+        SyncShelfEntriesDiff(events, dirtyCardIds);
+    }
 
     private void RecalculateAurasAndSyncBoardCore(
         List<IGameSimEvent> events,
@@ -11893,6 +11801,13 @@ public sealed class RunEngine
             if (permanentlyEnchantedIds != null && permanentlyEnchantedIds.Contains(origEntry.InstanceId))
                 continue;
 
+            // B044：战中曾被临时附魔覆盖（如暴击公文包战中临时获护盾附魔）的物品，客户端 ItemCard.Enchantment 已被 CombatSimHandler 就地改写；
+            // ReplayState.OnEnter() 仅应用 DespawnMessage.Data.Cards 而不执行 DespawnMessage.Data.Events，
+            // 故必须清空 LastEmittedWireState.Enchantment 强制本次 SimUpdateCard 显式下发原永久附魔，杜绝回放面板呈现半残留混合态。
+            if (origEntry.LastEmittedWireState != null)
+            {
+                origEntry.LastEmittedWireState.Enchantment = null;
+            }
             despawnEvents.Add(new GameSimEventCardEnchanted
             {
                 InstanceId = origEntry.InstanceId,

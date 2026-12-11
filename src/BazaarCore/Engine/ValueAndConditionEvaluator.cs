@@ -10,14 +10,9 @@ namespace BazaarCore.Engine;
 /// </summary>
 public static class ValueAndConditionEvaluator
 {
-    // 官方 ECardTag 枚举全量集合（30 个可见标签），用于在 TReferenceValueCardTagCount 中排除内部状态衍生标签（如 Tiny / 8 种效果隐藏标签）
-    private static readonly HashSet<string> OfficialVisibleCardTags = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Weapon", "Property", "Food", "Potion", "Tool", "Vehicle", "Aquatic", "Friend",
-        "Core", "Unsellable", "Unstashable", "Merchant", "Event", "Combat", "Loot", "Ray",
-        "Dinosaur", "Apparel", "Toy", "Tech", "Dragon", "Ingredient", "Relic", "Reagent",
-        "Map", "Key", "Drone", "Sigil", "Trap", "Instrument"
-    };
+    /// <summary>统一委托至 <see cref="CardTagContract.IsOfficialVisibleCardTag"/>（单一权威可见 ECardTag 契约）。</summary>
+    internal static bool IsOfficialVisibleCardTag(string? tag)
+        => CardTagContract.IsOfficialVisibleCardTag(tag);
 
     // 为测试与扩展运行时提供轻量化遭遇访问记录与沙暴状态覆盖（不改动 ExecutionContext 公共签名）
     private static readonly ConditionalWeakTable<RuleExecutionContext, HashSet<string>> VisitedEncounterOverrides = new();
@@ -363,7 +358,7 @@ public static class ValueAndConditionEvaluator
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var t in c.GetAllTags())
         {
-            if (OfficialVisibleCardTags.Contains(t))
+            if (CardTagContract.IsOfficialVisibleCardTag(t))
                 seen.Add(t);
         }
         return seen;
@@ -673,7 +668,7 @@ public static class ValueAndConditionEvaluator
         {
             "TCardConditionalAnd" => EvaluateCardConditionList(cond.GetConditionList(GameDatabaseLoader.JsonOptions), card, owner, ctx, requireAll: true),
             "TCardConditionalOr" => EvaluateCardConditionList(cond.GetConditionList(GameDatabaseLoader.JsonOptions), card, owner, ctx, requireAll: false),
-            "TCardConditionalTag" => MatchListOperator(cond.Tags, cond.Operator, t => OfficialVisibleCardTags.Contains(t) && card.HasTag(t)),
+            "TCardConditionalTag" => MatchListOperator(cond.Tags, cond.Operator, t => CardTagContract.IsOfficialVisibleCardTag(t) && card.HasTag(t)),
             "TCardConditionalHiddenTag" => MatchListOperator(cond.Tags ?? cond.HiddenTags, cond.Operator, t => card.HasHiddenTag(t)),
             "TCardConditionalId" => EvaluateCardIdCondition(cond, card),
             "TCardConditionalAttribute" => EvaluateCardAttributeCondition(cond, card, ctx),

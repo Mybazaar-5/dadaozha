@@ -241,15 +241,7 @@ internal static partial class CompatAuditPatch
 
             _w5BmEnsurePortraitAsyncMethod ??= AccessTools.Method(bmType, "EnsureCurrentEncounterPortraitAsync", Type.EmptyTypes);
 
-            var onStateChanged = AccessTools.Method(bmType, "OnStateChanged");
-            if (onStateChanged != null)
-            {
-                patcher.TryPatchMethod(
-                    onStateChanged,
-                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5EncounterStatePortraitOnStateChangedPostfix)),
-                    optional: true,
-                    label: "Wave5.P3_05.BoardManager.OnStateChanged.Portrait");
-            }
+            // 已合并至 Compat.Unified.BoardManager.OnStateChanged 单一有序入口
 
             var clearPortrait = AccessTools.Method(bmType, "ClearPortrait", Type.EmptyTypes);
             if (clearPortrait != null)
@@ -329,6 +321,7 @@ internal static partial class CompatAuditPatch
                         playRevealSeq,
                         prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ItemBoardPlayRevealPrefix)),
                         finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ItemBoardPlayRevealFinalizer)),
+                        prefixPriority: Priority.High,
                         optional: true,
                         label: "Wave5.P2_07.ItemBoardAnimationController.PlayRevealSequence");
                 }
@@ -353,6 +346,7 @@ internal static partial class CompatAuditPatch
                     skillPlayReveal,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ItemBoardPlayRevealPrefix)),
                     finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5SkillBoardPlayRevealFinalizer)),
+                    prefixPriority: Priority.High,
                     optional: true,
                     label: "Wave5.Issue12.SkillBoardAnimationController.PlayRevealSequence");
             }
@@ -2105,8 +2099,9 @@ internal static partial class CompatAuditPatch
             }
             else
             {
-                padding = Mathf.Clamp(incomingPadding, 0.15f, 2.0f);
+                padding = Mathf.Clamp(incomingPadding, 0f, 2.0f);
             }
+            padding = ComputeCarpetFittedShelfPadding(carpetLength, combinedWidth, m, padding);
 
             float totalW = combinedWidth + padding * (m - 1);
             float cursorX = -0.5f * totalW;
@@ -2264,8 +2259,11 @@ internal static partial class CompatAuditPatch
                     continue;
                 if (cc == Data.CurrentEncounterController || IsCardPendingRemoval(cc))
                     continue;
-                if (storageOpen && cc.boardSection == BazaarBoard.ESections.Opponent)
-                    continue;
+                if (cc.boardSection == BazaarBoard.ESections.Opponent)
+                {
+                    if (storageOpen || ClientLifecycleTruth.IsOpponentCarpetBlockingReveal(bm))
+                        continue;
+                }
 
                 bool repaired = false;
                 if (cc is ItemController ic)
@@ -3572,15 +3570,7 @@ internal static partial class CompatAuditPatch
             }
 
             // P1-14 + 问题 #12：切入 LootState / ChoiceState / LevelUpState / EncounterState / PedestalState 稳态点手牌与选卡可见性兜底
-            var onStateChanged = AccessTools.Method(bmType, "OnStateChanged");
-            if (onStateChanged != null)
-            {
-                patcher.TryPatchMethod(
-                    onStateChanged,
-                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5HandVisibilityOnStateChangedPostfix)),
-                    optional: true,
-                    label: "Wave5.P1_14_Issue12.BoardManager.OnStateChanged.Visibility");
-            }
+            // 已合并至 Compat.Unified.BoardManager.OnStateChanged 单一有序入口
 
             // 问题 #12：监听 PlayRevealAnimations 忙态早退（HasCardsPendingRemoval / IsLoadingCardsOrCollectibles）及异步结束复核
             var playRevealAnims = AccessTools.Method(bmType, nameof(BoardManager.PlayRevealAnimations), Type.EmptyTypes);

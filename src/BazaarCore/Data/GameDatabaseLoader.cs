@@ -248,7 +248,17 @@ public sealed class GameDatabaseLoader
         }
 
         // 9. 单一权威信源：严格以 GameData.db 为准，不再回读过期 21.5 MB cards.json（消除 60MB 临时堆与旧卡污染）
-        var localization = LocalizationLoader.Load(customTranslationPath);
+        var officialLocalization = LocalizationLoader.Load(customTranslationPath);
+        ILocalizationStore localization = officialLocalization;
+        if (officialLocalization.HasOfficialBaseLoaded && !string.IsNullOrWhiteSpace(officialLocalization.SourcePath))
+        {
+            string? locDir = Path.GetDirectoryName(officialLocalization.SourcePath);
+            string? siblingOverlay = locDir != null ? Path.Combine(locDir, "custom_zh_overlay.json") : null;
+            if (!string.IsNullOrWhiteSpace(siblingOverlay) && File.Exists(siblingOverlay))
+            {
+                localization = new OverlayLocalizationStore(officialLocalization, siblingOverlay);
+            }
+        }
         var primaryMode = gameModes.FirstOrDefault() ?? new GameModeData();
         return new GameDataRepository(
             sourcePath,

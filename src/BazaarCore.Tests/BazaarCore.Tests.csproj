@@ -29,6 +29,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- 零 Unity 依赖纯真值表内核：直接编译链接进测试项目，无需额外 DLL -->
+    <Compile Include="..\BazaarLauncher\Core\ClientLifecycleDecisionMath.cs" Link="Shared\ClientLifecycleDecisionMath.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\BazaarCore\BazaarCore.csproj" />
     <ProjectReference Include="..\BazaarCli\BazaarCli.csproj" />
     <ProjectReference Include="..\BazaarDatasetGen\BazaarDatasetGen.csproj" />

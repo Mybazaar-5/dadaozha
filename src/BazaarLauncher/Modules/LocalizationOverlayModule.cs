@@ -1324,6 +1324,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                 "GetTitle",
                 Type.EmptyTypes,
                 postfix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(CardTooltipGetTitlePostfix)),
+                postfixPriority: Priority.Low,
                 optional: true,
                 label: "L10n.CardTooltipData.GetTitle");
 

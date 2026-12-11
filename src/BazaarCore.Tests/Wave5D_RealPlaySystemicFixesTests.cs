@@ -1017,7 +1017,7 @@ public sealed class Wave5D_RealPlaySystemicFixesTests
 
                         int basePrice = ComputeUndiscountedBaseBuyPrice(coreTpl, shelfCard.Tier);
                         int effectivePrice = shelfCard.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, -1);
-                        int expectedMaxDiscounted = Math.Max(1, (int)Math.Round(basePrice * 0.75));
+                        int expectedMaxDiscounted = Math.Max(1, (int)Math.Round(basePrice * 0.75, MidpointRounding.AwayFromZero));
                         Assert.True(
                             effectivePrice > 0 && effectivePrice <= expectedMaxDiscounted && (basePrice < 4 || effectivePrice < basePrice),
                             $"伙伴 {partnerHeroName} 物品 {coreTpl.InternalName} ({shelfCard.Tier}) 在商人 {merchantId} 应享 25% 折扣：base={basePrice}, actual={effectivePrice}, expected<={expectedMaxDiscounted}");
@@ -1178,7 +1178,7 @@ public sealed class Wave5D_RealPlaySystemicFixesTests
                     Assert.True(auraMult <= 0.7501, $"重连恢复后伙伴 25% 折扣光环应持续生效，实际 AuraMult={auraMult:F4}");
                     int basePrice = ComputeUndiscountedBaseBuyPrice(tpl, cardEntry.Tier);
                     int effPrice = cardEntry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, -1);
-                    int expectedMax = Math.Max(1, (int)Math.Round(basePrice * 0.75));
+                    int expectedMax = Math.Max(1, (int)Math.Round(basePrice * 0.75, MidpointRounding.AwayFromZero));
                     Assert.True(effPrice > 0 && effPrice <= expectedMax && (basePrice < 4 || effPrice < basePrice),
                         $"重连恢复后伙伴折扣价不符: base={basePrice}, actual={effPrice}, expected<={expectedMax}");
                     sawAfterRestore = true;

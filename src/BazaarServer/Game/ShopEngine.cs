@@ -292,7 +292,7 @@ public sealed class ShopEngine
         return Guid.Parse("5e17cfc3-25c0-4a74-8a33-07ee972e6f6e");
     }
 
-    private static bool IsDeprecatedEnchantmentName(string? name)
+    internal static bool IsDeprecatedEnchantmentName(string? name)
         => string.Equals(name, "Ethereal", StringComparison.OrdinalIgnoreCase)
            || string.Equals(name, "Mystical", StringComparison.OrdinalIgnoreCase);
 
@@ -334,7 +334,7 @@ public sealed class ShopEngine
                 .ToList();
             return customKeys.Count > 0 ? customKeys[rng.Next(customKeys.Count)] : null;
         }
-        return ValidRandomEnchantments[rng.Next(ValidRandomEnchantments.Length)];
+        return null;
     }
 
     private HextechActiveSummary ResolveActiveHextechSummary()
@@ -764,27 +764,14 @@ public sealed class ShopEngine
         _run.CurrentEncounterId = anchorEncId;
         _run.IsInHextechSelection = true;
         _run.HextechOfferIds.Clear();
-        _run.BaseRerollCost = 0;
-        _run.FreeFirstShopRerollPending = false;
-        _run.RerollCost = 0;
         bool isEmptyOffer = offered.Count == 0;
         int effectiveRerollsLeft = isEmptyOffer ? 0 : Math.Max(0, _run.HextechRerollsLeft);
-        _run.RerollsRemaining = (uint)effectiveRerollsLeft;
-        _run.SelectionRules = new TSelectionContextRules
-        {
-            CanSelectMultiple = false,
-            SelectionIsFree = true,
-            CanExit = isEmptyOffer,
-            RerollRules = effectiveRerollsLeft > 0
-                ? new RerollRules
-                {
-                    TotalAllowedRerolls = effectiveRerollsLeft,
-                    StartingCost = 0,
-                    CostIncrease = 0,
-                    CostMax = 0
-                }
-                : null
-        };
+        _run.ConfigureRerollWindow(
+            cost: 0,
+            remaining: (uint)effectiveRerollsLeft,
+            canSelectMultiple: false,
+            selectionIsFree: true,
+            canExit: isEmptyOffer);
 
         foreach (var aug in offered)
         {
@@ -801,6 +788,11 @@ public sealed class ShopEngine
         if (!isReroll)
         {
             events.Add(new GameSimEventStateTransitioned(ERunState.Encounter, anchorEncId));
+            // B031-A：与战利品翻页/普通商店对齐，带免费刷新次数进入海克斯/开局技能三选一时主动下发刷新费用事件
+            if (effectiveRerollsLeft > 0)
+            {
+                events.Add(new GameSimEventRunRerollCostChanged(_run.RerollCost));
+            }
         }
         return events;
     }
@@ -1176,9 +1168,11 @@ public sealed class ShopEngine
                 }
             }
 
-            // Patch 20.2：The Travel Agent（标准模式严格 Days 2–5 并入中槽按实测权重 4.9%/2.6%/2.6%/1.7% 抽取；
-            // 自定义规则显式拉高 EventExpeditionAgent > 1.0 时兼容放宽至 Day 2–9，仍遵守单局唯一与未过期门票过滤）
-            if (travelAgentMult > 0.0 && ((actualDay is >= 2 and <= 5) || (allowAmplifiedTravelAgent && actualDay is >= 2 and <= 9)))
+            // Patch 20.2 & B049：The Travel Agent（标准模式严格 Days 2–5 并入中槽；自定义放大时放宽至 Day 2–9；
+            // Day 10+ 所有探险门票已过期，无论常规局还是无尽模式均彻底禁刷，严防刷出空货架卖票商人）
+            if (travelAgentMult > 0.0
+                && CardPool.HasAnyUnexpiredExpeditionTicket(actualDay, (int)hour)
+                && ((actualDay is >= 2 and <= 5) || (allowAmplifiedTravelAgent && actualDay is >= 2 and <= 9)))
             {
                 if (TryIncludeGuidOnlyEvent(
                     allHourlyEvents,
@@ -1188,15 +1182,6 @@ public sealed class ShopEngine
                 {
                     tierExemptIds.Add(CardPool.TravelAgentEncounterId);
                 }
-            }
-            else if (actualDay >= 10)
-            {
-                TryIncludeAmplifiedGuidOnlyEvent(
-                    allHourlyEvents,
-                    CardPool.TravelAgentEncounterId,
-                    travelAgentMult,
-                    maxDayTier,
-                    IsEligibleEncounter);
             }
 
             // 凡已在 OfficialEncounterSchedule 核验且满足官方天数窗的遭遇，自动豁免粗粒度 maxDayTier 拦截
@@ -3586,12 +3571,12 @@ public sealed class ShopEngine
         return candidateTier != ownedTier;
     }
 
-    /// <summary>计算单件商品享受 25%-off 折扣后的购买价格。</summary>
+    /// <summary>计算单件商品享受 25%-off 折扣后的购买价格（B046：采用常规四舍五入 AwayFromZero，如 6×0.75=4.5 -> 5 金）。</summary>
     public static int ComputeDiscountedBuyPrice(int basePrice, int discountPercent = MerchantItemDiscountPercent)
     {
         if (basePrice <= 0) return 0;
         double multiplier = Math.Clamp(1.0 - discountPercent / 100.0, 0.0, 1.0);
-        return Math.Max(1, (int)Math.Round(basePrice * multiplier));
+        return Math.Max(1, (int)Math.Round(basePrice * multiplier, MidpointRounding.AwayFromZero));
     }
 
     /// <summary>对非免费商人货架物品逐一按 MerchantItemDiscountChance (12%) 掷骰 25%-off 绿标折扣（D6-P1-10 支持透传确定性子流）。</summary>

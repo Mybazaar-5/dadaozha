@@ -40,9 +40,10 @@ public static class SpawnQueryEngine
         "41e6d3fc-2795-4107-ba0a-29ecad00f37b",
         "8dead654-6cd3-4819-a0f1-b9d5a70b59f7",
         "f1878b7e-cad6-4301-a5c1-bccf5d35da7b",
-        // The Travel Agent & Surprise Me
+        // The Travel Agent, Surprise Me & Browse All Tickets
         "002d8f6d-0e36-4921-89ed-3f0f28682d7b",
         "32dd98de-811c-45bc-98ab-9e416ccefba7",
+        "cb0fd755-c9d9-4e2b-9096-de13c3773d30",
         // Expedition Tickets
         "77c8ef2d-62c8-4214-993d-648915c93e83",
         "5bd0a69d-420c-4cd0-93ec-07582c688a5b",

@@ -456,6 +456,7 @@ internal static partial class CompatAuditPatch
                 patcher.TryPatchMethod(
                     _uafAppStateOnGameStateSyncReceivedMethod,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaOnGameStateSyncReceivedPrefix)),
+                    prefixPriority: Priority.High,
                     optional: true,
                     label: "Compat.UpperAreaRootFix.AppState.OnGameStateSyncMessageReceived");
             }
@@ -2902,11 +2903,23 @@ internal static partial class CompatAuditPatch
             var bm = Singleton<BoardManager>.Instance;
             if (!IsUnityObjectAlive(bm) || !bm.IsInitialized || bm.IsBoardStatePresentationLoading)
                 return;
+            var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(bm);
             if (bm.ShouldLoadBoardStatePresentation())
+            {
+                // B031-A：BossRush / 开局礼物 / 升级技能三选一等自定义呈现若携带可用刷新次数（如 0 金币刷新），
+                // 官方 DetermineBoardStatePresentation 会误隐藏 RerollButton，此处仅精准恢复刷新按钮（绝不误显退出按钮）。
+                TryRecoverMissingRerollOnlyButton(merchantButtons, reason);
                 return;
+            }
 
             bool stalePres = bm.IsBoardStatePresentationLoaded();
-            var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(bm);
+            // B031-A 链路收口：当 CanExit == false（如升级/开局技能三选一）时，退出按钮本应隐藏，
+            // 绝不可因 Exit 未激活而误判 buttonsMissing 进而强拉 ShowBoardState() 误显退出按钮，仅守护 RerollButton。
+            if (!stalePres && IsCurrentStateCanExitFalse())
+            {
+                TryRecoverMissingRerollOnlyButton(merchantButtons, reason);
+                return;
+            }
             bool buttonsMissing = !IsBoardButtonsManagerBothButtonsActive(merchantButtons);
             if (!stalePres && !buttonsMissing)
                 return;
@@ -2948,9 +2961,14 @@ internal static partial class CompatAuditPatch
                 || dataStateName != ERunState.Encounter
                 || curAppState is not EncounterState
                 || bm.IsBoardStatePresentationLoading
-                || bm.ShouldLoadBoardStatePresentation()
                 || EncounterPickerMapController.IsExiting
                 || HasAnyTrackedActivePickerVfx())
+            {
+                _uafMissingEncounterButtonsSince = -1f;
+                return;
+            }
+
+            if (Data.IsStorageOpen || IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes)
             {
                 _uafMissingEncounterButtonsSince = -1f;
                 return;
@@ -2966,8 +2984,22 @@ internal static partial class CompatAuditPatch
                 }
             }
 
-            bool stalePres = bm.IsBoardStatePresentationLoaded();
             var merchantButtons = _bmDefaultMerchantButtonsField?.GetValue(bm);
+            if (bm.ShouldLoadBoardStatePresentation())
+            {
+                // B031-A：自定义呈现（如海克斯/开局技能三选一）期间在确认非背包/非过场/非选卡队列后守护可用刷新按钮
+                TryRecoverMissingRerollOnlyButton(merchantButtons, "Layer4.Presentation");
+                _uafMissingEncounterButtonsSince = -1f;
+                return;
+            }
+
+            bool stalePres = bm.IsBoardStatePresentationLoaded();
+            if (!stalePres && IsCurrentStateCanExitFalse())
+            {
+                TryRecoverMissingRerollOnlyButton(merchantButtons, "Layer4.NoExit");
+                _uafMissingEncounterButtonsSince = -1f;
+                return;
+            }
             bool buttonsMissing = !IsBoardButtonsManagerBothButtonsActive(merchantButtons);
             if (!stalePres && !buttonsMissing)
             {
@@ -3012,6 +3044,47 @@ internal static partial class CompatAuditPatch
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("[UpperAreaRootFix][R10b] MonitorAndHealMissingEncounterButtons 异常: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// B031-A：当 Encounter 态带有可用刷新次数（RerollsRemaining &gt; 0 且 RerollCost 有值），
+    /// 但 defaultMerchantBoardButtons.Reroll 被隐藏时，仅恢复刷新按钮（不动 ExitButton，严格尊重 CanExit=false）。
+    /// </summary>
+    private static bool IsCurrentStateCanExitFalse() => ClientLifecycleTruth.IsCurrentStateCanExitFalse();
+
+    private static void TryRecoverMissingRerollOnlyButton(object merchantButtons, string reason)
+    {
+        try
+        {
+            if (Data.IsStorageOpen || IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes) return;
+            var curState = Data.CurrentState;
+            if (curState == null || curState.StateName != ERunState.Encounter) return;
+            if (!curState.RerollsRemaining.HasValue || curState.RerollsRemaining.Value == 0) return;
+            if (!curState.RerollCost.HasValue) return;
+            if (!IsUnityObjectAlive(merchantButtons)) return;
+
+            var bbmType = merchantButtons.GetType();
+            var rerollObj = bbmType.GetProperty("Reroll", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(merchantButtons)
+                ?? bbmType.GetField("rerollButton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(merchantButtons);
+            if (rerollObj is not Component rerollComp || !IsUnityObjectAlive(rerollComp)) return;
+            if (rerollComp.gameObject.activeInHierarchy) return;
+
+            float now = Time.unscaledTime;
+            if (now - _uafLastEncounterButtonsRecoverUnscaled < 0.8f) return;
+            _uafLastEncounterButtonsRecoverUnscaled = now;
+
+            bbmType.GetMethod("ToggleRerollButton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.Invoke(merchantButtons, new object[] { true });
+            bbmType.GetMethod("EnableRerollButton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.Invoke(merchantButtons, new object[] { true });
+            if (!rerollComp.gameObject.activeSelf) rerollComp.gameObject.SetActive(true);
+            rerollObj.GetType().GetMethod("Show", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null)?.Invoke(rerollObj, null);
+            int cnt = Interlocked.Increment(ref _uafEncounterButtonsRecoveredCount);
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"[UpperAreaRootFix][B031-A] Encounter 态存在可用刷新次数 (left={curState.RerollsRemaining}, cost={curState.RerollCost}) 但 RerollButton 隐藏，已精准恢复刷新按钮 (reason={reason}, total={cnt})");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning($"[UpperAreaRootFix][B031-A] TryRecoverMissingRerollOnlyButton({reason}) 异常: {ex.Message}");
         }
     }
 

@@ -212,7 +212,7 @@ public sealed class OverlayLocalizationStore : ILocalizationStore
         LocalizationOverlayDocument? initialFileOverlay = null,
         IEnumerable<LocalizationOverlayDocument>? initialModOverlays = null)
     {
-        _officialBase = officialBase ?? LocalizationLoader.Empty;
+        _officialBase = (officialBase as OverlayLocalizationStore)?.OfficialBase ?? officialBase ?? LocalizationLoader.Empty;
         var fileDoc = initialFileOverlay ?? LoadOverlayDocumentFromFile(overlayFilePath);
         var fileLayer = CompileLayer(fileDoc);
         var modLayer = CompileMergedModLayers(initialModOverlays);

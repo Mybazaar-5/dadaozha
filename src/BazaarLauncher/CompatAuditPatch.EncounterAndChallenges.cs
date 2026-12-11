@@ -147,6 +147,7 @@ internal static partial class CompatAuditPatch
                     patcher.TryPatchMethod(
                         getTitleMethod,
                         postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(CardTooltipGetTitlePostfix)),
+                        postfixPriority: Priority.High,
                         optional: true,
                         label: "Compat.Encounter.CardTooltipData.GetTitle");
                 }

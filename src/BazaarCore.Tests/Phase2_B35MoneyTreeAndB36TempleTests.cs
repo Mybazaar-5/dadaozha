@@ -442,15 +442,25 @@ public sealed class Phase2_B35MoneyTreeAndB36TempleTests
         Assert.Equal(ERunState.Choice, runA.State);
         Assert.Equal(3u, runA.Hour);
 
-        // 必发生拆包（首包为 OnHourStarted 产卡，尾包为 Hour 3 Choice 发牌）
-        Assert.NotNull(exitOutA.PreSplitGameSim);
-        Assert.NotNull(exitOutA.SecondaryGameSimEvents);
-        Assert.DoesNotContain(exitOutA.PreSplitGameSim!.Events, e => e is GameSimEventBoardOverridden);
-        Assert.Contains(exitOutA.PreSplitGameSim.Events, e => e is GameSimEventCardSpawned);
-        Assert.Contains(exitOutA.SecondaryGameSimEvents!, e => e is GameSimEventBoardOverridden bo && bo.Board == null && bo.Presentation == null);
-        Assert.Contains(exitOutA.SecondaryGameSimEvents!, e => e is GameSimEventStateTransitioned st && st.ToState == ERunState.Choice);
+        // B052-2 (A3)：退回 Hour 3 Choice 时不提前触发 OnHourStarted，BoardOverridden(null, null) 与 StateTransitioned(Choice) 同包送达
+        var exitTransitionEventsA = exitOutA.SecondaryGameSimEvents ?? exitOutA.Events;
+        if (exitOutA.PreSplitGameSim != null)
+            Assert.DoesNotContain(exitOutA.PreSplitGameSim.Events, e => e is GameSimEventBoardOverridden);
+        Assert.DoesNotContain(exitOutA.Events, e => e is GameSimEventCardSpawned);
+        Assert.Contains(exitTransitionEventsA, e => e is GameSimEventBoardOverridden bo && bo.Board == null && bo.Presentation == null);
+        Assert.Contains(exitTransitionEventsA, e => e is GameSimEventStateTransitioned st && st.ToState == ERunState.Choice);
         Assert.DoesNotContain(runA.SelectionSet, id =>
             runA.Cards[id].TemplateId == Guid.Parse("a1d43a69-6798-41a2-b356-211a726eee9d")); // 不得误入 Temple Vault
+
+        // 在 Hour 3 Choice 点选具体遭遇时才触发 OnHourStarted 产卡并拆包
+        var pickH3 = runA.SelectionSet.Select(id => runA.Cards[id]).FirstOrDefault(c => c.Type != ECardType.CombatEncounter)
+                  ?? runA.SelectionSet.Select(id => runA.Cards[id]).First();
+        var enterH3Out = engineA.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(pickH3.InstanceId) });
+        Assert.Null(enterH3Out.Error);
+        bool spawnedOnChoicePick = (enterH3Out.PreSplitGameSim?.Events.Any(e => e is GameSimEventCardSpawned) ?? false)
+                                || (enterH3Out.CombatSpawnSim?.Events.Any(e => e is GameSimEventCardSpawned) ?? false)
+                                || enterH3Out.Events.Any(e => e is GameSimEventCardSpawned);
+        Assert.True(spawnedOnChoicePick, "在 Choice 点选 Hour 3 遭遇时应触发 TTriggerOnHourStarted 产卡");
 
         // 场景 B：神庙战败因对野怪造成部分伤害获得 XP 升级（Money Tree 产 Spare Change 且 PendingLevelUp == true），
         // 点击 Blowguns Exit 后顺畅进入 LevelUp 并同包携带 BoardOverridden(null, null)，选完升级进入 Hour 3 常规 Choice

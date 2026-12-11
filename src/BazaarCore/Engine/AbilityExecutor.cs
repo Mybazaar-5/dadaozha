@@ -2240,7 +2240,7 @@ public static class AbilityExecutor
                 {
                     var tagDuration = ResolveDurationTarget(action.Duration, ctx.Scope);
                     var sources = action.Source != null ? ResolveActionTargets(action.Source, ctx) : [sourceCard];
-                    var tags = sources.SelectMany(s => s.GetAllTags()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    var tags = sources.SelectMany(s => s.GetOfficialVisibleTags()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                     if (tags.Count > 0)
                     {
                         foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
@@ -2271,7 +2271,7 @@ public static class AbilityExecutor
                 {
                     var tagDuration = ResolveDurationTarget(action.Duration, ctx.Scope);
                     var sources = action.Source != null ? ResolveActionTargets(action.Source, ctx) : [sourceCard];
-                    var tags = sources.SelectMany(s => s.GetAllTags()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    var tags = sources.SelectMany(s => s.GetOfficialVisibleTags()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                     if (tags.Count > 0)
                     {
                         foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))

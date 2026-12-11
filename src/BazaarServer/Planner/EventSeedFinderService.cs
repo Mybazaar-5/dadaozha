@@ -1529,14 +1529,12 @@ public sealed class EventSeedFinderService : IDisposable
                 TryRegisterGuidOnlyById(CardArchetypeIndex.TheCultEncounterId, tierExemptFromSource: true);
             }
 
-            // 2f. The Travel Agent (标准 Days 2..5；放大时 Days 2..9；Day 10 放大且满阶)
-            if (travelAgentMult > 0.0 && ((day is >= 2 and <= 5) || (allowAmplifiedTravelAgent && day is >= 2 and <= 9)))
+            // 2f. The Travel Agent (标准 Days 2..5；放大时 Days 2..9；Day 10+ 所有探险门票已过期，常规与无尽一律禁刷)
+            if (travelAgentMult > 0.0
+                && CardPool.HasAnyUnexpiredExpeditionTicket(day, 1)
+                && ((day is >= 2 and <= 5) || (allowAmplifiedTravelAgent && day is >= 2 and <= 9)))
             {
                 TryRegisterGuidOnlyById(CardPool.TravelAgentEncounterId, tierExemptFromSource: true);
-            }
-            else if (day >= 10 && travelAgentMult > 1.0)
-            {
-                TryRegisterGuidOnlyById(CardPool.TravelAgentEncounterId, tierExemptFromSource: false);
             }
 
             // 2g. 8 英雄专属 IsTakeover 单次奇遇（同步校验官方概率调度非零或卡面 SpawningChance > 0）

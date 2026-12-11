@@ -1249,6 +1249,58 @@ public sealed class RunState
     }
 
     /// <summary>
+    /// Layer 2 统一刷新窗口配置原语：新玩法/新模式配置货架刷新能力时统一走此入口，
+    /// 一次性同步 BaseRerollCost、RerollCost、RerollsRemaining 与 SelectionRules.RerollRules，避免多字段散装赋值失步。
+    /// </summary>
+    public void ConfigureRerollWindow(
+        uint cost,
+        uint remaining,
+        bool canSelectMultiple,
+        bool selectionIsFree,
+        bool canExit,
+        uint? baseCost = null,
+        int costIncrease = 0,
+        int? costMax = null,
+        List<IGameSimEvent>? events = null,
+        bool emitEventNow = false)
+    {
+        BaseRerollCost = baseCost ?? cost;
+        FreeFirstShopRerollPending = false;
+        RerollCost = cost;
+        RerollsRemaining = remaining;
+        SelectionRules = new TSelectionContextRules
+        {
+            CanSelectMultiple = canSelectMultiple,
+            SelectionIsFree = selectionIsFree,
+            CanExit = canExit,
+            RerollRules = remaining > 0
+                ? new RerollRules
+                {
+                    TotalAllowedRerolls = (int)Math.Min(int.MaxValue, remaining),
+                    StartingCost = (int)Math.Min(int.MaxValue, cost),
+                    CostIncrease = costIncrease,
+                    CostMax = costMax ?? (int)Math.Min(int.MaxValue, cost),
+                }
+                : null,
+        };
+        if (emitEventNow && events != null && remaining > 0)
+        {
+            events.Add(new GameSimEventRunRerollCostChanged(cost));
+        }
+    }
+
+    /// <summary>Layer 2 统一禁用当前状态的货架刷新窗口。</summary>
+    public void DisableRerollWindow()
+    {
+        RerollCost = 0;
+        RerollsRemaining = 0;
+        if (SelectionRules?.RerollRules != null)
+        {
+            SelectionRules = CloneRules(SelectionRules) with { RerollRules = null };
+        }
+    }
+
+    /// <summary>
     /// P2-36：判断当前状态是否具备对外可见的有效重随能力（SelectionRules.RerollRules != null，或 V14.3 ERunState.Loot 多页免费翻页）。
     /// 无有效重随能力时对外 DTO 输出 null，对齐官方客户端 RerollButton / AppState 可空 uint? 硬禁用防线。
     /// </summary>
@@ -2892,7 +2944,7 @@ public sealed class RunState
             return 0;
 
         int buyCap = (int)core.GetCardAttributeCap("BuyPrice");
-        int computed = SafeMath.ToSafeInt((rawBase + add) * mult, 0, buyCap);
+        int computed = SafeMath.ToSafeInt(Math.Round((rawBase + add) * mult, MidpointRounding.AwayFromZero), 0, buyCap);
         return entry.Type is ECardType.Item or ECardType.Skill
             ? Math.Clamp(computed, 1, buyCap)
             : Math.Clamp(computed, 0, buyCap);

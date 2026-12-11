@@ -743,12 +743,32 @@ internal static partial class CompatAuditPatch
                         events.RemoveAt(i);
                         continue;
                     }
-                    bool inEntities = entities.Contains(new InstanceId(id));
+                    var iid = new InstanceId(id);
+                    bool inEntities = entities.Contains(iid);
                     if (!inEntities && !spawnedInBatch.Contains(id))
                     {
                         RecordCompatHackHit("H-5", ref _hackH5OrphanSkillDroppedCount, "OrphanPlayerSkillEquipped:" + id);
                         BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch: dropped orphan PlayerSkillEquipped ({id}) to prevent GameSimHandler NRE");
                         events.RemoveAt(i);
+                        continue;
+                    }
+                    // B051-A：原版 GameSimHandler.ProcessCardPurchaseEvents(:185) 仅对 Item 赋 Owner，导致从货架选定的海克斯/商店技能
+                    // 在 ProcessEvents(:452) 因 value.Owner == null 被误塞进 Opponent.Skills；此处在 ProcessEvents 前强制对齐 Owner！
+                    if (inEntities)
+                    {
+                        var skObj = entities[iid];
+                        var plOwner = TheBazaar.Data.Run?.Player;
+                        var oppOwner = TheBazaar.Data.Run?.Opponent;
+                        if (skObj is BazaarGameClient.Domain.Models.Cards.Card skCard
+                            && plOwner != null
+                            && (skCard.Owner == null || !ReferenceEquals(skCard.Owner, oppOwner)))
+                        {
+                            skCard.Owner = plOwner;
+                        }
+                    }
+                    if (TheBazaar.Data.Run?.Player != null)
+                    {
+                        ArmPostSkillEquippedVerificationWindow();
                     }
                 }
             }
@@ -2629,6 +2649,16 @@ internal static partial class CompatAuditPatch
     {
         try
         {
+            var runConfigCacheType = AccessTools.TypeByName("TheBazaar.RunConfigurationCache");
+            var tryGetPersistedMethod = runConfigCacheType == null ? null : AccessTools.Method(runConfigCacheType, "TryGetPersistedInitializedRunState");
+            if (tryGetPersistedMethod != null)
+            {
+                patcher.TryPatchMethod(tryGetPersistedMethod,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(RunConfigCacheTryGetPersistedPrefix)),
+                    optional: true,
+                    label: "Compat.GameSim.RunConfigurationCache.TryGetPersistedInitializedRunState");
+            }
+
             var resumeType = AccessTools.TypeByName("TheBazaar.UI.MainMenu.ResumeVisualController");
             var initMethod = resumeType == null ? null : AccessTools.Method(resumeType, "Init");
             if (initMethod != null)
@@ -2746,6 +2776,13 @@ internal static partial class CompatAuditPatch
             var cfgType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
             var runCfg = cfgType?.GetField("RunConfig", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
             var runCfgVal = runCfg?.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfg);
+            if (runCfgVal == null)
+            {
+                // B038：RunConfig 尚未就绪时先隐藏胜场条与奖杯图，绝不暴露预制体默认 0-0 占位文案
+                if (victoryBar != null) victoryBar.gameObject.SetActive(false);
+                HideTrophyImage(trophyImg);
+                return false;
+            }
             var runType = runCfgVal?.GetType().GetProperty("RunType", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfgVal)
                           ?? runCfgVal?.GetType().GetField("RunType", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfgVal);
             bool isRanked = runType != null && string.Equals(runType.ToString(), "Ranked", StringComparison.OrdinalIgnoreCase);
@@ -2774,6 +2811,18 @@ internal static partial class CompatAuditPatch
             BazaarLauncherPlugin.Log?.LogWarning("ResumeVisualInitPrefix: " + ex.Message);
         }
         return true;
+    }
+
+    /// <summary>
+    /// B038：禁用本地 PlayerPrefs 残留的 initialized_run_playmode 覆盖服务端权威 activeRun.PlayMode，
+    /// 彻底杜绝普通局退回主菜单后继续游戏栏误显为“锦标赛 / 第1天 / 0-0 / 威望20”。
+    /// </summary>
+    private static bool RunConfigCacheTryGetPersistedPrefix(out EPlayMode playMode, out Guid? tournamentSessionId, ref bool __result)
+    {
+        playMode = EPlayMode.Unranked;
+        tournamentSessionId = null;
+        __result = false;
+        return false;
     }
 
     private static Exception ResumeVisualInitFinalizer(object __instance, Exception __exception)

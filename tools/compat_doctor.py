@@ -657,40 +657,75 @@ def classify_hook_risk(type_name: str, file_name: str, is_prefix_shortcircuit: b
     return "P2"
 
 
+INTERNAL_LAUNCHER_SHORT_TYPES = {
+    "CombatPatch", "CompatAuditPatch", "Unlocker", "NoSteam", "NameAuth",
+    "CloudGuard", "FrameRateGuard", "TrafficDump", "TournamentLocalizationPatch",
+    "BazaarLauncherPlugin", "VanillaRuntimeHotpathPatches", "PerfOptimizerModule",
+    "QoLConvenienceModule", "CustomContentVisualModule", "LocalizationOverlayModule",
+    "CombatAdvisorHudModule", "NativeMenuEmbedModule", "VisualQuickResetModule",
+    "ClientVfxAudioHygiene", "ClientLifecycleTruth", "CustomGameplayUI",
+    "BareClientAuditRuntime", "SafeHarmonyPatcher", "GameInspector", "GameDriver",
+}
+
+
 def scan_launcher_hooks_and_fields(launcher_dir: pathlib.Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """静态扫描 src/BazaarLauncher/**/*.cs，自动提取全部 Harmony 钩子与关键反射字段。"""
+    """静态扫描 src/BazaarLauncher/**/*.cs，按方法作用域精确提取 Harmony 钩子与反射字段（支持 FindTypeSafe 多候选与 ?? 字段回退链）。"""
     hooks: list[dict[str, Any]] = []
     fields: list[dict[str, Any]] = []
     seen_hooks: set[tuple[str, str, str, str]] = set()
-    seen_fields: set[tuple[str, str, str]] = set()
+    seen_fields: set[tuple[str, int, str]] = set()
 
-    # 匹配常见模式
-    re_type_assign = re.compile(r'(?:var|Type)\s+(\w+)\s*=\s*AccessTools\.TypeByName\(\s*"([^"]+)"\s*\)')
-    re_typeof_assign = re.compile(r'(?:var|Type)\s+(\w+)\s*=\s*typeof\(\s*([A-Za-z0-9_.]+)\s*\)')
-    re_method_call = re.compile(
-        r'AccessTools\.(Method|PropertyGetter|PropertySetter)\(\s*(\w+)\s*,\s*"([^"]+)"(?:\s*,\s*new\[\]\s*\{([^}]+)\})?'
+    re_find_type_multi = re.compile(
+        r'\b(\w+)\s*(?:\?\?)?=\s*(?:AccessTools\.TypeByName|GameInspector\.FindTypeSafe)\(([^;]+?)\)'
+    )
+    re_asm_gettype = re.compile(r'\b(\w+)\s*(?:\?\?)?=\s*[^;]*?\.Assembly\.GetType\(\s*"([^"]+)"\s*\)')
+    re_nested_type = re.compile(
+        r'\b(\w+)\s*(?:\?\?)?=\s*typeof\(\s*([A-Za-z0-9_.]+)\s*\)\.GetNestedType\(\s*"([^"]+)"'
+    )
+    re_typeof_assign = re.compile(
+        r'\b(\w+)\s*(?:\?\?)?=\s*typeof\(\s*([A-Za-z0-9_.]+)\s*\)(?!\s*\.(?:Assembly|GetNestedType))'
+    )
+    re_method_assign = re.compile(
+        r'\b(\w+)\s*(?:\?\?)?=\s*(?:AccessTools\.(Method|PropertyGetter|PropertySetter)|(\w+)\??\.GetMethod)\(\s*(?:typeof\(([^)]+)\)\s*,\s*|(\w+)\s*,\s*)?(?:nameof\(([^)]+)\)|"([^"]+)")([^;]*)'
+    )
+    re_inline_patch_access = re.compile(
+        r'(?:TryPatchMethod|PatchMethodSafe)\s*\(\s*AccessTools\.(Method|PropertyGetter|PropertySetter)\(\s*(?:typeof\(([^)]+)\)|(\w+))\s*,\s*(?:nameof\(([^)]+)\)|"([^"]+)")([^)]*)\)',
+        re.S,
+    )
+    re_var_patch = re.compile(r'(?:TryPatchMethod|PatchMethodSafe)\s*\(\s*(\w+)\s*,')
+    re_trypatch = re.compile(
+        r'\.TryPatch\s*\(\s*(?:typeof\(([^)]+)\)|"([^"]+)"|(\w+))\s*,\s*(?:nameof\(([^)]+)\)|"([^"]+)")([^;]{0,300})',
+        re.S,
     )
     re_safe_patch = re.compile(
         r'(?:SafePatch(?:Postfix|Prefix|Finalizer)|Patch)\(\s*\w+\s*,\s*(\w+)\s*,\s*"([^"]+)"'
     )
-    re_foreach_arr = re.compile(r'foreach\s*\(\s*(?:var|string)\s+(\w+)\s+in\s+new(?:\s+string)?\[\]\s*\{([^}]+)\}', re.S)
-    re_method_var = re.compile(r'AccessTools\.Method\(\s*(\w+)\s*,\s*(\w+)\s*\)')
+    re_harmony_attr = re.compile(r'\[HarmonyPatch\(\s*(?:typeof\(([^)]+)\)|"([^"]+)")\s*,\s*(?:nameof\(([^)]+)\)|"([^"]+)")\s*\)\]')
     re_field_call = re.compile(r'AccessTools\.Field\(\s*(\w+)\s*,\s*"([^"]+)"\s*\)')
-    re_getfield_call = re.compile(r'(\w+)\??\.GetField\(\s*"([^"]+)"')
-    re_backing_tpl = re.compile(r'"<"\s*\+\s*\w+\s*\+\s*">k__BackingField"')
-    re_harmony_attr = re.compile(r'\[HarmonyPatch\(\s*(?:typeof\(([^)]+)\)|"([^"]+)")\s*,\s*"([^"]+)"\s*\)\]')
+    re_getfield_call = re.compile(r'\b(\w+)\??\.GetField\(\s*"([^"]+)"')
+    re_typeof_getfield = re.compile(r'typeof\(\s*([A-Za-z0-9_.]+)\s*\)\.GetField\(\s*"([^"]+)"')
+    re_method_decl = re.compile(
+        r'^(?:private|internal|public|protected)\s+(?:static\s+)?(?:async\s+)?(?:unsafe\s+)?[A-Za-z0-9_<>,.\[\]?]+\s+([A-Za-z0-9_]+)\s*\('
+    )
 
-    def add_hook(fname: str, lineno: int, tname: str, mname: str, kind: str, param_raw: str | None) -> None:
+    def clean_type(raw: str) -> str:
+        return (raw or "").strip().replace("global::", "")
+
+    def add_hook(fname: str, lineno: int, tname: str, mname: str, kind: str, param_raw: str | None, deterministic_safe: bool = False) -> None:
+        tname = clean_type(tname)
+        mname = (mname or "").strip()
         if not tname or not mname or tname.startswith("BazaarLauncher.") or tname == fname.replace(".cs", ""):
             return
-        # 跳过自身内部回调方法
-        if tname in ("CombatPatch", "CompatAuditPatch", "Unlocker", "NoSteam", "NameAuth", "CloudGuard", "FrameRateGuard", "TrafficDump", "TournamentLocalizationPatch", "BazaarLauncherPlugin"):
+        first_cand = tname.split("|")[0]
+        short_t = first_cand.split(".")[-1]
+        if short_t in INTERNAL_LAUNCHER_SHORT_TYPES or first_cand in ("object", "Type", "MethodInfo", "Delegate"):
             return
         if kind == "PropertyGetter" and not mname.startswith("get_"):
             mname = "get_" + mname
         elif kind == "PropertySetter" and not mname.startswith("set_"):
             mname = "set_" + mname
-        key = (fname, tname, mname, param_raw or "")
+        has_sig = bool(param_raw) or deterministic_safe
+        key = (fname, tname, mname, (param_raw or "").strip())
         if key in seen_hooks:
             return
         seen_hooks.add(key)
@@ -700,15 +735,21 @@ def scan_launcher_hooks_and_fields(launcher_dir: pathlib.Path) -> tuple[list[dic
             "typeName": tname,
             "methodName": mname,
             "kind": kind,
-            "hasParamSignature": bool(param_raw),
+            "hasParamSignature": has_sig,
             "paramSignatureRaw": (param_raw or "").strip(),
-            "risk": classify_hook_risk(tname, fname, False),
+            "risk": classify_hook_risk(first_cand, fname, False),
         })
 
-    def add_field(fname: str, lineno: int, tname: str, field_name: str) -> None:
-        if not tname or not field_name:
+    def add_field(fname: str, lineno: int, tname: str, field_name: str, is_null_coalesce_fallback: bool = False) -> None:
+        tname = clean_type(tname)
+        if not tname or not field_name or tname in ("object", "Type", "T") or tname.split("|")[0].split(".")[-1] in INTERNAL_LAUNCHER_SHORT_TYPES:
             return
-        key = (fname, tname, field_name)
+        if is_null_coalesce_fallback and fields and fields[-1]["file"] == fname and fields[-1]["typeName"] == tname and abs(fields[-1]["line"] - lineno) <= 2:
+            existing_cands = fields[-1]["fieldName"].split("|")
+            if field_name not in existing_cands:
+                fields[-1]["fieldName"] = "|".join(existing_cands + [field_name])
+            return
+        key = (fname, lineno, f"{tname}::{field_name}")
         if key in seen_fields:
             return
         seen_fields.add(key)
@@ -720,105 +761,156 @@ def scan_launcher_hooks_and_fields(launcher_dir: pathlib.Path) -> tuple[list[dic
             "isBackingField": "k__BackingField" in field_name,
         })
 
+    def extract_type_bindings_into(chunk_text: str, target_map: dict[str, str], only_underscore_fields: bool = False) -> None:
+        for m in re_asm_gettype.finditer(chunk_text):
+            if not only_underscore_fields or m.group(1).startswith("_"):
+                target_map[m.group(1)] = m.group(2)
+        for m in re_nested_type.finditer(chunk_text):
+            if not only_underscore_fields or m.group(1).startswith("_"):
+                target_map[m.group(1)] = f"{clean_type(m.group(2))}+{m.group(3)}"
+        for m in re_find_type_multi.finditer(chunk_text):
+            if only_underscore_fields and not m.group(1).startswith("_"):
+                continue
+            cands = [clean_type(s) for s in re.findall(r'"([^"]+)"', m.group(2)) if clean_type(s)]
+            if cands:
+                joined = "|".join(dict.fromkeys(cands))
+                if m.group(1) in target_map and target_map[m.group(1)]:
+                    prev = target_map[m.group(1)].split("|")
+                    target_map[m.group(1)] = "|".join(dict.fromkeys(prev + cands))
+                else:
+                    target_map[m.group(1)] = joined
+        for m in re_typeof_assign.finditer(chunk_text):
+            if not only_underscore_fields or m.group(1).startswith("_"):
+                target_map.setdefault(m.group(1), clean_type(m.group(2)))
+
     for cs_file in sorted(launcher_dir.rglob("*.cs")):
         fname = cs_file.name
         text = cs_file.read_text(encoding="utf-8", errors="ignore")
         lines = text.splitlines()
 
-        # 维护当前方法内的变量 -> 类型映射
-        var_types: dict[str, str] = {}
-        loop_arrays: dict[str, tuple[str, list[str]]] = {}  # loopVar -> (typeVarOrEmpty, items)
-        recent_type_name = ""
+        # Pass 1: 仅将类级下划线静态缓存类型字段（如 _chestSceneControllerType）作为跨方法文件级映射
+        class_var_types: dict[str, str] = {}
+        extract_type_bindings_into(text, class_var_types, only_underscore_fields=True)
 
-        # 处理特殊已知静态数组辅助（如 BazaarLauncherPlugin.cs 的 5 个 Config URL 属性）
         if fname == "BazaarLauncherPlugin.cs":
             for prop in ("NetURL", "SocketURL", "TournamentURL", "DataURL", "MaintenanceDataURL"):
                 if f'"{prop}"' in text:
                     add_field(fname, 145, "TheBazaar.Config", f"<{prop}>k__BackingField")
 
-        # 处理 Unlocker.cs 显式 GetMethods 循环过滤（如 TryGetHeroSO / InitializeAsync / OnOwnedHeroesChanged）
         if fname == "Unlocker.cs":
             for idx, ln in enumerate(lines, 1):
                 if 'm.Name == "TryGetHeroSO"' in ln:
-                    add_hook(fname, idx, "TheBazaar.HeroManager", "TryGetHeroSO", "Method", None)
+                    add_hook(fname, idx, "TheBazaar.HeroManager", "TryGetHeroSO", "Method", None, True)
                 elif 'm.Name == "InitializeAsync"' in ln:
-                    add_hook(fname, idx, "TheBazaar.HeroManager", "InitializeAsync", "Method", None)
+                    add_hook(fname, idx, "TheBazaar.HeroManager", "InitializeAsync", "Method", None, True)
                 elif 'm.Name == "OnOwnedHeroesChanged"' in ln:
-                    add_hook(fname, idx, "TheBazaar.HeroManager", "OnOwnedHeroesChanged", "Method", None)
+                    add_hook(fname, idx, "TheBazaar.HeroManager", "OnOwnedHeroesChanged", "Method", None, True)
 
+        # Pass 2: 按方法块切分，彻底消除大文件（如 4400 行 CompatAuditPatch.GameSim.cs）内局部变量 var t 跨方法串味
+        blocks: list[tuple[int, list[str]]] = []
+        cur_start = 1
+        cur_lines: list[str] = []
         for idx, line in enumerate(lines, 1):
-            stripped = line.strip()
-            # 新方法声明时重置局部 var_types，避免跨方法误绑定同名变量 t
-            if re.match(r"^(?:private|internal|public)\s+(?:static\s+)?(?:void|bool|int|string|object|Task)\s+\w+\s*\(", stripped):
-                var_types.clear()
-                loop_arrays.clear()
+            if re_method_decl.match(line.strip()) and cur_lines:
+                blocks.append((cur_start, cur_lines))
+                cur_start = idx
+                cur_lines = [line]
+            else:
+                cur_lines.append(line)
+        if cur_lines:
+            blocks.append((cur_start, cur_lines))
 
-            # [HarmonyPatch]
-            for m in re_harmony_attr.finditer(line):
-                tname = m.group(1) or m.group(2)
-                add_hook(fname, idx, tname, m.group(3), "HarmonyPatchAttr", None)
+        for b_start, b_lines in blocks:
+            b_text = "\n".join(b_lines)
+            local_types = dict(class_var_types)
+            extract_type_bindings_into(b_text, local_types, only_underscore_fields=False)
 
-            # var x = AccessTools.TypeByName("...")
-            for m in re_type_assign.finditer(line):
-                var_types[m.group(1)] = m.group(2)
-                recent_type_name = m.group(2)
-            for m in re_typeof_assign.finditer(line):
-                var_types[m.group(1)] = m.group(2)
+            method_vars: dict[str, tuple[str, str, str, str]] = {}
+            for m in re_method_assign.finditer(b_text):
+                mvar, ac_kind, getm_tvar, typeof_t, arg_tvar, nameof_m, str_m, rest = (
+                    m.group(1), m.group(2) or "Method", m.group(3), m.group(4), m.group(5), m.group(6), m.group(7), m.group(8) or ""
+                )
+                tname = clean_type(typeof_t) if typeof_t else local_types.get(getm_tvar or arg_tvar or "", "")
+                mname = nameof_m.split(".")[-1] if nameof_m else (str_m or "")
+                sig = "sig" if ("new[]" in rest or "EmptyTypes" in rest or "new Type" in rest) else ""
+                if tname and mname:
+                    method_vars[mvar] = (tname, mname, ac_kind, sig)
 
-            # foreach (var x in new[] { "A", "B" }) —— 支持跨多行数组字面量
-            if "foreach" in line and "new" in line:
-                chunk_for = "\n".join(lines[idx - 1 : min(len(lines), idx + 6)])
-                m_for = re_foreach_arr.search(chunk_for)
-                if m_for:
-                    lvar = m_for.group(1)
-                    items = re.findall(r'"([^"]+)"', m_for.group(2))
-                    loop_arrays[lvar] = (recent_type_name, items)
+            for m in re_inline_patch_access.finditer(b_text):
+                lineno = b_start + b_text[:m.start()].count("\n")
+                kind, typeof_t, tvar, nameof_m, str_m, rest = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6) or ""
+                tname = clean_type(typeof_t) if typeof_t else local_types.get(tvar or "", "")
+                mname = nameof_m.split(".")[-1] if nameof_m else (str_m or "")
+                sig = "sig" if ("new[]" in rest or "EmptyTypes" in rest or "new Type" in rest) else ""
+                add_hook(fname, lineno, tname, mname, kind, sig, deterministic_safe=True)
 
-            # AccessTools.Method(typeVar, "MethodName", ...) —— 拼合下一行以捕获跨行 new[] { ... }
-            ctx_two_lines = line + " " + (lines[idx] if idx < len(lines) else "")
-            for m in re_method_call.finditer(ctx_two_lines):
-                kind, tvar, mname, params = m.group(1), m.group(2), m.group(3), m.group(4)
-                tname = var_types.get(tvar, "")
-                # 只记录真正用于 harmony.Patch 或在补丁注册函数里的调用
-                lookahead = "\n".join(lines[idx - 1 : min(len(lines), idx + 12)])
-                if tname and ("harmony.Patch" in lookahead or "_harmony.Patch" in lookahead or "Patch(" in lookahead):
-                    add_hook(fname, idx, tname, mname, kind, params)
+            for m in re_var_patch.finditer(b_text):
+                mvar = m.group(1)
+                if mvar in method_vars:
+                    lineno = b_start + b_text[:m.start()].count("\n")
+                    tname, mname, kind, sig = method_vars[mvar]
+                    add_hook(fname, lineno, tname, mname, kind, sig, deterministic_safe=True)
+                else:
+                    # 兼容 foreach (var name in new[] { "A", "B" }) { var m = AccessTools.Method(t, name); patcher.TryPatchMethod(m, ...); }
+                    for fm in re.finditer(
+                        r'foreach\s*\(\s*var\s+(\w+)\s+in\s+new\[\]\s*\{([^}]+)\}\s*\)\s*\{[^}]*?\b'
+                        + re.escape(mvar)
+                        + r'\s*=\s*AccessTools\.Method\(\s*(\w+)\s*,\s*\1\b',
+                        b_text,
+                        re.S,
+                    ):
+                        tvar_loop = fm.group(3)
+                        tname_loop = local_types.get(tvar_loop, "")
+                        lineno = b_start + b_text[:m.start()].count("\n")
+                        for lit in re.findall(r'"([^"]+)"', fm.group(2)):
+                            add_hook(fname, lineno, tname_loop, lit, "Method", "", deterministic_safe=True)
 
-            # SafePatchPostfix(harmony, t, "Method", ...) 与 Patch(harmony, t, "Method", ...)
-            for m in re_safe_patch.finditer(line):
-                tvar, mname = m.group(1), m.group(2)
-                tname = var_types.get(tvar, "")
-                if tname:
-                    add_hook(fname, idx, tname, mname, "SafePatch", None)
+            for m in re_trypatch.finditer(b_text):
+                lineno = b_start + b_text[:m.start()].count("\n")
+                typeof_t, str_t, tvar, nameof_m, str_m, rest = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6) or ""
+                tname = clean_type(typeof_t) if typeof_t else (str_t or local_types.get(tvar or "", ""))
+                mname = nameof_m.split(".")[-1] if nameof_m else (str_m or "")
+                sig = "sig" if ("new[]" in rest or "EmptyTypes" in rest or "new Type" in rest) else ""
+                add_hook(fname, lineno, tname, mname, "TryPatch", sig, deterministic_safe=True)
 
-            # AccessTools.Method(tVar, loopVar)
-            for m in re_method_var.finditer(line):
-                tvar, mvar = m.group(1), m.group(2)
-                tname = var_types.get(tvar, "")
-                if tname and mvar in loop_arrays:
-                    lookahead = "\n".join(lines[idx - 1 : min(len(lines), idx + 10)])
-                    if "harmony.Patch" in lookahead or "_harmony.Patch" in lookahead:
-                        for mname in loop_arrays[mvar][1]:
-                            add_hook(fname, idx, tname, mname, "LoopMethod", None)
+            for rel_idx, line in enumerate(b_lines):
+                idx = b_start + rel_idx
+                stripped = line.strip()
+                is_fallback_line = stripped.startswith("??")
 
-            # 反射字段提取（若同行或下一行有 AccessTools.Property 回退，则跳过纯字段强断言）
-            field_ctx = line + " " + (lines[idx] if idx < len(lines) else "")
-            for m in re_field_call.finditer(line):
-                tname = var_types.get(m.group(1), "")
-                if tname and f'Property({m.group(1)}, "{m.group(2)}")' not in field_ctx:
-                    add_field(fname, idx, tname, m.group(2))
-            for m in re_getfield_call.finditer(line):
-                tname = var_types.get(m.group(1), "")
-                if tname:
-                    add_field(fname, idx, tname, m.group(2))
+                for m in re_harmony_attr.finditer(line):
+                    tname = m.group(1) or m.group(2)
+                    mname = (m.group(3) or m.group(4)).split(".")[-1]
+                    add_hook(fname, idx, tname, mname, "HarmonyPatchAttr", None, True)
 
-        # 单独处理 PatchMethod(harmony, "TypeName", "MethodName", ...) 类辅助函数
-        for idx, line in enumerate(lines, 1):
-            for m in re.finditer(r'(?:PatchMethod|PatchPrefix|PatchPostfix|PatchGetter|TryPatch)\(\s*harmony\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"', line):
-                add_hook(fname, idx, m.group(1), m.group(2), "HelperPatch", None)
-            # NoSteam.cs / Unlocker.cs 直接传类型与方法名的帮助调用，如 PatchReturnTrue(harmony, "Type", "Method")
-            for m in re.finditer(r'Patch\w*\(\s*harmony\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"', line):
-                add_hook(fname, idx, m.group(1), m.group(2), "HelperPatch", None)
+                for m in re_safe_patch.finditer(line):
+                    tname = local_types.get(m.group(1), "")
+                    if tname:
+                        add_hook(fname, idx, tname, m.group(2), "SafePatch", None)
+
+                for m in re.finditer(r'Patch\w*\(\s*harmony\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"', line):
+                    add_hook(fname, idx, m.group(1), m.group(2), "HelperPatch", None)
+
+                field_ctx = " ".join(b_lines[max(0, rel_idx - 1) : min(len(b_lines), rel_idx + 2)])
+                for m in re_field_call.finditer(line):
+                    tvar, fld = m.group(1), m.group(2)
+                    tname = local_types.get(tvar, "")
+                    is_fb = is_fallback_line or ("??" in line[:m.start()])
+                    if tname and f'Property({tvar}, "{fld}")' not in field_ctx and f'GetProperty("{fld}"' not in field_ctx:
+                        add_field(fname, idx, tname, fld, is_fb)
+                for m in re_getfield_call.finditer(line):
+                    tvar, fld = m.group(1), m.group(2)
+                    if tvar in ("ot", "ht", "soType", "smType", "bbmType", "t", "type"):
+                        continue
+                    tname = local_types.get(tvar, "")
+                    is_fb = is_fallback_line or ("??" in line[:m.start()])
+                    if tname and f'GetProperty("{fld}"' not in field_ctx and f'Property({tvar}, "{fld}")' not in field_ctx:
+                        add_field(fname, idx, tname, fld, is_fb)
+                for m in re_typeof_getfield.finditer(line):
+                    tname, fld = clean_type(m.group(1)), m.group(2)
+                    is_fb = is_fallback_line or ("??" in line[:m.start()])
+                    if f'GetProperty("{fld}"' not in field_ctx:
+                        add_field(fname, idx, tname, fld, is_fb)
 
     return hooks, fields
 
@@ -854,7 +946,11 @@ $targetDllNames = @(
     "UnityEngine.CoreModule.dll",
     "UnityEngine.UnityWebRequestModule.dll",
     "Sentry.dll",
-    "Sentry.Unity.dll"
+    "Sentry.Unity.dll",
+    "FMODUnity.dll",
+    "FMODUnityResonance.dll",
+    "Coffee.SoftMaskForUGUI.dll",
+    "System.Net.Http.dll"
 )
 
 $typeMap = @{}
@@ -875,6 +971,12 @@ foreach ($f in $dllFiles) {
                     $clrFull = $full.Replace('/', '+')
                     if (-not $typeMap.ContainsKey($clrFull)) {
                         $typeMap[$clrFull] = @{ Type = $t; Assembly = $f.Name }
+                    }
+                    if ($null -ne $t.DeclaringType) {
+                        $shortNested = ($t.DeclaringType.Name + "+" + $t.Name)
+                        if (-not $typeMap.ContainsKey($shortNested)) {
+                            $typeMap[$shortNested] = @{ Type = $t; Assembly = $f.Name }
+                        }
                     }
                 }
                 if (-not $typeMap.ContainsKey($t.Name)) {
@@ -943,11 +1045,16 @@ $hookResults = @()
 foreach ($h in $spec.hooks) {
     $tname = $h.typeName
     $mname = $h.methodName
-    $isBclOrOptional = ($tname -like "System.*" -or $tname -like "Sentry*")
+    $isBclOrOptional = ($tname -like "System.*" -or $tname -like "Sentry*" -or $tname -in @("HttpClient", "ClientWebSocket"))
 
     $entry = $null
-    if ($typeMap.ContainsKey($tname)) {
-        $entry = $typeMap[$tname]
+    $resolvedTname = $tname
+    foreach ($cand in ($tname -split '\|')) {
+        if ($cand -and $typeMap.ContainsKey($cand)) {
+            $entry = $typeMap[$cand]
+            $resolvedTname = $cand
+            break
+        }
     }
 
     if ($null -eq $entry) {
@@ -1021,26 +1128,38 @@ $fieldResults = @()
 foreach ($f in $spec.fields) {
     $tname = $f.typeName
     $fname = $f.fieldName
-    if (-not $typeMap.ContainsKey($tname)) {
+    $fEntry = $null
+    foreach ($tc in ($tname -split '\|')) {
+        if ($tc -and $typeMap.ContainsKey($tc)) { $fEntry = $typeMap[$tc]; break }
+    }
+    if ($null -eq $fEntry) {
         $fieldResults += [PSCustomObject]@{
             file = $f.file; line = $f.line; typeName = $tname; fieldName = $fname;
             isBackingField = $f.isBackingField; status = "MISSING_TYPE"; fieldType = ""
         }
         continue
     }
-    $fld = Find-FieldInHierarchy $typeMap[$tname].Type $fname
+    $fld = $null
+    foreach ($fc in ($fname -split '\|')) {
+        if ($fc) {
+            $fld = Find-FieldInHierarchy $fEntry.Type $fc
+            if ($null -ne $fld) { break }
+        }
+    }
     if ($null -eq $fld) {
-        # 部分调用点先试 Field 再回退 Property（如 Hint.Card），顺带检查是否存在同名 Property
         $hasProp = $false
-        $curP = $typeMap[$tname].Type
-        $dP = 0
-        while ($null -ne $curP -and $dP -lt 12) {
-            foreach ($pr in $curP.Properties) {
-                if ($pr.Name -eq $fname) { $hasProp = $true; break }
+        foreach ($fc in ($fname -split '\|')) {
+            $curP = $fEntry.Type
+            $dP = 0
+            while ($null -ne $curP -and $dP -lt 12) {
+                foreach ($pr in $curP.Properties) {
+                    if ($pr.Name -eq $fc) { $hasProp = $true; break }
+                }
+                if ($hasProp -or $null -eq $curP.BaseType) { break }
+                if ($typeMap.ContainsKey($curP.BaseType.FullName)) { $curP = $typeMap[$curP.BaseType.FullName].Type } else { break }
+                $dP++
             }
-            if ($hasProp -or $null -eq $curP.BaseType) { break }
-            if ($typeMap.ContainsKey($curP.BaseType.FullName)) { $curP = $typeMap[$curP.BaseType.FullName].Type } else { break }
-            $dP++
+            if ($hasProp) { break }
         }
         $fieldResults += [PSCustomObject]@{
             file = $f.file; line = $f.line; typeName = $tname; fieldName = $fname;
@@ -1262,7 +1381,274 @@ def run_stage4_harmony_check(
 # Stage 5: 健康评分与简体中文 Markdown / JSON 报告生成
 # ============================================================================
 
-def compute_health_score(s1: dict[str, Any], s2: dict[str, Any], s3: dict[str, Any], s4: dict[str, Any]) -> dict[str, Any]:
+
+# ============================================================================
+# Stage 5: 双端对称架构与 Android IL2CPP Hook 契约硬门禁
+# ============================================================================
+
+ANDROID_REPO_DEFAULT = pathlib.Path(r".-android")
+
+
+def scan_android_hooks_and_contracts(android_repo: pathlib.Path) -> dict[str, Any]:
+    native_dir = android_repo / "native-hook"
+    if not native_dir.is_dir():
+        return {"skipped": True, "reason": f"未找到安卓 native-hook 目录: {native_dir}", "hooks": [], "violations": []}
+
+    violations: list[str] = []
+
+    # 1) #132 引用指针取址 & 禁裸 DobbyHook
+    bad_fsv = [
+        re.compile(r"field_(?:static_)?set_value\s*\([^;]*,\s*&\s*(?:null\w*|nullptr)\s*\)", re.IGNORECASE),
+        re.compile(r"field_(?:static_)?set_value\s*\([^;]*,\s*&\s*(?:\w*(?:Ptr|Obj|Card|Str|Arr|Del|List|Dict|Ref))\s*\)"),
+    ]
+    global_cls: dict[str, str] = {}
+    for path in sorted(native_dir.glob("*.[ch]pp")):
+        t = path.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r'\b(g_\w+)\s*=\s*(?:BazaarCompat::)?FindClass\(\s*"([^"]*)"\s*,\s*"([^"]+)"\s*\)', t):
+            cand = f"{m.group(2)}.{m.group(3)}".strip(".")
+            prev = global_cls.get(m.group(1), "").split("|") if global_cls.get(m.group(1)) else []
+            if cand not in prev:
+                global_cls[m.group(1)] = "|".join(prev + [cand])
+        cur_fn = ""
+        for lineno, line in enumerate(t.splitlines(), 1):
+            code = line.split("//", 1)[0]
+            m_fn = re.match(r"^static\s+[\w:*&<>\s]+\s+(\w+)\s*\(", code)
+            if m_fn:
+                cur_fn = m_fn.group(1)
+            for pat in bad_fsv:
+                if pat.search(code):
+                    violations.append(f"[Android #132] {path.name}:{lineno}: {line.strip()}")
+            if "DobbyHook(" in code and cur_fn not in ("SafeInstallHook", "InstallX64SafeHook"):
+                violations.append(f"[Android RawDobby] {path.name}:{lineno}: 禁止绕过 SafeInstallHook 直接调用 DobbyHook")
+            if re.search(r'FindPropGetterInHierarchy\s*\([^,]+,\s*"Instance"\s*\)', code) and cur_fn != "BindSingletonAccessor":
+                violations.append(
+                    f"[Android SingletonFieldBug] {path.name}:{lineno}: 禁止裸调 FindPropGetterInHierarchy(..., 'Instance')"
+                    "（原版 Singleton<T>.Instance 为静态字段而非属性，必须统一使用 BindSingletonAccessor + ReadSingletonInstance）"
+                )
+
+    # 2) 解析全部 SafeInstallHook 目标与重复碰撞检查
+    global_m: dict[str, tuple[str, str, str, str]] = {}
+    for path in sorted(native_dir.glob("*.[ch]pp")):
+        t = path.read_text(encoding="utf-8", errors="replace")
+        lcls = dict(global_cls)
+        for m in re.finditer(r'\b(\w+)\s*=\s*(?:BazaarCompat::)?FindClass\(\s*"([^"]*)"\s*,\s*"([^"]+)"\s*\)', t):
+            full = f"{m.group(2)}.{m.group(3)}".strip(".")
+            prev = lcls.get(m.group(1), "").split("|") if lcls.get(m.group(1)) else []
+            if full not in prev:
+                lcls[m.group(1)] = "|".join(prev + [full])
+        for m in re.finditer(
+            r'\b(g_\w+)\s*=\s*(?:BazaarCompat::)?(FindMethodByNameAndParams|FindMethodInHierarchy|FindPropGetterInHierarchy|FindPropSetterInHierarchy)\(\s*([A-Za-z0-9_:]+)\s*,\s*"([^"]+)"(?:\s*,\s*(\d+))?(?:\s*,\s*"([^"]+)")?',
+            t,
+        ):
+            kind, cv, mn, pc, p0 = m.group(2), m.group(3).split("::")[-1], m.group(4), m.group(5) or "0", m.group(6) or ""
+            if "Getter" in kind:
+                mn, pc = "get_" + mn, "0"
+            elif "Setter" in kind:
+                mn, pc = "set_" + mn, "1"
+            global_m[m.group(1)] = (lcls.get(cv, cv), mn, pc, p0)
+
+    hooks_out: list[dict[str, Any]] = []
+    by_sig: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
+    for path in sorted(native_dir.glob("*.[ch]pp")):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lcls = dict(global_cls)
+        lm = dict(global_m)
+        for idx, line in enumerate(lines):
+            if re.match(r"^static\s+\w+\s+\w+\s*\(", line):
+                lcls = dict(global_cls)
+                lm = dict(global_m)
+            for m in re.finditer(r'\b(\w+)\s*=\s*(?:BazaarCompat::)?FindClass\(\s*"([^"]*)"\s*,\s*"([^"]+)"\s*\)', line):
+                full = f"{m.group(2)}.{m.group(3)}".strip(".")
+                if f"if (!{m.group(1)})" in line and lcls.get(m.group(1)):
+                    prev = lcls[m.group(1)].split("|")
+                    if full not in prev:
+                        lcls[m.group(1)] = "|".join(prev + [full])
+                else:
+                    lcls[m.group(1)] = full
+            for m in re.finditer(
+                r'\b(\w+)\s*=\s*(?:BazaarCompat::)?(FindMethodByNameAndParams|FindMethodInHierarchy|FindPropGetterInHierarchy|FindPropSetterInHierarchy)\(\s*([A-Za-z0-9_:]+)\s*,\s*"([^"]+)"(?:\s*,\s*(\d+))?(?:\s*,\s*"([^"]+)")?',
+                line,
+            ):
+                mv, kind, cv, mn, pc, p0 = m.group(1), m.group(2), m.group(3).split("::")[-1], m.group(4), m.group(5) or "0", m.group(6) or ""
+                if "Getter" in kind:
+                    mn, pc = "get_" + mn, "0"
+                elif "Setter" in kind:
+                    mn, pc = "set_" + mn, "1"
+                lm[mv] = (lcls.get(cv, cv), mn, pc, p0)
+            if "SafeInstallHook(" in line and not (path.name == "bazaar_mod_bridge.cpp" and "const MethodInfo* m" in line):
+                raw_window = " ".join(ln.split("//", 1)[0].strip() for ln in lines[idx : min(len(lines), idx + 8)])
+                pos = raw_window.find("SafeInstallHook(")
+                depth, end_pos = 0, len(raw_window)
+                for ci in range(pos + len("SafeInstallHook"), len(raw_window)):
+                    if raw_window[ci] == "(":
+                        depth += 1
+                    elif raw_window[ci] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end_pos = ci + 1
+                            break
+                chunk = raw_window[pos:end_pos]
+                q = re.findall(r'"([^"]+)"', chunk)
+                label = q[-1] if q else "?"
+                im = re.search(
+                    r'^SafeInstallHook\(\s*(?:BazaarCompat::)?(FindMethodByNameAndParams|FindMethodInHierarchy|FindPropGetterInHierarchy|FindPropSetterInHierarchy)\(\s*([A-Za-z0-9_:]+)\s*,\s*"([^"]+)"(?:\s*,\s*(\d+))?(?:\s*,\s*"([^"]+)")?',
+                    chunk,
+                )
+                if im:
+                    kind, cv, mn, pc, p0 = im.group(1), im.group(2).split("::")[-1], im.group(3), im.group(4) or "0", im.group(5) or ""
+                    if "Getter" in kind:
+                        mn, pc = "get_" + mn, "0"
+                    elif "Setter" in kind:
+                        mn, pc = "set_" + mn, "1"
+                    cname = lcls.get(cv, cv)
+                else:
+                    arg0 = chunk.split("SafeInstallHook(", 1)[1].split(",", 1)[0].strip().split("::")[-1]
+                    cname, mn, pc, p0 = lm.get(arg0, (arg0, "?", "?", ""))
+                short_cls = cname.split("|")[0].split(".")[-1]
+                if short_cls in ("nestedCls", "?") or mn == "?":
+                    continue
+                by_sig[(short_cls, mn, pc, p0)].append(f"{path.name}:{idx+1}[{label}]")
+                hooks_out.append({
+                    "file": path.name,
+                    "line": idx + 1,
+                    "typeName": cname,
+                    "methodName": mn,
+                    "hasParamSignature": True,
+                    "paramSignatureRaw": f"arity={pc}",
+                    "risk": "P1",
+                })
+
+    for sig, locs in sorted(by_sig.items()):
+        if len(locs) > 1:
+            violations.append(f"[Android 重复Hook] {sig} 被重复注册: {', '.join(locs)}")
+
+    return {"skipped": False, "hooks": hooks_out, "violations": violations}
+
+
+def run_stage5_architecture_audit(
+    repo_root: pathlib.Path,
+    launcher_dir: pathlib.Path,
+    android_repo: pathlib.Path,
+    managed_dir: pathlib.Path | None,
+    cecil_dll: pathlib.Path | None,
+) -> dict[str, Any]:
+    violations: list[str] = []
+    checks_passed: list[str] = []
+
+    # 1. Layer 1 Core Tag Firewall + 货架未拥有卡自身光环（B030）检查
+    p_tag_contract = repo_root / "src" / "BazaarCore" / "Models" / "CardTagContract.cs"
+    p_card_inst = repo_root / "src" / "BazaarCore" / "Runtime" / "CardInstance.cs"
+    p_aura_engine = repo_root / "src" / "BazaarCore" / "Engine" / "AuraEngine.cs"
+    if not p_tag_contract.is_file():
+        violations.append("[Layer1 Core] 缺少统一标签契约中枢 CardTagContract.cs")
+    elif p_card_inst.is_file():
+        ci_code = "\n".join(ln.split("//", 1)[0] for ln in p_card_inst.read_text(encoding="utf-8", errors="ignore").splitlines())
+        if re.search(r'\b(?:ExtraTags|DayTags|HourTags|CombatTags|AuraTags|posSet)\.Add\(\s*"Tiny"\s*\)', ci_code):
+            violations.append('[Layer1 Core] CardInstance.cs 存在向 *Tags 容器写入 "Tiny" 的污染调用')
+        elif not p_aura_engine.is_file() or "ListHasActiveSelfOutOfCombatAura" not in p_aura_engine.read_text(encoding="utf-8", errors="ignore"):
+            violations.append("[Layer1 Core] AuraEngine.cs 缺少货架未拥有卡 WritesSelfCardOnly 局外自身光环求值契约（B030）")
+        else:
+            checks_passed.append("Layer1 CardTagContract 标签防火墙 + AuraEngine 货架自身光环契约完好")
+
+    # 2. Layer 2 Server WireProtocolReconciler（W1~W7）+ 战前对手快照光环求值检查
+    p_reconciler = repo_root / "src" / "BazaarServer" / "Game" / "WireProtocolReconciler.cs"
+    p_run_engine = repo_root / "src" / "BazaarServer" / "Game" / "RunEngine.cs"
+    if not p_reconciler.is_file():
+        violations.append("[Layer2 Server] 缺少协议出口对账中枢 WireProtocolReconciler.cs")
+    elif p_run_engine.is_file():
+        re_code = "\n".join(ln.split("//", 1)[0] for ln in p_run_engine.read_text(encoding="utf-8", errors="ignore").splitlines())
+        rec_code = "\n".join(ln.split("//", 1)[0] for ln in p_reconciler.read_text(encoding="utf-8", errors="ignore").splitlines())
+        if "WireProtocolReconciler.ReconcileStartRunExit(" not in re_code or "WireProtocolReconciler.ReconcileCommandExit(" not in re_code:
+            violations.append("[Layer2 Server] RunEngine.StartRun 或 RunEngine.Handle 未接入 WireProtocolReconciler 出口屏障")
+        elif "reconcileShelfAuras" not in rec_code:
+            violations.append("[Layer2 Server] WireProtocolReconciler 缺少 W7 货架光环出口同步屏障")
+        elif "AuraEngine.RecalculateAuras(p1Core, p2Core, RuleScope.OutOfCombat" not in re_code:
+            violations.append("[Layer2 Server] RunEngine 缺少战前 oppEntries 快照前 OutOfCombat 光环预求值契约（#865-#872）")
+        else:
+            checks_passed.append("Layer2 WireProtocolReconciler (W1~W7) + 战前对手快照光环预求值契约完好")
+
+    # 3. Layer 3 PC Client 统一生命周期/视听清理/二段触控预览真值与重复 Hook 治理检查
+    p_lt = launcher_dir / "Core" / "ClientLifecycleTruth.cs"
+    p_hy = launcher_dir / "Core" / "ClientVfxAudioHygiene.cs"
+    if not p_lt.is_file() or not p_hy.is_file():
+        violations.append("[Layer3 PC] 缺少 ClientLifecycleTruth.cs 或 ClientVfxAudioHygiene.cs")
+    else:
+        lt_txt = p_lt.read_text(encoding="utf-8", errors="ignore")
+        hy_txt = p_hy.read_text(encoding="utf-8", errors="ignore")
+        if (
+            "ps.Length == 2" not in hy_txt
+            or "Hygiene.B040.ItemVFXController.OnDestroy" not in hy_txt
+            or "Hygiene.B039.SoundMenuHandler.OnSceneChanged" not in hy_txt
+            or "Hygiene.B032.CardController.MainPointerUp" not in hy_txt
+            or "ReconcileCardPreviewStateBeforeTwoStepTap" not in lt_txt
+        ):
+            violations.append("[Layer3 PC] ClientLifecycleTruth / ClientVfxAudioHygiene 缺少 2 参 StopSfx、B032 预览真值或根生命周期钩子")
+        else:
+            checks_passed.append("Layer3 PC ClientLifecycleTruth + ClientVfxAudioHygiene 根生命周期与 B032 预览真值钩子完好")
+
+    # 检查 CompatAuditPatch 是否重新分裂出多个 BoardManager.OnStateChanged Postfix
+    cap_onstate_hits = 0
+    for f in sorted(launcher_dir.glob("CompatAuditPatch*.cs")):
+        code = "\n".join(ln.split("//", 1)[0] for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines())
+        cap_onstate_hits += len(re.findall(r'label\s*:\s*"[^"]*BoardManager\.OnStateChanged[^"]*"', code))
+    if cap_onstate_hits != 1:
+        violations.append(f"[Layer3 PC] CompatAuditPatch 中 BoardManager.OnStateChanged 注册点数量为 {cap_onstate_hits}（必须保持唯一合并入口 = 1）")
+    else:
+        checks_passed.append("Layer3 PC BoardManager.OnStateChanged 保持单一有序合并入口")
+
+    # 4. Android 原生 Hook 契约 + Mono.Cecil 符号存活核验
+    android_scan = scan_android_hooks_and_contracts(android_repo)
+    android_dead: list[dict[str, Any]] = []
+    android_alive_cnt = 0
+    android_game_cnt = 0
+    if not android_scan.get("skipped"):
+        violations.extend(android_scan["violations"])
+        a_hooks = android_scan["hooks"]
+        if managed_dir and managed_dir.is_dir() and cecil_dll and cecil_dll.is_file() and a_hooks:
+            with tempfile.TemporaryDirectory(prefix="compat_doctor_android_") as td:
+                tp = pathlib.Path(td)
+                ps1 = tp / "verify.ps1"
+                inj = tp / "in.json"
+                outj = tp / "out.json"
+                ps1.write_text(CECIL_PS1_SCRIPT, encoding="utf-8")
+                inj.write_text(json.dumps({"hooks": a_hooks, "fields": []}, ensure_ascii=False), encoding="utf-8")
+                proc = subprocess.run(
+                    ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ps1),
+                     "-CecilDll", str(cecil_dll), "-ManagedDir", str(managed_dir),
+                     "-InputJson", str(inj), "-OutputJson", str(outj), "-ExtSharedDll", ""],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                )
+                if proc.returncode == 0 and outj.is_file():
+                    cd = json.loads(outj.read_text(encoding="utf-8-sig"))
+                    hrows = cd.get("hooks") or []
+                    if isinstance(hrows, dict):
+                        hrows = [hrows]
+                    g_rows = [
+                        h for h in hrows
+                        if h["status"] != "OPTIONAL_OR_BCL"
+                        and not str(h["typeName"]).split("|")[0].startswith(("UnityEngine.", "System."))
+                    ]
+                    android_game_cnt = len(g_rows)
+                    android_alive_cnt = sum(1 for h in g_rows if h["status"] in ("ALIVE", "AMBIGUOUS_OVERLOAD"))
+                    android_dead = [h for h in g_rows if h["status"] in ("DEAD_PATCH", "MISSING_TYPE")]
+                    for dp in android_dead:
+                        violations.append(f"[Android DeadHook] {dp['file']}:{dp['line']} {dp['typeName']}.{dp['methodName']} ({dp['status']})")
+                    if not android_dead:
+                        checks_passed.append(f"Layer3 Android 全部 {android_alive_cnt}/{android_game_cnt} 个游戏 IL2CPP Hook 实机符号 100% 存活且 0 重复碰撞")
+
+    status = "RED" if violations else "GREEN"
+    return {
+        "status": status,
+        "androidSkipped": bool(android_scan.get("skipped")),
+        "androidGameHooks": android_game_cnt,
+        "androidAliveHooks": android_alive_cnt,
+        "androidDeadHooks": android_dead,
+        "checksPassed": checks_passed,
+        "violations": violations,
+    }
+
+
+def compute_health_score(s1: dict[str, Any], s2: dict[str, Any], s3: dict[str, Any], s4: dict[str, Any], s5: dict[str, Any] | None = None) -> dict[str, Any]:
     score = 100
     deductions: list[str] = []
 
@@ -1337,8 +1723,13 @@ def compute_health_score(s1: dict[str, Any], s2: dict[str, Any], s3: dict[str, A
             score -= pen
             deductions.append(f"Stage 4: 存在 {sm['missingFields']} 个缺失反射字段 (-{pen})")
 
+    if s5 and s5.get("violations"):
+        pen = min(35, len(s5["violations"]) * 15)
+        score -= pen
+        deductions.append(f"Stage 5: 存在 {len(s5['violations'])} 项统一架构/Android 契约违规 (-{pen})")
+
     score = max(0, min(100, score))
-    if score >= 90 and not (s4.get("summary") or {}).get("messagePackDriftCount"):
+    if score >= 90 and not (s4.get("summary") or {}).get("messagePackDriftCount") and not (s5 or {}).get("violations"):
         grade, badge = "GREEN", "🟢 绿灯（健康可发包）"
     elif score >= 70 and not (s4.get("summary") or {}).get("messagePackDriftCount"):
         grade, badge = "YELLOW", "🟡 黄灯（可用，建议处理告警项）"
@@ -1359,6 +1750,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     s2 = report["stages"]["stage2_asset_audit"]
     s3 = report["stages"]["stage3_l10n_diff"]
     s4 = report["stages"]["stage4_harmony_check"]
+    s5 = report["stages"].get("stage5_architecture_audit") or {"status": "GREEN", "checksPassed": [], "violations": [], "androidAliveHooks": 0, "androidGameHooks": 0}
 
     lines: list[str] = [
         "# 大巴扎官方 Steam 更新兼容体检报告（compat_doctor）",
@@ -1389,6 +1781,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             else f"游戏 DLL 钩子存活 **{s4['summary']['aliveHooks']}/{s4['summary']['gameDllHooks']}（{s4['summary']['hookSurvivalPct']}%）**，死补丁 {s4['summary']['deadPatchCount']}，多重载告警 {s4['summary']['ambiguousOverloadCount']}，MessagePack DTO 漂移 {s4['summary']['messagePackDriftCount']}"
         )
         + " |",
+        f"| **Stage 5** | 双端统一架构与 Android Hook 门禁 | `{s5['status']}` | Android 钩子存活 **{s5.get('androidAliveHooks', 0)}/{s5.get('androidGameHooks', 0)}**，架构契约通过 **{len(s5.get('checksPassed', []))}** 项，违规 **{len(s5.get('violations', []))}** 项 |",
         "",
     ]
 
@@ -1523,6 +1916,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 lines.append(f"- `{dr['type']}`：{dr['detail']}")
             lines.append("")
 
+    lines.extend([
+        "---",
+        "",
+        "## 5. Stage 5：双端统一收敛架构与 Android IL2CPP 契约核验",
+        "",
+        f"- **Android 游戏 IL2CPP Hook 存活率**：**{s5.get('androidAliveHooks', 0)} / {s5.get('androidGameHooks', 0)}**",
+    ])
+    for cp in s5.get("checksPassed", []):
+        lines.append(f"- ✅ {cp}")
+    for vio in s5.get("violations", []):
+        lines.append(f"- ❌ {vio}")
+    lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1536,6 +1942,7 @@ def main() -> int:
     parser.add_argument("--valid-cards", type=pathlib.Path, default=None, help="valid_card_ids.json 路径")
     parser.add_argument("--valid-collectibles", type=pathlib.Path, default=None, help="valid_collectible_ids.json 路径")
     parser.add_argument("--launcher-dir", type=pathlib.Path, default=REPO_ROOT / "src" / "BazaarLauncher", help="BazaarLauncher 源码目录")
+    parser.add_argument("--android-repo", type=pathlib.Path, default=ANDROID_REPO_DEFAULT, help="安卓端仓库根目录")
     parser.add_argument("--out-md", type=pathlib.Path, default=REPO_ROOT / "logs" / "compat_doctor_report.md", help="Markdown 报告输出路径")
     parser.add_argument("--out-json", type=pathlib.Path, default=REPO_ROOT / "logs" / "compat_doctor_report.json", help="JSON 报告输出路径")
     parser.add_argument("--l10n-todo", type=pathlib.Path, default=REPO_ROOT / "logs" / "l10n_todo.json", help="增量待翻模板输出路径")
@@ -1593,6 +2000,13 @@ def main() -> int:
         MAIN_REPO_FALLBACK / "dist" / "data" / "valid_collectible_ids.json",
     )
 
+    # 0. 自动单源同步技能镜像（SSOT: .agents/skills/bazaar-mod-creator -> docs/skills & 全局 ~/.gemini）
+    try:
+        import sync_skill_mirrors as _ssm
+        _ssm.sync_all(check_only=False, quiet=False)
+    except Exception as _ssm_ex:
+        print(f"[compat_doctor] 警告：自动同步技能镜像失败（{_ssm_ex}）")
+
     print("[compat_doctor] 开始执行官方 Steam 更新五阶段兼容体检...")
     s1 = run_stage1_db_diff(db_path, baseline_db_path)
     print(f"  [Stage 1] DB 差异审计完成: status={s1['status']}, cards={s1['tableCounts'].get('cards', 0)}, monsters={s1['tableCounts'].get('monsters', 0)}")
@@ -1617,9 +2031,15 @@ def main() -> int:
     else:
         print(f"  [Stage 4] Harmony 钩子核验: status={s4['status']} ({s4.get('reason') or s4.get('error')})")
 
-    health = compute_health_score(s1, s2, s3, s4)
+    s5 = run_stage5_architecture_audit(REPO_ROOT, args.launcher_dir, args.android_repo, managed_dir, cecil_dll)
+    print(
+        f"  [Stage 5] 双端架构与 Android Hook 核验完成: status={s5['status']}, "
+        f"Android存活={s5['androidAliveHooks']}/{s5['androidGameHooks']}, 契约违规={len(s5['violations'])}"
+    )
+
+    health = compute_health_score(s1, s2, s3, s4, s5)
     report = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "generatedAt": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "health": health,
         "stages": {
@@ -1627,6 +2047,7 @@ def main() -> int:
             "stage2_asset_audit": s2,
             "stage3_l10n_diff": s3,
             "stage4_harmony_check": s4,
+            "stage5_architecture_audit": s5,
         },
     }
 

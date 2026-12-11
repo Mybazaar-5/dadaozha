@@ -366,6 +366,10 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
 
     private static bool IsInMainMenuSceneOrState(string activeScene, string appStateName)
     {
+        if (ClientLifecycleTruth.IsSceneTransitioning())
+            return false;
+        if (ClientLifecycleTruth.IsAuthoritativeMainMenu())
+            return true;
         if (!string.IsNullOrEmpty(appStateName) && appStateName.IndexOf("MainMenu", StringComparison.OrdinalIgnoreCase) >= 0)
             return true;
         if (!string.IsNullOrEmpty(activeScene) && activeScene.IndexOf("MainMenu", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -484,6 +488,9 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             orphanDestroyedCount = SweepOrphanControllersUnderOpponentAnchor(bm)
                 + SweepOrphanEncountersUnderBoardManagerRoot(bm);
 
+            // B040：同步清理 VFXManager 残留的 emitters 与 playableDirectors，防止特效反复触发后叠糊遮挡卡面
+            ClientVfxAudioHygiene.PurgeVfxManagerResiduesForReset();
+
             // ── Step 3：精准销毁 AssetLoader.assetPool 中 InRun 脏池对象（保留 _assetCache 热模板！）──
             purgedPoolCount = PurgeInRunObjectPoolPreservingAssetCache();
 
@@ -502,16 +509,71 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             RebuildInventorySection(EInventorySection.Stash);
             RebuildSocketEffectsContainer();
 
+            // B051-B (#1012)：双向对齐 Data.Run.Player.Skills 与 Data.Entities 的技能归属（修复原版 GameSimHandler 购入货架技能漏置 Owner），
+            // 并将技能重建与 BoardManager.SpawnCards 彻底解耦：开局首战前 Data.OpponentSkillPresenationManager 为空或未激活，
+            // 若走 SpawnCards(rebuildSkillPresentationsFromSnapshot: true) 会在第 1066 行抛空引用跳过 PlayerSkillPresentationManager.Initialize 导致按 F5 技能全空！
+            var playerRef = Data.Run.Player;
+            var knownPlayerSkills = new HashSet<Card>();
+            if (playerRef.Skills != null)
+            {
+                foreach (var sk in playerRef.Skills)
+                {
+                    if (sk == null) continue;
+                    if (sk.Owner == null) sk.Owner = playerRef;
+                    if (!Data.Entities.ContainsKey(sk.InstanceId))
+                        Data.Entities[sk.InstanceId] = sk;
+                    knownPlayerSkills.Add(sk);
+                }
+            }
+            if (Data.CardAndSkillLookup != null)
+            {
+                foreach (var proxy in Data.CardAndSkillLookup.GetSkillProxyRendererCollection())
+                {
+                    var pc = proxy?.Card;
+                    if (pc == null || pc.Owner == Data.Run?.Opponent) continue;
+                    if (pc.Owner == null) pc.Owner = playerRef;
+                    if (!Data.Entities.ContainsKey(pc.InstanceId))
+                        Data.Entities[pc.InstanceId] = pc;
+                    knownPlayerSkills.Add(pc);
+                }
+            }
+
             Guid? currentEncounterId = Data.CurrentEncounterId;
             var allEntities = Data.Entities.Values.Where(x => x != null).ToList();
             rebuiltEntityCount = allEntities.Count;
 
-            var cardsToDeal = allEntities
-                .Where(x => x.Owner == null && x.TemplateId != currentEncounterId)
-                .ToList();
-            var cardsToSpawn = allEntities
-                .Where(x => x.Owner != null)
-                .ToList();
+            var playerSkillsToRebuild = new List<Card>();
+            var opponentSkillsToRebuild = new List<Card>();
+            var cardsToDeal = new List<Card>();
+            var nonSkillOwnedToSpawn = new List<Card>();
+
+            foreach (var x in allEntities)
+            {
+                if (x.Type == ECardType.Skill)
+                {
+                    if (x.Owner == playerRef || knownPlayerSkills.Contains(x))
+                    {
+                        if (x.Owner == null) x.Owner = playerRef;
+                        playerSkillsToRebuild.Add(x);
+                        continue;
+                    }
+                    if (x.Owner == Data.Run?.Opponent)
+                    {
+                        opponentSkillsToRebuild.Add(x);
+                        continue;
+                    }
+                }
+
+                if (x.Owner == null)
+                {
+                    if (x.TemplateId != currentEncounterId)
+                        cardsToDeal.Add(x);
+                }
+                else
+                {
+                    nonSkillOwnedToSpawn.Add(x);
+                }
+            }
 
             if (cardsToDeal.Count > 0)
             {
@@ -524,26 +586,34 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
                     rebuildSkillPresentationsFromSnapshot: false);
             }
 
-            if (cardsToSpawn.Count > 0)
+            if (nonSkillOwnedToSpawn.Count > 0)
             {
                 await bm.SpawnCards(
-                    cardsToSpawn,
+                    nonSkillOwnedToSpawn,
                     repositionExistingCards: false,
                     playRevealAnimation: false,
                     activateAtSpawn: true,
                     allowSpawnWhileDisconnected: true,
-                    rebuildSkillPresentationsFromSnapshot: true);
+                    rebuildSkillPresentationsFromSnapshot: false);
             }
-            else
+
+            if (Data.OpponentSkillPresenationManager != null && Data.OpponentSkillPresenationManager.gameObject.activeInHierarchy)
             {
-                var emptySkills = new List<Card>();
-                if (Data.OpponentSkillPresenationManager != null)
+                await Data.OpponentSkillPresenationManager.Initialize(opponentSkillsToRebuild);
+            }
+            if (Data.PlayerSkillPresentationManager != null)
+            {
+                await Data.PlayerSkillPresentationManager.Initialize(playerSkillsToRebuild);
+                if (Data.CardAndSkillLookup != null)
                 {
-                    await Data.OpponentSkillPresenationManager.Initialize(emptySkills);
-                }
-                if (Data.PlayerSkillPresentationManager != null)
-                {
-                    await Data.PlayerSkillPresentationManager.Initialize(emptySkills);
+                    foreach (var proxy in Data.CardAndSkillLookup.GetSkillProxyRendererCollection())
+                    {
+                        if (proxy != null && proxy.gameObject != null && proxy.Card?.Owner == playerRef)
+                        {
+                            if (!proxy.gameObject.activeSelf) proxy.gameObject.SetActive(true);
+                            if (proxy.transform.localScale.sqrMagnitude < 0.001f) proxy.transform.localScale = Vector3.one;
+                        }
+                    }
                 }
             }
 
@@ -604,6 +674,8 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             _l1SuccessCount++;
             _lastCompletedUnscaled = Time.unscaledTime;
 
+            // B039：L1 刷新收尾同样确保 FMOD 音频总线未卡在静音快照状态
+            ClientVfxAudioHygiene.RestoreAudioBussesAndStopStuckSnapshots();
             string msg = $"界面已无感刷新（{sw.ElapsedMilliseconds}ms · 重建 {rebuiltEntityCount} 视图 / 清池 {purgedPoolCount} 项）";
             BazaarLauncherPlugin.Log?.LogInfo(
                 $"[VisualQuickReset][L1] 成功 source={triggerSource} ms={sw.ElapsedMilliseconds} tornDown={tornDownCount} orphans={orphanDestroyedCount} purgedPool={purgedPoolCount} rebuilt={rebuiltEntityCount} storageOpen={wasStorageOpen}");
@@ -727,6 +799,8 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
                 await pushTask;
             }
             BazaarLauncherPlugin.Log?.LogInfo("[VisualQuickReset][L2] 已直连拉起 StartRunAppState 续局");
+            // B039：延迟待新对局棋盘就绪后解除可能卡住的 FMOD LoadingScreenSnapshot / EndOfRunSnapshot 静音压制
+            _ = ClientVfxAudioHygiene.RestoreAudioBussesAfterSceneReadyAsync();
         }
         catch (Exception ex)
         {
@@ -778,6 +852,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
                     {
                         BazaarLauncherPlugin.Log?.LogInfo("[VisualQuickReset][L2] 已回到主菜单，自动调用 GameInstance.StartNewRun() 重进对局");
                         _giStartNewRunMethod.Invoke(GameInstance.Instance, null);
+                        _ = ClientVfxAudioHygiene.RestoreAudioBussesAfterSceneReadyAsync();
                     }
                     return;
                 }
@@ -821,6 +896,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
                 try { _ccIsLockedSetter?.Invoke(ctrl, new object[] { false }); } catch { }
                 try { _ccIsHoveringSetter?.Invoke(ctrl, new object[] { false }); } catch { }
                 try { ctrl.ClearSocketController(); } catch { }
+                ClientVfxAudioHygiene.StopAndDestroyControllerVfxForReset(ctrl);
 
                 if (ctrl is RewardController rewardCtrl)
                 {

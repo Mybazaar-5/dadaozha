@@ -1791,6 +1791,44 @@ internal static class CombatPatch
                 }
             }
 
+            // B043：同步核查玩家侧是否因 ReplayState.SpawnCombatCards(Player) 与退场 DespawnMessage 竞态遗留了已不在 Data.Entities 的幽灵控制器或槽位错位
+            var playerObj = run != null ? GameInspector.GetMember(run, "Player") : null;
+            if (playerObj != null)
+            {
+                var lookupForPl = GameInspector.GetDataLookup();
+                if (lookupForPl is TheBazaar.Tooltips.CardAndSkillLookup typedLookup && typedLookup.CardControllerDictionary != null)
+                {
+                    List<BazaarGameClient.Domain.Models.Cards.Card> stalePlayerCards = null;
+                    foreach (var kvp in typedLookup.CardControllerDictionary)
+                    {
+                        var c = kvp.Key;
+                        if (c == null || !ReferenceEquals(c.Owner, playerObj)) continue;
+                        if (!entities.Contains(c.InstanceId) || !ReferenceEquals(entities[c.InstanceId], c))
+                        {
+                            stalePlayerCards ??= new List<BazaarGameClient.Domain.Models.Cards.Card>(2);
+                            stalePlayerCards.Add(c);
+                        }
+                    }
+                    if (stalePlayerCards != null)
+                    {
+                        var bmPl = GameInspector.GetBoardManagerCached();
+                        foreach (var sc in stalePlayerCards)
+                        {
+                            var ctrl = typedLookup.GetCardController(sc);
+                            try { typedLookup.RemoveCardController(sc); } catch { }
+                            if (ctrl != null && ctrl.gameObject != null)
+                            {
+                                try { _bmRemoveCardFromAnimQueuesMethod?.Invoke(bmPl, new object[] { ctrl }); } catch { }
+                                try { ctrl.Cleanup(); } catch { }
+                                ctrl.gameObject.SetActive(false);
+                                UnityEngine.Object.Destroy(ctrl.gameObject);
+                            }
+                        }
+                    }
+                }
+                CompatAuditPatch.SchedulePostReplayPlayerBoardSync();
+            }
+
             if (residualCards.Count == 0) return;
 
             var bm = GameInspector.GetBoardManagerCached();

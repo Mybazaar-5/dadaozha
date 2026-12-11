@@ -41,8 +41,10 @@
 > - **8 位可游玩常规英雄**：`Vanessa`（瓦内莎）、`Dooley`（杜利）、`Pygmalien`（皮格马利翁）、`Mak`（马克）、`Karnok`（卡诺克）、`Jules`（朱尔斯）、`Stelle`（斯黛拉）、`Hero8`（第 8 位可游玩英雄）。
 > - 若希望卡牌在特定英雄商店刷出，填写该英雄名；若希望全常规英雄商店都能刷到，请明确列出全部 8 位可游玩英雄；若只想在奇物店刷出才写 `["Common"]`。
 
-## 4. 常用可见标签（`tags`）
-`Weapon`、`Tool`、`Apparel`、`Aquatic`、`Friend`、`Core`、`Tech`、`Property`、`Potion`、`Relic`、`Reagent`、`Food`、`Vehicle`、`Toy`、`Merchant`、`Dragon`、`Instrument`、`Dinosaur`、`Ray`、`Drone`、`Loot`、`Quest`
+## 4. 官方可见类型标签（`tags` · 对齐 `CardTagContract` 30 项白名单）
+`Academic`、`Apparel`、`Aquatic`、`Artist`、`Beast`、`Core`、`Cybernetic`、`Dinosaur`、`Dragon`、`Drone`、`Food`、`Friend`、`Future`、`Gamer`、`Habitat`、`Hooligan`、`Instrument`、`Lava`、`Loot`、`Map`、`Media`、`Merchant`、`Potion`、`Property`、`Ray`、`Reagent`、`Relic`、`Scrap`、`Tech`、`Tool`、`Toy`、`Vehicle`、`Weapon`（及挑战/任务辅助 `Quest`）
+
+> ⚠️ **标签/属性双轨防火墙红线**：**`Tiny`（小巧/半格）在原版 `GameData.db` 中 100% 是数值属性（写在 `attributes: { "Tiny": 1 }`），严禁写进 `tags` 或 `hiddenTags`！** 跨卡复制或导出可见标签统一由 `CardTagContract.IsOfficialVisibleCardTag` 守卫。
 
 ## 5. 常用隐藏标签（`hiddenTags`）
 `Damage`、`Shield`、`Burn`、`Poison`、`Heal`、`Regen`、`Haste`、`Slow`、`Freeze`、`Charge`、`Crit`、`Ammo`、`Economy`、`NonWeapon`、`Active`、`Passive`

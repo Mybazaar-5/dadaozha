@@ -106,6 +106,8 @@ public sealed class CardPool
     }
 
     public const string TravelAgentEncounterId = "002d8f6d-0e36-4921-89ed-3f0f28682d7b";
+    public const string TravelAgentSurpriseMeStepId = "32dd98de-811c-45bc-98ab-9e416ccefba7";
+    public const string TravelAgentBrowseAllStepId = "cb0fd755-c9d9-4e2b-9096-de13c3773d30";
     public const string JungleExpeditionTicketId = "77c8ef2d-62c8-4214-993d-648915c93e83";
     public const string CrashSiteExpeditionTicketId = "5bd0a69d-420c-4cd0-93ec-07582c688a5b";
     public const string TinyWorldExpeditionTicketId = "24dc340b-bb3d-4c9b-8715-a807c0c06a8c";
@@ -270,6 +272,7 @@ public sealed class CardPool
 
     private readonly HashSet<string> _validCardIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _zhTranslatedKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _zhOverlayCardIds = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>默认游戏模式 Id（来自 GameData.db 的 game_modes 表，实测值）。</summary>
     public Guid DefaultGameModeId { get; private set; } = Guid.Empty;
@@ -899,7 +902,8 @@ public sealed class CardPool
             {
                 ZhTranslationLoaded = true;
                 ZhTranslationLoadedFrom = candidatePath;
-                Console.WriteLine($"[CardPool] loaded {_zhTranslatedKeys.Count} zh-CN translation keys from {candidatePath}");
+                TryMergeSiblingCustomZhOverlay(candidatePath);
+                Console.WriteLine($"[CardPool] loaded {_zhTranslatedKeys.Count} zh-CN translation keys (+{_zhOverlayCardIds.Count} overlay cards) from {candidatePath}");
             }
             else
             {
@@ -913,6 +917,45 @@ public sealed class CardPool
         catch (Exception ex)
         {
             Console.WriteLine("[CardPool] failed to load zh-CN.bytes: " + ex.Message);
+        }
+    }
+
+    private void TryMergeSiblingCustomZhOverlay(string zhBytesPath)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(zhBytesPath));
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            string overlayPath = Path.Combine(dir, "custom_zh_overlay.json");
+            if (!File.Exists(overlayPath)) return;
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(overlayPath));
+            var root = doc.RootElement;
+            if (root.TryGetProperty("hashOverrides", out var hashes) && hashes.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var p in hashes.EnumerateObject())
+                {
+                    if (p.Value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(p.Value.GetString()))
+                        _zhTranslatedKeys.Add(p.Name);
+                }
+            }
+            if (root.TryGetProperty("cardOverrides", out var cards) && cards.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var p in cards.EnumerateObject())
+                {
+                    if (p.Value.ValueKind == JsonValueKind.Object
+                        && p.Value.TryGetProperty("title", out var tProp)
+                        && tProp.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(tProp.GetString()))
+                    {
+                        _zhOverlayCardIds.Add(p.Name);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("[CardPool] failed to merge sibling custom_zh_overlay.json: " + ex.Message);
         }
     }
 
@@ -940,6 +983,7 @@ public sealed class CardPool
         if (tpl == null) return false;
         if (tpl.IsCustomModCard) return true;
         if (!ZhTranslationLoaded) return true;
+        if (_zhOverlayCardIds.Contains(tpl.Id)) return true;
 
         var loc = _snap.Localization;
         if (loc is OverlayLocalizationStore ov
@@ -1497,6 +1541,13 @@ public sealed class CardPool
         if (scheduledDay <= 0) return false;
         return !(day < scheduledDay || (day == scheduledDay && hour == 0));
     }
+
+    /// <summary>
+    /// B049：判断给定 (day, hour) 是否仍存在至少一张未过期的官方探险门票（最晚一张为 Day 10 Hour 1 开放的 Tiny World）。
+    /// 一旦进入 Day 10 白昼（hour &gt;= 1）或 Day &gt;= 11（含无尽模式），所有门票均已过期，卖票商人绝不可再刷出空货架。
+    /// </summary>
+    public static bool HasAnyUnexpiredExpeditionTicket(int day, int hour)
+        => !IsExpeditionTicketExpired(TinyWorldExpeditionTicketId, day, hour);
 
     /// <summary>P0-15：返回当前英雄全部合法的 GuidOnly + IsTakeover 专属传奇单次奇遇。</summary>
     public List<CardTemplate> GetHeroTakeoverEncounters(string hero)

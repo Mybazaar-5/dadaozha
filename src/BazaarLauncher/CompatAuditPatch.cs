@@ -356,6 +356,7 @@ internal static partial class CompatAuditPatch
         EnsureSceneCleanupLifecycleHooked();
 
         int before = patcher.SucceededCount;
+        ClientVfxAudioHygiene.InstallRootLifecyclePatches(patcher);
         PatchCombatSimHandler(patcher);
         PatchVfxManager(patcher);
         PatchGameSimHandler(patcher);
@@ -428,4 +429,30 @@ internal static partial class CompatAuditPatch
         BazaarLauncherPlugin.Log?.LogInfo($"CompatAuditPatch 已安全安装 {PatchedCount} 项兼容防护");
     }
 
+    // ════════════════════════════════════════════════════════════════════════
+    //  统一架构收口委托：转发至 Core/ClientLifecycleTruth，消除跨 partial 重复实现与多处 OnStateChanged 挂载
+    // ════════════════════════════════════════════════════════════════════════
+    internal static float ComputeCarpetFittedShelfPadding(
+        float carpetLength,
+        float combinedWidth,
+        int count,
+        float desiredPadding)
+        => ClientLifecycleTruth.ComputeCarpetFittedShelfPadding(carpetLength, combinedWidth, count, desiredPadding);
+
+    internal static bool IsUnifiedPresentationBusy(
+        object bmObj,
+        bool requireOpponentCarpetReady = false,
+        bool requireRevealQueueIdle = true)
+        => ClientLifecycleTruth.IsPresentationBusy(bmObj, requireOpponentCarpetReady, requireRevealQueueIdle);
+
+    /// <summary>
+    /// 统一收口原本分散在 PedestalAndHints 与 Wave5Stability 两处的 3 个 BoardManager.OnStateChanged Postfix：
+    /// 按确定性顺序依次执行：① 状态切换缓存与祭坛呈现收尾 → ② 遭遇肖像双点守护 → ③ 选卡/手牌可见性稳态预约。
+    /// </summary>
+    private static void UnifiedBoardManagerOnStateChangedPostfix(object __instance, object obj)
+    {
+        BoardManagerOnStateChangedPostfix(__instance, obj);
+        Wave5EncounterStatePortraitOnStateChangedPostfix(obj);
+        Wave5HandVisibilityOnStateChangedPostfix(obj);
+    }
 }

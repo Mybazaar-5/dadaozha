@@ -395,11 +395,16 @@ public sealed class CardInstance
         return false;
     }
 
-    /// <summary>D1-P1-02：按生命周期层受控追加标签（同步清除同层负集并标脏）。</summary>
+    /// <summary>D1-P1-02 + CardTagContract：按生命周期层受控追加标签（拦截 Tiny 等属性状态伪标签转入属性层，严禁污染 *Tags）。</summary>
     public void AddTag(string tag, DurationTarget duration)
     {
         if (string.IsNullOrWhiteSpace(tag)) return;
         string clean = tag.Trim();
+        if (CardTagContract.IsAttributeBackedStatePseudoTag(clean))
+        {
+            ModifyAttribute("Tiny", "Set", 1, duration);
+            return;
+        }
         var (addSet, remSet) = duration switch
         {
             DurationTarget.Permanent => (ExtraTags, PermanentRemovedTags),
@@ -412,11 +417,17 @@ public sealed class CardInstance
         AttributeVersion++;
     }
 
-    /// <summary>D1-P1-02：按生命周期层受控剥离标签（可剥离模板原生/附魔/低层标签，同步清除同层正集并标脏）。</summary>
+    /// <summary>D1-P1-02 + CardTagContract：按生命周期层受控剥离标签（拦截 Tiny 转入同层属性清零）。</summary>
     public void RemoveTag(string tag, DurationTarget duration)
     {
         if (string.IsNullOrWhiteSpace(tag)) return;
         string clean = tag.Trim();
+        if (CardTagContract.IsAttributeBackedStatePseudoTag(clean))
+        {
+            ResetAttributeToZero("Tiny", duration);
+            if (duration == DurationTarget.Permanent) ExtraTags.Remove("Tiny");
+            return;
+        }
         var (addSet, remSet) = duration switch
         {
             DurationTarget.Permanent => (ExtraTags, PermanentRemovedTags),
@@ -429,21 +440,34 @@ public sealed class CardInstance
         AttributeVersion++;
     }
 
-    /// <summary>D1-P1-02：光环层追加标签。</summary>
+    /// <summary>D1-P1-02 + CardTagContract：光环层追加标签（拦截 Tiny 转入光环属性层，严禁污染 AuraTags）。</summary>
     public void ApplyAuraAddTag(string tag)
     {
         if (string.IsNullOrWhiteSpace(tag)) return;
         string clean = tag.Trim();
+        if (CardTagContract.IsAttributeBackedStatePseudoTag(clean))
+        {
+            if (AuraAdd.GetValueOrDefault("Tiny", 0) < 1)
+                ApplyAuraAttribute("Tiny", "Add", 1);
+            return;
+        }
         AuraRemovedTags.Remove(clean);
         AuraTags.Add(clean);
         AttributeVersion++;
     }
 
-    /// <summary>D1-P1-02：光环层剥离标签。</summary>
+    /// <summary>D1-P1-02 + CardTagContract：光环层剥离标签。</summary>
     public void ApplyAuraRemoveTag(string tag)
     {
         if (string.IsNullOrWhiteSpace(tag)) return;
         string clean = tag.Trim();
+        if (CardTagContract.IsAttributeBackedStatePseudoTag(clean))
+        {
+            AuraAdd.Remove("Tiny");
+            AuraTags.Remove("Tiny");
+            AttributeVersion++;
+            return;
+        }
         AuraTags.Remove(clean);
         AuraRemovedTags.Add(clean);
         AttributeVersion++;
@@ -554,6 +578,19 @@ public sealed class CardInstance
             resolved.Add("Tiny");
 
         return resolved;
+    }
+
+    /// <summary>
+    /// 统一标签边界中枢：仅返回属于官方可见类型枚举（ECardTag）的有效标签，
+    /// 自动剔除 Tiny 等内部状态衍生标签，供跨卡继承/复制/剥离标签（如 Hunter's Pack / AddTagsBySource）统一调用。
+    /// </summary>
+    public IEnumerable<string> GetOfficialVisibleTags()
+    {
+        foreach (var tag in GetAllTags())
+        {
+            if (CardTagContract.IsOfficialVisibleCardTag(tag))
+                yield return tag;
+        }
     }
 
     /// <summary>返回包含模板、附魔与动态生效能力衍生的全部隐藏标签。</summary>
@@ -824,6 +861,25 @@ public sealed class CardInstance
             if (string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)) Enchantment = null;
         }
 
+        // B050 源头防火墙：真实原版非 Mod 物品模板若未在 Template.Enchantments 中定义该附魔（如草叉无 Shiny/Radiant），
+        // 直接拦截非法附魔挂载，彻底阻断“服务端赋予合成效果而客户端无对应附魔词条/标题”的双端分裂；合法键统一归一为标准大小写。
+        if (!string.IsNullOrEmpty(enchantment)
+            && !Data.GameDataRepository.IsSyntheticTestTemplate(Template)
+            && !Template.IsCustomModCard
+            && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Template.Enchantments == null || Template.Enchantments.Count == 0)
+                return;
+            if (!Template.Enchantments.ContainsKey(enchantment))
+            {
+                string? canonicalKey = Template.Enchantments.Keys.FirstOrDefault(
+                    k => string.Equals(k, enchantment, StringComparison.OrdinalIgnoreCase));
+                if (canonicalKey == null)
+                    return;
+                enchantment = canonicalKey;
+            }
+        }
+
         var prevNativeOutputs = CaptureNativeOutputAttributes();
         switch (duration)
         {
@@ -837,7 +893,7 @@ public sealed class CardInstance
                 break;
             case DurationTarget.Hour:
                 HourEnchantment = enchantment;
-                Enchantment = HourEnchantment;
+                Enchantment = HourEnchantment ?? DayEnchantment ?? PermanentEnchantment;
                 break;
             default:
                 Enchantment = enchantment;
@@ -1887,7 +1943,7 @@ public sealed class CardInstance
         }
 
         if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
-            SyncTinyTag(target, target == DurationTarget.Combat ? CombatAdd : addDict);
+            PruneLegacyTinyPseudoTagIfNonPositive(target, target == DurationTarget.Combat ? CombatAdd : addDict);
 
         if (attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase))
         {
@@ -1938,7 +1994,7 @@ public sealed class CardInstance
         _activeTimedCombatModifiers.Add(new TimedAttributeModifier(tokenId, attr, effectiveOp, value));
         RecomputeCombatAttributeFromBaseline(attr);
         if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
-            SyncTinyTag(DurationTarget.Combat, CombatAdd);
+            PruneLegacyTinyPseudoTagIfNonPositive(DurationTarget.Combat, CombatAdd);
 
         if (attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase))
             CurrentAmmo = Math.Clamp(CurrentAmmo, 0, EffectiveAmmoMax);
@@ -1961,7 +2017,7 @@ public sealed class CardInstance
         AttributeVersion++;
         RecomputeCombatAttributeFromBaseline(attr);
         if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
-            SyncTinyTag(DurationTarget.Combat, CombatAdd);
+            PruneLegacyTinyPseudoTagIfNonPositive(DurationTarget.Combat, CombatAdd);
 
         if (attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase))
             CurrentAmmo = Math.Clamp(CurrentAmmo, 0, EffectiveAmmoMax);
@@ -2099,14 +2155,14 @@ public sealed class CardInstance
 
         if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
         {
-            var syncAddDict = target switch
+            var addDict = target switch
             {
                 DurationTarget.Permanent => PermanentAdd,
                 DurationTarget.Day => DayAdd,
                 DurationTarget.Hour => HourAdd,
                 _ => CombatAdd
             };
-            SyncTinyTag(target, syncAddDict);
+            PruneLegacyTinyPseudoTagIfNonPositive(target, addDict);
         }
 
         if (attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase))
@@ -2118,25 +2174,21 @@ public sealed class CardInstance
         }
     }
 
-    private void SyncTinyTag(DurationTarget target, Dictionary<string, double> addDict)
+    /// <summary>
+    /// CardTagContract：Tiny 由属性层单一承载，绝不向 ExtraTags/DayTags/HourTags/CombatTags 反向写入 "Tiny"；
+    /// 仅当同层属性值归零/非正时清理可能由历史旧快照遗留的显式 "Tiny" 伪标签。
+    /// </summary>
+    private void PruneLegacyTinyPseudoTagIfNonPositive(DurationTarget target, Dictionary<string, double> addDict)
     {
-        bool isPositive = addDict.GetValueOrDefault("Tiny", 0) > 0;
-        var (posSet, negSet) = target switch
+        if (addDict.GetValueOrDefault("Tiny", 0) > 0) return;
+        var legacyPosSet = target switch
         {
-            DurationTarget.Permanent => (ExtraTags, PermanentRemovedTags),
-            DurationTarget.Day => (DayTags, DayRemovedTags),
-            DurationTarget.Hour => (HourTags, HourRemovedTags),
-            _ => (CombatTags, CombatRemovedTags)
+            DurationTarget.Permanent => ExtraTags,
+            DurationTarget.Day => DayTags,
+            DurationTarget.Hour => HourTags,
+            _ => CombatTags
         };
-        if (isPositive)
-        {
-            negSet.Remove("Tiny");
-            posSet.Add("Tiny");
-        }
-        else
-        {
-            posSet.Remove("Tiny");
-        }
+        legacyPosSet.Remove("Tiny");
     }
 
     public void ApplyAuraAttribute(string attr, string operation, double value)
@@ -2162,10 +2214,9 @@ public sealed class CardInstance
                 break;
         }
 
-        if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
+        if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase) && AuraAdd.GetValueOrDefault("Tiny", 0) <= 0)
         {
-            if (AuraAdd.GetValueOrDefault("Tiny", 0) > 0) ApplyAuraAddTag("Tiny");
-            else AuraTags.Remove("Tiny");
+            AuraTags.Remove("Tiny");
         }
     }
 
@@ -2656,7 +2707,7 @@ public sealed class CardInstance
         foreach (var (k, v) in original.PermanentAdd) PermanentAdd[k] = v;
         foreach (var (k, v) in original.PermanentMult) PermanentMult[k] = v;
         foreach (var (k, v) in original.PermanentAdditiveMult) PermanentAdditiveMult[k] = v;
-        foreach (var t in original.ExtraTags) ExtraTags.Add(t);
+        foreach (var t in original.ExtraTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) ExtraTags.Add(t); }
         foreach (var t in original.PermanentRemovedTags) PermanentRemovedTags.Add(t);
 
         if (copyDay)
@@ -2664,7 +2715,7 @@ public sealed class CardInstance
             foreach (var (k, v) in original.DayAdd) DayAdd[k] = v;
             foreach (var (k, v) in original.DayMult) DayMult[k] = v;
             foreach (var (k, v) in original.DayAdditiveMult) DayAdditiveMult[k] = v;
-            foreach (var t in original.DayTags) DayTags.Add(t);
+            foreach (var t in original.DayTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) DayTags.Add(t); }
             foreach (var t in original.DayRemovedTags) DayRemovedTags.Add(t);
         }
         if (copyHour)
@@ -2672,7 +2723,7 @@ public sealed class CardInstance
             foreach (var (k, v) in original.HourAdd) HourAdd[k] = v;
             foreach (var (k, v) in original.HourMult) HourMult[k] = v;
             foreach (var (k, v) in original.HourAdditiveMult) HourAdditiveMult[k] = v;
-            foreach (var t in original.HourTags) HourTags.Add(t);
+            foreach (var t in original.HourTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) HourTags.Add(t); }
             foreach (var t in original.HourRemovedTags) HourRemovedTags.Add(t);
         }
         if (copyCombat)
@@ -2681,7 +2732,7 @@ public sealed class CardInstance
             foreach (var (k, v) in original.CombatMult) CombatMult[k] = v;
             foreach (var (k, v) in original.CombatAdditiveMult) CombatAdditiveMult[k] = v;
             foreach (var (k, v) in original.CombatZeroMultCount) CombatZeroMultCount[k] = v;
-            foreach (var t in original.CombatTags) CombatTags.Add(t);
+            foreach (var t in original.CombatTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) CombatTags.Add(t); }
             foreach (var t in original.CombatRemovedTags) CombatRemovedTags.Add(t);
         }
 
@@ -2941,9 +2992,11 @@ public sealed class CardInstance
         MergeMult(HourMult, consumed.HourMult);
         MergeAdd(HourAdditiveMult, consumed.HourAdditiveMult);
 
-        foreach (var t in consumed.ExtraTags) { PermanentRemovedTags.Remove(t); ExtraTags.Add(t); }
-        foreach (var t in consumed.DayTags) { DayRemovedTags.Remove(t); DayTags.Add(t); }
-        foreach (var t in consumed.HourTags) { HourRemovedTags.Remove(t); HourTags.Add(t); }
+        if (consumed.ExtraTags.Contains("Tiny") && consumed.PermanentAdd.GetValueOrDefault("Tiny", 0) <= 0)
+            PermanentAdd["Tiny"] = Math.Max(PermanentAdd.GetValueOrDefault("Tiny", 0), 1.0);
+        foreach (var t in consumed.ExtraTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) { PermanentRemovedTags.Remove(t); ExtraTags.Add(t); } }
+        foreach (var t in consumed.DayTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) { DayRemovedTags.Remove(t); DayTags.Add(t); } }
+        foreach (var t in consumed.HourTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) { HourRemovedTags.Remove(t); HourTags.Add(t); } }
 
         RebuildTierAndEnchantmentData();
         PruneOrphanedOutputAttributes(prunePermanent: true, pruneDay: true, pruneHour: true, pruneCombat: false);
@@ -3033,7 +3086,10 @@ public sealed class CardInstance
             foreach (var c in CompletedQuests) copy.CompletedQuests.Add(c);
         copy.WasTransformed = WasTransformed;
 
+        bool hadRuntimeTiny = BaseAttributes.TryGetValue("Tiny", out var runtimeTinyVal) && runtimeTinyVal > 0;
         copy.RebuildTierAndEnchantmentData();
+        if (hadRuntimeTiny && (!copy.BaseAttributes.TryGetValue("Tiny", out var rebuiltTiny) || rebuiltTiny <= 0))
+            copy.BaseAttributes["Tiny"] = runtimeTinyVal;
         copy.RefillAmmoToMax();
         return copy;
     }

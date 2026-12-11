@@ -291,6 +291,8 @@ public sealed class CombatTemporaryTransformRecord
     public string OriginalSection { get; init; } = "Hand";
     public int OriginalSlot { get; init; }
     public List<string> TransformedInstanceIds { get; init; } = new();
+    /// <summary>B048：临时变形还原前保留的产物卡牌快照，供 CombatSimConverter 精确解析 Tiny 占格与产物属性。</summary>
+    public List<CardInstance> ProductSnapshots { get; init; } = new();
 }
 
 /// <summary>

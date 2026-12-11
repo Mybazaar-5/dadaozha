@@ -867,11 +867,26 @@ public sealed class StandaloneServerHost : IDisposable
         bool usingNonPtrGameDataFallback = false;
         string? selectedGameDataSource = null;
 
+        const long HealthyBundledGameDataMinBytes = 30L * 1024L * 1024L;
+        bool hasHealthyBundledDb = TryGetFileLength(targetDbPath, out long existingBundledDbLen)
+            && existingBundledDbLen >= HealthyBundledGameDataMinBytes;
+        bool preservedBundledDbOverOlderCache = false;
+
         if (!string.IsNullOrWhiteSpace(foundDb))
         {
             selectedGameDataSource = foundDb;
             usingNonPtrGameDataFallback = !string.Equals(foundDb, ptrCacheDbPath, StringComparison.OrdinalIgnoreCase);
-            if (NeedsFileSync(foundDb, targetDbPath))
+            if (hasHealthyBundledDb
+                && TryGetFileLength(foundDb, out long candidateDbLen)
+                && candidateDbLen < existingBundledDbLen)
+            {
+                // B047：发布包已内置更新版 GameData.db（如 1.0.13269 ~45.17MB），严禁被玩家本机 LocalLow 旧版 Steam 缓存（如 1.0.13122-ptr）反向降级覆写
+                preservedBundledDbOverOlderCache = true;
+                selectedGameDataSource = targetDbPath;
+                usingNonPtrGameDataFallback = false;
+                log?.Invoke($"[内置数据] 检测到内置 GameData.db（{existingBundledDbLen:N0} 字节）新于本机缓存 {foundDb}（{candidateDbLen:N0} 字节），已优先保全内置版本并准备同步至客户端缓存包。");
+            }
+            else if (NeedsFileSync(foundDb, targetDbPath))
             {
                 CopyFileAtomically(foundDb, targetDbPath);
                 extractedDb = true;
@@ -882,7 +897,15 @@ public sealed class StandaloneServerHost : IDisposable
         {
             selectedGameDataSource = foundZip;
             usingNonPtrGameDataFallback = !string.Equals(foundZip, ptrCacheZipPath, StringComparison.OrdinalIgnoreCase);
-            if (NeedsZipEntryExtract(foundZip, "GameData.db", targetDbPath))
+            long zipEntryDbLen = TryGetZipEntryLength(foundZip, "GameData.db");
+            if (hasHealthyBundledDb && zipEntryDbLen > 0 && zipEntryDbLen < existingBundledDbLen)
+            {
+                preservedBundledDbOverOlderCache = true;
+                selectedGameDataSource = targetDbPath;
+                usingNonPtrGameDataFallback = false;
+                log?.Invoke($"[内置数据] 检测到内置 GameData.db（{existingBundledDbLen:N0} 字节）新于本机压缩缓存 {foundZip}（{zipEntryDbLen:N0} 字节），已优先保全内置版本。");
+            }
+            else if (NeedsZipEntryExtract(foundZip, "GameData.db", targetDbPath))
             {
                 if (!TryExtractGameDataDbFromZip(foundZip, targetDbPath))
                 {
@@ -903,7 +926,13 @@ public sealed class StandaloneServerHost : IDisposable
             return new VanillaAssetProvisionResult(false, copiedDlls, false, false, 0, err);
         }
 
-        if (!string.IsNullOrWhiteSpace(foundZip))
+        // B047：确保服务端对外分发的 data\GameData.db.zip 始终与权威 targetDbPath 字节长度严格一致，
+        // 严禁把旧版 ptr\cache\GameData.db.zip 拷入 data\ 导致客户端 DataDownloader 启动时又把旧库下回本机！
+        bool targetDbReady = TryGetFileLength(targetDbPath, out long finalTargetDbLen) && finalTargetDbLen > 0;
+        if (!preservedBundledDbOverOlderCache
+            && !string.IsNullOrWhiteSpace(foundZip)
+            && targetDbReady
+            && TryGetZipEntryLength(foundZip, "GameData.db") == finalTargetDbLen)
         {
             if (NeedsFileSync(foundZip, targetZipPath))
             {
@@ -911,7 +940,7 @@ public sealed class StandaloneServerHost : IDisposable
                 copiedZip = true;
             }
         }
-        else if (IsNonEmptyFile(targetDbPath) && (!IsNonEmptyFile(targetZipPath) || extractedDb))
+        else if (targetDbReady && (!IsNonEmptyFile(targetZipPath) || extractedDb || TryGetZipEntryLength(targetZipPath, "GameData.db") != finalTargetDbLen))
         {
             try
             {
@@ -1157,6 +1186,23 @@ public sealed class StandaloneServerHost : IDisposable
         catch
         {
             return !IsNonEmptyFile(dstPath);
+        }
+    }
+
+    private static long TryGetZipEntryLength(string zipPath, string entryFileName)
+    {
+        try
+        {
+            if (!IsNonEmptyFile(zipPath)) return -1;
+            using var archive = ZipFile.OpenRead(zipPath);
+            ZipArchiveEntry? entry = archive.Entries.FirstOrDefault(e =>
+                string.Equals(Path.GetFileName(e.FullName.Replace('\\', '/')), entryFileName, StringComparison.OrdinalIgnoreCase) &&
+                e.Length > 0);
+            return entry?.Length ?? -1;
+        }
+        catch
+        {
+            return -1;
         }
     }
 

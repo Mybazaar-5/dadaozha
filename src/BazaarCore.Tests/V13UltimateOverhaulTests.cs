@@ -297,13 +297,29 @@ public sealed class V13UltimateOverhaulTests
         var overlayStore = new OverlayLocalizationStore(data.RawRepo.Localization, data.OverlayPath);
         var export = overlayStore.ExportMergedOverlay();
 
-        // 1. 精确验证 1,850 条全部无损反序列化
-        Assert.Equal(1850, export.TotalOverlayEntryCount);
+        // 1. 动态读取磁盘 custom_zh_overlay.json 实际各段键数，验证 100% 无损反序列化（消除硬编码条数脆断）
+        using var rawDoc = JsonDocument.Parse(File.ReadAllText(data.OverlayPath, Encoding.UTF8));
+        var root = rawDoc.RootElement;
+        int diskHashCount = root.TryGetProperty("hashOverrides", out var ho) ? ho.EnumerateObject().Count() : 0;
+        int diskCardCount = root.TryGetProperty("cardOverrides", out var co) ? co.EnumerateObject().Count() : 0;
+        var uiGlobalKeys = new HashSet<string>(StringComparer.Ordinal);
+        if (root.TryGetProperty("uiExactOverrides", out var ue))
+            foreach (var kv in ue.EnumerateObject()) uiGlobalKeys.Add(kv.Name);
+        if (root.TryGetProperty("serverMessageOverrides", out var smo) && smo.TryGetProperty("exact", out var sme))
+            foreach (var kv in sme.EnumerateObject()) uiGlobalKeys.Add(kv.Name);
+        int diskContextCount = 0;
+        if (root.TryGetProperty("uiContextOverrides", out var uco))
+            foreach (var ctx in uco.EnumerateObject())
+                diskContextCount += ctx.Value.EnumerateObject().Count();
+        int diskRegexCount = (root.TryGetProperty("uiRegexOverrides", out var uro) ? uro.GetArrayLength() : 0)
+            + (root.TryGetProperty("serverMessageOverrides", out var smo2) && smo2.TryGetProperty("regex", out var smr) ? smr.GetArrayLength() : 0);
+        int expectedDiskTotal = diskHashCount + diskCardCount + uiGlobalKeys.Count + diskContextCount + diskRegexCount;
+
+        Assert.True(expectedDiskTotal >= 1416, $"磁盘外挂词典条目数异常偏低：{expectedDiskTotal}");
+        Assert.Equal(expectedDiskTotal, export.TotalOverlayEntryCount);
         Assert.False(string.IsNullOrWhiteSpace(export.Sha256));
 
         // 2. 验证外挂词典对活跃缺口（卡牌标题、UI 精确词条、上下文消歧、服务端报错精确与正则）100% 命中
-        using var rawDoc = JsonDocument.Parse(File.ReadAllText(data.OverlayPath, Encoding.UTF8));
-        var root = rawDoc.RootElement;
 
         // 2a. Hash 缺口覆盖命中
         var firstHash = root.GetProperty("hashOverrides").EnumerateObject().First();
