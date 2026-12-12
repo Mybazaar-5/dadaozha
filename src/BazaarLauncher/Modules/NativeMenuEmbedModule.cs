@@ -226,7 +226,6 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             new NativePlaymodeOptionDescriptor { Id = "classic", Title = "经典官方", Subtitle = "1:1 原版平衡", ModeId = "Standard", PresetId = "PureOfficial", Order = 10 },
             new NativePlaymodeOptionDescriptor { Id = "enhanced", Title = "爽玩增强", Subtitle = "高资源快成型", ModeId = "Standard", PresetId = "EnhancedFun", Order = 20 },
             new NativePlaymodeOptionDescriptor { Id = "extreme", Title = "极限肉鸽", Subtitle = "高压高回报2.0x积分", ModeId = "Standard", PresetId = "ExtremeRoguelike", Order = 25 },
-            new NativePlaymodeOptionDescriptor { Id = "endless_tower", Title = "无尽爬塔", Subtitle = "突破10胜冲99层", ModeId = "EndlessTower", PresetId = "PureOfficial", Order = 30 },
             new NativePlaymodeOptionDescriptor { Id = "cross_hero", Title = "跨职业大乱斗", Subtitle = "全英雄跨界混池", ModeId = "CrossHeroMayhem", PresetId = "PureOfficial", Order = 40 },
             new NativePlaymodeOptionDescriptor { Id = "daily_challenge", Title = "每日挑战", Subtitle = "全服同种子冲榜", ModeId = "DailyChallenge", PresetId = "PureOfficial", Order = 50 },
             new NativePlaymodeOptionDescriptor { Id = "mutator_challenge", Title = "肉鸽词条", Subtitle = "自由叠加多条突变词条", ModeId = "MutatorChallenge", PresetId = "PureOfficial", Order = 55 },
@@ -235,7 +234,7 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             new NativePlaymodeOptionDescriptor { Id = "random_size", Title = "随机尺寸", Subtitle = "物品1~3格尺寸随机洗牌", ModeId = "RandomSize", PresetId = "PureOfficial", Order = 582 },
             new NativePlaymodeOptionDescriptor { Id = "all_mini", Title = "全员迷你", Subtitle = "全物品迷你化高密度棋盘", ModeId = "AllMini", PresetId = "PureOfficial", Order = 583 },
             new NativePlaymodeOptionDescriptor { Id = "multi_enchant", Title = "多重附魔", Subtitle = "同种去重无上限附魔共存", ModeId = "MultiEnchant", PresetId = "PureOfficial", Order = 584 },
-            new NativePlaymodeOptionDescriptor { Id = "boss_rush", Title = "Boss 车轮战", Subtitle = "10波传奇连战", ModeId = "BossRush", PresetId = "PureOfficial", Order = 60 },
+            new NativePlaymodeOptionDescriptor { Id = "boss_rush", Title = "Boss 车轮战", Subtitle = "50波传奇连战", ModeId = "BossRush", PresetId = "PureOfficial", Order = 60 },
             new NativePlaymodeOptionDescriptor { Id = "sandbox", Title = "沙盒实验室", Subtitle = "无限刷新自由测", ModeId = "SandboxLab", PresetId = "PureOfficial", Order = 70 },
         };
 
@@ -341,13 +340,17 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
 
     private static string MapRulesToQuickModeId(string modeId, string presetId)
     {
-        if (string.Equals(modeId, "EndlessTower", StringComparison.OrdinalIgnoreCase)) return "endless_tower";
+        if (string.Equals(modeId, "EndlessTower", StringComparison.OrdinalIgnoreCase)) return "classic";
         if (string.Equals(modeId, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)) return "cross_hero";
         if (string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)) return "daily_challenge";
         if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "mutator_challenge";
         if (string.Equals(modeId, "HextechAugments", StringComparison.OrdinalIgnoreCase)
             || string.Equals(modeId, "hextech", StringComparison.OrdinalIgnoreCase)
             || string.Equals(modeId, "hextech_augments", StringComparison.OrdinalIgnoreCase)) return "hextech_augments";
+        if (string.Equals(modeId, "RandomTags", StringComparison.OrdinalIgnoreCase)) return "random_tags";
+        if (string.Equals(modeId, "RandomSize", StringComparison.OrdinalIgnoreCase)) return "random_size";
+        if (string.Equals(modeId, "AllMini", StringComparison.OrdinalIgnoreCase)) return "all_mini";
+        if (string.Equals(modeId, "MultiEnchant", StringComparison.OrdinalIgnoreCase)) return "multi_enchant";
         if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "boss_rush";
         if (string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)) return "sandbox";
         if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "extreme";

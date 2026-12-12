@@ -2321,7 +2321,6 @@ internal sealed partial class CustomGameplayUI
             ("经典官方", "PureOfficial", "Standard"),
             ("爽玩增强", "EnhancedFun", "Standard"),
             ("极限肉鸽", "ExtremeRoguelike", "Standard"),
-            ("无尽爬塔", "PureOfficial", "EndlessTower"),
             ("跨职业大乱斗", "PureOfficial", "CrossHeroMayhem"),
             ("每日挑战", "PureOfficial", "DailyChallenge"),
             ("肉鸽词条", "PureOfficial", "MutatorChallenge"),
@@ -5091,12 +5090,11 @@ internal sealed partial class CustomGameplayUI
     {
         if (w?.DailyRecipeCardGo == null) return false;
         var info = _catalog?.DailyChallengeInfo;
-        bool shouldShow = info != null && !w.IsTournament;
+        bool isDailySelected = string.Equals(rules?.SpecialModeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase);
+        bool shouldShow = info != null && !w.IsTournament && isDailySelected;
         bool changed = w.DailyRecipeCardGo.activeSelf != shouldShow;
         if (changed) w.DailyRecipeCardGo.SetActive(shouldShow);
         if (!shouldShow) return changed;
-
-        bool isDailySelected = string.Equals(rules?.SpecialModeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase);
         if (w.DailyRecipeCardBg != null)
         {
             w.DailyRecipeCardBg.color = isDailySelected ? NativeUguiFactory.ColAmberBg : NativeUguiFactory.ColSubCardBg;
