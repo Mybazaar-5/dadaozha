@@ -175,7 +175,9 @@ internal static class ClientVfxAudioHygiene
                 label: "Hygiene.B039.SoundMenuHandler.OnSceneChanged");
         }
 
-        // 5. B032 触控/移动端二段点击预览-确认状态真值对齐（防止 _cardState=1 但 Tooltip 未展示时二点盲买）
+        // 5. B032 触控/移动端二段点击预览-确认状态真值对齐（仅挂 Prefix，严禁挂同步 Postfix：
+        //    原版 TooltipParentComponent.ShowCardTooltipController 为 async void，首点 Select() 当帧 IsAlreadyBeingDisplayed() 恒为 false，
+        //    若在 Postfix 同步回退 _cardState=0 会导致所有事件/升级选项首点亮一下即被清零、永远无法进入二点确认）
         var ccType = typeof(CardController);
         var mainPtrUp = ccType.GetMethod("MainPointerUp", declaredInst, null, new[] { typeof(UnityEngine.EventSystems.PointerEventData) }, null);
         if (mainPtrUp != null)
@@ -183,7 +185,6 @@ internal static class ClientVfxAudioHygiene
             patcher.TryPatchMethod(
                 mainPtrUp,
                 prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardControllerTwoStepTapPrefix)),
-                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardControllerTwoStepTapPostfix)),
                 optional: true,
                 label: "Hygiene.B032.CardController.MainPointerUp");
         }
@@ -193,7 +194,6 @@ internal static class ClientVfxAudioHygiene
             patcher.TryPatchMethod(
                 passThroughTap,
                 prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardControllerTwoStepTapPrefix)),
-                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardControllerTwoStepTapPostfix)),
                 optional: true,
                 label: "Hygiene.B032.CardController.ResolveMobilePassThroughTap");
         }
@@ -201,9 +201,6 @@ internal static class ClientVfxAudioHygiene
 
     private static void CardControllerTwoStepTapPrefix(CardController __instance)
         => ClientLifecycleTruth.ReconcileCardPreviewStateBeforeTwoStepTap(__instance);
-
-    private static void CardControllerTwoStepTapPostfix(CardController __instance)
-        => ClientLifecycleTruth.ReconcileCardPreviewStateAfterTwoStepTap(__instance);
 
     private static void ItemVfxOnDestroyShadowedBasePostfix(object __instance)
     {

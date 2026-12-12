@@ -347,7 +347,12 @@ public sealed class ArchitectureConvergenceContractTests
 
         string ltSrc = StripSingleLineComments(File.ReadAllText(ltPath));
         Assert.Contains("ReconcileCardPreviewStateBeforeTwoStepTap", ltSrc, StringComparison.Ordinal);
+        Assert.Contains("_pvpOpponentTooltipData", ltSrc, StringComparison.Ordinal);
         Assert.Contains("Hygiene.B032.CardController.MainPointerUp", hySrc, StringComparison.Ordinal);
+        // 防回归铁律：ShowCardTooltipController 为 async void 且二段轻触依赖原版 _cardState，严禁在 MainPointerUp / ResolveMobilePassThroughTap 同步 Prefix/Postfix 清零 _cardState
+        Assert.DoesNotContain("CardControllerTwoStepTapPostfix", hySrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("ReconcileCardPreviewStateAfterTwoStepTap", ltSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("WriteCardControllerState(cardController, 0)", ltSrc, StringComparison.Ordinal);
 
         // 5. 若同盘存在兄弟仓 thebazaar-android，同步校验 Android 原生架构红线（含 #855-#857 Singleton<T>.Instance 静态字段门禁与 B032 对称锚点）
         string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
@@ -356,9 +361,11 @@ public sealed class ArchitectureConvergenceContractTests
             string vrPath = Path.Combine(androidNativeDir, "bazaar_visual_reset.hpp");
             string bridgePath = Path.Combine(androidNativeDir, "bazaar_mod_bridge.cpp");
             string compatPath = Path.Combine(androidNativeDir, "bazaar_compat_patches.hpp");
+            string perfPath = Path.Combine(androidNativeDir, "bazaar_mobile_perf.hpp");
             Assert.True(File.Exists(vrPath));
             Assert.True(File.Exists(bridgePath));
             Assert.True(File.Exists(compatPath));
+            Assert.True(File.Exists(perfPath));
 
             string vrSrc = StripSingleLineComments(File.ReadAllText(vrPath));
             Assert.Contains("Hygiene.B040.ItemVFXController.OnDestroy", vrSrc, StringComparison.Ordinal);
@@ -371,6 +378,16 @@ public sealed class ArchitectureConvergenceContractTests
 
             string compatSrc = StripSingleLineComments(File.ReadAllText(compatPath));
             Assert.Contains("ReconcileCardControllerPreviewStateBeforeTapAndroid", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("_pvpOpponentTooltipData", compatSrc, StringComparison.Ordinal);
+            // 防回归铁律（#1445-#1446）：TooltipParentComponent._cardTooltipsBlocked 为 static bool，严禁按实例字段读写（会覆盖对象 klass vtable 引发 SIGSEGV）
+            Assert.Contains("field_static_get_value(g_fTooltipParentCardTooltipsBlocked", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("field_static_set_value(g_fTooltipParentCardTooltipsBlocked", compatSrc, StringComparison.Ordinal);
+            Assert.DoesNotContain("ReadBoolField(tp, g_fTooltipParentCardTooltipsBlocked", compatSrc, StringComparison.Ordinal);
+            Assert.DoesNotContain("WriteBoolField(tp, g_fTooltipParentCardTooltipsBlocked", compatSrc, StringComparison.Ordinal);
+            // 防回归铁律：严禁在 MainPointerUp / ResolveMobilePassThroughTap 同步 Prefix 清零 _cardState（否则二段点选永久死循环 0->1->0->1）
+            Assert.DoesNotContain("WriteIntField(self, g_fCardControllerCardState, 0)", compatSrc, StringComparison.Ordinal);
+            string perfSrc = StripSingleLineComments(File.ReadAllText(perfPath));
+            Assert.DoesNotContain("SyncCardControllerStateOnPointerExitAndroid", perfSrc, StringComparison.Ordinal);
 
             // 严禁在 bazaar_mod_bridge.cpp (BindSingletonAccessor) 之外的任何头文件裸调 FindPropGetterInHierarchy(..., "Instance")
             var rawInstancePropRegex = new Regex(@"FindPropGetterInHierarchy\s*\([^,]+,\s*""Instance""\s*\)");

@@ -1437,7 +1437,7 @@ public static partial class VanillaRuntimeHotpathPatches
 
         PatchMethodSafe(
             AccessTools.Method(typeof(CardController), "OnDisable", Type.EmptyTypes),
-            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(CardUnregisterTooltipWaiterPostfix)),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(CardOnDisableCleanupPostfix)),
             label: "Leak.CardController.OnDisable");
 
         // 非泛型 sealed Events.Event.RemoveAllListeners（冷路径）保活重注册
@@ -1496,8 +1496,18 @@ public static partial class VanillaRuntimeHotpathPatches
     {
         if (__instance != null)
         {
+            // 原版 OnPointerExit 刻意保留 _cardState 交由 CheckForDeselect 判外部点击归零，
+            // 严禁在触控抬手触发的 OnPointerExit 路径清零 _cardState（否则首点抬手即失选、永远点不进事件/升级选项）。
             s_tooltipUnblockedWaiters.Remove(__instance);
-            BazaarLauncher.Core.ClientLifecycleTruth.ReconcileCardPreviewStateOnExitOrDisable(__instance);
+        }
+    }
+
+    private static void CardOnDisableCleanupPostfix(CardController __instance)
+    {
+        if (__instance != null)
+        {
+            s_tooltipUnblockedWaiters.Remove(__instance);
+            BazaarLauncher.Core.ClientLifecycleTruth.ReconcileCardPreviewStateOnExitOrDisable(__instance, forceReset: true);
         }
     }
 

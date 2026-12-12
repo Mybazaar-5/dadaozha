@@ -27,6 +27,8 @@ internal static class ClientLifecycleTruth
     private static MethodInfo _ccIsAlreadyDisplayedMethod;
     private static MethodInfo _ccHoveredTooltipLockedMethod;
     private static MethodInfo _ccGetTooltipDataMethod;
+    private static FieldInfo _ccPvpTooltipDataField;
+    private static PropertyInfo _ccCardTooltipControllerProp;
     private static FieldInfo _tpCardTooltipsBlockedField;
     private static PropertyInfo _sotIsTransitioningProp;
 
@@ -48,6 +50,8 @@ internal static class ClientLifecycleTruth
             _ccIsAlreadyDisplayedMethod = ccType.GetMethod("IsAlreadyBeingDisplayed", anyInst, null, Type.EmptyTypes, null);
             _ccHoveredTooltipLockedMethod = ccType.GetMethod("HoveredTooltipIsLocked", anyInst, null, Type.EmptyTypes, null);
             _ccGetTooltipDataMethod = ccType.GetMethod("GetTooltipData", anyInst, null, Type.EmptyTypes, null);
+            _ccPvpTooltipDataField = ccType.GetField("_pvpOpponentTooltipData", anyInst);
+            _ccCardTooltipControllerProp = ccType.GetProperty("CardTooltipController", anyInst);
         }
         catch { }
     }
@@ -294,34 +298,52 @@ internal static class ClientLifecycleTruth
         catch { }
     }
 
+    /// <summary>
+    /// 核实指定卡牌控制器对应的详情面板是否真实处于展示中：
+    /// 补齐原版 <c>CardController.IsAlreadyBeingDisplayed()</c> 遗漏 <c>_pvpOpponentTooltipData</c> 的盲区，
+    /// 避免 PvP 遭遇卡在二段点击 Prefix 中被误判未展示并反复清回 <c>_cardState = 0</c>。
+    /// </summary>
+    internal static bool IsCardTooltipDisplayedForController(CardController ctrl)
+    {
+        if (!IsUnityAlive(ctrl)) return false;
+        EnsureHandles();
+        try
+        {
+            if (_ccIsAlreadyDisplayedMethod != null
+                && _ccIsAlreadyDisplayedMethod.Invoke(ctrl, null) is bool displayed
+                && displayed)
+            {
+                return true;
+            }
+
+            var pvpTooltipData = _ccPvpTooltipDataField?.GetValue(ctrl);
+            if (pvpTooltipData != null)
+            {
+                var tp = Data.TooltipParentComponent;
+                var tipCtrl = _ccCardTooltipControllerProp?.GetValue(ctrl) as TheBazaar.UI.Tooltips.CardTooltipController;
+                if (IsUnityAlive(tp) && tipCtrl != null && tp.IsCardTooltipDisplayed(tipCtrl))
+                {
+                    var curData = tp.GetCurrentTooltipDataFromCardTooltipController(tipCtrl);
+                    if (ReferenceEquals(curData, pvpTooltipData))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
     internal static void ReconcileCardPreviewStateBeforeTwoStepTap(CardController ctrl)
     {
         if (!IsUnityAlive(ctrl)) return;
         EnsureHandles();
+        // 仅解除非战斗态 TooltipParentComponent._cardTooltipsBlocked 静态粘滞；
+        // 严禁基于 IsAlreadyBeingDisplayed() 在 MainPointerUp/ResolveMobilePassThroughTap Prefix 清零 _cardState：
+        // 实机已验证二段点击时 IsAlreadyBeingDisplayed() 可能返回 false，强行归零会导致 0->1->0->1 死循环无法进入 ProceedClick！
+        // _cardState 复位交由原生 CheckForDeselect 与 OnDisable 负责。
         ReleaseStuckCardTooltipsBlockIfSafe();
-        try
-        {
-            if (_ccCardStateField == null || _ccIsAlreadyDisplayedMethod == null) return;
-            if (_ccCardStateField.GetValue(ctrl) is not int st || st == 0) return;
-            bool hasTooltipData = _ccGetTooltipDataMethod == null || _ccGetTooltipDataMethod.Invoke(ctrl, null) != null;
-            bool displayed = _ccIsAlreadyDisplayedMethod.Invoke(ctrl, null) is bool b && b;
-            var decision = ClientLifecycleDecisionMath.EvaluateTwoStepTapReconcile(
-                currentCardState: st,
-                hasTooltipData: hasTooltipData,
-                isAlreadyDisplayed: displayed);
-            if (decision.ShouldResetToPreview)
-            {
-                _ccCardStateField.SetValue(ctrl, decision.NextCardState);
-            }
-        }
-        catch { }
-    }
-
-    internal static void ReconcileCardPreviewStateAfterTwoStepTap(CardController ctrl)
-    {
-        // 若首点进入 Select() 置 _cardState = 1 后，ShowTooltips() 因 CardTooltipsBlocked / SearchOpponentTransition 被静默拦截未弹出详情，
-        // 立即回退 _cardState = 0，彻底阻断下一拍在未见详情时误触发盲买。
-        ReconcileCardPreviewStateBeforeTwoStepTap(ctrl);
     }
 
     internal static void ReconcileCardPreviewStateOnExitOrDisable(CardController ctrl, bool forceReset = false)
@@ -334,8 +356,7 @@ internal static class ClientLifecycleTruth
             if (_ccCardStateField.GetValue(ctrl) is not int st || st == 0) return;
             bool locked = !forceReset && _ccHoveredTooltipLockedMethod != null
                 && _ccHoveredTooltipLockedMethod.Invoke(ctrl, null) is bool l && l;
-            bool displayed = !forceReset && _ccIsAlreadyDisplayedMethod != null
-                && _ccIsAlreadyDisplayedMethod.Invoke(ctrl, null) is bool d && d;
+            bool displayed = !forceReset && IsCardTooltipDisplayedForController(ctrl);
             var decision = ClientLifecycleDecisionMath.EvaluateTwoStepTapExitOrDisable(
                 currentCardState: st,
                 forceReset: forceReset,
