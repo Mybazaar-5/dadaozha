@@ -467,6 +467,10 @@ public static class ModEndpoints
             return Results.StatusCode(StatusCodes.Status304NotModified);
 
         var bindings = modHost.CollectActiveVisualBindings(run);
+        int maxEnchantmentSlots = run != null
+            ? BazaarCore.Models.HextechAugmentCatalog.ComputeMaxEnchantmentSlots(run.CustomRules, run.ActiveHextechIds)
+            : 1;
+        var extraEnchantments = BuildMultiEnchantmentSideband(run, maxEnchantmentSlots);
         return Results.Json(new
         {
             ok = true,
@@ -476,6 +480,8 @@ public static class ModEndpoints
             bindingCount = bindings.Count,
             bindings,
             templateCatalog = modHost.GetVisualCatalogForRun(run),
+            maxEnchantmentSlots,
+            extraEnchantments,
         }, JsonOpts);
     }
 
@@ -525,5 +531,127 @@ public static class ModEndpoints
                 return true;
         }
         return false;
+    }
+
+    private sealed record MultiEnchantmentSidebandDto(
+        List<string> All,
+        List<string> AllZh,
+        string TitlePrefixRich,
+        List<string> ExtraLinesZh);
+
+    private static readonly Dictionary<string, (string Zh, string Color)> EnchantmentDisplayMeta = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Fiery"] = ("炽热", "#FF7A45"),
+        ["Toxic"] = ("剧毒", "#8CE86B"),
+        ["Shielded"] = ("护盾", "#F5D061"),
+        ["Restorative"] = ("恢复", "#6FE8B0"),
+        ["Heavy"] = ("沉重", "#B39DDB"),
+        ["Icy"] = ("冰霜", "#66D9FF"),
+        ["Turbo"] = ("疾速", "#6CE5E8"),
+        ["Deadly"] = ("致命", "#FF5C77"),
+        ["Radiant"] = ("圣光", "#FFF1A8"),
+        ["Obsidian"] = ("黑曜石", "#C792EA"),
+        ["Golden"] = ("黄金", "#FFD54F"),
+        ["Shiny"] = ("闪耀", "#80DEEA"),
+        ["Tiny"] = ("迷你", "#B0BEC5"),
+    };
+
+    private static (string Zh, string Color) ResolveEnchantmentDisplay(string enchName)
+        => EnchantmentDisplayMeta.TryGetValue(enchName, out var meta) ? meta : (enchName, "#E0E6F0");
+
+    private static string BuildEnchantmentEffectSummaryZh(BazaarCore.Runtime.CardInstance core, string enchName)
+    {
+        if (core.Template.Enchantments != null && core.Template.Enchantments.TryGetValue(enchName, out var enchData))
+        {
+            var locTips = enchData.Localization?.Tooltips;
+            if (locTips is { Count: > 0 })
+            {
+                var parts = new List<string>(locTips.Count);
+                for (int i = 0; i < locTips.Count; i++)
+                {
+                    string? raw = locTips[i]?.Content?.Text;
+                    if (!string.IsNullOrWhiteSpace(raw))
+                        parts.Add(raw.Trim());
+                }
+                if (parts.Count > 0)
+                    return string.Join(" ", parts);
+            }
+            if (enchData.Attributes.Count > 0)
+            {
+                var attrParts = new List<string>(enchData.Attributes.Count);
+                foreach (var (k, v) in enchData.Attributes)
+                {
+                    if (Math.Abs(v) < 1e-9) continue;
+                    attrParts.Add($"{k} {(v > 0 ? "+" : "")}{v:0.##}");
+                }
+                if (attrParts.Count > 0)
+                    return string.Join("，", attrParts);
+            }
+        }
+        return "额外附魔效果已生效";
+    }
+
+    private static Dictionary<string, MultiEnchantmentSidebandDto> BuildMultiEnchantmentSideband(
+        RunState? run,
+        int maxEnchantmentSlots)
+    {
+        var result = new Dictionary<string, MultiEnchantmentSidebandDto>(StringComparer.Ordinal);
+        if (run == null) return result;
+        if (maxEnchantmentSlots <= 1 && !run.Cards.Values.Any(c => c.CoreCard != null && c.CoreCard.ExtraEnchantments.Count > 0))
+            return result;
+
+        foreach (var entry in run.Cards.Values)
+        {
+            var core = entry.CoreCard;
+            if (core == null || entry.Type != BazaarGameShared.Domain.Core.Types.ECardType.Item) continue;
+            var allEnchs = core.GetAllEnchantments()
+                .Where(e => !string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (allEnchs.Count == 0) continue;
+            // 仅在多附魔（>=2）或本局已突破附魔上限（maxEnchantmentSlots > 1 且玩家持有该卡）时下发槽位提示
+            bool isPlayerOwned = entry.Owner == BazaarGameShared.Domain.Core.Types.ECombatantId.Player;
+            if (allEnchs.Count < 2 && !(maxEnchantmentSlots > 1 && isPlayerOwned))
+                continue;
+
+            var allZh = new List<string>(allEnchs.Count);
+            var prefixParts = new List<string>(allEnchs.Count);
+            for (int i = 0; i < allEnchs.Count; i++)
+            {
+                var (zh, color) = ResolveEnchantmentDisplay(allEnchs[i]);
+                allZh.Add(zh);
+                prefixParts.Add($"<color={color}>{zh}</color>");
+            }
+
+            string titlePrefixRich = allEnchs.Count >= 2
+                ? string.Join(" · ", prefixParts)
+                : string.Empty;
+
+            var extraLines = new List<string>(allEnchs.Count);
+            for (int i = 1; i < allEnchs.Count; i++)
+            {
+                var (zh, color) = ResolveEnchantmentDisplay(allEnchs[i]);
+                string desc = BuildEnchantmentEffectSummaryZh(core, allEnchs[i]);
+                extraLines.Add($"<color={color}>【额外附魔·{zh}】</color>{desc}");
+            }
+
+            if (isPlayerOwned && maxEnchantmentSlots > 1)
+            {
+                if (allEnchs.Count < maxEnchantmentSlots)
+                {
+                    extraLines.Add($"<color=#B8C4D4>附魔槽 {allEnchs.Count}/{maxEnchantmentSlots}（可再追加 {maxEnchantmentSlots - allEnchs.Count} 层附魔）</color>");
+                }
+                else
+                {
+                    string oldestZh = allZh[^1];
+                    extraLines.Add($"<color=#F5C97B>附魔槽 {allEnchs.Count}/{maxEnchantmentSlots}（已满，再附魔将替换最旧「{oldestZh}」）</color>");
+                }
+            }
+
+            if (!string.IsNullOrEmpty(titlePrefixRich) || extraLines.Count > 0)
+            {
+                result[entry.InstanceId] = new MultiEnchantmentSidebandDto(allEnchs, allZh, titlePrefixRich, extraLines);
+            }
+        }
+        return result;
     }
 }

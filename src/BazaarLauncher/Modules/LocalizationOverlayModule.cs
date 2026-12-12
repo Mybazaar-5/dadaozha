@@ -1554,21 +1554,47 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             string locale = inst.CurrentLocale;
             bool isZh = IsChineseLocale(locale);
 
-            if (!TryExtractCardMetadata(__instance, out var ov, out _)) return;
-            string title = PickLocalizedString(isZh, ov.Title, ov.TitleEn, ov.IsCustomBorrowShell);
-            if (string.IsNullOrWhiteSpace(title)) return;
+            if (TryExtractCardMetadata(__instance, out var ov, out _))
+            {
+                string title = PickLocalizedString(isZh, ov.Title, ov.TitleEn, ov.IsCustomBorrowShell);
+                if (!string.IsNullOrWhiteSpace(title))
+                {
+                    // 保留原版生成的 <style=Tiny> 或附魔富文本前缀（如 "剧毒\n"），仅替换标题正文段
+                    if (!string.IsNullOrEmpty(__result))
+                    {
+                        int nl = __result.LastIndexOf('\n');
+                        if (nl >= 0 && nl < __result.Length - 1)
+                        {
+                            __result = __result.Substring(0, nl + 1) + title;
+                        }
+                        else
+                        {
+                            __result = title;
+                        }
+                    }
+                    else
+                    {
+                        __result = title;
+                    }
+                }
+            }
 
-            // 保留原版生成的 <style=Tiny> 或附魔富文本前缀（如 "剧毒\n"），仅替换标题正文段
-            if (!string.IsNullOrEmpty(__result))
+            // 多附魔标题前缀渲染（纯原版卡与 Mod 卡统一生效）：将首行单附魔前缀替换为 "新附魔 · 旧附魔"
+            if (ModContentSyncClient.HasAnyMultiEnchantments && TryResolveTooltipInstanceId(__instance, out string multiIid)
+                && ModContentSyncClient.TryGetMultiEnchantment(multiIid, out var me)
+                && !string.IsNullOrEmpty(me.TitlePrefixRich)
+                && !string.IsNullOrEmpty(__result))
             {
                 int nl = __result.LastIndexOf('\n');
                 if (nl >= 0 && nl < __result.Length - 1)
                 {
-                    __result = __result.Substring(0, nl + 1) + title;
-                    return;
+                    __result = me.TitlePrefixRich + __result.Substring(nl);
+                }
+                else
+                {
+                    __result = me.TitlePrefixRich + "\n" + __result;
                 }
             }
-            __result = title;
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("LocalizationOverlayModule:L1395", diagEx); }
     }
@@ -1624,10 +1650,24 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             string locale = inst.CurrentLocale;
             bool isZh = IsChineseLocale(locale);
 
-            if (!TryExtractCardMetadata(__instance, out var ov, out var cardInst)) return;
-
             string tipKind = __0.ToString();
             bool isPassive = string.Equals(tipKind, "Passive", StringComparison.OrdinalIgnoreCase);
+
+            string[] multiEnchExtraLines = null;
+            if (isPassive && ModContentSyncClient.HasAnyMultiEnchantments
+                && TryResolveTooltipInstanceId(__instance, out string multiTipIid)
+                && ModContentSyncClient.TryGetMultiEnchantment(multiTipIid, out var meTip)
+                && meTip.ExtraLinesZh != null && meTip.ExtraLinesZh.Length > 0)
+            {
+                multiEnchExtraLines = meTip.ExtraLinesZh;
+            }
+
+            if (!TryExtractCardMetadata(__instance, out var ov, out var cardInst))
+            {
+                if (multiEnchExtraLines != null)
+                    AppendExtraTooltipLines(ref __result, multiEnchExtraLines);
+                return;
+            }
             string[] lines = null;
             if (string.Equals(tipKind, "Active", StringComparison.OrdinalIgnoreCase))
             {
@@ -1652,7 +1692,12 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             bool hasEnchLines = enchLinesToAppend != null && enchLinesToAppend.Length > 0;
             bool suppressVanillaPassives = isPassive && ShouldSuppressVanillaPassives(ov.IsCustomBorrowShell, lines);
 
-            if (!hasBaseLines && !hasEnchLines && !suppressVanillaPassives) return;
+            if (!hasBaseLines && !hasEnchLines && !suppressVanillaPassives)
+            {
+                if (multiEnchExtraLines != null)
+                    AppendExtraTooltipLines(ref __result, multiEnchExtraLines);
+                return;
+            }
 
             EnsureTLocalizableTextMeta();
             if (_tLocalizableTextType == null) return;
@@ -1687,12 +1732,54 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                 }
             }
 
+            if (multiEnchExtraLines != null)
+            {
+                for (int i = 0; i < multiEnchExtraLines.Length; i++)
+                {
+                    object locObj = CreateTLocalizableText(multiEnchExtraLines[i]);
+                    if (locObj != null) customList.Add(locObj);
+                }
+            }
+
             if (customList.Count > 0 || suppressVanillaPassives)
             {
                 __result = customList;
             }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("LocalizationOverlayModule:L1517", diagEx); }
+    }
+
+    private static bool TryResolveTooltipInstanceId(object tooltipData, out string instanceId)
+    {
+        instanceId = null;
+        if (tooltipData == null) return false;
+        object cardInst = _getTooltipCardInstance != null
+            ? _getTooltipCardInstance(tooltipData)
+            : SafeGetPropertyValue(_tooltipCardInstanceProp, tooltipData);
+        if (cardInst == null) return false;
+        var members = GetCardMemberCache(cardInst.GetType());
+        instanceId = members.GetInstanceId?.Invoke(cardInst)?.ToString();
+        return !string.IsNullOrEmpty(instanceId);
+    }
+
+    private static void AppendExtraTooltipLines(ref IList result, string[] extraLines)
+    {
+        if (extraLines == null || extraLines.Length == 0) return;
+        EnsureTLocalizableTextMeta();
+        if (_tLocalizableTextType == null) return;
+        var listType = typeof(List<>).MakeGenericType(_tLocalizableTextType);
+        if (Activator.CreateInstance(listType) is not IList merged) return;
+        if (result != null)
+        {
+            foreach (var existing in result) merged.Add(existing);
+        }
+        for (int i = 0; i < extraLines.Length; i++)
+        {
+            if (string.IsNullOrEmpty(extraLines[i])) continue;
+            object locObj = CreateTLocalizableText(extraLines[i]);
+            if (locObj != null) merged.Add(locObj);
+        }
+        if (merged.Count > 0) result = merged;
     }
 
     private static bool TagRendererRenderPrefix(object __instance, object __0, ref HashSet<ECardTag> __1, ECardType __2, object __3)

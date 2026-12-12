@@ -260,6 +260,7 @@ public static class RunSnapshotSerializer
         public string? PermanentEnchantment { get; set; }
         public string? DayEnchantment { get; set; }
         public string? HourEnchantment { get; set; }
+        public List<string>? PermanentExtraEnchantments { get; set; }
         public Dictionary<string, double> PermanentAdd { get; set; } = new();
         public Dictionary<string, double> PermanentMult { get; set; } = new();
         public Dictionary<string, double>? PermanentAdditiveMult { get; set; }
@@ -1364,6 +1365,8 @@ public static class RunSnapshotSerializer
             cDto.PermanentEnchantment = core.PermanentEnchantment;
             cDto.DayEnchantment = core.DayEnchantment;
             cDto.HourEnchantment = core.HourEnchantment;
+            if (core.PermanentExtraEnchantments.Count > 0)
+                cDto.PermanentExtraEnchantments = new List<string>(core.PermanentExtraEnchantments);
 
             CopyDoubleDict(core.PermanentAdd, cDto.PermanentAdd);
             CopyDoubleDict(core.PermanentMult, cDto.PermanentMult);
@@ -2033,6 +2036,8 @@ public static class RunSnapshotSerializer
 
         if (!string.IsNullOrWhiteSpace(cDto.DayEnchantment))
             core.ApplyEnchantment(cDto.DayEnchantment, DurationTarget.Day, preventOverride: false);
+        if (cDto.PermanentExtraEnchantments is { Count: > 0 })
+            core.SyncPermanentExtraEnchantments(cDto.PermanentExtraEnchantments);
         if (!string.IsNullOrWhiteSpace(cDto.HourEnchantment))
             core.ApplyEnchantment(cDto.HourEnchantment, DurationTarget.Hour, preventOverride: false);
 

@@ -393,7 +393,7 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
             Assert.Contains("1130986925", md, StringComparison.Ordinal);
             Assert.Contains("https://qm.qq.com/q/fdzbOSoPug", md, StringComparison.Ordinal);
             Assert.Contains("本项目永久开源免费，赞助完全自愿、无任何付费门槛，感谢请作者喝杯咖啡，支持项目长期更新与维护", md, StringComparison.Ordinal);
-            Assert.Contains("平福（捐赠两次）", md, StringComparison.Ordinal);
+            Assert.Contains("平福（捐赠三次）", md, StringComparison.Ordinal);
             Assert.Contains("知命不保", md, StringComparison.Ordinal);
             Assert.Contains("木叶的秋", md, StringComparison.Ordinal);
             Assert.Contains("Mr.WaveYerh", md, StringComparison.Ordinal);

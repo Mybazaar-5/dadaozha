@@ -150,8 +150,10 @@ public sealed class CombatModifiers
     }
 
     /// <summary>计算指定一方（P1 或 P2）的最终有效伤害/灼烧/剧毒倍率。</summary>
-    public double GetEffectiveDamageAndDotMultiplier(bool isP2)
-        => DamageAndDotMultiplier * (isP2 ? DamageAndDotMultiplierP2 * OffenseMultiplierP2 : DamageAndDotMultiplierP1);
+    public double GetEffectiveDamageAndDotMultiplier(bool isP2, bool excludeEnemyScaling = false)
+        => DamageAndDotMultiplier * (isP2
+            ? DamageAndDotMultiplierP2 * (excludeEnemyScaling ? 1.0 : OffenseMultiplierP2)
+            : DamageAndDotMultiplierP1);
 
     /// <summary>计算指定一方（P1 或 P2）的最终有效护盾/再生效能倍率。</summary>
     public double GetEffectiveShieldAndRegenMultiplier(bool isP2)

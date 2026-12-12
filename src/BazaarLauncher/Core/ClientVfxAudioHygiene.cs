@@ -34,6 +34,15 @@ internal static class ClientVfxAudioHygiene
     private static MethodInfo _vfxMgrClearEmittersMethod;
     private static MethodInfo _vfxMgrClearDirectorsMethod;
 
+    // #1595/#1596 黄雾（沙暴特效）残留根治：原版 SandstormController.OnCombatEnded 错误调用 StopCoroutine(SandstormCountdown())
+    // 且 _sandstorm.Stop() 未回零 Evaluate 与清空子粒子，导致沙暴黄雾穿透战斗残留于事件/卡牌后方或遮挡上半屏/背包
+    private static Type _sandstormType;
+    private static FieldInfo _sandstormDirectorField;
+    private static MethodInfo _sandstormOnCombatEndedMethod;
+    private static PropertyInfo _playableDirectorTimeProp;
+    private static MethodInfo _playableDirectorStopMethod;
+    private static MethodInfo _playableDirectorEvaluateMethod;
+
     private static Type _soundMenuHandlerType;
     private static Type _soundEventListenerType;
     private static MethodInfo _soundMgrPauseBussesMethod;
@@ -84,6 +93,23 @@ internal static class ClientVfxAudioHygiene
                 _vfxMgrDirectorsField = _vfxMgrType.GetField("playableDirectors", anyInst);
                 _vfxMgrClearEmittersMethod = _vfxMgrType.GetMethod("ClearEmitters", anyInst, null, Type.EmptyTypes, null);
                 _vfxMgrClearDirectorsMethod = _vfxMgrType.GetMethod("ClearPlayableDirectors", anyInst, null, Type.EmptyTypes, null);
+            }
+        }
+        if (_sandstormType == null)
+        {
+            _sandstormType = GameInspector.FindTypeSafe("SandstormController", "TheBazaar.SandstormController");
+            if (_sandstormType != null)
+            {
+                _sandstormDirectorField = _sandstormType.GetField("_sandstorm", anyInst);
+                _sandstormOnCombatEndedMethod = _sandstormType.GetMethod("OnCombatEnded", anyInst, null, Type.EmptyTypes, null);
+            }
+            var directorType = _sandstormDirectorField?.FieldType
+                ?? GameInspector.FindTypeSafe("UnityEngine.Playables.PlayableDirector");
+            if (directorType != null)
+            {
+                _playableDirectorTimeProp = directorType.GetProperty("time", anyInst);
+                _playableDirectorStopMethod = directorType.GetMethod("Stop", anyInst, null, Type.EmptyTypes, null);
+                _playableDirectorEvaluateMethod = directorType.GetMethod("Evaluate", anyInst, null, Type.EmptyTypes, null);
             }
         }
         if (_soundMenuHandlerType == null)
@@ -164,6 +190,16 @@ internal static class ClientVfxAudioHygiene
                 label: "Hygiene.B040.VFXManager.ClearPlayableDirectors");
         }
 
+        // 3b. 修复 SandstormController.OnCombatEnded 沙暴黄雾协程与粒子残留（#1595/#1596）
+        if (_sandstormOnCombatEndedMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _sandstormOnCombatEndedMethod,
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(SandstormOnCombatEndedPostfix)),
+                optional: true,
+                label: "Hygiene.B040.SandstormController.OnCombatEnded");
+        }
+
         // 4. 修复 SoundMenuHandler.OnSceneChanged 在 MenuStarted==true 回主菜单及进入 GameScene 时漏停 EndOfRunSnapshot / LoadingScreenSnapshot
         var onSceneChanged = _soundMenuHandlerType?.GetMethod("OnSceneChanged", declaredInst, null, new[] { typeof(SceneID) }, null);
         if (onSceneChanged != null)
@@ -234,6 +270,71 @@ internal static class ClientVfxAudioHygiene
 
     private static void VfxManagerClearDirectorsPrefix(object __instance)
         => StopParticlesInVfxManagerDict(__instance, _vfxMgrDirectorsField, destroyGameObjects: false);
+
+    private static void SandstormOnCombatEndedPostfix(object __instance)
+        => SanitizeSandstormController(__instance);
+
+    /// <summary>彻底停止沙暴倒计时协程、回零 PlayableDirector 并清空全部沙暴黄雾子粒子。</summary>
+    internal static void SanitizeSandstormController(object sandstormCtrl)
+    {
+        if (sandstormCtrl == null) return;
+        try
+        {
+            EnsureMetadataBound();
+            if (sandstormCtrl is MonoBehaviour mb && mb != null)
+            {
+                try { mb.StopAllCoroutines(); } catch { }
+                StopAndClearAllChildParticles(mb.gameObject);
+            }
+            var director = _sandstormDirectorField?.GetValue(sandstormCtrl);
+            if (director != null && (!(director is UnityEngine.Object duo) || duo != null))
+            {
+                try { _playableDirectorStopMethod?.Invoke(director, null); } catch { }
+                try { _playableDirectorTimeProp?.SetValue(director, 0.0, null); } catch { }
+                try { _playableDirectorEvaluateMethod?.Invoke(director, null); } catch { }
+                if (director is Component comp && comp != null && comp.gameObject != null)
+                {
+                    StopAndClearAllChildParticles(comp.gameObject);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void StopAndClearAllChildParticles(GameObject root)
+    {
+        if (root == null) return;
+        try
+        {
+            var particles = root.GetComponentsInChildren<ParticleSystem>(includeInactive: true);
+            if (particles == null) return;
+            for (int i = 0; i < particles.Length; i++)
+            {
+                var ps = particles[i];
+                if (ps == null) continue;
+                try { ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
+                try { ps.Clear(true); } catch { }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>清理场景中全部 SandstormController 残留沙暴黄雾（供 L1 重置与离战切态调用）。</summary>
+    internal static void SanitizeAllSandstormControllersForReset()
+    {
+        try
+        {
+            EnsureMetadataBound();
+            if (_sandstormType == null) return;
+            var all = UnityEngine.Object.FindObjectsByType(_sandstormType, FindObjectsInactive.Include, FindObjectsSortMode.None);
+            if (all == null) return;
+            for (int i = 0; i < all.Length; i++)
+            {
+                SanitizeSandstormController(all[i]);
+            }
+        }
+        catch { }
+    }
 
     private static void SoundMenuHandlerOnSceneChangedPostfix(SceneID activeScene)
     {
@@ -412,6 +513,7 @@ internal static class ClientVfxAudioHygiene
         {
             BazaarLauncherPlugin.Log?.LogWarning("[ClientVfxAudioHygiene] PurgeVfxManagerResiduesForReset 异常: " + ex.Message);
         }
+        SanitizeAllSandstormControllersForReset();
     }
 
     /// <summary>

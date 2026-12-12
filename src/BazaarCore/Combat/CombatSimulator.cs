@@ -52,6 +52,73 @@ public static class CombatSnapshotExtras
 /// </summary>
 public static class CombatSimulator
 {
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _healthMaxPercentDamageCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 判断卡牌是否通过 TReferenceValuePlayerAttribute(HealthMax) 计算自身 DamageAmount 或直伤参考值
+    /// （如伏击 Ambush、巨石 The Boulder、火药桶 Powder Keg、双重重击 Double Whammy 等百分比最大生命直伤源）。
+    /// 此类伤害本身已随目标/自身最大生命等比缩放，在无尽/BossRush 模式下严禁再叠乘 OffenseMultiplierP2，
+    /// 否则伏击 30% 最大生命会被乘至 200%~536% 导致开局 0 帧必秒。
+    /// </summary>
+    internal static bool IsHealthMaxPercentDamageCard(CardInstance? card)
+    {
+        var tpl = card?.Template;
+        if (tpl == null || string.IsNullOrEmpty(tpl.Id))
+            return false;
+
+        return _healthMaxPercentDamageCache.GetOrAdd(tpl.Id, static (_, t) =>
+        {
+            if (t.Auras != null)
+            {
+                foreach (var aura in t.Auras.Values)
+                {
+                    var act = aura?.Action;
+                    if (act == null) continue;
+                    if (string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal)
+                        && string.Equals(act.AttributeType, "DamageAmount", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(act.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal)
+                        && NodeReferencesPlayerHealthMax(act.GetValueNode(GameDatabaseLoader.JsonOptions)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if (t.Abilities != null)
+            {
+                foreach (var ab in t.Abilities.Values)
+                {
+                    var act = ab?.Action;
+                    if (act == null) continue;
+                    if (string.Equals(act.Type, "TActionPlayerDamage", StringComparison.Ordinal)
+                        && NodeReferencesPlayerHealthMax(act.ReferenceValue))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }, tpl);
+    }
+
+    private static bool NodeReferencesPlayerHealthMax(RuleNode? node)
+    {
+        if (node == null) return false;
+        if ((string.Equals(node.Type, "TReferenceValuePlayerAttribute", StringComparison.Ordinal)
+             || string.Equals(node.Type, "TReferenceValuePlayerAttributeUnscaled", StringComparison.Ordinal))
+            && string.Equals(node.AttributeType, "HealthMax", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (node.Modifier != null && NodeReferencesPlayerHealthMax(node.Modifier.Value))
+            return true;
+        var valNode = node.GetValueNode(GameDatabaseLoader.JsonOptions);
+        if (valNode != null && NodeReferencesPlayerHealthMax(valNode))
+            return true;
+        if (node.ReferenceValue != null && NodeReferencesPlayerHealthMax(node.ReferenceValue))
+            return true;
+        return false;
+    }
+
     public const int TickMs = 50;
     public const int MaxDurationMs = 300_000;
     /// <summary>D1-P2-08：对齐官方 BazaarConstants.skCombatSimMaxTime（120s），可供 CombatModifiers.MaxDurationMsOverride 选用。</summary>
@@ -194,7 +261,7 @@ public static class CombatSimulator
     }
 
     /// <summary>D1-P1-09：ICD 队列键携带 IsEnchantmentAbility，隔离附魔技能与基础技能同名 ID。</summary>
-    private readonly record struct TriggerQueueKey(string PlayerId, string CardId, string AbilityId, bool IsEnchantmentAbility);
+    private readonly record struct TriggerQueueKey(string PlayerId, string CardId, string AbilityId, string EnchantmentOwner);
     private readonly record struct IndexedAbility(CardInstance Card, AbilityDefinition Ability, byte ZoneRank, int ZoneOrder, int ActiveOrder);
 
     /// <summary>
@@ -607,7 +674,7 @@ public static class CombatSimulator
             if (activeCmp != 0) return activeCmp;
             int idCmp = string.CompareOrdinal(a.Item.Ability.Id, b.Item.Ability.Id);
             if (idCmp != 0) return idCmp;
-            int enchCmp = a.Key.IsEnchantmentAbility.CompareTo(b.Key.IsEnchantmentAbility);
+            int enchCmp = string.CompareOrdinal(a.Key.EnchantmentOwner, b.Key.EnchantmentOwner);
             if (enchCmp != 0) return enchCmp;
             return a.Item.EnqueueSeq.CompareTo(b.Item.EnqueueSeq);
         };
@@ -1745,7 +1812,8 @@ public static class CombatSimulator
                 {
                     if (dmg <= 0) return;
                     var attacker = targetPlayer == p1 ? p2 : p1;
-                    double scaledDmg = dmg * mod.GetEffectiveDamageAndDotMultiplier(attacker == p2);
+                    bool excludeEnemyOffenseScaling = attacker == p2 && IsHealthMaxPercentDamageCard(srcCard);
+                    double scaledDmg = dmg * mod.GetEffectiveDamageAndDotMultiplier(attacker == p2, excludeEnemyScaling: excludeEnemyOffenseScaling);
                     int actual = ApplyPlayerDamageReduction(targetPlayer, scaledDmg);
                     if (!RunBeforeDamageHook(attacker, targetPlayer, srcCard, "Direct", ref actual))
                         return;
@@ -2681,7 +2749,7 @@ public static class CombatSimulator
                 {
                     // 非 Immediate 被动统一入次帧队列（EligibleTimeMs = timeMs + TickMs）：
                     // 其中纯数值成长类（IsPureStatGainAbility，排除 Custom_*）按方案 2-B 标记 BypassIcd=true（次帧按优先级出队且免 250ms ICD）
-                    var key = new TriggerQueueKey(owner.PlayerId, card.InstanceId, ab.Id ?? string.Empty, card.IsEnchantmentAbility(ab));
+                    var key = new TriggerQueueKey(owner.PlayerId, card.InstanceId, ab.Id ?? string.Empty, card.GetEnchantmentOwner(ab) ?? (card.IsEnchantmentAbility(ab) ? "__ench__" : string.Empty));
                     if (!triggerQueues.TryGetValue(key, out var q))
                     {
                         q = new Queue<QueuedTrigger>();

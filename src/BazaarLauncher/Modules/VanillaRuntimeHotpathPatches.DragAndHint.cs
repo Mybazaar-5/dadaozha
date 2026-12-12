@@ -80,6 +80,7 @@ public static partial class VanillaRuntimeHotpathPatches
     // ── HighlightCards 复用缓冲区（主线程，0 LINQ 分配） ───────────────────────────
     private static readonly HashSet<InstanceId> s_highlightIncomingIds = new();
     private static readonly List<Card> s_highlightToRemove = new(16);
+    private static readonly HashSet<int> s_optimizedSkillProxyIds = new();
 
     // ── ListHintsOptimized 线程安全复用缓冲（支持重入回退，主线程与测试线程均安全） ───
     private static readonly Hint[] s_emptyHintArray = Array.Empty<Hint>();
@@ -289,6 +290,7 @@ public static partial class VanillaRuntimeHotpathPatches
     private static void CleanupDragAndHintState()
     {
         ResetDragAndHintTransientCaches();
+        s_optimizedSkillProxyIds.Clear();
     }
 
     private static void ResetDragCachesPostfix()
@@ -861,7 +863,7 @@ public static partial class VanillaRuntimeHotpathPatches
                 return false;
             }
 
-            __result = ListHintsOptimized(me, allCards, run, socketId, section);
+            __result = ListHintsOptimized(me, allCards, run, socketId, section, skipSkillScanOnHighSkillDrag: CardController.IsAnyCardDragging);
             return false;
         }
         catch (Exception ex)
@@ -936,6 +938,15 @@ public static partial class VanillaRuntimeHotpathPatches
         Run run,
         EContainerSocketId? socketId,
         EInventorySection? section)
+        => ListHintsOptimized(me, allCards, run, socketId, section, skipSkillScanOnHighSkillDrag: false);
+
+    internal static List<Hint> ListHintsOptimized(
+        Card me,
+        IEnumerable<Card> allCards,
+        Run run,
+        EContainerSocketId? socketId,
+        EInventorySection? section,
+        bool skipSkillScanOnHighSkillDrag)
     {
         var result = new List<Hint>(8);
         if (me == null || run == null || allCards == null || !me.SupportsHints() || me.Template == null)
@@ -1034,6 +1045,9 @@ public static partial class VanillaRuntimeHotpathPatches
                 }
             }
 
+            // 无尽高技能局实时拖拽期间跳过 40+ 技能的逐卡 GetTargets 扫描（完整保留物品邻接/摆位提示与悬停全技能提示）
+            bool pruneSkillsForDrag = skipSkillScanOnHighSkillDrag && allList.Count > 45;
+
             // ── Phase 2: CardsThatWillTargetMe -> HintType.Trigger ────────────────
             seen.Clear();
             int allCount = allList.Count;
@@ -1041,6 +1055,10 @@ public static partial class VanillaRuntimeHotpathPatches
             {
                 Card card = allList[i];
                 if (card == me || card.Template == null || !card.SupportsHints() || seen.Contains(card))
+                {
+                    continue;
+                }
+                if (pruneSkillsForDrag && card.Type == ECardType.Skill)
                 {
                     continue;
                 }
@@ -1066,6 +1084,10 @@ public static partial class VanillaRuntimeHotpathPatches
                 {
                     Card card = allList[i];
                     if (card == me || card.Template == null || !card.SupportsHints() || seen.Contains(card))
+                    {
+                        continue;
+                    }
+                    if (pruneSkillsForDrag && card.Type == ECardType.Skill)
                     {
                         continue;
                     }
@@ -1119,7 +1141,7 @@ public static partial class VanillaRuntimeHotpathPatches
             }
 
             // 4b. second: allCards 中 Skill 技能卡且 Action.Target 包含 me
-            if (myAbilityCount > 0)
+            if (myAbilityCount > 0 && !pruneSkillsForDrag)
             {
                 for (int i = 0; i < allCount; i++)
                 {
@@ -1507,6 +1529,8 @@ public static partial class VanillaRuntimeHotpathPatches
             s_highlightToRemove.Clear();
 
             var lookup = Data.CardAndSkillLookup;
+            int maxSkillHints = CardController.IsAnyCardDragging ? 6 : 16;
+            int skillHintsShown = 0;
             for (int i = 0; i < hints.Count; i++)
             {
                 Hint hint = hints[i];
@@ -1519,7 +1543,16 @@ public static partial class VanillaRuntimeHotpathPatches
                 CardController cardController = lookup.GetCardController(c);
                 if (cardController == null)
                 {
-                    lookup.GetSkillProxyRenderer(c)?.ShowHint(hint);
+                    if (skillHintsShown >= maxSkillHints)
+                    {
+                        continue;
+                    }
+                    var skillProxy = lookup.GetSkillProxyRenderer(c);
+                    if (skillProxy != null)
+                    {
+                        skillProxy.ShowHint(hint);
+                        skillHintsShown++;
+                    }
                 }
                 else
                 {
@@ -1545,6 +1578,61 @@ public static partial class VanillaRuntimeHotpathPatches
             LogHookErrorThrottled(nameof(BoardHighlightCardsPrefix), ex);
             return true;
         }
+    }
+
+    /// <summary>
+    /// 无尽高技能局常驻 3D 技能球（SkillProxyRenderer）渲染与动画降载：
+    /// 1) 禁用全部子 MeshRenderer 实时投射/接收阴影（技能圆牌平贴技能槽底板，视觉零差异，100+ 技能直接砍半阴影 Pass）；
+    /// 2) 当技能数 &gt; 16 且入场缩放就位后，关闭常年空转的 C++ Animator，消除每帧 100~150 个空闲状态机评估。
+    /// 由 CustomContentVisualModule 既有 SkillUpdateIconPostfix 顺路调用（零重复 Harmony Hook）。
+    /// </summary>
+    internal static void OptimizeSkillProxyPresentation(Component skillHost)
+    {
+        try
+        {
+            if (skillHost == null || skillHost.GetType().Name != "SkillProxyRenderer") return;
+            int id = skillHost.GetInstanceID();
+            if (!s_optimizedSkillProxyIds.Add(id)) return;
+
+            var renderers = skillHost.GetComponentsInChildren<MeshRenderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                MeshRenderer mr = renderers[i];
+                if (mr == null) continue;
+                mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                mr.receiveShadows = false;
+            }
+
+            if (skillHost is MonoBehaviour mb && mb.isActiveAndEnabled)
+            {
+                var lookup = Data.CardAndSkillLookup;
+                int totalSkills = lookup != null ? lookup.GetSkillProxyRendererCollection().Count : 0;
+                if (totalSkills > 16)
+                {
+                    var anim = skillHost.GetComponent<Animator>();
+                    if (anim != null && anim.enabled)
+                    {
+                        mb.StartCoroutine(SleepIdleSkillAnimatorCo(skillHost, anim));
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(OptimizeSkillProxyPresentation), ex);
+        }
+    }
+
+    private static IEnumerator SleepIdleSkillAnimatorCo(Component skillHost, Animator anim)
+    {
+        yield return new WaitForSecondsRealtime(1.2f);
+        if (skillHost == null || anim == null) yield break;
+        if (!skillHost.gameObject.activeInHierarchy) yield break;
+        if (skillHost.transform.localScale.sqrMagnitude < 0.01f)
+        {
+            skillHost.transform.localScale = Vector3.one;
+        }
+        anim.enabled = false;
     }
 
     // ── 5. Camera.main & LayerMask 高频点消除 ───────────────────────────────────────

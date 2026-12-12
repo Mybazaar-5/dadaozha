@@ -2262,6 +2262,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         try
         {
             if (__instance == null) return;
+            VanillaRuntimeHotpathPatches.OptimizeSkillProxyPresentation(__instance);
             var ag = EnsureSkillAgentForHost(__instance);
             ag?.MarkBadgeDirty();
 

@@ -36,6 +36,78 @@ public sealed class CardInstance
     /// <summary>本小时临时附魔（UntilEndOfHour，本小时内进入战斗时保留，过小时清理）。</summary>
     public string? HourEnchantment { get; private set; }
 
+    /// <summary>多附魔硬上限（默认普通模式 1，万物附魔 +1，棱彩军械库 +1，双开最高 3）。</summary>
+    public const int HardMaxEnchantmentSlots = 3;
+
+    /// <summary>当前生效的额外附魔槽（槽位 1..N-1，按新→旧排序；不含主附魔 Enchantment 也不含 Tiny）。</summary>
+    public List<string> ExtraEnchantments { get; } = new();
+
+    /// <summary>持久层的额外附魔槽（战后回退与跨天/跨小时保留）。</summary>
+    public List<string> PermanentExtraEnchantments { get; } = new();
+
+    /// <summary>返回当前全部生效附魔（槽位 0 主附魔在前，后接额外附魔，按新→旧有序去重）。</summary>
+    public List<string> GetAllEnchantments()
+    {
+        var list = new List<string>(1 + ExtraEnchantments.Count);
+        if (!string.IsNullOrEmpty(Enchantment))
+            list.Add(Enchantment);
+        for (int i = 0; i < ExtraEnchantments.Count; i++)
+        {
+            var e = ExtraEnchantments[i];
+            if (!string.IsNullOrEmpty(e) && !ListContainsIgnoreCase(list, e))
+                list.Add(e);
+        }
+        return list;
+    }
+
+    /// <summary>返回持久层全部附魔（主永久附魔在前，后接永久额外附魔）。</summary>
+    public List<string> GetAllPermanentEnchantments()
+    {
+        var list = new List<string>(1 + PermanentExtraEnchantments.Count);
+        if (!string.IsNullOrEmpty(PermanentEnchantment))
+            list.Add(PermanentEnchantment);
+        for (int i = 0; i < PermanentExtraEnchantments.Count; i++)
+        {
+            var e = PermanentExtraEnchantments[i];
+            if (!string.IsNullOrEmpty(e) && !ListContainsIgnoreCase(list, e))
+                list.Add(e);
+        }
+        return list;
+    }
+
+    /// <summary>判断是否已持有指定附魔（不区分大小写，覆盖主附魔与全部额外附魔槽）。</summary>
+    public bool HasEnchantment(string? enchantment)
+    {
+        if (string.IsNullOrEmpty(enchantment)) return false;
+        if (string.Equals(Enchantment, enchantment, StringComparison.OrdinalIgnoreCase)) return true;
+        for (int i = 0; i < ExtraEnchantments.Count; i++)
+        {
+            if (string.Equals(ExtraEnchantments[i], enchantment, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>当前占用的非 Tiny 附魔槽数量（迷你 Tiny 不占附魔槽）。</summary>
+    public int NonTinyEnchantmentCount
+    {
+        get
+        {
+            int count = 0;
+            if (!string.IsNullOrEmpty(Enchantment) && !string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase))
+                count++;
+            for (int i = 0; i < ExtraEnchantments.Count; i++)
+            {
+                var e = ExtraEnchantments[i];
+                if (!string.IsNullOrEmpty(e)
+                    && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(e, Enchantment, StringComparison.OrdinalIgnoreCase))
+                    count++;
+            }
+            return count;
+        }
+    }
+
     /// <summary>若在战斗中触发永久变形，记录替换后模板 Id。</summary>
     public string? TransformReplacementTemplateId { get; set; }
 
@@ -97,6 +169,9 @@ public sealed class CardInstance
     private readonly HashSet<string> _enchantmentAbilityIds = new(StringComparer.Ordinal);
     private readonly HashSet<AbilityDefinition> _enchantmentAbilities = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<AuraDefinition> _enchantmentAuras = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<AbilityDefinition, string> _abilityEnchantmentOwners = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<AuraDefinition, string> _auraEnchantmentOwners = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<string, Dictionary<string, double>> _perEnchantmentBaseAttributes = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> EnchantmentActionParamAttributes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -348,10 +423,13 @@ public sealed class CardInstance
     {
         int abCount = ActiveAbilities.Count;
         var lastAb = abCount > 0 ? ActiveAbilities[abCount - 1] : null;
+        string enchCacheKey = ExtraEnchantments.Count == 0
+            ? (Enchantment ?? string.Empty)
+            : string.Concat(Enchantment ?? string.Empty, "|", string.Join("|", ExtraEnchantments));
         if (_cachedDynamicEffectMask >= 0
             && _cachedDynamicAbCount == abCount
             && ReferenceEquals(_cachedDynamicLastAb, lastAb)
-            && string.Equals(_cachedDynamicEnch, Enchantment, StringComparison.Ordinal))
+            && string.Equals(_cachedDynamicEnch, enchCacheKey, StringComparison.Ordinal))
         {
             return _cachedDynamicEffectMask;
         }
@@ -360,9 +438,11 @@ public sealed class CardInstance
         for (int i = 0; i < abCount; i++)
             mask |= CollectEffectMaskFromNode(ActiveAbilities[i].Action);
 
-        if (!string.IsNullOrEmpty(Enchantment))
+        var allEnchs = GetAllEnchantments();
+        for (int ei = 0; ei < allEnchs.Count; ei++)
         {
-            if (Template.Enchantments != null && Template.Enchantments.TryGetValue(Enchantment, out var ench))
+            var en = allEnchs[ei];
+            if (Template.Enchantments != null && Template.Enchantments.TryGetValue(en, out var ench))
             {
                 for (int i = 0; i < ench.HiddenTags.Count; i++)
                     mask |= GetDynamicEffectTagBit(ench.HiddenTags[i]);
@@ -374,14 +454,14 @@ public sealed class CardInstance
             else
             {
                 // 仅当模板未定义该附魔键时，回退采用附魔名称到效果位的默认映射
-                mask |= MapEnchantmentToEffectBit(Enchantment);
+                mask |= MapEnchantmentToEffectBit(en);
             }
         }
 
         _cachedDynamicEffectMask = mask;
         _cachedDynamicAbCount = abCount;
         _cachedDynamicLastAb = lastAb;
-        _cachedDynamicEnch = Enchantment;
+        _cachedDynamicEnch = enchCacheKey;
         return mask;
     }
 
@@ -478,13 +558,30 @@ public sealed class CardInstance
     {
         if (string.IsNullOrEmpty(tag)) return false;
 
-        // Step 0: Base (Template ∪ Enchant ∪ QuestReward)
+        // Step 0: Base (Template ∪ AllEnchantments ∪ QuestReward)
         bool present = ListContainsIgnoreCase(Template.Tags, tag)
-            || (_questRewardTags.Count > 0 && _questRewardTags.Contains(tag))
-            || (!string.IsNullOrEmpty(Enchantment)
-                && Template.Enchantments != null
-                && Template.Enchantments.TryGetValue(Enchantment, out var ench)
-                && ListContainsIgnoreCase(ench.Tags, tag));
+            || (_questRewardTags.Count > 0 && _questRewardTags.Contains(tag));
+        if (!present && Template.Enchantments != null)
+        {
+            if (!string.IsNullOrEmpty(Enchantment)
+                && Template.Enchantments.TryGetValue(Enchantment, out var ench0)
+                && ListContainsIgnoreCase(ench0.Tags, tag))
+            {
+                present = true;
+            }
+            else if (ExtraEnchantments.Count > 0)
+            {
+                for (int i = 0; i < ExtraEnchantments.Count; i++)
+                {
+                    if (Template.Enchantments.TryGetValue(ExtraEnchantments[i], out var exEnch)
+                        && ListContainsIgnoreCase(exEnch.Tags, tag))
+                    {
+                        present = true;
+                        break;
+                    }
+                }
+            }
+        }
 
         // Step 1: Permanent
         if (ExtraTags.Count > 0 && ExtraTags.Contains(tag)) present = true;
@@ -523,11 +620,19 @@ public sealed class CardInstance
         if (string.IsNullOrEmpty(tag)) return false;
         if (ListContainsIgnoreCase(Template.HiddenTags, tag)) return true;
         if (_questRewardHiddenTags.Count > 0 && _questRewardHiddenTags.Contains(tag)) return true;
-        if (!string.IsNullOrEmpty(Enchantment) &&
-            Template.Enchantments != null &&
-            Template.Enchantments.TryGetValue(Enchantment, out var ench) &&
-            ListContainsIgnoreCase(ench.HiddenTags, tag))
-            return true;
+        if (Template.Enchantments != null)
+        {
+            if (!string.IsNullOrEmpty(Enchantment) &&
+                Template.Enchantments.TryGetValue(Enchantment, out var ench0) &&
+                ListContainsIgnoreCase(ench0.HiddenTags, tag))
+                return true;
+            for (int i = 0; i < ExtraEnchantments.Count; i++)
+            {
+                if (Template.Enchantments.TryGetValue(ExtraEnchantments[i], out var exEnch) &&
+                    ListContainsIgnoreCase(exEnch.HiddenTags, tag))
+                    return true;
+            }
+        }
         if (tag.Equals("Tiny", StringComparison.OrdinalIgnoreCase) && IsTiny)
             return true;
         int bit = GetDynamicEffectTagBit(tag);
@@ -547,11 +652,20 @@ public sealed class CardInstance
         {
             foreach (var t in _questRewardTags) resolved.Add(t);
         }
-        if (!string.IsNullOrEmpty(Enchantment)
-            && Template.Enchantments != null
-            && Template.Enchantments.TryGetValue(Enchantment, out var ench))
+        if (Template.Enchantments != null)
         {
-            for (int i = 0; i < ench.Tags.Count; i++) resolved.Add(ench.Tags[i]);
+            if (!string.IsNullOrEmpty(Enchantment)
+                && Template.Enchantments.TryGetValue(Enchantment, out var ench0))
+            {
+                for (int i = 0; i < ench0.Tags.Count; i++) resolved.Add(ench0.Tags[i]);
+            }
+            for (int ei = 0; ei < ExtraEnchantments.Count; ei++)
+            {
+                if (Template.Enchantments.TryGetValue(ExtraEnchantments[ei], out var exEnch))
+                {
+                    for (int i = 0; i < exEnch.Tags.Count; i++) resolved.Add(exEnch.Tags[i]);
+                }
+            }
         }
 
         // Step 1: Permanent
@@ -603,21 +717,26 @@ public sealed class CardInstance
                 if (!ListContainsIgnoreCase(Template.HiddenTags, t)) yield return t;
         }
 
-        EnchantmentData? ench = null;
-        if (!string.IsNullOrEmpty(Enchantment) &&
-            Template.Enchantments != null &&
-            Template.Enchantments.TryGetValue(Enchantment, out ench))
+        HashSet<string>? emittedEnchHidden = null;
+        if (Template.Enchantments != null)
         {
-            for (int i = 0; i < ench.HiddenTags.Count; i++)
+            var allEnchs = GetAllEnchantments();
+            for (int ei = 0; ei < allEnchs.Count; ei++)
             {
-                var t = ench.HiddenTags[i];
-                if (!ListContainsIgnoreCase(Template.HiddenTags, t) && !_questRewardHiddenTags.Contains(t)) yield return t;
+                if (!Template.Enchantments.TryGetValue(allEnchs[ei], out var ench)) continue;
+                for (int i = 0; i < ench.HiddenTags.Count; i++)
+                {
+                    var t = ench.HiddenTags[i];
+                    if (ListContainsIgnoreCase(Template.HiddenTags, t) || _questRewardHiddenTags.Contains(t)) continue;
+                    emittedEnchHidden ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (emittedEnchHidden.Add(t)) yield return t;
+                }
             }
         }
         if (IsTiny
             && !ListContainsIgnoreCase(Template.HiddenTags, "Tiny")
             && !_questRewardHiddenTags.Contains("Tiny")
-            && (ench == null || !ListContainsIgnoreCase(ench.HiddenTags, "Tiny")))
+            && (emittedEnchHidden == null || !emittedEnchHidden.Contains("Tiny")))
             yield return "Tiny";
 
         int mask = GetDynamicEffectMask();
@@ -629,7 +748,7 @@ public sealed class CardInstance
                 var dt = TrackedDynamicEffectTags[i];
                 if (!ListContainsIgnoreCase(Template.HiddenTags, dt)
                     && !_questRewardHiddenTags.Contains(dt)
-                    && (ench == null || !ListContainsIgnoreCase(ench.HiddenTags, dt)))
+                    && (emittedEnchHidden == null || !emittedEnchHidden.Contains(dt)))
                     yield return dt;
             }
         }
@@ -820,8 +939,19 @@ public sealed class CardInstance
     /// 写入更高持久层（如 Permanent）时不再清空未到期的短时层（Day/Hour），表层附魔按 Hour ?? Day ?? Permanent 自动收敛。
     /// </summary>
     public void ApplyEnchantment(string? enchantment, DurationTarget duration, bool preventOverride = false)
+        => ApplyEnchantmentWithSlotLimit(enchantment, duration, preventOverride, maxSlots: 1);
+
+    /// <summary>
+    /// 多附魔统一入口：
+    /// - Tiny 永远正交于附魔槽，不占上限；
+    /// - maxSlots == 1 时保持原版单附魔覆盖语义；
+    /// - maxSlots &gt; 1 时，新附魔置顶为主附魔（槽位 0，驱动 3D 发光），旧附魔顺移至 ExtraEnchantments，超上限按队列淘汰最旧附魔；
+    /// - 重复施加已有附魔时不占新槽，仅将其置顶为主附魔。
+    /// </summary>
+    public void ApplyEnchantmentWithSlotLimit(string? enchantment, DurationTarget duration, bool preventOverride, int maxSlots)
     {
         if (string.IsNullOrEmpty(enchantment)) return;
+        int effectiveMaxSlots = Math.Clamp(maxSlots, 1, HardMaxEnchantmentSlots);
         // 官方 Tiny 为正交缩格状态属性，不占普通附魔槽也不得覆盖既有普通附魔（如 Shiny/Fiery）
         if (string.Equals(enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
             && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
@@ -830,8 +960,7 @@ public sealed class CardInstance
                 ModifyAttribute("Tiny", "Add", 1, duration);
             return;
         }
-        if (preventOverride && !string.IsNullOrEmpty(Enchantment)
-            && !string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase))
+        if (preventOverride && NonTinyEnchantmentCount >= effectiveMaxSlots)
             return;
 
         // 若此前以 Enchantment="Tiny" 构造/写入过缩格态，在叠加普通附魔前先将其无损落盘至对应属性层，避免 Rebuild 后缩格反弹
@@ -881,21 +1010,56 @@ public sealed class CardInstance
         }
 
         var prevNativeOutputs = CaptureNativeOutputAttributes();
+        int maxExtras = effectiveMaxSlots - 1;
         switch (duration)
         {
             case DurationTarget.Permanent:
+                if (maxExtras > 0)
+                {
+                    // 若已有旧永久主附魔且不等于新附魔，将其下推至永久额外槽位首部（最新在槽位 0，最旧在尾部淘汰）
+                    string? oldPerm = PermanentEnchantment;
+                    PermanentExtraEnchantments.RemoveAll(e => string.Equals(e, enchantment, StringComparison.OrdinalIgnoreCase));
+                    if (!string.IsNullOrEmpty(oldPerm)
+                        && !string.Equals(oldPerm, "Tiny", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(oldPerm, enchantment, StringComparison.OrdinalIgnoreCase))
+                    {
+                        PermanentExtraEnchantments.Insert(0, oldPerm);
+                    }
+                    while (PermanentExtraEnchantments.Count > maxExtras)
+                        PermanentExtraEnchantments.RemoveAt(PermanentExtraEnchantments.Count - 1);
+                }
+                else
+                {
+                    PermanentExtraEnchantments.Clear();
+                }
                 PermanentEnchantment = enchantment;
                 Enchantment = HourEnchantment ?? DayEnchantment ?? PermanentEnchantment;
+                SyncActiveExtraEnchantmentsFromPermanent(maxExtras);
                 break;
             case DurationTarget.Day:
                 DayEnchantment = enchantment;
                 Enchantment = HourEnchantment ?? DayEnchantment ?? PermanentEnchantment;
+                SyncActiveExtraEnchantmentsFromPermanent(Math.Max(maxExtras, PermanentExtraEnchantments.Count));
                 break;
             case DurationTarget.Hour:
                 HourEnchantment = enchantment;
                 Enchantment = HourEnchantment ?? DayEnchantment ?? PermanentEnchantment;
+                SyncActiveExtraEnchantmentsFromPermanent(Math.Max(maxExtras, PermanentExtraEnchantments.Count));
                 break;
             default:
+                if (maxExtras > 0)
+                {
+                    string? oldActive = Enchantment;
+                    ExtraEnchantments.RemoveAll(e => string.Equals(e, enchantment, StringComparison.OrdinalIgnoreCase));
+                    if (!string.IsNullOrEmpty(oldActive)
+                        && !string.Equals(oldActive, "Tiny", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(oldActive, enchantment, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ExtraEnchantments.Insert(0, oldActive);
+                    }
+                    while (ExtraEnchantments.Count > maxExtras)
+                        ExtraEnchantments.RemoveAt(ExtraEnchantments.Count - 1);
+                }
                 Enchantment = enchantment;
                 break;
         }
@@ -933,6 +1097,57 @@ public sealed class CardInstance
         return Rank(a) <= Rank(b) ? a : b;
     }
 
+    private void SyncActiveExtraEnchantmentsFromPermanent(int maxExtras)
+    {
+        ExtraEnchantments.Clear();
+        int cap = Math.Clamp(maxExtras, 0, HardMaxEnchantmentSlots - 1);
+        if (cap == 0) return;
+        for (int i = 0; i < PermanentExtraEnchantments.Count && ExtraEnchantments.Count < cap; i++)
+        {
+            var e = PermanentExtraEnchantments[i];
+            if (!string.IsNullOrEmpty(e)
+                && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(e, Enchantment, StringComparison.OrdinalIgnoreCase)
+                && !ListContainsIgnoreCase(ExtraEnchantments, e))
+            {
+                ExtraEnchantments.Add(e);
+            }
+        }
+    }
+
+    /// <summary>同步持久层额外附魔槽（供存档还原、镜像还原与二合一融合复用）。</summary>
+    public void SyncPermanentExtraEnchantments(IEnumerable<string>? extras)
+    {
+        var prevNativeOutputs = CaptureNativeOutputAttributes();
+        PermanentExtraEnchantments.Clear();
+        if (extras != null)
+        {
+            foreach (var raw in extras)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var trimmed = raw.Trim();
+                if (string.Equals(trimmed, "Tiny", StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.Equals(trimmed, PermanentEnchantment, StringComparison.OrdinalIgnoreCase)) continue;
+                if (ListContainsIgnoreCase(PermanentExtraEnchantments, trimmed)) continue;
+                if (!Data.GameDataRepository.IsSyntheticTestTemplate(Template)
+                    && !Template.IsCustomModCard
+                    && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (Template.Enchantments == null || Template.Enchantments.Count == 0) continue;
+                    string? canonical = Template.Enchantments.Keys.FirstOrDefault(
+                        k => string.Equals(k, trimmed, StringComparison.OrdinalIgnoreCase));
+                    if (canonical == null) continue;
+                    trimmed = canonical;
+                }
+                PermanentExtraEnchantments.Add(trimmed);
+                if (PermanentExtraEnchantments.Count >= HardMaxEnchantmentSlots - 1) break;
+            }
+        }
+        SyncActiveExtraEnchantmentsFromPermanent(PermanentExtraEnchantments.Count);
+        RebuildTierAndEnchantmentData();
+        PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
+    }
+
     /// <summary>P0-04/P0-07：一次性无损同步三层非战斗附魔并按 Hour ?? Day ?? Permanent 收敛表层附魔。</summary>
     internal void SyncNonCombatEnchantments(string? perm, string? day, string? hour)
     {
@@ -941,6 +1156,7 @@ public sealed class CardInstance
         DayEnchantment = string.IsNullOrEmpty(day) ? null : day;
         HourEnchantment = string.IsNullOrEmpty(hour) ? null : hour;
         Enchantment = HourEnchantment ?? DayEnchantment ?? PermanentEnchantment;
+        SyncActiveExtraEnchantmentsFromPermanent(PermanentExtraEnchantments.Count);
         RebuildTierAndEnchantmentData();
         PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
     }
@@ -961,17 +1177,22 @@ public sealed class CardInstance
                 DayEnchantment = null;
                 HourEnchantment = null;
                 Enchantment = null;
+                PermanentExtraEnchantments.Clear();
+                ExtraEnchantments.Clear();
                 break;
             case DurationTarget.Day:
                 DayEnchantment = null;
                 Enchantment = HourEnchantment ?? PermanentEnchantment;
+                SyncActiveExtraEnchantmentsFromPermanent(PermanentExtraEnchantments.Count);
                 break;
             case DurationTarget.Hour:
                 HourEnchantment = null;
                 Enchantment = DayEnchantment ?? PermanentEnchantment;
+                SyncActiveExtraEnchantmentsFromPermanent(PermanentExtraEnchantments.Count);
                 break;
             default:
                 Enchantment = HourEnchantment ?? DayEnchantment ?? PermanentEnchantment;
+                SyncActiveExtraEnchantmentsFromPermanent(PermanentExtraEnchantments.Count);
                 break;
         }
         RebuildTierAndEnchantmentData();
@@ -992,6 +1213,9 @@ public sealed class CardInstance
         _enchantmentAbilityIds.Clear();
         _enchantmentAbilities.Clear();
         _enchantmentAuras.Clear();
+        _abilityEnchantmentOwners.Clear();
+        _auraEnchantmentOwners.Clear();
+        _perEnchantmentBaseAttributes.Clear();
         ActiveAbilities.Clear();
         ActiveAuras.Clear();
         _questRewardTags.Clear();
@@ -1082,57 +1306,68 @@ public sealed class CardInstance
             }
         }
 
-        // 叠加附魔（P1-51：区分全局修饰型/无冲突属性与同名动作参数冲突，隔离全部 15 张可达卡附魔参数污染）
-        if (!string.IsNullOrEmpty(Enchantment) &&
-            Template.Enchantments != null &&
-            Template.Enchantments.TryGetValue(Enchantment, out var ench))
+        // 叠加全部生效附魔（支持多附魔按序叠加 + 每条附魔独立动作参数隔离域，防止多附魔或主卡同名动作参数互相污染）
+        var activeEnchantments = GetAllEnchantments();
+        for (int ei = 0; ei < activeEnchantments.Count; ei++)
         {
-            bool enchHasOwnEffects = ench.Abilities.Count > 0 || ench.Auras.Count > 0;
-            foreach (var (k, v) in ench.Attributes)
+            var enchName = activeEnchantments[ei];
+            if (Template.Enchantments != null && Template.Enchantments.TryGetValue(enchName, out var ench))
             {
-                bool hasExisting = BaseAttributes.TryGetValue(k, out double existingBase);
-                bool isolateToEnchantDomain = enchHasOwnEffects
-                    && EnchantmentActionParamAttributes.Contains(k)
-                    && hasExisting
-                    && Math.Abs(existingBase) > 1e-9;
-                if (isolateToEnchantDomain)
+                bool enchHasOwnEffects = ench.Abilities.Count > 0 || ench.Auras.Count > 0;
+                Dictionary<string, double>? perEnchIso = null;
+                foreach (var (k, v) in ench.Attributes)
                 {
-                    EnchantmentBaseAttributes[k] = v;
+                    bool hasExisting = BaseAttributes.TryGetValue(k, out double existingBase);
+                    bool isolateToEnchantDomain = enchHasOwnEffects
+                        && EnchantmentActionParamAttributes.Contains(k)
+                        && hasExisting
+                        && Math.Abs(existingBase) > 1e-9;
+                    if (isolateToEnchantDomain)
+                    {
+                        perEnchIso ??= new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                        perEnchIso[k] = v;
+                        if (!EnchantmentBaseAttributes.ContainsKey(k))
+                            EnchantmentBaseAttributes[k] = v;
+                    }
+                    else
+                    {
+                        // 物品若未在 Tiers 显式写 "Multicast": 1（如自定义卡或原版 Combat Core），其隐含基础施放次数为 1 而非 0，
+                        // 否则 Shiny 附魔写入 attributes.Multicast=+1 会变成 0+1=1 彻底失效。
+                        double curBase = hasExisting
+                            ? existingBase
+                            : (k.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
+                               && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                               && v > 0
+                                ? 1.0
+                                : 0.0);
+                        BaseAttributes[k] = curBase + v;
+                    }
                 }
-                else
+                if (perEnchIso != null)
+                    _perEnchantmentBaseAttributes[enchName] = perEnchIso;
+                foreach (var ab in ench.Abilities.Values)
                 {
-                    // 物品若未在 Tiers 显式写 "Multicast": 1（如自定义卡或原版 Combat Core），其隐含基础施放次数为 1 而非 0，
-                    // 否则 Shiny 附魔写入 attributes.Multicast=+1 会变成 0+1=1 彻底失效。
-                    double curBase = hasExisting
-                        ? existingBase
-                        : (k.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
-                           && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
-                           && v > 0
-                            ? 1.0
-                            : 0.0);
-                    BaseAttributes[k] = curBase + v;
+                    ActiveAbilities.Add(ab);
+                    _enchantmentAbilities.Add(ab);
+                    _abilityEnchantmentOwners[ab] = enchName;
+                    if (!string.IsNullOrEmpty(ab.Id))
+                        _enchantmentAbilityIds.Add(ab.Id);
+                }
+                foreach (var au in ench.Auras.Values)
+                {
+                    ActiveAuras.Add(au);
+                    _enchantmentAuras.Add(au);
+                    _auraEnchantmentOwners[au] = enchName;
                 }
             }
-            foreach (var ab in ench.Abilities.Values)
+            else if (string.Equals(enchName, "Tiny", StringComparison.OrdinalIgnoreCase)
+                     && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
             {
-                ActiveAbilities.Add(ab);
-                _enchantmentAbilities.Add(ab);
-                if (!string.IsNullOrEmpty(ab.Id))
-                    _enchantmentAbilityIds.Add(ab.Id);
+                // 官方 GameData.db 的 Template.Enchantments 字典不含 "Tiny" 键；
+                // 若调用方以 Enchantment="Tiny" 构造/附魔物品，兜底写入 BaseAttributes["Tiny"]=1，确保 IsTiny/EffectiveSize/SlotWidth 一致缩格生效。
+                if (!BaseAttributes.TryGetValue("Tiny", out double existingTiny) || existingTiny < 1)
+                    BaseAttributes["Tiny"] = 1;
             }
-            foreach (var au in ench.Auras.Values)
-            {
-                ActiveAuras.Add(au);
-                _enchantmentAuras.Add(au);
-            }
-        }
-        else if (string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
-                 && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
-        {
-            // 官方 GameData.db 的 Template.Enchantments 字典不含 "Tiny" 键；
-            // 若调用方以 Enchantment="Tiny" 构造/附魔物品，兜底写入 BaseAttributes["Tiny"]=1，确保 IsTiny/EffectiveSize/SlotWidth 一致缩格生效。
-            if (!BaseAttributes.TryGetValue("Tiny", out double existingTiny) || existingTiny < 1)
-                BaseAttributes["Tiny"] = 1;
         }
 
         // 叠加已完成 Quest 奖励（兼容永久完成与战中限时完成，兼容直接 Attributes 与按 Tier 缩放的 Reward.Tiers）
@@ -2230,16 +2465,31 @@ public sealed class CardInstance
     public bool IsEnchantmentAura(AuraDefinition? aura)
         => aura != null && _enchantmentAuras.Contains(aura);
 
+    public string? GetEnchantmentOwner(AbilityDefinition? ability)
+        => ability != null && _abilityEnchantmentOwners.TryGetValue(ability, out var owner) ? owner : null;
+
+    public string? GetEnchantmentOwner(AuraDefinition? aura)
+        => aura != null && _auraEnchantmentOwners.TryGetValue(aura, out var owner) ? owner : null;
+
     public bool HasIsolatedEnchantmentAttribute(string attr)
         => EnchantmentBaseAttributes.ContainsKey(attr);
 
+    public bool HasIsolatedEnchantmentAttributeFor(string? enchantmentName, string attr)
+        => !string.IsNullOrEmpty(enchantmentName)
+           && _perEnchantmentBaseAttributes.TryGetValue(enchantmentName, out var dict)
+           && dict.ContainsKey(attr);
+
     /// <summary>
-    /// D1-P1-09 (#118-4)：读取附魔隔离域最终动作参数值。
-    /// 严格隔离基础模板 BaseAttributes（无外部增益时维持精确隔离底值），同时叠加外部非模板持久/限时/战斗/光环增益与附魔专属光环输出。
+    /// D1-P1-09 (#118-4)：读取附魔隔离域最终动作参数值（多附魔时可按所属附魔名精准读取各自独立底值）。
     /// </summary>
-    public double GetEnchantmentAttribute(string attr)
+    public double GetEnchantmentAttribute(string attr, string? enchantmentName = null)
     {
-        double sum = EnchantmentBaseAttributes.GetValueOrDefault(attr, 0)
+        double enchBase = (!string.IsNullOrEmpty(enchantmentName)
+                           && _perEnchantmentBaseAttributes.TryGetValue(enchantmentName, out var perDict)
+                           && perDict.TryGetValue(attr, out var perVal))
+            ? perVal
+            : EnchantmentBaseAttributes.GetValueOrDefault(attr, 0);
+        double sum = enchBase
                    + EnchantmentAuraAdd.GetValueOrDefault(attr, 0);
         if (PermanentAdd.Count > 0 && PermanentAdd.TryGetValue(attr, out var pa)) sum += pa;
         if (HourAdd.Count > 0 && HourAdd.TryGetValue(attr, out var ha)) sum += ha;
@@ -2283,11 +2533,19 @@ public sealed class CardInstance
             ? GetEnchantmentAttribute(attr)
             : GetAttribute(attr);
 
-    /// <summary>D1-P1-09：按对象引用读取能力归属域属性值（引擎热路径优先调用，零同名 ID 碰撞）。</summary>
+    /// <summary>D1-P1-09：按对象引用读取能力归属域属性值（引擎热路径优先调用，多附魔按所属附魔精确隔离）。</summary>
     public double GetAttributeForAbility(string attr, AbilityDefinition? ability)
-        => (IsEnchantmentAbility(ability) && HasIsolatedEnchantmentAttribute(attr))
+    {
+        var ownerEnch = GetEnchantmentOwner(ability);
+        if (ownerEnch != null)
+        {
+            if (HasIsolatedEnchantmentAttributeFor(ownerEnch, attr))
+                return GetEnchantmentAttribute(attr, ownerEnch);
+        }
+        return (IsEnchantmentAbility(ability) && HasIsolatedEnchantmentAttribute(attr))
             ? GetEnchantmentAttribute(attr)
             : GetAttribute(attr);
+    }
 
     /// <summary>P0-08：带存在性判定的能力属性读取（兼容字符串重载）。</summary>
     public bool TryGetAttributeForAbility(string attr, string? abilityId, out double value)
@@ -2318,6 +2576,12 @@ public sealed class CardInstance
         {
             value = 0;
             return false;
+        }
+        var ownerEnch = GetEnchantmentOwner(ability);
+        if (ownerEnch != null && HasIsolatedEnchantmentAttributeFor(ownerEnch, attr))
+        {
+            value = GetEnchantmentAttribute(attr, ownerEnch);
+            return true;
         }
         if (IsEnchantmentAbility(ability) && HasIsolatedEnchantmentAttribute(attr))
         {
@@ -2631,6 +2895,12 @@ public sealed class CardInstance
             Enchantment = expectedEnch;
             needRebuild = true;
         }
+        if (ExtraEnchantments.Count != PermanentExtraEnchantments.Count
+            || !ExtraEnchantments.SequenceEqual(PermanentExtraEnchantments, StringComparer.OrdinalIgnoreCase))
+        {
+            SyncActiveExtraEnchantmentsFromPermanent(PermanentExtraEnchantments.Count);
+            needRebuild = true;
+        }
         if (Tier != PermanentTier)
         {
             Tier = PermanentTier;
@@ -2784,8 +3054,19 @@ public sealed class CardInstance
                        ? isEnchantmentCompatible(Template, e)
                        : (Template.Enchantments == null || Template.Enchantments.Count == 0 || Template.Enchantments.ContainsKey(e)));
 
+            int inheritCap = Math.Max(1, original.NonTinyEnchantmentCount);
+            if (original.PermanentExtraEnchantments.Count > 0)
+            {
+                // 从旧到新依次施加，确保最终顺序与原卡完全一致（主附魔最后施加置顶）
+                for (int i = original.PermanentExtraEnchantments.Count - 1; i >= 0; i--)
+                {
+                    var ex = original.PermanentExtraEnchantments[i];
+                    if (CanInherit(ex))
+                        ApplyEnchantmentWithSlotLimit(ex, ShorterDuration(DurationTarget.Permanent, maxDuration), preventOverride: false, maxSlots: inheritCap);
+                }
+            }
             if (CanInherit(original.PermanentEnchantment))
-                ApplyEnchantment(original.PermanentEnchantment, ShorterDuration(DurationTarget.Permanent, maxDuration), preventOverride: false);
+                ApplyEnchantmentWithSlotLimit(original.PermanentEnchantment, ShorterDuration(DurationTarget.Permanent, maxDuration), preventOverride: false, maxSlots: inheritCap);
             if (CanInherit(original.DayEnchantment))
                 ApplyEnchantment(original.DayEnchantment, ShorterDuration(DurationTarget.Day, maxDuration), preventOverride: false);
             if (CanInherit(original.HourEnchantment))
@@ -2831,6 +3112,8 @@ public sealed class CardInstance
         ScanEnch(HourEnchantment);
         ScanEnch(DayEnchantment);
         ScanEnch(PermanentEnchantment);
+        for (int i = 0; i < ExtraEnchantments.Count; i++) ScanEnch(ExtraEnchantments[i]);
+        for (int i = 0; i < PermanentExtraEnchantments.Count; i++) ScanEnch(PermanentExtraEnchantments[i]);
         return list;
     }
 
@@ -3068,6 +3351,12 @@ public sealed class CardInstance
             foreach (var (k, v) in DayMult) copy.DayMult[k] = v;
         if (DayAdditiveMult.Count > 0)
             foreach (var (k, v) in DayAdditiveMult) copy.DayAdditiveMult[k] = v;
+        if (PermanentExtraEnchantments.Count > 0)
+        {
+            for (int i = 0; i < PermanentExtraEnchantments.Count; i++)
+                copy.PermanentExtraEnchantments.Add(PermanentExtraEnchantments[i]);
+            copy.SyncActiveExtraEnchantmentsFromPermanent(PermanentExtraEnchantments.Count);
+        }
         if (ExtraTags.Count > 0)
             foreach (var t in ExtraTags) copy.ExtraTags.Add(t);
         if (PermanentRemovedTags.Count > 0)
@@ -3130,6 +3419,12 @@ public sealed class CardInstance
             foreach (var (k, v) in DayMult) copy.DayMult[k] = v;
         if (DayAdditiveMult.Count > 0)
             foreach (var (k, v) in DayAdditiveMult) copy.DayAdditiveMult[k] = v;
+        if (PermanentExtraEnchantments.Count > 0)
+        {
+            for (int i = 0; i < PermanentExtraEnchantments.Count; i++)
+                copy.PermanentExtraEnchantments.Add(PermanentExtraEnchantments[i]);
+            copy.SyncActiveExtraEnchantmentsFromPermanent(PermanentExtraEnchantments.Count);
+        }
         if (ExtraTags.Count > 0)
             foreach (var t in ExtraTags) copy.ExtraTags.Add(t);
         if (PermanentRemovedTags.Count > 0)

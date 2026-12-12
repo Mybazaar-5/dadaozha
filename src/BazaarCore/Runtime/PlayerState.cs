@@ -135,6 +135,9 @@ public sealed class PlayerState
 
     public int Day { get; set; } = 1;
     public int Hour { get; set; } = 1;
+
+    /// <summary>该玩家允许的单件物品最大非 Tiny 附魔槽数（默认 1，万物附魔/棱彩军械库最高 3）。</summary>
+    public int MaxEnchantmentSlots { get; set; } = 1;
     public int Wins { get; set; }
     public int Losses { get; set; }
     public bool IsEliminated { get; set; }

@@ -1742,16 +1742,55 @@ public sealed class RunEngine
                 _shop.ConsumeMonsterLootSelection(card);
 
             ETier nextTier = fuseTarget.Tier + 1;
-            // D1-P2-04：二合一融合必须按目标卡永久附魔（PermanentEnchantment）判定保留，不被临时 Day/Hour 附魔误遮蔽
+            // D1-P2-04 & 多附魔融合：按目标卡永久附魔判定保留；当附魔上限 > 1 时合并双方不重复永久附魔（目标主附魔优先置顶）
+            int maxEnchSlots = GetMaxEnchantmentSlots();
             EEnchantmentType? targetPermEnchantment = ResolveEntryPermanentEnchantment(fuseTarget);
             EEnchantmentType? cardPermEnchantment = ResolveEntryPermanentEnchantment(card);
             EEnchantmentType? finalEnchantment = targetPermEnchantment ?? cardPermEnchantment;
+            var fuseCoreForEnch = EnsureCoreCard(fuseTarget);
+            int prevExtraCount = fuseCoreForEnch.PermanentExtraEnchantments.Count;
             bool enchantmentChanged = finalEnchantment.HasValue && finalEnchantment != targetPermEnchantment;
-            if (enchantmentChanged)
+            if (maxEnchSlots > 1)
             {
-                var fuseCore = EnsureCoreCard(fuseTarget);
-                fuseCore.ApplyEnchantment(finalEnchantment!.Value.ToString(), DurationTarget.Permanent, preventOverride: false);
-                fuseTarget.Enchantment = ParseEnchantmentOrNull(fuseCore.Enchantment) ?? finalEnchantment;
+                var merged = new List<string>(maxEnchSlots);
+                foreach (var e in fuseCoreForEnch.GetAllPermanentEnchantments())
+                {
+                    if (!string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase)
+                        && !merged.Any(x => string.Equals(x, e, StringComparison.OrdinalIgnoreCase)))
+                        merged.Add(e);
+                }
+                if (card.CoreCard != null)
+                {
+                    foreach (var e in card.CoreCard.GetAllPermanentEnchantments())
+                    {
+                        if (merged.Count >= maxEnchSlots) break;
+                        if (!string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase)
+                            && !merged.Any(x => string.Equals(x, e, StringComparison.OrdinalIgnoreCase)))
+                            merged.Add(e);
+                    }
+                }
+                else if (cardPermEnchantment.HasValue && merged.Count < maxEnchSlots)
+                {
+                    var ce = cardPermEnchantment.Value.ToString();
+                    if (!string.Equals(ce, "Tiny", StringComparison.OrdinalIgnoreCase)
+                        && !merged.Any(x => string.Equals(x, ce, StringComparison.OrdinalIgnoreCase)))
+                        merged.Add(ce);
+                }
+                if (merged.Count > 0)
+                {
+                    if (enchantmentChanged)
+                        fuseCoreForEnch.ApplyEnchantmentWithSlotLimit(merged[0], DurationTarget.Permanent, preventOverride: false, maxSlots: maxEnchSlots);
+                    if (merged.Count > 1)
+                        fuseCoreForEnch.SyncPermanentExtraEnchantments(merged.Skip(1));
+                    fuseTarget.Enchantment = ParseEnchantmentOrNull(fuseCoreForEnch.Enchantment) ?? finalEnchantment;
+                    if (fuseCoreForEnch.PermanentExtraEnchantments.Count != prevExtraCount)
+                        _run.VisualBindingsRevision++;
+                }
+            }
+            else if (enchantmentChanged)
+            {
+                fuseCoreForEnch.ApplyEnchantmentWithSlotLimit(finalEnchantment!.Value.ToString(), DurationTarget.Permanent, preventOverride: false, maxSlots: 1);
+                fuseTarget.Enchantment = ParseEnchantmentOrNull(fuseCoreForEnch.Enchantment) ?? finalEnchantment;
             }
             // P2-48 & D1-P2-04：升阶前通过 CardInstance.MergeFromFusedCard 统一合入非价格类永久属性（Add/Mult/AdditiveMult）、标签与任务进度
             MergeShelfPermanentModifiersIntoFuseTarget(card, fuseTarget);
@@ -2766,6 +2805,7 @@ public sealed class RunEngine
 
             if (!_run.ActiveHextechIds.Contains(chosenHexMeta.Id, StringComparer.OrdinalIgnoreCase))
                 _run.ActiveHextechIds.Add(chosenHexMeta.Id);
+        _run.VisualBindingsRevision++;
             _run.HextechStageIndex = Math.Max(_run.HextechStageIndex, Math.Max(1, _run.PendingHextechStage));
             _run.PendingHextechStage = 0;
             _run.IsInHextechSelection = false;
@@ -2837,16 +2877,55 @@ public sealed class RunEngine
             o.ExtraSimCards.Add(card);
             _run.PendingTransientSimCards.Add(card);
 
-            // P1-38 & D1-P2-04：按目标卡永久附魔（PermanentEnchantment）保留既有附魔，不被临时附魔误遮蔽
+            // P1-38 & D1-P2-04 & 多附魔融合：上限 > 1 时合并双方不重复永久附魔
+            int maxEnchSlots2 = GetMaxEnchantmentSlots();
             EEnchantmentType? targetPermEnchantment = ResolveEntryPermanentEnchantment(fuseTarget);
             EEnchantmentType? cardPermEnchantment = ResolveEntryPermanentEnchantment(card);
             EEnchantmentType? fusedEnchantment = targetPermEnchantment ?? cardPermEnchantment;
+            var fuseCore2 = EnsureCoreCard(fuseTarget);
+            int prevExtraCount2 = fuseCore2.PermanentExtraEnchantments.Count;
             bool enchantmentChanged = fusedEnchantment.HasValue && fusedEnchantment != targetPermEnchantment;
-            if (enchantmentChanged)
+            if (maxEnchSlots2 > 1)
             {
-                var fuseCore = EnsureCoreCard(fuseTarget);
-                fuseCore.ApplyEnchantment(fusedEnchantment!.Value.ToString(), DurationTarget.Permanent, preventOverride: false);
-                fuseTarget.Enchantment = ParseEnchantmentOrNull(fuseCore.Enchantment) ?? fusedEnchantment;
+                var merged2 = new List<string>(maxEnchSlots2);
+                foreach (var e in fuseCore2.GetAllPermanentEnchantments())
+                {
+                    if (!string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase)
+                        && !merged2.Any(x => string.Equals(x, e, StringComparison.OrdinalIgnoreCase)))
+                        merged2.Add(e);
+                }
+                if (card.CoreCard != null)
+                {
+                    foreach (var e in card.CoreCard.GetAllPermanentEnchantments())
+                    {
+                        if (merged2.Count >= maxEnchSlots2) break;
+                        if (!string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase)
+                            && !merged2.Any(x => string.Equals(x, e, StringComparison.OrdinalIgnoreCase)))
+                            merged2.Add(e);
+                    }
+                }
+                else if (cardPermEnchantment.HasValue && merged2.Count < maxEnchSlots2)
+                {
+                    var ce = cardPermEnchantment.Value.ToString();
+                    if (!string.Equals(ce, "Tiny", StringComparison.OrdinalIgnoreCase)
+                        && !merged2.Any(x => string.Equals(x, ce, StringComparison.OrdinalIgnoreCase)))
+                        merged2.Add(ce);
+                }
+                if (merged2.Count > 0)
+                {
+                    if (enchantmentChanged)
+                        fuseCore2.ApplyEnchantmentWithSlotLimit(merged2[0], DurationTarget.Permanent, preventOverride: false, maxSlots: maxEnchSlots2);
+                    if (merged2.Count > 1)
+                        fuseCore2.SyncPermanentExtraEnchantments(merged2.Skip(1));
+                    fuseTarget.Enchantment = ParseEnchantmentOrNull(fuseCore2.Enchantment) ?? fusedEnchantment;
+                    if (fuseCore2.PermanentExtraEnchantments.Count != prevExtraCount2)
+                        _run.VisualBindingsRevision++;
+                }
+            }
+            else if (enchantmentChanged)
+            {
+                fuseCore2.ApplyEnchantmentWithSlotLimit(fusedEnchantment!.Value.ToString(), DurationTarget.Permanent, preventOverride: false, maxSlots: 1);
+                fuseTarget.Enchantment = ParseEnchantmentOrNull(fuseCore2.Enchantment) ?? fusedEnchantment;
             }
 
             ETier nextTier = isSameTierFuse ? fuseTarget.Tier + 1 : card.Tier;
@@ -4704,6 +4783,35 @@ public sealed class RunEngine
         // 避免同模板多实例或外部传入重复键在战斗模拟及构表阶段发生碰撞；同时严禁任何 Encounter 卡混入 oppEntries。
         EnsureUniqueOpponentCardIds(p2Core);
 
+        // 棱彩军械库对称机制（S017 #1543）：玩家持有棱彩军械库时，对手盘面每件物品也随机追加 1 层不重复的合法附魔
+        var activeHexForCombat = _run.ActiveHextechIds.Count > 0
+            ? HextechAugmentCatalog.ResolveSummary(_run.ActiveHextechIds)
+            : HextechActiveSummary.Empty;
+        p2Core.MaxEnchantmentSlots = Math.Max(p2Core.MaxEnchantmentSlots, GetMaxEnchantmentSlots());
+        if (activeHexForCombat.OpponentRandomBonusEnchantment && p2Core.Hand.Cards.Count > 0)
+        {
+            var oppEnchRng = new Random(HashCode.Combine(combatSeed, _run.Day, _run.Hour, "prismatic_armory_opp"));
+            bool oppEnchantedAny = false;
+            foreach (var oppItem in p2Core.Hand.Cards)
+            {
+                if (!string.Equals(oppItem.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                int targetCap = Math.Clamp(oppItem.NonTinyEnchantmentCount + 1, 1, CardInstance.HardMaxEnchantmentSlots);
+                if (oppItem.NonTinyEnchantmentCount >= CardInstance.HardMaxEnchantmentSlots)
+                    continue;
+                string? bonusEnch = ShopEngine.PickRandomLegalEnchantment(oppItem.Template, oppEnchRng, oppItem.GetAllEnchantments());
+                if (string.IsNullOrWhiteSpace(bonusEnch))
+                    continue;
+                oppItem.ApplyEnchantmentWithSlotLimit(bonusEnch, DurationTarget.Permanent, preventOverride: false, maxSlots: targetCap);
+                oppEnchantedAny = true;
+            }
+            if (oppEnchantedAny)
+            {
+                p2Core.PrepareForCombat();
+                _run.VisualBindingsRevision++;
+            }
+        }
+
         // #865-#872 战前快照光环预求值契约：
         // 原版客户端战后 ReplayState.OnEnter() 销毁战中卡后直接从 CombatSpawnSim.Cards 重建对手卡牌与悬停数值。
         // 必须在构造 oppEntries 前先行对 (p1Core, p2Core) 执行局外光环求值，确保敌方任务奖励光环（如丝绸围巾 Quest_1 +275 护盾）、
@@ -5889,6 +5997,7 @@ public sealed class RunEngine
             Wins = (int)_run.Victories,
             Losses = (int)_run.Defeats,
             FatesUsed = _run.FatesUsed,
+            MaxEnchantmentSlots = GetMaxEnchantmentSlots(),
         };
         if (_run.ExclusionSetInitialized)
         {
@@ -5961,6 +6070,9 @@ public sealed class RunEngine
         var index = _archetypeIndex ?? _shop.ArchetypeIndex ?? (_shop.ArchetypeIndex = CardArchetypeIndex.Build(_pool, _repo));
         return index.GetArchetypeMask;
     }
+
+    public int GetMaxEnchantmentSlots()
+        => HextechAugmentCatalog.ComputeMaxEnchantmentSlots(_run.CustomRules, _run.ActiveHextechIds);
 
     private PlayerState BuildCorePlayerFromRun() => BuildCorePlayerAndMapFromRun().Player;
 
@@ -6973,10 +7085,14 @@ public sealed class RunEngine
             else
             {
                 var coreTpl = _repo.GetCard(RunState.ResolveCoreTemplateId(card));
-                if (!TryPickPedestalEnchantment(behavior, coreTpl, card.Enchantment, out EEnchantmentType chosen, out string? rejectReason))
+                int maxEnchSlots = GetMaxEnchantmentSlots();
+                var existingEnchs = coreCard.GetAllEnchantments();
+                if (!TryPickPedestalEnchantment(behavior, coreTpl, card.Enchantment, out EEnchantmentType chosen, out string? rejectReason, existingEnchs))
                     return NotAllowed(rejectReason ?? "该卡牌不支持当前祭坛附魔或已拥有相同附魔");
-                card.Enchantment = chosen;
-                coreCard.ApplyEnchantment(chosen.ToString(), DurationTarget.Permanent, preventOverride: false);
+                coreCard.ApplyEnchantmentWithSlotLimit(chosen.ToString(), DurationTarget.Permanent, preventOverride: false, maxSlots: maxEnchSlots);
+                card.Enchantment = ParseEnchantmentOrNull(coreCard.Enchantment) ?? chosen;
+                if (maxEnchSlots > 1 || coreCard.ExtraEnchantments.Count > 0)
+                    _run.VisualBindingsRevision++;
 
                 o.Events.Add(new GameSimEventPedestalActivated());
                 o.Events.Add(new GameSimEventCardEnchanted
@@ -7408,7 +7524,8 @@ public sealed class RunEngine
         BazaarCore.Models.CardTemplate? cardTpl,
         EEnchantmentType? currentEnchantment,
         out EEnchantmentType chosen,
-        out string? rejectReason)
+        out string? rejectReason,
+        IReadOnlyCollection<string>? existingEnchantments = null)
     {
         chosen = default;
         rejectReason = null;
@@ -7441,7 +7558,9 @@ public sealed class RunEngine
                 rejectReason = $"该卡牌不支持 {fixedEnch} 附魔";
                 return false;
             }
-            if (currentEnchantment.HasValue && currentEnchantment.Value == fixedEnch)
+            bool alreadyHasFixed = (currentEnchantment.HasValue && currentEnchantment.Value == fixedEnch)
+                || (existingEnchantments != null && existingEnchantments.Any(e => string.Equals(e, fixedEnch.ToString(), StringComparison.OrdinalIgnoreCase)));
+            if (alreadyHasFixed)
             {
                 rejectReason = $"该卡牌已拥有 {fixedEnch} 附魔，无法重复附魔";
                 return false;
@@ -7459,7 +7578,8 @@ public sealed class RunEngine
                 var pool = rawWeighted
                     .Where(w => Enum.TryParse<EEnchantmentType>(w.Enchantment, true, out _))
                     .Where(w => eligibleKeys == null || eligibleKeys.Contains(w.Enchantment))
-                    .Where(w => !currentEnchantment.HasValue || !w.Enchantment.Equals(currentEnchantment.Value.ToString(), StringComparison.OrdinalIgnoreCase))
+                    .Where(w => (!currentEnchantment.HasValue || !w.Enchantment.Equals(currentEnchantment.Value.ToString(), StringComparison.OrdinalIgnoreCase))
+                                && (existingEnchantments == null || !existingEnchantments.Any(e => string.Equals(e, w.Enchantment, StringComparison.OrdinalIgnoreCase))))
                     .ToList();
 
                 if (pool.Count == 0)
@@ -12148,6 +12268,20 @@ public sealed class RunEngine
         }
     }
 
+    private bool IsCurrentSelectionEncounterChoice()
+    {
+        if (_run.State != ERunState.Choice || _run.SelectionSet.Count == 0)
+            return false;
+        foreach (string sid in _run.SelectionSet)
+        {
+            if (!_run.Cards.TryGetValue(sid, out var entry))
+                return false;
+            if (entry.Type is not (ECardType.EventEncounter or ECardType.CombatEncounter or ECardType.PedestalEncounter or ECardType.PvpEncounter))
+                return false;
+        }
+        return true;
+    }
+
     /// <summary>
     /// P1-17：消费 OutOfCombatBatchResult 中由 TActionGameDealCards / TActionGameReroll（含 SpawnCount 透传）/ TActionExitSelection 产生的队列请求。
     /// </summary>
@@ -12164,7 +12298,9 @@ public sealed class RunEngine
                 string rerollType = string.IsNullOrWhiteSpace(rawType) ? "All" : rawType.Trim();
                 if (rerollType.Equals("AllEncounters", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (_run.State == ERunState.Choice)
+                    // #1594 护栏：仅当当前 Choice 货架确实是遭遇选择（EventEncounter/CombatEncounter/PedestalEncounter/PvpEncounter）时才重抽小时遭遇；
+                    // 若当前正处于物品/技能拾取货架（SelectionSet 含非遭遇卡），卖罗盘/代币不得清空待拾取物品。
+                    if (IsCurrentSelectionEncounterChoice())
                     {
                         _run.SelectionsMadeInCurrentContext = 0;
                         events.AddRange(DealHourEncountersAndClearActive(spawnCountOverride: spawnCount));

@@ -111,6 +111,7 @@ public sealed class PvpGhostPool : IDisposable
         public List<string>? CompletedQuests { get; init; }
         public Dictionary<string, double>? QuestProgress { get; init; }
         public List<string>? ExtraTags { get; init; }
+        public List<string>? ExtraEnchantments { get; init; }
     }
 
     public sealed class GhostSkill
@@ -3469,6 +3470,7 @@ public sealed class PvpGhostPool : IDisposable
                 CompletedQuests = completedQuests,
                 QuestProgress = questProgress,
                 ExtraTags = extraTags,
+                ExtraEnchantments = entry.CoreCard?.PermanentExtraEnchantments is { Count: > 0 } pee ? new List<string>(pee) : null,
             });
         }
 
@@ -5775,6 +5777,9 @@ public sealed class PvpGhostPool : IDisposable
                     }
                 }
             }
+
+            if (it.ExtraEnchantments is { Count: > 0 })
+                card.SyncPermanentExtraEnchantments(it.ExtraEnchantments);
 
             if (it.ExtraTags is { Count: > 0 })
             {

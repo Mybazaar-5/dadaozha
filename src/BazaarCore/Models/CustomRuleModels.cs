@@ -492,7 +492,7 @@ public static class MutatorCatalog
         new(TurboFrenzy, "极速狂潮", "全员物品冷却 -35%（下限 500ms），沙暴提前 5 秒启动", "pace", +0.25, IsPositive: false,
             TargetHook: "CombatSimulator",
             Parameters: new Dictionary<string, double> { ["cooldownReductionPct"] = 0.35, ["minCooldownMs"] = 500, ["sandstormOffsetMs"] = -5000 }),
-        new(AllEnchanted, "万物附魔", "商店、战利品、奇遇生成的所有物品 100% 附带合法随机附魔", null, +0.15, IsPositive: true,
+        new(AllEnchanted, "万物附魔", "商店、战利品、奇遇生成的所有物品 100% 附带合法随机附魔，且单件物品附魔槽上限 +1（迷你不占槽）", null, +0.15, IsPositive: true,
             TargetHook: "ShopEngine/SpawnQuery",
             Parameters: new Dictionary<string, double> { ["enchantChance"] = 1.0 }),
         new(DoubleEconomy, "双倍经济", "初始金币、每日收入、战斗与卖卡金币全部 ×2，物价不变", "econ", -0.10, IsPositive: true,
@@ -1831,6 +1831,8 @@ public sealed record HextechAugmentMetadata(
     int MonsterLootTierBonus = 0,
     double EventAndPedestalWeightMultiplier = 1.0,
     double ShopEnchantChance = 0.0,
+    int ExtraEnchantmentSlots = 0,
+    bool OpponentRandomBonusEnchantment = false,
     int ExtraCrossHeroShopItems = 0,
     int CombatWinBonusGold = 0,
     // 持续战斗修正参数（按持有方 P1 / P2 独立生效；仅明确声明双方/全场的环境条款对称生效）
@@ -1867,6 +1869,8 @@ public sealed class HextechActiveSummary
     public int MonsterLootTierBonus { get; init; }
     public double EventAndPedestalWeightMultiplier { get; init; } = 1.0;
     public double ShopEnchantChance { get; init; }
+    public int ExtraEnchantmentSlots { get; init; }
+    public bool OpponentRandomBonusEnchantment { get; init; }
     public int ExtraCrossHeroShopItems { get; init; }
     public int CombatWinBonusGold { get; init; }
 
@@ -2047,10 +2051,10 @@ public static class HextechAugmentCatalog
             BonusMulticast: 1),
 
         new("hex_p_prismatic_armory", HextechTier.Prismatic, "棱彩", "棱彩军械库", "Prismatic Armory",
-            "商店、战利品与奇遇生成的所有物品 100% 附带合法随机附魔，并立即获赠 1 件带附魔随机黄金物品！",
+            "商店、战利品与奇遇生成的所有物品 100% 附带合法随机附魔，单件物品附魔槽上限 +1（可与万物附魔叠加至 3 层，迷你不占槽），对手盘面物品也会随机追加 1 层附魔，并立即获赠 1 件带附魔随机黄金物品！",
             ConflictGroup: "hex_enchant", ScoreMultiplierDelta: 0.20,
             BaseVisualTemplateId: "5e193004-5e5f-4166-96a0-9a51a3ef8443", AccentColor: "#D966FF", // Flanking Shield
-            InstantEnchantedGoldItems: 1, ShopEnchantChance: 1.0),
+            InstantEnchantedGoldItems: 1, ShopEnchantChance: 1.0, ExtraEnchantmentSlots: 1, OpponentRandomBonusEnchantment: true),
 
         new("hex_p_infinite_wealth", HextechTier.Prismatic, "棱彩", "黄金帝国", "Golden Empire",
             "立即获得 +45 金币与 +8 每日收入，且此后所有常规商店购买价格统一 6.5 折（最低 1 金）！",
@@ -2303,6 +2307,8 @@ public static class HextechAugmentCatalog
         int lootTierBonus = 0;
         double eventWeightMult = 1.0;
         double shopEnchantChance = 0.0;
+        int extraEnchSlots = 0;
+        bool oppBonusEnch = false;
         int extraCrossHeroShop = 0;
         int combatWinGold = 0;
 
@@ -2341,6 +2347,8 @@ public static class HextechAugmentCatalog
             lootTierBonus += m.MonsterLootTierBonus;
             eventWeightMult *= m.EventAndPedestalWeightMultiplier;
             shopEnchantChance = Math.Max(shopEnchantChance, m.ShopEnchantChance);
+            extraEnchSlots += m.ExtraEnchantmentSlots;
+            if (m.OpponentRandomBonusEnchantment) oppBonusEnch = true;
             extraCrossHeroShop += m.ExtraCrossHeroShopItems;
             combatWinGold += m.CombatWinBonusGold;
 
@@ -2401,6 +2409,8 @@ public static class HextechAugmentCatalog
             MonsterLootTierBonus = Math.Clamp(lootTierBonus, 0, 3),
             EventAndPedestalWeightMultiplier = Math.Clamp(eventWeightMult, 0.25, 10.0),
             ShopEnchantChance = Math.Clamp(shopEnchantChance, 0.0, 1.0),
+            ExtraEnchantmentSlots = Math.Clamp(extraEnchSlots, 0, 2),
+            OpponentRandomBonusEnchantment = oppBonusEnch,
             ExtraCrossHeroShopItems = Math.Clamp(extraCrossHeroShop, 0, 4),
             CombatWinBonusGold = Math.Clamp(combatWinGold, 0, 100),
             CooldownReductionPct = Math.Clamp(cdrPct, 0.0, 0.70),
@@ -2424,6 +2434,17 @@ public static class HextechAugmentCatalog
             PeriodicChargeIntervalMs = combinedChargeInterval,
             ScoreMultiplierDelta = Math.Round(scoreDelta, 2)
         };
+    }
+
+    /// <summary>计算当前对局允许的单件物品最大非 Tiny 附魔槽数（基础 1，万物附魔 +1，棱彩军械库 +1，硬上限 3）。</summary>
+    public static int ComputeMaxEnchantmentSlots(CustomRunRuleSet? rules, IReadOnlyCollection<string>? activeHextechIds)
+    {
+        int slots = 1;
+        if (rules?.HasMutator(MutatorCatalog.AllEnchanted) == true)
+            slots += 1;
+        if (activeHextechIds is { Count: > 0 })
+            slots += ResolveSummary(activeHextechIds).ExtraEnchantmentSlots;
+        return Math.Clamp(slots, 1, Runtime.CardInstance.HardMaxEnchantmentSlots);
     }
 
     /// <summary>从玩家/幽灵技能列表中的虚拟海克斯技能（"sys_hextech:&lt;id&gt;"）提取去重后的激活海克斯 ID 列表。</summary>

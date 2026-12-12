@@ -20,6 +20,69 @@ namespace BazaarLauncher.Core;
 /// </summary>
 internal sealed partial class ModContentSyncClient
 {
+    public sealed class MultiEnchantmentEntry
+    {
+        public string[] All = Array.Empty<string>();
+        public string[] AllZh = Array.Empty<string>();
+        public string TitlePrefixRich = string.Empty;
+        public string[] ExtraLinesZh = Array.Empty<string>();
+    }
+
+    private static volatile Dictionary<string, MultiEnchantmentEntry> _multiEnchantments
+        = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
+    public static int CurrentMaxEnchantmentSlots { get; private set; } = 1;
+    public static bool HasAnyMultiEnchantments => _multiEnchantments.Count > 0;
+
+    public static bool TryGetMultiEnchantment(string instanceId, out MultiEnchantmentEntry entry)
+    {
+        entry = null;
+        if (string.IsNullOrEmpty(instanceId)) return false;
+        var map = _multiEnchantments;
+        return map != null && map.Count > 0 && map.TryGetValue(instanceId, out entry) && entry != null;
+    }
+
+    private static string[] ReadNonEmptyStrings(JArray arr)
+    {
+        if (arr == null || arr.Count == 0) return Array.Empty<string>();
+        var list = new List<string>(arr.Count);
+        for (int i = 0; i < arr.Count; i++)
+        {
+            string s = arr[i]?.ToString();
+            if (!string.IsNullOrEmpty(s)) list.Add(s);
+        }
+        return list.Count > 0 ? list.ToArray() : Array.Empty<string>();
+    }
+
+    private static void UpdateMultiEnchantmentSideband(JObject root)
+    {
+        if (root == null) return;
+        int maxSlots = root["maxEnchantmentSlots"]?.Value<int>() ?? 1;
+        CurrentMaxEnchantmentSlots = Math.Max(1, Math.Min(3, maxSlots));
+        var next = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
+        if (root["extraEnchantments"] is JObject eeObj)
+        {
+            foreach (var prop in eeObj.Properties())
+            {
+                if (prop.Value is not JObject itemObj) continue;
+                var all = ReadNonEmptyStrings(itemObj["all"] as JArray);
+                var allZh = ReadNonEmptyStrings(itemObj["allZh"] as JArray);
+                string prefix = itemObj["titlePrefixRich"]?.ToString() ?? string.Empty;
+                var lines = ReadNonEmptyStrings(itemObj["extraLinesZh"] as JArray);
+                if (!string.IsNullOrEmpty(prefix) || lines.Length > 0)
+                {
+                    next[prop.Name] = new MultiEnchantmentEntry
+                    {
+                        All = all,
+                        AllZh = allZh,
+                        TitlePrefixRich = prefix,
+                        ExtraLinesZh = lines,
+                    };
+                }
+            }
+        }
+        _multiEnchantments = next;
+    }
+
     internal sealed class ServerModEntry
     {
         public string Id { get; set; } = string.Empty;
@@ -988,6 +1051,9 @@ internal sealed partial class ModContentSyncClient
             var texts = new List<CardTextOverride>();
             var activeContents = new List<ServerCustomContentItem>();
             var activeDonors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 多附魔侧信道同步（纯原版 0 Mod 局亦同样生效）
+            UpdateMultiEnchantmentSideband(root);
 
             // P0-18：同步解析 templateCatalog 更新 _activeDonorTemplateIds 并补充模板级绑定
             JToken catalogToken = root["templateCatalog"] ?? root["templates"];

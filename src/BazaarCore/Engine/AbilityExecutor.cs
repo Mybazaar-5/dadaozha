@@ -1765,7 +1765,17 @@ public static class AbilityExecutor
 
                 case "TActionCardDisable":
                 {
-                    foreach (var rawCard in ResolveActionTargets(action.Target, ctx, targetCount))
+                    // 官服语义（如 Tractor Beam：Destroy the next item to the right）：
+                    // 当 Target 为 TTargetCardPositional + AllRightCards/AllLeftCards 且未显式指定 TargetCount 时，
+                    // 顺序扫描同方向未摧毁目标，每次触发仅摧毁紧邻的 1 件有效目标（避免一次清空整排右侧/左侧物品）。
+                    bool stopAfterFirstDirectional = !targetCount.HasValue
+                        && string.Equals(action.Target?.Type, "TTargetCardPositional", StringComparison.Ordinal)
+                        && (string.Equals(action.Target?.TargetMode, "AllRightCards", StringComparison.Ordinal)
+                            || string.Equals(action.Target?.TargetMode, "AllLeftCards", StringComparison.Ordinal));
+                    var disableTargets = ResolveActionTargets(action.Target, ctx, targetCount);
+                    if (stopAfterFirstDirectional && string.Equals(action.Target?.TargetMode, "AllLeftCards", StringComparison.Ordinal))
+                        disableTargets.Reverse();
+                    foreach (var rawCard in disableTargets)
                     {
                         if (rawCard.IsDestroyed || rawCard.IsDisabled) continue;
                         var rawOwner = TargetResolver.FindOwner(rawCard, ctx);
@@ -1793,6 +1803,8 @@ public static class AbilityExecutor
                         });
                         DispatchDetailed(ctx, "TTriggerOnCardDisabled", cardOwner, sourceCard, card, cardOwner);
                         DispatchDetailed(ctx, "TTriggerOnCardPerformedDestruction", ctx.SelfPlayer, sourceCard, card, cardOwner);
+                        if (stopAfterFirstDirectional)
+                            break;
                     }
                     return true;
                 }
@@ -1891,11 +1903,13 @@ public static class AbilityExecutor
                         {
                             continue;
                         }
+                        var cardOwner = TargetResolver.FindOwner(card, ctx);
+                        int maxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.HardMaxEnchantmentSlots);
                         string? prevEnch = card.Enchantment;
-                        card.ApplyEnchantment(action.Enchantment, durationTarget, preventOverride);
-                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal))
+                        int prevCount = card.NonTinyEnchantmentCount;
+                        card.ApplyEnchantmentWithSlotLimit(action.Enchantment, durationTarget, preventOverride, maxSlots);
+                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal) || card.NonTinyEnchantmentCount != prevCount)
                         {
-                            var cardOwner = TargetResolver.FindOwner(card, ctx);
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
                             {
                                 TimeMs = ctx.TimeMs,
@@ -1939,7 +1953,9 @@ public static class AbilityExecutor
 
                     foreach (var card in targets)
                     {
-                        if (preventOverride && !string.IsNullOrEmpty(card.Enchantment))
+                        var cardOwner = TargetResolver.FindOwner(card, ctx);
+                        int maxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.HardMaxEnchantmentSlots);
+                        if (preventOverride && card.NonTinyEnchantmentCount >= maxSlots)
                             continue;
 
                         List<(string Enchantment, double Weight)> eligible;
@@ -1964,10 +1980,10 @@ public static class AbilityExecutor
                             continue;
                         }
                         if (eligible.Count == 0) continue;
-                        if (!preventOverride && !string.IsNullOrEmpty(card.Enchantment))
+                        if (card.NonTinyEnchantmentCount > 0)
                         {
                             var nonSame = eligible
-                                .Where(p => !string.Equals(p.Enchantment, card.Enchantment, StringComparison.OrdinalIgnoreCase))
+                                .Where(p => !card.HasEnchantment(p.Enchantment))
                                 .ToList();
                             if (nonSame.Count > 0)
                                 eligible = nonSame;
@@ -1994,10 +2010,10 @@ public static class AbilityExecutor
                         }
 
                         string? prevEnch = card.Enchantment;
-                        card.ApplyEnchantment(picked, durationTarget, preventOverride);
-                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal))
+                        int prevCount = card.NonTinyEnchantmentCount;
+                        card.ApplyEnchantmentWithSlotLimit(picked, durationTarget, preventOverride, maxSlots);
+                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal) || card.NonTinyEnchantmentCount != prevCount)
                         {
-                            var cardOwner = TargetResolver.FindOwner(card, ctx);
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
                             {
                                 TimeMs = ctx.TimeMs,

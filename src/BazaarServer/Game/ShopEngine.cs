@@ -313,23 +313,36 @@ public sealed class ShopEngine
         return false;
     }
 
-    public static string? PickRandomLegalEnchantment(BazaarCore.Models.CardTemplate? coreTpl, Random rng)
+    public static string? PickRandomLegalEnchantment(
+        BazaarCore.Models.CardTemplate? coreTpl,
+        Random rng,
+        IReadOnlyCollection<string>? excludeEnchantments = null)
     {
         if (coreTpl != null)
         {
             if (coreTpl.Enchantments is not { Count: > 0 } supported)
                 return null;
+            bool IsExcluded(string name)
+            {
+                if (excludeEnchantments == null || excludeEnchantments.Count == 0) return false;
+                foreach (var ex in excludeEnchantments)
+                {
+                    if (string.Equals(ex, name, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                return false;
+            }
             var eligible = new List<string>(supported.Count);
             for (int i = 0; i < EnchantmentNames.All.Length; i++)
             {
                 string e = EnchantmentNames.All[i];
-                if (supported.ContainsKey(e))
+                if (supported.ContainsKey(e) && !IsExcluded(e))
                     eligible.Add(e);
             }
             if (eligible.Count > 0)
                 return eligible[rng.Next(eligible.Count)];
             var customKeys = supported.Keys
-                .Where(k => !IsDeprecatedEnchantmentName(k))
+                .Where(k => !IsDeprecatedEnchantmentName(k) && !IsExcluded(k))
                 .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
                 .ToList();
             return customKeys.Count > 0 ? customKeys[rng.Next(customKeys.Count)] : null;
@@ -2642,16 +2655,31 @@ public sealed class ShopEngine
         _chances.CurrentDay = day;
         string hero = _run.Hero.ToString();
 
+        var ownedSkillMaxTiers = BuildOwnedSkillMaxTiers(playerState);
         var effectiveOwnedMaxTiers = ownedMaxTiers != null
             ? new Dictionary<string, CardTier>(ownedMaxTiers, StringComparer.OrdinalIgnoreCase)
             : (isMerchant ? BuildOwnedMaxTiers(_run, playerState) : null);
         if (ownedMaxTiers == null && isMerchant && effectiveOwnedMaxTiers != null)
         {
-            foreach (var (skId, skTier) in BuildOwnedSkillMaxTiers(playerState))
+            foreach (var (skId, skTier) in ownedSkillMaxTiers)
             {
                 var coreSkTier = ToCoreTier(skTier);
                 if (!effectiveOwnedMaxTiers.TryGetValue(skId, out var curTier) || coreSkTier > curTier)
                     effectiveOwnedMaxTiers[skId] = coreSkTier;
+            }
+        }
+        else if (ownedMaxTiers == null && !isMerchant && ownedSkillMaxTiers.Count > 0)
+        {
+            // 非商人技能事件（如黄金技能事件/免费技能三选一）：将已满阶（Diamond+）技能纳入 SpawnQueryEngine 过滤，
+            // 防止无尽后期反复刷出已满阶技能（不提示升级且点买会被拦截，令玩家误以为旧技能被挤掉）；
+            // 未满阶技能保留由 tryAcceptCard 按 CanOfferOwnedSkill(offeredTier >= ownedTier) 放行合法升阶。
+            foreach (var (skId, skTier) in ownedSkillMaxTiers)
+            {
+                if (skTier >= ETier.Diamond)
+                {
+                    effectiveOwnedMaxTiers ??= new Dictionary<string, CardTier>(StringComparer.OrdinalIgnoreCase);
+                    effectiveOwnedMaxTiers[skId] = ToCoreTier(skTier);
+                }
             }
         }
         IReadOnlySet<string>? validAssetIds = _pool.GetEffectiveValidAssetIds();
@@ -2910,6 +2938,12 @@ public sealed class ShopEngine
                             {
                                 return false;
                             }
+                            if (!isMerchant && !allowPlayerDuplicates &&
+                                string.Equals(inst.Template.Type, "Skill", StringComparison.OrdinalIgnoreCase) &&
+                                !CanOfferOwnedSkill(inst.Template.Id, ParseTier(inst.Tier.ToString()), ownedSkillMaxTiers))
+                            {
+                                return false;
+                            }
                             if (excludedIds != null && excludedIds.Contains(inst.Template.Id))
                                 return false;
                             if (!allowDuplicates && usedTemplateIds.Contains(inst.Template.Id))
@@ -3165,6 +3199,16 @@ public sealed class ShopEngine
                                  && t.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)))
                         .ToList();
                     FillFromPool(crossSkillPool);
+                }
+
+                if (dealtList.Count < countToRoll && usedWidth + 2 <= MaxShelfSlotWidth)
+                {
+                    var commonSkillPool = _pool.OfType("Skill")
+                        .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false)
+                                 && !usedTemplateIds.Contains(t.Id)
+                                 && (excludedIds == null || !excludedIds.Contains(t.Id)))
+                        .ToList();
+                    FillFromPool(commonSkillPool);
                 }
             }
 
