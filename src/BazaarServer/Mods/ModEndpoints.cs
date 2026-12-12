@@ -99,6 +99,7 @@ public static class ModEndpoints
                         offsetX = hp.OffsetX,
                         offsetY = hp.OffsetY,
                         hideAnimatedSpine = hp.HideAnimatedSpine,
+                        targetSkinId = hp.TargetSkinId,
                         sha256 = vb?.CustomArtSha256,
                         url = !string.IsNullOrWhiteSpace(vb?.CustomArtSha256) ? $"/api/mods/assets/{vb.CustomArtSha256}" : null,
                     });

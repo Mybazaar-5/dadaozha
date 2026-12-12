@@ -230,7 +230,7 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             new NativePlaymodeOptionDescriptor { Id = "daily_challenge", Title = "每日挑战", Subtitle = "全服同种子冲榜", ModeId = "DailyChallenge", PresetId = "PureOfficial", Order = 50 },
             new NativePlaymodeOptionDescriptor { Id = "mutator_challenge", Title = "肉鸽词条", Subtitle = "自由叠加多条突变词条", ModeId = "MutatorChallenge", PresetId = "PureOfficial", Order = 55 },
             new NativePlaymodeOptionDescriptor { Id = "hextech_augments", Title = "海克斯强化", Subtitle = "三选一银金棱彩强化", ModeId = "HextechAugments", PresetId = "PureOfficial", Order = 58 },
-            new NativePlaymodeOptionDescriptor { Id = "random_tags", Title = "随机标签", Subtitle = "19种玩法标签每局重洗", ModeId = "RandomTags", PresetId = "PureOfficial", Order = 581 },
+            new NativePlaymodeOptionDescriptor { Id = "random_tags", Title = "随机标签", Subtitle = "保留原标签并额外追加1~3个", ModeId = "RandomTags", PresetId = "PureOfficial", Order = 581 },
             new NativePlaymodeOptionDescriptor { Id = "random_size", Title = "随机尺寸", Subtitle = "物品1~3格尺寸随机洗牌", ModeId = "RandomSize", PresetId = "PureOfficial", Order = 582 },
             new NativePlaymodeOptionDescriptor { Id = "all_mini", Title = "全员迷你", Subtitle = "全物品迷你化高密度棋盘", ModeId = "AllMini", PresetId = "PureOfficial", Order = 583 },
             new NativePlaymodeOptionDescriptor { Id = "multi_enchant", Title = "多重附魔", Subtitle = "同种去重无上限附魔共存", ModeId = "MultiEnchant", PresetId = "PureOfficial", Order = 584 },

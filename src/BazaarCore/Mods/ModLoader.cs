@@ -462,7 +462,8 @@ public static class ModLoader
                 HeroPortraitScale = hp.Scale,
                 HeroPortraitOffsetX = hp.OffsetX,
                 HeroPortraitOffsetY = hp.OffsetY,
-                HeroPortraitHideAnimatedSpine = hp.HideAnimatedSpine
+                HeroPortraitHideAnimatedSpine = hp.HideAnimatedSpine,
+                HeroPortraitTargetSkinId = string.IsNullOrWhiteSpace(hp.TargetSkinId) ? null : hp.TargetSkinId.Trim()
             };
         }
     }

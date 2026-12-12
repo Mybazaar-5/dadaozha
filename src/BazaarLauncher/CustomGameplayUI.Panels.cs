@@ -2419,7 +2419,7 @@ internal sealed partial class CustomGameplayUI
         // 随机标签模式权重快捷预设卡（仅在选中 RandomTags 时展开）
         w.RandomTagsConfigCardGo = _ui.CreateCard("RandomTagsConfigCard", card.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
         w.RandomTagsSummaryText = _ui.CreateText("RandomTagsSummary", w.RandomTagsConfigCardGo.transform,
-            "随机标签模式：每局锁定物品 1~3 个玩法标签（19 种标签等权，排除战利品与试剂；0 标签宝箱不改动）。",
+            "随机标签模式：保留物品原版标签，每局额外追加 1~3 个玩法标签（19 种标签等权，排除战利品与试剂；0 标签宝箱不改动）。",
             12f, NativeUguiFactory.ColCream, wrap: true);
         var rtPresetRow = _ui.CreateHorizontalRow("RandomTagPresetRow", w.RandomTagsConfigCardGo.transform, spacing: 4f);
         var rtPresets = new (string Label, int W1, int W2, int W3)[]

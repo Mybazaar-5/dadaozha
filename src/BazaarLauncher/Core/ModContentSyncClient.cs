@@ -59,7 +59,9 @@ internal sealed partial class ModContentSyncClient
 
     /// <summary>按纯虚拟海克斯 TemplateId（UUIDv5）检索已同步的 sys_hextech 视觉绑定项，供 JsonGameDataManager.GetCardById 零壳拦截使用。</summary>
     internal static bool IsSystemHextechBinding(string modId, string customId)
-        => string.Equals(modId, "system.hextech", StringComparison.OrdinalIgnoreCase)
+        => IsSystemBuiltinModId(modId)
+           || IsSystemBuiltinBindingKey(customId)
+           || string.Equals(modId, "system.hextech", StringComparison.OrdinalIgnoreCase)
            || (!string.IsNullOrEmpty(customId) && customId.StartsWith("hex_", StringComparison.OrdinalIgnoreCase));
 
     internal static bool TryGetVirtualHextechItem(Guid templateId, out ServerCustomContentItem item)
@@ -1461,6 +1463,7 @@ internal sealed partial class ModContentSyncClient
                 HeroPortraitOffsetX = (float?)bo["heroPortraitOffsetX"] ?? 0.0f,
                 HeroPortraitOffsetY = (float?)bo["heroPortraitOffsetY"] ?? 0.0f,
                 HeroPortraitHideAnimatedSpine = (bool?)bo["heroPortraitHideAnimatedSpine"] ?? true,
+                HeroPortraitTargetSkinId = (string)bo["heroPortraitTargetSkinId"],
                 Priority = string.IsNullOrWhiteSpace(instanceId) ? 100 : 500,
             });
         }

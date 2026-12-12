@@ -2498,20 +2498,14 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 ? _getPickerIsExiting()
                 : (_pickerIsExitingProp?.GetValue(null) is bool e && e);
 
-            // 快速路径：Picker 未处于退出态且动画已完成，无需查询 AppState
-            if (complete && !exiting)
-            {
-                stuckSince = -1f;
-                return;
-            }
-
             string appState = GameInspector.GetAppStateName();
             bool notInChoiceState = !string.IsNullOrEmpty(appState)
                 && !string.Equals(appState, "ChoiceState", StringComparison.Ordinal)
                 && !string.Equals(appState, "TournamentPvpChoiceState", StringComparison.Ordinal)
                 && !string.Equals(appState, "StartRunAppState", StringComparison.Ordinal);
+            bool staleVfx = notInChoiceState && CompatAuditPatch.HasAnyTrackedActivePickerVfx();
 
-            bool suspectStuck = exiting || (!complete && notInChoiceState);
+            bool suspectStuck = exiting || (!complete && notInChoiceState) || staleVfx;
             if (!suspectStuck)
             {
                 stuckSince = -1f;

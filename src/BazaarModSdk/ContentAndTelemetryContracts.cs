@@ -88,6 +88,9 @@ public sealed class CardVisualBinding
 
     /// <summary>VisualTarget == HeroPortrait 时是否隐藏原版 Spine 动态骨架防重叠穿模。</summary>
     public bool HeroPortraitHideAnimatedSpine { get; set; } = true;
+
+    /// <summary>VisualTarget == HeroPortrait 时的可选目标皮肤限定（空/"*"=全部，"default"=仅默认原皮，或具体皮肤名/GUID）。</summary>
+    public string? HeroPortraitTargetSkinId { get; set; }
 }
 
 /// <summary>

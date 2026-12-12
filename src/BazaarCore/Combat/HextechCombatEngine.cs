@@ -95,8 +95,9 @@ public static class HextechCombatEngine
 
             var phantom = candidate.CloneNonCombatState($"hex_phantom_{candidate.InstanceId}");
             phantom.StartSlot = slot;
-            // Layer 1 硬红线：Tiny 仅写入属性层，严禁写入 ExtraTags
-            phantom.ModifyAttribute("Tiny", "Set", 1, DurationTarget.Combat);
+            // Layer 1 硬红线：Tiny 仅写入属性层，严禁写入 ExtraTags；原模板已是 Small 的物品不写 Tiny，防客户端误开 _ISTINY_ON 拉伸卡面
+            if (phantom.Template.CardSize != CardSize.Small)
+                phantom.ModifyAttribute("Tiny", "Set", 1, DurationTarget.Combat);
             phantom.MarkAttributeDirty();
             self.Hand.Cards.Add(phantom);
             return phantom;
@@ -234,6 +235,7 @@ public static class HextechCombatEngine
                 ScaleCardAttr(c, "HealAmount", mult);
                 ScaleCardAttr(c, "BurnApplyAmount", mult);
                 ScaleCardAttr(c, "PoisonApplyAmount", mult);
+                ScaleCardAttr(c, "RegenApplyAmount", mult);
             }
         }
 
@@ -298,6 +300,7 @@ public static class HextechCombatEngine
                 ScaleCardAttr(c, "HealAmount", 1.35);
                 ScaleCardAttr(c, "BurnApplyAmount", 1.35);
                 ScaleCardAttr(c, "PoisonApplyAmount", 1.35);
+                ScaleCardAttr(c, "RegenApplyAmount", 1.35);
             }
         }
 
@@ -1403,7 +1406,7 @@ public sealed class HextechCombatRuntime
 
     /// <summary>#73 沙暴主宰：己方受到的沙暴伤害减半；沙暴降临后伤害/护盾 +40%。</summary>
     public int AdjustSandstormDamage(PlayerState target, int rawDamage)
-        => HexOf(target).Contains("hex_p_sandstorm_lord") ? Math.Max(1, rawDamage / 2) : rawDamage;
+        => rawDamage <= 0 ? 0 : (HexOf(target).Contains("hex_p_sandstorm_lord") ? Math.Max(1, rawDamage / 2) : rawDamage);
 
     public bool HasSandstormBoost(PlayerState owner, bool sandstormActive)
         => sandstormActive && HexOf(owner).Contains("hex_p_sandstorm_lord");

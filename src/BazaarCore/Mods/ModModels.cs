@@ -188,6 +188,13 @@ public sealed class HeroPortraitOverride
     /// <summary>是否停用原版 Spine 动态骨架，防止与自定义静态立绘重叠穿模（默认 true）。</summary>
     [JsonPropertyName("hideAnimatedSpine")]
     public bool HideAnimatedSpine { get; set; } = true;
+
+    /// <summary>
+    /// 可选目标皮肤限定：留空或 "*" 表示覆盖该英雄全部皮肤；"default" 表示仅替换该英雄默认原皮（不覆盖衣柜内装备的其他原版皮肤）；
+    /// 也可填写具体原版皮肤内部名（如 "Skin_VAN_01b"）或 Collectible GUID。
+    /// </summary>
+    [JsonPropertyName("targetSkinId")]
+    public string? TargetSkinId { get; set; }
 }
 
 /// <summary>
@@ -1471,6 +1478,10 @@ public sealed class CustomCardVisualBinding
     [JsonPropertyName("heroPortraitHideAnimatedSpine")]
     public bool? HeroPortraitHideAnimatedSpine { get; set; }
 
+    /// <summary>英雄立绘可选目标皮肤限定（空/"*"=全部，"default"=仅默认原皮，或具体皮肤名/GUID）。</summary>
+    [JsonPropertyName("heroPortraitTargetSkinId")]
+    public string? HeroPortraitTargetSkinId { get; set; }
+
     /// <summary>基于模板级绑定派生绑定到特定卡牌 InstanceId 的独立深拷贝副本（含全部 11 新属性与子对象新字段）。</summary>
     public CustomCardVisualBinding BindToInstance(string instanceId) => new()
     {
@@ -1507,6 +1518,7 @@ public sealed class CustomCardVisualBinding
         HeroPortraitOffsetX = HeroPortraitOffsetX,
         HeroPortraitOffsetY = HeroPortraitOffsetY,
         HeroPortraitHideAnimatedSpine = HeroPortraitHideAnimatedSpine,
+        HeroPortraitTargetSkinId = HeroPortraitTargetSkinId,
         TierAttributes = TierAttributes?.ToDictionary(
             kv => kv.Key,
             kv => new Dictionary<string, double>(kv.Value, StringComparer.OrdinalIgnoreCase),

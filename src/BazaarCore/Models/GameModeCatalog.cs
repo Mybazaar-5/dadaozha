@@ -116,7 +116,7 @@ public static class GameModeCatalog
             PartitionKey: "random_tags",
             LeaderboardKey: "random_tags",
             NameZh: "随机物品类型",
-            DescZh: "每局为物品随机赋予 1–3 个玩法类型标签（19 种等权）",
+            DescZh: "保留物品原版标签，每局额外随机追加 1–3 个玩法类型标签（19 种等权）",
             AllowsEndless: true,
             AllowsPresets: true,
             SupportsTournament: true,

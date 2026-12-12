@@ -61,7 +61,12 @@ public static class HubPresetLoader
             try
             {
                 string json = File.ReadAllText(candidate, Encoding.UTF8);
-                return Parse(json);
+                HubPresetConfig parsed = Parse(json);
+                if (parsed.HasPresetRemote && string.IsNullOrWhiteSpace(explicitPath))
+                {
+                    TrySyncPresetToLocalAppData(candidate, json);
+                }
+                return parsed;
             }
             catch
             {
@@ -228,6 +233,34 @@ public static class HubPresetLoader
         }
         value = default;
         return false;
+    }
+
+    private static void TrySyncPresetToLocalAppData(string sourcePath, string json)
+    {
+        try
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(appData)) return;
+            string targetDir = Path.Combine(appData, "BazaarHub");
+            string targetPath = Path.Combine(targetDir, PresetFileName);
+            string fullSrc = Path.GetFullPath(sourcePath);
+            string fullDst = Path.GetFullPath(targetPath);
+            if (string.Equals(fullSrc, fullDst, StringComparison.OrdinalIgnoreCase)) return;
+
+            if (File.Exists(fullDst))
+            {
+                string existing = File.ReadAllText(fullDst, Encoding.UTF8);
+                if (string.Equals(existing, json, StringComparison.Ordinal)) return;
+            }
+            Directory.CreateDirectory(targetDir);
+            string tmp = fullDst + ".tmp";
+            File.WriteAllText(tmp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmp, fullDst, overwrite: true);
+        }
+        catch
+        {
+            // 同步缓存失败静默忽略，绝不阻断 Hub 启动
+        }
     }
 
     private static string GetString(JsonElement obj, string name)

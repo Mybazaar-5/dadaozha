@@ -1871,7 +1871,8 @@ internal static partial class CompatAuditPatch
         Interlocked.Increment(ref _upperAreaWatchdogSeq);
         lock (_upperAreaTrackLock)
         {
-            _livePickerControllers.Clear();
+            // 严禁跨局/首帧重置时盲清存活的 EncounterPickerMapController，仅修剪已销毁引用
+            _livePickerControllers.RemoveWhere(p => !IsUnityObjectAlive(p));
             _cachedLevelUpVisualCtrlRef = null;
         }
         ResetPendingPedestalCommitTracking();
@@ -2892,7 +2893,7 @@ internal static partial class CompatAuditPatch
         if (__instance is not Component comp || comp == null) return;
         lock (_upperAreaTrackLock)
         {
-            if (_livePickerControllers.Count > 16) _livePickerControllers.Clear();
+            if (_livePickerControllers.Count > 16) _livePickerControllers.RemoveWhere(p => !IsUnityObjectAlive(p));
             _livePickerControllers.Add(comp);
         }
     }

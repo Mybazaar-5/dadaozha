@@ -923,4 +923,53 @@ public sealed class Wave5B_ClientSyncAndStabilityTests : IClassFixture<Wave2CLau
         Assert.Contains("retryable_busy", driverSrc, StringComparison.Ordinal);
         Assert.Contains("EnterUpgradePreview", driverSrc, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void V16_5_SystemHextechBinding_RecognizesSysHextech_AndHotpathHasUuidV5Fallback()
+    {
+        Type syncType = _fx.LauncherAssembly.GetType("BazaarLauncher.Core.ModContentSyncClient", throwOnError: true)!;
+        MethodInfo isSysHexM = syncType.GetMethod("IsSystemHextechBinding", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        Assert.NotNull(isSysHexM);
+
+        Assert.True((bool)isSysHexM.Invoke(null, new object?[] { "sys_hextech", "sys_hextech:hex_p_sandstorm_lord" })!);
+        Assert.True((bool)isSysHexM.Invoke(null, new object?[] { "", "sys_hextech:hex_s_potion_belt" })!);
+        Assert.True((bool)isSysHexM.Invoke(null, new object?[] { "system.hextech", "" })!);
+        Assert.True((bool)isSysHexM.Invoke(null, new object?[] { "", "hex_p_all_tags_unified" })!);
+        Assert.False((bool)isSysHexM.Invoke(null, new object?[] { "third_party_mod", "third_party_mod:item_1" })!);
+        Assert.False((bool)isSysHexM.Invoke(null, new object?[] { "", "" })!);
+
+        string repoRoot = TestDataLocator.ResolveRepoRoot();
+        string hotpathSrc = File.ReadAllText(Path.Combine(repoRoot, "src", "BazaarLauncher", "Modules", "VanillaRuntimeHotpathPatches.DataAndL10n.cs"));
+        Assert.Contains("TryGetVirtualHextechItem(id, out _) && !IsRfc4122UuidV5(id)", hotpathSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void V16_5_PcDiagnosticsRemoteFallback_AndHeroPortraitTargetSkinMatching_WorkAsSpecified()
+    {
+        // 1. PC 诊断上报地址回退对齐安卓：有效远程服可作为回退目标，回环地址被拒收
+        Type diagType = _fx.LauncherAssembly.GetType("BazaarLauncher.Core.PcDiagnosticsBundler", throwOnError: true)!;
+        MethodInfo normM = diagType.GetMethod("TryNormalizeValidRemoteUrl", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(normM);
+        Assert.Equal("https://bazaar.example.com", (string)normM.Invoke(null, new object?[] { "https://bazaar.example.com/" })!);
+        Assert.Equal(string.Empty, (string)normM.Invoke(null, new object?[] { "http://127.0.0.1:8080" })!);
+        Assert.Equal(string.Empty, (string)normM.Invoke(null, new object?[] { "http://localhost:8080" })!);
+        Assert.Equal(string.Empty, (string)normM.Invoke(null, new object?[] { "" })!);
+
+        // 2. 英雄立绘 targetSkinId 过滤：default 仅匹配默认皮，不覆盖其他原版皮肤；空/"*" 兼容旧 Mod；具体皮肤名精准匹配
+        Type visType = _fx.LauncherAssembly.GetType("BazaarLauncher.Modules.CustomContentVisualModule", throwOnError: true)!;
+        MethodInfo matchM = visType.GetMethod("MatchesHeroPortraitTargetSkin", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        Assert.NotNull(matchM);
+
+        Assert.True((bool)matchM.Invoke(null, new object?[] { "default", "Skin_VAN_01a", null, null })!);
+        Assert.True((bool)matchM.Invoke(null, new object?[] { "default", "Vanessa_Default", null, null })!);
+        Assert.False((bool)matchM.Invoke(null, new object?[] { "default", "Skin_VAN_08a", null, null })!);
+        Assert.False((bool)matchM.Invoke(null, new object?[] { "default", "Skin_VAN_01b", null, null })!);
+        Assert.True((bool)matchM.Invoke(null, new object?[] { "default", "Skin_VAN_08a", null, true })!);
+        Assert.False((bool)matchM.Invoke(null, new object?[] { "default", "Skin_VAN_01a", null, false })!);
+
+        Assert.True((bool)matchM.Invoke(null, new object?[] { "", "Skin_VAN_08a", null, null })!);
+        Assert.True((bool)matchM.Invoke(null, new object?[] { "*", "Skin_VAN_08a", null, null })!);
+        Assert.True((bool)matchM.Invoke(null, new object?[] { "Skin_VAN_08a", "Skin_VAN_08a", null, null })!);
+        Assert.False((bool)matchM.Invoke(null, new object?[] { "Skin_VAN_08a", "Skin_VAN_15a", null, null })!);
+    }
 }

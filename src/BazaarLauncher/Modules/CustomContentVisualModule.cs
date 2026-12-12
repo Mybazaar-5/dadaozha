@@ -3186,6 +3186,70 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         return null;
     }
 
+    internal static bool IsDefaultHeroSkinAssetName(string assetName)
+    {
+        if (string.IsNullOrWhiteSpace(assetName)) return true;
+        string s = assetName.Trim();
+        if (s.IndexOf("Default", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        var m = System.Text.RegularExpressions.Regex.Match(
+            s, @"Skin_[A-Za-z]{2,4}_(\d+)([A-Za-z])", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!m.Success) return true;
+        string num = m.Groups[1].Value;
+        string variant = m.Groups[2].Value;
+        return (num == "01" || num == "00" || num == "1" || num == "0")
+               && string.Equals(variant, "a", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool MatchesHeroPortraitTargetSkin(string targetSkinId, string loadedAssetName, string loadedSkinId = null, bool? explicitIsDefault = null)
+    {
+        if (string.IsNullOrWhiteSpace(targetSkinId)) return true;
+        string target = targetSkinId.Trim();
+        if (target == "*") return true;
+        if (string.Equals(target, "default", StringComparison.OrdinalIgnoreCase))
+        {
+            return explicitIsDefault ?? IsDefaultHeroSkinAssetName(loadedAssetName);
+        }
+        string normTarget = target.Replace("-", string.Empty);
+        if (!string.IsNullOrWhiteSpace(loadedSkinId))
+        {
+            string normLoadedId = loadedSkinId.Trim().Replace("-", string.Empty);
+            if (string.Equals(normLoadedId, normTarget, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        if (!string.IsNullOrWhiteSpace(loadedAssetName))
+        {
+            if (string.Equals(loadedAssetName.Trim(), target, StringComparison.OrdinalIgnoreCase)
+                || loadedAssetName.IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool? TryCheckIfLoadedSkinIsDefault(object dataObj, string heroName)
+    {
+        if (dataObj == null || string.IsNullOrWhiteSpace(heroName)) return null;
+        try
+        {
+            var servicesType = GameInspector.FindTypeSafe("TheBazaar.AppFramework.Services", "Services");
+            var cmType = GameInspector.FindTypeSafe("TheBazaar.CollectionManager", "CollectionManager");
+            var eHeroType = GameInspector.FindTypeSafe("BazaarGameShared.Domain.Core.Types.EHero", "EHero");
+            if (servicesType == null || cmType == null || eHeroType == null) return null;
+            var getMethod = servicesType.GetMethod("Get", Type.EmptyTypes)?.MakeGenericMethod(cmType);
+            object cm = getMethod?.Invoke(null, null);
+            if (cm == null) return null;
+            object heroEnum = Enum.Parse(eHeroType, heroName, ignoreCase: true);
+            object defaultSkin = AccessTools.Method(cmType, "GetDefaultHeroSkin", new[] { eHeroType })?.Invoke(cm, new[] { heroEnum });
+            if (defaultSkin == null) return null;
+            if (ReferenceEquals(defaultSkin, dataObj)) return true;
+            string defName = (defaultSkin as UnityEngine.Object)?.name;
+            string curName = (dataObj as UnityEngine.Object)?.name;
+            if (!string.IsNullOrEmpty(defName) && !string.IsNullOrEmpty(curName))
+                return string.Equals(defName, curName, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { }
+        return null;
+    }
+
     private static void ScheduleHeroPortraitVisual(Component encComp, Task pendingTask)
     {
         if (encComp == null || Instance == null || !Instance.HasAnyVisualBindings) return;
@@ -3204,6 +3268,28 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 var query = new CardVisualQuery(null, customKey, null, 0, null, CardVisualTarget.HeroPortrait);
                 if (!Instance.TryResolveVisual(query, out var binding) || binding == null || string.IsNullOrEmpty(binding.LocalImagePath))
                     return;
+
+                if (!string.IsNullOrWhiteSpace(binding.HeroPortraitTargetSkinId))
+                {
+                    object dataObj = _encounterCurrentDataObjProp?.GetValue(encComp);
+                    string assetName = (dataObj as UnityEngine.Object)?.name ?? string.Empty;
+                    string loadedSkinId = null;
+                    if (dataObj != null)
+                    {
+                        try
+                        {
+                            loadedSkinId = AccessTools.Property(dataObj.GetType(), "Id")?.GetValue(dataObj)?.ToString()
+                                ?? AccessTools.Field(dataObj.GetType(), "id")?.GetValue(dataObj)?.ToString();
+                        }
+                        catch { }
+                    }
+                    bool? explicitDefault = TryCheckIfLoadedSkinIsDefault(dataObj, heroName);
+                    if (!MatchesHeroPortraitTargetSkin(binding.HeroPortraitTargetSkinId, assetName, loadedSkinId, explicitDefault))
+                    {
+                        agent.RestoreOriginalEncounterVisuals(encComp);
+                        return;
+                    }
+                }
 
                 if (!agent.HasContext || !agent.MatchesQuery(in query))
                     agent.SetContext(query);

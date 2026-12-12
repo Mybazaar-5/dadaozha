@@ -2072,8 +2072,8 @@ internal sealed partial class CustomGameplayUI
             NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, ExportDiagnosticReportToDisk, NativeUguiFactory.ColGold);
         NativeUguiFactory.SetLayout(btnExport.Root, minW: 126f, prefW: 134f, minH: 30f);
 
-        // 仅当存在外置预设云服（hub-presets.json）时展示远端手动上报按钮，开源无预设态优雅隐藏
-        if (PcDiagnosticsBundler.HasPresetRemoteReportTarget())
+        // 对齐安卓端：存在外置预设云服（hub-presets.json）或当前连接有效远程服时展示远端手动上报按钮
+        if (PcDiagnosticsBundler.HasEffectiveRemoteReportTarget())
         {
             var btnUploadDiag = _ui.CreateButton("BtnUploadDiag", presetRow.transform, "手动上报诊断包", 12.5f,
                 NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, UploadDiagnosticReportToServer);

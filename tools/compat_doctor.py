@@ -1596,6 +1596,42 @@ def run_stage5_architecture_audit(
     else:
         checks_passed.append("Layer3 PC BoardManager.OnStateChanged 保持单一有序合并入口")
 
+    # 3b. 双端活体场景控制器禁盲清 + 三层兜底发现 + 安卓诊断可观测性契约（BUG-Q54P 防回归）
+    def _strip_line_comments(path: pathlib.Path) -> str:
+        if not path.is_file():
+            return ""
+        return "\n".join(ln.split("//", 1)[0] for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines())
+
+    pc_ped = _strip_line_comments(launcher_dir / "CompatAuditPatch.PedestalAndHints.cs")
+    pc_uaf = _strip_line_comments(launcher_dir / "CompatAuditPatch.UpperAreaRootFix.cs")
+    pc_qol = _strip_line_comments(launcher_dir / "Modules" / "QoLConvenienceModule.cs")
+    picker_contract_errs: list[str] = []
+    if "_livePickerControllers.Clear()" in pc_ped:
+        picker_contract_errs.append("[Layer3 PC] CompatAuditPatch.PedestalAndHints 禁止在切局重置时盲清 _livePickerControllers.Clear()（仅允许修剪已销毁引用）")
+    if "CollectLiveEncounterPickers(" not in pc_uaf:
+        picker_contract_errs.append("[Layer3 PC] CompatAuditPatch.UpperAreaRootFix 缺少 CollectLiveEncounterPickers 兜底场景反查")
+    if "HasAnyTrackedActivePickerVfx(" not in pc_qol:
+        picker_contract_errs.append("[Layer3 PC] QoLConvenienceModule.TickEncounterPickerSelfHeal 未联动 HasAnyTrackedActivePickerVfx 非 Choice 残留检测")
+    if android_repo.is_dir():
+        nh = android_repo / "native-hook"
+        an_compat = _strip_line_comments(nh / "bazaar_compat_patches.hpp")
+        an_qol = _strip_line_comments(nh / "bazaar_qol_fusion.hpp")
+        an_bridge = _strip_line_comments(nh / "bazaar_mod_bridge.cpp")
+        an_perf = _strip_line_comments(nh / "bazaar_mobile_perf.hpp")
+        m_reset = re.search(r"void\s+ResetPedestalAndUpperAreaRunCaches\s*\([^)]*\)\s*\{(.*?)\n\}", an_compat, re.S)
+        if m_reset and "g_liveEncounterPickerRefs.clear()" in m_reset.group(1):
+            picker_contract_errs.append("[Layer3 Android] ResetPedestalAndUpperAreaRunCaches 禁止盲清 g_liveEncounterPickerRefs.clear()（仅允许修剪已销毁引用）")
+        if "CollectLiveEncounterPickersAndroid(" not in an_compat:
+            picker_contract_errs.append("[Layer3 Android] bazaar_compat_patches.hpp 缺少 CollectLiveEncounterPickersAndroid 兜底场景反查")
+        if "AnyTrackedPickerVfxActiveAndroid(" not in an_qol:
+            picker_contract_errs.append("[Layer3 Android] bazaar_qol_fusion.hpp TickEncounterPickerSelfHeal 未联动 AnyTrackedPickerVfxActiveAndroid")
+        if "RecordFlightLogf(" not in an_bridge or "_stackTraceString" not in an_perf or "SetUpperAreaDiagSnapshot(" not in an_compat:
+            picker_contract_errs.append("[Layer3 Android] 诊断可观测性契约缺失（需保持 LOGW/LOGE->RecordFlightLogf、_stackTraceString 与 SetUpperAreaDiagSnapshot）")
+    if picker_contract_errs:
+        violations.extend(picker_contract_errs)
+    else:
+        checks_passed.append("Layer3 双端活体 Picker 禁盲清/三层兜底发现 + 安卓诊断可观测性契约完好")
+
     # 4. Android 原生 Hook 契约 + Mono.Cecil 符号存活核验
     android_scan = scan_android_hooks_and_contracts(android_repo)
     android_dead: list[dict[str, Any]] = []

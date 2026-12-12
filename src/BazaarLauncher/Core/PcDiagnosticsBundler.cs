@@ -186,6 +186,37 @@ internal static class PcDiagnosticsBundler
 
     internal static bool HasPresetRemoteReportTarget() => !string.IsNullOrEmpty(ResolvePresetRemoteReportUrl());
 
+    /// <summary>
+    /// 解析生效的远端上报基址（严格对齐安卓 BazaarDiagnostics.resolveRemoteReportBaseUrl）：
+    /// 1) 优先锁定外置 hub-presets.json 预设云服（非回环有效 HTTP/HTTPS URL）；
+    /// 2) 若无外置预设，则回退到当前活跃远程服务器基址（仅非回环有效 HTTP/HTTPS URL）。
+    /// </summary>
+    internal static string ResolveEffectiveRemoteReportUrl(string activeServerBase = null)
+    {
+        string preset = ResolvePresetRemoteReportUrl();
+        if (!string.IsNullOrEmpty(preset))
+        {
+            return preset;
+        }
+        string raw = !string.IsNullOrWhiteSpace(activeServerBase)
+            ? activeServerBase
+            : NameAuth.GetServerBaseUrl();
+        return TryNormalizeValidRemoteUrl(raw);
+    }
+
+    internal static bool HasEffectiveRemoteReportTarget()
+        => !string.IsNullOrEmpty(ResolveEffectiveRemoteReportUrl());
+
+    private static string TryNormalizeValidRemoteUrl(string rawUrl)
+    {
+        string clean = (rawUrl ?? string.Empty).Trim().TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(clean)) return string.Empty;
+        if (!Uri.TryCreate(clean, UriKind.Absolute, out Uri uri)) return string.Empty;
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return string.Empty;
+        if (IsLoopbackOrAnyHost(uri.Host)) return string.Empty;
+        return clean;
+    }
+
     private static IEnumerable<string> EnumeratePresetCandidatePaths()
     {
         string envPath = Environment.GetEnvironmentVariable("BAZAAR_HUB_PRESETS_PATH");
@@ -242,7 +273,7 @@ internal static class PcDiagnosticsBundler
         }
 
         MainThreadSnapshot snap = CaptureMainThreadSnapshot();
-        string presetRemote = ResolvePresetRemoteReportUrl();
+        string presetRemote = ResolveEffectiveRemoteReportUrl(snap.ServerBase);
 
         _ = Task.Run(async () =>
         {

@@ -890,7 +890,7 @@ public static partial class VanillaRuntimeHotpathPatches
         out ITCard virtualCard)
     {
         virtualCard = null;
-        if (!BazaarLauncher.Core.ModContentSyncClient.TryGetVirtualHextechItem(id, out var hexItem))
+        if (!BazaarLauncher.Core.ModContentSyncClient.TryGetVirtualHextechItem(id, out _) && !IsRfc4122UuidV5(id))
         {
             return false;
         }

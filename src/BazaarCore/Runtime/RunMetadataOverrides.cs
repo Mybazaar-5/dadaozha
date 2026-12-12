@@ -33,7 +33,7 @@ public sealed class RunMetadataOverrides
     public EAllMiniSizePolicy AllMiniPolicy { get; }
     public RandomTagCountWeights TagWeights { get; }
 
-    /// <summary>RandomTags 局级映射：TemplateId -> 1..3 个随机玩法标签（仅含原版 Tags.Count > 0 的物品）。</summary>
+    /// <summary>RandomTags 局级映射：TemplateId -> 原版基础标签 + 额外追加 1..3 个随机玩法标签（仅含原版 Tags.Count > 0 的物品）。</summary>
     public IReadOnlyDictionary<string, List<string>> RunTagsMap => _runTagsMap;
     private readonly Dictionary<string, List<string>> _runTagsMap = new(StringComparer.OrdinalIgnoreCase);
 
@@ -103,10 +103,16 @@ public sealed class RunMetadataOverrides
         }
     }
 
-    /// <summary>对单张物品卡施加全员迷你口径（StepDown 降 1 阶 Tiny / ForceSmall 强制全 1 格 Small）。</summary>
+    /// <summary>
+    /// 对单张物品卡施加全员迷你口径（StepDown 降 1 阶 Tiny / ForceSmall 强制全 1 格 Small）。
+    /// 对齐原版口径：原模板已是 Small 的物品本身即为 1 格，绝不写入 Tiny 属性，
+    /// 避免官方客户端 ItemController.ApplyIsTinyVisual() 误开启 _ISTINY_ON 着色器导致 1:2 竖图卡面被拉伸。
+    /// </summary>
     public static void ApplyAllMiniToCard(CardInstance? card, EAllMiniSizePolicy policy)
     {
         if (card == null || !string.Equals(card.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+            return;
+        if (card.Template.CardSize == CardSize.Small)
             return;
         if (policy == EAllMiniSizePolicy.ForceSmall)
         {
@@ -217,23 +223,40 @@ public sealed class RunMetadataOverrides
 
         var (p1, p2, _) = TagWeights.GetNormalizedProbabilities();
         int poolCount = RandomTagsPool.Count;
+        var origTagCounts = new Dictionary<string, int>(items.Count, StringComparer.OrdinalIgnoreCase);
 
         foreach (var tpl in items)
         {
+            // 先完整保留原版可见标签（去重保序），再从剩余候选池无放回额外追加 k 个玩法标签
+            var chosen = new List<string>(tpl.Tags.Count + 3);
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < tpl.Tags.Count; i++)
+            {
+                var origTag = tpl.Tags[i];
+                if (!string.IsNullOrWhiteSpace(origTag) && existing.Add(origTag))
+                    chosen.Add(origTag);
+            }
+            origTagCounts[tpl.Id] = chosen.Count;
+
             ulong h = HashSeedTemplate(RunSeed, tpl.Id, 0x54414753u); // "TAGS"
             double rCount = NextUnitDouble(ref h);
             int k = rCount < p1 ? 1 : (rCount < p1 + p2 ? 2 : 3);
 
-            // 等权无放回抽取 k 个标签
-            var chosen = new List<string>(k);
-            int[] indices = new int[poolCount];
-            for (int i = 0; i < poolCount; i++) indices[i] = i;
-            for (int i = 0; i < k; i++)
+            var available = new List<string>(poolCount);
+            for (int i = 0; i < poolCount; i++)
             {
-                int rem = poolCount - i;
+                var candTag = RandomTagsPool[i];
+                if (!existing.Contains(candTag))
+                    available.Add(candTag);
+            }
+
+            int addCount = Math.Min(k, available.Count);
+            for (int i = 0; i < addCount; i++)
+            {
+                int rem = available.Count - i;
                 int pick = i + (int)(NextUInt64(ref h) % (ulong)rem);
-                (indices[i], indices[pick]) = (indices[pick], indices[i]);
-                chosen.Add(RandomTagsPool[indices[i]]);
+                (available[i], available[pick]) = (available[pick], available[i]);
+                chosen.Add(available[i]);
             }
             _runTagsMap[tpl.Id] = chosen;
         }
@@ -262,8 +285,12 @@ public sealed class RunMetadataOverrides
                     var cand = heroPool[(start + step) % heroPool.Count];
                     var list = _runTagsMap[cand.Id];
                     if (list.Contains(tag, StringComparer.OrdinalIgnoreCase)) continue;
-                    // 替换最后一个标签以保持该卡抽取的 k 个标签总数不变
-                    list[list.Count - 1] = tag;
+                    // 仅替换最后一条追加的随机标签，绝不覆写原版基础标签
+                    int origCnt = origTagCounts.GetValueOrDefault(cand.Id, 0);
+                    if (list.Count > origCnt)
+                        list[list.Count - 1] = tag;
+                    else
+                        list.Add(tag);
                     cur++;
                 }
             }

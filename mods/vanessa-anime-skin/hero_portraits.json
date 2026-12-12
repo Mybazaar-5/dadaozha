@@ -8,7 +8,8 @@
       "scale": 1.0,
       "offsetX": 0.0,
       "offsetY": 0.0,
-      "hideAnimatedSpine": true
+      "hideAnimatedSpine": true,
+      "targetSkinId": "default"
     }
   ]
 }

@@ -1590,16 +1590,9 @@ internal static partial class CompatAuditPatch
         bool any = false;
         try
         {
-            List<Component> pickers = null;
-            lock (_upperAreaTrackLock)
-            {
-                if (_livePickerControllers.Count > 0)
-                {
-                    pickers = new List<Component>(_livePickerControllers);
-                }
-            }
+            var pickers = CollectLiveEncounterPickers(forceSceneScan: true);
 
-            if (pickers != null)
+            if (pickers.Count > 0)
             {
                 for (int i = 0; i < pickers.Count; i++)
                 {
@@ -2411,17 +2404,73 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static bool HasAnyTrackedActivePickerVfx()
+    private static float _lastPickerSceneScanAt = -10f;
+
+    private static List<Component> CollectLiveEncounterPickers(bool forceSceneScan)
     {
+        var list = new List<Component>();
         lock (_upperAreaTrackLock)
         {
+            _livePickerControllers.RemoveWhere(p => !IsUnityObjectAlive(p));
             foreach (var p in _livePickerControllers)
             {
-                if (!IsUnityObjectAlive(p)) continue;
-                var vfxRoot = _epmcVfxRootField?.GetValue(p) as GameObject;
-                if (vfxRoot != null && vfxRoot.activeInHierarchy)
-                    return true;
+                list.Add(p);
             }
+        }
+        try
+        {
+            if (Data.TransitionIn is TransitionInComponent tiComp)
+            {
+                var models = new[]
+                {
+                    _tiEncounterPickerModelField?.GetValue(tiComp) as NodeSequenceDataModel,
+                    _tiAltEncounterPickerModelField?.GetValue(tiComp) as NodeSequenceDataModel,
+                };
+                foreach (var dm in models)
+                {
+                    var spawned = dm?.SpawnedNodeSequenceComponent;
+                    if (!IsUnityObjectAlive(spawned)) continue;
+                    var comp = spawned.GetComponent<EncounterPickerMapController>();
+                    if (IsUnityObjectAlive(comp) && !list.Contains(comp))
+                    {
+                        list.Add(comp);
+                        EncounterPickerTrackPostfix(comp);
+                    }
+                }
+            }
+            float nowRt = Time.realtimeSinceStartup;
+            if (forceSceneScan || (list.Count == 0 && (nowRt - _lastPickerSceneScanAt) >= 2f))
+            {
+                _lastPickerSceneScanAt = nowRt;
+                var found = UnityEngine.Object.FindObjectsByType<EncounterPickerMapController>(FindObjectsSortMode.None);
+                if (found != null)
+                {
+                    for (int i = 0; i < found.Length; i++)
+                    {
+                        var p = found[i];
+                        if (IsUnityObjectAlive(p) && !list.Contains(p))
+                        {
+                            list.Add(p);
+                            EncounterPickerTrackPostfix(p);
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    internal static bool HasAnyTrackedActivePickerVfx()
+    {
+        var pickers = CollectLiveEncounterPickers(forceSceneScan: false);
+        for (int i = 0; i < pickers.Count; i++)
+        {
+            var p = pickers[i];
+            if (!IsUnityObjectAlive(p)) continue;
+            var vfxRoot = _epmcVfxRootField?.GetValue(p) as GameObject;
+            if (vfxRoot != null && vfxRoot.activeInHierarchy)
+                return true;
         }
         return false;
     }

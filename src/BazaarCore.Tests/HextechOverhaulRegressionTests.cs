@@ -325,6 +325,17 @@ public sealed class HextechOverhaulRegressionTests
         Assert.DoesNotContain("Tiny", phantom.ExtraTags);
         Assert.Contains(phantom, mirrorPlayer.Hand.Cards);
 
+        // 场景 2b：当最左侧被复刻的是原模板 Small 物品时，绝不写入 Tiny 属性，避免客户端误开 _ISTINY_ON 拉伸卡面
+        var smallMirrorPlayer = new PlayerState("mp_s", "MPS", HeroNames.Vanessa, initialHealthMax: 2000, unlockedHandSlots: 10);
+        var smCard = MakeCard(smallTpl, "sm_orig");
+        smallMirrorPlayer.Hand.TryPlaceOrShift(smCard, 0);
+        var smPhantom = HextechCombatEngine.TrySpawnMirrorClonerPhantom(smallMirrorPlayer, new HashSet<string> { "hex_p_mirror_cloner" });
+        Assert.NotNull(smPhantom);
+        Assert.Equal(smallTpl.Id, smPhantom!.Template.Id);
+        Assert.False(smPhantom.IsTiny);
+        Assert.Equal(0, (int)Math.Round(smPhantom.GetAttribute("Tiny")));
+        Assert.Equal(1, smPhantom.SlotWidth);
+
         // 3. #58 彩·挥金如土：商店消费满 10 金币永久强化手牌随机物品 (+5)
         var rules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.HextechAugments };
         var run = new RunState
@@ -579,5 +590,74 @@ public sealed class HextechOverhaulRegressionTests
         // t=1600ms（最右满 0.5s）：最右放行
         rt.OnCardTriggered(p1, c3, timeMs: 1600, rng);
         Assert.Equal(3000, c2.HasteMs);
+    }
+
+    [Fact]
+    public void SandstormLord_ZeroRawDamageAndFullReduction_StaysZero()
+    {
+        var p1 = new PlayerState("p1", "P1", HeroNames.Vanessa, initialHealthMax: 500, unlockedHandSlots: 10);
+        var p2 = new PlayerState("p2", "P2", HeroNames.Vanessa, initialHealthMax: 500, unlockedHandSlots: 10);
+        var mod = MakeMods(p1Hex: new[] { "hex_p_sandstorm_lord" });
+
+        // 1. 单元测试：rawDamage <= 0 时不抬升至 1；正值正常减半且保底 1
+        var rt = HextechCombatRuntime.Create(p1, p2, mod)!;
+        Assert.Equal(0, rt.AdjustSandstormDamage(p1, 0));
+        Assert.Equal(0, rt.AdjustSandstormDamage(p1, -5));
+        Assert.Equal(1, rt.AdjustSandstormDamage(p1, 1));
+        Assert.Equal(50, rt.AdjustSandstormDamage(p1, 100));
+
+        // 2. 端到端 CombatSimulator：100% 通用减伤（无敌）+ hex_p_sandstorm_lord 时沙暴伤害恒为 0
+        p1.ModifyAttribute("PercentDamageReduction", "Set", 100, DurationTarget.Permanent);
+        var result = CombatSimulator.Simulate(Fx.Repo, p1, p2, seed: 165, combatType: "PVP", recordTimeline: false, recordEvents: false, syncPermanentChanges: false, modifiers: mod);
+        Assert.Equal(p1.HealthMax, result.Player1RemainingHp);
+        Assert.Equal(0, result.Player2RemainingHp);
+        Assert.Equal(p1.PlayerId, result.WinnerPlayerId);
+    }
+
+    [Fact]
+    public void AllTagsUnified_AndPotionBelt_ScaleRegenApplyAmount()
+    {
+        // 1. hex_p_all_tags_unified（万物同源）：全效能含 RegenApplyAmount，按可见词条数 +4%/种缩放
+        {
+            var p1 = new PlayerState("p1", "P1", HeroNames.Vanessa, initialHealthMax: 1500, unlockedHandSlots: 10);
+            var p2 = new PlayerState("p2", "P2", HeroNames.Vanessa, initialHealthMax: 1500, unlockedHandSlots: 10);
+            var weaponTpl = FindCardByPredicate(c => c.Type == "Item" && c.Tags.Contains("Weapon") && c.Size == "Small", "Small Weapon");
+            var card = MakeCard(weaponTpl, "uni_regen");
+            card.ModifyAttribute("DamageAmount", "Set", 100, DurationTarget.Permanent);
+            card.ModifyAttribute("RegenApplyAmount", "Set", 100, DurationTarget.Permanent);
+            card.AddTag("Aquatic", DurationTarget.Permanent);
+            p1.Hand.TryPlaceOrShift(card, 0);
+
+            HextechCombatEngine.ApplyPreCombatAuras(p1, p2, MakeMods(p1Hex: new[] { "hex_p_all_tags_unified" }), Fx.Repo, new Random(165));
+
+            int scaledDmg = (int)Math.Round(card.GetAttribute("DamageAmount"));
+            int scaledRegen = (int)Math.Round(card.GetAttribute("RegenApplyAmount"));
+            Assert.True(scaledDmg > 100, $"万物同源应缩放 DamageAmount，实际={scaledDmg}");
+            Assert.Equal(scaledDmg, scaledRegen);
+        }
+
+        // 2. hex_s_potion_belt（炼金腰带）：消耗品/药水效果 +35% 应同步缩放 RegenApplyAmount，非药水不缩放
+        {
+            var p1 = new PlayerState("p1", "P1", HeroNames.Vanessa, initialHealthMax: 1500, unlockedHandSlots: 10);
+            var p2 = new PlayerState("p2", "P2", HeroNames.Vanessa, initialHealthMax: 1500, unlockedHandSlots: 10);
+            var potionTpl = FindCardByPredicate(c => c.Type == "Item" && c.Tags.Contains("Potion"), "Potion Item");
+            var nonPotionTpl = FindCardByPredicate(
+                c => c.Type == "Item" && c.Size == "Small"
+                     && !c.Tags.Contains("Potion") && !c.Tags.Contains("Consumable")
+                     && !c.Tags.Contains("Food") && !c.Tags.Contains("Loot"),
+                "Non-Potion Small Item");
+
+            var potionCard = MakeCard(potionTpl, "pb_potion");
+            potionCard.ModifyAttribute("RegenApplyAmount", "Set", 100, DurationTarget.Permanent);
+            var normalCard = MakeCard(nonPotionTpl, "pb_normal");
+            normalCard.ModifyAttribute("RegenApplyAmount", "Set", 100, DurationTarget.Permanent);
+            p1.Hand.TryPlaceOrShift(potionCard, 0);
+            p1.Hand.TryPlaceOrShift(normalCard, 5);
+
+            HextechCombatEngine.ApplyPreCombatAuras(p1, p2, MakeMods(p1Hex: new[] { "hex_s_potion_belt" }), Fx.Repo, new Random(165));
+
+            Assert.Equal(135, (int)Math.Round(potionCard.GetAttribute("RegenApplyAmount")));
+            Assert.Equal(100, (int)Math.Round(normalCard.GetAttribute("RegenApplyAmount")));
+        }
     }
 }

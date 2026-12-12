@@ -72,10 +72,17 @@ public class FourModesAndMultiEnchantTests
             Assert.True(ovA.RunTagsMap.TryGetValue(tpl.Id, out var tagsA));
             Assert.True(ovB.RunTagsMap.TryGetValue(tpl.Id, out var tagsB));
             Assert.Equal(tagsA, tagsB);
-            Assert.InRange(tagsA.Count, 1, 3);
+            var origDistinct = tpl.Tags
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            foreach (var orig in origDistinct)
+                Assert.Contains(orig, tagsA, StringComparer.OrdinalIgnoreCase);
+            int addedCount = tagsA.Count - origDistinct.Count;
+            Assert.InRange(addedCount, 1, 3);
             Assert.Equal(tagsA.Count, tagsA.Distinct(StringComparer.OrdinalIgnoreCase).Count());
-            foreach (var t in tagsA)
-                Assert.Contains(t, allowedPool);
+            foreach (var added in tagsA.Skip(origDistinct.Count))
+                Assert.Contains(added, allowedPool);
 
             if (ovC.RunTagsMap.TryGetValue(tpl.Id, out var tagsC) && !tagsA.SequenceEqual(tagsC))
                 diffSeedMismatch++;
@@ -84,17 +91,23 @@ public class FourModesAndMultiEnchantTests
         Assert.True(zeroTagCount > 0, "Expected 0-tag items in GameData.db");
         Assert.True(diffSeedMismatch > allItems.Count / 4, "Different seeds should produce different tag rolls");
 
-        // 2) 5 个快捷预设验证：纯单/纯双/纯三标签精确命中，非默认权重隔离幽灵池与榜单
+        // 2) 5 个快捷预设验证：纯追加 1/2/3 个随机标签精确命中且完整保留原标签，非默认权重隔离幽灵池与榜单
         Assert.Equal(5, RandomTagCountWeights.QuickPresets.Count);
+        var origCountById = allItems
+            .Where(t => t.Tags != null && t.Tags.Count > 0)
+            .ToDictionary(
+                t => t.Id,
+                t => t.Tags.Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
+                StringComparer.OrdinalIgnoreCase);
 
         var ov1 = new RunMetadataOverrides(ESpecialModeId.RandomTags, 777, allItems, "Vanessa", tagWeights: new RandomTagCountWeights { Weight1 = 100, Weight2 = 0, Weight3 = 0 });
-        Assert.All(ov1.RunTagsMap.Values, list => Assert.Single(list));
+        Assert.All(ov1.RunTagsMap, kv => Assert.Equal(origCountById[kv.Key] + 1, kv.Value.Count));
 
         var ov2 = new RunMetadataOverrides(ESpecialModeId.RandomTags, 777, allItems, "Vanessa", tagWeights: new RandomTagCountWeights { Weight1 = 0, Weight2 = 100, Weight3 = 0 });
-        Assert.All(ov2.RunTagsMap.Values, list => Assert.Equal(2, list.Count));
+        Assert.All(ov2.RunTagsMap, kv => Assert.Equal(origCountById[kv.Key] + 2, kv.Value.Count));
 
         var ov3 = new RunMetadataOverrides(ESpecialModeId.RandomTags, 777, allItems, "Vanessa", tagWeights: new RandomTagCountWeights { Weight1 = 0, Weight2 = 0, Weight3 = 100 });
-        Assert.All(ov3.RunTagsMap.Values, list => Assert.Equal(3, list.Count));
+        Assert.All(ov3.RunTagsMap, kv => Assert.Equal(origCountById[kv.Key] + 3, kv.Value.Count));
 
         var defaultRules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.RandomTags };
         Assert.False(defaultRules.ShouldSkipGhostPool);
@@ -199,10 +212,15 @@ public class FourModesAndMultiEnchantTests
         ovStep.ApplyToCard(cS1);
         Assert.Equal(CardSize.Medium, cL1.EffectiveSize);
         Assert.Equal(2, cL1.BaseSlotWidth);
+        Assert.True(cL1.IsTiny);
         Assert.Equal(CardSize.Small, cM1.EffectiveSize);
         Assert.Equal(1, cM1.BaseSlotWidth);
+        Assert.True(cM1.IsTiny);
         Assert.Equal(CardSize.Small, cS1.EffectiveSize);
         Assert.Equal(1, cS1.BaseSlotWidth);
+        // 原模板已是 Small 的物品绝不写入 Tiny 属性，避免客户端误开 _ISTINY_ON 拉伸卡面
+        Assert.False(cS1.IsTiny);
+        Assert.Equal(0, (int)Math.Round(cS1.GetAttribute("Tiny")));
 
         // 2) ForceSmall（极限）：大/中/小全部 1 格 Small，分区 all_mini_1slot
         var rulesForce = new CustomRunRuleSet
@@ -215,11 +233,17 @@ public class FourModesAndMultiEnchantTests
 
         var ovForce = new RunMetadataOverrides(ESpecialModeId.AllMini, 1001, allItems, "Vanessa", EAllMiniSizePolicy.ForceSmall);
         var cL2 = new CardInstance(largeTpl, CardTier.Gold, null, "mini_f_L");
+        var cS2 = new CardInstance(smallTpl, CardTier.Gold, null, "mini_f_S");
         int origLargeSell = cL2.GetSellPrice(repo.GameMode.StandardPrices);
         ovForce.ApplyToCard(cL2);
+        ovForce.ApplyToCard(cS2);
         Assert.Equal(CardSize.Small, cL2.EffectiveSize);
         Assert.Equal(1, cL2.BaseSlotWidth);
+        Assert.True(cL2.IsTiny);
         Assert.Equal(origLargeSell, cL2.GetSellPrice(repo.GameMode.StandardPrices));
+        Assert.Equal(CardSize.Small, cS2.EffectiveSize);
+        Assert.False(cS2.IsTiny);
+        Assert.Equal(0, (int)Math.Round(cS2.GetAttribute("Tiny")));
 
         // 3) CombatModifiers：120s 战斗时长上限与 PvE 强化
         var modStep = CombatModifiers.FromRulesAndDay(rulesStep, day: 6, isBossRush: false, isPve: true);

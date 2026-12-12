@@ -424,6 +424,10 @@
               "hideAnimatedSpine": {
                 "type": "boolean",
                 "default": true
+              },
+              "targetSkinId": {
+                "type": ["string", "null"],
+                "description": "可选目标皮肤限定（空或'*'=全部皮肤，'default'=仅默认原皮，或具体皮肤内部名/GUID）"
               }
             }
           }
@@ -3581,6 +3585,10 @@
         "heroPortraitHideAnimatedSpine": {
           "type": "boolean",
           "default": true
+        },
+        "heroPortraitTargetSkinId": {
+          "type": ["string", "null"],
+          "description": "英雄立绘可选目标皮肤限定（空或'*'=全部皮肤，'default'=仅默认原皮，或具体皮肤内部名/GUID）"
         },
         "flipArtHorizontal": {
           "type": "boolean",
