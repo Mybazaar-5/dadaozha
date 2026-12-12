@@ -1564,6 +1564,134 @@ public sealed class StandaloneServerHost : IDisposable
         return sb.ToString().TrimEnd();
     }
 
+    /// <summary>《The Bazaar》在 Steam 平台的默认 AppId（当无法从本机 appmanifest_*.acf 解析时兜底使用）。</summary>
+    public const string DefaultTheBazaarSteamAppId = "1617400";
+
+    /// <summary>
+    /// 从 Steam appmanifest_*.acf 文本内容中解析《The Bazaar》的 Steam AppId。
+    /// 仅当 manifest 匹配目标 installdir 或游戏名（The Bazaar）时返回解析到的纯数字 AppId，否则返回 null。
+    /// </summary>
+    public static string? ParseSteamAppIdFromManifestContent(string? acfContent, string? expectedInstallDir = null)
+    {
+        if (string.IsNullOrWhiteSpace(acfContent))
+        {
+            return null;
+        }
+
+        var appIdMatch = System.Text.RegularExpressions.Regex.Match(
+            acfContent,
+            "\"appid\"\\s+\"(\\d+)\"",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!appIdMatch.Success)
+        {
+            return null;
+        }
+
+        string appId = appIdMatch.Groups[1].Value.Trim();
+        if (string.IsNullOrEmpty(appId))
+        {
+            return null;
+        }
+
+        var installDirMatch = System.Text.RegularExpressions.Regex.Match(
+            acfContent,
+            "\"installdir\"\\s+\"([^\"]+)\"",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var nameMatch = System.Text.RegularExpressions.Regex.Match(
+            acfContent,
+            "\"name\"\\s+\"([^\"]+)\"",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        string installDir = installDirMatch.Success ? installDirMatch.Groups[1].Value.Trim() : string.Empty;
+        string gameName = nameMatch.Success ? nameMatch.Groups[1].Value.Trim() : string.Empty;
+
+        bool installDirMatched = !string.IsNullOrWhiteSpace(expectedInstallDir) &&
+            string.Equals(installDir, expectedInstallDir.Trim(), StringComparison.OrdinalIgnoreCase);
+        bool defaultFolderMatched = string.Equals(installDir, "The Bazaar", StringComparison.OrdinalIgnoreCase);
+        bool nameMatched = string.Equals(gameName, "The Bazaar", StringComparison.OrdinalIgnoreCase);
+
+        return (installDirMatched || defaultFolderMatched || nameMatched) ? appId : null;
+    }
+
+    /// <summary>
+    /// 根据游戏安装目录自动从同库 steamapps\appmanifest_*.acf 解析《The Bazaar》Steam AppId；
+    /// 若目录不在标准 Steam 库或未命中清单，则回退至官方默认 AppId（1617400）。
+    /// </summary>
+    public static string ResolveSteamAppId(string? gameDir)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(gameDir))
+            {
+                string trimmedDir = gameDir.Trim().TrimEnd('\\', '/');
+                string leafName = Path.GetFileName(trimmedDir);
+                DirectoryInfo? commonDir = Directory.GetParent(trimmedDir);
+                DirectoryInfo? steamAppsDir = commonDir?.Parent;
+
+                if (steamAppsDir != null &&
+                    string.Equals(commonDir!.Name, "common", StringComparison.OrdinalIgnoreCase) &&
+                    Directory.Exists(steamAppsDir.FullName))
+                {
+                    foreach (string acfPath in Directory.EnumerateFiles(steamAppsDir.FullName, "appmanifest_*.acf"))
+                    {
+                        try
+                        {
+                            string content = File.ReadAllText(acfPath);
+                            string? parsed = ParseSteamAppIdFromManifestContent(content, leafName);
+                            if (!string.IsNullOrWhiteSpace(parsed))
+                            {
+                                return parsed;
+                            }
+                        }
+                        catch
+                        {
+                            // 跳过无权限或损坏的单个清单文件
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 路径解析异常时安全回退默认 AppId
+        }
+
+        return DefaultTheBazaarSteamAppId;
+    }
+
+    /// <summary>
+    /// 纯净官方原版模式：通过 Steam 原生协议（steam://rungameid/&lt;AppId&gt;）拉起游戏，
+    /// 避免裸启 TheBazaar.exe 绕过 Steam 导致校验报错；异常时返回清晰的兜底指引。
+    /// </summary>
+    public (bool Launched, string SteamUri, string AppId, string Message) LaunchPureOfficialViaSteam(
+        string? gameDir,
+        Action<string>? log = null)
+    {
+        string appId = ResolveSteamAppId(gameDir);
+        string steamUri = $"steam://rungameid/{appId}";
+
+        try
+        {
+            log?.Invoke($"[启动] 纯净官方原版模式：正在通过 Steam 协议拉起游戏（{steamUri}）...");
+            var psi = new ProcessStartInfo
+            {
+                FileName = steamUri,
+                UseShellExecute = true
+            };
+            Process.Start(psi);
+            string okMsg = $"已通过 Steam 拉起纯净官方原版（{steamUri}），全部自建服插件与 BepInEx 注入已停用。";
+            return (true, steamUri, appId, okMsg);
+        }
+        catch (Exception ex)
+        {
+            string fallbackMsg =
+                $"无法通过 Steam 协议（{steamUri}）自动拉起游戏：{ex.Message}\n\n" +
+                "已自动停用全部自建服插件与 BepInEx 注入，请手动打开 Steam 客户端并从游戏库直接启动《The Bazaar》。";
+            log?.Invoke($"[警告] {fallbackMsg}");
+            return (false, steamUri, appId, fallbackMsg);
+        }
+    }
+
     /// <summary>
     /// 启动《The Bazaar》游戏进程；若当前托管着单机服务端，自动在游戏退出后优雅停服。
     /// </summary>

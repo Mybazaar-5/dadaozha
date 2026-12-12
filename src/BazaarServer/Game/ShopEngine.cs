@@ -1347,7 +1347,7 @@ public sealed class ShopEngine
             bool guaranteedPedestalHour =
                 hour == 2 &&
                 (effectiveRules?.SpecialModeId == ESpecialModeId.BossRush ||
-                 (effectiveRules?.SpecialModeId == ESpecialModeId.EndlessTower &&
+                 (effectiveRules?.IsEndlessEnabled == true &&
                   EndlessTowerScaler.Compute((int)day, effectiveRules.EndlessMaxDay).IsMilestoneDay));
             bool skipRegularPedestalForAmplifiedAgent = !guaranteedPedestalHour && allowAmplifiedTravelAgent && travelAgentMult >= 4.0;
 
@@ -1498,6 +1498,34 @@ public sealed class ShopEngine
                 }
             }
 
+            // Part A：Mod ReplacementSets 右侧第 4 槽免费必遇入口（如 Day 12 Hour 1 破碎镜廊，无尽模式每 15 天复刷）
+            var activeModRepSets = ModReplacementSets ?? (RunModContext?.ReplacementSetsById.Count > 0 ? RunModContext.ReplacementSetsById.Values.ToList() : null);
+            if (activeModRepSets != null && activeModRepSets.Count > 0)
+            {
+                bool isEndlessRun = effectiveRules?.IsEndlessEnabled == true;
+                foreach (var modRep in activeModRepSets)
+                {
+                    if (hour != modRep.ForcedHour) continue;
+                    if (!MatchesModReplacementSetDay((int)day, modRep, isEndlessRun)) continue;
+                    string entId = (modRep.EntranceEncounterId ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(entId)) continue;
+                    if (IsBanned(entId) || pickedIds.Contains(entId) || (dailyVisited?.Contains(entId) ?? false)) continue;
+
+                    var modEntTpl = _pool.GetIfAssetValid(entId) ?? _pool.Get(entId);
+                    if (modEntTpl != null)
+                    {
+                        pickedIds.Add(modEntTpl.Id);
+                        var modEntEntry = CreateEncounterCandidate(modEntTpl, ECardType.EventEncounter, "modrep");
+                        if (modRep.FreeEntrance)
+                            modEntEntry.Attributes[ECardAttributeType.BuyPrice] = 0;
+                        _run.Cards[modEntEntry.InstanceId] = modEntEntry;
+                        _run.SelectionSet.Add(modEntEntry.InstanceId);
+                        events.Add(new GameSimEventCardDealt(modEntEntry.InstanceId, modEntEntry.TemplateId.ToString(), ECardType.EventEncounter));
+                        break;
+                    }
+                }
+            }
+
             // 官方「同日刷出即锁定（Once-Per-Day）」：常规白昼发出的所有遭遇模板 ID 立即记入 OfferedDayEncounterIds，
             // 哪怕玩家跳过未点击，当天后续小时也不会自然重复刷出同一商人/奇遇/右槽套系。
             _run.OfferedDayEncounterDay = _run.Day;
@@ -1539,6 +1567,88 @@ public sealed class ShopEngine
 
     /// <summary>可选实例级替换遭遇集覆盖表（房间/单局隔离 Mod 优先查询，绝不污染全局注册表）。</summary>
     public IReadOnlyDictionary<string, ReplacementSetDefinition>? InstanceReplacementSets { get; set; }
+
+    /// <summary>Part A：本局有效 Mod 声明的多小时替换遭遇集（含 Day 12 / 无尽每 15 天复刷右侧第 4 槽入口）。</summary>
+    public IReadOnlyList<BazaarCore.Mods.CustomReplacementSetDefinition>? ModReplacementSets { get; set; }
+
+    /// <summary>将当前对局有效 Mod 的 ReplacementSets 绑定到单局隔离表（绝不污染全局默认注册表）。</summary>
+    public void ConfigureModReplacementSets(IReadOnlyCollection<BazaarCore.Mods.CustomReplacementSetDefinition>? modSets)
+    {
+        if (modSets == null || modSets.Count == 0)
+        {
+            ModReplacementSets = null;
+            return;
+        }
+        var list = new List<BazaarCore.Mods.CustomReplacementSetDefinition>(modSets.Count);
+        var instMap = InstanceReplacementSets != null
+            ? new Dictionary<string, ReplacementSetDefinition>(InstanceReplacementSets, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, ReplacementSetDefinition>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var ms in modSets)
+        {
+            if (ms == null || string.IsNullOrWhiteSpace(ms.SetId)) continue;
+            list.Add(ms);
+            var hoursMap = new Dictionary<int, IReadOnlyList<ReplacementSetEntry>>();
+            if (ms.Hours != null)
+            {
+                foreach (var (hr, entries) in ms.Hours)
+                {
+                    if (entries == null || entries.Count == 0) continue;
+                    var mapped = new List<ReplacementSetEntry>(entries.Count);
+                    foreach (var e in entries)
+                    {
+                        if (string.IsNullOrWhiteSpace(e?.TemplateId)) continue;
+                        ECardType ct = ParseReplacementCardType(e.ExpectedType);
+                        mapped.Add(new ReplacementSetEntry(e.TemplateId.Trim(), ct));
+                    }
+                    if (mapped.Count > 0)
+                        hoursMap[hr] = mapped;
+                }
+            }
+            instMap[ms.SetId.Trim()] = new ReplacementSetDefinition(
+                ms.SetId.Trim(),
+                string.IsNullOrWhiteSpace(ms.EntranceEncounterId) ? null : ms.EntranceEncounterId.Trim(),
+                Variant: null,
+                Hours: hoursMap);
+        }
+
+        ModReplacementSets = list;
+        InstanceReplacementSets = instMap;
+    }
+
+    private static ECardType ParseReplacementCardType(string? expectedType) => expectedType?.Trim() switch
+    {
+        "CombatEncounter" => ECardType.CombatEncounter,
+        "PedestalEncounter" => ECardType.PedestalEncounter,
+        "EncounterStep" => ECardType.EncounterStep,
+        _ => ECardType.EventEncounter,
+    };
+
+    /// <summary>判定指定天数是否命中 Mod ReplacementSet 的强制必遇日或无尽复刷日。</summary>
+    public static bool MatchesModReplacementSetDay(
+        int day,
+        BazaarCore.Mods.CustomReplacementSetDefinition def,
+        bool isEndless)
+    {
+        if (def == null || def.ForcedDay <= 0 || day < def.ForcedDay) return false;
+        if (day == def.ForcedDay) return true;
+        if (isEndless && def.EndlessRepeatIntervalDays > 0)
+            return (day - def.ForcedDay) % def.EndlessRepeatIntervalDays == 0;
+        return false;
+    }
+
+    /// <summary>判定当天开天前是否需要为活跃 Mod 替换集冻结玩家镜像快照（如镜中世界 Day 12 / 27 / 42...）。</summary>
+    public bool ShouldFreezeMirrorSnapshotOnDay(int day, bool isEndless)
+    {
+        var sets = ModReplacementSets ?? RunModContext?.ReplacementSetsById.Values.ToList();
+        if (sets == null || sets.Count == 0) return false;
+        foreach (var s in sets)
+        {
+            if (MatchesModReplacementSetDay(day, s, isEndless))
+                return true;
+        }
+        return false;
+    }
 
     private static Dictionary<string, ReplacementSetDefinition> CreateDefaultReplacementSetRegistry()
     {
@@ -2701,7 +2811,8 @@ public sealed class ShopEngine
         }
         else if (isMerchant && (effectiveCustomRules != null || hexSummary.FreeFirstShopReroll))
         {
-            ApplyMerchantEntryRerollMutators(effectiveCustomRules, customMutSummary, hexSummary);
+            bool isSkillMerchant = IsSkillMerchantEncounter(poolTpl, coreTpl);
+            ApplyMerchantEntryRerollMutators(effectiveCustomRules, customMutSummary, hexSummary, isSkillMerchant);
         }
         else
         {
@@ -2816,6 +2927,7 @@ public sealed class ShopEngine
                         // P0-03：镜像候选卡透传同一 InstanceId，守护 CoreCard.InstanceId == entry.InstanceId 不变量
                         string copyInstId = NewId("itm");
                         var copyInst = new CardInstance(srcCore, ToCoreTier(src.Tier), src.Enchantment?.ToString(), copyInstId);
+                        _run.MetadataOverrides?.ApplyToCard(copyInst);
                         int slotWidth = GetShelfSlotWidth(copyInst);
                         if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
                         var entry = CreateEntryFromCoreInstance(copyInst, _run.SelectionRules.SelectionIsFree, explicitInstanceId: copyInstId);
@@ -3007,7 +3119,7 @@ public sealed class ShopEngine
         //    仅当所有保留约束层级均为空时才逐级放宽并输出明确告警日志。
         if (dealtList.Count == 0 && isMerchant && goodsKind is MerchantGoodsKind.Item or MerchantGoodsKind.None)
         {
-            var fallbackConstraints = ExtractMerchantFallbackConstraints(spawnContext, ctx);
+            var fallbackConstraints = ExtractMerchantFallbackConstraints(spawnContext, ctx, _run.MetadataOverrides);
             Console.WriteLine(
                 $"[ShopEngine][WARN] 商人主查询返回 0 件商品，进入约束保留兜底：encounter={encounterTemplateId} ({poolTpl?.InternalName ?? coreTpl?.InternalName ?? "?"}), " +
                 $"hero={hero}, day={day}, isReroll={isReroll}, sizes=[{(fallbackConstraints.AllowedSizes != null ? string.Join(",", fallbackConstraints.AllowedSizes) : "any")}], " +
@@ -3027,7 +3139,7 @@ public sealed class ShopEngine
                         continue;
                     if (excludedIds != null && excludedIds.Contains(tpl.Id)) continue;
                     if (!usedTemplateIds.Add(tpl.Id)) continue;
-                    int slotWidth = Math.Clamp((int)ParseSize(tpl.Size), 1, 3);
+                    int slotWidth = GetEffectiveTemplateSlotWidth(tpl);
                     if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
                     var entry = CreateItemCandidate(tpl, ParseTier(tierStr), isFree: _run.SelectionRules.SelectionIsFree);
                     if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
@@ -3055,7 +3167,7 @@ public sealed class ShopEngine
                     var rolledTier = ClampTierForTemplate(cand, _repo.GetCard(cand.Id), ParseTier(tierStr));
                     if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
                         continue;
-                    int slotWidth = Math.Clamp((int)ParseSize(cand.Size), 1, 3);
+                    int slotWidth = GetEffectiveTemplateSlotWidth(cand);
                     if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
                     var entry = CreateItemCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
                     if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
@@ -3292,7 +3404,7 @@ public sealed class ShopEngine
                     continue;
                 if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
                     continue;
-                int slotWidth = Math.Clamp((int)ParseSize(cand.Size), 1, 3);
+                int slotWidth = GetEffectiveTemplateSlotWidth(cand);
                 if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
                 var entry = CreateItemCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
                 if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
@@ -3338,7 +3450,7 @@ public sealed class ShopEngine
                     continue;
                 if (isPaidContext && IsZeroBuyPriceOrFreePackage(cand, _repo.GetCard(cand.Id), rolledTier.ToString()))
                     continue;
-                int slotWidth = Math.Clamp((int)ParseSize(cand.Size), 1, 3);
+                int slotWidth = GetEffectiveTemplateSlotWidth(cand);
                 if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
                 var entry = CreateItemCandidate(cand, rolledTier, isFree: _run.SelectionRules.SelectionIsFree);
                 if (isPaidContext && entry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) <= 0)
@@ -3431,7 +3543,7 @@ public sealed class ShopEngine
                         bool isSkill = string.Equals(addTpl.Type, "Skill", StringComparison.OrdinalIgnoreCase);
                         if (!isItem && !isSkill) continue;
 
-                        int slotWidth = isSkill ? 2 : Math.Clamp((int)ParseSize(addTpl.Size), 1, 3);
+                        int slotWidth = isSkill ? 2 : GetEffectiveTemplateSlotWidth(addTpl);
                         if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
 
                         string addTier = _chances.Roll(shelfRng, effectiveCustomRules?.ShopHighTierBonusPct ?? 0.0);
@@ -3713,11 +3825,102 @@ public sealed class ShopEngine
         return (mapped, (uint)startingCost, rerollsRemaining);
     }
 
+    public bool IsCurrentEncounterSkillMerchant()
+    {
+        if (string.IsNullOrWhiteSpace(_run.CurrentEncounterId)) return false;
+        var coreTpl = _repo.GetCard(_run.CurrentEncounterId);
+        var poolTpl = _pool.Get(_run.CurrentEncounterId);
+        return IsMerchantEncounter(poolTpl, coreTpl) && IsSkillMerchantEncounter(poolTpl, coreTpl);
+    }
+
+    public static bool IsSkillMerchantEncounter(CardPool.CardTemplate? poolTpl, CardTemplate? coreTpl)
+    {
+        var spawnCtx = coreTpl?.SelectionContext?.SpawnContext ?? poolTpl?.SelectionContext?.SpawnContext;
+        if (spawnCtx?.Groups is { Count: > 0 } groups)
+        {
+            foreach (var g in groups)
+            {
+                if (g.Filters == null) continue;
+                foreach (var f in g.Filters)
+                {
+                    if (!string.Equals(f.Type, "TSpawnFilterQuery", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var cons = f.GetSingleConstraint(GameDatabaseLoader.JsonOptions);
+                    if (ConstraintTargetsSkill(cons)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool ConstraintTargetsSkill(RuleNode? node)
+    {
+        if (node == null) return false;
+        if (string.Equals(node.Type, "ConstraintCardType", StringComparison.OrdinalIgnoreCase) &&
+            node.IsNot != true &&
+            node.Types != null &&
+            node.Types.Contains("Skill", StringComparer.OrdinalIgnoreCase))
+            return true;
+        if (node.Type is "ConstraintAnd" or "ConstraintOr")
+        {
+            foreach (var ch in node.GetConstraintList(GameDatabaseLoader.JsonOptions))
+                if (ConstraintTargetsSkill(ch)) return true;
+        }
+        return false;
+    }
+
+    public static (uint Step1, uint Step2, uint Step3) GetEndlessSkillShopRerollSchedule(int day)
+        => day >= 30 ? (10u, 30u, 75u) : (6u, 18u, 45u);
+
+    public static bool TryComputeNextEndlessSkillRerollCost(int day, uint currentBase, bool hasShopHalfOff, out uint nextBase)
+    {
+        var (s1, s2, s3) = GetEndlessSkillShopRerollSchedule(day);
+        if (hasShopHalfOff)
+        {
+            s1 = (uint)Math.Max(1, (int)Math.Round(s1 * 0.5));
+            s2 = (uint)Math.Max(1, (int)Math.Round(s2 * 0.5));
+            s3 = (uint)Math.Max(1, (int)Math.Round(s3 * 0.5));
+        }
+        if (currentBase < s2) { nextBase = s2; return true; }
+        nextBase = s3;
+        return true;
+    }
+
     private void ApplyMerchantEntryRerollMutators(
         CustomRunRuleSet? effectiveCustomRules,
         CustomMutatorRuleSummary customMutSummary,
-        HextechActiveSummary hexSummary)
+        HextechActiveSummary hexSummary,
+        bool isSkillMerchant = false)
     {
+        // 无尽模式 Day 11+ 技能商店方案 A：硬封顶 3 次陡峭涨价刷新（Day 11-29: 6->18->45g；Day 30+: 10->30->75g）+ 店内去重
+        if (isSkillMerchant &&
+            (effectiveCustomRules?.IsEndlessEnabled == true || effectiveCustomRules?.SpecialModeId == ESpecialModeId.BossRush) &&
+            _run.Day >= 11 &&
+            !(effectiveCustomRules.IsSandboxRun && effectiveCustomRules.SandboxFreeInfiniteReroll) &&
+            !effectiveCustomRules.HasMutator(MutatorCatalog.BloodMarket))
+        {
+            var (s1, s2, s3) = GetEndlessSkillShopRerollSchedule((int)_run.Day);
+            bool halfOff = effectiveCustomRules.HasMutator(MutatorCatalog.ShopHalfOff);
+            uint effStart = halfOff ? (uint)Math.Max(1, (int)Math.Round(s1 * 0.5)) : s1;
+            uint effMax = halfOff ? (uint)Math.Max(1, (int)Math.Round(s3 * 0.5)) : s3;
+            bool hasFreeFirst = customMutSummary.FreeFirstShopReroll || hexSummary.FreeFirstShopReroll || CustomModeFreeFirstShopReroll;
+            _run.BaseRerollCost = effStart;
+            _run.FreeFirstShopRerollPending = hasFreeFirst;
+            _run.RerollCost = hasFreeFirst ? 0u : ComputeEffectiveRerollCost(effStart);
+            _run.RerollsRemaining = 3;
+            _run.SelectionRules = _run.SelectionRules with
+            {
+                RerollRules = new RerollRules
+                {
+                    TotalAllowedRerolls = 3,
+                    StartingCost = (int)effStart,
+                    CostIncrease = (int)(s2 - s1),
+                    CostMax = (int)effMax,
+                },
+            };
+            return;
+        }
+
         if (effectiveCustomRules?.IsSandboxRun == true && effectiveCustomRules.SandboxFreeInfiniteReroll)
         {
             _run.FreeFirstShopRerollPending = false;
@@ -5010,12 +5213,14 @@ public sealed class ShopEngine
     public RunState.CardEntry CreateItemCandidate(CardPool.CardTemplate tpl, ETier tier, bool isFree)
     {
         var coreTpl = _repo.GetCard(tpl.Id);
-        ECardSize size = ParseSize(tpl.Size);
         ETier effectiveTier = ClampTierForTemplate(tpl, coreTpl, tier);
         var coreTier = ToCoreTier(effectiveTier);
         // P0-03：先生成 InstanceId 并透传至 CardInstance，确保 entry.CoreCard.InstanceId == entry.InstanceId
         string instId = NewId("itm");
         var coreCard = coreTpl != null ? new CardInstance(coreTpl, coreTier, null, instId) : null;
+        if (coreCard != null)
+            _run.MetadataOverrides?.ApplyToCard(coreCard);
+        ECardSize size = coreCard != null ? ParseSize(coreCard.EffectiveSize.ToString()) : ParseSize(tpl.Size);
         Guid wireGuid = ResolveWireTemplateGuid(tpl.Id, out string? customCardId);
         var entry = new RunState.CardEntry
         {
@@ -5118,6 +5323,8 @@ public sealed class ShopEngine
             inst.ReassignInstanceId(instId);
         }
 
+        if (cardType == ECardType.Item)
+            _run.MetadataOverrides?.ApplyToCard(inst);
         ETier tier = ParseTier(inst.Tier.ToString());
         ECardSize size = cardType == ECardType.Item
             ? ParseSize(inst.EffectiveSize.ToString())
@@ -5641,15 +5848,25 @@ public sealed class ShopEngine
         ISet<string>? visitedTodayIds = null,
         ISet<string>? bannedIds = null,
         Random? rngOverride = null)
-        => OfficialDaySchedule.SelectDayMonsters(day, count, _pool, _repo, rngOverride ?? Rng.Main, visitedTodayIds, bannedIds);
+        => OfficialDaySchedule.SelectDayMonsters(
+            day, count, _pool, _repo, rngOverride ?? Rng.Main, visitedTodayIds, bannedIds,
+            isEndlessMode: _run.CustomRules.IsEndlessEnabled);
+
+    private int GetEffectiveTemplateSlotWidth(CardPool.CardTemplate tpl)
+    {
+        if (_run.MetadataOverrides != null && _run.MetadataOverrides.HasAnyOverride)
+            return _run.MetadataOverrides.ResolveEffectiveSlotWidth(tpl.Id, tpl.Size);
+        return Math.Clamp((int)ParseSize(tpl.Size), 1, 3);
+    }
 
     private sealed class MerchantFallbackConstraints
     {
-        public static readonly MerchantFallbackConstraints Empty = new(null, null, null);
+        public static readonly MerchantFallbackConstraints Empty = new(null, null, null, null);
 
         public HashSet<string>? AllowedSizes { get; }
         public HashSet<string>? AllowedTags { get; }
         public HashSet<string>? AllowedHiddenTags { get; }
+        private readonly RunMetadataOverrides? _metadataOverrides;
 
         public bool HasSizeConstraint => AllowedSizes is { Count: > 0 };
         public bool HasTagConstraint => AllowedTags is { Count: > 0 } || AllowedHiddenTags is { Count: > 0 };
@@ -5658,20 +5875,31 @@ public sealed class ShopEngine
         public MerchantFallbackConstraints(
             HashSet<string>? allowedSizes,
             HashSet<string>? allowedTags,
-            HashSet<string>? allowedHiddenTags)
+            HashSet<string>? allowedHiddenTags,
+            RunMetadataOverrides? metadataOverrides = null)
         {
             AllowedSizes = allowedSizes is { Count: > 0 } ? allowedSizes : null;
             AllowedTags = allowedTags is { Count: > 0 } ? allowedTags : null;
             AllowedHiddenTags = allowedHiddenTags is { Count: > 0 } ? allowedHiddenTags : null;
+            _metadataOverrides = metadataOverrides;
         }
 
         public bool MatchesSize(CardPool.CardTemplate tpl)
-            => AllowedSizes == null || AllowedSizes.Contains(tpl.Size);
+        {
+            if (AllowedSizes == null) return true;
+            string effectiveSize = _metadataOverrides != null
+                ? _metadataOverrides.ResolveEffectiveSizeForShopConstraint(tpl.Id, tpl.Size)
+                : tpl.Size;
+            return AllowedSizes.Contains(effectiveSize);
+        }
 
         public bool MatchesTags(CardPool.CardTemplate tpl)
         {
             if (!HasTagConstraint) return true;
-            if (AllowedTags != null && tpl.Tags.Any(t => AllowedTags.Contains(t)))
+            var effectiveTags = _metadataOverrides != null
+                ? _metadataOverrides.ResolveEffectiveTags(tpl.Id, tpl.Tags)
+                : tpl.Tags;
+            if (AllowedTags != null && effectiveTags.Any(t => AllowedTags.Contains(t)))
                 return true;
             if (AllowedHiddenTags != null && tpl.HiddenTags.Any(ht => AllowedHiddenTags.Contains(ht)))
                 return true;
@@ -5684,7 +5912,8 @@ public sealed class ShopEngine
 
     private static MerchantFallbackConstraints ExtractMerchantFallbackConstraints(
         RuleNode? spawnContext,
-        RuleExecutionContext ctx)
+        RuleExecutionContext ctx,
+        RunMetadataOverrides? metadataOverrides = null)
     {
         if (spawnContext?.Groups is not { Count: > 0 } allGroups)
             return MerchantFallbackConstraints.Empty;
@@ -5820,7 +6049,7 @@ public sealed class ShopEngine
             }
         }
 
-        return new MerchantFallbackConstraints(finalSizes, finalTags, finalHiddenTags);
+        return new MerchantFallbackConstraints(finalSizes, finalTags, finalHiddenTags, metadataOverrides);
     }
 
     public enum MerchantGoodsKind

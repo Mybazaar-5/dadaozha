@@ -33,6 +33,9 @@ public sealed class ModContentRoots
 
     [JsonPropertyName("artManifest")]
     public string? ArtManifest { get; set; } = "assets/art_manifest.json";
+
+    [JsonPropertyName("heroPortraits")]
+    public string HeroPortraits { get; set; } = "hero_portraits.json";
 }
 
 /// <summary>
@@ -116,15 +119,26 @@ public sealed class ModManifest
     public string Scope { get; set; } = "multiplayer-safe";
 
     /// <summary>
+    /// 显式纯视觉皮肤包标记（与 scope == "cosmetic-only" 双向对齐）：
+    /// 仅包含卡牌立绘替换（CustomArtFile / ArtRect）与英雄立绘覆写（HeroPortraits），零数值/技能/事件改动，不污染排行榜与幽灵池。
+    /// </summary>
+    [JsonPropertyName("isVisualOnly")]
+    public bool IsVisualOnly { get; set; } = false;
+
+    /// <summary>可选：在 mod.json 内联声明的英雄立绘/皮肤覆写列表（可与 hero_portraits.json 合并）。</summary>
+    [JsonPropertyName("heroPortraits")]
+    public List<HeroPortraitOverride>? HeroPortraits { get; set; }
+
+    /// <summary>
     /// 是否允许影响标准镜像池（规范默认 false，即包含自定义卡的对局默认强制隔离至自定义幽灵池，绝不污染标准镜像池）。
     /// </summary>
     [JsonPropertyName("affectsGhostPool")]
     public bool AffectsGhostPool { get; set; } = false;
 
-    /// <summary>强制隔离标准幽灵池的显式语义标记（仅 cosmetic-only 且无内容改动时可免隔离）。</summary>
+    /// <summary>强制隔离标准幽灵池的显式语义标记（仅 cosmetic-only / isVisualOnly 且无玩法改动时可免隔离）。</summary>
     [JsonIgnore]
     public bool ForcesGhostPoolIsolation =>
-        !string.Equals(Scope, "cosmetic-only", StringComparison.OrdinalIgnoreCase) || AffectsGhostPool;
+        (!IsVisualOnly && !string.Equals(Scope, "cosmetic-only", StringComparison.OrdinalIgnoreCase)) || AffectsGhostPool;
 
     [JsonPropertyName("dependencies")]
     public List<string> Dependencies { get; set; } = new();
@@ -139,6 +153,41 @@ public sealed class ModManifest
 
     [JsonPropertyName("contentRoots")]
     public ModContentRoots ContentRoots { get; set; } = new();
+}
+
+/// <summary>
+/// 英雄立绘 / 皮肤覆写定义（纯视觉换肤底座，支持双端静态高清立绘替换原版 Spine 动态骨架）。
+/// </summary>
+public sealed class HeroPortraitOverride
+{
+    public const string BindingKeyPrefix = "hero_portrait:";
+
+    public static string MakeBindingKey(string hero)
+        => $"{BindingKeyPrefix}{(hero ?? string.Empty).Trim()}";
+
+    /// <summary>目标英雄名（Vanessa / Pygmalien / Dooley / Mak / Stelle / Jules / Karnok / Hero8）。</summary>
+    [JsonPropertyName("hero")]
+    public string Hero { get; set; } = string.Empty;
+
+    /// <summary>相对 assets/ 的 PNG/JPG 路径（严禁 WebP）。</summary>
+    [JsonPropertyName("customArtFile")]
+    public string CustomArtFile { get; set; } = string.Empty;
+
+    /// <summary>立绘局部缩放（0.3 ~ 3.0，默认 1.0）。</summary>
+    [JsonPropertyName("scale")]
+    public float Scale { get; set; } = 1.0f;
+
+    /// <summary>立绘局部 X 偏移（-500 ~ 500，默认 0）。</summary>
+    [JsonPropertyName("offsetX")]
+    public float OffsetX { get; set; } = 0.0f;
+
+    /// <summary>立绘局部 Y 偏移（-500 ~ 500，默认 0）。</summary>
+    [JsonPropertyName("offsetY")]
+    public float OffsetY { get; set; } = 0.0f;
+
+    /// <summary>是否停用原版 Spine 动态骨架，防止与自定义静态立绘重叠穿模（默认 true）。</summary>
+    [JsonPropertyName("hideAnimatedSpine")]
+    public bool HideAnimatedSpine { get; set; } = true;
 }
 
 /// <summary>
@@ -410,6 +459,21 @@ public sealed class CustomCardDefinition
     [JsonPropertyName("rewardCombatXp")]
     public int? RewardCombatXp { get; set; }
 
+    [JsonPropertyName("newSetIdOnExit")]
+    public string? NewSetIdOnExit { get; set; }
+
+    /// <summary>动态 Boss 类型（例如 DayStartPlayerMirror）。</summary>
+    [JsonPropertyName("bossType")]
+    public string? BossType { get; set; }
+
+    /// <summary>动态 Boss 生命倍率（如 1.25 表示 +25% 生命）。</summary>
+    [JsonPropertyName("bossHpMultiplier")]
+    public double? BossHpMultiplier { get; set; }
+
+    /// <summary>动态 Boss 固定附加专属技能 ID 列表。</summary>
+    [JsonPropertyName("bossBonusSkillIds")]
+    public List<string>? BossBonusSkillIds { get; set; }
+
     [JsonPropertyName("rewardVictory")]
     public CombatRewardData? RewardVictory { get; set; }
 
@@ -419,6 +483,10 @@ public sealed class CustomCardDefinition
     /// <summary>P1-04：Mod 自定义遭遇场景切板键（原样透传至 CardTemplate.BoardOverride）。</summary>
     [JsonPropertyName("boardOverride")]
     public string? BoardOverride { get; set; }
+
+    /// <summary>Mod 特殊卖出原语：ExactCloneLeftmostItem | ReverseHandDirections。</summary>
+    [JsonPropertyName("customSellEffect")]
+    public string? CustomSellEffect { get; set; }
 
     /// <summary>P1-04：Mod 自定义遭遇视觉演出键（原样透传至 CardTemplate.Presentation）。</summary>
     [JsonPropertyName("presentation")]
@@ -613,6 +681,11 @@ public sealed class CustomCardDefinition
             RewardVictory = RewardVictory,
             RewardDefeat = RewardDefeat,
             BoardOverride = string.IsNullOrWhiteSpace(BoardOverride) ? null : BoardOverride.Trim(),
+            NewSetIdOnExit = string.IsNullOrWhiteSpace(NewSetIdOnExit) ? null : NewSetIdOnExit.Trim(),
+            CustomSellEffect = string.IsNullOrWhiteSpace(CustomSellEffect) ? null : CustomSellEffect.Trim(),
+            ModBossType = string.IsNullOrWhiteSpace(BossType) ? null : BossType.Trim(),
+            ModBossHpMultiplier = BossHpMultiplier,
+            ModBossBonusSkillIds = BossBonusSkillIds is { Count: > 0 } ? new List<string>(BossBonusSkillIds) : null,
             Presentation = string.IsNullOrWhiteSpace(Presentation) ? null : Presentation.Trim(),
             ModSpawnWeight = ModSpawnWeight.HasValue && double.IsFinite(ModSpawnWeight.Value)
                 ? Math.Max(0.0, ModSpawnWeight.Value)
@@ -759,6 +832,28 @@ public sealed class CustomEventDefinition
     [JsonPropertyName("rewardCombatXp")]
     public int? RewardCombatXp { get; set; }
 
+    /// <summary>选择/退出该事件后切入的遭遇替换集 ID。</summary>
+    [JsonPropertyName("newSetIdOnExit")]
+    public string? NewSetIdOnExit { get; set; }
+
+    /// <summary>动态 Boss 类型（如 DayStartPlayerMirror）。</summary>
+    [JsonPropertyName("bossType")]
+    public string? BossType { get; set; }
+
+    /// <summary>动态 Boss 生命倍率（如 1.25 表示 +25% 血量）。</summary>
+    [JsonPropertyName("bossHpMultiplier")]
+    public double? BossHpMultiplier { get; set; }
+
+    /// <summary>动态 Boss 附加独占技能 ID 列表。</summary>
+    [JsonPropertyName("bossBonusSkillIds")]
+    public List<string>? BossBonusSkillIds { get; set; }
+
+    [JsonPropertyName("rewardVictory")]
+    public CombatRewardData? RewardVictory { get; set; }
+
+    [JsonPropertyName("rewardDefeat")]
+    public CombatRewardData? RewardDefeat { get; set; }
+
     /// <summary>该事件直接关联的子步骤卡牌列表（可自动注册为 EncounterStep 模板）。</summary>
     [JsonPropertyName("steps")]
     public List<CustomCardDefinition> Steps { get; set; } = new();
@@ -871,6 +966,12 @@ public sealed class CustomEventDefinition
             RewardCombatGold = RewardCombatGold,
             RewardCombatXp = RewardCombatXp,
             BoardOverride = string.IsNullOrWhiteSpace(BoardOverride) ? null : BoardOverride.Trim(),
+            NewSetIdOnExit = string.IsNullOrWhiteSpace(NewSetIdOnExit) ? null : NewSetIdOnExit.Trim(),
+            BossType = string.IsNullOrWhiteSpace(BossType) ? null : BossType.Trim(),
+            BossHpMultiplier = BossHpMultiplier,
+            BossBonusSkillIds = BossBonusSkillIds is { Count: > 0 } ? new List<string>(BossBonusSkillIds) : null,
+            RewardVictory = RewardVictory,
+            RewardDefeat = RewardDefeat,
             Presentation = string.IsNullOrWhiteSpace(Presentation) ? null : Presentation.Trim(),
             ModSpawnWeight = effectiveWeight,
             ModMinDay = MinDay > 1 ? MinDay : null,
@@ -887,6 +988,54 @@ public sealed class CustomEventDefinition
 /// <summary>
 /// 自定义玩法模式定义（对应 mods/&lt;mod-id&gt;/modes/*.json）。
 /// </summary>
+/// <summary>Mod 声明的多小时替换遭遇集（ReplacementSet）单槽位条目。</summary>
+public sealed class CustomReplacementSetEntry
+{
+    [JsonPropertyName("templateId")]
+    public string TemplateId { get; set; } = string.Empty;
+
+    [JsonPropertyName("expectedType")]
+    public string ExpectedType { get; set; } = "EventEncounter";
+}
+
+/// <summary>
+/// Mod 声明的数据驱动多小时替换遭遇集（如 Day 12 镜中世界 6 步神庙流）：
+/// 走 ShopEngine.InstanceReplacementSets 单局隔离通道，绝不污染全局默认注册表。
+/// </summary>
+public sealed class CustomReplacementSetDefinition
+{
+    [JsonPropertyName("setId")]
+    public string SetId { get; set; } = string.Empty;
+
+    /// <summary>入口遭遇卡 ID（如 mirror-world:enc_mirror_entrance）。</summary>
+    [JsonPropertyName("entranceEncounterId")]
+    public string EntranceEncounterId { get; set; } = string.Empty;
+
+    /// <summary>强制必遇触发天数（如 12；严禁碰撞官方远征日 Day 6/9/10）。</summary>
+    [JsonPropertyName("forcedDay")]
+    public int ForcedDay { get; set; }
+
+    /// <summary>触发小时（默认 Hour 1）。</summary>
+    [JsonPropertyName("forcedHour")]
+    public int ForcedHour { get; set; } = 1;
+
+    /// <summary>发牌槽位（默认 4，即右侧第 4 槽探险入口位）。</summary>
+    [JsonPropertyName("slot")]
+    public int Slot { get; set; } = 4;
+
+    /// <summary>无尽模式复刷间隔天数（如 15 表示 Day 12 / 27 / 42 / 57... 复刷；0 表示不复刷）。</summary>
+    [JsonPropertyName("endlessRepeatIntervalDays")]
+    public int EndlessRepeatIntervalDays { get; set; } = 0;
+
+    /// <summary>入口是否免费传奇选项（默认 true，无需门票）。</summary>
+    [JsonPropertyName("freeEntrance")]
+    public bool FreeEntrance { get; set; } = true;
+
+    /// <summary>Hour 2..5（或 2..6）各小时替换遭遇条目映射。</summary>
+    [JsonPropertyName("hours")]
+    public Dictionary<int, List<CustomReplacementSetEntry>> Hours { get; set; } = new();
+}
+
 public sealed class CustomModeDefinition
 {
     [JsonPropertyName("modeId")]
@@ -1298,6 +1447,30 @@ public sealed class CustomCardVisualBinding
     [JsonPropertyName("monsterPreview")]
     public CustomMonsterPreviewBinding? MonsterPreview { get; set; }
 
+    /// <summary>镜渊倒转仪（Polarity Inverter）实例级卡面插画水平镜像标记（仅翻插画 UV，绝不翻整卡 Transform/数字/边框）。</summary>
+    [JsonPropertyName("flipArtHorizontal")]
+    public bool FlipArtHorizontal { get; set; }
+
+    /// <summary>VisualTarget == "HeroPortrait" 时的目标英雄名（如 Vanessa）。</summary>
+    [JsonPropertyName("heroPortraitHero")]
+    public string? HeroPortraitHero { get; set; }
+
+    /// <summary>英雄立绘自定义缩放（0.3 ~ 3.0）。</summary>
+    [JsonPropertyName("heroPortraitScale")]
+    public float? HeroPortraitScale { get; set; }
+
+    /// <summary>英雄立绘局部 X 偏移。</summary>
+    [JsonPropertyName("heroPortraitOffsetX")]
+    public float? HeroPortraitOffsetX { get; set; }
+
+    /// <summary>英雄立绘局部 Y 偏移。</summary>
+    [JsonPropertyName("heroPortraitOffsetY")]
+    public float? HeroPortraitOffsetY { get; set; }
+
+    /// <summary>英雄立绘是否隐藏原版 Spine 动态骨架。</summary>
+    [JsonPropertyName("heroPortraitHideAnimatedSpine")]
+    public bool? HeroPortraitHideAnimatedSpine { get; set; }
+
     /// <summary>基于模板级绑定派生绑定到特定卡牌 InstanceId 的独立深拷贝副本（含全部 11 新属性与子对象新字段）。</summary>
     public CustomCardVisualBinding BindToInstance(string instanceId) => new()
     {
@@ -1328,6 +1501,12 @@ public sealed class CustomCardVisualBinding
         CustomBgArtFile = CustomBgArtFile,
         CustomBgArtSha256 = CustomBgArtSha256,
         MonsterPreview = MonsterPreview?.Clone(),
+        FlipArtHorizontal = FlipArtHorizontal,
+        HeroPortraitHero = HeroPortraitHero,
+        HeroPortraitScale = HeroPortraitScale,
+        HeroPortraitOffsetX = HeroPortraitOffsetX,
+        HeroPortraitOffsetY = HeroPortraitOffsetY,
+        HeroPortraitHideAnimatedSpine = HeroPortraitHideAnimatedSpine,
         TierAttributes = TierAttributes?.ToDictionary(
             kv => kv.Key,
             kv => new Dictionary<string, double>(kv.Value, StringComparer.OrdinalIgnoreCase),
@@ -1736,6 +1915,41 @@ public sealed class CardPatchDefinition
         || ArtRect != null
         || !string.IsNullOrWhiteSpace(BoardOverride)
         || !string.IsNullOrWhiteSpace(Presentation);
+
+    /// <summary>
+    /// 视觉换肤底座判定：仅修改卡面贴图（CustomArtFile / CustomBgArtFile / ArtRect），
+    /// 绝不含任何数值、品阶、标签、技能、光环、机制、文案或切板改动。
+    /// </summary>
+    [JsonIgnore]
+    public bool IsVisualArtOnly =>
+        (!string.IsNullOrWhiteSpace(CustomArtFile) || !string.IsNullOrWhiteSpace(CustomBgArtFile) || ArtRect != null)
+        && string.IsNullOrWhiteSpace(StartingTier)
+        && string.IsNullOrWhiteSpace(SpawningEligibility)
+        && (Heroes == null || Heroes.Count == 0)
+        && AddTags.Count == 0
+        && RemoveTags.Count == 0
+        && AddHiddenTags.Count == 0
+        && RemoveHiddenTags.Count == 0
+        && (AttributeOverrides == null || AttributeOverrides.Count == 0)
+        && (TierAttributeOverrides == null || TierAttributeOverrides.Count == 0)
+        && (EnchantmentOverrides == null || EnchantmentOverrides.Count == 0)
+        && (AbilitiesOverride == null || AbilitiesOverride.Count == 0)
+        && (AurasOverride == null || AurasOverride.Count == 0)
+        && (CustomMechanicsOverride == null || CustomMechanicsOverride.Count == 0)
+        && string.IsNullOrWhiteSpace(TitleZh)
+        && string.IsNullOrWhiteSpace(TitleEn)
+        && string.IsNullOrWhiteSpace(DescZh)
+        && string.IsNullOrWhiteSpace(DescEn)
+        && (ActiveTooltipsZh == null || ActiveTooltipsZh.Count == 0)
+        && (PassiveTooltipsZh == null || PassiveTooltipsZh.Count == 0)
+        && (EnchantTooltipsZh == null || EnchantTooltipsZh.Count == 0)
+        && (ActiveTooltipsEn == null || ActiveTooltipsEn.Count == 0)
+        && (PassiveTooltipsEn == null || PassiveTooltipsEn.Count == 0)
+        && (EnchantTooltipsEn == null || EnchantTooltipsEn.Count == 0)
+        && (CounterDisplaysOverride == null || CounterDisplaysOverride.Count == 0)
+        && string.IsNullOrWhiteSpace(AccentColor)
+        && string.IsNullOrWhiteSpace(BoardOverride)
+        && string.IsNullOrWhiteSpace(Presentation);
 }
 
 /// <summary>
@@ -1748,18 +1962,37 @@ public sealed class ModPackage
     public List<CustomCardDefinition> Cards { get; } = new();
     public List<CardPatchDefinition> Patches { get; } = new();
     public List<CustomEventDefinition> Events { get; } = new();
+    public List<CustomReplacementSetDefinition> ReplacementSets { get; } = new();
     public List<MonsterTemplate> Monsters { get; } = new();
     public List<CustomModeDefinition> Modes { get; } = new();
     /// <summary>P0-22：本 Mod 注册的自定义肉鸽突变词条列表（来自 modes/*mutator*.json 或 modes/*.json 中的 mutators 数组）。</summary>
     public List<MutatorMetadata> CustomMutators { get; } = new();
     /// <summary>V14 本 Mod 注册的开放声明式沙盒自定义机制定义列表（来自 mechanics/*.json）。</summary>
     public List<MechanicDefinition> Mechanics { get; } = new();
+    /// <summary>视觉换肤底座：本 Mod 声明的英雄立绘/皮肤覆写列表（来自 mod.json.heroPortraits 或 hero_portraits.json）。</summary>
+    public List<HeroPortraitOverride> HeroPortraits { get; } = new();
     public LocalizationOverlayDocument? LocalizationOverlay { get; set; }
     public Dictionary<string, ModAssetEntry> AssetsByLogicalPath { get; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>由 assets/art_manifest.json 读取的逻辑路径 -> 预期 SHA-256，用于 Gate #8 完整性比对。</summary>
     public Dictionary<string, string> ExpectedAssetSha256ByPath { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, CustomCardVisualBinding> VisualBindingsByCustomId { get; } = new(StringComparer.OrdinalIgnoreCase);
     public string PackageHash { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 旁路纯视觉 Mod 判定（Phase 0 视觉旁路单一权威属性）：
+    /// 仅包含贴图/立绘/皮肤/本地化覆盖且未声明 ForcesGhostPoolIsolation 时返回 true，0 污染正常入榜与写池。
+    /// </summary>
+    [JsonIgnore]
+    public bool IsVisualOnly =>
+        Cards.Count == 0
+        && Patches.All(p => p != null && p.IsVisualArtOnly)
+        && Events.Count == 0
+        && ReplacementSets.Count == 0
+        && Monsters.Count == 0
+        && Modes.Count == 0
+        && CustomMutators.Count == 0
+        && Mechanics.Count == 0
+        && !(Manifest?.ForcesGhostPoolIsolation ?? false);
 }
 
 /// <summary>校验告警严重度。</summary>

@@ -222,6 +222,8 @@ internal sealed partial class CustomGameplayUI
         // D6-P1-01/02/03：Wave 2/3 全部扩展字段与动态词条控件
         public Action OnEdited;
         public TextMeshProUGUI ActiveModePresetLabel;
+        public Toggle TogEndlessMode;
+        public TextMeshProUGUI EndlessModeHintLabel;
         public readonly List<(string PresetId, string ModeId, string LabelZh, NativeUguiFactory.ButtonHandle Btn)> QuickModeButtons = new();
         public GameObject DailyRecipeCardGo;
         public Image DailyRecipeCardBg;
@@ -257,6 +259,12 @@ internal sealed partial class CustomGameplayUI
         public string BuiltMutatorsFingerprint = "";
         public GameObject HextechOverviewCardGo;
         public TextMeshProUGUI HextechOverviewText;
+        public GameObject RandomTagsConfigCardGo;
+        public TextMeshProUGUI RandomTagsSummaryText;
+        public GameObject AllMiniConfigCardGo;
+        public TextMeshProUGUI AllMiniSummaryText;
+        public NativeUguiFactory.ButtonHandle AllMiniStepDownBtn;
+        public NativeUguiFactory.ButtonHandle AllMiniForceSmallBtn;
         public NativeUguiFactory.ToggleHandle AllowMultiplePartnerPortalsToggle;
         public TextMeshProUGUI OfficialEventsHeaderLabel;
         public Transform OfficialEventsContainer;
@@ -2307,6 +2315,7 @@ internal sealed partial class CustomGameplayUI
         // 快捷预设/模式选择排（10 个按钮分两行每行 5 个对称排布，新增海克斯强化；支持选中高亮与锦标赛冲突禁用）
         var modeRow1 = _ui.CreateHorizontalRow("ModePresetRow1", card.transform, spacing: 4f);
         var modeRow2 = _ui.CreateHorizontalRow("ModePresetRow2", card.transform, spacing: 4f);
+        var modeRow3 = _ui.CreateHorizontalRow("ModePresetRow3", card.transform, spacing: 4f);
         var quickButtons = new (string Label, string PresetId, string ModeId)[]
         {
             ("经典官方", "PureOfficial", "Standard"),
@@ -2319,12 +2328,16 @@ internal sealed partial class CustomGameplayUI
             ("海克斯强化", "PureOfficial", "HextechAugments"),
             ("Boss 车轮战", "PureOfficial", "BossRush"),
             ("沙盒实验室", "PureOfficial", "SandboxLab"),
+            ("随机标签", "PureOfficial", "RandomTags"),
+            ("随机尺寸", "PureOfficial", "RandomSize"),
+            ("全员迷你", "PureOfficial", "AllMini"),
+            ("多重附魔", "PureOfficial", "MultiEnchant"),
         };
         w.QuickModeButtons.Clear();
         for (int i = 0; i < quickButtons.Length; i++)
         {
             var qb = quickButtons[i];
-            Transform targetRow = i < 5 ? modeRow1.transform : modeRow2.transform;
+            Transform targetRow = i < 5 ? modeRow1.transform : (i < 10 ? modeRow2.transform : modeRow3.transform);
             var btn = _ui.CreateButton("ModeBtn_" + i, targetRow, qb.Label, 11.5f,
                 NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
                 {
@@ -2374,12 +2387,97 @@ internal sealed partial class CustomGameplayUI
             w.QuickModeButtons.Add((qb.PresetId, qb.ModeId, qb.Label, btn));
         }
 
+        // 第 2 层：无尽延展独立开关（Phase 0 三层模式架构：除每日挑战与沙盒外均可独立勾选无尽延展）
+        var endlessRow = _ui.CreateHorizontalRow("Layer2EndlessRow", card.transform, spacing: 8f);
+        var endlessToggle = _ui.CreateToggle("TogEndlessMode", endlessRow.transform,
+            "第 2 层 · 开启无尽延展（第 10 胜 / 10 波后无缝切入 99 层爬塔，独立分区排行）", false, v =>
+            {
+                var r = getRules();
+                if (r == null) return;
+                if (!CustomRunRuleSet.ModeAllowsEndless(r.SpecialModeId))
+                {
+                    if (w.TogEndlessMode != null) w.TogEndlessMode.SetIsOnWithoutNotify(false);
+                    return;
+                }
+                r.IsEndless = v;
+                if (!v && string.Equals(r.SpecialModeId, "EndlessTower", StringComparison.OrdinalIgnoreCase))
+                    r.SpecialModeId = "Standard";
+                SyncEditorWidgets(w, r, getBuf());
+                onEdited?.Invoke();
+            });
+        w.TogEndlessMode = endlessToggle.Toggle;
+        NativeUguiFactory.SetLayout(endlessToggle.Root, flexW: 1f, minH: 24f);
+        w.EndlessModeHintLabel = _ui.CreateText("EndlessHint", endlessRow.transform, "", 11.5f, NativeUguiFactory.ColMuted, wrap: false);
+        NativeUguiFactory.SetLayout(w.EndlessModeHintLabel.gameObject, minW: 120f, prefW: 150f, minH: 24f);
+
         // 海克斯强化模式说明卡（仅在选中 HextechAugments 时展开）
         w.HextechOverviewCardGo = _ui.CreateCard("HextechOverviewCard", card.transform, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 10, padV: 7, spacing: 3f);
         w.HextechOverviewText = _ui.CreateText("HextechDesc", w.HextechOverviewCardGo.transform,
             "海克斯强化模式：在关键天数自动触发白银 / 黄金 / 棱彩三选一强化奇遇，可叠加自选肉鸽词条与官方活动初始，计入专属「海克斯强化榜」。",
             12.2f, NativeUguiFactory.ColCream, wrap: true);
         w.HextechOverviewCardGo.SetActive(false);
+
+        // 随机标签模式权重快捷预设卡（仅在选中 RandomTags 时展开）
+        w.RandomTagsConfigCardGo = _ui.CreateCard("RandomTagsConfigCard", card.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
+        w.RandomTagsSummaryText = _ui.CreateText("RandomTagsSummary", w.RandomTagsConfigCardGo.transform,
+            "随机标签模式：每局锁定物品 1~3 个玩法标签（19 种标签等权，排除战利品与试剂；0 标签宝箱不改动）。",
+            12f, NativeUguiFactory.ColCream, wrap: true);
+        var rtPresetRow = _ui.CreateHorizontalRow("RandomTagPresetRow", w.RandomTagsConfigCardGo.transform, spacing: 4f);
+        var rtPresets = new (string Label, int W1, int W2, int W3)[]
+        {
+            ("默认均衡", 34, 33, 33),
+            ("纯单标签", 100, 0, 0),
+            ("纯双标签", 0, 100, 0),
+            ("纯三标签", 0, 0, 100),
+            ("偏少标签", 50, 35, 15),
+        };
+        for (int pi = 0; pi < rtPresets.Length; pi++)
+        {
+            var preset = rtPresets[pi];
+            var pBtn = _ui.CreateButton("RtPreset_" + pi, rtPresetRow.transform, preset.Label, 11f,
+                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+                {
+                    var r = getRules();
+                    if (r == null) return;
+                    r.EnsureCollections();
+                    r.RandomTagWeights.Weight1 = preset.W1;
+                    r.RandomTagWeights.Weight2 = preset.W2;
+                    r.RandomTagWeights.Weight3 = preset.W3;
+                    r.RandomTagWeights.NormalizeInPlace();
+                    SyncEditorWidgets(w, r, getBuf());
+                    onEdited?.Invoke();
+                }, borderColor: NativeUguiFactory.ColGoldDim, padH: 4, padV: 2);
+            NativeUguiFactory.SetLayout(pBtn.Root, minW: 68f, flexW: 1f, minH: 24f);
+        }
+        w.RandomTagsConfigCardGo.SetActive(false);
+
+        // 全员迷你模式口径切换卡（仅在选中 AllMini 时展开）
+        w.AllMiniConfigCardGo = _ui.CreateCard("AllMiniConfigCard", card.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
+        w.AllMiniSummaryText = _ui.CreateText("AllMiniSummary", w.AllMiniConfigCardGo.transform,
+            "全员迷你口径：默认降 1 阶 Tiny（大→中、中→小，分区 all_mini），也可切换为极限全员 1 格（分区 all_mini_1slot）；保留原模板价格。",
+            12f, NativeUguiFactory.ColCream, wrap: true);
+        var miniBtnRow = _ui.CreateHorizontalRow("AllMiniPolicyRow", w.AllMiniConfigCardGo.transform, spacing: 6f);
+        w.AllMiniStepDownBtn = _ui.CreateButton("BtnAllMiniStepDown", miniBtnRow.transform, "降 1 阶 Tiny（默认 · all_mini）", 11.5f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+            {
+                var r = getRules();
+                if (r == null) return;
+                r.AllMiniSizePolicy = "StepDown";
+                SyncEditorWidgets(w, r, getBuf());
+                onEdited?.Invoke();
+            }, borderColor: NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
+        NativeUguiFactory.SetLayout(w.AllMiniStepDownBtn.Root, flexW: 1f, minH: 26f);
+        w.AllMiniForceSmallBtn = _ui.CreateButton("BtnAllMiniForceSmall", miniBtnRow.transform, "全员 1 格 Small（all_mini_1slot）", 11.5f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+            {
+                var r = getRules();
+                if (r == null) return;
+                r.AllMiniSizePolicy = "ForceSmall";
+                SyncEditorWidgets(w, r, getBuf());
+                onEdited?.Invoke();
+            }, borderColor: NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
+        NativeUguiFactory.SetLayout(w.AllMiniForceSmallBtn.Root, flexW: 1f, minH: 26f);
+        w.AllMiniConfigCardGo.SetActive(false);
 
         if (w.IsTournament)
         {
@@ -2434,7 +2532,7 @@ internal sealed partial class CustomGameplayUI
         w.CrossHeroBiasInput = BuildDoubleStatCell(modeNumRow.transform, "[仅跨职业] 本职业权重", 0.0, 1.0, 0.05, "0.##", () => getRules().CrossHeroOwnHeroBias, v => getRules().CrossHeroOwnHeroBias = v, onEdited);
         CaptureStatCellWidgets(w.CrossHeroBiasInput, out w.CrossHeroBiasCellGo, out w.CrossHeroBiasCellLabel);
 
-        w.BossRushWavesInput = BuildStatCell(modeNumRow.transform, "[仅Boss车轮] 总波次", 1, 30, 1, () => getRules().BossRushTotalWaves, v => getRules().BossRushTotalWaves = v, onEdited);
+        w.BossRushWavesInput = BuildStatCell(modeNumRow.transform, "[仅Boss车轮] 总波次", 1, 50, 1, () => getRules().BossRushTotalWaves, v => getRules().BossRushTotalWaves = v, onEdited);
         CaptureStatCellWidgets(w.BossRushWavesInput, out w.BossRushWavesCellGo, out w.BossRushWavesCellLabel);
 
         w.ArchetypeWeightInput = BuildDoubleStatCell(modeNumRow.transform, "流派权重倍率", 0.0, 10.0, 0.5, "0.#", () => getRules().ArchetypeWeightMultiplier, v => getRules().ArchetypeWeightMultiplier = v, onEdited);
@@ -5076,11 +5174,25 @@ internal sealed partial class CustomGameplayUI
         if (w.ActiveModePresetLabel != null)
         {
             string modeZh = GetModeDisplayZh(rules.SpecialModeId, rules.PresetId);
+            if (rules.IsEndlessEnabled && !modeZh.Contains("无尽"))
+                modeZh += " · 无尽";
             string presetZh = GetPresetDisplayZh(rules.PresetId);
             string suffix = w.IsTournament ? "" : "（下局生效）";
             w.ActiveModePresetLabel.text = string.Equals(modeZh, presetZh, StringComparison.Ordinal)
                 ? $"{modeZh}{suffix}"
                 : $"{modeZh} · {presetZh}{suffix}";
+        }
+        if (w.TogEndlessMode != null)
+        {
+            bool allowsEndless = CustomRunRuleSet.ModeAllowsEndless(rules.SpecialModeId);
+            w.TogEndlessMode.interactable = allowsEndless;
+            w.TogEndlessMode.SetIsOnWithoutNotify(allowsEndless && rules.IsEndlessEnabled);
+            if (w.EndlessModeHintLabel != null)
+            {
+                w.EndlessModeHintLabel.text = !allowsEndless
+                    ? "当前主模式不支持无尽"
+                    : (rules.IsEndlessEnabled ? "已开启 · 独立无尽榜" : "未开启 · 常规 10 胜");
+            }
         }
 
         // 1. 同步「进阶玩法模式」9 按钮选中高亮与锦标赛冲突模式禁用态
@@ -5157,7 +5269,7 @@ internal sealed partial class CustomGameplayUI
         w.SandboxZeroPriceToggle?.Toggle?.SetIsOnWithoutNotify(rules.SandboxZeroShopPrice);
         w.AllowMultiplePartnerPortalsToggle?.Toggle?.SetIsOnWithoutNotify(rules.AllowMultiplePartnerPortals);
 
-        bool isEndlessMode = string.Equals(curMode, "EndlessTower", StringComparison.OrdinalIgnoreCase);
+        bool isEndlessMode = rules.IsEndlessEnabled;
         bool isCrossHeroMode = string.Equals(curMode, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase);
         bool isBossRushMode = string.Equals(curMode, "BossRush", StringComparison.OrdinalIgnoreCase);
         bool isSandboxMode = string.Equals(curMode, "SandboxLab", StringComparison.OrdinalIgnoreCase);
@@ -5191,6 +5303,49 @@ internal sealed partial class CustomGameplayUI
                 int poolCnt = _catalog?.HextechAugments?.Count ?? 0;
                 string poolInfo = poolCnt > 0 ? $"当前强化池共 {poolCnt} 枚白银/黄金/棱彩海克斯" : "包含白银/黄金/棱彩多阶段三选一强化";
                 w.HextechOverviewText.text = $"海克斯强化模式已选：{poolInfo}，可叠加自选肉鸽词条与官方活动初始，计入专属「海克斯强化榜」（独立于标准镜像池）。";
+            }
+        }
+
+        bool isRandomTagsMode = string.Equals(curMode, "RandomTags", StringComparison.OrdinalIgnoreCase);
+        if (w.RandomTagsConfigCardGo != null)
+        {
+            if (w.RandomTagsConfigCardGo.activeSelf != isRandomTagsMode)
+            {
+                w.RandomTagsConfigCardGo.SetActive(isRandomTagsMode);
+                layoutChanged = true;
+            }
+            if (isRandomTagsMode && w.RandomTagsSummaryText != null)
+            {
+                rules.RandomTagWeights ??= new RandomTagCountWeightsDto();
+                w.RandomTagsSummaryText.text = $"随机标签模式 · {rules.RandomTagWeights.FormatSummaryZh()}";
+            }
+        }
+
+        bool isAllMiniMode = string.Equals(curMode, "AllMini", StringComparison.OrdinalIgnoreCase);
+        if (w.AllMiniConfigCardGo != null)
+        {
+            if (w.AllMiniConfigCardGo.activeSelf != isAllMiniMode)
+            {
+                w.AllMiniConfigCardGo.SetActive(isAllMiniMode);
+                layoutChanged = true;
+            }
+            if (isAllMiniMode)
+            {
+                bool isForceSmall = string.Equals(rules.AllMiniSizePolicy, "ForceSmall", StringComparison.OrdinalIgnoreCase);
+                if (w.AllMiniSummaryText != null)
+                {
+                    w.AllMiniSummaryText.text = isForceSmall
+                        ? "全员迷你 · 当前口径：全员 1 格 Small（all_mini_1slot 独立分区；原模板价格保留，野怪/PvP 同步强化）。"
+                        : "全员迷你 · 当前口径：降 1 阶 Tiny（all_mini 主分区；大→中、中→小、原模板价格保留）。";
+                }
+                if (w.AllMiniStepDownBtn?.Button != null)
+                    NativeUguiFactory.ApplyButtonColors(w.AllMiniStepDownBtn.Button,
+                        !isForceSmall ? NativeUguiFactory.ColGoldBtn : NativeUguiFactory.ColBtnNormal,
+                        !isForceSmall ? NativeUguiFactory.ColGoldBtnHover : NativeUguiFactory.ColBtnHover);
+                if (w.AllMiniForceSmallBtn?.Button != null)
+                    NativeUguiFactory.ApplyButtonColors(w.AllMiniForceSmallBtn.Button,
+                        isForceSmall ? NativeUguiFactory.ColGoldBtn : NativeUguiFactory.ColBtnNormal,
+                        isForceSmall ? NativeUguiFactory.ColGoldBtnHover : NativeUguiFactory.ColBtnHover);
             }
         }
 

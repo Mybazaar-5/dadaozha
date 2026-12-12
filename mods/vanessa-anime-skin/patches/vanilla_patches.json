@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "modId": "vanessa-anime-skin",
+  "patches": [
+    {
+      "targetTemplateId": "1b955b8d-0ea6-4437-935c-d588be5898c1",
+      "customArtFile": "assets/card_cutlass.png"
+    },
+    {
+      "targetTemplateId": "4a30e8b0-f1d1-44c0-b2a7-0a8d12c1e297",
+      "customArtFile": "assets/card_crows_nest.png"
+    },
+    {
+      "targetTemplateId": "20d85338-b625-4b9a-95a7-8a60805e061f",
+      "customArtFile": "assets/card_anchor.png"
+    },
+    {
+      "targetTemplateId": "c74239b9-563c-4672-b664-9c9f22329f19",
+      "customArtFile": "assets/card_cannon.png"
+    },
+    {
+      "targetTemplateId": "844f0836-fa5f-485d-83ba-e0795dd3c937",
+      "customArtFile": "assets/card_astrolabe.png"
+    },
+    {
+      "targetTemplateId": "899bc2a7-eec8-42e5-9c99-49b592617114",
+      "customArtFile": "assets/card_harpoon.png"
+    },
+    {
+      "targetTemplateId": "65527be1-b100-4a4c-98d1-4f8975368b5b",
+      "customArtFile": "assets/card_pistol_sword.png"
+    },
+    {
+      "targetTemplateId": "54f957f2-9522-486b-a7c6-bb234f74846c",
+      "customArtFile": "assets/card_katana.png"
+    }
+  ]
+}

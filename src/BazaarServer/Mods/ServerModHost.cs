@@ -62,7 +62,9 @@ public sealed class ServerModHost
     private readonly GameDataRepository _baseRepoWithOverlay;
     private readonly IReadOnlySet<string> _validVisualWhitelist;
     private readonly ModRegistry _registry;
+    private readonly string _dataRoot;
     private readonly string _modsRootDir;
+    private volatile Dictionary<string, ModAssetEntry> _hextechIconAssetsBySha256 = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _stateFilePath;
 
     private CardPool? _boundCardPool;
@@ -94,6 +96,9 @@ public sealed class ServerModHost
 
         public IReadOnlyDictionary<string, CustomModeDefinition> CustomModesById =>
             RuntimeContext?.EffectiveCustomModesById ?? FrozenDictionary<string, CustomModeDefinition>.Empty;
+
+        public IReadOnlyDictionary<string, CustomReplacementSetDefinition> ReplacementSetsById =>
+            RuntimeContext?.EffectiveReplacementSetsById ?? FrozenDictionary<string, CustomReplacementSetDefinition>.Empty;
 
         public int VisualBindingsRevision => Volatile.Read(ref _visualBindingsRevision);
 
@@ -172,9 +177,11 @@ public sealed class ServerModHost
         // 仅主服务器全局注册表发布至静态 ModRuntimeHooks；按房隔离/校验沙盒一律使用 ModRegistry.CreateIsolated
         _registry = new ModRegistry(_baseRepoWithOverlay, _validVisualWhitelist, publishGlobalRuntimeHooks: true);
 
+        _dataRoot = dataRoot;
         _modsRootDir = ResolveModsDirectory(dataRoot, modsRootOverride);
         _stateFilePath = Path.Combine(stateDir, "mods_state.json");
 
+        LoadHextechIconAssets();
         LoadEnabledStateFromDisk();
         Reload();
     }
@@ -626,6 +633,15 @@ public sealed class ServerModHost
                 ? entry.CustomCardId!
                 : entry.TemplateId.ToString();
             TryAddInstanceBinding(entry.InstanceId, lookupId);
+
+            // Part A 镜渊倒转仪：仅对当前 IsDirectionReversed==true 的物品实例生成实例级方向文本互换 + FlipArtHorizontal=true
+            // 严禁污染全局模板词典，确保背包与后续新购同名卡完全不受影响
+            if (entry.CoreCard?.IsDirectionReversed == true)
+            {
+                result[entry.InstanceId] = BuildDirectionReversedBinding(
+                    entry,
+                    result.TryGetValue(entry.InstanceId, out var existingBinding) ? existingBinding : null);
+            }
         }
 
         if (run.ActiveCombatOpponentCustomCardIds.Count > 0)
@@ -638,6 +654,108 @@ public sealed class ServerModHost
         }
 
         return result;
+    }
+
+    private CustomCardVisualBinding BuildDirectionReversedBinding(
+        RunState.CardEntry entry,
+        CustomCardVisualBinding? existing)
+    {
+        var core = entry.CoreCard!;
+        var tpl = core.Template;
+        var b = existing != null
+            ? existing.BindToInstance(entry.InstanceId)
+            : new CustomCardVisualBinding
+            {
+                InstanceId = entry.InstanceId,
+                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : tpl.Id,
+                ModId = "mirror-world",
+                BaseVisualTemplateId = entry.TemplateId.ToString(),
+                CardType = tpl.Type,
+                Size = tpl.Size,
+                VisualTarget = CustomCardVisualBinding.ResolveDefaultVisualTarget(tpl.Type),
+                IsPatchOverride = true,
+                IsCustomBorrowShell = false,
+            };
+
+        b.FlipArtHorizontal = true;
+
+        // 中文标题与提示文本（优先已有绑定，其次模板与外挂词典）
+        string baseTitleEn = !string.IsNullOrWhiteSpace(b.TitleEn)
+            ? b.TitleEn!
+            : (tpl.Localization?.Title?.Text ?? tpl.InternalName ?? tpl.Id);
+        string baseTitleZh = !string.IsNullOrWhiteSpace(b.TitleZh)
+            ? b.TitleZh
+            : ResolveLocalizedTextOrFallback(tpl.Localization?.Title?.Key, baseTitleEn);
+
+        b.TitleZh = CardDirectionTextReverser.FormatReversedTitle(CardDirectionTextReverser.SwapDirectionalText(baseTitleZh));
+        b.TitleEn = CardDirectionTextReverser.FormatReversedTitle(CardDirectionTextReverser.SwapDirectionalText(baseTitleEn));
+
+        string baseDescEn = !string.IsNullOrWhiteSpace(b.DescEn)
+            ? b.DescEn!
+            : (tpl.Localization?.Description?.Text ?? string.Empty);
+        string baseDescZh = !string.IsNullOrWhiteSpace(b.DescZh)
+            ? b.DescZh
+            : ResolveLocalizedTextOrFallback(tpl.Localization?.Description?.Key, baseDescEn);
+        if (!string.IsNullOrWhiteSpace(baseDescZh))
+            b.DescZh = CardDirectionTextReverser.SwapDirectionalText(baseDescZh);
+        if (!string.IsNullOrWhiteSpace(baseDescEn))
+            b.DescEn = CardDirectionTextReverser.SwapDirectionalText(baseDescEn);
+
+        if (b.ActiveTooltipsZh.Count == 0 && b.PassiveTooltipsZh.Count == 0 && tpl.Localization?.Tooltips is { Count: > 0 } tplTips)
+        {
+            var activeZh = new List<string>();
+            var passiveZh = new List<string>();
+            var activeEn = new List<string>();
+            var passiveEn = new List<string>();
+            for (int i = 0; i < tplTips.Count; i++)
+            {
+                var tip = tplTips[i];
+                string rawEn = tip?.Content?.Text ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(rawEn)) continue;
+                string rawZh = ResolveLocalizedTextOrFallback(tip?.Content?.Key, rawEn);
+                bool isActive = string.Equals(tip?.TooltipType, "Active", StringComparison.OrdinalIgnoreCase);
+                if (isActive)
+                {
+                    activeZh.Add(CardDirectionTextReverser.SwapDirectionalText(rawZh));
+                    activeEn.Add(CardDirectionTextReverser.SwapDirectionalText(rawEn));
+                }
+                else
+                {
+                    passiveZh.Add(CardDirectionTextReverser.SwapDirectionalText(rawZh));
+                    passiveEn.Add(CardDirectionTextReverser.SwapDirectionalText(rawEn));
+                }
+            }
+            b.ActiveTooltipsZh = activeZh;
+            b.PassiveTooltipsZh = passiveZh;
+            if (activeEn.Count > 0) b.ActiveTooltipsEn = activeEn;
+            if (passiveEn.Count > 0) b.PassiveTooltipsEn = passiveEn;
+        }
+        else
+        {
+            b.ActiveTooltipsZh = b.ActiveTooltipsZh.Select(CardDirectionTextReverser.SwapDirectionalText).ToList();
+            b.PassiveTooltipsZh = b.PassiveTooltipsZh.Select(CardDirectionTextReverser.SwapDirectionalText).ToList();
+            if (b.ActiveTooltipsEn != null)
+                b.ActiveTooltipsEn = b.ActiveTooltipsEn.Select(CardDirectionTextReverser.SwapDirectionalText).ToList();
+            if (b.PassiveTooltipsEn != null)
+                b.PassiveTooltipsEn = b.PassiveTooltipsEn.Select(CardDirectionTextReverser.SwapDirectionalText).ToList();
+        }
+
+        if (b.EnchantTooltipsZh.Count > 0)
+        {
+            var swappedEnch = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (k, list) in b.EnchantTooltipsZh)
+                swappedEnch[k] = list.Select(CardDirectionTextReverser.SwapDirectionalText).ToList();
+            b.EnchantTooltipsZh = swappedEnch;
+        }
+
+        return b;
+    }
+
+    private string ResolveLocalizedTextOrFallback(string? locKey, string fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(locKey) && _registry.ActiveLocalization.TryGetText(locKey, out var zh) && !string.IsNullOrWhiteSpace(zh))
+            return zh;
+        return fallback;
     }
 
     /// <summary>P0-18：返回指定对局有效的全量模板级视觉目录（统一从递归依赖后的隔离 ModRegistry 导出，并自动合入内置系统海克斯绑定）。</summary>
@@ -784,13 +902,7 @@ public sealed class ServerModHost
     }
 
     internal static bool IsGameplayAffectingPackage(ModPackage pkg)
-    {
-        if (pkg == null) return false;
-        bool hasGameplayContent = pkg.Cards.Count > 0 || pkg.Patches.Count > 0 || pkg.Events.Count > 0
-            || pkg.Monsters.Count > 0 || pkg.Modes.Count > 0 || pkg.CustomMutators.Count > 0 || pkg.Mechanics.Count > 0;
-        if (hasGameplayContent) return true;
-        return pkg.Manifest.ForcesGhostPoolIsolation;
-    }
+        => pkg != null && !pkg.IsVisualOnly;
 
     private static string ComputeEffectiveModSetHashFromPackages(IReadOnlyList<ModPackage> packages)
     {
@@ -818,12 +930,54 @@ public sealed class ServerModHost
 
     public bool TryResolveAssetBySha256(string? sha256, out ModAssetEntry? asset)
     {
+        if (!string.IsNullOrWhiteSpace(sha256) && _hextechIconAssetsBySha256.TryGetValue(sha256.Trim(), out asset))
+            return true;
         if (_registry.TryResolveAssetBySha256(sha256, out asset))
             return true;
         if (!string.IsNullOrWhiteSpace(sha256) && _communityStore != null && _communityStore.TryResolveAssetBySha256(sha256, out asset))
             return true;
         asset = null;
         return false;
+    }
+
+    /// <summary>扫描 dataRoot/hextech_icons/*.png，注册进内容寻址资产表并同步至 HextechAugmentCatalog。</summary>
+    public void LoadHextechIconAssets()
+    {
+        var bySha = new Dictionary<string, ModAssetEntry>(StringComparer.OrdinalIgnoreCase);
+        var shaByAugId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string iconsDir = Path.Combine(_dataRoot, "hextech_icons");
+            if (Directory.Exists(iconsDir))
+            {
+                foreach (string file in Directory.EnumerateFiles(iconsDir, "*.png", SearchOption.TopDirectoryOnly))
+                {
+                    string augId = Path.GetFileNameWithoutExtension(file);
+                    if (string.IsNullOrWhiteSpace(augId)) continue;
+                    byte[] bytes = File.ReadAllBytes(file);
+                    if (bytes.Length < 32) continue;
+                    string sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+                    shaByAugId[augId] = sha;
+                    bySha[sha] = new ModAssetEntry
+                    {
+                        ModId = HextechAugmentCatalog.VisualModId,
+                        LogicalPath = $"hextech_icons/{augId}.png",
+                        FullFilePath = file,
+                        Sha256 = sha,
+                        Bytes = bytes.Length,
+                        Width = 256,
+                        Height = 256,
+                        ContentType = "image/png"
+                    };
+                }
+            }
+        }
+        catch
+        {
+            // 忽略单个文件读盘异常，保持平滑降级
+        }
+        _hextechIconAssetsBySha256 = bySha;
+        HextechAugmentCatalog.ConfigureIconSha256Map(shaByAugId);
     }
 
     // ── 内部工具方法 ────────────────────────────────────────────────────────

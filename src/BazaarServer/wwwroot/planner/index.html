@@ -92,6 +92,21 @@
     <section class="game-strip" id="gameStrip">
       <div class="gs-title">下一局会这样开</div>
       <div class="gs-item">
+        <span class="gs-label">主模式</span>
+        <select id="gsModeSelect" class="btn btn-subtle btn-xs" aria-label="第 1 层核心主模式" style="min-width:118px;">
+          <option value="Standard">标准经典</option>
+          <option value="HextechAugments">海克斯强化</option>
+          <option value="CrossHeroMayhem">跨职业大乱斗</option>
+          <option value="BossRush">Boss 车轮战</option>
+          <option value="DailyChallenge">每日同种子</option>
+          <option value="SandboxLab">沙盒实验室</option>
+        </select>
+        <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;margin-left:4px;" title="第 2 层无尽独立开关：第 10 胜/10 波后无缝切入无尽 99 层爬塔">
+          <input type="checkbox" id="gsEndlessToggle" />
+          <span>无尽延展</span>
+        </label>
+      </div>
+      <div class="gs-item">
         <span class="gs-label">种子</span>
         <b class="gs-value" id="gsSeed">未设置（随机）</b>
         <button type="button" class="btn btn-subtle btn-xs" id="gsSeedEdit">修改</button>

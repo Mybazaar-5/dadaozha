@@ -34,7 +34,7 @@ public static class WorkshopEndpoints
             if (!string.IsNullOrEmpty(cleaned))
                 return cleaned;
         }
-        return asm.GetName().Version?.ToString(3) ?? "16.3";
+        return asm.GetName().Version?.ToString(3) ?? "16.4";
     }
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -56,6 +56,14 @@ public static class WorkshopEndpoints
         public MechanicDefinition? Mechanic { get; set; }
         public Dictionary<string, JsonElement>? SampleParams { get; set; }
         public int? Matches { get; set; }
+    }
+
+    private sealed class CreateVisualSkinPackBody
+    {
+        public string? Id { get; set; }
+        public string? Name { get; set; }
+        public string? Author { get; set; }
+        public string? Description { get; set; }
     }
 
     public static void Map(WebApplication app)
@@ -472,6 +480,142 @@ public static class WorkshopEndpoints
                 modSetHash = modHost.ModSetHash,
                 messageZh = $"已安全删除自定义 Mod「{modId}」并同步刷新服务器。"
             }, JsonOpts);
+        });
+
+        // ── 12. 视觉换肤工坊（Visual Skin Studio）专用 REST 端点 ─────────────
+        app.MapGet("/api/workshop/visual-skins", () =>
+        {
+            return Results.Json(service.ListVisualSkins(), JsonOpts);
+        });
+
+        app.MapPost("/api/workshop/visual-skins", async (HttpContext ctx) =>
+        {
+            if (RejectIfReadOnly(ctx, out var denied)) return denied!;
+            CreateVisualSkinPackBody? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<CreateVisualSkinPackBody>(ctx.Request.Body, JsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { ok = false, error = $"请求体 JSON 解析失败：{ex.Message}" }, JsonOpts, statusCode: 400);
+            }
+            if (body == null || string.IsNullOrWhiteSpace(body.Id))
+                return Results.Json(new { ok = false, error = "缺少皮肤包 id。" }, JsonOpts, statusCode: 400);
+
+            var (ok, err, packId) = service.CreateVisualSkinPack(body.Id, body.Name, body.Author, body.Description);
+            if (!ok)
+                return Results.Json(new { ok = false, error = err }, JsonOpts, statusCode: 400);
+
+            return Results.Json(new
+            {
+                ok = true,
+                packId,
+                messageZh = $"已创建纯视觉皮肤包「{packId}」（零玩法改动，不污染排行榜与幽灵池）。"
+            }, JsonOpts);
+        });
+
+        app.MapPost("/api/workshop/visual-skins/{packId}/card-art", async (HttpContext ctx, string packId) =>
+        {
+            if (RejectIfReadOnly(ctx, out var denied)) return denied!;
+            if (!ctx.Request.HasFormContentType)
+                return Results.Json(new { ok = false, error = "请使用 multipart/form-data 上传卡牌立绘（字段：file, templateId）。" }, JsonOpts, statusCode: 400);
+
+            var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
+            string templateId = form["templateId"].FirstOrDefault() ?? string.Empty;
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file == null || file.Length == 0)
+                return Results.Json(new { ok = false, error = "未检测到上传的图片文件（字段名：file）。" }, JsonOpts, statusCode: 400);
+            if (file.Length > WorkshopValidatorService.MaxRawUploadBytes)
+                return Results.Json(new { ok = false, error = "上传图片体积超出 8 MB 上限。" }, JsonOpts, statusCode: 400);
+
+            using var ms = new MemoryStream((int)Math.Min(file.Length, WorkshopValidatorService.MaxRawUploadBytes));
+            await file.CopyToAsync(ms, ctx.RequestAborted);
+
+            var (ok, statusCode, err, result) = service.SaveVisualSkinCardArt(packId, templateId, ms.ToArray(), file.FileName ?? "card_art.png");
+            if (!ok)
+                return Results.Json(new { ok = false, error = err }, JsonOpts, statusCode: statusCode);
+            return Results.Json(result, JsonOpts);
+        });
+
+        app.MapPost("/api/workshop/visual-skins/{packId}/hero-portrait", async (HttpContext ctx, string packId) =>
+        {
+            if (RejectIfReadOnly(ctx, out var denied)) return denied!;
+            if (!ctx.Request.HasFormContentType)
+                return Results.Json(new { ok = false, error = "请使用 multipart/form-data 提交英雄立绘配置（字段：hero, scale, offsetX, offsetY, hideAnimatedSpine, 可选 file）。" }, JsonOpts, statusCode: 400);
+
+            var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
+            string hero = form["hero"].FirstOrDefault() ?? string.Empty;
+            float scale = float.TryParse(form["scale"].FirstOrDefault(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var sc) ? sc : 1.0f;
+            float offsetX = float.TryParse(form["offsetX"].FirstOrDefault(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var ox) ? ox : 0.0f;
+            float offsetY = float.TryParse(form["offsetY"].FirstOrDefault(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var oy) ? oy : 0.0f;
+            bool hideAnimatedSpine = !string.Equals(form["hideAnimatedSpine"].FirstOrDefault(), "false", StringComparison.OrdinalIgnoreCase);
+
+            byte[]? rawBytes = null;
+            string? fileName = null;
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file is { Length: > 0 })
+            {
+                if (file.Length > WorkshopValidatorService.MaxRawUploadBytes)
+                    return Results.Json(new { ok = false, error = "上传图片体积超出 8 MB 上限。" }, JsonOpts, statusCode: 400);
+                using var ms = new MemoryStream((int)Math.Min(file.Length, WorkshopValidatorService.MaxRawUploadBytes));
+                await file.CopyToAsync(ms, ctx.RequestAborted);
+                rawBytes = ms.ToArray();
+                fileName = file.FileName;
+            }
+
+            var (ok, statusCode, err, result) = service.SaveVisualSkinHeroPortrait(packId, hero, rawBytes, fileName, scale, offsetX, offsetY, hideAnimatedSpine);
+            if (!ok)
+                return Results.Json(new { ok = false, error = err }, JsonOpts, statusCode: statusCode);
+            return Results.Json(result, JsonOpts);
+        });
+
+        app.MapGet("/api/workshop/visual-skins/{packId}/export.zip", async (HttpContext ctx, string packId) =>
+        {
+            bool allowDraft = string.Equals(ctx.Request.Query["allowDraft"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+            var (ok, statusCode, err, zipBytes, fileName, validation) = await service.ExportZipWithReportAsync(packId, allowDraft, ctx.RequestAborted);
+            if (!ok || zipBytes == null)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    blocked = statusCode == StatusCodes.Status422UnprocessableEntity,
+                    packId,
+                    error = err,
+                    validation
+                }, JsonOpts, statusCode: statusCode);
+            }
+            return Results.File(zipBytes, "application/zip", fileDownloadName: fileName ?? $"{packId}.bazaarmod.zip");
+        });
+
+        app.MapPost("/api/workshop/visual-skins/import", async (HttpContext ctx) =>
+        {
+            if (RejectIfReadOnly(ctx, out var denied)) return denied!;
+            if (!ctx.Request.HasFormContentType)
+                return Results.Json(new { ok = false, error = "请使用 multipart/form-data 上传皮肤包 .zip 文件（字段名：file）。" }, JsonOpts, statusCode: 400);
+
+            var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file == null || file.Length == 0)
+                return Results.Json(new { ok = false, error = "未检测到上传的压缩包文件。" }, JsonOpts, statusCode: 400);
+            if (file.Length > WorkshopValidatorService.MaxZipBytes)
+                return Results.Json(new { ok = false, error = "压缩包体积超出 25 MB 上限。" }, JsonOpts, statusCode: 400);
+
+            using var ms = new MemoryStream((int)file.Length);
+            await file.CopyToAsync(ms, ctx.RequestAborted);
+
+            bool allowDraft = string.Equals(ctx.Request.Query["allowDraftWithWarnings"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+            var (ok, statusCode, err, importedId, report) = await service.ImportZipAsync(ms.ToArray(), allowDraft, ctx.RequestAborted);
+            return Results.Json(new
+            {
+                ok,
+                packId = importedId,
+                error = err,
+                messageZh = ok
+                    ? $"已安全导入视觉皮肤包「{importedId}」，可直接在列表中开启生效。"
+                    : err,
+                validation = report
+            }, JsonOpts, statusCode: statusCode);
         });
     }
 

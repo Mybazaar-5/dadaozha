@@ -77,10 +77,13 @@ public static class WireProtocolReconciler
         {
             reconcileShelfAuras(outcome.SecondaryGameSimEvents ?? outcome.Events, outcome.DirtyCardIds);
         }
+
+        // Layer 2 黑匣子 v2：自动录制开局头信息
+        BazaarServer.Diagnostics.FlightRecorderService.Current?.RecordRunHeader(run);
     }
 
     /// <summary>
-    /// 统一对账 <see cref="RunEngine.Handle"/> 指令出口的七大协议不变量（W1 ~ W7）。
+    /// 统一对账 <see cref="RunEngine.Handle"/> 指令出口的八大协议不变量（W1 ~ W8）与黑匣子 CommandTape 录制。
     /// </summary>
     public static void ReconcileCommandExit(
         RunState run,
@@ -90,9 +93,11 @@ public static class WireProtocolReconciler
         bool synthesizedEncounterCardThisCommand,
         bool needsTailStateSyncThisCommand,
         Func<bool> hasRemainingLootCandidates,
-        Action<List<IGameSimEvent>, HashSet<string>>? reconcileShelfAuras = null)
+        Action<List<IGameSimEvent>, HashSet<string>>? reconcileShelfAuras = null,
+        string? commandName = null)
     {
         if (outcome.Error != null) return;
+        List<string>? wireFixups = null;
         var tailEvs = outcome.SecondaryGameSimEvents ?? outcome.Events;
         bool isTerminalOrCombat = runEnded
             || run.State is ERunState.Combat or ERunState.PVPCombat
@@ -110,10 +115,16 @@ public static class WireProtocolReconciler
             && !OutcomeHasEvent<GameSimEventBoardOverridden>(outcome))
         {
             tailEvs.Add(new GameSimEventBoardOverridden(run.CurrentBoardId, null));
+            (wireFixups ??= new List<string>()).Add("WIRE_W1_BOARD_OVERRIDDEN_FILL");
         }
 
         // ── W2：空货架状态机硬不变量（Encounter/Loot 空货架绝不锁死 CanExit=false） ──
+        bool canExitBeforeW2 = run.SelectionRules.CanExit;
         EnsureEmptyShelfNeverDeadlocks(run, runEnded, hasRemainingLootCandidates);
+        if (!canExitBeforeW2 && run.SelectionRules.CanExit)
+        {
+            (wireFixups ??= new List<string>()).Add("WIRE_W2_EMPTY_SHELF_UNLOCK");
+        }
 
         // ── W3：刷新费用/剩余次数协议对账（根治直改 RerollCost/RerollsRemaining 漏发事件导致 RerollButton 失步） ──
         if (!runEnded)
@@ -131,6 +142,7 @@ public static class WireProtocolReconciler
                 && !OutcomeHasEvent<GameSimEventRunRerollCostChanged>(outcome))
             {
                 tailEvs.Add(new GameSimEventRunRerollCostChanged(wireAfter.RerollCost ?? run.RerollCost));
+                (wireFixups ??= new List<string>()).Add("WIRE_W3_REROLL_EVENT_FILL");
             }
         }
 
@@ -148,6 +160,7 @@ public static class WireProtocolReconciler
                     newlySet.Add((EContainerSocketId)bit);
             }
             tailEvs.Insert(0, new GameSimEventSocketsUnlocked(newlySet, run.UnlockedSlots, EInventorySection.Hand));
+            (wireFixups ??= new List<string>()).Add("WIRE_W4_SOCKETS_UNLOCKED_FILL");
         }
 
         // ── W5：非遭遇态（Choice / LevelUp）上半区净空 + 原版 CleanupVisibleCardsMissingFromEntities 盲区补盲 ──
@@ -166,11 +179,17 @@ public static class WireProtocolReconciler
                 && before.PreUnownedCardIds is { Count: > 0 }
                 && !DoesFrameTriggerVanillaStaleCardCleanup(tailEvs))
             {
+                int disposedCount = 0;
                 foreach (string oldId in before.PreUnownedCardIds)
                 {
                     if (run.Cards.ContainsKey(oldId)) continue;
                     if (OutcomeCoversRemovedUnownedCard(outcome, oldId)) continue;
                     tailEvs.Add(new GameSimEventCardDisposed(oldId, ECardDisposalReason.Cleared));
+                    disposedCount++;
+                }
+                if (disposedCount > 0)
+                {
+                    (wireFixups ??= new List<string>()).Add($"WIRE_W5_STALE_DISPOSED_{disposedCount}");
                 }
             }
         }
@@ -210,6 +229,18 @@ public static class WireProtocolReconciler
                 {
                     outcome.DirtyCardIds.Add(kv.Key);
                 }
+            }
+        }
+
+        // ── Layer 2 黑匣子 v2：后台自动录制 CommandTape 与协议自愈异常 ──
+        var recorder = BazaarServer.Diagnostics.FlightRecorderService.Current;
+        if (recorder != null)
+        {
+            int totalEvents = outcome.Events.Count + (outcome.SecondaryGameSimEvents?.Count ?? 0);
+            recorder.RecordCommandTape(run, commandName, wireFixups, totalEvents, outcome.AppendStateSyncAtTail);
+            if (runEnded)
+            {
+                recorder.FlushRun(run.RunId, archiveToGzip: true);
             }
         }
     }

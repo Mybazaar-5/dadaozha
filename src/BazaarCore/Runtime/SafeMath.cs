@@ -67,4 +67,56 @@ public static class SafeMath
         if (double.IsNegativeInfinity(value)) return min;
         return Math.Clamp(value, min, max);
     }
+
+    /// <summary>S-05：卡牌/战斗双精度标量属性安全上限（[-1e9, 1e9]），彻底杜绝 NaN/Infinity 清洗后反归零。</summary>
+    public const double MaxFiniteAttributeScalar = 1_000_000_000.0;
+    public const double MinFiniteAttributeScalar = -1_000_000_000.0;
+    public const double MinFiniteMultiplier = 0.001;
+    public const double MaxFiniteMultiplier = 1_000.0;
+
+    /// <summary>S-05：钳制双精度属性写入值，遇 NaN/Infinity 或越界自动钳制并上报 Layer 1 异常计数。</summary>
+    public static double ClampAttributeDouble(double value, double fallback = 0.0)
+    {
+        if (!double.IsFinite(value))
+        {
+            BazaarCore.Combat.CoreAnomalyCounters.RecordNumericSanitized();
+            if (double.IsPositiveInfinity(value)) return MaxFiniteAttributeScalar;
+            if (double.IsNegativeInfinity(value)) return MinFiniteAttributeScalar;
+            return Math.Clamp(fallback, MinFiniteAttributeScalar, MaxFiniteAttributeScalar);
+        }
+        if (value > MaxFiniteAttributeScalar)
+        {
+            BazaarCore.Combat.CoreAnomalyCounters.RecordNumericSanitized();
+            return MaxFiniteAttributeScalar;
+        }
+        if (value < MinFiniteAttributeScalar)
+        {
+            BazaarCore.Combat.CoreAnomalyCounters.RecordNumericSanitized();
+            return MinFiniteAttributeScalar;
+        }
+        return value;
+    }
+
+    /// <summary>S-05：钳制双精度乘区写入值（[0.001, 1000]），杜绝连乘 2.0 冲破 Infinity 反归零。</summary>
+    public static double ClampMultiplierDouble(double value, double fallback = 1.0)
+    {
+        if (!double.IsFinite(value))
+        {
+            BazaarCore.Combat.CoreAnomalyCounters.RecordNumericSanitized();
+            if (double.IsPositiveInfinity(value)) return MaxFiniteMultiplier;
+            if (double.IsNegativeInfinity(value)) return MinFiniteMultiplier;
+            return Math.Clamp(fallback, MinFiniteMultiplier, MaxFiniteMultiplier);
+        }
+        if (value > MaxFiniteMultiplier)
+        {
+            BazaarCore.Combat.CoreAnomalyCounters.RecordNumericSanitized();
+            return MaxFiniteMultiplier;
+        }
+        if (value < MinFiniteMultiplier)
+        {
+            BazaarCore.Combat.CoreAnomalyCounters.RecordNumericSanitized();
+            return MinFiniteMultiplier;
+        }
+        return value;
+    }
 }

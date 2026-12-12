@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
@@ -198,7 +200,64 @@ public enum ESpecialModeId
     DailyChallenge = 4,
     BossRush = 5,
     SandboxLab = 6,
-    HextechAugments = 7
+    HextechAugments = 7,
+    RandomTags = 8,
+    RandomSize = 9,
+    AllMini = 10,
+    MultiEnchant = 11
+}
+
+/// <summary>Phase 1B 全员迷你尺寸口径：默认 StepDown（官方 Tiny 降 1 阶），可选 ForceSmall（全员强制 1 格）。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum EAllMiniSizePolicy
+{
+    StepDown = 0,
+    ForceSmall = 1
+}
+
+/// <summary>Phase 1A 随机物品类型 1/2/3 个标签的相对权重配置（自动归一化，全 0 安全回退默认 34:33:33）。</summary>
+public sealed class RandomTagCountWeights
+{
+    [JsonPropertyName("weight1")]
+    public int Weight1 { get; set; } = 34;
+
+    [JsonPropertyName("weight2")]
+    public int Weight2 { get; set; } = 33;
+
+    [JsonPropertyName("weight3")]
+    public int Weight3 { get; set; } = 33;
+
+    public bool IsDefaultBalanced()
+    {
+        var n = NormalizedCopy();
+        return n.Weight1 == 34 && n.Weight2 == 33 && n.Weight3 == 33;
+    }
+
+    public RandomTagCountWeights NormalizedCopy()
+    {
+        int w1 = Math.Clamp(Weight1, 0, 100);
+        int w2 = Math.Clamp(Weight2, 0, 100);
+        int w3 = Math.Clamp(Weight3, 0, 100);
+        if (w1 + w2 + w3 <= 0)
+            return new RandomTagCountWeights { Weight1 = 34, Weight2 = 33, Weight3 = 33 };
+        return new RandomTagCountWeights { Weight1 = w1, Weight2 = w2, Weight3 = w3 };
+    }
+
+    public (double P1, double P2, double P3) GetNormalizedProbabilities()
+    {
+        var n = NormalizedCopy();
+        double total = n.Weight1 + n.Weight2 + n.Weight3;
+        return (n.Weight1 / total, n.Weight2 / total, n.Weight3 / total);
+    }
+
+    public static readonly IReadOnlyList<(string Id, string LabelZh, int W1, int W2, int W3)> QuickPresets = new[]
+    {
+        ("balanced", "均衡随机", 34, 33, 33),
+        ("all1", "全 1 类型", 100, 0, 0),
+        ("all2", "全 2 类型", 0, 100, 0),
+        ("all3", "全 3 类型", 0, 0, 100),
+        ("gradient", "经典梯度", 50, 35, 15)
+    };
 }
 
 /// <summary>
@@ -1040,6 +1099,32 @@ public sealed class CustomRunRuleSet
     [JsonPropertyName("allowMultiplePartnerPortals")]
     public bool AllowMultiplePartnerPortals { get; set; } = false;
 
+    /// <summary>
+    /// 第 2 层无尽延展独立开关（Phase 0 三层模式架构）：
+    /// 开启后在第 10 胜（或 Boss 车轮战第 10 波）不强制终局，无缝切入无尽 99 层爬塔曲线，
+    /// 排行榜与镜像池按 (Mode, IsEndless) 严格分区；仅对 <see cref="ModeDescriptor.AllowsEndless"/> 为 true 的主模式生效。
+    /// </summary>
+    [JsonPropertyName("isEndless")]
+    public bool IsEndless { get; set; } = false;
+
+    /// <summary>Phase 1B 全员迷你尺寸口径（默认 StepDown 降 1 阶；可选 ForceSmall 全员 1 格，独立分区 all_mini_1slot）。</summary>
+    [JsonPropertyName("allMiniSizePolicy")]
+    public EAllMiniSizePolicy AllMiniSizePolicy { get; set; } = EAllMiniSizePolicy.StepDown;
+
+    /// <summary>Phase 1A 随机物品类型 1/2/3 个标签权重（默认 34:33:33 均衡随机；改动后按自定义预设跳过写池与上榜）。</summary>
+    [JsonPropertyName("randomTagWeights")]
+    public RandomTagCountWeights? RandomTagWeights { get; set; }
+
+    /// <summary>归一化后的第 1 层核心主模式（历史 EndlessTower 别名自动映射为 Standard）。</summary>
+    [JsonIgnore]
+    public ESpecialModeId CanonicalPrimaryMode => GameModeCatalog.ToCanonicalPrimaryMode(SpecialModeId);
+
+    /// <summary>当前对局是否启用第 2 层无尽延展（兼容历史 SpecialModeId == EndlessTower 与新三层 IsEndless 开关）。</summary>
+    [JsonIgnore]
+    public bool IsEndlessEnabled =>
+        SpecialModeId == ESpecialModeId.EndlessTower
+        || (IsEndless && GameModeCatalog.Get(SpecialModeId).AllowsEndless);
+
     [JsonIgnore]
     public GamePlayMode PlayModeCategory => PresetCatalog.ToGamePlayMode(SpecialModeId);
 
@@ -1049,6 +1134,7 @@ public sealed class CustomRunRuleSet
     [JsonIgnore]
     public bool IsNonStandardRun =>
         SpecialModeId != ESpecialModeId.Standard
+        || IsEndlessEnabled
         || !string.IsNullOrWhiteSpace(CustomModeId)
         || PresetId != EGameModePreset.PureOfficial
         || (MutatorIds != null && MutatorIds.Count > 0)
@@ -1057,22 +1143,82 @@ public sealed class CustomRunRuleSet
     [JsonIgnore]
     public bool ShouldIsolateFromStandardGhostPool => IsNonStandardRun;
 
+    /// <summary>判断开局数值/商店/野怪/遭遇倍率是否偏离官方默认基线。</summary>
+    public bool HasNonDefaultNumericStats()
+    {
+        bool isStandardStats =
+            StartingGold == 15 &&
+            StartingIncome == 5 &&
+            StartingExperience == 2 &&
+            StartingPrestige == 20 &&
+            StartingHealth == 300 &&
+            Math.Abs(ShopHighTierBonusPct) < 1e-6 &&
+            Math.Abs(ShopPriceMultiplier - 1.0) < 1e-6 &&
+            MonsterLootBonusChoices == 0 &&
+            MonsterLootTierBonus == 0 &&
+            Math.Abs(EnemyStatMultiplier - 1.0) < 1e-6 &&
+            Math.Abs(ArchetypeWeightMultiplier - 2.0) < 1e-6 &&
+            Math.Abs(ArchetypeMultiMatchCap - 3.0) < 1e-6 &&
+            !DisableFatesRevive;
+
+        bool multipliersInStandardRange =
+            EncounterCategoryMultipliers == null ||
+            EncounterCategoryMultipliers.Values.All(v => v >= 0.8 && v <= 1.25);
+
+        return !(isStandardStats && multipliersInStandardRange);
+    }
+
+    /// <summary>
+    /// Phase 0 三轨隔离核心判定：是否挂载了任意第 3 层非默认自定义预设（不含纯视觉 Mod 旁路）。
+    /// 包含：固定对手剧本、手动种子、开局预设物品/技能、开局官方活动、多次搭档传送门、禁用遭遇、
+    /// 非官方数值档位（EnhancedFun/ExtremeRoguelike/Custom）、自定义词条、自定义数值微调与 Mod 自定义模式。
+    /// </summary>
     [JsonIgnore]
-    public bool ShouldSkipGhostPool => IsSandboxRun;
+    public bool HasCustomPresetModifiers =>
+        GhostOpponentMode == EGhostOpponentMode.FixedLineup
+        || !string.IsNullOrWhiteSpace(CustomSeedText)
+        || (FixedRunSeed.HasValue && SpecialModeId != ESpecialModeId.DailyChallenge)
+        || (StartingItems is { Count: > 0 })
+        || (StartingSkills is { Count: > 0 })
+        || (StartingOfficialEventIds is { Count: > 0 })
+        || AllowMultiplePartnerPortals
+        || (BannedEncounterIds is { Count: > 0 })
+        || !string.IsNullOrWhiteSpace(CustomModeId)
+        || (SpecialModeId != ESpecialModeId.DailyChallenge && PresetId != EGameModePreset.PureOfficial)
+        || (SpecialModeId != ESpecialModeId.DailyChallenge
+            && SpecialModeId != ESpecialModeId.MutatorChallenge
+            && MutatorIds is { Count: > 0 })
+        || (SpecialModeId == ESpecialModeId.RandomTags && RandomTagWeights != null && !RandomTagWeights.IsDefaultBalanced())
+        || (SpecialModeId != ESpecialModeId.DailyChallenge && HasNonDefaultNumericStats());
+
+    /// <summary>
+    /// Phase 0 漏洞 #1/#3 根治：沙盒、固定对手剧本、手选种子、开局预设卡/活动/多次传送门/禁用遭遇或 Mod 自定义模式一律跳过写入公共镜像池；
+    /// 仅自定义数值档位（如 StartingGold / EnhancedFun / ExtremeRoguelike）写入各自隔离的 custom/enhanced/extreme 幽灵池，严禁污染 standard 池。
+    /// 纯视觉 Mod（IsVisualOnly == true）不在此列，照常写池。
+    /// </summary>
+    [JsonIgnore]
+    public bool ShouldSkipGhostPool =>
+        IsSandboxRun
+        || GhostOpponentMode == EGhostOpponentMode.FixedLineup
+        || !string.IsNullOrWhiteSpace(CustomSeedText)
+        || (FixedRunSeed.HasValue && SpecialModeId != ESpecialModeId.DailyChallenge)
+        || (StartingItems is { Count: > 0 })
+        || (StartingSkills is { Count: > 0 })
+        || (StartingOfficialEventIds is { Count: > 0 })
+        || AllowMultiplePartnerPortals
+        || (BannedEncounterIds is { Count: > 0 })
+        || !string.IsNullOrWhiteSpace(CustomModeId)
+        || (SpecialModeId == ESpecialModeId.RandomTags && RandomTagWeights != null && !RandomTagWeights.IsDefaultBalanced());
 
     [JsonIgnore]
     public bool ShouldSkipCareerAndLeaderboard => IsSandboxRun;
 
     /// <summary>
-    /// 判断单人局是否因开启非公平自定义项（沙盒、固定对手剧本、开局免费官方活动或多次搭档传送门）而应跳过正式公平排行榜写入。
-    /// 注意：生涯统计、对局宝箱与挑战进度仍由 <see cref="ShouldSkipCareerAndLeaderboard"/> 单独控制，绝不误伤正常局与锦标赛房间榜。
+    /// Phase 0 漏洞 #1/#2/#3 根治：单人局只要为沙盒或挂载任意非默认自定义预设，一律跳过正式公平排行榜写入（保留个人生涯与复盘书）。
+    /// 纯视觉 Mod 0 污染，正常入榜。
     /// </summary>
     [JsonIgnore]
-    public bool ShouldSkipOfficialLeaderboard =>
-        IsSandboxRun
-        || GhostOpponentMode == EGhostOpponentMode.FixedLineup
-        || (StartingOfficialEventIds is { Count: > 0 })
-        || AllowMultiplePartnerPortals;
+    public bool ShouldSkipOfficialLeaderboard => IsSandboxRun || HasCustomPresetModifiers;
 
     /// <summary>
     /// 序列化暴露的强力自定义判定属性：纯 0~3 个流派倾向微调不会脱离标准镜像池；
@@ -1259,31 +1405,9 @@ public sealed class CustomRunRuleSet
     }
 
     /// <summary>
-    /// 解析该对局在 pvp_ghosts 表中的分区键，确保非标准模式与沙盒模式绝不污染标准镜像池。
+    /// 解析该对局在 pvp_ghosts 表中的分区键，统一委托单一权威 <see cref="GameModeCatalog"/> 按 (Mode, IsEndless) 严格分区。
     /// </summary>
-    public string ResolveGhostPoolPartition()
-    {
-        if (IsSandboxRun)
-            return "none";
-
-        return SpecialModeId switch
-        {
-            ESpecialModeId.EndlessTower => "endless_tower",
-            ESpecialModeId.CrossHeroMayhem => "cross_hero",
-            ESpecialModeId.MutatorChallenge => "mutator",
-            ESpecialModeId.DailyChallenge => "daily",
-            ESpecialModeId.BossRush => "boss_rush",
-            ESpecialModeId.HextechAugments => "hextech",
-            _ => !IsCustomPowerModified()
-                ? "standard"
-                : PresetId switch
-                {
-                    EGameModePreset.EnhancedFun => "enhanced",
-                    EGameModePreset.ExtremeRoguelike => "extreme",
-                    _ => "custom"
-                }
-        };
-    }
+    public string ResolveGhostPoolPartition() => GameModeCatalog.ResolveGhostPoolPartition(this);
 
     /// <summary>一键创建指定预设档位与玩法模式的归一化规则集。</summary>
     public static CustomRunRuleSet CreatePreset(EGameModePreset preset, ESpecialModeId mode = ESpecialModeId.Standard)
@@ -1355,7 +1479,7 @@ public sealed class CustomRunRuleSet
             FixedRunSeed = effectiveFixedSeed,
             EndlessMaxDay = Math.Clamp(EndlessMaxDay, 11, 99),
             CrossHeroOwnHeroBias = ClampFinite(CrossHeroOwnHeroBias, 0.0, 1.0, 0.40),
-            BossRushTotalWaves = Math.Clamp(BossRushTotalWaves, 1, 30),
+            BossRushTotalWaves = Math.Clamp(BossRushTotalWaves, 1, BazaarCore.Engine.BossRushCatalog.MaxTotalWaves),
             BossRushIncludeMilestonePvp = BossRushIncludeMilestonePvp,
             SandboxFreeInfiniteReroll = SandboxFreeInfiniteReroll,
             SandboxZeroShopPrice = SandboxZeroShopPrice,
@@ -1379,7 +1503,11 @@ public sealed class CustomRunRuleSet
             StartingOfficialEventIds = specialMode == ESpecialModeId.DailyChallenge
                 ? new List<string>()
                 : OfficialStartingEventCatalog.NormalizeIds(StartingOfficialEventIds),
-            AllowMultiplePartnerPortals = specialMode != ESpecialModeId.DailyChallenge && AllowMultiplePartnerPortals
+            AllowMultiplePartnerPortals = specialMode != ESpecialModeId.DailyChallenge && AllowMultiplePartnerPortals,
+            IsEndless = specialMode == ESpecialModeId.EndlessTower
+                || (IsEndless && GameModeCatalog.Get(specialMode).AllowsEndless),
+            AllMiniSizePolicy = Enum.IsDefined(AllMiniSizePolicy) ? AllMiniSizePolicy : EAllMiniSizePolicy.StepDown,
+            RandomTagWeights = RandomTagWeights?.NormalizedCopy()
         };
 
         return normalized;
@@ -1799,6 +1927,16 @@ public enum HextechTier
 }
 
 /// <summary>单枚海克斯强化元数据定义（兼顾战斗修正、经济商店修正、即时收益与原生客户端视觉壳）。</summary>
+/// <summary>海克斯战斗触发优先级（严格对齐官方 6 档中的 High/Medium/Low 及战前光环 PreCombat，全库禁用 Immediate 杜绝 0 帧递归）。</summary>
+public enum HextechTriggerPriority
+{
+    None = 0,
+    PreCombat = 1,
+    High = 2,
+    Medium = 3,
+    Low = 4
+}
+
 public sealed record HextechAugmentMetadata(
     string Id,
     HextechTier Tier,
@@ -1850,7 +1988,9 @@ public sealed record HextechAugmentMetadata(
     int PeriodicAllItemsChargeMs = 0,
     int PeriodicChargeIntervalMs = 0,
     bool SymmetricHealthMultiplier = false,
-    bool SymmetricPeriodicCharge = false)
+    bool SymmetricPeriodicCharge = false,
+    bool IsOpponentCombatEligible = false,
+    HextechTriggerPriority TriggerPriority = HextechTriggerPriority.None)
 {
     public string VisualBindingId => HextechAugmentCatalog.VisualBindingPrefix + Id;
     public string TierKey => Tier.ToString();
@@ -1900,6 +2040,8 @@ public sealed class HextechActiveSummary
     public int PeriodicAllItemsChargeMs { get; init; }
     public int PeriodicChargeIntervalMs { get; init; }
     public double ScoreMultiplierDelta { get; init; }
+    public IReadOnlySet<string> ActiveIds { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public bool Has(string augmentId) => !string.IsNullOrWhiteSpace(augmentId) && ActiveIds.Contains(augmentId);
 }
 
 /// <summary>
@@ -1909,6 +2051,75 @@ public static class HextechAugmentCatalog
 {
     public const string VisualBindingPrefix = "sys_hextech:";
     public const string VisualModId = "sys_hextech";
+
+    /// <summary>RFC 4122 UUIDv5 命名空间（专用于大盗扎纯虚拟海克斯模板 GUID，与 GameData.db 零碰撞）。</summary>
+    private static readonly Guid VirtualGuidNamespace = new("7c9e6679-7425-40de-944b-e07fc1f90ae7");
+
+    /// <summary>按 RFC 4122 UUIDv5 生成确定性纯虚拟海克斯模板 GUID（"dadaozha:hextech:" + id）。</summary>
+    public static Guid ComputeVirtualGuid(string augmentId)
+    {
+        if (string.IsNullOrWhiteSpace(augmentId))
+            throw new ArgumentException("augmentId cannot be empty.", nameof(augmentId));
+        string name = "dadaozha:hextech:" + augmentId.Trim().ToLowerInvariant();
+        byte[] nsBytes = VirtualGuidNamespace.ToByteArray();
+        SwapGuidByteOrder(nsBytes);
+        byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+        byte[] combined = new byte[nsBytes.Length + nameBytes.Length];
+        Buffer.BlockCopy(nsBytes, 0, combined, 0, nsBytes.Length);
+        Buffer.BlockCopy(nameBytes, 0, combined, nsBytes.Length, nameBytes.Length);
+
+        byte[] hash = SHA1.HashData(combined);
+        byte[] outBytes = new byte[16];
+        Array.Copy(hash, 0, outBytes, 0, 16);
+        outBytes[6] = (byte)((outBytes[6] & 0x0F) | 0x50); // Version 5
+        outBytes[8] = (byte)((outBytes[8] & 0x3F) | 0x80); // Variant RFC 4122
+        SwapGuidByteOrder(outBytes);
+        return new Guid(outBytes);
+    }
+
+    public static string ComputeVirtualGuidString(string augmentId)
+        => ComputeVirtualGuid(augmentId).ToString("D");
+
+    private static void SwapGuidByteOrder(byte[] g)
+    {
+        (g[0], g[3]) = (g[3], g[0]);
+        (g[1], g[2]) = (g[2], g[1]);
+        (g[4], g[5]) = (g[5], g[4]);
+        (g[6], g[7]) = (g[7], g[6]);
+    }
+
+    private static volatile IReadOnlyDictionary<string, string> _iconSha256ByAugmentId =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>由 ServerModHost 启动/重载时注册 dist/data/hextech_icons/*.png 的内容寻址 SHA-256 映射。</summary>
+    public static void ConfigureIconSha256Map(IReadOnlyDictionary<string, string>? shaByAugmentId)
+    {
+        if (shaByAugmentId == null || shaByAugmentId.Count == 0)
+        {
+            _iconSha256ByAugmentId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            return;
+        }
+        var copy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in shaByAugmentId)
+        {
+            if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                copy[kv.Key.Trim()] = kv.Value.Trim().ToLowerInvariant();
+        }
+        _iconSha256ByAugmentId = copy;
+    }
+
+    public static bool TryGetIconSha256(string? augmentId, out string sha256)
+    {
+        if (!string.IsNullOrWhiteSpace(augmentId) &&
+            _iconSha256ByAugmentId.TryGetValue(augmentId.Trim(), out var found) &&
+            !string.IsNullOrWhiteSpace(found))
+        {
+            sha256 = found;
+            return true;
+        }
+        sha256 = string.Empty;
+        return false;
+    }
 
     /// <summary>
     /// 经 GameData.db + valid_card_ids.json 全量核验的通用默认白名单 Skill 视觉壳 GUID（均取自 SpawningEligibility=="Never"、
@@ -1922,178 +2133,582 @@ public static class HextechAugmentCatalog
 
     public const int DefaultRerollsPerStage = 1;
 
-    /// <summary>全部 27 枚分阶海克斯强化定义（27 枚各自绑定唯一 Never 白名单 Skill 视觉壳 GUID 与唯一 ArtKey）。</summary>
+    /// <summary>全部 77 枚分阶海克斯强化定义（白银 27 / 黄金 28 / 棱彩 22；46 枚可挂载于无尽 Day 50+ 对手，全部采用 RFC 4122 UUIDv5 纯虚拟 GUID）。</summary>
     public static IReadOnlyList<HextechAugmentMetadata> All { get; } =
     [
-        // ── 白银阶（9 枚，均支持 Silver 品阶）──────────────────────────────────────────
+        // ══════════════════════════════════════════════════════════════════════════════
+        // 一、白银阶（Silver，共 32 枚：老 27 + 新 5；23 枚对手可用）
+        // ══════════════════════════════════════════════════════════════════════════════
         new("hex_s_silver_spoon", HextechTier.Silver, "白银", "银匙启程", "Silver Spoon",
             "立即获得 +12 金币与 +2 每日收入，平稳加速前期节奏。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "8c9cdd4e-d494-42d9-918a-bf994fdecf3e", AccentColor: "#C0C8D4", // Small Gains
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_silver_spoon"), AccentColor: "#C0C8D4",
             InstantGold: 12, InstantIncome: 2),
 
         new("hex_s_quick_hands", HextechTier.Silver, "白银", "灵巧之手", "Quick Hands",
-            "战斗中己方所有物品冷却时间 -12%（冷却下限降至 800ms）。",
+            "战斗中己方所有物品冷却时间 -10%（最低冷却下限降至 0.85 秒）。",
             ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "f1078e92-7092-4674-a279-b8d9962e7752", AccentColor: "#C0C8D4", // Speed (Skill)
-            CooldownReductionPct: 0.12, MinCooldownFloorMs: 800),
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_quick_hands"), AccentColor: "#C0C8D4",
+            CooldownReductionPct: 0.10, MinCooldownFloorMs: 850, IsOpponentCombatEligible: true,
+            TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_s_iron_shell", HextechTier.Silver, "白银", "钢铁护壳", "Iron Shell",
-            "立即获得 +120 最大生命值；战斗中护盾与再生效能 +25%。",
+            "立即获得 +120 最大生命值；战斗中护盾与再生效能 +20%。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "b7c2ce67-0da5-4360-9eda-b328817affe6", AccentColor: "#C0C8D4", // Heavy Shielding
-            InstantMaxHealth: 120, ShieldAndRegenMultiplier: 1.25),
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_iron_shell"), AccentColor: "#C0C8D4",
+            InstantMaxHealth: 120, ShieldAndRegenMultiplier: 1.20, IsOpponentCombatEligible: true,
+            TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_s_bargain_hunter", HextechTier.Silver, "白银", "砍价达人", "Bargain Hunter",
             "常规商店物品售价统一 8.5 折（最低 1 金），刷新费用额外 -1 金。",
             ConflictGroup: "hex_discount", ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "883043eb-5a5f-4fa2-9cae-185f51019b11", AccentColor: "#C0C8D4", // Microfiber
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_bargain_hunter"), AccentColor: "#C0C8D4",
             ShopPriceMultiplier: 0.85, ShopRerollCostDelta: -1),
 
         new("hex_s_lucky_clover", HextechTier.Silver, "白银", "幸运四叶草", "Lucky Clover",
             "商店高阶物品出现概率 +15%，击败野怪后的战利品可选数量 +1。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "35cd34d4-80f5-48bd-95ed-5bb7fde3d21c", AccentColor: "#C0C8D4", // Flanking Aid
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_lucky_clover"), AccentColor: "#C0C8D4",
             ShopHighTierBonusPct: 15.0, MonsterLootBonusChoices: 1),
 
         new("hex_s_sharp_edge", HextechTier.Silver, "白银", "锋锐打磨", "Sharp Edge",
-            "战斗中所有伤害、灼烧与剧毒施加量 +20%，暴击率 +15%。",
+            "战斗中己方每件武器伤害 +20%，暴击率 +10%；非武器物品不受影响。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "5b393f5e-2c86-40c6-b210-1a215c1ccd51", AccentColor: "#C0C8D4", // High Impact
-            DamageAndDotMultiplier: 1.20, BonusCritChance: 15),
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_sharp_edge"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_s_fast_learner", HextechTier.Silver, "白银", "博闻强识", "Fast Learner",
             "立即获得 +6 点经验值与 +4 金币，快速抢占等级与手牌先手。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "1ab0b3dc-5c68-4bb8-8614-c7adf1d9b192", AccentColor: "#C0C8D4", // Balanced Specialist
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_fast_learner"), AccentColor: "#C0C8D4",
             InstantGold: 4, InstantExperience: 6),
 
         new("hex_s_traveling_merch", HextechTier.Silver, "白银", "行商直通", "Traveling Merchant",
-            "白昼奇遇事件与附魔/升阶祭坛权重 ×1.5，并立即获得 +5 金币。",
-            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "786299fc-450a-4a81-9838-d468143cf514", AccentColor: "#C0C8D4", // On The Prowl
-            InstantGold: 5, EventAndPedestalWeightMultiplier: 1.50),
+            "白昼奇遇事件与祭坛权重 ×1.5，立即获得 +5 金币。",
+            ConflictGroup: "hex_event", ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_traveling_merch"), AccentColor: "#C0C8D4",
+            InstantGold: 5, EventAndPedestalWeightMultiplier: 1.5),
 
         new("hex_s_pocket_expansion", HextechTier.Silver, "白银", "口袋扩容", "Pocket Expansion",
-            "立即额外解锁 2 格手牌槽位（最高 10 格），并获赠 +6 金币。",
+            "立即额外解锁 2 格手牌槽位（最高 10 格），获赠 +6 金币。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.05,
-            BaseVisualTemplateId: "62368886-ce2f-4503-9d34-c8bb8b3829a3", AccentColor: "#C0C8D4", // Large Item Specialist
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_pocket_expansion"), AccentColor: "#C0C8D4",
             InstantGold: 6, InstantUnlockSlots: 2),
 
-        // ── 黄金阶（10 枚，均支持 Gold 品阶）──────────────────────────────────────────
+        new("hex_s_head_tail_link", HextechTier.Silver, "白银", "首尾呼应", "Head-Tail Link",
+            "战前盘面最左侧与最右侧两件物品互相共享彼此全部合法可见词条。",
+            ConflictGroup: "hex_tag_share", ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_head_tail_link"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_light_pack", HextechTier.Silver, "白银", "轻装简行", "Light Pack",
+            "盘面每留出 1 格空位，己方全部物品冷却 -5%（最多计 3 格，即 -15%）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_light_pack"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_small_swarm", HextechTier.Silver, "白银", "精巧工坊", "Small Swarm",
+            "场上每件 1 格小型物品使己方所有小型物品伤害、护盾与回复 +10%（上限 +50%）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_small_swarm"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_sprint_start", HextechTier.Silver, "白银", "抢跑发令", "Sprint Start",
+            "开战前 3 秒内，己方所有物品获得「加速（Haste）」，3 秒后恢复正常。",
+            ConflictGroup: "hex_opener", ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_sprint_start"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_s_antifreeze", HextechTier.Silver, "白银", "防冻涂层", "Antifreeze Coating",
+            "开战前 5 秒内，己方全部物品免疫「冰冻（Freeze）」。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_antifreeze"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_s_ember_keeper", HextechTier.Silver, "白银", "余烬不熄", "Ember Keeper",
+            "敌方身上的灼烧每次衰减量降低 30%（最低仍衰减 1 点），己方灼烧施加 +15%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_ember_keeper"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_s_venom_coat", HextechTier.Silver, "白银", "淬毒刃口", "Venom Coat",
+            "己方伤害物品暴击时，按其当前面板伤害（不含暴击倍率）的 10% 对敌方施加剧毒（最低 1 点，全局每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_venom_coat"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_s_thorn_plate", HextechTier.Silver, "白银", "荆棘甲胄", "Thorn Plate",
+            "己方护盾被击破归零时，按本帧累计护盾吸收量的 25% 反弹伤害（每场最多触发 4 次，每 1 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_thorn_plate"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_s_extended_mag", HextechTier.Silver, "白银", "扩容弹匣", "Extended Mag",
+            "战斗中己方所有弹药物品最大弹药 +2，装填（Reload）效能 +1。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_extended_mag"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_potion_belt", HextechTier.Silver, "白银", "炼金腰带", "Potion Belt",
+            "战利品与事件产出的消耗品/药水效果 +35%，并立即获赠 1 瓶随机白银药水。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_potion_belt"), AccentColor: "#C0C8D4",
+            TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_scrap_salvage", HextechTier.Silver, "白银", "残骸回收", "Scrap Salvage",
+            "战斗中每当己方物品被摧毁时，立刻获得等同于该物品价值 ×25 的护盾。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_scrap_salvage"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_s_value_anchor", HextechTier.Silver, "白银", "价值锚定", "Value Anchor",
+            "战前盘面物品每累计 10 点总价值，己方全物品伤害、护盾与治疗 +1%（上限 +35%）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_value_anchor"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_full_refund", HextechTier.Silver, "白银", "全额退货", "Full Refund",
+            "出售任意物品返还 100% 购买价值，但每日基础收入 -1（最低降至 0）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_full_refund"), AccentColor: "#C0C8D4"),
+
+        new("hex_s_war_forged", HextechTier.Silver, "白银", "以战养战", "War Forged",
+            "击败最高难度野怪（第 3 小时最右高难槽、下山金/钻/传说野怪或神庙 Boss）时额外获得 +8 金币与 +2 经验。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_war_forged"), AccentColor: "#C0C8D4"),
+
+        new("hex_s_slow_burn_shield", HextechTier.Silver, "白银", "缓步蓄势", "Slow Burn Shield",
+            "冷却时间 ≥ 6 秒的己方物品，伤害、护盾、灼烧与治疗 +30%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_slow_burn_shield"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_left_vanguard", HextechTier.Silver, "白银", "左侧先锋", "Left Vanguard",
+            "盘面最左侧 1 件物品冷却 -20% 且暴击率 +25%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_left_vanguard"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_right_anchor", HextechTier.Silver, "白银", "右侧压阵", "Right Anchor",
+            "盘面最右侧 1 件物品护盾、治疗与再生效果 +45%，且开战前 4 秒免疫减速与冰冻。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_right_anchor"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_s_cleanse_breath", HextechTier.Silver, "白银", "清心吐纳", "Cleanse Breath",
+            "开战第 6 秒自动净化己方一半灼烧与剧毒，并回复 10% 最大生命。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_cleanse_breath"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        // ── 新增白银名卡灵感海克斯（5 枚）──
+        new("hex_s_lone_blade", HextechTier.Silver, "白银", "孤刃寂声", "Lone Blade",
+            "若己方盘面仅装备 1 件武器，该武器伤害 +40%、冷却时间 -15%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_lone_blade"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_s_tidal_tempo", HextechTier.Silver, "白银", "潮汐节拍", "Tidal Tempo",
+            "己方最左侧物品触发时，为其右侧相邻物品加速 1.5 秒；最右侧物品触发时，为其左侧相邻物品加速 1.5 秒（最左触发与最右触发两项各自每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_tidal_tempo"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_s_horizon_watch", HextechTier.Silver, "白银", "远洋观测", "Horizon Watch",
+            "开战时，使敌方当前冷却最短的 1 件物品减速 3 秒；此后敌方每累计触发 4 次物品，随机使敌方 1 件未减速物品减速 1.5 秒（每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_horizon_watch"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_s_kindling_flint", HextechTier.Silver, "白银", "引火燧石", "Kindling Flint",
+            "己方物品暴击时对敌方施加 5 层灼烧（每 0.5 秒最多触发 1 次）；敌方灼烧每结算满 2 次，为己方最左侧物品充能 0.5 秒。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_kindling_flint"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_s_field_bandage", HextechTier.Silver, "白银", "战地包扎", "Field Bandage",
+            "战斗中己方每累计损失等同于最大生命 20% 的生命值触发 1 次，立刻回复 10% 最大生命并净化自身 25% 灼烧与剧毒（每场最多 4 次，每 0.5 秒最多触发 1 次，超出部分保留计入下次累计）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.05,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_field_bandage"), AccentColor: "#C0C8D4",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        // ══════════════════════════════════════════════════════════════════════════════
+        // 二、黄金阶（Gold，共 31 枚：老 26 + 新 5；已替换 #34 赏金契约与 #55 复利金库；20 枚对手可用）
+        // ══════════════════════════════════════════════════════════════════════════════
         new("hex_g_golden_ticket", HextechTier.Gold, "黄金", "黄金门票", "Golden Ticket",
-            "每家常规商店首次刷新免费（0 金币），并立即获得 +10 金币与 +3 每日收入。",
+            "每家常规商店首次刷新免费，立即获得 +10 金币与 +3 每日收入。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: "fe8e65e6-69c7-4e1e-b92f-b23af65cb819", AccentColor: "#F5C242", // Quick Protection
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_golden_ticket"), AccentColor: "#F5C542",
             InstantGold: 10, InstantIncome: 3, FreeFirstShopReroll: true),
 
         new("hex_g_overclock_core", HextechTier.Gold, "黄金", "超频核心", "Overclock Core",
-            "战斗中己方物品冷却 -25%（下限 600ms），沙暴提前 4 秒席卷全场。",
-            ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.15,
-            BaseVisualTemplateId: "d08bdeb9-ef08-48be-9df7-0edd9fcff6cf", AccentColor: "#F5C242", // Stout Fire
-            CooldownReductionPct: 0.25, MinCooldownFloorMs: 600, SandstormOffsetMs: -4000),
+            "战斗中己方所有物品冷却时间 -20%（最低冷却下限降至 0.65 秒），沙暴提前 4 秒降临。",
+            ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.12,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_overclock_core"), AccentColor: "#F5C542",
+            CooldownReductionPct: 0.20, MinCooldownFloorMs: 650, SandstormOffsetMs: -4000,
+            TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_g_precision_strike", HextechTier.Gold, "黄金", "精准打击", "Precision Strike",
-            "战斗中暴击率 +35%，暴击伤害倍率由 200% 跃升至 240%。",
+            "战斗中暴击率 +30%；己方物品暴击时，优先为右侧相邻物品（无右侧时为左侧）充能 0.5 秒（全局每 0.5 秒最多触发 1 次）。",
             ConflictGroup: "hex_crit", ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: "f2782115-1920-4bf2-9306-32697bcfee15", AccentColor: "#F5C242", // Critical Captain
-            BonusCritChance: 35, CritPercentMultiplierOverride: 240),
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_precision_strike"), AccentColor: "#F5C542",
+            BonusCritChance: 30, IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
 
         new("hex_g_titan_blessing", HextechTier.Gold, "黄金", "泰坦祝福", "Titan's Blessing",
             "立即获得 +250 最大生命值；战斗中双方生命上限 ×1.5，己方护盾与再生效能 +35%。",
-            ConflictGroup: "hex_vitality", ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: "279ca038-9f02-45ea-a946-7bd05be37d57", AccentColor: "#F5C242", // Defender
-            InstantMaxHealth: 250, HealthMultiplier: 1.50, ShieldAndRegenMultiplier: 1.35,
-            SymmetricHealthMultiplier: true),
+            ConflictGroup: "hex_hp_sym", ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_titan_blessing"), AccentColor: "#F5C542",
+            InstantMaxHealth: 250, HealthMultiplier: 1.50, ShieldAndRegenMultiplier: 1.35, SymmetricHealthMultiplier: true,
+            TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_g_arcane_forging", HextechTier.Gold, "黄金", "秘法锻造", "Arcane Forging",
-            "商店与战利品生成的物品有 50% 概率自带合法随机附魔，且高阶权重 +20%。",
-            ConflictGroup: "hex_enchant", ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: "530f34ea-250a-476c-ac4e-417b37841c8a", AccentColor: "#F5C242", // Concentrated Defense
+            "商店与战利品生成的物品 50% 概率自带合法随机附魔，商店高阶权重 +20%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_arcane_forging"), AccentColor: "#F5C542",
             ShopHighTierBonusPct: 20.0, ShopEnchantChance: 0.50),
 
         new("hex_g_guild_broker", HextechTier.Gold, "黄金", "跨界掮客", "Guild Broker",
             "每家常规商店额外混入 1 件跨英雄物品；立即获赠 1 件随机跨英雄白银/黄金装备。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: "8370ff26-ceb7-4342-a0ae-bd306fa80780", AccentColor: "#F5C242", // Sword and Board
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_guild_broker"), AccentColor: "#F5C542",
             InstantCrossHeroItems: 1, ExtraCrossHeroShopItems: 1),
 
-        new("hex_g_bounty_contract", HextechTier.Gold, "黄金", "赏金契约", "Bounty Contract",
-            "立即获得 +20 金币；此后每赢得 1 场 PvE 或 PvP 战斗额外领取 +6 赏金金币。",
-            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: "07fbd5ab-c52a-42d8-801d-8992c44714de", AccentColor: "#F5C242", // Standardized Toxins
-            InstantGold: 20, CombatWinBonusGold: 6),
-
         new("hex_g_festival_pass", HextechTier.Gold, "黄金", "狂欢通行证", "Festival Pass",
-            "白昼奇遇事件与附魔/升阶祭坛出现权重 ×2.0，野怪战利品品阶 +1。",
-            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: "83d940dd-4b3d-4b0c-9f46-43d0041f5626", AccentColor: "#F5C242", // Combat Medic
-            MonsterLootTierBonus: 1, EventAndPedestalWeightMultiplier: 2.00),
+            "白昼奇遇事件与祭坛权重 ×2.0，击败野怪掉落战利品品阶 +1。",
+            ConflictGroup: "hex_event", ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_festival_pass"), AccentColor: "#F5C542",
+            MonsterLootTierBonus: 1, EventAndPedestalWeightMultiplier: 2.0),
 
         new("hex_g_glass_blade", HextechTier.Gold, "黄金", "玻璃利刃", "Glass Blade",
-            "高风险高爆发：战斗中双方生命上限 -25%，己方所有伤害、灼烧与剧毒施加量 +55%。",
-            ConflictGroup: "hex_vitality", ScoreMultiplierDelta: 0.15,
-            BaseVisualTemplateId: "94b80fbf-4d21-4439-beb2-e1bdf56cea03", AccentColor: "#F5C242", // Flanking Shots
-            DamageAndDotMultiplier: 1.55, HealthMultiplier: 0.75,
-            SymmetricHealthMultiplier: true),
+            "战斗中双方生命上限 -25%，己方所有伤害、灼烧与剧毒施加量 +50%。",
+            ConflictGroup: "hex_hp_sym", ScoreMultiplierDelta: 0.12,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_glass_blade"), AccentColor: "#F5C542",
+            DamageAndDotMultiplier: 1.50, HealthMultiplier: 0.75, SymmetricHealthMultiplier: true,
+            TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_g_level_surge", HextechTier.Gold, "黄金", "等级跃迁", "Level Surge",
             "立即直接提升 1 级（触发原生升级奖励与槽位解锁）并获赠 +8 金币。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
-            BaseVisualTemplateId: "6a332b72-d300-486b-9659-1ca83e064ed2", AccentColor: "#F5C242", // Staying Power
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_level_surge"), AccentColor: "#F5C542",
             InstantGold: 8, InstantLevelUp: 1),
 
-        // ── 棱彩阶（8 枚，均支持 Diamond 品阶）──────────────────────────────────────────
-        new("hex_p_double_cast", HextechTier.Prismatic, "棱彩", "双生回响", "Twin Echo",
-            "质变核心：战斗中己方所有主动物品默认 Multicast +1（单卡额外加成封顶 +2）！",
-            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: "549bc8cf-3d6b-48b8-ae61-2ce416c2daeb", AccentColor: "#D966FF", // Suppressing Fire
-            BonusMulticast: 1),
+        new("hex_g_center_hub", HextechTier.Gold, "黄金", "中心枢纽", "Center Hub",
+            "盘面正中央位置（最靠近第 5 格中心）的物品，战前同时继承左右相邻两件物品的全部合法可见词条。",
+            ConflictGroup: "hex_tag_share", ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_center_hub"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_g_mirror_symmetry", HextechTier.Gold, "黄金", "镜像对称", "Mirror Symmetry",
+            "战前盘面最左与最右两件物品互相取两者中更高的暴击率与更短的冷却时间。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_mirror_symmetry"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_g_overflow_charge", HextechTier.Gold, "黄金", "余电回收", "Overflow Charge",
+            "己方物品充能溢出冷却上限时，每溢出 0.1 秒转化为 15 点护盾（每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_overflow_charge"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_g_frost_bite", HextechTier.Gold, "黄金", "寒霜反噬", "Frost Bite",
+            "敌方物品被施加冰冻时，按冰冻时长等比例对其造成无视护盾伤害（每 1 秒冰冻 = 敌方最大生命 2%，单次上限 5,000，全局每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_frost_bite"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_g_slow_drain", HextechTier.Gold, "黄金", "泥沼汲取", "Slow Drain",
+            "敌方处于减速状态下触发物品时，为己方随机 1 件未满充能物品充能 0.5 秒（每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_slow_drain"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_g_toxic_inferno", HextechTier.Gold, "黄金", "毒火攻心", "Toxic Inferno",
+            "敌方同时身负灼烧与剧毒时，己方对其施加的灼烧与剧毒效能 +35%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_toxic_inferno"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_g_second_wind", HextechTier.Gold, "黄金", "绝境回春", "Second Wind",
+            "己方生命首次跌破 40% 时，净化自身 50% 灼烧/剧毒、全物品立刻充能 1.5 秒并获得 15% 最大生命护盾（每场限 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_second_wind"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_g_final_bullet", HextechTier.Gold, "黄金", "末发必暴", "Final Bullet",
+            "己方弹药物品消耗最后 1 发弹药时必定暴击，且本次攻击伤害/效果 +50%，并使自身下一次装填量 +1。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_final_bullet"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_g_giant_domain", HextechTier.Gold, "黄金", "巨兽领域", "Giant Domain",
+            "若己方盘面不存在小型物品（全为中型/大型），全场物品伤害、护盾与治疗 +35%，冷却 -10%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_giant_domain"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_g_phoenix_repair", HextechTier.Gold, "黄金", "涅槃修复", "Phoenix Repair",
+            "每场战斗中，己方首个被摧毁的物品将在 2 秒后原地无损修复，并立刻充能 100%（每场限 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_phoenix_repair"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_g_quest_master", HextechTier.Gold, "黄金", "速成宗师", "Quest Master",
+            "己方所有物品任务（Quest）的完成进度需求减半（向下取整，最低为 1）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_quest_master"), AccentColor: "#F5C542"),
+
+        new("hex_g_black_market_loan", HextechTier.Gold, "黄金", "黑市借贷", "Black Market Loan",
+            "立即借贷 +40 金币；此后连续 3 天每日基础收入降为 0。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_black_market_loan"), AccentColor: "#F5C542",
+            InstantGold: 40),
+
+        new("hex_g_vampiric_surge", HextechTier.Gold, "黄金", "嗜血狂潮", "Vampiric Surge",
+            "己方全部武器获得「吸血（Lifesteal）」，但己方护盾获取量 -25%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_vampiric_surge"), AccentColor: "#F5C542",
+            ShieldAndRegenMultiplier: 0.75, IsOpponentCombatEligible: true,
+            TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_g_sky_dominance", HextechTier.Gold, "黄金", "制空权", "Sky Dominance",
+            "己方所有处于「飞行（Flying）」状态的物品冷却 -25% 且暴击率 +30%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_sky_dominance"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_g_stash_dividend", HextechTier.Gold, "黄金", "仓库红利", "Stash Dividend",
+            "战前背包内每存放 1 件黄金及以上品阶（黄金/钻石/传奇）物品，己方开战获得 +5% 最大生命与 +5% 伤害、护盾、灼烧、剧毒与治疗（最多计 5 件，即 +25%）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_stash_dividend"), AccentColor: "#F5C542",
+            TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_g_first_strike_echo", HextechTier.Gold, "黄金", "先手回响", "First Strike Echo",
+            "每场战斗中，己方第一个触发的主动物品自动获得一次额外触发（Multicast +1，仅首次生效）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_first_strike_echo"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_g_enchant_catalyst", HextechTier.Gold, "黄金", "附魔催化", "Enchant Catalyst",
+            "己方带有附魔的物品冷却额外 -15%，且该物品的伤害、护盾、灼烧与剧毒 +25%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_enchant_catalyst"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        // ── 新增黄金名卡灵感海克斯（5 枚）──
+        new("hex_g_crows_watch", HextechTier.Gold, "黄金", "独眼桅杆", "Crow's Watch",
+            "若己方盘面仅装备 1 件武器，该武器获得 +40% 暴击率与「吸血（Lifesteal）」。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_crows_watch"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_g_vinyl_cadence", HextechTier.Gold, "黄金", "黑胶余韵", "Vinyl Cadence",
+            "盘面最右侧 1 件物品的冷却时间缩短 25%（可与其他减冷却效果叠加）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_vinyl_cadence"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_g_astral_compass", HextechTier.Gold, "黄金", "星轨罗盘", "Astral Compass",
+            "每当己方「非武器」物品触发时，为己方随机 1 件有冷却的物品加速 1 秒（每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_astral_compass"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_g_gilded_terrace", HextechTier.Gold, "黄金", "金顶观台", "Gilded Terrace",
+            "盘面最左侧物品的战斗内「价值」翻倍（×2）；每当该最左侧物品触发时，使己方全场物品本场战斗基础伤害、护盾、灼烧与剧毒 +10%（最多叠加 5 次即 +50%，每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_gilded_terrace"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Low),
+
+        new("hex_g_blackpowder_fuse", HextechTier.Gold, "黄金", "黑火药引", "Blackpowder Fuse",
+            "战斗中，当敌方灼烧首次达到 40 层，或己方累计触发 10 次物品时（先到者生效，每场限 1 次），立刻引爆对敌方造成等同于敌方最大生命 25% 的伤害（可被护盾抵挡，不暴击）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.10,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_blackpowder_fuse"), AccentColor: "#F5C542",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        // ══════════════════════════════════════════════════════════════════════════════
+        // 三、棱彩阶（Prismatic，共 30 枚：老 22 + 新 8；18 枚对手可用）
+        // ══════════════════════════════════════════════════════════════════════════════
+        new("hex_p_double_cast", HextechTier.Prismatic, "棱彩", "双生回响", "Double Cast",
+            "战斗中己方所有主动物品默认额外触发 +1 次（Multicast +1，每件物品额外加成封顶 +2）。",
+            ConflictGroup: "hex_multicast", ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_double_cast"), AccentColor: "#C084FC",
+            BonusMulticast: 1, IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_p_prismatic_armory", HextechTier.Prismatic, "棱彩", "棱彩军械库", "Prismatic Armory",
-            "商店、战利品与奇遇生成的所有物品 100% 附带合法随机附魔，单件物品附魔槽上限 +1（可与万物附魔叠加至 3 层，迷你不占槽），对手盘面物品也会随机追加 1 层附魔，并立即获赠 1 件带附魔随机黄金物品！",
-            ConflictGroup: "hex_enchant", ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: "5e193004-5e5f-4166-96a0-9a51a3ef8443", AccentColor: "#D966FF", // Flanking Shield
+            "商店/战利品/奇遇 100% 带合法随机附魔，每件物品附魔槽上限 +1（可与万物附魔叠至 3 层，迷你不占槽），对手盘面随机追加 1 层附魔，并立刻赠 1 件带附魔随机黄金物品。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.18,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_prismatic_armory"), AccentColor: "#C084FC",
             InstantEnchantedGoldItems: 1, ShopEnchantChance: 1.0, ExtraEnchantmentSlots: 1, OpponentRandomBonusEnchantment: true),
 
-        new("hex_p_infinite_wealth", HextechTier.Prismatic, "棱彩", "黄金帝国", "Golden Empire",
-            "立即获得 +45 金币与 +8 每日收入，且此后所有常规商店购买价格统一 6.5 折（最低 1 金）！",
-            ConflictGroup: "hex_discount", ScoreMultiplierDelta: 0.15,
-            BaseVisualTemplateId: "17b06564-f267-4fea-9549-f953fa872673", AccentColor: "#D966FF", // Steady Defender
-            InstantGold: 45, InstantIncome: 8, ShopPriceMultiplier: 0.65),
+        new("hex_p_infinite_wealth", HextechTier.Prismatic, "棱彩", "挥金如土", "Lavish Spender",
+            "立即获得 +20 金币；在商店每累计花费 10 金币，永久使盘面随机 1 件物品基础伤害、护盾、灼烧或剧毒 +5。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.18,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_infinite_wealth"), AccentColor: "#C084FC",
+            InstantGold: 20),
 
-        new("hex_p_hyper_accel", HextechTier.Prismatic, "棱彩", "时空加速", "Chrono Overdrive",
-            "战斗中己方物品冷却 -35%（下限 500ms），且每 2 秒自动为双方全物品充能 200ms！",
-            ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.25,
-            BaseVisualTemplateId: "915b9236-6d91-47f6-ad06-ec00c8ce7018", AccentColor: "#D966FF", // Pole Position
-            CooldownReductionPct: 0.35, MinCooldownFloorMs: 500,
-            PeriodicAllItemsChargeMs: 200, PeriodicChargeIntervalMs: 2000,
-            SymmetricPeriodicCharge: true),
+        new("hex_p_hyper_accel", HextechTier.Prismatic, "棱彩", "时空加速", "Hyper Acceleration",
+            "战斗中己方物品冷却时间 -30%（最低冷却下限降至 0.55 秒），每 2 秒自动为双方全物品充能 0.2 秒。",
+            ConflictGroup: "hex_pace", ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_hyper_accel"), AccentColor: "#C084FC",
+            CooldownReductionPct: 0.30, MinCooldownFloorMs: 550, PeriodicAllItemsChargeMs: 200, PeriodicChargeIntervalMs: 2000, SymmetricPeriodicCharge: true,
+            TriggerPriority: HextechTriggerPriority.Medium),
 
         new("hex_p_crit_singularity", HextechTier.Prismatic, "棱彩", "暴击奇点", "Crit Singularity",
-            "战斗中基础暴击率 +55%，暴击倍率跃升至 285%，并立即获得 +150 最大生命值！",
-            ConflictGroup: "hex_crit", ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: "fb4a4bf9-581c-4e36-aed7-b77ec7e515bb", AccentColor: "#D966FF", // Wild Strength
-            InstantMaxHealth: 150, BonusCritChance: 55, CritPercentMultiplierOverride: 285),
+            "战斗中基础暴击率 +45%、暴击倍率升至 260%；且己方溢出 100% 的暴击率按 1:1 转化为额外暴击伤害加成。",
+            ConflictGroup: "hex_crit", ScoreMultiplierDelta: 0.18,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_crit_singularity"), AccentColor: "#C084FC",
+            BonusCritChance: 45, CritPercentMultiplierOverride: 260, IsOpponentCombatEligible: true,
+            TriggerPriority: HextechTriggerPriority.PreCombat),
 
-        new("hex_p_partner_summon", HextechTier.Prismatic, "棱彩", "时空搭档召集", "Partner Convergence",
-            "立即解锁全部 10 格手牌，并当场开启 0 耗时「搭档传送门」选择跨英雄搭档加入常规商店混池！",
-            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: "1eebbbc3-595a-485c-be96-0755c9c7c2a5", AccentColor: "#D966FF", // Toxic Spores
+        new("hex_p_partner_summon", HextechTier.Prismatic, "棱彩", "时空搭档召集", "Partner Summon",
+            "立即解锁全部 10 格手牌，并开启 0 耗时「搭档传送门」选择跨英雄搭档加入常规商店混池。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.18,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_partner_summon"), AccentColor: "#C084FC",
             InstantUnlockAllSlots: true, InstantTriggerPartnerPortal: true),
 
         new("hex_p_frost_cataclysm", HextechTier.Prismatic, "棱彩", "凛冬灾变", "Frost Cataclysm",
-            "战斗每 4 秒随机冻结双方各 1 件未冻结物品 1.0 秒，同时己方伤害、灼烧与剧毒 +45%！",
-            ConflictGroup: null, ScoreMultiplierDelta: 0.25,
-            BaseVisualTemplateId: "4589a64c-fdc8-4334-a2c7-05a3a8b2c5da", AccentColor: "#D966FF", // Rapid Thaw
-            DamageAndDotMultiplier: 1.45, PeriodicFreezeIntervalMs: 4000, PeriodicFreezeDurationMs: 1000),
+            "战斗每 4 秒随机冻结双方各 1 件未冻结物品 1 秒，同时己方所有伤害、灼烧与剧毒 +45%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.18,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_frost_cataclysm"), AccentColor: "#C084FC",
+            DamageAndDotMultiplier: 1.45, PeriodicFreezeIntervalMs: 4000, PeriodicFreezeDurationMs: 1000,
+            TriggerPriority: HextechTriggerPriority.High),
 
         new("hex_p_ascendant_crown", HextechTier.Prismatic, "棱彩", "飞升王冠", "Ascendant Crown",
-            "立即恢复 +5 声望、获得 +350 最大生命值并直接提升 1 级，同时商店高阶权重 +35%、野怪掉落品阶 +1！",
+            "立即恢复 +5 声望、+350 最大生命并直接升 1 级，商店高阶权重 +35%、野怪掉落品阶 +1。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.18,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_ascendant_crown"), AccentColor: "#C084FC",
+            InstantMaxHealth: 350, InstantLevelUp: 1, InstantPrestige: 5, ShopHighTierBonusPct: 35.0, MonsterLootTierBonus: 1),
+
+        new("hex_p_all_tags_unified", HextechTier.Prismatic, "棱彩", "万物同源", "All Tags Unified",
+            "战前背包与战场上全部物品共享合法可见词条，同时己方盘面每种不同词条提供 +4% 全效能（上限 +40%）。",
+            ConflictGroup: "hex_tag_share", ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_all_tags_unified"), AccentColor: "#C084FC",
+            TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_p_chain_resonance", HextechTier.Prismatic, "棱彩", "链式共振", "Chain Resonance",
+            "战斗中己方物品每累计触发 5 次，立刻为己方当前剩余冷却最长的物品充能 1.5 秒（每 0.5 秒最多触发 1 次）。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.20,
-            BaseVisualTemplateId: "8c36b532-0eb5-49f8-9128-a50b17ef3eed", AccentColor: "#D966FF", // Flanking Toxins
-            InstantMaxHealth: 350, InstantLevelUp: 1, InstantPrestige: 5,
-            ShopHighTierBonusPct: 35.0, MonsterLootTierBonus: 1)
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_chain_resonance"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_p_time_dilation", HextechTier.Prismatic, "棱彩", "时滞力场", "Time Dilation",
+            "每场战斗中，敌方每件物品首次获得「加速」时反转成等时长的「减速」；敌方全物品基础冷却 +15%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_time_dilation"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_p_plague_spread", HextechTier.Prismatic, "棱彩", "瘟疫蔓延", "Plague Spread",
+            "战斗每 3 秒复制敌方当前最高层数的灼烧或剧毒的 15% 再次施加（单次新增上限 500 层）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_plague_spread"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_p_blood_to_aegis", HextechTier.Prismatic, "棱彩", "血盾转化", "Blood to Aegis",
+            "战斗中己方最大生命 +20%，且所有溢出的治疗与再生回复量 100% 转化为护盾。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_blood_to_aegis"), AccentColor: "#C084FC",
+            HealthMultiplier: 1.20, IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_p_eternal_flask", HextechTier.Prismatic, "棱彩", "炼金永续", "Eternal Flask",
+            "己方所有弹药物品、药水与消耗品，每次触发使自身本场战斗伤害、灼烧与剧毒 +50%（加算叠加，每件物品单场上限 10 次，全局每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_eternal_flask"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Low),
+
+        new("hex_p_pocket_fold", HextechTier.Prismatic, "棱彩", "折叠空间", "Pocket Fold",
+            "盘面最右侧 1 件中型或大型物品自动获得「迷你（Tiny）」压缩 1 格尺寸（不占附魔槽），并使己方全物品冷却 -10%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_pocket_fold"), AccentColor: "#C084FC",
+            CooldownReductionPct: 0.10, IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_p_zero_g_squad", HextechTier.Prismatic, "棱彩", "失重编队", "Zero-G Squad",
+            "开战 2 秒后，己方最左与最右两件物品进入「飞行（Flying）」状态；飞行期间该物品冷却 -25% 且伤害/护盾 +30%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_zero_g_squad"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_p_enchant_symphony", HextechTier.Prismatic, "棱彩", "附魔交响", "Enchant Symphony",
+            "战前盘面每存在 1 种不同的附魔类型，己方全部物品伤害、护盾、灼烧、剧毒与治疗 +15%（上限 +75%）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_enchant_symphony"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        new("hex_p_sandstorm_lord", HextechTier.Prismatic, "棱彩", "沙暴主宰", "Sandstorm Lord",
+            "沙暴提前 6 秒降临；己方受到的沙暴伤害减半，且沙暴降临后己方护盾获取与伤害 +40%。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_sandstorm_lord"), AccentColor: "#C084FC",
+            SandstormOffsetMs: -6000, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_p_bulk_wholesale", HextechTier.Prismatic, "棱彩", "大宗批发", "Bulk Wholesale",
+            "每次在商店购买物品时，有 35% 概率在背包额外免费复制 1 张同阶无附魔副本（每日上限 2 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.18,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_bulk_wholesale"), AccentColor: "#C084FC"),
+
+        new("hex_p_blood_pact", HextechTier.Prismatic, "棱彩", "血契豪赌", "Blood Pact",
+            "立即扣除 5 点声望（至少保留 1 点），立刻获赠 2 件当前天数高 1 阶的随机附魔物品与 +15 金币。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_blood_pact"), AccentColor: "#C084FC",
+            InstantGold: 15),
+
+        new("hex_p_destiny_wheel", HextechTier.Prismatic, "棱彩", "命运轮盘", "Destiny Wheel",
+            "从明天起，每天白昼额外增加 1 次免费奇遇事件选择（不消耗正常小时进度），且奇遇高阶率大幅提升。",
+            ConflictGroup: "hex_event", ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_destiny_wheel"), AccentColor: "#C084FC",
+            ShopHighTierBonusPct: 20.0, EventAndPedestalWeightMultiplier: 2.5),
+
+        new("hex_p_mirror_cloner", HextechTier.Prismatic, "棱彩", "幻镜复刻", "Mirror Cloner",
+            "开战时从盘面最左侧向右扫描，按附加「迷你（Tiny）」后的尺寸寻找第 1 件空位放得下的物品，完整复制其品阶、永久成长、减冷却与全部附魔并附加迷你参战，战后消失。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_mirror_cloner"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
+
+        // ── 新增棱彩名卡灵感海克斯（8 枚）──
+        new("hex_p_permafrost_echo", HextechTier.Prismatic, "棱彩", "永冻回响", "Permafrost Echo",
+            "敌方每累计触发 3 次物品，随机冻结敌方 1 件未冰冻物品 1 秒，并对其造成等同于敌方当前最大生命 5% 的伤害（若敌方所有物品均已冰冻，仍正常造成 5% 最大生命伤害；每 1 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_permafrost_echo"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_p_district_resonance", HextechTier.Prismatic, "棱彩", "城心共鸣", "District Resonance",
+            "开战获得等同于自身最大生命 20% 的护盾；此后每通过物品/技能累计新获得等同于自身最大生命 25% 的护盾（不含开战获赠护盾），立刻对敌方造成等同于当前护盾值 20% 的伤害（每 1 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_district_resonance"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_p_obsidian_forging", HextechTier.Prismatic, "棱彩", "曜石铸魂", "Obsidian Forging",
+            "每 2 天早晨自动为盘面最左侧 1 件未附魔物品打上随机合法附魔，且出售带附魔物品时额外获得 +10 金币。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.18,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_obsidian_forging"), AccentColor: "#C084FC"),
+
+        new("hex_p_phantom_flagship", HextechTier.Prismatic, "棱彩", "幽灵旗舰", "Phantom Flagship",
+            "带有「工具」「水生」或「科技」词条的物品冷却时间 -15%（多词条不叠加）；每当其中任意一件触发时，为盘面随机 1 件其他物品充能 0.5 秒（每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_phantom_flagship"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
+
+        new("hex_p_reapers_edge", HextechTier.Prismatic, "棱彩", "终焉镰影", "Reaper's Edge",
+            "己方对生命值低于 50% 的敌方造成的直接伤害 +35%；当敌方护盾为 0 且生命值跌破 20% 时，立刻斩杀敌方（每场限 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_reapers_edge"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_p_prism_refraction", HextechTier.Prismatic, "棱彩", "棱镜折射", "Prism Refraction",
+            "每当敌方对你施加灼烧或剧毒时，将本次施加层数的 50% 折射回敌方自身（向下取整，最低 1 层）；每当敌方对你施加冰冻或减速时，将等时长的该控制折射给敌方随机 1 件物品（伤害折射与控制折射各自每 1 秒最多触发 1 次；折射效果不会触发二次折射）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_prism_refraction"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_p_reverse_hourglass", HextechTier.Prismatic, "棱彩", "逆流沙漏", "Reverse Hourglass",
+            "开战时，己方全部物品立刻获得 30% 初始冷却进度；每当己方物品暴击时，使敌方当前剩余冷却最短的 1 件物品冷却进度倒退 0.5 秒（每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_reverse_hourglass"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.High),
+
+        new("hex_p_sky_forge", HextechTier.Prismatic, "棱彩", "天穹锻炉", "Sky Forge",
+            "战前盘面每有 1 件钻石或传奇物品，己方全物品伤害、护盾、灼烧、剧毒与治疗 +10%（上限 +50%）；战斗中己方每累计触发 5 次物品，使盘面随机 1 件未达钻石阶的物品本场战斗临时升 1 阶（最高升至钻石，每场最多 3 次，每 0.5 秒最多触发 1 次）。",
+            ConflictGroup: null, ScoreMultiplierDelta: 0.20,
+            BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_sky_forge"), AccentColor: "#C084FC",
+            IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Low),
     ];
 
     public static IReadOnlyDictionary<string, HextechAugmentMetadata> ById { get; } =
@@ -2105,9 +2720,56 @@ public static class HextechAugmentCatalog
     private static readonly IReadOnlyDictionary<string, CardTemplate> _virtualTemplatesByCustomId =
         All.ToDictionary(x => x.VisualBindingId, CreateVirtualSkillTemplateCore, StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>返回所有 27 枚系统海克斯的模板级视觉绑定字典（键为 "sys_hextech:<id>"）。</summary>
+    /// <summary>返回所有系统海克斯的模板级视觉绑定字典（键为 "sys_hextech:<id>"，自动附带已注册的独立 PNG 图标 SHA-256）。</summary>
     public static IReadOnlyDictionary<string, BazaarCore.Mods.CustomCardVisualBinding> AllVisualBindingsByCustomId
-        => _visualBindingsByCustomId;
+    {
+        get
+        {
+            var shaMap = _iconSha256ByAugmentId;
+            if (shaMap.Count == 0)
+                return _visualBindingsByCustomId;
+            var result = new Dictionary<string, BazaarCore.Mods.CustomCardVisualBinding>(
+                _visualBindingsByCustomId.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in _visualBindingsByCustomId)
+                result[kv.Key] = AttachIconShaIfPresent(kv.Value, shaMap);
+            return result;
+        }
+    }
+
+    private static BazaarCore.Mods.CustomCardVisualBinding AttachIconShaIfPresent(
+        BazaarCore.Mods.CustomCardVisualBinding srcBinding,
+        IReadOnlyDictionary<string, string> shaMap)
+    {
+        if (!TryParseAugmentIdFromCustomCardId(srcBinding.CustomTemplateId, out string augId))
+            return srcBinding;
+        if (!shaMap.TryGetValue(augId, out string? sha) || string.IsNullOrWhiteSpace(sha))
+            return srcBinding;
+        if (string.Equals(srcBinding.CustomArtSha256, sha, StringComparison.OrdinalIgnoreCase))
+            return srcBinding;
+        return new BazaarCore.Mods.CustomCardVisualBinding
+        {
+            InstanceId = srcBinding.InstanceId,
+            CustomTemplateId = srcBinding.CustomTemplateId,
+            ModId = srcBinding.ModId,
+            BaseVisualTemplateId = srcBinding.BaseVisualTemplateId,
+            CardType = srcBinding.CardType,
+            Size = srcBinding.Size,
+            TitleZh = srcBinding.TitleZh,
+            TitleEn = srcBinding.TitleEn,
+            DescZh = srcBinding.DescZh,
+            DescEn = srcBinding.DescEn,
+            ActiveTooltipsZh = srcBinding.ActiveTooltipsZh,
+            PassiveTooltipsZh = srcBinding.PassiveTooltipsZh,
+            PassiveTooltipsEn = srcBinding.PassiveTooltipsEn,
+            EnchantTooltipsZh = srcBinding.EnchantTooltipsZh,
+            CustomArtFile = $"hextech_icons/{augId}.png",
+            CustomArtSha256 = sha,
+            Tags = srcBinding.Tags,
+            AccentColor = srcBinding.AccentColor,
+            IsCustomBorrowShell = srcBinding.IsCustomBorrowShell,
+            VisualTarget = srcBinding.VisualTarget
+        };
+    }
 
     /// <summary>尝试从 CustomCardId（"sys_hextech:<id>"）解析出海克斯 ID。</summary>
     public static bool TryParseAugmentIdFromCustomCardId(string? customCardId, out string augmentId)
@@ -2166,9 +2828,10 @@ public static class HextechAugmentCatalog
             return false;
         if (!_visualBindingsByCustomId.TryGetValue(customId.Trim(), out var tplBinding))
             return false;
+        var enriched = AttachIconShaIfPresent(tplBinding, _iconSha256ByAugmentId);
         binding = string.IsNullOrWhiteSpace(instanceId)
-            ? tplBinding
-            : tplBinding.BindToInstance(instanceId);
+            ? enriched
+            : enriched.BindToInstance(instanceId);
         return true;
     }
 
@@ -2180,28 +2843,39 @@ public static class HextechAugmentCatalog
         return _virtualTemplatesByCustomId.TryGetValue(meta.VisualBindingId, out var tpl) ? tpl : null;
     }
 
-    /// <summary>判断指定天数是否到达海克斯强化三选一触发节点（Day 1 / Day 4 / Day 7，及无尽 Day>=11 每 5 天追加）。</summary>
+    /// <summary>判断指定天数是否到达海克斯强化三选一触发节点（Day 1 / Day 4 / Day 7，及无尽 Day 15/20/25/30... 每 5 天追加）。</summary>
     public static int ResolveStageForDay(int day, bool allowEndlessExtraStages = false)
     {
         if (day == 1) return 1;
         if (day == 4) return 2;
         if (day == 7) return 3;
-        if (allowEndlessExtraStages && day >= 11 && (day - 7) % 5 == 0)
-            return 3 + ((day - 7) / 5);
+        if (allowEndlessExtraStages && day >= 15 && day % 5 == 0)
+            return 3 + ((day - 10) / 5); // Day 15 -> Stage 4(常规), Day 20 -> Stage 5(大里程碑), Day 25 -> Stage 6(常规)...
         return 0;
     }
 
-    /// <summary>按阶段抽定本轮 3 张同品阶海克斯的品阶（对齐阶段阶梯概率：Stage 1 偏白银/黄金、Stage 2 偏黄金/棱彩、Stage 3+ 高概率棱彩）。</summary>
+    /// <summary>
+    /// 按阶段抽定本轮 3 张同品阶海克斯的品阶（白银永不退场、无尽每 10 天大里程碑、不做防脸黑）：
+    /// - Stage 1 (Day 1): 65% 白银 / 30% 黄金 / 5% 棱彩
+    /// - Stage 2 (Day 4): 40% 白银 / 48% 黄金 / 12% 棱彩
+    /// - Stage 3 (Day 7): 25% 白银 / 55% 黄金 / 20% 棱彩
+    /// - 无尽常规节点 (Stage 4/6/8... = Day 15/25/35...): 30% 白银 / 52% 黄金 / 18% 棱彩
+    /// - 无尽大里程碑 (Stage 5/7/9... = Day 20/30/40...): 15% 白银 / 55% 黄金 / 30% 棱彩
+    /// </summary>
     public static HextechTier RollTierForStage(int stage, Random rng)
     {
         double roll = rng.NextDouble();
-        return stage switch
-        {
-            <= 1 => roll < 0.60 ? HextechTier.Silver : (roll < 0.95 ? HextechTier.Gold : HextechTier.Prismatic),
-            2 => roll < 0.15 ? HextechTier.Silver : (roll < 0.80 ? HextechTier.Gold : HextechTier.Prismatic),
-            3 => roll < 0.40 ? HextechTier.Gold : HextechTier.Prismatic,
-            _ => HextechTier.Prismatic
-        };
+        if (stage <= 1)
+            return roll < 0.65 ? HextechTier.Silver : (roll < 0.95 ? HextechTier.Gold : HextechTier.Prismatic);
+        if (stage == 2)
+            return roll < 0.40 ? HextechTier.Silver : (roll < 0.88 ? HextechTier.Gold : HextechTier.Prismatic);
+        if (stage == 3)
+            return roll < 0.25 ? HextechTier.Silver : (roll < 0.80 ? HextechTier.Gold : HextechTier.Prismatic);
+        // stage >= 4: 奇数 stage (5, 7, 9...) 对应 Day 20, 30, 40... 每 10 天大里程碑
+        bool isMajorMilestone = (stage % 2 == 1);
+        if (isMajorMilestone)
+            return roll < 0.15 ? HextechTier.Silver : (roll < 0.70 ? HextechTier.Gold : HextechTier.Prismatic);
+        return roll < 0.30 ? HextechTier.Silver : (roll < 0.82 ? HextechTier.Gold : HextechTier.Prismatic);
     }
 
     /// <summary>
@@ -2432,13 +3106,16 @@ public static class HextechAugmentCatalog
             SymmetricPeriodicChargeIntervalMs = symPeriodicChargeInterval,
             PeriodicAllItemsChargeMs = combinedChargeMs,
             PeriodicChargeIntervalMs = combinedChargeInterval,
-            ScoreMultiplierDelta = Math.Round(scoreDelta, 2)
+            ScoreMultiplierDelta = Math.Round(scoreDelta, 2),
+            ActiveIds = seen
         };
     }
 
     /// <summary>计算当前对局允许的单件物品最大非 Tiny 附魔槽数（基础 1，万物附魔 +1，棱彩军械库 +1，硬上限 3）。</summary>
     public static int ComputeMaxEnchantmentSlots(CustomRunRuleSet? rules, IReadOnlyCollection<string>? activeHextechIds)
     {
+        if (rules?.CanonicalPrimaryMode == ESpecialModeId.MultiEnchant)
+            return Runtime.CardInstance.UnlimitedEnchantmentSlots;
         int slots = 1;
         if (rules?.HasMutator(MutatorCatalog.AllEnchanted) == true)
             slots += 1;

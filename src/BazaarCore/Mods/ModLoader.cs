@@ -129,12 +129,15 @@ public static class ModLoader
         // 2. 加载自定义卡牌、原位补丁(patches/*.json)、事件、可选独立野怪、自定义模式与自定义突变词条(P0-22)
         LoadJsonEntries(pkg, ResolveContentTarget(fullDir, manifest.ContentRoots.Cards, "cards"), pkg.Cards, "CARD_JSON_ERROR", "cards", issues);
         LoadJsonEntries(pkg, ResolveContentTarget(fullDir, manifest.ContentRoots.Patches, "patches"), pkg.Patches, "PATCH_JSON_ERROR", "patches", issues);
-        LoadJsonEntries(pkg, ResolveContentTarget(fullDir, manifest.ContentRoots.Events, "events"), pkg.Events, "EVENT_JSON_ERROR", "events", issues);
+        string eventsTarget = ResolveContentTarget(fullDir, manifest.ContentRoots.Events, "events");
+        LoadJsonEntries(pkg, eventsTarget, pkg.Events, "EVENT_JSON_ERROR", "events", issues);
+        LoadReplacementSets(pkg, eventsTarget, issues);
         LoadJsonEntries(pkg, Path.Combine(fullDir, "monsters"), pkg.Monsters, "MONSTER_JSON_ERROR", "monsters", issues);
         string modesTarget = ResolveContentTarget(fullDir, manifest.ContentRoots.Modes, "modes");
         LoadJsonEntries(pkg, modesTarget, pkg.Modes, "MODE_JSON_ERROR", "modes", issues, skipMutatorOnlyFiles: true);
         LoadCustomMutators(pkg, modesTarget, issues);
         LoadJsonEntries(pkg, ResolveContentTarget(fullDir, manifest.ContentRoots.Mechanics, "mechanics"), pkg.Mechanics, "MECHANIC_JSON_ERROR", "mechanics", issues);
+        LoadHeroPortraits(pkg, fullDir, issues);
 
         // 3. 加载 Mod 自定义中文词典（localization/zh-CN.json）
         LoadLocalizationOverlay(pkg, issues);
@@ -430,6 +433,38 @@ public static class ModLoader
                 CounterDisplays = patchDisplays.Count > 0 ? patchDisplays : null
             };
         }
+
+        // 视觉换肤底座：为英雄立绘覆写生成 VisualTarget="HeroPortrait" 绑定（Key = hero_portrait:<HeroName>）
+        for (int i = 0; i < pkg.HeroPortraits.Count; i++)
+        {
+            var hp = pkg.HeroPortraits[i];
+            if (hp == null || string.IsNullOrWhiteSpace(hp.Hero))
+                continue;
+            string hero = hp.Hero.Trim();
+            string bindingKey = HeroPortraitOverride.MakeBindingKey(hero);
+            ResolveArt(hp.CustomArtFile, out string? normalizedArt, out string? artSha256);
+
+            pkg.VisualBindingsByCustomId[bindingKey] = new CustomCardVisualBinding
+            {
+                CustomTemplateId = bindingKey,
+                ModId = modId,
+                BaseVisualTemplateId = string.Empty,
+                CardType = "HeroPortrait",
+                Size = "Medium",
+                TitleZh = hero,
+                DescZh = string.Empty,
+                CustomArtFile = normalizedArt,
+                CustomArtSha256 = artSha256,
+                VisualTarget = "HeroPortrait",
+                IsPatchOverride = true,
+                IsCustomBorrowShell = false,
+                HeroPortraitHero = hero,
+                HeroPortraitScale = hp.Scale,
+                HeroPortraitOffsetX = hp.OffsetX,
+                HeroPortraitOffsetY = hp.OffsetY,
+                HeroPortraitHideAnimatedSpine = hp.HideAnimatedSpine
+            };
+        }
     }
 
     /// <summary>
@@ -444,10 +479,12 @@ public static class ModLoader
             cards = pkg.Cards.OrderBy(c => c.CustomId, StringComparer.OrdinalIgnoreCase).ToList(),
             patches = pkg.Patches.OrderBy(p => p.TargetTemplateId, StringComparer.OrdinalIgnoreCase).ToList(),
             events = pkg.Events.OrderBy(e => e.EventId, StringComparer.OrdinalIgnoreCase).ToList(),
+            replacementSets = pkg.ReplacementSets.OrderBy(r => r.SetId, StringComparer.OrdinalIgnoreCase).ToList(),
             monsters = pkg.Monsters.OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList(),
             modes = pkg.Modes.OrderBy(m => m.ModeId, StringComparer.OrdinalIgnoreCase).ToList(),
             customMutators = pkg.CustomMutators.OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList(),
             mechanics = pkg.Mechanics.OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList(),
+            heroPortraits = pkg.HeroPortraits.OrderBy(h => h.Hero, StringComparer.OrdinalIgnoreCase).ToList(),
             assets = pkg.AssetsByLogicalPath
                 .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(kv => new { path = kv.Key, sha256 = kv.Value.Sha256, bytes = kv.Value.Bytes, contentType = kv.Value.ContentType })
@@ -458,6 +495,59 @@ public static class ModLoader
         string canonicalJson = JsonSerializer.Serialize(canonicalPayload, ModJsonOptions);
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonicalJson));
         return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static void LoadHeroPortraits(ModPackage pkg, string fullDir, List<ModValidationIssue> issues)
+    {
+        if (pkg.Manifest.HeroPortraits is { Count: > 0 })
+        {
+            foreach (var hp in pkg.Manifest.HeroPortraits)
+            {
+                if (hp != null) pkg.HeroPortraits.Add(hp);
+            }
+        }
+
+        string target = ResolveContentTarget(fullDir, pkg.Manifest.ContentRoots.HeroPortraits, "hero_portraits.json");
+        if (File.Exists(target))
+        {
+            try
+            {
+                string raw = File.ReadAllText(target, Encoding.UTF8);
+                using var doc = JsonDocument.Parse(raw, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Array)
+                {
+                    var items = JsonSerializer.Deserialize<List<HeroPortraitOverride>>(raw, ModJsonOptions);
+                    if (items != null) pkg.HeroPortraits.AddRange(items.Where(x => x != null));
+                }
+                else if (root.ValueKind == JsonValueKind.Object)
+                {
+                    if (root.TryGetProperty("heroPortraits", out var arrEl) && arrEl.ValueKind == JsonValueKind.Array)
+                    {
+                        var items = JsonSerializer.Deserialize<List<HeroPortraitOverride>>(arrEl.GetRawText(), ModJsonOptions);
+                        if (items != null) pkg.HeroPortraits.AddRange(items.Where(x => x != null));
+                    }
+                    else if (root.TryGetProperty("hero", out _))
+                    {
+                        var single = JsonSerializer.Deserialize<HeroPortraitOverride>(raw, ModJsonOptions);
+                        if (single != null) pkg.HeroPortraits.Add(single);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    pkg.Manifest.Id,
+                    "HERO_PORTRAIT_JSON_ERROR",
+                    $"解析英雄立绘配置 '{Path.GetFileName(target)}' 失败：{ex.Message}",
+                    GateId: 1));
+            }
+        }
+        else if (Directory.Exists(target))
+        {
+            LoadJsonEntries(pkg, target, pkg.HeroPortraits, "HERO_PORTRAIT_JSON_ERROR", "heroPortraits", issues);
+        }
     }
 
     private static void ScanAssets(ModPackage pkg, List<ModValidationIssue> issues)
@@ -703,6 +793,45 @@ public static class ModLoader
     /// <summary>
     /// P0-22：从 modes 目录解析所有自定义肉鸽突变词条（兼容 { "mutators": [...] } 与数组/单对象形式，完整映射 custom_mutators.json）。
     /// </summary>
+    private static void LoadReplacementSets(ModPackage pkg, string eventsTargetPathOrDir, List<ModValidationIssue> issues)
+    {
+        if (string.IsNullOrWhiteSpace(eventsTargetPathOrDir)) return;
+        var files = new List<string>();
+        if (File.Exists(eventsTargetPathOrDir))
+            files.Add(eventsTargetPathOrDir);
+        else if (Directory.Exists(eventsTargetPathOrDir))
+            files.AddRange(Directory.EnumerateFiles(eventsTargetPathOrDir, "*.json", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
+
+        for (int i = 0; i < files.Count; i++)
+        {
+            string file = files[i];
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(file));
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) continue;
+                if (doc.RootElement.TryGetProperty("replacementSets", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var elem in arr.EnumerateArray())
+                    {
+                        var item = elem.Deserialize<CustomReplacementSetDefinition>(ModJsonOptions);
+                        if (item != null && !string.IsNullOrWhiteSpace(item.SetId))
+                            pkg.ReplacementSets.Add(item);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    pkg.Manifest.Id,
+                    "REPLACEMENT_SET_JSON_ERROR",
+                    $"解析替换遭遇集文件 {Path.GetFileName(file)} 失败：{ex.Message}",
+                    Path.GetFileName(file),
+                    GateId: 1));
+            }
+        }
+    }
+
     private static void LoadCustomMutators(ModPackage pkg, string modesTargetPathOrDir, List<ModValidationIssue> issues)
     {
         bool isSingleFile = File.Exists(modesTargetPathOrDir);

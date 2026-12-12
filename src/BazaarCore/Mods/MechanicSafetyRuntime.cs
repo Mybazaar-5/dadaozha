@@ -140,7 +140,29 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
         public required CardMechanicAttachment Attachment { get; init; }
         public required MechanicDefinition Definition { get; init; }
         public Dictionary<string, int> HookTriggerCounts { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> HookLastTriggerTimeMs { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
+
+    /// <summary>官方 6 档触发优先级排序键（与 CombatSimulator.GetAbilityPriorityRank 1:1 对齐）。</summary>
+    public static int GetHookPriorityRank(string? priority) => priority switch
+    {
+        "Immediate" => 0,
+        "Highest" => 1,
+        "High" => 2,
+        "Medium" or null or "" => 3,
+        "Low" => 4,
+        "Lowest" => 5,
+        _ => priority.Trim().ToLowerInvariant() switch
+        {
+            "immediate" => 0,
+            "highest" => 1,
+            "high" => 2,
+            "medium" => 3,
+            "low" => 4,
+            "lowest" => 5,
+            _ => 3
+        }
+    };
 
     private readonly PlayerState _p1;
     private readonly PlayerState _p2;
@@ -422,68 +444,90 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
         _currentChainDepth++;
         try
         {
-            // 1. 声明式沙盒机制（按绑定顺序确定性执行）
+            // 1. 声明式沙盒机制（按官方 6 档 Priority 稳定排序执行，同优先级保持原绑定/声明序）
+            var pendingHooks = new List<(RegisteredCardMechanic Binding, MechanicHookDefinition HookDef, int HookIndex, int Rank, int Seq)>();
+            int seq = 0;
             for (int i = 0; i < _bindings.Count; i++)
             {
                 var binding = _bindings[i];
-                string mechId = binding.Definition.Id;
-                if (IsBreakerTripped(mechId, binding.Card)) continue;
-
+                if (IsBreakerTripped(binding.Definition.Id, binding.Card)) continue;
                 var hooks = binding.Definition.Hooks;
                 for (int h = 0; h < hooks.Count; h++)
                 {
                     var hookDef = hooks[h];
                     if (!string.Equals(hookDef.Hook, pipeEvent.HookName, StringComparison.OrdinalIgnoreCase))
                         continue;
-                    if (!MatchesHookScopeAndFilter(binding, hookDef, pipeEvent))
-                        continue;
+                    pendingHooks.Add((binding, hookDef, h, GetHookPriorityRank(hookDef.Priority), seq++));
+                }
+            }
+            if (pendingHooks.Count > 1)
+            {
+                pendingHooks.Sort((a, b) =>
+                {
+                    int cmp = a.Rank.CompareTo(b.Rank);
+                    return cmp != 0 ? cmp : a.Seq.CompareTo(b.Seq);
+                });
+            }
 
-                    string hookKey = hookDef.Id ?? $"{hookDef.Hook}#{h}";
-                    int fired = binding.HookTriggerCounts.GetValueOrDefault(hookKey, 0);
-                    if (hookDef.MaxTriggersPerCombat.HasValue && fired >= Math.Max(0, hookDef.MaxTriggersPerCombat.Value))
-                        continue;
+            int nowMs = TimeMs;
+            for (int pIdx = 0; pIdx < pendingHooks.Count; pIdx++)
+            {
+                var (binding, hookDef, h, _, _) = pendingHooks[pIdx];
+                string mechId = binding.Definition.Id;
+                if (IsBreakerTripped(mechId, binding.Card)) continue;
+                if (!MatchesHookScopeAndFilter(binding, hookDef, pipeEvent))
+                    continue;
 
-                    binding.HookTriggerCounts[hookKey] = fired + 1;
-                    int prevSteps = _currentHookStepsUsed;
-                    bool prevAbort = _abortCurrentHook;
-                    string? prevChainMech = _activeChainMechanicId;
-                    CardInstance? prevChainCard = _activeChainCard;
-                    _currentHookStepsUsed = 0;
-                    _abortCurrentHook = false;
-                    _activeChainMechanicId = mechId;
-                    _activeChainCard = binding.Card;
-                    try
-                    {
-                        MechanicSandboxInterpreter.ExecuteSteps(
-                            hookDef.Steps,
-                            binding.Definition,
-                            binding.Attachment,
-                            binding.Card,
-                            binding.OwnerPlayer,
-                            binding.OpponentPlayer,
-                            pipeEvent,
-                            this,
-                            depth: 0);
-                        EnforceCombatInvariants();
-                    }
-                    catch (Exception ex)
-                    {
-                        RecordFault(
-                            mechId,
-                            binding.Card,
-                            pipeEvent.HookName,
-                            "SANDBOX_EXCEPTION",
-                            $"声明式机制 '{mechId}' 在钩子 '{pipeEvent.HookName}' 抛出异常：{ex.GetType().Name}: {ex.Message}",
-                            tripImmediately: true);
-                        EnforceCombatInvariants();
-                    }
-                    finally
-                    {
-                        _currentHookStepsUsed = prevSteps;
-                        _abortCurrentHook = prevAbort;
-                        _activeChainMechanicId = prevChainMech;
-                        _activeChainCard = prevChainCard;
-                    }
+                string hookKey = hookDef.Id ?? $"{hookDef.Hook}#{h}";
+                int fired = binding.HookTriggerCounts.GetValueOrDefault(hookKey, 0);
+                if (hookDef.MaxTriggersPerCombat.HasValue && fired >= Math.Max(0, hookDef.MaxTriggersPerCombat.Value))
+                    continue;
+                if (hookDef.InternalCooldownMs is > 0
+                    && binding.HookLastTriggerTimeMs.TryGetValue(hookKey, out int lastMs)
+                    && nowMs - lastMs < hookDef.InternalCooldownMs.Value)
+                    continue;
+
+                binding.HookTriggerCounts[hookKey] = fired + 1;
+                binding.HookLastTriggerTimeMs[hookKey] = nowMs;
+                int prevSteps = _currentHookStepsUsed;
+                bool prevAbort = _abortCurrentHook;
+                string? prevChainMech = _activeChainMechanicId;
+                CardInstance? prevChainCard = _activeChainCard;
+                _currentHookStepsUsed = 0;
+                _abortCurrentHook = false;
+                _activeChainMechanicId = mechId;
+                _activeChainCard = binding.Card;
+                try
+                {
+                    MechanicSandboxInterpreter.ExecuteSteps(
+                        hookDef.Steps,
+                        binding.Definition,
+                        binding.Attachment,
+                        binding.Card,
+                        binding.OwnerPlayer,
+                        binding.OpponentPlayer,
+                        pipeEvent,
+                        this,
+                        depth: 0);
+                    EnforceCombatInvariants();
+                }
+                catch (Exception ex)
+                {
+                    RecordFault(
+                        mechId,
+                        binding.Card,
+                        pipeEvent.HookName,
+                        "SANDBOX_EXCEPTION",
+                        $"声明式机制 '{mechId}' 在钩子 '{pipeEvent.HookName}' 抛出异常：{ex.GetType().Name}: {ex.Message}",
+                        tripImmediately: true);
+                    EnforceCombatInvariants();
+                }
+                finally
+                {
+                    _currentHookStepsUsed = prevSteps;
+                    _abortCurrentHook = prevAbort;
+                    _activeChainMechanicId = prevChainMech;
+                    _activeChainCard = prevChainCard;
                 }
             }
 
@@ -1082,6 +1126,16 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
             {
                 var rightMost = ownerPlayer.Hand.Cards.Where(c => incDis || (!c.IsDisabled && !c.IsDestroyed)).OrderByDescending(c => c.StartSlot).FirstOrDefault();
                 if (rightMost != null) candidates.Add(rightMost);
+                break;
+            }
+            case "longestcooldownally":
+            {
+                var longest = ownerPlayer.Hand.Cards
+                    .Where(c => (incDis || (!c.IsDisabled && !c.IsDestroyed)) && c.HasActiveCooldown)
+                    .OrderByDescending(c => c.GetAttribute("Cooldown"))
+                    .ThenBy(c => c.StartSlot)
+                    .FirstOrDefault();
+                if (longest != null) candidates.Add(longest);
                 break;
             }
             case "randomallies":

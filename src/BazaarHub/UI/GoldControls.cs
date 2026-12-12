@@ -1778,9 +1778,18 @@ public sealed class GoldToggleChip : Control
         }
     }
 
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        base.OnEnabledChanged(e);
+        if (!Enabled) _hovered = false;
+        Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+        Invalidate();
+    }
+
     protected override void OnMouseEnter(EventArgs e)
     {
         base.OnMouseEnter(e);
+        if (!Enabled) return;
         _hovered = true;
         Invalidate();
     }
@@ -1815,12 +1824,17 @@ public sealed class GoldToggleChip : Control
         float r = HubTheme.ScaleF(this, 8);
         using GraphicsPath path = HubTheme.CreateRoundedRectPath(rect, r);
 
-        Color fill = _checked
-            ? (_hovered ? HubTheme.GoldTintHover : HubTheme.GoldTintBg)
-            : (_hovered ? HubTheme.Surface3 : HubTheme.BgInput);
-        Color border = _checked
-            ? (_hovered ? HubTheme.GoldLight : HubTheme.GoldBorderSoft)
-            : (_hovered ? HubTheme.BorderHover : HubTheme.BorderSubtle);
+        bool enabled = Enabled;
+        Color fill = !enabled
+            ? Color.FromArgb(140, HubTheme.BgInput)
+            : (_checked
+                ? (_hovered ? HubTheme.GoldTintHover : HubTheme.GoldTintBg)
+                : (_hovered ? HubTheme.Surface3 : HubTheme.BgInput));
+        Color border = !enabled
+            ? Color.FromArgb(95, HubTheme.BorderSubtle)
+            : (_checked
+                ? (_hovered ? HubTheme.GoldLight : HubTheme.GoldBorderSoft)
+                : (_hovered ? HubTheme.BorderHover : HubTheme.BorderSubtle));
 
         using (var fb = new SolidBrush(fill)) g.FillPath(fb, path);
         using (var bp = new Pen(border, 1f)) g.DrawPath(bp, path);
@@ -1832,7 +1846,12 @@ public sealed class GoldToggleChip : Control
         RectangleF boxRect = new(boxX, boxY, boxSz, boxSz);
         using GraphicsPath boxPath = HubTheme.CreateRoundedRectPath(boxRect, HubTheme.ScaleF(this, 4));
 
-        if (_checked)
+        if (!enabled)
+        {
+            using var ub = new Pen(Color.FromArgb(110, HubTheme.TextMuted), 1.1f);
+            g.DrawPath(ub, boxPath);
+        }
+        else if (_checked)
         {
             using var gb = new SolidBrush(HubTheme.Gold);
             g.FillPath(gb, boxPath);
@@ -1846,12 +1865,15 @@ public sealed class GoldToggleChip : Control
 
         int textX = boxX + boxSz + HubTheme.Scale(this, 7);
         Rectangle textRect = new(textX, 0, Math.Max(10, Width - textX - HubTheme.Scale(this, 6)), Height);
+        Color textColor = !enabled
+            ? HubTheme.TextMuted
+            : (_checked ? HubTheme.GoldLight : HubTheme.TextSecondary);
         TextRenderer.DrawText(
             g,
             Text,
             Font,
             textRect,
-            _checked ? HubTheme.GoldLight : HubTheme.TextSecondary,
+            textColor,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
     }
 }

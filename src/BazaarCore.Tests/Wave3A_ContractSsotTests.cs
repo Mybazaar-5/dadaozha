@@ -213,7 +213,7 @@ public sealed class Wave3A_ContractSsotTests
             GetSchemaDefEnumValues(defs, "CardTierEnum"));
 
         Assert.Equal(
-            new HashSet<string> { "ItemArt", "SkillIcon", "EncounterPortrait" },
+            new HashSet<string> { "ItemArt", "SkillIcon", "EncounterPortrait", "HeroPortrait" },
             GetSchemaDefEnumValues(defs, "VisualTargetEnum"));
 
         Assert.Equal(
@@ -253,7 +253,7 @@ public sealed class Wave3A_ContractSsotTests
         Assert.Equal(new HashSet<string> { "EventEncounter", "PedestalEncounter", "EncounterStep", "CombatEncounter" }, eventTypes);
 
         var visualTargets = root.GetProperty("visualTargets").EnumerateArray().Select(e => e.GetProperty("id").GetString()!).ToHashSet(StringComparer.Ordinal);
-        Assert.Equal(new HashSet<string> { "ItemArt", "SkillIcon", "EncounterPortrait" }, visualTargets);
+        Assert.Equal(new HashSet<string> { "ItemArt", "SkillIcon", "EncounterPortrait", "HeroPortrait" }, visualTargets);
 
         // 4. standardPrices 与 StandardPricesSettings 5 阶 × 4 类型（含 Skill Bronze sell=2）逐项一致
         var expectedPrices = new StandardPricesSettings();

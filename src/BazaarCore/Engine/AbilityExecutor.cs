@@ -1017,12 +1017,12 @@ public static class AbilityExecutor
                         if (Math.Abs(curRage - prevRage) > 1e-6)
                             DispatchDetailed(ctx, "TTriggerOnPlayerAttributeChanged", ctx.SelfPlayer, sourceCard, null, target, "Rage", prevRage, curRage);
 
-                        int rageMax = Math.Max(1, (int)Math.Round(target.GetAttribute("RageMax")));
+                        int rageMax = SafeMath.ToSafeInt(target.GetAttribute("RageMax"), 1, SafeMath.DefaultCombatMax);
                         if (target.Rage >= rageMax && !target.IsEnraged)
                         {
                             double beforeZeroRage = target.GetAttribute("Rage");
                             target.Rage = 0;
-                            target.EnragedRemainingMs = Math.Max(1000, (int)Math.Round(target.GetAttribute("EnragedDurationMax")));
+                            target.EnragedRemainingMs = SafeMath.ToSafeInt(target.GetAttribute("EnragedDurationMax"), 1000, SafeMath.DefaultCombatMax);
                             target.CombatAdd["Enraged"] = 1.0;
                             target.CombatAdd["EnragedDuration"] = target.EnragedRemainingMs;
                             if (Math.Abs(beforeZeroRage) > 1e-6)
@@ -1102,7 +1102,7 @@ public static class AbilityExecutor
                         double prevTempo = target.GetAttribute("Tempo");
                         target.ModifyAttribute("Tempo", "Add", amount);
                         double curTempo = target.GetAttribute("Tempo");
-                        int gained = (int)Math.Round(curTempo - prevTempo);
+                        int gained = SafeMath.ToSafeInt(curTempo - prevTempo, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax);
                         if (gained > 0)
                         {
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
@@ -1132,7 +1132,7 @@ public static class AbilityExecutor
                         double prevTempo = target.GetAttribute("Tempo");
                         target.ModifyAttribute("Tempo", "Subtract", amount);
                         double curTempo = target.GetAttribute("Tempo");
-                        int removed = Math.Max(0, (int)Math.Round(prevTempo - curTempo));
+                        int removed = SafeMath.ToSafeInt(prevTempo - curTempo, 0, SafeMath.DefaultCombatMax);
                         if (removed > 0)
                         {
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
@@ -1466,15 +1466,15 @@ public static class AbilityExecutor
                             int ammoMax = card.EffectiveAmmoMax;
                             int nextAmmo;
                             if (string.Equals(effectiveOp, "Multiply", StringComparison.OrdinalIgnoreCase))
-                                nextAmmo = (int)Math.Round(curAmmo * val);
+                                nextAmmo = SafeMath.ToSafeInt(curAmmo * val, 0, SafeMath.DefaultCombatMax);
                             else if (string.Equals(effectiveOp, "AdditiveMultiply", StringComparison.OrdinalIgnoreCase))
-                                nextAmmo = (int)Math.Round(curAmmo * (1.0 + val));
+                                nextAmmo = SafeMath.ToSafeInt(curAmmo * (1.0 + val), 0, SafeMath.DefaultCombatMax);
                             else if (string.Equals(effectiveOp, "Subtract", StringComparison.OrdinalIgnoreCase))
-                                nextAmmo = curAmmo - (int)Math.Round(val);
+                                nextAmmo = SafeMath.SaturatingAddInt(curAmmo, -SafeMath.ToSafeInt(val, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax), 0, SafeMath.DefaultCombatMax);
                             else if (string.Equals(effectiveOp, "Set", StringComparison.OrdinalIgnoreCase))
-                                nextAmmo = (int)Math.Round(val);
+                                nextAmmo = SafeMath.ToSafeInt(val, 0, SafeMath.DefaultCombatMax);
                             else
-                                nextAmmo = curAmmo + (int)Math.Round(val);
+                                nextAmmo = SafeMath.SaturatingAddInt(curAmmo, SafeMath.ToSafeInt(val, -SafeMath.DefaultCombatMax, SafeMath.DefaultCombatMax), 0, SafeMath.DefaultCombatMax);
                             card.CurrentAmmo = Math.Clamp(nextAmmo, 0, ammoMax);
                         }
                         else if (string.Equals(effectiveOp, "Multiply", StringComparison.OrdinalIgnoreCase)
@@ -1698,7 +1698,8 @@ public static class AbilityExecutor
                     {
                         int prevAmmo = card.CurrentAmmo;
                         int ammoMax = card.EffectiveAmmoMax;
-                        card.CurrentAmmo = Math.Clamp(SafeMath.SaturatingAddInt(prevAmmo, amt, 0, Math.Max(0, ammoMax)), 0, ammoMax);
+                        int extraReload = ctx.OnConsumeExtraReloadAmount?.Invoke(card) ?? 0;
+                        card.CurrentAmmo = Math.Clamp(SafeMath.SaturatingAddInt(prevAmmo, amt + extraReload, 0, Math.Max(0, ammoMax)), 0, ammoMax);
                         int curAmmo = card.CurrentAmmo;
                         var cardOwner = TargetResolver.FindOwner(card, ctx);
                         if (curAmmo > prevAmmo)
@@ -1768,12 +1769,13 @@ public static class AbilityExecutor
                     // 官服语义（如 Tractor Beam：Destroy the next item to the right）：
                     // 当 Target 为 TTargetCardPositional + AllRightCards/AllLeftCards 且未显式指定 TargetCount 时，
                     // 顺序扫描同方向未摧毁目标，每次触发仅摧毁紧邻的 1 件有效目标（避免一次清空整排右侧/左侧物品）。
+                    string? effectiveDirMode = TargetResolver.NormalizeDirectionalMode(action.Target?.TargetMode, sourceCard);
                     bool stopAfterFirstDirectional = !targetCount.HasValue
                         && string.Equals(action.Target?.Type, "TTargetCardPositional", StringComparison.Ordinal)
-                        && (string.Equals(action.Target?.TargetMode, "AllRightCards", StringComparison.Ordinal)
-                            || string.Equals(action.Target?.TargetMode, "AllLeftCards", StringComparison.Ordinal));
+                        && (string.Equals(effectiveDirMode, "AllRightCards", StringComparison.Ordinal)
+                            || string.Equals(effectiveDirMode, "AllLeftCards", StringComparison.Ordinal));
                     var disableTargets = ResolveActionTargets(action.Target, ctx, targetCount);
-                    if (stopAfterFirstDirectional && string.Equals(action.Target?.TargetMode, "AllLeftCards", StringComparison.Ordinal))
+                    if (stopAfterFirstDirectional && string.Equals(effectiveDirMode, "AllLeftCards", StringComparison.Ordinal))
                         disableTargets.Reverse();
                     foreach (var rawCard in disableTargets)
                     {
@@ -1904,7 +1906,7 @@ public static class AbilityExecutor
                             continue;
                         }
                         var cardOwner = TargetResolver.FindOwner(card, ctx);
-                        int maxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.HardMaxEnchantmentSlots);
+                        int maxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.UnlimitedEnchantmentSlots);
                         string? prevEnch = card.Enchantment;
                         int prevCount = card.NonTinyEnchantmentCount;
                         card.ApplyEnchantmentWithSlotLimit(action.Enchantment, durationTarget, preventOverride, maxSlots);
@@ -1954,7 +1956,7 @@ public static class AbilityExecutor
                     foreach (var card in targets)
                     {
                         var cardOwner = TargetResolver.FindOwner(card, ctx);
-                        int maxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.HardMaxEnchantmentSlots);
+                        int maxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.UnlimitedEnchantmentSlots);
                         if (preventOverride && card.NonTinyEnchantmentCount >= maxSlots)
                             continue;
 
@@ -1987,6 +1989,8 @@ public static class AbilityExecutor
                                 .ToList();
                             if (nonSame.Count > 0)
                                 eligible = nonSame;
+                            else if (maxSlots >= CardInstance.UnlimitedEnchantmentSlots)
+                                continue; // 完全体多重附魔：已集齐该卡全部合法附魔，静默跳过防死循环
                         }
 
                         double totalW = eligible.Sum(e => Math.Max(0, e.Weight));
@@ -2011,7 +2015,7 @@ public static class AbilityExecutor
 
                         string? prevEnch = card.Enchantment;
                         int prevCount = card.NonTinyEnchantmentCount;
-                        card.ApplyEnchantmentWithSlotLimit(picked, durationTarget, preventOverride, maxSlots);
+                        card.ApplyEnchantmentWithSlotLimit(picked, durationTarget, preventOverride, maxSlots, replaceCombatSlot: durationTarget == DurationTarget.Combat);
                         if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal) || card.NonTinyEnchantmentCount != prevCount)
                         {
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
@@ -2161,16 +2165,26 @@ public static class AbilityExecutor
                                 ctx.IsFusionUpgrade = prevIsFusionUpgrade;
                             }
 
-                            var (srcEnch, srcLayer) = sourceCard.GetEffectiveEnchantmentLayer();
-                            if (inheritEnchantment
-                                && !string.IsNullOrEmpty(srcEnch)
-                                && string.IsNullOrEmpty(card.Enchantment)
-                                && card.Template.Enchantments != null
-                                && card.Template.Enchantments.ContainsKey(srcEnch))
+                            if (inheritEnchantment && card.Template.Enchantments != null)
                             {
-                                var inheritDur = CardInstance.ShorterDuration(srcLayer, upgradeDuration);
-                                card.ApplyEnchantment(srcEnch, inheritDur, preventOverride: false);
-                                if (!string.IsNullOrEmpty(card.Enchantment))
+                                int inheritMaxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.UnlimitedEnchantmentSlots);
+                                var srcLayers = sourceCard.GetEffectiveEnchantmentLayers();
+                                bool anyInherited = false;
+                                // 倒序施加使源卡槽位 0 主附魔最终置顶
+                                for (int li = srcLayers.Count - 1; li >= 0; li--)
+                                {
+                                    var (srcEnch, srcLayer) = srcLayers[li];
+                                    if (string.IsNullOrEmpty(srcEnch) || !card.Template.Enchantments.ContainsKey(srcEnch))
+                                        continue;
+                                    if (inheritMaxSlots <= 1 && !string.IsNullOrEmpty(card.Enchantment))
+                                        continue;
+                                    if (card.HasEnchantment(srcEnch))
+                                        continue;
+                                    var inheritDur = CardInstance.ShorterDuration(srcLayer, upgradeDuration);
+                                    card.ApplyEnchantmentWithSlotLimit(srcEnch, inheritDur, preventOverride: false, maxSlots: inheritMaxSlots);
+                                    anyInherited = true;
+                                }
+                                if (anyInherited && !string.IsNullOrEmpty(card.Enchantment))
                                 {
                                     ctx.EmitCombatEvent?.Invoke(new CombatEvent
                                     {
@@ -3763,7 +3777,7 @@ public static class AbilityExecutor
         // D1-P2-07：孤立无回调路径（Slow/Freeze）与 CombatSimulator 保持一致，对 Flying 卡牌时长减半
         bool isFlying = effectiveCard.IsFlying || effectiveCard.GetAttribute("Flying") > 0 || effectiveCard.HasTag("Flying");
         double flyingMult = isFlying ? 0.5 : 1.0;
-        int actual = Math.Max(0, (int)Math.Round(ms * (1.0 - pctRed / 100.0) * flyingMult));
+        int actual = SafeMath.ToSafeInt(ms * (1.0 - pctRed / 100.0) * flyingMult, 0, SafeMath.DefaultCombatMax);
         if (actual > 0)
         {
             int prev = getMs(effectiveCard);

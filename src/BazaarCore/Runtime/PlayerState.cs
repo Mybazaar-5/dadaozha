@@ -138,6 +138,9 @@ public sealed class PlayerState
 
     /// <summary>该玩家允许的单件物品最大非 Tiny 附魔槽数（默认 1，万物附魔/棱彩军械库最高 3）。</summary>
     public int MaxEnchantmentSlots { get; set; } = 1;
+
+    /// <summary>Phase 1A/1B 局级确定性元数据覆写表（RandomTags / RandomSize / AllMini）。</summary>
+    public RunMetadataOverrides? MetadataOverrides { get; set; }
     public int Wins { get; set; }
     public int Losses { get; set; }
     public bool IsEliminated { get; set; }

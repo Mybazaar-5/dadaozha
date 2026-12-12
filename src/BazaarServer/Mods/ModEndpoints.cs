@@ -1,3 +1,4 @@
+using BazaarCore.Mods;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -51,6 +52,7 @@ public static class ModEndpoints
             var statuses = modHost.GetAllModStatuses();
             var customCards = new List<object>();
             var customEvents = new List<object>();
+            var heroPortraits = new List<object>();
             foreach (var pkg in modHost.Registry.LoadedPackages)
             {
                 foreach (var c in pkg.Cards)
@@ -82,6 +84,25 @@ public static class ModEndpoints
                         heroes = e.Heroes,
                     });
                 }
+                foreach (var hp in pkg.HeroPortraits)
+                {
+                    if (string.IsNullOrWhiteSpace(hp.Hero)) continue;
+                    string bKey = $"hero_portrait:{hp.Hero.Trim()}";
+                    pkg.VisualBindingsByCustomId.TryGetValue(bKey, out var vb);
+                    heroPortraits.Add(new
+                    {
+                        modId = pkg.Manifest.Id,
+                        hero = hp.Hero.Trim(),
+                        bindingKey = bKey,
+                        customArtFile = hp.CustomArtFile,
+                        scale = hp.Scale,
+                        offsetX = hp.OffsetX,
+                        offsetY = hp.OffsetY,
+                        hideAnimatedSpine = hp.HideAnimatedSpine,
+                        sha256 = vb?.CustomArtSha256,
+                        url = !string.IsNullOrWhiteSpace(vb?.CustomArtSha256) ? $"/api/mods/assets/{vb.CustomArtSha256}" : null,
+                    });
+                }
             }
 
             return Results.Json(new
@@ -98,6 +119,7 @@ public static class ModEndpoints
                 visualBindings = modHost.VisualBindingsByCustomId,
                 customCards,
                 customEvents,
+                heroPortraits,
                 customMutators = modHost.ModCustomMutators,
                 assets = clientManifest.Assets.Select(a => new
                 {
@@ -136,7 +158,9 @@ public static class ModEndpoints
                 enabled,
                 loaded,
                 packageHash = pkg.PackageHash,
+                isVisualOnly = pkg.IsVisualOnly,
                 manifest = pkg.Manifest,
+                heroPortraits = pkg.HeroPortraits,
                 localization = pkg.LocalizationOverlay,
                 visualBindings = pkg.VisualBindingsByCustomId,
                 cards = pkg.Cards.Select(c => new
@@ -471,6 +495,18 @@ public static class ModEndpoints
             ? BazaarCore.Models.HextechAugmentCatalog.ComputeMaxEnchantmentSlots(run.CustomRules, run.ActiveHextechIds)
             : 1;
         var extraEnchantments = BuildMultiEnchantmentSideband(run, maxEnchantmentSlots);
+        var templateCatalog = modHost.GetVisualCatalogForRun(run);
+        var heroPortraitBindings = new Dictionary<string, CustomCardVisualBinding>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in templateCatalog)
+        {
+            if (kv.Key.StartsWith("hero_portrait:", StringComparison.OrdinalIgnoreCase))
+            {
+                string heroKey = !string.IsNullOrWhiteSpace(kv.Value.HeroPortraitHero)
+                    ? kv.Value.HeroPortraitHero!
+                    : kv.Key["hero_portrait:".Length..];
+                heroPortraitBindings[heroKey] = kv.Value;
+            }
+        }
         return Results.Json(new
         {
             ok = true,
@@ -479,7 +515,8 @@ public static class ModEndpoints
             modSetHash = resolvedModHash,
             bindingCount = bindings.Count,
             bindings,
-            templateCatalog = modHost.GetVisualCatalogForRun(run),
+            templateCatalog,
+            heroPortraits = heroPortraitBindings,
             maxEnchantmentSlots,
             extraEnchantments,
         }, JsonOpts);
@@ -537,27 +574,36 @@ public static class ModEndpoints
         List<string> All,
         List<string> AllZh,
         string TitlePrefixRich,
-        List<string> ExtraLinesZh);
+        List<string> ExtraLinesZh,
+        string CompactBadgeText,
+        bool IsCompactLayout);
 
-    private static readonly Dictionary<string, (string Zh, string Color)> EnchantmentDisplayMeta = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, (string Zh, string ShortChar, string Color, int SortRank)> EnchantmentDisplayMeta = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["Fiery"] = ("炽热", "#FF7A45"),
-        ["Toxic"] = ("剧毒", "#8CE86B"),
-        ["Shielded"] = ("护盾", "#F5D061"),
-        ["Restorative"] = ("恢复", "#6FE8B0"),
-        ["Heavy"] = ("沉重", "#B39DDB"),
-        ["Icy"] = ("冰霜", "#66D9FF"),
-        ["Turbo"] = ("疾速", "#6CE5E8"),
-        ["Deadly"] = ("致命", "#FF5C77"),
-        ["Radiant"] = ("圣光", "#FFF1A8"),
-        ["Obsidian"] = ("黑曜石", "#C792EA"),
-        ["Golden"] = ("黄金", "#FFD54F"),
-        ["Shiny"] = ("闪耀", "#80DEEA"),
-        ["Tiny"] = ("迷你", "#B0BEC5"),
+        // 固定优先级：核心机制 -> 控制/加速 -> 输出/续航 -> 经济/其他
+        ["Shiny"] = ("闪耀", "闪", "#80DEEA", 10),
+        ["Radiant"] = ("圣光", "圣", "#FFF1A8", 11),
+        ["Icy"] = ("冰霜", "冰", "#66D9FF", 20),
+        ["Heavy"] = ("沉重", "沉", "#B39DDB", 21),
+        ["Turbo"] = ("疾速", "疾", "#6CE5E8", 22),
+        ["Obsidian"] = ("黑曜石", "黑", "#C792EA", 30),
+        ["Fiery"] = ("炽热", "炽", "#FF7A45", 31),
+        ["Toxic"] = ("剧毒", "毒", "#8CE86B", 32),
+        ["Shielded"] = ("护盾", "盾", "#F5D061", 33),
+        ["Restorative"] = ("恢复", "复", "#6FE8B0", 34),
+        ["Mossy"] = ("苔藓", "苔", "#7FD87F", 35),
+        ["Deadly"] = ("致命", "致", "#FF5C77", 36),
+        ["Golden"] = ("黄金", "金", "#FFD54F", 40),
+        ["Tiny"] = ("迷你", "微", "#B0BEC5", 90),
     };
 
-    private static (string Zh, string Color) ResolveEnchantmentDisplay(string enchName)
-        => EnchantmentDisplayMeta.TryGetValue(enchName, out var meta) ? meta : (enchName, "#E0E6F0");
+    private static (string Zh, string ShortChar, string Color, int SortRank) ResolveEnchantmentDisplay(string enchName)
+    {
+        if (EnchantmentDisplayMeta.TryGetValue(enchName, out var meta))
+            return meta;
+        string shortChar = string.IsNullOrEmpty(enchName) ? "?" : enchName[..1];
+        return (enchName, shortChar, "#E0E6F0", 80);
+    }
 
     private static string BuildEnchantmentEffectSummaryZh(BazaarCore.Runtime.CardInstance core, string enchName)
     {
@@ -604,52 +650,108 @@ public static class ModEndpoints
         {
             var core = entry.CoreCard;
             if (core == null || entry.Type != BazaarGameShared.Domain.Core.Types.ECardType.Item) continue;
-            var allEnchs = core.GetAllEnchantments()
+            var rawEnchs = core.GetAllEnchantments()
                 .Where(e => !string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase))
                 .ToList();
-            if (allEnchs.Count == 0) continue;
+            if (rawEnchs.Count == 0) continue;
             // 仅在多附魔（>=2）或本局已突破附魔上限（maxEnchantmentSlots > 1 且玩家持有该卡）时下发槽位提示
             bool isPlayerOwned = entry.Owner == BazaarGameShared.Domain.Core.Types.ECombatantId.Player;
-            if (allEnchs.Count < 2 && !(maxEnchantmentSlots > 1 && isPlayerOwned))
+            if (rawEnchs.Count < 2 && !(maxEnchantmentSlots > 1 && isPlayerOwned))
                 continue;
+
+            // Phase 2（Section 5.2）：按固定优先级排序（Shiny/Radiant -> Icy/Heavy/Turbo -> 输出/续航 -> Golden），保留原始最旧项用于有限槽位提示
+            string oldestEnch = rawEnchs[^1];
+            var allEnchs = rawEnchs
+                .OrderBy(e => ResolveEnchantmentDisplay(e).SortRank)
+                .ThenBy(e => e, StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
             var allZh = new List<string>(allEnchs.Count);
             var prefixParts = new List<string>(allEnchs.Count);
+            var badgeParts = new List<string>(Math.Min(4, allEnchs.Count));
             for (int i = 0; i < allEnchs.Count; i++)
             {
-                var (zh, color) = ResolveEnchantmentDisplay(allEnchs[i]);
+                var (zh, shortChar, color, _) = ResolveEnchantmentDisplay(allEnchs[i]);
                 allZh.Add(zh);
                 prefixParts.Add($"<color={color}>{zh}</color>");
+                if (i < 4)
+                    badgeParts.Add($"<color={color}>{shortChar}</color>");
             }
 
-            string titlePrefixRich = allEnchs.Count >= 2
-                ? string.Join(" · ", prefixParts)
+            string compactBadgeText = allEnchs.Count >= 2
+                ? (allEnchs.Count <= 4
+                    ? string.Join("·", badgeParts)
+                    : $"{string.Join("·", badgeParts)}<color=#B8C4D4>+{allEnchs.Count - 4}</color>")
                 : string.Empty;
 
-            var extraLines = new List<string>(allEnchs.Count);
-            for (int i = 1; i < allEnchs.Count; i++)
+            // 1~3 个附魔单行显示；4+ 个附魔自动缩字号 <size=82%> 并每 4 个自动换行 + 附加数量提示
+            string titlePrefixRich;
+            if (allEnchs.Count < 2)
             {
-                var (zh, color) = ResolveEnchantmentDisplay(allEnchs[i]);
-                string desc = BuildEnchantmentEffectSummaryZh(core, allEnchs[i]);
-                extraLines.Add($"<color={color}>【额外附魔·{zh}】</color>{desc}");
+                titlePrefixRich = string.Empty;
+            }
+            else if (allEnchs.Count <= 3)
+            {
+                titlePrefixRich = string.Join(" · ", prefixParts);
+            }
+            else
+            {
+                var titleRows = new List<string>((allEnchs.Count + 3) / 4);
+                for (int start = 0; start < prefixParts.Count; start += 4)
+                {
+                    int take = Math.Min(4, prefixParts.Count - start);
+                    titleRows.Add(string.Join(" · ", prefixParts.GetRange(start, take)));
+                }
+                titlePrefixRich = $"<size=82%>{string.Join("\n", titleRows)}</size>\n<color=#B8C4D4><size=78%>（共 {allEnchs.Count} 附魔）</size></color>";
+            }
+
+            // 5+ 附魔启用紧凑正文排版，防止长 Tooltip 撑爆屏幕
+            bool isCompactLayout = allEnchs.Count >= 5;
+            var extraLines = new List<string>(allEnchs.Count + 2);
+            if (allEnchs.Count >= 2)
+            {
+                string header = $"<color=#9FB2C8>── 附魔效果（{allEnchs.Count}）──</color>";
+                extraLines.Add(isCompactLayout ? $"<size=86%>{header}</size>" : header);
+                // 原版 UI 已渲染主附魔（core.Enchantment），其余全部附魔统一在副段展示
+                string primaryEnch = core.Enchantment ?? string.Empty;
+                for (int i = 0; i < allEnchs.Count; i++)
+                {
+                    if (string.Equals(allEnchs[i], primaryEnch, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var (zh, _, color, _) = ResolveEnchantmentDisplay(allEnchs[i]);
+                    string desc = BuildEnchantmentEffectSummaryZh(core, allEnchs[i]);
+                    string line = $"<color={color}>【{zh}】</color>{desc}";
+                    extraLines.Add(isCompactLayout ? $"<size=88%>{line}</size>" : line);
+                }
             }
 
             if (isPlayerOwned && maxEnchantmentSlots > 1)
             {
-                if (allEnchs.Count < maxEnchantmentSlots)
+                if (maxEnchantmentSlots >= BazaarCore.Runtime.CardInstance.UnlimitedEnchantmentSlots)
+                {
+                    string hint = $"<color=#B8C4D4>无上限附魔共存（当前 {allEnchs.Count} 种，同种去重）</color>";
+                    extraLines.Add(isCompactLayout ? $"<size=84%>{hint}</size>" : hint);
+                }
+                else if (allEnchs.Count < maxEnchantmentSlots)
                 {
                     extraLines.Add($"<color=#B8C4D4>附魔槽 {allEnchs.Count}/{maxEnchantmentSlots}（可再追加 {maxEnchantmentSlots - allEnchs.Count} 层附魔）</color>");
                 }
                 else
                 {
-                    string oldestZh = allZh[^1];
+                    string oldestZh = ResolveEnchantmentDisplay(oldestEnch).Zh;
                     extraLines.Add($"<color=#F5C97B>附魔槽 {allEnchs.Count}/{maxEnchantmentSlots}（已满，再附魔将替换最旧「{oldestZh}」）</color>");
                 }
             }
 
             if (!string.IsNullOrEmpty(titlePrefixRich) || extraLines.Count > 0)
             {
-                result[entry.InstanceId] = new MultiEnchantmentSidebandDto(allEnchs, allZh, titlePrefixRich, extraLines);
+                result[entry.InstanceId] = new MultiEnchantmentSidebandDto(
+                    allEnchs,
+                    allZh,
+                    titlePrefixRich,
+                    extraLines,
+                    compactBadgeText,
+                    isCompactLayout);
             }
         }
         return result;

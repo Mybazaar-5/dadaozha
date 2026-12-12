@@ -28,4 +28,16 @@ public static class CardTagContract
     public static bool IsAttributeBackedStatePseudoTag(string? tag)
         => !string.IsNullOrWhiteSpace(tag)
            && string.Equals(tag.Trim(), "Tiny", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Layer 1 黑匣子异常计数挂点：校验并放行官方可见标签；若拦截到非法/属性伪标签则记一次 IllegalTagBlocked。
+    /// </summary>
+    public static bool TryAcceptVisibleTag(string? tag)
+    {
+        if (IsOfficialVisibleCardTag(tag))
+            return true;
+        if (!string.IsNullOrWhiteSpace(tag))
+            BazaarCore.Combat.CoreAnomalyCounters.RecordIllegalTagBlocked();
+        return false;
+    }
 }

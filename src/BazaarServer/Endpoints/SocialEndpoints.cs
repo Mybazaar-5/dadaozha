@@ -112,58 +112,22 @@ public sealed class SocialAndReplayService : ISocialAndReplaySink
             : $"lb_{modeKey}_{aid}_{submission.DayReached}_{submission.Score}";
         string rawSeasonOrDate = (submission.SeasonOrDateKey ?? "").Trim();
         int primaryBoardScore = Math.Max(0, submission.Score);
-        int primaryMetric = modeKey is "endless" or "endless_tower"
+        bool isEndlessModeKey = modeKey is "endless" or "endless_tower"
+            || modeKey.EndsWith("+endless", StringComparison.Ordinal)
+            || modeKey.EndsWith(":endless", StringComparison.Ordinal);
+        int primaryMetric = isEndlessModeKey
             ? submission.DayReached
             : submission.Victories;
         DateTime now = DateTime.UtcNow;
 
-        var boardKeys = new List<string>();
-        switch (modeKey)
-        {
-            case "endless":
-            case "endless_tower":
-                boardKeys.Add("endless:all");
-                boardKeys.Add($"endless:hero:{hero}");
-                break;
-            case "daily":
-            case "daily_challenge":
-                string dKey = (string.IsNullOrWhiteSpace(rawSeasonOrDate) || rawSeasonOrDate.Equals("all", StringComparison.OrdinalIgnoreCase))
-                    ? LeaderboardEndpoints.GetChinaTodayDateKey()
-                    : rawSeasonOrDate;
-                boardKeys.Add($"daily:{dKey}");
-                break;
-            case "boss_rush":
-                boardKeys.Add("boss_rush:all");
-                break;
-            case "mutator":
-            case "mutator_challenge":
-                boardKeys.Add("mutator:all");
-                break;
-            case "hextech":
-            case "hextech_augments":
-            case "hextechaugments":
-                boardKeys.Add("hextech:all");
-                break;
-            case "cross_hero":
-                boardKeys.Add("cross_hero:all");
-                break;
-            case "tournament":
-                string tSeason = (string.IsNullOrWhiteSpace(rawSeasonOrDate) ||
-                                  rawSeasonOrDate.Equals("all", StringComparison.OrdinalIgnoreCase) ||
-                                  rawSeasonOrDate.Equals("S1", StringComparison.OrdinalIgnoreCase))
-                    ? "s2"
-                    : rawSeasonOrDate.ToLowerInvariant();
-                boardKeys.Add($"tournament:{tSeason}");
-                break;
-            default:
-                string rSeason = (string.IsNullOrWhiteSpace(rawSeasonOrDate) ||
-                                  rawSeasonOrDate.Equals("all", StringComparison.OrdinalIgnoreCase) ||
-                                  rawSeasonOrDate.Equals("S1", StringComparison.OrdinalIgnoreCase))
-                    ? "2"
-                    : rawSeasonOrDate.ToLowerInvariant();
-                boardKeys.Add($"season:{rSeason}:ranked");
-                break;
-        }
+        // Phase 0 漏洞 #2/#4 根治：统一交由 GameModeCatalog 按 (Mode, IsEndless) 拆榜，严禁 EnhancedFun/ExtremeRoguelike/Custom 误落 season:2:ranked
+        var boardKeys = BazaarCore.Models.GameModeCatalog.ResolveLeaderboardWriteBoardKeys(
+            modeKey,
+            hero,
+            rawSeasonOrDate,
+            LeaderboardEndpoints.GetChinaTodayDateKey);
+        if (boardKeys.Count == 0)
+            return;
 
         foreach (string bk in boardKeys)
         {
@@ -290,7 +254,7 @@ public static class SocialEndpoints
         var raw = typeof(SocialEndpoints).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(SocialEndpoints).Assembly.GetName().Version?.ToString(3)
-            ?? "16.3";
+            ?? "16.4";
         int plusIdx = raw.IndexOf('+');
         return plusIdx > 0 ? raw[..plusIdx] : raw;
     }

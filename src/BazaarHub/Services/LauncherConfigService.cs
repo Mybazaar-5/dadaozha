@@ -47,6 +47,40 @@ public sealed class LauncherConfigService
     public static string GetPlayerNameFilePath(string gameDir) =>
         Path.Combine(gameDir, LauncherConstants.PlayerNameFileName);
 
+    public static string GetDoorstopConfigPath(string gameDir) =>
+        Path.Combine(gameDir, LauncherConstants.DoorstopConfigFileName);
+
+    /// <summary>
+    /// 读取游戏根目录 doorstop_config.ini 的 [General] enabled 开关（文件不存在时返回 null）。
+    /// </summary>
+    public static bool? ReadDoorstopEnabled(string gameDir)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir)) return null;
+        string doorstopPath = GetDoorstopConfigPath(gameDir);
+        if (!File.Exists(doorstopPath)) return null;
+        IniDocument doc = IniDocument.LoadOrEmpty(doorstopPath);
+        return doc.GetBool("General", "enabled", true);
+    }
+
+    /// <summary>
+    /// 原子更新游戏根目录 doorstop_config.ini 的 [General] enabled 开关（无损保留注释与 target_assembly 等配置）。
+    /// 文件不存在时返回 false（不凭空创建残缺文件）。
+    /// </summary>
+    public static bool SetDoorstopEnabled(string gameDir, bool enabled, Action<string>? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir)) return false;
+        string doorstopPath = GetDoorstopConfigPath(gameDir);
+        if (!File.Exists(doorstopPath)) return false;
+
+        IniDocument doc = IniDocument.LoadOrEmpty(doorstopPath);
+        doc.SetValue("General", "enabled", enabled ? "true" : "false");
+        doc.SaveAtomic(doorstopPath);
+        log?.Invoke(enabled
+            ? "[配置] 已恢复 doorstop_config.ini（enabled = true），重新启用 BepInEx 注入。"
+            : "[纯净官方] 已关闭 doorstop_config.ini（enabled = false），彻底断开 BepInEx 注入。");
+        return true;
+    }
+
     /// <summary>
     /// 加载启动器自身偏好设置；若旧偏好指向已不存在的外置预设模式则自动归一化至本地单机模式。
     /// </summary>
@@ -152,7 +186,8 @@ public sealed class LauncherConfigService
     }
 
     /// <summary>
-    /// 无损应用服务器模式、目标地址、玩家昵称及核心开关到配置文件与 player-name.txt。
+    /// 无损应用服务器模式、目标地址、玩家昵称及核心开关到配置文件与 player-name.txt，
+    /// 并同步原子更新游戏根目录 doorstop_config.ini（enabled=false/true）与 BepInEx 预加载器补丁状态。
     /// </summary>
     public LauncherConfigSnapshot ApplyServerAndPlayerSettings(
         string gameDir,
@@ -163,7 +198,8 @@ public sealed class LauncherConfigService
         bool? unlockEverything = null,
         bool? acceptServerMods = null,
         HubPresetConfig? preset = null,
-        string? localStandaloneBaseUrl = null)
+        string? localStandaloneBaseUrl = null,
+        Action<string>? log = null)
     {
         HubPresetConfig activePreset = preset ?? HubPresetRegistry.Current;
         string effectiveLocalBase = string.IsNullOrWhiteSpace(localStandaloneBaseUrl)
@@ -206,10 +242,11 @@ public sealed class LauncherConfigService
 
             case ServerMode.PureOfficial:
                 doc.SetValue("General", "Enabled", "false");
+                doc.SetValue("General", "BypassSteam", "false");
                 break;
         }
 
-        if (bypassSteam.HasValue)
+        if (mode != ServerMode.PureOfficial && bypassSteam.HasValue)
         {
             doc.SetValue("General", "BypassSteam", bypassSteam.Value ? "true" : "false");
         }
@@ -228,6 +265,20 @@ public sealed class LauncherConfigService
         }
 
         doc.SaveAtomic(cfgPath);
+
+        // 物理级同步 doorstop_config.ini 与 BepInEx 预加载器补丁：
+        // 纯净官方原版彻底断开 BepInEx 注入并移除预加载器；自建服模式自动恢复 enabled=true 并按既有逻辑补回预加载器。
+        if (mode == ServerMode.PureOfficial)
+        {
+            SetDoorstopEnabled(gameDir, enabled: false, log: log);
+            PerformanceTunerService.RemovePreloaderIfPresent(gameDir, log);
+        }
+        else
+        {
+            SetDoorstopEnabled(gameDir, enabled: true, log: log);
+            PerformanceTunerService.SyncPreloaderIfAvailable(gameDir, log);
+        }
+
         return ReadSnapshot(gameDir, activePreset);
     }
 

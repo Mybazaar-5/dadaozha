@@ -1,0 +1,940 @@
+{
+  "events": [
+    {
+      "eventId": "mirror-world:enc_mirror_entrance",
+      "eventType": "EventEncounter",
+      "baseVisualTemplateId": "001a960b-7ffb-4156-9fc1-1121eb93fb9e",
+      "startingTier": "Legendary",
+      "titleZh": "破碎镜廊入口",
+      "titleEn": "Shattered Mirror Corridor",
+      "descZh": "一面悬浮于现实裂隙中的巨型秘银魔镜。免费踏入镜中世界，选择银镜或暗镜路线并迎战终局 Boss「镜中之我」。",
+      "descEn": "A floating silver mirror portal. Enter the Mirror World for free and choose the Silver or Dark corridor.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_entrance.png",
+      "steps": [
+        {
+          "customId": "mirror-world:step_enter_silver",
+          "baseVisualTemplateId": "00729ddf-cef5-487e-9c8b-2ddea70ec3a6",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "踏入银镜回廊",
+          "titleEn": "Enter Silver Mirror Corridor",
+          "descZh": "切入银镜路线（偏进攻与极速构筑），随后经历碎影前哨、倒影祭坛、银镜秘商与终局镜像战。",
+          "customArtFile": "assets/enc_mirror_entrance.png",
+          "abilities": {},
+          "newSetIdOnExit": "mirror-world:set_silver_corridor"
+        },
+        {
+          "customId": "mirror-world:step_enter_dark",
+          "baseVisualTemplateId": "014d5ff3-7c50-4c25-b6d0-1fa6df9dd831",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "踏入暗镜回廊",
+          "titleEn": "Enter Dark Mirror Corridor",
+          "descZh": "切入暗镜路线（偏控制与生存构筑），随后经历碎影前哨、倒影祭坛、暗镜秘商与终局镜像战。",
+          "customArtFile": "assets/enc_mirror_entrance.png",
+          "abilities": {},
+          "newSetIdOnExit": "mirror-world:set_dark_corridor"
+        }
+      ]
+    },
+    {
+      "eventId": "mirror-world:enc_outpost_silver",
+      "eventType": "CombatEncounter",
+      "baseVisualTemplateId": "035ace94-61e5-4343-8383-83044ea4e08e",
+      "startingTier": "Gold",
+      "titleZh": "碎影前哨·银锋卫",
+      "titleEn": "Shattered Outpost - Silver Blade",
+      "descZh": "银镜回廊的轻型镜像守卫，擅长快速突袭。击败可获得丰厚金币与经验。",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_entrance.png",
+      "rewardCombatGold": 10,
+      "rewardCombatXp": 2,
+      "combatMonster": {
+        "Id": "mirror-world:mon_outpost_silver",
+        "Name": "碎影银锋卫",
+        "Health": 1800,
+        "Level": 12,
+        "Day": 12,
+        "RewardGold": 10,
+        "RewardXp": 2,
+        "Board": [
+          {
+            "TemplateId": "021639c0-4a9c-49d8-8254-6376994823e2",
+            "Tier": "Gold"
+          }
+        ],
+        "Skills": []
+      }
+    },
+    {
+      "eventId": "mirror-world:enc_outpost_dark",
+      "eventType": "CombatEncounter",
+      "baseVisualTemplateId": "04b60df4-91d9-4065-94e0-f9f462a3b104",
+      "startingTier": "Gold",
+      "titleZh": "碎影前哨·暗盾卫",
+      "titleEn": "Shattered Outpost - Dark Aegis",
+      "descZh": "暗镜回廊的轻型镜像守卫，偏重护盾与持久消耗。击败可获得丰厚金币与经验。",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_entrance.png",
+      "rewardCombatGold": 10,
+      "rewardCombatXp": 2,
+      "combatMonster": {
+        "Id": "mirror-world:mon_outpost_dark",
+        "Name": "碎影暗盾卫",
+        "Health": 2000,
+        "Level": 12,
+        "Day": 12,
+        "RewardGold": 10,
+        "RewardXp": 2,
+        "Board": [
+          {
+            "TemplateId": "035fb538-1939-49de-8219-b6557962f054",
+            "Tier": "Gold"
+          }
+        ],
+        "Skills": []
+      }
+    },
+    {
+      "eventId": "mirror-world:enc_outpost_prism",
+      "eventType": "CombatEncounter",
+      "baseVisualTemplateId": "068d7ed2-3716-4bab-9240-9d7ff63c6fa3",
+      "startingTier": "Gold",
+      "titleZh": "碎影前哨·棱镜傀儡",
+      "titleEn": "Shattered Outpost - Prism Construct",
+      "descZh": "由镜面碎片拼装而成的试炼傀儡，击败后额外掉落金币补给。",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_entrance.png",
+      "rewardCombatGold": 12,
+      "rewardCombatXp": 2,
+      "combatMonster": {
+        "Id": "mirror-world:mon_outpost_prism",
+        "Name": "棱镜试炼傀儡",
+        "Health": 2100,
+        "Level": 12,
+        "Day": 12,
+        "RewardGold": 12,
+        "RewardXp": 2,
+        "Board": [
+          {
+            "TemplateId": "03842226-6605-466f-9ea3-a8a2dbea67e1",
+            "Tier": "Gold"
+          }
+        ],
+        "Skills": []
+      }
+    },
+    {
+      "eventId": "mirror-world:enc_mirror_altar",
+      "eventType": "EventEncounter",
+      "baseVisualTemplateId": "002d8f6d-0e36-4921-89ed-3f0f28682d7b",
+      "startingTier": "Diamond",
+      "titleZh": "倒影祭坛",
+      "titleEn": "Altar of Reflections",
+      "descZh": "在镜光倒影前献上祈愿，从三项强化中择一备战终局镜像。",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_altar.png",
+      "steps": [
+        {
+          "customId": "mirror-world:step_altar_blessing",
+          "baseVisualTemplateId": "00729ddf-cef5-487e-9c8b-2ddea70ec3a6",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "镜光祝福",
+          "titleEn": "Mirror Light Blessing",
+          "descZh": "获得 +200 最大生命值与 10 金币。",
+          "customArtFile": "assets/enc_mirror_altar.png",
+          "abilities": {
+            "ab_hp": {
+              "Id": "ab_hp",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "HealthMax",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 200
+                }
+              }
+            },
+            "ab_gold": {
+              "Id": "ab_gold",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 10
+                }
+              }
+            }
+          }
+        },
+        {
+          "customId": "mirror-world:step_altar_temper",
+          "baseVisualTemplateId": "01cc7929-3db7-40f1-9e64-e228e68e1f04",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "镜面淬炼",
+          "titleEn": "Mirror Tempering",
+          "descZh": "使你最左侧物品的所有基础数值获得镜光淬炼，并获得 12 金币与 2 点经验。",
+          "customArtFile": "assets/enc_mirror_altar.png",
+          "abilities": {
+            "ab_gold": {
+              "Id": "ab_gold",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 12
+                }
+              }
+            },
+            "ab_xp": {
+              "Id": "ab_xp",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Experience",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 2
+                }
+              }
+            }
+          }
+        },
+        {
+          "customId": "mirror-world:step_altar_symmetry",
+          "baseVisualTemplateId": "0659ca31-9f4d-412e-84b2-d535b502afa6",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "对称洗炼",
+          "titleEn": "Symmetry Reforge",
+          "descZh": "汲取镜渊能量，获得 +350 最大生命值与 +3 每日收入。",
+          "customArtFile": "assets/enc_mirror_altar.png",
+          "abilities": {
+            "ab_hp": {
+              "Id": "ab_hp",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "HealthMax",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 350
+                }
+              }
+            },
+            "ab_inc": {
+              "Id": "ab_inc",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Income",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 3
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "mirror-world:enc_mirror_merchant_silver",
+      "eventType": "EventEncounter",
+      "baseVisualTemplateId": "011b22fa-4a25-48a6-93e0-7602ceffcd13",
+      "startingTier": "Diamond",
+      "titleZh": "镜廊秘商·银镜行囊",
+      "titleEn": "Mirror Merchant - Silver Cache",
+      "descZh": "银镜秘商为你开启高阶补给箱，挑选适合终局决战的进攻补给。",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_merchant.png",
+      "steps": [
+        {
+          "customId": "mirror-world:step_merchant_silver_gold",
+          "baseVisualTemplateId": "00729ddf-cef5-487e-9c8b-2ddea70ec3a6",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "银镜战备金",
+          "titleEn": "Silver War Chest",
+          "descZh": "获得 18 金币与 2 点经验，为终局镜像战做好准备。",
+          "customArtFile": "assets/enc_mirror_merchant.png",
+          "abilities": {
+            "ab_g": {
+              "Id": "ab_g",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 18
+                }
+              }
+            },
+            "ab_x": {
+              "Id": "ab_x",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Experience",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 2
+                }
+              }
+            }
+          }
+        },
+        {
+          "customId": "mirror-world:step_merchant_silver_vitality",
+          "baseVisualTemplateId": "014d5ff3-7c50-4c25-b6d0-1fa6df9dd831",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "秘银体魄合剂",
+          "titleEn": "Silver Vitality Elixir",
+          "descZh": "获得 +300 最大生命值与 8 金币。",
+          "customArtFile": "assets/enc_mirror_merchant.png",
+          "abilities": {
+            "ab_hp": {
+              "Id": "ab_hp",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "HealthMax",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 300
+                }
+              }
+            },
+            "ab_g": {
+              "Id": "ab_g",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 8
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "mirror-world:enc_mirror_merchant_dark",
+      "eventType": "EventEncounter",
+      "baseVisualTemplateId": "011b22fa-4a25-48a6-93e0-7602ceffcd13",
+      "startingTier": "Diamond",
+      "titleZh": "镜廊秘商·暗镜秘匣",
+      "titleEn": "Mirror Merchant - Dark Cache",
+      "descZh": "暗镜秘商为你开启高阶秘匣，挑选适合终局决战的生存补给。",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_merchant.png",
+      "steps": [
+        {
+          "customId": "mirror-world:step_merchant_dark_vitality",
+          "baseVisualTemplateId": "0d275fc2-b4de-42d6-a0c4-ba7c76c950b2",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "暗镜坚韧圣水",
+          "titleEn": "Dark Resilience Tonic",
+          "descZh": "获得 +450 最大生命值，大幅提高终局容错。",
+          "customArtFile": "assets/enc_mirror_merchant.png",
+          "abilities": {
+            "ab_hp": {
+              "Id": "ab_hp",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "HealthMax",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 450
+                }
+              }
+            }
+          }
+        },
+        {
+          "customId": "mirror-world:step_merchant_dark_gold",
+          "baseVisualTemplateId": "01cc7929-3db7-40f1-9e64-e228e68e1f04",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "暗镜秘藏金袋",
+          "titleEn": "Dark Reserve Pouch",
+          "descZh": "获得 16 金币与 +2 每日收入。",
+          "customArtFile": "assets/enc_mirror_merchant.png",
+          "abilities": {
+            "ab_g": {
+              "Id": "ab_g",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 16
+                }
+              }
+            },
+            "ab_inc": {
+              "Id": "ab_inc",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Income",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 2
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "mirror-world:enc_mirror_boss",
+      "eventType": "CombatEncounter",
+      "baseVisualTemplateId": "0ad744f1-6b36-4f7b-a5b7-a5f5e6b855a0",
+      "startingTier": "Legendary",
+      "titleZh": "终局镜像·镜中之我",
+      "titleEn": "Mirror Self",
+      "descZh": "冻结自当天开天瞬间的你自身完整镜像（+25% 生命值），并额外持有独占传奇技能「镜渊回响」。按原版野怪规则战败不扣声望；唯有击败它才能开启镜中圣匣。",
+      "descEn": "Your frozen Day-Start mirror self (+25% Max HP) wielding the exclusive Legendary skill Mirror Resonance. Defeating it unlocks the Mirror Vault.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_boss.png",
+      "bossType": "DayStartPlayerMirror",
+      "bossHpMultiplier": 1.25,
+      "bossBonusSkillIds": [
+        "mirror-world:skill_mirror_resonance"
+      ],
+      "rewardCombatGold": 15,
+      "rewardCombatXp": 4,
+      "combatMonster": {
+        "Id": "mirror-world:mon_mirror_self",
+        "Name": "镜中之我",
+        "Health": 3200,
+        "Level": 12,
+        "Day": 12,
+        "RewardGold": 15,
+        "RewardXp": 4,
+        "Board": [
+          {
+            "TemplateId": "021639c0-4a9c-49d8-8254-6376994823e2",
+            "Tier": "Diamond"
+          }
+        ],
+        "Skills": [
+          {
+            "TemplateId": "mirror-world:skill_mirror_resonance",
+            "Tier": "Legendary"
+          }
+        ]
+      },
+      "rewardVictory": {
+        "SpawnContext": {
+          "$type": "TSpawnContextQuery",
+          "SelectionMethod": "Sequential",
+          "Limit": {
+            "$type": "TFixedValue",
+            "Value": 1
+          },
+          "Groups": [
+            {
+              "$type": "TSpawnGroup",
+              "SelectionMethod": "Sequential",
+              "Filters": [
+                {
+                  "$type": "TSpawnFilterIdList",
+                  "Ids": [
+                    "mirror-world:step_mirror_boss_victory"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eventId": "mirror-world:enc_mirror_vault",
+      "eventType": "EventEncounter",
+      "baseVisualTemplateId": "11287697-dd45-4edc-9539-780a26001043",
+      "startingTier": "Legendary",
+      "titleZh": "镜中圣匣",
+      "titleEn": "Vault of the Mirror",
+      "descZh": "击败「镜中之我」后的终极奖励殿堂。从两件中型传奇卖出装置中二选一（无战败保底）。",
+      "descEn": "Final reward vault after defeating Mirror Self. Choose 1 of 2 Medium Legendary sell devices.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_vault.png",
+      "steps": [
+        {
+          "customId": "mirror-world:step_claim_replicator",
+          "baseVisualTemplateId": "00729ddf-cef5-487e-9c8b-2ddea70ec3a6",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "取走「镜影拓印仪」",
+          "titleEn": "Claim Mirror Replicator",
+          "descZh": "获得中型传奇装置「镜影拓印仪」（卖出时完全复制最左侧物品，完整继承附魔与永久成长），并离开镜中世界。",
+          "customArtFile": "assets/item_mirror_replicator.png",
+          "abilities": {
+            "ab_spawn_rep": {
+              "Id": "ab_spawn_rep",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "mirror-world:item_mirror_replicator"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_rep": {
+              "Id": "ab_exit_rep",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        },
+        {
+          "customId": "mirror-world:step_claim_inverter",
+          "baseVisualTemplateId": "014d5ff3-7c50-4c25-b6d0-1fa6df9dd831",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "取走「镜渊倒转仪」",
+          "titleEn": "Claim Polarity Inverter",
+          "descZh": "获得中型传奇装置「镜渊倒转仪」（卖出时永久反转当前场上所有左右语义物品的方向与插画），并离开镜中世界。",
+          "customArtFile": "assets/item_polarity_inverter.png",
+          "abilities": {
+            "ab_spawn_inv": {
+              "Id": "ab_spawn_inv",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "mirror-world:item_polarity_inverter"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_inv": {
+              "Id": "ab_exit_inv",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "mirror-world:enc_mirror_boss_victory_bridge",
+      "eventType": "EventEncounter",
+      "baseVisualTemplateId": "001a960b-7ffb-4156-9fc1-1121eb93fb9e",
+      "startingTier": "Legendary",
+      "titleZh": "镜渊残响",
+      "titleEn": "Echo of the Mirror",
+      "descZh": "击败镜中之我，收下独占传奇技能「镜渊回响」并开启镜中圣匣。",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_mirror_vault.png",
+      "steps": [
+        {
+          "customId": "mirror-world:step_mirror_boss_victory",
+          "baseVisualTemplateId": "0d275fc2-b4de-42d6-a0c4-ba7c76c950b2",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "领取「镜渊回响」并开启镜中圣匣",
+          "titleEn": "Claim Mirror Resonance & Open Vault",
+          "descZh": "获得终局 Boss 独占传奇技能「镜渊回响」，立即进入镜中圣匣二选一。",
+          "customArtFile": "assets/skill_mirror_resonance.png",
+          "abilities": {
+            "ab_spawn_skill": {
+              "Id": "ab_spawn_skill",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "mirror-world:skill_mirror_resonance"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "nextEncounterOnSelection": [
+            {
+              "id": "mirror-world:enc_mirror_vault",
+              "weight": 1.0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "replacementSets": [
+    {
+      "setId": "mirror-world:set_silver_corridor",
+      "entranceEncounterId": "mirror-world:enc_mirror_entrance",
+      "forcedDay": 12,
+      "forcedHour": 1,
+      "slot": 4,
+      "endlessRepeatIntervalDays": 15,
+      "freeEntrance": true,
+      "hours": {
+        "2": [
+          {
+            "templateId": "mirror-world:enc_outpost_silver",
+            "expectedType": "CombatEncounter"
+          },
+          {
+            "templateId": "mirror-world:enc_outpost_prism",
+            "expectedType": "CombatEncounter"
+          },
+          {
+            "templateId": "mirror-world:enc_outpost_dark",
+            "expectedType": "CombatEncounter"
+          }
+        ],
+        "3": [
+          {
+            "templateId": "mirror-world:enc_mirror_altar",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "4": [
+          {
+            "templateId": "mirror-world:enc_mirror_merchant_silver",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "5": [
+          {
+            "templateId": "mirror-world:enc_mirror_boss",
+            "expectedType": "CombatEncounter"
+          }
+        ]
+      }
+    },
+    {
+      "setId": "mirror-world:set_dark_corridor",
+      "entranceEncounterId": "mirror-world:enc_mirror_entrance",
+      "forcedDay": 12,
+      "forcedHour": 1,
+      "slot": 4,
+      "endlessRepeatIntervalDays": 15,
+      "freeEntrance": true,
+      "hours": {
+        "2": [
+          {
+            "templateId": "mirror-world:enc_outpost_dark",
+            "expectedType": "CombatEncounter"
+          },
+          {
+            "templateId": "mirror-world:enc_outpost_prism",
+            "expectedType": "CombatEncounter"
+          },
+          {
+            "templateId": "mirror-world:enc_outpost_silver",
+            "expectedType": "CombatEncounter"
+          }
+        ],
+        "3": [
+          {
+            "templateId": "mirror-world:enc_mirror_altar",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "4": [
+          {
+            "templateId": "mirror-world:enc_mirror_merchant_dark",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "5": [
+          {
+            "templateId": "mirror-world:enc_mirror_boss",
+            "expectedType": "CombatEncounter"
+          }
+        ]
+      }
+    }
+  ]
+}

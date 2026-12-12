@@ -10,6 +10,31 @@ namespace BazaarCore.Engine;
 /// </summary>
 public static class TargetResolver
 {
+    /// <summary>
+    /// 镜渊倒转仪（Polarity Inverter）方向反转统一收口：
+    /// 当施放/光环源卡牌 <paramref name="selfCard"/> 携带 <see cref="CardInstance.IsDirectionReversed"/> 时，
+    /// 自动互换 LeftCard↔RightCard、AllLeftCards↔AllRightCards、LeftMost(Card)↔RightMost(Card)。
+    /// </summary>
+    public static string? NormalizeDirectionalMode(string? mode, CardInstance? selfCard)
+    {
+        if (string.IsNullOrEmpty(mode) || selfCard == null || !selfCard.IsDirectionReversed)
+            return mode;
+        return mode switch
+        {
+            "LeftCard" => "RightCard",
+            "RightCard" => "LeftCard",
+            "AllLeftCards" => "AllRightCards",
+            "AllRightCards" => "AllLeftCards",
+            "AllLeft" => "AllRight",
+            "AllRight" => "AllLeft",
+            "LeftMostCard" => "RightMostCard",
+            "RightMostCard" => "LeftMostCard",
+            "LeftMost" => "RightMost",
+            "RightMost" => "LeftMost",
+            _ => mode,
+        };
+    }
+
     private sealed class ThreadScratchPool
     {
         private const int MaxDepth = 8;
@@ -426,8 +451,9 @@ public static class TargetResolver
                 }
                 if (result.Count > 1)
                 {
-                    bool leftMost = string.Equals(target.TargetMode, "LeftMostCard", StringComparison.Ordinal)
-                        || string.Equals(target.TargetMode, "LeftMost", StringComparison.Ordinal);
+                    string? effectiveXMostMode = NormalizeDirectionalMode(target.TargetMode, ctx.SelfCard);
+                    bool leftMost = string.Equals(effectiveXMostMode, "LeftMostCard", StringComparison.Ordinal)
+                        || string.Equals(effectiveXMostMode, "LeftMost", StringComparison.Ordinal);
                     CardInstance chosen = result[0];
                     int bestSlot = chosen.StartSlot;
                     for (int i = 1; i < result.Count; i++)
@@ -1141,6 +1167,7 @@ public static class TargetResolver
                     return null;
                 }
 
+                targetMode = NormalizeDirectionalMode(targetMode, origin);
                 switch (targetMode)
                 {
                     case "LeftCard":
@@ -1187,6 +1214,7 @@ public static class TargetResolver
             : (owner.Stash.Cards.Contains(origin) ? owner.Stash : null);
         if (grid == null) return;
 
+        targetMode = NormalizeDirectionalMode(targetMode, origin);
         switch (targetMode)
         {
             case "LeftCard":
@@ -1263,6 +1291,7 @@ public static class TargetResolver
         bool includeDestroyed,
         bool includeDisabled)
     {
+        targetMode = NormalizeDirectionalMode(targetMode, origin);
         if (!IsEligibleCard(candidate, includeDestroyed, includeDisabled))
             return false;
 

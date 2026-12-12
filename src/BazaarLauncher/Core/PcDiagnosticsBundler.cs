@@ -297,17 +297,27 @@ internal static class PcDiagnosticsBundler
                 }
 
                 string reportId = string.Empty;
+                string incidentCode = string.Empty;
                 try
                 {
                     var jo = JObject.Parse(body);
+                    incidentCode = (string)jo["incidentCode"] ?? string.Empty;
                     reportId = (string)(jo["reportId"] ?? jo["id"]) ?? string.Empty;
                 }
                 catch { }
 
-                string okMsg = string.IsNullOrWhiteSpace(reportId)
+                string displayCode = !string.IsNullOrWhiteSpace(incidentCode) ? incidentCode : reportId;
+                string okMsg = string.IsNullOrWhiteSpace(displayCode)
                     ? "PC 脱敏诊断包已成功上报至预设云服"
-                    : $"PC 脱敏诊断包已上报预设云服 (报告单号: {reportId})";
-                MainThreadDispatcher.Enqueue(() => onCompletedOnMain?.Invoke(true, okMsg));
+                    : $"PC 脱敏诊断包已上报预设云服 (报障短码: {displayCode}，已复制剪贴板)";
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    if (!string.IsNullOrWhiteSpace(displayCode))
+                    {
+                        try { GUIUtility.systemCopyBuffer = displayCode; } catch { }
+                    }
+                    onCompletedOnMain?.Invoke(true, okMsg);
+                });
             }
             catch (Exception ex)
             {
@@ -417,6 +427,48 @@ internal static class PcDiagnosticsBundler
             }
         }
         sb.AppendLine();
+
+        // 3b. 兼容审计拦截统计与第三方 BepInEx 插件清单
+        if (snap.CompatStats != null && snap.CompatStats.Count > 0)
+        {
+            sb.AppendLine("--- 兼容审计拦截统计 (CompatStats) ---");
+            foreach (var kv in snap.CompatStats)
+            {
+                sb.AppendLine($"  {kv.Key}: {kv.Value}");
+            }
+            sb.AppendLine();
+        }
+        try
+        {
+            var plugins = BepInEx.Bootstrap.Chainloader.PluginInfos;
+            if (plugins != null && plugins.Count > 0)
+            {
+                sb.AppendLine($"--- 已加载 BepInEx 插件清单 ({plugins.Count}) ---");
+                foreach (var kv in plugins)
+                {
+                    var meta = kv.Value?.Metadata;
+                    sb.AppendLine($"  {kv.Key} | Name={meta?.Name} | Ver={meta?.Version}");
+                }
+                sb.AppendLine();
+            }
+        }
+        catch { }
+
+        // 3c. 64KB Mmap 抗崩溃飞行环（当前局尾部 + 上一局冻结现场）
+        string ringTail = FlightRingBuffer.ReadTailText(8000);
+        if (!string.IsNullOrWhiteSpace(ringTail))
+        {
+            sb.AppendLine("--- 64KB Mmap 飞行环尾部 (bazaar_flight_ring.bin) ---");
+            sb.AppendLine(ringTail);
+            sb.AppendLine();
+        }
+        string prevFrozen = FlightRingBuffer.ReadLatestFrozenSessionSummary(4000);
+        if (!string.IsNullOrWhiteSpace(prevFrozen))
+        {
+            sb.AppendLine("--- 上一局启动冻结现场 (prev_crash_bundle) ---");
+            sb.AppendLine(prevFrozen);
+            sb.AppendLine();
+        }
 
         // 4. BepInEx\LogOutput.log 尾部报错摘录
         var bepErrors = ExtractBepInExTailErrors();

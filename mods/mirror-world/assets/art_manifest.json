@@ -1,0 +1,61 @@
+{
+  "modId": "mirror-world",
+  "assets": [
+    {
+      "file": "assets/enc_mirror_entrance.png",
+      "width": 768,
+      "height": 512,
+      "bytes": 691880,
+      "sha256": "46af851e451991f6f93f19a54234cb15e93ea8f9bd034ae897e07ea1ce4a294a"
+    },
+    {
+      "file": "assets/enc_mirror_altar.png",
+      "width": 768,
+      "height": 512,
+      "bytes": 670364,
+      "sha256": "f176ebd1095afff96ed47ec4bc0398f52cd5ae1d96ae49728409cc41b8fab0bc"
+    },
+    {
+      "file": "assets/enc_mirror_merchant.png",
+      "width": 768,
+      "height": 512,
+      "bytes": 731678,
+      "sha256": "c8c6e6f57f44b471a7134b01788de5d8ed588bae0a41dee53cfb1388d4ee9823"
+    },
+    {
+      "file": "assets/enc_mirror_boss.png",
+      "width": 768,
+      "height": 512,
+      "bytes": 751103,
+      "sha256": "c0c1eb6d943ea07b0061dade7131ada479ef694067b5271b33d337b6941af816"
+    },
+    {
+      "file": "assets/enc_mirror_vault.png",
+      "width": 768,
+      "height": 512,
+      "bytes": 817693,
+      "sha256": "5c31438be4d566618ec06fd046956e518667682c26aeefa6f6e22b4c9201e63e"
+    },
+    {
+      "file": "assets/item_mirror_replicator.png",
+      "width": 512,
+      "height": 512,
+      "bytes": 468768,
+      "sha256": "af5aef8d3d61f79ffb9e701b4286b2e39f8171d1036617e3057025d545e6e05e"
+    },
+    {
+      "file": "assets/item_polarity_inverter.png",
+      "width": 512,
+      "height": 512,
+      "bytes": 417786,
+      "sha256": "c9be9c188f2fc899a22a89110556b2be90dbdd765d836b721330288dafd0f07e"
+    },
+    {
+      "file": "assets/skill_mirror_resonance.png",
+      "width": 256,
+      "height": 256,
+      "bytes": 102639,
+      "sha256": "b4794a48e0e2a470ea1980d53504b1f340334603fb0da6db52bf040b5343ae9d"
+    }
+  ]
+}

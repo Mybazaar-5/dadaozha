@@ -40,6 +40,12 @@ public sealed class WorkshopModWorkspace
     [JsonPropertyName("mutators")]
     public List<JsonElement> Mutators { get; set; } = new();
 
+    [JsonPropertyName("replacementSets")]
+    public List<CustomReplacementSetDefinition> ReplacementSets { get; set; } = new();
+
+    [JsonPropertyName("heroPortraits")]
+    public List<HeroPortraitOverride> HeroPortraits { get; set; } = new();
+
     [JsonPropertyName("localization")]
     public LocalizationOverlayDocument? Localization { get; set; }
 }
@@ -544,6 +550,7 @@ public sealed class WorkshopValidatorService
             modId = pkg.Manifest.Id,
             enabled,
             loaded,
+            isVisualOnly = pkg.IsVisualOnly,
             packageHash = pkg.PackageHash,
             scanIssues,
             workspace = new WorkshopModWorkspace
@@ -556,6 +563,8 @@ public sealed class WorkshopValidatorService
                 Modes = pkg.Modes,
                 Mechanics = pkg.Mechanics,
                 Mutators = mutators,
+                ReplacementSets = pkg.ReplacementSets,
+                HeroPortraits = pkg.HeroPortraits,
                 Localization = pkg.LocalizationOverlay
             },
             assets
@@ -659,10 +668,43 @@ public sealed class WorkshopValidatorService
                 cr.Modes = EnsureSafeMatchingContentRoot(cr.Modes, writtenModes, "modes/*.json");
                 cr.Mechanics = EnsureSafeMatchingContentRoot(cr.Mechanics, writtenMechanics, "mechanics/custom_mechanics.json");
                 cr.Localization = EnsureSafeMatchingContentRoot(cr.Localization, writtenLoc, "localization/zh-CN.json");
+                var effectiveHeroPortraits = workspace.HeroPortraits is { Count: > 0 }
+                    ? workspace.HeroPortraits
+                    : (workspace.Manifest.HeroPortraits ?? new List<HeroPortraitOverride>());
+                if (effectiveHeroPortraits.Count > 0)
+                {
+                    cr.HeroPortraits = EnsureSafeMatchingContentRoot(cr.HeroPortraits, ["hero_portraits.json"], "hero_portraits.json");
+                    // 避免 mod.json 与 hero_portraits.json 双份重复声明同一英雄
+                    workspace.Manifest.HeroPortraits = null;
+                }
+                if (workspace.ReplacementSets is { Count: > 0 })
+                {
+                    cr.Events = EnsureSafeMatchingContentRoot(cr.Events, writtenEvents.Concat(["events/replacement_sets.json"]).ToArray(), "events/*.json");
+                }
                 cr.Assets = EnsureSafeMatchingContentRoot(cr.Assets, stagedAssetRelPaths, "assets/*");
                 cr.ArtManifest = EnsureSafeMatchingContentRoot(cr.ArtManifest, ["assets/art_manifest.json"], "assets/art_manifest.json");
 
                 WriteJson(Path.Combine(stageDir, "mod.json"), workspace.Manifest);
+
+                if (effectiveHeroPortraits.Count > 0)
+                {
+                    WriteJson(Path.Combine(stageDir, "hero_portraits.json"), new
+                    {
+                        schemaVersion = 1,
+                        modId,
+                        heroPortraits = effectiveHeroPortraits
+                    });
+                }
+
+                if (workspace.ReplacementSets is { Count: > 0 })
+                {
+                    WriteJson(Path.Combine(stageDir, "events", "replacement_sets.json"), new
+                    {
+                        schemaVersion = 1,
+                        modId,
+                        replacementSets = workspace.ReplacementSets
+                    });
+                }
 
                 if (workspace.Cards.Count > 0)
                 {
@@ -1034,6 +1076,11 @@ public sealed class WorkshopValidatorService
         pkg.Monsters.AddRange(draft.Monsters ?? []);
         pkg.Modes.AddRange(draft.Modes ?? []);
         pkg.Mechanics.AddRange(draft.Mechanics ?? []);
+        pkg.ReplacementSets.AddRange(draft.ReplacementSets ?? []);
+        if (draft.HeroPortraits is { Count: > 0 })
+            pkg.HeroPortraits.AddRange(draft.HeroPortraits);
+        else if (pkg.Manifest.HeroPortraits is { Count: > 0 })
+            pkg.HeroPortraits.AddRange(pkg.Manifest.HeroPortraits);
         pkg.LocalizationOverlay = draft.Localization;
 
         // 将工作区 draft.Mutators 安全转换为 CustomMutators（捕获格式错误转为 Gate #1 Error，绝不 500）
@@ -1664,4 +1711,331 @@ public sealed class WorkshopValidatorService
     {
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
     }
+
+    // ── 6. 视觉换肤工坊（Visual Skin Studio）专用业务逻辑 ────────────────────
+
+    /// <summary>列出所有纯视觉皮肤包及其英雄立绘/卡牌换图清单与启停状态。</summary>
+    public object ListVisualSkins()
+    {
+        var items = new List<object>();
+        foreach (var pkg in _modHost.DiscoveredPackages.OrderBy(p => p.Manifest.Id, StringComparer.OrdinalIgnoreCase))
+        {
+            bool isVisualPack = pkg.IsVisualOnly
+                || pkg.Manifest.IsVisualOnly
+                || string.Equals(pkg.Manifest.Scope, "cosmetic-only", StringComparison.OrdinalIgnoreCase);
+            if (!isVisualPack) continue;
+
+            bool enabled = _modHost.IsModEnabled(pkg.Manifest.Id);
+            bool loaded = _modHost.Registry.LoadedPackages.Any(p =>
+                string.Equals(p.Manifest.Id, pkg.Manifest.Id, StringComparison.OrdinalIgnoreCase));
+
+            var heroList = pkg.HeroPortraits.Select(hp => new
+            {
+                hero = hp.Hero,
+                customArtFile = hp.CustomArtFile,
+                scale = hp.Scale,
+                offsetX = hp.OffsetX,
+                offsetY = hp.OffsetY,
+                hideAnimatedSpine = hp.HideAnimatedSpine,
+                previewUrl = string.IsNullOrWhiteSpace(hp.CustomArtFile)
+                    ? null
+                    : $"/api/workshop/mods/{pkg.Manifest.Id}/assets/{ModValidator.NormalizeLogicalPath(hp.CustomArtFile)}"
+            }).ToList();
+
+            var cardList = pkg.Patches.Where(p => !string.IsNullOrWhiteSpace(p.CustomArtFile)).Select(p =>
+            {
+                string titleZh = p.TargetTemplateId;
+                string size = "Medium";
+                if (_modHost.BaseRepository.CardsById.TryGetValue(p.TargetTemplateId, out var tpl))
+                {
+                    size = tpl.Size ?? "Medium";
+                    string fallback = tpl.Localization?.Title?.Text ?? tpl.InternalName ?? tpl.Id;
+                    titleZh = (!string.IsNullOrWhiteSpace(tpl.Localization?.Title?.Key)
+                        && _modHost.Registry.ActiveLocalization.TryGetText(tpl.Localization.Title.Key, out var zh)
+                        && !string.IsNullOrWhiteSpace(zh))
+                        ? zh
+                        : fallback;
+                }
+                return new
+                {
+                    targetTemplateId = p.TargetTemplateId,
+                    titleZh,
+                    size,
+                    customArtFile = p.CustomArtFile,
+                    previewUrl = $"/api/workshop/mods/{pkg.Manifest.Id}/assets/{ModValidator.NormalizeLogicalPath(p.CustomArtFile!)}"
+                };
+            }).ToList();
+
+            items.Add(new
+            {
+                id = pkg.Manifest.Id,
+                name = pkg.Manifest.Name,
+                version = pkg.Manifest.Version,
+                author = pkg.Manifest.Author,
+                description = pkg.Manifest.Description,
+                enabled,
+                loaded,
+                isVisualOnly = pkg.IsVisualOnly,
+                affectsGhostPool = !pkg.IsVisualOnly,
+                heroPortraitCount = heroList.Count,
+                cardPatchCount = cardList.Count,
+                assetCount = pkg.AssetsByLogicalPath.Count,
+                packageHash = pkg.PackageHash,
+                heroPortraits = heroList,
+                cardPatches = cardList
+            });
+        }
+
+        return new
+        {
+            ok = true,
+            count = items.Count,
+            heroes = HeroNames.PlayableHeroes.Select(h =>
+            {
+                var p = HeroNames.GetHeroProfile(h);
+                return new { id = h, name = p.DisplayName, summary = p.Summary };
+            }).ToList(),
+            packs = items
+        };
+    }
+
+    /// <summary>新建空白纯视觉皮肤包（IsVisualOnly=true, Scope="cosmetic-only", 默认关闭）。</summary>
+    public (bool Ok, string? Error, string? PackId) CreateVisualSkinPack(
+        string packId,
+        string? name,
+        string? author,
+        string? description)
+    {
+        string cleanId = (packId ?? string.Empty).Trim().ToLowerInvariant();
+        if (!ModValidator.IsValidModId(cleanId))
+            return (false, $"皮肤包 ID '{packId}' 非法，必须为 2~64 位小写字母、数字或连字符。", null);
+
+        string targetDir = ResolveSafeModDir(cleanId);
+        if (Directory.Exists(targetDir) && File.Exists(Path.Combine(targetDir, "mod.json")))
+            return (false, $"皮肤包或 Mod「{cleanId}」已存在，请换一个 ID。", null);
+
+        var ws = new WorkshopModWorkspace
+        {
+            Manifest = new ModManifest
+            {
+                SchemaVersion = 1,
+                Id = cleanId,
+                Name = string.IsNullOrWhiteSpace(name) ? cleanId : name.Trim(),
+                Version = "1.0.0",
+                Author = string.IsNullOrWhiteSpace(author) ? "玩家自制" : author.Trim(),
+                Description = string.IsNullOrWhiteSpace(description) ? "纯视觉换肤包（不污染排行榜与幽灵池）" : description.Trim(),
+                Scope = "cosmetic-only",
+                IsVisualOnly = true,
+                EnabledByDefault = false
+            }
+        };
+
+        var (ok, err, savedId, _) = SaveWorkspaceAtomic(ws);
+        if (!ok) return (false, err, null);
+        _modHost.Reload();
+        return (true, null, savedId);
+    }
+
+    /// <summary>为视觉皮肤包上传/替换单张卡牌立绘（自动检验 PNG/JPEG，拒收 WebP，并更新纯换图 Patch）。</summary>
+    public (bool Ok, int StatusCode, string? Error, object? Result) SaveVisualSkinCardArt(
+        string packId,
+        string templateId,
+        byte[] rawBytes,
+        string fileName)
+    {
+        if (!ModValidator.IsValidModId(packId))
+            return (false, 400, $"非法皮肤包 ID：{packId}", null);
+        if (string.IsNullOrWhiteSpace(templateId))
+            return (false, 400, "缺少目标卡牌 templateId。", null);
+
+        string cleanTemplateId = templateId.Trim();
+        if (!_modHost.BaseRepository.CardsById.ContainsKey(cleanTemplateId))
+            return (false, 404, $"未找到原版卡牌模板：{cleanTemplateId}", null);
+
+        var (found, existingPkg) = TryLoadDiskPackageForVisualSkin(packId);
+        if (!found || existingPkg == null)
+            return (false, 404, $"未找到视觉皮肤包：{packId}", null);
+        if (!existingPkg.IsVisualOnly && !existingPkg.Manifest.IsVisualOnly)
+            return (false, 400, $"Mod「{packId}」不是纯视觉皮肤包，请勿通过视觉换肤接口修改。", null);
+
+        string ext = ".png";
+        if (ModValidator.TryValidateImageHeader(rawBytes, out _, out _, out string ct)
+            && string.Equals(ct, "image/jpeg", StringComparison.OrdinalIgnoreCase))
+            ext = ".jpg";
+
+        string slug = MakeSlug(cleanTemplateId);
+        if (slug.Length > 36) slug = slug[..36];
+        string logicalName = $"card_{slug}{ext}";
+
+        var (assetOk, assetErr, assetInfo) = SavePngAsset(packId, logicalName, rawBytes);
+        if (!assetOk)
+            return (false, 400, assetErr, null);
+
+        string logicalPath = $"assets/{SanitizeImageFileName(logicalName, ext == ".jpg" ? "image/jpeg" : "image/png")}";
+
+        var patches = existingPkg.Patches.ToList();
+        var existingPatch = patches.FirstOrDefault(p =>
+            string.Equals(p.TargetTemplateId, cleanTemplateId, StringComparison.OrdinalIgnoreCase));
+        if (existingPatch != null)
+        {
+            existingPatch.CustomArtFile = logicalPath;
+        }
+        else
+        {
+            patches.Add(new CardPatchDefinition
+            {
+                TargetTemplateId = cleanTemplateId,
+                CustomArtFile = logicalPath
+            });
+        }
+
+        var ws = new WorkshopModWorkspace
+        {
+            Manifest = existingPkg.Manifest,
+            Patches = patches,
+            HeroPortraits = existingPkg.HeroPortraits.ToList(),
+            Localization = existingPkg.LocalizationOverlay
+        };
+        ws.Manifest.IsVisualOnly = true;
+        ws.Manifest.Scope = "cosmetic-only";
+
+        var (saveOk, saveErr, _, pkgHash) = SaveWorkspaceAtomic(ws);
+        if (!saveOk)
+            return (false, 400, saveErr, null);
+
+        _modHost.Reload();
+        return (true, 200, null, new
+        {
+            ok = true,
+            packId,
+            templateId = cleanTemplateId,
+            customArtFile = logicalPath,
+            previewUrl = $"/api/workshop/mods/{packId}/assets/{logicalPath}",
+            packageHash = pkgHash,
+            asset = assetInfo,
+            messageZh = $"已为皮肤包「{packId}」更新卡牌立绘并热刷新。"
+        });
+    }
+
+    /// <summary>为视觉皮肤包上传/更新英雄立绘及缩放偏移参数（仅改参数时允许不重传图片）。</summary>
+    public (bool Ok, int StatusCode, string? Error, object? Result) SaveVisualSkinHeroPortrait(
+        string packId,
+        string hero,
+        byte[]? rawBytes,
+        string? fileName,
+        float scale,
+        float offsetX,
+        float offsetY,
+        bool hideAnimatedSpine)
+    {
+        if (!ModValidator.IsValidModId(packId))
+            return (false, 400, $"非法皮肤包 ID：{packId}", null);
+        if (string.IsNullOrWhiteSpace(hero))
+            return (false, 400, "缺少目标英雄名 hero。", null);
+
+        string cleanHero = hero.Trim();
+        if (!HeroNames.PlayableHeroes.Contains(cleanHero, StringComparer.OrdinalIgnoreCase))
+            return (false, 400, $"不支持的英雄名「{cleanHero}」，允许值：{string.Join(" / ", HeroNames.PlayableHeroes)}", null);
+        // 规范化为标准大小写
+        cleanHero = HeroNames.PlayableHeroes.First(h => string.Equals(h, cleanHero, StringComparison.OrdinalIgnoreCase));
+
+        if (float.IsNaN(scale) || float.IsInfinity(scale) || scale < 0.3f || scale > 3.0f)
+            return (false, 400, "缩放参数 scale 必须在 [0.3, 3.0] 范围内。", null);
+        if (float.IsNaN(offsetX) || float.IsInfinity(offsetX) || offsetX < -500f || offsetX > 500f)
+            return (false, 400, "水平偏移 offsetX 必须在 [-500, 500] 范围内。", null);
+        if (float.IsNaN(offsetY) || float.IsInfinity(offsetY) || offsetY < -500f || offsetY > 500f)
+            return (false, 400, "垂直偏移 offsetY 必须在 [-500, 500] 范围内。", null);
+
+        var (found, existingPkg) = TryLoadDiskPackageForVisualSkin(packId);
+        if (!found || existingPkg == null)
+            return (false, 404, $"未找到视觉皮肤包：{packId}", null);
+        if (!existingPkg.IsVisualOnly && !existingPkg.Manifest.IsVisualOnly)
+            return (false, 400, $"Mod「{packId}」不是纯视觉皮肤包，请勿通过视觉换肤接口修改。", null);
+
+        var portraits = existingPkg.HeroPortraits.ToList();
+        var existing = portraits.FirstOrDefault(p => string.Equals(p.Hero, cleanHero, StringComparison.OrdinalIgnoreCase));
+
+        string logicalPath = existing?.CustomArtFile ?? string.Empty;
+        object? assetInfo = null;
+        if (rawBytes is { Length: > 0 })
+        {
+            string ext = ".png";
+            if (ModValidator.TryValidateImageHeader(rawBytes, out _, out _, out string ct)
+                && string.Equals(ct, "image/jpeg", StringComparison.OrdinalIgnoreCase))
+                ext = ".jpg";
+
+            string logicalName = $"hero_{cleanHero.ToLowerInvariant()}{ext}";
+            var (assetOk, assetErr, savedAsset) = SavePngAsset(packId, logicalName, rawBytes);
+            if (!assetOk)
+                return (false, 400, assetErr, null);
+            logicalPath = $"assets/{SanitizeImageFileName(logicalName, ext == ".jpg" ? "image/jpeg" : "image/png")}";
+            assetInfo = savedAsset;
+        }
+
+        if (string.IsNullOrWhiteSpace(logicalPath))
+            return (false, 400, $"首次配置英雄「{cleanHero}」立绘时必须上传 PNG 或 JPEG 图片文件。", null);
+
+        if (existing != null)
+        {
+            existing.CustomArtFile = logicalPath;
+            existing.Scale = scale;
+            existing.OffsetX = offsetX;
+            existing.OffsetY = offsetY;
+            existing.HideAnimatedSpine = hideAnimatedSpine;
+        }
+        else
+        {
+            portraits.Add(new HeroPortraitOverride
+            {
+                Hero = cleanHero,
+                CustomArtFile = logicalPath,
+                Scale = scale,
+                OffsetX = offsetX,
+                OffsetY = offsetY,
+                HideAnimatedSpine = hideAnimatedSpine
+            });
+        }
+
+        var ws = new WorkshopModWorkspace
+        {
+            Manifest = existingPkg.Manifest,
+            Patches = existingPkg.Patches.ToList(),
+            HeroPortraits = portraits,
+            Localization = existingPkg.LocalizationOverlay
+        };
+        ws.Manifest.IsVisualOnly = true;
+        ws.Manifest.Scope = "cosmetic-only";
+
+        var (saveOk, saveErr, _, pkgHash) = SaveWorkspaceAtomic(ws);
+        if (!saveOk)
+            return (false, 400, saveErr, null);
+
+        _modHost.Reload();
+        return (true, 200, null, new
+        {
+            ok = true,
+            packId,
+            hero = cleanHero,
+            customArtFile = logicalPath,
+            scale,
+            offsetX,
+            offsetY,
+            hideAnimatedSpine,
+            previewUrl = $"/api/workshop/mods/{packId}/assets/{logicalPath}",
+            packageHash = pkgHash,
+            asset = assetInfo,
+            messageZh = $"已保存英雄「{cleanHero}」立绘配置并热刷新。"
+        });
+    }
+
+    private (bool Found, ModPackage? Pkg) TryLoadDiskPackageForVisualSkin(string packId)
+    {
+        string modDir = ResolveSafeModDir(packId);
+        if (!Directory.Exists(modDir) || !File.Exists(Path.Combine(modDir, "mod.json")))
+            return (false, null);
+        var issues = new List<ModValidationIssue>();
+        var pkg = ModLoader.LoadSinglePackage(modDir, packId, issues);
+        return (pkg != null, pkg);
+    }
+
 }

@@ -1706,6 +1706,7 @@ public static class AuraEngine
                     // 跑满 5 轮仍未收敛 → 捕获到真实反馈环（左脚踩右脚），切换为自洽对称冷启动首轮并持久化 CyclicAuraState
                     if (!tier2Converged && cyclicAuras.Count > 0)
                     {
+                        BazaarCore.Combat.CoreAnomalyCounters.RecordAuraNonConvergent();
                         activeCyclicState ??= (p1.CyclicAuraRuntime ??= new CyclicAuraState());
                         InitializeActiveCyclicStateFromColdStart(
                             activeCyclicState,
@@ -2310,7 +2311,7 @@ public static class AuraEngine
             }
             for (int i = 0; i < buf.EnchCardAttrs.Count; i++)
             {
-                var (t, attr, _, _) = buf.EnchCardAttrs[i];
+                var (t, attr, _, _, _) = buf.EnchCardAttrs[i];
                 var key = (t, attr);
                 if (!enchBase.ContainsKey(key))
                 {
@@ -2813,7 +2814,7 @@ public static class AuraEngine
     private sealed class AuraStagingBuffer
     {
         public readonly List<(CardInstance Target, string Attr, string Op, double Value)> CardAttrs = new(32);
-        public readonly List<(CardInstance Target, string Attr, string Op, double Value)> EnchCardAttrs = new(4);
+        public readonly List<(CardInstance Target, string Attr, string Op, double Value, string? EnchOwner)> EnchCardAttrs = new(4);
         public readonly List<(PlayerState Target, string Attr, string Op, double Value)> PlayerAttrs = new(8);
         public readonly List<(CardInstance Target, string Tag)> CardTags = new(16);
         public readonly List<(CardInstance Target, string Tag)> CardRemovedTags = new(8);
@@ -3031,8 +3032,8 @@ public static class AuraEngine
             }
             for (int i = 0; i < EnchCardAttrs.Count; i++)
             {
-                var (t, attr, op, val) = EnchCardAttrs[i];
-                t.ApplyEnchantmentAuraAttribute(attr, op, val);
+                var (t, attr, op, val, enchOwner) = EnchCardAttrs[i];
+                t.ApplyEnchantmentAuraAttribute(attr, op, val, enchOwner);
             }
             for (int i = 0; i < PlayerAttrs.Count; i++)
             {
@@ -3396,6 +3397,8 @@ public static class AuraEngine
         ThreadScratch scratch)
     {
         string auraId = aura.Id ?? string.Empty;
+        string? enchOwner = isEnchAura ? sourceCard.GetEnchantmentOwner(aura) : null;
+        string scopedAuraId = !string.IsNullOrEmpty(enchOwner) ? $"{enchOwner}:{auraId}" : auraId;
         switch (meta.ActionKind)
         {
             case AuraActionKind.CardModifyAttribute:
@@ -3428,11 +3431,11 @@ public static class AuraEngine
                         ? EvaluateAuraCardValueForTarget(valNode!, target, sourceCard, ctx)
                         : sharedVal;
                     if (double.IsNaN(val) || double.IsInfinity(val)) val = 0;
-                    if (isEnchAura && ReferenceEquals(target, sourceCard) && target.HasIsolatedEnchantmentAttribute(attr))
-                        staging.EnchCardAttrs.Add((target, attr, op, val));
+                    if (isEnchAura && ReferenceEquals(target, sourceCard) && (target.HasIsolatedEnchantmentAttributeFor(enchOwner, attr) || target.HasIsolatedEnchantmentAttribute(attr)))
+                        staging.EnchCardAttrs.Add((target, attr, op, val, enchOwner));
                     else
                         staging.CardAttrs.Add((target, attr, op, val));
-                    staging.RecordCardTarget(sourceCard.InstanceId, auraId, target.InstanceId);
+                    staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
 
                     if (flyingGranters != null && meta.WritesFlying && val > 0 && !string.Equals(op, "Subtract", StringComparison.OrdinalIgnoreCase))
                         flyingGranters[target] = sourceCard;
@@ -3454,7 +3457,7 @@ public static class AuraEngine
                 for (int i = 0; i < targets.Count; i++)
                 {
                     staging.PlayerAttrs.Add((targets[i], attr, op, val));
-                    staging.RecordPlayerTarget(sourceCard.InstanceId, auraId, targets[i].PlayerId);
+                    staging.RecordPlayerTarget(sourceCard.InstanceId, scopedAuraId, targets[i].PlayerId);
                 }
                 targets.Clear();
                 break;
@@ -3467,7 +3470,7 @@ public static class AuraEngine
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
-                    staging.RecordCardTarget(sourceCard.InstanceId, auraId, target.InstanceId);
+                    staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
                     for (int t = 0; t < action.Tags.Count; t++)
                         staging.CardTags.Add((target, action.Tags[t]));
                 }
@@ -3507,7 +3510,7 @@ public static class AuraEngine
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
-                    staging.RecordCardTarget(sourceCard.InstanceId, auraId, target.InstanceId);
+                    staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
                     for (int t = 0; t < tags.Count; t++)
                         staging.CardTags.Add((target, tags[t]));
                 }
@@ -3524,7 +3527,7 @@ public static class AuraEngine
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
-                    staging.RecordCardTarget(sourceCard.InstanceId, auraId, target.InstanceId);
+                    staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
                     for (int t = 0; t < action.Tags.Count; t++)
                         staging.CardRemovedTags.Add((target, action.Tags[t]));
                 }
@@ -3564,7 +3567,7 @@ public static class AuraEngine
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var target = targets[i];
-                    staging.RecordCardTarget(sourceCard.InstanceId, auraId, target.InstanceId);
+                    staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
                     for (int t = 0; t < tags.Count; t++)
                         staging.CardRemovedTags.Add((target, tags[t]));
                 }

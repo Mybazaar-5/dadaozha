@@ -640,6 +640,7 @@
 
     const ab = Object.assign({}, v14.builderState.preservedExtra || {}, {
       activeIn: $('abActiveIn').value || 'HandOnly',
+      priority: ($('abPriority') && $('abPriority').value) || 'Medium',
       trigger,
       action: finalAction,
     });
@@ -984,6 +985,7 @@
     if (mode === 'ability') {
       const existing = editKey !== null ? getAbilitiesMap(hostInfo)[editKey] : null;
       $('abTriggerSearch').value = '';
+      if ($('abPriority')) $('abPriority').value = (existing && existing.priority) || 'Medium';
       if (existing) {
         v14.builderState.preservedExtra = extractExtraFields(existing, new Set(['id', 'trigger', 'activeIn', 'action', 'prerequisites']));
         const trig = existing.trigger || {};
@@ -1720,7 +1722,15 @@
               <select data-hf="scope" data-hi="${hi}">
                 ${scopeList.map((sc) => `<option value="${escapeHtml(sc.id)}" ${sc.id === (h.scope || 'SelfCard') ? 'selected' : ''}>${escapeHtml(sc.nameZh || HOOK_SCOPE_ZH[sc.id] || sc.id)}</option>`).join('')}
               </select>
-              <input type="number" min="1" max="200" value="${escapeHtml(safeNumAttr(h.maxTriggersPerCombat))}" placeholder="不限次数" data-hf="maxTriggersPerCombat" data-hi="${hi}" style="width:92px;" />
+              <input type="number" min="1" max="200" value="${escapeHtml(safeNumAttr(h.maxTriggersPerCombat))}" placeholder="不限次数" data-hf="maxTriggersPerCombat" data-hi="${hi}" style="width:88px;" />
+            </div>
+          </label>
+          <label class="field"><span>触发优先级 (Priority) 与内置冷却 (ms)</span>
+            <div class="inline-pair">
+              <select data-hf="priority" data-hi="${hi}">
+                ${['Immediate', 'Highest', 'High', 'Medium', 'Low', 'Lowest'].map((pr) => `<option value="${pr}" ${pr === (h.priority || 'Medium') ? 'selected' : ''}>${pr}${pr === 'Medium' ? ' (默认)' : (pr === 'Immediate' ? ' (高危)' : '')}</option>`).join('')}
+              </select>
+              <input type="number" min="0" max="60000" step="50" value="${escapeHtml(safeNumAttr(h.internalCooldownMs))}" placeholder="ICD(ms)" data-hf="internalCooldownMs" data-hi="${hi}" style="width:88px;" />
             </div>
           </label>
         </div>
@@ -1744,7 +1754,7 @@
       el.addEventListener('change', () => {
         const hi = parseInt(el.dataset.hi, 10);
         const f = el.dataset.hf;
-        mech.hooks[hi][f] = f === 'maxTriggersPerCombat' ? (el.value === '' ? undefined : parseInt(el.value, 10)) : el.value;
+        mech.hooks[hi][f] = (f === 'maxTriggersPerCombat' || f === 'internalCooldownMs') ? (el.value === '' ? undefined : parseInt(el.value, 10)) : el.value;
         B().markDirty(true);
         renderMechanicEditor();
       });
@@ -1894,7 +1904,7 @@
       renderPrereqFields('abAura');
       updateAffixBuilderPreview();
     });
-    ['abTriggerType', 'abTriggerType2', 'abTriggerSubjectMode', 'abTriggerSubjectTag', 'abTriggerSubjectHiddenTag', 'abActiveIn',
+    ['abTriggerType', 'abTriggerType2', 'abTriggerSubjectMode', 'abTriggerSubjectTag', 'abTriggerSubjectHiddenTag', 'abActiveIn', 'abPriority',
       'abAuraActionType', 'abAuraTargetMode', 'abAuraTargetTag', 'abAuraAttr', 'abAuraOp', 'abAuraValMode', 'abAuraValInput',
       'abAuraActiveIn', 'abAuraVfxKey']
       .forEach((id) => $(id)?.addEventListener('change', updateAffixBuilderPreview));

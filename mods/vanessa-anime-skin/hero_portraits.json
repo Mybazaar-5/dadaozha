@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "modId": "vanessa-anime-skin",
+  "heroPortraits": [
+    {
+      "hero": "Vanessa",
+      "customArtFile": "assets/hero_vanessa.png",
+      "scale": 1.0,
+      "offsetX": 0.0,
+      "offsetY": 0.0,
+      "hideAnimatedSpine": true
+    }
+  ]
+}

@@ -275,12 +275,16 @@ public static class EndlessTowerScaler
             : Math.Min(MaxOffenseMultiplier, 1.0 + 0.14 * k + 0.008 * k * k);
         double cdrPct = k == 0
             ? 0.0
-            : Math.Min(MaxCooldownReductionPct, (k / 5) * 0.04);
+            : Math.Min(MaxCooldownReductionPct, (k / 5) * 0.04 + (clampedDay >= 35 ? 0.04 : 0.0));
 
         bool isMilestone = clampedDay >= 15 && clampedDay % 5 == 0;
-        int prestigeRestore = isMilestone ? 3 : 0;
+        int prestigeRestore = 0; // Milestone 2 声望重做：取消每 5 天自动回 3 声望，保留金币里程碑奖励
         int bonusGold = isMilestone ? 10 + 2 * k : 0;
-        int guaranteedEnchants = k / 10;
+        int guaranteedEnchants = clampedDay >= 50 ? 3
+                               : clampedDay >= 40 ? 3
+                               : clampedDay >= 30 ? 2
+                               : clampedDay >= 11 ? 1
+                               : 0;
         CardTier minTier = clampedDay >= 20 ? CardTier.Legendary
                          : clampedDay >= 11 ? CardTier.Diamond
                          : CardTier.Bronze;
@@ -363,6 +367,25 @@ public sealed record BossRushWaveConfig(
 public static class BossRushCatalog
 {
     public const int StandardTotalWaves = 10;
+    public const int AdvancedTotalWaves = 30;
+    public const int MaxTotalWaves = 50;
+
+    /// <summary>Boss 车轮战各波次 Boss 总技能数硬上限（第 6 波起接入无尽体系补技，最高硬封顶 20 枚）。</summary>
+    public static int GetBossTotalSkillCapForWave(int wave)
+    {
+        if (wave < 6) return 0;
+        if (wave <= 10) return 8;
+        if (wave <= 20) return 12;
+        if (wave <= 30) return 16;
+        return 20;
+    }
+
+    /// <summary>Boss 车轮战每 5 波关底 Boss 挂载的白名单非对称战斗海克斯数量（10~25 波 1 枚，30~50+ 波 2 枚）。</summary>
+    public static int GetBossCombatHextechCountForWave(int wave)
+    {
+        if (wave < 10 || wave % 5 != 0) return 0;
+        return wave >= 30 ? 2 : 1;
+    }
 
     private static readonly string[] EarlyTierBosses =
     [

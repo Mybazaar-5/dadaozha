@@ -358,8 +358,14 @@ internal sealed class CardTextureCache
     internal sealed class ShaderSlotProfile
     {
         public int PrimaryTexturePropId = -1;
+        public string PrimaryTexturePropName = string.Empty;
         public int[] SecondaryParallaxPropIds = Array.Empty<int>();
+        public string[] SecondaryParallaxPropNames = Array.Empty<string>();
     }
+
+    private readonly Dictionary<int, Texture2D> _flippedTextureCache = new();
+    private readonly Queue<int> _flippedTextureOrder = new();
+    private const int MaxFlippedTextureCacheEntries = 64;
 
     internal readonly struct CacheStats
     {
@@ -730,6 +736,15 @@ internal sealed class CardTextureCache
             UnityEngine.Object.Destroy(_transparent1x1);
             _transparent1x1 = null;
         }
+        foreach (var kv in _flippedTextureCache)
+        {
+            if (kv.Value != null)
+            {
+                try { UnityEngine.Object.Destroy(kv.Value); } catch { }
+            }
+        }
+        _flippedTextureCache.Clear();
+        _flippedTextureOrder.Clear();
     }
 
     internal sealed class MaterialTextureSnapshot
@@ -738,11 +753,13 @@ internal sealed class CardTextureCache
         public Shader OriginalShader;
         public int PrimaryPropId = -1;
         public Texture OriginalPrimaryTex;
-        public (int PropId, Texture OriginalTex)[] SecondaryOriginalTexs = Array.Empty<(int, Texture)>();
+        public Vector2 OriginalPrimaryScale = Vector2.one;
+        public Vector2 OriginalPrimaryOffset = Vector2.zero;
+        public (int PropId, Texture OriginalTex, Vector2 Scale, Vector2 Offset)[] SecondaryOriginalTexs = Array.Empty<(int, Texture, Vector2, Vector2)>();
         public bool HadPremiumKeyword;
     }
 
-    /// <summary>在首次覆写某张卡牌的实例化材质前抓取原版贴图快照，供禁用 Mod/切服/池化回退时无损恢复原版借壳贴图。</summary>
+    /// <summary>在首次覆写某张卡牌的实例化材质前抓取原版贴图与 UV 快照，供禁用 Mod/切服/池化回退时无损恢复原版借壳贴图。</summary>
     internal MaterialTextureSnapshot CaptureOriginalMaterialState(Material instanceMaterial)
     {
         if (instanceMaterial == null || instanceMaterial.shader == null) return null;
@@ -756,16 +773,18 @@ internal sealed class CardTextureCache
                 OriginalShader = shader,
                 PrimaryPropId = profile.PrimaryTexturePropId,
                 OriginalPrimaryTex = profile.PrimaryTexturePropId >= 0 ? instanceMaterial.GetTexture(profile.PrimaryTexturePropId) : null,
+                OriginalPrimaryScale = profile.PrimaryTexturePropId >= 0 ? instanceMaterial.GetTextureScale(profile.PrimaryTexturePropId) : Vector2.one,
+                OriginalPrimaryOffset = profile.PrimaryTexturePropId >= 0 ? instanceMaterial.GetTextureOffset(profile.PrimaryTexturePropId) : Vector2.zero,
                 HadPremiumKeyword = instanceMaterial.IsKeywordEnabled("_ISPREMIUM_ON"),
             };
 
             if (profile.SecondaryParallaxPropIds.Length > 0)
             {
-                var arr = new (int PropId, Texture OriginalTex)[profile.SecondaryParallaxPropIds.Length];
+                var arr = new (int PropId, Texture OriginalTex, Vector2 Scale, Vector2 Offset)[profile.SecondaryParallaxPropIds.Length];
                 for (int i = 0; i < profile.SecondaryParallaxPropIds.Length; i++)
                 {
                     int pid = profile.SecondaryParallaxPropIds[i];
-                    arr[i] = (pid, instanceMaterial.GetTexture(pid));
+                    arr[i] = (pid, instanceMaterial.GetTexture(pid), instanceMaterial.GetTextureScale(pid), instanceMaterial.GetTextureOffset(pid));
                 }
                 snap.SecondaryOriginalTexs = arr;
             }
@@ -777,7 +796,7 @@ internal sealed class CardTextureCache
         }
     }
 
-    /// <summary>将之前覆写过自定义 PNG 的实例材质无损还原回原版贴图与关键字，彻底杜绝自定义卡与原版卡串图。</summary>
+    /// <summary>将之前覆写过自定义 PNG 或水平镜像 UV 的实例材质无损还原回原版贴图与关键字，彻底杜绝自定义卡与原版卡串图。</summary>
     internal bool RestoreOriginalMaterialState(Material instanceMaterial, MaterialTextureSnapshot snapshot)
     {
         if (instanceMaterial == null || snapshot == null) return false;
@@ -791,15 +810,27 @@ internal sealed class CardTextureCache
             if (snapshot.PrimaryPropId >= 0 && instanceMaterial.HasProperty(snapshot.PrimaryPropId))
             {
                 instanceMaterial.SetTexture(snapshot.PrimaryPropId, snapshot.OriginalPrimaryTex);
+                try
+                {
+                    instanceMaterial.SetTextureScale(snapshot.PrimaryPropId, snapshot.OriginalPrimaryScale);
+                    instanceMaterial.SetTextureOffset(snapshot.PrimaryPropId, snapshot.OriginalPrimaryOffset);
+                }
+                catch { }
             }
             if (snapshot.SecondaryOriginalTexs != null)
             {
                 for (int i = 0; i < snapshot.SecondaryOriginalTexs.Length; i++)
                 {
-                    var (pid, tex) = snapshot.SecondaryOriginalTexs[i];
+                    var (pid, tex, sc, off) = snapshot.SecondaryOriginalTexs[i];
                     if (pid >= 0 && instanceMaterial.HasProperty(pid))
                     {
                         instanceMaterial.SetTexture(pid, tex);
+                        try
+                        {
+                            instanceMaterial.SetTextureScale(pid, sc);
+                            instanceMaterial.SetTextureOffset(pid, off);
+                        }
+                        catch { }
                     }
                 }
             }
@@ -820,9 +851,9 @@ internal sealed class CardTextureCache
     }
 
     /// <summary>
-    /// 铁律一：对原版 URP 实例材质执行 Shader 属性自省与安全贴图注入（防粉块 &amp; 防原版视差前景穿透）。
+    /// 铁律一：对原版 URP 实例材质执行 Shader 属性自省与安全贴图注入（防粉块 &amp; 防原版视差前景穿透），支持仅主插画水平镜像。
     /// </summary>
-    internal bool ApplyTextureToUrpMaterial(Material instanceMaterial, Texture2D customTex, bool disableParallaxPremium)
+    internal bool ApplyTextureToUrpMaterial(Material instanceMaterial, Texture2D customTex, bool disableParallaxPremium, bool flipHorizontal = false)
     {
         if (instanceMaterial == null || customTex == null || instanceMaterial.shader == null)
         {
@@ -846,6 +877,10 @@ internal sealed class CardTextureCache
             {
                 try { instanceMaterial.DisableKeyword("_ISPREMIUM_ON"); } catch { }
             }
+            if (flipHorizontal)
+            {
+                ApplyHorizontalFlipToUrpMaterial(instanceMaterial, flipHorizontal: true);
+            }
             return true;
         }
 
@@ -855,10 +890,132 @@ internal sealed class CardTextureCache
             instanceMaterial.shader = safeShader;
             if (instanceMaterial.HasProperty("_BaseMap")) instanceMaterial.SetTexture("_BaseMap", customTex);
             else if (instanceMaterial.HasProperty("_MainTex")) instanceMaterial.SetTexture("_MainTex", customTex);
+            if (flipHorizontal)
+            {
+                ApplyHorizontalFlipToUrpMaterial(instanceMaterial, flipHorizontal: true);
+            }
             return true;
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// 仅对 3D 卡牌实例材质的插画贴图做水平镜像（优先改 _ST UV 缩放/偏移；若 Shader 未消费 _ST 则降级 GPU Blit 缓存翻转贴图），
+    /// 严禁翻转整卡 Transform.localScale.x，确保边框、品阶与数值数字保持正向。
+    /// </summary>
+    internal bool ApplyHorizontalFlipToUrpMaterial(Material instanceMaterial, bool flipHorizontal)
+    {
+        if (instanceMaterial == null || instanceMaterial.shader == null) return false;
+        if (!flipHorizontal) return true;
+
+        ShaderSlotProfile profile = GetOrBuildShaderProfile(instanceMaterial.shader);
+        if (profile.PrimaryTexturePropId >= 0)
+        {
+            bool appliedPrimary = ApplyHorizontalFlipToSlot(instanceMaterial, profile.PrimaryTexturePropId, profile.PrimaryTexturePropName);
+            for (int i = 0; i < profile.SecondaryParallaxPropIds.Length; i++)
+            {
+                int secId = profile.SecondaryParallaxPropIds[i];
+                string secName = i < profile.SecondaryParallaxPropNames.Length ? profile.SecondaryParallaxPropNames[i] : string.Empty;
+                Texture secTex = instanceMaterial.GetTexture(secId);
+                if (secTex != null && !ReferenceEquals(secTex, _transparent1x1))
+                {
+                    ApplyHorizontalFlipToSlot(instanceMaterial, secId, secName);
+                }
+            }
+            return appliedPrimary;
+        }
+
+        if (instanceMaterial.HasProperty("_BaseMap"))
+        {
+            return ApplyHorizontalFlipToSlot(instanceMaterial, Shader.PropertyToID("_BaseMap"), "_BaseMap");
+        }
+        if (instanceMaterial.HasProperty("_MainTex"))
+        {
+            return ApplyHorizontalFlipToSlot(instanceMaterial, Shader.PropertyToID("_MainTex"), "_MainTex");
+        }
+        return false;
+    }
+
+    private bool ApplyHorizontalFlipToSlot(Material mat, int propId, string propName)
+    {
+        if (mat == null || propId < 0 || !mat.HasProperty(propId)) return false;
+
+        bool hasSt = !string.IsNullOrEmpty(propName) && mat.HasProperty(propName + "_ST");
+        if (hasSt)
+        {
+            try
+            {
+                Vector2 sc = mat.GetTextureScale(propId);
+                Vector2 off = mat.GetTextureOffset(propId);
+                if (sc.x > 0f)
+                {
+                    mat.SetTextureScale(propId, new Vector2(-sc.x, sc.y));
+                    mat.SetTextureOffset(propId, new Vector2(off.x + sc.x, off.y));
+                }
+                return true;
+            }
+            catch { }
+        }
+
+        // Shader 未消费 _ST 时降级为 GPU Blit 水平翻转缓存（仅翻转插画贴图本身）
+        Texture curTex = mat.GetTexture(propId);
+        if (curTex == null) return false;
+        Texture2D flipped = GetOrCreateHorizontallyFlippedTexture(curTex);
+        if (flipped != null)
+        {
+            mat.SetTexture(propId, flipped);
+            return true;
+        }
+        return false;
+    }
+
+    private Texture2D GetOrCreateHorizontallyFlippedTexture(Texture sourceTex)
+    {
+        if (sourceTex == null || sourceTex.width <= 0 || sourceTex.height <= 0) return null;
+        int srcId = sourceTex.GetInstanceID();
+        if (_flippedTextureCache.TryGetValue(srcId, out var cached) && cached != null)
+        {
+            return cached;
+        }
+
+        RenderTexture prevRt = RenderTexture.active;
+        RenderTexture tempRt = null;
+        try
+        {
+            int w = Mathf.Clamp(sourceTex.width, 1, 2048);
+            int h = Mathf.Clamp(sourceTex.height, 1, 2048);
+            tempRt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+            Graphics.Blit(sourceTex, tempRt, new Vector2(-1f, 1f), new Vector2(1f, 0f));
+
+            RenderTexture.active = tempRt;
+            var flipped = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false, linear: false);
+            flipped.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+            flipped.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+            flipped.wrapMode = TextureWrapMode.Clamp;
+
+            if (_flippedTextureCache.Count >= MaxFlippedTextureCacheEntries && _flippedTextureOrder.Count > 0)
+            {
+                int evictKey = _flippedTextureOrder.Dequeue();
+                if (_flippedTextureCache.TryGetValue(evictKey, out var oldTex))
+                {
+                    _flippedTextureCache.Remove(evictKey);
+                    if (oldTex != null) UnityEngine.Object.Destroy(oldTex);
+                }
+            }
+            _flippedTextureCache[srcId] = flipped;
+            _flippedTextureOrder.Enqueue(srcId);
+            return flipped;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            RenderTexture.active = prevRt;
+            if (tempRt != null) RenderTexture.ReleaseTemporary(tempRt);
+        }
     }
 
     private ShaderSlotProfile GetOrBuildShaderProfile(Shader shader)
@@ -871,6 +1028,7 @@ internal sealed class CardTextureCache
 
         var profile = new ShaderSlotProfile();
         var secondaryList = new List<int>();
+        var secondaryNameList = new List<string>();
         int propCount = shader.GetPropertyCount();
 
         int bestPrimaryScore = -1;
@@ -891,6 +1049,7 @@ internal sealed class CardTextureCache
                 if (bestPrimaryId >= 0 && !string.IsNullOrEmpty(bestPrimaryName) && IsParallaxLayerSlot(bestPrimaryName))
                 {
                     secondaryList.Add(bestPrimaryId);
+                    secondaryNameList.Add(bestPrimaryName);
                 }
                 bestPrimaryScore = score;
                 bestPrimaryId = propId;
@@ -899,11 +1058,14 @@ internal sealed class CardTextureCache
             else if (IsParallaxLayerSlot(propName))
             {
                 secondaryList.Add(propId);
+                secondaryNameList.Add(propName);
             }
         }
 
         profile.PrimaryTexturePropId = bestPrimaryId;
+        profile.PrimaryTexturePropName = bestPrimaryName ?? string.Empty;
         profile.SecondaryParallaxPropIds = secondaryList.ToArray();
+        profile.SecondaryParallaxPropNames = secondaryNameList.ToArray();
 
         lock (_shaderSync)
         {

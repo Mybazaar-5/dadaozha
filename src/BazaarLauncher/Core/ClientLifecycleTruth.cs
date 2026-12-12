@@ -276,23 +276,24 @@ internal static class ClientLifecycleTruth
             string appStateName = GameInspector.GetAppStateName() ?? string.Empty;
             if (appStateName is "CombatState" or "PVPCombatState") return;
 
-            var sot = Singleton<SearchOpponentTransition>.Instance;
-            if (IsUnityAlive(sot))
-            {
-                _sotIsTransitioningProp ??= sot.GetType().GetProperty("IsTransitioning", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (_sotIsTransitioningProp?.GetValue(sot) is bool tr && tr)
-                    return;
-            }
+            _sotIsTransitioningProp ??= typeof(SearchOpponentTransition).GetProperty(
+                "IsInTransition",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            if (_sotIsTransitioningProp?.GetValue(null) is bool tr && tr)
+                return;
 
-            _tpCardTooltipsBlockedField ??= tp.GetType().GetField("_cardTooltipsBlocked", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            bool blocked = _tpCardTooltipsBlockedField?.GetValue(tp) is bool b && b;
+            // TooltipParentComponent._cardTooltipsBlocked 为 private static bool，必须按 BindingFlags.Static 读取与复位
+            _tpCardTooltipsBlockedField ??= tp.GetType().GetField(
+                "_cardTooltipsBlocked",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            bool blocked = _tpCardTooltipsBlockedField?.GetValue(null) is bool b && b;
             if (ClientLifecycleDecisionMath.ShouldReleaseStuckCardTooltipsBlock(
                 isCombatRunState: false,
                 isCombatAppState: false,
                 isSearchOpponentTransitioning: false,
                 isCardTooltipsBlocked: blocked))
             {
-                _tpCardTooltipsBlockedField.SetValue(tp, false);
+                _tpCardTooltipsBlockedField.SetValue(null, false);
             }
         }
         catch { }
@@ -339,11 +340,38 @@ internal static class ClientLifecycleTruth
     {
         if (!IsUnityAlive(ctrl)) return;
         EnsureHandles();
-        // 仅解除非战斗态 TooltipParentComponent._cardTooltipsBlocked 静态粘滞；
+        // 解除非战斗态 TooltipParentComponent._cardTooltipsBlocked 静态粘滞；
         // 严禁基于 IsAlreadyBeingDisplayed() 在 MainPointerUp/ResolveMobilePassThroughTap Prefix 清零 _cardState：
         // 实机已验证二段点击时 IsAlreadyBeingDisplayed() 可能返回 false，强行归零会导致 0->1->0->1 死循环无法进入 ProceedClick！
         // _cardState 复位交由原生 CheckForDeselect 与 OnDisable 负责。
         ReleaseStuckCardTooltipsBlockIfSafe();
+
+        // 对称自愈 CardController.IsAnyCardDragging 静态粘滞（无活体拖拽卡时误锁 ShowTooltips）
+        try
+        {
+            if (CardController.IsAnyCardDragging)
+            {
+                var draggedCard = CardController.DraggedCard;
+                bool activeDragAlive = false;
+                if (draggedCard != null && Data.CardAndSkillLookup != null)
+                {
+                    var draggedCtrl = Data.CardAndSkillLookup.GetCardController(draggedCard);
+                    activeDragAlive = draggedCtrl is ItemController ic && IsUnityAlive(ic) && ic.IsDragging;
+                }
+                if (!activeDragAlive)
+                {
+                    var setDragging = typeof(CardController).GetProperty(
+                        "IsAnyCardDragging",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)?.GetSetMethod(true);
+                    setDragging?.Invoke(null, new object[] { false });
+                    var setDragged = typeof(CardController).GetProperty(
+                        "DraggedCard",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)?.GetSetMethod(true);
+                    setDragged?.Invoke(null, new object[] { null });
+                }
+            }
+        }
+        catch { }
     }
 
     internal static void ReconcileCardPreviewStateOnExitOrDisable(CardController ctrl, bool forceReset = false)
@@ -365,8 +393,14 @@ internal static class ClientLifecycleTruth
             if (decision.ShouldReset)
             {
                 _ccCardStateField.SetValue(ctrl, decision.NextCardState);
+                RecordFlightEvent("TAP_STATE_RECONCILED", $"from={st} to={decision.NextCardState} force={forceReset} locked={locked} disp={displayed}");
             }
         }
         catch { }
+    }
+
+    internal static void RecordFlightEvent(string tag, string detail)
+    {
+        FlightRingBuffer.Record(tag, detail);
     }
 }

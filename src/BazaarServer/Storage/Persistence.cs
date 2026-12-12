@@ -2013,17 +2013,10 @@ public sealed partial class Persistence : IDisposable
             IsTainted: false);
     }
 
-    public static string ResolveModeKey(ESpecialModeId mode) => mode switch
-    {
-        ESpecialModeId.EndlessTower => "endless_tower",
-        ESpecialModeId.CrossHeroMayhem => "cross_hero",
-        ESpecialModeId.MutatorChallenge => "mutator",
-        ESpecialModeId.DailyChallenge => "daily",
-        ESpecialModeId.BossRush => "boss_rush",
-        ESpecialModeId.SandboxLab => "sandbox",
-        ESpecialModeId.HextechAugments => "hextech",
-        _ => "standard",
-    };
+    public static string ResolveModeKey(ESpecialModeId mode) =>
+        mode == ESpecialModeId.SandboxLab
+            ? "sandbox"
+            : GameModeCatalog.Get(mode).PartitionKey;
 
     public RunRow? LoadRun(string runId)
     {

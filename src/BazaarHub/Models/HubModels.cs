@@ -163,6 +163,8 @@ public sealed class HubPreferences
     public string CustomServerUrl { get; set; } = "http://127.0.0.1:8080";
     public List<string> SavedCustomServers { get; set; } = new();
     public bool AutoSyncBeforeLaunch { get; set; } = true;
+    /// <summary>用户在自建服模式下的「脱离 Steam 启动依赖」偏好（切入纯净官方原版置灰锁定为 false，切回自建服时自动恢复）。</summary>
+    public bool RememberedSelfHostedBypassSteam { get; set; } = true;
     public PerformanceTuningOptions PerformanceOptions { get; set; } = PerformanceTuningOptions.CreateRecommended();
 }
 
@@ -190,7 +192,7 @@ public sealed class ServerProbeResult
 /// </summary>
 public static class LauncherConstants
 {
-    private const string FallbackHubVersion = "16.3";
+    private const string FallbackHubVersion = "16.4";
 
     /// <summary>
     /// 启动器版本号（D7-P1-01：动态读取根级 Directory.Build.props 注入的 AssemblyInformationalVersion）。
@@ -221,6 +223,7 @@ public static class LauncherConstants
     }
 
     public const string LocalStandaloneUrl = "http://127.0.0.1:8080";
+    public const string DoorstopConfigFileName = "doorstop_config.ini";
     public const string LauncherCfgRelativePath = @"BepInEx\config\local.thebazaar.bazaarlauncher.cfg";
     public const string BepInExCfgRelativePath = @"BepInEx\config\BepInEx.cfg";
     public const string BootConfigRelativePath = @"TheBazaar_Data\boot.config";

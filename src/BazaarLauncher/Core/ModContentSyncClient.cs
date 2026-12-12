@@ -26,6 +26,8 @@ internal sealed partial class ModContentSyncClient
         public string[] AllZh = Array.Empty<string>();
         public string TitlePrefixRich = string.Empty;
         public string[] ExtraLinesZh = Array.Empty<string>();
+        public string CompactBadgeText = string.Empty;
+        public bool IsCompactLayout = false;
     }
 
     private static volatile Dictionary<string, MultiEnchantmentEntry> _multiEnchantments
@@ -53,11 +55,21 @@ internal sealed partial class ModContentSyncClient
         return list.Count > 0 ? list.ToArray() : Array.Empty<string>();
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, ServerCustomContentItem> s_virtualHextechByTemplateGuid = new();
+
+    /// <summary>按纯虚拟海克斯 TemplateId（UUIDv5）检索已同步的 sys_hextech 视觉绑定项，供 JsonGameDataManager.GetCardById 零壳拦截使用。</summary>
+    internal static bool IsSystemHextechBinding(string modId, string customId)
+        => string.Equals(modId, "system.hextech", StringComparison.OrdinalIgnoreCase)
+           || (!string.IsNullOrEmpty(customId) && customId.StartsWith("hex_", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool TryGetVirtualHextechItem(Guid templateId, out ServerCustomContentItem item)
+        => s_virtualHextechByTemplateGuid.TryGetValue(templateId, out item);
+
     private static void UpdateMultiEnchantmentSideband(JObject root)
     {
         if (root == null) return;
         int maxSlots = root["maxEnchantmentSlots"]?.Value<int>() ?? 1;
-        CurrentMaxEnchantmentSlots = Math.Max(1, Math.Min(3, maxSlots));
+        CurrentMaxEnchantmentSlots = Math.Max(1, Math.Min(64, maxSlots));
         var next = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
         if (root["extraEnchantments"] is JObject eeObj)
         {
@@ -68,6 +80,8 @@ internal sealed partial class ModContentSyncClient
                 var allZh = ReadNonEmptyStrings(itemObj["allZh"] as JArray);
                 string prefix = itemObj["titlePrefixRich"]?.ToString() ?? string.Empty;
                 var lines = ReadNonEmptyStrings(itemObj["extraLinesZh"] as JArray);
+                string compactBadge = itemObj["compactBadgeText"]?.ToString() ?? string.Empty;
+                bool isCompact = itemObj["isCompactLayout"]?.Value<bool>() ?? (all.Length >= 5);
                 if (!string.IsNullOrEmpty(prefix) || lines.Length > 0)
                 {
                     next[prop.Name] = new MultiEnchantmentEntry
@@ -76,6 +90,8 @@ internal sealed partial class ModContentSyncClient
                         AllZh = allZh,
                         TitlePrefixRich = prefix,
                         ExtraLinesZh = lines,
+                        CompactBadgeText = compactBadge,
+                        IsCompactLayout = isCompact,
                     };
                 }
             }
@@ -1380,7 +1396,7 @@ internal sealed partial class ModContentSyncClient
             }
         }
 
-        contents.Add(new ServerCustomContentItem
+        var contentItem = new ServerCustomContentItem
         {
             ModId = modId,
             CustomId = customId,
@@ -1391,7 +1407,12 @@ internal sealed partial class ModContentSyncClient
             DescZh = descZh,
             ArtSha256 = artSha,
             LocalArtPath = localArtPath,
-        });
+        };
+        contents.Add(contentItem);
+        if (IsSystemHextechBinding(modId, customId) && Guid.TryParse(baseTemplateId, out Guid hexTplGuid) && hexTplGuid != Guid.Empty)
+        {
+            s_virtualHextechByTemplateGuid[hexTplGuid] = contentItem;
+        }
 
         bool? explicitPatch = (bool?)bo["isPatchOverride"];
         bool? explicitBorrow = (bool?)bo["isCustomBorrowShell"];
@@ -1415,7 +1436,9 @@ internal sealed partial class ModContentSyncClient
             && !string.IsNullOrWhiteSpace(baseTemplateId)
             && (resolvedTarget == CardVisualTarget.EncounterPortrait || resolvedTarget == CardVisualTarget.EncounterBackground);
 
-        if (!string.IsNullOrEmpty(localArtPath) || monsterPreview != null)
+        bool flipArtHorizontal = (bool?)bo["flipArtHorizontal"] ?? false;
+
+        if (!string.IsNullOrEmpty(localArtPath) || monsterPreview != null || flipArtHorizontal)
         {
             visuals.Add(new CardVisualBinding
             {
@@ -1424,7 +1447,7 @@ internal sealed partial class ModContentSyncClient
                 CustomCardId = customId,
                 TemplateId = (isDirectTemplateOverride || keepEncounterBaseTpl) ? baseTemplateId : null,
                 Target = resolvedTarget,
-                LocalImagePath = localArtPath,
+                LocalImagePath = localArtPath ?? string.Empty,
                 ContentSha256 = artSha,
                 BgArtPath = string.IsNullOrEmpty(localBgArtPath) ? null : localBgArtPath,
                 BgArtSha256 = string.IsNullOrEmpty(bgArtSha) ? null : bgArtSha,
@@ -1432,6 +1455,12 @@ internal sealed partial class ModContentSyncClient
                 IsCustomBorrowShell = isCustomBorrowShell,
                 MonsterPreview = monsterPreview,
                 DisableParallaxPremium = (bool?)bo["disableParallaxPremium"] ?? true,
+                FlipArtHorizontal = flipArtHorizontal,
+                HeroPortraitHero = (string)bo["heroPortraitHero"],
+                HeroPortraitScale = (float?)bo["heroPortraitScale"] ?? 1.0f,
+                HeroPortraitOffsetX = (float?)bo["heroPortraitOffsetX"] ?? 0.0f,
+                HeroPortraitOffsetY = (float?)bo["heroPortraitOffsetY"] ?? 0.0f,
+                HeroPortraitHideAnimatedSpine = (bool?)bo["heroPortraitHideAnimatedSpine"] ?? true,
                 Priority = string.IsNullOrWhiteSpace(instanceId) ? 100 : 500,
             });
         }

@@ -19,6 +19,9 @@ public enum CardVisualTarget
 
     /// <summary>遭遇卡背景底图（EncounterController / CardFrameController）。</summary>
     EncounterBackground = 3,
+
+    /// <summary>英雄立绘/皮肤覆盖（EncounterController.SetupHero / SetupEncounterController）。</summary>
+    HeroPortrait = 4,
 }
 
 /// <summary>
@@ -50,6 +53,9 @@ public sealed class CardVisualBinding
     /// <summary>替换静态 PNG 时是否默认关闭原版视差闪卡关键字 _ISPREMIUM_ON 防止边缘拉伸。</summary>
     public bool DisableParallaxPremium { get; set; } = true;
 
+    /// <summary>是否仅对卡牌插画贴图执行水平镜像（用于镜渊倒转仪方向反转，严禁翻转整卡 Transform）。</summary>
+    public bool FlipArtHorizontal { get; set; }
+
     /// <summary>同级冲突时的覆盖优先级（越大越优先）。</summary>
     public int Priority { get; set; }
 
@@ -67,6 +73,21 @@ public sealed class CardVisualBinding
 
     /// <summary>可选自定义野怪悬停预览数据（P0-21）。</summary>
     public CardMonsterPreviewInfo? MonsterPreview { get; set; }
+
+    /// <summary>VisualTarget == HeroPortrait 时的目标英雄名（如 Vanessa）。</summary>
+    public string? HeroPortraitHero { get; set; }
+
+    /// <summary>VisualTarget == HeroPortrait 时的立绘缩放倍率（0.3 ~ 3.0）。</summary>
+    public float HeroPortraitScale { get; set; } = 1.0f;
+
+    /// <summary>VisualTarget == HeroPortrait 时的局部 X 偏移（-500 ~ 500）。</summary>
+    public float HeroPortraitOffsetX { get; set; }
+
+    /// <summary>VisualTarget == HeroPortrait 时的局部 Y 偏移（-500 ~ 500）。</summary>
+    public float HeroPortraitOffsetY { get; set; }
+
+    /// <summary>VisualTarget == HeroPortrait 时是否隐藏原版 Spine 动态骨架防重叠穿模。</summary>
+    public bool HeroPortraitHideAnimatedSpine { get; set; } = true;
 }
 
 /// <summary>

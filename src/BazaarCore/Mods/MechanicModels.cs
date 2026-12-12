@@ -355,8 +355,18 @@ public sealed class MechanicHookDefinition
     [JsonPropertyName("filter")]
     public MechanicHookFilter? Filter { get; set; }
 
+    /// <summary>
+    /// 触发优先级（官方 6 档：Immediate &gt; Highest &gt; High &gt; Medium(默认) &gt; Low &gt; Lowest）。
+    /// </summary>
+    [JsonPropertyName("priority")]
+    public string? Priority { get; set; } = "Medium";
+
     [JsonPropertyName("maxTriggersPerCombat")]
     public int? MaxTriggersPerCombat { get; set; }
+
+    /// <summary>可选：单钩子内部冷却毫秒（ICD），用于防止高优先级钩子在同一毫秒内高频连触。</summary>
+    [JsonPropertyName("internalCooldownMs")]
+    public int? InternalCooldownMs { get; set; }
 
     [JsonPropertyName("steps")]
     public List<MechanicStep> Steps { get; set; } = new();
@@ -491,7 +501,7 @@ public sealed class MechanicDefinition
     public static readonly IReadOnlySet<string> AllowedTargetModes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "Self", "HookTarget", "HookSource", "AllAllies", "OtherAllies", "AllEnemies",
-        "Adjacent", "Left", "Right", "LeftMostAlly", "RightMostAlly", "RandomAllies", "RandomEnemies"
+        "Adjacent", "Left", "Right", "LeftMostAlly", "RightMostAlly", "LongestCooldownAlly", "RandomAllies", "RandomEnemies"
     };
 
     public static readonly IReadOnlySet<string> AllowedStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

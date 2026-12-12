@@ -55,6 +55,9 @@
       <button class="tab-btn" data-tab="validate">
         <span class="tab-num">5</span> 安全检测与上线
       </button>
+      <button class="tab-btn" data-tab="visual-skins">
+        <span class="tab-num">🎨</span> 视觉换肤
+      </button>
       <button class="tab-btn" data-tab="guide">
         <span class="tab-num">6</span> 让 AI 帮我做卡
       </button>
@@ -1106,7 +1109,7 @@
                       <input type="number" id="evRewardCombatXp" min="0" placeholder="可选" />
                     </label>
                     <label class="field span-2" id="evCombatMonsterWrap">
-                      <span>战斗野怪模板（combatMonster JSON，仅 CombatEncounter 生效）</span>
+                      <span>战斗野怪模板（combatMonster JSON，支持 <code>"bossType": "DayStartPlayerMirror"</code> 开天镜像 Boss）</span>
                       <textarea id="evCombatMonsterJson" rows="4" spellcheck="false" placeholder='{"id":"my-mod:boss_1","internalName":"Boss","player":{"attributes":{"HealthMax":250},"hand":{"unlockedSlots":1023,"items":[]},"skills":[]}}'></textarea>
                     </label>
                   </div>
@@ -1122,6 +1125,20 @@
               </div>
             </div>
           </div>
+        </div>
+      
+        <div class="card-panel" style="margin-top:14px;">
+          <div class="panel-header panel-header-tight">
+            <div>
+              <h2>🪞 多步神庙替换集（ReplacementSets）与镜中世界原语</h2>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-outline btn-sm" id="btnAddSampleReplacementSet">+ 插入 6 步神庙模板</button>
+              <button type="button" class="btn btn-gold btn-sm" id="btnApplyReplacementSetsJson">✅ 同步替换集到工作区</button>
+            </div>
+          </div>
+          <p class="muted panel-subtitle">兼容「镜中世界」全部新原语：多步神庙小时流（<code>replacementSets</code>，注意 <code>forcedDay</code> 避开官方 Day 6/9/10 第 4 槽）、开天镜像 Boss（<code>bossType: "DayStartPlayerMirror"</code>）与方向反转光环。</p>
+          <textarea id="wsReplacementSetsJson" rows="6" spellcheck="false" style="width:100%;font-family:monospace;" placeholder="[]"></textarea>
         </div>
       </section>
 
@@ -1169,6 +1186,153 @@
       </section>
 
       <!-- ════════ TAB 6: 让 AI 帮我做卡（纯中文对话式造卡引导） ════════ -->
+      <!-- ════════ TAB 🎨: 视觉换肤工坊 (Visual Skin Studio) ════════ -->
+      <section class="tab-panel" id="tab-visual-skins">
+        <div class="grid-two-col visual-skin-layout">
+          <div class="card-panel">
+            <div class="panel-header panel-header-tight">
+              <div>
+                <h2>🎨 视觉皮肤包列表</h2>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-gold btn-sm" id="btnNewVisualSkinPack">+ 新建皮肤包</button>
+                <button type="button" class="btn btn-subtle btn-sm" id="btnRefreshVisualSkins">↻ 刷新</button>
+              </div>
+            </div>
+            <p class="muted panel-subtitle">纯视觉换肤包（<code>IsVisualOnly = true</code>）零数值改动，<strong>不污染排行榜与幽灵匹配池</strong>，随时开关即时生效。</p>
+
+            <div id="vsNewPackForm" class="sub-block hidden" style="margin-bottom:12px;">
+              <div class="form-grid">
+                <label class="field">
+                  <span>皮肤包英文 ID *</span>
+                  <input type="text" id="vsNewId" placeholder="例如：vanessa-anime-skin" />
+                </label>
+                <label class="field">
+                  <span>中文名称 *</span>
+                  <input type="text" id="vsNewName" placeholder="例如：海盗二次元美少女皮肤" />
+                </label>
+                <label class="field">
+                  <span>作者</span>
+                  <input type="text" id="vsNewAuthor" placeholder="玩家自制" />
+                </label>
+                <label class="field">
+                  <span>简介</span>
+                  <input type="text" id="vsNewDesc" placeholder="纯视觉立绘与卡图替换包" />
+                </label>
+              </div>
+              <div class="btn-row" style="margin-top:8px;">
+                <button type="button" class="btn btn-gold btn-sm" id="btnConfirmNewVisualSkinPack">✅ 创建皮肤包</button>
+                <button type="button" class="btn btn-subtle btn-sm" id="btnCancelNewVisualSkinPack">取消</button>
+              </div>
+            </div>
+
+            <div id="vsPackList" class="mod-list">
+              <div class="empty-hint">正在加载视觉皮肤包...</div>
+            </div>
+
+            <div class="dropzone" id="vsZipDropzone" style="margin-top:12px;">
+              <div class="dropzone-icon">🎁</div>
+              <div class="dropzone-title">拖入群友分享的视觉皮肤包（<code>.zip</code> / <code>.bazaarmod.zip</code>）一键导入</div>
+              <div class="dropzone-sub">自动校验 PNG/JPG 魔数与纯视觉门禁，免压测秒速导入</div>
+              <input type="file" id="vsZipFileInput" accept=".zip,.bazaarmod.zip" hidden />
+              <button type="button" class="btn btn-outline btn-sm" id="btnVsSelectZip">选择皮肤包 .zip 导入</button>
+            </div>
+          </div>
+
+          <div class="card-panel">
+            <div class="panel-header panel-header-tight">
+              <div>
+                <h2 id="vsSelectedPackTitle">请选择左侧皮肤包</h2>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-outline btn-sm" id="btnVsTogglePack" disabled>切换启停</button>
+                <button type="button" class="btn btn-outline btn-sm" id="btnVsExportZip" disabled>⬇ 导出 .zip</button>
+              </div>
+            </div>
+
+            <div class="vs-subtabs">
+              <button type="button" class="btn btn-sm btn-gold vs-subtab active" data-vs-subtab="hero">🦸 英雄立绘替换</button>
+              <button type="button" class="btn btn-sm btn-subtle vs-subtab" data-vs-subtab="card">🃏 卡牌立绘替换</button>
+            </div>
+
+            <!-- 子页签 1：英雄立绘替换 -->
+            <div id="vsSubHero" class="vs-subpane">
+              <p class="muted" style="margin:6px 0 10px;">选择目标英雄 → 上传 PNG/JPG 半身立绘 → 拖动缩放与偏移滑块对齐 → 保存并热刷新生效。</p>
+              <div id="vsHeroGrid" class="vs-hero-grid"></div>
+
+              <div class="sub-block" style="margin-top:12px;">
+                <div class="sub-block-title">
+                  <span>当前配置英雄：<strong id="vsActiveHeroLabel">Vanessa</strong></span>
+                  <label class="inline-check"><input type="checkbox" id="vsHeroHideSpine" checked /> 停用原版 Spine 动态骨架（防重叠穿模）</label>
+                </div>
+                <div class="vs-hero-editor-grid">
+                  <div class="vs-hero-preview-stage">
+                    <div class="vs-hero-preview-frame">
+                      <img id="vsHeroPreviewImg" alt="英雄立绘预览" class="hidden" />
+                      <div id="vsHeroPreviewEmpty" class="muted">尚未上传立绘</div>
+                    </div>
+                  </div>
+                  <div class="form-grid" style="grid-template-columns:1fr;">
+                    <label class="field">
+                      <span>上传英雄立绘（PNG/JPG，推荐 768×768）</span>
+                      <input type="file" id="vsHeroFileInput" accept="image/png,image/jpeg,image/webp" />
+                    </label>
+                    <label class="field">
+                      <span>缩放倍率（Scale）：<strong id="vsHeroScaleVal">1.00x</strong></span>
+                      <input type="range" id="vsHeroScale" min="0.3" max="3.0" step="0.05" value="1.0" />
+                    </label>
+                    <label class="field">
+                      <span>水平偏移（OffsetX）：<strong id="vsHeroOffXVal">0</strong></span>
+                      <input type="range" id="vsHeroOffX" min="-300" max="300" step="5" value="0" />
+                    </label>
+                    <label class="field">
+                      <span>垂直偏移（OffsetY）：<strong id="vsHeroOffYVal">0</strong></span>
+                      <input type="range" id="vsHeroOffY" min="-300" max="300" step="5" value="0" />
+                    </label>
+                    <div class="btn-row">
+                      <button type="button" class="btn btn-gold btn-sm" id="btnVsSaveHeroPortrait" disabled>💾 保存立绘并热刷新</button>
+                      <button type="button" class="btn btn-subtle btn-sm" id="btnVsResetHeroSlider">重置对齐</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 子页签 2：卡牌立绘替换 -->
+            <div id="vsSubCard" class="vs-subpane hidden">
+              <p class="muted" style="margin:6px 0 10px;">支持中文名/英文名模糊搜索全部 3,400+ 原版物品与技能，上传本地图片后自动按 Small (512×1024) / Medium (512×512) / Large (768×512) 居中裁切转为标准 PNG。</p>
+              <div class="inline-pair" style="margin-bottom:8px;">
+                <input type="text" id="vsCardSearchInput" placeholder="输入原版卡中文名或英文名（如 弯刀 / Cutlass / 鸦巢 / 船锚）..." />
+                <button type="button" class="btn btn-outline btn-sm" id="btnVsSearchCards">🔍 搜索原版卡</button>
+              </div>
+              <div id="vsCardSearchResults" class="scroll-list" style="max-height:180px;margin-bottom:10px;"></div>
+
+              <div class="sub-block">
+                <div class="sub-block-title">
+                  <span>目标卡牌：<strong id="vsSelectedCardLabel">请先从上方搜索结果点击一张卡牌</strong></span>
+                  <span class="mode-pill" id="vsSelectedCardSizePill">Medium · 512×512</span>
+                </div>
+                <div class="vs-card-upload-row">
+                  <canvas id="vsCardCropCanvas" width="256" height="256" class="vs-crop-canvas"></canvas>
+                  <div class="stack-gap" style="flex:1;">
+                    <label class="field">
+                      <span>选择本地图片（自动居中裁切并转标准 PNG，杜绝 WebP）</span>
+                      <input type="file" id="vsCardFileInput" accept="image/png,image/jpeg,image/webp" />
+                    </label>
+                    <button type="button" class="btn btn-gold btn-sm" id="btnVsSaveCardArt" disabled>💾 保存卡牌立绘并热刷新</button>
+                  </div>
+                </div>
+              </div>
+
+              <div style="margin-top:12px;">
+                <h3 style="margin:0 0 6px;font-size:14px;">当前皮肤包已替换的卡牌列表</h3>
+                <div id="vsCardPatchList" class="vs-card-patch-grid"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="tab-panel" id="tab-guide">
         <div class="card-panel" style="margin-bottom:14px;">
           <h2>💬 纯中文对话式让本地 AI 帮你做卡（不懂代码也能定制任意复杂机制）</h2>
@@ -1361,6 +1525,21 @@ python tools/mod_sdk_cli.py unpack dist/mods/my-forge.bazaarmod.zip --into mods/
           </div>
         </div>
 
+        <!-- 1b. 官方 6 档触发优先级（Priority） -->
+        <div class="sub-block">
+          <div class="sub-block-title">
+            <span>⚡ 触发优先级（Priority，默认 Medium）</span>
+            <select id="abPriority" class="select-sm">
+              <option value="Medium">默认优先 (Medium · 推荐)</option>
+              <option value="High">较高优先 (High)</option>
+              <option value="Highest">最高优先 (Highest)</option>
+              <option value="Low">较低优先 (Low)</option>
+              <option value="Lowest">最低优先 (Lowest)</option>
+              <option value="Immediate">即时优先 (Immediate · 高危防死循环)</option>
+            </select>
+          </div>
+        </div>
+
         <!-- 2. 可选前置条件 -->
         <div class="sub-block">
           <div class="sub-block-title">
@@ -1500,5 +1679,6 @@ python tools/mod_sdk_cli.py unpack dist/mods/my-forge.bazaarmod.zip --into mods/
 
   <script src="{{ASSET_PREFIX}}app.js"></script>
   <script src="{{ASSET_PREFIX}}studio-v14.js"></script>
+  <script src="{{ASSET_PREFIX}}visual-skin-studio.js"></script>
 </body>
 </html>

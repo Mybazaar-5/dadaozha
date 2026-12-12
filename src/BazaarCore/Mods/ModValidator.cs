@@ -50,6 +50,18 @@ public static partial class ModValidator
         "singleplayer-only", "multiplayer-safe", "cosmetic-only"
     };
 
+    /// <summary>官方 6 档触发优先级白名单（严禁拼写/大小写失配被静默吞成 Medium）。</summary>
+    public static readonly HashSet<string> ValidPriorities = new(StringComparer.Ordinal)
+    {
+        "Immediate", "Highest", "High", "Medium", "Low", "Lowest"
+    };
+
+    /// <summary>英雄立绘替换 8 英雄白名单。</summary>
+    public static readonly HashSet<string> ValidHeroPortraitHeroes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Vanessa", "Pygmalien", "Dooley", "Mak", "Stelle", "Jules", "Karnok", "Hero8"
+    };
+
     private static readonly HashSet<string> ForbiddenLegacyFields = new(StringComparer.OrdinalIgnoreCase)
     {
         "effects", "costGold", "rewardGold", "rewardXp", "chainEvent", "grantCards"
@@ -497,8 +509,24 @@ public static partial class ModValidator
 
             GameDataRepository? sharedOverlayRepo = null;
 
-            // Gate #9: 50 场真实 CombatSimulator 沙盒压力体检
-            if (!canBuildOverlay)
+            // Gate #9: 50 场真实 CombatSimulator 沙盒压力体检（纯视觉 Mod 零战斗逻辑改动，自动 PASS 免压测）
+            if (targetPkg.IsVisualOnly)
+            {
+                gates.Add(new ModGateResult
+                {
+                    GateId = 9,
+                    Key = "combat_simulator_stress",
+                    NameZh = "闸门 9：50 场真实 CombatSimulator 压力体检",
+                    Status = "PASS",
+                    Issues =
+                    [
+                        new ModValidationIssue(ModValidationSeverity.Info, modId, "VISUAL_ONLY_SIM_EXEMPT",
+                            "纯视觉皮肤 Mod（IsVisualOnly=true）零战斗逻辑改动，免 50 场战斗压测直接放行。",
+                            GateId: 9)
+                    ]
+                });
+            }
+            else if (!canBuildOverlay)
             {
                 gates.Add(new ModGateResult
                 {
@@ -578,9 +606,66 @@ public static partial class ModValidator
         CheckSafeContentRoot(modId, "contentRoots.modes", roots.Modes, issues);
         CheckSafeContentRoot(modId, "contentRoots.localization", roots.Localization, issues);
         CheckSafeContentRoot(modId, "contentRoots.assets", roots.Assets, issues);
-        // D3-P2-08：Gate #1 补检 contentRoots.mechanics 与 contentRoots.artManifest，拦截目录穿越或绝对路径
+        // D3-P2-08：Gate #1 补检 contentRoots.mechanics / artManifest / heroPortraits，拦截目录穿越或绝对路径
         CheckSafeContentRoot(modId, "contentRoots.mechanics", roots.Mechanics, issues);
         CheckSafeContentRoot(modId, "contentRoots.artManifest", roots.ArtManifest, issues);
+        CheckSafeContentRoot(modId, "contentRoots.heroPortraits", roots.HeroPortraits, issues);
+
+        // 视觉换肤底座 Gate #1 校验：IsVisualOnly / cosmetic-only 严格禁止夹带任何玩法/数值/文本改动
+        bool declaredVisualOnly = pkg.Manifest.IsVisualOnly
+            || string.Equals(pkg.Manifest.Scope, "cosmetic-only", StringComparison.OrdinalIgnoreCase);
+        if (declaredVisualOnly)
+        {
+            if (pkg.Cards.Count > 0 || pkg.Events.Count > 0 || pkg.Monsters.Count > 0
+                || pkg.Modes.Count > 0 || pkg.CustomMutators.Count > 0
+                || pkg.Mechanics.Count > 0 || pkg.ReplacementSets.Count > 0)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "VISUAL_ONLY_GAMEPLAY_CONTENT_FORBIDDEN",
+                    "声明了 isVisualOnly=true 或 scope='cosmetic-only' 的纯视觉 Mod 严禁包含卡牌、奇遇、野怪、模式、突变、自定义机制或替换遭遇集。",
+                    GateId: 1, FixHintZh: "移除玩法内容，或将 isVisualOnly 设为 false 且 scope 改为 multiplayer-safe / singleplayer-only。"));
+            }
+            foreach (var p in pkg.Patches)
+            {
+                if (p != null && !p.IsVisualArtOnly)
+                {
+                    issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "VISUAL_ONLY_PATCH_MUTATION_FORBIDDEN",
+                        $"纯视觉 Mod 中的补丁 '{p.TargetTemplateId}' 仅允许修改 customArtFile / customBgArtFile / artRect，严禁夹带数值、标签、技能、光环或文案改动。",
+                        p.TargetTemplateId, GateId: 1, FixHintZh: "删除补丁中的非贴图字段，或将本 Mod 转为玩法 Mod。"));
+                }
+            }
+        }
+
+        // 英雄立绘覆写（HeroPortraits）Gate #1 合法性校验
+        foreach (var hp in pkg.HeroPortraits)
+        {
+            if (hp == null) continue;
+            string hero = (hp.Hero ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(hero) || !ValidHeroPortraitHeroes.Contains(hero))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_HERO_PORTRAIT_HERO",
+                    $"HeroPortraitOverride 的 hero '{hp.Hero}' 不在 8 英雄白名单内（允许：Vanessa/Pygmalien/Dooley/Mak/Stelle/Jules/Karnok/Hero8）。",
+                    hero, GateId: 1, FixHintZh: "将 hero 修正为官方 8 英雄英文名之一。"));
+            }
+            if (string.IsNullOrWhiteSpace(hp.CustomArtFile))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "HERO_PORTRAIT_ART_REQUIRED",
+                    $"英雄 '{hero}' 的立绘覆写缺少 customArtFile 贴图路径。",
+                    hero, GateId: 1, FixHintZh: "填写相对 assets/ 目录的 PNG/JPG 文件路径。"));
+            }
+            if (!float.IsFinite(hp.Scale) || hp.Scale < 0.3f || hp.Scale > 3.0f)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "HERO_PORTRAIT_SCALE_OUT_OF_RANGE",
+                    $"英雄 '{hero}' 的立绘缩放 scale={hp.Scale} 超出允许范围 [0.3, 3.0]。",
+                    hero, GateId: 1, FixHintZh: "将 scale 调整到 0.3 ~ 3.0 之间。"));
+            }
+            if (!float.IsFinite(hp.OffsetX) || hp.OffsetX < -500f || hp.OffsetX > 500f
+                || !float.IsFinite(hp.OffsetY) || hp.OffsetY < -500f || hp.OffsetY > 500f)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "HERO_PORTRAIT_OFFSET_OUT_OF_RANGE",
+                    $"英雄 '{hero}' 的立绘偏移 offset=({hp.OffsetX}, {hp.OffsetY}) 超出允许范围 [-500, 500]。",
+                    hero, GateId: 1, FixHintZh: "将 offsetX / offsetY 调整到 -500 ~ 500 之间。"));
+            }
+        }
 
         void CheckCardSchema(CustomCardDefinition card)
         {
@@ -703,6 +788,91 @@ public static partial class ModValidator
         {
             string cid = string.IsNullOrWhiteSpace(card.CustomId) ? "<unnamed-card>" : card.CustomId.Trim();
             ValidateCardCounterDisplays(modId, cid, card.CounterDisplays, issues);
+        }
+
+        // Part A：ReplacementSets 声明与防撞官方远征日（Day 6/9/10）+ BossType + CustomSellEffect 校验
+        var knownBossTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "DayStartPlayerMirror" };
+        var knownSellEffects = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ExactCloneLeftmostItem", "ReverseHandDirections" };
+        var officialExpeditionDays = new HashSet<int> { 6, 9, 10 };
+
+        foreach (var rep in pkg.ReplacementSets)
+        {
+            string setId = (rep.SetId ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(setId))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_ID_EMPTY",
+                    "ReplacementSet 缺少 setId。", GateId: 1, FixHintZh: "请为替换遭遇集填写以 '<mod-id>:' 开头的 setId。"));
+                continue;
+            }
+            if (officialExpeditionDays.Contains(rep.ForcedDay))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_FORCED_DAY_CONFLICT",
+                    $"替换遭遇集 '{setId}' 的 forcedDay={rep.ForcedDay} 与官方远征固定日（Day 6/9/10）冲突。",
+                    setId, GateId: 1, FixHintZh: "请将 forcedDay 改为非 6/9/10 的天数（例如 Day 12）。"));
+            }
+            if (rep.ForcedDay < 0 || rep.ForcedDay > 99)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_DAY",
+                    $"替换遭遇集 '{setId}' 的 forcedDay={rep.ForcedDay} 超出合法范围（0..99）。", setId, GateId: 1));
+            }
+            if (rep.ForcedHour < 1 || rep.ForcedHour > 6)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_HOUR",
+                    $"替换遭遇集 '{setId}' 的 forcedHour={rep.ForcedHour} 超出合法范围（1..6）。", setId, GateId: 1));
+            }
+            if (rep.Slot < 1 || rep.Slot > 4)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_SLOT",
+                    $"替换遭遇集 '{setId}' 的 slot={rep.Slot} 超出合法范围（1..4）。", setId, GateId: 1));
+            }
+            if (rep.EndlessRepeatIntervalDays < 0 || rep.EndlessRepeatIntervalDays > 99)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_REPEAT",
+                    $"替换遭遇集 '{setId}' 的 endlessRepeatIntervalDays={rep.EndlessRepeatIntervalDays} 非法。", setId, GateId: 1));
+            }
+            if (rep.Hours == null || rep.Hours.Count == 0)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_EMPTY_HOURS",
+                    $"替换遭遇集 '{setId}' 未配置任何 hours 小时条目。", setId, GateId: 1));
+            }
+        }
+
+        foreach (var card in pkg.Cards)
+        {
+            if (!string.IsNullOrWhiteSpace(card.CustomSellEffect))
+            {
+                string eff = card.CustomSellEffect.Trim();
+                if (!knownSellEffects.Contains(eff))
+                {
+                    issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "UNKNOWN_CUSTOM_SELL_EFFECT",
+                        $"卡牌 '{card.CustomId}' 声明了未知的 customSellEffect='{eff}'。", card.CustomId, GateId: 4,
+                        FixHintZh: "仅允许 ExactCloneLeftmostItem 或 ReverseHandDirections。"));
+                }
+                else if (!string.Equals(card.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                {
+                    issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "CUSTOM_SELL_EFFECT_NON_ITEM",
+                        $"卡牌 '{card.CustomId}' 类型为 '{card.Type}'，不能声明 customSellEffect='{eff}'。", card.CustomId, GateId: 4));
+                }
+            }
+        }
+
+        foreach (var ev in pkg.Events)
+        {
+            if (!string.IsNullOrWhiteSpace(ev.BossType))
+            {
+                string bt = ev.BossType.Trim();
+                if (!knownBossTypes.Contains(bt))
+                {
+                    issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "UNKNOWN_BOSS_TYPE",
+                        $"事件 '{ev.EventId}' 声明了未知的 bossType='{bt}'。", ev.EventId, GateId: 4,
+                        FixHintZh: "当前支持的动态 Boss 类型：DayStartPlayerMirror。"));
+                }
+                if (ev.BossHpMultiplier.HasValue && (ev.BossHpMultiplier.Value < 0.25 || ev.BossHpMultiplier.Value > 10.0))
+                {
+                    issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_BOSS_HP_MULTIPLIER",
+                        $"事件 '{ev.EventId}' 的 bossHpMultiplier={ev.BossHpMultiplier.Value} 超出安全范围 [0.25, 10.0]。", ev.EventId, GateId: 4));
+                }
+            }
         }
 
         // P0-22：将 CustomMutators 纳入 Gate #1/#4 合法性与参数边界校验
@@ -905,6 +1075,36 @@ public static partial class ModValidator
             }
         }
 
+        var localHeroPortraitHeroes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var hp in pkg.HeroPortraits)
+        {
+            if (hp == null || string.IsNullOrWhiteSpace(hp.Hero)) continue;
+            string hero = hp.Hero.Trim();
+            if (!localHeroPortraitHeroes.Add(hero))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "DUPLICATE_HERO_PORTRAIT_OVERRIDE",
+                    $"同一 Mod 内禁止对英雄 '{hero}' 重复声明多条 HeroPortraitOverride。",
+                    hero, GateId: 2, FixHintZh: "每个英雄在单个皮肤包内只保留一条立绘配置。"));
+            }
+        }
+
+        var localRepSetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rep in pkg.ReplacementSets)
+        {
+            string sid = (rep.SetId ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(sid)) continue;
+            if (!sid.StartsWith(requiredPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "ID_NAMESPACE_VIOLATION",
+                    $"替换遭遇集 ID '{sid}' 必须以 '{requiredPrefix}' 为前缀。", sid, GateId: 2));
+            }
+            if (!localRepSetIds.Add(sid))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "DUPLICATE_REPLACEMENT_SET_ID",
+                    $"替换遭遇集 ID '{sid}' 在同 Mod 内重复声明。", sid, GateId: 2));
+            }
+        }
+
         foreach (var mode in pkg.Modes)
         {
             if (string.IsNullOrWhiteSpace(mode.ModeId))
@@ -1052,6 +1252,12 @@ public static partial class ModValidator
             {
                 if (ab == null) continue;
                 string loc = $"{ownerId}.abilities.{abKey}";
+                if (!string.IsNullOrWhiteSpace(ab.Priority) && !ValidPriorities.Contains(ab.Priority))
+                {
+                    issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_ABILITY_PRIORITY",
+                        $"规则 '{loc}' 的 priority '{ab.Priority}' 非法（严格区分大小写，仅允许 Immediate/Highest/High/Medium/Low/Lowest）。",
+                        ownerId, GateId: 4, FixHintZh: "将 priority 改为官方 6 档标准枚举值之一（默认 Medium）。"));
+                }
                 if (ab.Trigger != null)
                 {
                     string trigType = ab.Trigger.Type ?? string.Empty;
@@ -1195,6 +1401,20 @@ public static partial class ModValidator
             if (mech == null) continue;
             var mechIssues = new List<ModValidationIssue>();
             MechanicSandboxInterpreter.ValidateStatic(mech, modId, mechIssues);
+            if (mech.Hooks != null)
+            {
+                for (int hi = 0; hi < mech.Hooks.Count; hi++)
+                {
+                    var hk = mech.Hooks[hi];
+                    if (hk != null && !string.IsNullOrWhiteSpace(hk.Priority) && !ValidPriorities.Contains(hk.Priority))
+                    {
+                        mechIssues.Add(new ModValidationIssue(
+                            ModValidationSeverity.Error, modId, "INVALID_MECHANIC_HOOK_PRIORITY",
+                            $"自定义机制 '{mech.Id}' 钩子 '{hk.Hook}' 的 priority '{hk.Priority}' 非法（仅允许 Immediate/Highest/High/Medium/Low/Lowest）。",
+                            mech.Id, GateId: 4, FixHintZh: "将 priority 修正为官方 6 档标准枚举值之一（默认 Medium）。"));
+                    }
+                }
+            }
             foreach (var iss in mechIssues)
                 issues.Add(iss with { GateId = 4 });
 
@@ -2150,6 +2370,15 @@ public static partial class ModValidator
                     || string.Equals(hk.Hook, "AfterCardFire", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(hk.Hook, "OnCardCharged", StringComparison.OrdinalIgnoreCase);
                 bool hasCap = hk.MaxTriggersPerCombat is > 0;
+                bool hasIcd = hk.InternalCooldownMs is > 0;
+                if (string.Equals(hk.Priority, "Immediate", StringComparison.Ordinal) && !hasCap && !hasIcd)
+                {
+                    issues.Add(new ModValidationIssue(
+                        ModValidationSeverity.Error, modId, "IMMEDIATE_PRIORITY_UNBOUNDED_RISK",
+                        $"机制 '{mid}' 钩子 '{hk.Hook}' 使用了高危优先级 Immediate，但未配置 maxTriggersPerCombat 或 internalCooldownMs，存在 0 帧无限风暴风险。",
+                        mid, GateId: 5,
+                        FixHintZh: "使用 Immediate 优先级时，必须设置 maxTriggersPerCombat（>0）或 internalCooldownMs（>0），或改用 High / Medium。"));
+                }
                 ScanMechanicStepsForSelfLoopAndVfx(hk.Steps, modId, mid, hk.Hook, isSelfReentryHook, insideGuardBranch: false, hasCap, baseRepo, issues);
             }
         }
@@ -2318,6 +2547,50 @@ public static partial class ModValidator
                 string stId = (st.CustomId ?? string.Empty).Trim();
                 AddEdge(evId, stId);
                 CheckTransitions(stId, st.NextEncounterOnSelection, st.SelectionContext);
+            }
+        }
+
+        // 校验 Mod ReplacementSets 的入口卡与各小时条目目标存在性
+        foreach (var rep in pkg.ReplacementSets)
+        {
+            string sid = (rep.SetId ?? string.Empty).Trim();
+            if (!string.IsNullOrWhiteSpace(rep.EntranceEncounterId)
+                && !localCardIds.Contains(rep.EntranceEncounterId.Trim())
+                && !baseRepo.CardsById.ContainsKey(rep.EntranceEncounterId.Trim()))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_MISSING_ENTRANCE",
+                    $"替换遭遇集 '{sid}' 的入口遭遇 '{rep.EntranceEncounterId}' 不存在。", sid, GateId: 6));
+            }
+            if (rep.Hours != null)
+            {
+                foreach (var (hr, entries) in rep.Hours)
+                {
+                    if (entries == null) continue;
+                    foreach (var entry in entries)
+                    {
+                        string tid = (entry?.TemplateId ?? string.Empty).Trim();
+                        if (string.IsNullOrWhiteSpace(tid) || (!localCardIds.Contains(tid) && !baseRepo.CardsById.ContainsKey(tid)))
+                        {
+                            issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_MISSING_TARGET",
+                                $"替换遭遇集 '{sid}' Hour {hr} 引用的遭遇模板 '{tid}' 不存在。", sid, GateId: 6));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 校验动态 Boss 的附加技能 ID 存在性
+        foreach (var ev in pkg.Events)
+        {
+            if (ev.BossBonusSkillIds is not { Count: > 0 }) continue;
+            foreach (var skId in ev.BossBonusSkillIds)
+            {
+                string tid = (skId ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(tid) || (!localCardIds.Contains(tid) && !baseRepo.CardsById.ContainsKey(tid)))
+                {
+                    issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "BOSS_BONUS_SKILL_NOT_FOUND",
+                        $"事件 '{ev.EventId}' 的 bossBonusSkillIds 引用了不存在的技能 '{tid}'。", ev.EventId, GateId: 6));
+                }
             }
         }
 
@@ -2826,6 +3099,11 @@ public static partial class ModValidator
             CheckArtReference(p.TargetTemplateId, p.CustomArtFile);
             CheckArtReference(p.TargetTemplateId, p.CustomBgArtFile);
         }
+        foreach (var hp in pkg.HeroPortraits)
+        {
+            if (hp == null) continue;
+            CheckArtReference(HeroPortraitOverride.MakeBindingKey(hp.Hero), hp.CustomArtFile);
+        }
     }
 
     private static void RunGate10IsolationAndInvariants(
@@ -2837,12 +3115,14 @@ public static partial class ModValidator
         List<ModValidationIssue> issues)
     {
         string modId = targetPkg.Manifest.Id;
-        bool hasGameplayChange = targetPkg.Cards.Count > 0 || targetPkg.Patches.Count > 0
+        bool hasGameplayChange = targetPkg.Cards.Count > 0
+            || targetPkg.Patches.Any(p => p != null && !p.IsVisualArtOnly)
             || targetPkg.Events.Count > 0 || targetPkg.Monsters.Count > 0 || targetPkg.Modes.Count > 0
-            || targetPkg.CustomMutators.Count > 0 || targetPkg.Mechanics.Count > 0;
+            || targetPkg.CustomMutators.Count > 0 || targetPkg.Mechanics.Count > 0
+            || targetPkg.ReplacementSets.Count > 0;
 
         // 1. 幽灵池隔离验证
-        if (hasGameplayChange && string.Equals(targetPkg.Manifest.Scope, "cosmetic-only", StringComparison.OrdinalIgnoreCase))
+        if (hasGameplayChange && (targetPkg.Manifest.IsVisualOnly || string.Equals(targetPkg.Manifest.Scope, "cosmetic-only", StringComparison.OrdinalIgnoreCase)))
         {
             issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "GHOST_POOL_ISOLATION_VIOLATION",
                 "包含玩法内容（卡牌/补丁/奇遇/野怪/模式）的 Mod 严禁声明 scope='cosmetic-only'，必须强制隔离标准镜像池。",
@@ -2887,6 +3167,14 @@ public static partial class ModValidator
                     "解析出的镜像池分区等于 standard，违反隔离红线。", GateId: 10));
             }
         }
+        else if (targetPkg.IsVisualOnly && loadReport.LoadedModIdsInOrder.Contains(modId, StringComparer.OrdinalIgnoreCase))
+        {
+            if (sandbox.ForcesGhostPoolIsolation)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "VISUAL_ONLY_FALSE_ISOLATION",
+                    "纯视觉 Mod（IsVisualOnly=true）不应触发 ForcesGhostPoolIsolation=true，避免误伤排行榜与幽灵池。", GateId: 10));
+            }
+        }
 
         if (sandbox.ActiveRepository.UnknownRuleTypes.Count > 0)
         {
@@ -2895,9 +3183,11 @@ public static partial class ModValidator
                 GateId: 10));
         }
 
-        // 检查所有新卡视觉绑定均可安全映射回白名单 Wire GUID
+        // 检查所有新卡视觉绑定均可安全映射回白名单 Wire GUID（HeroPortrait 英雄立绘绑定跳过卡牌 GUID 白名单检查）
         foreach (var (cid, binding) in sandbox.VisualBindingsByCustomId)
         {
+            if (string.Equals(binding.VisualTarget, "HeroPortrait", StringComparison.OrdinalIgnoreCase))
+                continue;
             if (string.IsNullOrWhiteSpace(binding.BaseVisualTemplateId)
                 || (validVisualWhitelist != null && !validVisualWhitelist.Contains(binding.BaseVisualTemplateId)))
             {
@@ -2914,7 +3204,8 @@ public static partial class ModValidator
             || sandbox.LoadedPackages.Count != 0
             || sandbox.VisualBindingsByCustomId.Count != 0
             || sandbox.MechanicsById.Count != 0
-            || sandbox.RuntimeContext.MechanicsById.Count != 0)
+            || sandbox.RuntimeContext.MechanicsById.Count != 0
+            || sandbox.ReplacementSetsById.Count != 0)
         {
             issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "ROLLBACK_STATE_LEAK",
                 "执行 ModRegistry.RollbackToBase() 后仍有自定义卡、机制或视觉绑定残留。", GateId: 10));

@@ -43,6 +43,8 @@ public sealed class QuickLaunchPage : UserControl
     private ServerMode _selectedMode;
     private bool _standaloneRunning;
     private bool _suppressSavedServerSelection;
+    private bool _rememberedSelfHostedBypassSteam = true;
+    private bool _suppressBypassSteamRemember;
 
     public event Action? AutoLocateRequested;
     public event Action? BrowseGameDirRequested;
@@ -340,12 +342,12 @@ public sealed class QuickLaunchPage : UserControl
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 10, 0)
         };
-        _cardOfficial = new ServerModeCard(ServerMode.PureOfficial, "纯净官方原版", "Enabled = false · 直连官方")
+        _cardOfficial = new ServerModeCard(ServerMode.PureOfficial, "纯净官方原版", "停用插件与 BepInEx · Steam 直连")
         {
             Dock = DockStyle.Fill,
             Margin = new Padding(0)
         };
-        _cardOfficial.SetProbeStatus(HubTheme.StatusBlue, "停用自建服补丁，直连官方");
+        _cardOfficial.SetProbeStatus(HubTheme.StatusBlue, "已停用全部自建服插件与 BepInEx 注入");
 
         _cardLocal.Click += (_, _) => SelectServerMode(ServerMode.LocalStandalone, notify: true);
         _cardCustom.Click += (_, _) => SelectServerMode(ServerMode.CustomServer, notify: true);
@@ -687,6 +689,13 @@ public sealed class QuickLaunchPage : UserControl
         _chkAutoSync = new GoldToggleChip { Text = "启动前自动增量同步", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 5, 4) };
         _chkAcceptServerMods = new GoldToggleChip { Text = "允许接收服务器 Mod", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(5, 2, 0, 4) };
         _chkBypassSteam = new GoldToggleChip { Text = "脱离 Steam 启动依赖", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(0, 4, 5, 2) };
+        _chkBypassSteam.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressBypassSteamRemember && _selectedMode != ServerMode.PureOfficial && _chkBypassSteam.Enabled)
+            {
+                _rememberedSelfHostedBypassSteam = _chkBypassSteam.Checked;
+            }
+        };
         _chkUnlockAll = new GoldToggleChip { Text = "解锁全英雄与藏品", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(5, 4, 0, 2) };
 
         optsGrid.Controls.Add(_chkAutoSync, 0, 0);
@@ -713,6 +722,7 @@ public sealed class QuickLaunchPage : UserControl
     public bool AutoSyncBeforeLaunch => _chkAutoSync.Checked;
     public bool AcceptServerMods => _chkAcceptServerMods.Checked;
     public bool BypassSteam => _chkBypassSteam.Checked;
+    public bool RememberedSelfHostedBypassSteam => _selectedMode == ServerMode.PureOfficial ? _rememberedSelfHostedBypassSteam : _chkBypassSteam.Checked;
     public bool UnlockEverything => _chkUnlockAll.Checked;
 
     public void SetGameInstallInfo(GameInstallInfo? info)
@@ -769,13 +779,21 @@ public sealed class QuickLaunchPage : UserControl
             : snapshot.EffectivePlayerName;
         _txtPlayerName.Text = name;
 
+        ServerMode inferredMode = snapshot.InferServerMode();
+        _rememberedSelfHostedBypassSteam = inferredMode == ServerMode.PureOfficial
+            ? prefs.RememberedSelfHostedBypassSteam
+            : snapshot.BypassSteam;
+
         _chkAutoSync.Checked = prefs.AutoSyncBeforeLaunch;
         _chkAcceptServerMods.Checked = snapshot.AcceptServerMods;
-        _chkBypassSteam.Checked = snapshot.BypassSteam;
+        _suppressBypassSteamRemember = true;
+        _chkBypassSteam.Enabled = true;
+        _chkBypassSteam.Checked = _rememberedSelfHostedBypassSteam;
+        _suppressBypassSteamRemember = false;
         _chkUnlockAll.Checked = snapshot.UnlockEverything;
 
         UpdateSavedServerDropdown(prefs.SavedCustomServers, _txtCustomUrl.Text);
-        SelectServerMode(snapshot.InferServerMode(), notify: false);
+        SelectServerMode(inferredMode, notify: false);
     }
 
     public void UpdateSavedServerDropdown(IEnumerable<string>? servers, string? currentUrl)
@@ -847,6 +865,27 @@ public sealed class QuickLaunchPage : UserControl
             mode = ServerMode.LocalStandalone;
         }
 
+        // 切入纯净官方原版时记忆自建服 BypassSteam 偏好，强制置 false 并置灰锁定；
+        // 切回任意自建服模式时自动解锁并恢复原偏好。
+        if (mode == ServerMode.PureOfficial)
+        {
+            if (_chkBypassSteam.Enabled)
+            {
+                _rememberedSelfHostedBypassSteam = _chkBypassSteam.Checked;
+            }
+            _suppressBypassSteamRemember = true;
+            _chkBypassSteam.Checked = false;
+            _chkBypassSteam.Enabled = false;
+            _suppressBypassSteamRemember = false;
+        }
+        else if (!_chkBypassSteam.Enabled)
+        {
+            _suppressBypassSteamRemember = true;
+            _chkBypassSteam.Enabled = true;
+            _chkBypassSteam.Checked = _rememberedSelfHostedBypassSteam;
+            _suppressBypassSteamRemember = false;
+        }
+
         _selectedMode = mode;
         if (_cardPresetRemote != null)
         {
@@ -873,7 +912,7 @@ public sealed class QuickLaunchPage : UserControl
                 "纯净官方原版",
                 HubIconKind.Official,
                 "准备以纯净官方原版启动",
-                "以纯净官方原版启动游戏"),
+                "通过 Steam 启动纯净官方原版"),
             _ => (
                 "本地单机离线版",
                 HubIconKind.ServerLocal,
@@ -884,6 +923,19 @@ public sealed class QuickLaunchPage : UserControl
         _pillHeroMode.SetState(mode == ServerMode.PureOfficial ? PillTone.Blue : PillTone.Gold, modeLabel, showDot: false, icon: icon);
         _lblHeroTitle.Text = heroTitle;
         _btnLaunch.Text = launchText;
+
+        if (mode == ServerMode.PureOfficial)
+        {
+            _lblActionStatus.Text = "已自动停用全部自建服插件与 BepInEx 注入，可直接从 Steam 启动或切回官方正式服。";
+        }
+        else if (notify)
+        {
+            _lblActionStatus.Text = "已自动恢复 BepInEx 注入与自建服配置，点击右侧主按钮即可进入游戏。";
+        }
+        else if (_lblActionStatus.Text.Contains("已自动停用全部自建服插件", StringComparison.Ordinal))
+        {
+            _lblActionStatus.Text = "选择节点与昵称后点击右侧主按钮，自动完成增量同步并进入游戏。";
+        }
 
         RefreshHeroNetPill();
 

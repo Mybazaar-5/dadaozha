@@ -792,6 +792,12 @@ public static partial class VanillaRuntimeHotpathPatches
                     return false;
                 }
 
+                if (TrySynthesizeVirtualHextechCard(__instance, state, id, cards, warmed, out ITCard virtualHit))
+                {
+                    __result = virtualHit;
+                    return false;
+                }
+
                 __result = null;
                 return false;
             }
@@ -833,7 +839,12 @@ public static partial class VanillaRuntimeHotpathPatches
 
             if (rows == null || rows.Count == 0 || rows[0].Data == null)
             {
-                if (Interlocked.Read(ref s_gameDataDbGeneration) == genAtRead)
+                if (TrySynthesizeVirtualHextechCard(__instance, state, id, cards, null, out ITCard virtualSqlHit))
+                {
+                    __result = virtualSqlHit;
+                    return false;
+                }
+                if (!IsRfc4122UuidV5(id) && Interlocked.Read(ref s_gameDataDbGeneration) == genAtRead)
                 {
                     lock (state.SyncRoot)
                     {
@@ -856,6 +867,110 @@ public static partial class VanillaRuntimeHotpathPatches
         {
             LogHookErrorThrottled(nameof(JsonGameDataGetCardByIdPrefix), ex);
             return true;
+        }
+    }
+
+    private static readonly byte[] s_virtualHextechProtoBlobLock = Array.Empty<byte>();
+    private static volatile byte[] s_virtualHextechProtoSkillBlob;
+
+
+    private static bool IsRfc4122UuidV5(Guid id)
+    {
+        byte[] b = id.ToByteArray();
+        // .NET Guid layout: byte[7] high nibble is version (5); byte[8] top 2 bits are RFC4122 variant (0b10xxxxxx)
+        return ((b[7] >> 4) & 0x0F) == 5 && (b[8] & 0xC0) == 0x80;
+    }
+
+    private static bool TrySynthesizeVirtualHextechCard(
+        JsonGameDataManager instance,
+        CardDbState state,
+        Guid id,
+        Dictionary<Guid, ITCard> cards,
+        Dictionary<Guid, ITCard> warmed,
+        out ITCard virtualCard)
+    {
+        virtualCard = null;
+        if (!BazaarLauncher.Core.ModContentSyncClient.TryGetVirtualHextechItem(id, out var hexItem))
+        {
+            return false;
+        }
+
+        try
+        {
+            byte[] protoBlob = s_virtualHextechProtoSkillBlob;
+            if (protoBlob == null && state != null && !string.IsNullOrEmpty(state.DbPath) && File.Exists(state.DbPath))
+            {
+                s_gameDataDbRwLock.EnterReadLock();
+                try
+                {
+                    if (File.Exists(state.DbPath))
+                    {
+                        using var conn = new SQLiteConnection(state.DbPath, SQLiteOpenFlags.ReadOnly);
+                        var skillRows = conn.Query<CardBlobRow>("SELECT Data FROM cards WHERE Data LIKE '%\"Type\":\"Skill\"%' LIMIT 1", Array.Empty<object>());
+                        if (skillRows != null && skillRows.Count > 0 && skillRows[0].Data != null && skillRows[0].Data.Length > 0)
+                        {
+                            protoBlob = skillRows[0].Data;
+                            s_virtualHextechProtoSkillBlob = protoBlob;
+                        }
+                    }
+                }
+                finally
+                {
+                    s_gameDataDbRwLock.ExitReadLock();
+                }
+            }
+
+            ITCard cloned = null;
+            if (protoBlob != null)
+            {
+                cloned = DeserializeCardBlob(ThreadCardSerializer, protoBlob);
+            }
+            else if (warmed != null)
+            {
+                foreach (var kv in warmed)
+                {
+                    if (kv.Value != null && kv.Value.Type == ECardType.Skill)
+                    {
+                        using var sw = new StringWriter();
+                        ThreadCardSerializer.Serialize(sw, kv.Value);
+                        cloned = DeserializeCardBlob(ThreadCardSerializer, Encoding.UTF8.GetBytes(sw.ToString()));
+                        break;
+                    }
+                }
+            }
+
+            if (cloned == null)
+            {
+                return false;
+            }
+
+            for (Type t = cloned.GetType(); t != null; t = t.BaseType)
+            {
+                var prop = t.GetProperty("Id", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
+                if (prop != null && prop.CanWrite)
+                {
+                    prop.SetValue(cloned, id);
+                    break;
+                }
+                var backing = t.GetField("<Id>k__BackingField", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
+                if (backing != null)
+                {
+                    backing.SetValue(cloned, id);
+                    break;
+                }
+            }
+
+            if (cards != null)
+            {
+                cards[id] = cloned;
+            }
+            virtualCard = cloned;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogWarnOnce("VirtualHextechSynth_" + id.ToString("N"), $"Synthesize virtual hextech card {id} failed: {ex.Message}");
+            return false;
         }
     }
 

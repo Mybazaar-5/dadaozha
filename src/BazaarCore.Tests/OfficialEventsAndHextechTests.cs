@@ -292,16 +292,16 @@ public sealed class OfficialEventsAndHextechTests
     [Fact]
     public void Demand3_HextechCatalog_27Augments_VirtualTemplatesAndVisualBindingsValid()
     {
-        Assert.Equal(27, HextechAugmentCatalog.All.Count);
-        Assert.Equal(9, HextechAugmentCatalog.All.Count(x => x.Tier == HextechTier.Silver));
-        Assert.Equal(10, HextechAugmentCatalog.All.Count(x => x.Tier == HextechTier.Gold));
-        Assert.Equal(8, HextechAugmentCatalog.All.Count(x => x.Tier == HextechTier.Prismatic));
+        Assert.Equal(93, HextechAugmentCatalog.All.Count);
+        Assert.Equal(32, HextechAugmentCatalog.All.Count(x => x.Tier == HextechTier.Silver));
+        Assert.Equal(31, HextechAugmentCatalog.All.Count(x => x.Tier == HextechTier.Gold));
+        Assert.Equal(30, HextechAugmentCatalog.All.Count(x => x.Tier == HextechTier.Prismatic));
 
         foreach (var aug in HextechAugmentCatalog.All)
         {
-            // 底板 Skill 全部是合法原版白名单模板
-            Assert.NotNull(Repo.Value.GetCard(aug.BaseVisualTemplateId));
-            Assert.True(Pool.Value.IsAssetValid(aug.BaseVisualTemplateId));
+            // 纯虚拟 UUIDv5 模板 GUID，与原版 GameData.db 零碰撞
+            Assert.Equal(HextechAugmentCatalog.ComputeVirtualGuidString(aug.Id), aug.BaseVisualTemplateId);
+            Assert.Null(Repo.Value.GetCard(aug.BaseVisualTemplateId));
 
             // 零副作用虚拟技能模板（空 Abilities/Auras）
             var vTpl = HextechAugmentCatalog.TryGetVirtualSkillTemplate(aug.Id);
@@ -457,14 +457,14 @@ public sealed class OfficialEventsAndHextechTests
         Assert.Equal(1, mods.GetEffectiveBonusMulticast(isP2: false));
         Assert.Equal(0, mods.GetEffectiveBonusMulticast(isP2: true));
 
-        Assert.Equal(0.35, mods.GetEffectiveCooldownReductionPct(isP2: false), precision: 3);
+        Assert.Equal(0.30, mods.GetEffectiveCooldownReductionPct(isP2: false), precision: 3);
         Assert.Equal(0.0, mods.GetEffectiveCooldownReductionPct(isP2: true), precision: 3);
-        Assert.Equal(500, mods.GetEffectiveMinCooldownFloorMs(isP2: false));
+        Assert.Equal(550, mods.GetEffectiveMinCooldownFloorMs(isP2: false));
         Assert.Equal(1000, mods.GetEffectiveMinCooldownFloorMs(isP2: true));
 
-        Assert.Equal(55, mods.GetEffectiveBonusCritChance(isP2: false));
+        Assert.Equal(45, mods.GetEffectiveBonusCritChance(isP2: false));
         Assert.Equal(0, mods.GetEffectiveBonusCritChance(isP2: true));
-        Assert.Equal(285, mods.GetEffectiveCritPercentMultiplierOverride(isP2: false));
+        Assert.Equal(260, mods.GetEffectiveCritPercentMultiplierOverride(isP2: false));
         Assert.Null(mods.GetEffectiveCritPercentMultiplierOverride(isP2: true));
 
         Assert.Equal(1.45, mods.GetEffectiveDamageAndDotMultiplier(isP2: false), precision: 3);
@@ -834,8 +834,8 @@ public sealed class OfficialEventsAndHextechTests
 
         // 2. P1（玩家）必须实际享受到己方海克斯：非暴击护盾 100*1.25=125、暴击护盾 100*1.25*2.85=356；直伤暴击达到 342；连发导致出伤次数明显高于 P2
         Assert.NotEmpty(p1ShieldEvents);
-        Assert.All(p1ShieldEvents, e => Assert.Equal(e.IsCrit ? 356 : 125, e.Value));
-        Assert.True(p1DmgEvents.Any(e => e.IsCrit && e.Value >= 340), "玩家选择暴击奇点+锋锐打磨后应能打出 285% 暴击倍率增伤");
+        Assert.All(p1ShieldEvents, e => Assert.Equal(e.IsCrit ? 312 : 120, e.Value));
+        Assert.True(p1DmgEvents.Any(e => e.IsCrit && e.Value >= 300), "玩家选择暴击奇点+锋锐打磨后应能打出 260% 暴击倍率增伤");
         Assert.True(p1DmgEvents.Count > p2DmgEvents.Count, "玩家选择双生回响后主动物品应触发额外 Multicast，而野怪绝不获得");
     }
 

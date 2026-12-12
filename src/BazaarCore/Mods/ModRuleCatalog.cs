@@ -292,6 +292,16 @@ public static class ModRuleCatalog
                 new CatalogItem("ItemArt", "物品立绘 (ItemArt)", "定向替换普通物品卡面立绘与文本", true),
                 new CatalogItem("SkillIcon", "技能图标 (SkillIcon)", "定向替换技能圆形图标与文本", true),
                 new CatalogItem("EncounterPortrait", "奇遇/野怪肖像 (EncounterPortrait)", "定向替换奇遇、步骤或野怪遭遇的立绘肖像及背景板", true),
+                new CatalogItem("HeroPortrait", "英雄立绘/皮肤 (HeroPortrait)", "定向替换英雄主立绘/皮肤，可配缩放偏移与隐藏 Spine 骨架", true),
+            },
+            priorities = new[]
+            {
+                new CatalogItem("Immediate", "即时优先 (Immediate · 高危)", "0 帧抢先执行；用于自定义机制时必须配合 MaxTriggersPerCombat 或 InternalCooldownMs 防死循环", false),
+                new CatalogItem("Highest", "最高优先 (Highest)", "高于常规触发，适合先手前置状态修改", true),
+                new CatalogItem("High", "较高优先 (High)", "先于默认 Medium 结算", true),
+                new CatalogItem("Medium", "默认优先 (Medium · 默认)", "原版大多数能力与机制的默认触发优先级", true),
+                new CatalogItem("Low", "较低优先 (Low)", "晚于默认 Medium 结算，适合后置收尾效果", true),
+                new CatalogItem("Lowest", "最低优先 (Lowest)", "最后结算，常用于统计或兜底触发", true),
             },
             standardPrices = BuildStandardPricesDto(),
             mechanicSchema = BuildMechanicSchemaDto(),
@@ -382,6 +392,7 @@ public static class ModRuleCatalog
             new CatalogItem("Right", "右侧紧邻物品", "紧邻本卡右侧的友方物品", true),
             new CatalogItem("LeftMostAlly", "最左侧友方物品", "己方棋盘最左槽位物品", true),
             new CatalogItem("RightMostAlly", "最右侧友方物品", "己方棋盘最右槽位物品", true),
+            new CatalogItem("LongestCooldownAlly", "剩余冷却最长友方物品", "己方棋盘中剩余冷却最长的激活物品", true),
             new CatalogItem("RandomAllies", "随机 N 张友方物品", "按 count 随机抽取友方物品", true),
             new CatalogItem("RandomEnemies", "随机 N 张敌方物品", "按 count 随机抽取敌方物品", true)
         },

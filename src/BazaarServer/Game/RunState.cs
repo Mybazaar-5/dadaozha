@@ -210,6 +210,11 @@ public sealed class RunState
 
     /// <summary>本局已选中的海克斯强化 ID 列表（按选择顺序持久化，供战斗/商店/状态接口消费）。</summary>
     public List<string> ActiveHextechIds { get; } = new();
+    public int HextechLoanZeroIncomeDaysRemaining { get; set; }
+    public int HextechWholesaleDailyProcs { get; set; }
+    public int HextechLavishSpenderGoldSpent { get; set; }
+    public int HextechObsidianForgingDayCounter { get; set; }
+    public bool LastSelectedMonsterWasHighDifficulty { get; set; }
 
     /// <summary>本局已完成的海克斯三选一阶段计数（0=未完成任何阶段，1=完成 Day 1，2=完成 Day 4，3=完成 Day 7...）。</summary>
     public int HextechStageIndex { get; set; }
@@ -401,6 +406,10 @@ public sealed class RunState
     /// <summary>本局固定剧本镜像缓存（按需从 DB 加载，非持久化；单测可直接赋值）。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public Dictionary<int, PvpGhostPool.GhostBoard>? PinnedGhostCache { get; set; }
+
+    /// <summary>Phase 1A/1B 局级确定性元数据覆写表（RandomTags / RandomSize / AllMini，按 (MasterSeed, TemplateId) 整局锁定）。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public RunMetadataOverrides? MetadataOverrides { get; set; }
 
     /// <summary>开局一次性中文提示文案（如所选剧本不存在，由客户端拉取展示后清空，非持久化）。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -921,6 +930,12 @@ public sealed class RunState
     /// 非空时由 ShopEngine 数据驱动替换集注册表接管白昼发牌，直至触发 TActionExitReplacementSet 或自然结束时清空。
     /// </summary>
     public string? ActiveReplacementSetId { get; set; }
+
+    /// <summary>Part A 防逃课：Day 12（及无尽复刷日）开天瞬间冻结的玩家完整快照（供终局 Boss「镜中之我」直接读取）。</summary>
+    public BazaarCore.Runtime.PlayerState? DayStartMirrorSnapshot { get; set; }
+
+    /// <summary>冻结 <see cref="DayStartMirrorSnapshot"/> 对应的天数（0 表示尚未冻结）。</summary>
+    public int DayStartMirrorSnapshotDay { get; set; }
 
     /// <summary>
     /// 当前激活的多小时探险替换集（ReplacementSet）根房间 ID（Day 6 CrashSite / Day 9 Jungle Temple / Day 10 Tiny World）；

@@ -211,7 +211,7 @@ public sealed class CooldownFloorTests
             isSymmetricHumanPvp: false,
             activeHextechIds: ["hex_g_overclock_core"]);
 
-        Assert.Equal(600, hexMods.GetEffectiveMinCooldownFloorMs(isP2: false));
+        Assert.Equal(650, hexMods.GetEffectiveMinCooldownFloorMs(isP2: false));
         Assert.Equal(1000, hexMods.GetEffectiveMinCooldownFloorMs(isP2: true));
 
         var sim = CombatSimulator.Simulate(
@@ -235,7 +235,7 @@ public sealed class CooldownFloorTests
             });
 
         var midSnap = sim.Timeline.First(t => t.TimeMs >= 300);
-        Assert.Equal(600, midSnap.Cards.Single(c => c.InstanceId == monocle.InstanceId).CooldownMaxMs);
+        Assert.Equal(650, midSnap.Cards.Single(c => c.InstanceId == monocle.InstanceId).CooldownMaxMs);
         Assert.Equal(1000, midSnap.Cards.Single(c => c.InstanceId == enemyFast.InstanceId).CooldownMaxMs);
 
         // P1 闪亮单片眼镜按 600ms 周期（550/1150/1750）+ 250ms Multicast（800/1400）触发；P2 严守 1000ms（950/1950）
@@ -247,7 +247,7 @@ public sealed class CooldownFloorTests
             .Where(e => e.Type == CombatEventType.CardFired && e.SourceCardInstanceId == enemyFast.InstanceId)
             .Select(e => e.TimeMs)
             .ToList();
-        Assert.Equal(new[] { 550, 800, 1150, 1400, 1750 }, p1Fires);
+        Assert.Equal(new[] { 600, 850, 1250, 1500, 1900 }, p1Fires);
         Assert.Equal(new[] { 950, 1950 }, p2Fires);
     }
 

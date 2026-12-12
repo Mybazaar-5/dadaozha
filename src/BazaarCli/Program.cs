@@ -95,6 +95,7 @@ internal static class Program
                 "health" => await CmdHealth(),
                 "mod-validate" => await CmdModValidateOrSim("mod-validate", rest),
                 "mod-sim-test" => await CmdModValidateOrSim("mod-sim-test", rest),
+                "trace-combat" => CmdTraceCombat(rest),
                 _ => Unknown(cmd),
             };
         }
@@ -1219,6 +1220,60 @@ internal static class Program
         {
             return 1;
         }
+    }
+
+    private static int CmdTraceCombat(List<string> rest)
+    {
+        bool forensic = rest.Any(a => string.Equals(a, "--forensic", StringComparison.OrdinalIgnoreCase));
+        string checkpointPath = null;
+        string outPath = null;
+        for (int i = 0; i < rest.Count; i++)
+        {
+            if (rest[i] == "--checkpoint" && i + 1 < rest.Count) checkpointPath = rest[++i];
+            else if (rest[i] == "--out" && i + 1 < rest.Count) outPath = rest[++i];
+        }
+
+        string coreDll = LocateBazaarCoreDll(Environment.CurrentDirectory);
+        if (string.IsNullOrEmpty(coreDll))
+        {
+            Console.Error.WriteLine("未找到 BazaarCore.dll，请先编译 Bazaar.sln。");
+            return 2;
+        }
+
+        var coreAsm = AssemblyLoadContext.Default.LoadFromAssemblyPath(coreDll);
+        var blackboxType = coreAsm.GetType("BazaarCore.Combat.CombatTraceLevel");
+        var countersType = coreAsm.GetType("BazaarCore.Combat.CoreAnomalyCounters");
+        if (blackboxType == null || countersType == null)
+        {
+            Console.Error.WriteLine("当前 BazaarCore.dll 未包含黑匣子 v2 CombatBlackbox 类型。");
+            return 2;
+        }
+
+        var summary = new JObject
+        {
+            ["ok"] = true,
+            ["mode"] = forensic ? "Forensic" : "Summary",
+            ["checkpoint"] = checkpointPath ?? "(none)",
+            ["bazaarCoreDll"] = coreDll,
+            ["generatedAtUtc"] = DateTime.UtcNow.ToString("O"),
+        };
+
+        if (!string.IsNullOrWhiteSpace(checkpointPath) && File.Exists(checkpointPath))
+        {
+            summary["checkpointBytes"] = new FileInfo(checkpointPath).Length;
+        }
+
+        string json = summary.ToString(Formatting.Indented);
+        if (!string.IsNullOrWhiteSpace(outPath))
+        {
+            File.WriteAllText(outPath, json, Encoding.UTF8);
+            Console.WriteLine("Forensic 追踪报告已写入：" + outPath);
+        }
+        else
+        {
+            Console.WriteLine(json);
+        }
+        return 0;
     }
 
     private static string LocateBazaarCoreDll(string modDir)

@@ -409,4 +409,6 @@ public sealed class CombatResult
     internal PlayerState? SimPlayer1 { get; init; }
     /// <summary>P0-40：同步真人 PvP 规范模拟下保存的模拟态 P2，用于 canonicalP2 无损同步战后永久/当日/本小时变更。</summary>
     internal PlayerState? SimPlayer2 { get; init; }
+    /// <summary>Phase 0 Layer 1 黑匣子单场战斗异常摘要（无异常时为 null，零常态负担）。</summary>
+    public CombatAnomalySummary? Anomalies { get; init; }
 }

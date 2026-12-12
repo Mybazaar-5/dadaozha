@@ -140,7 +140,16 @@ public sealed class CombatModifiers
             : Math.Clamp(rawFloor, GameDefaults.AbsoluteMinCooldownFloorMs, GameDefaults.OfficialMinCooldownFloorMs);
 
     /// <summary>计算指定一方（P1 或 P2）的最终有效主动物品冷却下限（毫秒；<=0 视为未覆盖并安全回退官方 1000ms，严防静默塌缩至 200ms）。</summary>
-    public int GetEffectiveMinCooldownFloorMs(bool isP2)
+    /// <summary>P1 激活海克斯 ID 集合（供 H3/H4 统一海克斯战斗引擎使用）。</summary>
+    public IReadOnlySet<string>? P1HextechIds { get; init; }
+
+    /// <summary>P2 激活海克斯 ID 集合（供 H3/H4 统一海克斯战斗引擎使用）。</summary>
+    public IReadOnlySet<string>? P2HextechIds { get; init; }
+
+    /// <summary>P1 战前背包物品快照（供仓库红利/万物同源等 H3 海克斯只读采样）。</summary>
+    public IReadOnlyList<CardInstance>? P1StashCards { get; init; }
+
+        public int GetEffectiveMinCooldownFloorMs(bool isP2)
     {
         int globalFloor = NormalizeFloorMs(MinCooldownFloorMs);
         int? sideFloor = isP2 ? MinCooldownFloorP2Ms : MinCooldownFloorP1Ms;
@@ -290,8 +299,21 @@ public sealed class CombatModifiers
                 offP2 *= em;
             }
 
+            // 1b. Phase 1B 全员迷你（AllMini）PvE 野怪分天平滑数值补偿（防玩家 8-10 件迷你大核碾压原版野怪；同步真人 PvP 严禁单边叠加）
+            if (!isSymmetricHumanPvp && isPve && rules.CanonicalPrimaryMode == ESpecialModeId.AllMini)
+            {
+                bool isForceSmall = rules.AllMiniSizePolicy == EAllMiniSizePolicy.ForceSmall;
+                double dNorm = Math.Clamp((day - 1) / 9.0, 0.0, 1.0);
+                double miniHp = isForceSmall ? (1.35 + dNorm * 1.15) : (1.20 + dNorm * 1.00);       // StepDown 1.2x->2.2x / ForceSmall 1.35x->2.5x
+                double miniOff = isForceSmall ? (1.15 + dNorm * 0.50) : (1.10 + dNorm * 0.40);      // StepDown 1.1x->1.5x / ForceSmall 1.15x->1.65x
+                double miniCdr = isForceSmall ? (dNorm * 0.18) : (dNorm * 0.15);                    // 0% -> 15% / 18%
+                hpP2 *= miniHp;
+                offP2 *= miniOff;
+                cdrP2 = Math.Min(0.45, cdrP2 + miniCdr);
+            }
+
             // 2. 无尽爬塔 Day 11~99 动态缩放（P0-40 同步真人 PvP 禁止单边缩放；P0-43 异步幽灵按 SourceDay -> TargetDay 相对缩放）
-            if (!isSymmetricHumanPvp && rules.SpecialModeId == ESpecialModeId.EndlessTower && day > 10)
+            if (!isSymmetricHumanPvp && rules.IsEndlessEnabled && day > 10)
             {
                 if (!isPve && endlessGhostSourceDay.HasValue)
                 {
@@ -570,7 +592,12 @@ public sealed class CombatModifiers
             SandstormEnabled = true,
             PeriodicFreezeIntervalMs = freezeInterval,
             PeriodicFreezeDurationMs = freezeDuration,
-            PeriodicEffects = periodicEffects != null ? periodicEffects.ToArray() : Array.Empty<PeriodicCombatMutatorEffect>()
+            PeriodicEffects = periodicEffects != null ? periodicEffects.ToArray() : Array.Empty<PeriodicCombatMutatorEffect>(),
+            P1HextechIds = hasP1Hex ? new HashSet<string>(activeHextechIds!, StringComparer.OrdinalIgnoreCase) : null,
+            P2HextechIds = hasP2Hex ? new HashSet<string>(p2HextechIds!, StringComparer.OrdinalIgnoreCase) : null,
+            MaxDurationMsOverride = rules?.CanonicalPrimaryMode is ESpecialModeId.AllMini or ESpecialModeId.MultiEnchant
+                ? 120_000
+                : null
         };
     }
 }

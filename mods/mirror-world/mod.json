@@ -1,0 +1,26 @@
+{
+  "$schema": "../../docs/schemas/bazaar-mod.schema.json#/$defs/ModManifest",
+  "schemaVersion": 1,
+  "id": "mirror-world",
+  "name": "镜中世界",
+  "displayNameZh": "镜中世界",
+  "version": "1.0.0",
+  "author": "大盗扎官方预置",
+  "description": "Mirror World: Day 12 free 6-step temple corridor (repeats every 15 days in Endless) culminating in the dynamic 'Mirror Self' boss and two Legendary Medium sell devices.",
+  "descriptionZh": "Day 12 第 1 小时右侧第 4 槽免费必遇的 6 步镜廊神庙流（无尽模式每 15 天复刷）：包含银镜/暗镜双路线、倒影祭坛、镜廊秘商、动态镜像终局 Boss「镜中之我」及其独占技能「镜渊回响」，以及两件中型传奇卖出装置「镜影拓印仪」与「镜渊倒转仪」。支持自由开关。",
+  "scope": "singleplayer-only",
+  "affectsGhostPool": false,
+  "enabledByDefault": true,
+  "loadOrder": 80,
+  "dependencies": [],
+  "contentRoots": {
+    "cards": "cards/custom_cards.json",
+    "patches": "patches/vanilla_patches.json",
+    "mechanics": "mechanics/custom_mechanics.json",
+    "events": "events/custom_events.json",
+    "modes": "modes/custom_modes.json",
+    "localization": "localization/zh-CN.json",
+    "assets": "assets/*",
+    "artManifest": "assets/art_manifest.json"
+  }
+}

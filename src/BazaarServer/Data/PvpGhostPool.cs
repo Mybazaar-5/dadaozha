@@ -112,6 +112,9 @@ public sealed class PvpGhostPool : IDisposable
         public Dictionary<string, double>? QuestProgress { get; init; }
         public List<string>? ExtraTags { get; init; }
         public List<string>? ExtraEnchantments { get; init; }
+        public bool IsDirectionReversed { get; init; }
+        public string? SizeOverride { get; init; }
+        public List<string>? BaseTagsOverride { get; init; }
     }
 
     public sealed class GhostSkill
@@ -844,6 +847,9 @@ public sealed class PvpGhostPool : IDisposable
     /// <summary>进程级当前激活的 GameData.db 短指纹（供静态 ToPlayerState 2 参调用读取）。</summary>
     public static string ActiveGameDataHash => _activeGameDataHash;
 
+    /// <summary>无尽模式 T0~T3 离线梯队索引与精选战斗技能库（未落盘时为空实例，平滑回退旧逻辑）。</summary>
+    public EndlessTierIndex EndlessTiers { get; private set; } = new();
+
     /// <summary>注入当前运行期的底层 GameData.db 版本指纹（用于跨版本读时清洗判定与新录制镜像落库）。</summary>
     public void SetCurrentGameDataHash(string? hash)
     {
@@ -954,6 +960,7 @@ public sealed class PvpGhostPool : IDisposable
         }
 
         pool._sourceFilePath = path;
+        pool.EndlessTiers = EndlessTierIndex.LoadFromDataDirectory(dataRoot, path, verifyFingerprintSync: false);
         int rawLines = 0;
         int droppedDirty = 0;
 
@@ -3471,6 +3478,9 @@ public sealed class PvpGhostPool : IDisposable
                 QuestProgress = questProgress,
                 ExtraTags = extraTags,
                 ExtraEnchantments = entry.CoreCard?.PermanentExtraEnchantments is { Count: > 0 } pee ? new List<string>(pee) : null,
+                IsDirectionReversed = entry.CoreCard?.IsDirectionReversed ?? false,
+                SizeOverride = entry.CoreCard?.SizeOverride?.ToString(),
+                BaseTagsOverride = entry.CoreCard?.BaseTagsOverride is { Count: > 0 } bto ? new List<string>(bto) : null,
             });
         }
 
@@ -3686,15 +3696,8 @@ public sealed class PvpGhostPool : IDisposable
         if (!effectiveCustom && !IsSaneGhostForDay(board, day))
             return null;
 
-        string effectiveModeId = run.CustomRules?.SpecialModeId switch
-        {
-            ESpecialModeId.EndlessTower => "endless_tower",
-            ESpecialModeId.BossRush => "boss_rush",
-            ESpecialModeId.DailyChallenge => "daily",
-            ESpecialModeId.CrossHeroMayhem => "cross_hero",
-            ESpecialModeId.MutatorChallenge => "mutator",
-            _ => effectiveCustom ? resolvedPartition : StandardPartition,
-        };
+        // Phase 0 漏洞 #4 根治：统一由权威 GameModeCatalog 解析（补齐 HextechAugments 及 (Mode, IsEndless) 组合分区）
+        string effectiveModeId = GameModeCatalog.ResolveGhostRowModeId(run.CustomRules, effectiveCustom, resolvedPartition);
 
         string boardJson = JsonSerializer.Serialize(payload, JsonOpts);
 
@@ -3842,15 +3845,19 @@ public sealed class PvpGhostPool : IDisposable
             GhostIndexEntry[] strongPool = effectiveDay > 15 && snap.LateDay13PlusStrongOrMeta.Length > 0
                 ? snap.LateDay13PlusStrongOrMeta
                 : snap.HighDayStrongOrMeta;
-            GhostBoard? baseStrong = TryMaterializeRandom(strongPool, rng, repo, recentOpponentHeroes, normFilter, ExclusionLevel.Strict);
+            GhostIndexEntry[] tieredPool = FilterPoolByEndlessTier(strongPool, effectiveDay, rng);
+            GhostBoard? baseStrong = TryMaterializeRandom(tieredPool, rng, repo, recentOpponentHeroes, normFilter, ExclusionLevel.Strict)
+                ?? (tieredPool != strongPool
+                    ? TryMaterializeRandom(strongPool, rng, repo, recentOpponentHeroes, normFilter, ExclusionLevel.Strict)
+                    : null);
             if (baseStrong != null)
-                return BuildScaledEndlessGhost(baseStrong, effectiveDay, rng, repo);
+                return BuildScaledEndlessGhost(baseStrong, effectiveDay, rng, repo, EndlessTiers);
 
             // 若标准强盘在严格级无命中，先尝试标准池严格级；仍无命中（如完全无静态底库的纯单机无尽局）再按五级降级尝试同层 endlessBucket 与标准池
             GhostBoard? strictStd = TryPickStandardBucket(
                 snap, effectiveDay, playerWins, playerLosses, rng, repo, recentOpponentHeroes, normFilter, ExclusionLevel.Strict);
             if (strictStd != null)
-                return BuildScaledEndlessGhost(strictStd, effectiveDay, rng, repo);
+                return BuildScaledEndlessGhost(strictStd, effectiveDay, rng, repo, EndlessTiers);
 
             if (normFilter.HasAnyFilter)
             {
@@ -3872,16 +3879,17 @@ public sealed class PvpGhostPool : IDisposable
                             isStandardPartition: false, recentOpponentHeroes, normFilter, lvl);
                         if (degEndless != null) return degEndless;
                     }
-                    var degStrong = TryMaterializeRandom(strongPool, rng, repo, recentOpponentHeroes, normFilter, lvl)
+                    var degStrong = TryMaterializeRandom(tieredPool, rng, repo, recentOpponentHeroes, normFilter, lvl)
+                        ?? (tieredPool != strongPool ? TryMaterializeRandom(strongPool, rng, repo, recentOpponentHeroes, normFilter, lvl) : null)
                         ?? TryPickStandardBucket(snap, effectiveDay, playerWins, playerLosses, rng, repo, recentOpponentHeroes, normFilter, lvl);
                     if (degStrong != null)
-                        return BuildScaledEndlessGhost(degStrong, effectiveDay, rng, repo);
+                        return BuildScaledEndlessGhost(degStrong, effectiveDay, rng, repo, EndlessTiers);
                 }
             }
 
             return BuildScaledEndlessGhost(
                 BuildFallbackGhostWithHistory(Math.Clamp(effectiveDay, 10, 15), rng, repo, recentOpponentHeroes),
-                effectiveDay, rng, repo);
+                effectiveDay, rng, repo, EndlessTiers);
         }
 
         // 2. 非标准专属分区：按「排除自身/已遇后的有效样本量」与标准实盘池严格 1:1 等概率混合
@@ -4623,11 +4631,100 @@ public sealed class PvpGhostPool : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// 按 <c>endless_ghost_tiers.json</c> 精确抽取不超过 <paramref name="maxTier"/>（如 1 = T0/T1 强盘）的镜像；
+    /// 供 Part A 镜中世界空盘兜底（T1）与 Part B BossRush 每 5 波里程碑 PvP 巅峰镜像（T1/T0）复用。
+    /// </summary>
+    public GhostBoard? PickTieredOpponentForDay(
+        int targetDay,
+        int maxTier,
+        Random rng,
+        GameDataRepository? repo,
+        int minTier = 0)
+    {
+        if (!EndlessTiers.IsLoaded)
+            return null;
+
+        var snap = _index;
+        int clampedDay = Math.Clamp(targetDay, 1, 15);
+        IReadOnlyList<GhostIndexEntry>? pool = null;
+        if (snap.Buckets.TryGetValue(new BucketKey(StandardPartition, clampedDay), out var dayPool) && dayPool.All.Length > 0)
+            pool = dayPool.All;
+        else
+        {
+            for (int d = Math.Min(clampedDay, 15); d >= 1; d--)
+            {
+                if (snap.Buckets.TryGetValue(new BucketKey(StandardPartition, d), out var fb) && fb.All.Length > 0)
+                {
+                    pool = fb.All;
+                    break;
+                }
+            }
+        }
+        if (pool == null || pool.Count == 0)
+            return null;
+
+        var matched = new List<GhostIndexEntry>();
+        var looser = new List<GhostIndexEntry>();
+        for (int i = 0; i < pool.Count; i++)
+        {
+            var e = pool[i];
+            if (!EndlessTiers.TryGetTier(e.BoardId, out var tierInfo)) continue;
+            if (tierInfo.Tier >= minTier && tierInfo.Tier <= maxTier)
+                matched.Add(e);
+            else if (tierInfo.Tier <= maxTier)
+                looser.Add(e);
+        }
+
+        var chosenPool = matched.Count > 0 ? matched : (looser.Count > 0 ? looser : null);
+        if (chosenPool == null || chosenPool.Count == 0)
+            return null;
+
+        int attempts = Math.Min(12, chosenPool.Count);
+        for (int a = 0; a < attempts; a++)
+        {
+            var entry = chosenPool[rng.Next(chosenPool.Count)];
+            var board = MaterializeEntry(entry);
+            if (board == null || board.Items.Count < 2) continue;
+            if (repo != null && HasInvalidRepoItem(board, repo)) continue;
+            return targetDay > 10 && targetDay > board.Day
+                ? BuildScaledEndlessGhost(board, targetDay, rng, repo, EndlessTiers)
+                : board;
+        }
+        return null;
+    }
+
+    private GhostIndexEntry[] FilterPoolByEndlessTier(GhostIndexEntry[] pool, int targetDay, Random rng)
+    {
+        if (!EndlessTiers.IsLoaded || pool.Length == 0)
+            return pool;
+
+        int targetTier = EndlessTierIndex.PickTargetTier(targetDay, rng);
+        var exact = new List<GhostIndexEntry>(pool.Length / 4);
+        var fallback = new List<GhostIndexEntry>(pool.Length / 2);
+        int maxAllowedTier = targetDay >= 20 ? 2 : 3; // Day 20+ 彻底踢出 T3
+
+        for (int i = 0; i < pool.Length; i++)
+        {
+            var e = pool[i];
+            if (!EndlessTiers.TryGetTier(e.BoardId, out var tierInfo)) continue;
+            if (tierInfo.Tier == targetTier)
+                exact.Add(e);
+            else if (tierInfo.Tier <= maxAllowedTier)
+                fallback.Add(e);
+        }
+
+        if (exact.Count > 0) return exact.ToArray();
+        if (fallback.Count > 0) return fallback.ToArray();
+        return pool;
+    }
+
     private static GhostBoard BuildScaledEndlessGhost(
         GhostBoard source,
         int targetDay,
         Random rng,
-        GameDataRepository? repo)
+        GameDataRepository? repo,
+        EndlessTierIndex? endlessTiers = null)
     {
         var scaling = EndlessTowerScaler.Compute(targetDay);
         var upgradedItems = new List<GhostItem>(source.Items.Count);
@@ -4698,9 +4795,66 @@ public sealed class PvpGhostPool : IDisposable
             SourceRunId = source.SourceRunId,
             RecordedAtUtc = source.RecordedAtUtc,
             Items = upgradedItems,
-            Skills = new List<GhostSkill>(source.Skills),
+            Skills = BuildEndlessGhostSkills(source, targetDay, rng, repo, endlessTiers),
             SocketEffects = source.SocketEffects != null ? new List<GhostSocketEffect>(source.SocketEffects) : null,
         };
+    }
+
+    private static List<GhostSkill> BuildEndlessGhostSkills(
+        GhostBoard source,
+        int targetDay,
+        Random rng,
+        GameDataRepository? repo,
+        EndlessTierIndex? endlessTiers)
+    {
+        var skills = new List<GhostSkill>(source.Skills.Count + 20);
+        var existingIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sk in source.Skills)
+        {
+            if (skills.Count >= EndlessTierIndex.HardMaxOpponentSkills) break;
+            if (string.IsNullOrWhiteSpace(sk.TemplateId)) continue;
+            if (existingIds.Add(sk.TemplateId))
+                skills.Add(sk);
+        }
+
+        // 1) 离线精选战斗技能库补发（总技能数严格封顶 20 枚）
+        if (endlessTiers != null && skills.Count < EndlessTierIndex.HardMaxOpponentSkills)
+        {
+            string[]? boardTags = endlessTiers.TryGetTier(source.BoardId, out var tierEntry) ? tierEntry.Tags : null;
+            var bonusSkills = endlessTiers.PickBonusCombatSkills(existingIds, boardTags, targetDay, rng, repo);
+            foreach (var (tplId, tier) in bonusSkills)
+            {
+                if (skills.Count >= EndlessTierIndex.HardMaxOpponentSkills) break;
+                var tpl = repo?.GetCard(tplId);
+                skills.Add(new GhostSkill
+                {
+                    TemplateId = tplId,
+                    InternalName = tpl?.InternalName ?? tplId,
+                    ZhName = tpl?.InternalName ?? tplId,
+                    Tier = tier.ToString(),
+                });
+                existingIds.Add(tplId);
+            }
+        }
+
+        // 2) Day 50+ 对手非对称战斗海克斯白名单注入（1 -> 2 -> 3 枚，仅限 IsOpponentCombatEligible）
+        if (targetDay >= 50)
+        {
+            var hexPicks = EndlessTierIndex.PickOpponentCombatHextech(targetDay, rng, existingIds);
+            foreach (var aug in hexPicks)
+            {
+                if (!existingIds.Add(HextechAugmentCatalog.VisualBindingPrefix + aug.Id)) continue;
+                skills.Add(new GhostSkill
+                {
+                    TemplateId = HextechAugmentCatalog.VisualBindingPrefix + aug.Id,
+                    InternalName = aug.NameEn,
+                    ZhName = aug.NameZh,
+                    Tier = CardTier.Diamond.ToString(),
+                });
+            }
+        }
+
+        return skills;
     }
 
     private static string? PickLegalEnchantment(CardTemplate? tpl, Random rng)
@@ -5780,6 +5934,12 @@ public sealed class PvpGhostPool : IDisposable
 
             if (it.ExtraEnchantments is { Count: > 0 })
                 card.SyncPermanentExtraEnchantments(it.ExtraEnchantments);
+            if (it.IsDirectionReversed)
+                card.IsDirectionReversed = true;
+            if (!string.IsNullOrWhiteSpace(it.SizeOverride) && Enum.TryParse<CardSize>(it.SizeOverride, ignoreCase: true, out var ghostSzOverride))
+                card.SizeOverride = ghostSzOverride;
+            if (it.BaseTagsOverride is { Count: > 0 })
+                card.BaseTagsOverride = new List<string>(it.BaseTagsOverride);
 
             if (it.ExtraTags is { Count: > 0 })
             {

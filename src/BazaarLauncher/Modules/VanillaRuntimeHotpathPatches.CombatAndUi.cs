@@ -120,16 +120,18 @@ public static partial class VanillaRuntimeHotpathPatches
         public readonly Guid TemplateId;
         public readonly int Tier;
         public readonly int Enchantment;
+        public readonly int MultiEnchantHash;
         public readonly bool UseNumberFont;
         public readonly bool KeywordLegend;
         public readonly int AttrPresenceHash;
         public readonly string LanguageCode;
 
-        public LegendCacheKey(Guid templateId, int tier, int enchantment, bool useNumberFont, bool keywordLegend, int attrPresenceHash, string languageCode)
+        public LegendCacheKey(Guid templateId, int tier, int enchantment, int multiEnchantHash, bool useNumberFont, bool keywordLegend, int attrPresenceHash, string languageCode)
         {
             TemplateId = templateId;
             Tier = tier;
             Enchantment = enchantment;
+            MultiEnchantHash = multiEnchantHash;
             UseNumberFont = useNumberFont;
             KeywordLegend = keywordLegend;
             AttrPresenceHash = attrPresenceHash;
@@ -140,6 +142,7 @@ public static partial class VanillaRuntimeHotpathPatches
             TemplateId == other.TemplateId
             && Tier == other.Tier
             && Enchantment == other.Enchantment
+            && MultiEnchantHash == other.MultiEnchantHash
             && UseNumberFont == other.UseNumberFont
             && KeywordLegend == other.KeywordLegend
             && AttrPresenceHash == other.AttrPresenceHash
@@ -154,6 +157,7 @@ public static partial class VanillaRuntimeHotpathPatches
                 int h = TemplateId.GetHashCode();
                 h = (h * 397) ^ Tier;
                 h = (h * 397) ^ Enchantment;
+                h = (h * 397) ^ MultiEnchantHash;
                 h = (h * 397) ^ (UseNumberFont ? 1 : 0);
                 h = (h * 397) ^ (KeywordLegend ? 2 : 0);
                 h = (h * 397) ^ AttrPresenceHash;
@@ -1122,11 +1126,26 @@ public static partial class VanillaRuntimeHotpathPatches
         {
             enchant = (int)item.Enchantment.Value;
         }
+        int multiEnchantHash = 0;
+        if (global::BazaarLauncher.Core.ModContentSyncClient.HasAnyMultiEnchantments
+            && card.InstanceId != null
+            && global::BazaarLauncher.Core.ModContentSyncClient.TryGetMultiEnchantment(card.InstanceId.ToString(), out var me)
+            && me?.All != null && me.All.Length > 0)
+        {
+            unchecked
+            {
+                int mh = me.All.Length * 31;
+                for (int i = 0; i < me.All.Length; i++)
+                    mh = (mh * 397) ^ (me.All[i]?.GetHashCode() ?? 0);
+                multiEnchantHash = mh;
+            }
+        }
 
         return new LegendCacheKey(
             card.TemplateId,
             (int)card.Tier,
             enchant,
+            multiEnchantHash,
             useNumberFont,
             PlayerPreferences.Data != null && PlayerPreferences.Data.KeywordLegend,
             ComputeLegendAttrPresenceHash(card),

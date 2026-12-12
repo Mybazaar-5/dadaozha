@@ -51,6 +51,7 @@ public sealed class MainForm : Form
 
     private readonly Dictionary<ServerMode, ServerProbeResult> _probeResults = new();
     private readonly CancellationTokenSource _formCts = new();
+    private readonly SemaphoreSlim _modePersistLock = new(1, 1);
     private HubPreferences _preferences = new();
     private GameInstallInfo? _gameInstall;
     private volatile bool _isClosing;
@@ -474,8 +475,10 @@ public sealed class MainForm : Form
         _launchPage.ServerModeChanged += mode =>
         {
             _preferences.SelectedMode = mode;
+            _preferences.RememberedSelfHostedBypassSteam = _launchPage.RememberedSelfHostedBypassSteam;
             UpdateGlobalStatusSummary();
             SavePreferencesQuietly();
+            _ = PersistModeSwitchInBackgroundAsync(mode);
         };
         _launchPage.ProbeRefreshRequested += async () => await RefreshAllServerProbesAsync();
         _launchPage.SavePlayerAndConfigRequested += () => SaveClientConfigFromUi(showFeedback: true);
@@ -929,6 +932,85 @@ public sealed class MainForm : Form
         UpdateGlobalStatusSummary();
     }
 
+    /// <summary>
+    /// 模式切换后立即在后台原子落盘：
+    /// - 切到纯净官方原版：立刻写入 BazaarLauncher.cfg（Enabled=false, BypassSteam=false）、
+    ///   doorstop_config.ini（enabled=false）并移除 BepInEx\patchers\BazaarPerfPreloader.dll；
+    /// - 切回任意自建服模式：立刻恢复 doorstop_config.ini（enabled=true）、补回预加载器并同步配置。
+    /// </summary>
+    private async Task PersistModeSwitchInBackgroundAsync(ServerMode mode)
+    {
+        if (IsClosingOrDisposed || _gameInstall == null || !_gameInstall.IsValidGameInstall)
+        {
+            return;
+        }
+
+        string gameDir = _gameInstall.GameDirectory;
+        string customUrl = _launchPage.CustomServerUrl;
+        string playerName = _launchPage.PlayerNameInput;
+        bool bypassSteam = _launchPage.BypassSteam;
+        bool unlockEverything = _launchPage.UnlockEverything;
+        bool acceptServerMods = _launchPage.AcceptServerMods;
+        string localBase = _standaloneHost.ActiveBaseUrl;
+
+        bool lockAcquired = false;
+        try
+        {
+            await _modePersistLock.WaitAsync(_formCts.Token);
+            lockAcquired = true;
+
+            await Task.Run(() =>
+            {
+                if (mode == ServerMode.CustomServer && string.IsNullOrWhiteSpace(customUrl))
+                {
+                    LauncherConfigService.SetDoorstopEnabled(gameDir, enabled: true, log: AppendLog);
+                    PerformanceTunerService.SyncPreloaderIfAvailable(gameDir, AppendLog);
+                    return;
+                }
+
+                _configService.ApplyServerAndPlayerSettings(
+                    gameDir,
+                    mode,
+                    customUrl,
+                    playerName,
+                    bypassSteam: bypassSteam,
+                    unlockEverything: unlockEverything,
+                    acceptServerMods: acceptServerMods,
+                    preset: _preset,
+                    localStandaloneBaseUrl: localBase,
+                    log: AppendLog);
+            }, _formCts.Token);
+
+            if (!IsClosingOrDisposed)
+            {
+                string summary = mode == ServerMode.PureOfficial
+                    ? "[纯净官方] 已实时原子落盘：Enabled = false、BypassSteam = false、doorstop_config.ini enabled = false，并已清理预加载器，可直接通过 Steam 启动官方正式服。"
+                    : $"[模式切换] 已实时原子落盘至「{FormatModeName(mode)}」，doorstop_config.ini 已恢复 enabled = true。";
+                AppendLog(summary);
+            }
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[警告] 模式切换实时落盘失败：{ex.Message}");
+            }
+        }
+        finally
+        {
+            if (lockAcquired)
+            {
+                try { _modePersistLock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
     private bool SaveClientConfigFromUi(bool showFeedback)
     {
         if (_gameInstall == null || !_gameInstall.IsValidGameInstall)
@@ -955,7 +1037,8 @@ public sealed class MainForm : Form
                 unlockEverything: _launchPage.UnlockEverything,
                 acceptServerMods: _launchPage.AcceptServerMods,
                 preset: _preset,
-                localStandaloneBaseUrl: _standaloneHost.ActiveBaseUrl);
+                localStandaloneBaseUrl: _standaloneHost.ActiveBaseUrl,
+                log: AppendLog);
 
             _preferences.SelectedMode = mode;
             if (!string.IsNullOrWhiteSpace(customUrl))
@@ -974,6 +1057,7 @@ public sealed class MainForm : Form
                 _launchPage.UpdateSavedServerDropdown(_preferences.SavedCustomServers, normalizedCustom);
             }
             _preferences.AutoSyncBeforeLaunch = _launchPage.AutoSyncBeforeLaunch;
+            _preferences.RememberedSelfHostedBypassSteam = _launchPage.RememberedSelfHostedBypassSteam;
             _preferences.PerformanceOptions = _perfPage.CollectOptions();
             SavePreferencesQuietly();
 
@@ -1001,7 +1085,20 @@ public sealed class MainForm : Form
     private async Task LaunchWorkflowAsync()
     {
         if (_isLaunching || IsClosingOrDisposed) return;
-        if (!SaveClientConfigFromUi(showFeedback: false))
+
+        // 等待可能尚未完成的模式切换后台落盘，避免与本次启动前写盘发生文件并发竞态
+        await _modePersistLock.WaitAsync(_formCts.Token);
+        bool saved;
+        try
+        {
+            saved = SaveClientConfigFromUi(showFeedback: false);
+        }
+        finally
+        {
+            try { _modePersistLock.Release(); } catch (ObjectDisposedException) { }
+        }
+
+        if (!saved)
         {
             MessageBox.Show(this, "请先在下方定位有效的《The Bazaar》游戏安装目录。", "无法启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
@@ -1169,8 +1266,22 @@ public sealed class MainForm : Form
             }
             else
             {
-                // 纯净官方原版模式启动前主动移除预加载器补丁，确保不在 Enabled=false 判定前执行内存 IL 改写
+                // 纯净官方原版模式：确保断开 doorstop_config.ini 与预加载器，改走 Steam 原生协议拉起，绝不裸启 TheBazaar.exe
+                LauncherConfigService.SetDoorstopEnabled(gameDir, enabled: false, log: AppendLog);
                 PerformanceTunerService.RemovePreloaderIfPresent(gameDir, AppendLog);
+
+                _launchPage.SetLaunchBusy(true, "正在通过 Steam 启动纯净官方原版...", 95);
+                var steamLaunch = _standaloneHost.LaunchPureOfficialViaSteam(gameDir, AppendLog);
+                if (!steamLaunch.Launched)
+                {
+                    _launchPage.SetLaunchBusy(false, "已停用全部自建服插件与 BepInEx 注入，请手动通过 Steam 启动游戏。", 0);
+                    MessageBox.Show(this, steamLaunch.Message, "Steam 拉起失败 · 请手动启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                _launchPage.SetLaunchBusy(false, steamLaunch.Message, 100);
+                AppendLog($"[成功] {steamLaunch.Message}");
+                return;
             }
 
             _launchPage.SetLaunchBusy(true, "正在启动《The Bazaar》客户端...", 95);
@@ -2161,6 +2272,7 @@ public sealed class MainForm : Form
             _probeService.Dispose();
             _syncService.Dispose();
             _communityClient.Dispose();
+            _modePersistLock.Dispose();
             _formCts.Dispose();
         }
     }

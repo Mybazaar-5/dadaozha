@@ -132,6 +132,9 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     private static FieldInfo _previewEncounterPortraitField;
     private static FieldInfo _encounterPortraitRendererField;
     private static FieldInfo _encounterAnimatedPortraitField;
+    private static PropertyInfo _encounterIsHeroPortraitProp;
+    private static PropertyInfo _encounterCurrentDataObjProp;
+    private static MethodInfo _encounterHideDefaultAnimMethod;
     private static FieldInfo _encounterBackgroundRendererField;
     private static FieldInfo _encounterInstancedBgMatField;
     private static PropertyInfo _encounterCardDataProp;
@@ -1111,6 +1114,9 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             _encounterControllerType = encCtrl;
             _encounterPortraitRendererField = AccessTools.Field(encCtrl, "portrait");
             _encounterAnimatedPortraitField = AccessTools.Field(encCtrl, "_currentAnimatedPortraitInstance");
+            _encounterIsHeroPortraitProp = AccessTools.Property(encCtrl, "IsHeroPortrait");
+            _encounterCurrentDataObjProp = AccessTools.Property(encCtrl, "CurrentEncounterDataObject");
+            _encounterHideDefaultAnimMethod = AccessTools.Method(encCtrl, "HideDefaultAnimatedPortrait");
             _encounterBackgroundRendererField = AccessTools.Field(encCtrl, "backgroundRenderer");
             _encounterInstancedBgMatField = AccessTools.Field(encCtrl, "instancedBackgroundMaterial");
             _encounterCardDataProp = AccessTools.Property(encCtrl, "CardData");
@@ -1148,6 +1154,14 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                     optional: true,
                     label: "Visual.P4.EncounterController.SetupEncounterController");
             }
+
+            // Visual Skin Studio：英雄主立绘（EncounterController.SetupHero）热替换分支
+            patcher.TryPatch(
+                encCtrl,
+                "SetupHero",
+                postfix: AccessTools.Method(typeof(CustomContentVisualModule), nameof(EncounterControllerSetupHeroPostfix)),
+                optional: true,
+                label: "Visual.P4.EncounterController.SetupHero");
 
             // P0-29：EncounterController.Cleanup Prefix 先还原原版立绘/背景 MPB 与租约
             patcher.TryPatch(
@@ -1986,7 +2000,20 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             if (mat == null) return;
 
             int matId = mat.GetInstanceID();
-            if (agent.IsAlreadyAppliedTo(matId, binding.LocalImagePath)) return;
+            bool flipArt = binding.FlipArtHorizontal;
+            if (string.IsNullOrWhiteSpace(binding.LocalImagePath))
+            {
+                if (!flipArt) return;
+                if (agent.IsAlreadyAppliedTo(matId, string.Empty, flipHorizontal: true)) return;
+                agent.EnsureOriginalMaterialSnapshot(mat);
+                if (CardTextureCache.Instance.ApplyHorizontalFlipToUrpMaterial(mat, flipHorizontal: true))
+                {
+                    agent.MarkApplied(matId, string.Empty, flipHorizontal: true);
+                }
+                return;
+            }
+
+            if (agent.IsAlreadyAppliedTo(matId, binding.LocalImagePath, flipArt)) return;
 
             CardTextureCache.Instance.AcquireTextureAsync(binding.LocalImagePath, binding.ContentSha256, incomingLease =>
             {
@@ -2008,14 +2035,14 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                     if (currentMat == null) return;
 
                     int curMatId = currentMat.GetInstanceID();
-                    if (agent.IsAlreadyAppliedTo(curMatId, binding.LocalImagePath)) return;
+                    if (agent.IsAlreadyAppliedTo(curMatId, binding.LocalImagePath, flipArt)) return;
 
                     agent.EnsureOriginalMaterialSnapshot(currentMat);
 
-                    if (CardTextureCache.Instance.ApplyTextureToUrpMaterial(currentMat, lease.Asset.Texture, binding.DisableParallaxPremium))
+                    if (CardTextureCache.Instance.ApplyTextureToUrpMaterial(currentMat, lease.Asset.Texture, binding.DisableParallaxPremium, flipArt))
                     {
                         agent.TakePrimaryLease(ref lease);
-                        agent.MarkApplied(curMatId, binding.LocalImagePath);
+                        agent.MarkApplied(curMatId, binding.LocalImagePath, flipArt);
                     }
                     else
                     {
@@ -2762,6 +2789,25 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 return;
             }
 
+            bool flipArt = binding.FlipArtHorizontal;
+            if (string.IsNullOrWhiteSpace(binding.LocalImagePath))
+            {
+                if (!flipArt) return;
+                Material mat = _previewItemMaterialField?.GetValue(previewComp) as Material;
+                if (mat != null)
+                {
+                    agent.EnsureOriginalMaterialSnapshot(mat);
+                    CardTextureCache.Instance.ApplyHorizontalFlipToUrpMaterial(mat, flipHorizontal: true);
+                }
+                RawImage rawImg = _previewCardImageField?.GetValue(previewComp) as RawImage;
+                if (rawImg != null)
+                {
+                    agent.EnsureOriginalPreviewRawImage(rawImg);
+                    rawImg.uvRect = new Rect(1f, 0f, -1f, 1f);
+                }
+                return;
+            }
+
             CardTextureCache.Instance.AcquireTextureAsync(binding.LocalImagePath, binding.ContentSha256, incomingLease =>
             {
                 TextureLease<CardTextureCache.CacheEntry> lease = incomingLease;
@@ -2778,7 +2824,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                     if (mat != null)
                     {
                         agent.EnsureOriginalMaterialSnapshot(mat);
-                        if (CardTextureCache.Instance.ApplyTextureToUrpMaterial(mat, lease.Asset.Texture, binding.DisableParallaxPremium))
+                        if (CardTextureCache.Instance.ApplyTextureToUrpMaterial(mat, lease.Asset.Texture, binding.DisableParallaxPremium, flipArt))
                         {
                             agent.TakePrimaryLease(ref lease);
                             return;
@@ -2790,6 +2836,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                     {
                         agent.EnsureOriginalPreviewRawImage(rawImg);
                         rawImg.texture = lease.Asset.Texture;
+                        rawImg.uvRect = flipArt ? new Rect(1f, 0f, -1f, 1f) : new Rect(0f, 0f, 1f, 1f);
                         agent.TakePrimaryLease(ref lease);
                     }
                     else
@@ -3022,20 +3069,210 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         }
     }
 
+    private static readonly string[] KnownHeroNamesForPortrait =
+    {
+        "Vanessa", "Pygmalien", "Dooley", "Mak", "Stelle", "Jules", "Karnok", "Hero8"
+    };
+
+    private static void EncounterControllerSetupHeroPostfix(Component __instance)
+    {
+        try
+        {
+            if (__instance == null || Instance == null) return;
+            ScheduleHeroPortraitVisual(__instance, null);
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(EncounterControllerSetupHeroPostfix), ex);
+        }
+    }
+
     private static void EncounterControllerSetupEncounterPostfix(Component __instance, Task __result)
     {
         try
         {
             if (__instance == null || Instance == null) return;
+            bool isHero = _encounterIsHeroPortraitProp?.GetValue(__instance) is true;
+            if (isHero)
+            {
+                ScheduleHeroPortraitVisual(__instance, __result);
+                return;
+            }
             object cardObj = _encounterCardDataProp?.GetValue(__instance)
                 ?? __instance.GetComponent<CardVisualOverrideAgent>()?.BoundCardObj;
-            if (cardObj == null) return;
+            if (cardObj == null)
+            {
+                ScheduleHeroPortraitVisual(__instance, __result);
+                return;
+            }
+            string cardTypeStr = cardObj.GetType().GetProperty("Type")?.GetValue(cardObj)?.ToString();
+            if (string.Equals(cardTypeStr, "PvpEncounter", StringComparison.OrdinalIgnoreCase))
+            {
+                ScheduleHeroPortraitVisual(__instance, __result);
+            }
             ScheduleEncounterVisual(__instance, cardObj, __result);
         }
         catch (Exception ex)
         {
             LogHookErrorThrottled(nameof(EncounterControllerSetupEncounterPostfix), ex);
         }
+    }
+
+    private static string ResolveHeroNameForEncounterController(Component encComp)
+    {
+        if (encComp == null) return null;
+        try
+        {
+            object dataObj = _encounterCurrentDataObjProp?.GetValue(encComp);
+            string assetName = (dataObj as UnityEngine.Object)?.name ?? dataObj?.ToString() ?? string.Empty;
+            if (!string.IsNullOrEmpty(assetName))
+            {
+                foreach (string h in KnownHeroNamesForPortrait)
+                {
+                    if (assetName.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0)
+                        return h;
+                }
+            }
+
+            string goName = encComp.gameObject != null ? encComp.gameObject.name : string.Empty;
+            if (!string.IsNullOrEmpty(goName))
+            {
+                foreach (string h in KnownHeroNamesForPortrait)
+                {
+                    if (goName.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0)
+                        return h;
+                }
+            }
+
+            bool isHero = _encounterIsHeroPortraitProp?.GetValue(encComp) is true;
+            var dataType = GameInspector.FindTypeSafe("TheBazaar.Data", "Data");
+            if (dataType != null)
+            {
+                if (isHero)
+                {
+                    object runObj = AccessTools.Property(dataType, "Run")?.GetValue(null)
+                        ?? AccessTools.Field(dataType, "Run")?.GetValue(null);
+                    object playerObj = runObj != null
+                        ? (AccessTools.Property(runObj.GetType(), "Player")?.GetValue(runObj)
+                           ?? AccessTools.Field(runObj.GetType(), "Player")?.GetValue(runObj))
+                        : null;
+                    string heroStr = playerObj != null
+                        ? (AccessTools.Property(playerObj.GetType(), "Hero")?.GetValue(playerObj)?.ToString()
+                           ?? AccessTools.Field(playerObj.GetType(), "Hero")?.GetValue(playerObj)?.ToString())
+                        : null;
+                    if (!string.IsNullOrEmpty(heroStr))
+                    {
+                        foreach (string h in KnownHeroNamesForPortrait)
+                            if (heroStr.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0) return h;
+                    }
+                }
+                else
+                {
+                    object oppObj = AccessTools.Property(dataType, "SimPvpOpponent")?.GetValue(null)
+                        ?? AccessTools.Field(dataType, "SimPvpOpponent")?.GetValue(null);
+                    string heroStr = oppObj != null
+                        ? (AccessTools.Property(oppObj.GetType(), "Hero")?.GetValue(oppObj)?.ToString()
+                           ?? AccessTools.Field(oppObj.GetType(), "Hero")?.GetValue(oppObj)?.ToString())
+                        : null;
+                    if (!string.IsNullOrEmpty(heroStr))
+                    {
+                        foreach (string h in KnownHeroNamesForPortrait)
+                            if (heroStr.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0) return h;
+                    }
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static void ScheduleHeroPortraitVisual(Component encComp, Task pendingTask)
+    {
+        if (encComp == null || Instance == null || !Instance.HasAnyVisualBindings) return;
+        var agent = GetOrAddAgent(encComp);
+        agent.HostController = encComp;
+
+        void ApplyHeroAction()
+        {
+            try
+            {
+                if (encComp == null || Instance == null) return;
+                string heroName = ResolveHeroNameForEncounterController(encComp);
+                if (string.IsNullOrEmpty(heroName)) return;
+
+                string customKey = "hero_portrait:" + heroName;
+                var query = new CardVisualQuery(null, customKey, null, 0, null, CardVisualTarget.HeroPortrait);
+                if (!Instance.TryResolveVisual(query, out var binding) || binding == null || string.IsNullOrEmpty(binding.LocalImagePath))
+                    return;
+
+                if (!agent.HasContext || !agent.MatchesQuery(in query))
+                    agent.SetContext(query);
+                uint epoch = agent.Epoch;
+
+                CardTextureCache.Instance.AcquireTextureAsync(binding.LocalImagePath, binding.ContentSha256, incomingLease =>
+                {
+                    TextureLease<CardTextureCache.CacheEntry> lease = incomingLease;
+                    try
+                    {
+                        if (lease == null || lease.Asset == null || lease.Asset.Texture == null) return;
+                        if (encComp == null || agent == null || agent.Epoch != epoch) return;
+
+                        SpriteRenderer sr = _encounterPortraitRendererField?.GetValue(encComp) as SpriteRenderer;
+                        Sprite sp = CardTextureCache.Instance.GetOrCreateSpriteOnMain(lease);
+                        if (sr == null || sp == null) return;
+
+                        GameObject animGo = _encounterAnimatedPortraitField?.GetValue(encComp) as GameObject;
+                        agent.EnsureOriginalEncounterPortraitSnapshot(sr, animGo);
+
+                        sr.sprite = sp;
+                        agent.FitEncounterPortraitScale(encComp, sr, sp);
+
+                        float userScale = Mathf.Clamp(binding.HeroPortraitScale <= 0f ? 1f : binding.HeroPortraitScale, 0.3f, 3.0f);
+                        if (Mathf.Abs(userScale - 1.0f) > 0.001f)
+                        {
+                            Vector3 sc = sr.transform.localScale;
+                            sr.transform.localScale = new Vector3(sc.x * userScale, sc.y * userScale, sc.z);
+                        }
+                        if (Mathf.Abs(binding.HeroPortraitOffsetX) > 0.001f || Mathf.Abs(binding.HeroPortraitOffsetY) > 0.001f)
+                        {
+                            Vector3 lp = sr.transform.localPosition;
+                            sr.transform.localPosition = new Vector3(
+                                lp.x + binding.HeroPortraitOffsetX * 0.01f,
+                                lp.y + binding.HeroPortraitOffsetY * 0.01f,
+                                lp.z);
+                        }
+
+                        if (!sr.gameObject.activeSelf) sr.gameObject.SetActive(true);
+                        sr.enabled = true;
+
+                        if (binding.HeroPortraitHideAnimatedSpine)
+                        {
+                            if (animGo != null) animGo.SetActive(false);
+                            try { _encounterHideDefaultAnimMethod?.Invoke(encComp, null); } catch { }
+                        }
+
+                        agent.TakePrimaryLease(ref lease);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogHookErrorThrottled("ScheduleHeroPortraitVisual.Callback", ex);
+                    }
+                    finally
+                    {
+                        lease?.Dispose();
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                LogHookErrorThrottled("ScheduleHeroPortraitVisual.Apply", ex);
+            }
+        }
+
+        if (pendingTask != null && !pendingTask.IsCompleted)
+            _ = pendingTask.ContinueWith(_ => MainThreadDispatcher.Enqueue(ApplyHeroAction), TaskScheduler.Default);
+        else
+            ApplyHeroAction();
     }
 
     private static void ScheduleEncounterVisual(Component encComp, object cardObj, Task pendingTask)
@@ -3517,6 +3754,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         private readonly TextureLeaseSlot<CardTextureCache.CacheEntry> _secondarySlot = new();
         private int _lastAppliedMaterialId;
         private string _lastAppliedImagePath;
+        private bool _lastAppliedFlipHorizontal;
         private CardTextureCache.MaterialTextureSnapshot _originalMatSnapshot;
         private bool _inTypedSetupSyncEntry;
         private Task _pendingTypedSetupTask;
@@ -3536,6 +3774,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         // 管线 3（2D 预览）快照
         private RawImage _previewRawImageRef;
         private Texture _originalPreviewRawTex;
+        private Rect _originalPreviewRawUvRect = new Rect(0f, 0f, 1f, 1f);
         private bool _hasOriginalPreviewRawTex;
         private Image _previewImageRef;
         private Sprite _originalPreviewSprite;
@@ -3715,17 +3954,19 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 && string.Equals(LastQuery.TemplateId, q.TemplateId, StringComparison.OrdinalIgnoreCase);
         }
 
-        public bool IsAlreadyAppliedTo(int materialInstanceId, string imagePath)
+        public bool IsAlreadyAppliedTo(int materialInstanceId, string imagePath, bool flipHorizontal = false)
         {
             return materialInstanceId != 0
                 && _lastAppliedMaterialId == materialInstanceId
+                && _lastAppliedFlipHorizontal == flipHorizontal
                 && string.Equals(_lastAppliedImagePath, imagePath, StringComparison.OrdinalIgnoreCase);
         }
 
-        public void MarkApplied(int materialInstanceId, string imagePath)
+        public void MarkApplied(int materialInstanceId, string imagePath, bool flipHorizontal = false)
         {
             _lastAppliedMaterialId = materialInstanceId;
             _lastAppliedImagePath = imagePath;
+            _lastAppliedFlipHorizontal = flipHorizontal;
         }
 
         public void EnsureOriginalMaterialSnapshot(Material currentMat)
@@ -3745,6 +3986,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             }
             _lastAppliedMaterialId = 0;
             _lastAppliedImagePath = null;
+            _lastAppliedFlipHorizontal = false;
             ReleaseBoundEntries();
         }
 
@@ -3799,6 +4041,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             if (_hasOriginalPreviewRawTex && ReferenceEquals(_previewRawImageRef, rawImg)) return;
             _previewRawImageRef = rawImg;
             _originalPreviewRawTex = rawImg.texture;
+            _originalPreviewRawUvRect = rawImg.uvRect;
             _hasOriginalPreviewRawTex = true;
         }
 
@@ -3823,6 +4066,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 if (_hasOriginalPreviewRawTex && _previewRawImageRef != null)
                 {
                     _previewRawImageRef.texture = _originalPreviewRawTex;
+                    _previewRawImageRef.uvRect = _originalPreviewRawUvRect;
                 }
                 if (_hasOriginalPreviewSprite && _previewImageRef != null)
                 {

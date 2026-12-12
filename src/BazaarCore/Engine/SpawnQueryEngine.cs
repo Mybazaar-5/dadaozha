@@ -875,7 +875,7 @@ public static class SpawnQueryEngine
 
             foreach (var cons in queryConstraints)
             {
-                if (!ValueAndConditionEvaluator.EvaluateTemplateConstraint(cons, tpl, ctx.SelfPlayer.Hero))
+                if (!ValueAndConditionEvaluator.EvaluateTemplateConstraint(cons, tpl, ctx.SelfPlayer.Hero, ctx.SelfPlayer.MetadataOverrides))
                     return false;
             }
 
@@ -1170,7 +1170,7 @@ public static class SpawnQueryEngine
                         .Where(c => c.Type is "Item" or "Skill"
                                  && c.DefaultTier <= tryTier
                                  && SupportsTier(c, tryTier)
-                                 && IsItemAllowedByOwnedTier(c, tryTier, ownedLookup, allowPlayerDup))
+                                 && IsItemAllowedByOwnedTier(c, tryTier, ownedLookup, allowPlayerDup, ctx.CurrentDay))
                         .ToList();
                     // P1-3：同阶去重滤空但合法规则池存在非自身同阶卡时，优先同阶回退，防止隐式去重导致免费越阶升阶；
                     // 当 Legendary 源卡向下钳位至最高常规阶 Diamond 时，同样允许在 Diamond 阶回退到合法规则池。
@@ -1185,7 +1185,7 @@ public static class SpawnQueryEngine
                             .Where(c => c.Type is "Item" or "Skill"
                                      && c.DefaultTier <= tryTier
                                      && SupportsTier(c, tryTier)
-                                     && IsItemAllowedByOwnedTier(c, tryTier, ownedLookup, allowPlayerDup)
+                                     && IsItemAllowedByOwnedTier(c, tryTier, ownedLookup, allowPlayerDup, ctx.CurrentDay)
                                      && (excludedSelfTplId == null || !string.Equals(c.Id, excludedSelfTplId, StringComparison.OrdinalIgnoreCase))
                                      && (allowDup || !alreadyPicked.Any(a => a.Template.Id == c.Id)))
                             .ToList();
@@ -1251,6 +1251,23 @@ public static class SpawnQueryEngine
         {
             AttachedStandardPrices = ctx.Repo?.GameMode.StandardPrices
         };
+        ctx.SelfPlayer.MetadataOverrides?.ApplyToCard(spawnedCard);
+        if (inheritEnch && ctx.SelfCard != null && ctx.SelfCard.ExtraEnchantments.Count > 0 && chosen.Enchantments != null)
+        {
+            int inheritCap = Math.Clamp(ctx.SelfPlayer.MaxEnchantmentSlots, 1, CardInstance.UnlimitedEnchantmentSlots);
+            if (inheritCap > 1)
+            {
+                var srcLayers = ctx.SelfCard.GetEffectiveEnchantmentLayers();
+                for (int li = srcLayers.Count - 1; li >= 0; li--)
+                {
+                    var (eName, eLayer) = srcLayers[li];
+                    if (string.IsNullOrEmpty(eName) || !chosen.Enchantments.ContainsKey(eName) || spawnedCard.HasEnchantment(eName))
+                        continue;
+                    var dur = ctx.Scope == RuleScope.OutOfCombat ? eLayer : DurationTarget.Combat;
+                    spawnedCard.ApplyEnchantmentWithSlotLimit(eName, dur, preventOverride: false, maxSlots: inheritCap);
+                }
+            }
+        }
 
         // B008：通过 TSpawnFilterTarget 复制场上已有缩小（Tiny）物品时（如 Hologram Projector / Quicksilver / 3D Printer /
         // Mirror / Green Screen / Grabinator / Magician's Top Hat），完整继承源卡实例的 Tiny 尺寸标记，避免复制品暴涨原尺寸
@@ -1574,7 +1591,8 @@ public static class SpawnQueryEngine
         CardTemplate tpl,
         CardTier candidateTier,
         Dictionary<string, CardTier>? ownedLookup,
-        bool allowItemPlayerDup = false)
+        bool allowItemPlayerDup = false,
+        int day = 0)
     {
         if (ownedLookup == null)
             return true;
@@ -1587,6 +1605,9 @@ public static class SpawnQueryEngine
             return true;
         if (ownedTier >= CardTier.Diamond)
             return false;
+        // 无尽/后期 Day 15+ 合成豁免：若玩家仍持有青铜/白银卡，允许刷出更高品阶直接触发合成升级，防止低阶权重归零后永久卡死
+        if (day >= 15 && ownedTier <= CardTier.Silver && candidateTier >= ownedTier)
+            return true;
         // 严格同级限制：玩家已拥有的未满阶物品/技能，商店普通刷新只能生成完全相同品阶（仅四叶草等发牌后触发器可将货架同级卡升级）
         return candidateTier == ownedTier;
     }
@@ -1626,6 +1647,10 @@ public static class SpawnQueryEngine
                 continue;
             }
             if (ownedTier >= CardTier.Diamond)
+                continue;
+            // B079 根治：若玩家已持有某技能且达到其模板支持的最高品阶，移出抽池防占坑
+            if (string.Equals(c.Type, "Skill", StringComparison.OrdinalIgnoreCase) &&
+                ClampToSupportedTier(c, (CardTier)((int)ownedTier + 1)) <= ownedTier)
                 continue;
 
             if (forcedTiers.Count > 0)
@@ -1667,7 +1692,7 @@ public static class SpawnQueryEngine
                     break;
                 }
             }
-            if (anyDayTier)
+            if (anyDayTier || (ownedTier <= CardTier.Silver && day >= 15))
                 result.Add(c);
         }
         return result;
@@ -1704,7 +1729,7 @@ public static class SpawnQueryEngine
             if (weights[i] <= 0) continue;
             var candTier = (CardTier)i;
             var effective = ClampToSupportedTier(tpl, candTier < tpl.DefaultTier ? tpl.DefaultTier : candTier);
-            if (effective == ownedTier)
+            if (effective == ownedTier || (day >= 15 && ownedTier <= CardTier.Silver && effective > ownedTier))
             {
                 validSum += weights[i];
                 validTiers.Add((effective, weights[i]));
@@ -1790,7 +1815,7 @@ public static class SpawnQueryEngine
         {
             var matching = candidates
                 .Where(c => c.Type is not ("Item" or "Skill")
-                         || (c.DefaultTier <= tier && SupportsTier(c, tier) && IsItemAllowedByOwnedTier(c, tier, ownedLookup, allowItemPlayerDup)))
+                         || (c.DefaultTier <= tier && SupportsTier(c, tier) && IsItemAllowedByOwnedTier(c, tier, ownedLookup, allowItemPlayerDup, day)))
                 .ToList();
             if (matching.Count > 0)
             {
@@ -1834,7 +1859,11 @@ public static class SpawnQueryEngine
         int day,
         CustomRunRuleSet? rules)
     {
-        var (bronze, silver, gold, diamond) = GetEffectiveDayTierWeights(gameMode, day);
+        var (bronze, silver, gold, diamond) = (rules?.SpecialModeId == ESpecialModeId.EndlessTower && day >= 15)
+            ? (day >= 30 ? (0.0, 0.0, 0.30, 0.70)
+               : day >= 20 ? (0.0, 0.0, 0.50, 0.50)
+               : (0.0, 0.10, 0.60, 0.30))
+            : GetEffectiveDayTierWeights(gameMode, day);
         if (rules == null || !double.IsFinite(rules.ShopHighTierBonusPct) || rules.ShopHighTierBonusPct <= 1e-6)
             return (bronze, silver, gold, diamond);
 

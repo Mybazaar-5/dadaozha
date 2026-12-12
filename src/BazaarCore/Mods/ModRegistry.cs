@@ -20,13 +20,16 @@ public sealed record ModRuntimeContext(
     FrozenDictionary<string, IGameModeHook> ModeHooks,
     IReadOnlyList<ICombatPipelineInterceptor> PipelineInterceptors,
     FrozenDictionary<string, MutatorMetadata>? CustomMutatorsById = null,
-    FrozenDictionary<string, CustomModeDefinition>? CustomModesById = null)
+    FrozenDictionary<string, CustomModeDefinition>? CustomModesById = null,
+    FrozenDictionary<string, CustomReplacementSetDefinition>? ReplacementSetsById = null)
 {
     public FrozenDictionary<string, MutatorMetadata> EffectiveCustomMutatorsById =>
         CustomMutatorsById ?? FrozenDictionary<string, MutatorMetadata>.Empty;
 
     public FrozenDictionary<string, CustomModeDefinition> EffectiveCustomModesById =>
         CustomModesById ?? FrozenDictionary<string, CustomModeDefinition>.Empty;
+    public FrozenDictionary<string, CustomReplacementSetDefinition> EffectiveReplacementSetsById =>
+        ReplacementSetsById ?? FrozenDictionary<string, CustomReplacementSetDefinition>.Empty;
 
     public static ModRuntimeContext Empty { get; } = new(
         FrozenDictionary<string, MechanicDefinition>.Empty,
@@ -63,6 +66,7 @@ public sealed class ModRegistry : IModContentRegistry
         public required IReadOnlyList<ModPackage> LoadedPackages { get; init; }
         public required ModLoadReport Report { get; init; }
         public required FrozenDictionary<string, CustomModeDefinition> CustomModesById { get; init; }
+        public required FrozenDictionary<string, CustomReplacementSetDefinition> ReplacementSetsById { get; init; }
         public required FrozenDictionary<string, MutatorMetadata> CustomMutatorsById { get; init; }
         public required FrozenDictionary<string, MechanicDefinition> MechanicsById { get; init; }
         public required ModRuntimeContext RuntimeContext { get; init; }
@@ -126,6 +130,7 @@ public sealed class ModRegistry : IModContentRegistry
 
     /// <summary>已注册的自定义游戏模式表。</summary>
     public IReadOnlyDictionary<string, CustomModeDefinition> CustomModesById => _snapshot.CustomModesById;
+    public IReadOnlyDictionary<string, CustomReplacementSetDefinition> ReplacementSetsById => _snapshot.ReplacementSetsById;
 
     /// <summary>P0-22：已注册的自定义肉鸽突变词条表（来自全部已加载 Mod 的 modes/*mutator*.json）。</summary>
     public IReadOnlyDictionary<string, MutatorMetadata> CustomMutatorsById => _snapshot.CustomMutatorsById;
@@ -191,7 +196,7 @@ public sealed class ModRegistry : IModContentRegistry
     {
         lock (_syncLock)
         {
-            var runtimeCtx = BuildRuntimeContextLocked(_snapshot.MechanicsById, _snapshot.CustomMutatorsById, _snapshot.CustomModesById);
+            var runtimeCtx = BuildRuntimeContextLocked(_snapshot.MechanicsById, _snapshot.CustomMutatorsById, _snapshot.CustomModesById, _snapshot.ReplacementSetsById);
             _snapshot = _snapshot with { RuntimeContext = runtimeCtx };
             if (_publishGlobalRuntimeHooks)
             {
@@ -542,6 +547,7 @@ public sealed class ModRegistry : IModContentRegistry
         var mergedMonsters = new List<MonsterTemplate>();
         var modLocDocs = new List<LocalizationOverlayDocument>();
         var modesMap = new Dictionary<string, CustomModeDefinition>(StringComparer.OrdinalIgnoreCase);
+        var replacementSetsMap = new Dictionary<string, CustomReplacementSetDefinition>(StringComparer.OrdinalIgnoreCase);
         var mutatorsMap = new Dictionary<string, MutatorMetadata>(StringComparer.OrdinalIgnoreCase);
         var mechanicsMap = new Dictionary<string, MechanicDefinition>(StringComparer.OrdinalIgnoreCase);
         var visualBindingsMap = new Dictionary<string, CustomCardVisualBinding>(StringComparer.OrdinalIgnoreCase);
@@ -559,9 +565,8 @@ public sealed class ModRegistry : IModContentRegistry
             string modId = pkg.Manifest.Id;
             report.LoadedModIdsInOrder.Add(modId);
 
-            if (pkg.Manifest.ForcesGhostPoolIsolation
-                || pkg.Cards.Count > 0 || pkg.Patches.Count > 0 || pkg.Events.Count > 0
-                || pkg.Monsters.Count > 0 || pkg.CustomMutators.Count > 0 || pkg.Mechanics.Count > 0)
+            // 纯视觉换肤 Mod（仅改卡面贴图与英雄立绘，零玩法/数值改动）旁路隔离：绝不触发幽灵池与排行榜隔离
+            if (!pkg.IsVisualOnly)
                 forcesIsolation = true;
 
             var synthesizedLoc = BuildSynthesizedModLocalization(pkg);
@@ -585,6 +590,12 @@ public sealed class ModRegistry : IModContentRegistry
             foreach (var patch in pkg.Patches)
             {
                 if (string.IsNullOrWhiteSpace(patch.TargetTemplateId)) continue;
+                // 纯视觉换图补丁仅走 VisualBindingsByCustomId 侧信道，不污染基础 CardTemplate 数据
+                if (patch.IsVisualArtOnly)
+                {
+                    totalPatches++;
+                    continue;
+                }
                 string tid = patch.TargetTemplateId.Trim();
                 var sourceCard = mergedCardsById.TryGetValue(tid, out var alreadyPatched)
                     ? alreadyPatched
@@ -599,6 +610,12 @@ public sealed class ModRegistry : IModContentRegistry
             }
 
             // 事件、子步骤与内联野怪转换
+            foreach (var repSet in pkg.ReplacementSets)
+            {
+                if (!string.IsNullOrWhiteSpace(repSet.SetId))
+                    replacementSetsMap[repSet.SetId.Trim()] = repSet;
+            }
+
             foreach (var ev in pkg.Events)
             {
                 totalEvents++;
@@ -805,7 +822,8 @@ public sealed class ModRegistry : IModContentRegistry
         var frozenMechanics = mechanicsMap.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
         var frozenMutators = mutatorsMap.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
         var frozenModes = modesMap.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
-        var runtimeCtx = BuildRuntimeContextLocked(frozenMechanics, frozenMutators, frozenModes);
+        var frozenReplacementSets = replacementSetsMap.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+        var runtimeCtx = BuildRuntimeContextLocked(frozenMechanics, frozenMutators, frozenModes, frozenReplacementSets);
 
         _snapshot = new RegistrySnapshot
         {
@@ -815,6 +833,7 @@ public sealed class ModRegistry : IModContentRegistry
             LoadedPackages = validOrdered.AsReadOnly(),
             Report = report,
             CustomModesById = frozenModes,
+            ReplacementSetsById = frozenReplacementSets,
             CustomMutatorsById = frozenMutators,
             MechanicsById = frozenMechanics,
             RuntimeContext = runtimeCtx,
@@ -902,7 +921,8 @@ public sealed class ModRegistry : IModContentRegistry
     private ModRuntimeContext BuildRuntimeContextLocked(
         FrozenDictionary<string, MechanicDefinition> mechanicsById,
         FrozenDictionary<string, MutatorMetadata> mutatorsById,
-        FrozenDictionary<string, CustomModeDefinition> modesById)
+        FrozenDictionary<string, CustomModeDefinition> modesById,
+        FrozenDictionary<string, CustomReplacementSetDefinition>? replacementSetsById = null)
     {
         var actDict = new Dictionary<string, ICustomActionHandler>(StringComparer.Ordinal);
         foreach (var h in _actionHandlers)
@@ -935,7 +955,8 @@ public sealed class ModRegistry : IModContentRegistry
             ModeHooks: modeDict.Count > 0 ? modeDict.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase) : FrozenDictionary<string, IGameModeHook>.Empty,
             PipelineInterceptors: interceptors,
             CustomMutatorsById: mutatorsById,
-            CustomModesById: modesById);
+            CustomModesById: modesById,
+            ReplacementSetsById: replacementSetsById);
     }
 
     private static RegistrySnapshot BuildEmptySnapshot(GameDataRepository baseRepo, string sourceLabel)
@@ -969,6 +990,7 @@ public sealed class ModRegistry : IModContentRegistry
             LoadedPackages = Array.Empty<ModPackage>(),
             Report = report,
             CustomModesById = FrozenDictionary<string, CustomModeDefinition>.Empty,
+            ReplacementSetsById = FrozenDictionary<string, CustomReplacementSetDefinition>.Empty,
             CustomMutatorsById = FrozenDictionary<string, MutatorMetadata>.Empty,
             MechanicsById = FrozenDictionary<string, MechanicDefinition>.Empty,
             RuntimeContext = ModRuntimeContext.Empty,

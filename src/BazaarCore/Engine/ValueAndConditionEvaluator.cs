@@ -1178,18 +1178,18 @@ public static class ValueAndConditionEvaluator
         return EvaluateCardCondition(inner, tempInst, TargetResolver.GetLocalPlayer(ctx), ctx);
     }
 
-    public static bool EvaluateTemplateConstraint(RuleNode? constraint, CardTemplate template, string playerHero)
+    public static bool EvaluateTemplateConstraint(RuleNode? constraint, CardTemplate template, string playerHero, RunMetadataOverrides? metadataOverrides = null)
     {
         if (constraint == null) return true;
         bool negate = constraint.IsNot == true;
         bool raw = constraint.Type switch
         {
-            "ConstraintAnd" => constraint.GetConstraintList(GameDatabaseLoader.JsonOptions).All(c => EvaluateTemplateConstraint(c, template, playerHero)),
-            "ConstraintOr" => constraint.GetConstraintList(GameDatabaseLoader.JsonOptions).Any(c => EvaluateTemplateConstraint(c, template, playerHero)),
+            "ConstraintAnd" => constraint.GetConstraintList(GameDatabaseLoader.JsonOptions).All(c => EvaluateTemplateConstraint(c, template, playerHero, metadataOverrides)),
+            "ConstraintOr" => constraint.GetConstraintList(GameDatabaseLoader.JsonOptions).Any(c => EvaluateTemplateConstraint(c, template, playerHero, metadataOverrides)),
             "ConstraintCardType" => constraint.Types == null || constraint.Types.Contains(template.Type, StringComparer.OrdinalIgnoreCase),
-            "ConstraintTag" => constraint.Tags != null && constraint.Tags.Any(t => template.Tags.Contains(t, StringComparer.OrdinalIgnoreCase)),
+            "ConstraintTag" => constraint.Tags != null && constraint.Tags.Any(t => (metadataOverrides?.ResolveEffectiveTags(template) ?? template.Tags).Contains(t, StringComparer.OrdinalIgnoreCase)),
             "ConstraintHiddenTag" => constraint.HiddenTags != null && constraint.HiddenTags.Any(t => template.HiddenTags.Contains(t, StringComparer.OrdinalIgnoreCase)),
-            "ConstraintSize" => constraint.Sizes != null && constraint.Sizes.Contains(template.Size, StringComparer.OrdinalIgnoreCase),
+            "ConstraintSize" => constraint.Sizes != null && constraint.Sizes.Contains(metadataOverrides != null ? metadataOverrides.ResolveEffectiveSizeForShopConstraint(template).ToString() : template.Size, StringComparer.OrdinalIgnoreCase),
             "ConstraintTier" => constraint.Tiers != null && constraint.Tiers.Contains(template.StartingTier, StringComparer.OrdinalIgnoreCase),
             "ConstraintHero" => constraint.Heroes != null && constraint.Heroes.Any(h => template.Heroes.Contains(h, StringComparer.OrdinalIgnoreCase)),
             "ConstraintIsOnlyHero" => constraint.Heroes != null && template.Heroes.Count == 1 && constraint.Heroes.Contains(template.Heroes[0], StringComparer.OrdinalIgnoreCase),

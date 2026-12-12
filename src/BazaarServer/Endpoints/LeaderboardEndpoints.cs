@@ -155,67 +155,14 @@ public static class LeaderboardEndpoints
         out string displayNameZh)
     {
         string normalizedHero = NormalizeHeroKey(hero);
-        queryHeroFilter = string.IsNullOrWhiteSpace(normalizedHero) ? null : normalizedHero;
-        switch (normMode)
-        {
-            case "endless":
-            case "endless_tower":
-            case "endless:all":
-                displayNameZh = string.IsNullOrWhiteSpace(normalizedHero) ? "无尽爬塔总榜" : $"无尽爬塔榜（{normalizedHero}）";
-                if (!string.IsNullOrWhiteSpace(normalizedHero))
-                {
-                    queryHeroFilter = null; // 已分键存储
-                    return $"endless:hero:{normalizedHero}";
-                }
-                return "endless:all";
-
-            case "daily":
-            case "daily_challenge":
-            case "daily:today":
-                string dKey = string.IsNullOrWhiteSpace(date) ? GetChinaTodayDateKey() : date;
-                displayNameZh = $"每日同种子挑战榜（{dKey}）";
-                return $"daily:{dKey}";
-
-            case "boss_rush":
-            case "boss_rush:all":
-                displayNameZh = "Boss 车轮战排行榜";
-                return "boss_rush:all";
-
-            case "mutator":
-            case "mutator_challenge":
-            case "mutator:all":
-                displayNameZh = "肉鸽突变词条挑战榜";
-                return "mutator:all";
-
-            case "hextech":
-            case "hextech_augments":
-            case "hextechaugments":
-            case "hextech:all":
-                displayNameZh = "海克斯强化排行榜";
-                return "hextech:all";
-
-            case "cross_hero":
-            case "cross_hero:all":
-                displayNameZh = "全英雄跨职业混池榜";
-                return "cross_hero:all";
-
-            case "tournament":
-            case "tournament:s2":
-                string tSeason = string.IsNullOrWhiteSpace(season) ? "s2" : season.Trim().ToLowerInvariant();
-                displayNameZh = "锦标赛积分排行榜";
-                return $"tournament:{tSeason}";
-
-            case "ranked":
-            case "standard":
-            case "season:2:ranked":
-                string sId = string.IsNullOrWhiteSpace(season) ? "2" : season.Trim().ToLowerInvariant();
-                displayNameZh = $"赛季 {sId} 排位排行榜";
-                return $"season:{sId}:ranked";
-
-            default:
-                displayNameZh = "";
-                return null;
-        }
+        return BazaarCore.Models.GameModeCatalog.ResolveLeaderboardQueryBoardKey(
+            normMode,
+            normalizedHero,
+            date,
+            season,
+            GetChinaTodayDateKey,
+            out queryHeroFilter,
+            out displayNameZh);
     }
 
     private static object ToEntryDto(Persistence.LeaderboardEntryRow e, int rank) => new

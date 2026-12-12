@@ -173,6 +173,8 @@ public sealed class RunEngine
             RunModContext = _runModContext,
             Rng = _rr,
         };
+        if (_runModContext?.ReplacementSetsById is { Count: > 0 } modRepSets)
+            _shop.ConfigureModReplacementSets(modRepSets.Values.ToList());
         _stepEngine = new EncounterStepEngine(run, pool, repo, _shop, _rr);
         _runEnded = run.State is ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown;
         // P1-37：以 RunState.StartSelectionDone 为权威值；仅对未设置该标志但已越过 Day1/Hour1/Starter 的兼容旧构造补推断，
@@ -488,6 +490,9 @@ public sealed class RunEngine
         _run.HextechRerollsLeft = 0;
         _run.HextechRerollCountInStage = 0;
         _run.IsInHextechSelection = false;
+        _run.HextechLavishSpenderGoldSpent = 0;
+        _run.HextechObsidianForgingDayCounter = 0;
+        _run.LastSelectedMonsterWasHighDifficulty = false;
         _run.PendingEncounterExitXp = 0;
         _run.GainedHourXpThisHour = false;
         _run.GainedAdvanceHourXpThisHour = false;
@@ -1468,7 +1473,132 @@ public sealed class RunEngine
             ApplyDirectLevelUps(aug.InstantLevelUp, events, dirtyCardIds, EExperienceType.Item);
         }
 
+        // H1 专项海克斯即时效果（77 枚扩展）
+        if (string.Equals(aug.Id, "hex_s_potion_belt", StringComparison.OrdinalIgnoreCase))
+        {
+            GrantRandomBonusItemsForHextech(1, crossHeroOnly: false, forceGoldEnchanted: false, aug.Id, events);
+        }
+        else if (string.Equals(aug.Id, "hex_g_black_market_loan", StringComparison.OrdinalIgnoreCase))
+        {
+            _run.HextechLoanZeroIncomeDaysRemaining = Math.Max(_run.HextechLoanZeroIncomeDaysRemaining, 3);
+        }
+        else if (string.Equals(aug.Id, "hex_p_blood_pact", StringComparison.OrdinalIgnoreCase))
+        {
+            int curPrestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, _mode.PrestigeInitial);
+            int nextPrestige = _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Prestige, -5, minBase: 1);
+            if (nextPrestige != curPrestige)
+                events.Add(new GameSimEventPlayerPrestigeChanged(nextPrestige - curPrestige));
+            GrantRandomBonusItemsForHextech(2, crossHeroOnly: false, forceGoldEnchanted: true, aug.Id, events);
+        }
+        else if (string.Equals(aug.Id, "hex_s_full_refund", StringComparison.OrdinalIgnoreCase))
+        {
+            _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Income, -1, minBase: 0);
+        }
+
         RecalculateAurasAndSyncBoard(events);
+    }
+
+    private bool IsSelectedHour3RightmostMonster(RunState.CardEntry? selectedCard)
+    {
+        if (selectedCard == null || _run.Hour != 3 || !selectedCard.Socket.HasValue)
+            return false;
+        int maxSocket = -1;
+        int monsterCount = 0;
+        foreach (var selId in _run.SelectionSet)
+        {
+            if (_run.Cards.TryGetValue(selId, out var c) && c.Type == ECardType.CombatEncounter && c.Socket.HasValue)
+            {
+                monsterCount++;
+                int sock = (int)c.Socket.Value;
+                if (sock > maxSocket) maxSocket = sock;
+            }
+        }
+        return monsterCount >= 2 && (int)selectedCard.Socket.Value == maxSocket;
+    }
+
+    private bool IsWarForgedHighDifficultyMonster(CardPool.CardTemplate? encTpl, bool isBossRush)
+    {
+        if (_run.LastSelectedMonsterWasHighDifficulty || isBossRush)
+            return true;
+        if (!string.IsNullOrEmpty(_run.ActiveExpeditionId) || !string.IsNullOrEmpty(_run.ActiveReplacementSetId))
+            return true;
+        if (encTpl != null)
+        {
+            var coreTpl = _repo.GetCard(encTpl.Id);
+            if (coreTpl != null)
+            {
+                if (coreTpl.RewardCombatXp >= 4)
+                    return true;
+                if (coreTpl.StartingTier is "Gold" or "Diamond" or "Legendary")
+                    return true;
+                if (!string.IsNullOrEmpty(coreTpl.InternalName) &&
+                    (coreTpl.InternalName.Contains("Boss", StringComparison.OrdinalIgnoreCase) ||
+                     coreTpl.InternalName.Contains("Temple", StringComparison.OrdinalIgnoreCase)))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private void ApplyLavishSpenderOnShopSpend(int goldSpent, List<IGameSimEvent> events, HashSet<string> dirtyCardIds)
+    {
+        if (goldSpent <= 0 || !_run.ActiveHextechIds.Contains("hex_p_infinite_wealth", StringComparer.OrdinalIgnoreCase))
+            return;
+        _run.HextechLavishSpenderGoldSpent += goldSpent;
+        int procs = _run.HextechLavishSpenderGoldSpent / 10;
+        if (procs <= 0) return;
+        _run.HextechLavishSpenderGoldSpent -= procs * 10;
+
+        var handItems = _run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Section == EInventorySection.Hand && c.Type == ECardType.Item)
+            .OrderBy(c => c.Socket ?? EContainerSocketId.Socket_0)
+            .ToList();
+        if (handItems.Count == 0) return;
+
+        string[] attrs = ["DamageAmount", "ShieldApplyAmount", "BurnApplyAmount", "PoisonApplyAmount"];
+        for (int i = 0; i < procs; i++)
+        {
+            var picked = handItems[_rng.Next(handItems.Count)];
+            var core = EnsureCoreCard(picked);
+            var existing = attrs.Where(a => core.GetAttribute(a) > 0).ToList();
+            string chosenAttr = existing.Count > 0 ? existing[_rng.Next(existing.Count)] : "DamageAmount";
+            core.ModifyAttribute(chosenAttr, "Add", 5, DurationTarget.Permanent);
+            core.MarkAttributeDirty();
+            events.AddRange(_run.SyncEntryFromCoreCardAndDiff(picked, _repo.GameMode.StandardPrices, emitAuraRefreshEvent: false));
+            dirtyCardIds.Add(picked.InstanceId);
+        }
+    }
+
+    private void ApplyObsidianForgingMorningEnchant(List<IGameSimEvent> events)
+    {
+        var handItems = _run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Section == EInventorySection.Hand && c.Type == ECardType.Item)
+            .OrderBy(c => c.Socket ?? EContainerSocketId.Socket_0)
+            .ToList();
+        foreach (var entry in handItems)
+        {
+            var core = EnsureCoreCard(entry);
+            if (core.GetAllEnchantments().Count > 0) continue;
+            string? ench = ShopEngine.PickRandomLegalEnchantment(core.Template, _rng);
+            if (string.IsNullOrWhiteSpace(ench)) continue;
+            core.ApplyEnchantmentWithSlotLimit(ench, DurationTarget.Permanent, preventOverride: true, maxSlots: GetMaxEnchantmentSlots());
+            events.AddRange(_run.SyncEntryFromCoreCardAndDiff(entry, _repo.GameMode.StandardPrices));
+            RecalculateAurasAndSyncBoard(events);
+            break;
+        }
+    }
+
+    private RunState.CardEntry CreateTransientPlayerPhantomEntry(CardInstance phantom)
+    {
+        var usedIds = new HashSet<string>(StringComparer.Ordinal);
+        var entry = CreateTransientOpponentEntry(
+            phantom,
+            ECardType.Item,
+            EInventorySection.Hand,
+            (EContainerSocketId)Math.Clamp(phantom.StartSlot, 0, 9),
+            usedIds);
+        entry.Owner = ECombatantId.Player;
+        return entry;
     }
 
     private void UnlockHandSlotsForHextech(int countToUnlock, List<IGameSimEvent> events)
@@ -1603,7 +1733,8 @@ public sealed class RunEngine
                     _synthesizedEncounterCardThisCommand,
                     _needsTailStateSyncThisCommand,
                     () => _shop.HasRemainingMonsterLootCandidates(),
-                    (evs, dirty) => ReconcileShelfEntriesAuraDiffs(evs, dirty));
+                    (evs, dirty) => ReconcileShelfEntriesAuraDiffs(evs, dirty),
+                    commandName: command.GetType().Name);
 
                 if (!_run.TendencyLocked &&
                     (_run.Day > 1 || _run.Hour > 1 || _run.StartSelectionDone || _run.SelectionsMadeInCurrentContext > 0))
@@ -1930,7 +2061,10 @@ public sealed class RunEngine
         }
 
         if (buyPrice > 0)
+        {
             DispatchPlayerAttributeChanged("Gold", goldBeforeBuy, goldAfterSpend, o.Events);
+            ApplyLavishSpenderOnShopSpend(buyPrice, o.Events, o.DirtyCardIds);
+        }
 
         RecordChallengeForCard("TTriggerOnCardPurchased", card, buyPriceOverride: buyPrice, isFusion: false);
 
@@ -2449,6 +2583,12 @@ public sealed class RunEngine
         }
 
         var ci = new CardInstance(coreTpl, ShopEngine.ToCoreTier(entry.Tier), entry.Enchantment?.ToString(), entry.InstanceId);
+        EnsureMetadataOverridesInitialized();
+        if (entry.Type == ECardType.Item)
+        {
+            _run.MetadataOverrides?.ApplyToCard(ci);
+            entry.Size = ShopEngine.ParseSize(ci.EffectiveSize.ToString());
+        }
         foreach (var (ak, av) in entry.Attributes)
         {
             // CurrentAmmo 属于实时弹药计数而非静态基线，不可写入 PermanentAdd["Ammo"] 污染上限计算
@@ -3373,6 +3513,8 @@ public sealed class RunEngine
                 return;
             }
 
+            // #23 银·以战养战：在清空货架前判定本次是否选中了 Hour 3 最右侧高难野怪槽
+            _run.LastSelectedMonsterWasHighDifficulty = IsSelectedHour3RightmostMonster(selectedCard);
             // PvE 野怪战斗：保留所选怪物头像卡在 Socket_5 供战后 Loot 顶栏显示，其余候选遭遇卡全数销毁
             ActivateEncounterCard(encId, selectedCard, o.Events, emitPurchaseIfSelected: selectedCard != null);
             FlushPendingEncounterExitXp(o.Events);
@@ -4104,6 +4246,8 @@ public sealed class RunEngine
         else if (cost > 0)
         {
             MutatePlayerGold(-cost, o.Events, trackCustom3OnGain: false);
+            if (cost > 0)
+                ApplyLavishSpenderOnShopSpend(cost, o.Events, o.DirtyCardIds);
         }
 
         if (isSandboxFreeReroll)
@@ -4143,11 +4287,21 @@ public sealed class RunEngine
             if (costIncrease > 0 && hasShopHalfOff)
                 costIncrease = Math.Max(1, (int)Math.Floor(costIncrease * 0.5));
             uint currentBase = _run.BaseRerollCost ?? _run.RerollCost;
-            uint nextBase = (uint)Math.Max(0, (int)currentBase + costIncrease);
-            if (_run.SelectionRules.RerollRules?.CostMax is int costMax && costMax > 0)
+            uint nextBase;
+            if ((_run.CustomRules.IsEndlessEnabled || _run.CustomRules.SpecialModeId == ESpecialModeId.BossRush) &&
+                _run.Day >= 11 &&
+                _shop.IsCurrentEncounterSkillMerchant())
             {
-                int effectiveCostMax = hasShopHalfOff ? Math.Max(1, (int)Math.Round(costMax * 0.5)) : costMax;
-                nextBase = Math.Min(nextBase, (uint)effectiveCostMax);
+                ShopEngine.TryComputeNextEndlessSkillRerollCost((int)_run.Day, currentBase, hasShopHalfOff, out nextBase);
+            }
+            else
+            {
+                nextBase = (uint)Math.Max(0, (int)currentBase + costIncrease);
+                if (_run.SelectionRules.RerollRules?.CostMax is int costMax && costMax > 0)
+                {
+                    int effectiveCostMax = hasShopHalfOff ? Math.Max(1, (int)Math.Round(costMax * 0.5)) : costMax;
+                    nextBase = Math.Min(nextBase, (uint)effectiveCostMax);
+                }
             }
             _run.BaseRerollCost = nextBase;
             _run.SetRerollCost(_shop.ComputeEffectiveRerollCost(nextBase));
@@ -4701,7 +4855,12 @@ public sealed class RunEngine
                         : Random.Shared);
                 var pinned = tourneyAssignment == null ? TryResolvePinnedGhostForDay((int)_run.Day) : null;
                 usedPinnedGhost = pinned != null;
-                var ghost = pinned ?? (canUseLockedGhost
+                PvpGhostPool.GhostBoard? bossRushMilestoneGhost = (pinned == null && !canUseLockedGhost
+                    && _run.CustomRules.SpecialModeId == ESpecialModeId.BossRush
+                    && BossRushCatalog.GetWave((int)_run.Day).IsMilestonePvpWave)
+                    ? _ghosts.PickTieredOpponentForDay((int)_run.Day, maxTier: 1, ghostRng, _repo)
+                    : null;
+                var ghost = pinned ?? bossRushMilestoneGhost ?? (canUseLockedGhost
                     ? lockedGhost!
                     : _ghosts.PickOpponent(
                         (int)_run.Day,
@@ -4715,6 +4874,12 @@ public sealed class RunEngine
                         filter: BuildGhostMatchFilter()));
                 _run.PendingPvpGhost = ghost;
                 p2Core = PvpGhostPool.ToPlayerState(ghost, _repo);
+                if (tourneyLobby == null
+                    && _run.CustomRules.CanonicalPrimaryMode == ESpecialModeId.AllMini
+                    && !(ghost.PoolPartition?.StartsWith("all_mini", StringComparison.OrdinalIgnoreCase) == true))
+                {
+                    ApplyAllMiniPvpColdStartReinforcements(p2Core, (int)_run.Day, combatSeed, _run.CustomRules.AllMiniSizePolicy);
+                }
                 oppGold = Math.Max(0, p2Core.Gold);
                 oppIncome = Math.Max(0, p2Core.Income);
                 if (p2Core.Hand.Cards.Count == 0)
@@ -4756,20 +4921,37 @@ public sealed class RunEngine
         }
         else
         {
-            monster = ResolveMonster(encTpl);
-            if (monster != null && _repo.MonstersById.TryGetValue(monster.Id, out var coreMonster))
+            var coreEncTpl = encTpl != null ? _repo.GetCard(encTpl.Id) : null;
+            if (string.Equals(coreEncTpl?.ModBossType, "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase))
             {
-                p2Core = CombatSimulator.BuildMonsterPlayerState(_repo, coreMonster);
+                monster = null;
+                p2Core = BuildDayStartMirrorBossPlayer(coreEncTpl!, p1Core, combatSeed);
             }
             else
             {
-                p2Core = BuildFallbackMonsterPlayer();
+                monster = ResolveMonster(encTpl);
+                if (monster != null && _repo.MonstersById.TryGetValue(monster.Id, out var coreMonster))
+                {
+                    p2Core = CombatSimulator.BuildMonsterPlayerState(_repo, coreMonster);
+                }
+                else
+                {
+                    p2Core = BuildFallbackMonsterPlayer();
+                }
             }
 
             // Boss 车轮战：按波次强化首领装备最低品阶与额外强化技能
             if (_run.CustomRules.SpecialModeId == ESpecialModeId.BossRush)
             {
                 ApplyBossRushWaveReinforcements(p2Core, BossRushCatalog.GetWave((int)_run.Day), combatSeed);
+            }
+            else if (_run.CustomRules.IsEndlessEnabled && _run.Day >= 11)
+            {
+                ApplyEndlessPveMonsterReinforcements(p2Core, (int)_run.Day);
+            }
+            if (_run.CustomRules.CanonicalPrimaryMode == ESpecialModeId.AllMini)
+            {
+                ApplyAllMiniPveMonsterReinforcements(p2Core, (int)_run.Day, combatSeed, _run.CustomRules.AllMiniSizePolicy);
             }
 
             Console.WriteLine($"[RunEngine] PVE Match Day={_run.Day}: vs {p2Core.DisplayName} (mode={_run.CustomRules.SpecialModeId}, HP={p2Core.HealthMax}, items={p2Core.Hand.Cards.Count})");
@@ -4796,8 +4978,9 @@ public sealed class RunEngine
             {
                 if (!string.Equals(oppItem.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
                     continue;
-                int targetCap = Math.Clamp(oppItem.NonTinyEnchantmentCount + 1, 1, CardInstance.HardMaxEnchantmentSlots);
-                if (oppItem.NonTinyEnchantmentCount >= CardInstance.HardMaxEnchantmentSlots)
+                int oppMaxSlots = Math.Max(CardInstance.HardMaxEnchantmentSlots, GetMaxEnchantmentSlots());
+                int targetCap = Math.Clamp(oppItem.NonTinyEnchantmentCount + 1, 1, oppMaxSlots);
+                if (oppItem.NonTinyEnchantmentCount >= oppMaxSlots)
                     continue;
                 string? bonusEnch = ShopEngine.PickRandomLegalEnchantment(oppItem.Template, oppEnchRng, oppItem.GetAllEnchantments());
                 if (string.IsNullOrWhiteSpace(bonusEnch))
@@ -4816,6 +4999,19 @@ public sealed class RunEngine
         // 原版客户端战后 ReplayState.OnEnter() 销毁战中卡后直接从 CombatSpawnSim.Cards 重建对手卡牌与悬停数值。
         // 必须在构造 oppEntries 前先行对 (p1Core, p2Core) 执行局外光环求值，确保敌方任务奖励光环（如丝绸围巾 Quest_1 +275 护盾）、
         // 自算光环（如广告牌 SellPrice*Custom_0 护盾、尖刺圆盾 Damage=Shield）及邻位技能加成准确写入 CombatSpawnSim.Cards！
+        // #77 彩·幻镜复刻：在战前光环与初始快照前生成迷你幻影，确保客户端可见且同步吃到全部战前光环
+        CardInstance? p1MirrorPhantom = null;
+        if (_run.ActiveHextechIds.Count > 0)
+        {
+            var p1HexSet = new HashSet<string>(_run.ActiveHextechIds, StringComparer.OrdinalIgnoreCase);
+            p1MirrorPhantom = HextechCombatEngine.TrySpawnMirrorClonerPhantom(p1Core, p1HexSet);
+        }
+        var p2SkillHexIds = HextechAugmentCatalog.ExtractActiveIdsFromSkills(p2Core.Skills);
+        if (p2SkillHexIds.Count > 0)
+        {
+            var p2HexSet = new HashSet<string>(p2SkillHexIds, StringComparer.OrdinalIgnoreCase);
+            HextechCombatEngine.TrySpawnMirrorClonerPhantom(p2Core, p2HexSet);
+        }
         AuraEngine.RecalculateAuras(p1Core, p2Core, RuleScope.OutOfCombat, (int)_run.Day, (int)_run.Hour, _repo);
         var usedOppEntryIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var c in p2Core.Hand.Cards)
@@ -4878,7 +5074,7 @@ public sealed class RunEngine
         int? endlessGhostSourceDay = (isPvp && !isSymmetricHumanPvp)
             ? (usedPinnedGhost ? (int)_run.Day : _run.PendingPvpGhost?.EffectiveSourceDay)
             : null;
-        IReadOnlyCollection<string>? nonSymP2HextechIds = (isPvp && !isSymmetricHumanPvp)
+        IReadOnlyCollection<string>? nonSymP2HextechIds = !isSymmetricHumanPvp
             ? HextechAugmentCatalog.ExtractActiveIdsFromSkills(p2Core.Skills)
             : null;
         var combatModifiers = CombatModifiers.FromRulesAndDay(
@@ -5157,6 +5353,14 @@ public sealed class RunEngine
             win = string.Equals(result.WinnerPlayerId, "player", StringComparison.OrdinalIgnoreCase);
         }
 
+        // Layer 2 黑匣子 v2：自动落盘 CombatCheckpoint（复用 RunSnapshotSerializer DTO 防漏字段）
+        BazaarServer.Diagnostics.FlightRecorderService.Current?.RecordCombatCheckpoint(
+            _run,
+            result,
+            isPvp ? "PVP" : (_run.CurrentEncounterId ?? "PVE"),
+            isPvp,
+            combatSeed);
+
         // 4. 预先计算 PvE 胜负金币/经验，供 CombatSimConverter 生成血条刻度与跳币/飞经验事件
         //    V13.1 问题 #1 权威对齐（Wiki / Mobalytics）：
         //    - Hour 6 PvP 战斗本身给 0 战斗 XP 与 0 战斗金币（严禁再读取 DB 占位残留 RewardCombatXp=3 白送 3 XP！），
@@ -5194,6 +5398,13 @@ public sealed class RunEngine
                     goldGain += waveCfg.BonusGoldReward;
                     xpGain += waveCfg.BonusXpReward;
                 }
+                // #23 银·以战养战：击败 Hour 3 最右高难槽、下山金/钻/传说野怪或神庙/探险 Boss 额外 +8 金 +2 经验
+                if (_run.ActiveHextechIds.Contains("hex_s_war_forged", StringComparer.OrdinalIgnoreCase) &&
+                    IsWarForgedHighDifficultyMonster(encTpl, isBossRush))
+                {
+                    goldGain += 8;
+                    xpGain += 2;
+                }
             }
             else
             {
@@ -5205,6 +5416,7 @@ public sealed class RunEngine
             {
                 goldGain *= 2;
             }
+            _run.LastSelectedMonsterWasHighDifficulty = false;
             pveGoldForSim = goldGain;
             pveXpForSim = xpGain;
         }
@@ -5307,7 +5519,22 @@ public sealed class RunEngine
                 oe.Section,
                 oe.Socket));
         }
-        o.CombatSpawnSim = _run.BuildFullGameSim(spawnEvents, oppEntries, pvpInfo);
+        RunState.CardEntry? p1PhantomEntry = null;
+        if (p1MirrorPhantom != null)
+        {
+            p1PhantomEntry = CreateTransientPlayerPhantomEntry(p1MirrorPhantom);
+            spawnEvents.Add(new GameSimEventCardSpawned(
+                p1PhantomEntry.InstanceId,
+                p1PhantomEntry.TemplateId.ToString(),
+                p1PhantomEntry.Type,
+                ECombatantId.Player,
+                p1PhantomEntry.Section,
+                p1PhantomEntry.Socket));
+        }
+        var extraSpawnCards = p1PhantomEntry != null
+            ? oppEntries.Concat(new[] { p1PhantomEntry }).ToList()
+            : oppEntries;
+        o.CombatSpawnSim = _run.BuildFullGameSim(spawnEvents, extraSpawnCards, pvpInfo);
         if (combatSpawnPlayerMaxHp is int scaledPlayerMaxHp && scaledPlayerMaxHp > 0 && o.CombatSpawnSim.Player?.Attributes != null)
         {
             o.CombatSpawnSim.Player.Attributes[EPlayerAttributeType.HealthMax] = scaledPlayerMaxHp;
@@ -5325,6 +5552,8 @@ public sealed class RunEngine
                 .Where(c => c.Owner == ECombatantId.Player &&
                             c.Type is ECardType.Item or ECardType.Skill or ECardType.SocketEffect)
                 .ToList();
+            if (p1PhantomEntry != null)
+                p1BoardEntries.Add(p1PhantomEntry);
             var p1ByInst = BuildSafeCoreCardMap(p1BoardEntries, "p1");
             var p2ByInst = BuildSafeCoreCardMap(oppEntries, "p2");
 
@@ -5544,8 +5773,17 @@ public sealed class RunEngine
             else
             {
                 _run.Defeats++;
-                int loss = (int)_run.Day;
                 int rawPrestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, _mode.PrestigeInitial);
+                int loss;
+                if (_run.CustomRules.IsEndlessEnabled && _run.Day >= 11)
+                {
+                    int maxPrestige = Math.Max(_mode.PrestigeMax, Math.Max(_run.CustomRules.StartingPrestige, rawPrestige));
+                    loss = Math.Max(5, (int)Math.Floor(maxPrestige * 0.30));
+                }
+                else
+                {
+                    loss = (int)_run.Day;
+                }
                 int prestige = rawPrestige - loss;
                 int clampedPrestige = Math.Max(0, prestige);
 
@@ -5998,6 +6236,7 @@ public sealed class RunEngine
             Losses = (int)_run.Defeats,
             FatesUsed = _run.FatesUsed,
             MaxEnchantmentSlots = GetMaxEnchantmentSlots(),
+            MetadataOverrides = EnsureMetadataOverridesInitialized(),
         };
         if (_run.ExclusionSetInitialized)
         {
@@ -6073,6 +6312,108 @@ public sealed class RunEngine
 
     public int GetMaxEnchantmentSlots()
         => HextechAugmentCatalog.ComputeMaxEnchantmentSlots(_run.CustomRules, _run.ActiveHextechIds);
+
+    public RunMetadataOverrides? EnsureMetadataOverridesInitialized()
+    {
+        if (_run.MetadataOverrides != null)
+            return _run.MetadataOverrides;
+        int seed = _run.MasterSeed != 0 ? _run.MasterSeed : _run.RngSeed;
+        _run.MetadataOverrides = RunMetadataOverrides.CreateIfApplicable(
+            _run.CustomRules,
+            seed,
+            _repo.CardsById.Values,
+            _run.Hero.ToString());
+        return _run.MetadataOverrides;
+    }
+
+    /// <summary>
+    /// Phase 1B 全员迷你（AllMini）PvE 野怪同步迷你化 + 空位扩编补位（使用独立 allmini_reinf_ 前缀，不污染野怪战利品池）。
+    /// </summary>
+    private void ApplyAllMiniPveMonsterReinforcements(PlayerState monsterPlayer, int day, int seed, EAllMiniSizePolicy policy)
+    {
+        var existing = monsterPlayer.Hand.Cards.ToList();
+        if (existing.Count == 0) return;
+
+        int originalWidth = existing.Sum(c => c.BaseSlotWidth);
+        foreach (var c in existing) monsterPlayer.Hand.Remove(c);
+        for (int i = 0; i < existing.Count; i++)
+        {
+            RunMetadataOverrides.ApplyAllMiniToCard(existing[i], policy);
+            monsterPlayer.Hand.TryAddAuto(existing[i]);
+        }
+
+        int newWidth = monsterPlayer.Hand.Cards.Sum(c => c.BaseSlotWidth);
+        int freedSlots = Math.Max(0, Math.Min(10 - newWidth, originalWidth - newWidth));
+        if (freedSlots <= 0)
+        {
+            monsterPlayer.PrepareForCombat();
+            return;
+        }
+
+        int maxAdd = day <= 2 ? 1 : (day <= 5 ? 2 : (policy == EAllMiniSizePolicy.ForceSmall ? 4 : 3));
+        int toAdd = Math.Min(freedSlots, maxAdd);
+        var rng = new Random(HashCode.Combine(seed, day, "allmini_pve_reinf"));
+        for (int i = 0; i < toAdd; i++)
+        {
+            var templateSource = existing[rng.Next(existing.Count)];
+            var clone = new CardInstance(templateSource.Template, templateSource.Tier, templateSource.Enchantment, $"allmini_reinf_{day}_{i}_{rng.Next(10000)}");
+            RunMetadataOverrides.ApplyAllMiniToCard(clone, policy);
+            if (!monsterPlayer.Hand.TryAddAuto(clone))
+                break;
+        }
+        monsterPlayer.PrepareForCombat();
+    }
+
+    /// <summary>
+    /// Phase 1B 全员迷你（AllMini）冷启动 PvP 对手实时迷你化改造 + 空位扩编 + 血量补偿（仅对非 all_mini 分区回退镜像生效）。
+    /// </summary>
+    private void ApplyAllMiniPvpColdStartReinforcements(PlayerState ghostPlayer, int day, int seed, EAllMiniSizePolicy policy)
+    {
+        var existing = ghostPlayer.Hand.Cards.ToList();
+        if (existing.Count == 0) return;
+
+        int originalWidth = existing.Sum(c => c.BaseSlotWidth);
+        foreach (var c in existing) ghostPlayer.Hand.Remove(c);
+        for (int i = 0; i < existing.Count; i++)
+        {
+            RunMetadataOverrides.ApplyAllMiniToCard(existing[i], policy);
+            ghostPlayer.Hand.TryAddAuto(existing[i]);
+        }
+
+        int newWidth = ghostPlayer.Hand.Cards.Sum(c => c.BaseSlotWidth);
+        int freedSlots = Math.Max(0, Math.Min(10 - newWidth, originalWidth - newWidth));
+        var rng = new Random(HashCode.Combine(seed, day, "allmini_pvp_coldstart"));
+
+        if (freedSlots > 0)
+        {
+            int maxAdd = day <= 2 ? 1 : (day <= 5 ? 2 : 3);
+            int toAdd = Math.Min(freedSlots, maxAdd);
+            var heroItems = _repo.AlwaysSpawnableItems
+                .Where(t => t.Heroes == null || t.Heroes.Count == 0
+                    || t.Heroes.Contains(ghostPlayer.Hero, StringComparer.OrdinalIgnoreCase)
+                    || t.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase))
+                .ToList();
+            CardTier targetTier = day <= 2 ? CardTier.Bronze : (day <= 5 ? CardTier.Silver : (day <= 8 ? CardTier.Gold : CardTier.Diamond));
+            for (int i = 0; i < toAdd && heroItems.Count > 0; i++)
+            {
+                var tpl = heroItems[rng.Next(heroItems.Count)];
+                var extra = new CardInstance(tpl, targetTier, null, $"allmini_pvp_cs_{day}_{i}_{rng.Next(10000)}");
+                RunMetadataOverrides.ApplyAllMiniToCard(extra, policy);
+                if (!ghostPlayer.Hand.TryAddAuto(extra))
+                    break;
+            }
+        }
+
+        // 冷启动标准盘血量补偿（1.35x ~ 1.85x，ForceSmall 略高）
+        double dNorm = Math.Clamp((day - 1) / 9.0, 0.0, 1.0);
+        double hpMult = policy == EAllMiniSizePolicy.ForceSmall
+            ? (1.45 + dNorm * 0.40)
+            : (1.35 + dNorm * 0.35);
+        int scaledHp = Math.Max(ghostPlayer.HealthMax, (int)Math.Round(ghostPlayer.HealthMax * hpMult, MidpointRounding.AwayFromZero));
+        ghostPlayer.Attributes["HealthMax"] = scaledHp;
+        ghostPlayer.CurrentHealth = ghostPlayer.HealthMax;
+        ghostPlayer.PrepareForCombat();
+    }
 
     private PlayerState BuildCorePlayerFromRun() => BuildCorePlayerAndMapFromRun().Player;
 
@@ -6453,16 +6794,40 @@ public sealed class RunEngine
             _run.Day++;
             events.Add(new GameSimEventRunDayChanged(_run.Day));
 
-            // 3) 先发放当日 Income 收入到 Gold（SA-07：DoubleEconomy 已在开局将初始收入 ×2，跨天不再二次翻倍，保证面板收入与实发金币 100% 一致），确保 OnDayStarted() 触发器读取到最新金币
-            int income = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, 0);
-            if (income > 0)
+            // 3) 先发放当日 Income 收入到 Gold（SA-07 + H2 黑市借贷 3 天免收入 + 复利金库每日 10% 利息封顶 15 金 + 大宗批发日计数重置）
+            _run.HextechWholesaleDailyProcs = 0;
+            var dayHexSummary = HextechAugmentCatalog.ResolveSummary(_run.ActiveHextechIds);
+            if (dayHexSummary.Has("hex_p_obsidian_forging"))
             {
-                events.Add(new GameSimEventPlayerIncomeGained((uint)income));
-                MutatePlayerGold(income, events, trackCustom3OnGain: true);
+                _run.HextechObsidianForgingDayCounter++;
+                if (_run.HextechObsidianForgingDayCounter >= 2)
+                {
+                    _run.HextechObsidianForgingDayCounter = 0;
+                    ApplyObsidianForgingMorningEnchant(events);
+                }
+            }
+            if (_run.HextechLoanZeroIncomeDaysRemaining > 0)
+            {
+                _run.HextechLoanZeroIncomeDaysRemaining--;
+            }
+            else
+            {
+                int income = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, 0);
+                if (income > 0)
+                {
+                    events.Add(new GameSimEventPlayerIncomeGained((uint)income));
+                    MutatePlayerGold(income, events, trackCustom3OnGain: true);
+                }
+            }
+
+            // Part A 防逃课：进入镜中世界触发日（Day 12 或无尽每 15 天复刷日）开天瞬间冻结玩家快照，防止进门前卸卡逃课
+            if (_shop.ShouldFreezeMirrorSnapshotOnDay((int)_run.Day, _run.CustomRules.IsEndlessEnabled))
+            {
+                FreezeDayStartMirrorSnapshot((int)_run.Day);
             }
 
             // 无尽爬塔里程碑日（Day 15/20/25...）：自动回复声望并奖励额外金币与全服播报
-            if (_run.CustomRules.SpecialModeId == ESpecialModeId.EndlessTower)
+            if (_run.CustomRules.IsEndlessEnabled)
             {
                 var floorScaling = EndlessTowerScaler.Compute((int)_run.Day, _run.CustomRules.EndlessMaxDay);
                 if (floorScaling.IsMilestoneDay)
@@ -6632,9 +6997,9 @@ public sealed class RunEngine
         }
 
         // Boss 车轮战：完成目标波次（默认 10 波）且（无里程碑 PvP 或已赢得该波次里程碑 PvP）即宣告胜利（D6-P1-14：输第 10 波里程碑 PvP 绝不误判夺冠）
-        if (specialMode == ESpecialModeId.BossRush)
+        if (specialMode == ESpecialModeId.BossRush && !_run.CustomRules.IsEndlessEnabled)
         {
-            int targetWaves = Math.Clamp(_run.CustomRules.BossRushTotalWaves, 1, 30);
+            int targetWaves = Math.Clamp(_run.CustomRules.BossRushTotalWaves, 1, BossRushCatalog.MaxTotalWaves);
             bool needFinalPvp = RequiresPvpOnDay((uint)day);
             if (_run.BossRushWavesCleared >= targetWaves && (!needFinalPvp || (justFinishedPvp && lastPvpWon)))
             {
@@ -6647,8 +7012,8 @@ public sealed class RunEngine
             return false;
         }
 
-        // 无尽爬塔模式：达到 10 胜时不强行终局，继续向 EndlessMaxDay（默认 99 层）攀登
-        if (specialMode == ESpecialModeId.EndlessTower)
+        // 无尽延展模式（第 2 层开关或兼容 EndlessTower）：达到 10 胜/10 波时不强行终局，继续向 EndlessMaxDay（默认 99 层）攀登
+        if (_run.CustomRules.IsEndlessEnabled)
         {
             if (victories >= _mode.VictoriesToWin && !_run.EndlessTenWinCelebrated)
             {
@@ -6782,19 +7147,8 @@ public sealed class RunEngine
             };
             int finalScore = Math.Max(0, (int)Math.Round(rawScore * mult));
 
-            // D6-P1-11：锦标赛优先入 "tournament" 榜，赛季键与 LeaderboardEndpoints.ResolveBoardKey 精确对齐（"s2" / "2" / UTC+8 日期）
-            string modeKey = IsTournamentRun()
-                ? "tournament"
-                : rules.SpecialModeId switch
-                {
-                    ESpecialModeId.EndlessTower => "endless_tower",
-                    ESpecialModeId.CrossHeroMayhem => "cross_hero",
-                    ESpecialModeId.MutatorChallenge => "mutator",
-                    ESpecialModeId.DailyChallenge => "daily",
-                    ESpecialModeId.BossRush => "boss_rush",
-                    ESpecialModeId.HextechAugments => "hextech",
-                    _ => rules.PresetId == EGameModePreset.PureOfficial ? "standard" : rules.PresetId.ToString().ToLowerInvariant(),
-                };
+            // D6-P1-11 / Phase 0：统一由 GameModeCatalog 按 (Mode, IsEndless) 权威解析排行榜键，绝不串榜
+            string modeKey = GameModeCatalog.ResolveLeaderboardModeKey(rules, IsTournamentRun());
             string seasonOrDateKey = modeKey switch
             {
                 // 特殊模式 #3 修复：每日挑战终局落榜强制按今日 UTC+8 日期键归档，杜绝跨日写回昨日榜单
@@ -6819,10 +7173,11 @@ public sealed class RunEngine
                 .ToList();
             string boardJson = JsonSerializer.Serialize(boardSummary);
 
-            // P1-7：非锦标赛单人局开启固定对手剧本（FixedLineup）或叠加免费开局官方活动 / 多次搭档传送门时，禁止写入正式公平排行榜
-            // （锦标赛按房间统一规则入 tournament 榜；单人生涯统计与宝箱进度不受影响）
-            bool skipOfficialLeaderboard = !IsTournamentRun() && rules.ShouldSkipOfficialLeaderboard;
-            if (!skipOfficialLeaderboard && (!isConceded || victories >= 4 || rules.SpecialModeId == ESpecialModeId.EndlessTower || modeKey == "tournament"))
+            // P1-7 / Phase 0 三轨隔离 + 纯视觉 Mod 0 污染旁路：
+            // 仅当挂载玩法 Mod（非 IsVisualOnly）或非默认自定义预设时跳过正式公平排行榜；纯视觉 Mod 正常入榜。
+            bool hasGameplayMod = !string.IsNullOrEmpty(BazaarServer.Mods.ServerModHost.ComputeEffectiveModSetHash(rules.SelectedModIds, _modHost));
+            bool skipOfficialLeaderboard = !IsTournamentRun() && (rules.ShouldSkipOfficialLeaderboard || hasGameplayMod);
+            if (!skipOfficialLeaderboard && (!isConceded || victories >= 4 || rules.IsEndlessEnabled || modeKey == "tournament"))
             {
                 _socialSink.RecordRunLeaderboard(new RunLeaderboardSubmission(
                     ModeKey: modeKey,
@@ -6877,7 +7232,7 @@ public sealed class RunEngine
                     $"【荣耀十胜】玩家 {displayName}（{_run.Hero}）在第 {dayReached} 天达成 {victories} 胜完美吃鸡！",
                     new { accountId = _run.AccountId, victories, day = dayReached, mode = modeKey });
             }
-            else if (rules.SpecialModeId == ESpecialModeId.EndlessTower && dayReached >= 15)
+            else if (rules.IsEndlessEnabled && dayReached >= 15)
             {
                 _socialSink.PublishSystemBroadcast(
                     lobbyId: null,
@@ -6933,6 +7288,40 @@ public sealed class RunEngine
 
         string fromLoc = $"{card.Section}:{card.Socket}";
         var coreCard = EnsureCoreCard(card);
+        string? customSellEffect = coreCard.Template.CustomSellEffect;
+        RunState.CardEntry? cloneSourceLeftmost = null;
+        if (string.Equals(customSellEffect, "ExactCloneLeftmostItem", StringComparison.OrdinalIgnoreCase))
+        {
+            cloneSourceLeftmost = _run.Cards.Values
+                .Where(c => c.Owner == ECombatantId.Player
+                            && c.Type == ECardType.Item
+                            && c.Section == EInventorySection.Hand
+                            && !string.Equals(c.InstanceId, id, StringComparison.Ordinal))
+                .OrderBy(c => c.Socket.HasValue ? (int)c.Socket.Value : int.MaxValue)
+                .FirstOrDefault();
+
+            if (cloneSourceLeftmost != null)
+            {
+                var leftCore = EnsureCoreCard(cloneSourceLeftmost);
+                int neededWidth = leftCore.SlotWidth;
+                _run.HandGrid.UnlockedMask = _run.UnlockedSlots;
+                _run.StashGrid.UnlockedMask = 1023;
+                int handFreeAfterSell = _run.HandGrid.CountFreeUnlockedSlots()
+                    + (card.Section == EInventorySection.Hand ? coreCard.SlotWidth : 0);
+                int stashFreeAfterSell = _run.StashGrid.CountFreeUnlockedSlots()
+                    + (card.Section == EInventorySection.Stash ? coreCard.SlotWidth : 0);
+                if (handFreeAfterSell < neededWidth && stashFreeAfterSell < neededWidth)
+                {
+                    var reject = NotAllowed("手牌与背包均无足够空位容纳复制体，请先腾出空位后再出售镜影拓印仪。");
+                    if (card.Type == ECardType.Item)
+                        ReconcileAndVerifyBoardInvariants("SellCloneFullReject", reject.DirtyCardIds, reject.Events);
+                    reject.DirtyCardIds.Add(card.InstanceId);
+                    if (card.Type == ECardType.Item && card.Section.HasValue && card.Socket.HasValue)
+                        EmitMoveEventIfNotPresent(reject.Events, card.InstanceId, card.Section.Value, card.Socket.Value);
+                    return reject;
+                }
+            }
+        }
         card.State = ECardState.Alive;
         coreCard.IsDestroyed = false;
         coreCard.IsDisabled = false;
@@ -6943,6 +7332,11 @@ public sealed class RunEngine
         // P0-22：统一调用单一权威卖价函数（含 Value 与 DoubleEconomy），并先到账金币与 Custom_3 再触发卖卡钩子
         int goldBeforeSell = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
         int sell = _run.ResolveAuthoritativeSellPrice(card, _repo.GameMode.StandardPrices);
+        if (_run.ActiveHextechIds.Contains("hex_p_obsidian_forging", StringComparer.OrdinalIgnoreCase) &&
+            coreCard.GetAllEnchantments().Count > 0)
+        {
+            sell += 10;
+        }
         if (sell > 0)
         {
             _run.AddPlayerGold(sell);
@@ -6977,6 +7371,44 @@ public sealed class RunEngine
 
         o.Events.Add(new GameSimEventCardSold(id, (uint)sell));
         o.Events.Add(new GameSimEventCardDisposed(id, ECardDisposalReason.Sold));
+
+        // Part A 卖出原语 1：镜影拓印仪（ExactCloneLeftmostItem）——卖出后完全深拷贝最左侧物品并安全入格
+        if (string.Equals(customSellEffect, "ExactCloneLeftmostItem", StringComparison.OrdinalIgnoreCase) && cloneSourceLeftmost != null)
+        {
+            var leftCore = EnsureCoreCard(cloneSourceLeftmost);
+            string newCloneId = _shop.NewId("itm");
+            var clonedCore = leftCore.DeepClonePermanent(newCloneId);
+            var spawnedEntry = RegisterSpawnedCoreCard(clonedCore, EInventorySection.Hand, -1, emitSpawnEvent: true, o.Events);
+            if (spawnedEntry != null)
+            {
+                if (!string.IsNullOrWhiteSpace(cloneSourceLeftmost.CustomCardId))
+                    spawnedEntry.CustomCardId = cloneSourceLeftmost.CustomCardId;
+                o.DirtyCardIds.Add(spawnedEntry.InstanceId);
+                _run.VisualBindingsRevision++;
+            }
+        }
+        // Part A 卖出原语 2：镜渊倒转仪（ReverseHandDirections）——仅对当前场上 Hand 中具备左右/最左/最右语义的物品实例永久反转方向，严格排除 Stash 背包
+        else if (string.Equals(customSellEffect, "ReverseHandDirections", StringComparison.OrdinalIgnoreCase))
+        {
+            bool anyReversed = false;
+            foreach (var handEntry in _run.Cards.Values)
+            {
+                if (handEntry.Owner != ECombatantId.Player
+                    || handEntry.Type != ECardType.Item
+                    || handEntry.Section != EInventorySection.Hand)
+                    continue;
+                var handCore = EnsureCoreCard(handEntry);
+                if (!CardDirectionTextReverser.HasDirectionalSemantics(handCore))
+                    continue;
+                handCore.IsDirectionReversed = !handCore.IsDirectionReversed;
+                o.DirtyCardIds.Add(handEntry.InstanceId);
+                anyReversed = true;
+            }
+            if (anyReversed)
+            {
+                _run.VisualBindingsRevision++;
+            }
+        }
 
         // 摘除、产卡与 AddPlayerGold(sell) 更新 Custom_3 后，必须基于最新玩家属性重算局外光环（如 Cash Cannon/Oinkment/Calcinator）并全盘同步
         RecalculateAurasAndSyncBoard(o.Events);
@@ -10852,6 +11284,177 @@ public sealed class RunEngine
     private PlayerState BuildOpponentPlayerStateFromLockedBoard(LockedPvpBoard board)
         => BuildPlayerStateFromLockedBoard(board, "opponent", "opp_", out _, out _);
 
+    /// <summary>
+    /// 无尽模式 Day 11+ PvE 野怪全员相对缩放：
+    /// 1) 将野怪装备品阶抬升至当层最低品阶（防 Day 20+ 回归的 Day 1~9 经典怪装备停留在青铜/白银）；
+    /// 2) 对原生低等级（Lv &lt; 10）经典野怪的面板血量进行基础对齐抬升至 Day 10 基线，再叠加 CombatModifiers 的无尽倍率缩放。
+    /// </summary>
+    private void ApplyEndlessPveMonsterReinforcements(PlayerState p2Core, int day)
+    {
+        var scaling = EndlessTowerScaler.Compute(day, _run.CustomRules.EndlessMaxDay);
+        bool changed = false;
+
+        int nativeLevel = Math.Max(1, p2Core.Level);
+        int day10BaselineHp = 2000 + Math.Min(10, nativeLevel) * 120;
+        if (nativeLevel < 10 && p2Core.HealthMax < day10BaselineHp)
+        {
+            p2Core.Attributes["HealthMax"] = day10BaselineHp;
+            p2Core.Attributes["Health"] = day10BaselineHp;
+            changed = true;
+        }
+        if (p2Core.Level < day)
+        {
+            p2Core.Level = day;
+            changed = true;
+        }
+
+        for (int i = 0; i < p2Core.Hand.Cards.Count; i++)
+        {
+            var card = p2Core.Hand.Cards[i];
+            if (!string.Equals(card.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var targetTier = card.Tier < scaling.MinimumGhostItemTier
+                ? scaling.MinimumGhostItemTier
+                : card.Tier;
+            targetTier = SpawnQueryEngine.ClampToSupportedTier(card.Template, targetTier);
+            if (targetTier > card.Tier)
+            {
+                card.SetTier(targetTier, isTemporary: true);
+                changed = true;
+            }
+        }
+
+        if (changed)
+            p2Core.PrepareForCombat();
+    }
+
+    /// <summary>
+    /// Part A 防逃课：在触发日（Day 12 或无尽每 15 天复刷日）开天瞬间冻结玩家完整快照。
+    /// 若玩家手牌不足 2 件，自动以当天标准 T1 镜像盘兜底，彻底杜绝空盘逃课。
+    /// </summary>
+    public void FreezeDayStartMirrorSnapshot(int day)
+    {
+        var snap = BuildCorePlayerFromRun();
+        var frozen = new PlayerState(
+            playerId: "mirror_boss",
+            displayName: "镜中之我",
+            hero: snap.Hero,
+            initialHealthMax: Math.Max(1, snap.HealthMax),
+            initialPrestige: snap.Prestige,
+            initialGold: snap.Gold,
+            unlockedHandSlots: 10,
+            initialIncome: snap.Income)
+        {
+            IsMonster = true,
+            Level = snap.Level,
+            MaxEnchantmentSlots = snap.MaxEnchantmentSlots
+        };
+        foreach (var item in snap.Hand.Cards)
+            frozen.Hand.TryAddAuto(item.CloneNonCombatState($"mir_itm_{item.InstanceId}"));
+        foreach (var sk in snap.Skills)
+            frozen.Skills.Add(sk.CloneNonCombatState($"mir_sk_{sk.InstanceId}"));
+
+        if (frozen.Hand.Cards.Count < 2)
+        {
+            var rng = new Random(HashCode.Combine(day, _run.RunId, "mirror_t1_fallback"));
+            var t1Ghost = _ghosts.PickTieredOpponentForDay(day, maxTier: 1, rng, _repo, minTier: 1)
+                ?? _ghosts.PickTieredOpponentForDay(day, maxTier: 1, rng, _repo)
+                ?? _ghosts.PickOpponent(day, (int)_run.Victories, (int)_run.Defeats, rng, _repo);
+            if (t1Ghost != null)
+            {
+                var fallbackState = PvpGhostPool.ToPlayerState(t1Ghost, _repo);
+                var clonedFb = new PlayerState(
+                    playerId: "mirror_boss",
+                    displayName: "镜中之我",
+                    hero: fallbackState.Hero,
+                    initialHealthMax: Math.Max(1, fallbackState.HealthMax),
+                    initialPrestige: fallbackState.Prestige,
+                    initialGold: fallbackState.Gold,
+                    unlockedHandSlots: 10,
+                    initialIncome: fallbackState.Income)
+                {
+                    IsMonster = true,
+                    Level = fallbackState.Level,
+                    MaxEnchantmentSlots = fallbackState.MaxEnchantmentSlots
+                };
+                int fbIt = 0;
+                foreach (var it in fallbackState.Hand.Cards)
+                    clonedFb.Hand.TryAddAuto(it.CloneNonCombatState($"mir_fb_itm_{fbIt++}"));
+                int fbSk = 0;
+                foreach (var sk in fallbackState.Skills)
+                    clonedFb.Skills.Add(sk.CloneNonCombatState($"mir_fb_sk_{fbSk++}"));
+                frozen = clonedFb;
+            }
+        }
+
+        frozen.PrepareForCombat();
+        _run.DayStartMirrorSnapshot = frozen;
+        _run.DayStartMirrorSnapshotDay = day;
+    }
+
+    private PlayerState BuildDayStartMirrorBossPlayer(CardTemplate encTpl, PlayerState currentPlayer, int combatSeed)
+    {
+        PlayerState source;
+        if (_run.DayStartMirrorSnapshot != null && _run.DayStartMirrorSnapshot.Hand.Cards.Count >= 2)
+        {
+            source = _run.DayStartMirrorSnapshot;
+        }
+        else if (currentPlayer.Hand.Cards.Count >= 2)
+        {
+            source = currentPlayer;
+        }
+        else
+        {
+            var rng = new Random(combatSeed ^ 0x4D1770);
+            var t1Ghost = _ghosts.PickTieredOpponentForDay((int)_run.Day, maxTier: 1, rng, _repo, minTier: 1)
+                ?? _ghosts.PickTieredOpponentForDay((int)_run.Day, maxTier: 1, rng, _repo)
+                ?? _ghosts.PickOpponent((int)_run.Day, (int)_run.Victories, (int)_run.Defeats, rng, _repo);
+            source = t1Ghost != null ? PvpGhostPool.ToPlayerState(t1Ghost, _repo) : BuildFallbackMonsterPlayer();
+        }
+
+        double hpMult = encTpl.ModBossHpMultiplier is > 0.1 ? encTpl.ModBossHpMultiplier.Value : 1.25;
+        int scaledHp = Math.Max(1, (int)Math.Round(source.HealthMax * hpMult));
+
+        var boss = new PlayerState(
+            playerId: "mirror_boss",
+            displayName: encTpl.Localization?.Title?.Text ?? "镜中之我",
+            hero: source.Hero,
+            initialHealthMax: scaledHp,
+            initialPrestige: source.Prestige,
+            initialGold: source.Gold,
+            unlockedHandSlots: 10,
+            initialIncome: source.Income)
+        {
+            IsMonster = true,
+            Level = source.Level,
+            MaxEnchantmentSlots = source.MaxEnchantmentSlots
+        };
+        int itIdx = 0;
+        foreach (var item in source.Hand.Cards)
+            boss.Hand.TryAddAuto(item.CloneNonCombatState($"mir_boss_itm_{itIdx++}"));
+        int skIdx = 0;
+        foreach (var sk in source.Skills)
+            boss.Skills.Add(sk.CloneNonCombatState($"mir_boss_sk_{skIdx++}"));
+
+        if (encTpl.ModBossBonusSkillIds is { Count: > 0 })
+        {
+            var existing = new HashSet<string>(boss.Skills.Select(s => s.Template.Id), StringComparer.OrdinalIgnoreCase);
+            foreach (var bonusSkId in encTpl.ModBossBonusSkillIds)
+            {
+                if (string.IsNullOrWhiteSpace(bonusSkId) || !existing.Add(bonusSkId.Trim())) continue;
+                var skTpl = _repo.GetCard(bonusSkId.Trim());
+                if (skTpl == null) continue;
+                var tier = SpawnQueryEngine.ClampToSupportedTier(skTpl, CardTier.Legendary);
+                string instId = $"mir_boss_bonus_sk_{skIdx++}";
+                boss.Skills.Add(new CardInstance(skTpl, tier, null, instId));
+                _run.ActiveCombatOpponentCustomCardIds[instId] = skTpl.Id;
+            }
+        }
+
+        boss.PrepareForCombat();
+        return boss;
+    }
+
     private void ApplyBossRushWaveReinforcements(PlayerState bossPlayer, BossRushWaveConfig waveCfg, int seed)
     {
         bool mutated = false;
@@ -10871,11 +11474,34 @@ public sealed class RunEngine
             }
         }
 
-        if (waveCfg.BonusReinforceSkills > 0)
+        var rng = new Random(seed ^ 0x51A7F3);
+        var existingIds = new HashSet<string>(bossPlayer.Skills.Select(s => s.Template.Id), StringComparer.OrdinalIgnoreCase);
+
+        // Part B：第 6 波起复用 endless_combat_skills.json 按 Boss 主 Tag 体系补技（6-10波上限8 -> 11-20波12 -> 21-30波16 -> 31-50波硬封顶20）
+        int totalSkillCap = BossRushCatalog.GetBossTotalSkillCapForWave(waveCfg.Wave);
+        if (totalSkillCap > 0 && bossPlayer.Skills.Count < totalSkillCap)
         {
-            var rng = new Random(seed ^ 0x51A7F3);
-            var existingIds = new HashSet<string>(bossPlayer.Skills.Select(s => s.Template.Id), StringComparer.OrdinalIgnoreCase);
-            // P3-08：严格过滤 SpawningEligibility=="Never"、空 ArtKey 与 [DEBUG]/TEST 技能，根治 BossRush 对阵 Void Golem 等刷出空路径技能
+            var boardTags = bossPlayer.Hand.Cards
+                .SelectMany(c => c.Template.Tags)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var skillTier = waveCfg.Wave >= 20 ? CardTier.Diamond : CardTier.Gold;
+            var pickedFromIndex = _ghosts.EndlessTiers.PickBonusCombatSkillsUpToCap(
+                existingIds, boardTags, totalSkillCap, skillTier, rng, _repo);
+            int idxCounter = 0;
+            foreach (var (tplId, clampedTier) in pickedFromIndex)
+            {
+                if (bossPlayer.Skills.Count >= EndlessTierIndex.HardMaxOpponentSkills) break;
+                var skTpl = _repo.GetCard(tplId);
+                if (skTpl == null) continue;
+                bossPlayer.Skills.Add(new CardInstance(skTpl, clampedTier, null, $"boss_sk_{waveCfg.Wave}_{idxCounter++}"));
+                existingIds.Add(tplId);
+                mutated = true;
+            }
+        }
+        else if (waveCfg.BonusReinforceSkills > 0 && bossPlayer.Skills.Count < EndlessTierIndex.HardMaxOpponentSkills)
+        {
+            // P3-08：兜底路径严格过滤调试/空图技能，且仍受 20 技能硬封顶约束
             var skillCandidates = _repo.CardsById.Values
                 .Where(c => string.Equals(c.Type, "Skill", StringComparison.OrdinalIgnoreCase) &&
                             !existingIds.Contains(c.Id) &&
@@ -10885,13 +11511,43 @@ public sealed class RunEngine
                             !c.InternalName.Contains("TEST", StringComparison.OrdinalIgnoreCase) &&
                             !c.InternalName.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase))
                 .ToList();
-            for (int i = 0; i < waveCfg.BonusReinforceSkills && skillCandidates.Count > 0; i++)
+            for (int i = 0; i < waveCfg.BonusReinforceSkills && skillCandidates.Count > 0 && bossPlayer.Skills.Count < EndlessTierIndex.HardMaxOpponentSkills; i++)
             {
                 int idx = rng.Next(skillCandidates.Count);
                 var skTpl = skillCandidates[idx];
                 skillCandidates.RemoveAt(idx);
                 var tier = SpawnQueryEngine.ClampToSupportedTier(skTpl, waveCfg.MinimumEquipmentTier);
                 bossPlayer.Skills.Add(new CardInstance(skTpl, tier, null, $"boss_sk_{waveCfg.Wave}_{i}"));
+                existingIds.Add(skTpl.Id);
+                mutated = true;
+            }
+        }
+
+        // Part B：每 5 波关底 Boss（第 10/15/20/.../50 波）挂载 1->2 枚白名单非对称战斗海克斯（仅限 IsOpponentCombatEligible == true）
+        int hexCount = BossRushCatalog.GetBossCombatHextechCountForWave(waveCfg.Wave);
+        if (hexCount > 0)
+        {
+            var hexPicks = EndlessTierIndex.PickOpponentCombatHextechByCount(hexCount, waveCfg.Wave, rng, existingIds);
+            foreach (var aug in hexPicks)
+            {
+                string markerId = HextechAugmentCatalog.VisualBindingPrefix + aug.Id;
+                if (!existingIds.Add(markerId)) continue;
+                var syntheticTpl = new CardTemplate
+                {
+                    Id = markerId,
+                    Type = "Skill",
+                    InternalName = aug.NameEn,
+                    ArtKey = $"Hextech_{aug.Id}",
+                    SpawningEligibility = "GuidOnly",
+                    StartingTier = "Diamond",
+                    Size = "Small",
+                    Localization = new LocalizationBlock
+                    {
+                        Title = new LocalizedText { Text = aug.NameZh },
+                        Description = new LocalizedText { Text = aug.DescZh }
+                    }
+                };
+                bossPlayer.Skills.Add(new CardInstance(syntheticTpl, CardTier.Diamond, null, $"boss_hex_{waveCfg.Wave}_{aug.Id}"));
                 mutated = true;
             }
         }
@@ -11240,9 +11896,9 @@ public sealed class RunEngine
     /// - 非无尽且 runDay &lt;= 15：精确匹配当天 ghostDay == runDay；
     /// - 非无尽且 runDay &gt; 15：接受全部 Day &gt;= 13 终局大池镜像（取消 &lt;= 15 截断上限，涵盖 Day 13/14/15 及 Day 16+ 真实盘面）。
     /// </summary>
-    public static bool IsGhostDayValidForRunDay(int runDay, int ghostDay, ESpecialModeId mode)
+    public static bool IsGhostDayValidForRunDay(int runDay, int ghostDay, ESpecialModeId mode, bool isEndless = false)
     {
-        if (mode == ESpecialModeId.EndlessTower)
+        if (isEndless || mode == ESpecialModeId.EndlessTower)
             return ghostDay == runDay;
         if (runDay <= 15)
             return ghostDay == runDay;

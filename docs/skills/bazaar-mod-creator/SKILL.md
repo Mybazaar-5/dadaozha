@@ -91,3 +91,32 @@ description: >-
 8. **绝不制造奇遇环路或悬空跳转目标**：所有 `nextEncounterOnSelection` / `nextEncounterIds` 必须指向真实存在节点且构成严格 DAG。
 9. **绝不向客户端下发 WebP、超 1024px、超 2MB 图片，或把 `Large`（3 格）裁成竖图**：仅允许标准 PNG/JPEG（`Large` 必须横图 `768×512`）。
 10. **绝不将玩法 Mod 的 `affectsGhostPool` 设为 `true` 或 `scope` 设为 `cosmetic-only`，也绝不跳过 10 闸门 + 50 场真实战斗压测直接宣称完成或发布**。
+## V16.4 新增能力规范（视觉换肤 / 6 档 Priority / 镜中世界新原语）
+
+### A. 纯视觉换肤包（`IsVisualOnly` & `HeroPortraitOverride`）
+- 纯换图/换英雄皮肤包必须在 `mod.json` 中显式声明 `"isVisualOnly": true` 与 `"scope": "cosmetic-only"`，且 `cards / events / monsters / modes / customMutators / mechanics / replacementSets` 必须全空。
+- `patches` 仅允许包含 `targetTemplateId` + `customArtFile`（或 `artRect`），**严禁夹带任何属性、标签、能力、光环或附魔改动**（Gate #1 硬拦截）。
+- 英雄立绘覆写支持写入 `hero_portraits.json`（或内联于 `mod.json.heroPortraits`）：
+  - `hero`：必须是官方 8 英雄白名单之一（`Vanessa` / `Pygmalien` / `Dooley` / `Mak` / `Stelle` / `Jules` / `Karnok` / `Hero8`），同一 Mod 内禁止对同一英雄重复声明（Gate #2 拦截）。
+  - `customArtFile`：相对 `assets/` 的标准 PNG 或 JPEG（严禁 WebP，推荐 `768×768`，Gate #8 魔数强校验）。
+  - `scale` ∈ `[0.3, 3.0]`、`offsetX / offsetY` ∈ `[-500, 500]`、`hideAnimatedSpine: true`（停用原版 Spine 动态骨架防止与静态立绘重叠穿模）。
+- **排行榜与幽灵池白名单**：纯视觉 Mod 强制 `ForcesGhostPoolIsolation == false`（Gate #10 双轨断言），**绝不污染排行榜与幽灵匹配池**；Gate #9 自动标记 `PASS（纯视觉免压测）`，支持 `/workshop`「🎨 视觉换肤」页签零代码制作与 `.zip` 秒速导入导出。
+- **视觉换肤工坊 REST 端点（`/api/workshop/visual-skins*`）**：
+  - `GET /api/workshop/visual-skins`（皮肤包列表）、`POST /api/workshop/visual-skins`（创建纯视觉皮肤包，JSON 字段 `id` / `name` / `author` / `description`）；
+  - `POST /api/workshop/visual-skins/{packId}/card-art`（`multipart/form-data`，字段 `file` + `templateId`，单卡换图，上限 8 MB）；
+  - `POST /api/workshop/visual-skins/{packId}/hero-portrait`（`multipart/form-data`，字段 `hero` / `scale` / `offsetX` / `offsetY` / `hideAnimatedSpine` + 可选 `file`，英雄立绘上传与缩放偏移）；
+  - `GET /api/workshop/visual-skins/{packId}/export.zip`（支持 `?allowDraft=true` 一键打包导出）与 `POST /api/workshop/visual-skins/import`（`multipart/form-data`，字段 `file`，上限 25 MB，支持 `?allowDraftWithWarnings=true` 一键导入校验）。
+
+### B. 官方 6 档触发优先级（`Priority`）与 `Immediate` 安全红线
+- `AbilityDefinition.Priority` 与 `MechanicHookDefinition.Priority` 严格限定官方 6 档枚举（按执行先后）：
+  `Immediate > Highest > High > Medium（默认） > Low > Lowest`。
+- Gate #4 严格校验拼写与合法性，杜绝误写被静默吞成 `Medium`。
+- **`Immediate` 高危红线（Gate #5 拦截）**：自定义机制钩子使用 `"priority": "Immediate"` 时，**必须**配置有效的 `maxTriggersPerCombat`（> 0）或 `internalCooldownMs`（> 0），严禁无上限自触发造成 0 帧死循环风暴。
+
+### C. 镜中世界通用 Mod 原语（`ReplacementSets` / `DayStartPlayerMirror` / 方向反转 / `customSellEffect`）
+- **多步神庙小时流（`ReplacementSets`）**：在 `events/*.json` 中通过 `replacementSets` 定义 `setId`（须带 `<modId>:` 前缀）、`forcedDay`（**严禁与官方 Day 6 / 9 / 10 探险第 4 槽撞车**，Gate #1 拦截）与连续 `hours` 映射；Gate #6 会自动校验每小时引用的 `templateId` 均真实存在且无死胡同。
+- **开天镜像 Boss（`bossType: "DayStartPlayerMirror"`）**：在怪物/战斗事件中声明 `bossType: "DayStartPlayerMirror"` 时，引擎将在当天开始时自动镜像玩家当前完整阵容与数值作为当日 Boss。
+- **方向反转光环与水平镜像**：支持方向反转原语（`FlipArtHorizontal` 仅做材质 UV 水平镜像，绝不翻转整卡 `Transform.localScale.x`，并通过实例级视觉绑定互换左/右方向中文文案，零污染全局词典）。
+- **卡牌高阶卖出原语（`customSellEffect`，仅限 `Item` 类型卡牌，Gate #4 强校验）**：
+  - `"ExactCloneLeftmostItem"`：卖出时完整深拷贝当前场上最左侧物品（保留全部属性/附魔/品质）并安全入格，自带满格防吞卡保护；
+  - `"ReverseHandDirections"`：卖出时仅对当前场上 `Hand` 中具备左右/最左/最右语义的物品实例永久反转左右语义、中文文案与贴图水平镜像（严格排除 `Stash` 背包，零污染全局词典）。

@@ -105,6 +105,14 @@ internal sealed class CustomRunRuleSet
     // 需求2：官方活动初始（最多 8 项，跨非每日挑战模式保留）与多搭档传送门杂交开关
     [JsonProperty("startingOfficialEventIds")] public List<string> StartingOfficialEventIds { get; set; } = new();
     [JsonProperty("allowMultiplePartnerPortals")] public bool AllowMultiplePartnerPortals { get; set; } = false;
+    /// <summary>第 2 层无尽延展独立开关（Phase 0 三层模式架构）。</summary>
+    [JsonProperty("isEndless")] public bool IsEndless { get; set; } = false;
+    /// <summary>Phase 1B 全员迷你尺寸策略（StepDown=官方 Tiny 降1阶 / ForceSmall=全员1格）。</summary>
+    [JsonProperty("allMiniSizePolicy")] public string AllMiniSizePolicy { get; set; } = "StepDown";
+    /// <summary>Phase 1A 随机标签 1/2/3 标签数量权重配置。</summary>
+    [JsonProperty("randomTagWeights")] public RandomTagCountWeightsDto RandomTagWeights { get; set; } = new();
+    [JsonIgnore] public bool IsEndlessEnabled => string.Equals(SpecialModeId, "EndlessTower", StringComparison.OrdinalIgnoreCase) || (IsEndless && ModeAllowsEndless(SpecialModeId));
+    public static bool ModeAllowsEndless(string modeId) => !string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase) && !string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase);
 
     internal bool UsesFixedLineup
         => string.Equals(GhostOpponentMode, "FixedLineup", StringComparison.OrdinalIgnoreCase)
@@ -120,6 +128,11 @@ internal sealed class CustomRunRuleSet
         SelectedModIds ??= new List<string>();
         ExcludedRandomHeroes ??= new List<string>();
         StartingOfficialEventIds ??= new List<string>();
+        RandomTagWeights ??= new RandomTagCountWeightsDto();
+        if (!string.Equals(AllMiniSizePolicy, "ForceSmall", StringComparison.OrdinalIgnoreCase))
+            AllMiniSizePolicy = "StepDown";
+        else
+            AllMiniSizePolicy = "ForceSmall";
         if (string.IsNullOrWhiteSpace(PresetId)) PresetId = "PureOfficial";
         if (string.IsNullOrWhiteSpace(SpecialModeId)) SpecialModeId = "Standard";
         if (string.IsNullOrWhiteSpace(GhostOpponentMode)) GhostOpponentMode = "Random";
@@ -178,6 +191,9 @@ internal sealed class CustomRunRuleSet
         CustomModeId = null;
         StartingOfficialEventIds = new List<string>();
         AllowMultiplePartnerPortals = false;
+        IsEndless = false;
+        AllMiniSizePolicy = "StepDown";
+        RandomTagWeights = new RandomTagCountWeightsDto();
         if (!preserveArchetypeAndLobbyFlags)
         {
             ExcludedRandomHeroes = new List<string>();
@@ -206,7 +222,7 @@ internal sealed class CustomRunRuleSet
         PlayerCap = Math.Clamp(PlayerCap, 2, 16);
         EndlessMaxDay = Math.Clamp(EndlessMaxDay, 11, 99);
         CrossHeroOwnHeroBias = Math.Clamp(CrossHeroOwnHeroBias, 0.0, 1.0);
-        BossRushTotalWaves = Math.Clamp(BossRushTotalWaves, 1, 30);
+        BossRushTotalWaves = Math.Clamp(BossRushTotalWaves, 1, 50);
         ShopHighTierBonusPct = Math.Clamp(ShopHighTierBonusPct, 0.0, 100.0);
         ShopPriceMultiplier = Math.Clamp(ShopPriceMultiplier, 0.1, 5.0);
         MonsterLootBonusChoices = Math.Clamp(MonsterLootBonusChoices, 0, 5);
@@ -227,6 +243,8 @@ internal sealed class CustomRunRuleSet
         {
             SpecialModeId = "HextechAugments";
         }
+        RandomTagWeights?.NormalizeInPlace();
+        AllMiniSizePolicy = string.Equals(AllMiniSizePolicy, "ForceSmall", StringComparison.OrdinalIgnoreCase) ? "ForceSmall" : "StepDown";
         NormalizeExcludedRandomHeroesInPlace();
         NormalizeStartingOfficialEventsInPlace();
         RefreshPowerFlag();
@@ -277,6 +295,8 @@ internal sealed class CustomRunRuleSet
 
         PresetId = normPreset;
         SpecialModeId = normMode;
+        if (string.Equals(normMode, "EndlessTower", StringComparison.OrdinalIgnoreCase)) IsEndless = true;
+        else if (!ModeAllowsEndless(normMode)) IsEndless = false;
 
         // 切换模式/预设时清理旧模式残留日期、固定种子与事件分类倍率；
         // 对齐服务端统一契约：切至肉鸽词条/海克斯强化/无尽爬塔/跨职业大乱斗/Boss 车轮战时保留合法已选词条，
@@ -286,7 +306,11 @@ internal sealed class CustomRunRuleSet
             || string.Equals(normMode, "HextechAugments", StringComparison.OrdinalIgnoreCase)
             || string.Equals(normMode, "EndlessTower", StringComparison.OrdinalIgnoreCase)
             || string.Equals(normMode, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "BossRush", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(normMode, "BossRush", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normMode, "RandomTags", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normMode, "RandomSize", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normMode, "AllMini", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normMode, "MultiEnchant", StringComparison.OrdinalIgnoreCase);
         if (!preservesMutators)
         {
             MutatorIds.Clear();
@@ -397,6 +421,7 @@ internal sealed class CustomRunRuleSet
             || SelectedModIds.Count > 0
             || StartingOfficialEventIds.Count > 0
             || AllowMultiplePartnerPortals
+            || IsEndless
             || !string.IsNullOrWhiteSpace(CustomModeId))
         {
             // 与服务端一致：种子 / 对手剧本不算改强度，只有 Mod 自定义模式算
@@ -476,6 +501,7 @@ internal sealed class CustomRunRuleSet
             ExcludedRandomHeroes = new List<string>(ExcludedRandomHeroes),
             StartingOfficialEventIds = new List<string>(StartingOfficialEventIds),
             AllowMultiplePartnerPortals = AllowMultiplePartnerPortals,
+            IsEndless = IsEndless,
         };
 
         for (int i = 0; i < StartingItems.Count; i++)
@@ -896,6 +922,10 @@ internal sealed partial class CustomGameplayUI
         if (string.Equals(modeId, "HextechAugments", StringComparison.OrdinalIgnoreCase)
             || string.Equals(modeId, "hextech", StringComparison.OrdinalIgnoreCase)
             || string.Equals(modeId, "hextech_augments", StringComparison.OrdinalIgnoreCase)) return "海克斯强化";
+        if (string.Equals(modeId, "RandomTags", StringComparison.OrdinalIgnoreCase)) return "随机标签";
+        if (string.Equals(modeId, "RandomSize", StringComparison.OrdinalIgnoreCase)) return "随机尺寸";
+        if (string.Equals(modeId, "AllMini", StringComparison.OrdinalIgnoreCase)) return "全员迷你";
+        if (string.Equals(modeId, "MultiEnchant", StringComparison.OrdinalIgnoreCase)) return "多重附魔";
         if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "Boss 车轮战";
         if (string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)) return "沙盒实验室";
         if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "爽玩增强";
@@ -1332,4 +1362,38 @@ internal sealed partial class CustomGameplayUI
         new() { Key = "MerchantSkillsRare", GroupZh = "商店商人", NameZh = "技能与稀有商人", DefaultMult = 1.0 },
         new() { Key = "Monsters", GroupZh = "野怪战斗", NameZh = "PvE 野怪遭遇", DefaultMult = 1.0 },
     };
+}
+
+internal sealed class RandomTagCountWeightsDto
+{
+    [JsonProperty("weight1")] public int Weight1 { get; set; } = 34;
+    [JsonProperty("weight2")] public int Weight2 { get; set; } = 33;
+    [JsonProperty("weight3")] public int Weight3 { get; set; } = 33;
+
+    [JsonIgnore]
+    public bool IsDefault => Weight1 == 34 && Weight2 == 33 && Weight3 == 33;
+
+    public void NormalizeInPlace()
+    {
+        Weight1 = Math.Clamp(Weight1, 0, 100);
+        Weight2 = Math.Clamp(Weight2, 0, 100);
+        Weight3 = Math.Clamp(Weight3, 0, 100);
+        if (Weight1 + Weight2 + Weight3 <= 0)
+        {
+            Weight1 = 34;
+            Weight2 = 33;
+            Weight3 = 33;
+        }
+    }
+
+    public string FormatSummaryZh()
+    {
+        NormalizeInPlace();
+        double sum = Weight1 + Weight2 + Weight3;
+        int p1 = (int)Math.Round(Weight1 * 100.0 / sum);
+        int p2 = (int)Math.Round(Weight2 * 100.0 / sum);
+        int p3 = Math.Max(0, 100 - p1 - p2);
+        string tag = IsDefault ? "默认均衡（计入幽灵池与榜单）" : "自定义权重（独立局，不入榜单/幽灵池）";
+        return $"当前 1/2/3 标签占比：{p1}% / {p2}% / {p3}% · {tag}";
+    }
 }

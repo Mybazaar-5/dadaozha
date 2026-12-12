@@ -261,6 +261,9 @@ public static class RunSnapshotSerializer
         public string? DayEnchantment { get; set; }
         public string? HourEnchantment { get; set; }
         public List<string>? PermanentExtraEnchantments { get; set; }
+        public bool IsDirectionReversed { get; set; }
+        public string? SizeOverride { get; set; }
+        public List<string>? BaseTagsOverride { get; set; }
         public Dictionary<string, double> PermanentAdd { get; set; } = new();
         public Dictionary<string, double> PermanentMult { get; set; } = new();
         public Dictionary<string, double>? PermanentAdditiveMult { get; set; }
@@ -1326,6 +1329,7 @@ public static class RunSnapshotSerializer
 
         run.RefreshImmutableRulesSnapshot(extraMutators);
         run.PublishPublicSummary();
+        BazaarServer.Diagnostics.FlightRecorderService.VerifyResumeDiff(dto, run);
         return run;
     }
 
@@ -1367,6 +1371,12 @@ public static class RunSnapshotSerializer
             cDto.HourEnchantment = core.HourEnchantment;
             if (core.PermanentExtraEnchantments.Count > 0)
                 cDto.PermanentExtraEnchantments = new List<string>(core.PermanentExtraEnchantments);
+            if (core.IsDirectionReversed)
+                cDto.IsDirectionReversed = true;
+            if (core.SizeOverride.HasValue)
+                cDto.SizeOverride = core.SizeOverride.Value.ToString();
+            if (core.BaseTagsOverride is { Count: > 0 })
+                cDto.BaseTagsOverride = new List<string>(core.BaseTagsOverride);
 
             CopyDoubleDict(core.PermanentAdd, cDto.PermanentAdd);
             CopyDoubleDict(core.PermanentMult, cDto.PermanentMult);
@@ -2029,6 +2039,10 @@ public static class RunSnapshotSerializer
             : (cDto.Enchantment?.ToString() ?? cDto.CoreEnchantment);
 
         var core = new CardInstance(coreTpl, permTier, permEnch, cDto.InstanceId);
+        if (!string.IsNullOrWhiteSpace(cDto.SizeOverride) && Enum.TryParse<CardSize>(cDto.SizeOverride, ignoreCase: true, out var parsedSz))
+            core.SizeOverride = parsedSz;
+        if (cDto.BaseTagsOverride is { Count: > 0 })
+            core.BaseTagsOverride = new List<string>(cDto.BaseTagsOverride);
         PlayerLayerModifierBridge.SetAttachedStandardPrices(core, repo?.GameMode?.StandardPrices);
 
         if (ShopEngine.ToCoreTier(cDto.Tier) != core.Tier)
@@ -2038,6 +2052,8 @@ public static class RunSnapshotSerializer
             core.ApplyEnchantment(cDto.DayEnchantment, DurationTarget.Day, preventOverride: false);
         if (cDto.PermanentExtraEnchantments is { Count: > 0 })
             core.SyncPermanentExtraEnchantments(cDto.PermanentExtraEnchantments);
+        if (cDto.IsDirectionReversed)
+            core.IsDirectionReversed = true;
         if (!string.IsNullOrWhiteSpace(cDto.HourEnchantment))
             core.ApplyEnchantment(cDto.HourEnchantment, DurationTarget.Hour, preventOverride: false);
 

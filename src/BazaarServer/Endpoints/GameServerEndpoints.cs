@@ -1695,11 +1695,17 @@ public static class GameServerEndpoints
 
         if (!initIsTourney)
         {
-            var candMode = candRules?.SpecialModeId ?? ESpecialModeId.Standard;
-            if (candMode != desiredRules.SpecialModeId)
+            // Phase 0 漏洞 #5 根治：按三层架构权威 (CanonicalPrimaryMode, IsEndlessEnabled) 校验防串局
+            var candPrimary = candRules?.CanonicalPrimaryMode ?? ESpecialModeId.Standard;
+            var desiredPrimary = desiredRules.CanonicalPrimaryMode;
+            if (candPrimary != desiredPrimary)
                 return false;
 
-            if (candMode == ESpecialModeId.DailyChallenge)
+            bool candEndless = candRules?.IsEndlessEnabled ?? false;
+            if (candEndless != desiredRules.IsEndlessEnabled)
+                return false;
+
+            if (candPrimary == ESpecialModeId.DailyChallenge)
             {
                 string today = BazaarCore.Engine.DailyChallengeSeedGenerator.GetTodayDateKeyUtc8();
                 string? candDate = candRules?.DailyChallengeDate;
@@ -2173,7 +2179,7 @@ public static class GameServerEndpoints
     {
         long? visualRev = run != null ? run.VisualBindingsRevision : null;
         string effectiveModHash = ComputeEffectiveModSetHashLocal(run?.CustomRules?.SelectedModIds, modHost);
-        return WriteSerializedPayload(ctx, payload, sid, responseRid, visualRev, effectiveModHash);
+        return WriteSerializedPayload(ctx, payload, sid, responseRid, visualRev, effectiveModHash, run?.RunId, run?.StateVersion);
     }
 
     private static async Task WriteSerializedPayload(
@@ -2182,12 +2188,20 @@ public static class GameServerEndpoints
         string sid,
         long responseRid,
         long? visualBindingsRevision,
-        string? effectiveModHash)
+        string? effectiveModHash,
+        string? runId = null,
+        long? stateVersion = null)
     {
         ctx.Response.StatusCode = 200;
         ctx.Response.ContentType = "application/msgpack";
         ctx.Response.Headers["sid"] = sid;
         ctx.Response.Headers["rid"] = responseRid.ToString();
+        ctx.Response.Headers["X-Bazaar-Trace-Id"] = ctx.TraceIdentifier;
+        ctx.Response.Headers["X-Bazaar-Rid"] = responseRid.ToString();
+        if (!string.IsNullOrEmpty(runId))
+            ctx.Response.Headers["X-Bazaar-Run-Id"] = runId;
+        if (stateVersion.HasValue)
+            ctx.Response.Headers["X-Bazaar-State-Ver"] = stateVersion.Value.ToString();
         if (visualBindingsRevision.HasValue)
             ctx.Response.Headers["X-Visual-Bindings-Rev"] = visualBindingsRevision.Value.ToString();
         if (!string.IsNullOrEmpty(effectiveModHash))
@@ -2236,22 +2250,7 @@ public static class GameServerEndpoints
         }
 
         if (!string.IsNullOrWhiteSpace(row.ModeId))
-        {
-            if (Enum.TryParse<ESpecialModeId>(row.ModeId, ignoreCase: true, out var parsed))
-                return parsed.ToString();
-
-            return row.ModeId.Trim().ToLowerInvariant() switch
-            {
-                "boss_rush" or "bossrush" => nameof(ESpecialModeId.BossRush),
-                "sandbox" or "sandbox_lab" or "sandboxlab" => nameof(ESpecialModeId.SandboxLab),
-                "endless" or "endless_tower" or "endlesstower" => nameof(ESpecialModeId.EndlessTower),
-                "daily" or "daily_challenge" or "dailychallenge" => nameof(ESpecialModeId.DailyChallenge),
-                "cross_hero" or "cross_hero_mayhem" or "crossheromayhem" => nameof(ESpecialModeId.CrossHeroMayhem),
-                "mutator" or "mutator_challenge" or "mutatorchallenge" => nameof(ESpecialModeId.MutatorChallenge),
-                "hextech" or "hextech_augments" or "hextechaugments" => nameof(ESpecialModeId.HextechAugments),
-                _ => nameof(ESpecialModeId.Standard),
-            };
-        }
+            return GameModeCatalog.NormalizeModeName(row.ModeId);
 
         return nameof(ESpecialModeId.Standard);
     }

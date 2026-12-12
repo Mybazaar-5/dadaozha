@@ -616,3 +616,23 @@ input:focus, select:focus, textarea:focus { border-color: var(--gold-main); box-
 @media (max-width: 720px) {
   .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+
+/* ── Visual Skin Studio 视觉换肤工坊 ── */
+.vs-subtabs { display: flex; gap: 8px; margin: 10px 0 12px; }
+.vs-hero-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.vs-hero-card { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px; border-radius: 10px; border: 1px solid rgba(255,215,128,0.18); background: rgba(15,23,42,0.65); color: #e2e8f0; cursor: pointer; transition: all .15s ease; }
+.vs-hero-card:hover { border-color: rgba(250,204,21,0.55); transform: translateY(-1px); }
+.vs-hero-card.active { border-color: #facc15; background: rgba(250,204,21,0.14); }
+.vs-hero-card.has-skin { box-shadow: inset 0 0 0 1px rgba(52,211,153,0.45); }
+.vs-hero-thumb { width: 52px; height: 52px; border-radius: 50%; overflow: hidden; display: flex; align-items: center; justify-content: center; background: rgba(30,41,59,0.9); font-weight: 700; }
+.vs-hero-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.vs-hero-name { font-size: 12px; text-align: center; line-height: 1.25; }
+.vs-hero-editor-grid { display: grid; grid-template-columns: 220px 1fr; gap: 14px; align-items: start; margin-top: 8px; }
+.vs-hero-preview-frame { width: 210px; height: 210px; border-radius: 14px; overflow: hidden; border: 2px solid rgba(250,204,21,0.45); background: radial-gradient(circle at 50% 40%, #1e293b, #090d16); display: flex; align-items: center; justify-content: center; position: relative; }
+.vs-hero-preview-frame img { max-width: 100%; max-height: 100%; object-fit: contain; transform-origin: center center; transition: transform .08s linear; }
+.vs-card-upload-row { display: flex; gap: 14px; align-items: flex-start; margin-top: 8px; }
+.vs-crop-canvas { border-radius: 10px; border: 1px solid rgba(255,215,128,0.28); background: #0b1120; max-width: 200px; max-height: 200px; }
+.vs-card-patch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-height: 220px; overflow-y: auto; }
+.vs-patch-chip { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; background: rgba(15,23,42,0.7); border: 1px solid rgba(148,163,184,0.18); }
+.vs-patch-chip img { width: 44px; height: 44px; border-radius: 6px; object-fit: cover; flex-shrink: 0; }

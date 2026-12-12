@@ -476,9 +476,15 @@ public sealed class PerformanceTunerService
             {
                 IniDocument doc = IniDocument.LoadOrEmpty(launcherCfgPath);
                 doc.SetValue("General", "Enabled", "false");
+                doc.SetValue("General", "BypassSteam", "false");
                 doc.SaveAtomic(launcherCfgPath);
-                result.AppliedItems.Add("已将 BazaarLauncher [General] Enabled 设为 false（停用自建服补丁）");
-                log?.Invoke("[还原] 已停用 BazaarLauncher（Enabled = false），恢复纯净官方原版行为。");
+                result.AppliedItems.Add("已将 BazaarLauncher [General] Enabled / BypassSteam 均设为 false（停用自建服补丁与 Steam 绕过）");
+                log?.Invoke("[还原] 已停用 BazaarLauncher（Enabled = false, BypassSteam = false），恢复纯净官方原版行为。");
+            }
+
+            if (LauncherConfigService.SetDoorstopEnabled(gameDir, enabled: false, log: log))
+            {
+                result.AppliedItems.Add("已关闭 doorstop_config.ini（enabled = false，彻底断开 BepInEx 注入）");
             }
 
             if (RemovePreloaderIfPresent(gameDir, log))

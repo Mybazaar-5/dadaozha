@@ -130,8 +130,18 @@ public static class CombatSimulator
     public const int MaxSameTickCardFires = 2;
     public const int MaxDispatchDepth = 24;
     public const int MaxTickImmediateExecs = 64;
-    /// <summary>方案 2-B：单帧非 Immediate 纯数值成长（BypassIcd）队列出队安全预算，防止多附魔高频连锁引发 S-01 扇出死循环。</summary>
+    /// <summary>方案 2-B / S-01：单帧非 Immediate 纯数值成长（BypassIcd）队列出队安全预算，防止多附魔高频连锁引发 S-01 扇出死循环。</summary>
     public const int MaxTickStatGainExecs = 64;
+    /// <summary>S-01：单帧总触发动作执行预算上限。</summary>
+    public const int MaxTickTotalActions = 256;
+    /// <summary>S-01 / S-08：单场战斗确定性总动作熔断上限（不依赖非确定性 Stopwatch，保障种子 100% 可复现）。</summary>
+    public const int MaxCombatTotalActions = 50_000;
+    /// <summary>S-02：单场战斗事件流软上限，超限后丢弃高频属性/光环噪音事件，防止回放包撑爆 4MB 协议上限。</summary>
+    public const int MaxCombatEvents = 18_000;
+    /// <summary>S-02：关键生命周期/开火/沙暴事件绝对硬封顶。</summary>
+    public const int HardMaxCombatEvents = 20_000;
+    /// <summary>S-03：沙暴反永动拖时阶梯加速起始时间（90s，远超常规官服对局时长，不影响正常沙暴曲线）。</summary>
+    public const int AntiStallSandstormStartMs = 150_000;
 
     // D3-P2-03：官方 VFX 白名单（对齐 ModRuleCatalog.OfficialVfxPresets + GameData.db 原生非 Mod 卡全部 VFXOverrideKey）
     private static readonly HashSet<string> OfficialVfxPresetResolvedSet = BuildOfficialVfxPresetResolvedSet();
@@ -601,8 +611,13 @@ public static class CombatSimulator
         IReadOnlyDictionary<string, MechanicDefinition>? mechanicDefinitionsOverride = null,
         IReadOnlyList<ICombatPipelineInterceptor>? pipelineInterceptorsOverride = null,
         ICombatMetricsSink? metricsSink = null,
-        bool computePostCombatSyncSummary = true)
+        bool computePostCombatSyncSummary = true,
+        CombatAnomalyCollector? anomalyCollector = null,
+        ICombatForensicSink? forensicSink = null)
     {
+        var anomalies = anomalyCollector ?? new CombatAnomalyCollector();
+        int tickTotalActions = 0;
+        int combatTotalActions = 0;
         var rng = new Random(seed);
         var p1 = originalP1.CloneForCombat();
         var p2 = originalP2.CloneForCombat();
@@ -637,6 +652,12 @@ public static class CombatSimulator
             p2.ModifyAttribute("HealthMax", "Multiply", effectiveMult2, DurationTarget.Combat);
             p2.CurrentHealth = p2.HealthMax;
         }
+
+        // H3 战前海克斯统一快照光环 & H4 战中海克斯事件运行时（全部内置 ICD >= 250ms / 单场上限）
+        HextechCombatEngine.ApplyPreCombatAuras(p1, p2, mod, repo, rng);
+        var hexRuntime = HextechCombatRuntime.Create(p1, p2, mod);
+        hexRuntime?.OnCombatStart(0);
+        bool currentCastIsFinalBullet = false;
 
         int icdMs = Math.Max(100, gm.CombatSimEffectDelay);
         int effectDelayMs = Math.Max(TickMs, gm.CombatSimEffectDelay > 0 ? gm.CombatSimEffectDelay : 250);
@@ -1276,6 +1297,24 @@ public static class CombatSimulator
         void Emit(CombatEvent ev)
         {
             if (!recordEvents) return;
+            // S-02：回放事件流硬上限保护（防止高膨胀构筑撑爆 4MB MessagePack 或卡死客户端播放）
+            if (events.Count >= MaxCombatEvents)
+            {
+                bool isCritical = ev.Type is CombatEventType.FightStarted
+                    or CombatEventType.FightEnded
+                    or CombatEventType.CardFired
+                    or CombatEventType.DamageApplied
+                    or CombatEventType.SandstormWarning
+                    or CombatEventType.SandstormTick
+                    or CombatEventType.CardDestroyed;
+                if (!isCritical || events.Count >= HardMaxCombatEvents)
+                {
+                    anomalies.EventTruncatedCount++;
+                    if (anomalies.EventTruncatedCount == 1)
+                        CoreAnomalyCounters.RecordCombatEventTruncated();
+                    return;
+                }
+            }
             events.Add(new CombatEvent
             {
                 TimeMs = ev.TimeMs,
@@ -1355,6 +1394,7 @@ public static class CombatSimulator
                 DispatchEvent("TTriggerOnPlayerAttributeChanged", target, null, null, target, "Shield", prevShield, target.Shield);
             if (target.CurrentHealth < prevHp)
                 DispatchEvent("TTriggerOnPlayerAttributeChanged", target, null, null, target, "Health", prevHp, target.CurrentHealth);
+            hexRuntime?.OnDamageResolved(target, absorbed, hpDamage, prevShield, timeMs);
             return (absorbed, hpDamage);
         }
 
@@ -1375,7 +1415,10 @@ public static class CombatSimulator
                 amount -= overkill;
                 overkill = 0;
             }
+            int overflowHeal = Math.Max(0, (target.CurrentHealth + amount) - target.HealthMax);
             target.CurrentHealth = Math.Min(target.HealthMax, target.CurrentHealth + amount);
+            if (overflowHeal > 0)
+                hexRuntime?.OnOverheal(target, overflowHeal);
             int effectiveRestored = Math.Max(0, (target.CurrentHealth - overkill) - prevSignedHp);
             int visibleRestored = Math.Max(0, target.CurrentHealth - prevHp);
             return (effectiveRestored, visibleRestored);
@@ -1451,6 +1494,15 @@ public static class CombatSimulator
             double flyingMult = (checkRadiantAndFlying && IsCardFlying(targetCard)) ? 0.5 : 1.0;
             int actual = SafeMath.ToSafeInt(ms * (1.0 - pctRed / 100.0) * flyingMult, 0, SafeMath.DefaultCombatMax);
             var targetCardOwner = FindCardOwnerFast(targetCard, activeBoardOnly: true);
+            if (hexRuntime != null && targetCardOwner != null)
+            {
+                if (evType == CombatEventType.FreezeApplied && hexRuntime.ShouldBlockFreeze(targetCardOwner, targetCard, timeMs))
+                    actual = 0;
+                else if (evType == CombatEventType.SlowApplied && hexRuntime.ShouldBlockSlow(targetCardOwner, targetCard, timeMs))
+                    actual = 0;
+                else if (evType == CombatEventType.HasteApplied && actual > 0 && hexRuntime.TryInvertHasteToSlow(targetCardOwner, targetCard, actual))
+                    return;
+            }
             if (!RunBeforeStatusHook(actor, targetCardOwner, srcCard, targetCard, attrName, ref actual))
                 return;
             if (actual > 0)
@@ -1458,6 +1510,13 @@ public static class CombatSimulator
                 int prev = getMs(targetCard);
                 int next = SafeMath.SaturatingAddInt(prev, actual);
                 setMs(targetCard, next);
+                if (hexRuntime != null && targetCardOwner != null)
+                {
+                    if (evType == CombatEventType.FreezeApplied)
+                        hexRuntime.OnAfterFreeze(targetCardOwner, actual, timeMs, rng);
+                    else if (evType == CombatEventType.SlowApplied)
+                        hexRuntime.OnAfterSlow(targetCardOwner, actual, timeMs, rng);
+                }
                 MarkCardStatusDirty();
                 FlushDirtyAurasIfNeeded();
                 if (metricsSink != null)
@@ -1549,6 +1608,10 @@ public static class CombatSimulator
         {
             if (amt <= 0) return;
             double mult = mod.GetEffectiveShieldAndRegenMultiplier(targetPlayer == p2);
+            if (hexRuntime != null && hexRuntime.HasSandstormBoost(targetPlayer, sandstormActive))
+                mult *= 1.40;
+            if (currentCastIsFinalBullet && srcCard != null && ReferenceEquals(srcCard, activeExec.CurrentCastCard))
+                mult *= 1.50;
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
             if (!RunBeforeStatusHook(targetPlayer, targetPlayer, srcCard, null, "Shield", ref finalAmt)) return;
             if (finalAmt <= 0) return;
@@ -1565,6 +1628,7 @@ public static class CombatSimulator
             DispatchEvent("TTriggerOnPlayerShielded", targetPlayer, srcCard, srcCard, targetPlayer, "Shield", prevShield, finalAmt);
             if (targetPlayer.Shield != prevShield)
                 DispatchEvent("TTriggerOnPlayerAttributeChanged", targetPlayer, srcCard, srcCard, targetPlayer, "Shield", prevShield, targetPlayer.Shield);
+            hexRuntime?.OnShieldGained(targetPlayer, finalAmt, timeMs);
         }
 
         void HandleBurnApplied(PlayerState targetPlayer, int amt, bool isCrit, CardInstance? srcCard)
@@ -1572,7 +1636,10 @@ public static class CombatSimulator
             if (amt <= 0) return;
             var actor = targetPlayer == p1 ? p2 : p1;
             double mult = mod.GetEffectiveDamageAndDotMultiplier(actor == p2);
+            if (currentCastIsFinalBullet && srcCard != null && ReferenceEquals(srcCard, activeExec.CurrentCastCard))
+                mult *= 1.50;
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
+            if (hexRuntime != null) finalAmt = hexRuntime.AdjustDotApplyAmount(targetPlayer, finalAmt);
             if (!RunBeforeStatusHook(actor, targetPlayer, srcCard, null, "Burn", ref finalAmt)) return;
             if (finalAmt <= 0) return;
             int prevBurn = targetPlayer.Burn;
@@ -1586,6 +1653,7 @@ public static class CombatSimulator
             DispatchEvent("TTriggerOnCardPerformedBurn", actor, srcCard, srcCard, targetPlayer);
             if (targetPlayer.Burn != prevBurn)
                 DispatchEvent("TTriggerOnPlayerAttributeChanged", actor, srcCard, srcCard, targetPlayer, "Burn", prevBurn, targetPlayer.Burn);
+            hexRuntime?.OnAfterDotApplied(targetPlayer, isBurn: true, finalAmt, timeMs);
         }
 
         void HandlePoisonApplied(PlayerState targetPlayer, int amt, bool isCrit, CardInstance? srcCard)
@@ -1593,7 +1661,10 @@ public static class CombatSimulator
             if (amt <= 0) return;
             var actor = targetPlayer == p1 ? p2 : p1;
             double mult = mod.GetEffectiveDamageAndDotMultiplier(actor == p2);
+            if (currentCastIsFinalBullet && srcCard != null && ReferenceEquals(srcCard, activeExec.CurrentCastCard))
+                mult *= 1.50;
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
+            if (hexRuntime != null) finalAmt = hexRuntime.AdjustDotApplyAmount(targetPlayer, finalAmt);
             if (!RunBeforeStatusHook(actor, targetPlayer, srcCard, null, "Poison", ref finalAmt)) return;
             if (finalAmt <= 0) return;
             int prevPoison = targetPlayer.Poison;
@@ -1607,6 +1678,7 @@ public static class CombatSimulator
             DispatchEvent("TTriggerOnCardPerformedPoison", actor, srcCard, srcCard, targetPlayer);
             if (targetPlayer.Poison != prevPoison)
                 DispatchEvent("TTriggerOnPlayerAttributeChanged", actor, srcCard, srcCard, targetPlayer, "Poison", prevPoison, targetPlayer.Poison);
+            hexRuntime?.OnAfterDotApplied(targetPlayer, isBurn: false, finalAmt, timeMs);
         }
 
         void HandleRegenApplied(PlayerState targetPlayer, int amt, bool isCrit, CardInstance? srcCard, DurationTarget durationTarget)
@@ -1715,6 +1787,7 @@ public static class CombatSimulator
                 CombatCritPercentMultiplierOverride = mod.GetEffectiveCritPercentMultiplierOverride(isSelfP2),
                 ActiveExecution = activeExec,
                 EmitCombatEvent = recordEvents ? Emit : null,
+                OnConsumeExtraReloadAmount = card => hexRuntime?.ConsumeFinalBulletReloadBonus(card) ?? 0,
                 OnTimedCardAttributeModifierApplied = (targetCard, attr, op, val, durationMs) =>
                 {
                     // 修复 P0-08：不再跳过 Multiply 0.0（由 CombatZeroMultCount 引用计数承载），到期正常无损恢复
@@ -1814,6 +1887,10 @@ public static class CombatSimulator
                     var attacker = targetPlayer == p1 ? p2 : p1;
                     bool excludeEnemyOffenseScaling = attacker == p2 && IsHealthMaxPercentDamageCard(srcCard);
                     double scaledDmg = dmg * mod.GetEffectiveDamageAndDotMultiplier(attacker == p2, excludeEnemyScaling: excludeEnemyOffenseScaling);
+                    if (hexRuntime != null)
+                        scaledDmg *= hexRuntime.GetDirectDamageMultiplier(attacker, targetPlayer, sandstormActive);
+                    if (currentCastIsFinalBullet && srcCard != null && ReferenceEquals(srcCard, activeExec.CurrentCastCard))
+                        scaledDmg *= 1.50;
                     int actual = ApplyPlayerDamageReduction(targetPlayer, scaledDmg);
                     if (!RunBeforeDamageHook(attacker, targetPlayer, srcCard, "Direct", ref actual))
                         return;
@@ -1880,6 +1957,9 @@ public static class CombatSimulator
                     if (actual <= 0) return;
                     int cdMax = cardOwner != null ? GetEffectiveCardCooldownMaxMs(targetCard, cardOwner) : GetCardCooldownMaxMs(targetCard);
                     // 修复 P1-54：单次充能严格钳制至 cdMax（对齐官方 Value = Min(ValueMax, Value + amount)），超额充能不溢出至下一周期
+                    double rawCharged = targetCard.CooldownProgressMs + actual;
+                    if (hexRuntime != null && cardOwner != null && rawCharged > cdMax)
+                        hexRuntime.OnChargeOverflow(cardOwner, targetCard, rawCharged - cdMax, timeMs);
                     targetCard.CooldownProgressMs = Math.Min(cdMax, targetCard.CooldownProgressMs + actual);
                     if (metricsSink != null)
                     {
@@ -2262,6 +2342,7 @@ public static class CombatSimulator
                                 if (changeKind.Equals("Disable", StringComparison.OrdinalIgnoreCase))
                                     DispatchEvent("TTriggerOnCardDisabled", targetOwner, srcCard, targetCard, targetOwner);
                                 else
+                                    hexRuntime?.OnCardDestroyed(targetOwner, targetCard, timeMs);
                                     DispatchEvent("TTriggerOnCardDestroyed", targetOwner, srcCard, targetCard, targetOwner);
                                 DispatchEvent("TTriggerOnCardPerformedDestruction", srcOwner, srcCard, targetCard, targetOwner);
                             }
@@ -2958,7 +3039,20 @@ public static class CombatSimulator
 
         void DispatchEvent(string eventType, PlayerState actorPlayer, CardInstance? sourceCard, CardInstance? targetCard, PlayerState? subjectPlayer, string? attrChanged = null, double prev = 0, double cur = 0)
         {
-            if (dispatchDepth >= MaxDispatchDepth) return;
+            if (dispatchDepth >= MaxDispatchDepth)
+            {
+                anomalies.DispatchDepthHits++;
+                if (anomalies.DispatchDepthHits == 1) CoreAnomalyCounters.RecordCombatBudgetHit();
+                forensicSink?.Record(new ForensicTraceEntry(timeMs, ReferenceEquals(actorPlayer, p1) ? "P1" : "P2", sourceCard?.InstanceId ?? "", sourceCard?.Template?.Id ?? "", "", eventType, "SKIPPED", "DISPATCH_DEPTH_CAP"));
+                return;
+            }
+            if (tickTotalActions >= MaxTickTotalActions || combatTotalActions >= MaxCombatTotalActions)
+            {
+                anomalies.TickActionBudgetHits++;
+                if (anomalies.TickActionBudgetHits == 1) CoreAnomalyCounters.RecordCombatBudgetHit();
+                forensicSink?.Record(new ForensicTraceEntry(timeMs, ReferenceEquals(actorPlayer, p1) ? "P1" : "P2", sourceCard?.InstanceId ?? "", sourceCard?.Template?.Id ?? "", "", eventType, "SKIPPED", combatTotalActions >= MaxCombatTotalActions ? "COMBAT_ACTION_CIRCUIT_BREAKER" : "TICK_ACTION_BUDGET"));
+                return;
+            }
             bool startedChain = dispatchDepth == 0 && string.IsNullOrEmpty(activeExec.ExecutionContextId);
             string? prevChainId = activeExec.ExecutionContextId;
             if (startedChain)
@@ -3076,7 +3170,13 @@ public static class CombatSimulator
                             continue;
                         }
                         if (timeMs < peek.EligibleTimeMs) break;
-                        if (tickStatGainExecs >= MaxTickStatGainExecs) break;
+                        if (tickStatGainExecs >= MaxTickStatGainExecs)
+                        {
+                            anomalies.StatGainBudgetHits++;
+                            if (anomalies.StatGainBudgetHits == 1) CoreAnomalyCounters.RecordCombatBudgetHit();
+                            forensicSink?.Record(new ForensicTraceEntry(timeMs, ReferenceEquals(peek.Owner, p1) ? "P1" : "P2", peek.OwnerCard.InstanceId, peek.OwnerCard.Template?.Id ?? "", peek.Ability.Id ?? "", "ProcessIcdQueues", "SKIPPED", "STAT_GAIN_BUDGET"));
+                            break;
+                        }
                         readyBatch.Add((key, q.Dequeue(), 0));
                         queuedTriggerTotal--;
                         tickStatGainExecs++;
@@ -3115,6 +3215,17 @@ public static class CombatSimulator
                 var baseCtx = ReferenceEquals(item.Owner, p1) ? p1BaseCtx : p2BaseCtx;
                 baseCtx.TimeMs = timeMs;
                 baseCtx.LastAttributeChangeDelta = item.AttributeDelta;
+                if (tickTotalActions >= MaxTickTotalActions || combatTotalActions >= MaxCombatTotalActions)
+                {
+                    anomalies.TickActionBudgetHits++;
+                    if (anomalies.TickActionBudgetHits == 1) CoreAnomalyCounters.RecordCombatBudgetHit();
+                    forensicSink?.Record(new ForensicTraceEntry(timeMs, ReferenceEquals(item.Owner, p1) ? "P1" : "P2", item.OwnerCard.InstanceId, item.OwnerCard.Template?.Id ?? "", item.Ability.Id ?? "", "ProcessIcdQueues", "SKIPPED", "TICK_ACTION_BUDGET"));
+                    break;
+                }
+                tickTotalActions++;
+                combatTotalActions++;
+                anomalies.TotalActionsExecuted = combatTotalActions;
+                forensicSink?.Record(new ForensicTraceEntry(timeMs, ReferenceEquals(item.Owner, p1) ? "P1" : "P2", item.OwnerCard.InstanceId, item.OwnerCard.Template?.Id ?? "", item.Ability.Id ?? "", "ProcessIcdQueues", "EXECUTED", item.BypassIcd ? "BYPASS_ICD_STAT_GAIN" : "ICD_READY"));
                 var abCtx = baseCtx.WithCards(item.OwnerCard, item.SourceCard, item.TargetCard);
                 ValueAndConditionEvaluator.SetSandstormActive(abCtx, sandstormActive);
                 FlushDirtyAurasIfNeeded();
@@ -3374,7 +3485,7 @@ public static class CombatSimulator
             }
         }
 
-        void ExecuteCardCast(PlayerState owner, PlayerState opp, CardInstance card, int castNumber, AbilityDefinition? primaryFiredAb)
+        void ExecuteCardCast(PlayerState owner, PlayerState opp, CardInstance card, int castNumber, AbilityDefinition? primaryFiredAb, bool isFinalBullet = false)
         {
             if (card.IsDestroyed || card.IsDisabled) return;
 
@@ -3423,15 +3534,17 @@ public static class CombatSimulator
             var prevInCardFired = activeExec.InCardFiredExecution;
             var prevCastCritRoll = activeExec.CurrentCastCritRoll;
             var prevCastDidCrit = activeExec.CurrentCastDidCrit;
+            bool prevFinalBullet = currentCastIsFinalBullet;
             activeExec.CurrentCastCard = card;
             activeExec.InCardFiredExecution = false;
-            activeExec.CurrentCastCritRoll = null;
-            activeExec.CurrentCastDidCrit = false;
+            activeExec.CurrentCastCritRoll = isFinalBullet ? true : null;
+            activeExec.CurrentCastDidCrit = isFinalBullet;
+            currentCastIsFinalBullet = isFinalBullet;
             bool thisCastDidCrit = false;
             try
             {
                 DispatchEvent("TTriggerOnCardFired", owner, card, card, owner);
-                thisCastDidCrit = activeExec.CurrentCastDidCrit;
+                thisCastDidCrit = activeExec.CurrentCastDidCrit || isFinalBullet;
             }
             finally
             {
@@ -3439,10 +3552,15 @@ public static class CombatSimulator
                 activeExec.InCardFiredExecution = prevInCardFired;
                 activeExec.CurrentCastCritRoll = prevCastCritRoll;
                 activeExec.CurrentCastDidCrit = prevCastDidCrit;
+                currentCastIsFinalBullet = prevFinalBullet;
             }
             if (thisCastDidCrit)
+            {
+                hexRuntime?.OnCardCritted(owner, card, timeMs);
                 DispatchEvent("TTriggerOnCardCritted", owner, card, card, owner);
+            }
             DispatchEvent("TTriggerOnItemUsed", owner, card, card, owner);
+            hexRuntime?.OnCardTriggered(owner, card, timeMs, rng);
             if (mechanicRuntime != null)
             {
                 mechanicRuntime.DispatchPipeline(new CombatPipelineEvent
@@ -3577,11 +3695,19 @@ public static class CombatSimulator
                     ? sideBonusMulticast
                     : 0;
                 int multicast = Math.Clamp(baseMulticast + bonusMulticast, 1, MaxMulticastCasts);
+                // #53 金·先手回响：己方本场第一个触发的主动物品获得 +1 额外触发
+                if (card.HasActiveCooldown && hexRuntime != null && hexRuntime.TryConsumeFirstStrikeEcho(owner))
+                    multicast = Math.Min(MaxMulticastCasts, multicast + 1);
 
+                bool isFinalBullet = false;
                 int ammoMax = card.EffectiveAmmoMax;
                 if (ammoMax > 0)
                 {
                     if (card.CurrentAmmo <= 0) return;
+                    // #45 金·末发必暴：消耗最后 1 发弹药时必暴 + 效果 +50% + 下次装填 +1
+                    isFinalBullet = hexRuntime != null && hexRuntime.IsFinalBulletActive(owner, card);
+                    if (isFinalBullet)
+                        hexRuntime!.MarkFinalBulletReloadBonus(card);
                     int prevAmmo = card.CurrentAmmo;
                     card.CurrentAmmo = Math.Clamp(card.CurrentAmmo - 1, 0, Math.Max(0, ammoMax));
                     // 修复 P0-07：扣弹后立即刷新依赖弹药/空弹药的动态光环，确保当次 ExecuteCardCast 读到最新值
@@ -3594,7 +3720,7 @@ public static class CombatSimulator
                 var primaryFiredAb = ResolvePrimaryFiredAbility(card);
 
                 // 8.9：第 1 发立即施放，第 2..multicast 发按 CombatSimEffectDelay (250ms) 间隔调度
-                ExecuteCardCast(owner, opp, card, 1, primaryFiredAb);
+                ExecuteCardCast(owner, opp, card, 1, primaryFiredAb, isFinalBullet);
 
                 if (multicast > 1 && !card.IsDestroyed && !card.IsDisabled)
                 {
@@ -3703,6 +3829,7 @@ public static class CombatSimulator
             int sandDmg2 = ApplyPlayerDamageReduction(p2, sandstormNextDmg);
             var sandSplit1 = (ShieldAbsorbed: 0, HpDamage: 0);
             var sandSplit2 = (ShieldAbsorbed: 0, HpDamage: 0);
+            if (hexRuntime != null) { sandDmg1 = hexRuntime.AdjustSandstormDamage(p1, sandDmg1); sandDmg2 = hexRuntime.AdjustSandstormDamage(p2, sandDmg2); }
             if (RunBeforeDamageHook(p2, p1, null, "Sandstorm", ref sandDmg1) && sandDmg1 > 0)
                 sandSplit1 = ApplyDirectDamage(p1, sandDmg1, bypassShield: false);
             if (RunBeforeDamageHook(p1, p2, null, "Sandstorm", ref sandDmg2) && sandDmg2 > 0)
@@ -3738,7 +3865,20 @@ public static class CombatSimulator
             if (sandstormCurrentRate > gm.Sandstorm.TickRateFloor)
                 sandstormCurrentRate = Math.Max(gm.Sandstorm.TickRateFloor, sandstormCurrentRate - gm.Sandstorm.TickRateDecrement);
             if (sandstormCurrentRate <= gm.Sandstorm.TickRateFloor)
-                sandstormNextDmg += gm.Sandstorm.AdditiveScalar;
+            {
+                sandstormNextDmg = SafeMath.SaturatingAddInt(sandstormNextDmg, gm.Sandstorm.AdditiveScalar, 1, SafeMath.DefaultCombatMax);
+                // S-03：沙暴阶段防永动拖时（150s 后仅在高频循环永动局 combatTotalActions>=5000 或加速沙暴模式下触发指数破防，保留标准高盾局 300s 官方双胜契约）
+                if (timeMs >= AntiStallSandstormStartMs && combatTotalActions >= 5_000)
+                {
+                    int maxHp = Math.Max(1, Math.Max(p1.HealthMax, p2.HealthMax));
+                    int pctEscalation = SafeMath.ToSafeInt(maxHp * 0.025, gm.Sandstorm.AdditiveScalar * 2, SafeMath.DefaultCombatMax);
+                    int expEscalation = Math.Max(1, sandstormNextDmg / 10);
+                    sandstormNextDmg = SafeMath.SaturatingAddInt(sandstormNextDmg, Math.Max(pctEscalation, expEscalation), 1, SafeMath.DefaultCombatMax);
+                    anomalies.SandstormAntiStallTicks++;
+                    if (anomalies.SandstormAntiStallTicks == 1)
+                        CoreAnomalyCounters.RecordSandstormAntiStall();
+                }
+            }
         }
 
         // 主循环：50ms 固定步进（1:1 对齐官方 BazaarCardDealer.cs:4061；D1-P2-08 支持可选 MaxDurationMsOverride）
@@ -3746,9 +3886,16 @@ public static class CombatSimulator
         bool exitedFromEndOfTickDeath = deadAtFightStart;
         while (p1.IsAlive && p2.IsAlive && timeMs < effectiveMaxDurationMs)
         {
+            if (combatTotalActions >= MaxCombatTotalActions)
+            {
+                anomalies.TotalActionCircuitBroken = true;
+                CoreAnomalyCounters.RecordCombatActionCircuitBroken();
+                break;
+            }
             tickCascadeFires = 0;
             tickImmediateExecs = 0;
             tickStatGainExecs = 0;
+            tickTotalActions = 0;
             mechanicRuntime?.ResetTickBudget();
             if (tickCardFireCounts.Count > 0) tickCardFireCounts.Clear();
             p1Overkill = 0;
@@ -3760,6 +3907,7 @@ public static class CombatSimulator
             ProcessTimedExpiries();
             mechanicRuntime?.TickDelayedCallbacks(timeMs);
 
+            hexRuntime?.BeginTick();
             // 0b. 推进 Multicast 延迟连发（在冻结倒计时扣减前检查，保证冻结帧不推进连发计时）
             ProcessPendingMulticasts();
 
@@ -3844,6 +3992,9 @@ public static class CombatSimulator
                 TickBurn(p1);
                 TickBurn(p2);
             }
+
+            // 5a-hex. H4 战中海克斯周期结算（清心吐纳 / 失重编队 / 瘟疫蔓延 / 绝境回春 / 涅槃修复 / 炼金永续）
+            hexRuntime?.OnTick(timeMs, rng);
 
             // 5b. 突变词条：冰霜荒原（每 PeriodicFreezeIntervalMs 随机冻结双方各 1 件未冻结物品）
             if (timeMs >= nextPeriodicFreezeMs && nextPeriodicFreezeMs != int.MaxValue)
@@ -4142,7 +4293,8 @@ public static class CombatSimulator
             P1CombatCritPercentDelta = p1CombatCritPctDelta,
             P2CombatCritPercentDelta = p2CombatCritPctDelta,
             SimPlayer1 = p1,
-            SimPlayer2 = p2
+            SimPlayer2 = p2,
+            Anomalies = (anomalies.HasAnyAnomaly || anomalies.SandstormAntiStallTicks > 0) ? anomalies.ToSummary() : null
         };
 
         if (syncPermanentChanges)
@@ -4323,7 +4475,9 @@ public static class CombatSimulator
 
             int prevBurn = target.Burn;
             int decay = Math.Max(1, (int)Math.Floor(target.Burn * (gm.BurnDecrementByAsPercentage / 100.0)));
+            if (hexRuntime != null) decay = hexRuntime.AdjustBurnDecay(target, decay);
             target.Burn = Math.Max(0, target.Burn - decay);
+            hexRuntime?.OnBurnTicked(target, timeMs);
             if (target.Burn != prevBurn)
             {
                 MarkPlayerAttrDirty("Burn");

@@ -678,6 +678,44 @@
 
     const userMods = (r.selectedModIds || []).map(modName);
     const defaults = serverDefaultMods().map((m) => m.name);
+    const gsModeSelect = $('gsModeSelect');
+    const gsEndlessToggle = $('gsEndlessToggle');
+    if (gsModeSelect) {
+      const rawMode = String(r.specialModeId || 'Standard');
+      const primaryMode = rawMode === 'EndlessTower' ? 'Standard' : rawMode;
+      if ([...gsModeSelect.options].some((o) => o.value === primaryMode)) {
+        gsModeSelect.value = primaryMode;
+      } else {
+        gsModeSelect.value = 'Standard';
+      }
+      if (gsEndlessToggle) {
+        const allowsEndless = primaryMode !== 'DailyChallenge' && primaryMode !== 'SandboxLab';
+        gsEndlessToggle.disabled = !allowsEndless;
+        gsEndlessToggle.checked = allowsEndless && (rawMode === 'EndlessTower' || !!r.isEndless);
+      }
+      if (!gsModeSelect.dataset.phase0Bound) {
+        gsModeSelect.dataset.phase0Bound = '1';
+        const saveThreeTierMode = async () => {
+          const nextMode = gsModeSelect.value || 'Standard';
+          const allowsEndless = nextMode !== 'DailyChallenge' && nextMode !== 'SandboxLab';
+          const nextEndless = allowsEndless && !!(gsEndlessToggle && gsEndlessToggle.checked);
+          try {
+            const hd = customRuleHeaders();
+            const current = await apiRoot('/custom-rules/me', { headers: hd });
+            const payload = Object.assign({}, current, { specialModeId: nextMode, isEndless: nextEndless });
+            const updated = await apiRoot('/custom-rules/me', { method: 'PUT', headers: hd, json: payload });
+            if (state.ctx) state.ctx.rules = updated;
+            renderGameStrip();
+            toast(`已切换下局模式：${gsModeSelect.options[gsModeSelect.selectedIndex].text}${nextEndless ? ' · 无尽' : ''}`);
+          } catch (err) {
+            toast(`保存模式失败：${err && err.message ? err.message : err}`, 'err');
+          }
+        };
+        gsModeSelect.addEventListener('change', saveThreeTierMode);
+        if (gsEndlessToggle) gsEndlessToggle.addEventListener('change', saveThreeTierMode);
+      }
+    }
+
     const gsMods = $('gsMods');
     const parts = [];
     if (userMods.length) parts.push(userMods.join('、'));

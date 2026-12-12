@@ -1,0 +1,159 @@
+{
+  "mechanics": [
+    {
+      "nameZh": "镜渊回响",
+      "nameEn": "Mirror Resonance",
+      "descZh": "开战前 2 秒使所有己方物品加速；敌方每触发 5 次物品时，为己方剩余冷却最长的物品充能 1.0 秒（内置冷却 0.5 秒）。",
+      "parameters": [
+        {
+          "key": "hasteMs",
+          "labelZh": "开战加速时长(ms)",
+          "type": "int",
+          "defaultValue": 2000,
+          "min": 500,
+          "max": 10000
+        },
+        {
+          "key": "triggerCount",
+          "labelZh": "敌方触发次数阈值",
+          "type": "int",
+          "defaultValue": 5,
+          "min": 1,
+          "max": 20
+        },
+        {
+          "key": "chargeMs",
+          "labelZh": "充能时长(ms)",
+          "type": "int",
+          "defaultValue": 1000,
+          "min": 200,
+          "max": 5000
+        },
+        {
+          "key": "icdMs",
+          "labelZh": "内置冷却(ms)",
+          "type": "int",
+          "defaultValue": 500,
+          "min": 100,
+          "max": 5000
+        }
+      ],
+      "hooks": [
+        {
+          "id": "fight_start_haste",
+          "hook": "OnFightStart",
+          "scope": "SelfCard",
+          "steps": [
+            {
+              "op": "ModifyCounter",
+              "target": "Self",
+              "key": "enemy_fires",
+              "operation": "Set",
+              "value": {
+                "const": 0
+              },
+              "syncAttribute": "Custom_0"
+            },
+            {
+              "op": "ModifyCounter",
+              "target": "Self",
+              "key": "next_ready_ms",
+              "operation": "Set",
+              "value": {
+                "const": 0
+              }
+            },
+            {
+              "op": "ApplyStatus",
+              "status": "Haste",
+              "amount": {
+                "param": "hasteMs"
+              },
+              "targetSpec": {
+                "mode": "AllAllies"
+              }
+            }
+          ]
+        },
+        {
+          "id": "enemy_fire_echo_charge",
+          "hook": "OnCardFired",
+          "scope": "EnemyBoard",
+          "maxTriggersPerCombat": 200,
+          "steps": [
+            {
+              "op": "ModifyCounter",
+              "target": "Self",
+              "key": "enemy_fires",
+              "operation": "Add",
+              "value": {
+                "const": 1
+              },
+              "syncAttribute": "Custom_0"
+            },
+            {
+              "op": "If",
+              "condition": {
+                "all": [
+                  {
+                    "left": {
+                      "counter": "enemy_fires",
+                      "source": "Self"
+                    },
+                    "compare": "Gte",
+                    "right": {
+                      "param": "triggerCount"
+                    }
+                  },
+                  {
+                    "left": {
+                      "hookField": "TimeMs"
+                    },
+                    "compare": "Gte",
+                    "right": {
+                      "counter": "next_ready_ms",
+                      "source": "Self"
+                    }
+                  }
+                ]
+              },
+              "then": [
+                {
+                  "op": "ModifyCounter",
+                  "target": "Self",
+                  "key": "enemy_fires",
+                  "operation": "Set",
+                  "value": {
+                    "const": 0
+                  },
+                  "syncAttribute": "Custom_0"
+                },
+                {
+                  "op": "ModifyCounter",
+                  "target": "Self",
+                  "key": "next_ready_ms",
+                  "operation": "Set",
+                  "value": {
+                    "hookField": "TimeMs",
+                    "offset": 500
+                  }
+                },
+                {
+                  "op": "ApplyStatus",
+                  "status": "Charge",
+                  "amount": {
+                    "param": "chargeMs"
+                  },
+                  "targetSpec": {
+                    "mode": "LongestCooldownAlly"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "id": "mirror-world:mech_mirror_resonance"
+    }
+  ]
+}

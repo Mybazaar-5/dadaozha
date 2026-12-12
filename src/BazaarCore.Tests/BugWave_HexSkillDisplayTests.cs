@@ -106,7 +106,7 @@ public sealed class BugWave_HexSkillDisplayTests
     [Fact]
     public void HextechCatalog_All27Augments_HaveUniqueWhitelistedNeverSkillShells_WithZeroOverlapAndCleanMetadata()
     {
-        Assert.Equal(27, HextechAugmentCatalog.All.Count);
+        Assert.Equal(93, HextechAugmentCatalog.All.Count);
 
         // 收集全部玩家常规可获取技能（Always 商店技能、野怪技能、开局活动技能、搭档传送门技能）确保绝对零冲突
         var obtainableOrEventSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -132,62 +132,34 @@ public sealed class BugWave_HexSkillDisplayTests
         foreach (string partnerSkillId in OfficialStartingEventCatalog.PartnerSkillToHero.Keys)
             obtainableOrEventSkillIds.Add(partnerSkillId);
 
-        var seenTemplateIds = new HashSet<Guid>();
-        var seenArtKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // 1. 核验客户端克隆母板 SilverDonorSkillId 在 GameData.db 中为合法 Never 技能
+        var donorTpl = Repo.Value.GetCard(HextechAugmentCatalog.SilverDonorSkillId);
+        Assert.NotNull(donorTpl);
+        Assert.Equal("Skill", donorTpl!.Type);
+        Assert.Equal("Never", donorTpl.SpawningEligibility);
+        Assert.True(Pool.Value.IsAssetValid(HextechAugmentCatalog.SilverDonorSkillId));
 
+        // 2. 核验全部海克斯均采用确定性 RFC 4122 UUIDv5 纯虚拟 GUID，与 GameData.db 零碰撞且彼此唯一
+        var seenTemplateIds = new HashSet<Guid>();
         foreach (var aug in HextechAugmentCatalog.All)
         {
             Assert.True(Guid.TryParse(aug.BaseVisualTemplateId, out Guid wireGuid) && wireGuid != Guid.Empty,
                 $"海克斯 {aug.Id} 的 BaseVisualTemplateId 必须是合法非空 GUID");
+            Assert.Equal(HextechAugmentCatalog.ComputeVirtualGuid(aug.Id), wireGuid);
+            byte[] gb = wireGuid.ToByteArray();
+            Assert.Equal(0x50, gb[7] & 0xF0); // UUIDv5
+            Assert.Equal(0x80, gb[8] & 0xC0); // RFC 4122 variant
             Assert.True(seenTemplateIds.Add(wireGuid),
-                $"海克斯 {aug.Id} ({aug.NameZh}) 复用了重复底板 GUID {wireGuid}，会触发客户端 SkillPresentationManager._skillProxyLookup 键冲突");
+                $"海克斯 {aug.Id} ({aug.NameZh}) 复用了重复虚拟 GUID {wireGuid}");
 
             Assert.True(HextechAugmentCatalog.TryResolveCanonicalWireTemplateGuid(aug.VisualBindingId, out Guid canonicalGuid));
             Assert.Equal(wireGuid, canonicalGuid);
 
-            // 必须在 GameData.db 与 valid_card_ids.json 白名单中真实存在
-            var donorTpl = Repo.Value.GetCard(aug.BaseVisualTemplateId);
-            Assert.NotNull(donorTpl);
-            Assert.True(Pool.Value.IsAssetValid(aug.BaseVisualTemplateId),
-                $"海克斯 {aug.Id} 底板 {aug.BaseVisualTemplateId} 必须通过 valid_card_ids.json 客户端资产白名单");
-            Assert.False(MonsterPool.IsBlockedDebugOrBlankArtSkill(donorTpl),
-                $"海克斯 {aug.Id} 底板 {aug.BaseVisualTemplateId} 绝不可命中空图/调试技能拦截");
-
-            // 必须是 SpawningEligibility == Never 且不与任何商店/野怪/开局活动/搭档技能碰撞
-            Assert.Equal("Skill", donorTpl!.Type);
-            Assert.Equal("Never", donorTpl.SpawningEligibility);
+            // 纯虚拟 GUID 必须与 GameData.db 零碰撞
+            Assert.Null(Repo.Value.GetCard(aug.BaseVisualTemplateId));
             Assert.DoesNotContain(aug.BaseVisualTemplateId, obtainableOrEventSkillIds);
 
-            // 必须支持该海克斯对应的生成品阶（白银=Silver、黄金=Gold、棱彩=Diamond）
-            string requiredTier = aug.Tier switch
-            {
-                HextechTier.Silver => "Silver",
-                HextechTier.Gold => "Gold",
-                _ => "Diamond",
-            };
-            Assert.True(donorTpl.Tiers != null && donorTpl.Tiers.ContainsKey(requiredTier),
-                $"海克斯 {aug.Id} 底板 {donorTpl.InternalName} 缺少所需品阶 {requiredTier}");
-
-            // 中立英雄（Common 或多英雄，防止 CardTooltipData.GetTooltipHero 挂出错位单英雄角标）
-            bool isNeutralHero = donorTpl.Heroes.Count != 1
-                || string.Equals(donorTpl.Heroes[0], HeroNames.Common, StringComparison.OrdinalIgnoreCase);
-            Assert.True(isNeutralHero,
-                $"海克斯 {aug.Id} 底板 {donorTpl.InternalName} 仅归属单英雄 [{string.Join(",", donorTpl.Heroes)}]，会在提示卡挂出错误英雄角标");
-
-            // 原版 Tooltip 必须全为 Passive，杜绝原版 Active 文本泄漏到海克斯提示卡
-            if (donorTpl.Localization?.Tooltips != null)
-            {
-                Assert.All(donorTpl.Localization.Tooltips, tip =>
-                    Assert.Equal("Passive", tip.TooltipType, ignoreCase: true));
-            }
-
-            // 必须具备唯一、非占位的真实 ArtKey
-            Assert.False(string.IsNullOrWhiteSpace(donorTpl.ArtKey));
-            Assert.DoesNotContain("Placeholder", donorTpl.ArtKey, StringComparison.OrdinalIgnoreCase);
-            Assert.True(seenArtKeys.Add(donorTpl.ArtKey),
-                $"海克斯 {aug.Id} 底板 {donorTpl.InternalName} 的 ArtKey={donorTpl.ArtKey} 与其他海克斯重复");
-
-            // 模板级与实例级视觉绑定一致且强制借壳隔离
+            // 模板级与实例级视觉绑定一致且归属 sys_hextech
             Assert.True(HextechAugmentCatalog.TryResolveVisualBinding(aug.VisualBindingId, out var vb, "skl_inv_1"));
             Assert.NotNull(vb);
             Assert.True(vb!.IsCustomBorrowShell);
@@ -196,8 +168,7 @@ public sealed class BugWave_HexSkillDisplayTests
             Assert.Equal(aug.BaseVisualTemplateId, Pool.Value.ResolveSafeWireTemplateId(aug.VisualBindingId));
         }
 
-        Assert.Equal(27, seenTemplateIds.Count);
-        Assert.Equal(27, seenArtKeys.Count);
+        Assert.Equal(HextechAugmentCatalog.All.Count, seenTemplateIds.Count);
     }
 
     [Fact]
@@ -456,7 +427,8 @@ public sealed class BugWave_HexSkillDisplayTests
         Assert.Equal(3, oppEntries.Select(e => e.TemplateId).Distinct().Count());
         foreach (var oe in oppEntries)
         {
-            Assert.True(Pool.Value.IsAssetValid(oe.TemplateId.ToString()));
+            Assert.True(HextechAugmentCatalog.TryResolveCanonicalWireTemplateGuid(oe.CustomCardId, out Guid expectedGuid));
+            Assert.Equal(expectedGuid, oe.TemplateId);
             Assert.StartsWith(HextechAugmentCatalog.VisualBindingPrefix, oe.CustomCardId);
         }
 
@@ -496,9 +468,9 @@ public sealed class BugWave_HexSkillDisplayTests
         var resumeEvents = RunSnapshotSerializer.BuildResumeEvents(restored);
 
         var syncSkills = stateSync.Cards.Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Skill).ToList();
-        Assert.Equal(27, syncSkills.Count);
-        Assert.Equal(27, syncSkills.Select(c => c.TemplateId).Distinct().Count());
-        Assert.Equal(27, syncSkills.Select(c => c.InstanceId).Distinct().Count());
+        Assert.Equal(93, syncSkills.Count);
+        Assert.Equal(93, syncSkills.Select(c => c.TemplateId).Distinct().Count());
+        Assert.Equal(93, syncSkills.Select(c => c.InstanceId).Distinct().Count());
 
         var spawnedSkills = resumeEvents
             .OfType<GameSimEventCardSpawned>()
@@ -509,9 +481,9 @@ public sealed class BugWave_HexSkillDisplayTests
             .Where(e => e.Owner == ECombatantId.Player)
             .ToList();
 
-        Assert.Equal(27, spawnedSkills.Count);
-        Assert.Equal(27, spawnedSkills.Select(e => e.TemplateId).Distinct(StringComparer.OrdinalIgnoreCase).Count());
-        Assert.Equal(27, equippedSkills.Count);
-        Assert.Equal(27, equippedSkills.Select(e => e.InstanceId).Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(93, spawnedSkills.Count);
+        Assert.Equal(93, spawnedSkills.Select(e => e.TemplateId).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Equal(93, equippedSkills.Count);
+        Assert.Equal(93, equippedSkills.Select(e => e.InstanceId).Distinct(StringComparer.Ordinal).Count());
     }
 }

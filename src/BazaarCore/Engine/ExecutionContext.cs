@@ -131,6 +131,8 @@ public sealed class RuleExecutionContext
 
     // 战斗日志与规则变更回调
     public Action<CombatEvent>? EmitCombatEvent { get; set; }
+    /// <summary>海克斯 #45 末发必暴：消耗目标物品下一次装填额外 +1 加成。</summary>
+    public Func<CardInstance, int>? OnConsumeExtraReloadAmount { get; set; }
     public Action<string, PlayerState, PlayerState, CardInstance?>? OnCardTriggeredEvent { get; set; }
     /// <summary>
     /// 精确战斗/局外触发事件回调（依次为 eventType, actorPlayer, sourceCard, targetCard, subjectPlayer, attrChanged, prevVal, curVal）。

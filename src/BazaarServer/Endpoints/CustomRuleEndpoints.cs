@@ -201,6 +201,7 @@ public static class CustomRuleEndpoints
                     officialStartingEvents,
                     hextechAugments,
                     dailyChallengeInfo,
+                    modeCatalog = GameModeCatalog.Layer1PrimaryModes,
                 }, JsonOpts);
             }
 
@@ -222,6 +223,7 @@ public static class CustomRuleEndpoints
             mergedObj["officialStartingEvents"] = JsonSerializer.SerializeToNode(officialStartingEvents, JsonOpts);
             mergedObj["hextechAugments"] = JsonSerializer.SerializeToNode(hextechAugments, JsonOpts);
             mergedObj["dailyChallengeInfo"] = JsonSerializer.SerializeToNode(dailyChallengeInfo, JsonOpts);
+            mergedObj["modeCatalog"] = JsonSerializer.SerializeToNode(GameModeCatalog.Layer1PrimaryModes, JsonOpts);
 
             return Results.Json(mergedObj, JsonOpts);
         });

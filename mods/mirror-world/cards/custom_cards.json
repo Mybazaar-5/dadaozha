@@ -1,0 +1,109 @@
+{
+  "cards": [
+    {
+      "customId": "mirror-world:skill_mirror_resonance",
+      "baseVisualTemplateId": "00f1ae18-33a6-499d-b2ea-319ac3debab9",
+      "type": "Skill",
+      "size": "Small",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic"
+      ],
+      "hiddenTags": [
+        "Haste",
+        "Charge"
+      ],
+      "titleZh": "镜渊回响",
+      "titleEn": "Mirror Resonance",
+      "descZh": "开战前 2 秒使你所有物品获得<link=\"Haste\">加速</link>；敌方每触发 5 次物品时，为己方剩余冷却最长的物品<link=\"Charge\">充能</link> 1.0 秒（0.5 秒内置冷却）。",
+      "descEn": "At the start of combat, Haste all your items for 2 seconds. Every 5 times an enemy uses an item, Charge your item with the longest remaining cooldown by 1.0 second (0.5s ICD).",
+      "customArtFile": "assets/skill_mirror_resonance.png",
+      "attributes": {
+        "BuyPrice": 24,
+        "SellPrice": 12
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "mirror-world:mech_mirror_resonance",
+          "params": {
+            "hasteMs": 2000,
+            "triggerCount": 5,
+            "chargeMs": 1000,
+            "icdMs": 500
+          }
+        }
+      ],
+      "counterDisplays": [
+        {
+          "labelZh": "回响",
+          "syncAttribute": "Custom_0",
+          "maxConst": 5,
+          "colorHex": "#7DD3FC",
+          "style": "pips"
+        }
+      ]
+    },
+    {
+      "customId": "mirror-world:item_mirror_replicator",
+      "baseVisualTemplateId": "021639c0-4a9c-49d8-8254-6376994823e2",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tech"
+      ],
+      "hiddenTags": [
+        "Passive"
+      ],
+      "titleZh": "镜影拓印仪",
+      "titleEn": "Mirror Replicator",
+      "descZh": "卖出此物品时，完全复制你最左侧的物品（完整继承品阶、所有附魔、永久属性成长、标签、任务进度与镜反状态）；若场上与背包均无足够空位，则取消卖出以防吞卡。",
+      "descEn": "When sold, create an exact permanent copy of your leftmost item (preserving tier, all enchantments, permanent stat growth, tags, quest progress, and mirror-reverse state).",
+      "customArtFile": "assets/item_mirror_replicator.png",
+      "customSellEffect": "ExactCloneLeftmostItem",
+      "disableAutoEnchantments": true,
+      "attributes": {
+        "BuyPrice": 24,
+        "SellPrice": 12
+      }
+    },
+    {
+      "customId": "mirror-world:item_polarity_inverter",
+      "baseVisualTemplateId": "03842226-6605-466f-9ea3-a8a2dbea67e1",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tech"
+      ],
+      "hiddenTags": [
+        "Passive"
+      ],
+      "titleZh": "镜渊倒转仪",
+      "titleEn": "Polarity Inverter",
+      "descZh": "卖出此物品时，永久反转当前场上所有具备左右/最左/最右语义物品的方向（同步翻转效果、文案与卡面插画；仅对当前场上实例生效，不影响背包与后续新购同名卡）。",
+      "descEn": "When sold, permanently reverse left/right and leftmost/rightmost semantics, text, and artwork for all qualifying items currently on your board (does not affect Stash or future copies).",
+      "customArtFile": "assets/item_polarity_inverter.png",
+      "customSellEffect": "ReverseHandDirections",
+      "disableAutoEnchantments": true,
+      "attributes": {
+        "BuyPrice": 24,
+        "SellPrice": 12
+      }
+    }
+  ]
+}

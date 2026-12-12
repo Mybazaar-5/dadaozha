@@ -370,15 +370,15 @@ public sealed class EngineCoreFixesTests
 
         // 1) Snapshot 卡牌层断言
         var wpnSnap = Assert.Single(tick0.Cards, c => c.InstanceId == p1Weapon.InstanceId);
-        Assert.Equal(105, wpnSnap.CritChance);
+        Assert.Equal(95, wpnSnap.CritChance);
         Assert.True(CombatSnapshotExtras.TryGet(wpnSnap, out var wpnExtras) && wpnExtras != null);
-        Assert.Equal(85, wpnExtras!["DamageCrit"]);
+        Assert.Equal(60, wpnExtras!["DamageCrit"]);
         Assert.False(wpnExtras.ContainsKey("ShieldCrit"));
 
         var monocleSnap = Assert.Single(tick0.Cards, c => c.InstanceId == p1Monocle.InstanceId);
-        Assert.Equal(55, monocleSnap.CritChance);
+        Assert.Equal(45, monocleSnap.CritChance);
         Assert.True(CombatSnapshotExtras.TryGet(monocleSnap, out var monocleExtras) && monocleExtras != null);
-        Assert.Equal(85, monocleExtras!["ShieldCrit"]);
+        Assert.Equal(60, monocleExtras!["ShieldCrit"]);
         Assert.False(monocleExtras.ContainsKey("DamageCrit"));
 
         var passiveSnap = Assert.Single(tick0.Cards, c => c.InstanceId == p1Passive.InstanceId);
@@ -390,9 +390,9 @@ public sealed class EngineCoreFixesTests
         Assert.False(CombatSnapshotExtras.TryGet(p2WpnSnap, out var p2Extras) && p2Extras != null && p2Extras.ContainsKey("DamageCrit"));
 
         // 2) Snapshot 玩家层断言（P1 有 +55 暴击 / +85 爆伤，P2 严格隔离为 0）
-        Assert.Equal(55, tick0.P1CritChance);
-        Assert.Equal(85, tick0.P1DamageCrit);
-        Assert.Equal(85, tick0.P1ShieldCrit);
+        Assert.Equal(45, tick0.P1CritChance);
+        Assert.Equal(60, tick0.P1DamageCrit);
+        Assert.Equal(60, tick0.P1ShieldCrit);
         Assert.Equal(0, tick0.P2CritChance);
         Assert.Equal(0, tick0.P2DamageCrit);
 
@@ -429,23 +429,23 @@ public sealed class EngineCoreFixesTests
         // Frame 0 玩家属性同步：0 -> 55 暴击率、0 -> 85 爆伤
         Assert.NotNull(frame0.PlayerUpdates);
         Assert.Equal(0, frame0.PlayerUpdates!.Attributes[EPlayerAttributeType.CritChance].PreviousValue);
-        Assert.Equal(55, frame0.PlayerUpdates.Attributes[EPlayerAttributeType.CritChance].CurrentValue);
+        Assert.Equal(45, frame0.PlayerUpdates.Attributes[EPlayerAttributeType.CritChance].CurrentValue);
         Assert.Equal(0, frame0.PlayerUpdates.Attributes[EPlayerAttributeType.DamageCrit].PreviousValue);
-        Assert.Equal(85, frame0.PlayerUpdates.Attributes[EPlayerAttributeType.DamageCrit].CurrentValue);
+        Assert.Equal(60, frame0.PlayerUpdates.Attributes[EPlayerAttributeType.DamageCrit].CurrentValue);
         Assert.True(frame0.OpponentUpdates == null || !frame0.OpponentUpdates.Attributes.ContainsKey(EPlayerAttributeType.CritChance));
 
         // Frame 0 卡牌属性同步：武器 50 -> 105 暴击率、0 -> 85 DamageCrit；单片眼镜 0 -> 55 暴击率、0 -> 85 ShieldCrit
         var wpnId = new InstanceId(p1Weapon.InstanceId);
         Assert.True(frame0.CardUpdates.TryGetValue(wpnId, out var wpnUpd0));
         Assert.Equal(50, wpnUpd0!.Attributes[ECardAttributeType.CritChance].PreviousValue);
-        Assert.Equal(105, wpnUpd0.Attributes[ECardAttributeType.CritChance].CurrentValue);
-        Assert.Equal(85, wpnUpd0.Attributes[ECardAttributeType.DamageCrit].CurrentValue);
+        Assert.Equal(95, wpnUpd0.Attributes[ECardAttributeType.CritChance].CurrentValue);
+        Assert.Equal(60, wpnUpd0.Attributes[ECardAttributeType.DamageCrit].CurrentValue);
 
         var monocleId = new InstanceId(p1Monocle.InstanceId);
         Assert.True(frame0.CardUpdates.TryGetValue(monocleId, out var monocleUpd0));
         Assert.Equal(0, monocleUpd0!.Attributes[ECardAttributeType.CritChance].PreviousValue);
-        Assert.Equal(55, monocleUpd0.Attributes[ECardAttributeType.CritChance].CurrentValue);
-        Assert.Equal(85, monocleUpd0.Attributes[ECardAttributeType.ShieldCrit].CurrentValue);
+        Assert.Equal(45, monocleUpd0.Attributes[ECardAttributeType.CritChance].CurrentValue);
+        Assert.Equal(60, monocleUpd0.Attributes[ECardAttributeType.ShieldCrit].CurrentValue);
 
         // 末帧清理：武器暴击率复原至 50，临时 DamageCrit 发射 Deleted；玩家暴击率/爆伤归零
         var lastFrame = wireSim.Frames[^1];
@@ -461,8 +461,8 @@ public sealed class EngineCoreFixesTests
         // 4) FlipPerspective 对称性验证（锦标赛镜像视角下双方 CritChance / DamageCrit 互换无损）
         var flipped = CombatSimConverter.FlipPerspective(wireSim);
         Assert.NotNull(flipped.Frames[0].OpponentUpdates);
-        Assert.Equal(55, flipped.Frames[0].OpponentUpdates!.Attributes[EPlayerAttributeType.CritChance].CurrentValue);
-        Assert.Equal(85, flipped.Frames[0].OpponentUpdates!.Attributes[EPlayerAttributeType.DamageCrit].CurrentValue);
+        Assert.Equal(45, flipped.Frames[0].OpponentUpdates!.Attributes[EPlayerAttributeType.CritChance].CurrentValue);
+        Assert.Equal(60, flipped.Frames[0].OpponentUpdates!.Attributes[EPlayerAttributeType.DamageCrit].CurrentValue);
     }
 
     [Fact]

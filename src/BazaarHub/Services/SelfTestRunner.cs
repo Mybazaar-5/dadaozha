@@ -24,7 +24,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 17 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 18 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -62,6 +62,7 @@ public static class SelfTestRunner
             await RunCase("15. [V15.5.1] StandaloneServerHost 本地原版运行资产自动提取（4 DLL + GameData.db.zip 解压 + 语言包 + 幂等与缺目录阻断）", () => TestVanillaAssetAutoProvisioningAsync(sandboxRoot));
             await RunCase("16. [#108] StandaloneServerHost 本地端口冲突自动避让 + 候选池/OS兜底 + 避让回环配置识别", () => TestStandalonePortAutoFallbackAsync(sandboxRoot));
             await RunCase("17. StandaloneServerHost 提前退出诊断（.NET 0x80008096 识别 + stderr 摘要 + 正确日志页指引）", () => TestStandalonePrematureExitDiagnosticsAsync());
+            await RunCase("18. 纯净切回官方服：自建服 <-> 纯净官方原版原子落盘（BazaarLauncher.cfg + doorstop_config.ini + Preloader + Steam AppId 解析）", () => TestPureOfficialSwitchAndSteamLaunchAsync(sandboxRoot));
         }
         finally
         {
@@ -1051,11 +1052,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"16.3","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"16.4","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"16.3"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"16.4"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1096,10 +1097,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "16.3", $"HubVersion 应动态读取根级 Directory.Build.props 为 16.3，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "16.4", $"HubVersion 应动态读取根级 Directory.Build.props 为 16.4，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("16.3+a972971") == "16.3", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("16.3.2") == "16.3.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("16.4+a972971") == "16.4", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("16.4.2") == "16.4.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1485,7 +1486,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"16.3","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"16.4","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -1570,6 +1571,143 @@ CustomRuleJsonHash = abcdef123456
         Assert(msgGeneric.Contains("...", StringComparison.Ordinal), "超长 stderr 行应截断并附加省略号");
 
         return Task.CompletedTask;
+    }
+
+    private static async Task TestPureOfficialSwitchAndSteamLaunchAsync(string sandboxRoot)
+    {
+        // 1. 构造模拟 Steam 库目录（含 appmanifest 与 doorstop_config.ini 与预加载器）
+        string steamLib = Path.Combine(sandboxRoot, "case18_steamlib");
+        string steamApps = Path.Combine(steamLib, "steamapps");
+        string gameDir = Path.Combine(steamApps, "common", "The Bazaar");
+        string cfgDir = Path.Combine(gameDir, "BepInEx", "config");
+        string patchersDir = Path.Combine(gameDir, "BepInEx", "patchers");
+        Directory.CreateDirectory(cfgDir);
+        Directory.CreateDirectory(patchersDir);
+
+        string doorstopPath = LauncherConfigService.GetDoorstopConfigPath(gameDir);
+        const string sampleDoorstop = """
+# General options for Unity Doorstop
+[General]
+
+# Enable Doorstop?
+enabled = true
+
+# Path to the assembly to load and execute
+target_assembly=BepInEx\core\BepInEx.Preloader.dll
+redirect_output_log = false
+""";
+        File.WriteAllText(doorstopPath, sampleDoorstop, Utf8NoBom);
+
+        string preloaderPath = Path.Combine(patchersDir, "BazaarPerfPreloader.dll");
+        File.WriteAllBytes(preloaderPath, Utf8NoBom.GetBytes("FAKE_PRELOADER_DLL_PAYLOAD"));
+
+        var svc = new LauncherConfigService();
+
+        // 2. 自建服（本地单机，BypassSteam = true）初始落盘
+        LauncherConfigSnapshot snapLocal = svc.ApplyServerAndPlayerSettings(
+            gameDir,
+            ServerMode.LocalStandalone,
+            customServerUrl: null,
+            playerName: "PureSwitchTester",
+            bypassSteam: true);
+        Assert(snapLocal.Enabled, "自建服初始 Enabled 应为 true");
+        Assert(snapLocal.BypassSteam, "自建服初始 BypassSteam 应为 true");
+        Assert(LauncherConfigService.ReadDoorstopEnabled(gameDir) == true, "自建服模式 doorstop_config.ini enabled 应为 true");
+
+        // 3. 切换至纯净官方原版（即使调用方误传 bypassSteam: true 也必须强制落盘 BypassSteam = false）
+        LauncherConfigSnapshot snapOfficial = svc.ApplyServerAndPlayerSettings(
+            gameDir,
+            ServerMode.PureOfficial,
+            customServerUrl: null,
+            playerName: "PureSwitchTester",
+            bypassSteam: true);
+        Assert(!snapOfficial.Enabled, "纯净官方原版 Enabled 必须为 false");
+        Assert(!snapOfficial.BypassSteam, "纯净官方原版 BypassSteam 必须强制为 false");
+        Assert(LauncherConfigService.ReadDoorstopEnabled(gameDir) == false, "纯净官方原版 doorstop_config.ini enabled 必须为 false");
+        Assert(!File.Exists(preloaderPath), "纯净官方原版必须移除 BepInEx\\patchers\\BazaarPerfPreloader.dll");
+
+        string doorstopAfterDisable = File.ReadAllText(doorstopPath, Encoding.UTF8);
+        Assert(doorstopAfterDisable.Contains("# Enable Doorstop?", StringComparison.Ordinal), "doorstop_config.ini 注释必须无损保留");
+        Assert(doorstopAfterDisable.Contains(@"target_assembly=BepInEx\core\BepInEx.Preloader.dll", StringComparison.Ordinal),
+            "doorstop_config.ini 的 target_assembly 必须无损保留");
+
+        // 4. 切回自建服（本地单机，恢复记忆的 BypassSteam = true）
+        LauncherConfigSnapshot snapRestoredLocal = svc.ApplyServerAndPlayerSettings(
+            gameDir,
+            ServerMode.LocalStandalone,
+            customServerUrl: null,
+            playerName: "PureSwitchTester",
+            bypassSteam: true);
+        Assert(snapRestoredLocal.Enabled, "切回单机服 Enabled 必须恢复为 true");
+        Assert(snapRestoredLocal.BypassSteam, "切回单机服 BypassSteam 必须恢复为 true");
+        Assert(LauncherConfigService.ReadDoorstopEnabled(gameDir) == true, "切回单机服 doorstop_config.ini enabled 必须恢复为 true");
+
+        // 5. 再次切回纯净官方原版 -> 再切至自定义服（验证不同自建服模式与 BypassSteam = false 偏好恢复）
+        LauncherConfigSnapshot snapOfficial2 = svc.ApplyServerAndPlayerSettings(
+            gameDir,
+            ServerMode.PureOfficial,
+            customServerUrl: null,
+            playerName: "PureSwitchTester",
+            bypassSteam: null);
+        Assert(!snapOfficial2.Enabled && !snapOfficial2.BypassSteam, "二次切纯净官方 Enabled/BypassSteam 均须为 false");
+        Assert(LauncherConfigService.ReadDoorstopEnabled(gameDir) == false, "二次切纯净官方 doorstop_config.ini enabled 须为 false");
+
+        LauncherConfigSnapshot snapCustom = svc.ApplyServerAndPlayerSettings(
+            gameDir,
+            ServerMode.CustomServer,
+            customServerUrl: "http://10.0.0.9:8080",
+            playerName: "PureSwitchTester",
+            bypassSteam: false);
+        Assert(snapCustom.Enabled && !snapCustom.BypassSteam, "切回自定义服应恢复 Enabled=true 且保留 BypassSteam=false 偏好");
+        Assert(LauncherConfigService.ReadDoorstopEnabled(gameDir) == true, "切回自定义服 doorstop_config.ini enabled 必须恢复为 true");
+
+        // 6. PerformanceTunerService.RestorePureOfficialAsync 也必须同步停用 Enabled/BypassSteam/doorstop/Preloader
+        File.WriteAllBytes(preloaderPath, Utf8NoBom.GetBytes("FAKE_PRELOADER_DLL_PAYLOAD_2"));
+        svc.ApplyServerAndPlayerSettings(gameDir, ServerMode.LocalStandalone, null, "PureSwitchTester", bypassSteam: true);
+        var perfService = new PerformanceTunerService();
+        PerformanceOperationResult restoreRes = await perfService.RestorePureOfficialAsync(gameDir, disableBazaarLauncher: true);
+        Assert(restoreRes.Success, $"RestorePureOfficialAsync 失败：{restoreRes.Summary}");
+        LauncherConfigSnapshot afterRestore = svc.ReadSnapshot(gameDir);
+        Assert(!afterRestore.Enabled && !afterRestore.BypassSteam, "一键还原后 Enabled 与 BypassSteam 必须均为 false");
+        Assert(LauncherConfigService.ReadDoorstopEnabled(gameDir) == false, "一键还原后 doorstop_config.ini enabled 必须为 false");
+        Assert(!File.Exists(preloaderPath), "一键还原后必须移除 BazaarPerfPreloader.dll");
+
+        // 7. 缺失 doorstop_config.ini 时切模式不得凭空创建残缺文件
+        string noDoorstopDir = Path.Combine(sandboxRoot, "case18_no_doorstop");
+        Directory.CreateDirectory(Path.Combine(noDoorstopDir, "BepInEx", "config"));
+        svc.ApplyServerAndPlayerSettings(noDoorstopDir, ServerMode.PureOfficial, null, "Tester");
+        Assert(LauncherConfigService.ReadDoorstopEnabled(noDoorstopDir) == null, "缺失 doorstop_config.ini 时不得凭空创建文件");
+        svc.ApplyServerAndPlayerSettings(noDoorstopDir, ServerMode.LocalStandalone, null, "Tester", bypassSteam: true);
+        Assert(LauncherConfigService.ReadDoorstopEnabled(noDoorstopDir) == null, "切回自建服时若原本无 doorstop_config.ini 也不得凭空创建残缺文件");
+
+        // 8. Steam AppId 清单解析（appmanifest_*.acf）与默认兜底（1617400）
+        string fallbackAppId = StandaloneServerHost.ResolveSteamAppId(gameDir);
+        Assert(fallbackAppId == StandaloneServerHost.DefaultTheBazaarSteamAppId,
+            $"无 appmanifest 时应回退默认 AppId {StandaloneServerHost.DefaultTheBazaarSteamAppId}，实际：{fallbackAppId}");
+
+        string acfOther = """
+"AppState"
+{
+	"appid"		"730"
+	"name"		"Counter-Strike 2"
+	"installdir"		"Counter-Strike Global Offensive"
+}
+""";
+        string acfBazaar = """
+"AppState"
+{
+	"appid"		"1617400"
+	"name"		"The Bazaar"
+	"installdir"		"The Bazaar"
+}
+""";
+        File.WriteAllText(Path.Combine(steamApps, "appmanifest_730.acf"), acfOther, Utf8NoBom);
+        File.WriteAllText(Path.Combine(steamApps, "appmanifest_1617400.acf"), acfBazaar, Utf8NoBom);
+        string resolvedAppId = StandaloneServerHost.ResolveSteamAppId(gameDir);
+        Assert(resolvedAppId == "1617400", $"应从 appmanifest_1617400.acf 解析出 1617400，实际：{resolvedAppId}");
+
+        string? unrelatedParsed = StandaloneServerHost.ParseSteamAppIdFromManifestContent(acfOther, "The Bazaar");
+        Assert(unrelatedParsed == null, "非 The Bazaar 的 appmanifest 不得误命中");
     }
 
     private static void Assert(bool condition, string message)

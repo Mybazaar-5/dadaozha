@@ -441,7 +441,8 @@ public static class OfficialDaySchedule
         GameDataRepository repo,
         Random rng,
         ISet<string>? visitedTodayIds = null,
-        ISet<string>? bannedIds = null)
+        ISet<string>? bannedIds = null,
+        bool isEndlessMode = false)
     {
         ArgumentNullException.ThrowIfNull(pool);
         ArgumentNullException.ThrowIfNull(repo);
@@ -461,6 +462,48 @@ public static class OfficialDaySchedule
             if (fallbackCache.Count == 0 && bannedIds is { Count: > 0 })
                 fallbackCache = MonsterPool.CollectPlayableCombatEncounters(pool, repo, bannedIds: null);
             return fallbackCache;
+        }
+
+        // 无尽模式 Day 20+ 全野怪池回归：左槽固定抽选 1 只 Day 1~9 经典野怪（战斗时按相对倍率与品阶保底缩放），
+        // 中/右槽从全可玩野怪池（含高阶 Boss）不重复抽选 2 只，大幅提升无尽后期 PvE 多样性
+        if (isEndlessMode && effDay >= 20)
+        {
+            var allPlayable = GetFallbackAll();
+            var classicIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int d = 1; d <= 9; d++)
+            {
+                var r = GetRosterForDay(d);
+                foreach (var id in r.LeftIds) classicIds.Add(id);
+                foreach (var id in r.MidIds) classicIds.Add(id);
+                foreach (var id in r.RightIds) classicIds.Add(id);
+            }
+            var classicPool = allPlayable.Where(c => classicIds.Contains(c.Id)).ToList();
+            var highPool = allPlayable.Where(c => !classicIds.Contains(c.Id)).ToList();
+            if (highPool.Count < 2) highPool = allPlayable;
+
+            var endlessUsed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var endlessSlots = new List<CardPool.CardTemplate>(count);
+            var classicPick = PickCuratedWithVisitedPref(classicPool, endlessUsed, visitedTodayIds, rng);
+            if (classicPick != null)
+            {
+                endlessUsed.Add(classicPick.Id);
+                endlessSlots.Add(classicPick);
+            }
+            while (endlessSlots.Count < count)
+            {
+                var pick = PickCuratedWithVisitedPref(highPool, endlessUsed, visitedTodayIds, rng)
+                        ?? PickCuratedWithVisitedPref(allPlayable, endlessUsed, visitedTodayIds, rng);
+                if (pick == null) break;
+                endlessUsed.Add(pick.Id);
+                endlessSlots.Add(pick);
+            }
+            if (endlessSlots.Count < count)
+                MonsterPool.FillMissingSlotsNearestDay(effDay, count, endlessSlots, endlessUsed, allPlayable, repo);
+            return endlessSlots
+                .OrderBy(c => MonsterPool.GetMonsterTier(c))
+                .ThenBy(c => MonsterPool.GetEffectiveMonsterLevel(c, repo))
+                .Take(count)
+                .ToList();
         }
 
         var leftCurated = ResolveValidSlotCandidates(roster.LeftIds, pool, repo, bannedIds);

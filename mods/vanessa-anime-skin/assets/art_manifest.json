@@ -1,0 +1,65 @@
+{
+  "assets/card_anchor.png": {
+    "sha256": "964a9fdd58de7d7195c814e1f45b4d81dd8224cb58430a956055bb78b9651c25",
+    "bytes": 441551,
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  "assets/card_astrolabe.png": {
+    "sha256": "3441330947fb1f5147a70912c10c37c01e7fad37cfb74f3da2ed9b56a80852c9",
+    "bytes": 407331,
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  "assets/card_cannon.png": {
+    "sha256": "35f3efdbbb84cca701f2eb300c6f04a1347cc3b053205a0c8049c9e52868bb48",
+    "bytes": 367467,
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  "assets/card_crows_nest.png": {
+    "sha256": "f82ad310184bc2b4cdb0c92ed5b7e546d50a90f6b57481efbe5c06494419d773",
+    "bytes": 498925,
+    "width": 768,
+    "height": 512,
+    "format": "PNG"
+  },
+  "assets/card_cutlass.png": {
+    "sha256": "1673ba8e16f46bc84cc6ed1de7271ae0630a62c52c053ada9f93b3b211dabdfb",
+    "bytes": 419547,
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  "assets/card_harpoon.png": {
+    "sha256": "d65cbeab9d41e202d6a65703d4b87677bc0290c547156f8d6ad8ebba6127d23a",
+    "bytes": 421601,
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  "assets/card_katana.png": {
+    "sha256": "1c2045f98098ad22fa5b650b11a96fdfa443f77938826060a9842bd17ef589f8",
+    "bytes": 240715,
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  "assets/card_pistol_sword.png": {
+    "sha256": "581bfe11fc11b62ce7fae6bbeda0fc844a621ff59c52fa6928d6bc3cfe94903f",
+    "bytes": 344265,
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  "assets/hero_vanessa.png": {
+    "sha256": "8c06310ce36e1e43ff1048b2cc2f662fbd7fd81e3b71649854af1383c3c970ab",
+    "bytes": 707462,
+    "width": 768,
+    "height": 768,
+    "format": "PNG"
+  }
+}

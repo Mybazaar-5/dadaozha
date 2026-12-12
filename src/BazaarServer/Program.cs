@@ -351,6 +351,8 @@ app.MapPlannerEndpoints();
 app.MapAdvisorEndpoints();
 app.MapRunReportEndpoints();
 app.MapArenaEndpoints();
+var flightRecorder = new BazaarServer.Diagnostics.FlightRecorderService(stateDir);
+BazaarServer.Diagnostics.FlightRecorderService.Current = flightRecorder;
 DiagnosticsEndpoints.Map(app, stateDir, serverStartTimestamp);
 
 // 100-CCU 长跑：每 15 分钟驱逐超过 2 小时无活动的空闲会话，同步清理孤儿 RidCaches
@@ -387,6 +389,7 @@ app.Lifetime.ApplicationStopping.Register(() =>
 {
     try { evictionCts.Cancel(); } catch { }
     try { persistence.FlushAllPending(); } catch { }
+    try { BazaarServer.Diagnostics.FlightRecorderService.Current?.FlushAll(); } catch { }
 });
 
 // 拦截过期的静态 JSON 文件，防止旧客户端拉取过时数据

@@ -91,6 +91,22 @@ public sealed class CardTemplate
     [JsonIgnore]
     public string? CustomModOrigin { get; set; }
 
+    /// <summary>Mod 特殊卖出原语（如 ExactCloneLeftmostItem / ReverseHandDirections，纯原版卡恒为 null）。</summary>
+    [JsonIgnore]
+    public string? CustomSellEffect { get; set; }
+
+    /// <summary>Mod 动态 Boss 类型（如 DayStartPlayerMirror，纯原版卡恒为 null）。</summary>
+    [JsonIgnore]
+    public string? ModBossType { get; set; }
+
+    /// <summary>Mod 动态 Boss 生命倍率（如 1.25 表示 +25% 最大生命）。</summary>
+    [JsonIgnore]
+    public double? ModBossHpMultiplier { get; set; }
+
+    /// <summary>Mod 动态 Boss 固定附加专属技能 ID 列表。</summary>
+    [JsonIgnore]
+    public List<string>? ModBossBonusSkillIds { get; set; }
+
     /// <summary>P0-24：透传自 CustomEventDefinition.Schedule.Hours（null/空表示全时段允许）。</summary>
     [JsonIgnore]
     public List<int>? AllowedHours { get; set; }

@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "vanessa-anime-skin",
+  "name": "海盗瓦妮莎 · 二次元美少女皮肤包",
+  "version": "1.0.0",
+  "author": "Dadaozha Visual Skin Studio",
+  "description": "纯视觉换肤示例包：将海盗英雄瓦妮莎（Vanessa）替换为精致日系二次元美少女海盗船长立绘，并配套 8 张招牌海盗核心卡（弯刀、鸦巢、船锚、大炮、星盘、鱼叉、火枪剑、武士刀）二次元同人卡图。零数值与玩法改动，不污染排行榜与幽灵匹配池。",
+  "scope": "cosmetic-only",
+  "isVisualOnly": true,
+  "enabledByDefault": false,
+  "loadOrder": 200,
+  "contentRoots": {
+    "patches": "patches/vanilla_patches.json",
+    "heroPortraits": "hero_portraits.json",
+    "assets": "assets/*",
+    "artManifest": "assets/art_manifest.json"
+  }
+}
