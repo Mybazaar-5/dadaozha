@@ -3292,7 +3292,7 @@ internal static partial class CompatAuditPatch
             }
 
             // 3. 复核非选卡态（含 Boss 战 CombatState / Pedestal / Encounter / Loot / LevelUp）卡滞的 EncounterPickerMapController（地图沙尘覆盖上半区且阻断 PickerAnimationComplete）
-            if (IsNewDayTransitionActiveOrPending()) return;
+            if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending()) return;
             if (curAppName == "PVPCombatState" && _sotIsInTransitionProp?.GetValue(null) is bool pvpTrans && pvpTrans)
                 return;
 
@@ -4007,9 +4007,10 @@ internal static partial class CompatAuditPatch
 
             TryPlayItemCardUpgradeVfx(ctrl);
             ForceRefreshItemControllerUi(cardId);
+            TryInvokeBoardManagerRefreshFusionSafe();
             int fixedCount = Interlocked.Increment(ref _nonPedestalFuseableUpgradeFixedCount);
             BazaarLauncherPlugin.Log?.LogInfo(
-                $"CompatAuditPatch[Bug3]: 非基座接管态升阶后命中 CanFuse()==true 漏刷分支 (card={cardId}, path={triggerTag}, count={fixedCount})，已补播升级 VFX 并强制刷新 ItemController UI");
+                $"CompatAuditPatch[Bug3]: 非基座接管态升阶后命中 CanFuse()==true 漏刷分支 (card={cardId}, path={triggerTag}, count={fixedCount})，已补播升级 VFX、强制刷新 ItemController UI 并调用 RefreshFusion()");
         }
         catch (Exception ex)
         {
@@ -4204,15 +4205,35 @@ internal static partial class CompatAuditPatch
                 }
             }
 
-            if (refreshed > 0 && !IsInPedestalContext())
+            if (refreshed > 0)
             {
-                _lastPedestalUpgradedCardId = null;
+                TryInvokeBoardManagerRefreshFusionSafe();
+                if (!IsInPedestalContext())
+                {
+                    _lastPedestalUpgradedCardId = null;
+                }
             }
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.ReconcilePedestalUpgradedItemVisuals: " + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// B146：物品升级补播特效或视觉阶刷新后安全调用原版 <c>BoardManager.RefreshFusion()</c>，
+    /// 及时熄灭过期的可融合高亮 <c>FusionCardGlareVFX</c> 残留。
+    /// </summary>
+    private static void TryInvokeBoardManagerRefreshFusionSafe()
+    {
+        try
+        {
+            var bm = GameInspector.GetBoardManagerCached();
+            if (bm == null || (bm is UnityEngine.Object buo && buo == null)) return;
+            _uafBmRefreshFusionMethod ??= AccessTools.Method(bm.GetType(), "RefreshFusion", Type.EmptyTypes);
+            _uafBmRefreshFusionMethod?.Invoke(bm, null);
+        }
+        catch { }
     }
 
     // ── P0-17：祭坛提交拒单/命令失败/状态同步回弹/异常离场解砖 ─────────────────

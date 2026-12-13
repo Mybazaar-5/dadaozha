@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using BazaarCore.Data;
 using BazaarCore.Engine;
@@ -71,6 +73,57 @@ public static partial class ModValidator
     {
         "$schema", "note", "comment", "baseVisualNote", "tier", "displayNameEn", "affectsStandardGhostPool"
     };
+
+    /// <summary>Layer 1（v17）致命怪物顶层扁平误写字段集：命中必报 Error 阻断，防止 System.Text.Json 静默丢字段生成白板怪。</summary>
+    private static readonly HashSet<string> FatalLegacyMonsterFlatFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "health", "healthMax", "board", "skills"
+    };
+
+    private static readonly HashSet<string> AllowedCardSchemaFields = BuildAllowedJsonPropertyNames(typeof(CustomCardDefinition));
+    private static readonly HashSet<string> AllowedEventSchemaFields = BuildAllowedJsonPropertyNames(typeof(CustomEventDefinition));
+    private static readonly HashSet<string> AllowedMonsterSchemaFields = BuildAllowedJsonPropertyNames(typeof(MonsterTemplate));
+    private static readonly HashSet<string> AllowedPatchSchemaFields = BuildAllowedJsonPropertyNames(typeof(CardPatchDefinition));
+
+    private static readonly HashSet<string> AllowedCardsWrapperKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "$schema", "modId", "schemaVersion", "version", "name", "note", "comment", "cards", "items"
+    };
+    private static readonly HashSet<string> AllowedEventsWrapperKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "$schema", "modId", "schemaVersion", "version", "name", "note", "comment", "events", "replacementSets", "items"
+    };
+    private static readonly HashSet<string> AllowedMonstersWrapperKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "$schema", "modId", "schemaVersion", "version", "name", "note", "comment", "monsters", "items"
+    };
+    private static readonly HashSet<string> AllowedPatchesWrapperKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "$schema", "modId", "schemaVersion", "version", "name", "note", "comment", "patches", "items"
+    };
+
+    private static readonly JsonDocumentOptions RawSchemaJsonDocOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+
+    private static HashSet<string> BuildAllowedJsonPropertyNames(Type modelType)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var prop in modelType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (prop.GetCustomAttribute<JsonExtensionDataAttribute>() != null) continue;
+            var ignoreAttr = prop.GetCustomAttribute<JsonIgnoreAttribute>();
+            if (ignoreAttr != null && ignoreAttr.Condition == JsonIgnoreCondition.Always) continue;
+
+            string? jsonName = prop.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name;
+            set.Add(string.IsNullOrWhiteSpace(jsonName) ? prop.Name : jsonName);
+        }
+        foreach (var metaKey in IgnoredMetaExtensionKeys)
+            set.Add(metaKey);
+        return set;
+    }
 
     // Wave 4B 语义闸门 1：使用官方标准字段 "attribute" 的条件节点集合
     private static readonly HashSet<string> ConditionalUsingAttributeField = new(StringComparer.Ordinal)
@@ -667,10 +720,12 @@ public static partial class ModValidator
             }
         }
 
+        var reportedUnknownKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         void CheckCardSchema(CustomCardDefinition card)
         {
             string cid = string.IsNullOrWhiteSpace(card.CustomId) ? "<unnamed-card>" : card.CustomId.Trim();
-            CheckLegacyExtensionFields(modId, cid, card.ExtensionData, issues);
+            CheckLegacyExtensionFields(modId, "card", cid, card.ExtensionData, AllowedCardSchemaFields, isMonsterSchema: false, reportedUnknownKeys, issues);
 
             if (string.IsNullOrWhiteSpace(card.Type) || !CustomCardDefinition.SupportedCardTypes.Contains(card.Type))
             {
@@ -745,8 +800,13 @@ public static partial class ModValidator
         foreach (var ev in pkg.Events)
         {
             string evId = string.IsNullOrWhiteSpace(ev.EventId) ? "<unnamed-event>" : ev.EventId.Trim();
-            CheckLegacyExtensionFields(modId, evId, ev.ExtensionData, issues);
-            ev.CombatMonster?.NormalizeLegacyFlatFields();
+            CheckLegacyExtensionFields(modId, "event", evId, ev.ExtensionData, AllowedEventSchemaFields, isMonsterSchema: false, reportedUnknownKeys, issues);
+            if (ev.CombatMonster != null)
+            {
+                string monId = string.IsNullOrWhiteSpace(ev.CombatMonster.Id) ? evId : ev.CombatMonster.Id.Trim();
+                CheckLegacyExtensionFields(modId, "monster", monId, ev.CombatMonster.LegacyExtensionData, AllowedMonsterSchemaFields, isMonsterSchema: true, reportedUnknownKeys, issues);
+                ev.CombatMonster.NormalizeLegacyFlatFields();
+            }
             if (!double.IsFinite(ev.Weight) || ev.Weight < 0.0)
             {
                 issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_EVENT_WEIGHT",
@@ -783,11 +843,16 @@ public static partial class ModValidator
                 CheckCardSchema(step);
         }
         foreach (var mon in pkg.Monsters)
-            mon?.NormalizeLegacyFlatFields();
+        {
+            if (mon == null) continue;
+            string monId = string.IsNullOrWhiteSpace(mon.Id) ? "<unnamed-monster>" : mon.Id.Trim();
+            CheckLegacyExtensionFields(modId, "monster", monId, mon.LegacyExtensionData, AllowedMonsterSchemaFields, isMonsterSchema: true, reportedUnknownKeys, issues);
+            mon.NormalizeLegacyFlatFields();
+        }
         foreach (var patch in pkg.Patches)
         {
             string pid = string.IsNullOrWhiteSpace(patch.TargetTemplateId) ? "<unnamed-patch>" : patch.TargetTemplateId.Trim();
-            CheckLegacyExtensionFields(modId, pid, patch.ExtensionData, issues);
+            CheckLegacyExtensionFields(modId, "patch", pid, patch.ExtensionData, AllowedPatchSchemaFields, isMonsterSchema: false, reportedUnknownKeys, issues);
             if (!string.IsNullOrWhiteSpace(patch.StartingTier) && !ValidTiers.Contains(patch.StartingTier))
             {
                 issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_STARTING_TIER",
@@ -951,6 +1016,9 @@ public static partial class ModValidator
                 }
             }
         }
+
+        // Layer 1（v17）：若 Mod 来自磁盘目录，使用 JsonDocument 检视原文件顶层未知键，彻底杜绝反序列化/预归一化静默吞字段
+        ScanRawModJsonUnknownFields(pkg, roots, reportedUnknownKeys, issues);
     }
 
     private static void ValidateCardCounterDisplays(
@@ -994,30 +1062,321 @@ public static partial class ModValidator
         }
     }
 
-    private static void CheckLegacyExtensionFields(string modId, string targetId, Dictionary<string, JsonElement>? ext, List<ModValidationIssue> issues)
+    private static void CheckLegacyExtensionFields(
+        string modId,
+        string scopeKind,
+        string targetId,
+        Dictionary<string, JsonElement>? ext,
+        HashSet<string> allowedFields,
+        bool isMonsterSchema,
+        HashSet<string> reportedUnknownKeys,
+        List<ModValidationIssue> issues)
     {
         if (ext == null || ext.Count == 0) return;
         foreach (var key in ext.Keys)
         {
-            if (IgnoredMetaExtensionKeys.Contains(key)) continue;
-            if (ForbiddenLegacyFields.Contains(key))
-            {
-                string hint = key.Equals("effects", StringComparison.OrdinalIgnoreCase)
-                    ? "EncounterStep 引擎不执行虚构的 effects 字段，请改用标准 abilities（trigger: TTriggerOnCardSelected + TActionPlayerModifyAttribute / TActionGameSpawnCards / TActionCardUpgrade）！"
-                    : (key.Equals("costGold", StringComparison.OrdinalIgnoreCase)
-                        ? "请移除虚构字段 costGold，改在 attributes 中配置 \"BuyPrice\": <金币数>。"
-                        : $"请移除非引擎字段 '{key}'，按 docs/schemas/bazaar-mod.schema.json 规范编写。");
+            ReportSchemaFieldIfUnknown(modId, scopeKind, targetId, key, allowedFields, isMonsterSchema, reportedUnknownKeys, issues);
+        }
+    }
 
-                issues.Add(new ModValidationIssue(
-                    ModValidationSeverity.Error,
-                    modId,
-                    "UNSUPPORTED_LEGACY_FIELD",
-                    $"条目 '{targetId}' 包含引擎不会执行的非标准虚构字段 '{key}'。",
-                    targetId,
-                    GateId: 1,
-                    FixHintZh: hint));
+    private static void ReportSchemaFieldIfUnknown(
+        string modId,
+        string scopeKind,
+        string targetId,
+        string key,
+        HashSet<string> allowedFields,
+        bool isMonsterSchema,
+        HashSet<string> reportedUnknownKeys,
+        List<ModValidationIssue> issues)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return;
+        if (IgnoredMetaExtensionKeys.Contains(key)) return;
+        if (allowedFields.Contains(key)) return;
+
+        string dedupKey = $"{scopeKind}|{targetId}|{key}";
+        if (!reportedUnknownKeys.Add(dedupKey)) return;
+
+        if (!isMonsterSchema && ForbiddenLegacyFields.Contains(key))
+        {
+            string hint = key.Equals("effects", StringComparison.OrdinalIgnoreCase)
+                ? "EncounterStep 引擎不执行虚构的 effects 字段，请改用标准 abilities（trigger: TTriggerOnCardSelected + TActionPlayerModifyAttribute / TActionGameSpawnCards / TActionCardUpgrade）！"
+                : (key.Equals("costGold", StringComparison.OrdinalIgnoreCase)
+                    ? "请移除虚构字段 costGold，改在 attributes 中配置 \"BuyPrice\": <金币数>。"
+                    : $"请移除非引擎字段 '{key}'，按 docs/schemas/bazaar-mod.schema.json 规范编写。");
+
+            issues.Add(new ModValidationIssue(
+                ModValidationSeverity.Error,
+                modId,
+                "UNSUPPORTED_LEGACY_FIELD",
+                $"条目 '{targetId}' 包含引擎不会执行的非标准虚构字段 '{key}'。",
+                targetId,
+                GateId: 1,
+                FixHintZh: hint));
+            return;
+        }
+
+        if (isMonsterSchema && FatalLegacyMonsterFlatFields.Contains(key))
+        {
+            issues.Add(new ModValidationIssue(
+                ModValidationSeverity.Error,
+                modId,
+                "UNKNOWN_SCHEMA_FIELD",
+                $"野怪 '{targetId}' 在顶层误用了非标准扁平字段 '{key}'（System.Text.Json 不会将其自动反序列化进 player 结构，易导致白板怪）。",
+                targetId,
+                GateId: 1,
+                FixHintZh: "请将野怪血量/装备/技能统一迁入标准结构：player.attributes（HealthMax/Level）、player.hand.items 与 player.skills。"));
+            return;
+        }
+
+        issues.Add(new ModValidationIssue(
+            ModValidationSeverity.Warning,
+            modId,
+            "UNKNOWN_SCHEMA_FIELD",
+            $"条目 '{targetId}'（{scopeKind}）包含不在官方 Schema 白名单内的未知字段 '{key}'，运行时会被反序列化器忽略。",
+            targetId,
+            GateId: 1,
+            FixHintZh: $"请核对字段 '{key}' 是否拼写有误或放错层级，并对照模型定义修正。"));
+    }
+
+    /// <summary>
+    /// Layer 1（v17）：扫描磁盘 Mod 目录内的 cards/events/monsters/patches 原始 JSON 文件，
+    /// 对不在模型允许集合内的顶层键发出 UNKNOWN_SCHEMA_FIELD 告警（对致命野怪扁平误写报 Error）。
+    /// </summary>
+    private static void ScanRawModJsonUnknownFields(
+        ModPackage pkg,
+        ModContentRoots roots,
+        HashSet<string> reportedUnknownKeys,
+        List<ModValidationIssue> issues)
+    {
+        if (string.IsNullOrWhiteSpace(pkg.RootDirectory) || !Directory.Exists(pkg.RootDirectory))
+            return;
+        string fullModRoot;
+        try
+        {
+            fullModRoot = Path.GetFullPath(pkg.RootDirectory);
+        }
+        catch
+        {
+            return;
+        }
+        // 仅扫描包含 mod.json 的真实 Mod 目录，避免内存测试传入系统临时目录触发误扫
+        if (!File.Exists(Path.Combine(fullModRoot, "mod.json")))
+            return;
+
+        string modId = pkg.Manifest.Id;
+
+        void CheckObjectElement(
+            JsonElement obj,
+            string scopeKind,
+            string fallbackTargetId,
+            HashSet<string> allowedFields,
+            bool isMonsterSchema,
+            params string[] idPropNames)
+        {
+            if (obj.ValueKind != JsonValueKind.Object) return;
+            string targetId = fallbackTargetId;
+            for (int i = 0; i < idPropNames.Length; i++)
+            {
+                if (TryGetJsonStringPropertyInsensitive(obj, idPropNames[i], out string foundId))
+                {
+                    targetId = foundId;
+                    break;
+                }
+            }
+            foreach (var prop in obj.EnumerateObject())
+            {
+                ReportSchemaFieldIfUnknown(modId, scopeKind, targetId, prop.Name, allowedFields, isMonsterSchema, reportedUnknownKeys, issues);
             }
         }
+
+        void InspectEventElement(JsonElement evObj, string fallbackId)
+        {
+            if (evObj.ValueKind != JsonValueKind.Object) return;
+            string evId = TryGetJsonStringPropertyInsensitive(evObj, "eventId", out string eid)
+                ? eid
+                : (TryGetJsonStringPropertyInsensitive(evObj, "customId", out string cid) ? cid : fallbackId);
+
+            CheckObjectElement(evObj, "event", evId, AllowedEventSchemaFields, isMonsterSchema: false, "eventId", "customId");
+
+            if (TryGetJsonPropertyInsensitive(evObj, "steps", out var stepsEl) && stepsEl.ValueKind == JsonValueKind.Array)
+            {
+                int idx = 0;
+                foreach (var st in stepsEl.EnumerateArray())
+                {
+                    CheckObjectElement(st, "card", $"{evId}#step[{idx++}]", AllowedCardSchemaFields, isMonsterSchema: false, "customId");
+                }
+            }
+
+            if (TryGetJsonPropertyInsensitive(evObj, "combatMonster", out var monEl) && monEl.ValueKind == JsonValueKind.Object)
+            {
+                string monId = TryGetJsonStringPropertyInsensitive(monEl, "id", out string mid) ? mid : evId;
+                CheckObjectElement(monEl, "monster", monId, AllowedMonsterSchemaFields, isMonsterSchema: true, "id");
+            }
+        }
+
+        void ScanCategory(
+            string? configuredRoot,
+            string defaultSubDir,
+            string scopeKind,
+            string arrayPropName,
+            HashSet<string> allowedWrapperKeys,
+            HashSet<string> allowedEntryFields,
+            bool isMonsterSchema,
+            bool isEventCategory,
+            params string[] idPropNames)
+        {
+            foreach (string filePath in EnumerateSafeModJsonFiles(fullModRoot, configuredRoot, defaultSubDir))
+            {
+                try
+                {
+                    string raw = File.ReadAllText(filePath);
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    using var doc = JsonDocument.Parse(raw, RawSchemaJsonDocOptions);
+                    var root = doc.RootElement;
+                    string relName = Path.GetRelativePath(fullModRoot, filePath).Replace('\\', '/');
+
+                    if (root.ValueKind == JsonValueKind.Array)
+                    {
+                        int idx = 0;
+                        foreach (var el in root.EnumerateArray())
+                        {
+                            string fbId = $"{relName}[{idx++}]";
+                            if (isEventCategory) InspectEventElement(el, fbId);
+                            else CheckObjectElement(el, scopeKind, fbId, allowedEntryFields, isMonsterSchema, idPropNames);
+                        }
+                    }
+                    else if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        bool hasArrayWrapper = TryGetJsonPropertyInsensitive(root, arrayPropName, out var arrEl)
+                            && arrEl.ValueKind == JsonValueKind.Array;
+                        bool hasItemsWrapper = !hasArrayWrapper
+                            && TryGetJsonPropertyInsensitive(root, "items", out arrEl)
+                            && arrEl.ValueKind == JsonValueKind.Array;
+                        bool hasReplacementOnly = isEventCategory && !hasArrayWrapper && !hasItemsWrapper
+                            && TryGetJsonPropertyInsensitive(root, "replacementSets", out var repEl)
+                            && repEl.ValueKind == JsonValueKind.Array;
+
+                        if (hasArrayWrapper || hasItemsWrapper || hasReplacementOnly)
+                        {
+                            foreach (var topProp in root.EnumerateObject())
+                            {
+                                if (!allowedWrapperKeys.Contains(topProp.Name))
+                                {
+                                    ReportSchemaFieldIfUnknown(modId, $"{scopeKind}-file", relName, topProp.Name, allowedWrapperKeys, isMonsterSchema: false, reportedUnknownKeys, issues);
+                                }
+                            }
+                            if (hasArrayWrapper || hasItemsWrapper)
+                            {
+                                int idx = 0;
+                                foreach (var el in arrEl.EnumerateArray())
+                                {
+                                    string fbId = $"{relName}[{idx++}]";
+                                    if (isEventCategory) InspectEventElement(el, fbId);
+                                    else CheckObjectElement(el, scopeKind, fbId, allowedEntryFields, isMonsterSchema, idPropNames);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            if (isEventCategory) InspectEventElement(root, relName);
+                            else CheckObjectElement(root, scopeKind, relName, allowedEntryFields, isMonsterSchema, idPropNames);
+                        }
+                    }
+                }
+                catch
+                {
+                    // JSON 语法错误已由 ModLoader 报告，此处不重复抛异常
+                }
+            }
+        }
+
+        ScanCategory(roots.Cards, "cards", "card", "cards", AllowedCardsWrapperKeys, AllowedCardSchemaFields, isMonsterSchema: false, isEventCategory: false, "customId");
+        ScanCategory(roots.Events, "events", "event", "events", AllowedEventsWrapperKeys, AllowedEventSchemaFields, isMonsterSchema: false, isEventCategory: true, "eventId", "customId");
+        ScanCategory(null, "monsters", "monster", "monsters", AllowedMonstersWrapperKeys, AllowedMonsterSchemaFields, isMonsterSchema: true, isEventCategory: false, "id");
+        ScanCategory(roots.Patches, "patches", "patch", "patches", AllowedPatchesWrapperKeys, AllowedPatchSchemaFields, isMonsterSchema: false, isEventCategory: false, "targetTemplateId");
+    }
+
+    private static IEnumerable<string> EnumerateSafeModJsonFiles(string fullModRoot, string? configuredRoot, string defaultSubDir)
+    {
+        string relTarget = string.IsNullOrWhiteSpace(configuredRoot) ? defaultSubDir : NormalizeLogicalPath(configuredRoot);
+        if (string.IsNullOrWhiteSpace(relTarget))
+            yield break;
+
+        string dirRel = relTarget;
+        string searchPattern = "*.json";
+        int starIdx = relTarget.IndexOf('*');
+        if (starIdx >= 0)
+        {
+            int lastSlash = relTarget.LastIndexOf('/', starIdx);
+            dirRel = lastSlash >= 0 ? relTarget[..lastSlash] : string.Empty;
+            string patternPart = lastSlash >= 0 ? relTarget[(lastSlash + 1)..] : relTarget;
+            if (!string.IsNullOrWhiteSpace(patternPart))
+                searchPattern = patternPart;
+        }
+        else if (relTarget.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!IsSafeRelativePath(relTarget)) yield break;
+            string singlePath = Path.GetFullPath(Path.Combine(fullModRoot, relTarget.Replace('/', Path.DirectorySeparatorChar)));
+            if (singlePath.StartsWith(fullModRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(singlePath))
+                yield return singlePath;
+            yield break;
+        }
+
+        if (!string.IsNullOrEmpty(dirRel) && !IsSafeRelativePath(dirRel))
+            yield break;
+
+        string targetDir = string.IsNullOrEmpty(dirRel)
+            ? fullModRoot
+            : Path.GetFullPath(Path.Combine(fullModRoot, dirRel.Replace('/', Path.DirectorySeparatorChar)));
+
+        if (!targetDir.StartsWith(fullModRoot, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(targetDir))
+            yield break;
+
+        string[] files;
+        try
+        {
+            files = Directory.GetFiles(targetDir, searchPattern, SearchOption.TopDirectoryOnly);
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            yield break;
+        }
+
+        for (int i = 0; i < files.Length; i++)
+            yield return files[i];
+    }
+
+    private static bool TryGetJsonPropertyInsensitive(JsonElement obj, string propName, out JsonElement value)
+    {
+        if (obj.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var p in obj.EnumerateObject())
+            {
+                if (string.Equals(p.Name, propName, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = p.Value;
+                    return true;
+                }
+            }
+        }
+        value = default;
+        return false;
+    }
+
+    private static bool TryGetJsonStringPropertyInsensitive(JsonElement obj, string propName, out string value)
+    {
+        if (TryGetJsonPropertyInsensitive(obj, propName, out var el) && el.ValueKind == JsonValueKind.String)
+        {
+            string? s = el.GetString();
+            if (!string.IsNullOrWhiteSpace(s))
+            {
+                value = s.Trim();
+                return true;
+            }
+        }
+        value = string.Empty;
+        return false;
     }
 
     private static void RunGate2IdsAndNamespace(
@@ -2783,10 +3142,91 @@ public static partial class ModValidator
             }
         }
 
+        var pkgMonstersById = new Dictionary<string, MonsterTemplate>(StringComparer.OrdinalIgnoreCase);
+        foreach (var mon in pkg.Monsters)
+        {
+            if (mon != null && !string.IsNullOrWhiteSpace(mon.Id))
+                pkgMonstersById[mon.Id.Trim()] = mon;
+        }
+        var mirrorBossMonsterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var checkedMonsterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void ValidateNonBlankMonster(string ownerId, MonsterTemplate? monster, bool isDynamicMirrorBoss)
+        {
+            if (isDynamicMirrorBoss) return;
+            double hpMax = monster?.Player?.Attributes != null
+                ? monster.Player.Attributes.GetValueOrDefault("HealthMax", 0.0)
+                : 0.0;
+            if (monster == null || monster.Player == null || !double.IsFinite(hpMax) || hpMax <= 0.0)
+            {
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    modId,
+                    "MONSTER_INVALID_HEALTH",
+                    $"战斗遭遇/野怪 '{ownerId}' 缺少有效生命上限（HealthMax={hpMax} <= 0），将导致开战出现白板怪。",
+                    ownerId,
+                    GateId: 7,
+                    FixHintZh: "请在 combatMonster.player.attributes 中设置正数 HealthMax（例如 300）。"));
+            }
+
+            int validItemCount = monster?.Player?.Hand?.Items?
+                .Count(it => it != null && !string.IsNullOrWhiteSpace(it.TemplateId)) ?? 0;
+            if (monster == null || monster.Player == null || validItemCount == 0)
+            {
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    modId,
+                    "COMBAT_MONSTER_EMPTY_LOADOUT",
+                    $"战斗遭遇/野怪 '{ownerId}' 缺少有效装备配置（player.hand.items 为空），将导致开战出现 0 装备白板怪。",
+                    ownerId,
+                    GateId: 7,
+                    FixHintZh: "请在 combatMonster.player.hand.items 中至少配置 1 件合法装备。"));
+            }
+        }
+
         foreach (var card in pkg.Cards)
         {
             var renderedTpl = card.ToCardTemplate(modId);
             CheckTextAndRender(card.CustomId, card.TitleZh, card.DescZh, card.ActiveTooltipsZh, card.PassiveTooltipsZh, card.EnchantTooltipsZh, renderedTpl, requireTitleAndDesc: true);
+
+            // Layer 1（v17）Gate 7 硬拦空词条：自定义 Item/Skill 若 activeTooltipsZh/passiveTooltipsZh/descZh 全空直接阻断，杜绝局内悬停空白
+            if (string.Equals(card.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(card.Type, "Skill", StringComparison.OrdinalIgnoreCase))
+            {
+                bool hasActiveTip = card.ActiveTooltipsZh != null && card.ActiveTooltipsZh.Any(t => !string.IsNullOrWhiteSpace(t));
+                bool hasPassiveTip = card.PassiveTooltipsZh != null && card.PassiveTooltipsZh.Any(t => !string.IsNullOrWhiteSpace(t));
+                bool hasDesc = !string.IsNullOrWhiteSpace(card.DescZh);
+                if (!hasActiveTip && !hasPassiveTip && !hasDesc)
+                {
+                    issues.Add(new ModValidationIssue(
+                        ModValidationSeverity.Error,
+                        modId,
+                        "EMPTY_CARD_TOOLTIP",
+                        $"自定义 {card.Type} '{card.CustomId}' 缺少有效中文词条（activeTooltipsZh / passiveTooltipsZh / descZh 全为空），局内悬停将显示空白。",
+                        card.CustomId,
+                        GateId: 7,
+                        FixHintZh: "请至少填写 activeTooltipsZh、passiveTooltipsZh 或 descZh 之一以清晰说明卡牌效果。"));
+                }
+            }
+
+            if (string.Equals(card.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isDynamicMirrorBoss = string.Equals(card.BossType?.Trim(), "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
+                string? linkedId = !string.IsNullOrWhiteSpace(card.CombatantType?.MonsterTemplateId)
+                    ? card.CombatantType!.MonsterTemplateId!.Trim()
+                    : (!string.IsNullOrWhiteSpace(card.CombatantType?.Id) ? card.CombatantType!.Id!.Trim() : card.CustomId?.Trim());
+                MonsterTemplate? linkedMon = null;
+                if (!string.IsNullOrWhiteSpace(linkedId))
+                {
+                    if (!pkgMonstersById.TryGetValue(linkedId, out linkedMon))
+                        baseRepo.MonstersById.TryGetValue(linkedId, out linkedMon);
+                }
+                if (isDynamicMirrorBoss && linkedMon != null && !string.IsNullOrWhiteSpace(linkedMon.Id))
+                    mirrorBossMonsterIds.Add(linkedMon.Id.Trim());
+                if (linkedMon != null && !string.IsNullOrWhiteSpace(linkedMon.Id))
+                    checkedMonsterIds.Add(linkedMon.Id.Trim());
+                ValidateNonBlankMonster(string.IsNullOrWhiteSpace(card.CustomId) ? "<unnamed-combat-card>" : card.CustomId.Trim(), linkedMon, isDynamicMirrorBoss);
+            }
 
             // V14.2 问题 2 提示：若常规可刷新商店物品仅勾选了 Common，提醒作者它只会出现在 Curio 等中立池而非杰杰等常规英雄商店
             if (string.Equals(card.Type, "Item", StringComparison.OrdinalIgnoreCase)
@@ -2817,6 +3257,34 @@ public static partial class ModValidator
             CheckTextAndRender(ev.EventId, ev.TitleZh, ev.DescZh, null, null, null, null, requireTitleAndDesc: true);
             foreach (var st in ev.Steps)
                 CheckTextAndRender(st.CustomId, st.TitleZh, st.DescZh, st.ActiveTooltipsZh, st.PassiveTooltipsZh, st.EnchantTooltipsZh, null, requireTitleAndDesc: true);
+
+            // Layer 1（v17）Gate 7 硬拦白板怪：CombatEncounter 内联或关联 Monster 必须满足 HealthMax > 0 且非镜像动态怪 >= 1 件装备
+            if (string.Equals(ev.EventType, "CombatEncounter", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isDynamicMirrorBoss = string.Equals(ev.BossType?.Trim(), "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
+                MonsterTemplate? mon = ev.CombatMonster;
+                if (mon == null && !string.IsNullOrWhiteSpace(ev.EventId))
+                {
+                    string evIdTrim = ev.EventId.Trim();
+                    if (!pkgMonstersById.TryGetValue(evIdTrim, out mon))
+                        baseRepo.MonstersById.TryGetValue(evIdTrim, out mon);
+                }
+                if (isDynamicMirrorBoss && mon != null && !string.IsNullOrWhiteSpace(mon.Id))
+                    mirrorBossMonsterIds.Add(mon.Id.Trim());
+                if (mon != null && !string.IsNullOrWhiteSpace(mon.Id))
+                    checkedMonsterIds.Add(mon.Id.Trim());
+                ValidateNonBlankMonster(string.IsNullOrWhiteSpace(ev.EventId) ? "<unnamed-event>" : ev.EventId.Trim(), mon, isDynamicMirrorBoss);
+            }
+        }
+
+        // 独立 monsters/*.json 野怪白板硬拦（跳过已被事件检查过或动态镜像 Boss 绑定的占位怪）
+        foreach (var mon in pkg.Monsters)
+        {
+            if (mon == null) continue;
+            string mid = string.IsNullOrWhiteSpace(mon.Id) ? "<unnamed-monster>" : mon.Id.Trim();
+            if (checkedMonsterIds.Contains(mid) || mirrorBossMonsterIds.Contains(mid))
+                continue;
+            ValidateNonBlankMonster(mid, mon, isDynamicMirrorBoss: false);
         }
 
         foreach (var p in pkg.Patches)

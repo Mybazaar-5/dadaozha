@@ -512,10 +512,12 @@ public static class TempoNetEndpoints
         app.MapGet("/api/PlayerProfiles/me/career", (HttpContext ctx, AccountStore accounts) =>
         {
             if (!TryResolveForRead(ctx, accounts, out var acc, out var err)) return err!;
+            int curSeasonId = ResolveSeasonId();
             return Results.Json(new PlayerProfileCareerDto
             {
                 AccountId = acc!.AccountId,
                 HasCompletedTutorial = true,
+                SeasonRanks = BuildCareerSeasonRanks(acc, accounts, curSeasonId),
                 Heroes = BuildCareerHeroArray(acc, accounts),
             }, Json);
         });
@@ -529,14 +531,15 @@ public static class TempoNetEndpoints
                 {
                     accountId = accountId.ToString("D"),
                     heroes = Array.Empty<object>(),
-                    seasonRanks = new Dictionary<string, int>(),
+                    seasonRanks = new Dictionary<string, object>(),
                 }, Json);
             }
+            int curSeasonId = ResolveSeasonId();
             return Results.Json(new
             {
                 accountId = acc.AccountId.ToString("D"),
                 heroes = BuildCareerHeroArray(acc, accounts),
-                seasonRanks = new Dictionary<string, int>(),
+                seasonRanks = BuildCareerSeasonRanks(acc, accounts, curSeasonId),
             }, Json);
         });
 
@@ -556,8 +559,9 @@ public static class TempoNetEndpoints
             }
 
             if (acc == null)
-                return Results.Json(new { accountId = Guid.Empty.ToString("D"), heroes = Array.Empty<object>(), seasonRanks = new Dictionary<string, int>() }, Json);
+                return Results.Json(new { accountId = Guid.Empty.ToString("D"), heroes = Array.Empty<object>(), seasonRanks = new Dictionary<string, object>() }, Json);
 
+            int curSeasonId = ResolveSeasonId();
             return Results.Json(new
             {
                 accountId = acc.AccountId.ToString("D"),
@@ -567,7 +571,7 @@ public static class TempoNetEndpoints
                 defeats = acc.Defeats,
                 bestDay = acc.BestDay,
                 heroes = BuildCareerHeroArray(acc, accounts),
-                seasonRanks = new Dictionary<string, int>(),
+                seasonRanks = BuildCareerSeasonRanks(acc, accounts, curSeasonId),
             }, Json);
         });
 
@@ -1870,6 +1874,33 @@ public static class TempoNetEndpoints
             Rank = snap.Tier,
             Division = snap.Division,
             Rating = snap.Tier >= AccountStore.LocalRankLegendTier ? snap.Rating : 0,
+        };
+    }
+
+    /// <summary>
+    /// 构造三处 `/career` 端点共用的 `SeasonRanks` 字典（与 `/api/PlayerRanks/me` 100% 同源，对齐官方 `PlayerProfileCareerResponse.SeasonRanks`）：
+    /// 当 `LocalRankDisplayEnabled == false` 时返回空字典隐藏段位展示；开启展示时填入当前赛季的 `Rank`/`Division`/`RankPoints`/`Rating`/`LeaderboardPosition`。
+    /// </summary>
+    public static Dictionary<string, object> BuildCareerSeasonRanks(AccountStore.Account acc, AccountStore accounts, int seasonId)
+    {
+        var snap = accounts.GetLocalRankSnapshot(acc);
+        if (!snap.DisplayEnabled)
+        {
+            return new Dictionary<string, object>();
+        }
+
+        int safeSeasonId = seasonId > 0 ? seasonId : 1;
+        var playerRank = BuildPlayerRankDto(acc, accounts, safeSeasonId);
+        return new Dictionary<string, object>(1, StringComparer.Ordinal)
+        {
+            [safeSeasonId.ToString(System.Globalization.CultureInfo.InvariantCulture)] = new
+            {
+                Rank = playerRank.Rank,
+                Division = playerRank.Division,
+                RankPoints = playerRank.RankPoints,
+                Rating = playerRank.Rating,
+                LeaderboardPosition = (int?)null,
+            },
         };
     }
 

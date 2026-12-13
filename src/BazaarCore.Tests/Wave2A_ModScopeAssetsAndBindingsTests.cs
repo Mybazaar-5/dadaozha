@@ -678,10 +678,10 @@ public sealed class Wave2A_ModScopeAssetsAndBindingsTests
             Directory.CreateDirectory(Path.Combine(baseSrc, "cards"));
             Directory.CreateDirectory(Path.Combine(childSrc, "cards"));
             File.WriteAllText(Path.Combine(baseSrc, "mod.json"), """{"id":"comm-base","name":"社区基础包","version":"1.0.0","author":"u1","scope":"multiplayer-safe"}""");
-            File.WriteAllText(Path.Combine(baseSrc, "cards", "c1.json"), $$$"""{"customId":"comm-base:c1","baseVisualTemplateId":"{{{SmallItemCarrier}}}","type":"Item","size":"Small","titleZh":"基卡","attributes":{"CooldownMax":3000,"DamageAmount":10}}""");
+            File.WriteAllText(Path.Combine(baseSrc, "cards", "c1.json"), $$$"""{"customId":"comm-base:c1","baseVisualTemplateId":"{{{SmallItemCarrier}}}","type":"Item","size":"Small","titleZh":"基卡","descZh":"造成 10 点伤害。","attributes":{"CooldownMax":3000,"DamageAmount":10}}""");
 
             File.WriteAllText(Path.Combine(childSrc, "mod.json"), """{"id":"comm-child","name":"社区子包","version":"1.0.0","author":"u1","scope":"multiplayer-safe","dependencies":["comm-base"]}""");
-            File.WriteAllText(Path.Combine(childSrc, "cards", "c2.json"), $$$"""{"customId":"comm-child:c2","baseVisualTemplateId":"{{{SmallItemCarrier}}}","type":"Item","size":"Small","titleZh":"子卡","attributes":{"CooldownMax":3000,"DamageAmount":12}}""");
+            File.WriteAllText(Path.Combine(childSrc, "cards", "c2.json"), $$$"""{"customId":"comm-child:c2","baseVisualTemplateId":"{{{SmallItemCarrier}}}","type":"Item","size":"Small","titleZh":"子卡","descZh":"造成 12 点伤害。","attributes":{"CooldownMax":3000,"DamageAmount":12}}""");
 
             byte[] baseZip = ZipDirectory(baseSrc, "comm-base");
             byte[] childZip = ZipDirectory(childSrc, "comm-child");

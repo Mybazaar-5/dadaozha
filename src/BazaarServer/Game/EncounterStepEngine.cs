@@ -1209,28 +1209,22 @@ public sealed class EncounterStepEngine
         int gold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, GameDefaults.StartingGold);
         int level = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1);
 
-        var ps = new PlayerState("player", "Player", _run.Hero.ToString(), hpMax, prestige, gold, 10)
-        {
-            Day = (int)_run.Day,
-            Hour = (int)_run.Hour,
-            Level = level,
-            Wins = (int)_run.Victories,
-            Losses = (int)_run.Defeats,
-            FatesUsed = _run.HasVisitedFates,
-            MaxEnchantmentSlots = _run.GetMaxEnchantmentSlots(),
-        };
-        if (_run.ExclusionSetInitialized)
-        {
-            ps.InitializeExclusionSet(null);
-            foreach (string exId in _run.ExclusionSet)
-                ps.ExclusionSet.Add(exId);
-        }
-        // D2-P1-08：使用单一共享正向分层装配器，0 反除、0 双重乘算，完整装载 Hour/Day/Aura 全部 9 层
-        _run.ApplyLayeredPlayerStateTo(ps);
+        // D2-P1-08 & Layer 1 唯一工厂收口：统一灌注 MaxEnchantmentSlots、ExclusionSet 与 Hour/Day/Aura 全部 9 层
+        var ps = PlayerStateFactory.CreateFromRun(
+            run: _run,
+            playerId: "player",
+            displayName: "Player",
+            initialHealthMax: hpMax,
+            initialPrestige: prestige,
+            initialGold: gold,
+            levelOverride: level,
+            fatesUsedOverride: _run.HasVisitedFates,
+            copyExclusionSet: true,
+            applyLayeredPlayerState: true,
+            unlockedSlotsMask: _run.UnlockedSlots,
+            stashUnlockedMask: 1023);
 
         ps.CurrentHealth = Math.Clamp(hp, 0, Math.Max(1, ps.HealthMax));
-        ps.Hand.UnlockedMask = _run.UnlockedSlots;
-        ps.Stash.UnlockedMask = 1023;
 
         var ownedByCore = new Dictionary<CardInstance, RunState.CardEntry>();
         var handSet = new HashSet<CardInstance>();

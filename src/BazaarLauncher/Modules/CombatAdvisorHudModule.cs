@@ -244,6 +244,9 @@ internal sealed class AdvisorPreviewResponseDto
     public int BaselineKillTimeMs = -1;
     public int PreviewKillTimeMs = -1;
     public string Summary = string.Empty;
+    public string ActionKind = string.Empty;
+    public string ActionNote = string.Empty;
+    public List<string> ReplacedCardNames = new();
 }
 
 /// <summary>
@@ -268,7 +271,19 @@ internal sealed class HoverPreviewStateMachine
     }
 
     internal string HoveredInstanceId => _hoveredInstanceId;
+    internal string HoveredCandidateType => _hoveredCandidateType;
     internal bool HasHover => !string.IsNullOrEmpty(_hoveredInstanceId);
+
+    /// <summary>
+    /// S029：背包开合边沿对称隔离清理（关背包清 <c>StashItem</c>，开背包清非 <c>StashItem</c> 商店/事件预览，防止未触发 OnPointerExit 时残留）。
+    /// </summary>
+    internal bool ClearIfStorageEdgeMismatch(bool storageOpen)
+    {
+        if (!HasHover) return false;
+        bool isStash = string.Equals(_hoveredCandidateType, "StashItem", StringComparison.OrdinalIgnoreCase);
+        bool mismatch = isStash ? !storageOpen : storageOpen;
+        return mismatch && Clear();
+    }
 
     internal bool OnHoverEnter(
         string instanceId,
@@ -1296,6 +1311,9 @@ internal static class AdvisorHudCore
                 BaselineKillTimeMs = ReadInt(root, "baselineKillTimeMs", "BaselineKillTimeMs", -1),
                 PreviewKillTimeMs = ReadInt(root, "previewKillTimeMs", "PreviewKillTimeMs", -1),
                 Summary = ReadStr(root, "summary", "Summary"),
+                ActionKind = ReadStr(root, "actionKind", "ActionKind"),
+                ActionNote = ReadStr(root, "actionNote", "ActionNote"),
+                ReplacedCardNames = ReadStringList(root, "replacedCardNames", "ReplacedCardNames"),
             };
         }
         catch
@@ -1464,6 +1482,21 @@ internal static class AdvisorHudCore
             catch { res[i] = 0f; }
         }
         return res;
+    }
+
+    private static List<string> ReadStringList(JObject o, string k1, string k2)
+    {
+        var list = new List<string>();
+        if ((o[k1] ?? o[k2]) is not JArray arr || arr.Count == 0) return list;
+        for (int i = 0; i < arr.Count; i++)
+        {
+            string val = arr[i]?.ToString();
+            if (!string.IsNullOrWhiteSpace(val))
+            {
+                list.Add(val.Trim());
+            }
+        }
+        return list;
     }
 }
 
@@ -2431,9 +2464,33 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         bool storageOpen = ReadIsStorageOpen();
         bool inCombat = ReadIsInCombat();
         bool inPostCombat = ReadIsInPostCombat();
-        bool boolStateChanged = storageOpen != _lastStorageOpen
+        bool storageToggled = storageOpen != _lastStorageOpen;
+        bool enteredCombatEdge = inCombat && !_lastInCombat;
+        bool boolStateChanged = storageToggled
             || inCombat != _lastInCombat
             || inPostCombat != _lastInPostCombat;
+
+        // S029：仅在背包开合/进战边沿清理失配预览（防止未触发 OnPointerExit 致关背包残留背包预览或开背包残留商店预览，0 新增轮询）
+        if (enteredCombatEdge)
+        {
+            if (_hoverSm.HasHover || _activePreview != null)
+            {
+                _hoverSm.Clear();
+                CancelPreviewRequestAndClear();
+            }
+        }
+        else if (storageToggled)
+        {
+            var curPrev = _activePreview;
+            bool activeIsStash = curPrev != null
+                && string.Equals(curPrev.CandidateType, "StashItem", StringComparison.OrdinalIgnoreCase);
+            bool activeMismatch = curPrev != null && (activeIsStash ? !storageOpen : storageOpen);
+            bool hoverCleared = _hoverSm.ClearIfStorageEdgeMismatch(storageOpen);
+            if (hoverCleared || activeMismatch)
+            {
+                CancelPreviewRequestAndClear();
+            }
+        }
 
         bool localStateChanged = boolStateChanged;
         if (boolStateChanged || nowUnscaled >= _nextLocalStateProbeTime)
@@ -2884,51 +2941,72 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             TrackEnchantmentPreviewForCard(cardObj);
         }
 
+        // 战斗期间不触发紫红替换预览
+        if (ReadIsInCombat()) return;
+
         string instanceId = GameInspector.GetMember(cardObj, "InstanceId")?.ToString();
         if (string.IsNullOrWhiteSpace(instanceId)) return;
 
-        // 1. 优先匹配服务端 /api/advisor/state 下发的权威候选列表（覆盖商店/技能/升级/附魔/事件）
         string candidateType = null;
         string targetInstanceId = string.Empty;
         int targetSocket = -1;
 
-        var st = _latestState;
-        if (st?.Candidates != null)
+        bool storageOpen = ReadIsStorageOpen();
+        if (storageOpen)
         {
-            for (int i = 0; i < st.Candidates.Count; i++)
+            // S029：打开背包时仅允许己方背包物品触发 StashItem 替换预览（拦截背后商店卡透传与场上 Hand 卡误触）
+            if (isSkillProxy || !IsStrictlyPlayerStashItemCard(cardObj))
             {
-                var c = st.Candidates[i];
-                if (c != null && string.Equals(c.InstanceId, instanceId, StringComparison.OrdinalIgnoreCase))
+                return;
+            }
+            candidateType = "StashItem";
+        }
+        else
+        {
+            // 1. 优先匹配服务端 /api/advisor/state 下发的权威候选列表（覆盖商店/技能/升级/附魔/事件）
+            var st = _latestState;
+            if (st?.Candidates != null)
+            {
+                for (int i = 0; i < st.Candidates.Count; i++)
                 {
-                    candidateType = string.IsNullOrWhiteSpace(c.CandidateType) ? "shop" : c.CandidateType;
-                    break;
+                    var c = st.Candidates[i];
+                    if (c != null && string.Equals(c.InstanceId, instanceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        candidateType = string.IsNullOrWhiteSpace(c.CandidateType) ? "shop" : c.CandidateType;
+                        break;
+                    }
                 }
             }
-        }
 
-        // 2. 若 SSE 尚未到达最新候选列表，按 SelectionSet / 非己方手牌背包规则安全推断，避免误触己方常规卡牌
-        if (string.IsNullOrEmpty(candidateType))
-        {
-            string cardTypeStr = GameInspector.GetMember(cardObj, "Type")?.ToString() ?? string.Empty;
-            if (string.Equals(cardTypeStr, "CombatEncounter", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(cardTypeStr, "PvpEncounter", StringComparison.OrdinalIgnoreCase))
+            // 2. 若 SSE 尚未到达最新候选列表，按 SelectionSet / 非己方手牌背包规则安全推断，避免误触己方常规卡牌
+            if (string.IsNullOrEmpty(candidateType))
             {
-                return;
-            }
+                if (GameInspector.GetMember(cardObj, "Owner") != null)
+                {
+                    return;
+                }
 
-            bool inSelection = IsInstanceInCurrentSelectionSet(instanceId);
-            if (!inSelection)
-            {
-                return;
-            }
+                string cardTypeStr = GameInspector.GetMember(cardObj, "Type")?.ToString() ?? string.Empty;
+                if (string.Equals(cardTypeStr, "CombatEncounter", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cardTypeStr, "PvpEncounter", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
 
-            if (string.Equals(cardTypeStr, "Skill", StringComparison.OrdinalIgnoreCase))
-                candidateType = "skill";
-            else if (string.Equals(cardTypeStr, "EventEncounter", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(cardTypeStr, "EncounterStep", StringComparison.OrdinalIgnoreCase))
-                candidateType = "event";
-            else
-                candidateType = "shop";
+                bool inSelection = IsInstanceInCurrentSelectionSet(instanceId);
+                if (!inSelection)
+                {
+                    return;
+                }
+
+                if (string.Equals(cardTypeStr, "Skill", StringComparison.OrdinalIgnoreCase))
+                    candidateType = "skill";
+                else if (string.Equals(cardTypeStr, "EventEncounter", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cardTypeStr, "EncounterStep", StringComparison.OrdinalIgnoreCase))
+                    candidateType = "event";
+                else
+                    candidateType = "shop";
+            }
         }
 
         bool changed = _hoverSm.OnHoverEnter(instanceId, candidateType, targetInstanceId, targetSocket, NowMonotonicMs());
@@ -4580,6 +4658,13 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         RefreshStashDigestRows(st.StashDigest);
     }
 
+    private static bool IsNoEffectOrCannotFitPreview(AdvisorPreviewResponseDto prev)
+    {
+        if (prev == null) return false;
+        return string.Equals(prev.ActionKind, "NoCombatEffect", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(prev.ActionKind, "CannotFit", StringComparison.OrdinalIgnoreCase);
+    }
+
     private void ApplyActivePreviewToUi()
     {
         var prev = _activePreview;
@@ -4592,25 +4677,60 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             return;
         }
 
-        _curveGraphic?.SetPreviewCurves(prev.PreviewTotalDamageCurve, prev.PreviewTotalDefenseCurve, prev.PreviewKillTimeMs);
+        bool isStashPreview = string.Equals(prev.CandidateType, "StashItem", StringComparison.OrdinalIgnoreCase);
+        bool isNoEffectOrCannotFit = IsNoEffectOrCannotFitPreview(prev);
+
+        if (isNoEffectOrCannotFit
+            || ((prev.PreviewTotalDamageCurve == null || prev.PreviewTotalDamageCurve.Length == 0)
+                && (prev.PreviewTotalDefenseCurve == null || prev.PreviewTotalDefenseCurve.Length == 0)))
+        {
+            _curveGraphic?.ClearPreview();
+        }
+        else
+        {
+            _curveGraphic?.SetPreviewCurves(prev.PreviewTotalDamageCurve, prev.PreviewTotalDefenseCurve, prev.PreviewKillTimeMs);
+        }
 
         string name = string.IsNullOrWhiteSpace(prev.CandidateName) ? "候选预览" : prev.CandidateName;
         string dDmg = AdvisorHudCore.FormatSignedDelta(prev.DeltaDamage);
         string dDef = AdvisorHudCore.FormatSignedDelta(prev.DeltaDefense);
         string dKill = AdvisorHudCore.FormatSignedKillDelta(prev.DeltaKillTimeMs, prev.BaselineKillTimeMs, prev.PreviewKillTimeMs);
+        string actionNote = prev.ActionNote?.Trim() ?? string.Empty;
+        string summary = prev.Summary?.Trim() ?? string.Empty;
 
         if (_previewBannerTitleText != null)
         {
-            _previewBannerTitleText.text = $"紫红预览 · {name}";
+            _previewBannerTitleText.text = isStashPreview
+                ? $"紫红预览 · [背包] {name}"
+                : $"紫红预览 · {name}";
         }
         if (_previewBannerDetailText != null)
         {
-            string line = $"伤害 {dDmg}  ·  防御 {dDef}  ·  {dKill}";
-            if (!string.IsNullOrWhiteSpace(prev.Summary))
+            if (isNoEffectOrCannotFit)
             {
-                line += "\n" + prev.Summary.Trim();
+                string noteText = !string.IsNullOrEmpty(actionNote)
+                    ? actionNote
+                    : (!string.IsNullOrEmpty(summary) ? summary : "无直接战斗数值变化");
+                _previewBannerDetailText.text = noteText;
             }
-            _previewBannerDetailText.text = line;
+            else
+            {
+                string line = $"伤害 {dDmg}  ·  防御 {dDef}  ·  {dKill}";
+                if (!string.IsNullOrEmpty(actionNote)
+                    && (string.IsNullOrEmpty(summary) || summary.IndexOf(actionNote, StringComparison.Ordinal) < 0))
+                {
+                    line += "\n" + actionNote;
+                    if (!string.IsNullOrEmpty(summary))
+                    {
+                        line += " · " + summary;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(summary))
+                {
+                    line += "\n" + summary;
+                }
+                _previewBannerDetailText.text = line;
+            }
         }
         if (_previewBannerGo != null && !_previewBannerGo.activeSelf)
         {
@@ -4619,7 +4739,23 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
         if (_collapsedPreviewStripText != null)
         {
-            _collapsedPreviewStripText.text = $"<color=#EA80FC><b>{name}</b></color>\n伤 {dDmg} · 防 {dDef} · {dKill}";
+            string collapsedName = isStashPreview ? $"[背包] {name}" : name;
+            if (isNoEffectOrCannotFit)
+            {
+                string shortHint = !string.IsNullOrEmpty(actionNote)
+                    ? actionNote
+                    : (!string.IsNullOrEmpty(summary) ? summary : "无直接战斗变化");
+                _collapsedPreviewStripText.text = $"<color=#EA80FC><b>{collapsedName}</b></color>\n{shortHint}";
+            }
+            else if (isStashPreview && !string.IsNullOrEmpty(actionNote))
+            {
+                string compactNote = actionNote.Length > 26 ? actionNote.Substring(0, 25) + "…" : actionNote;
+                _collapsedPreviewStripText.text = $"<color=#EA80FC><b>{collapsedName}</b></color>\n伤 {dDmg} · 防 {dDef} · {dKill}\n<color=#D6C3E8>{compactNote}</color>";
+            }
+            else
+            {
+                _collapsedPreviewStripText.text = $"<color=#EA80FC><b>{collapsedName}</b></color>\n伤 {dDmg} · 防 {dDef} · {dKill}";
+            }
         }
 
         UpdateCurvePanelVisibility();
@@ -4675,9 +4811,10 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
                 legend = "<color=#F46056>[伤害]</color> <color=#38BDF8>[防御]</color> <color=#EDC757>--木桩</color>";
             }
 
-            if (_activePreview != null && _activePreview.Ok)
+            if (_activePreview != null && _activePreview.Ok && !IsNoEffectOrCannotFitPreview(_activePreview))
             {
-                legend += " <color=#E040FB>[悬停预览]</color>";
+                bool isStashPrev = string.Equals(_activePreview.CandidateType, "StashItem", StringComparison.OrdinalIgnoreCase);
+                legend += isStashPrev ? " <color=#E040FB>[背包预览]</color>" : " <color=#E040FB>[悬停预览]</color>";
             }
             _curveLegendText.text = legend;
         }
@@ -5314,6 +5451,49 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         return true;
     }
 
+    private static string TryFindFirstPlayerStashItemInstanceId()
+    {
+        try
+        {
+            var entities = GameInspector.GetDataEntities();
+            if (entities == null) return string.Empty;
+            foreach (DictionaryEntry kv in entities)
+            {
+                object cardObj = kv.Value;
+                if (IsStrictlyPlayerStashItemCard(cardObj))
+                {
+                    string iid = GameInspector.GetMember(cardObj, "InstanceId")?.ToString() ?? kv.Key?.ToString() ?? string.Empty;
+                    if (!string.IsNullOrWhiteSpace(iid))
+                        return iid.Trim();
+                }
+            }
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    private static bool IsInstanceIdInPlayerStash(string instanceId)
+    {
+        if (string.IsNullOrWhiteSpace(instanceId)) return false;
+        try
+        {
+            var entities = GameInspector.GetDataEntities();
+            if (entities == null) return false;
+            foreach (DictionaryEntry kv in entities)
+            {
+                object cardObj = kv.Value;
+                if (cardObj == null) continue;
+                string iid = GameInspector.GetMember(cardObj, "InstanceId")?.ToString() ?? kv.Key?.ToString() ?? string.Empty;
+                if (string.Equals(iid, instanceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return IsStrictlyPlayerStashItemCard(cardObj);
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
     internal static bool TriggerHoverPreviewFromDriver(string instanceId, string candidateType)
     {
         var inst = Instance;
@@ -5323,28 +5503,57 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         string resolvedId = instanceId?.Trim() ?? string.Empty;
         string resolvedType = candidateType?.Trim() ?? string.Empty;
 
-        if (st?.Candidates != null && st.Candidates.Count > 0)
+        bool requestedStash = string.Equals(resolvedType, "StashItem", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(resolvedType, "stash", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(resolvedType, "bag", StringComparison.OrdinalIgnoreCase);
+
+        if (requestedStash)
         {
+            resolvedType = "StashItem";
             if (string.IsNullOrEmpty(resolvedId))
             {
-                var first = st.Candidates[0];
-                if (first != null)
-                {
-                    resolvedId = first.InstanceId ?? string.Empty;
-                    if (string.IsNullOrEmpty(resolvedType)) resolvedType = first.CandidateType ?? string.Empty;
-                }
+                resolvedId = TryFindFirstPlayerStashItemInstanceId();
             }
-            else if (string.IsNullOrEmpty(resolvedType))
+        }
+        else
+        {
+            if (st?.Candidates != null && st.Candidates.Count > 0)
             {
-                for (int i = 0; i < st.Candidates.Count; i++)
+                if (string.IsNullOrEmpty(resolvedId))
                 {
-                    var c = st.Candidates[i];
-                    if (c != null && string.Equals(c.InstanceId, resolvedId, StringComparison.OrdinalIgnoreCase))
+                    var first = st.Candidates[0];
+                    if (first != null)
                     {
-                        resolvedType = c.CandidateType ?? string.Empty;
-                        break;
+                        resolvedId = first.InstanceId ?? string.Empty;
+                        if (string.IsNullOrEmpty(resolvedType)) resolvedType = first.CandidateType ?? string.Empty;
                     }
                 }
+                else if (string.IsNullOrEmpty(resolvedType))
+                {
+                    for (int i = 0; i < st.Candidates.Count; i++)
+                    {
+                        var c = st.Candidates[i];
+                        if (c != null && string.Equals(c.InstanceId, resolvedId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            resolvedType = c.CandidateType ?? string.Empty;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // S029：若未在商店候选命中但目标卡属于己方背包物品（或未传 ID 且背包正打开），自动走 StashItem 通道
+            if (string.IsNullOrEmpty(resolvedId) && ReadIsStorageOpen())
+            {
+                resolvedId = TryFindFirstPlayerStashItemInstanceId();
+                if (!string.IsNullOrEmpty(resolvedId))
+                {
+                    resolvedType = "StashItem";
+                }
+            }
+            else if (!string.IsNullOrEmpty(resolvedId) && string.IsNullOrEmpty(resolvedType) && IsInstanceIdInPlayerStash(resolvedId))
+            {
+                resolvedType = "StashItem";
             }
         }
 
@@ -5435,6 +5644,9 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             ["combatSpeed"] = AdvisorHudCore.FormatCombatSpeedLabel(CombatPatch.GetDisplayCombatSpeed()),
             ["combatPaused"] = ReadIsGamePaused(),
             ["activePreviewSummary"] = previewSummary,
+            ["activePreviewCandidateType"] = prev != null && prev.Ok ? (prev.CandidateType ?? string.Empty) : string.Empty,
+            ["activePreviewActionKind"] = prev != null && prev.Ok ? (prev.ActionKind ?? string.Empty) : string.Empty,
+            ["activePreviewActionNote"] = prev != null && prev.Ok ? (prev.ActionNote ?? string.Empty) : string.Empty,
             ["tooltipFooterVisible"] = tooltipFooterVisible,
         };
     }
@@ -5881,6 +6093,65 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }
 
             return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// S029（Rule F 双端同构契约锚点）：严格判定卡牌为「己方玩家持有 + Item 类型 + 位于背包（Stash）」。
+    /// 复用缓存编译委托零高频反射，严格隔离商店卡、敌方卡、技能卡与场上 Hand 卡。
+    /// </summary>
+    private static bool IsStrictlyPlayerStashItemCard(object cardObj)
+    {
+        if (cardObj == null) return false;
+        try
+        {
+            // 1. 必须归属己方玩家（拦截无主商店/事件卡及敌方卡）
+            object owner = GameInspector.GetMember(cardObj, "Owner");
+            if (owner == null) return false;
+
+            object run = GameInspector.GetDataRun();
+            object runPlayer = run != null ? GameInspector.GetMember(run, "Player") : null;
+            if (runPlayer == null || !ReferenceEquals(owner, runPlayer))
+            {
+                Type ownerType = owner.GetType();
+                if (!ReferenceEquals(ownerType, _cachedOwnerCombatantType))
+                {
+                    _cachedOwnerCombatantType = ownerType;
+                    _getOwnerCombatantIdInt = CompileEnumOrIntMemberGetter(ownerType, "CombatantId");
+                }
+                if (_getOwnerCombatantIdInt != null)
+                {
+                    if (_getOwnerCombatantIdInt(owner) != (int)ECombatantId.Player) return false;
+                }
+                else
+                {
+                    object cidObj = GameInspector.GetMember(owner, "CombatantId");
+                    if (cidObj is not ECombatantId cid || cid != ECombatantId.Player) return false;
+                }
+            }
+
+            // 2. 必须为 Item 类型（排除 Skill / Encounter 等）
+            object typeVal = GameInspector.GetMember(cardObj, "Type");
+            if (typeVal is ECardType ct)
+            {
+                if (ct != ECardType.Item) return false;
+            }
+            else if (!string.Equals(typeVal?.ToString(), "Item", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // 3. 必须位于 Stash 背包区
+            object secObj = GameInspector.GetMember(cardObj, "Section");
+            if (secObj is EInventorySection sec)
+            {
+                return sec == EInventorySection.Stash;
+            }
+            return string.Equals(secObj?.ToString(), "Stash", StringComparison.OrdinalIgnoreCase);
         }
         catch
         {

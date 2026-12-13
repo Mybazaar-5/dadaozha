@@ -99,8 +99,8 @@ public sealed class PerformanceTunerPage : UserControl
         btnRestore.Click += (_, _) => RestorePureOfficialRequested?.Invoke();
 
         var header = new SectionHeaderBar(
-            "本体性能调优（安全可逆 · 原版零损坏）",
-            @"任何修改前均自动在 <游戏目录>\_BazaarHubBackups\original\ 建立首次原版只读备份，随时逐字节 100% 还原。",
+            "本体性能调优",
+            "修改前会自动备份原始文件，随时可一键还原为原版。",
             btnApplyCurrent,
             btnRestore);
         outer.Controls.Add(header, 0, 0);
@@ -197,7 +197,7 @@ public sealed class PerformanceTunerPage : UserControl
             HubIconKind.Sparkle,
             "均衡流畅预设",
             "推荐",
-            "启用 Native Gfx Jobs、2ms 增量 GC、冷启动加速、自动硬件 VSync 帧步调对齐与藏品懒加载，兼顾画质与稳定。",
+            "开启多线程渲染、内存回收优化、加快启动与按需加载，兼顾画质与流畅度。",
             HubTheme.Gold)
         {
             Dock = DockStyle.Fill,
@@ -211,9 +211,9 @@ public sealed class PerformanceTunerPage : UserControl
 
         _presetExtreme = new PresetOptionCard(
             HubIconKind.Tuning,
-            "极致低配 / 核显减负",
+            "低配 / 核显减负",
             "强力降载",
-            "开启无边框低延迟、DX11 渲染回退、高并发战斗特效降载与后台 15 FPS，大幅压降显卡与 CPU 压力。",
+            "开启无边框模式、DX11 渲染、精简战斗特效与后台降帧，适合低配电脑或核显。",
             HubTheme.StatusGreen)
         {
             Dock = DockStyle.Fill,
@@ -228,8 +228,8 @@ public sealed class PerformanceTunerPage : UserControl
         _presetPure = new PresetOptionCard(
             HubIconKind.Official,
             "纯净官方默认",
-            "零改动",
-            "关闭全部自定义性能调优项与额外启动参数，保持客户端原生默认行为（实际还原请点右上角红色按钮）。",
+            "原版",
+            "关闭全部性能优化开关，保持游戏默认设置。",
             HubTheme.StatusBlue)
         {
             Dock = DockStyle.Fill,
@@ -246,10 +246,10 @@ public sealed class PerformanceTunerPage : UserControl
         presetGrid.Controls.Add(_presetPure, 2, 0);
         stack.Controls.Add(presetGrid);
 
-        // ── 卡片 1：boot.config 底层引擎管线 ─────────────────────────────
+        // ── 卡片 1：渲染与内存优化 ───────────────────────────────────────
         (GoldCardPanel cardBoot, TableLayoutPanel bootBody) = CreateSectionCard(
-            "01 · TheBazaar_Data\\boot.config 底层引擎管线优化",
-            "启用 Unity 6 原生多线程渲染录制、收紧增量 GC 单帧时间片并增大原生内存块，渲染线程耗时降低 10%–20%。");
+            "01 · 启动渲染与内存优化",
+            "开启多线程渲染与平滑内存回收，减少大场面战斗时的掉帧与卡顿。");
 
         _chkBootConfig = new GoldToggleSwitch { Checked = true };
         _chkNativeGfxJobs = new GoldToggleSwitch { Checked = true };
@@ -264,32 +264,32 @@ public sealed class PerformanceTunerPage : UserControl
         _cmbJobWorkers.SelectedIndex = Math.Clamp(PerformanceTuningOptions.DefaultRecommendedJobWorkerCount() - 4, 0, 4);
 
         bootBody.Controls.Add(new SettingRowControl(
-            "启用 boot.config 底层优化总开关",
-            "自动完整保留原版前 6 行配置与 build-guid，仅追加安全调优参数。",
+            "启用渲染与内存优化",
+            "自动备份原版配置，仅追加安全的流畅度参数。",
             _chkBootConfig, showDivider: true, emphasizeTitle: true));
         bootBody.Controls.Add(new SettingRowControl(
-            "Native Gfx Jobs 多线程渲染录制",
-            "提升多核 CPU 渲染提交效率；若极少数老旧核显出现花屏可单独关闭。",
+            "多线程渲染",
+            "提升多核 CPU 流畅度；如老旧核显出现花屏可关闭。",
             _chkNativeGfxJobs));
         bootBody.Controls.Add(new SettingRowControl(
-            "增大原生主/临时内存分配块（16MB / 8MB）",
-            "减少大场面战斗频繁向系统申请小块原生内存造成的微卡顿。",
+            "增大内存缓存",
+            "减少大场面战斗时的微小卡顿。",
             _chkNativeMemAlloc));
         bootBody.Controls.Add(new SettingRowControl(
-            "增量 GC 单帧最大时间片",
-            "限制单帧垃圾回收耗时上限，平滑帧时间曲线。",
+            "单帧内存回收上限",
+            "限制每帧清理内存的时间，让帧率更平稳。",
             _cmbGcSlice));
         bootBody.Controls.Add(new SettingRowControl(
-            "Unity Job Worker 工作线程数",
-            $"当前主机检测到 {Environment.ProcessorCount} 逻辑核心，默认推荐 {PerformanceTuningOptions.DefaultRecommendedJobWorkerCount()} 线程。",
+            "渲染工作线程数",
+            $"检测到 {Environment.ProcessorCount} 核心，推荐 {PerformanceTuningOptions.DefaultRecommendedJobWorkerCount()} 线程。",
             _cmbJobWorkers, showDivider: false));
 
         stack.Controls.Add(cardBoot);
 
-        // ── 卡片 2：Unity 启动命令行参数 ─────────────────────────────────
+        // ── 卡片 2：游戏启动参数 ─────────────────────────────────────────
         (GoldCardPanel cardArgs, TableLayoutPanel argsBody) = CreateSectionCard(
-            "02 · Unity 启动命令行参数组合",
-            "-nolog 消除 Player.log 主线程同步刷盘卡顿，-gc-incremental 强制激活增量 GC，-high 提升进程调度优先级。");
+            "02 · 游戏启动参数",
+            "精简启动日志、启用平滑内存回收并提升进程优先级。");
 
         var argsChipsGrid = new TableLayoutPanel
         {
@@ -356,35 +356,35 @@ public sealed class PerformanceTunerPage : UserControl
         midSplit.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
 
         (GoldCardPanel cardAa, TableLayoutPanel aaBody) = CreateSectionCard(
-            "03 · Addressables 冷启动加速",
-            "关闭启动期远程 Catalog 超时探测与资源异常高频刷盘，冷启动进大厅缩短 1.5–4 秒。",
+            "03 · 加快启动速度",
+            "跳过启动时的多余联网检查，加快进入主大厅的速度。",
             bottomMargin: 0);
         cardAa.Margin = new Padding(0, 0, 6, 0);
         _chkAaSettings = new GoldToggleSwitch { Checked = true };
         aaBody.Controls.Add(new SettingRowControl(
-            "优化 StreamingAssets\\aa\\settings.json",
-            "m_DisableCatalogUpdateOnStart=true, m_LogResourceManagerExceptions=false",
+            "启用快速启动",
+            "关闭启动期远程更新探测与多余异常日志。",
             _chkAaSettings, showDivider: false, emphasizeTitle: true));
 
         (GoldCardPanel cardBep, TableLayoutPanel bepBody) = CreateSectionCard(
-            "04 · BepInEx 日志链路瘦身",
-            "关闭高开销控制台窗口与 Unity Debug.Log 反射转发，磁盘仅保留 Fatal/Error，显著降低 I/O。",
+            "04 · 精简插件日志",
+            "关闭后台控制台窗口并仅记录严重错误，减少磁盘读写。",
             bottomMargin: 0);
         cardBep.Margin = new Padding(6, 0, 0, 0);
         _chkBepLogging = new GoldToggleSwitch { Checked = true };
         bepBody.Controls.Add(new SettingRowControl(
-            "优化 BepInEx\\config\\BepInEx.cfg",
-            "生产游玩模式精简日志，排错时可随时一键还原完整日志。",
+            "精简插件运行日志",
+            "日常游玩建议开启，排查问题时可一键还原。",
             _chkBepLogging, showDivider: false, emphasizeTitle: true));
 
         midSplit.Controls.Add(cardAa, 0, 0);
         midSplit.Controls.Add(cardBep, 1, 0);
         stack.Controls.Add(midSplit);
 
-        // ── 卡片 5：BazaarLauncher 运行时性能配置 ────────────────────────
+        // ── 卡片 5：游戏内帧率与画面优化 ──────────────────────────────────
         (GoldCardPanel cardLauncher, TableLayoutPanel launcherBody) = CreateSectionCard(
-            "05 · BazaarLauncher 游戏内运行时性能配置（[Performance]）",
-            "前台稳帧省电、切后台自动降频释放 GPU、按需懒加载 396 套 3D 藏品及高倍速战斗特效降载。");
+            "05 · 游戏内帧率与画面优化",
+            "限制前后台帧率省电降温，按需加载藏品并精简后期密集特效。");
 
         _chkLauncherPerf = new GoldToggleSwitch { Checked = true };
         _cmbForegroundFps = new GoldComboBox { Width = 248, Height = 30 };
@@ -399,24 +399,24 @@ public sealed class PerformanceTunerPage : UserControl
         _chkReduceVfx = new GoldToggleSwitch { Checked = false };
 
         launcherBody.Controls.Add(new SettingRowControl(
-            "同步写入 local.thebazaar.bazaarlauncher.cfg 的 [Performance] 段",
-            "开启后上述游戏内帧率与渲染策略将在启动时实时生效。",
+            "启用游戏内帧率与渲染优化",
+            "开启后以下设置在进入游戏时自动生效。",
             _chkLauncherPerf, showDivider: true, emphasizeTitle: true));
         launcherBody.Controls.Add(new SettingRowControl(
-            "前台帧率上限（MaxForegroundFps）",
-            "根据显示器刷新率与显卡散热需求合理限帧，减少满载啸叫。",
+            "前台帧率上限",
+            "按显示器刷新率合理限帧，降低显卡负载。",
             _cmbForegroundFps));
         launcherBody.Controls.Add(new SettingRowControl(
-            "后台失焦自动降频（BackgroundFps）",
-            "切出游戏窗口时自动压低帧率，释放显卡与电量占用。",
+            "切到后台时降帧",
+            "切出游戏窗口时自动降低帧率，更省电。",
             _cmbBackgroundFps));
         launcherBody.Controls.Add(new SettingRowControl(
-            "藏品按需懒加载（LazyLoadCosmetics）",
-            "跳过未穿戴 3D 棋盘/英雄皮肤的全量预加载，降低内存与进局耗时。",
+            "按需加载皮肤与藏品",
+            "跳过未穿戴藏品的预加载，加快进局并省内存。",
             _chkLazyCosmetics));
         launcherBody.Controls.Add(new SettingRowControl(
-            "高并发战斗特效降载（ReduceHighConcurrencyVfx）",
-            "连发流派 / 高倍速大场面战斗中精简重叠粒子，大幅减少瞬间掉帧。",
+            "精简后期密集特效",
+            "高倍速或连发流派战斗时减少重叠粒子，防止掉帧。",
             _chkReduceVfx, showDivider: false));
 
         stack.Controls.Add(cardLauncher);
@@ -543,7 +543,7 @@ public sealed class PerformanceTunerPage : UserControl
         {
             _backupBannerCard.AccentBarColor = HubTheme.StatusYellow;
             _pillBackupState.SetState(PillTone.Amber, "等待定位目录", showDot: false, icon: HubIconKind.Warning);
-            _lblBackupStatus.Text = "请先在「快速启动与选服」定位有效的游戏目录，再执行性能调优或一键还原。";
+            _lblBackupStatus.Text = "请先在「启动与换服」定位有效的游戏目录，再执行性能调优或一键还原。";
             _lblBackupStatus.ForeColor = HubTheme.StatusYellow;
             return;
         }
@@ -553,14 +553,14 @@ public sealed class PerformanceTunerPage : UserControl
         {
             _backupBannerCard.AccentBarColor = HubTheme.StatusBlue;
             _pillBackupState.SetState(PillTone.Blue, "原版未改动", showDot: false, icon: HubIconKind.Shield);
-            _lblBackupStatus.Text = @"尚未修改任何原版文件；首次应用优化将自动建立只读基线备份于 _BazaarHubBackups\original\。";
+            _lblBackupStatus.Text = "尚未修改原版文件，首次应用优化时会自动备份。";
             _lblBackupStatus.ForeColor = HubTheme.TextSecondary;
         }
         else
         {
             _backupBannerCard.AccentBarColor = HubTheme.StatusGreen;
-            _pillBackupState.SetState(PillTone.Green, $"已保护 {count} 份原版基线", showDot: false, icon: HubIconKind.Shield);
-            _lblBackupStatus.Text = @"所有首次原版文件均已安全归档至 _BazaarHubBackups\original\，点击右上角红色按钮可随时逐字节还原。";
+            _pillBackupState.SetState(PillTone.Green, $"已备份 {count} 份原版文件", showDot: false, icon: HubIconKind.Shield);
+            _lblBackupStatus.Text = "原版文件已备份，点击右上角按钮可随时还原。";
             _lblBackupStatus.ForeColor = HubTheme.StatusGreen;
         }
     }

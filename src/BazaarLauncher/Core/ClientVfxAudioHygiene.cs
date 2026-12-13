@@ -27,8 +27,17 @@ internal static class ClientVfxAudioHygiene
     private static FieldInfo _cardVfxCtsField;
     private static FieldInfo _cardVfxLoadingTasksField;
     private static FieldInfo _cardVfxLoadedPsField;
+    private static FieldInfo _cardVfxTieredGroupsField;
+    private static FieldInfo _cardVfxUpgradeGroupField;
+    private static FieldInfo _cardVfxVfxRootField;
+    private static FieldInfo _cardVfxAltVfxRootField;
     private static MethodInfo _cardVfxStopAllMethod;
     private static MethodInfo _cardVfxStopVfxMethod;
+    private static MethodInfo _cardVfxDelayAndPoolMethod;
+    private static PropertyInfo _vfxGroupNameFieldProp;
+    private static FieldInfo _vfxGroupNameField;
+    private static FieldInfo _tieredGroupAssetsField;
+    private static PropertyInfo _vfxAssetIdProp;
     private static MethodInfo _itemVfxDisableAllMethod;
     private static FieldInfo _vfxMgrEmittersField;
     private static FieldInfo _vfxMgrDirectorsField;
@@ -63,8 +72,14 @@ internal static class ClientVfxAudioHygiene
     private static FieldInfo _abilityVfxEmitterField;
     private static FieldInfo _abilityVfxProjectileField;
     private static FieldInfo _abilityVfxDirectorField;
+    private static PropertyInfo _abilityVfxDataProp;
+    private static FieldInfo _abilityVfxProjectileLandedField;
+    private static FieldInfo _abilityVfxDirectorFinishedField;
     private static Type _pooledScrollRectBaseType;
+    private static FieldInfo _pooledScrollDataProviderField;
     private static MethodInfo _pooledScrollHandleNavMethod;
+    private static MethodInfo _pooledScrollTotalElementsGetter;
+    private static MethodInfo _pooledScrollUpdateActiveMethod;
     private static PropertyInfo _playableDirectorTimeProp;
     private static MethodInfo _playableDirectorStopMethod;
     private static MethodInfo _playableDirectorEvaluateMethod;
@@ -78,6 +93,7 @@ internal static class ClientVfxAudioHygiene
     private static FieldInfo _injectedPickerDirectorField;
     // BUG-FH3L：Projectile 脏 IsAnimating / 失活弹体导致 ShootProjectile 10s 硬超时与 CombatState.OnExit 沙暴清理
     private static Type _projectileType;
+    private static FieldInfo _projEmitterField;
     private static FieldInfo _projIsAnimatingField;
     private static FieldInfo _projTravelTimeField;
     private static FieldInfo _projOnImpactField;
@@ -88,6 +104,7 @@ internal static class ClientVfxAudioHygiene
     private static MethodInfo _combatStateOnExitMethod;
     private static int _projPlayTimeoutGuardedCount;
     private static int _cardVfxNullStopGuardedCount;
+    private static int _pooledScrollNullProviderGuardedCount;
 
     // #2651-B：L2 深度无缝重进人物头像下方经验条防隐形根钩子与幂等对账句柄
     private static Type _boardUiCtrlType;
@@ -132,8 +149,25 @@ internal static class ClientVfxAudioHygiene
                 _cardVfxCtsField = _cardVfxType.GetField("_ctsPS", anyInst);
                 _cardVfxLoadingTasksField = _cardVfxType.GetField("loadingTasks", anyInst);
                 _cardVfxLoadedPsField = _cardVfxType.GetField("loadedParticleSys", anyInst);
+                _cardVfxTieredGroupsField = _cardVfxType.GetField("tieredVFXAssetGroups", anyInst);
+                _cardVfxUpgradeGroupField = _cardVfxType.GetField("UpgradeVFXAssets", anyInst);
+                _cardVfxVfxRootField = _cardVfxType.GetField("VFXRoot", anyInst);
+                _cardVfxAltVfxRootField = _cardVfxType.GetField("AlternateVFXRoot", anyInst);
                 _cardVfxStopAllMethod = _cardVfxType.GetMethod("StopAllVFXAssets", anyInst, null, Type.EmptyTypes, null);
                 _cardVfxStopVfxMethod = _cardVfxType.GetMethod("StopVFX", anyInst, null, new[] { typeof(ParticleSystem) }, null);
+                _cardVfxDelayAndPoolMethod = _cardVfxType.GetMethod("DelayAndPoolVFX", anyInst, null, new[] { typeof(string), typeof(TimeSpan) }, null);
+                var tieredGroupType = _cardVfxUpgradeGroupField?.FieldType;
+                if (tieredGroupType != null)
+                {
+                    _vfxGroupNameField = tieredGroupType.GetField("Name", anyInst | BindingFlags.FlattenHierarchy);
+                    _vfxGroupNameFieldProp = tieredGroupType.GetProperty("Name", anyInst | BindingFlags.FlattenHierarchy);
+                    _tieredGroupAssetsField = tieredGroupType.GetField("VFXAssets", anyInst);
+                    var elemType = _tieredGroupAssetsField?.FieldType?.GetElementType();
+                    if (elemType != null)
+                    {
+                        _vfxAssetIdProp = elemType.GetProperty("ID", anyInst | BindingFlags.FlattenHierarchy);
+                    }
+                }
             }
         }
         if (_itemVfxType == null)
@@ -209,20 +243,36 @@ internal static class ClientVfxAudioHygiene
                 _abilityVfxEmitterField = _abilityVfxType.GetField("emitter", anyInst);
                 _abilityVfxProjectileField = _abilityVfxType.GetField("projectile", anyInst);
                 _abilityVfxDirectorField = _abilityVfxType.GetField("playableDirector", anyInst);
+                _abilityVfxDataProp = _abilityVfxType.GetProperty("data", anyInst);
+                _abilityVfxProjectileLandedField = _abilityVfxType.GetField("projectileLanded", anyInst);
+                _abilityVfxDirectorFinishedField = _abilityVfxType.GetField("directorFinished", anyInst);
             }
         }
         if (_pooledScrollRectBaseType == null)
         {
             _pooledScrollRectBaseType = GameInspector.FindTypeSafe("TheBazaar.UI.PooledScrollRectBase", "PooledScrollRectBase");
             var pooledElemType = GameInspector.FindTypeSafe("TheBazaar.UI.PooledUIElement", "PooledUIElement");
-            if (_pooledScrollRectBaseType != null && pooledElemType != null)
+            if (_pooledScrollRectBaseType != null)
             {
-                _pooledScrollHandleNavMethod = _pooledScrollRectBaseType.GetMethod(
-                    "HandleNavigation",
+                _pooledScrollDataProviderField = _pooledScrollRectBaseType.GetField("DataProvider", anyInst);
+                _pooledScrollTotalElementsGetter = _pooledScrollRectBaseType
+                    .GetProperty("TotalElementsCount", anyInst | BindingFlags.DeclaredOnly)
+                    ?.GetGetMethod(nonPublic: true);
+                _pooledScrollUpdateActiveMethod = _pooledScrollRectBaseType.GetMethod(
+                    "UpdateActiveElements",
                     anyInst | BindingFlags.DeclaredOnly,
                     null,
-                    new[] { typeof(int), pooledElemType },
+                    Type.EmptyTypes,
                     null);
+                if (pooledElemType != null)
+                {
+                    _pooledScrollHandleNavMethod = _pooledScrollRectBaseType.GetMethod(
+                        "HandleNavigation",
+                        anyInst | BindingFlags.DeclaredOnly,
+                        null,
+                        new[] { typeof(int), pooledElemType },
+                        null);
+                }
             }
         }
         if (_sandstormType == null)
@@ -273,6 +323,7 @@ internal static class ClientVfxAudioHygiene
             _projectileType = GameInspector.FindTypeSafe("Projectile", "TheBazaar.Projectile");
             if (_projectileType != null)
             {
+                _projEmitterField = _projectileType.GetField("emitter", anyInst);
                 _projIsAnimatingField = _projectileType.GetField("<IsAnimating>k__BackingField", anyInst);
                 _projTravelTimeField = _projectileType.GetField("travelTime", anyInst);
                 _projOnImpactField = _projectileType.GetField("OnProjectileImpact", anyInst);
@@ -368,7 +419,8 @@ internal static class ClientVfxAudioHygiene
                 label: "Hygiene.B040.ItemVFXController.OnDestroy");
         }
 
-        // 2. 修复 CardVFXController.Cleanup 将未 StopEmittingAndClear 的粒子回池及未取消在途 _ctsPS 导致的叠糊
+        // 2. 修复 CardVFXController.Cleanup 将未 StopEmittingAndClear 的粒子回池及未取消在途 _ctsPS 导致的叠糊，
+        //    并补齐 B146：StopAllVFXAssets 漏清 tieredVFXAssetGroups（含 UpgradeVFXAssets）与 DelayAndPoolVFX 回池前漏停粒子
         var cardCleanup = _cardVfxType?.GetMethod("Cleanup", declaredInst, null, Type.EmptyTypes, null);
         if (cardCleanup != null)
         {
@@ -377,6 +429,22 @@ internal static class ClientVfxAudioHygiene
                 prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardVfxCleanupSanitizePrefix)),
                 optional: true,
                 label: "Hygiene.B040.CardVFXController.Cleanup");
+        }
+        if (_cardVfxStopAllMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _cardVfxStopAllMethod,
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardVfxStopAllAssetsPostfix)),
+                optional: true,
+                label: "Hygiene.B146.CardVFXController.StopAllVFXAssets");
+        }
+        if (_cardVfxDelayAndPoolMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _cardVfxDelayAndPoolMethod,
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardVfxDelayAndPoolPostfix)),
+                optional: true,
+                label: "Hygiene.B146.CardVFXController.DelayAndPoolVFX");
         }
 
         // 3. 修复 VFXManager.ClearEmitters / ClearPlayableDirectors 将未清空粒子回池
@@ -417,7 +485,7 @@ internal static class ClientVfxAudioHygiene
                 label: "Hygiene.B115.BazaarVFXManager.CombatPlaybackDone");
         }
 
-        // 3d. 诊断包 7 次 PooledScrollRectBase.HandleNavigation Transform child out of bounds 根治（原版基类漏校验 parent.childCount）
+        // 3d. 诊断包 7 次 PooledScrollRectBase.HandleNavigation 越界异常 + B145 PooledScrollRectBase.DataProvider 空引用根治
         if (_pooledScrollHandleNavMethod != null)
         {
             patcher.TryPatchMethod(
@@ -425,6 +493,22 @@ internal static class ClientVfxAudioHygiene
                 prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(PooledScrollHandleNavigationPrefix)),
                 optional: true,
                 label: "Hygiene.B115.PooledScrollRectBase.HandleNavigation");
+        }
+        if (_pooledScrollTotalElementsGetter != null)
+        {
+            patcher.TryPatchMethod(
+                _pooledScrollTotalElementsGetter,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(PooledScrollGetTotalElementsCountPrefix)),
+                optional: true,
+                label: "Hygiene.B145.PooledScrollRectBase.get_TotalElementsCount");
+        }
+        if (_pooledScrollUpdateActiveMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _pooledScrollUpdateActiveMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(PooledScrollUpdateActiveElementsPrefix)),
+                optional: true,
+                label: "Hygiene.B145.PooledScrollRectBase.UpdateActiveElements");
         }
 
         // 3e. BUG-FH3L：CardVFXController.StopVFX(null) 空引用护盾 + Projectile.Play 失活/脏 IsAnimating 10s 超时根治 + CombatState.OnExit 幂等沙暴清理
@@ -632,7 +716,9 @@ internal static class ClientVfxAudioHygiene
             EnsureMetadataBound();
             CancelAndReplaceOrDisposeCts(__instance, disposeOnly: true);
             ClearLoadingTasks(__instance);
+            StopAndDeactivateTieredVfxGroups(__instance, destroyGameObjects: true);
             StopAndClearLoadedParticles(__instance, destroyGameObjects: true);
+            StopAndDeactivateCardVfxRoots(__instance);
         }
         catch { }
     }
@@ -646,9 +732,74 @@ internal static class ClientVfxAudioHygiene
             // 控制器归池复用：必须取消旧 _ctsPS 阻断旧异步粒子落位，并换入全新 CTS 确保复用后仍可正常加载特效
             CancelAndReplaceOrDisposeCts(__instance, disposeOnly: false);
             ClearLoadingTasks(__instance);
+            StopAndDeactivateTieredVfxGroups(__instance, destroyGameObjects: false);
             StopAndClearLoadedParticles(__instance, destroyGameObjects: false);
+            StopAndDeactivateCardVfxRoots(__instance);
         }
         catch { }
+    }
+
+    private static void CardVfxStopAllAssetsPostfix(object __instance)
+    {
+        if (__instance == null) return;
+        try
+        {
+            EnsureMetadataBound();
+            StopAndDeactivateTieredVfxGroups(__instance, destroyGameObjects: false);
+        }
+        catch { }
+    }
+
+    private static void CardVfxDelayAndPoolPostfix(object __instance, string vfxId, ref Task __result)
+    {
+        if (__instance == null || string.IsNullOrEmpty(vfxId) || __result == null) return;
+        try
+        {
+            EnsureMetadataBound();
+            ParticleSystem trackedPs = null;
+            if (_cardVfxLoadedPsField?.GetValue(__instance) is IDictionary dict && dict.Contains(vfxId))
+            {
+                trackedPs = dict[vfxId] as ParticleSystem;
+            }
+            if (trackedPs == null) return;
+            __result = WrapDelayAndPoolVfxCleanupAsync(__result, __instance, vfxId, trackedPs);
+        }
+        catch { }
+    }
+
+    private static async Task WrapDelayAndPoolVfxCleanupAsync(Task inner, object cardVfx, string vfxId, ParticleSystem trackedPs)
+    {
+        try
+        {
+            await inner;
+        }
+        finally
+        {
+            try
+            {
+                if (trackedPs != null)
+                {
+                    bool stillOwnedSameInstance = false;
+                    if (cardVfx != null && (!(cardVfx is UnityEngine.Object cuo) || cuo != null)
+                        && _cardVfxLoadedPsField?.GetValue(cardVfx) is IDictionary dict
+                        && dict.Contains(vfxId))
+                    {
+                        stillOwnedSameInstance = ReferenceEquals(dict[vfxId], trackedPs);
+                    }
+                    // 正常到时被 TryRemove 回池，或所属控制器已销毁：强制 StopEmittingAndClear + SetActive(false)，杜绝升级粒子残留
+                    if (!stillOwnedSameInstance)
+                    {
+                        try { trackedPs.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
+                        try { trackedPs.Clear(true); } catch { }
+                        if (trackedPs.gameObject != null && trackedPs.gameObject.activeSelf)
+                        {
+                            try { trackedPs.gameObject.SetActive(false); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
     }
 
     private static void VfxManagerClearEmittersPrefix(object __instance)
@@ -682,18 +833,43 @@ internal static class ClientVfxAudioHygiene
         try
         {
             EnsureMetadataBound();
+            // 挂载 Emitter 的弹体由原版 Projectile.Play -> emitter.Emit(start, end) 异步驱动（不依赖 StartCoroutine，且 travelTime==0 合法），直接放行
+            var em = _projEmitterField?.GetValue(__instance);
+            if (em != null && (!(em is UnityEngine.Object euo) || euo != null))
+            {
+                return true;
+            }
+
             bool goActive = __instance.gameObject != null && __instance.gameObject.activeInHierarchy;
             float travelSec = (_projTravelTimeField?.GetValue(__instance) is float ft) ? ft : 0.25f;
             if (!goActive || travelSec <= 0.0001f)
             {
                 try { _projIsAnimatingField?.SetValue(__instance, false); } catch { }
-                try { _projInvokeImpactMethod?.Invoke(__instance, null); } catch { }
-                try { _projInvokeEndMethod?.Invoke(__instance, null); } catch { }
+                // B145 关键根治：严禁在 Projectile.Play Prefix 内同步触发 InvokeImpactEvent！
+                // 原版 AbilityVFX.Play() 在 L101 调 HandleProjectile -> projectile.Play() 后，才在 L108 赋值 projectileLanded = false；
+                // 若此处同步触发 OnProjectileImpact，会立即被 L108 覆盖回 false，致 GenerateSimpleProjectile(Experience) 死等 IsComplete()！
+                // 改为下一帧主线程派发，确保严格晚于 AbilityVFX.Play() L108 执行，100% 零丢经验/弹体回调。
+                var capturedProj = __instance;
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    if (capturedProj == null) return;
+                    try { _projInvokeImpactMethod?.Invoke(capturedProj, null); } catch { }
+                    try { _projInvokeEndMethod?.Invoke(capturedProj, null); } catch { }
+                    try
+                    {
+                        var avComp = _abilityVfxType != null ? capturedProj.GetComponent(_abilityVfxType) : null;
+                        if (avComp != null)
+                        {
+                            _abilityVfxProjectileLandedField?.SetValue(avComp, true);
+                        }
+                    }
+                    catch { }
+                });
                 int n = Interlocked.Increment(ref _projPlayTimeoutGuardedCount);
                 if (n <= 5 || n % 50 == 0)
                 {
                     BazaarLauncherPlugin.Log?.LogWarning(
-                        $"[ClientVfxAudioHygiene][BUG-FH3L] Projectile.Play 失活或 travelTime<=0，已即时补发 Impact/End 防 ShootProjectile 10s 超时 (active={goActive}, travel={travelSec:0.###}, count={n})");
+                        $"[ClientVfxAudioHygiene][BUG-FH3L][B145] Projectile.Play 失活或 travelTime<=0，已下一帧安全补发 Impact/End 防 Experience 丢回调与 ShootProjectile 10s 超时 (active={goActive}, travel={travelSec:0.###}, count={n})");
                 }
                 return false;
             }
@@ -714,6 +890,13 @@ internal static class ClientVfxAudioHygiene
         }
         catch { }
         return true;
+    }
+
+    private static void MarkAbilityVfxCompleteSafe(object abilityVfx)
+    {
+        if (abilityVfx == null || (abilityVfx is UnityEngine.Object uo && uo == null)) return;
+        try { _abilityVfxProjectileLandedField?.SetValue(abilityVfx, true); } catch { }
+        try { _abilityVfxDirectorFinishedField?.SetValue(abilityVfx, true); } catch { }
     }
 
     private static void CombatStateOnExitSandstormPostfix()
@@ -767,6 +950,27 @@ internal static class ClientVfxAudioHygiene
             }
         }
         catch { }
+    }
+
+    private static bool PooledScrollGetTotalElementsCountPrefix(object __instance, ref int __result)
+    {
+        if (__instance == null || _pooledScrollDataProviderField?.GetValue(__instance) == null)
+        {
+            __result = 0;
+            Interlocked.Increment(ref _pooledScrollNullProviderGuardedCount);
+            return false;
+        }
+        return true;
+    }
+
+    private static bool PooledScrollUpdateActiveElementsPrefix(object __instance)
+    {
+        if (__instance == null || _pooledScrollDataProviderField?.GetValue(__instance) == null)
+        {
+            Interlocked.Increment(ref _pooledScrollNullProviderGuardedCount);
+            return false;
+        }
+        return true;
     }
 
     private static bool PooledScrollHandleNavigationPrefix(ref int index, object newElement)
@@ -1298,11 +1502,24 @@ internal static class ClientVfxAudioHygiene
                             }
                             if (comp.gameObject.activeInHierarchy)
                             {
-                                if (_abilityVfxProjectileField?.GetValue(av) is MonoBehaviour projMb && projMb != null)
+                                var projMb = _abilityVfxProjectileField?.GetValue(av) as MonoBehaviour;
+                                // B145：非战斗简单弹体（如 ExperienceBarController.GenerateSimpleProjectile(Experience) / 金币 / 头像切换，
+                                // 其 AbilityVFX.data == null）若正正常飞行中，严禁在离战清扫中误杀回池导致 GenerateSimpleProjectile 丢回调卡死
+                                object combatData = _abilityVfxDataProp?.GetValue(av);
+                                bool isActiveNonCombatFlight = combatData == null
+                                    && projMb != null
+                                    && (_projIsAnimatingField?.GetValue(projMb) is bool isAnim && isAnim);
+                                if (isActiveNonCombatFlight)
+                                {
+                                    continue;
+                                }
+
+                                if (projMb != null)
                                 {
                                     // BUG-FH3L：停协程并归池前必须复位 Projectile.IsAnimating=false 并唤醒外部等待者，彻底消灭 ShootProjectile 10s 超时
                                     ResetProjectileAnimatingAndUnblockImpact(projMb, unblockNonAbilityWaiters: true);
                                 }
+                                MarkAbilityVfxCompleteSafe(av);
                                 StopAndClearAllVisualEffectsUnder(comp.gameObject, disableLineRenderers: true);
                                 var dirObj = _abilityVfxDirectorField?.GetValue(av);
                                 SanitizePlayableDirectorAndChildren(dirObj, disableLineRenderers: true);
@@ -1383,6 +1600,150 @@ internal static class ClientVfxAudioHygiene
         catch { }
     }
 
+    private static void StopAndDeactivateParticleSystem(ParticleSystem ps, bool destroyGameObjects)
+    {
+        if (ps == null) return;
+        try { ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
+        try { ps.Clear(true); } catch { }
+        if (ps.gameObject != null)
+        {
+            try { ps.gameObject.SetActive(false); } catch { }
+            if (destroyGameObjects)
+            {
+                try { UnityEngine.Object.Destroy(ps.gameObject); } catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// B146：遍历清理 <c>CardVFXController.tieredVFXAssetGroups</c>（含 <c>UpgradeVFXAssets</c> / <c>RevealVFXAssets</c>）
+    /// 在 <c>loadedParticleSys</c> 中的全部粒子实例，强制 <c>Stop(true, StopEmittingAndClear)</c> + <c>SetActive(false)</c>，
+    /// 彻底根治原版 <c>StopAllVFXAssets()</c> 漏清分级特效及被取消 5s <c>DelayAndPoolVFX</c> 导致的升级特效残留。
+    /// </summary>
+    private static void StopAndDeactivateTieredVfxGroups(object cardVfx, bool destroyGameObjects)
+    {
+        if (cardVfx == null) return;
+        try
+        {
+            if (_cardVfxLoadedPsField?.GetValue(cardVfx) is not IDictionary loadedDict || loadedDict.Count == 0)
+                return;
+
+            var groupPrefixes = new HashSet<string>(StringComparer.Ordinal);
+            var assetIds = new HashSet<string>(StringComparer.Ordinal);
+
+            void CollectGroup(object groupObj)
+            {
+                if (groupObj == null) return;
+                string grpName = _vfxGroupNameField?.GetValue(groupObj) as string
+                    ?? _vfxGroupNameFieldProp?.GetValue(groupObj) as string;
+                if (!string.IsNullOrEmpty(grpName))
+                {
+                    groupPrefixes.Add(grpName + "_");
+                }
+                if (_tieredGroupAssetsField?.GetValue(groupObj) is Array arr)
+                {
+                    for (int i = 0; i < arr.Length; i++)
+                    {
+                        var asset = arr.GetValue(i);
+                        if (asset == null) continue;
+                        string id = _vfxAssetIdProp?.GetValue(asset) as string;
+                        if (!string.IsNullOrEmpty(id))
+                        {
+                            assetIds.Add(id);
+                        }
+                    }
+                }
+            }
+
+            if (_cardVfxTieredGroupsField?.GetValue(cardVfx) is IDictionary tieredDict)
+            {
+                foreach (DictionaryEntry de in tieredDict)
+                {
+                    if (de.Key is string keyName && !string.IsNullOrEmpty(keyName))
+                    {
+                        groupPrefixes.Add(keyName + "_");
+                    }
+                    CollectGroup(de.Value);
+                }
+            }
+
+            var upgradeGroup = _cardVfxUpgradeGroupField?.GetValue(cardVfx);
+            if (upgradeGroup != null)
+            {
+                CollectGroup(upgradeGroup);
+            }
+
+            if (groupPrefixes.Count == 0 && assetIds.Count == 0)
+                return;
+
+            var matchedKeys = new List<object>();
+            var matchedPs = new List<ParticleSystem>();
+            foreach (DictionaryEntry de in loadedDict)
+            {
+                if (de.Value is not ParticleSystem ps || ps == null) continue;
+                string keyStr = de.Key as string ?? string.Empty;
+                bool matched = assetIds.Contains(keyStr);
+                if (!matched && !string.IsNullOrEmpty(keyStr))
+                {
+                    foreach (var prefix in groupPrefixes)
+                    {
+                        if (keyStr.StartsWith(prefix, StringComparison.Ordinal))
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (matched)
+                {
+                    matchedKeys.Add(de.Key);
+                    matchedPs.Add(ps);
+                }
+            }
+
+            for (int i = 0; i < matchedPs.Count; i++)
+            {
+                StopAndDeactivateParticleSystem(matchedPs[i], destroyGameObjects);
+            }
+            if (destroyGameObjects)
+            {
+                for (int i = 0; i < matchedKeys.Count; i++)
+                {
+                    try { loadedDict.Remove(matchedKeys[i]); } catch { }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void StopAndDeactivateCardVfxRoots(object cardVfx)
+    {
+        if (cardVfx == null) return;
+        void CleanRoot(Transform root)
+        {
+            if (root == null) return;
+            try
+            {
+                var children = root.GetComponentsInChildren<ParticleSystem>(includeInactive: true);
+                if (children == null) return;
+                for (int i = 0; i < children.Length; i++)
+                {
+                    var ps = children[i];
+                    if (ps == null) continue;
+                    try { ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
+                    try { ps.Clear(true); } catch { }
+                    if (ps.gameObject != null && !ReferenceEquals(ps.gameObject, root.gameObject) && ps.gameObject.activeSelf)
+                    {
+                        try { ps.gameObject.SetActive(false); } catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+        try { CleanRoot(_cardVfxVfxRootField?.GetValue(cardVfx) as Transform); } catch { }
+        try { CleanRoot(_cardVfxAltVfxRootField?.GetValue(cardVfx) as Transform); } catch { }
+    }
+
     private static void StopAndClearLoadedParticles(object cardVfx, bool destroyGameObjects)
     {
         if (_cardVfxLoadedPsField?.GetValue(cardVfx) is not IDictionary dict || dict.Count == 0)
@@ -1399,14 +1760,7 @@ internal static class ClientVfxAudioHygiene
 
         for (int i = 0; i < list.Count; i++)
         {
-            var ps = list[i];
-            if (ps == null) continue;
-            try { ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
-            if (destroyGameObjects && ps.gameObject != null)
-            {
-                try { ps.gameObject.SetActive(false); } catch { }
-                try { UnityEngine.Object.Destroy(ps.gameObject); } catch { }
-            }
+            StopAndDeactivateParticleSystem(list[i], destroyGameObjects);
         }
     }
 
@@ -1502,7 +1856,9 @@ internal static class ClientVfxAudioHygiene
                         }
                         CancelAndReplaceOrDisposeCts(comp, disposeOnly: false);
                         ClearLoadingTasks(comp);
+                        StopAndDeactivateTieredVfxGroups(comp, destroyGameObjects: true);
                         StopAndClearLoadedParticles(comp, destroyGameObjects: true);
+                        StopAndDeactivateCardVfxRoots(comp);
                     }
                 }
             }

@@ -1000,19 +1000,23 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         int income = Math.Max(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, 100));
         string hero = (run.Hero == EHero.Common ? EHero.Vanessa : run.Hero).ToString();
 
-        var ps = new PlayerState(playerId, displayName, hero, hpMax, prestige, gold, unlockedHandSlots: 10, initialIncome: income)
-        {
-            Day = (int)Math.Max(1, run.Day),
-            Hour = (int)Math.Max(1, run.Hour),
-            Level = Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
-            Wins = (int)run.Victories,
-            Losses = (int)run.Defeats,
-            MaxEnchantmentSlots = run.GetMaxEnchantmentSlots(),
-        };
-        // D2-P2-05：复用 RunState.ApplyLayeredPlayerStateTo 完整同步 Base/Hour/Day/Aura 玩家属性与 ExclusionSet
-        run.ApplyLayeredPlayerStateTo(ps);
-        ps.Hand.UnlockedMask = run.UnlockedSlots > 0 ? run.UnlockedSlots : 1023;
-        ps.Stash.UnlockedMask = 1023;
+        // D2-P2-05 & Layer 1 唯一工厂收口：统一灌注 MaxEnchantmentSlots、全分层属性与 ExclusionSet
+        var ps = PlayerStateFactory.CreateFromRun(
+            run: run,
+            playerId: playerId,
+            displayName: displayName,
+            heroOverride: hero,
+            initialHealthMax: hpMax,
+            initialPrestige: prestige,
+            initialGold: gold,
+            initialIncome: income,
+            dayOverride: (int)Math.Max(1, run.Day),
+            hourOverride: (int)Math.Max(1, run.Hour),
+            levelOverride: Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
+            copyExclusionSet: false,
+            applyLayeredPlayerState: true,
+            unlockedSlotsMask: (ushort)(run.UnlockedSlots > 0 ? run.UnlockedSlots : 1023),
+            stashUnlockedMask: 1023);
 
         foreach (var entry in run.Cards.Values
                      .Where(c => c.Owner == ECombatantId.Player)

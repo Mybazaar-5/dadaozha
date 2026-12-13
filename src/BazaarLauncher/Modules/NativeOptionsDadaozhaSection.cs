@@ -138,24 +138,26 @@ internal static class NativeOptionsDadaozhaSection
     {
         if (state == null || !state.Ok)
         {
-            return "共 1,241 张闪卡（默认关，保留原版开箱乐趣；关闭后无损恢复原始已开出记录）";
+            return "共 1,241 张闪卡";
         }
-        string modeHint = state.UnlockAllFoilCardSkins
-            ? (state.AutoEquipAllFoilSkins ? "已全解锁并自动装备" : "已临时全解锁，可手动或自动装备")
-            : "默认关闭，保留原版开箱收集";
-        return $"当前拥有 {state.OwnedFoilCardSkins} / {state.TotalFoilCardSkins} 张闪卡 · {modeHint}";
+        if (state.UnlockAllFoilCardSkins)
+        {
+            string modeHint = state.AutoEquipAllFoilSkins ? "已全解锁并自动装备" : "已全解锁";
+            return $"当前已拥有 {state.OwnedFoilCardSkins} / {state.TotalFoilCardSkins} 张闪卡 · {modeHint}";
+        }
+        return $"当前已拥有 {state.OwnedFoilCardSkins} / {state.TotalFoilCardSkins} 张闪卡";
     }
 
     internal static string FormatLocalRankSubtitle(LocalRankStateDto state)
     {
         if (state == null || !state.Ok)
         {
-            return "本地段位进度（标准/排位结算自动升降星；关闭仅隐藏展示不丢失累计进度）";
+            return "当前段位：读取中...";
         }
         string label = string.IsNullOrWhiteSpace(state.Label)
             ? $"段位 {state.Tier}-{state.Division} ({state.RankPoints}星)"
             : state.Label.Trim();
-        string vis = state.DisplayEnabled ? "展示中" : "已隐藏（后台继续累计）";
+        string vis = state.DisplayEnabled ? "展示中" : "已隐藏";
         return $"当前段位：{label} · {vis}";
     }
 
@@ -1242,7 +1244,7 @@ internal static class NativeOptionsDadaozhaSection
                 // 顶部主标题（1:1 克隆原版大节标题，100% 透明底）
                 CreateSectionHeader(root, NavTabDisplayTitle, isMainTitle: true);
                 CreateHintText(root, "DadaozhaHeaderSub",
-                    "所有偏好实时保存热生效（与安卓端同构 4 分组） · 模式切换 / 沙盒 / Mod / 社交请按 F8 打开",
+                    "设置自动保存 · 玩法模式 / 沙盒 / Mod 请按 F8",
                     ColNativeHintMuted);
 
                 BuildGroup1GraphicsAndPerf(root);
@@ -1276,8 +1278,8 @@ internal static class NativeOptionsDadaozhaSection
         {
             Transform grp = CreateTransparentGroup(parent, "Group_GraphicsPerf", UnifiedGroupTitles[0], withTopDivider: true);
 
-            // 帧率优先（关闭原版动态降帧）
-            AddToggle(grp, "帧率优先（关闭原版动态降帧，防止误锁 30 FPS）",
+            // 帧率优先
+            AddToggle(grp, "帧率优先（防止自动降帧）",
                 () => BazaarLauncherPlugin.FrameRatePriority?.Value ?? true,
                 val =>
                 {
@@ -1300,7 +1302,7 @@ internal static class NativeOptionsDadaozhaSection
                 (144, "144 FPS"),
                 (240, "240 FPS"),
             };
-            AddDropdown(grp, "FpsLockDropdown", "独立锁帧", fpsOpts,
+            AddDropdown(grp, "FpsLockDropdown", "帧率上限", fpsOpts,
                 () => FrameRateGuard.GetConfiguredMaxForegroundFps(),
                 fps =>
                 {
@@ -1308,8 +1310,8 @@ internal static class NativeOptionsDadaozhaSection
                     RefreshLocalControls();
                 });
 
-            // 底层引擎简明开关
-            AddToggle(grp, "跳过全屏弹窗高斯模糊（大幅降低核显 / 笔记本 GPU 占用）",
+            // 画面与性能开关
+            AddToggle(grp, "关闭弹窗背景模糊",
                 () => PerfOptimizerModule.OptBlurDownsampleOrSkip,
                 val =>
                 {
@@ -1318,7 +1320,7 @@ internal static class NativeOptionsDadaozhaSection
                     PerfOptimizerModule.Instance?.SaveConfigToStore();
                 });
 
-            AddToggle(grp, "战斗高并发特效与飘字安全节流（防止后期连发流掉帧）",
+            AddToggle(grp, "战斗特效节流（减少后期掉帧）",
                 () => PerfOptimizerModule.OptVfxThrottle,
                 val =>
                 {
@@ -1326,7 +1328,7 @@ internal static class NativeOptionsDadaozhaSection
                     PerfOptimizerModule.Instance?.SaveConfigToStore();
                 });
 
-            AddToggle(grp, "左上角显示轻量实时性能角标 HUD（FPS / 帧时间）",
+            AddToggle(grp, "显示帧率与延迟（FPS / Ping）",
                 () => PerfOptimizerModule.ShowPerfHudOverlay,
                 val =>
                 {
@@ -1334,36 +1336,36 @@ internal static class NativeOptionsDadaozhaSection
                     PerfOptimizerModule.Instance?.SaveConfigToStore();
                 });
 
-            // 高级底层性能项按钮行（1:1 原版动作按钮）
+            // 高级性能选项按钮行（1:1 原版动作按钮）
             Transform advRow = CreateTransparentActionRow(grp, "AdvPerfHeaderRow");
-            _advancedPerfToggleBtn = CreateNativeButton(advRow, "BtnToggleAdvPerf", "[+] 展开高级底层引擎性能项（默认已最优）", () =>
+            _advancedPerfToggleBtn = CreateNativeButton(advRow, "BtnToggleAdvPerf", "[+] 高级性能选项", () =>
             {
                 _advancedPerfExpanded = !_advancedPerfExpanded;
                 if (_advancedPerfBody != null) _advancedPerfBody.SetActive(_advancedPerfExpanded);
                 if (_advancedPerfToggleBtn?.Label != null)
                 {
                     _advancedPerfToggleBtn.Label.text = _advancedPerfExpanded
-                        ? "[-] 收起高级底层引擎性能项"
-                        : "[+] 展开高级底层引擎性能项（默认已最优）";
+                        ? "[-] 收起高级性能选项"
+                        : "[+] 高级性能选项";
                 }
                 RebuildSectionLayout();
             }, flexW: 1.55f);
 
-            CreateNativeButton(advRow, "BtnGentleGc", "温和回收内存", () =>
+            CreateNativeButton(advRow, "BtnGentleGc", "清理内存", () =>
             {
                 PerfOptimizerModule.Instance?.TriggerManualGentleCleanup();
-                CustomGameplayUI.Instance?.ShowToastBanner("已触发非战斗安全增量 GC 与冷纹理回收");
+                CustomGameplayUI.Instance?.ShowToastBanner("已清理缓存内存");
             }, flexW: 0.95f);
 
-            // 折叠的高级底层性能区（透明缩进容器，无实心底色）
+            // 折叠的高级性能区（透明缩进容器，无实心底色）
             _advancedPerfBody = CreateTransparentVerticalContainer(grp, "AdvPerfBody", padLeft: 32, padTop: 8, padBottom: 8, spacing: 14f);
             (string Id, string Label)[] presets =
             {
                 ("Balanced", "均衡流畅 (推荐)"),
-                ("UltraLow", "极致低配省显存"),
+                ("UltraLow", "低配省显存"),
                 ("Official", "原版默认"),
             };
-            AddDropdown(_advancedPerfBody.transform, "PerfPresetDropdown", "性能档位预设", presets,
+            AddDropdown(_advancedPerfBody.transform, "PerfPresetDropdown", "性能档位", presets,
                 () => PerfOptimizerModule.ActiveProfileName ?? "Balanced",
                 id =>
                 {
@@ -1372,7 +1374,7 @@ internal static class NativeOptionsDadaozhaSection
                 },
                 StringComparer.OrdinalIgnoreCase);
 
-            AddPerfOptToggle(_advancedPerfBody.transform, "自动对齐显示器刷新率与硬件 VSync",
+            AddPerfOptToggle(_advancedPerfBody.transform, "跟随显示器刷新率",
                 () => BazaarLauncherPlugin.AlignFramePacingToDisplay?.Value ?? true,
                 v =>
                 {
@@ -1383,11 +1385,11 @@ internal static class NativeOptionsDadaozhaSection
                     }
                     FrameRateGuard.EnforceNow(forceApplyForeground: true);
                 });
-            AddPerfOptToggle(_advancedPerfBody.transform, "高倍速战斗读条丝滑插值", () => PerfOptimizerModule.OptCombatHighSpeedSmooth, v => PerfOptimizerModule.OptCombatHighSpeedSmooth = v);
-            AddPerfOptToggle(_advancedPerfBody.transform, "AssetLoader 缓存与切场景冷资产释放", () => PerfOptimizerModule.OptAssetLoaderCacheAndLru, v => PerfOptimizerModule.OptAssetLoaderCacheAndLru = v);
-            AddPerfOptToggle(_advancedPerfBody.transform, "Tooltip 同帧布局合并节流", () => PerfOptimizerModule.OptTooltipLayoutThrottle, v => PerfOptimizerModule.OptTooltipLayoutThrottle = v);
-            AddPerfOptToggle(_advancedPerfBody.transform, "拖拽悬停去重与补间守卫", () => PerfOptimizerModule.OptDragHoverGuard, v => PerfOptimizerModule.OptDragHoverGuard = v);
-            AddPerfOptToggle(_advancedPerfBody.transform, "战斗 1.5ms 增量 GC 护航", () => PerfOptimizerModule.OptSceneIncrementalGc, v =>
+            AddPerfOptToggle(_advancedPerfBody.transform, "高倍速战斗画面平滑", () => PerfOptimizerModule.OptCombatHighSpeedSmooth, v => PerfOptimizerModule.OptCombatHighSpeedSmooth = v);
+            AddPerfOptToggle(_advancedPerfBody.transform, "切换场景自动释放多余缓存", () => PerfOptimizerModule.OptAssetLoaderCacheAndLru, v => PerfOptimizerModule.OptAssetLoaderCacheAndLru = v);
+            AddPerfOptToggle(_advancedPerfBody.transform, "卡牌详情排版优化", () => PerfOptimizerModule.OptTooltipLayoutThrottle, v => PerfOptimizerModule.OptTooltipLayoutThrottle = v);
+            AddPerfOptToggle(_advancedPerfBody.transform, "卡牌拖拽流畅优化", () => PerfOptimizerModule.OptDragHoverGuard, v => PerfOptimizerModule.OptDragHoverGuard = v);
+            AddPerfOptToggle(_advancedPerfBody.transform, "减少战斗中内存回收卡顿", () => PerfOptimizerModule.OptSceneIncrementalGc, v =>
             {
                 PerfOptimizerModule.OptSceneIncrementalGc = v;
                 PerfOptimizerModule.OptMuteVerboseAppLogger = v;
@@ -1440,13 +1442,13 @@ internal static class NativeOptionsDadaozhaSection
                     RefreshLocalControls();
                 });
 
-            AddQoLToggle(grp, "PvE 战后自动跳过（主动点回放/战后详情立即取消）", () => BazaarLauncherPlugin.AutoSkipPvePostCombat);
-            AddQoLToggle(grp, "屏蔽闲置语音（拦截英雄与商人发呆闲聊播报）", () => BazaarLauncherPlugin.MuteIdleVoice);
-            AddQoLToggle(grp, "去十天票白闪（跳过微缩世界跃迁刺眼白闪）", () => BazaarLauncherPlugin.SkipTinyWorldFlash);
-            AddQoLToggle(grp, "跳 PvP VS 过场动画（极速进入战斗）", () => BazaarLauncherPlugin.SkipPvpVsIntro);
-            AddQoLToggle(grp, "去发牌揭幕特效（棋盘卡牌即刻清晰可见）", () => BazaarLauncherPlugin.SkipBoardRevealEffect);
-            AddQoLToggle(grp, "极速开箱开关（8× 快进、自动拉杆与一键十连/全开汇总）", () => BazaarLauncherPlugin.FastChestOpening);
-            AddQoLToggle(grp, "主大厅随机英雄右键排除（同步服务端排除名单）", () => BazaarLauncherPlugin.HeroRandomExclude);
+            AddQoLToggle(grp, "打野战后自动跳过", () => BazaarLauncherPlugin.AutoSkipPvePostCombat);
+            AddQoLToggle(grp, "关闭英雄与商人闲聊语音", () => BazaarLauncherPlugin.MuteIdleVoice);
+            AddQoLToggle(grp, "关闭十天票过渡白闪", () => BazaarLauncherPlugin.SkipTinyWorldFlash);
+            AddQoLToggle(grp, "跳过 PvP 开战过场动画", () => BazaarLauncherPlugin.SkipPvpVsIntro);
+            AddQoLToggle(grp, "跳过发牌揭幕特效", () => BazaarLauncherPlugin.SkipBoardRevealEffect);
+            AddQoLToggle(grp, "极速开箱（快进与一键全开）", () => BazaarLauncherPlugin.FastChestOpening);
+            AddQoLToggle(grp, "主大厅右键排除随机英雄", () => BazaarLauncherPlugin.HeroRandomExclude);
         }
 
         // ── 分组 3：预览与军师 ────────────────────────────────────────────────
@@ -1456,30 +1458,30 @@ internal static class NativeOptionsDadaozhaSection
             Transform grp = CreateTransparentGroup(parent, "Group_PreviewAdvisor", UnifiedGroupTitles[2], withTopDivider: true);
 
             // 优化简体中文翻译
-            AddToggle(grp, "优化简体中文翻译（启用四层全链路汉化词典覆盖）",
+            AddToggle(grp, "优化简体中文翻译",
                 IsL10nOverlayEnabled,
                 val =>
                 {
                     BazaarLauncherPlugin.Host?.SetModuleEnabled("bazaar.l10n.overlay", val);
-                    CustomGameplayUI.Instance?.ShowToastBanner(val ? "已启用优化简体中文翻译" : "已关闭优化简体中文翻译（恢复原版词典）");
+                    CustomGameplayUI.Instance?.ShowToastBanner(val ? "已启用优化简体中文翻译" : "已关闭优化简体中文翻译");
                 });
 
-            // 军师 HUD 总开关 + 6 项分开关
-            AddAdvisorToggle(grp, "军师 HUD 总开关（总控下方全部局内军师组件）", () => BazaarLauncherPlugin.AdvisorHudEnabled);
-            AddAdvisorToggle(grp, "野怪微胶囊（极简单行胜率 + 打野任务完成 ⭐ 徽记，悬停/点击展开详版）", () => BazaarLauncherPlugin.AdvisorShowMonsterWinRate);
-            AddAdvisorToggle(grp, "背包胶囊（关闭背包时实时提示装配线 / 变值货币 / 待上场卡）", () => BazaarLauncherPlugin.AdvisorShowStashDigest);
-            AddAdvisorToggle(grp, "曲线面板（左侧暗金伤害/防御曲线与斩杀线）", () => BazaarLauncherPlugin.AdvisorShowCurvePanel);
-            AddAdvisorToggle(grp, "悬停候选紫红预览曲线（对比商店/附魔/技能提升差值）", () => BazaarLauncherPlugin.AdvisorShowHoverPreviewCurve);
-            AddToggle(grp, "计时控速（右下角战斗计时器、暂停与 0.5×–5× 倍速栏）",
+            // 军师助手总开关 + 6 项分开关
+            AddAdvisorToggle(grp, "开启局内军师助手", () => BazaarLauncherPlugin.AdvisorHudEnabled);
+            AddAdvisorToggle(grp, "显示野怪胜率与任务提示", () => BazaarLauncherPlugin.AdvisorShowMonsterWinRate);
+            AddAdvisorToggle(grp, "显示背包物品提醒", () => BazaarLauncherPlugin.AdvisorShowStashDigest);
+            AddAdvisorToggle(grp, "显示伤害与防御曲线", () => BazaarLauncherPlugin.AdvisorShowCurvePanel);
+            AddAdvisorToggle(grp, "悬停预览购买提升", () => BazaarLauncherPlugin.AdvisorShowHoverPreviewCurve);
+            AddToggle(grp, "右下角战斗计时与倍速栏",
                 CombatAdvisorHudModule.GetCombatControlPanelEnabled,
                 CombatAdvisorHudModule.SetCombatControlPanelEnabled);
-            AddAdvisorToggle(grp, "Tooltip 触发链（卡牌详情尾部显示实战触发次数与主要联动）", () => BazaarLauncherPlugin.AdvisorShowTooltipTriggerChain);
+            AddAdvisorToggle(grp, "卡牌详情显示触发统计", () => BazaarLauncherPlugin.AdvisorShowTooltipTriggerChain);
 
             Transform resetRow = CreateTransparentActionRow(grp, "AdvisorResetRow");
-            CreateNativeButton(resetRow, "BtnResetHudPos", "一键重置 HUD 拖拽位置", () =>
+            CreateNativeButton(resetRow, "BtnResetHudPos", "重置浮窗位置", () =>
             {
                 CombatAdvisorHudModule.ResetAllHudPositions();
-                CustomGameplayUI.Instance?.ShowToastBanner("已重置全部军师 HUD 拖拽位置至默认安全区");
+                CustomGameplayUI.Instance?.ShowToastBanner("已重置浮窗位置");
             }, flexW: 1f);
         }
 
@@ -1490,37 +1492,37 @@ internal static class NativeOptionsDadaozhaSection
             Transform grp = CreateTransparentGroup(parent, "Group_CollectionDisplay", UnifiedGroupTitles[3], withTopDivider: true);
 
             _togUnlockAllFoil = CreateNativeToggle(grp, "TogUnlockAllFoil",
-                "一键解锁全闪卡（1,241 张，默认关）",
+                "解锁全部闪卡",
                 false,
                 OnUnlockAllFoilToggled);
 
             _togAutoEquipFoil = CreateNativeToggle(grp, "TogAutoEquipFoil",
-                "一键自动装备全闪卡（自动穿戴全部已解锁闪卡，保留单卡手选优先）",
+                "自动装备已解锁闪卡",
                 false,
                 OnAutoEquipFoilToggled);
 
             _lblFoilStatus = CreateHintText(grp, "FoilStatus", FormatFoilSkinsSubtitle(null), ColNativeHintMuted);
 
             _togLocalRankDisplay = CreateNativeToggle(grp, "TogLocalRankDisplay",
-                "本地段位展示（标准/排位结算自动升降星，关闭仅隐藏不丢进度）",
+                "显示本地段位",
                 true,
                 OnLocalRankDisplayToggled);
 
             _lblLocalRankStatus = CreateHintText(grp, "LocalRankStatus", FormatLocalRankSubtitle(null), ColNativeHintMuted);
         }
 
-        // ── 黑匣子诊断（纯事件驱动，复用 PcDiagnosticsBundler） ──────────────
+        // ── 问题反馈（纯事件驱动，复用 PcDiagnosticsBundler） ──────────────
 
         private void BuildQuickDiagnosticsFooter(Transform parent)
         {
-            Transform grp = CreateTransparentGroup(parent, "Group_QuickDiagnostics", "黑匣子诊断", withTopDivider: true);
+            Transform grp = CreateTransparentGroup(parent, "Group_QuickDiagnostics", "问题反馈", withTopDivider: true);
 
             Transform btnRow = CreateTransparentActionRow(grp, "QuickDiagRow");
-            _btnUploadDiag = CreateNativeButton(btnRow, "BtnNativeUploadDiag", "一键上报云端（生成 BUG 单号）", OnUploadDiagnosticsClicked, flexW: 1.35f);
-            _btnExportDiag = CreateNativeButton(btnRow, "BtnNativeExportDiag", "导出诊断包到本地", OnExportDiagnosticsClicked, flexW: 1f);
+            _btnUploadDiag = CreateNativeButton(btnRow, "BtnNativeUploadDiag", "上传问题日志", OnUploadDiagnosticsClicked, flexW: 1.35f);
+            _btnExportDiag = CreateNativeButton(btnRow, "BtnNativeExportDiag", "导出本地日志", OnExportDiagnosticsClicked, flexW: 1f);
 
             _lblDiagStatus = CreateHintText(grp, "QuickDiagStatus",
-                "遇到异常/卡顿可在此一键打包脱敏黑匣子（自动含 GPU/Unity 异常环、BepInEx 报错、飞行环与近 20 盘实战快照，不含密码与 Token）。",
+                "遇到卡顿或异常时，可一键上传日志方便排查（不含个人隐私）。",
                 ColNativeHintMuted);
         }
 
@@ -2518,7 +2520,7 @@ internal static class NativeOptionsDadaozhaSection
         private void OnUploadDiagnosticsClicked()
         {
             if (_diagBusy) return;
-            SetQuickDiagBusy(true, "正在采集脱敏黑匣子并上报云端，请稍候...", ColNativeGroupGold);
+            SetQuickDiagBusy(true, "正在上传问题日志，请稍候...", ColNativeGroupGold);
             PcDiagnosticsBundler.UploadBundleReportAsync((ok, msg) =>
             {
                 if (this == null || gameObject == null) return;
@@ -2530,12 +2532,12 @@ internal static class NativeOptionsDadaozhaSection
         private void OnExportDiagnosticsClicked()
         {
             if (_diagBusy) return;
-            SetQuickDiagBusy(true, "正在采集脱敏黑匣子并导出到本地，请稍候...", ColNativeGroupGold);
+            SetQuickDiagBusy(true, "正在导出本地日志，请稍候...", ColNativeGroupGold);
             PcDiagnosticsBundler.ExportBundleToDiskAsync((ok, msg) =>
             {
                 if (this == null || gameObject == null) return;
                 SetQuickDiagBusy(false, msg, ok ? ColNativeSuccess : ColNativeError);
-                CustomGameplayUI.Instance?.ShowToastBanner(ok ? "脱敏 PC 诊断包已导出并复制剪贴板" : msg, isError: !ok);
+                CustomGameplayUI.Instance?.ShowToastBanner(ok ? "日志已导出并复制到剪贴板" : msg, isError: !ok);
             });
         }
 
@@ -2592,7 +2594,7 @@ internal static class NativeOptionsDadaozhaSection
         private void PostFoilSkinsStateAsync(bool unlockAll, bool autoEquip)
         {
             _foilSyncBusy = true;
-            if (_lblFoilStatus != null) _lblFoilStatus.text = "正在同步全闪卡开关至服务端...";
+            if (_lblFoilStatus != null) _lblFoilStatus.text = "正在保存闪卡设置...";
             _ = Task.Run(async () =>
             {
                 var resp = await NameAuth.PostJsonAsync(
@@ -2611,13 +2613,13 @@ internal static class NativeOptionsDadaozhaSection
                         ApplyFoilUiFromState();
                         CustomGameplayUI.Instance?.ShowToastBanner(
                             next.UnlockAllFoilCardSkins
-                                ? (next.AutoEquipAllFoilSkins ? "已解锁并自动装备全 1,241 张闪卡（重进局/换装生效）" : "已开启全 1,241 张闪卡解锁")
-                                : "已关闭全闪卡解锁，已恢复原版开箱闪卡记录");
+                                ? (next.AutoEquipAllFoilSkins ? "已解锁并自动装备全部闪卡（重新进局生效）" : "已开启解锁全部闪卡")
+                                : "已关闭解锁全部闪卡");
                     }
                     else
                     {
                         ApplyFoilUiFromState();
-                        if (_lblFoilStatus != null) _lblFoilStatus.text = "同步全闪卡失败：" + (resp.Error ?? "请确认已连接自建服");
+                        if (_lblFoilStatus != null) _lblFoilStatus.text = "保存闪卡设置失败：" + (resp.Error ?? "请确认已连接服务器");
                     }
                 });
             });
@@ -2626,7 +2628,7 @@ internal static class NativeOptionsDadaozhaSection
         private void PostLocalRankDisplayAsync(bool displayEnabled)
         {
             _rankSyncBusy = true;
-            if (_lblLocalRankStatus != null) _lblLocalRankStatus.text = "正在同步本地段位展示开关...";
+            if (_lblLocalRankStatus != null) _lblLocalRankStatus.text = "正在保存段位显示设置...";
             _ = Task.Run(async () =>
             {
                 var resp = await NameAuth.PostJsonAsync(
@@ -2643,13 +2645,14 @@ internal static class NativeOptionsDadaozhaSection
                     {
                         _rankState = next;
                         ApplyRankUiFromState();
+                        RefreshVanillaClientRankCacheOnMain();
                         CustomGameplayUI.Instance?.ShowToastBanner(
-                            next.DisplayEnabled ? "已开启本地段位展示" : "已隐藏本地段位展示（后台继续累计）");
+                            next.DisplayEnabled ? "已开启本地段位显示" : "已隐藏本地段位显示");
                     }
                     else
                     {
                         ApplyRankUiFromState();
-                        if (_lblLocalRankStatus != null) _lblLocalRankStatus.text = "同步本地段位失败：" + (resp.Error ?? "请确认已连接自建服");
+                        if (_lblLocalRankStatus != null) _lblLocalRankStatus.text = "保存段位设置失败：" + (resp.Error ?? "请确认已连接服务器");
                     }
                 });
             });
@@ -2691,6 +2694,92 @@ internal static class NativeOptionsDadaozhaSection
                 {
                     LayoutRebuilder.ForceRebuildLayoutImmediate(prt);
                 }
+            }
+        }
+
+        /// <summary>
+        /// B144：切换本地段位展示开关后，在 Unity 主线程安全反射触发原版 <c>Data.DataProvider.GetPlayerRank()</c>
+        /// 与 <c>GetPlayerProfileCareer()</c> 重拉 <c>/api/PlayerRanks/me</c> 同步刷新 <c>ClientCache.Rank</c> / <c>ClientCache.Career</c>，
+        /// 完成后即时重绘活跃的 <c>MainMenuBaseView.UpdateHeroBanner()</c>（零轮询、零 Rule D 违规）。
+        /// </summary>
+        private static void RefreshVanillaClientRankCacheOnMain()
+        {
+            _ = RefreshVanillaClientRankCacheAsync();
+        }
+
+        private static async Task RefreshVanillaClientRankCacheAsync()
+        {
+            try
+            {
+                const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+                Type dataType = GameInspector.FindTypeSafe("TheBazaar.Data", "Data");
+                object dataProvider = dataType?.GetProperty("DataProvider", anyStatic)?.GetValue(null);
+                if (dataProvider == null)
+                    return;
+
+                Type dpType = dataProvider.GetType();
+                Task rankTask = null;
+                var getRankMethod = dpType.GetMethod("GetPlayerRank", anyInst);
+                if (getRankMethod != null)
+                {
+                    var ps = getRankMethod.GetParameters();
+                    object[] args = ps.Length == 1 ? new object[] { null } : Array.Empty<object>();
+                    rankTask = getRankMethod.Invoke(dataProvider, args) as Task;
+                }
+
+                Task careerTask = null;
+                var getCareerMethod = dpType.GetMethod("GetPlayerProfileCareer", anyInst, null, Type.EmptyTypes, null);
+                if (getCareerMethod != null)
+                {
+                    careerTask = getCareerMethod.Invoke(dataProvider, null) as Task;
+                }
+
+                if (rankTask != null)
+                {
+                    try { await rankTask; } catch { }
+                }
+                if (careerTask != null)
+                {
+                    try { await careerTask; } catch { }
+                }
+
+                // 兼容触发 ClientCache.Rank.FlushIfDirty()（若存在）并在主线程即时刷新主菜单段位横幅
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    try
+                    {
+                        Type cacheType = GameInspector.FindTypeSafe("TheBazaar.ClientCache", "ClientCache");
+                        object rankObs = cacheType?.GetField("Rank", anyStatic)?.GetValue(null);
+                        rankObs?.GetType().GetMethod("FlushIfDirty", anyInst, null, Type.EmptyTypes, null)?.Invoke(rankObs, null);
+
+                        Type mmType = GameInspector.FindTypeSafe("TheBazaar.UI.MainMenu.MainMenuBaseView", "MainMenuBaseView");
+                        if (mmType != null)
+                        {
+                            var updateBanner = mmType.GetMethod("UpdateHeroBanner", anyInst, null, Type.EmptyTypes, null);
+                            if (updateBanner != null)
+                            {
+                                var views = UnityEngine.Object.FindObjectsByType(mmType, FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                                if (views != null)
+                                {
+                                    for (int i = 0; i < views.Length; i++)
+                                    {
+                                        if (views[i] != null)
+                                        {
+                                            try { updateBanner.Invoke(views[i], null); } catch { }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                });
+            }
+            catch (Exception ex)
+            {
+                DiagLog.SwallowOnce("NativeOptionsDadaozhaSection.RefreshVanillaClientRankCache", ex);
             }
         }
 

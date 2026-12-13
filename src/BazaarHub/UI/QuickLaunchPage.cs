@@ -169,7 +169,7 @@ public sealed class QuickLaunchPage : UserControl
 
         _lblActionStatus = new Label
         {
-            Text = "选择节点与昵称后点击右侧主按钮；单机存档独立保存于用户目录，更换新版解压包不丢档。",
+            Text = "选好服务器和昵称后点击右侧按钮即可开始，单机存档会独立保存。",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             Dock = DockStyle.Fill,
@@ -353,12 +353,12 @@ public sealed class QuickLaunchPage : UserControl
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 10, 0)
         };
-        _cardOfficial = new ServerModeCard(ServerMode.PureOfficial, "纯净官方原版", "停用插件与 BepInEx · Steam 直连")
+        _cardOfficial = new ServerModeCard(ServerMode.PureOfficial, "纯净官方原版", "关闭所有插件 · Steam 直连原版")
         {
             Dock = DockStyle.Fill,
             Margin = new Padding(0)
         };
-        _cardOfficial.SetProbeStatus(HubTheme.StatusBlue, "已停用全部自建服插件与 BepInEx 注入");
+        _cardOfficial.SetProbeStatus(HubTheme.StatusBlue, "已关闭插件，可从 Steam 启动原版");
 
         _cardLocal.Click += (_, _) => SelectServerMode(ServerMode.LocalStandalone, notify: true);
         _cardCustom.Click += (_, _) => SelectServerMode(ServerMode.CustomServer, notify: true);
@@ -630,7 +630,7 @@ public sealed class QuickLaunchPage : UserControl
         }, 0, 0);
         playerHeader.Controls.Add(new Label
         {
-            Text = "名字即独立存档 · 写入 player-name.txt",
+            Text = "每个昵称对应独立存档",
             Font = HubTheme.FontCaption,
             ForeColor = HubTheme.TextMuted,
             Dock = DockStyle.Fill,
@@ -756,7 +756,7 @@ public sealed class QuickLaunchPage : UserControl
 
         saveHeaderRow.Controls.Add(new Label
         {
-            Text = "独立保档 · 跨端存档备份与更新维护（PC 更新不丢档 · PC ↔ 安卓互通）",
+            Text = "存档备份与维护（支持 PC 与安卓互通）",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             Dock = DockStyle.Fill,
@@ -764,13 +764,13 @@ public sealed class QuickLaunchPage : UserControl
         }, 0, 0);
 
         _pillSaveBadge = new StatusPill { Height = 24, Margin = new Padding(8, 2, 0, 0) };
-        _pillSaveBadge.SetState(PillTone.Green, "独立存档目录 · 换新包不丢档", showDot: false, icon: HubIconKind.Shield);
+        _pillSaveBadge.SetState(PillTone.Green, "存档独立保存", showDot: false, icon: HubIconKind.Shield);
         saveHeaderRow.Controls.Add(_pillSaveBadge, 1, 0);
         saveLayout.Controls.Add(saveHeaderRow, 0, 0);
 
         _lblSaveDirPath = new Label
         {
-            Text = "单机存档目录：正在定位...（PC 升级请手动下载新版压缩包解压到新目录并删掉旧文件夹，存档独立保存不会丢失）",
+            Text = "存档目录：正在定位...",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             Dock = DockStyle.Fill,
@@ -836,7 +836,7 @@ public sealed class QuickLaunchPage : UserControl
 
         var btnUpdateGuide = new GoldButton
         {
-            Text = "PC 更新与保档说明",
+            Text = "更新与存档说明",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Warning,
             Dock = DockStyle.Fill,
@@ -1070,15 +1070,15 @@ public sealed class QuickLaunchPage : UserControl
 
         if (mode == ServerMode.PureOfficial)
         {
-            _lblActionStatus.Text = "已自动停用全部自建服插件与 BepInEx 注入，可直接从 Steam 启动或切回官方正式服。";
+            _lblActionStatus.Text = "已关闭插件，可直接通过 Steam 启动官方原版。";
         }
         else if (notify)
         {
-            _lblActionStatus.Text = "已自动恢复 BepInEx 注入与自建服配置，点击右侧主按钮即可进入游戏。";
+            _lblActionStatus.Text = "已切换为自建服配置，点击右侧按钮即可启动游戏。";
         }
-        else if (_lblActionStatus.Text.Contains("已自动停用全部自建服插件", StringComparison.Ordinal))
+        else if (_lblActionStatus.Text.Contains("已关闭插件", StringComparison.Ordinal))
         {
-            _lblActionStatus.Text = "选择节点与昵称后点击右侧主按钮；单机存档独立保存于用户目录，更换新版解压包不丢档。";
+            _lblActionStatus.Text = "选好服务器和昵称后点击右侧按钮即可开始，单机存档会独立保存。";
         }
 
         RefreshHeroNetPill();
@@ -1172,7 +1172,7 @@ public sealed class QuickLaunchPage : UserControl
     public void SetSaveDirectoryPath(string stateDir, bool hasExistingDb)
     {
         string safeDir = string.IsNullOrWhiteSpace(stateDir) ? "（等待定位）" : stateDir;
-        _lblSaveDirPath.Text = $"独立存档目录：{safeDir}（与程序解压目录完全分离；升级时下载新版解压到新目录并删掉旧文件夹即可）";
+        _lblSaveDirPath.Text = $"存档目录：{safeDir}";
         _pillSaveBadge.SetState(
             hasExistingDb ? PillTone.Green : PillTone.Blue,
             hasExistingDb ? "已检测到独立存档" : "独立保档已就绪",

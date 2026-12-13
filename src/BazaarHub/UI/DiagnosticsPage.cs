@@ -83,7 +83,7 @@ public sealed class DiagnosticsPage : UserControl
 
         _btnExportZip = new GoldButton
         {
-            Text = "导出排错诊断包 (ZIP)",
+            Text = "导出日志压缩包 (ZIP)",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Download,
             Size = new Size(184, 34),
@@ -93,7 +93,7 @@ public sealed class DiagnosticsPage : UserControl
 
         var header = new SectionHeaderBar(
             "存档与诊断",
-            "独立目录自动保档（PC ↔ 安卓 .bazaarsave.zip 互通）、残留清理、4 项体检自检与黑匣子云端上报。",
+            "管理游戏存档、检查运行环境，以及在遇到问题时导出或上传日志。",
             btnPerfTuning, _btnExportZip);
         root.Controls.Add(header, 0, 0);
 
@@ -199,9 +199,9 @@ public sealed class DiagnosticsPage : UserControl
 
         var btnGuide = new GoldButton
         {
-            Text = "PC 更新与保档说明",
+            Text = "更新与存档说明",
             Variant = GoldButtonVariant.Ghost,
-            Size = new Size(146, 30),
+            Size = new Size(126, 30),
             Margin = new Padding(0, 2, 0, 2)
         };
         btnGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
@@ -229,10 +229,10 @@ public sealed class DiagnosticsPage : UserControl
         (GoldCardPanel hc1, _pillCheckGame, _lblCheckGameDetail) = CreateHealthCard("游戏本体目录", "等待检测", "扫描 TheBazaar.exe 中...");
         hc1.Margin = new Padding(0, 0, 10, 0);
 
-        (GoldCardPanel hc2, _pillCheckBep, _lblCheckBepDetail) = CreateHealthCard("BepInEx 与插件", "等待检测", "检查 winhttp 与插件版本...");
+        (GoldCardPanel hc2, _pillCheckBep, _lblCheckBepDetail) = CreateHealthCard("游戏插件", "等待检测", "检查插件安装状态...");
         hc2.Margin = new Padding(0, 0, 10, 0);
 
-        (GoldCardPanel hc3, _pillCheckServer, _lblCheckServerDetail) = CreateHealthCard("当前目标服务端", "测速中", "正在探测 /api/ping 与 /healthz...");
+        (GoldCardPanel hc3, _pillCheckServer, _lblCheckServerDetail) = CreateHealthCard("当前目标服务端", "测速中", "正在检测服务器连接...");
         hc3.Margin = new Padding(0, 0, 10, 0);
 
         (GoldCardPanel hc4, _pillCheckStandalone, _lblCheckStandaloneDetail) = CreateHealthCard("本地单机托管服", "待机中", "未拉起本地托管进程");
@@ -270,19 +270,19 @@ public sealed class DiagnosticsPage : UserControl
         var btnOpenGame = new GoldButton { Text = "打开游戏目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
         btnOpenGame.Click += (_, _) => OpenGameDirRequested?.Invoke();
 
-        var btnOpenBep = new GoldButton { Text = "BepInEx 日志", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, Size = new Size(136, 32), Margin = new Padding(0, 2, 8, 2) };
+        var btnOpenBep = new GoldButton { Text = "插件日志目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, Size = new Size(136, 32), Margin = new Padding(0, 2, 8, 2) };
         btnOpenBep.Click += (_, _) => OpenBepInExLogDirRequested?.Invoke();
 
-        var btnOpenUnity = new GoldButton { Text = "Player.log 目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, Size = new Size(146, 32), Margin = new Padding(0, 2, 8, 2) };
+        var btnOpenUnity = new GoldButton { Text = "游戏日志目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, Size = new Size(136, 32), Margin = new Padding(0, 2, 8, 2) };
         btnOpenUnity.Click += (_, _) => OpenUnityLogDirRequested?.Invoke();
 
         var btnCopyLogs = new GoldButton { Text = "复制全部日志", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Copy, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
         btnCopyLogs.Click += (_, _) => CopyLogsToClipboard();
 
-        _btnCopyBundle = new GoldButton { Text = "复制精简诊断包", Variant = GoldButtonVariant.OutlineGold, Icon = HubIconKind.Copy, Size = new Size(146, 32), Margin = new Padding(0, 2, 8, 2) };
+        _btnCopyBundle = new GoldButton { Text = "复制问题日志", Variant = GoldButtonVariant.OutlineGold, Icon = HubIconKind.Copy, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
         _btnCopyBundle.Click += (_, _) => CopyCompactBundleRequested?.Invoke();
 
-        _btnUploadBundle = new GoldButton { Text = "手动上报诊断包", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Diagnostics, Size = new Size(146, 32), Margin = new Padding(0, 2, 8, 2) };
+        _btnUploadBundle = new GoldButton { Text = "上传问题日志", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Diagnostics, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
         _btnUploadBundle.Click += (_, _) => UploadDiagnosticsRequested?.Invoke();
 
         var btnClear = new GoldButton { Text = "清空视图", Variant = GoldButtonVariant.Ghost, Size = new Size(88, 32), Margin = new Padding(0, 2, 0, 2) };
@@ -313,7 +313,7 @@ public sealed class DiagnosticsPage : UserControl
 
         logHeader.Controls.Add(new Label
         {
-            Text = "实时终端日志流（启动器 / 增量同步 / 本地单机服托管）",
+            Text = "运行日志",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             Dock = DockStyle.Fill,
@@ -419,12 +419,12 @@ public sealed class DiagnosticsPage : UserControl
                     ? "已就绪"
                     : $"插件 v{install.DisplayPluginVersion}";
                 _pillCheckBep.SetState(PillTone.Green, ver, showDot: true);
-                _lblCheckBepDetail.Text = "winhttp.dll + BepInEx + BazaarLauncher 均就绪";
+                _lblCheckBepDetail.Text = "插件组件完整，已就绪";
             }
             else
             {
                 _pillCheckBep.SetState(PillTone.Amber, "缺少组件", showDot: true);
-                _lblCheckBepDetail.Text = "缺少 winhttp.dll、BepInEx 或 BazaarLauncher.dll";
+                _lblCheckBepDetail.Text = "缺少必要插件文件，启动时会自动补齐";
             }
         }
 
@@ -456,7 +456,7 @@ public sealed class DiagnosticsPage : UserControl
     public void SetExportBusy(bool busy)
     {
         _btnExportZip.Enabled = !busy;
-        _btnExportZip.Text = busy ? "正在打包诊断 ZIP..." : "导出排错诊断包 (ZIP)";
+        _btnExportZip.Text = busy ? "正在导出日志..." : "导出日志压缩包 (ZIP)";
         _btnCopyBundle.Enabled = !busy;
         _btnUploadBundle.Enabled = !busy;
     }

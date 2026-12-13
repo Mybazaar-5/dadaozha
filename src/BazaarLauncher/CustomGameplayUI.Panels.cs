@@ -1274,11 +1274,11 @@ internal sealed partial class CustomGameplayUI
         _headerAccountText = _ui.CreateText("AccountInfo", row.transform, "", 12.5f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineRight, wrap: false);
         NativeUguiFactory.SetLayout(_headerAccountText.gameObject, minW: 80f, prefW: 100f, minH: 34f);
 
-        // 右上常驻黑匣子诊断 + 快捷微键（任意页签抬头直达，不再塞入社交页）
+        // 右上常驻问题日志与快捷按钮（任意页签抬头直达）
         var btnUploadDiag = _ui.CreateButton(
             "BtnHeaderUploadDiag",
             row.transform,
-            "一键上报云端",
+            "上传日志",
             12.2f,
             new Color(0.11f, 0.42f, 0.30f, 1f),
             new Color(0.16f, 0.54f, 0.39f, 1f),
@@ -1288,12 +1288,12 @@ internal sealed partial class CustomGameplayUI
             fontStyle: FontStyles.Bold,
             padH: 6,
             padV: 2);
-        NativeUguiFactory.SetLayout(btnUploadDiag.Root, minW: 98f, prefW: 104f, minH: 36f, prefH: 38f);
+        NativeUguiFactory.SetLayout(btnUploadDiag.Root, minW: 80f, prefW: 86f, minH: 36f, prefH: 38f);
 
         var btnExportDiag = _ui.CreateButton(
             "BtnHeaderExportDiag",
             row.transform,
-            "导出诊断",
+            "导出日志",
             12.2f,
             NativeUguiFactory.ColBtnNormal,
             NativeUguiFactory.ColBtnHover,
@@ -1500,7 +1500,7 @@ internal sealed partial class CustomGameplayUI
         // 顶部快捷操作条
         var bar = _ui.CreateCard("NormalActionBar", parent, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 8);
         var row = _ui.CreateHorizontalRow("Row", bar.transform, spacing: 8f);
-        var info = _ui.CreateText("Info", row.transform, "个人模式与规则配置（修改下局生效 · 设置已归入原版 ESC → 设置 → 大盗扎）", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var info = _ui.CreateText("Info", row.transform, "玩法模式与规则（修改后下局生效 · 更多设置见 ESC → 设置 → 大盗扎）", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(info.gameObject, flexW: 1f, minH: 30f);
 
         var btnStd = _ui.CreateButton(
@@ -1535,9 +1535,9 @@ internal sealed partial class CustomGameplayUI
             fontStyle: FontStyles.Bold);
         NativeUguiFactory.SetLayout(_btnSaveNormal.Root, minW: 176f, prefW: 186f, minH: 32f);
 
-        // 局内权威只读横幅：当局进行中时清晰区分「本局已锁定规则」与「下方下局草稿」
+        // 局内只读横幅：当局进行中时区分「本局生效规则」与「下方下局配置」
         _normalActiveRunBannerGo = _ui.CreateCard("ActiveRunAuthorityBanner", parent, ColRuleActiveBg, ColRuleActiveBorder, padH: 12, padV: 8, spacing: 4f);
-        _normalActiveRunBannerTitle = _ui.CreateText("Title", _normalActiveRunBannerGo.transform, "本局已锁定规则（权威只读，不受下方草稿修改影响）", 14f, ColRuleActiveTitle, FontStyles.Bold);
+        _normalActiveRunBannerTitle = _ui.CreateText("Title", _normalActiveRunBannerGo.transform, "本局生效规则（下方修改将在下局生效）", 14f, ColRuleActiveTitle, FontStyles.Bold);
         _normalActiveRunBannerDetail = _ui.CreateText("Detail", _normalActiveRunBannerGo.transform, "", 12.5f, NativeUguiFactory.ColCream, wrap: true);
         _normalActiveRunBannerGo.SetActive(false);
 
@@ -1562,7 +1562,7 @@ internal sealed partial class CustomGameplayUI
         // 1. 锦标赛房主规则本地持久化 & 3 槽位预设模板卡片
         var presetCard = _ui.CreateCard("TourneyPresetCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 10, spacing: 8f);
         var pHeader = _ui.CreateHorizontalRow("PresetHeader", presetCard.transform, spacing: 8f);
-        var pTitle = _ui.CreateText("Title", pHeader.transform, "锦标赛房主规则持久化与预设模板（自动记忆 + 3 槽位）", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var pTitle = _ui.CreateText("Title", pHeader.transform, "房主规则方案（自动记忆 · 3 个方案槽）", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(pTitle.gameObject, flexW: 1f, minH: 28f);
 
         var btnLoadLast = _ui.CreateButton(
@@ -1810,25 +1810,25 @@ internal sealed partial class CustomGameplayUI
         var swCard = _ui.CreateCard("TourneyCoreSwitches", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 10, spacing: 6f);
         _ui.CreateText("Title", swCard.transform, "锦标赛核心赛制开关", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
 
-        _togBotLock = _ui.CreateToggle("BotLock", swCard.transform, "机器人锁 1 声望不致死（防止早期意外淘汰导致真人轮空）", true, v =>
+        _togBotLock = _ui.CreateToggle("BotLock", swCard.transform, "机器人保留 1 点声望不淘汰", true, v =>
         {
             _lobbyRules.BotNonLethalPrestigeLock = v;
             _lobbyDirty = true;
             RefreshSummaryIndicators();
         });
-        _togMatch4 = _ui.CreateToggle("Match4", swCard.transform, "全随机 + 4 轮内必遇真人（保证对局内真人交手频率）", true, v =>
+        _togMatch4 = _ui.CreateToggle("Match4", swCard.transform, "4 轮内必匹配真人对手", true, v =>
         {
             _lobbyRules.HumanMatchEvery4Rounds = v;
             _lobbyDirty = true;
             RefreshSummaryIndicators();
         });
-        _togLastHuman = _ui.CreateToggle("LastHuman", swCard.transform, "真人决战到底吃鸡（最后存活真人夺冠结算）", true, v =>
+        _togLastHuman = _ui.CreateToggle("LastHuman", swCard.transform, "最后存活真人获胜", true, v =>
         {
             _lobbyRules.LastHumanStandingMode = v;
             _lobbyDirty = true;
             RefreshSummaryIndicators();
         });
-        _togAllowTendency = _ui.CreateToggle("AllowTendency", swCard.transform, "允许选手自选 0-3 流派倾向（仅合法卡池内倍率加权，绝不虚空造卡）", true, v =>
+        _togAllowTendency = _ui.CreateToggle("AllowTendency", swCard.transform, "允许自选流派倾向（最多 3 项）", true, v =>
         {
             _lobbyRules.AllowTendencySelection = v;
             _lobbyDirty = true;
@@ -1878,14 +1878,14 @@ internal sealed partial class CustomGameplayUI
 
         w.DescText = _ui.CreateText("Desc", card.transform,
             isPersonalSharedCard
-                ? "说明：仅自己生效（不影响房间他人），在合法卡池内概率 ×2（多标封顶 ×3）；进局锁定或离开第 1 小时后途中严禁修改。"
-                : "说明：全模式共用，在合法卡池内概率 ×2（多标叠加封顶 ×3）；进局锁定或离开第 1 小时后途中严禁修改。",
+                ? "仅对自己生效，对应流派出现概率提升（进局第 1 小时后锁定）。"
+                : "对应流派出现概率提升（进局第 1 小时后锁定）。",
             13f, NativeUguiFactory.ColMuted);
 
         if (!isPreRunPrompt)
         {
             w.PromptBeforeRunToggle = _ui.CreateToggle("PromptBeforeRun", card.transform,
-                "进局 Day 1 Hour 1 自动弹窗确认本局流派倾向（仅限开场确认锁定 1 次，途中不可更改）",
+                "开局自动弹窗选择流派倾向",
                 true,
                 v =>
                 {
@@ -1977,7 +1977,7 @@ internal sealed partial class CustomGameplayUI
         w.MonsterLootToggle = _ui.CreateToggle(
             "MonsterLootToggle",
             lootCard.transform,
-            "开启野怪战利品全池任选 1 件（击败后 10 格分页 + 0 金币翻页，默认开启）",
+            "击败野怪后从全部战利品中自选 1 件",
             true,
             v =>
             {
@@ -1987,7 +1987,7 @@ internal sealed partial class CustomGameplayUI
             },
             fontSize: 15f);
         _ui.CreateText("LootHint", lootCard.transform,
-            "提示：已默认开启（共享标准镜像池）；取消勾选后恢复官方原版从野怪专属战利品中随机掉落 1 件。",
+            "关闭后改为从野怪掉落中随机获得 1 件。",
             13f, NativeUguiFactory.ColMuted);
 
         // 2. 开局数值预设
@@ -2198,7 +2198,7 @@ internal sealed partial class CustomGameplayUI
         // 4. 全局事件分类倍率（0x ~ 5x）
         var multCard = _ui.CreateCard("MultipliersCard", advParent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 10, spacing: 6f);
         var mHeader = _ui.CreateHorizontalRow("Header", multCard.transform, spacing: 8f);
-        var mTitle = _ui.CreateText("Title", mHeader.transform, "全局事件分类倍率（按官方 4 大类分组，0x 禁用 ~ 5x）", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var mTitle = _ui.CreateText("Title", mHeader.transform, "事件出现概率倍率（0x 关闭 ~ 5x）", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(mTitle.gameObject, flexW: 1f, minH: 26f);
 
         var btnResetMults = _ui.CreateButton("BtnResetMults", mHeader.transform, "全部恢复 1.0x", 13f,
@@ -2237,7 +2237,7 @@ internal sealed partial class CustomGameplayUI
     {
         var card = _ui.CreateCard("ModeSelectionTopCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGold, padH: 12, padV: 10, spacing: 7f);
         var hdr = _ui.CreateHorizontalRow("Header", card.transform, spacing: 8f);
-        var title = _ui.CreateText("Title", hdr.transform, "核心主模式（首屏 5 模式 · 与主大厅 & 安卓 100% 同构）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var title = _ui.CreateText("Title", hdr.transform, "选择玩法模式", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 24f);
         w.ActiveModePresetLabel = _ui.CreateText("ActiveMode", hdr.transform, "标准经典", 13f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
         NativeUguiFactory.SetLayout(w.ActiveModePresetLabel.gameObject, minW: 160f, prefW: 220f, minH: 24f);
@@ -2311,7 +2311,7 @@ internal sealed partial class CustomGameplayUI
         // 第 2 层：独立无尽开关
         var endlessRow = _ui.CreateHorizontalRow("Layer2EndlessRow", card.transform, spacing: 8f);
         var endlessToggle = _ui.CreateToggle("TogEndlessMode", endlessRow.transform,
-            "独立无尽延展（第 10 胜 / 10 波后无缝切入 99 层爬塔，独立分区排行）", false, v =>
+            "开启无尽模式（10 胜后继续挑战最高 99 层）", false, v =>
             {
                 var r = getRules();
                 if (r == null) return;
@@ -2370,15 +2370,15 @@ internal sealed partial class CustomGameplayUI
         // 海克斯强化模式说明卡（仅在选中 HextechAugments 时展开）
         w.HextechOverviewCardGo = _ui.CreateCard("HextechOverviewCard", card.transform, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 10, padV: 7, spacing: 3f);
         w.HextechOverviewText = _ui.CreateText("HextechDesc", w.HextechOverviewCardGo.transform,
-            "海克斯强化模式：在关键天数自动触发白银 / 黄金 / 棱彩三选一强化奇遇，可叠加自选肉鸽词条与官方活动初始，计入专属「海克斯强化榜」。",
+            "关键天数触发白银 / 黄金 / 棱彩三选一强化，可搭配词条与初始活动。",
             12.2f, NativeUguiFactory.ColCream, wrap: true);
         w.HextechOverviewCardGo.SetActive(false);
 
-        // 折叠「更多娱乐模式（含每日种子等）」
+        // 折叠「更多模式」
         w.MoreModesToggleBtn = _ui.CreateButton(
             "BtnToggleMoreModes",
             card.transform,
-            "▸ 更多娱乐模式（含每日种子 / 肉鸽词条 / 随机标签 / 随机尺寸 / 全员迷你 / 多重附魔）",
+            "▸ 更多模式（每日挑战 / 肉鸽词条 / 随机标签 / 全员迷你等）",
             12.5f,
             NativeUguiFactory.ColSubCardBg,
             NativeUguiFactory.ColBtnHover,
@@ -2416,7 +2416,7 @@ internal sealed partial class CustomGameplayUI
         // 随机标签模式权重快捷预设卡（仅在选中 RandomTags 时展开）
         w.RandomTagsConfigCardGo = _ui.CreateCard("RandomTagsConfigCard", w.MoreModesContainer.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
         w.RandomTagsSummaryText = _ui.CreateText("RandomTagsSummary", w.RandomTagsConfigCardGo.transform,
-            "随机标签模式：保留物品原版标签，每局额外追加 1~3 个玩法标签（19 种标签等权，排除战利品与试剂；0 标签宝箱不改动）。",
+            "保留原标签，每局为物品额外随机增加 1~3 个标签。",
             12f, NativeUguiFactory.ColCream, wrap: true);
         var rtPresetRow = _ui.CreateHorizontalRow("RandomTagPresetRow", w.RandomTagsConfigCardGo.transform, spacing: 4f);
         var rtPresets = new (string Label, int W1, int W2, int W3)[]
@@ -2450,10 +2450,10 @@ internal sealed partial class CustomGameplayUI
         // 全员迷你模式口径切换卡（仅在选中 AllMini 时展开）
         w.AllMiniConfigCardGo = _ui.CreateCard("AllMiniConfigCard", w.MoreModesContainer.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
         w.AllMiniSummaryText = _ui.CreateText("AllMiniSummary", w.AllMiniConfigCardGo.transform,
-            "全员迷你口径：默认降 1 阶 Tiny（大→中、中→小，分区 all_mini），也可切换为极限全员 1 格（分区 all_mini_1slot）；保留原模板价格。",
+            "缩小物品占地格数（价格不变）：可选缩小 1 阶，或全部缩为 1 格。",
             12f, NativeUguiFactory.ColCream, wrap: true);
         var miniBtnRow = _ui.CreateHorizontalRow("AllMiniPolicyRow", w.AllMiniConfigCardGo.transform, spacing: 6f);
-        w.AllMiniStepDownBtn = _ui.CreateButton("BtnAllMiniStepDown", miniBtnRow.transform, "降 1 阶 Tiny（默认 · all_mini）", 11.5f,
+        w.AllMiniStepDownBtn = _ui.CreateButton("BtnAllMiniStepDown", miniBtnRow.transform, "缩小 1 阶（大→中、中→小）", 11.5f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
             {
                 var r = getRules();
@@ -2463,7 +2463,7 @@ internal sealed partial class CustomGameplayUI
                 onEdited?.Invoke();
             }, borderColor: NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
         NativeUguiFactory.SetLayout(w.AllMiniStepDownBtn.Root, flexW: 1f, minH: 26f);
-        w.AllMiniForceSmallBtn = _ui.CreateButton("BtnAllMiniForceSmall", miniBtnRow.transform, "全员 1 格 Small（all_mini_1slot）", 11.5f,
+        w.AllMiniForceSmallBtn = _ui.CreateButton("BtnAllMiniForceSmall", miniBtnRow.transform, "全部缩为 1 格", 11.5f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
             {
                 var r = getRules();
@@ -2525,7 +2525,7 @@ internal sealed partial class CustomGameplayUI
         {
             string arrow = w.MoreModesExpanded ? "▾" : "▸";
             string suffix = inExtraMode ? $" · 当前：{GetModeDisplayZh(curMode, rules?.PresetId)}" : "";
-            w.MoreModesToggleBtn.Label.text = $"{arrow} 更多娱乐模式（含每日种子 / 肉鸽词条 / 随机标签 / 随机尺寸 / 全员迷你 / 多重附魔）{suffix}";
+            w.MoreModesToggleBtn.Label.text = $"{arrow} 更多模式（每日挑战 / 肉鸽词条 / 随机标签 / 全员迷你等）{suffix}";
         }
         if (w.AdvancedRulesToggleBtn?.Label != null)
         {
@@ -2594,8 +2594,8 @@ internal sealed partial class CustomGameplayUI
 
         _ui.CreateText("ModeScopeHint", card.transform,
             w.IsTournament
-                ? "归属说明：带模式标签的专属参数仅在对应玩法模式下生效，非当前模式自动置灰；房主修改需点击「保存并广播」生效。"
-                : "归属说明：带模式标签的专属参数仅在对应玩法模式下生效，非当前模式自动置灰；所有规则修改均在「下局生效」。",
+                ? "带模式标注的选项仅在对应模式下生效，需点击「保存并广播」同步全房。"
+                : "带模式标注的选项仅在对应模式下生效，修改后下局生效。",
             11.8f, NativeUguiFactory.ColMuted, wrap: true);
 
         // 需求2：官方活动初始（支持多选自由杂交，最多 8 项）+ 多搭档传送门杂交开关
@@ -2627,7 +2627,7 @@ internal sealed partial class CustomGameplayUI
         w.AllowMultiplePartnerPortalsToggle = _ui.CreateToggle(
             "TogMultiPartnerPortals",
             evOptRow.transform,
-            "允许杂交多搭档传送门（开启后可叠加多名搭档英雄传送门与对应卡池，关闭仅按原版单搭档互斥）",
+            "允许同时开启多个搭档传送门",
             false,
             v =>
             {
@@ -2651,7 +2651,7 @@ internal sealed partial class CustomGameplayUI
         w.OfficialEventsContainer = evBox.transform;
 
         // 第四行：来自 /custom-rules/catalog 的动态肉鸽突变词条勾选区（双列卡片展示完整中文描述、积分倍率、正负与冲突组）
-        w.MutatorsHeaderLabel = _ui.CreateText("MutTitle", card.transform, "肉鸽突变词条（支持自由多选 · 同冲突组自动替换 · 点击开关）", 13f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        w.MutatorsHeaderLabel = _ui.CreateText("MutTitle", card.transform, "肉鸽词条（可多选，冲突词条会自动替换）", 13f, NativeUguiFactory.ColGold, FontStyles.Bold);
         var mutBox = _ui.CreateVerticalGroup("MutatorsBox", card.transform, spacing: 5f);
         w.MutatorsContainer = mutBox.transform;
     }
@@ -2826,7 +2826,7 @@ internal sealed partial class CustomGameplayUI
             padV: 2);
         NativeUguiFactory.SetLayout(_btnSaveNormalBottom.Root, minW: 136f, prefW: 146f, minH: 26f);
 
-        var hotkey = _ui.CreateText("Hotkey", row.transform, "ESC → 设置 → 大盗扎可调画质/减负/军师/全闪卡 · F8 收起", 12f, NativeUguiFactory.ColMuted, align: TextAlignmentOptions.MidlineRight, wrap: false);
+        var hotkey = _ui.CreateText("Hotkey", row.transform, "更多设置见 ESC → 设置 → 大盗扎 · 按 F8 收起", 12f, NativeUguiFactory.ColMuted, align: TextAlignmentOptions.MidlineRight, wrap: false);
         NativeUguiFactory.SetLayout(hotkey.gameObject, minW: 320f, prefW: 360f, minH: 24f);
     }
 
@@ -2846,15 +2846,15 @@ internal sealed partial class CustomGameplayUI
         crt.pivot = new Vector2(0.5f, 0.5f);
         crt.sizeDelta = new Vector2(1220f, 620f);
 
-        _openingPromptTitleText = _ui.CreateText("Title", card.transform, "开局流派倾向确认（本局仅此 1 次，确认后途中不可更改）", 18f, NativeUguiFactory.ColGold, FontStyles.Bold);
-        _openingPromptSubText = _ui.CreateText("Sub", card.transform, "全模式统一规则：确认锁定或选第一个事件离开第 1 小时后，本局流派倾向将永久锁定。", 13f, NativeUguiFactory.ColMuted);
+        _openingPromptTitleText = _ui.CreateText("Title", card.transform, "选择本局流派倾向（第 1 小时后锁定）", 18f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        _openingPromptSubText = _ui.CreateText("Sub", card.transform, "确认后或离开第 1 小时将自动锁定，本局内不可再改。", 13f, NativeUguiFactory.ColMuted);
 
         var scroll = _ui.CreateScrollView("PreRunScroll", card.transform);
         NativeUguiFactory.SetLayout(scroll.Root, flexH: 1f, minH: 240f);
         _preRunArchetypeGrid = BuildArchetypeTendencyCard(scroll.Content, () => _openingPromptDraftRules, isPreRunPrompt: true);
 
         _preRunPromptAutoToggle = _ui.CreateToggle("PreRunAutoPromptToggle", card.transform,
-            "进局 Day 1 Hour 1 自动弹出此确认窗（取消后下次进局不再自动弹出，仍可按 F8 在首小时锁定）",
+            "开局自动弹出此窗口",
             _normalRules?.PromptTendencyBeforeRun ?? true,
             v =>
             {
@@ -4552,7 +4552,7 @@ internal sealed partial class CustomGameplayUI
 
         if (_normalActiveRunBannerTitle != null)
         {
-            _normalActiveRunBannerTitle.text = $"本局已锁定规则（权威只读）：{modeLine} —— 下方所有配置修改仅影响「下局生效」";
+            _normalActiveRunBannerTitle.text = $"本局规则：{modeLine}（下方修改将在下局生效）";
         }
         if (_normalActiveRunBannerDetail != null)
         {
@@ -4618,8 +4618,8 @@ internal sealed partial class CustomGameplayUI
                     : $"下局自定义规则（已开启 {sum.ActiveCount} 项 · 下局生效）";
                 _overviewLampDetail.color = ColRuleActiveSub;
                 _overviewLampDetail.text = sum.IsPowerModified
-                    ? $"{sum.SummaryText} · 超模局自动隔离"
-                    : $"{sum.SummaryText} · 合法卡池加权";
+                    ? $"{sum.SummaryText} · 自定义规则局"
+                    : $"{sum.SummaryText} · 仅调整概率";
             }
             else
             {
@@ -4627,9 +4627,9 @@ internal sealed partial class CustomGameplayUI
                 _overviewLampBorder.color = ColRuleVanillaBorder;
                 _overviewLampDot.color = ColRuleVanillaDot;
                 _overviewLampTitle.color = ColRuleVanillaTitle;
-                _overviewLampTitle.text = "经典官方规则（全部未开启）";
+                _overviewLampTitle.text = "官方标准规则";
                 _overviewLampDetail.color = ColRuleVanillaSub;
-                _overviewLampDetail.text = "未开启任何自定义项 · 对局镜像进公共池";
+                _overviewLampDetail.text = "未开启自定义修改";
             }
         }
         RefreshHudOverlays(force: true);
@@ -6054,7 +6054,7 @@ internal sealed partial class CustomGameplayUI
         if (tab == UiTab.Performance)
         {
             OpenNativeGameSettings();
-            ShowToastBanner("设置已归入原版「ESC → 设置 → 大盗扎」", isError: false, seconds: 3.2f);
+            ShowToastBanner("请前往「ESC → 设置 → 大盗扎」调整设置", isError: false, seconds: 3.2f);
             return;
         }
         if (tab == UiTab.Tournament && !ShouldShowTournamentTab())

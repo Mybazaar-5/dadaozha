@@ -1198,28 +1198,18 @@ public sealed class EventSeedFinderService : IDisposable
 
     private static PlayerState BuildSimulationQueryPlayer(RunState simRun, string hero, int day, int hour)
     {
-        int hpMax = simRun.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth);
-        int prestige = simRun.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, GameDefaults.StartingPrestige);
-        int gold = simRun.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, GameDefaults.StartingGold);
-        var ps = new PlayerState("query", "query", hero, hpMax, prestige, gold, 10)
-        {
-            Day = day,
-            Hour = hour,
-            Level = simRun.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1),
-            Wins = (int)simRun.Victories,
-            Losses = (int)simRun.Defeats,
-            FatesUsed = simRun.HasVisitedFates,
-        };
-        if (simRun.ExclusionSetInitialized)
-        {
-            ps.InitializeExclusionSet(null);
-            foreach (string exId in simRun.ExclusionSet)
-                ps.ExclusionSet.Add(exId);
-        }
-        ps.Hand.UnlockedMask = simRun.UnlockedSlots;
-        ps.Stash.UnlockedMask = 1023;
-        simRun.ApplyLayeredPlayerStateTo(ps);
-        return ps;
+        // Layer 1 唯一工厂收口：自动注入 MaxEnchantmentSlots、ExclusionSet 与全分层玩家属性，消灭活雷 #2
+        return PlayerStateFactory.CreateForQuery(
+            run: simRun,
+            playerId: "query",
+            displayName: "query",
+            heroOverride: hero,
+            dayOverride: day,
+            hourOverride: hour,
+            copyExclusionSet: true,
+            applyLayeredPlayerState: true,
+            unlockedSlotsMask: simRun.UnlockedSlots,
+            stashUnlockedMask: 1023);
     }
 
     private static ShopEngine CreateSimulationShopEngine(

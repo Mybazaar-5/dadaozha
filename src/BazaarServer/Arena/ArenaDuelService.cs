@@ -1538,54 +1538,14 @@ public sealed class ArenaDuelService
         IEnumerable<ArenaSkillSpec>? specSkills = null,
         int explicitSlotFloor = 1)
     {
-        int slots = Math.Max(1, explicitSlotFloor);
-        if (run != null)
-            slots = Math.Max(slots, run.GetMaxEnchantmentSlots());
-
-        HashSet<string>? hexIds = null;
-        if (run?.ActiveHextechIds is { Count: > 0 })
-        {
-            hexIds = new HashSet<string>(run.ActiveHextechIds, StringComparer.OrdinalIgnoreCase);
-        }
-        if (skills != null)
-        {
-            foreach (string hid in HextechAugmentCatalog.ExtractActiveIdsFromSkills(skills.Where(s => s != null)!))
-            {
-                hexIds ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                hexIds.Add(hid);
-            }
-        }
-        if (specSkills != null)
-        {
-            foreach (var sk in specSkills)
-            {
-                if (sk == null || string.IsNullOrWhiteSpace(sk.TemplateId)) continue;
-                var hexMeta = HextechAugmentCatalog.TryGet(sk.TemplateId);
-                if (hexMeta != null)
-                {
-                    hexIds ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    hexIds.Add(hexMeta.Id);
-                }
-            }
-        }
-
-        if (customRules != null || hexIds is { Count: > 0 })
-            slots = Math.Max(slots, HextechAugmentCatalog.ComputeMaxEnchantmentSlots(customRules, hexIds));
-        if (run?.CustomRules != null && hexIds is { Count: > 0 })
-            slots = Math.Max(slots, HextechAugmentCatalog.ComputeMaxEnchantmentSlots(run.CustomRules, hexIds));
-
-        if (cards != null)
-        {
-            foreach (var card in cards)
-            {
-                if (card == null) continue;
-                int count = card.NonTinyEnchantmentCount;
-                if (count > slots)
-                    slots = count;
-            }
-        }
-
-        return Math.Clamp(slots, 1, CardInstance.UnlimitedEnchantmentSlots);
+        return PlayerStateFactory.ComputeEffectiveMaxEnchantmentSlots(
+            run: run,
+            customRules: customRules,
+            cards: cards,
+            skills: skills,
+            extraSkillTemplateIds: specSkills?.Select(s => s?.TemplateId),
+            explicitSlotFloor: explicitSlotFloor,
+            includeRunCardsFloor: false);
     }
 
     private static PlayerState BuildFreshCombatSideAFromRun(
@@ -1605,29 +1565,28 @@ public sealed class ArenaDuelService
             cards: p1BoardEntries.Select(e => e.CoreCard),
             skills: p1BoardEntries.Where(e => e.Type == ECardType.Skill).Select(e => e.CoreCard));
 
-        var ps = new PlayerState(
+        var ps = PlayerStateFactory.CreateForArena(
             playerId: "player",
             displayName: string.IsNullOrWhiteSpace(sideASpec.Name) ? run.Username : sideASpec.Name,
             hero: heroStr,
             initialHealthMax: hpMax,
             initialPrestige: prestige,
             initialGold: gold,
+            initialIncome: income,
             unlockedHandSlots: 10,
-            initialIncome: income)
-        {
-            Day = (int)Math.Max(1u, run.Day),
-            Hour = 6,
-            Level = Math.Max(1, sideASpec.Level),
-            Wins = Math.Max(0, sideASpec.Wins),
-            Losses = Math.Max(0, sideASpec.Losses),
-            InitialCombatShield = Math.Max(0, sideASpec.Shield),
-            InitialCombatBurn = Math.Max(0, sideASpec.Burn),
-            InitialCombatPoison = Math.Max(0, sideASpec.Poison),
-            Shield = Math.Max(0, sideASpec.Shield),
-            Burn = Math.Max(0, sideASpec.Burn),
-            Poison = Math.Max(0, sideASpec.Poison),
-            MaxEnchantmentSlots = maxEnchantmentSlots,
-        };
+            day: (int)Math.Max(1u, run.Day),
+            hour: 6,
+            level: Math.Max(1, sideASpec.Level),
+            wins: Math.Max(0, sideASpec.Wins),
+            losses: Math.Max(0, sideASpec.Losses),
+            initialShield: Math.Max(0, sideASpec.Shield),
+            initialBurn: Math.Max(0, sideASpec.Burn),
+            initialPoison: Math.Max(0, sideASpec.Poison),
+            run: run,
+            customRules: customRulesOverride ?? run.CustomRules,
+            cards: p1BoardEntries.Select(e => e.CoreCard),
+            skills: p1BoardEntries.Where(e => e.Type == ECardType.Skill).Select(e => e.CoreCard),
+            explicitSlotFloor: maxEnchantmentSlots);
         ps.Attributes["Income"] = income;
         if (sideASpec.HealthRegen > 0) ps.Attributes["HealthRegen"] = sideASpec.HealthRegen;
         if (sideASpec.CritChance > 0) ps.Attributes["CritChance"] = Math.Clamp(sideASpec.CritChance, 0, 100);
@@ -1674,24 +1633,24 @@ public sealed class ArenaDuelService
             cards: ownedEntries.Select(c => c.CoreCard),
             skills: ownedEntries.Where(c => c.Type == ECardType.Skill).Select(c => c.CoreCard));
 
-        var p1Live = new PlayerState(
+        var p1Live = PlayerStateFactory.CreateForArena(
             playerId: "player",
             displayName: run.Username,
             hero: (run.Hero == EHero.Common ? EHero.Vanessa : run.Hero).ToString(),
             initialHealthMax: Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth)),
             initialPrestige: run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, 20),
             initialGold: run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0),
+            initialIncome: run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, GameDefaults.StartingIncome),
             unlockedHandSlots: 10,
-            initialIncome: run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, GameDefaults.StartingIncome))
-        {
-            Day = (int)Math.Max(1u, run.Day),
-            Hour = (int)Math.Max(1u, run.Hour),
-            Level = Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
-            MaxEnchantmentSlots = maxEnchantmentSlots,
-        };
-        run.ApplyLayeredPlayerStateTo(p1Live);
-        // 竞技场临时 RunState 的 CustomRules 常为 SandboxLab（默认 1 槽），须在 ApplyLayeredPlayerStateTo 后保底不低于盘面实际多附魔数与规则/海克斯上限
-        p1Live.MaxEnchantmentSlots = Math.Max(p1Live.MaxEnchantmentSlots, maxEnchantmentSlots);
+            day: (int)Math.Max(1u, run.Day),
+            hour: (int)Math.Max(1u, run.Hour),
+            level: Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
+            run: run,
+            customRules: customRulesOverride ?? run.CustomRules,
+            cards: ownedEntries.Select(c => c.CoreCard),
+            skills: ownedEntries.Where(c => c.Type == ECardType.Skill).Select(c => c.CoreCard),
+            explicitSlotFloor: maxEnchantmentSlots,
+            applyLayeredPlayerState: true);
         p1Live.Hand.UnlockedMask = run.UnlockedSlots;
         return p1Live;
     }
@@ -2378,29 +2337,26 @@ public sealed class ArenaDuelService
             specSkills: spec.Skills,
             explicitSlotFloor: maxEnchantmentSlotsOverride ?? 1);
 
-        var ps = new PlayerState(
+        var ps = PlayerStateFactory.CreateForArena(
             playerId: playerId,
             displayName: displayName,
             hero: safeHero,
             initialHealthMax: safeHp,
             initialPrestige: Math.Clamp(spec.Prestige ?? 20, 0, 100),
             initialGold: Math.Max(0, spec.Gold),
+            initialIncome: income,
             unlockedHandSlots: 10,
-            initialIncome: income)
-        {
-            Day = safeDay,
-            Hour = 6,
-            Level = safeLevel,
-            Wins = Math.Max(0, spec.Wins),
-            Losses = Math.Max(0, spec.Losses),
-            InitialCombatShield = Math.Max(0, spec.Shield),
-            InitialCombatBurn = Math.Max(0, spec.Burn),
-            InitialCombatPoison = Math.Max(0, spec.Poison),
-            Shield = Math.Max(0, spec.Shield),
-            Burn = Math.Max(0, spec.Burn),
-            Poison = Math.Max(0, spec.Poison),
-            MaxEnchantmentSlots = initialMaxEnchantmentSlots,
-        };
+            day: safeDay,
+            hour: 6,
+            level: safeLevel,
+            wins: Math.Max(0, spec.Wins),
+            losses: Math.Max(0, spec.Losses),
+            initialShield: Math.Max(0, spec.Shield),
+            initialBurn: Math.Max(0, spec.Burn),
+            initialPoison: Math.Max(0, spec.Poison),
+            customRules: customRules,
+            extraSkillTemplateIds: spec.Skills?.Select(s => s?.TemplateId),
+            explicitSlotFloor: initialMaxEnchantmentSlots);
         ps.Attributes["Income"] = income;
         if (spec.HealthRegen > 0) ps.Attributes["HealthRegen"] = spec.HealthRegen;
         if (spec.CritChance > 0) ps.Attributes["CritChance"] = Math.Clamp(spec.CritChance, 0, 100);

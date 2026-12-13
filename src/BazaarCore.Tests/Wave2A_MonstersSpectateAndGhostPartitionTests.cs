@@ -197,6 +197,7 @@ public sealed class Wave2A_MonstersSpectateAndGhostPartitionTests
               "startingTier": "Bronze",
               "titleZh": "星界之剑",
               "titleEn": "Astral Sword",
+              "descZh": "造成 25 点星界伤害。",
               "attributes": { "CooldownMax": 3000, "DamageAmount": 25 }
             }
             """);

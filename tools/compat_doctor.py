@@ -35,6 +35,18 @@ from collections import Counter, defaultdict
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from build_zh_overlay import (  # noqa: E402
+    is_official_entry_untranslated_english,
+    load_zh_bytes_entries,
+)
+from arch_precommit_guard import (  # noqa: E402
+    scan_v17_antiregression_rules,
+)
+
 MAIN_REPO_FALLBACK = pathlib.Path(r".")
 DEFAULT_STEAM_DIR = pathlib.Path(r"<THE_BAZAAR_GAME_DIR>")
 
@@ -467,13 +479,11 @@ def run_stage3_l10n_diff(
     valid_cards_path: pathlib.Path | None,
     todo_out_path: pathlib.Path,
 ) -> dict[str, Any]:
-    zh_hashes: set[str] = set()
+    # 统一复用 tools/build_zh_overlay.py 权威真源（load_zh_bytes_entries + is_official_entry_untranslated_english），
+    # 将官服 zh-CN.bytes 留存未译英文视为未覆盖，根治双套汉化口径漂移（活雷 #1）。
+    zh_entries: dict[str, str] = {}
     if zh_bytes_path and zh_bytes_path.is_file():
-        zconn = sqlite3.connect(f"file:{zh_bytes_path}?mode=ro", uri=True)
-        try:
-            zh_hashes = {row[0] for row in zconn.execute("SELECT hash FROM translation")}
-        finally:
-            zconn.close()
+        zh_entries = load_zh_bytes_entries(zh_bytes_path)
 
     overlay_hashes: set[str] = set()
     overlay_meta: dict[str, Any] = {}
@@ -508,13 +518,19 @@ def run_stage3_l10n_diff(
                         referenced_ids.add(g.lower())
 
         missing_official: dict[str, dict[str, Any]] = {}
+        official_untranslated_hashes: set[str] = set()
 
         def record(text: Any, kind: str, cid: str, ctype: str, in_wl: bool, is_active: bool) -> None:
             if not isinstance(text, str) or not text.strip():
                 return
             h = md5_utf8(text)
-            if h in zh_hashes:
-                return
+            official_raw_zh = ""
+            if h in zh_entries:
+                if is_official_entry_untranslated_english(text, zh_entries[h]):
+                    official_untranslated_hashes.add(h)
+                    official_raw_zh = zh_entries[h]
+                else:
+                    return
             rec = missing_official.get(h)
             if rec is None:
                 rec = {
@@ -525,8 +541,13 @@ def run_stage3_l10n_diff(
                     "sampleCardIds": [],
                     "inWhitelist": False,
                     "activeVisible": False,
+                    "officialUntranslated": bool(official_raw_zh),
+                    "officialRawZh": official_raw_zh,
                 }
                 missing_official[h] = rec
+            elif official_raw_zh and not rec["officialUntranslated"]:
+                rec["officialUntranslated"] = True
+                rec["officialRawZh"] = official_raw_zh
             rec["kinds"].add(kind)
             if ctype:
                 rec["types"].add(ctype)
@@ -562,7 +583,7 @@ def run_stage3_l10n_diff(
                                 if isinstance(tt, dict) and isinstance(tt.get("Content"), dict):
                                     record(tt["Content"].get("Text"), "quest", cid, ctype, in_wl, is_act)
                     if isinstance(q.get("Reward"), dict):
-                        for tt in q["Reward"].get("Tooltips") or []:
+                        for tt in (q["Reward"].get("Tooltips") or []) + ((q["Reward"].get("Localization") or {}).get("Tooltips") or []):
                             if isinstance(tt, dict) and isinstance(tt.get("Content"), dict):
                                 record(tt["Content"].get("Text"), "quest_reward", cid, ctype, in_wl, is_act)
 
@@ -574,6 +595,34 @@ def run_stage3_l10n_diff(
                 record(loc["Title"].get("Text"), "challenge_title", chid, "Challenge", True, is_act)
             if isinstance(loc.get("Description"), dict):
                 record(loc["Description"].get("Text"), "challenge_desc", chid, "Challenge", True, is_act)
+
+        # 与 build_zh_overlay.py 对齐：同步核验 collectibles（非白名单）与 tooltips（关键词说明表）
+        try:
+            for colid, b in conn.execute("SELECT Id, Data FROM collectibles"):
+                parsed = json.loads(b.decode("utf-8"))
+                col_items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+                for col in col_items:
+                    if not isinstance(col, dict):
+                        continue
+                    loc = col.get("Localization") or {}
+                    if isinstance(loc, dict):
+                        if isinstance(loc.get("Title"), dict):
+                            record(loc["Title"].get("Text"), "collectible_title", str(col.get("Id") or colid), "Collectible", False, False)
+                        if isinstance(loc.get("Description"), dict):
+                            record(loc["Description"].get("Text"), "collectible_desc", str(col.get("Id") or colid), "Collectible", False, False)
+        except sqlite3.OperationalError:
+            pass
+
+        try:
+            for ttid, b in conn.execute("SELECT Id, Data FROM tooltips"):
+                tt_map = json.loads(b.decode("utf-8"))
+                if isinstance(tt_map, dict):
+                    for entry in tt_map.values():
+                        if isinstance(entry, dict):
+                            record(entry.get("Tag"), "keyword_tag", ttid, "Tooltip", True, True)
+                            record(entry.get("Keyword"), "keyword_desc", ttid, "Tooltip", True, True)
+        except sqlite3.OperationalError:
+            pass
 
         for hero in ("Common", "Hero8", "The Dragons"):
             record(hero, "hero_enum", "", "Hero", True, True)
@@ -592,6 +641,9 @@ def run_stage3_l10n_diff(
             "kinds": sorted(rec["kinds"]),
             "sampleCardIds": rec["sampleCardIds"],
         }
+        if rec["officialUntranslated"]:
+            item["officialUntranslated"] = True
+            item["officialRawZh"] = rec["officialRawZh"]
         if rec["activeVisible"]:
             rem_p0.append(item)
         elif rec["inWhitelist"]:
@@ -613,6 +665,7 @@ def run_stage3_l10n_diff(
     base_active = sum(1 for r in missing_official.values() if r["activeVisible"])
     base_wl = sum(1 for r in missing_official.values() if r["inWhitelist"])
     rem_total = len(rem_p0) + len(rem_p1) + len(rem_p2)
+    official_untrans_remaining = sum(1 for h in official_untranslated_hashes if h not in overlay_hashes)
 
     status = "GREEN"
     if rem_p0:
@@ -623,7 +676,9 @@ def run_stage3_l10n_diff(
     return {
         "status": status,
         "zhBytesPath": str(zh_bytes_path) if zh_bytes_path else None,
-        "zhBytesEntries": len(zh_hashes),
+        "zhBytesEntries": len(zh_entries),
+        "officialUntranslatedDetected": len(official_untranslated_hashes),
+        "officialUntranslatedRemaining": official_untrans_remaining,
         "overlay": overlay_meta,
         "todoTemplatePath": str(todo_out_path),
         "beforeOverlay": {
@@ -686,7 +741,11 @@ def scan_launcher_hooks_and_fields(launcher_dir: pathlib.Path) -> tuple[list[dic
         r'\b(\w+)\s*(?:\?\?)?=\s*typeof\(\s*([A-Za-z0-9_.]+)\s*\)(?!\s*\.(?:Assembly|GetNestedType))'
     )
     re_method_assign = re.compile(
-        r'\b(\w+)\s*(?:\?\?)?=\s*(?:AccessTools\.(Method|PropertyGetter|PropertySetter)|(\w+)\??\.GetMethod)\(\s*(?:typeof\(([^)]+)\)\s*,\s*|(\w+)\s*,\s*)?(?:nameof\(([^)]+)\)|"([^"]+)")([^;]*)'
+        r'\b(\w+)\s*(?:\?\?)?=\s*(?:[A-Za-z0-9_.\s!=&|()<>]+\?\s*)?(?:AccessTools\.(Method|PropertyGetter|PropertySetter)|(\w+)\??\.GetMethod)\(\s*(?:typeof\(([^)]+)\)\s*,\s*|(\w+)\s*,\s*)?(?:nameof\(([^)]+)\)|"([^"]+)")([^;]*)'
+    )
+    re_prop_accessor_assign = re.compile(
+        r'\b(\w+)\s*(?:\?\?)?=\s*(?:typeof\(([^)]+)\)|(\w+))\s*\??\.\s*GetProperty\(\s*(?:nameof\(([^)]+)\)|"([^"]+)")[^;]*?\.\s*(GetGetMethod|GetSetMethod)\s*\(',
+        re.S,
     )
     re_inline_patch_access = re.compile(
         r'(?:TryPatchMethod|PatchMethodSafe)\s*\(\s*AccessTools\.(Method|PropertyGetter|PropertySetter)\(\s*(?:typeof\(([^)]+)\)|(\w+))\s*,\s*(?:nameof\(([^)]+)\)|"([^"]+)")([^)]*)\)',
@@ -820,12 +879,41 @@ def scan_launcher_hooks_and_fields(launcher_dir: pathlib.Path) -> tuple[list[dic
         if cur_lines:
             blocks.append((cur_start, cur_lines))
 
+        # Pass 2a: 预收集各方法块内对类级下划线 MethodInfo 静态字段（如 ClientVfxAudioHygiene._projPlayMethod）的绑定
+        class_method_vars: dict[str, tuple[str, str, str, str]] = {}
+        for _, b_lines in blocks:
+            b_text = "\n".join(b_lines)
+            local_types_pre = dict(class_var_types)
+            extract_type_bindings_into(b_text, local_types_pre, only_underscore_fields=False)
+            for m in re_method_assign.finditer(b_text):
+                mvar, ac_kind, getm_tvar, typeof_t, arg_tvar, nameof_m, str_m, rest = (
+                    m.group(1), m.group(2) or "Method", m.group(3), m.group(4), m.group(5), m.group(6), m.group(7), m.group(8) or ""
+                )
+                if not mvar.startswith("_"):
+                    continue
+                tname = clean_type(typeof_t) if typeof_t else local_types_pre.get(getm_tvar or arg_tvar or "", "")
+                mname = nameof_m.split(".")[-1] if nameof_m else (str_m or "")
+                sig = "sig" if ("new[]" in rest or "EmptyTypes" in rest or "new Type" in rest) else ""
+                if tname and mname:
+                    class_method_vars[mvar] = (tname, mname, ac_kind, sig)
+            for m in re_prop_accessor_assign.finditer(b_text):
+                mvar, typeof_t, tvar, nameof_p, str_p, acc_kind = (
+                    m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+                )
+                if not mvar.startswith("_"):
+                    continue
+                tname = clean_type(typeof_t) if typeof_t else local_types_pre.get(tvar or "", "")
+                pname = nameof_p.split(".")[-1] if nameof_p else (str_p or "")
+                kind = "PropertyGetter" if acc_kind == "GetGetMethod" else "PropertySetter"
+                if tname and pname:
+                    class_method_vars[mvar] = (tname, pname, kind, "sig")
+
         for b_start, b_lines in blocks:
             b_text = "\n".join(b_lines)
             local_types = dict(class_var_types)
             extract_type_bindings_into(b_text, local_types, only_underscore_fields=False)
 
-            method_vars: dict[str, tuple[str, str, str, str]] = {}
+            method_vars: dict[str, tuple[str, str, str, str]] = dict(class_method_vars)
             for m in re_method_assign.finditer(b_text):
                 mvar, ac_kind, getm_tvar, typeof_t, arg_tvar, nameof_m, str_m, rest = (
                     m.group(1), m.group(2) or "Method", m.group(3), m.group(4), m.group(5), m.group(6), m.group(7), m.group(8) or ""
@@ -835,6 +923,15 @@ def scan_launcher_hooks_and_fields(launcher_dir: pathlib.Path) -> tuple[list[dic
                 sig = "sig" if ("new[]" in rest or "EmptyTypes" in rest or "new Type" in rest) else ""
                 if tname and mname:
                     method_vars[mvar] = (tname, mname, ac_kind, sig)
+            for m in re_prop_accessor_assign.finditer(b_text):
+                mvar, typeof_t, tvar, nameof_p, str_p, acc_kind = (
+                    m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+                )
+                tname = clean_type(typeof_t) if typeof_t else local_types.get(tvar or "", "")
+                pname = nameof_p.split(".")[-1] if nameof_p else (str_p or "")
+                kind = "PropertyGetter" if acc_kind == "GetGetMethod" else "PropertySetter"
+                if tname and pname:
+                    method_vars[mvar] = (tname, pname, kind, "sig")
 
             for m in re_inline_patch_access.finditer(b_text):
                 lineno = b_start + b_text[:m.start()].count("\n")
@@ -864,6 +961,20 @@ def scan_launcher_hooks_and_fields(launcher_dir: pathlib.Path) -> tuple[list[dic
                         lineno = b_start + b_text[:m.start()].count("\n")
                         for lit in re.findall(r'"([^"]+)"', fm.group(2)):
                             add_hook(fname, lineno, tname_loop, lit, "Method", "", deterministic_safe=True)
+                    # 兼容 foreach (var m in bmType.GetMethods(...)) { if (m.Name != "SpawnCards") continue; ... patcher.TryPatchMethod(m, ...); }
+                    for fm in re.finditer(
+                        r'foreach\s*\(\s*var\s+'
+                        + re.escape(mvar)
+                        + r'\s+in\s+(\w+)\s*\??\.\s*GetMethods\s*\([^)]*\)\s*\)\s*\{[^}]{0,450}?\b'
+                        + re.escape(mvar)
+                        + r'\.Name\s*(?:!=|==)\s*"([^"]+)"',
+                        b_text,
+                        re.S,
+                    ):
+                        tname_loop = local_types.get(fm.group(1), "")
+                        if tname_loop:
+                            lineno = b_start + b_text[:m.start()].count("\n")
+                            add_hook(fname, lineno, tname_loop, fm.group(2), "Method", "sig", deterministic_safe=True)
 
             for m in re_trypatch.finditer(b_text):
                 lineno = b_start + b_text[:m.start()].count("\n")
@@ -1756,6 +1867,161 @@ def run_zero_shell_architecture_gate(
     return checks_passed, violations
 
 
+LAYER3_CORE_STABILITY_CLASSES: tuple[str, ...] = (
+    "BoardManager",
+    "CarpetController",
+    "TransitionInComponent",
+    "TransitionOutComponent",
+    "NewDayTransitionController",
+    "Projectile",
+    "AbilityVFX",
+    "CardVFXController",
+    "ExperienceBarController",
+    "EncounterPicker",
+    "EncounterPickerMapController",
+    "PooledScrollRectBase",
+)
+
+
+def run_layer3_hook_parity_gate(
+    repo_root: pathlib.Path,
+    launcher_dir: pathlib.Path,
+    android_scan: dict[str, Any],
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """
+    v17.1 核心稳定域 PC<->Android Hook 差异矩阵硬门禁：
+      - 锁定 12 个高危稳定性原版类（LAYER3_CORE_STABILITY_CLASSES）；
+      - 比对 PC Harmony 钩子 Class.Method vs Android SafeInstallHook Class.Method；
+      - 凡仅 PC 挂载而 Android 未挂载的稳定域钩子，必须在 tools/layer3_parity_manifest.json 的
+        pc_only_allowlist 中显式登记并写明非空 android_na_reason，否则直接阻断 --strict！
+    """
+    checks_passed: list[str] = []
+    violations: list[str] = []
+    manifest_path = repo_root / "tools" / "layer3_parity_manifest.json"
+    summary: dict[str, Any] = {
+        "manifestPath": str(manifest_path),
+        "lockedClassCount": len(LAYER3_CORE_STABILITY_CLASSES),
+        "pcCoreHooks": 0,
+        "parityOkCount": 0,
+        "allowlistedPcOnlyCount": 0,
+        "unregisteredPcOnly": [],
+        "promotedToParity": [],
+    }
+
+    if not manifest_path.is_file():
+        violations.append(
+            "[Layer3 HookParity] 缺少核心稳定域双端 Hook 差异矩阵清单 tools/layer3_parity_manifest.json"
+        )
+        return checks_passed, violations, summary
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except Exception as ex:
+        violations.append(
+            f"[Layer3 HookParity] tools/layer3_parity_manifest.json 解析失败: {ex}"
+        )
+        return checks_passed, violations, summary
+
+    if not isinstance(manifest, dict):
+        violations.append("[Layer3 HookParity] tools/layer3_parity_manifest.json 根节点必须为 JSON 对象")
+        return checks_passed, violations, summary
+
+    raw_locked = manifest.get("locked_classes")
+    if not isinstance(raw_locked, list):
+        violations.append("[Layer3 HookParity] layer3_parity_manifest.json 缺少 locked_classes 数组")
+        return checks_passed, violations, summary
+    locked_set = {str(x).strip() for x in raw_locked if isinstance(x, str) and x.strip()}
+    missing_locked = [c for c in LAYER3_CORE_STABILITY_CLASSES if c not in locked_set]
+    if missing_locked:
+        violations.append(
+            "[Layer3 HookParity] layer3_parity_manifest.json 的 locked_classes 缺失必需高危稳定类: "
+            + ", ".join(missing_locked)
+        )
+    effective_locked = set(LAYER3_CORE_STABILITY_CLASSES) | locked_set
+
+    allowlist = manifest.get("pc_only_allowlist")
+    if not isinstance(allowlist, dict):
+        violations.append("[Layer3 HookParity] layer3_parity_manifest.json 缺少 pc_only_allowlist 对象")
+        return checks_passed, violations, summary
+
+    # 校验白名单每条记录都具备非空且有实质内容的 android_na_reason
+    valid_allowlist: dict[str, str] = {}
+    for entry_key, entry_val in sorted(allowlist.items()):
+        reason = ""
+        if isinstance(entry_val, dict):
+            reason = str(entry_val.get("android_na_reason") or "").strip()
+        elif isinstance(entry_val, str):
+            reason = entry_val.strip()
+        if len(reason) < 8:
+            violations.append(
+                f"[Layer3 HookParity] layer3_parity_manifest.json 条目 `{entry_key}` 缺少有效 android_na_reason（不得为空或占位符）"
+            )
+        else:
+            valid_allowlist[str(entry_key).strip()] = reason
+
+    if android_scan.get("skipped"):
+        if not violations:
+            checks_passed.append(
+                f"Layer3 核心稳定域差异矩阵清单格式校验通过（12 个高危类，{len(valid_allowlist)} 条 PC-only 豁免均含有效原因；未检出相邻安卓仓跳过实扫对比）"
+            )
+        return checks_passed, violations, summary
+
+    def _collect_core_hooks(hook_rows: list[dict[str, Any]]) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = defaultdict(list)
+        for h in hook_rows:
+            mname = str(h.get("methodName") or "").strip()
+            if not mname or mname == "?":
+                continue
+            loc = f"{h.get('file', '?')}:{h.get('line', 0)}"
+            for cand in str(h.get("typeName") or "").split("|"):
+                cand = cand.strip()
+                if not cand:
+                    continue
+                short_cls = cand.split(".")[-1]
+                base_cls = short_cls.split("+")[0]
+                if base_cls in effective_locked:
+                    k = f"{short_cls}.{mname}"
+                    if loc not in out[k]:
+                        out[k].append(loc)
+        return out
+
+    pc_hooks_all, _ = scan_launcher_hooks_and_fields(launcher_dir)
+    pc_core = _collect_core_hooks(pc_hooks_all)
+    an_core = _collect_core_hooks(android_scan.get("hooks") or [])
+
+    parity_ok: list[str] = []
+    allowlisted_pc_only: list[str] = []
+    unregistered_pc_only: list[dict[str, Any]] = []
+    promoted_to_parity: list[str] = []
+
+    for key in sorted(pc_core):
+        if key in an_core:
+            parity_ok.append(key)
+            if key in valid_allowlist:
+                promoted_to_parity.append(key)
+        elif key in valid_allowlist:
+            allowlisted_pc_only.append(key)
+        else:
+            unregistered_pc_only.append({"hook": key, "pcLocations": pc_core[key]})
+            violations.append(
+                f"[Layer3 HookParity] 高危稳定域 PC 单边 Hook `{key}`（{', '.join(pc_core[key])}）在 Android 未对称挂载，"
+                f"且未在 tools/layer3_parity_manifest.json 的 pc_only_allowlist 登记非空 android_na_reason！"
+            )
+
+    summary["pcCoreHooks"] = len(pc_core)
+    summary["parityOkCount"] = len(parity_ok)
+    summary["allowlistedPcOnlyCount"] = len(allowlisted_pc_only)
+    summary["unregisteredPcOnly"] = unregistered_pc_only
+    summary["promotedToParity"] = promoted_to_parity
+
+    if not violations:
+        checks_passed.append(
+            f"Layer3 核心稳定域双端 Hook 差异矩阵通过（12 类共 {len(pc_core)} 项 PC 钩子：PARITY_OK {len(parity_ok)} 项 + 显式登记 PC-only {len(allowlisted_pc_only)} 项，0 项漏登记）"
+        )
+
+    return checks_passed, violations, summary
+
+
 def run_stage5_architecture_audit(
     repo_root: pathlib.Path,
     launcher_dir: pathlib.Path,
@@ -1937,6 +2203,47 @@ def run_stage5_architecture_audit(
     checks_passed.extend(zs_passed)
     violations.extend(zs_violations)
 
+    # 3e. v17 五层统一收敛体系防反噬静态硬门禁（Rule A–E，与 arch_precommit_guard.py 100% 同源共用）
+    v17_errs: list[str] = []
+    v17_scanned = 0
+    v17_targets: list[tuple[pathlib.Path, pathlib.Path, tuple[str, ...]]] = [
+        (repo_root / "src" / "BazaarServer", repo_root, (".cs",)),
+        (launcher_dir, repo_root, (".cs",)),
+    ]
+    if android_repo.is_dir() and (android_repo / "native-hook").is_dir():
+        v17_targets.append((android_repo / "native-hook", android_repo, (".cpp", ".hpp", ".h", ".cc")))
+
+    for scan_dir, base_root, exts in v17_targets:
+        if not scan_dir.is_dir():
+            continue
+        for fp in sorted(scan_dir.rglob("*")):
+            if not fp.is_file() or fp.suffix.lower() not in exts:
+                continue
+            if any(part in ("bin", "obj", "BazaarCore.Tests", "TestFixtures") for part in fp.parts):
+                continue
+            v17_scanned += 1
+            rel = fp.relative_to(base_root).as_posix()
+            clean = _strip_c_style_comments(fp.read_text(encoding="utf-8", errors="ignore"))
+            for err in scan_v17_antiregression_rules(rel, clean):
+                prefix = "[v17 Rule Android] " if base_root == android_repo else "[v17 Rule] "
+                v17_errs.append(prefix + err)
+
+    # 额外确认关键载体文件本身未被删除（Rule D / Rule E 文件存在性兜底）
+    p_native_opt = launcher_dir / "Modules" / "NativeOptionsDadaozhaSection.cs"
+    if not p_native_opt.is_file():
+        v17_errs.append("[v17 Rule D] 缺少原生设置页模块 src/BazaarLauncher/Modules/NativeOptionsDadaozhaSection.cs")
+    if android_repo.is_dir():
+        p_an_perf = android_repo / "native-hook" / "bazaar_mobile_perf.hpp"
+        if not p_an_perf.is_file():
+            v17_errs.append("[v17 Rule E] 缺少 Android 性能/异常堆栈模块 native-hook/bazaar_mobile_perf.hpp")
+
+    if v17_errs:
+        violations.extend(v17_errs)
+    else:
+        checks_passed.append(
+            f"v17.1 防反噬硬门禁（Rule A–E/H）通过：已扫双仓 {v17_scanned} 份核心源码，0 处裸 new PlayerState / 裸弹体 StopAllCoroutines / 未守卫 FaceUp / 丑 UI 回流 / 丢异常堆栈 / 影子真值副本"
+        )
+
     # 4. Android 原生 Hook 契约 + Mono.Cecil 符号存活核验
     android_scan = scan_android_hooks_and_contracts(android_repo)
     android_dead: list[dict[str, Any]] = []
@@ -1977,6 +2284,13 @@ def run_stage5_architecture_audit(
                     if not android_dead:
                         checks_passed.append(f"Layer3 Android 全部 {android_alive_cnt}/{android_game_cnt} 个游戏 IL2CPP Hook 实机符号 100% 存活且 0 重复碰撞")
 
+    # 5. v17.1 核心稳定域 PC<->Android Hook 差异矩阵硬门禁（12 个高危稳定性原版类）
+    parity_passed, parity_violations, parity_summary = run_layer3_hook_parity_gate(
+        repo_root, launcher_dir, android_scan
+    )
+    checks_passed.extend(parity_passed)
+    violations.extend(parity_violations)
+
     status = "RED" if violations else "GREEN"
     return {
         "status": status,
@@ -1984,6 +2298,7 @@ def run_stage5_architecture_audit(
         "androidGameHooks": android_game_cnt,
         "androidAliveHooks": android_alive_cnt,
         "androidDeadHooks": android_dead,
+        "layer3HookParity": parity_summary,
         "checksPassed": checks_passed,
         "violations": violations,
     }
@@ -2198,7 +2513,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         "## 3. Stage 3：全链路汉化覆盖率与增量待翻导出",
         "",
-        f"- **官方 `zh-CN.bytes`**：{s3['zhBytesEntries']:,} 条",
+        f"- **官方 `zh-CN.bytes`**：{s3['zhBytesEntries']:,} 条（其中检出官服留存未译英文 {s3.get('officialUntranslatedDetected', 0):,} 条，叠加外挂后剩余未覆盖 **{s3.get('officialUntranslatedRemaining', 0)}** 条）",
         f"- **外挂词典 `custom_zh_overlay.json`**：版本 `{s3['overlay'].get('revision', '未加载')}`，`sha256={str(s3['overlay'].get('sha256', ''))[:16]}...`",
         f"- **待翻模板已导出至**：`{s3['todoTemplatePath']}`",
         "",
@@ -2264,6 +2579,13 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         f"- **Android 游戏 IL2CPP Hook 存活率**：**{s5.get('androidAliveHooks', 0)} / {s5.get('androidGameHooks', 0)}**",
     ])
+    hp = s5.get("layer3HookParity") or {}
+    if hp:
+        lines.append(
+            f"- **核心稳定域 12 类双端 Hook 差异矩阵**：PC 共 **{hp.get('pcCoreHooks', 0)}** 项"
+            f"（`PARITY_OK` **{hp.get('parityOkCount', 0)}** + 显式登记 PC-only **{hp.get('allowlistedPcOnlyCount', 0)}**，"
+            f"漏登记 **{len(hp.get('unregisteredPcOnly') or [])}**）"
+        )
     for cp in s5.get("checksPassed", []):
         lines.append(f"- ✅ {cp}")
     for vio in s5.get("violations", []):

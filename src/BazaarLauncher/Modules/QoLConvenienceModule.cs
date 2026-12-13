@@ -2805,6 +2805,28 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         }
     }
 
+    /// <summary>
+    /// Layer 3-2 能力前置真值护盾（与 CompatAuditPatch.Wave5Stability 同构）：
+    /// 写入 Animator Bool 参数前强制校验已初始化、活跃且存在同名 Bool 参数，防止缺参动画机抛告警或死循环。
+    /// </summary>
+    private static bool AnimatorHasBoolParam(Animator anim, int paramHash)
+    {
+        if (anim == null || !anim.isInitialized || !anim.isActiveAndEnabled || anim.runtimeAnimatorController == null)
+            return false;
+        try
+        {
+            var parameters = anim.parameters;
+            if (parameters == null) return false;
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                if (parameters[i].nameHash == paramHash && parameters[i].type == AnimatorControllerParameterType.Bool)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     private static async Task FastRevealItemsAsync(IList cards)
     {
         try
@@ -2826,7 +2848,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
                 try
                 {
-                    if (_cardAnimatorProp?.GetValue(cardCtrl) is Animator anim && anim != null && anim.isInitialized)
+                    if (_cardAnimatorProp?.GetValue(cardCtrl) is Animator anim && AnimatorHasBoolParam(anim, _cardFaceUpHash))
                     {
                         anim.SetBool(_cardFaceUpHash, true);
                     }

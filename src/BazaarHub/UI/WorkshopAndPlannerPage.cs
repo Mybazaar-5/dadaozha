@@ -41,7 +41,7 @@ public sealed class WorkshopAndPlannerPage : UserControl
         // ── 1. 顶部标题条 ────────────────────────────────────────────────
         var header = new SectionHeaderBar(
             "工坊与编排",
-            "在系统外部浏览器中打开当前服务端的创意工坊编辑器（/workshop）与种子对手编排台（/planner）；单机模式将自动拉起本地服务端。");
+            "在浏览器中打开创意工坊编辑器（/workshop）与种子对手编排台（/planner）。");
         root.Controls.Add(header, 0, 0);
 
         // ── 2. 双主卡：创意工坊编辑器 + 种子与每日对手编排台 ──────────────
@@ -60,7 +60,7 @@ public sealed class WorkshopAndPlannerPage : UserControl
             badge: "/workshop",
             accent: HubTheme.Gold,
             title: "创意工坊编辑器",
-            description: "零代码可视化制作自定义物品、技能、奇遇事件与纯视觉换肤包，支持卡图上传、一键打包 .bazaarmod.zip 与热加载测试。",
+            description: "可视化制作自定义物品、技能、奇遇事件与换肤包，支持上传卡图与打包测试。",
             buttonText: "外部浏览器打开 /workshop",
             buttonVariant: GoldButtonVariant.PrimaryGold,
             onClick: () => OpenWorkshopRequested?.Invoke());
@@ -70,7 +70,7 @@ public sealed class WorkshopAndPlannerPage : UserControl
             badge: "/planner",
             accent: HubTheme.StatusBlue,
             title: "种子与每日对手编排台",
-            description: "定制对局种子、编排 1~10 天固定对手剧本、浏览蓝图与历史战报复盘；保存后在游戏内开局即刻生效。",
+            description: "自定义对局种子与 1~10 天对手阵容，查看历史战报复盘。",
             buttonText: "外部浏览器打开 /planner",
             buttonVariant: GoldButtonVariant.OutlineGold,
             onClick: () => OpenPlannerRequested?.Invoke());
@@ -110,7 +110,7 @@ public sealed class WorkshopAndPlannerPage : UserControl
         };
         var lblGuide = new Label
         {
-            Text = "说明：\n• 局内按 F8 聚焦高频玩法操作（模式玩法 / 沙盒发卡 / Mod / 社交），游戏设置已归入原版「ESC → 设置 → 大盗扎」。\n• 创作/编排类大屏重交互工具统一从本页外跳系统浏览器，享受完整键鼠与多标签体验，且不占用游戏与启动器常驻内存。",
+            Text = "提示：\n• 游戏内按 F8 可切换玩法模式、沙盒发卡与管理 Mod；常规设置位于「ESC → 设置 → 大盗扎」。\n• 点击上方按钮将在系统默认浏览器中打开编辑页面。",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             AutoSize = true,

@@ -48,6 +48,7 @@ internal static class ClientLifecycleTruth
     private static FieldInfo _appStateInputBlocksField;
     private static MethodInfo _appStateBlockInputSetter;
     private static double _pendingXpBlockedSinceSec = -1.0;
+    private static double _pendingDayWithoutActiveSinceSec = -1.0;
 
     internal readonly struct BoardInteractionResetReport
     {
@@ -213,15 +214,99 @@ internal static class ClientLifecycleTruth
         return false;
     }
 
-    internal static bool IsNewDayTransitionActiveOrPending()
+    internal static void ResetPendingDayChangedGateClock()
+    {
+        _pendingDayWithoutActiveSinceSec = -1.0;
+    }
+
+    /// <summary>
+    /// 检测是否存在会阻塞 <c>TransitionOutComponent.ProcessEncounterOut()</c> 推进到 <c>ClearBoardTriggerComponent.Show()</c> -&gt; <c>PlayNewDay()</c> 的前置阻塞源。
+    /// </summary>
+    internal static bool HasPreNewDayBlocker()
     {
         try
         {
-            var nd = Data.NewDayTransitionController;
-            if (IsUnityAlive(nd) && (nd.IsActive || nd.HasPendingDayChanged))
+            if (Data.TransitionOut != null && Data.TransitionOut.IsProcessing)
+                return true;
+            if (Data.CardRemoval != null && Data.CardRemoval.HasCardsPendingRemoval())
+                return true;
+            if (Data.VisualSequenceGate != null && !Data.VisualSequenceGate.IsReadyToProceed)
+                return true;
+            if (ExperienceBarController.HasPendingExperience())
                 return true;
         }
         catch { }
+        return false;
+    }
+
+    internal static bool IsNewDayTransitionActiveOrPending()
+        => IsNewDayTransitionActiveOrPending(out _, out _, out _);
+
+    /// <summary>
+    /// B145 / L3-1 死人开关律跨天门控（与 Android 1:1 对称）：
+    /// 1. 真正正在播放新日动画（<c>nd.IsActive == true</c>）时恒返 <c>true</c>（永不打断正常播放）；
+    /// 2. 仅 <c>nd.HasPendingDayChanged == true</c> 但尚未进入播放态时，通过
+    ///    <see cref="ClientLifecycleDecisionMath.ShouldBypassStuckPendingDayChangedGate"/> 引入最大阻断窗口（前置阻塞 2.2s / 孤儿滞留 4.5s）；
+    ///    超时后返回 <c>false</c> 且置 <paramref name="bypassedByDeadManSwitch"/>=<c>true</c>，不再短路封死 Layer 4 自愈。
+    /// </summary>
+    internal static bool IsNewDayTransitionActiveOrPending(
+        out bool bypassedByDeadManSwitch,
+        out bool hasPreNewDayBlocker,
+        out double pendingElapsedSec)
+    {
+        bypassedByDeadManSwitch = false;
+        hasPreNewDayBlocker = false;
+        pendingElapsedSec = 0.0;
+        try
+        {
+            var nd = Data.NewDayTransitionController;
+            if (!IsUnityAlive(nd))
+            {
+                _pendingDayWithoutActiveSinceSec = -1.0;
+                return false;
+            }
+            if (nd.IsActive)
+            {
+                _pendingDayWithoutActiveSinceSec = -1.0;
+                return true;
+            }
+            if (!nd.HasPendingDayChanged)
+            {
+                _pendingDayWithoutActiveSinceSec = -1.0;
+                return false;
+            }
+
+            // 暂停期间冻结死人开关计时，避免玩家主动暂停导致误触
+            if (Time.timeScale <= 0.001f)
+            {
+                _pendingDayWithoutActiveSinceSec = -1.0;
+                return true;
+            }
+
+            double nowSec = Time.unscaledTime;
+            if (_pendingDayWithoutActiveSinceSec < 0.0 || nowSec < _pendingDayWithoutActiveSinceSec)
+            {
+                _pendingDayWithoutActiveSinceSec = nowSec;
+            }
+            pendingElapsedSec = Math.Max(0.0, nowSec - _pendingDayWithoutActiveSinceSec);
+            hasPreNewDayBlocker = HasPreNewDayBlocker();
+
+            if (ClientLifecycleDecisionMath.ShouldBypassStuckPendingDayChangedGate(
+                isNewDayActive: false,
+                hasPendingDayChanged: true,
+                hasPreNewDayBlocker: hasPreNewDayBlocker,
+                pendingWithoutActiveElapsedSec: pendingElapsedSec))
+            {
+                bypassedByDeadManSwitch = true;
+                return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            _pendingDayWithoutActiveSinceSec = -1.0;
+        }
         return false;
     }
 
@@ -511,6 +596,7 @@ internal static class ClientLifecycleTruth
     internal static void ResetPendingExperienceStorageBlockClock()
     {
         _pendingXpBlockedSinceSec = -1.0;
+        _pendingDayWithoutActiveSinceSec = -1.0;
     }
 
     /// <summary>

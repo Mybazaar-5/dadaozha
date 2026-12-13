@@ -65,10 +65,10 @@ public sealed class UpdateSyncPage : UserControl
         // ── 1. 顶部标题条（零硬编码坐标）─────────────────────────────────
         var btnUpdateGuide = new GoldButton
         {
-            Text = "PC 更新说明",
+            Text = "更新说明",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Warning,
-            Size = new Size(122, 34),
+            Size = new Size(110, 34),
             Margin = new Padding(0, 0, 8, 0)
         };
         btnUpdateGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
@@ -95,7 +95,7 @@ public sealed class UpdateSyncPage : UserControl
 
         var header = new SectionHeaderBar(
             "Mod 与换肤",
-            "管理纯视觉换肤包与玩法 Mod（支持下载/上传/本地与服务端删除卸载）、插件资产同步及全闪卡快捷开关。",
+            "管理换肤与玩法 Mod、同步插件资源及开关全部闪卡。",
             btnUpdateGuide, btnClean, btnWorkshop);
         root.Controls.Add(header, 0, 0);
 
@@ -113,15 +113,15 @@ public sealed class UpdateSyncPage : UserControl
         statsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34f));
 
         (GoldCardPanel c1, _lblPluginVer) = CreateMetricCard(
-            "服务端插件版本", "待检查", @"BepInEx\plugins\BazaarLauncher.dll", HubTheme.Gold);
+            "服务端插件版本", "待检查", "游戏核心插件", HubTheme.Gold);
         c1.Margin = new Padding(0, 0, 10, 0);
 
         (GoldCardPanel c2, _lblL10nVer) = CreateMetricCard(
-            "外挂汉化词典版本", "待检查", @"BepInEx\config\custom_zh_overlay.json", HubTheme.StatusBlue);
+            "优化汉化版本", "待检查", "中文翻译词典", HubTheme.StatusBlue);
         c2.Margin = new Padding(0, 0, 10, 0);
 
         (GoldCardPanel c3, _lblModSummary) = CreateMetricCard(
-            "启用 Mod 与 PNG 资产", "待检查", @"BepInEx\config\BazaarModCache\", HubTheme.StatusGreen);
+            "已启用 Mod 与贴图", "待检查", "Mod 与外观资源", HubTheme.StatusGreen);
         c3.Margin = new Padding(0);
 
         statsGrid.Controls.Add(c1, 0, 0);
@@ -151,14 +151,14 @@ public sealed class UpdateSyncPage : UserControl
 
         _chkUnlockAllFoil = new GoldToggleChip
         {
-            Text = "一键解锁全闪卡（1,241 张 · 默认关）",
+            Text = "解锁全部闪卡",
             Checked = false,
             AutoSize = true,
             Margin = new Padding(0, 4, 14, 0)
         };
         _chkAutoEquipFoil = new GoldToggleChip
         {
-            Text = "一键自动装备全闪卡",
+            Text = "自动装备已解锁闪卡",
             Checked = false,
             AutoSize = true,
             Margin = new Padding(0, 4, 14, 0)
@@ -188,7 +188,7 @@ public sealed class UpdateSyncPage : UserControl
 
         _lblFoilStatus = new Label
         {
-            Text = "闪卡开关实时同步至当前服务端，也可在局内「ESC → 设置 → 大盗扎 → 藏品与显示」随时切换",
+            Text = "开关与游戏内「ESC → 设置 → 大盗扎」实时同步",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             Dock = DockStyle.Fill,
@@ -254,7 +254,7 @@ public sealed class UpdateSyncPage : UserControl
 
         _lblSyncSummary = new Label
         {
-            Text = "仅同步当前已连接服务端的插件 DLL 与 Mod 资产；升级 PC 新版大包请手动下载并解压到全新目录。",
+            Text = "同步当前服务器的插件与 Mod 资源。",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             Dock = DockStyle.Fill,
@@ -298,7 +298,7 @@ public sealed class UpdateSyncPage : UserControl
         filesTop.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         filesTop.Controls.Add(new Label
         {
-            Text = "同步文件明细（插件 / 外挂汉化词典 / Mod 贴图资产）",
+            Text = "同步文件明细",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             Dock = DockStyle.Fill,
@@ -368,7 +368,7 @@ public sealed class UpdateSyncPage : UserControl
 
         modsTopBar.Controls.Add(new Label
         {
-            Text = "已安装 / 服务端 Mod 与纯视觉换肤包列表（换肤包置顶高亮）",
+            Text = "Mod 与纯视觉换肤列表",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             Dock = DockStyle.Fill,
@@ -446,7 +446,7 @@ public sealed class UpdateSyncPage : UserControl
             }
             DialogResult confirm = MessageBox.Show(
                 this,
-                $"确定要删除卸载 Mod「{modName ?? modId}」（{modId}）吗？\n\n将清理本地 BepInEx\\mods\\ 目录与缓存，并尝试通知当前服务端删除（只读联机服仅清理本地）。",
+                $"确定要删除 Mod「{modName ?? modId}」吗？\n\n将清理本地文件与缓存；如果连接的是个人服务器，也会同步删除。",
                 "确认删除卸载 Mod",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);

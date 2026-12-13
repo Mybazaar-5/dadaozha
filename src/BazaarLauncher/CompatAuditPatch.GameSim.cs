@@ -3771,9 +3771,6 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _tiIsProcessingBackingField;
     private static MethodInfo _tiTryRevealCardsMethod;
     private static PropertyInfo _dataHoursInADayProp;
-    private static PropertyInfo _dataNewDayCtrlProp;
-    private static PropertyInfo _newDayIsActiveProp;
-    private static PropertyInfo _newDayHasPendingProp;
     private static MethodInfo _bmHasCardsToRevealMethod;
     private static int _hour6WatchdogSeq;
     private static float _tiProcessingElapsedUnpaused;
@@ -3788,7 +3785,6 @@ internal static partial class CompatAuditPatch
             if (dataType != null)
             {
                 _dataHoursInADayProp = dataType.GetProperty("HoursInADay", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                _dataNewDayCtrlProp = dataType.GetProperty("NewDayTransitionController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
             }
 
             var bmType = GameInspector.FindTypeSafe("BoardManager");
@@ -4072,7 +4068,7 @@ internal static partial class CompatAuditPatch
                 return;
             }
 
-            if (IsNewDayTransitionActiveOrPending())
+            if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending())
             {
                 _tiProcessingElapsedUnpaused = 0f;
                 return;
@@ -4120,30 +4116,6 @@ internal static partial class CompatAuditPatch
         return 6;
     }
 
-    private static bool IsNewDayTransitionActiveOrPending()
-    {
-        try
-        {
-            var ctrl = _dataNewDayCtrlProp?.GetValue(null);
-            if (ctrl == null || (ctrl is UnityEngine.Object uo && uo == null)) return false;
-
-            Type ct = ctrl.GetType();
-            if (_newDayIsActiveProp == null || (_newDayIsActiveProp.DeclaringType != null && !_newDayIsActiveProp.DeclaringType.IsInstanceOfType(ctrl)))
-            {
-                _newDayIsActiveProp = ct.GetProperty("IsActive", BindingFlags.Public | BindingFlags.Instance);
-            }
-            if (_newDayHasPendingProp == null || (_newDayHasPendingProp.DeclaringType != null && !_newDayHasPendingProp.DeclaringType.IsInstanceOfType(ctrl)))
-            {
-                _newDayHasPendingProp = ct.GetProperty("HasPendingDayChanged", BindingFlags.Public | BindingFlags.Instance);
-            }
-
-            if (_newDayIsActiveProp?.GetValue(ctrl) is bool active && active) return true;
-            if (_newDayHasPendingProp?.GetValue(ctrl) is bool pending && pending) return true;
-        }
-        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch.GameSim:L1944", diagEx); }
-        return false;
-    }
-
     /// <summary>
     /// Hour 6 死锁防线 1：在 Hour 6 Choice / TournamentPvpChoice 阶段且不存在真正新一天切场（!IsActive &amp;&amp; !HasPendingDayChanged）时，
     /// 强制解除误设的 _waitForNewDayTransition 锁并返回 false，允许异步发牌后的 PvP 镜像正常翻牌！
@@ -4167,7 +4139,7 @@ internal static partial class CompatAuditPatch
             if (curHour != hoursInDay) return;
 
             // 若确实正在或即将跨日切场，严格尊重原版等待，绝不提前翻牌
-            if (IsNewDayTransitionActiveOrPending()) return;
+            if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending()) return;
 
             if (_tiWaitForNewDayField != null && _tiWaitForNewDayField.DeclaringType.IsInstanceOfType(__instance))
             {
@@ -4206,7 +4178,7 @@ internal static partial class CompatAuditPatch
             if (hourObj == null) return;
             if (Convert.ToInt32(hourObj) != GetHoursInADaySafe()) return;
 
-            if (IsNewDayTransitionActiveOrPending()) return;
+            if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending()) return;
 
             _tiWaitForNewDayField.SetValue(__instance, false);
         }
@@ -4249,7 +4221,7 @@ internal static partial class CompatAuditPatch
             object hourObj = GameInspector.GetMember(run, "Hour");
             if (hourObj == null || Convert.ToInt32(hourObj) != GetHoursInADaySafe()) return;
 
-            if (IsNewDayTransitionActiveOrPending()) return;
+            if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending()) return;
 
             // 确认 Data.Entities 中确实存在 PvpEncounter
             bool hasPvpCard = false;

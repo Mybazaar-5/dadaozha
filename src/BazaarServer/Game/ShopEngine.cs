@@ -5410,12 +5410,12 @@ public sealed class ShopEngine
 
     private int GetEffectiveMaxEnchantmentSlots(CardInstance? previewCard = null)
     {
-        int runSlots = _run.GetMaxEnchantmentSlots();
-        int ruleSlots = HextechAugmentCatalog.ComputeMaxEnchantmentSlots(
-            ActiveRules ?? _run.CustomRules,
-            _run.ActiveHextechIds);
-        int cardFloor = previewCard != null ? previewCard.NonTinyEnchantmentCount : 1;
-        return Math.Clamp(Math.Max(Math.Max(runSlots, ruleSlots), cardFloor), 1, CardInstance.UnlimitedEnchantmentSlots);
+        return PlayerStateFactory.ComputeEffectiveMaxEnchantmentSlots(
+            run: _run,
+            customRules: ActiveRules ?? _run.CustomRules,
+            activeHextechIds: _run.ActiveHextechIds,
+            cards: previewCard != null ? new[] { previewCard } : null,
+            includeRunCardsFloor: false);
     }
 
     private PlayerState CreateLocalShelfPreviewPlayerState(CardInstance? inst = null)
@@ -5425,18 +5425,23 @@ public sealed class ShopEngine
         int gold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
         int income = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, GameDefaults.StartingIncome);
         int maxEnchantmentSlots = GetEffectiveMaxEnchantmentSlots(inst);
-        var preview = new PlayerState("shelf_preview", "shelf_preview", _run.Hero.ToString(), maxHp, prestige, gold, unlockedHandSlots: 10, initialIncome: income)
-        {
-            Day = (int)_run.Day,
-            Hour = (int)_run.Hour,
-            Level = Math.Max(1, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
-            Wins = (int)_run.Victories,
-            Losses = (int)_run.Defeats,
-            MaxEnchantmentSlots = maxEnchantmentSlots,
-        };
-        // SA-05：统一经 ApplyLayeredPlayerStateTo 完整同步 Base/Hour/Day/Aura 全部 9 层与 Custom_* 玩家属性
-        _run.ApplyLayeredPlayerStateTo(preview);
-        // 保底不低于 ShopEngine.ActiveRules 与预览卡实际多附魔层数，防止 ApplyLayeredPlayerStateTo 仅按 _run.CustomRules 回落截断
+        // SA-05 & Layer 1 唯一工厂收口：统一同步 Base/Hour/Day/Aura 全部 9 层与有效附魔槽上限
+        var preview = PlayerStateFactory.CreateForQuery(
+            run: _run,
+            playerId: "shelf_preview",
+            displayName: "shelf_preview",
+            initialHealthMax: maxHp,
+            initialPrestige: prestige,
+            initialGold: gold,
+            initialIncome: income,
+            levelOverride: Math.Max(1, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
+            customRulesOverride: ActiveRules ?? _run.CustomRules,
+            previewCards: inst != null ? new[] { inst } : null,
+            copyExclusionSet: false,
+            applyLayeredPlayerState: true,
+            unlockedSlotsMask: null,
+            stashUnlockedMask: null);
+        // 保底不低于 ShopEngine.ActiveRules 与预览卡实际多附魔层数
         preview.MaxEnchantmentSlots = Math.Max(preview.MaxEnchantmentSlots, maxEnchantmentSlots);
         return preview;
     }
@@ -6456,26 +6461,23 @@ public sealed class ShopEngine
         int prestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, GameDefaults.StartingPrestige);
         int gold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, GameDefaults.StartingGold);
         int maxEnchantmentSlots = GetEffectiveMaxEnchantmentSlots();
-        var ps = new PlayerState("query", "query", hero, hpMax, prestige, gold, 10)
-        {
-            Day = day,
-            Hour = (int)_run.Hour,
-            Level = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1),
-            Wins = (int)_run.Victories,
-            Losses = (int)_run.Defeats,
-            FatesUsed = _run.HasVisitedFates,
-            MaxEnchantmentSlots = maxEnchantmentSlots,
-        };
-        if (_run.ExclusionSetInitialized)
-        {
-            ps.InitializeExclusionSet(null);
-            foreach (string exId in _run.ExclusionSet)
-                ps.ExclusionSet.Add(exId);
-        }
-        ps.Hand.UnlockedMask = _run.UnlockedSlots;
-        ps.Stash.UnlockedMask = 1023;
-        // D2-P1-08：使用单一共享正向分层装配器，装齐 Hour/Day/Aura 全部 9 层修饰字典，彻底消灭漏装限时层与反除归零
-        _run.ApplyLayeredPlayerStateTo(ps);
+        // D2-P1-08 & Layer 1 唯一工厂收口：装齐 Hour/Day/Aura 全部 9 层修饰字典、ExclusionSet 与有效附魔槽上限
+        var ps = PlayerStateFactory.CreateForQuery(
+            run: _run,
+            playerId: "query",
+            displayName: "query",
+            heroOverride: hero,
+            initialHealthMax: hpMax,
+            initialPrestige: prestige,
+            initialGold: gold,
+            dayOverride: day,
+            hourOverride: (int)_run.Hour,
+            levelOverride: _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1),
+            customRulesOverride: ActiveRules ?? _run.CustomRules,
+            copyExclusionSet: true,
+            applyLayeredPlayerState: true,
+            unlockedSlotsMask: _run.UnlockedSlots,
+            stashUnlockedMask: 1023);
         ps.MaxEnchantmentSlots = Math.Max(ps.MaxEnchantmentSlots, maxEnchantmentSlots);
 
         foreach (var c in _run.Cards.Values
@@ -6528,11 +6530,15 @@ public sealed class ShopEngine
         if (_repo.MonstersById.TryGetValue(monster.Id, out var coreMonster))
             return CombatSimulator.BuildMonsterPlayerState(_repo, coreMonster);
 
-        var ps = new PlayerState("monster_" + monster.Id, monster.InternalName ?? "Monster", "Common", Math.Max(10, monster.HealthMax), monster.Prestige, 0, 10)
-        {
-            IsMonster = true,
-            Level = monster.Level,
-        };
+        var ps = PlayerStateFactory.CreateForMonster(
+            playerId: "monster_" + monster.Id,
+            displayName: monster.InternalName ?? "Monster",
+            hero: "Common",
+            initialHealthMax: Math.Max(10, monster.HealthMax),
+            initialPrestige: monster.Prestige,
+            initialGold: 0,
+            unlockedHandSlots: 10,
+            level: monster.Level);
         foreach (var it in monster.Items)
         {
             var tpl = _repo.GetCard(it.TemplateId);

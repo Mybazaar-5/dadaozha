@@ -2349,7 +2349,7 @@ internal static partial class CompatAuditPatch
             if (dataState == null || !IsSelectionRecoveryRunState(dataState.StateName))
                 return;
 
-            if (IsNewDayTransitionActiveOrPending())
+            if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending())
                 return;
 
             var bm = Singleton<BoardManager>.Instance;

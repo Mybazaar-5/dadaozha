@@ -210,6 +210,15 @@ public sealed class AdvisorPreviewResponse
     public string Summary { get; init; } = string.Empty;
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActionKind { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActionNote { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? ReplacedCardNames { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? ReplacedInstanceIds { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Code { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Error { get; init; }
@@ -741,22 +750,88 @@ public sealed class AdvisorService
         if (snap == null)
             return (404, BuildPreviewError("NO_ACTIVE_RUN", "当前没有进行中的对局。"));
 
-        string cacheKey = $"{snap.BoardFingerprint}|cand={candId}|type={request.CandidateType ?? "auto"}|tgt={targetInstId ?? ""}|sock={targetSocket?.ToString(CultureInfo.InvariantCulture) ?? ""}|h={horizonSec}";
-        if (_previewCache.TryGet(cacheKey, out var cachedPreview) && cachedPreview != null)
-            return (200, cachedPreview);
-
-        // 先定位候选对象（支持 SelectionSet 实例 ID、活跃 Pedestal ID 或模板 ID 回退）
+        // 先定位候选对象（支持 SelectionSet 实例 ID、活跃 Pedestal ID、背包物品或模板 ID 回退，耗时 < 0.01ms）
         var resolved = ResolveCandidateForPreview(snap, candId, request.CandidateType);
         if (resolved == null)
         {
+            // Bug #4 容错：若客户端误发当前桌面顶层遭遇卡（EventEncounter / 随机 PedestalEncounter / CombatEncounter / PvpEncounter），
+            // 以轻量 200 优雅降级返回，杜绝 404 错误环轰炸；真正不存在的 ID 仍保留 404 CANDIDATE_NOT_FOUND 契约。
+            if (snap.NonPreviewableSelectionCards.TryGetValue(candId, out var nonPrev))
+            {
+                string nonPrevType = nonPrev.CardType is ECardType.CombatEncounter or ECardType.PvpEncounter
+                    ? "Encounter"
+                    : "EventOption";
+                string nonPrevNote = nonPrev.CardType is ECardType.CombatEncounter or ECardType.PvpEncounter
+                    ? "战斗遭遇不参与单卡替换预览"
+                    : "该事件/祭坛入口暂不支持直接战力预览";
+                _boardCache.TryGet(snap.BoardFingerprint, out var cachedBaseline);
+                return (200, BuildNoOpPreviewResponse(
+                    candId,
+                    nonPrev.Name,
+                    nonPrevType,
+                    snap.BoardFingerprint,
+                    horizonSec,
+                    cachedBaseline,
+                    summary: nonPrevNote,
+                    actionKind: "NoCombatEffect",
+                    actionNote: nonPrevNote));
+            }
+
             return (404, BuildPreviewError("CANDIDATE_NOT_FOUND", $"未在当前选项中找到候选目标：{candId}"));
         }
+
+        bool isResolvedStashItem = string.Equals(resolved.CandidateType, "StashItem", StringComparison.OrdinalIgnoreCase);
+        string cardFpSuffix = isResolvedStashItem && resolved.CoreCardClone != null
+            ? "|cfp=" + ComputeSingleCardFingerprint(resolved.CoreCardClone)
+            : string.Empty;
+        string cacheKey = $"{snap.BoardFingerprint}|cand={candId}|type={request.CandidateType ?? "auto"}|tgt={targetInstId ?? ""}|sock={targetSocket?.ToString(CultureInfo.InvariantCulture) ?? ""}|h={horizonSec}{cardFpSuffix}";
+        if (_previewCache.TryGet(cacheKey, out var cachedPreview) && cachedPreview != null)
+            return (200, cachedPreview);
 
         // 先确保有基准盘面分析（优先直接命中缓存零模拟）
         var baseline = await GetOrComputeBoardAnalysisAsync(normAcc, snap, ct);
 
         var response = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
         {
+            // 背包物品强制走 StashItem（绝不误走 UpgradeFuse，且先从克隆盘面 Stash 移除以防光环双算）
+            string effectiveType;
+            if (isResolvedStashItem)
+            {
+                effectiveType = "StashItem";
+            }
+            else
+            {
+                bool hasExplicitType = !string.IsNullOrWhiteSpace(request.CandidateType)
+                                    && !string.Equals(request.CandidateType.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
+                effectiveType = NormalizeRequestedCandidateType(hasExplicitType ? request.CandidateType : resolved.CandidateType);
+            }
+
+            // 商店物品与背包物品 100% 同源复用两阶段有界智能替换引擎
+            bool useItemPlacementEngine =
+                string.Equals(effectiveType, "StashItem", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(effectiveType, "ShopItem", StringComparison.OrdinalIgnoreCase)
+                || (resolved.CardType == ECardType.Item
+                    && !string.Equals(effectiveType, "UpgradeFuse", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(effectiveType, "Enchantment", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(effectiveType, "UpgradePedestal", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(effectiveType, "Skill", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(effectiveType, "EventOption", StringComparison.OrdinalIgnoreCase));
+
+            if (useItemPlacementEngine)
+            {
+                string canonicalItemType = isResolvedStashItem ? "StashItem" : "ShopItem";
+                return EvaluateItemPlacementOrReplacementPreview(
+                    snap,
+                    baseline,
+                    resolved,
+                    candId,
+                    canonicalItemType,
+                    targetInstId,
+                    targetSocket,
+                    horizonSec,
+                    linkedCt);
+            }
+
             var candidateBoard = snap.PlayerBoard.CloneForCombat();
             string actionNote = ApplyCandidateMutation(
                 candidateBoard,
@@ -767,10 +842,13 @@ public sealed class AdvisorService
                 targetInstId,
                 targetSocket,
                 out bool mutated,
-                out string effectiveType);
+                out effectiveType);
 
             if (!mutated)
             {
+                string noOpNote = string.IsNullOrWhiteSpace(actionNote)
+                    ? "该候选对当前上阵盘面无直接战斗数值变化"
+                    : actionNote;
                 return BuildNoOpPreviewResponse(
                     candId,
                     resolved.Name,
@@ -778,9 +856,12 @@ public sealed class AdvisorService
                     snap.BoardFingerprint,
                     horizonSec,
                     baseline,
-                    string.IsNullOrWhiteSpace(actionNote) ? "该候选对当前上阵盘面无直接战斗数值变化" : actionNote);
+                    summary: noOpNote,
+                    actionKind: "NoCombatEffect",
+                    actionNote: noOpNote);
             }
 
+            // 若 UpgradeFuse 找不到目标并回退为 ShopItem，且未走上面替换引擎，此处仍由 ApplyCandidateMutation 完整处理
             // 刷新局外光环与弹药，使附魔/新卡/升级/事件带来的跨卡光环立即生效（局外只读预览传 allowCyclicStep: false 防重复步进）
             try
             {
@@ -824,6 +905,8 @@ public sealed class AdvisorService
                 BaselineKillTimeMs = preview.Baseline.KillTimeMs,
                 PreviewKillTimeMs = preview.Candidate.KillTimeMs,
                 Summary = summary,
+                ActionKind = effectiveType,
+                ActionNote = actionNote,
             };
         }, linkedCt), ct);
 
@@ -858,11 +941,18 @@ public sealed class AdvisorService
         public required StashDigestDto StashDigest { get; init; }
         public required List<AdvisorCandidateDto> Candidates { get; init; }
         public required List<SnapshotCandidateEntry> CandidateDetails { get; init; }
+        public required Dictionary<string, SnapshotNonPreviewableEntry> NonPreviewableSelectionCards { get; init; }
         public required List<SnapshotMonsterChoice> ActiveMonsterChoices { get; init; }
         public required bool HasPvpEncounterInSelection { get; init; }
         public required SnapshotPedestalInfo? ActivePedestal { get; init; }
         public required CardInstance? ActiveEncounterCoreClone { get; init; }
     }
+
+    private sealed record SnapshotNonPreviewableEntry(
+        string InstanceId,
+        string TemplateId,
+        string Name,
+        ECardType CardType);
 
     private sealed class SnapshotCandidateEntry
     {
@@ -1003,8 +1093,18 @@ public sealed class AdvisorService
             var ownedMap = BuildOwnedTierLookup(run);
             var candidates = new List<AdvisorCandidateDto>();
             var candidateDetails = new List<SnapshotCandidateEntry>();
+            var nonPreviewableSelection = new Dictionary<string, SnapshotNonPreviewableEntry>(StringComparer.OrdinalIgnoreCase);
             var activeMonsters = new List<SnapshotMonsterChoice>();
             bool hasPvpInSelection = false;
+
+            void TrackNonPreviewable(RunState.CardEntry entry, string tplId, string displayName)
+            {
+                var info = new SnapshotNonPreviewableEntry(entry.InstanceId, tplId, displayName, entry.Type);
+                if (!string.IsNullOrWhiteSpace(entry.InstanceId))
+                    nonPreviewableSelection[entry.InstanceId] = info;
+                if (!string.IsNullOrWhiteSpace(tplId) && !nonPreviewableSelection.ContainsKey(tplId))
+                    nonPreviewableSelection[tplId] = info;
+            }
 
             if (run.SelectionSet != null && run.SelectionSet.Count > 0)
             {
@@ -1022,6 +1122,7 @@ public sealed class AdvisorService
                     if (IsPvpEncounterEntry(selEntry, selTplId, coreTpl))
                     {
                         hasPvpInSelection = true;
+                        TrackNonPreviewable(selEntry, selTplId, nameZh);
                         continue;
                     }
 
@@ -1039,6 +1140,7 @@ public sealed class AdvisorService
                             MonsterId = monsterId,
                             Name = monsterName,
                         });
+                        TrackNonPreviewable(selEntry, selTplId, monsterName);
                         continue;
                     }
 
@@ -1047,6 +1149,10 @@ public sealed class AdvisorService
                     {
                         candidateDetails.Add(detail);
                         candidates.Add(dto);
+                    }
+                    else if (selEntry.Type is ECardType.EventEncounter or ECardType.PedestalEncounter or ECardType.CombatEncounter or ECardType.PvpEncounter)
+                    {
+                        TrackNonPreviewable(selEntry, selTplId, nameZh);
                     }
                 }
             }
@@ -1132,6 +1238,7 @@ public sealed class AdvisorService
                 StashDigest = stashDigest,
                 Candidates = candidates,
                 CandidateDetails = candidateDetails,
+                NonPreviewableSelectionCards = nonPreviewableSelection,
                 ActiveMonsterChoices = activeMonsters,
                 HasPvpEncounterInSelection = hasPvpInSelection,
                 ActivePedestal = activePedestal,
@@ -1151,16 +1258,17 @@ public sealed class AdvisorService
         int gold = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, GameDefaults.StartingGold);
         int level = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1);
 
-        var ps = new PlayerState("player", "Player", run.Hero.ToString(), Math.Max(1, hpMax), prestige, gold, 10)
-        {
-            Day = (int)run.Day,
-            Hour = (int)run.Hour,
-            Level = Math.Max(1, level),
-            Wins = (int)run.Victories,
-            Losses = (int)run.Defeats,
-            FatesUsed = run.FatesUsed,
-            MaxEnchantmentSlots = run.GetMaxEnchantmentSlots(),
-        };
+        var ps = PlayerStateFactory.CreateFromRun(
+            run: run,
+            playerId: "player",
+            displayName: "Player",
+            initialHealthMax: Math.Max(1, hpMax),
+            initialPrestige: prestige,
+            initialGold: gold,
+            levelOverride: Math.Max(1, level),
+            fatesUsedOverride: run.FatesUsed,
+            copyExclusionSet: false,
+            applyLayeredPlayerState: false);
 
         // 只读复制基础属性（绝不调用会回写 RunState 的 ApplyLayeredPlayerStateTo）
         foreach (var (k, v) in run.BasePlayerAttributes)
@@ -1293,10 +1401,10 @@ public sealed class AdvisorService
         return computed;
     }
 
-    private static BoardAnalysisOptions BuildBoardAnalysisOptions(AdvisorRunSnapshot snap, int maxDop, int skillCount = 0) => new()
+    private static BoardAnalysisOptions BuildBoardAnalysisOptions(AdvisorRunSnapshot snap, int maxDop, int skillCount = 0, int? sampleCountOverride = null) => new()
     {
         TargetHealth = snap.TargetDummyHealth,
-        SampleCount = ResolveAdaptiveBoardSamples(skillCount),
+        SampleCount = sampleCountOverride is > 0 ? sampleCountOverride.Value : ResolveAdaptiveBoardSamples(skillCount),
         BaseSeed = ComputeBoardBaseSeed(snap.RunId, snap.Day),
         HorizonMs = CombatMetricsSink.HorizonMs,
         SandstormEnabled = false,
@@ -1537,6 +1645,16 @@ public sealed class AdvisorService
         string candidateInstanceId,
         string? requestedType)
     {
+        bool preferStash = !string.IsNullOrWhiteSpace(requestedType)
+            && string.Equals(NormalizeRequestedCandidateType(requestedType), "StashItem", StringComparison.OrdinalIgnoreCase);
+
+        if (preferStash)
+        {
+            var stashHit = TryResolveStashCandidate(snap, candidateInstanceId, allowTemplateFallback: true);
+            if (stashHit != null)
+                return stashHit;
+        }
+
         for (int i = 0; i < snap.CandidateDetails.Count; i++)
         {
             if (string.Equals(snap.CandidateDetails[i].InstanceId, candidateInstanceId, StringComparison.OrdinalIgnoreCase))
@@ -1559,7 +1677,873 @@ public sealed class AdvisorService
             return snap.CandidateDetails.FirstOrDefault(c => c.CardType == ECardType.PedestalEncounter);
         }
 
+        // 未命中货架/祭坛时，回退查玩家背包物品（绝不将背包物品混入 AdvisorStateDto.Candidates）
+        if (!preferStash)
+        {
+            bool allowTplFallback = string.IsNullOrWhiteSpace(requestedType)
+                || string.Equals(requestedType.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
+            var stashFallback = TryResolveStashCandidate(snap, candidateInstanceId, allowTemplateFallback: allowTplFallback);
+            if (stashFallback != null)
+                return stashFallback;
+        }
+
         return null;
+    }
+
+    private static SnapshotCandidateEntry? TryResolveStashCandidate(
+        AdvisorRunSnapshot snap,
+        string candidateInstanceId,
+        bool allowTemplateFallback)
+    {
+        var stashCards = snap.PlayerBoard.Stash.Cards;
+        if (stashCards == null || stashCards.Count == 0)
+            return null;
+
+        for (int i = 0; i < stashCards.Count; i++)
+        {
+            var card = stashCards[i];
+            if (card.IsDestroyed || !string.Equals(card.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (string.Equals(card.InstanceId, candidateInstanceId, StringComparison.OrdinalIgnoreCase))
+                return BuildStashCandidateEntry(card, snap.Repo);
+        }
+
+        if (allowTemplateFallback)
+        {
+            for (int i = 0; i < stashCards.Count; i++)
+            {
+                var card = stashCards[i];
+                if (card.IsDestroyed || !string.Equals(card.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (string.Equals(card.Template.Id, candidateInstanceId, StringComparison.OrdinalIgnoreCase))
+                    return BuildStashCandidateEntry(card, snap.Repo);
+            }
+        }
+
+        return null;
+    }
+
+    private static SnapshotCandidateEntry BuildStashCandidateEntry(CardInstance stashCard, GameDataRepository repo)
+    {
+        return new SnapshotCandidateEntry
+        {
+            InstanceId = stashCard.InstanceId,
+            TemplateId = stashCard.Template.Id,
+            Name = GhostBoardValidator.ResolveCardNameZh(stashCard.Template, repo),
+            CardType = ECardType.Item,
+            CandidateType = "StashItem",
+            Tier = stashCard.Tier.ToString(),
+            Price = 0,
+            Enchantment = stashCard.Enchantment,
+            CoreCardClone = stashCard.CloneNonCombatState(stashCard.InstanceId),
+            CoreTemplate = stashCard.Template,
+        };
+    }
+
+    private sealed class ItemPlacementPlan
+    {
+        public required string ActionKind { get; init; }
+        public required string ActionNote { get; init; }
+        public required List<string> ReplacedInstanceIds { get; init; }
+        public required List<string> ReplacedNames { get; init; }
+        public required PlayerState PreparedBoard { get; init; }
+    }
+
+    /// <summary>
+    /// 商店物品与背包物品 100% 同源复用的两阶段有界智能替换引擎（严禁全排列暴力枚举）：
+    /// - Phase 0：克隆盘面并先从 Stash 移除被试穿背包卡（防 Stash/HandAndStash 光环双算）+ 纯战利品/纯局外卡 0 模拟秒返 + 解锁格不足拦截；
+    /// - Phase 1：有界生成最多 4 个去重候选方案（空位直上 + 同模板低阶替换 + 最弱/次弱单卡覆盖 + 最小格均组合/最弱相邻连续子段），尊重 Tiny 缩格与光环核心保护；
+    /// - Phase 2：单方案直跑标准精度；多方案同种子快筛（2–4 samples）选唯一最优解，再对赢家跑 1 次标准精度输出精确紫红曲线。
+    /// </summary>
+    private AdvisorPreviewResponse EvaluateItemPlacementOrReplacementPreview(
+        AdvisorRunSnapshot snap,
+        BoardAnalysisResult baseline,
+        SnapshotCandidateEntry resolved,
+        string candId,
+        string canonicalCandidateType,
+        string? targetInstanceId,
+        int? targetSocket,
+        int horizonSec,
+        CancellationToken linkedCt)
+    {
+        bool isStashItem = string.Equals(canonicalCandidateType, "StashItem", StringComparison.OrdinalIgnoreCase);
+        var itemPrototype = resolved.CoreCardClone?.CloneNonCombatState("prev_" + resolved.InstanceId)
+            ?? (resolved.CoreTemplate != null
+                ? new CardInstance(resolved.CoreTemplate, TierHelper.ParseTier(resolved.Tier), resolved.Enchantment, "prev_" + resolved.InstanceId)
+                : null);
+        if (itemPrototype == null)
+        {
+            const string missingMsg = "物品模板不可用";
+            return BuildNoOpPreviewResponse(
+                candId, resolved.Name, canonicalCandidateType, snap.BoardFingerprint, horizonSec, baseline,
+                summary: missingMsg, actionKind: "NoCombatEffect", actionNote: missingMsg);
+        }
+
+        // Phase 0a：克隆基准盘面；若为背包物品，必须先从克隆盘面 Stash 中移除该卡实例（杜绝 Stash/HandAndStash 光环双倍计算，真实扣除原背包被动）
+        var baseBoard = snap.PlayerBoard.CloneForCombat();
+        if (isStashItem)
+        {
+            var stashSelf = baseBoard.Stash.Cards.FirstOrDefault(c =>
+                string.Equals(c.InstanceId, resolved.InstanceId, StringComparison.OrdinalIgnoreCase));
+            if (stashSelf != null)
+                baseBoard.Stash.Remove(stashSelf);
+        }
+
+        // Phase 0b：数据驱动识别纯战利品 / 卖出卡 / 纯局外背包生效卡 → 0 模拟秒返
+        if (ClassifyNonCombatItem(itemPrototype, out string? noCombatReason))
+        {
+            string note = noCombatReason ?? "在背包即可生效，无直接战斗数值变化";
+            return BuildNoOpPreviewResponse(
+                candId, resolved.Name, canonicalCandidateType, snap.BoardFingerprint, horizonSec, baseline,
+                summary: note, actionKind: "NoCombatEffect", actionNote: note);
+        }
+
+        // Phase 0c：校验已解锁场位总格数（SlotWidth 自动反映 Tiny 缩格与 SizeOverride）
+        int cardWidth = Math.Max(1, itemPrototype.SlotWidth);
+        int unlockedSlots = baseBoard.Hand.UnlockedCount;
+        if (cardWidth > unlockedSlots)
+        {
+            string fitMsg = $"当前已解锁场位不足（仅解锁 {unlockedSlots} 格，需 {cardWidth} 格），无法上阵";
+            return BuildNoOpPreviewResponse(
+                candId, resolved.Name, canonicalCandidateType, snap.BoardFingerprint, horizonSec, baseline,
+                summary: fitMsg, actionKind: "CannotFit", actionNote: fitMsg);
+        }
+
+        // 计算盘面各卡保留分（基线伤害/防御/DOT/因果出边 + 光环核心保护分 + 战斗被动保底分）
+        var retentionScores = BuildHandRetentionScoreMap(baseBoard.Hand.Cards, baseline);
+
+        // Phase 1：生成有界候选方案集合（严禁暴力排列组合）
+        int skillCount = CountBoardSkills(baseBoard);
+        int maxEvalPlans = skillCount >= 80 ? 1 : (skillCount >= 40 ? 2 : 4);
+        var plans = BuildBoundedPlacementPlans(
+            baseBoard,
+            itemPrototype,
+            resolved.Name,
+            snap,
+            retentionScores,
+            targetInstanceId,
+            targetSocket,
+            maxEvalPlans);
+
+        if (plans.Count == 0)
+        {
+            string fallbackMsg = $"当前已解锁场位不足，无法将「{resolved.Name}」放入当前盘面";
+            return BuildNoOpPreviewResponse(
+                candId, resolved.Name, canonicalCandidateType, snap.BoardFingerprint, horizonSec, baseline,
+                summary: fallbackMsg, actionKind: "CannotFit", actionNote: fallbackMsg);
+        }
+
+        // Phase 2：单方案直算；多方案使用配对低样本快筛（2–4 samples）择优后再对赢家跑 1 次标准精度模拟
+        int horizonMs = horizonSec * 1000;
+        ItemPlacementPlan winner = plans[0];
+        if (plans.Count > 1)
+        {
+            int stdSamples = ResolveAdaptiveBoardSamples(skillCount);
+            int screenSamples = skillCount >= 40 ? Math.Min(2, stdSamples) : Math.Min(4, stdSamples);
+            var screenOpts = BuildBoardAnalysisOptions(
+                snap,
+                ResolveAdaptiveParallelism(skillCount),
+                skillCount,
+                sampleCountOverride: screenSamples);
+
+            var (baseDmgAtH, baseDefAtH) = baseline.SampleAtMs(horizonMs);
+            double dmgScale = Math.Max(100.0, baseDmgAtH);
+            double defScale = Math.Max(100.0, baseDefAtH);
+            double bestScore = double.NegativeInfinity;
+
+            for (int i = 0; i < plans.Count; i++)
+            {
+                linkedCt.ThrowIfCancellationRequested();
+                var plan = plans[i];
+                var screenRes = CombatAnalyticsEngine.AnalyzeBoard(snap.Repo, plan.PreparedBoard, screenOpts, linkedCt);
+                var (pDmg, pDef) = screenRes.SampleAtMs(horizonMs);
+
+                double dmgNorm = (pDmg - baseDmgAtH) / dmgScale;
+                double defNorm = (pDef - baseDefAtH) / defScale;
+                double killTimeBonus = 0.0;
+                if (baseline.KillTimeMs.HasValue && screenRes.KillTimeMs.HasValue)
+                    killTimeBonus = (baseline.KillTimeMs.Value - screenRes.KillTimeMs.Value) / 10000.0;
+                else if (screenRes.KillTimeMs.HasValue && !baseline.KillTimeMs.HasValue)
+                    killTimeBonus = 0.25;
+                else if (!screenRes.KillTimeMs.HasValue && baseline.KillTimeMs.HasValue)
+                    killTimeBonus = -0.25;
+
+                // 综合战斗收益分（微小平手偏好：空位直上优先，其次替换张数更少）
+                double tieBreak = string.Equals(plan.ActionKind, "PlaceInEmptySlot", StringComparison.Ordinal)
+                    ? 0.001
+                    : -0.0005 * plan.ReplacedInstanceIds.Count;
+                double compositeScore = dmgNorm * 1.0 + defNorm * 0.75 + killTimeBonus + tieBreak;
+                if (compositeScore > bestScore)
+                {
+                    bestScore = compositeScore;
+                    winner = plan;
+                }
+            }
+        }
+
+        // 对唯一赢家跑 1 次标准精度 AnalyzeCandidatePreview 输出精确紫红曲线
+        int winnerSkillCount = CountBoardSkills(winner.PreparedBoard);
+        var previewOpts = BuildBoardAnalysisOptions(snap, ResolveAdaptiveParallelism(winnerSkillCount), winnerSkillCount);
+        var preview = CombatAnalyticsEngine.AnalyzeCandidatePreview(
+            snap.Repo,
+            baseline,
+            winner.PreparedBoard,
+            previewOpts,
+            linkedCt);
+
+        var (deltaDmg, deltaDef, baseDmg, _, baseDef, _) = preview.GetDeltaAtMs(horizonMs);
+        string summary = FormatPreviewSummaryZh(winner.ActionNote, deltaDmg, baseDmg, deltaDef, baseDef, preview.KillTimeDeltaMs, horizonSec);
+        if (isStashItem && HasPreCombatGrowthTrigger(itemPrototype) && Math.Abs(deltaDmg) < 0.5 && Math.Abs(deltaDef) < 0.5)
+        {
+            summary += "（战前上阵可触发成长/战利品）";
+        }
+
+        return new AdvisorPreviewResponse
+        {
+            Ok = true,
+            CandidateInstanceId = candId,
+            CandidateName = resolved.Name,
+            CandidateType = canonicalCandidateType,
+            BaselineFingerprint = snap.BoardFingerprint,
+            HorizonSec = horizonSec,
+            PreviewTotalDamageCurve = preview.Candidate.TotalDamageCurve,
+            PreviewTotalDefenseCurve = preview.Candidate.TotalDefenseCurve,
+            DeltaDamage = deltaDmg,
+            DeltaDefense = deltaDef,
+            DeltaKillTimeMs = preview.KillTimeDeltaMs,
+            BaselineKillTimeMs = preview.Baseline.KillTimeMs,
+            PreviewKillTimeMs = preview.Candidate.KillTimeMs,
+            Summary = summary,
+            ActionKind = winner.ActionKind,
+            ActionNote = winner.ActionNote,
+            ReplacedCardNames = winner.ReplacedNames.Count > 0 ? winner.ReplacedNames : null,
+            ReplacedInstanceIds = winner.ReplacedInstanceIds.Count > 0 ? winner.ReplacedInstanceIds : null,
+        };
+    }
+
+    private static List<ItemPlacementPlan> BuildBoundedPlacementPlans(
+        PlayerState baseBoard,
+        CardInstance itemPrototype,
+        string itemName,
+        AdvisorRunSnapshot snap,
+        Dictionary<string, double> retentionScores,
+        string? targetInstanceId,
+        int? targetSocket,
+        int maxEvalPlans)
+    {
+        var plans = new List<ItemPlacementPlan>(Math.Max(1, maxEvalPlans));
+        var seenVictimKeys = new HashSet<string>(StringComparer.Ordinal);
+        int cardWidth = Math.Max(1, itemPrototype.SlotWidth);
+        int freeSlots = baseBoard.Hand.CountFreeUnlockedSlots();
+        int deficit = Math.Max(0, cardWidth - freeSlots);
+
+        bool TryAddReplacementPlan(IReadOnlyList<CardInstance> victims, int? explicitSlot = null)
+        {
+            if (plans.Count >= maxEvalPlans)
+                return false;
+
+            var orderedVictims = victims
+                .Where(v => v != null)
+                .GroupBy(v => v.InstanceId, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .OrderBy(v => v.StartSlot >= 0 ? v.StartSlot : 99)
+                .ThenBy(v => v.InstanceId, StringComparer.Ordinal)
+                .ToList();
+
+            string dedupKey = orderedVictims.Count == 0
+                ? $"__empty__@{explicitSlot?.ToString(CultureInfo.InvariantCulture) ?? "auto"}"
+                : string.Join("|", orderedVictims.Select(v => v.InstanceId).OrderBy(id => id, StringComparer.OrdinalIgnoreCase));
+            if (!seenVictimKeys.Add(dedupKey))
+                return false;
+
+            var planBoard = baseBoard.CloneForCombat();
+            var replacedIds = new List<string>(orderedVictims.Count);
+            var replacedNames = new List<string>(orderedVictims.Count);
+            int? preferredSlot = explicitSlot;
+
+            for (int i = 0; i < orderedVictims.Count; i++)
+            {
+                var victimRef = orderedVictims[i];
+                var liveVictim = planBoard.Hand.Cards.FirstOrDefault(c =>
+                    string.Equals(c.InstanceId, victimRef.InstanceId, StringComparison.OrdinalIgnoreCase));
+                if (liveVictim == null)
+                    continue;
+                if (!preferredSlot.HasValue && liveVictim.StartSlot >= 0)
+                    preferredSlot = liveVictim.StartSlot;
+                planBoard.Hand.Remove(liveVictim);
+                replacedIds.Add(liveVictim.InstanceId);
+                replacedNames.Add(GhostBoardValidator.ResolveCardNameZh(liveVictim.Template, snap.Repo));
+            }
+
+            var clone = itemPrototype.CloneNonCombatState(itemPrototype.InstanceId);
+            bool placed = preferredSlot.HasValue
+                ? (planBoard.Hand.TryPlaceOrShift(clone, preferredSlot.Value)
+                    || planBoard.Hand.TryPlaceAtFirstContiguousEmptySlot(clone)
+                    || planBoard.Hand.TryAddAuto(clone))
+                : (planBoard.Hand.TryPlaceAtFirstContiguousEmptySlot(clone)
+                    || planBoard.Hand.TryAddAuto(clone));
+            if (!placed)
+                return false;
+
+            RecalculateOutOfCombatAurasSafe(planBoard, snap);
+
+            string actionKind = replacedIds.Count > 0 ? "ReplaceItems" : "PlaceInEmptySlot";
+            string actionNote = replacedNames.Count > 0
+                ? $"替换「{string.Join("+", replacedNames)}」上阵「{itemName}」"
+                : (explicitSlot.HasValue
+                    ? $"将「{itemName}」置于 {explicitSlot.Value + 1} 号位"
+                    : $"空位直上「{itemName}」");
+
+            plans.Add(new ItemPlacementPlan
+            {
+                ActionKind = actionKind,
+                ActionNote = actionNote,
+                ReplacedInstanceIds = replacedIds,
+                ReplacedNames = replacedNames,
+                PreparedBoard = planBoard,
+            });
+            return true;
+        }
+
+        // 显式指定目标卡（保留原有定点替换能力）
+        if (!string.IsNullOrWhiteSpace(targetInstanceId))
+        {
+            var explicitVictim = baseBoard.Hand.Cards.FirstOrDefault(c =>
+                string.Equals(c.InstanceId, targetInstanceId, StringComparison.OrdinalIgnoreCase));
+            if (explicitVictim != null)
+            {
+                var victims = new List<CardInstance> { explicitVictim };
+                int gained = explicitVictim.SlotWidth;
+                if (freeSlots + gained < cardWidth)
+                {
+                    AppendWeakestFillVictims(baseBoard.Hand.Cards, victims, cardWidth - freeSlots - gained, retentionScores);
+                }
+                if (TryAddReplacementPlan(victims, explicitVictim.StartSlot >= 0 ? explicitVictim.StartSlot : null))
+                    return plans;
+            }
+        }
+
+        // 显式指定目标槽位（保留原有定点放槽能力）
+        if (targetSocket.HasValue)
+        {
+            if (freeSlots >= cardWidth && TryAddReplacementPlan(Array.Empty<CardInstance>(), targetSocket.Value))
+                return plans;
+
+            var victims = new List<CardInstance>();
+            var atSlot = baseBoard.Hand.GetCardAtSlot(targetSocket.Value);
+            int gained = 0;
+            if (atSlot != null)
+            {
+                victims.Add(atSlot);
+                gained += atSlot.SlotWidth;
+            }
+            if (freeSlots + gained < cardWidth)
+                AppendWeakestFillVictims(baseBoard.Hand.Cards, victims, cardWidth - freeSlots - gained, retentionScores);
+            if (TryAddReplacementPlan(victims, targetSocket.Value))
+                return plans;
+        }
+
+        // 情况 A：存在足够空位 → 必生成「空位直上」方案；若场上已有同模板更低品阶卡，也一并纳入对比
+        if (deficit == 0)
+        {
+            TryAddReplacementPlan(Array.Empty<CardInstance>());
+
+            var lowerSameTpl = baseBoard.Hand.Cards
+                .Where(c => string.Equals(c.Template.Id, itemPrototype.Template.Id, StringComparison.OrdinalIgnoreCase)
+                            && c.Tier < itemPrototype.Tier)
+                .OrderBy(c => c.Tier)
+                .ThenBy(c => retentionScores.GetValueOrDefault(c.InstanceId, 0.0))
+                .FirstOrDefault();
+            if (lowerSameTpl != null && plans.Count < maxEvalPlans)
+            {
+                TryAddReplacementPlan(new[] { lowerSameTpl }, lowerSameTpl.StartSlot >= 0 ? lowerSameTpl.StartSlot : null);
+            }
+            return plans;
+        }
+
+        // 情况 B：空位不足 → 有界启发式生成最多 maxEvalPlans (≤4) 组高价值置换方案
+        var handCards = baseBoard.Hand.Cards;
+        if (handCards.Count == 0)
+            return plans;
+
+        // 方案 ①：优先替换同模板更低品阶卡（若宽度仍不够再按格均分补移最弱卡）
+        var sameTplLower = handCards
+            .Where(c => string.Equals(c.Template.Id, itemPrototype.Template.Id, StringComparison.OrdinalIgnoreCase)
+                        && c.Tier < itemPrototype.Tier)
+            .OrderBy(c => c.Tier)
+            .ThenBy(c => retentionScores.GetValueOrDefault(c.InstanceId, 0.0))
+            .FirstOrDefault();
+        if (sameTplLower != null)
+        {
+            var vList = new List<CardInstance> { sameTplLower };
+            int remainNeed = deficit - sameTplLower.SlotWidth;
+            if (remainNeed > 0)
+                AppendWeakestFillVictims(handCards, vList, remainNeed, retentionScores);
+            if (vList.Sum(v => v.SlotWidth) >= deficit)
+                TryAddReplacementPlan(vList);
+        }
+
+        // 方案 ② & ③：最弱单卡与次弱单卡覆盖缺口（单张即可覆盖 deficit，最小扰动且对冲静态估分误差）
+        var singleCovering = handCards
+            .Where(c => c.SlotWidth >= deficit)
+            .OrderBy(c => retentionScores.GetValueOrDefault(c.InstanceId, 0.0))
+            .ThenBy(c => Math.Abs(c.SlotWidth - deficit))
+            .ThenBy(c => c.SlotWidth)
+            .ThenBy(c => c.Tier)
+            .ToList();
+        for (int i = 0; i < singleCovering.Count && i < 2 && plans.Count < maxEvalPlans; i++)
+        {
+            TryAddReplacementPlan(new[] { singleCovering[i] });
+        }
+
+        // 方案 ④：按单位格保留分（scorePerSlot）升序凑齐最小合法组合（自动剪枝多余受害卡，兼容 1–2 件换中/大件）
+        if (plans.Count < maxEvalPlans)
+        {
+            var greedyVictims = new List<CardInstance>();
+            AppendWeakestFillVictims(handCards, greedyVictims, deficit, retentionScores);
+            PruneRedundantVictims(greedyVictims, deficit, retentionScores);
+            if (greedyVictims.Sum(v => v.SlotWidth) >= deficit)
+                TryAddReplacementPlan(greedyVictims);
+        }
+
+        // 方案 ⑤（补齐至 maxEvalPlans）：最弱相邻连续子段（专为 2–3 张相邻小卡换 1 张中/大卡保留邻位光环服务）
+        if (plans.Count < maxEvalPlans)
+        {
+            var bySlot = handCards
+                .OrderBy(c => c.StartSlot >= 0 ? c.StartSlot : 99)
+                .ThenBy(c => c.InstanceId, StringComparer.Ordinal)
+                .ToList();
+            var adjacentWindows = new List<(List<CardInstance> Cards, double TotalScore)>();
+            for (int start = 0; start < bySlot.Count; start++)
+            {
+                int wSum = 0;
+                double sSum = 0.0;
+                var win = new List<CardInstance>(3);
+                for (int end = start; end < bySlot.Count && win.Count < 3; end++)
+                {
+                    var cur = bySlot[end];
+                    win.Add(cur);
+                    wSum += cur.SlotWidth;
+                    sSum += retentionScores.GetValueOrDefault(cur.InstanceId, 0.0);
+                    if (wSum >= deficit)
+                    {
+                        // 仅保留极小覆盖窗口（移除首尾任一卡即不满足 deficit）
+                        if (win.Count == 1 || (wSum - win[0].SlotWidth < deficit && wSum - win[^1].SlotWidth < deficit))
+                            adjacentWindows.Add((new List<CardInstance>(win), sSum));
+                        break;
+                    }
+                }
+            }
+
+            adjacentWindows.Sort(static (a, b) =>
+            {
+                int cmp = a.TotalScore.CompareTo(b.TotalScore);
+                return cmp != 0 ? cmp : a.Cards.Count.CompareTo(b.Cards.Count);
+            });
+
+            for (int i = 0; i < adjacentWindows.Count && plans.Count < maxEvalPlans; i++)
+            {
+                TryAddReplacementPlan(adjacentWindows[i].Cards);
+            }
+        }
+
+        return plans;
+    }
+
+    private static void AppendWeakestFillVictims(
+        IReadOnlyList<CardInstance> handCards,
+        List<CardInstance> victims,
+        int remainingDeficit,
+        Dictionary<string, double> retentionScores)
+    {
+        if (remainingDeficit <= 0)
+            return;
+
+        var chosen = new HashSet<string>(victims.Select(v => v.InstanceId), StringComparer.OrdinalIgnoreCase);
+        var candidates = handCards
+            .Where(c => !chosen.Contains(c.InstanceId))
+            .OrderBy(c => retentionScores.GetValueOrDefault(c.InstanceId, 0.0) / Math.Max(1, c.SlotWidth))
+            .ThenBy(c => retentionScores.GetValueOrDefault(c.InstanceId, 0.0))
+            .ThenBy(c => c.Tier)
+            .ToList();
+
+        int gained = 0;
+        for (int i = 0; i < candidates.Count && gained < remainingDeficit; i++)
+        {
+            var c = candidates[i];
+            victims.Add(c);
+            gained += c.SlotWidth;
+        }
+    }
+
+    private static void PruneRedundantVictims(
+        List<CardInstance> victims,
+        int deficit,
+        Dictionary<string, double> retentionScores)
+    {
+        if (victims.Count <= 1)
+            return;
+
+        int totalW = victims.Sum(v => v.SlotWidth);
+        // 优先保留高价值卡（从高分到低分尝试移出冗余受害者）
+        var byScoreDesc = victims
+            .OrderByDescending(v => retentionScores.GetValueOrDefault(v.InstanceId, 0.0))
+            .ToList();
+        for (int i = 0; i < byScoreDesc.Count; i++)
+        {
+            var v = byScoreDesc[i];
+            if (victims.Count > 1 && totalW - v.SlotWidth >= deficit)
+            {
+                victims.Remove(v);
+                totalW -= v.SlotWidth;
+            }
+        }
+    }
+
+    private static Dictionary<string, double> BuildHandRetentionScoreMap(
+        IReadOnlyList<CardInstance> handCards,
+        BoardAnalysisResult baseline)
+    {
+        var impactById = new Dictionary<string, double>(baseline.Cards.Count, StringComparer.Ordinal);
+        for (int i = 0; i < baseline.Cards.Count; i++)
+        {
+            var c = baseline.Cards[i];
+            impactById[c.InstanceId] = c.AvgDirectDamage
+                + c.AvgDefenseTotal
+                + (c.AvgBurnApplied + c.AvgPoisonApplied) * 8.0
+                + c.OutgoingEdges.Count * 50.0;
+        }
+
+        var scores = new Dictionary<string, double>(handCards.Count, StringComparer.Ordinal);
+        for (int i = 0; i < handCards.Count; i++)
+        {
+            var card = handCards[i];
+            double baseImpact = impactById.GetValueOrDefault(card.InstanceId, 0.0);
+            double auraBonus = ComputeAuraCoreProtectionScore(card);
+            double passiveBonus = HasCombatPassiveAbility(card) ? 30.0 : 0.0;
+            double tierBonus = (int)card.Tier * 5.0;
+            scores[card.InstanceId] = baseImpact + auraBonus + passiveBonus + tierBonus;
+        }
+        return scores;
+    }
+
+    /// <summary>
+    /// 光环核心保护分：防止 0 直接伤害的强力光环辅助卡（如为相邻/全场武器技能提速、加伤、加暴击或多重施法的光环核心）被误当最弱卡替换掉。
+    /// </summary>
+    private static double ComputeAuraCoreProtectionScore(CardInstance card)
+    {
+        if (card.ActiveAuras == null || card.ActiveAuras.Count == 0)
+            return 0.0;
+
+        double best = 0.0;
+        for (int i = 0; i < card.ActiveAuras.Count; i++)
+        {
+            var aura = card.ActiveAuras[i];
+            if (!IsCombatRelevantAura(aura))
+                continue;
+
+            string? targetType = aura.Action?.Target?.Type;
+            bool isSelfOnly = string.Equals(targetType, "TTargetCardSelf", StringComparison.OrdinalIgnoreCase);
+            double weight = isSelfOnly ? 80.0 : 200.0;
+            if (weight > best)
+                best = weight;
+        }
+        return best;
+    }
+
+    private static bool HasCombatPassiveAbility(CardInstance card)
+    {
+        if (card.ActiveAbilities == null || card.ActiveAbilities.Count == 0)
+            return false;
+
+        for (int i = 0; i < card.ActiveAbilities.Count; i++)
+        {
+            var ab = card.ActiveAbilities[i];
+            if (ab == null || string.Equals(ab.ActiveIn, "StashOnly", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (string.Equals(ab.WorksIn, "OutOfCombatOnly", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (ab.Trigger != null && IsCombatTriggerNode(ab.Trigger, includePreCombatFightHooks: false))
+                return true;
+        }
+        return false;
+    }
+
+    private static readonly HashSet<string> PureOutOfCombatTriggers = new(StringComparer.Ordinal)
+    {
+        "TTriggerOnCardSold",
+        "TTriggerOnCardPurchased",
+        "TTriggerOnCardSelected",
+        "TTriggerOnCardMoved",
+        "TTriggerOnCardUpgraded",
+        "TTriggerOnCardEnchanted",
+        "TTriggerOnPlayerLeveledUp",
+        "TTriggerOnEncounterSelected",
+        "TTriggerOnEncounterEntered",
+        "TTriggerOnEncounterExited",
+        "TTriggerOnEncounterCardsDealt",
+        "TTriggerOnDayStarted",
+        "TTriggerOnHourStarted",
+        "TTriggerOnRunStarted",
+        "TTriggerOnRunCompleted",
+    };
+
+    private static readonly HashSet<string> PureEconomyAttributes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SellPrice",
+        "BuyPrice",
+        "Income",
+        "Gold",
+        "Experience",
+        "Level",
+        "Prestige",
+    };
+
+    /// <summary>
+    /// 数据驱动判定卡牌是否为「无直接战斗效果的纯战利品/卖出卡/纯局外卡」（兼容全原版与自定义 Mod）：
+    /// 仅当卡牌同时满足「无主动战斗冷却」「无战斗/战前触发能力」「无战斗向光环」「无未完成战斗任务」时返回 true（0 模拟秒返）。
+    /// </summary>
+    private static bool ClassifyNonCombatItem(CardInstance card, out string? reasonZh)
+    {
+        reasonZh = null;
+
+        // 1. 有主动冷却（CooldownMax > 0）→ 属于正常战斗主动卡
+        if (card.EffectiveCooldownMs > 0)
+            return false;
+
+        // 2. 存在战斗向或战前（FightStarted/FightEnded）触发能力 → 允许进入模拟
+        if (card.ActiveAbilities != null)
+        {
+            for (int i = 0; i < card.ActiveAbilities.Count; i++)
+            {
+                var ab = card.ActiveAbilities[i];
+                if (ab == null || ab.Trigger == null)
+                    continue;
+                if (string.Equals(ab.ActiveIn, "StashOnly", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                bool isFightHook = TriggerContainsType(ab.Trigger, "TTriggerOnFightStarted")
+                                || TriggerContainsType(ab.Trigger, "TTriggerOnFightEnded");
+                if (string.Equals(ab.WorksIn, "OutOfCombatOnly", StringComparison.OrdinalIgnoreCase) && !isFightHook)
+                    continue;
+
+                if (IsCombatTriggerNode(ab.Trigger, includePreCombatFightHooks: true))
+                    return false;
+            }
+        }
+
+        // 3. 存在战斗向光环 → 允许进入模拟
+        if (card.ActiveAuras != null)
+        {
+            for (int i = 0; i < card.ActiveAuras.Count; i++)
+            {
+                if (IsCombatRelevantAura(card.ActiveAuras[i]))
+                    return false;
+            }
+        }
+
+        // 4. 存在未完成的战斗向 Quest（如需要战斗内触发推进的任务卡）→ 允许进入模拟
+        if (card.Template.Quests is { Count: > 0 })
+        {
+            for (int qi = 0; qi < card.Template.Quests.Count; qi++)
+            {
+                var q = card.Template.Quests[qi];
+                if (q?.Entries == null) continue;
+                for (int ei = 0; ei < q.Entries.Count; ei++)
+                {
+                    var entry = q.Entries[ei];
+                    if (entry?.Trigger == null) continue;
+                    if (card.IsQuestCompleted(entry.AttributeType)) continue;
+                    if (IsCombatTriggerNode(entry.Trigger, includePreCombatFightHooks: true))
+                        return false;
+                }
+            }
+        }
+
+        bool isLootOrSell = card.HasTag("Loot") || HasAnyAbilityTriggerType(card, "TTriggerOnCardSold");
+        reasonZh = isLootOrSell
+            ? "战利品/消耗品：卖出触发效果，无需上阵"
+            : "在背包即可生效，无直接战斗数值变化";
+        return true;
+    }
+
+    private static bool IsCombatRelevantAura(AuraDefinition? aura)
+    {
+        if (aura == null)
+            return false;
+        if (string.Equals(aura.WorksIn, "OutOfCombatOnly", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (string.Equals(aura.ActiveIn, "StashOnly", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string? actionType = aura.Action?.Type;
+        if (string.Equals(actionType, "TAuraActionCardModifyAttribute", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(actionType, "TAuraActionPlayerModifyAttribute", StringComparison.OrdinalIgnoreCase))
+        {
+            string? attr = aura.Action?.AttributeType;
+            if (!string.IsNullOrEmpty(attr) && PureEconomyAttributes.Contains(attr))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsCombatTriggerNode(RuleNode? trigger, bool includePreCombatFightHooks)
+    {
+        if (trigger == null)
+            return false;
+
+        string t = trigger.Type ?? string.Empty;
+        if (string.IsNullOrEmpty(t))
+            return false;
+
+        if (string.Equals(t, "TTriggerOr", StringComparison.Ordinal) && trigger.Triggers != null)
+        {
+            for (int i = 0; i < trigger.Triggers.Count; i++)
+            {
+                if (IsCombatTriggerNode(trigger.Triggers[i], includePreCombatFightHooks))
+                    return true;
+            }
+            return false;
+        }
+
+        if (PureOutOfCombatTriggers.Contains(t))
+            return false;
+
+        if (string.Equals(t, "TTriggerOnFightStarted", StringComparison.Ordinal)
+            || string.Equals(t, "TTriggerOnFightEnded", StringComparison.Ordinal))
+        {
+            return includePreCombatFightHooks;
+        }
+
+        if (string.Equals(t, "TTriggerOnCardAttributeChanged", StringComparison.Ordinal)
+            || string.Equals(t, "TTriggerOnPlayerAttributeChanged", StringComparison.Ordinal))
+        {
+            bool isPlayer = string.Equals(t, "TTriggerOnPlayerAttributeChanged", StringComparison.Ordinal);
+            string? attr = trigger.ResolveAttributeChangedFilter(isPlayer);
+            if (!string.IsNullOrEmpty(attr) && PureEconomyAttributes.Contains(attr))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool HasAnyAbilityTriggerType(CardInstance card, string triggerType)
+    {
+        if (card.ActiveAbilities == null)
+            return false;
+        for (int i = 0; i < card.ActiveAbilities.Count; i++)
+        {
+            if (TriggerContainsType(card.ActiveAbilities[i]?.Trigger, triggerType))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasPreCombatGrowthTrigger(CardInstance card)
+        => HasAnyAbilityTriggerType(card, "TTriggerOnFightStarted")
+        || HasAnyAbilityTriggerType(card, "TTriggerOnFightEnded");
+
+    private static bool TriggerContainsType(RuleNode? trigger, string expectedType)
+    {
+        if (trigger == null)
+            return false;
+        if (string.Equals(trigger.Type, expectedType, StringComparison.Ordinal))
+            return true;
+        if (string.Equals(trigger.Type, "TTriggerOr", StringComparison.Ordinal) && trigger.Triggers != null)
+        {
+            for (int i = 0; i < trigger.Triggers.Count; i++)
+            {
+                if (TriggerContainsType(trigger.Triggers[i], expectedType))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static void RecalculateOutOfCombatAurasSafe(PlayerState board, AdvisorRunSnapshot snap)
+    {
+        try
+        {
+            AuraEngine.RecalculateAuras(
+                board,
+                null,
+                RuleScope.OutOfCombat,
+                snap.Day,
+                snap.Hour,
+                snap.Repo,
+                selectionCards: null,
+                allowCyclicStep: false);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 单卡状态指纹（用于背包预览缓存键）：
+    /// 完整编码 TemplateId / Tier / Enchantment / ExtraEnchantments / IsTiny / SizeOverride / SlotWidth /
+    /// Permanent/Day/Hour 修饰层 / ExtraTags / CompletedQuests / QuestProgress，
+    /// 确保背包卡被升阶、附魔、缩格或数值强化后缓存立即失效，杜绝脏命中。
+    /// </summary>
+    private static string ComputeSingleCardFingerprint(CardInstance card)
+    {
+        var sb = new StringBuilder(192);
+        sb.Append(card.Template.Id).Append('|')
+          .Append((int)card.Tier).Append('|')
+          .Append(card.Enchantment ?? string.Empty).Append('|')
+          .Append(card.IsTiny ? '1' : '0').Append('|')
+          .Append(card.SizeOverride?.ToString() ?? string.Empty).Append('|')
+          .Append(card.SlotWidth).Append('|')
+          .Append(card.IsDirectionReversed ? '1' : '0').Append('|');
+
+        if (card.ExtraEnchantments.Count > 0)
+        {
+            for (int i = 0; i < card.ExtraEnchantments.Count; i++)
+                sb.Append(card.ExtraEnchantments[i]).Append(',');
+        }
+        sb.Append('|');
+
+        AppendSortedDict(sb, card.PermanentAdd);
+        sb.Append('|');
+        AppendSortedDict(sb, card.PermanentMult);
+        sb.Append('|');
+        AppendSortedDict(sb, card.PermanentAdditiveMult);
+        sb.Append('|');
+        AppendSortedDict(sb, card.DayAdd);
+        sb.Append('|');
+        AppendSortedDict(sb, card.DayMult);
+        sb.Append('|');
+        AppendSortedDict(sb, card.HourAdd);
+        sb.Append('|');
+        AppendSortedDict(sb, card.HourMult);
+        sb.Append('|');
+
+        if (card.ExtraTags.Count > 0)
+        {
+            foreach (var t in card.ExtraTags.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                sb.Append('#').Append(t);
+        }
+        if (card.DayTags.Count > 0)
+        {
+            foreach (var t in card.DayTags.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                sb.Append('d').Append(t);
+        }
+        if (card.HourTags.Count > 0)
+        {
+            foreach (var t in card.HourTags.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                sb.Append('h').Append(t);
+        }
+        if (card.CompletedQuests.Count > 0)
+        {
+            foreach (var q in card.CompletedQuests.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                sb.Append('Q').Append(q);
+        }
+        if (card.QuestProgress.Count > 0)
+        {
+            foreach (var qkv in card.QuestProgress.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+                sb.Append('q').Append(qkv.Key).Append('=').Append(qkv.Value.ToString("0.#", CultureInfo.InvariantCulture));
+        }
+
+        return ComputeShortSha256(sb.ToString());
     }
 
     private static string ApplyCandidateMutation(
@@ -2295,8 +3279,10 @@ public sealed class AdvisorService
         string candidateType,
         string baselineFingerprint,
         int horizonSec,
-        BoardAnalysisResult baseline,
-        string summary) => new()
+        BoardAnalysisResult? baseline,
+        string summary,
+        string? actionKind = null,
+        string? actionNote = null) => new()
     {
         Ok = true,
         CandidateInstanceId = candidateInstanceId,
@@ -2304,14 +3290,16 @@ public sealed class AdvisorService
         CandidateType = candidateType,
         BaselineFingerprint = baselineFingerprint,
         HorizonSec = horizonSec,
-        PreviewTotalDamageCurve = baseline.TotalDamageCurve,
-        PreviewTotalDefenseCurve = baseline.TotalDefenseCurve,
+        PreviewTotalDamageCurve = baseline?.TotalDamageCurve ?? Array.Empty<double>(),
+        PreviewTotalDefenseCurve = baseline?.TotalDefenseCurve ?? Array.Empty<double>(),
         DeltaDamage = 0,
         DeltaDefense = 0,
         DeltaKillTimeMs = 0,
-        BaselineKillTimeMs = baseline.KillTimeMs,
-        PreviewKillTimeMs = baseline.KillTimeMs,
+        BaselineKillTimeMs = baseline?.KillTimeMs,
+        PreviewKillTimeMs = baseline?.KillTimeMs,
         Summary = summary,
+        ActionKind = actionKind,
+        ActionNote = actionNote ?? summary,
     };
 
     private static AdvisorPreviewResponse BuildPreviewError(string code, string error) => new()
@@ -2720,6 +3708,7 @@ public sealed class AdvisorService
         return rawType.Trim().ToLowerInvariant() switch
         {
             "shop" or "shopitem" or "item" or "buy" => "ShopItem",
+            "stash" or "stashitem" or "bag" => "StashItem",
             "skill" => "Skill",
             "fuse" or "upgradefuse" or "fusion" or "upgrade" => "UpgradeFuse",
             "enchant" or "enchantment" or "pedestalenchant" => "Enchantment",

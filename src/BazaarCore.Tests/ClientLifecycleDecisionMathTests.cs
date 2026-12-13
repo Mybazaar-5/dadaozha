@@ -390,4 +390,51 @@ public sealed class ClientLifecycleDecisionMathTests
         Assert.Equal(expectedBlock, actualBlock);
         Assert.Equal(expectedAutoSync, actualAutoSync);
     }
+
+    [Theory]
+    // isNewDayActive, hasPendingDayChanged, hasPreNewDayBlocker, elapsedSec, maxBlockSec, maxOrphanSec -> expectedBypass
+    [InlineData(true, true, true, 10.0, 2.2, 4.5, false)]                     // 真正正在播放 NewDay 过场动画 -> 绝不绕过
+    [InlineData(true, true, false, 10.0, 2.2, 4.5, false)]                    // 真正正在播放 NewDay 过场动画 -> 绝不绕过
+    [InlineData(false, false, true, 10.0, 2.2, 4.5, false)]                   // 无待跨天标志 -> 不触发绕过
+    [InlineData(false, false, false, 10.0, 2.2, 4.5, false)]                  // 无待跨天标志 -> 不触发绕过
+    [InlineData(false, true, true, -0.1, 2.2, 4.5, false)]                    // 异常负耗时 -> 保守不绕过
+    [InlineData(false, true, true, double.NaN, 2.2, 4.5, false)]              // NaN 耗时 -> 保守不绕过
+    [InlineData(false, true, true, double.PositiveInfinity, 2.2, 4.5, false)] // +Inf 耗时 -> 保守不绕过
+    [InlineData(false, true, true, 0.0, 2.2, 4.5, false)]                     // 存在前置阻塞但刚起算 (0s < 2.2s) -> 暂不绕过
+    [InlineData(false, true, true, 2.199, 2.2, 4.5, false)]                   // 存在前置阻塞紧贴阈值前 (2.199s < 2.2s) -> 暂不绕过
+    [InlineData(false, true, true, 2.2, 2.2, 4.5, true)]                      // B145 死人开关触发 (2.2s >= 2.2s) -> 放行脱困
+    [InlineData(false, true, true, 5.0, 2.2, 4.5, true)]                      // 严重互锁超时 -> 放行脱困
+    [InlineData(false, true, true, 1.49, 1.5, 4.5, false)]                    // 自定义阻塞阈值未达 -> 不绕过
+    [InlineData(false, true, true, 1.5, 1.5, 4.5, true)]                      // 自定义阻塞阈值到达 -> 放行
+    [InlineData(false, true, true, 2.19, 0.0, 4.5, false)]                    // 非法 maxBlockSec<=0 回退 2.2s，未达 -> 不绕过
+    [InlineData(false, true, true, 2.2, -1.0, 4.5, true)]                     // 非法 maxBlockSec<=0 回退 2.2s，到达 -> 放行
+    [InlineData(false, true, true, 2.2, double.NaN, 4.5, true)]               // NaN maxBlockSec 回退 2.2s -> 放行
+    [InlineData(false, true, false, 2.5, 2.2, 4.5, false)]                    // 无前置阻塞（如 LevelUp 消费期 2.5s < 4.5s）-> 不抢跑绕过
+    [InlineData(false, true, false, 4.499, 2.2, 4.5, false)]                  // 无前置阻塞紧贴孤儿阈值前 (4.499s < 4.5s) -> 不绕过
+    [InlineData(false, true, false, 4.5, 2.2, 4.5, true)]                     // 孤儿 HasPendingDayChanged 达 4.5s -> 死人开关放行
+    [InlineData(false, true, false, 8.0, 2.2, 4.5, true)]                     // 孤儿严重滞留 -> 放行
+    [InlineData(false, true, false, 2.99, 2.2, 3.0, false)]                   // 自定义孤儿阈值未达 -> 不绕过
+    [InlineData(false, true, false, 3.0, 2.2, 3.0, true)]                     // 自定义孤儿阈值到达 -> 放行
+    [InlineData(false, true, false, 4.49, 2.2, 0.0, false)]                   // 非法 maxOrphanSec<=0 回退 4.5s，未达 -> 不绕过
+    [InlineData(false, true, false, 4.5, 2.2, -2.0, true)]                    // 非法 maxOrphanSec<=0 回退 4.5s，到达 -> 放行
+    [InlineData(false, true, false, 4.5, 2.2, double.NaN, true)]              // NaN maxOrphanSec 回退 4.5s -> 放行
+    public void PendingDayChangedDeadmanGate_TruthTable_MatchesContract(
+        bool isNewDayActive,
+        bool hasPendingDayChanged,
+        bool hasPreNewDayBlocker,
+        double pendingWithoutActiveElapsedSec,
+        double maxPendingBlockSec,
+        double maxOrphanPendingSec,
+        bool expectedBypass)
+    {
+        bool actual = ClientLifecycleDecisionMath.ShouldBypassStuckPendingDayChangedGate(
+            isNewDayActive,
+            hasPendingDayChanged,
+            hasPreNewDayBlocker,
+            pendingWithoutActiveElapsedSec,
+            maxPendingBlockSec,
+            maxOrphanPendingSec);
+
+        Assert.Equal(expectedBypass, actual);
+    }
 }

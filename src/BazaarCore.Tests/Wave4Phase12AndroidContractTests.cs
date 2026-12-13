@@ -143,18 +143,18 @@ public sealed class Wave4Phase12AndroidContractTests
         int m1 = hallJava.IndexOf("\"启动与换服\"", StringComparison.Ordinal);
         int m2 = hallJava.IndexOf("\"Mod 与换肤\"", StringComparison.Ordinal);
         int m3 = hallJava.IndexOf("\"工坊与编排\"", StringComparison.Ordinal);
-        int m4 = hallJava.IndexOf("\"存档与诊断\"", StringComparison.Ordinal);
+        int m4 = hallJava.IndexOf("\"存档与反馈\"", StringComparison.Ordinal);
         Assert.True(m1 >= 0, "启动大厅缺少模块 1：启动与换服");
         Assert.True(m2 > m1, "模块 2「Mod 与换肤」应在「启动与换服」之后");
         Assert.True(m3 > m2, "模块 3「工坊与编排」应在「Mod 与换肤」之后");
-        Assert.True(m4 > m3, "模块 4「存档与诊断」应在「工坊与编排」之后");
+        Assert.True(m4 > m3, "模块 4「存档与反馈」应在「工坊与编排」之后");
 
         // Mod 导入/启停/删除 + 全闪卡开关 + 系统浏览器打开工坊/编排 + 黑匣子云端上报 + Wave 3 存档恢复
         Assert.Contains("REQ_PICK_MOD_SAF", hallJava);
         Assert.Contains("/api/workshop/mods/import", hallJava);
         Assert.Contains("/api/workshop/mods/", hallJava);
         Assert.Contains("/api/account/foil-skins", hallJava);
-        Assert.Contains("1,241 张", hallJava);
+        Assert.Contains("解锁全部闪卡", hallJava);
         Assert.Contains("BazaarDiagnostics.uploadDiagnosticReport", hallJava);
         Assert.Contains("REQ_PICK_SAVE_SAF", hallJava);
         Assert.Contains("probeColdStartRecoveryBannerAsync", hallJava);
@@ -187,7 +187,7 @@ public sealed class Wave4Phase12AndroidContractTests
         Assert.Contains("/api/account/local-rank", settingsDialogJava);
 
         // 底部第 5 组兜底区：黑匣子一键云端上报 + 返回启动大厅（禁 CLEAR_TOP）+ 显示局内悬浮球防失联开关
-        Assert.Contains("\"5. 快捷诊断与大厅\"", settingsDialogJava);
+        Assert.Contains("\"5. 问题反馈与大厅\"", settingsDialogJava);
         Assert.Contains("BazaarDiagnostics.uploadDiagnosticReport", settingsDialogJava);
         Assert.Contains("/api/diagnostics/incident-snapshot?format=text&combats=20", settingsDialogJava);
         Assert.Contains("open_hall", settingsDialogJava);

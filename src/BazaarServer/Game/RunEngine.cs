@@ -6171,27 +6171,23 @@ public sealed class RunEngine
         int level = Math.Max(1, srcRun.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1));
         string hero = (srcRun.Hero == EHero.Common ? EHero.Vanessa : srcRun.Hero).ToString();
 
-        var ps = new PlayerState(simPlayerId, displayName, hero, hpMax, prestige, gold, 10)
-        {
-            Day = (int)Math.Max(1u, srcRun.Day),
-            Hour = (int)Math.Max(1u, srcRun.Hour),
-            Level = level,
-            Wins = (int)srcRun.Victories,
-            Losses = (int)srcRun.Defeats,
-            FatesUsed = srcRun.FatesUsed,
-            MaxEnchantmentSlots = srcRun.GetMaxEnchantmentSlots(),
-        };
-        if (srcRun.ExclusionSetInitialized)
-        {
-            ps.InitializeExclusionSet(null);
-            foreach (string exId in srcRun.ExclusionSet)
-                ps.ExclusionSet.Add(exId);
-        }
-
-        // D2-P1-08：统一走单一权威正向分层装配器，0 反除、0 双重乘算，且保留双边 100% 对称同构
-        srcRun.ApplyLayeredPlayerStateTo(ps);
-        ps.Hand.UnlockedMask = srcRun.UnlockedSlots > 0 ? srcRun.UnlockedSlots : GameDefaults.InitialUnlockedSlotsMask;
-        ps.Stash.UnlockedMask = 1023;
+        // D2-P1-08 & Layer 1 唯一工厂收口：统一灌注 MaxEnchantmentSlots、ExclusionSet 与全分层玩家属性，保留双边 100% 对称同构
+        var ps = PlayerStateFactory.CreateFromRun(
+            run: srcRun,
+            playerId: simPlayerId,
+            displayName: displayName,
+            heroOverride: hero,
+            initialHealthMax: hpMax,
+            initialPrestige: prestige,
+            initialGold: gold,
+            dayOverride: (int)Math.Max(1u, srcRun.Day),
+            hourOverride: (int)Math.Max(1u, srcRun.Hour),
+            levelOverride: level,
+            fatesUsedOverride: srcRun.FatesUsed,
+            copyExclusionSet: true,
+            applyLayeredPlayerState: true,
+            unlockedSlotsMask: (ushort)(srcRun.UnlockedSlots > 0 ? srcRun.UnlockedSlots : GameDefaults.InitialUnlockedSlotsMask),
+            stashUnlockedMask: 1023);
 
         boardEntries = new List<RunState.CardEntry>();
         coreMap = new Dictionary<string, CardInstance>(StringComparer.Ordinal);
@@ -6353,28 +6349,22 @@ public sealed class RunEngine
         EnsureRunExclusionSetInitialized();
         if (IsTournamentRun())
             _run.SetBasePlayerAttribute(EPlayerAttributeType.Custom_11, 1);
-        var ps = new PlayerState("player", "Player", _run.Hero.ToString(), hpMax, prestige, gold, 10)
-        {
-            Day = (int)_run.Day,
-            Hour = (int)_run.Hour,
-            Level = level,
-            Wins = (int)_run.Victories,
-            Losses = (int)_run.Defeats,
-            FatesUsed = _run.FatesUsed,
-            MaxEnchantmentSlots = GetMaxEnchantmentSlots(),
-            MetadataOverrides = EnsureMetadataOverridesInitialized(),
-        };
-        if (_run.ExclusionSetInitialized)
-        {
-            ps.InitializeExclusionSet(null);
-            foreach (string exId in _run.ExclusionSet)
-                ps.ExclusionSet.Add(exId);
-        }
-
-        // D2-P1-08：统一走单一权威正向分层装配器，完整同步 Hour/Day/Aura × Add/PureMult/AdditiveMult 9 层，彻底杜绝反除归零与双重乘算
-        _run.ApplyLayeredPlayerStateTo(ps);
-        ps.Hand.UnlockedMask = _run.UnlockedSlots;
-        ps.Stash.UnlockedMask = 1023;
+        // D2-P1-08 & Layer 1 唯一工厂收口：完整同步 Hour/Day/Aura 9 层、MetadataOverrides、ExclusionSet 与 MaxEnchantmentSlots
+        var ps = PlayerStateFactory.CreateFromRun(
+            run: _run,
+            playerId: "player",
+            displayName: "Player",
+            initialHealthMax: hpMax,
+            initialPrestige: prestige,
+            initialGold: gold,
+            levelOverride: level,
+            fatesUsedOverride: _run.FatesUsed,
+            metadataOverrides: EnsureMetadataOverridesInitialized(),
+            explicitSlotFloor: GetMaxEnchantmentSlots(),
+            copyExclusionSet: true,
+            applyLayeredPlayerState: true,
+            unlockedSlotsMask: _run.UnlockedSlots,
+            stashUnlockedMask: 1023);
 
         var map = new Dictionary<string, CardInstance>(StringComparer.Ordinal);
         foreach (var entry in _run.Cards.Values
@@ -6706,7 +6696,14 @@ public sealed class RunEngine
     private PlayerState BuildFallbackMonsterPlayer()
     {
         int hp = 100 + (int)_run.Day * 80;
-        var ps = new PlayerState("monster_fb", "野怪", "Common", hp, 20, 0, 10) { IsMonster = true };
+        var ps = PlayerStateFactory.CreateForMonster(
+            playerId: "monster_fb",
+            displayName: "野怪",
+            hero: "Common",
+            initialHealthMax: hp,
+            initialPrestige: 20,
+            initialGold: 0,
+            unlockedHandSlots: 10);
         var item = _repo.AlwaysSpawnableItems.FirstOrDefault();
         if (item != null) ps.Hand.TryAddAuto(new CardInstance(item, CardTier.Bronze, null, "opp_fb_0"));
         ps.PrepareForCombat();
@@ -11392,20 +11389,18 @@ public sealed class RunEngine
         boardEntries = new List<RunState.CardEntry>();
         coreMap = new Dictionary<string, CardInstance>(StringComparer.Ordinal);
         int lockedFallbackIncome = Math.Max(0, board.Income);
-        var fallback = new PlayerState(
-            simPlayerId,
-            board.Username,
-            string.IsNullOrWhiteSpace(board.Hero) ? "Vanessa" : board.Hero,
-            Math.Max(100, board.HealthMax),
-            Math.Max(1, board.Prestige),
-            Math.Max(0, board.Gold),
+        var fallback = PlayerStateFactory.CreateFromGhost(
+            playerId: simPlayerId,
+            displayName: board.Username,
+            hero: string.IsNullOrWhiteSpace(board.Hero) ? "Vanessa" : board.Hero,
+            initialHealthMax: Math.Max(100, board.HealthMax),
+            initialPrestige: Math.Max(1, board.Prestige),
+            initialGold: Math.Max(0, board.Gold),
+            initialIncome: lockedFallbackIncome,
             unlockedHandSlots: 10,
-            initialIncome: lockedFallbackIncome)
-        {
-            Level = Math.Max(1, board.Level),
-            Wins = (int)board.Victories,
-        };
-        fallback.Attributes["Income"] = lockedFallbackIncome;
+            level: Math.Max(1, board.Level),
+            wins: (int)board.Victories,
+            customRules: _run.CustomRules);
         fallback.Hand.UnlockedMask = 1023;
         var fbItem = _repo.AlwaysSpawnableItems.FirstOrDefault() ?? _repo.CardsById.Values.FirstOrDefault(c => c.Type == "Item");
         if (fbItem != null)
@@ -11471,7 +11466,7 @@ public sealed class RunEngine
     public void FreezeDayStartMirrorSnapshot(int day)
     {
         var snap = BuildCorePlayerFromRun();
-        var frozen = new PlayerState(
+        var frozen = PlayerStateFactory.CreateForMonster(
             playerId: "mirror_boss",
             displayName: "镜中之我",
             hero: snap.Hero,
@@ -11479,12 +11474,11 @@ public sealed class RunEngine
             initialPrestige: snap.Prestige,
             initialGold: snap.Gold,
             unlockedHandSlots: 10,
-            initialIncome: snap.Income)
-        {
-            IsMonster = true,
-            Level = snap.Level,
-            MaxEnchantmentSlots = snap.MaxEnchantmentSlots
-        };
+            initialIncome: snap.Income,
+            level: snap.Level,
+            maxEnchantmentSlots: snap.MaxEnchantmentSlots,
+            cards: snap.Hand.Cards,
+            skills: snap.Skills);
         foreach (var item in snap.Hand.Cards)
             frozen.Hand.TryAddAuto(item.CloneNonCombatState($"mir_itm_{item.InstanceId}"));
         foreach (var sk in snap.Skills)
@@ -11499,7 +11493,7 @@ public sealed class RunEngine
             if (t1Ghost != null)
             {
                 var fallbackState = PvpGhostPool.ToPlayerState(t1Ghost, _repo);
-                var clonedFb = new PlayerState(
+                var clonedFb = PlayerStateFactory.CreateForMonster(
                     playerId: "mirror_boss",
                     displayName: "镜中之我",
                     hero: fallbackState.Hero,
@@ -11507,12 +11501,11 @@ public sealed class RunEngine
                     initialPrestige: fallbackState.Prestige,
                     initialGold: fallbackState.Gold,
                     unlockedHandSlots: 10,
-                    initialIncome: fallbackState.Income)
-                {
-                    IsMonster = true,
-                    Level = fallbackState.Level,
-                    MaxEnchantmentSlots = fallbackState.MaxEnchantmentSlots
-                };
+                    initialIncome: fallbackState.Income,
+                    level: fallbackState.Level,
+                    maxEnchantmentSlots: fallbackState.MaxEnchantmentSlots,
+                    cards: fallbackState.Hand.Cards,
+                    skills: fallbackState.Skills);
                 int fbIt = 0;
                 foreach (var it in fallbackState.Hand.Cards)
                     clonedFb.Hand.TryAddAuto(it.CloneNonCombatState($"mir_fb_itm_{fbIt++}"));
@@ -11551,7 +11544,7 @@ public sealed class RunEngine
         double hpMult = encTpl.ModBossHpMultiplier is > 0.1 ? encTpl.ModBossHpMultiplier.Value : 1.25;
         int scaledHp = Math.Max(1, (int)Math.Round(source.HealthMax * hpMult));
 
-        var boss = new PlayerState(
+        var boss = PlayerStateFactory.CreateForMonster(
             playerId: "mirror_boss",
             displayName: encTpl.Localization?.Title?.Text ?? "镜中之我",
             hero: source.Hero,
@@ -11559,12 +11552,11 @@ public sealed class RunEngine
             initialPrestige: source.Prestige,
             initialGold: source.Gold,
             unlockedHandSlots: 10,
-            initialIncome: source.Income)
-        {
-            IsMonster = true,
-            Level = source.Level,
-            MaxEnchantmentSlots = source.MaxEnchantmentSlots
-        };
+            initialIncome: source.Income,
+            level: source.Level,
+            maxEnchantmentSlots: source.MaxEnchantmentSlots,
+            cards: source.Hand.Cards,
+            skills: source.Skills);
         int itIdx = 0;
         foreach (var item in source.Hand.Cards)
             boss.Hand.TryAddAuto(item.CloneNonCombatState($"mir_boss_itm_{itIdx++}"));
@@ -13397,26 +13389,15 @@ public sealed class RunEngine
             catch { }
         }
 
-        // 本地段位升降星结算：仅在标准/排位无作弊对局自然完成结算时触发（按 RunId 幂等，纯视觉 Mod 正常参与）
-        if (!isConceded && _accounts != null && !string.IsNullOrWhiteSpace(_run.AccountId))
+        // 本地段位升降星结算：放行标准/排位及爽玩增强/极限肉鸽/海克斯/词条等非沙盒无作弊常规玩法（按 RunId 幂等，官方公平榜仍严格受 ShouldSkipOfficialLeaderboard 隔离）
+        if (_accounts != null && !string.IsNullOrWhiteSpace(_run.AccountId) && IsEligibleForLocalRank(_run, isConceded))
         {
             try
             {
-                bool hasGameplayMod = !string.IsNullOrEmpty(
-                    BazaarServer.Mods.ServerModHost.ComputeEffectiveModSetHash(_run.CustomRules.SelectedModIds, _modHost));
-                bool eligibleForLocalRank =
-                    !_run.IsSandboxRun
-                    && !_run.CustomRules.ShouldSkipCareerAndLeaderboard
-                    && !_run.CustomRules.ShouldSkipOfficialLeaderboard
-                    && _run.CustomRules.CanonicalPrimaryMode == ESpecialModeId.Standard
-                    && !hasGameplayMod;
-                if (eligibleForLocalRank)
+                var acc = _accounts.FindByAccountId(_run.AccountId);
+                if (acc != null)
                 {
-                    var acc = _accounts.FindByAccountId(_run.AccountId);
-                    if (acc != null)
-                    {
-                        _accounts.ApplyLocalRankForCompletedRun(acc, _run.RunId, wins);
-                    }
+                    _accounts.ApplyLocalRankForCompletedRun(acc, _run.RunId, wins);
                 }
             }
             catch { }
@@ -13428,6 +13409,61 @@ public sealed class RunEngine
             ChestCount = chests,
             TournamentEndRun = TryBuildTournamentEndRunPayload(isVictory),
         };
+    }
+
+    /// <summary>
+    /// 判定本局自然完赛后是否参与「本地娱乐段位」升降星结算：
+    /// - 严格排除主动放弃（isConceded）、沙盒实验室（SandboxLab）、竞技场测试局（arena_*）、固定对手剧本、手选开局装备/技能/事件及自定义魔改数值作弊局；
+    /// - 正常放行经典官方、爽玩增强（EnhancedFun）、极限肉鸽（ExtremeRoguelike）、海克斯、肉鸽词条、Boss车轮战、全员迷你等所有常规非沙盒玩法；
+    /// - 严禁影响官方公平排行榜写入门槛（后者继续独立走 CustomRules.ShouldSkipOfficialLeaderboard + hasGameplayMod）。
+    /// </summary>
+    public static bool IsEligibleForLocalRank(RunState run, bool isConceded)
+    {
+        if (run == null || isConceded)
+            return false;
+        if (run.IsSandboxRun)
+            return false;
+        if (!string.IsNullOrWhiteSpace(run.RunId)
+            && run.RunId.StartsWith("arena_", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var rules = run.CustomRules ?? new CustomRunRuleSet();
+        if (rules.ShouldSkipCareerAndLeaderboard || rules.IsSandboxRun)
+            return false;
+
+        if (rules.GhostOpponentMode == EGhostOpponentMode.FixedLineup
+            || rules.StartingItems is { Count: > 0 }
+            || rules.StartingSkills is { Count: > 0 }
+            || rules.StartingOfficialEventIds is { Count: > 0 }
+            || rules.PresetId == EGameModePreset.Custom)
+        {
+            return false;
+        }
+
+        if (rules.SpecialModeId != ESpecialModeId.DailyChallenge)
+        {
+            if (rules.PresetId == EGameModePreset.PureOfficial)
+            {
+                if (rules.HasNonDefaultNumericStats())
+                    return false;
+            }
+            else
+            {
+                var presetBaseline = PresetCatalog.Create(rules.PresetId, rules.SpecialModeId);
+                if (rules.StartingGold > presetBaseline.StartingGold
+                    || rules.StartingIncome > presetBaseline.StartingIncome
+                    || rules.StartingExperience > presetBaseline.StartingExperience
+                    || rules.StartingPrestige > presetBaseline.StartingPrestige
+                    || rules.StartingHealth > presetBaseline.StartingHealth
+                    || rules.ShopPriceMultiplier < presetBaseline.ShopPriceMultiplier - 1e-6
+                    || rules.EnemyStatMultiplier < presetBaseline.EnemyStatMultiplier - 1e-6)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     public static int ComputeAccountPassXpEarned(int victories, int day, bool isVictory, bool isConceded)

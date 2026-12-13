@@ -123,7 +123,7 @@ internal sealed partial class CustomGameplayUI
         if (tab == UiTab.Performance)
         {
             OpenNativeGameSettings();
-            ShowToastBanner("设置已归入原版「ESC → 设置 → 大盗扎」", isError: false, seconds: 3.2f);
+            ShowToastBanner("请前往「ESC → 设置 → 大盗扎」调整设置", isError: false, seconds: 3.2f);
             return;
         }
         EnsureModalBuilt();
@@ -307,7 +307,7 @@ internal sealed partial class CustomGameplayUI
         // 1. 顶部快捷操作卡：一键 999 金/满血/全解锁 + 自镜像模拟对战 + 盘面存方案
         var quickCard = _ui.CreateCard("SandboxQuickCard", _sandboxTabRoot.transform, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 14, padV: 10, spacing: 8f);
         var hdrRow = _ui.CreateHorizontalRow("Header", quickCard.transform, spacing: 8f);
-        var title = _ui.CreateText("Title", hdrRow.transform, "沙盒发卡与测试台（仅沙盒实验室对局激活 · 不污染榜单/镜像）", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var title = _ui.CreateText("Title", hdrRow.transform, "沙盒发卡与测试台（仅在沙盒模式对局内可用）", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 26f);
 
         var btnSwitchSandbox = _ui.CreateButton("BtnQuickSwitchSandbox", hdrRow.transform, "下局切为沙盒模式", 12.5f,
@@ -318,7 +318,7 @@ internal sealed partial class CustomGameplayUI
         NativeUguiFactory.SetLayout(btnSwitchSandbox.Root, minW: 132f, prefW: 142f, minH: 28f);
 
         _sandboxStatusBannerText = _ui.CreateText("SandboxStatusBanner", quickCard.transform,
-            "提示：请切换至「沙盒实验室」模式进入对局，即可实时发卡、发技能、满金满血与自镜像模拟对战。", 12.5f, NativeUguiFactory.ColCream, wrap: true);
+            "进入「沙盒实验室」对局后，可在此直接发卡、改数值或模拟对战。", 12.5f, NativeUguiFactory.ColCream, wrap: true);
 
         var presetActRow = _ui.CreateHorizontalRow("SandboxOneClickRow", quickCard.transform, spacing: 8f);
         var btnOneClickRich = _ui.CreateButton("BtnOneClick999", presetActRow.transform, "一键 999 金 + 2000 满血 + 全解锁槽", 13.5f,
@@ -363,7 +363,7 @@ internal sealed partial class CustomGameplayUI
 
         // 2. 中文筛选发卡 / 发技能主卡
         var grantCard = _ui.CreateCard("SandboxGrantFilterCard", _sandboxTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 8f);
-        _ui.CreateText("Title", grantCard.transform, "中文筛选发卡 / 发技能（点击即发，支持中文名与模板 ID 模糊搜索）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        _ui.CreateText("Title", grantCard.transform, "搜索发放物品或技能", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
 
         var filterCtrlRow = _ui.CreateHorizontalRow("FilterCtrlRow", grantCard.transform, spacing: 6f);
         _sandboxModeItemsBtn = _ui.CreateButton("BtnSbItems", filterCtrlRow.transform, "发物品", 12.5f,
@@ -416,12 +416,12 @@ internal sealed partial class CustomGameplayUI
         NativeUguiFactory.SetLayout(_sandboxSectionStashBtn.Root, minW: 64f, prefW: 68f, minH: 28f);
 
         var searchRow = _ui.CreateHorizontalRow("SandboxSearchRow", grantCard.transform, spacing: 8f);
-        _sandboxSearchInput = _ui.CreateInputField("SandboxSearchInput", searchRow.transform, "输入中文名 / 英雄名 / 模板 ID 筛选...", "", fontSize: 13.5f, charLimit: 64);
+        _sandboxSearchInput = _ui.CreateInputField("SandboxSearchInput", searchRow.transform, "输入名称、英雄或 ID 搜索...", "", fontSize: 13.5f, charLimit: 64);
         NativeUguiFactory.SetLayout(_sandboxSearchInput.gameObject, minW: 260f, flexW: 1f, minH: 30f, prefH: 30f);
         _sandboxSearchInput.onValueChanged.AddListener(_ => RebuildSandboxSearchMatches());
 
         var directRow = _ui.CreateHorizontalRow("SandboxDirectRow", grantCard.transform, spacing: 8f);
-        _sandboxCardIdInput = _ui.CreateInputField("SandboxCardId", directRow.transform, "直接输入精确 ID、短 ID 或中文名发放...", "", fontSize: 13f, charLimit: 80);
+        _sandboxCardIdInput = _ui.CreateInputField("SandboxCardId", directRow.transform, "输入精确名称或 ID 直接发放...", "", fontSize: 13f, charLimit: 80);
         NativeUguiFactory.SetLayout(_sandboxCardIdInput.gameObject, minW: 240f, flexW: 1f, minH: 28f, prefH: 28f);
         var btnGrantDirect = _ui.CreateButton("BtnGrantCard", directRow.transform, "按当前品质直发", 12.5f,
             NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, () =>
@@ -472,8 +472,8 @@ internal sealed partial class CustomGameplayUI
         if (_sandboxStatusBannerText != null)
         {
             _sandboxStatusBannerText.text = isSandbox
-                ? "当前处于「沙盒实验室」对局：全部发卡/发技能、满金满血与自镜像测试已就绪。"
-                : "当前非沙盒对局（沙盒发卡/调数值仅在「沙盒实验室」对局中激活，确保标准对局与榜单绝对纯净；可点右上按钮将下局切为沙盒）。";
+                ? "当前为沙盒对局，可直接发卡、改数值与模拟对战。"
+                : "当前不是沙盒对局。可点击右上角按钮，将下一局切换为沙盒模式。";
             _sandboxStatusBannerText.color = isSandbox ? NativeUguiFactory.ColEmeraldText : NativeUguiFactory.ColCream;
         }
 
@@ -596,13 +596,13 @@ internal sealed partial class CustomGameplayUI
         // 1. 紧凑顶部同步条（移除重复的换服卡与社区上传大卡，换服与安装归口 Hub → Mod 与换肤）
         var syncCard = _ui.CreateCard("WorkshopSyncCard", _workshopTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 6f);
         var hdr = _ui.CreateHorizontalRow("SyncHdr", syncCard.transform, spacing: 8f);
-        var title = _ui.CreateText("Title", hdr.transform, "Mod 与纯视觉换肤（单局勾选 · 启停 · 快捷删除）", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var title = _ui.CreateText("Title", hdr.transform, "Mod 与换肤管理", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 26f);
 
         var btnSyncNow = _ui.CreateButton("BtnSyncMods", hdr.transform, "同步 Mod", 12.5f,
             NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, () =>
             {
-                SetStatus("正在从服务端同步 Mod 清单、视觉皮肤与词典...", isError: false);
+                SetStatus("正在同步 Mod 与外观资源...", isError: false);
                 _ = Task.Run(async () =>
                 {
                     bool ok = false;
@@ -615,14 +615,14 @@ internal sealed partial class CustomGameplayUI
                     catch { }
                     _pendingUpdates.Enqueue(() =>
                     {
-                        SetStatus(ok ? "服务端 Mod 清单、视觉皮肤与词典已刷新同步" : "同步 Mod 清单失败，请检查服务端连接", !ok);
+                        SetStatus(ok ? "Mod 与外观资源已同步" : "同步 Mod 失败，请检查网络连接", !ok);
                         RefreshWorkshopTabUi();
                     });
                 });
             }, NativeUguiFactory.ColGold);
         NativeUguiFactory.SetLayout(btnSyncNow.Root, minW: 92f, prefW: 100f, minH: 28f);
 
-        var btnServerReload = _ui.CreateButton("BtnServerReload", hdr.transform, "服务端热重载", 12.5f,
+        var btnServerReload = _ui.CreateButton("BtnServerReload", hdr.transform, "刷新服务端 Mod", 12.5f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
             {
                 _ = Task.Run(async () =>
@@ -634,34 +634,34 @@ internal sealed partial class CustomGameplayUI
                     }
                     _pendingUpdates.Enqueue(() =>
                     {
-                        SetStatus(resp.Ok ? "服务端 Mod 与四层词典热重载成功" : "服务端热重载失败：" + resp.Error, !resp.Ok);
+                        SetStatus(resp.Ok ? "服务端 Mod 已重新加载" : "刷新服务端 Mod 失败：" + resp.Error, !resp.Ok);
                         RefreshWorkshopTabUi();
                     });
                 });
             }, NativeUguiFactory.ColGoldDim);
-        NativeUguiFactory.SetLayout(btnServerReload.Root, minW: 108f, prefW: 116f, minH: 28f);
+        NativeUguiFactory.SetLayout(btnServerReload.Root, minW: 112f, prefW: 120f, minH: 28f);
 
         _workshopSyncSummaryText = _ui.CreateText("SyncSummary", syncCard.transform, "同步状态：准备就绪", 12.5f, NativeUguiFactory.ColMuted);
 
         bool acceptInit = BazaarLauncherPlugin.AcceptServerMods == null || BazaarLauncherPlugin.AcceptServerMods.Value;
         _modAcceptServerToggle = _ui.CreateToggle("TogAcceptServerMods", syncCard.transform,
-            "允许接收服务端下发的 Mod 贴图与文案（换服与导入新 Mod 请前往 Hub → Mod 与换肤）",
+            "接收服务器 Mod 的贴图与文字",
             acceptInit,
             v =>
             {
                 BazaarLauncherPlugin.SetAcceptServerMods(v);
-                SetStatus(v ? "已开启接收服务端 Mod，正在重新同步" : "已关闭接收服务端 Mod，已清掉同步覆盖", isError: false);
+                SetStatus(v ? "已开启接收服务器 Mod，正在重新同步" : "已关闭接收服务器 Mod", isError: false);
                 RefreshWorkshopTabUi();
             }, fontSize: 12.8f);
 
         // 2. 已安装 Mod 列表（含单局勾选、启停与快捷删除卸载）
         var serverModsCard = _ui.CreateCard("ServerModsCard", _workshopTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 6f);
-        _ui.CreateText("Title", serverModsCard.transform, "已安装 Mod 列表（纯视觉换肤包自动置顶 · 勾选后随下局规则生效）", 14.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        _ui.CreateText("Title", serverModsCard.transform, "已安装列表（勾选后下局生效）", 14.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
         _serverModsListContainer = _ui.CreateVerticalGroup("ServerModsList", serverModsCard.transform, spacing: 5f).transform;
 
-        // 3. 折叠区：本地外部 DLL 重载与第三方扩展工作区（默认收起零噪音）
+        // 3. 折叠区：本地外部扩展与第三方 Mod 工作区
         _modAdvancedFoldBtn = _ui.CreateButton("BtnModAdvFold", _workshopTabRoot.transform,
-            "▸ 展开外部扩展 DLL 重载与第三方 Mod 工作区", 12.5f,
+            "▸ 展开第三方插件扩展", 12.5f,
             NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColMuted, () =>
             {
                 _modAdvancedFoldExpanded = !_modAdvancedFoldExpanded;
@@ -669,8 +669,8 @@ internal sealed partial class CustomGameplayUI
                 if (_modAdvancedFoldBtn?.Label != null)
                 {
                     _modAdvancedFoldBtn.Label.text = _modAdvancedFoldExpanded
-                        ? "▾ 收起外部扩展 DLL 重载与第三方 Mod 工作区"
-                        : "▸ 展开外部扩展 DLL 重载与第三方 Mod 工作区";
+                        ? "▾ 收起第三方插件扩展"
+                        : "▸ 展开第三方插件扩展";
                 }
                 if (_mainScroll?.Content != null) LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
             }, NativeUguiFactory.ColGoldDim, align: TextAlignmentOptions.MidlineLeft, padH: 10, padV: 4);
@@ -678,13 +678,13 @@ internal sealed partial class CustomGameplayUI
 
         _modAdvancedFoldGo = _ui.CreateCard("ExternalModTabsCard", _workshopTabRoot.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 8, spacing: 6f);
         var extTopRow = _ui.CreateHorizontalRow("ExtTopRow", _modAdvancedFoldGo.transform, spacing: 8f);
-        var extLbl = _ui.CreateText("Title", extTopRow.transform, "第三方 Mod 扩展自定义工作区（INativeUiHost.RegisterWorkshopTab）", 13f, NativeUguiFactory.ColMuted);
+        var extLbl = _ui.CreateText("Title", extTopRow.transform, "第三方扩展工作区", 13f, NativeUguiFactory.ColMuted);
         NativeUguiFactory.SetLayout(extLbl.gameObject, flexW: 1f, minH: 24f);
-        var btnExtReload = _ui.CreateButton("BtnExtReload", extTopRow.transform, "热重载外部 DLL", 12f,
+        var btnExtReload = _ui.CreateButton("BtnExtReload", extTopRow.transform, "重新加载扩展", 12f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
             {
                 int n = BazaarLauncherPlugin.Host?.ReloadExternalMods() ?? 0;
-                SetStatus($"已完成本地外部 Mod 影子热重载，当前共加载 {n} 个外部扩展", isError: false);
+                SetStatus($"已重新加载外部扩展（共 {n} 个）", isError: false);
                 RefreshWorkshopTabUi();
             }, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
         NativeUguiFactory.SetLayout(btnExtReload.Root, minW: 112f, prefW: 120f, minH: 24f);
@@ -806,7 +806,7 @@ internal sealed partial class CustomGameplayUI
         if (_workshopSyncSummaryText != null)
         {
             _workshopSyncSummaryText.text =
-                $"{sync.LastSyncSummary} | 生效卡图覆盖: {boundVisuals} 条 | 外挂四层词典: {l10nEntries} 条（rev={LocalizationOverlayModule.Instance?.OverlayRevision ?? "-"}）";
+                $"{sync.LastSyncSummary} · 自定义卡图 {boundVisuals} 条 · 中文词条 {l10nEntries} 条";
         }
         if (_modAcceptServerToggle?.Toggle != null && BazaarLauncherPlugin.AcceptServerMods != null)
         {
@@ -854,7 +854,7 @@ internal sealed partial class CustomGameplayUI
 
                     string badge = captured.Enabled ? "[已启用]" : "[已停用]";
                     string visualTag = captured.IsVisualOnly
-                        ? " <color=#F472B6><b>[🎨 纯视觉换肤 · 不污染榜单与镜像]</b></color>"
+                        ? " <color=#F472B6><b>[🎨 纯视觉换肤]</b></color>"
                         : string.Empty;
                     string statsText = captured.IsVisualOnly
                         ? $"立绘 {captured.HeroPortraitCount} / 改图 {captured.CardPatchCount} / 贴图 {captured.AssetCount}"
@@ -989,7 +989,7 @@ internal sealed partial class CustomGameplayUI
         var guideCard = _ui.CreateCard("SocialGuideAndSupportCard", _socialTabRoot.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 8, spacing: 6f);
         var guideRow = _ui.CreateHorizontalRow("GuideRow", guideCard.transform, spacing: 8f);
         var guideTxt = _ui.CreateText("GuideText", guideRow.transform,
-            "设置已归入原版「ESC → 设置 → 大盗扎」 · 工坊/编排台请从 Hub 或外部浏览器打开",
+            "游戏设置请前往「ESC → 设置 → 大盗扎」 · 创作工坊请从启动器打开",
             12.5f, NativeUguiFactory.ColCream, wrap: true);
         NativeUguiFactory.SetLayout(guideTxt.gameObject, flexW: 1f, minH: 28f);
 
@@ -1034,7 +1034,7 @@ internal sealed partial class CustomGameplayUI
         // 2. 实时房间/世界聊天与全服战况播报（对接 /api/social/chat、/api/lobbies/{id}/chat 与 SSE）
         var chatCard = _ui.CreateCard("SocialChatCard", _socialTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 6f);
         var chatHdr = _ui.CreateHorizontalRow("ChatHdr", chatCard.transform, spacing: 8f);
-        var chatTitle = _ui.CreateText("Title", chatHdr.transform, "实时聊天与系统战况播报（支持 SSE 推送）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var chatTitle = _ui.CreateText("Title", chatHdr.transform, "聊天与系统播报", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(chatTitle.gameObject, flexW: 1f, minH: 26f);
 
         var btnChLobby = _ui.CreateButton("BtnChLobby", chatHdr.transform, "房间频道", 12f,
@@ -1058,7 +1058,7 @@ internal sealed partial class CustomGameplayUI
         _socialChatMessagesContainer = _ui.CreateVerticalGroup("ChatMessages", chatCard.transform, spacing: 3f).transform;
 
         var sendRow = _ui.CreateHorizontalRow("SendRow", chatCard.transform, spacing: 6f);
-        _socialChatInput = _ui.CreateInputField("ChatInput", sendRow.transform, "输入聊天消息（最多 200 字，自动防富文本注入）...", "", fontSize: 13.5f, charLimit: 200);
+        _socialChatInput = _ui.CreateInputField("ChatInput", sendRow.transform, "输入聊天内容（最多 200 字）...", "", fontSize: 13.5f, charLimit: 200);
         NativeUguiFactory.SetLayout(_socialChatInput.gameObject, minW: 320f, flexW: 1f, minH: 30f, prefH: 30f);
         var btnSendChat = _ui.CreateButton("BtnSendChat", sendRow.transform, "发送", 13f,
             NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, SendSocialChatMessageAsync, NativeUguiFactory.ColGold);
@@ -1072,7 +1072,7 @@ internal sealed partial class CustomGameplayUI
 
         // 4. 模式排行榜（D6-P1-11：完整补齐全部 8 榜：无尽/Boss车轮/每日/排位/肉鸽词条/跨职业/海克斯强化/锦标赛）
         var lbCard = _ui.CreateCard("SocialLeaderboardCard", _socialTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 6f);
-        var lbTitle = _ui.CreateText("Title", lbCard.transform, "玩法模式排行榜（8 大全模式榜单）", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var lbTitle = _ui.CreateText("Title", lbCard.transform, "玩法排行榜", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(lbTitle.gameObject, minH: 24f);
 
         var lbRow1 = _ui.CreateHorizontalRow("LbRow1", lbCard.transform, spacing: 6f);
@@ -1917,17 +1917,17 @@ internal sealed partial class CustomGameplayUI
 
     private void ExportDiagnosticReportToDisk()
     {
-        SetStatus("正在按需采集 GPU/Unity 异常环/BepInEx 尾部报错与服务端诊断快照...", false);
+        SetStatus("正在导出本地问题日志...", false);
         PcDiagnosticsBundler.ExportBundleToDiskAsync((ok, msg) =>
         {
             SetStatus(msg, !ok);
-            ShowToastBanner(ok ? "脱敏 PC 诊断包已导出并复制剪贴板" : msg, isError: !ok);
+            ShowToastBanner(ok ? "问题日志已导出并复制到剪贴板" : msg, isError: !ok);
         });
     }
 
     private void UploadDiagnosticReportToServer()
     {
-        SetStatus("正在打包脱敏 PC 诊断包并手动上报至服务端...", false);
+        SetStatus("正在上传问题日志，请稍候...", false);
         PcDiagnosticsBundler.UploadBundleReportAsync((ok, msg) =>
         {
             SetStatus(msg, !ok);

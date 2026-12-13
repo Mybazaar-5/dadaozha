@@ -442,12 +442,6 @@ internal static partial class CompatAuditPatch
         float desiredPadding)
         => ClientLifecycleTruth.ComputeCarpetFittedShelfPadding(carpetLength, combinedWidth, count, desiredPadding);
 
-    internal static bool IsUnifiedPresentationBusy(
-        object bmObj,
-        bool requireOpponentCarpetReady = false,
-        bool requireRevealQueueIdle = true)
-        => ClientLifecycleTruth.IsPresentationBusy(bmObj, requireOpponentCarpetReady, requireRevealQueueIdle);
-
     /// <summary>
     /// 统一收口原本分散在 PedestalAndHints 与 Wave5Stability 两处的 3 个 BoardManager.OnStateChanged Postfix：
     /// 按确定性顺序依次执行：① 状态切换缓存与祭坛呈现收尾 → ② 遭遇肖像双点守护 → ③ 选卡/手牌可见性稳态预约。

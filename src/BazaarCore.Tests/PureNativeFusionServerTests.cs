@@ -1904,4 +1904,640 @@ public sealed class PureNativeFusionServerTests
             run.StashGrid.TryPlaceOrShift(core, (int)socket);
         return entry;
     }
+
+    private static RunState.CardEntry AddSyntheticItemToRun(
+        RunState run,
+        GameDataRepository repo,
+        CardTemplate tpl,
+        ETier tier,
+        EInventorySection section,
+        EContainerSocketId socket,
+        string instanceId)
+    {
+        var core = new CardInstance(tpl, ShopEngine.ToCoreTier(tier), null, instanceId)
+        {
+            StartSlot = (int)socket,
+        };
+        var entry = new RunState.CardEntry
+        {
+            InstanceId = instanceId,
+            TemplateId = Guid.Parse(tpl.Id),
+            Type = ECardType.Item,
+            Size = ShopEngine.ParseSize(tpl.Size),
+            Tier = tier,
+            Owner = ECombatantId.Player,
+            Section = section,
+            Socket = socket,
+            State = ECardState.Alive,
+            CoreCard = core,
+        };
+        run.SyncEntryFromCoreCardAndDiff(entry, repo.GameMode.StandardPrices, emitAuraRefreshEvent: false);
+        run.Cards[instanceId] = entry;
+        if (section == EInventorySection.Hand)
+            run.HandGrid.TryPlaceOrShift(core, (int)socket);
+        else if (section == EInventorySection.Stash)
+            run.StashGrid.TryPlaceOrShift(core, (int)socket);
+        return entry;
+    }
+
+    private static CardTemplate BuildSyntheticPassiveAuraItemTemplate(string name, string activeIn, double bonusDamage)
+    {
+        string actionJson = """{"$type":"TAuraActionCardModifyAttribute","AttributeType":"DamageAmount","Operation":"Add","Value":{"$type":"TFixedValue","Value":__BONUS__},"Target":{"$type":"TTargetCardSection","TargetSection":"SelfHand"}}"""
+            .Replace("__BONUS__", bonusDamage.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
+        var action = JsonSerializer.Deserialize<RuleNode>(actionJson, GameDatabaseLoader.JsonOptions)!;
+        return new CardTemplate
+        {
+            Id = Guid.NewGuid().ToString("D"),
+            InternalName = name,
+            Type = "Item",
+            Size = "Small",
+            StartingTier = "Bronze",
+            Tiers = new Dictionary<string, TierData>
+            {
+                ["Bronze"] = new TierData
+                {
+                    Attributes = new Dictionary<string, double> { ["CooldownMax"] = 0 },
+                    AuraIds = ["0"],
+                },
+            },
+            Auras = new Dictionary<string, AuraDefinition>
+            {
+                ["0"] = new AuraDefinition
+                {
+                    Id = "0",
+                    ActiveIn = activeIn,
+                    Action = action,
+                },
+            },
+        };
+    }
+
+    private static CardTemplate BuildSyntheticWeakShieldTemplate(string name, double shield, double cooldownMs = 12000)
+    {
+        var trigger = JsonSerializer.Deserialize<RuleNode>(
+            """{"$type":"TTriggerOnCardFired"}""",
+            GameDatabaseLoader.JsonOptions)!;
+        var action = JsonSerializer.Deserialize<RuleNode>(
+            """{"$type":"TActionPlayerShieldApply","Target":{"$type":"TTargetPlayerRelative","TargetMode":"Self"}}""",
+            GameDatabaseLoader.JsonOptions)!;
+        return new CardTemplate
+        {
+            Id = Guid.NewGuid().ToString("D"),
+            InternalName = name,
+            Type = "Item",
+            Size = "Small",
+            StartingTier = "Bronze",
+            Tags = ["Apparel"],
+            Tiers = new Dictionary<string, TierData>
+            {
+                ["Bronze"] = new TierData
+                {
+                    Attributes = new Dictionary<string, double>
+                    {
+                        ["CooldownMax"] = cooldownMs,
+                        ["ShieldApplyAmount"] = shield,
+                    },
+                    AbilityIds = ["0"],
+                },
+            },
+            Abilities = new Dictionary<string, AbilityDefinition>
+            {
+                ["0"] = new AbilityDefinition
+                {
+                    Id = "0",
+                    ActiveIn = "HandOnly",
+                    Trigger = trigger,
+                    Action = action,
+                },
+            },
+        };
+    }
+
+    private static CardTemplate BuildSyntheticWeaponTemplate(string name, double damage, double cooldownMs = 4000)
+    {
+        var trigger = JsonSerializer.Deserialize<RuleNode>(
+            """{"$type":"TTriggerOnCardFired"}""",
+            GameDatabaseLoader.JsonOptions)!;
+        var action = JsonSerializer.Deserialize<RuleNode>(
+            """{"$type":"TActionPlayerDamage","Target":{"$type":"TTargetPlayerRelative","TargetMode":"Opponent"}}""",
+            GameDatabaseLoader.JsonOptions)!;
+        return new CardTemplate
+        {
+            Id = Guid.NewGuid().ToString("D"),
+            InternalName = name,
+            Type = "Item",
+            Size = "Small",
+            StartingTier = "Bronze",
+            Tags = ["Weapon"],
+            Tiers = new Dictionary<string, TierData>
+            {
+                ["Bronze"] = new TierData
+                {
+                    Attributes = new Dictionary<string, double>
+                    {
+                        ["CooldownMax"] = cooldownMs,
+                        ["DamageAmount"] = damage,
+                    },
+                    AbilityIds = ["0"],
+                },
+            },
+            Abilities = new Dictionary<string, AbilityDefinition>
+            {
+                ["0"] = new AbilityDefinition
+                {
+                    Id = "0",
+                    ActiveIn = "HandOnly",
+                    Trigger = trigger,
+                    Action = action,
+                },
+            },
+        };
+    }
+
+    // =========================================================================
+    // 7. S029 背包内物品军师替换预览专项回归（6 大核心场景 + Bug #4 顶层遭遇容错）
+    // =========================================================================
+
+    [Fact]
+    public async Task Advisor_StashPreview_EmptySlotPlacement_NoDoubleAuraAndZeroCandidatesPollution()
+    {
+        await using var srv = await FusionTestServer.StartAsync();
+        var (bearer, _, _) = await srv.RegisterAndLoginAsync("StashEmptyHero");
+        var (sid, _, _) = await srv.StartSessionAsync(bearer, EHero.Vanessa, EPlayMode.Unranked);
+        var handle = SessionRegistry.Get(sid)!;
+        var session = srv.Sessions.Get(sid)!;
+        var run = handle.Run;
+        var repo = srv.Repo;
+
+        var handWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.CardSize == CardSize.Small &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount"));
+        var stashWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.Id != handWeaponTpl.Id &&
+            c.CardSize == CardSize.Small &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount"));
+        var handAndStashAuraTpl = BuildSyntheticPassiveAuraItemTemplate("TestHandAndStashAura", "HandAndStash", bonusDamage: 200.0);
+
+        await session.Gate.WaitAsync();
+        try
+        {
+            run.Day = 3;
+            run.Hour = 2;
+            run.State = ERunState.Encounter;
+            run.UnlockedSlots = 0b00_0111_1110; // 6 个已解锁槽位
+            run.HandGrid.UnlockedMask = run.UnlockedSlots;
+            ClearPlayerAndSelectionCards(run);
+
+            AddItemToRun(run, repo, srv.Pool, handWeaponTpl, ETier.Silver, EInventorySection.Hand, EContainerSocketId.Socket_1, "hand_w1");
+            AddItemToRun(run, repo, srv.Pool, stashWeaponTpl, ETier.Silver, EInventorySection.Stash, EContainerSocketId.Socket_0, "stash_w1");
+            AddSyntheticItemToRun(run, repo, handAndStashAuraTpl, ETier.Bronze, EInventorySection.Stash, EContainerSocketId.Socket_1, "stash_aura_both");
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        // 1. /api/advisor/state 的 candidates 绝不能混入任何背包物品
+        using (var stateReq = srv.CreateBearerRequest(HttpMethod.Get, "/api/advisor/state", bearer))
+        using (var stateResp = await srv.Http.SendAsync(stateReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, stateResp.StatusCode);
+            var stJson = JsonNode.Parse(await stateResp.Content.ReadAsStringAsync())!;
+            var cands = stJson["candidates"]!.AsArray();
+            Assert.DoesNotContain(cands, c => c!["instanceId"]!.GetValue<string>() == "stash_w1");
+            Assert.DoesNotContain(cands, c => c!["instanceId"]!.GetValue<string>() == "stash_aura_both");
+            Assert.DoesNotContain(cands, c => string.Equals(c!["candidateType"]!.GetValue<string>(), "StashItem", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 2. 背包主动武器空位直上：返回 PlaceInEmptySlot + 正向伤害增量
+        using (var pvReq = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "stash_w1",
+            candidateType = "StashItem",
+            horizonSec = 30,
+        }))
+        using (var pvResp = await srv.Http.SendAsync(pvReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, pvResp.StatusCode);
+            var pv = JsonNode.Parse(await pvResp.Content.ReadAsStringAsync())!;
+            Assert.True(pv["ok"]!.GetValue<bool>());
+            Assert.Equal("StashItem", pv["candidateType"]!.GetValue<string>());
+            Assert.Equal("PlaceInEmptySlot", pv["actionKind"]!.GetValue<string>());
+            Assert.Contains("空位直上", pv["actionNote"]!.GetValue<string>());
+            Assert.True(pv["deltaDamage"]!.GetValue<double>() > 0, "空位直上背包武器应带来正向伤害增量");
+            Assert.True(pv["previewTotalDamageCurve"]!.AsArray().Count >= 20);
+        }
+
+        // 3. HandAndStash 背包光环卡移入空位：必须先从克隆盘面 Stash 移除防光环双算（ΔDamage ≈ 0，绝不虚增 +200）
+        using (var auraReq = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "stash_aura_both",
+            candidateType = "StashItem",
+            horizonSec = 30,
+        }))
+        using (var auraResp = await srv.Http.SendAsync(auraReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, auraResp.StatusCode);
+            var pv = JsonNode.Parse(await auraResp.Content.ReadAsStringAsync())!;
+            Assert.True(pv["ok"]!.GetValue<bool>());
+            Assert.Equal("StashItem", pv["candidateType"]!.GetValue<string>());
+            Assert.Equal("PlaceInEmptySlot", pv["actionKind"]!.GetValue<string>());
+            Assert.True(
+                Math.Abs(pv["deltaDamage"]!.GetValue<double>()) < 1.0,
+                $"HandAndStash 光环卡在背包已生效，移入空位严禁双倍叠算光环，实际 deltaDamage={pv["deltaDamage"]!.GetValue<double>()}");
+        }
+    }
+
+    [Fact]
+    public async Task Advisor_StashPreview_FullBoard_SmartReplacement_ProtectsAuraCoreAndRespectsTinyWidth()
+    {
+        await using var srv = await FusionTestServer.StartAsync();
+        var (bearer, _, _) = await srv.RegisterAndLoginAsync("StashSmartReplaceHero");
+        var (sid, _, _) = await srv.StartSessionAsync(bearer, EHero.Vanessa, EPlayMode.Unranked);
+        var handle = SessionRegistry.Get(sid)!;
+        var session = srv.Sessions.Get(sid)!;
+        var run = handle.Run;
+        var repo = srv.Repo;
+
+        var strongWeaponTpl = BuildSyntheticWeaponTemplate("TestStrongFastWeapon", damage: 300.0, cooldownMs: 4000);
+        var mediumWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.CardSize == CardSize.Medium &&
+            c.Tags.Contains("Weapon", StringComparer.OrdinalIgnoreCase) &&
+            !HasPositiveTierAttr(c, "AmmoMax") &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount") &&
+            c.Abilities.Values.Any(a =>
+                string.Equals(a?.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal) &&
+                string.Equals(a?.Action?.Type, "TActionPlayerDamage", StringComparison.Ordinal)));
+        var auraCoreTpl = BuildSyntheticPassiveAuraItemTemplate("TestHandAuraCore", "HandOnly", bonusDamage: 400.0);
+        var weak1Tpl = BuildSyntheticWeakShieldTemplate("TestWeakFiller1", shield: 2.0, cooldownMs: 12000);
+        var weak2Tpl = BuildSyntheticWeakShieldTemplate("TestWeakFiller2", shield: 3.0, cooldownMs: 12000);
+
+        await session.Gate.WaitAsync();
+        try
+        {
+            run.Day = 4;
+            run.Hour = 2;
+            run.State = ERunState.Encounter;
+            run.UnlockedSlots = 0b00_0001_1110; // 仅 4 格（Socket_1..Socket_4），满盘 0 空位
+            run.HandGrid.UnlockedMask = run.UnlockedSlots;
+            ClearPlayerAndSelectionCards(run);
+
+            AddSyntheticItemToRun(run, repo, strongWeaponTpl, ETier.Bronze, EInventorySection.Hand, EContainerSocketId.Socket_1, "hand_strong_w");
+            AddSyntheticItemToRun(run, repo, auraCoreTpl, ETier.Bronze, EInventorySection.Hand, EContainerSocketId.Socket_2, "hand_aura_core");
+            AddSyntheticItemToRun(run, repo, weak1Tpl, ETier.Bronze, EInventorySection.Hand, EContainerSocketId.Socket_3, "hand_weak_1");
+            AddSyntheticItemToRun(run, repo, weak2Tpl, ETier.Bronze, EInventorySection.Hand, EContainerSocketId.Socket_4, "hand_weak_2");
+
+            // 背包里放 1 张 2 格中武器并施加 Tiny 缩格 -> 真实 SlotWidth == 1，仅需替换 1 张最弱填充卡！
+            var stashMed = AddItemToRun(run, repo, srv.Pool, mediumWeaponTpl, ETier.Gold, EInventorySection.Stash, EContainerSocketId.Socket_0, "stash_tiny_med");
+            stashMed.CoreCard!.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
+            stashMed.CoreCard!.ModifyAttribute("DamageAmount", "Add", 350, DurationTarget.Permanent);
+            Assert.True(stashMed.CoreCard.IsTiny);
+            Assert.Equal(1, stashMed.CoreCard.SlotWidth);
+            run.SyncEntryFromCoreCardAndDiff(stashMed, repo.GameMode.StandardPrices, emitAuraRefreshEvent: false);
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        using var pvReq = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "stash_tiny_med",
+            candidateType = "StashItem",
+            horizonSec = 30,
+        });
+        using var pvResp = await srv.Http.SendAsync(pvReq);
+        Assert.Equal(HttpStatusCode.OK, pvResp.StatusCode);
+
+        var pv = JsonNode.Parse(await pvResp.Content.ReadAsStringAsync())!;
+        Assert.True(pv["ok"]!.GetValue<bool>());
+        Assert.Equal("StashItem", pv["candidateType"]!.GetValue<string>());
+        Assert.Equal("ReplaceItems", pv["actionKind"]!.GetValue<string>());
+        Assert.Contains("替换", pv["actionNote"]!.GetValue<string>());
+
+        var replacedIds = pv["replacedInstanceIds"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+        Assert.Single(replacedIds);
+        Assert.DoesNotContain("hand_strong_w", replacedIds);
+        Assert.DoesNotContain("hand_aura_core", replacedIds);
+        Assert.True(replacedIds[0] is "hand_weak_1" or "hand_weak_2", $"应替换弱填充卡，实际替换={replacedIds[0]}");
+        Assert.True(pv["deltaDamage"]!.GetValue<double>() > 50, $"替换弱卡上阵高伤 Tiny 武器应显著提升伤害，实际={pv["deltaDamage"]!.GetValue<double>()}");
+    }
+
+    [Fact]
+    public async Task Advisor_StashPreview_PureLootAndStashOnlyItems_ReturnsZeroSimNoCombatEffect()
+    {
+        await using var srv = await FusionTestServer.StartAsync();
+        var (bearer, _, _) = await srv.RegisterAndLoginAsync("StashLootOnlyHero");
+        var (sid, _, _) = await srv.StartSessionAsync(bearer, EHero.Vanessa, EPlayMode.Unranked);
+        var handle = SessionRegistry.Get(sid)!;
+        var session = srv.Sessions.Get(sid)!;
+        var run = handle.Run;
+        var repo = srv.Repo;
+
+        var handWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.CardSize == CardSize.Small &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount"));
+        var pureLootTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.Tags.Contains("Loot", StringComparer.OrdinalIgnoreCase) &&
+            !HasPositiveTierAttr(c, "CooldownMax") &&
+            c.Auras.Count == 0 &&
+            c.Abilities.Values.Any(a => string.Equals(a?.Trigger?.Type, "TTriggerOnCardSold", StringComparison.Ordinal)) &&
+            c.Abilities.Values.All(a => string.Equals(a?.Trigger?.Type, "TTriggerOnCardSold", StringComparison.Ordinal)));
+        var cryptoTpl = repo.GetCard(StashDigestBuilder.CryptoTemplateId);
+        Assert.NotNull(cryptoTpl);
+
+        await session.Gate.WaitAsync();
+        try
+        {
+            run.Day = 3;
+            run.Hour = 2;
+            run.State = ERunState.Encounter;
+            run.UnlockedSlots = 0b00_0111_1110;
+            run.HandGrid.UnlockedMask = run.UnlockedSlots;
+            ClearPlayerAndSelectionCards(run);
+
+            AddItemToRun(run, repo, srv.Pool, handWeaponTpl, ETier.Bronze, EInventorySection.Hand, EContainerSocketId.Socket_1, "hand_w1");
+            AddItemToRun(run, repo, srv.Pool, pureLootTpl, ETier.Bronze, EInventorySection.Stash, EContainerSocketId.Socket_0, "stash_loot_1");
+            AddItemToRun(run, repo, srv.Pool, cryptoTpl!, ETier.Bronze, EInventorySection.Stash, EContainerSocketId.Socket_1, "stash_crypto_1");
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        // 1. 纯战利品卖出卡 -> NoCombatEffect 零模拟秒返
+        using (var lootReq = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "stash_loot_1",
+            candidateType = "StashItem",
+            horizonSec = 30,
+        }))
+        using (var lootResp = await srv.Http.SendAsync(lootReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, lootResp.StatusCode);
+            var pv = JsonNode.Parse(await lootResp.Content.ReadAsStringAsync())!;
+            Assert.True(pv["ok"]!.GetValue<bool>());
+            Assert.Equal("StashItem", pv["candidateType"]!.GetValue<string>());
+            Assert.Equal("NoCombatEffect", pv["actionKind"]!.GetValue<string>());
+            Assert.Equal(0.0, pv["deltaDamage"]!.GetValue<double>());
+            Assert.Equal(0.0, pv["deltaDefense"]!.GetValue<double>());
+            Assert.Contains("战利品", pv["actionNote"]!.GetValue<string>());
+        }
+
+        // 2. 纯局外每小时生效卡（加密货币）-> NoCombatEffect 零模拟秒返
+        using (var cryptoReq = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "stash_crypto_1",
+            candidateType = "StashItem",
+            horizonSec = 30,
+        }))
+        using (var cryptoResp = await srv.Http.SendAsync(cryptoReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, cryptoResp.StatusCode);
+            var pv = JsonNode.Parse(await cryptoResp.Content.ReadAsStringAsync())!;
+            Assert.True(pv["ok"]!.GetValue<bool>());
+            Assert.Equal("StashItem", pv["candidateType"]!.GetValue<string>());
+            Assert.Equal("NoCombatEffect", pv["actionKind"]!.GetValue<string>());
+            Assert.Equal(0.0, pv["deltaDamage"]!.GetValue<double>());
+            Assert.Equal(0.0, pv["deltaDefense"]!.GetValue<double>());
+            Assert.Contains("背包", pv["actionNote"]!.GetValue<string>());
+        }
+    }
+
+    [Fact]
+    public async Task Advisor_StashPreview_InsufficientUnlockedSlots_ReturnsCannotFit()
+    {
+        await using var srv = await FusionTestServer.StartAsync();
+        var (bearer, _, _) = await srv.RegisterAndLoginAsync("StashCannotFitHero");
+        var (sid, _, _) = await srv.StartSessionAsync(bearer, EHero.Vanessa, EPlayMode.Unranked);
+        var handle = SessionRegistry.Get(sid)!;
+        var session = srv.Sessions.Get(sid)!;
+        var run = handle.Run;
+        var repo = srv.Repo;
+
+        var handWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.CardSize == CardSize.Small &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount"));
+        var largeWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.CardSize == CardSize.Large &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount"));
+
+        await session.Gate.WaitAsync();
+        try
+        {
+            run.Day = 1;
+            run.Hour = 1;
+            run.State = ERunState.Encounter;
+            run.UnlockedSlots = 0b00_0000_0011; // 仅解锁 2 格，无法放下 3 格大件
+            run.HandGrid.UnlockedMask = run.UnlockedSlots;
+            ClearPlayerAndSelectionCards(run);
+
+            AddItemToRun(run, repo, srv.Pool, handWeaponTpl, ETier.Bronze, EInventorySection.Hand, EContainerSocketId.Socket_0, "hand_w1");
+            AddItemToRun(run, repo, srv.Pool, largeWeaponTpl, ETier.Silver, EInventorySection.Stash, EContainerSocketId.Socket_0, "stash_large_1");
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        using var req = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "stash_large_1",
+            candidateType = "StashItem",
+            horizonSec = 30,
+        });
+        using var resp = await srv.Http.SendAsync(req);
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        var pv = JsonNode.Parse(await resp.Content.ReadAsStringAsync())!;
+        Assert.True(pv["ok"]!.GetValue<bool>());
+        Assert.Equal("StashItem", pv["candidateType"]!.GetValue<string>());
+        Assert.Equal("CannotFit", pv["actionKind"]!.GetValue<string>());
+        Assert.Equal(0.0, pv["deltaDamage"]!.GetValue<double>());
+        Assert.Equal(0.0, pv["deltaDefense"]!.GetValue<double>());
+        Assert.Contains("无法上阵", pv["actionNote"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Advisor_StashPreview_SingleCardBuffOrUpgrade_InvalidatesPreviewCacheWithoutBoardChange()
+    {
+        await using var srv = await FusionTestServer.StartAsync();
+        var (bearer, _, _) = await srv.RegisterAndLoginAsync("StashCacheBustHero");
+        var (sid, _, _) = await srv.StartSessionAsync(bearer, EHero.Vanessa, EPlayMode.Unranked);
+        var handle = SessionRegistry.Get(sid)!;
+        var session = srv.Sessions.Get(sid)!;
+        var run = handle.Run;
+        var repo = srv.Repo;
+
+        var handWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.CardSize == CardSize.Small &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount"));
+        var stashWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.Id != handWeaponTpl.Id &&
+            c.CardSize == CardSize.Small &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount"));
+
+        RunState.CardEntry stashEntry;
+        await session.Gate.WaitAsync();
+        try
+        {
+            run.Day = 3;
+            run.Hour = 2;
+            run.State = ERunState.Encounter;
+            run.UnlockedSlots = 0b00_0111_1110;
+            run.HandGrid.UnlockedMask = run.UnlockedSlots;
+            ClearPlayerAndSelectionCards(run);
+
+            AddItemToRun(run, repo, srv.Pool, handWeaponTpl, ETier.Bronze, EInventorySection.Hand, EContainerSocketId.Socket_1, "hand_w1");
+            stashEntry = AddItemToRun(run, repo, srv.Pool, stashWeaponTpl, ETier.Bronze, EInventorySection.Stash, EContainerSocketId.Socket_0, "stash_grow_1");
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        string fpBefore;
+        double deltaBefore;
+        using (var req1 = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "stash_grow_1",
+            candidateType = "StashItem",
+            horizonSec = 30,
+        }))
+        using (var resp1 = await srv.Http.SendAsync(req1))
+        {
+            Assert.Equal(HttpStatusCode.OK, resp1.StatusCode);
+            var pv1 = JsonNode.Parse(await resp1.Content.ReadAsStringAsync())!;
+            Assert.True(pv1["ok"]!.GetValue<bool>());
+            fpBefore = pv1["baselineFingerprint"]!.GetValue<string>();
+            deltaBefore = pv1["deltaDamage"]!.GetValue<double>();
+        }
+
+        // 仅强化背包内单卡（场上 Hand 纹丝不动，BoardFingerprint 保持完全一致），验证单卡指纹 cfp 立即击穿旧缓存！
+        await session.Gate.WaitAsync();
+        try
+        {
+            stashEntry.CoreCard!.ModifyAttribute("DamageAmount", "Add", 450, DurationTarget.Permanent);
+            if (stashEntry.CoreCard.CanUpgrade())
+                stashEntry.CoreCard.TryUpgrade();
+            run.SyncEntryFromCoreCardAndDiff(stashEntry, repo.GameMode.StandardPrices, emitAuraRefreshEvent: false);
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        using (var req2 = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "stash_grow_1",
+            candidateType = "StashItem",
+            horizonSec = 30,
+        }))
+        using (var resp2 = await srv.Http.SendAsync(req2))
+        {
+            Assert.Equal(HttpStatusCode.OK, resp2.StatusCode);
+            var pv2 = JsonNode.Parse(await resp2.Content.ReadAsStringAsync())!;
+            Assert.True(pv2["ok"]!.GetValue<bool>());
+            Assert.Equal(fpBefore, pv2["baselineFingerprint"]!.GetValue<string>());
+            double deltaAfter = pv2["deltaDamage"]!.GetValue<double>();
+            Assert.True(deltaAfter > deltaBefore + 50, $"背包卡强化后缓存应自动失效并重算增量：before={deltaBefore}, after={deltaAfter}");
+        }
+    }
+
+    [Fact]
+    public async Task Advisor_NonPreviewableTopLevelEncounter_DegradesGracefullyWithout404Flood()
+    {
+        await using var srv = await FusionTestServer.StartAsync();
+        var (bearer, _, _) = await srv.RegisterAndLoginAsync("EncounterGracefulHero");
+        var (sid, _, _) = await srv.StartSessionAsync(bearer, EHero.Vanessa, EPlayMode.Unranked);
+        var handle = SessionRegistry.Get(sid)!;
+        var session = srv.Sessions.Get(sid)!;
+        var run = handle.Run;
+        var repo = srv.Repo;
+
+        var handWeaponTpl = PickPlayableItem(repo, srv.Pool, c =>
+            c.CardSize == CardSize.Small &&
+            HasPositiveTierAttr(c, "CooldownMax") &&
+            HasPositiveTierAttr(c, "DamageAmount"));
+        var eventEncTpl = repo.CardsById.Values.First(c =>
+            string.Equals(c.Type, "EventEncounter", StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(c.Id, out _));
+
+        await session.Gate.WaitAsync();
+        try
+        {
+            run.Day = 2;
+            run.Hour = 1;
+            run.State = ERunState.Choice;
+            run.UnlockedSlots = 0b00_0111_1110;
+            run.HandGrid.UnlockedMask = run.UnlockedSlots;
+            ClearPlayerAndSelectionCards(run);
+
+            AddItemToRun(run, repo, srv.Pool, handWeaponTpl, ETier.Bronze, EInventorySection.Hand, EContainerSocketId.Socket_1, "hand_w1");
+            AddItemToRun(run, repo, srv.Pool, handWeaponTpl, ETier.Silver, EInventorySection.Stash, EContainerSocketId.Socket_0, "stash_hidden_1");
+
+            run.Cards["choice_evt_1"] = new RunState.CardEntry
+            {
+                InstanceId = "choice_evt_1",
+                TemplateId = Guid.Parse(eventEncTpl.Id),
+                Type = ECardType.EventEncounter,
+                Size = ECardSize.Medium,
+                Tier = ETier.Bronze,
+                Owner = null,
+                State = ECardState.Alive,
+            };
+            run.SelectionSet.Add("choice_evt_1");
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
+
+        // 1. /api/advisor/state 的 candidates 不包含背包卡也不包含顶层 EventEncounter
+        using (var stReq = srv.CreateBearerRequest(HttpMethod.Get, "/api/advisor/state", bearer))
+        using (var stResp = await srv.Http.SendAsync(stReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, stResp.StatusCode);
+            var stJson = JsonNode.Parse(await stResp.Content.ReadAsStringAsync())!;
+            Assert.Empty(stJson["candidates"]!.AsArray());
+        }
+
+        // 2. 客户端若发来顶层 EventEncounter，服务端轻量 200 优雅降级（不刷 404 错误环）
+        using (var encReq = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "choice_evt_1",
+            candidateType = "event",
+            horizonSec = 30,
+        }))
+        using (var encResp = await srv.Http.SendAsync(encReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, encResp.StatusCode);
+            var pv = JsonNode.Parse(await encResp.Content.ReadAsStringAsync())!;
+            Assert.True(pv["ok"]!.GetValue<bool>());
+            Assert.Equal("NoCombatEffect", pv["actionKind"]!.GetValue<string>());
+        }
+
+        // 3. 真正不存在的未知 ID 仍严格保留 404 CANDIDATE_NOT_FOUND 契约
+        using (var badReq = srv.CreateBearerRequest(HttpMethod.Post, "/api/advisor/preview", bearer, new
+        {
+            candidateInstanceId = "nonexistent_card_id_404",
+            candidateType = "ShopItem",
+            horizonSec = 30,
+        }))
+        using (var badResp = await srv.Http.SendAsync(badReq))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, badResp.StatusCode);
+            var err = JsonNode.Parse(await badResp.Content.ReadAsStringAsync())!;
+            Assert.False(err["ok"]!.GetValue<bool>());
+            Assert.Equal("CANDIDATE_NOT_FOUND", err["code"]!.GetValue<string>());
+        }
+    }
 }

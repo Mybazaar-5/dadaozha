@@ -1077,7 +1077,7 @@ internal static partial class CompatAuditPatch
             if (runState is not (ERunState.Choice or ERunState.TournamentPvpChoice or ERunState.Encounter or ERunState.LevelUp or ERunState.Loot or ERunState.Pedestal))
                 return;
 
-            if (IsNewDayTransitionActiveOrPending()) return;
+            if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending()) return;
             if (_dataCanWeDisplaySeqNodesProp?.GetValue(null) is bool canDisp && !canDisp) return;
 
             var bm = GameInspector.GetBoardManagerCached();
@@ -1647,7 +1647,7 @@ internal static partial class CompatAuditPatch
             if (!IsUnityObjectAlive(bm)) return;
 
             // B037：统一走客户端呈现总忙态门控（含场景过渡/消息管线/地毯未铺或展开中/官方翻牌队列），杜绝抢先强翻
-            if (IsUnifiedPresentationBusy(bm, requireOpponentCarpetReady: true, requireRevealQueueIdle: true))
+            if (ClientLifecycleTruth.IsPresentationBusy(bm, requireOpponentCarpetReady: true, requireRevealQueueIdle: true))
                 return;
 
             var run = GameInspector.GetDataRun();
@@ -1737,7 +1737,7 @@ internal static partial class CompatAuditPatch
         try
         {
             if (Volatile.Read(ref _playerSpawnSweepSeq) != expectedSeq) return;
-            if (IsNewDayTransitionActiveOrPending()) return;
+            if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending()) return;
             if (_dataCanWeDisplaySeqNodesProp?.GetValue(null) is bool canDisp && !canDisp) return;
 
             var dataState = GameInspector.GetDataCurrentState();

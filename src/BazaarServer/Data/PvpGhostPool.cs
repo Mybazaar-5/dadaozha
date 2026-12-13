@@ -6545,26 +6545,23 @@ public sealed class PvpGhostPool : IDisposable
             }
         }
 
-        var ps = new PlayerState(
-            "pvp_" + ghost.BoardId,
-            label,
-            safeHero,
-            ghost.HealthMax,
-            ghost.Prestige,
-            Math.Max(0, ghost.Gold),
-            10)
-        {
-            Level = Math.Max(1, ghost.Level),
-            Wins = Math.Max(0, ghost.Wins),
-            Losses = Math.Max(0, ghost.Losses),
-            InitialCombatShield = Math.Max(0, ghost.Shield),
-            InitialCombatBurn = Math.Max(0, ghost.Burn),
-            InitialCombatPoison = Math.Max(0, ghost.Poison),
-            Shield = Math.Max(0, ghost.Shield),
-            Burn = Math.Max(0, ghost.Burn),
-            Poison = Math.Max(0, ghost.Poison),
-        };
-        ps.Attributes["Income"] = Math.Max(0, ghost.EffectiveIncome);
+        var ps = PlayerStateFactory.CreateFromGhost(
+            playerId: "pvp_" + ghost.BoardId,
+            displayName: label,
+            hero: safeHero,
+            initialHealthMax: ghost.HealthMax,
+            initialPrestige: ghost.Prestige,
+            initialGold: Math.Max(0, ghost.Gold),
+            initialIncome: Math.Max(0, ghost.EffectiveIncome),
+            unlockedHandSlots: 10,
+            level: Math.Max(1, ghost.Level),
+            wins: Math.Max(0, ghost.Wins),
+            losses: Math.Max(0, ghost.Losses),
+            initialShield: Math.Max(0, ghost.Shield),
+            initialBurn: Math.Max(0, ghost.Burn),
+            initialPoison: Math.Max(0, ghost.Poison),
+            customRules: customRules,
+            isMultiEnchantPartition: IsMultiEnchantGhostPartition(ghost.PoolPartition));
         if (ghost.HealthRegen > 0)
             ps.Attributes["HealthRegen"] = ghost.HealthRegen;
         if (ghost.CritChance > 0)
@@ -6967,31 +6964,10 @@ public sealed class PvpGhostPool : IDisposable
         PlayerState ps,
         CustomRunRuleSet? customRules = null)
     {
-        int slots = Math.Max(1, ps.MaxEnchantmentSlots);
-        if (IsMultiEnchantGhostPartition(ghost.PoolPartition))
-            return CardInstance.UnlimitedEnchantmentSlots;
-
-        var activeHexIds = HextechAugmentCatalog.ExtractActiveIdsFromSkills(ps.Skills);
-        if (customRules != null || activeHexIds.Count > 0)
-            slots = Math.Max(slots, HextechAugmentCatalog.ComputeMaxEnchantmentSlots(customRules, activeHexIds));
-
-        for (int i = 0; i < ps.Hand.Cards.Count; i++)
-        {
-            int count = ps.Hand.Cards[i].NonTinyEnchantmentCount;
-            if (count > slots) slots = count;
-        }
-        for (int i = 0; i < ps.Skills.Count; i++)
-        {
-            int count = ps.Skills[i].NonTinyEnchantmentCount;
-            if (count > slots) slots = count;
-        }
-        for (int i = 0; i < ps.SocketEffects.Count; i++)
-        {
-            int count = ps.SocketEffects[i].NonTinyEnchantmentCount;
-            if (count > slots) slots = count;
-        }
-
-        return Math.Clamp(slots, 1, CardInstance.UnlimitedEnchantmentSlots);
+        return PlayerStateFactory.SyncMaxEnchantmentSlotsFloor(
+            ps: ps,
+            customRules: customRules,
+            isMultiEnchantPartition: IsMultiEnchantGhostPartition(ghost.PoolPartition));
     }
 
     private static bool IsMultiEnchantGhostPartition(string? partition)

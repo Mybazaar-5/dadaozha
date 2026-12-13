@@ -148,7 +148,7 @@ public sealed class MainForm : Form
         };
         navContainer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        navContainer.Controls.Add(CreateNavGroupLabel("核心控制台（双端统一 4 栏）"));
+        navContainer.Controls.Add(CreateNavGroupLabel("功能导航"));
 
         _navLaunch = new NavSidebarButton { Text = UnifiedNavTitles[0], Icon = HubIconKind.Launch, Dock = DockStyle.Top, Height = 46, Margin = new Padding(0, 0, 0, 6) };
         _navSync = new NavSidebarButton { Text = UnifiedNavTitles[1], Icon = HubIconKind.Sync, Dock = DockStyle.Top, Height = 46, Margin = new Padding(0, 0, 0, 6) };
@@ -204,7 +204,7 @@ public sealed class MainForm : Form
         };
         var lblVersionFooter = new Label
         {
-            Text = $"BazaarHub v{LauncherConstants.HubVersion} · 原生零依赖",
+            Text = $"BazaarHub v{LauncherConstants.HubVersion}",
             Font = HubTheme.FontCaption,
             ForeColor = HubTheme.TextMuted,
             BackColor = Color.Transparent,
@@ -1317,7 +1317,7 @@ public sealed class MainForm : Form
                 var steamLaunch = _standaloneHost.LaunchPureOfficialViaSteam(gameDir, AppendLog);
                 if (!steamLaunch.Launched)
                 {
-                    _launchPage.SetLaunchBusy(false, "已停用全部自建服插件与 BepInEx 注入，请手动通过 Steam 启动游戏。", 0);
+                    _launchPage.SetLaunchBusy(false, "已切换为纯净官方版，请通过 Steam 启动游戏。", 0);
                     MessageBox.Show(this, steamLaunch.Message, "Steam 拉起失败 · 请手动启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -1591,7 +1591,7 @@ public sealed class MainForm : Form
         if (string.IsNullOrWhiteSpace(serverBase)) return;
 
         _isTransferringMod = true;
-        _syncPage.SetBusy(true, $"正在下载 {modId} 到本地 BepInEx\\mods\\...", 40);
+        _syncPage.SetBusy(true, $"正在下载 {modId}...", 40);
         try
         {
             var (ok, msg, _) = await _communityClient.DownloadToLocalAsync(serverBase, modId, _gameInstall.GameDirectory, _formCts.Token);
@@ -1753,13 +1753,13 @@ public sealed class MainForm : Form
         if (_isApplyingPerf || IsClosingOrDisposed) return;
         if (_gameInstall == null || !_gameInstall.IsValidGameInstall)
         {
-            MessageBox.Show(this, "请先在「快速启动与选服」定位有效的游戏目录。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "请先在「启动与换服」定位有效的游戏目录。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
         DialogResult confirm = MessageBox.Show(
             this,
-            "将从首次原版只读备份（_BazaarHubBackups\\original\\）逐字节恢复所有被调优的原始文件（boot.config、aa\\settings.json、BepInEx.cfg 等），并将自建服总开关 Enabled 设为 false。\n\n确定立即还原纯净官方原版吗？",
+            "将把所有改动过的游戏配置恢复为原版默认，并关闭自建服插件。\n\n确定立即还原纯净官方原版吗？",
             "确认一键还原纯净官方原版",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question);
@@ -1808,7 +1808,7 @@ public sealed class MainForm : Form
         if (_isExportingDiagnostics || IsClosingOrDisposed) return;
         using var sfd = new SaveFileDialog
         {
-            Title = "导出排错诊断包 (ZIP)",
+            Title = "导出问题日志压缩包 (ZIP)",
             Filter = "ZIP 压缩包 (*.zip)|*.zip",
             FileName = $"BazaarHub_Diagnostics_{DateTime.Now:yyyyMMdd_HHmmss}.zip"
         };
@@ -1840,7 +1840,7 @@ public sealed class MainForm : Form
                 cancellationToken: _formCts.Token);
             if (IsClosingOrDisposed) return;
 
-            MessageBox.Show(this, $"排错诊断包已成功导出至：\n{path}", "导出成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, $"问题日志已成功导出至：\n{path}", "导出成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
         {
@@ -1871,7 +1871,7 @@ public sealed class MainForm : Form
         try
         {
             string activeServer = ResolveActiveServerBase();
-            AppendLog("[诊断] 正在按需采集精简 PC 诊断包（自动脱敏，≤140 KB）...");
+            AppendLog("[日志] 正在采集问题日志...");
 
             string bundle = await _diagService.BuildCompactBundleTextAsync(
                 _gameInstall?.GameDirectory,
@@ -1911,15 +1911,15 @@ public sealed class MainForm : Form
             }
 
             string summary = copied
-                ? $"精简 PC 诊断包已复制到剪贴板（{kb:0.0} KB，已自动脱敏）。"
-                : $"已生成精简 PC 诊断包（{kb:0.0} KB，已自动脱敏；剪贴板当前被占用，请从保存路径发送）。";
+                ? $"问题日志已复制到剪贴板（{kb:0.0} KB）。"
+                : $"问题日志已保存（{kb:0.0} KB，剪贴板当前被占用，请直接发送保存的文件）。";
             if (!string.IsNullOrWhiteSpace(savedPath))
             {
-                summary += $"\n同步保存路径：\n{savedPath}";
+                summary += $"\n保存路径：\n{savedPath}";
             }
 
-            AppendLog($"[成功] 精简 PC 诊断包生成完成（{kb:0.0} KB，剪贴板={(copied ? "已复制" : "未写入")}）。");
-            MessageBox.Show(this, summary, "精简诊断包已就绪", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            AppendLog($"[成功] 问题日志生成完成（{kb:0.0} KB，剪贴板={(copied ? "已复制" : "未写入")}）。");
+            MessageBox.Show(this, summary, "问题日志已就绪", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
         {
@@ -1951,8 +1951,8 @@ public sealed class MainForm : Form
         {
             DialogResult fallback = MessageBox.Show(
                 this,
-                "当前为开源无预设云服模式（未配置 hub-presets.json），已自动切换为本地导出。\n\n是否立即导出本地脱敏排错诊断包（.zip）？",
-                "无预设云服节点",
+                "当前未配置云端反馈地址，是否改为导出本地日志压缩包（.zip）？",
+                "改为本地导出",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Information);
             if (fallback == DialogResult.Yes && !IsClosingOrDisposed)
@@ -1966,8 +1966,8 @@ public sealed class MainForm : Form
         string activeServer = ResolveActiveServerBase();
         DialogResult confirm = MessageBox.Show(
             this,
-            $"即将把自动脱敏后的精简 PC 诊断包（≤140 KB，已剥离全部 Token/密码/本机用户路径）上报至开发者预设云服：\n{uploadTarget}/api/diagnostics/report\n\n是否确认本次手动上报？",
-            "确认手动上报诊断包",
+            "即将上传本次问题日志以帮助排查故障（不包含账号密码与个人隐私）。\n\n是否确认上传？",
+            "确认上传问题日志",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question);
         if (confirm != DialogResult.Yes || IsClosingOrDisposed) return;
@@ -1995,7 +1995,7 @@ public sealed class MainForm : Form
             AppendLog(ok ? $"[成功] {message}" : $"[错误] {message}");
             if (ok)
             {
-                MessageBox.Show(this, message, "诊断包上报成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, message, "问题日志上传成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             else
             {
@@ -2028,8 +2028,8 @@ public sealed class MainForm : Form
         {
             DialogResult exportChoice = MessageBox.Show(
                 this,
-                $"{fallbackReason}\n\n远端云服当前不可达或处于离线状态，是否改为导出本地排错诊断包（.zip）？",
-                "远端上报失败 · 降级本地导出",
+                $"{fallbackReason}\n\n当前无法连接反馈服务器，是否改为导出本地日志压缩包（.zip）？",
+                "上传失败",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
             if (exportChoice == DialogResult.Yes && !IsClosingOrDisposed)
@@ -2067,7 +2067,7 @@ public sealed class MainForm : Form
             {
                 _lblSidebarGame.Text = "游戏：本体就绪（缺插件）";
                 _lblSidebarGame.ForeColor = HubTheme.StatusYellow;
-                _topGamePill.SetState(PillTone.Amber, "缺 BepInEx 插件", showDot: true);
+                _topGamePill.SetState(PillTone.Amber, "缺少插件", showDot: true);
             }
         }
         else
@@ -2219,20 +2219,16 @@ public sealed class MainForm : Form
         string stateDir = _standaloneHost.ResolvePreferredStateDirectoryForUi();
         MessageBox.Show(
             this,
-            "PC 端更新与独立保档说明（重要澄清）：\n\n" +
-            "1. 本启动器【不内置】整包一键自动下载更新：\n" +
-            "   左侧「Mod 与换肤」仅用于在连接服务端时拉取插件 DLL / 汉化 / Mod 资产，不能自动下载新版 PC 压缩包。\n\n" +
-            "2. PC 正确升级步骤（不丢档、不堆积旧文件）：\n" +
-            "   ① 从 QQ 群 / 夸克网盘 / GitHub Release 手动下载最新 PC 完整压缩包；\n" +
-            "   ② 直接解压到一个【全新空目录】，把旧版本整个文件夹删掉即可（不要反复往旧目录里套娃覆盖）。\n\n" +
-            "3. 为什么删掉旧目录也不会丢档？\n" +
-            $"   PC 单机存档独立存放在：{stateDir}\n" +
-            "   与解压目录完全分离！如果您此前使用过老版本（存档在 server\\state 内），首次打开新版会自动无损迁移，原文件不删。\n\n" +
-            "4. 跨设备迁移与残留维护：\n" +
-            "   - 点击「导出存档」可生成 .bazaarsave.zip（PC ↔ 安卓互通，不含私服地址和登录密钥），可通过 QQ 发给手机或新电脑导入；\n" +
-            "   - 导入新存档前会自动为当前旧档创建本地回滚快照；\n" +
-            "   - 点击「清理更新残留」可一键清除旧版插件 .bak 备份与中断临时文件，绝不触碰存档、Mod 与原版备份。",
-            "PC 更新方式与独立保档说明",
+            "PC 版更新与存档说明：\n\n" +
+            "1. 如何更新到新版本\n" +
+            "   从 QQ 群 / 夸克网盘 / GitHub 下载新版压缩包，解压到一个新文件夹即可，旧文件夹可直接删除。\n\n" +
+            "2. 存档会不会丢？\n" +
+            $"   单机存档独立存放在：\n   {stateDir}\n" +
+            "   与程序目录分开保存，删除旧版文件夹不会影响你的存档。\n\n" +
+            "3. 换电脑 / 跨设备同步\n" +
+            "   点击「导出存档」可生成 .bazaarsave.zip 文件，在另一台电脑或安卓端导入即可同步进度；\n" +
+            "   点击「清理更新残留」可清理临时备份文件，不影响存档与 Mod。",
+            "更新与存档说明",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
     }

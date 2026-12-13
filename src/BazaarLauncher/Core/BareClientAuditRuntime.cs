@@ -42,13 +42,10 @@ internal static class BareClientAuditRuntime
     private static PropertyInfo _cmdIsProcessingProp;
     private static PropertyInfo _dataHoursInADayProp;
     private static PropertyInfo _dataTransitionInProp;
-    private static PropertyInfo _dataNewDayCtrlProp;
     private static PropertyInfo _dataPlayerSpmProp;
     private static PropertyInfo _dataCardRemovalProp;
     private static MethodInfo _cardRemovalHasPendingMethod;
     private static FieldInfo _tiWaitForNewDayField;
-    private static PropertyInfo _newDayIsActiveProp;
-    private static PropertyInfo _newDayHasPendingProp;
     private static PropertyInfo _spmIsUpdatingProp;
     private static FieldInfo _bmCardsBeingDealtField;
     private static FieldInfo _bmCardsBeingSpawnedField;
@@ -207,7 +204,6 @@ internal static class BareClientAuditRuntime
         {
             _dataHoursInADayProp = dataType.GetProperty("HoursInADay", anyStatic);
             _dataTransitionInProp = dataType.GetProperty("TransitionIn", anyStatic);
-            _dataNewDayCtrlProp = dataType.GetProperty("NewDayTransitionController", anyStatic);
             _dataPlayerSpmProp = dataType.GetProperty("PlayerSkillPresentationManager", anyStatic);
             _dataCardRemovalProp = dataType.GetProperty("CardRemoval", anyStatic);
             _dataGetStaticMethod = dataType.GetMethod("GetStatic", anyStatic, null, Type.EmptyTypes, null);
@@ -1033,7 +1029,7 @@ internal static class BareClientAuditRuntime
                 waitForNewDay = _tiWaitForNewDayField.GetValue(ti) is bool wnd && wnd;
             }
 
-            bool newDayActiveOrPending = IsNewDayTransitionActiveOrPending();
+            bool newDayActiveOrPending = ClientLifecycleTruth.IsNewDayTransitionActiveOrPending();
             bool hour6Lock = BareAuditGameSimInvariantChecker.IsHour6WaitNewDayRevealLock(
                 snap.RunState,
                 snap.Hour,
@@ -1146,22 +1142,6 @@ internal static class BareClientAuditRuntime
         }
         catch { }
         return 0;
-    }
-
-    private static bool IsNewDayTransitionActiveOrPending()
-    {
-        try
-        {
-            var ctrl = _dataNewDayCtrlProp?.GetValue(null);
-            if (ctrl == null || (ctrl is UnityEngine.Object uo && uo == null)) return false;
-            Type ct = ctrl.GetType();
-            _newDayIsActiveProp ??= ct.GetProperty("IsActive", BindingFlags.Public | BindingFlags.Instance);
-            _newDayHasPendingProp ??= ct.GetProperty("HasPendingDayChanged", BindingFlags.Public | BindingFlags.Instance);
-            if (_newDayIsActiveProp?.GetValue(ctrl) is bool active && active) return true;
-            if (_newDayHasPendingProp?.GetValue(ctrl) is bool pending && pending) return true;
-        }
-        catch { }
-        return false;
     }
 
     private static string FormatCmdArgsSummary(object[] args)

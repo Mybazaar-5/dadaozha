@@ -119,6 +119,15 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _uafBmSetBoardStatePresLoadingMethod;
     private static FieldInfo _uafBmIsUnrollingField;
     private static MethodInfo _uafBmResetCarpetRollMethod;
+    private static FieldInfo _uafBmOpponentCollectablesField;
+    private static FieldInfo _uafNdCachedRunDayChangedField;
+    private static readonly int _uafCarpetTargetLHash = Animator.StringToHash("TargetState_L");
+    private static readonly int _uafCarpetTargetRHash = Animator.StringToHash("TargetState_R");
+    private static bool _uafRevealCarpetWasSameState;
+    private static CarpetController _uafRevealCarpetLastTarget;
+    private static float _uafLastNewDayDeadlockHealUnscaled = -999f;
+    private static int _uafNewDayDeadlockHealedCount;
+    private static int _uafSameStateCarpetUnrollFastPathCount;
 
     // ── Layer 3：每张 EncounterController 独立单调代际令牌 ────────────────────
     private sealed class StashAnimGenBox
@@ -409,6 +418,8 @@ internal static partial class CompatAuditPatch
             _uafBmSetBoardStatePresLoadingMethod = bmType.GetProperty("IsBoardStatePresentationLoading", anyInst)?.GetSetMethod(nonPublic: true);
             _uafBmIsUnrollingField = bmType.GetField("_isUnrolling", anyInst);
             _uafBmResetCarpetRollMethod = AccessTools.Method(bmType, "ResetCarpetRoll", Type.EmptyTypes);
+            _uafBmOpponentCollectablesField = bmType.GetField("opponentCollectables", anyInst);
+            _uafNdCachedRunDayChangedField = typeof(NewDayTransitionController).GetField("_cachedRunDayChanged", anyInst);
 
             var tipParentType = typeof(TooltipParentComponent);
             _uafTooltipPrimaryCtrlProp = tipParentType.GetProperty("CardTooltipController", anyInst);
@@ -686,12 +697,14 @@ internal static partial class CompatAuditPatch
                     label: "Compat.UpperAreaRootFix.BoardManager.LoadBoardStatePresentation");
             }
 
-            // R9b：为原版缺少 try/finally 的 BoardManager.RevealCarpet(CarpetController) 补齐异常/取消调用 ResetCarpetRoll() 复位 _isUnrolling = false
+            // R9b + B145：为原版 BoardManager.RevealCarpet(CarpetController) 补齐异常/取消复位 _isUnrolling = false，
+            // 并检测 PVE/商店已将 TargetState_L/R 置为目标同态（如 5/5）导致 PVP RevealCarpet 永不触发 CarpetUnrolledAnimEvent 的 10s 超时死等
             var bmRevealCarpet = AccessTools.Method(bmType, "RevealCarpet", new[] { typeof(CarpetController) });
             if (bmRevealCarpet != null)
             {
                 patcher.TryPatchMethod(
                     bmRevealCarpet,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaRevealCarpetPrefix)),
                     finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaRevealCarpetFinalizer)),
                     optional: true,
                     label: "Compat.UpperAreaRootFix.BoardManager.RevealCarpet");
@@ -2366,8 +2379,12 @@ internal static partial class CompatAuditPatch
                 {
                     ClientVfxAudioHygiene.SanitizeAllSandstormControllersForReset();
                 }
+                if (enteredChoice && !ClientLifecycleTruth.IsNewDayTransitionActiveOrPending())
+                {
+                    TryClearOpponentCollectablesSafe(__instance, alsoHideOpponentCarpet: true, reason: "EnterChoiceState");
+                }
                 if (!enteredChoice && curAppNameForFh3l is not ("StartRunAppState" or "EmptyState")
-                    && !IsNewDayTransitionActiveOrPending())
+                    && !ClientLifecycleTruth.IsNewDayTransitionActiveOrPending())
                 {
                     ClientVfxAudioHygiene.SanitizeInjectedEncounterPickers();
                 }
@@ -2465,10 +2482,25 @@ internal static partial class CompatAuditPatch
             // （严格排除合法暂停/过场/真实在途网络请求，彻底消灭「底层外围锁卡死令 Layer 4 永远早退」的最后一道盲区）
             MonitorAndHealStuckOuterEntryLocks(__instance, now);
 
+            // B145 / L3-1 死人开关律：区分「真正正在播放新日过场」与「仅 HasPendingDayChanged=true 被前置阻塞锁死超过 2.2s」
+            bool newDayBlocking = ClientLifecycleTruth.IsNewDayTransitionActiveOrPending(
+                out bool newDayDeadManBypassed,
+                out bool hasPreNewDayBlocker,
+                out double pendingNewDayElapsed);
+            if (newDayDeadManBypassed)
+            {
+                MonitorAndHealStuckPendingNewDayOnMain(
+                    __instance,
+                    dataStateName,
+                    now,
+                    hasPreNewDayBlocker,
+                    pendingNewDayElapsed);
+            }
+
             if (Data.IsStorageOpen
                 || __instance.IsRecapViewOpen
                 || CardController.IsAnyCardDragging
-                || IsNewDayTransitionActiveOrPending()
+                || newDayBlocking
                 || AppState.IsWaitingForServerResponse
                 || AppState.SimHandlersProcessing
                 || IsSerializedNetMessageQueueBusy
@@ -2490,6 +2522,7 @@ internal static partial class CompatAuditPatch
                 _uafPendingRemovalRetried = false;
                 _uafBoardBusyObservedSince = -1f;
                 ResetOuterLockWatchdogTimers();
+                ClientLifecycleTruth.ResetPendingDayChangedGateClock();
                 return;
             }
 
@@ -3192,7 +3225,7 @@ internal static partial class CompatAuditPatch
             if (!IsUnityObjectAlive(ti) || Data.Run == null) return;
             if (Data.CurrentState?.StateName != ERunState.Encounter || AppState.CurrentState is not EncounterState)
                 return;
-            if (Data.IsStorageOpen || IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes)
+            if (Data.IsStorageOpen || ClientLifecycleTruth.IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes)
                 return;
             if (EncounterPickerMapController.IsExiting)
                 return;
@@ -3271,7 +3304,7 @@ internal static partial class CompatAuditPatch
                 return;
             }
 
-            if (Data.IsStorageOpen || IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes)
+            if (Data.IsStorageOpen || ClientLifecycleTruth.IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes)
             {
                 _uafMissingEncounterButtonsSince = -1f;
                 return;
@@ -3360,7 +3393,7 @@ internal static partial class CompatAuditPatch
     {
         try
         {
-            if (Data.IsStorageOpen || IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes) return;
+            if (Data.IsStorageOpen || ClientLifecycleTruth.IsNewDayTransitionActiveOrPending() || !Data.CanWeDisplaySequenceNodes) return;
             var curState = Data.CurrentState;
             if (curState == null || curState.StateName != ERunState.Encounter) return;
             if (!curState.RerollsRemaining.HasValue || curState.RerollsRemaining.Value == 0) return;
@@ -3449,12 +3482,116 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
-    /// <summary>
-    /// R9b：为原版缺少 try/finally 的 BoardManager.RevealCarpet() 挂载同步/异步 Finalizer，
-    /// 异常/取消时自动调用 ResetCarpetRoll() 取消事件订阅并复位 _isUnrolling = false。
-    /// </summary>
-    private static Exception UpperAreaRevealCarpetFinalizer(BoardManager __instance, Exception __exception, ref Task __result)
+    private static bool AnimatorHasIntParamSafe(Animator anim, int nameHash)
     {
+        if (anim == null || anim.runtimeAnimatorController == null) return false;
+        try
+        {
+            var parameters = anim.parameters;
+            if (parameters == null) return false;
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                if (parameters[i].nameHash == nameHash && parameters[i].type == AnimatorControllerParameterType.Int)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsCarpetAnimatorAlreadyAtTargetSockets(
+        CarpetController carpet,
+        out int curL,
+        out int curR,
+        out int desL,
+        out int desR)
+    {
+        curL = -1;
+        curR = -1;
+        desL = -1;
+        desR = -1;
+        if (!IsUnityObjectAlive(carpet) || !carpet.gameObject.activeInHierarchy)
+            return false;
+        var anim = carpet.CarpetAnimator;
+        if (anim == null || !anim.isActiveAndEnabled)
+            return false;
+        if (!AnimatorHasIntParamSafe(anim, _uafCarpetTargetLHash) || !AnimatorHasIntParamSafe(anim, _uafCarpetTargetRHash))
+            return false;
+
+        try
+        {
+            var run = Data.Run;
+            var owner = carpet.CombatantOwnerId == ECombatantId.Player ? run?.Player : run?.Opponent;
+            var container = owner?.Hand?.Container;
+            if (container == null)
+                return false;
+
+            int socketCount = BazaarGameClient.Domain.Models.Player.SocketCount;
+            int half = socketCount / 2;
+            int leftOpen = 0;
+            int rightOpen = 0;
+            for (int i = 0; i < socketCount; i++)
+            {
+                if (!container.IsSocketLocked(i))
+                {
+                    if (i < half) leftOpen++;
+                    else rightOpen++;
+                }
+            }
+
+            curL = anim.GetInteger(_uafCarpetTargetLHash);
+            curR = anim.GetInteger(_uafCarpetTargetRHash);
+            desL = leftOpen;
+            desR = rightOpen;
+            return curL == desL && curR == desR;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsCarpetAnimatorTransitioning(CarpetController carpet)
+    {
+        var anim = IsUnityObjectAlive(carpet) ? carpet.CarpetAnimator : null;
+        if (anim == null || !anim.isActiveAndEnabled) return false;
+        try
+        {
+            int layers = anim.layerCount;
+            if (layers > 1 && anim.IsInTransition(1)) return true;
+            if (layers > 2 && anim.IsInTransition(2)) return true;
+        }
+        catch { }
+        return false;
+    }
+
+    private static void UpperAreaRevealCarpetPrefix(BoardManager __instance, CarpetController carpetToReveal)
+    {
+        _uafRevealCarpetLastTarget = carpetToReveal;
+        _uafRevealCarpetWasSameState = IsCarpetAnimatorAlreadyAtTargetSockets(
+            carpetToReveal,
+            out _,
+            out _,
+            out _,
+            out _);
+    }
+
+    /// <summary>
+    /// R9b + B145：为原版缺少 try/finally 的 BoardManager.RevealCarpet() 挂载同步/异步 Finalizer，
+    /// 异常/取消时自动调用 ResetCarpetRoll() 复位 _isUnrolling = false；
+    /// 同时在 PVE/商店遗留同态 TargetState_L/R（如 5/5）导致 PVP RevealCarpet 永不触发 CarpetUnrolledAnimEvent 时快速安全直通，彻底消除 10s 卡顿。
+    /// </summary>
+    private static Exception UpperAreaRevealCarpetFinalizer(
+        BoardManager __instance,
+        CarpetController carpetToReveal,
+        Exception __exception,
+        ref Task __result)
+    {
+        var targetCarpet = carpetToReveal ?? _uafRevealCarpetLastTarget;
+        bool wasSameState = _uafRevealCarpetWasSameState && ReferenceEquals(_uafRevealCarpetLastTarget, targetCarpet);
+        _uafRevealCarpetWasSameState = false;
+        _uafRevealCarpetLastTarget = null;
+
         if (__exception != null)
         {
             ResetCarpetUnrollingSafe(__instance, "SyncException:" + __exception.GetType().Name);
@@ -3469,12 +3606,13 @@ internal static partial class CompatAuditPatch
             }
             return null;
         }
-        __result = WrapSafeRevealCarpetTask(__result, __instance);
+        __result = WrapSafeRevealCarpetTask(__result, __instance, targetCarpet, wasSameState);
         return null;
     }
 
-    private static async Task WrapSafeRevealCarpetTask(Task inner, BoardManager bm)
+    private static async Task WrapSafeRevealCarpetTask(Task inner, BoardManager bm, CarpetController carpet, bool wasAlreadySameState)
     {
+        _ = EnsureCarpetUnrolledNoTimeoutAsync(bm, carpet, inner, wasAlreadySameState);
         try
         {
             await inner;
@@ -3488,6 +3626,216 @@ internal static partial class CompatAuditPatch
         {
             ResetCarpetUnrollingSafe(bm, "AsyncFault:" + ex.GetType().Name);
             throw;
+        }
+    }
+
+    private static async Task EnsureCarpetUnrolledNoTimeoutAsync(
+        BoardManager bm,
+        CarpetController carpet,
+        Task revealTask,
+        bool wasAlreadySameState)
+    {
+        try
+        {
+            float startUnscaled = Time.unscaledTime;
+            await Task.Delay(120);
+            while (!revealTask.IsCompleted)
+            {
+                if (!IsUnityObjectAlive(bm) || !bm.IsCarpetUnrolling)
+                    return;
+                if (!IsUnityObjectAlive(carpet))
+                {
+                    ResetCarpetUnrollingSafe(bm, "CarpetDestroyedDuringReveal");
+                    return;
+                }
+
+                float elapsed = Time.unscaledTime - startUnscaled;
+                if (carpet.isActiveAndEnabled)
+                {
+                    bool nowSameState = IsCarpetAnimatorAlreadyAtTargetSockets(
+                        carpet,
+                        out int curL,
+                        out int curR,
+                        out int desL,
+                        out int desR);
+                    bool shouldFastComplete =
+                        (wasAlreadySameState && elapsed >= 0.12f)
+                        || (nowSameState && elapsed >= 0.35f && !IsCarpetAnimatorTransitioning(carpet))
+                        || elapsed >= 2.0f;
+                    if (shouldFastComplete)
+                    {
+                        try { carpet.CarpetUnrolledAnimEvent(); } catch { }
+                        int cnt = Interlocked.Increment(ref _uafSameStateCarpetUnrollFastPathCount);
+                        ClientLifecycleTruth.RecordFlightEvent(
+                            "R9B_CARPET_UNROLL_FASTPATH",
+                            $"wasSame={wasAlreadySameState} nowSame={nowSameState} L={curL}/{desL} R={curR}/{desR} t={elapsed:0.00}s");
+                        BazaarLauncherPlugin.Log?.LogWarning(
+                            $"[UpperAreaRootFix][R9b][B145] RevealCarpet 同态/动画事件缺失安全直通，已免除 10s 超时卡顿 " +
+                            $"(wasSame={wasAlreadySameState}, nowSame={nowSameState}, L={curL}/{desL}, R={curR}/{desR}, elapsed={elapsed:0.00}s, count={cnt})");
+                        return;
+                    }
+                }
+                else if (elapsed >= 2.5f)
+                {
+                    return;
+                }
+
+                await Task.Delay(80);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// B145：非战斗态幂等清理滞留的对手场地/藏品（<c>BoardManager.TryClearOpponentCollectables()</c>）。
+    /// </summary>
+    private static bool TryClearOpponentCollectablesSafe(BoardManager bm, bool alsoHideOpponentCarpet, string reason)
+    {
+        if (!IsUnityObjectAlive(bm)) return false;
+        try
+        {
+            var appState = AppState.CurrentState;
+            if (appState != null && (appState.IsCombatState() || appState is ReplayState))
+                return false;
+            if (_sotIsInTransitionProp?.GetValue(null) is bool inPvpTrans && inPvpTrans)
+                return false;
+            var nd = Data.NewDayTransitionController;
+            if (IsUnityObjectAlive(nd) && nd.IsActive)
+                return false;
+
+            var oppCol = _uafBmOpponentCollectablesField?.GetValue(bm);
+            if (oppCol == null)
+                return false;
+
+            if (alsoHideOpponentCarpet)
+            {
+                try { bm.HideOpponentCarpet(); } catch { }
+            }
+            bm.TryClearOpponentCollectables();
+            ClientLifecycleTruth.RecordFlightEvent("B145_CLEAR_OPP_COLLECTABLES", $"reason={reason}");
+            BazaarLauncherPlugin.Log?.LogWarning(
+                $"[UpperAreaRootFix][B145] 检测到非战斗态对手场地/藏品滞留，已幂等触发 TryClearOpponentCollectables() (reason={reason})");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning($"[UpperAreaRootFix][B145] TryClearOpponentCollectablesSafe({reason}) 异常: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// B145 / L3-1 死人开关脱困执行器：
+    /// 当 <c>HasPendingDayChanged == true</c> 但因 <c>toutProc=1</c> / <c>WaitForExperience</c> / <c>CardsPendingRemoval</c> 互锁超过 2.2s 未进入播放态时，
+    /// 优先释放经验条、驱逐僵尸经验序列与待删卡（放行原版 <c>ClearBoardTriggerComponent.Show() -&gt; PlayNewDay() -&gt; TryClearOpponentCollectables()</c>）；
+    /// 若超过 3.4s 仍未恢复或无经验/待删卡阻挡，则直接解封 TransitionOut/VisualSequenceGate 并幂等清理对手场地，杜绝跨天卡死与对手场地拖入次日。
+    /// </summary>
+    private static void MonitorAndHealStuckPendingNewDayOnMain(
+        BoardManager bm,
+        ERunState dataStateName,
+        float now,
+        bool hasPreNewDayBlocker,
+        double pendingElapsedSec)
+    {
+        if (now - _uafLastNewDayDeadlockHealUnscaled < 1.5f)
+            return;
+        _uafLastNewDayDeadlockHealUnscaled = now;
+
+        try
+        {
+            var actions = new StringBuilder(128);
+            bool xpSynced = ClientLifecycleTruth.TrySyncStaleExperienceBarIfIdle("B145.NewDayDeadlock", forceUpdateUi: true);
+            if (xpSynced) actions.Append("SyncXpBar;");
+
+            bool purgedExpModel = false;
+            if (Data.TransitionOut is TransitionOutComponent ndTout && IsUnityObjectAlive(ndTout))
+            {
+                if (_uafToExperienceModelField?.GetValue(ndTout) is NodeSequenceDataModel expModel
+                    && IsSequenceModelInProcessor(expModel))
+                {
+                    ForcePurgeSequenceModelFromProcessor(expModel);
+                    purgedExpModel = true;
+                    actions.Append("PurgeExpSeq;");
+                }
+            }
+
+            int drainedCards = 0;
+            if (Data.CardRemoval != null && Data.CardRemoval.HasCardsPendingRemoval())
+            {
+                if (Data.TransitionIn is TransitionInComponent ndTi && IsUnityObjectAlive(ndTi))
+                {
+                    PurgePendingRemovalZombieNodeOnMain(ndTi, "B145.NewDayDeadlock");
+                }
+                drainedCards = DrainStaleCardsPendingRemovalOnMain("B145.NewDayDeadlock");
+                if (drainedCards > 0) actions.Append($"DrainPendingRem({drainedCards});");
+            }
+
+            bool needHardRelease = pendingElapsedSec >= 3.4 || (!xpSynced && !purgedExpModel && drainedCards == 0);
+            if (needHardRelease)
+            {
+                if (Data.TransitionOut is TransitionOutComponent tout && IsUnityObjectAlive(tout))
+                {
+                    if (_uafToClearBoardModelField?.GetValue(tout) is NodeSequenceDataModel cbModel
+                        && IsSequenceModelInProcessor(cbModel))
+                    {
+                        ForcePurgeSequenceModelFromProcessor(cbModel);
+                        actions.Append("PurgeClearBoardSeq;");
+                    }
+                    if (tout.IsProcessing)
+                    {
+                        try { if (Data.VisualSequenceGate is VisualSequenceGate concreteGate) concreteGate.UnregisterActivator(tout); } catch { }
+                        try { _uafToIsProcessingSetter?.Invoke(tout, new object[] { false }); } catch { }
+                        actions.Append("UnstickTransitionOut;");
+                    }
+                }
+                try
+                {
+                    if (Data.VisualSequenceGate != null
+                        && _lsuGateActivatorsField?.GetValue(Data.VisualSequenceGate) is IList acts
+                        && acts.Count > 0)
+                    {
+                        acts.Clear();
+                        actions.Append("ClearGate;");
+                    }
+                }
+                catch { }
+
+                if (dataStateName != ERunState.LevelUp)
+                {
+                    if (TryClearOpponentCollectablesSafe(bm, alsoHideOpponentCarpet: true, reason: "B145.NewDayDeadlock"))
+                    {
+                        actions.Append("ClearOppCollectables;");
+                    }
+
+                    // 若已持续 >= 4.5s 处于 Choice 态且无动画播放，清掉孤儿 _cachedRunDayChanged 防止永久脏标志
+                    if (pendingElapsedSec >= 4.5
+                        && dataStateName is ERunState.Choice or ERunState.TournamentPvpChoice
+                        && Data.NewDayTransitionController is NewDayTransitionController ndCtrl
+                        && IsUnityObjectAlive(ndCtrl)
+                        && !ndCtrl.IsActive
+                        && ndCtrl.HasPendingDayChanged)
+                    {
+                        try { _uafNdCachedRunDayChangedField?.SetValue(ndCtrl, null); } catch { }
+                        ClientLifecycleTruth.ResetPendingDayChangedGateClock();
+                        actions.Append("ClearOrphanPendingDay;");
+                    }
+                }
+            }
+
+            if (actions.Length > 0)
+            {
+                int cnt = Interlocked.Increment(ref _uafNewDayDeadlockHealedCount);
+                ClientLifecycleTruth.RecordFlightEvent(
+                    "B145_NEWDAY_DEADLOCK_HEALED",
+                    $"state={dataStateName} blocker={hasPreNewDayBlocker} t={pendingElapsedSec:0.0}s actions={actions} cnt={cnt}");
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][B145] 跨天 HasPendingDayChanged 死人开关脱困已触发 " +
+                    $"(state={dataStateName}, blocker={hasPreNewDayBlocker}, elapsed={pendingElapsedSec:0.0}s, actions={actions}, count={cnt})");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[UpperAreaRootFix][B145] MonitorAndHealStuckPendingNewDayOnMain 异常: " + ex.Message);
         }
     }
 
@@ -3524,7 +3872,7 @@ internal static partial class CompatAuditPatch
     /// </summary>
     private static void MonitorAndHealStuckOuterEntryLocks(BoardManager bm, float now)
     {
-        if (IsNewDayTransitionActiveOrPending() || IsStartupAppState(AppState.CurrentState))
+        if (ClientLifecycleTruth.IsNewDayTransitionActiveOrPending() || IsStartupAppState(AppState.CurrentState))
         {
             ResetOuterLockWatchdogTimers();
             return;
@@ -3681,7 +4029,7 @@ internal static partial class CompatAuditPatch
             ["boardStatePresLoading"] = bmAlive && SafeReadBool(() => bm.IsBoardStatePresentationLoading),
             ["carpetUnrolling"] = bmAlive && SafeReadBool(() => bm.IsCarpetUnrolling),
             ["respawnInFlight"] = _uafRespawnInFlight,
-            ["newDayTransitionActive"] = IsNewDayTransitionActiveOrPending(),
+            ["newDayTransitionActive"] = ClientLifecycleTruth.IsNewDayTransitionActiveOrPending(),
         };
     }
 
@@ -3972,6 +4320,12 @@ internal static partial class CompatAuditPatch
             if (transOutStuck && ClientLifecycleTruth.TrySyncStaleExperienceBarIfIdle("UpperAreaInvariantUnstick:TransitionOut", forceUpdateUi: true))
             {
                 actions.Append("SyncXpBar;");
+            }
+            if (transOutStuck
+                && dataStateName is ERunState.Choice or ERunState.TournamentPvpChoice or ERunState.LevelUp
+                && TryClearOpponentCollectablesSafe(bm, alsoHideOpponentCarpet: dataStateName != ERunState.LevelUp, reason: "Layer4.TransitionOutUnstick"))
+            {
+                actions.Append("ClearOppCollectables;");
             }
         }
         if (stashLockStuck)
@@ -5385,7 +5739,7 @@ internal static partial class CompatAuditPatch
                 || bm.IsUpdatingBoard
                 || bm.StorageMoving
                 || CardController.IsAnyCardDragging
-                || IsNewDayTransitionActiveOrPending())
+                || ClientLifecycleTruth.IsNewDayTransitionActiveOrPending())
             {
                 _uafPoseDriftObservedSince.Clear();
                 return;

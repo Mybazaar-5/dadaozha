@@ -1,7 +1,24 @@
 using System.Collections;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
+using BazaarCore.Models;
 using BazaarCore.Tests.TestInfrastructure;
+using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Domain.Runs;
+using BazaarServer.Accounts;
+using BazaarServer.Data;
+using BazaarServer.Endpoints;
+using BazaarServer.Game;
+using BazaarServer.Planner;
+using BazaarServer.Storage;
+using BazaarServer.TempoNet;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace BazaarCore.Tests;
 
@@ -357,8 +374,8 @@ public sealed class Wave4Phase12PcTests : IClassFixture<Wave2CLauncherAssemblyFi
         Assert.Contains("UploadDiagnosticReportToServer", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("BtnHeaderExportDiag", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("ExportDiagnosticReportToDisk", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("\"一键上报云端\"", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("\"导出诊断\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"上传日志\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"导出日志\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"画面重置\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"回大厅\"", panelsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BuildMainMenuCosmeticsToolbox", panelsSrc, StringComparison.Ordinal);
@@ -369,7 +386,7 @@ public sealed class Wave4Phase12PcTests : IClassFixture<Wave2CLauncherAssemblyFi
         Assert.Contains("/api/workshop/mods/", extSrc, StringComparison.Ordinal);
         Assert.Contains("NameAuth.DeleteJsonAsync", extSrc, StringComparison.Ordinal);
         Assert.Contains("暂未安装 Mod · 请前往 Hub → Mod 与换肤 安装或导入", extSrc, StringComparison.Ordinal);
-        Assert.Contains("纯视觉换肤 · 不污染榜单与镜像", extSrc, StringComparison.Ordinal);
+        Assert.Contains("纯视觉换肤", extSrc, StringComparison.Ordinal);
         Assert.Contains("ESC → 设置 → 大盗扎", extSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BtnUploadDiag", extSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BtnExportDiag", extSrc, StringComparison.Ordinal);
@@ -417,7 +434,7 @@ public sealed class Wave4Phase12PcTests : IClassFixture<Wave2CLauncherAssemblyFi
         Assert.Contains("DeleteCommunityModRequested", syncPageSrc, StringComparison.Ordinal);
         Assert.Contains("删除卸载 Mod", syncPageSrc, StringComparison.Ordinal);
         Assert.Contains("纯视觉换肤", syncPageSrc, StringComparison.Ordinal);
-        Assert.Contains("一键解锁全闪卡", syncPageSrc, StringComparison.Ordinal);
+        Assert.Contains("解锁全部闪卡", syncPageSrc, StringComparison.Ordinal);
         Assert.Contains("DeleteModAsync", modClientSrc, StringComparison.Ordinal);
         Assert.Contains("/api/workshop/mods/", modClientSrc, StringComparison.Ordinal);
         Assert.Contains("/api/account/foil-skins", modClientSrc, StringComparison.Ordinal);
@@ -433,5 +450,210 @@ public sealed class Wave4Phase12PcTests : IClassFixture<Wave2CLauncherAssemblyFi
         Assert.Contains("TestWave4HubModDeleteFoilAndFourTabsAsync", selfTestSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("更新与 Mod 同步", mainFormSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("更新与 Mod 增量同步", syncPageSrc, StringComparison.Ordinal);
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // 6. B144 本地段位全链路（EnhancedFun 正常结算 + 三处 /career SeasonRanks 与 /api/PlayerRanks/me 同源）
+    //    及 S029 PC HoverPreviewStateMachine 背包开合边沿清理
+    // ═════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public async Task LocalRank_B144_EnhancedFunAndModesEligible_AndCareerSeasonRanksMatchesPlayerRanksMe()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "bazaar_b144_rank_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "bazaar.db");
+
+        try
+        {
+            var shared = SharedGameDataFixture.Shared;
+            using var db = new Persistence(dbPath);
+            using var accounts = new AccountStore(db);
+            var sessions = new SessionStore();
+            var plannerSessions = new PlannerSessionStore();
+            var acc = accounts.GetOrCreateByName("EnhancedFunRankHero");
+
+            // 1. 验证本地段位资格判定：放行 EnhancedFun / ExtremeRoguelike / Hextech / BossRush，仍严拦沙盒/竞技场/作弊数值/主动放弃
+            var enhancedRules = PresetCatalog.Create(EGameModePreset.EnhancedFun, ESpecialModeId.Standard);
+            Assert.True(enhancedRules.ShouldSkipOfficialLeaderboard, "EnhancedFun 仍必须跳过官方公平排行榜，严禁误伤正式榜");
+            Assert.True(RunEngine.IsEligibleForLocalRank(new RunState { RunId = "r_enh", CustomRules = enhancedRules }, isConceded: false));
+            Assert.True(RunEngine.IsEligibleForLocalRank(new RunState { RunId = "r_ext", CustomRules = PresetCatalog.Create(EGameModePreset.ExtremeRoguelike) }, isConceded: false));
+            Assert.True(RunEngine.IsEligibleForLocalRank(new RunState { RunId = "r_hex", CustomRules = PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.HextechAugments) }, isConceded: false));
+            Assert.True(RunEngine.IsEligibleForLocalRank(new RunState { RunId = "r_boss", CustomRules = PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.BossRush) }, isConceded: false));
+            Assert.False(RunEngine.IsEligibleForLocalRank(new RunState { RunId = "r_sbx", CustomRules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.SandboxLab } }, isConceded: false));
+            Assert.False(RunEngine.IsEligibleForLocalRank(new RunState { RunId = "arena_1", CustomRules = new CustomRunRuleSet() }, isConceded: false));
+            Assert.False(RunEngine.IsEligibleForLocalRank(new RunState { RunId = "r_cheat", CustomRules = new CustomRunRuleSet { StartingGold = 999 } }, isConceded: false));
+            Assert.False(RunEngine.IsEligibleForLocalRank(new RunState { RunId = "r_concede", CustomRules = enhancedRules }, isConceded: true));
+
+            // 2. 真实通过 RunEngine.BuildCompleteRunResult 结算一场 EnhancedFun 10 胜对局 -> 正常 +3★（Bronze V 3★）
+            var buildResultMethod = typeof(RunEngine).GetMethod("BuildCompleteRunResult", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(buildResultMethod);
+
+            var enhRun = new RunState
+            {
+                RunId = "run_b144_enhanced_10w",
+                AccountId = acc.AccountId.ToString("D"),
+                Username = acc.Username,
+                GameModeId = shared.Pool.DefaultGameModeId,
+                Hero = EHero.Vanessa,
+                PlayMode = EPlayMode.Ranked,
+                Day = 10,
+                Hour = 6,
+                Victories = 10,
+                Defeats = 0,
+                State = ERunState.EndRunVictory,
+                CustomRules = enhancedRules,
+            };
+            var enhEngine = new RunEngine(
+                enhRun,
+                shared.Pool,
+                shared.Monsters,
+                shared.LevelUps,
+                shared.Mode,
+                shared.Repo,
+                new PvpGhostPool(),
+                accounts: accounts,
+                db: db);
+            buildResultMethod!.Invoke(enhEngine, [true, false, 10]);
+
+            var afterEnh = accounts.GetLocalRankSnapshot(acc);
+            Assert.Equal(0, afterEnh.Tier);
+            Assert.Equal(5, afterEnh.Division);
+            Assert.Equal(3, afterEnh.RankPoints);
+
+            // 3. 启动轻量 HTTP 端到端校验：三处 /career 的 SeasonRanks 非空且与 /api/PlayerRanks/me 100% 一致
+            var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Services.AddSingleton(db);
+            builder.Services.AddSingleton(accounts);
+            builder.Services.AddSingleton(sessions);
+            builder.Services.AddSingleton(plannerSessions);
+            builder.Services.AddSingleton(shared.Repo);
+
+            await using var app = builder.Build();
+            TempoNetEndpoints.Map(app);
+            AccountPreferencesEndpoints.Map(app);
+            await app.StartAsync();
+
+            using var http = new HttpClient { BaseAddress = new Uri(app.Urls.First().TrimEnd('/')) };
+
+            int expectedSeasonId;
+            int expectedRank;
+            int expectedDivision;
+            int expectedPoints;
+            int expectedRating;
+
+            using (var meRankReq = new HttpRequestMessage(HttpMethod.Get, "/api/PlayerRanks/me"))
+            {
+                meRankReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", acc.AccessToken);
+                var resp = await http.SendAsync(meRankReq);
+                Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                expectedSeasonId = doc.RootElement.GetProperty("SeasonID").GetInt32();
+                expectedRank = doc.RootElement.GetProperty("Rank").GetInt32();
+                expectedDivision = doc.RootElement.GetProperty("Division").GetInt32();
+                expectedPoints = doc.RootElement.GetProperty("RankPoints").GetInt32();
+                expectedRating = doc.RootElement.GetProperty("Rating").GetInt32();
+                Assert.Equal(0, expectedRank);
+                Assert.Equal(5, expectedDivision);
+                Assert.Equal(3, expectedPoints);
+            }
+
+            string seasonKey = expectedSeasonId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            // 3a. GET /api/PlayerProfiles/me/career
+            using (var c1Req = new HttpRequestMessage(HttpMethod.Get, "/api/PlayerProfiles/me/career"))
+            {
+                c1Req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", acc.AccessToken);
+                var resp = await http.SendAsync(c1Req);
+                Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                var sr = doc.RootElement.GetProperty("SeasonRanks");
+                Assert.True(sr.TryGetProperty(seasonKey, out var entry), $"/me/career SeasonRanks 缺少当前赛季键 {seasonKey}");
+                Assert.Equal(expectedRank, entry.GetProperty("Rank").GetInt32());
+                Assert.Equal(expectedDivision, entry.GetProperty("Division").GetInt32());
+                Assert.Equal(expectedPoints, entry.GetProperty("RankPoints").GetInt32());
+                Assert.Equal(expectedRating, entry.GetProperty("Rating").GetInt32());
+            }
+
+            // 3b. GET /api/PlayerProfiles/{accountId}/career
+            using (var c2Resp = await http.GetAsync($"/api/PlayerProfiles/{acc.AccountId:D}/career"))
+            {
+                Assert.Equal(HttpStatusCode.OK, c2Resp.StatusCode);
+                using var doc = JsonDocument.Parse(await c2Resp.Content.ReadAsStringAsync());
+                var sr = doc.RootElement.GetProperty("seasonRanks");
+                Assert.True(sr.TryGetProperty(seasonKey, out var entry), $"/{acc.AccountId:D}/career seasonRanks 缺少当前赛季键 {seasonKey}");
+                Assert.Equal(expectedRank, entry.GetProperty("Rank").GetInt32());
+                Assert.Equal(expectedDivision, entry.GetProperty("Division").GetInt32());
+                Assert.Equal(expectedPoints, entry.GetProperty("RankPoints").GetInt32());
+                Assert.Equal(expectedRating, entry.GetProperty("Rating").GetInt32());
+            }
+
+            // 3c. GET /api/PlayerProfiles/career?userName=...
+            using (var c3Resp = await http.GetAsync($"/api/PlayerProfiles/career?userName={Uri.EscapeDataString(acc.Username)}"))
+            {
+                Assert.Equal(HttpStatusCode.OK, c3Resp.StatusCode);
+                using var doc = JsonDocument.Parse(await c3Resp.Content.ReadAsStringAsync());
+                var sr = doc.RootElement.GetProperty("seasonRanks");
+                Assert.True(sr.TryGetProperty(seasonKey, out var entry), $"/career?userName= seasonRanks 缺少当前赛季键 {seasonKey}");
+                Assert.Equal(expectedRank, entry.GetProperty("Rank").GetInt32());
+                Assert.Equal(expectedDivision, entry.GetProperty("Division").GetInt32());
+                Assert.Equal(expectedPoints, entry.GetProperty("RankPoints").GetInt32());
+                Assert.Equal(expectedRating, entry.GetProperty("Rating").GetInt32());
+            }
+
+            // 3d. 关闭本地段位展示后，/career SeasonRanks 隐藏为空且不抹除累计进度
+            accounts.UpdateLocalRankSettings(acc, displayEnabled: false);
+            using (var hiddenReq = new HttpRequestMessage(HttpMethod.Get, "/api/PlayerProfiles/me/career"))
+            {
+                hiddenReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", acc.AccessToken);
+                var resp = await http.SendAsync(hiddenReq);
+                Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                var sr = doc.RootElement.GetProperty("SeasonRanks");
+                Assert.Empty(sr.EnumerateObject());
+            }
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void HoverPreviewStateMachine_StorageEdgeMismatch_ClearsStalePreviewSymmetrically()
+    {
+        Type smType = _fx.LauncherAssembly.GetType("BazaarLauncher.Modules.HoverPreviewStateMachine", throwOnError: true)!;
+        object sm = Activator.CreateInstance(
+            smType,
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+            binder: null,
+            args: new object[] { 120L },
+            culture: null)!;
+
+        MethodInfo onEnter = smType.GetMethod("OnHoverEnter", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        MethodInfo clearMismatch = smType.GetMethod("ClearIfStorageEdgeMismatch", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        PropertyInfo hoveredTypeProp = smType.GetProperty("HoveredCandidateType", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        PropertyInfo hasHoverProp = smType.GetProperty("HasHover", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+
+        // 1. 悬停商店物品：关背包态保持，打开背包立即清理
+        onEnter.Invoke(sm, new object[] { "shop_card_1", "ShopItem", "", -1, 1000L });
+        Assert.Equal("ShopItem", (string)hoveredTypeProp.GetValue(sm)!);
+        Assert.False((bool)clearMismatch.Invoke(sm, new object[] { false })!);
+        Assert.True((bool)hasHoverProp.GetValue(sm)!);
+        Assert.True((bool)clearMismatch.Invoke(sm, new object[] { true })!);
+        Assert.False((bool)hasHoverProp.GetValue(sm)!);
+        Assert.Equal(string.Empty, (string)hoveredTypeProp.GetValue(sm)!);
+
+        // 2. 悬停背包物品：开背包态保持，关闭背包立即清理
+        onEnter.Invoke(sm, new object[] { "stash_card_1", "StashItem", "", -1, 2000L });
+        Assert.Equal("StashItem", (string)hoveredTypeProp.GetValue(sm)!);
+        Assert.False((bool)clearMismatch.Invoke(sm, new object[] { true })!);
+        Assert.True((bool)hasHoverProp.GetValue(sm)!);
+        Assert.True((bool)clearMismatch.Invoke(sm, new object[] { false })!);
+        Assert.False((bool)hasHoverProp.GetValue(sm)!);
+        Assert.Equal(string.Empty, (string)hoveredTypeProp.GetValue(sm)!);
     }
 }

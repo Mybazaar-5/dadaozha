@@ -571,4 +571,41 @@ public static class ClientLifecycleDecisionMath
             : maxBlockSec;
         return stuckElapsedSec >= limit;
     }
+
+    /// <summary>
+    /// B145 / L3-1 死人开关律：跨天 <c>HasPendingDayChanged</c> 互锁突破真值表（PC / Android 1:1 共用，零 Unity 依赖）。
+    /// 严格区分「真正正在播放新日过场动画（<paramref name="isNewDayActive"/> == true）」与
+    /// 「仅 <paramref name="hasPendingDayChanged"/> == true 但被前置阻塞拖死在非播放态」：
+    /// 1) 正在播放新日动画（<paramref name="isNewDayActive"/> == true）或无待跨天事件时绝不绕过；
+    /// 2) 当存在前置阻塞（<paramref name="hasPreNewDayBlocker"/>，如 <c>TransitionOut.IsProcessing</c> / <c>HasPendingExperience</c> / <c>HasCardsPendingRemoval</c> / <c>VisualSequenceGate</c> 阻塞），
+    ///    持续达到 <paramref name="maxPendingBlockSec"/>（默认 2.2s）即触发死人开关绕过门控，放行 Layer 4 自愈脱困；
+    /// 3) 即使无前置阻塞，若长期悬停在非播放待跨天态达到 <paramref name="maxOrphanPendingSec"/>（默认 4.5s，如 <c>LevelUp</c> 延迟消费期或孤儿 <c>HasPendingDayChanged</c>），
+    ///    亦不再永久盲锁 Layer 4 自愈。
+    /// </summary>
+    public static bool ShouldBypassStuckPendingDayChangedGate(
+        bool isNewDayActive,
+        bool hasPendingDayChanged,
+        bool hasPreNewDayBlocker,
+        double pendingWithoutActiveElapsedSec,
+        double maxPendingBlockSec = 2.2,
+        double maxOrphanPendingSec = 4.5)
+    {
+        if (isNewDayActive || !hasPendingDayChanged)
+            return false;
+        if (double.IsNaN(pendingWithoutActiveElapsedSec) || double.IsInfinity(pendingWithoutActiveElapsedSec) || pendingWithoutActiveElapsedSec < 0.0)
+            return false;
+
+        if (hasPreNewDayBlocker)
+        {
+            double blockLimit = (double.IsNaN(maxPendingBlockSec) || double.IsInfinity(maxPendingBlockSec) || maxPendingBlockSec <= 0.0)
+                ? 2.2
+                : maxPendingBlockSec;
+            return pendingWithoutActiveElapsedSec >= blockLimit;
+        }
+
+        double orphanLimit = (double.IsNaN(maxOrphanPendingSec) || double.IsInfinity(maxOrphanPendingSec) || maxOrphanPendingSec <= 0.0)
+            ? 4.5
+            : maxOrphanPendingSec;
+        return pendingWithoutActiveElapsedSec >= orphanLimit;
+    }
 }

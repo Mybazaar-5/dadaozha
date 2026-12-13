@@ -12,6 +12,12 @@ description: >-
 > [!IMPORTANT]
 > **零泄露铁律**：本技能文件与所有入库脚本均会随 `.agents/skills/` 同步至 GitHub 公开仓，**严禁**在仓库内任何文件中硬编码真实服务器公网 IP、自定义端口、私钥路径、用户名路径或 Token。私有远端服务器信息一律外置到本机用户目录 `~/.bazaar-deploy.json` 与 `~/.bazaar-quark-release.json`（不入库）。
 
+## 玩家文案与更新公告极简人话红线（阶段 4 Release Notes & 阶段 8.3 群公告必守）
+
+- **只写玩家能直接感知的变化**：开发者私下交代的小毛病修正、内部架构重构细节或负面纠偏要求，静默修掉即可，严禁在 Release Notes 或群公告里大费周章单列向玩家解释；
+- **全篇说玩家人话，禁工程黑话与负面约束复读**：界面文案与公开更新说明均严禁塞入内部工程词（`同构`、`热生效`、`底层引擎`、`飞行环`、`异常环`、`BepInEx`、`Token`、`脱敏`、`黑匣子`、`零借壳`、`回环端口`、`桥接`）或反话式声明（如“不再藏在社交页”、“A 一定无 XXX”、“默认已最优”），避免误导玩家；
+- **严守零泄露**：Release Notes 与群公告只写公开版本变化，严禁出现任何服务器地址、端口、私钥/本地路径、凭据或 Token。
+
 ---
 
 ## 阶段 1：分支合并、赞助致谢墙核验与发版前硬门禁
@@ -24,11 +30,25 @@ description: >-
    - `dist/client/README.md`
    - `dist/github-public-repo/README.md`
    - `src/BazaarCore.Tests/Wave1D_PublicSyncGateTests.cs`
-4. 执行四项发版前硬门禁（任一非 0 退出立即中止）：
-   - `python tools/compat_doctor.py --strict`（必须 `100/100` GREEN）
+4. 执行发版前静态与离线真服硬门禁（任一非 0 退出立即中止）：
+   - `python tools/compat_doctor.py --strict`（必须 `100/100` GREEN；含 Stage 3 统一汉化真源、Stage 5 `ZeroShellArchitectureGate`、防反噬 Rule A–E/H 与 `tools/layer3_parity_manifest.json` 核心稳定域双端矩阵）
+   - `python tools/arch_precommit_guard.py --self-test`（静态拦截正反自测 100% PASS）
    - `python tools/build_zh_overlay.py --verify-only`
    - `python tools/sync_gamedata_exports.py --check`
    - `node --check src/BazaarServer/wwwroot/planner/planner.js`
+   - `python tools/runtime_smoke_gate.py --mode server-only`（离线实测 `/healthz`、W8 `/GameData.db.zip` `200`/`304` `X-GameData-ETag` 协商、SQLite 解压抽验与 `POST /api/advisor/preview -> 404 == 0`；若已跑通 `verify_gate.py --full` 则已自动覆盖）
+5. **【Layer 5 条件硬卡口 —— 严禁盲发丑 UI / 坏状态机】**：
+   - **触发条件**：凡本轮待发版本改动涉及 **PC 原生 UI**（如 `NativeOptionsDadaozhaSection.cs`、`CustomGameplayUI*.cs`、`NativeMenuEmbedModule.cs` 等）或 **客户端状态机 / VFX / 加速清理钩子**，发版前**必须执行一次无焦点 PC 实机冒烟与人工像素审图**：
+     ```powershell
+     python tools/runtime_smoke_gate.py --mode pc --ui-shots <临时截图目录>
+     ```
+     若本轮改动涉及 **Layer 3 过场 / 弹体 / 跨天 / 加速状态机**，除 UI 截屏外可加跑黄金跨天剧本，验证真实 Day 1 → Day 2 跨天稳态与零超时：
+     ```powershell
+     python tools/runtime_smoke_gate.py --mode pc --lifecycle-day2 --ui-shots <临时截图目录>
+     ```
+   - **通过标准（缺一不可，测后自动还原 `BypassSteam` 与倍速配置且全程禁抢前台）**：
+     1. BepInEx 增量日志硬断言全绿：**`0 NRE (NullReferenceException)` / `0 PickerSelfHeal` / `0 SerializationErr (JsonSerializationException)` / `0 KeyNotFoundException` / `0 Addressables_Error` / `0 Timeout after 10s` / `0 RevealCarpet` / `0 hadPending=1`**，且配套本地服务端增量 **`POST /api/advisor/preview -> 404 == 0`**（加跑 `--lifecycle-day2` 时同步要求限时到达 `day >= 2` 可交互稳态）；
+     2. 对落盘截图（如 `settings_dadaozha_top.png` 等目标界面）**必须使用 `read_file` 逐张人工像素审图**，确认字体清晰、透明度融合、控件文本可见与高分 Canvas 导航无压扁/错位等 0 视觉缺陷，方允许进入阶段 2！
 
 ---
 
@@ -61,7 +81,7 @@ dotnet test src/BazaarCore.Tests/BazaarCore.Tests.csproj -c Release
    ```powershell
    git commit -m "release(v<X.Y>): <简明中文发布摘要>"
    ```
-2. 核对 `dist/github-public-repo/README.md` 为最新亮点与致谢墙；在临时目录编写含 **Steam PTR 前置声明**、全量更新亮点、质量门禁实测与 **捐赠致谢墙** 的 `release_notes_v<X.Y>.md`。
+2. 核对 `dist/github-public-repo/README.md` 为最新亮点与致谢墙；在临时目录编写含 **Steam PTR 前置声明**、玩家视角精炼更新亮点（严守上方「玩家文案与更新公告极简人话红线」，细小纠偏与内部重构不单列展开，禁写工程黑话与负面约束复读，严守零泄露）、必要质量门禁结果与 **捐赠致谢墙** 的 `release_notes_v<X.Y>.md`。
 3. 执行官方脱敏同步与发布脚本，并验证 Release 资产上线：
    ```powershell
    pwsh -NoProfile -ExecutionPolicy Bypass -File tools/sync-github-public.ps1 `
@@ -130,7 +150,7 @@ python -u .agents/skills/bazaar-release-pipeline/scripts/deploy_remote.py --tag 
    - 运行 `python -m unittest discover -s tests -v` 全绿并提交 `<BOT_REPO>`；
    - 同步代码至远端 `/opt/bazaar-group-bot`、重启 `bazaar-group-bot` 服务，并执行 `group_bot.py docs-set --brief-file ... --handbook-file ...` 刷新线上 SQLite 文档。
 3. **编辑并发送 QQ 群更新公告 & 自动结单**：
-   - 严格遵守 `bazaar-group-ops` 防敏排版规则（正文只写「大盗扎」禁用「大巴扎」、禁用 `##`/`###` 标题、避开「蜡烛/遮挡/屏蔽/野兽/血/暴击/买卖/死」等敏感词、采用自然段 + `1.` 列表 + `**加粗**` + 行内 `<qqbot-at-user id="..." />` 精准致谢捐赠者与热心群友）；
+   - 严格遵守上方「玩家文案与更新公告极简人话红线」（只报玩家能直接感受到的重点修复与新功能，私下小修与内部重构静默消化，禁写工程黑话、负面约束复读及任何私密信息）与 `bazaar-group-ops` 防敏排版规则（正文只写「大盗扎」禁用「大巴扎」、禁用 `##`/`###` 标题、避开「蜡烛/遮挡/屏蔽/野兽/血/暴击/买卖/死」等敏感词、采用自然段 + `1.` 列表 + `**加粗**` + 行内 `<qqbot-at-user id="..." />` 精准致谢捐赠者与热心群友）；
    - 先跑 `group_bot.py send --at-everyone --dry-run --stdin` 预检，通过后正式发送并带 `--tickets "<已修工单列表>" --mark-status released`；
    - 若命中 QQ 官方每日 1 次 `@全体成员` 配额上限（`40034142`），立即去掉 `--at-everyone` 保留全部行内精准 `@` 补发，并在发版汇总中注明。
 4. **向个人 QQ 推送最终发版完工简报**：
@@ -143,7 +163,7 @@ python -u .agents/skills/bazaar-release-pipeline/scripts/deploy_remote.py --tag 
 发版结束汇报必须逐项给出实证，8 项缺一不可：
 1. 三仓 Commit ID（主仓 / 安卓仓 / 机器人仓）+ 公开仓 Commit & GitHub Release 链接；
 2. 关键产物（PC 完整包、源码包、安卓 Lite APK、`bazaar-server.tar.gz`、三客户端 DLL）大小与 SHA-256；
-3. `compat_doctor --strict` 分数、`dotnet test` 通过数、`BazaarHub --self-test` 与 `test_bot.py` 结果；
+3. `compat_doctor --strict` 分数、`dotnet test`（含 Rule F/G/H）通过数、`BazaarHub --self-test`、`test_bot.py`、`runtime_smoke_gate --mode server-only`（W8 ETag + 0 preview 404）结果，以及（若本轮触发 PC 原生 UI / 状态机条件卡口）无焦点 `--mode pc [--lifecycle-day2] --ui-shots` 增量 `0 NRE / 0 PickerSelfHeal / 0 Timeout after 10s / 0 hadPending=1` 与 `read_file` 像素审图结论；
 4. 本机 Steam 安装状态 + 远端 Linux 云服 `/healthz`、`/api/client-update/manifest` 与样例 Mod 验真；
 5. 夸克网盘双端目录上传状态与永久分享链接（及任何非空 `notice.text` 原文）；
 6. **QQ 群双端大包直传回执（`大盗扎-安卓-v<X.Y>.apk` + `大盗扎-win版-v<X.Y>.zip` 均已送达且云端 `outbound` 已清零）**；
