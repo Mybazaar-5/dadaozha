@@ -354,10 +354,16 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.Contains("resolve_deploy_remote_preset", bumpScriptSrc, StringComparison.Ordinal);
         Assert.Contains("git-tracked payload/hub-presets.json absent", bumpScriptSrc, StringComparison.Ordinal);
 
-        // PC 端卡片 4 一键上报云端常驻入口 + 纯视觉换肤标注 + 默认皮与短前缀双端统一锚点 + 军师 HUD 防遮挡与 0.5x 慢放共享真值锚点
+        // PC 端 F8 最顶栏常驻一键上报云端（不再塞入社交页）+ 纯视觉换肤标注 + 默认皮与短前缀双端统一锚点 + 军师 HUD 防遮挡与 0.5x 慢放共享真值锚点
+        string panelsSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.Panels.cs")));
+        Assert.Contains("BtnHeaderUploadDiag", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("一键上报云端", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnHeaderExportDiag", panelsSrc, StringComparison.Ordinal);
         string extTabsSrc = StripSingleLineComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.ExtendedTabs.cs")));
-        Assert.Contains("一键上报云端", extTabsSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("BtnUploadDiag", extTabsSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("BtnExportDiag", extTabsSrc, StringComparison.Ordinal);
         Assert.Contains("纯视觉换肤 · 不污染榜单与镜像", extTabsSrc, StringComparison.Ordinal);
         string customVisSrc = StripSingleLineComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "CustomContentVisualModule.cs")));
@@ -439,7 +445,37 @@ public sealed class ArchitectureConvergenceContractTests
                 string hppCode = StripSingleLineComments(File.ReadAllText(hpp));
                 Assert.DoesNotMatch(rawInstancePropRegex, hppCode);
             }
+
+            // ZeroShell 底层永不借壳红线：安卓端严禁残留 Small Gains 海克斯借壳常量
+            Assert.DoesNotContain("kHextechDonorSkillGuid", bridgeSrc, StringComparison.Ordinal);
         }
+
+        // 6. ZeroShell 底层「永不借壳」核心中枢存活与废除黑名单符号防回流
+        string sciPath = Path.Combine(root, "src", "BazaarCore", "Models", "StandaloneCardIdentity.cs");
+        string overlayBuilderPath = Path.Combine(root, "src", "BazaarServer", "Data", "DynamicGameDataOverlayBuilder.cs");
+        Assert.True(File.Exists(sciPath), "缺少零借壳统一身份中枢 StandaloneCardIdentity.cs");
+        Assert.True(File.Exists(overlayBuilderPath), "缺少服务端动态 GameData.db.zip 合成器 DynamicGameDataOverlayBuilder.cs");
+
+        string cardPoolSrc = StripSingleLineComments(File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "Data", "CardPool.cs")));
+        Assert.DoesNotContain("BuiltinVisualFallbackMap", cardPoolSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("CustomToBaseVisualId", cardPoolSrc, StringComparison.Ordinal);
+
+        string dataL10nSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VanillaRuntimeHotpathPatches.DataAndL10n.cs")));
+        Assert.DoesNotContain("TrySynthesizeVirtualHextechCard", dataL10nSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("s_virtualHextechProtoSkillBlob", dataL10nSrc, StringComparison.Ordinal);
+        Assert.Contains("TryTriggerStaticDataRefreshAsync", dataL10nSrc, StringComparison.Ordinal);
+        Assert.Contains(".gamedata_extracted.meta", dataL10nSrc, StringComparison.Ordinal);
+
+        string customRulesSrc = StripSingleLineComments(File.ReadAllText(Path.Combine(root, "src", "BazaarCore", "Models", "CustomRuleModels.cs")));
+        Assert.DoesNotContain("SilverDonorSkillId", customRulesSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("GoldDonorSkillId", customRulesSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("PrismaticDonorSkillId", customRulesSrc, StringComparison.Ordinal);
+
+        string workshopJsSrc = StripSingleLineComments(File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "wwwroot", "workshop", "app.js")));
+        Assert.DoesNotContain("DEFAULT_STEP_VISUAL", workshopJsSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("DEFAULT_EVENT_VISUAL", workshopJsSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("DEFAULT_ITEM_SMALL_VISUAL", workshopJsSrc, StringComparison.Ordinal);
     }
 
     // =========================================================================
@@ -677,6 +713,46 @@ public sealed class ArchitectureConvergenceContractTests
         string endpointsSrc = StripSingleLineComments(
             File.ReadAllText(Path.Combine(ResolveMainRepoRoot(), "src", "BazaarServer", "Advisor", "AdvisorEndpoints.cs")));
         Assert.Contains("/api/advisor/card-enchantments", endpointsSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BugSur7_PendingExperienceStorageGuard_And_L1LockReset_AreConvergedAcrossPcAndAndroid()
+    {
+        string root = ResolveMainRepoRoot();
+
+        // 1. PC 端 Layer 3：严禁无条件直拦 ExperienceBarController.HasPendingExperience()，必须经由统一中枢超期/孤儿自愈 + L1 解锁
+        string pcGuard = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.LevelUpStashGuard.cs")));
+        string pcTruth = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Core", "ClientLifecycleTruth.cs")));
+        string pcVr = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VisualQuickResetModule.cs")));
+
+        Assert.Contains("EvaluatePendingExperienceStorageBlock", pcGuard, StringComparison.Ordinal);
+        Assert.Contains("HasActiveDisableStashSequence", pcGuard, StringComparison.Ordinal);
+        Assert.Contains("TrySyncStaleExperienceBarIfIdle", pcGuard, StringComparison.Ordinal);
+        Assert.Contains("ShouldBlockOpeningStorageForPendingExperience", pcTruth, StringComparison.Ordinal);
+        Assert.Contains("ShouldAutoSyncStaleExperienceBar", pcTruth, StringComparison.Ordinal);
+        Assert.Contains("ResetBoardInteractionAndStorageLocksForL1", pcTruth, StringComparison.Ordinal);
+        Assert.Contains("ResetBoardInteractionAndStorageLocksForL1", pcVr, StringComparison.Ordinal);
+
+        // 2. 安卓端 Layer 3 1:1 对称契约（同盘存在兄弟仓时强制校验）
+        string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
+        if (Directory.Exists(androidNativeDir))
+        {
+            string compatSrc = StripSingleLineComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_compat_patches.hpp")));
+            string vrSrc = StripSingleLineComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_visual_reset.hpp")));
+
+            Assert.Contains("EvaluatePendingExperienceStorageBlockAndroid", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("SyncExperienceBarCurrentXpIfIdleAndroid", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("HasActiveDisableStashBehaviourSequenceAndroid", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("ResetStaleInputAndDialogLocksForL1Android", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("s_currentXP", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("_cachedExperienceGained", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("SyncExperienceBarCurrentXpIfIdleAndroid", vrSrc, StringComparison.Ordinal);
+            Assert.Contains("EncounterChoicesToStash", vrSrc, StringComparison.Ordinal);
+            Assert.Contains("ResetStaleInputAndDialogLocksForL1Android", vrSrc, StringComparison.Ordinal);
+        }
     }
 
     private static string StripSingleLineComments(string source)

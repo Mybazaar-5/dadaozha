@@ -59,6 +59,9 @@ internal static partial class CompatAuditPatch
     private static float _lsuLastToggleStorageRealtime = -999f;
     private static float _lsuStorageMovingObservedSince = -1f;
     private static float _lsuIsHidingStorageObservedSince = -1f;
+    private static int _lsuConsecutiveOpenBlockCount;
+    private static float _lsuLastConsecutiveBlockWarnRealtime = -999f;
+    private static int _lsuToggleStorageEnteredFrame = -1;
     private static int _lsuStashCloseSweepSeq;
     private static int _lsuLevelUpWatchdogSeq;
     private static readonly HashSet<string> _lsuGuardLogOnce = new(StringComparer.Ordinal);
@@ -70,6 +73,10 @@ internal static partial class CompatAuditPatch
         _lsuLastToggleStorageRealtime = -999f;
         _lsuStorageMovingObservedSince = -1f;
         _lsuIsHidingStorageObservedSince = -1f;
+        _lsuConsecutiveOpenBlockCount = 0;
+        _lsuLastConsecutiveBlockWarnRealtime = -999f;
+        _lsuToggleStorageEnteredFrame = -1;
+        ClientLifecycleTruth.ResetPendingExperienceStorageBlockClock();
         Interlocked.Increment(ref _lsuStashCloseSweepSeq);
         Interlocked.Increment(ref _lsuLevelUpWatchdogSeq);
         ClearUpperAreaRootFixCaches();
@@ -94,6 +101,7 @@ internal static partial class CompatAuditPatch
                 patcher.TryPatchMethod(
                     tryToggleStorage,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LevelUpStashTryToggleStoragePrefix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LevelUpStashTryToggleStoragePostfix)),
                     optional: true,
                     label: "Compat.LevelUpStash.BoardManager.TryToggleStorage");
             }
@@ -252,13 +260,53 @@ internal static partial class CompatAuditPatch
 
     // ── 防线 1：BoardManager.TryToggleStorage / ToggleStorage / 卡槽防提前归池 ──
 
-    private static bool LevelUpStashTryToggleStoragePrefix(BoardManager __instance)
+    private static void RecordConsecutiveStashOpenBlock(BoardManager bm, string blockReason)
     {
+        _lsuConsecutiveOpenBlockCount++;
+        if (_lsuConsecutiveOpenBlockCount < 2) return;
+
+        float now = Time.unscaledTime;
+        if (now - _lsuLastConsecutiveBlockWarnRealtime < 2.0f) return;
+        _lsuLastConsecutiveBlockWarnRealtime = now;
+
+        bool hasPendingXp = false;
+        try { hasPendingXp = ExperienceBarController.HasPendingExperience(); } catch { }
+        bool allowInteraction = false;
+        try { allowInteraction = bm.AllowInteraction; } catch { }
+        int stashChoicesCount = 0;
+        try
+        {
+            if (_lsuBmEncounterChoicesToStashField?.GetValue(bm) is IList list)
+                stashChoicesCount = list.Count;
+        }
+        catch { }
+
+        ClientLifecycleTruth.TryReadBoardDealSpawnRevealBusy(
+            bm,
+            out bool dealt,
+            out bool spawned,
+            out bool revealing,
+            out bool presLoad);
+
+        string snapshot =
+            $"reason={blockReason} streak={_lsuConsecutiveOpenBlockCount} IsStorageEnabled={Data.IsStorageEnabled} " +
+            $"StorageMoving={bm.StorageMoving} HasPendingXp={hasPendingXp} AllowInteraction={allowInteraction} " +
+            $"IsHiding={bm.IsHidingStorageItems} DialogOpen={bm.DialogOpen} BlockInput={AppState.BlockInput} " +
+            $"ReadOnly={bm.IsReadOnlyInspectionMode} Recap={bm.IsRecapViewOpen} StashChoices={stashChoicesCount} " +
+            $"Dealt={dealt} Spawned={spawned} Rev={revealing} PresLoad={presLoad}";
+        ClientLifecycleTruth.RecordFlightEvent("STASH_OPEN_BLOCKED", snapshot);
+        BazaarLauncherPlugin.Log?.LogWarning($"[LevelUpStashGuard] 连续多次开包未生效/被拦截: {snapshot}");
+    }
+
+    private static bool LevelUpStashTryToggleStoragePrefix(BoardManager __instance, out bool __state)
+    {
+        __state = false;
         try
         {
             if (!IsUnityObjectAlive(__instance)) return false;
 
             bool isOpen = Data.IsStorageOpen;
+            __state = isOpen;
             if (!isOpen)
             {
                 // 仅在玩家试图「打开」背包时拦截离店/经验/升级入场并发窗口，杜绝双动画正面相撞
@@ -268,18 +316,32 @@ internal static partial class CompatAuditPatch
                     LogLevelUpStashGuardOnce(
                         "blockOpen:" + blockReason,
                         $"[LevelUpStashGuard] 已拦截过场/升级入场窗口打开背包 (reason={blockReason})，避免与升级动画并发锁死。");
+                    RecordConsecutiveStashOpenBlock(__instance, blockReason);
                     return false;
                 }
 
+                // BUG-SUR7 对称自愈：无活跃 DisableStashBehaviour 序列时，对称恢复陈旧 IsStorageEnabled=false 与卡滞 StorageMoving=true
+                if (!Data.IsStorageEnabled && !ClientLifecycleTruth.HasActiveDisableStashSequence())
+                {
+                    Data.EnableStorage(enable: true);
+                    ClientLifecycleTruth.TryEnableBoardStorageHighlight(__instance);
+                    RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "ReenableStorageToOpen");
+                    ClientLifecycleTruth.RecordFlightEvent("STASH_OPEN_HEAL", "ReenabledStaleStorageDisabled");
+                    BazaarLauncherPlugin.Log?.LogWarning("[LevelUpStashGuard] 开包放行前检测到无活跃 DisableStashBehaviour 序列但 Data.IsStorageEnabled=false，已对称自愈恢复。");
+                }
+
+                RecoverStuckStorageMovingIfNeeded(__instance);
                 RecoverStuckIsHidingStorageIfNeeded(__instance);
                 SanitizeEncounterChoicesToStash(__instance, allowTimedOutZombieClear: true);
             }
             else
             {
+                _lsuConsecutiveOpenBlockCount = 0;
                 // 背包已打开时必须保证永远能关上：仅清理已销毁项或 >3.5s 真僵尸锁，绝不提前拆毁正常在途 VFX/Timeline 锁
                 if (!Data.IsStorageEnabled)
                 {
                     Data.EnableStorage(enable: true);
+                    ClientLifecycleTruth.TryEnableBoardStorageHighlight(__instance);
                     RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "ReenableStorageToClose");
                 }
 
@@ -295,18 +357,50 @@ internal static partial class CompatAuditPatch
         return true;
     }
 
+    private static void LevelUpStashTryToggleStoragePostfix(BoardManager __instance, bool __state, bool __runOriginal)
+    {
+        try
+        {
+            if (!__runOriginal || !IsUnityObjectAlive(__instance)) return;
+            bool isNowOpen = Data.IsStorageOpen;
+            if (isNowOpen != __state)
+            {
+                _lsuConsecutiveOpenBlockCount = 0;
+                return;
+            }
+            if (!__state)
+            {
+                // 若本次已进入 ToggleStorage，交由 ToggleStoragePostfix 统一计数，避免单次点击连计 2 次
+                if (_lsuToggleStorageEnteredFrame == Time.frameCount)
+                    return;
+                string vanillaReason = !__instance.AllowInteraction
+                    ? "VanillaAllowInteractionFalse"
+                    : (__instance.IsStorageOpeningBlocked()
+                        ? "VanillaStorageOpeningBlocked"
+                        : (AppState.CurrentState is ReplayState
+                            ? "VanillaReplayState"
+                            : "VanillaToggleNoOp"));
+                RecordConsecutiveStashOpenBlock(__instance, vanillaReason);
+            }
+        }
+        catch { }
+    }
+
     private static void LevelUpStashToggleStoragePrefix(BoardManager __instance, out bool __state)
     {
         __state = false;
         try
         {
             if (!IsUnityObjectAlive(__instance)) return;
+            _lsuToggleStorageEnteredFrame = Time.frameCount;
             __state = Data.IsStorageOpen;
 
-            if (__state && !Data.IsStorageEnabled)
+            if (!Data.IsStorageEnabled && (__state || !ClientLifecycleTruth.HasActiveDisableStashSequence()))
             {
                 Data.EnableStorage(enable: true);
+                ClientLifecycleTruth.TryEnableBoardStorageHighlight(__instance);
             }
+            RecoverStuckStorageMovingIfNeeded(__instance);
             RecoverStuckIsHidingStorageIfNeeded(__instance);
             SanitizeEncounterChoicesToStash(__instance, allowTimedOutZombieClear: true);
         }
@@ -326,12 +420,17 @@ internal static partial class CompatAuditPatch
             bool isNowOpen = Data.IsStorageOpen;
             if (isNowOpen != __state)
             {
+                _lsuConsecutiveOpenBlockCount = 0;
                 _lsuLastToggleStorageRealtime = Time.unscaledTime;
                 if (isNowOpen)
                 {
                     // 重新开包时取消此前关包预约的稳态恢复检查
                     Interlocked.Increment(ref _lsuStashCloseSweepSeq);
                 }
+            }
+            else if (!__state)
+            {
+                RecordConsecutiveStashOpenBlock(__instance, "VanillaToggleStorageEarlyReturn");
             }
 
             // __state == true && !isNowOpen 表示本次已由开包切回关包：预约分阶段稳态兜底检查
@@ -519,10 +618,17 @@ internal static partial class CompatAuditPatch
         }
         try
         {
-            if (ExperienceBarController.HasPendingExperience())
+            if (ClientLifecycleTruth.EvaluatePendingExperienceStorageBlock(
+                Time.unscaledTime,
+                "LevelUpStashGuard.ShouldBlockOpeningStorageNow",
+                out bool xpHealed))
             {
                 reason = "PendingExperience";
                 return true;
+            }
+            if (xpHealed)
+            {
+                RecordCompatHackHit("Bug9-Stash", ref _levelUpStashGuardRecoveredCount, "HealedStalePendingExperienceOnOpen");
             }
         }
         catch { }
@@ -1186,6 +1292,9 @@ internal static partial class CompatAuditPatch
             {
                 PurgeZombieSequenceNodes(sp, includeAllNonPersistent: true, reason: "Data.Reset");
             }
+
+            // 5. BUG-SUR7：切局/重连重置后同步对齐残留 ExperienceBarController.s_currentXP，防止脏静态经验跨局锁包
+            ClientLifecycleTruth.TrySyncStaleExperienceBarIfIdle("Data.Reset", forceUpdateUi: false);
         }
         catch (Exception ex)
         {
@@ -1225,6 +1334,8 @@ internal static partial class CompatAuditPatch
             RecordCompatHackHit("Bug9-Seq", ref _levelUpStashGuardRecoveredCount, $"PurgedSeqNodes({reason}):{purged}");
             BazaarLauncherPlugin.Log?.LogInfo($"[LevelUpStashGuard] 已清理 {purged} 个残留视觉序列节点 ({reason})。");
         }
+        // BUG-SUR7：清理序列节点尾部顺手对齐陈旧经验条，避免移走 _experienceDataModel 后遗留脏 s_currentXP 永久锁包
+        ClientLifecycleTruth.TrySyncStaleExperienceBarIfIdle("PurgeZombieSequenceNodes:" + reason, forceUpdateUi: false);
         return purged;
     }
 
@@ -1239,6 +1350,7 @@ internal static partial class CompatAuditPatch
             nodes.Remove(model);
         }
         ResetNodeSequenceModelSafe(model);
+        ClientLifecycleTruth.TrySyncStaleExperienceBarIfIdle("PurgeSingleZombieModel:" + model.name, forceUpdateUi: false);
     }
 
     // ── 防线 3：LevelUpVisualController 入场防叠与重连稳态看门狗 ─────────────

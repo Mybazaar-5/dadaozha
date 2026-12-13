@@ -693,15 +693,11 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
 
         string safeWireId = pool.ResolveSafeWireTemplateId(coreTpl.Id);
         if (!Guid.TryParse(safeWireId, out var wireGuid) || wireGuid == Guid.Empty)
-        {
-            var fallback = isSkill ? pool.AllSkills.FirstOrDefault() : pool.AllItems.FirstOrDefault();
-            if (fallback == null || !Guid.TryParse(pool.ResolveSafeWireTemplateId(fallback.Id), out wireGuid))
-                return (false, "无法为该卡牌解析合法的客户端视觉载体模板", null, false);
-        }
+            wireGuid = StandaloneCardIdentity.ResolveWireGuid(coreTpl.Id);
+        if (wireGuid == Guid.Empty)
+            return (false, "无法为该卡牌解析合法的协议模板 GUID", null, false);
 
-        string? customCardId = !string.Equals(coreTpl.Id, wireGuid.ToString(), StringComparison.OrdinalIgnoreCase)
-            ? coreTpl.Id
-            : null;
+        string? customCardId = RunState.ResolveCustomCardId(coreTpl.Id, wireGuid, pool.Get(coreTpl.Id));
         if (customCardId != null)
             run.VisualBindingsRevision++;
 

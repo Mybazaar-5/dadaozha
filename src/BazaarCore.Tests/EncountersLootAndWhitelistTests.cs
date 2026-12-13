@@ -89,6 +89,13 @@ public sealed class EncountersLootAndWhitelistTests
         foreach (var item in invalidArr.EnumerateArray())
         {
             string id = item.GetProperty("id").GetString()!;
+            if (string.Equals(id, StandaloneCardIdentity.FarmFreshIngredientsCardId, StringComparison.OrdinalIgnoreCase))
+            {
+                // 零借壳动态 GameData.db 已原位修复 Farm Fresh Ingredients 的 ArtKey，由 CardPool 显式放行
+                Assert.True(pool.IsAssetValid(id), $"动态库已原位修复 ArtKey 的卡牌 {id} 应通过 IsAssetValid");
+                Assert.NotNull(pool.GetIfAssetValid(id));
+                continue;
+            }
             Assert.False(pool.IsAssetValid(id), $"缺失资产卡牌 {id} 不应通过 IsAssetValid");
             Assert.Null(pool.GetIfAssetValid(id));
         }

@@ -30,8 +30,6 @@ namespace BazaarCore.Tests;
 [Collection("GlobalStaticState")]
 public sealed class Wave3A_WorkshopBackendAndApiTests
 {
-    private const string KukriTemplateId = "03b1fd16-6b0d-4847-a76f-6c586f7c5958";
-
     private sealed class TestHost : IAsyncDisposable
     {
         public required WebApplication App { get; init; }
@@ -208,7 +206,6 @@ public sealed class Wave3A_WorkshopBackendAndApiTests
             StartingTier = "Bronze",
             Heroes = ["Vanessa"],
             Tags = ["Weapon"],
-            BaseVisualTemplateId = KukriTemplateId,
             CustomArtFile = artFile,
             Tiers = new Dictionary<string, TierData>(StringComparer.OrdinalIgnoreCase)
             {

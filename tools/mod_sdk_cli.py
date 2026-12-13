@@ -52,6 +52,46 @@ VALID_SCOPES = {"singleplayer-only", "multiplayer-safe", "cosmetic-only"}
 VALID_SIZES = {"Small", "Medium", "Large"}
 VALID_TIERS = {"Bronze", "Silver", "Gold", "Diamond", "Legendary"}
 VALID_TYPES = {"Item", "Skill", "EventEncounter", "EncounterStep", "PedestalEncounter", "CombatEncounter"}
+MOD_CARD_NAMESPACE = uuid.UUID("7b4f9c2e-5a18-4d63-9e41-2c8a6f0d3b17")
+MOD_MONSTER_NAMESPACE = uuid.UUID("c9e31a4b-82d7-4f09-b635-1e9d4a7c8204")
+CLEAN_ART_KEY_REGISTRY: dict[tuple[str, str], str] = {
+    ("Item", "Small"): "4ca24aaaf591fe446bcba246283df21a",
+    ("Item", "Medium"): "e575a64aeb919d0458f65eddb0c037d1",
+    ("Item", "Large"): "bc367b69b0f8ecc4abaeecab222c0dca",
+    ("Skill", "*"): "Icon_Skill_MasterSalesman.png",
+    ("EncounterStep", "*"): "Reward_Exit_D.png",
+    ("EventEncounter", "*"): "5e80041cb79c59a429ca4a5ffd1417cc",
+    ("CombatEncounter", "*"): "53c94281c294c9843aa1763fc31467ea",
+    ("PedestalEncounter", "*"): "a2fbd3bf083edcc42a93d8160c7e83c1",
+}
+
+
+def resolve_standalone_wire_guid(logical_id: str) -> str:
+    """与 BazaarCore.Models.StandaloneCardIdentity.ResolveWireGuidString 对齐的确定性独立 UUIDv5 派生。"""
+    s = (logical_id or "").strip()
+    if not s:
+        return ""
+    try:
+        u = uuid.UUID(s)
+        if u.int != 0:
+            return str(u).lower()
+        return ""
+    except ValueError:
+        pass
+    return str(uuid.uuid5(MOD_CARD_NAMESPACE, s.lower())).lower()
+
+
+def resolve_neutral_art_key(card_type: str, card_size: str) -> str | None:
+    """校验 (Type, Size) 能否匹配 CleanArtKeyRegistry 的 8 组纯净中性骨架 ArtKey。"""
+    t_norm = next((vt for vt in VALID_TYPES if vt.lower() == (card_type or "").strip().lower()), None)
+    if not t_norm:
+        return None
+    if t_norm == "Item":
+        s_norm = next((vs for vs in VALID_SIZES if vs.lower() == (card_size or "").strip().lower()), None)
+        if not s_norm:
+            return None
+        return CLEAN_ART_KEY_REGISTRY.get(("Item", s_norm))
+    return CLEAN_ART_KEY_REGISTRY.get((t_norm, "*"))
 FORBIDDEN_LEGACY_FIELDS = {"effects", "costGold", "rewardGold", "rewardXp", "chainEvent", "grantCards"}
 FORBIDDEN_ZIP_EXTS = {
     ".dll", ".exe", ".bat", ".cmd", ".ps1", ".sh", ".vbs", ".js", ".mjs", ".cjs", ".cs", ".so", ".dylib", ".msi", ".com", ".scr"
@@ -84,6 +124,7 @@ ALLOWED_MECHANIC_PARAM_TYPES = {
 ALLOWED_MECHANIC_TARGET_MODES = {
     "Self", "HookTarget", "HookSource", "AllAllies", "OtherAllies", "AllEnemies",
     "Adjacent", "Left", "Right", "LeftMostAlly", "RightMostAlly", "RandomAllies", "RandomEnemies",
+    "LongestCooldownAlly",
 }
 ALLOWED_MECHANIC_STATUSES = {
     "Shield", "Burn", "Poison", "Heal", "Regen", "Haste", "Slow", "Freeze", "Charge",
@@ -512,7 +553,7 @@ def cmd_clone_card(args: argparse.Namespace) -> int:
 
     cid = matched["Id"]
     if whitelist and cid.lower() not in whitelist:
-        print(f"[错误] 原版卡 '{cid}' 不在 valid_card_ids.json 白名单中，严禁作为视觉载体！", file=sys.stderr)
+        print(f"[错误] 原版卡 '{cid}' 不在 valid_card_ids.json 白名单中，无法作为克隆或原位补丁模板！", file=sys.stderr)
         return 2
 
     mod_id = args.mod.strip().lower()
@@ -577,7 +618,6 @@ def cmd_clone_card(args: argparse.Namespace) -> int:
 
     cloned_card: dict[str, Any] = {
         "customId": custom_id,
-        "baseVisualTemplateId": cid,
         "type": matched.get("Type") or "Item",
         "size": matched.get("Size") or "Medium",
         "startingTier": matched.get("StartingTier") or "Bronze",
@@ -587,7 +627,7 @@ def cmd_clone_card(args: argparse.Namespace) -> int:
         "hiddenTags": matched.get("HiddenTags") or [],
         "titleZh": f"{sm['titleZh']}（改）",
         "titleEn": f"{sm['titleEn']} Custom",
-        "descZh": f"基于原版「{sm['titleZh']}」克隆改造的自定义卡牌。",
+        "descZh": f"基于原版「{sm['titleZh']}」克隆改造的零借壳独立自定义卡牌。",
         "descEn": desc_en or None,
         "activeTooltipsZh": active_tips,
         "passiveTooltipsZh": passive_tips,
@@ -605,7 +645,8 @@ def cmd_clone_card(args: argparse.Namespace) -> int:
     doc["cards"] = [c for c in doc.get("cards", []) if c.get("customId", "").lower() != custom_id.lower()]
     doc["cards"].append(cloned_card)
     write_json_file(card_file, doc)
-    print(f"✅ 已克隆原版白名单卡 {cid} ({sm['titleEn']}) → {custom_id}（保留 Enchantments/Quests），写入 {card_file}")
+    wire_guid = resolve_standalone_wire_guid(custom_id)
+    print(f"✅ 已克隆原版白名单卡 {cid} ({sm['titleEn']}) → 零借壳独立卡 {custom_id} (UUIDv5={wire_guid}，保留 Enchantments/Quests)，写入 {card_file}")
     return 0
 
 
@@ -733,6 +774,7 @@ def run_python_static_8_gates(mod_dir: Path, data_root: Path | None) -> tuple[in
                 record_art_ref(str(st.get("customId") or ""), st.get("customArtFile"))
                 record_art_ref(str(st.get("customId") or ""), st.get("customBgArtFile"))
 
+    standalone_guids: dict[str, str] = {}
     for obj in all_card_objs:
         cid = str(obj.get("customId") or "").strip()
         check_legacy(obj, cid)
@@ -745,23 +787,61 @@ def run_python_static_8_gates(mod_dir: Path, data_root: Path | None) -> tuple[in
             add_issue(2, "Error", "DUPLICATE_CARD_ID", f"ID '{cid}' 冲突。", cid)
         local_ids.add(cid.lower())
 
-        # Gate 3: 白名单 + 同 Type + Item 同 Size
+        # Gate 3: 零借壳原生独立身份校验（废除 baseVisualTemplateId 借壳强制要求）
         bvid = str(obj.get("baseVisualTemplateId") or "").strip()
-        if not bvid:
-            add_issue(3, "Error", "MISSING_BASE_VISUAL_ID", f"'{cid}' 缺少 baseVisualTemplateId。", cid)
+        if bvid:
+            add_issue(
+                3, "Info", "DEPRECATED_BASE_VISUAL_ID",
+                f"'{cid}' 仍包含已废弃字段 baseVisualTemplateId='{bvid}'（零借壳架构已自动忽略并生成独立 UUIDv5，建议移除该字段）。",
+                cid, "请删除 baseVisualTemplateId 字段；引擎已自动按 customId 合成原生独立 TCard。",
+            )
+
+        ctype = str(obj.get("type") or "").strip()
+        csize = str(obj.get("size") or "").strip()
+        if ctype not in VALID_TYPES:
+            add_issue(
+                3, "Error", "INVALID_CARD_TYPE",
+                f"'{cid}' 的 type='{ctype}' 非法（允许：{', '.join(sorted(VALID_TYPES))}）。",
+                cid, "请指定合法卡牌类型（Item / Skill / EventEncounter / EncounterStep / CombatEncounter / PedestalEncounter）。",
+            )
         else:
-            if whitelist and bvid.lower() not in whitelist:
-                add_issue(3, "Error", "BASE_VISUAL_NOT_IN_WHITELIST", f"'{cid}' 载体 '{bvid}' 不在 valid_card_ids.json 白名单中。", cid)
-            btpl = base_cards.get(bvid.lower())
-            if base_cards and not btpl:
-                add_issue(3, "Error", "BASE_VISUAL_NOT_FOUND", f"'{cid}' 载体 '{bvid}' 在 GameData.db 中不存在。", cid)
-            elif btpl:
-                if btpl.get("Type") != obj.get("type"):
-                    add_issue(3, "Error", "BASE_VISUAL_TYPE_MISMATCH",
-                              f"'{cid}' (Type={obj.get('type')}) 与载体 Type={btpl.get('Type')} 不一致。", cid)
-                if obj.get("type") == "Item" and str(btpl.get("Size")).lower() != str(obj.get("size")).lower():
-                    add_issue(3, "Error", "BASE_VISUAL_SIZE_MISMATCH",
-                              f"'{cid}' (Size={obj.get('size')}) 与载体 Size={btpl.get('Size')} 不一致。", cid)
+            if ctype == "Item" and csize not in VALID_SIZES:
+                add_issue(
+                    3, "Error", "INVALID_CARD_SIZE",
+                    f"物品 '{cid}' 缺少合法 size（当前='{csize}'，允许：Small / Medium / Large）。",
+                    cid, "Item 类型必须显式声明 Small / Medium / Large。",
+                )
+            elif csize and csize not in VALID_SIZES:
+                add_issue(
+                    3, "Error", "INVALID_CARD_SIZE",
+                    f"'{cid}' 的 size='{csize}' 非法（允许：Small / Medium / Large）。",
+                    cid,
+                )
+            elif resolve_neutral_art_key(ctype, csize or "Medium") is None:
+                add_issue(
+                    3, "Error", "UNSUPPORTED_NEUTRAL_ART_KEY",
+                    f"'{cid}' (Type={ctype}, Size={csize}) 无法匹配纯净中性骨架 ArtKey。",
+                    cid,
+                )
+
+        wire_guid = resolve_standalone_wire_guid(cid)
+        if not wire_guid:
+            add_issue(3, "Error", "INVALID_STANDALONE_GUID", f"'{cid}' 无法派生合法独立 UUIDv5。", cid)
+        else:
+            if base_cards and wire_guid in base_cards:
+                add_issue(
+                    3, "Error", "STANDALONE_GUID_COLLISION",
+                    f"'{cid}' 派生的独立 UUIDv5 ({wire_guid}) 与原版 GameData.db 卡牌冲突。",
+                    cid,
+                )
+            prev_cid = standalone_guids.get(wire_guid)
+            if prev_cid and prev_cid.lower() != cid.lower():
+                add_issue(
+                    3, "Error", "DUPLICATE_STANDALONE_GUID",
+                    f"'{cid}' 与 '{prev_cid}' 派生出相同独立 UUIDv5 ({wire_guid})。",
+                    cid,
+                )
+            standalone_guids[wire_guid] = cid
 
     for p in patches:
         tid = str(p.get("targetTemplateId") or "").strip()
@@ -1103,9 +1183,32 @@ def run_python_static_8_gates(mod_dir: Path, data_root: Path | None) -> tuple[in
     # Gate 7: 中文与占位符括号检查
     for c in all_card_objs:
         cid = str(c.get("customId") or "")
+        ctype = str(c.get("type") or "Item")
         title = c.get("titleZh") or c.get("nameZh") or ""
         if not str(title).strip():
             add_issue(7, "Error", "MISSING_ZH_TITLE", f"'{cid}' 缺少中文标题 titleZh。", cid)
+        act_tips = [x for x in (c.get("activeTooltipsZh") or []) if isinstance(x, str) and x.strip()]
+        pas_tips = [x for x in (c.get("passiveTooltipsZh") or []) if isinstance(x, str) and x.strip()]
+        desc_zh = str(c.get("descZh") or c.get("descriptionZh") or "").strip()
+        if ctype in ("Item", "Skill"):
+            if not act_tips and not pas_tips and not desc_zh:
+                add_issue(
+                    7,
+                    "Error",
+                    "MISSING_CARD_TOOLTIPS",
+                    f"'{cid}' ({ctype}) 缺少词条文本（activeTooltipsZh / passiveTooltipsZh / descZh 均为空），悬停面板将空白。",
+                    cid,
+                    fix_hint="请至少填写 activeTooltipsZh 或 passiveTooltipsZh（支持与 descZh 同写）。",
+                )
+            elif not act_tips and not pas_tips and desc_zh:
+                add_issue(
+                    7,
+                    "Info",
+                    "TOOLTIPS_FALLBACK_FROM_DESC",
+                    f"'{cid}' ({ctype}) 仅填写了 descZh 未显式声明 activeTooltipsZh/passiveTooltipsZh（引擎将自动回退为 1 条 Passive 词条，建议显式声明）。",
+                    cid,
+                    fix_hint="推荐补充 passiveTooltipsZh 或 activeTooltipsZh 以获得更精确的主/被动分段展示。",
+                )
         for tip in list(c.get("activeTooltipsZh") or []) + list(c.get("passiveTooltipsZh") or []):
             if isinstance(tip, str) and tip.count("{") != tip.count("}"):
                 add_issue(7, "Error", "BROKEN_PLACEHOLDER_SYNTAX", f"'{cid}' 提示文本花括号未闭合：{tip}", cid)
@@ -1164,7 +1267,7 @@ def run_python_static_8_gates(mod_dir: Path, data_root: Path | None) -> tuple[in
     names = {
         1: ("schema_structure", "闸门 1：Schema 结构、废字段与五阶绑定完整性"),
         2: ("id_namespace_and_deps", "闸门 2：ID 全局命名空间防撞与依赖"),
-        3: ("visual_whitelist_and_size", "闸门 3：白名单视觉载体与同 Type/Size 防白块穿模"),
+        3: ("zero_shell_standalone_identity", "闸门 3：零借壳原生独立身份（UUIDv5 / Type / Size）与废弃字段核验"),
         4: ("rule_type_whitelist", "闸门 4：规则树与开放沙盒机制静态白名单"),
         5: ("numeric_and_loop_safety", "闸门 5：冷却毫秒 / 数值上界 / 光环倍率与防死循环"),
         6: ("encounter_dag_integrity", "闸门 6：奇遇事件链三色 DFS 防环与调度/软锁检查"),

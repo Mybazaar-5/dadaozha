@@ -80,8 +80,10 @@ public sealed class CardPool
         public CombatRewardData? RewardVictory { get; init; }
         public CombatRewardData? RewardDefeat { get; init; }
 
-        // ── Mod 自定义卡牌安全视觉载体元数据 ──────────────────────────────────
-        /// <summary>若本模板来自自定义 Mod，指向客户端白名单内同 Type+同 Size 的合法原版视觉载体 GUID。</summary>
+        // ── Mod 自定义卡牌独立原生身份元数据（零借壳）──────────────────────────
+        /// <summary>若本模板来自自定义 Mod，为其确定性独立 RFC 4122 UUIDv5 协议模板 ID（官方原生卡与原位 Patch 为 null）。</summary>
+        public string? StandaloneTemplateId { get; init; }
+        /// <summary>向后兼容保留字段：零借壳架构下不再指向任何原版底壳，自定义卡上仅镜像其独立 UUIDv5。</summary>
         public string? BaseVisualTemplateId { get; init; }
         /// <summary>所属 Mod ID（官方原生卡为 null）。</summary>
         public string? ModId { get; init; }
@@ -101,8 +103,12 @@ public sealed class CardPool
         public bool IsUniversalCustomSkill { get; init; }
         /// <summary>W2-A 核心模板显式标注的自定义 Mod 卡标记。</summary>
         public bool CoreIsCustomModCard { get; init; }
-        /// <summary>是否为 Mod 自定义卡（P0-25：排除原位 Patch 卡，优先遵循 core.IsCustomModCard 或借壳 BaseVisualTemplateId）。</summary>
-        public bool IsCustomModCard => !IsPatchOverride && (CoreIsCustomModCard || !string.IsNullOrWhiteSpace(BaseVisualTemplateId));
+        /// <summary>是否为 Mod 自定义卡（排除原位 Patch 卡，优先遵循 core.IsCustomModCard 或独立自定义身份）。</summary>
+        public bool IsCustomModCard => !IsPatchOverride && (
+            CoreIsCustomModCard
+            || !string.IsNullOrWhiteSpace(StandaloneTemplateId)
+            || !string.IsNullOrWhiteSpace(BaseVisualTemplateId)
+            || (!string.IsNullOrWhiteSpace(Id) && !Guid.TryParse(Id, out _)));
     }
 
     public const string TravelAgentEncounterId = "002d8f6d-0e36-4921-89ed-3f0f28682d7b";
@@ -214,17 +220,6 @@ public sealed class CardPool
             "Frozen Tomb",
         };
 
-    /// <summary>
-    /// V13.1 问题 #6：内置白名单缺失官方子卡的安全同事件视觉载体回退表：
-    /// 服务端完整执行原卡规则与中文标题，下发客户端时借用同事件合法白名单 EncounterStep 视觉载体以实现 0 白块 0 崩溃。
-    /// </summary>
-    public static readonly IReadOnlyDictionary<string, string> BuiltinVisualFallbackMap =
-        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            // [Finn's Big Bite] Farm Fresh Ingredients -> 复用 [Finn's Big Bite] Compare Big Bites 合法视觉载体
-            ["4101c951-4439-4593-89c1-a01046ebbf8e"] = "68d8323d-acef-41fa-90ea-1771e5935b66",
-        };
-
     /// <summary>官方 Expedition 门票模板 ID -> 对应 Expedition 房间遭遇模板 ID 映射表。</summary>
     public static readonly IReadOnlyDictionary<string, string> ExpeditionTicketToRoomMap =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -247,10 +242,11 @@ public sealed class CardPool
         public required List<CardTemplate> All { get; init; }
         public required Dictionary<string, CardTemplate> ById { get; init; }
         public required Dictionary<string, List<CardTemplate>> ByType { get; init; }
-        public required Dictionary<string, string> CustomToBaseVisualId { get; init; }
+        public required Dictionary<string, string> CustomToStandaloneGuid { get; init; }
         public required int AssetValidCount { get; init; }
         public ILocalizationStore? Localization { get; init; }
         public HashSet<string> ReferencedCardIds { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        public IReadOnlySet<string>? EffectiveValidAssetIdsCache { get; set; }
         public GuidOnlyHourlyEncounterCatalog? GuidOnlyCatalog { get; set; }
         public ConcurrentDictionary<string, List<CardTemplate>> HourlyEncountersCache { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, List<CardTemplate>> HeroTakeoverCache { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -266,7 +262,7 @@ public sealed class CardPool
         All = new List<CardTemplate>(),
         ById = new Dictionary<string, CardTemplate>(StringComparer.OrdinalIgnoreCase),
         ByType = new Dictionary<string, List<CardTemplate>>(StringComparer.OrdinalIgnoreCase),
-        CustomToBaseVisualId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+        CustomToStandaloneGuid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
         AssetValidCount = 0,
     };
 
@@ -416,15 +412,24 @@ public sealed class CardPool
         var all = new List<CardTemplate>(activeRepo.CardsById.Count);
         var byId = new Dictionary<string, CardTemplate>(activeRepo.CardsById.Count, StringComparer.OrdinalIgnoreCase);
         var byType = new Dictionary<string, List<CardTemplate>>(StringComparer.OrdinalIgnoreCase);
-        var customMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var customStandaloneMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         if (visualBindings != null)
         {
             foreach (var (cid, b) in visualBindings)
             {
-                // P0-25：原位 Patch 覆盖卡绝不写入借壳映射表 CustomToBaseVisualId
-                if (!b.IsPatchOverride && !string.IsNullOrWhiteSpace(cid) && !string.IsNullOrWhiteSpace(b.BaseVisualTemplateId))
-                    customMap[cid] = b.BaseVisualTemplateId;
+                // 零借壳：原位 Patch 与英雄立绘覆写绝不写入独立自定义卡映射；所有自定义卡一律映射到自身独立 UUIDv5
+                if (b == null || b.IsPatchOverride || string.IsNullOrWhiteSpace(cid))
+                    continue;
+                if (string.Equals(b.VisualTarget, "HeroPortrait", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string wireId = !string.IsNullOrWhiteSpace(b.StandaloneTemplateId)
+                    && Guid.TryParse(b.StandaloneTemplateId, out var sg)
+                    && sg != Guid.Empty
+                    ? sg.ToString("D")
+                    : StandaloneCardIdentity.ResolveWireGuidString(cid);
+                if (!string.IsNullOrWhiteSpace(wireId))
+                    customStandaloneMap[cid] = wireId;
             }
         }
 
@@ -444,9 +449,16 @@ public sealed class CardPool
             }
             list.Add(mapped);
 
+            if (mapped.IsCustomModCard && !string.IsNullOrWhiteSpace(mapped.StandaloneTemplateId))
+            {
+                customStandaloneMap[mapped.Id] = mapped.StandaloneTemplateId;
+            }
+
             if (!WhitelistEnabled
                 || _validCardIds.Contains(mapped.Id)
-                || (!string.IsNullOrWhiteSpace(mapped.BaseVisualTemplateId) && _validCardIds.Contains(mapped.BaseVisualTemplateId)))
+                || string.Equals(mapped.Id, StandaloneCardIdentity.FarmFreshIngredientsCardId, StringComparison.OrdinalIgnoreCase)
+                || mapped.IsCustomModCard
+                || (Guid.TryParse(mapped.Id, out var parsedCardGuid) && StandaloneCardIdentity.IsRfc4122UuidV5(parsedCardGuid)))
             {
                 validCount++;
             }
@@ -475,7 +487,7 @@ public sealed class CardPool
             All = all,
             ById = byId,
             ByType = byType,
-            CustomToBaseVisualId = customMap,
+            CustomToStandaloneGuid = customStandaloneMap,
             AssetValidCount = validCount,
             Localization = activeRepo.Localization,
             ReferencedCardIds = referencedIds,
@@ -498,49 +510,50 @@ public sealed class CardPool
         IReadOnlyDictionary<string, CustomCardVisualBinding>? visualBindings)
         => ReferenceEquals(_lastAppliedRepo, repo) && ReferenceEquals(_lastAppliedVisualBindings, visualBindings);
 
-    /// <summary>解析自定义卡、内置系统海克斯卡（sys_hextech:*）或内置缺失白名单官方子卡对应的合法原版视觉载体 GUID；若本身即为原版 GUID 则原样返回。</summary>
+    /// <summary>
+    /// 零借壳协议模板 ID 解析：
+    /// 系统海克斯（sys_hextech:*）与全部 Mod 自定义逻辑 ID 均确定性解析为各自独立的 RFC 4122 UUIDv5；
+    /// 原版卡与原位 Patch 卡（含动态库原位修复 ArtKey 的 Farm Fresh Ingredients 4101c951）原样返回自身 GUID，绝不再映射成任何其他原版卡。
+    /// </summary>
     public string ResolveSafeWireTemplateId(string? templateId)
     {
         if (string.IsNullOrWhiteSpace(templateId)) return string.Empty;
-        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(templateId, out var hexId) &&
-            HextechAugmentCatalog.TryGet(hexId) is { } hexMeta &&
-            !string.IsNullOrWhiteSpace(hexMeta.BaseVisualTemplateId))
-        {
-            return hexMeta.BaseVisualTemplateId;
-        }
+        string trimmed = templateId.Trim();
         var snap = _snap;
-        if (snap.CustomToBaseVisualId.TryGetValue(templateId, out var baseId) && !string.IsNullOrWhiteSpace(baseId))
-            return baseId;
-        if (snap.ById.TryGetValue(templateId, out var tpl) && !tpl.IsPatchOverride && !string.IsNullOrWhiteSpace(tpl.BaseVisualTemplateId))
-            return tpl.BaseVisualTemplateId!;
-        if (WhitelistEnabled && !_validCardIds.Contains(templateId) &&
-            BuiltinVisualFallbackMap.TryGetValue(templateId, out var builtinFallback) &&
-            _validCardIds.Contains(builtinFallback))
-        {
-            return builtinFallback;
-        }
-        return templateId;
+        if (snap.CustomToStandaloneGuid.TryGetValue(trimmed, out var standaloneId) && !string.IsNullOrWhiteSpace(standaloneId))
+            return standaloneId;
+        if (snap.ById.TryGetValue(trimmed, out var tpl) && !tpl.IsPatchOverride && !string.IsNullOrWhiteSpace(tpl.StandaloneTemplateId))
+            return tpl.StandaloneTemplateId!;
+        return StandaloneCardIdentity.ResolveWireGuidString(trimmed);
     }
 
-    /// <summary>构建包含当前白名单、内置视觉回退子卡与全部已启用 Mod 自定义卡 ID 的合并有效资产集（供 SpawnQueryEngine 放行）。</summary>
+    /// <summary>构建包含当前原版白名单、动态库原位修复卡（4101c951）、系统海克斯与全部已启用独立自定义卡（逻辑 ID 与独立 UUIDv5）的合并有效资产集（供 SpawnQueryEngine 放行）。</summary>
     public IReadOnlySet<string>? GetEffectiveValidAssetIds()
     {
         if (!WhitelistEnabled) return null;
         var snap = _snap;
-        if (snap.CustomToBaseVisualId.Count == 0 && BuiltinVisualFallbackMap.Count == 0)
-            return _validCardIds;
+        var cached = snap.EffectiveValidAssetIdsCache;
+        if (cached != null)
+            return cached;
 
-        var merged = new HashSet<string>(_validCardIds, StringComparer.OrdinalIgnoreCase);
-        foreach (var (customId, baseId) in snap.CustomToBaseVisualId)
+        var merged = new HashSet<string>(_validCardIds, StringComparer.OrdinalIgnoreCase)
         {
-            if (_validCardIds.Contains(baseId))
-                merged.Add(customId);
-        }
-        foreach (var (missingId, fallbackId) in BuiltinVisualFallbackMap)
+            StandaloneCardIdentity.FarmFreshIngredientsCardId
+        };
+        foreach (var (customId, standaloneGuid) in snap.CustomToStandaloneGuid)
         {
-            if (_validCardIds.Contains(fallbackId))
-                merged.Add(missingId);
+            merged.Add(customId);
+            if (!string.IsNullOrWhiteSpace(standaloneGuid))
+                merged.Add(standaloneGuid);
         }
+        foreach (var aug in HextechAugmentCatalog.All)
+        {
+            merged.Add(aug.VisualBindingId);
+            string hexWire = StandaloneCardIdentity.ResolveWireGuidString(aug.VisualBindingId);
+            if (!string.IsNullOrWhiteSpace(hexWire))
+                merged.Add(hexWire);
+        }
+        snap.EffectiveValidAssetIdsCache = merged;
         return merged;
     }
 
@@ -581,7 +594,15 @@ public sealed class CardPool
 
         // D3-P1-01 & P0-25：对自定义新卡（排除原位 Patch）按 StartingTier -> Diamond 向高阶补齐缺省属性快照，防止中后期商店被 TierAttributes.ContainsKey 误吞
         bool isPatchOverride = binding?.IsPatchOverride ?? false;
-        bool isCustomCard = !isPatchOverride && (core.IsCustomModCard || !string.IsNullOrWhiteSpace(binding?.BaseVisualTemplateId));
+        bool isCustomCard = !isPatchOverride && (
+            core.IsCustomModCard
+            || (!string.IsNullOrWhiteSpace(core.Id) && !Guid.TryParse(core.Id, out _))
+            || (binding != null && !binding.IsPatchOverride && !string.Equals(binding.VisualTarget, "HeroPortrait", StringComparison.OrdinalIgnoreCase)));
+        string? standaloneTemplateId = isCustomCard
+            ? StandaloneCardIdentity.ResolveWireGuidString(core.Id)
+            : null;
+        if (string.IsNullOrWhiteSpace(standaloneTemplateId))
+            standaloneTemplateId = null;
         if (isCustomCard && tiers.Count > 0)
         {
             string[] standardProgression = ["Bronze", "Silver", "Gold", "Diamond"];
@@ -653,7 +674,8 @@ public sealed class CardPool
             RewardDefeatXp = core.RewardDefeat?.ExperienceReward ?? 0,
             RewardVictory = core.RewardVictory,
             RewardDefeat = core.RewardDefeat,
-            BaseVisualTemplateId = binding?.BaseVisualTemplateId,
+            StandaloneTemplateId = standaloneTemplateId,
+            BaseVisualTemplateId = standaloneTemplateId,
             ModId = binding?.ModId ?? core.CustomModOrigin ?? (core.Version?.StartsWith("mod:", StringComparison.OrdinalIgnoreCase) == true ? core.Version[4..] : null),
             ModSpawnWeight = core.ModSpawnWeight,
             ModMinDay = core.ModMinDay,
@@ -754,7 +776,9 @@ public sealed class CardPool
                 byType[t.Type] = list;
             }
             list.Add(t);
-            if (!pool.WhitelistEnabled || pool._validCardIds.Contains(t.Id))
+            if (!pool.WhitelistEnabled
+                || pool._validCardIds.Contains(t.Id)
+                || string.Equals(t.Id, StandaloneCardIdentity.FarmFreshIngredientsCardId, StringComparison.OrdinalIgnoreCase))
                 validCount++;
         }
 
@@ -780,7 +804,7 @@ public sealed class CardPool
             All = all,
             ById = byId,
             ByType = byType,
-            CustomToBaseVisualId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            CustomToStandaloneGuid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
             AssetValidCount = validCount,
             ReferencedCardIds = referencedIds,
         };
@@ -853,17 +877,30 @@ public sealed class CardPool
         return candidates.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
     }
 
-    /// <summary>判断卡牌 ID 是否具备客户端 Addressables 本地资产（Mod 自定义卡校验其视觉载体是否位于白名单；内置回退子卡仅通过 GetEffectiveValidAssetIds/ResolveSafeWireTemplateId 处理以保持原生白名单纯净）。</summary>
+    /// <summary>
+    /// 判断卡牌 ID 是否具备客户端合法渲染资产：
+    /// 原版白名单卡、动态库原位修复 ArtKey 的官方卡（4101c951）、系统海克斯与全部独立原生自定义卡（逻辑 ID 与 RFC 4122 UUIDv5）均直接放行。
+    /// </summary>
     public bool IsAssetValid(string? id)
     {
         if (string.IsNullOrWhiteSpace(id)) return false;
         if (!WhitelistEnabled) return true;
-        if (_validCardIds.Contains(id)) return true;
-        var snap = _snap;
-        if (snap.CustomToBaseVisualId.TryGetValue(id, out var baseId) && _validCardIds.Contains(baseId))
+        string trimmed = id.Trim();
+        if (_validCardIds.Contains(trimmed)) return true;
+        if (string.Equals(trimmed, StandaloneCardIdentity.FarmFreshIngredientsCardId, StringComparison.OrdinalIgnoreCase))
             return true;
-        if (snap.ById.TryGetValue(id, out var tpl) && !string.IsNullOrWhiteSpace(tpl.BaseVisualTemplateId))
-            return _validCardIds.Contains(tpl.BaseVisualTemplateId);
+        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(trimmed, out var hexId)
+            && HextechAugmentCatalog.TryGet(hexId) != null)
+        {
+            return true;
+        }
+        var snap = _snap;
+        if (snap.CustomToStandaloneGuid.ContainsKey(trimmed))
+            return true;
+        if (snap.ById.TryGetValue(trimmed, out var tpl) && tpl.IsCustomModCard)
+            return true;
+        if (Guid.TryParse(trimmed, out var parsedGuid) && StandaloneCardIdentity.IsRfc4122UuidV5(parsedGuid))
+            return true;
         return false;
     }
 

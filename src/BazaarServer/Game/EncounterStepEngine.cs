@@ -2058,13 +2058,11 @@ public sealed class EncounterStepEngine
             ench = e;
         }
 
-        // 解析安全原版 Wire GUID，完整兼容 Mod 自定义非 GUID 模板并维护 CustomCardId，防止 FormatException 崩溃
+        // 零借壳解析独立 Wire GUID（原版卡原样返回，自定义卡/海克斯确定性映射为独立 UUIDv5），绝不借壳回退到其他原版卡
         string safeWireId = _pool.ResolveSafeWireTemplateId(core.Template.Id);
-        Guid wireGuid = Guid.TryParse(safeWireId, out var parsedWire)
+        Guid wireGuid = Guid.TryParse(safeWireId, out var parsedWire) && parsedWire != Guid.Empty
             ? parsedWire
-            : (Guid.TryParse(core.Template.Id, out var directGuid)
-                ? directGuid
-                : Guid.Parse("5e17cfc3-25c0-4a74-8a33-07ee972e6f6e"));
+            : StandaloneCardIdentity.ResolveWireGuid(core.Template.Id);
         string? customCardId = RunState.ResolveCustomCardId(core.Template.Id, wireGuid, _pool.Get(core.Template.Id));
         if (customCardId != null)
             _run.VisualBindingsRevision++;

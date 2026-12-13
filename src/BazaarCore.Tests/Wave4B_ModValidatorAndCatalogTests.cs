@@ -17,10 +17,6 @@ namespace BazaarCore.Tests;
 /// </summary>
 public sealed class Wave4B_ModValidatorAndCatalogTests
 {
-    private const string KukriTemplateId = "03b1fd16-6b0d-4847-a76f-6c586f7c5958"; // Small Item 白名单载体
-    private const string StepCarrierId = "0659ca31-9f4d-412e-84b2-d535b502afa6";   // EncounterStep 白名单载体
-    private const string EventCarrierId = "11287697-dd45-4edc-9539-780a26001043";  // EventEncounter 白名单载体
-
     private static readonly string[] Wave4BGateCodes =
     [
         "CONDITIONAL_ATTRIBUTE_FIELD_INVALID",
@@ -35,7 +31,6 @@ public sealed class Wave4B_ModValidatorAndCatalogTests
         return new CustomCardDefinition
         {
             CustomId = $"{modId}:{slug}",
-            BaseVisualTemplateId = KukriTemplateId,
             Type = "Item",
             Size = "Small",
             StartingTier = "Bronze",
@@ -138,7 +133,6 @@ public sealed class Wave4B_ModValidatorAndCatalogTests
                 var stepCard = new CustomCardDefinition
                 {
                     CustomId = $"{modId}:step_{id}",
-                    BaseVisualTemplateId = StepCarrierId,
                     Type = "EncounterStep",
                     Size = "Medium",
                     StartingTier = "Bronze",
@@ -157,7 +151,6 @@ public sealed class Wave4B_ModValidatorAndCatalogTests
                         {
                             EventId = $"{modId}:ev_{id}",
                             EventType = "EventEncounter",
-                            BaseVisualTemplateId = EventCarrierId,
                             TitleZh = $"预设事件-{id}",
                             DescZh = descZh,
                             Steps = { stepCard }
@@ -676,7 +669,6 @@ public sealed class Wave4B_ModValidatorAndCatalogTests
             verifiedVanillaCount++;
 
             var cloned = CreateHealthyBaseCard("pos-g3-van", vName.ToLowerInvariant().Replace(' ', '_'));
-            cloned.BaseVisualTemplateId = vTpl.Id;
             cloned.Size = vTpl.Size;
             cloned.DescZh = vTpl.InternalDescription ?? string.Empty;
             cloned.PassiveTooltipsZh = vTpl.Localization?.Tooltips?.Select(t => t.Content?.Text ?? string.Empty).Where(s => !string.IsNullOrWhiteSpace(s)).ToList() ?? [];

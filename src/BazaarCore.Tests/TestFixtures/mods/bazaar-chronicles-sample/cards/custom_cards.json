@@ -28,8 +28,6 @@
         "Damage",
         "Economy"
       ],
-      "baseVisualTemplateId": "03b1fd16-6b0d-4847-a76f-6c586f7c5958",
-      "baseVisualNote": "载体：Kukri (Item, Small, valid_card_ids.json 白名单校验通过)",
       "customArt": {
         "logicalPath": "assets/starport_compass_blade.png",
         "sha256": "3417aebb81f07bf8d4ec0c6a401ad21fa794e4e589855b0c44c23bb732e92d18",
@@ -69,7 +67,11 @@
             "Custom_0": 4,
             "CritChance": 5
           },
-          "abilityIds": ["0", "1", "2"],
+          "abilityIds": [
+            "0",
+            "1",
+            "2"
+          ],
           "auraIds": []
         },
         "Silver": {
@@ -82,7 +84,11 @@
             "Custom_0": 8,
             "CritChance": 10
           },
-          "abilityIds": ["0", "1", "2"],
+          "abilityIds": [
+            "0",
+            "1",
+            "2"
+          ],
           "auraIds": []
         },
         "Gold": {
@@ -95,7 +101,11 @@
             "Custom_0": 16,
             "CritChance": 15
           },
-          "abilityIds": ["0", "1", "2"],
+          "abilityIds": [
+            "0",
+            "1",
+            "2"
+          ],
           "auraIds": []
         },
         "Diamond": {
@@ -108,7 +118,11 @@
             "Custom_0": 32,
             "CritChance": 20
           },
-          "abilityIds": ["0", "1", "2"],
+          "abilityIds": [
+            "0",
+            "1",
+            "2"
+          ],
           "auraIds": []
         }
       },
@@ -216,8 +230,6 @@
         "Shield",
         "Haste"
       ],
-      "baseVisualTemplateId": "07df297d-e116-42a4-9596-4af674764d1b",
-      "baseVisualNote": "载体：Globe (Item, Medium, valid_card_ids.json 白名单校验通过)",
       "customArt": {
         "logicalPath": "assets/aether_bulwark_lantern.png",
         "sha256": "613ad599a7fb7e051fd9a0a14e5a8aa4fa296bbd98b01d2ffa94fca673928ab0",
@@ -256,8 +268,13 @@
             "HasteAmount": 1000,
             "HasteTargets": 2
           },
-          "abilityIds": ["0", "1"],
-          "auraIds": ["0"]
+          "abilityIds": [
+            "0",
+            "1"
+          ],
+          "auraIds": [
+            "0"
+          ]
         },
         "Gold": {
           "attributes": {
@@ -268,8 +285,13 @@
             "HasteAmount": 1500,
             "HasteTargets": 2
           },
-          "abilityIds": ["0", "1"],
-          "auraIds": ["0"]
+          "abilityIds": [
+            "0",
+            "1"
+          ],
+          "auraIds": [
+            "0"
+          ]
         },
         "Diamond": {
           "attributes": {
@@ -280,8 +302,13 @@
             "HasteAmount": 2000,
             "HasteTargets": 2
           },
-          "abilityIds": ["0", "1"],
-          "auraIds": ["0"]
+          "abilityIds": [
+            "0",
+            "1"
+          ],
+          "auraIds": [
+            "0"
+          ]
         }
       },
       "abilities": {
@@ -377,8 +404,6 @@
         "Burn",
         "Charge"
       ],
-      "baseVisualTemplateId": "08630fca-24b9-4d9b-9dbf-7da743a09dfa",
-      "baseVisualNote": "载体：Welding Helmet (Item, Medium, valid_card_ids.json 白名单校验通过)",
       "customArt": {
         "logicalPath": "assets/solar_kiln_furnace.png",
         "sha256": "2bf06d807370b6ab8f39718c45ad8bf90f8dad5a5f0add62b617f7f6c7d6ba6f",
@@ -416,7 +441,10 @@
             "BurnApplyAmount": 4,
             "ChargeAmount": 1000
           },
-          "abilityIds": ["0", "1"],
+          "abilityIds": [
+            "0",
+            "1"
+          ],
           "auraIds": []
         },
         "Silver": {
@@ -427,7 +455,10 @@
             "BurnApplyAmount": 8,
             "ChargeAmount": 1000
           },
-          "abilityIds": ["0", "1"],
+          "abilityIds": [
+            "0",
+            "1"
+          ],
           "auraIds": []
         },
         "Gold": {
@@ -438,7 +469,10 @@
             "BurnApplyAmount": 14,
             "ChargeAmount": 1200
           },
-          "abilityIds": ["0", "1"],
+          "abilityIds": [
+            "0",
+            "1"
+          ],
           "auraIds": []
         },
         "Diamond": {
@@ -449,7 +483,10 @@
             "BurnApplyAmount": 24,
             "ChargeAmount": 1500
           },
-          "abilityIds": ["0", "1"],
+          "abilityIds": [
+            "0",
+            "1"
+          ],
           "auraIds": []
         }
       },
@@ -517,8 +554,6 @@
         "Burn",
         "Economy"
       ],
-      "baseVisualTemplateId": "0930fbea-e3ae-45d4-a1c7-a26c5abb63aa",
-      "baseVisualNote": "载体：Lightning Rod (Item, Large, valid_card_ids.json 白名单校验通过)",
       "customArt": {
         "logicalPath": "assets/starport_dreadnought_vault.png",
         "sha256": "7c28d634f7863288ed7c034555b67b7b52e278c83bb140e516db958df7380bd9",
@@ -559,8 +594,16 @@
             "Custom_0": 15,
             "Custom_1": 3
           },
-          "abilityIds": ["0", "1", "2", "3"],
-          "auraIds": ["0", "1"]
+          "abilityIds": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ],
+          "auraIds": [
+            "0",
+            "1"
+          ]
         },
         "Diamond": {
           "attributes": {
@@ -573,8 +616,16 @@
             "Custom_0": 30,
             "Custom_1": 5
           },
-          "abilityIds": ["0", "1", "2", "3"],
-          "auraIds": ["0", "1"]
+          "abilityIds": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ],
+          "auraIds": [
+            "0",
+            "1"
+          ]
         }
       },
       "abilities": {
@@ -748,8 +799,6 @@
         "Damage",
         "Economy"
       ],
-      "baseVisualTemplateId": "0045d15e-ac74-436f-a200-eeedab7baf90",
-      "baseVisualNote": "载体：Backroom Dealings (Skill, Medium, valid_card_ids.json 白名单校验通过)",
       "customArt": {
         "logicalPath": "assets/starport_trade_charter.png",
         "sha256": "ca0cde03d4018c23678ea6d7872b2a2aecf3eaf537ef6dda1e3dda7b6f2aabeb",
@@ -773,8 +822,12 @@
             "Custom_0": 3,
             "Custom_1": 3
           },
-          "abilityIds": ["0"],
-          "auraIds": ["0"]
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [
+            "0"
+          ]
         },
         "Gold": {
           "attributes": {
@@ -783,8 +836,12 @@
             "Custom_0": 6,
             "Custom_1": 5
           },
-          "abilityIds": ["0"],
-          "auraIds": ["0"]
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [
+            "0"
+          ]
         },
         "Diamond": {
           "attributes": {
@@ -793,8 +850,12 @@
             "Custom_0": 12,
             "Custom_1": 8
           },
-          "abilityIds": ["0"],
-          "auraIds": ["0"]
+          "abilityIds": [
+            "0"
+          ],
+          "auraIds": [
+            "0"
+          ]
         }
       },
       "abilities": {
@@ -896,8 +957,6 @@
         "Burn",
         "Shield"
       ],
-      "baseVisualTemplateId": "0283b102-e0ef-4df4-b447-c5208049bf02",
-      "baseVisualNote": "载体：Buffed and Polished (Skill, Medium, valid_card_ids.json 白名单校验通过)",
       "customArt": {
         "logicalPath": "assets/ember_tide_resonance.png",
         "sha256": "a97debb7ba32ffb98b3b6043843ad5c0bfda8688057c77283e727bfd250374e4",
@@ -921,7 +980,10 @@
             "Custom_0": 6,
             "Custom_1": 1
           },
-          "abilityIds": ["0", "1"],
+          "abilityIds": [
+            "0",
+            "1"
+          ],
           "auraIds": []
         },
         "Silver": {
@@ -931,7 +993,10 @@
             "Custom_0": 12,
             "Custom_1": 2
           },
-          "abilityIds": ["0", "1"],
+          "abilityIds": [
+            "0",
+            "1"
+          ],
           "auraIds": []
         },
         "Gold": {
@@ -941,7 +1006,10 @@
             "Custom_0": 24,
             "Custom_1": 3
           },
-          "abilityIds": ["0", "1"],
+          "abilityIds": [
+            "0",
+            "1"
+          ],
           "auraIds": []
         },
         "Diamond": {
@@ -951,7 +1019,10 @@
             "Custom_0": 48,
             "Custom_1": 5
           },
-          "abilityIds": ["0", "1"],
+          "abilityIds": [
+            "0",
+            "1"
+          ],
           "auraIds": []
         }
       },

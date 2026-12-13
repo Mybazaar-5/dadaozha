@@ -8384,25 +8384,13 @@ public sealed class RunEngine
         return list;
     }
 
-    /// <summary>将原版卡 ID、内置系统海克斯卡（sys_hextech:*）或 Mod 自定义卡 ID 安全映射为客户端白名单内的合法 Guid。</summary>
+    /// <summary>零借壳协议模板 GUID 解析：原版卡原样返回，系统海克斯与全部 Mod 自定义卡确定性映射为各自独立 RFC 4122 UUIDv5。</summary>
     private Guid ResolveSafeWireGuid(string? templateId, ECardType fallbackType)
     {
-        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(templateId, out var hexId) &&
-            HextechAugmentCatalog.TryGet(hexId) is { } hexMeta &&
-            Guid.TryParse(hexMeta.BaseVisualTemplateId, out var hexGuid) &&
-            hexGuid != Guid.Empty)
-        {
-            return hexGuid;
-        }
         string safe = _pool.ResolveSafeWireTemplateId(templateId);
         if (Guid.TryParse(safe, out var g) && g != Guid.Empty)
             return g;
-        var fallback = fallbackType == ECardType.Skill
-            ? _pool.AllSkills.FirstOrDefault()
-            : _pool.AllItems.FirstOrDefault();
-        if (fallback != null && Guid.TryParse(_pool.ResolveSafeWireTemplateId(fallback.Id), out var fg) && fg != Guid.Empty)
-            return fg;
-        return Guid.Empty;
+        return StandaloneCardIdentity.ResolveWireGuid(templateId);
     }
 
     private void RecalculateAurasAndSyncBoard(List<IGameSimEvent> events, HashSet<string>? dirtyCardIds = null)
@@ -11936,16 +11924,15 @@ public sealed class RunEngine
         }
     }
 
-    /// <summary>P0-19（合流胶水 #6）：为战中运行期变形生成的非 GUID 自定义卡解析合法 Wire 借壳 GUID。</summary>
+    /// <summary>P0-19（合流胶水 #6）：为战中运行期变形生成的卡牌解析零借壳协议模板 GUID（自定义卡确定性映射为独立 RFC 4122 UUIDv5）。</summary>
     private Guid? ResolveCombatWireTemplateGuid(string coreTemplateId)
     {
         if (string.IsNullOrWhiteSpace(coreTemplateId)) return null;
         string safe = _pool.ResolveSafeWireTemplateId(coreTemplateId);
         if (Guid.TryParse(safe, out var parsed) && parsed != Guid.Empty)
             return parsed;
-        if (Guid.TryParse(coreTemplateId, out var direct) && direct != Guid.Empty)
-            return direct;
-        return null;
+        Guid standalone = StandaloneCardIdentity.ResolveWireGuid(coreTemplateId);
+        return standalone != Guid.Empty ? standalone : null;
     }
 
     /// <summary>P0-19（合流胶水 #6）：战中变形产出自定义卡时自动回写临时视觉绑定、登记战报采集集并自增 VisualBindingsRevision。</summary>
@@ -11963,7 +11950,7 @@ public sealed class RunEngine
         else if (_modHost?.VisualBindingsByCustomId != null && _modHost.VisualBindingsByCustomId.TryGetValue(trimmedTpl, out var hb))
             srcBinding = hb;
 
-        // P0-25：严格区分原位 Patch（IsPatchOverride=true）与全新借壳自定义卡，严禁把被原位 Patch 的原版卡误判为自定义卡
+        // P0-25：严格区分原位 Patch（IsPatchOverride=true）与全新独立自定义卡，严禁把被原位 Patch 的原版卡误判为自定义卡
         bool isPatchOverride = srcBinding?.IsPatchOverride == true || (_pool.Get(trimmedTpl)?.IsPatchOverride == true);
         bool isCustom = !isPatchOverride && (!isNativeGuid || srcBinding != null || (_pool.Get(trimmedTpl)?.IsCustomModCard == true));
         if (!isCustom) return;
@@ -11974,16 +11961,27 @@ public sealed class RunEngine
 
         if (_runModContext != null)
         {
+            string effectiveWireId = resolvedWireGuid != Guid.Empty
+                ? resolvedWireGuid.ToString("D")
+                : StandaloneCardIdentity.ResolveWireGuidString(trimmedTpl);
             var transient = srcBinding != null
                 ? srcBinding.BindToInstance(newInstanceId)
                 : new BazaarCore.Mods.CustomCardVisualBinding
                 {
                     CustomTemplateId = trimmedTpl,
                     InstanceId = newInstanceId,
-                    BaseVisualTemplateId = resolvedWireGuid != Guid.Empty ? resolvedWireGuid.ToString() : string.Empty,
+                    StandaloneTemplateId = effectiveWireId,
+                    BaseVisualTemplateId = effectiveWireId,
+                    IsCustomBorrowShell = false,
                 };
-            if (resolvedWireGuid != Guid.Empty && string.IsNullOrWhiteSpace(transient.BaseVisualTemplateId))
-                transient.BaseVisualTemplateId = resolvedWireGuid.ToString();
+            if (!string.IsNullOrWhiteSpace(effectiveWireId))
+            {
+                if (string.IsNullOrWhiteSpace(transient.StandaloneTemplateId))
+                    transient.StandaloneTemplateId = effectiveWireId;
+                if (string.IsNullOrWhiteSpace(transient.BaseVisualTemplateId))
+                    transient.BaseVisualTemplateId = effectiveWireId;
+            }
+            transient.IsCustomBorrowShell = false;
             _runModContext.RegisterTransientVisualBinding(transient);
         }
 

@@ -40,12 +40,20 @@ public sealed class PvpGhostPool : IDisposable
 
     private static readonly HashSet<string> SupportedClientHeroes = new(HeroNames.PlayableHeroes, StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>D2-P1-02 / P0-30：精确判断对局是否包含真正的自定义 Mod 卡（排除原版卡、原位 Patch 卡与系统内置海克斯强化卡 sys_hextech:）。</summary>
+    /// <summary>D2-P1-02 / P0-30：精确判断对局是否包含真正的自定义 Mod 卡（排除原版卡、原位 Patch 卡与系统内置海克斯强化卡 sys_hextech:，兼容独立 UUIDv5 自定义卡）。</summary>
     public static bool HasTrueCustomCard(RunState? run)
     {
         if (run == null) return false;
         foreach (var c in run.Cards.Values)
         {
+            if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(c.CustomCardId, out _))
+                continue;
+            if (c.CoreCard?.Template != null
+                && c.CoreCard.Template.IsCustomModCard
+                && !HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(c.CoreCard.Template.Id, out _))
+            {
+                return true;
+            }
             if (!string.IsNullOrWhiteSpace(c.CustomCardId) &&
                 !c.CustomCardId.StartsWith(HextechAugmentCatalog.VisualBindingPrefix, StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(c.CustomCardId, c.TemplateId.ToString(), StringComparison.OrdinalIgnoreCase))
@@ -6340,19 +6348,21 @@ public sealed class PvpGhostPool : IDisposable
 
     /// <summary>把 GhostBoard 转换为可供 BazaarCore.CombatSimulator 直接演算的 PlayerState。</summary>
     public static PlayerState ToPlayerState(GhostBoard ghost, GameDataRepository repo)
-        => ToPlayerState(ghost, repo, _activeGameDataHash, auditCollector: null);
+        => ToPlayerState(ghost, repo, _activeGameDataHash, auditCollector: null, customRules: null);
 
     /// <summary>
-    /// 把 GhostBoard 转换为 PlayerState，显式支持注入当前 GameDataHash 与审计收集器：
+    /// 把 GhostBoard 转换为 PlayerState，显式支持注入当前 GameDataHash、审计收集器与可选对局规则：
     /// 1) 统一先挂载任务并重建品阶/附魔/任务奖励，再挂载分层或平铺永久属性（消除平铺+已完成任务双倍叠算）；
     /// 2) 仅对旧版本罗盘锚点（real_compass_anchor）与跨版本真人镜像（含空指纹 "" 视作未知版本，不回写库）执行双轨读时清洗；
-    /// 3) 编排台自定义盘面（custom）、沙盒盘面（sandbox）与当期同版本真人镜像严格零改动。
+    /// 3) 编排台自定义盘面（custom）、沙盒盘面（sandbox）与当期同版本真人镜像严格零改动；
+    /// 4) 按规则/multi_enchant 分区/虚拟海克斯（sys_hextech:*）与盘面卡牌 NonTinyEnchantmentCount 安全抬升 MaxEnchantmentSlots。
     /// </summary>
     public static PlayerState ToPlayerState(
         GhostBoard ghost,
         GameDataRepository repo,
         string? currentGameDataHash,
-        GhostSanitizationAuditCollector? auditCollector = null)
+        GhostSanitizationAuditCollector? auditCollector = null,
+        CustomRunRuleSet? customRules = null)
     {
         EHero parsedHero = ParseHero(ghost.Hero);
         string safeHero = parsedHero.ToString();
@@ -6942,8 +6952,58 @@ public sealed class PvpGhostPool : IDisposable
             }
         }
 
+        ps.MaxEnchantmentSlots = ResolveGhostMaxEnchantmentSlots(ghost, ps, customRules);
         ps.PrepareForCombat();
         return ps;
+    }
+
+    /// <summary>
+    /// 计算幽灵镜像所需的最小安全附魔槽位上限（与 RunEngine / ArenaDuelService 一致）：
+    /// 综合对局规则、multi_enchant 分区标识、盘面虚拟海克斯（sys_hextech:*）与所有已还原卡牌的非 Tiny 附魔总数，
+    /// 防止多附魔幽灵镜像在战斗演算与战中动态附魔时被默认单槽截断。
+    /// </summary>
+    private static int ResolveGhostMaxEnchantmentSlots(
+        GhostBoard ghost,
+        PlayerState ps,
+        CustomRunRuleSet? customRules = null)
+    {
+        int slots = Math.Max(1, ps.MaxEnchantmentSlots);
+        if (IsMultiEnchantGhostPartition(ghost.PoolPartition))
+            return CardInstance.UnlimitedEnchantmentSlots;
+
+        var activeHexIds = HextechAugmentCatalog.ExtractActiveIdsFromSkills(ps.Skills);
+        if (customRules != null || activeHexIds.Count > 0)
+            slots = Math.Max(slots, HextechAugmentCatalog.ComputeMaxEnchantmentSlots(customRules, activeHexIds));
+
+        for (int i = 0; i < ps.Hand.Cards.Count; i++)
+        {
+            int count = ps.Hand.Cards[i].NonTinyEnchantmentCount;
+            if (count > slots) slots = count;
+        }
+        for (int i = 0; i < ps.Skills.Count; i++)
+        {
+            int count = ps.Skills[i].NonTinyEnchantmentCount;
+            if (count > slots) slots = count;
+        }
+        for (int i = 0; i < ps.SocketEffects.Count; i++)
+        {
+            int count = ps.SocketEffects[i].NonTinyEnchantmentCount;
+            if (count > slots) slots = count;
+        }
+
+        return Math.Clamp(slots, 1, CardInstance.UnlimitedEnchantmentSlots);
+    }
+
+    private static bool IsMultiEnchantGhostPartition(string? partition)
+    {
+        if (string.IsNullOrWhiteSpace(partition))
+            return false;
+        foreach (string rawSeg in partition.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(rawSeg, "multi_enchant", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>官方每日允许的静态/社区镜像最高技能品阶（Day 1 仅 Bronze，Day 2-4 最高 Silver，Day 5-8 最高 Gold，Day 9+ 开放 Diamond）。</summary>

@@ -1039,7 +1039,7 @@ public sealed class RunState
     public sealed class CardEntry
     {
         public string InstanceId { get; init; }
-        /// <summary>下发给官方客户端的合法原版白名单模板 GUID（Mod 自定义卡时为 BaseVisualTemplateId，确保 0 白块 0 崩溃；允许老存档迁移原位归一化）。</summary>
+        /// <summary>下发给官方客户端的合法模板 GUID（原版卡为原版 GUID；系统海克斯与 Mod 自定义卡为各自独立原生 RFC 4122 UUIDv5，零借壳；允许老存档迁移原位归一化）。</summary>
         public Guid TemplateId { get; set; }
         /// <summary>若本实例为 Mod 自定义卡，记录其逻辑模板 ID（如 bazaar-chronicles-sample:starport_compass_blade）；原版卡为 null。</summary>
         public string? CustomCardId { get; set; }
@@ -1227,7 +1227,7 @@ public sealed class RunState
     /// P1-28：统一解析面向官方客户端的合法 CurrentEncounterId（供 BuildSnapshot / BuildFullGameSim / BuildDeltaGameSim / BuildResumeEvents 四处共用）：
     /// 1) 空串或纯空白统一归 null（防止客户端 DataExtensions.cs:71 直接 Guid.Parse 抛 FormatException）；
     /// 2) Encounter 态下处于多步奇遇 EncounterStep 子步时回溯至 ParentEncounterTemplateId（保证顶栏遭遇肖像挂载）；
-    /// 3) 非 GUID 自定义 Mod 遭遇 ID（如 "mod:enc_key"）优先映射为当前活跃遭遇卡或牌库中同 CustomCardId 载体卡的合法白名单 TemplateId，仍无法解析则安全返回 null。
+    /// 3) 非 GUID 自定义 Mod 遭遇 ID（如 "mod:enc_key"）优先复用活跃遭遇卡/牌库中的独立 UUIDv5，未命中时直接经 StandaloneCardIdentity 确定性解析为独立 UUIDv5。
     /// </summary>
     public string? ResolveWireCurrentEncounterId(string? rawEncounterId = null)
     {
@@ -1249,14 +1249,14 @@ public sealed class RunState
         if (Guid.TryParse(candidate, out _))
             return candidate;
 
-        // 非 GUID 自定义 Mod 遭遇逻辑 ID：通过活跃遭遇卡或已生成载体卡映射为合法白名单原版 GUID
+        // 非 GUID 自定义 Mod 遭遇逻辑 ID：优先沿用活跃遭遇卡/牌库中已归一化的独立 UUIDv5，未命中时直接经 StandaloneCardIdentity 确定性解析
         if (!string.IsNullOrEmpty(ActiveEncounterCardInstanceId) &&
             Cards.TryGetValue(ActiveEncounterCardInstanceId, out var activeCard) &&
             activeCard.TemplateId != Guid.Empty &&
             (string.Equals(activeCard.CustomCardId, candidate, StringComparison.OrdinalIgnoreCase) ||
              string.Equals(activeCard.CustomCardId, ParentEncounterTemplateId, StringComparison.OrdinalIgnoreCase)))
         {
-            return activeCard.TemplateId.ToString();
+            return activeCard.TemplateId.ToString("D");
         }
 
         foreach (var c in Cards.Values)
@@ -1265,11 +1265,12 @@ public sealed class RunState
                 !string.IsNullOrWhiteSpace(c.CustomCardId) &&
                 string.Equals(c.CustomCardId, candidate, StringComparison.OrdinalIgnoreCase))
             {
-                return c.TemplateId.ToString();
+                return c.TemplateId.ToString("D");
             }
         }
 
-        return null;
+        string standaloneId = StandaloneCardIdentity.ResolveWireGuidString(candidate);
+        return string.IsNullOrWhiteSpace(standaloneId) ? null : standaloneId;
     }
 
     /// <summary>

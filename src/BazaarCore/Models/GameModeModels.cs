@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace BazaarCore.Models;
@@ -164,10 +165,250 @@ public sealed class LevelUpTemplate
 /// </summary>
 public sealed class MonsterTemplate
 {
+    private static readonly JsonSerializerOptions LegacyFlatJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
     public string Id { get; set; } = string.Empty;
     public string? Version { get; set; }
     public string InternalName { get; set; } = string.Empty;
     public MonsterPlayerData Player { get; set; } = new();
+
+    /// <summary>
+    /// Layer 1 向后兼容捕获槽：承接 Mod 作者/AI 在顶层误写的扁平字段
+    /// （Name / Health / HealthMax / Level / Board / Skills），由 <see cref="NormalizeLegacyFlatFields"/> 无损迁移至标准 <see cref="Player"/> 结构。
+    /// </summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? LegacyExtensionData { get; set; }
+
+    /// <summary>
+    /// Layer 1 防空白怪归一化：将顶层遗留扁平字段（Name、Health/HealthMax、Level、Board、Skills）
+    /// 无损迁移到标准 <see cref="InternalName"/> 与 <see cref="Player"/>（不覆写已存在的规范字段），
+    /// 并为缺少 SocketId 的手牌自动补齐不冲突的递增 Socket_0..Socket_N。幂等可重复调用。
+    /// </summary>
+    public bool NormalizeLegacyFlatFields()
+    {
+        bool mutated = false;
+
+        Player ??= new MonsterPlayerData();
+        Player.Attributes ??= new Dictionary<string, double>();
+        Player.Hand ??= new MonsterHandData();
+        Player.Hand.Items ??= new List<MonsterCardEntry>();
+        Player.Skills ??= new List<MonsterCardEntry>();
+        if (Player.Hand.UnlockedSlots <= 0)
+            Player.Hand.UnlockedSlots = 1023;
+
+        if (LegacyExtensionData is { Count: > 0 })
+        {
+            var consumedKeys = new List<string>();
+
+            if (TryFindExtensionValue(LegacyExtensionData, "Name", out string nameKey, out var nameEl))
+            {
+                consumedKeys.Add(nameKey);
+                if (string.IsNullOrWhiteSpace(InternalName) && nameEl.ValueKind == JsonValueKind.String)
+                {
+                    string? rawName = nameEl.GetString();
+                    if (!string.IsNullOrWhiteSpace(rawName))
+                    {
+                        InternalName = rawName.Trim();
+                        mutated = true;
+                    }
+                }
+            }
+
+            if (TryFindExtensionDouble(LegacyExtensionData, "HealthMax", out string hpMaxKey, out double legacyHpMax)
+                || TryFindExtensionDouble(LegacyExtensionData, "Health", out hpMaxKey, out legacyHpMax))
+            {
+                consumedKeys.Add(hpMaxKey);
+                if (TryFindExtensionValue(LegacyExtensionData, "Health", out string altHpKey, out _))
+                    consumedKeys.Add(altHpKey);
+                if (TryFindExtensionValue(LegacyExtensionData, "HealthMax", out string altHpMaxKey, out _))
+                    consumedKeys.Add(altHpMaxKey);
+
+                if (double.IsFinite(legacyHpMax) && legacyHpMax > 0)
+                {
+                    if (!TryGetPositiveAttribute(Player.Attributes, "HealthMax"))
+                    {
+                        Player.Attributes["HealthMax"] = legacyHpMax;
+                        mutated = true;
+                    }
+                    if (!TryGetPositiveAttribute(Player.Attributes, "Health"))
+                    {
+                        Player.Attributes["Health"] = legacyHpMax;
+                        mutated = true;
+                    }
+                }
+            }
+
+            if (TryFindExtensionDouble(LegacyExtensionData, "Level", out string lvlKey, out double legacyLvl))
+            {
+                consumedKeys.Add(lvlKey);
+                if (double.IsFinite(legacyLvl) && legacyLvl > 0 && !TryGetPositiveAttribute(Player.Attributes, "Level"))
+                {
+                    Player.Attributes["Level"] = Math.Round(legacyLvl);
+                    mutated = true;
+                }
+            }
+
+            if (TryFindExtensionValue(LegacyExtensionData, "Board", out string boardKey, out var boardEl))
+            {
+                consumedKeys.Add(boardKey);
+                if (Player.Hand.Items.Count == 0 && boardEl.ValueKind == JsonValueKind.Array)
+                {
+                    var items = DeserializeLegacyCardEntries(boardEl);
+                    if (items.Count > 0)
+                    {
+                        Player.Hand.Items.AddRange(items);
+                        mutated = true;
+                    }
+                }
+            }
+
+            if (TryFindExtensionValue(LegacyExtensionData, "Skills", out string skillsKey, out var skillsEl))
+            {
+                consumedKeys.Add(skillsKey);
+                if (Player.Skills.Count == 0 && skillsEl.ValueKind == JsonValueKind.Array)
+                {
+                    var skills = DeserializeLegacyCardEntries(skillsEl);
+                    if (skills.Count > 0)
+                    {
+                        Player.Skills.AddRange(skills);
+                        mutated = true;
+                    }
+                }
+            }
+
+            for (int i = 0; i < consumedKeys.Count; i++)
+                LegacyExtensionData.Remove(consumedKeys[i]);
+            if (LegacyExtensionData.Count == 0)
+                LegacyExtensionData = null;
+        }
+
+        // 统一补齐缺省 SocketId（递增 Socket_0..Socket_N，跳过已被显式声明占用的编号）
+        if (Player.Hand.Items.Count > 0)
+        {
+            var usedSocketIndices = new HashSet<int>();
+            for (int i = 0; i < Player.Hand.Items.Count; i++)
+            {
+                var item = Player.Hand.Items[i];
+                if (item == null || string.IsNullOrWhiteSpace(item.SocketId)) continue;
+                if (TryParseSocketIndex(item.SocketId, out int idx))
+                    usedSocketIndices.Add(idx);
+            }
+
+            int nextSocket = 0;
+            for (int i = 0; i < Player.Hand.Items.Count; i++)
+            {
+                var item = Player.Hand.Items[i];
+                if (item == null) continue;
+                if (string.IsNullOrWhiteSpace(item.Tier))
+                    item.Tier = "Bronze";
+                if (string.IsNullOrWhiteSpace(item.SocketId))
+                {
+                    while (usedSocketIndices.Contains(nextSocket))
+                        nextSocket++;
+                    item.SocketId = $"Socket_{nextSocket}";
+                    usedSocketIndices.Add(nextSocket);
+                    nextSocket++;
+                    mutated = true;
+                }
+            }
+        }
+
+        return mutated;
+    }
+
+    private static bool TryFindExtensionValue(
+        Dictionary<string, JsonElement> ext,
+        string targetKey,
+        out string matchedKey,
+        out JsonElement value)
+    {
+        foreach (var kv in ext)
+        {
+            if (string.Equals(kv.Key, targetKey, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedKey = kv.Key;
+                value = kv.Value;
+                return true;
+            }
+        }
+        matchedKey = string.Empty;
+        value = default;
+        return false;
+    }
+
+    private static bool TryFindExtensionDouble(
+        Dictionary<string, JsonElement> ext,
+        string targetKey,
+        out string matchedKey,
+        out double number)
+    {
+        if (TryFindExtensionValue(ext, targetKey, out matchedKey, out var el))
+        {
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out number))
+                return true;
+            if (el.ValueKind == JsonValueKind.String
+                && double.TryParse(el.GetString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out number))
+                return true;
+        }
+        number = 0;
+        return false;
+    }
+
+    private static bool TryGetPositiveAttribute(Dictionary<string, double> attrs, string key)
+    {
+        foreach (var kv in attrs)
+        {
+            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) && double.IsFinite(kv.Value) && kv.Value > 0)
+                return true;
+        }
+        return false;
+    }
+
+    private static List<MonsterCardEntry> DeserializeLegacyCardEntries(JsonElement arrayEl)
+    {
+        var result = new List<MonsterCardEntry>();
+        foreach (var elem in arrayEl.EnumerateArray())
+        {
+            if (elem.ValueKind == JsonValueKind.String)
+            {
+                string? tid = elem.GetString();
+                if (!string.IsNullOrWhiteSpace(tid))
+                    result.Add(new MonsterCardEntry { TemplateId = tid.Trim(), Tier = "Bronze" });
+                continue;
+            }
+            if (elem.ValueKind != JsonValueKind.Object) continue;
+            try
+            {
+                var entry = elem.Deserialize<MonsterCardEntry>(LegacyFlatJsonOptions);
+                if (entry != null && !string.IsNullOrWhiteSpace(entry.TemplateId))
+                {
+                    entry.TemplateId = entry.TemplateId.Trim();
+                    if (string.IsNullOrWhiteSpace(entry.Tier))
+                        entry.Tier = "Bronze";
+                    result.Add(entry);
+                }
+            }
+            catch
+            {
+                // 单条非法元素忽略，交由后续校验器报错
+            }
+        }
+        return result;
+    }
+
+    private static bool TryParseSocketIndex(string socketId, out int idx)
+    {
+        var parts = socketId.Trim().Split('_');
+        if (parts.Length >= 2 && int.TryParse(parts[^1], out idx) && idx >= 0)
+            return true;
+        if (int.TryParse(socketId.Trim(), out idx) && idx >= 0)
+            return true;
+        idx = -1;
+        return false;
+    }
 }
 
 public sealed class MonsterPlayerData

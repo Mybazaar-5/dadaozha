@@ -439,14 +439,18 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 }
             }
 
-            if (!string.IsNullOrEmpty(b.TemplateId)
-                && !string.IsNullOrEmpty(b.CustomCardId)
-                && (b.IsPatchOverride || string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase)))
+            if (!string.IsNullOrEmpty(b.TemplateId) && !string.IsNullOrEmpty(b.CustomCardId))
             {
-                idByTplPatch ??= new Dictionary<string, (string, bool)>(StringComparer.OrdinalIgnoreCase);
-                if (!idByTplPatch.ContainsKey(b.TemplateId))
+                bool isPatch = b.IsPatchOverride || string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase);
+                bool canIndexIdentityByTemplate = isPatch
+                    || ModContentSyncClient.IsRfc4122UuidV5(b.TemplateId);
+                if (canIndexIdentityByTemplate)
                 {
-                    idByTplPatch[b.TemplateId] = (b.CustomCardId, true);
+                    idByTplPatch ??= new Dictionary<string, (string, bool)>(StringComparer.OrdinalIgnoreCase);
+                    if (!idByTplPatch.ContainsKey(b.TemplateId))
+                    {
+                        idByTplPatch[b.TemplateId] = (b.CustomCardId, isPatch);
+                    }
                 }
             }
 
@@ -482,9 +486,13 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             }
             if (!string.IsNullOrEmpty(b.TemplateId))
             {
-                bool skipTpl = (b.IsCustomBorrowShell && !b.IsPatchOverride)
-                    || (!string.IsNullOrEmpty(b.CustomCardId)
-                        && !string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase));
+                // 零借壳直连模板桶：所有 RFC 4122 UUIDv5 独立自定义卡与原位 Patch 直接进入 ByTemplateId[standaloneGuid]，
+                // O(1) 命中 4 大贴图通路；ByInstanceId 仍保留最高优先级；历史非 UUIDv5 共享底壳绑定严禁污染原版卡桶。
+                bool skipTpl = !b.IsPatchOverride
+                    && !ModContentSyncClient.IsRfc4122UuidV5(b.TemplateId)
+                    && (b.IsCustomBorrowShell
+                        || (!string.IsNullOrEmpty(b.CustomCardId)
+                            && !string.Equals(b.CustomCardId, b.TemplateId, StringComparison.OrdinalIgnoreCase)));
                 if (!skipTpl)
                 {
                     byTpl ??= new Dictionary<string, List<CardVisualBinding>>(StringComparer.OrdinalIgnoreCase);

@@ -348,4 +348,46 @@ public sealed class ClientLifecycleDecisionMathTests
     {
         Assert.Equal(expected, ClientLifecycleDecisionMath.FormatUnifiedPcVersionWatermark(currentLabelText ?? string.Empty, pluginVersion));
     }
+
+    [Theory]
+    // hasPendingXp, isQueued, stuckElapsedSec, maxBlockSec -> expectedBlock, expectedAutoSync
+    [InlineData(false, false, 0.0, 2.5, false, false)]          // 无待结算经验 -> 不拦也不需要同步
+    [InlineData(false, true, 0.5, 2.5, false, false)]           // 无待结算经验即使序列在队列 -> 不拦也不需要同步
+    [InlineData(true, true, 0.0, 2.5, true, false)]             // 正常刚起播经验动画 (0s) -> 短时拦截开包，不抢跑自愈
+    [InlineData(true, true, 1.25, 2.5, true, false)]            // 正常播放中途 (1.25s < 2.5s) -> 拦截开包，不自愈
+    [InlineData(true, true, 2.499, 2.5, true, false)]           // 紧贴上限前 (2.499s < 2.5s) -> 仍拦截
+    [InlineData(true, true, 2.5, 2.5, false, true)]             // 到达超时边界 (2.5s >= 2.5s) -> 放行开包并立即自动对齐
+    [InlineData(true, true, 5.0, 2.5, false, true)]             // 严重超时 (5.0s >= 2.5s) -> 放行开包并立即自动对齐
+    [InlineData(true, false, 0.0, 2.5, false, true)]            // BUG-SUR7 经典孤儿脏 s_currentXP（队列无经验节点）-> 0s 即放行并自动对齐
+    [InlineData(true, false, 1.0, 2.5, false, true)]            // 孤儿脏 s_currentXP（队列无经验节点）-> 放行并自动对齐
+    [InlineData(true, false, -1.0, 2.5, false, true)]           // 孤儿脏 s_currentXP 即使时钟负值 -> 依然放行并自动对齐
+    [InlineData(true, true, -0.1, 2.5, false, false)]           // 队列中但 elapsed<0 异常时钟 -> 保守不拦截、不误触发超时
+    [InlineData(true, true, double.NaN, 2.5, false, false)]     // NaN elapsed -> 不拦截不自愈
+    [InlineData(true, true, double.PositiveInfinity, 2.5, false, false)] // +Inf elapsed -> 不拦截不自愈
+    [InlineData(true, true, 0.0, 0.0, false, true)]             // maxBlockSec<=0 -> 不阻塞，立即允许对齐
+    [InlineData(true, true, 0.5, -1.0, false, true)]            // 负 maxBlockSec -> 不阻塞，立即允许对齐
+    [InlineData(true, true, 0.5, 1.0, true, false)]             // 自定义较短阈值未超 -> 拦截
+    [InlineData(true, true, 1.0, 1.0, false, true)]             // 自定义较短阈值刚好到达 -> 放行并自动对齐
+    public void PendingExperienceStorageGuard_And_AutoSync_TruthTable_MatchesContract(
+        bool hasPendingXp,
+        bool isExpModelQueuedInSequenceProcessor,
+        double stuckElapsedSec,
+        double maxBlockSec,
+        bool expectedBlock,
+        bool expectedAutoSync)
+    {
+        bool actualBlock = ClientLifecycleDecisionMath.ShouldBlockOpeningStorageForPendingExperience(
+            hasPendingXp,
+            isExpModelQueuedInSequenceProcessor,
+            stuckElapsedSec,
+            maxBlockSec);
+        bool actualAutoSync = ClientLifecycleDecisionMath.ShouldAutoSyncStaleExperienceBar(
+            hasPendingXp,
+            isExpModelQueuedInSequenceProcessor,
+            stuckElapsedSec,
+            maxBlockSec);
+
+        Assert.Equal(expectedBlock, actualBlock);
+        Assert.Equal(expectedAutoSync, actualAutoSync);
+    }
 }

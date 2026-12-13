@@ -133,6 +133,11 @@ public static class ModLoader
         LoadJsonEntries(pkg, eventsTarget, pkg.Events, "EVENT_JSON_ERROR", "events", issues);
         LoadReplacementSets(pkg, eventsTarget, issues);
         LoadJsonEntries(pkg, Path.Combine(fullDir, "monsters"), pkg.Monsters, "MONSTER_JSON_ERROR", "monsters", issues);
+        // Layer 1 防空白怪：统一将旧版扁平字段（Name/Health/Level/Board/Skills）无损归一化到标准 Player 结构
+        for (int i = 0; i < pkg.Events.Count; i++)
+            pkg.Events[i]?.CombatMonster?.NormalizeLegacyFlatFields();
+        for (int i = 0; i < pkg.Monsters.Count; i++)
+            pkg.Monsters[i]?.NormalizeLegacyFlatFields();
         string modesTarget = ResolveContentTarget(fullDir, manifest.ContentRoots.Modes, "modes");
         LoadJsonEntries(pkg, modesTarget, pkg.Modes, "MODE_JSON_ERROR", "modes", issues, skipMutatorOnlyFiles: true);
         LoadCustomMutators(pkg, modesTarget, issues);
@@ -215,7 +220,7 @@ public static class ModLoader
                         preview.Items.Add(new CustomMonsterLoadoutItemBinding
                         {
                             CardId = tid,
-                            WireTemplateId = modCard?.BaseVisualTemplateId ?? tid,
+                            WireTemplateId = StandaloneCardIdentity.ResolveWireGuidString(tid),
                             Size = !string.IsNullOrWhiteSpace(modCard?.Size) ? modCard!.Size : "Small",
                             Tier = !string.IsNullOrWhiteSpace(item.Tier) ? item.Tier : "Bronze",
                             Enchantment = item.EnchantmentType,
@@ -234,7 +239,7 @@ public static class ModLoader
                         preview.Skills.Add(new CustomMonsterLoadoutItemBinding
                         {
                             CardId = tid,
-                            WireTemplateId = modSkill?.BaseVisualTemplateId ?? tid,
+                            WireTemplateId = StandaloneCardIdentity.ResolveWireGuidString(tid),
                             Size = "Small",
                             Tier = !string.IsNullOrWhiteSpace(sk.Tier) ? sk.Tier : "Bronze",
                             Enchantment = sk.EnchantmentType,
@@ -259,11 +264,13 @@ public static class ModLoader
                 card.CustomMechanics,
                 pkgMechMap);
 
+            string standaloneGuid = StandaloneCardIdentity.ResolveWireGuidString(cid);
             pkg.VisualBindingsByCustomId[cid] = new CustomCardVisualBinding
             {
                 CustomTemplateId = cid,
                 ModId = modId,
-                BaseVisualTemplateId = card.BaseVisualTemplateId ?? string.Empty,
+                StandaloneTemplateId = standaloneGuid,
+                BaseVisualTemplateId = standaloneGuid,
                 CardType = card.Type,
                 Size = card.Size,
                 TitleZh = !string.IsNullOrWhiteSpace(card.TitleZh) ? card.TitleZh : (card.TitleEn ?? cid),
@@ -287,7 +294,7 @@ public static class ModLoader
                 CustomBgArtSha256 = bgArtSha256,
                 VisualTarget = CustomCardVisualBinding.ResolveDefaultVisualTarget(card.Type),
                 IsPatchOverride = false,
-                IsCustomBorrowShell = !string.IsNullOrWhiteSpace(card.BaseVisualTemplateId),
+                IsCustomBorrowShell = false,
                 MonsterPreview = monsterPreview,
                 ArtRect = card.ArtRect != null
                     ? new CustomCardArtRect { Width = card.ArtRect.Width, Height = card.ArtRect.Height, CropMode = card.ArtRect.CropMode }
@@ -364,11 +371,13 @@ public static class ModLoader
                 continue;
 
             var preview = BuildMonsterPreview(mon, null);
+            string monsterStandaloneId = StandaloneCardIdentity.ResolveWireGuidString(mid);
             pkg.VisualBindingsByCustomId[mid] = new CustomCardVisualBinding
             {
                 CustomTemplateId = mid,
                 ModId = modId,
-                BaseVisualTemplateId = string.Empty,
+                StandaloneTemplateId = monsterStandaloneId,
+                BaseVisualTemplateId = monsterStandaloneId,
                 CardType = "CombatEncounter",
                 Size = "Medium",
                 TitleZh = preview.NameZh,
@@ -397,13 +406,15 @@ public static class ModLoader
                 patch.CustomMechanicsOverride,
                 pkgMechMap);
 
+            // 原位 Patch 不再硬编码 CardType="Item"/Size="Medium"/VisualTarget="ItemArt"，留空由 ModRegistry.CloneVisualBinding 从原版卡精确填充
             pkg.VisualBindingsByCustomId[tid] = new CustomCardVisualBinding
             {
                 CustomTemplateId = tid,
                 ModId = modId,
+                StandaloneTemplateId = tid,
                 BaseVisualTemplateId = tid,
-                CardType = "Item",
-                Size = "Medium",
+                CardType = string.Empty,
+                Size = string.Empty,
                 TitleZh = patch.TitleZh ?? string.Empty,
                 DescZh = patch.DescZh ?? string.Empty,
                 ActiveTooltipsZh = patch.ActiveTooltipsZh != null ? new List<string>(patch.ActiveTooltipsZh) : new List<string>(),
@@ -422,7 +433,7 @@ public static class ModLoader
                 CustomArtSha256 = artSha256,
                 CustomBgArtFile = normalizedBgArt,
                 CustomBgArtSha256 = bgArtSha256,
-                VisualTarget = "ItemArt",
+                VisualTarget = string.Empty,
                 IsPatchOverride = true,
                 IsCustomBorrowShell = false,
                 ArtRect = patch.ArtRect != null

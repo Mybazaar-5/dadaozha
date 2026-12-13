@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using System.Text.Json;
 using BazaarCore.Combat;
 using BazaarCore.Data;
 using BazaarCore.Engine;
@@ -10,6 +12,7 @@ using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
 using BazaarGameShared.Infra.Commands;
+using BazaarServer.Arena;
 using BazaarServer.Data;
 using BazaarServer.Game;
 using Xunit;
@@ -713,5 +716,384 @@ public sealed class Wave5MultiEnchantDeepAuditTests
         Assert.True(ValueAndConditionEvaluator.EvaluateCardCondition(weaponTagCond, belt, ps, evalCtx));
         Assert.True(ValueAndConditionEvaluator.EvaluateCardCondition(burnHiddenCond, belt, ps, evalCtx));
         Assert.True(ValueAndConditionEvaluator.EvaluateCardCondition(hasObsidianCond, belt, ps, evalCtx));
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // 7. ShopEngine 货架局部预览与查询 PlayerState 完整透传 MaxEnchantmentSlots
+    // ═════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void P0_ShopEngineShelfPreview_PropagatesMaxEnchantmentSlots_AndPreservesMultiEnchantAuras()
+    {
+        var katanaTpl = Repo.Value.GetCard(KatanaId)!;
+
+        // 7A) 完全体多重附魔局：货架局部预览与查询 PlayerState 必须透传 UnlimitedEnchantmentSlots，且多附魔副槽光环全部精确落地
+        var (multiRun, _) = CreateRun(
+            EHero.Vanessa,
+            new CustomRunRuleSet { SpecialModeId = ESpecialModeId.MultiEnchant },
+            seed: 20261231);
+        var multiShop = new ShopEngine(multiRun, Pool.Value, Repo.Value, multiRun.CustomRules);
+
+        var multiKatana = new CardInstance(katanaTpl, CardTier.Bronze, null, "shelf_katana_multi");
+        multiKatana.ApplyEnchantmentWithSlotLimit("Obsidian", DurationTarget.Permanent, false, CardInstance.UnlimitedEnchantmentSlots);
+        multiKatana.ApplyEnchantmentWithSlotLimit("Fiery", DurationTarget.Permanent, false, CardInstance.UnlimitedEnchantmentSlots);
+        multiKatana.ApplyEnchantmentWithSlotLimit("Shielded", DurationTarget.Permanent, false, CardInstance.UnlimitedEnchantmentSlots);
+        multiKatana.ApplyEnchantmentWithSlotLimit("Golden", DurationTarget.Permanent, false, CardInstance.UnlimitedEnchantmentSlots);
+        Assert.Equal("Golden", multiKatana.Enchantment);
+        Assert.Equal(4, multiKatana.GetAllEnchantments().Count);
+
+        var previewFactory = typeof(ShopEngine).GetMethod("CreateLocalShelfPreviewPlayerState", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(previewFactory);
+        var previewPs = Assert.IsType<PlayerState>(previewFactory!.Invoke(multiShop, new object?[] { multiKatana }));
+        Assert.Equal(CardInstance.UnlimitedEnchantmentSlots, previewPs.MaxEnchantmentSlots);
+
+        var dummyQueryMethod = typeof(ShopEngine).GetMethod("BuildDummyQueryPlayer", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(dummyQueryMethod);
+        var queryPs = Assert.IsType<PlayerState>(dummyQueryMethod!.Invoke(multiShop, new object[] { HeroNames.Vanessa, (int)multiRun.Day }));
+        Assert.Equal(CardInstance.UnlimitedEnchantmentSlots, queryPs.MaxEnchantmentSlots);
+
+        // 经 CreateEntryFromCoreInstance -> ApplyLocalShelfAuraAndSync 实跑货架预览：4 层附魔零截断且副槽 Obsidian/Fiery/Shielded 光环全部同步
+        var shelfEntry = multiShop.CreateEntryFromCoreInstance(multiKatana, isFree: false);
+        Assert.NotNull(shelfEntry.CoreCard);
+        Assert.Equal(4, shelfEntry.CoreCard!.GetAllEnchantments().Count);
+        Assert.Equal(30, shelfEntry.Attributes[ECardAttributeType.DamageAmount]);      // 副槽 Obsidian x2 (15 -> 30)
+        Assert.Equal(3, shelfEntry.Attributes[ECardAttributeType.BurnApplyAmount]);    // 副槽 Fiery (30 * 10% = 3)
+        Assert.Equal(30, shelfEntry.Attributes[ECardAttributeType.ShieldApplyAmount]); // 副槽 Shielded (30 * 100% = 30)
+
+        // 7B) ActiveRules 覆盖（AllEnchanted）+ ActiveHextechIds（棱彩军械库）组合 3 槽，不得被 ApplyLayeredPlayerStateTo 回落为 2 槽
+        var (armoryRun, _) = CreateRun(
+            EHero.Vanessa,
+            new CustomRunRuleSet(),
+            seed: 20261232,
+            "hex_p_prismatic_armory");
+        var overrideShop = new ShopEngine(
+            armoryRun,
+            Pool.Value,
+            Repo.Value,
+            new CustomRunRuleSet { MutatorIds = new List<string> { MutatorCatalog.AllEnchanted } });
+        var overridePreviewPs = Assert.IsType<PlayerState>(previewFactory.Invoke(overrideShop, new object?[] { null }));
+        Assert.Equal(3, overridePreviewPs.MaxEnchantmentSlots);
+
+        // 7C) 常规单槽对局预览携带 5 层附魔的卡面时，MaxEnchantmentSlots 至少保底 5 槽绝不静默截断为 1
+        var (stdRun, _) = CreateRun(EHero.Vanessa, new CustomRunRuleSet(), seed: 20261233);
+        var stdShop = new ShopEngine(stdRun, Pool.Value, Repo.Value, stdRun.CustomRules);
+        var fiveEnchKatana = new CardInstance(katanaTpl, CardTier.Bronze, null, "shelf_katana_5ench");
+        foreach (string e in new[] { "Obsidian", "Fiery", "Toxic", "Shielded", "Golden" })
+            fiveEnchKatana.ApplyEnchantmentWithSlotLimit(e, DurationTarget.Permanent, false, CardInstance.UnlimitedEnchantmentSlots);
+        var floorPreviewPs = Assert.IsType<PlayerState>(previewFactory.Invoke(stdShop, new object?[] { fiveEnchKatana }));
+        Assert.Equal(5, floorPreviewPs.MaxEnchantmentSlots);
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // 8. ArenaDuelService 3 处 PlayerState 构建完整保留多附魔上限（预览 / 对战 / Spec）
+    // ═════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void P0_ArenaDuelService_PreservesMaxEnchantmentSlots_AcrossPreviewSpecAndCombat()
+    {
+        // 8A) 模拟 3D 竞技场临时 RunState（CustomRules = SandboxLab，默认 1 槽）但盘面携带 4 层多附魔卡
+        var (arenaRun, _) = CreateRun(
+            EHero.Vanessa,
+            new CustomRunRuleSet { SpecialModeId = ESpecialModeId.SandboxLab },
+            seed: 20261234);
+        Assert.Equal(1, arenaRun.GetMaxEnchantmentSlots());
+
+        var katanaEntry = AddOwnedItem(arenaRun, KatanaId, ETier.Gold, EInventorySection.Hand, slot: 0, enchantment: "Obsidian");
+        var coreKatana = katanaEntry.CoreCard!;
+        coreKatana.ApplyEnchantmentWithSlotLimit("Fiery", DurationTarget.Permanent, false, CardInstance.UnlimitedEnchantmentSlots);
+        coreKatana.ApplyEnchantmentWithSlotLimit("Toxic", DurationTarget.Permanent, false, CardInstance.UnlimitedEnchantmentSlots);
+        coreKatana.ApplyEnchantmentWithSlotLimit("Golden", DurationTarget.Permanent, false, CardInstance.UnlimitedEnchantmentSlots);
+        Assert.Equal(4, coreKatana.GetAllEnchantments().Count);
+
+        var liveBuilder = typeof(ArenaDuelService).GetMethod("BuildArenaOutOfCombatLivePlayerState", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(liveBuilder);
+        var liveFromBoard = Assert.IsType<PlayerState>(liveBuilder!.Invoke(null, new object?[] { arenaRun, null }));
+        Assert.Equal(4, liveFromBoard.MaxEnchantmentSlots);
+
+        var multiRules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.MultiEnchant };
+        var liveFromMultiRule = Assert.IsType<PlayerState>(liveBuilder.Invoke(null, new object?[] { arenaRun, multiRules }));
+        Assert.Equal(CardInstance.UnlimitedEnchantmentSlots, liveFromMultiRule.MaxEnchantmentSlots);
+
+        // 8B) BuildFreshCombatSideAFromRun：竞技场开战构建 P1 战斗态绝不截断为 1 槽，且战中追加随机附魔可继续叠层
+        var sideASpec = new ArenaBoardSpec
+        {
+            Name = "多附魔测试盘",
+            Hero = "Vanessa",
+            Day = 10,
+            Level = 10,
+            HealthMax = 2500,
+        };
+        var p1Entries = arenaRun.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Type is ECardType.Item or ECardType.Skill or ECardType.SocketEffect)
+            .ToList();
+        var sideABuilder = typeof(ArenaDuelService).GetMethod("BuildFreshCombatSideAFromRun", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(sideABuilder);
+
+        var combatSideABoardFloor = Assert.IsType<PlayerState>(sideABuilder!.Invoke(null, new object?[] { arenaRun, sideASpec, p1Entries, null }));
+        Assert.Equal(4, combatSideABoardFloor.MaxEnchantmentSlots);
+        Assert.Equal(4, combatSideABoardFloor.Hand.Cards[0].GetAllEnchantments().Count);
+
+        var combatSideAMulti = Assert.IsType<PlayerState>(sideABuilder.Invoke(null, new object?[] { arenaRun, sideASpec, p1Entries, multiRules }));
+        Assert.Equal(CardInstance.UnlimitedEnchantmentSlots, combatSideAMulti.MaxEnchantmentSlots);
+        var combatClone = combatSideAMulti.CloneForCombat();
+        var simCard = combatClone.Hand.Cards[0];
+        var ctx = new RuleExecutionContext(Repo.Value, RuleScope.InCombat, combatClone, combatClone, new Random(2026))
+            .WithCards(simCard, simCard);
+        var randEnchant = new RuleNode
+        {
+            Type = "TActionCardEnchantRandom",
+            PreventOverride = false,
+            Duration = new RuleNode { Type = "TDeterminantDuration", DurationType = "UntilEndOfCombat" },
+            Target = new RuleNode { Type = "TTargetCardSelf" }
+        };
+        AbilityExecutor.ExecuteAction(randEnchant, simCard, ctx);
+        Assert.Equal(5, simCard.GetAllEnchantments().Count);
+        foreach (string perm in new[] { "Obsidian", "Fiery", "Toxic", "Golden" })
+            Assert.True(simCard.HasEnchantment(perm), $"竞技场战中附魔绝不能顶掉既有永久附魔：{perm}");
+
+        // 8C) BuildPlayerStateFromSpec：支持盘面虚拟海克斯（棱彩军械库 -> 2 槽）、自定义规则（MultiEnchant -> 64 槽）与显式槽位保底
+        var spec = new ArenaBoardSpec
+        {
+            Name = "Spec 多附魔检测",
+            Hero = "Vanessa",
+            Day = 10,
+            Level = 10,
+            HealthMax = 2500,
+            Items = new List<ArenaItemSpec>
+            {
+                new()
+                {
+                    TemplateId = KatanaId,
+                    Socket = 0,
+                    Tier = "Gold",
+                    Enchantment = "Golden",
+                }
+            },
+            Skills = new List<ArenaSkillSpec>
+            {
+                new()
+                {
+                    TemplateId = HextechAugmentCatalog.VisualBindingPrefix + "hex_p_prismatic_armory",
+                    Tier = "Diamond",
+                }
+            },
+        };
+
+        var psPrismatic = ArenaDuelService.BuildPlayerStateFromSpec(spec, "player", "ap", Repo.Value);
+        Assert.Equal(2, psPrismatic.MaxEnchantmentSlots);
+
+        var psMulti = ArenaDuelService.BuildPlayerStateFromSpec(spec, "player", "ap", Repo.Value, customRules: multiRules);
+        Assert.Equal(CardInstance.UnlimitedEnchantmentSlots, psMulti.MaxEnchantmentSlots);
+
+        var psOverride = ArenaDuelService.BuildPlayerStateFromSpec(spec, "opponent", "aopp", Repo.Value, maxEnchantmentSlotsOverride: 5);
+        Assert.Equal(5, psOverride.MaxEnchantmentSlots);
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // 9. PvpGhostPool.ToPlayerState 多附魔槽位保底（规则 / 分区 / 海克斯 / 盘面）
+    // ═════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void P0_PvpGhostPool_ToPlayerState_LiftsMaxEnchantmentSlots_ByRuleHextechPartitionAndBoardFloor()
+    {
+        // 9A) 普通单附魔（叠加 Tiny 缩格）标准幽灵：Tiny 严格正交不占附魔槽，保持单槽不误抬升
+        var stdGhost = new PvpGhostPool.GhostBoard
+        {
+            BoardId = "w5_ghost_std",
+            Day = 8,
+            Hero = "Vanessa",
+            Level = 8,
+            HealthMax = 2000,
+            Source = "custom",
+            PoolPartition = PvpGhostPool.StandardPartition,
+            Items = new List<PvpGhostPool.GhostItem>
+            {
+                new()
+                {
+                    Slot = 0,
+                    Width = 3,
+                    TemplateId = BeltId,
+                    Tier = "Diamond",
+                    Enchantment = "Golden",
+                    PermanentAdd = new Dictionary<string, double> { ["Tiny"] = 1 },
+                }
+            }
+        };
+        var stdPs = PvpGhostPool.ToPlayerState(stdGhost, Repo.Value);
+        Assert.Equal(1, stdPs.MaxEnchantmentSlots);
+        var stdBelt = Assert.Single(stdPs.Hand.Cards);
+        Assert.True(stdBelt.IsTiny);
+        Assert.Equal(1, stdBelt.NonTinyEnchantmentCount);
+
+        // 9B) 携带虚拟海克斯「棱彩军械库」的幽灵：默认抬升至 2 槽；叠加万物附魔规则抬升至 3 槽
+        var prismaticGhost = new PvpGhostPool.GhostBoard
+        {
+            BoardId = "w5_ghost_prismatic",
+            Day = 8,
+            Hero = "Vanessa",
+            Level = 8,
+            HealthMax = 2000,
+            Source = "custom",
+            PoolPartition = "hextech",
+            Items = new List<PvpGhostPool.GhostItem>
+            {
+                new() { Slot = 0, Width = 1, TemplateId = KatanaId, Tier = "Bronze", Enchantment = "Golden" }
+            },
+            Skills = new List<PvpGhostPool.GhostSkill>
+            {
+                new() { TemplateId = HextechAugmentCatalog.VisualBindingPrefix + "hex_p_prismatic_armory", Tier = "Diamond" }
+            }
+        };
+        var prismaticPs = PvpGhostPool.ToPlayerState(prismaticGhost, Repo.Value);
+        Assert.Equal(2, prismaticPs.MaxEnchantmentSlots);
+
+        var allEnchRules = new CustomRunRuleSet { MutatorIds = new List<string> { MutatorCatalog.AllEnchanted } };
+        var prismaticAllEnchPs = PvpGhostPool.ToPlayerState(prismaticGhost, Repo.Value, currentGameDataHash: null, customRules: allEnchRules);
+        Assert.Equal(3, prismaticAllEnchPs.MaxEnchantmentSlots);
+
+        // 9C) multi_enchant 分区（含无尽与 Mod 复合分区）：无需显式传入 customRules 亦自动抬升至 64 槽无上限
+        var multiPartGhost = new PvpGhostPool.GhostBoard
+        {
+            BoardId = "w5_ghost_multi_part",
+            Day = 10,
+            Hero = "Vanessa",
+            Level = 10,
+            HealthMax = 2500,
+            Source = "custom",
+            PoolPartition = "mod:abcdef123456+multi_enchant+endless",
+            Items = new List<PvpGhostPool.GhostItem>
+            {
+                new() { Slot = 0, Width = 1, TemplateId = KatanaId, Tier = "Bronze", Enchantment = "Golden" }
+            }
+        };
+        var multiPartPs = PvpGhostPool.ToPlayerState(multiPartGhost, Repo.Value);
+        Assert.Equal(CardInstance.UnlimitedEnchantmentSlots, multiPartPs.MaxEnchantmentSlots);
+
+        // 9D) 盘面携带 4 层附魔（主槽 Golden + 副槽 Obsidian/Fiery/Toxic）的幽灵：
+        //     即使无海克斯、非 multi_enchant 分区且未传 customRules，也按 NonTinyEnchantmentCount 保底 4 槽且副槽光环全生效
+        var fourEnchGhost = new PvpGhostPool.GhostBoard
+        {
+            BoardId = "w5_ghost_4ench",
+            Day = 10,
+            Hero = "Vanessa",
+            Level = 10,
+            HealthMax = 2500,
+            Source = "custom",
+            PoolPartition = PvpGhostPool.StandardPartition,
+            Items = new List<PvpGhostPool.GhostItem>
+            {
+                new()
+                {
+                    Slot = 0,
+                    Width = 1,
+                    TemplateId = KatanaId,
+                    Tier = "Bronze",
+                    Enchantment = "Golden",
+                    ExtraEnchantments = new List<string> { "Obsidian", "Fiery", "Toxic" },
+                }
+            }
+        };
+        var fourEnchPs = PvpGhostPool.ToPlayerState(fourEnchGhost, Repo.Value);
+        Assert.Equal(4, fourEnchPs.MaxEnchantmentSlots);
+        var ghostKatana = Assert.Single(fourEnchPs.Hand.Cards);
+        Assert.Equal(4, ghostKatana.GetAllEnchantments().Count);
+        AuraEngine.RecalculateAuras(fourEnchPs, null, RuleScope.OutOfCombat, day: 10, hour: 6, Repo.Value);
+        Assert.Equal(30, Math.Round(ghostKatana.GetAttribute("DamageAmount")));      // 副槽 Obsidian x2 (15 -> 30)
+        Assert.Equal(3, Math.Round(ghostKatana.GetAttribute("BurnApplyAmount")));    // 副槽 Fiery (30 * 10% = 3)
+        Assert.Equal(3, Math.Round(ghostKatana.GetAttribute("PoisonApplyAmount")));  // 副槽 Toxic (30 * 10% = 3)
+
+        // 若进一步注入 MultiEnchant 规则，战中追加随机附魔叠加到第 5 槽而不顶掉原有 4 个永久附魔
+        var multiRules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.MultiEnchant };
+        var fourEnchMultiPs = PvpGhostPool.ToPlayerState(fourEnchGhost, Repo.Value, currentGameDataHash: null, customRules: multiRules);
+        Assert.Equal(CardInstance.UnlimitedEnchantmentSlots, fourEnchMultiPs.MaxEnchantmentSlots);
+        var combatClone = fourEnchMultiPs.CloneForCombat();
+        var simCard = combatClone.Hand.Cards[0];
+        var ctx = new RuleExecutionContext(Repo.Value, RuleScope.InCombat, combatClone, combatClone, new Random(202612))
+            .WithCards(simCard, simCard);
+        var randEnchant = new RuleNode
+        {
+            Type = "TActionCardEnchantRandom",
+            PreventOverride = false,
+            Duration = new RuleNode { Type = "TDeterminantDuration", DurationType = "UntilEndOfCombat" },
+            Target = new RuleNode { Type = "TTargetCardSelf" }
+        };
+        AbilityExecutor.ExecuteAction(randEnchant, simCard, ctx);
+        Assert.Equal(5, simCard.GetAllEnchantments().Count);
+        foreach (string perm in new[] { "Golden", "Obsidian", "Fiery", "Toxic" })
+            Assert.True(simCard.HasEnchantment(perm), $"幽灵镜像战中附魔绝不能顶掉既有永久附魔：{perm}");
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // 10. ArenaItemSpec & ArenaDuelService 多重附魔 ExtraEnchantments 无损往返透传
+    // ═════════════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public void P0_ArenaItemSpec_RoundTripsExtraEnchantments_ThroughCloneJsonGhostAndPlayerState()
+    {
+        // 10A) 向后兼容反序列化：旧版不含 extraEnchantments 字段的 JSON 可零报错反序列化且 ExtraEnchantments == null
+        const string legacyJson = """{"templateId":"54f957f2-9522-486b-a7c6-bb234f74846c","socket":0,"tier":"Bronze","enchantment":"Golden"}""";
+        var legacySpec = JsonSerializer.Deserialize<ArenaItemSpec>(legacyJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        Assert.NotNull(legacySpec);
+        Assert.Equal("Golden", legacySpec!.Enchantment);
+        Assert.Null(legacySpec.ExtraEnchantments);
+
+        // 10B) 新版 JSON 反序列化 + Clone 深拷贝隔离
+        const string multiJson = """{"templateId":"54f957f2-9522-486b-a7c6-bb234f74846c","socket":0,"tier":"Bronze","enchantment":"Golden","extraEnchantments":["Obsidian","Fiery","Toxic"]}""";
+        var multiSpec = JsonSerializer.Deserialize<ArenaItemSpec>(multiJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        Assert.NotNull(multiSpec);
+        Assert.Equal(new[] { "Obsidian", "Fiery", "Toxic" }, multiSpec!.ExtraEnchantments);
+
+        var clonedSpec = multiSpec.Clone();
+        clonedSpec.ExtraEnchantments!.Add("Shielded");
+        Assert.Equal(3, multiSpec.ExtraEnchantments!.Count);
+        Assert.Equal(4, clonedSpec.ExtraEnchantments.Count);
+
+        // 10C) GhostBoard -> ArenaBoardSpec -> GhostBoard 双向无损透传（自动过滤 Tiny 与重复项）
+        var srcGhost = new PvpGhostPool.GhostBoard
+        {
+            BoardId = "w5_arena_rt",
+            Day = 10,
+            Hero = "Vanessa",
+            Level = 10,
+            HealthMax = 2500,
+            Source = "custom",
+            Items = new List<PvpGhostPool.GhostItem>
+            {
+                new()
+                {
+                    Slot = 0,
+                    Width = 1,
+                    TemplateId = KatanaId,
+                    Tier = "Bronze",
+                    Enchantment = "Golden",
+                    ExtraEnchantments = new List<string> { "Obsidian", "Fiery", "Tiny", "Golden", "Toxic", "fiery" },
+                }
+            }
+        };
+        var boardSpec = ArenaDuelService.ConvertGhostBoardToSpec(srcGhost, Repo.Value, "多附魔往返测试");
+        var specItem = Assert.Single(boardSpec.Items!);
+        Assert.Equal("Golden", specItem.Enchantment);
+        Assert.Equal(new[] { "Obsidian", "Fiery", "Toxic" }, specItem.ExtraEnchantments);
+
+        var convertToGhost = typeof(ArenaDuelService).GetMethod("ConvertSpecToGhostBoard", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(convertToGhost);
+        var roundTrippedGhost = Assert.IsType<PvpGhostPool.GhostBoard>(convertToGhost!.Invoke(null, new object?[] { boardSpec, Repo.Value }));
+        var rtItem = Assert.Single(roundTrippedGhost.Items);
+        Assert.Equal("Golden", rtItem.Enchantment);
+        Assert.Equal(new[] { "Obsidian", "Fiery", "Toxic" }, rtItem.ExtraEnchantments);
+
+        // 10D) BuildPlayerStateFromSpec 还原全部 4 层附魔、自动抬升 MaxEnchantmentSlots >= 4 且副槽光环真实生效
+        var arenaPs = ArenaDuelService.BuildPlayerStateFromSpec(boardSpec, "player", "ap", Repo.Value);
+        Assert.Equal(4, arenaPs.MaxEnchantmentSlots);
+        var arenaCard = Assert.Single(arenaPs.Hand.Cards);
+        Assert.Equal("Golden", arenaCard.Enchantment);
+        Assert.Equal(4, arenaCard.GetAllEnchantments().Count);
+        Assert.Equal(new[] { "Obsidian", "Fiery", "Toxic" }, arenaCard.ExtraEnchantments);
+        Assert.DoesNotContain("Tiny", arenaCard.ExtraTags, StringComparer.OrdinalIgnoreCase);
+
+        AuraEngine.RecalculateAuras(arenaPs, null, RuleScope.OutOfCombat, day: 10, hour: 6, Repo.Value);
+        Assert.Equal(30, Math.Round(arenaCard.GetAttribute("DamageAmount")));      // 副槽 Obsidian x2 (15 -> 30)
+        Assert.Equal(3, Math.Round(arenaCard.GetAttribute("BurnApplyAmount")));    // 副槽 Fiery (30 * 10% = 3)
+        Assert.Equal(3, Math.Round(arenaCard.GetAttribute("PoisonApplyAmount")));  // 副槽 Toxic (30 * 10% = 3)
     }
 }

@@ -6952,13 +6952,21 @@ internal static partial class CompatAuditPatch
 
             if (tpl != null)
             {
+                // Layer 1 纵深防御：仅同步官方合法标签，绝对拦截 "Tiny" 衍生伪标签与越界枚举值写入 Tags/HiddenTags；
+                // 对独立自定义卡（RFC 4122 UUIDv5）只消费其自身干净模板标签，零外部底壳污染。
                 if (tpl.HiddenTags != null)
                 {
-                    foreach (var ht in tpl.HiddenTags) desiredHidden.Add(ht);
+                    foreach (var ht in tpl.HiddenTags)
+                    {
+                        if (IsSafeSyncHiddenTag(ht)) desiredHidden.Add(ht);
+                    }
                 }
                 if (tpl.Tags != null)
                 {
-                    foreach (var tg in tpl.Tags) desiredTags.Add(tg);
+                    foreach (var tg in tpl.Tags)
+                    {
+                        if (IsSafeSyncCardTag(tg)) desiredTags.Add(tg);
+                    }
                 }
             }
 
@@ -6984,6 +6992,7 @@ internal static partial class CompatAuditPatch
                     {
                         foreach (var ht in enchDef.HiddenTags)
                         {
+                            if (!IsSafeSyncHiddenTag(ht)) continue;
                             if (!desiredHidden.Contains(ht)) enchAddedHidden.Add(ht);
                             desiredHidden.Add(ht);
                         }
@@ -6992,6 +7001,7 @@ internal static partial class CompatAuditPatch
                     {
                         foreach (var tg in enchDef.Tags)
                         {
+                            if (!IsSafeSyncCardTag(tg)) continue;
                             if (!desiredTags.Contains(tg)) enchAddedTags.Add(tg);
                             desiredTags.Add(tg);
                         }
@@ -7024,11 +7034,35 @@ internal static partial class CompatAuditPatch
 
             if (card.HiddenTags != null)
             {
-                foreach (var ht in desiredHidden) card.HiddenTags.Add(ht);
+                foreach (var ht in desiredHidden)
+                {
+                    if (IsSafeSyncHiddenTag(ht)) card.HiddenTags.Add(ht);
+                }
             }
             if (cardTags != null)
             {
-                foreach (var tg in desiredTags) cardTags.Add(tg);
+                foreach (var tg in desiredTags)
+                {
+                    if (IsSafeSyncCardTag(tg)) cardTags.Add(tg);
+                }
+            }
+
+            static bool IsSafeSyncCardTag(ECardTag tg)
+            {
+                int v = (int)tg;
+                if (v < (int)ECardTag.Weapon) return false;
+                if (v <= (int)ECardTag.Instrument) return true;
+                return Enum.IsDefined(typeof(ECardTag), tg)
+                    && !string.Equals(tg.ToString(), "Tiny", StringComparison.OrdinalIgnoreCase);
+            }
+
+            static bool IsSafeSyncHiddenTag(EHiddenTag ht)
+            {
+                int v = (int)ht;
+                if (v < (int)EHiddenTag.Damage) return false;
+                if (v <= (int)EHiddenTag.SpawnMusicNote) return true;
+                return Enum.IsDefined(typeof(EHiddenTag), ht)
+                    && !string.Equals(ht.ToString(), "Tiny", StringComparison.OrdinalIgnoreCase);
             }
 
             if (enchAddedTags.Count > 0 || enchAddedHidden.Count > 0)

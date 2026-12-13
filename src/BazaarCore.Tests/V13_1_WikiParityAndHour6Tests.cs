@@ -725,12 +725,12 @@ public sealed class V13_1_WikiParityAndHour6Tests
         sfShop.DealEncounterShelf(StreetFestivalId, isReroll: false, playerState: sfPs);
         Assert.True(sfRun.SelectionSet.Count >= 3, $"Street Festival 应至少产出 >= 3 个合法选项，实际: {sfRun.SelectionSet.Count}");
 
-        // 验证 Shrouded Figure 与 Finn's Big Bite 视觉回退（原生 IsAssetValid 保持白名单纯净，有效集与电线回退放行 4101c951）
+        // 验证 Shrouded Figure 与 Finn's Big Bite（零借壳架构：4101c951 在动态 GameData.db 原位修 ArtKey，直接通过 IsAssetValid 并保留真实原版 ID 绝不再借壳 68d8323d）
         var shroudedCore = fx.Repo.GetCard(ShroudedFigureId);
         Assert.NotNull(shroudedCore);
-        Assert.False(fx.Pool.IsAssetValid(FarmFreshIngredientsStepId), "原生 IsAssetValid 应严格保持白名单纯净");
+        Assert.True(fx.Pool.IsAssetValid(FarmFreshIngredientsStepId), "4101c951 已在动态 GameData.db 原位修复 ArtKey，IsAssetValid 应直接放行");
         Assert.Contains(FarmFreshIngredientsStepId, fx.Pool.GetEffectiveValidAssetIds()!);
-        Assert.Equal("68d8323d-acef-41fa-90ea-1771e5935b66", fx.Pool.ResolveSafeWireTemplateId(FarmFreshIngredientsStepId));
+        Assert.Equal(FarmFreshIngredientsStepId, fx.Pool.ResolveSafeWireTemplateId(FarmFreshIngredientsStepId), ignoreCase: true);
 
         // 4. Flambe 跳过悬空 G3 零报错并完整出 4 项
         var flRun = new RunState { RunId = "fl_1", GameModeId = fx.Pool.DefaultGameModeId, Hero = EHero.Vanessa, Day = 6, Hour = 1, RngSeed = 105 };

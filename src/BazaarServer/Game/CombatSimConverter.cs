@@ -4234,22 +4234,10 @@ public static class CombatSimConverter
                 return resolved.Value;
         }
 
-        // 若目标自定义卡可查到模板，优先按同 Type + Size 匹配官方非自定义模板 GUID 借壳，确保 Unity Addressables 绝不空引用
-        if (tpl != null)
-        {
-            Guid? sameTypeFallback = null;
-            foreach (var cand in repo.CardsById.Values)
-            {
-                if (cand.IsCustomModCard) continue;
-                if (!Guid.TryParse(cand.Id, out var candGuid) || candGuid == Guid.Empty) continue;
-                if (!string.Equals(cand.Type, tpl.Type, StringComparison.OrdinalIgnoreCase)) continue;
-                sameTypeFallback ??= candGuid;
-                if (string.Equals(cand.Size, tpl.Size, StringComparison.OrdinalIgnoreCase))
-                    return candGuid;
-            }
-            if (sameTypeFallback.HasValue)
-                return sameTypeFallback.Value;
-        }
+        // 零借壳：非 GUID 自定义卡确定性映射为独立 RFC 4122 UUIDv5，绝不再按 Type/Size 盲抓任意原版卡借壳
+        Guid standaloneGuid = StandaloneCardIdentity.ResolveWireGuid(coreTemplateId);
+        if (standaloneGuid != Guid.Empty)
+            return standaloneGuid;
 
         return fallbackOrigGuid;
     }

@@ -4,7 +4,6 @@
   "cards": [
     {
       "customId": "clockwork-forge:z_sword_custom_d83alo",
-      "baseVisualTemplateId": "34476196-7d30-4664-8fe3-e99411022a86",
       "type": "Item",
       "size": "Medium",
       "startingTier": "Bronze",

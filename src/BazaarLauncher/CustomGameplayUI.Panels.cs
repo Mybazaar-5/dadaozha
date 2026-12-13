@@ -1214,19 +1214,19 @@ internal sealed partial class CustomGameplayUI
         var bar = _ui.CreateCard("TopHeader", parent, NativeUguiFactory.ColHeaderBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 7, spacing: 6f);
         NativeUguiFactory.SetLayout(bar, minH: 66f);
 
-        var row = _ui.CreateHorizontalRow("HeaderRow", bar.transform, spacing: 10f);
+        var row = _ui.CreateHorizontalRow("HeaderRow", bar.transform, spacing: 7f);
 
-        var title = _ui.CreateText("Title", row.transform, "大盗扎 · 模式 · 沙盒 · Mod · 社交", 18f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
+        var title = _ui.CreateText("Title", row.transform, "大盗扎 · 控制台", 17.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
         title.enableAutoSizing = true;
-        title.fontSizeMin = 14.5f;
-        title.fontSizeMax = 18f;
-        NativeUguiFactory.SetLayout(title.gameObject, minW: 270f, prefW: 300f, minH: 36f);
+        title.fontSizeMin = 14f;
+        title.fontSizeMax = 17.5f;
+        NativeUguiFactory.SetLayout(title.gameObject, minW: 146f, prefW: 162f, minH: 36f);
 
         // 显眼【总览状态灯】（高度给足 50px，避免中文粗体行高超过半高被 TMP Ellipsis 整行裁切）
         var lamp = _ui.CreateBox("OverviewStatusLamp", row.transform, NativeUguiFactory.ColDefaultPillBg, rounded: true, raycastTarget: false);
         _overviewLampBg = lamp.GetComponent<Image>();
         _overviewLampBorder = _ui.AddOutlineOverlay(lamp.transform, NativeUguiFactory.ColDefaultPillBorder);
-        NativeUguiFactory.SetLayout(lamp, minW: 290f, flexW: 1f, minH: 48f, prefH: 50f);
+        NativeUguiFactory.SetLayout(lamp, minW: 210f, flexW: 1f, minH: 48f, prefH: 50f);
 
         var dotGo = new GameObject("Dot", typeof(RectTransform));
         dotGo.transform.SetParent(lamp.transform, worldPositionStays: false);
@@ -1255,29 +1255,61 @@ internal sealed partial class CustomGameplayUI
         ldrt.offsetMin = new Vector2(34f, 2f);
         ldrt.offsetMax = new Vector2(-10f, 0f);
 
-        // 显眼【一键恢复官方默认（全部关闭）】按钮
+        // 显眼【恢复官方默认】按钮
         _btnResetAllOfficial = _ui.CreateButton(
             "BtnResetAllOfficial",
             row.transform,
-            "一键恢复官方默认（全部关闭）",
-            13f,
+            "恢复官方默认",
+            12.5f,
             NativeUguiFactory.ColDangerBg,
             new Color(0.56f, 0.16f, 0.18f, 1f),
             NativeUguiFactory.ColCream,
             OnOneClickResetOfficialClicked,
             borderColor: NativeUguiFactory.ColDangerBorder,
-            fontStyle: FontStyles.Bold);
-        NativeUguiFactory.SetLayout(_btnResetAllOfficial.Root, minW: 204f, prefW: 216f, minH: 38f, prefH: 40f);
+            fontStyle: FontStyles.Bold,
+            padH: 6,
+            padV: 2);
+        NativeUguiFactory.SetLayout(_btnResetAllOfficial.Root, minW: 112f, prefW: 120f, minH: 36f, prefH: 38f);
 
-        _headerAccountText = _ui.CreateText("AccountInfo", row.transform, "", 13f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineRight, wrap: false);
-        NativeUguiFactory.SetLayout(_headerAccountText.gameObject, minW: 100f, prefW: 128f, minH: 34f);
+        _headerAccountText = _ui.CreateText("AccountInfo", row.transform, "", 12.5f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineRight, wrap: false);
+        NativeUguiFactory.SetLayout(_headerAccountText.gameObject, minW: 80f, prefW: 100f, minH: 34f);
 
-        // 右上紧凑微键：画面重置 + 回大厅 + 关闭（原版设置已归入 ESC → 设置 → 大盗扎）
+        // 右上常驻黑匣子诊断 + 快捷微键（任意页签抬头直达，不再塞入社交页）
+        var btnUploadDiag = _ui.CreateButton(
+            "BtnHeaderUploadDiag",
+            row.transform,
+            "一键上报云端",
+            12.2f,
+            new Color(0.11f, 0.42f, 0.30f, 1f),
+            new Color(0.16f, 0.54f, 0.39f, 1f),
+            Color.white,
+            UploadDiagnosticReportToServer,
+            borderColor: NativeUguiFactory.ColEmeraldText,
+            fontStyle: FontStyles.Bold,
+            padH: 6,
+            padV: 2);
+        NativeUguiFactory.SetLayout(btnUploadDiag.Root, minW: 98f, prefW: 104f, minH: 36f, prefH: 38f);
+
+        var btnExportDiag = _ui.CreateButton(
+            "BtnHeaderExportDiag",
+            row.transform,
+            "导出诊断",
+            12.2f,
+            NativeUguiFactory.ColBtnNormal,
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColCream,
+            ExportDiagnosticReportToDisk,
+            borderColor: NativeUguiFactory.ColGoldDim,
+            fontStyle: FontStyles.Bold,
+            padH: 6,
+            padV: 2);
+        NativeUguiFactory.SetLayout(btnExportDiag.Root, minW: 72f, prefW: 76f, minH: 36f, prefH: 38f);
+
         var btnVisualReset = _ui.CreateButton(
             "BtnHeaderVisualReset",
             row.transform,
             "画面重置",
-            12.5f,
+            12.2f,
             NativeUguiFactory.ColBtnNormal,
             NativeUguiFactory.ColBtnHover,
             NativeUguiFactory.ColGold,
@@ -1290,13 +1322,13 @@ internal sealed partial class CustomGameplayUI
             fontStyle: FontStyles.Bold,
             padH: 6,
             padV: 2);
-        NativeUguiFactory.SetLayout(btnVisualReset.Root, minW: 76f, prefW: 82f, minH: 36f, prefH: 38f);
+        NativeUguiFactory.SetLayout(btnVisualReset.Root, minW: 72f, prefW: 76f, minH: 36f, prefH: 38f);
 
         var btnReturnLobby = _ui.CreateButton(
             "BtnHeaderReturnLobby",
             row.transform,
             "回大厅",
-            12.5f,
+            12.2f,
             NativeUguiFactory.ColBtnNormal,
             NativeUguiFactory.ColBtnHover,
             NativeUguiFactory.ColCream,
@@ -1305,20 +1337,22 @@ internal sealed partial class CustomGameplayUI
             fontStyle: FontStyles.Bold,
             padH: 6,
             padV: 2);
-        NativeUguiFactory.SetLayout(btnReturnLobby.Root, minW: 66f, prefW: 72f, minH: 36f, prefH: 38f);
+        NativeUguiFactory.SetLayout(btnReturnLobby.Root, minW: 62f, prefW: 66f, minH: 36f, prefH: 38f);
 
         var btnClose = _ui.CreateButton(
             "BtnClose",
             row.transform,
             "× 关闭",
-            13.5f,
+            13f,
             NativeUguiFactory.ColBtnNormal,
             NativeUguiFactory.ColBtnHover,
             NativeUguiFactory.ColCream,
             ClosePanel,
             borderColor: NativeUguiFactory.ColGoldDim,
-            fontStyle: FontStyles.Bold);
-        NativeUguiFactory.SetLayout(btnClose.Root, minW: 76f, prefW: 80f, minH: 36f, prefH: 38f);
+            fontStyle: FontStyles.Bold,
+            padH: 6,
+            padV: 2);
+        NativeUguiFactory.SetLayout(btnClose.Root, minW: 68f, prefW: 72f, minH: 36f, prefH: 38f);
     }
 
     private void OpenNativeGameSettings()

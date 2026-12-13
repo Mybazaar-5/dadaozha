@@ -270,79 +270,105 @@ public sealed class ModRegistry : IModContentRegistry
         }
     }
 
-    private static CustomCardVisualBinding CloneVisualBinding(CustomCardVisualBinding binding, CardTemplate? vanillaCard) => new()
+    private static CustomCardVisualBinding CloneVisualBinding(CustomCardVisualBinding binding, CardTemplate? vanillaCard)
     {
-        InstanceId = binding.InstanceId,
-        CustomTemplateId = binding.CustomTemplateId,
-        ModId = binding.ModId,
-        BaseVisualTemplateId = vanillaCard?.Id ?? binding.BaseVisualTemplateId,
-        CardType = vanillaCard?.Type ?? binding.CardType,
-        Size = vanillaCard?.Size ?? binding.Size,
-        TitleZh = binding.TitleZh,
-        DescZh = binding.DescZh,
-        ActiveTooltipsZh = binding.ActiveTooltipsZh != null ? new List<string>(binding.ActiveTooltipsZh) : new List<string>(),
-        PassiveTooltipsZh = binding.PassiveTooltipsZh != null ? new List<string>(binding.PassiveTooltipsZh) : new List<string>(),
-        EnchantTooltipsZh = binding.EnchantTooltipsZh != null
-            ? binding.EnchantTooltipsZh.ToDictionary(
+        bool isHeroPortrait = string.Equals(binding.VisualTarget, "HeroPortrait", StringComparison.OrdinalIgnoreCase);
+        string resolvedStandaloneId = isHeroPortrait
+            ? string.Empty
+            : (binding.IsPatchOverride
+                ? (vanillaCard?.Id ?? (!string.IsNullOrWhiteSpace(binding.StandaloneTemplateId) ? binding.StandaloneTemplateId : binding.BaseVisualTemplateId))
+                : (!string.IsNullOrWhiteSpace(binding.StandaloneTemplateId)
+                    ? binding.StandaloneTemplateId
+                    : StandaloneCardIdentity.ResolveWireGuidString(binding.CustomTemplateId)));
+        string resolvedCardType = !string.IsNullOrWhiteSpace(vanillaCard?.Type)
+            ? vanillaCard!.Type
+            : (!string.IsNullOrWhiteSpace(binding.CardType) ? binding.CardType : "Item");
+        string resolvedSize = !string.IsNullOrWhiteSpace(vanillaCard?.Size)
+            ? vanillaCard!.Size
+            : (!string.IsNullOrWhiteSpace(binding.Size) ? binding.Size : "Medium");
+
+        return new CustomCardVisualBinding
+        {
+            InstanceId = binding.InstanceId,
+            CustomTemplateId = binding.CustomTemplateId,
+            ModId = binding.ModId,
+            StandaloneTemplateId = resolvedStandaloneId,
+            BaseVisualTemplateId = resolvedStandaloneId,
+            CardType = resolvedCardType,
+            Size = resolvedSize,
+            TitleZh = binding.TitleZh,
+            DescZh = binding.DescZh,
+            ActiveTooltipsZh = binding.ActiveTooltipsZh != null ? new List<string>(binding.ActiveTooltipsZh) : new List<string>(),
+            PassiveTooltipsZh = binding.PassiveTooltipsZh != null ? new List<string>(binding.PassiveTooltipsZh) : new List<string>(),
+            EnchantTooltipsZh = binding.EnchantTooltipsZh != null
+                ? binding.EnchantTooltipsZh.ToDictionary(
+                    kv => kv.Key,
+                    kv => new List<string>(kv.Value),
+                    StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase),
+            CustomArtFile = binding.CustomArtFile,
+            CustomArtSha256 = binding.CustomArtSha256,
+            ArtRect = binding.ArtRect != null
+                ? new CustomCardArtRect { Width = binding.ArtRect.Width, Height = binding.ArtRect.Height, CropMode = binding.ArtRect.CropMode }
+                : null,
+            Tags = binding.Tags != null ? new List<string>(binding.Tags) : new List<string>(),
+            AccentColor = binding.AccentColor,
+            // 双审备忘 #2：同步深拷贝全部新增契约属性及子对象新字段（含 HeroPortrait / FlipArtHorizontal）
+            IsPatchOverride = binding.IsPatchOverride,
+            IsCustomBorrowShell = false,
+            TitleEn = binding.TitleEn,
+            DescEn = binding.DescEn,
+            ActiveTooltipsEn = binding.ActiveTooltipsEn != null ? new List<string>(binding.ActiveTooltipsEn) : null,
+            PassiveTooltipsEn = binding.PassiveTooltipsEn != null ? new List<string>(binding.PassiveTooltipsEn) : null,
+            EnchantTooltipsEn = binding.EnchantTooltipsEn?.ToDictionary(
                 kv => kv.Key,
                 kv => new List<string>(kv.Value),
-                StringComparer.OrdinalIgnoreCase)
-            : new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase),
-        CustomArtFile = binding.CustomArtFile,
-        CustomArtSha256 = binding.CustomArtSha256,
-        ArtRect = binding.ArtRect != null
-            ? new CustomCardArtRect { Width = binding.ArtRect.Width, Height = binding.ArtRect.Height, CropMode = binding.ArtRect.CropMode }
-            : null,
-        Tags = binding.Tags != null ? new List<string>(binding.Tags) : new List<string>(),
-        AccentColor = binding.AccentColor,
-        // 双审备忘 #2：同步深拷贝全部 11 个新增契约属性及子对象新字段
-        IsPatchOverride = binding.IsPatchOverride,
-        IsCustomBorrowShell = binding.IsCustomBorrowShell,
-        TitleEn = binding.TitleEn,
-        DescEn = binding.DescEn,
-        ActiveTooltipsEn = binding.ActiveTooltipsEn != null ? new List<string>(binding.ActiveTooltipsEn) : null,
-        PassiveTooltipsEn = binding.PassiveTooltipsEn != null ? new List<string>(binding.PassiveTooltipsEn) : null,
-        EnchantTooltipsEn = binding.EnchantTooltipsEn?.ToDictionary(
-            kv => kv.Key,
-            kv => new List<string>(kv.Value),
-            StringComparer.OrdinalIgnoreCase),
-        VisualTarget = string.IsNullOrWhiteSpace(binding.VisualTarget)
-            ? CustomCardVisualBinding.ResolveDefaultVisualTarget(vanillaCard?.Type ?? binding.CardType)
-            : binding.VisualTarget,
-        CustomBgArtFile = binding.CustomBgArtFile,
-        CustomBgArtSha256 = binding.CustomBgArtSha256,
-        MonsterPreview = binding.MonsterPreview?.Clone(),
-        TierAttributes = binding.TierAttributes?.ToDictionary(
-            kv => kv.Key,
-            kv => new Dictionary<string, double>(kv.Value, StringComparer.OrdinalIgnoreCase),
-            StringComparer.OrdinalIgnoreCase),
-        EnchantmentPreviewOps = binding.EnchantmentPreviewOps?.ToDictionary(
-            kv => kv.Key,
-            kv => kv.Value.Select(op => new ResolvedPreviewAttrOp
+                StringComparer.OrdinalIgnoreCase),
+            VisualTarget = string.IsNullOrWhiteSpace(binding.VisualTarget)
+                ? CustomCardVisualBinding.ResolveDefaultVisualTarget(resolvedCardType)
+                : binding.VisualTarget,
+            CustomBgArtFile = binding.CustomBgArtFile,
+            CustomBgArtSha256 = binding.CustomBgArtSha256,
+            MonsterPreview = binding.MonsterPreview?.Clone(),
+            FlipArtHorizontal = binding.FlipArtHorizontal,
+            HeroPortraitHero = binding.HeroPortraitHero,
+            HeroPortraitScale = binding.HeroPortraitScale,
+            HeroPortraitOffsetX = binding.HeroPortraitOffsetX,
+            HeroPortraitOffsetY = binding.HeroPortraitOffsetY,
+            HeroPortraitHideAnimatedSpine = binding.HeroPortraitHideAnimatedSpine,
+            HeroPortraitTargetSkinId = binding.HeroPortraitTargetSkinId,
+            TierAttributes = binding.TierAttributes?.ToDictionary(
+                kv => kv.Key,
+                kv => new Dictionary<string, double>(kv.Value, StringComparer.OrdinalIgnoreCase),
+                StringComparer.OrdinalIgnoreCase),
+            EnchantmentPreviewOps = binding.EnchantmentPreviewOps?.ToDictionary(
+                kv => kv.Key,
+                kv => kv.Value.Select(op => new ResolvedPreviewAttrOp
+                {
+                    Attribute = op.Attribute,
+                    Operation = op.Operation,
+                    Value = op.Value,
+                    SourceAttribute = op.SourceAttribute,
+                    SourceMultiplier = op.SourceMultiplier,
+                    SourceAddOffset = op.SourceAddOffset
+                }).ToList(),
+                StringComparer.OrdinalIgnoreCase),
+            CounterDisplays = binding.CounterDisplays?.Select(cd => new ResolvedCounterDisplay
             {
-                Attribute = op.Attribute,
-                Operation = op.Operation,
-                Value = op.Value,
-                SourceAttribute = op.SourceAttribute,
-                SourceMultiplier = op.SourceMultiplier,
-                SourceAddOffset = op.SourceAddOffset
-            }).ToList(),
-            StringComparer.OrdinalIgnoreCase),
-        CounterDisplays = binding.CounterDisplays?.Select(cd => new ResolvedCounterDisplay
-        {
-            LabelZh = cd.LabelZh,
-            SyncAttribute = cd.SyncAttribute,
-            MaxValue = cd.MaxValue,
-            MaxAttr = cd.MaxAttr,
-            ColorHex = cd.ColorHex,
-            HideWhenZero = cd.HideWhenZero,
-            Style = cd.Style,
-            ValueType = cd.ValueType,
-            Format = cd.Format,
-            Unit = cd.Unit,
-            Position = cd.Position
-        }).ToList()
-    };
+                LabelZh = cd.LabelZh,
+                SyncAttribute = cd.SyncAttribute,
+                MaxValue = cd.MaxValue,
+                MaxAttr = cd.MaxAttr,
+                ColorHex = cd.ColorHex,
+                HideWhenZero = cd.HideWhenZero,
+                Style = cd.Style,
+                ValueType = cd.ValueType,
+                Format = cd.Format,
+                Unit = cd.Unit,
+                Position = cd.Position
+            }).ToList()
+        };
+    }
 
     /// <summary>
     /// 直接校验并原子加载一组内存构造的 <see cref="ModPackage"/>（适用于单元测试、热补丁或远程包注入）。
@@ -573,16 +599,13 @@ public sealed class ModRegistry : IModContentRegistry
             if (synthesizedLoc != null)
                 modLocDocs.Add(synthesizedLoc);
 
-            // 新建自定义卡牌转换
+            // 新建自定义卡牌转换（零借壳：直接独立生成 CardTemplate，不再查找 BaseVisualTemplateId）
             foreach (var cardDef in pkg.Cards)
             {
-                var baseVisual = baseRepo.GetCard(cardDef.BaseVisualTemplateId);
-                if (baseVisual != null)
-                {
-                    var tpl = cardDef.ToCardTemplate(baseVisual, modId);
-                    mergedCardsById[tpl.Id] = tpl;
-                }
-                if (!string.IsNullOrWhiteSpace(cardDef.CustomId) && cardDef.CounterDisplays is { Count: > 0 })
+                if (string.IsNullOrWhiteSpace(cardDef.CustomId)) continue;
+                var tpl = cardDef.ToCardTemplate(modId);
+                mergedCardsById[tpl.Id] = tpl;
+                if (cardDef.CounterDisplays is { Count: > 0 })
                     cardLevelDisplaysById[cardDef.CustomId.Trim()] = new List<MechanicCounterDisplay>(cardDef.CounterDisplays);
             }
 
@@ -620,21 +643,17 @@ public sealed class ModRegistry : IModContentRegistry
             {
                 totalEvents++;
                 var evCardDef = ev.ToCardDefinition();
-                var evBase = baseRepo.GetCard(evCardDef.BaseVisualTemplateId);
-                if (evBase != null)
+                if (!string.IsNullOrWhiteSpace(evCardDef.CustomId))
                 {
-                    var tpl = evCardDef.ToCardTemplate(evBase, modId);
+                    var tpl = evCardDef.ToCardTemplate(modId);
                     mergedCardsById[tpl.Id] = tpl;
                 }
 
                 foreach (var step in ev.Steps)
                 {
-                    var stepBase = baseRepo.GetCard(step.BaseVisualTemplateId);
-                    if (stepBase != null)
-                    {
-                        var tpl = step.ToCardTemplate(stepBase, modId);
-                        mergedCardsById[tpl.Id] = tpl;
-                    }
+                    if (string.IsNullOrWhiteSpace(step.CustomId)) continue;
+                    var tpl = step.ToCardTemplate(modId);
+                    mergedCardsById[tpl.Id] = tpl;
                 }
 
                 if (ev.CombatMonster != null)
@@ -747,24 +766,20 @@ public sealed class ModRegistry : IModContentRegistry
                     mergedCardsById[c.Id] = c;
                     if (c.IsCustomModCard && !visualBindingsMap.ContainsKey(c.Id))
                     {
-                        string baseVisualId = Guid.TryParse(c.Id, out _)
-                            ? c.Id
-                            : (baseRepo.CardsById.Values
-                                .FirstOrDefault(b => !b.IsCustomModCard &&
-                                                     string.Equals(b.Type, c.Type, StringComparison.OrdinalIgnoreCase) &&
-                                                     Guid.TryParse(b.Id, out _) &&
-                                                     (whitelist == null || whitelist.Contains(b.Id)))
-                                ?.Id ?? "5e17cfc3-25c0-4a74-8a33-07ee972e6f6e");
+                        string standaloneId = StandaloneCardIdentity.ResolveWireGuidString(c.Id);
                         visualBindingsMap[c.Id] = new CustomCardVisualBinding
                         {
                             CustomTemplateId = c.Id,
                             ModId = string.IsNullOrWhiteSpace(c.CustomModOrigin) ? "provider" : c.CustomModOrigin!,
                             CardType = string.IsNullOrWhiteSpace(c.Type) ? "Item" : c.Type,
                             Size = string.IsNullOrWhiteSpace(c.Size) ? "Medium" : c.Size,
-                            BaseVisualTemplateId = baseVisualId,
+                            StandaloneTemplateId = standaloneId,
+                            BaseVisualTemplateId = standaloneId,
+                            VisualTarget = CustomCardVisualBinding.ResolveDefaultVisualTarget(c.Type),
                             TitleZh = c.Localization?.Title?.Text ?? c.InternalName ?? c.Id,
                             DescZh = c.InternalDescription ?? string.Empty,
                             IsPatchOverride = false,
+                            IsCustomBorrowShell = false,
                         };
                     }
                 }

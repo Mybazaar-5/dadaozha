@@ -271,10 +271,126 @@
     }).join('');
   }
 
-  // 默认合规原版白名单奇遇载体（经过 valid_card_ids.json 核验）
-  const DEFAULT_EVENT_VISUAL = '11287697-dd45-4edc-9539-780a26001043';
-  const DEFAULT_STEP_VISUAL = '0659ca31-9f4d-412e-84b2-d535b502afa6';
-  const DEFAULT_ITEM_SMALL_VISUAL = '03b1fd16-6b0d-4847-a76f-6c586f7c5958';
+  // 零借壳独立原生卡 UUIDv5 命名空间（与后端 StandaloneCardIdentity.ModCardNamespace 严格一致）
+  const MOD_CARD_UUID_NAMESPACE = '7b4f9c2e-5a18-4d63-9e41-2c8a6f0d3b17';
+  const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const legacyShellMap = new WeakMap();
+
+  function sha1Bytes(inputBytes) {
+    const len = inputBytes.length;
+    const bitLenHi = Math.floor((len * 8) / 0x100000000);
+    const bitLenLo = (len * 8) >>> 0;
+    const paddedLen = (((len + 9) + 63) >> 6) << 6;
+    const buf = new Uint8Array(paddedLen);
+    buf.set(inputBytes);
+    buf[len] = 0x80;
+    const view = new DataView(buf.buffer);
+    view.setUint32(paddedLen - 8, bitLenHi, false);
+    view.setUint32(paddedLen - 4, bitLenLo, false);
+
+    let h0 = 0x67452301;
+    let h1 = 0xefcdab89;
+    let h2 = 0x98badcfe;
+    let h3 = 0x10325476;
+    let h4 = 0xc3d2e1f0;
+    const w = new Uint32Array(80);
+
+    for (let offset = 0; offset < paddedLen; offset += 64) {
+      for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+      for (let i = 16; i < 80; i++) {
+        const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+        w[i] = ((x << 1) | (x >>> 31)) >>> 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4;
+      for (let i = 0; i < 80; i++) {
+        let f, k;
+        if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5a827999; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+        else { f = b ^ c ^ d; k = 0xca62c1d6; }
+        const tmp = ((((a << 5) | (a >>> 27)) >>> 0) + f + e + k + w[i]) >>> 0;
+        e = d; d = c; c = ((b << 30) | (b >>> 2)) >>> 0; b = a; a = tmp;
+      }
+      h0 = (h0 + a) >>> 0;
+      h1 = (h1 + b) >>> 0;
+      h2 = (h2 + c) >>> 0;
+      h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0;
+    }
+
+    const out = new Uint8Array(20);
+    const outView = new DataView(out.buffer);
+    outView.setUint32(0, h0, false);
+    outView.setUint32(4, h1, false);
+    outView.setUint32(8, h2, false);
+    outView.setUint32(12, h3, false);
+    outView.setUint32(16, h4, false);
+    return out;
+  }
+
+  function computeStandaloneWireUuid(logicalId) {
+    const trimmed = String(logicalId || '').trim();
+    if (!trimmed) return '';
+    if (GUID_REGEX.test(trimmed)) return trimmed.toLowerCase();
+    const nsHex = MOD_CARD_UUID_NAMESPACE.replace(/-/g, '');
+    const nsBytes = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) nsBytes[i] = parseInt(nsHex.slice(i * 2, i * 2 + 2), 16);
+    const nameBytes = new TextEncoder().encode(trimmed.toLowerCase());
+    const combined = new Uint8Array(nsBytes.length + nameBytes.length);
+    combined.set(nsBytes, 0);
+    combined.set(nameBytes, nsBytes.length);
+    const hash = sha1Bytes(combined);
+    const bytes = hash.slice(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50; // RFC 4122 Version 5
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 Variant
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+  }
+
+  function recordAndStripLegacyShellOnLoad(ws) {
+    if (!ws) return;
+    const capture = (obj) => {
+      if (!obj || typeof obj !== 'object') return;
+      if (typeof obj.baseVisualTemplateId === 'string' && obj.baseVisualTemplateId.trim()) {
+        legacyShellMap.set(obj, obj.baseVisualTemplateId.trim());
+      }
+    };
+    (ws.cards || []).forEach(capture);
+    (ws.events || []).forEach((ev) => {
+      capture(ev);
+      (ev?.steps || []).forEach(capture);
+    });
+  }
+
+  function buildCleanWorkspacePayload(ws) {
+    const cloned = JSON.parse(JSON.stringify(ws));
+    (cloned.cards || []).forEach((c) => { if (c) delete c.baseVisualTemplateId; });
+    (cloned.events || []).forEach((ev) => {
+      if (!ev) return;
+      delete ev.baseVisualTemplateId;
+      (ev.steps || []).forEach((st) => { if (st) delete st.baseVisualTemplateId; });
+    });
+    return cloned;
+  }
+
+  function updateStandaloneUuidReadout(inputId, noticeId, logicalId, obj) {
+    const inputEl = $(inputId);
+    if (inputEl) {
+      const uuid = computeStandaloneWireUuid(logicalId);
+      inputEl.value = uuid ? `${uuid}（独立原生 · 零借壳）` : '';
+    }
+    const noticeEl = $(noticeId);
+    if (noticeEl) {
+      const legacy = (obj && (legacyShellMap.get(obj) || obj.baseVisualTemplateId)) || '';
+      if (legacy) {
+        noticeEl.textContent = `只读兼容提示：老项目曾含已废弃的借壳底板（${legacy}），引擎已忽略，保存时将自动清理导出。`;
+        noticeEl.classList.remove('hidden');
+      } else {
+        noticeEl.textContent = '';
+        noticeEl.classList.add('hidden');
+      }
+    }
+  }
 
   const state = {
     meta: null,
@@ -628,6 +744,7 @@
     state.workspace.modes = state.workspace.modes || [];
     state.workspace.mechanics = state.workspace.mechanics || [];
     state.workspace.mutators = state.workspace.mutators || [];
+    recordAndStripLegacyShellOnLoad(state.workspace);
     state.assets = res.data.assets || [];
     state.selectedCardIdx = state.workspace.cards.length > 0 ? 0 : -1;
     state.selectedPatchIdx = -1;
@@ -724,10 +841,27 @@
       return false;
     }
     readManifestForm();
-    const res = await apiFetch('/api/workshop/mods', { method: 'POST', json: state.workspace });
+    const cleanPayload = buildCleanWorkspacePayload(state.workspace);
+    const res = await apiFetch('/api/workshop/mods', { method: 'POST', json: cleanPayload });
     if (!res.ok) {
       toast(`保存失败：${res.data?.error || res.status}`, 'err');
       return false;
+    }
+    // 保存成功后同步清理内存草稿中残留的老项目废弃字段，保持前后端零借壳一致
+    (state.workspace.cards || []).forEach((c) => { if (c) { delete c.baseVisualTemplateId; legacyShellMap.delete(c); } });
+    (state.workspace.events || []).forEach((ev) => {
+      if (!ev) return;
+      delete ev.baseVisualTemplateId;
+      legacyShellMap.delete(ev);
+      (ev.steps || []).forEach((st) => { if (st) { delete st.baseVisualTemplateId; legacyShellMap.delete(st); } });
+    });
+    if (state.selectedCardIdx >= 0 && state.workspace.cards[state.selectedCardIdx]) {
+      const curCard = state.workspace.cards[state.selectedCardIdx];
+      updateStandaloneUuidReadout('ceStandaloneUuid', 'ceLegacyVisualNotice', curCard.customId, curCard);
+    }
+    if (state.selectedEventIdx >= 0 && state.workspace.events[state.selectedEventIdx]) {
+      const curEv = state.workspace.events[state.selectedEventIdx];
+      updateStandaloneUuidReadout('evStandaloneUuid', 'evLegacyVisualNotice', curEv.eventId, curEv);
     }
     state.currentModId = res.data.modId;
     markDirty(false);
@@ -796,13 +930,14 @@
     const modId = state.workspace.manifest.id;
     if (action === 'clone') {
       const draft = res.data.cloneDraftTemplate;
+      delete draft.baseVisualTemplateId;
       const slugBase = (draft.customId.split(':')[1] || 'custom_card').replace(/[^a-z0-9_]/gi, '_');
       draft.customId = generateUniqueCardId(modId, slugBase);
       draft.spawningEligibility = draft.spawningEligibility || 'Always';
       state.workspace.cards.push(draft);
       state.selectedCardIdx = state.workspace.cards.length - 1;
       state.selectedPatchIdx = -1;
-      toast(`已复制「${res.data.titleZh}」为新卡，并自动生成防撞编号！`);
+      toast(`已复制「${res.data.titleZh}」为零借壳独立新卡，并自动分配唯一 UUIDv5！`);
     } else {
       const patch = res.data.patchDraftTemplate;
       const existing = state.workspace.patches.findIndex((p) => p.targetTemplateId === templateId);
@@ -896,7 +1031,7 @@
   function populateCustomCardForm(card) {
     $('ceHeading').textContent = card.titleZh || card.customId;
     $('ceCustomId').value = card.customId || '';
-    $('ceBaseVisualId').value = card.baseVisualTemplateId || '';
+    updateStandaloneUuidReadout('ceStandaloneUuid', 'ceLegacyVisualNotice', card.customId, card);
     $('ceTitleZh').value = card.titleZh || '';
     $('ceTitleEn').value = card.titleEn || '';
     $('ceType').value = card.type || 'Item';
@@ -1475,7 +1610,7 @@
     if (!ev) return;
 
     $('evId').value = ev.eventId || '';
-    $('evBaseVisualId').value = ev.baseVisualTemplateId || DEFAULT_EVENT_VISUAL;
+    updateStandaloneUuidReadout('evStandaloneUuid', 'evLegacyVisualNotice', ev.eventId, ev);
     if ($('evType')) $('evType').value = ev.eventType || 'EventEncounter';
     $('evTitleZh').value = ev.titleZh || '';
     if ($('evTitleEn')) $('evTitleEn').value = ev.titleEn || '';
@@ -1755,7 +1890,7 @@
     }
     $('gatesGrid').innerHTML = '<div class="empty-hint">压测引擎运行中...</div>';
 
-    const payload = useInMemoryDraft ? { draft: state.workspace, matches: 50, seed: 2026131 } : { matches: 50, seed: 2026131 };
+    const payload = useInMemoryDraft ? { draft: buildCleanWorkspacePayload(state.workspace), matches: 50, seed: 2026131 } : { matches: 50, seed: 2026131 };
     const res = await apiFetch(`/api/workshop/mods/${encodeURIComponent(modId)}/validate`, {
       method: 'POST',
       json: payload,
@@ -2185,7 +2320,6 @@
       const idx = state.workspace.cards.length + 1;
       const newCard = {
         customId: generateUniqueCardId(modId, `custom_item_${idx}`),
-        baseVisualTemplateId: DEFAULT_ITEM_SMALL_VISUAL,
         type: 'Item', size: 'Small', startingTier: 'Bronze', spawningEligibility: 'Always',
         heroes: ['Vanessa', 'Dooley', 'Pygmalien', 'Mak', 'Karnok', 'Jules', 'Stelle', 'Hero8'], tags: ['Weapon'], hiddenTags: ['Damage'],
         titleZh: `原创星港短刃 #${idx}`, titleEn: `Custom Blade ${idx}`,
@@ -2227,8 +2361,10 @@
       renderMineLists();
       updateLivePreview(card);
     });
-    bindCe('ceCustomId', (c, v) => { c.customId = v.trim(); });
-    bindCe('ceBaseVisualId', (c, v) => { c.baseVisualTemplateId = v.trim(); });
+    bindCe('ceCustomId', (c, v) => {
+      c.customId = v.trim();
+      updateStandaloneUuidReadout('ceStandaloneUuid', 'ceLegacyVisualNotice', c.customId, c);
+    });
     bindCe('ceTitleZh', (c, v) => { c.titleZh = v; $('ceHeading').textContent = v || c.customId; });
     bindCe('ceTitleEn', (c, v) => { c.titleEn = v; });
     bindCe('ceType', (c, v) => {
@@ -2276,6 +2412,7 @@
       const hint = (card.customId.split(':')[1] || 'card').replace(/_[a-z0-9]{6}$/i, '');
       card.customId = generateUniqueCardId(state.workspace.manifest.id, hint);
       $('ceCustomId').value = card.customId;
+      updateStandaloneUuidReadout('ceStandaloneUuid', 'ceLegacyVisualNotice', card.customId, card);
       markDirty(true);
       renderMineLists();
       toast(`已重新生成防撞编号：${card.customId}`);
@@ -2460,7 +2597,6 @@
       state.workspace.events.push({
         eventId: `${modId}:event_custom_${idx}`,
         eventType: 'EventEncounter',
-        baseVisualTemplateId: DEFAULT_EVENT_VISUAL,
         titleZh: `自定义奇遇 #${idx}`,
         descZh: '一段充满机遇的星港奇遇。',
         heroes: ['Common'], minDay: 2, maxDay: 10, weight: 5.0,
@@ -2468,7 +2604,6 @@
           {
             customId: `${modId}:step_custom_${idx}_a`,
             type: 'EncounterStep', size: 'Medium', startingTier: 'Bronze',
-            baseVisualTemplateId: DEFAULT_STEP_VISUAL,
             titleZh: '领取 6 金币补给',
             descZh: '立刻获得 6 金币。',
             attributes: { BuyPrice: 0 },
@@ -2502,8 +2637,10 @@
       renderEventList();
       renderEventDag();
     });
-    bindEv('evId', (e, el) => { e.eventId = el.value.trim(); });
-    bindEv('evBaseVisualId', (e, el) => { e.baseVisualTemplateId = el.value.trim(); });
+    bindEv('evId', (e, el) => {
+      e.eventId = el.value.trim();
+      updateStandaloneUuidReadout('evStandaloneUuid', 'evLegacyVisualNotice', e.eventId, e);
+    });
     bindEv('evType', (e, el) => {
       e.eventType = el.value || 'EventEncounter';
       $('evCombatMonsterWrap')?.classList.toggle('hidden', e.eventType !== 'CombatEncounter');
@@ -2555,7 +2692,6 @@
       ev.steps.push({
         customId: `${modId}:step_${Date.now().toString(36)}_${idx}`,
         type: 'EncounterStep', size: 'Medium', startingTier: 'Bronze',
-        baseVisualTemplateId: DEFAULT_STEP_VISUAL,
         titleZh: `奇遇选项 #${idx}`, descZh: '获得 4 金币。',
         attributes: { BuyPrice: 0 },
         abilities: {
@@ -2622,6 +2758,7 @@
         });
       };
       (state.workspace.cards || []).forEach((c) => {
+        if ('baseVisualTemplateId' in c) { delete c.baseVisualTemplateId; legacyShellMap.delete(c); fixed++; }
         fixAttrMap(c.attributes);
         Object.values(c.abilities || {}).forEach((ab) => fixRuleTree(ab, false));
         Object.values(c.auras || {}).forEach((au) => {
@@ -2645,7 +2782,9 @@
         }
       });
       (state.workspace.events || []).forEach((ev) => {
+        if ('baseVisualTemplateId' in ev) { delete ev.baseVisualTemplateId; legacyShellMap.delete(ev); fixed++; }
         (ev.steps || []).forEach((st) => {
+          if ('baseVisualTemplateId' in st) { delete st.baseVisualTemplateId; legacyShellMap.delete(st); fixed++; }
           fixAttrMap(st.attributes);
           Object.values(st.abilities || {}).forEach((ab) => {
             if (!ab.trigger || !ab.trigger.$type) {

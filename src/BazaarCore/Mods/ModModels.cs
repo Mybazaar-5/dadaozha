@@ -262,7 +262,7 @@ public sealed class CustomEventSchedule
 
 /// <summary>
 /// 自定义卡牌 / 技能 / 奇遇事件 / 奇遇步骤 / 野怪战斗定义（对应 mods/&lt;mod-id&gt;/cards/*.json）。
-/// 强制要求合法的 <see cref="BaseVisualTemplateId"/>（同 Type 且 Item 同 Size）以彻底防范原版客户端白块与 Addressables 崩溃。
+/// 零借壳（Zero-Shell）架构下，每张自定义卡由 <see cref="StandaloneCardIdentity"/> 确定性生成独立 RFC 4122 UUIDv5 并自动绑定纯净中性 ArtKey，彻底告别借用原版载体壳。
 /// </summary>
 public sealed class CustomCardDefinition
 {
@@ -276,9 +276,11 @@ public sealed class CustomCardDefinition
     [JsonPropertyName("customId")]
     public string CustomId { get; set; } = string.Empty;
 
-    /// <summary>用于网络协议下发与客户端 3D 载体渲染的原版白名单模板 GUID（必须存在于白名单且同 Type、Item 同 Size）。</summary>
+    /// <summary>已废弃：仅保留向后兼容反序列化老 Mod JSON，引擎 100% 忽略不再借壳。</summary>
+    [Obsolete("零借壳架构已废弃原版载体壳，引擎 100% 忽略此字段并自动为自定义卡生成独立 UUIDv5。")]
     [JsonPropertyName("baseVisualTemplateId")]
-    public string BaseVisualTemplateId { get; set; } = string.Empty;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BaseVisualTemplateId { get; set; }
 
     /// <summary>卡牌类型：Item | Skill | EventEncounter | EncounterStep | PedestalEncounter | CombatEncounter。</summary>
     [JsonPropertyName("type")]
@@ -559,10 +561,11 @@ public sealed class CustomCardDefinition
     }
 
     /// <summary>
-    /// 结合已校验的原版载体模板转换为运行时可由 CombatSimulator / SpawnQueryEngine 直接执行的标准 <see cref="CardTemplate"/>。
+    /// 零借壳独立转换为运行时可由 CombatSimulator / SpawnQueryEngine 直接执行的标准 <see cref="CardTemplate"/>（内部 100% 忽略可选的 <paramref name="baseVisualTemplate"/>）。
     /// </summary>
-    public CardTemplate ToCardTemplate(CardTemplate baseVisualTemplate, string modId)
+    public CardTemplate ToCardTemplate(string modId, CardTemplate? baseVisualTemplate = null)
     {
+        _ = baseVisualTemplate; // 零借壳架构：彻底忽略任何原版载体壳，绝不继承原版 ArtKey/AudioKey
         var titleText = !string.IsNullOrWhiteSpace(TitleZh) ? TitleZh : (TitleEn ?? CustomId);
         var descText = !string.IsNullOrWhiteSpace(DescZh) ? DescZh : (DescEn ?? string.Empty);
 
@@ -583,14 +586,29 @@ public sealed class CustomCardDefinition
                 Content = new LocalizedText { Key = OverlayLocalizationStore.ComputeOfficialMd5Hash(tip), Text = tip }
             });
         }
+        bool isItemOrSkill = string.Equals(Type, "Item", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Type, "Skill", StringComparison.OrdinalIgnoreCase);
+        if (tooltips.Count == 0 && isItemOrSkill && !string.IsNullOrWhiteSpace(descText))
+        {
+            // 原版 GameData.db 的 Item/Skill 正文 100% 依赖 Localization.Tooltips + Tiers[*].TooltipIds，
+            // 当 Mod 仅填写 descZh/descEn 未写 activeTooltipsZh/passiveTooltipsZh 时自动回填 1 条 Passive 词条防空白。
+            string trimmedDesc = descText.Trim();
+            tooltips.Add(new TooltipEntry
+            {
+                TooltipType = "Passive",
+                Content = new LocalizedText { Key = OverlayLocalizationStore.ComputeOfficialMd5Hash(trimmedDesc), Text = trimmedDesc }
+            });
+        }
 
         Dictionary<string, TierData>? clonedTiers = null;
         if (Tiers != null && Tiers.Count > 0)
         {
             bool autoFillAbilities = Abilities.Count > 0 && !Tiers.Values.Any(t => t.AbilityIds.Count > 0);
             bool autoFillAuras = Auras.Count > 0 && !Tiers.Values.Any(t => t.AuraIds.Count > 0);
+            bool autoFillTooltips = tooltips.Count > 0 && !Tiers.Values.Any(t => t.TooltipIds.Count > 0);
             var allAbilityKeys = autoFillAbilities ? Abilities.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList() : null;
             var allAuraKeys = autoFillAuras ? Auras.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList() : null;
+            var allTooltipIds = autoFillTooltips ? Enumerable.Range(0, tooltips.Count).ToList() : null;
 
             // D3-P1-01：合并顶层 Attributes 与各阶 Tiers[tier].Attributes 作为完整底表，并从 StartingTier 起补齐至 Legendary
             clonedTiers = new Dictionary<string, TierData>(StringComparer.OrdinalIgnoreCase);
@@ -602,7 +620,7 @@ public sealed class CustomCardDefinition
             }
             var lastAbilityIds = allAbilityKeys != null ? new List<string>(allAbilityKeys) : new List<string>();
             var lastAuraIds = allAuraKeys != null ? new List<string>(allAuraKeys) : new List<string>();
-            var lastTooltipIds = new List<int>();
+            var lastTooltipIds = allTooltipIds != null ? new List<int>(allTooltipIds) : new List<int>();
             bool started = false;
             string startTierNorm = string.IsNullOrWhiteSpace(StartingTier) ? "Bronze" : StartingTier.Trim();
 
@@ -621,7 +639,7 @@ public sealed class CustomCardDefinition
                     }
                     lastAbilityIds = autoFillAbilities ? new List<string>(allAbilityKeys!) : new List<string>(tv.AbilityIds);
                     lastAuraIds = autoFillAuras ? new List<string>(allAuraKeys!) : new List<string>(tv.AuraIds);
-                    lastTooltipIds = new List<int>(tv.TooltipIds);
+                    lastTooltipIds = autoFillTooltips ? new List<int>(allTooltipIds!) : new List<int>(tv.TooltipIds);
                 }
 
                 if (started)
@@ -634,6 +652,39 @@ public sealed class CustomCardDefinition
                         TooltipIds = new List<int>(lastTooltipIds)
                     };
                 }
+            }
+        }
+
+        // 合成附魔表并回填作者手写的 EnchantTooltipsZh（确保动态 GameData.db 的 TEnchantment 均带完整中文说明）
+        var effectiveEnchantments = ModDefaultEnchantmentSynthesizer.BuildEffectiveEnchantments(this, clonedTiers);
+        if (effectiveEnchantments != null && EnchantTooltipsZh is { Count: > 0 })
+        {
+            foreach (var (enchKey, tipLines) in EnchantTooltipsZh)
+            {
+                if (string.IsNullOrWhiteSpace(enchKey) || tipLines == null || tipLines.Count == 0)
+                    continue;
+                if (!effectiveEnchantments.TryGetValue(enchKey.Trim(), out var enchData) || enchData == null)
+                    continue;
+                if (enchData.Localization?.Tooltips is { Count: > 0 })
+                    continue;
+
+                var locTips = new List<TooltipEntry>(tipLines.Count);
+                for (int i = 0; i < tipLines.Count; i++)
+                {
+                    string? line = tipLines[i];
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    locTips.Add(new TooltipEntry
+                    {
+                        TooltipType = "Passive",
+                        Content = new LocalizedText
+                        {
+                            Key = OverlayLocalizationStore.ComputeOfficialMd5Hash(line),
+                            Text = line
+                        }
+                    });
+                }
+                if (locTips.Count > 0)
+                    enchData.Localization = new LocalizationBlock { Tooltips = locTips };
             }
         }
 
@@ -658,10 +709,10 @@ public sealed class CustomCardDefinition
             StartingTier = StartingTier,
             Size = Size,
             Heroes = resolvedHeroes,
-            Tags = new List<string>(Tags),
+            Tags = Tags.Where(t => !CardTagContract.IsAttributeBackedStatePseudoTag(t)).ToList(),
             HiddenTags = new List<string>(HiddenTags),
-            ArtKey = baseVisualTemplate.ArtKey,
-            AudioKey = baseVisualTemplate.AudioKey,
+            ArtKey = StandaloneCardIdentity.ResolveNeutralArtKey(Type, Size),
+            AudioKey = "Invalid",
             SpawningEligibility = SpawningEligibility,
             IsSingleSpawn = IsSingleSpawn,
             TranslationKey = OverlayLocalizationStore.ComputeOfficialMd5Hash(titleText),
@@ -673,7 +724,7 @@ public sealed class CustomCardDefinition
             },
             Attributes = Attributes != null ? new Dictionary<string, double>(Attributes, StringComparer.OrdinalIgnoreCase) : null,
             Tiers = clonedTiers,
-            Enchantments = ModDefaultEnchantmentSynthesizer.BuildEffectiveEnchantments(this, clonedTiers),
+            Enchantments = effectiveEnchantments,
             Abilities = new Dictionary<string, AbilityDefinition>(Abilities),
             Auras = new Dictionary<string, AuraDefinition>(Auras),
             Quests = Quests != null ? new List<QuestDefinition>(Quests) : null,
@@ -714,6 +765,11 @@ public sealed class CustomCardDefinition
                 : null
         };
     }
+
+    /// <summary>向后兼容旧测试签名重载：100% 忽略 <paramref name="baseVisualTemplate"/> 并转发至零借壳 <see cref="ToCardTemplate(string, CardTemplate?)"/>。</summary>
+    [Obsolete("零借壳架构不再需要原版载体模板，请改用 ToCardTemplate(string modId)。")]
+    public CardTemplate ToCardTemplate(CardTemplate? baseVisualTemplate, string modId)
+        => ToCardTemplate(modId, baseVisualTemplate: null);
 
     private static string MapCardTypeToDiscriminator(string cardType) => cardType switch
     {
@@ -762,8 +818,11 @@ public sealed class CustomEventDefinition
         }
     }
 
+    /// <summary>已废弃：仅保留向后兼容反序列化老 Mod JSON，引擎 100% 忽略不再借壳。</summary>
+    [Obsolete("零借壳架构已废弃原版载体壳，引擎 100% 忽略此字段并自动为自定义奇遇生成独立 UUIDv5。")]
     [JsonPropertyName("baseVisualTemplateId")]
-    public string BaseVisualTemplateId { get; set; } = string.Empty;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BaseVisualTemplateId { get; set; }
 
     [JsonPropertyName("titleZh")]
     public string TitleZh { get; set; } = string.Empty;
@@ -952,10 +1011,19 @@ public sealed class CustomEventDefinition
             }
         }
 
-        return new CustomCardDefinition
+        int monsterLevel = CombatMonster?.Player?.Attributes != null
+            && CombatMonster.Player.Attributes.TryGetValue("Level", out double rawMonLevel)
+            && double.IsFinite(rawMonLevel)
+            ? Math.Max(1, (int)Math.Round(rawMonLevel))
+            : 1;
+
+#pragma warning disable CS0618
+        string? legacyBaseVisual = BaseVisualTemplateId;
+#pragma warning restore CS0618
+
+        var def = new CustomCardDefinition
         {
             CustomId = EventId,
-            BaseVisualTemplateId = BaseVisualTemplateId,
             Type = effectiveEventType,
             Size = "Medium",
             StartingTier = !string.IsNullOrWhiteSpace(StartingTier) ? StartingTier!.Trim() : "Bronze",
@@ -986,9 +1054,13 @@ public sealed class CustomEventDefinition
             SelectionContext = synthesizedSelCtx,
             NextEncounterOnSelection = nextOptions.Count > 0 ? nextOptions : null,
             CombatantType = CombatMonster != null
-                ? new RuleNode { Type = "TCombatantMonster", MonsterTemplateId = CombatMonster.Id }
+                ? new RuleNode { Type = "TCombatantMonster", MonsterTemplateId = CombatMonster.Id, Level = monsterLevel }
                 : null
         };
+#pragma warning disable CS0618
+        def.BaseVisualTemplateId = legacyBaseVisual;
+#pragma warning restore CS0618
+        return def;
     }
 }
 
@@ -1368,6 +1440,10 @@ public sealed class CustomCardVisualBinding
     [JsonPropertyName("modId")]
     public string ModId { get; set; } = string.Empty;
 
+    /// <summary>零借壳原生独立模板 GUID（RFC 4122 UUIDv5；对原位 Patch 为目标原版卡 GUID）。</summary>
+    [JsonPropertyName("standaloneTemplateId")]
+    public string StandaloneTemplateId { get; set; } = string.Empty;
+
     [JsonPropertyName("baseVisualTemplateId")]
     public string BaseVisualTemplateId { get; set; } = string.Empty;
 
@@ -1488,6 +1564,7 @@ public sealed class CustomCardVisualBinding
         InstanceId = instanceId,
         CustomTemplateId = CustomTemplateId,
         ModId = ModId,
+        StandaloneTemplateId = StandaloneTemplateId,
         BaseVisualTemplateId = BaseVisualTemplateId,
         CardType = CardType,
         Size = Size,

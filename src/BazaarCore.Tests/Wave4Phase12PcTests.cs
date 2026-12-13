@@ -153,10 +153,35 @@ public sealed class Wave4Phase12PcTests : IClassFixture<Wave2CLauncherAssemblyFi
         Assert.Contains("/api/account/foil-skins", sectionSrc, StringComparison.Ordinal);
         Assert.Contains("/api/account/local-rank", sectionSrc, StringComparison.Ordinal);
         Assert.Contains("ResetAllHudPositions()", sectionSrc, StringComparison.Ordinal);
+        Assert.Contains("PcDiagnosticsBundler.UploadBundleReportAsync", sectionSrc, StringComparison.Ordinal);
+        Assert.Contains("PcDiagnosticsBundler.ExportBundleToDiskAsync", sectionSrc, StringComparison.Ordinal);
         Assert.Contains("FrameRatePriority", perfFallbackSrc, StringComparison.Ordinal);
 
         // 严禁在原版设置页控制器挂每帧 Update() 轮询
         Assert.DoesNotContain("void Update()", sectionSrc, StringComparison.Ordinal);
+
+        // 严禁在原版设置页使用 NativeUguiFactory.CreateCard（杜绝土黄实心块与蚂蚁字回归）或把左侧页签排在退至桌面之后
+        Assert.DoesNotContain("CreateCard(", sectionSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("clonedNavGo.transform.SetAsLastSibling()", sectionSrc, StringComparison.Ordinal);
+
+        // 必须从 OptionsDialogController 实例提取原版真实 Prefab 模板并处理 LocalizedTMPDropdown
+        Assert.Contains("OptionsDialogController", sectionSrc, StringComparison.Ordinal);
+        Assert.Contains("ExitButton", sectionSrc, StringComparison.Ordinal);
+        Assert.Contains("FrameRateDropdown", sectionSrc, StringComparison.Ordinal);
+        Assert.Contains("ContactSupportButton", sectionSrc, StringComparison.Ordinal);
+        Assert.Contains("_keywordLegend", sectionSrc, StringComparison.Ordinal);
+        Assert.Contains("LocalizedTMPDropdown", sectionSrc, StringComparison.Ordinal);
+
+        // 校验左侧导航按钮插入位次：紧跟「客服」且严格位于红色「退至桌面」正上方
+        Type secType = _fx.LauncherAssembly.GetType("BazaarLauncher.Modules.NativeOptionsDadaozhaSection", throwOnError: true)!;
+        MethodInfo? computeNavIdx = secType.GetMethod("ComputeNavInsertSiblingIndex", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(computeNavIdx);
+        // 标准 PC：0..6(客服), 7(退至桌面), 克隆后共 9 项 -> 插到索引 7（客服下方、退至桌面正上方）
+        Assert.Equal(7, (int)computeNavIdx!.Invoke(null, new object[] { 6, 7, 9 })!);
+        // 含第三方扩展页签：0..6(客服), 7(BPP), 8(退至桌面), 克隆后共 10 项 -> 插到索引 8（退至桌面正上方）
+        Assert.Equal(8, (int)computeNavIdx.Invoke(null, new object[] { 7, 8, 10 })!);
+        // 移动端/无退至桌面：0..6(客服), exit=-1, 克隆后共 8 项 -> 插到索引 7（客服下方）
+        Assert.Equal(7, (int)computeNavIdx.Invoke(null, new object[] { 6, -1, 8 })!);
     }
 
     // ═════════════════════════════════════════════════════════════════════════
@@ -322,25 +347,32 @@ public sealed class Wave4Phase12PcTests : IClassFixture<Wave2CLauncherAssemblyFi
         string extSrc = ReadRepoFile("src", "BazaarLauncher", "CustomGameplayUI.ExtendedTabs.cs");
         string embedSrc = ReadRepoFile("src", "BazaarLauncher", "Modules", "NativeMenuEmbedModule.cs");
 
-        // F8 顶栏与扁平 4 栏 + 动态锦标赛 Tab + 去除旧性能大页签与百宝箱大卡
+        // F8 最顶栏常驻一键上报云端 + 导出诊断 + 画面重置 + 回大厅，扁平 4 栏 + 动态锦标赛 Tab + 去除旧性能大页签与百宝箱大卡
         Assert.Contains("\"模式玩法\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"沙盒发卡\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"Mod\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"社交\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("ShouldShowTournamentTab()", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnHeaderUploadDiag", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("UploadDiagnosticReportToServer", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnHeaderExportDiag", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("ExportDiagnosticReportToDisk", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"一键上报云端\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"导出诊断\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"画面重置\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"回大厅\"", panelsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BuildMainMenuCosmeticsToolbox", panelsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("_tabPerformanceBtn", panelsSrc, StringComparison.Ordinal);
 
-        // 沙盒发卡一级页签 + Mod 快捷删除 + 空态单行指引 + 社交指引与一键上报云端
+        // 沙盒发卡一级页签 + Mod 快捷删除 + 空态单行指引 + 社交页纯净无诊断上报按钮
         Assert.Contains("BuildSandboxGrantTab", extSrc, StringComparison.Ordinal);
         Assert.Contains("/api/workshop/mods/", extSrc, StringComparison.Ordinal);
         Assert.Contains("NameAuth.DeleteJsonAsync", extSrc, StringComparison.Ordinal);
         Assert.Contains("暂未安装 Mod · 请前往 Hub → Mod 与换肤 安装或导入", extSrc, StringComparison.Ordinal);
         Assert.Contains("纯视觉换肤 · 不污染榜单与镜像", extSrc, StringComparison.Ordinal);
-        Assert.Contains("一键上报云端", extSrc, StringComparison.Ordinal);
         Assert.Contains("ESC → 设置 → 大盗扎", extSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("BtnUploadDiag", extSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("BtnExportDiag", extSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BuildPerformanceAndDiagnosticsTab", extSrc, StringComparison.Ordinal);
 
         // 主大厅右下角模式条精简为 5 核心主模式（无每日挑战/随机标签/全员迷你等按钮轰炸）

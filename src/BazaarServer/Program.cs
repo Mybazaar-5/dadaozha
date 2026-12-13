@@ -148,11 +148,16 @@ var rawCoreRepo = GameDatabaseLoader.Load(
     File.Exists(zhPath) ? zhPath : null);
 var validVisualWhitelist = TryLoadValidAssetWhitelist(dataRoot);
 
-// 2. 启动服务端 Mod 热加载主机、社区 Mod 仓库与四层 OverlayLocalizationStore
+// 2. 启动服务端 Mod 热加载主机、社区 Mod 仓库、动态 /GameData.db.zip 构建器与四层 OverlayLocalizationStore
 var modHost = new ServerModHost(rawCoreRepo, dataRoot, stateDir, validVisualWhitelist);
 var communityModStore = new CommunityModStore(modHost, stateDir);
+string overlayBaseGameDataDbPath = !string.IsNullOrWhiteSpace(resolvedGameDataPath) && File.Exists(resolvedGameDataPath)
+    ? resolvedGameDataPath
+    : dbPath;
+var dynamicGameDataOverlay = new DynamicGameDataOverlayBuilder(overlayBaseGameDataDbPath, stateDir, modHost);
 builder.Services.AddSingleton(modHost);
 builder.Services.AddSingleton(communityModStore);
+builder.Services.AddSingleton(dynamicGameDataOverlay);
 builder.Services.AddSingleton<WorkshopValidatorService>();
 // 严格保留原始基座仓库注册（#118-3：不破坏历史依赖 BaseRepository 的服务；热重载派生视图统一经 ServerRuntimeSnapshotProvider 提供）
 builder.Services.AddSingleton<GameDataRepository>(modHost.BaseRepository);
@@ -418,6 +423,9 @@ app.Use(async (ctx, next) =>
 // 禁止绕过 /api/android/base-pack-config.json 白名单端点直接静态读取原始外置配置
 AndroidBasePackConfigEndpoints.UseBlockDirectStaticConfigAccess(app);
 
+// 零借壳动态 /GameData.db.zip 叠加中间件（挂于 StaticDataStableEtag 与 UseStaticFiles 之前，原生注入 93 海克斯 + 全部本地/社区 Mod 卡与野怪 + 4101c951 ArtKey 修复）
+BazaarStaticDataPipeline.UseBazaarDynamicGameDataOverlay(app, dynamicGameDataOverlay);
+
 // 动态叠加中文词库（合并 custom_zh_overlay.json 与已启 Mod 哈希词条至 zh-CN.bytes，支持稳定 SHA-256 ETag/304）
 BazaarStaticDataPipeline.UseBazaarDynamicZhCnOverlay(app, dataRoot, stateDir, modHost);
 
@@ -437,8 +445,8 @@ string healthzDbPath = Path.Combine(dataRoot, "GameData.db");
 long? cachedGameDataDbBytes = File.Exists(healthzDbPath) ? new FileInfo(healthzDbPath).Length : null;
 BazaarServerRuntimeDiagnostics.HealthzStaticSnapshot? healthzCache = null;
 
-// 健康检查（保持原有 ok: true 与 uptime 100% 兼容，并附带完整运行态与卡库版本诊断摘要）
-app.MapGet("/healthz", () =>
+// 健康检查（保持原有 ok: true 与 uptime 100% 兼容，并附带完整运行态、卡库版本与 X-GameData-ETag 诊断摘要）
+app.MapGet("/healthz", (HttpContext ctx) =>
 {
     var repo = modHost.ActiveRepository;
     string modHash = modHost.ModSetHash;
@@ -449,6 +457,11 @@ app.MapGet("/healthz", () =>
         Volatile.Write(ref healthzCache, snap);
     }
 
+    // 零阻塞 O(1) 读取已就绪 ETag（未就绪时仅派发单次后台预热），确保安卓 700-1500ms /healthz 短超时 0 误判
+    string gameDataEtag = dynamicGameDataOverlay.TryGetCachedEtagOrTriggerWarmup();
+    if (!string.IsNullOrEmpty(gameDataEtag))
+        ctx.Response.Headers["X-GameData-ETag"] = gameDataEtag;
+
     return Results.Json(new
     {
         ok = true,
@@ -458,6 +471,7 @@ app.MapGet("/healthz", () =>
         hero8Items = snap.Hero8Items,
         leechesStartingTier = snap.LeechesStartingTier,
         gameDataDbBytes = snap.GameDataDbBytes,
+        gameDataEtag = string.IsNullOrEmpty(gameDataEtag) ? null : gameDataEtag,
         enabledMods = modHost.EnabledModCount,
         communityMods = communityModStore.Count,
         modSetHash = modHash,
@@ -478,13 +492,32 @@ Console.WriteLine($" mods root : {modHost.ModsRootDirectory} (enabled={modHost.E
 Console.WriteLine($" listening : http://{bindHost}:{port}");
 Console.WriteLine("======================================================");
 
-// #138：端口监听与 /healthz 就绪后，在独立后台线程做一次纯内存虚拟 1v1 战斗引擎 JIT 预热，
-// 彻底消除冷启（尤其安卓内嵌 .NET 8）首战 JIT 尖峰导致的 /commands 超时跳战，绝不阻塞启动就绪。
+// #138：端口监听与 /healthz 就绪后，在独立后台线程做一次纯内存虚拟 1v1 战斗引擎 JIT 预热与动态 GameData.db.zip 缓存预热，
+// 彻底消除冷启首战 JIT 尖峰与首次静态包拉取延迟，绝不阻塞启动就绪。
 app.Lifetime.ApplicationStarted.Register(() =>
 {
     _ = CombatJitWarmup.StartBackgroundWarmup(
         () => modHost.ActiveRepository,
         app.Lifetime.ApplicationStopping);
+    _ = Task.Run(() =>
+    {
+        try
+        {
+            var art = dynamicGameDataOverlay.EnsureLatest();
+            if (art != null)
+            {
+                Console.WriteLine(
+                    $"[DynamicGameData] 动态 GameData.db.zip 就绪: file={Path.GetFileName(art.ZipFilePath)}, " +
+                    $"etag={art.BareSha256[..Math.Min(12, art.BareSha256.Length)]}, " +
+                    $"hextech={art.InjectedHextechCount}, modCards={art.InjectedModCardCount}, " +
+                    $"modMonsters={art.InjectedModMonsterCount}, farmFreshPatched={art.PatchedFarmFreshArtKey}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[DynamicGameData][WARN] 后台预热动态 GameData.db.zip 失败（将在请求时重试）: {ex.Message}");
+        }
+    });
 });
 
 app.Run();
@@ -653,6 +686,50 @@ public static class BazaarStaticDataPipeline
     {
         ["Bronze"] = "青铜", ["Silver"] = "白银", ["Gold"] = "黄金", ["Diamond"] = "钻石", ["Legendary"] = "传奇",
     };
+
+    /// <summary>
+    /// 零借壳动态 /GameData.db.zip 托管中间件：
+    /// 拦截 GET/HEAD /GameData.db.zip，原子返回包含 93 枚原生海克斯 + 全部本地/社区 Mod 卡与野怪 + 4101c951 ArtKey 修复的确定性 ZIP，
+    /// 支持 If-None-Match -> 304 Not Modified、Range/206 断点续传，并统一输出 ETag 与 X-GameData-ETag 响应头。
+    /// 必须挂在 <see cref="UseBazaarStaticDataStableEtag"/> 与 UseStaticFiles 之前。
+    /// </summary>
+    public static void UseBazaarDynamicGameDataOverlay(
+        IApplicationBuilder app,
+        DynamicGameDataOverlayBuilder overlayBuilder)
+    {
+        ArgumentNullException.ThrowIfNull(overlayBuilder);
+
+        app.Use(async (ctx, next) =>
+        {
+            if ((HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method))
+                && string.Equals(ctx.Request.Path.Value, "/GameData.db.zip", StringComparison.OrdinalIgnoreCase))
+            {
+                var artifact = overlayBuilder.EnsureLatest();
+                if (artifact != null && File.Exists(artifact.ZipFilePath))
+                {
+                    ctx.Response.Headers.ETag = artifact.Etag;
+                    ctx.Response.Headers["X-GameData-ETag"] = artifact.Etag;
+                    ctx.Response.Headers.CacheControl = "no-cache";
+
+                    if (IsIfNoneMatchSatisfied(ctx.Request.Headers.IfNoneMatch, artifact.Etag))
+                    {
+                        ctx.Response.StatusCode = StatusCodes.Status304NotModified;
+                        return;
+                    }
+
+                    // 移除 If-None-Match 避免 Results.File 二次重判，由 enableRangeProcessing 提供完整 Range/206 与 HEAD 支持
+                    ctx.Request.Headers.Remove("If-None-Match");
+                    await Results.File(
+                        artifact.ZipFilePath,
+                        contentType: "application/zip",
+                        enableRangeProcessing: true).ExecuteAsync(ctx);
+                    return;
+                }
+            }
+
+            await next();
+        });
+    }
 
     /// <summary>
     /// 动态叠加外挂词典（custom_zh_overlay.json）、本机新版官方增量词库（zh-CN.local_official.bytes）、

@@ -4,9 +4,9 @@ description: >-
   工业级《The Bazaar（大巴扎）》自建服 Mod 创作与校验工作流。当用户要求制作大巴扎 Mod、新增自定义物品/技能/奇遇事件/野怪/玩法词条/自定义新机制、魔改原版卡牌数值或附魔、用自然语言聊想法做卡、生成自定义 PNG/JPEG 卡图、或校验打包发布 .bazaarmod.zip 时激活本技能。
 ---
 
-# TheBazaar 工业级 Mod 创作专家（BazaarModKit Standard v2.2 · V15.4 单一事实源版）
+# TheBazaar 工业级 Mod 创作专家（BazaarModKit Standard v3.0 · V16.8 零借壳原生独立架构）
 
-你正在为《The Bazaar》自建服生态创作或修改 Layer 1 数据驱动 Mod（JSON + V14/V15 开放沙盒机制 `mechanics/*.json` + PNG/JPEG 卡图）。**必须严格遵循纯中文自然语言引导规范、7 步工业流水线与 10 条踩坑红线；未经 10 道防 Bug 铁闸 + 50 场真实战斗压测全绿校验，严禁声称完成、导出成品包或热重载到服务端！**
+你正在为《The Bazaar》自建服生态创作或修改 Layer 1 数据驱动 Mod（零借壳原生独立卡 JSON + V14/V15 开放沙盒机制 `mechanics/*.json` + PNG/JPEG 卡图）。**所有自定义物品/技能/奇遇/步骤/野怪均由服务端自动派生唯一 RFC 4122 UUIDv5 并原生动态合成进 `/GameData.db.zip`，严禁再填写已废弃的 `baseVisualTemplateId` 借壳！必须严格遵循纯中文自然语言引导规范、7 步工业流水线与 10 条踩坑红线；未经 10 道防 Bug 铁闸 + 50 场真实战斗压测全绿校验，严禁声称完成、导出成品包或热重载到服务端！**
 
 ## 核心资产与工具锚点
 - 标准化手册与 Schema：`docs/MOD_AUTHORING_STANDARD.md`、`docs/schemas/bazaar-mod.schema.json`
@@ -25,20 +25,21 @@ description: >-
 4. **定新机制与价格/卡图**：
    - 价格默认直接套用**官方五阶标准买卖价**（Small `2/4/8/16/24`、Medium `4/8/16/32/48`、Large `6/12/24/48/64`、Skill `5/10/20/40/50`，注意 Skill 青铜卖价为 `2`），仅当用户明确提出特殊定价时才自定义；
    - 若玩法超出原版内置词缀（例如“受击前拦截伤害并记层”、“自爆连击且不触发普通摧毁亡语”、“战后永久移除或保留强化”），向用户说明将用 **V14/V15 开放沙盒机制**与 **3D 卡面实时计数角标（`counterDisplays`）**独立实现，零崩服风险；
-   - 询问是否需要定制卡图（标准 PNG 或 JPEG，或直接沿用原版安全外观）。
+   - 询问是否需要定制卡图（标准 PNG 或 JPEG，或直接沿用系统分配的纯净中性外观骨架）。
 5. **白话方案确认 → 全自动落地与过检**：
    - 先用简明中文把成品效果清单整理给用户点头确认；
-   - 确认后由你自动在后台完成防撞编号预生成、原版白名单底板匹配、官方标准定价、联动事件绑定、开放机制与计数角标编写，以及 10 道铁闸 + 50 场真实战斗验证，**全部通过后再用纯中文向用户汇报成品结果与体验方式**。
+   - 确认后由你自动在后台完成防撞编号预生成、零借壳独立身份声明（无需挑选原版壳）、官方标准定价、联动事件绑定、开放机制与计数角标编写，以及 10 道铁闸 + 50 场真实战斗验证，**全部通过后再用纯中文向用户汇报成品结果与体验方式**。
 
 ## 标准 7 步工业创作工作流（后台执行规范）
 
 1. **初始化或定位 Mod 目录**：
    - 新 Mod 运行：`python tools/mod_sdk_cli.py new <mod-id> --name "<中文名>" --author "<作者>"`（会自动生成含 `mechanics/custom_mechanics.json` 与 `contentRoots.mechanics` 的完整 V15.4 骨架；`<mod-id>` 仅小写字母/数字/连字符，2~64 位）。
    - 新建卡牌/事件/机制/野怪/模式/词条编号采用防撞格式：`<mod-id>:<slug>` 或 `<mod-id>:<slug>_<6位随机base36>`，必须保留 `<mod-id>:` 命名空间前缀。
-2. **先查原版白名单模板（严禁凭空编造 GUID）**：
-   - 离线秒查 3,368 张合法白名单模板：`python tools/mod_sdk_cli.py clone-card --search "<关键词>" --type Item --size Medium --json`（或调 `GET /api/workshop/base-cards`）；
-   - 克隆原版卡（完整保留 `enchantments` / `quests` / 五阶属性）：`python tools/mod_sdk_cli.py clone-card <guid或英文名> --mod <mod-id> --as <slug> --mode clone`；
-   - 原位平衡魔改原版卡：`python tools/mod_sdk_cli.py clone-card <guid或英文名> --mod <mod-id> --mode patch`（写入 `patches/vanilla_patches.json`，支持 `counterDisplaysOverride`、双语字段、附魔/能力/光环覆盖、`customArtFile`/`customBgArtFile` 以及 `visualTarget` 三枚举：`ItemArt` / `SkillIcon` / `EncounterPortrait`）。
+2. **零借壳原生独立身份声明（可选参考/克隆原版模板，绝不借壳）**：
+   - **原生原创卡 / 技能 / 奇遇 / 步骤 / 野怪**：**严禁填写已废弃的 `baseVisualTemplateId`**！只需准确填写 `customId`（带 `<mod-id>:` 前缀）、`type`（`Item`/`Skill`/`EventEncounter`/`EncounterStep`/`CombatEncounter`/`PedestalEncounter`）、`size`（`Small`/`Medium`/`Large`）、`startingTier` 与 `heroes`（战斗事件同步写齐 `rewardCombatGold`/`rewardCombatXp`/`combatMonster.player.attributes.Level`），服务端会自动通过 `StandaloneCardIdentity` 派生确定性 **RFC 4122 UUIDv5**、绑定纯净中性骨架 `ArtKey` 并实时合成进动态 `/GameData.db.zip`，彻底杜绝底壳毒标签/串语音/品阶框错位；
+   - 如需参考或基于原版机制快速起稿，可离线检索 3,368 张原版卡：`python tools/mod_sdk_cli.py clone-card --search "<关键词>" --type Item --size Medium --json`（或调 `GET /api/workshop/base-cards`）；
+   - 克隆原版卡玩法结构生成**零借壳独立新卡**（不写 `baseVisualTemplateId`，完整保留 `enchantments` / `quests` / 五阶属性）：`python tools/mod_sdk_cli.py clone-card <guid或英文名> --mod <mod-id> --as <slug> --mode clone`；
+   - 原位平衡魔改或纯视觉换肤原版卡：`python tools/mod_sdk_cli.py clone-card <guid或英文名> --mod <mod-id> --mode patch`（写入 `patches/vanilla_patches.json`，使用 `targetTemplateId` 精准定位原版卡，支持 `counterDisplaysOverride`、双语字段、附魔/能力/光环覆盖、`customArtFile`/`customBgArtFile` 以及 `visualTarget` 三枚举：`ItemArt` / `SkillIcon` / `EncounterPortrait`）。
 3. **规则组合、联动限定与 V14/V15 开放沙盒机制**：
    - 常规词缀：任意组合全部 46+ 触发器 × 43+ 动作（多动作自动包 `TActionAnd`）× 10 目标 × 23 条件 × 11 数值源 × **133 种官方白名单 VFX（+ 30 个友好短名别名）**；`vfxConfig` 统一使用 camelCase（`vfxOverrideKey`、`vfxShouldPlay`、`vfxIsTakeover`）；
    - 奇遇事件支持 4 种类型（`EventEncounter`/`PedestalEncounter`/`EncounterStep`/`CombatEncounter`）；`CustomEventDefinition` 的小时调度 JSON 键为 **`"hours"`**（同时支持 `schedule.hours`、`oncePerRun`、`chainOnly`、`difficultySlot`、`customBgArtFile`）；子步骤（`EncounterStep`）**必须**用标准 `abilities`（`trigger.$type = "TTriggerOnCardSelected"`）+ `attributes.BuyPrice` + `nextEncounterOnSelection`，**严禁**编造 `effects` 或 `costGold`；
@@ -81,7 +82,7 @@ description: >-
 
 ## 10 条不可触碰的 AI 创作红线（Never Do List）
 
-1. **绝不凭空编造 `baseVisualTemplateId`**：必须来自 `dist/data/valid_card_ids.json`，且同 `Type`、物品同 `Size`。
+1. **绝不再填写已废弃的 `baseVisualTemplateId`（严禁借壳）**：所有新自定义卡/技能/奇遇/步骤/野怪均走零借壳原生独立 UUIDv5 动态入库，必须准确声明 `type`、`size`、`startingTier` 与 `heroes`；仅 `patches/vanilla_patches.json` 原位补丁才通过 `targetTemplateId` 指向合法原版卡 GUID。
 2. **绝不省略命名空间前缀或制造撞 ID 风险**：所有新卡/事件/步骤/机制/野怪/模式/词条 ID 必须以 `<mod-id>:` 开头。
 3. **绝不把冷却或控制时长毫秒错写成秒**：`CooldownMax: 4` 是致命 Bug，必须写 `4000`（合法范围 `1000~60000`）。
 4. **绝不把 `Common` 当作“全部 8 英雄常规商店通用”**：`Common` 仅刷在 Curio 奇物/中立池！常规英雄商店请明确填写具体英雄列表。

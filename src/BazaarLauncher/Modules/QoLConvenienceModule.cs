@@ -2456,15 +2456,28 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                         continue;
                     }
                     var playable = _pickerPlayableField?.GetValue(inst) as Component;
-                    if (playable != null && _pickerOnPlayableCompleteMethod != null)
+                    if (playable != null)
                     {
+                        BazaarLauncher.Core.ClientVfxAudioHygiene.SanitizePlayableDirectorExternal(
+                            playable,
+                            disableLineRenderers: true,
+                            deactivateBoundVfx: true);
                         TimeScaleScopeManager.StopDirectorSafe(playable);
-                        _pickerOnPlayableCompleteMethod.Invoke(inst, new object[] { playable });
+                        if (_pickerOnPlayableCompleteMethod != null)
+                        {
+                            _pickerOnPlayableCompleteMethod.Invoke(inst, new object[] { playable });
+                        }
                     }
                     var vfxRoot = _pickerVfxRootField?.GetValue(inst) as GameObject;
-                    if (vfxRoot != null && vfxRoot.activeSelf)
+                    if (vfxRoot != null)
                     {
-                        vfxRoot.SetActive(false);
+                        BazaarLauncher.Core.ClientVfxAudioHygiene.StopAndClearVisualsUnderExternal(
+                            vfxRoot,
+                            disableLineRenderers: true);
+                        if (vfxRoot.activeSelf)
+                        {
+                            vfxRoot.SetActive(false);
+                        }
                     }
                 }
             }

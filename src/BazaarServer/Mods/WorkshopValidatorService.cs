@@ -254,8 +254,6 @@ public sealed class WorkshopValidatorService
             return await Task.Run<object>(() =>
             {
                 var baseRepo = _modHost.BaseRepository;
-                var carrier = baseRepo.AlwaysSpawnableItems.FirstOrDefault(c => c.Type == "Item" && c.Size == "Medium")
-                    ?? baseRepo.AllItems.First();
 
                 var boundParams = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
                 foreach (var p in mechanic.Parameters)
@@ -268,9 +266,8 @@ public sealed class WorkshopValidatorService
                 var testCardDef = new CustomCardDefinition
                 {
                     CustomId = $"mechanic-lab:test_{MakeSlug(mechanic.Id)}",
-                    BaseVisualTemplateId = carrier.Id,
                     Type = "Item",
-                    Size = carrier.Size,
+                    Size = "Medium",
                     StartingTier = "Bronze",
                     Heroes = [HeroNames.Common],
                     Tags = ["Weapon", "Tool"],
@@ -306,7 +303,7 @@ public sealed class WorkshopValidatorService
                 tmpPkg.Cards.Add(testCardDef);
                 tmpPkg.Mechanics.Add(mechanic);
 
-                var tpl = testCardDef.ToCardTemplate(carrier, "mechanic-lab");
+                var tpl = testCardDef.ToCardTemplate("mechanic-lab");
                 var overlayRepo = baseRepo.CreateWithOverlay([tpl], [], null);
                 var candMechs = new Dictionary<string, MechanicDefinition>(StringComparer.OrdinalIgnoreCase)
                 {
@@ -422,18 +419,17 @@ public sealed class WorkshopValidatorService
             }
         }
 
-        // 预生成标准克隆草稿（自动绑定合法 baseVisualTemplateId 与标准化 tiers.*.abilityIds）
+        // 预生成零借壳独立克隆草稿（自动生成唯一 UUIDv5，不写入已废弃的 baseVisualTemplateId，杜绝克隆带毒壳）
         string slug = MakeSlug(card.InternalName);
         var cloneDraft = new CustomCardDefinition
         {
             CustomId = $"my-mod:{slug}_custom",
-            BaseVisualTemplateId = card.Id,
             Type = card.Type,
             Size = card.Size,
             StartingTier = card.StartingTier,
             SpawningEligibility = string.IsNullOrWhiteSpace(card.SpawningEligibility) ? "Always" : card.SpawningEligibility!,
             Heroes = card.Heroes.Count > 0 ? new List<string>(card.Heroes) : [HeroNames.Common],
-            Tags = new List<string>(card.Tags),
+            Tags = card.Tags.Where(CardTagContract.IsOfficialVisibleCardTag).ToList(),
             HiddenTags = new List<string>(card.HiddenTags),
             TitleZh = $"{titleZh}（改）",
             TitleEn = $"{card.InternalName} Custom",
@@ -588,9 +584,23 @@ public sealed class WorkshopValidatorService
         if (string.IsNullOrWhiteSpace(workspace.Manifest.Version))
             workspace.Manifest.Version = "1.0.0";
 
-        // 标准化全部自定义卡的 tiers.*.abilityIds / auraIds，彻底消除 0 触发隐患
+        // 标准化全部自定义卡的 tiers.*.abilityIds / auraIds，并自动清理已废弃的 baseVisualTemplateId 字段确保零借壳落盘
+#pragma warning disable CS0618
         foreach (var card in workspace.Cards)
+        {
+            card.BaseVisualTemplateId = null;
             card.NormalizeTierBindings();
+        }
+        foreach (var ev in workspace.Events)
+        {
+            ev.BaseVisualTemplateId = null;
+            foreach (var st in ev.Steps)
+            {
+                st.BaseVisualTemplateId = null;
+                st.NormalizeTierBindings();
+            }
+        }
+#pragma warning restore CS0618
 
         string modsRoot = _modHost.ModsRootDirectory;
         Directory.CreateDirectory(modsRoot);

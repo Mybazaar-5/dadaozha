@@ -940,7 +940,10 @@ public sealed class Wave5B_ClientSyncAndStabilityTests : IClassFixture<Wave2CLau
 
         string repoRoot = TestDataLocator.ResolveRepoRoot();
         string hotpathSrc = File.ReadAllText(Path.Combine(repoRoot, "src", "BazaarLauncher", "Modules", "VanillaRuntimeHotpathPatches.DataAndL10n.cs"));
-        Assert.Contains("TryGetVirtualHextechItem(id, out _) && !IsRfc4122UuidV5(id)", hotpathSrc, StringComparison.Ordinal);
+        Assert.Contains("IsRfc4122UuidV5(", hotpathSrc, StringComparison.Ordinal);
+        Assert.Contains("TryTriggerStaticDataRefreshAsync(", hotpathSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("TrySynthesizeVirtualHextechCard", hotpathSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("TryGetVirtualHextechItem", hotpathSrc, StringComparison.Ordinal);
     }
 
     [Fact]

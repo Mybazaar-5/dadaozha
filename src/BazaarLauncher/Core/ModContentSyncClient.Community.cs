@@ -120,6 +120,7 @@ internal sealed partial class ModContentSyncClient
             _lastRequestedRev = string.Empty;
             _pendingObservedRev = string.Empty;
             _lastSyncedRoomModKey = string.Empty;
+            _lastObservedGameDataEtag = string.Empty;
         }
         TriggerFullSyncInBackground(forceDownload: false);
     }
@@ -162,11 +163,11 @@ internal sealed partial class ModContentSyncClient
             DisposeHandlesLocked(_syncedCardTextHandles);
             _serverMods = new List<ServerModEntry>();
             _customContents = new List<ServerCustomContentItem>();
-            _globalDonorTemplateIds.Clear();
-            _roomDonorTemplateIds.Clear();
-            _activeDonorTemplateIds.Clear();
-            _activeSystemDonorTemplateIds.Clear();
-            RebuildDonorTemplateIdsLocked();
+            _globalTrackedTemplateIds.Clear();
+            _roomTrackedTemplateIds.Clear();
+            _activeTrackedTemplateIds.Clear();
+            _activeSystemTrackedTemplateIds.Clear();
+            RebuildTrackedTemplateIdsLocked();
             _lastSyncedRoomModKey = string.Empty;
             _lastVisualBindingsRev = string.Empty;
             _lastRequestedRev = string.Empty;
@@ -177,7 +178,7 @@ internal sealed partial class ModContentSyncClient
         NotifyVisualAndLocaleChanged("clear-server-mods");
     }
 
-    /// <summary>离房或房主清空 Mod 时递增 syncEpoch、卸载房间专属 Mod 句柄、重建 _donorTemplateIds 并刷新视觉/文本缓存（D6-P1-08）。</summary>
+    /// <summary>离房或房主清空 Mod 时递增 syncEpoch、卸载房间专属 Mod 句柄、重建独立模板索引并刷新视觉/文本缓存（D6-P1-08）。</summary>
     internal void ClearSyncedRoomBundleMods()
     {
         bool hadAny;
@@ -186,12 +187,12 @@ internal sealed partial class ModContentSyncClient
             Interlocked.Increment(ref _roomBundleSyncEpoch);
             hadAny = _syncedRoomBundleVisualHandles.Count > 0
                 || _syncedRoomBundleTextHandles.Count > 0
-                || _roomDonorTemplateIds.Count > 0
+                || _roomTrackedTemplateIds.Count > 0
                 || !string.IsNullOrEmpty(_lastSyncedRoomModKey);
             DisposeHandlesLocked(_syncedRoomBundleVisualHandles);
             DisposeHandlesLocked(_syncedRoomBundleTextHandles);
-            _roomDonorTemplateIds.Clear();
-            RebuildDonorTemplateIdsLocked();
+            _roomTrackedTemplateIds.Clear();
+            RebuildTrackedTemplateIdsLocked();
             _lastSyncedRoomModKey = string.Empty;
         }
         if (hadAny)
@@ -209,7 +210,7 @@ internal sealed partial class ModContentSyncClient
             ? "/api/community/mods"
             : "/api/community/mods?search=" + Uri.EscapeDataString(search.Trim());
 
-        var resp = await NameAuth.GetJsonAsync(path, ct).ConfigureAwait(false);
+        var resp = await SendJsonObserveGameDataEtagAsync(HttpMethod.Get, path, null, ct).ConfigureAwait(false);
         if (!resp.Ok || string.IsNullOrWhiteSpace(resp.Body))
         {
             return (false, new List<CommunityModEntry>(), false, resp.Error ?? "无法连接服务器");
@@ -218,6 +219,7 @@ internal sealed partial class ModContentSyncClient
         try
         {
             var root = JObject.Parse(resp.Body);
+            ObserveGameDataEtagFromJson(root, path);
             bool isAdmin = (bool?)root["isAdmin"] ?? false;
             var list = new List<CommunityModEntry>();
             if (root["mods"] is JArray arr)
@@ -298,7 +300,7 @@ internal sealed partial class ModContentSyncClient
         long myGen = Volatile.Read(ref _syncGeneration);
 
         string path = "/api/community/mods/bundle?modIds=" + Uri.EscapeDataString(string.Join(",", cleanIds));
-        var resp = await NameAuth.GetJsonAsync(path, ct).ConfigureAwait(false);
+        var resp = await SendJsonObserveGameDataEtagAsync(HttpMethod.Get, path, null, ct).ConfigureAwait(false);
         if (!resp.Ok || string.IsNullOrWhiteSpace(resp.Body))
         {
             return (false, "拉取房间 Mod 资源失败：" + (resp.Error ?? "网络错误"));
@@ -311,6 +313,7 @@ internal sealed partial class ModContentSyncClient
         try
         {
             var root = JObject.Parse(resp.Body);
+            ObserveGameDataEtagFromJson(root, path);
             var shaToLocalPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             int pngCount = 0;
             if (root["assets"] is JArray assetsArr)
@@ -376,11 +379,15 @@ internal sealed partial class ModContentSyncClient
                         || (enchTipsEn != null && enchTipsEn.Count > 0)
                         || (extraTags != null && extraTags.Length > 0))
                     {
+                        string coStandaloneTpl = ((string)(co["standaloneTemplateId"] ?? co["StandaloneTemplateId"] ?? co["baseVisualTemplateId"] ?? co["templateId"]))?.Trim();
+                        string coResolvedTpl = !string.IsNullOrWhiteSpace(coStandaloneTpl)
+                            ? coStandaloneTpl
+                            : (Guid.TryParse(cid, out _) ? cid : null);
                         textOverrides.Add(new CardTextOverride
                         {
                             ModId = (string)(co["modId"] ?? co["ModId"]) ?? "room-mod",
                             CustomCardId = cid,
-                            TemplateId = Guid.TryParse(cid, out _) ? cid : null,
+                            TemplateId = coResolvedTpl,
                             Locale = "zh-CN",
                             Title = string.IsNullOrWhiteSpace(titleZh) ? null : titleZh,
                             TitleEn = string.IsNullOrWhiteSpace(titleEn) ? null : titleEn,
@@ -393,6 +400,7 @@ internal sealed partial class ModContentSyncClient
                             EnchantmentTooltips = enchTips,
                             EnchantmentTooltipsEn = enchTipsEn,
                             ExtraDisplayTags = extraTags,
+                            IsCustomBorrowShell = false,
                             Priority = 90,
                         });
                     }
@@ -439,14 +447,17 @@ internal sealed partial class ModContentSyncClient
                 DisposeHandlesLocked(_syncedRoomBundleTextHandles);
                 _syncedRoomBundleVisualHandles.AddRange(newVisHandles);
                 _syncedRoomBundleTextHandles.AddRange(newTextHandles);
-                var roomDonors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var roomTracked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var item in dummyContents)
                 {
-                    if (!string.IsNullOrWhiteSpace(item.BaseVisualTemplateId))
-                        roomDonors.Add(item.BaseVisualTemplateId.Trim());
+                    string tplId = !string.IsNullOrWhiteSpace(item.StandaloneTemplateId)
+                        ? item.StandaloneTemplateId.Trim()
+                        : item.BaseVisualTemplateId?.Trim();
+                    if (!string.IsNullOrWhiteSpace(tplId))
+                        roomTracked.Add(tplId);
                 }
-                _roomDonorTemplateIds = roomDonors;
-                RebuildDonorTemplateIdsLocked();
+                _roomTrackedTemplateIds = roomTracked;
+                RebuildTrackedTemplateIdsLocked();
                 _lastSyncedRoomModKey = key;
             }
 
@@ -660,10 +671,12 @@ internal sealed partial class ModContentSyncClient
                 req.Headers.TryAddWithoutValidation("X-Player-Name", Uri.EscapeDataString(playerName));
 
             using var resp = await HttpClientHub.DownloadClient.SendAsync(req, linked.Token).ConfigureAwait(false);
+            ObserveGameDataEtagFromResponse(resp, "/api/community/mods/upload");
             string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
             try
             {
                 var jo = JObject.Parse(body);
+                ObserveGameDataEtagFromJson(jo, "/api/community/mods/upload");
                 bool ok = resp.IsSuccessStatusCode && ((bool?)jo["ok"] ?? true);
                 string msg = (string)(jo["messageZh"] ?? jo["error"]) ?? (ok ? "上传成功" : $"上传失败（HTTP {(int)resp.StatusCode}）");
                 return (ok, msg);
@@ -700,10 +713,12 @@ internal sealed partial class ModContentSyncClient
                 req.Headers.TryAddWithoutValidation("X-Player-Name", Uri.EscapeDataString(playerName));
 
             using var resp = await HttpClientHub.DownloadClient.SendAsync(req, linked.Token).ConfigureAwait(false);
+            ObserveGameDataEtagFromResponse(resp, "/api/community/mods/delete");
             string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
             try
             {
                 var jo = JObject.Parse(body);
+                ObserveGameDataEtagFromJson(jo, "/api/community/mods/delete");
                 bool ok = resp.IsSuccessStatusCode && ((bool?)jo["ok"] ?? true);
                 return (ok, (string)(jo["messageZh"] ?? jo["error"]) ?? (ok ? "已删除" : "删除失败"));
             }

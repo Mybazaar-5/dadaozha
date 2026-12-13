@@ -76,6 +76,10 @@ public sealed class ServerModHost
     private readonly Dictionary<string, ModRegistry> _isolatedRegistryCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _effectiveModSetHashCache = new(StringComparer.OrdinalIgnoreCase);
     private string _cachedDefaultEffectiveModSetHash = string.Empty;
+    private volatile string _allKnownModContentFingerprint = string.Empty;
+
+    /// <summary>当本地已发现 Mod 或社区 Mod 内容指纹发生变化时触发（用于通知 DynamicGameDataOverlayBuilder 刷新缓存）。</summary>
+    public event Action? KnownModContentChanged;
 
     /// <summary>单局或锦标赛房间专用的独立 Mod 运行上下文（不影响服务器全局默认池；P0-18/P0-22/P0-30 契约完整导出）。</summary>
     public sealed record RunModContext(
@@ -203,6 +207,44 @@ public sealed class ServerModHost
     public IReadOnlyList<ModPackage> DiscoveredPackages => _discoveredPackages;
     public int EnabledModCount => _registry.LoadedPackages.Count;
     public CommunityModStore? CommunityStore => _communityStore;
+    /// <summary>覆盖全部已发现本地 Mod + 社区 Mod + 93 枚海克斯的稳定内容指纹（供 DynamicGameDataOverlayBuilder 缓存键使用）。</summary>
+    public string AllKnownModContentFingerprint => _allKnownModContentFingerprint;
+
+    /// <summary>返回全部已发现本地 Mod 与社区 Mod 的去重确定性快照（本地优先，按 LoadOrder / Id 升序）。</summary>
+    public IReadOnlyList<ModPackage> GetAllKnownPackagesSnapshot()
+    {
+        ModPackage[] localSnap;
+        CommunityModStore? community;
+        lock (_gate)
+        {
+            localSnap = _discoveredPackages.ToArray();
+            community = _communityStore;
+        }
+
+        var merged = new Dictionary<string, ModPackage>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < localSnap.Length; i++)
+        {
+            var pkg = localSnap[i];
+            if (pkg?.Manifest != null && !string.IsNullOrWhiteSpace(pkg.Manifest.Id))
+                merged[pkg.Manifest.Id.Trim()] = pkg;
+        }
+
+        if (community != null)
+        {
+            var communityPkgs = community.GetAllPackagesSnapshot();
+            for (int i = 0; i < communityPkgs.Count; i++)
+            {
+                var pkg = communityPkgs[i];
+                if (pkg?.Manifest != null && !string.IsNullOrWhiteSpace(pkg.Manifest.Id))
+                    merged.TryAdd(pkg.Manifest.Id.Trim(), pkg);
+            }
+        }
+
+        return merged.Values
+            .OrderBy(p => p.Manifest.LoadOrder)
+            .ThenBy(p => p.Manifest.Id, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
 
     /// <summary>绑定社区 Mod 仓库，使按房间加载、实例绑定与 PNG 资产下载自动涵盖社区上传的 Mod。</summary>
     public void AttachCommunityStore(CommunityModStore communityStore)
@@ -213,7 +255,9 @@ public sealed class ServerModHost
             _runModContextCache.Clear();
             _isolatedRegistryCache.Clear();
             _effectiveModSetHashCache.Clear();
+            RefreshAllKnownModContentFingerprintLocked();
         }
+        KnownModContentChanged?.Invoke();
     }
 
     /// <summary>清空按房/按局隔离 Mod 上下文缓存（在全局重载或社区 Mod 变动时调用）。</summary>
@@ -224,7 +268,25 @@ public sealed class ServerModHost
             _runModContextCache.Clear();
             _isolatedRegistryCache.Clear();
             _effectiveModSetHashCache.Clear();
+            RefreshAllKnownModContentFingerprintLocked();
         }
+        KnownModContentChanged?.Invoke();
+    }
+
+    private void RefreshAllKnownModContentFingerprintLocked()
+    {
+        var sb = new StringBuilder(256);
+        sb.Append("allmods:v1|hextech:").Append(HextechAugmentCatalog.All.Count).Append("|local:");
+        foreach (var pkg in _discoveredPackages.OrderBy(p => p.Manifest.Id, StringComparer.OrdinalIgnoreCase))
+        {
+            sb.Append(pkg.Manifest.Id.Trim().ToLowerInvariant())
+              .Append('@').Append(pkg.Manifest.Version.Trim())
+              .Append('#').Append(pkg.PackageHash ?? string.Empty)
+              .Append(';');
+        }
+        sb.Append("|community:").Append(_communityStore?.CommunityContentFingerprint ?? "none");
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+        _allKnownModContentFingerprint = Convert.ToHexString(hash).ToLowerInvariant();
     }
 
     /// <summary>绑定运行期活动卡池与不可变野怪池快照存储，每次 Mod 热重载/启停后原子切换快照。</summary>
@@ -252,6 +314,7 @@ public sealed class ServerModHost
     /// <summary>热重载 mods/ 目录与外挂中文词典 custom_zh_overlay.json，返回完整诊断报告。</summary>
     public ModLoadReport Reload()
     {
+        ModLoadReport report;
         lock (_gate)
         {
             // 1. 先热刷新磁盘上的 custom_zh_overlay.json
@@ -273,7 +336,7 @@ public sealed class ServerModHost
                     enabledPackages.Add(pkg);
             }
 
-            var report = _registry.LoadPackages(
+            report = _registry.LoadPackages(
                 enabledPackages,
                 sourceLabel: _modsRootDir,
                 baseRepositoryOverride: _baseRepoWithOverlay,
@@ -290,11 +353,12 @@ public sealed class ServerModHost
             // 4. 解析已加载 Mod 中的扩展自定义突变词条（如 modes/custom_mutators.json）
             _modCustomMutators = ExtractModCustomMutators(_registry.LoadedPackages);
 
-            // 5. 同步刷新运行期 CardPool 与野怪池，并清空按房隔离缓存与有效 Mod 哈希缓存
+            // 5. 同步刷新运行期 CardPool 与野怪池，并清空按房隔离缓存、有效 Mod 哈希缓存与动态库指纹
             _runModContextCache.Clear();
             _isolatedRegistryCache.Clear();
             _effectiveModSetHashCache.Clear();
             Volatile.Write(ref _cachedDefaultEffectiveModSetHash, ComputeEffectiveModSetHashFromPackages(_registry.LoadedPackages));
+            RefreshAllKnownModContentFingerprintLocked();
             SyncBoundPoolsLocked();
 
             Console.WriteLine(
@@ -302,9 +366,10 @@ public sealed class ServerModHost
                 $"已启用加载={_registry.LoadedPackages.Count}, 自定义卡={report.TotalCustomCards}, " +
                 $"自定义事件={report.TotalCustomEvents}, 资产={report.TotalAssets}, " +
                 $"自定义词条={_modCustomMutators.Count}, modSetHash={report.ModSetHash[..Math.Min(12, report.ModSetHash.Length)]}");
-
-            return report;
         }
+
+        KnownModContentChanged?.Invoke();
+        return report;
     }
 
     /// <summary>运行时开启或关闭指定 Mod（enabled 为 null 时翻转当前状态），立即原子重载并持久化。</summary>
@@ -673,6 +738,7 @@ public sealed class ServerModHost
                 InstanceId = entry.InstanceId,
                 CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : tpl.Id,
                 ModId = "mirror-world",
+                StandaloneTemplateId = entry.TemplateId.ToString(),
                 BaseVisualTemplateId = entry.TemplateId.ToString(),
                 CardType = tpl.Type,
                 Size = tpl.Size,

@@ -273,10 +273,12 @@ public sealed class SandboxModGrantAndSyncTests
             .Where(c => c.Owner == ECombatantId.Player && string.Equals(c.CustomCardId, ClockworkOverloadId, StringComparison.OrdinalIgnoreCase))
             .ToList();
         Assert.Equal(3, grantedModCards.Count);
+        Guid expectedClockworkGuid = StandaloneCardIdentity.ResolveWireGuid(ClockworkOverloadId);
         foreach (var card in grantedModCards)
         {
-            Assert.NotEqual(Guid.Empty, card.TemplateId);
-            Assert.Contains(card.TemplateId.ToString(), fx.Whitelist);
+            Assert.Equal(expectedClockworkGuid, card.TemplateId);
+            Assert.True(StandaloneCardIdentity.IsRfc4122UuidV5(card.TemplateId));
+            Assert.DoesNotContain(card.TemplateId.ToString(), fx.Whitelist);
         }
     }
 
@@ -315,7 +317,7 @@ public sealed class SandboxModGrantAndSyncTests
         Assert.Equal(ClockworkOverloadId, bindingObj.GetProperty("customId").GetString());
         Assert.True(bindDoc.RootElement.GetProperty("templateCatalog").TryGetProperty(ClockworkOverloadId, out _));
 
-        // 3. 执行 sandbox_sync 并走 BuildCommandReply，验证返回 GameSimEventCardSpawned（且载体在白名单中）
+        // 3. 执行 sandbox_sync 并走 BuildCommandReply，验证返回 GameSimEventCardSpawned（独立确定性 UUIDv5）
         var syncCmd = new CheatCommand { Args = ["sandbox_sync"] };
         var syncOutcome = handle.Engine.Handle(syncCmd);
         Assert.Null(syncOutcome.Error);
@@ -334,7 +336,9 @@ public sealed class SandboxModGrantAndSyncTests
         var agg = Assert.IsType<NetMessageAggregate>(reply);
         var gameSimMsg = Assert.IsType<NetMessageGameSim>(agg.Messages[0]);
         var spawned = Assert.Single(gameSimMsg.Data.Events.OfType<GameSimEventCardSpawned>(), e => e.InstanceId == newInstanceId);
-        Assert.Contains(spawned.TemplateId, fx.Whitelist);
+        string expectedClockworkGuidStr = StandaloneCardIdentity.ResolveWireGuidString(ClockworkOverloadId);
+        Assert.Equal(expectedClockworkGuidStr, spawned.TemplateId);
+        Assert.DoesNotContain(spawned.TemplateId, fx.Whitelist);
         Assert.Empty(handle.Run.PendingExternalSyncEvents);
 
         // 4. 发一张技能卡并验证同时产出 GameSimEventCardSpawned + GameSimEventPlayerSkillEquipped

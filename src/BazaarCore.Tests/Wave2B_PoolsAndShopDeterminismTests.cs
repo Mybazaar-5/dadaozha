@@ -439,7 +439,8 @@ public sealed class Wave2B_PoolsAndShopDeterminismTests
         var mappedBoss = overlayPool.Get(customMonsterTpl.Id)!;
         var bossEntry = shop.CreateEncounterCandidate(mappedBoss, ECardType.CombatEncounter, "cbt");
         Assert.Equal(customMonsterTpl.Id, bossEntry.CustomCardId);
-        Assert.Equal(Guid.Parse(donorMonster.Id), bossEntry.TemplateId);
+        Assert.Equal(StandaloneCardIdentity.ResolveWireGuid(customMonsterTpl.Id), bossEntry.TemplateId);
+        Assert.NotEqual(Guid.Parse(donorMonster.Id), bossEntry.TemplateId);
         Assert.True(run.VisualBindingsRevision > revBefore);
 
         // 2) P0-24：ModAllowedHours 门控（仅 Hour 2 允许，Hour 1/4 拒绝）

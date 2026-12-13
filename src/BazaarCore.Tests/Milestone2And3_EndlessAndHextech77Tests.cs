@@ -32,13 +32,13 @@ public sealed class Milestone2And3_EndlessAndHextech77Tests
             Assert.True(Guid.TryParse(aug.BaseVisualTemplateId, out var parsedGuid), $"Invalid GUID for {aug.Id}");
             Assert.True(guids.Add(aug.BaseVisualTemplateId), $"Duplicate virtual GUID for {aug.Id}");
             Assert.Equal(HextechAugmentCatalog.ComputeVirtualGuidString(aug.Id), aug.BaseVisualTemplateId);
-            // 严禁回退使用旧 Never 壳 GUID
-            Assert.NotEqual(HextechAugmentCatalog.SilverDonorSkillId, aug.BaseVisualTemplateId);
-            Assert.NotEqual(HextechAugmentCatalog.GoldDonorSkillId, aug.BaseVisualTemplateId);
-            Assert.NotEqual(HextechAugmentCatalog.PrismaticDonorSkillId, aug.BaseVisualTemplateId);
-            // UUIDv5 版本号校验 (Version 5)
-            byte[] bytes = parsedGuid.ToByteArray();
-            Assert.Equal(5, (bytes[7] >> 4) & 0x0F);
+            // 严禁回退使用历史上废弃的 Donor 壳 GUID（含 Small Gains），必须为独立 RFC 4122 UUIDv5 且不撞原版库
+            Assert.NotEqual("756024f8-ad19-4f9b-a3c1-3a93c285b5d1", aug.BaseVisualTemplateId, StringComparer.OrdinalIgnoreCase);
+            Assert.NotEqual("870ed8e7-9c1f-4be0-b84c-00ebcf475a74", aug.BaseVisualTemplateId, StringComparer.OrdinalIgnoreCase);
+            Assert.NotEqual("11a262fe-e1e7-4656-a07c-f6a3a1249352", aug.BaseVisualTemplateId, StringComparer.OrdinalIgnoreCase);
+            Assert.NotEqual("8c9cdd4e-d494-42d9-918a-bf994fdecf3e", aug.BaseVisualTemplateId, StringComparer.OrdinalIgnoreCase);
+            Assert.True(StandaloneCardIdentity.IsRfc4122UuidV5(parsedGuid));
+            Assert.Null(_fx.Repo.GetCard(aug.BaseVisualTemplateId));
         }
     }
 

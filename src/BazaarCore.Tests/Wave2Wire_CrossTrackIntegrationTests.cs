@@ -59,7 +59,7 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
 
     /// <summary>
     /// 胶水 1 + 胶水 2 端到端闭环：
-    /// 1) 原位 Patch 卡（IsPatchOverride=true）绝不误判为 IsCustomModCard，且不入借壳映射表 CustomToBaseVisualId；
+    /// 1) 原位 Patch 卡（IsPatchOverride=true）绝不误判为 IsCustomModCard，线协议 GUID 保持原版 GUID；
     /// 2) 通用自定义技能（IsUniversalCustomSkill=true, Common）对全英雄放行，原版非自定义 Common 技能仍隔离；
     /// 3) 自定义事件 AllowedHours=[2, 4] 在 Day 2 Hour 1 屏蔽、Day 2 Hour 2 命中，自定义野怪 ModDifficultySlot="Gold" 透传生效。
     /// </summary>
@@ -88,7 +88,8 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
         {
             ModId = "wire-patch-mod",
             CustomTemplateId = baseCutlass.Id,
-            BaseVisualTemplateId = SmallItemCarrier,
+            StandaloneTemplateId = baseCutlass.Id,
+            BaseVisualTemplateId = baseCutlass.Id,
             IsPatchOverride = true,
         };
 
@@ -112,11 +113,13 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
                 ["Bronze"] = new TierData { Attributes = new Dictionary<string, double> { ["BuyPrice"] = 4, ["SellPrice"] = 2 } },
             },
         };
+        string skillWireGuid = StandaloneCardIdentity.ResolveWireGuidString(customSkillId);
         var skillBinding = new CustomCardVisualBinding
         {
             ModId = "wire-mod",
             CustomTemplateId = customSkillId,
-            BaseVisualTemplateId = shared.Pool.Skills("Vanessa").First().Id,
+            StandaloneTemplateId = skillWireGuid,
+            BaseVisualTemplateId = skillWireGuid,
             IsPatchOverride = false,
         };
 
@@ -140,11 +143,13 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
             AllowedHours = new List<int> { 2, 4 },
             SelectionContext = baseEvent.SelectionContext,
         };
+        string eventWireGuid = StandaloneCardIdentity.ResolveWireGuidString(customEventId);
         var eventBinding = new CustomCardVisualBinding
         {
             ModId = "wire-mod",
             CustomTemplateId = customEventId,
-            BaseVisualTemplateId = EventEncCarrier,
+            StandaloneTemplateId = eventWireGuid,
+            BaseVisualTemplateId = eventWireGuid,
             IsPatchOverride = false,
         };
 
@@ -168,11 +173,13 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
             ModDifficultySlot = "Gold",
             CombatantType = baseCombatEnc.CombatantType,
         };
+        string monsterWireGuid = StandaloneCardIdentity.ResolveWireGuidString(customMonsterEncId);
         var monsterBinding = new CustomCardVisualBinding
         {
             ModId = "wire-mod",
             CustomTemplateId = customMonsterEncId,
-            BaseVisualTemplateId = CombatEncCarrier,
+            StandaloneTemplateId = monsterWireGuid,
+            BaseVisualTemplateId = monsterWireGuid,
             IsPatchOverride = false,
         };
 
@@ -316,7 +323,7 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
         run.Cards[passiveCore.InstanceId] = new RunState.CardEntry
         {
             InstanceId = passiveCore.InstanceId,
-            TemplateId = Guid.Parse(SmallItemCarrier),
+            TemplateId = StandaloneCardIdentity.ResolveWireGuid(passiveNonOutputTpl.Id),
             CustomCardId = passiveNonOutputTpl.Id,
             Type = ECardType.Item,
             Size = ECardSize.Small,
@@ -650,11 +657,13 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
                     ["Gold"] = new TierData { Attributes = new Dictionary<string, double> { ["CooldownMax"] = 4000, ["DamageAmount"] = 88 } },
                 },
             };
+            string transformedWireGuid = StandaloneCardIdentity.ResolveWireGuidString(transformedCustomId);
             var visualBinding = new CustomCardVisualBinding
             {
                 ModId = "wire-mod",
                 CustomTemplateId = transformedCustomId,
-                BaseVisualTemplateId = SmallItemCarrier,
+                StandaloneTemplateId = transformedWireGuid,
+                BaseVisualTemplateId = transformedWireGuid,
                 TitleZh = "星界幼龙",
                 TitleEn = "Astral Dragon",
                 CustomArtFile = "assets/astral_dragon.png",
@@ -764,11 +773,11 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
                 resolveWireTemplateGuid: resolveWire,
                 onRuntimeCardTransformed: onTransformed);
 
-            // 断言胶水 6：发射了安全借壳 Wire GUID 的 CombatSimEventCardTransformed + 临时视觉绑定已登记 + 双版本号自增
+            // 断言胶水 6：发射了零借壳独立 UUIDv5 的 CombatSimEventCardTransformed + 临时视觉绑定已登记 + 双版本号自增
             var trEvents = sim.Frames.SelectMany(f => f.Events).OfType<CombatSimEventCardTransformed>().ToList();
             Assert.NotEmpty(trEvents);
             Assert.Contains(trEvents.SelectMany(e => e.TransformedCards), tc =>
-                string.Equals(tc.TemplateId, SmallItemCarrier, StringComparison.OrdinalIgnoreCase));
+                string.Equals(tc.TemplateId, transformedWireGuid, StringComparison.OrdinalIgnoreCase));
             Assert.True(run.VisualBindingsRevision > revBeforeRun);
             Assert.True(runModCtx.VisualBindingsRevision > revBeforeCtx);
             Assert.True(runModCtx.GetMergedVisualCatalog().ContainsKey(transformedCustomId));
@@ -1166,6 +1175,7 @@ public sealed class Wave2Wire_CrossTrackIntegrationTests
         {
             ModId = "wire-patch-only-mod",
             CustomTemplateId = SmallItemCarrier,
+            StandaloneTemplateId = SmallItemCarrier,
             BaseVisualTemplateId = SmallItemCarrier,
             TitleZh = "原位补丁原版卡",
             IsPatchOverride = true,

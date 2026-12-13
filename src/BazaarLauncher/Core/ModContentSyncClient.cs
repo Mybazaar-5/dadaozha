@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -55,17 +56,12 @@ internal sealed partial class ModContentSyncClient
         return list.Count > 0 ? list.ToArray() : Array.Empty<string>();
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, ServerCustomContentItem> s_virtualHextechByTemplateGuid = new();
-
-    /// <summary>按纯虚拟海克斯 TemplateId（UUIDv5）检索已同步的 sys_hextech 视觉绑定项，供 JsonGameDataManager.GetCardById 零壳拦截使用。</summary>
+    /// <summary>判断视觉/文案绑定是否属于系统内置海克斯（兼容 sys_hextech / system.hextech / hex_* 前缀）。</summary>
     internal static bool IsSystemHextechBinding(string modId, string customId)
         => IsSystemBuiltinModId(modId)
            || IsSystemBuiltinBindingKey(customId)
            || string.Equals(modId, "system.hextech", StringComparison.OrdinalIgnoreCase)
            || (!string.IsNullOrEmpty(customId) && customId.StartsWith("hex_", StringComparison.OrdinalIgnoreCase));
-
-    internal static bool TryGetVirtualHextechItem(Guid templateId, out ServerCustomContentItem item)
-        => s_virtualHextechByTemplateGuid.TryGetValue(templateId, out item);
 
     private static void UpdateMultiEnchantmentSideband(JObject root)
     {
@@ -122,6 +118,7 @@ internal sealed partial class ModContentSyncClient
     {
         public string ModId { get; set; } = string.Empty;
         public string CustomId { get; set; } = string.Empty;
+        public string StandaloneTemplateId { get; set; } = string.Empty;
         public string BaseVisualTemplateId { get; set; } = string.Empty;
         public string CardType { get; set; } = "Item";
         public string Size { get; set; } = "Medium";
@@ -129,6 +126,17 @@ internal sealed partial class ModContentSyncClient
         public string DescZh { get; set; } = string.Empty;
         public string ArtSha256 { get; set; } = string.Empty;
         public string LocalArtPath { get; set; } = string.Empty;
+    }
+
+    private sealed class ObservedJsonResponse
+    {
+        public bool Ok;
+        public int StatusCode;
+        public string Body = string.Empty;
+        public string Error = string.Empty;
+        public string ETag = string.Empty;
+        public bool NotModified;
+        public string GameDataETag = string.Empty;
     }
 
     private readonly object _sync = new();
@@ -142,11 +150,12 @@ internal sealed partial class ModContentSyncClient
     private readonly List<IDisposable> _syncedReplayBindingHandles = new();
     private readonly List<IDisposable> _syncedSystemReplayBindingHandles = new();
     private List<ServerCustomContentItem> _customContents = new();
-    private HashSet<string> _globalDonorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _roomDonorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _activeDonorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _activeSystemDonorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _donorTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+    // 零借壳架构：仅追踪已同步自定义卡/技能/事件的独立模板 ID（standaloneTemplateId / 兼容回退 templateId）
+    private HashSet<string> _globalTrackedTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _roomTrackedTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _activeTrackedTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _activeSystemTrackedTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _trackedTemplateIds = new(StringComparer.OrdinalIgnoreCase);
     private long _syncGeneration;
     private long _roomBundleSyncEpoch;
     private CancellationTokenSource _serverSyncCts;
@@ -158,9 +167,13 @@ internal sealed partial class ModContentSyncClient
     private string _lastRequestedRev = string.Empty;
     private string _pendingObservedRev = string.Empty;
     private int _revResyncScheduled;
-    private volatile bool _hasAnyDonorTemplates;
+    private volatile bool _hasAnyTrackedTemplates;
+    private string _lastObservedGameDataEtag = string.Empty;
     internal int RevSyncThrottleWindowMs { get; set; } = 1500;
-    internal bool HasAnyDonorTemplates => _hasAnyDonorTemplates;
+    internal bool HasAnyTrackedTemplates => _hasAnyTrackedTemplates;
+    // 兼容历史测试反射入口名；语义已完全收敛为独立模板集合
+    internal bool HasAnyDonorTemplates => _hasAnyTrackedTemplates;
+    internal string LastObservedGameDataEtag => _lastObservedGameDataEtag;
     private string _lastModSetHash = string.Empty;
     private string _lastOverlaySha256 = string.Empty;
     private string _lastSyncSummary = "尚未同步";
@@ -245,7 +258,7 @@ internal sealed partial class ModContentSyncClient
         bool hadActiveCleared;
         lock (_sync)
         {
-            hadActiveCleared = _syncedActiveBindingHandles.Count > 0 || _activeDonorTemplateIds.Count > 0;
+            hadActiveCleared = _syncedActiveBindingHandles.Count > 0 || _activeTrackedTemplateIds.Count > 0;
             hadAny = _syncedVisualHandles.Count > 0
                 || _syncedCardTextHandles.Count > 0
                 || _syncedRoomBundleVisualHandles.Count > 0
@@ -254,9 +267,9 @@ internal sealed partial class ModContentSyncClient
                 || _syncedReplayBindingHandles.Count > 0
                 || _serverMods.Count > 0
                 || _customContents.Count > 0
-                || _globalDonorTemplateIds.Count > 0
-                || _roomDonorTemplateIds.Count > 0
-                || _activeDonorTemplateIds.Count > 0
+                || _globalTrackedTemplateIds.Count > 0
+                || _roomTrackedTemplateIds.Count > 0
+                || _activeTrackedTemplateIds.Count > 0
                 || !string.IsNullOrEmpty(_lastSyncedRoomModKey);
             DisposeHandlesLocked(_syncedVisualHandles);
             DisposeHandlesLocked(_syncedCardTextHandles);
@@ -266,10 +279,10 @@ internal sealed partial class ModContentSyncClient
             DisposeHandlesLocked(_syncedReplayBindingHandles);
             _serverMods = new List<ServerModEntry>();
             _customContents = new List<ServerCustomContentItem>();
-            _globalDonorTemplateIds.Clear();
-            _roomDonorTemplateIds.Clear();
-            _activeDonorTemplateIds.Clear();
-            RebuildDonorTemplateIdsLocked();
+            _globalTrackedTemplateIds.Clear();
+            _roomTrackedTemplateIds.Clear();
+            _activeTrackedTemplateIds.Clear();
+            RebuildTrackedTemplateIdsLocked();
             _lastSyncedRoomModKey = string.Empty;
             _lastAppliedManifestSignature = string.Empty;
             if (hadActiveCleared)
@@ -353,15 +366,229 @@ internal sealed partial class ModContentSyncClient
     internal long AdvanceRoomBundleEpochForTest() => Interlocked.Increment(ref _roomBundleSyncEpoch);
     internal bool IsRoomBundleEpochCurrent(long epoch) => Volatile.Read(ref _roomBundleSyncEpoch) == epoch;
 
-    private void RebuildDonorTemplateIdsLocked()
+    private void RebuildTrackedTemplateIdsLocked()
     {
         var merged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string id in _globalDonorTemplateIds) merged.Add(id);
-        foreach (string id in _roomDonorTemplateIds) merged.Add(id);
-        foreach (string id in _activeDonorTemplateIds) merged.Add(id);
-        foreach (string id in _activeSystemDonorTemplateIds) merged.Add(id);
-        _donorTemplateIds = merged;
-        _hasAnyDonorTemplates = merged.Count > 0;
+        foreach (string id in _globalTrackedTemplateIds) merged.Add(id);
+        foreach (string id in _roomTrackedTemplateIds) merged.Add(id);
+        foreach (string id in _activeTrackedTemplateIds) merged.Add(id);
+        foreach (string id in _activeSystemTrackedTemplateIds) merged.Add(id);
+        _trackedTemplateIds = merged;
+        _hasAnyTrackedTemplates = merged.Count > 0;
+    }
+
+    private static string NormalizeGameDataEtag(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        string s = raw.Trim();
+        if (s.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s.Substring(2).Trim();
+        }
+        return s.Trim('"').Trim();
+    }
+
+    private static string ExtractHeaderValue(HttpResponseMessage resp, string headerName)
+    {
+        if (resp == null || string.IsNullOrWhiteSpace(headerName)) return string.Empty;
+        try
+        {
+            if (resp.Headers != null && resp.Headers.TryGetValues(headerName, out var vals))
+            {
+                foreach (string v in vals)
+                {
+                    if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+                }
+            }
+            if (resp.Content?.Headers != null && resp.Content.Headers.TryGetValues(headerName, out var cVals))
+            {
+                foreach (string v in cVals)
+                {
+                    if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+                }
+            }
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    private static string ExtractResponseEtag(HttpResponseMessage resp)
+    {
+        if (resp?.Headers == null) return string.Empty;
+        try
+        {
+            if (resp.Headers.ETag != null)
+            {
+                return resp.Headers.ETag.ToString();
+            }
+            return ExtractHeaderValue(resp, "ETag");
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// 统一观测服务端下发的 X-GameData-ETag 响应头或 JSON gameDataEtag 字段；
+    /// 一旦检测到动态 GameData.db.zip 变更即在主菜单后台触发 Data.EnsureGetStatic() 提前热刷，根治开局并发竞态。
+    /// </summary>
+    internal void ObserveGameDataEtag(string rawEtag, string source = "")
+    {
+        string normalized = NormalizeGameDataEtag(rawEtag);
+        if (string.IsNullOrEmpty(normalized)) return;
+
+        bool changed = false;
+        bool initialObservation = false;
+        lock (_sync)
+        {
+            EnsureEtagScopeLocked();
+            if (string.Equals(_lastObservedGameDataEtag, normalized, StringComparison.Ordinal))
+            {
+                return;
+            }
+            initialObservation = string.IsNullOrEmpty(_lastObservedGameDataEtag);
+            _lastObservedGameDataEtag = normalized;
+            changed = true;
+        }
+
+        if (!changed) return;
+
+        // 首次观测仅在游戏主循环已创建 JsonGameDataManager 后才预检（由 DataDownloader If-None-Match 零成本 304 核验）；
+        // 后续任意变更一律立刻触发后台热刷
+        if (!initialObservation || Modules.VanillaRuntimeHotpathPatches.IsStaticDataManagerCreated())
+        {
+            string tag = string.IsNullOrWhiteSpace(source) ? "etag-changed" : ("etag-changed:" + source.Trim());
+            Modules.VanillaRuntimeHotpathPatches.TryTriggerStaticDataRefreshAsync(tag);
+        }
+    }
+
+    internal void ObserveGameDataEtagFromResponse(HttpResponseMessage resp, string source = "")
+    {
+        if (resp == null) return;
+        string headerEtag = ExtractHeaderValue(resp, "X-GameData-ETag");
+        if (!string.IsNullOrEmpty(headerEtag))
+        {
+            ObserveGameDataEtag(headerEtag, source);
+        }
+    }
+
+    internal void ObserveGameDataEtagFromJson(JObject root, string source = "")
+    {
+        if (root == null) return;
+        string jsonEtag = (string)(root["gameDataEtag"] ?? root["GameDataEtag"]);
+        if (!string.IsNullOrWhiteSpace(jsonEtag))
+        {
+            ObserveGameDataEtag(jsonEtag, source);
+        }
+    }
+
+    private async Task<ObservedJsonResponse> SendJsonObserveGameDataEtagAsync(
+        HttpMethod method,
+        string relativePath,
+        object payload = null,
+        CancellationToken ct = default,
+        string ifNoneMatch = null)
+    {
+        string baseUrl = NameAuth.GetServerBaseUrl();
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            return new ObservedJsonResponse { Ok = false, StatusCode = 0, Error = "未配置自建服地址（ServerBase）" };
+        }
+
+        if (string.IsNullOrWhiteSpace(NameAuth.CurrentAccountId) && !string.IsNullOrWhiteSpace(NameAuth.CurrentAccessToken))
+        {
+            await NameAuth.EnsureAccountIdentityAsync(ct).ConfigureAwait(false);
+        }
+
+        string url = baseUrl + "/" + (relativePath ?? string.Empty).TrimStart('/');
+        try
+        {
+            using var linked = HttpClientHub.CreateLinkedCts(ct);
+            using var req = new HttpRequestMessage(method, url);
+            NameAuth.ApplyAuthHeaders(req);
+
+            if (!string.IsNullOrWhiteSpace(ifNoneMatch))
+            {
+                try { req.Headers.TryAddWithoutValidation("If-None-Match", ifNoneMatch.Trim()); } catch { }
+            }
+
+            if (payload != null)
+            {
+                string jsonBody = payload as string ?? JsonConvert.SerializeObject(payload);
+                req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            }
+            else if (method == HttpMethod.Post || method == HttpMethod.Put)
+            {
+                req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+            }
+
+            using var resp = await HttpClientHub.SharedClient.SendAsync(req, linked.Token).ConfigureAwait(false);
+            int statusCode = (int)resp.StatusCode;
+            bool notModified = resp.StatusCode == HttpStatusCode.NotModified;
+            string responseEtag = ExtractResponseEtag(resp);
+            string gdEtag = ExtractHeaderValue(resp, "X-GameData-ETag");
+            if (!string.IsNullOrEmpty(gdEtag))
+            {
+                ObserveGameDataEtag(gdEtag, relativePath);
+            }
+
+            string body = notModified
+                ? string.Empty
+                : (resp.Content != null ? await resp.Content.ReadAsStringAsync().ConfigureAwait(false) : string.Empty);
+
+            return new ObservedJsonResponse
+            {
+                Ok = resp.IsSuccessStatusCode,
+                NotModified = notModified,
+                StatusCode = statusCode,
+                ETag = responseEtag,
+                GameDataETag = gdEtag,
+                Body = body ?? string.Empty,
+                Error = (resp.IsSuccessStatusCode || notModified) ? string.Empty : $"HTTP {statusCode}",
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            return new ObservedJsonResponse { Ok = false, StatusCode = 0, Error = "请求已取消或超时，请稍后重试" };
+        }
+        catch (Exception ex)
+        {
+            return new ObservedJsonResponse { Ok = false, StatusCode = 0, Error = "网络连接失败：" + ex.Message };
+        }
+    }
+
+    /// <summary>轻量探测 /healthz 响应头 X-GameData-ETag 与 JSON gameDataEtag，提前在主菜单完成动态 GameData.db 热刷。</summary>
+    internal async Task ProbeHealthzGameDataEtagAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            var resp = await SendJsonObserveGameDataEtagAsync(HttpMethod.Get, "/healthz", null, ct).ConfigureAwait(false);
+            if (resp.Ok && !string.IsNullOrWhiteSpace(resp.Body))
+            {
+                var root = JObject.Parse(resp.Body);
+                ObserveGameDataEtagFromJson(root, "/healthz");
+            }
+        }
+        catch
+        {
+            // /healthz 探测静默容错，绝不影响主流程
+        }
+    }
+
+    /// <summary>触发服务端 /api/mods/reload 并实时观测最新 X-GameData-ETag / gameDataEtag 以立刻热刷本地 GameData.db。</summary>
+    internal async Task<(bool Ok, string Body, string Error)> ReloadServerModsAsync(CancellationToken ct = default)
+    {
+        var resp = await SendJsonObserveGameDataEtagAsync(HttpMethod.Post, "/api/mods/reload", new { }, ct).ConfigureAwait(false);
+        if (resp.Ok && !string.IsNullOrWhiteSpace(resp.Body))
+        {
+            try
+            {
+                ObserveGameDataEtagFromJson(JObject.Parse(resp.Body), "/api/mods/reload");
+            }
+            catch { }
+        }
+        return (resp.Ok, resp.Body, resp.Error);
     }
 
     private (long Generation, CancellationToken Token) BeginNewServerSyncGeneration()
@@ -439,6 +666,7 @@ internal sealed partial class ModContentSyncClient
             _checkedVanillaRev = string.Empty;
             _lastRequestedRev = string.Empty;
             _pendingObservedRev = string.Empty;
+            _lastObservedGameDataEtag = string.Empty;
         }
     }
 
@@ -629,14 +857,14 @@ internal sealed partial class ModContentSyncClient
                 || _syncedSystemActiveBindingHandles.Count > 0
                 || _syncedReplayBindingHandles.Count > 0
                 || _syncedSystemReplayBindingHandles.Count > 0
-                || _activeDonorTemplateIds.Count > 0
-                || _activeSystemDonorTemplateIds.Count > 0;
+                || _activeTrackedTemplateIds.Count > 0
+                || _activeSystemTrackedTemplateIds.Count > 0;
             DisposeHandlesLocked(_syncedActiveBindingHandles);
             DisposeHandlesLocked(_syncedSystemActiveBindingHandles);
             DisposeHandlesLocked(_syncedReplayBindingHandles);
             DisposeHandlesLocked(_syncedSystemReplayBindingHandles);
-            _activeDonorTemplateIds.Clear();
-            _activeSystemDonorTemplateIds.Clear();
+            _activeTrackedTemplateIds.Clear();
+            _activeSystemTrackedTemplateIds.Clear();
             _lastVisualBindingsRev = string.Empty;
             _lastRequestedRev = string.Empty;
             _pendingObservedRev = string.Empty;
@@ -646,7 +874,7 @@ internal sealed partial class ModContentSyncClient
             _pendingProbeInstanceIds.Clear();
             _inFlightProbeInstanceIds.Clear();
             ClearActiveBindingsEtagsLocked();
-            RebuildDonorTemplateIdsLocked();
+            RebuildTrackedTemplateIdsLocked();
         }
         if (hadAny)
         {
@@ -702,17 +930,17 @@ internal sealed partial class ModContentSyncClient
         return ((b[7] >> 4) & 0x0F) == 5 && (b[8] & 0xC0) == 0x80;
     }
 
-    /// <summary>当 3D 棋盘/商店新刷出的卡牌命中任意自定义卡底板 GUID（或 RFC 4122 UUIDv5 虚拟海克斯卡）且尚未绑定时，按需触发防抖拉取 /api/mods/active-bindings。</summary>
+    /// <summary>当 3D 棋盘/商店新刷出的卡牌命中任意自定义独立模板（RFC 4122 UUIDv5 或已追踪模板）且尚未绑定时，按需触发防抖拉取 /api/mods/active-bindings。</summary>
     internal void NotifyUnboundInstanceSeen(string instanceId, string templateId)
     {
         if (string.IsNullOrEmpty(instanceId) || string.IsNullOrEmpty(templateId)) return;
-        bool isVirtualHextechUuidV5 = IsRfc4122UuidV5(templateId);
+        bool isStandaloneUuidV5 = IsRfc4122UuidV5(templateId);
         lock (_sync)
         {
             EnsureEtagScopeLocked();
-            // #2651-A 根治：93 枚虚拟海克斯各用独立 UUIDv5，刷新出新海克斯时其 TemplateId 尚未进入 _donorTemplateIds，
-            // 必须放行 UUIDv5 触发 active-bindings 同步，避免玩家点击刷新海克斯后仍需退回重进才能刷出新海克斯图与文案。
-            if (!isVirtualHextechUuidV5 && !_donorTemplateIds.Contains(templateId)) return;
+            // 93 枚海克斯与全部自定义卡均使用独立 RFC 4122 UUIDv5，刷新出新卡时其 TemplateId 可能尚未进入 _trackedTemplateIds，
+            // 必须放行 UUIDv5 与已追踪模板触发 active-bindings 同步，避免刷新后漏补动态数值/实例级贴图。
+            if (!isStandaloneUuidV5 && !_trackedTemplateIds.Contains(templateId)) return;
 
             // P2-02：同一 revision 下已经服务端确认的“原版壳卡”实例直接 O(1) 早退，避免每 250ms 反复轮询 active-bindings
             if (!string.IsNullOrEmpty(_checkedVanillaRev)
@@ -786,6 +1014,9 @@ internal sealed partial class ModContentSyncClient
         int bindingCount = 0;
         int enabledMods = 0;
 
+        // 0. 异步轻量探测 /healthz 的 X-GameData-ETag / gameDataEtag（零阻塞、404 静默跳过）
+        _ = ProbeHealthzGameDataEtagAsync(ct);
+
         // 1. 拉取外挂四层中文词典 /api/localization/overlay（回退 /api/localization/zh-overlay）
         await SyncLocalizationOverlayAsync(forceRefresh, capturedGen, ct).ConfigureAwait(false);
         if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return false;
@@ -814,7 +1045,7 @@ internal sealed partial class ModContentSyncClient
                 && (_lastManifestVisualBindingCount == 0 || _syncedVisualHandles.Count > 0 || _syncedCardTextHandles.Count > 0);
         }
         string manifestIfNoneMatch = (!forceRefresh && hasCachedManifest) ? TryGetCachedEtag(manifestPath) : null;
-        var manifestResp = await NameAuth.GetJsonAsync(manifestPath, ct, manifestIfNoneMatch).ConfigureAwait(false);
+        var manifestResp = await SendJsonObserveGameDataEtagAsync(HttpMethod.Get, manifestPath, null, ct, manifestIfNoneMatch).ConfigureAwait(false);
         if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return false;
 
         if (manifestResp.NotModified)
@@ -833,6 +1064,7 @@ internal sealed partial class ModContentSyncClient
         else if (manifestResp.Ok && !string.IsNullOrWhiteSpace(manifestResp.Body))
         {
             var root = JObject.Parse(manifestResp.Body);
+            ObserveGameDataEtagFromJson(root, manifestPath);
             string modSetHash = (string)(root["modSetHash"] ?? root["manifestHash"]) ?? string.Empty;
 
             var parsedMods = new List<ServerModEntry>();
@@ -935,14 +1167,17 @@ internal sealed partial class ModContentSyncClient
                 if (!IsSyncGenerationCurrent(capturedGen)) return false;
                 _serverMods = parsedMods;
                 _customContents = parsedContents;
-                var donors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var tracked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var item in parsedContents)
                 {
-                    if (!string.IsNullOrWhiteSpace(item.BaseVisualTemplateId))
-                        donors.Add(item.BaseVisualTemplateId.Trim());
+                    string tplId = !string.IsNullOrWhiteSpace(item.StandaloneTemplateId)
+                        ? item.StandaloneTemplateId.Trim()
+                        : item.BaseVisualTemplateId?.Trim();
+                    if (!string.IsNullOrWhiteSpace(tplId))
+                        tracked.Add(tplId);
                 }
-                _globalDonorTemplateIds = donors;
-                RebuildDonorTemplateIdsLocked();
+                _globalTrackedTemplateIds = tracked;
+                RebuildTrackedTemplateIdsLocked();
                 _lastModSetHash = modSetHash;
                 _lastManifestEnabledMods = enabledMods;
                 _lastManifestTotalModCount = parsedMods.Count;
@@ -1036,7 +1271,7 @@ internal sealed partial class ModContentSyncClient
         try
         {
             string primaryIfNoneMatch = hasActiveCacheState ? TryGetCachedEtag(path) : null;
-            var resp = await NameAuth.GetJsonAsync(path, ct, primaryIfNoneMatch).ConfigureAwait(false);
+            var resp = await SendJsonObserveGameDataEtagAsync(HttpMethod.Get, path, null, ct, primaryIfNoneMatch).ConfigureAwait(false);
             string usedPath = path;
 
             if (resp.NotModified)
@@ -1057,7 +1292,7 @@ internal sealed partial class ModContentSyncClient
             {
                 string fallbackPath = $"/api/runs/{Uri.EscapeDataString(runId)}/visual-bindings";
                 string fallbackIfNoneMatch = hasActiveCacheState ? TryGetCachedEtag(fallbackPath) : null;
-                resp = await NameAuth.GetJsonAsync(fallbackPath, ct, fallbackIfNoneMatch).ConfigureAwait(false);
+                resp = await SendJsonObserveGameDataEtagAsync(HttpMethod.Get, fallbackPath, null, ct, fallbackIfNoneMatch).ConfigureAwait(false);
                 usedPath = fallbackPath;
                 if (resp.NotModified)
                 {
@@ -1073,6 +1308,7 @@ internal sealed partial class ModContentSyncClient
             if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return;
 
             var root = JObject.Parse(resp.Body);
+            ObserveGameDataEtagFromJson(root, usedPath);
             string rev = ((string)(root["revision"] ?? root["visualBindingsRev"]))?.Trim();
             if (!string.IsNullOrWhiteSpace(rev))
             {
@@ -1094,12 +1330,12 @@ internal sealed partial class ModContentSyncClient
             var visuals = new List<CardVisualBinding>();
             var texts = new List<CardTextOverride>();
             var activeContents = new List<ServerCustomContentItem>();
-            var activeDonors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var activeTracked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             // 多附魔侧信道同步（纯原版 0 Mod 局亦同样生效）
             UpdateMultiEnchantmentSideband(root);
 
-            // P0-18：同步解析 templateCatalog 更新 _activeDonorTemplateIds 并补充模板级绑定
+            // 同步解析 templateCatalog 更新 _activeTrackedTemplateIds 并补充模板级绑定
             JToken catalogToken = root["templateCatalog"] ?? root["templates"];
             if (catalogToken is JObject catObj)
             {
@@ -1142,24 +1378,27 @@ internal sealed partial class ModContentSyncClient
 
             if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return;
 
-            var activeSystemDonors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var activeSystemTracked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in activeContents)
             {
-                if (!string.IsNullOrWhiteSpace(item.BaseVisualTemplateId))
+                string tplId = !string.IsNullOrWhiteSpace(item.StandaloneTemplateId)
+                    ? item.StandaloneTemplateId.Trim()
+                    : item.BaseVisualTemplateId?.Trim();
+                if (!string.IsNullOrWhiteSpace(tplId))
                 {
                     if (IsSystemBuiltinModId(item.ModId) || IsSystemBuiltinBindingKey(item.CustomId))
-                        activeSystemDonors.Add(item.BaseVisualTemplateId.Trim());
+                        activeSystemTracked.Add(tplId);
                     else
-                        activeDonors.Add(item.BaseVisualTemplateId.Trim());
+                        activeTracked.Add(tplId);
                 }
             }
 
             lock (_sync)
             {
                 if (!IsSyncGenerationCurrent(capturedGen)) return;
-                _activeDonorTemplateIds = activeDonors;
-                _activeSystemDonorTemplateIds = activeSystemDonors;
-                RebuildDonorTemplateIdsLocked();
+                _activeTrackedTemplateIds = activeTracked;
+                _activeSystemTrackedTemplateIds = activeSystemTracked;
+                RebuildTrackedTemplateIdsLocked();
             }
 
             ApplySyncedVisualAndTextHandles(visuals, texts, isActiveBinding: true, capturedGen);
@@ -1387,7 +1626,10 @@ internal sealed partial class ModContentSyncClient
 
         string customId = (string)(bo["customId"] ?? bo["customCardId"] ?? bo["id"]) ?? (!isActiveBinding ? keyHint : null) ?? string.Empty;
         string modId = (string)(bo["modId"] ?? bo["ModId"]) ?? "server-mod";
-        string baseTemplateId = (string)(bo["baseVisualTemplateId"] ?? bo["templateId"] ?? bo["TemplateId"]) ?? string.Empty;
+        // 零借壳架构：优先读取 standaloneTemplateId，兼容回退 baseVisualTemplateId / templateId
+        string explicitStandaloneId = ((string)(bo["standaloneTemplateId"] ?? bo["StandaloneTemplateId"]))?.Trim() ?? string.Empty;
+        string fallbackTemplateId = ((string)(bo["baseVisualTemplateId"] ?? bo["templateId"] ?? bo["TemplateId"]))?.Trim() ?? string.Empty;
+        string resolvedTemplateId = !string.IsNullOrEmpty(explicitStandaloneId) ? explicitStandaloneId : fallbackTemplateId;
         string cardType = (string)(bo["cardType"] ?? bo["type"]) ?? "Item";
         string size = (string)(bo["size"] ?? bo["Size"]) ?? "Medium";
         string nameZh = (string)(bo["nameZh"] ?? bo["titleZh"] ?? bo["title"]) ?? string.Empty;
@@ -1428,7 +1670,8 @@ internal sealed partial class ModContentSyncClient
         {
             ModId = modId,
             CustomId = customId,
-            BaseVisualTemplateId = baseTemplateId,
+            StandaloneTemplateId = resolvedTemplateId,
+            BaseVisualTemplateId = resolvedTemplateId,
             CardType = cardType,
             Size = size,
             NameZh = nameZh,
@@ -1437,31 +1680,26 @@ internal sealed partial class ModContentSyncClient
             LocalArtPath = localArtPath,
         };
         contents.Add(contentItem);
-        if (IsSystemHextechBinding(modId, customId) && Guid.TryParse(baseTemplateId, out Guid hexTplGuid) && hexTplGuid != Guid.Empty)
-        {
-            s_virtualHextechByTemplateGuid[hexTplGuid] = contentItem;
-        }
 
         bool? explicitPatch = (bool?)bo["isPatchOverride"];
-        bool? explicitBorrow = (bool?)bo["isCustomBorrowShell"];
         bool isPatchOverride = explicitPatch
-            ?? (!string.IsNullOrWhiteSpace(baseTemplateId)
-                && string.Equals(customId, baseTemplateId, StringComparison.OrdinalIgnoreCase));
-        bool isCustomBorrowShell = explicitBorrow
-            ?? (!isPatchOverride && !string.IsNullOrWhiteSpace(customId));
+            ?? (!string.IsNullOrWhiteSpace(resolvedTemplateId)
+                && string.Equals(customId, resolvedTemplateId, StringComparison.OrdinalIgnoreCase));
+        bool isStandaloneUuidV5 = IsRfc4122UuidV5(resolvedTemplateId);
 
-        // 仅原位 Patch（isPatchOverride == true 或 customId == baseTemplateId）允许模板级覆盖
-        bool isDirectTemplateOverride = string.IsNullOrWhiteSpace(instanceId)
-            && !string.IsNullOrWhiteSpace(baseTemplateId)
-            && (isPatchOverride || string.Equals(customId, baseTemplateId, StringComparison.OrdinalIgnoreCase));
+        // 零借壳直连模板桶：所有显式 standaloneTemplateId / RFC 4122 UUIDv5 独立自定义卡/技能/事件以及原位 Patch 均直接进入 TemplateId 桶；
+        // 仅在极端兼容老服下发非 UUIDv5 原版底壳 GUID 且非原位 Patch 时才限制为实例级绑定，绝不误污染原版卡。
+        bool allowTemplateBucket = !string.IsNullOrWhiteSpace(resolvedTemplateId)
+            && (!string.IsNullOrEmpty(explicitStandaloneId)
+                || isStandaloneUuidV5
+                || isPatchOverride
+                || string.IsNullOrWhiteSpace(customId));
 
         CardVisualTarget resolvedTarget = MapVisualTarget((string)bo["visualTarget"], cardType);
         CardMonsterPreviewInfo monsterPreview = ParseMonsterPreview(bo["monsterPreview"] as JObject);
 
-        // 活跃遭遇实例（如奇遇链式进 Boss 战生成的 cbt_*）需保留 baseTemplateId，供客户端合成遭遇卡通过 ActiveEncounterByTemplateId 命中；
-        // CustomContentVisualModule.RebuildVisualSnapshotLocked 已通过 IsCustomBorrowShell 严格隔离 ByTemplateId，绝不污染原版卡。
         bool keepEncounterBaseTpl = !string.IsNullOrWhiteSpace(instanceId)
-            && !string.IsNullOrWhiteSpace(baseTemplateId)
+            && !string.IsNullOrWhiteSpace(resolvedTemplateId)
             && (resolvedTarget == CardVisualTarget.EncounterPortrait || resolvedTarget == CardVisualTarget.EncounterBackground);
 
         bool flipArtHorizontal = (bool?)bo["flipArtHorizontal"] ?? false;
@@ -1473,14 +1711,14 @@ internal sealed partial class ModContentSyncClient
                 ModId = modId,
                 InstanceId = instanceId,
                 CustomCardId = customId,
-                TemplateId = (isDirectTemplateOverride || keepEncounterBaseTpl) ? baseTemplateId : null,
+                TemplateId = (allowTemplateBucket || keepEncounterBaseTpl) ? resolvedTemplateId : null,
                 Target = resolvedTarget,
                 LocalImagePath = localArtPath ?? string.Empty,
                 ContentSha256 = artSha,
                 BgArtPath = string.IsNullOrEmpty(localBgArtPath) ? null : localBgArtPath,
                 BgArtSha256 = string.IsNullOrEmpty(bgArtSha) ? null : bgArtSha,
                 IsPatchOverride = isPatchOverride,
-                IsCustomBorrowShell = isCustomBorrowShell,
+                IsCustomBorrowShell = false,
                 MonsterPreview = monsterPreview,
                 DisableParallaxPremium = (bool?)bo["disableParallaxPremium"] ?? true,
                 FlipArtHorizontal = flipArtHorizontal,
@@ -1502,12 +1740,12 @@ internal sealed partial class ModContentSyncClient
                 ModId = modId,
                 InstanceId = instanceId,
                 CustomCardId = customId,
-                TemplateId = (isDirectTemplateOverride || keepEncounterBaseTpl) ? baseTemplateId : null,
+                TemplateId = (allowTemplateBucket || keepEncounterBaseTpl) ? resolvedTemplateId : null,
                 Target = CardVisualTarget.EncounterBackground,
                 LocalImagePath = localBgArtPath,
                 ContentSha256 = bgArtSha,
                 IsPatchOverride = isPatchOverride,
-                IsCustomBorrowShell = isCustomBorrowShell,
+                IsCustomBorrowShell = false,
                 DisableParallaxPremium = true,
                 Priority = string.IsNullOrWhiteSpace(instanceId) ? 100 : 500,
             });
@@ -1622,15 +1860,14 @@ internal sealed partial class ModContentSyncClient
             || (tierAttrs != null && tierAttrs.Count > 0)
             || (enchPreviewOps != null && enchPreviewOps.Count > 0)
             || (counterDisplays != null && counterDisplays.Length > 0)
-            || monsterPreview != null
-            || isCustomBorrowShell)
+            || monsterPreview != null)
         {
             texts.Add(new CardTextOverride
             {
                 ModId = modId,
                 InstanceId = instanceId,
                 CustomCardId = customId,
-                TemplateId = isDirectTemplateOverride ? baseTemplateId : null,
+                TemplateId = allowTemplateBucket ? resolvedTemplateId : null,
                 Locale = "zh-CN",
                 Title = string.IsNullOrWhiteSpace(nameZh) ? null : nameZh,
                 TitleEn = string.IsNullOrWhiteSpace(titleEn) ? null : titleEn,
@@ -1647,7 +1884,7 @@ internal sealed partial class ModContentSyncClient
                 EnchantmentPreviewOps = enchPreviewOps,
                 CounterDisplays = counterDisplays,
                 IsPatchOverride = isPatchOverride,
-                IsCustomBorrowShell = isCustomBorrowShell,
+                IsCustomBorrowShell = false,
                 MonsterPreview = monsterPreview,
                 Priority = string.IsNullOrWhiteSpace(instanceId) ? 100 : 500,
             });
@@ -2155,11 +2392,13 @@ internal sealed partial class ModContentSyncClient
             if (token is not JObject jo) continue;
             string cid = (string)(jo["customId"] ?? jo["id"]) ?? string.Empty;
             if (string.IsNullOrWhiteSpace(cid)) continue;
+            string resolvedTpl = ((string)(jo["standaloneTemplateId"] ?? jo["StandaloneTemplateId"] ?? jo["baseVisualTemplateId"] ?? jo["templateId"]))?.Trim() ?? string.Empty;
             list.Add(new ServerCustomContentItem
             {
                 ModId = (string)jo["modId"] ?? "server-mod",
                 CustomId = cid,
-                BaseVisualTemplateId = (string)(jo["baseVisualTemplateId"] ?? jo["templateId"]) ?? string.Empty,
+                StandaloneTemplateId = resolvedTpl,
+                BaseVisualTemplateId = resolvedTpl,
                 CardType = (string)(jo["cardType"] ?? jo["type"]) ?? defaultType,
                 Size = (string)jo["size"] ?? "Medium",
                 NameZh = (string)(jo["nameZh"] ?? jo["titleZh"] ?? jo["title"]) ?? cid,

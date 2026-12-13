@@ -360,6 +360,42 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
         }
         catch { }
 
+        // BUG-SUR7：核查 IsRecapViewOpen / IsBoardStatePresentationLoading / 藏品加载 / 活跃在途发牌翻牌：
+        // 若无法在 L1 原位安全重建，直接返回 UPGRADE_TO_L2 自动升级深度重进，杜绝“点刷新没反应”或带锁重建；
+        // 若为非网络/非新日稳态下的卡滞 _cardsBeingDealt / _cardsBeingSpawned / _isRevealing，则放行 L1 并在 Step 1 显式解封。
+        try
+        {
+            if (bm.IsRecapViewOpen
+                || bm.IsBoardStatePresentationLoading
+                || ReadBoolField(_bmIsLoadingCollectiblesField, bm))
+            {
+                blockReasonZh = "UPGRADE_TO_L2";
+                return false;
+            }
+
+            if (ClientLifecycleTruth.TryReadBoardDealSpawnRevealBusy(
+                bm,
+                out bool cardsBeingDealt,
+                out bool cardsBeingSpawned,
+                out bool isRevealing,
+                out bool presLoading))
+            {
+                if (presLoading)
+                {
+                    blockReasonZh = "UPGRADE_TO_L2";
+                    return false;
+                }
+                if ((cardsBeingDealt || cardsBeingSpawned || isRevealing)
+                    && (ClientLifecycleTruth.IsSimOrCommandPipelineBusy()
+                        || ClientLifecycleTruth.IsNewDayTransitionActiveOrPending()))
+                {
+                    blockReasonZh = "UPGRADE_TO_L2";
+                    return false;
+                }
+            }
+        }
+        catch { }
+
         blockReasonZh = string.Empty;
         return true;
     }
@@ -448,7 +484,22 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
 
             bool wasStorageOpen = Data.IsStorageOpen;
 
-            // ── Step 1：清瞬态交互（Tooltip / 拖拽 / 悬停 / Stash 队列 / 当前遭遇立绘）──
+            // ── Step 1：清瞬态交互（经验条与交互/背包锁脱困 / Tooltip / 拖拽 / 悬停 / Stash 队列 / 当前遭遇立绘）──
+            var lockResetReport = ClientLifecycleTruth.ResetBoardInteractionAndStorageLocksForL1(bm, "VisualQuickResetL1");
+            if (lockResetReport.IsBoardStatePresentationLoading || bm.IsRecapViewOpen)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[VisualQuickReset][L1] 检测到不可原位轻刷的呈现/复盘态 ({lockResetReport.ToSummary()}, recap={bm.IsRecapViewOpen})，自动升级 L2 深度重进");
+                BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() => TriggerL2DeepReenter(triggerSource + "_l1_auto_l2"));
+                return;
+            }
+            if (lockResetReport.AnyDealSpawnRevealBusy
+                && !ClientLifecycleTruth.IsSimOrCommandPipelineBusy()
+                && !ReadBoolField(_bmIsLoadingCollectiblesField, bm))
+            {
+                ClientLifecycleTruth.ClearStuckDealSpawnRevealFlagsForL1(bm, "VisualQuickResetL1");
+            }
+
             try
             {
                 Data.TooltipParentComponent?.HideCardTooltipController();
@@ -488,8 +539,9 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             orphanDestroyedCount = SweepOrphanControllersUnderOpponentAnchor(bm)
                 + SweepOrphanEncountersUnderBoardManagerRoot(bm);
 
-            // B040：同步清理 VFXManager 残留的 emitters 与 playableDirectors，防止特效反复触发后叠糊遮挡卡面
+            // B040 + BUG-FH3L：同步清理 VFXManager 残留 emitters/playableDirectors、沙暴外部绑定粒子与残留羊皮卷
             ClientVfxAudioHygiene.PurgeVfxManagerResiduesForReset();
+            ClientVfxAudioHygiene.SanitizeInjectedEncounterPickers();
 
             // ── Step 3：精准销毁 AssetLoader.assetPool 中 InRun 脏池对象（保留 _assetCache 热模板！）──
             purgedPoolCount = PurgeInRunObjectPoolPreservingAssetCache();
@@ -678,7 +730,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             ClientVfxAudioHygiene.RestoreAudioBussesAndStopStuckSnapshots();
             string msg = $"界面已无感刷新（{sw.ElapsedMilliseconds}ms · 重建 {rebuiltEntityCount} 视图 / 清池 {purgedPoolCount} 项）";
             BazaarLauncherPlugin.Log?.LogInfo(
-                $"[VisualQuickReset][L1] 成功 source={triggerSource} ms={sw.ElapsedMilliseconds} tornDown={tornDownCount} orphans={orphanDestroyedCount} purgedPool={purgedPoolCount} rebuilt={rebuiltEntityCount} storageOpen={wasStorageOpen}");
+                $"[VisualQuickReset][L1] 成功 source={triggerSource} ms={sw.ElapsedMilliseconds} tornDown={tornDownCount} orphans={orphanDestroyedCount} purgedPool={purgedPoolCount} rebuilt={rebuiltEntityCount} storageOpen={wasStorageOpen} locks=[{lockResetReport.ToSummary()}]");
             ShowFeedbackToast(msg, isError: false, seconds: 2.6f);
         }
         catch (Exception ex)

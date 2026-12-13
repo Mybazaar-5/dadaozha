@@ -193,18 +193,23 @@ public sealed class V13UltimateOverhaulTests
             {
                 Assert.True(modHost.ActiveRepository.CardsById.ContainsKey(card.CustomId), $"自定义卡未合入 ActiveRepository：{card.CustomId}");
                 Assert.True(modHost.VisualBindingsByCustomId.TryGetValue(card.CustomId, out var binding), $"自定义卡缺少视觉绑定：{card.CustomId}");
-                Assert.Contains(binding!.BaseVisualTemplateId, data.ValidWhitelist);
+                string expectedWireGuid = StandaloneCardIdentity.ResolveWireGuidString(card.CustomId);
+                Assert.Equal(expectedWireGuid, binding!.StandaloneTemplateId, ignoreCase: true);
+                Assert.Equal(expectedWireGuid, binding.BaseVisualTemplateId, ignoreCase: true);
+                Assert.False(binding.IsCustomBorrowShell);
+                Assert.True(StandaloneCardIdentity.IsRfc4122UuidV5(Guid.Parse(binding.StandaloneTemplateId)));
+                Assert.Null(data.RawRepo.GetCard(binding.StandaloneTemplateId));
                 Assert.False(string.IsNullOrWhiteSpace(binding.CustomArtSha256));
             }
 
-            // 3. 强白名单 BaseVisualTemplateId 防白块拦截测试：伪造非法载体 ID 与错位 Size，必须被 ModValidator 拒绝
-            var badFakeCarrierPkg = new ModPackage
+            // 3. 零借壳 Gate #3 强拦截测试：非法 Type 与非法 Size 必须被 ModValidator 拒绝（不再依赖借壳 BaseVisualTemplateId）
+            var badTypePkg = new ModPackage
             {
                 RootDirectory = stateDir,
                 Manifest = new ModManifest
                 {
-                    Id = "bad-whitebox-mod",
-                    Name = "Bad Whitebox Mod",
+                    Id = "bad-type-mod",
+                    Name = "Bad Type Mod",
                     Version = "1.0.0",
                     Scope = "singleplayer-only"
                 },
@@ -212,28 +217,26 @@ public sealed class V13UltimateOverhaulTests
                 {
                     new CustomCardDefinition
                     {
-                        CustomId = "bad_whitebox_item",
-                        BaseVisualTemplateId = "00000000-0000-0000-0000-000000000000", // 不在白名单
-                        Type = "Item",
+                        CustomId = "bad-type-mod:illegal_type_card",
+                        Type = "ImaginaryType",
                         Size = "Small",
                         StartingTier = "Bronze",
-                        TitleZh = "非法白块测试卡"
+                        TitleZh = "非法类型测试卡"
                     }
                 }
             };
-            var (validBad, badIssues, rejectedBad) = ModValidator.ValidateAndSort([badFakeCarrierPkg], data.RawRepo, data.ValidWhitelist);
+            var (validBad, badIssues, rejectedBad) = ModValidator.ValidateAndSort([badTypePkg], data.RawRepo, data.ValidWhitelist);
             Assert.Empty(validBad);
-            Assert.Contains("bad-whitebox-mod", rejectedBad, StringComparer.OrdinalIgnoreCase);
-            Assert.Contains(badIssues, i => i.Severity == ModValidationSeverity.Error);
+            Assert.Contains("bad-type-mod", rejectedBad, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(badIssues, i => i.Severity == ModValidationSeverity.Error && i.GateId == 3);
 
-            // 再测同 Type 但错 Size（用 Small 卡载体装 Large 自定义卡 -> 3D 穿模必须拦截）
-            var anySmallItem = data.RawRepo.CardsById.Values.First(c => c.Type == "Item" && c.Size == "Small" && data.ValidWhitelist.Contains(c.Id));
+            // 再测非法 Item Size（如 Giant）必须被 Gate #3 拦截
             var badSizePkg = new ModPackage
             {
                 RootDirectory = stateDir,
                 Manifest = new ModManifest
                 {
-                    Id = "bad-size-mismatch-mod",
+                    Id = "bad-size-mod",
                     Name = "Bad Size Mod",
                     Version = "1.0.0",
                     Scope = "singleplayer-only"
@@ -242,19 +245,18 @@ public sealed class V13UltimateOverhaulTests
                 {
                     new CustomCardDefinition
                     {
-                        CustomId = "bad_size_large_item",
-                        BaseVisualTemplateId = anySmallItem.Id,
+                        CustomId = "bad-size-mod:illegal_size_item",
                         Type = "Item",
-                        Size = "Large",
+                        Size = "Giant",
                         StartingTier = "Bronze",
-                        TitleZh = "错尺寸穿模测试卡"
+                        TitleZh = "非法尺寸测试卡"
                     }
                 }
             };
             var (validSizeBad, sizeIssues, rejectedSizeBad) = ModValidator.ValidateAndSort([badSizePkg], data.RawRepo, data.ValidWhitelist);
             Assert.Empty(validSizeBad);
-            Assert.Contains("bad-size-mismatch-mod", rejectedSizeBad, StringComparer.OrdinalIgnoreCase);
-            Assert.Contains(sizeIssues, i => i.Severity == ModValidationSeverity.Error);
+            Assert.Contains("bad-size-mod", rejectedSizeBad, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(sizeIssues, i => i.Severity == ModValidationSeverity.Error && i.GateId == 3);
 
             // 4. 运行时开关切换（ToggleMod 禁用 -> 撤下自定义卡与词条；再次启用 -> 恢复；Reload 热重载幂等）
             string hashBeforeDisable = modHost.ModSetHash;

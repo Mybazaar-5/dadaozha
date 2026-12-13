@@ -15,7 +15,7 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "16.7")]
+[BepInPlugin(Guid, "BazaarLauncher", "16.8")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
@@ -208,7 +208,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "16.7");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "16.8");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
     }
@@ -401,6 +401,9 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 
         try { ModContentSyncClient.Instance.OnServerChanged(oldServerBase); }
         catch (Exception ex) { Log?.LogWarning("[TrySwitchServerBase] ModContentSyncClient.OnServerChanged 失败: " + ex.Message); }
+
+        try { VanillaRuntimeHotpathPatches.TryTriggerStaticDataRefreshAsync("server-switch"); }
+        catch (Exception ex) { Log?.LogWarning("[TrySwitchServerBase] TryTriggerStaticDataRefreshAsync 失败: " + ex.Message); }
 
         MainThreadDispatcher.Enqueue(() =>
         {

@@ -74,16 +74,20 @@ public static partial class VanillaRuntimeHotpathPatches
     private sealed class CardDbState
     {
         public readonly object SyncRoot = new();
+        public readonly WeakReference<JsonGameDataManager> ManagerRef;
         public readonly string DbPath;
         public readonly HashSet<Guid> MissingIds = new();
         public int WarmupStarted;
         public volatile Dictionary<Guid, ITCard> WarmedFullMap;
 
-        public CardDbState(string dbPath)
+        public CardDbState(JsonGameDataManager manager, string dbPath)
         {
+            ManagerRef = manager != null ? new WeakReference<JsonGameDataManager>(manager) : null;
             DbPath = dbPath;
         }
     }
+
+    private const string GameDataExtractedMetaFileName = ".gamedata_extracted.meta";
 
     private static AccessTools.FieldRef<JsonGameDataManager, string> s_jsonDbPathField;
     private static AccessTools.FieldRef<JsonGameDataManager, int> s_jsonTotalCardCountField;
@@ -95,6 +99,18 @@ public static partial class VanillaRuntimeHotpathPatches
     private static readonly ReaderWriterLockSlim s_gameDataDbRwLock = new(LockRecursionPolicy.NoRecursion);
     private static long s_gameDataDbGeneration;
     private static CancellationTokenSource s_dataWarmupCts;
+
+    // 静态数据热刷新防重入与反射缓存（零 Update 轮询，主线程安全调原版 Data.EnsureGetStatic）
+    private static int s_staticDataRefreshInFlight;
+    private static int s_staticDataRefreshPending;
+    private static long s_staticDataRefreshLastTickMs;
+    private static volatile string s_staticDataRefreshPendingReason = string.Empty;
+    private static bool s_dataStaticReflectionResolved;
+    private static MethodInfo s_dataEnsureGetStaticMethod;
+    private static MethodInfo s_dataIsManagerCreatedMethod;
+    private static bool s_zipEntryCrcReflectionResolved;
+    private static PropertyInfo s_zipEntryCrc32Prop;
+    private static FieldInfo s_zipEntryCrc32Field;
 
     private static readonly Lazy<BazaarJsonSerializerSettings> s_cardJsonSettings = new(() => new BazaarJsonSerializerSettings());
     [ThreadStatic]
@@ -280,6 +296,10 @@ public static partial class VanillaRuntimeHotpathPatches
         s_l10nSnapshot = null;
         s_rawTextToMd5Cache.Clear();
         Interlocked.Exchange(ref s_waitingCursorLoopActive, 0);
+        Interlocked.Exchange(ref s_staticDataRefreshInFlight, 0);
+        Interlocked.Exchange(ref s_staticDataRefreshPending, 0);
+        Interlocked.Exchange(ref s_staticDataRefreshLastTickMs, 0);
+        s_staticDataRefreshPendingReason = string.Empty;
 
         lock (s_trackedCardDbLock)
         {
@@ -287,12 +307,7 @@ public static partial class VanillaRuntimeHotpathPatches
             {
                 if (s_trackedCardDbStates[i].TryGetTarget(out CardDbState st))
                 {
-                    lock (st.SyncRoot)
-                    {
-                        st.MissingIds.Clear();
-                        st.WarmedFullMap = null;
-                        Volatile.Write(ref st.WarmupStarted, 0);
-                    }
+                    ResetCardDbStateAndCards(st);
                 }
             }
             s_trackedCardDbStates.Clear();
@@ -472,13 +487,37 @@ public static partial class VanillaRuntimeHotpathPatches
         }
 
         string dbPath = s_jsonDbPathField(mgr);
-        state = new CardDbState(dbPath);
+        state = new CardDbState(mgr, dbPath);
         s_cardDbStates.Add(mgr, state);
         lock (s_trackedCardDbLock)
         {
             s_trackedCardDbStates.Add(new WeakReference<CardDbState>(state));
         }
         return state;
+    }
+
+    private static void ResetCardDbStateAndCards(CardDbState st)
+    {
+        if (st == null) return;
+        lock (st.SyncRoot)
+        {
+            st.MissingIds.Clear();
+            st.WarmedFullMap = null;
+            Volatile.Write(ref st.WarmupStarted, 0);
+        }
+
+        // 解压覆写新版 GameData.db 后同步清空存活 JsonGameDataManager._cards（原子替换为空字典，零并发修改异常）
+        if (s_jsonCardsDictField != null && st.ManagerRef != null && st.ManagerRef.TryGetTarget(out JsonGameDataManager mgr))
+        {
+            try
+            {
+                s_jsonCardsDictField(mgr) = new Dictionary<Guid, ITCard>();
+            }
+            catch
+            {
+                // 忽略回收期实例异常
+            }
+        }
     }
 
     private static void InvalidateTrackedCardDbStates()
@@ -493,12 +532,7 @@ public static partial class VanillaRuntimeHotpathPatches
                     continue;
                 }
 
-                lock (st.SyncRoot)
-                {
-                    st.MissingIds.Clear();
-                    st.WarmedFullMap = null;
-                    Volatile.Write(ref st.WarmupStarted, 0);
-                }
+                ResetCardDbStateAndCards(st);
             }
         }
     }
@@ -506,8 +540,10 @@ public static partial class VanillaRuntimeHotpathPatches
     /// <summary>
     /// 供测试与内部验证复用的 GameData 压缩包安全解压入口：
     /// 1) 持写锁等待任何瞬时只读 SQLite 连接退出，避免 Windows Sharing violation；
-    /// 2) 若目标文件均已存在且字节数与时间戳与压缩包条目一致（典型 304 场景），跳过 45MB 无效覆写；
-    /// 3) 真正覆写时带短重试（应对杀软瞬时扫描）并递增代际版本号，淘汰旧预热缓存。
+    /// 2) 结合目标文件长度、时间戳与同目录 .gamedata_extracted.meta（记录各条目 Length:Crc32）双重判重，
+    ///    彻底消灭 SQLite 4096B 页对齐同字节数导致的假跳过；304/同 CRC32 保持 0ms 跳过解压；
+    /// 3) 一旦 CRC32、长度或时间戳变化即 100% 强制覆写（带短重试应对杀软瞬时扫描），写入最新 .gamedata_extracted.meta、
+    ///    递增代际版本号并清空 MissingIds / WarmedFullMap 与存活 JsonGameDataManager._cards。
     /// 返回 true 表示实际执行了解压，false 表示跳过（已最新或文件不存在）。
     /// </summary>
     public static bool SafeUnzipArchiveWithLock(string zipPath)
@@ -527,7 +563,7 @@ public static partial class VanillaRuntimeHotpathPatches
         s_gameDataDbRwLock.EnterWriteLock();
         try
         {
-            if (AreZipEntriesAlreadyExtractedUpToDate(zipPath, directoryName))
+            if (AreZipEntriesAlreadyExtractedUpToDate(zipPath, directoryName, out string expectedMetaSignature))
             {
                 return false;
             }
@@ -549,6 +585,7 @@ public static partial class VanillaRuntimeHotpathPatches
 
             if (didExtract)
             {
+                WriteExtractedMetaFileSafe(directoryName, expectedMetaSignature);
                 Interlocked.Increment(ref s_gameDataDbGeneration);
             }
         }
@@ -600,8 +637,12 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
-    private static bool AreZipEntriesAlreadyExtractedUpToDate(string zipPath, string destinationDirectory)
+    private static bool AreZipEntriesAlreadyExtractedUpToDate(
+        string zipPath,
+        string destinationDirectory,
+        out string expectedMetaSignature)
     {
+        expectedMetaSignature = null;
         try
         {
             string fullDestRoot = Path.GetFullPath(destinationDirectory);
@@ -610,8 +651,14 @@ public static partial class VanillaRuntimeHotpathPatches
                 fullDestRoot += Path.DirectorySeparatorChar;
             }
 
+            TryReadZipCentralDirectoryCrc32(zipPath, out Dictionary<string, uint> cdCrcMap);
+
             using ZipArchive archive = ZipFile.OpenRead(zipPath);
+            var sigLines = new List<string>(archive.Entries.Count);
+            bool allFilesMatchDisk = true;
+            bool allEntriesHaveCrc = true;
             int fileEntryCount = 0;
+
             for (int i = 0; i < archive.Entries.Count; i++)
             {
                 ZipArchiveEntry entry = archive.Entries[i];
@@ -622,38 +669,241 @@ public static partial class VanillaRuntimeHotpathPatches
                 }
 
                 fileEntryCount++;
-                string destPath = Path.GetFullPath(Path.Combine(destinationDirectory, entry.FullName));
-                if (!destPath.StartsWith(fullDestRoot, StringComparison.OrdinalIgnoreCase))
+                string normName = entry.FullName.Replace('\\', '/');
+                if (TryResolveZipEntryCrc32(entry, cdCrcMap, out uint entryCrc32))
                 {
-                    return false;
+                    sigLines.Add($"{normName}|{entry.Length}:{entryCrc32:x8}");
+                }
+                else
+                {
+                    allEntriesHaveCrc = false;
                 }
 
-                if (!File.Exists(destPath))
+                if (!allFilesMatchDisk)
                 {
-                    return false;
+                    continue;
+                }
+
+                string destPath = Path.GetFullPath(Path.Combine(destinationDirectory, entry.FullName));
+                if (!destPath.StartsWith(fullDestRoot, StringComparison.OrdinalIgnoreCase) || !File.Exists(destPath))
+                {
+                    allFilesMatchDisk = false;
+                    continue;
                 }
 
                 var fi = new FileInfo(destPath);
                 if (fi.Length <= 0 || fi.Length != entry.Length)
                 {
-                    return false;
+                    allFilesMatchDisk = false;
+                    continue;
                 }
 
                 // ZIP DOS 时间戳精度为 2 秒，留 2.5 秒容差防止文件系统粒度抖动
                 double diffSeconds = Math.Abs((fi.LastWriteTimeUtc - entry.LastWriteTime.UtcDateTime).TotalSeconds);
                 if (diffSeconds > 2.5)
                 {
-                    return false;
+                    allFilesMatchDisk = false;
                 }
             }
 
-            return fileEntryCount > 0;
+            if (fileEntryCount <= 0)
+            {
+                return false;
+            }
+
+            if (allEntriesHaveCrc && sigLines.Count > 0)
+            {
+                sigLines.Sort(StringComparer.Ordinal);
+                expectedMetaSignature = string.Join("\n", sigLines);
+            }
+
+            if (!allFilesMatchDisk || string.IsNullOrEmpty(expectedMetaSignature))
+            {
+                return false;
+            }
+
+            // 双重判重：仅当同目录 .gamedata_extracted.meta 记录的 Length:Crc32 签名与当前压缩包 100% 一致时才跳过解压
+            string metaPath = Path.Combine(destinationDirectory, GameDataExtractedMetaFileName);
+            if (!File.Exists(metaPath))
+            {
+                return false;
+            }
+
+            string actualMeta = File.ReadAllText(metaPath, Encoding.UTF8).Trim();
+            return string.Equals(actualMeta, expectedMetaSignature, StringComparison.Ordinal);
         }
         catch
         {
             return false;
         }
     }
+
+    private static void WriteExtractedMetaFileSafe(string destinationDirectory, string expectedMetaSignature)
+    {
+        if (string.IsNullOrEmpty(destinationDirectory) || string.IsNullOrEmpty(expectedMetaSignature))
+        {
+            return;
+        }
+
+        try
+        {
+            string metaPath = Path.Combine(destinationDirectory, GameDataExtractedMetaFileName);
+            string tmpPath = metaPath + ".tmp";
+            File.WriteAllText(tmpPath, expectedMetaSignature, new UTF8Encoding(false));
+            if (File.Exists(metaPath))
+            {
+                File.Copy(tmpPath, metaPath, overwrite: true);
+                try { File.Delete(tmpPath); } catch { }
+            }
+            else
+            {
+                File.Move(tmpPath, metaPath);
+            }
+        }
+        catch
+        {
+            // 元数据写入失败不阻断已完成的解压流程，下次自动重新核验
+        }
+    }
+
+    /// <summary>
+    /// 零解压读取 PKZIP Central Directory 中每个条目的 32 位 CRC32（netstandard2.1 零依赖、O(1) &lt; 0.1ms）。
+    /// </summary>
+    private static bool TryReadZipCentralDirectoryCrc32(string zipPath, out Dictionary<string, uint> crcByEntry)
+    {
+        crcByEntry = null;
+        try
+        {
+            using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            long fileLen = fs.Length;
+            if (fileLen < 22) return false;
+
+            int tailSize = (int)Math.Min(fileLen, 65557L);
+            byte[] tail = new byte[tailSize];
+            fs.Seek(fileLen - tailSize, SeekOrigin.Begin);
+            int read = ReadExactOrAvailable(fs, tail, 0, tailSize);
+            if (read < 22) return false;
+
+            // 从末尾反向定位 EOCD (0x06054b50) 并核验 comment 长度对齐文件尾
+            int eocdOffsetInTail = -1;
+            for (int pos = read - 22; pos >= 0; pos--)
+            {
+                if (tail[pos] == 0x50 && tail[pos + 1] == 0x4B && tail[pos + 2] == 0x05 && tail[pos + 3] == 0x06)
+                {
+                    ushort commentLen = ReadUInt16LE(tail, pos + 20);
+                    if (pos + 22 + commentLen == read)
+                    {
+                        eocdOffsetInTail = pos;
+                        break;
+                    }
+                }
+            }
+            if (eocdOffsetInTail < 0) return false;
+
+            uint cdSize = ReadUInt32LE(tail, eocdOffsetInTail + 12);
+            uint cdOffset = ReadUInt32LE(tail, eocdOffsetInTail + 16);
+            // Zip64 哨兵值交由反射回退路径处理
+            if (cdSize == 0xFFFFFFFFu || cdOffset == 0xFFFFFFFFu) return false;
+            if ((long)cdOffset + (long)cdSize > fileLen || cdSize == 0 || cdSize > 16 * 1024 * 1024) return false;
+
+            byte[] cdBuf = new byte[cdSize];
+            fs.Seek(cdOffset, SeekOrigin.Begin);
+            if (ReadExactOrAvailable(fs, cdBuf, 0, (int)cdSize) < (int)cdSize) return false;
+
+            var map = new Dictionary<string, uint>(StringComparer.Ordinal);
+            int cursor = 0;
+            while (cursor + 46 <= cdBuf.Length)
+            {
+                if (cdBuf[cursor] != 0x50 || cdBuf[cursor + 1] != 0x4B || cdBuf[cursor + 2] != 0x01 || cdBuf[cursor + 3] != 0x02)
+                {
+                    break;
+                }
+
+                uint crc32 = ReadUInt32LE(cdBuf, cursor + 16);
+                ushort nameLen = ReadUInt16LE(cdBuf, cursor + 28);
+                ushort extraLen = ReadUInt16LE(cdBuf, cursor + 30);
+                ushort commentLen = ReadUInt16LE(cdBuf, cursor + 32);
+                int nameStart = cursor + 46;
+                int nextCursor = nameStart + nameLen + extraLen + commentLen;
+                if (nextCursor > cdBuf.Length) break;
+
+                if (nameLen > 0)
+                {
+                    string name = Encoding.UTF8.GetString(cdBuf, nameStart, nameLen).Replace('\\', '/');
+                    map[name] = crc32;
+                }
+                cursor = nextCursor;
+            }
+
+            if (map.Count == 0) return false;
+            crcByEntry = map;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryResolveZipEntryCrc32(ZipArchiveEntry entry, Dictionary<string, uint> cdCrcMap, out uint crc32)
+    {
+        crc32 = 0;
+        if (entry == null) return false;
+
+        string normName = entry.FullName.Replace('\\', '/');
+        if (cdCrcMap != null && cdCrcMap.TryGetValue(normName, out crc32))
+        {
+            return true;
+        }
+
+        // Zip64 或极端非标准条目回退：一次性反射查询 ZipArchiveEntry 的 Crc32 / _crc32
+        if (!s_zipEntryCrcReflectionResolved)
+        {
+            s_zipEntryCrcReflectionResolved = true;
+            const BindingFlags bf = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            Type zipEntryType = typeof(ZipArchiveEntry);
+            s_zipEntryCrc32Prop = Array.Find(zipEntryType.GetProperties(bf), static p => string.Equals(p.Name, "Crc32", StringComparison.Ordinal));
+            s_zipEntryCrc32Field = Array.Find(zipEntryType.GetFields(bf), static f => string.Equals(f.Name, "_crc32", StringComparison.Ordinal));
+        }
+
+        try
+        {
+            if (s_zipEntryCrc32Prop != null && s_zipEntryCrc32Prop.GetValue(entry) is uint pVal)
+            {
+                crc32 = pVal;
+                return true;
+            }
+            if (s_zipEntryCrc32Field != null && s_zipEntryCrc32Field.GetValue(entry) is uint fVal)
+            {
+                crc32 = fVal;
+                return true;
+            }
+        }
+        catch
+        {
+            // 忽略反射异常
+        }
+
+        return false;
+    }
+
+    private static int ReadExactOrAvailable(Stream stream, byte[] buffer, int offset, int count)
+    {
+        int total = 0;
+        while (total < count)
+        {
+            int n = stream.Read(buffer, offset + total, count - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    private static ushort ReadUInt16LE(byte[] buf, int offset)
+        => (ushort)(buf[offset] | (buf[offset + 1] << 8));
+
+    private static uint ReadUInt32LE(byte[] buf, int offset)
+        => (uint)(buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16) | (buf[offset + 3] << 24));
 
     private static bool DataDownloaderUnzipFilePrefix(string zipPath)
     {
@@ -669,6 +919,134 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
+    private static void EnsureDataStaticReflectionHandles()
+    {
+        if (s_dataStaticReflectionResolved) return;
+        s_dataStaticReflectionResolved = true;
+        try
+        {
+            Type dataType = typeof(Data);
+            s_dataEnsureGetStaticMethod = AccessTools.Method(dataType, "EnsureGetStatic", new[] { typeof(CancellationToken) })
+                ?? AccessTools.Method(dataType, "EnsureGetStatic", Type.EmptyTypes);
+            s_dataIsManagerCreatedMethod = AccessTools.Method(dataType, "IsManagerCreated", Type.EmptyTypes);
+        }
+        catch
+        {
+            // 忽略反射绑定失败，运行期安全降级
+        }
+    }
+
+    internal static bool IsStaticDataManagerCreated()
+    {
+        try
+        {
+            EnsureDataStaticReflectionHandles();
+            if (s_dataIsManagerCreatedMethod != null)
+            {
+                return s_dataIsManagerCreatedMethod.Invoke(null, null) is bool created && created;
+            }
+            return Data.GetStatic() != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 零 Update 轮询的主动静态数据热刷新入口：
+    /// 当主菜单观测到 X-GameData-ETag 变更、切服或开局缺独立 UUIDv5 卡模板时，经主线程安全反射调用原版
+    /// Data.EnsureGetStatic() 在后台拉取 /GameData.db.zip 并重建 JsonGameDataManager，自带防重入与节流保护。
+    /// </summary>
+    public static bool TryTriggerStaticDataRefreshAsync(string reason = "manual")
+    {
+        string cleanReason = string.IsNullOrWhiteSpace(reason) ? "manual" : reason.Trim();
+        bool highPriority = cleanReason.StartsWith("etag-changed", StringComparison.OrdinalIgnoreCase)
+            || cleanReason.StartsWith("server-switch", StringComparison.OrdinalIgnoreCase);
+
+        if (!global::BazaarLauncher.Core.MainThreadDispatcher.IsInstalled)
+        {
+            return false;
+        }
+
+        long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+        long prevMs = Interlocked.Read(ref s_staticDataRefreshLastTickMs);
+        long throttleMs = highPriority ? 400L : 3000L;
+
+        if (Interlocked.CompareExchange(ref s_staticDataRefreshInFlight, 1, 0) != 0)
+        {
+            if (highPriority)
+            {
+                s_staticDataRefreshPendingReason = cleanReason;
+                Interlocked.Exchange(ref s_staticDataRefreshPending, 1);
+            }
+            return false;
+        }
+
+        if (!highPriority && prevMs > 0 && nowMs - prevMs >= 0 && nowMs - prevMs < throttleMs)
+        {
+            Interlocked.Exchange(ref s_staticDataRefreshInFlight, 0);
+            return false;
+        }
+
+        Interlocked.Exchange(ref s_staticDataRefreshLastTickMs, nowMs);
+
+        global::BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() =>
+        {
+            _ = ExecuteStaticDataRefreshOnMainThreadAsync(cleanReason);
+        });
+        return true;
+    }
+
+    private static async Task ExecuteStaticDataRefreshOnMainThreadAsync(string reason)
+    {
+        try
+        {
+            // 冷启动尚未执行 GameInstance.CreateManager() 前不抢跑 EnsureGetStatic，避免原版打印重复创建错误日志
+            if (!IsStaticDataManagerCreated())
+            {
+                return;
+            }
+
+            EnsureDataStaticReflectionHandles();
+            MethodInfo ensureMethod = s_dataEnsureGetStaticMethod;
+            if (ensureMethod == null)
+            {
+                return;
+            }
+
+            CancellationToken ct = s_dataWarmupCts?.Token ?? CancellationToken.None;
+            ParameterInfo[] ps = ensureMethod.GetParameters();
+            object invokeResult = ps.Length == 1 && ps[0].ParameterType == typeof(CancellationToken)
+                ? ensureMethod.Invoke(null, new object[] { ct })
+                : (ps.Length == 0 ? ensureMethod.Invoke(null, null) : null);
+
+            if (invokeResult is Task refreshTask)
+            {
+                await refreshTask;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 卸载/切服取消忽略
+        }
+        catch (Exception ex)
+        {
+            LogWarnOnce("StaticDataRefresh_" + reason, $"Background Data.EnsureGetStatic ({reason}) failed: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref s_staticDataRefreshInFlight, 0);
+            if (Interlocked.Exchange(ref s_staticDataRefreshPending, 0) != 0
+                && !(s_dataWarmupCts?.IsCancellationRequested ?? false))
+            {
+                string nextReason = s_staticDataRefreshPendingReason;
+                s_staticDataRefreshPendingReason = string.Empty;
+                TryTriggerStaticDataRefreshAsync(string.IsNullOrEmpty(nextReason) ? "etag-changed-pending" : nextReason);
+            }
+        }
+    }
+
     private static void JsonGameDataCreatePostfix(JsonGameDataManager __result)
     {
         try
@@ -676,11 +1054,70 @@ public static partial class VanillaRuntimeHotpathPatches
             if (__result == null) return;
             CardDbState state = GetOrCreateCardDbState(__result);
             StartCardDbWarmupIfNeeded(state);
+            ScheduleBackfillDataEntitiesTemplates(__result);
         }
         catch (Exception ex)
         {
             LogHookErrorThrottled(nameof(JsonGameDataCreatePostfix), ex);
         }
+    }
+
+    private static void ScheduleBackfillDataEntitiesTemplates(JsonGameDataManager manager)
+    {
+        if (manager == null) return;
+        if (global::BazaarLauncher.Core.MainThreadDispatcher.IsInstalled)
+        {
+            global::BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() => BackfillDataEntitiesTemplatesOnMainThread(manager));
+        }
+    }
+
+    private static void BackfillDataEntitiesTemplatesOnMainThread(JsonGameDataManager manager)
+    {
+        if (manager == null) return;
+        try
+        {
+            Dictionary<InstanceId, BazaarGameClient.Domain.Models.Cards.Card> entities = Data.Entities;
+            if (entities == null || entities.Count == 0) return;
+
+            int backfilled = BackfillCardTemplatesFromManager(manager, entities.Values);
+            if (backfilled > 0)
+            {
+                InvalidateTooltipCaches();
+                try { CustomContentVisualModule.Instance?.ReapplyActiveVisualsOnMainThread(); } catch { }
+                s_log?.LogInfo($"[ZeroShell] JsonGameDataManager 重建完成，已自动回填 {backfilled} 张在场卡牌模板。");
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(BackfillDataEntitiesTemplatesOnMainThread), ex);
+        }
+    }
+
+    /// <summary>
+    /// 扫描指定卡牌集合：凡 Template == null 或独立 RFC 4122 UUIDv5 卡仍指向空/旧模板，
+    /// 立即从最新 JsonGameDataManager.GetCardById(card.TemplateId) 原位回填 card.Template。
+    /// </summary>
+    internal static int BackfillCardTemplatesFromManager(
+        JsonGameDataManager manager,
+        IEnumerable<BazaarGameClient.Domain.Models.Cards.Card> cards)
+    {
+        if (manager == null || cards == null) return 0;
+        int count = 0;
+        foreach (BazaarGameClient.Domain.Models.Cards.Card card in cards)
+        {
+            if (card == null || card.TemplateId == Guid.Empty) continue;
+            bool isMissing = card.Template == null;
+            bool isStandaloneUuidV5 = IsRfc4122UuidV5(card.TemplateId);
+            if (!isMissing && !isStandaloneUuidV5) continue;
+
+            ITCard fresh = manager.GetCardById(card.TemplateId);
+            if (fresh != null && (isMissing || !ReferenceEquals(card.Template, fresh)))
+            {
+                card.Template = fresh;
+                count++;
+            }
+        }
+        return count;
     }
 
     private static void StartCardDbWarmupIfNeeded(CardDbState state)
@@ -792,17 +1229,18 @@ public static partial class VanillaRuntimeHotpathPatches
                     return false;
                 }
 
-                if (TrySynthesizeVirtualHextechCard(__instance, state, id, cards, warmed, out ITCard virtualHit))
+                // 93 枚海克斯与全部 Mod 独立卡均已原生落库动态 GameData.db；
+                // 若因开局竞态尚未完成热刷导致独立 UUIDv5 暂未命中，节流触发异步热刷并待 JsonGameDataCreatePostfix 自动回填。
+                if (IsRfc4122UuidV5(id))
                 {
-                    __result = virtualHit;
-                    return false;
+                    TryTriggerStaticDataRefreshAsync("missing-uuidv5-warmed");
                 }
 
                 __result = null;
                 return false;
             }
 
-            // 预热尚未完成前：先查负缓存（防止 Mod 卡重复开库空查），绝不与 s_gameDataDbRwLock 嵌套持锁
+            // 预热尚未完成前：先查负缓存（防止原版无效 ID 重复开库空查），绝不与 s_gameDataDbRwLock 嵌套持锁
             lock (state.SyncRoot)
             {
                 if (state.MissingIds.Contains(id))
@@ -839,12 +1277,11 @@ public static partial class VanillaRuntimeHotpathPatches
 
             if (rows == null || rows.Count == 0 || rows[0].Data == null)
             {
-                if (TrySynthesizeVirtualHextechCard(__instance, state, id, cards, null, out ITCard virtualSqlHit))
+                if (IsRfc4122UuidV5(id))
                 {
-                    __result = virtualSqlHit;
-                    return false;
+                    TryTriggerStaticDataRefreshAsync("missing-uuidv5-sql");
                 }
-                if (!IsRfc4122UuidV5(id) && Interlocked.Read(ref s_gameDataDbGeneration) == genAtRead)
+                else if (Interlocked.Read(ref s_gameDataDbGeneration) == genAtRead)
                 {
                     lock (state.SyncRoot)
                     {
@@ -870,108 +1307,11 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
-    private static readonly byte[] s_virtualHextechProtoBlobLock = Array.Empty<byte>();
-    private static volatile byte[] s_virtualHextechProtoSkillBlob;
-
-
-    private static bool IsRfc4122UuidV5(Guid id)
+    internal static bool IsRfc4122UuidV5(Guid id)
     {
         byte[] b = id.ToByteArray();
         // .NET Guid layout: byte[7] high nibble is version (5); byte[8] top 2 bits are RFC4122 variant (0b10xxxxxx)
         return ((b[7] >> 4) & 0x0F) == 5 && (b[8] & 0xC0) == 0x80;
-    }
-
-    private static bool TrySynthesizeVirtualHextechCard(
-        JsonGameDataManager instance,
-        CardDbState state,
-        Guid id,
-        Dictionary<Guid, ITCard> cards,
-        Dictionary<Guid, ITCard> warmed,
-        out ITCard virtualCard)
-    {
-        virtualCard = null;
-        if (!BazaarLauncher.Core.ModContentSyncClient.TryGetVirtualHextechItem(id, out _) && !IsRfc4122UuidV5(id))
-        {
-            return false;
-        }
-
-        try
-        {
-            byte[] protoBlob = s_virtualHextechProtoSkillBlob;
-            if (protoBlob == null && state != null && !string.IsNullOrEmpty(state.DbPath) && File.Exists(state.DbPath))
-            {
-                s_gameDataDbRwLock.EnterReadLock();
-                try
-                {
-                    if (File.Exists(state.DbPath))
-                    {
-                        using var conn = new SQLiteConnection(state.DbPath, SQLiteOpenFlags.ReadOnly);
-                        var skillRows = conn.Query<CardBlobRow>("SELECT Data FROM cards WHERE Data LIKE '%\"Type\":\"Skill\"%' LIMIT 1", Array.Empty<object>());
-                        if (skillRows != null && skillRows.Count > 0 && skillRows[0].Data != null && skillRows[0].Data.Length > 0)
-                        {
-                            protoBlob = skillRows[0].Data;
-                            s_virtualHextechProtoSkillBlob = protoBlob;
-                        }
-                    }
-                }
-                finally
-                {
-                    s_gameDataDbRwLock.ExitReadLock();
-                }
-            }
-
-            ITCard cloned = null;
-            if (protoBlob != null)
-            {
-                cloned = DeserializeCardBlob(ThreadCardSerializer, protoBlob);
-            }
-            else if (warmed != null)
-            {
-                foreach (var kv in warmed)
-                {
-                    if (kv.Value != null && kv.Value.Type == ECardType.Skill)
-                    {
-                        using var sw = new StringWriter();
-                        ThreadCardSerializer.Serialize(sw, kv.Value);
-                        cloned = DeserializeCardBlob(ThreadCardSerializer, Encoding.UTF8.GetBytes(sw.ToString()));
-                        break;
-                    }
-                }
-            }
-
-            if (cloned == null)
-            {
-                return false;
-            }
-
-            for (Type t = cloned.GetType(); t != null; t = t.BaseType)
-            {
-                var prop = t.GetProperty("Id", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
-                if (prop != null && prop.CanWrite)
-                {
-                    prop.SetValue(cloned, id);
-                    break;
-                }
-                var backing = t.GetField("<Id>k__BackingField", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
-                if (backing != null)
-                {
-                    backing.SetValue(cloned, id);
-                    break;
-                }
-            }
-
-            if (cards != null)
-            {
-                cards[id] = cloned;
-            }
-            virtualCard = cloned;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            LogWarnOnce("VirtualHextechSynth_" + id.ToString("N"), $"Synthesize virtual hextech card {id} failed: {ex.Message}");
-            return false;
-        }
     }
 
     private static bool JsonGameDataGetCardMapPrefix(JsonGameDataManager __instance, ref Dictionary<Guid, ITCard> __result)
@@ -1485,6 +1825,18 @@ public static partial class VanillaRuntimeHotpathPatches
                         if (long.TryParse(r, out long parsed))
                         {
                             capRid = parsed;
+                            break;
+                        }
+                    }
+                }
+
+                if (response.Headers.TryGetValues("X-GameData-ETag", out var gdEtagValues))
+                {
+                    foreach (string gd in gdEtagValues)
+                    {
+                        if (!string.IsNullOrWhiteSpace(gd))
+                        {
+                            global::BazaarLauncher.Core.ModContentSyncClient.Instance?.ObserveGameDataEtag(gd, endpoint);
                             break;
                         }
                     }

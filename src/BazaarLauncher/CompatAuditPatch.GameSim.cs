@@ -4088,6 +4088,7 @@ internal static partial class CompatAuditPatch
             // 超时自愈前先驱逐 SequenceProcessor 中残留的僵尸 _cardsPendingRemovalDataModel 并排空过期待删卡，防后续每 12s 重入死循环
             PurgePendingRemovalZombieNodeOnMain(__instance, "TickWatchdogTimeout");
             DrainStaleCardsPendingRemovalOnMain("TickWatchdogTimeout");
+            ClientLifecycleTruth.TrySyncStaleExperienceBarIfIdle("TransitionInTickWatchdogTimeout", forceUpdateUi: false);
 
             if (_tiIsProcessingSetter != null)
             {

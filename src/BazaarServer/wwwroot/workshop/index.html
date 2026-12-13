@@ -318,7 +318,7 @@
             <div class="empty-hero" id="cardEditorEmpty">
               <div class="empty-hero-icon">⚔️</div>
               <h3>从左侧搜索并选择一张原版卡开始创作</h3>
-              <p>点 <strong>「📋 复制为新卡」</strong> 自动继承合法 3D 白名单视觉载体并生成独立新卡；<br />
+              <p>点 <strong>「📋 复制为新卡」</strong> 生成零借壳独立原生新卡（自动分配唯一 UUIDv5，互不污染原版）；<br />
                  点 <strong>「🔧 直接改原版」</strong> 直接创建轻量补丁调整原版卡数值、冷却或标签。</p>
             </div>
 
@@ -394,7 +394,7 @@
 
                 <!-- 效果分类标签：折叠可选 -->
                 <details class="advanced-json span-2">
-                  <summary>更多标签与高级编号设置（系统已自动预生成防撞编号并绑定安全外观，一般无需修改）</summary>
+                  <summary>更多标签与高级编号设置（独立原生卡零借壳，自动生成唯一 UUIDv5，一般无需修改）</summary>
                   <div class="field" style="margin-top:8px;">
                     <span>效果分类标记（用于“所有灼烧物品”等跨卡联动识别）</span>
                     <div class="pill-picker" id="ceHiddenTagPills"></div>
@@ -409,8 +409,9 @@
                       </div>
                     </label>
                     <label class="field">
-                      <span>原版外观底板编号（自动继承所选原版卡的 3D 卡框，请勿随意手填）</span>
-                      <input type="text" id="ceBaseVisualId" />
+                      <span>独立原生卡标识（零借壳，自动生成唯一 UUIDv5）</span>
+                      <input type="text" id="ceStandaloneUuid" readonly placeholder="输入唯一编号后自动计算独立 UUIDv5" />
+                      <small class="muted hidden" id="ceLegacyVisualNotice"></small>
                     </label>
                     <label class="field">
                       <span>英文备用名（可选）</span>
@@ -1063,8 +1064,9 @@
                       <input type="text" id="evId" />
                     </label>
                     <label class="field">
-                      <span>原版奇遇外观底板编号</span>
-                      <input type="text" id="evBaseVisualId" />
+                      <span>独立原生奇遇标识（零借壳，自动生成唯一 UUIDv5）</span>
+                      <input type="text" id="evStandaloneUuid" readonly placeholder="输入事件编号后自动计算独立 UUIDv5" />
+                      <small class="muted hidden" id="evLegacyVisualNotice"></small>
                     </label>
                     <label class="field">
                       <span>英文名称（titleEn）</span>
@@ -1401,7 +1403,7 @@
                 <tr><th>路径</th><th>适合人群</th><th>优点</th></tr>
               </thead>
               <tbody>
-                <tr><td><b>Web 零代码工坊</b></td><td>所有玩家 / 策划</td><td>浏览器直开、自动锁白名单、秒转 ms、拖图转 PNG</td></tr>
+                <tr><td><b>Web 零代码工坊</b></td><td>所有玩家 / 策划</td><td>浏览器直开、零借壳原生 UUIDv5、秒转 ms、拖图转 PNG</td></tr>
                 <tr><td><b>AI Skill 一句话生成</b></td><td>效率创作者</td><td>自动查 3,368 原版库、自动避坑、自动跑 50 场战斗自检</td></tr>
                 <tr><td><b>CLI + JSON / C# SDK</b></td><td>硬核开发者</td><td>可进 Git 协作、CI 自动化验证、支持自定义规则钩子</td></tr>
               </tbody>

@@ -55,6 +55,37 @@ SCHEMA_URL = "https://bazaar-local.schema/custom-zh-overlay/v1"
 PLACEHOLDER_RE = re.compile(r"\{[^{}]+\}")
 RICHTEXT_TAG_RE = re.compile(r"</?(?:size|font|material|color|b|i|style|sprite|voffset|line-height)(?:=[^>]*)?>", re.I)
 GROUP_REF_RE = re.compile(r"\$(\d+)")
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+MIXED_ENGLISH_PHRASE_RE = re.compile(r"\b[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){2,}\b")
+# 官方词库与卡牌标题中允许保留的通用拉丁缩略词/内部样式键（不视为漏译）
+ALLOWED_LATIN_ONLY_TOKENS = frozenset({
+    "GPU", "CPU", "FPS", "OK", "UI", "HUD", "PVP", "PVE", "DPS", "HP", "XP", "NPC", "VS", "II", "III", "IV",
+})
+INTERNAL_STYLE_KEY_RE = re.compile(r"^(?:NestedTooltip\w*|NestedCardEffect|[A-Z]{3}\s+\d+[a-z]?|[A-Z]{3}\s+(?:\d+\s+)?D)$")
+
+
+def is_official_entry_untranslated_english(en_text: str, zh_text: str) -> bool:
+    """判定官服 zh-CN.bytes 中某条译文是否仍留存未译英文（空值、纯英文漏译或嵌入整段未译英文句）。"""
+    if not isinstance(zh_text, str) or not zh_text.strip():
+        return True
+    cleaned_en = RICHTEXT_TAG_RE.sub("", PLACEHOLDER_RE.sub("", en_text or "")).strip()
+    cleaned_zh = RICHTEXT_TAG_RE.sub("", PLACEHOLDER_RE.sub("", zh_text)).strip()
+    if not ASCII_WORD_RE.search(cleaned_en):
+        return False
+    if INTERNAL_STYLE_KEY_RE.match(cleaned_zh):
+        return False
+    if not CJK_CHAR_RE.search(cleaned_zh):
+        words = ASCII_WORD_RE.findall(cleaned_zh)
+        if not words:
+            return False
+        if all(w.upper() in ALLOWED_LATIN_ONLY_TOKENS for w in words):
+            return False
+        return True
+    # 含汉字但仍残留连续 3 个及以上英文单词的半译句同样视为未译残余
+    if MIXED_ENGLISH_PHRASE_RE.search(cleaned_zh):
+        return True
+    return False
 
 
 def md5_utf8(text: str) -> str:
@@ -133,25 +164,36 @@ def validate_regex_rules(rules: list[dict[str, Any]], section: str, errors: list
                 )
 
 
-def load_zh_bytes_hashes(zh_bytes_path: pathlib.Path) -> set[str]:
+def load_zh_bytes_entries(zh_bytes_path: pathlib.Path) -> dict[str, str]:
+    """读取官方 zh-CN.bytes 全部 (hash -> text) 映射，供缺失检测与官服留英检测共用。"""
     if not zh_bytes_path.is_file():
-        return set()
+        return {}
     conn = sqlite3.connect(f"file:{zh_bytes_path}?mode=ro", uri=True)
     try:
-        return {row[0] for row in conn.execute("SELECT hash FROM translation")}
+        return {
+            row[0]: (row[1] if isinstance(row[1], str) else "")
+            for row in conn.execute("SELECT hash, text FROM translation")
+            if isinstance(row[0], str) and row[0].strip()
+        }
     finally:
         conn.close()
 
 
+def load_zh_bytes_hashes(zh_bytes_path: pathlib.Path) -> set[str]:
+    return set(load_zh_bytes_entries(zh_bytes_path).keys())
+
+
 def collect_db_coverage(
     db_path: pathlib.Path,
-    zh_hashes: set[str],
+    zh_hashes: set[str] | dict[str, str],
     whitelist_path: pathlib.Path,
     overlay_hashes: dict[str, str],
     card_overrides: dict[str, Any],
     errors: list[str],
 ) -> dict[str, Any]:
-    """核验 cardOverrides GUID 合法性，并统计对 GameData.db 缺失 MD5 的精准覆盖率。"""
+    """核验 cardOverrides GUID 合法性，并统计对 GameData.db 缺失及官服留英 MD5 的精准覆盖率。"""
+    zh_entries: dict[str, str] | None = zh_hashes if isinstance(zh_hashes, dict) else None
+    zh_hash_set: set[str] = set(zh_entries.keys()) if zh_entries is not None else set(zh_hashes)
     wl_ids: set[str] = set()
     if whitelist_path.is_file():
         wl_ids = set(json.loads(whitelist_path.read_text(encoding="utf-8")).get("valid_ids", []))
@@ -207,13 +249,19 @@ def collect_db_coverage(
         all_missing: set[str] = set()
         wl_missing: set[str] = set()
         active_missing: set[str] = set()
+        hash_to_sample_en: dict[str, str] = {}
+        official_untranslated: dict[str, tuple[str, str]] = {}
 
         def record_text(text: Any, in_wl: bool, is_active: bool) -> None:
             if not isinstance(text, str) or not text.strip():
                 return
             h = md5_utf8(text)
-            if h in zh_hashes:
-                return
+            hash_to_sample_en.setdefault(h, text)
+            if h in zh_hash_set:
+                if zh_entries is not None and is_official_entry_untranslated_english(text, zh_entries[h]):
+                    official_untranslated.setdefault(h, (text, zh_entries[h]))
+                else:
+                    return
             all_missing.add(h)
             if in_wl:
                 wl_missing.add(h)
@@ -263,6 +311,23 @@ def collect_db_coverage(
             if isinstance(loc.get("Description"), dict):
                 record_text(loc["Description"].get("Text"), True, is_act)
 
+        # 同步核验 GameData.db collectibles 藏品标题与描述（若表存在；兼容对象或对象数组形态）
+        try:
+            for _, blob in conn.execute("SELECT Id, Data FROM collectibles"):
+                parsed = json.loads(blob.decode("utf-8"))
+                col_items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+                for col in col_items:
+                    if not isinstance(col, dict):
+                        continue
+                    loc = col.get("Localization") or {}
+                    if isinstance(loc, dict):
+                        if isinstance(loc.get("Title"), dict):
+                            record_text(loc["Title"].get("Text"), False, False)
+                        if isinstance(loc.get("Description"), dict):
+                            record_text(loc["Description"].get("Text"), False, False)
+        except sqlite3.OperationalError:
+            pass
+
         # 同步核验 GameData.db tooltips 关键词说明表（含 Tempo 节奏等全部关键词）
         for _, blob in conn.execute("SELECT Id, Data FROM tooltips"):
             tt_map = json.loads(blob.decode("utf-8"))
@@ -275,6 +340,20 @@ def collect_db_coverage(
         for hero in ("Common", "Hero8", "The Dragons"):
             record_text(hero, True, True)
 
+        remaining_all = sorted(h for h in all_missing if h not in overlay_hashes)
+        official_untrans_remaining = sorted(h for h in official_untranslated if h not in overlay_hashes)
+        for h in official_untrans_remaining:
+            en_sample, raw_zh = official_untranslated[h]
+            errors.append(
+                f"[官服留英未覆盖] {h}: 原文={en_sample!r} | 官服 zh-CN.bytes 仍为未译={raw_zh!r}"
+            )
+        for h in remaining_all:
+            if h in official_untranslated:
+                continue
+            errors.append(
+                f"[DB 文本未覆盖] {h}: 原文={hash_to_sample_en.get(h, '')!r}"
+            )
+
         return {
             "dbTotalMissing": len(all_missing),
             "dbTotalCovered": sum(1 for h in all_missing if h in overlay_hashes),
@@ -283,6 +362,10 @@ def collect_db_coverage(
             "activeVisibleMissing": len(active_missing),
             "activeVisibleCovered": sum(1 for h in active_missing if h in overlay_hashes),
             "remainingWhitelistUncovered": sorted(h for h in wl_missing if h not in overlay_hashes),
+            "remainingAllDbUncovered": remaining_all,
+            "officialUntranslatedTotal": len(official_untranslated),
+            "officialUntranslatedCovered": sum(1 for h in official_untranslated if h in overlay_hashes),
+            "officialUntranslatedRemaining": official_untrans_remaining,
         }
     finally:
         conn.close()
@@ -290,13 +373,15 @@ def collect_db_coverage(
 
 def build_overlay(
     catalog: dict[str, Any],
-    zh_hashes: set[str],
+    zh_hashes: set[str] | dict[str, str],
     db_path: pathlib.Path | None,
     whitelist_path: pathlib.Path,
     revision: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
     """根据翻译源表编译最终四层外挂词典，并执行全量质量自检。"""
     errors: list[str] = []
+    zh_entries: dict[str, str] | None = zh_hashes if isinstance(zh_hashes, dict) else None
+    zh_hash_set: set[str] = set(zh_entries.keys()) if zh_entries is not None else set(zh_hashes)
 
     db_texts: dict[str, str] = catalog.get("dbTexts") or {}
     ui_exact: dict[str, str] = catalog.get("uiExactOverrides") or {}
@@ -319,9 +404,12 @@ def build_overlay(
     for en, zh in sorted(ui_exact.items()):
         validate_pair_fidelity(en, zh, f"uiExact[{en[:40]}]", errors)
         h = md5_utf8(en)
-        # 若该 UI 文本不在官方 zh-CN.bytes 中（或属于已知需要覆盖的英文残余），同步写入 hashOverrides
+        # 若该 UI 文本不在官方 zh-CN.bytes 中（或官服词库仍留存未译英文），同步写入 hashOverrides
         # 以便 LocalizationService.TryGetText(hash, ...) O(1) 极速命中
-        if h not in zh_hashes and h not in hash_overrides:
+        official_missing_or_en = (h not in zh_hash_set) or (
+            zh_entries is not None and is_official_entry_untranslated_english(en, zh_entries[h])
+        )
+        if official_missing_or_en and h not in hash_overrides:
             hash_overrides[h] = zh
             hash_sources[h] = en
 
@@ -414,8 +502,8 @@ def build_overlay(
     return overlay, db_cov, errors
 
 
-def verify_existing_overlay(path: pathlib.Path) -> list[str]:
-    """对已生成的 custom_zh_overlay.json 执行独立完整性校验。"""
+def verify_existing_overlay(path: pathlib.Path, expected_sha256: str | None = None) -> list[str]:
+    """对已生成的 custom_zh_overlay.json 执行独立完整性校验（可选核对期望 sha256）。"""
     errors: list[str] = []
     if not path.is_file():
         return [f"文件不存在: {path}"]
@@ -463,6 +551,8 @@ def verify_existing_overlay(path: pathlib.Path) -> list[str]:
     actual_sha = hashlib.sha256(canonical_bytes).hexdigest()
     if actual_sha != data["sha256"]:
         errors.append(f"sha256 校验不匹配: 声明={data['sha256']} 实算={actual_sha}")
+    if expected_sha256 and actual_sha != expected_sha256:
+        errors.append(f"词典制品已过期，与当前源表不一致: 磁盘={actual_sha[:16]} 源表={expected_sha256[:16]}")
 
     validate_regex_rules(data["uiRegexOverrides"], "uiRegexOverrides", errors)
     validate_regex_rules((data["serverMessageOverrides"] or {}).get("regex", []), "serverMessageOverrides.regex", errors)
@@ -487,12 +577,12 @@ def main() -> int:
         return 2
 
     catalog = json.loads(args.catalog.read_text(encoding="utf-8"))
-    zh_hashes = load_zh_bytes_hashes(args.zh_bytes)
+    zh_entries = load_zh_bytes_entries(args.zh_bytes)
     db_path = resolve_optional_db(args.db)
 
     overlay, db_cov, errors = build_overlay(
         catalog=catalog,
-        zh_hashes=zh_hashes,
+        zh_hashes=zh_entries,
         db_path=db_path,
         whitelist_path=args.whitelist,
         revision=args.revision,
@@ -514,12 +604,12 @@ def main() -> int:
             atomic_write_text(args.dist_out, formatted)
             print(f"[build_zh_overlay] 已同步运行词典  : {args.dist_out}")
 
-    # 回读核验
+    # 回读核验（--verify-only 同步校验磁盘制品与源表 sha256 严格一致）
     verify_targets = [args.tracked_out]
-    if not args.no_dist and not args.verify_only:
+    if not args.no_dist and (not args.verify_only or args.dist_out.is_file()):
         verify_targets.append(args.dist_out)
     for vt in verify_targets:
-        v_errs = verify_existing_overlay(vt)
+        v_errs = verify_existing_overlay(vt, expected_sha256=overlay["sha256"])
         if v_errs:
             print(f"[build_zh_overlay] 回读校验失败 ({vt}):", file=sys.stderr)
             for e in v_errs:
@@ -541,7 +631,8 @@ def main() -> int:
         print(
             f"  DB 缺口覆盖: 活跃可见={db_cov['activeVisibleCovered']}/{db_cov['activeVisibleMissing']} ({act_pct:.1f}%) | "
             f"白名单+挑战={db_cov['whitelistAndChallengesCovered']}/{db_cov['whitelistAndChallengesMissing']} ({wl_pct:.1f}%) | "
-            f"全库总计={db_cov['dbTotalCovered']}/{db_cov['dbTotalMissing']} ({all_pct:.1f}%)"
+            f"全库总计={db_cov['dbTotalCovered']}/{db_cov['dbTotalMissing']} ({all_pct:.1f}%) | "
+            f"官服留英检出={db_cov['officialUntranslatedTotal']} (剩余未覆盖={len(db_cov['officialUntranslatedRemaining'])})"
         )
     return 0
 

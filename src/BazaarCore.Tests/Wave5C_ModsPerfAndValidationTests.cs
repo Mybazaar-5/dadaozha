@@ -38,10 +38,6 @@ namespace BazaarCore.Tests;
 [Collection("GlobalStaticState")]
 public sealed class Wave5C_ModsPerfAndValidationTests
 {
-    private const string KukriTemplateId = "03b1fd16-6b0d-4847-a76f-6c586f7c5958";        // Small Item 白名单载体
-    private const string WeldingHelmetTemplateId = "08630fca-24b9-4d9b-9dbf-7da743a09dfa"; // Medium Item 白名单载体
-    private const string BackroomDealingsId = "0045d15e-ac74-436f-a200-eeedab7baf90";      // Medium Skill 白名单载体
-
     private static SharedGameDataFixture.SharedGameDataSnapshot Fx => SharedGameDataFixture.Shared;
 
     private static (ModRegistry Registry, GameDataRepository Repo) LoadIsolatedSampleMod(string modFolderName)
@@ -63,7 +59,6 @@ public sealed class Wave5C_ModsPerfAndValidationTests
     private static CustomCardDefinition CreateMinimalActiveModWeapon(string modId, string slug = "test_blade") => new()
     {
         CustomId = $"{modId}:{slug}",
-        BaseVisualTemplateId = KukriTemplateId,
         Type = "Item",
         Size = "Small",
         StartingTier = "Bronze",
@@ -285,8 +280,7 @@ public sealed class Wave5C_ModsPerfAndValidationTests
         // 2) 含新增 Mod 卡且无新增野怪：仅合并 CardsById，其余只读元表与 MonstersById 零拷贝共享底库，且底库零污染
         var cardA = CreateMinimalActiveModWeapon("w5c-overlay-a", "alpha_blade");
         var cardB = CreateMinimalActiveModWeapon("w5c-overlay-b", "beta_blade");
-        var carrier = baseRepo.GetCard(KukriTemplateId)!;
-        var tplA = cardA.ToCardTemplate(carrier, "w5c-overlay-a");
+        var tplA = cardA.ToCardTemplate("w5c-overlay-a");
 
         var overlayA = ModValidator.BuildLightweightOverlayRepository(baseRepo, [tplA], Array.Empty<CoreMonsterTemplate>());
         Assert.NotSame(baseRepo, overlayA);
@@ -381,7 +375,7 @@ public sealed class Wave5C_ModsPerfAndValidationTests
         var pool = CardPool.FromRepository(modRepo, Fx.DataDir, Fx.CreateValidCardIdsCopy(), registry.VisualBindingsByCustomId);
         var monsters = MonsterPool.FromRepository(modRepo);
 
-        RunState.CardEntry CommitModItemToPedestal(CardTemplate itemTpl, string baseCarrierId, CardTemplate pedTpl, out RunEngine.Outcome outcome)
+        RunState.CardEntry CommitModItemToPedestal(CardTemplate itemTpl, CardTemplate pedTpl, out RunEngine.Outcome outcome)
         {
             var run = new RunState
             {
@@ -401,7 +395,7 @@ public sealed class Wave5C_ModsPerfAndValidationTests
             var entry = new RunState.CardEntry
             {
                 InstanceId = instId,
-                TemplateId = Guid.Parse(baseCarrierId),
+                TemplateId = StandaloneCardIdentity.ResolveWireGuid(itemTpl.Id),
                 CustomCardId = itemTpl.Id,
                 Type = ECardType.Item,
                 Size = ShopEngine.ParseSize(itemTpl.Size),
@@ -411,7 +405,7 @@ public sealed class Wave5C_ModsPerfAndValidationTests
                 Socket = EContainerSocketId.Socket_2,
                 CoreCard = coreCard
             };
-            RunState.PopulateMetaFromTemplate(entry, pool.Get(itemTpl.Id) ?? pool.Get(baseCarrierId), itemTpl);
+            RunState.PopulateMetaFromTemplate(entry, pool.Get(itemTpl.Id), itemTpl);
             run.Cards[entry.InstanceId] = entry;
             run.HandGrid.TryPlaceWithDisplaceOrSwap(coreCard, 2);
 
@@ -421,12 +415,12 @@ public sealed class Wave5C_ModsPerfAndValidationTests
             return entry;
         }
 
-        var toxicEntry = CommitModItemToPedestal(bladeTpl, KukriTemplateId, toxicPed, out var toxicOut);
+        var toxicEntry = CommitModItemToPedestal(bladeTpl, toxicPed, out var toxicOut);
         Assert.Null(toxicOut.Error);
         Assert.Equal(EEnchantmentType.Toxic, toxicEntry.Enchantment);
         Assert.Contains(toxicOut.Events, e => e is GameSimEventCardEnchanted ev && ev.InstanceId == toxicEntry.InstanceId && ev.EnchantmentType == EEnchantmentType.Toxic);
 
-        var mossyEntry = CommitModItemToPedestal(furnaceTpl, WeldingHelmetTemplateId, mossyPed, out var mossyOut);
+        var mossyEntry = CommitModItemToPedestal(furnaceTpl, mossyPed, out var mossyOut);
         Assert.Null(mossyOut.Error);
         Assert.Equal(EEnchantmentType.Mossy, mossyEntry.Enchantment);
         Assert.Contains(mossyOut.Events, e => e is GameSimEventCardEnchanted ev && ev.InstanceId == mossyEntry.InstanceId && ev.EnchantmentType == EEnchantmentType.Mossy);
@@ -451,12 +445,10 @@ public sealed class Wave5C_ModsPerfAndValidationTests
     [Fact]
     public void P1_16_CustomModItems_SupportDisableAutoEnchantments_AndExplicitExclusionsAndOverrides()
     {
-        var carrier = Fx.Repo.GetCard(KukriTemplateId)!;
-
         // 场景 A：disableAutoEnchantments = true -> 不自动合成任何附魔，附魔条件返回 false
         var disabledCard = CreateMinimalActiveModWeapon("w5c-ench-opt", "no_ench_blade");
         disabledCard.DisableAutoEnchantments = true;
-        var disabledTpl = disabledCard.ToCardTemplate(carrier, "w5c-ench-opt");
+        var disabledTpl = disabledCard.ToCardTemplate("w5c-ench-opt");
         Assert.Null(disabledTpl.Enchantments);
 
         var p = new PlayerState("p1", "Test", HeroNames.Vanessa, initialHealthMax: 1000);
@@ -468,7 +460,7 @@ public sealed class Wave5C_ModsPerfAndValidationTests
         // 场景 B：disabledEnchantments = ["Toxic", "Icy"] -> 排除指定附魔，其余标准附魔保留
         var partialExcludeCard = CreateMinimalActiveModWeapon("w5c-ench-opt", "partial_blade");
         partialExcludeCard.DisabledEnchantments = ["Toxic", "Icy"];
-        var partialTpl = partialExcludeCard.ToCardTemplate(carrier, "w5c-ench-opt");
+        var partialTpl = partialExcludeCard.ToCardTemplate("w5c-ench-opt");
         Assert.NotNull(partialTpl.Enchantments);
         Assert.False(partialTpl.Enchantments!.ContainsKey("Toxic"));
         Assert.False(partialTpl.Enchantments.ContainsKey("Icy"));
@@ -489,7 +481,7 @@ public sealed class Wave5C_ModsPerfAndValidationTests
         {
             ["Fiery"] = customFiery
         };
-        var overrideTpl = overrideCard.ToCardTemplate(carrier, "w5c-ench-opt");
+        var overrideTpl = overrideCard.ToCardTemplate("w5c-ench-opt");
         Assert.NotNull(overrideTpl.Enchantments);
         Assert.Same(customFiery, overrideTpl.Enchantments!["Fiery"]);
         Assert.Equal(77.0, overrideTpl.Enchantments["Fiery"].Attributes["BurnApplyAmount"]);
@@ -569,7 +561,6 @@ public sealed class Wave5C_ModsPerfAndValidationTests
         CustomCardDefinition BuildCharterLikeSkill(string modId, bool useHardcodedMult) => new()
         {
             CustomId = $"{modId}:charter_check",
-            BaseVisualTemplateId = BackroomDealingsId,
             Type = "Skill",
             Size = "Medium",
             StartingTier = "Silver",
@@ -744,7 +735,7 @@ public sealed class Wave5C_ModsPerfAndValidationTests
                 Hand = new MonsterHandData
                 {
                     UnlockedSlots = 1023,
-                    Items = [new MonsterCardEntry { SocketId = "Socket_0", TemplateId = KukriTemplateId, Tier = "Gold" }]
+                    Items = [new MonsterCardEntry { SocketId = "Socket_0", TemplateId = Fx.Repo.AlwaysSpawnableItems.First().Id, Tier = "Gold" }]
                 },
                 Skills =
                 [

@@ -1303,6 +1303,7 @@ internal sealed class GameDriver : MonoBehaviour
                 case "setqol": return DoSetQoL(req);
                 case "advisor": return DoAdvisor(req);
                 case "togglestash": return DoToggleStash(req);
+                case "openoptions": return DoOpenOptions(req);
                 default: return new { ok = false, error = "unknown op: " + op };
             }
         }
@@ -1658,6 +1659,164 @@ internal sealed class GameDriver : MonoBehaviour
         for (int i = 3; i < parms.Length; i++) args[i] = parms[i].HasDefaultValue ? parms[i].DefaultValue : null;
         showM.Invoke(tipParent, args);
         return new { ok = true, op = "hovercard", instanceId = targetId, upgradePreview };
+    }
+
+    private static object DoOpenOptions(JObject req)
+    {
+        bool open = (bool?)req["open"] ?? true;
+        string tab = ((string)req["tab"])?.Trim() ?? string.Empty;
+        float? normalizedY = req["normalizedY"] != null ? (float?)req["normalizedY"] : null;
+
+        Type pmType = GameInspector.FindTypeSafe("TheBazaar.PopupManager", "PopupManager");
+        object pm = pmType != null ? UnityEngine.Object.FindFirstObjectByType(pmType, FindObjectsInactive.Include) : null;
+        if (pm == null && pmType != null)
+        {
+            Type svcType = GameInspector.FindTypeSafe("TheBazaar.AppFramework.Services", "Services");
+            MethodInfo getGeneric = svcType?.GetMethod("Get", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
+            if (getGeneric != null && getGeneric.IsGenericMethodDefinition)
+            {
+                try { pm = getGeneric.MakeGenericMethod(pmType).Invoke(null, null); } catch { }
+            }
+        }
+        if (pm == null || pmType == null)
+        {
+            return new { ok = false, op = "openoptions", error = "PopupManager not found" };
+        }
+
+        if (!open)
+        {
+            MethodInfo hideM = pmType.GetMethod("HideSettings", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            hideM?.Invoke(pm, null);
+            return new { ok = hideM != null, op = "openoptions", open = false, dialogActive = false };
+        }
+
+        Type optType = GameInspector.FindTypeSafe("OptionsDialogController", "TheBazaar.OptionsDialogController");
+        Component optDialog = optType != null ? UnityEngine.Object.FindFirstObjectByType(optType, FindObjectsInactive.Include) as Component : null;
+        bool alreadyActive = optDialog != null && optDialog.gameObject.activeInHierarchy;
+        if (!alreadyActive)
+        {
+            MethodInfo showM = pmType.GetMethod("ShowSettings", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(Action) }, null)
+                ?? pmType.GetMethod("ShowSettings", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (showM == null)
+            {
+                return new { ok = false, op = "openoptions", error = "PopupManager.ShowSettings not found" };
+            }
+            ParameterInfo[] ps = showM.GetParameters();
+            object[] args = ps.Length == 1 ? new object[] { null } : Array.Empty<object>();
+            showM.Invoke(pm, args);
+            optDialog = optType != null ? UnityEngine.Object.FindFirstObjectByType(optType, FindObjectsInactive.Include) as Component : null;
+        }
+
+        bool dialogActive = optDialog != null && optDialog.gameObject.activeInHierarchy;
+        Transform navTr = null;
+        Transform sectionTr = null;
+        int navSiblingIndex = -1;
+        int exitSiblingIndex = -1;
+        float sectionBgAlpha = 0f;
+        float? verticalNormalizedPosition = null;
+
+        if (optDialog != null)
+        {
+            const string navName = Modules.NativeOptionsDadaozhaSection.NavButtonGoName;
+            const string secName = Modules.NativeOptionsDadaozhaSection.SectionGoName;
+            Transform[] allTr = optDialog.GetComponentsInChildren<Transform>(includeInactive: true);
+            for (int i = 0; i < allTr.Length; i++)
+            {
+                Transform t = allTr[i];
+                if (t == null) continue;
+                if (navTr == null && string.Equals(t.name, navName, StringComparison.Ordinal)) navTr = t;
+                else if (sectionTr == null && string.Equals(t.name, secName, StringComparison.Ordinal)) sectionTr = t;
+            }
+
+            if (navTr != null)
+            {
+                navSiblingIndex = navTr.GetSiblingIndex();
+                Transform navParent = navTr.parent;
+                if (navParent != null)
+                {
+                    FieldInfo exitFi = optType?.GetField("ExitButton", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (exitFi?.GetValue(optDialog) is Component exitComp && exitComp != null)
+                    {
+                        Transform cur = exitComp.transform;
+                        for (int depth = 0; cur != null && depth < 12; depth++)
+                        {
+                            if (cur.parent == navParent) { exitSiblingIndex = cur.GetSiblingIndex(); break; }
+                            cur = cur.parent;
+                        }
+                    }
+                    if (exitSiblingIndex < 0)
+                    {
+                        for (int i = 0; i < navParent.childCount; i++)
+                        {
+                            Transform ch = navParent.GetChild(i);
+                            if (ch == null || string.Equals(ch.name, navName, StringComparison.Ordinal)) continue;
+                            if (ch.name.IndexOf("Exit", StringComparison.OrdinalIgnoreCase) >= 0
+                                || ch.name.IndexOf("Quit", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                exitSiblingIndex = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (sectionTr != null)
+            {
+                var bgImg = sectionTr.GetComponent<UnityEngine.UI.Image>();
+                sectionBgAlpha = (bgImg != null && bgImg.enabled) ? bgImg.color.a : 0f;
+            }
+
+            UnityEngine.UI.ScrollRect scrollRect = sectionTr != null
+                ? sectionTr.GetComponentInParent<UnityEngine.UI.ScrollRect>(includeInactive: true)
+                : optDialog.GetComponentInChildren<UnityEngine.UI.ScrollRect>(includeInactive: true);
+
+            if (dialogActive && string.Equals(tab, "dadaozha", StringComparison.OrdinalIgnoreCase))
+            {
+                if (navTr != null && navTr.TryGetComponent<UnityEngine.UI.Toggle>(out var navToggle))
+                {
+                    navToggle.isOn = true;
+                }
+
+                Type spyType = GameInspector.FindTypeSafe("TheBazaar.UI.Components.ScrollSpyController", "ScrollSpyController");
+                Component scrollSpy = spyType != null ? optDialog.GetComponentInChildren(spyType, includeInactive: true) : null;
+                if (scrollSpy != null && spyType != null)
+                {
+                    FieldInfo entriesFi = spyType.GetField("_entries", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (entriesFi?.GetValue(scrollSpy) is Array entries && entries.Length > 0)
+                    {
+                        MethodInfo scrollToM = spyType.GetMethod("ScrollToSection", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(int), typeof(bool) }, null);
+                        scrollToM?.Invoke(scrollSpy, new object[] { entries.Length - 1, true });
+                    }
+                }
+            }
+
+            if (dialogActive && normalizedY.HasValue && scrollRect != null)
+            {
+                Canvas.ForceUpdateCanvases();
+                scrollRect.verticalNormalizedPosition = Mathf.Clamp01(normalizedY.Value);
+            }
+
+            if (scrollRect != null)
+            {
+                verticalNormalizedPosition = scrollRect.verticalNormalizedPosition;
+            }
+        }
+
+        return new
+        {
+            ok = true,
+            op = "openoptions",
+            open = true,
+            tab,
+            dialogActive,
+            navBtnFound = navTr != null,
+            navSiblingIndex,
+            exitSiblingIndex,
+            sectionFound = sectionTr != null,
+            sectionBgAlpha,
+            verticalNormalizedPosition,
+        };
     }
 
     private static void ExitPreviousHoverUpgradePreview(Type ccType, Component except)

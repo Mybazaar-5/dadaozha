@@ -1994,6 +1994,8 @@ public sealed record HextechAugmentMetadata(
 {
     public string VisualBindingId => HextechAugmentCatalog.VisualBindingPrefix + Id;
     public string TierKey => Tier.ToString();
+    /// <summary>零借壳原生独立模板 UUIDv5（等价于 <see cref="BaseVisualTemplateId"/>）。</summary>
+    public string StandaloneTemplateId => BaseVisualTemplateId;
 }
 
 /// <summary>当前对局已激活海克斯列表的聚合效果汇总（供 RunEngine / ShopEngine / CombatModifiers 统一消费）。</summary>
@@ -2121,19 +2123,9 @@ public static class HextechAugmentCatalog
         return false;
     }
 
-    /// <summary>
-    /// 经 GameData.db + valid_card_ids.json 全量核验的通用默认白名单 Skill 视觉壳 GUID（均取自 SpawningEligibility=="Never"、
-    /// 零引用、中立英雄、纯 Passive Tooltip 且具备独立实图 ArtKey 的官方废弃技能，保留常量以维持对外 API 兼容）。
-    /// 全部 27 枚海克斯均使用彼此互不重复的独立 Never 视觉壳 GUID，彻底消除官方原版 SkillPresentationManager._skillProxyLookup
-    /// 以 TemplateId 为唯一键导致的同阶多选冲突、P1-11/P1-44 判重拦截及 CanFuse 误亮融合特效。
-    /// </summary>
-    public const string SilverDonorSkillId = "8c9cdd4e-d494-42d9-918a-bf994fdecf3e";     // Small Gains (Never, Bronze..Diamond)
-    public const string GoldDonorSkillId = "fe8e65e6-69c7-4e1e-b92f-b23af65cb819";       // Quick Protection (Never, Bronze..Diamond)
-    public const string PrismaticDonorSkillId = "549bc8cf-3d6b-48b8-ae61-2ce416c2daeb";  // Suppressing Fire (Never, Gold..Diamond)
-
     public const int DefaultRerollsPerStage = 1;
 
-    /// <summary>全部 77 枚分阶海克斯强化定义（白银 27 / 黄金 28 / 棱彩 22；46 枚可挂载于无尽 Day 50+ 对手，全部采用 RFC 4122 UUIDv5 纯虚拟 GUID）。</summary>
+    /// <summary>全部 93 枚分阶海克斯强化定义（白银 32 / 黄金 31 / 棱彩 30；全部采用零借壳 RFC 4122 UUIDv5 原生独立 TCardSkill）。</summary>
     public static IReadOnlyList<HextechAugmentMetadata> All { get; } =
     [
         // ══════════════════════════════════════════════════════════════════════════════
@@ -2751,6 +2743,7 @@ public static class HextechAugmentCatalog
             InstanceId = srcBinding.InstanceId,
             CustomTemplateId = srcBinding.CustomTemplateId,
             ModId = srcBinding.ModId,
+            StandaloneTemplateId = srcBinding.StandaloneTemplateId,
             BaseVisualTemplateId = srcBinding.BaseVisualTemplateId,
             CardType = srcBinding.CardType,
             Size = srcBinding.Size,
@@ -2766,7 +2759,7 @@ public static class HextechAugmentCatalog
             CustomArtSha256 = sha,
             Tags = srcBinding.Tags,
             AccentColor = srcBinding.AccentColor,
-            IsCustomBorrowShell = srcBinding.IsCustomBorrowShell,
+            IsCustomBorrowShell = false,
             VisualTarget = srcBinding.VisualTarget
         };
     }
@@ -3143,7 +3136,8 @@ public static class HextechAugmentCatalog
     {
         CustomTemplateId = meta.VisualBindingId,
         ModId = VisualModId,
-        BaseVisualTemplateId = meta.BaseVisualTemplateId,
+        StandaloneTemplateId = meta.StandaloneTemplateId,
+        BaseVisualTemplateId = meta.StandaloneTemplateId,
         CardType = "Skill",
         Size = "Small",
         TitleZh = $"【{meta.TierZh}海克斯】{meta.NameZh}",
@@ -3154,7 +3148,7 @@ public static class HextechAugmentCatalog
         PassiveTooltipsEn = new List<string> { meta.DescZh },
         Tags = new List<string> { "Hextech", meta.Tier.ToString() },
         AccentColor = meta.AccentColor,
-        IsCustomBorrowShell = true,
+        IsCustomBorrowShell = false,
         VisualTarget = "SkillIcon"
     };
 
@@ -3176,6 +3170,7 @@ public static class HextechAugmentCatalog
         };
         return new CardTemplate
         {
+            TypeDiscriminator = "TCardSkill",
             Id = meta.VisualBindingId,
             Type = "Skill",
             Size = "Small",
@@ -3184,6 +3179,8 @@ public static class HextechAugmentCatalog
             InternalDescription = meta.DescZh,
             Heroes = new List<string> { HeroNames.Common },
             Tags = new List<string> { "Hextech", meta.Tier.ToString() },
+            ArtKey = StandaloneCardIdentity.ResolveNeutralArtKey("Skill", "Small"),
+            AudioKey = "Invalid",
             SpawningEligibility = "GuidOnly",
             IsCustomModCard = true,
             CustomModOrigin = VisualModId,

@@ -1514,8 +1514,8 @@ public static class RunSnapshotSerializer
         if (cDto == null || string.IsNullOrWhiteSpace(cDto.InstanceId))
             return null;
 
-        Guid resolvedTemplateId = BazaarCore.Models.HextechAugmentCatalog.TryResolveCanonicalWireTemplateGuid(cDto.CustomCardId, out var canonicalHexTpl)
-            ? canonicalHexTpl
+        Guid resolvedTemplateId = TryResolveStandaloneCustomCardTemplateGuid(cDto.CustomCardId, cDto.TemplateId, out var standaloneTpl)
+            ? standaloneTpl
             : cDto.TemplateId;
 
         var entry = new RunState.CardEntry
@@ -1887,15 +1887,66 @@ public static class RunSnapshotSerializer
             or ERunState.EndRunDefeat
             or ERunState.Shutdown;
 
-    /// <summary>老存档/热恢复海克斯模板自愈：将历史复用底板 GUID 原位归一化为 27 枚独立海克斯官方线缆模板 GUID。</summary>
-    private static void NormalizeHextechCardTemplateIds(RunState run)
+    /// <summary>
+    /// 零借壳老存档/热恢复模板自愈判定：
+    /// 凡 CustomCardId 非空且非原版卡 GUID 的条目（含全部系统海克斯与自定义 Mod 卡/事件/步骤），
+    /// 自动将其旧借壳 TemplateId 原位迁移为 StandaloneCardIdentity.ResolveWireGuid(CustomCardId)。
+    /// </summary>
+    private static bool TryResolveStandaloneCustomCardTemplateGuid(
+        string? customCardId,
+        Guid currentTemplateId,
+        out Guid standaloneGuid)
     {
+        standaloneGuid = Guid.Empty;
+        if (string.IsNullOrWhiteSpace(customCardId))
+            return false;
+
+        string trimmed = customCardId.Trim();
+        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(trimmed, out _))
+        {
+            standaloneGuid = StandaloneCardIdentity.ResolveWireGuid(trimmed);
+            return standaloneGuid != Guid.Empty;
+        }
+
+        // 若 CustomCardId 本身即与当前 TemplateId 相同的 GUID（如历史原位 Patch 误写入原版 GUID），保持原样不动
+        if (Guid.TryParse(trimmed, out var parsedCustomGuid)
+            && parsedCustomGuid != Guid.Empty
+            && parsedCustomGuid == currentTemplateId)
+        {
+            return false;
+        }
+
+        standaloneGuid = StandaloneCardIdentity.ResolveWireGuid(trimmed);
+        return standaloneGuid != Guid.Empty;
+    }
+
+    /// <summary>老存档/热恢复零借壳模板自愈：将全部海克斯与自定义 Mod 卡的旧借壳 TemplateId 原位迁移为各自独立 RFC 4122 UUIDv5。</summary>
+    public static void NormalizeStandaloneCustomCardTemplateIds(RunState run)
+    {
+        if (run == null) return;
         foreach (var card in run.Cards.Values)
         {
-            if (BazaarCore.Models.HextechAugmentCatalog.TryResolveCanonicalWireTemplateGuid(card.CustomCardId, out var canonicalHexTpl)
-                && card.TemplateId != canonicalHexTpl)
+            if (TryResolveStandaloneCustomCardTemplateGuid(card.CustomCardId, card.TemplateId, out var standaloneTpl)
+                && card.TemplateId != standaloneTpl)
             {
-                card.TemplateId = canonicalHexTpl;
+                card.TemplateId = standaloneTpl;
+            }
+        }
+        foreach (var suspended in run.SuspendedStates)
+        {
+            if (suspended.ActiveEncounterCard is { } actCard
+                && TryResolveStandaloneCustomCardTemplateGuid(actCard.CustomCardId, actCard.TemplateId, out var actStandalone)
+                && actCard.TemplateId != actStandalone)
+            {
+                actCard.TemplateId = actStandalone;
+            }
+            foreach (var sc in suspended.SuspendedCards)
+            {
+                if (TryResolveStandaloneCustomCardTemplateGuid(sc.CustomCardId, sc.TemplateId, out var scStandalone)
+                    && sc.TemplateId != scStandalone)
+                {
+                    sc.TemplateId = scStandalone;
+                }
             }
         }
     }
@@ -1910,7 +1961,7 @@ public static class RunSnapshotSerializer
     public static GameStateSnapshotDTO BuildResumeStateSyncSnapshot(RunState run, bool updateWireTracking = true)
     {
         ArgumentNullException.ThrowIfNull(run);
-        NormalizeHextechCardTemplateIds(run);
+        NormalizeStandaloneCustomCardTemplateIds(run);
         var snap = run.BuildSnapshot(updateWireTracking: updateWireTracking);
 
         bool nonEncounterState = IsNonEncounterRunState(run.State);
@@ -1987,8 +2038,8 @@ public static class RunSnapshotSerializer
             events.Add(new GameSimEventSocketsUnlocked(unlockedSockets, run.UnlockedSlots, EInventorySection.Hand));
         }
 
-        // 1. 恢复玩家已拥有的物品与技能（先归一化老存档海克斯线缆模板 GUID，防止同品阶海克斯客户端键冲突）
-        NormalizeHextechCardTemplateIds(run);
+        // 1. 恢复玩家已拥有的物品与技能（先归一化老存档海克斯与自定义卡独立 UUIDv5 协议模板，彻底告别借壳键冲突）
+        NormalizeStandaloneCustomCardTemplateIds(run);
         foreach (var card in run.Cards.Values.Where(c => c.Owner == ECombatantId.Player))
         {
             events.Add(new GameSimEventCardSpawned(
@@ -2069,13 +2120,16 @@ public static class RunSnapshotSerializer
 
     private static CardInstance RebuildCoreCard(CardSnapshotEntryDto cDto, GameDataRepository? repo)
     {
-        // P0-15：严格区分借壳自定义 Mod 卡（CustomCardId != TemplateId）与原版/原位 Patch 卡；
-        // 借壳自定义卡在极端缺包时严禁静默回退成原版壳卡，必须安全退化为全非 null 占位模板防篡改与 NRE。
-        bool isBorrowedShellCustomCard = !string.IsNullOrWhiteSpace(cDto.CustomCardId) &&
+        // P0-15 / 零借壳：严格区分自定义 Mod 卡（CustomCardId 非空且非原版卡）与原版/原位 Patch 卡；
+        // 自定义卡在极端缺包时严禁静默回退成原版模板，必须安全退化为全非 null 占位模板防篡改与 NRE。
+        bool isDistinctCustomCardId = !string.IsNullOrWhiteSpace(cDto.CustomCardId) &&
             !string.Equals(cDto.CustomCardId, cDto.TemplateId.ToString(), StringComparison.OrdinalIgnoreCase);
+        bool isCustomByRepo = !string.IsNullOrWhiteSpace(cDto.CustomCardId)
+            && repo?.GetCard(cDto.CustomCardId!)?.IsCustomModCard == true;
+        bool isStandaloneCustomCard = isDistinctCustomCardId || isCustomByRepo;
 
         BazaarCore.Models.CardTemplate? coreTpl = HextechAugmentCatalog.TryGetVirtualSkillTemplate(cDto.CustomCardId)
-            ?? (isBorrowedShellCustomCard
+            ?? (isStandaloneCustomCard
                 ? repo?.GetCard(cDto.CustomCardId!)
                 : ((!string.IsNullOrWhiteSpace(cDto.CustomCardId) ? repo?.GetCard(cDto.CustomCardId!) : null)
                    ?? repo?.GetCard(cDto.TemplateId.ToString())));
@@ -2085,9 +2139,10 @@ public static class RunSnapshotSerializer
             string fallbackId = !string.IsNullOrWhiteSpace(cDto.CustomCardId)
                 ? cDto.CustomCardId!
                 : cDto.TemplateId.ToString();
-            if (isBorrowedShellCustomCard)
+            if (isStandaloneCustomCard)
             {
-                Console.WriteLine($"[RunSnapshotSerializer][WARN] 缺失自定义 Mod 模板 '{fallbackId}'（视觉壳 {cDto.TemplateId}），已安全退化为无能力占位模板以避免静默篡改为原版卡。");
+                string expectedStandaloneId = StandaloneCardIdentity.ResolveWireGuidString(fallbackId);
+                Console.WriteLine($"[RunSnapshotSerializer][WARN] 缺失自定义 Mod 模板 '{fallbackId}'（独立协议 ID {expectedStandaloneId}），已安全退化为无能力占位模板以避免静默篡改。");
             }
             string safeTier = cDto.Tier.ToString();
             if (string.IsNullOrWhiteSpace(safeTier)) safeTier = "Bronze";

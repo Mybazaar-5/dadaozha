@@ -1525,6 +1525,237 @@ def scan_android_hooks_and_contracts(android_repo: pathlib.Path) -> dict[str, An
     return {"skipped": False, "hooks": hooks_out, "violations": violations}
 
 
+ZERO_SHELL_BANNED_SYMBOLS: tuple[str, ...] = (
+    "BuiltinVisualFallbackMap",
+    "kHextechDonorSkillGuid",
+    "TrySynthesizeVirtualHextechCard",
+    "s_virtualHextechProtoSkillBlob",
+    "SilverDonorSkillId",
+    "GoldDonorSkillId",
+    "PrismaticDonorSkillId",
+    "DEFAULT_STEP_VISUAL",
+    "DEFAULT_EVENT_VISUAL",
+    "DEFAULT_ITEM_SMALL_VISUAL",
+    "CustomToBaseVisualId",
+)
+
+ZERO_SHELL_FALLBACK_GUID = "5e17cfc3-25c0-4a74-8a33-07ee972e6f6e"
+ZERO_SHELL_FALLBACK_GUID_FILES: tuple[str, ...] = (
+    "src/BazaarCore/Mods/ModRegistry.cs",
+    "src/BazaarServer/Game/ShopEngine.cs",
+    "src/BazaarServer/Game/EncounterStepEngine.cs",
+    "src/BazaarServer/Arena/ArenaDuelService.cs",
+)
+
+ZERO_SHELL_REQUIRED_ART_KEY_SLOTS: tuple[tuple[str, str], ...] = (
+    ("Item", "Small"),
+    ("Item", "Medium"),
+    ("Item", "Large"),
+    ("Skill", "*"),
+    ("EncounterStep", "*"),
+    ("EventEncounter", "*"),
+    ("CombatEncounter", "*"),
+    ("PedestalEncounter", "*"),
+)
+
+
+def _strip_c_style_comments(src: str) -> str:
+    no_block = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    return "\n".join(ln.split("//", 1)[0] for ln in no_block.splitlines())
+
+
+def _find_json_keys_recursive(node: Any, target_lower: str, trail: str = "$") -> list[tuple[str, Any]]:
+    hits: list[tuple[str, Any]] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            sub_trail = f"{trail}.{k}"
+            if isinstance(k, str) and k.lower() == target_lower:
+                hits.append((sub_trail, v))
+            hits.extend(_find_json_keys_recursive(v, target_lower, sub_trail))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            hits.extend(_find_json_keys_recursive(item, target_lower, f"{trail}[{idx}]"))
+    return hits
+
+
+def run_zero_shell_architecture_gate(
+    repo_root: pathlib.Path,
+    android_repo: pathlib.Path,
+) -> tuple[list[str], list[str]]:
+    """
+    ZeroShellArchitectureGate（底层「永不借壳」永久机械化硬门禁）：
+      ① 扫描 mods/**/*.json、TestFixtures/mods/**/*.json 与 .agents/skills/bazaar-mod-creator/examples/*.json，硬拦任何 baseVisualTemplateId；
+      ② 扫描双仓核心源码（src/** 非测试代码 + android native-hook/**），硬拦 11 个已废除借壳符号回流及 4 处核心文件中的 5e17cfc3 通用兜底；
+      ③ 验证 StandaloneCardIdentity.cs 的 CleanArtKeyRegistry 8 组纯净 ArtKey 与 FarmFreshIngredientsSafeArtKey 100% 命中 GameData.db + valid_card_ids.json 合法原版卡（0 死资产）。
+    """
+    checks_passed: list[str] = []
+    violations: list[str] = []
+
+    # 严检 ①：内置/示例 Mod 与 Skill 示例 JSON 零 baseVisualTemplateId
+    mod_json_roots = [
+        repo_root / "mods",
+        repo_root / "src" / "BazaarCore.Tests" / "TestFixtures" / "mods",
+        repo_root / ".agents" / "skills" / "bazaar-mod-creator" / "examples",
+    ]
+    json_checked = 0
+    json_errs: list[str] = []
+    for root_dir in mod_json_roots:
+        if not root_dir.is_dir():
+            continue
+        for jf in sorted(root_dir.rglob("*.json")):
+            if not jf.is_file():
+                continue
+            json_checked += 1
+            rel = jf.relative_to(repo_root).as_posix()
+            raw = jf.read_text(encoding="utf-8-sig", errors="replace")
+            try:
+                parsed = json.loads(raw)
+                hits = _find_json_keys_recursive(parsed, "basevisualtemplateid")
+                for trail, val in hits:
+                    json_errs.append(
+                        f"[ZeroShell ModJson] {rel} ({trail}={val!r}): 禁止包含已废弃的借壳字段 baseVisualTemplateId"
+                    )
+            except Exception:
+                if re.search(r'"baseVisualTemplateId"\s*:', raw, re.IGNORECASE):
+                    json_errs.append(
+                        f"[ZeroShell ModJson] {rel}: 禁止包含已废弃的借壳字段 baseVisualTemplateId"
+                    )
+    if json_errs:
+        violations.extend(json_errs)
+    else:
+        checks_passed.append(f"ZeroShell 严检 ① 通过：已扫 {json_checked} 份内置/示例 Mod 与 Skill 示例 JSON，0 处 baseVisualTemplateId")
+
+    # 严检 ②：双仓核心源码黑名单借壳符号与通用 5e17cfc3 兜底回流硬拦
+    sym_regex = re.compile(r"\b(?:" + "|".join(re.escape(s) for s in ZERO_SHELL_BANNED_SYMBOLS) + r")\b")
+    src_errs: list[str] = []
+    scan_roots: list[tuple[pathlib.Path, pathlib.Path, tuple[str, ...]]] = [
+        (repo_root / "src", repo_root, (".cs", ".js", ".html")),
+    ]
+    if android_repo.is_dir() and (android_repo / "native-hook").is_dir():
+        scan_roots.append((android_repo / "native-hook", android_repo, (".cpp", ".hpp", ".h", ".cc")))
+
+    src_scanned = 0
+    for scan_dir, base_root, exts in scan_roots:
+        if not scan_dir.is_dir():
+            continue
+        for fp in sorted(scan_dir.rglob("*")):
+            if not fp.is_file() or fp.suffix.lower() not in exts:
+                continue
+            if any(part in ("bin", "obj", "BazaarCore.Tests", "TestFixtures") for part in fp.parts):
+                continue
+            src_scanned += 1
+            rel = fp.relative_to(base_root).as_posix()
+            clean = _strip_c_style_comments(fp.read_text(encoding="utf-8", errors="ignore"))
+            for m in sym_regex.finditer(clean):
+                line_no = clean.count("\n", 0, m.start()) + 1
+                prefix = "Android " if base_root == android_repo else ""
+                src_errs.append(
+                    f"[ZeroShell BannedSymbol] {prefix}{rel}:{line_no}: 检测到已废除借壳符号回流 `{m.group(0)}`"
+                )
+
+    for rel_fb in ZERO_SHELL_FALLBACK_GUID_FILES:
+        fp = repo_root / rel_fb
+        if not fp.is_file():
+            continue
+        clean = _strip_c_style_comments(fp.read_text(encoding="utf-8", errors="ignore"))
+        for m in re.finditer(re.escape(ZERO_SHELL_FALLBACK_GUID), clean, re.IGNORECASE):
+            line_no = clean.count("\n", 0, m.start()) + 1
+            src_errs.append(
+                f"[ZeroShell FallbackGuid] {rel_fb}:{line_no}: 禁止重新引入通用兜底借壳 GUID {ZERO_SHELL_FALLBACK_GUID}"
+            )
+
+    if src_errs:
+        violations.extend(src_errs)
+    else:
+        checks_passed.append(
+            f"ZeroShell 严检 ② 通过：已扫双仓 {src_scanned} 份核心源码，0 处废除借壳黑名单符号回流，0 处 5e17cfc3 通用兜底"
+        )
+
+    # 严检 ③：StandaloneCardIdentity.cs 的 CleanArtKeyRegistry 8 组纯净 ArtKey 100% 命中 GameData.db + valid_card_ids.json
+    art_errs: list[str] = []
+    p_sci = repo_root / "src" / "BazaarCore" / "Models" / "StandaloneCardIdentity.cs"
+    p_overlay = repo_root / "src" / "BazaarServer" / "Data" / "DynamicGameDataOverlayBuilder.cs"
+    if not p_sci.is_file():
+        art_errs.append("[ZeroShell Identity] 缺少零借壳唯一身份内核 src/BazaarCore/Models/StandaloneCardIdentity.cs")
+    if not p_overlay.is_file():
+        art_errs.append("[ZeroShell Overlay] 缺少服务端动态库合成器 src/BazaarServer/Data/DynamicGameDataOverlayBuilder.cs")
+
+    parsed_registry: dict[tuple[str, str], str] = {}
+    farm_fresh_art_key: str | None = None
+    if p_sci.is_file():
+        sci_clean = _strip_c_style_comments(p_sci.read_text(encoding="utf-8", errors="ignore"))
+        if "CleanArtKeyRegistry" not in sci_clean:
+            art_errs.append("[ZeroShell ArtKey] StandaloneCardIdentity.cs 缺少 CleanArtKeyRegistry 声明")
+        for m in re.finditer(
+            r'\(\s*"(Item|Skill|EncounterStep|EventEncounter|CombatEncounter|PedestalEncounter)"\s*,\s*"(Small|Medium|Large|\*)"\s*\)[^"\n;]{0,30}"([^"]+)"',
+            sci_clean,
+        ):
+            parsed_registry[(m.group(1), m.group(2))] = m.group(3)
+        m_ff = re.search(r'FarmFreshIngredientsSafeArtKey\s*=\s*"([^"]+)"', sci_clean)
+        if m_ff:
+            farm_fresh_art_key = m_ff.group(1)
+
+        missing_slots = [slot for slot in ZERO_SHELL_REQUIRED_ART_KEY_SLOTS if slot not in parsed_registry]
+        if missing_slots:
+            art_errs.append(
+                "[ZeroShell ArtKey] CleanArtKeyRegistry 缺少必需槽位: "
+                + ", ".join(f"({t}, {s})" for t, s in missing_slots)
+            )
+
+        db_path = repo_root / "dist" / "data" / "GameData.db"
+        wl_path = repo_root / "dist" / "data" / "valid_card_ids.json"
+        if db_path.is_file() and wl_path.is_file() and parsed_registry:
+            try:
+                wl_raw = json.loads(wl_path.read_text(encoding="utf-8"))
+                valid_ids = {
+                    str(x).strip().lower()
+                    for x in (wl_raw if isinstance(wl_raw, list) else wl_raw.get("valid_ids", []))
+                    if isinstance(x, str) and x.strip()
+                }
+                valid_cards: list[tuple[str, str, str]] = []
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    for cid, blob in conn.execute("SELECT Id, Data FROM cards"):
+                        cid_l = str(cid).strip().lower()
+                        if cid_l not in valid_ids:
+                            continue
+                        obj = json.loads(blob.decode("utf-8") if isinstance(blob, (bytes, bytearray)) else str(blob))
+                        ak = str(obj.get("ArtKey") or "").strip()
+                        if ak:
+                            valid_cards.append((str(obj.get("Type") or ""), str(obj.get("Size") or ""), ak))
+                finally:
+                    conn.close()
+
+                for (ctype, csize), art_key in sorted(parsed_registry.items()):
+                    matched = any(
+                        t == ctype and (csize == "*" or s == csize) and ak == art_key
+                        for t, s, ak in valid_cards
+                    )
+                    if not matched:
+                        art_errs.append(
+                            f"[ZeroShell ArtKey] CleanArtKeyRegistry[({ctype}, {csize})]='{art_key}' 未在 GameData.db + valid_card_ids.json 命中合法原版卡"
+                        )
+                if farm_fresh_art_key:
+                    ff_ok = any(ak == farm_fresh_art_key for _, _, ak in valid_cards)
+                    if not ff_ok:
+                        art_errs.append(
+                            f"[ZeroShell ArtKey] FarmFreshIngredientsSafeArtKey='{farm_fresh_art_key}' 未在 GameData.db + valid_card_ids.json 命中合法原版卡"
+                        )
+            except Exception as ex:
+                art_errs.append(f"[ZeroShell ArtKey] 校验 GameData.db + valid_card_ids.json 失败: {ex}")
+        elif not db_path.is_file() or not wl_path.is_file():
+            art_errs.append("[ZeroShell ArtKey] 缺少 dist/data/GameData.db 或 dist/data/valid_card_ids.json，无法验证 8 组纯净 ArtKey")
+
+    if art_errs:
+        violations.extend(art_errs)
+    else:
+        checks_passed.append(
+            f"ZeroShell 严检 ③ 通过：CleanArtKeyRegistry 全部 {len(parsed_registry)}/8 组纯净 ArtKey（及 4101c951 原位 ArtKey）100% 命中 GameData.db + valid_card_ids.json 合法原版卡"
+        )
+
+    return checks_passed, violations
+
+
 def run_stage5_architecture_audit(
     repo_root: pathlib.Path,
     launcher_dir: pathlib.Path,
@@ -1635,13 +1866,13 @@ def run_stage5_architecture_audit(
     # 3c. 跨端契约对账（系统海克斯常量 / 三层模式目录与安卓控制台 / 内置样例 Mod 白名单与覆盖印记）
     cross_boundary_errs: list[str] = []
 
-    # (1) 系统内置海克斯常量三端一致（防止 v16.5 PC 写死 "system.hextech" 漏匹 "sys_hextech" 导致海克斯隐身）
+    # (1) 系统内置海克斯常量三端一致 + 零借壳动态 GameData 热刷新双端锚点
     pc_mod_sync = _strip_line_comments(launcher_dir / "Core" / "ModContentSyncClient.cs")
     pc_data_l10n = _strip_line_comments(launcher_dir / "Modules" / "VanillaRuntimeHotpathPatches.DataAndL10n.cs")
     if '"sys_hextech"' not in pc_mod_sync or "IsSystemBuiltinModId(" not in pc_mod_sync:
         cross_boundary_errs.append("[CrossBoundary] PC ModContentSyncClient.cs 缺少权威 sys_hextech 系统内置判断（IsSystemBuiltinModId）")
-    if "IsRfc4122UuidV5(" not in pc_data_l10n:
-        cross_boundary_errs.append("[CrossBoundary] PC Modules/VanillaRuntimeHotpathPatches.DataAndL10n.cs 缺少 IsRfc4122UuidV5 虚拟海克斯兜底")
+    if "TryTriggerStaticDataRefreshAsync(" not in pc_data_l10n or ".gamedata_extracted.meta" not in pc_data_l10n:
+        cross_boundary_errs.append("[CrossBoundary] PC Modules/VanillaRuntimeHotpathPatches.DataAndL10n.cs 缺少零借壳热刷新（TryTriggerStaticDataRefreshAsync / .gamedata_extracted.meta）契约")
 
     # (2) 模式目录真源与双端 UI 三层结构对齐（防止安卓控制台停留在老 "7 大玩法模式" 或漏掉四大新模式）
     mode_catalog_path = repo_root / "src" / "BazaarCore" / "Models" / "GameModeCatalog.cs"
@@ -1659,8 +1890,11 @@ def run_stage5_architecture_audit(
             if "7大玩法模式" in console_src or "7 大玩法模式" in console_src:
                 cross_boundary_errs.append("[CrossBoundary Android] assets/bazaar_console.html 仍残留过期文案「7大玩法模式」")
         an_bridge_path = android_repo / "native-hook" / "bazaar_mod_bridge.cpp"
-        if an_bridge_path.is_file() and "IsRfc4122UuidV5(" not in _strip_line_comments(an_bridge_path):
-            cross_boundary_errs.append("[CrossBoundary Android] bazaar_mod_bridge.cpp 缺少 IsRfc4122UuidV5 虚拟海克斯兜底")
+        an_sync_java = android_repo / "launcher-java" / "com" / "bazaar" / "selfhosted" / "BazaarModSyncBridge.java"
+        if an_bridge_path.is_file() and "TriggerStaticDataRefreshIfNeeded" not in _strip_line_comments(an_bridge_path):
+            cross_boundary_errs.append("[CrossBoundary Android] bazaar_mod_bridge.cpp 缺少零借壳动态 GameData 热刷新锚点（TriggerStaticDataRefreshIfNeeded）")
+        if an_sync_java.is_file() and "observeGameDataEtag" not in an_sync_java.read_text(encoding="utf-8", errors="ignore"):
+            cross_boundary_errs.append("[CrossBoundary Android] BazaarModSyncBridge.java 缺少 X-GameData-ETag 热刷新观测入口（observeGameDataEtag）")
 
         # (3) 已入库官方内置 Mod vs 安卓打包白名单 sample_names & 覆盖释放印记核对
         an_build_py = android_repo / "scripts" / "build_companion_runtime.py"
@@ -1696,7 +1930,12 @@ def run_stage5_architecture_audit(
     if cross_boundary_errs:
         violations.extend(cross_boundary_errs)
     else:
-        checks_passed.append("CrossBoundary 跨端契约对账完好（sys_hextech / 三层模式目录 / 安卓内置 Mod 白名单与覆盖印记）")
+        checks_passed.append("CrossBoundary 跨端契约对账完好（sys_hextech / 零借壳热刷新 / 三层模式目录 / 安卓内置 Mod 白名单与覆盖印记）")
+
+    # 3d. ZeroShellArchitectureGate：底层「永不借壳（Zero-Shell）」永久机械化硬门禁
+    zs_passed, zs_violations = run_zero_shell_architecture_gate(repo_root, android_repo)
+    checks_passed.extend(zs_passed)
+    violations.extend(zs_violations)
 
     # 4. Android 原生 Hook 契约 + Mono.Cecil 符号存活核验
     android_scan = scan_android_hooks_and_contracts(android_repo)

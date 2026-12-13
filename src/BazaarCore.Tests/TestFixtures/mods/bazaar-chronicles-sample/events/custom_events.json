@@ -6,9 +6,9 @@
     {
       "eventId": "bazaar-chronicles-sample:event_smuggler_vessel",
       "eventType": "EventEncounter",
-      "baseVisualTemplateId": "11287697-dd45-4edc-9539-780a26001043",
-      "baseVisualNote": "载体：The Docks (EventEncounter, valid_card_ids.json 白名单校验通过)",
-      "heroes": ["Common"],
+      "heroes": [
+        "Common"
+      ],
       "minDay": 3,
       "maxDay": 10,
       "weight": 8.0,
@@ -20,8 +20,6 @@
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Silver",
-          "baseVisualTemplateId": "0659ca31-9f4d-412e-84b2-d535b502afa6",
-          "baseVisualNote": "载体：Play it Some Music (EncounterStep, valid_card_ids.json 白名单校验通过)",
           "titleZh": "支付入场费登船验货",
           "descZh": "花费 6 金币进入黑市船舱密室，进一步选择走私奇物、强化改装或截留账本。",
           "attributes": {
@@ -33,6 +31,9 @@
               "id": "bazaar-chronicles-sample:event_smuggler_vault",
               "weight": 1.0
             }
+          ],
+          "heroes": [
+            "Common"
           ]
         },
         {
@@ -40,8 +41,6 @@
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Silver",
-          "baseVisualTemplateId": "0d275fc2-b4de-42d6-a0c4-ba7c76c950b2",
-          "baseVisualNote": "载体：Sell the Rights (Dabora) (EncounterStep, valid_card_ids.json 白名单校验通过)",
           "titleZh": "码头快速倒卖",
           "descZh": "不涉深水，仅在甲板交换情报与零件：获得 4 金币、1 点经验值，并使你最左侧物品获得 +10 伤害。",
           "attributes": {
@@ -60,35 +59,55 @@
                     "$type": "TActionPlayerModifyAttribute",
                     "attributeType": "Gold",
                     "operation": "Add",
-                    "value": { "$type": "TFixedValue", "value": 4.0 },
-                    "target": { "$type": "TTargetPlayerAbsolute", "targetMode": "Player" }
+                    "value": {
+                      "$type": "TFixedValue",
+                      "value": 4.0
+                    },
+                    "target": {
+                      "$type": "TTargetPlayerAbsolute",
+                      "targetMode": "Player"
+                    }
                   },
                   {
                     "$type": "TActionPlayerModifyAttribute",
                     "attributeType": "Experience",
                     "operation": "Add",
-                    "value": { "$type": "TFixedValue", "value": 1.0 },
-                    "target": { "$type": "TTargetPlayerAbsolute", "targetMode": "Player" }
+                    "value": {
+                      "$type": "TFixedValue",
+                      "value": 1.0
+                    },
+                    "target": {
+                      "$type": "TTargetPlayerAbsolute",
+                      "targetMode": "Player"
+                    }
                   },
                   {
                     "$type": "TActionCardModifyAttribute",
                     "attributeType": "DamageAmount",
                     "operation": "Add",
-                    "value": { "$type": "TFixedValue", "value": 10.0 },
-                    "target": { "$type": "TTargetCardXMost", "targetSection": "SelfHand", "targetMode": "LeftMostCard" }
+                    "value": {
+                      "$type": "TFixedValue",
+                      "value": 10.0
+                    },
+                    "target": {
+                      "$type": "TTargetCardXMost",
+                      "targetSection": "SelfHand",
+                      "targetMode": "LeftMostCard"
+                    }
                   }
                 ]
               }
             }
-          }
+          },
+          "heroes": [
+            "Common"
+          ]
         },
         {
           "customId": "bazaar-chronicles-sample:step_tip_off_guards",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Silver",
-          "baseVisualTemplateId": "01982309-095f-4d37-b550-634ab6d983f0",
-          "baseVisualNote": "载体：Return It (EncounterStep, valid_card_ids.json 白名单校验通过)",
           "titleZh": "向港务局密报",
           "descZh": "将走私船坐标通报星港守卫：恢复 2 点声望，并免费习得 1 项星港专属技能。",
           "attributes": {
@@ -107,15 +126,27 @@
                     "$type": "TActionPlayerModifyAttribute",
                     "attributeType": "Prestige",
                     "operation": "Add",
-                    "value": { "$type": "TFixedValue", "value": 2.0 },
-                    "target": { "$type": "TTargetPlayerAbsolute", "targetMode": "Player" }
+                    "value": {
+                      "$type": "TFixedValue",
+                      "value": 2.0
+                    },
+                    "target": {
+                      "$type": "TTargetPlayerAbsolute",
+                      "targetMode": "Player"
+                    }
                   },
                   {
                     "$type": "TActionGameSpawnCards",
-                    "target": { "$type": "TTargetPlayerAbsolute", "targetMode": "Player" },
+                    "target": {
+                      "$type": "TTargetPlayerAbsolute",
+                      "targetMode": "Player"
+                    },
                     "spawnContext": {
                       "$type": "TSpawnContextQuery",
-                      "limit": { "$type": "TFixedValue", "value": 1.0 },
+                      "limit": {
+                        "$type": "TFixedValue",
+                        "value": 1.0
+                      },
                       "groups": [
                         {
                           "$type": "TSpawnGroup",
@@ -135,16 +166,20 @@
                 ]
               }
             }
-          }
+          },
+          "heroes": [
+            "Common"
+          ]
         }
-      ]
+      ],
+      "startingTier": "Silver"
     },
     {
       "eventId": "bazaar-chronicles-sample:event_smuggler_vault",
       "eventType": "EventEncounter",
-      "baseVisualTemplateId": "04ac552f-c292-455e-bf5f-438119dfa196",
-      "baseVisualNote": "载体：Apothecary (EventEncounter, valid_card_ids.json 白名单校验通过)",
-      "heroes": ["Common"],
+      "heroes": [
+        "Common"
+      ],
       "minDay": 99,
       "maxDay": 99,
       "weight": 0.0,
@@ -156,8 +191,6 @@
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Gold",
-          "baseVisualTemplateId": "0c71aef1-c049-483a-b9a0-19c5005b4fc7",
-          "baseVisualNote": "载体：Inspired by Karnok (EncounterStep, valid_card_ids.json 白名单校验通过)",
           "titleZh": "提走星港奇物箱",
           "descZh": "从本扩展包 4 件星港专属自定义奇物中随机获取 1 件收入囊中。",
           "attributes": {
@@ -171,10 +204,16 @@
               },
               "action": {
                 "$type": "TActionGameSpawnCards",
-                "target": { "$type": "TTargetPlayerAbsolute", "targetMode": "Player" },
+                "target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "targetMode": "Player"
+                },
                 "spawnContext": {
                   "$type": "TSpawnContextQuery",
-                  "limit": { "$type": "TFixedValue", "value": 1.0 },
+                  "limit": {
+                    "$type": "TFixedValue",
+                    "value": 1.0
+                  },
                   "groups": [
                     {
                       "$type": "TSpawnGroup",
@@ -194,15 +233,16 @@
                 }
               }
             }
-          }
+          },
+          "heroes": [
+            "Common"
+          ]
         },
         {
           "customId": "bazaar-chronicles-sample:step_overclock_weapon",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Gold",
-          "baseVisualTemplateId": "05a904b2-056f-4de5-be12-5274de680ad1",
-          "baseVisualNote": "载体：Help the Fishermen (EncounterStep, valid_card_ids.json 白名单校验通过)",
           "titleZh": "黑市走私超频改装",
           "descZh": "升级你手牌最左侧的物品 1 个品阶，立即强化核心战斗力。",
           "attributes": {
@@ -223,15 +263,16 @@
                 }
               }
             }
-          }
+          },
+          "heroes": [
+            "Common"
+          ]
         },
         {
           "customId": "bazaar-chronicles-sample:step_take_manifest_gold",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Gold",
-          "baseVisualTemplateId": "0b9d5868-5ea5-4507-8faf-1654dda11c08",
-          "baseVisualNote": "载体：Watch Your Step! (EncounterStep, valid_card_ids.json 白名单校验通过)",
           "titleZh": "截留走私账本与金砖",
           "descZh": "立刻获取 14 金币，并使你的每日收入永久提高 +2。",
           "attributes": {
@@ -250,22 +291,38 @@
                     "$type": "TActionPlayerModifyAttribute",
                     "attributeType": "Gold",
                     "operation": "Add",
-                    "value": { "$type": "TFixedValue", "value": 14.0 },
-                    "target": { "$type": "TTargetPlayerAbsolute", "targetMode": "Player" }
+                    "value": {
+                      "$type": "TFixedValue",
+                      "value": 14.0
+                    },
+                    "target": {
+                      "$type": "TTargetPlayerAbsolute",
+                      "targetMode": "Player"
+                    }
                   },
                   {
                     "$type": "TActionPlayerModifyAttribute",
                     "attributeType": "Income",
                     "operation": "Add",
-                    "value": { "$type": "TFixedValue", "value": 2.0 },
-                    "target": { "$type": "TTargetPlayerAbsolute", "targetMode": "Player" }
+                    "value": {
+                      "$type": "TFixedValue",
+                      "value": 2.0
+                    },
+                    "target": {
+                      "$type": "TTargetPlayerAbsolute",
+                      "targetMode": "Player"
+                    }
                   }
                 ]
               }
             }
-          }
+          },
+          "heroes": [
+            "Common"
+          ]
         }
-      ]
+      ],
+      "startingTier": "Gold"
     }
   ]
 }

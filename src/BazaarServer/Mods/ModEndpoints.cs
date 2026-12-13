@@ -1,9 +1,11 @@
+using BazaarCore.Models;
 using BazaarCore.Mods;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using BazaarServer.Accounts;
+using BazaarServer.Data;
 using BazaarServer.Endpoints;
 using BazaarServer.Game;
 using BazaarServer.Tournament;
@@ -36,11 +38,21 @@ public static class ModEndpoints
         public bool? Enabled { get; set; }
     }
 
+    private static string? AttachGameDataEtagHeader(HttpContext ctx)
+    {
+        var overlayBuilder = ctx.RequestServices.GetService<DynamicGameDataOverlayBuilder>();
+        string etag = overlayBuilder?.CurrentEtag ?? string.Empty;
+        if (!string.IsNullOrEmpty(etag))
+            ctx.Response.Headers["X-GameData-ETag"] = etag;
+        return string.IsNullOrEmpty(etag) ? null : etag;
+    }
+
     public static void Map(WebApplication app)
     {
-        // 1. 全量 Mod 清单与视觉绑定总表（支持 ETag 协商缓存）
+        // 1. 全量 Mod 清单与视觉绑定总表（支持 ETag 协商缓存，统一附 X-GameData-ETag 供双端提前热刷 GameData.db.zip）
         app.MapGet("/api/mods/manifest", (HttpContext ctx, ServerModHost modHost) =>
         {
+            string? gameDataEtag = AttachGameDataEtagHeader(ctx);
             var clientManifest = modHost.Registry.BuildClientManifestDto();
             string etag = $"\"{clientManifest.ManifestHash}\"";
             if (IsNotModified(ctx.Request, etag))
@@ -57,11 +69,13 @@ public static class ModEndpoints
             {
                 foreach (var c in pkg.Cards)
                 {
+                    string standaloneId = StandaloneCardIdentity.ResolveWireGuidString(c.CustomId);
                     customCards.Add(new
                     {
                         modId = pkg.Manifest.Id,
                         customId = c.CustomId,
-                        baseVisualTemplateId = c.BaseVisualTemplateId,
+                        standaloneTemplateId = standaloneId,
+                        baseVisualTemplateId = standaloneId,
                         type = c.Type,
                         size = c.Size,
                         startingTier = c.StartingTier,
@@ -74,11 +88,13 @@ public static class ModEndpoints
                 }
                 foreach (var e in pkg.Events)
                 {
+                    string standaloneId = StandaloneCardIdentity.ResolveWireGuidString(e.EventId);
                     customEvents.Add(new
                     {
                         modId = pkg.Manifest.Id,
                         customId = e.EventId,
-                        baseVisualTemplateId = e.BaseVisualTemplateId,
+                        standaloneTemplateId = standaloneId,
+                        baseVisualTemplateId = standaloneId,
                         titleZh = e.TitleZh,
                         descZh = e.DescZh,
                         heroes = e.Heroes,
@@ -113,6 +129,7 @@ public static class ModEndpoints
                 generatedAtUtc = clientManifest.GeneratedAtUtc,
                 modSetHash = modHost.ModSetHash,
                 manifestHash = clientManifest.ManifestHash,
+                gameDataEtag,
                 localizationHash = clientManifest.LocalizationHash,
                 visualCatalogHash = clientManifest.VisualCatalogHash,
                 forcesGhostPoolIsolation = modHost.ForcesGhostPoolIsolation,
@@ -137,8 +154,9 @@ public static class ModEndpoints
         });
 
         // 2. 单个 Mod 详情包（元数据 + 本地化 + 自定义内容与视觉映射）
-        app.MapGet("/api/mods/bundle/{modId}", (string modId, ServerModHost modHost) =>
+        app.MapGet("/api/mods/bundle/{modId}", (HttpContext ctx, string modId, ServerModHost modHost) =>
         {
+            string? gameDataEtag = AttachGameDataEtagHeader(ctx);
             var pkg = modHost.FindDiscoveredPackage(modId);
             if (pkg == null)
             {
@@ -159,31 +177,42 @@ public static class ModEndpoints
                 enabled,
                 loaded,
                 packageHash = pkg.PackageHash,
+                gameDataEtag,
                 isVisualOnly = pkg.IsVisualOnly,
                 manifest = pkg.Manifest,
                 heroPortraits = pkg.HeroPortraits,
                 localization = pkg.LocalizationOverlay,
                 visualBindings = pkg.VisualBindingsByCustomId,
-                cards = pkg.Cards.Select(c => new
+                cards = pkg.Cards.Select(c =>
                 {
-                    c.CustomId,
-                    c.BaseVisualTemplateId,
-                    c.Type,
-                    c.Size,
-                    c.StartingTier,
-                    c.Heroes,
-                    c.Tags,
-                    c.TitleZh,
-                    c.DescZh,
-                    c.CustomArtFile,
+                    string standaloneId = StandaloneCardIdentity.ResolveWireGuidString(c.CustomId);
+                    return new
+                    {
+                        c.CustomId,
+                        standaloneTemplateId = standaloneId,
+                        baseVisualTemplateId = standaloneId,
+                        c.Type,
+                        c.Size,
+                        c.StartingTier,
+                        c.Heroes,
+                        c.Tags,
+                        c.TitleZh,
+                        c.DescZh,
+                        c.CustomArtFile,
+                    };
                 }).ToList(),
-                events = pkg.Events.Select(e => new
+                events = pkg.Events.Select(e =>
                 {
-                    customId = e.EventId,
-                    e.BaseVisualTemplateId,
-                    e.TitleZh,
-                    e.DescZh,
-                    e.Heroes,
+                    string standaloneId = StandaloneCardIdentity.ResolveWireGuidString(e.EventId);
+                    return new
+                    {
+                        customId = e.EventId,
+                        standaloneTemplateId = standaloneId,
+                        baseVisualTemplateId = standaloneId,
+                        e.TitleZh,
+                        e.DescZh,
+                        e.Heroes,
+                    };
                 }).ToList(),
                 modes = pkg.Modes,
                 customMechanicCount = pkg.Mechanics.Count,
@@ -259,6 +288,7 @@ public static class ModEndpoints
             }
 
             var report = modHost.Reload();
+            string? gameDataEtag = AttachGameDataEtagHeader(ctx);
             return Results.Json(new
             {
                 ok = report.Succeeded,
@@ -266,6 +296,7 @@ public static class ModEndpoints
                     ? $"已热重载 {report.LoadedModIdsInOrder.Count} 个 Mod（自定义卡 {report.TotalCustomCards} 张，资产 {report.TotalAssets} 个）"
                     : $"热重载完成但存在校验告警（已加载 {report.LoadedModIdsInOrder.Count} 个，拒绝 {report.RejectedModIds.Count} 个）",
                 modSetHash = report.ModSetHash,
+                gameDataEtag,
                 report,
                 mods = modHost.GetAllModStatuses(),
             }, JsonOpts);
@@ -310,6 +341,7 @@ public static class ModEndpoints
                 }, JsonOpts, statusCode: StatusCodes.Status404NotFound);
             }
 
+            string? gameDataEtag = AttachGameDataEtagHeader(ctx);
             return Results.Json(new
             {
                 ok = true,
@@ -317,6 +349,7 @@ public static class ModEndpoints
                 enabled,
                 messageZh = enabled ? $"已启用 Mod「{modId}」并完成热重载" : $"已禁用 Mod「{modId}」并完成热重载",
                 modSetHash = report.ModSetHash,
+                gameDataEtag,
                 report,
             }, JsonOpts);
         });
@@ -482,6 +515,7 @@ public static class ModEndpoints
 
         // Wave 4A #8：为 /api/mods/active-bindings 生成基于 RunId + VisualBindingsRevision + EffectiveModSetHash 的稳定 ETag，
         // 命中 If-None-Match 时直接 304 Not Modified 早退，避免高频轮询重复构建绑定表与目录。
+        string? gameDataEtag = AttachGameDataEtagHeader(ctx);
         string etag = ComputeActiveBindingsEtag(run?.RunId, revision, resolvedModHash);
         ctx.Response.Headers["X-Visual-Bindings-Rev"] = revision.ToString();
         ctx.Response.Headers["X-Mod-Set-Hash"] = resolvedModHash;
@@ -514,6 +548,7 @@ public static class ModEndpoints
             runId = run?.RunId,
             revision,
             modSetHash = resolvedModHash,
+            gameDataEtag,
             bindingCount = bindings.Count,
             bindings,
             templateCatalog,

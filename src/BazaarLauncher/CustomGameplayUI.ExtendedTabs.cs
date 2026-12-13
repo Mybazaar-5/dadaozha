@@ -985,7 +985,7 @@ internal sealed partial class CustomGameplayUI
     {
         _socialTabRoot = _ui.CreateVerticalGroup("SocialTabRoot", parent, spacing: 10f);
 
-        // 0. 紧凑全局指引与一键故障上报条（对齐三层心智，保留「一键上报云端」架构契约入口）
+        // 0. 紧凑全局指引条（保持社交页纯净；一键上报云端与导出诊断已常驻 F8 最顶栏）
         var guideCard = _ui.CreateCard("SocialGuideAndSupportCard", _socialTabRoot.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 8, spacing: 6f);
         var guideRow = _ui.CreateHorizontalRow("GuideRow", guideCard.transform, spacing: 8f);
         var guideTxt = _ui.CreateText("GuideText", guideRow.transform,
@@ -997,16 +997,6 @@ internal sealed partial class CustomGameplayUI
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColGold,
             OpenNativeGameSettings, NativeUguiFactory.ColGoldDim, FontStyles.Bold, padH: 8, padV: 2);
         NativeUguiFactory.SetLayout(btnOpenSettings.Root, minW: 102f, prefW: 110f, minH: 28f);
-
-        var btnUploadDiag = _ui.CreateButton("BtnUploadDiag", guideRow.transform, "一键上报云端", 12f,
-            new Color(0.11f, 0.42f, 0.30f, 1f), new Color(0.16f, 0.54f, 0.39f, 1f), Color.white,
-            UploadDiagnosticReportToServer, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, padH: 8, padV: 2);
-        NativeUguiFactory.SetLayout(btnUploadDiag.Root, minW: 108f, prefW: 116f, minH: 28f);
-
-        var btnExportDiag = _ui.CreateButton("BtnExportDiag", guideRow.transform, "导出诊断包", 12f,
-            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream,
-            ExportDiagnosticReportToDisk, NativeUguiFactory.ColGoldDim, padH: 8, padV: 2);
-        NativeUguiFactory.SetLayout(btnExportDiag.Root, minW: 92f, prefW: 98f, minH: 28f);
 
         // 1. 公开房 / 密码房快速创建与加入
         var roomCard = _ui.CreateCard("SocialRoomsCard", _socialTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 8f);

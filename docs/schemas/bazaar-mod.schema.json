@@ -3391,8 +3391,14 @@
         "modId": {
           "type": "string"
         },
+        "standaloneTemplateId": {
+          "type": "string",
+          "description": "零借壳原生独立 RFC 4122 UUIDv5（自定义卡唯一身份，客户端直连动态 GameData.db）。"
+        },
         "baseVisualTemplateId": {
-          "type": "string"
+          "type": "string",
+          "deprecated": true,
+          "description": "已废弃向后兼容字段（自定义卡由引擎自动回填为自身的 standaloneTemplateId，严禁再指向原版壳 GUID）。"
         },
         "cardType": {
           "type": "string"
@@ -3600,7 +3606,6 @@
       "type": "object",
       "required": [
         "customId",
-        "baseVisualTemplateId",
         "type",
         "size",
         "startingTier"
@@ -3624,7 +3629,12 @@
           "$ref": "#/$defs/NamespacedIdString"
         },
         "baseVisualTemplateId": {
-          "$ref": "#/$defs/GuidString"
+          "type": [
+            "string",
+            "null"
+          ],
+          "deprecated": true,
+          "description": "已废弃（零借壳架构下引擎 100% 忽略该字段，自动按 customId 派生独立 UUIDv5，新卡请勿填写）。"
         },
         "type": {
           "$ref": "#/$defs/CardTypeEnum"
@@ -4611,7 +4621,6 @@
       "required": [
         "eventId",
         "eventType",
-        "baseVisualTemplateId",
         "titleZh"
       ],
       "not": {
@@ -4650,7 +4659,12 @@
           "description": "兼容别名，等价写入 eventType。"
         },
         "baseVisualTemplateId": {
-          "$ref": "#/$defs/GuidString"
+          "type": [
+            "string",
+            "null"
+          ],
+          "deprecated": true,
+          "description": "已废弃（零借壳架构下引擎 100% 忽略该字段，自动按 eventId 派生独立 UUIDv5，新事件请勿填写）。"
         },
         "titleZh": {
           "type": "string",

@@ -749,6 +749,14 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         return null;
     }
 
+    private static bool IsStandaloneCustomCardOverride(CardTextOverride ov)
+        => ov != null
+           && !ov.IsPatchOverride
+           && (ModContentSyncClient.IsRfc4122UuidV5(ov.TemplateId)
+               || (!string.IsNullOrEmpty(ov.CustomCardId)
+                   && (string.IsNullOrEmpty(ov.TemplateId)
+                       || !string.Equals(ov.CustomCardId, ov.TemplateId, StringComparison.OrdinalIgnoreCase))));
+
     /// <summary>P0-27：全新借壳自定义卡未配置 PassiveTooltips 时，必须彻底清空原版借壳底座被动词条防止泄漏。</summary>
     internal static bool ShouldSuppressVanillaPassives(bool isCustomBorrowShell, string[] resolvedPassives)
     {
@@ -918,12 +926,14 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             else if (!string.IsNullOrEmpty(templateId) && !string.IsNullOrEmpty(c.TemplateId)
                 && string.Equals(templateId, c.TemplateId, StringComparison.OrdinalIgnoreCase))
             {
-                // 防借壳污染：当候选明确标注为借壳自定义卡（非原位 Patch 且 CustomCardId != TemplateId）时，
-                // 仅允许通过 InstanceId 或 CustomCardId 命中，绝不通过借壳 TemplateId 误命中原版卡
-                if (c.IsCustomBorrowShell
-                    && !c.IsPatchOverride
-                    && !string.IsNullOrEmpty(c.CustomCardId)
-                    && !string.Equals(c.CustomCardId, c.TemplateId, StringComparison.OrdinalIgnoreCase))
+                // 零借壳直连模板桶：所有 RFC 4122 UUIDv5 独立自定义卡与原位 Patch 均可按 TemplateId 直接命中；
+                // 对历史非 UUIDv5 底壳自定义卡（IsCustomBorrowShell 或 CustomCardId != TemplateId 且非原位 Patch）
+                // 严格按 InstanceId / CustomCardId 隔离，绝不通过共享原版 TemplateId 误命中原版卡。
+                if (!c.IsPatchOverride
+                    && !ModContentSyncClient.IsRfc4122UuidV5(c.TemplateId)
+                    && (c.IsCustomBorrowShell
+                        || (!string.IsNullOrEmpty(c.CustomCardId)
+                            && !string.Equals(c.CustomCardId, c.TemplateId, StringComparison.OrdinalIgnoreCase))))
                 {
                     continue;
                 }
@@ -947,7 +957,9 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         });
 
         var top = matched[0];
-        bool topIsBorrowShellNewCard = top.Score >= 20000
+        bool isStandaloneUuidV5Template = ModContentSyncClient.IsRfc4122UuidV5(templateId);
+        bool topIsBorrowShellNewCard = !isStandaloneUuidV5Template
+            && top.Score >= 20000
             && !top.Item.IsPatchOverride
             && (top.Item.IsCustomBorrowShell
                 || (!string.IsNullOrEmpty(top.Item.CustomCardId)
@@ -2142,7 +2154,8 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
 
             if (TryExtractCardMetadata(__instance, out var ov, out _))
             {
-                string title = PickLocalizedString(isZh, ov.Title, ov.TitleEn, ov.IsCustomBorrowShell);
+                bool fallbackZhInEn = ov.IsCustomBorrowShell || IsStandaloneCustomCardOverride(ov);
+                string title = PickLocalizedString(isZh, ov.Title, ov.TitleEn, fallbackZhInEn);
                 if (!string.IsNullOrWhiteSpace(title))
                 {
                     // 保留原版生成的 <style=Tiny> 或附魔富文本前缀（如 "剧毒\n"），仅替换标题正文段
@@ -2194,7 +2207,8 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         bool isZh = IsChineseLocale(locale);
 
         if (!TryExtractCardMetadata(tooltipData, out var ov, out var cardInst)) return false;
-        string desc = PickLocalizedString(isZh, ov.Description, ov.DescriptionEn, ov.IsCustomBorrowShell);
+        bool fallbackZhInEn = ov.IsCustomBorrowShell || IsStandaloneCustomCardOverride(ov);
+        string desc = PickLocalizedString(isZh, ov.Description, ov.DescriptionEn, fallbackZhInEn);
         if (string.IsNullOrWhiteSpace(desc)) return false;
 
         // D3-P1-11：描述渲染同样透传 ov 与 isUpgradePreview，使描述中的 {attr.*} 支持非枚举回退与升阶对比箭头
@@ -2254,18 +2268,39 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                     AppendExtraTooltipLines(ref __result, multiEnchExtraLines);
                 return;
             }
+            bool isStandaloneCustom = IsStandaloneCustomCardOverride(ov);
+            bool fallbackZhInEn = ov.IsCustomBorrowShell || isStandaloneCustom;
             string[] lines = null;
             if (string.Equals(tipKind, "Active", StringComparison.OrdinalIgnoreCase))
             {
-                lines = PickLocalizedLines(isZh, ov.ActiveTooltips, ov.ActiveTooltipsEn, ov.IsCustomBorrowShell);
+                lines = PickLocalizedLines(isZh, ov.ActiveTooltips, ov.ActiveTooltipsEn, fallbackZhInEn);
             }
             else if (isPassive)
             {
-                lines = PickLocalizedLines(isZh, ov.PassiveTooltips, ov.PassiveTooltipsEn, ov.IsCustomBorrowShell);
+                lines = PickLocalizedLines(isZh, ov.PassiveTooltips, ov.PassiveTooltipsEn, fallbackZhInEn);
+                if (lines == null || lines.Length == 0)
+                {
+                    // 对齐安卓 bazaar_mod_bridge.cpp:1920-1923 与原版 CardTooltipTypeHandler.cs:98-113：
+                    // Item/Skill 仅消费 Tooltips 而非 Description；若自定义卡仅填了 descZh/descEn 且未配主/被动词条，
+                    // 自动回退按行拆分 Description 渲染至被动区，杜绝「镜渊回响」等卡悬停正文空白。
+                    string[] activeFallbackCheck = PickLocalizedLines(isZh, ov.ActiveTooltips, ov.ActiveTooltipsEn, fallbackZhInEn);
+                    if (activeFallbackCheck == null || activeFallbackCheck.Length == 0)
+                    {
+                        string descFallback = PickLocalizedString(isZh, ov.Description, ov.DescriptionEn, fallbackZhInEn);
+                        if (!string.IsNullOrWhiteSpace(descFallback))
+                        {
+                            string[] descLines = descFallback.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                            if (descLines.Length > 0)
+                            {
+                                lines = descLines;
+                            }
+                        }
+                    }
+                }
             }
 
             string[] enchLinesToAppend = null;
-            var enchMap = PickLocalizedEnchantTooltips(isZh, ov.EnchantmentTooltips, ov.EnchantmentTooltipsEn, ov.IsCustomBorrowShell);
+            var enchMap = PickLocalizedEnchantTooltips(isZh, ov.EnchantmentTooltips, ov.EnchantmentTooltipsEn, fallbackZhInEn);
             if (enchMap != null && cardInst != null && isPassive)
             {
                 var cardMembers = GetCardMemberCache(cardInst.GetType());
@@ -2277,6 +2312,9 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             bool hasBaseLines = lines != null && lines.Length > 0;
             bool hasEnchLines = enchLinesToAppend != null && enchLinesToAppend.Length > 0;
             bool suppressVanillaPassives = isPassive && ShouldSuppressVanillaPassives(ov.IsCustomBorrowShell, lines);
+            // 独立自定义卡（原生位于动态 GameData.db）：若存在运行时附魔词条覆写且无自定义基础被动行，
+            // 采用纯净替换语义避免与 GameData.db TCardItem.Enchantments.Localization.Tooltips 产生双份重复行。
+            bool replacePassiveForStandaloneEnch = isPassive && isStandaloneCustom && hasEnchLines;
 
             if (!hasBaseLines && !hasEnchLines && !suppressVanillaPassives)
             {
@@ -2302,10 +2340,9 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                     if (locObj != null) customList.Add(locObj);
                 }
             }
-            else if (!suppressVanillaPassives && __result != null)
+            else if (!suppressVanillaPassives && !replacePassiveForStandaloneEnch && __result != null)
             {
-                // 仅对非借壳卡（或原位 Patch 卡）保留原列表并追加自定义附魔词条；
-                // 全新借壳自定义卡未配 PassiveTooltips 时严禁把借壳底座被动带入 customList
+                // 原位 Patch 卡未替换基础被动行时保留原版词条，供下文无重复追加自定义附魔/多附魔行
                 foreach (var existing in __result) customList.Add(existing);
             }
 
@@ -2313,7 +2350,9 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             {
                 foreach (var el in enchLinesToAppend)
                 {
-                    object locObj = CreateTLocalizableText(RenderDynamicAttributePlaceholders(el, cardInst, ov, isUpgradePreview));
+                    string renderedEnch = RenderDynamicAttributePlaceholders(el, cardInst, ov, isUpgradePreview);
+                    if (ContainsTooltipText(customList, renderedEnch)) continue;
+                    object locObj = CreateTLocalizableText(renderedEnch);
                     if (locObj != null) customList.Add(locObj);
                 }
             }
@@ -2322,6 +2361,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             {
                 for (int i = 0; i < multiEnchExtraLines.Length; i++)
                 {
+                    if (ContainsTooltipText(customList, multiEnchExtraLines[i])) continue;
                     object locObj = CreateTLocalizableText(multiEnchExtraLines[i]);
                     if (locObj != null) customList.Add(locObj);
                 }
@@ -2348,6 +2388,23 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         return !string.IsNullOrEmpty(instanceId);
     }
 
+    private static bool ContainsTooltipText(IList tooltipList, string candidate)
+    {
+        if (tooltipList == null || tooltipList.Count == 0 || string.IsNullOrWhiteSpace(candidate)) return false;
+        string trimmed = candidate.Trim();
+        for (int i = 0; i < tooltipList.Count; i++)
+        {
+            object item = tooltipList[i];
+            if (item == null) continue;
+            string existing = (_tLocTextProp != null ? _tLocTextProp.GetValue(item) : _tLocTextField?.GetValue(item))?.ToString();
+            if (!string.IsNullOrWhiteSpace(existing) && string.Equals(existing.Trim(), trimmed, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void AppendExtraTooltipLines(ref IList result, string[] extraLines)
     {
         if (extraLines == null || extraLines.Length == 0) return;
@@ -2362,6 +2419,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         for (int i = 0; i < extraLines.Length; i++)
         {
             if (string.IsNullOrEmpty(extraLines[i])) continue;
+            if (ContainsTooltipText(merged, extraLines[i])) continue;
             object locObj = CreateTLocalizableText(extraLines[i]);
             if (locObj != null) merged.Add(locObj);
         }
@@ -2977,8 +3035,8 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         }
 
         var syncClient = ModContentSyncClient.Instance;
-        bool hasDonorTemplates = syncClient != null && syncClient.HasAnyDonorTemplates;
-        if (!inst._hasAnyCardOverrides && !hasDonorTemplates)
+        bool hasTrackedTemplates = syncClient != null && syncClient.HasAnyTrackedTemplates;
+        if (!inst._hasAnyCardOverrides && !hasTrackedTemplates)
         {
             return false;
         }
@@ -2993,17 +3051,17 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         if (cardInst != null)
         {
             var members = GetCardMemberCache(cardInst.GetType());
-            if (inst._hasAnyInstanceIdOverrides || hasDonorTemplates)
+            if (inst._hasAnyInstanceIdOverrides || hasTrackedTemplates)
             {
                 iid = members.GetInstanceId?.Invoke(cardInst)?.ToString();
             }
-            if (inst._hasAnyTemplateIdOverrides || hasDonorTemplates)
+            if (inst._hasAnyTemplateIdOverrides || hasTrackedTemplates)
             {
                 tplId = members.GetTemplateId?.Invoke(cardInst)?.ToString();
             }
         }
 
-        if ((inst._hasAnyTemplateIdOverrides || hasDonorTemplates) && string.IsNullOrEmpty(tplId))
+        if ((inst._hasAnyTemplateIdOverrides || hasTrackedTemplates) && string.IsNullOrEmpty(tplId))
         {
             object tpl = _getTooltipCardTemplate != null
                 ? _getTooltipCardTemplate(tooltipData)
@@ -3020,11 +3078,11 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             return true;
         }
 
-        // Bug 8 根治：当悬停的借壳卡牌（含 EncounterStep / EventEncounter）尚未命中本地实例绑定，
-        // 且模板属于当前服/房间的自定义借壳底板时，立即触发防抖按需补拉 /api/mods/active-bindings。
-        if (hasDonorTemplates && !string.IsNullOrEmpty(iid) && !string.IsNullOrEmpty(tplId))
+        // 当悬停的独立自定义卡/步骤尚未命中本地实例绑定且属于已追踪模板或 RFC 4122 UUIDv5 时，按需防抖触发 /api/mods/active-bindings 补拉
+        if ((hasTrackedTemplates || ModContentSyncClient.IsRfc4122UuidV5(tplId))
+            && !string.IsNullOrEmpty(iid) && !string.IsNullOrEmpty(tplId))
         {
-            syncClient.NotifyUnboundInstanceSeen(iid, tplId);
+            syncClient?.NotifyUnboundInstanceSeen(iid, tplId);
         }
 
         return false;
@@ -3405,12 +3463,14 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                     }
                     if (!string.IsNullOrEmpty(c.TemplateId))
                     {
-                        // 与 MergeCardOverrides 保持 100% 一致的防借壳污染语义：
-                        // 借壳新卡（非原位 Patch 且 CustomCardId != TemplateId）绝不录入 TemplateId 桶，防止误命中原版卡
-                        bool skipTemplateIndex = c.IsCustomBorrowShell
-                            && !c.IsPatchOverride
-                            && !string.IsNullOrEmpty(c.CustomCardId)
-                            && !string.Equals(c.CustomCardId, c.TemplateId, StringComparison.OrdinalIgnoreCase);
+                        // 零借壳直连模板桶：所有 RFC 4122 UUIDv5 独立自定义卡与原位 Patch 均录入 CardOverridesByTemplateId；
+                        // 对历史非 UUIDv5 底壳自定义卡（IsCustomBorrowShell 或 CustomCardId != TemplateId 且非原位 Patch）
+                        // 绝不录入 TemplateId 桶，防止误命中共享原版卡。
+                        bool skipTemplateIndex = !c.IsPatchOverride
+                            && !ModContentSyncClient.IsRfc4122UuidV5(c.TemplateId)
+                            && (c.IsCustomBorrowShell
+                                || (!string.IsNullOrEmpty(c.CustomCardId)
+                                    && !string.Equals(c.CustomCardId, c.TemplateId, StringComparison.OrdinalIgnoreCase)));
                         if (!skipTemplateIndex)
                         {
                             anyTpl = true;

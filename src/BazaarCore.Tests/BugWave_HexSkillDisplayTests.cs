@@ -132,12 +132,8 @@ public sealed class BugWave_HexSkillDisplayTests
         foreach (string partnerSkillId in OfficialStartingEventCatalog.PartnerSkillToHero.Keys)
             obtainableOrEventSkillIds.Add(partnerSkillId);
 
-        // 1. 核验客户端克隆母板 SilverDonorSkillId 在 GameData.db 中为合法 Never 技能
-        var donorTpl = Repo.Value.GetCard(HextechAugmentCatalog.SilverDonorSkillId);
-        Assert.NotNull(donorTpl);
-        Assert.Equal("Skill", donorTpl!.Type);
-        Assert.Equal("Never", donorTpl.SpawningEligibility);
-        Assert.True(Pool.Value.IsAssetValid(HextechAugmentCatalog.SilverDonorSkillId));
+        // 1. 核验零借壳中性技能 ArtKey 映射完整且 93 枚海克斯均不借任何原版 Donor 技能壳
+        Assert.Equal("Icon_Skill_MasterSalesman.png", StandaloneCardIdentity.ResolveNeutralArtKey("Skill", "Small"));
 
         // 2. 核验全部海克斯均采用确定性 RFC 4122 UUIDv5 纯虚拟 GUID，与 GameData.db 零碰撞且彼此唯一
         var seenTemplateIds = new HashSet<Guid>();
@@ -146,9 +142,7 @@ public sealed class BugWave_HexSkillDisplayTests
             Assert.True(Guid.TryParse(aug.BaseVisualTemplateId, out Guid wireGuid) && wireGuid != Guid.Empty,
                 $"海克斯 {aug.Id} 的 BaseVisualTemplateId 必须是合法非空 GUID");
             Assert.Equal(HextechAugmentCatalog.ComputeVirtualGuid(aug.Id), wireGuid);
-            byte[] gb = wireGuid.ToByteArray();
-            Assert.Equal(0x50, gb[7] & 0xF0); // UUIDv5
-            Assert.Equal(0x80, gb[8] & 0xC0); // RFC 4122 variant
+            Assert.True(StandaloneCardIdentity.IsRfc4122UuidV5(wireGuid));
             Assert.True(seenTemplateIds.Add(wireGuid),
                 $"海克斯 {aug.Id} ({aug.NameZh}) 复用了重复虚拟 GUID {wireGuid}");
 
@@ -159,11 +153,12 @@ public sealed class BugWave_HexSkillDisplayTests
             Assert.Null(Repo.Value.GetCard(aug.BaseVisualTemplateId));
             Assert.DoesNotContain(aug.BaseVisualTemplateId, obtainableOrEventSkillIds);
 
-            // 模板级与实例级视觉绑定一致且归属 sys_hextech
+            // 零借壳：模板级与实例级视觉绑定一致、归属 sys_hextech 且 IsCustomBorrowShell == false
             Assert.True(HextechAugmentCatalog.TryResolveVisualBinding(aug.VisualBindingId, out var vb, "skl_inv_1"));
             Assert.NotNull(vb);
-            Assert.True(vb!.IsCustomBorrowShell);
+            Assert.False(vb!.IsCustomBorrowShell);
             Assert.Equal(HextechAugmentCatalog.VisualModId, vb.ModId);
+            Assert.Equal(aug.BaseVisualTemplateId, vb.StandaloneTemplateId);
             Assert.Equal(aug.BaseVisualTemplateId, vb.BaseVisualTemplateId);
             Assert.Equal(aug.BaseVisualTemplateId, Pool.Value.ResolveSafeWireTemplateId(aug.VisualBindingId));
         }

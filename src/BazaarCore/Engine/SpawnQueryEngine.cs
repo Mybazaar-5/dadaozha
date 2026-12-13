@@ -840,10 +840,15 @@ public static class SpawnQueryEngine
                     return false;
 
                 // 未启用 IgnoreHero 且未显式声明正向 ConstraintHero/ConstraintIsOnlyHero 时：
-                // - Item / Skill：仅匹配当前玩家英雄（或携带 TSpawnBehaviorExcludePlayerHero 时的其他可玩英雄，以及无归属测试模板）；
+                // - Item / Skill：默认严格仅匹配当前玩家英雄（及无归属测试模板），绝不因仅含 ConstraintTag:["Loot"] 而绕过英雄过滤放行 Common 战利品
+                //   （如 Wishing Fountain 全部 Make a Wish 步骤的 G1 组既无 IgnoreHero、无 ConstraintHero:["Common"]，也无 IncludeCommonAndHero / ExcludePlayerHero，官服按当前英雄过滤结果为空池）；
                 //   V13.1 问题 #5 根治：GameData.db 中 Heroes==["Common"] 的 124 张活跃技能有 123 张为野怪专属技能，
-                //   跨职业通用技能本身已在 Heroes 中显式列全全部 8 位英雄，故仅在显式 ConstraintHero:["Common"]（如 Zurphin's Safari / Tiny Furry 5%）、
-                //   TSpawnBehaviorIncludeCommonAndHero、IdList 或显式允许 Loot 时才放行 Common；
+                //   跨职业通用技能本身已在 Heroes 中显式列全全部 8 位英雄；
+                //   仅以下显式语义允许放行 Common 物品/技能：
+                //   1) TSpawnFilterIdList 显式 ID 列表；
+                //   2) TSpawnBehaviorIncludeCommonAndHero；
+                //   3) TSpawnBehaviorExcludePlayerHero 且正向声明 ConstraintTag:["Loot"] 的战利品卡（如 [Crash Site Expedition] Destroy It 的 G1 组："5 Loot items"，因 ExcludePlayerHero 语义为排除当前玩家英雄，Common 战利品合法；非 Loot 组如 Stickybeans / Destroy It G0 仍只限其他可玩英雄）；
+                //   （其余全部 34 处官服合法 Loot 产出——升级战利品、Trophy Hunt、Monster Ranch、Grab the Loot、Temple Vault、Atlas/Boomerang/Delivery Drone/Fishing Net/Junkyard/Safe/Waystones、Monster Tracker/Supply Cache——均带 IgnoreHero=true，已直接跳过本默认英雄门控。）
                 // - 遭遇卡（EventEncounter / EncounterStep / PedestalEncounter）：继续允许 Common 归属。
                 if (!ignoreHero && !hasPositiveHeroConstraint)
                 {
@@ -870,7 +875,7 @@ public static class SpawnQueryEngine
                     bool allowCommon = !isItemOrSkill
                                     || idListFilter != null
                                     || includeCommonAndHero
-                                    || (allowsLootTag && tpl.Tags.Contains("Loot", StringComparer.OrdinalIgnoreCase));
+                                    || (excludePlayerHero && allowsLootTag && tpl.Tags.Contains("Loot", StringComparer.OrdinalIgnoreCase));
                     bool matchesCommon = allowCommon && tpl.Heroes.Contains(HeroNames.Common, StringComparer.OrdinalIgnoreCase);
                     if (!matchesAllowedHero && !matchesCommon)
                         return false;

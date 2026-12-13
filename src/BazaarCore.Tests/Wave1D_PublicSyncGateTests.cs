@@ -398,10 +398,24 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
             Assert.Contains("知命不保", md, StringComparison.Ordinal);
             Assert.Contains("木叶的秋", md, StringComparison.Ordinal);
             Assert.Contains("Mr.WaveYerh", md, StringComparison.Ordinal);
+            Assert.Contains("Mbird🈷鳥", md, StringComparison.Ordinal);
+            Assert.Contains("花瓣脱离花蕊（捐赠两次）", md, StringComparison.Ordinal);
+            Assert.Contains("三位没留名字的好心人", md, StringComparison.Ordinal);
+            Assert.DoesNotContain("四位没留名字的好心人", md, StringComparison.Ordinal);
             Assert.Contains("排名不分先后，赞助时欢迎备注昵称，将录入下期致谢墙", md, StringComparison.Ordinal);
             Assert.DoesNotContain(forbiddenServerCostWord, md, StringComparison.Ordinal);
             Assert.DoesNotContain(forbiddenSubsidyWord, md, StringComparison.Ordinal);
         }
+
+        // 5. BazaarHub SponsorDialog.cs 致谢墙与 README 保持一致
+        string sponsorDialogPath = Path.Combine(repoRoot, "src", "BazaarHub", "UI", "SponsorDialog.cs");
+        Assert.True(File.Exists(sponsorDialogPath), $"未找到 SponsorDialog.cs：{sponsorDialogPath}");
+        string sponsorDialogSrc = File.ReadAllText(sponsorDialogPath, Encoding.UTF8);
+        Assert.Contains("平福（捐赠四次）", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("Octp", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("花瓣脱离花蕊（捐赠两次）", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("三位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("四位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
     }
 
     private static (int ExitCode, string StdOut, string StdErr) RunPublicSyncScan(string targetPath, bool checkCopyright)

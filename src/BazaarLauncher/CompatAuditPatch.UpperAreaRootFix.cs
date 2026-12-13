@@ -102,9 +102,13 @@ internal static partial class CompatAuditPatch
     private static MethodInfo _uafPickerOnPlayableCompleteMethod;
     private static MethodInfo _uafPickerEndLoopAwaitMethod;
     private static FieldInfo _uafPickerEndLoopTimeField;
+    private static FieldInfo _uafPickerShouldLoopField;
+    private static MethodInfo _uafPickerUpdateSpeedMethod;
     private static MethodInfo _uafPdPlayMethod;
     private static MethodInfo _uafTiIsProcessingSetter;
     private static MethodInfo _uafToIsProcessingSetter;
+    private static FieldInfo _uafToClearBoardModelField;
+    private static FieldInfo _uafToExperienceModelField;
     private static MethodInfo _uafTiShowBoardStateMethod;
     private static MethodInfo _uafTiShowEncounterCarpetMethod;
     private static MethodInfo _uafBmRevealBoardButtonsMethod;
@@ -131,6 +135,10 @@ internal static partial class CompatAuditPatch
     private static float _uafLastUnpausedTickUnscaled = -1f;
     private static bool _uafWasPausedOnLastTick;
     private static float _uafPickerExitingObservedSince = -1f;
+    private static float _uafCombatEntryGateObservedSince = -1f;
+    private static int _uafCombatEntryGateHealedCount;
+    private static int _uafPickerEndLoopFastCompletedCount;
+    private static string _uafLastObservedAppStateName;
     private static float _uafAnomalyObservedSince = -1f;
     private static float _uafPendingRemovalObservedSince = -1f;
     private static bool _uafPendingRemovalRetried;
@@ -146,6 +154,10 @@ internal static partial class CompatAuditPatch
     private static float _uafLastStateDesyncFixUnscaled = -999f;
     private static bool _uafRespawnInFlight;
     private static ERunState? _uafLastObservedRunState;
+    private static string _uafLastBrokenVisSignature;
+    private static int _uafBrokenVisRepeatCount;
+    private static float _uafLastBrokenVisHealUnscaled = -999f;
+    private static readonly List<string> _uafBrokenVisSigScratch = new(8);
     private static readonly Dictionary<string, int> _uafRespawnAttemptsByKey = new(StringComparer.Ordinal);
     private static readonly Dictionary<ERunState, int> _uafStateDesyncAttempts = new();
     private static readonly List<Card> _uafMissingCardsScratch = new(8);
@@ -299,6 +311,8 @@ internal static partial class CompatAuditPatch
         _uafLastUnpausedTickUnscaled = -1f;
         _uafWasPausedOnLastTick = false;
         _uafPickerExitingObservedSince = -1f;
+        _uafCombatEntryGateObservedSince = -1f;
+        _uafLastObservedAppStateName = null;
         _uafAnomalyObservedSince = -1f;
         _uafPendingRemovalObservedSince = -1f;
         _uafPendingRemovalRetried = false;
@@ -315,6 +329,9 @@ internal static partial class CompatAuditPatch
         _uafLastStateDesyncFixUnscaled = -999f;
         _uafRespawnInFlight = false;
         _uafLastObservedRunState = null;
+        _uafLastBrokenVisSignature = null;
+        _uafBrokenVisRepeatCount = 0;
+        _uafLastBrokenVisHealUnscaled = -999f;
         _uafRespawnAttemptsByKey.Clear();
         _uafStateDesyncAttempts.Clear();
         _uafStaleDictCtrlObservedSince.Clear();
@@ -359,6 +376,8 @@ internal static partial class CompatAuditPatch
             _uafPickerOnPlayableCompleteMethod = AccessTools.Method(pickerType, "OnPlayableComplete");
             _uafPickerEndLoopAwaitMethod = AccessTools.Method(pickerType, "EndLoopAwait", Type.EmptyTypes);
             _uafPickerEndLoopTimeField = pickerType.GetField("endLoopTime", anyInst);
+            _uafPickerShouldLoopField = pickerType.GetField("shouldLoop", anyInst);
+            _uafPickerUpdateSpeedMethod = AccessTools.Method(pickerType, "UpdateSpeed", new[] { typeof(double) });
 
             var tiType = typeof(TransitionInComponent);
             _uafTiIsProcessingSetter = tiType.GetProperty("IsProcessing", anyInst)?.GetSetMethod(nonPublic: true);
@@ -369,6 +388,8 @@ internal static partial class CompatAuditPatch
 
             var toType = typeof(TransitionOutComponent);
             _uafToIsProcessingSetter = toType.GetProperty("IsProcessing", anyInst)?.GetSetMethod(nonPublic: true);
+            _uafToClearBoardModelField = toType.GetField("_clearBoardDataModel", anyInst);
+            _uafToExperienceModelField = toType.GetField("_experienceDataModel", anyInst);
 
             var bmType = typeof(BoardManager);
             _uafBmRevealBoardButtonsMethod = AccessTools.Method(bmType, "RevealBoardButtons", Type.EmptyTypes);
@@ -547,6 +568,7 @@ internal static partial class CompatAuditPatch
             {
                 patcher.TryPatchMethod(
                     pickerEndLoop,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaPickerEndLoopPrefix)),
                     postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaPickerEndLoopPostfix)),
                     optional: true,
                     label: "Compat.UpperAreaRootFix.EncounterPickerMapController.EndLoop");
@@ -1461,12 +1483,64 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static bool UpperAreaPickerEndLoopPrefix(EncounterPickerMapController __instance, bool jumpToEnd, ref Task __result)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance))
+            {
+                SetEncounterPickerStaticFlagsSafe(animComplete: true, isExiting: false);
+                __result = Task.CompletedTask;
+                return false;
+            }
+            EncounterPickerTrackPostfix(__instance);
+
+            object dirObj = _epmcPlayableField?.GetValue(__instance);
+            bool dirAlive = IsUnityObjectAlive(dirObj);
+            if (dirAlive)
+            {
+                EnsurePlayableDirectorReflectionCached(dirObj.GetType());
+            }
+            bool dirPlaying = dirAlive && IsPlayableDirectorPlayingSafe(dirObj);
+            float endLoopT = (_uafPickerEndLoopTimeField?.GetValue(__instance) is float et) ? et : 0f;
+            double curTime = dirAlive ? GetPlayableDirectorTimeSafe(dirObj) : 0.0;
+            bool pastEndLoop = jumpToEnd && endLoopT > 0f && curTime >= endLoopT - 0.02;
+            bool removeDealVfx = BazaarLauncherPlugin.SkipBoardRevealEffect?.Value == true;
+
+            // BUG-FH3L：根治原版 EncounterPickerMapController.cs:129（playable.time >= endLoopTime 早退丢回调）
+            // 以及已停播/已隐藏/玩家开启去发牌特效时的 1.5s 硬超时卡顿：0ms 干净同步收尾并清净外部轨道！
+            if (!dirAlive || !dirPlaying || __instance.IsHidden || pastEndLoop || removeDealVfx)
+            {
+                ForceCompleteSingleEncounterPicker(__instance, "EndLoopImmediate");
+                _uafPickerExitingObservedSince = -1f;
+                int fastCnt = Interlocked.Increment(ref _uafPickerEndLoopFastCompletedCount);
+                if (fastCnt <= 5 || fastCnt % 25 == 0)
+                {
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"[UpperAreaRootFix][BUG-FH3L] EncounterPicker.EndLoop 零卡顿即时收尾 (pastEnd={pastEndLoop}, playing={dirPlaying}, hidden={__instance.IsHidden}, noDealVfx={removeDealVfx}, count={fastCnt})");
+                }
+                __result = Task.CompletedTask;
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
     private static void UpperAreaPickerEndLoopPostfix(EncounterPickerMapController __instance, ref Task __result)
     {
         try
         {
             if (!IsUnityObjectAlive(__instance)) return;
             EncounterPickerTrackPostfix(__instance);
+            // 正常动画退场时主动调用官方 UpdateSpeed 提速尾段（与原版 HideVFX(3.0) 一致），确保 ~0.35s 内自然完成不撞 1.5s 硬超时
+            try
+            {
+                int oocSpeed = Math.Max(1, BazaarLauncherPlugin.OutOfCombatSpeedMultiplier?.Value ?? 1);
+                double targetSpeed = Math.Max(3.0, oocSpeed * 2.0);
+                _uafPickerUpdateSpeedMethod?.Invoke(__instance, new object[] { targetSpeed });
+            }
+            catch { }
             __result = EnsurePickerEndLoopCompletesSafeAsync(__instance, __result);
         }
         catch { }
@@ -1538,18 +1612,48 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
+    private static bool ForcePurgeSequenceModelFromProcessor(NodeSequenceDataModel model)
+    {
+        if (model == null) return false;
+        try
+        {
+            bool inProcessor = false;
+            IList nodes = null;
+            if (Data.SequenceProcessor is SequenceProcessor sp && _lsuSeqProcNodeModelsField?.GetValue(sp) is IList list)
+            {
+                nodes = list;
+                inProcessor = nodes.Contains(model);
+            }
+            if (!inProcessor && !model.IsSpawned)
+                return false;
+
+            // 严格顺序：先对存活/已生成组件 ReturnToPool + ResetSpawnState + DisableBehaviours，再从 _nodeSequenceDataModels 出队
+            ResetNodeSequenceModelSafe(model);
+            if (nodes != null)
+            {
+                try { nodes.Remove(model); } catch { }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static bool ForceCompleteSingleEncounterPicker(Component pickerComp, string reason)
     {
         if (!IsUnityObjectAlive(pickerComp)) return false;
         bool didWork = false;
         try
         {
+            try { _uafPickerShouldLoopField?.SetValue(pickerComp, false); } catch { }
             object dirObj = _epmcPlayableField?.GetValue(pickerComp);
             if (IsUnityObjectAlive(dirObj))
             {
                 EnsurePlayableDirectorReflectionCached(dirObj.GetType());
-                try { _lsuPdStopMethod?.Invoke(dirObj, null); } catch { }
-                try { SetPlayableDirectorTimeSafe(dirObj, 0.0); } catch { }
+                // BUG-FH3L：改用 Layer 3 统一外部轨道清理中枢（time=0 -> Evaluate -> Stop + outputs/GetGenericBinding 粒子隐藏）
+                ClientVfxAudioHygiene.SanitizePlayableDirectorExternal(dirObj, disableLineRenderers: true, deactivateBoundVfx: true);
                 if (_uafPickerOnPlayableCompleteMethod != null)
                 {
                     try { _uafPickerOnPlayableCompleteMethod.Invoke(pickerComp, new[] { dirObj }); didWork = true; } catch { }
@@ -1557,10 +1661,14 @@ internal static partial class CompatAuditPatch
             }
 
             var vfxRoot = _epmcVfxRootField?.GetValue(pickerComp) as GameObject;
-            if (vfxRoot != null && vfxRoot.activeSelf)
+            if (vfxRoot != null)
             {
-                vfxRoot.SetActive(false);
-                didWork = true;
+                ClientVfxAudioHygiene.StopAndClearVisualsUnderExternal(vfxRoot, disableLineRenderers: true);
+                if (vfxRoot.activeSelf)
+                {
+                    vfxRoot.SetActive(false);
+                    didWork = true;
+                }
             }
 
             try { _uafPickerEndLoopAwaitMethod?.Invoke(pickerComp, null); } catch { }
@@ -1619,12 +1727,16 @@ internal static partial class CompatAuditPatch
             {
                 if (_tiEncounterPickerModelField?.GetValue(tiComp) is NodeSequenceDataModel pm)
                 {
-                    PurgeSingleZombieModelFromProcessor(pm);
+                    ForcePurgeSequenceModelFromProcessor(pm);
                 }
                 if (_tiAltEncounterPickerModelField?.GetValue(tiComp) is NodeSequenceDataModel apm)
                 {
-                    PurgeSingleZombieModelFromProcessor(apm);
+                    ForcePurgeSequenceModelFromProcessor(apm);
                 }
+            }
+            if (purgeSequenceNodes)
+            {
+                ClientVfxAudioHygiene.SanitizeInjectedEncounterPickers();
             }
 
             _uafPickerExitingObservedSince = -1f;
@@ -2193,6 +2305,7 @@ internal static partial class CompatAuditPatch
                 {
                     float pausedDelta = Mathf.Max(0f, now - _uafLastUnpausedTickUnscaled);
                     if (_uafPickerExitingObservedSince > 0f) _uafPickerExitingObservedSince += pausedDelta;
+                    if (_uafCombatEntryGateObservedSince > 0f) _uafCombatEntryGateObservedSince += pausedDelta;
                     if (_uafAnomalyObservedSince > 0f) _uafAnomalyObservedSince += pausedDelta;
                     if (_uafPendingRemovalObservedSince > 0f) _uafPendingRemovalObservedSince += pausedDelta;
                     if (_uafBoardBusyObservedSince > 0f) _uafBoardBusyObservedSince += pausedDelta;
@@ -2239,12 +2352,101 @@ internal static partial class CompatAuditPatch
             // R11b（#520/#528 缩放悬浮卡死 + #532–#538 触发上下错位）全态稳态自愈（覆盖战斗中与选怪/商店/升级全态）
             MonitorAndHealStuckCardPoseAndZoom(__instance, now);
 
+            // BUG-FH3L：零额外重复钩子，在 AppState 状态跃迁（离开 Combat/Replay 或进入 ChoiceState）时
+            // 立即触发轻量化幂等沙暴残影清理；非 Choice 态同步清扫残留的 InjectedEncounterPickerMapController
+            string curAppNameForFh3l = AppState.CurrentState?.GetType().Name ?? string.Empty;
+            if (!string.IsNullOrEmpty(curAppNameForFh3l)
+                && !string.Equals(curAppNameForFh3l, _uafLastObservedAppStateName, StringComparison.Ordinal))
+            {
+                string prevAppNameForFh3l = _uafLastObservedAppStateName ?? string.Empty;
+                _uafLastObservedAppStateName = curAppNameForFh3l;
+                bool leftCombatOrReplay = prevAppNameForFh3l is "CombatState" or "PVPCombatState" or "ReplayState";
+                bool enteredChoice = curAppNameForFh3l is "ChoiceState" or "TournamentPvpChoiceState";
+                if (leftCombatOrReplay || enteredChoice)
+                {
+                    ClientVfxAudioHygiene.SanitizeAllSandstormControllersForReset();
+                }
+                if (!enteredChoice && curAppNameForFh3l is not ("StartRunAppState" or "EmptyState")
+                    && !IsNewDayTransitionActiveOrPending())
+                {
+                    ClientVfxAudioHygiene.SanitizeInjectedEncounterPickers();
+                }
+            }
+
+            // BUG-FH3L：填补战斗态早退盲区 —— EncounterState -> CombatState 过渡期若 TransitionOut.IsProcessing=true
+            // 或 VisualSequenceGate 被阻塞持续 >= 2.2s（且 TransitionIn 未开始），将永久挡死 PlayRevealAnimations ->
+            // Events.CombatRevealCompleted（引发 CombatSimHandler.cs:67 20s 硬超时）
+            bool inActiveCombatApp = curAppNameForFh3l is "CombatState" or "PVPCombatState"
+                && !Data.IsStorageOpen && !__instance.IsRecapViewOpen;
+            bool pvpInTrans = curAppNameForFh3l == "PVPCombatState"
+                && _sotIsInTransitionProp?.GetValue(null) is bool pt && pt;
+            if (inActiveCombatApp && !pvpInTrans)
+            {
+                bool cToutStuck = Data.TransitionOut != null && Data.TransitionOut.IsProcessing;
+                bool cTinProc = Data.TransitionIn != null && Data.TransitionIn.IsProcessing;
+                bool cGateBlocked = Data.VisualSequenceGate != null && !Data.VisualSequenceGate.IsReadyToProceed;
+                if ((cToutStuck || cGateBlocked) && !cTinProc)
+                {
+                    if (_uafCombatEntryGateObservedSince < 0f)
+                    {
+                        _uafCombatEntryGateObservedSince = now;
+                    }
+                    else if (now - _uafCombatEntryGateObservedSince >= 2.2f)
+                    {
+                        _uafCombatEntryGateObservedSince = -1f;
+                        if (Data.TransitionIn is TransitionInComponent cTi)
+                        {
+                            PurgePendingRemovalZombieNodeOnMain(cTi, "CombatEntryGateDeadlock");
+                        }
+                        if (Data.TransitionOut is TransitionOutComponent cTout)
+                        {
+                            if (_uafToClearBoardModelField?.GetValue(cTout) is NodeSequenceDataModel cb)
+                            {
+                                ForcePurgeSequenceModelFromProcessor(cb);
+                            }
+                            if (_uafToExperienceModelField?.GetValue(cTout) is NodeSequenceDataModel em)
+                            {
+                                ForcePurgeSequenceModelFromProcessor(em);
+                            }
+                            try { if (Data.VisualSequenceGate is VisualSequenceGate concreteGate) concreteGate.UnregisterActivator(cTout); } catch { }
+                            try { _uafToIsProcessingSetter?.Invoke(cTout, new object[] { false }); } catch { }
+                        }
+                        try
+                        {
+                            if (Data.VisualSequenceGate != null && _lsuGateActivatorsField?.GetValue(Data.VisualSequenceGate) is IList acts && acts.Count > 0)
+                            {
+                                acts.Clear();
+                            }
+                        }
+                        catch { }
+                        if (EncounterPickerMapController.IsExiting || HasAnyTrackedActivePickerVfx())
+                        {
+                            ForceCompleteAllEncounterPickersOnMain("CombatEntryGateDeadlock", purgeSequenceNodes: true);
+                        }
+                        int cnt = Interlocked.Increment(ref _uafCombatEntryGateHealedCount);
+                        BazaarLauncherPlugin.Log?.LogWarning(
+                            $"[UpperAreaRootFix][BUG-FH3L][CombatEntryGate] 战斗入场 TransitionOut/Gate 阻塞 >=2.2s，已强制放行以解封 PlayRevealAnimations/CombatRevealCompleted (app={curAppNameForFh3l}, tout={cToutStuck}, gateBlocked={cGateBlocked}, count={cnt})");
+                    }
+                }
+                else
+                {
+                    _uafCombatEntryGateObservedSince = -1f;
+                }
+            }
+            else
+            {
+                _uafCombatEntryGateObservedSince = -1f;
+            }
+
             // 以下进入稳态终态不变量自检
             ERunState dataStateName = Data.CurrentState.StateName;
             if (dataStateName != _uafLastObservedRunState)
             {
                 _uafLastObservedRunState = dataStateName;
                 _uafAnomalyObservedSince = -1f;
+                _uafLastBrokenVisSignature = null;
+                _uafBrokenVisRepeatCount = 0;
+                _uafLastBrokenVisHealUnscaled = -999f;
                 _uafRespawnAttemptsByKey.Clear();
                 _uafStateDesyncAttempts.Clear();
             }
@@ -2360,17 +2562,50 @@ internal static partial class CompatAuditPatch
             int expectedUpperCardCount = CollectMissingUpperAreaCards(__instance, _uafMissingCardsScratch);
             bool hasMissingControllers = _uafMissingCardsScratch.Count > 0;
 
-            // R8：若 BoardManager 忙态标志（_cardsBeingDealt / _cardsBeingSpawned / _isRevealing）在无网络等待下持续卡死 >= 8.0s 且存在缺失选卡，
-            // 自动解封忙态标志并清空重试计数，打破 Layer 4 自愈被卡死异步 SpawnCards 永久阻断的盲区
+            // R8（BUG-SUR7 解除 !hasMissingControllers 窄前提）：若 BoardManager 忙态标志（_cardsBeingDealt / _cardsBeingSpawned / _isRevealing）
+            // 在非战斗、非加载藏品稳态下持续卡死 >= 8.0s（无论是否缺卡），立即安全复位解封交互与 Layer 4 自愈
             MonitorAndHealStuckBoardBusyForMissingCards(__instance, now, hasMissingControllers);
 
-            // 异常 E：揭示队列卡死，或存在隐身/缩 0/脱父/禁碰撞/Reward未Spawn 的已创建选卡
+            // 异常 E：揭示队列卡死，或存在隐身/缩 0/脱父/禁碰撞/Reward未Spawn 的已创建选卡（附同批防乒乓退避收敛护栏）
             bool hasStuckReveal = __instance.HasCardsToReveal();
-            bool hasBrokenExistingCard = expectedUpperCardCount > 0 && HasAnyBrokenUpperAreaController(__instance, now);
+            string brokenVisSig = null;
+            string brokenVisSummary = null;
+            bool hasRawBrokenCard = expectedUpperCardCount > 0
+                && TryCollectBrokenUpperAreaControllerSignature(__instance, dataStateName, now, out brokenVisSig, out brokenVisSummary);
+            bool brokenVisDue = false;
+            bool brokenVisAllowLog = true;
+            if (!hasRawBrokenCard)
+            {
+                _uafLastBrokenVisSignature = null;
+                _uafBrokenVisRepeatCount = 0;
+                _uafLastBrokenVisHealUnscaled = -999f;
+            }
+            else
+            {
+                if (!string.Equals(brokenVisSig, _uafLastBrokenVisSignature, StringComparison.Ordinal))
+                {
+                    _uafLastBrokenVisSignature = brokenVisSig;
+                    _uafBrokenVisRepeatCount = 0;
+                    _uafLastBrokenVisHealUnscaled = -999f;
+                }
+                float requiredCooldownSec = _uafBrokenVisRepeatCount switch
+                {
+                    0 => 0f,
+                    1 => 2.0f,
+                    2 => 6.0f,
+                    _ => 30.0f,
+                };
+                brokenVisDue = _uafLastBrokenVisHealUnscaled < 0f || (now - _uafLastBrokenVisHealUnscaled) >= requiredCooldownSec;
+                brokenVisAllowLog = _uafBrokenVisRepeatCount <= 3;
+            }
+            bool hasBrokenExistingCard = hasRawBrokenCard && brokenVisDue;
 
             if (!stateDesync && !stuckLocks && !stuckNonChoicePicker && !hasMissingControllers && !hasStuckReveal && !hasBrokenExistingCard)
             {
-                _uafAnomalyObservedSince = -1f;
+                if (!hasRawBrokenCard)
+                {
+                    _uafAnomalyObservedSince = -1f;
+                }
                 return;
             }
 
@@ -2394,7 +2629,9 @@ internal static partial class CompatAuditPatch
                 stashLockStuck,
                 stuckNonChoicePicker,
                 hasStuckReveal,
-                hasBrokenExistingCard);
+                hasBrokenExistingCard,
+                hasBrokenExistingCard ? brokenVisSummary : null,
+                brokenVisAllowLog);
 
             _uafAnomalyObservedSince = now;
         }
@@ -2833,7 +3070,8 @@ internal static partial class CompatAuditPatch
 
     private static void MonitorAndHealStuckBoardBusyForMissingCards(BoardManager bm, float now, bool hasMissingControllers)
     {
-        if (!hasMissingControllers || !IsBoardManagerBusy(bm))
+        // 非战斗稳态保守校验：战斗/回放期严禁介入
+        if (AppState.CurrentState is { } curAppState && (curAppState.IsCombatState() || curAppState is ReplayState))
         {
             _uafBoardBusyObservedSince = -1f;
             return;
@@ -2841,6 +3079,15 @@ internal static partial class CompatAuditPatch
 
         // 若正在加载藏品资源，保守不介入
         if (_bmIsLoadingCollectiblesField?.GetValue(bm) is bool lc && lc)
+        {
+            _uafBoardBusyObservedSince = -1f;
+            return;
+        }
+
+        bool dealing = _bmCardsBeingDealtField?.GetValue(bm) is bool bd0 && bd0;
+        bool spawning = _bmCardsBeingSpawnedField?.GetValue(bm) is bool bs0 && bs0;
+        bool revealing = _bmIsRevealingField?.GetValue(bm) is bool rv0 && rv0;
+        if (!dealing && !spawning && !revealing)
         {
             _uafBoardBusyObservedSince = -1f;
             return;
@@ -2858,17 +3105,17 @@ internal static partial class CompatAuditPatch
         bool resetAny = false;
         try
         {
-            if (_bmCardsBeingDealtField?.GetValue(bm) is bool bd && bd)
+            if (dealing && _bmCardsBeingDealtField != null)
             {
                 _bmCardsBeingDealtField.SetValue(bm, false);
                 resetAny = true;
             }
-            if (_bmCardsBeingSpawnedField?.GetValue(bm) is bool bs && bs)
+            if (spawning && _bmCardsBeingSpawnedField != null)
             {
                 _bmCardsBeingSpawnedField.SetValue(bm, false);
                 resetAny = true;
             }
-            if (_bmIsRevealingField?.GetValue(bm) is bool rvf && rvf)
+            if (revealing && _bmIsRevealingField != null)
             {
                 _bmIsRevealingField.SetValue(bm, false);
                 resetAny = true;
@@ -2879,10 +3126,17 @@ internal static partial class CompatAuditPatch
         _uafBoardBusyObservedSince = -1f;
         if (resetAny)
         {
-            _uafRespawnAttemptsByKey.Clear();
+            if (hasMissingControllers)
+            {
+                _uafRespawnAttemptsByKey.Clear();
+            }
             int cnt = Interlocked.Increment(ref _uafBusyLockRecoveredCount);
+            ClientLifecycleTruth.RecordFlightEvent(
+                "R8_BOARD_BUSY_RESET",
+                $"dealing={dealing} spawning={spawning} revealing={revealing} missing={hasMissingControllers} count={cnt}");
             BazaarLauncherPlugin.Log?.LogWarning(
-                $"[UpperAreaRootFix][R8] 检测到 BoardManager 忙态标志在缺卡状态下卡死超过 {UafBusyLockHardTimeoutSec:0.0}s，已安全复位解封 Layer 4 重建 (count={cnt})");
+                $"[UpperAreaRootFix][R8] 检测到 BoardManager 忙态标志在非战斗稳态持续卡死超过 {UafBusyLockHardTimeoutSec:0.0}s " +
+                $"(dealing={dealing}, spawning={spawning}, revealing={revealing}, hasMissing={hasMissingControllers})，已安全复位解封交互与自愈 (count={cnt})");
         }
     }
 
@@ -3504,8 +3758,15 @@ internal static partial class CompatAuditPatch
         return expectedTotal;
     }
 
-    private static bool HasAnyBrokenUpperAreaController(BoardManager bm, float now)
+    private static bool TryCollectBrokenUpperAreaControllerSignature(
+        BoardManager bm,
+        ERunState dataStateName,
+        float now,
+        out string signature,
+        out string summary)
     {
+        signature = null;
+        summary = null;
         var entities = Data.Entities;
         var ctrlDict = Data.CardAndSkillLookup?.CardControllerDictionary;
         if (entities == null || ctrlDict == null) return false;
@@ -3514,6 +3775,22 @@ internal static partial class CompatAuditPatch
             && _lsuLastToggleStorageRealtime > 0f
             && (now - _lsuLastToggleStorageRealtime) < ZombieStashLockTimeoutSec;
 
+        Transform oppAnchor = null;
+        bool oppAnchorActive = true;
+        try
+        {
+            oppAnchor = bm.GetAnchor(AnchorSide.Opponent, AnchorType.Board);
+            if (IsUnityObjectAlive(oppAnchor))
+            {
+                oppAnchorActive = oppAnchor.gameObject.activeInHierarchy;
+            }
+        }
+        catch { }
+
+        _uafBrokenVisSigScratch.Clear();
+        int encCnt = 0, rewCnt = 0, sklCnt = 0, itmCnt = 0;
+        uint unionMask = 0;
+
         foreach (var kv in ctrlDict)
         {
             CardController ctrl = kv.Value;
@@ -3521,75 +3798,117 @@ internal static partial class CompatAuditPatch
                 continue;
             if (ctrl.boardSection != BazaarBoard.ESections.Opponent)
                 continue;
+            if (ctrl.IsPurchasedFromClick || IsCardControllerHasVisualProxySafe(ctrl))
+                continue;
             var cardData = ctrl.CardData;
             if (cardData == null || !entities.ContainsKey(cardData.InstanceId) || IsCardPendingRemoval(ctrl))
                 continue;
+
+            uint reasons = 0;
+            char kindChar = '\0';
 
             if (ctrl is EncounterController ec)
             {
                 if (withinStashGrace || IsEncounterStashTimelineActivelyPlaying(ec.gameObject))
                     continue;
 
-                if (!ec.gameObject.activeInHierarchy
-                    || !ec.IsCardVisible
-                    || (ec.BoxCollider != null && !ec.BoxCollider.enabled)
-                    || ec.transform.parent == bm.transform
+                if (!ec.gameObject.activeInHierarchy) reasons |= 0x01u;
+                if (!ec.IsCardVisible) reasons |= 0x02u;
+                if (ec.BoxCollider != null && !ec.BoxCollider.enabled) reasons |= 0x08u;
+                if (ec.transform.parent == bm.transform
                     || ec.transform.parent == null
                     || !ec.transform.parent.gameObject.activeInHierarchy
                     || (ec.CardVisuals != null && (!ec.CardVisuals.activeSelf || IsVisualScaleCollapsed(ec.CardVisuals.transform.localScale))))
                 {
-                    return true;
+                    reasons |= 0x80u;
+                }
+                if (reasons != 0)
+                {
+                    kindChar = 'E';
+                    encCnt++;
                 }
             }
             else if (ctrl is RewardController rc)
             {
-                if (rc.IsPurchasedFromClick) continue;
                 if (_w5RewardWasPurchasedField?.GetValue(rc) is bool pur && pur) continue;
                 if (_w5RewardHideCompleteField?.GetValue(rc) is bool hid && hid) continue;
+                // 与 EnsureRewardCardVisuallyRestored 对齐：父节点失活/空时无法单独唤醒，跳过避免 1.8s 死循环
+                Transform rcParent = rc.transform.parent;
+                if (rcParent == null || !rcParent.gameObject.activeInHierarchy) continue;
 
                 bool revealDone = _w5RcRevealCompleteField?.GetValue(rc) is bool done && done;
-                if (!rc.gameObject.activeInHierarchy
-                    || !rc.IsCardVisible
-                    || !revealDone
-                    || (rc.BoxCollider != null && !rc.BoxCollider.enabled)
-                    || IsVisualScaleCollapsed(rc.transform.localScale))
+                if (!rc.gameObject.activeInHierarchy) reasons |= 0x01u;
+                if (!rc.IsCardVisible) reasons |= 0x02u;
+                if (rc.BoxCollider != null && !rc.BoxCollider.enabled) reasons |= 0x08u;
+                if (!revealDone) reasons |= 0x10u;
+                if (IsVisualScaleCollapsed(rc.transform.localScale)) reasons |= 0x100u;
+                if (reasons != 0)
                 {
-                    return true;
+                    kindChar = 'R';
+                    rewCnt++;
                 }
             }
             else if (ctrl is SkillController sc)
             {
-                if (sc.IsDragging || sc.IsLockedToSocket || sc.IsPurchasedFromClick) continue;
+                if (sc.IsDragging || sc.IsLockedToSocket) continue;
+                Transform scParent = sc.transform.parent;
+                bool parentActive = scParent != null && scParent.gameObject.activeInHierarchy;
+                if (!parentActive)
+                {
+                    // 与 EnsureSkillCardVisuallyRestored 对齐：仅当 opponentBoardAnchor 活跃且可解析权威卡槽时视为可恢复异常
+                    if (!oppAnchorActive || !IsUnityObjectAlive(ResolveAuthoritativeSocketTransform(sc)))
+                        continue;
+                }
 
                 bool revealDone = _w5SkillRevealCompleteField == null || (_w5SkillRevealCompleteField.GetValue(sc) is bool done && done);
                 bool tokenInactive = sc.TokenAnchor != null && !sc.TokenAnchor.gameObject.activeInHierarchy;
                 GameObject curFrame = _w5SkillCurrentFrameField?.GetValue(sc) as GameObject;
                 bool frameInactive = curFrame != null && !curFrame.activeInHierarchy;
-                if (!sc.gameObject.activeInHierarchy
-                    || !sc.IsCardVisible
-                    || !revealDone
-                    || tokenInactive
-                    || frameInactive
-                    || sc.transform.parent == null
-                    || !sc.transform.parent.gameObject.activeInHierarchy
-                    || (sc.BoxCollider != null && !sc.BoxCollider.enabled)
-                    || IsVisualScaleCollapsed(sc.transform.localScale))
+
+                if (!parentActive || !sc.gameObject.activeInHierarchy) reasons |= 0x01u;
+                if (!sc.IsCardVisible) reasons |= 0x02u;
+                if (sc.BoxCollider != null && !sc.BoxCollider.enabled) reasons |= 0x08u;
+                if (!revealDone || tokenInactive || frameInactive) reasons |= 0x40u;
+                if (IsVisualScaleCollapsed(sc.transform.localScale)) reasons |= 0x100u;
+                if (reasons != 0)
                 {
-                    return true;
+                    kindChar = 'S';
+                    sklCnt++;
                 }
             }
-            else
+            else if (ctrl is ItemController ic)
             {
-                if (!ctrl.gameObject.activeInHierarchy
-                    || !ctrl.IsCardVisible
-                    || (ctrl.BoxCollider != null && !ctrl.BoxCollider.enabled)
-                    || IsVisualScaleCollapsed(ctrl.transform.localScale))
+                // 显式收窄为 ItemController（过滤 SocketEffectController 等非四类对象），并与 EnsureItemCardVisuallyRestored 前置 1:1 对齐
+                if (ic.IsDragging) continue;
+                Transform icParent = ic.transform.parent;
+                if (icParent == null || !icParent.gameObject.activeInHierarchy) continue;
+
+                if (!ic.gameObject.activeInHierarchy) reasons |= 0x01u;
+                if (!ic.IsCardVisible) reasons |= 0x02u;
+                if (ic.BoxCollider != null && !ic.BoxCollider.enabled) reasons |= 0x08u;
+                if (IsVisualScaleCollapsed(ic.transform.localScale)) reasons |= 0x100u;
+                if (reasons != 0)
                 {
-                    return true;
+                    kindChar = 'I';
+                    itmCnt++;
                 }
+            }
+
+            if (reasons != 0)
+            {
+                unionMask |= reasons;
+                string idStr = cardData.InstanceId.Value ?? ctrl.GetInstanceID().ToString();
+                _uafBrokenVisSigScratch.Add($"{kindChar}:{reasons:x}:{idStr}");
             }
         }
-        return false;
+
+        if (_uafBrokenVisSigScratch.Count == 0)
+            return false;
+
+        _uafBrokenVisSigScratch.Sort(StringComparer.Ordinal);
+        signature = $"{dataStateName}|{string.Join(";", _uafBrokenVisSigScratch)}";
+        summary = $"broken={_uafBrokenVisSigScratch.Count}[e={encCnt},r={rewCnt},s={sklCnt},i={itmCnt},mask=0x{unionMask:x}]";
+        return true;
     }
 
     private static void ExecuteUpperAreaTerminalSelfHeal(
@@ -3602,7 +3921,9 @@ internal static partial class CompatAuditPatch
         bool stashLockStuck,
         bool stuckNonChoicePicker,
         bool hasStuckReveal,
-        bool hasBrokenExistingCard)
+        bool hasBrokenExistingCard,
+        string brokenVisSummary = null,
+        bool brokenVisAllowLog = true)
     {
         var actions = new StringBuilder(128);
 
@@ -3647,6 +3968,10 @@ internal static partial class CompatAuditPatch
             if (Data.SequenceProcessor is SequenceProcessor sp)
             {
                 PurgeZombieSequenceNodes(sp, includeAllNonPersistent: false, reason: "UpperAreaInvariantUnstick");
+            }
+            if (transOutStuck && ClientLifecycleTruth.TrySyncStaleExperienceBarIfIdle("UpperAreaInvariantUnstick:TransitionOut", forceUpdateUi: true))
+            {
+                actions.Append("SyncXpBar;");
             }
         }
         if (stashLockStuck)
@@ -3696,6 +4021,7 @@ internal static partial class CompatAuditPatch
         }
 
         // 5. 揭示队列停滞或已有控制器隐身/缩0/脱父/禁碰撞：统一恢复
+        bool hadNonVisActions = actions.Length > 0;
         if ((hasStuckReveal || hasBrokenExistingCard) && !_uafRespawnInFlight && (now - _uafLastReconcileUnscaled) >= 1.5f)
         {
             _uafLastReconcileUnscaled = now;
@@ -3711,17 +4037,31 @@ internal static partial class CompatAuditPatch
                 }
                 _ = bm.PlayRevealAnimations();
                 actions.Append("ForceReveal;");
+                hadNonVisActions = true;
             }
 
             ReconcileBoardAndSelectionVisibilityOnMain("UpperAreaTerminalInvariant", allowRevealRetry: true, allowForceRevealStranded: true);
-            if (dataStateName is ERunState.Choice or ERunState.TournamentPvpChoice)
+            if (hasBrokenExistingCard)
+            {
+                _uafBrokenVisRepeatCount++;
+                _uafLastBrokenVisHealUnscaled = now;
+            }
+            if ((dataStateName is ERunState.Choice or ERunState.TournamentPvpChoice) && (hasStuckReveal || _uafBrokenVisRepeatCount <= 3))
             {
                 NormalizeChoiceSocketsDeterministic(bm, cardsOrNull: null, reason: "UpperAreaTerminalInvariant");
             }
-            actions.Append("ReconcileVisuals;");
+            if (!string.IsNullOrEmpty(brokenVisSummary))
+            {
+                string backoffSuffix = _uafBrokenVisRepeatCount >= 3 ? ",backoff=30s" : "";
+                actions.Append($"ReconcileVisuals({brokenVisSummary},rep={_uafBrokenVisRepeatCount}{backoffSuffix});");
+            }
+            else
+            {
+                actions.Append("ReconcileVisuals;");
+            }
         }
 
-        if (actions.Length > 0)
+        if (actions.Length > 0 && (hadNonVisActions || brokenVisAllowLog))
         {
             int cnt = Interlocked.Increment(ref _uafInvariantHealCount);
             BazaarLauncherPlugin.Log?.LogWarning(

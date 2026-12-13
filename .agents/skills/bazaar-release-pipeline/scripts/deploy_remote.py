@@ -100,13 +100,20 @@ def sha256_file(p: Path) -> str:
 
 
 def run_capture(cmd: list[str]) -> str:
-    print(f"[RUN] {' '.join(cmd)}")
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    print(f"[RUN] {' '.join(cmd)}", flush=True)
+    res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if res.stdout.strip():
-        print(res.stdout.strip())
+        print(res.stdout.strip(), flush=True)
     if res.returncode != 0:
         if res.stderr.strip():
-            print(res.stderr.strip(), file=sys.stderr)
+            print(res.stderr.strip(), file=sys.stderr, flush=True)
         raise RuntimeError(f"命令失败 (exit={res.returncode})")
     return res.stdout
 
@@ -163,8 +170,17 @@ def main() -> int:
         if not req_file.is_file():
             raise FileNotFoundError(f"缺少待上传产物: {req_file}")
 
-    ssh_base = ["ssh", "-i", key_file, "-p", str(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", f"{user}@{host}"]
-    scp_base = ["scp", "-i", key_file, "-P", str(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+    ssh_base = [
+        "ssh", "-n", "-i", key_file, "-p", str(port),
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+        f"{user}@{host}",
+    ]
+    scp_base = [
+        "scp", "-i", key_file, "-P", str(port),
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+    ]
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     tag_part = f"-{args.tag}" if args.tag else ""

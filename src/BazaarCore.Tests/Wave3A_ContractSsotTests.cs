@@ -42,7 +42,8 @@ public sealed class Wave3A_ContractSsotTests
         foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
             if (prop.GetIndexParameters().Length > 0) continue;
-            if (prop.GetCustomAttribute<JsonIgnoreAttribute>() != null) continue;
+            var ignoreAttr = prop.GetCustomAttribute<JsonIgnoreAttribute>();
+            if (ignoreAttr != null && ignoreAttr.Condition == JsonIgnoreCondition.Always) continue;
             if (prop.GetCustomAttribute<JsonExtensionDataAttribute>() != null) continue;
             if (!prop.CanRead) continue;
             // 仅导出支持反序列化写入或显式标注 JsonPropertyName / 集合初始化器的契约属性

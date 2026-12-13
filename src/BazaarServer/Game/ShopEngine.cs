@@ -246,50 +246,33 @@ public sealed class ShopEngine
     }
 
     /// <summary>
-    /// 解析可安全写入 MessagePack 的合法原版白名单模板 GUID；
-    /// 若为 Mod 自定义卡则回传 <paramref name="customCardId"/> 并递增绑定版本号，彻底杜绝客户端白块与反序列化崩溃。
+    /// 零借壳解析可安全写入 MessagePack 的合法模板 GUID：
+    /// 原版卡与原位 Patch 卡原样返回自身 GUID；系统海克斯与 Mod 自定义卡确定性映射为独立 RFC 4122 UUIDv5，
+    /// 回传 <paramref name="customCardId"/> 并递增绑定版本号，绝不再借壳回退到其他原版卡。
     /// </summary>
     private Guid ResolveWireTemplateGuid(string logicalTemplateId, out string? customCardId)
     {
         customCardId = null;
+        if (string.IsNullOrWhiteSpace(logicalTemplateId))
+            return Guid.Empty;
+
         var poolTpl = _pool.Get(logicalTemplateId);
-        // P0-25：原位 Patch 卡绝不误判为借壳自定义卡，亦不递增 VisualBindingsRevision
+        // P0-25：原位 Patch 卡绝不误判为自定义卡，亦不递增 VisualBindingsRevision
         if (poolTpl != null && poolTpl.IsPatchOverride)
         {
-            if (Guid.TryParse(logicalTemplateId, out var patchDirect))
+            if (Guid.TryParse(logicalTemplateId, out var patchDirect) && patchDirect != Guid.Empty)
                 return patchDirect;
         }
 
         string safeWireId = _pool.ResolveSafeWireTemplateId(logicalTemplateId);
-        if (!string.Equals(safeWireId, logicalTemplateId, StringComparison.OrdinalIgnoreCase))
-        {
-            customCardId = logicalTemplateId;
+        if (!Guid.TryParse(safeWireId, out var wireGuid) || wireGuid == Guid.Empty)
+            wireGuid = StandaloneCardIdentity.ResolveWireGuid(logicalTemplateId);
+
+        customCardId = RunState.ResolveCustomCardId(logicalTemplateId, wireGuid, poolTpl);
+        if (customCardId != null)
             _run.VisualBindingsRevision++;
-        }
 
-        if (Guid.TryParse(safeWireId, out var parsed))
-            return parsed;
-
-        if (Guid.TryParse(logicalTemplateId, out var direct))
-            return direct;
-
-        // D3-P2-07：按卡牌实际类型动态挑选有效原版白名单模板 GUID 兜底（防止自定义 Skill / EventEncounter 误借物品视觉壳）
-        customCardId ??= logicalTemplateId;
-        _run.VisualBindingsRevision++;
-        string? fallbackType = poolTpl?.Type ?? _repo.GetCard(logicalTemplateId)?.Type;
-        if (!string.IsNullOrWhiteSpace(fallbackType))
-        {
-            foreach (var cand in _pool.OfType(fallbackType))
-            {
-                if (!cand.IsCustomModCard &&
-                    _pool.IsAssetValid(cand.Id) &&
-                    Guid.TryParse(cand.Id, out var typedFallback))
-                {
-                    return typedFallback;
-                }
-            }
-        }
-        return Guid.Parse("5e17cfc3-25c0-4a74-8a33-07ee972e6f6e");
+        return wireGuid;
     }
 
     internal static bool IsDeprecatedEnchantmentName(string? name)
@@ -729,7 +712,7 @@ public sealed class ShopEngine
 
     /// <summary>
     /// 发放原生 3 选 1 海克斯强化货架（零小时消耗，复用原生 ERunState.Encounter + Skill 选卡界面与免费 RerollCommand）。
-    /// 每张海克斯以合法白名单 Skill GUID 借壳，并绑定 CustomCardId = "sys_hextech:&lt;id&gt;" 与零副作用虚拟 CoreCard。
+    /// 每张海克斯以独立原生 RFC 4122 UUIDv5 写入动态 GameData.db，并绑定 CustomCardId = "sys_hextech:&lt;id&gt;" 与零副作用虚拟 CoreCard。
     /// </summary>
     public List<IGameSimEvent> DealHextechAugmentOffer(int stage, bool isReroll = false)
     {
@@ -829,7 +812,7 @@ public sealed class ShopEngine
         var entry = new RunState.CardEntry
         {
             InstanceId = instId,
-            TemplateId = Guid.Parse(aug.BaseVisualTemplateId),
+            TemplateId = StandaloneCardIdentity.ResolveWireGuid(aug.VisualBindingId),
             CustomCardId = aug.VisualBindingId,
             Type = ECardType.Skill,
             Size = ECardSize.Small,
@@ -5425,6 +5408,39 @@ public sealed class ShopEngine
         return entry;
     }
 
+    private int GetEffectiveMaxEnchantmentSlots(CardInstance? previewCard = null)
+    {
+        int runSlots = _run.GetMaxEnchantmentSlots();
+        int ruleSlots = HextechAugmentCatalog.ComputeMaxEnchantmentSlots(
+            ActiveRules ?? _run.CustomRules,
+            _run.ActiveHextechIds);
+        int cardFloor = previewCard != null ? previewCard.NonTinyEnchantmentCount : 1;
+        return Math.Clamp(Math.Max(Math.Max(runSlots, ruleSlots), cardFloor), 1, CardInstance.UnlimitedEnchantmentSlots);
+    }
+
+    private PlayerState CreateLocalShelfPreviewPlayerState(CardInstance? inst = null)
+    {
+        int maxHp = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth);
+        int prestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, GameDefaults.StartingPrestige);
+        int gold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
+        int income = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, GameDefaults.StartingIncome);
+        int maxEnchantmentSlots = GetEffectiveMaxEnchantmentSlots(inst);
+        var preview = new PlayerState("shelf_preview", "shelf_preview", _run.Hero.ToString(), maxHp, prestige, gold, unlockedHandSlots: 10, initialIncome: income)
+        {
+            Day = (int)_run.Day,
+            Hour = (int)_run.Hour,
+            Level = Math.Max(1, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
+            Wins = (int)_run.Victories,
+            Losses = (int)_run.Defeats,
+            MaxEnchantmentSlots = maxEnchantmentSlots,
+        };
+        // SA-05：统一经 ApplyLayeredPlayerStateTo 完整同步 Base/Hour/Day/Aura 全部 9 层与 Custom_* 玩家属性
+        _run.ApplyLayeredPlayerStateTo(preview);
+        // 保底不低于 ShopEngine.ActiveRules 与预览卡实际多附魔层数，防止 ApplyLayeredPlayerStateTo 仅按 _run.CustomRules 回落截断
+        preview.MaxEnchantmentSlots = Math.Max(preview.MaxEnchantmentSlots, maxEnchantmentSlots);
+        return preview;
+    }
+
     private void ApplyOptionalEnchantment(RunState.CardEntry entry, string? enchantmentName)
     {
         if (string.IsNullOrWhiteSpace(enchantmentName)) return;
@@ -5432,7 +5448,7 @@ public sealed class ShopEngine
 
         if (entry.CoreCard != null)
         {
-            int maxSlots = _run.GetMaxEnchantmentSlots();
+            int maxSlots = GetEffectiveMaxEnchantmentSlots(entry.CoreCard);
             int prevExtras = entry.CoreCard.ExtraEnchantments.Count;
             entry.CoreCard.ApplyEnchantmentWithSlotLimit(ench.ToString(), DurationTarget.Permanent, preventOverride: false, maxSlots: maxSlots);
             entry.Enchantment = !string.IsNullOrEmpty(entry.CoreCard.Enchantment) &&
@@ -5459,24 +5475,11 @@ public sealed class ShopEngine
     private void ApplyLocalShelfAuraAndSync(RunState.CardEntry entry, CardInstance inst, bool isFree)
     {
         bool needsLocalAuraPreview = entry.Type is ECardType.Item or ECardType.Skill or ECardType.SocketEffect
-            && (inst.ActiveAuras.Count > 0 || !string.IsNullOrEmpty(inst.Enchantment) || inst.IsTiny);
+            && (inst.ActiveAuras.Count > 0 || !string.IsNullOrEmpty(inst.Enchantment) || inst.ExtraEnchantments.Count > 0 || inst.IsTiny);
         if (needsLocalAuraPreview)
         {
             int origSlot = inst.StartSlot;
-            int maxHp = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth);
-            int prestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, GameDefaults.StartingPrestige);
-            int gold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
-            int income = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, GameDefaults.StartingIncome);
-            var preview = new PlayerState("shelf_preview", "shelf_preview", _run.Hero.ToString(), maxHp, prestige, gold, unlockedHandSlots: 10, initialIncome: income)
-            {
-                Day = (int)_run.Day,
-                Hour = (int)_run.Hour,
-                Level = Math.Max(1, _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
-                Wins = (int)_run.Victories,
-                Losses = (int)_run.Defeats,
-            };
-            // SA-05：统一经 ApplyLayeredPlayerStateTo 完整同步 Base/Hour/Day/Aura 全部 9 层与 Custom_* 玩家属性
-            _run.ApplyLayeredPlayerStateTo(preview);
+            var preview = CreateLocalShelfPreviewPlayerState(inst);
             if (entry.Type == ECardType.Skill)
                 preview.Skills.Add(inst);
             else if (entry.Type == ECardType.SocketEffect)
@@ -6452,6 +6455,7 @@ public sealed class ShopEngine
         int hpMax = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.HealthMax, GameDefaults.StartingHealth);
         int prestige = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Prestige, GameDefaults.StartingPrestige);
         int gold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, GameDefaults.StartingGold);
+        int maxEnchantmentSlots = GetEffectiveMaxEnchantmentSlots();
         var ps = new PlayerState("query", "query", hero, hpMax, prestige, gold, 10)
         {
             Day = day,
@@ -6460,6 +6464,7 @@ public sealed class ShopEngine
             Wins = (int)_run.Victories,
             Losses = (int)_run.Defeats,
             FatesUsed = _run.HasVisitedFates,
+            MaxEnchantmentSlots = maxEnchantmentSlots,
         };
         if (_run.ExclusionSetInitialized)
         {
@@ -6471,12 +6476,15 @@ public sealed class ShopEngine
         ps.Stash.UnlockedMask = 1023;
         // D2-P1-08：使用单一共享正向分层装配器，装齐 Hour/Day/Aura 全部 9 层修饰字典，彻底消灭漏装限时层与反除归零
         _run.ApplyLayeredPlayerStateTo(ps);
+        ps.MaxEnchantmentSlots = Math.Max(ps.MaxEnchantmentSlots, maxEnchantmentSlots);
 
         foreach (var c in _run.Cards.Values
             .Where(c => c.Owner == ECombatantId.Player && c.CoreCard != null)
             .OrderBy(c => c.Socket.HasValue ? (int)c.Socket.Value : int.MaxValue))
         {
             var copy = CloneCardForQuery(c.CoreCard!, c.Socket);
+            if (copy.NonTinyEnchantmentCount > ps.MaxEnchantmentSlots)
+                ps.MaxEnchantmentSlots = Math.Clamp(copy.NonTinyEnchantmentCount, 1, CardInstance.UnlimitedEnchantmentSlots);
             if (c.Type == ECardType.SocketEffect)
             {
                 ps.SocketEffects.Add(copy);

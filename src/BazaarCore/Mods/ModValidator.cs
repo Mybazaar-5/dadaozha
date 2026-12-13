@@ -12,7 +12,7 @@ namespace BazaarCore.Mods;
 /// V13.1 工业级 Mod 防 Bug 10 道铁闸校验与 Kahn 拓扑排序引擎：
 /// 1. Schema 结构、废字段拦截与 tiers.*.abilityIds 完整性；
 /// 2. ID 命名空间防撞与 Kahn 拓扑排序防循环依赖；
-/// 3. baseVisualTemplateId 白名单 + 同 Type + Item 同 Size 硬校验；
+/// 3. 零借壳独立身份与纯净中性 ArtKey 硬校验（CustomId/UUIDv5 不撞原版库 + Type/Size 命中纯净中性 ArtKey；老包 baseVisualTemplateId 仅给 Info 提示并完全忽略）；
 /// 4. 全量 $type / Trigger / Prerequisite / 属性名递归白名单（杜绝 UnknownRuleTypes）；
 /// 5. 冷却 [1000,60000]ms / 数值上界 / 光环倍率 / 自充能死循环静态拦截；
 /// 6. 奇遇跳转图三色 DFS 防环、防悬空与防死胡同；
@@ -446,8 +446,8 @@ public static partial class ModValidator
             RunGate2IdsAndNamespace(targetPkg, baseRepo, globalCardIds, globalModeIds, globalMonsterIds, localCardIds, localModeIds, localMonsterIds, list);
         }));
 
-        // Gate #3: baseVisualTemplateId 白名单 + 同 Type + Item 同 Size
-        gates.Add(ExecuteGate(3, "visual_whitelist_and_size", "闸门 3：白名单视觉载体与同 Type/Size 防白块穿模", list =>
+        // Gate #3: 零借壳独立 UUIDv5 与纯净中性 ArtKey 校验
+        gates.Add(ExecuteGate(3, "visual_whitelist_and_size", "闸门 3：零借壳独立 UUIDv5 与纯净中性 ArtKey 校验", list =>
         {
             RunGate3VisualWhitelist(targetPkg, baseRepo, validVisualWhitelist, list);
         }));
@@ -746,6 +746,7 @@ public static partial class ModValidator
         {
             string evId = string.IsNullOrWhiteSpace(ev.EventId) ? "<unnamed-event>" : ev.EventId.Trim();
             CheckLegacyExtensionFields(modId, evId, ev.ExtensionData, issues);
+            ev.CombatMonster?.NormalizeLegacyFlatFields();
             if (!double.IsFinite(ev.Weight) || ev.Weight < 0.0)
             {
                 issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_EVENT_WEIGHT",
@@ -758,10 +759,31 @@ public static partial class ModValidator
                     $"自定义奇遇 '{evId}' 的天数窗 [{ev.MinDay}, {ev.MaxDay}] 非法（必须满足 1 <= minDay <= maxDay）。",
                     evId, GateId: 1, FixHintZh: "将 minDay/maxDay 调整为合法范围，例如 minDay=1, maxDay=99。"));
             }
-            CheckCardSchema(ev.ToCardDefinition());
+            var evCardDef = ev.ToCardDefinition();
+            CheckCardSchema(evCardDef);
+            bool isCombatEncounter = string.Equals(evCardDef.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase);
+            bool isDayStartMirrorBoss = string.Equals(ev.BossType?.Trim(), "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
+            if (isCombatEncounter && !isDayStartMirrorBoss)
+            {
+                int validMonsterItemCount = ev.CombatMonster?.Player?.Hand?.Items?
+                    .Count(it => it != null && !string.IsNullOrWhiteSpace(it.TemplateId)) ?? 0;
+                if (ev.CombatMonster == null || ev.CombatMonster.Player == null || validMonsterItemCount == 0)
+                {
+                    issues.Add(new ModValidationIssue(
+                        ModValidationSeverity.Error,
+                        modId,
+                        "COMBAT_MONSTER_EMPTY_LOADOUT",
+                        $"战斗遭遇 '{evId}' 缺少有效野怪或装备配置（combatMonster.player.hand.items 为空），将导致进入战斗出现 0 装备空白怪。",
+                        evId,
+                        GateId: 1,
+                        FixHintZh: "请为 combatMonster 配置标准 player.attributes（HealthMax/Level）与至少 1 件 player.hand.items 合法装备。"));
+                }
+            }
             foreach (var step in ev.Steps)
                 CheckCardSchema(step);
         }
+        foreach (var mon in pkg.Monsters)
+            mon?.NormalizeLegacyFlatFields();
         foreach (var patch in pkg.Patches)
         {
             string pid = string.IsNullOrWhiteSpace(patch.TargetTemplateId) ? "<unnamed-patch>" : patch.TargetTemplateId.Trim();
@@ -1169,65 +1191,97 @@ public static partial class ModValidator
         IReadOnlySet<string>? validVisualWhitelist,
         List<ModValidationIssue> issues)
     {
+        _ = validVisualWhitelist;
         string modId = pkg.Manifest.Id;
 
-        void CheckCardCarrier(CustomCardDefinition card)
+        void CheckStandaloneIdentity(CustomCardDefinition card)
         {
             string cid = string.IsNullOrWhiteSpace(card.CustomId) ? "<unnamed>" : card.CustomId.Trim();
-            if (string.IsNullOrWhiteSpace(card.BaseVisualTemplateId))
+
+#pragma warning disable CS0618
+            if (!string.IsNullOrWhiteSpace(card.BaseVisualTemplateId))
             {
-                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "MISSING_BASE_VISUAL_ID",
-                    $"自定义卡 '{cid}' 必须声明合法的 baseVisualTemplateId 以防客户端白块。",
-                    cid, GateId: 3, FixHintZh: "通过工坊搜索原版白名单卡或执行 python tools/mod_sdk_cli.py clone-card --search 选择同 Type 同 Size 的原版 GUID。"));
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Info,
+                    modId,
+                    "DEPRECATED_BASE_VISUAL_ID",
+                    $"自定义卡 '{cid}' 仍包含已废弃的 baseVisualTemplateId 字段；零借壳架构已 100% 忽略该字段并自动生成独立原生 UUIDv5，建议从 JSON 中移除。",
+                    cid,
+                    GateId: 3,
+                    FixHintZh: "可直接删除 JSON 中的 baseVisualTemplateId 字段，引擎将按 customId 自动生成独立 UUIDv5 并分配纯净中性画框。"));
+            }
+#pragma warning restore CS0618
+
+            if (string.IsNullOrWhiteSpace(card.CustomId))
+            {
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    modId,
+                    "INVALID_STANDALONE_CUSTOM_ID",
+                    "自定义卡缺少合法的 customId，无法生成独立 UUIDv5。",
+                    cid,
+                    GateId: 3,
+                    FixHintZh: "请提供非空的 <mod-id>:<slug> 格式 customId。"));
                 return;
             }
 
-            string baseId = card.BaseVisualTemplateId.Trim();
-            card.BaseVisualTemplateId = baseId;
-
-            if (validVisualWhitelist != null && !validVisualWhitelist.Contains(baseId))
+            if (baseRepo.CardsById.ContainsKey(cid))
             {
-                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "BASE_VISUAL_NOT_IN_WHITELIST",
-                    $"自定义卡 '{cid}' 的 baseVisualTemplateId '{baseId}' 不在客户端合法资产白名单 valid_card_ids.json（3,368 张）中。",
-                    cid, GateId: 3, FixHintZh: "切勿编造 GUID，请从工坊白名单检索库选取合法原版载体 GUID。"));
-            }
-
-            var baseTpl = baseRepo.GetCard(baseId);
-            if (baseTpl == null)
-            {
-                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "BASE_VISUAL_NOT_FOUND",
-                    $"自定义卡 '{cid}' 的 baseVisualTemplateId '{baseId}' 在 GameData.db 中不存在。",
-                    cid, GateId: 3, FixHintZh: "请使用工坊或 CLI 检索真实存在的原版卡 GUID。"));
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    modId,
+                    "CUSTOM_ID_COLLIDES_VANILLA",
+                    $"自定义卡 customId '{cid}' 与原版 GameData.db 卡牌 ID 冲突。",
+                    cid,
+                    GateId: 3,
+                    FixHintZh: "自定义卡请使用独立命名空间 <mod-id>:<slug>，严禁复用原版卡 GUID（修改原版卡请使用 patches/*.json）。"));
                 return;
             }
 
-            if (!string.Equals(baseTpl.Type, card.Type, StringComparison.Ordinal))
+            Guid wireGuid = StandaloneCardIdentity.ResolveWireGuid(cid);
+            string wireGuidStr = StandaloneCardIdentity.ResolveWireGuidString(cid);
+            if (wireGuid == Guid.Empty || string.IsNullOrEmpty(wireGuidStr))
             {
-                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "BASE_VISUAL_TYPE_MISMATCH",
-                    $"自定义卡 '{cid}' (Type={card.Type}) 与载体卡 '{baseId}' (Type={baseTpl.Type}) 类型不一致。",
-                    cid, GateId: 3, FixHintZh: $"请选择 Type=\"{card.Type}\" 的原版载体卡。"));
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    modId,
+                    "INVALID_STANDALONE_GUID",
+                    $"自定义卡 '{cid}' 无法派生有效的独立 Wire GUID。",
+                    cid,
+                    GateId: 3));
+                return;
             }
 
-            if (string.Equals(card.Type, "Item", StringComparison.Ordinal)
-                && !string.Equals(baseTpl.Size, card.Size, StringComparison.OrdinalIgnoreCase))
+            if (baseRepo.CardsById.ContainsKey(wireGuidStr))
             {
-                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "BASE_VISUAL_SIZE_MISMATCH",
-                    $"自定义物品 '{cid}' (Size={card.Size}) 与载体物品 '{baseId}' (Size={baseTpl.Size}) 尺寸不一致，将导致 3D 卡框穿模。",
-                    cid, GateId: 3, FixHintZh: $"请更换为 Size=\"{card.Size}\" 的原版白名单物品作为 baseVisualTemplateId。"));
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    modId,
+                    "STANDALONE_GUID_COLLIDES_VANILLA",
+                    $"自定义卡 '{cid}' 派生的独立 GUID '{wireGuidStr}' 与原版 GameData.db 卡牌 ID 碰撞。",
+                    cid,
+                    GateId: 3,
+                    FixHintZh: "请更换 customId（例如加入 mod 前缀），确保派生 UUIDv5 绝不命中原版卡库。"));
             }
 
-            if (card.Type is "Item" or "Skill" && string.IsNullOrWhiteSpace(baseTpl.ArtKey))
+            if (!StandaloneCardIdentity.HasValidNeutralArtKey(card.Type, card.Size))
             {
-                issues.Add(new ModValidationIssue(ModValidationSeverity.Warning, modId, "BASE_VISUAL_EMPTY_ARTKEY",
-                    $"载体卡 '{baseId}' 的 ArtKey 为空，建议换用带完整原版卡面的载体模板。", cid, GateId: 3));
+                issues.Add(new ModValidationIssue(
+                    ModValidationSeverity.Error,
+                    modId,
+                    "INVALID_STANDALONE_TYPE_OR_SIZE",
+                    $"自定义卡 '{cid}' 的 Type='{card.Type}' / Size='{card.Size}' 无法匹配纯净中性 ArtKey 分类。",
+                    cid,
+                    GateId: 3,
+                    FixHintZh: "请确认 type 属于 Item/Skill/EventEncounter/EncounterStep/CombatEncounter/PedestalEncounter，且 Item 的 size 为 Small/Medium/Large。"));
             }
         }
 
-        foreach (var c in pkg.Cards) CheckCardCarrier(c);
+        foreach (var c in pkg.Cards) CheckStandaloneIdentity(c);
         foreach (var ev in pkg.Events)
         {
-            CheckCardCarrier(ev.ToCardDefinition());
-            foreach (var st in ev.Steps) CheckCardCarrier(st);
+            CheckStandaloneIdentity(ev.ToCardDefinition());
+            foreach (var st in ev.Steps) CheckStandaloneIdentity(st);
         }
     }
 
@@ -2731,8 +2785,7 @@ public static partial class ModValidator
 
         foreach (var card in pkg.Cards)
         {
-            var baseTpl = baseRepo.GetCard(card.BaseVisualTemplateId) ?? new CardTemplate { Id = card.BaseVisualTemplateId, Type = card.Type, Size = card.Size };
-            var renderedTpl = card.ToCardTemplate(baseTpl, modId);
+            var renderedTpl = card.ToCardTemplate(modId);
             CheckTextAndRender(card.CustomId, card.TitleZh, card.DescZh, card.ActiveTooltipsZh, card.PassiveTooltipsZh, card.EnchantTooltipsZh, renderedTpl, requireTitleAndDesc: true);
 
             // V14.2 问题 2 提示：若常规可刷新商店物品仅勾选了 Common，提醒作者它只会出现在 Curio 等中立池而非杰杰等常规英雄商店
@@ -3183,16 +3236,31 @@ public static partial class ModValidator
                 GateId: 10));
         }
 
-        // 检查所有新卡视觉绑定均可安全映射回白名单 Wire GUID（HeroPortrait 英雄立绘绑定跳过卡牌 GUID 白名单检查）
+        // 检查所有新卡视觉绑定均已归入零借壳独立 GUID（原位 Patch 验证目标原版卡有效，HeroPortrait 跳过卡牌 GUID 校验）
         foreach (var (cid, binding) in sandbox.VisualBindingsByCustomId)
         {
             if (string.Equals(binding.VisualTarget, "HeroPortrait", StringComparison.OrdinalIgnoreCase))
                 continue;
-            if (string.IsNullOrWhiteSpace(binding.BaseVisualTemplateId)
-                || (validVisualWhitelist != null && !validVisualWhitelist.Contains(binding.BaseVisualTemplateId)))
+            if (binding.IsPatchOverride)
+            {
+                if (string.IsNullOrWhiteSpace(binding.BaseVisualTemplateId)
+                    || !baseRepo.CardsById.ContainsKey(binding.BaseVisualTemplateId))
+                {
+                    issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "WIRE_TEMPLATE_ID_UNSAFE",
+                        $"原位补丁 '{cid}' 未能指向合法原版模板 GUID（TargetTemplateId='{binding.BaseVisualTemplateId}'）。",
+                        cid, GateId: 10));
+                }
+                continue;
+            }
+
+            if (binding.IsCustomBorrowShell
+                || string.IsNullOrWhiteSpace(binding.StandaloneTemplateId)
+                || !Guid.TryParse(binding.StandaloneTemplateId, out var standaloneGuid)
+                || standaloneGuid == Guid.Empty
+                || baseRepo.CardsById.ContainsKey(binding.StandaloneTemplateId))
             {
                 issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "WIRE_TEMPLATE_ID_UNSAFE",
-                    $"自定义卡 '{cid}' 无法安全映射为白名单 Wire 模板 GUID（BaseVisualTemplateId='{binding.BaseVisualTemplateId}'）。",
+                    $"自定义卡 '{cid}' 未能安全映射为独立零借壳 Wire 模板 GUID（StandaloneTemplateId='{binding.StandaloneTemplateId}'）。",
                     cid, GateId: 10));
             }
         }
@@ -3313,9 +3381,8 @@ public static partial class ModValidator
             string curModId = current.Manifest.Id;
             foreach (var c in current.Cards)
             {
-                var baseTpl = baseRepo.GetCard(c.BaseVisualTemplateId);
-                if (baseTpl != null)
-                    merged[c.CustomId] = c.ToCardTemplate(baseTpl, curModId);
+                if (!string.IsNullOrWhiteSpace(c.CustomId))
+                    merged[c.CustomId] = c.ToCardTemplate(curModId);
             }
             foreach (var p in current.Patches)
             {
@@ -3328,12 +3395,12 @@ public static partial class ModValidator
             foreach (var ev in current.Events)
             {
                 var evDef = ev.ToCardDefinition();
-                var evBase = baseRepo.GetCard(evDef.BaseVisualTemplateId);
-                if (evBase != null) merged[evDef.CustomId] = evDef.ToCardTemplate(evBase, curModId);
+                if (!string.IsNullOrWhiteSpace(evDef.CustomId))
+                    merged[evDef.CustomId] = evDef.ToCardTemplate(curModId);
                 foreach (var st in ev.Steps)
                 {
-                    var stBase = baseRepo.GetCard(st.BaseVisualTemplateId);
-                    if (stBase != null) merged[st.CustomId] = st.ToCardTemplate(stBase, curModId);
+                    if (!string.IsNullOrWhiteSpace(st.CustomId))
+                        merged[st.CustomId] = st.ToCardTemplate(curModId);
                 }
                 if (ev.CombatMonster != null) monsters.Add(ev.CombatMonster);
             }

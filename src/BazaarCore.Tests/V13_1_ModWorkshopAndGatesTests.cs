@@ -33,9 +33,7 @@ namespace BazaarCore.Tests;
 [Xunit.Collection("GlobalStaticState")]
 public sealed class V13_1_ModWorkshopAndGatesTests
 {
-    private const string KukriTemplateId = "03b1fd16-6b0d-4847-a76f-6c586f7c5958"; // Small Item 白名单载体
-    private const string EventCarrierId = "11287697-dd45-4edc-9539-780a26001043";  // EventEncounter 白名单载体
-    private const string StepCarrierId = "0659ca31-9f4d-412e-84b2-d535b502afa6";   // EncounterStep 白名单载体
+    private const string KukriTemplateId = "03b1fd16-6b0d-4847-a76f-6c586f7c5958"; // 原版 Small Item（用于原位 Patch 与碰撞测试）
 
     private static readonly Lazy<SharedContext> Shared = new(LoadShared);
 
@@ -128,7 +126,6 @@ public sealed class V13_1_ModWorkshopAndGatesTests
         return new CustomCardDefinition
         {
             CustomId = $"{modId}:{slug}",
-            BaseVisualTemplateId = KukriTemplateId,
             Type = "Item",
             Size = "Small",
             StartingTier = "Bronze",
@@ -253,11 +250,9 @@ public sealed class V13_1_ModWorkshopAndGatesTests
     [Fact]
     public void Test02_TooltipFormatter_RendersAttrPlaceholdersAcrossAllTiers()
     {
-        var data = Shared.Value;
-        var baseKukri = data.RawRepo.GetCard(KukriTemplateId)!;
         var cardDef = BuildHealthySmallWeapon("demo-tip");
         cardDef.ActiveTooltipsZh = ["造成 {attr.DamageAmount} 点伤害，冷却 {attr.CooldownMax} 秒，不存在属性 {attr.NoSuchKey}"];
-        var tpl = cardDef.ToCardTemplate(baseKukri, "demo-tip");
+        var tpl = cardDef.ToCardTemplate("demo-tip");
 
         var bronzeLines = TooltipFormatter.FormatTooltips(new CardInstance(tpl, CardTier.Bronze));
         var diamondLines = TooltipFormatter.FormatTooltips(new CardInstance(tpl, CardTier.Diamond));
@@ -342,7 +337,6 @@ public sealed class V13_1_ModWorkshopAndGatesTests
                     {
                         EventId = "bad-legacy:ev_1",
                         EventType = "EventEncounter",
-                        BaseVisualTemplateId = EventCarrierId,
                         TitleZh = "测试奇遇",
                         DescZh = "描述",
                         Steps =
@@ -352,7 +346,6 @@ public sealed class V13_1_ModWorkshopAndGatesTests
                                 CustomId = "bad-legacy:step_1",
                                 Type = "EncounterStep",
                                 Size = "Medium",
-                                BaseVisualTemplateId = StepCarrierId,
                                 TitleZh = "坏选项",
                                 DescZh = "坏描述",
                                 ExtensionData = new Dictionary<string, JsonElement>
@@ -380,18 +373,22 @@ public sealed class V13_1_ModWorkshopAndGatesTests
             Assert.Contains(rep2.Gates[1].Issues, i => i.Code == "CIRCULAR_DEPENDENCY");
             Assert.Contains(rep2.Gates[1].Issues, i => i.Code == "ID_NAMESPACE_VIOLATION");
 
-            // (3) Gate #3：伪造白名单外 GUID + Item 错 Size
-            var badCarrierPkg = new ModPackage { RootDirectory = tmpDir, Manifest = new ModManifest { Id = "bad-carrier", Name = "坏载体", Version = "1.0.0", Scope = "multiplayer-safe" } };
-            var fakeCard = BuildHealthySmallWeapon("bad-carrier", "fake_guid");
-            fakeCard.BaseVisualTemplateId = "00000000-0000-0000-0000-000000000000";
-            var wrongSizeCard = BuildHealthySmallWeapon("bad-carrier", "wrong_size");
-            wrongSizeCard.Size = "Large"; // 载体 Kukri 是 Small
-            badCarrierPkg.Cards.Add(fakeCard);
-            badCarrierPkg.Cards.Add(wrongSizeCard);
-            var rep3 = ModValidator.RunTenGateValidation(badCarrierPkg, null, data.RawRepo, data.ValidWhitelist, runDynamicGates: false);
+            // (3) Gate #3：零借壳独立身份校验（自定义卡撞原版 ID + 非法 Size 拦截 + 废弃 baseVisualTemplateId 仅报 Info）
+            var badIdentityPkg = new ModPackage { RootDirectory = tmpDir, Manifest = new ModManifest { Id = "bad-identity", Name = "坏独立身份", Version = "1.0.0", Scope = "multiplayer-safe" } };
+            var collideVanillaCard = BuildHealthySmallWeapon("bad-identity", "collide_vanilla");
+            collideVanillaCard.CustomId = KukriTemplateId; // 故意撞原版 GUID
+            var wrongSizeCard = BuildHealthySmallWeapon("bad-identity", "wrong_size");
+            wrongSizeCard.Size = "Giant"; // 非法尺寸
+#pragma warning disable CS0618
+            wrongSizeCard.BaseVisualTemplateId = KukriTemplateId; // 废弃字段应同时给出 Info 提示
+#pragma warning restore CS0618
+            badIdentityPkg.Cards.Add(collideVanillaCard);
+            badIdentityPkg.Cards.Add(wrongSizeCard);
+            var rep3 = ModValidator.RunTenGateValidation(badIdentityPkg, null, data.RawRepo, data.ValidWhitelist, runDynamicGates: false);
             Assert.False(rep3.Passed);
-            Assert.Contains(rep3.Gates[2].Issues, i => i.Code == "BASE_VISUAL_NOT_IN_WHITELIST");
-            Assert.Contains(rep3.Gates[2].Issues, i => i.Code == "BASE_VISUAL_SIZE_MISMATCH");
+            Assert.Contains(rep3.Gates[2].Issues, i => i.Severity == ModValidationSeverity.Error && i.Code == "CUSTOM_ID_COLLIDES_VANILLA");
+            Assert.Contains(rep3.Gates[2].Issues, i => i.Severity == ModValidationSeverity.Error && i.Code == "INVALID_STANDALONE_TYPE_OR_SIZE");
+            Assert.Contains(rep3.Gates[2].Issues, i => i.Severity == ModValidationSeverity.Info && i.Code == "DEPRECATED_BASE_VISUAL_ID");
 
             // (4) Gate #4：未登记前置 TPrerequisitePlayerAttribute + 非法 $type + 拼写错误属性 targetMod
             var badRulePkg = new ModPackage { RootDirectory = tmpDir, Manifest = new ModManifest { Id = "bad-rule", Name = "坏规则", Version = "1.0.0", Scope = "multiplayer-safe" } };
@@ -460,12 +457,12 @@ public sealed class V13_1_ModWorkshopAndGatesTests
                 {
                     new CustomEventDefinition
                     {
-                        EventId = "bad-dag:ev_a", EventType = "EventEncounter", BaseVisualTemplateId = EventCarrierId, TitleZh = "A", DescZh = "A",
+                        EventId = "bad-dag:ev_a", EventType = "EventEncounter", TitleZh = "A", DescZh = "A",
                         Steps =
                         {
                             new CustomCardDefinition
                             {
-                                CustomId = "bad-dag:step_a", Type = "EncounterStep", Size = "Medium", BaseVisualTemplateId = StepCarrierId,
+                                CustomId = "bad-dag:step_a", Type = "EncounterStep", Size = "Medium",
                                 TitleZh = "去B", DescZh = "去B",
                                 NextEncounterOnSelection = [new NextEncounterOption { Id = "bad-dag:ev_b" }]
                             }
@@ -473,12 +470,12 @@ public sealed class V13_1_ModWorkshopAndGatesTests
                     },
                     new CustomEventDefinition
                     {
-                        EventId = "bad-dag:ev_b", EventType = "EventEncounter", BaseVisualTemplateId = EventCarrierId, TitleZh = "B", DescZh = "B",
+                        EventId = "bad-dag:ev_b", EventType = "EventEncounter", TitleZh = "B", DescZh = "B",
                         Steps =
                         {
                             new CustomCardDefinition
                             {
-                                CustomId = "bad-dag:step_b", Type = "EncounterStep", Size = "Medium", BaseVisualTemplateId = StepCarrierId,
+                                CustomId = "bad-dag:step_b", Type = "EncounterStep", Size = "Medium",
                                 TitleZh = "回A", DescZh = "回A",
                                 NextEncounterOnSelection = [new NextEncounterOption { Id = "bad-dag:ev_a" }, new NextEncounterOption { Id = "bad-dag:ghost_missing" }]
                             }
@@ -655,7 +652,12 @@ public sealed class V13_1_ModWorkshopAndGatesTests
 
             var blueprintJson = await http.GetFromJsonAsync<JsonElement>($"/api/workshop/base-cards/{KukriTemplateId}");
             Assert.True(blueprintJson.GetProperty("isWhitelisted").GetBoolean());
-            Assert.Equal(KukriTemplateId, blueprintJson.GetProperty("cloneDraftTemplate").GetProperty("baseVisualTemplateId").GetString());
+            var cloneDraftEl = blueprintJson.GetProperty("cloneDraftTemplate");
+            string? draftBvt = cloneDraftEl.TryGetProperty("baseVisualTemplateId", out var bvtProp) ? bvtProp.GetString() : null;
+            Assert.True(string.IsNullOrWhiteSpace(draftBvt), "零借壳克隆草稿不得再预填已废弃的 baseVisualTemplateId");
+            Assert.Equal("Item", cloneDraftEl.GetProperty("type").GetString());
+            Assert.Equal("Small", cloneDraftEl.GetProperty("size").GetString());
+            Assert.Equal(KukriTemplateId, blueprintJson.GetProperty("patchDraftTemplate").GetProperty("targetTemplateId").GetString());
 
             var catalogResp = await http.GetAsync("/api/workshop/rule-catalog");
             Assert.Equal(HttpStatusCode.OK, catalogResp.StatusCode);

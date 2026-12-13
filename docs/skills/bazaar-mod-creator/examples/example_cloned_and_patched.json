@@ -5,7 +5,6 @@
     "cards": [
       {
         "customId": "demo-forge:storm_kukri",
-        "baseVisualTemplateId": "03b1fd16-6b0d-4847-a76f-6c586f7c5958",
         "type": "Item",
         "size": "Small",
         "startingTier": "Bronze",

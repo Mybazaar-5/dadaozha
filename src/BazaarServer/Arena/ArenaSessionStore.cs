@@ -18,6 +18,7 @@ public sealed class ArenaItemSpec
     public int? Width { get; set; }
     public string Tier { get; set; } = "Bronze";
     public string? Enchantment { get; set; }
+    public List<string>? ExtraEnchantments { get; set; }
     public Dictionary<string, int>? Attributes { get; set; }
     public Dictionary<string, int>? PermanentAttributes { get; set; }
     public Dictionary<string, double>? PermanentAdd { get; set; }
@@ -39,6 +40,7 @@ public sealed class ArenaItemSpec
         Width = Width,
         Tier = Tier,
         Enchantment = Enchantment,
+        ExtraEnchantments = ExtraEnchantments != null ? new List<string>(ExtraEnchantments) : null,
         Attributes = Attributes != null ? new Dictionary<string, int>(Attributes, StringComparer.OrdinalIgnoreCase) : null,
         PermanentAttributes = PermanentAttributes != null ? new Dictionary<string, int>(PermanentAttributes, StringComparer.OrdinalIgnoreCase) : null,
         PermanentAdd = PermanentAdd != null ? new Dictionary<string, double>(PermanentAdd, StringComparer.OrdinalIgnoreCase) : null,

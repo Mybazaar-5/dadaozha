@@ -689,7 +689,8 @@ public sealed class ArenaDuelService
             await _simConcurrencyGate.WaitAsync(localCts.Token).ConfigureAwait(false);
             gateAcquired = true;
 
-            var sideAState = BuildPlayerStateFromSpec(sideA, "player", "ap", repo);
+            var accountRules = !string.IsNullOrWhiteSpace(accountId) ? _ruleStore.Get(accountId) : null;
+            var sideAState = BuildPlayerStateFromSpec(sideA, "player", "ap", repo, customRules: accountRules);
             var results = new List<ArenaMatchupItemDto>(opponents.Count);
             double winRateSum = 0.0;
 
@@ -698,7 +699,7 @@ public sealed class ArenaDuelService
             {
                 localCts.Token.ThrowIfCancellationRequested();
                 var oppSpec = opponents[idx];
-                var oppState = BuildPlayerStateFromSpec(oppSpec, $"arena_opp_{idx}", $"ao{idx}", repo);
+                var oppState = BuildPlayerStateFromSpec(oppSpec, $"arena_opp_{idx}", $"ao{idx}", repo, customRules: accountRules);
 
                 var opt = new ArenaMatchupOptions
                 {
@@ -1002,14 +1003,21 @@ public sealed class ArenaDuelService
             null));
 
         // 2. 克隆全新 Side A 战斗态（保留玩家开打前的拖拽站位，且绝不污染 arena.CurrentRun 的活卡实例）
+        var accountRules = !string.IsNullOrWhiteSpace(arena.AccountId) ? _ruleStore.Get(arena.AccountId) : null;
         var p1BoardEntries = run.Cards.Values
             .Where(c => c.Owner == ECombatantId.Player &&
                         c.Type is ECardType.Item or ECardType.Skill or ECardType.SocketEffect)
             .ToList();
-        var p1Core = BuildFreshCombatSideAFromRun(run, arena.SideA, p1BoardEntries);
+        var p1Core = BuildFreshCombatSideAFromRun(run, arena.SideA, p1BoardEntries, accountRules);
 
         // 3. 构建本轮全新对手 p2Core 与临时对手卡牌实体（带轮次唯一前缀，杜绝连播卡 ID 撞客户端 DisposedCards）
-        var p2Core = BuildPlayerStateFromSpec(oppSpec, "opponent", $"aopp_r{roundIdx}", repo);
+        var p2Core = BuildPlayerStateFromSpec(
+            oppSpec,
+            "opponent",
+            $"aopp_r{roundIdx}",
+            repo,
+            customRules: accountRules,
+            maxEnchantmentSlotsOverride: p1Core.MaxEnchantmentSlots);
         var oppEntries = BuildTransientOpponentEntries(p2Core, run, pool, repo);
 
         // 记录对手 Mod 自定义卡实例，确保战斗中与回放时正常显示自定义贴图与文案
@@ -1302,7 +1310,8 @@ public sealed class ArenaDuelService
         }
 
         // 实时重算局外光环（邻接加成/炉灶冰柜温控等）并增量刷新卡牌面板数值
-        RecalculateArenaOutOfCombatAuras(run, modCtx.Repository, events, dirtyCardIds);
+        var moveAccountRules = !string.IsNullOrWhiteSpace(arena.AccountId) ? _ruleStore.Get(arena.AccountId) : null;
+        RecalculateArenaOutOfCombatAuras(run, modCtx.Repository, events, dirtyCardIds, moveAccountRules);
 
         return new NetMessageAggregate(new List<INetMessage>
         {
@@ -1428,8 +1437,9 @@ public sealed class ArenaDuelService
         if (sideA.PercentDamageReduction > 0) run.SetBasePlayerAttribute(EPlayerAttributeType.PercentDamageReduction, Math.Clamp(sideA.PercentDamageReduction, 0, 100));
 
         // 构建 Side A 物品、技能与插槽效果，写入 run.Cards 与 run.HandGrid
+        var accountRules = !string.IsNullOrWhiteSpace(arena.AccountId) ? _ruleStore.Get(arena.AccountId) : null;
         arena.PlayerItemIndexByInstanceId.Clear();
-        var sideACore = BuildPlayerStateFromSpec(sideA, "player", "ap", repo, arena.PlayerItemIndexByInstanceId);
+        var sideACore = BuildPlayerStateFromSpec(sideA, "player", "ap", repo, arena.PlayerItemIndexByInstanceId, customRules: accountRules);
 
         foreach (var itemCi in sideACore.Hand.Cards)
         {
@@ -1457,7 +1467,7 @@ public sealed class ArenaDuelService
         }
 
         // 重算局外光环，使进入 3D 棋盘时玩家卡牌面板呈现真实光环后数值
-        RecalculateArenaOutOfCombatAuras(run, repo, events: null, dirtyCardIds: null);
+        RecalculateArenaOutOfCombatAuras(run, repo, events: null, dirtyCardIds: null, customRulesOverride: accountRules);
 
         // 发出当前轮 PvP 对手遭遇卡并配置对手头像信息
         if (arena.CurrentOpponent != null)
@@ -1515,16 +1525,85 @@ public sealed class ArenaDuelService
         return entry;
     }
 
+    /// <summary>
+    /// 计算竞技场盘面所需的最小安全附魔槽位上限：
+    /// 综合对局/账号自定义规则、激活海克斯（含盘面技能里的虚拟海克斯）、外部保底值与盘面所有卡牌当前已持有的最大非 Tiny 附魔层数，
+    /// 确保多附魔阵容在竞技场预览与对战中绝不被静默截断为单槽。
+    /// </summary>
+    private static int ResolveArenaMaxEnchantmentSlots(
+        RunState? run = null,
+        CustomRunRuleSet? customRules = null,
+        IEnumerable<CardInstance?>? cards = null,
+        IEnumerable<CardInstance?>? skills = null,
+        IEnumerable<ArenaSkillSpec>? specSkills = null,
+        int explicitSlotFloor = 1)
+    {
+        int slots = Math.Max(1, explicitSlotFloor);
+        if (run != null)
+            slots = Math.Max(slots, run.GetMaxEnchantmentSlots());
+
+        HashSet<string>? hexIds = null;
+        if (run?.ActiveHextechIds is { Count: > 0 })
+        {
+            hexIds = new HashSet<string>(run.ActiveHextechIds, StringComparer.OrdinalIgnoreCase);
+        }
+        if (skills != null)
+        {
+            foreach (string hid in HextechAugmentCatalog.ExtractActiveIdsFromSkills(skills.Where(s => s != null)!))
+            {
+                hexIds ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                hexIds.Add(hid);
+            }
+        }
+        if (specSkills != null)
+        {
+            foreach (var sk in specSkills)
+            {
+                if (sk == null || string.IsNullOrWhiteSpace(sk.TemplateId)) continue;
+                var hexMeta = HextechAugmentCatalog.TryGet(sk.TemplateId);
+                if (hexMeta != null)
+                {
+                    hexIds ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    hexIds.Add(hexMeta.Id);
+                }
+            }
+        }
+
+        if (customRules != null || hexIds is { Count: > 0 })
+            slots = Math.Max(slots, HextechAugmentCatalog.ComputeMaxEnchantmentSlots(customRules, hexIds));
+        if (run?.CustomRules != null && hexIds is { Count: > 0 })
+            slots = Math.Max(slots, HextechAugmentCatalog.ComputeMaxEnchantmentSlots(run.CustomRules, hexIds));
+
+        if (cards != null)
+        {
+            foreach (var card in cards)
+            {
+                if (card == null) continue;
+                int count = card.NonTinyEnchantmentCount;
+                if (count > slots)
+                    slots = count;
+            }
+        }
+
+        return Math.Clamp(slots, 1, CardInstance.UnlimitedEnchantmentSlots);
+    }
+
     private static PlayerState BuildFreshCombatSideAFromRun(
         RunState run,
         ArenaBoardSpec sideASpec,
-        List<RunState.CardEntry> p1BoardEntries)
+        List<RunState.CardEntry> p1BoardEntries,
+        CustomRunRuleSet? customRulesOverride = null)
     {
         int hpMax = Math.Max(1, sideASpec.HealthMax);
         int prestige = Math.Clamp(sideASpec.Prestige ?? 20, 1, 99);
         int gold = Math.Max(0, sideASpec.Gold);
         int income = Math.Max(0, sideASpec.Income ?? GameDefaults.StartingIncome);
         string heroStr = (run.Hero == EHero.Common ? EHero.Vanessa : run.Hero).ToString();
+        int maxEnchantmentSlots = ResolveArenaMaxEnchantmentSlots(
+            run: run,
+            customRules: customRulesOverride ?? run.CustomRules,
+            cards: p1BoardEntries.Select(e => e.CoreCard),
+            skills: p1BoardEntries.Where(e => e.Type == ECardType.Skill).Select(e => e.CoreCard));
 
         var ps = new PlayerState(
             playerId: "player",
@@ -1547,6 +1626,7 @@ public sealed class ArenaDuelService
             Shield = Math.Max(0, sideASpec.Shield),
             Burn = Math.Max(0, sideASpec.Burn),
             Poison = Math.Max(0, sideASpec.Poison),
+            MaxEnchantmentSlots = maxEnchantmentSlots,
         };
         ps.Attributes["Income"] = income;
         if (sideASpec.HealthRegen > 0) ps.Attributes["HealthRegen"] = sideASpec.HealthRegen;
@@ -1581,12 +1661,19 @@ public sealed class ArenaDuelService
         return ps;
     }
 
-    private static void RecalculateArenaOutOfCombatAuras(
+    private static PlayerState BuildArenaOutOfCombatLivePlayerState(
         RunState run,
-        GameDataRepository repo,
-        List<IGameSimEvent>? events,
-        HashSet<string>? dirtyCardIds)
+        CustomRunRuleSet? customRulesOverride = null)
     {
+        var ownedEntries = run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.CoreCard != null)
+            .ToList();
+        int maxEnchantmentSlots = ResolveArenaMaxEnchantmentSlots(
+            run: run,
+            customRules: customRulesOverride ?? run.CustomRules,
+            cards: ownedEntries.Select(c => c.CoreCard),
+            skills: ownedEntries.Where(c => c.Type == ECardType.Skill).Select(c => c.CoreCard));
+
         var p1Live = new PlayerState(
             playerId: "player",
             displayName: run.Username,
@@ -1600,9 +1687,23 @@ public sealed class ArenaDuelService
             Day = (int)Math.Max(1u, run.Day),
             Hour = (int)Math.Max(1u, run.Hour),
             Level = Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
+            MaxEnchantmentSlots = maxEnchantmentSlots,
         };
         run.ApplyLayeredPlayerStateTo(p1Live);
+        // 竞技场临时 RunState 的 CustomRules 常为 SandboxLab（默认 1 槽），须在 ApplyLayeredPlayerStateTo 后保底不低于盘面实际多附魔数与规则/海克斯上限
+        p1Live.MaxEnchantmentSlots = Math.Max(p1Live.MaxEnchantmentSlots, maxEnchantmentSlots);
         p1Live.Hand.UnlockedMask = run.UnlockedSlots;
+        return p1Live;
+    }
+
+    private static void RecalculateArenaOutOfCombatAuras(
+        RunState run,
+        GameDataRepository repo,
+        List<IGameSimEvent>? events,
+        HashSet<string>? dirtyCardIds,
+        CustomRunRuleSet? customRulesOverride = null)
+    {
+        var p1Live = BuildArenaOutOfCombatLivePlayerState(run, customRulesOverride);
 
         foreach (var entry in run.Cards.Values
                      .Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Item && c.CoreCard != null)
@@ -2057,6 +2158,7 @@ public sealed class ArenaDuelService
                     Width = Math.Clamp(it.Width > 0 ? it.Width : ParseWidthFromSize(sizeStr), 1, 3),
                     Tier = string.IsNullOrWhiteSpace(it.Tier) ? (tpl?.StartingTier ?? "Bronze") : it.Tier,
                     Enchantment = string.IsNullOrWhiteSpace(it.Enchantment) ? null : it.Enchantment,
+                    ExtraEnchantments = NormalizeExtraEnchantments(it.ExtraEnchantments, it.Enchantment),
                     Attributes = it.PermanentAttributes is { Count: > 0 }
                         ? new Dictionary<string, int>(it.PermanentAttributes, StringComparer.OrdinalIgnoreCase)
                         : null,
@@ -2173,6 +2275,7 @@ public sealed class ArenaDuelService
                     ZhName = ResolveCardLocalizedName(tpl, repo, it.Name, tpl?.InternalName, it.TemplateId),
                     Tier = string.IsNullOrWhiteSpace(it.Tier) ? (tpl?.StartingTier ?? "Bronze") : it.Tier.Trim(),
                     Enchantment = string.IsNullOrWhiteSpace(it.Enchantment) ? null : it.Enchantment.Trim(),
+                    ExtraEnchantments = NormalizeExtraEnchantments(it.ExtraEnchantments, it.Enchantment),
                     PermanentAttributes = new Dictionary<string, int>(flatAttrs, StringComparer.OrdinalIgnoreCase),
                     PermanentAdd = it.PermanentAdd is { Count: > 0 } ? new Dictionary<string, double>(it.PermanentAdd, StringComparer.OrdinalIgnoreCase) : null,
                     PermanentMult = it.PermanentMult is { Count: > 0 } ? new Dictionary<string, double>(it.PermanentMult, StringComparer.OrdinalIgnoreCase) : null,
@@ -2258,7 +2361,9 @@ public sealed class ArenaDuelService
         string playerId,
         string cardIdPrefix,
         GameDataRepository repo,
-        Dictionary<string, int>? itemSpecIndexByInstanceId = null)
+        Dictionary<string, int>? itemSpecIndexByInstanceId = null,
+        CustomRunRuleSet? customRules = null,
+        int? maxEnchantmentSlotsOverride = null)
     {
         int safeDay = Math.Clamp(spec.Day > 0 ? spec.Day : 1, 1, 30);
         int safeLevel = Math.Clamp(spec.Level > 0 ? spec.Level : safeDay, 1, 99);
@@ -2268,6 +2373,10 @@ public sealed class ArenaDuelService
             ?? "Vanessa";
         string displayName = string.IsNullOrWhiteSpace(spec.Name) ? safeHero : spec.Name;
         int income = Math.Max(0, spec.Income ?? GameDefaults.StartingIncome);
+        int initialMaxEnchantmentSlots = ResolveArenaMaxEnchantmentSlots(
+            customRules: customRules,
+            specSkills: spec.Skills,
+            explicitSlotFloor: maxEnchantmentSlotsOverride ?? 1);
 
         var ps = new PlayerState(
             playerId: playerId,
@@ -2290,6 +2399,7 @@ public sealed class ArenaDuelService
             Shield = Math.Max(0, spec.Shield),
             Burn = Math.Max(0, spec.Burn),
             Poison = Math.Max(0, spec.Poison),
+            MaxEnchantmentSlots = initialMaxEnchantmentSlots,
         };
         ps.Attributes["Income"] = income;
         if (spec.HealthRegen > 0) ps.Attributes["HealthRegen"] = spec.HealthRegen;
@@ -2321,6 +2431,9 @@ public sealed class ArenaDuelService
                     it.QuestProgress,
                     it.CompletedQuests,
                     it.ExtraTags);
+
+                if (it.ExtraEnchantments is { Count: > 0 })
+                    card.SyncPermanentExtraEnchantments(it.ExtraEnchantments);
 
                 card.RefillAmmoToMax();
                 if (!ps.Hand.TryPlaceOrShift(card, Math.Clamp(it.EffectiveSocket, 0, 9)))
@@ -2381,6 +2494,12 @@ public sealed class ArenaDuelService
             }
         }
 
+        ps.MaxEnchantmentSlots = ResolveArenaMaxEnchantmentSlots(
+            customRules: customRules,
+            cards: ps.Hand.Cards.Concat(ps.Skills).Concat(ps.SocketEffects),
+            skills: ps.Skills,
+            specSkills: spec.Skills,
+            explicitSlotFloor: ps.MaxEnchantmentSlots);
         ps.PrepareForCombat();
         return ps;
     }
@@ -2468,6 +2587,26 @@ public sealed class ArenaDuelService
             if (hasTiny && (!card.PermanentAdd.TryGetValue("Tiny", out double curTiny) || curTiny <= 0))
                 card.PermanentAdd["Tiny"] = 1;
         }
+    }
+
+    private static List<string>? NormalizeExtraEnchantments(IEnumerable<string>? raw, string? primaryEnchantment = null)
+    {
+        if (raw == null) return null;
+        string? primary = string.IsNullOrWhiteSpace(primaryEnchantment) ? null : primaryEnchantment.Trim();
+        List<string>? result = null;
+        HashSet<string>? seen = null;
+        foreach (string entry in raw)
+        {
+            if (string.IsNullOrWhiteSpace(entry)) continue;
+            string clean = entry.Trim();
+            if (string.Equals(clean, "Tiny", StringComparison.OrdinalIgnoreCase)) continue;
+            if (primary != null && string.Equals(clean, primary, StringComparison.OrdinalIgnoreCase)) continue;
+            seen ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!seen.Add(clean)) continue;
+            result ??= new List<string>();
+            result.Add(clean);
+        }
+        return result is { Count: > 0 } ? result : null;
     }
 
     private static bool IsSkippedDerivedAttr(string? key)
@@ -2849,12 +2988,7 @@ public sealed class ArenaDuelService
         string safe = pool.ResolveSafeWireTemplateId(templateId);
         if (Guid.TryParse(safe, out var g) && g != Guid.Empty)
             return g;
-        if (!string.IsNullOrWhiteSpace(templateId) && Guid.TryParse(templateId, out var direct) && direct != Guid.Empty)
-            return direct;
-        var fb = fallbackType == ECardType.Skill ? pool.AllSkills.FirstOrDefault() : pool.AllItems.FirstOrDefault();
-        if (fb != null && Guid.TryParse(pool.ResolveSafeWireTemplateId(fb.Id), out var fg) && fg != Guid.Empty)
-            return fg;
-        return Guid.Parse("5e17cfc3-25c0-4a74-8a33-07ee972e6f6e");
+        return StandaloneCardIdentity.ResolveWireGuid(templateId);
     }
 
     private static Dictionary<string, CardInstance> BuildSafeCoreCardMap(
@@ -2900,6 +3034,11 @@ public sealed class ArenaDuelService
                     Mix(it.TemplateId);
                     Mix(it.Tier);
                     Mix(it.Enchantment);
+                    if (it.ExtraEnchantments is { Count: > 0 })
+                    {
+                        foreach (string extraEnch in it.ExtraEnchantments)
+                            Mix(extraEnch);
+                    }
                     h ^= (uint)it.Slot; h *= 16777619u;
                 }
             }

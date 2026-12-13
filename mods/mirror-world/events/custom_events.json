@@ -3,7 +3,6 @@
     {
       "eventId": "mirror-world:enc_mirror_entrance",
       "eventType": "EventEncounter",
-      "baseVisualTemplateId": "001a960b-7ffb-4156-9fc1-1121eb93fb9e",
       "startingTier": "Legendary",
       "titleZh": "破碎镜廊入口",
       "titleEn": "Shattered Mirror Corridor",
@@ -18,7 +17,6 @@
       "steps": [
         {
           "customId": "mirror-world:step_enter_silver",
-          "baseVisualTemplateId": "00729ddf-cef5-487e-9c8b-2ddea70ec3a6",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -35,7 +33,6 @@
         },
         {
           "customId": "mirror-world:step_enter_dark",
-          "baseVisualTemplateId": "014d5ff3-7c50-4c25-b6d0-1fa6df9dd831",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -55,11 +52,10 @@
     {
       "eventId": "mirror-world:enc_outpost_silver",
       "eventType": "CombatEncounter",
-      "baseVisualTemplateId": "035ace94-61e5-4343-8383-83044ea4e08e",
       "startingTier": "Gold",
       "titleZh": "碎影前哨·银锋卫",
       "titleEn": "Shattered Outpost - Silver Blade",
-      "descZh": "银镜回廊的轻型镜像守卫，擅长快速突袭。击败可获得丰厚金币与经验。",
+      "descZh": "银镜回廊的极速武器守卫，擅长疾速连击与暴击突袭。击败可获得丰厚金币与经验。",
       "heroes": [
         "Common"
       ],
@@ -69,30 +65,69 @@
       "rewardCombatGold": 10,
       "rewardCombatXp": 2,
       "combatMonster": {
-        "Id": "mirror-world:mon_outpost_silver",
-        "Name": "碎影银锋卫",
-        "Health": 1800,
-        "Level": 12,
-        "Day": 12,
-        "RewardGold": 10,
-        "RewardXp": 2,
-        "Board": [
-          {
-            "TemplateId": "021639c0-4a9c-49d8-8254-6376994823e2",
-            "Tier": "Gold"
-          }
-        ],
-        "Skills": []
+        "id": "mirror-world:mon_outpost_silver",
+        "internalName": "碎影银锋卫",
+        "player": {
+          "attributes": {
+            "HealthMax": 2200,
+            "Health": 2200,
+            "Level": 12
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "6f70e0cf-8349-4f14-a121-6c9065dc514c",
+                "tier": "Gold",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "54f957f2-9522-486b-a7c6-bb234f74846c",
+                "tier": "Diamond",
+                "socketId": "Socket_2"
+              },
+              {
+                "templateId": "d6819596-2601-4757-8b72-2d708971023d",
+                "tier": "Gold",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "1b955b8d-0ea6-4437-935c-d588be5898c1",
+                "tier": "Diamond",
+                "socketId": "Socket_5"
+              },
+              {
+                "templateId": "af24dea0-6cc9-49dc-acec-d90313b46b72",
+                "tier": "Gold",
+                "socketId": "Socket_7"
+              },
+              {
+                "templateId": "54040bca-14e5-4f6d-bfa8-b67658adda0b",
+                "tier": "Gold",
+                "socketId": "Socket_9"
+              }
+            ]
+          },
+          "skills": [
+            {
+              "templateId": "304d505a-d914-4264-9142-b6efb7aca1ff",
+              "tier": "Gold"
+            },
+            {
+              "templateId": "32e45628-c864-4f99-a2e8-94efe6f37cdc",
+              "tier": "Gold"
+            }
+          ]
+        }
       }
     },
     {
       "eventId": "mirror-world:enc_outpost_dark",
       "eventType": "CombatEncounter",
-      "baseVisualTemplateId": "04b60df4-91d9-4065-94e0-f9f462a3b104",
       "startingTier": "Gold",
       "titleZh": "碎影前哨·暗盾卫",
       "titleEn": "Shattered Outpost - Dark Aegis",
-      "descZh": "暗镜回廊的轻型镜像守卫，偏重护盾与持久消耗。击败可获得丰厚金币与经验。",
+      "descZh": "暗镜回廊的重甲消耗守卫，以高额护盾、减速控场与灼烧剧毒拖垮对手。击败可获得丰厚金币与经验。",
       "heroes": [
         "Common"
       ],
@@ -102,30 +137,69 @@
       "rewardCombatGold": 10,
       "rewardCombatXp": 2,
       "combatMonster": {
-        "Id": "mirror-world:mon_outpost_dark",
-        "Name": "碎影暗盾卫",
-        "Health": 2000,
-        "Level": 12,
-        "Day": 12,
-        "RewardGold": 10,
-        "RewardXp": 2,
-        "Board": [
-          {
-            "TemplateId": "035fb538-1939-49de-8219-b6557962f054",
-            "Tier": "Gold"
-          }
-        ],
-        "Skills": []
+        "id": "mirror-world:mon_outpost_dark",
+        "internalName": "碎影暗盾卫",
+        "player": {
+          "attributes": {
+            "HealthMax": 2500,
+            "Health": 2500,
+            "Level": 12
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "93c40197-b3ec-447e-bc1d-eef21ab88c28",
+                "tier": "Gold",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "0966f887-5aaf-44a5-90fa-ecb194270513",
+                "tier": "Gold",
+                "socketId": "Socket_3"
+              },
+              {
+                "templateId": "cfd94b43-c547-4dea-a977-658a388e75d4",
+                "tier": "Diamond",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "eed2dc49-267a-4e8c-8ea6-d37dff677e8c",
+                "tier": "Diamond",
+                "socketId": "Socket_6"
+              },
+              {
+                "templateId": "6b02f653-a294-443e-8b85-2be47b6a1c12",
+                "tier": "Gold",
+                "socketId": "Socket_7"
+              },
+              {
+                "templateId": "9ede03ef-5257-4a77-a725-5c4713662208",
+                "tier": "Gold",
+                "socketId": "Socket_8"
+              }
+            ]
+          },
+          "skills": [
+            {
+              "templateId": "6e7328ed-f925-4ca6-8637-9625626e12d2",
+              "tier": "Gold"
+            },
+            {
+              "templateId": "cd6ac6ef-dafb-4001-a338-52e791bec4c3",
+              "tier": "Gold"
+            }
+          ]
+        }
       }
     },
     {
       "eventId": "mirror-world:enc_outpost_prism",
       "eventType": "CombatEncounter",
-      "baseVisualTemplateId": "068d7ed2-3716-4bab-9240-9d7ff63c6fa3",
       "startingTier": "Gold",
       "titleZh": "碎影前哨·棱镜傀儡",
       "titleEn": "Shattered Outpost - Prism Construct",
-      "descZh": "由镜面碎片拼装而成的试炼傀儡，击败后额外掉落金币补给。",
+      "descZh": "由镜面核心驱动的科技试炼傀儡，依靠核心充能与多属性联动爆发输出。击败后额外掉落金币补给。",
       "heroes": [
         "Common"
       ],
@@ -135,26 +209,65 @@
       "rewardCombatGold": 12,
       "rewardCombatXp": 2,
       "combatMonster": {
-        "Id": "mirror-world:mon_outpost_prism",
-        "Name": "棱镜试炼傀儡",
-        "Health": 2100,
-        "Level": 12,
-        "Day": 12,
-        "RewardGold": 12,
-        "RewardXp": 2,
-        "Board": [
-          {
-            "TemplateId": "03842226-6605-466f-9ea3-a8a2dbea67e1",
-            "Tier": "Gold"
-          }
-        ],
-        "Skills": []
+        "id": "mirror-world:mon_outpost_prism",
+        "internalName": "棱镜试炼傀儡",
+        "player": {
+          "attributes": {
+            "HealthMax": 2400,
+            "Health": 2400,
+            "Level": 12
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "cfca6975-d74c-41b1-a179-ae796058ca18",
+                "tier": "Diamond",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "aaa7d8fc-dd1b-42b3-9ea0-3b982f2f3790",
+                "tier": "Diamond",
+                "socketId": "Socket_1"
+              },
+              {
+                "templateId": "eeeb02b5-9e8d-4af8-9902-2a77b1f838e7",
+                "tier": "Diamond",
+                "socketId": "Socket_2"
+              },
+              {
+                "templateId": "f16526f8-f3f7-4b79-aec0-b6bd729806a1",
+                "tier": "Gold",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "63f124c0-f94c-4850-8522-215d2e72a815",
+                "tier": "Gold",
+                "socketId": "Socket_5"
+              },
+              {
+                "templateId": "baec36c3-2c41-47fa-bd54-6f1d6b34e8d0",
+                "tier": "Gold",
+                "socketId": "Socket_7"
+              }
+            ]
+          },
+          "skills": [
+            {
+              "templateId": "51cec489-1988-48ff-95af-0235b374803e",
+              "tier": "Gold"
+            },
+            {
+              "templateId": "3b3b1f2b-7f43-440d-807b-61eea3a65cb0",
+              "tier": "Diamond"
+            }
+          ]
+        }
       }
     },
     {
       "eventId": "mirror-world:enc_mirror_altar",
       "eventType": "EventEncounter",
-      "baseVisualTemplateId": "002d8f6d-0e36-4921-89ed-3f0f28682d7b",
       "startingTier": "Diamond",
       "titleZh": "倒影祭坛",
       "titleEn": "Altar of Reflections",
@@ -168,7 +281,6 @@
       "steps": [
         {
           "customId": "mirror-world:step_altar_blessing",
-          "baseVisualTemplateId": "00729ddf-cef5-487e-9c8b-2ddea70ec3a6",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -223,7 +335,6 @@
         },
         {
           "customId": "mirror-world:step_altar_temper",
-          "baseVisualTemplateId": "01cc7929-3db7-40f1-9e64-e228e68e1f04",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -278,7 +389,6 @@
         },
         {
           "customId": "mirror-world:step_altar_symmetry",
-          "baseVisualTemplateId": "0659ca31-9f4d-412e-84b2-d535b502afa6",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -336,7 +446,6 @@
     {
       "eventId": "mirror-world:enc_mirror_merchant_silver",
       "eventType": "EventEncounter",
-      "baseVisualTemplateId": "011b22fa-4a25-48a6-93e0-7602ceffcd13",
       "startingTier": "Diamond",
       "titleZh": "镜廊秘商·银镜行囊",
       "titleEn": "Mirror Merchant - Silver Cache",
@@ -350,7 +459,6 @@
       "steps": [
         {
           "customId": "mirror-world:step_merchant_silver_gold",
-          "baseVisualTemplateId": "00729ddf-cef5-487e-9c8b-2ddea70ec3a6",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -405,7 +513,6 @@
         },
         {
           "customId": "mirror-world:step_merchant_silver_vitality",
-          "baseVisualTemplateId": "014d5ff3-7c50-4c25-b6d0-1fa6df9dd831",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -463,7 +570,6 @@
     {
       "eventId": "mirror-world:enc_mirror_merchant_dark",
       "eventType": "EventEncounter",
-      "baseVisualTemplateId": "011b22fa-4a25-48a6-93e0-7602ceffcd13",
       "startingTier": "Diamond",
       "titleZh": "镜廊秘商·暗镜秘匣",
       "titleEn": "Mirror Merchant - Dark Cache",
@@ -477,7 +583,6 @@
       "steps": [
         {
           "customId": "mirror-world:step_merchant_dark_vitality",
-          "baseVisualTemplateId": "0d275fc2-b4de-42d6-a0c4-ba7c76c950b2",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -513,7 +618,6 @@
         },
         {
           "customId": "mirror-world:step_merchant_dark_gold",
-          "baseVisualTemplateId": "01cc7929-3db7-40f1-9e64-e228e68e1f04",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -571,7 +675,6 @@
     {
       "eventId": "mirror-world:enc_mirror_boss",
       "eventType": "CombatEncounter",
-      "baseVisualTemplateId": "0ad744f1-6b36-4f7b-a5b7-a5f5e6b855a0",
       "startingTier": "Legendary",
       "titleZh": "终局镜像·镜中之我",
       "titleEn": "Mirror Self",
@@ -591,25 +694,55 @@
       "rewardCombatGold": 15,
       "rewardCombatXp": 4,
       "combatMonster": {
-        "Id": "mirror-world:mon_mirror_self",
-        "Name": "镜中之我",
-        "Health": 3200,
-        "Level": 12,
-        "Day": 12,
-        "RewardGold": 15,
-        "RewardXp": 4,
-        "Board": [
-          {
-            "TemplateId": "021639c0-4a9c-49d8-8254-6376994823e2",
-            "Tier": "Diamond"
-          }
-        ],
-        "Skills": [
-          {
-            "TemplateId": "mirror-world:skill_mirror_resonance",
-            "Tier": "Legendary"
-          }
-        ]
+        "id": "mirror-world:mon_mirror_self",
+        "internalName": "镜中之我",
+        "player": {
+          "attributes": {
+            "HealthMax": 3600,
+            "Health": 3600,
+            "Level": 12
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "6f70e0cf-8349-4f14-a121-6c9065dc514c",
+                "tier": "Diamond",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "68fac67c-8319-40be-a86b-8c2cda5559e5",
+                "tier": "Diamond",
+                "socketId": "Socket_2"
+              },
+              {
+                "templateId": "a5fda359-ceb0-4b00-bcac-810c9cecef8e",
+                "tier": "Diamond",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "1b955b8d-0ea6-4437-935c-d588be5898c1",
+                "tier": "Diamond",
+                "socketId": "Socket_6"
+              },
+              {
+                "templateId": "cfd94b43-c547-4dea-a977-658a388e75d4",
+                "tier": "Diamond",
+                "socketId": "Socket_8"
+              }
+            ]
+          },
+          "skills": [
+            {
+              "templateId": "mirror-world:skill_mirror_resonance",
+              "tier": "Legendary"
+            },
+            {
+              "templateId": "a9e56561-95d9-46c4-83e3-499e6b159013",
+              "tier": "Diamond"
+            }
+          ]
+        }
       },
       "rewardVictory": {
         "SpawnContext": {
@@ -639,7 +772,6 @@
     {
       "eventId": "mirror-world:enc_mirror_vault",
       "eventType": "EventEncounter",
-      "baseVisualTemplateId": "11287697-dd45-4edc-9539-780a26001043",
       "startingTier": "Legendary",
       "titleZh": "镜中圣匣",
       "titleEn": "Vault of the Mirror",
@@ -654,7 +786,6 @@
       "steps": [
         {
           "customId": "mirror-world:step_claim_replicator",
-          "baseVisualTemplateId": "00729ddf-cef5-487e-9c8b-2ddea70ec3a6",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -714,7 +845,6 @@
         },
         {
           "customId": "mirror-world:step_claim_inverter",
-          "baseVisualTemplateId": "014d5ff3-7c50-4c25-b6d0-1fa6df9dd831",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",
@@ -777,7 +907,6 @@
     {
       "eventId": "mirror-world:enc_mirror_boss_victory_bridge",
       "eventType": "EventEncounter",
-      "baseVisualTemplateId": "001a960b-7ffb-4156-9fc1-1121eb93fb9e",
       "startingTier": "Legendary",
       "titleZh": "镜渊残响",
       "titleEn": "Echo of the Mirror",
@@ -791,7 +920,6 @@
       "steps": [
         {
           "customId": "mirror-world:step_mirror_boss_victory",
-          "baseVisualTemplateId": "0d275fc2-b4de-42d6-a0c4-ba7c76c950b2",
           "type": "EncounterStep",
           "size": "Medium",
           "startingTier": "Legendary",

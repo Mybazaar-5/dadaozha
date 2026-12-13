@@ -49,9 +49,14 @@ public sealed class Wave4Phase12AndroidContractTests
         Assert.Contains("WEBVIEW_IDLE_DESTROY_MS = 15_000L", overlayJava);
         Assert.DoesNotContain("WEBVIEW_IDLE_DESTROY_MS = 90_000L", overlayJava);
 
-        // 2. 外层微顶栏彻底移除重型 SPA 编排台/工坊 WebView 页签，导流系统外部浏览器
+        // 2. 外层微顶栏彻底移除重型 SPA 编排台/工坊 WebView 页签，最顶栏常驻「上报」与「大厅」直达入口
         Assert.DoesNotContain("btnTabPlanner", overlayJava);
         Assert.DoesNotContain("btnTabWorkshop", overlayJava);
+        Assert.Contains("btnTopUploadDiag", overlayJava);
+        Assert.Contains("btnTopOpenHall", overlayJava);
+        Assert.Contains("promptAndUploadDiagnostics", overlayJava);
+        Assert.Contains("openBootstrapHall(activity)", overlayJava);
+        Assert.Contains("syncOverlayEnabledState", overlayJava);
         Assert.Contains("openNativeSettings", overlayJava);
         Assert.Contains("triggerVisualReset", overlayJava);
         Assert.Contains("openExternalModule", overlayJava);
@@ -117,11 +122,14 @@ public sealed class Wave4Phase12AndroidContractTests
         Assert.Contains("远程服只读 · 不可删除", html);
         Assert.Contains("前往启动大厅 → Mod 与换肤导入", html);
 
-        // 社交栏右上 2 微键 + 底部轻量提示 + 保留三期存档导出桥接
+        // 社交栏保持纯净（不含云端诊断上报按钮，上报与大厅已常驻悬浮窗最顶栏）+ 保留画面重置/回大厅/三期存档导出桥接
         Assert.Contains("画面重置", html);
         Assert.Contains("回大厅", html);
         Assert.Contains("设置 → 大盗扎", html);
         Assert.Contains("/api/account/save-backup/export", html);
+        Assert.DoesNotContain("一键上报云端", html);
+        Assert.DoesNotContain("startUploadDiagnosticReport", html);
+        Assert.DoesNotContain("uploadDiagnosticReport", html);
     }
 
     [Fact]
@@ -177,6 +185,16 @@ public sealed class Wave4Phase12AndroidContractTests
         Assert.Contains("clearAllHudDragPositions", settingsDialogJava);
         Assert.Contains("/api/account/foil-skins", settingsDialogJava);
         Assert.Contains("/api/account/local-rank", settingsDialogJava);
+
+        // 底部第 5 组兜底区：黑匣子一键云端上报 + 返回启动大厅（禁 CLEAR_TOP）+ 显示局内悬浮球防失联开关
+        Assert.Contains("\"5. 快捷诊断与大厅\"", settingsDialogJava);
+        Assert.Contains("BazaarDiagnostics.uploadDiagnosticReport", settingsDialogJava);
+        Assert.Contains("/api/diagnostics/incident-snapshot?format=text&combats=20", settingsDialogJava);
+        Assert.Contains("open_hall", settingsDialogJava);
+        Assert.DoesNotContain("FLAG_ACTIVITY_CLEAR_TOP", settingsDialogJava);
+        Assert.Contains("BazaarConfig.isOverlayEnabled", settingsDialogJava);
+        Assert.Contains("BazaarConfig.setOverlayEnabled", settingsDialogJava);
+        Assert.Contains("syncOverlayEnabledState", settingsDialogJava);
 
         // 原版设置左侧「大盗扎」页签 IL2CPP 注入 + 零裸 DobbyHook + 零 #132 违规
         Assert.Contains("ScrollSpyController", qolHpp);

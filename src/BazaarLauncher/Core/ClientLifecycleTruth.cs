@@ -1,10 +1,16 @@
-using Networking;
-using TheBazaar.UI.EncounterPicker;
 using System;
+using System.Collections;
 using System.Reflection;
+using System.Text;
+using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
+using Networking;
 using TheBazaar;
 using TheBazaar.AppFramework;
+using TheBazaar.SequenceFramework;
+using TheBazaar.SequenceFramework.VisualSequences;
+using TheBazaar.UI.Components;
+using TheBazaar.UI.EncounterPicker;
 using TheBazaar.Utilities;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -22,7 +28,9 @@ internal static class ClientLifecycleTruth
     private static FieldInfo _bmCardsBeingSpawnedField;
     private static FieldInfo _bmCardsBeingDealtField;
     private static FieldInfo _bmIsRevealingField;
+    private static FieldInfo _bmIsHidingStorageItemsField;
     private static FieldInfo _bmCarpetLengthField;
+    private static MethodInfo _bmEnableStorageMethod;
     private static FieldInfo _ccCardStateField;
     private static MethodInfo _ccIsAlreadyDisplayedMethod;
     private static MethodInfo _ccHoveredTooltipLockedMethod;
@@ -31,6 +39,85 @@ internal static class ClientLifecycleTruth
     private static PropertyInfo _ccCardTooltipControllerProp;
     private static FieldInfo _tpCardTooltipsBlockedField;
     private static PropertyInfo _sotIsTransitioningProp;
+    private static FieldInfo _expBarPlayerStaticField;
+    private static FieldInfo _expBarCurrentXpStaticField;
+    private static FieldInfo _expBarCachedGainedInstField;
+    private static MethodInfo _expBarUpdateUiMethod;
+    private static FieldInfo _toExperienceDataModelField;
+    private static FieldInfo _spNodeSequenceDataModelsField;
+    private static FieldInfo _appStateInputBlocksField;
+    private static MethodInfo _appStateBlockInputSetter;
+    private static double _pendingXpBlockedSinceSec = -1.0;
+
+    internal readonly struct BoardInteractionResetReport
+    {
+        public bool ExperienceBarSynced { get; }
+        public bool StorageReenabled { get; }
+        public bool StorageMovingCleared { get; }
+        public bool HidingStorageItemsCleared { get; }
+        public bool BlockInputCleared { get; }
+        public bool DialogCloseRequested { get; }
+        public bool ReadOnlyModeCleared { get; }
+        public bool ModalDialogOpen { get; }
+        public bool CardsBeingDealt { get; }
+        public bool CardsBeingSpawned { get; }
+        public bool IsRevealing { get; }
+        public bool IsBoardStatePresentationLoading { get; }
+
+        public bool AnyLockCleared =>
+            ExperienceBarSynced || StorageReenabled || StorageMovingCleared || HidingStorageItemsCleared
+            || BlockInputCleared || DialogCloseRequested || ReadOnlyModeCleared;
+
+        public bool AnyDealSpawnRevealBusy => CardsBeingDealt || CardsBeingSpawned || IsRevealing;
+
+        public bool AnyPresentationOrDealBusy => AnyDealSpawnRevealBusy || IsBoardStatePresentationLoading;
+
+        public BoardInteractionResetReport(
+            bool experienceBarSynced,
+            bool storageReenabled,
+            bool storageMovingCleared,
+            bool hidingStorageItemsCleared,
+            bool blockInputCleared,
+            bool dialogCloseRequested,
+            bool readOnlyModeCleared,
+            bool modalDialogOpen,
+            bool cardsBeingDealt,
+            bool cardsBeingSpawned,
+            bool isRevealing,
+            bool isBoardStatePresentationLoading)
+        {
+            ExperienceBarSynced = experienceBarSynced;
+            StorageReenabled = storageReenabled;
+            StorageMovingCleared = storageMovingCleared;
+            HidingStorageItemsCleared = hidingStorageItemsCleared;
+            BlockInputCleared = blockInputCleared;
+            DialogCloseRequested = dialogCloseRequested;
+            ReadOnlyModeCleared = readOnlyModeCleared;
+            ModalDialogOpen = modalDialogOpen;
+            CardsBeingDealt = cardsBeingDealt;
+            CardsBeingSpawned = cardsBeingSpawned;
+            IsRevealing = isRevealing;
+            IsBoardStatePresentationLoading = isBoardStatePresentationLoading;
+        }
+
+        public string ToSummary()
+        {
+            var sb = new StringBuilder(128);
+            sb.Append("xp=").Append(ExperienceBarSynced ? '1' : '0')
+              .Append(" enStash=").Append(StorageReenabled ? '1' : '0')
+              .Append(" move=").Append(StorageMovingCleared ? '1' : '0')
+              .Append(" hide=").Append(HidingStorageItemsCleared ? '1' : '0')
+              .Append(" blkIn=").Append(BlockInputCleared ? '1' : '0')
+              .Append(" dlgCls=").Append(DialogCloseRequested ? '1' : '0')
+              .Append(" ro=").Append(ReadOnlyModeCleared ? '1' : '0')
+              .Append(" modal=").Append(ModalDialogOpen ? '1' : '0')
+              .Append(" dealt=").Append(CardsBeingDealt ? '1' : '0')
+              .Append(" spawned=").Append(CardsBeingSpawned ? '1' : '0')
+              .Append(" rev=").Append(IsRevealing ? '1' : '0')
+              .Append(" presLoad=").Append(IsBoardStatePresentationLoading ? '1' : '0');
+            return sb.ToString();
+        }
+    }
 
     private static void EnsureHandles()
     {
@@ -39,11 +126,14 @@ internal static class ClientLifecycleTruth
         try
         {
             const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
             var bmType = typeof(BoardManager);
             _bmCardsBeingSpawnedField = bmType.GetField("_cardsBeingSpawned", anyInst);
             _bmCardsBeingDealtField = bmType.GetField("_cardsBeingDealt", anyInst);
             _bmIsRevealingField = bmType.GetField("_isRevealing", anyInst);
+            _bmIsHidingStorageItemsField = bmType.GetField("_isHidingStorageItems", anyInst);
             _bmCarpetLengthField = bmType.GetField("_carpetLength", anyInst);
+            _bmEnableStorageMethod = bmType.GetMethod("EnableStorage", anyInst, null, new[] { typeof(bool) }, null);
 
             var ccType = typeof(CardController);
             _ccCardStateField = ccType.GetField("_cardState", anyInst);
@@ -52,6 +142,20 @@ internal static class ClientLifecycleTruth
             _ccGetTooltipDataMethod = ccType.GetMethod("GetTooltipData", anyInst, null, Type.EmptyTypes, null);
             _ccPvpTooltipDataField = ccType.GetField("_pvpOpponentTooltipData", anyInst);
             _ccCardTooltipControllerProp = ccType.GetProperty("CardTooltipController", anyInst);
+
+            // ExperienceBarController: s_player / s_currentXP 为 private static，_cachedExperienceGained 与 UpdateUI 为实例成员
+            var expType = typeof(ExperienceBarController);
+            _expBarPlayerStaticField = expType.GetField("s_player", anyStatic);
+            _expBarCurrentXpStaticField = expType.GetField("s_currentXP", anyStatic);
+            _expBarCachedGainedInstField = expType.GetField("_cachedExperienceGained", anyInst);
+            _expBarUpdateUiMethod = expType.GetMethod("UpdateUI", anyInst, null, new[] { typeof(BazaarGameClient.Domain.Models.Player) }, null);
+
+            _toExperienceDataModelField = typeof(TransitionOutComponent).GetField("_experienceDataModel", anyInst);
+            _spNodeSequenceDataModelsField = typeof(SequenceProcessor).GetField("_nodeSequenceDataModels", anyInst);
+
+            var appStateType = typeof(AppState);
+            _appStateInputBlocksField = appStateType.GetField("_inputBlocks", anyStatic);
+            _appStateBlockInputSetter = appStateType.GetProperty("BlockInput", anyStatic)?.GetSetMethod(nonPublic: true);
         }
         catch { }
     }
@@ -402,5 +506,452 @@ internal static class ClientLifecycleTruth
     internal static void RecordFlightEvent(string tag, string detail)
     {
         FlightRingBuffer.Record(tag, detail);
+    }
+
+    internal static void ResetPendingExperienceStorageBlockClock()
+    {
+        _pendingXpBlockedSinceSec = -1.0;
+    }
+
+    /// <summary>
+    /// BUG-SUR7：核实 <c>Data.TransitionOut._experienceDataModel</c> 是否确实存在于 <c>Data.SequenceProcessor._nodeSequenceDataModels</c>
+    /// 且未沦为底层组件已销毁的 Unity 伪空僵尸节点。
+    /// </summary>
+    internal static bool IsExperienceDataModelQueuedInSequenceProcessor()
+    {
+        EnsureHandles();
+        try
+        {
+            if (Data.TransitionOut is not TransitionOutComponent toComp || !IsUnityAlive(toComp))
+                return false;
+            var expModel = _toExperienceDataModelField?.GetValue(toComp) as NodeSequenceDataModel;
+            if (expModel == null)
+                return false;
+            if (Data.SequenceProcessor is not SequenceProcessor sp)
+                return false;
+            if (_spNodeSequenceDataModelsField?.GetValue(sp) is not IList list || !list.Contains(expModel))
+                return false;
+
+            // 若节点已标记 IsSpawned 但底层 MonoBehaviour 已被旧场景销毁（Unity 伪 null），不视为活跃排队动画
+            if (expModel.IsSpawned)
+            {
+                var comp = expModel.SpawnedNodeSequenceComponent;
+                if (!object.ReferenceEquals(comp, null) && comp == null)
+                    return false;
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 检查当前 <c>SequenceProcessor</c> 是否存在真正存活且挂载了 <c>DisableStashBehaviour</c> 的活跃节点序列，
+    /// 供开包分支对称自愈 <c>Data.IsStorageEnabled</c> 前精准避让原版教学/剧情显式禁包窗口。
+    /// </summary>
+    internal static bool HasActiveDisableStashSequence()
+    {
+        EnsureHandles();
+        try
+        {
+            if (Data.SequenceProcessor is not SequenceProcessor sp)
+                return false;
+
+            if (_spNodeSequenceDataModelsField?.GetValue(sp) is IList nodes)
+            {
+                for (int i = 0; i < nodes.Count; i++)
+                {
+                    if (nodes[i] is NodeSequenceDataModel model && IsLiveNodeWithDisableStashBehaviour(model))
+                        return true;
+                }
+            }
+
+            var parents = sp.ParentSequences;
+            if (parents != null)
+            {
+                foreach (var parent in parents)
+                {
+                    var containers = parent?.NodeSequenceContainers;
+                    if (containers == null) continue;
+                    for (int i = 0; i < containers.Length; i++)
+                    {
+                        var childModel = containers[i]?.NodeSequenceDataModel;
+                        if (IsLiveNodeWithDisableStashBehaviour(childModel))
+                            return true;
+                    }
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsLiveNodeWithDisableStashBehaviour(NodeSequenceDataModel model)
+    {
+        if (model == null || !model.IsSpawned || !IsUnityAlive(model.SpawnedNodeSequenceComponent))
+            return false;
+        var behaviours = model.Behaviours;
+        if (behaviours == null || behaviours.Count == 0)
+            return false;
+        for (int i = 0; i < behaviours.Count; i++)
+        {
+            if (behaviours[i] is DisableStashBehaviour)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// BUG-SUR7 经验条真值对齐与视觉刷新中枢：
+    /// 当非活跃经验动画期（或 <paramref name="forceUpdateUi"/> 为真）检测到 <c>ExperienceBarController.s_currentXP</c>
+    /// 与玩家权威 <c>EPlayerAttributeType.Experience</c> 脱节或残留 <c>_cachedExperienceGained</c> 时，
+    /// 统一对齐静态 <c>s_currentXP</c>、清空实例 <c>_cachedExperienceGained</c> 并调用活跃 <c>ExperienceBarController.UpdateUI(player)</c>，
+    /// 同步根治背包永久锁死与经验条灰掉卡 <c>0/8</c>。
+    /// </summary>
+    internal static bool TrySyncStaleExperienceBarIfIdle(string reason, bool forceUpdateUi = false)
+    {
+        EnsureHandles();
+        try
+        {
+            if (!forceUpdateUi && IsExperienceDataModelQueuedInSequenceProcessor())
+                return false;
+
+            var sPlayer = _expBarPlayerStaticField?.GetValue(null) as BazaarGameClient.Domain.Models.Player;
+            var runPlayer = Data.Run?.Player;
+            var player = runPlayer ?? sPlayer;
+            if (player == null || player.Attributes == null)
+                return false;
+
+            int authoritativeXp = 0;
+            if (player.Attributes.TryGetValue(EPlayerAttributeType.Experience, out int xpVal))
+            {
+                authoritativeXp = xpVal;
+            }
+
+            int prevCurrentXp = _expBarCurrentXpStaticField?.GetValue(null) is int cx ? cx : authoritativeXp;
+            bool xpDesync = prevCurrentXp != authoritativeXp;
+            bool playerRefDesync = runPlayer != null && !ReferenceEquals(sPlayer, runPlayer);
+
+            ExperienceBarController expCtrl = Data.PlayerExperienceBar as ExperienceBarController;
+            bool hasLiveCtrl = IsUnityAlive(expCtrl);
+            if (!hasLiveCtrl && (xpDesync || forceUpdateUi))
+            {
+                try
+                {
+                    expCtrl = UnityEngine.Object.FindFirstObjectByType<ExperienceBarController>();
+                    hasLiveCtrl = IsUnityAlive(expCtrl);
+                }
+                catch { }
+            }
+
+            bool hadCached = hasLiveCtrl && _expBarCachedGainedInstField?.GetValue(expCtrl) != null;
+
+            if (!xpDesync && !hadCached && !playerRefDesync && !forceUpdateUi)
+                return false;
+
+            if (playerRefDesync && _expBarPlayerStaticField != null)
+            {
+                _expBarPlayerStaticField.SetValue(null, runPlayer);
+                sPlayer = runPlayer;
+            }
+
+            if (xpDesync && _expBarCurrentXpStaticField != null)
+            {
+                _expBarCurrentXpStaticField.SetValue(null, authoritativeXp);
+            }
+
+            if (hadCached && hasLiveCtrl && _expBarCachedGainedInstField != null)
+            {
+                _expBarCachedGainedInstField.SetValue(expCtrl, null);
+            }
+
+            if (hasLiveCtrl && sPlayer != null && _expBarUpdateUiMethod != null)
+            {
+                try { _expBarUpdateUiMethod.Invoke(expCtrl, new object[] { player }); } catch { }
+            }
+
+            if (xpDesync || hadCached)
+            {
+                _pendingXpBlockedSinceSec = -1.0;
+                RecordFlightEvent(
+                    "XP_BAR_SYNCED",
+                    $"reason={reason} prev={prevCurrentXp} auth={authoritativeXp} hadCached={hadCached} forceUi={forceUpdateUi}");
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[ClientLifecycleTruth] 经验条陈旧待结算态已自愈对齐 (reason={reason}, s_currentXP: {prevCurrentXp} -> {authoritativeXp}, hadCached={hadCached}, forceUi={forceUpdateUi})");
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>
+    /// BUG-SUR7 事件驱动开包经验拦截评估（零每帧轮询）：
+    /// 走 <see cref="ClientLifecycleDecisionMath"/> 纯真值表判定；若应自动对齐则立即自愈并返回 <c>false</c> 放行开包。
+    /// </summary>
+    internal static bool EvaluatePendingExperienceStorageBlock(double nowSec, string caller, out bool healed)
+    {
+        healed = false;
+        bool hasPendingXp;
+        try
+        {
+            hasPendingXp = ExperienceBarController.HasPendingExperience();
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!hasPendingXp)
+        {
+            _pendingXpBlockedSinceSec = -1.0;
+            return false;
+        }
+
+        bool queued = IsExperienceDataModelQueuedInSequenceProcessor();
+        if (!queued)
+        {
+            _pendingXpBlockedSinceSec = -1.0;
+        }
+        else if (_pendingXpBlockedSinceSec < 0.0 || nowSec < _pendingXpBlockedSinceSec)
+        {
+            _pendingXpBlockedSinceSec = nowSec;
+        }
+
+        double elapsed = queued && _pendingXpBlockedSinceSec >= 0.0
+            ? Math.Max(0.0, nowSec - _pendingXpBlockedSinceSec)
+            : 0.0;
+
+        if (ClientLifecycleDecisionMath.ShouldAutoSyncStaleExperienceBar(
+            hasPendingXp: true,
+            isExpModelQueuedInSequenceProcessor: queued,
+            stuckElapsedSec: elapsed))
+        {
+            healed = TrySyncStaleExperienceBarIfIdle(
+                reason: $"{caller}(queued={queued},elapsed={elapsed:F2}s)",
+                forceUpdateUi: true);
+            _pendingXpBlockedSinceSec = -1.0;
+            return false;
+        }
+
+        return ClientLifecycleDecisionMath.ShouldBlockOpeningStorageForPendingExperience(
+            hasPendingXp: true,
+            isExpModelQueuedInSequenceProcessor: queued,
+            stuckElapsedSec: elapsed);
+    }
+
+    /// <summary>
+    /// 核实当前是否存在真实打开的原版模态弹窗（<c>PopupManager</c> 含 <c>FightMenuDialog</c>/设置窗、<c>BugReportDialog</c>、新日遮罩）。
+    /// </summary>
+    internal static bool IsAnyVanillaModalDialogOpen()
+    {
+        try
+        {
+            if (IsNewDayTransitionActiveOrPending())
+                return true;
+
+            var popupMgr = Services.Get<PopupManager>();
+            if (IsUnityAlive(popupMgr) && (popupMgr.IsAnyPopupOpen || popupMgr.IsSettingsOpen))
+                return true;
+
+            if (BugReportDialog.IsOpen)
+                return true;
+        }
+        catch { }
+        return false;
+    }
+
+    internal static void TryEnableBoardStorageHighlight(BoardManager bm)
+    {
+        if (!IsUnityAlive(bm)) return;
+        EnsureHandles();
+        try
+        {
+            _bmEnableStorageMethod?.Invoke(bm, new object[] { true });
+        }
+        catch { }
+    }
+
+    internal static bool TryReadBoardDealSpawnRevealBusy(
+        BoardManager bm,
+        out bool cardsBeingDealt,
+        out bool cardsBeingSpawned,
+        out bool isRevealing,
+        out bool isPresentationLoading)
+    {
+        cardsBeingDealt = false;
+        cardsBeingSpawned = false;
+        isRevealing = false;
+        isPresentationLoading = false;
+        if (!IsUnityAlive(bm)) return false;
+        EnsureHandles();
+        try
+        {
+            cardsBeingDealt = _bmCardsBeingDealtField?.GetValue(bm) is bool bd && bd;
+            cardsBeingSpawned = _bmCardsBeingSpawnedField?.GetValue(bm) is bool bs && bs;
+            isRevealing = (_bmIsRevealingField?.GetValue(bm) is bool rv && rv) || bm.IsRevealing;
+            isPresentationLoading = bm.IsBoardStatePresentationLoading;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool ClearStuckDealSpawnRevealFlagsForL1(BoardManager bm, string reason)
+    {
+        if (!IsUnityAlive(bm)) return false;
+        EnsureHandles();
+        bool cleared = false;
+        try
+        {
+            if (_bmCardsBeingDealtField?.GetValue(bm) is bool bd && bd)
+            {
+                _bmCardsBeingDealtField.SetValue(bm, false);
+                cleared = true;
+            }
+            if (_bmCardsBeingSpawnedField?.GetValue(bm) is bool bs && bs)
+            {
+                _bmCardsBeingSpawnedField.SetValue(bm, false);
+                cleared = true;
+            }
+            if (_bmIsRevealingField?.GetValue(bm) is bool rv && rv)
+            {
+                _bmIsRevealingField.SetValue(bm, false);
+                cleared = true;
+            }
+            if (cleared)
+            {
+                RecordFlightEvent("L1_CLEAR_BUSY_FLAGS", $"reason={reason}");
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[ClientLifecycleTruth] L1 显式解封卡滞棋盘发牌/揭示标志 (reason={reason})");
+            }
+        }
+        catch { }
+        return cleared;
+    }
+
+    /// <summary>
+    /// BUG-SUR7 L1 画面无感重置交互/背包脱困统一收口：
+    /// 1) 强制同步陈旧经验条与 <c>s_currentXP</c>；
+    /// 2) 复位 <c>Data.EnableStorage(true)</c> / <c>bm.EnableStorage(true)</c>、<c>StorageMoving</c>、<c>_isHidingStorageItems</c>；
+    /// 3) 无真实原版模态弹窗打开时清理残留 <c>AppState.BlockInput</c>（<c>_inputBlocks = 0</c>）、<c>bm.RequestDialogClose()</c>、非观战态下 <c>SetReadOnlyInspectionMode(false)</c>；
+    /// 4) 采集并返回 <c>_cardsBeingDealt / _cardsBeingSpawned / _isRevealing / IsBoardStatePresentationLoading</c> 忙态报告。
+    /// </summary>
+    internal static BoardInteractionResetReport ResetBoardInteractionAndStorageLocksForL1(BoardManager bm, string reason)
+    {
+        EnsureHandles();
+        bool expSynced = TrySyncStaleExperienceBarIfIdle(reason, forceUpdateUi: true);
+        bool storageReenabled = false;
+        bool storageMovingCleared = false;
+        bool hidingStorageCleared = false;
+        bool blockInputCleared = false;
+        bool dialogCloseRequested = false;
+        bool readOnlyCleared = false;
+        bool modalOpen = IsAnyVanillaModalDialogOpen();
+
+        if (IsUnityAlive(bm))
+        {
+            try
+            {
+                if (!Data.IsStorageEnabled)
+                {
+                    Data.EnableStorage(true);
+                    storageReenabled = true;
+                }
+                TryEnableBoardStorageHighlight(bm);
+            }
+            catch { }
+
+            try
+            {
+                if (bm.StorageMoving)
+                {
+                    bm.StorageMoving = false;
+                    storageMovingCleared = true;
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (bm.IsHidingStorageItems)
+                {
+                    _bmIsHidingStorageItemsField?.SetValue(bm, false);
+                    hidingStorageCleared = true;
+                }
+            }
+            catch { }
+
+            if (!modalOpen)
+            {
+                try
+                {
+                    int inputBlocks = _appStateInputBlocksField?.GetValue(null) is int ib ? ib : 0;
+                    if (AppState.BlockInput || inputBlocks > 0)
+                    {
+                        _appStateInputBlocksField?.SetValue(null, 0);
+                        _appStateBlockInputSetter?.Invoke(null, new object[] { false });
+                        blockInputCleared = true;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (bm.DialogOpen)
+                    {
+                        bm.RequestDialogClose();
+                        dialogCloseRequested = true;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    bool isSpectating = bm.IsStorageOpeningBlocked()
+                        || string.Equals(AppState.CurrentState?.GetType().Name, "StartTournamentSpectateAppState", StringComparison.Ordinal);
+                    if (!isSpectating && bm.IsReadOnlyInspectionMode)
+                    {
+                        bm.SetReadOnlyInspectionMode(false);
+                        readOnlyCleared = true;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        TryReadBoardDealSpawnRevealBusy(
+            bm,
+            out bool cardsBeingDealt,
+            out bool cardsBeingSpawned,
+            out bool isRevealing,
+            out bool isPresentationLoading);
+
+        var report = new BoardInteractionResetReport(
+            experienceBarSynced: expSynced,
+            storageReenabled: storageReenabled,
+            storageMovingCleared: storageMovingCleared,
+            hidingStorageItemsCleared: hidingStorageCleared,
+            blockInputCleared: blockInputCleared,
+            dialogCloseRequested: dialogCloseRequested,
+            readOnlyModeCleared: readOnlyCleared,
+            modalDialogOpen: modalOpen,
+            cardsBeingDealt: cardsBeingDealt,
+            cardsBeingSpawned: cardsBeingSpawned,
+            isRevealing: isRevealing,
+            isBoardStatePresentationLoading: isPresentationLoading);
+
+        if (report.AnyLockCleared || report.AnyPresentationOrDealBusy)
+        {
+            string summary = report.ToSummary();
+            RecordFlightEvent("L1_LOCKS_RESET", $"reason={reason} {summary}");
+            BazaarLauncherPlugin.Log?.LogInfo($"[ClientLifecycleTruth] L1 交互/背包锁清理完成 (reason={reason}, {summary})");
+        }
+
+        return report;
     }
 }

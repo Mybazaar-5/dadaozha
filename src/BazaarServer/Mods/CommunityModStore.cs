@@ -6,6 +6,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using BazaarCore.Data;
+using BazaarCore.Models;
 using BazaarCore.Mods;
 
 namespace BazaarServer.Mods;
@@ -125,6 +126,7 @@ public sealed class CommunityModStore
     private readonly Dictionary<string, ModPackage> _packages = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ModAssetEntry> _assetsBySha256 = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, List<DateTimeOffset>> _uploadHistory = new(StringComparer.OrdinalIgnoreCase);
+    private volatile string _communityContentFingerprint = "community:empty";
 
     public CommunityModStore(ServerModHost modHost, string stateDir)
     {
@@ -144,6 +146,18 @@ public sealed class CommunityModStore
     public int Count
     {
         get { lock (_gate) return _records.Count; }
+    }
+
+    /// <summary>社区库全部 Mod 内容指纹（供 ServerModHost 与 DynamicGameDataOverlayBuilder 联动缓存）。</summary>
+    public string CommunityContentFingerprint => _communityContentFingerprint;
+
+    /// <summary>返回当前社区库全部已加载 ModPackage 的线程安全只读快照。</summary>
+    public IReadOnlyList<ModPackage> GetAllPackagesSnapshot()
+    {
+        lock (_gate)
+        {
+            return _packages.Values.ToArray();
+        }
     }
 
     /// <summary>查询全部可用 Mod（合并社区上传与服务器已装 Mod，支持按关键字筛选；支持 Bearer 账号与匿名 X-Uploader-Secret 双轨归属判定）。</summary>
@@ -380,11 +394,13 @@ public sealed class CommunityModStore
 
                 foreach (var c in pkg.Cards)
                 {
+                    string standaloneId = StandaloneCardIdentity.ResolveWireGuidString(c.CustomId);
                     customCards.Add(new
                     {
                         modId = pkg.Manifest.Id,
                         customId = c.CustomId,
-                        baseVisualTemplateId = c.BaseVisualTemplateId,
+                        standaloneTemplateId = standaloneId,
+                        baseVisualTemplateId = standaloneId,
                         type = c.Type,
                         size = c.Size,
                         startingTier = c.StartingTier,
@@ -396,11 +412,13 @@ public sealed class CommunityModStore
 
                 foreach (var e in pkg.Events)
                 {
+                    string standaloneId = StandaloneCardIdentity.ResolveWireGuidString(e.EventId);
                     customEvents.Add(new
                     {
                         modId = pkg.Manifest.Id,
                         customId = e.EventId,
-                        baseVisualTemplateId = e.BaseVisualTemplateId,
+                        standaloneTemplateId = standaloneId,
+                        baseVisualTemplateId = standaloneId,
                         titleZh = e.TitleZh,
                         descZh = e.DescZh,
                     });
@@ -989,14 +1007,23 @@ public sealed class CommunityModStore
     private void RebuildAssetIndexLocked()
     {
         _assetsBySha256.Clear();
-        foreach (var pkg in _packages.Values)
+        var sb = new StringBuilder(128);
+        sb.Append("community:v1:");
+        foreach (var pkg in _packages.Values.OrderBy(p => p.Manifest.Id, StringComparer.OrdinalIgnoreCase))
         {
+            sb.Append(pkg.Manifest.Id.Trim().ToLowerInvariant())
+              .Append('@').Append(pkg.Manifest.Version.Trim())
+              .Append('#').Append(pkg.PackageHash ?? string.Empty)
+              .Append(';');
             foreach (var asset in pkg.AssetsByLogicalPath.Values)
             {
                 if (!string.IsNullOrWhiteSpace(asset.Sha256))
                     _assetsBySha256[asset.Sha256] = asset;
             }
         }
+        _communityContentFingerprint = _packages.Count == 0
+            ? "community:empty"
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant();
     }
 
     private void SaveIndexLocked()

@@ -526,4 +526,49 @@ public static class ClientLifecycleDecisionMath
         }
         return " Version: " + ver + suffix + " ";
     }
+
+    /// <summary>
+    /// BUG-SUR7 经验条待结算期开包拦截真值表（PC / Android 1:1 共用，零 Unity 依赖）：
+    /// 仅当存在待结算经验、对应 <c>_experienceDataModel</c> 确实仍在 <c>SequenceProcessor</c> 队列中、
+    /// 且等待时长严格位于 <c>[0, maxBlockSec)</c> 合理动画窗口内时才短时拦截开包；
+    /// 一旦无对应序列在播（孤儿脏 <c>s_currentXP</c>）或超过 <paramref name="maxBlockSec"/> 超时上限，一律放行并交由自动对齐自愈。
+    /// </summary>
+    public static bool ShouldBlockOpeningStorageForPendingExperience(
+        bool hasPendingXp,
+        bool isExpModelQueuedInSequenceProcessor,
+        double stuckElapsedSec,
+        double maxBlockSec = 2.5)
+    {
+        if (!hasPendingXp || !isExpModelQueuedInSequenceProcessor)
+            return false;
+        if (double.IsNaN(stuckElapsedSec) || double.IsInfinity(stuckElapsedSec) || stuckElapsedSec < 0.0)
+            return false;
+        if (double.IsNaN(maxBlockSec) || double.IsInfinity(maxBlockSec) || maxBlockSec <= 0.0)
+            return false;
+        return stuckElapsedSec < maxBlockSec;
+    }
+
+    /// <summary>
+    /// BUG-SUR7 经验条陈旧 <c>s_currentXP</c> 自动自愈对齐真值表（PC / Android 1:1 共用，零 Unity 依赖）：
+    /// 当 <c>HasPendingExperience()</c> 为真，且 <c>_experienceDataModel</c> 已不在 <c>SequenceProcessor</c> 队列中
+    /// （孤儿脏值，永远不会再触发 <c>ShowCachedExperienceGained</c>）或持续卡滞达到 <paramref name="maxBlockSec"/> 时返回 true，
+    /// 触发统一对齐 <c>s_currentXP</c> 并刷新经验条 UI。
+    /// </summary>
+    public static bool ShouldAutoSyncStaleExperienceBar(
+        bool hasPendingXp,
+        bool isExpModelQueuedInSequenceProcessor,
+        double stuckElapsedSec,
+        double maxBlockSec = 2.5)
+    {
+        if (!hasPendingXp)
+            return false;
+        if (!isExpModelQueuedInSequenceProcessor)
+            return true;
+        if (double.IsNaN(stuckElapsedSec) || double.IsInfinity(stuckElapsedSec))
+            return false;
+        double limit = (double.IsNaN(maxBlockSec) || double.IsInfinity(maxBlockSec) || maxBlockSec <= 0.0)
+            ? 0.0
+            : maxBlockSec;
+        return stuckElapsedSec >= limit;
+    }
 }
