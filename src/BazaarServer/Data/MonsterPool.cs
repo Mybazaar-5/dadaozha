@@ -349,6 +349,42 @@ public static class MonsterPool
     }
 
     /// <summary>
+    /// 返回 PvE 野怪遭遇卡的规范去重身份键（优先 MonsterTemplateId，缺省回退去品阶后缀的归一化名称或 Id），
+    /// 彻底根治 GameData.db 中 9 对共享同一 MonsterTemplateId 的多品阶双卡（如 Ferros Khan Gold/Bronze、Oasis Guardian、Infernal 等）在三选一中同屏重复。
+    /// </summary>
+    public static string GetMonsterDedupKey(CardPool.CardTemplate? enc)
+    {
+        if (enc == null) return string.Empty;
+        if (!string.IsNullOrWhiteSpace(enc.MonsterTemplateId))
+            return "mt:" + enc.MonsterTemplateId.Trim();
+        string rawName = !string.IsNullOrWhiteSpace(enc.InternalName) ? enc.InternalName : enc.Id;
+        int parenIdx = rawName.IndexOf('(');
+        string baseName = (parenIdx > 0 ? rawName[..parenIdx] : rawName).Trim();
+        return string.IsNullOrWhiteSpace(baseName)
+            ? "id:" + enc.Id
+            : "name:" + baseName;
+    }
+
+    /// <summary>检查候选野怪是否与已选集合（含模板 ID 或规范怪物身份键）冲突。</summary>
+    public static bool IsMonsterAlreadyUsed(CardPool.CardTemplate? enc, ISet<string> used)
+    {
+        if (enc == null) return true;
+        if (used.Contains(enc.Id)) return true;
+        string dedupKey = GetMonsterDedupKey(enc);
+        return !string.IsNullOrEmpty(dedupKey) && used.Contains(dedupKey);
+    }
+
+    /// <summary>登记已选野怪的模板 ID 与规范怪物身份键，确保同池所有后续槽位均不会抽到同怪异阶变体。</summary>
+    public static void MarkMonsterUsed(CardPool.CardTemplate? enc, ISet<string> used)
+    {
+        if (enc == null) return;
+        used.Add(enc.Id);
+        string dedupKey = GetMonsterDedupKey(enc);
+        if (!string.IsNullOrEmpty(dedupKey))
+            used.Add(dedupKey);
+    }
+
+    /// <summary>
     /// 当某一天的精选怪表因禁用或精简数据库不足时，按 V10/官方等级与血量梯度从 <see cref="MonsterPool"/> 全池中回退选怪。
     /// </summary>
     public static CardPool.CardTemplate? SelectSlotFallback(
@@ -366,9 +402,9 @@ public static class MonsterPool
     {
         CardPool.CardTemplate? Pick(IReadOnlyList<CardPool.CardTemplate> primary, IReadOnlyList<CardPool.CardTemplate>? secondary = null)
         {
-            var pool = primary.Where(c => !used.Contains(c.Id)).ToList();
+            var pool = primary.Where(c => !IsMonsterAlreadyUsed(c, used)).ToList();
             if (pool.Count == 0 && secondary != null)
-                pool = secondary.Where(c => !used.Contains(c.Id)).ToList();
+                pool = secondary.Where(c => !IsMonsterAlreadyUsed(c, used)).ToList();
             if (pool.Count == 0) return null;
 
             if (visitedTodayIds is { Count: > 0 })
@@ -491,7 +527,7 @@ public static class MonsterPool
         if (orderedPref.Count == 0)
         {
             orderedPref = PreferTierAndMonotonic(
-                all.Where(c => !used.Contains(c.Id)
+                all.Where(c => !IsMonsterAlreadyUsed(c, used)
                             && GetMonsterTier(c) >= minTier
                             && GetEffectiveMonsterLevel(c, repo) >= minLevel)
                    .OrderBy(c => Math.Abs(GetEffectiveMonsterLevel(c, repo) - targetLevel))
@@ -512,14 +548,18 @@ public static class MonsterPool
     {
         if (slots.Count >= targetCount) return;
         var nearest = all
-            .Where(c => !used.Contains(c.Id))
+            .Where(c => !IsMonsterAlreadyUsed(c, used))
             .OrderBy(c => Math.Abs(GetEffectiveMonsterLevel(c, repo) - day))
             .ThenBy(c => GetMonsterHealthMax(c, repo))
             .ToList();
         foreach (var c in nearest)
         {
             if (slots.Count >= targetCount) break;
-            if (used.Add(c.Id)) slots.Add(c);
+            if (!IsMonsterAlreadyUsed(c, used))
+            {
+                MarkMonsterUsed(c, used);
+                slots.Add(c);
+            }
         }
     }
 

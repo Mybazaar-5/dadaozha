@@ -784,7 +784,8 @@ public sealed class ShopEngine
             remaining: (uint)effectiveRerollsLeft,
             canSelectMultiple: false,
             selectionIsFree: true,
-            canExit: isEmptyOffer);
+            canExit: isEmptyOffer,
+            preserveRerollRulesWhenExhausted: isReroll && !isEmptyOffer);
 
         foreach (var aug in offered)
         {
@@ -1354,10 +1355,49 @@ public sealed class ShopEngine
             if (midPick == null && (guaranteedPedestalHour || (actualDay >= 2 && !skipRegularPedestalForAmplifiedAgent)) && _run.SelectionSet.Count < targetChoiceCount)
             {
                 var rawPedestals = _pool.HourlyEncounters(hero, "PedestalEncounter");
-                var eligiblePedestals = guaranteedPedestalHour
-                    ? rawPedestals.Where(p => !IsExcludedInRun(p.Id) && !IsBanned(p.Id) && !CardPool.IsExcludedDevOrStoryTemplate(p) &&
-                                              (actualDay >= 10 || !CardPool.NonHourlyMilestoneEnchantPedestalIds.Contains(p.Id))).ToList()
-                    : rawPedestals.Where(IsEligibleEncounter).ToList();
+                List<CardPool.CardTemplate> eligiblePedestals;
+                bool relaxedSingleSpawnForGuaranteed = false;
+                bool IsBaseGuaranteedPedestalValid(CardPool.CardTemplate p, bool enforceMinDay, bool enforceSingleSpawn)
+                {
+                    if (IsExcludedInRun(p.Id) || IsBanned(p.Id) || CardPool.IsExcludedDevOrStoryTemplate(p))
+                        return false;
+                    if (actualDay < 10 && CardPool.NonHourlyMilestoneEnchantPedestalIds.Contains(p.Id))
+                        return false;
+                    if (enforceSingleSpawn && IsEffectiveSingleSpawnEncounter(p) && _run.VisitedSingleSpawnEncounterIds.Contains(p.Id))
+                        return false;
+                    if (enforceMinDay)
+                        return IsWithinOfficialDayWindow(p, actualDay, (int)hour, hero, allowAmplifiedTravelAgent);
+                    // 即使在早期 BossRush 放宽 MinDay，也严守官方 MaxDay / AllowedDays 上限，绝不将过期青铜/白银升阶基座（B1&B2 / Sterling）漏入高天数
+                    return !IsExpiredByOfficialMaxDay(p, actualDay);
+                }
+
+                if (guaranteedPedestalHour)
+                {
+                    // 修复 Day 10+ / 无尽里程碑日（guaranteedPedestalHour）绕过 IsWithinOfficialDayWindow 刷出 B1&B2（仅限 Day 3/5）/ Sterling（仅限 Day 6-8）的缺陷：
+                    // 1) 优先严格遵守官方天数窗与单局唯一约束（Day 10+ 自然包含 Forja / The Artist / 12 座野外附魔祭坛并彻底屏蔽 B1&B2 与 Sterling）；
+                    // 2) BossRush 早期（Day 1/2/4）若当日官方窗口无基座，仅放宽 MinDay 而不放宽 MaxDay（严禁把过期低阶基座漏入高天数）；
+                    // 3) 若高天无尽已耗尽全部单局唯一附魔祭坛，再放宽单局唯一约束回退至合法高天基座（仍绝不放行 B1&B2 / Sterling）。
+                    eligiblePedestals = rawPedestals
+                        .Where(p => IsBaseGuaranteedPedestalValid(p, enforceMinDay: true, enforceSingleSpawn: true))
+                        .ToList();
+                    if (eligiblePedestals.Count == 0 && actualDay < 9)
+                    {
+                        eligiblePedestals = rawPedestals
+                            .Where(p => IsBaseGuaranteedPedestalValid(p, enforceMinDay: false, enforceSingleSpawn: true))
+                            .ToList();
+                    }
+                    if (eligiblePedestals.Count == 0)
+                    {
+                        relaxedSingleSpawnForGuaranteed = true;
+                        eligiblePedestals = rawPedestals
+                            .Where(p => IsBaseGuaranteedPedestalValid(p, enforceMinDay: true, enforceSingleSpawn: false))
+                            .ToList();
+                    }
+                }
+                else
+                {
+                    eligiblePedestals = rawPedestals.Where(IsEligibleEncounter).ToList();
+                }
 
                 // 官方地图基座（Forja Day 9+ / The Artist Day 8+ / B1&B2 / Sterling）豁免 maxDayTier
                 foreach (var p in eligiblePedestals)
@@ -1373,6 +1413,40 @@ public sealed class ShopEngine
                     IsExcludedInRun,
                     IsEligibleEncounter,
                     tierExemptIds);
+
+                // 机制层基座资格校验（SelectionCriteria）：
+                // 当玩家已持有至少 1 件物品时，过滤掉玩家当前无任何合法可提交目标的废基座（如全身无青铜物时拦截 B1&B2、全身无青铜/白银物时拦截 Sterling、全身已满阶钻石时拦截 Forja）；
+                // 对无物品的裸测状态保持放行；guaranteedPedestalHour 在 Day 10+ 若当前剩余池全无匹配（例如单局唯一附魔祭坛已耗尽且全身满阶钻石导致仅剩 Forja），
+                // 优先放宽单局唯一约束重筛当日合法高阶基座（仍严守 MaxDay，绝不回退 B1&B2/Sterling），仅全池均无匹配时平滑保底以防里程碑失约。
+                var pedestalCheckPlayer = playerState ?? BuildOwnedItemsCheckPlayerFromRun(hero, actualDay);
+                if (eligiblePedestals.Count > 0 && pedestalCheckPlayer != null &&
+                    (pedestalCheckPlayer.Hand.Cards.Count > 0 || pedestalCheckPlayer.Stash.Cards.Count > 0))
+                {
+                    var criteriaMatched = eligiblePedestals
+                        .Where(p => HasEligibleOwnedItemForPedestal(p, _repo.GetCard(p.Id), pedestalCheckPlayer, actualDay, (int)hour, streamRng))
+                        .ToList();
+                    if (criteriaMatched.Count == 0 && guaranteedPedestalHour && actualDay >= 10 && !relaxedSingleSpawnForGuaranteed)
+                    {
+                        var relaxedPool = rawPedestals
+                            .Where(p => IsBaseGuaranteedPedestalValid(p, enforceMinDay: true, enforceSingleSpawn: false))
+                            .ToList();
+                        foreach (var p in relaxedPool)
+                        {
+                            if (OfficialEncounterSchedule.TryGetRule(p, out var pr) && pr != null && pr.ExemptFromMaxDayTier)
+                                tierExemptIds.Add(p.Id);
+                        }
+                        var relaxedMatched = relaxedPool
+                            .Where(p => HasEligibleOwnedItemForPedestal(p, _repo.GetCard(p.Id), pedestalCheckPlayer, actualDay, (int)hour, streamRng))
+                            .ToList();
+                        if (relaxedMatched.Count > 0)
+                        {
+                            relaxedSingleSpawnForGuaranteed = true;
+                            criteriaMatched = relaxedMatched;
+                        }
+                    }
+                    if (criteriaMatched.Count > 0 || !guaranteedPedestalHour)
+                        eligiblePedestals = criteriaMatched;
+                }
 
                 var nonZeroPedestals = hasMultipliers
                     ? eligiblePedestals.Where(p => GetEncounterMultiplier(p) > 0.0).ToList()
@@ -1401,7 +1475,7 @@ public sealed class ShopEngine
                             unvisitedPedestals,
                             maxDayTier,
                             pickedIds,
-                            _run.VisitedSingleSpawnEncounterIds,
+                            relaxedSingleSpawnForGuaranteed ? null : _run.VisitedSingleSpawnEncounterIds,
                             dailyVisited,
                             allowExceedDayCap: true,
                             allowDailyFallback: guaranteedPedestalHour,
@@ -3018,20 +3092,12 @@ public sealed class ShopEngine
                             // P1-25：过滤已过期探险门票
                             if (CardPool.IsExpeditionTicketExpired(inst.Template.Id, day, (int)_run.Hour))
                                 return false;
-                            // P0-13 + Patch 20.2：对动态抽出的 EventEncounter / PedestalEncounter（如 Mysterious Portal / Aerodrome / Street Festival）
-                            // 二次拦截 ExclusionSet、已淘汰/限时活动/非白昼系统卡（仅放行显式 TSpawnFilterIdList 指定的剧情或远征子节点）
-                            if (inst.Template.Type is "EventEncounter" or "PedestalEncounter")
+                            // P0-13 + Patch 20.2 + Layer 2 统一动态遭遇门控：
+                            // 拦截 ExclusionSet、已淘汰/系统卡、超出官方 MaxDay 上限的过期前期遭遇（含 B1&B2 / Sterling / Curio / Silvia 等）以及无匹配持有物的基座
+                            if (inst.Template.Type is "EventEncounter" or "PedestalEncounter" &&
+                                !IsAllowedInDynamicEncounterSpawn(itemPoolTpl, inst.Template, spawnCtxForRoll, day, (int)_run.Hour, queryPlayer, shelfRng))
                             {
-                                if (_run.ExclusionSet.Contains(inst.Template.Id)) return false;
-                                if (itemPoolTpl != null && CardPool.IsExcludedDevOrStoryTemplate(itemPoolTpl)) return false;
-                                if (inst.Template.InternalName is string evName &&
-                                    (evName.Contains("DEFUNCT", StringComparison.OrdinalIgnoreCase) ||
-                                     evName.Contains("Tutorial", StringComparison.OrdinalIgnoreCase) ||
-                                     evName.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)))
-                                    return false;
-                                if (!HasExplicitIdListFor(spawnCtxForRoll, inst.Template.Id) &&
-                                    CardPool.IsExcludedFromDynamicEncounterPool(inst.Template.Id, inst.Template.InternalName, itemPoolTpl))
-                                    return false;
+                                return false;
                             }
                             // 对子遭遇/步骤选项（如 EncounterStep）在发牌阶段即校验天数/局外 Run 前置条件
                             if (inst.Template.Type is "EncounterStep" or "EventEncounter" or "PedestalEncounter" or "CombatEncounter" &&
@@ -3079,7 +3145,8 @@ public sealed class ShopEngine
                             if (slotWidth > 0)
                                 usedWidth += slotWidth;
                             return true;
-                        });
+                        },
+                        excludedTemplateIds: excludedIds);
                 }
 
                 RunSpawnQueryPass(useVisitRerollDedup ? _run.CurrentEncounterSeenTemplateIds : null, spawnCountOverride);
@@ -3253,7 +3320,7 @@ public sealed class ShopEngine
                 RunCrossHeroItemFallbackPass(constraintFilter: null);
             }
         }
-        else if (dealtList.Count == 0 && isMerchant && goodsKind == MerchantGoodsKind.Skill)
+        else if (dealtList.Count == 0 && goodsKind == MerchantGoodsKind.Skill && (isMerchant || _run.SelectionRules.SelectionIsFree))
         {
             void RunHeroSkillFallbackPass(
                 IReadOnlySet<string>? excludedIds,
@@ -5363,12 +5430,24 @@ public sealed class ShopEngine
         if (string.IsNullOrWhiteSpace(enchantmentName)) return;
         if (!Enum.TryParse<EEnchantmentType>(enchantmentName, true, out var ench)) return;
 
-        entry.Enchantment = ench;
         if (entry.CoreCard != null)
         {
-            entry.CoreCard.ApplyEnchantment(ench.ToString());
+            int maxSlots = _run.GetMaxEnchantmentSlots();
+            int prevExtras = entry.CoreCard.ExtraEnchantments.Count;
+            entry.CoreCard.ApplyEnchantmentWithSlotLimit(ench.ToString(), DurationTarget.Permanent, preventOverride: false, maxSlots: maxSlots);
+            entry.Enchantment = !string.IsNullOrEmpty(entry.CoreCard.Enchantment) &&
+                Enum.TryParse<EEnchantmentType>(entry.CoreCard.Enchantment, true, out var activeEnch)
+                ? activeEnch
+                : ench;
+            entry.LastSyncedExtraEnchantmentsKey = RunState.BuildExtraEnchantmentsKey(entry.CoreCard);
+            if (entry.CoreCard.ExtraEnchantments.Count > 0 || prevExtras > 0)
+                _run.VisualBindingsRevision++;
             bool isFree = entry.Attributes.TryGetValue(ECardAttributeType.BuyPrice, out int bp) && bp == 0;
             ApplyLocalShelfAuraAndSync(entry, entry.CoreCard, isFree);
+        }
+        else
+        {
+            entry.Enchantment = ench;
         }
     }
 
@@ -5742,6 +5821,187 @@ public sealed class ShopEngine
         var spawnContext = coreTpl?.SelectionContext?.SpawnContext ?? poolTpl?.SelectionContext?.SpawnContext;
         if (!HasEligibleRunPrerequisitesInSpawnGroups(spawnContext, ctx))
             return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// 轻量构建包含玩家当前 Hand/Stash 物品的查询 PlayerState（当调用方未传入完整 playerState 时供基座 SelectionCriteria 校验复用）。
+    /// </summary>
+    private PlayerState? BuildOwnedItemsCheckPlayerFromRun(string hero, int day)
+    {
+        bool hasAnyOwnedItem = false;
+        foreach (var c in _run.Cards.Values)
+        {
+            if (c.Owner == ECombatantId.Player && c.Type == ECardType.Item)
+            {
+                hasAnyOwnedItem = true;
+                break;
+            }
+        }
+        if (!hasAnyOwnedItem)
+            return null;
+
+        var ps = BuildDummyQueryPlayer(hero, day);
+        foreach (var c in _run.Cards.Values)
+        {
+            if (c.Owner != ECombatantId.Player || c.Type != ECardType.Item)
+                continue;
+            var ci = c.CoreCard;
+            if (ci == null)
+            {
+                var tpl = _repo.GetCard(RunState.ResolveCoreTemplateId(c));
+                if (tpl == null) continue;
+                ci = new CardInstance(tpl, ToCoreTier(c.Tier), c.Enchantment?.ToString(), c.InstanceId);
+            }
+            if (c.Section == EInventorySection.Stash)
+                ps.Stash.Cards.Add(ci);
+            else
+                ps.Hand.Cards.Add(ci);
+        }
+        return ps;
+    }
+
+    /// <summary>
+    /// 机制层校验玩家是否至少持有 1 件满足基座 <c>SelectionCriteria</c>（以及升阶基座 <c>CanUpgrade()</c>）的物品，
+    /// 避免在全身无青铜物时刷出 B1&amp;B2、全身无青铜/白银物时刷出 Sterling、或全身已满阶钻石时刷出无用升阶基座。
+    /// </summary>
+    public bool HasEligibleOwnedItemForPedestal(
+        CardPool.CardTemplate? poolTpl,
+        BazaarCore.Models.CardTemplate? coreTpl,
+        PlayerState player,
+        int day,
+        int hour,
+        Random rng)
+    {
+        var criteria = coreTpl?.SelectionCriteria ?? poolTpl?.SelectionCriteria;
+        var behavior = coreTpl?.Behavior ?? poolTpl?.Behavior;
+        if (criteria == null && behavior == null)
+            return true;
+
+        bool isUpgradePedestal = string.Equals(behavior?.Type, "TPedestalBehaviorUpgrade", StringComparison.OrdinalIgnoreCase);
+        var checkCtx = new RuleExecutionContext(_repo, RuleScope.OutOfCombat, player, player, rng)
+        {
+            CurrentDay = day,
+            CurrentHour = hour,
+            CurrentEncounterId = poolTpl?.Id ?? coreTpl?.Id,
+            PlayMode = _run.PlayMode.ToString(),
+            SelfCard = coreTpl != null ? new CardInstance(coreTpl) : null,
+        };
+
+        bool MatchList(IReadOnlyList<CardInstance> list)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                var item = list[i];
+                if (item == null || item.IsDestroyed) continue;
+                if (isUpgradePedestal && !item.CanUpgrade()) continue;
+                if (criteria == null || ValueAndConditionEvaluator.EvaluateCardCondition(criteria, item, player, checkCtx))
+                    return true;
+            }
+            return false;
+        }
+
+        return MatchList(player.Hand.Cards) || MatchList(player.Stash.Cards);
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ExplicitDayTagMaxRegex = new(
+        @"\(Day\s+(\d+)(?:(?:\s*-\s*|\s+to\s+)(\d+)|(\+))?\)",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// 判定遭遇模板在指定天数是否已超出官方封闭截止天（MaxDay / AllowedDays 最大天 / 显式 (Day X-Y) 上限 / 过期右槽青铜白银变体）。
+    /// 仅拦截“已过期前期遭遇”（如 Day 6+ 的 B1&amp;B2、Day 9+ 的 Sterling、Day 6+ 的 Curio/Silvia/Lost Crate/Travel Agent），
+    /// 不拦截高阶前瞻遭遇（保留 Mysterious Portal 等前期窥探高阶遭遇的官方特性）。
+    /// </summary>
+    public static bool IsExpiredByOfficialMaxDay(CardPool.CardTemplate? tpl, int day)
+    {
+        if (tpl == null || day < 1) return false;
+        if (tpl.ModMaxDay.HasValue)
+            return day > tpl.ModMaxDay.Value;
+
+        if (!string.IsNullOrWhiteSpace(tpl.InternalName) &&
+            tpl.InternalName.Contains("(Day ", StringComparison.OrdinalIgnoreCase))
+        {
+            var m = ExplicitDayTagMaxRegex.Match(tpl.InternalName);
+            if (m.Success)
+            {
+                int tagMin = int.Parse(m.Groups[1].Value);
+                int tagMax = m.Groups[2].Success
+                    ? int.Parse(m.Groups[2].Value)
+                    : (m.Groups[3].Success || tagMin >= 10 ? int.MaxValue : tagMin);
+                if (day > tagMax)
+                    return true;
+            }
+        }
+
+        if (OfficialEncounterSchedule.TryGetRule(tpl, out var rule) && rule != null)
+        {
+            if (day > rule.MaxDay)
+                return true;
+            if (rule.AllowedDays is { Length: > 0 } && day > rule.AllowedDays.Max())
+                return true;
+            if (rule.Slot == EOfficialEncounterSlot.RightFreeItem &&
+                OfficialEncounterSchedule.TryExtractTierSuffix(tpl.InternalName, out string tierSuffix) &&
+                !OfficialEncounterSchedule.IsRightFreeTierAllowedOnDay(rule.NormalizedKey, tierSuffix, day) &&
+                (tierSuffix.Equals("Bronze", StringComparison.OrdinalIgnoreCase) ||
+                 tierSuffix.Equals("Silver", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Layer 2 统一动态遭遇校验中枢（供 ShopEngine.DealEncounterShelf、EncounterStepEngine.TActionGameDealCards
+    /// 与 EncounterStepEngine.ApplyDealtCardsToSelection 三处共享）：
+    /// 拦截 ExclusionSet、开发/剧情/已淘汰卡，并对非显式 TSpawnFilterIdList 抽出的 EventEncounter / PedestalEncounter
+    /// 强制执行官方 MaxDay 过期上限（彻底阻断 Day 10+ / 无尽模式偷跑 B1&amp;B2、Sterling、Curio、Silvia 等前期遭遇）
+    /// 及基座持有物品资格预检（HasEligibleOwnedItemForPedestal）。
+    /// </summary>
+    public bool IsAllowedInDynamicEncounterSpawn(
+        CardPool.CardTemplate? poolTpl,
+        BazaarCore.Models.CardTemplate coreTpl,
+        RuleNode? spawnContext,
+        int day,
+        int hour,
+        PlayerState? player,
+        Random rng)
+    {
+        if (_run.ExclusionSet.Contains(coreTpl.Id)) return false;
+        if (poolTpl != null && CardPool.IsExcludedDevOrStoryTemplate(poolTpl)) return false;
+        if (coreTpl.InternalName is string evName &&
+            (evName.Contains("DEFUNCT", StringComparison.OrdinalIgnoreCase) ||
+             evName.Contains("Tutorial", StringComparison.OrdinalIgnoreCase) ||
+             evName.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        bool isExplicitId = HasExplicitIdListFor(spawnContext, coreTpl.Id);
+        if (!isExplicitId)
+        {
+            if (CardPool.IsExcludedFromDynamicEncounterPool(coreTpl.Id, coreTpl.InternalName, poolTpl))
+                return false;
+
+            if (poolTpl != null && IsExpiredByOfficialMaxDay(poolTpl, day))
+                return false;
+
+            if (string.Equals(coreTpl.Type, "PedestalEncounter", StringComparison.OrdinalIgnoreCase))
+            {
+                if (day < 10 && CardPool.NonHourlyMilestoneEnchantPedestalIds.Contains(coreTpl.Id))
+                    return false;
+                var checkPlayer = player ?? BuildOwnedItemsCheckPlayerFromRun(_run.Hero.ToString(), day);
+                if (checkPlayer != null &&
+                    (checkPlayer.Hand.Cards.Count > 0 || checkPlayer.Stash.Cards.Count > 0) &&
+                    !HasEligibleOwnedItemForPedestal(poolTpl, coreTpl, checkPlayer, day, hour, rng))
+                {
+                    return false;
+                }
+            }
+        }
 
         return true;
     }

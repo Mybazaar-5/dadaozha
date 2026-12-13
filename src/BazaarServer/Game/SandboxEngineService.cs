@@ -151,12 +151,16 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             if (req.Enchantment != null)
             {
                 string trimmedEnch = req.Enchantment.Trim();
+                int maxEnchSlots = run.GetMaxEnchantmentSlots();
+                int prevExtraCount = coreCard.ExtraEnchantments.Count;
                 if (string.IsNullOrEmpty(trimmedEnch) ||
                     trimmedEnch.Equals("None", StringComparison.OrdinalIgnoreCase) ||
                     trimmedEnch.Equals("Clear", StringComparison.OrdinalIgnoreCase))
                 {
                     coreCard.RemoveEnchantment();
                     entry.Enchantment = null;
+                    if (maxEnchSlots > 1 || prevExtraCount > 0)
+                        run.VisualBindingsRevision++;
                 }
                 else if (Enum.TryParse<EEnchantmentType>(trimmedEnch, true, out var parsedEnch))
                 {
@@ -174,11 +178,19 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
                                 coreCard.ModifyAttribute("Tiny", "Add", delta, DurationTarget.Permanent);
                             }
                         }
+                        if (maxEnchSlots > 1 || prevExtraCount > 0)
+                            run.VisualBindingsRevision++;
                     }
                     else
                     {
-                        coreCard.ApplyEnchantment(parsedEnch.ToString(), DurationTarget.Permanent, preventOverride: false);
-                        entry.Enchantment = parsedEnch;
+                        // 统一收口到多附魔槽位写入原语，尊重棱彩军械库 / 万物附魔 / 多重附魔上限
+                        coreCard.ApplyEnchantmentWithSlotLimit(parsedEnch.ToString(), DurationTarget.Permanent, preventOverride: false, maxSlots: maxEnchSlots);
+                        entry.Enchantment = !string.IsNullOrEmpty(coreCard.Enchantment) &&
+                            Enum.TryParse<EEnchantmentType>(coreCard.Enchantment, true, out var activeEnch)
+                            ? activeEnch
+                            : parsedEnch;
+                        if (maxEnchSlots > 1 || coreCard.ExtraEnchantments.Count > 0 || prevExtraCount > 0)
+                            run.VisualBindingsRevision++;
                     }
                 }
                 else
@@ -999,6 +1011,7 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             Level = Math.Max(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1)),
             Wins = (int)run.Victories,
             Losses = (int)run.Defeats,
+            MaxEnchantmentSlots = run.GetMaxEnchantmentSlots(),
         };
         // D2-P2-05：复用 RunState.ApplyLayeredPlayerStateTo 完整同步 Base/Hour/Day/Aura 玩家属性与 ExclusionSet
         run.ApplyLayeredPlayerStateTo(ps);

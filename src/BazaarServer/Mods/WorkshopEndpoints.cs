@@ -34,7 +34,7 @@ public static class WorkshopEndpoints
             if (!string.IsNullOrEmpty(cleaned))
                 return cleaned;
         }
-        return asm.GetName().Version?.ToString(3) ?? "16.6";
+        return asm.GetName().Version?.ToString(3) ?? "16.7";
     }
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -248,9 +248,12 @@ public static class WorkshopEndpoints
                     scope = s.Scope,
                     enabled = s.Enabled,
                     loaded = s.Loaded,
+                    isVisualOnly = s.IsVisualOnly,
                     affectsGhostPool = s.AffectsGhostPool,
                     cardCount = s.CustomCardCount,
                     patchCount = s.CardPatchCount,
+                    cardPatchCount = s.CardPatchCount,
+                    heroPortraitCount = s.HeroPortraitCount,
                     eventCount = s.CustomEventCount,
                     monsterCount = s.CustomMonsterCount,
                     modeCount = s.CustomModeCount,

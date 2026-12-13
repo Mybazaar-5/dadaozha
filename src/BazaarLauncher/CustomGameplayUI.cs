@@ -111,11 +111,10 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
     private bool _hudDirty = true;
     private string _lastObservedAppState = "";
     private float _nextAppStatePollTime;
-    private float _nextPerfTabRefreshTime;
     private float _nextNativeFontCheckTime;
 
-    internal static bool IsPerformanceTabVisible
-        => Instance != null && Instance._isOpen && Instance._activeTab == UiTab.Performance;
+    // 性能与设置页签已收敛至原版 ESC → 设置 → 大盗扎，F8 不再保留常驻性能轮询页签
+    internal static bool IsPerformanceTabVisible => false;
 
     // ── #16 锦标赛 PvP 等待状态与中文倒计时横幅缓存 ───────────────────────────
     private sealed class TourneyStatusSnapshot
@@ -268,7 +267,6 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         _lastInRunBadgeKey = "";
         _lastSpeedTenths = -1;
         _lastTourneyWaitKey = "";
-        _lastToolboxKey = "";
         _menuIdleAutoTucked = false;
         _inRunIdleAutoTucked = false;
         _dockSnapAnimActive = false;
@@ -396,20 +394,9 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
             bool tourneyBannerActive = _tourneyWaitBannerGo != null && _tourneyWaitBannerGo.activeSelf;
             _nextHudSyncTime = now + (tourneyBannerActive ? 1.0f : 3.0f);
             RefreshHudOverlays(force: false);
-            if (_isOpen && GameInspector.IsMainMenuSceneName(GameInspector.GetActiveSceneName()))
-            {
-                RefreshMainMenuToolboxUi();
-            }
         }
 
-        // 仅当玩家打开「性能与诊断」页签时每 0.5s 增量刷新性能仪表读数
-        if (_isOpen && _activeTab == UiTab.Performance && now >= _nextPerfTabRefreshTime)
-        {
-            _nextPerfTabRefreshTime = now + 0.5f;
-            RefreshPerformanceTabLiveMetrics();
-        }
-
-        // 仅当玩家打开「常规规则」页签且存在每日挑战今日配方时，每秒增量刷新倒计时文本
+        // 仅当玩家打开「模式玩法」页签且存在每日挑战今日配方时，每秒增量刷新倒计时文本
         if (_isOpen && _activeTab == UiTab.Normal && _catalog?.DailyChallengeInfo != null && now >= _nextDailyCountdownRefreshTime)
         {
             _nextDailyCountdownRefreshTime = now + 1.0f;
@@ -487,7 +474,6 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         EnsureModalBuilt();
         _isOpen = true;
         _modalPanelRoot.SetActive(true);
-        _lastToolboxKey = "";
 
         if (!_catalogLoaded) StartInitialBackgroundFetch();
         SpOnPanelOpened();
@@ -551,6 +537,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
             _activeTab = tab.Trim().ToLowerInvariant() switch
             {
                 "tournament" => UiTab.Tournament,
+                "sandbox" => UiTab.Sandbox,
                 "workshop" or "mods" or "mod" => UiTab.Workshop,
                 "social" or "multiplayer" => UiTab.Social,
                 "performance" or "perf" or "experience" or "qol" => UiTab.Performance,
@@ -607,6 +594,7 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
             tab = _activeTab switch
             {
                 UiTab.Tournament => "tournament",
+                UiTab.Sandbox => "sandbox",
                 UiTab.Workshop => "workshop",
                 UiTab.Social => "social",
                 UiTab.Performance => "performance",
@@ -1216,144 +1204,57 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         });
     }
 
-    private void ToggleFastChestFromToolbox()
+    internal bool IsCurrentRunSandboxMode()
     {
-        var entry = BazaarLauncherPlugin.FastChestOpening;
-        if (entry == null) return;
-        bool next = !entry.Value;
-        entry.Value = next;
-        try { entry.ConfigFile?.Save(); } catch { }
-        BazaarLauncher.Modules.QoLConvenienceModule.Instance?.ApplyFastChestHotState();
-        _lastToolboxKey = "";
-        RefreshExperienceControlsUi();
-        RefreshModalContentsIfOpen();
-        SetStatus(next
-            ? "已开启「极速开箱体验」：3D 开箱 8x 快进/自动拉杆，支持单开/十连/一键全开汇总"
-            : "已关闭「极速开箱体验」：已 100% 恢复原版开箱动画、特效与手动拉杆流程", isError: false);
+        if (!GameInspector.IsActiveInRunState(GameInspector.GetActiveSceneName(), GameInspector.GetAppStateName()))
+            return false;
+        string activeMode = _activeRunRules?.SpecialModeId;
+        if (!string.IsNullOrWhiteSpace(activeMode))
+            return string.Equals(activeMode, "SandboxLab", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(_normalRules?.SpecialModeId, "SandboxLab", StringComparison.OrdinalIgnoreCase);
     }
 
-    private void FastOpenChestsFromToolboxAsync(int count, bool openAll)
+    internal void ReturnToMainMenuFromF8()
     {
-        if (_isBusy || BazaarLauncher.Modules.QoLConvenienceModule.IsBatchOpenInFlight) return;
-        _isBusy = true;
-        _lastToolboxKey = "";
-        SetStatus(openAll ? "正在一键全开全部未开宝箱并热同步新藏品..." : $"正在极速开启 {count} 个宝箱并热同步新藏品...", isError: false);
-        RefreshModalContentsIfOpen();
-
-        Task.Run(async () =>
+        string scene = GameInspector.GetActiveSceneName();
+        if (GameInspector.IsMainMenuSceneName(scene))
         {
-            var res = await BazaarLauncher.Modules.QoLConvenienceModule
-                .ExecuteFastBatchOpenChestsAsync(count, openAll)
-                .ConfigureAwait(false);
-            _pendingUpdates.Enqueue(() =>
-            {
-                _isBusy = false;
-                _lastToolboxKey = "";
-                if (res.Ok)
-                {
-                    string remText = res.RemainingChests >= 0 ? $"，余箱 {res.RemainingChests}" : "";
-                    SetStatus($"极速开箱完成：共开 {res.OpenedCount} 箱，新获 {res.NewCount} 件藏品，重复返钻 +{res.GemsAwarded}{remText}（已热同步至藏品柜）", isError: false);
-                    BazaarLauncher.Modules.QoLConvenienceModule.Instance?.ShowFastChestSummaryPopup(res);
-                }
-                else
-                {
-                    SetStatus("极速开箱失败：" + Truncate(res.Error, 64), isError: true);
-                }
-                RefreshModalContentsIfOpen();
-            });
-        });
-    }
-
-    private void GrantFreeChestsFromToolboxAsync(int count)
-    {
-        _isBusy = true;
-        SetStatus($"正在免费补充 {count} 个赛季宝箱并刷新库存...", isError: false);
-        RefreshModalContentsIfOpen();
-
-        Task.Run(async () =>
-        {
-            var res = await GameDriver.GrantChestsAndRefreshAsync(count).ConfigureAwait(false);
-            _pendingUpdates.Enqueue(() =>
-            {
-                _isBusy = false;
-                _lastToolboxKey = "";
-                if (res.ok)
-                {
-                    string cntText = res.chestCount >= 0 ? $"（当前未开宝箱：{res.chestCount} 个）" : "";
-                    SetStatus($"已成功补充 {count} 个宝箱！{cntText}", isError: false);
-                }
-                else
-                {
-                    SetStatus("补充宝箱失败：" + Truncate(res.error, 64), isError: true);
-                }
-                RefreshModalContentsIfOpen();
-            });
-        });
-    }
-
-    private void ConcedeActiveRunFromToolboxAsync()
-    {
-        _isBusy = true;
-        SetStatus("正在放弃当前未完成对局...", isError: false);
-        RefreshModalContentsIfOpen();
-
-        Task.Run(async () =>
+            ShowToastBanner("当前已在主大厅", isError: false, seconds: 2.0f);
+            return;
+        }
+        ClosePanel();
+        BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() =>
         {
             try
             {
-                object res = await GameDriver.DoConcedeAsync(new JObject { ["forceHttp"] = true }).ConfigureAwait(false);
-                bool ok = true;
-                string errMsg = null;
-                if (res != null)
+                var runMgrType = HarmonyLib.AccessTools.TypeByName("TheBazaar.RunManager");
+                var servicesType = HarmonyLib.AccessTools.TypeByName("TheBazaar.AppFramework.Services");
+                object runMgr = null;
+                if (runMgrType != null && servicesType != null)
                 {
-                    var okProp = res.GetType().GetProperty("ok");
-                    if (okProp != null && okProp.GetValue(res) is bool b) ok = b;
-                    var errProp = res.GetType().GetProperty("error");
-                    if (errProp != null) errMsg = errProp.GetValue(res)?.ToString();
-                }
-
-                _pendingUpdates.Enqueue(() =>
-                {
-                    _isBusy = false;
-                    _lastToolboxKey = "";
-                    if (!ok)
+                    var getM = servicesType.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+                        .FirstOrDefault(m => m.Name == "Get" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0);
+                    if (getM != null)
                     {
-                        SetStatus("放弃对局失败：" + Truncate(string.IsNullOrWhiteSpace(errMsg) ? "服务端未返回成功" : errMsg, 64), isError: true);
-                        RefreshModalContentsIfOpen();
+                        try { runMgr = getM.MakeGenericMethod(runMgrType).Invoke(null, null); } catch { }
+                    }
+                }
+                if (runMgr != null)
+                {
+                    var retM = runMgrType.GetMethod("ReturnToMainMenu", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                    if (retM != null && retM.GetParameters().Length == 0)
+                    {
+                        retM.Invoke(runMgr, null);
                         return;
                     }
-
-                    _activeRunId = "";
-                    _activeRunFetchedId = "";
-                    _activeRunRules = null;
-                    _activeRunIsCustomRuleRun = false;
-                    _activeRunServerDay = 0u;
-                    _activeRunServerHour = 0u;
-                    _activeRunServerVictories = null;
-                    _activeRunBossRushWavesCleared = null;
-                    _activeRunSeedText = "";
-                    _activeRunPinnedLineupName = "";
-                    _activeRunStartNoticeZh = "";
-                    _activeRunFetchSeq++;
-                    _activeRunFetchInFlight = false;
-                    _nextActiveRunRetryTime = 0f;
-                    _activeRunTendencyLocked = false;
-                    _showPreRunPrompt = false;
-                    CompatAuditPatch.RefreshActiveMainMenuUiFromData();
-                    SetStatus("已结束当前对局，现在可以自由切换英雄与打开换装界面！", isError: false);
-                    RefreshMainMenuToolboxUi();
-                    RefreshModalContentsIfOpen();
-                    RefreshHudOverlays(force: true);
-                });
+                }
+                var gameInstType = HarmonyLib.AccessTools.TypeByName("TheBazaar.GameInstance");
+                var goBackM = gameInstType?.GetMethod("GoBackToMainMenu", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+                goBackM?.Invoke(null, null);
             }
             catch (Exception ex)
             {
-                _pendingUpdates.Enqueue(() =>
-                {
-                    _isBusy = false;
-                    SetStatus("放弃对局异常：" + Truncate(ex.Message, 64), isError: true);
-                    RefreshModalContentsIfOpen();
-                });
+                BazaarLauncherPlugin.Log?.LogWarning("ReturnToMainMenuFromF8: " + ex.Message);
             }
         });
     }
@@ -2802,10 +2703,6 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
         PersistExcludedRandomHeroesAsync(_normalRules.Clone());
         Modules.QoLConvenienceModule.Instance?.RefreshHeroExcludeVisuals();
-        if (_isOpen && _activeTab == UiTab.Performance)
-        {
-            RefreshPerformanceTabFull();
-        }
         return nowExcluded;
     }
 
@@ -2823,10 +2720,6 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         ShowToastBanner("已清空随机英雄排除名单（正在同步服务端）", isError: false, seconds: 2.5f);
         PersistExcludedRandomHeroesAsync(_normalRules.Clone());
         Modules.QoLConvenienceModule.Instance?.RefreshHeroExcludeVisuals();
-        if (_isOpen && _activeTab == UiTab.Performance)
-        {
-            RefreshPerformanceTabFull();
-        }
     }
 
     private void PersistExcludedRandomHeroesAsync(CustomRunRuleSet snapshot)
@@ -2852,10 +2745,6 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                             _normalBuf.SyncFromRules(_normalRules);
                         }
                         Modules.QoLConvenienceModule.Instance?.RefreshHeroExcludeVisuals();
-                        if (_isOpen && _activeTab == UiTab.Performance)
-                        {
-                            RefreshPerformanceTabFull();
-                        }
                     }
                     else
                     {

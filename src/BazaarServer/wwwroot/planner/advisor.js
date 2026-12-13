@@ -1,4 +1,4 @@
-/* 大盗扎 · 📊 实时伴生模块（advisor.js — 安卓手机与分屏浮窗实时伴生主阵地）
+/* 大盗扎 · 📊 外屏军师模块（advisor.js — 可选双屏/外部浏览器同步视图；局内已由 PC/安卓原生 HUD 直接承载）
  * 接口严格对齐 #6 全栈冻结契约：
  *   GET  /api/advisor/state
  *   GET  /api/advisor/events         (fetch ReadableStream + X-Planner-Session，自动重连 + 轮询降级)
@@ -478,8 +478,8 @@
       main.appendChild(h('div', { class: 'card-panel' },
         h('div', { class: 'empty-state' },
           h('div', { class: 'es-icon', text: '📡' }),
-          h('h3', { text: '正在连接实时伴生军师…' }),
-          h('p', { class: 'muted', text: '首次加载将自动同步你的当前活跃对局数据。' }))));
+          h('h3', { text: '正在连接外屏军师…' }),
+          h('p', { class: 'muted', text: '局内野怪胜率、背包摘要与曲线已由游戏原生 HUD 直接绘制；此页仅供外部浏览器双屏参考。' }))));
       root.appendChild(main);
       return;
     }
@@ -489,7 +489,7 @@
         h('div', { class: 'empty-state' },
           h('div', { class: 'es-icon', text: '⚓' }),
           h('h3', { text: '当前没有进行中的对局' }),
-          h('p', { class: 'muted', text: '回到 PC 或安卓游戏里开一局（或继续现有对局），这里无需手动刷新，会自动秒级推送野怪胜率、背包摘要和 0–60s 曲线。' }),
+          h('p', { class: 'muted', text: '局内推荐直接使用游戏原生军师 HUD（PC/安卓均已支持自由拖拽）；此处仅作外部浏览器可选双屏视图。' }),
           h('div', { class: 'btn-row' },
             h('button', { type: 'button', class: 'btn btn-gold btn-sm', onclick: () => fetchStateOnce(false) }, '↻ 重新检测对局'),
             h('button', { type: 'button', class: 'btn btn-outline btn-sm', onclick: () => switchAppModule('arena') }, '⚔ 去竞技场测阵容'),
@@ -516,6 +516,24 @@
         const recStr = `${m.wins ?? 0}:${m.losses ?? 0}${m.draws ? `:${m.draws}` : ''}`;
         const nextN = nextMonsterSamples(samples);
 
+        const questPreviews = Array.isArray(m.questPreviews) ? m.questPreviews : [];
+        const questBox = questPreviews.length
+          ? h('div', { style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '3px' } },
+            ...questPreviews.map(q => {
+              const rate = Math.round(Number(q.completionRatePct) || 0);
+              const mark = q.likelyCompletes ? '⭐ ' : '• ';
+              const txt = `${mark}${q.cardName || '任务卡'}：${rate}% 完成（预计 ${q.projectedValue ?? 0}/${q.targetValue ?? 0}）`;
+              return h('div', {
+                style: {
+                  fontSize: '11px',
+                  color: q.likelyCompletes ? '#fde68a' : '#cbd5e1',
+                  fontWeight: q.likelyCompletes ? '700' : '400',
+                },
+                text: txt,
+              });
+            }))
+          : null;
+
         mGrid.appendChild(h('div', { class: `adv-monster-card ${wrCls}` },
           h('div', { class: 'adv-monster-head' },
             h('span', { class: 'adv-monster-name', text: m.name || '未知野怪' }),
@@ -523,6 +541,7 @@
           h('div', { class: 'adv-monster-wr', text: fmtWinRate(m.winRate) }),
           h('div', { class: 'adv-monster-record', text: `${fmtWinRate(m.winRate)} (${recStr})` }),
           h('div', { class: 'muted', style: { fontSize: '11.5px' }, text: `均时 ${fmtMs(m.avgDurationMs)} · 残血 ${fmtNum(m.avgPlayerHpRemaining)}` }),
+          questBox,
           h('div', { class: 'adv-monster-foot' },
             h('span', { text: `${samples} 场样本` }),
             samples >= 500

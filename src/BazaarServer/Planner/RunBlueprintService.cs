@@ -647,7 +647,7 @@ public sealed class RunBlueprintService
             ct.ThrowIfCancellationRequested();
             if (faced.TryGetValue(day, out var fb) && TryAccept(day, fb)) { result.FacedDays.Add(day); continue; }
             if (pinned.TryGetValue(day, out var pb) && TryAccept(day, pb)) { result.PinnedDays.Add(day); continue; }
-            if (ghostPool != null && TryAccept(day, PickPoolGhostForDay(ghostPool, modCtx.Repository, partition, snap.RunId, day)))
+            if (ghostPool != null && TryPickAndAcceptPoolGhostForDay(ghostPool, modCtx.Repository, partition, snap.RunId, day, b => TryAccept(day, b)))
             {
                 result.AutoFilledDays.Add(day);
                 continue;
@@ -705,28 +705,30 @@ public sealed class RunBlueprintService
     /// 按天数从镜像池挑一个阵容：优先「普通」强度、同分区；同一局同一天每次挑到的都一样。
     /// 镜像池里没有这么晚的天（比如第 20 天以后）时，往前找最近一天有阵容的。
     /// </summary>
-    private static PvpGhostPool.GhostBoard? PickPoolGhostForDay(
+    private static bool TryPickAndAcceptPoolGhostForDay(
         PvpGhostPool ghostPool,
         GameDataRepository repo,
         string partition,
         string runId,
-        int day)
+        int day,
+        Func<PvpGhostPool.GhostBoard, bool> tryAccept)
     {
         for (int d = day; d >= 1; d--)
         {
-            var b = PickPoolGhostForExactDay(ghostPool, repo, partition, runId, day, d);
-            if (b != null) return b;
+            if (TryPickAndAcceptPoolGhostForExactDay(ghostPool, repo, partition, runId, day, d, tryAccept))
+                return true;
         }
-        return null;
+        return false;
     }
 
-    private static PvpGhostPool.GhostBoard? PickPoolGhostForExactDay(
+    private static bool TryPickAndAcceptPoolGhostForExactDay(
         PvpGhostPool ghostPool,
         GameDataRepository repo,
         string partition,
         string runId,
         int targetDay,
-        int day)
+        int day,
+        Func<PvpGhostPool.GhostBoard, bool> tryAccept)
     {
         var attempts = new (string? Power, string? Partition)[]
         {
@@ -748,10 +750,15 @@ public sealed class RunBlueprintService
                 : ghostPool.SearchGhosts(new GhostPoolSearchRequest { Day = day, PowerBucket = power, Partition = part, Page = pick / pageSize + 1, PageSize = pageSize }, repo);
             var items = page.Items ?? new List<PvpGhostPool.GhostBoard>();
             if (items.Count == 0) continue;
-            var chosen = items[Math.Min(pick % pageSize, items.Count - 1)];
-            if (chosen != null) return DeepCloneGhostBoard(chosen);
+            int startIdx = pick % items.Count;
+            for (int offset = 0; offset < items.Count; offset++)
+            {
+                var chosen = items[(startIdx + offset) % items.Count];
+                if (chosen != null && tryAccept(DeepCloneGhostBoard(chosen)))
+                    return true;
+            }
         }
-        return null;
+        return false;
     }
 
     private static uint StableHash(string s)

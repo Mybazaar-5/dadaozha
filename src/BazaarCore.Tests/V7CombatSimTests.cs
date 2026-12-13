@@ -293,7 +293,8 @@ public sealed class V7CombatSimTests
         Assert.True(shurikenCasts[2].TimeMs - shurikenCasts[1].TimeMs >= 250);
         Assert.Equal(45, (int)shurikenRes.Player1TotalDamageDealt);
 
-        // 3. 连发期间被冻结：后续连发推迟至解冻后
+        // 3. B124 对齐官服规则：连发期间被冻结时，已排队的剩余连发不受冻结暂停继续按 250ms 间隔结算完毕；
+        //    冻结仅暂停下一轮冷却读条（第 2 轮开火时间被 1000ms 冻结顺延至 >= 2950ms）。
         var fp1 = CreatePlayer("fp1", HeroNames.Vanessa, 5000);
         var fp2 = CreatePlayer("fp2", HeroNames.Dooley, 5000);
         var fGun = CreateSimpleActiveItem(
@@ -302,7 +303,7 @@ public sealed class V7CombatSimTests
             new RuleNode { Type = "TActionPlayerDamage", Target = TargetOpponent(), ReferenceValue = Fixed(10) },
             extraAttrs: new() { ["Multicast"] = 3 });
         fp1.Hand.TryAddAuto(fGun);
-        // 980ms 时对 fp1 卡牌施加单次 1000ms 冻结（恰好在 fGun 980ms 第 1 发之后、第 2 发之前；AmmoMax=1 避免永冻死锁）
+        // 950ms 时对 fp1 卡牌施加单次 1000ms 冻结（在 fGun 950ms 第 1 发之后、第 2 发之前；AmmoMax=1 避免永冻死锁）
         fp2.Hand.TryAddAuto(CreateSimpleActiveItem(
             "freezer_1000",
             cooldownMs: 1000,
@@ -315,11 +316,13 @@ public sealed class V7CombatSimTests
             extraAttrs: new() { ["AmmoMax"] = 1 }));
         var frozenRes = CombatSimulator.Simulate(repo, fp1, fp2, seed: 403);
         var frozenCasts = frozenRes.Events.Where(e => e.Type == CombatEventType.CardFired && e.SourceCardInstanceId == fGun.InstanceId).ToList();
-        Assert.True(frozenCasts.Count >= 3);
+        Assert.True(frozenCasts.Count >= 4);
         Assert.Equal(950, frozenCasts[0].TimeMs);
-        // 950ms 触发第 1 发并在同帧被冻结 1000ms -> 第 2 发必须推迟到解冻后 (>= 2000ms)
-        Assert.True(frozenCasts[1].TimeMs >= 2000, $"冻结期间应推迟后续连发，实际第2发时间 {frozenCasts[1].TimeMs}ms");
-        Assert.True(frozenCasts[2].TimeMs - frozenCasts[1].TimeMs >= 250);
+        // 950ms 触发第 1 发并同帧被冻结 1000ms -> 已排队的第 2/3 发不被冻结卡住，仍严格按 250ms 间隔在 1200ms / 1450ms 结算
+        Assert.Equal(1200, frozenCasts[1].TimeMs);
+        Assert.Equal(1450, frozenCasts[2].TimeMs);
+        // 第 2 轮激活受 1000ms 冻结暂停冷却读条影响，必须推迟至 >= 2950ms（无冻结时为 1950ms）
+        Assert.True(frozenCasts[3].TimeMs >= 2950, $"冻结应暂停下一轮冷却读条，实际第2轮首击时间 {frozenCasts[3].TimeMs}ms");
 
         // 4. 连发期间被摧毁：后续未施放的连发不再执行
         var dp1 = CreatePlayer("dp1", HeroNames.Vanessa, 5000);

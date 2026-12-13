@@ -139,6 +139,16 @@ public static class ValueAndConditionEvaluator
     private static double GetCardAttr(CardInstance card, string attr, RuleExecutionContext ctx, bool unscaled = false)
     {
         var prices = ctx.Repo?.GameMode.StandardPrices;
+        // 多附魔隔离域读取：当正在执行该卡某附魔的专属 Ability，且该附魔对 attr（如 Atlas/Globe 等共享 Custom_1 或同名动作参数）
+        // 建立了独立隔离底值时，优先读取该附魔专属隔离域，防止多附魔间累加膨胀或跨附魔串台。
+        if (!unscaled
+            && ReferenceEquals(card, ctx.SelfCard)
+            && ctx.ActiveExecution.Ability != null)
+        {
+            string? ownerEnch = card.GetEnchantmentOwner(ctx.ActiveExecution.Ability);
+            if (!string.IsNullOrEmpty(ownerEnch) && card.HasIsolatedEnchantmentAttributeFor(ownerEnch, attr))
+                return Math.Round(card.GetEnchantmentAttribute(attr, ownerEnch), MidpointRounding.AwayFromZero);
+        }
         double raw = unscaled ? card.GetAttributeUnscaled(attr, prices) : card.GetAttribute(attr, prices);
         return Math.Round(raw, MidpointRounding.AwayFromZero);
     }
@@ -770,10 +780,12 @@ public static class ValueAndConditionEvaluator
 
     private static bool EvaluateHasEnchantment(RuleNode cond, CardInstance card)
     {
-        string? cardEnch = card.Enchantment;
+        // 支持多附魔槽（棱彩军械库 / 万物附魔 / 多重附魔）：
+        // 1) 未指定附魔名时：检查卡牌是否没有任何非 Tiny 附魔（兼容 Skill/SocketEffect 与正交 Tiny 属性）；
+        // 2) 指定附魔名时：遍历主附魔与所有 ExtraEnchantments（HasEnchantment 大小写无关），避免副槽附魔漏判。
         return string.IsNullOrEmpty(cond.Enchantment)
-            ? string.IsNullOrEmpty(cardEnch)
-            : string.Equals(cardEnch, cond.Enchantment, StringComparison.OrdinalIgnoreCase);
+            ? card.NonTinyEnchantmentCount == 0
+            : card.HasEnchantment(cond.Enchantment);
     }
 
     private static bool EvaluateCanCrit(CardInstance card)

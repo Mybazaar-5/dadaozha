@@ -632,7 +632,27 @@ internal sealed partial class CustomGameplayUI
         Workshop = 2,
         Social = 3,
         Performance = 4,
+        Sandbox = 5,
     }
+
+    /// <summary>Phase 2 双端 100% 同构 F8 扁平 4 栏契约（同名、同位、同序）。</summary>
+    internal static readonly string[] UnifiedF8TabTitles =
+    {
+        "模式玩法",
+        "沙盒发卡",
+        "Mod",
+        "社交",
+    };
+
+    /// <summary>Phase 2 双端 100% 同构首屏 5 核心主模式 ID 契约。</summary>
+    internal static readonly string[] CoreFiveModeIds =
+    {
+        "Standard",
+        "HextechAugments",
+        "CrossHeroMayhem",
+        "BossRush",
+        "SandboxLab",
+    };
 
     internal sealed class ArchetypeCatalogEntry
     {

@@ -15,19 +15,19 @@
       <div class="brand brand-lg">
         <div class="brand-emblem"><img src="{{ASSET_PREFIX}}icon.png" alt="大盗扎" /></div>
         <div class="brand-text">
-          <h1>大盗扎 · 编排与伴生工作台</h1>
-          <p>对手与种子编排 · 竞技场速算/3D真打 · 复盘书 · 手机实时伴生</p>
+          <h1>大盗扎 · 编排与竞技工作台</h1>
+          <p>对手与种子编排 · 竞技场速算/3D真打 · 复盘书 · 可选外屏监控</p>
         </div>
       </div>
 
       <div class="auth-status hidden" id="authStatus"></div>
 
       <div class="auth-block">
-        <h3>推荐：从游戏里打开</h3>
+        <h3>推荐：从启动器 / 启动大厅一键直达</h3>
         <ol class="auth-steps">
-          <li>在游戏里按 <kbd>F8</kbd> 打开设置面板</li>
-          <li>在「常规规则」最上面的「🌱 种子与对手」卡片里点 <b>🌐 去网页详细编辑</b></li>
-          <li>浏览器会自动登录到这里，不用输密码</li>
+          <li>PC 端在 <b>BazaarHub → 工坊与编排</b>、安卓端在 <b>启动大厅 → 工坊与编排</b> 点击打开</li>
+          <li>局内野怪胜率、背包摘要与曲线均由游戏原生 HUD 直接绘制，无需常开网页</li>
+          <li>通过启动器打开时浏览器会自动免密同步当前游戏账号</li>
         </ol>
       </div>
 
@@ -54,8 +54,8 @@
       <div class="brand">
         <div class="brand-emblem"><img src="{{ASSET_PREFIX}}icon.png" alt="大盗扎" /></div>
         <div class="brand-text">
-          <h1>大盗扎 · 编排与伴生工作台</h1>
-          <p id="topbarSubtitle">编排台 · 竞技场 · 复盘书 · 实时伴生</p>
+          <h1>大盗扎 · 编排与竞技工作台</h1>
+          <p id="topbarSubtitle">编排台 · 竞技场 · 复盘书 · 外屏军师</p>
         </div>
       </div>
       <nav class="app-nav" id="appNav" aria-label="主功能导航">
@@ -71,15 +71,18 @@
           <span class="nav-ico" aria-hidden="true">📖</span>
           <span class="nav-lbl">复盘书</span>
         </button>
-        <button type="button" class="app-nav-btn" data-mod="advisor">
+        <button type="button" class="app-nav-btn" data-mod="advisor" title="可选外屏同步面板（局内已由游戏原生 HUD 直接提供）">
           <span class="nav-ico" aria-hidden="true">📊</span>
-          <span class="nav-lbl">实时伴生</span>
+          <span class="nav-lbl">外屏军师</span>
           <span class="nav-dot hidden" id="navAdvisorDot" aria-hidden="true"></span>
         </button>
       </nav>
       <div class="topbar-actions">
         <button type="button" class="pill-btn" id="btnModEnv" title="选择编排时可以用哪些 Mod 的卡牌">
           <span class="pill-label">编排用 Mod</span><b id="modEnvLabel">原版</b><span class="caret">▾</span>
+        </button>
+        <button type="button" class="pill-btn" id="btnSaveBackup" title="导出或导入跨端通用存档（.bazaarsave.zip，PC 与安卓互通）">
+          <span class="pill-label">💾</span><b>存档备份</b>
         </button>
         <span class="account-pill" id="accountPill">—</span>
         <button type="button" class="btn btn-subtle btn-sm" id="btnLogout">退出</button>

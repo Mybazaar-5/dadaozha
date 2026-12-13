@@ -17,6 +17,8 @@ import json
 import shlex
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +33,54 @@ LEGACY_JSONS = [
     "challenges.json",
     "tooltips.json",
 ]
+
+# 与安卓端 build_companion_runtime.py::sample_names 严格对齐的内置样例 Mod 白名单；
+# 仅增量更新白名单内样例目录，绝不删除远端 <installRoot>/mods/ 下玩家自建或社区导入的 Mod。
+BUILTIN_SAMPLE_MODS = [
+    "bazaar-chronicles-sample",
+    "clockwork-forge",
+    "mirror-world",
+    "vanessa-anime-skin",
+]
+
+
+def compute_dir_sha256(mod_dir: Path) -> str:
+    """计算单个 Mod 目录内全部有效文件的确定性 SHA-256（跨平台忽略 .DS_Store / __pycache__ / 同步标记文件）。"""
+    h = hashlib.sha256()
+    files = sorted(
+        (
+            p for p in mod_dir.rglob("*")
+            if p.is_file()
+            and p.name not in {".DS_Store", ".builtin_sync_sha256"}
+            and "__pycache__" not in p.parts
+        ),
+        key=lambda p: p.relative_to(mod_dir).as_posix().lower(),
+    )
+    for f in files:
+        rel = f.relative_to(mod_dir).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        with f.open("rb") as fp:
+            for chunk in iter(lambda: fp.read(65536), b""):
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest().upper()
+
+
+def pack_mod_dir_tgz(mod_dir: Path, out_tgz: Path) -> None:
+    """将单个内置样例 Mod 目录打包为 tar.gz（排除临时缓存文件与同步标记文件）。"""
+    with tarfile.open(out_tgz, "w:gz") as tf:
+        for f in sorted(
+            (
+                p for p in mod_dir.rglob("*")
+                if p.is_file()
+                and p.name not in {".DS_Store", ".builtin_sync_sha256"}
+                and "__pycache__" not in p.parts
+            ),
+            key=lambda p: p.relative_to(mod_dir).as_posix(),
+        ):
+            arcname = f.relative_to(mod_dir).as_posix()
+            tf.add(f, arcname=arcname, recursive=False)
 
 
 def find_repo_root() -> Path:
@@ -67,6 +117,7 @@ def main() -> int:
     parser.add_argument("--tag", default="", help="本次发版标签（用于备份命名）")
     parser.add_argument("--sync-gamedata", action="store_true", help="强制同步 GameData.db（大文件 ~45MB）")
     parser.add_argument("--sync-ghosts", action="store_true", help="强制同步 ghost_pool_balanced.jsonl（大文件 ~68MB）")
+    parser.add_argument("--skip-builtin-mods", action="store_true", help="跳过同步内置样例 Mod（mods/vanessa-anime-skin 等）")
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
@@ -85,6 +136,7 @@ def main() -> int:
     health_url = cfg.get("healthUrl", "http://127.0.0.1:8080/healthz")
     sync_gamedata = args.sync_gamedata or bool(cfg.get("syncGameData", False))
     sync_ghosts = args.sync_ghosts or bool(cfg.get("syncGhosts", False))
+    sync_builtin_mods = (not args.skip_builtin_mods) and bool(cfg.get("syncBuiltinMods", True))
     clean_legacy = bool(cfg.get("cleanLegacyJsonExports", True))
     extra_data_files = list(cfg.get(
         "syncDataFiles",
@@ -123,7 +175,7 @@ def main() -> int:
     # 1. Pre-check & backup remote state DB + ensure dirs
     print("[1/5] 备份远端数据库并准备目标目录...")
     backup_cmd = (
-        f"mkdir -p {q_root}/backups {q_root}/server {q_root}/data/translations {q_payload}/BepInEx/patchers && "
+        f"mkdir -p {q_root}/backups {q_root}/server {q_root}/data/translations {q_root}/mods {q_payload}/BepInEx/patchers && "
         f"if [ -f {q_root}/state/bazaar.db ]; then "
         f"cp -p {q_root}/state/bazaar.db {q_root}/backups/bazaar.db.pre{tag_part}-{stamp}; "
         f"echo 'Backed up state/bazaar.db'; "
@@ -166,6 +218,57 @@ def main() -> int:
             continue
         run_capture(scp_base + [str(local_f), f"{user}@{host}:{remote_f}"])
         print(f"  [SYNC] 已更新远端 {rel_posix}")
+
+    # 3.5 增量同步内置官方样例 Mod（vanessa-anime-skin / mirror-world / clockwork-forge 等）
+    # 仅按目录原子更新白名单内样例，绝不触碰远端用户自建或社区导入的其他 Mod 目录。
+    synced_builtin_mod_ids: list[str] = []
+    if sync_builtin_mods:
+        mods_root = root / "mods"
+        builtin_names = list(BUILTIN_SAMPLE_MODS)
+        for extra_name in cfg.get("extraBuiltinMods", []) or []:
+            if isinstance(extra_name, str) and extra_name.strip() and extra_name.strip() not in builtin_names:
+                builtin_names.append(extra_name.strip())
+
+        print("[3.5/5] 增量同步内置样例 Mod（不触碰远端用户自建 Mod）...")
+        for mod_name in builtin_names:
+            local_mod_dir = mods_root / mod_name
+            if not local_mod_dir.is_dir():
+                continue
+            if not ((local_mod_dir / "mod.json").is_file() or (local_mod_dir / "manifest.json").is_file()):
+                print(f"  [WARN] 跳过无清单的本地样例目录: {local_mod_dir}")
+                continue
+
+            synced_builtin_mod_ids.append(mod_name)
+            local_mod_hash = compute_dir_sha256(local_mod_dir)
+            remote_mod_dir = f"{install_root}/mods/{mod_name}"
+            q_mod_dir = shlex.quote(remote_mod_dir)
+            check_cmd = (
+                f"if [ -f {q_mod_dir}/mod.json ] || [ -f {q_mod_dir}/manifest.json ]; then "
+                f"cat {q_mod_dir}/.builtin_sync_sha256 2>/dev/null || true; "
+                f"fi"
+            )
+            remote_mod_hash = run_capture(ssh_base + [check_cmd]).strip().upper()
+            if remote_mod_hash == local_mod_hash:
+                print(f"  [SKIP] 远端内置样例 mods/{mod_name} 已最新 ({local_mod_hash[:12]}...)")
+                continue
+
+            remote_tmp_tgz = f"/tmp/bazaar-mod-{mod_name}-{stamp}.tar.gz"
+            q_tmp_tgz = shlex.quote(remote_tmp_tgz)
+            q_staging = shlex.quote(f"{remote_mod_dir}.staging-{stamp}")
+            with tempfile.TemporaryDirectory(prefix="bazaar-mod-sync-") as tmpd:
+                local_tgz = Path(tmpd) / f"{mod_name}.tar.gz"
+                pack_mod_dir_tgz(local_mod_dir, local_tgz)
+                run_capture(scp_base + [str(local_tgz), f"{user}@{host}:{remote_tmp_tgz}"])
+
+            install_mod_cmd = (
+                f"rm -rf {q_staging} && mkdir -p {q_staging} && "
+                f"tar -xzf {q_tmp_tgz} -C {q_staging} && "
+                f"printf '%s\\n' {shlex.quote(local_mod_hash)} > {q_staging}/.builtin_sync_sha256 && "
+                f"rm -rf {q_mod_dir} && mv {q_staging} {q_mod_dir} && "
+                f"rm -f {q_tmp_tgz}"
+            )
+            run_capture(ssh_base + [install_mod_cmd])
+            print(f"  [SYNC] 已更新远端内置样例 mods/{mod_name} ({local_mod_hash[:12]}...)")
 
     # 4. Stop service, extract new server, clean legacy JSONs, restart
     print("[4/5] 停服替换服务端二进制、清理旧版废弃 JSON 并重启服务...")
@@ -220,6 +323,15 @@ def main() -> int:
         if got_h != exp_h:
             raise RuntimeError(f"远端 manifest 哈希不一致 {k}: got={got_h}, expected={exp_h}")
         print(f"  [PASS] manifest {k}: {got_h}")
+
+    if sync_builtin_mods and "vanessa-anime-skin" in synced_builtin_mod_ids:
+        vskins_url = health_url.rsplit("/healthz", 1)[0] + "/api/workshop/visual-skins"
+        raw_vs = run_capture(ssh_base + [f"curl -fsS {shlex.quote(vskins_url)}"]).strip()
+        vskins = json.loads(raw_vs)
+        pack_ids = [p.get("id") for p in vskins.get("packs", []) if isinstance(p, dict)]
+        if "vanessa-anime-skin" not in pack_ids:
+            raise RuntimeError(f"远端 /api/workshop/visual-skins 缺少 vanessa-anime-skin（当前={pack_ids}）")
+        print(f"  [PASS] visual-skins 可见性校验通过: {pack_ids}")
 
     print(f"[PASS] 远端服务更新并校验通过！serverVersion={manifest.get('serverVersion')}, hero8Items={health.get('hero8Items')}, leechesStartingTier={health.get('leechesStartingTier')}")
     return 0

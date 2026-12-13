@@ -1392,7 +1392,6 @@ internal sealed class GameDriver : MonoBehaviour
         ApplyBool(BazaarLauncherPlugin.SkipPvpVsIntro, "SkipPvpVsIntro");
         ApplyBool(BazaarLauncherPlugin.SkipBoardRevealEffect, "SkipBoardRevealEffect");
         ApplyBool(BazaarLauncherPlugin.FastChestOpening, "FastChestOpening");
-        ApplyBool(BazaarLauncherPlugin.QuickSurrenderButton, "QuickSurrenderButton");
         ApplyBool(BazaarLauncherPlugin.HeroRandomExclude, "HeroRandomExclude", isHeroExclude: true);
 
         if (dirtyConfig)
@@ -1417,7 +1416,6 @@ internal sealed class GameDriver : MonoBehaviour
             skipPvpVsIntro = BazaarLauncherPlugin.SkipPvpVsIntro?.Value ?? false,
             skipBoardRevealEffect = BazaarLauncherPlugin.SkipBoardRevealEffect?.Value ?? false,
             fastChestOpening = BazaarLauncherPlugin.FastChestOpening?.Value ?? false,
-            quickSurrenderButton = BazaarLauncherPlugin.QuickSurrenderButton?.Value ?? false,
             heroRandomExclude = BazaarLauncherPlugin.HeroRandomExclude?.Value ?? true,
         };
     }

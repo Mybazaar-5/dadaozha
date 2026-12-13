@@ -22,9 +22,36 @@
     loadedOnce: false
   };
 
+  // 动态反代前缀兼容：与 app.js 保持一致（同时支持 /workshop 与 /bz/workshop/）
+  const FALLBACK_API_BASE = window.location.pathname
+    .replace(/\/workshop(\/.*)?$/i, '')
+    .replace(/\/$/, '');
+
+  function apiUrl(path) {
+    if (window.WorkshopBridge && typeof window.WorkshopBridge.apiUrl === 'function') {
+      return window.WorkshopBridge.apiUrl(path);
+    }
+    return `${FALLBACK_API_BASE}${path}`;
+  }
+
+  function resolveAssetUrl(rawUrl) {
+    if (!rawUrl) return '';
+    if (/^(https?:|blob:|data:)/i.test(rawUrl)) return rawUrl;
+    return rawUrl.startsWith('/') ? apiUrl(rawUrl) : rawUrl;
+  }
+
   function headersWithToken(extra) {
     const h = Object.assign({}, extra || {});
-    const tok = localStorage.getItem('bazaar_workshop_token') || ($('workshopTokenInput') && $('workshopTokenInput').value) || '';
+    let tok = (window.WorkshopBridge && window.WorkshopBridge.state && window.WorkshopBridge.state.token) || '';
+    if (!tok) {
+      try { tok = sessionStorage.getItem('bazaar_workshop_token') || ''; } catch { }
+    }
+    if (!tok) {
+      try { tok = localStorage.getItem('bazaar_workshop_token') || ''; } catch { }
+    }
+    if (!tok && $('workshopTokenInput') && $('workshopTokenInput').value) {
+      tok = $('workshopTokenInput').value.trim();
+    }
     if (tok) h['X-Workshop-Token'] = tok;
     return h;
   }
@@ -44,7 +71,7 @@
 
   async function loadVisualSkins() {
     try {
-      const res = await fetch('/api/workshop/visual-skins', { headers: headersWithToken() });
+      const res = await fetch(apiUrl('/api/workshop/visual-skins'), { headers: headersWithToken() });
       const data = await res.json();
       if (!data.ok) throw new Error(data.error || '加载视觉皮肤包失败');
       state.packs = data.packs || [];
@@ -73,10 +100,10 @@
       return;
     }
     box.innerHTML = state.packs.map((p) => `
-      <div class="mod-item ${p.id === state.selectedPackId ? 'active' : ''}" data-vs-pack="${escapeHtml(p.id)}">
-        <div class="mod-item-top">
-          <strong>${escapeHtml(p.name || p.id)}</strong>
-          <span class="badge ${p.enabled ? 'badge-ok' : 'badge-muted'}">${p.enabled ? '已启用' : '未启用'}</span>
+      <div class="mod-item ${p.id === state.selectedPackId ? 'selected active' : ''}" data-vs-pack="${escapeHtml(p.id)}">
+        <div class="mod-item-head">
+          <span class="mod-item-title">${escapeHtml(p.name || p.id)}</span>
+          <span class="badge ${p.enabled ? 'badge-green' : 'badge-muted'}">${p.enabled ? '已启用' : '未启用'}</span>
         </div>
         <div class="muted" style="font-size:12px;">
           <code>${escapeHtml(p.id)}</code> · 英雄立绘 ${p.heroPortraitCount || 0} · 卡图 ${p.cardPatchCount || 0} · 纯视觉免隔离
@@ -136,7 +163,7 @@
       return `
         <button type="button" class="vs-hero-card ${active ? 'active' : ''} ${hp ? 'has-skin' : ''}" data-vs-hero="${escapeHtml(h.id)}">
           <div class="vs-hero-thumb">
-            ${hp && hp.previewUrl ? `<img src="${escapeHtml(hp.previewUrl)}?t=${Date.now()}" alt="${escapeHtml(h.id)}" />` : `<span>${escapeHtml(h.id.slice(0, 2))}</span>`}
+            ${hp && hp.previewUrl ? `<img src="${escapeHtml(resolveAssetUrl(hp.previewUrl))}?t=${Date.now()}" alt="${escapeHtml(h.id)}" />` : `<span>${escapeHtml(h.id.slice(0, 2))}</span>`}
           </div>
           <div class="vs-hero-name">${escapeHtml(h.name || h.id)}</div>
         </button>
@@ -173,7 +200,7 @@
     const img = $('vsHeroPreviewImg');
     const empty = $('vsHeroPreviewEmpty');
     if (hp && hp.previewUrl) {
-      img.src = hp.previewUrl + '?t=' + Date.now();
+      img.src = resolveAssetUrl(hp.previewUrl) + '?t=' + Date.now();
       img.classList.remove('hidden');
       empty.classList.add('hidden');
     } else if (!state.pendingHeroFile) {
@@ -205,7 +232,7 @@
     }
     box.innerHTML = pack.cardPatches.map((cp) => `
       <div class="vs-patch-chip">
-        <img src="${escapeHtml(cp.previewUrl)}?t=${Date.now()}" alt="${escapeHtml(cp.titleZh)}" />
+        <img src="${escapeHtml(resolveAssetUrl(cp.previewUrl))}?t=${Date.now()}" alt="${escapeHtml(cp.titleZh)}" />
         <div>
           <strong>${escapeHtml(cp.titleZh || cp.targetTemplateId)}</strong>
           <div class="muted" style="font-size:11px;">${escapeHtml(cp.size || 'Medium')} · <code>${escapeHtml(cp.customArtFile)}</code></div>
@@ -256,7 +283,7 @@
 
   async function searchVanillaCards() {
     const q = ($('vsCardSearchInput') && $('vsCardSearchInput').value || '').trim();
-    const res = await fetch('/api/workshop/base-cards?whitelistOnly=false&limit=30&q=' + encodeURIComponent(q), {
+    const res = await fetch(apiUrl('/api/workshop/base-cards?whitelistOnly=false&limit=30&q=' + encodeURIComponent(q)), {
       headers: headersWithToken()
     });
     const data = await res.json();
@@ -295,10 +322,8 @@
   function bindEvents() {
     document.querySelectorAll('.tab-btn[data-tab="visual-skins"]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (!state.loadedOnce) {
-          state.loadedOnce = true;
-          loadVisualSkins();
-        }
+        state.loadedOnce = true;
+        loadVisualSkins();
       });
     });
 
@@ -317,7 +342,7 @@
           author: ($('vsNewAuthor').value || '').trim(),
           description: ($('vsNewDesc').value || '').trim()
         };
-        const res = await fetch('/api/workshop/visual-skins', {
+        const res = await fetch(apiUrl('/api/workshop/visual-skins'), {
           method: 'POST',
           headers: headersWithToken({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(body)
@@ -328,6 +353,7 @@
         $('vsNewPackForm').classList.add('hidden');
         state.selectedPackId = data.packId;
         await loadVisualSkins();
+        window.WorkshopBridge?.loadModsList?.();
       });
     }
 
@@ -335,7 +361,7 @@
       $('btnVsTogglePack').addEventListener('click', async () => {
         const pack = getSelectedPack();
         if (!pack) return;
-        const res = await fetch(`/api/mods/${encodeURIComponent(pack.id)}/toggle`, {
+        const res = await fetch(apiUrl(`/api/mods/${encodeURIComponent(pack.id)}/toggle`), {
           method: 'POST',
           headers: headersWithToken({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ enabled: !pack.enabled })
@@ -344,6 +370,7 @@
         if (!data.ok) { toast(data.error || '切换失败', 'error'); return; }
         toast(data.messageZh || '状态已更新', 'success');
         await loadVisualSkins();
+        window.WorkshopBridge?.loadModsList?.();
       });
     }
 
@@ -351,7 +378,7 @@
       $('btnVsExportZip').addEventListener('click', () => {
         const pack = getSelectedPack();
         if (!pack) return;
-        window.location.href = `/api/workshop/visual-skins/${encodeURIComponent(pack.id)}/export.zip`;
+        window.location.href = apiUrl(`/api/workshop/visual-skins/${encodeURIComponent(pack.id)}/export.zip`);
       });
     }
 
@@ -362,7 +389,7 @@
         if (!file) return;
         const fd = new FormData();
         fd.append('file', file);
-        const res = await fetch('/api/workshop/visual-skins/import', {
+        const res = await fetch(apiUrl('/api/workshop/visual-skins/import'), {
           method: 'POST',
           headers: headersWithToken(),
           body: fd
@@ -372,6 +399,7 @@
         toast(data.messageZh || '导入成功', 'success');
         state.selectedPackId = data.packId;
         await loadVisualSkins();
+        window.WorkshopBridge?.loadModsList?.();
       });
     }
 
@@ -449,7 +477,7 @@
         if (state.pendingHeroFile) {
           fd.append('file', state.pendingHeroFile, `hero_${state.selectedHero.toLowerCase()}.png`);
         }
-        const res = await fetch(`/api/workshop/visual-skins/${encodeURIComponent(pack.id)}/hero-portrait`, {
+        const res = await fetch(apiUrl(`/api/workshop/visual-skins/${encodeURIComponent(pack.id)}/hero-portrait`), {
           method: 'POST',
           headers: headersWithToken(),
           body: fd
@@ -459,6 +487,7 @@
         state.pendingHeroFile = null;
         toast(data.messageZh || '英雄立绘已保存', 'success');
         await loadVisualSkins();
+        window.WorkshopBridge?.loadModsList?.();
       });
     }
 
@@ -490,7 +519,7 @@
         const fd = new FormData();
         fd.append('templateId', state.selectedCard.templateId);
         fd.append('file', state.pendingCardBlob, 'card_art.png');
-        const res = await fetch(`/api/workshop/visual-skins/${encodeURIComponent(pack.id)}/card-art`, {
+        const res = await fetch(apiUrl(`/api/workshop/visual-skins/${encodeURIComponent(pack.id)}/card-art`), {
           method: 'POST',
           headers: headersWithToken(),
           body: fd
@@ -501,9 +530,23 @@
         $('btnVsSaveCardArt').disabled = true;
         toast(data.messageZh || '卡牌立绘已更新', 'success');
         await loadVisualSkins();
+        window.WorkshopBridge?.loadModsList?.();
       });
     }
   }
+
+  window.VisualSkinStudio = {
+    loadVisualSkins,
+    openPack(packId) {
+      if (packId) state.selectedPackId = packId;
+      state.loadedOnce = true;
+      if (window.WorkshopBridge && typeof window.WorkshopBridge.switchTab === 'function') {
+        window.WorkshopBridge.switchTab('visual-skins');
+      } else {
+        loadVisualSkins();
+      }
+    }
+  };
 
   document.addEventListener('DOMContentLoaded', bindEvents);
 

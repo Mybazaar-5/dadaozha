@@ -216,13 +216,18 @@ public static class MechanicSafeAttributeWriter
             && td.Attributes.ContainsKey(attribute))
             return true;
 
-        // 3. 永久附魔配置赋予该属性或对应动作
-        if (!string.IsNullOrWhiteSpace(card.Enchantment)
-            && card.Template.Enchantments != null
-            && card.Template.Enchantments.TryGetValue(card.Enchantment, out var enchData))
+        // 3. 当前全部生效附魔（主槽 + ExtraEnchantments 副槽）配置赋予该属性或对应动作
+        if (card.Template.Enchantments != null)
         {
-            if (enchData.Attributes.ContainsKey(attribute))
-                return true;
+            var allEnchs = card.GetAllEnchantments();
+            for (int ei = 0; ei < allEnchs.Count; ei++)
+            {
+                if (card.Template.Enchantments.TryGetValue(allEnchs[ei], out var enchData)
+                    && enchData.Attributes.ContainsKey(attribute))
+                {
+                    return true;
+                }
+            }
         }
 
         // 4. 战前已永久落盘的 PermanentAdd > 0（如已通过 grantIfMissing=true 显式授予并持久化）

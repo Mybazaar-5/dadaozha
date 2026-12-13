@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -17,21 +18,24 @@ using UnityEngine;
 namespace BazaarLauncher.Core;
 
 /// <summary>
-/// 零常态开销的 PC 轻量一键诊断打包与可选手动上报服务（单包严格脱敏且 ≤ 140 KB）：
+/// 零常态开销的 PC 轻量一键诊断打包与可选手动上报服务（单包严格脱敏且 ≤ 256 KB）：
 ///   - 平时 0 弹窗、0 刷盘、0 后台轮询；
 ///   - 仅在玩家显式点击「一键打包诊断包」或「手动上报诊断包」时按需采集：
 ///       1) GPU / Graphics API / OS / 分辨率 / 插件与 Preloader 状态；
 ///       2) 性能遥测与模块健康/补丁明细；
 ///       3) Unity Error/Exception/Assert 内存环形缓冲（去重最多 80 条）与 DiagLog 节流记录；
-///       4) BepInEx\LogOutput.log 尾部报错摘录（最多读取尾部 64 KB）；
-///       5) 目标服务端 GET /api/diagnostics/bundle 脱敏快照。
+///       4) 64KB Mmap 抗崩溃飞行环与 BepInEx\LogOutput.log 尾部报错摘录（最多读取尾部 64 KB）；
+///       5) 目标服务端 GET /api/diagnostics/incident-snapshot?format=text&amp;combats=20（完整活局盘面/背包/技能/多附魔/光环/货架 + 最近 20 盘完整实战战斗日志 + FlightRecorder）与 /api/diagnostics/bundle 兜底快照。
 /// </summary>
 internal static class PcDiagnosticsBundler
 {
-    private const int MaxBundleUtf8Bytes = 140 * 1024;
+    private const int MaxBundleUtf8Bytes = 256 * 1024;
+    private const int PlainUploadByteThreshold = 240 * 1024;
     private const int MaxBepInExTailReadBytes = 64 * 1024;
     private const int MaxBepInExErrorLines = 60;
+    private const int MaxIncidentSnapshotChars = 180_000;
     private const int MaxServerBundleChars = 28_000;
+    private const int MaxServerBundleCharsWithIncident = 10_000;
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static int _exportInFlight;
@@ -110,9 +114,13 @@ internal static class PcDiagnosticsBundler
             try
             {
                 using var cts = HttpClientHub.CreateLinkedCts();
-                cts.CancelAfter(TimeSpan.FromSeconds(5));
-                string serverBundle = await TryFetchServerBundleAsync(snap.ServerBase, cts.Token).ConfigureAwait(false);
-                string bundleText = BuildDesensitizedBundleText(snap, serverBundle);
+                cts.CancelAfter(TimeSpan.FromSeconds(6));
+                var incidentTask = TryFetchIncidentSnapshotTextAsync(snap.ServerBase, cts.Token);
+                var bundleTask = TryFetchServerBundleAsync(snap.ServerBase, cts.Token);
+                await Task.WhenAll(incidentTask, bundleTask).ConfigureAwait(false);
+                string incidentSnapshot = incidentTask.Result;
+                string serverBundle = bundleTask.Result;
+                string bundleText = BuildDesensitizedBundleText(snap, serverBundle, incidentSnapshot);
 
                 string cfgDir = Paths.ConfigPath;
                 if (string.IsNullOrWhiteSpace(cfgDir))
@@ -187,9 +195,11 @@ internal static class PcDiagnosticsBundler
     internal static bool HasPresetRemoteReportTarget() => !string.IsNullOrEmpty(ResolvePresetRemoteReportUrl());
 
     /// <summary>
-    /// 解析生效的远端上报基址（严格对齐安卓 BazaarDiagnostics.resolveRemoteReportBaseUrl）：
+    /// 解析生效的远端上报基址（严格对齐安卓 BazaarDiagnostics.resolveRemoteReportBaseUrl，零硬编码私服 IP）：
     /// 1) 优先锁定外置 hub-presets.json 预设云服（非回环有效 HTTP/HTTPS URL）；
-    /// 2) 若无外置预设，则回退到当前活跃远程服务器基址（仅非回环有效 HTTP/HTTPS URL）。
+    /// 2) 若无外置预设，则回退到当前活跃远程服务器基址（仅非回环有效 HTTP/HTTPS URL）；
+    /// 3) 若当前玩家切回本地单机（127.0.0.1），继续尝试 BazaarHub hub-settings.json 中的 CustomServerUrl
+    ///    与 BepInEx/config/bazaar_servers.json 中已保存的非回环远程服务器，避免单机玩家找不到云端上报目标。
     /// </summary>
     internal static string ResolveEffectiveRemoteReportUrl(string activeServerBase = null)
     {
@@ -201,11 +211,78 @@ internal static class PcDiagnosticsBundler
         string raw = !string.IsNullOrWhiteSpace(activeServerBase)
             ? activeServerBase
             : NameAuth.GetServerBaseUrl();
-        return TryNormalizeValidRemoteUrl(raw);
+        string normalizedActive = TryNormalizeValidRemoteUrl(raw);
+        if (!string.IsNullOrEmpty(normalizedActive))
+        {
+            return normalizedActive;
+        }
+        string hubCustom = ResolveHubSettingsRemoteUrl();
+        if (!string.IsNullOrEmpty(hubCustom))
+        {
+            return hubCustom;
+        }
+        return ResolveSavedRemoteProfileUrl();
     }
 
     internal static bool HasEffectiveRemoteReportTarget()
         => !string.IsNullOrEmpty(ResolveEffectiveRemoteReportUrl());
+
+    internal static string GetEffectiveRemoteTargetDisplaySummary()
+    {
+        string target = ResolveEffectiveRemoteReportUrl();
+        if (string.IsNullOrEmpty(target))
+        {
+            return "纯单机模式（点击云端上报将自动导出本地包；接入远程服或配置 hub-presets.json 后支持直传生成 BUG 短码）";
+        }
+        try
+        {
+            if (Uri.TryCreate(target, UriKind.Absolute, out Uri uri))
+            {
+                return $"云端直传就绪（{uri.Host} · 自动脱敏并生成 BUG 短码）";
+            }
+        }
+        catch { }
+        return "云端直传就绪（自动脱敏并生成 BUG 短码）";
+    }
+
+    private static string ResolveHubSettingsRemoteUrl()
+    {
+        try
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(localAppData)) return string.Empty;
+            string settingsPath = Path.Combine(localAppData, "BazaarHub", "hub-settings.json");
+            if (!File.Exists(settingsPath)) return string.Empty;
+            string json = File.ReadAllText(settingsPath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(json)) return string.Empty;
+            var root = JObject.Parse(json);
+            string customUrl = root.GetValue("customServerUrl", StringComparison.OrdinalIgnoreCase)?.Value<string>() ?? string.Empty;
+            return TryNormalizeValidRemoteUrl(customUrl);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static string ResolveSavedRemoteProfileUrl()
+    {
+        try
+        {
+            var profiles = ServerProfileStore.LoadAll();
+            if (profiles == null || profiles.Count == 0) return string.Empty;
+            for (int i = 0; i < profiles.Count; i++)
+            {
+                string candidate = TryNormalizeValidRemoteUrl(profiles[i]?.Url);
+                if (!string.IsNullOrEmpty(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+        catch { }
+        return string.Empty;
+    }
 
     private static string TryNormalizeValidRemoteUrl(string rawUrl)
     {
@@ -228,10 +305,23 @@ internal static class PcDiagnosticsBundler
             yield return Path.Combine(cfgDir, "hub-presets.json");
         }
 
+        string pluginsDir = Paths.PluginPath;
+        if (!string.IsNullOrWhiteSpace(pluginsDir))
+        {
+            yield return Path.Combine(pluginsDir, "hub-presets.json");
+        }
+
         string gameRoot = Paths.GameRootPath;
         if (!string.IsNullOrWhiteSpace(gameRoot))
         {
+            yield return Path.Combine(gameRoot, "BepInEx", "config", "hub-presets.json");
+            yield return Path.Combine(gameRoot, "BepInEx", "plugins", "hub-presets.json");
             yield return Path.Combine(gameRoot, "hub-presets.json");
+            string parentDir = Path.GetDirectoryName(gameRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                yield return Path.Combine(parentDir, "hub-presets.json");
+            }
         }
 
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -281,9 +371,13 @@ internal static class PcDiagnosticsBundler
             try
             {
                 using var cts = HttpClientHub.CreateLinkedCts();
-                cts.CancelAfter(TimeSpan.FromSeconds(8));
-                string serverBundle = await TryFetchServerBundleAsync(snap.ServerBase, cts.Token).ConfigureAwait(false);
-                bundleText = BuildDesensitizedBundleText(snap, serverBundle);
+                cts.CancelAfter(TimeSpan.FromSeconds(10));
+                var incidentTask = TryFetchIncidentSnapshotTextAsync(snap.ServerBase, cts.Token);
+                var bundleTask = TryFetchServerBundleAsync(snap.ServerBase, cts.Token);
+                await Task.WhenAll(incidentTask, bundleTask).ConfigureAwait(false);
+                string incidentSnapshot = incidentTask.Result;
+                string serverBundle = bundleTask.Result;
+                bundleText = BuildDesensitizedBundleText(snap, serverBundle, incidentSnapshot);
 
                 if (string.IsNullOrWhiteSpace(presetRemote))
                 {
@@ -291,7 +385,7 @@ internal static class PcDiagnosticsBundler
                     MainThreadDispatcher.Enqueue(() =>
                     {
                         try { GUIUtility.systemCopyBuffer = bundleText; } catch { }
-                        onCompletedOnMain?.Invoke(true, $"未检测到外置预设云服，已降级本地导出 ({kb} KB，已复制剪贴板)：{savedPath}");
+                        onCompletedOnMain?.Invoke(true, $"当前为纯单机模式（未配置远程服或 hub-presets.json），已自动导出本地诊断包 ({kb} KB，已复制剪贴板)：{savedPath}");
                     });
                     return;
                 }
@@ -307,10 +401,29 @@ internal static class PcDiagnosticsBundler
                 string json = JsonConvert.SerializeObject(payload);
                 string url = presetRemote.TrimEnd('/') + "/api/diagnostics/report";
 
-                // 严格不携带任何本服/第三方服 Authorization/Token 请求头
+                // 严格不携带任何本服/第三方服 Authorization/Token 请求头；超 240 KB 自动 gzip 压缩（服务端原生支持至 1.5 MB）
+                byte[] jsonUtf8 = Utf8NoBom.GetBytes(json);
+                HttpContent reqContent;
+                if (jsonUtf8.Length > PlainUploadByteThreshold)
+                {
+                    using var ms = new MemoryStream();
+                    using (var gz = new GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                    {
+                        gz.Write(jsonUtf8, 0, jsonUtf8.Length);
+                    }
+                    var gzContent = new ByteArrayContent(ms.ToArray());
+                    gzContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+                    gzContent.Headers.ContentEncoding.Add("gzip");
+                    reqContent = gzContent;
+                }
+                else
+                {
+                    reqContent = new StringContent(json, Utf8NoBom, "application/json");
+                }
+
                 using var req = new HttpRequestMessage(HttpMethod.Post, url)
                 {
-                    Content = new StringContent(json, Utf8NoBom, "application/json"),
+                    Content = reqContent,
                 };
 
                 using var resp = await HttpClientHub.SharedClient.SendAsync(req, cts.Token).ConfigureAwait(false);
@@ -398,6 +511,9 @@ internal static class PcDiagnosticsBundler
     }
 
     internal static string BuildDesensitizedBundleText(MainThreadSnapshot snap, string serverBundleJson)
+        => BuildDesensitizedBundleText(snap, serverBundleJson, incidentSnapshotText: null);
+
+    internal static string BuildDesensitizedBundleText(MainThreadSnapshot snap, string serverBundleJson, string incidentSnapshotText)
     {
         var sb = new StringBuilder(8192);
         sb.AppendLine("=== The Bazaar PC 轻量化诊断包 (自动脱敏) ===");
@@ -517,15 +633,36 @@ internal static class PcDiagnosticsBundler
         }
         sb.AppendLine();
 
-        // 5. 服务端 /api/diagnostics/bundle 快照
-        sb.AppendLine("--- 服务端 /api/diagnostics/bundle 快照 ---");
+        // 5. 服务端全要素实战黑匣子快照（活局盘面/背包/技能/多附魔/光环/货架 + 最近 20 盘战斗实战日志 + FlightRecorder）
+        bool hasIncident = !string.IsNullOrWhiteSpace(incidentSnapshotText)
+            && !incidentSnapshotText.StartsWith("(HTTP ", StringComparison.Ordinal)
+            && !incidentSnapshotText.StartsWith("(拉取跳过:", StringComparison.Ordinal);
+        sb.AppendLine("--- 服务端全要素实战黑匣子快照 (/api/diagnostics/incident-snapshot, 活局+近20盘实战) ---");
+        if (string.IsNullOrWhiteSpace(incidentSnapshotText))
+        {
+            sb.AppendLine("(未获取到服务端实战快照或当前服务端版本不支持)");
+        }
+        else if (incidentSnapshotText.Length > MaxIncidentSnapshotChars)
+        {
+            sb.AppendLine(incidentSnapshotText.Substring(0, MaxIncidentSnapshotChars));
+            sb.AppendLine("...(incident snapshot truncated)");
+        }
+        else
+        {
+            sb.AppendLine(incidentSnapshotText.TrimEnd());
+        }
+        sb.AppendLine();
+
+        // 6. 服务端 /api/diagnostics/bundle 补充快照（旧服务端兜底 + 内存/GC 指标）
+        int bundleCharCap = hasIncident ? MaxServerBundleCharsWithIncident : MaxServerBundleChars;
+        sb.AppendLine("--- 服务端 /api/diagnostics/bundle 补充快照 ---");
         if (string.IsNullOrWhiteSpace(serverBundleJson))
         {
             sb.AppendLine("(未获取到服务端诊断快照或服务端离线)");
         }
-        else if (serverBundleJson.Length > MaxServerBundleChars)
+        else if (serverBundleJson.Length > bundleCharCap)
         {
-            sb.AppendLine(serverBundleJson.Substring(0, MaxServerBundleChars));
+            sb.AppendLine(serverBundleJson.Substring(0, bundleCharCap));
             sb.AppendLine("...(server bundle truncated)");
         }
         else
@@ -535,6 +672,27 @@ internal static class PcDiagnosticsBundler
 
         string clean = SanitizeText(sb.ToString());
         return TruncateUtf8ToBudget(clean, MaxBundleUtf8Bytes);
+    }
+
+    private static async Task<string> TryFetchIncidentSnapshotTextAsync(string serverBase, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(serverBase)) return string.Empty;
+        try
+        {
+            string url = serverBase.TrimEnd('/') + "/api/diagnostics/incident-snapshot?format=text&combats=20&maxBytes=180000";
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            NameAuth.ApplyAuthHeaders(req);
+            using var resp = await HttpClientHub.SharedClient.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return $"(HTTP {(int)resp.StatusCode})";
+            }
+            return await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return $"(拉取跳过: {ex.GetType().Name})";
+        }
     }
 
     private static async Task<string> TryFetchServerBundleAsync(string serverBase, CancellationToken ct)
@@ -622,8 +780,11 @@ internal static class PcDiagnosticsBundler
         text = Regex.Replace(text, @"(?i)([A-Z]:[\\/]+Users[\\/]+)([^\\/\s""'<>|]+)", "$1<REDACTED_USER>");
         text = Regex.Replace(text, @"(?i)(/home/|/Users/)([^/\s""'<>|]+)", "$1<REDACTED_USER>");
         text = Regex.Replace(text, @"(?i)(https?://)([^/\s:@""']+):([^/\s@""']+)@", "$1<REDACTED_CRED>@");
-        text = Regex.Replace(text, @"(?i)(Bearer\s+)([A-Za-z0-9\-._~+/=]{6,})", "$1<REDACTED_TOKEN>");
-        text = Regex.Replace(text, @"(?i)((?:GameDriverToken|AccessToken|RefreshToken|AuthToken|X-Workshop-Token|X-Planner-Session|Authorization|Password|Secret)\s*[:=]\s*""?)([^""\r\n,;]+)", "$1<REDACTED_TOKEN>");
+        text = Regex.Replace(text, @"(?i)(Bearer\s+)(?!\[REDACTED\]|<REDACTED_TOKEN>)([A-Za-z0-9\-._~+/=]{6,})", "$1<REDACTED_TOKEN>");
+        text = Regex.Replace(text, @"(?i)((?:GameDriverToken|AccessToken|RefreshToken|AuthToken|X-Workshop-Token|X-Planner-Session|Authorization|Password|PasswordHash|AuthSecret|AuthSecretHash|Secret)\s*[:=]\s*""?)(?!\[REDACTED|<REDACTED_)([^""\r\n,;]+)", "$1<REDACTED_TOKEN>");
+        text = Regex.Replace(text, @"(?i)(?:\$2[aby]\$\d{2}\$[./A-Za-z0-9]{20,}|pbkdf2(?::sha\d+)?\$[^\s"",;]+|argon2(?:id|i|d)?\$[^\s"",;]+)", "<REDACTED_HASH>");
+        text = Regex.Replace(text, @"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b", "<REDACTED_EMAIL>");
+        text = Regex.Replace(text, @"(?i)(?<!Driver\s)(?<!Version\s)(?<!v)(?<![\d\.])(?!(?:127\.0\.0\.1|0\.0\.0\.0)(?![\d\.]))(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d\.])", "<REDACTED_IP>");
 
         try
         {
@@ -649,7 +810,7 @@ internal static class PcDiagnosticsBundler
         byte[] bytes = Utf8NoBom.GetBytes(text);
         if (bytes.Length <= maxBytes) return text;
 
-        const string suffix = "\n...(truncated to <=140KB budget)";
+        const string suffix = "\n...(truncated to <=256KB budget)";
         int budget = Math.Max(256, maxBytes - Utf8NoBom.GetByteCount(suffix));
         int cut = budget;
         while (cut > 0 && (bytes[cut] & 0xC0) == 0x80)

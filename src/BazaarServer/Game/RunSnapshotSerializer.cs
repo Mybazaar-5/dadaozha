@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using BazaarCore.Combat;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
@@ -261,6 +262,8 @@ public static class RunSnapshotSerializer
         public string? DayEnchantment { get; set; }
         public string? HourEnchantment { get; set; }
         public List<string>? PermanentExtraEnchantments { get; set; }
+        public List<string>? DayExtraEnchantments { get; set; }
+        public List<string>? HourExtraEnchantments { get; set; }
         public bool IsDirectionReversed { get; set; }
         public string? SizeOverride { get; set; }
         public List<string>? BaseTagsOverride { get; set; }
@@ -1075,21 +1078,28 @@ public static class RunSnapshotSerializer
             BazaarGameShared.TempoNet.Models.BazaarCollectionLoadout? loadout = null;
             if (oppDto.PlayerLoadout != null)
             {
+                static string? SanitizeSavedLoadoutSlot(string? raw)
+                {
+                    if (raw == null) return null;
+                    if (RunEngine.IsLegacyDefaultPseudoLoadoutId(raw)) return string.Empty;
+                    return raw;
+                }
+
                 var safeHeroSkinIds = oppDto.PlayerLoadout.HeroSkinIds?
                     .Select(RunEngine.SanitizeEquippableHeroSkinId)
-                    .Where(id => id != null)
+                    .Where(id => id != null && !RunEngine.IsLegacyDefaultPseudoLoadoutId(id))
                     .Cast<string>()
                     .ToArray();
                 loadout = new BazaarGameShared.TempoNet.Models.BazaarCollectionLoadout
                 {
                     accountId = oppDto.PlayerLoadout.AccountId ?? oppDto.AccountId,
-                    boardId = oppDto.PlayerLoadout.BoardId,
-                    carpetId = oppDto.PlayerLoadout.CarpetId,
-                    cardBackId = oppDto.PlayerLoadout.CardBackId,
-                    toyId = oppDto.PlayerLoadout.ToyId,
-                    stashId = oppDto.PlayerLoadout.StashId,
-                    bankId = oppDto.PlayerLoadout.BankId,
-                    albumId = oppDto.PlayerLoadout.AlbumId,
+                    boardId = SanitizeSavedLoadoutSlot(oppDto.PlayerLoadout.BoardId),
+                    carpetId = SanitizeSavedLoadoutSlot(oppDto.PlayerLoadout.CarpetId),
+                    cardBackId = SanitizeSavedLoadoutSlot(oppDto.PlayerLoadout.CardBackId),
+                    toyId = SanitizeSavedLoadoutSlot(oppDto.PlayerLoadout.ToyId),
+                    stashId = SanitizeSavedLoadoutSlot(oppDto.PlayerLoadout.StashId),
+                    bankId = SanitizeSavedLoadoutSlot(oppDto.PlayerLoadout.BankId),
+                    albumId = SanitizeSavedLoadoutSlot(oppDto.PlayerLoadout.AlbumId),
                     heroSkinIds = safeHeroSkinIds is { Length: > 0 } ? safeHeroSkinIds : null,
                     cardSkinIds = oppDto.PlayerLoadout.CardSkinIds?.ToArray(),
                 };
@@ -1106,15 +1116,24 @@ public static class RunSnapshotSerializer
             List<BazaarGameShared.TempoNet.Responses.CollectionItemInstanceResponse>? collection = null;
             if (oppDto.PlayerCollection is { Count: > 0 })
             {
-                collection = oppDto.PlayerCollection
-                    .Where(ci => !RunEngine.IsNonEquippableHeroSkinId(ci.ItemId.ToString("N")))
-                    .Select(ci => new BazaarGameShared.TempoNet.Responses.CollectionItemInstanceResponse
+                var seenIds = new HashSet<Guid>();
+                collection = new List<BazaarGameShared.TempoNet.Responses.CollectionItemInstanceResponse>(oppDto.PlayerCollection.Count);
+                foreach (var ci in oppDto.PlayerCollection)
+                {
+                    if (RunEngine.IsNonEquippableHeroSkinId(ci.ItemId.ToString("N")))
+                        continue;
+                    // 历史存档若存在哈希生成的 ci.Id != ci.ItemId（且 ItemId 为有效非空 GUID），统一归一为 Id = ci.ItemId，
+                    // 确保原版 Data.UpdateOpponentCollectibles() 按 x.Id == loadoutId 即刻自愈命中全槽位
+                    Guid normalizedId = ci.ItemId != Guid.Empty ? ci.ItemId : ci.Id;
+                    if (normalizedId != Guid.Empty && !seenIds.Add(normalizedId))
+                        continue;
+                    collection.Add(new BazaarGameShared.TempoNet.Responses.CollectionItemInstanceResponse
                     {
-                        Id = ci.Id,
+                        Id = normalizedId,
                         ItemId = ci.ItemId,
                         MintNumber = ci.MintNumber,
-                    })
-                    .ToList();
+                    });
+                }
             }
 
             run.CurrentPvpOpponent = new SimPvpOpponent(
@@ -1240,8 +1259,61 @@ public static class RunSnapshotSerializer
             }
         }
 
+        // #2689 折叠空间（hex_p_pocket_fold）续局前置预挂：在 PlaceEntriesIntoGrid 落格前先为最右侧中型/大型手牌恢复光环层 Tiny，
+        // 避免 10/10 满盘续局时因被折叠大/中件暂按原尺寸计算宽度而被误挤入背包或驱逐。
+        if (run.ActiveHextechIds.Contains("hex_p_pocket_fold", StringComparer.OrdinalIgnoreCase) && handEntries.Count > 0)
+        {
+            var orderedHandCores = handEntries
+                .OrderBy(e => e.Socket.HasValue ? (int)e.Socket.Value : 99)
+                .ThenBy(e => e.InstanceId, StringComparer.Ordinal)
+                .Where(e => e.CoreCard != null)
+                .Select(e => e.CoreCard!)
+                .ToList();
+            var foldTargetCore = HextechCombatEngine.FindPocketFoldTarget(orderedHandCores);
+            if (foldTargetCore != null)
+            {
+                foldTargetCore.AuraAdd["Tiny"] = Math.Max(1.0, foldTargetCore.AuraAdd.GetValueOrDefault("Tiny", 0.0));
+                var foldEntry = handEntries.FirstOrDefault(e => ReferenceEquals(e.CoreCard, foldTargetCore));
+                if (foldEntry != null)
+                {
+                    foldEntry.Size = foldTargetCore.EffectiveSize switch
+                    {
+                        CardSize.Large => ECardSize.Large,
+                        CardSize.Medium => ECardSize.Medium,
+                        _ => ECardSize.Small,
+                    };
+                    foldEntry.Attributes[ECardAttributeType.Tiny] = 1;
+                    run.PocketFoldTinyTargetInstanceId = foldEntry.InstanceId;
+                }
+            }
+        }
+
         PlaceEntriesIntoGrid(handEntries, run.HandGrid, EInventorySection.Hand, defaultSlot: 3, fallbackEntries: stashEntries);
         PlaceEntriesIntoGrid(stashEntries, run.StashGrid, EInventorySection.Stash, defaultSlot: 0, fallbackEntries: null);
+
+        // 反序列化槽位硬不变量：若极端溢出导致某玩家 Item 既未落入 HandGrid 也未落入 StashGrid（Socket == null），
+        // 严禁留存于 run.Cards 进入在线快照（原版客户端 BoardManager.SpawnCards 会把 Socket==null 卡摆到上方 Opponent 选项架），
+        // 直接按权威卖价折算金币并安全清理。
+        var unplacedOwnedItems = run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player &&
+                        c.Type == ECardType.Item &&
+                        (!c.Socket.HasValue || c.Section is not (EInventorySection.Hand or EInventorySection.Stash)))
+            .ToList();
+        foreach (var ghost in unplacedOwnedItems)
+        {
+            if (ghost.CoreCard != null)
+            {
+                run.HandGrid.Remove(ghost.CoreCard);
+                run.StashGrid.Remove(ghost.CoreCard);
+            }
+            if (repo?.GameMode.StandardPrices != null)
+            {
+                int sellGold = run.ResolveAuthoritativeSellPrice(ghost, repo.GameMode.StandardPrices);
+                if (sellGold > 0)
+                    run.AddPlayerGold(sellGold);
+            }
+            run.Cards.Remove(ghost.InstanceId);
+        }
 
         // 旧快照兼容：若未持久化 NextInstanceSeq，从已有卡牌键第一个与第二个 '_' 间的十六进制序号推导最大值 + 1，防止重连后实例 ID 碰撞
         if (run.NextInstanceSeq == 0)
@@ -1371,6 +1443,10 @@ public static class RunSnapshotSerializer
             cDto.HourEnchantment = core.HourEnchantment;
             if (core.PermanentExtraEnchantments.Count > 0)
                 cDto.PermanentExtraEnchantments = new List<string>(core.PermanentExtraEnchantments);
+            if (core.DayExtraEnchantments.Count > 0)
+                cDto.DayExtraEnchantments = new List<string>(core.DayExtraEnchantments);
+            if (core.HourExtraEnchantments.Count > 0)
+                cDto.HourExtraEnchantments = new List<string>(core.HourExtraEnchantments);
             if (core.IsDirectionReversed)
                 cDto.IsDirectionReversed = true;
             if (core.SizeOverride.HasValue)
@@ -1493,22 +1569,26 @@ public static class RunSnapshotSerializer
     /// 按 CoreCard 状态版本号缓存解析后的 HiddenTags（消除每卡每包重复 Enum.TryParse）。
     /// 返回的只读集合不可被调用方原地修改。
     /// </summary>
-    internal static HashSet<EHiddenTag>? ResolveWireHiddenTagsCached(RunState.CardEntry c)
+    public static HashSet<EHiddenTag>? ResolveWireHiddenTagsCached(RunState.CardEntry c)
     {
         var core = c.CoreCard;
         if (core != null &&
             (core.Template.HiddenTags.Count > 0 ||
              !string.IsNullOrEmpty(core.Enchantment) ||
+             core.ExtraEnchantments.Count > 0 ||
              core.IsTiny ||
              core.ActiveAbilities.Count > 0))
         {
             int attrVer = core.AttributeVersion;
             int abCount = core.ActiveAbilities.Count;
             bool isTiny = core.IsTiny;
+            string? enchKey = core.ExtraEnchantments.Count == 0
+                ? core.Enchantment
+                : string.Concat(core.Enchantment ?? string.Empty, "|", RunState.BuildExtraEnchantmentsKey(core));
             if (c.CachedWireHiddenTagsVersion == attrVer
                 && c.CachedWireHiddenTagsAbilityCount == abCount
                 && c.CachedWireHiddenTagsIsTiny == isTiny
-                && string.Equals(c.CachedWireHiddenTagsEnchantment, core.Enchantment, StringComparison.Ordinal))
+                && string.Equals(c.CachedWireHiddenTagsEnchantment, enchKey, StringComparison.Ordinal))
             {
                 return c.CachedWireHiddenTags;
             }
@@ -1525,7 +1605,7 @@ public static class RunSnapshotSerializer
             c.CachedWireHiddenTagsVersion = attrVer;
             c.CachedWireHiddenTagsAbilityCount = abCount;
             c.CachedWireHiddenTagsIsTiny = isTiny;
-            c.CachedWireHiddenTagsEnchantment = core.Enchantment;
+            c.CachedWireHiddenTagsEnchantment = enchKey;
             c.CachedWireHiddenTags = resolved;
             return resolved;
         }
@@ -2042,20 +2122,75 @@ public static class RunSnapshotSerializer
         if (!string.IsNullOrWhiteSpace(cDto.SizeOverride) && Enum.TryParse<CardSize>(cDto.SizeOverride, ignoreCase: true, out var parsedSz))
             core.SizeOverride = parsedSz;
         if (cDto.BaseTagsOverride is { Count: > 0 })
-            core.BaseTagsOverride = new List<string>(cDto.BaseTagsOverride);
+        {
+            // B109 历史存档自愈（兼容 v16.5 随机标签曾洗掉原版 Loot/Reagent 等基础标签的旧档）：
+            // 始终以原版模板可见标签为底座保序并入已持久化标签，防止续玩旧档时拆卸场（Salvage Yard）因缺失 Loot 标签无限刷战利品。
+            var mergedBaseTags = new List<string>(core.Template.Tags.Count + cDto.BaseTagsOverride.Count);
+            var seenBaseTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < core.Template.Tags.Count; i++)
+            {
+                var origTag = core.Template.Tags[i];
+                if (!string.IsNullOrWhiteSpace(origTag) &&
+                    CardTagContract.IsOfficialVisibleCardTag(origTag) &&
+                    seenBaseTags.Add(origTag))
+                {
+                    mergedBaseTags.Add(origTag);
+                }
+            }
+            for (int i = 0; i < cDto.BaseTagsOverride.Count; i++)
+            {
+                var savedTag = cDto.BaseTagsOverride[i];
+                if (!string.IsNullOrWhiteSpace(savedTag) &&
+                    CardTagContract.IsOfficialVisibleCardTag(savedTag) &&
+                    seenBaseTags.Add(savedTag))
+                {
+                    mergedBaseTags.Add(savedTag);
+                }
+            }
+            if (mergedBaseTags.Count > 0)
+                core.BaseTagsOverride = mergedBaseTags;
+        }
         PlayerLayerModifierBridge.SetAttachedStandardPrices(core, repo?.GameMode?.StandardPrices);
 
         if (ShopEngine.ToCoreTier(cDto.Tier) != core.Tier)
             core.SetTier(ShopEngine.ToCoreTier(cDto.Tier), isTemporary: true);
 
-        if (!string.IsNullOrWhiteSpace(cDto.DayEnchantment))
-            core.ApplyEnchantment(cDto.DayEnchantment, DurationTarget.Day, preventOverride: false);
         if (cDto.PermanentExtraEnchantments is { Count: > 0 })
             core.SyncPermanentExtraEnchantments(cDto.PermanentExtraEnchantments);
+        int restoreTotalSlots = Math.Clamp(
+            1 + (cDto.PermanentExtraEnchantments?.Count ?? 0)
+              + (string.IsNullOrWhiteSpace(cDto.DayEnchantment) ? 0 : 1) + (cDto.DayExtraEnchantments?.Count ?? 0)
+              + (string.IsNullOrWhiteSpace(cDto.HourEnchantment) ? 0 : 1) + (cDto.HourExtraEnchantments?.Count ?? 0),
+            1,
+            CardInstance.UnlimitedEnchantmentSlots);
+        if (cDto.DayExtraEnchantments is { Count: > 0 } || !string.IsNullOrWhiteSpace(cDto.DayEnchantment))
+        {
+            if (cDto.DayExtraEnchantments is { Count: > 0 })
+            {
+                for (int i = cDto.DayExtraEnchantments.Count - 1; i >= 0; i--)
+                {
+                    if (!string.IsNullOrWhiteSpace(cDto.DayExtraEnchantments[i]))
+                        core.ApplyEnchantmentWithSlotLimit(cDto.DayExtraEnchantments[i], DurationTarget.Day, preventOverride: false, maxSlots: restoreTotalSlots);
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(cDto.DayEnchantment))
+                core.ApplyEnchantmentWithSlotLimit(cDto.DayEnchantment, DurationTarget.Day, preventOverride: false, maxSlots: restoreTotalSlots);
+        }
         if (cDto.IsDirectionReversed)
             core.IsDirectionReversed = true;
-        if (!string.IsNullOrWhiteSpace(cDto.HourEnchantment))
-            core.ApplyEnchantment(cDto.HourEnchantment, DurationTarget.Hour, preventOverride: false);
+        if (cDto.HourExtraEnchantments is { Count: > 0 } || !string.IsNullOrWhiteSpace(cDto.HourEnchantment))
+        {
+            if (cDto.HourExtraEnchantments is { Count: > 0 })
+            {
+                for (int i = cDto.HourExtraEnchantments.Count - 1; i >= 0; i--)
+                {
+                    if (!string.IsNullOrWhiteSpace(cDto.HourExtraEnchantments[i]))
+                        core.ApplyEnchantmentWithSlotLimit(cDto.HourExtraEnchantments[i], DurationTarget.Hour, preventOverride: false, maxSlots: restoreTotalSlots);
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(cDto.HourEnchantment))
+                core.ApplyEnchantmentWithSlotLimit(cDto.HourEnchantment, DurationTarget.Hour, preventOverride: false, maxSlots: restoreTotalSlots);
+        }
 
         if (cDto.CompletedQuests is { Count: > 0 })
         {
@@ -2165,12 +2300,21 @@ public static class RunSnapshotSerializer
                     placed = grid.TryAddAuto(entry.CoreCard);
             }
 
-            if (!placed && fallbackEntries != null)
+            if (!placed)
             {
-                entry.Section = EInventorySection.Stash;
-                entry.Socket = null;
-                entry.CoreCard.StartSlot = -1;
-                fallbackEntries.Add(entry);
+                if (fallbackEntries != null)
+                {
+                    entry.Section = EInventorySection.Stash;
+                    entry.Socket = null;
+                    entry.CoreCard.StartSlot = -1;
+                    fallbackEntries.Add(entry);
+                }
+                else
+                {
+                    // 手牌与背包双区均无空位时标记 Socket=null 供外层反序列化兜底清理，严禁留存落位失败的幽灵物品进入在线快照
+                    entry.Socket = null;
+                    entry.CoreCard.StartSlot = -1;
+                }
             }
         }
 

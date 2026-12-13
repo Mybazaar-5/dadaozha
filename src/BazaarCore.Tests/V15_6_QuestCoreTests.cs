@@ -497,6 +497,7 @@ public sealed class V15_6_QuestCoreTests
             Level = 3,
             HealthMax = 500,
             Prestige = 20,
+            Source = "sandbox",
             Items =
             [
                 new PvpGhostPool.GhostItem

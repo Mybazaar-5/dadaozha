@@ -234,6 +234,9 @@ public sealed class RunState
     /// <summary>当前是否正处于海克斯三选一交互界面。</summary>
     public bool IsInHextechSelection { get; set; }
 
+    /// <summary>运行时追踪：当前正受「折叠空间（hex_p_pocket_fold）」光环层缩格的手牌实例 ID（不落盘，重连时按盘面重算）。</summary>
+    internal string? PocketFoldTinyTargetInstanceId { get; set; }
+
     /// <summary>Wave 4A #1：Hour 5→6 推进因触发升级而暂缓切至 HoursInADay，待全部连升结束后再推进至 Hour 6 PvP。</summary>
     public bool PendingAdvanceHourAfterLevelUp { get; set; }
 
@@ -673,7 +676,21 @@ public sealed class RunState
 
         int hp = PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Health, ps.HealthMax);
         ps.CurrentHealth = Math.Clamp(hp, 0, Math.Max(1, ps.HealthMax));
+        // 统一同步当前对局附魔槽位上限（棱彩军械库 / 万物附魔 / 多重附魔），杜绝奇遇步骤/沙盒/预演等任一桥接入口退回单槽覆写
+        ps.MaxEnchantmentSlots = GetMaxEnchantmentSlots();
         RefreshCoreBuildBaseSnapshot(ps);
+    }
+
+    /// <summary>当前对局允许的单件物品最大非 Tiny 附魔槽数（单一权威入口，供 RunEngine / EncounterStepEngine / ShopEngine / Sandbox 共享）。</summary>
+    public int GetMaxEnchantmentSlots()
+        => HextechAugmentCatalog.ComputeMaxEnchantmentSlots(CustomRules, ActiveHextechIds);
+
+    /// <summary>构造额外附魔槽的稳定比对键（用于检测多附魔新增/轮转/移除并刷新客户端侧带 Tooltip）。</summary>
+    internal static string BuildExtraEnchantmentsKey(CardInstance? core)
+    {
+        if (core == null || core.ExtraEnchantments.Count == 0)
+            return string.Empty;
+        return string.Join("|", core.ExtraEnchantments);
     }
 
     /// <summary>
@@ -1074,6 +1091,10 @@ public sealed class RunState
             string.IsNullOrEmpty(InstanceId) ||
             string.Equals(CoreCard.InstanceId, InstanceId, StringComparison.Ordinal);
 
+        /// <summary>最近一次同步到客户端/侧带的额外附魔键（用于精准检测多附魔增删并递增 VisualBindingsRevision）。</summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        internal string? LastSyncedExtraEnchantmentsKey { get; set; }
+
         /// <summary>
         /// P0-03：安全绑定 CoreCard 并强制守护 entry.CoreCard.InstanceId == entry.InstanceId 不变量；
         /// 若传入 CoreCard 携带随机 UUID 导致割裂，则调用 ReassignInstanceId 原地对齐为本条目 InstanceId，
@@ -1084,6 +1105,7 @@ public sealed class RunState
             if (core == null)
             {
                 CoreCard = null;
+                LastSyncedExtraEnchantmentsKey = string.Empty;
                 return;
             }
 
@@ -1093,6 +1115,7 @@ public sealed class RunState
                 core.ReassignInstanceId(InstanceId);
             }
             CoreCard = core;
+            LastSyncedExtraEnchantmentsKey = BuildExtraEnchantmentsKey(core);
 
             System.Diagnostics.Debug.Assert(
                 HasAlignedCoreCardId,
@@ -1277,21 +1300,23 @@ public sealed class RunState
         int costIncrease = 0,
         int? costMax = null,
         List<IGameSimEvent>? events = null,
-        bool emitEventNow = false)
+        bool emitEventNow = false,
+        bool preserveRerollRulesWhenExhausted = false)
     {
         BaseRerollCost = baseCost ?? cost;
         FreeFirstShopRerollPending = false;
         RerollCost = cost;
         RerollsRemaining = remaining;
+        bool attachRerollRules = remaining > 0 || preserveRerollRulesWhenExhausted;
         SelectionRules = new TSelectionContextRules
         {
             CanSelectMultiple = canSelectMultiple,
             SelectionIsFree = selectionIsFree,
             CanExit = canExit,
-            RerollRules = remaining > 0
+            RerollRules = attachRerollRules
                 ? new RerollRules
                 {
-                    TotalAllowedRerolls = (int)Math.Min(int.MaxValue, remaining),
+                    TotalAllowedRerolls = (int)Math.Min(int.MaxValue, Math.Max(1u, remaining)),
                     StartingCost = (int)Math.Min(int.MaxValue, cost),
                     CostIncrease = costIncrease,
                     CostMax = costMax ?? (int)Math.Min(int.MaxValue, cost),
@@ -2563,7 +2588,12 @@ public sealed class RunState
             SelectionRules?.SelectionIsFree ?? false,
             events,
             out bool needsUiCardRefresh,
+            out bool multiEnchantVisualChanged,
+            maxEnchantmentSlots: GetMaxEnchantmentSlots(),
             treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert);
+
+        if (multiEnchantVisualChanged)
+            VisualBindingsRevision++;
 
         if (emitAuraRefreshEvent && needsUiCardRefresh && entry.Type == ECardType.Item)
         {
@@ -2603,6 +2633,8 @@ public sealed class RunState
         var refreshTargets = new HashSet<IEffectTarget>();
         IEnumerable<CardEntry> targetEntries = entries ?? Cards.Values.Where(c => c.Owner == ECombatantId.Player);
 
+        int maxEnchantmentSlots = GetMaxEnchantmentSlots();
+        bool anyMultiEnchantVisualChanged = false;
         foreach (var entry in targetEntries)
         {
             if (entry.CoreCard == null) continue;
@@ -2613,7 +2645,11 @@ public sealed class RunState
                 SelectionRules?.SelectionIsFree ?? false,
                 events,
                 out bool needsUiCardRefresh,
+                out bool multiEnchantVisualChanged,
+                maxEnchantmentSlots: maxEnchantmentSlots,
                 treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert);
+            if (multiEnchantVisualChanged)
+                anyMultiEnchantVisualChanged = true;
             if (needsUiCardRefresh)
             {
                 dirtyCardIds?.Add(entry.InstanceId);
@@ -2625,6 +2661,9 @@ public sealed class RunState
                 }
             }
         }
+
+        if (anyMultiEnchantVisualChanged)
+            VisualBindingsRevision++;
 
         if (emitSyntheticRefreshEvent && refreshTargets.Count > 0)
         {
@@ -2646,9 +2685,12 @@ public sealed class RunState
         bool selectionIsFree,
         List<IGameSimEvent> events,
         out bool needsUiCardRefresh,
+        out bool multiEnchantVisualChanged,
+        int maxEnchantmentSlots = 1,
         bool treatEnchantmentChangeAsRevert = false)
     {
         needsUiCardRefresh = false;
+        multiEnchantVisualChanged = false;
         var core = entry.CoreCard;
         if (core == null) return;
 
@@ -2662,7 +2704,7 @@ public sealed class RunState
             needsUiCardRefresh = true;
         }
 
-        // 2. 附魔（Enchantment）差分
+        // 2. 附魔（Enchantment + ExtraEnchantments）差分
         EEnchantmentType? newEnch = null;
         if (!string.IsNullOrEmpty(core.Enchantment) &&
             EnchantmentLookup.TryGetValue(core.Enchantment, out var parsedEnch))
@@ -2670,6 +2712,11 @@ public sealed class RunState
             newEnch = parsedEnch;
         }
         bool enchantmentChanged = entry.Enchantment != newEnch;
+        string prevExtraKey = entry.LastSyncedExtraEnchantmentsKey ?? string.Empty;
+        string curExtraKey = BuildExtraEnchantmentsKey(core);
+        bool extraEnchantmentsChanged = !string.Equals(prevExtraKey, curExtraKey, StringComparison.OrdinalIgnoreCase);
+        entry.LastSyncedExtraEnchantmentsKey = curExtraKey;
+
         bool isEnchantmentReverted = false;
         if (enchantmentChanged)
         {
@@ -2683,6 +2730,15 @@ public sealed class RunState
                 IsReverted = isEnchantmentReverted,
             });
             needsUiCardRefresh = true;
+        }
+        if (extraEnchantmentsChanged)
+        {
+            needsUiCardRefresh = true;
+        }
+        if ((enchantmentChanged || extraEnchantmentsChanged) &&
+            (maxEnchantmentSlots > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(prevExtraKey)))
+        {
+            multiEnchantVisualChanged = true;
         }
 
         // 2b. Tiny 物理尺寸同步（Large→Medium，Medium/Small→Small；非 Tiny 还原模板尺寸）
@@ -2726,9 +2782,11 @@ public sealed class RunState
                 expectedHiddenTags.Add(parsedHiddenTag);
         }
         bool shouldReplaceHiddenTags = enchantmentChanged
+            || extraEnchantmentsChanged
             || isEnchantmentReverted
             || core.Template.HiddenTags.Count > 0
             || !string.IsNullOrEmpty(core.Enchantment)
+            || core.ExtraEnchantments.Count > 0
             || core.IsTiny
             || core.ActiveAbilities.Count > 0;
         if (shouldReplaceHiddenTags)
@@ -2907,10 +2965,7 @@ public sealed class RunState
         || core.AuraAdd.ContainsKey(key)
         || core.AuraMult.ContainsKey(key)
         || core.AuraAdditiveMult.ContainsKey(key)
-        || core.EnchantmentBaseAttributes.ContainsKey(key)
-        || core.EnchantmentAuraAdd.ContainsKey(key)
-        || core.EnchantmentAuraMult.ContainsKey(key)
-        || core.EnchantmentAuraAdditiveMult.ContainsKey(key);
+        || core.HasAnyEnchantmentAttributeModifier(key);
 
     private static bool HasPositiveBuyPriceAdd(CardInstance core)
         => (core.PermanentAdd.GetValueOrDefault("BuyPrice", 0)

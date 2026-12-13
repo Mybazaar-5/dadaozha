@@ -80,8 +80,56 @@ public sealed class AccountStore : IDisposable
     public AccountStore(Persistence db)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
+        EnsureAccountPreferenceColumnsMigrated();
         _accountSaveTimer = new Timer(OnAccountSaveTimer, null, Timeout.Infinite, Timeout.Infinite);
         _db.RegisterFlushCallback(FlushPendingAccountSaves);
+    }
+
+    /// <summary>向前兼容幂等补列：为旧版 accounts 表安全追加本地段位与全闪卡偏好列（绝不破坏既有数据）。</summary>
+    private void EnsureAccountPreferenceColumnsMigrated()
+    {
+        try
+        {
+            _db.ExecuteWrite((conn, tx) =>
+            {
+                var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var info = conn.CreateCommand())
+                {
+                    info.Transaction = tx;
+                    info.CommandText = "PRAGMA table_info(accounts);";
+                    using var reader = info.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        if (!reader.IsDBNull(1))
+                            existing.Add(reader.GetString(1));
+                    }
+                }
+
+                (string Col, string Def)[] requiredColumns =
+                [
+                    ("local_rank_tier", "INTEGER NOT NULL DEFAULT 0"),
+                    ("local_rank_division", "INTEGER NOT NULL DEFAULT 5"),
+                    ("local_rank_points", "INTEGER NOT NULL DEFAULT 0"),
+                    ("local_rank_rating", "INTEGER NOT NULL DEFAULT 1500"),
+                    ("local_rank_display_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                    ("unlock_all_foil_card_skins", "INTEGER NOT NULL DEFAULT 0"),
+                    ("auto_equip_all_foil_skins", "INTEGER NOT NULL DEFAULT 0"),
+                ];
+
+                foreach (var (col, def) in requiredColumns)
+                {
+                    if (existing.Contains(col)) continue;
+                    using var alter = conn.CreateCommand();
+                    alter.Transaction = tx;
+                    alter.CommandText = $"ALTER TABLE accounts ADD COLUMN {col} {def};";
+                    alter.ExecuteNonQuery();
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            try { Console.Error.WriteLine($"[AccountStore][WARN] accounts 偏好列迁移跳过：{ex.Message}"); } catch { }
+        }
     }
 
     public sealed class HeroCareerStats
@@ -161,6 +209,33 @@ public sealed class AccountStore : IDisposable
         InsufficientGems = 3,
     }
 
+    public const int LocalRankMinTier = 0;       // Bronze (ERank.Bronze)
+    public const int LocalRankMaxTier = 4;       // Legendary (ERank.Legendary)
+    public const int LocalRankLegendTier = 4;
+    public const int LocalRankLowestDivision = 5;
+    public const int LocalRankHighestDivision = 1;
+    public const int LocalRankStarsPerDivision = 5;
+    public const int LocalRankDefaultRating = 1500;
+
+    public sealed record LocalRankSnapshot(
+        int Tier,
+        int Division,
+        int RankPoints,
+        int Rating,
+        bool DisplayEnabled,
+        string Label);
+
+    public sealed record LocalRankDeltaResult(
+        bool Applied,
+        int StarDelta,
+        int RatingDelta,
+        LocalRankSnapshot Before,
+        LocalRankSnapshot After);
+
+    public sealed record FoilSkinPreferencesSnapshot(
+        bool UnlockAllFoilCardSkins,
+        bool AutoEquipAllFoilSkins);
+
     public sealed class CareerSnapshotDto
     {
         public Dictionary<string, HeroCareerStats> Heroes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -173,6 +248,14 @@ public sealed class AccountStore : IDisposable
         public string? DailySpecialPurchaseDateUtc { get; set; }
         public List<string> DailySpecialPurchasedIds { get; set; } = new();
         public string? DailySpecialViewedDateUtc { get; set; }
+        public int? LocalRankTier { get; set; }
+        public int? LocalRankDivision { get; set; }
+        public int? LocalRankPoints { get; set; }
+        public int? LocalRankRating { get; set; }
+        public bool? LocalRankDisplayEnabled { get; set; }
+        public List<string>? RecordedRankRunIds { get; set; }
+        public bool? UnlockAllFoilCardSkins { get; set; }
+        public bool? AutoEquipAllFoilSkins { get; set; }
     }
 
     public sealed class Account
@@ -203,6 +286,14 @@ public sealed class AccountStore : IDisposable
         public string DailySpecialPurchaseDateUtc { get; set; } = "";
         public HashSet<string> DailySpecialPurchasedIds { get; } = new(StringComparer.OrdinalIgnoreCase);
         public string DailySpecialViewedDateUtc { get; set; } = "";
+        public int LocalRankTier { get; set; } = LocalRankMinTier;
+        public int LocalRankDivision { get; set; } = LocalRankLowestDivision;
+        public int LocalRankPoints { get; set; } = 0;
+        public int LocalRankRating { get; set; } = LocalRankDefaultRating;
+        public bool LocalRankDisplayEnabled { get; set; } = true;
+        public HashSet<string> RecordedRankRunIds { get; } = new(StringComparer.Ordinal);
+        public bool UnlockAllFoilCardSkins { get; set; } = false;
+        public bool AutoEquipAllFoilSkins { get; set; } = false;
 
         public bool HasSecretProtection => !string.IsNullOrWhiteSpace(AuthSecretHash);
     }
@@ -532,7 +623,7 @@ public sealed class AccountStore : IDisposable
         return acc;
     }
 
-    private static Account AccountFromRow(Persistence.AccountRow row)
+    private Account AccountFromRow(Persistence.AccountRow row)
     {
         var acc = new Account
         {
@@ -549,17 +640,54 @@ public sealed class AccountStore : IDisposable
             Defeats = row.Defeats,
             BestDay = row.BestDay,
         };
-        LoadCareerJsonIntoAccount(acc, row.CareerJson);
+        bool loadedPrefsFromJson = LoadCareerJsonIntoAccount(acc, row.CareerJson);
+        if (!loadedPrefsFromJson)
+            TryLoadAccountPreferenceColumnsFromDb(acc);
+        NormalizeAccountRankAndFoilFields(acc);
         return acc;
     }
 
-    private static void LoadCareerJsonIntoAccount(Account acc, string? careerJson)
+    private void TryLoadAccountPreferenceColumnsFromDb(Account acc)
     {
-        if (string.IsNullOrWhiteSpace(careerJson)) return;
+        try
+        {
+            _db.ExecuteRead(conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT local_rank_tier, local_rank_division, local_rank_points,
+                           local_rank_rating, local_rank_display_enabled,
+                           unlock_all_foil_card_skins, auto_equip_all_foil_skins
+                    FROM accounts
+                    WHERE account_id = $id
+                    LIMIT 1;
+                    """;
+                cmd.Parameters.AddWithValue("$id", acc.AccountId.ToString("D"));
+                using var r = cmd.ExecuteReader();
+                if (r.Read())
+                {
+                    if (!r.IsDBNull(0)) acc.LocalRankTier = r.GetInt32(0);
+                    if (!r.IsDBNull(1)) acc.LocalRankDivision = r.GetInt32(1);
+                    if (!r.IsDBNull(2)) acc.LocalRankPoints = r.GetInt32(2);
+                    if (!r.IsDBNull(3)) acc.LocalRankRating = r.GetInt32(3);
+                    if (!r.IsDBNull(4)) acc.LocalRankDisplayEnabled = r.GetInt32(4) != 0;
+                    if (!r.IsDBNull(5)) acc.UnlockAllFoilCardSkins = r.GetInt32(5) != 0;
+                    if (!r.IsDBNull(6)) acc.AutoEquipAllFoilSkins = r.GetInt32(6) != 0;
+                }
+                return 0;
+            });
+        }
+        catch { }
+    }
+
+    private static bool LoadCareerJsonIntoAccount(Account acc, string? careerJson)
+    {
+        if (string.IsNullOrWhiteSpace(careerJson)) return false;
+        bool hasAnyPrefField = false;
         try
         {
             var snap = JsonSerializer.Deserialize<CareerSnapshotDto>(careerJson, JsonOpts);
-            if (snap == null) return;
+            if (snap == null) return false;
             if (snap.Heroes != null)
             {
                 foreach (var kv in snap.Heroes)
@@ -622,12 +750,74 @@ public sealed class AccountStore : IDisposable
             {
                 acc.DailySpecialViewedDateUtc = snap.DailySpecialViewedDateUtc.Trim();
             }
+            if (snap.LocalRankTier.HasValue)
+            {
+                acc.LocalRankTier = snap.LocalRankTier.Value;
+                hasAnyPrefField = true;
+            }
+            if (snap.LocalRankDivision.HasValue)
+            {
+                acc.LocalRankDivision = snap.LocalRankDivision.Value;
+                hasAnyPrefField = true;
+            }
+            if (snap.LocalRankPoints.HasValue)
+            {
+                acc.LocalRankPoints = snap.LocalRankPoints.Value;
+                hasAnyPrefField = true;
+            }
+            if (snap.LocalRankRating.HasValue)
+            {
+                acc.LocalRankRating = snap.LocalRankRating.Value;
+                hasAnyPrefField = true;
+            }
+            if (snap.LocalRankDisplayEnabled.HasValue)
+            {
+                acc.LocalRankDisplayEnabled = snap.LocalRankDisplayEnabled.Value;
+                hasAnyPrefField = true;
+            }
+            if (snap.RecordedRankRunIds != null)
+            {
+                foreach (string rid in snap.RecordedRankRunIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(rid)) acc.RecordedRankRunIds.Add(rid);
+                }
+            }
+            if (snap.UnlockAllFoilCardSkins.HasValue)
+            {
+                acc.UnlockAllFoilCardSkins = snap.UnlockAllFoilCardSkins.Value;
+                hasAnyPrefField = true;
+            }
+            if (snap.AutoEquipAllFoilSkins.HasValue)
+            {
+                acc.AutoEquipAllFoilSkins = snap.AutoEquipAllFoilSkins.Value;
+                hasAnyPrefField = true;
+            }
         }
         catch { }
+        return hasAnyPrefField;
+    }
+
+    internal static void NormalizeAccountRankAndFoilFields(Account acc)
+    {
+        acc.LocalRankTier = Math.Clamp(acc.LocalRankTier, LocalRankMinTier, LocalRankMaxTier);
+        if (acc.LocalRankTier >= LocalRankLegendTier)
+        {
+            acc.LocalRankDivision = LocalRankHighestDivision;
+            acc.LocalRankPoints = 0;
+        }
+        else
+        {
+            acc.LocalRankDivision = Math.Clamp(acc.LocalRankDivision, LocalRankHighestDivision, LocalRankLowestDivision);
+            acc.LocalRankPoints = Math.Clamp(acc.LocalRankPoints, 0, LocalRankStarsPerDivision - 1);
+        }
+        acc.LocalRankRating = Math.Clamp(acc.LocalRankRating, 0, 99999);
+        if (!acc.UnlockAllFoilCardSkins)
+            acc.AutoEquipAllFoilSkins = false;
     }
 
     private static string SerializeCareerJson(Account acc)
     {
+        NormalizeAccountRankAndFoilFields(acc);
         var dto = new CareerSnapshotDto
         {
             Heroes = acc.HeroStats,
@@ -640,8 +830,124 @@ public sealed class AccountStore : IDisposable
             DailySpecialPurchaseDateUtc = string.IsNullOrWhiteSpace(acc.DailySpecialPurchaseDateUtc) ? null : acc.DailySpecialPurchaseDateUtc,
             DailySpecialPurchasedIds = acc.DailySpecialPurchasedIds.ToList(),
             DailySpecialViewedDateUtc = string.IsNullOrWhiteSpace(acc.DailySpecialViewedDateUtc) ? null : acc.DailySpecialViewedDateUtc,
+            LocalRankTier = acc.LocalRankTier,
+            LocalRankDivision = acc.LocalRankDivision,
+            LocalRankPoints = acc.LocalRankPoints,
+            LocalRankRating = acc.LocalRankRating,
+            LocalRankDisplayEnabled = acc.LocalRankDisplayEnabled,
+            RecordedRankRunIds = acc.RecordedRankRunIds.TakeLast(500).ToList(),
+            UnlockAllFoilCardSkins = acc.UnlockAllFoilCardSkins,
+            AutoEquipAllFoilSkins = acc.AutoEquipAllFoilSkins,
         };
         return JsonSerializer.Serialize(dto, JsonOpts);
+    }
+
+    /// <summary>
+    /// 导出用于跨设备存档迁移的脱敏生涯快照：保留全量英雄战绩、藏品/皮肤配装、宝石、未开宝箱、本地段位、全闪卡开关与特惠进度，
+    /// 严格剥离 BoundEmail / 口令哈希 / 令牌等隐私与鉴权凭据。
+    /// </summary>
+    public CareerSnapshotDto ExportPortableCareerSnapshot(Account acc)
+    {
+        if (acc == null) return new CareerSnapshotDto();
+        lock (_lock)
+        {
+            NormalizeAccountRankAndFoilFields(acc);
+            var heroes = new Dictionary<string, HeroCareerStats>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in acc.HeroStats)
+            {
+                if (kv.Value != null)
+                    heroes[kv.Key] = CloneStats(kv.Value);
+            }
+
+            var loadouts = new Dictionary<string, HeroLoadoutState>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in acc.HeroLoadouts)
+            {
+                if (kv.Value != null)
+                    loadouts[kv.Key] = kv.Value.Clone();
+            }
+
+            return new CareerSnapshotDto
+            {
+                Heroes = heroes,
+                RecordedRunIds = acc.RecordedRunIds.TakeLast(500).ToList(),
+                HeroLoadouts = loadouts,
+                UnopenedChestCount = Math.Max(0, acc.UnopenedChestCount),
+                OpenedCardSkinIds = acc.OpenedCardSkinIds.ToList(),
+                Gems = Math.Max(0, acc.Gems),
+                BoundEmail = null,
+                DailySpecialPurchaseDateUtc = string.IsNullOrWhiteSpace(acc.DailySpecialPurchaseDateUtc) ? null : acc.DailySpecialPurchaseDateUtc,
+                DailySpecialPurchasedIds = acc.DailySpecialPurchasedIds.ToList(),
+                DailySpecialViewedDateUtc = string.IsNullOrWhiteSpace(acc.DailySpecialViewedDateUtc) ? null : acc.DailySpecialViewedDateUtc,
+                LocalRankTier = acc.LocalRankTier,
+                LocalRankDivision = acc.LocalRankDivision,
+                LocalRankPoints = acc.LocalRankPoints,
+                LocalRankRating = acc.LocalRankRating,
+                LocalRankDisplayEnabled = acc.LocalRankDisplayEnabled,
+                RecordedRankRunIds = acc.RecordedRankRunIds.TakeLast(500).ToList(),
+                UnlockAllFoilCardSkins = acc.UnlockAllFoilCardSkins,
+                AutoEquipAllFoilSkins = acc.AutoEquipAllFoilSkins,
+            };
+        }
+    }
+
+    /// <summary>
+    /// 存档导入事务提交后从 SQLite 原子刷新内存账号对象（保持现有活跃登录令牌与口令哈希不失效）。
+    /// </summary>
+    public Account? ReloadAccountFromDb(Guid accountId)
+    {
+        if (accountId == Guid.Empty) return null;
+        _dirtyAccounts.TryRemove(accountId, out _);
+        _dirtySaveRetries.TryRemove(accountId, out _);
+
+        var row = _db.LoadAccountById(accountId);
+        if (row == null) return null;
+
+        lock (_lock)
+        {
+            if (_byAccountId.TryGetValue(accountId, out var existing))
+            {
+                string preservedEmail = existing.BoundEmail;
+                existing.RunsCompleted = row.RunsCompleted;
+                existing.Victories = row.Victories;
+                existing.Defeats = row.Defeats;
+                existing.BestDay = row.BestDay;
+                existing.LastActiveUtc = DateTime.UtcNow;
+                existing.HeroStats.Clear();
+                existing.RecordedRunIds.Clear();
+                existing.HeroLoadouts.Clear();
+                existing.OpenedCardSkinIds.Clear();
+                existing.DailySpecialPurchaseDateUtc = "";
+                existing.DailySpecialPurchasedIds.Clear();
+                existing.DailySpecialViewedDateUtc = "";
+                existing.UnopenedChestCount = 30;
+                existing.Gems = 999999;
+                existing.LocalRankTier = LocalRankMinTier;
+                existing.LocalRankDivision = LocalRankLowestDivision;
+                existing.LocalRankPoints = 0;
+                existing.LocalRankRating = LocalRankDefaultRating;
+                existing.LocalRankDisplayEnabled = true;
+                existing.RecordedRankRunIds.Clear();
+                existing.UnlockAllFoilCardSkins = false;
+                existing.AutoEquipAllFoilSkins = false;
+
+                bool loadedPrefs = LoadCareerJsonIntoAccount(existing, row.CareerJson);
+                if (!loadedPrefs)
+                    TryLoadAccountPreferenceColumnsFromDb(existing);
+                NormalizeAccountRankAndFoilFields(existing);
+                if (string.IsNullOrWhiteSpace(existing.BoundEmail) && !string.IsNullOrWhiteSpace(preservedEmail))
+                {
+                    existing.BoundEmail = preservedEmail;
+                }
+                IndexBoundEmail(existing);
+                return existing;
+            }
+
+            var loaded = AccountFromRow(row);
+            _byKey[loaded.IdentityKey] = loaded;
+            _byAccountId[loaded.AccountId] = loaded;
+            IndexBoundEmail(loaded);
+            return loaded;
+        }
     }
 
     private void IndexBoundEmail(Account acc)
@@ -1047,6 +1353,8 @@ public sealed class AccountStore : IDisposable
             int pingMs;
             int runsCompleted, victories, defeats;
             uint bestDay;
+            int rankTier, rankDiv, rankPts, rankRating;
+            bool rankDisplay, unlockFoil, autoEquipFoil;
             lock (_lock)
             {
                 careerJson = SerializeCareerJson(acc);
@@ -1057,12 +1365,21 @@ public sealed class AccountStore : IDisposable
                 victories = acc.Victories;
                 defeats = acc.Defeats;
                 bestDay = acc.BestDay;
+                rankTier = acc.LocalRankTier;
+                rankDiv = acc.LocalRankDivision;
+                rankPts = acc.LocalRankPoints;
+                rankRating = acc.LocalRankRating;
+                rankDisplay = acc.LocalRankDisplayEnabled;
+                unlockFoil = acc.UnlockAllFoilCardSkins;
+                autoEquipFoil = acc.AutoEquipAllFoilSkins;
             }
             _db.SaveAccount(new Persistence.AccountRow(
                 acc.AccountId, acc.Username, acc.IdentityKey,
                 runsCompleted, victories, defeats, bestDay,
                 acc.CreatedAt, DateTime.UtcNow, careerJson,
                 secretHash, role, pingMs));
+            SyncAccountPreferenceColumnsToDb(
+                acc.AccountId, rankTier, rankDiv, rankPts, rankRating, rankDisplay, unlockFoil, autoEquipFoil);
             return true;
         }
         catch (Exception ex)
@@ -1070,6 +1387,361 @@ public sealed class AccountStore : IDisposable
             try { Console.Error.WriteLine($"[AccountStore][WARN] 保存账号 {acc.AccountId:N} 失败：{ex.Message}"); } catch { }
             return false;
         }
+    }
+
+    private void SyncAccountPreferenceColumnsToDb(
+        Guid accountId,
+        int rankTier,
+        int rankDiv,
+        int rankPts,
+        int rankRating,
+        bool rankDisplay,
+        bool unlockFoil,
+        bool autoEquipFoil)
+    {
+        try
+        {
+            _db.ExecuteWrite((conn, tx) =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE accounts
+                    SET local_rank_tier = $rt,
+                        local_rank_division = $rd,
+                        local_rank_points = $rp,
+                        local_rank_rating = $rr,
+                        local_rank_display_enabled = $rde,
+                        unlock_all_foil_card_skins = $uf,
+                        auto_equip_all_foil_skins = $af
+                    WHERE account_id = $id;
+                    """;
+                cmd.Parameters.AddWithValue("$rt", rankTier);
+                cmd.Parameters.AddWithValue("$rd", rankDiv);
+                cmd.Parameters.AddWithValue("$rp", rankPts);
+                cmd.Parameters.AddWithValue("$rr", rankRating);
+                cmd.Parameters.AddWithValue("$rde", rankDisplay ? 1 : 0);
+                cmd.Parameters.AddWithValue("$uf", unlockFoil ? 1 : 0);
+                cmd.Parameters.AddWithValue("$af", autoEquipFoil ? 1 : 0);
+                cmd.Parameters.AddWithValue("$id", accountId.ToString("D"));
+                cmd.ExecuteNonQuery();
+            });
+        }
+        catch { }
+    }
+
+    // ── 本地段位（Local Ranked Progression）与全闪卡偏好开关 ────────────────
+
+    public static string FormatLocalRankLabel(int tier, int division, int rankPoints, int rating)
+    {
+        int clampedTier = Math.Clamp(tier, LocalRankMinTier, LocalRankMaxTier);
+        if (clampedTier >= LocalRankLegendTier)
+        {
+            return $"传奇 (MMR {Math.Max(0, rating)})";
+        }
+
+        string tierZh = clampedTier switch
+        {
+            0 => "青铜",
+            1 => "白银",
+            2 => "黄金",
+            3 => "钻石",
+            _ => "传奇",
+        };
+        string roman = Math.Clamp(division, LocalRankHighestDivision, LocalRankLowestDivision) switch
+        {
+            5 => "V",
+            4 => "IV",
+            3 => "III",
+            2 => "II",
+            _ => "I",
+        };
+        int stars = Math.Clamp(rankPoints, 0, LocalRankStarsPerDivision);
+        return $"{tierZh} {roman} ({stars}/{LocalRankStarsPerDivision}★)";
+    }
+
+    /// <summary>按胜场计算本地段位星数变动（非 Legend）与 MMR 变动（Legend）。</summary>
+    public static (int StarDelta, int LegendRatingDelta) ComputeLocalRankDeltaForWins(int victories)
+    {
+        int w = Math.Max(0, victories);
+        return w switch
+        {
+            <= 3 => (-1, -25),
+            <= 5 => (0, 0),
+            <= 7 => (1, 15),
+            <= 9 => (2, 30),
+            _ => (3, 45),
+        };
+    }
+
+    /// <summary>纯数学步进本地段位：满 5 星进级（5→1→下一大段 5），Bronze V 0 星封底；Legend 段位改为 Rating 增减。</summary>
+    public static (int Tier, int Division, int RankPoints, int Rating) StepLocalRank(
+        int tier,
+        int division,
+        int rankPoints,
+        int rating,
+        int victories)
+    {
+        int curTier = Math.Clamp(tier, LocalRankMinTier, LocalRankMaxTier);
+        int curDiv = curTier >= LocalRankLegendTier
+            ? LocalRankHighestDivision
+            : Math.Clamp(division, LocalRankHighestDivision, LocalRankLowestDivision);
+        int curPts = curTier >= LocalRankLegendTier
+            ? 0
+            : Math.Clamp(rankPoints, 0, LocalRankStarsPerDivision - 1);
+        int curRating = Math.Max(0, rating);
+
+        var (starDelta, ratingDelta) = ComputeLocalRankDeltaForWins(victories);
+
+        if (curTier >= LocalRankLegendTier)
+        {
+            return (LocalRankLegendTier, LocalRankHighestDivision, 0, Math.Max(0, curRating + ratingDelta));
+        }
+
+        if (starDelta > 0)
+        {
+            for (int i = 0; i < starDelta; i++)
+            {
+                if (curTier >= LocalRankLegendTier)
+                    break;
+                curPts++;
+                if (curPts >= LocalRankStarsPerDivision)
+                {
+                    curPts = 0;
+                    if (curDiv > LocalRankHighestDivision)
+                    {
+                        curDiv--;
+                    }
+                    else
+                    {
+                        curTier++;
+                        if (curTier >= LocalRankLegendTier)
+                        {
+                            curTier = LocalRankLegendTier;
+                            curDiv = LocalRankHighestDivision;
+                            curPts = 0;
+                            if (curRating <= 0)
+                                curRating = LocalRankDefaultRating;
+                            break;
+                        }
+                        curDiv = LocalRankLowestDivision;
+                    }
+                }
+            }
+        }
+        else if (starDelta < 0)
+        {
+            int losses = -starDelta;
+            for (int i = 0; i < losses; i++)
+            {
+                if (curPts > 0)
+                {
+                    curPts--;
+                }
+                else if (curDiv < LocalRankLowestDivision)
+                {
+                    curDiv++;
+                    curPts = LocalRankStarsPerDivision - 1;
+                }
+                else if (curTier > LocalRankMinTier)
+                {
+                    curTier--;
+                    curDiv = LocalRankHighestDivision;
+                    curPts = LocalRankStarsPerDivision - 1;
+                }
+                else
+                {
+                    // Bronze V 0 星封底
+                    curTier = LocalRankMinTier;
+                    curDiv = LocalRankLowestDivision;
+                    curPts = 0;
+                    break;
+                }
+            }
+        }
+
+        return (curTier, curDiv, curPts, curRating);
+    }
+
+    public LocalRankSnapshot GetLocalRankSnapshot(Account acc)
+    {
+        if (acc == null)
+        {
+            return new LocalRankSnapshot(
+                LocalRankMinTier,
+                LocalRankLowestDivision,
+                0,
+                LocalRankDefaultRating,
+                true,
+                FormatLocalRankLabel(LocalRankMinTier, LocalRankLowestDivision, 0, LocalRankDefaultRating));
+        }
+        lock (_lock)
+        {
+            NormalizeAccountRankAndFoilFields(acc);
+            return BuildLocalRankSnapshotLocked(acc);
+        }
+    }
+
+    private static LocalRankSnapshot BuildLocalRankSnapshotLocked(Account acc)
+        => new(
+            acc.LocalRankTier,
+            acc.LocalRankDivision,
+            acc.LocalRankPoints,
+            acc.LocalRankRating,
+            acc.LocalRankDisplayEnabled,
+            FormatLocalRankLabel(acc.LocalRankTier, acc.LocalRankDivision, acc.LocalRankPoints, acc.LocalRankRating));
+
+    /// <summary>更新本地段位展示开关或手动重置段位（立即落盘，隐藏展示不丢失累计进度）。</summary>
+    public LocalRankSnapshot UpdateLocalRankSettings(Account acc, bool? displayEnabled = null, bool reset = false)
+    {
+        if (acc == null) return GetLocalRankSnapshot(acc!);
+        LocalRankSnapshot snap;
+        bool changed = false;
+        lock (_lock)
+        {
+            NormalizeAccountRankAndFoilFields(acc);
+            if (reset)
+            {
+                acc.LocalRankTier = LocalRankMinTier;
+                acc.LocalRankDivision = LocalRankLowestDivision;
+                acc.LocalRankPoints = 0;
+                acc.LocalRankRating = LocalRankDefaultRating;
+                changed = true;
+            }
+            if (displayEnabled.HasValue && acc.LocalRankDisplayEnabled != displayEnabled.Value)
+            {
+                acc.LocalRankDisplayEnabled = displayEnabled.Value;
+                changed = true;
+            }
+            snap = BuildLocalRankSnapshotLocked(acc);
+        }
+        if (changed)
+            SaveAccount(acc);
+        return snap;
+    }
+
+    /// <summary>
+    /// 对局完成结算本地段位升降星 / Legend Rating（按 runId 严格幂等防重；仅应由标准/排位无作弊对局局末调用）。
+    /// 即使 LocalRankDisplayEnabled == false 亦在后台正常累计，重新开启展示立即呈现最新段位。
+    /// </summary>
+    public LocalRankDeltaResult ApplyLocalRankForCompletedRun(Account acc, string runId, int victories)
+    {
+        if (acc == null)
+        {
+            var empty = GetLocalRankSnapshot(acc!);
+            return new LocalRankDeltaResult(false, 0, 0, empty, empty);
+        }
+
+        LocalRankSnapshot before;
+        LocalRankSnapshot after;
+        int starDelta;
+        int ratingDelta;
+        bool applied;
+
+        lock (_lock)
+        {
+            NormalizeAccountRankAndFoilFields(acc);
+            before = BuildLocalRankSnapshotLocked(acc);
+
+            if (!string.IsNullOrWhiteSpace(runId) && !acc.RecordedRankRunIds.Add(runId.Trim()))
+            {
+                return new LocalRankDeltaResult(false, 0, 0, before, before);
+            }
+
+            (starDelta, ratingDelta) = ComputeLocalRankDeltaForWins(victories);
+            var (nextTier, nextDiv, nextPts, nextRating) = StepLocalRank(
+                acc.LocalRankTier,
+                acc.LocalRankDivision,
+                acc.LocalRankPoints,
+                acc.LocalRankRating,
+                victories);
+
+            acc.LocalRankTier = nextTier;
+            acc.LocalRankDivision = nextDiv;
+            acc.LocalRankPoints = nextPts;
+            acc.LocalRankRating = nextRating;
+            NormalizeAccountRankAndFoilFields(acc);
+            after = BuildLocalRankSnapshotLocked(acc);
+            applied = true;
+        }
+
+        if (applied)
+            SaveAccount(acc);
+
+        return new LocalRankDeltaResult(
+            applied,
+            before.Tier >= LocalRankLegendTier ? 0 : starDelta,
+            before.Tier >= LocalRankLegendTier ? ratingDelta : 0,
+            before,
+            after);
+    }
+
+    public FoilSkinPreferencesSnapshot GetFoilSkinPreferences(Account acc)
+    {
+        if (acc == null) return new FoilSkinPreferencesSnapshot(false, false);
+        lock (_lock)
+        {
+            NormalizeAccountRankAndFoilFields(acc);
+            return new FoilSkinPreferencesSnapshot(acc.UnlockAllFoilCardSkins, acc.AutoEquipAllFoilSkins);
+        }
+    }
+
+    /// <summary>
+    /// 切换「一键解锁全闪卡」与「一键自动装备全闪卡」开关（严禁修改或清空玩家真实开箱的 OpenedCardSkinIds）。
+    /// - equipAll=true：开启全闪卡解锁并开启自动装备；
+    /// - unequipAll=true：仅关闭自动装备（不破坏解锁态，除非同时显式传 unlockAllFoilCardSkins=false）；
+    /// - 关闭 UnlockAllFoilCardSkins 时自动联动关闭 AutoEquipAllFoilSkins 并立即无损回退至玩家真实开箱集合。
+    /// </summary>
+    public FoilSkinPreferencesSnapshot UpdateFoilSkinPreferences(
+        Account acc,
+        bool? unlockAllFoilCardSkins = null,
+        bool? autoEquipAllFoilSkins = null,
+        bool equipAll = false,
+        bool unequipAll = false)
+    {
+        if (acc == null) return new FoilSkinPreferencesSnapshot(false, false);
+        FoilSkinPreferencesSnapshot snap;
+        bool changed = false;
+        lock (_lock)
+        {
+            bool prevUnlock = acc.UnlockAllFoilCardSkins;
+            bool prevAuto = acc.AutoEquipAllFoilSkins;
+
+            bool nextUnlock = prevUnlock;
+            bool nextAuto = prevAuto;
+
+            if (equipAll)
+            {
+                nextUnlock = true;
+                nextAuto = true;
+            }
+            if (unequipAll)
+            {
+                nextAuto = false;
+            }
+            if (unlockAllFoilCardSkins.HasValue)
+            {
+                nextUnlock = unlockAllFoilCardSkins.Value;
+                if (!nextUnlock)
+                    nextAuto = false;
+            }
+            if (autoEquipAllFoilSkins.HasValue)
+            {
+                nextAuto = autoEquipAllFoilSkins.Value;
+                if (nextAuto && (!unlockAllFoilCardSkins.HasValue || unlockAllFoilCardSkins.Value))
+                    nextUnlock = true;
+            }
+            if (!nextUnlock)
+                nextAuto = false;
+
+            acc.UnlockAllFoilCardSkins = nextUnlock;
+            acc.AutoEquipAllFoilSkins = nextAuto;
+            changed = (prevUnlock != nextUnlock) || (prevAuto != nextAuto);
+            snap = new FoilSkinPreferencesSnapshot(acc.UnlockAllFoilCardSkins, acc.AutoEquipAllFoilSkins);
+        }
+        if (changed)
+            SaveAccount(acc);
+        return snap;
     }
 
     /// <summary>终局或投降结算生涯战绩（按 RunId 幂等，不会重复累计）。</summary>

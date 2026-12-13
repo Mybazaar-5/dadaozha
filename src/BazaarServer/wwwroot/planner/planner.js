@@ -4095,7 +4095,7 @@
     planner: '编排台：这里的种子与对手设置从下一局开始生效',
     arena: '竞技场：秒算 100 场胜率曲线，或进游戏原生 3D 连播真打',
     reports: '复盘书：逐日复盘阵容、伤害防御曲线与因果拓扑，支持离线下载',
-    advisor: '实时伴生：实时同步当前对局、野怪胜率、背包摘要与候选增益预览',
+    advisor: '外屏军师：可选浏览器双屏参考（局内已由游戏原生 HUD 直接提供野怪胜率与曲线）',
   };
   const moduleRegistry = new Map();
   let activeModule = 'planner';
@@ -4176,7 +4176,7 @@
 
   function parseHashRoute(rawHash) {
     const clean = String(rawHash || window.location.hash || '').replace(/^#/, '');
-    const out = { ticket: null, tab: null, runId: null, lineup: null };
+    const out = { ticket: null, tab: null, runId: null, lineup: null, saveBackup: false };
     if (!clean) return out;
     const params = new URLSearchParams(clean);
     const tk = params.get('ticket');
@@ -4187,6 +4187,8 @@
     if (runId && /^[A-Za-z0-9_\-]{1,96}$/.test(runId)) out.runId = runId;
     const lineup = (params.get('lineup') || '').trim();
     if (lineup && /^[A-Za-z0-9_\-]{1,64}$/.test(lineup)) out.lineup = lineup;
+    const sb = (params.get('save-backup') || params.get('saveBackup') || '').trim().toLowerCase();
+    if (sb === '1' || sb === 'true') out.saveBackup = true;
     return out;
   }
 
@@ -4194,11 +4196,13 @@
     if (!route) return;
     if (route.tab && route.tab !== 'planner') {
       switchAppModule(route.tab, { runId: route.runId || undefined, skipHash: !!opts.skipHash });
+      if (route.saveBackup) setTimeout(() => openSaveBackupModal(), 40);
       return;
     }
     if (route.lineup) {
       switchAppModule('planner', { skipHash: !!opts.skipHash });
       openLineupFromLink(route.lineup);
+      if (route.saveBackup) setTimeout(() => openSaveBackupModal(), 40);
       return;
     }
     if (route.tab === 'planner') {
@@ -4206,6 +4210,183 @@
     } else if (opts.ensureActive) {
       switchAppModule(activeModule, { skipHash: true });
     }
+    if (route.saveBackup) {
+      setTimeout(() => openSaveBackupModal(), 40);
+    }
+  }
+
+  // ════════════════ 跨端存档导出 / 导入弹窗（.bazaarsave.zip） ════════════════
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    const chunk = 0x8000;
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  async function openSaveBackupModal() {
+    const summaryBox = h('div', { class: 'card-panel', style: 'padding:12px 14px;margin-bottom:12px;' },
+      h('p', { class: 'muted', text: '正在读取当前账号存档摘要...' }));
+    const statusBox = h('div', { class: 'muted', style: 'margin-top:10px;font-size:13px;line-height:1.55;' });
+    const fileInput = h('input', {
+      type: 'file',
+      accept: '.zip,.bazaarsave.zip,application/zip',
+      style: 'display:none',
+    });
+
+    const btnExport = h('button', { type: 'button', class: 'btn btn-gold' }, '⬇ 导出跨端存档 (.bazaarsave.zip)');
+    const btnImport = h('button', { type: 'button', class: 'btn btn-outline' }, '⬆ 选择备份文件导入');
+
+    const loadSummary = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/account/save-backup/summary`, {
+          method: 'GET',
+          headers: getAuthHeaders(),
+        });
+        if (res.status === 401) { handleUnauthorized(); return; }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        clear(summaryBox);
+        const sum = data.summary || data;
+        summaryBox.appendChild(h('div', { style: 'font-weight:600;margin-bottom:6px;' },
+          `当前账号：${sum.username || '玩家'}（完成 ${sum.runsCompleted ?? 0} 局 · 胜利 ${sum.victories ?? 0} · 最高第 ${sum.bestDay ?? 0} 天）`));
+        summaryBox.appendChild(h('div', { class: 'muted', style: 'font-size:13px;line-height:1.6;' },
+          `宝石：${sum.gems ?? 0} ｜ 藏品：${sum.openedCollectibleCount ?? 0} ｜ 赛季进度：${sum.seasonProgressCount ?? 0} 条 ｜ 编排方案：${sum.ghostLineupCount ?? 0} 个 ｜ 活跃对局：${sum.hasActiveRun ? `有（${sum.activeRunHero || ''} 第${sum.activeRunDay ?? 0}天）` : '无'} ｜ 服务端自动快照：${sum.autoSnapshotCount ?? 0} 份`));
+      } catch (e) {
+        clear(summaryBox);
+        summaryBox.appendChild(h('p', { class: 'muted', text: `读取存档摘要失败：${e.message || e}` }));
+      }
+    };
+
+    btnExport.addEventListener('click', async () => {
+      btnExport.disabled = true;
+      statusBox.textContent = '正在打包跨端存档（仅含游戏生涯/对局/编排/规则，不含密码密钥与私服地址）...';
+      try {
+        const res = await fetch(`${API_BASE}/api/account/save-backup/export`, {
+          method: 'GET',
+          headers: getAuthHeaders(),
+        });
+        if (res.status === 401) { handleUnauthorized(); return; }
+        if (!res.ok) {
+          let errMsg = `HTTP ${res.status}`;
+          try { const j = await res.json(); errMsg = j.error || errMsg; } catch { }
+          throw new Error(errMsg);
+        }
+        const buf = await res.arrayBuffer();
+        const cd = res.headers.get('Content-Disposition') || '';
+        const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?/i);
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const fallbackName = `bazaar-save-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.bazaarsave.zip`;
+        const fileName = m && m[1] ? decodeURIComponent(m[1]) : fallbackName;
+
+        if (hasNativeDownloadBridge()) {
+          const b64 = arrayBufferToBase64(buf);
+          const saved = saveNativeDownloadFile(fileName, 'application/zip', b64);
+          if (saved && saved.ok) {
+            statusBox.textContent = `已导出到手机公共下载目录：${saved.path || fileName}（卸载游戏不会删，可直接通过 QQ 发给其他设备导入）。`;
+            toast('存档已导出到下载目录');
+          } else {
+            throw new Error((saved && saved.error) || '原生保存失败');
+          }
+        } else {
+          const blob = new Blob([buf], { type: 'application/zip' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+          statusBox.textContent = `已导出跨端存档：${fileName}（PC 与安卓互通，不含私服地址与账号密钥）。`;
+          toast('跨端存档已开始下载');
+        }
+      } catch (e) {
+        statusBox.textContent = `导出失败：${e.message || e}`;
+        showError(e, '导出存档失败');
+      } finally {
+        btnExport.disabled = false;
+      }
+    });
+
+    btnImport.addEventListener('click', () => {
+      fileInput.value = '';
+      fileInput.click();
+    });
+
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      if (file.size > 8 * 1024 * 1024) {
+        toast('所选文件超过 8 MB 安全上限，请确认是否为正确的 .bazaarsave.zip 存档包', 'err', 6000);
+        return;
+      }
+      const ok = await confirmDialog(
+        '确认导入跨端存档备份',
+        [
+          h('p', { text: `即将导入：${file.name}（${(file.size / 1024).toFixed(1)} KB）` }),
+          h('p', { class: 'muted', text: '导入前服务端会自动为您当前账号留存一份本地安全快照（防误操作），不会泄露或覆盖您的登录密码与密钥。' }),
+        ],
+        '确认导入',
+        'btn-gold'
+      );
+      if (!ok) return;
+
+      btnImport.disabled = true;
+      statusBox.textContent = '正在校验并原子事务导入存档...';
+      try {
+        const buf = await file.arrayBuffer();
+        const headers = { ...getAuthHeaders(), 'Content-Type': 'application/zip' };
+        const res = await fetch(`${API_BASE}/api/account/save-backup/import`, {
+          method: 'POST',
+          headers,
+          body: buf,
+        });
+        if (res.status === 401) { handleUnauthorized(); return; }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        const snapName = data.autoBackupFileName || (data.autoBackupPath ? String(data.autoBackupPath).split(/[\\/]/).pop() : '');
+        statusBox.textContent = snapName
+          ? `导入成功！导入前旧档已自动快照备份（${snapName}）。若游戏正在运行，重新进入对局或重连即可生效。`
+          : '导入成功！重新进入对局或重连即可生效。';
+        toast('存档导入成功');
+        await loadSummary();
+        try {
+          await loadContext();
+          renderGameStrip();
+          renderLineupList();
+          renderEditor();
+        } catch { }
+      } catch (e) {
+        statusBox.textContent = `导入失败：${e.message || e}`;
+        showError(e, '导入存档失败');
+      } finally {
+        btnImport.disabled = false;
+      }
+    });
+
+    const guideBox = h('div', { class: 'muted', style: 'margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);font-size:12px;line-height:1.65;' },
+      h('div', { style: 'font-weight:600;margin-bottom:4px;color:var(--text,#f2e8cf);' }, '跨设备迁移 & 更新保档小贴士'),
+      h('div', { text: '· PC 与安卓完全互通：导出的 .bazaarsave.zip 不含私服地址、登录 Token 或绑定邮箱，可放心通过 QQ 发给新设备导入。' }),
+      h('div', { text: '· PC 升级提醒：下载最新 PC 压缩包后请解压到全新空目录并删掉旧目录（存档独立存在 %LOCALAPPDATA%\\BazaarHub\\state，不会丢失）。' }),
+      h('div', { text: '· 安卓降级提醒：先导出到公共目录 Download/TheBazaarSave/，卸载新版后安装目标旧版，在启动大厅一键导入即可无损回档。' }));
+
+    const body = h('div', null,
+      summaryBox,
+      h('div', { class: 'btn-row', style: 'gap:10px;flex-wrap:wrap;' }, btnExport, btnImport, fileInput),
+      statusBox,
+      guideBox);
+
+    openModal({
+      title: '💾 跨端存档备份与迁移（.bazaarsave.zip）',
+      body,
+      size: 'medium',
+      footer: [{ label: '关闭', kind: 'btn-subtle' }],
+    });
+    loadSummary();
   }
 
   // ════════════════ 启动 ════════════════
@@ -4229,7 +4410,7 @@
     for (const hooks of moduleRegistry.values()) {
       try { if (hooks && typeof hooks.onAuthReady === 'function') hooks.onAuthReady(); } catch { /* 忽略模块就绪回调异常 */ }
     }
-    if (routeHint && (routeHint.tab || routeHint.lineup)) {
+    if (routeHint && (routeHint.tab || routeHint.lineup || routeHint.saveBackup)) {
       applyHashRoute(routeHint);
     } else {
       switchAppModule(activeModule, { skipHash: true });
@@ -4240,6 +4421,8 @@
     $('loginForm').addEventListener('submit', onLoginSubmit);
     $('btnLogout').addEventListener('click', logout);
     $('btnModEnv').addEventListener('click', openModEnvModal);
+    const saveBackupBtn = $('btnSaveBackup');
+    if (saveBackupBtn) saveBackupBtn.addEventListener('click', openSaveBackupModal);
     document.querySelectorAll('#appNav .app-nav-btn').forEach((b) => {
       b.addEventListener('click', () => switchAppModule(b.dataset.mod));
     });
@@ -4293,7 +4476,7 @@
         }
         return;
       }
-      if (state.token && (route.tab || route.lineup || route.runId)) {
+      if (state.token && (route.tab || route.lineup || route.runId || route.saveBackup)) {
         applyHashRoute(route, { skipHash: true });
       }
     });
@@ -4379,6 +4562,7 @@
     getActiveModule: () => activeModule,
     sendBoardToArena,
     refreshContextQuietly,
+    openSaveBackupModal,
     getPendingBootRoute: () => pendingBootRoute,
   };
 

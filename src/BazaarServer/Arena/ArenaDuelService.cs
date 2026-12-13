@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO.Compression;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -1705,7 +1704,7 @@ public sealed class ArenaDuelService
         return entry;
     }
 
-    private static SimPvpOpponent BuildArenaSimPvpOpponent(
+    public static SimPvpOpponent BuildArenaSimPvpOpponent(
         ArenaBoardSpec oppSpec,
         int roundIndex,
         int totalRounds,
@@ -1715,17 +1714,15 @@ public sealed class ArenaDuelService
         string bannerName = FormatArenaOpponentBannerName(oppSpec, roundIndex, totalRounds);
         string uniqueOppAccId = $"{arenaSid}_r{roundIndex}_{oppHero}";
 
+        // Wave 2：竞技场匿名/无账号对手统一留空串回退官方纯净默认藏品，严禁塞入 "default_cardback_bazaar" 等非 GUID 伪串
         var loadout = new BazaarCollectionLoadout
         {
             accountId = uniqueOppAccId,
-            boardId = $"default_board_{oppHero.ToString().ToLowerInvariant()}",
-            carpetId = $"default_carpet_{oppHero.ToString().ToLowerInvariant()}",
-            cardBackId = "default_cardback_bazaar",
+            boardId = "",
+            carpetId = "",
+            cardBackId = "",
         };
         var collection = new List<CollectionItemInstanceResponse>();
-        AddArenaCollectionEntry(collection, loadout.boardId);
-        AddArenaCollectionEntry(collection, loadout.carpetId);
-        AddArenaCollectionEntry(collection, loadout.cardBackId);
 
         return new SimPvpOpponent(
             name: bannerName,
@@ -1752,27 +1749,18 @@ public sealed class ArenaDuelService
         return $"竞技场 {roundIndex + 1}/{Math.Max(1, totalRounds)} · {rawName}";
     }
 
-    private static void AddArenaCollectionEntry(List<CollectionItemInstanceResponse> list, string? rawItemId)
+    public static void AddArenaCollectionEntry(List<CollectionItemInstanceResponse> list, string? rawItemId)
     {
         if (string.IsNullOrWhiteSpace(rawItemId)) return;
-        Guid itemGuid = Guid.TryParse(rawItemId, out var parsed)
-            ? parsed
-            : CreateDeterministicGuid("col:" + rawItemId);
-        if (list.Any(x => x.ItemId == itemGuid)) return;
+        if (!Guid.TryParse(rawItemId.Trim(), out var itemGuid) || itemGuid == Guid.Empty) return;
+        if (list.Any(x => x.ItemId == itemGuid || x.Id == itemGuid)) return;
         list.Add(new CollectionItemInstanceResponse
         {
-            Id = CreateDeterministicGuid("inst:" + rawItemId),
+            // 对齐原版 Data.UpdateOpponentCollectibles() 契约（x.Id == loadoutId -> x.ItemId）
+            Id = itemGuid,
             ItemId = itemGuid,
             MintNumber = 1,
         });
-    }
-
-    private static Guid CreateDeterministicGuid(string seed)
-    {
-        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
-        byte[] bytes = new byte[16];
-        Array.Copy(hash, bytes, 16);
-        return new Guid(bytes);
     }
 
     // =========================================================================

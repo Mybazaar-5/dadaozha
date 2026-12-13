@@ -1909,8 +1909,11 @@ public static class AbilityExecutor
                         int maxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.UnlimitedEnchantmentSlots);
                         string? prevEnch = card.Enchantment;
                         int prevCount = card.NonTinyEnchantmentCount;
+                        string prevEnchKey = FormatActiveEnchantmentsKey(card);
                         card.ApplyEnchantmentWithSlotLimit(action.Enchantment, durationTarget, preventOverride, maxSlots);
-                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal) || card.NonTinyEnchantmentCount != prevCount)
+                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal)
+                            || card.NonTinyEnchantmentCount != prevCount
+                            || !string.Equals(prevEnchKey, FormatActiveEnchantmentsKey(card), StringComparison.OrdinalIgnoreCase))
                         {
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
                             {
@@ -2015,8 +2018,11 @@ public static class AbilityExecutor
 
                         string? prevEnch = card.Enchantment;
                         int prevCount = card.NonTinyEnchantmentCount;
-                        card.ApplyEnchantmentWithSlotLimit(picked, durationTarget, preventOverride, maxSlots, replaceCombatSlot: durationTarget == DurationTarget.Combat);
-                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal) || card.NonTinyEnchantmentCount != prevCount)
+                        string prevEnchKey = FormatActiveEnchantmentsKey(card);
+                        card.ApplyEnchantmentWithSlotLimit(picked, durationTarget, preventOverride, maxSlots, replaceCombatSlot: durationTarget == DurationTarget.Combat && maxSlots <= 1);
+                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal)
+                            || card.NonTinyEnchantmentCount != prevCount
+                            || !string.Equals(prevEnchKey, FormatActiveEnchantmentsKey(card), StringComparison.OrdinalIgnoreCase))
                         {
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
                             {
@@ -2046,9 +2052,13 @@ public static class AbilityExecutor
                     {
                         var beforeKeys = ctx.EmitCombatEvent != null ? card.GetActiveAttributeKeys() : null;
                         string? prevEnch = card.Enchantment;
+                        int prevCount = card.NonTinyEnchantmentCount;
+                        string prevEnchKey = FormatActiveEnchantmentsKey(card);
                         card.RemoveEnchantment(durationTarget);
                         var cardOwner = TargetResolver.FindOwner(card, ctx);
-                        bool enchChanged = !string.Equals(card.Enchantment, prevEnch, StringComparison.Ordinal);
+                        bool enchChanged = !string.Equals(card.Enchantment, prevEnch, StringComparison.Ordinal)
+                            || card.NonTinyEnchantmentCount != prevCount
+                            || !string.Equals(prevEnchKey, FormatActiveEnchantmentsKey(card), StringComparison.OrdinalIgnoreCase);
                         if (ctx.EmitCombatEvent != null && beforeKeys != null)
                         {
                             if (!string.IsNullOrEmpty(prevEnch) && enchChanged)
@@ -3788,8 +3798,15 @@ public static class AbilityExecutor
         DispatchDetailed(ctx, performedTrigger, ctx.SelfPlayer, sourceCard, effectiveCard, effOwner);
     }
 
+    private static string FormatActiveEnchantmentsKey(CardInstance card)
+    {
+        if (card.ExtraEnchantments.Count == 0)
+            return card.Enchantment ?? string.Empty;
+        return string.Concat(card.Enchantment ?? string.Empty, "|", string.Join("|", card.ExtraEnchantments));
+    }
+
     internal static bool IsLegacySyntheticRadiantImmunity(CardInstance card, RuleExecutionContext? ctx = null)
-        => string.Equals(card.Enchantment, "Radiant", StringComparison.OrdinalIgnoreCase)
+        => card.HasEnchantment("Radiant")
         && (GameDataRepository.IsSyntheticTestTemplate(card.Template)
             || (ctx != null
                 && string.IsNullOrEmpty(ctx.ActiveExecution.AbilityId)

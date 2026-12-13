@@ -56,21 +56,16 @@ public static partial class TooltipFormatter
             }
         }
 
-        // 附加当前附魔效果说明
-        if (!string.IsNullOrEmpty(card.Enchantment) &&
-            card.Template.Enchantments != null &&
-            card.Template.Enchantments.TryGetValue(card.Enchantment, out var ench) &&
-            ench.Localization?.Tooltips != null)
+        // 附加当前全部生效附魔（主槽 + 副槽 ExtraEnchantments）效果说明（按各附魔独立作用域解析同名 e1/e2）
+        if (card.Template.Enchantments != null)
         {
-            foreach (var et in ench.Localization.Tooltips)
+            var allEnchs = card.GetAllEnchantments();
+            for (int ei = 0; ei < allEnchs.Count; ei++)
             {
-                var raw = loc?.GetLocalizedText(et.Content) ?? et.Content?.Text;
-                if (!string.IsNullOrWhiteSpace(raw))
-                {
-                    bool isZh = ContainsCjk(raw);
-                    var rendered = RenderTemplate(raw, card, ctx, isZh);
-                    lines.Add($"[{EnchantmentNames.GetChineseName(card.Enchantment)}] {rendered}");
-                }
+                var enchName = allEnchs[ei];
+                var enchLines = FormatEnchantmentTooltipsForInstance(card, enchName, loc, ctx);
+                for (int li = 0; li < enchLines.Count; li++)
+                    lines.Add($"[{EnchantmentNames.GetChineseName(enchName)}] {enchLines[li]}");
             }
         }
 
@@ -156,7 +151,60 @@ public static partial class TooltipFormatter
             return string.Empty;
 
         var preview = new CardInstance(tpl, tier, canonKey);
+        var renderedLines = FormatEnchantmentTooltipsForInstance(preview, canonKey, loc, null);
+        if (renderedLines.Count > 0)
+            return string.Join(" ", renderedLines);
         return RenderLocalizedBlockFirstLine(ench.Localization, loc, preview, null) ?? string.Empty;
+    }
+
+    /// <summary>
+    /// 在实时卡牌实例 <paramref name="card"/> 上渲染指定单个附魔 <paramref name="enchantmentName"/> 的全部本地化 Tooltip 行
+    /// （优先走中文词库，并严格限定在 <paramref name="enchantmentName"/> 作用域内解析 {ability.e1} / {aura.e2}，彻底根治多附魔同名 e1/e2 数值串台）。
+    /// </summary>
+    public static List<string> FormatEnchantmentTooltipsForInstance(
+        CardInstance card,
+        string enchantmentName,
+        ILocalizationStore? loc = null,
+        RuleExecutionContext? ctx = null)
+    {
+        var lines = new List<string>();
+        if (card?.Template?.Enchantments == null || string.IsNullOrWhiteSpace(enchantmentName))
+            return lines;
+
+        string? canonKey = null;
+        EnchantmentData? ench = null;
+        if (card.Template.Enchantments.TryGetValue(enchantmentName, out var direct))
+        {
+            canonKey = enchantmentName;
+            ench = direct;
+        }
+        else
+        {
+            foreach (var kv in card.Template.Enchantments)
+            {
+                if (string.Equals(kv.Key, enchantmentName, StringComparison.OrdinalIgnoreCase))
+                {
+                    canonKey = kv.Key;
+                    ench = kv.Value;
+                    break;
+                }
+            }
+        }
+
+        if (ench?.Localization?.Tooltips == null || string.IsNullOrEmpty(canonKey))
+            return lines;
+
+        var effectiveLoc = loc ?? ctx?.Repo?.Localization;
+        foreach (var et in ench.Localization.Tooltips)
+        {
+            var raw = effectiveLoc?.GetLocalizedText(et.Content) ?? et.Content?.Text;
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            bool isZh = ContainsCjk(raw);
+            string rendered = RenderTemplate(raw, card, ctx, isZh, canonKey);
+            if (!string.IsNullOrWhiteSpace(rendered))
+                lines.Add(rendered.Trim());
+        }
+        return lines;
     }
 
     /// <summary>
@@ -223,6 +271,8 @@ public static partial class TooltipFormatter
         {
             AttachedStandardPrices = card.AttachedStandardPrices
         };
+        if (card.ExtraEnchantments.Count > 0)
+            preview.SyncPermanentExtraEnchantments(card.ExtraEnchantments);
 
         foreach (string q in card.CompletedQuests)
             preview.CompletedQuests.Add(q);
@@ -297,17 +347,17 @@ public static partial class TooltipFormatter
         return null;
     }
 
-    private static string RenderTemplate(string raw, CardInstance card, RuleExecutionContext? ctx, bool isZh)
+    private static string RenderTemplate(string raw, CardInstance card, RuleExecutionContext? ctx, bool isZh, string? scopedEnchantmentName = null)
     {
         return PlaceholderRegex().Replace(raw, m =>
         {
             var tail = raw.AsSpan(m.Index + m.Length).TrimStart();
             bool hasUnitSuffix = tail.StartsWith("秒") || tail.StartsWith("second", StringComparison.OrdinalIgnoreCase);
-            return ResolvePlaceholder(m.Groups[1].Value, card, ctx, hasUnitSuffix, isZh);
+            return ResolvePlaceholder(m.Groups[1].Value, card, ctx, hasUnitSuffix, isZh, scopedEnchantmentName);
         });
     }
 
-    private static string ResolvePlaceholder(string token, CardInstance card, RuleExecutionContext? ctx, bool hasUnitSuffix, bool isZh)
+    private static string ResolvePlaceholder(string token, CardInstance card, RuleExecutionContext? ctx, bool hasUnitSuffix, bool isZh, string? scopedEnchantmentName = null)
     {
         var parts = token.Split('.', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length >= 2)
@@ -318,15 +368,15 @@ public static partial class TooltipFormatter
 
             if (kind.Equals("ability", StringComparison.OrdinalIgnoreCase))
             {
-                var action = ResolveAbilityAction(card, id);
+                var (abilityDef, action) = ResolveAbilityAction(card, id, scopedEnchantmentName);
                 if (action != null)
-                    return FormatActionToken(action, subKind, card, ctx, hasUnitSuffix, isZh);
+                    return FormatActionToken(action, subKind, card, ctx, hasUnitSuffix, isZh, abilityDef, scopedEnchantmentName);
             }
             else if (kind.Equals("aura", StringComparison.OrdinalIgnoreCase))
             {
-                var action = ResolveAuraAction(card, id);
+                var action = ResolveAuraAction(card, id, scopedEnchantmentName);
                 if (action != null)
-                    return FormatActionToken(action, subKind, card, ctx, hasUnitSuffix, isZh);
+                    return FormatActionToken(action, subKind, card, ctx, hasUnitSuffix, isZh, null, scopedEnchantmentName);
             }
             else if (kind.Equals("item", StringComparison.OrdinalIgnoreCase))
             {
@@ -383,22 +433,35 @@ public static partial class TooltipFormatter
             || attrName.EndsWith("Duration", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static RuleNode? ResolveAbilityAction(CardInstance card, string id)
+    private static (AbilityDefinition? Ability, RuleNode? Action) ResolveAbilityAction(CardInstance card, string id, string? scopedEnchantmentName = null)
     {
+        // 多附魔作用域优先：渲染指定附魔 Tooltip 时，先从该附魔自身 Abilities 查找同名 e1/e2，彻底消除多附魔同名冲突
+        if (!string.IsNullOrEmpty(scopedEnchantmentName)
+            && card.Template.Enchantments != null
+            && card.Template.Enchantments.TryGetValue(scopedEnchantmentName, out var scopedEnch))
+        {
+            if (scopedEnch.Abilities.TryGetValue(id, out var scopedAb) && scopedAb.Action != null)
+                return (scopedAb, scopedAb.Action);
+            foreach (var scopedAbVal in scopedEnch.Abilities.Values)
+            {
+                if (string.Equals(scopedAbVal.Id, id, StringComparison.Ordinal) && scopedAbVal.Action != null)
+                    return (scopedAbVal, scopedAbVal.Action);
+            }
+        }
         // D1-P2-02：优先扫描已激活能力（含已完成 Quest 奖励能力与附魔能力），再回退模板/附魔定义
         for (int i = 0; i < card.ActiveAbilities.Count; i++)
         {
             var actAb = card.ActiveAbilities[i];
             if (string.Equals(actAb.Id, id, StringComparison.Ordinal) && actAb.Action != null)
-                return actAb.Action;
+                return (actAb, actAb.Action);
         }
         if (card.Template.Abilities.TryGetValue(id, out var ab) && ab.Action != null)
-            return ab.Action;
+            return (ab, ab.Action);
         if (!string.IsNullOrEmpty(card.Enchantment) &&
             card.Template.Enchantments != null &&
             card.Template.Enchantments.TryGetValue(card.Enchantment, out var ench) &&
             ench.Abilities.TryGetValue(id, out var eab) && eab.Action != null)
-            return eab.Action;
+            return (eab, eab.Action);
         // V15.6 B1：第 4 级回退扫描任务奖励能力与一次性完成效果（对齐客户端 TooltipComponentAbility）
         if (card.Template.Quests != null)
         {
@@ -413,11 +476,11 @@ public static partial class TooltipFormatter
                     if (rewardAbilities != null)
                     {
                         if (rewardAbilities.TryGetValue(id, out var qab) && qab.Action != null)
-                            return qab.Action;
+                            return (qab, qab.Action);
                         foreach (var qabVal in rewardAbilities.Values)
                         {
                             if (string.Equals(qabVal.Id, id, StringComparison.Ordinal) && qabVal.Action != null)
-                                return qabVal.Action;
+                                return (qabVal, qabVal.Action);
                         }
                     }
 
@@ -425,21 +488,33 @@ public static partial class TooltipFormatter
                     if (completionEffects != null)
                     {
                         if (completionEffects.TryGetValue(id, out var cab) && cab.Action != null)
-                            return cab.Action;
+                            return (cab, cab.Action);
                         foreach (var cabVal in completionEffects.Values)
                         {
                             if (string.Equals(cabVal.Id, id, StringComparison.Ordinal) && cabVal.Action != null)
-                                return cabVal.Action;
+                                return (cabVal, cabVal.Action);
                         }
                     }
                 }
             }
         }
-        return null;
+        return (null, null);
     }
 
-    private static RuleNode? ResolveAuraAction(CardInstance card, string id)
+    private static RuleNode? ResolveAuraAction(CardInstance card, string id, string? scopedEnchantmentName = null)
     {
+        if (!string.IsNullOrEmpty(scopedEnchantmentName)
+            && card.Template.Enchantments != null
+            && card.Template.Enchantments.TryGetValue(scopedEnchantmentName, out var scopedEnch))
+        {
+            if (scopedEnch.Auras.TryGetValue(id, out var scopedAu) && scopedAu.Action != null)
+                return scopedAu.Action;
+            foreach (var scopedAuVal in scopedEnch.Auras.Values)
+            {
+                if (string.Equals(scopedAuVal.Id, id, StringComparison.Ordinal) && scopedAuVal.Action != null)
+                    return scopedAuVal.Action;
+            }
+        }
         // D1-P2-02：优先扫描已激活光环（含已完成 Quest 奖励光环与附魔光环）
         for (int i = 0; i < card.ActiveAuras.Count; i++)
         {
@@ -480,40 +555,76 @@ public static partial class TooltipFormatter
         return null;
     }
 
-    private static string FormatActionToken(RuleNode action, string? subKind, CardInstance card, RuleExecutionContext? ctx, bool hasUnitSuffix, bool isZh)
+    private static string FormatActionToken(
+        RuleNode action,
+        string? subKind,
+        CardInstance card,
+        RuleExecutionContext? ctx,
+        bool hasUnitSuffix,
+        bool isZh,
+        AbilityDefinition? scopedAbility = null,
+        string? scopedEnchantmentName = null)
     {
         var evalCtx = BuildEvalCtx(card, ctx);
-        if (string.Equals(subKind, "targets", StringComparison.OrdinalIgnoreCase))
+        var prevAbObj = evalCtx.ActiveExecution.Ability;
+        var prevAbId = evalCtx.ActiveExecution.AbilityId;
+        if (scopedAbility != null)
         {
-            double targets;
-            if (action.TargetCount != null)
-            {
-                targets = ValueAndConditionEvaluator.EvaluateValue(action.TargetCount, evalCtx, 1);
-            }
-            else
-            {
-                // D1-P2-02：缺少显式 TargetCount 时回退检索对应动作的 *Targets 卡面属性
-                string? fallbackTargetsAttr = ResolveFallbackTargetsAttribute(action.Type);
-                targets = (!string.IsNullOrEmpty(fallbackTargetsAttr) && card.HasAttribute(fallbackTargetsAttr))
-                    ? card.GetAttribute(fallbackTargetsAttr)
-                    : 1;
-            }
-            return $"{Math.Max(1, Math.Round(targets)):0}";
+            evalCtx.ActiveExecution.Ability = scopedAbility;
+            evalCtx.ActiveExecution.AbilityId = scopedAbility.Id;
         }
-
-        if (string.Equals(subKind, "mod", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            var baseNode = action.ReferenceValue ?? action.GetValueNode(Data.GameDatabaseLoader.JsonOptions);
-            var modValNode = baseNode?.Modifier?.Value ?? action.Modifier?.Value;
-            if (modValNode != null)
+            if (string.Equals(subKind, "targets", StringComparison.OrdinalIgnoreCase))
             {
-                double modVal = ValueAndConditionEvaluator.EvaluateValue(modValNode, evalCtx);
-                return $"{Math.Round(modVal, 1):0.#}";
+                double targets;
+                if (action.TargetCount != null)
+                {
+                    targets = ValueAndConditionEvaluator.EvaluateValue(action.TargetCount, evalCtx, 1);
+                }
+                else
+                {
+                    // D1-P2-02：缺少显式 TargetCount 时回退检索对应动作的 *Targets 卡面属性（支持附魔隔离域）
+                    string? fallbackTargetsAttr = ResolveFallbackTargetsAttribute(action.Type);
+                    targets = (!string.IsNullOrEmpty(fallbackTargetsAttr) && card.HasAttribute(fallbackTargetsAttr))
+                        ? ReadScopedCardAttr(card, fallbackTargetsAttr, scopedAbility, scopedEnchantmentName)
+                        : 1;
+                }
+                return $"{Math.Max(1, Math.Round(targets)):0}";
             }
-        }
 
-        var val = ExtractActionDisplayNumber(action, card, evalCtx);
-        return val.HasValue ? FormatNumber(val.Value, action, hasUnitSuffix, isZh) : "?";
+            if (string.Equals(subKind, "mod", StringComparison.OrdinalIgnoreCase))
+            {
+                var baseNode = action.ReferenceValue ?? action.GetValueNode(Data.GameDatabaseLoader.JsonOptions);
+                var modValNode = baseNode?.Modifier?.Value ?? action.Modifier?.Value;
+                if (modValNode != null)
+                {
+                    double modVal = ValueAndConditionEvaluator.EvaluateValue(modValNode, evalCtx);
+                    return $"{Math.Round(modVal, 1):0.#}";
+                }
+            }
+
+            var val = ExtractActionDisplayNumber(action, card, evalCtx, scopedAbility, scopedEnchantmentName);
+            return val.HasValue ? FormatNumber(val.Value, action, hasUnitSuffix, isZh) : "?";
+        }
+        finally
+        {
+            evalCtx.ActiveExecution.Ability = prevAbObj;
+            evalCtx.ActiveExecution.AbilityId = prevAbId;
+        }
+    }
+
+    private static double ReadScopedCardAttr(
+        CardInstance card,
+        string attr,
+        AbilityDefinition? scopedAbility,
+        string? scopedEnchantmentName)
+    {
+        if (!string.IsNullOrEmpty(scopedEnchantmentName) && card.HasIsolatedEnchantmentAttributeFor(scopedEnchantmentName, attr))
+            return card.GetEnchantmentAttribute(attr, scopedEnchantmentName);
+        if (scopedAbility != null)
+            return card.GetAttributeForAbility(attr, scopedAbility);
+        return card.GetAttribute(attr);
     }
 
     private static string? ResolveFallbackTargetsAttribute(string? actionType) => actionType switch
@@ -540,7 +651,12 @@ public static partial class TooltipFormatter
             : new RuleExecutionContext(null!, RuleScope.OutOfCombat, new PlayerState("tmp", "tmp", HeroNames.Common)).WithCards(card, card);
     }
 
-    private static double? ExtractActionDisplayNumber(RuleNode action, CardInstance card, RuleExecutionContext evalCtx)
+    private static double? ExtractActionDisplayNumber(
+        RuleNode action,
+        CardInstance card,
+        RuleExecutionContext evalCtx,
+        AbilityDefinition? scopedAbility = null,
+        string? scopedEnchantmentName = null)
     {
         if (action.ReferenceValue != null)
             return ValueAndConditionEvaluator.EvaluateValue(action.ReferenceValue, evalCtx);
@@ -559,12 +675,12 @@ public static partial class TooltipFormatter
             return ValueAndConditionEvaluator.EvaluateValue(action.Limit, evalCtx);
 
         if (action.AttributeType != null)
-            return card.GetAttribute(action.AttributeType);
+            return ReadScopedCardAttr(card, action.AttributeType, scopedAbility, scopedEnchantmentName);
 
-        // 动作本身没写数值时，和战斗结算一样回落到卡面的默认属性（例如加速读 HasteAmount）
+        // 动作本身没写数值时，和战斗结算一样回落到卡面的默认属性（例如加速读 HasteAmount，优先附魔隔离域）
         string? fallbackAttr = ResolveFallbackAmountAttribute(action.Type);
         if (fallbackAttr != null && card.HasAttribute(fallbackAttr))
-            return card.GetAttribute(fallbackAttr);
+            return ReadScopedCardAttr(card, fallbackAttr, scopedAbility, scopedEnchantmentName);
 
         return null;
     }

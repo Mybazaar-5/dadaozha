@@ -1495,7 +1495,11 @@ public sealed class RunEngine
             _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Income, -1, minBase: 0);
         }
 
-        RecalculateAurasAndSyncBoard(events);
+        RecalculateAurasAndSyncBoard(events, dirtyCardIds);
+        if (string.Equals(aug.Id, "hex_p_pocket_fold", StringComparison.OrdinalIgnoreCase))
+        {
+            ReconcileAndVerifyBoardInvariants("HextechPocketFold", dirtyCardIds, events);
+        }
     }
 
     private bool IsSelectedHour3RightmostMonster(RunState.CardEntry? selectedCard)
@@ -1578,7 +1582,7 @@ public sealed class RunEngine
         foreach (var entry in handItems)
         {
             var core = EnsureCoreCard(entry);
-            if (core.GetAllEnchantments().Count > 0) continue;
+            if (core.NonTinyEnchantmentCount > 0) continue;
             string? ench = ShopEngine.PickRandomLegalEnchantment(core.Template, _rng);
             if (string.IsNullOrWhiteSpace(ench)) continue;
             core.ApplyEnchantmentWithSlotLimit(ench, DurationTarget.Permanent, preventOverride: true, maxSlots: GetMaxEnchantmentSlots());
@@ -2533,6 +2537,83 @@ public sealed class RunEngine
         };
     }
 
+    private static void ApplyPocketFoldAuraToCard(RunState.CardEntry entry, CardInstance coreCard)
+    {
+        // Layer 1 硬红线：Tiny 仅写入属性光环层（AuraAdd["Tiny"]），绝不污染 ExtraTags、不占附魔槽、绝不作用于原版 Small 物品
+        coreCard.AuraAdd["Tiny"] = Math.Max(1.0, coreCard.AuraAdd.GetValueOrDefault("Tiny", 0.0));
+        SyncEntrySizeFromCore(entry, coreCard);
+        entry.Attributes[ECardAttributeType.Tiny] = 1;
+    }
+
+    private static void ClearPocketFoldAuraFromCard(RunState.CardEntry entry, CardInstance coreCard)
+    {
+        coreCard.AuraAdd.Remove("Tiny");
+        SyncEntrySizeFromCore(entry, coreCard);
+        if (!coreCard.IsTiny)
+        {
+            entry.Attributes.Remove(ECardAttributeType.Tiny);
+        }
+    }
+
+    /// <summary>
+    /// #2689 棱彩海克斯「折叠空间（hex_p_pocket_fold）」局外常驻缩格单一对账入口：
+    /// 实时选中盘面（HandGrid）最右侧 1 件非原生小型物品挂载光环层 Tiny 压缩 1 格尺寸，
+    /// 并在最右目标变更、移入背包或移除时自动归还旧目标原尺寸，保持与战前 HextechCombatEngine 目标 100% 一致。
+    /// </summary>
+    private void SyncHextechPocketFoldOutOfCombat(ICollection<string>? dirtyCardIds = null, bool flagTailSyncOnTargetSwitch = true)
+    {
+        bool active = _run.ActiveHextechIds.Contains("hex_p_pocket_fold", StringComparer.OrdinalIgnoreCase);
+        string? prevId = _run.PocketFoldTinyTargetInstanceId;
+
+        CardInstance? nextTargetCore = null;
+        RunState.CardEntry? nextTargetEntry = null;
+        if (active && _run.HandGrid.Cards.Count > 0)
+        {
+            var orderedHandItems = _run.HandGrid.Cards
+                .Where(c => !c.IsDestroyed && string.Equals(c.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(c => c.StartSlot)
+                .ToList();
+            nextTargetCore = HextechCombatEngine.FindPocketFoldTarget(orderedHandItems);
+            if (nextTargetCore != null)
+            {
+                nextTargetEntry = FindEntryByCoreCard(nextTargetCore);
+            }
+        }
+
+        string? nextId = nextTargetEntry?.InstanceId;
+        bool switched = !string.Equals(prevId, nextId, StringComparison.Ordinal);
+
+        if (switched && !string.IsNullOrEmpty(prevId)
+            && _run.Cards.TryGetValue(prevId, out var prevEntry)
+            && prevEntry.CoreCard != null)
+        {
+            var prevSize = prevEntry.Size;
+            bool prevWasTiny = prevEntry.CoreCard.IsTiny;
+            ClearPocketFoldAuraFromCard(prevEntry, prevEntry.CoreCard);
+            if (prevEntry.Size != prevSize || prevEntry.CoreCard.IsTiny != prevWasTiny)
+            {
+                dirtyCardIds?.Add(prevEntry.InstanceId);
+                if (flagTailSyncOnTargetSwitch)
+                    _needsTailStateSyncThisCommand = true;
+            }
+        }
+
+        if (nextTargetEntry != null && nextTargetCore != null)
+        {
+            var oldSize = nextTargetEntry.Size;
+            bool hadTinyAttr = nextTargetEntry.Attributes.GetValueOrDefault(ECardAttributeType.Tiny, 0) > 0;
+            ApplyPocketFoldAuraToCard(nextTargetEntry, nextTargetCore);
+            if (nextTargetEntry.Size != oldSize || !hadTinyAttr || switched)
+            {
+                dirtyCardIds?.Add(nextTargetEntry.InstanceId);
+                if (flagTailSyncOnTargetSwitch && (nextTargetEntry.Size != oldSize || !hadTinyAttr))
+                    _needsTailStateSyncThisCommand = true;
+            }
+        }
+
+        _run.PocketFoldTinyTargetInstanceId = nextId;
+    }
+
     private void SyncGridNeighborSockets(
         BoardGrid grid,
         CardInstance placedCoreCard,
@@ -2653,10 +2734,31 @@ public sealed class RunEngine
         var preMoveSnapshot = SnapshotPlayerItemPlacements();
         var moved = new List<(RunState.CardEntry Entry, EContainerSocketId NewSocket, EInventorySection Section)>();
 
+        // #2689 折叠空间（hex_p_pocket_fold）：将当前正受折叠缩格的手牌拖入背包前先按原尺寸还原宽度校验背包空位；
+        // 若背包空位不足以容纳展开后的完整尺寸则拒单并恢复手牌折叠态，绝不产生越界/吞格。
+        bool temporarilyUnfoldedForStashMove = false;
+        if (fromSection == EInventorySection.Hand
+            && targetSection == EInventorySection.Stash
+            && string.Equals(_run.PocketFoldTinyTargetInstanceId, card.InstanceId, StringComparison.Ordinal)
+            && _run.ActiveHextechIds.Contains("hex_p_pocket_fold", StringComparer.OrdinalIgnoreCase))
+        {
+            ClearPocketFoldAuraFromCard(card, coreCard);
+            temporarilyUnfoldedForStashMove = true;
+        }
+
         if (!TryPlaceIntoSection(card, coreCard, targetSection, desiredSlot, moved, out bool usedDegradedFallback, targetSockets))
         {
+            if (temporarilyUnfoldedForStashMove)
+            {
+                ApplyPocketFoldAuraToCard(card, coreCard);
+            }
             LogBoardAudit("MoveCard", card.InstanceId, card.TemplateId.ToString(), fromLoc, $"{targetSection}:{desiredSlot}", "目标槽位空间不足，无法移动卡牌");
             return NotAllowed("目标槽位空间不足，无法移动该卡牌");
+        }
+        if (temporarilyUnfoldedForStashMove)
+        {
+            _run.PocketFoldTinyTargetInstanceId = null;
+            _needsTailStateSyncThisCommand = true;
         }
 
         var o = new Outcome { AppendStateSyncAtTail = usedDegradedFallback };
@@ -2861,7 +2963,7 @@ public sealed class RunEngine
     private static bool HasCardAppliedAuraModifiers(CardInstance ci)
         => ci.AuraAdd.Count > 0 || ci.AuraMult.Count > 0 || ci.AuraAdditiveMult.Count > 0
         || ci.AuraTags.Count > 0 || ci.AuraRemovedTags.Count > 0
-        || ci.EnchantmentAuraAdd.Count > 0 || ci.EnchantmentAuraMult.Count > 0 || ci.EnchantmentAuraAdditiveMult.Count > 0;
+        || ci.HasAnyEnchantmentAuraModifiers;
 
     private static bool IsAuraActiveOutOfCombat(string? worksIn, string? activeIn, bool inStash)
     {
@@ -4847,6 +4949,7 @@ public sealed class RunEngine
                 bool canUseLockedGhost = lockedGhost != null
                                       && IsGhostDayValidForRunDay((int)_run.Day, lockedGhost.Day, _run.CustomRules.SpecialModeId)
                                       && partitionCompatible
+                                      && IsLockedGhostCompliant(lockedGhost)
                                       && (_run.IsCustomRuleRun || (!lockedGhost.IsCustomRule && Storage.Persistence.IsSaneGhostForDay(Math.Max(1, lockedGhost.Day), lockedGhost.HealthMax)));
                 var ghostRng = tourneyAssignment != null
                     ? new Random(combatSeed)
@@ -4999,7 +5102,14 @@ public sealed class RunEngine
         // 原版客户端战后 ReplayState.OnEnter() 销毁战中卡后直接从 CombatSpawnSim.Cards 重建对手卡牌与悬停数值。
         // 必须在构造 oppEntries 前先行对 (p1Core, p2Core) 执行局外光环求值，确保敌方任务奖励光环（如丝绸围巾 Quest_1 +275 护盾）、
         // 自算光环（如广告牌 SellPrice*Custom_0 护盾、尖刺圆盾 Damage=Shield）及邻位技能加成准确写入 CombatSpawnSim.Cards！
-        // #77 彩·幻镜复刻：在战前光环与初始快照前生成迷你幻影，确保客户端可见且同步吃到全部战前光环
+        // #70 折叠空间（hex_p_pocket_fold）先于 #77 幻镜复刻与战前光环：
+        // 既让幻镜复刻感知被折叠腾出的空位，又保证战前 AuraEngine.RecalculateAuras 前后 P1/P2 均完整维持缩格，
+        // 彻底避免 CombatSpawnSim 下发未缩格 2 格卡而在战中第 0 帧误触 Tiny 动画换框。
+        bool p1HasPocketFold = _run.ActiveHextechIds.Contains("hex_p_pocket_fold", StringComparer.OrdinalIgnoreCase);
+        if (p1HasPocketFold)
+        {
+            SyncHextechPocketFoldOutOfCombat(dirtyCardIds: null, flagTailSyncOnTargetSwitch: false);
+        }
         CardInstance? p1MirrorPhantom = null;
         if (_run.ActiveHextechIds.Count > 0)
         {
@@ -5010,9 +5120,20 @@ public sealed class RunEngine
         if (p2SkillHexIds.Count > 0)
         {
             var p2HexSet = new HashSet<string>(p2SkillHexIds, StringComparer.OrdinalIgnoreCase);
+            if (p2HexSet.Contains("hex_p_pocket_fold"))
+            {
+                var p2Fold = HextechCombatEngine.FindPocketFoldTarget(p2Core);
+                if (p2Fold != null && !p2Fold.IsTiny)
+                    p2Fold.ApplyAuraAttribute("Tiny", "Add", 1.0);
+            }
             HextechCombatEngine.TrySpawnMirrorClonerPhantom(p2Core, p2HexSet);
         }
         AuraEngine.RecalculateAuras(p1Core, p2Core, RuleScope.OutOfCombat, (int)_run.Day, (int)_run.Hour, _repo);
+        if (p1HasPocketFold)
+        {
+            // 兜底保障：即便测试/极端路径仅注入 ActiveHextechIds 而未生成虚拟技能卡，仍保持 entry.Size 与 AuraAdd["Tiny"] 一致
+            SyncHextechPocketFoldOutOfCombat(dirtyCardIds: null, flagTailSyncOnTargetSwitch: false);
+        }
         var usedOppEntryIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var c in p2Core.Hand.Cards)
         {
@@ -5099,6 +5220,10 @@ public sealed class RunEngine
                 combatModeHook.OnCombatModifiersBuilt(combatModifiers, (int)_run.Day, isPvp);
                 combatModeHook.OnCombatStarting(p1Core, p2Core, ref sandstormEnabled);
                 AuraEngine.RecalculateAuras(p1Core, p2Core, RuleScope.OutOfCombat, (int)_run.Day, (int)_run.Hour, _repo);
+                if (p1HasPocketFold)
+                {
+                    SyncHextechPocketFoldOutOfCombat(dirtyCardIds: null, flagTailSyncOnTargetSwitch: false);
+                }
                 _run.SyncAllEntriesFromCoreCardsAndDiff(_repo.GameMode.StandardPrices, oppEntries, emitSyntheticRefreshEvent: false);
             }
             catch (Exception ex)
@@ -6054,6 +6179,7 @@ public sealed class RunEngine
             Wins = (int)srcRun.Victories,
             Losses = (int)srcRun.Defeats,
             FatesUsed = srcRun.FatesUsed,
+            MaxEnchantmentSlots = srcRun.GetMaxEnchantmentSlots(),
         };
         if (srcRun.ExclusionSetInitialized)
         {
@@ -6311,7 +6437,7 @@ public sealed class RunEngine
     }
 
     public int GetMaxEnchantmentSlots()
-        => HextechAugmentCatalog.ComputeMaxEnchantmentSlots(_run.CustomRules, _run.ActiveHextechIds);
+        => _run.GetMaxEnchantmentSlots();
 
     public RunMetadataOverrides? EnsureMetadataOverridesInitialized()
     {
@@ -6357,6 +6483,8 @@ public sealed class RunEngine
         {
             var templateSource = existing[rng.Next(existing.Count)];
             var clone = new CardInstance(templateSource.Template, templateSource.Tier, templateSource.Enchantment, $"allmini_reinf_{day}_{i}_{rng.Next(10000)}");
+            if (templateSource.ExtraEnchantments.Count > 0)
+                clone.SyncPermanentExtraEnchantments(templateSource.ExtraEnchantments);
             RunMetadataOverrides.ApplyAllMiniToCard(clone, policy);
             if (!monsterPlayer.Hand.TryAddAuto(clone))
                 break;
@@ -7333,7 +7461,7 @@ public sealed class RunEngine
         int goldBeforeSell = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
         int sell = _run.ResolveAuthoritativeSellPrice(card, _repo.GameMode.StandardPrices);
         if (_run.ActiveHextechIds.Contains("hex_p_obsidian_forging", StringComparer.OrdinalIgnoreCase) &&
-            coreCard.GetAllEnchantments().Count > 0)
+            coreCard.NonTinyEnchantmentCount > 0)
         {
             sell += 10;
         }
@@ -8048,9 +8176,10 @@ public sealed class RunEngine
 
         if (eligibleKeys is { Count: > 0 })
         {
-            var list = currentEnchantment.HasValue
-                ? eligibleKeys.Where(k => !k.Equals(currentEnchantment.Value.ToString(), StringComparison.OrdinalIgnoreCase)).ToList()
-                : eligibleKeys.ToList();
+            var list = eligibleKeys
+                .Where(k => (!currentEnchantment.HasValue || !k.Equals(currentEnchantment.Value.ToString(), StringComparison.OrdinalIgnoreCase))
+                            && (existingEnchantments == null || !existingEnchantments.Any(e => string.Equals(e, k, StringComparison.OrdinalIgnoreCase))))
+                .ToList();
             if (list.Count == 0)
             {
                 rejectReason = "该卡牌已拥有全部可用附魔，无法重复附魔";
@@ -9141,6 +9270,8 @@ public sealed class RunEngine
             {
                 realAuraCoveredIds = _run.EmitOutOfCombatAuraDiffs(auraSnapshots, events, dirtyCardIds: dirtyCardIds);
             }
+            // #2689 折叠空间（hex_p_pocket_fold）：局外光环 ClearAuras 重算后同步维持最右侧中型/大型手牌的 Tiny 缩格，避免闪回原尺寸
+            SyncHextechPocketFoldOutOfCombat(dirtyCardIds, flagTailSyncOnTargetSwitch: false);
             events.AddRange(_run.SyncAllEntriesFromCoreCardsAndDiff(
                 _repo.GameMode.StandardPrices,
                 dirtyCardIds: dirtyCardIds,
@@ -10292,6 +10423,11 @@ public sealed class RunEngine
                 _run.StashGrid.Remove(sc);
         }
 
+        // 2b. #2689 折叠空间（hex_p_pocket_fold）局外常驻缩格同步：
+        //     在网格不变量检查与重排前实时为盘面最右侧 1 件中型/大型物品挂载光环层 Tiny 压缩 1 格尺寸（严守 Layer 1 禁写 ExtraTags、禁缩原版 Small、不占附魔槽），
+        //     并在目标切换或移入背包时自动归还旧卡原尺寸且触发尾部 GameStateSync 强对齐客户端 3D 卡面尺寸与槽位。
+        SyncHextechPocketFoldOutOfCombat(dirtyCardIds, flagTailSyncOnTargetSwitch: true);
+
         // 3. 若任一网格违反不变量（重叠/越界/未解锁/宽度），按当前位置重排修复
         if (!_run.HandGrid.ValidateInvariants(out string handErr))
         {
@@ -10336,8 +10472,20 @@ public sealed class RunEngine
             }
             else
             {
-                LogBoardAudit(opName + ":GhostUnplaced", item.InstanceId, item.TemplateId.ToString(),
-                    $"{item.Section}:{item.Socket}", "Unplaced", "no free space in hand or stash");
+                // 任务 1 防护：手牌与背包均无可用空位且该玩家物品未能落入任何网格时，严禁保留 Socket==null 幽灵物品在 _run.Cards 中
+                // （原版客户端 BoardManager.SpawnCards 会把 LeftSocketId==null 的卡摆上上方 Opponent 选项架并显示买价），
+                // 直接按权威卖价折算金币并回收清除，触发尾部 GameStateSync 对齐客户端。
+                int autoSellGold = _run.ResolveAuthoritativeSellPrice(item, _repo.GameMode.StandardPrices);
+                if (autoSellGold > 0)
+                    _run.AddPlayerGold(autoSellGold);
+                _run.Cards.Remove(item.InstanceId);
+                dirtyCardIds?.Remove(item.InstanceId);
+                var disposeEv = new GameSimEventCardDisposed(item.InstanceId, ECardDisposalReason.Cleared);
+                emittedEvents.Add(disposeEv);
+                events?.Add(disposeEv);
+                _needsTailStateSyncThisCommand = true;
+                LogBoardAudit(opName + ":GhostUnplacedEvicted", item.InstanceId, item.TemplateId.ToString(),
+                    $"{item.Section}:{item.Socket}", $"AutoSold(+{autoSellGold}g)", "no free space in hand or stash");
             }
         }
 
@@ -11980,6 +12128,7 @@ public sealed class RunEngine
         bool ghostValid = _run.PendingPvpGhost != null
                        && IsGhostDayValidForRunDay(day, _run.PendingPvpGhost.Day, _run.CustomRules.SpecialModeId)
                        && ghostPartitionOk
+                       && IsLockedGhostCompliant(_run.PendingPvpGhost)
                        && (_run.IsCustomRuleRun || (!_run.PendingPvpGhost.IsCustomRule && Storage.Persistence.IsSaneGhostForDay(Math.Max(1, _run.PendingPvpGhost.Day), _run.PendingPvpGhost.HealthMax)));
         if (pinned == null && !ghostValid)
         {
@@ -12098,6 +12247,20 @@ public sealed class RunEngine
     /// V13.1 Hour 6 保底（根因 #7）：当幽灵镜像池异常、锁超时或为空时，本地构造符合当天合理血量/等级/卡槽的安全兜底对手镜像，
     /// 绝不中断 Hour 6 推进或令客户端拿不到 PvpOpponent。
     /// </summary>
+    /// <summary>
+    /// B122：复验已锁定的 PendingPvpGhost 是否符合当前 GameData.db 与客户端资产白名单合规性；
+    /// 防止历史存档或跨版本切换后残留含缺失立绘 / Temporary Art 占位卡的对手镜像进入战斗。
+    /// </summary>
+    private bool IsLockedGhostCompliant(PvpGhostPool.GhostBoard? ghost)
+    {
+        if (ghost == null) return false;
+        bool poolWlEnabled = _pool != null && _pool.WhitelistEnabled;
+        IReadOnlySet<string>? validIds = poolWlEnabled ? _pool!.ValidCardIds : null;
+        return _ghosts != null
+            ? _ghosts.IsGhostBoardCompliant(ghost, _repo, validIds, enforceWhitelist: poolWlEnabled || _ghosts.WhitelistEnabled)
+            : PvpGhostPool.IsGhostBoardCompliantStatic(ghost, _repo, validIds);
+    }
+
     private PvpGhostPool.GhostBoard BuildEmergencyFallbackGhost(int day, string ghostPartition, Random rng)
     {
         int clampedDay = Math.Max(1, day);
@@ -12107,7 +12270,10 @@ public sealed class RunEngine
         var items = new List<PvpGhostPool.GhostItem>();
         try
         {
-            var pool = _repo.GetSpawnableItemsForHero(hero).Where(c => c.CardSize != CardSize.Large).ToList();
+            IReadOnlySet<string>? validIds = (_pool != null && _pool.WhitelistEnabled) ? _pool.ValidCardIds : null;
+            var rawPool = _repo.GetSpawnableItemsForHero(hero).Where(c => c.CardSize != CardSize.Large).ToList();
+            var cleanPool = rawPool.Where(c => !PvpGhostPool.IsBlockedOrPlaceholderGhostItemTemplate(c, isExemptCustomOrSandbox: false, validCardIds: validIds)).ToList();
+            var pool = cleanPool.Count > 0 ? cleanPool : rawPool;
             int slot = 3;
             for (int i = 0; i < 3 && pool.Count > 0 && slot < 7; i++)
             {
@@ -12346,12 +12512,13 @@ public sealed class RunEngine
 
         if (rules.HasMutator(MutatorCatalog.AllEnchanted))
         {
+            int p2MaxSlots = Math.Max(1, p2Core.MaxEnchantmentSlots);
             foreach (var item in p2Core.Hand.Cards)
             {
                 if (!string.IsNullOrWhiteSpace(item.Enchantment)) continue;
                 string? pickEnch = ShopEngine.PickRandomLegalEnchantment(item.Template, aiRuleRng);
                 if (string.IsNullOrWhiteSpace(pickEnch)) continue;
-                item.ApplyEnchantment(pickEnch, DurationTarget.Permanent, preventOverride: false);
+                item.ApplyEnchantmentWithSlotLimit(pickEnch, DurationTarget.Permanent, preventOverride: false, maxSlots: p2MaxSlots);
                 mutated = true;
             }
         }
@@ -13232,6 +13399,31 @@ public sealed class RunEngine
             catch { }
         }
 
+        // 本地段位升降星结算：仅在标准/排位无作弊对局自然完成结算时触发（按 RunId 幂等，纯视觉 Mod 正常参与）
+        if (!isConceded && _accounts != null && !string.IsNullOrWhiteSpace(_run.AccountId))
+        {
+            try
+            {
+                bool hasGameplayMod = !string.IsNullOrEmpty(
+                    BazaarServer.Mods.ServerModHost.ComputeEffectiveModSetHash(_run.CustomRules.SelectedModIds, _modHost));
+                bool eligibleForLocalRank =
+                    !_run.IsSandboxRun
+                    && !_run.CustomRules.ShouldSkipCareerAndLeaderboard
+                    && !_run.CustomRules.ShouldSkipOfficialLeaderboard
+                    && _run.CustomRules.CanonicalPrimaryMode == ESpecialModeId.Standard
+                    && !hasGameplayMod;
+                if (eligibleForLocalRank)
+                {
+                    var acc = _accounts.FindByAccountId(_run.AccountId);
+                    if (acc != null)
+                    {
+                        _accounts.ApplyLocalRankForCompletedRun(acc, _run.RunId, wins);
+                    }
+                }
+            }
+            catch { }
+        }
+
         return new CompleteRunResult
         {
             XpEarned = passXp,
@@ -13322,25 +13514,41 @@ public sealed class RunEngine
         if (acc != null)
         {
             string heroKey = hero == EHero.Common ? "Vanessa" : hero.ToString();
-            acc.HeroLoadouts.TryGetValue(heroKey, out var heroLoadout);
-            heroLoadout ??= acc.HeroLoadouts.Values.FirstOrDefault();
+            bool hasExactHeroLoadout = acc.HeroLoadouts.TryGetValue(heroKey, out var heroLoadout) && heroLoadout != null;
+            var sharedLoadout = hasExactHeroLoadout ? heroLoadout : acc.HeroLoadouts.Values.FirstOrDefault();
 
-            var cardSkins = heroLoadout?.CardSkinIds is { Count: > 0 }
-                ? new List<string>(heroLoadout.CardSkinIds)
-                : acc.OpenedCardSkinIds.Take(12).ToList();
+            var foilPrefs = _accounts != null
+                ? _accounts.GetFoilSkinPreferences(acc)
+                : new AccountStore.FoilSkinPreferencesSnapshot(acc.UnlockAllFoilCardSkins, acc.AutoEquipAllFoilSkins);
+            List<string> cardSkins;
+            if (foilPrefs.UnlockAllFoilCardSkins && foilPrefs.AutoEquipAllFoilSkins && _accounts != null)
+            {
+                cardSkins = TempoNetEndpoints
+                    .ResolveEffectiveHeroCardSkinIds(acc, _accounts, sharedLoadout?.CardSkinIds, _repo)
+                    .ToList();
+            }
+            else
+            {
+                cardSkins = sharedLoadout?.CardSkinIds is { Count: > 0 }
+                    ? new List<string>(sharedLoadout.CardSkinIds)
+                    : acc.OpenedCardSkinIds.Take(12).ToList();
+            }
 
-            string? safeHeroSkinId = SanitizeEquippableHeroSkinId(heroLoadout?.HeroSkinId);
+            // 仅在当前英雄存在专属 Loadout 时才继承 HeroSkinId，严禁跨英雄回退时把其他英雄的皮肤错套给当前对手
+            string? safeHeroSkinId = hasExactHeroLoadout
+                ? SanitizeEquippableHeroSkinId(heroLoadout?.HeroSkinId)
+                : null;
 
             loadout = new BazaarGameShared.TempoNet.Models.BazaarCollectionLoadout
             {
                 accountId = accountId,
-                boardId = NullIfEmpty(heroLoadout?.BoardId),
-                carpetId = NullIfEmpty(heroLoadout?.CarpetId),
-                cardBackId = NullIfEmpty(heroLoadout?.CardBackId),
-                toyId = NullIfEmpty(heroLoadout?.ToyId),
-                stashId = NullIfEmpty(heroLoadout?.StashId),
-                bankId = NullIfEmpty(heroLoadout?.BankId),
-                albumId = NullIfEmpty(heroLoadout?.AlbumId),
+                boardId = SanitizeLoadoutSlotIdOrNull(sharedLoadout?.BoardId),
+                carpetId = SanitizeLoadoutSlotIdOrNull(sharedLoadout?.CarpetId),
+                cardBackId = SanitizeLoadoutSlotIdOrNull(sharedLoadout?.CardBackId),
+                toyId = SanitizeLoadoutSlotIdOrNull(sharedLoadout?.ToyId),
+                stashId = SanitizeLoadoutSlotIdOrNull(sharedLoadout?.StashId),
+                bankId = SanitizeLoadoutSlotIdOrNull(sharedLoadout?.BankId),
+                albumId = SanitizeLoadoutSlotIdOrNull(sharedLoadout?.AlbumId),
                 heroSkinIds = safeHeroSkinId != null
                     ? [safeHeroSkinId]
                     : null,
@@ -13362,16 +13570,14 @@ public sealed class RunEngine
         else
         {
             string safeAccId = string.IsNullOrWhiteSpace(accountId) ? $"ghost_{hero}_d{_run.Day}_{Guid.NewGuid():N}" : accountId;
+            // 无账号幽灵使用官方纯净空串默认，严禁写入 default_board_* / default_carpet_* / default_cardback_bazaar 等非法伪串或伪造收藏条目
             loadout = new BazaarGameShared.TempoNet.Models.BazaarCollectionLoadout
             {
                 accountId = safeAccId,
-                boardId = $"default_board_{hero.ToString().ToLowerInvariant()}",
-                carpetId = $"default_carpet_{hero.ToString().ToLowerInvariant()}",
-                cardBackId = "default_cardback_bazaar",
+                boardId = string.Empty,
+                carpetId = string.Empty,
+                cardBackId = string.Empty,
             };
-            AddCollectionEntryIfValid(collection, loadout.boardId);
-            AddCollectionEntryIfValid(collection, loadout.carpetId);
-            AddCollectionEntryIfValid(collection, loadout.cardBackId);
         }
 
         return new SimPvpOpponent(
@@ -13435,7 +13641,24 @@ public sealed class RunEngine
     public static string? SanitizeEquippableHeroSkinId(string? rawSkinId)
     {
         string? trimmed = NullIfEmpty(rawSkinId);
-        if (trimmed == null || IsNonEquippableHeroSkinId(trimmed))
+        if (trimmed == null || IsNonEquippableHeroSkinId(trimmed) || IsLegacyDefaultPseudoLoadoutId(trimmed))
+            return null;
+        return trimmed;
+    }
+
+    /// <summary>识别历史版本服务端写入的非 GUID 伪默认槽位串（如 default_cardback_bazaar / default_board_* / default_carpet_*）。</summary>
+    public static bool IsLegacyDefaultPseudoLoadoutId(string? rawId)
+    {
+        if (string.IsNullOrWhiteSpace(rawId)) return false;
+        string trimmed = rawId.Trim();
+        return trimmed.StartsWith("default_", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("default", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? SanitizeLoadoutSlotIdOrNull(string? rawId)
+    {
+        string? trimmed = NullIfEmpty(rawId);
+        if (trimmed == null || IsLegacyDefaultPseudoLoadoutId(trimmed))
             return null;
         return trimmed;
     }
@@ -13444,24 +13667,17 @@ public sealed class RunEngine
     {
         if (string.IsNullOrWhiteSpace(rawItemId)) return;
         if (IsNonEquippableHeroSkinId(rawItemId)) return;
-        Guid itemGuid = Guid.TryParse(rawItemId, out var parsed)
-            ? parsed
-            : CreateDeterministicGuid("col:" + rawItemId);
-        if (list.Any(x => x.ItemId == itemGuid)) return;
+        string trimmed = rawItemId.Trim();
+        if (!Guid.TryParse(trimmed, out var itemGuid) || itemGuid == Guid.Empty)
+            return;
+        if (list.Any(x => x.ItemId == itemGuid || x.Id == itemGuid)) return;
+        // 统一令 Id = ItemId = itemGuid，确保原版 Data.UpdateOpponentCollectibles() 按 x.Id == loadoutId 100% 命中全槽位
         list.Add(new CollectionItemInstanceResponse
         {
-            Id = CreateDeterministicGuid("inst:" + rawItemId),
+            Id = itemGuid,
             ItemId = itemGuid,
             MintNumber = 1,
         });
-    }
-
-    private static Guid CreateDeterministicGuid(string seed)
-    {
-        byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(seed));
-        byte[] bytes = new byte[16];
-        Array.Copy(hash, bytes, 16);
-        return new Guid(bytes);
     }
 
     private Guid ResolveRunAccountGuid()

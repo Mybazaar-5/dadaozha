@@ -5,9 +5,9 @@ using BazaarHub.Services;
 namespace BazaarHub.UI;
 
 /// <summary>
-/// 页面 1：「快速启动与选服」（核心启动台）。
+/// 页面 1：「启动与换服」（双端 100% 同构 4 栏第 1 栏核心启动台）。
 /// 采用 Hero 启动主卡 + 4 节点实时测速卡 + 双列环境与身份配置卡结构，
-/// 100% 保留原有游戏定位、选服、防撞号昵称、单机托管启停与增量同步启动能力。
+/// 100% 保留原有游戏定位、选服、防撞号昵称、单机托管启停与启动前同步能力。
 /// </summary>
 public sealed class QuickLaunchPage : UserControl
 {
@@ -39,6 +39,12 @@ public sealed class QuickLaunchPage : UserControl
     private readonly GoldToggleChip _chkBypassSteam;
     private readonly GoldToggleChip _chkUnlockAll;
 
+    private readonly StatusPill _pillSaveBadge;
+    private readonly Label _lblSaveDirPath;
+    private readonly GoldButton _btnExportSave;
+    private readonly GoldButton _btnImportSave;
+    private readonly GoldButton _btnCleanResiduals;
+
     private readonly Dictionary<ServerMode, ServerProbeResult> _latestProbes = new();
     private ServerMode _selectedMode;
     private bool _standaloneRunning;
@@ -55,6 +61,11 @@ public sealed class QuickLaunchPage : UserControl
     public event Action? LaunchRequested;
     public event Action? OpenWorkshopRequested;
     public event Action? ToggleLocalServerRequested;
+    public event Action? ExportSaveBackupRequested;
+    public event Action? ImportSaveBackupRequested;
+    public event Action? OpenSaveDirRequested;
+    public event Action? CleanResidualsRequested;
+    public event Action? ShowUpdateGuideRequested;
 
     public QuickLaunchPage()
     {
@@ -158,7 +169,7 @@ public sealed class QuickLaunchPage : UserControl
 
         _lblActionStatus = new Label
         {
-            Text = "选择节点与昵称后点击右侧主按钮，自动完成增量同步并进入游戏。",
+            Text = "选择节点与昵称后点击右侧主按钮；单机存档独立保存于用户目录，更换新版解压包不丢档。",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             Dock = DockStyle.Fill,
@@ -192,7 +203,7 @@ public sealed class QuickLaunchPage : UserControl
 
         _btnLaunch = new GoldButton
         {
-            Text = "同步更新并启动游戏",
+            Text = "同步插件并启动游戏",
             Variant = GoldButtonVariant.PrimaryGold,
             Font = HubTheme.FontLargeAction,
             Icon = HubIconKind.Play,
@@ -686,7 +697,7 @@ public sealed class QuickLaunchPage : UserControl
         optsGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         optsGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
 
-        _chkAutoSync = new GoldToggleChip { Text = "启动前自动增量同步", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 5, 4) };
+        _chkAutoSync = new GoldToggleChip { Text = "启动前同步插件与 Mod", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 5, 4) };
         _chkAcceptServerMods = new GoldToggleChip { Text = "允许接收服务器 Mod", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(5, 2, 0, 4) };
         _chkBypassSteam = new GoldToggleChip { Text = "脱离 Steam 启动依赖", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(0, 4, 5, 2) };
         _chkBypassSteam.CheckedChanged += (_, _) =>
@@ -709,6 +720,139 @@ public sealed class QuickLaunchPage : UserControl
         bottomSplit.Controls.Add(gameCard, 0, 0);
         bottomSplit.Controls.Add(playerCard, 1, 0);
         root.Controls.Add(bottomSplit);
+
+        // ── 4. 独立保档、跨端存档备份与更新维护卡 ──────────────────────
+        var saveCard = new GoldCardPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 132,
+            Margin = new Padding(0, 14, 0, 0),
+            Padding = new Padding(18, 12, 18, 12)
+        };
+
+        var saveLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+        saveLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var saveHeaderRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+        saveHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        saveHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        saveHeaderRow.Controls.Add(new Label
+        {
+            Text = "独立保档 · 跨端存档备份与更新维护（PC 更新不丢档 · PC ↔ 安卓互通）",
+            Font = HubTheme.FontSectionTitle,
+            ForeColor = HubTheme.TextPrimary,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        }, 0, 0);
+
+        _pillSaveBadge = new StatusPill { Height = 24, Margin = new Padding(8, 2, 0, 0) };
+        _pillSaveBadge.SetState(PillTone.Green, "独立存档目录 · 换新包不丢档", showDot: false, icon: HubIconKind.Shield);
+        saveHeaderRow.Controls.Add(_pillSaveBadge, 1, 0);
+        saveLayout.Controls.Add(saveHeaderRow, 0, 0);
+
+        _lblSaveDirPath = new Label
+        {
+            Text = "单机存档目录：正在定位...（PC 升级请手动下载新版压缩包解压到新目录并删掉旧文件夹，存档独立保存不会丢失）",
+            Font = HubTheme.FontSmall,
+            ForeColor = HubTheme.TextSecondary,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+            Margin = new Padding(0, 2, 0, 4)
+        };
+        saveLayout.Controls.Add(_lblSaveDirPath, 0, 1);
+
+        var saveBtnRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 5,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+
+        _btnExportSave = new GoldButton
+        {
+            Text = "导出存档",
+            Variant = GoldButtonVariant.PrimaryGold,
+            Icon = HubIconKind.Download,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 2, 6, 2)
+        };
+        _btnExportSave.Click += (_, _) => ExportSaveBackupRequested?.Invoke();
+
+        _btnImportSave = new GoldButton
+        {
+            Text = "导入存档",
+            Variant = GoldButtonVariant.OutlineGold,
+            Icon = HubIconKind.Upload,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(3, 2, 6, 2)
+        };
+        _btnImportSave.Click += (_, _) => ImportSaveBackupRequested?.Invoke();
+
+        var btnOpenSaveDir = new GoldButton
+        {
+            Text = "打开存档目录",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Folder,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(3, 2, 6, 2)
+        };
+        btnOpenSaveDir.Click += (_, _) => OpenSaveDirRequested?.Invoke();
+
+        _btnCleanResiduals = new GoldButton
+        {
+            Text = "清理更新残留",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Refresh,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(3, 2, 6, 2)
+        };
+        _btnCleanResiduals.Click += (_, _) => CleanResidualsRequested?.Invoke();
+
+        var btnUpdateGuide = new GoldButton
+        {
+            Text = "PC 更新与保档说明",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Warning,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(3, 2, 0, 2)
+        };
+        btnUpdateGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
+
+        saveBtnRow.Controls.Add(_btnExportSave, 0, 0);
+        saveBtnRow.Controls.Add(_btnImportSave, 1, 0);
+        saveBtnRow.Controls.Add(btnOpenSaveDir, 2, 0);
+        saveBtnRow.Controls.Add(_btnCleanResiduals, 3, 0);
+        saveBtnRow.Controls.Add(btnUpdateGuide, 4, 0);
+        saveLayout.Controls.Add(saveBtnRow, 0, 2);
+
+        saveCard.Controls.Add(saveLayout);
+        root.Controls.Add(saveCard);
 
         scroll.Controls.Add(root);
         Controls.Add(scroll);
@@ -902,12 +1046,12 @@ public sealed class QuickLaunchPage : UserControl
                 _preset.PresetRemoteName,
                 HubIconKind.ServerCloud,
                 $"准备进入大盗扎 · {_preset.PresetRemoteName}",
-                "同步更新并启动游戏"),
+                "同步插件并启动游戏"),
             ServerMode.CustomServer => (
                 "自定义服务器",
                 HubIconKind.ServerCustom,
                 "准备连接自定义自建服务器",
-                "同步更新并启动游戏"),
+                "同步插件并启动游戏"),
             ServerMode.PureOfficial => (
                 "纯净官方原版",
                 HubIconKind.Official,
@@ -934,7 +1078,7 @@ public sealed class QuickLaunchPage : UserControl
         }
         else if (_lblActionStatus.Text.Contains("已自动停用全部自建服插件", StringComparison.Ordinal))
         {
-            _lblActionStatus.Text = "选择节点与昵称后点击右侧主按钮，自动完成增量同步并进入游戏。";
+            _lblActionStatus.Text = "选择节点与昵称后点击右侧主按钮；单机存档独立保存于用户目录，更换新版解压包不丢档。";
         }
 
         RefreshHeroNetPill();
@@ -1023,6 +1167,24 @@ public sealed class QuickLaunchPage : UserControl
         _btnLaunch.Enabled = !busy;
         _lblActionStatus.Text = statusText;
         _progressBar.Value = progressPercent;
+    }
+
+    public void SetSaveDirectoryPath(string stateDir, bool hasExistingDb)
+    {
+        string safeDir = string.IsNullOrWhiteSpace(stateDir) ? "（等待定位）" : stateDir;
+        _lblSaveDirPath.Text = $"独立存档目录：{safeDir}（与程序解压目录完全分离；升级时下载新版解压到新目录并删掉旧文件夹即可）";
+        _pillSaveBadge.SetState(
+            hasExistingDb ? PillTone.Green : PillTone.Blue,
+            hasExistingDb ? "已检测到独立存档" : "独立保档已就绪",
+            showDot: false,
+            icon: HubIconKind.Shield);
+    }
+
+    public void SetSaveBackupBusy(bool busy)
+    {
+        _btnExportSave.Enabled = !busy;
+        _btnImportSave.Enabled = !busy;
+        _btnCleanResiduals.Enabled = !busy;
     }
 
     private void RefreshHeroNetPill()

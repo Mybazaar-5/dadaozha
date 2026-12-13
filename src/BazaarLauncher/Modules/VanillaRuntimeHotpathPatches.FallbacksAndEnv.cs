@@ -7,8 +7,12 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using BazaarGameClient.Domain.Models.Cards;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
+using BazaarGameShared.TempoNet.Models;
+using BazaarGameShared.TempoNet.Responses;
+using BazaarLauncher.Core;
 using Coffee.UISoftMask;
 using FMOD.Studio;
 using FMODUnity;
@@ -48,8 +52,12 @@ public static partial class VanillaRuntimeHotpathPatches
     private static AccessTools.FieldRef<ItemVisualsController, Camera> s_visMainCamField;
     private static AccessTools.FieldRef<ItemVisualsController, bool> s_visBackVisibleField;
     private static AccessTools.FieldRef<ItemVisualsController, GameObject> s_visCurrentBackField;
+    private static AccessTools.FieldRef<ItemVisualsController, GameObject> s_visCurrentFrameField;
+    private static AccessTools.FieldRef<ItemVisualsController, Renderer> s_visIllustrationRendererField;
+    private static AccessTools.FieldRef<ItemVisualsController, CardBackAssetDataSO> s_visCurrentCardBackAssetField;
     private static readonly Dictionary<int, int> s_visEvaluatedCamByInst = new(64);
     private static readonly Dictionary<int, int> s_visCardBackGenByInst = new(64);
+    private static readonly Dictionary<int, CardBackAssetDataSO> s_visExpectedCardBackByInst = new(64);
     private static int s_visCamCheckFrame = -1;
     private static Camera s_visFrameCam;
     private static int s_visFrameCamId;
@@ -135,6 +143,9 @@ public static partial class VanillaRuntimeHotpathPatches
     private static AccessTools.FieldRef<BoardManager, TournamentGameplayStateMachineController> s_bmTournamentSmField;
     private static readonly HashSet<int> s_bmTournamentCheckedFallback = new();
 
+    // ── 1f. VersionShow 左下角版本号水印与安卓端 1:1 统一 ─────────────────────────
+    private static AccessTools.FieldRef<VersionShow, TMPro.TextMeshProUGUI> s_versionShowLabelField;
+
     private static void InstallFallbacksAndEnvPatches()
     {
         // 1. 关闭 CrashReportHandler 异常捕获（消除吞掉异常时触发全量托管栈/内存转储）
@@ -151,6 +162,15 @@ public static partial class VanillaRuntimeHotpathPatches
                 prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(PerfFrameCapDecrementFpsPrefix)),
                 label: "Env.PerformanceFrameCappingScaler.DecrementFPS");
         }
+
+        // 2b. 统一 PC 端左下角版本水印为与安卓端一致的 `Version: <PluginVersion>`（仅改 UI 文本，绝不改 Application.version）
+        s_versionShowLabelField ??= TryBindFieldRef<VersionShow, TMPro.TextMeshProUGUI>("versionLabel");
+        PatchMethodSafe(
+            AccessTools.Method(typeof(VersionShow), "BuildVersionLabel", Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VersionShowBuildLabelPostfix)),
+            priority: Priority.Last,
+            label: "Env.VersionShow.BuildVersionLabel");
+        TryRunModule("VersionShow.RefreshInitial", RefreshActiveVersionShowLabels);
 
         // 3. SFXPlayer.IsEventInLoadedBank 缺失 GUID 负缓存 + Bank 加载自动失效
         PatchMethodSafe(
@@ -264,6 +284,7 @@ public static partial class VanillaRuntimeHotpathPatches
         s_bmTournamentCheckedFallback.Clear();
         s_visEvaluatedCamByInst.Clear();
         s_visCardBackGenByInst.Clear();
+        s_visExpectedCardBackByInst.Clear();
         s_visCamCheckFrame = -1;
         s_visFrameCam = null;
         s_visFrameCamId = 0;
@@ -279,7 +300,37 @@ public static partial class VanillaRuntimeHotpathPatches
 
     // ── PC 降帧缩放器拦截 ──────────────────────────────────────────────────────────
 
-    private static bool PerfFrameCapDecrementFpsPrefix() => false;
+    private static bool PerfFrameCapDecrementFpsPrefix()
+        => !(BazaarLauncherPlugin.FrameRatePriority?.Value ?? true);
+
+    // ── PC 左下角版本号水印统一（对齐安卓 Version: 16.7，保留第三方 | 后缀）──────
+
+    private static void VersionShowBuildLabelPostfix(VersionShow __instance)
+    {
+        ApplyUnifiedVersionWatermark(__instance);
+    }
+
+    private static void RefreshActiveVersionShowLabels()
+    {
+        var shows = UnityEngine.Object.FindObjectsByType<VersionShow>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+        if (shows == null || shows.Length == 0) return;
+        for (int i = 0; i < shows.Length; i++)
+            ApplyUnifiedVersionWatermark(shows[i]);
+    }
+
+    private static void ApplyUnifiedVersionWatermark(VersionShow show)
+    {
+        if (show == null || s_versionShowLabelField == null) return;
+        try
+        {
+            var label = s_versionShowLabelField(show);
+            if (label == null) return;
+            label.text = ClientLifecycleDecisionMath.FormatUnifiedPcVersionWatermark(
+                label.text,
+                BazaarLauncherPlugin.PluginVersion);
+        }
+        catch { }
+    }
 
     // ── SFXPlayer 缺失事件负缓存实现 ───────────────────────────────────────────────
 
@@ -955,6 +1006,24 @@ public static partial class VanillaRuntimeHotpathPatches
         s_visMainCamField = TryBindFieldRef<ItemVisualsController, Camera>("currentMainCamera");
         s_visBackVisibleField = TryBindFieldRef<ItemVisualsController, bool>("_backVisible");
         s_visCurrentBackField = TryBindFieldRef<ItemVisualsController, GameObject>("currentBack");
+        s_visCurrentFrameField = TryBindFieldRef<ItemVisualsController, GameObject>("currentFrame");
+        s_visIllustrationRendererField = TryBindFieldRef<ItemVisualsController, Renderer>("cardIllustrationRenderer");
+        s_visCurrentCardBackAssetField = TryBindFieldRef<ItemVisualsController, CardBackAssetDataSO>("currentCardBackAsset");
+
+        // Wave 2 卡背与全 Loadout 槽位统一收口：
+        // 1) 修复原版 ItemController.Setup(Card) 在 PVPCombatState/ReplayState 不分 Owner 盲传敌方 Loadout 的缺陷；
+        //    声明 Priority.High 严格排在 CustomContentVisualModule(Priority.Normal) 之前，零冲突共享钩子。
+        PatchMethodSafe(
+            AccessTools.Method(typeof(ItemVisualsController), nameof(ItemVisualsController.Setup), new[] { typeof(Card), typeof(BazaarCollectionLoadout) }),
+            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsSetupCardOwnerLoadoutPrefix)),
+            priority: Priority.High,
+            label: "Fix.ItemVisualsController.Setup(Card).OwnerLoadoutRouting");
+
+        // 2) 修复原版 Data.UpdateOpponentCollectibles() 漏同步 carpetId（及 toyId/albumId）与旧版 Id!=ItemId 错配导致敌方藏品全退回默认。
+        PatchMethodSafe(
+            AccessTools.Method(typeof(Data), nameof(Data.UpdateOpponentCollectibles), Type.EmptyTypes),
+            postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(DataUpdateOpponentCollectiblesPostfix)),
+            label: "Fix.Data.UpdateOpponentCollectibles.AllLoadoutSlots");
 
         if (s_visFrameAnchorField == null || s_visMainCamField == null || s_visBackVisibleField == null || s_visCurrentBackField == null)
         {
@@ -966,8 +1035,9 @@ public static partial class VanillaRuntimeHotpathPatches
             prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsUpdateFastPrefix)),
             label: "Render.ItemVisualsController.Update.HasChangedShortCircuit");
 
-        // 修复 B002：挂钩 SetCardback 与 Setup(Material) 完成回调，第一时间按相机朝向同步 currentBack.SetActive(!facingCamera)，
-        // 彻底根除异步实例化 currentBack 晚于首帧 Update 或对象池复用相同卡背时“卡背永久盖住卡面正面（买包/切包才恢复）”的视觉串图缺陷。
+        // 修复 B002 + Wave 2 卡背层同步/非 Poolable 孤儿清理/并发代际守卫：
+        // 挂钩 SetCardback 与 Setup(Material) 完成回调，第一时间按相机朝向同步 currentBack.SetActive(!facingCamera) 与渲染 Layer，
+        // 并对 17/48 套无 Poolable 组件的官方卡背执行旧节点脱离销毁，彻底根除孤儿堆积与异步竞态串图。
         PatchMethodSafe(
             AccessTools.Method(typeof(ItemVisualsController), nameof(ItemVisualsController.SetCardback), new[] { typeof(CardBackAssetDataSO) }),
             prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsSetCardbackPrefix)),
@@ -991,6 +1061,159 @@ public static partial class VanillaRuntimeHotpathPatches
             AccessTools.Method(typeof(ItemVisualsController), "OnDestroy", Type.EmptyTypes),
             postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ItemVisualsOnDestroyCleanupPostfix)),
             label: "Render.ItemVisualsController.OnDestroy.ResetFacingCache");
+    }
+
+    private static void ItemVisualsSetupCardOwnerLoadoutPrefix(Card card, ref BazaarCollectionLoadout loadout)
+    {
+        try
+        {
+            if (card == null) return;
+            var run = Data.Run;
+            bool isPlayerOwned = run?.Player != null && ReferenceEquals(card.Owner, run.Player);
+            bool isOpponentOwned = run?.Opponent != null && ReferenceEquals(card.Owner, run.Opponent);
+            var pvpOppLoadout = Data.SimPvpOpponent?.PlayerLoadout;
+            bool useOpponentLoadout = ClientLifecycleDecisionMath.ShouldUseOpponentCardBackLoadout(
+                isPlayerOwned,
+                isOpponentOwned,
+                pvpOppLoadout != null);
+            loadout = useOpponentLoadout ? pvpOppLoadout : null;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ItemVisualsSetupCardOwnerLoadoutPrefix), ex);
+        }
+    }
+
+    private static void DataUpdateOpponentCollectiblesPostfix()
+    {
+        try
+        {
+            var opp = Data.SimPvpOpponent;
+            var loadout = opp?.PlayerLoadout;
+            if (loadout == null) return;
+
+            var collectibles = opp.PlayerCollection;
+            if (collectibles == null)
+            {
+                // 补齐原版 Data.UpdateOpponentCollectibles 在 PlayerCollection==null 时漏清空的 3 个槽位
+                loadout.carpetId = string.Empty;
+                loadout.toyId = string.Empty;
+                loadout.albumId = string.Empty;
+                return;
+            }
+
+            var pairs = new List<(string InstanceId, string ItemId)>(collectibles.Count);
+            for (int i = 0; i < collectibles.Count; i++)
+            {
+                var entry = collectibles[i];
+                if (entry == null) continue;
+                pairs.Add((entry.Id.ToString("N"), entry.ItemId.ToString("N")));
+            }
+
+            var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var existing = CollectionManager._opponentCollectibles;
+            if (existing != null)
+            {
+                foreach (var kv in existing)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+                    {
+                        merged[kv.Key] = kv.Value;
+                    }
+                }
+            }
+
+            string ReconcileSlot(string rawSlotId)
+            {
+                if (string.IsNullOrWhiteSpace(rawSlotId)) return string.Empty;
+                string resolved = ClientLifecycleDecisionMath.ResolveOpponentCollectibleAddressableId(rawSlotId, pairs);
+                if (string.IsNullOrEmpty(resolved))
+                {
+                    // 清洗历史非法非 GUID 伪串（如 "default_cardback_bazaar" / "default_board_*" / "default_carpet_*"）
+                    return string.Empty;
+                }
+                merged[rawSlotId] = resolved;
+                string normKey = ClientLifecycleDecisionMath.TryNormalizeStrictCollectibleGuid(rawSlotId);
+                if (!string.IsNullOrEmpty(normKey))
+                {
+                    merged[normKey] = resolved;
+                }
+                return normKey.Length > 0 ? normKey : rawSlotId;
+            }
+
+            loadout.boardId = ReconcileSlot(loadout.boardId);
+            loadout.carpetId = ReconcileSlot(loadout.carpetId);
+            loadout.cardBackId = ReconcileSlot(loadout.cardBackId);
+            loadout.stashId = ReconcileSlot(loadout.stashId);
+            loadout.bankId = ReconcileSlot(loadout.bankId);
+            loadout.toyId = ReconcileSlot(loadout.toyId);
+            loadout.albumId = ReconcileSlot(loadout.albumId);
+
+            if (loadout.heroSkinIds != null)
+            {
+                for (int i = 0; i < loadout.heroSkinIds.Length; i++)
+                {
+                    loadout.heroSkinIds[i] = ReconcileSlot(loadout.heroSkinIds[i]);
+                }
+            }
+            if (loadout.cardSkinIds != null)
+            {
+                for (int i = 0; i < loadout.cardSkinIds.Length; i++)
+                {
+                    loadout.cardSkinIds[i] = ReconcileSlot(loadout.cardSkinIds[i]);
+                }
+            }
+
+            CollectionManager.RegisterOpponentCollectibles(merged);
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(DataUpdateOpponentCollectiblesPostfix), ex);
+        }
+    }
+
+    private static void SetGameObjectLayerRecursive(GameObject root, int targetLayer)
+    {
+        if (root == null || targetLayer < 0 || targetLayer > 31) return;
+        root.layer = targetLayer;
+        Transform tr = root.transform;
+        int childCount = tr.childCount;
+        for (int i = 0; i < childCount; i++)
+        {
+            Transform child = tr.GetChild(i);
+            if (child != null)
+            {
+                SetGameObjectLayerRecursive(child.gameObject, targetLayer);
+            }
+        }
+    }
+
+    private static void SweepOrphanedCardBackChildren(ItemVisualsController ivc)
+    {
+        if (ivc == null || s_visFrameAnchorField == null) return;
+        Transform anchor = s_visFrameAnchorField(ivc);
+        if (anchor == null) return;
+        GameObject curBack = s_visCurrentBackField != null ? s_visCurrentBackField(ivc) : null;
+        GameObject curFrame = s_visCurrentFrameField != null ? s_visCurrentFrameField(ivc) : null;
+        for (int i = anchor.childCount - 1; i >= 0; i--)
+        {
+            Transform child = anchor.GetChild(i);
+            if (child == null) continue;
+            GameObject cgo = child.gameObject;
+            if (ReferenceEquals(cgo, curBack) || ReferenceEquals(cgo, curFrame)) continue;
+            string cname = cgo.name;
+            if (string.IsNullOrEmpty(cname) || !cname.StartsWith("CardBack_", StringComparison.OrdinalIgnoreCase)) continue;
+            if (cgo.GetComponent<Poolable>() != null)
+            {
+                cgo.PoolObject();
+            }
+            else
+            {
+                cgo.SetActive(false);
+                child.SetParent(null, false);
+                UnityEngine.Object.Destroy(cgo);
+            }
+        }
     }
 
     private static void RefreshVisualsCameraStateForFrame()
@@ -1107,6 +1330,16 @@ public static partial class VanillaRuntimeHotpathPatches
             if (currentBack == null) return;
 
             Transform anchor = s_visFrameAnchorField(ivc);
+            // Wave 2：补齐原版 SetCardback 缺失的 Layer 递归同步（对齐 SetCardTierAsset L132-133，防 48 套 Layer=0 卡背与 UI/AboveBoard 相机脱节）
+            Renderer artRenderer = s_visIllustrationRendererField != null ? s_visIllustrationRendererField(ivc) : null;
+            int targetLayer = artRenderer != null
+                ? artRenderer.gameObject.layer
+                : (anchor != null ? anchor.gameObject.layer : ObjectLayers.uiLayer);
+            if (currentBack.layer != targetLayer)
+            {
+                SetGameObjectLayerRecursive(currentBack, targetLayer);
+            }
+
             Camera cam = GetCachedMainCamera() ?? (s_visMainCamField != null ? s_visMainCamField(ivc) : null);
             if (anchor == null || cam == null)
             {
@@ -1148,26 +1381,74 @@ public static partial class VanillaRuntimeHotpathPatches
         return next;
     }
 
-    private static void ItemVisualsSetCardbackPrefix(ItemVisualsController __instance, out int __state)
+    private struct SetCardbackHookState
     {
-        __state = 0;
-        if (__instance == null) return;
-        s_visEvaluatedCamByInst.Remove(__instance.GetInstanceID());
-        __state = NextItemVisualsCardBackGen(__instance);
+        public int Gen;
+        public CardBackAssetDataSO RequestedAsset;
     }
 
-    private static void ItemVisualsSetCardbackPostfix(ItemVisualsController __instance, int __state, ref Task __result)
+    private static void ItemVisualsSetCardbackPrefix(
+        ItemVisualsController __instance,
+        CardBackAssetDataSO cardBackAsset,
+        out SetCardbackHookState __state)
+    {
+        __state = default;
+        if (__instance == null) return;
+        int instId = __instance.GetInstanceID();
+        s_visEvaluatedCamByInst.Remove(instId);
+        int gen = NextItemVisualsCardBackGen(__instance);
+        __state = new SetCardbackHookState { Gen = gen, RequestedAsset = cardBackAsset };
+
+        if (s_visExpectedCardBackByInst.Count > 512)
+        {
+            s_visExpectedCardBackByInst.Clear();
+        }
+        s_visExpectedCardBackByInst[instId] = cardBackAsset;
+
+        // 48 套官方卡背中 17 套无 Poolable 组件（含 CardBack_Tinyfication / CardBack_StelleKite）：
+        // 替换不同卡背前若旧 currentBack 无 Poolable，原版 PoolObject() 会空转将其永久遗留在 cardFrameAnchor 下；
+        // 此处提前安全脱离并销毁，彻底杜绝池化复用卡背孤儿堆积。
+        try
+        {
+            if (s_visCurrentBackField != null && s_visCurrentCardBackAssetField != null)
+            {
+                CardBackAssetDataSO prevAsset = s_visCurrentCardBackAssetField(__instance);
+                GameObject prevBack = s_visCurrentBackField(__instance);
+                if (prevBack != null && prevAsset != cardBackAsset && prevBack.GetComponent<Poolable>() == null)
+                {
+                    prevBack.SetActive(false);
+                    prevBack.transform.SetParent(null, false);
+                    UnityEngine.Object.Destroy(prevBack);
+                    s_visCurrentBackField(__instance) = null;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(ItemVisualsSetCardbackPrefix), ex);
+        }
+    }
+
+    private static void ItemVisualsSetCardbackPostfix(
+        ItemVisualsController __instance,
+        SetCardbackHookState __state,
+        ref Task __result)
     {
         if (__instance == null || __result == null) return;
         if (__result.IsCompleted)
         {
+            SweepOrphanedCardBackChildren(__instance);
             SyncItemVisualsCardBackNow(__instance);
             return;
         }
-        __result = FinalizeSetCardbackVisibilityAsync(__instance, __result, __state);
+        __result = FinalizeSetCardbackVisibilityAsync(__instance, __result, __state.Gen, __state.RequestedAsset);
     }
 
-    private static async Task FinalizeSetCardbackVisibilityAsync(ItemVisualsController ivc, Task innerTask, int expectedGen)
+    private static async Task FinalizeSetCardbackVisibilityAsync(
+        ItemVisualsController ivc,
+        Task innerTask,
+        int expectedGen,
+        CardBackAssetDataSO requestedAsset)
     {
         await innerTask;
         if (ivc == null) return;
@@ -1175,16 +1456,53 @@ public static partial class VanillaRuntimeHotpathPatches
         int instId = ivc.GetInstanceID();
         if (s_visCardBackGenByInst.TryGetValue(instId, out int latestGen) && latestGen != expectedGen)
         {
-            // 实例在异步加载期间已被 Cleanup 归池或被新一次 SetCardback 取代：确保卡背不误留激活遮挡，且交由最新态接管
+            // 实例在异步加载期间已被 Cleanup 归池或被新一次 SetCardback 取代：
+            // 1) 若已非激活归池：确保旧卡背不误留激活遮挡；
+            // 2) 若已激活并期待新卡背且被迟到旧异步结果覆写了 currentBack：清扫旧节点并触发一次受控重设。
             GameObject staleBack = s_visCurrentBackField != null ? s_visCurrentBackField(ivc) : null;
-            if (staleBack != null && !ivc.gameObject.activeInHierarchy)
+            if (!ivc.gameObject.activeInHierarchy)
             {
-                staleBack.SetActive(false);
+                if (staleBack != null)
+                {
+                    staleBack.SetActive(false);
+                }
+                s_visEvaluatedCamByInst.Remove(instId);
+                return;
             }
+
+            if (s_visExpectedCardBackByInst.TryGetValue(instId, out var latestWant)
+                && latestWant != null
+                && latestWant != requestedAsset)
+            {
+                SweepOrphanedCardBackChildren(ivc);
+                if (staleBack != null)
+                {
+                    if (staleBack.GetComponent<Poolable>() != null)
+                    {
+                        staleBack.PoolObject();
+                    }
+                    else
+                    {
+                        staleBack.SetActive(false);
+                        staleBack.transform.SetParent(null, false);
+                        UnityEngine.Object.Destroy(staleBack);
+                    }
+                    s_visCurrentBackField(ivc) = null;
+                }
+                if (s_visCurrentCardBackAssetField != null)
+                {
+                    s_visCurrentCardBackAssetField(ivc) = null;
+                }
+                s_visEvaluatedCamByInst.Remove(instId);
+                await ivc.SetCardback(latestWant);
+                return;
+            }
+
             s_visEvaluatedCamByInst.Remove(instId);
             return;
         }
 
+        SweepOrphanedCardBackChildren(ivc);
         SyncItemVisualsCardBackNow(ivc);
     }
 
@@ -1213,7 +1531,9 @@ public static partial class VanillaRuntimeHotpathPatches
         if (__instance == null) return;
         int instId = __instance.GetInstanceID();
         s_visEvaluatedCamByInst.Remove(instId);
+        s_visExpectedCardBackByInst.Remove(instId);
         NextItemVisualsCardBackGen(__instance);
+        SweepOrphanedCardBackChildren(__instance);
 
         // 修复原版 Cleanup 漏重置 _backVisible 与卡背激活态导致对象池复用后卡背残留错乱
         if (s_visBackVisibleField != null)
@@ -1244,6 +1564,7 @@ public static partial class VanillaRuntimeHotpathPatches
         int instId = __instance.GetInstanceID();
         s_visEvaluatedCamByInst.Remove(instId);
         s_visCardBackGenByInst.Remove(instId);
+        s_visExpectedCardBackByInst.Remove(instId);
     }
 
     // ── 8. SFXPlayer 移除每播音效的无效 GetComponent<Rigidbody>() ──────────────────
@@ -1769,6 +2090,7 @@ public static partial class VanillaRuntimeHotpathPatches
             NotifyReplayCombatSimulateEnded();
             ClearCombatSimHandlerTransientDicts(__instance);
             ClearAllEmitterProjectileDelegates();
+            global::BazaarLauncher.Core.ClientVfxAudioHygiene.SanitizeCombatResidualVfxAndLines(onlyWhenOutOfCombat: false, purgeOrphanProjectiles: false);
         }
         catch (Exception ex)
         {

@@ -1502,10 +1502,11 @@ internal static partial class CompatAuditPatch
 
     private static void BoardManagerPlayRevealPostfix(Task __result)
     {
-        // 性能优化：仅在开局/Resume 启动窗口或近期玩家衍生/跨天物品生成窗口内触发巡检，日常局内翻牌零开销早退！
+        // 性能优化：仅在开局/Resume 启动窗口、近期玩家衍生窗口，或本局尚未完成 JS-01 对账时触发巡检；
+        // 一旦本局 JS-01 对账成功写入 _js01ReconciledRunKeys，日常局内翻牌依然 O(1) 零开销早退！
         bool inResumeWindow = Time.unscaledTime <= _resumeIntegritySweepWindowUntil;
         bool inPlayerSpawnWindow = Time.unscaledTime <= _playerSpawnSweepWindowUntil;
-        bool inJs01Window = Time.unscaledTime <= _js01StartupWindowUntil;
+        bool inJs01Window = Time.unscaledTime <= _js01StartupWindowUntil || !IsCurrentRunAlreadyReconciledForJs01();
         if (!inResumeWindow && !inPlayerSpawnWindow && !inJs01Window)
             return;
 
@@ -1530,7 +1531,7 @@ internal static partial class CompatAuditPatch
                     try
                     {
                         if (!GameInspector.GetDataCanWeDisplaySeqNodes()) return;
-                        if (Time.unscaledTime <= _js01StartupWindowUntil)
+                        if (Time.unscaledTime <= _js01StartupWindowUntil || !IsCurrentRunAlreadyReconciledForJs01())
                         {
                             TryReconcileStartingEntitiesOnMain(expectedSeq: null, allowFallbackWhileCardsToReveal: false);
                         }
@@ -1554,6 +1555,10 @@ internal static partial class CompatAuditPatch
     {
         try
         {
+            if (!IsCurrentRunAlreadyReconciledForJs01())
+            {
+                ScheduleStartingEntitiesReconcile(200, 900);
+            }
             if (Time.unscaledTime <= _playerSpawnSweepWindowUntil)
             {
                 SchedulePlayerSpawnedCardsVisibilitySweep(200, 900);

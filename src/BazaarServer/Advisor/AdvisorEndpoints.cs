@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using BazaarCore.Data;
 using BazaarServer.Accounts;
 using BazaarServer.Planner;
 using Microsoft.AspNetCore.Builder;
@@ -254,6 +255,24 @@ public static class AdvisorEndpoints
             {
                 return Results.Empty;
             }
+        });
+
+        // ── 5. GET /api/advisor/card-enchantments（PC + 安卓共享全附魔中文效果一览）────
+        app.MapGet("/api/advisor/card-enchantments", (HttpContext ctx) =>
+        {
+            var auth = plannerSessions.ResolveAuth(ctx, accounts);
+            if (!auth.IsAuthenticated || auth.Principal == null)
+                return AuthError(auth);
+
+            string? templateId = ctx.Request.Query["templateId"].FirstOrDefault();
+            string? tier = ctx.Request.Query["tier"].FirstOrDefault();
+            var fallbackRepo = app.Services.GetService<GameDataRepository>();
+            var (status, resp) = advisor.GetCardEnchantments(
+                auth.Principal.AccountId,
+                templateId,
+                tier,
+                fallbackRepo);
+            return Results.Json(resp, AdvisorJsonOpts, statusCode: status);
         });
     }
 

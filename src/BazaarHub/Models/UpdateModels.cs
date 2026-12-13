@@ -148,6 +148,8 @@ public sealed class UpdateSyncReport
     public int SkippedUpToDateCount { get; set; }
     public int FailedCount { get; set; }
     public long TotalBytesDownloaded { get; set; }
+    public int CleanedResidualCount { get; set; }
+    public long CleanedResidualBytes { get; set; }
     public List<string> RolledBackAtomicGroups { get; } = new();
     public List<SyncItemStatus> Items { get; } = new();
     public List<string> Warnings { get; } = new();

@@ -138,6 +138,7 @@ internal static partial class CompatAuditPatch
     private static int _skillTimelineBoundsGuardedCount;
     private static int _pendingRemovalNreGuardedCount;
     private static int _transitionInWatchdogResetCount;
+    private static int _tooltipCooldownKeyGuardedCount;
     // P2-15 (H-1~H-6)：客户端防御性兜底命中低频诊断计数（便于验证服务端修复后是否已归零）
     private static int _hackH3VfxTargetFallbackCount;
     private static int _hackH4TransformShellCount;
@@ -218,6 +219,7 @@ internal static partial class CompatAuditPatch
         ["skillTimelineBoundsGuarded"] = Volatile.Read(ref _skillTimelineBoundsGuardedCount),
         ["pendingRemovalNreGuarded"] = Volatile.Read(ref _pendingRemovalNreGuardedCount),
         ["transitionInWatchdogReset"] = Volatile.Read(ref _transitionInWatchdogResetCount),
+        ["tooltipCooldownKeyGuarded"] = Volatile.Read(ref _tooltipCooldownKeyGuardedCount),
         ["uafSerializedQueued"] = Volatile.Read(ref _uafSerializedQueuedCount),
         ["uafDedupedSetState"] = Volatile.Read(ref _uafDedupedSetStateCount),
         ["uafPickerDeadlockBroken"] = Volatile.Read(ref _uafPickerDeadlockBrokenCount),
@@ -361,6 +363,7 @@ internal static partial class CompatAuditPatch
         PatchVfxManager(patcher);
         PatchGameSimHandler(patcher);
         PatchSkillPresentationManager(patcher);
+        PatchCardTooltipCooldownGuard(patcher);
         PatchCardQuestGroupData(patcher);
         PatchHealthBarRewardController(patcher);
         PatchResumeAndEndOfRunControllers(patcher);

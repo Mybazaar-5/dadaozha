@@ -385,6 +385,12 @@ public static class CombatAnalyticsEngine
         var jobOutcomes = new MonsterSampleOutcome[totalJobs];
         int dop = ResolveParallelism(opt.MaxDegreeOfParallelism, totalJobs);
 
+        // 仅当玩家当前手牌/背包/技能存在未完成战斗推进型任务卡时开启轻量任务统计（0 额外模拟局数；无任务卡时完全 null，零分配）
+        var trackedQuests = CollectUnfinishedCombatQuests(playerBoard, repo);
+        int questSpecCount = trackedQuests?.Count ?? 0;
+        bool[]? jobQuestCompleted = questSpecCount > 0 ? new bool[totalJobs * questSpecCount] : null;
+        double[]? jobQuestProjected = questSpecCount > 0 ? new double[totalJobs * questSpecCount] : null;
+
         var parallelOpts = new ParallelOptions
         {
             MaxDegreeOfParallelism = dop,
@@ -394,6 +400,7 @@ public static class CombatAnalyticsEngine
         int rangeSize = Math.Max(1, (totalJobs + dop - 1) / dop);
         Parallel.ForEach(Partitioner.Create(0, totalJobs, rangeSize), parallelOpts, range =>
         {
+            var probe = questSpecCount > 0 ? new CombatQuestSampleProbe(trackedQuests!) : null;
             for (int jobIdx = range.Item1; jobIdx < range.Item2; jobIdx++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -402,6 +409,7 @@ public static class CombatAnalyticsEngine
                 int globalSampleIdx = seedOffset + localSampleIdx;
                 int seed = ComputeDeterministicSampleSeed(opt.BaseSeed, globalSampleIdx, monsterSalts[mIdx]);
 
+                probe?.Reset();
                 var mod = monsterMods[mIdx];
                 var res = CombatSimulator.Simulate(
                     repo,
@@ -418,7 +426,8 @@ public static class CombatAnalyticsEngine
                     mechanicDefinitionsOverride: opt.MechanicDefinitionsOverride,
                     pipelineInterceptorsOverride: opt.PipelineInterceptorsOverride,
                     metricsSink: null,
-                    computePostCombatSyncSummary: false);
+                    computePostCombatSyncSummary: false,
+                    questProbe: probe);
 
                 bool p1Won = string.Equals(res.WinnerPlayerId, playerBoard.PlayerId, StringComparison.Ordinal);
                 jobOutcomes[jobIdx] = new MonsterSampleOutcome(
@@ -432,6 +441,16 @@ public static class CombatAnalyticsEngine
                     PlayerDamageDealt: res.Player1TotalDamageDealt,
                     MonsterDamageDealt: res.Player2TotalDamageDealt,
                     PlayerShieldGained: res.Player1TotalShieldGained);
+
+                if (probe != null && jobQuestCompleted != null && jobQuestProjected != null)
+                {
+                    int qOffset = jobIdx * questSpecCount;
+                    for (int qi = 0; qi < questSpecCount; qi++)
+                    {
+                        jobQuestCompleted[qOffset + qi] = probe.Completed[qi];
+                        jobQuestProjected[qOffset + qi] = probe.EndValue[qi];
+                    }
+                }
             }
         });
 
@@ -454,10 +473,14 @@ public static class CombatAnalyticsEngine
             double mDmgSum = 0;
             double pShieldSum = 0;
 
+            int[]? qCompletedSums = questSpecCount > 0 ? new int[questSpecCount] : null;
+            double[]? qProjectedSums = questSpecCount > 0 ? new double[questSpecCount] : null;
+
             int baseOffset = m * sampleCount;
             for (int s = 0; s < sampleCount; s++)
             {
-                ref readonly var o = ref jobOutcomes[baseOffset + s];
+                int jobIdx = baseOffset + s;
+                ref readonly var o = ref jobOutcomes[jobIdx];
                 if (o.IsDraw) draws++;
                 else if (o.P1Won)
                 {
@@ -475,6 +498,59 @@ public static class CombatAnalyticsEngine
                 pDmgSum += o.PlayerDamageDealt;
                 mDmgSum += o.MonsterDamageDealt;
                 pShieldSum += o.PlayerShieldGained;
+
+                if (qCompletedSums != null && qProjectedSums != null && jobQuestCompleted != null && jobQuestProjected != null)
+                {
+                    int qOffset = jobIdx * questSpecCount;
+                    for (int qi = 0; qi < questSpecCount; qi++)
+                    {
+                        if (jobQuestCompleted[qOffset + qi])
+                            qCompletedSums[qi]++;
+                        qProjectedSums[qi] += jobQuestProjected[qOffset + qi];
+                    }
+                }
+            }
+
+            List<MonsterQuestPreviewResult>? questPreviews = null;
+            if (questSpecCount > 0 && trackedQuests != null && qCompletedSums != null && qProjectedSums != null)
+            {
+                questPreviews = new List<MonsterQuestPreviewResult>(questSpecCount);
+                for (int qi = 0; qi < questSpecCount; qi++)
+                {
+                    var spec = trackedQuests[qi];
+                    int compCount = qCompletedSums[qi];
+                    double sumProj = qProjectedSums[qi];
+                    double ratePct = Math.Round(100.0 * compCount / sampleCount, 1);
+                    double avgProj = Math.Round(sumProj / sampleCount, 1);
+                    questPreviews.Add(new MonsterQuestPreviewResult
+                    {
+                        CardInstanceId = spec.CardInstanceId,
+                        CardTemplateId = spec.CardTemplateId,
+                        CardName = spec.CardName,
+                        QuestKey = spec.QuestKey,
+                        QuestLabel = spec.QuestLabel,
+                        IsAttributeThreshold = spec.IsAttributeThreshold,
+                        CompletionRatePct = ratePct,
+                        CurrentValue = Math.Round(spec.CurrentValue, 1),
+                        ProjectedValue = avgProj,
+                        TargetValue = Math.Round(spec.TargetValue, 1),
+                        LikelyCompletes = ratePct >= 50.0,
+                        CompletedSamples = compCount,
+                        SumProjectedValue = sumProj,
+                    });
+                }
+                questPreviews.Sort(static (a, b) =>
+                {
+                    int lc = b.LikelyCompletes.CompareTo(a.LikelyCompletes);
+                    if (lc != 0) return lc;
+                    int rc = b.CompletionRatePct.CompareTo(a.CompletionRatePct);
+                    if (rc != 0) return rc;
+                    double ra = a.TargetValue > 0 ? a.ProjectedValue / a.TargetValue : 0;
+                    double rb = b.TargetValue > 0 ? b.ProjectedValue / b.TargetValue : 0;
+                    int pc = rb.CompareTo(ra);
+                    if (pc != 0) return pc;
+                    return string.CompareOrdinal(a.CardInstanceId, b.CardInstanceId);
+                });
             }
 
             var input = monsters[m];
@@ -505,6 +581,7 @@ public static class CombatAnalyticsEngine
                 SumPlayerDamageDealt = pDmgSum,
                 SumMonsterDamageDealt = mDmgSum,
                 SumPlayerShieldGained = pShieldSum,
+                QuestPreviews = questPreviews,
                 ElapsedMs = Math.Round(totalMs / mCount, 3)
             };
         }
@@ -569,8 +646,423 @@ public static class CombatAnalyticsEngine
             SumPlayerDamageDealt = sumPDmg,
             SumMonsterDamageDealt = sumMDmg,
             SumPlayerShieldGained = sumPSh,
+            QuestPreviews = MergeQuestPreviews(existing.QuestPreviews, appended.QuestPreviews, existing.SampleCount, appended.SampleCount, totalSamples),
             ElapsedMs = Math.Round(existing.ElapsedMs + appended.ElapsedMs, 3)
         };
+    }
+
+    private static IReadOnlyList<MonsterQuestPreviewResult>? MergeQuestPreviews(
+        IReadOnlyList<MonsterQuestPreviewResult>? existing,
+        IReadOnlyList<MonsterQuestPreviewResult>? appended,
+        int existingSamples,
+        int appendedSamples,
+        int totalSamples)
+    {
+        if (existing is not { Count: > 0 } && appended is not { Count: > 0 })
+            return null;
+        if (existing is not { Count: > 0 })
+            return appended;
+        if (appended is not { Count: > 0 })
+            return existing;
+
+        var byKey = new Dictionary<(string InstId, string QuestKey), MonsterQuestPreviewResult>(appended.Count);
+        for (int i = 0; i < appended.Count; i++)
+        {
+            var a = appended[i];
+            byKey[(a.CardInstanceId, a.QuestKey)] = a;
+        }
+
+        var merged = new List<MonsterQuestPreviewResult>(existing.Count);
+        for (int i = 0; i < existing.Count; i++)
+        {
+            var e = existing[i];
+            if (byKey.TryGetValue((e.CardInstanceId, e.QuestKey), out var a))
+            {
+                int eComp = e.CompletedSamples > 0 || e.CompletionRatePct <= 0
+                    ? e.CompletedSamples
+                    : (int)Math.Round(e.CompletionRatePct / 100.0 * existingSamples);
+                int aComp = a.CompletedSamples > 0 || a.CompletionRatePct <= 0
+                    ? a.CompletedSamples
+                    : (int)Math.Round(a.CompletionRatePct / 100.0 * appendedSamples);
+                double eSum = Math.Abs(e.SumProjectedValue) > 1e-9 || Math.Abs(e.ProjectedValue) <= 1e-9
+                    ? e.SumProjectedValue
+                    : e.ProjectedValue * existingSamples;
+                double aSum = Math.Abs(a.SumProjectedValue) > 1e-9 || Math.Abs(a.ProjectedValue) <= 1e-9
+                    ? a.SumProjectedValue
+                    : a.ProjectedValue * appendedSamples;
+
+                int totComp = Math.Clamp(eComp + aComp, 0, totalSamples);
+                double totSum = eSum + aSum;
+                double ratePct = Math.Round(100.0 * totComp / totalSamples, 1);
+                double avgProj = Math.Round(totSum / totalSamples, 1);
+                merged.Add(new MonsterQuestPreviewResult
+                {
+                    CardInstanceId = e.CardInstanceId,
+                    CardTemplateId = e.CardTemplateId,
+                    CardName = e.CardName,
+                    QuestKey = e.QuestKey,
+                    QuestLabel = e.QuestLabel,
+                    IsAttributeThreshold = e.IsAttributeThreshold,
+                    CompletionRatePct = ratePct,
+                    CurrentValue = e.CurrentValue,
+                    ProjectedValue = avgProj,
+                    TargetValue = e.TargetValue,
+                    LikelyCompletes = ratePct >= 50.0,
+                    CompletedSamples = totComp,
+                    SumProjectedValue = totSum,
+                });
+            }
+            else
+            {
+                merged.Add(e);
+            }
+        }
+        return merged;
+    }
+
+    /// <summary>
+    /// 扫描玩家手牌/背包/技能中全部未完成的战斗推进型任务卡（全机制驱动，覆盖火炬/生命导管/腐朽神像/白板/古墓/保险箱/雷达穹顶等全 13 张及 Mod 任务卡）。
+    /// 无未完成战斗任务卡时返回 null（零分配快路径）。
+    /// </summary>
+    public static List<CombatTrackedQuestSpec>? CollectUnfinishedCombatQuests(
+        PlayerState playerBoard,
+        GameDataRepository repo)
+    {
+        if (playerBoard == null || repo == null) return null;
+        List<CombatTrackedQuestSpec>? specs = null;
+        var prices = repo.GameMode.StandardPrices;
+
+        void ScanList(List<CardInstance> cards, bool inStash)
+        {
+            for (int i = 0; i < cards.Count; i++)
+            {
+                var card = cards[i];
+                if (card.IsDestroyed || card.Template.Quests == null || card.Template.Quests.Count == 0)
+                    continue;
+                string rawTitle = card.Template.Localization?.Title?.Text ?? card.Template.InternalName ?? card.Template.Id;
+                if (rawTitle.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                for (int qi = 0; qi < card.Template.Quests.Count; qi++)
+                {
+                    var q = card.Template.Quests[qi];
+                    if (q.Entries == null || q.Entries.Count == 0) continue;
+                    if (!q.EffectiveRepeatable && q.Entries.Any(e => card.IsQuestCompleted(e.AttributeType)))
+                        continue;
+
+                    for (int ei = 0; ei < q.Entries.Count; ei++)
+                    {
+                        var entry = q.Entries[ei];
+                        if (card.IsQuestCompleted(entry.AttributeType) || entry.Trigger == null)
+                            continue;
+
+                        if (inStash && IsTriggerHandOnly(entry.Trigger))
+                            continue;
+
+                        if (!TryClassifyCombatQuestTrigger(
+                                entry,
+                                out bool isPveWinFightEnded,
+                                out bool isAttrThreshold,
+                                out string? thresholdAttr,
+                                out double thresholdTarget))
+                        {
+                            continue;
+                        }
+
+                        double currentVal;
+                        double targetVal;
+                        if (isAttrThreshold && !string.IsNullOrEmpty(thresholdAttr))
+                        {
+                            currentVal = card.GetAttribute(thresholdAttr, prices);
+                            targetVal = thresholdTarget;
+                        }
+                        else
+                        {
+                            currentVal = card.GetQuestProgress(entry.AttributeType);
+                            targetVal = Math.Max(1.0, entry.Target);
+                        }
+
+                        specs ??= new List<CombatTrackedQuestSpec>(2);
+                        specs.Add(new CombatTrackedQuestSpec
+                        {
+                            CardInstanceId = card.InstanceId,
+                            CardTemplateId = card.Template.Id,
+                            CardName = rawTitle,
+                            QuestKey = entry.AttributeType,
+                            QuestLabel = BuildQuestLabelZh(entry, isAttrThreshold, thresholdAttr, targetVal),
+                            IsAttributeThreshold = isAttrThreshold,
+                            ThresholdAttribute = thresholdAttr,
+                            IsPveWinFightEnded = isPveWinFightEnded,
+                            CurrentValue = currentVal,
+                            TargetValue = targetVal,
+                        });
+                    }
+                }
+            }
+        }
+
+        ScanList(playerBoard.Hand.Cards, inStash: false);
+        ScanList(playerBoard.Stash.Cards, inStash: true);
+        ScanList(playerBoard.Skills, inStash: false);
+        return specs;
+    }
+
+    private static bool IsTriggerHandOnly(RuleNode trigger)
+    {
+        if (trigger.ExtensionData != null
+            && trigger.ExtensionData.TryGetValue("ActiveIn", out var aiEl)
+            && aiEl.ValueKind == System.Text.Json.JsonValueKind.String
+            && string.Equals(aiEl.GetString(), "HandOnly", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryClassifyCombatQuestTrigger(
+        QuestEntry entry,
+        out bool isPveWinFightEnded,
+        out bool isAttrThreshold,
+        out string? thresholdAttr,
+        out double thresholdTarget)
+    {
+        isPveWinFightEnded = false;
+        isAttrThreshold = false;
+        thresholdAttr = null;
+        thresholdTarget = 0;
+
+        if (entry.Trigger == null)
+            return false;
+
+        if (TryExtractAttributeThreshold(entry.Prerequisites, out var preAttr, out var preTarget))
+        {
+            isAttrThreshold = true;
+            thresholdAttr = preAttr;
+            thresholdTarget = preTarget;
+            return true;
+        }
+
+        return HasCombatQuestTrigger(entry.Trigger, ref isPveWinFightEnded);
+    }
+
+    private static bool HasCombatQuestTrigger(RuleNode? trigger, ref bool isPveWinFightEnded)
+    {
+        if (trigger == null) return false;
+        string t = trigger.Type ?? string.Empty;
+        if (string.Equals(t, "TTriggerOr", StringComparison.Ordinal) && trigger.Triggers != null)
+        {
+            for (int i = 0; i < trigger.Triggers.Count; i++)
+            {
+                if (HasCombatQuestTrigger(trigger.Triggers[i], ref isPveWinFightEnded))
+                    return true;
+            }
+            return false;
+        }
+
+        if (string.Equals(t, "TTriggerOnFightEnded", StringComparison.Ordinal))
+        {
+            string ct = trigger.CombatType ?? string.Empty;
+            string co = trigger.CombatOutcome ?? string.Empty;
+            bool pveOk = string.IsNullOrEmpty(ct)
+                || string.Equals(ct, "PVE", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ct, "Any", StringComparison.OrdinalIgnoreCase);
+            bool outcomeOk = string.IsNullOrEmpty(co)
+                || string.Equals(co, "Win", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(co, "Any", StringComparison.OrdinalIgnoreCase);
+            if (pveOk && outcomeOk)
+            {
+                isPveWinFightEnded = true;
+                return true;
+            }
+            return false;
+        }
+
+        if (string.Equals(t, "TTriggerOnCardAttributeChanged", StringComparison.Ordinal))
+        {
+            string? attr = trigger.ResolveAttributeChangedFilter(isPlayer: false);
+            if (string.IsNullOrEmpty(attr)) return false;
+            // 排除仅由局外买/卖食物转发的 Quest_* 自增监听（如 Basket）
+            if (attr.StartsWith("Quest_", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return attr is "BurnApplyAmount" or "PoisonApplyAmount" or "RegenApplyAmount"
+                or "DamageAmount" or "ShieldApplyAmount" or "HealAmount" or "CritChance" or "Flying";
+        }
+
+        return t is "TTriggerOnItemUsed"
+            or "TTriggerOnCardFired"
+            or "TTriggerOnCardCrit"
+            or "TTriggerOnCardPerformedPoison"
+            or "TTriggerOnCardPerformedRegen"
+            or "TTriggerOnCardPerformedBurn"
+            or "TTriggerOnCardPerformedSlow"
+            or "TTriggerOnCardPerformedFreeze"
+            or "TTriggerOnCardPerformedHaste"
+            or "TTriggerOnCardPerformedDestruction"
+            or "TTriggerOnCardPerformedHeal"
+            or "TTriggerOnCardPerformedShield"
+            or "TTriggerOnCardPerformedDamage"
+            or "TTriggerOnCardStartedFlying"
+            or "TTriggerOnCardStartsFlying"
+            or "TTriggerOnCardStoppedFlying"
+            or "TTriggerOnCardQuestCompleted"
+            or "TTriggerOnFightStarted";
+    }
+
+    private static bool TryExtractAttributeThreshold(
+        List<RuleNode>? prerequisites,
+        out string? attrName,
+        out double thresholdValue)
+    {
+        attrName = null;
+        thresholdValue = 0;
+        if (prerequisites == null || prerequisites.Count == 0)
+            return false;
+
+        var opts = GameDatabaseLoader.JsonOptions;
+        for (int i = 0; i < prerequisites.Count; i++)
+        {
+            var pre = prerequisites[i];
+            if (pre == null) continue;
+            if (TryFindConditionalAttributeThreshold(pre.Subject?.GetSingleCondition(opts), opts, out attrName, out thresholdValue))
+                return true;
+            var subjConds = pre.Subject?.GetConditionList(opts);
+            if (subjConds != null)
+            {
+                for (int j = 0; j < subjConds.Count; j++)
+                {
+                    if (TryFindConditionalAttributeThreshold(subjConds[j], opts, out attrName, out thresholdValue))
+                        return true;
+                }
+            }
+            if (TryFindConditionalAttributeThreshold(pre, opts, out attrName, out thresholdValue))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool TryFindConditionalAttributeThreshold(
+        RuleNode? node,
+        System.Text.Json.JsonSerializerOptions opts,
+        out string? attrName,
+        out double thresholdValue)
+    {
+        attrName = null;
+        thresholdValue = 0;
+        if (node == null) return false;
+
+        if (string.Equals(node.Type, "TCardConditionalAttribute", StringComparison.Ordinal))
+        {
+            string? attr = node.Attribute ?? node.AttributeType;
+            string? op = node.ComparisonOperator ?? node.Comparison;
+            double? cmp = node.GetFixedComparisonValue()
+                ?? node.GetComparisonValueNode(opts)?.GetFixedNumericValue();
+            if (!string.IsNullOrEmpty(attr) && cmp.HasValue && cmp.Value > 0
+                && (string.IsNullOrEmpty(op)
+                    || string.Equals(op, "GreaterThanOrEqual", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(op, "GreaterThan", StringComparison.OrdinalIgnoreCase)))
+            {
+                attrName = attr;
+                thresholdValue = string.Equals(op, "GreaterThan", StringComparison.OrdinalIgnoreCase)
+                    ? cmp.Value + 1.0
+                    : cmp.Value;
+                return true;
+            }
+        }
+
+        var nested = node.GetConditionList(opts);
+        if (nested != null && nested.Count > 0)
+        {
+            for (int i = 0; i < nested.Count; i++)
+            {
+                if (TryFindConditionalAttributeThreshold(nested[i], opts, out attrName, out thresholdValue))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static string BuildQuestLabelZh(
+        QuestEntry entry,
+        bool isAttrThreshold,
+        string? thresholdAttr,
+        double targetVal)
+    {
+        string tStr = Math.Abs(targetVal - Math.Round(targetVal)) < 1e-6
+            ? ((int)Math.Round(targetVal)).ToString()
+            : targetVal.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+
+        if (isAttrThreshold && !string.IsNullOrEmpty(thresholdAttr))
+        {
+            string attrZh = thresholdAttr switch
+            {
+                "BurnApplyAmount" => "灼烧",
+                "RegenApplyAmount" => "再生",
+                "PoisonApplyAmount" => "剧毒",
+                "DamageAmount" => "伤害",
+                "ShieldApplyAmount" => "护盾",
+                "HealAmount" => "治疗",
+                "CritChance" => "暴击率",
+                _ => thresholdAttr,
+            };
+            return $"{attrZh} ≥ {tStr}";
+        }
+
+        string triggerType = entry.Trigger?.Type ?? string.Empty;
+        if (string.Equals(triggerType, "TTriggerOr", StringComparison.Ordinal) && entry.Trigger?.Triggers is { Count: > 0 })
+            triggerType = entry.Trigger.Triggers[0].Type ?? string.Empty;
+
+        string? subjectTag = ExtractFirstTagHint(entry.Trigger?.Subject);
+
+        return triggerType switch
+        {
+            "TTriggerOnFightEnded" => $"击败野怪 {tStr}次",
+            "TTriggerOnCardPerformedPoison" => $"施加剧毒 {tStr}次",
+            "TTriggerOnCardPerformedRegen" => $"施加再生 {tStr}次",
+            "TTriggerOnCardPerformedBurn" => $"施加灼烧 {tStr}次",
+            "TTriggerOnCardPerformedSlow" => $"施加减速 {tStr}次",
+            "TTriggerOnCardPerformedFreeze" => $"施加冰冻 {tStr}次",
+            "TTriggerOnCardPerformedHaste" => $"施加加速 {tStr}次",
+            "TTriggerOnCardPerformedDestruction" => $"摧毁 {tStr}次",
+            "TTriggerOnCardQuestCompleted" => $"完成其他任务 {tStr}次",
+            "TTriggerOnItemUsed" => subjectTag switch
+            {
+                "Food" => $"使用食物 {tStr}次",
+                "Weapon" => $"使用武器 {tStr}次",
+                _ => $"使用物品 {tStr}次",
+            },
+            "TTriggerOnCardStartedFlying" or "TTriggerOnCardStartsFlying" => subjectTag switch
+            {
+                "Weapon" => $"武器飞行 {tStr}次",
+                "Shield" => $"护盾物品飞行 {tStr}次",
+                "Burn" => $"灼烧物品飞行 {tStr}次",
+                _ => $"物品飞行 {tStr}次",
+            },
+            _ => entry.Localization?.Tooltips?.FirstOrDefault()?.Content?.Text is { Length: > 0 } tip
+                ? tip
+                : $"{entry.AttributeType} ({tStr})",
+        };
+    }
+
+    private static string? ExtractFirstTagHint(RuleNode? subject)
+    {
+        if (subject == null) return null;
+        var opts = GameDatabaseLoader.JsonOptions;
+        var cond = subject.GetSingleCondition(opts);
+        if (cond != null)
+        {
+            if (cond.Tags is { Count: > 0 }) return cond.Tags[0];
+            if (cond.HiddenTags is { Count: > 0 }) return cond.HiddenTags[0];
+        }
+        var list = subject.GetConditionList(opts);
+        if (list != null)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].Tags is { Count: > 0 }) return list[i].Tags![0];
+                if (list[i].HiddenTags is { Count: > 0 }) return list[i].HiddenTags![0];
+            }
+        }
+        return null;
     }
 
     // =========================================================================
@@ -2237,6 +2729,25 @@ public sealed class BoardAnalysisResult
     }
 }
 
+/// <summary>单只野怪模拟中，玩家某张未完成战斗推进型任务卡的完成率与预计值/峰值预览。</summary>
+public sealed class MonsterQuestPreviewResult
+{
+    public string CardInstanceId { get; init; } = string.Empty;
+    public string CardTemplateId { get; init; } = string.Empty;
+    public string CardName { get; init; } = string.Empty;
+    public string QuestKey { get; init; } = string.Empty;
+    public string QuestLabel { get; init; } = string.Empty;
+    public bool IsAttributeThreshold { get; init; }
+    public double CompletionRatePct { get; init; }
+    public double CurrentValue { get; init; }
+    public double ProjectedValue { get; init; }
+    public double TargetValue { get; init; }
+    public bool LikelyCompletes { get; init; }
+
+    [JsonIgnore] public int CompletedSamples { get; init; }
+    [JsonIgnore] public double SumProjectedValue { get; init; }
+}
+
 /// <summary>单只野怪的战前胜率分析结果。</summary>
 public sealed class MonsterMatchupResult
 {
@@ -2259,6 +2770,10 @@ public sealed class MonsterMatchupResult
     public double AvgMonsterDamageDealt { get; init; }
     public double AvgPlayerShieldGained { get; init; }
     public double ElapsedMs { get; init; }
+
+    /// <summary>玩家存在未完成战斗任务卡时的完成率与预计值/峰值预览；无未完成战斗任务卡时恒为 null。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<MonsterQuestPreviewResult>? QuestPreviews { get; init; }
 
     // 精确累计和，供 MergeMonsterSamples 做零舍入误差追加合并
     [JsonIgnore] public double SumDurationMs { get; init; }

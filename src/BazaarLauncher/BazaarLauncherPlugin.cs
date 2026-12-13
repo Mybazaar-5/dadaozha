@@ -15,7 +15,7 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "16.6")]
+[BepInPlugin(Guid, "BazaarLauncher", "16.7")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
@@ -62,14 +62,13 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
     internal static ConfigEntry<int> RememberCombatSpeed;
     internal static ConfigEntry<int> OutOfCombatSpeedMultiplier;
 
-    // 8 项独立可控、实时热生效的「视听减负」开关
+    // 7 项独立可控、实时热生效的「视听减负」开关
     internal static ConfigEntry<bool> AutoSkipPvePostCombat;
     internal static ConfigEntry<bool> MuteIdleVoice;
     internal static ConfigEntry<bool> SkipTinyWorldFlash;
     internal static ConfigEntry<bool> SkipPvpVsIntro;
     internal static ConfigEntry<bool> SkipBoardRevealEffect;
     internal static ConfigEntry<bool> FastChestOpening;
-    internal static ConfigEntry<bool> QuickSurrenderButton;
     internal static ConfigEntry<bool> HeroRandomExclude;
     internal static ConfigEntry<string> VisualQuickResetHotkey;
     internal static ConfigEntry<bool> VisualQuickResetShowSideButton;
@@ -112,6 +111,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         NotifyAdvisorHudConfigChanged();
     }
     internal static ConfigEntry<int> MaxForegroundFps;
+    internal static ConfigEntry<bool> FrameRatePriority;
     internal static ConfigEntry<bool> AlignFramePacingToDisplay;
     internal static ConfigEntry<int> MenuFpsLimit;
     internal static ConfigEntry<int> BackgroundFps;
@@ -208,7 +208,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "16.6");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "16.7");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
     }
@@ -262,8 +262,6 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             "移除棋盘发牌与揭幕冗余特效，卡牌与棋盘即时可见无残留遮罩。");
         FastChestOpening = Config.Bind("QoL", "FastChestOpening", false,
             "极速开箱体验（默认关闭=100%原版）：开启后 8x 快进开箱与重复转钻动画、自动拉杆连开、3D 场景内置单开/十连/一键全开汇总浮条、局后宝箱/挑战加速，并实时热同步新获卡牌皮肤。");
-        QuickSurrenderButton = Config.Bind("QoL", "QuickSurrenderButton", false,
-            "启用局内快捷投降入口（带二次确认防误触，确认后安全走官方放弃对局链路）。");
         HeroRandomExclude = Config.Bind("QoL", "HeroRandomExclude", true,
             "在主大厅英雄选择界面支持右键/紧凑角标排除随机英雄，并与服务端 ExcludedRandomHeroes 同步。");
         VisualQuickResetHotkey = Config.Bind("QoL", "VisualQuickResetHotkey", "F5",
@@ -308,6 +306,8 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 
         MaxForegroundFps = Config.Bind("Performance", "MaxForegroundFps", 0,
             "前台游玩帧率上限（0 = 自动对齐显示器刷新率并开启硬件 VSync 消除 3:2 抖动；也可手动指定 60/120/144 等刷新率整数倍）。");
+        FrameRatePriority = Config.Bind("Performance", "FrameRatePriority", true,
+            "帧率优先：关闭原版 PerformanceController 动态降帧（DynamicFrameCapping），防止运行中误降锁 30 FPS。");
         AlignFramePacingToDisplay = Config.Bind("Performance", "AlignFramePacingToDisplay", true,
             "自动对齐显示器刷新率与硬件 VSync（在 60Hz 屏幕下消除 90 FPS 等非整数倍锁帧引发的 3:2 抖动，前台常驻 1ms 系统时钟精度）。");
         MenuFpsLimit = Config.Bind("Performance", "MenuFpsLimit", 60,

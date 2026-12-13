@@ -158,7 +158,8 @@ public static class SpawnQueryEngine
         bool defaultAllowPlayerDuplicates = false,
         bool excludeSelfTemplateOnTransform = false,
         PlayerState? dedupOwnerOverride = null,
-        bool defaultInheritEnchantment = false)
+        bool defaultInheritEnchantment = false,
+        IReadOnlySet<string>? excludedTemplateIds = null)
     {
         var results = new List<CardInstance>();
         if (spawnContext == null) return results;
@@ -214,6 +215,8 @@ public static class SpawnQueryEngine
                 {
                     AttachedStandardPrices = repo?.GameMode.StandardPrices
                 };
+                if (src.ExtraEnchantments.Count > 0)
+                    mirrored.SyncPermanentExtraEnchantments(src.ExtraEnchantments);
                 if (tryAcceptCard != null && !tryAcceptCard(mirrored))
                     continue;
                 results.Add(mirrored);
@@ -246,7 +249,7 @@ public static class SpawnQueryEngine
                 for (int attempt = 0; attempt < maxAttempts && groupPicked < gLimit && results.Count < totalLimit; attempt++)
                 {
                     int? curMaxWidth = maxItemSlotWidthProvider?.Invoke();
-                    var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, gLimit, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment);
+                    var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, gLimit, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment, excludedTemplateIds);
                     if (picked == null) break;
                     if (tryAcceptCard != null && !tryAcceptCard(picked))
                     {
@@ -279,7 +282,7 @@ public static class SpawnQueryEngine
                 {
                     if (results.Count >= totalLimit) break;
                     int? curMaxWidth = maxItemSlotWidthProvider?.Invoke();
-                    var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, totalLimit, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment);
+                    var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, totalLimit, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment, excludedTemplateIds);
                     if (picked == null) continue;
                     if (tryAcceptCard == null || tryAcceptCard(picked))
                     {
@@ -345,7 +348,7 @@ public static class SpawnQueryEngine
                 if (grp == null) break;
                 int? curMaxWidth = maxItemSlotWidthProvider?.Invoke();
                 int grpTarget = groupRemaining.TryGetValue(grp, out int gRem) ? gRem : totalLimit;
-                var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, grpTarget, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment);
+                var picked = PickFromGroup(grp, topBehaviors, ctx, results, ownedLookup, validAssetLookup, archetypeResolver, rules, curMaxWidth, spawnAppliesTiny, grpTarget, rejectedTemplateIds, defaultInheritTier, defaultAllowPlayerDuplicates, excludeSelfTemplateOnTransform, dedupOwnerOverride, defaultInheritEnchantment, excludedTemplateIds);
                 if (picked == null)
                 {
                     // 该组候选池已耗尽时移除，避免空转消耗次数导致少发
@@ -625,7 +628,8 @@ public static class SpawnQueryEngine
         bool defaultAllowPlayerDuplicates = false,
         bool excludeSelfTemplateOnTransform = false,
         PlayerState? dedupOwnerOverride = null,
-        bool defaultInheritEnchantment = false)
+        bool defaultInheritEnchantment = false,
+        IReadOnlySet<string>? excludedTemplateIds = null)
     {
         var behaviors = new List<RuleNode>(topBehaviors);
         if (grp.Behaviors != null) behaviors.AddRange(grp.Behaviors);
@@ -907,15 +911,20 @@ public static class SpawnQueryEngine
             return true;
         }
 
-        // 处理 TSpawnFilterUpgrade：按 UpgradeChance 概率从玩家当前已拥有且可升阶的匹配卡牌中直接抽选融合升级项
-        if (upgradeFilter != null && (upgradeFilter.UpgradeChance ?? 0) > 0 && ctx.Rng.NextDouble() < upgradeFilter.UpgradeChance!.Value)
+        // 处理 TSpawnFilterUpgrade：按 UpgradeChance 概率从玩家当前已拥有且可升阶的匹配卡牌中直接抽选融合升级项；
+        // 严格遵守 excludedTemplateIds（商店/导师同次访问重随去重）与 rejectedTemplateIds，
+        // 彻底根治 Zosima 等 23 个带 TSpawnFilterUpgrade 的技能导师在重随命中已见技能后触发 !rejectedTemplateIds.Add -> break 提前截断仅发 1 技能的缺陷。
+        List<CardInstance>? CollectEligibleUpgradeOwnedCards()
         {
+            if (upgradeFilter == null) return null;
             var ownedPool = new List<CardInstance>();
             foreach (var owned in ctx.SelfPlayer.EnumerateAllOwnedCards())
             {
                 if (owned.IsDestroyed || !owned.CanUpgrade()) continue;
                 // B022：海克斯虚拟技能载体（sys_hextech:*）不参与任何升阶抽取（如 Grandmaster 技能升级事件）
                 if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(owned.Template.Id, out _)) continue;
+                if (rejectedTemplateIds != null && rejectedTemplateIds.Contains(owned.Template.Id)) continue;
+                if (excludedTemplateIds != null && excludedTemplateIds.Contains(owned.Template.Id)) continue;
                 if (!string.IsNullOrEmpty(upgradeFilter.CardType) &&
                     !string.Equals(owned.Template.Type, upgradeFilter.CardType, StringComparison.OrdinalIgnoreCase))
                     continue;
@@ -926,15 +935,29 @@ public static class SpawnQueryEngine
                 if (!allowDup && alreadyPicked.Any(a => a.Template.Id == owned.Template.Id)) continue;
                 ownedPool.Add(owned);
             }
-            if (ownedPool.Count > 0)
+            return ownedPool;
+        }
+
+        CardInstance? CreateUpgradedOwnedOffer(List<CardInstance>? ownedPool)
+        {
+            if (ownedPool == null || ownedPool.Count == 0) return null;
+            var pickedOwned = ownedPool[ctx.Rng.Next(ownedPool.Count)];
+            string? upgEnch = BuildSpawnEnchantment(pickedOwned.Template, behaviors, filters, inheritEnch ? ctx.SelfCard : null, ctx.Rng, rules);
+            return new CardInstance(pickedOwned.Template, pickedOwned.Tier, upgEnch)
             {
-                var pickedOwned = ownedPool[ctx.Rng.Next(ownedPool.Count)];
-                string? upgEnch = BuildSpawnEnchantment(pickedOwned.Template, behaviors, filters, inheritEnch ? ctx.SelfCard : null, ctx.Rng, rules);
-                return new CardInstance(pickedOwned.Template, pickedOwned.Tier, upgEnch)
-                {
-                    AttachedStandardPrices = ctx.Repo?.GameMode.StandardPrices
-                };
-            }
+                AttachedStandardPrices = ctx.Repo?.GameMode.StandardPrices
+            };
+        }
+
+        bool upgradePoolEvaluated = false;
+        List<CardInstance>? cachedUpgradeOwnedPool = null;
+        if (upgradeFilter != null && (upgradeFilter.UpgradeChance ?? 0) > 0 && ctx.Rng.NextDouble() < upgradeFilter.UpgradeChance!.Value)
+        {
+            upgradePoolEvaluated = true;
+            cachedUpgradeOwnedPool = CollectEligibleUpgradeOwnedCards();
+            var upgOffer = CreateUpgradedOwnedOffer(cachedUpgradeOwnedPool);
+            if (upgOffer != null)
+                return upgOffer;
 
             // V13.1 问题 #5：100% 纯升级组（如 Grandmaster，UpgradeChance >= 1.0）在无可升级的已拥有卡牌时直接返回 null，
             // 严禁跌落到下方全新卡池并在 IgnoreHero 作用下抽出跨职业或野怪技能。
@@ -991,6 +1014,8 @@ public static class SpawnQueryEngine
         {
             if (rejectedTemplateIds != null && rejectedTemplateIds.Contains(tpl.Id))
                 continue;
+            if (excludedTemplateIds != null && excludedTemplateIds.Contains(tpl.Id))
+                continue;
             if (!PassesGroupTemplateRules(tpl, isOwnedTarget: isOwnedPool))
                 continue;
 
@@ -1032,7 +1057,22 @@ public static class SpawnQueryEngine
             if (candidates.Count == 0 && allowDup)
                 candidates = fallbackPool;
         }
-        if (candidates.Count == 0) return null;
+        if (candidates.Count == 0)
+        {
+            // 若未拥有常规候选池已抽干，而本组携带混合概率的 TSpawnFilterUpgrade（如 Zosima / 各英雄专属升级技能导师 25% 升阶），
+            // 平滑回退至未见的合法已拥有可升阶池，避免后期持有较多同职业技能后刷新少发至 1 个技能。
+            if (upgradeFilter != null
+                && (upgradeFilter.UpgradeChance ?? 0) > 0
+                && upgradeFilter.UpgradeChance!.Value < 1.0 - 1e-9)
+            {
+                if (!upgradePoolEvaluated)
+                    cachedUpgradeOwnedPool = CollectEligibleUpgradeOwnedCards();
+                var fallbackUpg = CreateUpgradedOwnedOffer(cachedUpgradeOwnedPool);
+                if (fallbackUpg != null)
+                    return fallbackUpg;
+            }
+            return null;
+        }
 
         // 当 AllowDuplicates == true 且池内仍有本批次尚未抽过的模板时，优先从非重复子池抽取，
         // 避免上层遭遇/商店按 Template.Id 去重时吞掉已生成的物品（仅在非重复子池耗尽时才允许批内重复）
@@ -1311,19 +1351,23 @@ public static class SpawnQueryEngine
         if (sourceCard == null || !string.Equals(sourceCard.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
             return false;
 
-        string? enchName = sourceCard.Enchantment;
-        if (string.IsNullOrEmpty(enchName))
+        if (sourceCard.Template.Enchantments == null)
             return false;
 
-        if (sourceCard.Template.Enchantments == null ||
-            !sourceCard.Template.Enchantments.TryGetValue(enchName, out var enchDef))
-            return false;
-
-        return enchDef.Abilities.Count == 0
-            && enchDef.Auras.Count == 0
-            && enchDef.Attributes.Count == 0
-            && enchDef.Tags.Count == 0
-            && enchDef.HiddenTags.Count == 0;
+        var allEnchs = sourceCard.GetAllEnchantments();
+        for (int i = 0; i < allEnchs.Count; i++)
+        {
+            if (sourceCard.Template.Enchantments.TryGetValue(allEnchs[i], out var enchDef)
+                && enchDef.Abilities.Count == 0
+                && enchDef.Auras.Count == 0
+                && enchDef.Attributes.Count == 0
+                && enchDef.Tags.Count == 0
+                && enchDef.HiddenTags.Count == 0)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static string? BuildSpawnEnchantment(

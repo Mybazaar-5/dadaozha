@@ -1632,6 +1632,72 @@ def run_stage5_architecture_audit(
     else:
         checks_passed.append("Layer3 双端活体 Picker 禁盲清/三层兜底发现 + 安卓诊断可观测性契约完好")
 
+    # 3c. 跨端契约对账（系统海克斯常量 / 三层模式目录与安卓控制台 / 内置样例 Mod 白名单与覆盖印记）
+    cross_boundary_errs: list[str] = []
+
+    # (1) 系统内置海克斯常量三端一致（防止 v16.5 PC 写死 "system.hextech" 漏匹 "sys_hextech" 导致海克斯隐身）
+    pc_mod_sync = _strip_line_comments(launcher_dir / "Core" / "ModContentSyncClient.cs")
+    pc_data_l10n = _strip_line_comments(launcher_dir / "Modules" / "VanillaRuntimeHotpathPatches.DataAndL10n.cs")
+    if '"sys_hextech"' not in pc_mod_sync or "IsSystemBuiltinModId(" not in pc_mod_sync:
+        cross_boundary_errs.append("[CrossBoundary] PC ModContentSyncClient.cs 缺少权威 sys_hextech 系统内置判断（IsSystemBuiltinModId）")
+    if "IsRfc4122UuidV5(" not in pc_data_l10n:
+        cross_boundary_errs.append("[CrossBoundary] PC Modules/VanillaRuntimeHotpathPatches.DataAndL10n.cs 缺少 IsRfc4122UuidV5 虚拟海克斯兜底")
+
+    # (2) 模式目录真源与双端 UI 三层结构对齐（防止安卓控制台停留在老 "7 大玩法模式" 或漏掉四大新模式）
+    mode_catalog_path = repo_root / "src" / "BazaarCore" / "Models" / "GameModeCatalog.cs"
+    mode_catalog_src = _strip_line_comments(mode_catalog_path)
+    for required_mode in ("ESpecialModeId.RandomTags", "ESpecialModeId.RandomSize", "ESpecialModeId.AllMini", "ESpecialModeId.MultiEnchant"):
+        if required_mode not in mode_catalog_src:
+            cross_boundary_errs.append(f"[CrossBoundary] GameModeCatalog.cs 缺失必需模式枚举 {required_mode}")
+    if android_repo.is_dir():
+        an_console = android_repo / "assets" / "bazaar_console.html"
+        if an_console.is_file():
+            console_src = an_console.read_text(encoding="utf-8", errors="ignore")
+            for mode_marker in ("RandomTags", "RandomSize", "AllMini", "MultiEnchant"):
+                if mode_marker not in console_src:
+                    cross_boundary_errs.append(f"[CrossBoundary Android] assets/bazaar_console.html 缺失新模式支持: {mode_marker}")
+            if "7大玩法模式" in console_src or "7 大玩法模式" in console_src:
+                cross_boundary_errs.append("[CrossBoundary Android] assets/bazaar_console.html 仍残留过期文案「7大玩法模式」")
+        an_bridge_path = android_repo / "native-hook" / "bazaar_mod_bridge.cpp"
+        if an_bridge_path.is_file() and "IsRfc4122UuidV5(" not in _strip_line_comments(an_bridge_path):
+            cross_boundary_errs.append("[CrossBoundary Android] bazaar_mod_bridge.cpp 缺少 IsRfc4122UuidV5 虚拟海克斯兜底")
+
+        # (3) 已入库官方内置 Mod vs 安卓打包白名单 sample_names & 覆盖释放印记核对
+        an_build_py = android_repo / "scripts" / "build_companion_runtime.py"
+        an_extractor = android_repo / "launcher-java" / "com" / "bazaar" / "selfhosted" / "BazaarEmbeddedExtractor.java"
+        if an_build_py.is_file():
+            build_py_src = an_build_py.read_text(encoding="utf-8", errors="ignore")
+            m_samples = re.search(r"sample_names\s*=\s*\[(.*?)\]", build_py_src, re.S)
+            listed_samples = set(re.findall(r'["\']([^"\']+)["\']', m_samples.group(1))) if m_samples else set()
+            # 只核对已被 git 追踪的正式内置 Mod（忽略未入库实验目录如 mods/ai-chan-war）
+            try:
+                tr_proc = subprocess.run(
+                    ["git", "-C", str(repo_root), "ls-files", "mods/"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                )
+                tracked_mods = {
+                    parts[1]
+                    for ln in tr_proc.stdout.splitlines()
+                    for parts in [ln.strip().split("/")]
+                    if len(parts) >= 3 and parts[0] == "mods" and parts[2] == "mod.json"
+                }
+            except Exception:
+                tracked_mods = set()
+            missing_in_android = sorted(tracked_mods - listed_samples)
+            if missing_in_android:
+                cross_boundary_errs.append(
+                    f"[CrossBoundary Android] 以下已入库内置 Mod 未加入 build_companion_runtime.py 的 sample_names: {', '.join(missing_in_android)}"
+                )
+        if an_extractor.is_file():
+            ext_src = an_extractor.read_text(encoding="utf-8", errors="ignore")
+            if ".sample_mods_stamp" not in ext_src or not re.search(r'"v\d+:"\s*\+\s*buildId', ext_src):
+                cross_boundary_errs.append("[CrossBoundary Android] BazaarEmbeddedExtractor.java 缺少带版本号前缀的 .sample_mods_stamp 覆盖释放守卫")
+
+    if cross_boundary_errs:
+        violations.extend(cross_boundary_errs)
+    else:
+        checks_passed.append("CrossBoundary 跨端契约对账完好（sys_hextech / 三层模式目录 / 安卓内置 Mod 白名单与覆盖印记）")
+
     # 4. Android 原生 Hook 契约 + Mono.Cecil 符号存活核验
     android_scan = scan_android_hooks_and_contracts(android_repo)
     android_dead: list[dict[str, Any]] = []

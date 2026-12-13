@@ -24,7 +24,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 18 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 22 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -63,6 +63,10 @@ public static class SelfTestRunner
             await RunCase("16. [#108] StandaloneServerHost 本地端口冲突自动避让 + 候选池/OS兜底 + 避让回环配置识别", () => TestStandalonePortAutoFallbackAsync(sandboxRoot));
             await RunCase("17. StandaloneServerHost 提前退出诊断（.NET 0x80008096 识别 + stderr 摘要 + 正确日志页指引）", () => TestStandalonePrematureExitDiagnosticsAsync());
             await RunCase("18. 纯净切回官方服：自建服 <-> 纯净官方原版原子落盘（BazaarLauncher.cfg + doorstop_config.ini + Preloader + Steam AppId 解析）", () => TestPureOfficialSwitchAndSteamLaunchAsync(sandboxRoot));
+            await RunCase("19. [Wave3] 独立用户存档目录 (%LOCALAPPDATA%\\BazaarHub\\state) + 旧版 server\\state 自动无损迁移与防覆盖", () => TestIndependentStateDirectoryAndLegacyMigrationAsync(sandboxRoot));
+            await RunCase("20. [Wave3] UpdateArtifactHygieneService 残留清理轮转 + 核心存档/Mod/原版备份硬保护白名单", () => TestUpdateArtifactHygieneServiceAsync(sandboxRoot));
+            await RunCase("21. [Wave3] SaveBackupService 离线/在线跨端导出导入 + 零密钥零私服过滤 + Zip-Slip/损坏拦截 + 导入前自动快照", () => TestSaveBackupServiceAsync(sandboxRoot));
+            await RunCase("22. [Wave4] 四栏同构命名契约 + 本地 Mod 扫描/视觉换肤置顶/安全删除卸载 + 全闪卡 API 往返", () => TestWave4HubModDeleteFoilAndFourTabsAsync(sandboxRoot));
         }
         finally
         {
@@ -697,6 +701,57 @@ CustomRuleJsonHash = abcdef123456
         Assert(new LauncherConfigSnapshot { Enabled = true, ServerBase = "http://127.0.0.1:8080" }.InferServerMode(goodLoaded) == ServerMode.LocalStandalone, "有预设时 127.0.0.1:8080 仍须优先判 LocalStandalone");
         Assert(new LauncherConfigSnapshot { Enabled = true, ServerBase = "http://10.0.0.5:8080" }.InferServerMode(goodLoaded) == ServerMode.CustomServer, "其他地址应判 CustomServer");
 
+        // 4. 验证 hub-presets.json 自动同步至游戏 BepInEx\config + BepInEx\plugins 与 BAZAAR_HUB_PRESETS_PATH 环境变量注入，
+        //    以及热更自动缓存远端服（拒收回环、不覆写已有预设）
+        string? origPresetEnv = Environment.GetEnvironmentVariable(HubPresetLoader.PresetPathEnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(HubPresetLoader.PresetPathEnvVar, null);
+            string syncGameDir = Path.Combine(sandboxRoot, "case7_sync_game");
+            string syncAppData = Path.Combine(sandboxRoot, "case7_sync_appdata");
+            Directory.CreateDirectory(Path.Combine(syncGameDir, "BepInEx", "plugins"));
+            Directory.CreateDirectory(syncAppData);
+
+            string? syncedPath = HubPresetLoader.SyncPresetToGameAndAppData(
+                syncGameDir,
+                explicitSourcePath: goodPresetPath,
+                appDataBaseDirOverride: syncAppData,
+                setProcessEnvVar: true);
+            string expectedCfgPreset = Path.GetFullPath(Path.Combine(syncGameDir, "BepInEx", "config", HubPresetLoader.PresetFileName));
+            string expectedPluginsPreset = Path.GetFullPath(Path.Combine(syncGameDir, "BepInEx", "plugins", HubPresetLoader.PresetFileName));
+            string expectedAppDataPreset = Path.GetFullPath(Path.Combine(syncAppData, "BazaarHub", HubPresetLoader.PresetFileName));
+
+            Assert(string.Equals(syncedPath, expectedCfgPreset, StringComparison.OrdinalIgnoreCase), "同步返回值应指向游戏 BepInEx\\config\\hub-presets.json");
+            Assert(File.Exists(expectedCfgPreset) && HubPresetLoader.Load(expectedCfgPreset).PresetRemoteUrl == "http://203.0.113.10:8080", "游戏 BepInEx\\config 应落盘有效 hub-presets.json");
+            Assert(File.Exists(expectedPluginsPreset) && HubPresetLoader.Load(expectedPluginsPreset).PresetRemoteUrl == "http://203.0.113.10:8080", "游戏 BepInEx\\plugins 应同步有效 hub-presets.json");
+            Assert(File.Exists(expectedAppDataPreset), "AppData\\BazaarHub 应同步有效 hub-presets.json");
+            Assert(string.Equals(Environment.GetEnvironmentVariable(HubPresetLoader.PresetPathEnvVar), expectedCfgPreset, StringComparison.OrdinalIgnoreCase),
+                "同步后应注入 BAZAAR_HUB_PRESETS_PATH 供子进程 TheBazaar.exe 继承");
+
+            // 5. 验证热更自动缓存：清空 env 后，对回环地址拒收；对非回环远端地址自动落盘缓存，已有预设时不覆写
+            Environment.SetEnvironmentVariable(HubPresetLoader.PresetPathEnvVar, null);
+            string cacheGameDir = Path.Combine(sandboxRoot, "case7_cache_game");
+            string cacheAppData = Path.Combine(sandboxRoot, "case7_cache_appdata");
+            Directory.CreateDirectory(Path.Combine(cacheGameDir, "BepInEx", "plugins"));
+            Directory.CreateDirectory(cacheAppData);
+
+            Assert(!HubPresetLoader.TryCacheRemoteUrlAsPresetIfAbsent("http://127.0.0.1:8080", cacheGameDir, cacheAppData, setProcessEnvVar: false),
+                "热更自动缓存必须拒收回环单机地址");
+            Assert(HubPresetLoader.TryCacheRemoteUrlAsPresetIfAbsent("http://203.0.113.20:8080/", cacheGameDir, cacheAppData, setProcessEnvVar: true),
+                "无预设时热更成功连接非回环远端服必须自动缓存为 hub-presets.json");
+            string cachedCfg = Path.Combine(cacheGameDir, "BepInEx", "config", HubPresetLoader.PresetFileName);
+            Assert(File.Exists(cachedCfg) && HubPresetLoader.Load(cachedCfg).PresetRemoteUrl == "http://203.0.113.20:8080",
+                "热更缓存后的游戏目录 hub-presets.json 应指向该远端地址");
+            Assert(!HubPresetLoader.TryCacheRemoteUrlAsPresetIfAbsent("http://198.51.100.99:8080/", cacheGameDir, cacheAppData, setProcessEnvVar: false),
+                "已有合法预设时不得静默覆写为其他服务器");
+            Assert(HubPresetLoader.Load(cachedCfg).PresetRemoteUrl == "http://203.0.113.20:8080",
+                "已有预设应保持原远端地址不被覆写");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(HubPresetLoader.PresetPathEnvVar, origPresetEnv);
+        }
+
         return Task.CompletedTask;
     }
 
@@ -1052,11 +1107,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"16.6","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"16.7","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"16.6"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"16.7"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1097,10 +1152,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "16.6", $"HubVersion 应动态读取根级 Directory.Build.props 为 16.6，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "16.7", $"HubVersion 应动态读取根级 Directory.Build.props 为 16.7，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("16.6+a972971") == "16.6", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("16.6.2") == "16.6.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("16.7+a972971") == "16.7", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("16.7.2") == "16.7.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1486,7 +1541,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"16.6","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"16.7","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -1708,6 +1763,307 @@ redirect_output_log = false
 
         string? unrelatedParsed = StandaloneServerHost.ParseSteamAppIdFromManifestContent(acfOther, "The Bazaar");
         Assert(unrelatedParsed == null, "非 The Bazaar 的 appmanifest 不得误命中");
+    }
+
+    private static Task TestIndependentStateDirectoryAndLegacyMigrationAsync(string sandboxRoot)
+    {
+        string caseRoot = Path.Combine(sandboxRoot, "case19_state_migration");
+        string fakeLocalAppData = Path.Combine(caseRoot, "LocalAppData");
+        string fakeReleaseServerDir = Path.Combine(caseRoot, "release_v16_4", "server");
+        string legacyStateDir = Path.Combine(fakeReleaseServerDir, "state");
+        Directory.CreateDirectory(legacyStateDir);
+
+        byte[] fakeSqliteBytes = Encoding.ASCII.GetBytes("SQLite format 3\0").Concat(Encoding.UTF8.GetBytes("LEGACY_DB_PAYLOAD_V1")).ToArray();
+        File.WriteAllBytes(Path.Combine(legacyStateDir, "bazaar.db"), fakeSqliteBytes);
+        File.WriteAllText(Path.Combine(legacyStateDir, "mods_state.json"), "{\"enabled\":[\"m1\"]}", Utf8NoBom);
+
+        // 1. 解析目标目录必须独立于解压包目录（位于 LocalAppData\BazaarHub\state）
+        string expectedCanonical = Path.GetFullPath(Path.Combine(fakeLocalAppData, "BazaarHub", "state"));
+        string resolved = StandaloneServerHost.ResolveAndMigrateStateDirectory(
+            fakeReleaseServerDir,
+            dataDir: null,
+            localAppDataOverride: fakeLocalAppData);
+
+        Assert(string.Equals(resolved, expectedCanonical, StringComparison.OrdinalIgnoreCase),
+            $"发布态存档目录应独立落盘于 {expectedCanonical}，实际：{resolved}");
+        Assert(File.Exists(Path.Combine(resolved, "bazaar.db")), "首次运行应自动从 legacy server\\state 迁移 bazaar.db");
+        Assert(File.Exists(Path.Combine(resolved, "mods_state.json")), "首次运行应同步迁移 mods_state.json");
+        Assert(File.Exists(Path.Combine(resolved, ".migrated_from_legacy.json")), "应落盘迁移印记 .migrated_from_legacy.json");
+        Assert(File.Exists(Path.Combine(legacyStateDir, "bazaar.db")), "迁移必须非破坏性，不得删除旧目录原文件");
+
+        // 2. 若独立目录已有更新存档，再次切换新版本解压目录绝不得被旧目录覆盖
+        byte[] newerDbBytes = Encoding.ASCII.GetBytes("SQLite format 3\0").Concat(Encoding.UTF8.GetBytes("NEWER_CANONICAL_SAVE")).ToArray();
+        File.WriteAllBytes(Path.Combine(resolved, "bazaar.db"), newerDbBytes);
+        string resolved2 = StandaloneServerHost.ResolveAndMigrateStateDirectory(
+            fakeReleaseServerDir,
+            dataDir: null,
+            localAppDataOverride: fakeLocalAppData);
+        Assert(File.ReadAllBytes(Path.Combine(resolved2, "bazaar.db")).SequenceEqual(newerDbBytes),
+            "已存在独立存档时绝不得被旧版目录覆盖");
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestUpdateArtifactHygieneServiceAsync(string sandboxRoot)
+    {
+        string caseRoot = Path.Combine(sandboxRoot, "case20_hygiene");
+        string fakeLocalAppData = Path.Combine(caseRoot, "LocalAppData");
+        string gameDir = Path.Combine(caseRoot, "game");
+        string serverDir = Path.Combine(caseRoot, "server");
+
+        string pluginsPrev = Path.Combine(gameDir, LauncherConstants.BackupRootFolderName, "plugins_prev");
+        string originalBackup = Path.Combine(gameDir, LauncherConstants.BackupRootFolderName, "original");
+        string stagingDir = Path.Combine(gameDir, "_BazaarHubStaging", "tx_aborted");
+        string pluginsDir = Path.Combine(gameDir, "BepInEx", "plugins");
+        string modsDir = Path.Combine(gameDir, "BepInEx", "mods", "my_mod");
+        string stateDir = Path.Combine(serverDir, "state");
+        string snapshotDir = SaveBackupService.GetAutoSnapshotDirectory(fakeLocalAppData);
+
+        Directory.CreateDirectory(pluginsPrev);
+        Directory.CreateDirectory(originalBackup);
+        Directory.CreateDirectory(stagingDir);
+        Directory.CreateDirectory(pluginsDir);
+        Directory.CreateDirectory(modsDir);
+        Directory.CreateDirectory(stateDir);
+        Directory.CreateDirectory(snapshotDir);
+
+        // 造 4 份旧插件 .bak（应保留最新 2 份、删除最老 2 份）
+        for (int i = 1; i <= 4; i++)
+        {
+            string p = Path.Combine(pluginsPrev, $"BazaarLauncher.dll.2026121{i}_120000.bak");
+            File.WriteAllText(p, $"bak_{i}", Utf8NoBom);
+            File.SetLastWriteTimeUtc(p, DateTime.UtcNow.AddMinutes(-10 * (5 - i)));
+        }
+
+        // 造中断暂存与孤立临时文件
+        File.WriteAllText(Path.Combine(stagingDir, "half_download.bin"), "stale", Utf8NoBom);
+        string orphanTmp = Path.Combine(pluginsDir, "BazaarLauncher.dll.tmp_deadbeef");
+        File.WriteAllText(orphanTmp, "orphan", Utf8NoBom);
+
+        // 造 7 份导入前自动快照（应保留最新 5 份）
+        for (int i = 1; i <= 7; i++)
+        {
+            string s = Path.Combine(snapshotDir, $"auto_before_import_2026121{i}_100000.bazaarsave.zip");
+            File.WriteAllText(s, $"snap_{i}", Utf8NoBom);
+            File.SetLastWriteTimeUtc(s, DateTime.UtcNow.AddMinutes(-10 * (8 - i)));
+        }
+
+        // 造严格受保护的业务文件（绝不可误删）
+        string origFile = Path.Combine(originalBackup, "boot.config");
+        string dbFile = Path.Combine(stateDir, "bazaar.db");
+        string modFile = Path.Combine(modsDir, "mod.json");
+        string livePlugin = Path.Combine(pluginsDir, "BazaarLauncher.dll");
+        string userManualZip = Path.Combine(snapshotDir, "my_manual_backup.bazaarsave.zip");
+        File.WriteAllText(origFile, "original", Utf8NoBom);
+        File.WriteAllText(dbFile, "db", Utf8NoBom);
+        File.WriteAllText(modFile, "{}", Utf8NoBom);
+        File.WriteAllText(livePlugin, "dll", Utf8NoBom);
+        File.WriteAllText(userManualZip, "manual", Utf8NoBom);
+
+        CleanupReport report = UpdateArtifactHygieneService.CleanUpdateResiduals(
+            gameDir: gameDir,
+            serverDir: serverDir,
+            localAppDataOverride: fakeLocalAppData);
+
+        Assert(report.RemovedFileCount >= 5, $"预期至少清理 5 个残留文件，实际：{report.RemovedFileCount}");
+        Assert(Directory.GetFiles(pluginsPrev, "*.bak").Length == 2, "plugins_prev 应精确保留最新 2 份 .bak");
+        Assert(!Directory.Exists(Path.Combine(gameDir, "_BazaarHubStaging")), "空 _BazaarHubStaging 应被移除");
+        Assert(!File.Exists(orphanTmp), "孤立 *.tmp_deadbeef 应被清理");
+        Assert(Directory.GetFiles(snapshotDir, "auto_before_import_*.bazaarsave.zip").Length == 5, "自动快照应轮转保留最新 5 份");
+
+        Assert(File.Exists(origFile), "硬保护失败：_BazaarHubBackups\\original 不得删除");
+        Assert(File.Exists(dbFile), "硬保护失败：state\\bazaar.db 不得删除");
+        Assert(File.Exists(modFile), "硬保护失败：mods 目录文件不得删除");
+        Assert(File.Exists(livePlugin), "硬保护失败：BazaarLauncher.dll 不得删除");
+        Assert(File.Exists(userManualZip), "硬保护失败：用户手动备份 .bazaarsave.zip 不得删除");
+
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestSaveBackupServiceAsync(string sandboxRoot)
+    {
+        string caseRoot = Path.Combine(sandboxRoot, "case21_save_backup");
+        string stateDir = Path.Combine(caseRoot, "state");
+        string restoreDir = Path.Combine(caseRoot, "restore_state");
+        string snapshotDir = Path.Combine(caseRoot, "snapshots");
+        Directory.CreateDirectory(stateDir);
+        Directory.CreateDirectory(restoreDir);
+
+        byte[] sqliteV1 = Encoding.ASCII.GetBytes("SQLite format 3\0").Concat(Encoding.UTF8.GetBytes("PLAYER_SAVE_V1_DATA")).ToArray();
+        byte[] sqliteOldTarget = Encoding.ASCII.GetBytes("SQLite format 3\0").Concat(Encoding.UTF8.GetBytes("EXISTING_TARGET_SAVE")).ToArray();
+        File.WriteAllBytes(Path.Combine(stateDir, "bazaar.db"), sqliteV1);
+        File.WriteAllText(Path.Combine(stateDir, "mods_state.json"), "{\"enabled\":[\"hextech\"]}", Utf8NoBom);
+        File.WriteAllBytes(Path.Combine(restoreDir, "bazaar.db"), sqliteOldTarget);
+
+        var prefs = new HubPreferences
+        {
+            CustomServerUrl = "http://secret-private-host.example:9999",
+            SavedCustomServers = new List<string> { "http://secret-token-url.example/api?token=TOPSECRET" },
+            SelectedMode = ServerMode.CustomServer
+        };
+
+        string exportedZip = Path.Combine(caseRoot, "out.bazaarsave.zip");
+        SaveBackupOperationResult expRes = SaveBackupService.ExportOfflineStandaloneBackup(
+            stateDir, exportedZip, prefs, playerName: "测试侠", hubVersion: "16.4");
+        Assert(expRes.Success && File.Exists(exportedZip), $"离线导出失败：{expRes.Message}");
+
+        // 验证零私服 IP / 零自定义 URL / 零 Token 泄露
+        using (ZipArchive arch = ZipFile.OpenRead(exportedZip))
+        {
+            foreach (ZipArchiveEntry e in arch.Entries)
+            {
+                if (e.FullName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var sr = new StreamReader(e.Open(), Encoding.UTF8);
+                    string text = sr.ReadToEnd();
+                    Assert(!text.Contains("secret-private-host", StringComparison.OrdinalIgnoreCase), $"导出包泄露了私服地址：{e.FullName}");
+                    Assert(!text.Contains("TOPSECRET", StringComparison.OrdinalIgnoreCase), $"导出包泄露了 Token：{e.FullName}");
+                }
+            }
+        }
+
+        // 验证导入前自动创建快照 + 恢复目标库
+        SaveBackupOperationResult impRes = SaveBackupService.ImportOfflineStandaloneBackup(
+            exportedZip, restoreDir, snapshotDir);
+        Assert(impRes.Success, $"离线导入失败：{impRes.Message}");
+        Assert(!string.IsNullOrEmpty(impRes.AutoSnapshotPath) && File.Exists(impRes.AutoSnapshotPath), "导入前必须自动创建现有存档回滚快照");
+        Assert(File.ReadAllBytes(Path.Combine(restoreDir, "bazaar.db")).SequenceEqual(sqliteV1), "恢复后的 bazaar.db 应与导出源逐字节一致");
+
+        // 验证 Zip-Slip 拦截
+        string evilZip = Path.Combine(caseRoot, "evil_zipslip.bazaarsave.zip");
+        using (var fs = new FileStream(evilZip, FileMode.Create, FileAccess.Write))
+        using (var arch = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            ZipArchiveEntry evil = arch.CreateEntry("../pwned.txt");
+            using var sw = new StreamWriter(evil.Open());
+            sw.Write("bad");
+        }
+        SaveBackupInspectionResult evilInspect = SaveBackupService.InspectAndValidateBackupZip(evilZip);
+        Assert(!evilInspect.IsValid && evilInspect.ErrorMessage.Contains("Zip-Slip", StringComparison.OrdinalIgnoreCase),
+            $"Zip-Slip 必须被拦死，实际：{evilInspect.ErrorMessage}");
+
+        // 验证篡改 SQLite 头拦截
+        string badDbZip = Path.Combine(caseRoot, "bad_db.bazaarsave.zip");
+        using (var fs = new FileStream(badDbZip, FileMode.Create, FileAccess.Write))
+        using (var arch = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(arch.CreateEntry("manifest.json").Open()))
+            {
+                sw.Write("{\"format\":\"bazaar-save-backup\",\"schemaVersion\":1}");
+            }
+            using (var sw = new StreamWriter(arch.CreateEntry("standalone/bazaar.db").Open()))
+            {
+                sw.Write("NOT_A_REAL_SQLITE_FILE");
+            }
+        }
+        SaveBackupInspectionResult badDbInspect = SaveBackupService.InspectAndValidateBackupZip(badDbZip);
+        Assert(!badDbInspect.IsValid, "非法 SQLite 文件头的备份包必须被拦截");
+
+        // 验证纯跨端 JSON 包（如安卓导出）在离线模式触发 RequiresServerImport=true
+        string portableJsonZip = Path.Combine(caseRoot, "android_portable.bazaarsave.zip");
+        using (var fs = new FileStream(portableJsonZip, FileMode.Create, FileAccess.Write))
+        using (var arch = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(arch.CreateEntry("manifest.json").Open()))
+            {
+                sw.Write("{\"format\":\"bazaar-save-backup\",\"schemaVersion\":1,\"source\":\"android-app\",\"playerName\":\"手机玩家\"}");
+            }
+            using (var sw = new StreamWriter(arch.CreateEntry("account-save.json").Open()))
+            {
+                sw.Write("{\"career\":{}}");
+            }
+        }
+        SaveBackupOperationResult needServerRes = SaveBackupService.ImportOfflineStandaloneBackup(portableJsonZip, restoreDir, snapshotDir);
+        Assert(!needServerRes.Success && needServerRes.RequiresServerImport, "纯跨端 JSON 备份在离线模式应指示 RequiresServerImport=true");
+
+        await Task.CompletedTask;
+    }
+
+    private static async Task TestWave4HubModDeleteFoilAndFourTabsAsync(string sandboxRoot)
+    {
+        // 1. 校验双端统一 4 栏同构命名与顺序
+        string[] expectedNav = { "启动与换服", "Mod 与换肤", "工坊与编排", "存档与诊断" };
+        Assert(UI.MainForm.UnifiedNavTitles.SequenceEqual(expectedNav),
+            $"MainForm.UnifiedNavTitles 必须严格对齐双端 4 栏，实际：{string.Join(" / ", UI.MainForm.UnifiedNavTitles)}");
+
+        // 2. 本地 Mod 扫描 + 纯视觉换肤置顶合并
+        string gameDir = Path.Combine(sandboxRoot, "case22_hub_mods");
+        string skinModDir = Path.Combine(gameDir, "BepInEx", "mods", "vanessa-skin-pack");
+        string normalModDir = Path.Combine(gameDir, "BepInEx", "mods", "alpha-cards-mod");
+        string downloadsDir = Path.Combine(gameDir, "BepInEx", "config", "BazaarModCache", "downloads");
+        Directory.CreateDirectory(skinModDir);
+        Directory.CreateDirectory(normalModDir);
+        Directory.CreateDirectory(downloadsDir);
+
+        File.WriteAllText(Path.Combine(skinModDir, "mod.json"),
+            "{\"id\":\"vanessa-skin-pack\",\"name\":\"瓦妮莎视觉换肤\",\"version\":\"1.2.0\",\"author\":\"tester\",\"isVisualOnly\":true}", Utf8NoBom);
+        File.WriteAllText(Path.Combine(normalModDir, "mod.json"),
+            "{\"id\":\"alpha-cards-mod\",\"name\":\"Alpha卡牌包\",\"version\":\"1.0.0\",\"author\":\"tester\",\"isVisualOnly\":false}", Utf8NoBom);
+        File.WriteAllText(Path.Combine(downloadsDir, "vanessa-skin-pack.bazaarmod.zip"), "dummy-zip", Utf8NoBom);
+
+        List<HubCommunityModItem> localScanned = CommunityModClient.ScanLocalInstalledMods(gameDir);
+        Assert(localScanned.Count == 2, $"应扫描到 2 个本地 Mod，实际 {localScanned.Count}");
+        Assert(localScanned[0].ModId == "vanessa-skin-pack" && localScanned[0].IsVisualOnly,
+            "纯视觉换肤包必须置顶并标记 IsVisualOnly=true");
+
+        // 3. 验证删除卸载安全路径穿越拦截 + 本地与服务端 DELETE /api/workshop/mods/{modId} + /api/account/foil-skins 往返
+        string? deletedServerModId = null;
+        bool foilUnlockAll = false;
+        bool foilAutoEquip = false;
+
+        await RunMockHttpServerAsync(async (path, ctx) =>
+        {
+            if (ctx.Request.HttpMethod.Equals("DELETE", StringComparison.OrdinalIgnoreCase)
+                && path.StartsWith("/api/workshop/mods/", StringComparison.OrdinalIgnoreCase))
+            {
+                deletedServerModId = Uri.UnescapeDataString(path["/api/workshop/mods/".Length..]);
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes("{\"ok\":true}"));
+                return;
+            }
+            if (path.Equals("/api/account/foil-skins", StringComparison.OrdinalIgnoreCase))
+            {
+                if (ctx.Request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                    using var reqDoc = JsonDocument.Parse(await sr.ReadToEndAsync());
+                    foilUnlockAll = reqDoc.RootElement.GetProperty("unlockAllFoilCardSkins").GetBoolean();
+                    foilAutoEquip = reqDoc.RootElement.GetProperty("autoEquipAllFoilSkins").GetBoolean();
+                }
+                string body = JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    unlockAllFoilCardSkins = foilUnlockAll,
+                    autoEquipAllFoilSkins = foilAutoEquip,
+                    totalFoilCardSkins = 1241,
+                    ownedFoilCardSkins = foilUnlockAll ? 1241 : 0
+                });
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(body));
+                return;
+            }
+            await WriteResponseAsync(ctx, 404, "text/plain", Utf8NoBom.GetBytes("not found"));
+        }, async baseUrl =>
+        {
+            using var client = new CommunityModClient();
+
+            // 路径穿越 ID 必须被拦截
+            var evilDel = await client.DeleteModAsync(baseUrl, "../escape", gameDir, "tester");
+            Assert(!evilDel.Ok && !evilDel.DeletedLocal && !evilDel.DeletedServer, "非法路径穿越 Mod ID 删除必须拦截");
+
+            // 合法删除应同时清理本地目录、下载缓存并向服务端发 DELETE
+            var delRes = await client.DeleteModAsync(baseUrl, "vanessa-skin-pack", gameDir, "tester");
+            Assert(delRes.Ok && delRes.DeletedLocal && delRes.DeletedServer, $"合法 Mod 卸载应同时删除本地与服务端：{delRes.Message}");
+            Assert(deletedServerModId == "vanessa-skin-pack", $"服务端应收到 DELETE /api/workshop/mods/vanessa-skin-pack，实际：{deletedServerModId}");
+            Assert(!Directory.Exists(skinModDir), "本地 Mod 目录应已被删除");
+            Assert(!File.Exists(Path.Combine(downloadsDir, "vanessa-skin-pack.bazaarmod.zip")), "本地缓存 zip 应已被删除");
+
+            // 全闪卡 GET 默认关 → POST 开启 → GET 验证
+            var f0 = await client.FetchFoilSkinsAsync(baseUrl, "tester");
+            Assert(f0.Ok && f0.State != null && !f0.State.UnlockAllFoilCardSkins && f0.State.TotalFoilCardSkins == 1241,
+                "全闪卡默认状态应为关且总量 1241");
+            var f1 = await client.UpdateFoilSkinsAsync(baseUrl, "tester", unlockAll: true, autoEquipAll: true);
+            Assert(f1.Ok && f1.State != null && f1.State.UnlockAllFoilCardSkins && f1.State.AutoEquipAllFoilSkins && f1.State.OwnedFoilCardSkins == 1241,
+                "全闪卡 POST 开启应回传 1241 已拥有与双开状态");
+        });
     }
 
     private static void Assert(bool condition, string message)

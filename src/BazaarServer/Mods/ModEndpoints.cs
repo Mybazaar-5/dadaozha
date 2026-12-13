@@ -495,7 +495,7 @@ public static class ModEndpoints
         int maxEnchantmentSlots = run != null
             ? BazaarCore.Models.HextechAugmentCatalog.ComputeMaxEnchantmentSlots(run.CustomRules, run.ActiveHextechIds)
             : 1;
-        var extraEnchantments = BuildMultiEnchantmentSideband(run, maxEnchantmentSlots);
+        var extraEnchantments = BuildMultiEnchantmentSideband(run, maxEnchantmentSlots, modHost.ActiveLocalization);
         var templateCatalog = modHost.GetVisualCatalogForRun(run);
         var heroPortraitBindings = new Dictionary<string, CustomCardVisualBinding>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in templateCatalog)
@@ -606,23 +606,19 @@ public static class ModEndpoints
         return (enchName, shortChar, "#E0E6F0", 80);
     }
 
-    private static string BuildEnchantmentEffectSummaryZh(BazaarCore.Runtime.CardInstance core, string enchName)
+    private static string BuildEnchantmentEffectSummaryZh(
+        BazaarCore.Runtime.CardInstance core,
+        string enchName,
+        BazaarCore.Data.ILocalizationStore? localization)
     {
+        // 统一走 TooltipFormatter 单附魔作用域渲染：优先输出官方中文译文并完整展开 {ability.e1}/{aura.e2}/{ability.e1.targets} 实时数值，
+        // 彻底根治 PC 与 Android 双端卡面副槽附魔出现未翻译英文与裸占位符问题。
+        var renderedLines = BazaarCore.Engine.TooltipFormatter.FormatEnchantmentTooltipsForInstance(core, enchName, localization);
+        if (renderedLines.Count > 0)
+            return string.Join(" ", renderedLines);
+
         if (core.Template.Enchantments != null && core.Template.Enchantments.TryGetValue(enchName, out var enchData))
         {
-            var locTips = enchData.Localization?.Tooltips;
-            if (locTips is { Count: > 0 })
-            {
-                var parts = new List<string>(locTips.Count);
-                for (int i = 0; i < locTips.Count; i++)
-                {
-                    string? raw = locTips[i]?.Content?.Text;
-                    if (!string.IsNullOrWhiteSpace(raw))
-                        parts.Add(raw.Trim());
-                }
-                if (parts.Count > 0)
-                    return string.Join(" ", parts);
-            }
             if (enchData.Attributes.Count > 0)
             {
                 var attrParts = new List<string>(enchData.Attributes.Count);
@@ -640,7 +636,8 @@ public static class ModEndpoints
 
     private static Dictionary<string, MultiEnchantmentSidebandDto> BuildMultiEnchantmentSideband(
         RunState? run,
-        int maxEnchantmentSlots)
+        int maxEnchantmentSlots,
+        BazaarCore.Data.ILocalizationStore? localization = null)
     {
         var result = new Dictionary<string, MultiEnchantmentSidebandDto>(StringComparer.Ordinal);
         if (run == null) return result;
@@ -720,7 +717,7 @@ public static class ModEndpoints
                     if (string.Equals(allEnchs[i], primaryEnch, StringComparison.OrdinalIgnoreCase))
                         continue;
                     var (zh, _, color, _) = ResolveEnchantmentDisplay(allEnchs[i]);
-                    string desc = BuildEnchantmentEffectSummaryZh(core, allEnchs[i]);
+                    string desc = BuildEnchantmentEffectSummaryZh(core, allEnchs[i], localization);
                     string line = $"<color={color}>【{zh}】</color>{desc}";
                     extraLines.Add(isCompactLayout ? $"<size=88%>{line}</size>" : line);
                 }
@@ -730,7 +727,7 @@ public static class ModEndpoints
             {
                 if (maxEnchantmentSlots >= BazaarCore.Runtime.CardInstance.UnlimitedEnchantmentSlots)
                 {
-                    string hint = $"<color=#B8C4D4>无上限附魔共存（当前 {allEnchs.Count} 种，同种去重）</color>";
+                    string hint = $"<color=#B8C4D4>可无限叠加不同附魔（当前已叠 {allEnchs.Count} 种）</color>";
                     extraLines.Add(isCompactLayout ? $"<size=84%>{hint}</size>" : hint);
                 }
                 else if (allEnchs.Count < maxEnchantmentSlots)

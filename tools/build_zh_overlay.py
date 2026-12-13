@@ -263,6 +263,15 @@ def collect_db_coverage(
             if isinstance(loc.get("Description"), dict):
                 record_text(loc["Description"].get("Text"), True, is_act)
 
+        # 同步核验 GameData.db tooltips 关键词说明表（含 Tempo 节奏等全部关键词）
+        for _, blob in conn.execute("SELECT Id, Data FROM tooltips"):
+            tt_map = json.loads(blob.decode("utf-8"))
+            if isinstance(tt_map, dict):
+                for entry in tt_map.values():
+                    if isinstance(entry, dict):
+                        record_text(entry.get("Tag"), True, True)
+                        record_text(entry.get("Keyword"), True, True)
+
         for hero in ("Common", "Hero8", "The Dragons"):
             record_text(hero, True, True)
 

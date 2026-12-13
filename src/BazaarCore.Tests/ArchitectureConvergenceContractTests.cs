@@ -8,6 +8,7 @@ using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
 using BazaarGameShared.Infra.Messages.GameSimEvents;
 using BazaarGameShared.Infra.Commands;
+using BazaarServer.Advisor;
 using BazaarServer.Data;
 using BazaarServer.Game;
 using Xunit;
@@ -325,6 +326,48 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.Contains("Hygiene.B040.ItemVFXController.OnDestroy", hySrc, StringComparison.Ordinal);
         Assert.Contains("Hygiene.B040.CardVFXController.Cleanup", hySrc, StringComparison.Ordinal);
         Assert.Contains("Hygiene.B039.SoundMenuHandler.OnSceneChanged", hySrc, StringComparison.Ordinal);
+        // B115 局内残留红线/沙暴双 Director 清扫 + 诊断包 7 次 PooledScrollRectBase 越界根治锚点 + #2651-B 经验条防隐形锚点
+        Assert.Contains("Hygiene.B115.BazaarVFXManager.CombatPlaybackDone", hySrc, StringComparison.Ordinal);
+        Assert.Contains("Hygiene.B115.PooledScrollRectBase.HandleNavigation", hySrc, StringComparison.Ordinal);
+        Assert.Contains("SanitizeCombatResidualVfxAndLines", hySrc, StringComparison.Ordinal);
+        Assert.Contains("Hygiene.B116.BoardUIController.Init", hySrc, StringComparison.Ordinal);
+        Assert.Contains("Hygiene.B116.BoardManager.OnPlayerPortraitPlaced", hySrc, StringComparison.Ordinal);
+        Assert.Contains("ReconcilePlayerExperienceBarVisibility", hySrc, StringComparison.Ordinal);
+
+        // #21/#23 货架纵深防线 + #2651-A 海克斯 UUIDv5 刷新同步 + #2649 主菜单胜负同步 + P0 云端上报预设同步锚点
+        string w5Src = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.Wave5Stability.cs")));
+        Assert.Contains("ClientLifecycleDecisionMath.IsEligibleChoiceLayoutCard", w5Src, StringComparison.Ordinal);
+        string modSyncSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Core", "ModContentSyncClient.cs")));
+        Assert.Contains("IsRfc4122UuidV5", modSyncSrc, StringComparison.Ordinal);
+        string gameSimPatchSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.GameSim.cs")));
+        Assert.Contains("OnRunConfigUpdateFromHttpClientPostfix", gameSimPatchSrc, StringComparison.Ordinal);
+        Assert.Contains("ResumeVisualInitPostfix", gameSimPatchSrc, StringComparison.Ordinal);
+        string hubPresetSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarHub", "Services", "HubPresetLoader.cs")));
+        Assert.Contains("SyncPresetToGameAndAppData", hubPresetSrc, StringComparison.Ordinal);
+        Assert.Contains("TryCacheRemoteUrlAsPresetIfAbsent", hubPresetSrc, StringComparison.Ordinal);
+        string bumpScriptSrc = File.ReadAllText(
+            Path.Combine(root, ".agents", "skills", "bazaar-release-pipeline", "scripts", "bump_and_package.py"));
+        Assert.Contains("resolve_deploy_remote_preset", bumpScriptSrc, StringComparison.Ordinal);
+        Assert.Contains("git-tracked payload/hub-presets.json absent", bumpScriptSrc, StringComparison.Ordinal);
+
+        // PC 端卡片 4 一键上报云端常驻入口 + 纯视觉换肤标注 + 默认皮与短前缀双端统一锚点 + 军师 HUD 防遮挡与 0.5x 慢放共享真值锚点
+        string extTabsSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.ExtendedTabs.cs")));
+        Assert.Contains("一键上报云端", extTabsSrc, StringComparison.Ordinal);
+        Assert.Contains("纯视觉换肤 · 不污染榜单与镜像", extTabsSrc, StringComparison.Ordinal);
+        string customVisSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "CustomContentVisualModule.cs")));
+        Assert.Contains("ClientLifecycleDecisionMath.IsDefaultHeroSkinAssetName", customVisSrc, StringComparison.Ordinal);
+        Assert.Contains("ClientLifecycleDecisionMath.MatchKnownHeroNameInText", customVisSrc, StringComparison.Ordinal);
+        string advisorHudSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "CombatAdvisorHudModule.cs")));
+        Assert.Contains("ShouldShowMonsterWinRateBadges", advisorHudSrc, StringComparison.Ordinal);
+        Assert.Contains("IsPrimaryTooltipVisible", advisorHudSrc, StringComparison.Ordinal);
+        Assert.Contains("/api/advisor/card-enchantments", advisorHudSrc, StringComparison.Ordinal);
 
         // 4. CompatAuditPatch*.cs 中 BoardManager.OnStateChanged 必须保持唯一有序合并入口（= 1）
         int onStateChangedRegistrations = 0;
@@ -596,6 +639,44 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.True(
             run.Cards.Values.Count(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Item) >= 2,
             "鱼饵（Chum）升级至白银时必须成功衍生食人鱼并保持协议出口一致");
+    }
+
+    [Fact]
+    public void Layer3_AdvisorCardEnchantments_ReturnsLocalizedAllEnchantmentsAndHandlesUnknownCard()
+    {
+        var shared = SharedGameDataFixture.Shared;
+        var advisor = new AdvisorService(new SessionStore());
+
+        // Cutlass（弯刀）在真实 GameData.db 中拥有多条官方附魔，返回必须按标准顺序且全带非空中文名与中文效果摘要
+        const string cutlassId = "7d270d9f-9201-4e1a-9d66-467e11d4b5c1";
+        var (status, resp) = advisor.GetCardEnchantments(accountId: null, templateId: cutlassId, tierRaw: "Gold", fallbackRepo: shared.Repo);
+
+        Assert.Equal(200, status);
+        Assert.True(resp.Ok);
+        Assert.Equal(cutlassId, resp.TemplateId, ignoreCase: true);
+        Assert.Equal("Gold", resp.Tier);
+        Assert.False(string.IsNullOrWhiteSpace(resp.CardName));
+        Assert.True(resp.Enchantments.Count >= 8, $"弯刀应返回 >=8 种附魔一览，实际 {resp.Enchantments.Count}");
+        Assert.All(resp.Enchantments, e =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(e.Type));
+            Assert.False(string.IsNullOrWhiteSpace(e.NameZh));
+            Assert.False(string.IsNullOrWhiteSpace(e.Summary));
+        });
+
+        // 未知卡牌返回 404，空 templateId 返回 400
+        var (status404, resp404) = advisor.GetCardEnchantments(null, "00000000-0000-0000-0000-000000000000", null, shared.Repo);
+        Assert.Equal(404, status404);
+        Assert.False(resp404.Ok);
+
+        var (status400, resp400) = advisor.GetCardEnchantments(null, " ", null, shared.Repo);
+        Assert.Equal(400, status400);
+        Assert.False(resp400.Ok);
+
+        // 核验 AdvisorEndpoints 已暴露共享路由 /api/advisor/card-enchantments
+        string endpointsSrc = StripSingleLineComments(
+            File.ReadAllText(Path.Combine(ResolveMainRepoRoot(), "src", "BazaarServer", "Advisor", "AdvisorEndpoints.cs")));
+        Assert.Contains("/api/advisor/card-enchantments", endpointsSrc, StringComparison.Ordinal);
     }
 
     private static string StripSingleLineComments(string source)

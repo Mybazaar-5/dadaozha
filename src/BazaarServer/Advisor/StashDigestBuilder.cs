@@ -1139,9 +1139,10 @@ public static class StashDigestBuilder
     {
         if (entry.Enchantment is EEnchantmentType.Golden or EEnchantmentType.Shiny)
             return true;
-        string? coreEnch = entry.CoreCard?.Enchantment;
-        return string.Equals(coreEnch, "Golden", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(coreEnch, "Shiny", StringComparison.OrdinalIgnoreCase);
+        var core = entry.CoreCard;
+        if (core != null)
+            return core.HasEnchantment("Golden") || core.HasEnchantment("Shiny");
+        return false;
     }
 
     // =========================================================================

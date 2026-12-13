@@ -1159,6 +1159,7 @@ public sealed class PlayerState
             Wins = Wins,
             Losses = Losses,
             FatesUsed = FatesUsed,
+            MaxEnchantmentSlots = MaxEnchantmentSlots,
             PortraitIndex = PortraitIndex,
             InitialCombatShield = Math.Max(0, InitialCombatShield),
             InitialCombatBurn = Math.Max(0, InitialCombatBurn),

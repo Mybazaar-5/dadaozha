@@ -551,7 +551,7 @@ public static class MutatorCatalog
         new(TurboFrenzy, "极速狂潮", "全员物品冷却 -35%（下限 500ms），沙暴提前 5 秒启动", "pace", +0.25, IsPositive: false,
             TargetHook: "CombatSimulator",
             Parameters: new Dictionary<string, double> { ["cooldownReductionPct"] = 0.35, ["minCooldownMs"] = 500, ["sandstormOffsetMs"] = -5000 }),
-        new(AllEnchanted, "万物附魔", "商店、战利品、奇遇生成的所有物品 100% 附带合法随机附魔，且单件物品附魔槽上限 +1（迷你不占槽）", null, +0.15, IsPositive: true,
+        new(AllEnchanted, "万物附魔", "商店、战利品、奇遇生成的所有物品 100% 附带随机附魔，且单件物品附魔槽上限 +1（迷你不占槽）", null, +0.15, IsPositive: true,
             TargetHook: "ShopEngine/SpawnQuery",
             Parameters: new Dictionary<string, double> { ["enchantChance"] = 1.0 }),
         new(DoubleEconomy, "双倍经济", "初始金币、每日收入、战斗与卖卡金币全部 ×2，物价不变", "econ", -0.10, IsPositive: true,
@@ -2196,7 +2196,7 @@ public static class HextechAugmentCatalog
             InstantGold: 6, InstantUnlockSlots: 2),
 
         new("hex_s_head_tail_link", HextechTier.Silver, "白银", "首尾呼应", "Head-Tail Link",
-            "战前盘面最左侧与最右侧两件物品互相共享彼此全部合法可见词条。",
+            "战前盘面最左侧与最右侧两件物品互相共享彼此全部物品类型标签（如武器/科技/好友等，不含附魔）。",
             ConflictGroup: "hex_tag_share", ScoreMultiplierDelta: 0.05,
             BaseVisualTemplateId: ComputeVirtualGuidString("hex_s_head_tail_link"), AccentColor: "#C0C8D4",
             IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
@@ -2362,7 +2362,7 @@ public static class HextechAugmentCatalog
             TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_g_arcane_forging", HextechTier.Gold, "黄金", "秘法锻造", "Arcane Forging",
-            "商店与战利品生成的物品 50% 概率自带合法随机附魔，商店高阶权重 +20%。",
+            "商店与战利品生成的物品 50% 概率自带随机附魔，商店高阶权重 +20%。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.10,
             BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_arcane_forging"), AccentColor: "#F5C542",
             ShopHighTierBonusPct: 20.0, ShopEnchantChance: 0.50),
@@ -2393,7 +2393,7 @@ public static class HextechAugmentCatalog
             InstantGold: 8, InstantLevelUp: 1),
 
         new("hex_g_center_hub", HextechTier.Gold, "黄金", "中心枢纽", "Center Hub",
-            "盘面正中央位置（最靠近第 5 格中心）的物品，战前同时继承左右相邻两件物品的全部合法可见词条。",
+            "盘面正中央位置（最靠近第 5 格中心）的物品，战前同时继承左右相邻两件物品的全部物品类型标签（如武器/科技/好友等，不含附魔）。",
             ConflictGroup: "hex_tag_share", ScoreMultiplierDelta: 0.10,
             BaseVisualTemplateId: ComputeVirtualGuidString("hex_g_center_hub"), AccentColor: "#F5C542",
             IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
@@ -2535,7 +2535,7 @@ public static class HextechAugmentCatalog
             BonusMulticast: 1, IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.PreCombat),
 
         new("hex_p_prismatic_armory", HextechTier.Prismatic, "棱彩", "棱彩军械库", "Prismatic Armory",
-            "商店/战利品/奇遇 100% 带合法随机附魔，每件物品附魔槽上限 +1（可与万物附魔叠至 3 层，迷你不占槽），对手盘面随机追加 1 层附魔，并立刻赠 1 件带附魔随机黄金物品。",
+            "商店/战利品/奇遇 100% 带随机附魔，每件物品附魔槽上限 +1（可与万物附魔叠至 3 层，迷你不占槽），对手盘面随机追加 1 层附魔，并立刻赠 1 件带附魔随机黄金物品。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.18,
             BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_prismatic_armory"), AccentColor: "#C084FC",
             InstantEnchantedGoldItems: 1, ShopEnchantChance: 1.0, ExtraEnchantmentSlots: 1, OpponentRandomBonusEnchantment: true),
@@ -2580,7 +2580,7 @@ public static class HextechAugmentCatalog
             InstantMaxHealth: 350, InstantLevelUp: 1, InstantPrestige: 5, ShopHighTierBonusPct: 35.0, MonsterLootTierBonus: 1),
 
         new("hex_p_all_tags_unified", HextechTier.Prismatic, "棱彩", "万物同源", "All Tags Unified",
-            "战前背包与战场上全部物品共享合法可见词条，同时己方盘面每种不同词条提供 +4% 全效能（上限 +40%）。",
+            "战前背包与战场上全部物品共享彼此物品类型标签（如武器/科技/好友等，不含附魔），同时己方盘面每种不同标签提供 +4% 全效能（上限 +40%）。",
             ConflictGroup: "hex_tag_share", ScoreMultiplierDelta: 0.20,
             BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_all_tags_unified"), AccentColor: "#C084FC",
             TriggerPriority: HextechTriggerPriority.PreCombat),
@@ -2676,7 +2676,7 @@ public static class HextechAugmentCatalog
             IsOpponentCombatEligible: true, TriggerPriority: HextechTriggerPriority.Medium),
 
         new("hex_p_obsidian_forging", HextechTier.Prismatic, "棱彩", "曜石铸魂", "Obsidian Forging",
-            "每 2 天早晨自动为盘面最左侧 1 件未附魔物品打上随机合法附魔，且出售带附魔物品时额外获得 +10 金币。",
+            "每 2 天早晨自动为盘面最左侧 1 件未附魔物品打上随机附魔，且出售带附魔物品时额外获得 +10 金币。",
             ConflictGroup: null, ScoreMultiplierDelta: 0.18,
             BaseVisualTemplateId: ComputeVirtualGuidString("hex_p_obsidian_forging"), AccentColor: "#C084FC"),
 

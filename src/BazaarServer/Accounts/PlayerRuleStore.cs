@@ -105,6 +105,20 @@ public sealed class PlayerRuleStore
     public CustomRunRuleSet Reset(string accountId)
         => Set(accountId, CreateDefaultRules());
 
+    /// <summary>使指定账号的内存规则缓存失效（存档导入后立即从 SQLite 重新加载）。</summary>
+    public void InvalidateCache(Guid accountId) => InvalidateCache(accountId.ToString("D"));
+
+    /// <summary>使指定账号的内存规则缓存失效（存档导入后立即从 SQLite 重新加载）。</summary>
+    public void InvalidateCache(string accountId)
+    {
+        string key = NormalizeKey(accountId);
+        if (string.IsNullOrEmpty(key)) return;
+        lock (GetStripeLock(key))
+        {
+            _cache.TryRemove(key, out _);
+        }
+    }
+
     private static CustomRunRuleSet CreateDefaultRules()
         => new() { SchemaVersion = CustomRunRuleSet.CurrentSchemaVersion };
 

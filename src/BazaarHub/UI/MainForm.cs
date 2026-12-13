@@ -15,7 +15,16 @@ namespace BazaarHub.UI;
 /// </summary>
 public sealed class MainForm : Form
 {
-    private readonly HubPresetConfig _preset = HubPresetRegistry.Current;
+    /// <summary>Phase 2 双端 100% 同构层 A 四栏导航契约（同名、同位、同序）。</summary>
+    public static readonly string[] UnifiedNavTitles =
+    {
+        "启动与换服",
+        "Mod 与换肤",
+        "工坊与编排",
+        "存档与诊断"
+    };
+
+    private HubPresetConfig _preset = HubPresetRegistry.Current;
     private readonly GameLocatorService _locator = new();
     private readonly LauncherConfigService _configService = new();
     private readonly ServerProbeService _probeService = new();
@@ -24,13 +33,13 @@ public sealed class MainForm : Form
     private readonly StandaloneServerHost _standaloneHost = new();
     private readonly DiagnosticsExportService _diagService = new();
     private readonly CommunityModClient _communityClient = new();
+    private readonly HttpClient _saveBackupHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
     private readonly ToolTip _toolTip = HubTheme.CreateDarkToolTip();
 
     private readonly NavSidebarButton _navLaunch;
     private readonly NavSidebarButton _navSync;
-    private readonly NavSidebarButton _navPerf;
-    private readonly NavSidebarButton _navDiag;
     private readonly NavSidebarButton _navWorkshop;
+    private readonly NavSidebarButton _navDiag;
 
     private readonly Label _lblSidebarMode;
     private readonly Label _lblSidebarGame;
@@ -46,8 +55,9 @@ public sealed class MainForm : Form
     private readonly Panel _contentHost;
     private readonly QuickLaunchPage _launchPage;
     private readonly UpdateSyncPage _syncPage;
-    private readonly PerformanceTunerPage _perfPage;
+    private readonly WorkshopAndPlannerPage _workshopPlannerPage;
     private readonly DiagnosticsPage _diagPage;
+    private readonly PerformanceTunerPage _perfPage;
 
     private readonly Dictionary<ServerMode, ServerProbeResult> _probeResults = new();
     private readonly CancellationTokenSource _formCts = new();
@@ -62,9 +72,11 @@ public sealed class MainForm : Form
     private bool _isApplyingPerf;
     private bool _isExportingDiagnostics;
     private bool _isTransferringMod;
+    private bool _isBusySaveOperation;
     private bool _resourcesDisposed;
     private bool _communityModsLoadedOnce;
     private bool _perfOptionsEditedInHub;
+    private bool _inPerfSubView;
     private int _currentPageIndex = -1;
     private Bitmap? _brandIconBitmap;
     private Icon? _appWindowIcon;
@@ -136,36 +148,22 @@ public sealed class MainForm : Form
         };
         navContainer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        navContainer.Controls.Add(CreateNavGroupLabel("核心控制台"));
+        navContainer.Controls.Add(CreateNavGroupLabel("核心控制台（双端统一 4 栏）"));
 
-        _navLaunch = new NavSidebarButton { Text = "快速启动与选服", Icon = HubIconKind.Launch, Dock = DockStyle.Top, Height = 44, Margin = new Padding(0, 0, 0, 4) };
-        _navSync = new NavSidebarButton { Text = "更新与 Mod 同步", Icon = HubIconKind.Sync, Dock = DockStyle.Top, Height = 44, Margin = new Padding(0, 0, 0, 4) };
-        _navPerf = new NavSidebarButton { Text = "本体性能调优", Icon = HubIconKind.Tuning, Dock = DockStyle.Top, Height = 44, Margin = new Padding(0, 0, 0, 4) };
-        _navDiag = new NavSidebarButton { Text = "自检与诊断日志", Icon = HubIconKind.Diagnostics, Dock = DockStyle.Top, Height = 44, Margin = new Padding(0, 0, 0, 14) };
+        _navLaunch = new NavSidebarButton { Text = UnifiedNavTitles[0], Icon = HubIconKind.Launch, Dock = DockStyle.Top, Height = 46, Margin = new Padding(0, 0, 0, 6) };
+        _navSync = new NavSidebarButton { Text = UnifiedNavTitles[1], Icon = HubIconKind.Sync, Dock = DockStyle.Top, Height = 46, Margin = new Padding(0, 0, 0, 6) };
+        _navWorkshop = new NavSidebarButton { Text = UnifiedNavTitles[2], Icon = HubIconKind.Workshop, BadgeText = "Web", Dock = DockStyle.Top, Height = 46, Margin = new Padding(0, 0, 0, 6) };
+        _navDiag = new NavSidebarButton { Text = UnifiedNavTitles[3], Icon = HubIconKind.Diagnostics, Dock = DockStyle.Top, Height = 46, Margin = new Padding(0, 0, 0, 6) };
 
         _navLaunch.Click += (_, _) => SelectPage(0);
         _navSync.Click += (_, _) => SelectPage(1);
-        _navPerf.Click += (_, _) => SelectPage(2);
+        _navWorkshop.Click += (_, _) => SelectPage(2);
         _navDiag.Click += (_, _) => SelectPage(3);
 
         navContainer.Controls.Add(_navLaunch);
         navContainer.Controls.Add(_navSync);
-        navContainer.Controls.Add(_navPerf);
-        navContainer.Controls.Add(_navDiag);
-
-        navContainer.Controls.Add(CreateNavGroupLabel("扩展生态"));
-
-        _navWorkshop = new NavSidebarButton
-        {
-            Text = "创意工坊编辑器",
-            Icon = HubIconKind.Workshop,
-            BadgeText = "Web",
-            Dock = DockStyle.Top,
-            Height = 44,
-            Margin = new Padding(0, 0, 0, 4)
-        };
-        _navWorkshop.Click += async (_, _) => await OpenWorkshopInBrowserAsync();
         navContainer.Controls.Add(_navWorkshop);
+        navContainer.Controls.Add(_navDiag);
 
         // 侧边栏底部状态卡
         var footerWrap = new Panel
@@ -390,10 +388,11 @@ public sealed class MainForm : Form
 
         _launchPage = new QuickLaunchPage { Dock = DockStyle.Fill, Visible = false };
         _syncPage = new UpdateSyncPage { Dock = DockStyle.Fill, Visible = false };
-        _perfPage = new PerformanceTunerPage { Dock = DockStyle.Fill, Visible = false };
+        _workshopPlannerPage = new WorkshopAndPlannerPage { Dock = DockStyle.Fill, Visible = false };
         _diagPage = new DiagnosticsPage { Dock = DockStyle.Fill, Visible = false };
+        _perfPage = new PerformanceTunerPage { Dock = DockStyle.Fill, Visible = false };
 
-        _contentHost.Controls.AddRange(new Control[] { _launchPage, _syncPage, _perfPage, _diagPage });
+        _contentHost.Controls.AddRange(new Control[] { _launchPage, _syncPage, _workshopPlannerPage, _diagPage, _perfPage });
 
         rightArea.Controls.Add(topBar, 0, 0);
         rightArea.Controls.Add(_contentHost, 0, 1);
@@ -411,29 +410,31 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// 切换到指定功能页（0=快速启动, 1=更新同步, 2=性能调优, 3=自检诊断）。
+    /// 切换到指定功能页（0=启动与换服, 1=Mod 与换肤, 2=工坊与编排, 3=存档与诊断）。
     /// </summary>
     public void SelectPage(int index)
     {
         int clamped = Math.Clamp(index, 0, 3);
-        if (_currentPageIndex == clamped) return;
+        if (_currentPageIndex == clamped && !_inPerfSubView) return;
         _currentPageIndex = clamped;
+        _inPerfSubView = false;
 
         _navLaunch.Selected = clamped == 0;
         _navSync.Selected = clamped == 1;
-        _navPerf.Selected = clamped == 2;
+        _navWorkshop.Selected = clamped == 2;
         _navDiag.Selected = clamped == 3;
 
         _contentHost.SuspendLayout();
         _launchPage.Visible = clamped == 0;
         _syncPage.Visible = clamped == 1;
-        _perfPage.Visible = clamped == 2;
+        _workshopPlannerPage.Visible = clamped == 2;
         _diagPage.Visible = clamped == 3;
+        _perfPage.Visible = false;
 
         Control active = clamped switch
         {
             1 => _syncPage,
-            2 => _perfPage,
+            2 => _workshopPlannerPage,
             3 => _diagPage,
             _ => _launchPage
         };
@@ -445,6 +446,25 @@ public sealed class MainForm : Form
             _communityModsLoadedOnce = true;
             _ = RefreshHubCommunityModsAsync();
         }
+    }
+
+    private void ShowPerformanceTunerSubView()
+    {
+        _currentPageIndex = 3;
+        _inPerfSubView = true;
+        _navLaunch.Selected = false;
+        _navSync.Selected = false;
+        _navWorkshop.Selected = false;
+        _navDiag.Selected = true;
+
+        _contentHost.SuspendLayout();
+        _launchPage.Visible = false;
+        _syncPage.Visible = false;
+        _workshopPlannerPage.Visible = false;
+        _diagPage.Visible = false;
+        _perfPage.Visible = true;
+        _perfPage.BringToFront();
+        _contentHost.ResumeLayout(true);
     }
 
     private void WireEvents()
@@ -485,13 +505,22 @@ public sealed class MainForm : Form
         _launchPage.LaunchRequested += async () => await LaunchWorkflowAsync();
         _launchPage.OpenWorkshopRequested += async () => await OpenWorkshopInBrowserAsync();
         _launchPage.ToggleLocalServerRequested += async () => await ToggleStandaloneServerAsync();
+        _launchPage.ExportSaveBackupRequested += async () => await ExportSaveBackupAsync();
+        _launchPage.ImportSaveBackupRequested += async () => await ImportSaveBackupAsync();
+        _launchPage.OpenSaveDirRequested += OpenSaveStateDirectory;
+        _launchPage.CleanResidualsRequested += RunCleanUpdateResiduals;
+        _launchPage.ShowUpdateGuideRequested += ShowPcUpdateAndSaveGuideDialog;
 
-        // 页面 2：更新与 Mod 同步
+        // 页面 2：Mod 与换肤
         _syncPage.SyncRequested += async applyDownloads => await RunManualSyncAsync(applyDownloads);
         _syncPage.OpenWorkshopRequested += async () => await OpenWorkshopInBrowserAsync();
+        _syncPage.CleanResidualsRequested += RunCleanUpdateResiduals;
+        _syncPage.ShowUpdateGuideRequested += ShowPcUpdateAndSaveGuideDialog;
         _syncPage.RefreshCommunityModsRequested += async () => await RefreshHubCommunityModsAsync();
         _syncPage.DownloadCommunityModRequested += async modId => await DownloadHubCommunityModAsync(modId);
+        _syncPage.DeleteCommunityModRequested += async modId => await DeleteHubCommunityModAsync(modId);
         _syncPage.UploadLocalModRequested += async () => await UploadHubLocalModAsync();
+        _syncPage.FoilSkinsToggleRequested += async (unlockAll, autoEquipAll) => await UpdateHubFoilSkinsAsync(unlockAll, autoEquipAll);
         _syncPage.OpenModCacheRequested += () =>
         {
             if (_gameInstall?.IsValidGameInstall == true)
@@ -502,16 +531,26 @@ public sealed class MainForm : Form
             }
             else
             {
-                MessageBox.Show(this, "请先在「快速启动与选服」定位有效的游戏目录。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "请先在「启动与换服」定位有效的游戏目录。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         };
 
-        // 页面 3：本体性能调优
+        // 页面 3：工坊与编排（外跳系统浏览器 /workshop 与 /planner）
+        _workshopPlannerPage.OpenWorkshopRequested += async () => await OpenWorkshopInBrowserAsync();
+        _workshopPlannerPage.OpenPlannerRequested += async () => await OpenPlannerInBrowserAsync();
+
+        // 本体性能调优（整合于「存档与诊断」二级入口，保留全部能力）
         _perfPage.UserModifiedOptions += () => _perfOptionsEditedInHub = true;
         _perfPage.ApplyTuningRequested += async options => await ApplyPerformanceTuningAsync(options);
         _perfPage.RestorePureOfficialRequested += async () => await RestorePureOfficialAsync();
 
-        // 页面 4：自检与诊断
+        // 页面 4：存档与诊断
+        _diagPage.ExportSaveBackupRequested += async () => await ExportSaveBackupAsync();
+        _diagPage.ImportSaveBackupRequested += async () => await ImportSaveBackupAsync();
+        _diagPage.OpenSaveDirRequested += OpenSaveStateDirectory;
+        _diagPage.CleanResidualsRequested += RunCleanUpdateResiduals;
+        _diagPage.ShowUpdateGuideRequested += ShowPcUpdateAndSaveGuideDialog;
+        _diagPage.OpenPerformanceTunerRequested += ShowPerformanceTunerSubView;
         _diagPage.OpenGameDirRequested += () => OpenDirectorySafely(_gameInstall?.GameDirectory);
         _diagPage.OpenBepInExLogDirRequested += () =>
         {
@@ -620,6 +659,7 @@ public sealed class MainForm : Form
             _perfPage.LoadOptions(_preferences.PerformanceOptions);
 
             LocateGame(forceFullScan: false);
+            RefreshSaveDirectoryDisplay();
             await RefreshAllServerProbesAsync();
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
@@ -686,6 +726,7 @@ public sealed class MainForm : Form
             SyncLauncherPerfFromCfgIfPresent(info.GameDirectory);
             BackupManifest manifest = _perfService.LoadBackupManifest(info.GameDirectory);
             _perfPage.UpdateBackupBanner(info.GameDirectory, manifest);
+            RefreshActivePresetAndSyncToGame(info.GameDirectory);
 
             AppendLog($"[成功] 已定位游戏目录：{info.GameDirectory}（{info.SourceHint}）");
         }
@@ -929,6 +970,7 @@ public sealed class MainForm : Form
         if (IsClosingOrDisposed) return;
         _launchPage.SetStandaloneServerRunning(_standaloneHost.IsManagedServerRunning);
         _launchPage.UpdateLocalStandaloneEndpoint(_standaloneHost.ActivePort, _standaloneHost.IsPortFallbackActive);
+        RefreshSaveDirectoryDisplay();
         UpdateGlobalStatusSummary();
     }
 
@@ -1148,7 +1190,7 @@ public sealed class MainForm : Form
             {
                 while (true)
                 {
-                    _launchPage.SetLaunchBusy(true, "正在连接服务端执行 SHA-256 增量更新检查...", 35);
+                    _launchPage.SetLaunchBusy(true, "正在连接服务端检查插件与 Mod 同步清单...", 35);
                     var progress = new Progress<SyncProgress>(p =>
                     {
                         if (IsClosingOrDisposed) return;
@@ -1165,6 +1207,7 @@ public sealed class MainForm : Form
                         cancellationToken: _formCts.Token);
                     if (IsClosingOrDisposed) return;
                     _syncPage.RenderReport(syncReport);
+                    RefreshActivePresetAndSyncToGame(gameDir, serverBase);
                     RefreshGameInstallSnapshotQuietly();
 
                     LaunchGateAction gate = LaunchSyncGate.Evaluate(syncReport);
@@ -1243,7 +1286,7 @@ public sealed class MainForm : Form
                         if (IsClosingOrDisposed) return;
                         if (choice != DialogResult.Yes)
                         {
-                            _launchPage.SetLaunchBusy(false, "已取消启动，可在「更新与 Mod 同步」页排查失败资源。", 0);
+                            _launchPage.SetLaunchBusy(false, "已取消启动，可在「插件与 Mod 同步」页排查失败资源。", 0);
                             return;
                         }
                         break;
@@ -1285,6 +1328,7 @@ public sealed class MainForm : Form
             }
 
             _launchPage.SetLaunchBusy(true, "正在启动《The Bazaar》客户端...", 95);
+            RefreshActivePresetAndSyncToGame(gameDir, serverBase);
             Process gameProc = _standaloneHost.LaunchGameAndWatch(
                 gameDir,
                 perfOptions,
@@ -1353,6 +1397,7 @@ public sealed class MainForm : Form
                 cancellationToken: _formCts.Token);
             if (IsClosingOrDisposed) return;
             _syncPage.RenderReport(report);
+            RefreshActivePresetAndSyncToGame(_gameInstall.GameDirectory, serverBase);
             RefreshGameInstallSnapshotQuietly();
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
@@ -1376,6 +1421,28 @@ public sealed class MainForm : Form
         }
     }
 
+    private void RefreshActivePresetAndSyncToGame(string? gameDir, string? fallbackRemoteUrl = null)
+    {
+        try
+        {
+            HubPresetLoader.SyncPresetToGameAndAppData(
+                gameDir,
+                explicitSourcePath: null,
+                fallbackRemoteUrl: fallbackRemoteUrl,
+                setProcessEnvVar: true,
+                log: null);
+            _preset = HubPresetRegistry.Refresh();
+            if (!IsClosingOrDisposed)
+            {
+                _diagPage.SetRemoteUploadAvailable(DiagnosticsExportService.ResolvePresetRemoteReportEndpoint(_preset) != null);
+            }
+        }
+        catch
+        {
+            // 预设同步失败不阻断启动器主流程
+        }
+    }
+
     private string? ResolveServerBaseForCommunity(bool showWarningIfNone)
     {
         string serverBase = ResolveActiveServerBase();
@@ -1393,24 +1460,38 @@ public sealed class MainForm : Form
     private async Task RefreshHubCommunityModsAsync()
     {
         if (IsClosingOrDisposed) return;
+        List<HubCommunityModItem> localMods = CommunityModClient.ScanLocalInstalledMods(_gameInstall?.GameDirectory);
         string? serverBase = ResolveServerBaseForCommunity(showWarningIfNone: false);
         if (string.IsNullOrWhiteSpace(serverBase))
         {
-            _syncPage.RenderCommunityMods(Array.Empty<HubCommunityModItem>(), "当前为纯净原版模式，未连接社区 Mod 服务器。", false);
+            string localMsg = localMods.Count > 0
+                ? $"纯净官方模式 · 已扫描到 {localMods.Count} 个本地 Mod（可点「删除卸载 Mod」清理本地目录）"
+                : "当前为纯净原版模式，未连接自建服。";
+            _syncPage.RenderCommunityMods(localMods, localMsg, localMods.Count > 0);
+            _syncPage.UpdateFoilSkinsState(null, "请切换至单机或联机模式后同步全闪卡开关");
             return;
         }
 
-        _syncPage.SetBusy(true, "正在拉取服务器和社区 Mod 列表...", 30);
-        string finalStatus = "社区 Mod 列表已刷新。";
+        _syncPage.SetBusy(true, "正在拉取服务端与本地 Mod / 纯视觉换肤包...", 30);
+        string finalStatus = "Mod 列表已刷新。";
         bool finalOk = true;
         try
         {
-            var (ok, mods, msg) = await _communityClient.FetchListAsync(serverBase, _launchPage.PlayerNameInput, _formCts.Token);
+            var (ok, serverMods, msg) = await _communityClient.FetchListAsync(serverBase, _launchPage.PlayerNameInput, _formCts.Token);
             if (IsClosingOrDisposed) return;
-            finalStatus = msg;
-            finalOk = ok;
-            _syncPage.RenderCommunityMods(mods, msg, ok);
-            AppendLog($"[社区 Mod] {msg}");
+            List<HubCommunityModItem> merged = CommunityModClient.MergeServerAndLocalMods(serverMods, localMods);
+            finalStatus = ok
+                ? $"{msg}（含本地已装 {localMods.Count} 个，纯视觉换肤包已置顶）"
+                : (localMods.Count > 0 ? $"{msg} · 已展示本地 {localMods.Count} 个 Mod" : msg);
+            finalOk = ok || localMods.Count > 0;
+            _syncPage.RenderCommunityMods(merged, finalStatus, finalOk);
+            AppendLog($"[Mod 与换肤] {finalStatus}");
+
+            var (foilOk, foilState, foilMsg) = await _communityClient.FetchFoilSkinsAsync(serverBase, _launchPage.PlayerNameInput, _formCts.Token);
+            if (!IsClosingOrDisposed)
+            {
+                _syncPage.UpdateFoilSkinsState(foilOk ? foilState : null, foilOk ? null : foilMsg);
+            }
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
         {
@@ -1420,9 +1501,9 @@ public sealed class MainForm : Form
             if (!IsClosingOrDisposed)
             {
                 finalStatus = $"拉取失败：{ex.Message}";
-                finalOk = false;
-                AppendLog($"[错误] 拉取社区 Mod 列表失败：{ex.Message}");
-                _syncPage.RenderCommunityMods(Array.Empty<HubCommunityModItem>(), finalStatus, false);
+                finalOk = localMods.Count > 0;
+                AppendLog($"[错误] 拉取 Mod 列表失败：{ex.Message}");
+                _syncPage.RenderCommunityMods(localMods, finalStatus, finalOk);
             }
         }
         finally
@@ -1432,6 +1513,69 @@ public sealed class MainForm : Form
                 _syncPage.SetBusy(false, finalStatus, finalOk ? 100 : 0);
             }
         }
+    }
+
+    private async Task DeleteHubCommunityModAsync(string modId)
+    {
+        if (_isTransferringMod || IsClosingOrDisposed || string.IsNullOrWhiteSpace(modId)) return;
+        string? serverBase = ResolveServerBaseForCommunity(showWarningIfNone: false);
+        _isTransferringMod = true;
+        _syncPage.SetBusy(true, $"正在删除卸载 Mod「{modId}」...", 45);
+        try
+        {
+            var (ok, _, _, msg) = await _communityClient.DeleteModAsync(
+                serverBase,
+                modId,
+                _gameInstall?.GameDirectory,
+                _launchPage.PlayerNameInput,
+                _formCts.Token);
+            if (IsClosingOrDisposed) return;
+            AppendLog($"[Mod 卸载] {modId}：{msg}");
+            MessageBox.Show(this, msg, ok ? "删除卸载完成" : "删除卸载提示", MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            if (!IsClosingOrDisposed)
+            {
+                await RefreshHubCommunityModsAsync();
+            }
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[错误] 删除 Mod {modId} 异常：{ex.Message}");
+                MessageBox.Show(this, $"删除 Mod 失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            _isTransferringMod = false;
+            if (!IsClosingOrDisposed)
+            {
+                _syncPage.SetBusy(false, "操作已完成。", 100);
+            }
+        }
+    }
+
+    private async Task UpdateHubFoilSkinsAsync(bool unlockAll, bool autoEquipAll)
+    {
+        if (IsClosingOrDisposed) return;
+        string? serverBase = ResolveServerBaseForCommunity(showWarningIfNone: false);
+        if (string.IsNullOrWhiteSpace(serverBase))
+        {
+            _syncPage.UpdateFoilSkinsState(null, "未连接服务端，请先切至单机或联机模式");
+            return;
+        }
+        var (ok, state, msg) = await _communityClient.UpdateFoilSkinsAsync(
+            serverBase,
+            _launchPage.PlayerNameInput,
+            unlockAll,
+            autoEquipAll,
+            _formCts.Token);
+        if (IsClosingOrDisposed) return;
+        AppendLog($"[全闪卡开关] {msg}");
+        _syncPage.UpdateFoilSkinsState(ok ? state : null, msg);
     }
 
     private async Task DownloadHubCommunityModAsync(string modId)
@@ -1989,6 +2133,7 @@ public sealed class MainForm : Form
             srvTone,
             _standaloneHost.IsManagedServerRunning,
             standaloneDetail);
+        _workshopPlannerPage.UpdateTargetServerDisplay(modeName, ResolveActiveServerBase(mode));
     }
 
     private void SavePreferencesQuietly()
@@ -2038,6 +2183,346 @@ public sealed class MainForm : Form
         Margin = new Padding(0)
     };
 
+    private void RefreshSaveDirectoryDisplay()
+    {
+        if (IsClosingOrDisposed) return;
+        try
+        {
+            string stateDir = _standaloneHost.ResolvePreferredStateDirectoryForUi();
+            bool hasDb = File.Exists(Path.Combine(stateDir, "bazaar.db"));
+            _launchPage.SetSaveDirectoryPath(stateDir, hasDb);
+            _diagPage.SetSaveStateDirectory(stateDir, hasDb);
+        }
+        catch { }
+    }
+
+    private void OpenSaveStateDirectory()
+    {
+        try
+        {
+            (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+            string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, AppendLog);
+            Directory.CreateDirectory(stateDir);
+            RefreshSaveDirectoryDisplay();
+            OpenDirectorySafely(stateDir);
+            AppendLog($"[存档] 已打开独立用户存档目录：{stateDir}");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[错误] 打开存档目录失败：{ex.Message}");
+            MessageBox.Show(this, $"无法打开存档目录：\n{ex.Message}", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ShowPcUpdateAndSaveGuideDialog()
+    {
+        string stateDir = _standaloneHost.ResolvePreferredStateDirectoryForUi();
+        MessageBox.Show(
+            this,
+            "PC 端更新与独立保档说明（重要澄清）：\n\n" +
+            "1. 本启动器【不内置】整包一键自动下载更新：\n" +
+            "   左侧「Mod 与换肤」仅用于在连接服务端时拉取插件 DLL / 汉化 / Mod 资产，不能自动下载新版 PC 压缩包。\n\n" +
+            "2. PC 正确升级步骤（不丢档、不堆积旧文件）：\n" +
+            "   ① 从 QQ 群 / 夸克网盘 / GitHub Release 手动下载最新 PC 完整压缩包；\n" +
+            "   ② 直接解压到一个【全新空目录】，把旧版本整个文件夹删掉即可（不要反复往旧目录里套娃覆盖）。\n\n" +
+            "3. 为什么删掉旧目录也不会丢档？\n" +
+            $"   PC 单机存档独立存放在：{stateDir}\n" +
+            "   与解压目录完全分离！如果您此前使用过老版本（存档在 server\\state 内），首次打开新版会自动无损迁移，原文件不删。\n\n" +
+            "4. 跨设备迁移与残留维护：\n" +
+            "   - 点击「导出存档」可生成 .bazaarsave.zip（PC ↔ 安卓互通，不含私服地址和登录密钥），可通过 QQ 发给手机或新电脑导入；\n" +
+            "   - 导入新存档前会自动为当前旧档创建本地回滚快照；\n" +
+            "   - 点击「清理更新残留」可一键清除旧版插件 .bak 备份与中断临时文件，绝不触碰存档、Mod 与原版备份。",
+            "PC 更新方式与独立保档说明",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
+    }
+
+    private void RunCleanUpdateResiduals()
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation) return;
+        try
+        {
+            (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+            CleanupReport report = UpdateArtifactHygieneService.CleanUpdateResiduals(
+                gameDir: _gameInstall?.IsValidGameInstall == true ? _gameInstall.GameDirectory : null,
+                serverDir: serverDir,
+                dataDir: dataDir,
+                includeStaleStaging: !_isSyncing && !_isLaunching,
+                log: AppendLog);
+
+            MessageBox.Show(
+                this,
+                report.SummaryMessage,
+                "更新残留清理完成",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[错误] 清理更新残留失败：{ex.Message}");
+            MessageBox.Show(this, $"清理过程中出现异常：\n{ex.Message}", "清理失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private async Task ExportSaveBackupAsync()
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation) return;
+        _isBusySaveOperation = true;
+        _launchPage.SetSaveBackupBusy(true);
+        _diagPage.SetSaveBackupBusy(true);
+        try
+        {
+            string playerName = _launchPage.PlayerNameInput;
+            using var dlg = new SaveFileDialog
+            {
+                Title = "导出大盗扎跨端存档备份（PC ↔ 安卓互通）",
+                Filter = "大盗扎存档备份 (*.bazaarsave.zip)|*.bazaarsave.zip",
+                DefaultExt = "bazaarsave.zip",
+                AddExtension = true,
+                FileName = SaveBackupService.BuildDefaultBackupFileName(playerName)
+            };
+
+            if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                return;
+            }
+
+            string targetPath = dlg.FileName;
+            if (!targetPath.EndsWith(SaveBackupService.BackupFileExtension, StringComparison.OrdinalIgnoreCase))
+            {
+                targetPath += SaveBackupService.BackupFileExtension;
+            }
+
+            ServerMode mode = _launchPage.SelectedMode;
+            SaveBackupOperationResult result;
+
+            if (mode is ServerMode.PresetRemote or ServerMode.CustomServer)
+            {
+                string serverBase = ResolveActiveServerBase(mode);
+                AppendLog($"[存档导出] 正在从已连接服务端导出跨端通用存档：{serverBase}...");
+                result = await SaveBackupService.ExportFromServerAsync(
+                    _saveBackupHttp, serverBase, playerName, targetPath, _formCts.Token);
+            }
+            else if (_standaloneHost.IsManagedServerRunning)
+            {
+                string localBase = _standaloneHost.ActiveBaseUrl;
+                AppendLog($"[存档导出] 本地单机服运行中，正在通过服务端接口导出纯 JSON 跨端存档：{localBase}...");
+                result = await SaveBackupService.ExportFromServerAsync(
+                    _saveBackupHttp, localBase, playerName, targetPath, _formCts.Token);
+            }
+            else
+            {
+                (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+                string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, AppendLog);
+                RefreshSaveDirectoryDisplay();
+                AppendLog($"[存档导出] 正在离线打包独立单机存档目录：{stateDir}...");
+                result = SaveBackupService.ExportOfflineStandaloneBackup(
+                    stateDir, targetPath, _preferences, playerName, LauncherConstants.HubVersion);
+            }
+
+            if (IsClosingOrDisposed) return;
+
+            if (result.Success)
+            {
+                AppendLog($"[存档导出] 成功：{result.OutputPath}");
+                DialogResult openFolder = MessageBox.Show(
+                    this,
+                    $"{result.Message}\n\n保存位置：\n{result.OutputPath}\n\n（可直接通过 QQ 发送到手机或其他电脑，在安卓启动大厅或另一台 PC 的 BazaarHub 中导入。）\n\n是否立即打开所在文件夹？",
+                    "存档导出成功",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
+                if (openFolder == DialogResult.Yes)
+                {
+                    OpenDirectorySafely(Path.GetDirectoryName(result.OutputPath));
+                }
+            }
+            else
+            {
+                AppendLog($"[存档导出] 失败：{result.Message}");
+                MessageBox.Show(this, result.Message, "导出存档失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[错误] 导出存档异常：{ex.Message}");
+                MessageBox.Show(this, $"导出存档失败：\n{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            _isBusySaveOperation = false;
+            if (!IsClosingOrDisposed)
+            {
+                _launchPage.SetSaveBackupBusy(false);
+                _diagPage.SetSaveBackupBusy(false);
+            }
+        }
+    }
+
+    private async Task ImportSaveBackupAsync()
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation) return;
+
+        if (UpdateSyncService.IsGameProcessRunning())
+        {
+            MessageBox.Show(
+                this,
+                "检测到《The Bazaar》游戏进程（TheBazaar.exe）正在运行。\n\n为防止实时对局与存档覆盖冲突，请先完全关闭游戏后再导入存档。",
+                "请先关闭游戏",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        _isBusySaveOperation = true;
+        _launchPage.SetSaveBackupBusy(true);
+        _diagPage.SetSaveBackupBusy(true);
+        try
+        {
+            using var dlg = new OpenFileDialog
+            {
+                Title = "选择要导入的大盗扎存档备份（.bazaarsave.zip）",
+                Filter = "大盗扎存档备份 (*.bazaarsave.zip)|*.bazaarsave.zip|ZIP 文件 (*.zip)|*.zip",
+                CheckFileExists = true
+            };
+
+            if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(dlg.FileName))
+            {
+                return;
+            }
+
+            string zipPath = dlg.FileName;
+            SaveBackupInspectionResult inspect = SaveBackupService.InspectAndValidateBackupZip(zipPath);
+            if (!inspect.IsValid)
+            {
+                AppendLog($"[存档导入] 安全校验拦截：{inspect.ErrorMessage}");
+                MessageBox.Show(this, $"无法导入该文件：\n{inspect.ErrorMessage}", "备份文件校验失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string kindText = inspect.HasPortableAccountJson && inspect.HasStandaloneDb
+                ? "跨端 JSON + 单机库"
+                : (inspect.HasPortableAccountJson ? "跨端通用 JSON 存档（PC/安卓通用）" : "PC 单机数据库存档");
+            string playerDisplay = string.IsNullOrWhiteSpace(inspect.PlayerName) ? "未记录" : inspect.PlayerName;
+            string timeDisplay = string.IsNullOrWhiteSpace(inspect.ExportedAtUtc) ? "未知" : inspect.ExportedAtUtc;
+
+            DialogResult confirm = MessageBox.Show(
+                this,
+                $"已通过安全与完整性校验：\n" +
+                $"· 文件名：{Path.GetFileName(zipPath)}\n" +
+                $"· 备份类型：{kindText}\n" +
+                $"· 导出昵称：{playerDisplay}\n" +
+                $"· 导出时间：{timeDisplay}\n\n" +
+                "导入前系统将自动为您当前的现有存档留存一份本地安全回滚快照（防止误操作）。\n\n确认立即导入该存档吗？",
+                "确认导入存档备份",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (confirm != DialogResult.Yes || IsClosingOrDisposed)
+            {
+                return;
+            }
+
+            string playerName = _launchPage.PlayerNameInput;
+            ServerMode mode = _launchPage.SelectedMode;
+            SaveBackupOperationResult result;
+
+            if (mode is ServerMode.PresetRemote or ServerMode.CustomServer)
+            {
+                string serverBase = ResolveActiveServerBase(mode);
+                AppendLog($"[存档导入] 正在向服务端提交导入：{serverBase}...");
+                result = await SaveBackupService.ImportToServerAsync(
+                    _saveBackupHttp, serverBase, playerName, zipPath, cancellationToken: _formCts.Token);
+            }
+            else
+            {
+                (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+                string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, AppendLog);
+
+                // 若单机服已在运行，或者导入包是跨端纯 JSON（如从安卓/网页端导出），走本地服务端接口安全事务写入
+                if (_standaloneHost.IsManagedServerRunning || inspect.HasPortableAccountJson)
+                {
+                    if (!_standaloneHost.IsManagedServerRunning)
+                    {
+                        AppendLog("[存档导入] 检测到跨端通用 JSON 存档包，正在自动拉起本地单机服完成安全事务导入...");
+                        (bool ready, string startMsg) = await _standaloneHost.EnsureStartedAsync(
+                            StandaloneServerHost.DefaultStandalonePort,
+                            AppendLog,
+                            _formCts.Token,
+                            _gameInstall?.GameDirectory);
+                        if (IsClosingOrDisposed) return;
+                        RefreshStandaloneStatusUi();
+                        if (!ready)
+                        {
+                            MessageBox.Show(this, $"无法启动本地单机服以导入跨端存档：\n{startMsg}", "导入失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+                    }
+
+                    result = await SaveBackupService.ImportToServerAsync(
+                        _saveBackupHttp,
+                        _standaloneHost.ActiveBaseUrl,
+                        playerName,
+                        zipPath,
+                        localStateDirForExtraSnapshot: stateDir,
+                        cancellationToken: _formCts.Token);
+                }
+                else
+                {
+                    AppendLog($"[存档导入] 正在离线原子恢复本地单机存档至：{stateDir}...");
+                    result = SaveBackupService.ImportOfflineStandaloneBackup(zipPath, stateDir, log: AppendLog);
+                }
+            }
+
+            if (IsClosingOrDisposed) return;
+            RefreshSaveDirectoryDisplay();
+
+            if (result.Success)
+            {
+                AppendLog($"[存档导入] 完成：{result.Message}");
+                string warnBlock = result.Warnings.Count > 0
+                    ? "\n\n注意事项：\n- " + string.Join("\n- ", result.Warnings)
+                    : string.Empty;
+                MessageBox.Show(
+                    this,
+                    result.Message + warnBlock,
+                    "存档导入成功",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            else
+            {
+                AppendLog($"[存档导入] 失败：{result.Message}");
+                MessageBox.Show(this, result.Message, "存档导入失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[错误] 导入存档异常：{ex.Message}");
+                MessageBox.Show(this, $"导入存档失败：\n{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            _isBusySaveOperation = false;
+            if (!IsClosingOrDisposed)
+            {
+                _launchPage.SetSaveBackupBusy(false);
+                _diagPage.SetSaveBackupBusy(false);
+            }
+        }
+    }
+
     private static void OpenDirectorySafely(string? dirPath)
     {
         if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath)) return;
@@ -2055,9 +2540,16 @@ public sealed class MainForm : Form
         }
     }
 
-    private async Task OpenWorkshopInBrowserAsync()
+    private Task OpenWorkshopInBrowserAsync()
+        => OpenServerWebToolInBrowserAsync("/workshop/", "创意工坊编辑器");
+
+    private Task OpenPlannerInBrowserAsync()
+        => OpenServerWebToolInBrowserAsync("/planner/", "种子与每日对手编排台");
+
+    private async Task OpenServerWebToolInBrowserAsync(string subPath, string displayName)
     {
         if (IsClosingOrDisposed) return;
+        _workshopPlannerPage.SetOpeningBusy(true);
         try
         {
             ServerMode mode = _launchPage.SelectedMode;
@@ -2067,8 +2559,8 @@ public sealed class MainForm : Form
             {
                 DialogResult choice = MessageBox.Show(
                     this,
-                    $"当前处于「纯净官方原版」模式。是否自动拉起本机单机服务器并打开本地零代码创意工坊（{_standaloneHost.ActiveBaseUrl}/workshop/）？",
-                    "打开创意工坊编辑器",
+                    $"当前处于「纯净官方原版」模式。是否自动拉起本机单机服务器并打开 {displayName}（{_standaloneHost.ActiveBaseUrl}{subPath}）？",
+                    $"打开{displayName}",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
                 if (choice != DialogResult.Yes || IsClosingOrDisposed) return;
@@ -2079,7 +2571,7 @@ public sealed class MainForm : Form
             if (mode == ServerMode.LocalStandalone)
             {
                 // 单机模式统一走 EnsureStartedAsync，完整具备复用健康实例与 8080 第三方占口自动避让能力
-                AppendLog("[工坊] 正在校验/拉起本地单机服务端以承载 /workshop/ 创意工坊编辑器...");
+                AppendLog($"[工坊与编排] 正在校验/拉起本地单机服务端以承载 {subPath} {displayName}...");
                 (bool ready, string msg) = await _standaloneHost.EnsureStartedAsync(
                     StandaloneServerHost.DefaultStandalonePort,
                     AppendLog,
@@ -2089,20 +2581,19 @@ public sealed class MainForm : Form
                 RefreshStandaloneStatusUi();
                 if (!ready)
                 {
-                    MessageBox.Show(this, $"无法启动本地单机服务端：\n{msg}", "创意工坊启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, $"无法启动本地单机服务端：\n{msg}", $"{displayName}启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
                 if (_gameInstall?.IsValidGameInstall == true)
                 {
-                    // 发生端口避让时立即把新 ActiveBaseUrl 同步落盘到客户端配置
                     SaveClientConfigFromUi(showFeedback: false);
                 }
                 serverBase = _standaloneHost.ActiveBaseUrl;
             }
 
-            string workshopUrl = $"{serverBase.TrimEnd('/')}/workshop/";
-            AppendLog($"[工坊] 正在浏览器打开创意工坊编辑器：{workshopUrl}");
-            Process.Start(new ProcessStartInfo(workshopUrl) { UseShellExecute = true });
+            string targetUrl = $"{serverBase.TrimEnd('/')}{subPath}";
+            AppendLog($"[工坊与编排] 正在外部浏览器打开{displayName}：{targetUrl}");
+            Process.Start(new ProcessStartInfo(targetUrl) { UseShellExecute = true });
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
         {
@@ -2111,8 +2602,15 @@ public sealed class MainForm : Form
         {
             if (!IsClosingOrDisposed)
             {
-                AppendLog($"[错误] 打开创意工坊编辑器失败：{ex.Message}");
-                MessageBox.Show(this, $"打开创意工坊编辑器失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                AppendLog($"[错误] 打开{displayName}失败：{ex.Message}");
+                MessageBox.Show(this, $"打开{displayName}失败：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            if (!IsClosingOrDisposed)
+            {
+                _workshopPlannerPage.SetOpeningBusy(false);
             }
         }
     }
@@ -2272,6 +2770,7 @@ public sealed class MainForm : Form
             _probeService.Dispose();
             _syncService.Dispose();
             _communityClient.Dispose();
+            _saveBackupHttp.Dispose();
             _modePersistLock.Dispose();
             _formCts.Dispose();
         }

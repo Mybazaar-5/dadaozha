@@ -770,6 +770,19 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
                 try { await netMgr.DeleteSessionAsync(); } catch { }
             }
 
+            try { ClientVfxAudioHygiene.ResetPlayerPortraitPlacedTracking(); } catch { }
+
+            try
+            {
+                var gpSingletonType = GameInspector.FindTypeSafe("GamePlaySceneSingleton", "TheBazaar.GamePlaySceneSingleton");
+                if (gpSingletonType != null)
+                {
+                    var gpInst = UnityEngine.Object.FindFirstObjectByType(gpSingletonType);
+                    gpSingletonType.GetMethod("ClearRunData", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null)?.Invoke(gpInst, null);
+                }
+            }
+            catch { }
+
             try { AppState.Reset(); } catch { }
             try { GameInstance.Instance?.DisposeConnection(); } catch { }
 

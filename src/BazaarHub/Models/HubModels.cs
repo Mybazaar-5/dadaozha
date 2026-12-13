@@ -84,7 +84,7 @@ public sealed class GameInstallInfo
             if (IsPluginOutdated)
             {
                 string targetVer = SemVerComparer.FormatDisplayVersion(LauncherConstants.HubVersion);
-                return $"已定位游戏本体 ｜ 游戏内旧版插件（{pluginVer}），启动或同步将自动升级至 v{targetVer}";
+                return $"已定位游戏本体 ｜ 游戏内旧版插件（{pluginVer}），启动或插件同步时将更新至 v{targetVer}";
             }
 
             return $"已定位游戏本体 ｜ BepInEx 与插件就绪（BazaarLauncher {pluginVer}）";
@@ -192,7 +192,7 @@ public sealed class ServerProbeResult
 /// </summary>
 public static class LauncherConstants
 {
-    private const string FallbackHubVersion = "16.6";
+    private const string FallbackHubVersion = "16.7";
 
     /// <summary>
     /// 启动器版本号（D7-P1-01：动态读取根级 Directory.Build.props 注入的 AssemblyInformationalVersion）。

@@ -1601,15 +1601,21 @@ internal static partial class CompatAuditPatch
         if (cardObj == null) return false;
         if (cardObj is ICard ic)
         {
-            if (ic.LeftSocketId.HasValue) return false;
+            // #21/#23 纵深防线：严格对齐原版 GameStateHandler.SyncItems (x.Owner == null)，
+            // 严禁任何已归属玩家（Data.Run.Player）或对手（opponent）的卡在短时失槽时被误扫进上方货架排版
+            bool hasOwner = ic.Owner != null;
+            if (!ClientLifecycleDecisionMath.IsEligibleChoiceLayoutCard(ic.LeftSocketId.HasValue, hasOwner))
+                return false;
             if (ic.Type == ECardType.Skill && opponent != null && ReferenceEquals(ic.Owner, opponent))
                 return false;
             return true;
         }
-        if (GameInspector.GetMember(cardObj, "LeftSocketId") != null) return false;
+        bool hasLeftSocket = GameInspector.GetMember(cardObj, "LeftSocketId") != null;
+        var owner = GameInspector.GetMember(cardObj, "Owner");
+        if (!ClientLifecycleDecisionMath.IsEligibleChoiceLayoutCard(hasLeftSocket, owner != null))
+            return false;
         if (GameInspector.GetMember(cardObj, "Type") is ECardType ct && ct == ECardType.Skill)
         {
-            var owner = GameInspector.GetMember(cardObj, "Owner");
             if (opponent != null && ReferenceEquals(owner, opponent)) return false;
         }
         return true;

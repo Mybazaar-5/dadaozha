@@ -44,6 +44,78 @@ public static class HextechCombatEngine
     internal static int GetCardSizeWidth(CardInstance c)
         => c.SlotWidth;
 
+    /// <summary>判断指定阵营技能栏是否持有棱彩海克斯「折叠空间（hex_p_pocket_fold）」虚拟技能卡（O(S) 零分配）。</summary>
+    public static bool SideHasPocketFoldSkill(PlayerState? side)
+    {
+        if (side == null || side.Skills.Count == 0) return false;
+        for (int i = 0; i < side.Skills.Count; i++)
+        {
+            string? tplId = side.Skills[i]?.Template?.Id;
+            if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(tplId, out string hexId)
+                && string.Equals(hexId, "hex_p_pocket_fold", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 解析棱彩海克斯「折叠空间（hex_p_pocket_fold）」的目标物品（支持直接对 PlayerState 手牌 O(N) 零分配定位最右目标）。
+    /// </summary>
+    public static CardInstance? FindPocketFoldTarget(PlayerState? side)
+    {
+        if (side == null || side.Hand.Cards.Count == 0)
+            return null;
+        CardInstance? best = null;
+        int bestSlot = int.MinValue;
+        var cards = side.Hand.Cards;
+        for (int i = 0; i < cards.Count; i++)
+        {
+            var c = cards[i];
+            if (!IsPocketFoldCandidate(c)) continue;
+            if (best == null || c.StartSlot >= bestSlot)
+            {
+                best = c;
+                bestSlot = c.StartSlot;
+            }
+        }
+        return best;
+    }
+
+    private static bool IsPocketFoldCandidate(CardInstance? c)
+    {
+        if (c == null || c.IsDestroyed) return false;
+        if (!string.Equals(c.Template.Type, "Item", StringComparison.OrdinalIgnoreCase)) return false;
+        if (c.InstanceId.StartsWith("hex_phantom_", StringComparison.Ordinal)) return false;
+        var baseSize = c.SizeOverride ?? c.Template.CardSize;
+        if (baseSize is not (CardSize.Medium or CardSize.Large)) return false;
+        bool hasNonAuraTiny = c.BaseAttributes.GetValueOrDefault("Tiny", 0) > 0
+            || c.PermanentAdd.GetValueOrDefault("Tiny", 0) > 0
+            || c.DayAdd.GetValueOrDefault("Tiny", 0) > 0
+            || c.HourAdd.GetValueOrDefault("Tiny", 0) > 0
+            || c.HasEnchantment("Tiny");
+        return !hasNonAuraTiny;
+    }
+
+    /// <summary>
+    /// 解析棱彩海克斯「折叠空间（hex_p_pocket_fold）」的目标物品：
+    /// 选中盘面最右侧 1 件原尺寸（SizeOverride ?? Template.CardSize）为 Medium/Large 且未通过非光环层（基础/永久/当日/本小时/附魔）持有 Tiny 的物品；
+    /// 严格遵守 Layer 1 红线：绝不对原版 Small 物品写入 Tiny（防客户端误开 _ISTINY_ON 拉伸卡面）。
+    /// </summary>
+    public static CardInstance? FindPocketFoldTarget(IReadOnlyList<CardInstance> orderedHandItems)
+    {
+        if (orderedHandItems == null || orderedHandItems.Count == 0)
+            return null;
+        for (int i = orderedHandItems.Count - 1; i >= 0; i--)
+        {
+            var c = orderedHandItems[i];
+            if (!IsPocketFoldCandidate(c)) continue;
+            return c;
+        }
+        return null;
+    }
+
     internal static int GetTinySizeWidth(CardInstance c)
         => c.Template.Size?.ToLowerInvariant() switch
         {
@@ -165,7 +237,16 @@ public static class HextechCombatEngine
         GameDataRepository repo,
         Random rng)
     {
-        // #77 hex_p_mirror_cloner: 必须在所有战前光环之前生成迷你幻影，确保幻影同步吃到全部光环
+        // #70 hex_p_pocket_fold: 折叠空间必须最先落盘（先于幻镜复刻、轻装简行、精巧工坊、巨兽领域等全部槽位/尺寸依赖海克斯），
+        // 写入战斗层 CombatAdd["Tiny"]=1 避免战中 AuraEngine.ClearSide 误清空，且与局外目标解析单一真源对齐、绝不二次缩格他卡。
+        if (hexIds.Contains("hex_p_pocket_fold"))
+        {
+            var rightmostBig = FindPocketFoldTarget(GetOrderedHandItems(self));
+            if (rightmostBig != null && rightmostBig.CombatAdd.GetValueOrDefault("Tiny", 0) <= 0)
+                rightmostBig.ModifyAttribute("Tiny", "Set", 1, DurationTarget.Combat);
+        }
+
+        // #77 hex_p_mirror_cloner: 必须在所有属性/词条战前光环之前生成迷你幻影，确保幻影同步吃到全部光环（并感知折叠空间腾出的空位）
         TrySpawnMirrorClonerPhantom(self, hexIds);
 
         var items = GetOrderedHandItems(self);
@@ -468,7 +549,7 @@ public static class HextechCombatEngine
         {
             foreach (var c in items)
             {
-                if (c.GetAllEnchantments().Count == 0) continue;
+                if (c.NonTinyEnchantmentCount == 0) continue;
                 ScaleCardCooldown(c, 0.15);
                 ScaleCardAttr(c, "DamageAmount", 1.25);
                 ScaleCardAttr(c, "ShieldApplyAmount", 1.25);
@@ -501,12 +582,7 @@ public static class HextechCombatEngine
             }
         }
 
-        // #70 hex_p_pocket_fold: 折叠空间（最右侧中型/大型物品获得 Tiny 标记）
-        if (hexIds.Contains("hex_p_pocket_fold"))
-        {
-            var rightmostBig = items.LastOrDefault(c => GetCardSizeWidth(c) >= 2);
-            rightmostBig?.ModifyAttribute("Tiny", "Set", 1, DurationTarget.Combat);
-        }
+        // #70 hex_p_pocket_fold 已前置至 ApplySidePreCombat 顶部（先于幻镜复刻与全部尺寸/空位海克斯），此处不再重复执行。
 
         // #72 hex_p_enchant_symphony: 附魔交响（盘面每种不同附魔使全物品伤害/护盾/灼烧/剧毒/治疗 +15%，上限 +75%）
         if (hexIds.Contains("hex_p_enchant_symphony"))
@@ -514,7 +590,7 @@ public static class HextechCombatEngine
             var enchTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var c in items)
                 foreach (var e in c.GetAllEnchantments())
-                    if (!string.IsNullOrWhiteSpace(e)) enchTypes.Add(e);
+                    if (!string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase)) enchTypes.Add(e);
             if (enchTypes.Count > 0)
             {
                 double mult = 1.0 + Math.Min(0.75, enchTypes.Count * 0.15);
@@ -762,8 +838,8 @@ public sealed class HextechCombatRuntime
             _cleanseBreathDone[side] = true;
             if (self.Burn > 0) self.Burn /= 2;
             if (self.Poison > 0) self.Poison /= 2;
-            int heal = Math.Max(1, (int)Math.Floor(self.HealthMax * 0.10));
-            self.CurrentHealth = Math.Min(self.HealthMax, self.CurrentHealth + heal);
+            int heal = SafeMath.ToSafeInt(Math.Floor(self.HealthMax * 0.10), 1, SafeMath.DefaultCombatMax);
+            self.CurrentHealth = SafeMath.SaturatingAddInt(self.CurrentHealth, heal, 0, self.HealthMax);
         }
 
         // #71 hex_p_zero_g_squad: 第 2 秒最左与最右进入飞行状态（CD -25%, 伤害/护盾 +30%）
@@ -966,7 +1042,7 @@ public sealed class HextechCombatRuntime
         if (rawAmount <= 0) return rawAmount;
         var attackerHex = OppHexOf(targetOwner);
         if (attackerHex.Contains("hex_g_toxic_inferno") && targetOwner.Burn > 0 && targetOwner.Poison > 0)
-            return Math.Max(rawAmount + 1, (int)Math.Round(rawAmount * 1.35));
+            return SafeMath.ToSafeInt(Math.Max((double)rawAmount + 1.0, Math.Round(rawAmount * 1.35)), 0, SafeMath.DefaultCombatMax);
         return rawAmount;
     }
 
@@ -1027,8 +1103,8 @@ public sealed class HextechCombatRuntime
                 _fieldBandageLostHp[tgtSide] -= threshold;
                 _fieldBandageCount[tgtSide]++;
                 _fieldBandageNextMs[tgtSide] = timeMs + 500;
-                int heal = Math.Max(1, (int)Math.Floor(target.HealthMax * 0.10));
-                target.CurrentHealth = Math.Min(target.HealthMax, target.CurrentHealth + heal);
+                int heal = SafeMath.ToSafeInt(Math.Floor(target.HealthMax * 0.10), 1, SafeMath.DefaultCombatMax);
+                target.CurrentHealth = SafeMath.SaturatingAddInt(target.CurrentHealth, heal, 0, target.HealthMax);
                 if (target.Burn > 0) target.Burn = Math.Max(0, target.Burn - Math.Max(1, (int)Math.Floor(target.Burn * 0.25)));
                 if (target.Poison > 0) target.Poison = Math.Max(0, target.Poison - Math.Max(1, (int)Math.Floor(target.Poison * 0.25)));
             }
@@ -1363,8 +1439,9 @@ public sealed class HextechCombatRuntime
         var hex = HexOf(owner);
         if (hex.Contains("hex_s_scrap_salvage"))
         {
-            int val = Math.Max(1, (int)Math.Round(card.GetAttribute("SellPrice")));
-            owner.Shield = SafeMath.SaturatingAddInt(owner.Shield, val * 25);
+            int val = SafeMath.ToSafeInt(Math.Round(card.GetAttribute("SellPrice")), 1, SafeMath.DefaultCombatMax);
+            int shieldGain = SafeMath.ToSafeInt((double)val * 25.0, 0, SafeMath.DefaultCombatMax);
+            owner.Shield = SafeMath.SaturatingAddInt(owner.Shield, shieldGain);
         }
         if (hex.Contains("hex_g_phoenix_repair") && !_phoenixRepairUsed[side])
         {

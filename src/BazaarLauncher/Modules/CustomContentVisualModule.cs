@@ -3125,24 +3125,14 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         {
             object dataObj = _encounterCurrentDataObjProp?.GetValue(encComp);
             string assetName = (dataObj as UnityEngine.Object)?.name ?? dataObj?.ToString() ?? string.Empty;
-            if (!string.IsNullOrEmpty(assetName))
-            {
-                foreach (string h in KnownHeroNamesForPortrait)
-                {
-                    if (assetName.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0)
-                        return h;
-                }
-            }
+            string matchedByAsset = ClientLifecycleDecisionMath.MatchKnownHeroNameInText(assetName);
+            if (!string.IsNullOrEmpty(matchedByAsset))
+                return matchedByAsset;
 
             string goName = encComp.gameObject != null ? encComp.gameObject.name : string.Empty;
-            if (!string.IsNullOrEmpty(goName))
-            {
-                foreach (string h in KnownHeroNamesForPortrait)
-                {
-                    if (goName.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0)
-                        return h;
-                }
-            }
+            string matchedByGo = ClientLifecycleDecisionMath.MatchKnownHeroNameInText(goName);
+            if (!string.IsNullOrEmpty(matchedByGo))
+                return matchedByGo;
 
             bool isHero = _encounterIsHeroPortraitProp?.GetValue(encComp) is true;
             var dataType = GameInspector.FindTypeSafe("TheBazaar.Data", "Data");
@@ -3187,18 +3177,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     }
 
     internal static bool IsDefaultHeroSkinAssetName(string assetName)
-    {
-        if (string.IsNullOrWhiteSpace(assetName)) return true;
-        string s = assetName.Trim();
-        if (s.IndexOf("Default", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-        var m = System.Text.RegularExpressions.Regex.Match(
-            s, @"Skin_[A-Za-z]{2,4}_(\d+)([A-Za-z])", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        if (!m.Success) return true;
-        string num = m.Groups[1].Value;
-        string variant = m.Groups[2].Value;
-        return (num == "01" || num == "00" || num == "1" || num == "0")
-               && string.Equals(variant, "a", StringComparison.OrdinalIgnoreCase);
-    }
+        => ClientLifecycleDecisionMath.IsDefaultHeroSkinAssetName(assetName);
 
     internal static bool MatchesHeroPortraitTargetSkin(string targetSkinId, string loadedAssetName, string loadedSkinId = null, bool? explicitIsDefault = null)
     {

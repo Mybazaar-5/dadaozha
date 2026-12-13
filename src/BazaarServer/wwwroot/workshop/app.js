@@ -354,6 +354,7 @@
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabName}`));
     if (tabName === 'events') renderEventDag();
+    if (tabName === 'visual-skins') window.VisualSkinStudio?.loadVisualSkins?.();
     window.WorkshopV14?.onTabSwitched?.(tabName);
   }
 
@@ -516,29 +517,57 @@
         ? (m.enabled ? '禁用此 Mod（立即热重载并持久化至 mods_state.json）' : '启用此 Mod（立即热重载并持久化至 mods_state.json）')
         : '公网只读模式：请在右上角输入口令解锁后启停 Mod';
       const mechCount = m.mechanicCount ?? m.customMechanicCount ?? 0;
-      return `
-        <div class="mod-item ${selected} ${disabledCls}" data-mod-id="${escapeHtml(m.id)}">
-          <div class="mod-item-head">
-            <span class="mod-item-title">${escapeHtml(m.name || m.id)} <small class="muted">(${escapeHtml(m.id)})</small></span>
-            <div class="mod-item-head-actions">
-              ${statusBadge}
-              <button type="button" class="${toggleBtnCls}" data-toggle-mod-id="${escapeHtml(m.id)}" data-next-enabled="${m.enabled ? 'false' : 'true'}" title="${escapeHtml(toggleTitle)}" ${canWrite ? '' : 'disabled'}>${toggleLabel}</button>
-            </div>
-          </div>
-          <div class="mod-item-meta">
+      const isVisualSkin = !!(m.isVisualOnly || String(m.scope || '').toLowerCase() === 'cosmetic-only');
+      const visualBadge = isVisualSkin
+        ? '<span class="badge badge-skin" title="纯视觉换肤包：仅改立绘与卡图，零数值玩法改动，不污染排行榜与幽灵池">🎨 纯视觉皮肤</span>'
+        : '';
+      const visualJumpBtn = isVisualSkin
+        ? `<button type="button" class="btn btn-outline btn-xs btn-open-visual-skin" data-open-visual-pack="${escapeHtml(m.id)}" title="在「视觉换肤」工坊中查看并编辑此皮肤包">🎨 编辑皮肤</button>`
+        : '';
+      const metaHtml = isVisualSkin
+        ? `
+            <span>v${escapeHtml(m.version)}</span>
+            <span>英雄立绘 ${m.heroPortraitCount || 0}</span>
+            <span>卡图替换 ${m.cardPatchCount ?? m.patchCount ?? 0}</span>
+            <span>贴图 ${m.assetCount}</span>
+            <span>免幽灵池隔离</span>
+          `
+        : `
             <span>v${escapeHtml(m.version)}</span>
             <span>新卡 ${m.cardCount}</span>
             <span>补丁 ${m.patchCount || 0}</span>
             <span>机制 ${mechCount}</span>
             <span>奇遇 ${m.eventCount}</span>
             <span>贴图 ${m.assetCount}</span>
+          `;
+      return `
+        <div class="mod-item ${selected} ${disabledCls}" data-mod-id="${escapeHtml(m.id)}">
+          <div class="mod-item-head">
+            <span class="mod-item-title">${escapeHtml(m.name || m.id)} <small class="muted">(${escapeHtml(m.id)})</small> ${visualBadge}</span>
+            <div class="mod-item-head-actions">
+              ${statusBadge}
+              ${visualJumpBtn}
+              <button type="button" class="${toggleBtnCls}" data-toggle-mod-id="${escapeHtml(m.id)}" data-next-enabled="${m.enabled ? 'false' : 'true'}" title="${escapeHtml(toggleTitle)}" ${canWrite ? '' : 'disabled'}>${toggleLabel}</button>
+            </div>
           </div>
+          <div class="mod-item-meta">${metaHtml}</div>
         </div>
       `;
     }).join('');
 
     box.querySelectorAll('.mod-item').forEach((el) => {
       el.addEventListener('click', () => openMod(el.dataset.modId));
+    });
+    box.querySelectorAll('.btn-open-visual-skin').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const packId = btn.dataset.openVisualPack;
+        if (window.VisualSkinStudio && typeof window.VisualSkinStudio.openPack === 'function') {
+          window.VisualSkinStudio.openPack(packId);
+        } else {
+          switchTab('visual-skins');
+        }
+      });
     });
     box.querySelectorAll('.btn-mod-toggle').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -2689,6 +2718,7 @@
     updateLivePreviewFromPatch,
     saveDraft,
     loadMeta,
+    loadModsList,
     ensureVanillaBlueprint,
     applyEnchantmentPreviewToAttrs,
     renderCounterBadgesOnPreview,

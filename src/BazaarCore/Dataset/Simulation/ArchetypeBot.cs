@@ -2268,7 +2268,7 @@ public sealed class ArchetypeBot
                 foreach (var card in Engine.TargetResolver.ResolveCards(action.Target, ctx, targetCount))
                 {
                     if (card.GetAttribute("DestroyImmunity") > 0
-                        || string.Equals(card.Enchantment, "Radiant", StringComparison.OrdinalIgnoreCase)
+                        || card.HasEnchantment("Radiant")
                         || card.IsDestroyed)
                         continue;
 

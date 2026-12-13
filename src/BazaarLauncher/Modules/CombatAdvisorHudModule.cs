@@ -103,6 +103,20 @@ internal sealed class AdvisorSynergyEdgeDto
     public int DurationMs;
 }
 
+internal sealed class AdvisorMonsterQuestPreviewDto
+{
+    public string CardInstanceId = string.Empty;
+    public string CardTemplateId = string.Empty;
+    public string CardName = string.Empty;
+    public string QuestKey = string.Empty;
+    public string QuestLabel = string.Empty;
+    public double CompletionRatePct;
+    public int CurrentValue;
+    public int ProjectedValue;
+    public int TargetValue;
+    public bool LikelyCompletes;
+}
+
 internal sealed class AdvisorMonsterDto
 {
     public string EncounterInstanceId = string.Empty;
@@ -116,6 +130,7 @@ internal sealed class AdvisorMonsterDto
     public double AvgDurationMs;
     public double AvgPlayerHpRemaining;
     public bool Frozen;
+    public List<AdvisorMonsterQuestPreviewDto> QuestPreviews = new();
 }
 
 internal sealed class AdvisorStashDigestDto
@@ -195,6 +210,22 @@ internal sealed class AdvisorCandidateDto
     public string Tier = string.Empty;
     public int Price;
     public string Enchantment = string.Empty;
+}
+
+internal sealed class AdvisorCardEnchantmentEntryDto
+{
+    public string Type = string.Empty;
+    public string NameZh = string.Empty;
+    public string Summary = string.Empty;
+}
+
+internal sealed class AdvisorCardEnchantmentsDto
+{
+    public bool Ok;
+    public string TemplateId = string.Empty;
+    public string CardName = string.Empty;
+    public string Tier = "Bronze";
+    public List<AdvisorCardEnchantmentEntryDto> Enchantments = new();
 }
 
 internal sealed class AdvisorPreviewResponseDto
@@ -497,7 +528,118 @@ internal static class AdvisorHudCore
             : $"均时 {avgSec} · {monster.Samples}场";
     }
 
-    internal static readonly int[] CombatSpeedSteps = { 1, 2, 3, 4, 5 };
+    internal static bool HasLikelyCompletingQuest(AdvisorMonsterDto monster)
+    {
+        var list = monster?.QuestPreviews;
+        if (list == null || list.Count == 0) return false;
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (list[i] != null && list[i].LikelyCompletes) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 极简单行野怪微胶囊文案（默认折叠态，面积缩减 >60%）：例如 "96% · 6s" 或 "96% · 6s · ⭐任务"。
+    /// </summary>
+    internal static string FormatMonsterCompactPillText(AdvisorMonsterDto monster, bool richText = true)
+    {
+        if (monster == null) return string.Empty;
+        double pct = NormalizeWinRatePercent(monster.WinRate, monster.Wins, monster.Samples);
+        string pctStr = Math.Round(pct).ToString("0", CultureInfo.InvariantCulture);
+        string avgSec = FormatSecondsShort(monster.AvgDurationMs);
+        var sb = new StringBuilder(48);
+        sb.Append(pctStr).Append("% · ").Append(avgSec);
+        if (monster.Frozen)
+        {
+            sb.Append(" 冻");
+        }
+        if (HasLikelyCompletingQuest(monster))
+        {
+            sb.Append(richText ? " · <color=#FCD34D>⭐任务</color>" : " · ⭐任务");
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 单条战斗任务卡完成预测行：例如 "⭐ 永恒火炬：94% 完成（预计 84/75）"。
+    /// </summary>
+    internal static string FormatMonsterQuestPreviewLine(AdvisorMonsterQuestPreviewDto quest)
+    {
+        if (quest == null) return string.Empty;
+        string name = !string.IsNullOrWhiteSpace(quest.CardName)
+            ? quest.CardName.Trim()
+            : (!string.IsNullOrWhiteSpace(quest.QuestLabel) ? quest.QuestLabel.Trim() : quest.QuestKey);
+        if (string.IsNullOrWhiteSpace(name)) name = "任务卡";
+
+        int pct = (int)Math.Round(Math.Max(0.0, Math.Min(100.0, quest.CompletionRatePct)));
+        string prefix = quest.LikelyCompletes ? "⭐ " : "• ";
+        if (quest.TargetValue > 0)
+        {
+            return $"{prefix}{name}：{pct}% 完成（预计 {quest.ProjectedValue}/{quest.TargetValue}）";
+        }
+        if (!string.IsNullOrWhiteSpace(quest.QuestLabel)
+            && !string.Equals(quest.QuestLabel.Trim(), name, StringComparison.Ordinal))
+        {
+            return $"{prefix}{name}：{pct}% 完成（{quest.QuestLabel.Trim()}）";
+        }
+        return $"{prefix}{name}：{pct}% 完成";
+    }
+
+    /// <summary>
+    /// 野怪悬停/点击展开详版浮泡正文：胜负比、均时、余血、采样场数 + 每张未完成任务卡预览。
+    /// </summary>
+    internal static string FormatMonsterDetailPopoverText(AdvisorMonsterDto monster)
+    {
+        if (monster == null) return string.Empty;
+        var sb = new StringBuilder(160);
+        if (!string.IsNullOrWhiteSpace(monster.Name))
+        {
+            sb.Append("<b>").Append(monster.Name.Trim()).Append("</b>  ");
+        }
+        sb.Append(FormatMonsterBadgeHeadline(monster));
+        sb.Append('\n').Append(FormatMonsterBadgeSubline(monster));
+        if (monster.QuestPreviews != null && monster.QuestPreviews.Count > 0)
+        {
+            for (int i = 0; i < monster.QuestPreviews.Count; i++)
+            {
+                var q = monster.QuestPreviews[i];
+                if (q == null) continue;
+                string line = FormatMonsterQuestPreviewLine(q);
+                if (string.IsNullOrEmpty(line)) continue;
+                sb.Append('\n');
+                if (q.LikelyCompletes)
+                {
+                    sb.Append("<color=#FCD34D>").Append(line).Append("</color>");
+                }
+                else
+                {
+                    sb.Append("<color=#D6CFC2>").Append(line).Append("</color>");
+                }
+            }
+        }
+        return sb.ToString();
+    }
+
+    internal static string ComputeMonsterQuestSignature(AdvisorMonsterDto monster)
+    {
+        var list = monster?.QuestPreviews;
+        if (list == null || list.Count == 0) return string.Empty;
+        var sb = new StringBuilder(list.Count * 24);
+        for (int i = 0; i < list.Count; i++)
+        {
+            var q = list[i];
+            if (q == null) continue;
+            if (i > 0) sb.Append('|');
+            sb.Append(q.CardInstanceId).Append(':').Append(q.QuestKey).Append(':')
+                .Append((int)Math.Round(q.CompletionRatePct)).Append(':')
+                .Append(q.ProjectedValue).Append('/').Append(q.TargetValue).Append(':')
+                .Append(q.LikelyCompletes ? '1' : '0');
+        }
+        return sb.ToString();
+    }
+
+    internal static readonly float[] CombatSpeedSteps = ClientLifecycleDecisionMath.CombatSpeedSteps;
 
     // LKI 精准视觉配色（与服务端 #26 规范及安卓端保持一致）
     internal static readonly Color ColLkiCardBg = new(0.043f, 0.059f, 0.071f, 0.88f);       // #0B0F12 @ 88%
@@ -533,22 +675,87 @@ internal static class AdvisorHudCore
         return string.Format(CultureInfo.InvariantCulture, "{0}:{1:00}.{2:00}", minutes, seconds, hundredths);
     }
 
-    /// <summary>战斗控制栏倍速步进：1× → 2× → 3× → 4× → 5× → 1×。</summary>
-    internal static int GetNextCombatSpeedStep(float currentSpeed)
-    {
-        if (float.IsNaN(currentSpeed) || float.IsInfinity(currentSpeed) || currentSpeed < 1.5f) return 2;
-        if (currentSpeed < 2.5f) return 3;
-        if (currentSpeed < 3.5f) return 4;
-        if (currentSpeed < 4.5f) return 5;
-        return 1;
-    }
+    /// <summary>战斗控制栏倍速步进：0.5× → 1× → 2× → 3× → 4× → 5× → 0.5×。</summary>
+    internal static float GetNextCombatSpeedStep(float currentSpeed)
+        => ClientLifecycleDecisionMath.GetNextCombatSpeedStep(currentSpeed);
 
     internal static string FormatCombatSpeedLabel(float speed)
+        => ClientLifecycleDecisionMath.FormatCombatSpeedLabel(speed);
+
+    internal static AdvisorCardEnchantmentsDto ParseCardEnchantmentsJson(string json)
     {
-        int rounded = (float.IsNaN(speed) || float.IsInfinity(speed))
-            ? 1
-            : Math.Max(1, Math.Min(5, (int)Math.Round(speed)));
-        return rounded.ToString(CultureInfo.InvariantCulture) + "×";
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            var root = JObject.Parse(json);
+            var dto = new AdvisorCardEnchantmentsDto
+            {
+                Ok = ReadBool(root, "ok", "Ok"),
+                TemplateId = ReadStr(root, "templateId", "TemplateId"),
+                CardName = ReadStr(root, "cardName", "CardName"),
+                Tier = ReadStr(root, "tier", "Tier"),
+            };
+            if ((root["enchantments"] ?? root["Enchantments"]) is JArray arr)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    if (arr[i] is not JObject item) continue;
+                    string summary = ReadStr(item, "summary", "Summary");
+                    if (string.IsNullOrWhiteSpace(summary)) continue;
+                    dto.Enchantments.Add(new AdvisorCardEnchantmentEntryDto
+                    {
+                        Type = ReadStr(item, "type", "Type"),
+                        NameZh = ReadStr(item, "nameZh", "NameZh"),
+                        Summary = summary,
+                    });
+                }
+            }
+            return dto;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static string FormatEnchantmentPreviewRichText(AdvisorCardEnchantmentsDto dto)
+    {
+        if (dto == null || dto.Enchantments == null || dto.Enchantments.Count == 0)
+            return string.Empty;
+
+        var sb = new StringBuilder(dto.Enchantments.Count * 36);
+        for (int i = 0; i < dto.Enchantments.Count; i++)
+        {
+            var e = dto.Enchantments[i];
+            if (e == null || string.IsNullOrWhiteSpace(e.Summary)) continue;
+            if (sb.Length > 0) sb.Append('\n');
+            string hex = GetEnchantmentColorHex(e.Type);
+            string label = string.IsNullOrWhiteSpace(e.NameZh) ? e.Type : e.NameZh;
+            sb.Append("<color=").Append(hex).Append("><b>[").Append(label).Append("]</b></color> ");
+            sb.Append(e.Summary.Trim());
+        }
+        return sb.ToString();
+    }
+
+    private static string GetEnchantmentColorHex(string enchType)
+    {
+        if (string.IsNullOrWhiteSpace(enchType)) return "#F2C95C";
+        return enchType.Trim().ToLowerInvariant() switch
+        {
+            "fiery" => "#FF7849",
+            "toxic" => "#5CE67A",
+            "heavy" => "#D9A441",
+            "icy" => "#7DD3FC",
+            "turbo" => "#38BDF8",
+            "shielded" => "#FDE047",
+            "restorative" => "#34D399",
+            "deadly" => "#FB7185",
+            "shiny" => "#E879F9",
+            "golden" => "#FBBF24",
+            "obsidian" => "#C084FC",
+            "radiant" => "#FEF08A",
+            _ => "#F2C95C",
+        };
     }
 
     internal static Color GetStashDotColor(string tone, string kind)
@@ -801,16 +1008,21 @@ internal static class AdvisorHudCore
             {
                 return raw;
             }
-            return $"军师 0-{safeWin}s：{raw}";
+            // 服务端摘要已自带单一窗口（如 "(30s) 首动3.0s · 5次" 或含 "0-30s"）时，绝不叠加第二窗口制造矛盾（#2552）
+            if (raw.StartsWith("(", StringComparison.Ordinal) || raw.IndexOf("0-", StringComparison.Ordinal) >= 0)
+            {
+                return $"军师{raw}";
+            }
+            return $"军师({safeWin}s)：{raw}";
         }
 
         var sb = new StringBuilder(140);
-        sb.Append("军师 0-").Append(safeWin).Append("s：");
+        sb.Append("军师(").Append(safeWin).Append("s)：");
         if (matched.FirstCastMs >= 0)
         {
-            sb.Append("首动 ").Append(FormatSecondsShort(matched.FirstCastMs)).Append(" · ");
+            sb.Append("首动").Append(FormatSecondsShort(matched.FirstCastMs)).Append(" · ");
         }
-        sb.Append("发动 ").Append(matched.CastCount).Append("次");
+        sb.Append(matched.CastCount).Append("次");
         if (matched.Damage > 0.5f)
         {
             sb.Append(" · 伤 ").Append(FormatCompactNumber(matched.Damage));
@@ -1171,7 +1383,7 @@ internal static class AdvisorHudCore
 
     private static AdvisorMonsterDto ParseMonsterObject(JObject mObj)
     {
-        return new AdvisorMonsterDto
+        var dto = new AdvisorMonsterDto
         {
             EncounterInstanceId = ReadStr(mObj, "encounterInstanceId", "EncounterInstanceId"),
             TemplateId = ReadStr(mObj, "templateId", "TemplateId"),
@@ -1185,6 +1397,29 @@ internal static class AdvisorHudCore
             AvgPlayerHpRemaining = ReadDouble(mObj, "avgPlayerHpRemaining", "AvgPlayerHpRemaining"),
             Frozen = ReadBool(mObj, "frozen", "Frozen"),
         };
+
+        if ((mObj["questPreviews"] ?? mObj["QuestPreviews"]) is JArray qArr)
+        {
+            for (int i = 0; i < qArr.Count; i++)
+            {
+                if (qArr[i] is not JObject qObj) continue;
+                dto.QuestPreviews.Add(new AdvisorMonsterQuestPreviewDto
+                {
+                    CardInstanceId = ReadStr(qObj, "cardInstanceId", "CardInstanceId"),
+                    CardTemplateId = ReadStr(qObj, "cardTemplateId", "CardTemplateId"),
+                    CardName = ReadStr(qObj, "cardName", "CardName"),
+                    QuestKey = ReadStr(qObj, "questKey", "QuestKey"),
+                    QuestLabel = ReadStr(qObj, "questLabel", "QuestLabel"),
+                    CompletionRatePct = ReadDouble(qObj, "completionRatePct", "CompletionRatePct"),
+                    CurrentValue = ReadInt(qObj, "currentValue", "CurrentValue"),
+                    ProjectedValue = ReadInt(qObj, "projectedValue", "ProjectedValue"),
+                    TargetValue = ReadInt(qObj, "targetValue", "TargetValue"),
+                    LikelyCompletes = ReadBool(qObj, "likelyCompletes", "LikelyCompletes"),
+                });
+            }
+        }
+
+        return dto;
     }
 
     private static string ReadStr(JObject o, string k1, string k2)
@@ -1342,6 +1577,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private static Type _tooltipParentType;
     private static MethodInfo _tooltipParentHasLockedMethod;
+    private static PropertyInfo _tooltipParentIsVisibleProp;
+    private static PropertyInfo _tooltipParentIsDisplayedProp;
 
     private static PropertyInfo _tooltipCurrentCardProp;
     private static PropertyInfo _tooltipCanvasContentRtProp;
@@ -1374,6 +1611,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private static Func<bool> _getDataIsInPostCombat;
     private static Func<object> _getDataTooltipParent;
     private static Func<object, bool> _callTooltipParentHasLocked;
+    private static Func<object, bool> _getTooltipParentIsVisible;
+    private static Func<object, bool> _getTooltipParentIsDisplayed;
     private static Func<object, bool> _getTooltipIsLocked;
     private static Func<object, object> _getTooltipPrimaryCtrl;
     private static Func<bool> _getCardAnyDragging;
@@ -1454,12 +1693,11 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private double _combatFrozenSeconds;
     private long _lastRenderedTimerHundredths = -1L;
     private Color _lastRenderedTimerColor;
-    private int _lastRenderedSpeedInt = -1;
+    private int _lastRenderedSpeedTenths = -1;
     private bool _lastRenderedPausedState;
     private bool _lastRenderedPauseInteractable;
     private bool _hasRenderedCombatControlOnce;
     private bool _userPausedViaControlPanel;
-    private bool _lastQuickSurrenderAvoidState;
     private string _lastClockRunId = string.Empty;
 
     // 3. 左侧暗金曲线面板（折叠耳标 + 折叠态悬停差值条 + 展开态主卡片）
@@ -1501,6 +1739,19 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private NativeUguiFactory.ButtonHandle _chipLogBtn;
     private NativeUguiFactory.ButtonHandle _chipBaselineBtn;
     private NativeUguiFactory.ButtonHandle _chipKillLineBtn;
+    private NativeUguiFactory.ButtonHandle _chipTooltipToggleBtn;
+    private NativeUguiFactory.ButtonHandle _chipEnchantToggleBtn;
+
+    // 4b. 全附魔一览抽屉（军师侧栏底部，零遮挡原版卡面；按 templateId|tier 缓存免重复请求）
+    private bool _showEnchantmentDrawer = true;
+    private readonly Dictionary<string, AdvisorCardEnchantmentsDto> _enchantmentCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _enchantmentInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private volatile AdvisorCardEnchantmentsDto _activeEnchantmentPreview;
+    private volatile bool _enchantmentDirty;
+    private string _lastEnchantmentQueryKey = string.Empty;
+    private GameObject _enchantmentDrawerGo;
+    private TextMeshProUGUI _enchantmentDrawerTitleText;
+    private TextMeshProUGUI _enchantmentDrawerBodyText;
 
     // 5. 原生 Tooltip 底部挂载行追踪（OnDisable 彻底销毁）
     private static int _inTooltipResetDepth;
@@ -1511,6 +1762,21 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     // ── 内部视图结构 ──────────────────────────────────────────────────────────
 
+    private sealed class MonsterBadgePopoverTrigger : MonoBehaviour, IPointerEnterHandler, IPointerExitHandler, IPointerClickHandler
+    {
+        internal Action<bool> OnHoverChanged;
+        internal Action OnClicked;
+
+        public void OnPointerEnter(PointerEventData eventData) => OnHoverChanged?.Invoke(true);
+        public void OnPointerExit(PointerEventData eventData) => OnHoverChanged?.Invoke(false);
+        public void OnPointerClick(PointerEventData eventData)
+        {
+            if (eventData != null && eventData.button != PointerEventData.InputButton.Left) return;
+            OnClicked?.Invoke();
+        }
+        private void OnDisable() => OnHoverChanged?.Invoke(false);
+    }
+
     private sealed class MonsterBadgeView
     {
         public GameObject Root;
@@ -1519,7 +1785,12 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         public Image Border;
         public TextMeshProUGUI HeadlineText;
         public TextMeshProUGUI SublineText;
+        public GameObject DetailPopoverGo;
+        public RectTransform DetailPopoverRt;
         public NativeUguiFactory.ButtonHandle MoreBtn;
+        public bool PillHovered;
+        public bool PopoverHovered;
+        public bool ClickPinned;
         public string BoundInstanceId = string.Empty;
         public int BoundSamples;
         public bool BoundFrozen;
@@ -1533,6 +1804,21 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         public int LastRenderedDraws;
         public bool LastRenderedFrozen;
         public bool LastRenderedBusy;
+        public string LastRenderedQuestSig = string.Empty;
+
+        public void SyncPopoverVisibility()
+        {
+            if (DetailPopoverGo == null) return;
+            bool shouldShow = ClickPinned || PillHovered || PopoverHovered;
+            if (DetailPopoverGo.activeSelf != shouldShow)
+            {
+                DetailPopoverGo.SetActive(shouldShow);
+                if (shouldShow && DetailPopoverRt != null)
+                {
+                    LayoutRebuilder.ForceRebuildLayoutImmediate(DetailPopoverRt);
+                }
+            }
+        }
     }
 
     private struct EncounterAnchorEntry
@@ -1840,6 +2126,10 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             _tooltipParentHasLockedMethod = tooltipParentType.GetMethod("HasAnyLockedTooltipControllers", anyInst, null, Type.EmptyTypes, null);
             _callTooltipParentHasLocked = CompileInstanceNoArgBoolCall(tooltipParentType, _tooltipParentHasLockedMethod);
+            _tooltipParentIsVisibleProp = tooltipParentType.GetProperty("IsPrimaryTooltipVisible", anyInst);
+            _tooltipParentIsDisplayedProp = tooltipParentType.GetProperty("IsPrimaryTooltipDisplayed", anyInst);
+            _getTooltipParentIsVisible = CompileInstanceBoolGetter(tooltipParentType, _tooltipParentIsVisibleProp);
+            _getTooltipParentIsDisplayed = CompileInstanceBoolGetter(tooltipParentType, _tooltipParentIsDisplayedProp);
         }
 
         Type tooltipCtrlType = GameInspector.FindTypeSafe("TheBazaar.UI.Tooltips.CardTooltipController");
@@ -2208,11 +2498,17 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _previewDirty = false;
             ApplyActivePreviewToUi();
         }
+        if (_enchantmentDirty)
+        {
+            _enchantmentDirty = false;
+            ApplyActiveEnchantmentPreviewToUi();
+        }
 
         // 10. 更新世界投影锚点（野怪徽标 & LKI 背包提醒）与右下角战斗计时/倍速/暂停控制栏
         bool tooltipLocked = HasAnyLockedTooltipControllersSafe();
+        bool anyTooltipOpen = tooltipLocked || IsPrimaryTooltipOpenSafe();
         UpdateCurvePanelVisibility();
-        UpdateWorldAnchoredOverlays(storageOpen, inCombat, inPostCombat, tooltipLocked);
+        UpdateWorldAnchoredOverlays(storageOpen, inCombat, inPostCombat, tooltipLocked, anyTooltipOpen);
         TickCombatControlPanel(inCombat, tooltipLocked);
     }
 
@@ -2245,10 +2541,15 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             CancelAndDisposeCts(ref _previewCts);
             _monsterMoreInFlight.Clear();
             _monsterMoreInFlightCount = 0;
+            _enchantmentInFlight.Clear();
         }
         _sseConnected = false;
         _latestState = null;
         _activePreview = null;
+        _activeEnchantmentPreview = null;
+        _enchantmentDirty = false;
+        _lastEnchantmentQueryKey = string.Empty;
+        _enchantmentCache.Clear();
         _lastObservedStateObj = null;
         _lastObservedStateNameInt = int.MinValue;
         _hasStashAnchoredPos = false;
@@ -2577,6 +2878,12 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             : ReadCardControllerCardData(ctrlObj);
         if (cardObj == null) return;
 
+        // 物品卡悬停即同步驱动军师侧栏全附魔一览（支持己方/商店/战利品/背包物品）
+        if (!isSkillProxy)
+        {
+            TrackEnchantmentPreviewForCard(cardObj);
+        }
+
         string instanceId = GameInspector.GetMember(cardObj, "InstanceId")?.ToString();
         if (string.IsNullOrWhiteSpace(instanceId)) return;
 
@@ -2748,6 +3055,10 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }
 
             object cardObj = ReadTooltipCurrentCard(tooltipCtrlObj);
+            if (cardObj != null)
+            {
+                TrackEnchantmentPreviewForCard(cardObj);
+            }
             if (cardObj == null || !IsStrictlyPlayerOwnedBoardCard(cardObj))
             {
                 HideTooltipTriggerFooter(tooltipCtrlObj);
@@ -3142,6 +3453,11 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _combatPauseBarRight = null;
             _combatResumeGlyphText = null;
             _hasRenderedCombatControlOnce = false;
+            _enchantmentDrawerGo = null;
+            _enchantmentDrawerTitleText = null;
+            _enchantmentDrawerBodyText = null;
+            _chipTooltipToggleBtn = null;
+            _chipEnchantToggleBtn = null;
         }
 
         Array.Clear(_monsterBadges, 0, _monsterBadges.Length);
@@ -3156,39 +3472,68 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     {
         for (int i = 0; i < MonsterBadgePoolSize; i++)
         {
+            // 极简单行微胶囊（默认 ~96×24，面积缩减 >60%；悬停或点击原地展开详版浮泡含任务完成预览与 + 追加采样）
             var box = _ui.CreateBox($"AdvisorMonsterBadge_{i}", parent, NativeUguiFactory.ColPanelBg, rounded: true, raycastTarget: true);
             var rt = (RectTransform)box.transform;
             rt.anchorMin = new Vector2(0.5f, 0.5f);
             rt.anchorMax = new Vector2(0.5f, 0.5f);
             rt.pivot = new Vector2(0.5f, 0f);
-            rt.sizeDelta = new Vector2(182f, 44f);
+            rt.sizeDelta = new Vector2(96f, 24f);
 
             var border = _ui.AddOutlineOverlay(box.transform, NativeUguiFactory.ColGoldDim);
 
             var hlg = box.AddComponent<HorizontalLayoutGroup>();
-            hlg.padding = new RectOffset(8, 6, 4, 4);
-            hlg.spacing = 6f;
-            hlg.childAlignment = TextAnchor.MiddleLeft;
+            hlg.padding = new RectOffset(8, 8, 3, 3);
+            hlg.spacing = 4f;
+            hlg.childAlignment = TextAnchor.MiddleCenter;
             hlg.childControlWidth = true;
             hlg.childControlHeight = true;
             hlg.childForceExpandWidth = false;
             hlg.childForceExpandHeight = false;
 
-            var textCol = _ui.CreateVerticalGroup("TextCol", box.transform, spacing: 1f);
-            NativeUguiFactory.SetLayout(textCol, flexW: 1f, minH: 34f);
+            var csf = box.AddComponent<ContentSizeFitter>();
+            csf.horizontalFit = ContentSizeFitter.FitMode.PreferredSize;
+            csf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
-            var headline = _ui.CreateText("Headline", textCol.transform, "—", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
-            NativeUguiFactory.SetLayout(headline.gameObject, minH: 18f);
+            var headline = _ui.CreateText("Headline", box.transform, "—", 12.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.Center, wrap: false);
+            headline.raycastTarget = false;
+            NativeUguiFactory.SetLayout(headline.gameObject, minW: 54f, minH: 18f);
 
-            var subline = _ui.CreateText("Subline", textCol.transform, "", 10.5f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineLeft, wrap: false);
-            NativeUguiFactory.SetLayout(subline.gameObject, minH: 14f);
+            // 详版悬停/点击展开浮泡（ignoreLayout = true 避免撑大折叠态微胶囊）
+            var popGo = _ui.CreateBox("DetailPopover", box.transform, new Color(0.06f, 0.055f, 0.095f, 0.96f), rounded: true, raycastTarget: true);
+            var popLe = popGo.AddComponent<LayoutElement>();
+            popLe.ignoreLayout = true;
+            var popRt = (RectTransform)popGo.transform;
+            popRt.anchorMin = new Vector2(0.5f, 1f);
+            popRt.anchorMax = new Vector2(0.5f, 1f);
+            popRt.pivot = new Vector2(0.5f, 0f);
+            popRt.anchoredPosition = new Vector2(0f, 6f);
+            popRt.sizeDelta = new Vector2(246f, 64f);
+            _ui.AddOutlineOverlay(popGo.transform, NativeUguiFactory.ColGold);
+
+            var popVlg = popGo.AddComponent<VerticalLayoutGroup>();
+            popVlg.padding = new RectOffset(10, 10, 7, 7);
+            popVlg.spacing = 5f;
+            popVlg.childAlignment = TextAnchor.UpperLeft;
+            popVlg.childControlWidth = true;
+            popVlg.childControlHeight = true;
+            popVlg.childForceExpandWidth = true;
+            popVlg.childForceExpandHeight = false;
+
+            var popCsf = popGo.AddComponent<ContentSizeFitter>();
+            popCsf.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+            popCsf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+            var detailText = _ui.CreateText("Subline", popGo.transform, "", 11.5f, NativeUguiFactory.ColCream, FontStyles.Normal, TextAlignmentOptions.TopLeft, wrap: true);
+            detailText.raycastTarget = false;
+            NativeUguiFactory.SetLayout(detailText.gameObject, minW: 226f, minH: 18f);
 
             int slotIdx = i;
             var moreBtn = _ui.CreateButton(
                 "BtnMore",
-                box.transform,
-                "+",
-                14f,
+                popGo.transform,
+                "+ 追加采样",
+                11.5f,
                 NativeUguiFactory.ColGoldBtn,
                 NativeUguiFactory.ColGoldBtnHover,
                 Color.white,
@@ -3196,9 +3541,11 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
                 NativeUguiFactory.ColGold,
                 FontStyles.Bold,
                 TextAlignmentOptions.Center,
-                padH: 4,
-                padV: 1);
-            NativeUguiFactory.SetLayout(moreBtn.Root, minW: 26f, prefW: 26f, minH: 26f, prefH: 26f);
+                padH: 8,
+                padV: 2);
+            NativeUguiFactory.SetLayout(moreBtn.Root, minW: 112f, minH: 22f, prefH: 22f);
+
+            popGo.SetActive(false);
 
             var drag = box.AddComponent<HudFreeDragBehavior>();
             drag.GetCurrentOffset = () => new Vector2(
@@ -3211,17 +3558,41 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
                 if (save) BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
             };
 
-            box.SetActive(false);
-            _monsterBadges[i] = new MonsterBadgeView
+            var view = new MonsterBadgeView
             {
                 Root = box,
                 Rect = rt,
                 Bg = box.GetComponent<Image>(),
                 Border = border,
                 HeadlineText = headline,
-                SublineText = subline,
+                SublineText = detailText,
+                DetailPopoverGo = popGo,
+                DetailPopoverRt = popRt,
                 MoreBtn = moreBtn,
             };
+
+            var pillTrigger = box.AddComponent<MonsterBadgePopoverTrigger>();
+            pillTrigger.OnHoverChanged = hovered =>
+            {
+                view.PillHovered = hovered;
+                view.SyncPopoverVisibility();
+            };
+            pillTrigger.OnClicked = () =>
+            {
+                if (drag.WasRecentlyDragged()) return;
+                view.ClickPinned = !view.ClickPinned;
+                view.SyncPopoverVisibility();
+            };
+
+            var popTrigger = popGo.AddComponent<MonsterBadgePopoverTrigger>();
+            popTrigger.OnHoverChanged = hovered =>
+            {
+                view.PopoverHovered = hovered;
+                view.SyncPopoverVisibility();
+            };
+
+            box.SetActive(false);
+            _monsterBadges[i] = view;
         }
     }
 
@@ -3808,6 +4179,36 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }, NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
         NativeUguiFactory.SetLayout(_chipKillLineBtn.Root, flexW: 1f, minH: 22f);
 
+        // 3b. 控制条 3：一键显隐「卡牌提示」与「全附魔一览」（无需打开 F8 面板）
+        var ctrlRow3 = _ui.CreateHorizontalRow("CtrlRow3", _curvePanelGo.transform, spacing: 5f);
+        _chipTooltipToggleBtn = _ui.CreateButton("ChipTooltipHint", ctrlRow3.transform, "卡牌提示", 11f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream,
+            () =>
+            {
+                bool next = !IsTooltipTriggerChainFeatureEnabled();
+                if (BazaarLauncherPlugin.AdvisorShowTooltipTriggerChain != null)
+                {
+                    BazaarLauncherPlugin.AdvisorShowTooltipTriggerChain.Value = next;
+                    BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
+                }
+                if (!next)
+                {
+                    HideAllTooltipFootersSafe();
+                }
+                RefreshChartControlsAndAxisLabels();
+            }, NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
+        NativeUguiFactory.SetLayout(_chipTooltipToggleBtn.Root, flexW: 1f, minH: 22f);
+
+        _chipEnchantToggleBtn = _ui.CreateButton("ChipEnchantPreview", ctrlRow3.transform, "附魔一览", 11f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream,
+            () =>
+            {
+                _showEnchantmentDrawer = !_showEnchantmentDrawer;
+                ApplyActiveEnchantmentPreviewToUi();
+                RefreshChartControlsAndAxisLabels();
+            }, NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
+        NativeUguiFactory.SetLayout(_chipEnchantToggleBtn.Root, flexW: 1f, minH: 22f);
+
         // 4. KPI 摘要栏
         var kpiRow = _ui.CreateHorizontalRow("KpiRow", _curvePanelGo.transform, spacing: 6f);
         _curveKpiDmgText = _ui.CreateText("KpiDmg", kpiRow.transform, "总伤 0", 12f, new Color(0.96f, 0.42f, 0.38f, 1f), FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: false);
@@ -3882,6 +4283,19 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         // 8. 控制统计底栏
         _controlStatsText = _ui.CreateText("ControlStats", _curvePanelGo.transform, "控制：减速 0 · 冰冻 0", 11f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineLeft, wrap: true);
         NativeUguiFactory.SetLayout(_controlStatsText.gameObject, minH: 16f);
+
+        // 9. 悬停/查看物品的全附魔中文一览抽屉（位于军师侧栏内，绝不遮挡原版卡面与词条）
+        _enchantmentDrawerGo = _ui.CreateCard(
+            "EnchantmentPreviewDrawer",
+            _curvePanelGo.transform,
+            new Color(0.06f, 0.05f, 0.09f, 0.96f),
+            new Color(0.70f, 0.56f, 0.20f, 0.65f),
+            padH: 8,
+            padV: 6,
+            spacing: 3f);
+        _enchantmentDrawerTitleText = _ui.CreateText("EnchTitle", _enchantmentDrawerGo.transform, "全附魔一览", 11.5f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: true);
+        _enchantmentDrawerBodyText = _ui.CreateText("EnchBody", _enchantmentDrawerGo.transform, string.Empty, 10.6f, NativeUguiFactory.ColCream, FontStyles.Normal, TextAlignmentOptions.TopLeft, wrap: true);
+        _enchantmentDrawerGo.SetActive(false);
 
         _collapsedEarGo.SetActive(false);
         _curvePanelGo.SetActive(false);
@@ -3963,8 +4377,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         if (_combatResumeGlyphText != null) _combatResumeGlyphText.fontSize = Mathf.Round(12.5f * fs);
         for (int i = 0; i < _monsterBadges.Length; i++)
         {
-            if (_monsterBadges[i]?.HeadlineText != null) _monsterBadges[i].HeadlineText.fontSize = Mathf.Round(13.5f * fs);
-            if (_monsterBadges[i]?.SublineText != null) _monsterBadges[i].SublineText.fontSize = Mathf.Round(10.5f * fs);
+            if (_monsterBadges[i]?.HeadlineText != null) _monsterBadges[i].HeadlineText.fontSize = Mathf.Round(12.5f * fs);
+            if (_monsterBadges[i]?.SublineText != null) _monsterBadges[i].SublineText.fontSize = Mathf.Round(11.5f * fs);
         }
 
         // 快捷键耳标文案
@@ -4231,6 +4645,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         StyleChip(_chipLogBtn, logScale);
         StyleChip(_chipBaselineBtn, _showBaseline);
         StyleChip(_chipKillLineBtn, _showKillLine);
+        StyleChip(_chipTooltipToggleBtn, IsTooltipTriggerChainFeatureEnabled());
+        StyleChip(_chipEnchantToggleBtn, _showEnchantmentDrawer);
 
         if (_curveGraphic != null)
         {
@@ -4369,9 +4785,114 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         }
     }
 
+    private void TrackEnchantmentPreviewForCard(object cardObj)
+    {
+        if (cardObj == null || !_wasInRun || !_moduleActive) return;
+        try
+        {
+            object typeVal = GameInspector.GetMember(cardObj, "Type");
+            if (typeVal is ECardType ct && ct != ECardType.Item)
+                return;
+            if (typeVal is not ECardType && !string.Equals(typeVal?.ToString(), "Item", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string templateId = GameInspector.GetMember(cardObj, "TemplateId")?.ToString()?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(templateId)) return;
+
+            string tier = GameInspector.GetMember(cardObj, "Tier")?.ToString()?.Trim() ?? "Bronze";
+            string cacheKey = templateId + "|" + tier;
+            if (string.Equals(_lastEnchantmentQueryKey, cacheKey, StringComparison.OrdinalIgnoreCase))
+                return;
+            _lastEnchantmentQueryKey = cacheKey;
+
+            AdvisorCardEnchantmentsDto cached = null;
+            lock (_asyncLock)
+            {
+                _enchantmentCache.TryGetValue(cacheKey, out cached);
+            }
+            if (cached != null)
+            {
+                _activeEnchantmentPreview = cached;
+                _enchantmentDirty = true;
+                return;
+            }
+
+            CancellationToken token;
+            lock (_asyncLock)
+            {
+                if (_moduleCts == null || _moduleCts.IsCancellationRequested) return;
+                if (!_enchantmentInFlight.Add(cacheKey)) return;
+                token = _moduleCts.Token;
+            }
+
+            string queryPath = $"/api/advisor/card-enchantments?templateId={Uri.EscapeDataString(templateId)}&tier={Uri.EscapeDataString(tier)}";
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var resp = await NameAuth.GetJsonAsync(queryPath, token).ConfigureAwait(false);
+                    if (!token.IsCancellationRequested && resp.Ok && !string.IsNullOrWhiteSpace(resp.Body))
+                    {
+                        var parsed = AdvisorHudCore.ParseCardEnchantmentsJson(resp.Body);
+                        if (parsed != null && parsed.Ok)
+                        {
+                            lock (_asyncLock)
+                            {
+                                if (_enchantmentCache.Count >= 128)
+                                    _enchantmentCache.Clear();
+                                _enchantmentCache[cacheKey] = parsed;
+                            }
+                            if (string.Equals(_lastEnchantmentQueryKey, cacheKey, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _activeEnchantmentPreview = parsed;
+                                _enchantmentDirty = true;
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    DiagLog.SwallowOnce("CombatAdvisorHud.CardEnchantments", ex);
+                }
+                finally
+                {
+                    lock (_asyncLock)
+                    {
+                        _enchantmentInFlight.Remove(cacheKey);
+                    }
+                }
+            }, token);
+        }
+        catch { }
+    }
+
+    private void ApplyActiveEnchantmentPreviewToUi()
+    {
+        if (_enchantmentDrawerGo == null) return;
+        var dto = _activeEnchantmentPreview;
+        bool shouldShow = _showEnchantmentDrawer && dto != null && dto.Ok && dto.Enchantments != null && dto.Enchantments.Count > 0;
+        if (!shouldShow)
+        {
+            if (_enchantmentDrawerGo.activeSelf) _enchantmentDrawerGo.SetActive(false);
+            return;
+        }
+
+        string title = string.IsNullOrWhiteSpace(dto.CardName)
+            ? $"全附魔一览（{dto.Enchantments.Count}）"
+            : $"{dto.CardName} · 全附魔一览（{dto.Enchantments.Count}）";
+        if (_enchantmentDrawerTitleText != null) _enchantmentDrawerTitleText.text = title;
+        if (_enchantmentDrawerBodyText != null) _enchantmentDrawerBodyText.text = AdvisorHudCore.FormatEnchantmentPreviewRichText(dto);
+        if (!_enchantmentDrawerGo.activeSelf) _enchantmentDrawerGo.SetActive(true);
+        if (_curvePanelRt != null && _curvePanelGo != null && _curvePanelGo.activeInHierarchy)
+        {
+            LayoutRebuilder.MarkLayoutForRebuild(_curvePanelRt);
+        }
+    }
+
     // ── 世界坐标投影更新（野怪徽标 & LKI 背包提醒胶囊）────────────────────────
 
-    private void UpdateWorldAnchoredOverlays(bool storageOpen, bool inCombat, bool inPostCombat, bool tooltipLocked)
+    private void UpdateWorldAnchoredOverlays(bool storageOpen, bool inCombat, bool inPostCombat, bool tooltipLocked, bool anyTooltipOpen)
     {
         Camera cam = GetMainCameraSafe();
         bool storageMoving = ReadIsStorageMoving();
@@ -4419,15 +4940,15 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }
         }
 
-        // 2. 野怪三选一战前胜率徽标（开背包、全屏锁卡或任意模态弹窗/技能总览/设置/Recap/新一天过场时自动隐藏；关闭后立即恢复）
+        // 2. 野怪三选一战前胜率徽标（只要存在任意悬浮/打开/锁定的详情卡、或开背包/模态弹窗即自动避让隐藏，杜绝遮挡词条与卡名）
         var monsters = _latestState?.Monsters;
-        bool showMonster = IsMonsterWinRateFeatureEnabled()
-            && !storageOpen
-            && !storageMoving
-            && !tooltipLocked
-            && !modalBlocked
-            && monsters != null
-            && monsters.Count > 0;
+        bool showMonster = ClientLifecycleDecisionMath.ShouldShowMonsterWinRateBadges(
+            featureEnabled: IsMonsterWinRateFeatureEnabled(),
+            storageOpen: storageOpen,
+            storageMoving: storageMoving,
+            anyTooltipVisibleOrLocked: anyTooltipOpen,
+            modalBlocked: modalBlocked,
+            monsterCount: monsters?.Count ?? 0);
 
         if (!showMonster)
         {
@@ -4489,9 +5010,18 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     {
         for (int i = 0; i < MonsterBadgePoolSize; i++)
         {
-            if (_monsterBadges[i]?.Root != null && _monsterBadges[i].Root.activeSelf)
+            var view = _monsterBadges[i];
+            if (view == null) continue;
+            view.PillHovered = false;
+            view.PopoverHovered = false;
+            view.ClickPinned = false;
+            if (view.DetailPopoverGo != null && view.DetailPopoverGo.activeSelf)
             {
-                _monsterBadges[i].Root.SetActive(false);
+                view.DetailPopoverGo.SetActive(false);
+            }
+            if (view.Root != null && view.Root.activeSelf)
+            {
+                view.Root.SetActive(false);
             }
         }
     }
@@ -4521,6 +5051,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }
         }
 
+        string questSig = AdvisorHudCore.ComputeMonsterQuestSignature(monster);
         bool canMore = !monster.Frozen && monster.Samples < AdvisorHudCore.MaxMonsterSamples;
         bool needRedraw = !view.HasRenderedOnce
             || view.LastRenderedSamples != monster.Samples
@@ -4529,6 +5060,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             || view.LastRenderedDraws != monster.Draws
             || view.LastRenderedFrozen != monster.Frozen
             || view.LastRenderedBusy != busy
+            || !string.Equals(view.LastRenderedQuestSig, questSig, StringComparison.Ordinal)
             || !string.Equals(view.LastRenderedInstanceId, monster.EncounterInstanceId, StringComparison.Ordinal);
 
         if (needRedraw)
@@ -4541,18 +5073,22 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             view.LastRenderedDraws = monster.Draws;
             view.LastRenderedFrozen = monster.Frozen;
             view.LastRenderedBusy = busy;
+            view.LastRenderedQuestSig = questSig;
 
             double pct = AdvisorHudCore.NormalizeWinRatePercent(monster.WinRate, monster.Wins, monster.Samples);
             Color rateColor = pct >= 65.0
                 ? NativeUguiFactory.ColEmeraldText
                 : (pct >= 45.0 ? NativeUguiFactory.ColGold : NativeUguiFactory.ColErrorText);
 
-            view.HeadlineText.text = AdvisorHudCore.FormatMonsterBadgeHeadline(monster);
+            view.HeadlineText.text = AdvisorHudCore.FormatMonsterCompactPillText(monster, richText: true);
             view.HeadlineText.color = rateColor;
-            view.SublineText.text = AdvisorHudCore.FormatMonsterBadgeSubline(monster);
-            view.Border.color = monster.Frozen
-                ? NativeUguiFactory.ColDefaultPillBorder
-                : (pct >= 65.0 ? new Color(0.32f, 0.86f, 0.56f, 0.92f) : (pct >= 45.0 ? NativeUguiFactory.ColGold : NativeUguiFactory.ColDangerBorder));
+            view.SublineText.text = AdvisorHudCore.FormatMonsterDetailPopoverText(monster);
+            bool hasQuestGold = AdvisorHudCore.HasLikelyCompletingQuest(monster);
+            view.Border.color = hasQuestGold
+                ? NativeUguiFactory.ColGold
+                : (monster.Frozen
+                    ? NativeUguiFactory.ColDefaultPillBorder
+                    : (pct >= 65.0 ? new Color(0.32f, 0.86f, 0.56f, 0.92f) : (pct >= 45.0 ? NativeUguiFactory.ColGold : NativeUguiFactory.ColDangerBorder)));
 
             if (view.MoreBtn?.Root != null)
             {
@@ -4560,8 +5096,14 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
                 if (canMore)
                 {
                     view.MoreBtn.Button.interactable = !busy;
-                    view.MoreBtn.Label.text = busy ? "..." : "+";
+                    int nextSamples = AdvisorHudCore.GetNextMonsterSampleTier(monster.Samples);
+                    view.MoreBtn.Label.text = busy ? "采样中..." : $"+ 追加至 {nextSamples} 场";
                 }
+            }
+
+            if (view.DetailPopoverGo != null && view.DetailPopoverGo.activeSelf && view.DetailPopoverRt != null)
+            {
+                LayoutRebuilder.ForceRebuildLayoutImmediate(view.DetailPopoverRt);
             }
         }
 
@@ -4935,6 +5477,41 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         return _cfgShowCombatControlPanel == null || _cfgShowCombatControlPanel.Value;
     }
 
+    internal static bool GetCombatControlPanelEnabled() => IsCombatControlPanelFeatureEnabled();
+
+    internal static void SetCombatControlPanelEnabled(bool enabled)
+    {
+        EnsureCombatControlConfigBound();
+        if (_cfgShowCombatControlPanel != null)
+        {
+            _cfgShowCombatControlPanel.Value = enabled;
+        }
+        BazaarLauncherPlugin.NotifyAdvisorHudConfigChanged();
+    }
+
+    /// <summary>
+    /// 供原版设置页「大盗扎 → 预览与军师 → 一键重置 HUD 拖拽位置」调用，统一复位全部 4 组军师 HUD 坐标。
+    /// </summary>
+    internal static void ResetAllHudPositions()
+    {
+        EnsureCombatControlConfigBound();
+        if (_cfgCombatControlOffsetX != null) _cfgCombatControlOffsetX.Value = 0f;
+        if (_cfgCombatControlOffsetY != null) _cfgCombatControlOffsetY.Value = 0f;
+        BazaarLauncherPlugin.ResetAdvisorHudOffsets();
+        MainThreadDispatcher.Enqueue(() =>
+        {
+            var inst = Instance;
+            if (inst == null) return;
+            inst.ApplyCurvePanelOffsetsToRects();
+            inst.ApplyCombatControlPanelOffset();
+            inst._hasStashAnchoredPos = false;
+            for (int i = 0; i < inst._monsterBadges.Length; i++)
+            {
+                if (inst._monsterBadges[i] != null) inst._monsterBadges[i].HasAnchoredPos = false;
+            }
+        });
+    }
+
     private Vector2 GetCombatControlPanelOffset()
     {
         EnsureCombatControlConfigBound();
@@ -4955,11 +5532,9 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private void ApplyCombatControlPanelOffset()
     {
         if (_combatControlRt == null) return;
-        bool avoidQuickSurrender = BazaarLauncherPlugin.QuickSurrenderButton?.Value == true;
-        _lastQuickSurrenderAvoidState = avoidQuickSurrender;
         Vector2 off = GetCombatControlPanelOffset();
         float baseX = -16f;
-        float baseY = avoidQuickSurrender ? 46f : 14f;
+        float baseY = 14f;
         _combatControlRt.anchoredPosition = new Vector2(
             Mathf.Clamp(baseX + off.x, -1720f, -4f),
             Mathf.Clamp(baseY + off.y, 4f, 960f));
@@ -5087,19 +5662,13 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
         if (!show) return;
 
-        bool avoidQs = BazaarLauncherPlugin.QuickSurrenderButton?.Value == true;
-        if (avoidQs != _lastQuickSurrenderAvoidState)
-        {
-            ApplyCombatControlPanelOffset();
-        }
-
         float curSpeed = CombatPatch.GetDisplayCombatSpeed();
         bool isPaused = ReadIsGamePaused();
 
-        // 实时推进子帧插值（暂停时立即冻结；有原版 50ms 帧事件时限制在单帧 49ms 内平滑过渡）
+        // 实时推进子帧插值（暂停时立即冻结；支持 0.5× 慢放到 8× 极速；有原版 50ms 帧事件时限制在单帧 49ms 内平滑过渡）
         if (_combatClockRunning && !isPaused)
         {
-            float effSpeed = Mathf.Clamp(curSpeed, 1f, 8f);
+            float effSpeed = Mathf.Clamp(curSpeed, 0.25f, 8f);
             float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0f, 0.1f);
             if (_combatEventsSubscribed)
             {
@@ -5131,14 +5700,16 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             }
         }
 
-        int speedInt = Mathf.Clamp(Mathf.RoundToInt(curSpeed), 1, 5);
-        if (!_hasRenderedCombatControlOnce || speedInt != _lastRenderedSpeedInt)
+        int speedTenths = Mathf.Clamp(Mathf.RoundToInt(curSpeed * 10f), 5, 50);
+        if (!_hasRenderedCombatControlOnce || speedTenths != _lastRenderedSpeedTenths)
         {
-            _lastRenderedSpeedInt = speedInt;
+            _lastRenderedSpeedTenths = speedTenths;
             if (_combatSpeedText != null)
             {
-                _combatSpeedText.text = AdvisorHudCore.FormatCombatSpeedLabel(speedInt);
-                _combatSpeedText.color = speedInt > 1 ? AdvisorHudCore.ColLkiDotGold : AdvisorHudCore.ColCombatTimerIdle;
+                _combatSpeedText.text = AdvisorHudCore.FormatCombatSpeedLabel(curSpeed);
+                _combatSpeedText.color = speedTenths < 9
+                    ? new Color(0.45f, 0.86f, 1.0f, 1f)
+                    : (speedTenths > 11 ? AdvisorHudCore.ColLkiDotGold : AdvisorHudCore.ColCombatTimerIdle);
             }
         }
 
@@ -5165,15 +5736,15 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private void OnCombatSpeedCycleClicked()
     {
         float cur = CombatPatch.GetDisplayCombatSpeed();
-        int next = AdvisorHudCore.GetNextCombatSpeedStep(cur);
+        float next = AdvisorHudCore.GetNextCombatSpeedStep(cur);
         CombatPatch.SetManualUiSpeed(next);
-        _lastRenderedSpeedInt = -1;
+        _lastRenderedSpeedTenths = -1;
     }
 
     private void OnCombatSpeedResetClicked()
     {
         CombatPatch.SetManualUiSpeed(1f);
-        _lastRenderedSpeedInt = -1;
+        _lastRenderedSpeedTenths = -1;
     }
 
     private void OnCombatPauseToggleClicked()
@@ -5217,6 +5788,23 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             return _tooltipParentHasLockedMethod?.Invoke(parent, null) is bool b && b;
         }
         catch { return false; }
+    }
+
+    private static bool IsPrimaryTooltipOpenSafe()
+    {
+        try
+        {
+            object parent = _getDataTooltipParent != null
+                ? _getDataTooltipParent()
+                : _dataTooltipParentProp?.GetValue(null);
+            if (parent == null || (parent is UnityEngine.Object uo && !uo)) return false;
+            if (_getTooltipParentIsVisible != null && _getTooltipParentIsVisible(parent)) return true;
+            if (_getTooltipParentIsDisplayed != null && _getTooltipParentIsDisplayed(parent)) return true;
+            if (_getTooltipParentIsVisible == null && _tooltipParentIsVisibleProp?.GetValue(parent) is bool v && v) return true;
+            if (_getTooltipParentIsDisplayed == null && _tooltipParentIsDisplayedProp?.GetValue(parent) is bool d && d) return true;
+        }
+        catch { }
+        return false;
     }
 
     private static bool IsTooltipControllerLocked(Component ctrlComp)

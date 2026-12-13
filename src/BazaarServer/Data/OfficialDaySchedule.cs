@@ -70,7 +70,23 @@ public static class OfficialDaySchedule
             "8f73d2d6-6071-4464-bb19-8e0783de4df0", // Lord Arken（阿肯领主, Lv15 Legendary, 4700HP）
             "20863550-960f-4713-99eb-2ff2e4cfb3ef", // Morguloth（魔古洛斯, Lv15 Legendary, 4700HP）
             "568d3090-6703-4c42-bd65-ba50f883e869", // Void Golem（虚空魔像, Lv15 Legendary, 4700HP）
+            "96349563-bfb5-46ef-8dff-dbf1ff0d4196", // Eight Arm Davvy (Monster)（八臂达维/章鱼, Lv13 Legendary, 8888HP；对齐 GameData.db Epic Battle (Day 10) d290146b 全部 5 只传说首领，根治 B082）
         ]);
+
+    /// <summary>无尽模式 Day 12..19 扩充中/右槽高阶池（合入 Day 10–11 的钻/传首领，解决 B079 无尽后期池窄与 B082 章鱼低曝光）。</summary>
+    private static readonly string[] _endlessMidExtraIds =
+    [
+        "fc3dee8e-aef5-41c9-95a8-d91ad54adede", // Foundation Revenant（Lv12 Diamond, 3200HP）
+        "4cebbbdc-db0c-4159-b651-1bb79c264bc9", // Lost Hero（Lv12 Diamond, 3200HP）
+    ];
+
+    private static readonly string[] _endlessRightExtraIds =
+    [
+        "d0202706-46dc-4c65-bf87-5e4ab63632ec", // Dragon（巨龙, Lv13 Legendary, 3675HP）
+        "be75b034-f986-4cdd-b871-5e8258865c29", // Void Knight（虚空骑士, Lv13 Legendary, 3675HP）
+        "608eb88e-c6d8-41c3-ac88-c20aeb185664", // Radiant Corsair（辉耀海盗, Lv12 Legendary, 3200HP）
+        "b3c0c6f2-4f33-48cd-933f-53a54751d92b", // Byg（拜格, Lv12 Legendary, 4000HP）
+    ];
 
     private static readonly IReadOnlyDictionary<int, DayMonsterRoster> _curatedRosters =
         new Dictionary<int, DayMonsterRoster>
@@ -423,7 +439,7 @@ public static class OfficialDaySchedule
 
             (_, EMonsterSlotTier.LeftBronze) => (2800, 3600),
             (_, EMonsterSlotTier.MidSilver) => (3000, 4000),
-            _ => (4700, 5500),
+            _ => (4700, 8888),
         };
     }
 
@@ -486,7 +502,7 @@ public static class OfficialDaySchedule
             var classicPick = PickCuratedWithVisitedPref(classicPool, endlessUsed, visitedTodayIds, rng);
             if (classicPick != null)
             {
-                endlessUsed.Add(classicPick.Id);
+                MonsterPool.MarkMonsterUsed(classicPick, endlessUsed);
                 endlessSlots.Add(classicPick);
             }
             while (endlessSlots.Count < count)
@@ -494,7 +510,7 @@ public static class OfficialDaySchedule
                 var pick = PickCuratedWithVisitedPref(highPool, endlessUsed, visitedTodayIds, rng)
                         ?? PickCuratedWithVisitedPref(allPlayable, endlessUsed, visitedTodayIds, rng);
                 if (pick == null) break;
-                endlessUsed.Add(pick.Id);
+                MonsterPool.MarkMonsterUsed(pick, endlessUsed);
                 endlessSlots.Add(pick);
             }
             if (endlessSlots.Count < count)
@@ -509,6 +525,13 @@ public static class OfficialDaySchedule
         var leftCurated = ResolveValidSlotCandidates(roster.LeftIds, pool, repo, bannedIds);
         var midCurated = ResolveValidSlotCandidates(roster.MidIds, pool, repo, bannedIds);
         var rightCurated = ResolveValidSlotCandidates(roster.RightIds, pool, repo, bannedIds);
+
+        // 无尽模式 Day 12..19 扩充中/右高阶池，打破仅 6/6/5 固定循环并确保章鱼/巨龙/虚空骑士等传奇首领稳定出场（B079/B082）
+        if (isEndlessMode && effDay is >= 12 and < 20)
+        {
+            AppendCustomSlotCandidates(midCurated, ResolveValidSlotCandidates(_endlessMidExtraIds, pool, repo, bannedIds));
+            AppendCustomSlotCandidates(rightCurated, ResolveValidSlotCandidates(_endlessRightExtraIds, pool, repo, bannedIds));
+        }
 
         // P0-21：将当日合法的自定义 Mod 野怪按 ModMinDay/ModMaxDay/ModDifficultySlot 并入对应难度槽位；
         // 当无任何自定义野怪命中时，候选列表与官方原版 100% 一致，零额外 RNG 消耗。
@@ -526,7 +549,7 @@ public static class OfficialDaySchedule
         int leftLv = left != null ? MonsterPool.GetEffectiveMonsterLevel(left, repo) : effDay;
         if (left != null)
         {
-            used.Add(left.Id);
+            MonsterPool.MarkMonsterUsed(left, used);
             slots.Add(left);
         }
 
@@ -539,19 +562,19 @@ public static class OfficialDaySchedule
             int midLv = mid != null ? MonsterPool.GetEffectiveMonsterLevel(mid, repo) : leftLv;
             if (mid != null)
             {
-                used.Add(mid.Id);
+                MonsterPool.MarkMonsterUsed(mid, used);
                 slots.Add(mid);
             }
 
             if (slots.Count < count)
             {
-                // 槽位 3：右槽（Day 1 为 Lv2 Silver，Day 2..10 为 Lv(D+2) Gold+，Day 11 为 Lv13 Diamond+，Day 12+ 为 Lv15 Legendary）
+                // 槽位 3：右槽（Day 1 为 Lv2 Silver，Day 2..10 为 Lv(D+2) Gold+，Day 11 为 Lv13 Diamond+，Day 12+ 为 Lv13/15 Legendary）
                 // 彻底废除误杀低血高阶怪（Viper 75HP / Drone Operator 850HP / Sergeant Suds 1200HP / Lich 1800HP）的伪血量递增约束
                 var right = PickCuratedWithVisitedPref(rightCurated, used, visitedTodayIds, rng)
                          ?? MonsterPool.SelectSlotFallback(effDay, EMonsterSlotTier.RightGold, GetFallbackAll(), used, repo, rng, visitedTodayIds, minLevel: midLv, minHp: 0, preferStrictlyHigherHp: false, minTier: midTier);
                 if (right != null)
                 {
-                    used.Add(right.Id);
+                    MonsterPool.MarkMonsterUsed(right, used);
                     slots.Add(right);
                 }
             }
@@ -739,7 +762,7 @@ public static class OfficialDaySchedule
         ISet<string>? visitedTodayIds,
         Random rng)
     {
-        var avail = candidates.Where(c => !used.Contains(c.Id)).ToList();
+        var avail = candidates.Where(c => !MonsterPool.IsMonsterAlreadyUsed(c, used)).ToList();
         if (avail.Count == 0) return null;
 
         if (visitedTodayIds is { Count: > 0 })

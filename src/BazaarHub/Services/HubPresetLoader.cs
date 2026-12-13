@@ -50,6 +50,8 @@ public sealed class HubPresetConfig
 public static class HubPresetLoader
 {
     public const string PresetFileName = "hub-presets.json";
+    public const string PresetPathEnvVar = "BAZAAR_HUB_PRESETS_PATH";
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public static HubPresetConfig Load(string? explicitPath = null)
     {
@@ -76,6 +78,192 @@ public static class HubPresetLoader
         }
 
         return HubPresetConfig.Empty;
+    }
+
+    /// <summary>
+    /// 构造标准外置 hub-presets.json 内容（严禁指向回环地址；无有效远程地址时返回 null）。
+    /// </summary>
+    public static string? BuildPresetJson(
+        string? remoteUrl,
+        string? name = null,
+        string? shortName = null,
+        string? subtitle = null)
+    {
+        string normalized = LauncherConfigService.NormalizeServerUrl(remoteUrl);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return null;
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out Uri? uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            IsLoopbackOrAnyHost(uri.Host))
+        {
+            return null;
+        }
+
+        var payload = new
+        {
+            defaultRemote = new
+            {
+                enabled = true,
+                name = string.IsNullOrWhiteSpace(name) ? "预设远程服" : name.Trim(),
+                shortName = string.IsNullOrWhiteSpace(shortName) ? "远程服" : shortName.Trim(),
+                subtitle = string.IsNullOrWhiteSpace(subtitle)
+                    ? normalized.Replace("http://", string.Empty, StringComparison.OrdinalIgnoreCase)
+                                .Replace("https://", string.Empty, StringComparison.OrdinalIgnoreCase)
+                    : subtitle.Trim(),
+                url = normalized
+            }
+        };
+        return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }) + "\n";
+    }
+
+    /// <summary>
+    /// 解析当前有效 hub-presets.json 的磁盘源路径与原始内容（不含回环地址）。
+    /// </summary>
+    public static (string? SourcePath, string? RawJson, HubPresetConfig Config) TryLocateEffectivePreset(
+        string? explicitPath = null,
+        string? appDataBaseDirOverride = null)
+    {
+        foreach (string candidate in EnumerateCandidatePaths(explicitPath, appDataBaseDirOverride))
+        {
+            if (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate))
+                continue;
+            try
+            {
+                string json = File.ReadAllText(candidate, Encoding.UTF8);
+                HubPresetConfig parsed = Parse(json);
+                if (parsed.HasPresetRemote)
+                {
+                    return (Path.GetFullPath(candidate), json, parsed);
+                }
+            }
+            catch
+            {
+                // 跳过损坏文件继续回退下一候选位置
+            }
+        }
+        return (null, null, HubPresetConfig.Empty);
+    }
+
+    /// <summary>
+    /// 将当前有效 hub-presets.json 原子同步至 %LOCALAPPDATA%\BazaarHub\hub-presets.json、
+    /// &lt;GameRoot&gt;\BepInEx\config\hub-presets.json 与 &lt;GameRoot&gt;\BepInEx\plugins\hub-presets.json，
+    /// 并默认设置进程环境变量 BAZAAR_HUB_PRESETS_PATH 供子进程 TheBazaar.exe 自动继承。
+    /// </summary>
+    public static string? SyncPresetToGameAndAppData(
+        string? gameDir,
+        string? explicitSourcePath = null,
+        string? fallbackRemoteUrl = null,
+        string? appDataBaseDirOverride = null,
+        bool setProcessEnvVar = true,
+        Action<string>? log = null)
+    {
+        var (sourcePath, rawJson, parsed) = TryLocateEffectivePreset(explicitSourcePath, appDataBaseDirOverride);
+        if (!parsed.HasPresetRemote && !string.IsNullOrWhiteSpace(fallbackRemoteUrl))
+        {
+            string? generated = BuildPresetJson(fallbackRemoteUrl);
+            if (!string.IsNullOrWhiteSpace(generated))
+            {
+                rawJson = generated;
+                parsed = Parse(generated);
+            }
+        }
+
+        if (!parsed.HasPresetRemote || string.IsNullOrWhiteSpace(rawJson))
+            return null;
+
+        string? preferredEnvPath = null;
+        string appDataRoot = !string.IsNullOrWhiteSpace(appDataBaseDirOverride)
+            ? appDataBaseDirOverride
+            : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(appDataRoot))
+        {
+            string appDataTarget = Path.Combine(appDataRoot, "BazaarHub", PresetFileName);
+            if (TryWritePresetIfChanged(appDataTarget, rawJson))
+            {
+                preferredEnvPath ??= Path.GetFullPath(appDataTarget);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+        {
+            string cfgTarget = Path.Combine(gameDir, "BepInEx", "config", PresetFileName);
+            if (TryWritePresetIfChanged(cfgTarget, rawJson))
+            {
+                // 游戏目录 BepInEx\config 下的预设优先作为 BAZAAR_HUB_PRESETS_PATH 传递给游戏进程
+                preferredEnvPath = Path.GetFullPath(cfgTarget);
+            }
+
+            string pluginsDir = Path.Combine(gameDir, "BepInEx", "plugins");
+            if (Directory.Exists(pluginsDir) || Directory.Exists(Path.Combine(gameDir, "BepInEx")))
+            {
+                string pluginsTarget = Path.Combine(pluginsDir, PresetFileName);
+                TryWritePresetIfChanged(pluginsTarget, rawJson);
+            }
+        }
+
+        preferredEnvPath ??= sourcePath;
+        if (setProcessEnvVar && !string.IsNullOrWhiteSpace(preferredEnvPath))
+        {
+            try
+            {
+                Environment.SetEnvironmentVariable(PresetPathEnvVar, preferredEnvPath);
+            }
+            catch
+            {
+                // 忽略极端受限环境设置环境变量异常
+            }
+        }
+
+        log?.Invoke("[预设同步] 已同步外置云服预设 hub-presets.json 至游戏目录与本地缓存（支持局内一键上报云端）。");
+        return preferredEnvPath;
+    }
+
+    /// <summary>
+    /// 当 UpdateSyncService 成功连上任意非回环远程服热更时：若本地尚无有效预设，
+    /// 自动将该远端地址缓存为 hub-presets.json 并同步至游戏目录，让老包玩家热更后即可直接一键上报云端。
+    /// 若本地已有合法预设文件，则不覆写已有预设，仅补齐游戏目录同步。
+    /// </summary>
+    public static bool TryCacheRemoteUrlAsPresetIfAbsent(
+        string? remoteServerBase,
+        string? gameDir = null,
+        string? appDataBaseDirOverride = null,
+        bool setProcessEnvVar = true,
+        Action<string>? log = null)
+    {
+        var existing = TryLocateEffectivePreset(explicitPath: null, appDataBaseDirOverride: appDataBaseDirOverride);
+        if (existing.Config.HasPresetRemote)
+        {
+            if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+            {
+                SyncPresetToGameAndAppData(
+                    gameDir,
+                    explicitSourcePath: existing.SourcePath,
+                    appDataBaseDirOverride: appDataBaseDirOverride,
+                    setProcessEnvVar: setProcessEnvVar,
+                    log: null);
+            }
+            return false;
+        }
+
+        string? json = BuildPresetJson(remoteServerBase, name: "大盗扎云服", shortName: "云服");
+        if (string.IsNullOrWhiteSpace(json))
+            return false;
+
+        string? synced = SyncPresetToGameAndAppData(
+            gameDir,
+            explicitSourcePath: null,
+            fallbackRemoteUrl: remoteServerBase,
+            appDataBaseDirOverride: appDataBaseDirOverride,
+            setProcessEnvVar: setProcessEnvVar,
+            log: null);
+
+        if (!string.IsNullOrWhiteSpace(synced))
+        {
+            HubPresetRegistry.Refresh();
+            log?.Invoke("[预设缓存] 已将本次热更的远程服务器自动缓存为外置 hub-presets.json，后续单机/联机均可一键上报诊断包。");
+            return true;
+        }
+        return false;
     }
 
     public static HubPresetConfig Parse(string? json)
@@ -198,7 +386,7 @@ public static class HubPresetLoader
         return string.IsNullOrEmpty(path);
     }
 
-    private static IEnumerable<string> EnumerateCandidatePaths(string? explicitPath)
+    private static IEnumerable<string> EnumerateCandidatePaths(string? explicitPath, string? appDataBaseDirOverride = null)
     {
         if (!string.IsNullOrWhiteSpace(explicitPath))
         {
@@ -206,15 +394,20 @@ public static class HubPresetLoader
             yield break;
         }
 
-        string? envPath = Environment.GetEnvironmentVariable("BAZAAR_HUB_PRESETS_PATH");
+        string? envPath = Environment.GetEnvironmentVariable(PresetPathEnvVar);
         if (!string.IsNullOrWhiteSpace(envPath))
         {
             yield return envPath;
         }
 
-        yield return Path.Combine(AppContext.BaseDirectory, PresetFileName);
+        if (string.IsNullOrWhiteSpace(appDataBaseDirOverride))
+        {
+            yield return Path.Combine(AppContext.BaseDirectory, PresetFileName);
+        }
 
-        string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string appData = !string.IsNullOrWhiteSpace(appDataBaseDirOverride)
+            ? appDataBaseDirOverride
+            : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (!string.IsNullOrWhiteSpace(appData))
         {
             yield return Path.Combine(appData, "BazaarHub", PresetFileName);
@@ -235,27 +428,43 @@ public static class HubPresetLoader
         return false;
     }
 
+    private static bool TryWritePresetIfChanged(string targetPath, string json)
+    {
+        try
+        {
+            string fullDst = Path.GetFullPath(targetPath);
+            if (File.Exists(fullDst))
+            {
+                string existing = File.ReadAllText(fullDst, Encoding.UTF8);
+                if (string.Equals(existing, json, StringComparison.Ordinal))
+                    return true;
+            }
+            string? dir = Path.GetDirectoryName(fullDst);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string tmp = $"{fullDst}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tmp, json, Utf8NoBom);
+            File.Move(tmp, fullDst, overwrite: true);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void TrySyncPresetToLocalAppData(string sourcePath, string json)
     {
         try
         {
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(appData)) return;
-            string targetDir = Path.Combine(appData, "BazaarHub");
-            string targetPath = Path.Combine(targetDir, PresetFileName);
-            string fullSrc = Path.GetFullPath(sourcePath);
-            string fullDst = Path.GetFullPath(targetPath);
-            if (string.Equals(fullSrc, fullDst, StringComparison.OrdinalIgnoreCase)) return;
-
-            if (File.Exists(fullDst))
-            {
-                string existing = File.ReadAllText(fullDst, Encoding.UTF8);
-                if (string.Equals(existing, json, StringComparison.Ordinal)) return;
-            }
-            Directory.CreateDirectory(targetDir);
-            string tmp = fullDst + ".tmp";
-            File.WriteAllText(tmp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            File.Move(tmp, fullDst, overwrite: true);
+            string targetPath = Path.Combine(appData, "BazaarHub", PresetFileName);
+            if (string.Equals(Path.GetFullPath(sourcePath), Path.GetFullPath(targetPath), StringComparison.OrdinalIgnoreCase))
+                return;
+            TryWritePresetIfChanged(targetPath, json);
         }
         catch
         {
@@ -271,10 +480,29 @@ public static class HubPresetLoader
     }
 }
 
-/// <summary>进程级当前外置预设只读入口。</summary>
+/// <summary>进程级当前外置预设入口（支持热更缓存新预设后实时刷新）。</summary>
 public static class HubPresetRegistry
 {
-    private static readonly Lazy<HubPresetConfig> LazyCurrent = new(() => HubPresetLoader.Load());
+    private static readonly object Sync = new();
+    private static HubPresetConfig? _current;
 
-    public static HubPresetConfig Current => LazyCurrent.Value;
+    public static HubPresetConfig Current
+    {
+        get
+        {
+            lock (Sync)
+            {
+                return _current ??= HubPresetLoader.Load();
+            }
+        }
+    }
+
+    public static HubPresetConfig Refresh()
+    {
+        lock (Sync)
+        {
+            _current = HubPresetLoader.Load();
+            return _current;
+        }
+    }
 }

@@ -35,7 +35,9 @@ public sealed record DiscoveredModStatus(
     IReadOnlyList<ModValidationIssue> Issues,
     int CardPatchCount = 0,
     int CustomMechanicCount = 0,
-    int CustomMutatorCount = 0);
+    int CustomMutatorCount = 0,
+    bool IsVisualOnly = false,
+    int HeroPortraitCount = 0);
 
 /// <summary>
 /// 服务端 Mod 热加载主机：
@@ -397,7 +399,9 @@ public sealed class ServerModHost
                     Issues: modIssues,
                     CardPatchCount: pkg.Patches.Count,
                     CustomMechanicCount: pkg.Mechanics.Count,
-                    CustomMutatorCount: pkg.CustomMutators.Count));
+                    CustomMutatorCount: pkg.CustomMutators.Count,
+                    IsVisualOnly: pkg.IsVisualOnly,
+                    HeroPortraitCount: pkg.HeroPortraits.Count));
             }
             return list;
         }
@@ -1137,42 +1141,122 @@ public sealed class ServerModHost
         return list;
     }
 
-    private static string ResolveModsDirectory(string dataRoot, string? explicitOverride)
+    /// <summary>
+    /// 判断给定 mods 根目录下是否至少包含 1 个合法 Mod 子目录（含 mod.json 或 manifest.json），
+    /// 避免前置空目录（如空 data/mods 或空 server/mods）截胡外层真实内置样例目录（如 vanessa-anime-skin）。
+    /// </summary>
+    public static bool HasAnyValidModSubdirectory(string? dir)
     {
-        var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(explicitOverride))
-            candidates.Add(explicitOverride);
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return false;
+        try
+        {
+            foreach (string subDir in Directory.EnumerateDirectories(dir))
+            {
+                string name = Path.GetFileName(subDir);
+                if (string.IsNullOrEmpty(name)
+                    || name.StartsWith('.')
+                    || name.StartsWith('_'))
+                {
+                    continue;
+                }
+                if (File.Exists(Path.Combine(subDir, "mod.json"))
+                    || File.Exists(Path.Combine(subDir, "manifest.json")))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // 忽略无权限或瞬态目录枚举异常，回退到后续候选路径
+        }
+        return false;
+    }
 
-        string? envMods = Environment.GetEnvironmentVariable("BAZAAR_MODS");
-        if (!string.IsNullOrWhiteSpace(envMods))
-            candidates.Add(envMods);
+    public static string ResolveModsDirectory(string dataRoot, string? explicitOverride)
+        => ResolveModsDirectory(
+            dataRoot,
+            explicitOverride,
+            envModsOverride: Environment.GetEnvironmentVariable("BAZAAR_MODS"),
+            currentDirOverride: Environment.CurrentDirectory,
+            baseDirOverride: AppContext.BaseDirectory);
+
+    /// <summary>
+    /// 解析服务端 mods 根目录（两轮优选防空目录截胡）：
+    /// 1. 若显式传入 explicitOverride 且目录已存在，直接尊重它（保障单元测试隔离空目录场景）；
+    /// 2. 否则构造去重候选链，第一轮优先返回首个包含至少 1 个合法 Mod（mod.json / manifest.json）的目录；
+    /// 3. 第二轮若全部候选目录均为空，再回退首个已存在目录；均不存在则回退默认路径。
+    /// </summary>
+    public static string ResolveModsDirectory(
+        string dataRoot,
+        string? explicitOverride,
+        string? envModsOverride,
+        string? currentDirOverride,
+        string? baseDirOverride)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitOverride) && Directory.Exists(explicitOverride))
+            return Path.GetFullPath(explicitOverride);
+
+        var rawCandidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(explicitOverride))
+            rawCandidates.Add(explicitOverride);
+
+        if (!string.IsNullOrWhiteSpace(envModsOverride))
+            rawCandidates.Add(envModsOverride);
 
         if (!string.IsNullOrWhiteSpace(dataRoot))
         {
-            candidates.Add(Path.Combine(dataRoot, "mods"));
+            rawCandidates.Add(Path.Combine(dataRoot, "mods"));
             string? p1 = Directory.GetParent(dataRoot)?.FullName;
             if (!string.IsNullOrEmpty(p1))
             {
-                candidates.Add(Path.Combine(p1, "mods"));
+                rawCandidates.Add(Path.Combine(p1, "mods"));
                 string? p2 = Directory.GetParent(p1)?.FullName;
                 if (!string.IsNullOrEmpty(p2))
-                    candidates.Add(Path.Combine(p2, "mods"));
+                    rawCandidates.Add(Path.Combine(p2, "mods"));
             }
         }
 
-        candidates.Add(Path.Combine(Environment.CurrentDirectory, "mods"));
-        candidates.Add(Path.Combine(AppContext.BaseDirectory, "mods"));
+        if (!string.IsNullOrWhiteSpace(currentDirOverride))
+            rawCandidates.Add(Path.Combine(currentDirOverride, "mods"));
+        if (!string.IsNullOrWhiteSpace(baseDirOverride))
+            rawCandidates.Add(Path.Combine(baseDirOverride, "mods"));
 
+        var candidates = new List<string>(rawCandidates.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string dir in rawCandidates)
+        {
+            string full;
+            try { full = Path.GetFullPath(dir); }
+            catch { continue; }
+            if (seen.Add(full))
+                candidates.Add(full);
+        }
+
+        // 第一轮：优先命中包含至少 1 个真实 Mod 的目录，跳过空 data/mods 或空 server/mods
+        foreach (string dir in candidates)
+        {
+            if (HasAnyValidModSubdirectory(dir))
+                return dir;
+        }
+
+        // 第二轮：若所有候选目录均为空，回退首个已存在的目录
         foreach (string dir in candidates)
         {
             if (Directory.Exists(dir))
-                return Path.GetFullPath(dir);
+                return dir;
         }
 
-        // 若尚未建立 mods/ 目录，默认指向工作目录同级 mods/
+        // 若尚未建立 mods/ 目录，优先尊重显式配置，否则指向数据目录同级 mods/
+        if (!string.IsNullOrWhiteSpace(explicitOverride))
+            return Path.GetFullPath(explicitOverride);
+        if (!string.IsNullOrWhiteSpace(envModsOverride))
+            return Path.GetFullPath(envModsOverride);
+
         string fallback = !string.IsNullOrWhiteSpace(dataRoot)
             ? Path.Combine(Directory.GetParent(dataRoot)?.FullName ?? dataRoot, "mods")
-            : Path.Combine(Environment.CurrentDirectory, "mods");
+            : Path.Combine(currentDirOverride ?? Environment.CurrentDirectory, "mods");
         return Path.GetFullPath(fallback);
     }
 

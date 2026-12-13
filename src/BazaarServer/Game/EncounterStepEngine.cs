@@ -658,18 +658,10 @@ public sealed class EncounterStepEngine
                         if (CardPool.IsExpeditionTicketExpired(inst.Template.Id, (int)_run.Day, (int)_run.Hour))
                             return false;
                         var pTpl = _pool.Get(inst.Template.Id);
-                        if (inst.Template.Type is "EventEncounter" or "PedestalEncounter")
+                        if (inst.Template.Type is "EventEncounter" or "PedestalEncounter" &&
+                            !_shop.IsAllowedInDynamicEncounterSpawn(pTpl, inst.Template, normalizedDealCtx, (int)_run.Day, (int)_run.Hour, ctx.SelfPlayer, ctx.Rng))
                         {
-                            if (_run.ExclusionSet.Contains(inst.Template.Id)) return false;
-                            if (pTpl != null && CardPool.IsExcludedDevOrStoryTemplate(pTpl)) return false;
-                            if (inst.Template.InternalName is string en &&
-                                (en.Contains("DEFUNCT", StringComparison.OrdinalIgnoreCase) ||
-                                 en.Contains("Tutorial", StringComparison.OrdinalIgnoreCase) ||
-                                 en.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)))
-                                return false;
-                            if (!ShopEngine.HasExplicitIdListFor(normalizedDealCtx, inst.Template.Id) &&
-                                CardPool.IsExcludedFromDynamicEncounterPool(inst.Template.Id, inst.Template.InternalName, pTpl))
-                                return false;
+                            return false;
                         }
                         if (inst.Template.Type is "EncounterStep" or "EventEncounter" or "PedestalEncounter" or "CombatEncounter" &&
                             !ShopEngine.CheckChildOptionRunPrerequisites(pTpl, inst.Template, ctx))
@@ -823,31 +815,17 @@ public sealed class EncounterStepEngine
                 !_shop.IsFaraiExplicitPackageOption(_run.CurrentEncounterId, inst.Template) &&
                 !_shop.IsFaraiExplicitPackageOption(runPrereqCtx.SelfCard?.Template.Id, inst.Template))
                 continue;
-            // D2-P1-09：补齐动态遭遇池（含 PedestalEncounter）与 ExclusionSet 过滤，防已淘汰/调试/非白昼遭遇混入
-            var dealtPoolTpl = _pool.Get(inst.Template.Id);
-            if (inst.Template.Type is "EventEncounter" or "PedestalEncounter")
+            // D2-P1-09 + Layer 2 统一动态遭遇门控：
+            // 复用 ShopEngine.IsAllowedInDynamicEncounterSpawn 拦截 ExclusionSet、已淘汰/系统卡、超出官方 MaxDay 的过期前期遭遇与无匹配持有物基座
+            var poolTpl = _pool.Get(inst.Template.Id);
+            if (inst.Template.Type is "EventEncounter" or "PedestalEncounter" &&
+                !_shop.IsAllowedInDynamicEncounterSpawn(poolTpl, inst.Template, spawnContextNode, (int)_run.Day, (int)_run.Hour, runPrereqCtx.SelfPlayer, effectiveRng))
             {
-                if (_run.ExclusionSet.Contains(inst.Template.Id)) continue;
-                if (dealtPoolTpl != null && CardPool.IsExcludedDevOrStoryTemplate(dealtPoolTpl)) continue;
-                if (!ShopEngine.HasExplicitIdListFor(spawnContextNode, inst.Template.Id) &&
-                    CardPool.IsExcludedFromDynamicEncounterPool(inst.Template.Id, inst.Template.InternalName, dealtPoolTpl))
-                    continue;
+                continue;
             }
             // P1-25：过滤已过期探险门票（覆盖 Browse All Tickets / Surprise Me / [Jungle Ruins] Grab the Loot 等全部发卡点）
             if (CardPool.IsExpeditionTicketExpired(inst.Template.Id, (int)_run.Day, (int)_run.Hour))
                 continue;
-            var poolTpl = _pool.Get(inst.Template.Id);
-            // P0-13：对动态抽取出的 EventEncounter（如 Mysterious Portal / Scan for Anomalies）严格拦截 DEFUNCT/教程/未解锁 ExclusionSet 卡
-            if (string.Equals(inst.Template.Type, "EventEncounter", StringComparison.OrdinalIgnoreCase))
-            {
-                if (_run.ExclusionSet.Contains(inst.Template.Id)) continue;
-                if (poolTpl != null && CardPool.IsExcludedDevOrStoryTemplate(poolTpl)) continue;
-                if (inst.Template.InternalName is string en &&
-                    (en.Contains("DEFUNCT", StringComparison.OrdinalIgnoreCase) ||
-                     en.Contains("Tutorial", StringComparison.OrdinalIgnoreCase) ||
-                     en.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)))
-                    continue;
-            }
             if (inst.Template.Type is "EncounterStep" or "EventEncounter" or "PedestalEncounter" or "CombatEncounter" &&
                 !ShopEngine.CheckChildOptionRunPrerequisites(poolTpl, inst.Template, runPrereqCtx))
             {
@@ -1239,6 +1217,7 @@ public sealed class EncounterStepEngine
             Wins = (int)_run.Victories,
             Losses = (int)_run.Defeats,
             FatesUsed = _run.HasVisitedFates,
+            MaxEnchantmentSlots = _run.GetMaxEnchantmentSlots(),
         };
         if (_run.ExclusionSetInitialized)
         {
@@ -1418,6 +1397,7 @@ public sealed class EncounterStepEngine
     private sealed record CardSnap(
         CardTier Tier,
         string? Enchantment,
+        string ExtraEnchantmentsKey,
         int StartSlot,
         Dictionary<string, double> Attrs,
         int TagCount);
@@ -1436,7 +1416,7 @@ public sealed class EncounterStepEngine
             foreach (var (k, _) in ci.DayAdd) attrs[k] = ci.GetAttribute(k);
             foreach (var (k, _) in ci.DayMult) attrs[k] = ci.GetAttribute(k);
             foreach (var (k, _) in ci.AuraAdd) attrs[k] = ci.GetAttribute(k);
-            snap[ci] = new CardSnap(ci.Tier, ci.Enchantment, ci.StartSlot, attrs, ci.ExtraTags.Count);
+            snap[ci] = new CardSnap(ci.Tier, ci.Enchantment, RunState.BuildExtraEnchantmentsKey(ci), ci.StartSlot, attrs, ci.ExtraTags.Count);
         }
         return snap;
     }
@@ -1731,6 +1711,7 @@ public sealed class EncounterStepEngine
             }
 
             bool enchantmentChanged = false;
+            bool extraEnchantmentsChanged = false;
             bool isEnchantmentReverted = false;
             if (prevSnap.TryGetValue(core, out var snap))
             {
@@ -1741,6 +1722,9 @@ public sealed class EncounterStepEngine
                     result.ChangeLogs.Add($"Upgrade:{entry.InstanceId}->{entry.Tier}");
                     result.ModifiedCardIds.Add(entry.InstanceId);
                 }
+                string curExtraKey = RunState.BuildExtraEnchantmentsKey(core);
+                extraEnchantmentsChanged = !string.Equals(curExtraKey, snap.ExtraEnchantmentsKey, StringComparison.OrdinalIgnoreCase);
+                entry.LastSyncedExtraEnchantmentsKey = curExtraKey;
                 if (!string.Equals(core.Enchantment, snap.Enchantment, StringComparison.OrdinalIgnoreCase))
                 {
                     if (!string.IsNullOrEmpty(core.Enchantment) &&
@@ -1772,6 +1756,16 @@ public sealed class EncounterStepEngine
                         result.ChangeLogs.Add($"Disenchant:{entry.InstanceId}");
                         result.ModifiedCardIds.Add(entry.InstanceId);
                     }
+                }
+                if (extraEnchantmentsChanged)
+                {
+                    result.ModifiedCardIds.Add(entry.InstanceId);
+                }
+                if ((enchantmentChanged || extraEnchantmentsChanged) &&
+                    (_run.GetMaxEnchantmentSlots() > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(snap.ExtraEnchantmentsKey)))
+                {
+                    // 多附魔变更（含棱彩军械库/强化地产追加至 2/2）递增视觉版本，通知客户端即时刷新双附魔角标与 Tooltip
+                    _run.VisualBindingsRevision++;
                 }
             }
 
@@ -1808,9 +1802,11 @@ public sealed class EncounterStepEngine
                     expectedHiddenTags.Add(parsedHiddenTag);
             }
             bool shouldReplaceHiddenTags = enchantmentChanged
+                || extraEnchantmentsChanged
                 || isEnchantmentReverted
                 || core.Template.HiddenTags.Count > 0
                 || !string.IsNullOrEmpty(core.Enchantment)
+                || core.ExtraEnchantments.Count > 0
                 || core.IsTiny
                 || core.ActiveAbilities.Count > 0;
             if (shouldReplaceHiddenTags)
@@ -1912,6 +1908,9 @@ public sealed class EncounterStepEngine
                     _ => ShopEngine.ParseSize(core.Template.Size),
                 };
             }
+            string prevShelfExtra = entry.LastSyncedExtraEnchantmentsKey ?? string.Empty;
+            string curShelfExtra = RunState.BuildExtraEnchantmentsKey(core);
+            entry.LastSyncedExtraEnchantmentsKey = curShelfExtra;
             if (!string.IsNullOrEmpty(core.Enchantment) &&
                 Enum.TryParse<EEnchantmentType>(core.Enchantment, true, out var ench))
             {
@@ -1921,6 +1920,11 @@ public sealed class EncounterStepEngine
             {
                 // P1-8：货架卡附魔被移除时同步清空 Enchantment，防止残留旧附魔
                 entry.Enchantment = null;
+            }
+            if (!string.Equals(prevShelfExtra, curShelfExtra, StringComparison.OrdinalIgnoreCase) &&
+                (_run.GetMaxEnchantmentSlots() > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(prevShelfExtra)))
+            {
+                _run.VisualBindingsRevision++;
             }
             SyncEntryAttributesFromCore(entry, core);
         }

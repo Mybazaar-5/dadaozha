@@ -2168,6 +2168,25 @@ internal static partial class CompatAuditPatch
                 {
                     continue;
                 }
+                // 多附魔同步检查：若副槽已持有该附魔则不可重复附魔，与服务端 RunEngine.TryPickPedestalEnchantment 同口径
+                if (item is ICard icEnch
+                    && global::BazaarLauncher.Core.ModContentSyncClient.HasAnyMultiEnchantments
+                    && global::BazaarLauncher.Core.ModContentSyncClient.TryGetMultiEnchantment(icEnch.GetInstanceId().ToString(), out var meEnch)
+                    && meEnch?.All != null)
+                {
+                    string targetName = enchBeh.Enchantment.ToString();
+                    bool hasInExtra = false;
+                    for (int ei = 0; ei < meEnch.All.Length; ei++)
+                    {
+                        if (string.Equals(meEnch.All[ei], targetName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasInExtra = true;
+                            break;
+                        }
+                    }
+                    if (hasInExtra)
+                        continue;
+                }
             }
             else if (pedTpl.Behavior is TPedestalBehaviorEnchantRandom)
             {
@@ -2180,6 +2199,34 @@ internal static partial class CompatAuditPatch
                         && itemTpl.Enchantments.ContainsKey(curOnlyEnch))
                     {
                         continue;
+                    }
+                    // 多附魔检查：若物品已集齐模板支持的全部合法附魔，则随机附魔祭坛无可追加附魔
+                    if (item is ICard icRand
+                        && global::BazaarLauncher.Core.ModContentSyncClient.HasAnyMultiEnchantments
+                        && global::BazaarLauncher.Core.ModContentSyncClient.TryGetMultiEnchantment(icRand.GetInstanceId().ToString(), out var meRand)
+                        && meRand?.All != null && meRand.All.Length > 0)
+                    {
+                        bool anyRemaining = false;
+                        foreach (var ek in itemTpl.Enchantments.Keys)
+                        {
+                            string ekName = ek.ToString();
+                            bool owned = false;
+                            for (int ei = 0; ei < meRand.All.Length; ei++)
+                            {
+                                if (string.Equals(meRand.All[ei], ekName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    owned = true;
+                                    break;
+                                }
+                            }
+                            if (!owned)
+                            {
+                                anyRemaining = true;
+                                break;
+                            }
+                        }
+                        if (!anyRemaining)
+                            continue;
                     }
                 }
             }

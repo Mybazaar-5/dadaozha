@@ -143,7 +143,8 @@ internal static class CombatPatch
     private static GameObject _smoothTickerGo;
     private static volatile bool _needsPostCombatVfxCleanup;
 
-    // B008 战中动态 Tiny / Size 视觉同步反射句柄（补齐原生 CombatSimHandler.ProcessCardUpdate 缺失的尺寸切框与 _ISTINY_ON 刷新）
+    // B008 战中动态 Tiny / Size 视觉同步反射句柄（补齐原生 CombatSimHandler.ProcessCardUpdate 缺失的尺寸切框与 _ISTINY_ON 刷新，
+    // 并补齐 BoardManager.CompleteTinyCardTransition / ItemController.RevealTinyTransition 在 SetActive(false)->true 期间漏接属性事件的宝石与面板强刷）
     private static Type _sizeSyncItemControllerType;
     private static PropertyInfo _itemCtrlVisualsProp;
     private static MethodInfo _itemCtrlApplyTinyMethod;
@@ -151,6 +152,15 @@ internal static class CombatPatch
     private static object _cardSizePresentationChangedEventObj;
     private static MethodInfo _cardSizePresentationChangedTriggerMethod;
     private static MethodInfo _sizeSyncLookupGetCardControllerMethod;
+    private static FieldInfo _itemCtrlGemControllerField;
+    private static FieldInfo _itemCtrlTinyTransitionCardField;
+    private static MethodInfo _gemGroupInitGemsBoolMethod;
+    private static MethodInfo _itemCtrlRefreshGemsMethod;
+    private static MethodInfo _itemCtrlUpdateMultiCastMethod;
+    private static MethodInfo _itemCtrlAssignAmmoMethod;
+    private static MethodInfo _itemCtrlUpdateEnchantVisualsMethod;
+    private static MethodInfo _itemCtrlUpdatePriceTagMethod;
+    private static MethodInfo _itemCtrlCacheCurrentAttrsMethod;
 
     private struct CombatCardSizeSyncState
     {
@@ -269,11 +279,12 @@ internal static class CombatPatch
 
     internal static void SetManualUiSpeed(float speed)
     {
-        float clamped = speed <= 0.1f ? 0f : Mathf.Clamp(speed, 1f, 5f);
+        float clamped = ClientLifecycleDecisionMath.NormalizeCombatSpeed(speed);
         _manualUiSpeed = clamped;
 
-        // 若玩家开启了战斗倍速记忆（RememberCombatSpeed > 0），点击战斗倍速芯片时自动持久化所选倍速
-        if (clamped > 0.1f && GetRememberedCombatSpeed() > 0 && BazaarLauncherPlugin.RememberCombatSpeed != null)
+        // 若玩家开启了战斗倍速记忆（RememberCombatSpeed > 0），点击整数倍速芯片时自动持久化所选倍速；
+        // 点选 0.5× 慢放档位属于临时细看模式，保留已有记忆倍速不污染整型配置
+        if (clamped >= 0.99f && GetRememberedCombatSpeed() > 0 && BazaarLauncherPlugin.RememberCombatSpeed != null)
         {
             int rounded = Modules.QoLDecisionCore.SanitizeRememberCombatSpeed(Mathf.RoundToInt(clamped));
             if (rounded > 0 && BazaarLauncherPlugin.RememberCombatSpeed.Value != rounded)
@@ -289,7 +300,7 @@ internal static class CombatPatch
             float effTarget = _inSimulateLoop ? GetEffectiveTargetSpeed() : 1f;
             SyncFixedDeltaTimeForSpeed(effTarget);
 
-            if (_inSimulateLoop && (_speedOverride >= 4f || _manualUiSpeed >= 4f || _currentFramesLeft < 0 || _currentFramesLeft > 40))
+            if (_inSimulateLoop && (_speedOverride >= 4f || _manualUiSpeed >= 4f || (_manualUiSpeed > 0.1f && _manualUiSpeed < 0.99f) || _currentFramesLeft < 0 || _currentFramesLeft > 40))
             {
                 float target = _speedOverride > 0.1f ? _speedOverride : GetEffectiveTargetSpeed();
                 if (target >= 4f && Time.timeScale > 0.01f && Time.timeScale < 0.99f)
@@ -1095,10 +1106,12 @@ internal static class CombatPatch
                 return;
             }
 
-            // 常规人类倍速（1x / 2x / 3x）：最后 40 帧放行降速到 1x，保留终结慢镜演出的流畅性
+            // 常规人类倍速（1x / 2x / 3x）：最后 40 帧放行降速到 1x，保留终结慢镜演出的流畅性；
+            // 若玩家主动开启 0.5x 慢放，最后 40 帧保持 0.5x，不被原版每帧 SetSpeed(1f) 加速打回
             if (_currentFramesLeft >= 0 && _currentFramesLeft <= 40)
             {
-                if (speed > 1f) speed = 1f;
+                float activeOverride = _speedOverride > 0.1f ? _speedOverride : _manualUiSpeed;
+                speed = ClientLifecycleDecisionMath.ResolveFinalFramesCombatSpeed(speed, activeOverride);
                 return;
             }
 
@@ -2674,8 +2687,14 @@ internal static class CombatPatch
                 {
                     if (slowVal <= 0) ClearItemSlowVfx(ctrl);
                     if (hasteVal <= 0) ClearItemHasteVfx(ctrl);
+                    ClientVfxAudioHygiene.ResetItemCooldownVfxSafe(ctrl);
                 }
             }
+
+            // B115：统一归口 Layer 3 清扫沙暴双 Director、VFXManager/BazaarVFXManager 残留光束/拖尾与离战孤儿弹体
+            ClientVfxAudioHygiene.SanitizeCombatResidualVfxAndLines(
+                onlyWhenOutOfCombat: onlyWhenOutOfCombat,
+                purgeOrphanProjectiles: onlyWhenOutOfCombat);
 
             if (onlyWhenOutOfCombat)
             {
@@ -3166,6 +3185,7 @@ internal static class CombatPatch
         if (dt <= 0f || dt > 0.1f) return;
 
         float now = Time.unscaledTime;
+        var (maxSampleWaitSec, maxLeadSec) = ClientLifecycleDecisionMath.ComputeSmoothCooldownLeadWindowSec(GetDisplayCombatSpeed());
         _cdDeadKeys.Clear();
 
         foreach (var kv in _cdTracks)
@@ -3178,11 +3198,11 @@ internal static class CombatPatch
             }
             if (t.VelocityY <= 0.0001f) continue;
 
-            // 若超过 120ms 未收到新的服务端帧（如终结慢镜停顿或冰冻），自动刹车避免冲过头
+            // 若超过当前倍速对应的最大等待窗口未收到新帧（如终结慢镜停顿或冰冻），自动刹车避免冲过头
             float sinceSample = now - t.LastSampleTime;
-            if (sinceSample > 0.12f) continue;
+            if (sinceSample > maxSampleWaitSec) continue;
 
-            float maxLeadY = Mathf.Min(1f, t.LastTargetY + t.VelocityY * 0.065f);
+            float maxLeadY = Mathf.Min(1f, t.LastTargetY + t.VelocityY * maxLeadSec);
             // 带轻微相位校正（向 LastTargetY + VelocityY * sinceSample 收敛），既丝滑又零累计漂移
             float idealY = Mathf.Min(maxLeadY, t.LastTargetY + t.VelocityY * sinceSample);
             float stepY = t.CurrentY + t.VelocityY * dt;
@@ -3503,6 +3523,15 @@ internal static class CombatPatch
             _itemCtrlVisualsProp = _sizeSyncItemControllerType?.GetProperty("VisualsController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             _itemCtrlApplyTinyMethod = _sizeSyncItemControllerType?.GetMethod("ApplyIsTinyVisual", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
             _itemVisualsGetCardSizeMethod = _itemCtrlVisualsProp?.PropertyType.GetMethod("GetCardSize", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            _itemCtrlGemControllerField = _sizeSyncItemControllerType?.GetField("GemController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            _itemCtrlTinyTransitionCardField = _sizeSyncItemControllerType?.GetField("_tinyTransitionCard", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            _gemGroupInitGemsBoolMethod = _itemCtrlGemControllerField?.FieldType.GetMethod("InitializeGems", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(bool) }, null);
+            _itemCtrlRefreshGemsMethod = _sizeSyncItemControllerType?.GetMethod("RefreshGems", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            _itemCtrlUpdateMultiCastMethod = _sizeSyncItemControllerType?.GetMethod("UpdateMultiCastVisual", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            _itemCtrlAssignAmmoMethod = _sizeSyncItemControllerType?.GetMethod("AssignAmmo", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            _itemCtrlUpdateEnchantVisualsMethod = _sizeSyncItemControllerType?.GetMethod("UpdateEnchantmentVisuals", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            _itemCtrlUpdatePriceTagMethod = _sizeSyncItemControllerType != null ? AccessTools.Method(_sizeSyncItemControllerType, "UpdatePriceTag") : null;
+            _itemCtrlCacheCurrentAttrsMethod = _sizeSyncItemControllerType?.GetMethod("CacheCurrentAttributes", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
 
             var eventsType = GameInspector.FindTypeSafe("TheBazaar.Events");
             var evtField = eventsType?.GetField("CardSizePresentationChanged", BindingFlags.Public | BindingFlags.Static);
@@ -3519,6 +3548,33 @@ internal static class CombatPatch
                 postfix: AccessTools.Method(typeof(CombatPatch), nameof(ProcessCardUpdateSizeSyncPostfix)),
                 optional: true,
                 label: "CombatSimHandler.ProcessCardUpdate.TinySizeSync");
+
+            // Wave4 B008 根治：原版 BoardManager.SpawnTinyCardForTransition 在播放 Tiny 动画前对新 tinyCard 调 SetActive(false)，
+            // 触发 ItemController.OnDisable 退订 Events.CardAttributeChanged；动画期间（如双算盘+繁荣昌盛快速撞顶 999,999）
+            // 全部属性事件丢失，且 CompleteTinyCardTransition 恢复 SetActive(true) 时未刷新宝石/价格签，导致卡面永久定格在动画前旧值。
+            var boardManagerType = GameInspector.FindTypeSafe("BoardManager");
+            var completeTinyMi = boardManagerType != null
+                ? AccessTools.Method(boardManagerType, "CompleteTinyCardTransition")
+                : null;
+            if (completeTinyMi != null)
+            {
+                patcher.TryPatchMethod(
+                    completeTinyMi,
+                    postfix: AccessTools.Method(typeof(CombatPatch), nameof(CompleteTinyCardTransitionPostfix)),
+                    optional: true,
+                    label: "BoardManager.CompleteTinyCardTransition.TinyGemResync");
+            }
+            var revealTinyMi = _sizeSyncItemControllerType != null
+                ? AccessTools.Method(_sizeSyncItemControllerType, "RevealTinyTransition", Type.EmptyTypes)
+                : null;
+            if (revealTinyMi != null)
+            {
+                patcher.TryPatchMethod(
+                    revealTinyMi,
+                    postfix: AccessTools.Method(typeof(CombatPatch), nameof(RevealTinyTransitionPostfix)),
+                    optional: true,
+                    label: "ItemController.RevealTinyTransition.TinyGemResync");
+            }
         }
         catch (Exception ex)
         {
@@ -3607,5 +3663,55 @@ internal static class CombatPatch
             }
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:TinySizeSyncPostfix", diagEx); }
+    }
+
+    private static void CompleteTinyCardTransitionPostfix(object tinyCard)
+    {
+        RefreshTinyTransitionCardVisuals(tinyCard);
+    }
+
+    private static void RevealTinyTransitionPostfix(object __instance)
+    {
+        try
+        {
+            if (__instance == null || _itemCtrlTinyTransitionCardField == null) return;
+            var tinyCard = _itemCtrlTinyTransitionCardField.GetValue(__instance);
+            RefreshTinyTransitionCardVisuals(tinyCard);
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:RevealTinyTransitionPostfix", diagEx); }
+    }
+
+    private static void RefreshTinyTransitionCardVisuals(object tinyCard)
+    {
+        try
+        {
+            if (tinyCard == null || (tinyCard is UnityEngine.Object uo && uo == null)) return;
+            if (tinyCard is Component comp && (comp.gameObject == null || !comp.gameObject.activeInHierarchy)) return;
+
+            var gemCtrl = _itemCtrlGemControllerField?.GetValue(tinyCard);
+            if (gemCtrl != null && !(gemCtrl is UnityEngine.Object guo && guo == null) && _gemGroupInitGemsBoolMethod != null)
+            {
+                _gemGroupInitGemsBoolMethod.Invoke(gemCtrl, new object[] { true });
+            }
+            else
+            {
+                _itemCtrlRefreshGemsMethod?.Invoke(tinyCard, null);
+            }
+
+            if (_itemCtrlUpdatePriceTagMethod != null)
+            {
+                var curState = GameInspector.GetDataCurrentState();
+                var stateName = curState != null ? GameInspector.GetMember(curState, "StateName") : null;
+                if (stateName != null)
+                    _itemCtrlUpdatePriceTagMethod.Invoke(tinyCard, new[] { stateName });
+            }
+
+            _itemCtrlUpdateMultiCastMethod?.Invoke(tinyCard, null);
+            _itemCtrlAssignAmmoMethod?.Invoke(tinyCard, null);
+            _itemCtrlUpdateEnchantVisualsMethod?.Invoke(tinyCard, null);
+            _itemCtrlApplyTinyMethod?.Invoke(tinyCard, null);
+            _itemCtrlCacheCurrentAttrsMethod?.Invoke(tinyCard, null);
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:TinyTransitionResync", diagEx); }
     }
 }

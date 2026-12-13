@@ -121,7 +121,7 @@ public sealed class CombatModifiers
     /// <summary>可选时间轴帧快照采样步长（毫秒）；null 时沿用 Simulate 参数默认步长。</summary>
     public int? TimelineSampleIntervalMs { get; init; }
 
-    /// <summary>D1-P2-08：可选战斗最大时长上限覆盖（毫秒；null 时保持默认 300_000ms，可设为 CombatSimulator.OfficialCombatSimMaxTimeMs = 120_000）。</summary>
+    /// <summary>D1-P2-08 / B121：可选战斗最大时长上限覆盖（毫秒；null 时默认对齐官方 CombatSimulator.MaxDurationMs = OfficialCombatSimMaxTimeMs = 120_000ms）。</summary>
     public int? MaxDurationMsOverride { get; init; }
 
     /// <summary>P0-22：通用数据驱动的周期性自定义战斗突变词条列表。</summary>
@@ -596,7 +596,7 @@ public sealed class CombatModifiers
             P1HextechIds = hasP1Hex ? new HashSet<string>(activeHextechIds!, StringComparer.OrdinalIgnoreCase) : null,
             P2HextechIds = hasP2Hex ? new HashSet<string>(p2HextechIds!, StringComparer.OrdinalIgnoreCase) : null,
             MaxDurationMsOverride = rules?.CanonicalPrimaryMode is ESpecialModeId.AllMini or ESpecialModeId.MultiEnchant
-                ? 120_000
+                ? CombatSimulator.OfficialCombatSimMaxTimeMs
                 : null
         };
     }

@@ -99,6 +99,7 @@ public static class AuraEngine
     public sealed class CyclicAuraState
     {
         internal readonly record struct CardAttrDelta(CardInstance Target, string Attr, double NetAdd, double NetAddMult, double NetMult);
+        internal readonly record struct EnchCardAttrDelta(CardInstance Target, string Attr, string? EnchOwner, double NetAdd, double NetAddMult, double NetMult);
         internal readonly record struct PlayerAttrDelta(PlayerState Target, string Attr, double NetAdd, double NetAddMult, double NetMult);
 
         public ulong TopologyHash { get; internal set; }
@@ -111,7 +112,7 @@ public static class AuraEngine
         internal int SubBeatsPerStep { get; set; } = 1;
 
         internal readonly List<CardAttrDelta> PrevCardDeltas = new(16);
-        internal readonly List<CardAttrDelta> PrevEnchCardDeltas = new(8);
+        internal readonly List<EnchCardAttrDelta> PrevEnchCardDeltas = new(8);
         internal readonly List<PlayerAttrDelta> PrevPlayerDeltas = new(4);
         internal readonly List<(CardInstance Target, string Tag)> PrevCardTags = new(4);
         internal readonly List<(CardInstance Target, string Tag)> PrevCardRemovedTags = new(4);
@@ -190,6 +191,8 @@ public static class AuraEngine
         public bool WritesCardTags;
         public bool WritesAnyTag;
         public string[] WritesTagNames = Array.Empty<string>();
+        /// <summary>纯可见标签变更光环（CardAdd/RemoveTagsList/BySource 且不含 Tiny 等属性伪标签），可先于或独立于数值光环执行确定性不动点收敛。</summary>
+        public bool IsPureTagMutation;
         public bool WritesFlying;
         public bool WritesValueOrPrice;
         public bool WritesCooldown;
@@ -242,6 +245,22 @@ public static class AuraEngine
             => HashCode.Combine(RuntimeHelpers.GetHashCode(obj.Card), StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Attr));
     }
 
+    private sealed class SelfCardEnchAttrComparer : IEqualityComparer<(CardInstance Card, string Attr, string? EnchOwner)>
+    {
+        public static readonly SelfCardEnchAttrComparer Instance = new();
+
+        public bool Equals((CardInstance Card, string Attr, string? EnchOwner) x, (CardInstance Card, string Attr, string? EnchOwner) y)
+            => ReferenceEquals(x.Card, y.Card)
+               && string.Equals(x.Attr, y.Attr, StringComparison.OrdinalIgnoreCase)
+               && string.Equals(x.EnchOwner, y.EnchOwner, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((CardInstance Card, string Attr, string? EnchOwner) obj)
+            => HashCode.Combine(
+                RuntimeHelpers.GetHashCode(obj.Card),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Attr),
+                obj.EnchOwner != null ? StringComparer.OrdinalIgnoreCase.GetHashCode(obj.EnchOwner) : 0);
+    }
+
     private sealed class PlayerAttrComparer : IEqualityComparer<(PlayerState Player, string Attr)>
     {
         public static readonly PlayerAttrComparer Instance = new();
@@ -261,6 +280,9 @@ public static class AuraEngine
         public readonly AuraStagingBuffer Tier1StagingB = new();
         public readonly AuraStagingBuffer StagingA = new();
         public readonly AuraStagingBuffer StagingB = new();
+        public readonly AuraStagingBuffer TagStagingA = new();
+        public readonly AuraStagingBuffer TagStagingB = new();
+        public readonly AuraStagingBuffer TagStagingScratch = new();
         public readonly Dictionary<CardInstance, bool> WasFlying = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<CardInstance, CardInstance> FixedFlyingGranters = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<CardInstance, CardInstance> Tier1FlyingGranters = new(ReferenceEqualityComparer.Instance);
@@ -274,6 +296,8 @@ public static class AuraEngine
         public readonly HashSet<CardInstance> ExternalDedupSet = new(ReferenceEqualityComparer.Instance);
         public readonly List<CardInstance> ExternalDedupList = new(8);
         public readonly List<ActiveAuraEntry> ActiveAuras = new(64);
+        public readonly List<ActiveAuraEntry> TagAuras = new(16);
+        public readonly List<ActiveAuraEntry> NonTagAuras = new(64);
         public readonly List<ActiveAuraEntry> IndependentAuras = new(64);
         public readonly List<ActiveAuraEntry> RestAuras = new(32);
         public readonly List<ActiveAuraEntry> OneHopAuras = new(32);
@@ -286,12 +310,13 @@ public static class AuraEngine
         public readonly List<string> TempIdList = new(16);
         public readonly HashSet<string> TempAttrSet = new(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<(CardInstance Card, string Attr), (double NonCyclicVal, double BaseAdd, double BaseAddMult, double BaseMult)> CyclicCardBaselines = new(SelfCardAttrComparer.Instance);
-        public readonly Dictionary<(CardInstance Card, string Attr), (double NonCyclicVal, double BaseAdd, double BaseAddMult, double BaseMult)> CyclicEnchBaselines = new(SelfCardAttrComparer.Instance);
+        public readonly Dictionary<(CardInstance Card, string Attr, string? EnchOwner), (double NonCyclicVal, double BaseAdd, double BaseAddMult, double BaseMult)> CyclicEnchBaselines = new(SelfCardEnchAttrComparer.Instance);
         public readonly Dictionary<(PlayerState Player, string Attr), (double NonCyclicVal, double BaseAdd, double BaseAddMult, double BaseMult)> CyclicPlayerBaselines = new(PlayerAttrComparer.Instance);
         public readonly HashSet<string> WrittenGlobalCardAttrs = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<(CardInstance Card, string Attr)> WrittenSelfCardAttrs = new(SelfCardAttrComparer.Instance);
         public readonly HashSet<string> WrittenPlayerAttrs = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> WrittenTagNames = new(StringComparer.OrdinalIgnoreCase);
+        public readonly HashSet<string> TagWrittenTagNames = new(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<CardInstance, RuleExecutionContext.CardOwnerLocation> LocalCardOwnerMap = new(ReferenceEqualityComparer.Instance);
     }
 
@@ -331,6 +356,9 @@ public static class AuraEngine
         s.Tier1StagingB.Clear();
         s.StagingA.Clear();
         s.StagingB.Clear();
+        s.TagStagingA.Clear();
+        s.TagStagingB.Clear();
+        s.TagStagingScratch.Clear();
         s.WasFlying.Clear();
         s.FixedFlyingGranters.Clear();
         s.Tier1FlyingGranters.Clear();
@@ -343,6 +371,8 @@ public static class AuraEngine
         s.ExternalDedupSet.Clear();
         s.ExternalDedupList.Clear();
         s.ActiveAuras.Clear();
+        s.TagAuras.Clear();
+        s.NonTagAuras.Clear();
         s.IndependentAuras.Clear();
         s.RestAuras.Clear();
         s.OneHopAuras.Clear();
@@ -361,6 +391,7 @@ public static class AuraEngine
         s.WrittenSelfCardAttrs.Clear();
         s.WrittenPlayerAttrs.Clear();
         s.WrittenTagNames.Clear();
+        s.TagWrittenTagNames.Clear();
         s.LocalCardOwnerMap.Clear();
         s.AuraCtx.ClearReferencesForPool();
         if (pooled) s.InUse = false;
@@ -457,16 +488,23 @@ public static class AuraEngine
         {
             meta.WritesCardTags = true;
             meta.WritesSelfCardOnly = string.Equals(action.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal);
+            bool touchesAttributePseudoTag = false;
             if (action.Tags != null && action.Tags.Count > 0)
             {
                 var wt = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < action.Tags.Count; i++)
                 {
                     if (!string.IsNullOrWhiteSpace(action.Tags[i]))
-                        wt.Add(action.Tags[i]);
+                    {
+                        string cleanTag = action.Tags[i].Trim();
+                        wt.Add(cleanTag);
+                        if (CardTagContract.IsAttributeBackedStatePseudoTag(cleanTag))
+                            touchesAttributePseudoTag = true;
+                    }
                 }
                 if (wt.Count > 0) meta.WritesTagNames = wt.ToArray();
             }
+            meta.IsPureTagMutation = !touchesAttributePseudoTag;
         }
         else if (meta.ActionKind is AuraActionKind.CardAddTagsBySource or AuraActionKind.CardRemoveTagsBySource)
         {
@@ -475,6 +513,7 @@ public static class AuraEngine
             meta.WritesAnyTag = true;
             meta.ReadsCardTags = true;
             meta.ReadsAnyTag = true;
+            meta.IsPureTagMutation = true;
         }
 
         // 扫描保守输入依赖集合（Prerequisites + Target/Source/Value/Conditions；排除被写入的 action.AttributeType 本身）
@@ -1100,7 +1139,7 @@ public static class AuraEngine
     private static bool CardHasAppliedAura(CardInstance c)
         => c.AuraAdd.Count > 0 || c.AuraMult.Count > 0 || c.AuraAdditiveMult.Count > 0
         || c.AuraTags.Count > 0 || c.AuraRemovedTags.Count > 0
-        || c.EnchantmentAuraAdd.Count > 0 || c.EnchantmentAuraMult.Count > 0 || c.EnchantmentAuraAdditiveMult.Count > 0;
+        || c.HasAnyEnchantmentAuraModifiers;
 
     private static bool SideHasAppliedAuraModifiers(PlayerState player)
     {
@@ -1176,12 +1215,15 @@ public static class AuraEngine
         bool hasExternalAura = externalAuraCards != null && ListHasActiveAura(externalAuraCards);
         bool hasP1Aura = HasAnyActiveAura(p1) || hasExternalAura;
         bool hasP2Aura = p2 != null && HasAnyActiveAura(p2);
+        bool p1HasPocketFoldOoc = scope == RuleScope.OutOfCombat && BazaarCore.Combat.HextechCombatEngine.SideHasPocketFoldSkill(p1);
+        bool p2HasPocketFoldOoc = scope == RuleScope.OutOfCombat && p2 != null && BazaarCore.Combat.HextechCombatEngine.SideHasPocketFoldSkill(p2);
         bool hasSelectionSelfAura = scope == RuleScope.OutOfCombat
             && selectionCards != null
             && ListHasActiveSelfOutOfCombatAura(selectionCards);
 
         // 零光环且零残留修饰时直接早停，零分配
-        if (!hasP1Aura && !hasP2Aura && !hasSelectionSelfAura && !HasAnyAppliedAuraModifiers(p1, p2, selectionCards)
+        if (!hasP1Aura && !hasP2Aura && !p1HasPocketFoldOoc && !p2HasPocketFoldOoc && !hasSelectionSelfAura
+            && !HasAnyAppliedAuraModifiers(p1, p2, selectionCards)
             && !(externalAuraCards != null && ListHasAppliedAura(externalAuraCards)))
         {
             (cyclicAuraState ?? p1.CyclicAuraRuntime)?.Reset();
@@ -1196,17 +1238,25 @@ public static class AuraEngine
             bool hasSelectionCards = selectionCards != null && selectionCards.Count > 0;
             bool isCombat = scope == RuleScope.InCombat;
             var activeAuras = scratch.ActiveAuras;
+            var tagAuras = scratch.TagAuras;
+            var nonTagAuras = scratch.NonTagAuras;
             activeAuras.Clear();
+            tagAuras.Clear();
+            nonTagAuras.Clear();
 
             var writtenGlobalCardAttrs = scratch.WrittenGlobalCardAttrs;
             var writtenSelfCardAttrs = scratch.WrittenSelfCardAttrs;
             var writtenPlayerAttrs = scratch.WrittenPlayerAttrs;
             var writtenTagNames = scratch.WrittenTagNames;
+            var tagWrittenTagNames = scratch.TagWrittenTagNames;
             writtenGlobalCardAttrs.Clear();
             writtenSelfCardAttrs.Clear();
             writtenPlayerAttrs.Clear();
             writtenTagNames.Clear();
+            tagWrittenTagNames.Clear();
             bool wroteAnyTag = false;
+            bool tagWroteAnyTag = false;
+            bool anyTagAuraReadsTags = false;
             bool anyAuraWritesFlying = false;
             bool anyAuraWritesAmmoMax = false;
 
@@ -1320,6 +1370,26 @@ public static class AuraEngine
                 }
             }
 
+            void AddCollectedAura(CardInstance card, AuraDefinition aura, AuraCompiledMeta meta, bool isP1, bool isEnchAura)
+            {
+                var entry = new ActiveAuraEntry(card, aura, meta, isP1, isEnchAura);
+                activeAuras.Add(entry);
+                if (meta.IsPureTagMutation)
+                {
+                    tagAuras.Add(entry);
+                    if (meta.WritesAnyTag) tagWroteAnyTag = true;
+                    if (meta.ReadsCardTags) anyTagAuraReadsTags = true;
+                    var wTags = meta.WritesTagNames;
+                    for (int t = 0; t < wTags.Length; t++)
+                        tagWrittenTagNames.Add(wTags[t]);
+                }
+                else
+                {
+                    nonTagAuras.Add(entry);
+                    RecordWrites(card, meta, isEnchAura, ref wroteAnyTag, ref anyAuraWritesFlying, ref anyAuraWritesAmmoMax);
+                }
+            }
+
             void CollectList(IReadOnlyList<CardInstance> cards, bool inHand, bool isP1)
             {
                 for (int i = 0; i < cards.Count; i++)
@@ -1339,8 +1409,7 @@ public static class AuraEngine
                         if (meta.IsSelectionSetTarget && !hasSelectionCards) continue;
 
                         bool isEnchAura = card.IsEnchantmentAura(aura);
-                        activeAuras.Add(new ActiveAuraEntry(card, aura, meta, isP1, isEnchAura));
-                        RecordWrites(card, meta, isEnchAura, ref wroteAnyTag, ref anyAuraWritesFlying, ref anyAuraWritesAmmoMax);
+                        AddCollectedAura(card, aura, meta, isP1, isEnchAura);
                     }
                 }
             }
@@ -1404,8 +1473,7 @@ public static class AuraEngine
                         var meta = GetCompiledMeta(aura);
                         if (!meta.WritesSelfCardOnly || !meta.WorksInOutOfCombat || !meta.ActiveInHand) continue;
                         bool isEnchAura = card.IsEnchantmentAura(aura);
-                        activeAuras.Add(new ActiveAuraEntry(card, aura, meta, true, isEnchAura));
-                        RecordWrites(card, meta, isEnchAura, ref wroteAnyTag, ref anyAuraWritesFlying, ref anyAuraWritesAmmoMax);
+                        AddCollectedAura(card, aura, meta, isP1: true, isEnchAura);
                     }
                 }
             }
@@ -1436,9 +1504,30 @@ public static class AuraEngine
             ClearSelectionCards(selectionCards);
             ClearSelectionCards(externalAuraCards);
 
+            // #2689 / Wave4：局外折叠空间（hex_p_pocket_fold）按单一真源在 ClearSide 后注入属性层 AuraAdd["Tiny"]=1，
+            // 使 Loupe / Microfiber 等局外尺寸条件光环与战前 CombatSpawnSim 100% 同步看到缩格尺寸，严守 Layer 1 禁写 *Tags。
+            CardInstance? p1PocketFoldTarget = p1HasPocketFoldOoc
+                ? BazaarCore.Combat.HextechCombatEngine.FindPocketFoldTarget(p1)
+                : null;
+            CardInstance? p2PocketFoldTarget = p2HasPocketFoldOoc
+                ? BazaarCore.Combat.HextechCombatEngine.FindPocketFoldTarget(p2)
+                : null;
+            if (p1PocketFoldTarget != null || p2PocketFoldTarget != null)
+            {
+                writtenTagNames.Add("Tiny");
+            }
+
             var fixedStaging = scratch.FixedStaging;
+            void SeedPocketFoldIntoFixedStaging()
+            {
+                if (p1PocketFoldTarget != null)
+                    fixedStaging.CardAttrs.Add((p1PocketFoldTarget, "Tiny", "Add", 1.0));
+                if (p2PocketFoldTarget != null)
+                    fixedStaging.CardAttrs.Add((p2PocketFoldTarget, "Tiny", "Add", 1.0));
+            }
             AuraStagingBuffer? finalTier1Staging = null;
             AuraStagingBuffer? finalDepStaging = null;
+            AuraStagingBuffer? finalSeparateTagStaging = null;
             List<AuraEffectTargetsSnapshot>? replayCyclicSnapshots = null;
 
             // 彻底隔离主战斗 rng：即使历史调用方传入了主 rng，也不消费其任何位；全部真随机节点走独立确定性种子
@@ -1449,6 +1538,10 @@ public static class AuraEngine
             if (activeAuras.Count == 0)
             {
                 activeCyclicState?.Reset();
+                if (p1PocketFoldTarget != null)
+                    p1PocketFoldTarget.ApplyAuraAttribute("Tiny", "Add", 1.0);
+                if (p2PocketFoldTarget != null)
+                    p2PocketFoldTarget.ApplyAuraAttribute("Tiny", "Add", 1.0);
             }
 
             if (activeAuras.Count > 0)
@@ -1481,7 +1574,37 @@ public static class AuraEngine
                     }
                 }
 
-                // 三层依赖剥离（数学等价零语义漂移）：
+                // 标签光环与属性光环依赖解耦（B123 固定点收敛架构）：
+                // 有限 30 个 ECardTag 构成有限格，纯标签光环（Cargo Shorts ↔ Beast of Burden、Hunter's Sled ↔ Hunter's Pack、
+                // Equipment Van、Cauldron、Best Friend ↔ Buddy System 等）先于或独立于数值光环执行确定性不动点收敛，
+                // 彻底避免：1) 标签列表排列序乒乓导致 EqualsBuffer 误判不收敛并退回 1 跳冷启动；
+                //          2) 多跳标签链超过 MaxAuraPasses=5 被截断；
+                //          3) 盘面并存真实数值成环光环时把标签光环拖入 1 拍冷启动或脏回放。
+                bool hasTagAuras = tagAuras.Count > 0;
+                bool tagAurasDependOnAttrWrites = false;
+                if (hasTagAuras && nonTagAuras.Count > 0)
+                {
+                    for (int i = 0; i < tagAuras.Count; i++)
+                    {
+                        var te = tagAuras[i];
+                        if (IsAuraDependentOnWrites(te.SourceCard, te.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenPlayerAttrs, writtenTagNames, wroteAnyTag, anyAuraWritesFlying, anyAuraWritesAmmoMax))
+                        {
+                            tagAurasDependOnAttrWrites = true;
+                            break;
+                        }
+                    }
+                }
+
+                // 若标签光环可能受属性光环（如 Tiny 缩格触发 Seafaring）影响，则把标签写集纳入属性光环分层依赖，
+                // 确保属性更新触发标签重收敛后，读标签的属性光环（Multicast/TagCount 等）会在下一轮同步重算。
+                if (tagAurasDependOnAttrWrites)
+                {
+                    if (tagWroteAnyTag) wroteAnyTag = true;
+                    foreach (var t in tagWrittenTagNames)
+                        writtenTagNames.Add(t);
+                }
+
+                // 三层依赖剥离（仅针对非纯标签光环，数学等价零语义漂移）：
                 // - Tier 0 (Independent)：不读任何光环输出 → 仅 Pass 1 执行，跨 Pass 永久冻结；
                 // - Tier 1 (OneHop)：仅读 Tier 0 输出，不读任何剩余光环输出 → 至多 Pass 1~2 执行，Pass 2 后永久冻结并合入 fixedStaging；
                 // - Tier 2 (Cyclic)：读 Rest 输出（真正成环/二跳链，如 HealthMax 环或左脚踩右脚）→ 仅在 Pass 3~5 探测或成环步进。
@@ -1494,9 +1617,9 @@ public static class AuraEngine
                 oneHopAuras.Clear();
                 cyclicAuras.Clear();
 
-                for (int i = 0; i < activeAuras.Count; i++)
+                for (int i = 0; i < nonTagAuras.Count; i++)
                 {
-                    var entry = activeAuras[i];
+                    var entry = nonTagAuras[i];
                     if (IsAuraDependentOnWrites(entry.SourceCard, entry.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenPlayerAttrs, writtenTagNames, wroteAnyTag, anyAuraWritesFlying, anyAuraWritesAmmoMax))
                         restAuras.Add(entry);
                     else
@@ -1514,6 +1637,26 @@ public static class AuraEngine
                     bool restWroteAmmoMax = false;
                     for (int i = 0; i < restAuras.Count; i++)
                         RecordWrites(restAuras[i].SourceCard, restAuras[i].Meta, restAuras[i].IsEnchAura, ref restWroteAnyTag, ref restWroteFlying, ref restWroteAmmoMax);
+
+                    if (tagAurasDependOnAttrWrites)
+                    {
+                        bool tagDependsOnRest = false;
+                        for (int i = 0; i < tagAuras.Count; i++)
+                        {
+                            var te = tagAuras[i];
+                            if (IsAuraDependentOnWrites(te.SourceCard, te.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenPlayerAttrs, writtenTagNames, restWroteAnyTag, restWroteFlying, restWroteAmmoMax))
+                            {
+                                tagDependsOnRest = true;
+                                break;
+                            }
+                        }
+                        if (tagDependsOnRest)
+                        {
+                            if (tagWroteAnyTag) restWroteAnyTag = true;
+                            foreach (var t in tagWrittenTagNames)
+                                writtenTagNames.Add(t);
+                        }
+                    }
 
                     for (int i = 0; i < restAuras.Count; i++)
                     {
@@ -1533,6 +1676,7 @@ public static class AuraEngine
                 bool trackSnapshots = snapshotSink != null;
                 fixedStaging.Clear();
                 fixedStaging.TrackSnapshots = trackSnapshots;
+                SeedPocketFoldIntoFixedStaging();
 
                 var prevTier1 = scratch.Tier1StagingA;
                 var nextTier1 = scratch.Tier1StagingB;
@@ -1546,13 +1690,52 @@ public static class AuraEngine
                 nextDep.Clear();
                 prevDep.TrackSnapshots = trackSnapshots;
 
+                var committedTags = scratch.TagStagingA;
+                var tagWork1 = scratch.TagStagingB;
+                var tagWork2 = scratch.TagStagingScratch;
+                committedTags.Clear();
+                tagWork1.Clear();
+                tagWork2.Clear();
+
                 var effectiveRng = new Random(effectiveAuraSeed);
+
+                bool ReconvergeTags()
+                {
+                    var res = ConvergeTagAurasToFixedPoint(
+                        tagAuras, anyTagAuraReadsTags, committedTags, tagWork1, tagWork2,
+                        p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive,
+                        effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap,
+                        trackSnapshots, scratch, perf);
+                    bool changed = !res.TagSetsEqual(committedTags);
+                    var oldCommitted = committedTags;
+                    committedTags = res;
+                    if (ReferenceEquals(res, tagWork1))
+                        tagWork1 = oldCommitted;
+                    else
+                        tagWork2 = oldCommitted;
+                    return changed;
+                }
+
+                // 独立纯标签光环（不依赖任何属性光环写入，覆盖 99.9% 标签对局）直接前置收敛到唯一不动点并合入 fixedStaging
+                AuraStagingBuffer? fixedIndependentTags = null;
+                bool tagsMergedIntoFixed = false;
+                if (hasTagAuras && !tagAurasDependOnAttrWrites)
+                {
+                    ReconvergeTags();
+                    fixedIndependentTags = committedTags;
+                    if (!fixedIndependentTags.IsEmpty)
+                        fixedStaging.AppendFrom(fixedIndependentTags);
+                    tagsMergedIntoFixed = true;
+                }
 
                 bool handledByStickyCycle = false;
 
                 // 阶段 A：若存在已激活的活跃成环态，优先用 Tier 0+1 干净基线校验拓扑签名并执行粘性单步/同帧幂等/停机短路
                 if (cyclicAuras.Count > 0 && activeCyclicState != null && activeCyclicState.HasActiveCycle)
                 {
+                    if (tagAurasDependOnAttrWrites)
+                        ReconvergeTags();
+
                     EvaluateTier0AndTier1Fixed(
                         independentAuras, oneHopAuras,
                         p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive,
@@ -1560,7 +1743,44 @@ public static class AuraEngine
                         fixedFlyingGranters, tier1FlyingGranters, fixedStaging, prevTier1, nextTier1,
                         trackSnapshots, scratch, perf);
 
-                    // 盘面当前已应用完整的 fixedStaging（Tier 0 + Tier 1），据此计算精准依赖边拓扑签名
+                    if (tagAurasDependOnAttrWrites)
+                    {
+                        bool stageATagsChanged = ReconvergeTags();
+                        if (stageATagsChanged && oneHopAuras.Count > 0)
+                        {
+                            // 若 Tier 0+1 属性（如 Tiny）改变了标签收敛结果，补跑一轮 Tier 1 并合并到 fixedStaging
+                            prevTier1.Clear();
+                            prevTier1.TrackSnapshots = trackSnapshots;
+                            tier1FlyingGranters?.Clear();
+                            EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, tier1FlyingGranters, prevTier1, scratch, perf);
+                            ClearSide(p1);
+                            if (p2 != null) ClearSide(p2);
+                            ClearSelectionCards(selectionCards);
+                            ClearSelectionCards(externalAuraCards);
+                            fixedStaging.Clear();
+                            fixedStaging.TrackSnapshots = trackSnapshots;
+                            SeedPocketFoldIntoFixedStaging();
+                            fixedFlyingGranters?.Clear();
+                            EvaluateAuraBatch(independentAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, fixedFlyingGranters, fixedStaging, scratch, perf);
+                            AuraStagingBuffer.CommitSplit(fixedStaging, prevTier1);
+                            if (!prevTier1.IsEmpty)
+                            {
+                                fixedStaging.AppendFrom(prevTier1);
+                                if (fixedFlyingGranters != null && tier1FlyingGranters != null && tier1FlyingGranters.Count > 0)
+                                {
+                                    foreach (var (tgt, src) in tier1FlyingGranters)
+                                        fixedFlyingGranters[tgt] = src;
+                                    tier1FlyingGranters.Clear();
+                                }
+                            }
+                            ReconvergeTags();
+                        }
+                        if (!committedTags.IsEmpty)
+                            fixedStaging.AppendFrom(committedTags);
+                        tagsMergedIntoFixed = true;
+                    }
+
+                    // 盘面当前已应用完整的 fixedStaging（Tier 0 + Tier 1 + 已收敛标签），据此计算精准依赖边拓扑签名
                     ulong curTopoHash = ComputeCyclicTopologyHash(
                         cyclicAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive,
                         effectiveRng, visitedEncounters, ownerMap, scratch);
@@ -1601,19 +1821,35 @@ public static class AuraEngine
                         ClearSelectionCards(externalAuraCards);
                         fixedStaging.Clear();
                         fixedStaging.TrackSnapshots = trackSnapshots;
+                        SeedPocketFoldIntoFixedStaging();
                         prevTier1.Clear();
                         prevTier1.TrackSnapshots = trackSnapshots;
                         nextTier1.Clear();
                         fixedFlyingGranters?.Clear();
                         tier1FlyingGranters?.Clear();
                         depFlyingGranters?.Clear();
+                        if (fixedIndependentTags != null)
+                        {
+                            fixedIndependentTags.CommitTagsOnly();
+                            if (!fixedIndependentTags.IsEmpty)
+                                fixedStaging.AppendFrom(fixedIndependentTags);
+                            tagsMergedIntoFixed = true;
+                        }
+                        else
+                        {
+                            committedTags.Clear();
+                            tagsMergedIntoFixed = false;
+                        }
                     }
                 }
 
                 // 阶段 B：常规路径 / 冷启动收敛探测（99.9% 普通局与全部正常收敛型 Tier 2 一步精准算准）
                 if (!handledByStickyCycle)
                 {
-                    // Pass 1：分别评估 Tier 0 / Tier 1 / Tier 2（提交前均读取清零盘面，与原 Pass 1 完全等价）
+                    if (tagAurasDependOnAttrWrites)
+                        ReconvergeTags();
+
+                    // Pass 1：分别评估 Tier 0 / Tier 1 / Tier 2（提交前均读取清零盘面或已收敛独立标签）
                     if (perf != null) perf.TotalPasses++;
                     EvaluateAuraBatch(independentAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, fixedFlyingGranters, fixedStaging, scratch, perf);
                     EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, tier1FlyingGranters, prevTier1, scratch, perf);
@@ -1622,10 +1858,13 @@ public static class AuraEngine
                     finalTier1Staging = prevTier1;
                     finalDepStaging = prevDep;
 
+                    bool tagsChangedAfterPass1 = tagAurasDependOnAttrWrites && ReconvergeTags();
+
                     // Pass 2：评估 Tier 1 与 Tier 2；若两者均未变化直接收敛；若 Tier 2 为空则在提交 Pass 2 后立即收束
                     bool needPass3Plus = false;
                     bool tier2Converged = cyclicAuras.Count == 0;
-                    if ((oneHopAuras.Count > 0 || cyclicAuras.Count > 0) && (!fixedStaging.IsEmpty || !prevTier1.IsEmpty || !prevDep.IsEmpty))
+                    if ((oneHopAuras.Count > 0 || cyclicAuras.Count > 0)
+                        && (!fixedStaging.IsEmpty || !prevTier1.IsEmpty || !prevDep.IsEmpty || tagsChangedAfterPass1 || (tagAurasDependOnAttrWrites && !committedTags.IsEmpty)))
                     {
                         if (perf != null) perf.TotalPasses++;
                         nextTier1.Clear();
@@ -1650,6 +1889,8 @@ public static class AuraEngine
                             prevTier1.ClearTargets();
                             prevDep.ClearTargets();
                             AuraStagingBuffer.CommitSplit3(fixedStaging, nextTier1, nextDep);
+                            if (tagAurasDependOnAttrWrites)
+                                ReconvergeTags();
                             finalTier1Staging = nextTier1;
                             finalDepStaging = nextDep;
 
@@ -1698,6 +1939,8 @@ public static class AuraEngine
                             fixedStaging.ClearTargets();
                             prevDep.ClearTargets();
                             AuraStagingBuffer.CommitSplit(fixedStaging, nextDep);
+                            if (tagAurasDependOnAttrWrites)
+                                ReconvergeTags();
                             finalDepStaging = nextDep;
                             (prevDep, nextDep) = (nextDep, prevDep);
                         }
@@ -1706,6 +1949,20 @@ public static class AuraEngine
                     // 跑满 5 轮仍未收敛 → 捕获到真实反馈环（左脚踩右脚），切换为自洽对称冷启动首轮并持久化 CyclicAuraState
                     if (!tier2Converged && cyclicAuras.Count > 0)
                     {
+                        if (tagAurasDependOnAttrWrites)
+                        {
+                            // 基于干净的 Tier 0+1 fixedStaging 重收敛一次标签并并入 fixedStaging，使成环冷启动始终具备完整收敛标签
+                            ClearSide(p1);
+                            if (p2 != null) ClearSide(p2);
+                            ClearSelectionCards(selectionCards);
+                            ClearSelectionCards(externalAuraCards);
+                            fixedStaging.Commit();
+                            committedTags.Clear();
+                            ReconvergeTags();
+                            if (!committedTags.IsEmpty)
+                                fixedStaging.AppendFrom(committedTags);
+                            tagsMergedIntoFixed = true;
+                        }
                         BazaarCore.Combat.CoreAnomalyCounters.RecordAuraNonConvergent();
                         activeCyclicState ??= (p1.CyclicAuraRuntime ??= new CyclicAuraState());
                         InitializeActiveCyclicStateFromColdStart(
@@ -1720,11 +1977,16 @@ public static class AuraEngine
                         if (trackSnapshots) replayCyclicSnapshots = activeCyclicState.PrevSnapshots;
                     }
                 }
+
+                if (hasTagAuras && !tagsMergedIntoFixed && !committedTags.IsEmpty)
+                    finalSeparateTagStaging = committedTags;
             }
 
             if (snapshotSink != null)
             {
                 AuraStagingBuffer.ExportSnapshotsMerged3(fixedStaging, finalTier1Staging, finalDepStaging, snapshotSink);
+                if (finalSeparateTagStaging != null && !finalSeparateTagStaging.IsEmpty)
+                    finalSeparateTagStaging.ExportSnapshots(snapshotSink);
                 if (replayCyclicSnapshots != null && replayCyclicSnapshots.Count > 0)
                 {
                     for (int i = 0; i < replayCyclicSnapshots.Count; i++)
@@ -1917,6 +2179,86 @@ public static class AuraEngine
         ctx.TriggerTargetCard = null;
     }
 
+    private const int MaxTagConvergencePasses = 16;
+
+    /// <summary>
+    /// 确定性标签光环不动点收敛中枢（B123 Fixed-Point Convergence）：
+    /// 在当前已提交的属性盘面快照上，以集合等价为判据迭代求值全部纯可见标签光环
+    /// （覆盖 Cargo Shorts ↔ Beast of Burden、Hunter's Sled ↔ Hunter's Pack、Equipment Van、Cauldron、
+    /// Best Friend ↔ Buddy System、Seafaring → Friend of the Sea 等全库跨区互拷与多跳链），
+    /// 直到连续两轮目标标签集合完全零变化或触达确定性安全上限 <see cref="MaxTagConvergencePasses"/>。
+    /// 每次收敛均严格从当前盘面移除上一轮光环标签后重算，彻底守住“卖出词条源后立即移除、绝不脏残留”红线。
+    /// </summary>
+    private static AuraStagingBuffer ConvergeTagAurasToFixedPoint(
+        List<ActiveAuraEntry> tagAuras,
+        bool anyTagAuraReadsTags,
+        AuraStagingBuffer? previousCommittedTags,
+        AuraStagingBuffer workA,
+        AuraStagingBuffer workB,
+        PlayerState p1,
+        PlayerState? p2,
+        RuleScope scope,
+        int day,
+        int hour,
+        GameDataRepository? repo,
+        IReadOnlyList<CardInstance>? selectionCards,
+        string? currentEncounterId,
+        int timeMs,
+        bool? sandstormActive,
+        Random effectiveRng,
+        int auraRandomSeed,
+        AuraRandomLockState? randomLockState,
+        IReadOnlyCollection<string>? visitedEncounters,
+        Dictionary<CardInstance, RuleExecutionContext.CardOwnerLocation> ownerMap,
+        bool trackSnapshots,
+        ThreadScratch scratch,
+        AuraPerfCounter? perf)
+    {
+        previousCommittedTags?.ClearTagTargetsOnly();
+        workA.Clear();
+        workB.Clear();
+
+        if (tagAuras.Count == 0)
+            return workA;
+
+        var prev = workA;
+        var cur = workB;
+
+        // Pass 1：从干净的当前基础/持久/附魔/限时标签出发
+        prev.TrackSnapshots = trackSnapshots;
+        EvaluateAuraBatch(
+            tagAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive,
+            effectiveRng, auraRandomSeed, randomLockState, visitedEncounters, ownerMap,
+            flyingGranters: null, prev, scratch, perf);
+
+        if (prev.CardTags.Count == 0 && prev.CardRemovedTags.Count == 0)
+            return prev;
+
+        prev.CommitTagsOnly();
+        if (!anyTagAuraReadsTags)
+            return prev;
+
+        // Pass 2..MaxTagConvergencePasses：直到集合完全稳定（不动点）为止
+        for (int pass = 2; pass <= MaxTagConvergencePasses; pass++)
+        {
+            cur.Clear();
+            cur.TrackSnapshots = trackSnapshots;
+            EvaluateAuraBatch(
+                tagAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive,
+                effectiveRng, auraRandomSeed, randomLockState, visitedEncounters, ownerMap,
+                flyingGranters: null, cur, scratch, perf);
+
+            if (cur.TagSetsEqual(prev))
+                return prev;
+
+            prev.ClearTagTargetsOnly();
+            cur.CommitTagsOnly();
+            (prev, cur) = (cur, prev);
+        }
+
+        return prev;
+    }
+
     private static void EvaluateTier0AndTier1Fixed(
         List<ActiveAuraEntry> independentAuras,
         List<ActiveAuraEntry> oneHopAuras,
@@ -2065,10 +2407,44 @@ public static class AuraEngine
             eh = MixFnvString(eh, card.Template.Id);
             eh = MixFnv64(eh, (ulong)(int)card.Tier);
             eh = MixFnvString(eh, card.Enchantment);
+            if (card.ExtraEnchantments.Count > 0)
+            {
+                eh = MixFnv64(eh, 0x5E4C0000UL ^ (ulong)card.ExtraEnchantments.Count);
+                for (int ei = 0; ei < card.ExtraEnchantments.Count; ei++)
+                    eh = MixFnvString(eh, card.ExtraEnchantments[ei]);
+            }
             eh = MixFnv64(eh, card.IsDestroyed ? 1UL : 0UL);
             eh = MixFnv64(eh, card.IsDisabled ? 1UL : 0UL);
             eh = MixFnv64(eh, (ulong)(int)card.EffectiveSize);
             eh = MixFnv64(eh, ownerMap.TryGetValue(card, out var loc) ? (ulong)loc.Section : 255UL);
+            if (card.AuraTags.Count > 0)
+            {
+                ulong tagXor = 0;
+                ulong tagSum = 0;
+                foreach (var at in card.AuraTags)
+                {
+                    ulong th = MixFnvString(14695981039346656037UL, at.ToUpperInvariant());
+                    tagXor ^= th;
+                    unchecked { tagSum += th; }
+                }
+                eh = MixFnv64(eh, (ulong)card.AuraTags.Count);
+                eh = MixFnv64(eh, tagXor);
+                eh = MixFnv64(eh, tagSum);
+            }
+            if (card.AuraRemovedTags.Count > 0)
+            {
+                ulong rXor = 0;
+                ulong rSum = 0;
+                foreach (var rt in card.AuraRemovedTags)
+                {
+                    ulong th = MixFnvString(14695981039346656037UL, rt.ToUpperInvariant());
+                    rXor ^= th;
+                    unchecked { rSum += th; }
+                }
+                eh = MixFnv64(eh, 0x7A90UL ^ (ulong)card.AuraRemovedTags.Count);
+                eh = MixFnv64(eh, rXor);
+                eh = MixFnv64(eh, rSum);
+            }
             eh = MixFnvString(eh, aura.Id);
             eh = MixFnv64(eh, entry.IsP1 ? 1UL : 2UL);
 
@@ -2255,11 +2631,11 @@ public static class AuraEngine
         {
             var d = state.PrevEnchCardDeltas[i];
             if (Math.Abs(d.NetAdd) > 1e-9)
-                d.Target.ApplyEnchantmentAuraAttribute(d.Attr, d.NetAdd >= 0 ? "Add" : "Subtract", Math.Abs(d.NetAdd));
+                d.Target.ApplyEnchantmentAuraAttribute(d.Attr, d.NetAdd >= 0 ? "Add" : "Subtract", Math.Abs(d.NetAdd), d.EnchOwner);
             if (Math.Abs(d.NetAddMult) > 1e-9)
-                d.Target.ApplyEnchantmentAuraAttribute(d.Attr, "AdditiveMultiply", d.NetAddMult);
+                d.Target.ApplyEnchantmentAuraAttribute(d.Attr, "AdditiveMultiply", d.NetAddMult, d.EnchOwner);
             if (Math.Abs(d.NetMult - 1.0) > 1e-9)
-                d.Target.ApplyEnchantmentAuraAttribute(d.Attr, "Multiply", d.NetMult);
+                d.Target.ApplyEnchantmentAuraAttribute(d.Attr, "Multiply", d.NetMult, d.EnchOwner);
         }
         for (int i = 0; i < state.PrevPlayerDeltas.Count; i++)
         {
@@ -2311,15 +2687,16 @@ public static class AuraEngine
             }
             for (int i = 0; i < buf.EnchCardAttrs.Count; i++)
             {
-                var (t, attr, _, _, _) = buf.EnchCardAttrs[i];
-                var key = (t, attr);
+                var (t, attr, _, _, enchOwner) = buf.EnchCardAttrs[i];
+                var key = (t, attr, enchOwner);
                 if (!enchBase.ContainsKey(key))
                 {
+                    var (baseAdd, baseAddMult, baseMult) = t.GetEnchantmentAuraLayerValues(attr, enchOwner);
                     enchBase[key] = (
-                        t.GetEnchantmentAttribute(attr),
-                        t.EnchantmentAuraAdd.GetValueOrDefault(attr, 0.0),
-                        t.EnchantmentAuraAdditiveMult.GetValueOrDefault(attr, 0.0),
-                        t.EnchantmentAuraMult.GetValueOrDefault(attr, 1.0));
+                        t.GetEnchantmentAttribute(attr, enchOwner),
+                        baseAdd,
+                        baseAddMult,
+                        baseMult);
                 }
             }
             for (int i = 0; i < buf.PlayerAttrs.Count; i++)
@@ -2345,8 +2722,8 @@ public static class AuraEngine
     {
         foreach (var ((card, attr), b) in scratch.CyclicCardBaselines)
             card.ClampAuraContributionToCap(attr, b.NonCyclicVal, CyclicAuraCap, isEnchantmentIsolated: false);
-        foreach (var ((card, attr), b) in scratch.CyclicEnchBaselines)
-            card.ClampAuraContributionToCap(attr, b.NonCyclicVal, CyclicAuraCap, isEnchantmentIsolated: true);
+        foreach (var ((card, attr, enchOwner), b) in scratch.CyclicEnchBaselines)
+            card.ClampAuraContributionToCap(attr, b.NonCyclicVal, CyclicAuraCap, isEnchantmentIsolated: true, enchantmentOwner: enchOwner);
         foreach (var ((player, attr), b) in scratch.CyclicPlayerBaselines)
             player.ClampAuraContributionToCap(attr, b.NonCyclicVal, CyclicAuraCap);
     }
@@ -2442,15 +2819,15 @@ public static class AuraEngine
                 newCardDeltas.Add(new CyclicAuraState.CardAttrDelta(card, attr, netAdd, netAddMult, netMult));
         }
 
-        var newEnchDeltas = new List<CyclicAuraState.CardAttrDelta>(scratch.CyclicEnchBaselines.Count);
-        foreach (var ((card, attr), b) in scratch.CyclicEnchBaselines)
+        var newEnchDeltas = new List<CyclicAuraState.EnchCardAttrDelta>(scratch.CyclicEnchBaselines.Count);
+        foreach (var ((card, attr, enchOwner), b) in scratch.CyclicEnchBaselines)
         {
-            double netAdd = card.EnchantmentAuraAdd.GetValueOrDefault(attr, 0.0) - b.BaseAdd;
-            double netAddMult = card.EnchantmentAuraAdditiveMult.GetValueOrDefault(attr, 0.0) - b.BaseAddMult;
-            double curMult = card.EnchantmentAuraMult.GetValueOrDefault(attr, 1.0);
+            var (curAdd, curAddMult, curMult) = card.GetEnchantmentAuraLayerValues(attr, enchOwner);
+            double netAdd = curAdd - b.BaseAdd;
+            double netAddMult = curAddMult - b.BaseAddMult;
             double netMult = Math.Abs(b.BaseMult) > 1e-9 ? curMult / b.BaseMult : curMult;
             if (Math.Abs(netAdd) > 1e-9 || Math.Abs(netAddMult) > 1e-9 || Math.Abs(netMult - 1.0) > 1e-9)
-                newEnchDeltas.Add(new CyclicAuraState.CardAttrDelta(card, attr, netAdd, netAddMult, netMult));
+                newEnchDeltas.Add(new CyclicAuraState.EnchCardAttrDelta(card, attr, enchOwner, netAdd, netAddMult, netMult));
         }
 
         var newPlayerDeltas = new List<CyclicAuraState.PlayerAttrDelta>(scratch.CyclicPlayerBaselines.Count);
@@ -2467,7 +2844,7 @@ public static class AuraEngine
         if (compareWithPrevious)
         {
             changed = !CardDeltasEqual(state.PrevCardDeltas, newCardDeltas)
-                || !CardDeltasEqual(state.PrevEnchCardDeltas, newEnchDeltas)
+                || !EnchCardDeltasEqual(state.PrevEnchCardDeltas, newEnchDeltas)
                 || !PlayerDeltasEqual(state.PrevPlayerDeltas, newPlayerDeltas);
         }
 
@@ -2503,6 +2880,33 @@ public static class AuraEngine
             {
                 var y = b[j];
                 if (ReferenceEquals(x.Target, y.Target) && string.Equals(x.Attr, y.Attr, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (Math.Abs(x.NetAdd - y.NetAdd) > 1e-6
+                        || Math.Abs(x.NetAddMult - y.NetAddMult) > 1e-6
+                        || Math.Abs(x.NetMult - y.NetMult) > 1e-6)
+                        return false;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    private static bool EnchCardDeltasEqual(List<CyclicAuraState.EnchCardAttrDelta> a, List<CyclicAuraState.EnchCardAttrDelta> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+        {
+            var x = a[i];
+            bool found = false;
+            for (int j = 0; j < b.Count; j++)
+            {
+                var y = b[j];
+                if (ReferenceEquals(x.Target, y.Target)
+                    && string.Equals(x.Attr, y.Attr, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(x.EnchOwner, y.EnchOwner, StringComparison.OrdinalIgnoreCase))
                 {
                     if (Math.Abs(x.NetAdd - y.NetAdd) > 1e-6
                         || Math.Abs(x.NetAddMult - y.NetAddMult) > 1e-6
@@ -2818,10 +3222,28 @@ public static class AuraEngine
         public readonly List<(PlayerState Target, string Attr, string Op, double Value)> PlayerAttrs = new(8);
         public readonly List<(CardInstance Target, string Tag)> CardTags = new(16);
         public readonly List<(CardInstance Target, string Tag)> CardRemovedTags = new(8);
+        private readonly HashSet<(CardInstance Target, string Tag)> _cardTagSet = new(SelfCardAttrComparer.Instance);
+        private readonly HashSet<(CardInstance Target, string Tag)> _cardRemovedTagSet = new(SelfCardAttrComparer.Instance);
         public bool TrackSnapshots;
         private readonly Dictionary<(string SourceCardId, string AuraId), (HashSet<string> CardIds, HashSet<string> PlayerIds)> _auraTargets = new();
 
         public bool IsEmpty => CardAttrs.Count == 0 && EnchCardAttrs.Count == 0 && PlayerAttrs.Count == 0 && CardTags.Count == 0 && CardRemovedTags.Count == 0;
+
+        public void AddCardTag(CardInstance target, string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag)) return;
+            string clean = tag.Trim();
+            if (_cardTagSet.Add((target, clean)))
+                CardTags.Add((target, clean));
+        }
+
+        public void AddCardRemovedTag(CardInstance target, string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag)) return;
+            string clean = tag.Trim();
+            if (_cardRemovedTagSet.Add((target, clean)))
+                CardRemovedTags.Add((target, clean));
+        }
 
         public void Clear()
         {
@@ -2830,6 +3252,8 @@ public static class AuraEngine
             PlayerAttrs.Clear();
             CardTags.Clear();
             CardRemovedTags.Clear();
+            if (_cardTagSet.Count > 0) _cardTagSet.Clear();
+            if (_cardRemovedTagSet.Count > 0) _cardRemovedTagSet.Clear();
             TrackSnapshots = false;
             if (_auraTargets.Count > 0) _auraTargets.Clear();
         }
@@ -2874,8 +3298,16 @@ public static class AuraEngine
             if (other.CardAttrs.Count > 0) CardAttrs.AddRange(other.CardAttrs);
             if (other.EnchCardAttrs.Count > 0) EnchCardAttrs.AddRange(other.EnchCardAttrs);
             if (other.PlayerAttrs.Count > 0) PlayerAttrs.AddRange(other.PlayerAttrs);
-            if (other.CardTags.Count > 0) CardTags.AddRange(other.CardTags);
-            if (other.CardRemovedTags.Count > 0) CardRemovedTags.AddRange(other.CardRemovedTags);
+            if (other.CardTags.Count > 0)
+            {
+                for (int i = 0; i < other.CardTags.Count; i++)
+                    AddCardTag(other.CardTags[i].Target, other.CardTags[i].Tag);
+            }
+            if (other.CardRemovedTags.Count > 0)
+            {
+                for (int i = 0; i < other.CardRemovedTags.Count; i++)
+                    AddCardRemovedTag(other.CardRemovedTags[i].Target, other.CardRemovedTags[i].Tag);
+            }
             if (TrackSnapshots && other._auraTargets.Count > 0)
             {
                 foreach (var (key, otherBag) in other._auraTargets)
@@ -2934,13 +3366,50 @@ public static class AuraEngine
             }
         }
 
+        /// <summary>仅清空本缓冲区写入过光环标签的卡牌上的 AuraTags/AuraRemovedTags，绝不破坏已提交的属性光环修饰。</summary>
+        public void ClearTagTargetsOnly()
+        {
+            for (int i = 0; i < CardTags.Count; i++)
+            {
+                var t = CardTags[i].Target;
+                if (t.AuraTags.Count > 0 || t.AuraRemovedTags.Count > 0)
+                {
+                    t.AuraTags.Clear();
+                    t.AuraRemovedTags.Clear();
+                    t.MarkAttributeDirty();
+                }
+            }
+            for (int i = 0; i < CardRemovedTags.Count; i++)
+            {
+                var t = CardRemovedTags[i].Target;
+                if (t.AuraTags.Count > 0 || t.AuraRemovedTags.Count > 0)
+                {
+                    t.AuraTags.Clear();
+                    t.AuraRemovedTags.Clear();
+                    t.MarkAttributeDirty();
+                }
+            }
+        }
+
+        public bool TagSetsEqual(AuraStagingBuffer other)
+            => _cardTagSet.Count == other._cardTagSet.Count
+            && _cardRemovedTagSet.Count == other._cardRemovedTagSet.Count
+            && (_cardTagSet.Count == 0 || _cardTagSet.SetEquals(other._cardTagSet))
+            && (_cardRemovedTagSet.Count == 0 || _cardRemovedTagSet.SetEquals(other._cardRemovedTagSet));
+
+        public void CommitTagsOnly()
+        {
+            CommitAddedTags();
+            CommitRemovedTags();
+        }
+
         public bool EqualsBuffer(AuraStagingBuffer other)
         {
             if (CardAttrs.Count != other.CardAttrs.Count
                 || EnchCardAttrs.Count != other.EnchCardAttrs.Count
                 || PlayerAttrs.Count != other.PlayerAttrs.Count
-                || CardTags.Count != other.CardTags.Count
-                || CardRemovedTags.Count != other.CardRemovedTags.Count)
+                || _cardTagSet.Count != other._cardTagSet.Count
+                || _cardRemovedTagSet.Count != other._cardRemovedTagSet.Count)
                 return false;
 
             for (int i = 0; i < CardAttrs.Count; i++)
@@ -2960,6 +3429,7 @@ public static class AuraEngine
                 if (!ReferenceEquals(a.Target, b.Target)
                     || !string.Equals(a.Attr, b.Attr, StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(a.Op, b.Op, StringComparison.Ordinal)
+                    || !string.Equals(a.EnchOwner, b.EnchOwner, StringComparison.OrdinalIgnoreCase)
                     || Math.Abs(a.Value - b.Value) > 1e-9)
                     return false;
             }
@@ -2973,22 +3443,8 @@ public static class AuraEngine
                     || Math.Abs(a.Value - b.Value) > 1e-9)
                     return false;
             }
-            for (int i = 0; i < CardTags.Count; i++)
-            {
-                var a = CardTags[i];
-                var b = other.CardTags[i];
-                if (!ReferenceEquals(a.Target, b.Target)
-                    || !string.Equals(a.Tag, b.Tag, StringComparison.OrdinalIgnoreCase))
-                    return false;
-            }
-            for (int i = 0; i < CardRemovedTags.Count; i++)
-            {
-                var a = CardRemovedTags[i];
-                var b = other.CardRemovedTags[i];
-                if (!ReferenceEquals(a.Target, b.Target)
-                    || !string.Equals(a.Tag, b.Tag, StringComparison.OrdinalIgnoreCase))
-                    return false;
-            }
+            if (!TagSetsEqual(other))
+                return false;
             return true;
         }
 
@@ -3431,7 +3887,14 @@ public static class AuraEngine
                         ? EvaluateAuraCardValueForTarget(valNode!, target, sourceCard, ctx)
                         : sharedVal;
                     if (double.IsNaN(val) || double.IsInfinity(val)) val = 0;
-                    if (isEnchAura && ReferenceEquals(target, sourceCard) && (target.HasIsolatedEnchantmentAttributeFor(enchOwner, attr) || target.HasIsolatedEnchantmentAttribute(attr)))
+                    // 多附魔隔离域精准路由：已识别所属附魔 enchOwner 时，仅当该附魔自身声明了隔离属性才路由至 EnchCardAttrs，
+                    // 彻底杜绝附魔 A 隔离同名属性后误把附魔 B（如 Obsidian 倍伤）对主卡的加成光环劫持进附魔隔离域。
+                    bool routeToEnchIso = isEnchAura
+                        && ReferenceEquals(target, sourceCard)
+                        && (!string.IsNullOrEmpty(enchOwner)
+                            ? target.HasIsolatedEnchantmentAttributeFor(enchOwner, attr)
+                            : target.HasIsolatedEnchantmentAttribute(attr));
+                    if (routeToEnchIso)
                         staging.EnchCardAttrs.Add((target, attr, op, val, enchOwner));
                     else
                         staging.CardAttrs.Add((target, attr, op, val));
@@ -3472,7 +3935,7 @@ public static class AuraEngine
                     var target = targets[i];
                     staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
                     for (int t = 0; t < action.Tags.Count; t++)
-                        staging.CardTags.Add((target, action.Tags[t]));
+                        staging.AddCardTag(target, action.Tags[t]);
                 }
                 targets.Clear();
                 break;
@@ -3505,6 +3968,8 @@ public static class AuraEngine
                     seenTags.Clear();
                     break;
                 }
+                if (tags.Count > 1)
+                    tags.Sort(StringComparer.OrdinalIgnoreCase);
                 var targets = scratch.TargetCards;
                 ResolveAuraCardTargets(action.Target, sourceCard, auraId, nodeSlot: 0, ctx, auraRandomSeed, randomLockState, targets, scratch);
                 for (int i = 0; i < targets.Count; i++)
@@ -3512,7 +3977,7 @@ public static class AuraEngine
                     var target = targets[i];
                     staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
                     for (int t = 0; t < tags.Count; t++)
-                        staging.CardTags.Add((target, tags[t]));
+                        staging.AddCardTag(target, tags[t]);
                 }
                 targets.Clear();
                 seenTags.Clear();
@@ -3529,7 +3994,7 @@ public static class AuraEngine
                     var target = targets[i];
                     staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
                     for (int t = 0; t < action.Tags.Count; t++)
-                        staging.CardRemovedTags.Add((target, action.Tags[t]));
+                        staging.AddCardRemovedTag(target, action.Tags[t]);
                 }
                 targets.Clear();
                 break;
@@ -3562,6 +4027,8 @@ public static class AuraEngine
                     seenTags.Clear();
                     break;
                 }
+                if (tags.Count > 1)
+                    tags.Sort(StringComparer.OrdinalIgnoreCase);
                 var targets = scratch.TargetCards;
                 ResolveAuraCardTargets(action.Target, sourceCard, auraId, nodeSlot: 0, ctx, auraRandomSeed, randomLockState, targets, scratch);
                 for (int i = 0; i < targets.Count; i++)
@@ -3569,7 +4036,7 @@ public static class AuraEngine
                     var target = targets[i];
                     staging.RecordCardTarget(sourceCard.InstanceId, scopedAuraId, target.InstanceId);
                     for (int t = 0; t < tags.Count; t++)
-                        staging.CardRemovedTags.Add((target, tags[t]));
+                        staging.AddCardRemovedTag(target, tags[t]);
                 }
                 targets.Clear();
                 seenTags.Clear();

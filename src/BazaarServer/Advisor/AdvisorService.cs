@@ -105,6 +105,20 @@ public sealed class AdvisorSynergyEdgeDto
     public double DurationMs { get; init; }
 }
 
+public sealed class AdvisorMonsterQuestPreviewDto
+{
+    public string CardInstanceId { get; init; } = string.Empty;
+    public string CardTemplateId { get; init; } = string.Empty;
+    public string CardName { get; init; } = string.Empty;
+    public string QuestKey { get; init; } = string.Empty;
+    public string QuestLabel { get; init; } = string.Empty;
+    public double CompletionRatePct { get; init; }
+    public double CurrentValue { get; init; }
+    public double ProjectedValue { get; init; }
+    public double TargetValue { get; init; }
+    public bool LikelyCompletes { get; init; }
+}
+
 public sealed class AdvisorMonsterDto
 {
     public string EncounterInstanceId { get; init; } = string.Empty;
@@ -118,6 +132,8 @@ public sealed class AdvisorMonsterDto
     public double AvgDurationMs { get; init; }
     public double AvgPlayerHpRemaining { get; init; }
     public bool Frozen { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<AdvisorMonsterQuestPreviewDto>? QuestPreviews { get; init; }
 }
 
 public sealed class AdvisorCandidateDto
@@ -129,6 +145,26 @@ public sealed class AdvisorCandidateDto
     public string Tier { get; init; } = "Bronze";
     public int Price { get; init; }
     public string? Enchantment { get; init; }
+}
+
+public sealed class AdvisorCardEnchantmentItemDto
+{
+    public string Type { get; init; } = string.Empty;
+    public string NameZh { get; init; } = string.Empty;
+    public string Summary { get; init; } = string.Empty;
+}
+
+public sealed class AdvisorCardEnchantmentsResponse
+{
+    public bool Ok { get; init; }
+    public string TemplateId { get; init; } = string.Empty;
+    public string CardName { get; init; } = string.Empty;
+    public string Tier { get; init; } = "Bronze";
+    public List<AdvisorCardEnchantmentItemDto> Enchantments { get; init; } = new();
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Code { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Error { get; init; }
 }
 
 public sealed class AdvisorMonsterMoreRequest
@@ -299,6 +335,107 @@ public sealed class AdvisorService
         }
 
         return (ch.Reader, Unsubscribe);
+    }
+
+    /// <summary>
+    /// 查询指定物品模板在对应品阶下的全量附魔中文效果一览（优先使用玩家当前活跃局含 Mod 覆盖的 ActiveRepository，回退全局 GameDataRepository）。
+    /// </summary>
+    public (int StatusCode, AdvisorCardEnchantmentsResponse Response) GetCardEnchantments(
+        string? accountId,
+        string? templateId,
+        string? tierRaw,
+        GameDataRepository? fallbackRepo)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return (400, new AdvisorCardEnchantmentsResponse
+            {
+                Ok = false,
+                Code = "INVALID_TEMPLATE_ID",
+                Error = "templateId 不能为空。",
+            });
+        }
+
+        string cleanId = templateId.Trim();
+        GameDataRepository? repo = null;
+        if (!string.IsNullOrWhiteSpace(accountId))
+        {
+            var session = FindSessionForAccount(_sessions, accountId);
+            if (session != null)
+            {
+                var handle = SessionRegistry.Get(session.Sid);
+                repo = handle?.Engine?.ActiveRepository;
+            }
+        }
+        repo ??= fallbackRepo;
+        if (repo == null)
+        {
+            return (503, new AdvisorCardEnchantmentsResponse
+            {
+                Ok = false,
+                TemplateId = cleanId,
+                Code = "DATA_NOT_READY",
+                Error = "卡牌数据仓库尚未就绪。",
+            });
+        }
+
+        var tpl = repo.GetCard(cleanId);
+        if (tpl == null)
+        {
+            return (404, new AdvisorCardEnchantmentsResponse
+            {
+                Ok = false,
+                TemplateId = cleanId,
+                Code = "CARD_NOT_FOUND",
+                Error = "未找到对应卡牌模板。",
+            });
+        }
+
+        string cardName = GhostBoardValidator.ResolveCardNameZh(tpl, repo);
+        string resolvedTierName = !string.IsNullOrWhiteSpace(tierRaw)
+            ? tierRaw.Trim()
+            : (!string.IsNullOrWhiteSpace(tpl.StartingTier) ? tpl.StartingTier! : "Bronze");
+        CardTier coreTier = TierHelper.ParseTier(resolvedTierName);
+
+        var items = new List<AdvisorCardEnchantmentItemDto>(12);
+        if (tpl.Enchantments != null && tpl.Enchantments.Count > 0)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void TryAdd(string enchKey)
+            {
+                if (string.IsNullOrWhiteSpace(enchKey) || !seen.Add(enchKey)) return;
+                string summary = TooltipFormatter.FormatEnchantmentSummary(tpl, enchKey, coreTier, repo.Localization);
+                if (string.IsNullOrWhiteSpace(summary)) return;
+                items.Add(new AdvisorCardEnchantmentItemDto
+                {
+                    Type = enchKey,
+                    NameZh = EnchantmentNames.GetChineseName(enchKey),
+                    Summary = summary.Trim(),
+                });
+            }
+
+            // 先按官方标准附魔顺序输出，再补齐自定义 Mod 扩展附魔
+            for (int i = 0; i < EnchantmentNames.All.Length; i++)
+            {
+                string std = EnchantmentNames.All[i];
+                if (tpl.Enchantments.ContainsKey(std))
+                    TryAdd(std);
+            }
+            foreach (string key in tpl.Enchantments.Keys)
+            {
+                TryAdd(key);
+            }
+        }
+
+        return (200, new AdvisorCardEnchantmentsResponse
+        {
+            Ok = true,
+            TemplateId = tpl.Id ?? cleanId,
+            CardName = cardName,
+            Tier = coreTier.ToString(),
+            Enchantments = items,
+        });
     }
 
     /// <summary>
@@ -490,7 +627,7 @@ public sealed class AdvisorService
             return (200, new AdvisorMonsterMoreResponse
             {
                 Ok = true,
-                Monster = ToMonsterDto(targetEntry, isFrozen),
+                Monster = ToMonsterDto(targetEntry, isFrozen, snap.Repo),
             });
         }
 
@@ -554,7 +691,7 @@ public sealed class AdvisorService
                     mem.Version = Interlocked.Increment(ref _monsterVersionSeq);
                     mem.UpdatedAtUtc = DateTime.UtcNow;
                 }
-                updatedDto = ToMonsterDto(liveEntry, mem.IsFrozen);
+                updatedDto = ToMonsterDto(liveEntry, mem.IsFrozen, snap.Repo);
             }
             else
             {
@@ -566,7 +703,7 @@ public sealed class AdvisorService
                     Name = targetEntry.Name,
                     Result = merged,
                     SnapshotBoard = targetEntry.SnapshotBoard,
-                }, isFrozen);
+                }, isFrozen, snap.Repo);
             }
         }
 
@@ -1022,6 +1159,7 @@ public sealed class AdvisorService
             Wins = (int)run.Victories,
             Losses = (int)run.Defeats,
             FatesUsed = run.FatesUsed,
+            MaxEnchantmentSlots = run.GetMaxEnchantmentSlots(),
         };
 
         // 只读复制基础属性（绝不调用会回写 RunState 的 ApplyLayeredPlayerStateTo）
@@ -1202,7 +1340,7 @@ public sealed class AdvisorService
                     {
                         existingMem.IsFrozen = false;
                         existingMem.UpdatedAtUtc = DateTime.UtcNow;
-                        return existingMem.Entries.Select(e => ToMonsterDto(e, frozen: false)).ToList();
+                        return existingMem.Entries.Select(e => ToMonsterDto(e, frozen: false, snap.Repo)).ToList();
                     }
                 }
             }
@@ -1283,7 +1421,7 @@ public sealed class AdvisorService
                 UpdatedAtUtc = DateTime.UtcNow,
             };
 
-            return memEntries.Select(e => ToMonsterDto(e, frozen: false)).ToList();
+            return memEntries.Select(e => ToMonsterDto(e, frozen: false, snap.Repo)).ToList();
         }
 
         // 场景 B：当前进入 PvE 战斗（Combat）、战后掉落（Loot）或同日战后阶段 → 冻结回顾最近一次 PvE 野怪胜率
@@ -1317,10 +1455,10 @@ public sealed class AdvisorService
                             var engaged = mem.Entries.FirstOrDefault(e =>
                                 string.Equals(e.TemplateId, mem.EngagedEncounterTemplateId, StringComparison.OrdinalIgnoreCase));
                             if (engaged != null)
-                                return new List<AdvisorMonsterDto> { ToMonsterDto(engaged, frozen: true) };
+                                return new List<AdvisorMonsterDto> { ToMonsterDto(engaged, frozen: true, snap.Repo) };
                         }
 
-                        return mem.Entries.Select(e => ToMonsterDto(e, frozen: true)).ToList();
+                        return mem.Entries.Select(e => ToMonsterDto(e, frozen: true, snap.Repo)).ToList();
                     }
                 }
             }
@@ -1382,7 +1520,7 @@ public sealed class AdvisorService
                         UpdatedAtUtc = DateTime.UtcNow,
                     };
 
-                    return new List<AdvisorMonsterDto> { ToMonsterDto(entry, frozen: true) };
+                    return new List<AdvisorMonsterDto> { ToMonsterDto(entry, frozen: true, snap.Repo) };
                 }
             }
         }
@@ -1450,13 +1588,14 @@ public sealed class AdvisorService
                 var oldTier = match.Tier;
                 match.TryUpgrade();
 
-                // 若候选卡携带附魔且原卡无附魔，同步继承附魔
+                // 若候选卡携带附魔且原卡有空附魔槽，同步继承附魔（支持多附魔共存）
                 if (!string.IsNullOrEmpty(cand.Enchantment) &&
-                    string.IsNullOrEmpty(match.Enchantment) &&
+                    !match.HasEnchantment(cand.Enchantment) &&
+                    (board.MaxEnchantmentSlots > 1 || match.NonTinyEnchantmentCount == 0) &&
                     match.Template.Enchantments != null &&
                     match.Template.Enchantments.ContainsKey(cand.Enchantment))
                 {
-                    match.ApplyEnchantment(cand.Enchantment, DurationTarget.Permanent, preventOverride: false);
+                    match.ApplyEnchantmentWithSlotLimit(cand.Enchantment, DurationTarget.Permanent, preventOverride: false, maxSlots: board.MaxEnchantmentSlots);
                 }
 
                 // 若该卡在背包，尝试放入手牌空位以便在木桩模拟中评估升阶后的实战增量
@@ -1517,7 +1656,7 @@ public sealed class AdvisorService
                 return $"当前场上没有支持「{EnchantmentNames.GetChineseName(enchName)}」附魔的物品";
 
             string targetName = GhostBoardValidator.ResolveCardNameZh(targetCard.Template, snap.Repo);
-            targetCard.ApplyEnchantment(enchName, DurationTarget.Permanent, preventOverride: false);
+            targetCard.ApplyEnchantmentWithSlotLimit(enchName, DurationTarget.Permanent, preventOverride: false, maxSlots: board.MaxEnchantmentSlots);
             mutated = true;
             return $"为「{targetName}」附魔「{EnchantmentNames.GetChineseName(enchName)}」";
         }
@@ -1743,7 +1882,7 @@ public sealed class AdvisorService
                 return false;
             bool supports = c.Template.Enchantments.Keys.Any(k => string.Equals(k, enchantment, StringComparison.OrdinalIgnoreCase));
             if (!supports) return false;
-            return !string.Equals(c.Enchantment, enchantment, StringComparison.OrdinalIgnoreCase);
+            return !c.HasEnchantment(enchantment);
         }
 
         if (!string.IsNullOrWhiteSpace(targetInstanceId))
@@ -1981,10 +2120,11 @@ public sealed class AdvisorService
         double casts = card.GetAvgCastsUpToMs(sec * 1000);
         var sb = new StringBuilder(96);
 
+        // 精简单一时间窗格式，杜绝客户端再拼第二时间窗导致「0-6s: ... · 0-30s ...」矛盾（#2552）
         if (card.AvgFirstCastMs.HasValue)
-            sb.Append(CultureInfo.InvariantCulture, $"首动 {card.AvgFirstCastMs.Value / 1000.0:0.0}s · 0-{sec}s 触发 {casts:0.#}次");
+            sb.Append(CultureInfo.InvariantCulture, $"({sec}s) 首动{card.AvgFirstCastMs.Value / 1000.0:0.0}s · {casts:0.#}次");
         else if (card.AvgCastCount > 0)
-            sb.Append(CultureInfo.InvariantCulture, $"0-{sec}s 触发 {casts:0.#}次");
+            sb.Append(CultureInfo.InvariantCulture, $"({sec}s) 触发{casts:0.#}次");
         else
             sb.Append("被动/光环生效");
 
@@ -2042,7 +2182,7 @@ public sealed class AdvisorService
         _ => "联动",
     };
 
-    private static AdvisorMonsterDto ToMonsterDto(CachedMonsterEntry entry, bool frozen) => new()
+    private static AdvisorMonsterDto ToMonsterDto(CachedMonsterEntry entry, bool frozen, GameDataRepository? repo = null) => new()
     {
         EncounterInstanceId = entry.EncounterInstanceId,
         TemplateId = entry.TemplateId,
@@ -2055,7 +2195,44 @@ public sealed class AdvisorService
         AvgDurationMs = entry.Result.AvgDurationMs,
         AvgPlayerHpRemaining = entry.Result.AvgPlayerRemainingHp,
         Frozen = frozen,
+        QuestPreviews = ToQuestPreviewDtos(entry.Result.QuestPreviews, repo),
     };
+
+    /// <summary>将 Core 层野怪任务完成预览转换为面向双端 HUD 的本地化中文 DTO（无任务卡时返回 null）。</summary>
+    public static List<AdvisorMonsterQuestPreviewDto>? ToQuestPreviewDtos(
+        IReadOnlyList<MonsterQuestPreviewResult>? previews,
+        GameDataRepository? repo)
+    {
+        if (previews is not { Count: > 0 })
+            return null;
+
+        var list = new List<AdvisorMonsterQuestPreviewDto>(previews.Count);
+        for (int i = 0; i < previews.Count; i++)
+        {
+            var q = previews[i];
+            string cardNameZh = q.CardName;
+            if (repo != null && !string.IsNullOrWhiteSpace(q.CardTemplateId))
+            {
+                var tpl = repo.GetCard(q.CardTemplateId);
+                if (tpl != null)
+                    cardNameZh = GhostBoardValidator.ResolveCardNameZh(tpl, repo);
+            }
+            list.Add(new AdvisorMonsterQuestPreviewDto
+            {
+                CardInstanceId = q.CardInstanceId,
+                CardTemplateId = q.CardTemplateId,
+                CardName = cardNameZh,
+                QuestKey = q.QuestKey,
+                QuestLabel = q.QuestLabel,
+                CompletionRatePct = q.CompletionRatePct,
+                CurrentValue = q.CurrentValue,
+                ProjectedValue = q.ProjectedValue,
+                TargetValue = q.TargetValue,
+                LikelyCompletes = q.LikelyCompletes,
+            });
+        }
+        return list;
+    }
 
     private static string FormatPreviewSummaryZh(
         string actionNote,
@@ -2203,6 +2380,11 @@ public sealed class AdvisorService
                     foreach (var q in c.CompletedQuests.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
                         sb.Append('Q').Append(q);
                 }
+                if (c.QuestProgress.Count > 0)
+                {
+                    foreach (var qkv in c.QuestProgress.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+                        sb.Append('q').Append(qkv.Key).Append('=').Append(qkv.Value.ToString("0.#", CultureInfo.InvariantCulture));
+                }
                 sb.Append(';');
             }
             sb.Append(']');
@@ -2211,6 +2393,11 @@ public sealed class AdvisorService
         AppendCards(board.Hand.Cards, "H");
         AppendCards(board.Skills, "S");
         AppendCards(board.SocketEffects, "E");
+        if (board.Stash.Cards.Any(c => !c.IsDestroyed && c.Template.Quests is { Count: > 0 }))
+        {
+            var stashQuestCards = board.Stash.Cards.Where(c => !c.IsDestroyed && c.Template.Quests is { Count: > 0 }).ToList();
+            AppendCards(stashQuestCards, "SQ");
+        }
 
         return ComputeShortSha256(sb.ToString());
     }

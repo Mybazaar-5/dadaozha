@@ -113,6 +113,9 @@ internal sealed partial class ModContentSyncClient
         public int CustomCardCount { get; set; }
         public int CustomEventCount { get; set; }
         public int AssetCount { get; set; }
+        public bool IsVisualOnly { get; set; }
+        public int HeroPortraitCount { get; set; }
+        public int CardPatchCount { get; set; }
     }
 
     internal sealed class ServerCustomContentItem
@@ -691,14 +694,25 @@ internal sealed partial class ModContentSyncClient
         });
     }
 
-    /// <summary>当 3D 棋盘/商店新刷出的卡牌命中任意自定义卡底板 GUID 且尚未绑定时，按需触发防抖拉取 /api/mods/active-bindings。</summary>
+    internal static bool IsRfc4122UuidV5(string templateId)
+    {
+        if (string.IsNullOrWhiteSpace(templateId) || !Guid.TryParse(templateId.Trim(), out Guid id) || id == Guid.Empty)
+            return false;
+        byte[] b = id.ToByteArray();
+        return ((b[7] >> 4) & 0x0F) == 5 && (b[8] & 0xC0) == 0x80;
+    }
+
+    /// <summary>当 3D 棋盘/商店新刷出的卡牌命中任意自定义卡底板 GUID（或 RFC 4122 UUIDv5 虚拟海克斯卡）且尚未绑定时，按需触发防抖拉取 /api/mods/active-bindings。</summary>
     internal void NotifyUnboundInstanceSeen(string instanceId, string templateId)
     {
         if (string.IsNullOrEmpty(instanceId) || string.IsNullOrEmpty(templateId)) return;
+        bool isVirtualHextechUuidV5 = IsRfc4122UuidV5(templateId);
         lock (_sync)
         {
             EnsureEtagScopeLocked();
-            if (!_donorTemplateIds.Contains(templateId)) return;
+            // #2651-A 根治：93 枚虚拟海克斯各用独立 UUIDv5，刷新出新海克斯时其 TemplateId 尚未进入 _donorTemplateIds，
+            // 必须放行 UUIDv5 触发 active-bindings 同步，避免玩家点击刷新海克斯后仍需退回重进才能刷出新海克斯图与文案。
+            if (!isVirtualHextechUuidV5 && !_donorTemplateIds.Contains(templateId)) return;
 
             // P2-02：同一 revision 下已经服务端确认的“原版壳卡”实例直接 O(1) 早退，避免每 250ms 反复轮询 active-bindings
             if (!string.IsNullOrEmpty(_checkedVanillaRev)
@@ -827,6 +841,15 @@ internal sealed partial class ModContentSyncClient
                 foreach (var token in modsArr)
                 {
                     if (token is not JObject mo) continue;
+                    int cardCount = (int?)(mo["cardCount"] ?? mo["customCardCount"]) ?? 0;
+                    int eventCount = (int?)(mo["eventCount"] ?? mo["customEventCount"]) ?? 0;
+                    int assetCount = (int?)mo["assetCount"] ?? 0;
+                    int heroPortraitCount = (int?)(mo["heroPortraitCount"] ?? mo["portraitCount"]) ?? 0;
+                    int cardPatchCount = (int?)(mo["cardPatchCount"] ?? mo["patchCount"]) ?? 0;
+                    string scopeStr = (string)mo["scope"] ?? "multiplayer-safe";
+                    bool isVisualOnly = (bool?)mo["isVisualOnly"]
+                        ?? (string.Equals(scopeStr, "visual-only", StringComparison.OrdinalIgnoreCase)
+                            || (cardCount == 0 && eventCount == 0 && (heroPortraitCount > 0 || cardPatchCount > 0)));
                     var entry = new ServerModEntry
                     {
                         Id = (string)(mo["id"] ?? mo["modId"]) ?? string.Empty,
@@ -834,11 +857,14 @@ internal sealed partial class ModContentSyncClient
                         Version = (string)mo["version"] ?? "1.0.0",
                         Author = (string)mo["author"] ?? string.Empty,
                         Description = (string)(mo["description"] ?? mo["descZh"]) ?? string.Empty,
-                        Scope = (string)mo["scope"] ?? "multiplayer-safe",
+                        Scope = scopeStr,
                         Enabled = (bool?)mo["enabled"] ?? true,
-                        CustomCardCount = (int?)(mo["cardCount"] ?? mo["customCardCount"]) ?? 0,
-                        CustomEventCount = (int?)(mo["eventCount"] ?? mo["customEventCount"]) ?? 0,
-                        AssetCount = (int?)mo["assetCount"] ?? 0,
+                        CustomCardCount = cardCount,
+                        CustomEventCount = eventCount,
+                        AssetCount = assetCount,
+                        IsVisualOnly = isVisualOnly,
+                        HeroPortraitCount = heroPortraitCount,
+                        CardPatchCount = cardPatchCount,
                     };
                     if (!string.IsNullOrWhiteSpace(entry.Id))
                     {

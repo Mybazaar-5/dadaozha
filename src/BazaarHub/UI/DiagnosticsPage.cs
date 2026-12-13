@@ -5,9 +5,8 @@ using BazaarHub.Services;
 namespace BazaarHub.UI;
 
 /// <summary>
-/// 页面 4：「自检与诊断日志」。
-/// 顶部展示 4 项实时环境体检状态卡，中部提供快捷测速/日志目录/复制清空操作栏，
-/// 下方提供深色等宽终端日志视图与一键打包完整排错诊断 ZIP 能力。
+/// 页面 4：「存档与诊断」（双端 100% 同构 4 栏第 4 栏）。
+/// 整合独立保档导出/导入与残留清理、4 项实时环境体检、黑匣子云上报、实时终端日志与本体性能调优二级入口。
 /// </summary>
 public sealed class DiagnosticsPage : UserControl
 {
@@ -19,6 +18,12 @@ public sealed class DiagnosticsPage : UserControl
     private readonly Label _lblCheckServerDetail;
     private readonly StatusPill _pillCheckStandalone;
     private readonly Label _lblCheckStandaloneDetail;
+
+    private readonly StatusPill _pillSaveBadge;
+    private readonly Label _lblSaveDirPath;
+    private readonly GoldButton _btnExportSave;
+    private readonly GoldButton _btnImportSave;
+    private readonly GoldButton _btnCleanResiduals;
 
     private readonly StatusPill _pillLogCount;
     private readonly RichTextBox _logBox;
@@ -34,6 +39,12 @@ public sealed class DiagnosticsPage : UserControl
     public event Action? ExportDiagnosticsRequested;
     public event Action? CopyCompactBundleRequested;
     public event Action? UploadDiagnosticsRequested;
+    public event Action? ExportSaveBackupRequested;
+    public event Action? ImportSaveBackupRequested;
+    public event Action? OpenSaveDirRequested;
+    public event Action? CleanResidualsRequested;
+    public event Action? ShowUpdateGuideRequested;
+    public event Action? OpenPerformanceTunerRequested;
 
     public DiagnosticsPage()
     {
@@ -47,33 +58,159 @@ public sealed class DiagnosticsPage : UserControl
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 5,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
         HubTheme.EnableDoubleBuffer(root);
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));   // 标题 + 一键导出 ZIP
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 114));  // 4 张自检体检卡（充足高度防底部文字裁切）
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));   // 标题 + 本体性能调优 + 一键导出 ZIP
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 独立保档导出/导入与残留清理卡
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 106));  // 4 张自检体检卡
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 自适应快捷工具栏（防截断）
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));   // 深色等宽日志终端
 
         // ── 1. 顶部标题条与主操作 ────────────────────────────────────────
+        var btnPerfTuning = new GoldButton
+        {
+            Text = "本体性能调优",
+            Variant = GoldButtonVariant.OutlineGold,
+            Icon = HubIconKind.Tuning,
+            Size = new Size(134, 34),
+            Margin = new Padding(0, 0, 8, 0)
+        };
+        btnPerfTuning.Click += (_, _) => OpenPerformanceTunerRequested?.Invoke();
+
         _btnExportZip = new GoldButton
         {
             Text = "导出排错诊断包 (ZIP)",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Download,
-            Size = new Size(188, 34),
+            Size = new Size(184, 34),
             Margin = new Padding(0)
         };
         _btnExportZip.Click += (_, _) => ExportDiagnosticsRequested?.Invoke();
 
         var header = new SectionHeaderBar(
-            "自检与诊断日志",
-            "实时监控游戏本体、插件、服务器连通与单机托管日志；遇到异常时一键打包完整排错诊断 ZIP。",
-            _btnExportZip);
+            "存档与诊断",
+            "独立目录自动保档（PC ↔ 安卓 .bazaarsave.zip 互通）、残留清理、4 项体检自检与黑匣子云端上报。",
+            btnPerfTuning, _btnExportZip);
         root.Controls.Add(header, 0, 0);
+
+        // ── 1.5 独立用户保档与清理卡片 ────────────────────────────────────
+        var saveCard = new GoldCardPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            AccentBarColor = HubTheme.StatusGreen,
+            Padding = new Padding(16, 10, 14, 10),
+            Margin = new Padding(0, 0, 0, 10)
+        };
+        var saveLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+        saveLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        var saveTopRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 26,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 0, 0, 6)
+        };
+        saveTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        saveTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        _pillSaveBadge = new StatusPill { Height = 22, Margin = new Padding(0, 2, 10, 0) };
+        _pillSaveBadge.SetState(PillTone.Green, "独立目录自动保档", showDot: true);
+
+        _lblSaveDirPath = new Label
+        {
+            Text = $"存档目录：{StandaloneServerHost.GetDefaultPersistentStateDirectory()}",
+            Font = HubTheme.FontMonoSmall,
+            ForeColor = HubTheme.TextSecondary,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true
+        };
+        saveTopRow.Controls.Add(_pillSaveBadge, 0, 0);
+        saveTopRow.Controls.Add(_lblSaveDirPath, 1, 0);
+
+        var saveBtnFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+
+        _btnExportSave = new GoldButton
+        {
+            Text = "导出存档 (.bazaarsave.zip)",
+            Variant = GoldButtonVariant.PrimaryGold,
+            Icon = HubIconKind.Download,
+            Size = new Size(194, 30),
+            Margin = new Padding(0, 2, 8, 2)
+        };
+        _btnExportSave.Click += (_, _) => ExportSaveBackupRequested?.Invoke();
+
+        _btnImportSave = new GoldButton
+        {
+            Text = "导入存档",
+            Variant = GoldButtonVariant.OutlineGold,
+            Icon = HubIconKind.Upload,
+            Size = new Size(104, 30),
+            Margin = new Padding(0, 2, 8, 2)
+        };
+        _btnImportSave.Click += (_, _) => ImportSaveBackupRequested?.Invoke();
+
+        var btnOpenSaveDir = new GoldButton
+        {
+            Text = "打开存档目录",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Folder,
+            Size = new Size(124, 30),
+            Margin = new Padding(0, 2, 8, 2)
+        };
+        btnOpenSaveDir.Click += (_, _) => OpenSaveDirRequested?.Invoke();
+
+        _btnCleanResiduals = new GoldButton
+        {
+            Text = "清理更新残留",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Refresh,
+            Size = new Size(124, 30),
+            Margin = new Padding(0, 2, 8, 2)
+        };
+        _btnCleanResiduals.Click += (_, _) => CleanResidualsRequested?.Invoke();
+
+        var btnGuide = new GoldButton
+        {
+            Text = "PC 更新与保档说明",
+            Variant = GoldButtonVariant.Ghost,
+            Size = new Size(146, 30),
+            Margin = new Padding(0, 2, 0, 2)
+        };
+        btnGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
+
+        saveBtnFlow.Controls.AddRange(new Control[] { _btnExportSave, _btnImportSave, btnOpenSaveDir, _btnCleanResiduals, btnGuide });
+        saveLayout.Controls.Add(saveTopRow, 0, 0);
+        saveLayout.Controls.Add(saveBtnFlow, 0, 1);
+        saveCard.Controls.Add(saveLayout);
+        root.Controls.Add(saveCard, 0, 1);
 
         // ── 2. 4 项环境自检状态卡片 ──────────────────────────────────────
         var healthGrid = new TableLayoutPanel
@@ -105,7 +242,7 @@ public sealed class DiagnosticsPage : UserControl
         healthGrid.Controls.Add(hc2, 1, 0);
         healthGrid.Controls.Add(hc3, 2, 0);
         healthGrid.Controls.Add(hc4, 3, 0);
-        root.Controls.Add(healthGrid, 0, 1);
+        root.Controls.Add(healthGrid, 0, 2);
 
         // ── 3. 自适应快捷操作栏（WrapContents = true 保证绝不截断）────────
         var barCard = new GoldCardPanel
@@ -152,7 +289,7 @@ public sealed class DiagnosticsPage : UserControl
 
         flow.Controls.AddRange(new Control[] { btnNetTest, btnOpenGame, btnOpenBep, btnOpenUnity, btnCopyLogs, _btnCopyBundle, _btnUploadBundle, btnClear });
         barCard.Controls.Add(flow);
-        root.Controls.Add(barCard, 0, 2);
+        root.Controls.Add(barCard, 0, 3);
 
         // ── 4. 深色等宽日志终端卡片 ──────────────────────────────────────
         var logCard = new GoldCardPanel
@@ -220,9 +357,31 @@ public sealed class DiagnosticsPage : UserControl
         terminalFrame.Controls.Add(_logBox);
         logCard.Controls.Add(terminalFrame);
         logCard.Controls.Add(logHeader);
-        root.Controls.Add(logCard, 0, 3);
+        root.Controls.Add(logCard, 0, 4);
 
         Controls.Add(root);
+    }
+
+    public void SetSaveStateDirectory(string stateDir, bool hasDatabase)
+    {
+        if (IsDisposed || Disposing) return;
+        _lblSaveDirPath.Text = $"存档目录：{stateDir}";
+        if (hasDatabase)
+        {
+            _pillSaveBadge.SetState(PillTone.Green, "独立目录已就绪", showDot: true);
+        }
+        else
+        {
+            _pillSaveBadge.SetState(PillTone.Gold, "独立目录待建档", showDot: true);
+        }
+    }
+
+    public void SetSaveBackupBusy(bool busy)
+    {
+        if (IsDisposed || Disposing) return;
+        _btnExportSave.Enabled = !busy;
+        _btnImportSave.Enabled = !busy;
+        _btnCleanResiduals.Enabled = !busy;
     }
 
     public void UpdateHealthCards(
@@ -252,7 +411,7 @@ public sealed class DiagnosticsPage : UserControl
                     : $"待更新 v{install.DisplayPluginVersion}";
                 string targetVer = SemVerComparer.FormatDisplayVersion(LauncherConstants.HubVersion);
                 _pillCheckBep.SetState(PillTone.Amber, oldVer, showDot: true);
-                _lblCheckBepDetail.Text = $"游戏内旧版插件 v{install.DisplayPluginVersion}（当前 Hub v{targetVer}），启动或同步后自动升级";
+                _lblCheckBepDetail.Text = $"游戏内旧版插件 v{install.DisplayPluginVersion}（当前 Hub v{targetVer}），启动或同步插件时将更新本地插件";
             }
             else if (install.IsBepInExReady)
             {

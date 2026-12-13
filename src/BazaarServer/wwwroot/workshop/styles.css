@@ -87,6 +87,9 @@ code, pre { font-family: "Cascadia Code", "Consolas", monospace; }
   font-size: 11px; background: rgba(216, 164, 68, 0.2); color: var(--gold-light);
 }
 .tab-btn.active .tab-num { background: var(--gold-main); color: var(--bg-deep); }
+.tab-btn.tab-btn-visual { color: #fbcfe8; }
+.tab-btn.tab-btn-visual .tab-num { background: rgba(244, 114, 182, 0.22); }
+.tab-btn.tab-btn-visual:hover, .tab-btn.tab-btn-visual.active { color: var(--gold-light); }
 
 /* 主内容区 */
 .main-content { flex: 1; padding: 18px 22px 32px; max-width: 1720px; width: 100%; margin: 0 auto; }
@@ -171,7 +174,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--gold-main); box-
 .mod-item-meta { font-size: 12px; color: var(--text-secondary); margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
 
 .badge { font-size: 11px; padding: 2px 7px; border-radius: 99px; font-weight: 700; }
-.badge-green { background: rgba(56, 211, 153, 0.18); color: var(--status-green); border: 1px solid rgba(56, 211, 153, 0.4); }
+.badge-green, .badge-ok { background: rgba(56, 211, 153, 0.18); color: var(--status-green); border: 1px solid rgba(56, 211, 153, 0.4); }
+.badge-skin { background: rgba(244, 114, 182, 0.16); color: #f9a8d4; border: 1px solid rgba(244, 114, 182, 0.45); }
 .badge-yellow { background: rgba(247, 201, 72, 0.18); color: var(--status-yellow); border: 1px solid rgba(247, 201, 72, 0.4); }
 .badge-red { background: rgba(242, 95, 109, 0.18); color: var(--status-red); border: 1px solid rgba(242, 95, 109, 0.4); }
 .badge-blue { background: rgba(91, 184, 255, 0.16); color: var(--status-blue); border: 1px solid rgba(91, 184, 255, 0.35); }
@@ -577,8 +581,21 @@ input:focus, select:focus, textarea:focus { border-color: var(--gold-main); box-
   .brand { min-width: 0; }
   .brand-text p { display: none; }
   .current-mod-pill { padding: 5px 11px; font-size: 13px; }
-  .tabbar { padding: 8px 14px 0; gap: 4px; }
-  .tab-btn { padding: 8px 11px; gap: 6px; font-size: 13px; }
+  .tabbar {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    overflow-y: visible;
+    padding: 8px 14px 6px;
+    gap: 5px;
+  }
+  .tab-btn {
+    border-radius: 8px;
+    border-bottom: 1px solid transparent;
+    padding: 7px 11px;
+    gap: 6px;
+    font-size: 13px;
+  }
+  .tab-btn.active { margin-bottom: 0; border-bottom-color: var(--border-strong); }
   .tab-num { width: 18px; height: 18px; font-size: 10.5px; }
   .main-content { padding: 14px 16px 28px; }
   .card-panel { padding: 14px; }
@@ -615,6 +632,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--gold-main); box-
 
 @media (max-width: 720px) {
   .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tabbar { padding: 6px 10px; gap: 5px; }
+  .tab-btn { padding: 6px 9px; font-size: 12px; gap: 5px; }
+  .vs-hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .vs-hero-editor-grid { grid-template-columns: 1fr; }
+  .vs-hero-preview-frame { margin: 0 auto; }
+  .vs-card-upload-row { flex-direction: column; align-items: stretch; }
+  .vs-card-patch-grid { grid-template-columns: 1fr; }
 }
 
 

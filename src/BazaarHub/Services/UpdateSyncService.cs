@@ -236,8 +236,8 @@ public sealed class UpdateSyncService : IDisposable
 
         int unreachableEndpoints = 0;
 
-        progress?.Report(new SyncProgress { Percent = 5, Stage = "检查清单", Message = "正在连接服务端获取客户端更新清单..." });
-        log?.Invoke($"[同步] 开始连接 {normalizedBase} 检查更新清单（模式：{(applyDownloads ? "增量同步" : "仅检查")}）...");
+        progress?.Report(new SyncProgress { Percent = 5, Stage = "检查清单", Message = "正在连接服务端获取插件与 Mod 同步清单..." });
+        log?.Invoke($"[同步] 开始连接 {normalizedBase} 检查插件与 Mod 清单（模式：{(applyDownloads ? "同步下载" : "仅检查")}）...");
 
         // 1. 拉取 /api/client-update/manifest
         (ClientUpdateManifest? clientManifest, bool clientNetErr, string? clientWarn) =
@@ -613,7 +613,18 @@ public sealed class UpdateSyncService : IDisposable
             {
                 if (!PreflightCoreWriteLocks(coreWritable, writableItems, report, isGameRunningProbe, log))
                 {
-                    FinalizeReportSummary(report, applyDownloads);
+                    // 若本次为实际同步，自动轮转过期插件备份并清理中断遗留的临时/暂存文件（严格保护用户存档、Mod 与原始备份）
+        if (applyDownloads && !report.BlockedByRunningGame)
+        {
+            CleanupReport hygiene = UpdateArtifactHygieneService.CleanUpdateResiduals(
+                gameDir: gameDir,
+                includeStaleStaging: true,
+                log: log);
+            report.CleanedResidualCount = hygiene.RemovedFileCount + hygiene.RemovedDirectoryCount;
+            report.CleanedResidualBytes = hygiene.FreedBytes;
+        }
+
+        FinalizeReportSummary(report, applyDownloads);
                     progress?.Report(new SyncProgress { Percent = 100, Stage = "已拦截", Message = report.SummaryMessage });
                     log?.Invoke($"[拦截] {report.SummaryMessage}");
                     return report;
@@ -749,6 +760,28 @@ public sealed class UpdateSyncService : IDisposable
             EvaluateMinRequiredVersionGate(gameDir, clientManifest, report, log);
         }
 
+        // 若本次成功连上任意非回环远程服热更，若本地尚无预设则自动缓存为 hub-presets.json 并同步至游戏目录，
+        // 让老包玩家热更后即可直接一键上报云端诊断包（回环单机 127.0.0.1 自动跳过）。
+        if (!report.DegradedOffline && (clientManifest != null || modsManifest != null || overlayInfo != null))
+        {
+            HubPresetLoader.TryCacheRemoteUrlAsPresetIfAbsent(
+                normalizedBase,
+                gameDir,
+                setProcessEnvVar: true,
+                log: log);
+        }
+
+        // 若本次为实际同步，自动轮转过期插件备份并清理中断遗留的临时/暂存文件（严格保护用户存档、Mod 与原始备份）
+        if (applyDownloads && !report.BlockedByRunningGame)
+        {
+            CleanupReport hygiene = UpdateArtifactHygieneService.CleanUpdateResiduals(
+                gameDir: gameDir,
+                includeStaleStaging: true,
+                log: log);
+            report.CleanedResidualCount = hygiene.RemovedFileCount + hygiene.RemovedDirectoryCount;
+            report.CleanedResidualBytes = hygiene.FreedBytes;
+        }
+
         FinalizeReportSummary(report, applyDownloads);
         progress?.Report(new SyncProgress { Percent = 100, Stage = "完成", Message = report.SummaryMessage });
         log?.Invoke($"[同步] {report.SummaryMessage}");
@@ -775,7 +808,7 @@ public sealed class UpdateSyncService : IDisposable
         {
             report.HubUpgradeRecommended = true;
             report.RecommendedHubVersion = manifest.HubVersion;
-            string msg = $"发现新版启动器 BazaarHub v{manifest.HubVersion}（当前 v{currentHub}），建议前往发布页升级。";
+            string msg = $"发现新版启动器 BazaarHub v{manifest.HubVersion}（当前 v{currentHub}），请前往 QQ 群 / 夸克网盘 / GitHub 手动下载最新压缩包并解压到新目录（独立存档会自动保留）。";
             report.Warnings.Add(msg);
             log?.Invoke($"[版本提示] {msg}");
         }
@@ -1186,14 +1219,17 @@ public sealed class UpdateSyncService : IDisposable
         {
             int pending = report.Items.Count(x => x.Action is "待更新" or "待下载");
             report.SummaryMessage = pending == 0
-                ? $"检查完成：全部 {report.Items.Count} 项已是最新或受保护。"
-                : $"检查完成：共 {report.Items.Count} 项，发现 {pending} 项可增量更新。";
+                ? $"检查完成：全部 {report.Items.Count} 项插件与 Mod 资产已是最新或受保护。"
+                : $"检查完成：共 {report.Items.Count} 项，发现 {pending} 项服务端插件/Mod 资产可同步。";
         }
         else if (report.Success)
         {
+            string cleanHint = report.CleanedResidualCount > 0
+                ? $"；已自动清理 {report.CleanedResidualCount} 项更新残留"
+                : string.Empty;
             report.SummaryMessage = report.DownloadedCount == 0
-                ? $"同步完成：本地 {report.SkippedUpToDateCount} 项均为最新或受保护，无需下载。"
-                : $"同步完成：增量更新 {report.DownloadedCount} 项（{FormatBytes(report.TotalBytesDownloaded)}），跳过最新/受保护 {report.SkippedUpToDateCount} 项。";
+                ? $"同步完成：本地 {report.SkippedUpToDateCount} 项均为最新或受保护，无需下载{cleanHint}。"
+                : $"同步完成：已同步 {report.DownloadedCount} 项插件/Mod 资产（{FormatBytes(report.TotalBytesDownloaded)}），跳过最新/受保护 {report.SkippedUpToDateCount} 项{cleanHint}。";
         }
         else if (report.RolledBackAtomicGroups.Count > 0)
         {
@@ -1909,6 +1945,7 @@ public sealed class UpdateSyncService : IDisposable
             string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
             string backupFile = Path.Combine(prevDir, $"{fileName}.{stamp}.bak");
             File.Copy(existingPluginPath, backupFile, overwrite: true);
+            UpdateArtifactHygieneService.PrunePreviousPluginBackups(gameDir);
         }
         catch
         {

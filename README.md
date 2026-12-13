@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>超越官服的流畅体验 · 10 大丰富玩法 · 自由造卡 / 搓对手 · 实时军师 HUD · PC & 安卓双端离线畅玩</b><br />
-  面向《The Bazaar》社区的开源离线/联机增强生态（持续治理官服顽疾，已通过 1,770+ 项自动化回归验证）
+  面向《The Bazaar》社区的开源离线/联机增强生态（持续治理官服顽疾，已通过 1,928+ 项自动化回归验证）
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 
 ---
 
-## 🔥 为什么选择大盗扎？（V16.6 主打体验）
+## 🔥 为什么选择大盗扎？（V16.7 主打体验）
 
 - **⚡ 极致流畅，甚至超越官服，并顺手根治了一堆官服祖传 Bug**：
   - 全链路深度降载优化（-69% 内存占用、启动零重复解析、零 Nagle 延迟、PC 4 项可逆性能调优 + 安卓 M1–M9 深度流畅引擎：干掉官服帧率绞肉机压帧、砍掉 SMAA/TAA 离屏抗锯齿、消除开局 667ms 发牌死冻、粒子 Overdraw 封顶、高频文本同值跳过防 Canvas 重合批、翻牌错峰分帧预热）。
@@ -40,7 +40,10 @@
   - Web 创意工坊（`/workshop`）支持零代码改数值、造新卡、配 13 种官方附魔、拖拽换 PNG 贴图、造 Boss、造多步奇遇与自定义机制，更自带 AI 造卡 Skill 一句话生成完整 Mod 并局内热重载。
   - 独立 Web 对手与种子编排台（`/planner`）可 10 格盘面手搓/微调每日 PvP 对手、锁死每小时事件序列、导出跨服分享码与后台搜种。
 - **🧠 内置实时军师 HUD & 离线复盘书 & 3D 竞技场**：
-  - 局内自带 **50 场蒙特卡洛胜率曲线、野怪胜率悬浮徽标（弹窗自动隐身不挡字）、背包协同提醒、变值货币实时换算、战中计时/倍速/暂停控制**，并支持零顶档离线 **3D 竞技场** 随时抓任意对手练牌复盘。
+  - 局内自带 **50 场蒙特卡洛胜率曲线、单行紧凑野怪微胶囊（含马克等 13 张战斗任务卡打野完成预览）、背包协同提醒、变值货币实时换算、战中计时/倍速/0.5×慢放/暂停控制（PC/安卓全组件自由拖拽）**，并支持零顶档离线 **3D 竞技场** 随时抓任意对手练牌复盘。
+- **🎛️ PC & 安卓 100% 同构极简三层架构 & 跨端无损保档**：
+  - **局外主控台（PC `BazaarHub` ≡ 安卓启动大厅）**：统一 `启动与换服 / Mod 与换肤（含删除与全 1,241 张闪卡可选开关）/ 工坊与编排 / 存档与诊断`；PC 单机存档独立存放 `%LOCALAPPDATA%\BazaarHub\state`，支持 `.bazaarsave.zip` PC↔安卓一键导出导入与安卓无损降级双保险。
+  - **原版设置原生页签（`设置 → 大盗扎`）**：对标原版无缝注入 `画面与性能 / 节奏与减负 / 预览与军师 / 藏品与显示`（含本地段位持久化与帧率优先）；局内 `F8`/悬浮球收束为单层扁平 4 栏（`模式玩法 / 沙盒发卡 / Mod / 社交`），手机空闲 WebView 15 秒极速回收零卡顿。
 - **📱 PC & 安卓双端全覆盖，离线开箱即玩**：
   - **PC 端**：免装 .NET 的图形启动器 `BazaarHub.exe` + 常驻鎏金 F8 入口 + 清晰大字号大厅模式选择器；
   - **安卓端**：免双 App 单 APK 一体化客户端（离线单机 / 局域网开房 / 远程联机三模一体 + 应用内免权限黑金悬浮球）。
@@ -59,7 +62,7 @@
 | **自由搓对手** | **对手与种子编排台 (`/planner`)** | 10 格盘面自由手搓或克隆每日 PvP 对手、实时中文效果预览、确定性 8 位种子码、按期望事件搜种器、短码（`BZ-XXXX-XXXX`）与跨服长码（`BZR1:...`）分享 |
 | **规则自由** | **F8 鎏金控制中心** | 游戏内常驻入口与 `F8` 一键呼出，自由调整开局金币、声望、血量、流派加权、野怪掉落、预设卡与 8 英雄全皮肤藏品解锁 |
 | **多人与社交** | **真盘镜像池 & 锦标赛房间** | 47,000+ 真人 Day 1–15 幽灵镜像池（按规则隔离）；8/10 人锦标赛房间，双约束防连遇、自定义房规、AI 补位与观战回放 |
-| **完美汉化** | **四层 100% 简体中文词典** | 开箱内置官库 `zh-CN.bytes` + 1,850 条外挂补缺词典 `custom_zh_overlay.json` + Mod 热更词层，全面消灭未汉化英文残余 |
+| **完美汉化** | **四层 100% 简体中文词典** | 开箱内置官库 `zh-CN.bytes` + 3,240+ 条外挂补缺词典 `custom_zh_overlay.json` + Mod 热更词层，全面消灭未汉化英文残余 |
 | **跨端畅玩** | **PC 启动器 & 安卓一体版** | Windows `BazaarHub.exe` 免运行库解压即玩；安卓单 APK 一体大厅支持离线单机/局域网/远程三模切换，Linux 一键脚本（`deploy-linux.sh`）轻松开黑 |
 
 <details>
@@ -74,7 +77,7 @@
   - 安卓端深度流畅度引擎（`bazaar_android_smooth.hpp` + `bazaar_mobile_perf.hpp`）：拦截 `PerformanceResolutionScaler.DecreaseResolutionScale` 根治贴图变模糊、拦截 `PerformanceFrameCappingScaler.DecrementFPS` 与 `PerformanceController.Update` 根治误砍帧率、默认 `High → Medium` + URP 降载 + 2K 屏 `>=0.85` 智能等效缩放、战斗入场去 667ms 蓝光死冻、翻牌 `PreLoadVFXAssets` 改 GC 安全弱引用每 125ms 错峰预热（完整保留原版翻牌爽感）、以及战中血条/TMP 文本同值跳过与极端无限流次要浮字温和限流。
 - **Mod 创作全链路与质量门禁**：
   - 附带 [docs/MOD_AUTHORING_STANDARD.md](docs/MOD_AUTHORING_STANDARD.md)、JSON Schema [docs/schemas/bazaar-mod.schema.json](docs/schemas/bazaar-mod.schema.json)、流水线 CLI [tools/mod_sdk_cli.py](tools/mod_sdk_cli.py)、公共契约库 `src/BazaarModSdk`、黄金示例包 `mods/bazaar-chronicles-sample/` 与离线兼容体检器 `tools/compat_doctor.py`。
-  - 每次发版必过 **1,642+ 自动化回归单测 0 失败 0 跳过**、Debug/Release 全量 0 警告编译、`BazaarHub --self-test` 17/17 PASS、安卓双架构（`arm64-v8a` / `x86_64`）0 警告与 `#132` 静态安全门禁 0 违规。
+  - 每次发版必过 **1,928+ 自动化回归单测 0 失败 0 跳过**、Debug/Release 全量 0 警告编译、`BazaarHub --self-test` 22/22 PASS、安卓双架构（`arm64-v8a` / `x86_64`）0 警告与 `#132` + Gate A–D 静态安全门禁 0 违规。
 
 </details>
 
@@ -124,8 +127,8 @@ dotnet test Bazaar.sln -c Release
 | `src/BazaarServer` | HTTP/SSE/MessagePack 引擎服务、`RunEngine` 编排、10 大模式、军师分析、3D 竞技场、Web 工坊(`/workshop`) 与编排台(`/planner`) |
 | `src/BazaarModSdk` | 客户端第三方 Mod 扩展公共契约 SDK（`BazaarModSdk.dll`） |
 | `src/BazaarLauncher` | PC 客户端 BepInEx 注入插件（原生菜单嵌入、军师 HUD、四层汉化、性能优化、R1–R11 状态机自愈与 F8 控制中心） |
-| `src/BazaarHub` | Windows 独立图形化启动器、性能调优与增量热更新器 |
-| `src/BazaarCore.Tests` | 1,642+ 项全量核心机制、Mod 生态、新模式与端到端回归测试套件 |
+| `src/BazaarHub` | Windows 独立图形化启动器、独立保档与跨端备份、插件与 Mod 增量同步器 |
+| `src/BazaarCore.Tests` | 1,928+ 项全量核心机制、Mod 生态、新模式与端到端回归测试套件 |
 | `src/BazaarProbe` / `src/EngineSmoke` | 协议高压压测器与引擎冒烟工具 |
 | `mods/bazaar-chronicles-sample` | 官方端到端示例扩展包（自定义卡牌/技能/奇遇/词条/PNG 贴图） |
 | `tools/` | Mod SDK CLI、离线兼容体检器 `compat_doctor.py`、汉化热更词典 `tools/data/`、打包与同步脚本 |
@@ -161,7 +164,7 @@ dotnet test Bazaar.sln -c Release
 
 衷心感谢以下小伙伴请作者喝咖啡：
 
-- **平福（捐赠三次）、知命不保、木叶的秋、Mr.WaveYerh、Mbird🈷鳥、花瓣脱离花蕊，以及三位没留名字的好心人**
+- **平福（捐赠四次）、Octp、知命不保、木叶的秋、Mr.WaveYerh、Mbird🈷鳥、花瓣脱离花蕊，以及三位没留名字的好心人**
 
 > 排名不分先后，赞助时欢迎备注昵称，将录入下期致谢墙。
 

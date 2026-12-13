@@ -76,6 +76,11 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     private static MethodInfo _fightHideDialogsMethod;
     private static FieldInfo _optionsGameplayBtnField;
     private static MethodInfo _optionsOnCloseBtnClickMethod;
+    private static FieldInfo _scrollSpyEntriesField;
+    private static FieldInfo _scrollSpyScrollRectField;
+    private static FieldInfo _scrollSpyNavGroupField;
+    private static FieldInfo _scrollSpyEntryNavBtnField;
+    private static FieldInfo _scrollSpyEntrySectionField;
     private static Type _buttonCustomType;
     private static bool _buttonCustomTypeResolved;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo> _playmodeViewFieldCache = new();
@@ -216,26 +221,18 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         if (Instance == this) Instance = null;
     }
 
-    // ── 内置 7 大模式直达 + 3 大原生导航/ESC/设置页入口注册 ──────────────────
+    // ── 内置 5 核心主模式直达 + 精简原生导航/ESC/原版设置「大盗扎」入口注册 ──
 
     private void RegisterBuiltInEntries()
     {
-        // 主大厅玩法模式与预设直达项（取消 MutatorChallenge 硬绑 ExtremeRoguelike，三套核心预设与特殊模式清晰解耦）
+        // 主大厅右下角模式条精简为与双端 100% 同构的 5 个核心主模式（更多娱乐模式收拢在 F8「模式玩法」折叠区）
         var builtInModes = new[]
         {
-            new NativePlaymodeOptionDescriptor { Id = "classic", Title = "经典官方", Subtitle = "1:1 原版平衡", ModeId = "Standard", PresetId = "PureOfficial", Order = 10 },
-            new NativePlaymodeOptionDescriptor { Id = "enhanced", Title = "爽玩增强", Subtitle = "高资源快成型", ModeId = "Standard", PresetId = "EnhancedFun", Order = 20 },
-            new NativePlaymodeOptionDescriptor { Id = "extreme", Title = "极限肉鸽", Subtitle = "高压高回报2.0x积分", ModeId = "Standard", PresetId = "ExtremeRoguelike", Order = 25 },
-            new NativePlaymodeOptionDescriptor { Id = "cross_hero", Title = "跨职业大乱斗", Subtitle = "全英雄跨界混池", ModeId = "CrossHeroMayhem", PresetId = "PureOfficial", Order = 40 },
-            new NativePlaymodeOptionDescriptor { Id = "daily_challenge", Title = "每日挑战", Subtitle = "全服同种子冲榜", ModeId = "DailyChallenge", PresetId = "PureOfficial", Order = 50 },
-            new NativePlaymodeOptionDescriptor { Id = "mutator_challenge", Title = "肉鸽词条", Subtitle = "自由叠加多条突变词条", ModeId = "MutatorChallenge", PresetId = "PureOfficial", Order = 55 },
-            new NativePlaymodeOptionDescriptor { Id = "hextech_augments", Title = "海克斯强化", Subtitle = "三选一银金棱彩强化", ModeId = "HextechAugments", PresetId = "PureOfficial", Order = 58 },
-            new NativePlaymodeOptionDescriptor { Id = "random_tags", Title = "随机标签", Subtitle = "保留原标签并额外追加1~3个", ModeId = "RandomTags", PresetId = "PureOfficial", Order = 581 },
-            new NativePlaymodeOptionDescriptor { Id = "random_size", Title = "随机尺寸", Subtitle = "物品1~3格尺寸随机洗牌", ModeId = "RandomSize", PresetId = "PureOfficial", Order = 582 },
-            new NativePlaymodeOptionDescriptor { Id = "all_mini", Title = "全员迷你", Subtitle = "全物品迷你化高密度棋盘", ModeId = "AllMini", PresetId = "PureOfficial", Order = 583 },
-            new NativePlaymodeOptionDescriptor { Id = "multi_enchant", Title = "多重附魔", Subtitle = "同种去重无上限附魔共存", ModeId = "MultiEnchant", PresetId = "PureOfficial", Order = 584 },
-            new NativePlaymodeOptionDescriptor { Id = "boss_rush", Title = "Boss 车轮战", Subtitle = "50波传奇连战", ModeId = "BossRush", PresetId = "PureOfficial", Order = 60 },
-            new NativePlaymodeOptionDescriptor { Id = "sandbox", Title = "沙盒实验室", Subtitle = "无限刷新自由测", ModeId = "SandboxLab", PresetId = "PureOfficial", Order = 70 },
+            new NativePlaymodeOptionDescriptor { Id = "classic", Title = "标准经典", Subtitle = "1:1 原版平衡", ModeId = "Standard", PresetId = "PureOfficial", Order = 10 },
+            new NativePlaymodeOptionDescriptor { Id = "hextech_augments", Title = "海克斯强化", Subtitle = "三选一银金棱彩强化", ModeId = "HextechAugments", PresetId = "PureOfficial", Order = 20 },
+            new NativePlaymodeOptionDescriptor { Id = "cross_hero", Title = "跨职业大乱斗", Subtitle = "全英雄跨界混池", ModeId = "CrossHeroMayhem", PresetId = "PureOfficial", Order = 30 },
+            new NativePlaymodeOptionDescriptor { Id = "boss_rush", Title = "Boss车轮战", Subtitle = "传奇连战挑战", ModeId = "BossRush", PresetId = "PureOfficial", Order = 40 },
+            new NativePlaymodeOptionDescriptor { Id = "sandbox", Title = "沙盒实验室", Subtitle = "无限刷新自由发卡测试", ModeId = "SandboxLab", PresetId = "PureOfficial", Order = 50 },
         };
 
         foreach (var opt in builtInModes)
@@ -245,69 +242,57 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             RegisterPlaymodeOption(captured);
         }
 
-        // 全局左侧导航抽屉 3 大原生入口（哨兵 SceneID 9001..9003）
+        // 全局左侧导航抽屉精简为 2 大入口（设置已归入原版 ESC→设置→大盗扎，不再重复挂载「体验与性能」）
         RegisterNavDrawerEntry(new NativeNavEntryDescriptor
         {
             Id = "nav.workshop",
-            Title = "自建工坊 & Mod 中心",
-            Tooltip = "配置玩法规则、管理 Mod 与自定义卡牌、启用沙盒控制台",
+            Title = "模式与 Mod (F8)",
+            Tooltip = "切换核心模式/无尽/词条、沙盒发卡与单局 Mod 管理",
             SentinelSceneId = SentinelSceneWorkshop,
             Order = 10,
-            OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop),
+            OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Normal),
         });
 
         RegisterNavDrawerEntry(new NativeNavEntryDescriptor
         {
             Id = "nav.social",
-            Title = "多人社交与观战",
-            Tooltip = "公开/密码房浏览、房间聊天、系统播报、实时观战、历史回放与排行榜",
+            Title = "社交与排行",
+            Tooltip = "世界聊天、联机公开/密码房、实时观战与模式排行榜",
             SentinelSceneId = SentinelSceneSocial,
             Order = 20,
             OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social),
         });
 
-        RegisterNavDrawerEntry(new NativeNavEntryDescriptor
-        {
-            Id = "nav.perf",
-            Title = "体验与性能",
-            Tooltip = "智能加速、8 项视听减负开关、局内军师 HUD 设置与实时性能遥测诊断",
-            SentinelSceneId = SentinelScenePerf,
-            Order = 30,
-            OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance),
-        });
-
-        // 局内 ESC 菜单 3 大紧凑快捷入口（收拢在鎏金框底部的单行三列暗金快捷栏内，绝不撑爆原版外框）
+        // 局内 ESC 菜单精简为 2 枚紧凑暗金按钮（无冗余性能入口、严禁多余认输按钮）
         RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
         {
-            Id = "esc.workshop",
-            Label = "工坊 · Mod",
+            Id = "esc.modes",
+            Label = "玩法 · 沙盒",
             Order = 10,
+            OnClick = () =>
+            {
+                var target = CustomGameplayUI.Instance?.IsCurrentRunSandboxMode() == true
+                    ? CustomGameplayUI.UiTab.Sandbox
+                    : CustomGameplayUI.UiTab.Normal;
+                OpenWorkspacePanelTab(target);
+            },
+        });
+
+        RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
+        {
+            Id = "esc.mod_social",
+            Label = "Mod · 社交",
+            Order = 20,
             OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop),
         });
 
-        RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
-        {
-            Id = "esc.social",
-            Label = "社交 · 观战",
-            Order = 20,
-            OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social),
-        });
-
-        RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
-        {
-            Id = "esc.perf",
-            Label = "体验 · 性能",
-            Order = 30,
-            OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance),
-        });
-
-        // 原生设置页直达入口（点击直达「体验与性能」卡片）
+        // 原版设置页回退描述符（ScrollSpyController.Awake 主路径已直接原生注入「大盗扎」页签；仅极端异常时回退使用）
         RegisterOptionsSection(new NativeOptionsSectionDescriptor
         {
-            Id = "opt.perf_modkit",
-            Title = "体验与性能",
+            Id = "opt.dadaozha",
+            Title = "大盗扎",
             Order = 10,
-            OnOpen = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance),
+            OnOpen = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Normal),
         });
     }
 
@@ -441,6 +426,10 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             {
                 CustomGameplayUI.Instance?.OpenPanelOnTab(CustomGameplayUI.UiTab.Social);
             }
+            else if (string.Equals(popupId, "sandbox", StringComparison.OrdinalIgnoreCase))
+            {
+                CustomGameplayUI.Instance?.OpenPanelOnTab(CustomGameplayUI.UiTab.Sandbox);
+            }
             else if (string.Equals(popupId, "performance", StringComparison.OrdinalIgnoreCase)
                   || string.Equals(popupId, "perf", StringComparison.OrdinalIgnoreCase))
             {
@@ -558,7 +547,26 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
                 label: "NativeUi.FightMenuDialog.UpdateButtonsState");
         }
 
-        // 锚点四：原生设置页 (OptionsDialogController.Awake)
+        // 锚点四：原生设置页 —— 主路径 Prefix 拦截 ScrollSpyController.Awake 无缝注入左侧「大盗扎」页签
+        var scrollSpyType = GameInspector.FindTypeSafe("TheBazaar.UI.Components.ScrollSpyController");
+        var scrollSpyEntryType = GameInspector.FindTypeSafe("TheBazaar.UI.Components.ScrollSpyEntry");
+        if (scrollSpyType != null && scrollSpyEntryType != null)
+        {
+            _scrollSpyEntriesField = AccessTools.Field(scrollSpyType, "_entries");
+            _scrollSpyScrollRectField = AccessTools.Field(scrollSpyType, "_scrollRect");
+            _scrollSpyNavGroupField = AccessTools.Field(scrollSpyType, "_navToggleGroup");
+            _scrollSpyEntryNavBtnField = AccessTools.Field(scrollSpyEntryType, "NavButtonRoot");
+            _scrollSpyEntrySectionField = AccessTools.Field(scrollSpyEntryType, "SectionRoot");
+            patcher.TryPatch(
+                scrollSpyType,
+                "Awake",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(NativeMenuEmbedModule), nameof(ScrollSpyControllerAwakePrefix)),
+                optional: true,
+                label: "NativeUi.ScrollSpyController.Awake");
+        }
+
+        // 锚点四回退路径：OptionsDialogController.Awake（仅在 ScrollSpyController 未注入成功时安全兜底）
         var optType = GameInspector.FindTypeSafe("OptionsDialogController");
         if (optType != null)
         {
@@ -702,8 +710,12 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
 
             float availW = (parent is RectTransform prt && prt.rect.width > 240f) ? prt.rect.width : 1920f;
             float availH = (parent is RectTransform prtH && prtH.rect.height > 240f) ? prtH.rect.height : 1080f;
-            float clampedBarW = Mathf.Clamp(availW - 48f, 720f, 980f);
-            float barH = Mathf.Clamp(availH * 0.162f, 158f, 178f);
+            float clampedBarW = Mathf.Clamp(availW - 48f, 680f, 880f);
+            var options = GetRegisteredPlaymodeOptions();
+            bool singleRow = options.Count <= 6;
+            float barH = singleRow
+                ? Mathf.Clamp(availH * 0.105f, 106f, 118f)
+                : Mathf.Clamp(availH * 0.162f, 158f, 178f);
             const float bottomMargin = 14f;
 
             var rt = barGo.GetComponent<RectTransform>();
@@ -764,15 +776,16 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             _lobbyModeHintText.alignment = TextAlignmentOptions.MidlineLeft;
             _lobbyModeHintText.raycastTarget = false;
 
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "工坊 & Mod", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop), 114f);
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "社交 / 观战", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social), 114f);
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "体验与性能", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Performance), 114f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "更多模式 (F8)", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Normal), 118f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "Mod", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop), 74f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "社交", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social), 74f);
 
-            // 10 大模式 2×5 舒展双行原生按钮排布（含海克斯强化，高对比度 + 大字号 + 充足点击热区）
+            // 5 核心主模式单行舒展排布（第三方 Mod 若额外注册 >6 个则自动回退双行，告别 13 枚按钮轰炸）
             _lobbyModeChips.Clear();
-            var options = GetRegisteredPlaymodeOptions();
-            int firstRowCount = Math.Max(1, (options.Count + 1) / 2);
-            float chipRowH = Mathf.Clamp((barH - 20f - 34f - 16f) * 0.5f, 44f, 54f);
+            int firstRowCount = singleRow ? options.Count : Math.Max(1, (options.Count + 1) / 2);
+            float chipRowH = singleRow
+                ? Mathf.Clamp(barH - 20f - 34f - 8f, 44f, 54f)
+                : Mathf.Clamp((barH - 20f - 34f - 16f) * 0.5f, 44f, 54f);
 
             HorizontalLayoutGroup CreateChipRow(string rowName)
             {
@@ -1542,13 +1555,52 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         mem.LastFittedContainerHeight = availH;
     }
 
-    // ── 锚点四实现：原生设置页（OptionsDialogController）分栏入口注入 ─────────
+    // ── 锚点四实现：原生设置页（ScrollSpyController.Awake 无缝注入 + OptionsDialogController 安全回退）──
+
+    [HarmonyPriority(Priority.High)]
+    private static void ScrollSpyControllerAwakePrefix(Component __instance)
+    {
+        if (__instance == null || Instance == null) return;
+        try
+        {
+            NativeOptionsDadaozhaSection.TryInjectIntoScrollSpy(
+                __instance,
+                _scrollSpyEntriesField,
+                _scrollSpyEntryNavBtnField,
+                _scrollSpyEntrySectionField,
+                Instance.TrackClonedButton);
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[NativeMenuEmbed] ScrollSpyController.Awake 注入异常（将安全回退原版设置）: " + ex.Message);
+        }
+    }
+
+    private static bool HasNativeDadaozhaOptionsSection(Component optionsDialog)
+    {
+        if (optionsDialog == null) return false;
+        var allTransforms = optionsDialog.GetComponentsInChildren<Transform>(includeInactive: true);
+        for (int i = 0; i < allTransforms.Length; i++)
+        {
+            if (allTransforms[i] != null && string.Equals(allTransforms[i].name, NativeOptionsDadaozhaSection.NavButtonGoName, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     private static void OptionsDialogAwakePostfix(Component __instance)
     {
         if (__instance == null || Instance == null) return;
         try
         {
+            // 若 ScrollSpyController.Awake 主路径已原生注入「大盗扎」左侧页签，绝不重复追加旧跳转按钮
+            if (HasNativeDadaozhaOptionsSection(__instance))
+            {
+                return;
+            }
+
             List<NativeOptionsSectionDescriptor> sectionsSnapshot;
             lock (Instance._sync)
             {

@@ -2344,12 +2344,61 @@ internal static partial class CompatAuditPatch
         }
     }
 
+    private static void PatchCardTooltipCooldownGuard(SafeHarmonyPatcher patcher)
+    {
+        try
+        {
+            var ccType = typeof(CardController);
+            var updateCdMethod = AccessTools.Method(ccType, "UpdateTooltipCooldown", Type.EmptyTypes);
+            if (updateCdMethod != null)
+            {
+                patcher.TryPatchMethod(
+                    updateCdMethod,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(CardControllerUpdateTooltipCooldownPrefix)),
+                    optional: true,
+                    label: "Compat.GameSim.CardController.UpdateTooltipCooldown");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.CardTooltipCooldownGuard: " + ex.Message);
+        }
+    }
+
+    internal static bool ShouldAllowTooltipCooldownUpdate(IDictionary<ECardAttributeType, int> attributes)
+    {
+        if (attributes == null) return false;
+        return attributes.ContainsKey(ECardAttributeType.Cooldown)
+            && attributes.ContainsKey(ECardAttributeType.CooldownMax);
+    }
+
+    private static bool CardControllerUpdateTooltipCooldownPrefix(CardController __instance)
+    {
+        try
+        {
+            var cardData = __instance != null ? __instance.CardData : null;
+            var attrs = cardData != null ? cardData.Attributes : null;
+            if (!ShouldAllowTooltipCooldownUpdate(attrs))
+            {
+                Interlocked.Increment(ref _tooltipCooldownKeyGuardedCount);
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _tooltipCooldownKeyGuardedCount);
+            DiagLog.SwallowOnce("CompatAuditPatch.CardControllerUpdateTooltipCooldownPrefix", ex);
+            return false;
+        }
+        return true;
+    }
+
     private static void SkillPresentationInitializePrefix(object __instance, IList skills)
     {
         try
         {
             if (skills == null) return;
-            if (skills.Count > 1)
+            if (skills.Count > 0)
             {
                 var seen = new HashSet<Guid>();
                 for (int i = 0; i < skills.Count;)
@@ -2357,6 +2406,12 @@ internal static partial class CompatAuditPatch
                     var sk = skills[i];
                     if (sk == null)
                     {
+                        skills.RemoveAt(i);
+                        continue;
+                    }
+                    if (GameInspector.GetMember(sk, "Template") == null)
+                    {
+                        BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch[Wave4]: SkillPresentationManager.Initialize 剔除 Template 为空的脏技能条目，防止初始化 NRE");
                         skills.RemoveAt(i);
                         continue;
                     }
@@ -2665,6 +2720,7 @@ internal static partial class CompatAuditPatch
             {
                 patcher.TryPatchMethod(initMethod,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(ResumeVisualInitPrefix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(ResumeVisualInitPostfix)),
                     finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(ResumeVisualInitFinalizer)),
                     optional: true,
                     label: "Compat.GameSim.ResumeVisualController.Init");
@@ -2711,16 +2767,21 @@ internal static partial class CompatAuditPatch
             var runCfgCacheType = AccessTools.TypeByName("TheBazaar.RunConfigurationCache");
             if (runCfgCacheType != null)
             {
-                foreach (var rcMethodName in new[] { "Update", "UpdateFromHttpClient" })
+                var rcUpdateM = AccessTools.Method(runCfgCacheType, "Update");
+                if (rcUpdateM != null && !rcUpdateM.IsAbstract)
                 {
-                    var rcM = AccessTools.Method(runCfgCacheType, rcMethodName);
-                    if (rcM != null && !rcM.IsAbstract)
-                    {
-                        patcher.TryPatchMethod(rcM,
-                            postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(OnRunConfigCacheUpdatedPostfix)),
-                            optional: true,
-                            label: $"Compat.GameSim.RunConfigurationCache.{rcMethodName}");
-                    }
+                    patcher.TryPatchMethod(rcUpdateM,
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(OnRunConfigCacheUpdatedPostfix)),
+                        optional: true,
+                        label: "Compat.GameSim.RunConfigurationCache.Update");
+                }
+                var rcHttpM = AccessTools.Method(runCfgCacheType, "UpdateFromHttpClient");
+                if (rcHttpM != null && !rcHttpM.IsAbstract)
+                {
+                    patcher.TryPatchMethod(rcHttpM,
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(OnRunConfigUpdateFromHttpClientPostfix)),
+                        optional: true,
+                        label: "Compat.GameSim.RunConfigurationCache.UpdateFromHttpClient");
                 }
             }
 
@@ -2803,6 +2864,7 @@ internal static partial class CompatAuditPatch
                     vInit?.Invoke(victoryBar, new object[] { 10u, victories });
                     victoryBar.gameObject.SetActive(true);
                 }
+                SyncResumeWinLossPlaceholderTexts(__instance, runCfgVal);
                 return false;
             }
         }
@@ -2811,6 +2873,73 @@ internal static partial class CompatAuditPatch
             BazaarLauncherPlugin.Log?.LogWarning("ResumeVisualInitPrefix: " + ex.Message);
         }
         return true;
+    }
+
+    /// <summary>
+    /// #2649：主菜单「继续」上方预制体自带默认 "0-0" 胜负占位文本，但原版 ResumeVisualController.Init 仅刷新了 10 格胜场条；
+    /// 此处同步把 "0-0"（或任意 "{胜}-{负}" 占位文本）刷新为 RunConfig 权威 "{NumberOfVictories}-{NumberOfDefeats}"。
+    /// </summary>
+    private static void ResumeVisualInitPostfix(object __instance)
+    {
+        try
+        {
+            if (__instance == null || !GameInspector.ReadHasActiveRunFlag()) return;
+            var cfgType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
+            var runCfg = cfgType?.GetField("RunConfig", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+            var runCfgVal = runCfg?.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfg);
+            if (runCfgVal == null) return;
+            SyncResumeWinLossPlaceholderTexts(__instance, runCfgVal);
+        }
+        catch (Exception diagEx)
+        {
+            global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch.ResumeVisualInitPostfix", diagEx);
+        }
+    }
+
+    private static void SyncResumeWinLossPlaceholderTexts(object resumeCtrl, object runCfgVal)
+    {
+        if (resumeCtrl is not Component comp || comp == null || runCfgVal == null) return;
+        try
+        {
+            const BindingFlags pubInst = BindingFlags.Public | BindingFlags.Instance;
+            var vt = runCfgVal.GetType();
+            object vicObj = vt.GetField("NumberOfVictories", pubInst)?.GetValue(runCfgVal)
+                         ?? vt.GetProperty("NumberOfVictories", pubInst)?.GetValue(runCfgVal);
+            object defObj = vt.GetField("NumberOfDefeats", pubInst)?.GetValue(runCfgVal)
+                         ?? vt.GetProperty("NumberOfDefeats", pubInst)?.GetValue(runCfgVal);
+            int victories = vicObj != null ? Math.Max(0, Convert.ToInt32(vicObj)) : 0;
+            int defeats = defObj != null ? Math.Max(0, Convert.ToInt32(defObj)) : 0;
+            string formatted = $"{victories}-{defeats}";
+
+            var texts = comp.GetComponentsInChildren<TMPro.TMP_Text>(includeInactive: true);
+            if (texts == null || texts.Length == 0) return;
+            for (int i = 0; i < texts.Length; i++)
+            {
+                var txt = texts[i];
+                if (txt == null) continue;
+                string cur = (txt.text ?? string.Empty).Trim();
+                if (IsWinLossDashText(cur))
+                {
+                    if (!string.Equals(cur, formatted, StringComparison.Ordinal))
+                    {
+                        txt.text = formatted;
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static bool IsWinLossDashText(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        int dash = raw.IndexOf('-');
+        if (dash <= 0 || dash >= raw.Length - 1) return false;
+        if (raw.IndexOf('-', dash + 1) >= 0) return false;
+        string left = raw.Substring(0, dash).Trim();
+        string right = raw.Substring(dash + 1).Trim();
+        return left.Length > 0 && left.Length <= 3 && right.Length > 0 && right.Length <= 3
+            && int.TryParse(left, out _) && int.TryParse(right, out _);
     }
 
     /// <summary>
@@ -2903,6 +3032,61 @@ internal static partial class CompatAuditPatch
             RefreshActiveMainMenuUiFromData();
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch.GameSim:L1378", diagEx); }
+    }
+
+    /// <summary>
+    /// #2649：原版 RunConfigurationCache.UpdateFromHttpClient(ActiveRunSummaryDto) 仅写回 Prestige 与 Defeats，
+    /// 遗漏了 activeRun.Victories → Value.NumberOfVictories（导致主菜单通过 /runs/active/summary 刷新时胜场停留 0）；
+    /// 此处将 Victories 补齐写回结构体 Value 后再统一刷新主菜单恢复视图。
+    /// </summary>
+    private static void OnRunConfigUpdateFromHttpClientPostfix(object __instance, object activeRun)
+    {
+        try
+        {
+            if (__instance != null && activeRun != null)
+            {
+                const BindingFlags pubInst = BindingFlags.Public | BindingFlags.Instance;
+                var dtoType = activeRun.GetType();
+                object vicObj = dtoType.GetProperty("Victories", pubInst)?.GetValue(activeRun);
+                object defObj = dtoType.GetProperty("Defeats", pubInst)?.GetValue(activeRun);
+                var valProp = __instance.GetType().GetProperty("Value", pubInst);
+                object boxed = valProp?.GetValue(__instance);
+                if (boxed != null && valProp.CanWrite)
+                {
+                    var vt = boxed.GetType();
+                    bool changed = false;
+                    if (vicObj != null)
+                    {
+                        var vicField = vt.GetField("NumberOfVictories", pubInst);
+                        int nextVic = Math.Max(0, Convert.ToInt32(vicObj));
+                        if (vicField != null && (!Equals(vicField.GetValue(boxed), nextVic)))
+                        {
+                            vicField.SetValue(boxed, nextVic);
+                            changed = true;
+                        }
+                    }
+                    if (defObj != null)
+                    {
+                        var defField = vt.GetField("NumberOfDefeats", pubInst);
+                        int nextDef = Math.Max(0, Convert.ToInt32(defObj));
+                        if (defField != null && (!Equals(defField.GetValue(boxed), nextDef)))
+                        {
+                            defField.SetValue(boxed, nextDef);
+                            changed = true;
+                        }
+                    }
+                    if (changed)
+                    {
+                        valProp.SetValue(__instance, boxed);
+                    }
+                }
+            }
+            RefreshActiveMainMenuUiFromData();
+        }
+        catch (Exception diagEx)
+        {
+            global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch.OnRunConfigUpdateFromHttpClientPostfix", diagEx);
+        }
     }
 
     /// <summary>

@@ -69,8 +69,9 @@ public static class WireProtocolReconciler
             outcome.Events.Add(new GameSimEventRunRerollCostChanged(wireAfter.RerollCost.Value));
         }
 
-        // W5a: 非遭遇态（Choice / LevelUp）上半区净空不变量
+        // W5a/b/c: 非遭遇态上半区净空 + 货架/玩家物品归属槽位纯净不变量
         EnforceNonEncounterUpperAreaPurity(run, outcome);
+        EnforceSelectionAndOwnedPlacementPurity(run, outcome, wireFixups: null);
 
         // W7: 货架候选卡局外光环与自身派生面板属性（B030）出口幂等同步屏障
         if (reconcileShelfAuras != null && run.SelectionSet.Count > 0)
@@ -163,21 +164,24 @@ public static class WireProtocolReconciler
             (wireFixups ??= new List<string>()).Add("WIRE_W4_SOCKETS_UNLOCKED_FILL");
         }
 
-        // ── W5：非遭遇态（Choice / LevelUp）上半区净空 + 原版 CleanupVisibleCardsMissingFromEntities 盲区补盲 ──
+        // ── W5：上下半区纯净对账 + 原版 CleanupVisibleCardsMissingFromEntities / 安卓缺方法盲区补盲 + 玩家物品槽位硬不变量 ──
         if (!runEnded)
         {
             EnforceNonEncounterUpperAreaPurity(run, outcome);
+            if (!isTerminalOrCombat)
+            {
+                EnforceSelectionAndOwnedPlacementPurity(run, outcome, wireFixups ??= new List<string>());
+            }
 
-            // 闭合原版 GameSimHandler.cs:36 盲区：
-            // 原版仅在 !events.Any(CardTransformed) && events.Any(CardSpawned || CardTransformReverted || StateTransitioned || BoardOverridden)
-            // 时才执行 MarkStaleVisibleCardsForRemoval()。若同态换货架仅发 CardDealt 或同帧混有 CardTransformed，
-            // 且旧无主货架卡已从 run.Cards 移除但漏发 CardDisposed，此处自动补齐 GameSimEventCardDisposed(id, Cleared)，彻底杜绝货架幽灵残卡！
+            // 闭合原版 GameSimHandler.cs:36 与安卓 1.0.13269-prod 缺失 MarkStaleVisibleCardsForRemoval 的双重盲区：
+            // 即使本帧包含 StateTransitioned / CardSpawned / BoardOverridden，只要旧无主货架卡已从 run.Cards 移除且本包未携带对应删除事件，
+            // 客户端 Data.Entities 仍会保留该实体并在下次 CardDealt 被 BoardManager.GetExistingCards() 吸进上方选项架（如糖果机多出一张历史物品卡）！
+            // 因此无条件为所有漏发清除事件的已移除旧无主卡补发 GameSimEventCardDisposed(id, Cleared)，彻底杜绝双端货架幽灵残卡！
             if (!isTerminalOrCombat
                 && outcome.Combat == null
                 && !outcome.ForceStateSync
                 && !outcome.AppendStateSyncAtTail
-                && before.PreUnownedCardIds is { Count: > 0 }
-                && !DoesFrameTriggerVanillaStaleCardCleanup(tailEvs))
+                && before.PreUnownedCardIds is { Count: > 0 })
             {
                 int disposedCount = 0;
                 foreach (string oldId in before.PreUnownedCardIds)
@@ -290,6 +294,156 @@ public static class WireProtocolReconciler
             {
                 tailEvs.Add(new GameSimEventCardDisposed(orphanId, ECardDisposalReason.Cleared));
             }
+        }
+    }
+
+    /// <summary>
+    /// W5b/W5c 统一出口纯净守卫（根治背包物品变成上方选项 / 货架混入孤儿卡）：
+    /// 1. W5b：清洗 SelectionSet 中任何已归属玩家（Owner != null）、重复、缺失或误等于 ActiveEncounterCardInstanceId 的脏 ID，
+    ///    并回收 Encounter / Loot / Pedestal 状态下既不在 SelectionSet 又非顶栏 ActiveEncounterCard 的孤儿无主卡；
+    /// 2. W5c：校验所有 Owner == Player 的 Item 均拥有合法非空 Section（Hand/Stash）与 Socket（0..9），
+    ///    一旦发现失去槽位/分区的幽灵物品（在原版 DTOUtils.GetSection 与 BoardManager.SpawnCards 中会跌入 Opponent 上方货架并标买价），
+    ///    自动按 HandGrid/StashGrid 真值修复并触发尾部 GameStateSync 强对齐。
+    /// </summary>
+    private static void EnforceSelectionAndOwnedPlacementPurity(
+        RunState run,
+        RunEngine.Outcome outcome,
+        List<string>? wireFixups)
+    {
+        var tailEvs = outcome.SecondaryGameSimEvents ?? outcome.Events;
+
+        // 1. W5b：SelectionSet 纯净校验（严禁已归属玩家或悬空/顶栏卡混入 SelectionSet）
+        if (run.SelectionSet.Count > 0)
+        {
+            var seenSel = new HashSet<string>(StringComparer.Ordinal);
+            var cleanSel = new List<string>(run.SelectionSet.Count);
+            bool dirtySel = false;
+            foreach (string selId in run.SelectionSet)
+            {
+                if (string.IsNullOrWhiteSpace(selId)
+                    || string.Equals(selId, run.ActiveEncounterCardInstanceId, StringComparison.Ordinal)
+                    || !run.Cards.TryGetValue(selId, out var cand)
+                    || cand.Owner != null
+                    || !seenSel.Add(selId))
+                {
+                    dirtySel = true;
+                    continue;
+                }
+                cleanSel.Add(selId);
+            }
+            if (dirtySel)
+            {
+                run.SelectionSet.Clear();
+                run.SelectionSet.AddRange(cleanSel);
+                wireFixups?.Add("WIRE_W5B_SELECTION_PURITY");
+            }
+        }
+
+        // 2. W5b：Encounter / Loot / Pedestal 状态下清理既不在 SelectionSet 又非顶栏活跃遭遇卡的孤儿无主卡
+        if (run.State is ERunState.Encounter or ERunState.Loot or ERunState.Pedestal)
+        {
+            var activeSel = new HashSet<string>(run.SelectionSet, StringComparer.Ordinal);
+            List<string>? orphanUnowned = null;
+            foreach (var kv in run.Cards)
+            {
+                if (kv.Value.Owner != null) continue;
+                if (string.Equals(kv.Key, run.ActiveEncounterCardInstanceId, StringComparison.Ordinal)) continue;
+                if (activeSel.Contains(kv.Key)) continue;
+                orphanUnowned ??= new List<string>(2);
+                orphanUnowned.Add(kv.Key);
+            }
+            if (orphanUnowned != null)
+            {
+                foreach (string oid in orphanUnowned)
+                {
+                    run.Cards.Remove(oid);
+                    if (!OutcomeCoversRemovedUnownedCard(outcome, oid))
+                        tailEvs.Add(new GameSimEventCardDisposed(oid, ECardDisposalReason.Cleared));
+                }
+                wireFixups?.Add($"WIRE_W5B_ORPHAN_UNOWNED_{orphanUnowned.Count}");
+            }
+        }
+
+        // 3. W5c：玩家已拥有物品必须具备合法非空 Section 与 Socket，严禁 Socket==null / Section==null 下发至客户端跌入上方货架
+        bool repairedPlacement = false;
+        List<RunState.CardEntry>? unplaceableItems = null;
+        foreach (var entry in run.Cards.Values)
+        {
+            if (entry.Owner != ECombatantId.Player || entry.Type != ECardType.Item)
+                continue;
+            bool validSection = entry.Section is EInventorySection.Hand or EInventorySection.Stash;
+            bool validSocket = entry.Socket.HasValue && (int)entry.Socket.Value is >= 0 and <= 9;
+            if (validSection && validSocket)
+                continue;
+
+            var core = entry.CoreCard;
+            if (core != null && run.HandGrid.Cards.Contains(core) && core.StartSlot is >= 0 and <= 9)
+            {
+                entry.Section = EInventorySection.Hand;
+                entry.Socket = (EContainerSocketId)core.StartSlot;
+                outcome.DirtyCardIds.Add(entry.InstanceId);
+                repairedPlacement = true;
+                continue;
+            }
+            if (core != null && run.StashGrid.Cards.Contains(core) && core.StartSlot is >= 0 and <= 9)
+            {
+                entry.Section = EInventorySection.Stash;
+                entry.Socket = (EContainerSocketId)core.StartSlot;
+                outcome.DirtyCardIds.Add(entry.InstanceId);
+                repairedPlacement = true;
+                continue;
+            }
+
+            if (core != null)
+            {
+                run.HandGrid.UnlockedMask = run.UnlockedSlots;
+                run.StashGrid.UnlockedMask = 1023;
+                EInventorySection pref = entry.Section == EInventorySection.Stash ? EInventorySection.Stash : EInventorySection.Hand;
+                var primary = pref == EInventorySection.Stash ? run.StashGrid : run.HandGrid;
+                var fallback = pref == EInventorySection.Stash ? run.HandGrid : run.StashGrid;
+                if (primary.TryAddAuto(core) && core.StartSlot is >= 0 and <= 9)
+                {
+                    entry.Section = pref;
+                    entry.Socket = (EContainerSocketId)core.StartSlot;
+                    outcome.DirtyCardIds.Add(entry.InstanceId);
+                    repairedPlacement = true;
+                    continue;
+                }
+                if (fallback.TryAddAuto(core) && core.StartSlot is >= 0 and <= 9)
+                {
+                    entry.Section = pref == EInventorySection.Stash ? EInventorySection.Hand : EInventorySection.Stash;
+                    entry.Socket = (EContainerSocketId)core.StartSlot;
+                    outcome.DirtyCardIds.Add(entry.InstanceId);
+                    repairedPlacement = true;
+                    continue;
+                }
+            }
+
+            unplaceableItems ??= new List<RunState.CardEntry>(1);
+            unplaceableItems.Add(entry);
+        }
+
+        if (unplaceableItems != null)
+        {
+            foreach (var ghost in unplaceableItems)
+            {
+                if (ghost.CoreCard != null)
+                {
+                    run.HandGrid.Remove(ghost.CoreCard);
+                    run.StashGrid.Remove(ghost.CoreCard);
+                }
+                run.Cards.Remove(ghost.InstanceId);
+                outcome.DirtyCardIds.Remove(ghost.InstanceId);
+                if (!OutcomeCoversRemovedUnownedCard(outcome, ghost.InstanceId))
+                    tailEvs.Add(new GameSimEventCardDisposed(ghost.InstanceId, ECardDisposalReason.Cleared));
+            }
+            repairedPlacement = true;
+            wireFixups?.Add($"WIRE_W5C_EVICT_UNPLACED_{unplaceableItems.Count}");
+        }
+        if (repairedPlacement)
+        {
+            outcome.AppendStateSyncAtTail = true;
+            wireFixups?.Add("WIRE_W5C_OWNED_PLACEMENT_REPAIR");
         }
     }
 

@@ -149,6 +149,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     private readonly List<IDisposable> _overlayHandles = new();
 
     private string _overlayRevision = "builtin";
+    private string _lastReloadReason = string.Empty;
     private int _overlayTotalEntries;
 
     // 反射缓存 + 编译委托：读取 PlayerPreferences.Data.LanguageCode 与 CardTooltipData 热路径属性
@@ -210,6 +211,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     internal bool HasAnyCustomCardIdentityOverrides => _hasAnyInstanceIdOverrides || _hasAnyCustomCardIdOverrides;
     internal bool HasAnyCounterDisplays => _hasAnyCounterDisplays;
     internal string OverlayRevision => _overlayRevision;
+    internal string LastReloadReason => _lastReloadReason;
     internal int OverlayEntryCount => _overlayTotalEntries;
 
     public void OnLoad(IModContext context)
@@ -1032,11 +1034,54 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         return result;
     }
 
+    private static readonly HashSet<string> TransientReloadReasons = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "return-main-menu",
+        "clear-replay-bindings",
+        "external-reload",
+        "module-toggle",
+        "server-overlay-cleared",
+    };
+
+    /// <summary>
+    /// 区分真正的词典版本号（如 "2026.12.13-01"）与瞬时刷新原因（如 "return-main-menu"），
+    /// 防止回主菜单/切换模块时把诊断日志里的 OverlayRevision 覆写成原因字符串。
+    /// </summary>
+    internal static bool ShouldUpdateOverlayRevision(string currentRevision, string incomingRevision)
+    {
+        if (string.IsNullOrWhiteSpace(incomingRevision))
+        {
+            return false;
+        }
+        string trimmed = incomingRevision.Trim();
+        if (TransientReloadReasons.Contains(trimmed)
+            || trimmed.StartsWith("active-bindings", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("sync-", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("mod-sync", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("locale-", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            if (char.IsDigit(trimmed[i]))
+            {
+                return true;
+            }
+        }
+        return string.IsNullOrWhiteSpace(currentRevision)
+            || string.Equals(currentRevision, "builtin", StringComparison.OrdinalIgnoreCase);
+    }
+
     public void NotifyLocaleReloaded(string overlayRevision = "")
     {
         if (!string.IsNullOrWhiteSpace(overlayRevision))
         {
-            _overlayRevision = overlayRevision;
+            _lastReloadReason = overlayRevision;
+            if (ShouldUpdateOverlayRevision(_overlayRevision, overlayRevision))
+            {
+                _overlayRevision = overlayRevision;
+            }
         }
         RefreshCachedLocale();
         ClearResolveMemo();
@@ -1289,13 +1334,15 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     private static void InstallLocalizationPatches(SafeHarmonyPatcher patcher)
     {
         // 1. 底层核心单点拦截：LocalizationService.TryGetText(string hash, string text, out string translation)
-        // 声明 Priority.High 确保自定义中文/Mod 词典优先于底层 L10n 缓存补丁生效，绝不被绕过
+        // Prefix Priority.High 优先命中自定义/外挂词典；Postfix Priority.Low 仅在双库均未命中（__result == false）时执行零开销漂移自愈
         patcher.TryPatch(
             "TheBazaar.Localization.LocalizationService",
             "TryGetText",
             new[] { typeof(string), typeof(string), typeof(string).MakeByRefType() },
             prefix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(LocalizationServiceTryGetTextPrefix)),
+            postfix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(LocalizationServiceTryGetTextPostfix)),
             prefixPriority: Priority.High,
+            postfixPriority: Priority.Low,
             optional: true,
             label: "L10n.LocalizationService.TryGetText(hash,text,out)");
 
@@ -1522,6 +1569,545 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             LogL10nHookErrorThrottled(nameof(LocalizationServiceTryGetTextPrefix), ex);
         }
         return true;
+    }
+
+    private static void LocalizationServiceTryGetTextPostfix(string hash, string text, ref string translation, ref bool __result)
+    {
+        // 极速早退：99.9% 精确命中场景零分配、零反射、单分支返回
+        if (__result || string.IsNullOrEmpty(text)) return;
+        try
+        {
+            var inst = Instance;
+            if (inst == null) return;
+
+            string locale = inst.CurrentLocale;
+            if (!IsChineseLocale(locale)) return;
+
+            if (inst.TryResolveMissFallback(locale, hash, text, out string recovered))
+            {
+                translation = recovered;
+                __result = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogL10nHookErrorThrottled(nameof(LocalizationServiceTryGetTextPostfix), ex);
+        }
+    }
+
+    // ── B034 跨版本措辞/占位符编号漂移自愈与结构化组合兜底引擎 ───────────────
+
+    private const string MissFallbackMemoContext = "__miss_fallback__";
+    private static readonly Regex DriftPlaceholderRegex = new(@"\{[^{}]+\}", RegexOptions.Compiled);
+    private static readonly Regex DriftAbilityStemRegex = new(@"^\{(ability|aura)\.([a-z0-9]+)(\.[a-z]+)?\}$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex PackageTitleRegex = new(@"^([A-Za-z][A-Za-z -]{1,30}) Package$", RegexOptions.Compiled);
+    private static readonly Regex PackageDescRegex = new(@"^Get an? (?:(Bronze|Silver|Gold|Diamond)-tier )?([A-Za-z][A-Za-z -]{1,30}?)( item)? and a (related|matching) skill\.?$", RegexOptions.Compiled);
+    private static readonly Regex TieredItemDescRegex = new(@"^Get an? (Bronze|Silver|Gold|Diamond)-tier ([A-Za-z][A-Za-z -]{1,30}?)( item)?( from any Hero)?\.?$", RegexOptions.Compiled);
+    private static readonly Regex DestroyActionRegex = new(@"^When this is [Dd]estroyed,\s*(Burn|Poison|Shield|Heal|Regen)\s+(\{[^{}]+\}|\d+)(\.?)$", RegexOptions.Compiled);
+    private static readonly Regex DestroyDamageRegex = new(@"^When this is [Dd]estroyed,\s*deal\s+(\{[^{}]+\}|\d+)\s+[Dd]amage(\.?)$", RegexOptions.Compiled);
+
+    private static readonly string[] DriftValuePlaceholders =
+    {
+        "{ability.0}", "{ability.1}", "{ability.2}", "{ability.3}", "{ability.e1}",
+        "{aura.0}", "{aura.1}", "{aura.9}", "{aura.e1}", "{ability.4}", "{aura.2}", "{ability.e2}"
+    };
+
+    private static readonly string[] DriftTargetPlaceholders =
+    {
+        "{ability.0.targets}", "{ability.1.targets}", "{ability.2.targets}", "{ability.e1.targets}", "{ability.3.targets}"
+    };
+
+    private static readonly string[] DriftModPlaceholders =
+    {
+        "{ability.0.mod}", "{ability.1.mod}", "{aura.0.mod}", "{aura.1.mod}", "{aura.2.mod}", "{aura.e1.mod}", "{aura.e2.mod}"
+    };
+
+    private static readonly (string From, string To)[] EnemyAndTriggerSwaps =
+    {
+        ("an enemy", "your enemy"),
+        ("your enemy", "an enemy"),
+        ("the enemy", "your enemy"),
+        ("your enemy", "the enemy"),
+        ("an enemy", "the enemy"),
+        ("the enemy", "an enemy"),
+        ("an Enemy", "your enemy"),
+        ("an Enemy", "an enemy"),
+        ("the Enemy", "your enemy"),
+        ("When you become Enraged,", "When you Enrage,"),
+        ("When you Enrage,", "When you become Enraged,"),
+    };
+
+    private static readonly (string From, string To)[] CaseAndPluralSwaps =
+    {
+        ("Destroyed", "destroyed"),
+        ("destroyed", "Destroyed"),
+        ("Damage", "damage"),
+        ("damage", "Damage"),
+        (" seconds", " second(s)"),
+        (" second(s)", " seconds"),
+        (" second", " second(s)"),
+        (" items", " item(s)"),
+        (" item(s)", " items"),
+        (" Skills", " skills"),
+        (" skills", " Skills"),
+    };
+
+    private static readonly Dictionary<string, string> CanonicalArchetypeTagToZh = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Poison"] = "剧毒",
+        ["Burn"] = "灼烧",
+        ["Weapon"] = "武器",
+        ["Weapons"] = "武器",
+        ["Shield"] = "护盾",
+        ["Heal"] = "治疗",
+        ["Regen"] = "生命再生",
+        ["Freeze"] = "冻结",
+        ["Slow"] = "减速",
+        ["Haste"] = "加速",
+        ["Charge"] = "充能",
+        ["Crit"] = "暴击",
+        ["Crit Chance"] = "暴击率",
+        ["Damage"] = "伤害",
+        ["Health"] = "生命值",
+        ["Max Health"] = "最大生命值",
+        ["Ammo"] = "弹药",
+        ["Aquatic"] = "水系",
+        ["Apparel"] = "服饰",
+        ["Core"] = "核心",
+        ["Dinosaur"] = "恐龙",
+        ["Dragon"] = "巨龙",
+        ["Drone"] = "无人机",
+        ["Food"] = "食物",
+        ["Friend"] = "伙伴",
+        ["Instrument"] = "乐器",
+        ["Loot"] = "战利品",
+        ["Potion"] = "药水",
+        ["Property"] = "地产",
+        ["Ray"] = "射线",
+        ["Reagent"] = "原料",
+        ["Relic"] = "遗物",
+        ["Tech"] = "科技",
+        ["Tool"] = "工具",
+        ["Toy"] = "玩具",
+        ["Trap"] = "陷阱",
+        ["Vehicle"] = "载具",
+        ["Flying"] = "飞行",
+        ["Rage"] = "怒火",
+        ["Tempo"] = "节奏",
+        ["Lifesteal"] = "吸血",
+        ["Economy"] = "经济",
+        ["Economic"] = "经济",
+        ["Gold"] = "金币",
+        ["Income"] = "收入",
+        ["Value"] = "价值",
+        ["Cooldown"] = "冷却",
+        ["Heated"] = "高温",
+        ["Chilled"] = "霜冻",
+        ["Small"] = "小型",
+        ["Medium"] = "中型",
+        ["Large"] = "大型",
+        ["Enchanted"] = "附魔",
+        ["Random"] = "随机",
+        ["Starter"] = "初始",
+        ["Starting"] = "初始",
+        ["Skill"] = "技能",
+        ["Item"] = "物品",
+        ["Mystery"] = "神秘",
+        ["Bonus"] = "额外",
+        ["Care"] = "补给",
+        ["Utility"] = "实用",
+        ["Defense"] = "防御",
+        ["Offense"] = "进攻",
+        ["Speed"] = "速度",
+        ["Heal or Regen"] = "治疗或生命再生",
+        ["Heal and Regen"] = "治疗和生命再生",
+        ["Burn and Poison"] = "灼烧和剧毒",
+        ["Freeze and Slow"] = "冻结和减速",
+        ["Haste and Charge"] = "加速和充能",
+        ["Weapon and Damage"] = "武器和伤害",
+        ["Shield and Health"] = "护盾和生命值",
+    };
+
+    private static readonly Dictionary<string, string> CanonicalTierToZh = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Bronze"] = "青铜",
+        ["Silver"] = "白银",
+        ["Gold"] = "黄金",
+        ["Diamond"] = "钻石",
+        ["Legendary"] = "传奇",
+    };
+
+    private bool TryResolveMissFallback(string locale, string hash, string rawText, out string translated)
+    {
+        translated = null;
+        if (string.IsNullOrEmpty(rawText) || IsPureChineseWithoutPendingEnglish(rawText))
+        {
+            return false;
+        }
+
+        string loc = NormalizeLocale(locale);
+        string lookupText = (char.IsWhiteSpace(rawText[0]) || char.IsWhiteSpace(rawText[rawText.Length - 1]))
+            ? rawText.Trim()
+            : rawText;
+        if (string.IsNullOrEmpty(lookupText))
+        {
+            return false;
+        }
+
+        var memoKey = new ResolveMemoKey(loc, hash ?? string.Empty, MissFallbackMemoContext, lookupText);
+        var curMemo = _resolveMemo;
+        if (curMemo.TryGetValue(memoKey, out string memoVal))
+        {
+            if (ReferenceEquals(memoVal, NoMatchSentinel)) return false;
+            translated = memoVal;
+            return true;
+        }
+        var prevMemo = _resolveMemoPrev;
+        if (prevMemo != null && prevMemo.TryGetValue(memoKey, out string prevVal))
+        {
+            StoreResolveMemo(memoKey, prevVal);
+            if (ReferenceEquals(prevVal, NoMatchSentinel)) return false;
+            translated = prevVal;
+            return true;
+        }
+
+        LocaleSnapshot snap = null;
+        _snapshots?.TryGetValue(loc, out snap);
+
+        bool matched = TryResolveDriftedOrCompositionalFallback(
+            lookupText,
+            probe => LookupProbeInOverlayOrOfficial(snap, probe),
+            out string resolved);
+
+        StoreResolveMemo(memoKey, matched ? resolved : NoMatchSentinel);
+        if (matched)
+        {
+            translated = resolved;
+            return true;
+        }
+        return false;
+    }
+
+    private static string LookupProbeInOverlayOrOfficial(LocaleSnapshot snap, string probeEnglish)
+    {
+        if (string.IsNullOrEmpty(probeEnglish)) return null;
+
+        if (snap != null)
+        {
+            var hashArr = snap.HashLayers;
+            if (hashArr != null && hashArr.Length > 0)
+            {
+                string md5 = ComputeMd5HexUtf8(probeEnglish);
+                for (int i = 0; i < hashArr.Length; i++)
+                {
+                    if (hashArr[i].Map.TryGetValue(md5, out string hit) && !string.IsNullOrEmpty(hit))
+                    {
+                        return hit;
+                    }
+                }
+            }
+
+            var globalArr = snap.GlobalExactLayers;
+            for (int i = 0; i < globalArr.Length; i++)
+            {
+                if (globalArr[i].Map.TryGetValue(probeEnglish, out string hit) && !string.IsNullOrEmpty(hit))
+                {
+                    return hit;
+                }
+            }
+        }
+
+        if (VanillaRuntimeHotpathPatches.TryLookupOfficialTranslation(probeEnglish, out string officialZh)
+            && !string.IsNullOrEmpty(officialZh))
+        {
+            return officialZh;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 零 Unity 依赖纯算法入口（供运行时 Postfix 与单元测试共用）：
+    /// 1) 对措辞漂移（your/an/the enemy、Enrage/become Enraged、句号/大小写/单复数）做有界 O(1) 哈希探针；
+    /// 2) 对 1~2 占位符编号漂移（如 Fire Bomb 的 {ability.0} ↔ {ability.1}）复用官方译文并严格无损回填原占位符；
+    /// 3) 对新版升级组合包（&lt;Tag&gt; Package / Get a &lt;Tag&gt; item and a related skill）与摧毁触发句式做全标签校验组合兜底。
+    /// </summary>
+    internal static bool TryResolveDriftedOrCompositionalFallback(
+        string rawText,
+        Func<string, string> lookupByEnglish,
+        out string translated)
+    {
+        translated = null;
+        if (string.IsNullOrWhiteSpace(rawText)) return false;
+
+        string trimmed = rawText.Trim();
+        if (IsPureChineseWithoutPendingEnglish(trimmed)) return false;
+
+        if (lookupByEnglish != null)
+        {
+            var variants = BuildPhrasingDriftVariants(trimmed);
+            // 1. 直接措辞漂移探测（跳过索引 0，因原文已在精确路径查过）
+            for (int i = 1; i < variants.Count; i++)
+            {
+                string hit = lookupByEnglish(variants[i]);
+                if (!string.IsNullOrEmpty(hit))
+                {
+                    translated = hit;
+                    return true;
+                }
+            }
+
+            // 2. 占位符编号漂移探测（覆盖 1~2 占位符的官方技能/物品重做）
+            int maxVarForPh = Math.Min(variants.Count, 8);
+            for (int vi = 0; vi < maxVarForPh; vi++)
+            {
+                string v = variants[vi];
+                if (v.IndexOf('{') < 0) continue;
+                var matches = DriftPlaceholderRegex.Matches(v);
+                if (matches.Count == 1)
+                {
+                    var m0 = matches[0];
+                    string p0 = m0.Value;
+                    string[] family = GetPlaceholderFamily(p0);
+                    for (int fi = 0; fi < family.Length; fi++)
+                    {
+                        string cand = family[fi];
+                        if (string.Equals(cand, p0, StringComparison.Ordinal)) continue;
+                        string probe = v.Substring(0, m0.Index) + cand + v.Substring(m0.Index + m0.Length);
+                        string hit = lookupByEnglish(probe);
+                        if (!string.IsNullOrEmpty(hit)
+                            && hit.IndexOf(cand, StringComparison.Ordinal) >= 0
+                            && hit.IndexOf(p0, StringComparison.Ordinal) < 0)
+                        {
+                            translated = hit.Replace(cand, p0);
+                            return true;
+                        }
+                    }
+                }
+                else if (matches.Count == 2)
+                {
+                    var m0 = matches[0];
+                    var m1 = matches[1];
+                    string p0 = m0.Value;
+                    string p1 = m1.Value;
+                    if (string.Equals(p0, p1, StringComparison.Ordinal)) continue;
+
+                    // 2a. 成对同源编号平移（例如 {ability.0.targets} + {ability.0} ↔ {ability.e1.targets} + {ability.e1}）
+                    var s0 = DriftAbilityStemRegex.Match(p0);
+                    var s1 = DriftAbilityStemRegex.Match(p1);
+                    if (s0.Success && s1.Success
+                        && string.Equals(s0.Groups[1].Value, s1.Groups[1].Value, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(s0.Groups[2].Value, s1.Groups[2].Value, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string kind = s0.Groups[1].Value;
+                        string curStem = s0.Groups[2].Value;
+                        string suf0 = s0.Groups[3].Value;
+                        string suf1 = s1.Groups[3].Value;
+                        string[] stems = { "0", "1", "2", "3", "e1", "e2" };
+                        for (int si = 0; si < stems.Length; si++)
+                        {
+                            if (string.Equals(stems[si], curStem, StringComparison.OrdinalIgnoreCase)) continue;
+                            string c0 = "{" + kind + "." + stems[si] + suf0 + "}";
+                            string c1 = "{" + kind + "." + stems[si] + suf1 + "}";
+                            string probe = v.Substring(0, m0.Index) + c0
+                                + v.Substring(m0.Index + m0.Length, m1.Index - (m0.Index + m0.Length))
+                                + c1 + v.Substring(m1.Index + m1.Length);
+                            string hit = lookupByEnglish(probe);
+                            if (!string.IsNullOrEmpty(hit)
+                                && hit.IndexOf(c0, StringComparison.Ordinal) >= 0
+                                && hit.IndexOf(c1, StringComparison.Ordinal) >= 0
+                                && hit.IndexOf(p0, StringComparison.Ordinal) < 0
+                                && hit.IndexOf(p1, StringComparison.Ordinal) < 0)
+                            {
+                                translated = hit.Replace(c0, "\u0001").Replace(c1, "\u0002").Replace("\u0001", p0).Replace("\u0002", p1);
+                                return true;
+                            }
+                        }
+                    }
+
+                    // 2b. 单槽独立平移
+                    string[] fam0 = GetPlaceholderFamily(p0);
+                    int lim0 = Math.Min(fam0.Length, 6);
+                    for (int fi = 0; fi < lim0; fi++)
+                    {
+                        string cand = fam0[fi];
+                        if (string.Equals(cand, p0, StringComparison.Ordinal) || string.Equals(cand, p1, StringComparison.Ordinal)) continue;
+                        string probe = v.Substring(0, m0.Index) + cand + v.Substring(m0.Index + m0.Length);
+                        string hit = lookupByEnglish(probe);
+                        if (!string.IsNullOrEmpty(hit)
+                            && hit.IndexOf(cand, StringComparison.Ordinal) >= 0
+                            && hit.IndexOf(p0, StringComparison.Ordinal) < 0)
+                        {
+                            translated = hit.Replace(cand, p0);
+                            return true;
+                        }
+                    }
+
+                    string[] fam1 = GetPlaceholderFamily(p1);
+                    int lim1 = Math.Min(fam1.Length, 6);
+                    for (int fi = 0; fi < lim1; fi++)
+                    {
+                        string cand = fam1[fi];
+                        if (string.Equals(cand, p1, StringComparison.Ordinal) || string.Equals(cand, p0, StringComparison.Ordinal)) continue;
+                        string probe = v.Substring(0, m1.Index) + cand + v.Substring(m1.Index + m1.Length);
+                        string hit = lookupByEnglish(probe);
+                        if (!string.IsNullOrEmpty(hit)
+                            && hit.IndexOf(cand, StringComparison.Ordinal) >= 0
+                            && hit.IndexOf(p1, StringComparison.Ordinal) < 0)
+                        {
+                            translated = hit.Replace(cand, p1);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 结构化组合式兜底（严格白名单全词命中，绝不产出中英夹杂残句）
+        return TryResolveCompositionalCardOrLevelUpPattern(trimmed, out translated);
+    }
+
+    private static string[] GetPlaceholderFamily(string token)
+    {
+        if (string.IsNullOrEmpty(token)) return Array.Empty<string>();
+        if (token.EndsWith(".targets}", StringComparison.OrdinalIgnoreCase)) return DriftTargetPlaceholders;
+        if (token.EndsWith(".mod}", StringComparison.OrdinalIgnoreCase)) return DriftModPlaceholders;
+        if (token.StartsWith("{ability.", StringComparison.OrdinalIgnoreCase)
+            || token.StartsWith("{aura.", StringComparison.OrdinalIgnoreCase))
+        {
+            return DriftValuePlaceholders;
+        }
+        return Array.Empty<string>();
+    }
+
+    private static List<string> BuildPhrasingDriftVariants(string text)
+    {
+        const int maxVariants = 32;
+        var list = new List<string>(16) { text };
+        var seen = new HashSet<string>(StringComparer.Ordinal) { text };
+
+        void TryAdd(string candidate)
+        {
+            if (list.Count < maxVariants && !string.IsNullOrEmpty(candidate) && seen.Add(candidate))
+            {
+                list.Add(candidate);
+            }
+        }
+
+        // 句号增删
+        if (text.EndsWith(".", StringComparison.Ordinal)) TryAdd(text.Substring(0, text.Length - 1));
+        else TryAdd(text + ".");
+
+        // 敌方冠词与暴怒触发句式
+        int snapCount = list.Count;
+        for (int i = 0; i < snapCount; i++)
+        {
+            string cur = list[i];
+            for (int j = 0; j < EnemyAndTriggerSwaps.Length; j++)
+            {
+                var (from, to) = EnemyAndTriggerSwaps[j];
+                if (cur.IndexOf(from, StringComparison.Ordinal) >= 0)
+                {
+                    TryAdd(cur.Replace(from, to));
+                }
+            }
+        }
+
+        // 常见大小写与单复数微调
+        int snapCount2 = Math.Min(list.Count, 12);
+        for (int i = 0; i < snapCount2; i++)
+        {
+            string cur = list[i];
+            for (int j = 0; j < CaseAndPluralSwaps.Length; j++)
+            {
+                var (from, to) = CaseAndPluralSwaps[j];
+                if (cur.IndexOf(from, StringComparison.Ordinal) >= 0)
+                {
+                    TryAdd(cur.Replace(from, to));
+                }
+            }
+        }
+
+        return list;
+    }
+
+    private static bool TryResolveCompositionalCardOrLevelUpPattern(string text, out string translated)
+    {
+        translated = null;
+
+        // 3a. 升级流派组合包标题："<Tag> Package" -> "<中文>组合包"
+        if (text.EndsWith(" Package", StringComparison.Ordinal) && text.IndexOf('\'') < 0)
+        {
+            var m = PackageTitleRegex.Match(text);
+            if (m.Success && CanonicalArchetypeTagToZh.TryGetValue(m.Groups[1].Value.Trim(), out string tagZh))
+            {
+                translated = tagZh + "组合包";
+                return true;
+            }
+        }
+
+        // 3b. 升级流派组合包描述："Get a(n) [Tier-tier] <Tag> [item] and a related/matching skill"
+        if (text.StartsWith("Get ", StringComparison.Ordinal))
+        {
+            var mPkg = PackageDescRegex.Match(text);
+            if (mPkg.Success && CanonicalArchetypeTagToZh.TryGetValue(mPkg.Groups[2].Value.Trim(), out string tagZh))
+            {
+                string tierZh = string.Empty;
+                if (mPkg.Groups[1].Success && CanonicalTierToZh.TryGetValue(mPkg.Groups[1].Value, out string tz))
+                {
+                    tierZh = tz + "级";
+                }
+                string itemWord = mPkg.Groups[3].Success ? "物品" : string.Empty;
+                string relWord = string.Equals(mPkg.Groups[4].Value, "matching", StringComparison.OrdinalIgnoreCase) ? "对应" : "相关";
+                string period = text.EndsWith(".", StringComparison.Ordinal) ? "。" : string.Empty;
+                translated = $"获得一件{tierZh}{tagZh}{itemWord}和一项{relWord}技能{period}";
+                return true;
+            }
+
+            var mTier = TieredItemDescRegex.Match(text);
+            if (mTier.Success
+                && CanonicalTierToZh.TryGetValue(mTier.Groups[1].Value, out string tZh)
+                && CanonicalArchetypeTagToZh.TryGetValue(mTier.Groups[2].Value.Trim(), out string tagZh2))
+            {
+                string itemWord = mTier.Groups[3].Success ? "物品" : string.Empty;
+                string anyHero = mTier.Groups[4].Success ? "来自任意英雄的" : string.Empty;
+                string period = text.EndsWith(".", StringComparison.Ordinal) ? "。" : string.Empty;
+                translated = $"获得一件{anyHero}{tZh}级{tagZh2}{itemWord}{period}";
+                return true;
+            }
+        }
+
+        // 3c. 摧毁触发被动句式："When this is destroyed, Burn/Poison/Shield/Heal/Regen {X}" / "deal {X} Damage"
+        if (text.StartsWith("When this is ", StringComparison.Ordinal))
+        {
+            var mAct = DestroyActionRegex.Match(text);
+            if (mAct.Success)
+            {
+                string verb = mAct.Groups[1].Value;
+                string amount = mAct.Groups[2].Value;
+                string period = mAct.Groups[3].Value.Length > 0 ? "。" : string.Empty;
+                translated = verb switch
+                {
+                    "Burn" => $"此物品被摧毁时，造成{amount}灼烧{period}",
+                    "Poison" => $"此物品被摧毁时，造成{amount}剧毒{period}",
+                    "Shield" => $"此物品被摧毁时，获得{amount}护盾{period}",
+                    "Heal" => $"此物品被摧毁时，获得{amount}治疗{period}",
+                    "Regen" => $"此物品被摧毁时，生命再生量提高{amount}{period}",
+                    _ => null,
+                };
+                if (!string.IsNullOrEmpty(translated)) return true;
+            }
+
+            var mDmg = DestroyDamageRegex.Match(text);
+            if (mDmg.Success)
+            {
+                string period = mDmg.Groups[2].Value.Length > 0 ? "。" : string.Empty;
+                translated = $"此物品被摧毁时，造成{mDmg.Groups[1].Value}伤害{period}";
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void LocalizableTextGetPostfix(ref string __result)

@@ -46,6 +46,50 @@ public static class CombatSnapshotExtras
         => frame != null && TransformedFrames.TryGetValue(frame, out _);
 }
 
+/// <summary>待追踪的未完成战斗推进型任务规格（全样本只读共享；无任务卡时不分配）。</summary>
+public sealed class CombatTrackedQuestSpec
+{
+    public string CardInstanceId { get; init; } = string.Empty;
+    public string CardTemplateId { get; init; } = string.Empty;
+    public string CardName { get; init; } = string.Empty;
+    public string QuestKey { get; init; } = string.Empty;
+    public string QuestLabel { get; init; } = string.Empty;
+    public bool IsAttributeThreshold { get; init; }
+    public string? ThresholdAttribute { get; init; }
+    public bool IsPveWinFightEnded { get; init; }
+    public double CurrentValue { get; init; }
+    public double TargetValue { get; init; }
+}
+
+/// <summary>
+/// 单场战斗模拟的轻量只读任务探针（仅当玩家存在未完成战斗任务卡时传入，默认 null 零分配零分支开销）。
+/// 在战中实时采样阈值属性峰值（如永恒火炬 BurnApplyAmount / 生命导管 RegenApplyAmount / 腐朽神像 PoisonApplyAmount）
+/// 并在战终汇总本场任务完成态与最终进度，严禁改动任何战斗逻辑或事件预算护栏。
+/// </summary>
+public sealed class CombatQuestSampleProbe
+{
+    public IReadOnlyList<CombatTrackedQuestSpec> Specs { get; }
+    public bool[] Completed { get; }
+    public double[] EndValue { get; }
+    public double[] PeakAttributeValue { get; }
+
+    public CombatQuestSampleProbe(IReadOnlyList<CombatTrackedQuestSpec> specs)
+    {
+        Specs = specs ?? throw new ArgumentNullException(nameof(specs));
+        int count = specs.Count;
+        Completed = new bool[count];
+        EndValue = new double[count];
+        PeakAttributeValue = new double[count];
+    }
+
+    public void Reset()
+    {
+        Array.Clear(Completed);
+        Array.Clear(EndValue);
+        Array.Clear(PeakAttributeValue);
+    }
+}
+
 /// <summary>
 /// 确定性战斗引擎：50ms 固定步长（1:1 对齐官方模拟与前端帧率）、250ms 单能力 ICD 触发队列、Burn/Poison/Regen/Sandstorm 完整结算，
 /// 既可给 Bot 毫秒级 Headless 演算，也可输出完整帧时间轴给客户端播放 1:1 战斗演出。
@@ -120,9 +164,9 @@ public static class CombatSimulator
     }
 
     public const int TickMs = 50;
-    public const int MaxDurationMs = 300_000;
-    /// <summary>D1-P2-08：对齐官方 BazaarConstants.skCombatSimMaxTime（120s），可供 CombatModifiers.MaxDurationMsOverride 选用。</summary>
+    /// <summary>D1-P2-08 / B121：对齐官方 BazaarConstants.skCombatSimMaxTime（120s / 2:00.00），默认战斗上限统一收口至此常量。</summary>
     public const int OfficialCombatSimMaxTimeMs = 120_000;
+    public const int MaxDurationMs = OfficialCombatSimMaxTimeMs;
     /// <summary>D1-P1-18：连发安全上限由 10 提至 50，不截断合法 Shuriken + DoubleTrigger 构筑。</summary>
     public const int MaxMulticastCasts = 50;
     public const int MaxForceUseDepth = 16;
@@ -136,11 +180,13 @@ public static class CombatSimulator
     public const int MaxTickTotalActions = 256;
     /// <summary>S-01 / S-08：单场战斗确定性总动作熔断上限（不依赖非确定性 Stopwatch，保障种子 100% 可复现）。</summary>
     public const int MaxCombatTotalActions = 50_000;
-    /// <summary>S-02：单场战斗事件流软上限，超限后丢弃高频属性/光环噪音事件，防止回放包撑爆 4MB 协议上限。</summary>
-    public const int MaxCombatEvents = 18_000;
-    /// <summary>S-02：关键生命周期/开火/沙暴事件绝对硬封顶。</summary>
-    public const int HardMaxCombatEvents = 20_000;
-    /// <summary>S-03：沙暴反永动拖时阶梯加速起始时间（90s，远超常规官服对局时长，不影响正常沙暴曲线）。</summary>
+    /// <summary>S-02 / #2793：单场战斗事件流噪音软上限（60k）；超限后先裁高频属性/光环噪音，保留全部可视动作与生命周期事件。</summary>
+    public const int MaxCombatEvents = 60_000;
+    /// <summary>S-02 / #2793：单场战斗可视动作事件硬上限（90k，覆盖 120s 无尽高频流派，仍远低于 16MB 协议帧上限）。</summary>
+    public const int HardMaxCombatEvents = 90_000;
+    /// <summary>S-02 / #2793：结构生命周期事件保底额外配额，避免客户端状态机断链（变形/附魔/摧毁/沙暴/战终）。</summary>
+    public const int StructuralLifecycleEventReserve = 4_096;
+    /// <summary>S-03：沙暴反永动拖时阶梯加速起始时间（150s，严格高于官方 120s 默认上限，常规对局 0..120s 保持 100% 纯净原版沙暴曲线，仅在显式超长覆写模式生效）。</summary>
     public const int AntiStallSandstormStartMs = 150_000;
 
     // D3-P2-03：官方 VFX 白名单（对齐 ModRuleCatalog.OfficialVfxPresets + GameData.db 原生非 Mod 卡全部 VFXOverrideKey）
@@ -481,6 +527,10 @@ public static class CombatSimulator
         public int TotalCasts { get; set; }
         public int DelayRemainingMs { get; set; }
         public int LastProcessedTimeMs { get; set; }
+        /// <summary>B124：若后续波次串行并入时携带末发必暴（#45），记录对应施放序号（0 表示无）。</summary>
+        public int FinalBulletCastNumber { get; set; }
+        /// <summary>B124：在 Destroy / Disable / Transform 瞬间标记取消，避免遍历中移位或同帧摧毁+修复导致旧批次复活。</summary>
+        public bool IsCancelled { get; set; }
     }
 
     private sealed class QueuedTrigger
@@ -613,7 +663,8 @@ public static class CombatSimulator
         ICombatMetricsSink? metricsSink = null,
         bool computePostCombatSyncSummary = true,
         CombatAnomalyCollector? anomalyCollector = null,
-        ICombatForensicSink? forensicSink = null)
+        ICombatForensicSink? forensicSink = null,
+        CombatQuestSampleProbe? questProbe = null)
     {
         var anomalies = anomalyCollector ?? new CombatAnomalyCollector();
         int tickTotalActions = 0;
@@ -727,6 +778,65 @@ public static class CombatSimulator
         int auraRecalcDepth = 0;
         var auraTracker = new CombatAuraDependencyTracker();
         bool auraDirty = false;
+
+        // 轻量打野任务探针绑定（questProbe == null 时零分配、零采样开销）
+        CardInstance?[]? probeSimCards = null;
+        bool probeHasThresholdSpecs = false;
+        if (questProbe != null && questProbe.Specs.Count > 0)
+        {
+            int qn = questProbe.Specs.Count;
+            probeSimCards = new CardInstance?[qn];
+            static CardInstance? FindSimCardByOrigId(PlayerState side, string origInstanceId)
+            {
+                for (int i = 0; i < side.Hand.Cards.Count; i++)
+                {
+                    var c = side.Hand.Cards[i];
+                    if (string.Equals(c.InstanceId, origInstanceId, StringComparison.Ordinal)
+                        || string.Equals(c.CombatSourceCard?.InstanceId, origInstanceId, StringComparison.Ordinal))
+                        return c;
+                }
+                for (int i = 0; i < side.Stash.Cards.Count; i++)
+                {
+                    var c = side.Stash.Cards[i];
+                    if (string.Equals(c.InstanceId, origInstanceId, StringComparison.Ordinal)
+                        || string.Equals(c.CombatSourceCard?.InstanceId, origInstanceId, StringComparison.Ordinal))
+                        return c;
+                }
+                for (int i = 0; i < side.Skills.Count; i++)
+                {
+                    var c = side.Skills[i];
+                    if (string.Equals(c.InstanceId, origInstanceId, StringComparison.Ordinal)
+                        || string.Equals(c.CombatSourceCard?.InstanceId, origInstanceId, StringComparison.Ordinal))
+                        return c;
+                }
+                return null;
+            }
+            for (int qi = 0; qi < qn; qi++)
+            {
+                var spec = questProbe.Specs[qi];
+                probeSimCards[qi] = FindSimCardByOrigId(p1, spec.CardInstanceId);
+                if (spec.IsAttributeThreshold)
+                {
+                    probeHasThresholdSpecs = true;
+                    questProbe.PeakAttributeValue[qi] = spec.CurrentValue;
+                }
+            }
+        }
+
+        void SampleQuestProbePeaks()
+        {
+            if (probeSimCards == null || !probeHasThresholdSpecs || questProbe == null) return;
+            for (int qi = 0; qi < probeSimCards.Length; qi++)
+            {
+                var spec = questProbe.Specs[qi];
+                if (!spec.IsAttributeThreshold || string.IsNullOrEmpty(spec.ThresholdAttribute)) continue;
+                var sc = probeSimCards[qi];
+                if (sc == null || sc.IsDestroyed) continue;
+                double curVal = sc.GetAttribute(spec.ThresholdAttribute, gm.StandardPrices);
+                if (curVal > questProbe.PeakAttributeValue[qi])
+                    questProbe.PeakAttributeValue[qi] = curVal;
+            }
+        }
         int combatAuraSeed = AuraEngine.DeriveDeterministicAuraSeed(seed);
         var combatAuraRandomLocks = new AuraEngine.AuraRandomLockState();
         var combatCyclicAuraState = new AuraEngine.CyclicAuraState();
@@ -742,6 +852,7 @@ public static class CombatSimulator
         var activeFiringCards = new HashSet<CardInstance>(ReferenceEqualityComparer.Instance);
         var tickCardFireCounts = new Dictionary<CardInstance, int>(ReferenceEqualityComparer.Instance);
         var lastCooldownFireMs = new Dictionary<CardInstance, int>(ReferenceEqualityComparer.Instance);
+        var lastCardCastMs = new Dictionary<CardInstance, int>(ReferenceEqualityComparer.Instance);
         // 高频主循环缓存：按 CardInstance.AttributeVersion 缓存有效冷却上限与弹药上限（零行为变化，省去每 50ms 帧重复 6 层字典查询）
         var cardTickCache = new Dictionary<CardInstance, (int Version, int AmmoMax, int CooldownMaxMs)>(ReferenceEqualityComparer.Instance);
         bool tempoIntervalDirty = true;
@@ -1202,6 +1313,8 @@ public static class CombatSimulator
                     if (p2MaxDelta > 0)
                         metricsSink.OnDefense(timeMs, 1, CombatDefenseKind.HealthMaxGain, p2MaxDelta, p2MaxDelta, isCrit: false, sourceCardId: null, triggerSourceCardId: activeExec.TriggerSourceCardInstanceId);
                 }
+                if (probeHasThresholdSpecs)
+                    SampleQuestProbePeaks();
                 tempoIntervalDirty = true;
             }
             finally
@@ -1256,6 +1369,8 @@ public static class CombatSimulator
         int preAuraHp1 = p1.CurrentHealth;
         int preAuraHp2 = p2.CurrentHealth;
         RecalculateCombatAuras(emitFlyingTriggers: false);
+        if (probeHasThresholdSpecs)
+            SampleQuestProbePeaks();
         // 修复 P0-04 与弹药上限光环全库开战空槽问题：首次光环结算后立即同步满血并补满双侧 Hand/Stash 弹药
         // （避免 Belt/Pawn Shop 等 HealthMax 光环半血开局，以及 Gunner/Cannonball/Ammo Stash 等 AmmoMax 光环 0 帧空弹槽）
         p1.CurrentHealth = p1.HealthMax;
@@ -1297,17 +1412,44 @@ public static class CombatSimulator
         void Emit(CombatEvent ev)
         {
             if (!recordEvents) return;
-            // S-02：回放事件流硬上限保护（防止高膨胀构筑撑爆 4MB MessagePack 或卡死客户端播放）
+            // S-02 / #2793：三层分级事件预算，彻底根治无尽高频流派在 ~1:07 撞穿 20k 导致全场卡面动画停摆：
+            // 1) < MaxCombatEvents (60k)：全量收录；
+            // 2) [60k, 90k)：优先裁撤纯背景噪音（AuraExecuted/CardAttributeModified/BurnRemoved/PoisonRemoved/ActionCostSpent/QuestUpdated），
+            //    完整保留全部可视战斗动作（CardFired/Damage/Shield/Heal/Burn/Poison/Regen/Freeze/Haste/Slow/Charge/Reload 等）；
+            // 3) >= HardMaxCombatEvents (90k)：仍为结构生命周期事件（FightStarted/FightEnded/CardDestroyed/CardTransformed/
+            //    CardTransformReverted/CardEnchanted/CardUpgraded/QuestCompleted/SandstormWarning/SandstormTick）保留保底配额，防状态机断链。
             if (events.Count >= MaxCombatEvents)
             {
-                bool isCritical = ev.Type is CombatEventType.FightStarted
+                bool isStructuralLifecycle = ev.Type is CombatEventType.FightStarted
                     or CombatEventType.FightEnded
-                    or CombatEventType.CardFired
-                    or CombatEventType.DamageApplied
                     or CombatEventType.SandstormWarning
                     or CombatEventType.SandstormTick
-                    or CombatEventType.CardDestroyed;
-                if (!isCritical || events.Count >= HardMaxCombatEvents)
+                    or CombatEventType.CardDestroyed
+                    or CombatEventType.CardTransformed
+                    or CombatEventType.CardTransformReverted
+                    or CombatEventType.CardEnchanted
+                    or CombatEventType.CardUpgraded
+                    or CombatEventType.QuestCompleted;
+                bool isVisualCombatAction = isStructuralLifecycle
+                    || ev.Type is CombatEventType.CardFired
+                        or CombatEventType.DamageApplied
+                        or CombatEventType.ShieldApplied
+                        or CombatEventType.HealApplied
+                        or CombatEventType.BurnApplied
+                        or CombatEventType.PoisonApplied
+                        or CombatEventType.RegenApplied
+                        or CombatEventType.FreezeApplied
+                        or CombatEventType.HasteApplied
+                        or CombatEventType.SlowApplied
+                        or CombatEventType.ChargeApplied
+                        or CombatEventType.CardReloaded
+                        or CombatEventType.FlyingChanged
+                        or CombatEventType.PlayerEnraged
+                        or CombatEventType.PlayerEnrageEnded;
+                bool allow = events.Count < HardMaxCombatEvents
+                    ? isVisualCombatAction
+                    : (isStructuralLifecycle && events.Count < HardMaxCombatEvents + StructuralLifecycleEventReserve);
+                if (!allow)
                 {
                     anomalies.EventTruncatedCount++;
                     if (anomalies.EventTruncatedCount == 1)
@@ -1398,28 +1540,33 @@ public static class CombatSimulator
             return (absorbed, hpDamage);
         }
 
-        // D1-P2-08：拆分返回 EffectiveRestored（含抵消 overkill）与 VisibleHpRestored（仅真实可见血量增幅，0 血未救回时不发幽灵绿字）
+        // D1-P2-08 / #2793：拆分返回 EffectiveRestored（含抵消 overkill）与 VisibleHpRestored，并用 long 饱和运算根治 10 亿血量 + 大治疗的 int32 溢负反杀
         (int EffectiveRestored, int VisibleHpRestored) ApplyHealthGain(PlayerState target, int amount)
         {
             if (amount <= 0) return (0, 0);
             ref int overkill = ref (target == p1 ? ref p1Overkill : ref p2Overkill);
             int prevHp = target.CurrentHealth;
-            int prevSignedHp = prevHp - overkill;
+            long prevSignedHp = (long)prevHp - overkill;
             if (overkill > 0)
             {
                 if (amount <= overkill)
                 {
                     overkill -= amount;
-                    return (Math.Max(0, (target.CurrentHealth - overkill) - prevSignedHp), 0);
+                    long curSigned = (long)target.CurrentHealth - overkill;
+                    return ((int)Math.Clamp(curSigned - prevSignedHp, 0L, SafeMath.DefaultCombatMax), 0);
                 }
                 amount -= overkill;
                 overkill = 0;
             }
-            int overflowHeal = Math.Max(0, (target.CurrentHealth + amount) - target.HealthMax);
-            target.CurrentHealth = Math.Min(target.HealthMax, target.CurrentHealth + amount);
+            long sumHp = (long)target.CurrentHealth + amount;
+            int overflowHeal = sumHp > target.HealthMax
+                ? (int)Math.Min(SafeMath.DefaultCombatMax, sumHp - target.HealthMax)
+                : 0;
+            target.CurrentHealth = (int)Math.Min(target.HealthMax, sumHp);
             if (overflowHeal > 0)
                 hexRuntime?.OnOverheal(target, overflowHeal);
-            int effectiveRestored = Math.Max(0, (target.CurrentHealth - overkill) - prevSignedHp);
+            long afterSignedHp = (long)target.CurrentHealth - overkill;
+            int effectiveRestored = (int)Math.Clamp(afterSignedHp - prevSignedHp, 0L, SafeMath.DefaultCombatMax);
             int visibleRestored = Math.Max(0, target.CurrentHealth - prevHp);
             return (effectiveRestored, visibleRestored);
         }
@@ -1727,7 +1874,7 @@ public static class CombatSimulator
             int prevBurn = targetPlayer.Burn;
             int prevPoison = targetPlayer.Poison;
             int overkill = targetPlayer == p1 ? p1Overkill : p2Overkill;
-            int missing = Math.Max(0, targetPlayer.HealthMax - targetPlayer.CurrentHealth) + overkill;
+            long missing = (long)Math.Max(0, targetPlayer.HealthMax - targetPlayer.CurrentHealth) + overkill;
             // 对齐官方 OverHeal：在满血状态下治疗或本次治疗恰好达到/溢出 HealthMax 均触发 OverHeal
             bool overheal = finalAmt >= missing;
             var (_, visibleRestored) = ApplyHealthGain(targetPlayer, finalAmt);
@@ -2122,6 +2269,10 @@ public static class CombatSimulator
                         MarkCardStatusDirty();
                         FlushDirtyAurasIfNeeded();
                     }
+                    if (evName is "TTriggerOnCardPerformedDestruction" or "TTriggerOnCardDisabled")
+                    {
+                        CancelPendingMulticasts(tgt ?? src);
+                    }
                     if (evName is "TTriggerOnCardPerformedDestruction" or "TTriggerOnCardRepaired")
                     {
                         triggerIndexDirty = true;
@@ -2131,6 +2282,8 @@ public static class CombatSimulator
                     }
                     if (evName is "TTriggerOnCardTransformed" or "TTriggerOnCardAfterTransform" or "TTriggerOnCardEnchanted" or "TTriggerOnCardUpgraded")
                     {
+                        if (evName == "TTriggerOnCardTransformed")
+                            CancelPendingMulticasts(tgt ?? src);
                         InvalidateCardOwnerMap();
                         triggerIndexDirty = true;
                         RefreshCombatAuraDependencyMask();
@@ -2156,12 +2309,26 @@ public static class CombatSimulator
                         {
                             MarkCardAttrDirty(tgt ?? src, attr);
                             FlushDirtyAurasIfNeeded();
+                            if (probeHasThresholdSpecs)
+                                SampleQuestProbePeaks();
                         }
                     }
                     DispatchEvent(evName, actor, src, tgt, subj, attr, prev, cur);
                 },
                 OnQuestCompleted = completedCard =>
                 {
+                    if (probeSimCards != null && questProbe != null)
+                    {
+                        for (int qi = 0; qi < probeSimCards.Length; qi++)
+                        {
+                            if (ReferenceEquals(probeSimCards[qi], completedCard))
+                            {
+                                var spec = questProbe.Specs[qi];
+                                if (completedCard.IsQuestCompleted(spec.QuestKey) || completedCard.Template.Quests?.Any(q => q.EffectiveRepeatable && q.Entries.Any(e => string.Equals(e.AttributeType, spec.QuestKey, StringComparison.OrdinalIgnoreCase))) == true)
+                                    questProbe.Completed[qi] = true;
+                            }
+                        }
+                    }
                     triggerIndexDirty = true;
                     // #29：任务完成可能解锁纯光环奖励（如 Life Conduit / Idol of Decay / Eternal Torch 的 q2 +1 Multicast），
                     // 即使 OnBoardTopologyChanged 未被外部重算兜底，也即时刷新依赖掩码并重算光环（已有 auraRecalcDepth 防环）
@@ -2216,6 +2383,7 @@ public static class CombatSimulator
                 },
                 OnCardTransformed = (owner, oldCard, newCard) =>
                 {
+                    CancelPendingMulticasts(oldCard);
                     InvalidateCardOwnerMap();
                     triggerIndexDirty = true;
                     RefreshCombatAuraDependencyMask();
@@ -2320,6 +2488,7 @@ public static class CombatSimulator
                                 targetCard.IsDestroyed = true;
                             else
                                 targetCard.IsDisabled = true;
+                            CancelPendingMulticasts(targetCard);
                             triggerIndexDirty = true;
                             if (metricsSink != null)
                                 metricsSink.OnControl(timeMs, GetPlayerSide(srcOwner), GetPlayerSide(targetOwner), CombatControlKind.Destroy, 1, srcCard?.InstanceId, targetCard.InstanceId, activeExec.TriggerSourceCardInstanceId);
@@ -3401,6 +3570,7 @@ public static class CombatSimulator
                     // 临时变形产物到期被还原离场：标记 IsTransformed 以与真实摧毁/禁用区分
                     rep.IsTransformed = true;
                     rep.IsDestroyed = true;
+                    CancelPendingMulticasts(rep);
                     owner.Hand.Remove(rep);
                     owner.Stash.Remove(rep);
                     owner.Skills.Remove(rep);
@@ -3487,7 +3657,8 @@ public static class CombatSimulator
 
         void ExecuteCardCast(PlayerState owner, PlayerState opp, CardInstance card, int castNumber, AbilityDefinition? primaryFiredAb, bool isFinalBullet = false)
         {
-            if (card.IsDestroyed || card.IsDisabled) return;
+            if (card.IsDestroyed || card.IsDisabled || card.IsTransformed) return;
+            lastCardCastMs[card] = timeMs;
 
             // P2-10：同一单次施放及其同步派发出的所有动作/联动事件共享同一个 ExecutionContextId
             string? prevCastExecCtxId = activeExec.ExecutionContextId;
@@ -3610,6 +3781,16 @@ public static class CombatSimulator
             }
         }
 
+        void CancelPendingMulticasts(CardInstance? targetCard)
+        {
+            if (targetCard == null || pendingMulticasts.Count == 0) return;
+            for (int i = 0; i < pendingMulticasts.Count; i++)
+            {
+                if (ReferenceEquals(pendingMulticasts[i].Card, targetCard))
+                    pendingMulticasts[i].IsCancelled = true;
+            }
+        }
+
         void ProcessPendingMulticasts()
         {
             if (pendingMulticasts.Count == 0) return;
@@ -3617,35 +3798,38 @@ public static class CombatSimulator
             for (int i = 0; i < pendingMulticasts.Count; i++)
             {
                 var batch = pendingMulticasts[i];
-                if (batch.LastProcessedTimeMs >= timeMs) continue;
-                batch.LastProcessedTimeMs = timeMs;
-
                 var card = batch.Card;
-                if (card.IsDestroyed || card.IsDisabled)
+                if (batch.IsCancelled || card.IsDestroyed || card.IsDisabled || card.IsTransformed)
                 {
                     pendingMulticasts.RemoveAt(i--);
                     continue;
                 }
+                if (batch.LastProcessedTimeMs >= timeMs) continue;
+                batch.LastProcessedTimeMs = timeMs;
 
-                // 8.9：冻结期间暂停后续连发计数，解冻后按间隔顺延
-                if (card.FreezeMs > 0) continue;
-
+                // B124 对齐官服规则：已入队排队的 Multicast 连发不受 Freeze/Slow/Haste/冷却变更影响，
+                // 即使物品在连发途中被冻结仍按固定 CombatSimEffectDelay (250ms) 持续结算完毕；
+                // Freeze 仅暂停冷却条推进并阻止发起新一轮激活，Destroy/Disable/Transform/战斗结束则立刻终止剩余队列。
                 batch.DelayRemainingMs -= TickMs;
                 if (batch.DelayRemainingMs > 0) continue;
 
                 // D1-P1-18：单卡重入守卫，避免后续连发与同帧 ForceUse / 触发链递归重入
                 if (!activeFiringCards.Add(card)) continue;
+                bool castIsFinalBullet = batch.FinalBulletCastNumber > 0 && batch.NextCastNumber == batch.FinalBulletCastNumber;
                 try
                 {
                     var primaryAb = batch.PrimaryAbility ?? ResolvePrimaryFiredAbility(card);
-                    ExecuteCardCast(batch.Owner, batch.Opponent, card, batch.NextCastNumber, primaryAb);
+                    ExecuteCardCast(batch.Owner, batch.Opponent, card, batch.NextCastNumber, primaryAb, castIsFinalBullet);
                 }
                 finally
                 {
                     activeFiringCards.Remove(card);
                 }
 
-                if (batch.NextCastNumber >= batch.TotalCasts || card.IsDestroyed || card.IsDisabled)
+                if (castIsFinalBullet)
+                    batch.FinalBulletCastNumber = 0;
+
+                if (batch.IsCancelled || batch.NextCastNumber >= batch.TotalCasts || card.IsDestroyed || card.IsDisabled || card.IsTransformed)
                 {
                     pendingMulticasts.RemoveAt(i--);
                 }
@@ -3659,7 +3843,7 @@ public static class CombatSimulator
 
         void FireCard(PlayerState owner, PlayerState opp, CardInstance card, bool isForced)
         {
-            if (card.IsDestroyed || card.IsDisabled) return;
+            if (card.IsDestroyed || card.IsDisabled || card.IsTransformed) return;
             if (!activeFiringCards.Add(card)) return;
             try
             {
@@ -3668,7 +3852,7 @@ public static class CombatSimulator
                 if (preAmmoMax > 0 && card.CurrentAmmo <= 0) return;
 
                 DispatchEvent("TTriggerOnBeforeItemUsed", owner, card, card, owner);
-                if (card.IsDestroyed || card.IsDisabled) return;
+                if (card.IsDestroyed || card.IsDisabled || card.IsTransformed) return;
 
                 if (mechanicRuntime != null)
                 {
@@ -3682,7 +3866,7 @@ public static class CombatSimulator
                         TargetCard = card
                     };
                     mechanicRuntime.DispatchPipeline(beforeFireEv);
-                    if (beforeFireEv.Cancelled || card.IsDestroyed || card.IsDisabled) return;
+                    if (beforeFireEv.Cancelled || card.IsDestroyed || card.IsDisabled || card.IsTransformed) return;
                 }
 
                 // 先按激活瞬间（扣弹前）的当前状态采样本轮 Multicast（保障 Shuriken 等 Multicast=CurrentAmmo 卡完整连发），
@@ -3719,28 +3903,53 @@ public static class CombatSimulator
 
                 var primaryFiredAb = ResolvePrimaryFiredAbility(card);
 
-                // 8.9：第 1 发立即施放，第 2..multicast 发按 CombatSimEffectDelay (250ms) 间隔调度
-                ExecuteCardCast(owner, opp, card, 1, primaryFiredAb, isFinalBullet);
-
-                if (multicast > 1 && !card.IsDestroyed && !card.IsDisabled)
+                // B124 / D1-P1-18：若同卡尚有在途 Multicast 批次（或非 ForceUse 激活与刚结束的上一波连发间距不足 effectDelayMs），
+                // 将本轮全部 multicast 次数按 250ms 节拍串行并入队尾，杜绝同帧双发或间距坍缩；否则立即施放第 1 发并将第 2..multicast 发入队。
+                PendingMulticastBatch? existingBatch = null;
+                for (int bi = 0; bi < pendingMulticasts.Count; bi++)
                 {
-                    // D1-P1-18：同卡存在尚未放完的连发批次时按卡串行并入，禁止同卡多批次并发交错
-                    PendingMulticastBatch? existingBatch = null;
-                    for (int bi = 0; bi < pendingMulticasts.Count; bi++)
+                    if (!pendingMulticasts[bi].IsCancelled && ReferenceEquals(pendingMulticasts[bi].Card, card))
                     {
-                        if (ReferenceEquals(pendingMulticasts[bi].Card, card))
-                        {
-                            existingBatch = pendingMulticasts[bi];
-                            break;
-                        }
+                        existingBatch = pendingMulticasts[bi];
+                        break;
                     }
-                    if (existingBatch != null)
+                }
+                if (existingBatch != null)
+                {
+                    int remainingQueued = Math.Max(0, existingBatch.TotalCasts - existingBatch.NextCastNumber + 1);
+                    int allowedAdd = Math.Max(0, MaxMulticastCasts - remainingQueued);
+                    int added = Math.Min(multicast, allowedAdd);
+                    if (added > 0)
                     {
-                        existingBatch.TotalCasts = Math.Min(
-                            existingBatch.NextCastNumber - 1 + MaxMulticastCasts,
-                            existingBatch.TotalCasts + (multicast - 1));
+                        if (isFinalBullet && existingBatch.FinalBulletCastNumber == 0)
+                            existingBatch.FinalBulletCastNumber = existingBatch.TotalCasts + 1;
+                        existingBatch.TotalCasts += added;
                     }
-                    else
+                }
+                else if (!isForced
+                         && lastCardCastMs.TryGetValue(card, out int prevCastMs)
+                         && timeMs - prevCastMs < effectDelayMs)
+                {
+                    int initialDelay = Math.Max(TickMs, effectDelayMs - (timeMs - prevCastMs));
+                    pendingMulticasts.Add(new PendingMulticastBatch
+                    {
+                        Owner = owner,
+                        Opponent = opp,
+                        Card = card,
+                        PrimaryAbility = primaryFiredAb,
+                        NextCastNumber = 1,
+                        TotalCasts = multicast,
+                        DelayRemainingMs = initialDelay,
+                        LastProcessedTimeMs = timeMs,
+                        FinalBulletCastNumber = isFinalBullet ? 1 : 0
+                    });
+                }
+                else
+                {
+                    // 8.9：第 1 发立即施放，第 2..multicast 发按 CombatSimEffectDelay (250ms) 间隔调度
+                    ExecuteCardCast(owner, opp, card, 1, primaryFiredAb, isFinalBullet);
+
+                    if (multicast > 1 && !card.IsDestroyed && !card.IsDisabled && !card.IsTransformed)
                     {
                         pendingMulticasts.Add(new PendingMulticastBatch
                         {
@@ -3867,7 +4076,7 @@ public static class CombatSimulator
             if (sandstormCurrentRate <= gm.Sandstorm.TickRateFloor)
             {
                 sandstormNextDmg = SafeMath.SaturatingAddInt(sandstormNextDmg, gm.Sandstorm.AdditiveScalar, 1, SafeMath.DefaultCombatMax);
-                // S-03：沙暴阶段防永动拖时（150s 后仅在高频循环永动局 combatTotalActions>=5000 或加速沙暴模式下触发指数破防，保留标准高盾局 300s 官方双胜契约）
+                // S-03：沙暴阶段防永动拖时（仅在显式超长战斗覆写 >= 150s 且高频循环永动局 combatTotalActions>=5000 时触发，0..120s 官方默认上限内严格保持原版线性沙暴曲线）
                 if (timeMs >= AntiStallSandstormStartMs && combatTotalActions >= 5_000)
                 {
                     int maxHp = Math.Max(1, Math.Max(p1.HealthMax, p2.HealthMax));
@@ -3908,7 +4117,7 @@ public static class CombatSimulator
             mechanicRuntime?.TickDelayedCallbacks(timeMs);
 
             hexRuntime?.BeginTick();
-            // 0b. 推进 Multicast 延迟连发（在冻结倒计时扣减前检查，保证冻结帧不推进连发计时）
+            // 0b. 推进 Multicast 延迟连发（B124：已入队连发按固定 250ms 间隔结算，不被冻结停住）
             ProcessPendingMulticasts();
 
             // 0c. 推进狂暴持续时间并实时同步 Enraged 状态与光环（在推进物品冷却前结算，确保满额持续时间）
@@ -3965,7 +4174,7 @@ public static class CombatSimulator
                     ready.Card.CooldownProgressMs = 0;
                     continue;
                 }
-                // P2-47：同帧已读条完毕进入统一队列的卡不因同帧先手冻结被截断第 1 发（冻结仍会阻止后续连发与下一轮冷却）
+                // P2-47 / B124：同帧已读条完毕进入统一队列的卡不因同帧先手冻结被截断激活（冻结仍会暂停下一轮冷却条）
                 CompleteReadyCooldowns(ready.Owner, ready.Opp, ready.Card, countFirstAsDepth: false, allowIfFrozenThisTick: true);
             }
 
@@ -4236,10 +4445,24 @@ public static class CombatSimulator
                 var origCard = simCard.CombatSourceCard;
                 if (origCard == null) continue;
 
+                static bool EnchListEquals(List<string> a, List<string> b)
+                {
+                    if (a.Count != b.Count) return false;
+                    for (int i = 0; i < a.Count; i++)
+                    {
+                        if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase))
+                            return false;
+                    }
+                    return true;
+                }
+
                 bool nonCombatEnchChanged =
                     !string.Equals(simCard.PermanentEnchantment, origCard.PermanentEnchantment, StringComparison.Ordinal)
                     || !string.Equals(simCard.DayEnchantment, origCard.DayEnchantment, StringComparison.Ordinal)
-                    || !string.Equals(simCard.HourEnchantment, origCard.HourEnchantment, StringComparison.Ordinal);
+                    || !string.Equals(simCard.HourEnchantment, origCard.HourEnchantment, StringComparison.Ordinal)
+                    || !EnchListEquals(simCard.PermanentExtraEnchantments, origCard.PermanentExtraEnchantments)
+                    || !EnchListEquals(simCard.DayExtraEnchantments, origCard.DayExtraEnchantments)
+                    || !EnchListEquals(simCard.HourExtraEnchantments, origCard.HourExtraEnchantments);
                 string? authoritativePostCombatEnch =
                     simCard.HourEnchantment ?? simCard.DayEnchantment ?? simCard.PermanentEnchantment;
 
@@ -4296,6 +4519,54 @@ public static class CombatSimulator
             SimPlayer2 = p2,
             Anomalies = (anomalies.HasAnyAnomaly || anomalies.SandstormAntiStallTicks > 0) ? anomalies.ToSummary() : null
         };
+
+        if (probeSimCards != null && questProbe != null)
+        {
+            if (probeHasThresholdSpecs)
+                SampleQuestProbePeaks();
+            for (int qi = 0; qi < probeSimCards.Length; qi++)
+            {
+                var spec = questProbe.Specs[qi];
+                var sc = probeSimCards[qi];
+                if (spec.IsPveWinFightEnded)
+                {
+                    bool wonPve = string.Equals(combatType, "PVE", StringComparison.OrdinalIgnoreCase) && p1Won && !isDraw;
+                    double finalProg = spec.CurrentValue + (wonPve ? 1.0 : 0.0);
+                    questProbe.EndValue[qi] = finalProg;
+                    if (finalProg >= spec.TargetValue)
+                        questProbe.Completed[qi] = true;
+                }
+                else if (spec.IsAttributeThreshold)
+                {
+                    double peak = questProbe.PeakAttributeValue[qi];
+                    if (sc != null && !sc.IsDestroyed && !string.IsNullOrEmpty(spec.ThresholdAttribute))
+                    {
+                        double cur = sc.GetAttribute(spec.ThresholdAttribute, gm.StandardPrices);
+                        if (cur > peak) peak = cur;
+                    }
+                    if (spec.CurrentValue > peak) peak = spec.CurrentValue;
+                    questProbe.PeakAttributeValue[qi] = peak;
+                    questProbe.EndValue[qi] = peak;
+                    if (questProbe.Completed[qi]
+                        || (sc != null && sc.IsQuestCompleted(spec.QuestKey))
+                        || peak >= spec.TargetValue)
+                    {
+                        questProbe.Completed[qi] = true;
+                    }
+                }
+                else
+                {
+                    double finalProg = sc != null ? sc.GetQuestProgress(spec.QuestKey) : spec.CurrentValue;
+                    bool completed = questProbe.Completed[qi]
+                        || (sc != null && sc.IsQuestCompleted(spec.QuestKey))
+                        || finalProg >= spec.TargetValue;
+                    if (completed && finalProg < spec.TargetValue)
+                        finalProg = spec.TargetValue;
+                    questProbe.Completed[qi] = completed;
+                    questProbe.EndValue[qi] = finalProg;
+                }
+            }
+        }
 
         if (syncPermanentChanges)
         {
@@ -4898,10 +5169,23 @@ public static class CombatSimulator
             if (applyToOriginal && attrDictMutated)
                 origCard.MarkAttributeDirty();
 
-            // 1c. 三层非战斗附魔（Permanent / Day / Hour）无损同步（P0-04 / P0-07）
-            bool permEnchChanged = !string.Equals(simCard.PermanentEnchantment, origCard.PermanentEnchantment, StringComparison.Ordinal);
-            bool dayEnchChanged = !string.Equals(simCard.DayEnchantment, origCard.DayEnchantment, StringComparison.Ordinal);
-            bool hourEnchChanged = !string.Equals(simCard.HourEnchantment, origCard.HourEnchantment, StringComparison.Ordinal);
+            // 1c. 三层非战斗附魔（Permanent / Day / Hour，含全部 ExtraEnchantments 副槽）无损同步（P0-04 / P0-07）
+            static bool EnchLayerListEquals(List<string> a, List<string> b)
+            {
+                if (a.Count != b.Count) return false;
+                for (int i = 0; i < a.Count; i++)
+                {
+                    if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+                return true;
+            }
+            bool permEnchChanged = !string.Equals(simCard.PermanentEnchantment, origCard.PermanentEnchantment, StringComparison.Ordinal)
+                || !EnchLayerListEquals(simCard.PermanentExtraEnchantments, origCard.PermanentExtraEnchantments);
+            bool dayEnchChanged = !string.Equals(simCard.DayEnchantment, origCard.DayEnchantment, StringComparison.Ordinal)
+                || !EnchLayerListEquals(simCard.DayExtraEnchantments, origCard.DayExtraEnchantments);
+            bool hourEnchChanged = !string.Equals(simCard.HourEnchantment, origCard.HourEnchantment, StringComparison.Ordinal)
+                || !EnchLayerListEquals(simCard.HourExtraEnchantments, origCard.HourExtraEnchantments);
             if (permEnchChanged || dayEnchChanged || hourEnchChanged)
             {
                 anyCardChange = true;
@@ -4910,14 +5194,19 @@ public static class CombatSimulator
                     origCard.SyncNonCombatEnchantments(
                         simCard.PermanentEnchantment,
                         simCard.DayEnchantment,
-                        simCard.HourEnchantment);
+                        simCard.HourEnchantment,
+                        simCard.PermanentExtraEnchantments,
+                        simCard.DayExtraEnchantments,
+                        simCard.HourExtraEnchantments,
+                        maxSlotsHint: Math.Max(originalP1.MaxEnchantmentSlots, simP1.MaxEnchantmentSlots));
                 }
             }
             else if (applyToOriginal)
             {
-                // 战后回写原卡时清理战前已挂载的 UntilEndOfCombat 临时附魔，同时完整保留 HourEnchantment 与 DayEnchantment
+                // 战后回写原卡时清理战前已挂载的 UntilEndOfCombat 临时附魔，同时完整保留 HourEnchantment 与 DayEnchantment（含全部副槽）
                 var expectedNonCombatEnch = origCard.HourEnchantment ?? origCard.DayEnchantment ?? origCard.PermanentEnchantment;
-                if (!string.Equals(origCard.Enchantment, expectedNonCombatEnch, StringComparison.Ordinal))
+                if (origCard.CombatEnchantments.Count > 0
+                    || !string.Equals(origCard.Enchantment, expectedNonCombatEnch, StringComparison.Ordinal))
                     origCard.RemoveEnchantment(DurationTarget.Combat);
             }
 

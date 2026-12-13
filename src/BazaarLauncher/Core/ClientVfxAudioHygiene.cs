@@ -34,14 +34,52 @@ internal static class ClientVfxAudioHygiene
     private static MethodInfo _vfxMgrClearEmittersMethod;
     private static MethodInfo _vfxMgrClearDirectorsMethod;
 
-    // #1595/#1596 黄雾（沙暴特效）残留根治：原版 SandstormController.OnCombatEnded 错误调用 StopCoroutine(SandstormCountdown())
-    // 且 _sandstorm.Stop() 未回零 Evaluate 与清空子粒子，导致沙暴黄雾穿透战斗残留于事件/卡牌后方或遮挡上半屏/背包
+    // #1595/#1596 + B115 沙暴黄雾/局内残留红线根治：
+    //   1. SandstormController.OnCombatEnded 错误调用 StopCoroutine(SandstormCountdown()) 且未清子粒子/LineRenderer/TrailRenderer；
+    //   2. BazaarVFXManager.sandstorm 为独立 PlayableDirector，仅 Stop() 未回零 Evaluate；
+    //   3. VFXManager.emitters/playableDirectors 与 BazaarVFXManager.emitters/takeovers 跨战斗长驻，且 Emitter 弹体与光束
+    //      （AnimatedLineRenderer / BeamRenderer / BeamEmitter / TrailRenderer）在战斗结束或提前取消时未统一熄灭；
+    //   4. 诊断包 7 次 PooledScrollRectBase.HandleNavigation 越界异常（原版基类漏了 index - 1 < parent.childCount）。
     private static Type _sandstormType;
     private static FieldInfo _sandstormDirectorField;
     private static MethodInfo _sandstormOnCombatEndedMethod;
+    private static Type _bazaarVfxMgrType;
+    private static FieldInfo _bazaarVfxMgrSandstormField;
+    private static FieldInfo _bazaarVfxMgrEmittersField;
+    private static FieldInfo _bazaarVfxMgrTakeoversField;
+    private static MethodInfo _bazaarVfxMgrCombatPlaybackDoneMethod;
+    private static FieldInfo _bazaarVfxMgrInstanceField;
+    private static Type _animatedLineType;
+    private static FieldInfo _animatedLineRendererField;
+    private static Type _beamRendererType;
+    private static FieldInfo _beamRendererMeshField;
+    private static Type _beamEmitterType;
+    private static FieldInfo _beamEmitterBeamsField;
+    private static Type _skillVfxCtrlType;
+    private static FieldInfo _skillVfxPickerBeamField;
+    private static MethodInfo _itemVfxResetCooldownMethod;
+    private static Type _abilityVfxType;
+    private static FieldInfo _abilityVfxEmitterField;
+    private static FieldInfo _abilityVfxProjectileField;
+    private static FieldInfo _abilityVfxDirectorField;
+    private static Type _pooledScrollRectBaseType;
+    private static MethodInfo _pooledScrollHandleNavMethod;
     private static PropertyInfo _playableDirectorTimeProp;
     private static MethodInfo _playableDirectorStopMethod;
     private static MethodInfo _playableDirectorEvaluateMethod;
+
+    // #2651-B：L2 深度无缝重进人物头像下方经验条防隐形根钩子与幂等对账句柄
+    private static Type _boardUiCtrlType;
+    private static FieldInfo _boardUiExpBarField;
+    private static MethodInfo _boardUiInitPlayerMethod;
+    private static MethodInfo _bmOnPlayerPortraitPlacedMethod;
+    private static MethodInfo _bmIsPlayerCarpetActiveMethod;
+    private static FieldInfo _bmPlayerPortraitField;
+    private static Type _expBarCtrlType;
+    private static MethodInfo _expBarUpdateUiMethod;
+    private static MethodInfo _expBarToggleMethod;
+    private static MethodInfo _expBarGetBarMethod;
+    private static int _playerPortraitPlacedThisRun;
 
     private static Type _soundMenuHandlerType;
     private static Type _soundEventListenerType;
@@ -82,6 +120,7 @@ internal static class ClientVfxAudioHygiene
             if (_itemVfxType != null)
             {
                 _itemVfxDisableAllMethod = _itemVfxType.GetMethod("DisableAllVFX", anyInst, null, Type.EmptyTypes, null);
+                _itemVfxResetCooldownMethod = _itemVfxType.GetMethod("ResetCooldownVFX", anyInst, null, Type.EmptyTypes, null);
             }
         }
         if (_vfxMgrType == null)
@@ -93,6 +132,75 @@ internal static class ClientVfxAudioHygiene
                 _vfxMgrDirectorsField = _vfxMgrType.GetField("playableDirectors", anyInst);
                 _vfxMgrClearEmittersMethod = _vfxMgrType.GetMethod("ClearEmitters", anyInst, null, Type.EmptyTypes, null);
                 _vfxMgrClearDirectorsMethod = _vfxMgrType.GetMethod("ClearPlayableDirectors", anyInst, null, Type.EmptyTypes, null);
+            }
+        }
+        if (_bazaarVfxMgrType == null)
+        {
+            _bazaarVfxMgrType = GameInspector.FindTypeSafe("TheBazaar.BazaarVFXManager", "BazaarVFXManager");
+            if (_bazaarVfxMgrType != null)
+            {
+                const BindingFlags anyStaticFlat = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.FlattenHierarchy;
+                _bazaarVfxMgrSandstormField = _bazaarVfxMgrType.GetField("sandstorm", anyInst);
+                _bazaarVfxMgrEmittersField = _bazaarVfxMgrType.GetField("emitters", anyInst);
+                _bazaarVfxMgrTakeoversField = _bazaarVfxMgrType.GetField("takeovers", anyInst);
+                _bazaarVfxMgrCombatPlaybackDoneMethod = _bazaarVfxMgrType.GetMethod("CombatPlaybackDone", anyInst);
+                _bazaarVfxMgrInstanceField = _bazaarVfxMgrType.GetField("Instance", anyStaticFlat);
+            }
+        }
+        if (_animatedLineType == null)
+        {
+            _animatedLineType = GameInspector.FindTypeSafe("AnimatedLineRenderer", "TheBazaar.AnimatedLineRenderer");
+            if (_animatedLineType != null)
+            {
+                _animatedLineRendererField = _animatedLineType.GetField("line", anyInst);
+            }
+        }
+        if (_beamRendererType == null)
+        {
+            _beamRendererType = GameInspector.FindTypeSafe("BeamRenderer", "TheBazaar.BeamRenderer");
+            if (_beamRendererType != null)
+            {
+                _beamRendererMeshField = _beamRendererType.GetField("meshRenderer", anyInst);
+            }
+        }
+        if (_beamEmitterType == null)
+        {
+            _beamEmitterType = GameInspector.FindTypeSafe("BeamEmitter", "TheBazaar.BeamEmitter");
+            if (_beamEmitterType != null)
+            {
+                _beamEmitterBeamsField = _beamEmitterType.GetField("beams", anyInst);
+            }
+        }
+        if (_skillVfxCtrlType == null)
+        {
+            _skillVfxCtrlType = GameInspector.FindTypeSafe("SkillVFXController", "TheBazaar.SkillVFXController");
+            if (_skillVfxCtrlType != null)
+            {
+                _skillVfxPickerBeamField = _skillVfxCtrlType.GetField("pickerBeam", anyInst);
+            }
+        }
+        if (_abilityVfxType == null)
+        {
+            _abilityVfxType = GameInspector.FindTypeSafe("TheBazaar.AbilityVFX", "AbilityVFX");
+            if (_abilityVfxType != null)
+            {
+                _abilityVfxEmitterField = _abilityVfxType.GetField("emitter", anyInst);
+                _abilityVfxProjectileField = _abilityVfxType.GetField("projectile", anyInst);
+                _abilityVfxDirectorField = _abilityVfxType.GetField("playableDirector", anyInst);
+            }
+        }
+        if (_pooledScrollRectBaseType == null)
+        {
+            _pooledScrollRectBaseType = GameInspector.FindTypeSafe("TheBazaar.UI.PooledScrollRectBase", "PooledScrollRectBase");
+            var pooledElemType = GameInspector.FindTypeSafe("TheBazaar.UI.PooledUIElement", "PooledUIElement");
+            if (_pooledScrollRectBaseType != null && pooledElemType != null)
+            {
+                _pooledScrollHandleNavMethod = _pooledScrollRectBaseType.GetMethod(
+                    "HandleNavigation",
+                    anyInst | BindingFlags.DeclaredOnly,
+                    null,
+                    new[] { typeof(int), pooledElemType },
+                    null);
             }
         }
         if (_sandstormType == null)
@@ -118,6 +226,39 @@ internal static class ClientVfxAudioHygiene
             _soundEventListenerType = GameInspector.FindTypeSafe("TheBazaar.SoundEventListener", "SoundEventListener");
         if (_soundMgrPauseBussesMethod == null)
             _soundMgrPauseBussesMethod = typeof(SoundManager).GetMethod("PauseBusses", anyInst, null, new[] { typeof(bool) }, null);
+
+        if (_boardUiCtrlType == null)
+        {
+            _boardUiCtrlType = GameInspector.FindTypeSafe("TheBazaar.UI.Components.BoardUIController", "BoardUIController");
+            var playerType = GameInspector.FindTypeSafe("BazaarGameClient.Domain.Models.Player", "Player");
+            if (_boardUiCtrlType != null)
+            {
+                _boardUiExpBarField = _boardUiCtrlType.GetField("ExperienceBar", anyInst);
+                if (playerType != null)
+                {
+                    _boardUiInitPlayerMethod = _boardUiCtrlType.GetMethod(
+                        "Init",
+                        anyInst | BindingFlags.DeclaredOnly,
+                        null,
+                        new[] { playerType },
+                        null);
+                }
+            }
+            _expBarCtrlType = GameInspector.FindTypeSafe("TheBazaar.UI.Components.ExperienceBarController", "ExperienceBarController");
+            if (_expBarCtrlType != null)
+            {
+                if (playerType != null)
+                {
+                    _expBarUpdateUiMethod = _expBarCtrlType.GetMethod("UpdateUI", anyInst, null, new[] { playerType }, null);
+                }
+                _expBarToggleMethod = _expBarCtrlType.GetMethod("ToggleExperienceBarAndText", anyInst, null, new[] { typeof(bool) }, null);
+                _expBarGetBarMethod = _expBarCtrlType.GetMethod("GetBar", anyInst, null, Type.EmptyTypes, null);
+            }
+            var bmType = typeof(BoardManager);
+            _bmOnPlayerPortraitPlacedMethod = bmType.GetMethod("OnPlayerPortraitPlaced", anyInst | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null);
+            _bmIsPlayerCarpetActiveMethod = bmType.GetMethod("IsPlayerCarpetActive", anyInst, null, Type.EmptyTypes, null);
+            _bmPlayerPortraitField = bmType.GetField("playerPortrait", anyInst);
+        }
 
         if (_sfxStopSfxMethod == null)
         {
@@ -190,7 +331,7 @@ internal static class ClientVfxAudioHygiene
                 label: "Hygiene.B040.VFXManager.ClearPlayableDirectors");
         }
 
-        // 3b. 修复 SandstormController.OnCombatEnded 沙暴黄雾协程与粒子残留（#1595/#1596）
+        // 3b. 修复 SandstormController.OnCombatEnded 沙暴黄雾与红线特效残留（#1595/#1596/B115）
         if (_sandstormOnCombatEndedMethod != null)
         {
             patcher.TryPatchMethod(
@@ -198,6 +339,26 @@ internal static class ClientVfxAudioHygiene
                 postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(SandstormOnCombatEndedPostfix)),
                 optional: true,
                 label: "Hygiene.B040.SandstormController.OnCombatEnded");
+        }
+
+        // 3c. B115：BazaarVFXManager.CombatPlaybackDone 同步归零独立 sandstorm PlayableDirector 并清扫战斗光束/拖尾残留
+        if (_bazaarVfxMgrCombatPlaybackDoneMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _bazaarVfxMgrCombatPlaybackDoneMethod,
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(BazaarVfxCombatPlaybackDonePostfix)),
+                optional: true,
+                label: "Hygiene.B115.BazaarVFXManager.CombatPlaybackDone");
+        }
+
+        // 3d. 诊断包 7 次 PooledScrollRectBase.HandleNavigation Transform child out of bounds 根治（原版基类漏校验 parent.childCount）
+        if (_pooledScrollHandleNavMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _pooledScrollHandleNavMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(PooledScrollHandleNavigationPrefix)),
+                optional: true,
+                label: "Hygiene.B115.PooledScrollRectBase.HandleNavigation");
         }
 
         // 4. 修复 SoundMenuHandler.OnSceneChanged 在 MenuStarted==true 回主菜单及进入 GameScene 时漏停 EndOfRunSnapshot / LoadingScreenSnapshot
@@ -232,6 +393,139 @@ internal static class ClientVfxAudioHygiene
                 prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardControllerTwoStepTapPrefix)),
                 optional: true,
                 label: "Hygiene.B032.CardController.ResolveMobilePassThroughTap");
+        }
+
+        // 6. #2651-B 根治 L2 深度无缝重进人物头像下方经验条因 Init/PlayerPortraitPlaced 竞态永久隐藏
+        if (_boardUiInitPlayerMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _boardUiInitPlayerMethod,
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(BoardUiControllerInitPlayerPostfix)),
+                optional: true,
+                label: "Hygiene.B116.BoardUIController.Init");
+        }
+        if (_bmOnPlayerPortraitPlacedMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _bmOnPlayerPortraitPlacedMethod,
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(BoardManagerOnPlayerPortraitPlacedPostfix)),
+                optional: true,
+                label: "Hygiene.B116.BoardManager.OnPlayerPortraitPlaced");
+        }
+    }
+
+    internal static void ResetPlayerPortraitPlacedTracking()
+    {
+        Interlocked.Exchange(ref _playerPortraitPlacedThisRun, 0);
+    }
+
+    private static void BoardUiControllerInitPlayerPostfix(object __instance, object player)
+    {
+        try
+        {
+            if (__instance == null || player == null || !ReferenceEquals(player, Data.Run?.Player))
+                return;
+            // 若 BoardUIController.Init 晚于 OnPlayerPortraitPlaced 执行，原版第 185 行会把经验条重新关灯且永不再收事件；
+            // 此处按真值表即时补刷显形
+            ReconcilePlayerExperienceBarVisibility(explicitBoardUi: __instance);
+        }
+        catch { }
+    }
+
+    private static void BoardManagerOnPlayerPortraitPlacedPostfix()
+    {
+        try
+        {
+            Interlocked.Exchange(ref _playerPortraitPlacedThisRun, 1);
+            ReconcilePlayerExperienceBarVisibility(explicitBoardUi: null);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// #2651-B 幂等经验条可见性对账（零 Update 轮询，供原版根钩子与 L2 重进就绪回调共用）：
+    /// 仅在棋盘就绪、玩家头像已落位可见、非 PVP 铺地毯隐藏期且经验条仍隐藏时，强制刷新数据并重新点亮经验条与等级文字。
+    /// </summary>
+    internal static void ReconcilePlayerExperienceBarVisibility(object explicitBoardUi = null)
+    {
+        try
+        {
+            EnsureMetadataBound();
+            var bm = Singleton<BoardManager>.Instance;
+            var player = Data.Run?.Player;
+            bool boardReady = bm != null && bm.IsInitialized && player != null;
+            if (!boardReady) return;
+
+            bool portraitVisible = Volatile.Read(ref _playerPortraitPlacedThisRun) != 0;
+            if (!portraitVisible && _bmIsPlayerCarpetActiveMethod != null)
+            {
+                try
+                {
+                    if (_bmIsPlayerCarpetActiveMethod.Invoke(bm, null) is bool active && active)
+                        portraitVisible = true;
+                }
+                catch { }
+            }
+            if (!portraitVisible && _bmPlayerPortraitField?.GetValue(bm) is GameObject portraitGo && portraitGo != null && portraitGo.activeInHierarchy)
+            {
+                portraitVisible = true;
+            }
+
+            string curAppState = GameInspector.GetAppStateName() ?? string.Empty;
+            bool isPvpCarpetHiding = string.Equals(curAppState, "PVPCombatState", StringComparison.Ordinal)
+                && !portraitVisible;
+
+            object expBar = null;
+            if (explicitBoardUi != null && _boardUiExpBarField != null)
+            {
+                expBar = _boardUiExpBarField.GetValue(explicitBoardUi);
+            }
+            if (expBar == null)
+            {
+                expBar = Data.PlayerExperienceBar;
+            }
+            if (expBar == null)
+            {
+                var gsm = Singleton<GameServiceManager>.Instance;
+                if (gsm != null && gsm.playerBoardUI != null && _boardUiExpBarField != null)
+                {
+                    expBar = _boardUiExpBarField.GetValue(gsm.playerBoardUI);
+                }
+            }
+            if (expBar == null || (expBar is UnityEngine.Object euo && euo == null))
+                return;
+
+            bool barVisible = false;
+            if (_expBarGetBarMethod != null && _expBarCtrlType != null && _expBarCtrlType.IsInstanceOfType(expBar))
+            {
+                if (_expBarGetBarMethod.Invoke(expBar, null) is GameObject barGo && barGo != null)
+                {
+                    barVisible = barGo.activeInHierarchy;
+                }
+            }
+
+            if (!ClientLifecycleDecisionMath.ShouldForceRevealPlayerExperienceBar(
+                isInRunBoardReady: boardReady,
+                isPlayerPortraitPlacedOrVisible: portraitVisible,
+                isPvpCarpetHidingPhase: isPvpCarpetHiding,
+                isExperienceBarVisible: barVisible))
+            {
+                return;
+            }
+
+            if (_expBarCtrlType != null && _expBarCtrlType.IsInstanceOfType(expBar))
+            {
+                try { _expBarUpdateUiMethod?.Invoke(expBar, new object[] { player }); } catch { }
+                try { _expBarToggleMethod?.Invoke(expBar, new object[] { true }); } catch { }
+            }
+            else if (expBar is TheBazaar.SequenceFramework.VisualSequences.IPlayerExperienceBar ifaceBar)
+            {
+                try { ifaceBar.ToggleExperienceBarAndText(true); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("ClientVfxAudioHygiene.ReconcilePlayerExperienceBarVisibility", ex);
         }
     }
 
@@ -272,9 +566,32 @@ internal static class ClientVfxAudioHygiene
         => StopParticlesInVfxManagerDict(__instance, _vfxMgrDirectorsField, destroyGameObjects: false);
 
     private static void SandstormOnCombatEndedPostfix(object __instance)
-        => SanitizeSandstormController(__instance);
+    {
+        SanitizeSandstormController(__instance);
+        SanitizeBazaarVfxManagerSandstorm();
+    }
 
-    /// <summary>彻底停止沙暴倒计时协程、回零 PlayableDirector 并清空全部沙暴黄雾子粒子。</summary>
+    private static void BazaarVfxCombatPlaybackDonePostfix()
+        => SanitizeCombatResidualVfxAndLines(onlyWhenOutOfCombat: false, purgeOrphanProjectiles: false);
+
+    private static bool PooledScrollHandleNavigationPrefix(ref int index, object newElement)
+    {
+        if (newElement is not Component elemComp || elemComp == null || elemComp.transform == null)
+            return false;
+        Transform parent = elemComp.transform.parent;
+        if (parent == null)
+            return false;
+        int safeIdx = ClientLifecycleDecisionMath.ResolveSafePooledSiblingIndex(
+            requestedIndex: index,
+            actualSiblingIndex: elemComp.transform.GetSiblingIndex(),
+            parentChildCount: parent.childCount);
+        if (safeIdx < 0)
+            return false;
+        index = safeIdx;
+        return true;
+    }
+
+    /// <summary>彻底停止沙暴倒计时协程、回零 PlayableDirector 并清空全部沙暴黄雾子粒子/拖尾/线条。</summary>
     internal static void SanitizeSandstormController(object sandstormCtrl)
     {
         if (sandstormCtrl == null) return;
@@ -284,53 +601,374 @@ internal static class ClientVfxAudioHygiene
             if (sandstormCtrl is MonoBehaviour mb && mb != null)
             {
                 try { mb.StopAllCoroutines(); } catch { }
-                StopAndClearAllChildParticles(mb.gameObject);
+                StopAndClearAllVisualEffectsUnder(mb.gameObject, disableLineRenderers: true);
             }
             var director = _sandstormDirectorField?.GetValue(sandstormCtrl);
-            if (director != null && (!(director is UnityEngine.Object duo) || duo != null))
+            SanitizePlayableDirectorAndChildren(director, disableLineRenderers: true);
+        }
+        catch { }
+    }
+
+    private static void SanitizePlayableDirectorAndChildren(object director, bool disableLineRenderers)
+    {
+        if (director == null || (director is UnityEngine.Object duo && duo == null)) return;
+        // B115（M775A366130F0.jpg 实拍核验）：Unity Timeline 必须先 time=0 -> Evaluate() 将 ActivationTrack /
+        // Shader / 沙暴横贯全屏红线与黄雾归回第 0 帧隐藏态，再调用 Stop() 销毁 PlayableGraph，绝不可反序留驻 Paused 图
+        try { _playableDirectorTimeProp?.SetValue(director, 0.0, null); } catch { }
+        try { _playableDirectorEvaluateMethod?.Invoke(director, null); } catch { }
+        try { _playableDirectorStopMethod?.Invoke(director, null); } catch { }
+        if (director is Component comp && comp != null && comp.gameObject != null)
+        {
+            StopAndClearAllVisualEffectsUnder(comp.gameObject, disableLineRenderers);
+        }
+    }
+
+    private static object TryGetBazaarVfxManagerInstance()
+    {
+        try
+        {
+            if (_bazaarVfxMgrInstanceField != null)
             {
-                try { _playableDirectorStopMethod?.Invoke(director, null); } catch { }
-                try { _playableDirectorTimeProp?.SetValue(director, 0.0, null); } catch { }
-                try { _playableDirectorEvaluateMethod?.Invoke(director, null); } catch { }
-                if (director is Component comp && comp != null && comp.gameObject != null)
+                var inst = _bazaarVfxMgrInstanceField.GetValue(null);
+                if (inst != null && (!(inst is UnityEngine.Object uo) || uo != null))
+                    return inst;
+            }
+            if (_bazaarVfxMgrType != null)
+            {
+                return UnityEngine.Object.FindFirstObjectByType(_bazaarVfxMgrType);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static void SanitizeBazaarVfxManagerSandstorm()
+    {
+        try
+        {
+            EnsureMetadataBound();
+            var bvm = TryGetBazaarVfxManagerInstance();
+            if (bvm == null) return;
+            var sandDir = _bazaarVfxMgrSandstormField?.GetValue(bvm);
+            SanitizePlayableDirectorAndChildren(sandDir, disableLineRenderers: true);
+        }
+        catch { }
+    }
+
+    private static void StopAndClearAllVisualEffectsUnder(GameObject root, bool disableLineRenderers)
+    {
+        if (root == null) return;
+        try
+        {
+            var particles = root.GetComponentsInChildren<ParticleSystem>(includeInactive: true);
+            if (particles != null)
+            {
+                for (int i = 0; i < particles.Length; i++)
                 {
-                    StopAndClearAllChildParticles(comp.gameObject);
+                    var ps = particles[i];
+                    if (ps == null) continue;
+                    try { ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
+                    try { ps.Clear(true); } catch { }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            var trails = root.GetComponentsInChildren<TrailRenderer>(includeInactive: true);
+            if (trails != null)
+            {
+                for (int i = 0; i < trails.Length; i++)
+                {
+                    var tr = trails[i];
+                    if (tr == null) continue;
+                    try { tr.Clear(); } catch { }
+                }
+            }
+        }
+        catch { }
+
+        if (!disableLineRenderers) return;
+
+        try
+        {
+            if (_animatedLineType != null)
+            {
+                var animLines = root.GetComponentsInChildren(_animatedLineType, includeInactive: true);
+                if (animLines != null)
+                {
+                    for (int i = 0; i < animLines.Length; i++)
+                    {
+                        if (animLines[i] is MonoBehaviour mb && mb != null)
+                        {
+                            try { mb.StopAllCoroutines(); } catch { }
+                        }
+                        if (_animatedLineRendererField?.GetValue(animLines[i]) is LineRenderer lr && lr != null)
+                        {
+                            try { lr.enabled = false; } catch { }
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (_beamRendererType != null)
+            {
+                var beamRenderers = root.GetComponentsInChildren(_beamRendererType, includeInactive: true);
+                if (beamRenderers != null)
+                {
+                    for (int i = 0; i < beamRenderers.Length; i++)
+                    {
+                        if (beamRenderers[i] is MonoBehaviour mb && mb != null)
+                        {
+                            try { mb.StopAllCoroutines(); } catch { }
+                        }
+                        if (_beamRendererMeshField?.GetValue(beamRenderers[i]) is MeshRenderer mr && mr != null)
+                        {
+                            try { mr.enabled = false; } catch { }
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (_beamEmitterType != null)
+            {
+                var beamEmitters = root.GetComponentsInChildren(_beamEmitterType, includeInactive: true);
+                if (beamEmitters != null)
+                {
+                    for (int i = 0; i < beamEmitters.Length; i++)
+                    {
+                        if (beamEmitters[i] is MonoBehaviour mb && mb != null)
+                        {
+                            try { mb.StopAllCoroutines(); } catch { }
+                        }
+                        if (_beamEmitterBeamsField?.GetValue(beamEmitters[i]) is IList beamList)
+                        {
+                            for (int b = 0; b < beamList.Count; b++)
+                            {
+                                if (beamList[b] is LineRenderer blr && blr != null)
+                                {
+                                    try { blr.enabled = false; } catch { }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            var lines = root.GetComponentsInChildren<LineRenderer>(includeInactive: true);
+            if (lines != null)
+            {
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    var lr = lines[i];
+                    if (lr == null) continue;
+                    try { lr.enabled = false; } catch { }
                 }
             }
         }
         catch { }
     }
 
-    private static void StopAndClearAllChildParticles(GameObject root)
-    {
-        if (root == null) return;
-        try
-        {
-            var particles = root.GetComponentsInChildren<ParticleSystem>(includeInactive: true);
-            if (particles == null) return;
-            for (int i = 0; i < particles.Length; i++)
-            {
-                var ps = particles[i];
-                if (ps == null) continue;
-                try { ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
-                try { ps.Clear(true); } catch { }
-            }
-        }
-        catch { }
-    }
-
-    /// <summary>清理场景中全部 SandstormController 残留沙暴黄雾（供 L1 重置与离战切态调用）。</summary>
+    /// <summary>清理场景中全部 SandstormController 与 BazaarVFXManager.sandstorm 残留沙暴特效。</summary>
     internal static void SanitizeAllSandstormControllersForReset()
     {
         try
         {
             EnsureMetadataBound();
-            if (_sandstormType == null) return;
-            var all = UnityEngine.Object.FindObjectsByType(_sandstormType, FindObjectsInactive.Include, FindObjectsSortMode.None);
-            if (all == null) return;
-            for (int i = 0; i < all.Length; i++)
+            if (_sandstormType != null)
             {
-                SanitizeSandstormController(all[i]);
+                var all = UnityEngine.Object.FindObjectsByType(_sandstormType, FindObjectsInactive.Include, FindObjectsSortMode.None);
+                if (all != null)
+                {
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        SanitizeSandstormController(all[i]);
+                    }
+                }
+            }
+        }
+        catch { }
+        SanitizeBazaarVfxManagerSandstorm();
+    }
+
+    /// <summary>
+    /// B115 战斗结束 / 退出回放 / 离战切态统一视效清扫中枢（零每帧轮询，严格事件驱动）：
+    ///   1. 双沙暴 PlayableDirector（SandstormController + BazaarVFXManager.sandstorm）停协程/回零/清粒子与线框；
+    ///   2. 停止 VFXManager.emitters/playableDirectors 与 BazaarVFXManager.emitters/takeovers 上残留粒子/TrailRenderer/
+    ///      AnimatedLineRenderer/BeamRenderer/LineRenderer（保留 emitters 热缓存与 SoundProjectile 委托）；
+    ///   3. 离战稳态时同步隐藏未在拖拽的 SkillVFXController.pickerBeam，并回收场景中卡死的独立战斗弹体/光束 AbilityVFX。
+    /// </summary>
+    internal static void SanitizeCombatResidualVfxAndLines(bool onlyWhenOutOfCombat, bool purgeOrphanProjectiles)
+    {
+        try
+        {
+            if (onlyWhenOutOfCombat)
+            {
+                var curState = GameInspector.GetCurrentAppState();
+                string stName = curState?.GetType().Name ?? string.Empty;
+                if (stName is "CombatState" or "PVPCombatState")
+                    return;
+                if (stName == "ReplayState" && GameInspector.GetMember(curState, "IsReplaying") is bool rep && rep)
+                    return;
+            }
+
+            EnsureMetadataBound();
+
+            // 1. 双沙暴控制器与 PlayableDirector 彻底清零
+            SanitizeAllSandstormControllersForReset();
+
+            // 2. 清扫 VFXManager.emitters & playableDirectors（不销毁 emitters 字典，保留热缓存与受击音效）
+            if (_vfxMgrType != null)
+            {
+                var vfxMgrs = UnityEngine.Object.FindObjectsByType(_vfxMgrType, FindObjectsInactive.Include, FindObjectsSortMode.None);
+                if (vfxMgrs != null)
+                {
+                    for (int i = 0; i < vfxMgrs.Length; i++)
+                    {
+                        var vm = vfxMgrs[i];
+                        if (vm == null) continue;
+                        StopParticlesInVfxManagerDict(vm, _vfxMgrEmittersField, destroyGameObjects: false, resetPlayableDirectors: true);
+                        StopParticlesInVfxManagerDict(vm, _vfxMgrDirectorsField, destroyGameObjects: false, resetPlayableDirectors: true);
+                    }
+                }
+            }
+
+            // 3. 清扫 BazaarVFXManager.emitters & takeovers
+            var bvm = TryGetBazaarVfxManagerInstance();
+            if (bvm != null)
+            {
+                StopParticlesInVfxManagerDict(bvm, _bazaarVfxMgrEmittersField, destroyGameObjects: false, resetPlayableDirectors: true);
+                StopParticlesInVfxManagerDict(bvm, _bazaarVfxMgrTakeoversField, destroyGameObjects: false, resetPlayableDirectors: true);
+            }
+
+            // 4. 离战态额外清扫：隐藏残留 SkillVFXController.pickerBeam、熄灭场景中粘滞的战斗光束/孤儿弹体
+            if (purgeOrphanProjectiles)
+            {
+                bool dragging = false;
+                try { dragging = CardController.IsAnyCardDragging; } catch { }
+
+                if (!dragging && _skillVfxCtrlType != null && _skillVfxPickerBeamField != null)
+                {
+                    var skillVfxs = UnityEngine.Object.FindObjectsByType(_skillVfxCtrlType, FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                    if (skillVfxs != null)
+                    {
+                        for (int i = 0; i < skillVfxs.Length; i++)
+                        {
+                            if (_skillVfxPickerBeamField.GetValue(skillVfxs[i]) is Component pb && pb != null && pb.gameObject != null && pb.gameObject.activeSelf)
+                            {
+                                StopAndClearAllVisualEffectsUnder(pb.gameObject, disableLineRenderers: true);
+                                try { pb.gameObject.SetActive(false); } catch { }
+                            }
+                        }
+                    }
+                }
+
+                if (_animatedLineType != null)
+                {
+                    var activeLines = UnityEngine.Object.FindObjectsByType(_animatedLineType, FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                    if (activeLines != null)
+                    {
+                        for (int i = 0; i < activeLines.Length; i++)
+                        {
+                            if (activeLines[i] is MonoBehaviour mb && mb != null)
+                            {
+                                try { mb.StopAllCoroutines(); } catch { }
+                            }
+                            if (_animatedLineRendererField?.GetValue(activeLines[i]) is LineRenderer lr && lr != null && lr.enabled)
+                            {
+                                try { lr.enabled = false; } catch { }
+                            }
+                        }
+                    }
+                }
+
+                if (_beamRendererType != null)
+                {
+                    var activeBeams = UnityEngine.Object.FindObjectsByType(_beamRendererType, FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                    if (activeBeams != null)
+                    {
+                        for (int i = 0; i < activeBeams.Length; i++)
+                        {
+                            if (activeBeams[i] is MonoBehaviour mb && mb != null)
+                            {
+                                try { mb.StopAllCoroutines(); } catch { }
+                            }
+                            if (_beamRendererMeshField?.GetValue(activeBeams[i]) is MeshRenderer mr && mr != null && mr.enabled)
+                            {
+                                try { mr.enabled = false; } catch { }
+                            }
+                        }
+                    }
+                }
+
+                // 回收场景中仍激活的独立非 Emitter 战斗 AbilityVFX（例如跨战斗卡死的光束/弹体对象）
+                if (_abilityVfxType != null)
+                {
+                    var activeAbilityVfxs = UnityEngine.Object.FindObjectsByType(_abilityVfxType, FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                    if (activeAbilityVfxs != null)
+                    {
+                        for (int i = 0; i < activeAbilityVfxs.Length; i++)
+                        {
+                            var av = activeAbilityVfxs[i];
+                            if (av is not Component comp || comp == null || comp.gameObject == null) continue;
+                            // 仅处理战斗残留：非 Emitter 的独立对象若仍处于 activeInHierarchy 则停止视效并归池
+                            var emitterObj = _abilityVfxEmitterField?.GetValue(av);
+                            bool hasEmitter = emitterObj != null && (!(emitterObj is UnityEngine.Object euo) || euo != null);
+                            if (hasEmitter)
+                            {
+                                StopAndClearAllVisualEffectsUnder(comp.gameObject, disableLineRenderers: true);
+                                continue;
+                            }
+                            if (comp.gameObject.activeInHierarchy)
+                            {
+                                if (_abilityVfxProjectileField?.GetValue(av) is MonoBehaviour projMb && projMb != null)
+                                {
+                                    try { projMb.StopAllCoroutines(); } catch { }
+                                }
+                                StopAndClearAllVisualEffectsUnder(comp.gameObject, disableLineRenderers: true);
+                                var dirObj = _abilityVfxDirectorField?.GetValue(av);
+                                SanitizePlayableDirectorAndChildren(dirObj, disableLineRenderers: true);
+                                if (comp.gameObject.TryGetComponent<Poolable>(out var poolable) && poolable != null && !poolable.InPool)
+                                {
+                                    try { comp.gameObject.PoolObject(); } catch { }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("ClientVfxAudioHygiene.SanitizeCombatResidualVfxAndLines", ex);
+        }
+    }
+
+    /// <summary>供离战逐卡清扫复用：复位 ItemVFXController.activeCooldown 防止红/蓝读条线粘滞于卡面。</summary>
+    internal static void ResetItemCooldownVfxSafe(object itemCtrl)
+    {
+        if (itemCtrl is not Component comp || comp == null) return;
+        try
+        {
+            EnsureMetadataBound();
+            if (_itemVfxType == null || _itemVfxResetCooldownMethod == null) return;
+            var itemVfx = comp.GetComponentInChildren(_itemVfxType, includeInactive: true);
+            if (itemVfx != null)
+            {
+                _itemVfxResetCooldownMethod.Invoke(itemVfx, null);
             }
         }
         catch { }
@@ -338,6 +976,10 @@ internal static class ClientVfxAudioHygiene
 
     private static void SoundMenuHandlerOnSceneChangedPostfix(SceneID activeScene)
     {
+        if (activeScene == SceneID.HeroSelectScene)
+        {
+            ResetPlayerPortraitPlacedTracking();
+        }
         if (activeScene is SceneID.HeroSelectScene or SceneID.GameScene)
         {
             RestoreAudioBussesAndStopStuckSnapshots(logTag: null);
@@ -403,7 +1045,7 @@ internal static class ClientVfxAudioHygiene
         }
     }
 
-    private static void StopParticlesInVfxManagerDict(object vfxMgr, FieldInfo dictField, bool destroyGameObjects)
+    private static void StopParticlesInVfxManagerDict(object vfxMgr, FieldInfo dictField, bool destroyGameObjects, bool resetPlayableDirectors = false)
     {
         if (vfxMgr == null || dictField == null) return;
         try
@@ -423,19 +1065,26 @@ internal static class ClientVfxAudioHygiene
             {
                 var go = gos[i];
                 if (go == null) continue;
-                try
+                StopAndClearAllVisualEffectsUnder(go, disableLineRenderers: true);
+                if (resetPlayableDirectors && _playableDirectorStopMethod != null)
                 {
-                    var particles = go.GetComponentsInChildren<ParticleSystem>(includeInactive: true);
-                    if (particles != null)
+                    try
                     {
-                        for (int p = 0; p < particles.Length; p++)
+                        var dirType = _playableDirectorStopMethod.DeclaringType;
+                        if (dirType != null)
                         {
-                            if (particles[p] != null)
-                                particles[p].Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                            var dirs = go.GetComponentsInChildren(dirType, includeInactive: true);
+                            if (dirs != null)
+                            {
+                                for (int d = 0; d < dirs.Length; d++)
+                                {
+                                    SanitizePlayableDirectorAndChildren(dirs[d], disableLineRenderers: true);
+                                }
+                            }
                         }
                     }
+                    catch { }
                 }
-                catch { }
                 if (destroyGameObjects)
                 {
                     try { go.SetActive(false); } catch { }
@@ -587,8 +1236,10 @@ internal static class ClientVfxAudioHygiene
                 {
                     await Task.Delay(400);
                     RestoreAudioBussesAndStopStuckSnapshots(logTag);
+                    ReconcilePlayerExperienceBarVisibility();
                     await Task.Delay(1000);
                     RestoreAudioBussesAndStopStuckSnapshots(logTag: null);
+                    ReconcilePlayerExperienceBarVisibility();
                     return;
                 }
             }

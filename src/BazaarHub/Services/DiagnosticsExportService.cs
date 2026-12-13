@@ -17,7 +17,9 @@ namespace BazaarHub.Services;
 /// </summary>
 public sealed class DiagnosticsExportService
 {
-    private const int MaxCompactBundleUtf8Bytes = 140 * 1024;
+    private const int MaxCompactBundleUtf8Bytes = 256 * 1024;
+    private const int PlainUploadByteThreshold = 240 * 1024;
+    private const int MaxIncidentSnapshotChars = 180_000;
     private const int MaxTailReadBytes = 64 * 1024;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -94,7 +96,41 @@ public sealed class DiagnosticsExportService
     }
 
     /// <summary>
-    /// 生成轻量化、自动脱敏且严格 ≤ 140 KB 的纯文本 PC 诊断包（含 GPU/OS/插件版本、Unity 异常环、BepInEx 尾部报错与服务端快照）。
+    /// 按需向指定服务端拉取 GET /api/diagnostics/incident-snapshot 全要素实战黑匣子快照（活局 + 最近 20 盘战斗日志，离线或旧服务端时静默降级）。
+    /// </summary>
+    public static async Task<string?> TryFetchServerIncidentSnapshotAsync(
+        string? serverBase,
+        string format = "text",
+        int combats = 20,
+        CancellationToken cancellationToken = default)
+    {
+        string normalized = LauncherConfigService.NormalizeServerUrl(serverBase);
+        if (string.IsNullOrWhiteSpace(normalized)) return null;
+
+        string safeFormat = string.Equals(format, "json", StringComparison.OrdinalIgnoreCase) ? "json" : "text";
+        int safeCombats = Math.Clamp(combats, 0, 20);
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd($"BazaarHub/{LauncherConstants.HubVersion}");
+            string url = $"{normalized}/api/diagnostics/incident-snapshot?format={safeFormat}&combats={safeCombats}&maxBytes=180000";
+            using var resp = await http.GetAsync(url, cancellationToken);
+            if (!resp.IsSuccessStatusCode) return null;
+            string body = await resp.Content.ReadAsStringAsync(cancellationToken);
+            return string.IsNullOrWhiteSpace(body) ? null : SanitizeDiagnosticText(body);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 生成轻量化、自动脱敏且严格 ≤ 256 KB 的纯文本 PC 诊断包（含 GPU/OS/插件版本、Unity 异常环、BepInEx 尾部报错、服务端全要素实战快照与最近 20 盘战斗日志）。
     /// </summary>
     public async Task<string> BuildCompactBundleTextAsync(
         string? gameDir,
@@ -102,7 +138,8 @@ public sealed class DiagnosticsExportService
         IEnumerable<string> sessionLogs,
         string? unityLogDirOverride = null,
         string? preFetchedServerBundle = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? preFetchedIncidentSnapshot = null)
     {
         var gpus = DetectGpuSummary();
         GameInstallInfo? installInfo = null;
@@ -112,7 +149,15 @@ public sealed class DiagnosticsExportService
         }
 
         string? unityLogDir = unityLogDirOverride ?? LocateUnityPlayerLogDirectory();
-        string? serverBundle = preFetchedServerBundle ?? await TryFetchServerDiagnosticsBundleAsync(primaryServerUrl, cancellationToken);
+        Task<string?> bundleTask = preFetchedServerBundle != null
+            ? Task.FromResult<string?>(preFetchedServerBundle)
+            : TryFetchServerDiagnosticsBundleAsync(primaryServerUrl, cancellationToken);
+        Task<string?> incidentTask = preFetchedIncidentSnapshot != null
+            ? Task.FromResult<string?>(preFetchedIncidentSnapshot)
+            : TryFetchServerIncidentSnapshotAsync(primaryServerUrl, "text", 20, cancellationToken);
+        await Task.WhenAll(bundleTask, incidentTask);
+        string? serverBundle = bundleTask.Result;
+        string? incidentSnapshot = incidentTask.Result;
 
         var sb = new StringBuilder(8192);
         sb.AppendLine("=== The Bazaar PC 轻量化诊断包 (BazaarHub · 自动脱敏) ===");
@@ -171,15 +216,30 @@ public sealed class DiagnosticsExportService
         foreach (string line in recentHubLogs) sb.AppendLine(line);
         sb.AppendLine();
 
-        // 5. 服务端 /api/diagnostics/bundle 快照
-        sb.AppendLine("--- 服务端 /api/diagnostics/bundle 快照 ---");
+        // 5. 服务端全要素实战黑匣子快照（活局盘面/背包/技能/多附魔/光环/货架 + 最近 20 盘战斗实战日志）
+        sb.AppendLine("--- 服务端全要素实战黑匣子快照 (/api/diagnostics/incident-snapshot, 活局+近20盘实战) ---");
+        if (string.IsNullOrWhiteSpace(incidentSnapshot))
+        {
+            sb.AppendLine("(未获取到服务端实战快照或服务端离线/未授权)");
+        }
+        else
+        {
+            sb.AppendLine(incidentSnapshot.Length <= MaxIncidentSnapshotChars
+                ? incidentSnapshot.TrimEnd()
+                : incidentSnapshot[..MaxIncidentSnapshotChars] + "\n...(truncated)");
+        }
+        sb.AppendLine();
+
+        // 6. 服务端 /api/diagnostics/bundle 补充快照
+        int bundleLimit = string.IsNullOrWhiteSpace(incidentSnapshot) ? 28_000 : 10_000;
+        sb.AppendLine("--- 服务端 /api/diagnostics/bundle 补充快照 ---");
         if (string.IsNullOrWhiteSpace(serverBundle))
         {
             sb.AppendLine("(未获取到服务端诊断快照或服务端离线)");
         }
         else
         {
-            sb.AppendLine(serverBundle.Length <= 28_000 ? serverBundle : serverBundle[..28_000] + "\n...(truncated)");
+            sb.AppendLine(serverBundle.Length <= bundleLimit ? serverBundle : serverBundle[..bundleLimit] + "\n...(truncated)");
         }
 
         string clean = SanitizeDiagnosticText(sb.ToString());
@@ -247,9 +307,13 @@ public sealed class DiagnosticsExportService
 
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
             http.DefaultRequestHeaders.UserAgent.ParseAdd($"BazaarHub/{LauncherConstants.HubVersion}");
-            using var content = new StringContent(JsonSerializer.Serialize(payload, JsonOptions), Utf8NoBom, "application/json");
+            string serialized = JsonSerializer.Serialize(payload, JsonOptions);
+            byte[] utf8Bytes = Utf8NoBom.GetBytes(serialized);
+            using HttpContent content = utf8Bytes.Length > PlainUploadByteThreshold
+                ? BuildGzipJsonContent(utf8Bytes)
+                : new StringContent(serialized, Utf8NoBom, "application/json");
             using var resp = await http.PostAsync($"{normalized}/api/diagnostics/report", content, cancellationToken);
             string body = await resp.Content.ReadAsStringAsync(cancellationToken);
 
@@ -258,10 +322,15 @@ public sealed class DiagnosticsExportService
                 return (false, $"上报失败：HTTP {(int)resp.StatusCode}");
             }
 
+            string? incidentCode = null;
             string? reportId = null;
             try
             {
                 using JsonDocument doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("incidentCode", out JsonElement incProp) && incProp.ValueKind == JsonValueKind.String)
+                {
+                    incidentCode = incProp.GetString();
+                }
                 if (doc.RootElement.TryGetProperty("reportId", out JsonElement idProp) && idProp.ValueKind == JsonValueKind.String)
                 {
                     reportId = idProp.GetString();
@@ -269,9 +338,10 @@ public sealed class DiagnosticsExportService
             }
             catch { }
 
-            return (true, string.IsNullOrWhiteSpace(reportId)
-                ? "脱敏诊断包已成功上报至服务端。"
-                : $"脱敏诊断包已成功上报（报告编号：{reportId}）。");
+            string? displayCode = !string.IsNullOrWhiteSpace(incidentCode) ? incidentCode : reportId;
+            return (true, string.IsNullOrWhiteSpace(displayCode)
+                ? "脱敏诊断包已成功上报至预设云服。"
+                : $"脱敏诊断包已成功上报至预设云服（报障短码：{displayCode}）。");
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -385,13 +455,21 @@ public sealed class DiagnosticsExportService
         string? unityLogDir = unityLogDirOverride ?? LocateUnityPlayerLogDirectory();
         var detectedGpus = DetectGpuSummary();
 
-        // 优先从任一在线节点拉取一次服务端 /api/diagnostics/bundle（离线或无节点时静默跳过）
+        // 优先从任一在线节点拉取一次服务端 /api/diagnostics/bundle 与 /api/diagnostics/incident-snapshot（离线或无节点时静默跳过）
         string? serverDiagBundle = null;
+        string? incidentSnapshotText = null;
+        string? incidentSnapshotJson = null;
         string? onlineServerUrl = probeResults.FirstOrDefault(p => p.IsOnline)?.ServerUrl;
         if (!string.IsNullOrWhiteSpace(onlineServerUrl))
         {
-            log?.Invoke("[诊断] 正在拉取服务端脱敏诊断快照 (/api/diagnostics/bundle)...");
-            serverDiagBundle = await TryFetchServerDiagnosticsBundleAsync(onlineServerUrl, cancellationToken);
+            log?.Invoke("[诊断] 正在拉取服务端全要素实战黑匣子快照 (/api/diagnostics/incident-snapshot & bundle)...");
+            var tBundle = TryFetchServerDiagnosticsBundleAsync(onlineServerUrl, cancellationToken);
+            var tIncText = TryFetchServerIncidentSnapshotAsync(onlineServerUrl, "text", 20, cancellationToken);
+            var tIncJson = TryFetchServerIncidentSnapshotAsync(onlineServerUrl, "json", 20, cancellationToken);
+            await Task.WhenAll(tBundle, tIncText, tIncJson);
+            serverDiagBundle = tBundle.Result;
+            incidentSnapshotText = tIncText.Result;
+            incidentSnapshotJson = tIncJson.Result;
         }
 
         string compactBundle = await BuildCompactBundleTextAsync(
@@ -400,7 +478,8 @@ public sealed class DiagnosticsExportService
             sessionLogs,
             unityLogDirOverride: unityLogDir,
             preFetchedServerBundle: serverDiagBundle ?? string.Empty,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            preFetchedIncidentSnapshot: incidentSnapshotText ?? string.Empty);
 
         var systemInfo = new
         {
@@ -427,6 +506,14 @@ public sealed class DiagnosticsExportService
             WriteTextEntry(zip, "network-probe.json", SanitizeDiagnosticText(JsonSerializer.Serialize(probeResults, JsonOptions)));
             WriteTextEntry(zip, "hub-session.log", SanitizeDiagnosticText(string.Join(Environment.NewLine, sessionLogs)));
             WriteTextEntry(zip, "quick-diagnostics-bundle.txt", compactBundle);
+            if (!string.IsNullOrWhiteSpace(incidentSnapshotText))
+            {
+                WriteTextEntry(zip, "incident_snapshot.txt", incidentSnapshotText);
+            }
+            if (!string.IsNullOrWhiteSpace(incidentSnapshotJson))
+            {
+                WriteTextEntry(zip, "incident_snapshot.json", incidentSnapshotJson);
+            }
             if (!string.IsNullOrWhiteSpace(serverDiagBundle))
             {
                 WriteTextEntry(zip, "server-diagnostics-bundle.json", serverDiagBundle);
@@ -490,15 +577,27 @@ public sealed class DiagnosticsExportService
             @"(?i)(https?://)([^/\s:@""']+):([^/\s@""']+)@",
             "$1<REDACTED_CRED>@");
 
-        // 3. 脱敏 Authorization / Bearer / GameDriverToken / X-Workshop-Token 等凭据键值
+        // 3. 脱敏 Authorization / Bearer / GameDriverToken / X-Workshop-Token / 密码哈希 / 邮箱 / 非回环私服 IP
         text = System.Text.RegularExpressions.Regex.Replace(
             text,
-            @"(?i)(Bearer\s+)([A-Za-z0-9\-._~+/=]{6,})",
+            @"(?i)(Bearer\s+)(?!\[REDACTED\]|<REDACTED_TOKEN>)([A-Za-z0-9\-._~+/=]{6,})",
             "$1<REDACTED_TOKEN>");
         text = System.Text.RegularExpressions.Regex.Replace(
             text,
-            @"(?i)((?:GameDriverToken|AccessToken|RefreshToken|AuthToken|X-Workshop-Token|BAZAAR_WORKSHOP_TOKEN|Authorization|Password|Secret)\s*[:=]\s*""?)([^""\r\n,;]+)",
+            @"(?i)((?:GameDriverToken|AccessToken|RefreshToken|AuthToken|X-Workshop-Token|BAZAAR_WORKSHOP_TOKEN|Authorization|Password|PasswordHash|AuthSecret|AuthSecretHash|Secret)\s*[:=]\s*""?)(?!\[REDACTED|<REDACTED_)([^""\r\n,;]+)",
             "$1<REDACTED_TOKEN>");
+        text = System.Text.RegularExpressions.Regex.Replace(
+            text,
+            @"(?i)(?:\$2[aby]\$\d{2}\$[./A-Za-z0-9]{20,}|pbkdf2(?::sha\d+)?\$[^\s"",;]+|argon2(?:id|i|d)?\$[^\s"",;]+)",
+            "<REDACTED_HASH>");
+        text = System.Text.RegularExpressions.Regex.Replace(
+            text,
+            @"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b",
+            "<REDACTED_EMAIL>");
+        text = System.Text.RegularExpressions.Regex.Replace(
+            text,
+            @"(?i)(?<!Driver\s)(?<!Version\s)(?<!v)(?<![\d\.])(?!(?:127\.0\.0\.1|0\.0\.0\.0)(?![\d\.]))(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d\.])",
+            "<REDACTED_IP>");
 
         // 4. 脱敏精确本机用户名与主机名（仅长度 >= 3 时替换，避免误伤短词）
         if (!string.IsNullOrWhiteSpace(machine) && machine.Length >= 3)
@@ -575,13 +674,26 @@ public sealed class DiagnosticsExportService
         return result;
     }
 
+    private static ByteArrayContent BuildGzipJsonContent(byte[] utf8JsonBytes)
+    {
+        using var ms = new MemoryStream();
+        using (var gz = new GZipStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            gz.Write(utf8JsonBytes, 0, utf8JsonBytes.Length);
+        }
+        var content = new ByteArrayContent(ms.ToArray());
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        content.Headers.ContentEncoding.Add("gzip");
+        return content;
+    }
+
     private static string TruncateUtf8ToBudget(string text, int maxBytes)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
         byte[] bytes = Utf8NoBom.GetBytes(text);
         if (bytes.Length <= maxBytes) return text;
 
-        const string suffix = "\n...(truncated to <=140KB budget)";
+        const string suffix = "\n...(truncated to <=256KB budget)";
         int budget = Math.Max(256, maxBytes - Utf8NoBom.GetByteCount(suffix));
         int cut = budget;
         while (cut > 0 && (bytes[cut] & 0xC0) == 0x80) cut--;

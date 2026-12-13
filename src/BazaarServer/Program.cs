@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 using BazaarCore.Data;
 using BazaarServer.Accounts;
@@ -562,8 +563,101 @@ public static class BazaarStaticDataPipeline
     private static readonly object DynamicZhBuildLock = new();
 
     /// <summary>
-    /// 动态叠加外挂词典（custom_zh_overlay.json）与已启用 Mod 的 hashOverrides 至官方 SQLite zh-CN.bytes，
-    /// 使无客户端插件的安卓官方端也能自动拉取全部 950+ 补全中文词条与 Mod 哈希翻译；无覆盖条目时零开销透传原文件。
+    /// 本机新版官方中文词库旁路增量文件名（由 BazaarHub StandaloneServerHost 自动旁路同步，或管理员手动放置），
+    /// 服务端仅以 INSERT OR IGNORE 吸收底库缺失键，绝不覆盖内置官库或 custom_zh_overlay.json 高优词条。
+    /// </summary>
+    public const string LocalOfficialZhSupplementFileName = "zh-CN.local_official.bytes";
+
+    private static readonly ConcurrentDictionary<string, (long LastWriteUtcTicks, long Length, Dictionary<string, string> Map)> ZhSqliteSnapshotCache =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    private static readonly Regex ServerDriftPlaceholderRegex = new(@"\{[^{}]+\}", RegexOptions.Compiled);
+    private static readonly Regex ServerDriftAbilityStemRegex = new(@"^\{(ability|aura)\.([a-z0-9]+)(\.[a-z]+)?\}$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ServerPackageTitleRegex = new(@"^([A-Za-z][A-Za-z -]{1,30}) Package$", RegexOptions.Compiled);
+    private static readonly Regex ServerPackageDescRegex = new(@"^Get an? (?:(Bronze|Silver|Gold|Diamond)-tier )?([A-Za-z][A-Za-z -]{1,30}?)( item)? and a (related|matching) skill\.?$", RegexOptions.Compiled);
+    private static readonly Regex ServerTieredItemDescRegex = new(@"^Get an? (Bronze|Silver|Gold|Diamond)-tier ([A-Za-z][A-Za-z -]{1,30}?)( item)?( from any Hero)?\.?$", RegexOptions.Compiled);
+    private static readonly Regex ServerDestroyActionRegex = new(@"^When this is [Dd]estroyed,\s*(Burn|Poison|Shield|Heal|Regen)\s+(\{[^{}]+\}|\d+)(\.?)$", RegexOptions.Compiled);
+    private static readonly Regex ServerDestroyDamageRegex = new(@"^When this is [Dd]estroyed,\s*deal\s+(\{[^{}]+\}|\d+)\s+[Dd]amage(\.?)$", RegexOptions.Compiled);
+
+    private static readonly string[] ServerDriftValuePlaceholders =
+    [
+        "{ability.0}", "{ability.1}", "{ability.2}", "{ability.3}", "{ability.e1}",
+        "{aura.0}", "{aura.1}", "{aura.9}", "{aura.e1}", "{ability.4}", "{aura.2}", "{ability.e2}"
+    ];
+
+    private static readonly string[] ServerDriftTargetPlaceholders =
+    [
+        "{ability.0.targets}", "{ability.1.targets}", "{ability.2.targets}", "{ability.e1.targets}", "{ability.3.targets}"
+    ];
+
+    private static readonly string[] ServerDriftModPlaceholders =
+    [
+        "{ability.0.mod}", "{ability.1.mod}", "{aura.0.mod}", "{aura.1.mod}", "{aura.2.mod}", "{aura.e1.mod}", "{aura.e2.mod}"
+    ];
+
+    private static readonly (string From, string To)[] ServerEnemyAndTriggerSwaps =
+    [
+        ("an enemy", "your enemy"),
+        ("your enemy", "an enemy"),
+        ("the enemy", "your enemy"),
+        ("your enemy", "the enemy"),
+        ("an enemy", "the enemy"),
+        ("the enemy", "an enemy"),
+        ("an Enemy", "your enemy"),
+        ("an Enemy", "an enemy"),
+        ("the Enemy", "your enemy"),
+        ("When you become Enraged,", "When you Enrage,"),
+        ("When you Enrage,", "When you become Enraged,"),
+    ];
+
+    private static readonly (string From, string To)[] ServerCaseAndPluralSwaps =
+    [
+        ("Destroyed", "destroyed"),
+        ("destroyed", "Destroyed"),
+        ("Damage", "damage"),
+        ("damage", "Damage"),
+        (" seconds", " second(s)"),
+        (" second(s)", " seconds"),
+        (" second", " second(s)"),
+        (" items", " item(s)"),
+        (" item(s)", " items"),
+        (" Skills", " skills"),
+        (" skills", " Skills"),
+    ];
+
+    private static readonly Dictionary<string, string> ServerCanonicalArchetypeTagToZh = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Poison"] = "剧毒", ["Burn"] = "灼烧", ["Weapon"] = "武器", ["Weapons"] = "武器",
+        ["Shield"] = "护盾", ["Heal"] = "治疗", ["Regen"] = "生命再生", ["Freeze"] = "冻结",
+        ["Slow"] = "减速", ["Haste"] = "加速", ["Charge"] = "充能", ["Crit"] = "暴击",
+        ["Crit Chance"] = "暴击率", ["Damage"] = "伤害", ["Health"] = "生命值", ["Max Health"] = "最大生命值",
+        ["Ammo"] = "弹药", ["Aquatic"] = "水系", ["Apparel"] = "服饰", ["Core"] = "核心",
+        ["Dinosaur"] = "恐龙", ["Dragon"] = "巨龙", ["Drone"] = "无人机", ["Food"] = "食物",
+        ["Friend"] = "伙伴", ["Instrument"] = "乐器", ["Loot"] = "战利品", ["Potion"] = "药水",
+        ["Property"] = "地产", ["Ray"] = "射线", ["Reagent"] = "原料", ["Relic"] = "遗物",
+        ["Tech"] = "科技", ["Tool"] = "工具", ["Toy"] = "玩具", ["Trap"] = "陷阱",
+        ["Vehicle"] = "载具", ["Flying"] = "飞行", ["Rage"] = "怒火", ["Tempo"] = "节奏",
+        ["Lifesteal"] = "吸血", ["Economy"] = "经济", ["Economic"] = "经济", ["Gold"] = "金币",
+        ["Income"] = "收入", ["Value"] = "价值", ["Cooldown"] = "冷却", ["Heated"] = "高温",
+        ["Chilled"] = "霜冻", ["Small"] = "小型", ["Medium"] = "中型", ["Large"] = "大型",
+        ["Enchanted"] = "附魔", ["Random"] = "随机", ["Starter"] = "初始", ["Starting"] = "初始",
+        ["Skill"] = "技能", ["Item"] = "物品", ["Mystery"] = "神秘", ["Bonus"] = "额外",
+        ["Care"] = "补给", ["Utility"] = "实用", ["Defense"] = "防御", ["Offense"] = "进攻",
+        ["Speed"] = "速度", ["Heal or Regen"] = "治疗或生命再生", ["Heal and Regen"] = "治疗和生命再生",
+        ["Burn and Poison"] = "灼烧和剧毒", ["Freeze and Slow"] = "冻结和减速",
+        ["Haste and Charge"] = "加速和充能", ["Weapon and Damage"] = "武器和伤害",
+        ["Shield and Health"] = "护盾和生命值",
+    };
+
+    private static readonly Dictionary<string, string> ServerCanonicalTierToZh = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Bronze"] = "青铜", ["Silver"] = "白银", ["Gold"] = "黄金", ["Diamond"] = "钻石", ["Legendary"] = "传奇",
+    };
+
+    /// <summary>
+    /// 动态叠加外挂词典（custom_zh_overlay.json）、本机新版官方增量词库（zh-CN.local_official.bytes）、
+    /// 活跃 GameData.db 漂移自愈回填与已启用 Mod 哈希词条至官方 SQLite zh-CN.bytes，
+    /// 使 PC 与无客户端插件的安卓官方端均能自动拉取完整最新中文词条；无覆盖条目时零开销透传原文件。
     /// </summary>
     public static void UseBazaarDynamicZhCnOverlay(
         IApplicationBuilder app,
@@ -571,7 +665,9 @@ public static class BazaarStaticDataPipeline
         string stateDir,
         ServerModHost modHost)
     {
-        string baseZhPath = Path.Combine(Path.GetFullPath(dataRoot), "translations", "zh-CN.bytes");
+        string transDir = Path.Combine(Path.GetFullPath(dataRoot), "translations");
+        string baseZhPath = Path.Combine(transDir, "zh-CN.bytes");
+        string localSupplementZhPath = Path.Combine(transDir, LocalOfficialZhSupplementFileName);
         string cacheDir = Path.Combine(Path.GetFullPath(stateDir), "cache");
 
         app.Use(async (ctx, next) =>
@@ -581,10 +677,17 @@ public static class BazaarStaticDataPipeline
                 && File.Exists(baseZhPath))
             {
                 var exported = modHost.ExportMergedLocalization();
-                var effectiveOverrides = CollectEffectiveZhCnHashOverrides(exported.Document, modHost.ActiveRepository);
+                string? activeSupplement = File.Exists(localSupplementZhPath) ? localSupplementZhPath : null;
+                var effectiveOverrides = CollectEffectiveZhCnHashOverrides(
+                    exported.Document,
+                    modHost.ActiveRepository,
+                    baseZhPath,
+                    activeSupplement);
                 if (effectiveOverrides.Count > 0)
                 {
-                    string mergedPath = EnsureMergedZhCnBytesFile(baseZhPath, cacheDir, effectiveOverrides, exported.Sha256);
+                    string supplementEtag = activeSupplement != null ? ComputeCachedFileSha256Etag(activeSupplement).Trim('"') : "none";
+                    string compositeSeed = $"{exported.Sha256}|{supplementEtag}|{modHost.ActiveRepository?.CardsById.Count ?? 0}";
+                    string mergedPath = EnsureMergedZhCnBytesFile(baseZhPath, cacheDir, effectiveOverrides, compositeSeed);
                     string etag = ComputeCachedFileSha256Etag(mergedPath);
                     ctx.Response.Headers.ETag = etag;
                     ctx.Response.Headers.CacheControl = "no-cache";
@@ -613,33 +716,107 @@ public static class BazaarStaticDataPipeline
         });
     }
 
-    private static Dictionary<string, string> CollectEffectiveZhCnHashOverrides(
+    private static IReadOnlyDictionary<string, string> LoadCachedZhSqliteMap(string? sqlitePath)
+    {
+        if (string.IsNullOrWhiteSpace(sqlitePath) || !File.Exists(sqlitePath))
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            var fi = new FileInfo(sqlitePath);
+            long ticks = fi.LastWriteTimeUtc.Ticks;
+            long len = fi.Length;
+            if (ZhSqliteSnapshotCache.TryGetValue(sqlitePath, out var cached)
+                && cached.LastWriteUtcTicks == ticks
+                && cached.Length == len)
+            {
+                return cached.Map;
+            }
+
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var csb = new SqliteConnectionStringBuilder
+            {
+                DataSource = sqlitePath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+            };
+            using (var conn = new SqliteConnection(csb.ToString()))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT hash, text FROM translation";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    if (reader.IsDBNull(0) || reader.IsDBNull(1)) continue;
+                    string h = reader.GetString(0);
+                    string t = reader.GetString(1);
+                    if (!string.IsNullOrWhiteSpace(h) && !string.IsNullOrEmpty(t))
+                        map[h.Trim()] = t;
+                }
+            }
+
+            ZhSqliteSnapshotCache[sqlitePath] = (ticks, len, map);
+            return map;
+        }
+        catch
+        {
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>
+    /// 聚合最终注入动态 /translations/zh-CN.bytes 的全量哈希覆盖：
+    /// 优先级（由低到高）：
+    ///   1) 本机新版官方词库补丁（zh-CN.local_official.bytes 中缺失于底库的新词条，非破坏性增量吸收）；
+    ///   2) 活跃 GameDataRepository 缺失文本的确定性措辞/占位符漂移自愈与组合兜底（同步惠及安卓端）；
+    ///   3) 外挂词典 custom_zh_overlay.json 与已启用 Mod 的 hashOverrides / cardOverrides（最高优）。
+    /// </summary>
+    public static Dictionary<string, string> CollectEffectiveZhCnHashOverrides(
         LocalizationOverlayDocument? doc,
-        GameDataRepository? repo)
+        GameDataRepository? repo,
+        string? baseZhBytesPath = null,
+        string? localSupplementZhBytesPath = null)
     {
         var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (doc == null)
-            return merged;
+        var baseZhMap = LoadCachedZhSqliteMap(baseZhBytesPath);
 
-        if (doc.HashOverrides != null)
+        // 1. 低优先：非破坏性吸收本机新版官方词库（zh-CN.local_official.bytes）中底库尚未收录的新哈希
+        if (!string.IsNullOrWhiteSpace(localSupplementZhBytesPath) && File.Exists(localSupplementZhBytesPath))
+        {
+            var supplementMap = LoadCachedZhSqliteMap(localSupplementZhBytesPath);
+            foreach (var (k, v) in supplementMap)
+            {
+                if (!string.IsNullOrWhiteSpace(k) && !string.IsNullOrEmpty(v) && !baseZhMap.ContainsKey(k))
+                {
+                    merged[k] = v;
+                }
+            }
+        }
+
+        // 2. 高优先覆盖暂存：先收集 explicit hashOverrides + cardOverrides，用于作为漂移自愈的权威查表源
+        var explicitOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (doc?.HashOverrides != null)
         {
             foreach (var (k, v) in doc.HashOverrides)
             {
                 if (!string.IsNullOrWhiteSpace(k) && !string.IsNullOrEmpty(v))
-                    merged[k.Trim()] = v;
+                    explicitOverrides[k.Trim()] = v;
             }
         }
 
-        if (repo == null || doc.CardOverrides == null || doc.CardOverrides.Count == 0)
-            return merged;
+        static string ComputeMd5Hex(string text)
+        {
+            byte[] hash = MD5.HashData(System.Text.Encoding.UTF8.GetBytes(text));
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }
 
         static string? ResolveLocKey(BazaarCore.Models.LocalizedText? loc)
         {
             if (loc == null) return null;
             if (!string.IsNullOrWhiteSpace(loc.Key)) return loc.Key.Trim();
             if (string.IsNullOrWhiteSpace(loc.Text)) return null;
-            byte[] hash = MD5.HashData(System.Text.Encoding.UTF8.GetBytes(loc.Text));
-            return Convert.ToHexString(hash).ToLowerInvariant();
+            return ComputeMd5Hex(loc.Text);
         }
 
         static void PutIfValid(Dictionary<string, string> map, BazaarCore.Models.LocalizedText? loc, string? value)
@@ -650,61 +827,361 @@ public static class BazaarStaticDataPipeline
                 map[key] = value;
         }
 
-        foreach (var (cardId, ov) in doc.CardOverrides)
+        if (repo != null && doc?.CardOverrides is { Count: > 0 })
         {
-            if (ov == null || string.IsNullOrWhiteSpace(cardId)) continue;
-            var tpl = repo.GetCard(cardId);
-            if (tpl == null) continue;
-
-            var loc = tpl.Localization;
-            if (loc != null)
+            foreach (var (cardId, ov) in doc.CardOverrides)
             {
-                PutIfValid(merged, loc.Title, ov.Title);
-                PutIfValid(merged, loc.Description, ov.Description);
-                PutIfValid(merged, loc.FlavorText, ov.FlavorText);
+                if (ov == null || string.IsNullOrWhiteSpace(cardId)) continue;
+                var tpl = repo.GetCard(cardId);
+                if (tpl == null) continue;
 
-                if (ov.Tooltips != null && loc.Tooltips != null)
+                var loc = tpl.Localization;
+                if (loc != null)
                 {
-                    foreach (var (idxStr, tipText) in ov.Tooltips)
-                    {
-                        if (string.IsNullOrEmpty(tipText)) continue;
-                        if (int.TryParse(idxStr, out int idx) && idx >= 0 && idx < loc.Tooltips.Count)
-                        {
-                            PutIfValid(merged, loc.Tooltips[idx]?.Content, tipText);
-                        }
-                    }
-                }
-            }
+                    PutIfValid(explicitOverrides, loc.Title, ov.Title);
+                    PutIfValid(explicitOverrides, loc.Description, ov.Description);
+                    PutIfValid(explicitOverrides, loc.FlavorText, ov.FlavorText);
 
-            if (ov.Enchantments != null && tpl.Enchantments is { Count: > 0 })
-            {
-                foreach (var (enchName, tipList) in ov.Enchantments)
-                {
-                    if (string.IsNullOrWhiteSpace(enchName) || tipList == null || tipList.Count == 0) continue;
-                    BazaarCore.Models.EnchantmentData? enchData = null;
-                    if (!tpl.Enchantments.TryGetValue(enchName, out enchData))
+                    if (ov.Tooltips != null && loc.Tooltips != null)
                     {
-                        foreach (var kv in tpl.Enchantments)
+                        foreach (var (idxStr, tipText) in ov.Tooltips)
                         {
-                            if (string.Equals(kv.Key, enchName, StringComparison.OrdinalIgnoreCase))
+                            if (string.IsNullOrEmpty(tipText)) continue;
+                            if (int.TryParse(idxStr, out int idx) && idx >= 0 && idx < loc.Tooltips.Count)
                             {
-                                enchData = kv.Value;
-                                break;
+                                PutIfValid(explicitOverrides, loc.Tooltips[idx]?.Content, tipText);
                             }
                         }
                     }
-                    var enchTips = enchData?.Localization?.Tooltips;
-                    if (enchTips == null) continue;
-                    int count = Math.Min(tipList.Count, enchTips.Count);
-                    for (int i = 0; i < count; i++)
+                }
+
+                if (ov.Enchantments != null && tpl.Enchantments is { Count: > 0 })
+                {
+                    foreach (var (enchName, tipList) in ov.Enchantments)
                     {
-                        PutIfValid(merged, enchTips[i]?.Content, tipList[i]);
+                        if (string.IsNullOrWhiteSpace(enchName) || tipList == null || tipList.Count == 0) continue;
+                        BazaarCore.Models.EnchantmentData? enchData = null;
+                        if (!tpl.Enchantments.TryGetValue(enchName, out enchData))
+                        {
+                            foreach (var kv in tpl.Enchantments)
+                            {
+                                if (string.Equals(kv.Key, enchName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    enchData = kv.Value;
+                                    break;
+                                }
+                            }
+                        }
+                        var enchTips = enchData?.Localization?.Tooltips;
+                        if (enchTips == null) continue;
+                        int count = Math.Min(tipList.Count, enchTips.Count);
+                        for (int i = 0; i < count; i++)
+                        {
+                            PutIfValid(explicitOverrides, enchTips[i]?.Content, tipList[i]);
+                        }
                     }
                 }
             }
         }
 
+        // 3. 中优先：扫描当前实际运行的 ActiveRepository（含玩家新版 Steam GameData.db），
+        //    对未命中的卡牌标题/描述/词条/附魔/任务执行确定性漂移与组合式自愈，并自动回填到 /translations/zh-CN.bytes（双端同受益）
+        if (repo != null && repo.CardsById.Count > 0)
+        {
+            string? LookupOracle(string probeEnglish)
+            {
+                string h = ComputeMd5Hex(probeEnglish);
+                if (explicitOverrides.TryGetValue(h, out string? ovHit) && !string.IsNullOrEmpty(ovHit)) return ovHit;
+                if (merged.TryGetValue(h, out string? supHit) && !string.IsNullOrEmpty(supHit)) return supHit;
+                if (baseZhMap.TryGetValue(h, out string? baseHit) && !string.IsNullOrEmpty(baseHit)) return baseHit;
+                return null;
+            }
+
+            var seenMissing = new HashSet<string>(StringComparer.Ordinal);
+            void TryBackfillText(BazaarCore.Models.LocalizedText? loc)
+            {
+                string? raw = loc?.Text;
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string h = ComputeMd5Hex(raw);
+                if (explicitOverrides.ContainsKey(h) || merged.ContainsKey(h) || baseZhMap.ContainsKey(h)) return;
+                if (!seenMissing.Add(h)) return;
+
+                if (TryResolveServerDriftOrCompositionalFallback(raw, LookupOracle, out string recovered)
+                    && !string.IsNullOrWhiteSpace(recovered))
+                {
+                    merged[h] = recovered;
+                }
+            }
+
+            foreach (var card in repo.CardsById.Values)
+            {
+                var loc = card.Localization;
+                if (loc != null)
+                {
+                    TryBackfillText(loc.Title);
+                    TryBackfillText(loc.Description);
+                    if (loc.Tooltips != null)
+                    {
+                        for (int i = 0; i < loc.Tooltips.Count; i++)
+                            TryBackfillText(loc.Tooltips[i]?.Content);
+                    }
+                }
+                if (card.Enchantments != null)
+                {
+                    foreach (var ench in card.Enchantments.Values)
+                    {
+                        var tips = ench?.Localization?.Tooltips;
+                        if (tips == null) continue;
+                        for (int i = 0; i < tips.Count; i++)
+                            TryBackfillText(tips[i]?.Content);
+                    }
+                }
+                if (card.Quests != null)
+                {
+                    for (int qi = 0; qi < card.Quests.Count; qi++)
+                    {
+                        var entries = card.Quests[qi]?.Entries;
+                        if (entries == null) continue;
+                        for (int ei = 0; ei < entries.Count; ei++)
+                        {
+                            var entry = entries[ei];
+                            var eTips = entry?.Localization?.Tooltips;
+                            if (eTips != null)
+                            {
+                                for (int ti = 0; ti < eTips.Count; ti++)
+                                    TryBackfillText(eTips[ti]?.Content);
+                            }
+                            var rTips = entry?.Reward?.Localization?.Tooltips;
+                            if (rTips != null)
+                            {
+                                for (int ti = 0; ti < rTips.Count; ti++)
+                                    TryBackfillText(rTips[ti]?.Content);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 最高优先：叠加显式 custom_zh_overlay.json 与已启用 Mod 的 hashOverrides / cardOverrides
+        foreach (var (k, v) in explicitOverrides)
+        {
+            merged[k] = v;
+        }
+
         return merged;
+    }
+
+    /// <summary>
+    /// 服务端确定性措辞/占位符漂移自愈与组合式升级包兜底（与 PC 客户端 LocalizationOverlayModule 同构，保障安卓与 PC 1:1 一致）。
+    /// </summary>
+    public static bool TryResolveServerDriftOrCompositionalFallback(
+        string rawText,
+        Func<string, string?> lookupByEnglish,
+        out string translated)
+    {
+        translated = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawText)) return false;
+
+        string trimmed = rawText.Trim();
+        // 纯中文或无 ASCII 字母文本无需漂移探针
+        bool hasAsciiLetter = false;
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { hasAsciiLetter = true; break; }
+        }
+        if (!hasAsciiLetter) return false;
+
+        // 1. 构造有界措辞漂移变体
+        var variants = new List<string>(16) { trimmed };
+        var seen = new HashSet<string>(StringComparer.Ordinal) { trimmed };
+        void TryAdd(string cand)
+        {
+            if (variants.Count < 32 && !string.IsNullOrEmpty(cand) && seen.Add(cand))
+                variants.Add(cand);
+        }
+
+        if (trimmed.EndsWith(".", StringComparison.Ordinal)) TryAdd(trimmed[..^1]);
+        else TryAdd(trimmed + ".");
+
+        int s1 = variants.Count;
+        for (int i = 0; i < s1; i++)
+        {
+            string cur = variants[i];
+            foreach (var (from, to) in ServerEnemyAndTriggerSwaps)
+            {
+                if (cur.Contains(from, StringComparison.Ordinal))
+                    TryAdd(cur.Replace(from, to, StringComparison.Ordinal));
+            }
+        }
+        int s2 = Math.Min(variants.Count, 12);
+        for (int i = 0; i < s2; i++)
+        {
+            string cur = variants[i];
+            foreach (var (from, to) in ServerCaseAndPluralSwaps)
+            {
+                if (cur.Contains(from, StringComparison.Ordinal))
+                    TryAdd(cur.Replace(from, to, StringComparison.Ordinal));
+            }
+        }
+
+        // 1a. 直接措辞漂移查表
+        for (int i = 1; i < variants.Count; i++)
+        {
+            string? hit = lookupByEnglish(variants[i]);
+            if (!string.IsNullOrEmpty(hit))
+            {
+                translated = hit;
+                return true;
+            }
+        }
+
+        // 1b. 1~2 占位符编号漂移查表
+        static string[] FamilyOf(string tok)
+        {
+            if (tok.EndsWith(".targets}", StringComparison.OrdinalIgnoreCase)) return ServerDriftTargetPlaceholders;
+            if (tok.EndsWith(".mod}", StringComparison.OrdinalIgnoreCase)) return ServerDriftModPlaceholders;
+            if (tok.StartsWith("{ability.", StringComparison.OrdinalIgnoreCase) || tok.StartsWith("{aura.", StringComparison.OrdinalIgnoreCase))
+                return ServerDriftValuePlaceholders;
+            return Array.Empty<string>();
+        }
+
+        int phLim = Math.Min(variants.Count, 8);
+        for (int vi = 0; vi < phLim; vi++)
+        {
+            string v = variants[vi];
+            if (!v.Contains('{')) continue;
+            var matches = ServerDriftPlaceholderRegex.Matches(v);
+            if (matches.Count == 1)
+            {
+                var m0 = matches[0];
+                string p0 = m0.Value;
+                foreach (string cand in FamilyOf(p0))
+                {
+                    if (string.Equals(cand, p0, StringComparison.Ordinal)) continue;
+                    string probe = v[..m0.Index] + cand + v[(m0.Index + m0.Length)..];
+                    string? hit = lookupByEnglish(probe);
+                    if (!string.IsNullOrEmpty(hit)
+                        && hit.Contains(cand, StringComparison.Ordinal)
+                        && !hit.Contains(p0, StringComparison.Ordinal))
+                    {
+                        translated = hit.Replace(cand, p0, StringComparison.Ordinal);
+                        return true;
+                    }
+                }
+            }
+            else if (matches.Count == 2)
+            {
+                var m0 = matches[0];
+                var m1 = matches[1];
+                string p0 = m0.Value;
+                string p1 = m1.Value;
+                if (string.Equals(p0, p1, StringComparison.Ordinal)) continue;
+
+                var sm0 = ServerDriftAbilityStemRegex.Match(p0);
+                var sm1 = ServerDriftAbilityStemRegex.Match(p1);
+                if (sm0.Success && sm1.Success
+                    && string.Equals(sm0.Groups[1].Value, sm1.Groups[1].Value, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(sm0.Groups[2].Value, sm1.Groups[2].Value, StringComparison.OrdinalIgnoreCase))
+                {
+                    string kind = sm0.Groups[1].Value;
+                    string curStem = sm0.Groups[2].Value;
+                    string suf0 = sm0.Groups[3].Value;
+                    string suf1 = sm1.Groups[3].Value;
+                    foreach (string stem in new[] { "0", "1", "2", "3", "e1", "e2" })
+                    {
+                        if (string.Equals(stem, curStem, StringComparison.OrdinalIgnoreCase)) continue;
+                        string c0 = $"{{{kind}.{stem}{suf0}}}";
+                        string c1 = $"{{{kind}.{stem}{suf1}}}";
+                        string probe = v[..m0.Index] + c0 + v[(m0.Index + m0.Length)..m1.Index] + c1 + v[(m1.Index + m1.Length)..];
+                        string? hit = lookupByEnglish(probe);
+                        if (!string.IsNullOrEmpty(hit)
+                            && hit.Contains(c0, StringComparison.Ordinal)
+                            && hit.Contains(c1, StringComparison.Ordinal)
+                            && !hit.Contains(p0, StringComparison.Ordinal)
+                            && !hit.Contains(p1, StringComparison.Ordinal))
+                        {
+                            translated = hit.Replace(c0, "\u0001", StringComparison.Ordinal)
+                                .Replace(c1, "\u0002", StringComparison.Ordinal)
+                                .Replace("\u0001", p0, StringComparison.Ordinal)
+                                .Replace("\u0002", p1, StringComparison.Ordinal);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 结构化组合式兜底（升级组合包与摧毁触发句式）
+        if (trimmed.EndsWith(" Package", StringComparison.Ordinal) && !trimmed.Contains('\''))
+        {
+            var m = ServerPackageTitleRegex.Match(trimmed);
+            if (m.Success && ServerCanonicalArchetypeTagToZh.TryGetValue(m.Groups[1].Value.Trim(), out string? tagZh))
+            {
+                translated = tagZh + "组合包";
+                return true;
+            }
+        }
+        if (trimmed.StartsWith("Get ", StringComparison.Ordinal))
+        {
+            var mPkg = ServerPackageDescRegex.Match(trimmed);
+            if (mPkg.Success && ServerCanonicalArchetypeTagToZh.TryGetValue(mPkg.Groups[2].Value.Trim(), out string? tagZh))
+            {
+                string tierZh = mPkg.Groups[1].Success && ServerCanonicalTierToZh.TryGetValue(mPkg.Groups[1].Value, out string? tz)
+                    ? tz + "级"
+                    : string.Empty;
+                string itemWord = mPkg.Groups[3].Success ? "物品" : string.Empty;
+                string relWord = string.Equals(mPkg.Groups[4].Value, "matching", StringComparison.OrdinalIgnoreCase) ? "对应" : "相关";
+                string period = trimmed.EndsWith(".", StringComparison.Ordinal) ? "。" : string.Empty;
+                translated = $"获得一件{tierZh}{tagZh}{itemWord}和一项{relWord}技能{period}";
+                return true;
+            }
+
+            var mTier = ServerTieredItemDescRegex.Match(trimmed);
+            if (mTier.Success
+                && ServerCanonicalTierToZh.TryGetValue(mTier.Groups[1].Value, out string? tZh)
+                && ServerCanonicalArchetypeTagToZh.TryGetValue(mTier.Groups[2].Value.Trim(), out string? tagZh2))
+            {
+                string itemWord = mTier.Groups[3].Success ? "物品" : string.Empty;
+                string anyHero = mTier.Groups[4].Success ? "来自任意英雄的" : string.Empty;
+                string period = trimmed.EndsWith(".", StringComparison.Ordinal) ? "。" : string.Empty;
+                translated = $"获得一件{anyHero}{tZh}级{tagZh2}{itemWord}{period}";
+                return true;
+            }
+        }
+        if (trimmed.StartsWith("When this is ", StringComparison.Ordinal))
+        {
+            var mAct = ServerDestroyActionRegex.Match(trimmed);
+            if (mAct.Success)
+            {
+                string amount = mAct.Groups[2].Value;
+                string period = mAct.Groups[3].Value.Length > 0 ? "。" : string.Empty;
+                string? built = mAct.Groups[1].Value switch
+                {
+                    "Burn" => $"此物品被摧毁时，造成{amount}灼烧{period}",
+                    "Poison" => $"此物品被摧毁时，造成{amount}剧毒{period}",
+                    "Shield" => $"此物品被摧毁时，获得{amount}护盾{period}",
+                    "Heal" => $"此物品被摧毁时，获得{amount}治疗{period}",
+                    "Regen" => $"此物品被摧毁时，生命再生量提高{amount}{period}",
+                    _ => null,
+                };
+                if (!string.IsNullOrEmpty(built))
+                {
+                    translated = built;
+                    return true;
+                }
+            }
+            var mDmg = ServerDestroyDamageRegex.Match(trimmed);
+            if (mDmg.Success)
+            {
+                string period = mDmg.Groups[2].Value.Length > 0 ? "。" : string.Empty;
+                translated = $"此物品被摧毁时，造成{mDmg.Groups[1].Value}伤害{period}";
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

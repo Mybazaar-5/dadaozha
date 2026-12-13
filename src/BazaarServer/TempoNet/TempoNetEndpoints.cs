@@ -85,7 +85,7 @@ public static class TempoNetEndpoints
     private static readonly string[] ReservedExtendedPrefixes =
     [
         "social/", "replays/", "leaderboards/", "sandbox/", "spectate/",
-        "lobbies/", "daily-challenge/", "ping"
+        "lobbies/", "daily-challenge/", "account/", "ping"
     ];
 
     public static void Map(WebApplication app)
@@ -504,7 +504,7 @@ public static class TempoNetEndpoints
                 Username = acc.Username,
                 TitlePrefix = "",
                 TitleSuffix = "",
-                SeasonRank = new RankDto { SeasonId = curSeasonId.ToString() },
+                SeasonRank = BuildRankDto(acc, accounts, curSeasonId),
                 ActiveRun = BuildActiveRunDto(acc, sessions, db),
             }, Json);
         });
@@ -574,7 +574,23 @@ public static class TempoNetEndpoints
         app.MapGet("/api/PlayerRanks/me", (HttpContext ctx, AccountStore accounts) =>
         {
             if (!TryResolveForRead(ctx, accounts, out var acc, out var err)) return err!;
-            return Results.Json(new PlayerRankDto { AccountId = acc!.AccountId, SeasonID = ResolveSeasonId() }, Json);
+            int seasonId = int.TryParse(ctx.Request.Query["seasonId"], out int qid) && qid > 0 ? qid : ResolveSeasonId();
+            return Results.Json(BuildPlayerRankDto(acc!, accounts, seasonId), Json);
+        });
+
+        app.MapGet("/api/PlayerRanks", (HttpContext ctx, AccountStore accounts) =>
+        {
+            int seasonId = int.TryParse(ctx.Request.Query["seasonId"], out int qid) && qid > 0 ? qid : ResolveSeasonId();
+            string queryName = ctx.Request.Query["userName"].ToString().Trim();
+            AccountStore.Account? targetAcc = !string.IsNullOrWhiteSpace(queryName)
+                ? accounts.FindByUsername(queryName)
+                : null;
+            if (targetAcc == null)
+            {
+                if (!TryResolveForRead(ctx, accounts, out var selfAcc, out var err)) return err!;
+                targetAcc = selfAcc;
+            }
+            return Results.Json(BuildPlayerRankDto(targetAcc!, accounts, seasonId), Json);
         });
 
         app.MapGet("/api/Wallets/me", (HttpContext ctx, AccountStore accounts) =>
@@ -723,7 +739,7 @@ public static class TempoNetEndpoints
             if (!TryResolveForRead(ctx, accounts, out var acc, out var err)) return err!;
             var catalog = ResolveCatalog();
             var state = accounts.GetHeroLoadout(acc!, heroId);
-            return Results.Json(ToHeroLoadoutDto(acc!, state, catalog), Json);
+            return Results.Json(ToHeroLoadoutDto(acc!, accounts, state, catalog), Json);
         });
         app.MapPost("/api/Loadouts/hero/{heroId}/equip/{collectibleId}", (string heroId, string collectibleId, HttpContext ctx, AccountStore accounts) =>
         {
@@ -750,7 +766,7 @@ public static class TempoNetEndpoints
                     statusCode: 400);
             }
             var state = accounts.EquipCollectible(auth.Account!, heroId, entry.Id, entry.Type);
-            return Results.Json(ToHeroLoadoutDto(auth.Account!, state, catalog), Json);
+            return Results.Json(ToHeroLoadoutDto(auth.Account!, accounts, state, catalog), Json);
         });
         app.MapPost("/api/Loadouts/hero/{heroId}/unequip/{collectibleId}", (string heroId, string collectibleId, HttpContext ctx, AccountStore accounts) =>
         {
@@ -758,7 +774,7 @@ public static class TempoNetEndpoints
             if (!auth.IsAuthenticated) return AccountAuthResolver.ErrorResult(auth, Json);
             var catalog = ResolveCatalog();
             var state = accounts.UnequipCollectible(auth.Account!, heroId, collectibleId);
-            return Results.Json(ToHeroLoadoutDto(auth.Account!, state, catalog), Json);
+            return Results.Json(ToHeroLoadoutDto(auth.Account!, accounts, state, catalog), Json);
         });
         app.MapPost("/api/Loadouts/hero/{heroId}/equip-loadout", async (string heroId, HttpContext ctx, AccountStore accounts) =>
         {
@@ -783,7 +799,7 @@ public static class TempoNetEndpoints
                 SanitizeEquipLoadoutRequestSlot(req.bankId, "bank", heroId, catalog),
                 SanitizeEquipLoadoutRequestSlot(req.albumId, "album", heroId, catalog),
                 SanitizeEquipLoadoutRequestSlot(req.heroSkinId, "hero_skin", heroId, catalog));
-            return Results.Json(ToHeroLoadoutDto(auth.Account!, state, catalog), Json);
+            return Results.Json(ToHeroLoadoutDto(auth.Account!, accounts, state, catalog), Json);
         });
 
         // ── 箱子 / 商店 / 待领奖励（加固 MP-P1-10：鉴权 + 频率与开关限制）────────
@@ -1597,6 +1613,9 @@ public static class TempoNetEndpoints
         public Dictionary<string, ValidCollectibleEntry> ByNormalizedId { get; init; } = new(StringComparer.OrdinalIgnoreCase);
         public Guid[] NonCardSkinGuids { get; init; } = Array.Empty<Guid>();
         public HashSet<string> NonCardSkinNormIds { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        public Guid[] WhitelistedCardSkinGuids { get; init; } = Array.Empty<Guid>();
+        public string[] WhitelistedCardSkinNormIds { get; init; } = Array.Empty<string>();
+        public HashSet<string> WhitelistedCardSkinNormIdSet { get; init; } = new(StringComparer.OrdinalIgnoreCase);
         public List<(ValidCollectibleEntry Entry, Guid ParsedGuid, string NormId)> CardSkinEntries { get; init; } = new();
         public List<(ValidCollectibleEntry Entry, Guid ParsedGuid, string NormId)> ChestEntries { get; init; } = new();
         public List<(ValidCollectibleEntry Entry, Guid ParsedGuid, string NormId)> AllGuidEntries { get; init; } = new();
@@ -1682,6 +1701,9 @@ public static class TempoNetEndpoints
         var byNorm = new Dictionary<string, ValidCollectibleEntry>(StringComparer.OrdinalIgnoreCase);
         var nonCardGuids = new List<Guid>();
         var nonCardNorms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var whitelistedCardSkinGuids = new List<Guid>();
+        var whitelistedCardSkinNorms = new List<string>();
+        var whitelistedCardSkinNormSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var cardSkins = new List<(ValidCollectibleEntry, Guid, string)>();
         var chestEntries = new List<(ValidCollectibleEntry, Guid, string)>();
         var allGuids = new List<(ValidCollectibleEntry, Guid, string)>();
@@ -1701,6 +1723,11 @@ public static class TempoNetEndpoints
             if (isCardSkin)
             {
                 cardSkins.Add((entry, parsedGuid, norm));
+                if (entry.InClientWhitelist && whitelistedCardSkinNormSet.Add(norm))
+                {
+                    whitelistedCardSkinGuids.Add(parsedGuid);
+                    whitelistedCardSkinNorms.Add(norm);
+                }
             }
             else if (entry.InClientWhitelist && seenNonCard.Add(parsedGuid))
             {
@@ -1790,6 +1817,9 @@ public static class TempoNetEndpoints
             ByNormalizedId = byNorm,
             NonCardSkinGuids = nonCardGuids.ToArray(),
             NonCardSkinNormIds = nonCardNorms,
+            WhitelistedCardSkinGuids = whitelistedCardSkinGuids.ToArray(),
+            WhitelistedCardSkinNormIds = whitelistedCardSkinNorms.ToArray(),
+            WhitelistedCardSkinNormIdSet = whitelistedCardSkinNormSet,
             CardSkinEntries = cardSkins,
             ChestEntries = chestEntries,
             AllGuidEntries = allGuids,
@@ -1803,14 +1833,147 @@ public static class TempoNetEndpoints
         return snap.ByNormalizedId.TryGetValue(norm, out var entry) ? entry : null;
     }
 
+    /// <summary>构造面向官方客户端的 PlayerRankDto：当 LocalRankDisplayEnabled == false 时安全返回默认空段位隐藏展示，绝不抹除累计进度。</summary>
+    public static PlayerRankDto BuildPlayerRankDto(AccountStore.Account acc, AccountStore accounts, int seasonId)
+    {
+        var snap = accounts.GetLocalRankSnapshot(acc);
+        if (!snap.DisplayEnabled)
+        {
+            return new PlayerRankDto
+            {
+                AccountId = acc.AccountId,
+                SeasonID = seasonId,
+            };
+        }
+        return new PlayerRankDto
+        {
+            AccountId = acc.AccountId,
+            SeasonID = seasonId,
+            Rank = snap.Tier,
+            Division = snap.Division,
+            RankPoints = snap.RankPoints,
+            Rating = snap.Tier >= AccountStore.LocalRankLegendTier ? snap.Rating : 0,
+        };
+    }
+
+    /// <summary>构造 PlayerProfileDto.SeasonRank 摘要（遵循 LocalRankDisplayEnabled 开关）。</summary>
+    public static RankDto BuildRankDto(AccountStore.Account acc, AccountStore accounts, int seasonId)
+    {
+        var snap = accounts.GetLocalRankSnapshot(acc);
+        if (!snap.DisplayEnabled)
+        {
+            return new RankDto { SeasonId = seasonId.ToString() };
+        }
+        return new RankDto
+        {
+            SeasonId = seasonId.ToString(),
+            Rank = snap.Tier,
+            Division = snap.Division,
+            Rating = snap.Tier >= AccountStore.LocalRankLegendTier ? snap.Rating : 0,
+        };
+    }
+
+    /// <summary>统计全量白名单闪卡总数、当前账号生效已拥有闪卡数，以及玩家真实开箱获得的闪卡数。</summary>
+    public static (int TotalFoilCardSkins, int OwnedFoilCardSkins, int OpenedFoilCardSkins) GetFoilCardSkinCounts(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        GameDataRepository? repo = null)
+    {
+        var catalog = GetCollectibleCatalog(repo);
+        int total = catalog.WhitelistedCardSkinNormIds.Length;
+        var opened = accounts.GetOpenedCardSkinIds(acc);
+        int openedFoil = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string sid in opened)
+        {
+            string norm = AccountStore.NormalizeCollectibleId(sid);
+            if (!string.IsNullOrEmpty(norm)
+                && catalog.WhitelistedCardSkinNormIdSet.Contains(norm)
+                && seen.Add(norm))
+            {
+                openedFoil++;
+            }
+        }
+        var prefs = accounts.GetFoilSkinPreferences(acc);
+        int owned = prefs.UnlockAllFoilCardSkins ? total : openedFoil;
+        return (total, owned, openedFoil);
+    }
+
+    /// <summary>返回账号当前生效的全部已拥有藏品 GUID（含可选全闪卡动态并入，供接口与单测统一调用）。</summary>
+    public static Guid[] GetEffectiveOwnedCollectionGuids(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        GameDataRepository? repo = null)
+        => GetOwnedCollectionGuids(acc, accounts, GetCollectibleCatalog(repo));
+
+    /// <summary>
+    /// 解析英雄/局内最终生效的卡牌皮肤 ID 列表（单卡手工配置优先）：
+    /// 当 UnlockAllFoilCardSkins &amp;&amp; AutoEquipAllFoilSkins 均开启时，先保留手工配置项，再动态并入全量白名单闪卡；
+    /// 关闭任意开关后立即平滑回退为手工配置项，不破坏玩家真实开箱数据。
+    /// </summary>
+    public static string[] ResolveEffectiveHeroCardSkinIds(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        IEnumerable<string>? manualCardSkinIds,
+        GameDataRepository? repo = null)
+        => ResolveEffectiveHeroCardSkinIdsCore(acc, accounts, manualCardSkinIds, GetCollectibleCatalog(repo));
+
+    private static string[] ResolveEffectiveHeroCardSkinIdsCore(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        IEnumerable<string>? manualCardSkinIds,
+        CollectibleCatalogSnapshot catalog)
+    {
+        var prefs = accounts.GetFoilSkinPreferences(acc);
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (manualCardSkinIds != null)
+        {
+            foreach (string raw in manualCardSkinIds)
+            {
+                string sanitized = SanitizeLoadoutSlotValue(raw, "card_skin", null, catalog);
+                if (!string.IsNullOrEmpty(sanitized) && seen.Add(sanitized))
+                    result.Add(sanitized);
+            }
+        }
+
+        if (prefs.UnlockAllFoilCardSkins && prefs.AutoEquipAllFoilSkins)
+        {
+            var allFoils = catalog.WhitelistedCardSkinNormIds;
+            for (int i = 0; i < allFoils.Length; i++)
+            {
+                if (seen.Add(allFoils[i]))
+                    result.Add(allFoils[i]);
+            }
+        }
+
+        return result.ToArray();
+    }
+
+    /// <summary>供单测或内部调用直接获取当前账号全英雄配装快照。</summary>
+    public static HeroLoadoutsResponseDto BuildEffectiveHeroLoadoutsResponse(
+        AccountStore.Account acc,
+        AccountStore accounts,
+        GameDataRepository? repo = null)
+        => BuildHeroLoadoutsResponse(acc, accounts, GetCollectibleCatalog(repo));
+
     private static Guid[] GetOwnedCollectionGuids(AccountStore.Account acc, AccountStore accounts, CollectibleCatalogSnapshot snap)
     {
         var opened = accounts.GetOpenedCardSkinIds(acc);
+        var foilPrefs = accounts.GetFoilSkinPreferences(acc);
         bool unlockNonCards = IsUnlockAllNonCardSkinsEnabled();
-        if (opened.Count == 0)
+        bool unlockAllFoils = foilPrefs.UnlockAllFoilCardSkins;
+
+        if (opened.Count == 0 && !unlockAllFoils)
             return unlockNonCards ? snap.NonCardSkinGuids : Array.Empty<Guid>();
 
         var set = unlockNonCards ? new HashSet<Guid>(snap.NonCardSkinGuids) : new HashSet<Guid>();
+        if (unlockAllFoils)
+        {
+            for (int i = 0; i < snap.WhitelistedCardSkinGuids.Length; i++)
+                set.Add(snap.WhitelistedCardSkinGuids[i]);
+        }
         foreach (string sid in opened)
         {
             if (snap.ByNormalizedId.TryGetValue(sid, out var entry) &&
@@ -1922,16 +2085,13 @@ public static class TempoNetEndpoints
 
     private static HeroLoadoutDto ToHeroLoadoutDto(
         AccountStore.Account acc,
+        AccountStore accounts,
         AccountStore.HeroLoadoutState s,
         CollectibleCatalogSnapshot? catalog = null)
     {
         catalog ??= GetCollectibleCatalog(null);
         string heroId = s.HeroId ?? "";
-        var sanitizedCardSkins = (s.CardSkinIds ?? new List<string>())
-            .Select(x => SanitizeLoadoutSlotValue(x, "card_skin", null, catalog))
-            .Where(x => !string.IsNullOrEmpty(x))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        var sanitizedCardSkins = ResolveEffectiveHeroCardSkinIdsCore(acc, accounts, s.CardSkinIds, catalog);
         return new HeroLoadoutDto
         {
             accountId = acc.AccountId.ToString("N"),
@@ -1956,15 +2116,28 @@ public static class TempoNetEndpoints
     {
         catalog ??= GetCollectibleCatalog(null);
         var states = accounts.GetAllHeroLoadouts(acc, PlayableHeroes.Select(h => h.Id));
-        var loadoutDtos = states.Select(s => ToHeroLoadoutDto(acc, s, catalog)).ToList();
+        var loadoutDtos = states.Select(s => ToHeroLoadoutDto(acc, accounts, s, catalog)).ToList();
         var primary = loadoutDtos.FirstOrDefault(s => string.Equals(s.heroId, "Vanessa", StringComparison.OrdinalIgnoreCase))
                       ?? loadoutDtos.FirstOrDefault()
                       ?? new HeroLoadoutDto { heroId = "Vanessa" };
-        var sanitizedOpenedCardSkins = accounts.GetOpenedCardSkinIds(acc)
-            .Select(x => SanitizeLoadoutSlotValue(x, "card_skin", null, catalog))
-            .Where(x => !string.IsNullOrEmpty(x))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        var foilPrefs = accounts.GetFoilSkinPreferences(acc);
+        var collectionCardSkinList = new List<string>();
+        var collectionCardSkinSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in accounts.GetOpenedCardSkinIds(acc))
+        {
+            string norm = SanitizeLoadoutSlotValue(raw, "card_skin", null, catalog);
+            if (!string.IsNullOrEmpty(norm) && collectionCardSkinSeen.Add(norm))
+                collectionCardSkinList.Add(norm);
+        }
+        if (foilPrefs.UnlockAllFoilCardSkins)
+        {
+            for (int i = 0; i < catalog.WhitelistedCardSkinNormIds.Length; i++)
+            {
+                string foilNorm = catalog.WhitelistedCardSkinNormIds[i];
+                if (collectionCardSkinSeen.Add(foilNorm))
+                    collectionCardSkinList.Add(foilNorm);
+            }
+        }
         return new HeroLoadoutsResponseDto
         {
             loadouts = loadoutDtos,
@@ -1979,7 +2152,7 @@ public static class TempoNetEndpoints
                 bankId = primary.bankId ?? "",
                 albumId = primary.albumId ?? "",
                 heroSkinIds = loadoutDtos.Select(s => s.heroSkinId).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-                cardSkinIds = sanitizedOpenedCardSkins,
+                cardSkinIds = collectionCardSkinList.ToArray(),
             },
         };
     }
@@ -2784,7 +2957,7 @@ public static class TempoNetEndpoints
                 Username = acc.Username,
                 TitlePrefix = "",
                 TitleSuffix = "",
-                SeasonRank = new RankDto { SeasonId = curSeasonId.ToString() },
+                SeasonRank = BuildRankDto(acc, accounts, curSeasonId),
                 ActiveRun = BuildActiveRunDto(acc, sessions, db),
             },
             featureAccess = AllAccess(acc),
@@ -2826,12 +2999,12 @@ public static class TempoNetEndpoints
                     Username = acc.Username,
                     TitlePrefix = "",
                     TitleSuffix = "",
-                    SeasonRank = new RankDto { SeasonId = curSeasonId.ToString() },
+                    SeasonRank = BuildRankDto(acc, accounts, curSeasonId),
                     ActiveRun = BuildActiveRunDto(acc, sessions, db),
                 },
             },
             wallet = BuildWallet(acc, accounts),
-            playerRank = new PlayerRankDto { AccountId = acc.AccountId, SeasonID = curSeasonId },
+            playerRank = BuildPlayerRankDto(acc, accounts, curSeasonId),
             season = new BootstrapSeasonDto
             {
                 current = currentSeason,

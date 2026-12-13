@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using BazaarHub.Models;
@@ -707,6 +708,96 @@ public sealed class StandaloneServerHost : IDisposable
     public const long HealthyBundledZhCnMinBytes = 256 * 1024;
 
     /// <summary>
+    /// 本机新版 Steam 官方中文词库旁路增量文件名：
+    /// 当发布包已内置健康体积 zh-CN.bytes 时不覆写底库，而是将本机更高版本的合法 SQLite zh-CN.bytes 落盘至此文件，
+    /// 供 BazaarServer 启动与对外分发 /translations/zh-CN.bytes 时按 INSERT OR IGNORE 非破坏性吸收新增官译。
+    /// </summary>
+    public const string LocalOfficialZhSupplementFileName = "zh-CN.local_official.bytes";
+
+    private static readonly byte[] Sqlite3FileHeader = "SQLite format 3\0"u8.ToArray();
+
+    private static bool HasValidSqliteHeader(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Length < Sqlite3FileHeader.Length) return false;
+            Span<byte> buf = stackalloc byte[16];
+            int read = fs.Read(buf);
+            return read == Sqlite3FileHeader.Length && buf.SequenceEqual(Sqlite3FileHeader);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? SelectNewerLocalZhSupplementSource(string localLowRoot, string? streamingDir, string bundledZhPath, long bundledZhLen)
+    {
+        var candidates = new List<string>(3)
+        {
+            Path.Combine(localLowRoot, "prod", "cache", "translations", "zh-CN.bytes"),
+            Path.Combine(localLowRoot, "ptr", "cache", "translations", "zh-CN.bytes"),
+        };
+        if (!string.IsNullOrWhiteSpace(streamingDir))
+        {
+            string streamingZh = Path.Combine(streamingDir, "translations", "zh-CN.bytes");
+            if (File.Exists(streamingZh))
+            {
+                candidates.Insert(1, streamingZh);
+            }
+        }
+
+        string? bestPath = null;
+        long bestLen = bundledZhLen;
+        DateTime bestUtc = File.Exists(bundledZhPath) ? File.GetLastWriteTimeUtc(bundledZhPath) : DateTime.MinValue;
+
+        foreach (string cand in candidates)
+        {
+            if (!TryGetFileLength(cand, out long candLen) || candLen < HealthyBundledZhCnMinBytes)
+            {
+                continue;
+            }
+            if (!HasValidSqliteHeader(cand))
+            {
+                continue;
+            }
+            DateTime candUtc;
+            try { candUtc = File.GetLastWriteTimeUtc(cand); }
+            catch { candUtc = DateTime.MinValue; }
+
+            // 仅当本机官方词库体积更大或更新时间更晚时才作为增量补齐源，避免与内置同源或旧版重复拷贝
+            bool isDistinctAndNewer = candLen > bestLen
+                || (candLen == bundledZhLen && candUtc > bestUtc.AddSeconds(2) && !FilesHaveIdenticalLengthAndTimestamp(cand, bundledZhPath));
+            if (isDistinctAndNewer)
+            {
+                bestPath = cand;
+                bestLen = candLen;
+                bestUtc = candUtc;
+            }
+        }
+
+        return bestPath;
+    }
+
+    private static bool FilesHaveIdenticalLengthAndTimestamp(string a, string b)
+    {
+        try
+        {
+            var fa = new FileInfo(a);
+            var fb = new FileInfo(b);
+            return fa.Exists && fb.Exists
+                && fa.Length == fb.Length
+                && Math.Abs((fa.LastWriteTimeUtc - fb.LastWriteTimeUtc).TotalSeconds) <= 2.0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 本机原版运行资产自动补齐结果。
     /// </summary>
     public sealed record VanillaAssetProvisionResult(
@@ -997,13 +1088,27 @@ public sealed class StandaloneServerHost : IDisposable
         {
             string dstBytes = Path.Combine(targetTransDir, leaf);
 
-            // 若发布包已内置健康体积的官方简体中文词库 zh-CN.bytes（>= 256KB），优先原样保全，
-            // 防止本机陈旧/缩小版 prod 缓存或被动态 overlay 污染过的 ptr 缓存反向覆写破坏发布包底库。
+            // 若发布包已内置健康体积的官方简体中文词库 zh-CN.bytes（>= 256KB），优先原样保全底库，
+            // 同时若本机 Steam LocalLow 存在更新/更大的合法 SQLite 官方 zh-CN.bytes（如玩家已更新新版 PTR/正式服 GameData.db），
+            // 同步旁路落盘为 zh-CN.local_official.bytes 供服务端非破坏性增量合并，彻底解决 B034“新版 DB 配旧版词库”错位。
             if (string.Equals(leaf, "zh-CN.bytes", StringComparison.OrdinalIgnoreCase) &&
                 TryGetFileLength(dstBytes, out long existingZhLen) &&
                 existingZhLen >= HealthyBundledZhCnMinBytes)
             {
-                log?.Invoke($"[内置词库] 检测到发布包已内置健康简体中文词库 {dstBytes}（{existingZhLen:N0} 字节），优先保全不被本机缓存覆写。");
+                string? newerSupplement = SelectNewerLocalZhSupplementSource(localLowRoot, streamingDir, dstBytes, existingZhLen);
+                if (!string.IsNullOrWhiteSpace(newerSupplement))
+                {
+                    string supplementDst = Path.Combine(targetTransDir, LocalOfficialZhSupplementFileName);
+                    if (NeedsFileSync(newerSupplement, supplementDst))
+                    {
+                        CopyFileAtomically(newerSupplement, supplementDst);
+                        log?.Invoke($"[增量词库] 已保全内置 zh-CN.bytes（{existingZhLen:N0} 字节），并同步本机新版词库至 {supplementDst} 供服务端增量合并。");
+                    }
+                }
+                else
+                {
+                    log?.Invoke($"[内置词库] 检测到发布包已内置健康简体中文词库 {dstBytes}（{existingZhLen:N0} 字节），优先保全不被本机缓存覆写。");
+                }
                 continue;
             }
 
@@ -1385,8 +1490,9 @@ public sealed class StandaloneServerHost : IDisposable
             return (false, provision.Message);
         }
 
-        string stateDir = ResolveStateDirectory(serverDir, dataDir);
+        string stateDir = ResolveAndMigrateStateDirectory(serverDir, dataDir, log);
         Directory.CreateDirectory(stateDir);
+        string modsDir = ResolveModsDirectory(serverDir, dataDir);
 
         ActiveServerExePath = serverExe;
         ActiveStateDirectory = stateDir;
@@ -1405,6 +1511,7 @@ public sealed class StandaloneServerHost : IDisposable
         psi.Environment["BAZAAR_BIND"] = "127.0.0.1";
         psi.Environment["BAZAAR_PORT"] = selectedPort.ToString();
         psi.Environment["BAZAAR_STATE"] = stateDir;
+        psi.Environment["BAZAAR_MODS"] = modsDir;
         if (!string.IsNullOrWhiteSpace(dataDir))
         {
             psi.Environment["BAZAAR_DATA"] = dataDir;
@@ -1416,7 +1523,7 @@ public sealed class StandaloneServerHost : IDisposable
         }
 
         log?.Invoke($"[单机服] 正在启动本地服务端（127.0.0.1:{selectedPort}）：{serverExe}");
-        log?.Invoke($"[单机服] 存档目录：{stateDir} ｜ 数据目录：{dataDir ?? "默认"}");
+        log?.Invoke($"[单机服] 存档目录：{stateDir} ｜ 数据目录：{dataDir ?? "默认"} ｜ Mod 目录：{modsDir}");
 
         Process proc = Process.Start(psi) ?? throw new InvalidOperationException("无法拉起 BazaarServer.exe 进程。");
         var job = new ManagedJobObject();
@@ -1854,8 +1961,119 @@ public sealed class StandaloneServerHost : IDisposable
         }
     }
 
-    private static string ResolveStateDirectory(string serverDir, string? dataDir)
+    /// <summary>
+    /// 判断目录中是否包含至少 1 个合法 Mod 子目录（子目录内含 mod.json 或 manifest.json）。
+    /// </summary>
+    public static bool HasAnyValidModSubdirectory(string? dir)
     {
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return false;
+        try
+        {
+            foreach (string subDir in Directory.EnumerateDirectories(dir))
+            {
+                string name = Path.GetFileName(subDir);
+                if (string.IsNullOrEmpty(name) || name.StartsWith('.') || name.StartsWith('_'))
+                    continue;
+                if (File.Exists(Path.Combine(subDir, "mod.json"))
+                    || File.Exists(Path.Combine(subDir, "manifest.json")))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // 忽略目录枚举异常，继续探测后续候选目录
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 定位本地单机服应加载的 mods 根目录并显式传递给 BAZAAR_MODS：
+    /// 优先命中含至少 1 个真实 Mod（如 vanessa-anime-skin）的目录，避免被空 server\mods 或空 data\mods 截胡。
+    /// </summary>
+    public static string ResolveModsDirectory(string serverDir, string? dataDir)
+    {
+        var rawCandidates = new List<string>
+        {
+            Path.Combine(serverDir, "..", "mods"),
+        };
+
+        if (!string.IsNullOrWhiteSpace(dataDir))
+        {
+            rawCandidates.Add(Path.Combine(dataDir, "..", "mods"));
+            rawCandidates.Add(Path.Combine(dataDir, "mods"));
+            rawCandidates.Add(Path.Combine(dataDir, "..", "..", "mods"));
+        }
+
+        rawCandidates.Add(Path.Combine(serverDir, "mods"));
+
+        string cur = serverDir;
+        for (int i = 0; i < 6; i++)
+        {
+            rawCandidates.Add(Path.Combine(cur, "mods"));
+            string? parent = Directory.GetParent(cur)?.FullName;
+            if (string.IsNullOrWhiteSpace(parent)) break;
+            cur = parent;
+        }
+
+        var candidates = new List<string>(rawCandidates.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in rawCandidates)
+        {
+            string full;
+            try { full = Path.GetFullPath(path); }
+            catch { continue; }
+            if (seen.Add(full))
+                candidates.Add(full);
+        }
+
+        // 第一轮：优先返回首个包含合法 Mod 的目录
+        foreach (string dir in candidates)
+        {
+            if (HasAnyValidModSubdirectory(dir))
+                return dir;
+        }
+
+        // 第二轮：若全为空目录，回退首个已存在目录
+        foreach (string dir in candidates)
+        {
+            if (Directory.Exists(dir))
+                return dir;
+        }
+
+        return Path.GetFullPath(Path.Combine(serverDir, "..", "mods"));
+    }
+
+    /// <summary>
+    /// 返回 PC 发布版默认独立用户存档目录（%LOCALAPPDATA%\BazaarHub\state），与程序解压目录彻底解耦。
+    /// </summary>
+    public static string GetDefaultPersistentStateDirectory(string? localAppDataOverride = null)
+    {
+        string baseDir = !string.IsNullOrWhiteSpace(localAppDataOverride)
+            ? localAppDataOverride.Trim()
+            : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(baseDir))
+        {
+            baseDir = AppContext.BaseDirectory;
+        }
+        return Path.GetFullPath(Path.Combine(baseDir, "BazaarHub", "state"));
+    }
+
+    /// <summary>
+    /// 解析当前应使用的单机存档目录（仅供展示或启动前查询，不执行文件写入）。
+    /// 优先级：BAZAAR_STATE 环境变量 > 源码仓库 logs\standalone-state > %LOCALAPPDATA%\BazaarHub\state。
+    /// </summary>
+    public static string ResolveStateDirectory(string? serverDir, string? dataDir, string? localAppDataOverride = null)
+    {
+        string? envOverride = Environment.GetEnvironmentVariable("BAZAAR_STATE");
+        if (!string.IsNullOrWhiteSpace(envOverride))
+        {
+            try { return Path.GetFullPath(envOverride.Trim()); }
+            catch { /* 忽略非法路径，回退默认 */ }
+        }
+
         if (!string.IsNullOrWhiteSpace(dataDir))
         {
             string? distDir = Directory.GetParent(dataDir)?.FullName;
@@ -1863,11 +2081,141 @@ public sealed class StandaloneServerHost : IDisposable
             if (!string.IsNullOrWhiteSpace(repoRoot) &&
                 File.Exists(Path.Combine(repoRoot, "src", "BazaarServer", "BazaarServer.csproj")))
             {
-                return Path.Combine(repoRoot, "logs", "standalone-state");
+                return Path.GetFullPath(Path.Combine(repoRoot, "logs", "standalone-state"));
             }
         }
 
-        return Path.Combine(serverDir, "state");
+        return GetDefaultPersistentStateDirectory(localAppDataOverride);
+    }
+
+    /// <summary>
+    /// 解析独立存档目录；若目标目录尚无 bazaar.db，则自动从旧版程序目录（server\state）执行一次性无损迁移（保留原旧文件不动）。
+    /// </summary>
+    public static string ResolveAndMigrateStateDirectory(
+        string? serverDir,
+        string? dataDir,
+        Action<string>? log = null,
+        string? localAppDataOverride = null)
+    {
+        string canonicalDir = ResolveStateDirectory(serverDir, dataDir, localAppDataOverride);
+        Directory.CreateDirectory(canonicalDir);
+
+        if (string.IsNullOrWhiteSpace(serverDir))
+        {
+            return canonicalDir;
+        }
+
+        string canonicalDb = Path.Combine(canonicalDir, "bazaar.db");
+        bool canonicalHasDb = File.Exists(canonicalDb) && new FileInfo(canonicalDb).Length > 0;
+        if (canonicalHasDb)
+        {
+            return canonicalDir;
+        }
+
+        // 兼容老版发布包落盘位置：<serverDir>\state\bazaar.db（以及同级旧 state 目录）
+        var legacyCandidates = new List<string>();
+        try { legacyCandidates.Add(Path.GetFullPath(Path.Combine(serverDir, "state"))); } catch { }
+        try
+        {
+            string? parent = Directory.GetParent(serverDir)?.FullName;
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                legacyCandidates.Add(Path.GetFullPath(Path.Combine(parent, "state")));
+            }
+        }
+        catch { }
+
+        foreach (string legacyDir in legacyCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.Equals(legacyDir, canonicalDir, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string legacyDb = Path.Combine(legacyDir, "bazaar.db");
+            if (!File.Exists(legacyDb) || new FileInfo(legacyDb).Length == 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                var copied = new List<string>();
+                string[] candidateFiles = { "bazaar.db", "bazaar.db-wal", "bazaar.db-shm", "mods_state.json" };
+                foreach (string name in candidateFiles)
+                {
+                    string src = Path.Combine(legacyDir, name);
+                    if (!File.Exists(src)) continue;
+                    string dst = Path.Combine(canonicalDir, name);
+                    if (File.Exists(dst) && new FileInfo(dst).Length > 0) continue;
+
+                    string tmp = dst + $".migrate_{Guid.NewGuid():N}.tmp";
+                    try
+                    {
+                        using (var inFs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        using (var outFs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            inFs.CopyTo(outFs);
+                        }
+                        File.Move(tmp, dst, overwrite: true);
+                        copied.Add(name);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    }
+                }
+
+                if (copied.Count > 0)
+                {
+                    string stampPath = Path.Combine(canonicalDir, ".migrated_from_legacy.json");
+                    string stampJson = JsonSerializer.Serialize(new
+                    {
+                        migratedAtUtc = DateTime.UtcNow.ToString("O"),
+                        sourceDir = legacyDir,
+                        targetDir = canonicalDir,
+                        filesCopied = copied
+                    }, new JsonSerializerOptions { WriteIndented = true });
+                    File.WriteAllText(stampPath, stampJson, new UTF8Encoding(false));
+                    log?.Invoke($"[保档迁移] 已将旧版程序目录存档自动无损迁移至独立目录：{legacyDir} -> {canonicalDir}（共 {copied.Count} 个文件，原旧目录文件保持不动）。");
+                }
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"[保档迁移] 警告：自动迁移旧版存档 {legacyDir} 时出现异常（{ex.Message}），可手动使用「导入存档」恢复。");
+            }
+
+            break;
+        }
+
+        return canonicalDir;
+    }
+
+    /// <summary>
+    /// 为 Hub 界面与导出/导入功能解析当前本机单机存档目录（无需先启动服务端）。
+    /// </summary>
+    public string ResolvePreferredStateDirectoryForUi()
+    {
+        if (!string.IsNullOrWhiteSpace(ActiveStateDirectory))
+        {
+            return ActiveStateDirectory!;
+        }
+
+        string? serverExe = LocateServerExecutable();
+        string? serverDir = !string.IsNullOrWhiteSpace(serverExe) ? Path.GetDirectoryName(serverExe) : null;
+        string? dataDir = !string.IsNullOrWhiteSpace(serverExe) ? LocateDataDirectory(serverExe) : null;
+        return ResolveStateDirectory(serverDir, dataDir);
+    }
+
+    /// <summary>
+    /// 尝试定位随包自带的服务端目录与数据目录（供清理残留或自检复用）。
+    /// </summary>
+    public (string? ServerDir, string? DataDir) TryResolveBundledServerAndDataDirs()
+    {
+        string? serverExe = LocateServerExecutable();
+        string? serverDir = !string.IsNullOrWhiteSpace(serverExe) ? Path.GetDirectoryName(serverExe) : null;
+        string? dataDir = !string.IsNullOrWhiteSpace(serverExe) ? LocateDataDirectory(serverExe) : null;
+        return (serverDir, dataDir);
     }
 
     public void Dispose()

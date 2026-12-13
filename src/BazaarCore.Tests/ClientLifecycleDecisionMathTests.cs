@@ -190,4 +190,162 @@ public sealed class ClientLifecycleDecisionMathTests
         Assert.False(ClientLifecycleDecisionMath.EvaluateExitBlocked(hasSelectionContextRules: true, selectionContextCanExit: true, isPresentationBusy: false));
         Assert.False(ClientLifecycleDecisionMath.EvaluateExitBlocked(hasSelectionContextRules: false, selectionContextCanExit: false, isPresentationBusy: false));
     }
+
+    [Theory]
+    // requestedIndex, actualSiblingIndex, parentChildCount -> expectedSafeIndex
+    [InlineData(0, 0, 5, 0)]     // 正常首元素
+    [InlineData(3, 3, 5, 3)]     // 正常区间内
+    [InlineData(12, 1, 2, 1)]    // 经典诊断包 7x 崩溃：numElementsCulledAbove>0 时越界，必须回退真实 siblingIndex=1
+    [InlineData(12, 0, 1, 0)]    // 仅 1 子节点时越界回退 0
+    [InlineData(-1, 2, 4, 2)]    // 负数索引回退真实 siblingIndex
+    [InlineData(5, 5, 0, -1)]    // 空父容器返回 -1 跳过导航
+    [InlineData(8, -1, 3, -1)]   // 双越界安全跳过
+    public void PooledScrollRect_ResolveSafeSiblingIndex_TruthTable_MatchesContract(
+        int requestedIndex,
+        int actualSiblingIndex,
+        int parentChildCount,
+        int expected)
+    {
+        int actual = ClientLifecycleDecisionMath.ResolveSafePooledSiblingIndex(
+            requestedIndex, actualSiblingIndex, parentChildCount);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void CombatSpeedSlowMo_StepsNormalizationLabelAndFinalFrames_MatchesContract()
+    {
+        // 循环步进：0.5× → 1× → 2× → 3× → 4× → 5× → 0.5×
+        Assert.Equal(1f, ClientLifecycleDecisionMath.GetNextCombatSpeedStep(0.5f));
+        Assert.Equal(2f, ClientLifecycleDecisionMath.GetNextCombatSpeedStep(1f));
+        Assert.Equal(3f, ClientLifecycleDecisionMath.GetNextCombatSpeedStep(2f));
+        Assert.Equal(4f, ClientLifecycleDecisionMath.GetNextCombatSpeedStep(3f));
+        Assert.Equal(5f, ClientLifecycleDecisionMath.GetNextCombatSpeedStep(4f));
+        Assert.Equal(0.5f, ClientLifecycleDecisionMath.GetNextCombatSpeedStep(5f));
+
+        // 归一化与格式化标签
+        Assert.Equal(0f, ClientLifecycleDecisionMath.NormalizeCombatSpeed(0f));
+        Assert.Equal(0.5f, ClientLifecycleDecisionMath.NormalizeCombatSpeed(0.5f));
+        Assert.Equal(0.5f, ClientLifecycleDecisionMath.NormalizeCombatSpeed(0.3f));
+        Assert.Equal(5f, ClientLifecycleDecisionMath.NormalizeCombatSpeed(9f));
+        Assert.Equal("0.5×", ClientLifecycleDecisionMath.FormatCombatSpeedLabel(0.5f));
+        Assert.Equal("1×", ClientLifecycleDecisionMath.FormatCombatSpeedLabel(1f));
+        Assert.Equal("3×", ClientLifecycleDecisionMath.FormatCombatSpeedLabel(3f));
+        Assert.Equal("5×", ClientLifecycleDecisionMath.FormatCombatSpeedLabel(5f));
+
+        // 末 40 帧裁决：0.5× 慢放必须保持 0.5×；2×/3× 降回 1×；5× 极速保持 5×
+        Assert.Equal(0.5f, ClientLifecycleDecisionMath.ResolveFinalFramesCombatSpeed(incomingSpeed: 1f, activeManualOrOverrideSpeed: 0.5f));
+        Assert.Equal(1f, ClientLifecycleDecisionMath.ResolveFinalFramesCombatSpeed(incomingSpeed: 3f, activeManualOrOverrideSpeed: 3f));
+        Assert.Equal(5f, ClientLifecycleDecisionMath.ResolveFinalFramesCombatSpeed(incomingSpeed: 1f, activeManualOrOverrideSpeed: 5f));
+
+        // A-4 读条动态外推窗口：0.5× (100ms/帧) 必须自动放宽等待与外推窗口，1× 保持原有下限
+        var wHalf = ClientLifecycleDecisionMath.ComputeSmoothCooldownLeadWindowSec(0.5f);
+        var wOne = ClientLifecycleDecisionMath.ComputeSmoothCooldownLeadWindowSec(1f);
+        Assert.True(wHalf.MaxSampleWaitSec >= 0.21f, "0.5× 下帧间隔 100ms，最大采样等待窗口须 >= 0.21s");
+        Assert.True(wHalf.MaxLeadSec >= 0.12f, "0.5× 下最大外推窗口须 >= 0.12s");
+        Assert.Equal(0.12f, wOne.MaxSampleWaitSec, precision: 3);
+        Assert.Equal(0.065f, wOne.MaxLeadSec, precision: 3);
+    }
+
+    [Theory]
+    // featureEnabled, storageOpen, storageMoving, anyTooltipVisibleOrLocked, modalBlocked, monsterCount -> expectedShow
+    [InlineData(true, false, false, false, false, 3, true)]   // 正常野怪三选一，无详情遮挡 -> 显示
+    [InlineData(true, false, false, true, false, 3, false)]   // 任意物品/怪物详情悬浮或锁定打开 -> 立即隐藏防遮挡
+    [InlineData(true, true, false, false, false, 3, false)]   // 开背包 -> 隐藏
+    [InlineData(true, false, true, false, false, 3, false)]   // 背包动画中 -> 隐藏
+    [InlineData(true, false, false, false, true, 3, false)]   // 模态弹窗/设置/新日 -> 隐藏
+    [InlineData(false, false, false, false, false, 3, false)] // 开关关闭 -> 隐藏
+    [InlineData(true, false, false, false, false, 0, false)]  // 无野怪数据 -> 隐藏
+    public void MonsterWinRateBadges_AntiOcclusion_TruthTable_MatchesContract(
+        bool featureEnabled,
+        bool storageOpen,
+        bool storageMoving,
+        bool anyTooltipVisibleOrLocked,
+        bool modalBlocked,
+        int monsterCount,
+        bool expectedShow)
+    {
+        bool actual = ClientLifecycleDecisionMath.ShouldShowMonsterWinRateBadges(
+            featureEnabled,
+            storageOpen,
+            storageMoving,
+            anyTooltipVisibleOrLocked,
+            modalBlocked,
+            monsterCount);
+        Assert.Equal(expectedShow, actual);
+    }
+
+    [Theory]
+    // hasLeftSocketId, hasOwner -> expectedEligible
+    [InlineData(false, false, true)]  // 无槽且无归属（货架/商店/事件/战利品）-> 允许排版
+    [InlineData(false, true, false)]  // #21/#23 纵深防线：玩家/对手已归属卡即便短时失槽也绝不扫入上方货架
+    [InlineData(true, false, false)]  // 已占槽卡 -> 禁止扫入上方货架
+    [InlineData(true, true, false)]   // 正常手牌/背包卡 -> 禁止扫入上方货架
+    public void IsEligibleChoiceLayoutCard_RejectsOwnedOrSocketedCards(
+        bool hasLeftSocketId,
+        bool hasOwner,
+        bool expectedEligible)
+    {
+        Assert.Equal(expectedEligible, ClientLifecycleDecisionMath.IsEligibleChoiceLayoutCard(hasLeftSocketId, hasOwner));
+    }
+
+    [Theory]
+    // boardReady, portraitVisible, pvpHiding, barVisible -> expectedForceReveal
+    [InlineData(true, true, false, false, true)]   // #2651-B L2 重进后头像已落位但经验条隐形 -> 强制补刷显形
+    [InlineData(true, true, false, true, false)]   // 经验条已可见 -> 无需重复操作
+    [InlineData(true, true, true, false, false)]   // PVP 铺地毯隐藏期 -> 尊重原版隐藏
+    [InlineData(true, false, false, false, false)] // 头像尚未落位 -> 等待落位事件
+    [InlineData(false, true, false, false, false)] // 棋盘未就绪 -> 暂不干预
+    public void ShouldForceRevealPlayerExperienceBar_TruthTable_MatchesContract(
+        bool boardReady,
+        bool portraitVisible,
+        bool pvpHiding,
+        bool barVisible,
+        bool expectedForceReveal)
+    {
+        Assert.Equal(
+            expectedForceReveal,
+            ClientLifecycleDecisionMath.ShouldForceRevealPlayerExperienceBar(boardReady, portraitVisible, pvpHiding, barVisible));
+    }
+
+    [Theory]
+    [InlineData("Skin_VAN_01a", true)]
+    [InlineData("Skin_VAN_01_A", true)]
+    [InlineData("Skin_VAN_01-a", true)]
+    [InlineData("Skin_VAN_02_B", false)]   // #43 修复：带下划线变体字母绝不可误判为默认皮
+    [InlineData("Skin_VAN_02b", false)]
+    [InlineData("Skin_VAN_02_A", false)]
+    [InlineData("Skin_PYG_01_B", false)]
+    [InlineData("Vanessa_Default_Portrait", true)]
+    public void IsDefaultHeroSkinAssetName_HandlesSeparatorVariantLetters(string assetName, bool expectedDefault)
+    {
+        Assert.Equal(expectedDefault, ClientLifecycleDecisionMath.IsDefaultHeroSkinAssetName(assetName));
+    }
+
+    [Theory]
+    [InlineData("Skin_VAN_01_A", "Vanessa")]
+    [InlineData("Portrait_PYG_02_B", "Pygmalien")]
+    [InlineData("Hero_DOO_01a", "Dooley")]
+    [InlineData("Skin_MAK_01_A", "Mak")]
+    [InlineData("Skin_STE_01_A", "Stelle")]
+    [InlineData("Skin_JUL_01_A", "Jules")]
+    [InlineData("Skin_KAR_01_A", "Karnok")]
+    [InlineData("MakeSomethingNeutral", "")] // 不误把包含 make 的词判成 Mak
+    public void MatchKnownHeroNameInText_SupportsOfficialShortPrefixes(string rawText, string expectedHero)
+    {
+        Assert.Equal(expectedHero, ClientLifecycleDecisionMath.MatchKnownHeroNameInText(rawText));
+    }
+
+    [Theory]
+    [InlineData(" Version: 1.0.13122-ptr-windows-x64-84d93d55 ", "16.7", " Version: 16.7 ")]
+    [InlineData(" Version: 1.0.13122-ptr-windows-x64-84d93d55 | BPP 6.5.1.prod | LKI 1.0.23 ", "16.7", " Version: 16.7 | BPP 6.5.1.prod | LKI 1.0.23 ")]
+    [InlineData("Version: 1.0.13122-ptr-windows-x64-84d93d55|BPP 6.5.1", "v16.7+abc123", " Version: 16.7 |BPP 6.5.1 ")]
+    [InlineData("", "16.7", " Version: 16.7 ")]
+    [InlineData(null, "16.7", " Version: 16.7 ")]
+    public void FormatUnifiedPcVersionWatermark_UnifiesLongPtrStringAndPreservesThirdPartySuffix(
+        string? currentLabelText,
+        string pluginVersion,
+        string expected)
+    {
+        Assert.Equal(expected, ClientLifecycleDecisionMath.FormatUnifiedPcVersionWatermark(currentLabelText ?? string.Empty, pluginVersion));
+    }
 }

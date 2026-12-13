@@ -100,6 +100,7 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
 
     // A-7 / A-8 / A-9 / Top 2 运行时缓存
     private static readonly ConcurrentDictionary<string, bool> _addressExistsCache = new(StringComparer.Ordinal);
+    private static volatile bool _addressExistsSawTrue;
     private static readonly HashSet<int> _cameraSubscribedIds = new();
     private static int _lastMainMenuNavHash;
     private static int _lastMainMenuNavFrame = -1;
@@ -279,6 +280,7 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         }
         Patcher?.UnpatchAll();
         _addressExistsCache.Clear();
+        _addressExistsSawTrue = false;
         _cameraSubscribedIds.Clear();
         ResetDragHoverCaches();
     }
@@ -1133,6 +1135,13 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         try
         {
             if (!OptAssetLoaderCacheAndLru || string.IsNullOrEmpty(address)) return;
+            if (__result)
+            {
+                _addressExistsSawTrue = true;
+            }
+            // 与安卓端 bazaar_mobile_perf.hpp::g_doesAddrSawTrue 1:1 对齐：
+            // Addressables Catalog 尚未初始化完毕前绝不缓存 false，防止早期查询永久污染卡背/棋盘/皮肤地址缓存
+            if (!__result && !_addressExistsSawTrue) return;
             if (_addressExistsCache.Count > 8192)
             {
                 _addressExistsCache.Clear();

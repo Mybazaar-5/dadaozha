@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Security.Cryptography;
@@ -351,6 +352,19 @@ public sealed class PvpGhostPool : IDisposable
         }
     }
 
+    /// <summary>幽灵池资产与模板合规审计汇总快照（防 Temporary Art / 缺失立绘 / 未发布或调试卡进入战斗）。</summary>
+    public sealed class GhostAssetComplianceAuditSummary
+    {
+        public int ScannedBoards { get; init; }
+        public int CompliantBoards { get; init; }
+        public int RejectedBoards { get; init; }
+        public bool WhitelistEnforced { get; init; }
+        public int WhitelistSize { get; init; }
+        public IReadOnlyDictionary<string, long> RejectionCountsByReason { get; init; }
+            = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        public IReadOnlyList<string> SampleRejectedBoardIds { get; init; } = Array.Empty<string>();
+    }
+
     private sealed class StoredGhostBoardPayload
     {
         public string BoardId { get; set; } = "";
@@ -675,7 +689,249 @@ public sealed class PvpGhostPool : IDisposable
     private volatile DiskKeywordCache? _diskKeywordCache;
     private bool _keywordIndexBuilding;
     private long _keywordIndexLastAccessTicks;
+    private sealed class WhitelistComplianceCacheState
+    {
+        public required GameDataRepository Repo { get; init; }
+        public required FrozenSet<string>? ActiveWhitelist { get; init; }
+        public required bool WhitelistAutoLoaded { get; init; }
+        public required int RepoCardsCount { get; init; }
+        public required int AlwaysSpawnableCount { get; init; }
+        public required IReadOnlySet<string>? EffectiveWhitelist { get; init; }
+        public required FrozenSet<string> CompliantItemIds { get; init; }
+        public required FrozenSet<string> CompliantSkillIds { get; init; }
+        public required FrozenSet<string> CompliantSocketEffectIds { get; init; }
+    }
+
     private volatile string _currentGameDataHash = "";
+    private volatile FrozenSet<string>? _validCardIds;
+    private volatile FrozenSet<Guid>? _validCardGuids;
+    private volatile bool _whitelistAutoLoaded;
+    private volatile string? _whitelistLoadedFrom;
+    private volatile WhitelistComplianceCacheState? _complianceCache;
+
+    /// <summary>当前幽灵池是否启用了客户端 Addressables 资产白名单（valid_card_ids.json）。</summary>
+    public bool WhitelistEnabled => _validCardIds is { Count: > 0 };
+
+    /// <summary>当前生效的客户端资产白名单条目数（0 表示未启用）。</summary>
+    public int ValidCardIdsCount => _validCardIds?.Count ?? 0;
+
+    /// <summary>资产白名单来源路径（仅用于日志与诊断）。</summary>
+    public string? WhitelistLoadedFrom => _whitelistLoadedFrom;
+
+    private static FrozenSet<Guid>? BuildValidCardGuids(IEnumerable<string> ids)
+    {
+        var guids = new HashSet<Guid>();
+        foreach (string id in ids)
+        {
+            if (Guid.TryParse(id, out Guid parsed))
+                guids.Add(parsed);
+        }
+        return guids.Count > 0 ? guids.ToFrozenSet() : null;
+    }
+
+    /// <summary>显式注入或清空客户端资产白名单（供服务端启动期同步 CardPool.ValidCardIds 或单元测试精准验证）。</summary>
+    public void SetValidCardIds(IEnumerable<string>? validCardIds, string? sourceLabel = "<injected>")
+    {
+        _complianceCache = null;
+        if (validCardIds == null)
+        {
+            _validCardIds = null;
+            _validCardGuids = null;
+            _whitelistAutoLoaded = false;
+            _whitelistLoadedFrom = null;
+            return;
+        }
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string id in validCardIds)
+        {
+            if (!string.IsNullOrWhiteSpace(id))
+                set.Add(id.Trim());
+        }
+        if (set.Count == 0)
+        {
+            _validCardIds = null;
+            _validCardGuids = null;
+            _whitelistAutoLoaded = false;
+            _whitelistLoadedFrom = null;
+            return;
+        }
+        _validCardIds = set.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        _validCardGuids = BuildValidCardGuids(set);
+        _whitelistAutoLoaded = false;
+        _whitelistLoadedFrom = sourceLabel;
+    }
+
+    /// <summary>
+    /// 在 <see cref="Load(string)"/> 期间从同级数据目录轻量读取 <c>valid_card_ids.json</c>（仅 ~326KB，零阻塞）；
+    /// 绝不跨目录回退到全局 dist/data，避免隔离临时目录单元测试被外部白名单误杀。
+    /// </summary>
+    private static FrozenSet<string>? TryLoadSiblingAssetWhitelist(string ghostFilePath, string dataRoot, out string? loadedFrom)
+    {
+        loadedFrom = null;
+        string? ghostDir = Path.GetDirectoryName(ghostFilePath);
+        string?[] candidates =
+        [
+            !string.IsNullOrWhiteSpace(ghostDir) ? Path.Combine(ghostDir, "valid_card_ids.json") : null,
+            !string.IsNullOrWhiteSpace(dataRoot) ? Path.Combine(dataRoot, "valid_card_ids.json") : null,
+        ];
+
+        string? matchedPath = null;
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            string? cand = candidates[i];
+            if (!string.IsNullOrWhiteSpace(cand) && File.Exists(cand))
+            {
+                matchedPath = cand;
+                break;
+            }
+        }
+        if (matchedPath == null)
+            return null;
+
+        try
+        {
+            using var fs = new FileStream(matchedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var doc = JsonDocument.Parse(fs);
+            if (!doc.RootElement.TryGetProperty("valid_ids", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return null;
+
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var el in arr.EnumerateArray())
+            {
+                if (el.ValueKind == JsonValueKind.String)
+                {
+                    string? s = el.GetString();
+                    if (!string.IsNullOrWhiteSpace(s))
+                        set.Add(s.Trim());
+                }
+            }
+            if (set.Count == 0)
+                return null;
+            loadedFrom = matchedPath;
+            return set.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[PvpGhostPool][WARN] 加载同目录资产白名单失败 ({matchedPath}): {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 按 <c>(repo, _validCardIds)</c> 无锁缓存跨版本失配判定与合规物品/技能/槽位模板 ID 集合，
+    /// 将 <see cref="IsGhostBoardCompliant"/> 在 <c>PickOpponent</c> 热路径上的耗时压降至 O(盘面卡数) 纳秒级（零全表扫描、零字符串分配）。
+    /// </summary>
+    private WhitelistComplianceCacheState GetOrBuildComplianceCache(GameDataRepository repo)
+    {
+        var active = _validCardIds;
+        bool autoLoaded = _whitelistAutoLoaded;
+        int cardsCount = repo.CardsById.Count;
+        int alwaysCount = repo.AlwaysSpawnableItems.Count;
+
+        var cached = _complianceCache;
+        if (cached != null
+            && ReferenceEquals(cached.Repo, repo)
+            && ReferenceEquals(cached.ActiveWhitelist, active)
+            && cached.WhitelistAutoLoaded == autoLoaded
+            && cached.RepoCardsCount == cardsCount
+            && cached.AlwaysSpawnableCount == alwaysCount)
+        {
+            return cached;
+        }
+
+        IReadOnlySet<string>? effective = ComputeEffectiveWhitelistUncached(repo, active, isAutoLoaded: autoLoaded);
+        var okItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var okSkills = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var okSockets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var tpl in repo.CardsById.Values)
+        {
+            if (string.IsNullOrWhiteSpace(tpl.Id))
+                continue;
+            if (string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsBlockedOrPlaceholderGhostItemTemplate(tpl, isExemptCustomOrSandbox: false, effective, out _))
+                    okItems.Add(tpl.Id);
+            }
+            else if (string.Equals(tpl.Type, "Skill", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsBlockedGhostSkillTemplate(tpl, isExemptCustomOrSandbox: false, effective, out _))
+                    okSkills.Add(tpl.Id);
+            }
+            else if (string.Equals(tpl.Type, "SocketEffect", StringComparison.OrdinalIgnoreCase))
+            {
+                okSockets.Add(tpl.Id);
+            }
+        }
+
+        var next = new WhitelistComplianceCacheState
+        {
+            Repo = repo,
+            ActiveWhitelist = active,
+            WhitelistAutoLoaded = autoLoaded,
+            RepoCardsCount = cardsCount,
+            AlwaysSpawnableCount = alwaysCount,
+            EffectiveWhitelist = effective,
+            CompliantItemIds = okItems.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            CompliantSkillIds = okSkills.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            CompliantSocketEffectIds = okSockets.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+        };
+        _complianceCache = next;
+        return next;
+    }
+
+    private static IReadOnlySet<string>? ComputeEffectiveWhitelistUncached(
+        GameDataRepository? repo,
+        IReadOnlySet<string>? active,
+        bool isAutoLoaded)
+    {
+        if (active == null || active.Count == 0)
+            return null;
+
+        // 显式注入或小规模白名单严格生效；仅对自动加载的完整白名单做跨版本 DB 失配防误杀护栏
+        if (isAutoLoaded && active.Count >= 100 && repo != null && repo.AlwaysSpawnableItems.Count >= 100)
+        {
+            int checkedCount = 0;
+            int hitCount = 0;
+            foreach (var tpl in repo.AlwaysSpawnableItems)
+            {
+                if (tpl.IsCustomModCard || GameDataRepository.IsSyntheticTestTemplate(tpl))
+                    continue;
+                checkedCount++;
+                if (active.Contains(tpl.Id))
+                    hitCount++;
+            }
+            if (checkedCount >= 100 && hitCount * 2 < checkedCount)
+                return null;
+        }
+
+        return active;
+    }
+
+    /// <summary>
+    /// 解析针对指定 <see cref="GameDataRepository"/> 实际应启用的资产白名单：
+    /// 若自动加载的大规模白名单与当前运行的 GameData.db 严重失配（如玩家使用不同版本 DB 导致 &lt;50% Always 物品命中），
+    /// 自动降级为仅按 DB 存在性 + ArtKey 占位/调试拦截，避免误杀全池（与 CardPool.AuditAndGuardWhitelistMismatch 同构）。
+    /// </summary>
+    private IReadOnlySet<string>? ResolveEffectiveWhitelist(
+        GameDataRepository? repo,
+        IReadOnlySet<string>? overrideWhitelist,
+        bool enforceWhitelist)
+    {
+        if (!enforceWhitelist)
+            return null;
+
+        if (overrideWhitelist != null)
+            return overrideWhitelist.Count > 0 ? overrideWhitelist : null;
+
+        if (_validCardIds == null || _validCardIds.Count == 0)
+            return null;
+
+        if (repo != null)
+            return GetOrBuildComplianceCache(repo).EffectiveWhitelist;
+
+        return _validCardIds;
+    }
 
     /// <summary>关键词搜索索引与磁盘模板缓存当前是否常驻内存（便于监控与惰性回收测试）。</summary>
     public bool HasKeywordIndexCached => _keywordIndex != null || _diskKeywordCache != null;
@@ -960,9 +1216,18 @@ public sealed class PvpGhostPool : IDisposable
         }
 
         pool._sourceFilePath = path;
+        var autoWhitelist = TryLoadSiblingAssetWhitelist(path, dataRoot, out string? wlPath);
+        if (autoWhitelist is { Count: > 0 })
+        {
+            pool._validCardIds = autoWhitelist;
+            pool._validCardGuids = BuildValidCardGuids(autoWhitelist);
+            pool._whitelistAutoLoaded = true;
+            pool._whitelistLoadedFrom = wlPath;
+        }
         pool.EndlessTiers = EndlessTierIndex.LoadFromDataDirectory(dataRoot, path, verifyFingerprintSync: false);
         int rawLines = 0;
         int droppedDirty = 0;
+        int droppedAssetWhitelist = 0;
 
         // Wave 4A #7：单遍 FileStream 字节扫描 + 零堆分配 Utf8JsonReader，按精确 (FileOffset, ByteLength) 建轻量索引，
         // 彻底避免全量留存 29,555 个 GhostBoard/GhostItem/Dictionary 对象图（堆内存由 ~523MB 降至 <15MB，冷启 <0.5s）。
@@ -1020,9 +1285,20 @@ public sealed class PvpGhostPool : IDisposable
                         {
                             rawLines++;
                             long lineOffset = bufStartOffset + lineStart;
-                            var entry = TryIndexUtf8Line(buf.AsSpan(lineStart, lineLen), lineOffset, lineLen, reusableItemCounts);
+                            var entry = TryIndexUtf8Line(
+                                buf.AsSpan(lineStart, lineLen),
+                                lineOffset,
+                                lineLen,
+                                reusableItemCounts,
+                                pool._validCardIds,
+                                pool._validCardGuids,
+                                out bool rejectedByAssetWhitelist);
                             if (entry == null)
+                            {
                                 droppedDirty++;
+                                if (rejectedByAssetWhitelist)
+                                    droppedAssetWhitelist++;
+                            }
                             else
                                 pool.AddEntryUnlocked(entry);
                         }
@@ -1056,7 +1332,8 @@ public sealed class PvpGhostPool : IDisposable
         pool.RebuildReadIndexUnlocked();
         Console.WriteLine(
             $"[PvpGhostPool] indexed {pool._all.Count}/{rawLines} clean ghost boards (dropped {droppedDirty} dirty/incomplete, " +
-            $"disk-offset mode, LRU={pool._lru.Capacity}) from {path} ({pool._mutableBuckets.Count} partition-day buckets)");
+            $"assetWhitelistDropped={droppedAssetWhitelist}, whitelist={pool.ValidCardIdsCount}, disk-offset mode, LRU={pool._lru.Capacity}) " +
+            $"from {path} ({pool._mutableBuckets.Count} partition-day buckets)");
         return pool;
     }
 
@@ -1262,16 +1539,60 @@ public sealed class PvpGhostPool : IDisposable
         return 0;
     }
 
+    private static bool IsTemplateAllowedByDiskWhitelist(
+        ReadOnlySpan<byte> utf8Line,
+        int tplStart,
+        int tplLen,
+        string? escapedTplId,
+        FrozenSet<string> validCardIds,
+        FrozenSet<Guid>? validCardGuids,
+        bool allowVirtualHextechSkill)
+    {
+        // 零堆分配快路径：对 36 字节标准 ASCII GUID 直接 Utf8Parser 解析并查 FrozenSet<Guid>
+        if (escapedTplId == null && tplStart >= 0 && tplLen > 0 && validCardGuids != null)
+        {
+            var trimmedSpan = TrimAsciiWhitespace(utf8Line.Slice(tplStart, tplLen));
+            if (trimmedSpan.IsEmpty)
+                return false;
+            if (trimmedSpan.Length == 36
+                && Utf8Parser.TryParse(trimmedSpan, out Guid parsedGuid, out int consumed, 'D')
+                && consumed == 36)
+            {
+                if (validCardGuids.Contains(parsedGuid))
+                    return true;
+                if (!allowVirtualHextechSkill)
+                    return false;
+            }
+        }
+
+        string? tplId = escapedTplId ?? (tplStart >= 0 && tplLen > 0
+            ? Encoding.UTF8.GetString(utf8Line.Slice(tplStart, tplLen))
+            : null);
+        if (string.IsNullOrWhiteSpace(tplId))
+            return false;
+        string trimmed = tplId.Trim();
+        if (validCardIds.Contains(trimmed))
+            return true;
+        if (allowVirtualHextechSkill && HextechAugmentCatalog.TryGetVirtualSkillTemplate(trimmed) != null)
+            return true;
+        return false;
+    }
+
     /// <summary>
     /// 零 JsonDocument 且近零字符串分配的 Utf8JsonReader 单遍行索引器：
-    /// 100% 精确复现 IsCleanStaticGhostForLoad 清洗判定并产出极轻量的 GhostIndexEntry（全行仅 boardId 分配一次字符串）。
+    /// 100% 精确复现 IsCleanStaticGhostForLoad 清洗判定并产出极轻量的 GhostIndexEntry（全行仅 boardId 分配一次字符串）；
+    /// 当提供 <paramref name="validCardIds"/> 时同步在加载期剔除含非白名单/缺失立绘模板的静态脏镜像。
     /// </summary>
     private static GhostIndexEntry? TryIndexUtf8Line(
         ReadOnlySpan<byte> utf8Line,
         long fileOffset,
         int byteLength,
-        Dictionary<string, int> reusableItemCounts)
+        Dictionary<string, int> reusableItemCounts,
+        FrozenSet<string>? validCardIds,
+        FrozenSet<Guid>? validCardGuids,
+        out bool rejectedByAssetWhitelist)
     {
+        rejectedByAssetWhitelist = false;
         try
         {
             var reader = new Utf8JsonReader(utf8Line, isFinalBlock: true, state: default);
@@ -1290,6 +1611,7 @@ public sealed class PvpGhostPool : IDisposable
             bool rawIsRealCommunity = false;
             bool isSyntheticAi = false;
             bool isLegacyAnchor = false;
+            bool isExemptSource = false;
             byte personaKind = 0;
             bool isPlayerGhost = false;
             bool isCustomRule = false;
@@ -1302,6 +1624,7 @@ public sealed class PvpGhostPool : IDisposable
             int totalWidth = 0;
             bool allWidth1 = true;
             bool hasInvalidOrTripleItem = false;
+            bool hasDisallowedAsset = false;
             int skillCount = 0;
 
             Span<int> seenTplStarts = stackalloc int[16];
@@ -1380,7 +1703,9 @@ public sealed class PvpGhostPool : IDisposable
                     {
                         if (!reader.HasValueSequence && !reader.ValueIsEscaped)
                         {
-                            ClassifySourceUtf8(reader.ValueSpan, out nonPlayerSourceCode, out rawIsRealCommunity, out isSyntheticAi, out isLegacyAnchor);
+                            var srcSpan = reader.ValueSpan;
+                            ClassifySourceUtf8(srcSpan, out nonPlayerSourceCode, out rawIsRealCommunity, out isSyntheticAi, out isLegacyAnchor);
+                            isExemptSource = AsciiEqualsIgnoreCase(srcSpan, "custom"u8) || AsciiEqualsIgnoreCase(srcSpan, "sandbox"u8);
                         }
                         else
                         {
@@ -1388,6 +1713,7 @@ public sealed class PvpGhostPool : IDisposable
                             rawIsRealCommunity = IsRealCommunitySource(src);
                             isSyntheticAi = string.Equals(src, "synthetic_selfplay", StringComparison.OrdinalIgnoreCase);
                             isLegacyAnchor = string.Equals(src, "real_compass_anchor", StringComparison.OrdinalIgnoreCase);
+                            isExemptSource = IsExemptFromCrossVersionSanitization(src);
                             nonPlayerSourceCode = EncodeSourceCode(isPlayerGhost: false, src);
                         }
                     }
@@ -1550,38 +1876,64 @@ public sealed class PvpGhostPool : IDisposable
                             {
                                 hasInvalidOrTripleItem = true;
                             }
-                            else if (tplStart >= 0 && !overflowToDict)
+                            else
                             {
-                                var tplSpan = utf8Line.Slice(tplStart, tplLen);
-                                if (TrimAsciiWhitespace(tplSpan).IsEmpty)
+                                if (validCardIds != null && !hasDisallowedAsset
+                                    && !IsTemplateAllowedByDiskWhitelist(utf8Line, tplStart, tplLen, escapedTplId, validCardIds, validCardGuids, allowVirtualHextechSkill: false))
                                 {
-                                    hasInvalidOrTripleItem = true;
+                                    hasDisallowedAsset = true;
+                                }
+
+                                if (tplStart >= 0 && !overflowToDict)
+                                {
+                                    var tplSpan = utf8Line.Slice(tplStart, tplLen);
+                                    if (TrimAsciiWhitespace(tplSpan).IsEmpty)
+                                    {
+                                        hasInvalidOrTripleItem = true;
+                                    }
+                                    else
+                                    {
+                                        int matchedIdx = -1;
+                                        for (int k = 0; k < seenUnique; k++)
+                                        {
+                                            if (AsciiEqualsIgnoreCase(utf8Line.Slice(seenTplStarts[k], seenTplLens[k]), tplSpan))
+                                            {
+                                                matchedIdx = k;
+                                                break;
+                                            }
+                                        }
+                                        if (matchedIdx >= 0)
+                                        {
+                                            byte nextCnt = (byte)(seenTplCounts[matchedIdx] + 1);
+                                            seenTplCounts[matchedIdx] = nextCnt;
+                                            if (nextCnt >= 3) hasInvalidOrTripleItem = true;
+                                        }
+                                        else if (seenUnique < 16)
+                                        {
+                                            seenTplStarts[seenUnique] = tplStart;
+                                            seenTplLens[seenUnique] = tplLen;
+                                            seenTplCounts[seenUnique] = 1;
+                                            seenUnique++;
+                                        }
+                                        else
+                                        {
+                                            overflowToDict = true;
+                                            reusableItemCounts.Clear();
+                                            for (int k = 0; k < seenUnique; k++)
+                                            {
+                                                string prevKey = Encoding.UTF8.GetString(utf8Line.Slice(seenTplStarts[k], seenTplLens[k]));
+                                                reusableItemCounts[prevKey] = seenTplCounts[k];
+                                            }
+                                            string curKey = Encoding.UTF8.GetString(tplSpan);
+                                            int cnt = reusableItemCounts.GetValueOrDefault(curKey, 0) + 1;
+                                            reusableItemCounts[curKey] = cnt;
+                                            if (cnt >= 3) hasInvalidOrTripleItem = true;
+                                        }
+                                    }
                                 }
                                 else
                                 {
-                                    int matchedIdx = -1;
-                                    for (int k = 0; k < seenUnique; k++)
-                                    {
-                                        if (AsciiEqualsIgnoreCase(utf8Line.Slice(seenTplStarts[k], seenTplLens[k]), tplSpan))
-                                        {
-                                            matchedIdx = k;
-                                            break;
-                                        }
-                                    }
-                                    if (matchedIdx >= 0)
-                                    {
-                                        byte nextCnt = (byte)(seenTplCounts[matchedIdx] + 1);
-                                        seenTplCounts[matchedIdx] = nextCnt;
-                                        if (nextCnt >= 3) hasInvalidOrTripleItem = true;
-                                    }
-                                    else if (seenUnique < 16)
-                                    {
-                                        seenTplStarts[seenUnique] = tplStart;
-                                        seenTplLens[seenUnique] = tplLen;
-                                        seenTplCounts[seenUnique] = 1;
-                                        seenUnique++;
-                                    }
-                                    else
+                                    if (!overflowToDict)
                                     {
                                         overflowToDict = true;
                                         reusableItemCounts.Clear();
@@ -1590,35 +1942,18 @@ public sealed class PvpGhostPool : IDisposable
                                             string prevKey = Encoding.UTF8.GetString(utf8Line.Slice(seenTplStarts[k], seenTplLens[k]));
                                             reusableItemCounts[prevKey] = seenTplCounts[k];
                                         }
-                                        string curKey = Encoding.UTF8.GetString(tplSpan);
-                                        int cnt = reusableItemCounts.GetValueOrDefault(curKey, 0) + 1;
-                                        reusableItemCounts[curKey] = cnt;
+                                    }
+                                    string? tplId = escapedTplId ?? (tplStart >= 0 ? Encoding.UTF8.GetString(utf8Line.Slice(tplStart, tplLen)) : null);
+                                    if (string.IsNullOrWhiteSpace(tplId))
+                                    {
+                                        hasInvalidOrTripleItem = true;
+                                    }
+                                    else
+                                    {
+                                        int cnt = reusableItemCounts.GetValueOrDefault(tplId, 0) + 1;
+                                        reusableItemCounts[tplId] = cnt;
                                         if (cnt >= 3) hasInvalidOrTripleItem = true;
                                     }
-                                }
-                            }
-                            else
-                            {
-                                if (!overflowToDict)
-                                {
-                                    overflowToDict = true;
-                                    reusableItemCounts.Clear();
-                                    for (int k = 0; k < seenUnique; k++)
-                                    {
-                                        string prevKey = Encoding.UTF8.GetString(utf8Line.Slice(seenTplStarts[k], seenTplLens[k]));
-                                        reusableItemCounts[prevKey] = seenTplCounts[k];
-                                    }
-                                }
-                                string? tplId = escapedTplId ?? (tplStart >= 0 ? Encoding.UTF8.GetString(utf8Line.Slice(tplStart, tplLen)) : null);
-                                if (string.IsNullOrWhiteSpace(tplId))
-                                {
-                                    hasInvalidOrTripleItem = true;
-                                }
-                                else
-                                {
-                                    int cnt = reusableItemCounts.GetValueOrDefault(tplId, 0) + 1;
-                                    reusableItemCounts[tplId] = cnt;
-                                    if (cnt >= 3) hasInvalidOrTripleItem = true;
                                 }
                             }
                         }
@@ -1636,7 +1971,54 @@ public sealed class PvpGhostPool : IDisposable
                         while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                         {
                             skillCount++;
-                            reader.Skip();
+                            if (validCardIds == null || hasDisallowedAsset || reader.TokenType != JsonTokenType.StartObject)
+                            {
+                                reader.Skip();
+                                continue;
+                            }
+                            bool hasSkTpl = false;
+                            int skTplStart = -1;
+                            int skTplLen = 0;
+                            string? skEscapedTplId = null;
+                            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                            {
+                                if (reader.TokenType != JsonTokenType.PropertyName) continue;
+                                if (PropEquals(ref reader, "templateId"u8, "TemplateId"u8))
+                                {
+                                    reader.Read();
+                                    if (reader.TokenType == JsonTokenType.String)
+                                    {
+                                        if (!reader.HasValueSequence && !reader.ValueIsEscaped)
+                                        {
+                                            var val = reader.ValueSpan;
+                                            int startIdx = (int)reader.TokenStartIndex + 1;
+                                            if (startIdx >= 0 && startIdx + val.Length <= utf8Line.Length && utf8Line.Slice(startIdx, val.Length).SequenceEqual(val))
+                                            {
+                                                hasSkTpl = true;
+                                                skTplStart = startIdx;
+                                                skTplLen = val.Length;
+                                            }
+                                            else
+                                            {
+                                                skEscapedTplId = reader.GetString();
+                                                hasSkTpl = true;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            skEscapedTplId = reader.GetString();
+                                            hasSkTpl = true;
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    reader.Read();
+                                    reader.Skip();
+                                }
+                            }
+                            if (!hasSkTpl || !IsTemplateAllowedByDiskWhitelist(utf8Line, skTplStart, skTplLen, skEscapedTplId, validCardIds, validCardGuids, allowVirtualHextechSkill: true))
+                                hasDisallowedAsset = true;
                         }
                     }
                     else
@@ -1651,8 +2033,13 @@ public sealed class PvpGhostPool : IDisposable
                 }
             }
 
-            // 100% 等价复现 IsCleanStaticGhostForLoad 清洗规则
+            // 100% 等价复现 IsCleanStaticGhostForLoad 清洗规则 + 资产白名单守卫
             if (itemCount == 0 || hasInvalidOrTripleItem) return null;
+            if (hasDisallowedAsset && !isCustomRule && !isExemptSource)
+            {
+                rejectedByAssetWhitelist = true;
+                return null;
+            }
             var (minHp, maxHp, maxLv) = GetSaneBoundsForDay(day);
             int effectiveMinHp = isPlayerGhost ? Math.Min(100, minHp) : minHp;
             int effectiveMaxHp = (isPlayerGhost && day == 1) ? 550 : maxHp;
@@ -3257,10 +3644,15 @@ public sealed class PvpGhostPool : IDisposable
 
     /// <summary>从 SQLite pvp_ghosts 表加载已沉淀的真人玩家镜像并热加入对应分区-天数分桶。</summary>
     public int LoadFromDb(Persistence db, bool includeCustomRule = true)
+        => LoadFromDb(db, repo: null, includeCustomRule: includeCustomRule);
+
+    /// <summary>从 SQLite pvp_ghosts 表加载已沉淀的真人玩家镜像，并同步执行英雄与资产合规过滤。</summary>
+    public int LoadFromDb(Persistence db, GameDataRepository? repo, bool includeCustomRule = true)
     {
         if (db == null) return 0;
         var rows = db.LoadPvpGhosts(2000, includeCustomRule: includeCustomRule);
         int added = 0;
+        int skippedNonCompliant = 0;
         int crossVersionCount = 0;
         string currentHash = _currentGameDataHash;
 
@@ -3271,6 +3663,11 @@ public sealed class PvpGhostPool : IDisposable
                 var board = ParseDbRow(row);
                 if (board == null) continue;
                 if (!board.IsCustomRule && !IsSaneGhostForDay(board, board.Day)) continue;
+                if (!board.IsCustomRule && !IsGhostBoardCompliant(board, repo))
+                {
+                    skippedNonCompliant++;
+                    continue;
+                }
                 if (AddBoardUnlocked(board))
                 {
                     added++;
@@ -3286,8 +3683,8 @@ public sealed class PvpGhostPool : IDisposable
                 RebuildReadIndexUnlocked();
         }
 
-        if (added > 0)
-            Console.WriteLine($"[PvpGhostPool] loaded {added} player ghost boards from db (total={Count}, crossVersionReadSanitize={crossVersionCount})");
+        if (added > 0 || skippedNonCompliant > 0)
+            Console.WriteLine($"[PvpGhostPool] loaded {added} player ghost boards from db (total={Count}, skippedNonCompliant={skippedNonCompliant}, crossVersionReadSanitize={crossVersionCount})");
         return added;
     }
 
@@ -4175,7 +4572,7 @@ public sealed class PvpGhostPool : IDisposable
         {
             var cand = source[rng.Next(source.Count)];
             var board = MaterializeEntry(cand);
-            if (board != null && !HasInvalidRepoItem(board, repo))
+            if (board != null && IsGhostBoardCompliant(board, repo))
                 return board;
         }
         if (!ReferenceEquals(source, poolEntries))
@@ -4185,7 +4582,7 @@ public sealed class PvpGhostPool : IDisposable
             {
                 var cand = poolEntries[rng.Next(poolEntries.Count)];
                 var board = MaterializeEntry(cand);
-                if (board != null && !HasInvalidRepoItem(board, repo))
+                if (board != null && IsGhostBoardCompliant(board, repo))
                     return board;
             }
         }
@@ -4603,32 +5000,273 @@ public sealed class PvpGhostPool : IDisposable
         return false;
     }
 
+    /// <summary>静态兼容桥接（供历史反射单测校验未知模板/技能/槽位拦截，内部统一委派 IsGhostBoardCompliantStatic）。</summary>
     private static bool HasInvalidRepoItem(GhostBoard board, GameDataRepository? repo)
+        => !IsGhostBoardCompliantStatic(board, repo, validCardIds: null);
+
+    /// <summary>
+    /// B122 统一幽灵镜像合规校验入口（单一真源，供抽样匹配、RunEngine 预览锁板复验与 LoadFromDb 共享）：
+    /// 拦截未知英雄、缺失于当前 GameData.db、类型错配、占位/空/过期 .mat 立绘（防客户端回退 Temporary Art）、
+    /// 未发布 Never/调试卡及客户端资产白名单缺失卡；编排台 custom / sandbox 与自定义 Mod/合成测试模板自动豁免。
+    /// </summary>
+    public bool IsGhostBoardCompliant(
+        GhostBoard? board,
+        GameDataRepository? repo,
+        IReadOnlySet<string>? validCardIdsOverride = null,
+        bool enforceWhitelist = true)
     {
-        if (repo == null) return false;
+        if (board == null || board.Items == null || board.Items.Count == 0)
+            return false;
+
+        // 热路径无锁 O(1) 模板合规快检（仅当所有物品/技能/槽位全部命中预建合规集合时直接返回 true，任意未命中无缝回落精确慢路径）
+        if (validCardIdsOverride == null && enforceWhitelist && repo != null)
+        {
+            var cache = GetOrBuildComplianceCache(repo);
+            if (!IsExemptFromCrossVersionSanitization(board.Source))
+            {
+                if (!string.IsNullOrWhiteSpace(board.Hero) && !IsSupportedClientHero(board.Hero))
+                    return false;
+
+                bool allFastCompliant = true;
+                var items = board.Items;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var it = items[i];
+                    if (it == null || string.IsNullOrEmpty(it.TemplateId) || !cache.CompliantItemIds.Contains(it.TemplateId))
+                    {
+                        allFastCompliant = false;
+                        break;
+                    }
+                }
+                if (allFastCompliant && board.Skills != null)
+                {
+                    var skills = board.Skills;
+                    for (int i = 0; i < skills.Count; i++)
+                    {
+                        var sk = skills[i];
+                        if (sk == null || string.IsNullOrEmpty(sk.TemplateId) || !cache.CompliantSkillIds.Contains(sk.TemplateId))
+                        {
+                            allFastCompliant = false;
+                            break;
+                        }
+                    }
+                }
+                if (allFastCompliant && board.SocketEffects != null)
+                {
+                    var sockets = board.SocketEffects;
+                    for (int i = 0; i < sockets.Count; i++)
+                    {
+                        var se = sockets[i];
+                        if (se == null || string.IsNullOrEmpty(se.TemplateId) || !cache.CompliantSocketEffectIds.Contains(se.TemplateId))
+                        {
+                            allFastCompliant = false;
+                            break;
+                        }
+                    }
+                }
+                if (allFastCompliant)
+                    return true;
+            }
+            return IsGhostBoardCompliantCore(board, repo, cache.EffectiveWhitelist, out _);
+        }
+
+        var effectiveWhitelist = ResolveEffectiveWhitelist(repo, validCardIdsOverride, enforceWhitelist);
+        return IsGhostBoardCompliantCore(board, repo, effectiveWhitelist, out _);
+    }
+
+    /// <summary>静态无实例合规校验入口（供仅持有 GameDataRepository 与显式白名单的调用方/单测使用）。</summary>
+    public static bool IsGhostBoardCompliantStatic(
+        GhostBoard? board,
+        GameDataRepository? repo,
+        IReadOnlySet<string>? validCardIds = null)
+        => IsGhostBoardCompliantCore(board, repo, validCardIds, out _);
+
+    private static bool IsGhostBoardCompliantCore(
+        GhostBoard? board,
+        GameDataRepository? repo,
+        IReadOnlySet<string>? validCardIds,
+        out string? failureReason)
+    {
+        failureReason = null;
+        if (board == null || board.Items == null || board.Items.Count == 0)
+        {
+            failureReason = "empty_board";
+            return false;
+        }
+
+        bool isExempt = IsExemptFromCrossVersionSanitization(board.Source);
+        if (!isExempt && !string.IsNullOrWhiteSpace(board.Hero) && !IsSupportedClientHero(board.Hero))
+        {
+            failureReason = "unsupported_hero";
+            return false;
+        }
+
+        bool hasWhitelist = validCardIds is { Count: > 0 };
+        if (repo == null && !hasWhitelist)
+            return true;
+
         for (int i = 0; i < board.Items.Count; i++)
         {
-            if (repo.GetCard(board.Items[i].TemplateId) == null)
-                return true;
+            var it = board.Items[i];
+            if (it == null || string.IsNullOrWhiteSpace(it.TemplateId))
+            {
+                failureReason = "item_empty_template_id";
+                return false;
+            }
+            if (repo != null)
+            {
+                var tpl = repo.GetCard(it.TemplateId);
+                if (tpl == null)
+                {
+                    failureReason = "item_missing_in_repo";
+                    return false;
+                }
+                if (IsBlockedOrPlaceholderGhostItemTemplate(tpl, isExempt, validCardIds, out string? itemReason))
+                {
+                    failureReason = itemReason ?? "item_blocked_or_placeholder";
+                    return false;
+                }
+            }
+            else if (hasWhitelist && !isExempt && !validCardIds!.Contains(it.TemplateId.Trim()))
+            {
+                failureReason = "item_not_in_asset_whitelist";
+                return false;
+            }
         }
-        // D2-P1-10：同步校验 Skills 与 SocketEffects，任一模板在当前 repo 中缺失即拒绝抽中
+
         if (board.Skills != null)
         {
             for (int i = 0; i < board.Skills.Count; i++)
             {
-                if (repo.GetCard(board.Skills[i].TemplateId) == null)
-                    return true;
+                var sk = board.Skills[i];
+                if (sk == null || string.IsNullOrWhiteSpace(sk.TemplateId))
+                {
+                    failureReason = "skill_empty_template_id";
+                    return false;
+                }
+                if (repo != null)
+                {
+                    var tpl = repo.GetCard(sk.TemplateId)
+                        ?? HextechAugmentCatalog.TryGetVirtualSkillTemplate(sk.TemplateId);
+                    if (tpl == null)
+                    {
+                        failureReason = "skill_missing_in_repo";
+                        return false;
+                    }
+                    if (IsBlockedGhostSkillTemplate(tpl, isExempt, validCardIds, out string? skillReason))
+                    {
+                        failureReason = skillReason ?? "skill_blocked_or_placeholder";
+                        return false;
+                    }
+                }
+                else if (hasWhitelist
+                    && !isExempt
+                    && HextechAugmentCatalog.TryGetVirtualSkillTemplate(sk.TemplateId) == null
+                    && !validCardIds!.Contains(sk.TemplateId.Trim()))
+                {
+                    failureReason = "skill_not_in_asset_whitelist";
+                    return false;
+                }
             }
         }
-        if (board.SocketEffects != null)
+
+        if (board.SocketEffects != null && repo != null)
         {
             for (int i = 0; i < board.SocketEffects.Count; i++)
             {
-                if (repo.GetCard(board.SocketEffects[i].TemplateId) == null)
-                    return true;
+                var se = board.SocketEffects[i];
+                if (se == null || string.IsNullOrWhiteSpace(se.TemplateId))
+                {
+                    failureReason = "socket_empty_template_id";
+                    return false;
+                }
+                var tpl = repo.GetCard(se.TemplateId);
+                if (tpl == null)
+                {
+                    failureReason = "socket_missing_in_repo";
+                    return false;
+                }
+                if (!isExempt
+                    && !tpl.IsCustomModCard
+                    && !GameDataRepository.IsSyntheticTestTemplate(tpl)
+                    && !string.Equals(tpl.Type, "SocketEffect", StringComparison.OrdinalIgnoreCase))
+                {
+                    failureReason = "socket_wrong_type";
+                    return false;
+                }
             }
         }
-        return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// 对当前池内全部已索引镜像执行只读资产合规扫描（不污染热点 LRU 缓存），产出按原因聚合的审计报告。
+    /// </summary>
+    public GhostAssetComplianceAuditSummary RunAssetComplianceAudit(
+        GameDataRepository repo,
+        IReadOnlySet<string>? validCardIdsOverride = null,
+        bool enforceWhitelist = true)
+    {
+        ArgumentNullException.ThrowIfNull(repo);
+        var effectiveWhitelist = ResolveEffectiveWhitelist(repo, validCardIdsOverride, enforceWhitelist);
+        var entries = _index.AllEntries;
+        int scanned = 0;
+        int compliant = 0;
+        int rejected = 0;
+        var reasons = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var samples = new List<string>(16);
+
+        byte[]? rented = null;
+        try
+        {
+            for (int i = 0; i < entries.Length; i++)
+            {
+                var entry = entries[i];
+                GhostBoard? board = entry.InMemoryBoard;
+                if (board == null && entry.IsDiskBacked)
+                {
+                    if (rented == null || rented.Length < entry.ByteLength)
+                    {
+                        if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+                        rented = ArrayPool<byte>.Shared.Rent(Math.Max(entry.ByteLength, 8192));
+                    }
+                    if (TryReadDiskRange(entry.FileOffset, rented.AsSpan(0, entry.ByteLength)))
+                        board = ParseLineUtf8(rented.AsSpan(0, entry.ByteLength));
+                }
+                if (board == null)
+                    continue;
+
+                scanned++;
+                if (IsGhostBoardCompliantCore(board, repo, effectiveWhitelist, out string? reason))
+                {
+                    compliant++;
+                }
+                else
+                {
+                    rejected++;
+                    string r = string.IsNullOrWhiteSpace(reason) ? "unknown" : reason;
+                    reasons[r] = reasons.GetValueOrDefault(r, 0L) + 1L;
+                    if (samples.Count < 16)
+                        samples.Add($"{board.BoardId}:{r}");
+                }
+            }
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+        }
+
+        return new GhostAssetComplianceAuditSummary
+        {
+            ScannedBoards = scanned,
+            CompliantBoards = compliant,
+            RejectedBoards = rejected,
+            WhitelistEnforced = effectiveWhitelist is { Count: > 0 },
+            WhitelistSize = effectiveWhitelist?.Count ?? 0,
+            RejectionCountsByReason = reasons,
+            SampleRejectedBoardIds = samples,
+        };
     }
 
     /// <summary>
@@ -4686,7 +5324,7 @@ public sealed class PvpGhostPool : IDisposable
             var entry = chosenPool[rng.Next(chosenPool.Count)];
             var board = MaterializeEntry(entry);
             if (board == null || board.Items.Count < 2) continue;
-            if (repo != null && HasInvalidRepoItem(board, repo)) continue;
+            if (repo != null && !IsGhostBoardCompliant(board, repo)) continue;
             return targetDay > 10 && targetDay > board.Day
                 ? BuildScaledEndlessGhost(board, targetDay, rng, repo, EndlessTiers)
                 : board;
@@ -4971,7 +5609,7 @@ public sealed class PvpGhostPool : IDisposable
             int idx = rng.Next(band.Count);
             var entry = band[idx];
             var board = MaterializeEntry(entry);
-            if (board != null && !HasInvalidRepoItem(board, repo))
+            if (board != null && IsGhostBoardCompliant(board, repo))
                 return board;
 
             int last = band.Count - 1;
@@ -5496,23 +6134,145 @@ public sealed class PvpGhostPool : IDisposable
         return mask & 1023;
     }
 
-    /// <summary>判断镜像来源是否豁免跨版本读时清洗（编排台自定义盘面与沙盒盘面绝不触及）。</summary>
-    private static bool IsBlockedGhostSkillTemplate(CardTemplate tpl, bool isExemptCustomOrSandbox)
+    /// <summary>
+    /// 判断卡牌 ArtKey 是否属于会触发原版客户端 <c>ItemVisualsController.GetCardMaterial</c>
+    /// 回退加载 <c>defaultArtAssetSO</c>（黑底火柴人 <c>Temporary Art</c>）的空值/占位/过期材质键。
+    /// </summary>
+    public static bool IsInvalidOrPlaceholderArtKey(string? artKey)
     {
-        // 编排台自定义/沙盒显式配置的盘面、自定义 Mod 技能与单元测试纯内存合成模板不拦截
+        if (string.IsNullOrWhiteSpace(artKey))
+            return true;
+        string s = artKey.Trim();
+        if (string.Equals(s, "Invalid", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "Placeholder", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (s.Contains("Placeholder", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("TempArt", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("TemporaryArt", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        // 原版 ItemVisualsController.cs:170：以 .mat 结尾的旧 ArtKey 会报错并加载失败回退 Temporary Art
+        return s.EndsWith(".mat", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsTemplateInAssetWhitelist(CardTemplate tpl, IReadOnlySet<string> validCardIds)
+        => !string.IsNullOrWhiteSpace(tpl.Id) && validCardIds.Contains(tpl.Id);
+
+    /// <summary>
+    /// B122：判断镜像物品模板是否为未发布/调试/占位立绘或不在客户端资产白名单内的危险模板；
+    /// 豁免编排台 custom/sandbox、自定义 Mod 卡、单元测试合成模板以及合法官方商人送货包裹（具备正式卡图与白名单条目）。
+    /// </summary>
+    public static bool IsBlockedOrPlaceholderGhostItemTemplate(
+        CardTemplate? tpl,
+        bool isExemptCustomOrSandbox,
+        IReadOnlySet<string>? validCardIds = null)
+        => IsBlockedOrPlaceholderGhostItemTemplate(tpl, isExemptCustomOrSandbox, validCardIds, out _);
+
+    private static bool IsBlockedOrPlaceholderGhostItemTemplate(
+        CardTemplate? tpl,
+        bool isExemptCustomOrSandbox,
+        IReadOnlySet<string>? validCardIds,
+        out string? reason)
+    {
+        reason = null;
+        if (tpl == null)
+        {
+            reason = "item_null_template";
+            return true;
+        }
         if (isExemptCustomOrSandbox || tpl.IsCustomModCard || GameDataRepository.IsSyntheticTestTemplate(tpl))
             return false;
 
-        string name = tpl.InternalName ?? string.Empty;
+        if (!string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "item_wrong_type";
+            return true;
+        }
+
+        string name = (tpl.InternalName ?? string.Empty).Trim();
         if (string.Equals(name, "DELETE", StringComparison.OrdinalIgnoreCase)
             || name.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("TEMPLATE]", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "item_debug_or_deleted";
+            return true;
+        }
+
+        if (IsInvalidOrPlaceholderArtKey(tpl.ArtKey))
+        {
+            reason = "item_placeholder_or_empty_art";
+            return true;
+        }
+
+        if (validCardIds is { Count: > 0 } && !IsTemplateInAssetWhitelist(tpl, validCardIds))
+        {
+            reason = "item_not_in_asset_whitelist";
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>判断镜像来源是否豁免跨版本读时清洗（编排台自定义盘面与沙盒盘面绝不触及）。</summary>
+    private static bool IsBlockedGhostSkillTemplate(CardTemplate tpl, bool isExemptCustomOrSandbox)
+        => IsBlockedGhostSkillTemplate(tpl, isExemptCustomOrSandbox, validCardIds: null, out _);
+
+    private static bool IsBlockedGhostSkillTemplate(
+        CardTemplate tpl,
+        bool isExemptCustomOrSandbox,
+        IReadOnlySet<string>? validCardIds,
+        out string? reason)
+    {
+        reason = null;
+        // 编排台自定义/沙盒显式配置的盘面、自定义 Mod 技能、系统虚拟海克斯技能与单元测试纯内存合成模板不拦截
+        if (isExemptCustomOrSandbox
+            || tpl.IsCustomModCard
+            || GameDataRepository.IsSyntheticTestTemplate(tpl)
+            || HextechAugmentCatalog.TryGetVirtualSkillTemplate(tpl.Id) != null)
+        {
+            return false;
+        }
+
+        if (!string.Equals(tpl.Type, "Skill", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "skill_wrong_type";
+            return true;
+        }
+
+        string name = (tpl.InternalName ?? string.Empty).Trim();
+        if (string.Equals(name, "DELETE", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("[DEBUG]", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("TEMPLATE]", StringComparison.OrdinalIgnoreCase)
             || MonsterPool.IsBlockedDebugOrBlankArtSkill(tpl))
         {
+            reason = "skill_debug_or_blank_art";
+            return true;
+        }
+
+        if (IsInvalidOrPlaceholderArtKey(tpl.ArtKey))
+        {
+            reason = "skill_placeholder_or_empty_art";
             return true;
         }
 
         // 静态/历史幽灵池中混入的已下架 SpawningEligibility == "Never" 原版技能一律剔除
-        return string.Equals(tpl.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(tpl.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "skill_never_spawn";
+            return true;
+        }
+
+        if (validCardIds is { Count: > 0 } && !IsTemplateInAssetWhitelist(tpl, validCardIds))
+        {
+            reason = "skill_not_in_asset_whitelist";
+            return true;
+        }
+
+        return false;
     }
 
     private static bool IsExemptFromCrossVersionSanitization(string? source)
@@ -5808,6 +6568,11 @@ public sealed class PvpGhostPool : IDisposable
         {
             var tpl = repo.GetCard(it.TemplateId);
             if (tpl == null) continue;
+            if (IsBlockedOrPlaceholderGhostItemTemplate(tpl, isExempt, validCardIds: null, out _))
+            {
+                RecordClean(tpl.Id, "Item", "blocked_placeholder_or_invalid_art_item");
+                continue;
+            }
             string prefix = tpl.Id.Length >= 6 ? tpl.Id[..6] : tpl.Id;
 
             // 1. B050：构造 CardInstance 前无条件执行模板级附魔合法性校验（覆盖同版本历史落库镜像与跨版本镜像），
@@ -6457,7 +7222,9 @@ public sealed class PvpGhostPool : IDisposable
         var items = new List<GhostItem>();
         if (repo != null && maxExclusiveSlot > minSlot)
         {
-            var pool = repo.GetSpawnableItemsForHero(hero).Where(c => c.CardSize != CardSize.Large).ToList();
+            var rawPool = repo.GetSpawnableItemsForHero(hero).Where(c => c.CardSize != CardSize.Large).ToList();
+            var cleanPool = rawPool.Where(c => !IsBlockedOrPlaceholderGhostItemTemplate(c, isExemptCustomOrSandbox: false)).ToList();
+            var pool = cleanPool.Count > 0 ? cleanPool : rawPool;
             int slot = minSlot;
             for (int i = 0; i < 3 && pool.Count > 0 && slot < maxExclusiveSlot; i++)
             {

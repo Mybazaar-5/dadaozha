@@ -153,9 +153,16 @@ public sealed class V8TaxonomyLootTests
         }
 
         var day7Rules = new CustomRunRuleSet { EncounterCategoryMultipliers = new(StringComparer.OrdinalIgnoreCase) { [nameof(EEncounterWeightCategory.EventEconomyStats)] = 0.0, [nameof(EEncounterWeightCategory.EventFreeDealTransform)] = 0.0, [nameof(EEncounterWeightCategory.EventCultAndMystery)] = 0.0, [nameof(EEncounterWeightCategory.EventExpeditionAgent)] = 8.0 } };
-        var runDay7 = NewRun(EHero.Vanessa, day: 7, hour: 1);
-        new ShopEngine(runDay7, pool, repo, day7Rules, index).DealHourEncounters();
-        Assert.Contains(runDay7.SelectionSet.Select(id => runDay7.Cards[id].TemplateId.ToString()), tid => tid.Equals(CardPool.TravelAgentEncounterId, StringComparison.OrdinalIgnoreCase));
+        int travelAgentHits = 0;
+        for (int s = 0; s < 10; s++)
+        {
+            var runDay7 = NewRun(EHero.Vanessa, day: 7, hour: 1);
+            runDay7.RngSeed = 20260701 + s;
+            new ShopEngine(runDay7, pool, repo, day7Rules, index).DealHourEncounters();
+            if (runDay7.SelectionSet.Any(id => runDay7.Cards[id].TemplateId.ToString().Equals(CardPool.TravelAgentEncounterId, StringComparison.OrdinalIgnoreCase)))
+                travelAgentHits++;
+        }
+        Assert.True(travelAgentHits >= 2, $"Day 7 Hour 1 放大 EventExpeditionAgent=8.0 后 10 次确定性抽样应稳定命中 TravelAgent（实际 {travelAgentHits}/10）");
     }
 
     [Fact]

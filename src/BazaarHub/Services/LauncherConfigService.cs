@@ -277,6 +277,15 @@ public sealed class LauncherConfigService
         {
             SetDoorstopEnabled(gameDir, enabled: true, log: log);
             PerformanceTunerService.SyncPreloaderIfAvailable(gameDir, log);
+            string? fallbackRemote = mode == ServerMode.CustomServer
+                ? NormalizeServerUrl(customServerUrl)
+                : (activePreset.HasPresetRemote ? activePreset.PresetRemoteUrl : null);
+            HubPresetLoader.SyncPresetToGameAndAppData(
+                gameDir,
+                explicitSourcePath: null,
+                fallbackRemoteUrl: fallbackRemote,
+                setProcessEnvVar: true,
+                log: null);
         }
 
         return ReadSnapshot(gameDir, activePreset);

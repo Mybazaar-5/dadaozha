@@ -5,8 +5,8 @@ using BazaarHub.Services;
 namespace BazaarHub.UI;
 
 /// <summary>
-/// 页面 2：「更新与 Mod 增量同步」。
-/// 提供版本对比概览卡、现代进度控制栏、文件增量同步明细表以及服务器/社区 Mod 浏览与下载/上传操作。
+/// 页面 2：「Mod 与换肤」（双端 100% 同构 4 栏第 2 栏）。
+/// 提供插件与汉化词典状态、纯视觉换肤包高亮置顶、本地/服务端 Mod 浏览下载/上传/删除卸载，以及全闪卡快捷开关联动。
 /// </summary>
 public sealed class UpdateSyncPage : UserControl
 {
@@ -21,13 +21,21 @@ public sealed class UpdateSyncPage : UserControl
     private readonly DataGridView _gridMods;
     private readonly Label _lblFilesEmpty;
     private readonly Label _lblModsEmpty;
+    private readonly GoldToggleChip _chkUnlockAllFoil;
+    private readonly GoldToggleChip _chkAutoEquipFoil;
+    private readonly Label _lblFoilStatus;
+    private bool _suppressFoilToggleEvents;
 
     public event Action<bool>? SyncRequested; // true = 下载同步, false = 仅检查
     public event Action? OpenModCacheRequested;
     public event Action? OpenWorkshopRequested;
+    public event Action? CleanResidualsRequested;
+    public event Action? ShowUpdateGuideRequested;
     public event Action? RefreshCommunityModsRequested;
     public event Action<string>? DownloadCommunityModRequested;
+    public event Action<string>? DeleteCommunityModRequested;
     public event Action? UploadLocalModRequested;
+    public event Action<bool, bool>? FoilSkinsToggleRequested;
 
     public UpdateSyncPage()
     {
@@ -41,19 +49,40 @@ public sealed class UpdateSyncPage : UserControl
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 5,
+            RowCount = 6,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
         HubTheme.EnableDoubleBuffer(root);
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));   // 统一顶部标题条
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 110));  // 三张版本对比卡（充裕高度防底部路径裁切）
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 66));   // 操作栏与进度条
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 50));    // 同步文件明细
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 50));    // 服务器与社区 Mod 列表
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));   // 三张版本对比卡
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));   // 全闪卡快捷开关与联动条
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));   // 操作栏与进度条
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 42));    // 同步文件明细
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 58));    // 服务器与本地 Mod 列表（纯视觉换肤高亮）
 
         // ── 1. 顶部标题条（零硬编码坐标）─────────────────────────────────
+        var btnUpdateGuide = new GoldButton
+        {
+            Text = "PC 更新说明",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Warning,
+            Size = new Size(122, 34),
+            Margin = new Padding(0, 0, 8, 0)
+        };
+        btnUpdateGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
+
+        var btnClean = new GoldButton
+        {
+            Text = "清理更新残留",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Refresh,
+            Size = new Size(128, 34),
+            Margin = new Padding(0, 0, 8, 0)
+        };
+        btnClean.Click += (_, _) => CleanResidualsRequested?.Invoke();
+
         var btnWorkshop = new GoldButton
         {
             Text = "创意工坊编辑器 (Web)",
@@ -65,9 +94,9 @@ public sealed class UpdateSyncPage : UserControl
         btnWorkshop.Click += (_, _) => OpenWorkshopRequested?.Invoke();
 
         var header = new SectionHeaderBar(
-            "更新与 Mod 增量同步",
-            "基于 SHA-256 哈希增量校验与 .tmp 原子落盘替换；断网时自动优雅降级使用本地缓存。",
-            btnWorkshop);
+            "Mod 与换肤",
+            "管理纯视觉换肤包与玩法 Mod（支持下载/上传/本地与服务端删除卸载）、插件资产同步及全闪卡快捷开关。",
+            btnUpdateGuide, btnClean, btnWorkshop);
         root.Controls.Add(header, 0, 0);
 
         // ── 2. 三张版本对比统计卡 ────────────────────────────────────────
@@ -100,6 +129,78 @@ public sealed class UpdateSyncPage : UserControl
         statsGrid.Controls.Add(c3, 2, 0);
         root.Controls.Add(statsGrid, 0, 1);
 
+        // ── 2.5 全闪卡快捷联动条（1,241 张 · 默认关，与局内 ESC → 设置 → 大盗扎同源） ──
+        var foilCard = new GoldCardPanel
+        {
+            Dock = DockStyle.Fill,
+            AccentBarColor = HubTheme.Gold,
+            Padding = new Padding(16, 7, 14, 7),
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        var foilFlow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+        foilFlow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        foilFlow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        foilFlow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        _chkUnlockAllFoil = new GoldToggleChip
+        {
+            Text = "一键解锁全闪卡（1,241 张 · 默认关）",
+            Checked = false,
+            AutoSize = true,
+            Margin = new Padding(0, 4, 14, 0)
+        };
+        _chkAutoEquipFoil = new GoldToggleChip
+        {
+            Text = "一键自动装备全闪卡",
+            Checked = false,
+            AutoSize = true,
+            Margin = new Padding(0, 4, 14, 0)
+        };
+        _chkUnlockAllFoil.CheckedChanged += (_, _) =>
+        {
+            if (_suppressFoilToggleEvents) return;
+            if (!_chkUnlockAllFoil.Checked && _chkAutoEquipFoil.Checked)
+            {
+                _suppressFoilToggleEvents = true;
+                _chkAutoEquipFoil.Checked = false;
+                _suppressFoilToggleEvents = false;
+            }
+            FoilSkinsToggleRequested?.Invoke(_chkUnlockAllFoil.Checked, _chkAutoEquipFoil.Checked);
+        };
+        _chkAutoEquipFoil.CheckedChanged += (_, _) =>
+        {
+            if (_suppressFoilToggleEvents) return;
+            if (_chkAutoEquipFoil.Checked && !_chkUnlockAllFoil.Checked)
+            {
+                _suppressFoilToggleEvents = true;
+                _chkUnlockAllFoil.Checked = true;
+                _suppressFoilToggleEvents = false;
+            }
+            FoilSkinsToggleRequested?.Invoke(_chkUnlockAllFoil.Checked, _chkAutoEquipFoil.Checked);
+        };
+
+        _lblFoilStatus = new Label
+        {
+            Text = "闪卡开关实时同步至当前服务端，也可在局内「ESC → 设置 → 大盗扎 → 藏品与显示」随时切换",
+            Font = HubTheme.FontSmall,
+            ForeColor = HubTheme.TextSecondary,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true
+        };
+        foilFlow.Controls.Add(_chkUnlockAllFoil, 0, 0);
+        foilFlow.Controls.Add(_chkAutoEquipFoil, 1, 0);
+        foilFlow.Controls.Add(_lblFoilStatus, 2, 0);
+        foilCard.Controls.Add(foilFlow);
+        root.Controls.Add(foilCard, 0, 2);
+
         // ── 3. 同步操作与进度面板卡 ──────────────────────────────────────
         var toolbarCard = new GoldCardPanel
         {
@@ -123,7 +224,7 @@ public sealed class UpdateSyncPage : UserControl
 
         _btnSyncNow = new GoldButton
         {
-            Text = "立即检查并同步",
+            Text = "同步插件与 Mod",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Sync,
             Dock = DockStyle.Fill,
@@ -153,7 +254,7 @@ public sealed class UpdateSyncPage : UserControl
 
         _lblSyncSummary = new Label
         {
-            Text = "点击「立即检查并同步」直连当前服务器比对最新清单。",
+            Text = "仅同步当前已连接服务端的插件 DLL 与 Mod 资产；升级 PC 新版大包请手动下载并解压到全新目录。",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             Dock = DockStyle.Fill,
@@ -175,7 +276,7 @@ public sealed class UpdateSyncPage : UserControl
         barLayout.Controls.Add(_lblSyncSummary, 3, 0);
         barLayout.Controls.Add(_progressBar, 4, 0);
         toolbarCard.Controls.Add(barLayout);
-        root.Controls.Add(toolbarCard, 0, 2);
+        root.Controls.Add(toolbarCard, 0, 3);
 
         // ── 4. 文件增量同步明细表 ────────────────────────────────────────
         var filesCard = new GoldCardPanel
@@ -228,7 +329,7 @@ public sealed class UpdateSyncPage : UserControl
 
         _lblFilesEmpty = new Label
         {
-            Text = "尚未执行同步检查 · 点击上方「立即检查并同步」获取文件清单",
+            Text = "尚未检查插件与 Mod 同步清单 · 点击上方「同步插件与 Mod」连接当前服务端比对",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextMuted,
             BackColor = HubTheme.BgInput,
@@ -242,7 +343,7 @@ public sealed class UpdateSyncPage : UserControl
 
         filesCard.Controls.Add(filesTableHost);
         filesCard.Controls.Add(filesTop);
-        root.Controls.Add(filesCard, 0, 3);
+        root.Controls.Add(filesCard, 0, 4);
 
         // ── 5. 服务器与社区 Mod 列表 ──────────────────────────────────────
         var modsCard = new GoldCardPanel
@@ -267,7 +368,7 @@ public sealed class UpdateSyncPage : UserControl
 
         modsTopBar.Controls.Add(new Label
         {
-            Text = "服务器与社区 Mod 列表",
+            Text = "已安装 / 服务端 Mod 与纯视觉换肤包列表（换肤包置顶高亮）",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             Dock = DockStyle.Fill,
@@ -320,14 +421,45 @@ public sealed class UpdateSyncPage : UserControl
             Text = "上传本地 Mod",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Upload,
-            Size = new Size(138, 30),
-            Margin = new Padding(0)
+            Size = new Size(126, 30),
+            Margin = new Padding(0, 0, 6, 0)
         };
         btnUploadMod.Click += (_, _) => UploadLocalModRequested?.Invoke();
+
+        var btnDeleteMod = new GoldButton
+        {
+            Text = "删除卸载 Mod",
+            Variant = GoldButtonVariant.DangerRed,
+            Size = new Size(118, 30),
+            Margin = new Padding(0)
+        };
+        btnDeleteMod.Click += (_, _) =>
+        {
+            if (_gridMods is null) return;
+            DataGridViewRow? row = _gridMods.SelectedRows.Count > 0 ? _gridMods.SelectedRows[0] : _gridMods.CurrentRow;
+            string? modId = row?.Cells[0].Value?.ToString();
+            string? modName = row?.Cells[1].Value?.ToString();
+            if (string.IsNullOrWhiteSpace(modId))
+            {
+                MessageBox.Show(this, "请先在下方列表中点选一个要删除卸载的 Mod。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            DialogResult confirm = MessageBox.Show(
+                this,
+                $"确定要删除卸载 Mod「{modName ?? modId}」（{modId}）吗？\n\n将清理本地 BepInEx\\mods\\ 目录与缓存，并尝试通知当前服务端删除（只读联机服仅清理本地）。",
+                "确认删除卸载 Mod",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirm == DialogResult.Yes)
+            {
+                DeleteCommunityModRequested?.Invoke(modId);
+            }
+        };
 
         modsBtnFlow.Controls.Add(btnRefreshCommunity);
         modsBtnFlow.Controls.Add(btnDownloadMod);
         modsBtnFlow.Controls.Add(btnUploadMod);
+        modsBtnFlow.Controls.Add(btnDeleteMod);
         modsTopBar.Controls.Add(modsBtnFlow, 1, 0);
 
         var modsTableHost = new Panel { Dock = DockStyle.Fill, BackColor = HubTheme.BgInput, Padding = new Padding(1) };
@@ -368,9 +500,38 @@ public sealed class UpdateSyncPage : UserControl
 
         modsCard.Controls.Add(modsTableHost);
         modsCard.Controls.Add(modsTopBar);
-        root.Controls.Add(modsCard, 0, 4);
+        root.Controls.Add(modsCard, 0, 5);
 
         Controls.Add(root);
+    }
+
+    public void UpdateFoilSkinsState(HubFoilSkinsState? state, string? statusText = null)
+    {
+        if (IsDisposed || Disposing) return;
+        _suppressFoilToggleEvents = true;
+        try
+        {
+            if (state != null)
+            {
+                _chkUnlockAllFoil.Checked = state.UnlockAllFoilCardSkins;
+                _chkAutoEquipFoil.Checked = state.AutoEquipAllFoilSkins;
+                int total = state.TotalFoilCardSkins > 0 ? state.TotalFoilCardSkins : 1241;
+                string ownedInfo = $"已拥有 {state.OwnedFoilCardSkins}/{total} 张";
+                _lblFoilStatus.Text = string.IsNullOrWhiteSpace(statusText)
+                    ? $"{ownedInfo} · 局内可在 ESC → 设置 → 大盗扎同步切换"
+                    : $"{statusText}（{ownedInfo}）";
+                _lblFoilStatus.ForeColor = state.UnlockAllFoilCardSkins ? HubTheme.GoldLight : HubTheme.TextSecondary;
+            }
+            else if (!string.IsNullOrWhiteSpace(statusText))
+            {
+                _lblFoilStatus.Text = statusText;
+                _lblFoilStatus.ForeColor = HubTheme.TextMuted;
+            }
+        }
+        finally
+        {
+            _suppressFoilToggleEvents = false;
+        }
     }
 
     public void SetBusy(bool busy, string message, int percent)
@@ -466,20 +627,28 @@ public sealed class UpdateSyncPage : UserControl
         _lblSyncSummary.Text = statusMessage;
         _lblSyncSummary.ForeColor = ok ? HubTheme.StatusGreen : HubTheme.StatusRed;
         _gridMods.Rows.Clear();
+        Color visualPink = ColorTranslator.FromHtml("#F472B6");
         foreach (HubCommunityModItem m in mods)
         {
-            string tag = m.IsServerDefault ? "全服启用" : "社区";
+            string visualBadge = m.IsVisualOnly ? "[🎨 纯视觉换肤] " : string.Empty;
+            string localBadge = m.IsLocalInstalled ? "[本地] " : string.Empty;
+            string tag = m.IsServerDefault ? "全服启用" : (m.IsInCommunityStore ? "社区" : "本地安装");
             string author = string.IsNullOrWhiteSpace(m.UploaderName) ? m.Author : m.UploaderName;
             int idx = _gridMods.Rows.Add(
                 m.ModId,
-                m.Name,
+                $"{visualBadge}{m.Name}",
                 m.Version,
-                $"{tag} · {author}",
-                $"卡{m.CustomCardCount} / 图{m.AssetCount} / ↓{m.DownloadCount}",
+                $"{localBadge}{tag} · {author}",
+                m.IsVisualOnly ? $"换肤贴图 {m.AssetCount} / ↓{m.DownloadCount}" : $"卡{m.CustomCardCount} / 图{m.AssetCount} / ↓{m.DownloadCount}",
                 string.IsNullOrWhiteSpace(m.Description) ? "-" : m.Description);
 
-            _gridMods.Rows[idx].Cells[3].Style.ForeColor = m.IsServerDefault ? HubTheme.GoldLight : HubTheme.StatusBlue;
-            _gridMods.Rows[idx].Cells[3].Style.SelectionForeColor = m.IsServerDefault ? HubTheme.GoldLight : HubTheme.StatusBlue;
+            Color scopeCol = m.IsVisualOnly
+                ? visualPink
+                : (m.IsServerDefault ? HubTheme.GoldLight : HubTheme.StatusBlue);
+            _gridMods.Rows[idx].Cells[1].Style.ForeColor = m.IsVisualOnly ? visualPink : HubTheme.TextPrimary;
+            _gridMods.Rows[idx].Cells[1].Style.SelectionForeColor = m.IsVisualOnly ? visualPink : HubTheme.TextPrimary;
+            _gridMods.Rows[idx].Cells[3].Style.ForeColor = scopeCol;
+            _gridMods.Rows[idx].Cells[3].Style.SelectionForeColor = scopeCol;
         }
         _gridMods.ClearSelection();
         _lblModsEmpty.Visible = _gridMods.Rows.Count == 0;

@@ -13,7 +13,7 @@
     <RootNamespace>BazaarHub</RootNamespace>
     <Authors>大盗扎 (Dadaozha) 开源社区</Authors>
     <Product>大盗扎自建服启动器 (BazaarHub)</Product>
-    <Description>「大盗扎」《The Bazaar》开源自建服独立图形化启动器、增量热更新器与一键可逆本体性能调优工具</Description>
+    <Description>「大盗扎」《The Bazaar》开源自建服独立图形化启动器、插件与 Mod 同步器、跨端存档备份与本体性能调优工具</Description>
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
     <Deterministic>true</Deterministic>
     <NoWarn>$(NoWarn)</NoWarn>

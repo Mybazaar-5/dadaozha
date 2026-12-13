@@ -154,6 +154,84 @@ def detect_steam_dir(explicit: str | None) -> Path | None:
     return None
 
 
+def _normalize_remote_preset_url(raw_url: str | None) -> str:
+    """将远端健康检查/基址规范化为非回环 HTTP/HTTPS 预设云服基址（零硬编码私服 IP）。"""
+    if not raw_url:
+        return ""
+    raw = raw_url.strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "http://" + raw
+    from urllib.parse import urlparse
+
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    host = parsed.hostname.strip().lower().strip("[]")
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "::"):
+        return ""
+    # 剥离尾随 /healthz 或 /health 等健康检查后缀，保留根路径或反向代理前缀
+    path = (parsed.path or "").rstrip("/")
+    for suffix in ("/healthz", "/health", "/api/health"):
+        if path.lower().endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+            break
+    netloc = parsed.netloc
+    return f"{parsed.scheme}://{netloc}{path}".rstrip("/")
+
+
+def resolve_deploy_remote_preset(deploy_cfg_path: Path | None = None) -> dict | None:
+    """
+    仅从本机私有 ~/.bazaar-deploy.json 动态派生外置 hub-presets.json 字典（绝不硬编码私服 IP 或输出真实地址）。
+    开源环境或无配置文件时返回 None。
+    """
+    cfg_path = deploy_cfg_path or (Path.home() / ".bazaar-deploy.json")
+    if not cfg_path.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            return None
+    except Exception:
+        return None
+
+    candidates = [
+        cfg.get("publicHealthUrl"),
+        cfg.get("healthUrl"),
+    ]
+    host = str(cfg.get("host") or "").strip()
+    if host:
+        candidates.append(f"http://{host}:8080")
+
+    remote_url = ""
+    for cand in candidates:
+        normalized = _normalize_remote_preset_url(str(cand or ""))
+        if normalized:
+            remote_url = normalized
+            break
+    if not remote_url:
+        return None
+
+    return {
+        "defaultRemote": {
+            "enabled": True,
+            "name": str(cfg.get("presetName") or "大盗扎官方云服"),
+            "shortName": str(cfg.get("presetShortName") or "云服"),
+            "subtitle": str(cfg.get("presetSubtitle") or "官方预设云服 · 支持联机与一键报障"),
+            "url": remote_url,
+        }
+    }
+
+
+def write_hub_preset_file(dst: Path, preset_obj: dict) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    payload = json.dumps(preset_obj, ensure_ascii=False, indent=2) + "\n"
+    tmp.write_text(payload, encoding="utf-8", newline="\n")
+    os.replace(tmp, dst)
+
+
 def package_all(root: Path, steam_dir: Path | None) -> None:
     dist = root / "dist"
 
@@ -207,6 +285,18 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
         root,
     )
 
+    # 2b. 若本机存在 ~/.bazaar-deploy.json，生成外置 hub-presets.json 写入非 Git 追踪的发布目录与本机运行目录
+    #     （严禁写入受 Git 追踪的 dist/client/payload/，且不在日志输出具体 IP/URL，100% 守住公开仓零泄露门禁）
+    deploy_preset = resolve_deploy_remote_preset()
+    if deploy_preset is not None:
+        write_hub_preset_file(hub_dir / "hub-presets.json", deploy_preset)
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            write_hub_preset_file(Path(local_app_data) / "BazaarHub" / "hub-presets.json", deploy_preset)
+        print("[OK] Generated external hub-presets.json for dist/hub and LOCALAPPDATA (git-tracked payload untouched)")
+    else:
+        print("[INFO] No ~/.bazaar-deploy.json remote target found; skipping external hub-presets.json injection")
+
     # 3. Sync client DLLs to dist/client/payload, dist/TheBazaar-自建服客户端, and local Steam dir
     src_launcher = root / "src/BazaarLauncher/bin/Release/netstandard2.1/BazaarLauncher.dll"
     src_modsdk = root / "src/BazaarLauncher/bin/Release/netstandard2.1/BazaarModSdk.dll"
@@ -226,6 +316,8 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
         shutil.copy2(src_launcher, c_pay / "BazaarLauncher.dll")
         shutil.copy2(src_modsdk, c_pay / "BazaarModSdk.dll")
         shutil.copy2(src_preloader, c_pay / "BepInEx/patchers/BazaarPerfPreloader.dll")
+        if deploy_preset is not None:
+            write_hub_preset_file(c_pay / "BepInEx/config/hub-presets.json", deploy_preset)
 
         c_hub = client_pkg_dir / "BazaarHub"
         if c_hub.exists():
@@ -290,6 +382,8 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
             shutil.copy2(src_launcher, bep / "plugins/BazaarLauncher.dll")
             shutil.copy2(src_modsdk, bep / "plugins/BazaarModSdk.dll")
             shutil.copy2(src_preloader, bep / "patchers/BazaarPerfPreloader.dll")
+            if deploy_preset is not None:
+                write_hub_preset_file(bep / "config/hub-presets.json", deploy_preset)
             print("[OK] Installed latest client DLLs to local Steam BepInEx (config preserved)")
 
 
@@ -320,6 +414,11 @@ def verify_all(root: Path, steam_dir: Path | None) -> None:
     check("dist/server self-contained coreclr.dll", (dist / "server/coreclr.dll").is_file(), True)
     check("dist/hub self-contained hostfxr.dll", (dist / "hub/hostfxr.dll").is_file(), True)
     check("dist/hub self-contained coreclr.dll", (dist / "hub/coreclr.dll").is_file(), True)
+    check("git-tracked payload/hub-presets.json absent", (dist / "client/payload/hub-presets.json").exists(), False)
+    check("git-tracked payload/BepInEx/config/hub-presets.json absent", (dist / "client/payload/BepInEx/config/hub-presets.json").exists(), False)
+    has_deploy_preset = resolve_deploy_remote_preset() is not None
+    if has_deploy_preset:
+        check("dist/hub/hub-presets.json present", (dist / "hub/hub-presets.json").is_file(), True)
     check("Win vs Linux BazaarCore.dll", sha256_file(dist / "server-linux/BazaarCore.dll"), ref_core_dll)
     check("dist/server/state/bazaar.db absent", (dist / "server/state/bazaar.db").exists(), False)
 
@@ -345,6 +444,9 @@ def verify_all(root: Path, steam_dir: Path | None) -> None:
             check("zip BazaarHub/BazaarHub.dll", sha256_bytes(zf.read("BazaarHub/BazaarHub.dll")), ref_hub_dll)
             check("zip BazaarHub/hostfxr.dll", "BazaarHub/hostfxr.dll" in names, True)
             check("zip BazaarHub/coreclr.dll", "BazaarHub/coreclr.dll" in names, True)
+            if has_deploy_preset:
+                check("zip BazaarHub/hub-presets.json present", "BazaarHub/hub-presets.json" in names, True)
+                check("zip payload/BepInEx/config/hub-presets.json present", "payload/BepInEx/config/hub-presets.json" in names, True)
             check("zip README.md present", "README.md" in names, True)
             check("zip legacy 启动大巴扎.bat absent", "启动大巴扎.bat" in names, False)
             check("zip legacy install.bat absent", "install.bat" in names, False)

@@ -1264,7 +1264,7 @@ public sealed class V12WikiCombatMechanicsTests
         Assert.True(sw.ElapsedMilliseconds < 3000, $"Hydraulic Squeezer 自充能组合耗时异常偏高: {sw.ElapsedMilliseconds}ms");
         Assert.InRange(sqRes.DurationMs, 1, CombatSimulator.MaxDurationMs);
 
-        // 2) 超 2 分钟（>120_000ms）抗沙尘暴不断流自然打完
+        // 2) B121：默认战斗上限对齐官方 120_000ms（2:00.00）整秒收口；同时仍支持通过 MaxDurationMsOverride 显式放宽长局测试
         var sP1 = new PlayerState("player", "Player", "Pygmalien", initialHealthMax: 5000, unlockedHandSlots: 10);
         var sP2 = new PlayerState("opp", "Opp", "Pygmalien", initialHealthMax: 5000, unlockedHandSlots: 10);
         var megaShield1 = CreateCustomItem(
@@ -1274,16 +1274,25 @@ public sealed class V12WikiCombatMechanicsTests
             {
                 ["0"] = new AbilityDefinition { Id = "0", ActiveIn = "HandOnly", Trigger = ParseNode("""{"$type":"TTriggerOnCardFired"}"""), Action = ParseNode("""{"$type":"TActionPlayerShieldApply","Target":{"$type":"TTargetPlayerRelative","TargetMode":"Self"}}""") }
             });
-        // P2 配 600000 血上限，稳稳扛过 120s 沙尘暴后在 ~145s 附近才被狂暴沙尘暴自然击穿
+        // P2 配 600000 血上限：默认官方 120s 规则下双方扛过 2:00.00 超时收口判玩家胜；显式覆写 300s 时则在 ~145s 击穿
         var sP2Tank = new PlayerState("opp", "Opp", "Pygmalien", initialHealthMax: 600000, unlockedHandSlots: 10);
         sP1.Hand.TryAddAuto(megaShield1);
-        var longRes = CombatSimulator.Simulate(Repo.Value, sP1, sP2Tank, seed: 101, combatType: "PVP", recordTimeline: false, recordEvents: false);
-        Assert.True(longRes.DurationMs > 120_000, $"双方抗沙尘暴战斗应允许超过 120s 自然决胜，实际 DurationMs={longRes.DurationMs}");
-        Assert.True(longRes.DurationMs < CombatSimulator.MaxDurationMs, $"一方倒地应早于上限结束，实际 DurationMs={longRes.DurationMs}");
-        Assert.Equal("player", longRes.WinnerPlayerId);
-        Assert.False(longRes.IsDraw);
+        var officialCapRes = CombatSimulator.Simulate(Repo.Value, sP1, sP2Tank, seed: 101, combatType: "PVP", recordTimeline: false, recordEvents: false);
+        Assert.Equal(CombatSimulator.OfficialCombatSimMaxTimeMs, officialCapRes.DurationMs);
+        Assert.True(officialCapRes.IsTimeout);
+        Assert.Equal("player", officialCapRes.WinnerPlayerId);
+        Assert.False(officialCapRes.IsDraw);
 
-        // 3) 若双方均扛到 MaxDurationMs (300_000ms) 上限仍存活，互换视角双方均判胜（两边同时胜利）
+        var extendedRes = CombatSimulator.Simulate(
+            Repo.Value, sP1, sP2Tank, seed: 101, combatType: "PVP",
+            recordTimeline: false, recordEvents: false, syncPermanentChanges: false,
+            modifiers: new CombatModifiers { MaxDurationMsOverride = 300_000 });
+        Assert.True(extendedRes.DurationMs > 120_000 && extendedRes.DurationMs < 300_000,
+            $"显式覆写 300s 上限时应允许超过 120s 自然决胜，实际 DurationMs={extendedRes.DurationMs}");
+        Assert.Equal("player", extendedRes.WinnerPlayerId);
+        Assert.False(extendedRes.IsDraw);
+
+        // 3) 若双方均扛到 MaxDurationMs (120_000ms) 上限仍存活，互换视角双方均判胜（两边同时胜利）
         var tankA = new PlayerState("player", "PlayerA", "Pygmalien", initialHealthMax: 5000, unlockedHandSlots: 10);
         var tankB = new PlayerState("opp", "PlayerB", "Mak", initialHealthMax: 5000, unlockedHandSlots: 10);
         tankA.Hand.TryAddAuto(CreateCustomItem(
@@ -1307,9 +1316,11 @@ public sealed class V12WikiCombatMechanicsTests
         var capResB = CombatSimulator.Simulate(Repo.Value, capB, tankA, seed: 77, combatType: "PVP", recordTimeline: false, recordEvents: false);
         Assert.Equal(CombatSimulator.MaxDurationMs, capResA.DurationMs);
         Assert.Equal("player", capResA.WinnerPlayerId);
+        Assert.True(capResA.IsTimeout);
         Assert.False(capResA.IsDraw);
         Assert.Equal(CombatSimulator.MaxDurationMs, capResB.DurationMs);
         Assert.Equal("opp", capResB.WinnerPlayerId);
+        Assert.True(capResB.IsTimeout);
         Assert.False(capResB.IsDraw);
     }
 }

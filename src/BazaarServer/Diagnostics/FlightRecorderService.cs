@@ -39,10 +39,13 @@ public sealed class FlightRecorderService
 
     public string FlightLogsDir => _flightLogsDir;
     public string? LastActiveRunId => Volatile.Read(ref _lastActiveRunId);
+    /// <summary>最近 20 盘完整战斗实战日志持久化滚动仓库（重启不丢、自动轮转）。</summary>
+    public RecentCombatDiagStore CombatDiagnostics { get; }
 
     public FlightRecorderService(string dataDir)
     {
         _flightLogsDir = Path.Combine(dataDir, "flight_logs");
+        CombatDiagnostics = new RecentCombatDiagStore(Path.Combine(dataDir, "recent_combats_diag.jsonl"));
         try { Directory.CreateDirectory(_flightLogsDir); } catch { }
     }
 
@@ -170,6 +173,15 @@ public sealed class FlightRecorderService
             },
         };
         AppendLine(run.RunId, JsonSerializer.Serialize(entry, JsonOpts), flushNow: true);
+
+        // P0 黑匣子升级：同步抽取并滚动持久化最近 20 盘完整战斗实战日志（0ms/终局全卡明细、附魔、60k/90k 裁切、光环异常增量、Top-5 触发）
+        IncidentSnapshotBuilder.RecordCombatFromCheckpoint(
+            run,
+            result,
+            opponentLabel,
+            isPvp,
+            combatSeed,
+            targetStore: CombatDiagnostics);
 
         if (result.Anomalies is { } a && (a.AnomalyCodes.Count > 0 || a.TotalActionCircuitBroken || a.SandstormAntiStallTicks > 0))
         {

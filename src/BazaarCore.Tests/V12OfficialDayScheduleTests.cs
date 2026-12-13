@@ -309,7 +309,9 @@ public sealed class V12OfficialDayScheduleTests
                 {
                     Assert.Equal(12, metas[0].Lv);
                     Assert.Equal(13, metas[1].Lv);
-                    Assert.Equal(15, metas[2].Lv);
+                    // 对齐 GameData.db Epic Battle (Day 10) d290146b 全部 5 只传说首领：
+                    // Awakened District/Lord Arken/Morguloth/Void Golem 为 Lv15 Legendary，Eight Arm Davvy（章鱼）为 Lv13 Legendary（B082）
+                    Assert.InRange(metas[2].Lv, 13, 15);
                 }
             }
         }

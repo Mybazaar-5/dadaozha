@@ -642,18 +642,17 @@ internal static class TimeScaleScopeManager
 }
 
 /// <summary>
-/// PC 客户端智能加速与 8 项自定义「视听减负」套件沙箱模块：
+/// PC 客户端智能加速与 7 项自定义「视听减负」套件沙箱模块：
 ///   - 实现 IBuiltInPatchModule，拥有独立 SafeHarmonyPatcher + ModuleHost 崩溃熔断保护 + 热卸载零僵尸补丁；
 ///   - 统一驱动 TimeScaleScopeManager（局外非战斗精细过场加速 + 交互恒 1x + 嵌套 1x 保护锁 + Picker 2s 自愈）；
-///   - 8 项实时热生效视听减负开关：
+///   - 7 项实时热生效视听减负开关：
 ///       1. AutoSkipPvePostCombat（PvE 战后自动跳过，主动点回放/战后详情立刻取消当次跳过）
 ///       2. MuteIdleVoice（STFU：精准拦截 TheBazaar.VOIdleHandler.StartIdleTimer / IdleTimer）
 ///       3. SkipTinyWorldFlash（十天票去白闪：仅匹配微缩世界 presentationId）
 ///       4. SkipPvpVsIntro（跳过 PvP VS 过场并保证 PvpCombatReady 状态机正常就绪）
 ///       5. SkipBoardRevealEffect（移除棋盘发牌与揭幕冗余特效，卡牌立即可见无残留遮罩）
 ///       6. FastChestOpening（安全缩放 ChestSceneController 延迟与杠杆等待，奖励零异常）
-///       7. QuickSurrenderButton（局内快捷投降，带二次确认防误触并走官方 RunManager.EndRun）
-///       8. HeroRandomExclude（主大厅 HeroSelectButtonsView 右键/角标排除随机英雄并同步 ExcludedRandomHeroes）
+///       7. HeroRandomExclude（主大厅 HeroSelectButtonsView 右键/角标排除随机英雄并同步 ExcludedRandomHeroes）
 /// </summary>
 internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 {
@@ -665,7 +664,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         Name = "智能加速与视听减负套件",
         Version = "1.0.0",
         Author = "BazaarModKit",
-        Description = "统一时间倍率协调器（战斗倍速记忆 + 局外非战斗精细加速，交互底座恒 1x）与 8 项可自定义热开关视听减负功能。",
+        Description = "统一时间倍率协调器（战斗倍速记忆 + 局外非战斗精细加速，交互底座恒 1x）与 7 项可自定义热开关视听减负功能。",
         IsBuiltIn = true,
         DefaultEnabled = true,
         Category = "QoL",
@@ -676,7 +675,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
     private IModContext _ctx;
     private GameObject _tickerGo;
-    private IDisposable _escSurrenderBtnReg;
 
     // ── 实时实例弱引用追踪（零全场景 FindObjectsOfType 扫描，支持热切换与零泄漏卸载）──
     private readonly List<WeakReference<MonoBehaviour>> _trackedVoIdleHandlers = new();
@@ -718,15 +716,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static volatile bool _pveReplayAutoSkipTriggered;
     private static float _pveReplayEnteredAt;
 
-    // ── 快捷投降低调暗金角落按钮运行时引用 ───────────────────────────────────
-    private GameObject _quickSurrenderCanvasGo;
-    private GameObject _quickSurrenderBtnGo;
-    private Image _quickSurrenderBtnBg;
-    private TextMeshProUGUI _quickSurrenderBtnText;
-    private bool _quickSurrenderConfirmArmed;
-    private float _quickSurrenderConfirmUntil;
-    private float _nextQuickSurrenderRefreshAt;
-
     // ── 精准反射句柄（全部对照 docs/recon/src_runtime/ 逐一核验）─────────────
     private static Type _gameServiceManagerType;
     private static PropertyInfo _gsmInstanceProp;
@@ -751,7 +740,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static PropertyInfo _bmIsCarpetUnrollingProp;
     private static PropertyInfo _bmIsRecapViewOpenProp;
     private static PropertyInfo _bmBoardStatePresentationProp;
-    private static PropertyInfo _bmSocketConnectionLostProp;
     private static MethodInfo _bmHasCardsToRevealMethod;
     private static MethodInfo _bmIsBoardPresentationReadyMethod;
     private static MethodInfo _bmOnContinueClickedMethod;
@@ -913,15 +901,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static MethodInfo _stateMultiOpenNextMultiMethod;
     private static FieldInfo _eorChestDropDirectorField;
 
-    // RunManager / Services（快捷投降官方链路）
-    private static Type _servicesType;
-    private static Type _runManagerType;
-    private static MethodInfo _servicesGetRunManagerMethod;
-    private static MethodInfo _runManagerEndRunMethod;
-    private static Type _tourneySpecType;
-    private static MethodInfo _servicesTryGetSpecMethod;
-    private static PropertyInfo _specIsSpectatingProp;
-
     // HeroSelectButtonsView / HeroItemView
     private static Type _heroSelectButtonsViewType;
     private static FieldInfo _hsvHeroItemViewsField;
@@ -1000,17 +979,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
         SceneManager.activeSceneChanged += OnActiveSceneChanged;
 
-        // 注册 ESC 菜单中的快捷投降入口（仅当开启 QuickSurrenderButton 且当前处于可投降状态时显现，点击带二次确认）
-        _escSurrenderBtnReg?.Dispose();
-        _escSurrenderBtnReg = NativeMenuEmbedModule.Instance?.RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
-        {
-            Id = "esc.quick_surrender",
-            Label = "快捷投降",
-            Order = 35,
-            IsVisible = () => BazaarLauncherPlugin.QuickSurrenderButton?.Value == true && CanQuickSurrenderNow(),
-            OnClick = ArmQuickSurrenderFromEscMenu,
-        });
-
         MainThreadDispatcher.Enqueue(() =>
         {
             EnsureTickerInstalled();
@@ -1018,14 +986,12 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         });
 
         BazaarLauncherPlugin.Log?.LogInfo(
-            $"[QoLConvenience] 智能加速与 8 项视听减负模块已启用 (补丁成功={Patcher.SucceededCount}/{Patcher.AttemptedCount})");
+            $"[QoLConvenience] 智能加速与 7 项视听减负模块已启用 (补丁成功={Patcher.SucceededCount}/{Patcher.AttemptedCount})");
     }
 
     public void OnDisable()
     {
         SceneManager.activeSceneChanged -= OnActiveSceneChanged;
-        _escSurrenderBtnReg?.Dispose();
-        _escSurrenderBtnReg = null;
 
         Patcher?.UnpatchAll();
         TimeScaleScopeManager.ResetForUnload();
@@ -1051,7 +1017,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         _cachedDirectors = Array.Empty<Component>();
         _cachedDirectorsBspId = 0;
         _nextDirectorsScanTime = 0f;
-        _quickSurrenderConfirmArmed = false;
         _pveReplayReady = false;
         _pveReplayUserCancelled = false;
         _pveReplayAutoSkipTriggered = false;
@@ -1071,7 +1036,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             ApplyMuteIdleVoiceHotState();
             ApplyFastChestHotState();
             RefreshHeroExcludeVisuals();
-            UpdateQuickSurrenderButtonUi(force: true);
         });
     }
 
@@ -1090,14 +1054,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         {
             UnityEngine.Object.Destroy(_tickerGo);
             _tickerGo = null;
-        }
-        if (_quickSurrenderCanvasGo != null)
-        {
-            UnityEngine.Object.Destroy(_quickSurrenderCanvasGo);
-            _quickSurrenderCanvasGo = null;
-            _quickSurrenderBtnGo = null;
-            _quickSurrenderBtnBg = null;
-            _quickSurrenderBtnText = null;
         }
         if (_chestOverlayCanvasGo != null)
         {
@@ -1129,7 +1085,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     {
         TimeScaleScopeManager.TickOnMainThread(this);
         TickPveAutoSkip();
-        TickQuickSurrenderUi();
         TickFastChestRuntime();
     }
 
@@ -1206,7 +1161,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             _bmIsCarpetUnrollingProp ??= _boardManagerType.GetProperty("IsCarpetUnrolling", anyInst);
             _bmIsRecapViewOpenProp ??= _boardManagerType.GetProperty("IsRecapViewOpen", anyInst);
             _bmBoardStatePresentationProp ??= _boardManagerType.GetProperty("BoardStatePresentation", anyInst);
-            _bmSocketConnectionLostProp ??= _boardManagerType.GetProperty("SocketConnectionLost", anyInst);
             _bmHasCardsToRevealMethod ??= _boardManagerType.GetMethod("HasCardsToReveal", anyInst, null, Type.EmptyTypes, null);
             _bmIsBoardPresentationReadyMethod ??= _boardManagerType.GetMethod("IsBoardPresentationReady", anyInst, null, Type.EmptyTypes, null);
             _bmOnContinueClickedMethod ??= _boardManagerType.GetMethod("OnBoardRecapReplayButtonsContinueClicked", anyInst, null, Type.EmptyTypes, null);
@@ -1406,38 +1360,6 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         if (chestStateBaseType != null)
         {
             _chestStateMachineProp ??= chestStateBaseType.GetProperty("_stateMachine", anyInst);
-        }
-
-        _servicesType ??= GameInspector.FindTypeSafe("TheBazaar.AppFramework.Services");
-        _runManagerType ??= GameInspector.FindTypeSafe("RunManager");
-        if (_servicesType != null && _runManagerType != null)
-        {
-            if (_servicesGetRunManagerMethod == null)
-            {
-                var genGet = _servicesType.GetMethod("Get", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
-                if (genGet != null && genGet.IsGenericMethodDefinition)
-                {
-                    _servicesGetRunManagerMethod = genGet.MakeGenericMethod(_runManagerType);
-                }
-            }
-            _runManagerEndRunMethod ??= _runManagerType.GetMethod("EndRun", anyInst, null, Type.EmptyTypes, null);
-        }
-
-        _tourneySpecType ??= GameInspector.FindTypeSafe("TheBazaar.TournamentSpectatorService");
-        if (_servicesType != null && _tourneySpecType != null)
-        {
-            if (_servicesTryGetSpecMethod == null)
-            {
-                foreach (var m in _servicesType.GetMethods(BindingFlags.Public | BindingFlags.Static))
-                {
-                    if (m.Name == "TryGet" && m.IsGenericMethodDefinition && m.GetParameters().Length == 1)
-                    {
-                        _servicesTryGetSpecMethod = m.MakeGenericMethod(_tourneySpecType);
-                        break;
-                    }
-                }
-            }
-            _specIsSpectatingProp ??= _tourneySpecType.GetProperty("IsSpectating", anyInst);
         }
 
         _heroSelectButtonsViewType ??= GameInspector.FindTypeSafe("TheBazaar.UI.HeroSelectButtonsView");
@@ -4364,227 +4286,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         }
     }
 
-    // ── [减负 7] QuickSurrenderButton（局内快捷投降，带二次确认防误触） ───────
-
-    internal static bool CanQuickSurrenderNow()
-    {
-        try
-        {
-            string scene = GameInspector.GetActiveSceneName();
-            if (GameInspector.IsMainMenuSceneName(scene)) return false;
-            string appState = GameInspector.GetAppStateName();
-            if (!GameInspector.IsActiveInRunState(scene, appState)) return false;
-
-            if (appState is "CombatState" or "PVPCombatState" or "ReplayState" or "EndRunVictoryState" or "EndRunDefeatState")
-            {
-                return false;
-            }
-
-            var dataState = GameInspector.GetDataCurrentState();
-            if (GameInspector.GetMember(dataState, "StateName") is ERunState rs
-                && rs is ERunState.Combat or ERunState.PVPCombat or ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown)
-            {
-                return false;
-            }
-
-            var bm = GameInspector.GetBoardManagerCached();
-            if (bm != null && !(bm is UnityEngine.Object bmUo && bmUo == null)
-                && _bmSocketConnectionLostProp?.GetValue(bm) is bool lost && lost)
-            {
-                return false;
-            }
-
-            if (IsTournamentSpectating()) return false;
-            return true;
-        }
-        catch { return false; }
-    }
-
-    private static bool IsTournamentSpectating()
-    {
-        try
-        {
-            if (_servicesTryGetSpecMethod == null || _specIsSpectatingProp == null) return false;
-            object[] args = { null };
-            _servicesTryGetSpecMethod.Invoke(null, args);
-            if (args[0] == null || (args[0] is UnityEngine.Object uo && uo == null)) return false;
-            return _specIsSpectatingProp.GetValue(args[0]) is bool sp && sp;
-        }
-        catch { return false; }
-    }
-
-    private void ArmQuickSurrenderFromEscMenu()
-    {
-        MainThreadDispatcher.Enqueue(() =>
-        {
-            if (!CanQuickSurrenderNow())
-            {
-                CustomGameplayUI.Instance?.ShowToastBanner("当前状态不可放弃对局（战斗/回放/结算中不可投降）", isError: true, seconds: 2.5f);
-                return;
-            }
-            EnsureQuickSurrenderCornerButtonBuilt();
-            _quickSurrenderConfirmArmed = true;
-            _quickSurrenderConfirmUntil = Time.unscaledTime + 5.0f;
-            UpdateQuickSurrenderButtonUi(force: true);
-            CustomGameplayUI.Instance?.ShowToastBanner("已进入投降确认态：5 秒内再次点击右下角「确认投降?」将安全放弃本局", isError: true, seconds: 3.5f);
-        });
-    }
-
-    private void TickQuickSurrenderUi()
-    {
-        float now = Time.unscaledTime;
-        if (_quickSurrenderConfirmArmed && now >= _quickSurrenderConfirmUntil)
-        {
-            _quickSurrenderConfirmArmed = false;
-            UpdateQuickSurrenderButtonUi(force: true);
-        }
-        if (now >= _nextQuickSurrenderRefreshAt)
-        {
-            _nextQuickSurrenderRefreshAt = now + 0.35f;
-            UpdateQuickSurrenderButtonUi(force: false);
-        }
-    }
-
-    private void UpdateQuickSurrenderButtonUi(bool force)
-    {
-        bool enabled = BazaarLauncherPlugin.QuickSurrenderButton?.Value == true;
-        bool visible = enabled && CanQuickSurrenderNow()
-            && !(CustomGameplayUI.Instance != null && CustomGameplayUI.Instance.IsModalPanelOpen);
-
-        if (!visible)
-        {
-            if (_quickSurrenderBtnGo != null && _quickSurrenderBtnGo.activeSelf)
-            {
-                _quickSurrenderBtnGo.SetActive(false);
-            }
-            if (!enabled) _quickSurrenderConfirmArmed = false;
-            return;
-        }
-
-        EnsureQuickSurrenderCornerButtonBuilt();
-        if (_quickSurrenderBtnGo == null) return;
-        if (!_quickSurrenderBtnGo.activeSelf) _quickSurrenderBtnGo.SetActive(true);
-
-        if (_quickSurrenderConfirmArmed)
-        {
-            int rem = Mathf.Max(1, Mathf.CeilToInt(_quickSurrenderConfirmUntil - Time.unscaledTime));
-            _quickSurrenderBtnBg.color = new Color(0.56f, 0.12f, 0.14f, 0.96f);
-            _quickSurrenderBtnText.color = NativeUguiFactory.ColGold;
-            _quickSurrenderBtnText.text = $"确认投降? ({rem}s)";
-            var rt = _quickSurrenderBtnGo.GetComponent<RectTransform>();
-            rt.sizeDelta = new Vector2(126f, 28f);
-        }
-        else if (force || _quickSurrenderBtnText.text != "快捷投降")
-        {
-            _quickSurrenderBtnBg.color = new Color(0.12f, 0.10f, 0.15f, 0.84f);
-            _quickSurrenderBtnText.color = new Color(0.90f, 0.78f, 0.56f, 0.95f);
-            _quickSurrenderBtnText.text = "快捷投降";
-            var rt = _quickSurrenderBtnGo.GetComponent<RectTransform>();
-            rt.sizeDelta = new Vector2(82f, 26f);
-        }
-    }
-
-    private void EnsureQuickSurrenderCornerButtonBuilt()
-    {
-        if (_quickSurrenderCanvasGo != null) return;
-
-        _quickSurrenderCanvasGo = new GameObject("BazaarQuickSurrenderCanvas", typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
-        UnityEngine.Object.DontDestroyOnLoad(_quickSurrenderCanvasGo);
-
-        var canvas = _quickSurrenderCanvasGo.GetComponent<Canvas>();
-        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-        canvas.sortingOrder = 460;
-
-        var scaler = _quickSurrenderCanvasGo.GetComponent<CanvasScaler>();
-        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-        scaler.referenceResolution = new Vector2(1920f, 1080f);
-        scaler.matchWidthOrHeight = 0.5f;
-
-        _quickSurrenderBtnGo = new GameObject("QuickSurrenderCornerBtn", typeof(RectTransform), typeof(Image), typeof(Button));
-        _quickSurrenderBtnGo.transform.SetParent(_quickSurrenderCanvasGo.transform, false);
-
-        var rt = _quickSurrenderBtnGo.GetComponent<RectTransform>();
-        rt.anchorMin = new Vector2(1f, 0f);
-        rt.anchorMax = new Vector2(1f, 0f);
-        rt.pivot = new Vector2(1f, 0f);
-        rt.anchoredPosition = new Vector2(-14f, 12f);
-        rt.sizeDelta = new Vector2(82f, 26f);
-
-        _quickSurrenderBtnBg = _quickSurrenderBtnGo.GetComponent<Image>();
-        _quickSurrenderBtnBg.sprite = CardBadgeArtLibrary.GetPlaqueSprite(ready: false);
-        _quickSurrenderBtnBg.type = Image.Type.Sliced;
-        _quickSurrenderBtnBg.color = new Color(0.12f, 0.10f, 0.15f, 0.84f);
-
-        var outline = _quickSurrenderBtnGo.AddComponent<Outline>();
-        outline.effectColor = NativeUguiFactory.ColGoldDim;
-        outline.effectDistance = new Vector2(1f, -1f);
-
-        var txtGo = new GameObject("Label", typeof(RectTransform));
-        txtGo.transform.SetParent(_quickSurrenderBtnGo.transform, false);
-        var trt = txtGo.GetComponent<RectTransform>();
-        trt.anchorMin = Vector2.zero;
-        trt.anchorMax = Vector2.one;
-        trt.offsetMin = new Vector2(4f, 1f);
-        trt.offsetMax = new Vector2(-4f, -1f);
-
-        _quickSurrenderBtnText = txtGo.AddComponent<TextMeshProUGUI>();
-        var font = CustomGameplayUI.Instance?.GetActiveUiFont() ?? TMP_Settings.defaultFontAsset;
-        if (font != null) _quickSurrenderBtnText.font = font;
-        _quickSurrenderBtnText.fontSize = 12.5f;
-        _quickSurrenderBtnText.fontStyle = FontStyles.Bold;
-        _quickSurrenderBtnText.alignment = TextAlignmentOptions.Center;
-        _quickSurrenderBtnText.textWrappingMode = TextWrappingModes.NoWrap;
-        _quickSurrenderBtnText.raycastTarget = false;
-        _quickSurrenderBtnText.text = "快捷投降";
-
-        var btn = _quickSurrenderBtnGo.GetComponent<Button>();
-        btn.onClick.AddListener(OnQuickSurrenderCornerButtonClicked);
-        _quickSurrenderBtnGo.SetActive(false);
-    }
-
-    private void OnQuickSurrenderCornerButtonClicked()
-    {
-        if (!CanQuickSurrenderNow())
-        {
-            _quickSurrenderConfirmArmed = false;
-            UpdateQuickSurrenderButtonUi(force: true);
-            return;
-        }
-
-        if (!_quickSurrenderConfirmArmed)
-        {
-            _quickSurrenderConfirmArmed = true;
-            _quickSurrenderConfirmUntil = Time.unscaledTime + 3.5f;
-            UpdateQuickSurrenderButtonUi(force: true);
-            return;
-        }
-
-        _quickSurrenderConfirmArmed = false;
-        UpdateQuickSurrenderButtonUi(force: true);
-        ExecuteOfficialEndRun();
-    }
-
-    private static void ExecuteOfficialEndRun()
-    {
-        try
-        {
-            if (!CanQuickSurrenderNow()) return;
-            var rm = _servicesGetRunManagerMethod?.Invoke(null, null);
-            if (rm == null || (rm is UnityEngine.Object uo && uo == null) || _runManagerEndRunMethod == null)
-            {
-                CustomGameplayUI.Instance?.ShowToastBanner("未能定位官方 RunManager，请通过 ESC 菜单放弃对局", isError: true);
-                return;
-            }
-            _runManagerEndRunMethod.Invoke(rm, null);
-            CustomGameplayUI.Instance?.ShowToastBanner("已确认快捷投降，正在结束当前对局...", isError: false, seconds: 2.5f);
-        }
-        catch (Exception ex)
-        {
-            BazaarLauncherPlugin.Log?.LogWarning("[QoLConvenience] ExecuteOfficialEndRun 失败: " + ex.Message);
-        }
-    }
-
-    // ── [减负 8] HeroRandomExclude（主大厅随机英雄右键/角标排除 + 抽取过滤） ──
+    // ── [减负 7] HeroRandomExclude（主大厅随机英雄右键/角标排除 + 抽取过滤） ──
 
     private static void HeroSelectViewMountPostfix(object __instance)
     {

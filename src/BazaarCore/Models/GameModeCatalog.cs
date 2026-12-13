@@ -146,7 +146,7 @@ public static class GameModeCatalog
             PartitionKey: "multi_enchant",
             LeaderboardKey: "multi_enchant",
             NameZh: "完全体多重附魔",
-            DescZh: "附魔同种去重无上限共存 + 四层持续时间隔离",
+            DescZh: "每件物品可无限叠加不同附魔（同种不重复），局外与战中附魔互不顶掉",
             AllowsEndless: true,
             AllowsPresets: true,
             SupportsTournament: true,

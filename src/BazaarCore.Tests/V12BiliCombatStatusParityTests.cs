@@ -319,8 +319,9 @@ public sealed class V12BiliCombatStatusParityTests
     {
         var repo = Repo.Value;
         Assert.Equal(50, CombatSimulator.TickMs);
-        // 注：按用户需求放开超 2 分钟沙尘暴长局结算上限至 300_000ms（原官方常量为 120_000ms）
-        Assert.Equal(300_000, CombatSimulator.MaxDurationMs);
+        // B121：战斗最大时长默认严格对齐官方 BazaarConstants.skCombatSimMaxTime (120_000ms / 2:00.00)
+        Assert.Equal(CombatSimulator.OfficialCombatSimMaxTimeMs, CombatSimulator.MaxDurationMs);
+        Assert.Equal(120_000, CombatSimulator.MaxDurationMs);
         Assert.Equal(16, CombatSimulator.MaxForceUseDepth);
         Assert.Equal(250, repo.GameMode.CombatSimEffectDelay);
 

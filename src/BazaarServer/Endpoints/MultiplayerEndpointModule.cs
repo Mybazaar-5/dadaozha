@@ -38,5 +38,8 @@ public static partial class MultiplayerEndpointModule
         SocialEndpoints.Map(app);
         LeaderboardEndpoints.Map(app);
         SandboxEndpoints.Map(app);
+        SaveBackupEndpoints.Map(app);
+        AccountPreferencesEndpoints.Map(app);
+        IncidentSnapshotEndpoints.Map(app);
     }
 }
