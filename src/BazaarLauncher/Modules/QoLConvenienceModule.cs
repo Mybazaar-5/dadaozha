@@ -791,9 +791,11 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static Type _searchOpponentType;
     private static FieldInfo _sotVfxTimelineField;
     private static FieldInfo _sotExitRequestedField;
+    private static PropertyInfo _sotIsInTransitionProp;
     private static MethodInfo _sotSetLoopedOnceMethod;
     private static MethodInfo _sotHideScreenImmediateMethod;
     private static MethodInfo _sotOnVfxCompleteMethod;
+    private static MethodInfo _sotVersusScreenExitMethod;
 
     // ReplayState
     private static Type _replayStateType;
@@ -1222,11 +1224,13 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         {
             _sotVfxTimelineField ??= _searchOpponentType.GetField("_vfxTimeline", anyInst);
             _sotExitRequestedField ??= _searchOpponentType.GetField("_exitRequested", anyInst);
+            _sotIsInTransitionProp ??= _searchOpponentType.GetProperty("IsInTransition", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
             _sotSetLoopedOnceMethod ??= _searchOpponentType.GetMethod("SetLoopedOnce", anyInst, null, Type.EmptyTypes, null);
             _sotHideScreenImmediateMethod ??= _searchOpponentType.GetMethod("HideScreenImmediate", anyInst, null, Type.EmptyTypes, null);
             _sotOnVfxCompleteMethod ??= pdType != null
                 ? _searchOpponentType.GetMethod("OnVfxComplete", anyInst, null, new[] { pdType }, null)
                 : _searchOpponentType.GetMethod("OnVfxComplete", anyInst);
+            _sotVersusScreenExitMethod ??= _searchOpponentType.GetMethod("VersusScreenExit", anyInst, null, Type.EmptyTypes, null);
         }
 
         _replayStateType ??= GameInspector.FindTypeSafe("TheBazaar.ReplayState");
@@ -1646,6 +1650,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 patcher.TryPatchMethod(
                     vsEnter,
                     prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(SearchOpponentEnterPrefix)),
+                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(SearchOpponentEnterPostfix)),
                     optional: true,
                     label: "QoL.SearchOpponentTransition.VersusScreenEnter");
             }
@@ -2484,8 +2489,9 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
             _pickerAnimCompleteProp?.GetSetMethod(nonPublic: true)?.Invoke(null, new object[] { true });
             _pickerIsExitingProp?.GetSetMethod(nonPublic: true)?.Invoke(null, new object[] { false });
-            CompatAuditPatch.ForceCompleteAllEncounterPickersOnMain("QoL.PickerSelfHeal", purgeSequenceNodes: true);
-            BazaarLauncherPlugin.Log?.LogWarning("[QoLConvenience] 检测到 EncounterPicker 残留超过阈值，已全面安全复位全部实例并清理序列节点。");
+            bool purgePickerNodes = BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldPurgeActivePickerSequenceNodes(!notInChoiceState);
+            CompatAuditPatch.ForceCompleteAllEncounterPickersOnMain("QoL.PickerSelfHeal", purgeSequenceNodes: purgePickerNodes);
+            BazaarLauncherPlugin.Log?.LogWarning($"[QoLConvenience] 检测到 EncounterPicker 残留超过阈值，已全面安全复位全部实例（purgeNodes={purgePickerNodes}）。");
         }
         catch (Exception diagEx) { DiagLog.SwallowOnce("QoL.PickerSelfHeal", diagEx); }
     }
@@ -2724,23 +2730,82 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         }
     }
 
-    // ── [减负 4] SkipPvpVsIntro（跳过 PvP VS 过场） ──────────────────────────
+    // ── [减负 4] SkipPvpVsIntro（跳过 PvP VS 过场，双端对称防 PvPTimeout8s） ──
+
+    private static bool IsCurrentlyInPvpCombatStateForSot()
+    {
+        try
+        {
+            if (string.Equals(GameInspector.GetAppStateName(), "PVPCombatState", StringComparison.Ordinal))
+                return true;
+            var rs = TheBazaar.Data.CurrentState?.StateName;
+            return rs == BazaarGameShared.Domain.Runs.ERunState.PVPCombat;
+        }
+        catch { return false; }
+    }
+
+    private static bool IsSearchOpponentInTransitionSafe()
+    {
+        try { return _sotIsInTransitionProp?.GetValue(null) is bool b && b; }
+        catch { return false; }
+    }
 
     private static bool SearchOpponentEnterPrefix(object __instance)
     {
-        if (BazaarLauncherPlugin.SkipPvpVsIntro?.Value != true) return true;
         if (__instance == null || (__instance is UnityEngine.Object uo && uo == null)) return true;
 
         try
         {
-            _sotHideScreenImmediateMethod?.Invoke(__instance, null);
-            _sotSetLoopedOnceMethod?.Invoke(__instance, null);
-            return false;
+            bool skipEnabled = BazaarLauncherPlugin.SkipPvpVsIntro?.Value == true;
+            bool hasAllHandles = _sotHideScreenImmediateMethod != null
+                && _sotSetLoopedOnceMethod != null
+                && _sotVfxTimelineField != null
+                && _sotOnVfxCompleteMethod != null;
+            bool inTrans = IsSearchOpponentInTransitionSafe();
+            bool inPvp = IsCurrentlyInPvpCombatStateForSot();
+            bool alreadyExiting = _sotExitRequestedField?.GetValue(__instance) is bool ex && ex;
+
+            var decision = ClientLifecycleDecisionMath.EvaluatePvpTransitionEnter(
+                skipPvpVsIntro: skipEnabled,
+                hasAllSkipHandles: hasAllHandles,
+                isInTransition: inTrans,
+                isAlreadyInPvpCombatState: inPvp,
+                isExitAlreadyRequested: alreadyExiting);
+
+            if (decision == ClientLifecycleDecisionMath.PvpTransitionEnterAction.SkipIntroWaitStateChange
+                || decision == ClientLifecycleDecisionMath.PvpTransitionEnterAction.SkipIntroAndCompleteImmediately)
+            {
+                _sotHideScreenImmediateMethod.Invoke(__instance, null);
+                _sotSetLoopedOnceMethod.Invoke(__instance, null);
+                if (decision == ClientLifecycleDecisionMath.PvpTransitionEnterAction.SkipIntroAndCompleteImmediately)
+                {
+                    SearchOpponentExitPrefix(__instance);
+                }
+                return false;
+            }
+            return true;
         }
         catch (Exception ex)
         {
             DiagLog.SwallowOnce("QoL.SearchOpponentEnterPrefix", ex);
             return true;
+        }
+    }
+
+    private static void SearchOpponentEnterPostfix(object __instance)
+    {
+        if (__instance == null || (__instance is UnityEngine.Object uo && uo == null)) return;
+        try
+        {
+            if (!IsSearchOpponentInTransitionSafe() || !IsCurrentlyInPvpCombatStateForSot())
+                return;
+            if (_sotExitRequestedField?.GetValue(__instance) is bool alreadyExiting && alreadyExiting)
+                return;
+            _sotVersusScreenExitMethod?.Invoke(__instance, null);
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("QoL.SearchOpponentEnterPostfix", ex);
         }
     }
 
@@ -2751,6 +2816,11 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
         try
         {
+            if (!IsSearchOpponentInTransitionSafe())
+            {
+                _sotHideScreenImmediateMethod?.Invoke(__instance, null);
+                return false;
+            }
             if (_sotExitRequestedField?.GetValue(__instance) is bool alreadyExiting && alreadyExiting)
             {
                 return false;
@@ -2758,7 +2828,10 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             var timeline = _sotVfxTimelineField?.GetValue(__instance) as Component;
             if (timeline == null || _sotOnVfxCompleteMethod == null)
             {
-                return true;
+                // 兜底安全复位 IsInTransition，避免在 timeline 失效时误退回原版 VfxEndLoop 永挂
+                _sotHideScreenImmediateMethod?.Invoke(__instance, null);
+                _sotIsInTransitionProp?.GetSetMethod(nonPublic: true)?.Invoke(null, new object[] { false });
+                return false;
             }
 
             _sotExitRequestedField?.SetValue(__instance, true);

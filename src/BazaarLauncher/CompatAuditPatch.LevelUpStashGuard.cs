@@ -1188,6 +1188,19 @@ internal static partial class CompatAuditPatch
             var comp = model.SpawnedNodeSequenceComponent;
             if (!object.ReferenceEquals(comp, null) && comp != null)
             {
+                // BUG-WFL8 防御加固：原版 NodeSequenceComponent.ReturnToPool() 遇 CanvasHiderComponent 时会以 setActive=true 入池
+                // 且不停止 PlayableDirector / 不关闭 vfxRoot；归池前先静默停播并关闭 EncounterPickerMapController 视觉，杜绝脏对象入池复燃。
+                try
+                {
+                    var pickerComp = comp.GetComponent<EncounterPickerMapController>()
+                        ?? comp.GetComponentInChildren<EncounterPickerMapController>(includeInactive: true);
+                    if (IsUnityObjectAlive(pickerComp))
+                    {
+                        ForceCompleteSingleEncounterPicker(pickerComp, "ResetNodeSequenceModelSafe", resetStaticFlags: false);
+                    }
+                }
+                catch { }
+
                 try { comp.NodeSequence?.ReturnToPool(); } catch { }
             }
 

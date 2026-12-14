@@ -72,7 +72,10 @@ internal static partial class CompatAuditPatch
     private static WeakReference<object> _cachedLevelUpVisualCtrlRef;
     private static FieldInfo _lvlVisMainObjectField;
     private static FieldInfo _lvlVisHealthBarObjectField;
+    private static FieldInfo _lvlVisShouldLoopField;
+    private static FieldInfo _lvlVisTimelineField;
     private static MethodInfo _lvlVisResetMethod;
+    private static float _levelUpExitGraceUntilUnscaled;
     private static FieldInfo _epmcVfxRootField;
     private static FieldInfo _epmcPlayableField;
     private static FieldInfo _tiEncounterPickerModelField;
@@ -1101,6 +1104,15 @@ internal static partial class CompatAuditPatch
             }
 
             // Bug 2（上半区域系统性体检）：切态时联动清理残留升级横幅、PvP 匹配遮罩、战斗态旧商户按钮，并预约地图沙尘卡滞看门狗
+            string prevStateName = prev?.GetType().Name ?? "";
+            if (prevStateName == "LevelUpState" && curStateName != "LevelUpState")
+            {
+                _levelUpExitGraceUntilUnscaled = Time.unscaledTime + 1.8f;
+                if (curStateName is "ChoiceState" or "TournamentPvpChoiceState")
+                {
+                    ScheduleUpperAreaOverlayWatchdog(curStateName);
+                }
+            }
             EnforceUpperAreaHygieneOnStateChanged(__instance, curStateName);
         }
         catch (Exception ex)
@@ -1126,7 +1138,18 @@ internal static partial class CompatAuditPatch
             {
                 lock (_pedestalPresLock)
                 {
-                    if (_liveBoardPresentations.Count > 64) _liveBoardPresentations.Clear();
+                    // Rule M：严禁超容时盲清存活 BoardStatePresentation 追踪表，先修剪已销毁引用，仍超容仅移除单个非活体/旧项
+                    if (_liveBoardPresentations.Count > 64)
+                    {
+                        _liveBoardPresentations.RemoveWhere(p => !IsUnityObjectAlive(p));
+                        while (_liveBoardPresentations.Count >= 64)
+                        {
+                            Component oldest = null;
+                            foreach (var p in _liveBoardPresentations) { oldest = p; break; }
+                            if (oldest == null) break;
+                            _liveBoardPresentations.Remove(oldest);
+                        }
+                    }
                     _liveBoardPresentations.Add(liveComp);
                 }
             }
@@ -1861,11 +1884,13 @@ internal static partial class CompatAuditPatch
         lock (_pedestalPresLock)
         {
             _lastPedestalPresentationId = 0;
-            _liveBoardPresentations.Clear();
+            // Rule M：切局/首帧重置时严禁盲清存活的 BoardStatePresentation，仅修剪已销毁引用
+            _liveBoardPresentations.RemoveWhere(p => !IsUnityObjectAlive(p));
             _pedestalPresentationIds.Clear();
             _forceCleanedPresentationIds.Clear();
             _cleaningUpPresentationSince.Clear();
         }
+        _levelUpExitGraceUntilUnscaled = 0f;
         _loadedEncounterSoGuid = Guid.Empty;
         Interlocked.Increment(ref _encounterSoLoadGen);
         Interlocked.Increment(ref _upperAreaWatchdogSeq);
@@ -2890,6 +2915,8 @@ internal static partial class CompatAuditPatch
             {
                 _lvlVisMainObjectField = lvlType.GetField("MainLevelUpObject", anyInst);
                 _lvlVisHealthBarObjectField = lvlType.GetField("HealthBarLevelUpObject", anyInst);
+                _lvlVisShouldLoopField = lvlType.GetField("shouldLoop", anyInst);
+                _lvlVisTimelineField = lvlType.GetField("LevelUpTimeline", anyInst);
                 _lvlVisResetMethod = AccessTools.Method(lvlType, "ResetLevelUpVisuals", Type.EmptyTypes);
 
                 var startM = AccessTools.Method(lvlType, "Start", Type.EmptyTypes);
@@ -2994,6 +3021,12 @@ internal static partial class CompatAuditPatch
             if (!isPvp)
             {
                 HideStaleSearchOpponentTransitionIfNonPvp(reason);
+            }
+            else
+            {
+                // BUG-WFL8：原版 AppState.cs:394 进战斗会调 ShowAlternateEncouterPickerSand()，
+                // 但 TransitionInComponent.ProcessPVPCombatState() 漏调 HideAlternateEncounterPicker()（仅 PVE 调了），此处补齐礼貌收尾
+                HideAlternateEncounterPickerIfActiveOnMain(reason);
             }
             ScheduleUpperAreaOverlayWatchdog(isPvp ? "PVPCombatState" : "CombatState");
         }
@@ -3165,6 +3198,17 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
+    private static bool IsPlayableDirectorObjectPlayingSafe(object tlObj)
+    {
+        if (!IsUnityObjectAlive(tlObj)) return false;
+        try
+        {
+            var st = GameInspector.GetMember(tlObj, "state");
+            return st != null && string.Equals(st.ToString(), "Playing", StringComparison.Ordinal);
+        }
+        catch { return false; }
+    }
+
     private static void HideStaleLevelUpVisualsIfOutsideLevelUp(string reason)
     {
         try
@@ -3192,12 +3236,28 @@ internal static partial class CompatAuditPatch
             bool hpActive = hpGo != null && hpGo.activeInHierarchy;
             if (!mainActive && !hpActive) return;
 
+            bool shouldLoop = _lvlVisShouldLoopField?.GetValue(lvlCtrl) is not bool sl || sl;
+            bool tlPlaying = IsPlayableDirectorObjectPlayingSafe(_lvlVisTimelineField?.GetValue(lvlCtrl));
+            var action = ClientLifecycleDecisionMath.EvaluateLevelUpBannerExitCleanup(
+                isInLevelUpState: false,
+                isAnyBannerActive: true,
+                isCombatOrReplayState: IsCombatOrReplayState(),
+                isWithinExitGraceWindow: _levelUpExitGraceUntilUnscaled > 0f && Time.unscaledTime < _levelUpExitGraceUntilUnscaled,
+                shouldLoop: shouldLoop,
+                isTimelinePlaying: tlPlaying);
+
+            if (action == ClientLifecycleDecisionMath.LevelUpBannerExitAction.AllowGracefulOutro)
+                return;
+
             if (_lvlVisResetMethod != null && _lvlVisResetMethod.DeclaringType.IsInstanceOfType(lvlCtrl))
             {
                 _lvlVisResetMethod.Invoke(lvlCtrl, null);
             }
             if (mainGo != null && mainGo.activeSelf) mainGo.SetActive(false);
             if (hpGo != null && hpGo.activeSelf) hpGo.SetActive(false);
+
+            if (action == ClientLifecycleDecisionMath.LevelUpBannerExitAction.SilentResetStoppedTimeline)
+                return;
 
             int cnt = Interlocked.Increment(ref _upperAreaOverlayRecoveredCount);
             BazaarLauncherPlugin.Log?.LogWarning(
@@ -3258,8 +3318,13 @@ internal static partial class CompatAuditPatch
 
             var appState = GameInspector.GetCurrentAppState();
             string curAppName = appState?.GetType().Name ?? "";
-            if (string.IsNullOrEmpty(curAppName) || curAppName is "ChoiceState" or "TournamentPvpChoiceState" or "StartRunAppState" or "EmptyState")
+            if (string.IsNullOrEmpty(curAppName) || curAppName is "StartRunAppState" or "EmptyState")
                 return;
+            if (curAppName is "ChoiceState" or "TournamentPvpChoiceState")
+            {
+                HideStaleLevelUpVisualsIfOutsideLevelUp("UpperAreaWatchdog:" + curAppName);
+                return;
+            }
 
             var bm = GameInspector.GetBoardManagerCached();
             if (!IsUnityObjectAlive(bm)) return;
@@ -3301,6 +3366,26 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
+    private static void HideAlternateEncounterPickerIfActiveOnMain(string reason)
+    {
+        try
+        {
+            if (TheBazaar.Data.TransitionIn is not TheBazaar.SequenceFramework.VisualSequences.TransitionInComponent tiComp)
+                return;
+            if (_tiAltEncounterPickerModelField?.GetValue(tiComp) is not TheBazaar.SequenceFramework.NodeSequenceDataModel altModel)
+                return;
+
+            var spawned = altModel.SpawnedNodeSequenceComponent;
+            if (IsUnityObjectAlive(spawned) && spawned.IsActivated)
+            {
+                try { spawned.NodeSequence?.Completed(); } catch { }
+                BazaarLauncherPlugin.Log?.LogInfo(
+                    $"CompatAuditPatch[UpperArea]: 补齐 ProcessPVPCombatState 漏关的 _alternateEncounterPickerDataModel ({reason})");
+            }
+        }
+        catch { }
+    }
+
     private static void RecoverStuckEncounterPickerInNonChoiceStateOnMain(string reason)
     {
         try
@@ -3312,80 +3397,21 @@ internal static partial class CompatAuditPatch
 
             bool stuckStatic = !TheBazaar.UI.EncounterPicker.EncounterPickerMapController.PickerAnimationComplete
                 || TheBazaar.UI.EncounterPicker.EncounterPickerMapController.IsExiting;
-
-            bool recoveredAny = false;
-            List<Component> pickers = null;
-            lock (_upperAreaTrackLock)
+            bool activeVfx = HasAnyTrackedActivePickerVfx();
+            bool altModelQueued = false;
+            if (TheBazaar.Data.TransitionIn is TheBazaar.SequenceFramework.VisualSequences.TransitionInComponent tiComp
+                && _tiAltEncounterPickerModelField?.GetValue(tiComp) is TheBazaar.SequenceFramework.NodeSequenceDataModel apm)
             {
-                if (_livePickerControllers.Count > 0)
-                {
-                    pickers = new List<Component>(_livePickerControllers);
-                }
+                altModelQueued = apm.IsSpawned
+                    || (TheBazaar.Data.SequenceProcessor?.NodeSequenceDataModels?.Contains(apm) == true);
             }
 
-            if (pickers != null)
+            if (stuckStatic || activeVfx || altModelQueued)
             {
-                for (int i = 0; i < pickers.Count; i++)
-                {
-                    var p = pickers[i];
-                    if (p == null)
-                    {
-                        lock (_upperAreaTrackLock) { _livePickerControllers.Remove(p); }
-                        continue;
-                    }
-                    var vfxRoot = _epmcVfxRootField?.GetValue(p) as GameObject;
-                    if (vfxRoot != null && vfxRoot.activeInHierarchy)
-                    {
-                        var dirObj = _epmcPlayableField?.GetValue(p);
-                        if (IsUnityObjectAlive(dirObj))
-                        {
-                            try
-                            {
-                                EnsurePlayableDirectorReflectionCached(dirObj.GetType());
-                                _lsuPdStopMethod?.Invoke(dirObj, null);
-                            }
-                            catch { }
-                        }
-                        vfxRoot.SetActive(false);
-                        recoveredAny = true;
-                    }
-                }
-            }
-
-            if (stuckStatic || recoveredAny)
-            {
-                // 复位 PickerAnimationComplete = true, IsExiting = false，解救被阻断的 ProcessPVECombatState / LoadBoardStatePresentation
-                var pickerType = typeof(TheBazaar.UI.EncounterPicker.EncounterPickerMapController);
-                const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-                _epmcPickerAnimCompleteProp ??= pickerType.GetProperty("PickerAnimationComplete", anyStatic);
-                _epmcPickerAnimCompleteSetter ??= _epmcPickerAnimCompleteProp?.GetSetMethod(nonPublic: true);
-                _epmcPickerAnimCompleteBackingField ??= pickerType.GetField("<PickerAnimationComplete>k__BackingField", anyStatic);
-                _epmcIsExitingProp ??= pickerType.GetProperty("IsExiting", anyStatic);
-                _epmcIsExitingSetter ??= _epmcIsExitingProp?.GetSetMethod(nonPublic: true);
-                _epmcIsExitingBackingField ??= pickerType.GetField("<IsExiting>k__BackingField", anyStatic);
-
-                if (_epmcPickerAnimCompleteSetter != null) _epmcPickerAnimCompleteSetter.Invoke(null, new object[] { true });
-                else _epmcPickerAnimCompleteBackingField?.SetValue(null, true);
-
-                if (_epmcIsExitingSetter != null) _epmcIsExitingSetter.Invoke(null, new object[] { false });
-                else _epmcIsExitingBackingField?.SetValue(null, false);
-
-                // 同时清洗卡在 SequenceProcessor 中的 _encounterPickerDataModel / _alternateEncounterPickerDataModel
-                if (TheBazaar.Data.TransitionIn is TheBazaar.SequenceFramework.VisualSequences.TransitionInComponent tiComp)
-                {
-                    if (_tiEncounterPickerModelField?.GetValue(tiComp) is TheBazaar.SequenceFramework.NodeSequenceDataModel pm)
-                    {
-                        PurgeSingleZombieModelFromProcessor(pm);
-                    }
-                    if (_tiAltEncounterPickerModelField?.GetValue(tiComp) is TheBazaar.SequenceFramework.NodeSequenceDataModel apm)
-                    {
-                        PurgeSingleZombieModelFromProcessor(apm);
-                    }
-                }
-
+                ForceCompleteAllEncounterPickersOnMain("UpperAreaWatchdog:" + reason, purgeSequenceNodes: true);
                 int cnt = Interlocked.Increment(ref _upperAreaOverlayRecoveredCount);
                 BazaarLauncherPlugin.Log?.LogWarning(
-                    $"CompatAuditPatch[UpperArea]: 非选卡态检测到卡滞 EncounterPickerMapController ({reason}, stuckStatic={stuckStatic}, hidVfx={recoveredAny}, count={cnt})，已隐藏沙尘地图并复位 PickerAnimationComplete=true");
+                    $"CompatAuditPatch[UpperArea]: 非选卡态检测到卡滞 EncounterPickerMapController ({reason}, stuckStatic={stuckStatic}, activeVfx={activeVfx}, altQueued={altModelQueued}, count={cnt})，已统一清理外部轨道/序列节点并复位静态锁");
             }
         }
         catch { }

@@ -38,6 +38,32 @@ internal static class ClientLifecycleTruth
     private static FieldInfo _ccPvpTooltipDataField;
     private static PropertyInfo _ccCardTooltipControllerProp;
     private static FieldInfo _tpCardTooltipsBlockedField;
+    private static FieldInfo _tpCardTooltipDataModelField;
+    private static FieldInfo _tpCardTooltipControllerField;
+    private static FieldInfo _ttcNodeSeqCompField;
+    private static FieldInfo _ttcHasShownField;
+    private static FieldInfo _ttcCanvasGroupField;
+    private static FieldInfo _ttcRootCanvasField;
+    private static FieldInfo _ttcFadeInSeqField;
+    private static FieldInfo _ttcFadeOutSeqField;
+    private static FieldInfo _ttcMobileScrollRectField;
+    private static FieldInfo _ttcIsLockedField;
+    private static PropertyInfo _ttcCurrentCardProp;
+    private static PropertyInfo _ttcCurrentTooltipDataProp;
+    private static PropertyInfo _ttcCanvasHiderProp;
+    private static PropertyInfo _ttcIsLegendTrayOnlyProp;
+    private static MethodInfo _ttcClearCurrentCardMethod;
+    private static FieldInfo _nscIsCompletedBackingField;
+    private static FieldInfo _nscIsActivatedBackingField;
+    private static PropertyInfo _nscIsCompletedProp;
+    private static MethodInfo _canvasHiderIsVisibleMethod;
+    private static MethodInfo _canvasHiderSetVisibilityMethod;
+    private static MethodInfo _tweenIsActiveMethod;
+    private static MethodInfo _ccShowTooltipsMethod;
+    private static double _lastTooltipShowAttemptSec = -10.0;
+    private static double _lastTooltipVisHealSec = -10.0;
+    private static double _lastTooltipReshowSec = -10.0;
+    private static WeakReference<CardController> _lastTooltipReshowCtrlRef;
     private static PropertyInfo _sotIsTransitioningProp;
     private static FieldInfo _expBarPlayerStaticField;
     private static FieldInfo _expBarCurrentXpStaticField;
@@ -511,7 +537,7 @@ internal static class ClientLifecycleTruth
             {
                 var tp = Data.TooltipParentComponent;
                 var tipCtrl = _ccCardTooltipControllerProp?.GetValue(ctrl) as TheBazaar.UI.Tooltips.CardTooltipController;
-                if (IsUnityAlive(tp) && tipCtrl != null && tp.IsCardTooltipDisplayed(tipCtrl))
+                if (IsUnityAlive(tp) && IsUnityAlive(tipCtrl) && IsTooltipControllerVisuallyDisplayed(tp, tipCtrl))
                 {
                     var curData = tp.GetCurrentTooltipDataFromCardTooltipController(tipCtrl);
                     if (ReferenceEquals(curData, pvpTooltipData))
@@ -525,6 +551,424 @@ internal static class ClientLifecycleTruth
         return false;
     }
 
+    private static void EnsureTooltipReconcileHandles(object tp, object ttc)
+    {
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy;
+        if (tp != null)
+        {
+            var tpType = tp.GetType();
+            _tpCardTooltipDataModelField ??= tpType.GetField("_cardTooltipDataModel", anyInst);
+            _tpCardTooltipControllerField ??= tpType.GetField("_cardTooltipController", anyInst);
+        }
+        if (ttc != null)
+        {
+            var ttcType = ttc.GetType();
+            _ttcNodeSeqCompField ??= ttcType.GetField("_nodeSequenceComponent", anyInst);
+            _ttcHasShownField ??= ttcType.GetField("_hasShown", anyInst);
+            _ttcCanvasGroupField ??= ttcType.GetField("tooltipCanvasGroup", anyInst);
+            _ttcRootCanvasField ??= ttcType.GetField("_rootCanvasComponent", anyInst);
+            _ttcFadeInSeqField ??= ttcType.GetField("fadeInSequence", anyInst);
+            _ttcFadeOutSeqField ??= ttcType.GetField("fadeOutSequence", anyInst);
+            _ttcMobileScrollRectField ??= ttcType.GetField("_mobileSecondaryTooltipScrollRect", anyInst);
+            _ttcIsLockedField ??= ttcType.GetField("isLocked", anyInst);
+            _ttcCurrentCardProp ??= ttcType.GetProperty("CurrentCard", anyInst);
+            _ttcCurrentTooltipDataProp ??= ttcType.GetProperty("CurrentTooltipData", anyInst);
+            _ttcCanvasHiderProp ??= ttcType.GetProperty("CanvasHiderComponent", anyInst);
+            _ttcIsLegendTrayOnlyProp ??= ttcType.GetProperty("IsLegendTrayOnlyMode", anyInst);
+            _ttcClearCurrentCardMethod ??= ttcType.GetMethod("ClearCurrentCard", anyInst, null, Type.EmptyTypes, null);
+        }
+        if (_nscIsCompletedProp == null)
+        {
+            var nscType = typeof(NodeSequenceComponent);
+            _nscIsCompletedProp = nscType.GetProperty("IsCompleted", anyInst);
+            _nscIsCompletedBackingField = nscType.GetField("<IsCompleted>k__BackingField", anyInst);
+            _nscIsActivatedBackingField = nscType.GetField("<IsActivated>k__BackingField", anyInst);
+        }
+        if (_tweenIsActiveMethod == null)
+        {
+            var tweenExtType = GameInspector.FindTypeSafe("DG.Tweening.TweenExtensions", "TweenExtensions");
+            var tweenType = GameInspector.FindTypeSafe("DG.Tweening.Tween", "Tween");
+            if (tweenExtType != null && tweenType != null)
+            {
+                _tweenIsActiveMethod = tweenExtType.GetMethod("IsActive", BindingFlags.Public | BindingFlags.Static, null, new[] { tweenType }, null);
+            }
+        }
+        _ccShowTooltipsMethod ??= typeof(CardController).GetMethod("ShowTooltips", anyInst, null, Type.EmptyTypes, null);
+    }
+
+    private static bool IsDotweenActiveSafe(object tweenObj)
+    {
+        if (tweenObj == null) return false;
+        try
+        {
+            if (_tweenIsActiveMethod != null && _tweenIsActiveMethod.Invoke(null, new[] { tweenObj }) is bool a)
+                return a;
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsComponentInAssetPoolSafe(Component comp)
+    {
+        if (!IsUnityAlive(comp)) return false;
+        try
+        {
+            var poolable = comp.GetComponent<Poolable>() ?? comp.GetComponentInParent<Poolable>(includeInactive: true);
+            return poolable != null && poolable.InPool;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsTooltipControllerCanvasVisible(object ttc, bool fallbackIfUnknown = true)
+    {
+        if (!IsUnityAlive(ttc)) return false;
+        try
+        {
+            EnsureTooltipReconcileHandles(null, ttc);
+            var hider = _ttcCanvasHiderProp?.GetValue(ttc);
+            if (!IsUnityAlive(hider)) return false;
+            _canvasHiderIsVisibleMethod ??= hider.GetType().GetMethod("IsVisible", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (_canvasHiderIsVisibleMethod != null && _canvasHiderIsVisibleMethod.Invoke(hider, null) is bool v)
+                return v;
+        }
+        catch { }
+        return fallbackIfUnknown;
+    }
+
+    /// <summary>
+    /// 替代原版有类型比较缺陷的 <c>TooltipParentComponent.IsCardTooltipDisplayed(CardTooltipController)</c>
+    /// （原版将 CardTooltipController 与 NodeSequenceComponent 做引用相等比较恒返 false）。
+    /// </summary>
+    internal static bool IsTooltipControllerVisuallyDisplayed(TheBazaar.UI.Tooltips.TooltipParentComponent tp, TheBazaar.UI.Tooltips.CardTooltipController tipCtrl)
+    {
+        if (!IsUnityAlive(tp) || !IsUnityAlive(tipCtrl)) return false;
+        if (!tp.IsPrimaryTooltipDisplayed) return false;
+        if (IsComponentInAssetPoolSafe(tipCtrl)) return false;
+        return IsTooltipControllerCanvasVisible(tipCtrl, fallbackIfUnknown: true);
+    }
+
+    internal static void NotifyShowTooltipsAttempt()
+    {
+        _lastTooltipShowAttemptSec = Time.unscaledTime;
+    }
+
+    /// <summary>
+    /// BUG-UL5U：渲染活跃卡牌详情或拦截滞后 OnFadeOutComplete 时，复位节点 IsCompleted 残留并恢复 CanvasHider / RootCanvas 可见性。
+    /// </summary>
+    internal static void EnsureCardTooltipNodeNotCompletedOnShow(object ttc)
+    {
+        if (!IsUnityAlive(ttc)) return;
+        try
+        {
+            EnsureTooltipReconcileHandles(null, ttc);
+            var comp = _ttcNodeSeqCompField?.GetValue(ttc) as NodeSequenceComponent;
+            if (IsUnityAlive(comp))
+            {
+                bool completed = (_nscIsCompletedProp?.GetValue(comp) is bool c && c)
+                    || (_nscIsCompletedBackingField?.GetValue(comp) is bool cb && cb);
+                if (completed)
+                {
+                    _nscIsCompletedBackingField?.SetValue(comp, false);
+                    _nscIsActivatedBackingField?.SetValue(comp, true);
+                    RecordFlightEvent("TOOLTIP_NODE_UNCOMPLETED", "reset_completed_on_active_render");
+                }
+            }
+            var hider = _ttcCanvasHiderProp?.GetValue(ttc);
+            if (IsUnityAlive(hider))
+            {
+                _canvasHiderIsVisibleMethod ??= hider.GetType().GetMethod("IsVisible", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                _canvasHiderSetVisibilityMethod ??= hider.GetType().GetMethod("SetVisibility", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(bool) }, null);
+                bool vis = _canvasHiderIsVisibleMethod?.Invoke(hider, null) is bool v && v;
+                if (!vis)
+                {
+                    _canvasHiderSetVisibilityMethod?.Invoke(hider, new object[] { true });
+                }
+            }
+            if (_ttcRootCanvasField?.GetValue(ttc) is UnityEngine.Behaviour rootCanvas && IsUnityAlive(rootCanvas) && !rootCanvas.enabled)
+            {
+                rootCanvas.enabled = true;
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// BUG-UL5U：在 <c>CardTooltipController.OnFadeOutComplete</c> Prefix 中拦截滞后旧淡出回调，
+    /// 严格按 <see cref="ClientLifecycleDecisionMath.ShouldBlockStalePrimaryTooltipFadeOutComplete"/> 仅在
+    /// <c>tp._cardTooltipController == ttc</c> 且确实已被新卡接管时才拦截，绝不误伤正常关闭、HideCanvas、OnNodeSequenceCompleted 或 SecondaryCardTooltipController。
+    /// </summary>
+    internal static bool OnPrimaryTooltipFadeOutPreCheck(object ttc)
+    {
+        if (!IsUnityAlive(ttc)) return true;
+        try
+        {
+            var tp = Data.TooltipParentComponent;
+            if (!IsUnityAlive(tp)) return true;
+            EnsureTooltipReconcileHandles(tp, ttc);
+            var cachedPrimary = _tpCardTooltipControllerField?.GetValue(tp);
+            bool isSamePrimary = ReferenceEquals(cachedPrimary, ttc);
+            if (!isSamePrimary) return true;
+
+            bool hasCard = _ttcCurrentCardProp?.GetValue(ttc) != null;
+            bool fadeInActive = IsDotweenActiveSafe(_ttcFadeInSeqField?.GetValue(ttc));
+            bool hasData = _ttcCurrentTooltipDataProp?.GetValue(ttc) != null;
+            var model = _tpCardTooltipDataModelField?.GetValue(tp) as NodeSequenceDataModel;
+            var seqProc = Data.SequenceProcessor;
+            bool nodeActive = seqProc != null && model != null && seqProc.IsNodeActive(model);
+            var comp = (_ttcNodeSeqCompField?.GetValue(ttc) as NodeSequenceComponent) ?? model?.SpawnedNodeSequenceComponent;
+            bool compCompleted = IsUnityAlive(comp) && ((_nscIsCompletedProp?.GetValue(comp) is bool c && c)
+                || (_nscIsCompletedBackingField?.GetValue(comp) is bool cb && cb));
+
+            if (ClientLifecycleDecisionMath.ShouldBlockStalePrimaryTooltipFadeOutComplete(
+                isSamePrimaryController: true,
+                hasCurrentCard: hasCard,
+                isFadeInActive: fadeInActive,
+                hasCurrentTooltipData: hasData,
+                isNodeActiveInProcessor: nodeActive,
+                isNodeCompleted: compCompleted))
+            {
+                EnsureCardTooltipNodeNotCompletedOnShow(ttc);
+                RecordFlightEvent("TOOLTIP_STALE_FADEOUT_BLOCKED", hasCard ? "active_card" : (fadeInActive ? "fadein_active" : "active_data"));
+                BazaarLauncherPlugin.Log?.LogWarning("[BUG-UL5U][TooltipSync] 拦截滞后 OnFadeOutComplete 覆盖正在展示的活跃主 CardTooltipController");
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    /// <summary>
+    /// BUG-UL5U：正常淡出结束后，清理 <c>TooltipParentComponent._cardTooltipController</c> 指向已完结对象的陈旧缓存。
+    /// </summary>
+    internal static void OnPrimaryTooltipFadeOutCompleted(object ttc)
+    {
+        if (!IsUnityAlive(ttc)) return;
+        try
+        {
+            var tp = Data.TooltipParentComponent;
+            if (!IsUnityAlive(tp)) return;
+            EnsureTooltipReconcileHandles(tp, ttc);
+            var cached = _tpCardTooltipControllerField?.GetValue(tp);
+            if (ReferenceEquals(cached, ttc) && _ttcCurrentTooltipDataProp?.GetValue(ttc) == null)
+            {
+                _tpCardTooltipControllerField?.SetValue(tp, null);
+                _ttcHasShownField?.SetValue(ttc, false);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// BUG-UL5U 根因 A 防线：展示前同步驱逐已完结（IsCompleted==true）或已入池的 <c>_cardTooltipDataModel</c> 与脱管缓存，
+    /// 确保 <c>ShowCardTooltipController</c> 走干净的新建路径而不被下一帧 <c>SequenceProcessor.TryPool</c> 抢隐藏。
+    /// </summary>
+    internal static void ReconcileTooltipNodeSequenceBeforeShow()
+    {
+        try
+        {
+            var tp = Data.TooltipParentComponent;
+            if (!IsUnityAlive(tp)) return;
+            EnsureTooltipReconcileHandles(tp, null);
+            var model = _tpCardTooltipDataModelField?.GetValue(tp) as NodeSequenceDataModel;
+            var cachedTtc = _tpCardTooltipControllerField?.GetValue(tp) as Component;
+            if (cachedTtc != null) EnsureTooltipReconcileHandles(tp, cachedTtc);
+
+            var seqProc = Data.SequenceProcessor;
+            bool nodeActive = seqProc != null && model != null && seqProc.IsNodeActive(model);
+            var spawnedComp = model?.SpawnedNodeSequenceComponent;
+            bool hasSpawned = IsUnityAlive(spawnedComp);
+            bool compCompleted = hasSpawned && ((_nscIsCompletedProp?.GetValue(spawnedComp) is bool c && c)
+                || (_nscIsCompletedBackingField?.GetValue(spawnedComp) is bool cb && cb));
+            bool inPool = (hasSpawned && IsComponentInAssetPoolSafe(spawnedComp))
+                || (IsUnityAlive(cachedTtc) && IsComponentInAssetPoolSafe(cachedTtc));
+            bool isLocked = IsUnityAlive(cachedTtc) && _ttcIsLockedField?.GetValue(cachedTtc) is bool lk && lk;
+            bool pastGrace = (Time.unscaledTime - _lastTooltipShowAttemptSec) >= 0.65;
+
+            var action = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
+                isBeforeShowEntry: true,
+                isCardToCardTransitionActive: tp.IsCardToCardTransitionActive,
+                isLocked: isLocked,
+                isLegendTrayOnlyMode: false,
+                isFadeOutActive: false,
+                isFadeInActive: false,
+                hasCurrentCardOrData: IsUnityAlive(cachedTtc),
+                isNodeActiveInProcessor: nodeActive,
+                hasSpawnedNodeComponent: hasSpawned,
+                isNodeCompleted: compCompleted,
+                isControllerInPool: inPool,
+                pastShowGraceWindow: pastGrace,
+                isCanvasHiderVisible: true,
+                isRootCanvasEnabled: true,
+                canvasGroupAlpha: 1f,
+                isMobilePlatformMode: false,
+                mobileScrollRectWidth: 0f,
+                mobileScrollRectAnchoredX: 0f);
+
+            if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.EvictCompletedOrPooledBeforeShow && model != null)
+            {
+                _tpCardTooltipControllerField?.SetValue(tp, null);
+                if (IsUnityAlive(cachedTtc)) _ttcHasShownField?.SetValue(cachedTtc, false);
+                if (hasSpawned && spawnedComp is INodeSequence nodeSeq)
+                {
+                    try { nodeSeq.ReturnToPool(); } catch { }
+                }
+                try { model.ResetRuntimeData(); } catch { }
+                try { seqProc?.RemoveNodeSequenceDataModel(model); } catch { }
+                RecordFlightEvent("TOOLTIP_PRE_SHOW_EVICT_COMPLETED", compCompleted ? "completed" : "in_pool");
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[BUG-UL5U][TooltipSync] 展示前驱逐已完结/入池 _cardTooltipDataModel (completed={compCompleted}, inPool={inPool})");
+            }
+            else if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow && IsUnityAlive(cachedTtc))
+            {
+                _tpCardTooltipControllerField?.SetValue(tp, null);
+                try { _ttcClearCurrentCardMethod?.Invoke(cachedTtc, null); } catch { }
+                _ttcHasShownField?.SetValue(cachedTtc, false);
+                RecordFlightEvent("TOOLTIP_PRE_SHOW_CLEAR_GHOST", inPool ? "cached_in_pool" : (!nodeActive ? "node_inactive" : "no_spawned_comp"));
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[BUG-UL5U][TooltipSync] 清理脱管/入池残留 _cardTooltipController (nodeActive={nodeActive}, inPool={inPool}, spawned={hasSpawned})");
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// BUG-UL5U 运行期四不变量视觉自愈（由 BoardManager 节流调用，严守 L3-1/L3-2 冷却）。
+    /// </summary>
+    internal static void EnsureLivePrimaryTooltipActuallyVisible()
+    {
+        try
+        {
+            double now = Time.unscaledTime;
+            if ((now - _lastTooltipVisHealSec) < 0.5) return;
+            var rs = Data.CurrentState?.StateName;
+            if (rs is ERunState.Combat or ERunState.PVPCombat) return;
+            string appStateName = GameInspector.GetAppStateName() ?? string.Empty;
+            if (appStateName is "CombatState" or "PVPCombatState" or "ReplayState") return;
+            if (CardController.IsAnyCardDragging) return;
+
+            var tp = Data.TooltipParentComponent;
+            if (!IsUnityAlive(tp)) return;
+            EnsureTooltipReconcileHandles(tp, null);
+            var ttc = _tpCardTooltipControllerField?.GetValue(tp) as Component;
+            if (!IsUnityAlive(ttc)) return;
+            EnsureTooltipReconcileHandles(tp, ttc);
+
+            var curCard = _ttcCurrentCardProp?.GetValue(ttc) as BazaarGameClient.Domain.Models.Cards.Card;
+            var curData = _ttcCurrentTooltipDataProp?.GetValue(ttc);
+            bool hasData = curCard != null || curData != null;
+            if (!hasData) return;
+
+            var model = _tpCardTooltipDataModelField?.GetValue(tp) as NodeSequenceDataModel;
+            var seqProc = Data.SequenceProcessor;
+            bool nodeActive = seqProc != null && model != null && seqProc.IsNodeActive(model);
+            var spawnedComp = model?.SpawnedNodeSequenceComponent;
+            bool hasSpawned = IsUnityAlive(spawnedComp);
+            bool compCompleted = hasSpawned && ((_nscIsCompletedProp?.GetValue(spawnedComp) is bool c && c)
+                || (_nscIsCompletedBackingField?.GetValue(spawnedComp) is bool cb && cb));
+            bool inPool = IsComponentInAssetPoolSafe(ttc);
+            bool isLocked = _ttcIsLockedField?.GetValue(ttc) is bool lk && lk;
+            bool isLegendOnly = _ttcIsLegendTrayOnlyProp?.GetValue(ttc) is bool lo && lo;
+            bool fadeOutActive = IsDotweenActiveSafe(_ttcFadeOutSeqField?.GetValue(ttc));
+            bool fadeInActive = IsDotweenActiveSafe(_ttcFadeInSeqField?.GetValue(ttc));
+            bool pastGrace = (now - _lastTooltipShowAttemptSec) >= 0.65;
+            bool canvasVisible = IsTooltipControllerCanvasVisible(ttc, fallbackIfUnknown: true);
+            bool rootCanvasEnabled = _ttcRootCanvasField?.GetValue(ttc) is not UnityEngine.Behaviour rc || !IsUnityAlive(rc) || rc.enabled;
+            float alpha = _ttcCanvasGroupField?.GetValue(ttc) is CanvasGroup cg && IsUnityAlive(cg) ? cg.alpha : 1f;
+            bool isMobileMode = tp.GetCurrentPlatformMode() == TheBazaar.UI.Tooltips.TooltipParentComponent.TooltipPlatformMode.Mobile;
+            float scrollW = 0f;
+            float scrollX = 0f;
+            RectTransform scrollRt = null;
+            if (isMobileMode && _ttcMobileScrollRectField?.GetValue(ttc) is Component sr && IsUnityAlive(sr) && sr.transform is RectTransform rt)
+            {
+                scrollRt = rt;
+                scrollW = rt.rect.width;
+                scrollX = rt.anchoredPosition.x;
+            }
+
+            var action = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
+                isBeforeShowEntry: false,
+                isCardToCardTransitionActive: tp.IsCardToCardTransitionActive,
+                isLocked: isLocked,
+                isLegendTrayOnlyMode: isLegendOnly,
+                isFadeOutActive: fadeOutActive,
+                isFadeInActive: fadeInActive,
+                hasCurrentCardOrData: hasData,
+                isNodeActiveInProcessor: nodeActive,
+                hasSpawnedNodeComponent: hasSpawned,
+                isNodeCompleted: compCompleted,
+                isControllerInPool: inPool,
+                pastShowGraceWindow: pastGrace,
+                isCanvasHiderVisible: canvasVisible,
+                isRootCanvasEnabled: rootCanvasEnabled,
+                canvasGroupAlpha: alpha,
+                isMobilePlatformMode: isMobileMode,
+                mobileScrollRectWidth: scrollW,
+                mobileScrollRectAnchoredX: scrollX);
+
+            if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None) return;
+
+            _lastTooltipVisHealSec = now;
+            if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow)
+            {
+                _tpCardTooltipControllerField?.SetValue(tp, null);
+                _ttcHasShownField?.SetValue(ttc, false);
+                if (model != null && nodeActive && (compCompleted || inPool))
+                {
+                    if (hasSpawned && spawnedComp is INodeSequence nodeSeq) { try { nodeSeq.ReturnToPool(); } catch { } }
+                    try { model.ResetRuntimeData(); } catch { }
+                    try { seqProc?.RemoveNodeSequenceDataModel(model); } catch { }
+                }
+                bool reshown = false;
+                if (curCard != null && Data.CardAndSkillLookup != null && _ccShowTooltipsMethod != null)
+                {
+                    var ownerCtrl = Data.CardAndSkillLookup.GetCardController(curCard);
+                    if (IsUnityAlive(ownerCtrl))
+                    {
+                        EnsureHandles();
+                        int cState = _ccCardStateField?.GetValue(ownerCtrl) is int st ? st : 0;
+                        bool sameCooling = _lastTooltipReshowCtrlRef != null
+                            && _lastTooltipReshowCtrlRef.TryGetTarget(out var prevCtrl)
+                            && ReferenceEquals(prevCtrl, ownerCtrl)
+                            && (now - _lastTooltipReshowSec) < 1.5;
+                        if ((cState == 1 || ownerCtrl.IsCursorOverCard) && !sameCooling)
+                        {
+                            _lastTooltipReshowSec = now;
+                            _lastTooltipReshowCtrlRef = new WeakReference<CardController>(ownerCtrl);
+                            _lastTooltipShowAttemptSec = now;
+                            _ccShowTooltipsMethod.Invoke(ownerCtrl, null);
+                            reshown = true;
+                        }
+                    }
+                }
+                RecordFlightEvent("TOOLTIP_VISIBILITY_SELF_HEAL", reshown ? "ghost_pooled_reshow" : "ghost_pooled_cleared");
+                BazaarLauncherPlugin.Log?.LogWarning($"[BUG-UL5U][TooltipVisHeal] 检测到池化/脱管主详情幽灵 (reshown={reshown})，已自愈清理");
+            }
+            else if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.RestoreHiddenCanvasOrAlpha)
+            {
+                EnsureCardTooltipNodeNotCompletedOnShow(ttc);
+                if (_ttcCanvasGroupField?.GetValue(ttc) is CanvasGroup cgFix && IsUnityAlive(cgFix) && cgFix.alpha < 0.9f)
+                {
+                    cgFix.alpha = 1f;
+                    _ttcHasShownField?.SetValue(ttc, true);
+                }
+                RecordFlightEvent("TOOLTIP_VISIBILITY_SELF_HEAL", "restore_canvas_or_alpha");
+                BazaarLauncherPlugin.Log?.LogWarning("[BUG-UL5U][TooltipVisHeal] 检测到活跃主详情面板画布关闭或透明度卡零，已恢复显示");
+            }
+            else if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect && scrollRt != null)
+            {
+                var pos = scrollRt.anchoredPosition;
+                pos.x = -scrollW;
+                scrollRt.anchoredPosition = pos;
+                RecordFlightEvent("TOOLTIP_VISIBILITY_SELF_HEAL", "mobile_scrollrect_offscreen");
+                BazaarLauncherPlugin.Log?.LogWarning("[BUG-UL5U][TooltipVisHeal] 检测到移动端详情容器停在屏外右侧，已归位显示");
+            }
+        }
+        catch { }
+    }
+
     internal static void ReconcileCardPreviewStateBeforeTwoStepTap(CardController ctrl)
     {
         if (!IsUnityAlive(ctrl)) return;
@@ -534,6 +978,7 @@ internal static class ClientLifecycleTruth
         // 实机已验证二段点击时 IsAlreadyBeingDisplayed() 可能返回 false，强行归零会导致 0->1->0->1 死循环无法进入 ProceedClick！
         // _cardState 复位交由原生 CheckForDeselect 与 OnDisable 负责。
         ReleaseStuckCardTooltipsBlockIfSafe();
+        ReconcileTooltipNodeSequenceBeforeShow();
 
         // 对称自愈 CardController.IsAnyCardDragging 静态粘滞（无活体拖拽卡时误锁 ShowTooltips）
         try

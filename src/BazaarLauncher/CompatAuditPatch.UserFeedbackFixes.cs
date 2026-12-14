@@ -3143,9 +3143,11 @@ internal static partial class CompatAuditPatch
     }
 
     /// <summary>
-    /// 问题 7+：商店二合一融合仅发 [CardFused, CardDisposed]，一旦 BoardManager.OnCardFusedHandler 命中早退分支，
-    /// 源卡未进入 cardsForFuse 而在紧随其后的 ProcessCardDisposedEvents 被送入 CardsPendingRemoval 却永不触发清理。
-    /// 此处检测未进入 cardsForFuse 的早退场景，延后在主线程补调 TryProcessCardsPendingRemoval 清除 3D 源卡残影并刷新目标卡。
+    /// 问题 7+ 与 BUG-YEWW 统一收口：
+    /// 1) 无论正常融合还是早退分支，均立即通过 ClientVfxAudioHygiene.SanitizeFusionTransitionVisuals 复位源卡/目标卡
+    ///    _isInUpgradePreview、全品阶熄灭旧阶 FusionCardGlare 与联动 Hint 绿框、并调用 BoardManager.ClearCardHighlights()；
+    /// 2) 正常异步融合路径在动画收尾后补调一次 SanitizeFusionTransitionVisuals + RefreshFusion()，杜绝新阶卡残留旧阶箭标；
+    /// 3) 早退路径保留既有 CardsPendingRemoval 3D 源卡残影清扫并补跑 RefreshFusion()。
     /// </summary>
     private static void BoardManagerOnCardFusedEarlyReturnPostfix(object __instance, GameSimEventCardFused data)
     {
@@ -3162,12 +3164,29 @@ internal static partial class CompatAuditPatch
                 ? InstanceId.TryParse(data.FusedInstanceId)
                 : default;
 
-            // 正常异步融合路径会在首个 await 前同步执行 cardsForFuse.Add(selectedCard)；若已在队列中则放行原生动画收尾
-            if (IsCardInBoardCardsForFuse(__instance, selectedId))
-                return;
+            var bmTyped = __instance as BoardManager;
+            var selectedCtrl = ResolveCardControllerByInstanceIdForFusion(selectedId);
+            var fusedCtrl = ResolveCardControllerByInstanceIdForFusion(fusedId);
+            ClientVfxAudioHygiene.SanitizeFusionTransitionVisuals(bmTyped, selectedCtrl, fusedCtrl);
 
-            // 使用局级 epoch 而非单次自增，避免连续两次商店融合互相取消前一次的早退残影清理
+            // 使用局级 epoch 而非单次自增，避免连续两次商店融合互相取消前一次的收尾清理
             int epoch = Volatile.Read(ref _fusedEarlyReturnSweepSeq);
+
+            // 正常异步融合路径会在首个 await 前同步执行 cardsForFuse.Add(selectedCard)；待原生融合动画结束后再补一次收尾熄灭与 RefreshFusion
+            if (IsCardInBoardCardsForFuse(__instance, selectedId))
+            {
+                if (bmTyped != null)
+                {
+                    _ = ObserveNormalFusionCompletionAndRefreshAsync(epoch, bmTyped, selectedId, fusedId);
+                }
+                return;
+            }
+
+            if (bmTyped != null)
+            {
+                InvokeBoardRefreshFusionSafe(bmTyped);
+            }
+
             var capturedBm = __instance;
             MainThreadDispatcher.Enqueue(() => CleanupStrandedFusedCardPendingRemovalOnMain(epoch, capturedBm, selectedId, fusedId, "NextFrame"));
             foreach (int delayMs in new[] { 120, 450 })
@@ -3183,6 +3202,107 @@ internal static partial class CompatAuditPatch
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.BoardManagerOnCardFusedEarlyReturnPostfix: " + ex.Message);
         }
+    }
+
+    private static CardController ResolveCardControllerByInstanceIdForFusion(InstanceId targetId)
+    {
+        if (EqualityComparer<InstanceId>.Default.Equals(targetId, default))
+            return null;
+        try
+        {
+            var lookup = TheBazaar.Data.CardAndSkillLookup;
+            if (lookup == null) return null;
+
+            var entities = TheBazaar.Data.Entities;
+            if (entities != null && entities.TryGetValue(targetId, out var card) && card != null)
+            {
+                var cc = lookup.GetCardController(card);
+                if (IsUnityObjectAlive(cc)) return cc;
+            }
+
+            var dict = lookup.CardControllerDictionary;
+            if (dict != null && dict.Count > 0)
+            {
+                foreach (var kv in dict)
+                {
+                    if (kv.Key != null
+                        && EqualityComparer<InstanceId>.Default.Equals(kv.Key.InstanceId, targetId)
+                        && IsUnityObjectAlive(kv.Value))
+                    {
+                        return kv.Value;
+                    }
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static void InvokeBoardRefreshFusionSafe(BoardManager bm)
+    {
+        if (!IsUnityObjectAlive(bm)) return;
+        try
+        {
+            if (IsBoardRemovingCardsSafe(bm) || IsAnyCardDraggingSafe())
+                return;
+            _uafBmRefreshFusionMethod ??= typeof(BoardManager).GetMethod(
+                "RefreshFusion",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                Type.EmptyTypes,
+                null);
+            _uafBmRefreshFusionMethod?.Invoke(bm, null);
+        }
+        catch { }
+    }
+
+    private static async Task ObserveNormalFusionCompletionAndRefreshAsync(
+        int expectedEpoch,
+        BoardManager bm,
+        InstanceId selectedId,
+        InstanceId fusedId)
+    {
+        try
+        {
+            const int maxPolls = 45; // 45 * 80ms = 3.6s，覆盖完整融合+缩格动画
+            for (int i = 0; i < maxPolls; i++)
+            {
+                await Task.Delay(80).ConfigureAwait(false);
+                if (Volatile.Read(ref _fusedEarlyReturnSweepSeq) != expectedEpoch)
+                    return;
+
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    try
+                    {
+                        if (Volatile.Read(ref _fusedEarlyReturnSweepSeq) != expectedEpoch || !IsUnityObjectAlive(bm))
+                        {
+                            tcs.TrySetResult(true);
+                            return;
+                        }
+                        bool stillAnimating = bm.IsPlayingUpgradeOrFuseAnimation || IsCardInBoardCardsForFuse(bm, selectedId);
+                        if (!stillAnimating)
+                        {
+                            var postFusedCtrl = ResolveCardControllerByInstanceIdForFusion(fusedId);
+                            ClientVfxAudioHygiene.SanitizeFusionTransitionVisuals(bm, null, postFusedCtrl);
+                            InvokeBoardRefreshFusionSafe(bm);
+                            tcs.TrySetResult(true);
+                            return;
+                        }
+                        tcs.TrySetResult(false);
+                    }
+                    catch
+                    {
+                        tcs.TrySetResult(true);
+                    }
+                });
+
+                if (await tcs.Task.ConfigureAwait(false))
+                    return;
+            }
+        }
+        catch { }
     }
 
     private static bool IsCardInBoardCardsForFuse(object bm, InstanceId targetId)
@@ -3321,6 +3441,14 @@ internal static partial class CompatAuditPatch
                         }
                     }
                 }
+            }
+
+            // BUG-YEWW：早退清理收尾同步复核目标卡残留融合箭标与联动绿框并刷新盘面融合状态
+            if (bm is BoardManager bmTypedPost)
+            {
+                var postFusedCtrl = ResolveCardControllerByInstanceIdForFusion(fusedId);
+                ClientVfxAudioHygiene.SanitizeFusionTransitionVisuals(bmTypedPost, null, postFusedCtrl);
+                InvokeBoardRefreshFusionSafe(bmTypedPost);
             }
         }
         catch (Exception ex)

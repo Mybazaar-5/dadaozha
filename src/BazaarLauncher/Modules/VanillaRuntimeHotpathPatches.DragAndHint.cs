@@ -362,6 +362,8 @@ public static partial class VanillaRuntimeHotpathPatches
                 }
             }
         }
+        // BUG-YEWW：兜底停播未登记在 _hintHighlights 中的残留联动绿框粒子（防对象池脏复用或移除先于清高亮漏停）
+        BazaarLauncher.Core.ClientVfxAudioHygiene.StopAllResidualCardHintVfxOnBoard();
     }
 
     private static void ItemOnDisablePostfix(ItemController __instance)
@@ -1493,11 +1495,21 @@ public static partial class VanillaRuntimeHotpathPatches
             bool hasNonRandomUpgrade = hintTriggeringCard.HasNonRandomNonSelfTActionCardUpgrade();
             ETier? upgradeAllTier = hintTriggeringCard.HasUpgradeAllInPlayerHandTActionCardUpgrade();
 
+            // BUG-YEWW 纵深防线：无主商店货架卡（Owner == null）、非存活卡、自指卡以及非手牌/背包物品严禁点亮联动绿框
+            static bool IsEligibleHighlightTarget(Card c, Card triggeringCard)
+            {
+                if (c == null || ReferenceEquals(c, triggeringCard)) return false;
+                if (c.Owner == null || c.State != ECardState.Alive) return false;
+                if (c.Type == ECardType.Item && c.Section != EInventorySection.Hand && c.Section != EInventorySection.Stash)
+                    return false;
+                return true;
+            }
+
             s_highlightIncomingIds.Clear();
             for (int i = 0; i < hints.Count; i++)
             {
                 Card c = hints[i].Card;
-                if (c != null)
+                if (IsEligibleHighlightTarget(c, hintTriggeringCard))
                 {
                     s_highlightIncomingIds.Add(c.InstanceId);
                 }
@@ -1535,7 +1547,7 @@ public static partial class VanillaRuntimeHotpathPatches
             {
                 Hint hint = hints[i];
                 Card c = hint.Card;
-                if (c == null || highlights.ContainsKey(c.InstanceId))
+                if (!IsEligibleHighlightTarget(c, hintTriggeringCard) || highlights.ContainsKey(c.InstanceId))
                 {
                     continue;
                 }

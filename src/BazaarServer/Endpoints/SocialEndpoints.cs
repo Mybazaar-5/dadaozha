@@ -254,7 +254,7 @@ public static class SocialEndpoints
         var raw = typeof(SocialEndpoints).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(SocialEndpoints).Assembly.GetName().Version?.ToString(3)
-            ?? "17.1";
+            ?? "17.2";
         int plusIdx = raw.IndexOf('+');
         return plusIdx > 0 ? raw[..plusIdx] : raw;
     }

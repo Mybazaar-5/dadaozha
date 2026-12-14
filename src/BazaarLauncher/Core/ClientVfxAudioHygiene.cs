@@ -31,14 +31,28 @@ internal static class ClientVfxAudioHygiene
     private static FieldInfo _cardVfxUpgradeGroupField;
     private static FieldInfo _cardVfxVfxRootField;
     private static FieldInfo _cardVfxAltVfxRootField;
+    private static FieldInfo _cardVfxCardCtrlField;
+    private static FieldInfo _cardVfxHintEffectField;
+    private static FieldInfo _cardVfxHintPrereqField;
+    private static FieldInfo _cardVfxHintTriggerField;
+    private static FieldInfo _cardVfxHighlightGoField;
     private static MethodInfo _cardVfxStopAllMethod;
+    private static MethodInfo _cardVfxStopCardVfx2Method;
+    private static MethodInfo _cardVfxPlayVfx2Method;
     private static MethodInfo _cardVfxStopVfxMethod;
     private static MethodInfo _cardVfxDelayAndPoolMethod;
     private static PropertyInfo _vfxGroupNameFieldProp;
     private static FieldInfo _vfxGroupNameField;
     private static FieldInfo _tieredGroupAssetsField;
     private static PropertyInfo _vfxAssetIdProp;
+    private static FieldInfo _tieredAssetTierField;
+    private static FieldInfo _itemVfxFusionGroupField;
     private static MethodInfo _itemVfxDisableAllMethod;
+    private static FieldInfo _cardCtrlIsInUpgradePreviewField;
+    private static Type _tooltipParentType;
+    private static MethodInfo _tooltipParentHideCardMethod;
+    private static int _staleFusionGlareBlockedCount;
+    private static int _allTierStopCardVfxFixedCount;
     private static FieldInfo _vfxMgrEmittersField;
     private static FieldInfo _vfxMgrDirectorsField;
     private static MethodInfo _vfxMgrClearEmittersMethod;
@@ -153,7 +167,14 @@ internal static class ClientVfxAudioHygiene
                 _cardVfxUpgradeGroupField = _cardVfxType.GetField("UpgradeVFXAssets", anyInst);
                 _cardVfxVfxRootField = _cardVfxType.GetField("VFXRoot", anyInst);
                 _cardVfxAltVfxRootField = _cardVfxType.GetField("AlternateVFXRoot", anyInst);
+                _cardVfxCardCtrlField = _cardVfxType.GetField("_cardController", anyInst);
+                _cardVfxHintEffectField = _cardVfxType.GetField("hintEffectVFX", anyInst);
+                _cardVfxHintPrereqField = _cardVfxType.GetField("hintPrereqVFX", anyInst);
+                _cardVfxHintTriggerField = _cardVfxType.GetField("hintTriggerVFX", anyInst);
+                _cardVfxHighlightGoField = _cardVfxType.GetField("HighlightVFX", anyInst);
                 _cardVfxStopAllMethod = _cardVfxType.GetMethod("StopAllVFXAssets", anyInst, null, Type.EmptyTypes, null);
+                _cardVfxStopCardVfx2Method = _cardVfxType.GetMethod("StopCardVFX", anyInst, null, new[] { typeof(string), typeof(bool) }, null);
+                _cardVfxPlayVfx2Method = _cardVfxType.GetMethod("PlayVFX", anyInst, null, new[] { typeof(ParticleSystem), typeof(string) }, null);
                 _cardVfxStopVfxMethod = _cardVfxType.GetMethod("StopVFX", anyInst, null, new[] { typeof(ParticleSystem) }, null);
                 _cardVfxDelayAndPoolMethod = _cardVfxType.GetMethod("DelayAndPoolVFX", anyInst, null, new[] { typeof(string), typeof(TimeSpan) }, null);
                 var tieredGroupType = _cardVfxUpgradeGroupField?.FieldType;
@@ -166,6 +187,7 @@ internal static class ClientVfxAudioHygiene
                     if (elemType != null)
                     {
                         _vfxAssetIdProp = elemType.GetProperty("ID", anyInst | BindingFlags.FlattenHierarchy);
+                        _tieredAssetTierField = elemType.GetField("Tier", anyInst | BindingFlags.FlattenHierarchy);
                     }
                 }
             }
@@ -175,8 +197,26 @@ internal static class ClientVfxAudioHygiene
             _itemVfxType = GameInspector.FindTypeSafe("TheBazaar.Game.Cards.ItemVFXController", "ItemVFXController");
             if (_itemVfxType != null)
             {
+                _itemVfxFusionGroupField = _itemVfxType.GetField("fusionVFXAssetGroup", anyInst);
                 _itemVfxDisableAllMethod = _itemVfxType.GetMethod("DisableAllVFX", anyInst, null, Type.EmptyTypes, null);
                 _itemVfxResetCooldownMethod = _itemVfxType.GetMethod("ResetCooldownVFX", anyInst, null, Type.EmptyTypes, null);
+            }
+        }
+        if (_cardCtrlIsInUpgradePreviewField == null)
+        {
+            _cardCtrlIsInUpgradePreviewField = typeof(CardController).GetField("_isInUpgradePreview", anyInst);
+        }
+        if (_tooltipParentType == null)
+        {
+            _tooltipParentType = GameInspector.FindTypeSafe("TheBazaar.UI.Tooltips.TooltipParentComponent", "TooltipParentComponent");
+            if (_tooltipParentType != null)
+            {
+                _tooltipParentHideCardMethod = _tooltipParentType.GetMethod(
+                    "HideCardTooltipController",
+                    anyInst | BindingFlags.DeclaredOnly,
+                    null,
+                    Type.EmptyTypes,
+                    null);
             }
         }
         if (_vfxMgrType == null)
@@ -306,7 +346,9 @@ internal static class ClientVfxAudioHygiene
             var timelineAssetType = GameInspector.FindTypeSafe("UnityEngine.Timeline.TimelineAsset");
             if (timelineAssetType != null)
             {
-                _timelineGetOutputTrackCountMethod = timelineAssetType.GetMethod("GetOutputTrackCount", anyInst, null, Type.EmptyTypes, null);
+                _timelineGetOutputTrackCountMethod = timelineAssetType
+                    .GetProperty("outputTrackCount", anyInst)
+                    ?.GetGetMethod(nonPublic: true);
                 _timelineGetOutputTrackMethod = timelineAssetType.GetMethod("GetOutputTrack", anyInst, null, new[] { typeof(int) }, null);
             }
         }
@@ -446,6 +488,35 @@ internal static class ClientVfxAudioHygiene
                 optional: true,
                 label: "Hygiene.B146.CardVFXController.DelayAndPoolVFX");
         }
+        // 2b. BUG-YEWW 根治：
+        //     - StopCardVFX(string, bool) Postfix：原版 StopTierVFX 仅查当前品阶（如升白银后只查 FusionCardGlare_Silver），
+        //       彻底漏停旧阶 FusionCardGlare_Bronze 导致蓝色向上升级箭头永久常驻；此处统一扫停同名分级组全部品阶实例；
+        //     - PlayVFX(ParticleSystem, string) Prefix：阻断已失去可融合资格后才异步加载完成的陈旧 FusionCardGlare 回播；
+        //     - TooltipParentComponent.HideCardTooltipController Postfix：非拖拽且无锁弹窗收起时同步清掉孤立的联动绿框。
+        if (_cardVfxStopCardVfx2Method != null)
+        {
+            patcher.TryPatchMethod(
+                _cardVfxStopCardVfx2Method,
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardVfxStopCardVfxAllTiersPostfix)),
+                optional: true,
+                label: "Hygiene.YEWW.CardVFXController.StopCardVFX");
+        }
+        if (_cardVfxPlayVfx2Method != null)
+        {
+            patcher.TryPatchMethod(
+                _cardVfxPlayVfx2Method,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardVfxPlayVfxStaleGlareGuardPrefix)),
+                optional: true,
+                label: "Hygiene.YEWW.CardVFXController.PlayVFX");
+        }
+        if (_tooltipParentHideCardMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _tooltipParentHideCardMethod,
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(TooltipParentHideCardTooltipClearHintsPostfix)),
+                optional: true,
+                label: "Hygiene.YEWW.TooltipParentComponent.HideCardTooltipController");
+        }
 
         // 3. 修复 VFXManager.ClearEmitters / ClearPlayableDirectors 将未清空粒子回池
         if (_vfxMgrClearEmittersMethod != null)
@@ -569,6 +640,30 @@ internal static class ClientVfxAudioHygiene
                 prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardControllerTwoStepTapPrefix)),
                 optional: true,
                 label: "Hygiene.B032.CardController.ResolveMobilePassThroughTap");
+        }
+        // BUG-UL5U：与 Android B032.CardController.ShowTooltips + Fusion.CardTooltipCtrl.OnFadeOutComplete 双端对称，
+        // 展示前驱逐已完结/入池 _cardTooltipDataModel，并拦截滞后 OnFadeOutComplete 覆盖活跃详情窗
+        var showTooltipsMethod = ccType.GetMethod("ShowTooltips", declaredInst, null, Type.EmptyTypes, null);
+        if (showTooltipsMethod != null)
+        {
+            patcher.TryPatchMethod(
+                showTooltipsMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardControllerShowTooltipsPrefix)),
+                optional: true,
+                label: "Hygiene.UL5U.CardController.ShowTooltips");
+        }
+        var ttcType = GameInspector.FindTypeSafe("TheBazaar.UI.Tooltips.CardTooltipController", "CardTooltipController");
+        var onFadeOutCompleteMethod = ttcType != null
+            ? AccessTools.Method(ttcType, "OnFadeOutComplete", Type.EmptyTypes)
+            : null;
+        if (onFadeOutCompleteMethod != null)
+        {
+            patcher.TryPatchMethod(
+                onFadeOutCompleteMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardTooltipOnFadeOutCompletePrefix)),
+                postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CardTooltipOnFadeOutCompletePostfix)),
+                optional: true,
+                label: "Hygiene.UL5U.CardTooltipController.OnFadeOutComplete");
         }
 
         // 6. #2651-B 根治 L2 深度无缝重进人物头像下方经验条因 Init/PlayerPortraitPlaced 竞态永久隐藏
@@ -708,6 +803,20 @@ internal static class ClientVfxAudioHygiene
     private static void CardControllerTwoStepTapPrefix(CardController __instance)
         => ClientLifecycleTruth.ReconcileCardPreviewStateBeforeTwoStepTap(__instance);
 
+    private static void CardControllerShowTooltipsPrefix(CardController __instance)
+    {
+        ClientLifecycleTruth.NotifyShowTooltipsAttempt();
+        ClientLifecycleTruth.ReconcileTooltipNodeSequenceBeforeShow();
+    }
+
+    [HarmonyPriority(Priority.High)]
+    private static bool CardTooltipOnFadeOutCompletePrefix(object __instance)
+        => ClientLifecycleTruth.OnPrimaryTooltipFadeOutPreCheck(__instance);
+
+    [HarmonyPriority(Priority.High)]
+    private static void CardTooltipOnFadeOutCompletePostfix(object __instance)
+        => ClientLifecycleTruth.OnPrimaryTooltipFadeOutCompleted(__instance);
+
     private static void ItemVfxOnDestroyShadowedBasePostfix(object __instance)
     {
         if (__instance == null) return;
@@ -729,9 +838,16 @@ internal static class ClientVfxAudioHygiene
         try
         {
             EnsureMetadataBound();
-            // 控制器归池复用：必须取消旧 _ctsPS 阻断旧异步粒子落位，并换入全新 CTS 确保复用后仍可正常加载特效
+            // 控制器归池复用：必须取消旧 _ctsPS 阻断旧异步粒子落位，并换入全新 CTS 确保复用后仍可正常加载特效；
+            // 同时停播内置 hintEffectVFX/hintPrereqVFX/hintTriggerVFX 与 HighlightVFX 并清 _isInUpgradePreview，
+            // 彻底根治 CardsPendingRemovalTriggerComponent 先 RemoveCardController 再 ClearCardHighlights 导致的归池卡带脏绿框/融合标复用（BUG-YEWW）。
             CancelAndReplaceOrDisposeCts(__instance, disposeOnly: false);
             ClearLoadingTasks(__instance);
+            StopCardHintAndHighlightVfx(__instance, onlyIfActive: false);
+            if (_cardVfxCardCtrlField?.GetValue(__instance) is CardController ownerCtrl && ownerCtrl != null)
+            {
+                ResetUpgradePreviewFlagSafe(ownerCtrl);
+            }
             StopAndDeactivateTieredVfxGroups(__instance, destroyGameObjects: false);
             StopAndClearLoadedParticles(__instance, destroyGameObjects: false);
             StopAndDeactivateCardVfxRoots(__instance, destroyGameObjects: false, onlyUpgradeOrTiered: false);
@@ -745,8 +861,284 @@ internal static class ClientVfxAudioHygiene
         try
         {
             EnsureMetadataBound();
+            StopCardHintAndHighlightVfx(__instance, onlyIfActive: false);
             StopAndDeactivateTieredVfxGroups(__instance, destroyGameObjects: false);
             StopAndDeactivateCardVfxRoots(__instance, destroyGameObjects: false, onlyUpgradeOrTiered: true);
+        }
+        catch { }
+    }
+
+    private static void CardVfxStopCardVfxAllTiersPostfix(object __instance, string vfxName)
+    {
+        if (__instance == null || string.IsNullOrEmpty(vfxName)) return;
+        try
+        {
+            EnsureMetadataBound();
+            StopAllTiersOfCardVfxGroup(__instance, vfxName);
+        }
+        catch { }
+    }
+
+    private static bool IsFusionGlareVfxName(string vfxName)
+    {
+        return string.Equals(vfxName, "FusionCardGlare", StringComparison.Ordinal)
+            || string.Equals(vfxName, "SkillFusionGlare", StringComparison.Ordinal);
+    }
+
+    private static bool CardVfxPlayVfxStaleGlareGuardPrefix(object __instance, ParticleSystem particle, string vfxName)
+    {
+        if (particle == null) return false;
+        if (__instance == null || !IsFusionGlareVfxName(vfxName))
+            return true;
+        try
+        {
+            EnsureMetadataBound();
+            var ownerCtrl = _cardVfxCardCtrlField?.GetValue(__instance) as CardController;
+            bool shouldBlock = ownerCtrl == null
+                || !ownerCtrl.isActiveAndEnabled
+                || ownerCtrl.CardData == null
+                || !ownerCtrl.CanFuse();
+            if (!shouldBlock)
+            {
+                var curState = AppState.CurrentState;
+                if (curState is CombatState or PVPCombatState or ReplayState)
+                {
+                    shouldBlock = true;
+                }
+            }
+            if (shouldBlock)
+            {
+                StopAndDeactivateParticleSystem(particle, destroyGameObjects: false);
+                Interlocked.Increment(ref _staleFusionGlareBlockedCount);
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static void TooltipParentHideCardTooltipClearHintsPostfix(object __instance)
+    {
+        try
+        {
+            if (CardController.IsAnyCardDragging || CardController.DraggedCard != null)
+                return;
+            if (__instance is TheBazaar.UI.Tooltips.TooltipParentComponent tp && tp != null)
+            {
+                if (tp.HasAnyLockedTooltipControllers() || tp.IsCardToCardTransitionActive)
+                    return;
+            }
+            Singleton<BoardManager>.Instance?.ClearCardHighlights();
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// BUG-YEWW 统一收口：安全停播原版 <c>CardVFXController</c> 预制体内建的 3 枚联动提示粒子
+    /// （<c>hintEffectVFX</c>/<c>hintPrereqVFX</c>/<c>hintTriggerVFX</c>）与 <c>HighlightVFX</c> 根节点（永不 Destroy 预制体内置节点）。
+    /// </summary>
+    internal static void StopCardHintAndHighlightVfx(object cardVfx, bool onlyIfActive = false)
+    {
+        if (cardVfx == null || (cardVfx is UnityEngine.Object cuo && cuo == null)) return;
+        try
+        {
+            EnsureMetadataBound();
+            void StopHintPs(FieldInfo field)
+            {
+                if (field?.GetValue(cardVfx) is not ParticleSystem ps || ps == null) return;
+                if (onlyIfActive && (ps.gameObject == null || (!ps.gameObject.activeSelf && !ps.isPlaying)))
+                    return;
+                StopAndDeactivateParticleSystem(ps, destroyGameObjects: false);
+            }
+            StopHintPs(_cardVfxHintEffectField);
+            StopHintPs(_cardVfxHintPrereqField);
+            StopHintPs(_cardVfxHintTriggerField);
+
+            if (_cardVfxHighlightGoField?.GetValue(cardVfx) is GameObject hlGo && hlGo != null && hlGo.activeSelf)
+            {
+                try { hlGo.SetActive(false); } catch { }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>BUG-YEWW：复位 <c>CardController._isInUpgradePreview</c>，防异常切态/融合/回池后 <c>CanFuse()</c> 永久粘滞为 true。</summary>
+    internal static void ResetUpgradePreviewFlagSafe(CardController ctrl)
+    {
+        if (ctrl == null) return;
+        try
+        {
+            EnsureMetadataBound();
+            if (_cardCtrlIsInUpgradePreviewField?.GetValue(ctrl) is bool inPrev && inPrev)
+            {
+                _cardCtrlIsInUpgradePreviewField.SetValue(ctrl, false);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// BUG-YEWW：遍历当前盘面全部活跃 <c>CardController</c>，兜底停掉未登记在 <c>_hintHighlights</c> 中的残留联动绿框粒子。
+    /// 供 <c>BoardManager.ClearCardHighlights</c> Postfix 与视觉重置复用（零堆分配）。
+    /// </summary>
+    internal static void StopAllResidualCardHintVfxOnBoard()
+    {
+        try
+        {
+            var dict = Data.CardAndSkillLookup?.CardControllerDictionary;
+            if (dict == null || dict.Count == 0) return;
+            foreach (CardController cc in dict.Values)
+            {
+                if (cc == null) continue;
+                var itemVfx = (cc as ItemController)?.CardVFXController;
+                var skillVfx = (cc as SkillController)?.VfxSkillController;
+                var baseVfx = cc.VFXController;
+                if (itemVfx != null)
+                {
+                    StopCardHintAndHighlightVfx(itemVfx, onlyIfActive: true);
+                }
+                if (skillVfx != null && !ReferenceEquals(skillVfx, itemVfx))
+                {
+                    StopCardHintAndHighlightVfx(skillVfx, onlyIfActive: true);
+                }
+                if (baseVfx != null && !ReferenceEquals(baseVfx, itemVfx) && !ReferenceEquals(baseVfx, skillVfx))
+                {
+                    StopCardHintAndHighlightVfx(baseVfx, onlyIfActive: true);
+                }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// BUG-YEWW：补齐原版 <c>CardVFXController.StopTierVFX</c> 仅按当前品阶查表的结构性盲区——
+    /// 按 <paramref name="vfxName"/> 扫停 <c>loadedParticleSys</c> 中同名与全品阶后缀（<c>vfxName_*</c>）及对应 <c>TieredCardVFXAssetGroup</c> 全阶实例。
+    /// </summary>
+    internal static void StopAllTiersOfCardVfxGroup(object cardVfx, string vfxName)
+    {
+        if (cardVfx == null || string.IsNullOrEmpty(vfxName)) return;
+        try
+        {
+            EnsureMetadataBound();
+            string prefix = vfxName + "_";
+            bool isFusionGlare = IsFusionGlareVfxName(vfxName);
+
+            if (_cardVfxLoadedPsField?.GetValue(cardVfx) is IDictionary loadedDict && loadedDict.Count > 0)
+            {
+                var idsToStop = new HashSet<string>(StringComparer.Ordinal) { vfxName };
+                void CollectTieredGroupIds(object groupObj)
+                {
+                    if (groupObj == null) return;
+                    string grpName = _vfxGroupNameField?.GetValue(groupObj) as string
+                        ?? _vfxGroupNameFieldProp?.GetValue(groupObj) as string;
+                    if (!string.IsNullOrEmpty(grpName) && !string.Equals(grpName, vfxName, StringComparison.Ordinal))
+                    {
+                        if (!isFusionGlare) return;
+                    }
+                    if (_tieredGroupAssetsField?.GetValue(groupObj) is Array arr)
+                    {
+                        for (int i = 0; i < arr.Length; i++)
+                        {
+                            var asset = arr.GetValue(i);
+                            if (asset == null) continue;
+                            string id = _vfxAssetIdProp?.GetValue(asset) as string;
+                            if (!string.IsNullOrEmpty(id))
+                                idsToStop.Add(id);
+                            if (!string.IsNullOrEmpty(grpName) && _tieredAssetTierField?.GetValue(asset) is object tierObj && tierObj != null)
+                                idsToStop.Add(grpName + "_" + tierObj);
+                        }
+                    }
+                }
+
+                if (_cardVfxTieredGroupsField?.GetValue(cardVfx) is IDictionary tieredDict && tieredDict.Contains(vfxName))
+                {
+                    CollectTieredGroupIds(tieredDict[vfxName]);
+                }
+                if (isFusionGlare && _itemVfxType != null && _itemVfxType.IsInstanceOfType(cardVfx) && _itemVfxFusionGroupField != null)
+                {
+                    CollectTieredGroupIds(_itemVfxFusionGroupField.GetValue(cardVfx));
+                }
+
+                var toStop = new List<ParticleSystem>(4);
+                foreach (DictionaryEntry de in loadedDict)
+                {
+                    if (de.Value is not ParticleSystem ps || ps == null) continue;
+                    string key = de.Key as string ?? string.Empty;
+                    if (idsToStop.Contains(key) || key.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        toStop.Add(ps);
+                    }
+                }
+                for (int i = 0; i < toStop.Count; i++)
+                {
+                    var ps = toStop[i];
+                    if (ps != null && ps.gameObject != null && (ps.gameObject.activeSelf || ps.isPlaying))
+                    {
+                        StopAndDeactivateParticleSystem(ps, destroyGameObjects: false);
+                        Interlocked.Increment(ref _allTierStopCardVfxFixedCount);
+                    }
+                }
+            }
+
+            if (isFusionGlare)
+            {
+                void SweepFusionGlareRoot(Transform root)
+                {
+                    if (root == null) return;
+                    int cnt = root.childCount;
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        Transform child = root.GetChild(i);
+                        if (child == null || child.gameObject == null || !child.gameObject.activeSelf) continue;
+                        string nm = child.name ?? string.Empty;
+                        if (nm.IndexOf("fusion", StringComparison.OrdinalIgnoreCase) < 0
+                            || nm.IndexOf("glare", StringComparison.OrdinalIgnoreCase) < 0)
+                            continue;
+                        bool hasPoolable = child.gameObject.TryGetComponent<Poolable>(out var pl) && pl != null;
+                        if (!ClientLifecycleDecisionMath.IsDynamicCardVfxRootDirectChild(nm, hasPoolable, onlyUpgradeOrTiered: true))
+                            continue;
+                        StopAndClearAllVisualEffectsUnder(child.gameObject, disableLineRenderers: false);
+                        try { child.gameObject.SetActive(false); } catch { }
+                    }
+                }
+                try { SweepFusionGlareRoot(_cardVfxVfxRootField?.GetValue(cardVfx) as Transform); } catch { }
+                try { SweepFusionGlareRoot(_cardVfxAltVfxRootField?.GetValue(cardVfx) as Transform); } catch { }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// BUG-YEWW：供 <c>BoardManager.OnCardFusedHandler</c> 唯一收口入口调用——
+    /// 在融合发生时立即复位源卡/目标卡的 <c>_isInUpgradePreview</c>、全品阶熄灭旧阶 <c>FusionCardGlare</c> 与残留 Hint 绿框，
+    /// 并调用 <c>BoardManager.ClearCardHighlights()</c> 避免原版仅 <c>HideTooltips()</c> 而遗留高亮。
+    /// </summary>
+    internal static void SanitizeFusionTransitionVisuals(BoardManager bm, CardController selectedCtrl, CardController fusedCtrl)
+    {
+        try
+        {
+            EnsureMetadataBound();
+            void CleanVfx(object vfx)
+            {
+                if (vfx == null) return;
+                StopAllTiersOfCardVfxGroup(vfx, "FusionCardGlare");
+                StopAllTiersOfCardVfxGroup(vfx, "SkillFusionGlare");
+                StopCardHintAndHighlightVfx(vfx, onlyIfActive: false);
+            }
+            void CleanOne(CardController cc)
+            {
+                if (cc == null) return;
+                ResetUpgradePreviewFlagSafe(cc);
+                var itemVfx = (cc as ItemController)?.CardVFXController;
+                var skillVfx = (cc as SkillController)?.VfxSkillController;
+                var baseVfx = cc.VFXController;
+                if (itemVfx != null) CleanVfx(itemVfx);
+                if (skillVfx != null && !ReferenceEquals(skillVfx, itemVfx)) CleanVfx(skillVfx);
+                if (baseVfx != null && !ReferenceEquals(baseVfx, itemVfx) && !ReferenceEquals(baseVfx, skillVfx)) CleanVfx(baseVfx);
+            }
+            CleanOne(selectedCtrl);
+            CleanOne(fusedCtrl);
+            bm?.ClearCardHighlights();
         }
         catch { }
     }
@@ -1673,6 +2065,14 @@ internal static class ClientVfxAudioHygiene
             {
                 CollectGroup(upgradeGroup);
             }
+            if (_itemVfxType != null && _itemVfxType.IsInstanceOfType(cardVfx) && _itemVfxFusionGroupField != null)
+            {
+                var fusionGroup = _itemVfxFusionGroupField.GetValue(cardVfx);
+                if (fusionGroup != null)
+                {
+                    CollectGroup(fusionGroup);
+                }
+            }
 
             if (groupPrefixes.Count == 0 && assetIds.Count == 0)
                 return;
@@ -1877,6 +2277,7 @@ internal static class ClientVfxAudioHygiene
         try
         {
             EnsureMetadataBound();
+            ResetUpgradePreviewFlagSafe(ctrl);
             if (_cardVfxType != null)
             {
                 var vfxComps = ctrl.GetComponentsInChildren(_cardVfxType, includeInactive: true);
@@ -1886,6 +2287,9 @@ internal static class ClientVfxAudioHygiene
                     {
                         var comp = vfxComps[i];
                         if (comp == null) continue;
+                        StopCardHintAndHighlightVfx(comp, onlyIfActive: false);
+                        StopAllTiersOfCardVfxGroup(comp, "FusionCardGlare");
+                        StopAllTiersOfCardVfxGroup(comp, "SkillFusionGlare");
                         if (_itemVfxType != null && _itemVfxType.IsInstanceOfType(comp) && _itemVfxDisableAllMethod != null)
                         {
                             try { _itemVfxDisableAllMethod.Invoke(comp, null); } catch { }

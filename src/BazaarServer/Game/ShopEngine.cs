@@ -3669,6 +3669,12 @@ public sealed class ShopEngine
         if (!isReroll)
         {
             events.Add(new GameSimEventStateTransitioned(ERunState.Encounter, encounterTemplateId));
+            // BUG-YEWW：与 DealHextechOffer / PreparePaginatedMonsterLoot 对齐，首次进入具备有效刷新能力的商店/遭遇时
+            // 主动下发 GameSimEventRunRerollCostChanged，避免每次正常进店触发 WireProtocolReconciler W3 异常告警。
+            if (_run.HasActiveWireRerollCapability())
+            {
+                events.Add(new GameSimEventRunRerollCostChanged(_run.RerollCost));
+            }
         }
         return events;
     }
@@ -4441,6 +4447,10 @@ public sealed class ShopEngine
         }
 
         events.Add(new GameSimEventStateTransitioned(ERunState.Loot, _run.CurrentEncounterId));
+        if (_run.HasActiveWireRerollCapability())
+        {
+            events.Add(new GameSimEventRunRerollCostChanged(_run.RerollCost));
+        }
         return events;
     }
 
@@ -4533,6 +4543,10 @@ public sealed class ShopEngine
         }
 
         events.Add(new GameSimEventStateTransitioned(ERunState.Loot, _run.CurrentEncounterId));
+        if (_run.HasActiveWireRerollCapability())
+        {
+            events.Add(new GameSimEventRunRerollCostChanged(_run.RerollCost));
+        }
         return true;
     }
 

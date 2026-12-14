@@ -519,4 +519,265 @@ public sealed class ClientLifecycleDecisionMathTests
 
         Assert.Equal(expected, actual);
     }
+
+    [Theory]
+    // alive, playing, hidden, jumpToEnd, curTime, endLoopTime, skipReveal, reqSpeed, oocSpeed, minFloor, oocScale -> expImmediate, expSpeed
+    [InlineData(false, true, false, true, 1.0, 2.5, false, 3.0, 1, 4.0, 2.5, true, 0.0)]       // Director 已失效 -> 0ms 即时收尾
+    [InlineData(true, false, false, true, 1.0, 2.5, false, 3.0, 1, 4.0, 2.5, true, 0.0)]       // Director 未在播放 -> 0ms 即时收尾（防 HideVFX 永不触发 OnPlayableComplete）
+    [InlineData(true, true, true, true, 1.0, 2.5, false, 3.0, 1, 4.0, 2.5, true, 0.0)]         // 已隐藏 -> 0ms 即时收尾
+    [InlineData(true, true, false, true, 2.50, 2.5, false, 3.0, 1, 4.0, 2.5, true, 0.0)]       // 原版 EndLoop L129 / HideVFX 已过 endLoopTime -> 0ms 即时收尾
+    [InlineData(true, true, false, true, 2.485, 2.5, false, 3.0, 1, 4.0, 2.5, true, 0.0)]      // 误差带 endLoopTime - 0.02 内 -> 0ms 即时收尾
+    [InlineData(true, true, false, false, 2.80, 2.5, false, 3.0, 1, 3.0, 2.0, false, 3.0)]     // jumpToEnd=false 不按 pastEndLoop 早退，按正常提速播放
+    [InlineData(true, true, false, true, 1.0, 2.5, true, 3.0, 1, 4.0, 2.5, true, 0.0)]         // 开启去发牌特效 -> 0ms 即时收尾
+    [InlineData(true, true, false, true, 1.0, 2.5, false, 3.0, 1, 4.0, 2.5, false, 4.0)]       // HideVFX 1x 非战速 -> 保底 4.0x
+    [InlineData(true, true, false, true, 1.0, 2.5, false, 3.0, 3, 4.0, 2.5, false, 7.5)]       // HideVFX 3x 非战速 -> 3 * 2.5 = 7.5x
+    [InlineData(true, true, false, true, 1.0, 2.5, false, 3.0, 2, 3.0, 2.0, false, 4.0)]       // EndLoop 2x 非战速 -> 2 * 2.0 = 4.0x
+    [InlineData(true, true, false, true, 1.0, 2.5, false, 6.0, 1, 4.0, 2.5, false, 6.0)]       // 请求倍速高于保底 -> 保留请求倍速 6.0x
+    public void EncounterPickerHideFastPath_TruthTable_MatchesContract(
+        bool isDirectorAlive,
+        bool isDirectorPlaying,
+        bool isPickerHidden,
+        bool jumpToEnd,
+        double currentTime,
+        double endLoopTime,
+        bool skipBoardRevealEffect,
+        double requestedSpeed,
+        int outOfCombatSpeedMultiplier,
+        double minFloorSpeed,
+        double oocScale,
+        bool expectedImmediate,
+        double expectedSpeed)
+    {
+        var d = ClientLifecycleDecisionMath.EvaluateEncounterPickerHideFastPath(
+            isDirectorAlive,
+            isDirectorPlaying,
+            isPickerHidden,
+            jumpToEnd,
+            currentTime,
+            endLoopTime,
+            skipBoardRevealEffect,
+            requestedSpeed,
+            outOfCombatSpeedMultiplier,
+            minFloorSpeed,
+            oocScale);
+
+        Assert.Equal(expectedImmediate, d.ShouldCompleteImmediately);
+        Assert.Equal(expectedSpeed, d.AcceleratedSpeed, precision: 4);
+    }
+
+    [Theory]
+    // isChoice, transOut, transIn, pickerExiting, stashLock, gateReady -> expHasStuckLocks, expClearGate
+    [InlineData(true, false, false, false, false, false, false, false)]  // BUG-WFL8 根因 3：ChoiceState 下 Gate 合法占用，绝不可判 locks=1 或清空 Gate
+    [InlineData(true, false, false, false, false, true, false, false)]   // ChoiceState 全空闲 -> 不锁不清 Gate
+    [InlineData(false, false, false, false, false, false, false, false)] // 非 ChoiceState 单纯 Gate 未就绪 -> 不由 Layer4 盲清（战斗入场由独立 CombatEntryGate 看门狗负责）
+    [InlineData(true, false, false, true, false, false, true, false)]    // ChoiceState 下仅 Picker.IsExiting 卡死 -> 触发破锁但不清空 Gate
+    [InlineData(true, false, false, false, true, false, true, false)]    // 仅 Stash 锁卡死 -> 触发破锁但不清空 Gate
+    [InlineData(false, true, false, false, false, false, true, true)]    // TransitionOut.IsProcessing 真实卡死 -> 触发破锁并联动清 Gate
+    [InlineData(true, false, true, false, false, false, true, true)]     // TransitionIn.IsProcessing 真实卡死 -> 触发破锁并联动清 Gate
+    public void UpperAreaLayer4Locks_TruthTable_NeverFalsePositivesOnChoiceStateGate(
+        bool isChoiceRunState,
+        bool isTransitionOutStuck,
+        bool isTransitionInStuck,
+        bool isPickerExiting,
+        bool isStashLockStuck,
+        bool isGateReadyToProceed,
+        bool expectedHasStuckLocks,
+        bool expectedClearGate)
+    {
+        var d = ClientLifecycleDecisionMath.EvaluateUpperAreaLayer4Locks(
+            isChoiceRunState,
+            isTransitionOutStuck,
+            isTransitionInStuck,
+            isPickerExiting,
+            isStashLockStuck,
+            isGateReadyToProceed);
+
+        Assert.Equal(expectedHasStuckLocks, d.HasStuckLocks);
+        Assert.Equal(expectedClearGate, d.ShouldClearVisualSequenceGate);
+    }
+
+    [Theory]
+    // isChoice, isBoundToActiveModel, isInObjectPool -> expectedAction, expectedAllowPurgeSequenceNodes
+    [InlineData(true, true, false, ClientLifecycleDecisionMath.EncounterPickerL1Action.KeepActiveChoicePicker, false)]
+    [InlineData(true, false, false, ClientLifecycleDecisionMath.EncounterPickerL1Action.CompleteAndDestroyOrphan, false)]
+    [InlineData(true, false, true, ClientLifecycleDecisionMath.EncounterPickerL1Action.SanitizePooledOnlyNoDestroy, false)]   // CanvasHiderComponent setActive=true 入池对象绝不 Destroy
+    [InlineData(true, true, true, ClientLifecycleDecisionMath.EncounterPickerL1Action.SanitizePooledOnlyNoDestroy, false)]
+    [InlineData(false, true, false, ClientLifecycleDecisionMath.EncounterPickerL1Action.CompleteAndPurgeNonChoice, true)]
+    [InlineData(false, false, false, ClientLifecycleDecisionMath.EncounterPickerL1Action.CompleteAndPurgeNonChoice, true)]
+    [InlineData(false, false, true, ClientLifecycleDecisionMath.EncounterPickerL1Action.SanitizePooledOnlyNoDestroy, true)]  // 非 Choice 态同样绝不 Destroy 池化对象
+    [InlineData(false, true, true, ClientLifecycleDecisionMath.EncounterPickerL1Action.SanitizePooledOnlyNoDestroy, true)]
+    public void EncounterPickerL1Reset_TruthTable_ProtectsActiveChoiceAndPooledObjects(
+        bool isChoiceRunState,
+        bool isBoundToActiveSequenceModel,
+        bool isInObjectPool,
+        ClientLifecycleDecisionMath.EncounterPickerL1Action expectedAction,
+        bool expectedAllowPurgeSequenceNodes)
+    {
+        Assert.Equal(
+            expectedAction,
+            ClientLifecycleDecisionMath.EvaluateEncounterPickerL1ResetAction(isChoiceRunState, isBoundToActiveSequenceModel, isInObjectPool));
+        Assert.Equal(
+            expectedAllowPurgeSequenceNodes,
+            ClientLifecycleDecisionMath.ShouldPurgeActivePickerSequenceNodes(isChoiceRunState));
+    }
+
+    [Theory]
+    // 展示前 Race A：节点仍在 SequenceProcessor 中但已 IsCompleted=true 或已入池 -> 立即同步驱逐防复用后被 TryPool 抢隐藏
+    [InlineData(true, false, false, false, false, false, true, true, true, true, false, false, true, true, 1f, false, 0f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.EvictCompletedOrPooledBeforeShow)]
+    [InlineData(true, false, false, false, false, false, true, true, true, false, true, false, true, true, 1f, false, 0f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.EvictCompletedOrPooledBeforeShow)]
+    // 展示前脱管幽灵：TryPool 已将模型出队但缓存仍非空 -> 清理幽灵引用
+    [InlineData(true, false, false, false, false, false, true, false, false, false, false, false, true, true, 1f, false, 0f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow)]
+    // 展示前正常异步启动期（nodeActive=true, spawned=false, 未超宽限期）-> 严禁干预（护 B073）
+    [InlineData(true, false, false, false, false, false, true, true, false, false, false, false, true, true, 1f, false, 0f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    // 展示前卡间切换或锁定 -> 严禁干预
+    [InlineData(true, true, false, false, false, false, true, true, true, true, false, true, false, false, 0f, true, 400f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    [InlineData(true, false, true, false, false, false, true, true, true, true, false, true, false, false, 0f, true, 400f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    // 运行期 Race A 终态（过 650ms 宽限，CurrentCard 非空，但已脱管/入池/IsCompleted）-> 清幽灵并重弹
+    [InlineData(false, false, false, false, false, false, true, false, false, false, true, true, false, true, 1f, true, 400f, -400f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow)]
+    [InlineData(false, false, false, false, false, false, true, true, true, true, false, true, true, true, 1f, true, 400f, -400f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow)]
+    // 运行期 Race B：活节点但 CanvasHider 关闭 / RootCanvas 关闭 / 淡入结束但 alpha<0.9 -> 恢复画布与透明度
+    [InlineData(false, false, false, false, false, false, true, true, true, false, false, true, false, true, 1f, false, 400f, -400f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.RestoreHiddenCanvasOrAlpha)]
+    [InlineData(false, false, false, false, false, false, true, true, true, false, false, true, true, false, 1f, false, 400f, -400f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.RestoreHiddenCanvasOrAlpha)]
+    [InlineData(false, false, false, false, false, false, true, true, true, false, false, true, true, true, 0.0f, false, 400f, -400f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.RestoreHiddenCanvasOrAlpha)]
+    // 运行期 Race B：Mobile 模式 ScrollRect 淡入结束后仍停在屏外右侧（anchoredX=0 或 +120, width=420）-> 归位 -width
+    [InlineData(false, false, false, false, false, false, true, true, true, false, false, true, true, true, 1f, true, 420f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect)]
+    [InlineData(false, false, false, false, false, false, true, true, true, false, false, true, true, true, 1f, true, 420f, 120f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect)]
+    // 防反噬：Desktop 桌面模式即使存在 MobileScrollRect 且 anchoredX=0，绝不强行左移 -width！
+    [InlineData(false, false, false, false, false, false, true, true, true, false, false, true, true, true, 1f, false, 420f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    [InlineData(false, false, false, false, false, false, true, true, true, false, false, true, true, true, 1f, false, 420f, 120f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    // 运行期正常已显示 / 正常淡入中 / 正常淡出中 / 未过宽限 / 图例单托盘模式 -> 不干预
+    [InlineData(false, false, false, false, false, false, true, true, true, false, false, true, true, true, 1f, true, 420f, -420f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    [InlineData(false, false, false, false, false, true, true, true, true, false, false, true, true, true, 0.2f, true, 420f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    [InlineData(false, false, false, false, true, false, true, true, true, false, false, true, false, true, 0f, true, 420f, 50f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    [InlineData(false, false, false, false, false, false, true, false, false, false, true, false, false, false, 0f, true, 420f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    [InlineData(false, false, false, true, false, false, true, true, true, false, false, true, false, false, 0f, true, 420f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None)]
+    public void PrimaryTooltipVisibilityReconcile_TruthTable_CoversRaceAAndRaceB(
+        bool isBeforeShowEntry,
+        bool isCardToCardTransitionActive,
+        bool isLocked,
+        bool isLegendTrayOnlyMode,
+        bool isFadeOutActive,
+        bool isFadeInActive,
+        bool hasCurrentCardOrData,
+        bool isNodeActiveInProcessor,
+        bool hasSpawnedNodeComponent,
+        bool isNodeCompleted,
+        bool isControllerInPool,
+        bool pastShowGraceWindow,
+        bool isCanvasHiderVisible,
+        bool isRootCanvasEnabled,
+        float canvasGroupAlpha,
+        bool isMobilePlatformMode,
+        float mobileScrollRectWidth,
+        float mobileScrollRectAnchoredX,
+        ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction expectedAction)
+    {
+        var actual = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
+            isBeforeShowEntry,
+            isCardToCardTransitionActive,
+            isLocked,
+            isLegendTrayOnlyMode,
+            isFadeOutActive,
+            isFadeInActive,
+            hasCurrentCardOrData,
+            isNodeActiveInProcessor,
+            hasSpawnedNodeComponent,
+            isNodeCompleted,
+            isControllerInPool,
+            pastShowGraceWindow,
+            isCanvasHiderVisible,
+            isRootCanvasEnabled,
+            canvasGroupAlpha,
+            isMobilePlatformMode,
+            mobileScrollRectWidth,
+            mobileScrollRectAnchoredX);
+
+        Assert.Equal(expectedAction, actual);
+    }
+
+    [Theory]
+    // isSamePrimary, hasCard, fadeInActive, hasData, nodeActive, nodeCompleted -> expectedBlock
+    [InlineData(false, true, true, true, true, false, false)]   // SecondaryCardTooltipController 或 HideCardTooltipController 已置空缓存 -> 绝不拦截
+    [InlineData(false, false, false, true, true, false, false)] // HideCanvas 路径（未调 ClearCurrentCard 但 _cardTooltipController 已置空）-> 绝不拦截
+    [InlineData(true, false, false, true, true, true, false)]   // OnNodeSequenceCompleted -> StartTooltipFadeOut（清了 _currentCard 但未清 CurrentTooltipData，且 IsCompleted=true）-> 绝不拦截
+    [InlineData(true, false, false, true, false, false, false)] // 节点已不在 SequenceProcessor 中 -> 放行正常淡出
+    [InlineData(true, false, false, false, true, false, false)] // 已清数据无新卡 -> 放行正常淡出
+    [InlineData(true, true, false, true, true, true, true)]     // 已被新卡接管（CurrentCard 非空）且旧淡出滞后到达 -> 必须拦截防 CloseAnimationCompleted 隐藏新详情
+    [InlineData(true, false, true, true, true, true, true)]     // 非卡类新详情正在 fadeIn -> 必须拦截滞后旧淡出
+    [InlineData(true, false, false, true, true, false, true)]   // 非卡类（如 PvP 对手/英雄等级）活跃主详情（nodeActive && !completed）-> 必须拦截滞后旧淡出
+    public void ShouldBlockStalePrimaryTooltipFadeOutComplete_TruthTable_NeverBlocksNormalOrSecondaryFadeOut(
+        bool isSamePrimaryController,
+        bool hasCurrentCard,
+        bool isFadeInActive,
+        bool hasCurrentTooltipData,
+        bool isNodeActiveInProcessor,
+        bool isNodeCompleted,
+        bool expectedBlock)
+    {
+        bool actual = ClientLifecycleDecisionMath.ShouldBlockStalePrimaryTooltipFadeOutComplete(
+            isSamePrimaryController,
+            hasCurrentCard,
+            isFadeInActive,
+            hasCurrentTooltipData,
+            isNodeActiveInProcessor,
+            isNodeCompleted);
+
+        Assert.Equal(expectedBlock, actual);
+    }
+
+    [Theory]
+    // isInLevelUp, isBannerActive, isCombat, inGrace, shouldLoop, timelinePlaying -> expectedAction
+    [InlineData(true, true, false, false, true, true, ClientLifecycleDecisionMath.LevelUpBannerExitAction.None)]
+    [InlineData(false, false, false, false, true, false, ClientLifecycleDecisionMath.LevelUpBannerExitAction.None)]
+    [InlineData(false, true, false, true, false, true, ClientLifecycleDecisionMath.LevelUpBannerExitAction.AllowGracefulOutro)]        // 退场 0.6s 正常播完不误报 LOGW
+    [InlineData(false, true, false, true, false, false, ClientLifecycleDecisionMath.LevelUpBannerExitAction.SilentResetStoppedTimeline)] // 时间线已停播 -> 静默复位防永留
+    [InlineData(false, true, true, true, false, true, ClientLifecycleDecisionMath.LevelUpBannerExitAction.ForceHideAndWarn)]           // 进战立即强制隐藏
+    [InlineData(false, true, false, false, false, true, ClientLifecycleDecisionMath.LevelUpBannerExitAction.ForceHideAndWarn)]         // 超过 1.8s 宽限仍未结束 -> 强清并告警
+    [InlineData(false, true, false, true, true, true, ClientLifecycleDecisionMath.LevelUpBannerExitAction.ForceHideAndWarn)]           // 仍处于 shouldLoop=true 循环态 -> 异常残留强清
+    public void LevelUpBannerExitCleanup_TruthTable_AllowsGracefulOutroAndCleansStoppedTimeline(
+        bool isInLevelUpState,
+        bool isAnyBannerActive,
+        bool isCombatOrReplayState,
+        bool isWithinExitGraceWindow,
+        bool shouldLoop,
+        bool isTimelinePlaying,
+        ClientLifecycleDecisionMath.LevelUpBannerExitAction expectedAction)
+    {
+        var actual = ClientLifecycleDecisionMath.EvaluateLevelUpBannerExitCleanup(
+            isInLevelUpState,
+            isAnyBannerActive,
+            isCombatOrReplayState,
+            isWithinExitGraceWindow,
+            shouldLoop,
+            isTimelinePlaying);
+
+        Assert.Equal(expectedAction, actual);
+    }
+
+    [Theory]
+    // skipIntro, hasAllHandles, isInTransition, isAlreadyInPvp, isExitRequested -> expectedAction
+    [InlineData(true, true, true, true, false, ClientLifecycleDecisionMath.PvpTransitionEnterAction.SkipIntroAndCompleteImmediately)] // 根治 PvPTimeout8s：已入 PVPCombatState 且开跳过 -> 0ms 直通完成
+    [InlineData(true, true, true, false, false, ClientLifecycleDecisionMath.PvpTransitionEnterAction.SkipIntroWaitStateChange)]       // 尚未入 PVPCombatState -> 跳过 Loop 等状态切入
+    [InlineData(true, true, true, true, true, ClientLifecycleDecisionMath.PvpTransitionEnterAction.SkipIntroWaitStateChange)]         // 已请求过退出 -> 幂等不重复触发
+    [InlineData(true, false, true, true, false, ClientLifecycleDecisionMath.PvpTransitionEnterAction.RunVanillaEnterThenExit)]        // 缺关键句柄 -> 安全退回原版并在已入 PvP 时补 Exit
+    [InlineData(false, true, true, true, false, ClientLifecycleDecisionMath.PvpTransitionEnterAction.RunVanillaEnterThenExit)]        // 未开跳过但已入 PVPCombatState -> 放行原版后立即补 Exit 防 8s 卡滞
+    [InlineData(false, true, true, false, false, ClientLifecycleDecisionMath.PvpTransitionEnterAction.RunVanillaEnter)]               // 标准流程尚未入 PvP -> 纯原版播放
+    [InlineData(false, true, false, true, false, ClientLifecycleDecisionMath.PvpTransitionEnterAction.RunVanillaEnter)]               // 非过场态 -> 不补发 Exit
+    public void PvpTransitionEnter_TruthTable_PreventsPvpTimeout8sForBothSkipAndVanilla(
+        bool skipPvpVsIntro,
+        bool hasAllSkipHandles,
+        bool isInTransition,
+        bool isAlreadyInPvpCombatState,
+        bool isExitAlreadyRequested,
+        ClientLifecycleDecisionMath.PvpTransitionEnterAction expectedAction)
+    {
+        var actual = ClientLifecycleDecisionMath.EvaluatePvpTransitionEnter(
+            skipPvpVsIntro,
+            hasAllSkipHandles,
+            isInTransition,
+            isAlreadyInPvpCombatState,
+            isExitAlreadyRequested);
+
+        Assert.Equal(expectedAction, actual);
+    }
 }

@@ -1,22 +1,22 @@
 ---
 name: bazaar-batch-triage
 description: >-
-  《The Bazaar（大巴扎 / 大盗扎）》主仓与安卓端批量问题并行排查、五层统一收敛架构（v17.1）归口、触类旁通、查实即改与双端全链路验收标准作业手册（SOP）。当用户丢出一批 Bug/群友新反馈/优化需求或要求联动双端排查修复时自动激活。
+  《The Bazaar（大巴扎 / 大盗扎）》主仓与安卓端批量问题并行排查、五层统一收敛架构（v17.2）归口、触类旁通、查实即改与双端全链路验收标准作业手册（SOP）。当用户丢出一批 Bug/群友新反馈/优化需求或要求联动双端排查修复时自动激活。
 ---
 
 # 大巴扎 / 大盗扎批量排查与双端统一收口 SOP
 
 > 权威架构基准：[`docs/architecture/UNIFIED_CONVERGENCE_ARCHITECTURE.md`](../../../docs/architecture/UNIFIED_CONVERGENCE_ARCHITECTURE.md) 与双仓根目录 `AGENTS.md` 第三节。**即便用户只发一句极简指令（如“看一下大盗扎群友新反馈的问题与原始群消息，统一排查并彻底修复”），也必须自动按本 SOP 全流程闭环执行，无需用户点名架构文档或门禁脚本。**
 
-## 1. 并行编排、五层中枢归口（v17.1）与滚动流水线原则（零散装补丁 + 零空等）
+## 1. 并行编排、五层中枢归口（v17.2）与滚动流水线原则（零散装补丁 + 零空等）
 
 - **五层统一中枢前置归口（派单与动刀前必做，严禁散装点状补丁）**：
-  - 任何经代码/数据实锤的真 Bug，在分配专员或落笔改代码前，**必须先明确归入五层统一收口体系（v17.1）中的哪一层**：
-    1. **Layer 1 核心领域唯一化、严格反序列化与零借壳防火墙**（`CardTagContract.cs`、`AuraEngine.cs`、`PlayerStateFactory.cs` 唯一构造收口、`StandaloneCardIdentity` 零借壳、`ModValidator.cs` Gate 1 未知键 & Gate 7 非空词条/非白板怪）；
-    2. **Layer 2 服务端协议出口事务对账（W1–W8）与开战前光环快照**（`WireProtocolReconciler.cs`、`RunEngine.cs`、`RunState.ConfigureRerollWindow`、W8 动态 `/GameData.db.zip` + `X-GameData-ETag` 热同步）；
+  - 任何经代码/数据实锤的真 Bug，在分配专员或落笔改代码前，**必须先明确归入五层统一收口体系（v17.2）中的哪一层**：
+    1. **Layer 1 核心领域唯一化、严格反序列化与零借壳防火墙**（`CardTagContract.cs`、`AuraEngine.cs`、`PlayerStateFactory.cs` 唯一构造收口、`EnchantmentConvergenceHub.cs`、`StandaloneCardIdentity` 零借壳、`ModValidator.cs` Gate 1 未知键 & Gate 7 非空词条/非白板怪）；
+    2. **Layer 2 服务端协议出口事务对账（W1–W8/W8b）与开战前光环快照**（`WireProtocolReconciler.cs`、`RunEngine.cs`、`RunState.ConfigureRerollWindow`、W8 动态 `/GameData.db.zip` + `X-GameData-ETag` 热同步）；
     3. **Layer 3 双端只读生命周期真相、视听根因清理与「补丁反噬免疫五铁律（L3-1 ～ L3-5）」**（PC `ClientLifecycleTruth.cs` 唯一真源 / `ClientVfxAudioHygiene.cs` / `NativeOptionsDadaozhaSection.cs`；Android `bazaar_mod_bridge.cpp` `BindSingletonAccessor` / `bazaar_compat_patches.hpp` / `bazaar_visual_reset.hpp` / `bazaar_mobile_perf.hpp`）；
-    4. **Layer 4 机械化防回归门禁、双端稳定域矩阵与行为契约单测**（`tools/compat_doctor.py --strict` 含 Stage 3 统一汉化真源 & Stage 5 `ZeroShellArchitectureGate` + Rule A–E/H + `tools/layer3_parity_manifest.json` 12 类稳定域矩阵、`tools/arch_precommit_guard.py`、`scripts/build_native_hook.py`、`ArchitectureConvergenceContractTests.cs` 含 Rule F/G/H 与行为单测）；
-    5. **Layer 5 真机视觉、日志与 8 阶段全链路发布硬闭环**（`tools/runtime_smoke_gate.py --mode server-only` 接入 `verify_gate.py --full`；改 PC 原生 UI / 状态机 / VFX 必跑无焦点 `--mode pc --ui-shots` 及可选 `--lifecycle-day2` 跨天黄金剧本 + BepInEx `0 NRE / 0 PickerSelfHeal / 0 SerializationErr / 0 Timeout after 10s / 0 RevealCarpet / 0 hadPending=1` + 服务端 `POST /api/advisor/preview -> 404 == 0` + `read_file` 人工像素审图；`bazaar-release-pipeline` 8 阶段闭环）。
+    4. **Layer 4 机械化防回归门禁、IL2CPP 全量反射体检、18 类稳定域矩阵与行为契约单测**（`tools/compat_doctor.py --strict` 含 Stage 3 统一汉化真源 & Stage 5 `ZeroShellArchitectureGate` + **Android IL2CPP 反射查找全量静态体检引擎** + Rule A–E/H/I/J/M + `tools/layer3_parity_manifest.json` 18 类稳定域矩阵、`tools/arch_precommit_guard.py`、`scripts/build_native_hook.py`、`ArchitectureConvergenceContractTests.cs` 含 Rule F–M 与行为单测）；
+    5. **Layer 5 真机视觉、日志、自愈告警即缺陷与 8 阶段全链路发布硬闭环**（`tools/runtime_smoke_gate.py --mode server-only` 接入 `verify_gate.py --full`；改 PC 原生 UI / 状态机 / VFX 必跑无焦点 `--mode pc --ui-shots` 及可选 `--lifecycle-day2` 跨天黄金剧本 + BepInEx / Android logcat & `tools/diag_ai.py` 自愈告警即缺陷红牌断言：`0 NRE / 0 PickerSelfHeal / 0 Timeout after 10s / 0 RevealCarpet / 0 hadPending=1 / 0 PvPTimeout8s / 0 LevelUpVisualController 残留 / 0 WIRE_W3_REROLL_EVENT_FILL / 0 skipped critical hooks / 0 UpperAreaInvariant & LoadBoardStatePresentation 风暴` + 服务端 `POST /api/advisor/preview -> 404 == 0` + `read_file` 人工像素审图；`bazaar-release-pipeline` 8 阶段闭环）。
   - **严禁绕开总闸门**在业务模块私自新建单卡特判、声明影子生命周期真值副本、裸写 `new PlayerState(`、回流借壳逻辑、重复挂载同一原版方法的 Harmony/Dobby 钩子、裸调 `StopAllCoroutines()`、到处手工拼装重复协议事件、或在 `Update` 帧循环里塞高频暴力轮询看门狗。若现有中枢存在尚未覆盖的通用边界缺口，应在对应中枢做通用扩充并同步补齐 `ArchitectureConvergenceContractTests.cs`。
 - **细粒度按文件切权（反“整目录垄断”）**：尽量按**具体文件**而非整目录划分写权限，做到“一题一专人、谁查实谁直改”；**严禁两个并行作者同时编辑同一个文件**。只有当多个问题真正命中同一统一中枢或热点文件（如 `WireProtocolReconciler.cs`、`RunEngine.cs`、`bazaar_compat_patches.hpp`）时，才将该单文件设为单写者协调合入；其余周边独立文件（如 `OutOfCombatController.cs`、`SpawnQueryEngine.cs`、`CombatSimConverter.cs`、`RunSnapshotSerializer.cs`）按问题归属直接下放，严禁整目录锁死导致多名已完工专员空等代合。
 - **执行模式选择**：
@@ -38,8 +38,8 @@ description: >-
 | **Layer 2 协议对账（W1–W8）与局外产卡** | 盘面/金币/重随费/槽位/残卡/货架光环失步、动态 `/GameData.db.zip`+`X-GameData-ETag` 同步（W8）、战后对手数值归零 | **中枢**：`WireProtocolReconciler.cs`（W1–W8）、`DynamicGameDataOverlayBuilder.cs`、`RunState.cs`（`ConfigureRerollWindow`）、`RunEngine.cs`<br>周边：`OutOfCombatController.cs`、`SpawnQueryEngine.cs`、`EncounterStepEngine.cs`、`ShopEngine.cs`、`RunSnapshotSerializer.cs` |
 | **Layer 3 PC 生命周期、视听与反噬免疫** | 忙态/禁退、二段预览、地毯间距、VFX/FMOD 泄漏、Guard 永锁、无参 `FaceUp`、断协程卡锁、时序改写竞态、原生 UI 排版 | **中枢**：`ClientLifecycleTruth.cs`（禁影子副本）、`ClientLifecycleDecisionMath.cs`、`ClientVfxAudioHygiene.cs`、`NativeOptionsDadaozhaSection.cs`<br>受控钩子：`CompatAuditPatch*.cs`（单入口+安全复位 `ResetProjectileAnimatingAndUnblockImpact`）、`Modules/VanillaRuntimeHotpathPatches*.cs`、`Modules/VisualQuickResetModule.cs`、`Modules/QoLConvenienceModule.cs` |
 | **Layer 3 安卓端 1:1 对称中枢** | IL2CPP 单例/反射空指针、Dobby Hook、二段预览、VFX/音频、补丁反噬五铁律（`Helpers.HasParameter`、`IsAnimating`、`EndLoop`、堆栈物化与 `StripIl2CppFrameNoise`、全 Callers/全容器清理）、顶栏/设置 UI | **中枢**：`native-hook/bazaar_mod_bridge.cpp`（`SafeInstallHook` + `BindSingletonAccessor`）、`bazaar_compat_patches.hpp`、`bazaar_visual_reset.hpp`、`bazaar_mobile_perf.hpp`（`g_mExceptionGetStackTrace` + `StripIl2CppFrameNoise`）<br>周边：`bazaar_qol_fusion.hpp`、`launcher-java/**`（`BazaarInAppOverlay` / `BazaarNativeSettingsDialog` / `BazaarModSyncBridge`）、`scripts/**` |
-| **Layer 4 架构契约与兼容体检** | 统一汉化真源（Stage 3）、`ZeroShellArchitectureGate`、防反噬 Rule A–E/H、双端稳定域矩阵（`layer3_parity_manifest.json`）、Rule F/G/H 行为单测 | `ArchitectureConvergenceContractTests.cs`、`tools/compat_doctor.py`、`tools/arch_precommit_guard.py`、`tools/layer3_parity_manifest.json` |
-| **Layer 5 真机视觉、日志与 8 阶段发布** | 离线真服 W8 冒烟、PC 无焦点 UI 审图与 `--lifecycle-day2` 跨天黄金剧本、双端日志与服务端 404 硬断言、8 阶段发布闭环 | `tools/runtime_smoke_gate.py`、`tools/verify_gate.py`、`.agents/skills/bazaar-release-pipeline/SKILL.md` |
+| **Layer 4 架构契约与兼容体检** | 统一汉化真源（Stage 3）、`ZeroShellArchitectureGate`、Android IL2CPP 全量反射体检、防反噬 Rule A–E/H/I/J/M、18 类稳定域矩阵（`layer3_parity_manifest.json`）、Rule F–M 行为单测 | `ArchitectureConvergenceContractTests.cs`、`tools/compat_doctor.py`、`tools/arch_precommit_guard.py`、`tools/layer3_parity_manifest.json` |
+| **Layer 5 真机视觉、日志、自愈即缺陷与 8 阶段发布** | 离线真服 W8 冒烟、PC 无焦点 UI 审图与 `--lifecycle-day2` 跨天黄金剧本、双端日志自愈风暴即缺陷与服务端 404/W3 硬断言、`diag_ai.py` 红牌法医摘要、8 阶段发布闭环 | `tools/runtime_smoke_gate.py`、`tools/diag_ai.py`、`tools/verify_gate.py`、`.agents/skills/bazaar-release-pipeline/SKILL.md` |
 | **镜像池与匹配** | Ghost 权重、防撞自身、数据库迁移、藏品白名单 | `src/BazaarServer/Storage/*`、`src/BazaarServer/Data/PvpGhostPool.cs`、`src/BazaarServer/Arena/*`、`TempoNetEndpoints.cs`、`dist/data/valid_collectible_ids.json` |
 | **BazaarHub 启动器** | WinForms 下拉/菜单、性能调优页、下载与自检 | `src/BazaarHub/**`（仅 PC 端，无需改安卓） |
 | **浮窗/皮肤/军师 HUD** | 顶栏常驻一键上报、皮肤解锁与懒加载、军师后端 SSE 与前端倍速/计时栏 | `CustomGameplayUI*.cs`、`NativeMenuEmbedModule.cs`、`Unlocker.cs`、`Modules/PerfOptimizerModule.cs`、`src/BazaarServer/Advisor/*`、`Modules/CombatAdvisorHudModule.cs` |
@@ -58,7 +58,7 @@ description: >-
    - **L3-5 时序改写全 Callers 审查 + VFX 全容器穷举（v17.1 新增）**：
      - 动任何 `return false` 提前拦截或把原版异步回调改为同步派发的 Hook 前，**必须先用 `rg` 查清 `docs/recon/src` 全部调用方及其调用点后 15 行代码**，确认不存在后续状态覆写竞态（真实教训：`Projectile.Play` 同步派发完成回调后被 `AbilityVFX.Play` L101→L108 `projectileLanded = false` 覆写清零导致 B145 跨天死锁）；
      - 动任何 `*VFXController`（如 `CardVFXController`、`ItemVFXController`）清理钩子前，**必须先在原版反编译源码列齐全部粒子与容器字段**（如 `VFXAssets` + `tieredVFXAssetGroups` / `UpgradeVFXAssets`），并核对回池停粒子与关联视觉刷新（如 `BoardManager.RefreshFusion()`）。
-   - **核心稳定域双端 Hook 矩阵核查（`tools/layer3_parity_manifest.json`）**：凡在 12 个高危稳定性原版类（`BoardManager`/`CarpetController`/`TransitionIn/Out`/`NewDayTransitionController`/`Projectile`/`AbilityVFX`/`CardVFXController`/`ExperienceBarController`/`EncounterPicker*`/`PooledScrollRectBase`）新增或改动 PC Hook，必须双端对称落地或在 `tools/layer3_parity_manifest.json` 显式声明非空 `android_na_reason`，否则 `compat_doctor.py --strict` Stage 5 硬拦。
+   - **核心稳定域双端 Hook 矩阵与容器防盲清核查（`tools/layer3_parity_manifest.json` + Rule M + IL2CPP 反射体检）**：凡在 18 个高危稳定性原版类（原 12 类 + `TooltipParentComponent`/`CardTooltipController`/`CardController`/`SearchOpponentTransition`/`LevelUpVisualController`/`LevelUpState`）新增或改动 PC Hook，必须双端对称落地或在 `tools/layer3_parity_manifest.json` 显式声明非空 `android_na_reason`；全仓运行期/切局/超容路径严禁对活体追踪容器直接 `.clear()`/`.Clear()`（Rule M）；Android C++ 一切 `FindClass`/`FindMethod*`/`FindField*`/`FindProp*` 必须通过 Stage 5 IL2CPP 全量反射体检（0 显式接口名坑、0 错命名空间、0 未声明零命中死符号），否则 `compat_doctor.py --strict` 直接硬拦。
 5. **改 PC 原生 UI / 布局必走无焦点截屏 + `read_file` 像素审图（严禁盲发）**：
    - 严禁在 `NativeOptionsDadaozhaSection.cs` 等原生注入界面混入 `CreateCard(` / `ColCardBg` / `SetAsLastSibling()` 或硬像素上限，必须复用原版高分自适应锚点（`FitLeftNavItemsInsideContainer`、`ReferenceLabelFontSize`）；改动落盘后必须通过 Layer 5 无焦点 `runtime_smoke_gate.py --mode pc --ui-shots` 截屏并用 `read_file` 亲眼核图确认 0 视觉缺陷。
 
@@ -87,14 +87,15 @@ description: >-
 1. **主仓全解决方案构建（Debug & Release 均须 0 警告 0 错误）**：
    - `dotnet build Bazaar.sln -c Debug --nologo`
    - `dotnet build Bazaar.sln -c Release --nologo`
-2. **五阶段双端兼容、统一汉化真源、稳定域矩阵与防反噬静态门禁（必跑，必须 `100/100` GREEN 且退出码 `0`）**：
-   - `python tools/compat_doctor.py --strict`（含 Stage 3 统一汉化真源、Stage 5 `ZeroShellArchitectureGate`、Rule A–E/H、`tools/layer3_parity_manifest.json` 12 类核心稳定域差异矩阵、PC 530+ 钩子与 Android 315+ IL2CPP 符号 100% 存活）；
-   - `python tools/arch_precommit_guard.py --self-test`（确认静态红线拦截正反例 100% PASS）。
-3. **全量单元测试（含 `ArchitectureConvergenceContractTests` Rule F/G/H 与行为单测，须 0 失败 0 跳过）**：
+2. **五阶段双端兼容、统一汉化真源、IL2CPP 全量反射体检、18 类稳定域矩阵与防反噬静态门禁（必跑，必须 `100/100` GREEN 且退出码 `0`）**：
+   - `python tools/compat_doctor.py --strict`（含 Stage 3 统一汉化真源、Stage 5 `ZeroShellArchitectureGate`、**Android IL2CPP 反射查找全量静态体检引擎**、Rule A–E/H/I/J/M、`tools/layer3_parity_manifest.json` 18 类核心稳定域差异矩阵、PC 560+ 钩子与 Android 330+ IL2CPP 符号 100% 存活）；
+   - `python tools/compat_doctor.py --self-test-il2cpp-reflection`（验证显式接口名坑/错命名空间/死反射 100% 精准拦截）；
+   - `python tools/arch_precommit_guard.py --self-test`（确认静态红线含 Rule M 拦截正反例 100% PASS）。
+3. **全量单元测试（含 `ArchitectureConvergenceContractTests` Rule F–M 与行为单测，须 0 失败 0 跳过）**：
    - `dotnet test src/BazaarCore.Tests/BazaarCore.Tests.csproj -c Release --no-build --nologo`
-4. **Layer 5 真机/实时冒烟与 UI 像素审图硬门禁**：
-   - **离线真服 W8 冒烟（必跑，已内嵌 `verify_gate.py --full`）**：`python tools/runtime_smoke_gate.py --mode server-only`，核验 `/healthz`、`/GameData.db.zip` `200`/`304` `X-GameData-ETag` 协商、解压抽验 93 海克斯与内置 Mod 独立 UUIDv5 及 `POST /api/advisor/preview -> 404 == 0`；
-   - **PC 原生 UI / 客户端状态机 / VFX 条件硬门禁（凡改 PC UI 或状态机/VFX 必跑，严禁盲发）**：执行无焦点 `python tools/runtime_smoke_gate.py --mode pc --ui-shots <截图目录>`（凡改 Layer 3 过场/弹体/跨天/加速状态机可加挂 `--lifecycle-day2` 完整验证 Day 1 → Day 2 跨天稳态），强断言 BepInEx 增量日志 **`0 NRE / 0 PickerSelfHeal / 0 SerializationErr / 0 KeyNotFoundException / 0 Addressables_Error / 0 Timeout after 10s / 0 RevealCarpet / 0 hadPending=1`** 及服务端 **`POST /api/advisor/preview -> 404 == 0`**，并**逐张调用 `read_file` 人工像素审图**确认 0 视觉缺陷。
+4. **Layer 5 真机/实时冒烟、自愈即缺陷红牌与 UI 像素审图硬门禁**：
+   - **离线真服 W8 冒烟（必跑，已内嵌 `verify_gate.py --full`）**：`python tools/runtime_smoke_gate.py --mode server-only`，核验 `/healthz`、`/GameData.db.zip` `200`/`304` `X-GameData-ETag` 协商、解压抽验 93 海克斯与内置 Mod 独立 UUIDv5、`POST /api/advisor/preview -> 404 == 0` 及 `WIRE_W3_REROLL_EVENT_FILL == 0`；
+   - **PC 原生 UI / 客户端状态机 / VFX 条件硬门禁（凡改 PC UI 或状态机/VFX 必跑，严禁盲发）**：执行无焦点 `python tools/runtime_smoke_gate.py --mode pc --ui-shots <截图目录>`（凡改 Layer 3 过场/弹体/跨天/加速状态机可加挂 `--lifecycle-day2` 完整验证 Day 1 → Day 2 跨天稳态），强断言 BepInEx 增量日志 **`0 NRE / 0 PickerSelfHeal / 0 SerializationErr / 0 KeyNotFoundException / 0 Addressables_Error / 0 Timeout after 10s / 0 RevealCarpet / 0 hadPending=1 / 0 PvPTimeout8s / 0 LevelUpVisualController 残留 / 0 SafeHarmony 关键降级 / 0 WIRE_W3_REROLL_EVENT_FILL / 0 UpperAreaInvariant & LoadBoardStatePresentation 风暴`** 及服务端 **`POST /api/advisor/preview -> 404 == 0`**，并**逐张调用 `read_file` 人工像素审图**确认 0 视觉缺陷。
 5. **BazaarHub 自检（若改动 `src/BazaarHub`）**：
    - 运行编译产物 `BazaarHub.exe --self-test` 确认全部 PASS。
 6. **安卓端编译与静态门禁（若改动安卓仓或涉及双端客户端对称修复）**：

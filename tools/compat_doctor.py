@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections import Counter, defaultdict
 from typing import Any
 
@@ -1880,7 +1881,883 @@ LAYER3_CORE_STABILITY_CLASSES: tuple[str, ...] = (
     "EncounterPicker",
     "EncounterPickerMapController",
     "PooledScrollRectBase",
+    "TooltipParentComponent",
+    "CardTooltipController",
+    "CardController",
+    "SearchOpponentTransition",
+    "LevelUpVisualController",
+    "LevelUpState",
 )
+
+# ============================================================================
+# Stage 5 (v17.2): Android C++ IL2CPP 反射查找全量静态体检引擎（IL2CPP Reflection Gate）
+# ============================================================================
+
+# 显式带理由白名单：仅允许「已知 1.0.13269 线上安卓 APK 不含、新版 Steam PTR 含有的可选前向兼容符号」
+# 与「Unity IL2CPP 托管代码裁剪掉的可选性能微调 API」（严禁把业务静默 nullptr 死符号塞进此处！）
+ANDROID_REFLECTION_OPTIONAL_APK_CLASSES: dict[str, str] = {
+    "UnityEngine.Scripting.GarbageCollector": "Unity IL2CPP Android 裁剪的可选增量 GC 调节类，调用点已判空降级",
+    "Networking.ActiveRunSummaryDto": "新版 Steam PTR 服务端对局摘要 DTO（1.0.13269 安卓 APK 不存在），可选前向兼容",
+    "TheBazaar.UI.Components.ScrollingText.ScrollingTextTypeEntry": "嵌套类 ScrollingTextTypeConfigSO/ScrollingTextTypeEntry，下文紧跟 il2cpp_field_get_type 动态反射元素类型兜底",
+}
+
+ANDROID_REFLECTION_OPTIONAL_APK_MEMBERS: dict[tuple[str, str], str] = {
+    # 1.0.13269-prod 安卓 APK 与 Steam PTR 新版增量差异（PC Managed DLL 100% 存活，安卓端均有显式判空或替代逻辑）
+    ("BoardManager", "EnsureCurrentEncounterPortraitAsync"): "Steam PTR 新增立绘兜底方法（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "SetStorageOpenFromSystemAsync"): "Steam PTR 新增系统开合储物箱接口（1.0.13269 APK 无），调用点已判空降级至 ToggleStorage",
+    ("BoardManager", "IsReadOnlyInspectionMode"): "Steam PTR 新增只读检视状态属性（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "SetReadOnlyInspectionMode"): "Steam PTR 新增只读检视开关（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "IsStorageOpeningBlocked"): "Steam PTR 新增储物箱开关锁方法（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "IsObservedBoardViewActive"): "Steam PTR 新增观战/检视视图判断（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "AllowInteractionIgnoringSimHandlers"): "Steam PTR 新增忽略 Sim 锁属性（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "_boardStatePresentationLoadRequestVersion"): "Steam PTR 新增面板加载代次字段（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "InvalidateBoardStatePresentationLoadRequests"): "Steam PTR 新增加载代次失效方法（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "ReconcilePresentationAfterStateSyncAsync"): "Steam PTR 新增同步后表现对账方法（1.0.13269 APK 无），可选前向 Hook",
+    ("BoardManager", "RemoveCardFromAnimationQueues"): "Steam PTR 新增动画队列摘卡方法（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "ForceExitReplayState"): "Steam PTR 新增回放强退方法（1.0.13269 APK 无），调用点已判空",
+    ("BoardManager", "_skipNextReveal"): "Steam PTR 新增跳过下一次翻牌字段（1.0.13269 APK 无），调用点已判空",
+    ("ItemController", "CancelDragFromSystemTransition"): "Steam PTR 新增系统过场取消拖拽方法（1.0.13269 APK 无），调用点已判空",
+    ("AppState", "GameSimHandlerProcessing"): "Steam PTR 新增 Sim 处理状态属性（1.0.13269 APK 无），调用点已判空",
+    ("CollectionManager", "GetHeroSkinByAssetId"): "Steam PTR 新增按资产 ID 查皮肤方法（1.0.13269 APK 无），可选前向 Hook",
+    ("RunConfigurationCache", "TryGetPersistedInitializedRunState"): "Steam PTR 新增缓存对局态查询（1.0.13269 APK 无），可选前向 Hook",
+    ("RunConfigurationCache", "UpdateFromHttpClient"): "Steam PTR 新增 HTTP 刷新配置缓存方法（1.0.13269 APK 无），可选前向 Hook",
+    ("RunConfigurationData", "NumberOfDefeats"): "Steam PTR 新增败场数字段（1.0.13269 APK 无），调用点已判空",
+    ("NetworkManager", "HandleCommandErrorMessage"): "Steam PTR 新增命令错误回调（1.0.13269 APK 无），可选前向 Hook",
+    # Unity IL2CPP Android 构建托管代码裁剪的可选性能微调 / 审计 API（PC Managed DLL 100% 存活，调用点均判空）
+    ("Application", "backgroundLoadingPriority"): "Unity IL2CPP 裁剪的可选后台加载优先级属性，调用点已判空",
+    ("QualitySettings", "softParticles"): "Unity IL2CPP 裁剪的可选画质调节属性，调用点已判空",
+    ("QualitySettings", "realtimeReflectionProbes"): "Unity IL2CPP 裁剪的可选画质调节属性，调用点已判空",
+    ("QualitySettings", "anisotropicFiltering"): "Unity IL2CPP 裁剪的可选画质调节属性，调用点已判空",
+    ("QualitySettings", "skinWeights"): "Unity IL2CPP 裁剪的可选画质调节属性，调用点已判空",
+    ("QualitySettings", "asyncUploadTimeSlice"): "Unity IL2CPP 裁剪的可选异步纹理上传调节属性，调用点已判空",
+    ("QualitySettings", "asyncUploadBufferSize"): "Unity IL2CPP 裁剪的可选异步纹理上传调节属性，调用点已判空",
+    ("QualitySettings", "asyncUploadPersistentBuffer"): "Unity IL2CPP 裁剪的可选异步纹理上传调节属性，调用点已判空",
+    ("QualitySettings", "maxQueuedFrames"): "Unity IL2CPP 裁剪的可选渲染帧队列调节属性，调用点已判空",
+    ("GarbageCollector", "incrementalTimeSliceNanoseconds"): "Unity IL2CPP 裁剪的可选增量 GC 调节属性，调用点已判空",
+    ("GarbageCollector", "CollectIncremental"): "Unity IL2CPP 裁剪的可选增量 GC 触发方法，调用点已判空",
+    ("Physics", "SyncTransforms"): "Unity IL2CPP 裁剪的可选物理变换同步方法，调用点已判空",
+    ("AssetBundle", "LoadAllAssets"): "Gate3 离线审计脚本按需探测的可选重载，调用点有 LoadAllAssetsAsync 兜底",
+    ("GraphicsSettings", "defaultRenderPipeline"): "Unity IL2CPP 裁剪的可选管线属性，有 renderPipelineAsset 主路径兜底",
+    ("GC", "WaitForPendingFinalizers"): "Unity IL2CPP 裁剪的可选 GC 终结器等待方法，调用点已判空",
+    ("PlayableHandle", "GetSpeed"): "Unity IL2CPP 裁剪的可选 PlayableHandle 读速方法，调用点已判空直接写速",
+}
+
+
+def _strip_c_comments_preserve_lines(src: str) -> list[str]:
+    """剥离 C/C++ 块注释与行注释（保留字符串字面量内的 // 且严格保持 1-based 行号不变）。"""
+    def _repl_block(m: re.Match[str]) -> str:
+        return "\n" * m.group(0).count("\n")
+
+    no_block = re.sub(r"/\*.*?\*/", _repl_block, src, flags=re.S)
+    out: list[str] = []
+    for ln in no_block.splitlines():
+        in_str = False
+        esc = False
+        cut = len(ln)
+        for i, ch in enumerate(ln):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+            elif not in_str and ch == "/" and i + 1 < len(ln) and ln[i + 1] == "/":
+                cut = i
+                break
+        out.append(ln[:cut])
+    return out
+
+
+def load_android_apk_metadata_strings(android_repo: pathlib.Path) -> tuple[pathlib.Path | None, set[str]]:
+    """从真实安卓 APK 内读取 assets/bin/Data/Managed/Metadata/global-metadata.dat 全量标识符字符串池。"""
+    candidates = (
+        android_repo / "input" / "game_android_TheBazaar.apk",
+        android_repo / "build" / "_slim_base" / "lite_base.apk",
+        android_repo / "build" / "_slim_base" / "TheBazaar_Slim_ASTC6x6.apk",
+    )
+    apk_path = first_existing(*candidates)
+    if not apk_path:
+        return None, set()
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf:
+            meta_member = next((n for n in zf.namelist() if n.endswith("global-metadata.dat")), None)
+            if not meta_member:
+                return apk_path, set()
+            data = zf.read(meta_member)
+    except Exception:
+        return apk_path, set()
+
+    if len(data) < 64:
+        return apk_path, set()
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != 0xFAB11BAF:
+        return apk_path, set()
+
+    hdr = struct.unpack_from("<40I", data, 0)
+    # IL2CPP v29/v31/v39 标准 header[8]/header[9] 即 stringOffset / stringSize；自动自校验 "BoardManager"
+    str_off, str_sz = hdr[8], hdr[9]
+    if not (0 < str_off < len(data) and 0 < str_sz <= len(data) - str_off and b"BoardManager\x00" in data[str_off : str_off + str_sz]):
+        # 兜底遍历 header pair 定位含 BoardManager\0 的标识符字符串段
+        found_pair = None
+        for i in range(2, 38, 2):
+            off, sz = hdr[i], hdr[i + 1]
+            if 0 < off < len(data) and 65536 <= sz <= len(data) - off:
+                chunk = data[off : off + sz]
+                if b"BoardManager\x00" in chunk and b"CardTooltipController\x00" in chunk:
+                    found_pair = (off, sz)
+                    break
+        if not found_pair:
+            return apk_path, set()
+        str_off, str_sz = found_pair
+
+    strings: set[str] = set()
+    for raw in data[str_off : str_off + str_sz].split(b"\x00"):
+        if raw and all(32 <= b < 127 for b in raw):
+            strings.add(raw.decode("ascii"))
+    return apk_path, strings
+
+
+_RE_AN_FIND_CLASS_ASSIGN = re.compile(
+    r'\b(\w+)\s*=\s*(?:[A-Za-z0-9_:]+\s*\?\s*)?(?:BazaarCompat::)?FindClass\(\s*"([^"]*)"\s*,\s*"([^"]+)"\s*\)'
+)
+_RE_AN_FIND_CLASS_CALL = re.compile(
+    r'(?:(?P<lhs>\w+)\s*=\s*)?(?:BazaarCompat::)?FindClass\(\s*"(?P<ns>[^"]*)"\s*,\s*"(?P<name>[^"]+)"\s*\)'
+)
+_RE_AN_CLS_ALIAS = re.compile(
+    r'\b(?:Il2CppClass\s*\*\s*)?(\w+)\s*=\s*(?:BazaarCompat::)?(g_cls\w+|cls\w+|s_cls\w+)\s*;'
+)
+_RE_AN_REFLECT_CALL = re.compile(
+    r'(?:(?P<lhs>(?:[A-Za-z0-9_]+::)?\w+)\s*=\s*)?'
+    r'(?:[A-Za-z0-9_.*&!()\s<>:]+\?\s*)?'
+    r'(?:BazaarCompat::|g_il2cpp\.)?'
+    r'(?P<fn>FindMethodByNameAndParamTypes|FindMethodByNameAndParams|FindMethodInHierarchyBridge|FindMethodInHierarchy|FindMethod|'
+    r'FindFieldInHierarchy|FindField|FindPropGetterInHierarchy|FindPropSetterInHierarchy|FindBridgePropSetterInHierarchy|'
+    r'FindNestedClass|class_get_method_from_name|class_get_field_from_name|class_get_property_from_name)\s*'
+    r'\(\s*(?P<cls_expr>[^,\n;]+?)\s*,\s*"(?P<name>[^"]+)"'
+    r'(?:\s*,\s*(?P<arity>-?\d+))?'
+)
+_RE_AN_REFLECT_HEAD = re.compile(
+    r"\b(?:FindMethodByNameAndParamTypes|FindMethodByNameAndParams|FindMethodInHierarchyBridge|FindMethodInHierarchy|FindMethod|"
+    r"FindFieldInHierarchy|FindField|FindPropGetterInHierarchy|FindPropSetterInHierarchy|FindBridgePropSetterInHierarchy|"
+    r"FindNestedClass|class_get_method_from_name|class_get_field_from_name|class_get_property_from_name)\s*\("
+)
+_RE_AN_READ_STR_PROP = re.compile(
+    r'\bReadStringProperty\s*\(\s*[^,\n;]+?\s*,\s*"([^"]+)"\s*\)'
+)
+
+
+def extract_android_reflection_lookups_from_sources(
+    source_map: dict[str, str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """静态提取 Android C++ 源代码中全部 FindClass 组、成员反射查找与 ReadStringProperty 列表。"""
+    # Pass 1: 收集全仓全局类指针（g_cls* / s_cls*）
+    global_cls: dict[str, list[str]] = defaultdict(list)
+    stripped_files: dict[str, list[str]] = {}
+    for fname, raw_src in sorted(source_map.items()):
+        lines = _strip_c_comments_preserve_lines(raw_src)
+        stripped_files[fname] = lines
+        for ln in lines:
+            for m in _RE_AN_FIND_CLASS_ASSIGN.finditer(ln):
+                var, ns, name = m.group(1), m.group(2), m.group(3)
+                if var.startswith(("g_", "s_")):
+                    full = f"{ns}.{name}".strip(".")
+                    if full not in global_cls[var]:
+                        global_cls[var].append(full)
+
+    class_groups: list[dict[str, Any]] = []
+    member_lookups: list[dict[str, Any]] = []
+    read_str_props: list[dict[str, Any]] = []
+
+    # Pass 2: 逐文件按函数作用域解析（支持 namespace 缩进函数重置 lcls + 1~3 行跨行反射调用）
+    for fname, lines in stripped_files.items():
+        lcls: dict[str, list[str]] = {k: list(v) for k, v in global_cls.items()}
+        seen_lookups: set[tuple[int, str, str, int]] = set()
+        for idx, ln in enumerate(lines, 1):
+            stripped_ln = ln.strip()
+            if (
+                "=" not in stripped_ln
+                and not stripped_ln.endswith(";")
+                and not stripped_ln.startswith(("if", "else", "for", "while", "switch", "return", "case", "catch", "namespace", "struct", "class"))
+                and re.match(r"^\s*(?:static\s+|inline\s+)?(?:const\s+)?[A-Za-z_][\w:*&<>\s]+\s+\w+\s*\(", ln)
+            ):
+                lcls = {k: list(v) for k, v in global_cls.items()}
+
+            for m in _RE_AN_FIND_CLASS_ASSIGN.finditer(ln):
+                var, ns, name = m.group(1), m.group(2), m.group(3)
+                full = f"{ns}.{name}".strip(".")
+                prev_ln = lines[idx - 2] if idx >= 2 else ""
+                is_fb = (f"if (!{var})" in ln) or ("||" in ln[:m.start()]) or (f"!{var}" in prev_ln)
+                if is_fb and var in lcls:
+                    if full not in lcls[var]:
+                        lcls[var].append(full)
+                else:
+                    lcls[var] = [full]
+
+            # 归并同类短名在相邻 <=10 行内的 FindClass 回退链（覆盖 if(!c) c=... 与 if(c1=...) else if(c2=...)）
+            for m in _RE_AN_FIND_CLASS_CALL.finditer(ln):
+                lhs, ns, name = (m.group("lhs") or ""), m.group("ns"), m.group("name")
+                full = f"{ns}.{name}".strip(".")
+                short_base = name.split("+")[-1]
+                if (
+                    class_groups
+                    and class_groups[-1]["file"] == fname
+                    and class_groups[-1]["shortBase"] == short_base
+                    and (idx - class_groups[-1]["lastLine"]) <= 10
+                ):
+                    if full not in class_groups[-1]["candidates"]:
+                        class_groups[-1]["candidates"].append(full)
+                    class_groups[-1]["lastLine"] = idx
+                else:
+                    class_groups.append({
+                        "file": fname,
+                        "line": idx,
+                        "lastLine": idx,
+                        "lhs": lhs,
+                        "shortBase": short_base,
+                        "candidates": [full],
+                    })
+
+            for m in _RE_AN_CLS_ALIAS.finditer(ln):
+                dst, src = m.group(1), m.group(2)
+                if src in lcls:
+                    lcls[dst] = list(lcls[src])
+
+            for m in _RE_AN_READ_STR_PROP.finditer(ln):
+                read_str_props.append({"file": fname, "line": idx, "prop": m.group(1)})
+
+            def _record_reflect_match(m: re.Match[str], line_no: int) -> None:
+                fn = m.group("fn")
+                lhs = (m.group("lhs") or "").strip()
+                cls_expr = m.group("cls_expr").strip()
+                member = m.group("name")
+                arity = m.group("arity")
+                arity_int = int(arity) if arity is not None else -1
+                dedup_key = (line_no, fn, member, arity_int)
+                if dedup_key in seen_lookups:
+                    return
+                seen_lookups.add(dedup_key)
+                cls_key = cls_expr.split("::")[-1].strip()
+                m_inl = _RE_AN_FIND_CLASS_CALL.search(cls_expr)
+                if m_inl:
+                    cands = [f"{m_inl.group('ns')}.{m_inl.group('name')}".strip(".")]
+                elif cls_key in lcls:
+                    cands = list(lcls[cls_key])
+                elif cls_key in global_cls:
+                    cands = list(global_cls[cls_key])
+                else:
+                    cands = []
+
+                if "Field" in fn or fn == "class_get_field_from_name":
+                    kind = "field"
+                elif "PropGetter" in fn:
+                    kind = "prop_get"
+                elif "PropSetter" in fn:
+                    kind = "prop_set"
+                elif fn == "class_get_property_from_name":
+                    kind = "prop"
+                elif "Nested" in fn:
+                    kind = "nested"
+                else:
+                    kind = "method"
+
+                member_lookups.append({
+                    "idx": len(member_lookups),
+                    "file": fname,
+                    "line": line_no,
+                    "fn": fn,
+                    "kind": kind,
+                    "lhs": lhs,
+                    "clsExpr": cls_expr,
+                    "clsCandidates": cands,
+                    "member": member,
+                    "arity": arity_int,
+                })
+
+            single_line_spans: list[tuple[int, int]] = []
+            for m in _RE_AN_REFLECT_CALL.finditer(ln):
+                single_line_spans.append((m.start(), m.end()))
+                _record_reflect_match(m, idx)
+
+            # 跨行折行调用（1~3 行）：若当前行出现反射函数头但未被单行正则匹配，拼接后续至多 2 行精确提取并保留起始行号
+            for hm in _RE_AN_REFLECT_HEAD.finditer(ln):
+                if any(s <= hm.start() < e for s, e in single_line_spans):
+                    continue
+                if idx < len(lines):
+                    joined = " ".join(s.strip() for s in lines[idx - 1 : min(len(lines), idx + 3)])
+                    for mm in _RE_AN_REFLECT_CALL.finditer(joined):
+                        if mm.group("fn") in ln[hm.start() : hm.end()]:
+                            _record_reflect_match(mm, idx)
+                            break
+
+    return class_groups, member_lookups, read_str_props
+
+
+ANDROID_CECIL_AUDIT_PS1_SCRIPT = r"""
+param(
+    [string]$CecilDll,
+    [string]$ManagedDir,
+    [string]$InputJson,
+    [string]$OutputJson
+)
+
+$ErrorActionPreference = "Stop"
+Add-Type -Path $CecilDll
+
+$spec = Get-Content -Raw -Encoding UTF8 $InputJson | ConvertFrom-Json
+
+$resolver = New-Object Mono.Cecil.DefaultAssemblyResolver
+$resolver.AddSearchDirectory($ManagedDir)
+$rp = New-Object Mono.Cecil.ReaderParameters
+$rp.AssemblyResolver = $resolver
+$rp.ReadSymbols = $false
+
+$exactTypeMap = @{}
+$shortTypeMap = @{}
+$dllFiles = Get-ChildItem -Path $ManagedDir -Filter "*.dll" | Sort-Object {
+    if ($_.Name -in @("TheBazaarRuntime.dll", "BazaarGameClient.dll", "BazaarGameShared.dll", "BazaarBattleService.dll", "Assembly-CSharp.dll")) { 0 }
+    elseif ($_.Name -like "Bazaar*" -or $_.Name -like "TheBazaar*" -or $_.Name -like "Tempo*") { 1 }
+    else { 2 }
+}, Name
+
+foreach ($f in $dllFiles) {
+    try {
+        $asm = [Mono.Cecil.AssemblyDefinition]::ReadAssembly($f.FullName, $rp)
+        foreach ($t in $asm.MainModule.GetTypes()) {
+            $full = $t.FullName
+            $rec = @{ Type = $t; Assembly = $f.Name }
+            if (-not $exactTypeMap.ContainsKey($full)) {
+                $exactTypeMap[$full] = $rec
+            }
+            if ($full.Contains('/')) {
+                $clrFull = $full.Replace('/', '+')
+                if (-not $exactTypeMap.ContainsKey($clrFull)) {
+                    $exactTypeMap[$clrFull] = $rec
+                }
+            }
+            if (-not $shortTypeMap.ContainsKey($t.Name)) {
+                $shortTypeMap[$t.Name] = New-Object System.Collections.ArrayList
+            }
+            [void]$shortTypeMap[$t.Name].Add($rec)
+        }
+    } catch {}
+}
+
+function Get-Hierarchy($td) {
+    $list = @()
+    $cur = $td
+    $depth = 0
+    while ($null -ne $cur -and $depth -lt 15) {
+        $list += $cur
+        if ($null -eq $cur.BaseType) { break }
+        $bk = $cur.BaseType.FullName
+        if ($exactTypeMap.ContainsKey($bk)) {
+            $cur = $exactTypeMap[$bk].Type
+        } else {
+            try { $cur = $cur.BaseType.Resolve() } catch { break }
+        }
+        $depth++
+    }
+    return $list
+}
+
+function Resolve-TypeRecords([string]$cand) {
+    if (-not $cand) { return @() }
+    if ($exactTypeMap.ContainsKey($cand)) { return @($exactTypeMap[$cand]) }
+    # 若候选带命名空间但未精确命中，不再盲退到其他命名空间同名类，由 classGroups 抓出命名空间错配！
+    if (-not $cand.Contains('.') -and $shortTypeMap.ContainsKey($cand)) {
+        return @($shortTypeMap[$cand])
+    }
+    return @()
+}
+
+# 1. 原有 Stage 5 Android SafeInstallHook 存活核验
+$hookResults = @()
+foreach ($h in @($spec.hooks)) {
+    if ($null -eq $h) { continue }
+    $tname = [string]$h.typeName
+    $mname = [string]$h.methodName
+    $isBclOrOpt = ($tname -like "System.*" -or $tname -like "Sentry*" -or $tname -like "UnityEngine.*")
+    $entry = $null
+    foreach ($cand in ($tname -split '\|')) {
+        $recs = @(Resolve-TypeRecords $cand)
+        if ($recs.Count -gt 0) { $entry = $recs[0]; break }
+        if ($cand.Contains('.')) {
+            $short = $cand.Split('.')[-1]
+            if ($shortTypeMap.ContainsKey($short)) { $entry = $shortTypeMap[$short][0]; break }
+        }
+    }
+    if ($null -eq $entry) {
+        $hookResults += [PSCustomObject]@{
+            file = $h.file; line = $h.line; typeName = $tname; methodName = $mname;
+            status = $(if ($isBclOrOpt) { "OPTIONAL_OR_BCL" } else { "MISSING_TYPE" })
+        }
+        continue
+    }
+    $hier = Get-Hierarchy $entry.Type
+    $found = $false
+    foreach ($ht in $hier) {
+        foreach ($mm in $ht.Methods) {
+            if ($mm.Name -eq $mname) { $found = $true; break }
+        }
+        if ($found) { break }
+    }
+    $hookResults += [PSCustomObject]@{
+        file = $h.file; line = $h.line; typeName = $tname; methodName = $mname;
+        status = $(if ($found) { "ALIVE" } else { "DEAD_PATCH" })
+    }
+}
+
+# 2. v17.2 FindClass 精确 (ns, name) 对校验
+$classGroupResults = @()
+$cgIdx = 0
+foreach ($cg in @($spec.classGroups)) {
+    if ($null -eq $cg) { continue }
+    $matchedExact = $false
+    foreach ($cand in @($cg.candidates)) {
+        if ($cand -and $exactTypeMap.ContainsKey($cand)) { $matchedExact = $true; break }
+    }
+    if ($matchedExact) {
+        $classGroupResults += [PSCustomObject]@{ idx = $cgIdx; status = "OK"; actual = @() }
+    } else {
+        $shortBase = [string]$cg.shortBase
+        $actuals = @()
+        if ($shortBase -and $shortTypeMap.ContainsKey($shortBase)) {
+            $actuals = @($shortTypeMap[$shortBase] | ForEach-Object { $_.Type.FullName } | Select-Object -Unique)
+        }
+        $st = if ($actuals.Count -gt 0) { "WRONG_NAMESPACE" } else { "MISSING_CLASS" }
+        $classGroupResults += [PSCustomObject]@{ idx = $cgIdx; status = $st; actual = $actuals }
+    }
+    $cgIdx++
+}
+
+# 3. v17.2 全量成员反射查找核验（精确继承链 + A 类显式接口名检测 + 属性/字段错配 + 参数个数错配）
+$memberResults = @()
+foreach ($q in @($spec.memberLookups)) {
+    if ($null -eq $q) { continue }
+    $cands = @($q.clsCandidates)
+    $resolvedTypes = @()
+    foreach ($c in $cands) {
+        $recs = @(Resolve-TypeRecords $c)
+        foreach ($r in $recs) { $resolvedTypes += $r.Type }
+    }
+    if ($resolvedTypes.Count -eq 0) {
+        $memberResults += [PSCustomObject]@{ idx = $q.idx; status = "UNRESOLVED_CLASS"; detail = "" }
+        continue
+    }
+
+    $kind = [string]$q.kind
+    $member = [string]$q.member
+    $arity = [int]$q.arity
+    $foundExact = $false
+    $foundArityMismatch = @()
+    $explicitMatches = @()
+    $foundPropInstead = $false
+
+    foreach ($td in $resolvedTypes) {
+        $hier = Get-Hierarchy $td
+        foreach ($h in $hier) {
+            if ($kind -eq "field") {
+                foreach ($fl in $h.Fields) {
+                    if ($fl.Name -eq $member) { $foundExact = $true; break }
+                }
+                if (-not $foundExact) {
+                    foreach ($pr in $h.Properties) {
+                        if ($pr.Name -eq $member) { $foundPropInstead = $true }
+                    }
+                }
+            } elseif ($kind -eq "prop_get" -or $kind -eq "prop_set" -or $kind -eq "prop") {
+                $targetM = if ($kind -eq "prop_get") { "get_" + $member } elseif ($kind -eq "prop_set") { "set_" + $member } else { "" }
+                foreach ($pr in $h.Properties) {
+                    if ($pr.Name -eq $member) {
+                        if ($kind -eq "prop") { $foundExact = $true }
+                        elseif ($kind -eq "prop_get" -and $null -ne $pr.GetMethod) { $foundExact = $true }
+                        elseif ($kind -eq "prop_set" -and $null -ne $pr.SetMethod) { $foundExact = $true }
+                    }
+                    if ($pr.Name.EndsWith("." + $member)) {
+                        $explicitMatches += ($h.FullName + "::" + $pr.Name)
+                    }
+                }
+                if (-not $foundExact -and $targetM) {
+                    foreach ($mm in $h.Methods) {
+                        if ($mm.Name -eq $targetM) { $foundExact = $true }
+                        elseif ($mm.Name.EndsWith("." + $targetM)) {
+                            $explicitMatches += ($h.FullName + "::" + $mm.Name)
+                        }
+                    }
+                }
+            } elseif ($kind -eq "nested") {
+                foreach ($nt in $h.NestedTypes) {
+                    if ($nt.Name -eq $member) { $foundExact = $true; break }
+                }
+            } else {
+                foreach ($mm in $h.Methods) {
+                    if ($mm.Name -eq $member) {
+                        if ($arity -lt 0 -or $mm.Parameters.Count -eq $arity) {
+                            $foundExact = $true
+                        } else {
+                            $foundArityMismatch += "$($mm.Name)($($mm.Parameters.Count))"
+                        }
+                    } elseif ($mm.Name.EndsWith("." + $member)) {
+                        if ($arity -lt 0 -or $mm.Parameters.Count -eq $arity) {
+                            $explicitMatches += ($h.FullName + "::" + $mm.Name + "(" + $mm.Parameters.Count + ")")
+                        }
+                    }
+                }
+            }
+            if ($foundExact) { break }
+        }
+        if ($foundExact) { break }
+    }
+
+    if ($foundExact) {
+        $memberResults += [PSCustomObject]@{ idx = $q.idx; status = "OK"; detail = "" }
+    } elseif ($explicitMatches.Count -gt 0) {
+        $memberResults += [PSCustomObject]@{ idx = $q.idx; status = "EXPLICIT_INTERFACE_BUG"; detail = (($explicitMatches | Select-Object -Unique) -join "; ") }
+    } elseif ($foundArityMismatch.Count -gt 0) {
+        $memberResults += [PSCustomObject]@{ idx = $q.idx; status = "ARITY_MISMATCH"; detail = (($foundArityMismatch | Select-Object -Unique) -join "; ") }
+    } elseif ($foundPropInstead) {
+        $memberResults += [PSCustomObject]@{ idx = $q.idx; status = "IS_PROPERTY_NOT_FIELD"; detail = "目标层级上存在同名 Property 而非 Field（请改用 FindPropGetterInHierarchy 或 <Prop>k__BackingField）" }
+    } else {
+        $memberResults += [PSCustomObject]@{ idx = $q.idx; status = "MISSING_ON_CLASS"; detail = "" }
+    }
+}
+
+[PSCustomObject]@{
+    hooks = $hookResults
+    classGroups = $classGroupResults
+    memberLookups = $memberResults
+} | ConvertTo-Json -Depth 7 | Set-Content -Path $OutputJson -Encoding UTF8
+"""
+
+
+def _is_optional_apk_member(cls_candidates: list[str], member: str) -> bool:
+    for c in cls_candidates:
+        short = c.split(".")[-1].split("+")[-1]
+        if (short, member) in ANDROID_REFLECTION_OPTIONAL_APK_MEMBERS:
+            return True
+    return False
+
+
+def _member_exists_in_apk_meta(item: dict[str, Any], meta_strings: set[str]) -> bool:
+    m = item["member"]
+    k = item["kind"]
+    if k == "prop_get":
+        return (m in meta_strings) or (("get_" + m) in meta_strings)
+    if k == "prop_set":
+        return (m in meta_strings) or (("set_" + m) in meta_strings)
+    if k == "prop":
+        return (m in meta_strings) or (("get_" + m) in meta_strings) or (("set_" + m) in meta_strings)
+    return m in meta_strings
+
+
+def run_android_il2cpp_reflection_gate(
+    source_map: dict[str, str],
+    a_hooks: list[dict[str, Any]],
+    managed_dir: pathlib.Path | None,
+    cecil_dll: pathlib.Path | None,
+    apk_meta_strings: set[str],
+) -> tuple[list[str], list[str], dict[str, Any], list[dict[str, Any]]]:
+    """
+    v17.2 Android C++ 反射查找全量静态体检引擎（IL2CPP Reflection Gate）：
+      单次 Mono.Cecil 进程同时完成：
+        1) 原有 SafeInstallHook 符号存活核验；
+        2) 全部 FindClass(ns, name) 精确命名空间组校验；
+        3) 全部 FindMethod/FindField/FindProp/FindNested 成员反射查找（A 类显式接口名坑 + B 类零命中死符号/属性当字段/参数错配）。
+    """
+    checks_passed: list[str] = []
+    violations: list[str] = []
+    class_groups, member_lookups, read_str_props = extract_android_reflection_lookups_from_sources(source_map)
+    summary: dict[str, Any] = {
+        "scannedClassGroups": len(class_groups),
+        "scannedMemberLookups": len(member_lookups),
+        "scannedReadStringProps": len(read_str_props),
+        "apkMetaStringsCount": len(apk_meta_strings),
+        "explicitInterfaceBugs": 0,
+        "wrongNamespaceBugs": 0,
+        "zeroHitDeadLookups": 0,
+        "optionalNewerApkAllowed": 0,
+    }
+
+    if not (managed_dir and managed_dir.is_dir() and cecil_dll and cecil_dll.is_file()):
+        # 无 Managed DLL 时仅做 APK global-metadata.dat 存在性兜底
+        hook_rows: list[dict[str, Any]] = []
+        if apk_meta_strings:
+            for item in member_lookups:
+                if not _member_exists_in_apk_meta(item, apk_meta_strings) and not _is_optional_apk_member(item["clsCandidates"], item["member"]):
+                    summary["zeroHitDeadLookups"] += 1
+                    violations.append(
+                        f"[Android IL2CPP Reflection B-Class ZeroHit] {item['file']}:{item['line']} {item['fn']}({item['clsExpr']}, \"{item['member']}\") 在 APK global-metadata.dat 全库 0 命中"
+                    )
+        return checks_passed, violations, summary, hook_rows
+
+    with tempfile.TemporaryDirectory(prefix="compat_doctor_android_v172_") as td:
+        tp = pathlib.Path(td)
+        ps1 = tp / "audit_android.ps1"
+        inj = tp / "in.json"
+        outj = tp / "out.json"
+        ps1.write_text(ANDROID_CECIL_AUDIT_PS1_SCRIPT, encoding="utf-8")
+        inj.write_text(
+            json.dumps(
+                {
+                    "hooks": a_hooks,
+                    "classGroups": class_groups,
+                    "memberLookups": member_lookups,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                "pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(ps1),
+                "-CecilDll", str(cecil_dll),
+                "-ManagedDir", str(managed_dir),
+                "-InputJson", str(inj),
+                "-OutputJson", str(outj),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        if proc.returncode != 0 or not outj.is_file():
+            violations.append(
+                f"[Android IL2CPP Reflection] Mono.Cecil 离线反射核验失败 (exit={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+            return checks_passed, violations, summary, []
+        cd = json.loads(outj.read_text(encoding="utf-8-sig"))
+
+    hook_rows = cd.get("hooks") or []
+    if isinstance(hook_rows, dict):
+        hook_rows = [hook_rows]
+    cg_rows = cd.get("classGroups") or []
+    if isinstance(cg_rows, dict):
+        cg_rows = [cg_rows]
+    ml_rows = cd.get("memberLookups") or []
+    if isinstance(ml_rows, dict):
+        ml_rows = [ml_rows]
+
+    # A) FindClass 精确命名空间组校验
+    for cg, res in zip(class_groups, cg_rows):
+        st = res.get("status", "OK")
+        if st == "OK":
+            continue
+        cands = cg["candidates"]
+        if any(c in ANDROID_REFLECTION_OPTIONAL_APK_CLASSES for c in cands):
+            summary["optionalNewerApkAllowed"] += 1
+            continue
+        actuals = res.get("actual") or []
+        if isinstance(actuals, str):
+            actuals = [actuals]
+        summary["wrongNamespaceBugs"] += 1
+        if st == "WRONG_NAMESPACE":
+            violations.append(
+                f"[Android IL2CPP Reflection WrongNamespace] {cg['file']}:{cg['line']} FindClass 候选 {cands} 全部落空（静默 nullptr），实际类型为 {actuals}"
+            )
+        else:
+            violations.append(
+                f"[Android IL2CPP Reflection MissingClass] {cg['file']}:{cg['line']} FindClass 候选 {cands} 在 Managed DLL 全库 0 命中"
+            )
+
+    # B) 成员查找归并回退链（1. 同文件同 lhs <=6 行；2. 同文件同类同成员名 <=6 行防 field/prop 与 5/6 参双绑误报）
+    ml_by_idx = {r["idx"]: r for r in ml_rows}
+    for item in member_lookups:
+        r = ml_by_idx.get(item["idx"], {"status": "UNRESOLVED_CLASS", "detail": ""})
+        item["cecilStatus"] = r["status"]
+        item["cecilDetail"] = r.get("detail") or ""
+        item["inApkMeta"] = (not apk_meta_strings) or _member_exists_in_apk_meta(item, apk_meta_strings)
+
+    # 按同 lhs 建回退组
+    lhs_groups: list[list[dict[str, Any]]] = []
+    for item in member_lookups:
+        if (
+            item["lhs"]
+            and lhs_groups
+            and lhs_groups[-1][-1]["file"] == item["file"]
+            and lhs_groups[-1][-1]["lhs"] == item["lhs"]
+            and (item["line"] - lhs_groups[-1][-1]["line"]) <= 6
+        ):
+            lhs_groups[-1].append(item)
+        else:
+            lhs_groups.append([item])
+    for grp in lhs_groups:
+        grp_cecil_ok = any(x["cecilStatus"] == "OK" for x in grp)
+        grp_meta_ok = any(x["inApkMeta"] for x in grp)
+        grp_has_explicit = any("." in x["member"] and not x["member"].startswith(".") for x in grp)
+        for x in grp:
+            x["groupCecilOk"] = grp_cecil_ok
+            x["groupMetaOk"] = grp_meta_ok
+            x["groupHasExplicit"] = grp_has_explicit
+
+    # 识别同文件同类同成员名相邻双绑（如 FindField + FindPropGetter 或 SpawnCards(5) + SpawnCards(6)）
+    sibling_ok_indices: set[int] = set()
+    for i, a in enumerate(member_lookups):
+        if a["cecilStatus"] == "OK":
+            continue
+        a_cls = tuple(a["clsCandidates"])
+        if not a_cls:
+            continue
+        for j in range(max(0, i - 8), min(len(member_lookups), i + 9)):
+            if i == j:
+                continue
+            b = member_lookups[j]
+            if (
+                b["file"] == a["file"]
+                and abs(b["line"] - a["line"]) <= 6
+                and b["member"] == a["member"]
+                and tuple(b["clsCandidates"]) == a_cls
+                and b["cecilStatus"] == "OK"
+            ):
+                sibling_ok_indices.add(a["idx"])
+                break
+
+    for item in member_lookups:
+        st = item["cecilStatus"]
+        has_working_fallback = item["groupCecilOk"] or (item["idx"] in sibling_ok_indices)
+        is_opt = _is_optional_apk_member(item["clsCandidates"], item["member"])
+
+        # A 类（显式接口名坑）：目标类仅有显式接口名（如 INodeSequence.ReturnToPool）却只搜了裸名！
+        if st == "EXPLICIT_INTERFACE_BUG":
+            if not item["groupHasExplicit"]:
+                summary["explicitInterfaceBugs"] += 1
+                violations.append(
+                    f"[Android IL2CPP Reflection A-Class ExplicitInterface] {item['file']}:{item['line']} "
+                    f"{item['fn']}({item['clsCandidates']}, \"{item['member']}\") 仅搜裸名静默返回 nullptr，"
+                    f"目标类实际只存在显式接口名: {item['cecilDetail']}"
+                )
+            continue
+
+        # B 类（类层级实查失败且无有效回退链）
+        if st in ("MISSING_ON_CLASS", "IS_PROPERTY_NOT_FIELD", "ARITY_MISMATCH"):
+            if has_working_fallback:
+                continue
+            if is_opt:
+                summary["optionalNewerApkAllowed"] += 1
+                continue
+            summary["zeroHitDeadLookups"] += 1
+            detail_part = f" ({item['cecilDetail']})" if item["cecilDetail"] else ""
+            violations.append(
+                f"[Android IL2CPP Reflection B-Class {st}] {item['file']}:{item['line']} "
+                f"{item['fn']}({item['clsCandidates']}, \"{item['member']}\", arity={item['arity']}) 0 命中静默 nullptr{detail_part}"
+            )
+            continue
+
+        # C 类（APK 真实 global-metadata.dat 全库 0 命中：区分已声明的可选新版/裁剪符号 vs 静默死查找）
+        if apk_meta_strings and not item["inApkMeta"]:
+            if item["groupMetaOk"] or (item["idx"] in sibling_ok_indices):
+                continue
+            if is_opt:
+                summary["optionalNewerApkAllowed"] += 1
+                continue
+            summary["zeroHitDeadLookups"] += 1
+            violations.append(
+                f"[Android IL2CPP Reflection B-Class ZeroHitApkMeta] {item['file']}:{item['line']} "
+                f"{item['fn']}({item['clsCandidates'] or item['clsExpr']}, \"{item['member']}\") 在真实 APK global-metadata.dat 0 命中且未在可选白名单带理由声明"
+            )
+
+    # D) ReadStringProperty 属性名在 APK global-metadata.dat 存在性校验
+    if apk_meta_strings:
+        for rp in read_str_props:
+            p = rp["prop"]
+            if p not in apk_meta_strings and ("get_" + p) not in apk_meta_strings:
+                summary["zeroHitDeadLookups"] += 1
+                violations.append(
+                    f"[Android IL2CPP Reflection B-Class ReadStringProperty] {rp['file']}:{rp['line']} ReadStringProperty(..., \"{p}\") 在真实 APK global-metadata.dat 0 命中"
+                )
+
+    if not violations:
+        checks_passed.append(
+            f"Layer4 Android IL2CPP 全量反射体检通过（已扫 {len(class_groups)} 组 FindClass + {len(member_lookups)} 处成员反射 + {len(read_str_props)} 处 ReadStringProperty，"
+            f"校验 APK {len(apk_meta_strings):,} 元数据字符串：0 显式接口名坑 / 0 错命名空间 / 0 未声明死反射，已登记可选新版/裁剪符号 {summary['optionalNewerApkAllowed']} 处）"
+        )
+
+    return checks_passed, violations, summary, hook_rows
+
+
+def run_self_test_il2cpp_reflection(
+    android_repo: pathlib.Path,
+    managed_dir: pathlib.Path | None,
+    cecil_dll: pathlib.Path | None,
+) -> int:
+    """正反例隔离自证（零触碰真实安卓源码）：验证把 INodeSequence.ReturnToPool 改回裸 ReturnToPool 等 5 类地雷 100% 精准拦住。"""
+    _, apk_meta = load_android_apk_metadata_strings(android_repo)
+    if not (managed_dir and managed_dir.is_dir() and cecil_dll and cecil_dll.is_file()):
+        print("[compat_doctor] ❌ 缺少 Steam Managed DLL 或 Mono.Cecil.dll，无法运行 IL2CPP 反射自测", file=sys.stderr)
+        return 2
+
+    # 1. 负向地雷测试（6 类致命静默 nullptr 含跨行折行查找，必须 100% 精准命中）
+    bad_src = {
+        "synthetic_bad.hpp": "\n".join([
+            'namespace DemoNs {',
+            '    static void BadInit() {',
+            '        Il2CppClass* clsNodeComp = FindClass("TheBazaar.SequenceFramework", "NodeSequenceComponent");',
+            '        const MethodInfo* mBadRet = FindMethodInHierarchy(clsNodeComp, "ReturnToPool", 0);',
+            '        Il2CppClass* clsTp = FindClass("TheBazaar.UI.Tooltips", "TooltipParentComponent");',
+            '        const MethodInfo* mBadHide = FindMethodInHierarchy(clsTp, "HideAllTooltips", 0);',
+            '        Il2CppClass* clsCh = FindClass("TheBazaar.UI", "CanvasHiderComponent");',
+            '        Il2CppClass* clsTween = FindClass("DG.Tweening", "Tween");',
+            '        FieldInfo* fBadActive = FindFieldInHierarchy(clsTween, "active");',
+            '        Il2CppClass* clsInputSys = FindClass("UnityEngine.InputSystem", "InputSystem");',
+            '        const MethodInfo* mBadDisable = FindMethodByNameAndParams(clsInputSys, "DisableDevice", 1);',
+            '        const MethodInfo* mBadMultiline = BazaarCompat::FindMethodInHierarchy(',
+            '            clsTp, "DefinitelyNonExistentWrappedMethod", 0);',
+            '    }',
+            '}',
+        ])
+    }
+    _, bad_vios, bad_sum, _ = run_android_il2cpp_reflection_gate(bad_src, [], managed_dir, cecil_dll, apk_meta)
+    has_a_explicit = any("A-Class ExplicitInterface" in v and "ReturnToPool" in v for v in bad_vios)
+    has_b_hide = any("HideAllTooltips" in v for v in bad_vios)
+    has_wrong_ns = any("WrongNamespace" in v and "CanvasHiderComponent" in v for v in bad_vios)
+    has_prop_field = any("IS_PROPERTY_NOT_FIELD" in v and "active" in v for v in bad_vios)
+    has_arity = any("ARITY_MISMATCH" in v and "DisableDevice" in v for v in bad_vios)
+    has_multiline = any("DefinitelyNonExistentWrappedMethod" in v for v in bad_vios)
+
+    # 2. 正向合规测试（含缩进函数隔离验证与跨行合规调用，必须 0 误报）
+    good_src = {
+        "synthetic_good.hpp": "\n".join([
+            'namespace DemoNs {',
+            '    static void GoodInitA() {',
+            '        Il2CppClass* clsTmp = FindClass("TheBazaar.SequenceFramework", "NodeSequenceComponent");',
+            '        const MethodInfo* mGoodRet = FindMethodInHierarchy(',
+            '            clsTmp, "TheBazaar.SequenceFramework.INodeSequence.ReturnToPool", 0);',
+            '    }',
+            '    static void GoodInitB() {',
+            '        Il2CppClass* clsTp = FindClass("TheBazaar.UI.Tooltips", "TooltipParentComponent");',
+            '        const MethodInfo* mGoodHide = FindMethodInHierarchy(clsTp, "HideCardTooltipController", 0);',
+            '        Il2CppClass* clsCh = FindClass("TheBazaar.SequenceFramework", "CanvasHiderComponent");',
+            '        const MethodInfo* mGoodVis = FindMethodInHierarchy(clsCh, "SetVisibility", 1);',
+            '        Il2CppClass* clsTween = FindClass("DG.Tweening", "Tween");',
+            '        const MethodInfo* mGoodActive = FindPropGetterInHierarchy(clsTween, "active");',
+            '        Il2CppClass* clsInputSys = FindClass("UnityEngine.InputSystem", "InputSystem");',
+            '        const MethodInfo* mGoodDisable = FindMethodByNameAndParams(clsInputSys, "DisableDevice", 2);',
+            '        Il2CppClass* clsData = FindClass("TheBazaar", "Data");',
+            '        FieldInfo* fEnt = FindFieldInHierarchy(clsData, "Entities");',
+            '        const MethodInfo* mEnt = FindPropGetterInHierarchy(clsData, "Entities");',
+            '    }',
+            '}',
+        ])
+    }
+    _, good_vios, _, _ = run_android_il2cpp_reflection_gate(good_src, [], managed_dir, cecil_dll, apk_meta)
+
+    if not (has_a_explicit and has_b_hide and has_wrong_ns and has_prop_field and has_arity and has_multiline) or good_vios:
+        print("[compat_doctor] ❌ IL2CPP_REFLECTION_SELF_TEST_FAILED", file=sys.stderr)
+        print("  bad_vios:", bad_vios, file=sys.stderr)
+        print("  good_vios:", good_vios, file=sys.stderr)
+        return 1
+
+    print(
+        f"[compat_doctor] IL2CPP_REFLECTION_SELF_TEST_PASSED=True "
+        f"(6/6 致命反射地雷 100% 精准拦住: A-Class ExplicitInterface ReturnToPool={has_a_explicit}, "
+        f"ZeroHit HideAllTooltips={has_b_hide}, WrongNamespace CanvasHider={has_wrong_ns}, "
+        f"PropAsField Tween.active={has_prop_field}, ArityMismatch DisableDevice(1)={has_arity}, "
+        f"MultilineWrapped={has_multiline}; 正向 0 误报, apkMetaStrings={len(apk_meta):,})"
+    )
+    return 0
 
 
 def run_layer3_hook_parity_gate(
@@ -2016,7 +2893,7 @@ def run_layer3_hook_parity_gate(
 
     if not violations:
         checks_passed.append(
-            f"Layer3 核心稳定域双端 Hook 差异矩阵通过（12 类共 {len(pc_core)} 项 PC 钩子：PARITY_OK {len(parity_ok)} 项 + 显式登记 PC-only {len(allowlisted_pc_only)} 项，0 项漏登记）"
+            f"Layer3 核心稳定域双端 Hook 差异矩阵通过（{len(effective_locked)} 类共 {len(pc_core)} 项 PC 钩子：PARITY_OK {len(parity_ok)} 项 + 显式登记 PC-only {len(allowlisted_pc_only)} 项，0 项漏登记）"
         )
 
     return checks_passed, violations, summary
@@ -2246,50 +3123,45 @@ def run_stage5_architecture_audit(
         violations.extend(v17_errs)
     else:
         checks_passed.append(
-            f"v17.1 防反噬硬门禁（Rule A–E/H/I）通过：已扫双仓 {v17_scanned} 份核心源码，0 处裸 new PlayerState / 裸弹体 StopAllCoroutines / 未守卫 FaceUp / 丑 UI 回流 / 丢异常堆栈 / 影子真值副本 / 散装附魔裸写"
+            f"v17.2 防反噬硬门禁（Rule A–E/H/I/J/M）通过：已扫双仓 {v17_scanned} 份核心源码，0 处裸 new PlayerState / 裸弹体 StopAllCoroutines / 未守卫 FaceUp / 丑 UI 回流 / 丢异常堆栈 / 影子真值副本 / 散装附魔裸写 / 卡牌粒子误关活 / 活体容器盲清"
         )
 
-    # 4. Android 原生 Hook 契约 + Mono.Cecil 符号存活核验
+    # 4. Android 原生 Hook 契约 + v17.2 全量 IL2CPP 反射查找体检引擎（单次 Mono.Cecil + APK global-metadata.dat 双源交叉）
     android_scan = scan_android_hooks_and_contracts(android_repo)
     android_dead: list[dict[str, Any]] = []
     android_alive_cnt = 0
     android_game_cnt = 0
+    il2cpp_reflection_summary: dict[str, Any] = {}
     if not android_scan.get("skipped"):
         violations.extend(android_scan["violations"])
         a_hooks = android_scan["hooks"]
-        if managed_dir and managed_dir.is_dir() and cecil_dll and cecil_dll.is_file() and a_hooks:
-            with tempfile.TemporaryDirectory(prefix="compat_doctor_android_") as td:
-                tp = pathlib.Path(td)
-                ps1 = tp / "verify.ps1"
-                inj = tp / "in.json"
-                outj = tp / "out.json"
-                ps1.write_text(CECIL_PS1_SCRIPT, encoding="utf-8")
-                inj.write_text(json.dumps({"hooks": a_hooks, "fields": []}, ensure_ascii=False), encoding="utf-8")
-                proc = subprocess.run(
-                    ["pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ps1),
-                     "-CecilDll", str(cecil_dll), "-ManagedDir", str(managed_dir),
-                     "-InputJson", str(inj), "-OutputJson", str(outj), "-ExtSharedDll", ""],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
-                )
-                if proc.returncode == 0 and outj.is_file():
-                    cd = json.loads(outj.read_text(encoding="utf-8-sig"))
-                    hrows = cd.get("hooks") or []
-                    if isinstance(hrows, dict):
-                        hrows = [hrows]
-                    g_rows = [
-                        h for h in hrows
-                        if h["status"] != "OPTIONAL_OR_BCL"
-                        and not str(h["typeName"]).split("|")[0].startswith(("UnityEngine.", "System."))
-                    ]
-                    android_game_cnt = len(g_rows)
-                    android_alive_cnt = sum(1 for h in g_rows if h["status"] in ("ALIVE", "AMBIGUOUS_OVERLOAD"))
-                    android_dead = [h for h in g_rows if h["status"] in ("DEAD_PATCH", "MISSING_TYPE")]
-                    for dp in android_dead:
-                        violations.append(f"[Android DeadHook] {dp['file']}:{dp['line']} {dp['typeName']}.{dp['methodName']} ({dp['status']})")
-                    if not android_dead:
-                        checks_passed.append(f"Layer3 Android 全部 {android_alive_cnt}/{android_game_cnt} 个游戏 IL2CPP Hook 实机符号 100% 存活且 0 重复碰撞")
+        native_dir = android_repo / "native-hook"
+        source_map = {
+            p.name: p.read_text(encoding="utf-8", errors="replace")
+            for p in sorted(native_dir.glob("*.[ch]pp"))
+        }
+        _, apk_meta_strings = load_android_apk_metadata_strings(android_repo)
+        refl_passed, refl_violations, il2cpp_reflection_summary, hrows = run_android_il2cpp_reflection_gate(
+            source_map, a_hooks, managed_dir, cecil_dll, apk_meta_strings
+        )
+        checks_passed.extend(refl_passed)
+        violations.extend(refl_violations)
 
-    # 5. v17.1 核心稳定域 PC<->Android Hook 差异矩阵硬门禁（12 个高危稳定性原版类）
+        if hrows:
+            g_rows = [
+                h for h in hrows
+                if h["status"] != "OPTIONAL_OR_BCL"
+                and not str(h["typeName"]).split("|")[0].startswith(("UnityEngine.", "System."))
+            ]
+            android_game_cnt = len(g_rows)
+            android_alive_cnt = sum(1 for h in g_rows if h["status"] in ("ALIVE", "AMBIGUOUS_OVERLOAD"))
+            android_dead = [h for h in g_rows if h["status"] in ("DEAD_PATCH", "MISSING_TYPE")]
+            for dp in android_dead:
+                violations.append(f"[Android DeadHook] {dp['file']}:{dp['line']} {dp['typeName']}.{dp['methodName']} ({dp['status']})")
+            if not android_dead:
+                checks_passed.append(f"Layer3 Android 全部 {android_alive_cnt}/{android_game_cnt} 个游戏 IL2CPP Hook 实机符号 100% 存活且 0 重复碰撞")
+
+    # 5. v17.2 核心稳定域 PC<->Android Hook 差异矩阵硬门禁（18 个高危稳定性原版类）
     parity_passed, parity_violations, parity_summary = run_layer3_hook_parity_gate(
         repo_root, launcher_dir, android_scan
     )
@@ -2303,6 +3175,7 @@ def run_stage5_architecture_audit(
         "androidGameHooks": android_game_cnt,
         "androidAliveHooks": android_alive_cnt,
         "androidDeadHooks": android_dead,
+        "androidIl2CppReflection": il2cpp_reflection_summary,
         "layer3HookParity": parity_summary,
         "checksPassed": checks_passed,
         "violations": violations,
@@ -2587,9 +3460,15 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     hp = s5.get("layer3HookParity") or {}
     if hp:
         lines.append(
-            f"- **核心稳定域 12 类双端 Hook 差异矩阵**：PC 共 **{hp.get('pcCoreHooks', 0)}** 项"
+            f"- **核心稳定域 {hp.get('lockedClassCount', len(LAYER3_CORE_STABILITY_CLASSES))} 类双端 Hook 差异矩阵**：PC 共 **{hp.get('pcCoreHooks', 0)}** 项"
             f"（`PARITY_OK` **{hp.get('parityOkCount', 0)}** + 显式登记 PC-only **{hp.get('allowlistedPcOnlyCount', 0)}**，"
             f"漏登记 **{len(hp.get('unregisteredPcOnly') or [])}**）"
+        )
+    ir = s5.get("androidIl2CppReflection") or {}
+    if ir:
+        lines.append(
+            f"- **Android IL2CPP 反射查找全量静态体检**：扫描 **{ir.get('scannedClassGroups', 0)}** 组 `FindClass` + **{ir.get('scannedMemberLookups', 0)}** 处成员反射"
+            f"（显式接口名坑 **{ir.get('explicitInterfaceBugs', 0)}**，错命名空间 **{ir.get('wrongNamespaceBugs', 0)}**，未声明死反射 **{ir.get('zeroHitDeadLookups', 0)}**）"
         )
     for cp in s5.get("checksPassed", []):
         lines.append(f"- ✅ {cp}")
@@ -2615,7 +3494,18 @@ def main() -> int:
     parser.add_argument("--out-json", type=pathlib.Path, default=REPO_ROOT / "logs" / "compat_doctor_report.json", help="JSON 报告输出路径")
     parser.add_argument("--l10n-todo", type=pathlib.Path, default=REPO_ROOT / "logs" / "l10n_todo.json", help="增量待翻模板输出路径")
     parser.add_argument("--strict", action="store_true", help="开启 CI 严格退出码（GREEN=0, YELLOW=1, RED=2）；默认报告生成成功即返回 0")
+    parser.add_argument("--self-test-il2cpp-reflection", action="store_true", help="运行 Android IL2CPP 全量反射体检引擎正反例隔离自测（零修改真实源码）")
     args = parser.parse_args()
+
+    if args.self_test_il2cpp_reflection:
+        managed_dir_st = args.game_dir / "TheBazaar_Data" / "Managed"
+        cecil_dll_st = first_existing(
+            args.game_dir / "BepInEx" / "core" / "Mono.Cecil.dll",
+            REPO_ROOT / "ext" / "bepinex" / "core" / "Mono.Cecil.dll",
+            REPO_ROOT / "ext" / "Mono.Cecil.dll",
+            *list((REPO_ROOT / "ext").rglob("Mono.Cecil.dll")) if (REPO_ROOT / "ext").is_dir() else [],
+        )
+        return run_self_test_il2cpp_reflection(args.android_repo, managed_dir_st, cecil_dll_st)
 
     db_path = first_existing(
         args.db,

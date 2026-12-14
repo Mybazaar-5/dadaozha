@@ -745,6 +745,7 @@ public sealed class EncounterStepEngine
 
         // Bug #4 / P0-01：优先消费强类型 SelectionRulesData，完整透传全部 7 项官方选择规则；
         // 若规则为空且为非商人 Replace，强制默认单选免费可退出并清空旧重随规则。
+        var prevWireReroll = _run.ResolveWireRerollFields();
         bool defaultSingleFreeForReplace = isReplaceMode && !isMerchant;
         if (typedRules != null)
         {
@@ -769,6 +770,13 @@ public sealed class EncounterStepEngine
                 WillAutoSellOnExit = false,
                 NextEncounterOnExit = null,
             };
+        }
+
+        // BUG-YEWW：奇遇子步动态开启/变更/关闭有效刷新窗口时主动下发 GameSimEventRunRerollCostChanged，避免落入 W3 异常补发
+        var nextWireReroll = _run.ResolveWireRerollFields();
+        if (nextWireReroll != prevWireReroll && (nextWireReroll.RerollCost.HasValue || prevWireReroll.RerollCost.HasValue))
+        {
+            result.Events.Add(new GameSimEventRunRerollCostChanged(nextWireReroll.RerollCost ?? _run.RerollCost));
         }
 
         result.MaxSelections = _shop.CurrentMaxSelections;

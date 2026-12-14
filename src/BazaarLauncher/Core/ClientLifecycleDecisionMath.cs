@@ -696,5 +696,303 @@ public static class ClientLifecycleDecisionMath
         }
         return false;
     }
+
+    public readonly struct EncounterPickerHideDecision
+    {
+        public bool ShouldCompleteImmediately { get; }
+        public double AcceleratedSpeed { get; }
+
+        public EncounterPickerHideDecision(bool shouldCompleteImmediately, double acceleratedSpeed)
+        {
+            ShouldCompleteImmediately = shouldCompleteImmediately;
+            AcceleratedSpeed = acceleratedSpeed;
+        }
+    }
+
+    /// <summary>
+    /// Layer 3 <c>EncounterPickerMapController.EndLoop</c> 与 <c>HideVFX</c> 早退即时收尾及退场提速真值表（PC / Android 1:1 共用，零 Unity 依赖）：
+    /// 1) 根治原版 <c>EndLoop</c>（L129 <c>playable.time &gt;= endLoopTime</c> 早退丢回调）与 <c>HideVFX</c>（漏置 <c>shouldLoop=false</c> 且已停播/过尾点不触发 <c>OnPlayableComplete</c>）；
+    /// 2) 当 Director 失效、未在播放、已隐藏、已过 <c>endLoopTime</c>（仅当 <paramref name="jumpToEnd"/> 为真）或开启去发牌特效时，一律 0ms 同步即时收尾；
+    /// 3) 正常动画退场时按 <c>max(requestedSpeed, minFloorSpeed, max(1, oocSpeed) * oocScale)</c> 计算安全提速倍速，避免撞上 1.5s 硬超时。
+    /// </summary>
+    public static EncounterPickerHideDecision EvaluateEncounterPickerHideFastPath(
+        bool isDirectorAlive,
+        bool isDirectorPlaying,
+        bool isPickerHidden,
+        bool jumpToEnd,
+        double currentTime,
+        double endLoopTime,
+        bool skipBoardRevealEffect,
+        double requestedSpeed = 3.0,
+        int outOfCombatSpeedMultiplier = 1,
+        double minFloorSpeed = 3.0,
+        double oocScale = 2.0)
+    {
+        bool validEnd = !double.IsNaN(endLoopTime) && !double.IsInfinity(endLoopTime) && endLoopTime > 0.0;
+        bool validCur = !double.IsNaN(currentTime) && !double.IsInfinity(currentTime);
+        bool pastEndLoop = jumpToEnd && validEnd && validCur && currentTime >= endLoopTime - 0.02;
+
+        if (!isDirectorAlive || !isDirectorPlaying || isPickerHidden || pastEndLoop || skipBoardRevealEffect)
+        {
+            return new EncounterPickerHideDecision(shouldCompleteImmediately: true, acceleratedSpeed: 0.0);
+        }
+
+        double req = (!double.IsNaN(requestedSpeed) && !double.IsInfinity(requestedSpeed) && requestedSpeed > 0.0)
+            ? requestedSpeed
+            : 1.0;
+        double floor = (!double.IsNaN(minFloorSpeed) && !double.IsInfinity(minFloorSpeed) && minFloorSpeed > 0.0)
+            ? minFloorSpeed
+            : 3.0;
+        double scale = (!double.IsNaN(oocScale) && !double.IsInfinity(oocScale) && oocScale > 0.0)
+            ? oocScale
+            : 2.0;
+        int ooc = outOfCombatSpeedMultiplier < 1 ? 1 : outOfCombatSpeedMultiplier;
+        double speed = Math.Max(Math.Max(req, floor), ooc * scale);
+        return new EncounterPickerHideDecision(shouldCompleteImmediately: false, acceleratedSpeed: speed);
+    }
+
+    public readonly struct UpperAreaLayer4LockDecision
+    {
+        public bool HasStuckLocks { get; }
+        public bool ShouldClearVisualSequenceGate { get; }
+
+        public UpperAreaLayer4LockDecision(bool hasStuckLocks, bool shouldClearVisualSequenceGate)
+        {
+            HasStuckLocks = hasStuckLocks;
+            ShouldClearVisualSequenceGate = shouldClearVisualSequenceGate;
+        }
+    }
+
+    /// <summary>
+    /// Layer 3/4 上方选区稳态锁判定真值表（焊死 BUG-WFL8 根因 3，PC / Android 1:1 共用，零 Unity 依赖）：
+    /// 原版 <c>TransitionInComponent.cs:308/636</c> 在整个 <c>ChoiceState</c> 期间本就合法持有 <c>VisualSequenceGate</c> 激活者（<c>IsReadyToProceed == false</c> 为正常态），
+    /// 因此单纯 <c>!isGateReadyToProceed</c> 绝不可纳入 Layer 4 的 <c>HasStuckLocks</c>，严禁据此误判 <c>locks=1</c> 并清空 <c>VisualSequenceGate._activators</c>；
+    /// 仅当 <c>TransitionOut.IsProcessing</c> 或 <c>TransitionIn.IsProcessing</c> 真实卡死时，才联动清理 <c>VisualSequenceGate</c>。
+    /// </summary>
+    public static UpperAreaLayer4LockDecision EvaluateUpperAreaLayer4Locks(
+        bool isChoiceRunState,
+        bool isTransitionOutStuck,
+        bool isTransitionInStuck,
+        bool isPickerExiting,
+        bool isStashLockStuck,
+        bool isGateReadyToProceed)
+    {
+        // 显式保留 isChoiceRunState 与 isGateReadyToProceed 作为不变量契约入参：
+        // 无论 ChoiceState 下 Gate 是否未就绪，单纯 Gate 阻塞绝不触发 Layer 4 锁死自愈。
+        _ = isChoiceRunState;
+        _ = isGateReadyToProceed;
+
+        bool hasStuckLocks = isTransitionOutStuck || isTransitionInStuck || isPickerExiting || isStashLockStuck;
+        bool shouldClearGate = isTransitionOutStuck || isTransitionInStuck;
+        return new UpperAreaLayer4LockDecision(hasStuckLocks, shouldClearGate);
+    }
+
+    public enum EncounterPickerL1Action
+    {
+        /// <summary>保留 ChoiceState 中绑定到当前活跃序列模型的合法单实例，严禁强拆导致重新 Instantiate 叠层。</summary>
+        KeepActiveChoicePicker = 0,
+        /// <summary>Poolable.InPool == true 的合法入池实例（含 CanvasHiderComponent setActive=true）：严禁 Destroy，仅在 vfx 异常点亮时静默停播视觉。</summary>
+        SanitizePooledOnlyNoDestroy = 1,
+        /// <summary>ChoiceState 下未绑定当前活跃序列模型且不在对象池中的多余孤儿/重复黄雾实例：静默停播并销毁去重。</summary>
+        CompleteAndDestroyOrphan = 2,
+        /// <summary>非 ChoiceState 下残留的非池化黄雾实例：强制停播并归池出队。</summary>
+        CompleteAndPurgeNonChoice = 3,
+    }
+
+    /// <summary>
+    /// Layer 3 画面无感刷新（L1）对场景中 <c>EncounterPickerMapController</c> 的分层处置真值表（焊死 BUG-WFL8 根因 2 与 Poolable.InPool 池保护，PC / Android 1:1 共用）：
+    /// 1) 凡 <paramref name="isInObjectPool"/>（<c>Poolable.InPool</c>）为 <c>true</c> 的合法池中实例（即便挂了 <c>CanvasHiderComponent</c> 使 <c>activeInHierarchy == true</c>），
+    ///    一律返回 <see cref="EncounterPickerL1Action.SanitizePooledOnlyNoDestroy"/>，严禁 <c>Destroy</c> 破坏 <c>AssetLoader.assetPool</c>；
+    /// 2) 非 <c>ChoiceState</c> 的非池化实例一律强制停播归池清场；
+    /// 3) <c>ChoiceState</c> 仅保留绑定当前活跃序列模型的合法单实例（严禁在 L1 强拆活跃序列节点导致反复叠加），
+    ///    对任何脱离序列模型且不在池中的重复/孤儿实例立即停播隐藏并销毁。
+    /// </summary>
+    public static EncounterPickerL1Action EvaluateEncounterPickerL1ResetAction(
+        bool isChoiceRunState,
+        bool isBoundToActiveSequenceModel,
+        bool isInObjectPool = false)
+    {
+        if (isInObjectPool)
+            return EncounterPickerL1Action.SanitizePooledOnlyNoDestroy;
+
+        if (!isChoiceRunState)
+            return EncounterPickerL1Action.CompleteAndPurgeNonChoice;
+
+        return isBoundToActiveSequenceModel
+            ? EncounterPickerL1Action.KeepActiveChoicePicker
+            : EncounterPickerL1Action.CompleteAndDestroyOrphan;
+    }
+
+    /// <summary>
+    /// 判断局内操作（L1 无感刷新 / Picker 超时自愈）是否允许把 <c>_encounterPickerDataModel</c> 从 <c>SequenceProcessor</c> 强制出队拆解：
+    /// 仅在非 <c>ChoiceState</c> 允许出队拆解；在 <c>ChoiceState</c> 下严禁强拆活态节点（防 <c>TransitionInComponent.Tick</c> 复位 <c>_isActivated</c> 后重复生成黄雾）。
+    /// </summary>
+    public static bool ShouldPurgeActivePickerSequenceNodes(bool isChoiceRunState)
+    {
+        return !isChoiceRunState;
+    }
+
+    public enum PrimaryTooltipVisibilityAction
+    {
+        /// <summary>主详情状态健康或处于合法过渡/锁定/淡出窗口，无需干预。</summary>
+        None = 0,
+        /// <summary>展示前发现旧节点仍挂在 SequenceProcessor 但已 IsCompleted 或已入池：立即同步归池出队，防止 ShowCardTooltipController 复用后被 TryPool 隐藏。</summary>
+        EvictCompletedOrPooledBeforeShow = 1,
+        /// <summary>主详情已脱管或归池但缓存引用与当前卡仍粘滞：清空缓存并在原卡仍放大悬浮时重弹一次 ShowTooltips。</summary>
+        ClearPooledGhostAndReshow = 2,
+        /// <summary>活节点已过淡入窗口但 CanvasHider/RootCanvas 关闭或 CanvasGroup.alpha &lt; 0.9：立即恢复画布与透明度。</summary>
+        RestoreHiddenCanvasOrAlpha = 3,
+        /// <summary>移动端右侧滑入容器在淡入完成后仍停在屏外右侧（anchoredPosition.x &gt; -rectWidth * 0.5）：归位到 -rectWidth。</summary>
+        SnapOffscreenMobileScrollRect = 4,
+    }
+
+    /// <summary>
+    /// BUG-UL5U（点击商店物品放大但右侧详情面板完全不可见）纯决策真值表（PC / Android 1:1 语义镜像，零 Unity 依赖）：
+    /// 统一裁决展示前节点驱逐（Race A）与运行期视觉自愈（Race A 脱管幽灵 + Race B CanvasHider/Alpha/MobileScrollRect 屏外滞留）。
+    /// </summary>
+    public static PrimaryTooltipVisibilityAction EvaluatePrimaryTooltipVisibilityReconcile(
+        bool isBeforeShowEntry,
+        bool isCardToCardTransitionActive,
+        bool isLocked,
+        bool isLegendTrayOnlyMode,
+        bool isFadeOutActive,
+        bool isFadeInActive,
+        bool hasCurrentCardOrData,
+        bool isNodeActiveInProcessor,
+        bool hasSpawnedNodeComponent,
+        bool isNodeCompleted,
+        bool isControllerInPool,
+        bool pastShowGraceWindow,
+        bool isCanvasHiderVisible,
+        bool isRootCanvasEnabled,
+        float canvasGroupAlpha,
+        bool isMobilePlatformMode,
+        float mobileScrollRectWidth,
+        float mobileScrollRectAnchoredX)
+    {
+        if (isCardToCardTransitionActive || isLocked || isLegendTrayOnlyMode)
+            return PrimaryTooltipVisibilityAction.None;
+
+        if (isBeforeShowEntry)
+        {
+            if (isNodeActiveInProcessor && hasSpawnedNodeComponent && (isNodeCompleted || isControllerInPool))
+                return PrimaryTooltipVisibilityAction.EvictCompletedOrPooledBeforeShow;
+            if (hasCurrentCardOrData && (!isNodeActiveInProcessor || isControllerInPool || (!hasSpawnedNodeComponent && pastShowGraceWindow)))
+                return PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow;
+            return PrimaryTooltipVisibilityAction.None;
+        }
+
+        if (!hasCurrentCardOrData || isFadeOutActive || !pastShowGraceWindow)
+            return PrimaryTooltipVisibilityAction.None;
+
+        if (!isNodeActiveInProcessor || !hasSpawnedNodeComponent || isControllerInPool || isNodeCompleted)
+            return PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow;
+
+        if (!isCanvasHiderVisible || !isRootCanvasEnabled)
+            return PrimaryTooltipVisibilityAction.RestoreHiddenCanvasOrAlpha;
+
+        if (!isFadeInActive)
+        {
+            if (!float.IsNaN(canvasGroupAlpha) && canvasGroupAlpha < 0.9f)
+                return PrimaryTooltipVisibilityAction.RestoreHiddenCanvasOrAlpha;
+            if (isMobilePlatformMode
+                && !float.IsNaN(mobileScrollRectWidth) && !float.IsNaN(mobileScrollRectAnchoredX)
+                && mobileScrollRectWidth > 10f && mobileScrollRectAnchoredX > -mobileScrollRectWidth * 0.5f)
+                return PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect;
+        }
+
+        return PrimaryTooltipVisibilityAction.None;
+    }
+
+    /// <summary>
+    /// L3-5 滞后 <c>CardTooltipController.OnFadeOutComplete</c> 拦截真值表（PC / Android 1:1 共用，零 Unity 依赖）：
+    /// - 仅当回调对象仍是 <c>TooltipParentComponent._cardTooltipController</c>（天然放行 <c>SecondaryCardTooltipController</c> 与已由 <c>HideCardTooltipController</c> 置空缓存的正常关闭/HideCanvas 路径），
+    /// - 且当前确实被新卡接管（<c>CurrentCard != null</c>，或新 <c>fadeInSequence</c> 正在播，或非卡类 <c>CurrentTooltipData != null</c> 且节点仍在 <c>SequenceProcessor</c> 活跃且未 <c>IsCompleted</c>）时才拦截；
+    /// - 绝不误拦 <c>OnNodeSequenceCompleted -&gt; StartTooltipFadeOut</c>（此时 <c>CurrentCard == null</c> 且 <c>IsCompleted == true</c>）。
+    /// </summary>
+    public static bool ShouldBlockStalePrimaryTooltipFadeOutComplete(
+        bool isSamePrimaryController,
+        bool hasCurrentCard,
+        bool isFadeInActive,
+        bool hasCurrentTooltipData,
+        bool isNodeActiveInProcessor,
+        bool isNodeCompleted)
+    {
+        if (!isSamePrimaryController)
+            return false;
+        if (hasCurrentCard || isFadeInActive)
+            return true;
+        return hasCurrentTooltipData && isNodeActiveInProcessor && !isNodeCompleted;
+    }
+
+    public enum LevelUpBannerExitAction
+    {
+        /// <summary>当前仍处于升级态或横幅已关闭，无需处理。</summary>
+        None = 0,
+        /// <summary>刚离开 LevelUpState 且在退场宽限期内、原版 EndLoop 退场时间线正在播（!shouldLoop && timelinePlaying）：放行自然播完，不打断不误报 LOGW。</summary>
+        AllowGracefulOutro = 1,
+        /// <summary>刚离开 LevelUpState 且 EndLoop 已置 !shouldLoop 但时间线未在播放（stopped 回调永不触发）：立即静默 ResetLevelUpVisuals 隐藏，不误报 LOGW。</summary>
+        SilentResetStoppedTimeline = 2,
+        /// <summary>已进战斗、超过退场宽限或循环态横幅异常滞留非升级态：强制复位隐藏并记告警。</summary>
+        ForceHideAndWarn = 3,
+    }
+
+    /// <summary>
+    /// 退出 <c>LevelUpState</c> 后 <c>LevelUpVisualController</c> 横幅收口真值表（根治 ChoiceState 0ms 同步误伤退场动画与停播时间线残留，PC / Android 1:1 共用）。
+    /// </summary>
+    public static LevelUpBannerExitAction EvaluateLevelUpBannerExitCleanup(
+        bool isInLevelUpState,
+        bool isAnyBannerActive,
+        bool isCombatOrReplayState,
+        bool isWithinExitGraceWindow,
+        bool shouldLoop,
+        bool isTimelinePlaying)
+    {
+        if (isInLevelUpState || !isAnyBannerActive)
+            return LevelUpBannerExitAction.None;
+
+        if (!isCombatOrReplayState && isWithinExitGraceWindow && !shouldLoop)
+        {
+            return isTimelinePlaying
+                ? LevelUpBannerExitAction.AllowGracefulOutro
+                : LevelUpBannerExitAction.SilentResetStoppedTimeline;
+        }
+
+        return LevelUpBannerExitAction.ForceHideAndWarn;
+    }
+
+    public enum PvpTransitionEnterAction
+    {
+        /// <summary>未处于跳过模式且尚未进入 PVPCombatState，按原版播放 VS 过场。</summary>
+        RunVanillaEnter = 0,
+        /// <summary>标准模式（不跳过），但进入 VersusScreenEnter 时 AppState 已先行切入 PVPCombatState：放行原版后立即补发一次原版 VersusScreenExit 收尾。</summary>
+        RunVanillaEnterThenExit = 1,
+        /// <summary>跳过过场模式且全部句柄就绪，但尚未切入 PVPCombatState：立即 HideScreenImmediate + SetLoopedOnce，待状态切换事件触发 Exit。</summary>
+        SkipIntroWaitStateChange = 2,
+        /// <summary>跳过过场模式且全部句柄就绪，且已处于 PVPCombatState：立即 HideScreenImmediate + SetLoopedOnce + 直接走 Exit 触发 OnVfxComplete（0ms 零卡滞，根治 PvPTimeout8s）。</summary>
+        SkipIntroAndCompleteImmediately = 3,
+    }
+
+    /// <summary>
+    /// <c>SearchOpponentTransition.VersusScreenEnter</c> 入口裁决真值表（根治 <c>GameSimHandler</c> 先 <c>SetState(PVPCombat)</c> 后 <c>BeginPVPTransition</c> 导致的 <c>PvPTimeout8s</c> 8 秒必卡，PC / Android 1:1 共用）。
+    /// </summary>
+    public static PvpTransitionEnterAction EvaluatePvpTransitionEnter(
+        bool skipPvpVsIntro,
+        bool hasAllSkipHandles,
+        bool isInTransition,
+        bool isAlreadyInPvpCombatState,
+        bool isExitAlreadyRequested)
+    {
+        if (skipPvpVsIntro && hasAllSkipHandles)
+        {
+            return (isInTransition && isAlreadyInPvpCombatState && !isExitAlreadyRequested)
+                ? PvpTransitionEnterAction.SkipIntroAndCompleteImmediately
+                : PvpTransitionEnterAction.SkipIntroWaitStateChange;
+        }
+
+        return (isInTransition && isAlreadyInPvpCombatState && !isExitAlreadyRequested)
+            ? PvpTransitionEnterAction.RunVanillaEnterThenExit
+            : PvpTransitionEnterAction.RunVanillaEnter;
+    }
 #nullable restore
 }

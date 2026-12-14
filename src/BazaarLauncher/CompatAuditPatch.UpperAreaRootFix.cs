@@ -550,6 +550,7 @@ internal static partial class CompatAuditPatch
                 patcher.TryPatchMethod(
                     lvlVisOnStateChanged,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaLevelUpVisualOnStateChangedPrefix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaLevelUpVisualOnStateChangedPostfix)),
                     optional: true,
                     label: "Compat.UpperAreaRootFix.LevelUpVisualController.OnStateChanged");
             }
@@ -593,6 +594,19 @@ internal static partial class CompatAuditPatch
                     postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaPickerHidePostfix)),
                     optional: true,
                     label: "Compat.UpperAreaRootFix.EncounterPickerMapController.Hide");
+            }
+
+            // BUG-PYMS [6b] / BUG-WFL8 PC<->Android 双端对称加固：
+            // 原版 EncounterPickerMapController.HideVFX(double) 仅由 EncounterPickerMapController.cs:83 Hide()（开背包分支）单点调用，
+            // 调用后无后续状态覆写（满足 L3-5）。原版漏置 shouldLoop=false 且在已停播/已过 endLoopTime 时永不触发 OnPlayableComplete。
+            var pickerHideVfx = AccessTools.Method(pickerType, "HideVFX", new[] { typeof(double) });
+            if (pickerHideVfx != null)
+            {
+                patcher.TryPatchMethod(
+                    pickerHideVfx,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaPickerHideVfxPrefix)),
+                    optional: true,
+                    label: "Compat.UpperAreaRootFix.EncounterPickerMapController.HideVFX");
             }
 
             // ════════════════════════════════════════════════════════════════
@@ -1391,16 +1405,54 @@ internal static partial class CompatAuditPatch
     {
         try
         {
-            // 连续多级升级（LevelUpState -> LevelUpState）时，禁止原版 L123 按 PreviousState==LevelUpState 误关新升级横幅
-            if (data != null
-                && data.PreviousState?.GetType() == typeof(LevelUpState)
-                && data.CurrentState?.GetType() == typeof(LevelUpState))
+            if (IsUnityObjectAlive(__instance))
             {
-                return false;
+                lock (_upperAreaTrackLock)
+                {
+                    _cachedLevelUpVisualCtrlRef = new WeakReference<object>(__instance);
+                }
+            }
+            // 连续多级升级（LevelUpState -> LevelUpState）时，禁止原版 L123 按 PreviousState==LevelUpState 误关新升级横幅
+            if (data != null && data.PreviousState?.GetType() == typeof(LevelUpState))
+            {
+                if (data.CurrentState?.GetType() == typeof(LevelUpState))
+                {
+                    return false;
+                }
+                _levelUpExitGraceUntilUnscaled = Time.unscaledTime + 1.8f;
             }
         }
         catch { }
         return true;
+    }
+
+    private static void UpperAreaLevelUpVisualOnStateChangedPostfix(LevelUpVisualController __instance, StateChangedEvent data)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance) || data == null) return;
+            if (data.PreviousState?.GetType() != typeof(LevelUpState) || data.CurrentState?.GetType() == typeof(LevelUpState))
+                return;
+
+            // 根因补齐：退出 LevelUpState 后若 EndLoop(true) 已置 shouldLoop=false 但时间线未在播放，stopped 回调不会触发，直接静默 ResetLevelUpVisuals
+            var mainGo = _lvlVisMainObjectField?.GetValue(__instance) as GameObject;
+            var hpGo = _lvlVisHealthBarObjectField?.GetValue(__instance) as GameObject;
+            bool anyActive = (mainGo != null && mainGo.activeInHierarchy) || (hpGo != null && hpGo.activeInHierarchy);
+            if (!anyActive) return;
+
+            bool shouldLoop = _lvlVisShouldLoopField?.GetValue(__instance) is not bool sl || sl;
+            bool tlPlaying = IsPlayableDirectorObjectPlayingSafe(_lvlVisTimelineField?.GetValue(__instance));
+            if (!shouldLoop && !tlPlaying)
+            {
+                if (_lvlVisResetMethod != null && _lvlVisResetMethod.DeclaringType.IsInstanceOfType(__instance))
+                {
+                    _lvlVisResetMethod.Invoke(__instance, null);
+                }
+                if (mainGo != null && mainGo.activeSelf) mainGo.SetActive(false);
+                if (hpGo != null && hpGo.activeSelf) hpGo.SetActive(false);
+            }
+        }
+        catch { }
     }
 
     private static bool UpperAreaAwaitEncounterPickerExitPrefix(TransitionInComponent __instance, ref Task __result)
@@ -1517,12 +1569,24 @@ internal static partial class CompatAuditPatch
             bool dirPlaying = dirAlive && IsPlayableDirectorPlayingSafe(dirObj);
             float endLoopT = (_uafPickerEndLoopTimeField?.GetValue(__instance) is float et) ? et : 0f;
             double curTime = dirAlive ? GetPlayableDirectorTimeSafe(dirObj) : 0.0;
-            bool pastEndLoop = jumpToEnd && endLoopT > 0f && curTime >= endLoopT - 0.02;
             bool removeDealVfx = BazaarLauncherPlugin.SkipBoardRevealEffect?.Value == true;
+            int oocSpeed = Math.Max(1, BazaarLauncherPlugin.OutOfCombatSpeedMultiplier?.Value ?? 1);
 
-            // BUG-FH3L：根治原版 EncounterPickerMapController.cs:129（playable.time >= endLoopTime 早退丢回调）
-            // 以及已停播/已隐藏/玩家开启去发牌特效时的 1.5s 硬超时卡顿：0ms 干净同步收尾并清净外部轨道！
-            if (!dirAlive || !dirPlaying || __instance.IsHidden || pastEndLoop || removeDealVfx)
+            // BUG-FH3L + BUG-WFL8：统一走 ClientLifecycleDecisionMath.EvaluateEncounterPickerHideFastPath 真值表，
+            // 根治原版 EncounterPickerMapController.cs:129（playable.time >= endLoopTime 早退丢回调）与已停播/已隐藏/去发牌特效时的 1.5s 硬超时卡顿
+            var hideDecision = ClientLifecycleDecisionMath.EvaluateEncounterPickerHideFastPath(
+                isDirectorAlive: dirAlive,
+                isDirectorPlaying: dirPlaying,
+                isPickerHidden: __instance.IsHidden,
+                jumpToEnd: jumpToEnd,
+                currentTime: curTime,
+                endLoopTime: endLoopT,
+                skipBoardRevealEffect: removeDealVfx,
+                requestedSpeed: 3.0,
+                outOfCombatSpeedMultiplier: oocSpeed,
+                minFloorSpeed: 3.0,
+                oocScale: 2.0);
+            if (hideDecision.ShouldCompleteImmediately)
             {
                 ForceCompleteSingleEncounterPicker(__instance, "EndLoopImmediate");
                 _uafPickerExitingObservedSince = -1f;
@@ -1530,7 +1594,7 @@ internal static partial class CompatAuditPatch
                 if (fastCnt <= 5 || fastCnt % 25 == 0)
                 {
                     BazaarLauncherPlugin.Log?.LogInfo(
-                        $"[UpperAreaRootFix][BUG-FH3L] EncounterPicker.EndLoop 零卡顿即时收尾 (pastEnd={pastEndLoop}, playing={dirPlaying}, hidden={__instance.IsHidden}, noDealVfx={removeDealVfx}, count={fastCnt})");
+                        $"[UpperAreaRootFix][BUG-FH3L] EncounterPicker.EndLoop 零卡顿即时收尾 (cur={curTime:F2}/{endLoopT:F2}, playing={dirPlaying}, hidden={__instance.IsHidden}, noDealVfx={removeDealVfx}, count={fastCnt})");
                 }
                 __result = Task.CompletedTask;
                 return false;
@@ -1550,8 +1614,19 @@ internal static partial class CompatAuditPatch
             try
             {
                 int oocSpeed = Math.Max(1, BazaarLauncherPlugin.OutOfCombatSpeedMultiplier?.Value ?? 1);
-                double targetSpeed = Math.Max(3.0, oocSpeed * 2.0);
-                _uafPickerUpdateSpeedMethod?.Invoke(__instance, new object[] { targetSpeed });
+                var speedDecision = ClientLifecycleDecisionMath.EvaluateEncounterPickerHideFastPath(
+                    isDirectorAlive: true,
+                    isDirectorPlaying: true,
+                    isPickerHidden: false,
+                    jumpToEnd: false,
+                    currentTime: 0.0,
+                    endLoopTime: 0.0,
+                    skipBoardRevealEffect: false,
+                    requestedSpeed: 3.0,
+                    outOfCombatSpeedMultiplier: oocSpeed,
+                    minFloorSpeed: 3.0,
+                    oocScale: 2.0);
+                _uafPickerUpdateSpeedMethod?.Invoke(__instance, new object[] { speedDecision.AcceleratedSpeed });
             }
             catch { }
             __result = EnsurePickerEndLoopCompletesSafeAsync(__instance, __result);
@@ -1608,6 +1683,71 @@ internal static partial class CompatAuditPatch
         catch { }
     }
 
+    /// <summary>
+    /// BUG-PYMS [6b] / BUG-WFL8 对称加固（对应 Android Hook_EncounterPickerMapController_HideVFX）：
+    /// 全原版唯一调用点为 EncounterPickerMapController.cs:83 Hide() 的 Data.IsStorageOpen 分支，调用后即结束无后续覆写（满足 L3-5）。
+    /// 修复原版漏置 shouldLoop=false（致 TimeMachine 回环）及已停播/已过 endLoopTime 不触发 OnPlayableComplete 导致的黄雾永久锁死。
+    /// </summary>
+    private static bool UpperAreaPickerHideVfxPrefix(EncounterPickerMapController __instance, ref double newSpeed)
+    {
+        try
+        {
+            if (!IsUnityObjectAlive(__instance))
+            {
+                SetEncounterPickerStaticFlagsSafe(animComplete: true, isExiting: false);
+                return false;
+            }
+            EncounterPickerTrackPostfix(__instance);
+            try { _uafPickerShouldLoopField?.SetValue(__instance, false); } catch { }
+
+            object dirObj = _epmcPlayableField?.GetValue(__instance);
+            bool dirAlive = IsUnityObjectAlive(dirObj);
+            if (dirAlive)
+            {
+                EnsurePlayableDirectorReflectionCached(dirObj.GetType());
+            }
+            bool dirPlaying = dirAlive && IsPlayableDirectorPlayingSafe(dirObj);
+            float endLoopT = (_uafPickerEndLoopTimeField?.GetValue(__instance) is float et) ? et : 0f;
+            double curTime = dirAlive ? GetPlayableDirectorTimeSafe(dirObj) : 0.0;
+            bool removeDealVfx = BazaarLauncherPlugin.SkipBoardRevealEffect?.Value == true;
+            int oocSpeed = Math.Max(1, BazaarLauncherPlugin.OutOfCombatSpeedMultiplier?.Value ?? 1);
+
+            var decision = ClientLifecycleDecisionMath.EvaluateEncounterPickerHideFastPath(
+                isDirectorAlive: dirAlive,
+                isDirectorPlaying: dirPlaying,
+                isPickerHidden: __instance.IsHidden,
+                jumpToEnd: true,
+                currentTime: curTime,
+                endLoopTime: endLoopT,
+                skipBoardRevealEffect: removeDealVfx,
+                requestedSpeed: newSpeed,
+                outOfCombatSpeedMultiplier: oocSpeed,
+                minFloorSpeed: 4.0,
+                oocScale: 2.5);
+
+            if (decision.ShouldCompleteImmediately)
+            {
+                ForceCompleteSingleEncounterPicker(__instance, "HideVfxImmediate");
+                _uafPickerExitingObservedSince = -1f;
+                int fastCnt = Interlocked.Increment(ref _uafPickerEndLoopFastCompletedCount);
+                if (fastCnt <= 5 || fastCnt % 25 == 0)
+                {
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"[UpperAreaRootFix][BUG-WFL8] EncounterPicker.HideVFX 零卡顿即时收尾 (cur={curTime:F2}/{endLoopT:F2}, playing={dirPlaying}, hidden={__instance.IsHidden}, noDealVfx={removeDealVfx}, count={fastCnt})");
+                }
+                return false;
+            }
+
+            newSpeed = decision.AcceleratedSpeed;
+            if (_uafPickerExitingObservedSince < 0f && EncounterPickerMapController.IsExiting)
+            {
+                _uafPickerExitingObservedSince = Time.unscaledTime;
+            }
+        }
+        catch { }
+        return true;
+    }
+
     private static void SetEncounterPickerStaticFlagsSafe(bool animComplete, bool isExiting)
     {
         try
@@ -1654,7 +1794,7 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static bool ForceCompleteSingleEncounterPicker(Component pickerComp, string reason)
+    private static bool ForceCompleteSingleEncounterPicker(Component pickerComp, string reason, bool resetStaticFlags = true)
     {
         if (!IsUnityObjectAlive(pickerComp)) return false;
         bool didWork = false;
@@ -1667,7 +1807,7 @@ internal static partial class CompatAuditPatch
                 EnsurePlayableDirectorReflectionCached(dirObj.GetType());
                 // BUG-FH3L：改用 Layer 3 统一外部轨道清理中枢（time=0 -> Evaluate -> Stop + outputs/GetGenericBinding 粒子隐藏）
                 ClientVfxAudioHygiene.SanitizePlayableDirectorExternal(dirObj, disableLineRenderers: true, deactivateBoundVfx: true);
-                if (_uafPickerOnPlayableCompleteMethod != null)
+                if (resetStaticFlags && _uafPickerOnPlayableCompleteMethod != null)
                 {
                     try { _uafPickerOnPlayableCompleteMethod.Invoke(pickerComp, new[] { dirObj }); didWork = true; } catch { }
                 }
@@ -1688,7 +1828,7 @@ internal static partial class CompatAuditPatch
         }
         catch { }
 
-        if (EncounterPickerMapController.IsExiting || !EncounterPickerMapController.PickerAnimationComplete)
+        if (resetStaticFlags && (EncounterPickerMapController.IsExiting || !EncounterPickerMapController.PickerAnimationComplete))
         {
             SetEncounterPickerStaticFlagsSafe(animComplete: true, isExiting: false);
             didWork = true;
@@ -1704,6 +1844,119 @@ internal static partial class CompatAuditPatch
             }
         }
         return didWork;
+    }
+
+    /// <summary>
+    /// BUG-WFL8 Layer 3 L1 无感刷新专用 EncounterPicker 精准清理中枢：
+    /// 1) 非 ChoiceState：彻底停播全部残留黄雾并从 SequenceProcessor 归池出队；
+    /// 2) ChoiceState：严格保留当前 TransitionIn._encounterPickerDataModel / _alternateEncounterPickerDataModel
+    ///    所绑定的唯一合法活体实例（绝不强拆活态序列节点导致重生成叠层），仅将脱离序列模型的多余孤儿/重复黄雾停播隐藏并销毁。
+    /// </summary>
+    internal static int SanitizeEncounterPickersForL1Reset(string reason)
+    {
+        int cleaned = 0;
+        try
+        {
+            ERunState? stateName = Data.CurrentState?.StateName;
+            bool isChoiceState = stateName == ERunState.Choice || stateName == ERunState.TournamentPvpChoice;
+
+            if (!isChoiceState)
+            {
+                if (ForceCompleteAllEncounterPickersOnMain(reason, purgeSequenceNodes: true))
+                {
+                    cleaned++;
+                }
+                return cleaned;
+            }
+
+            // ChoiceState：收集当前 TransitionIn 合法绑定的活体 EncounterPicker 实例，仅清理多余孤儿副本
+            var boundPickers = new HashSet<Component>();
+            if (Data.TransitionIn is TransitionInComponent tiComp)
+            {
+                var models = new[]
+                {
+                    _tiEncounterPickerModelField?.GetValue(tiComp) as NodeSequenceDataModel,
+                    _tiAltEncounterPickerModelField?.GetValue(tiComp) as NodeSequenceDataModel,
+                };
+                for (int i = 0; i < models.Length; i++)
+                {
+                    var spawned = models[i]?.SpawnedNodeSequenceComponent;
+                    if (!IsUnityObjectAlive(spawned)) continue;
+                    var comp = spawned.GetComponent<EncounterPickerMapController>()
+                        ?? spawned.GetComponentInChildren<EncounterPickerMapController>(includeInactive: true);
+                    if (IsUnityObjectAlive(comp))
+                    {
+                        boundPickers.Add(comp);
+                    }
+                }
+            }
+
+            bool hasActiveBoundPicker = boundPickers.Count > 0;
+            var allPickers = CollectLiveEncounterPickers(forceSceneScan: true);
+            for (int i = 0; i < allPickers.Count; i++)
+            {
+                var p = allPickers[i];
+                if (!IsUnityObjectAlive(p))
+                {
+                    lock (_upperAreaTrackLock) { _livePickerControllers.Remove(p); }
+                    continue;
+                }
+
+                // 优先以权威 Poolable.InPool 判定合法入池对象（防 CanvasHiderComponent 走 PoolObject(setActive: true) 时 activeInHierarchy 仍为 true 被误毁）
+                var poolable = p.GetComponent<Poolable>() ?? p.GetComponentInParent<Poolable>(true);
+                bool isInPool = poolable != null && poolable.InPool;
+                var action = ClientLifecycleDecisionMath.EvaluateEncounterPickerL1ResetAction(
+                    isChoiceRunState: true,
+                    isBoundToActiveSequenceModel: boundPickers.Contains(p),
+                    isInObjectPool: isInPool);
+                if (action == ClientLifecycleDecisionMath.EncounterPickerL1Action.KeepActiveChoicePicker)
+                    continue;
+
+                var orphanVfxRoot = _epmcVfxRootField?.GetValue(p) as GameObject;
+                bool vfxActive = orphanVfxRoot != null && orphanVfxRoot.activeInHierarchy;
+
+                if (action == ClientLifecycleDecisionMath.EncounterPickerL1Action.SanitizePooledOnlyNoDestroy)
+                {
+                    // 合法池化对象严禁 Destroy；若其 vfxRoot 异常仍处于激活态，仅静默停播并隐藏视觉
+                    if (vfxActive)
+                    {
+                        ForceCompleteSingleEncounterPicker(p, reason + ":PooledVfxSanitize", resetStaticFlags: !hasActiveBoundPicker);
+                        cleaned++;
+                    }
+                    continue;
+                }
+
+                // 未标记 Poolable.InPool 但自身与 vfxRoot 均已非活跃的休眠物体同样不盲删
+                if (!p.gameObject.activeInHierarchy && !vfxActive)
+                    continue;
+
+                ForceCompleteSingleEncounterPicker(p, reason + ":ChoiceOrphanDuplicate", resetStaticFlags: !hasActiveBoundPicker);
+                lock (_upperAreaTrackLock) { _livePickerControllers.Remove(p); }
+                try
+                {
+                    if (p.gameObject != null)
+                    {
+                        UnityEngine.Object.Destroy(p.gameObject);
+                    }
+                }
+                catch { }
+                cleaned++;
+            }
+
+            // ChoiceState 下若没有任何合法活跃 Picker 但 IsExiting 静态锁却卡死，顺手复位退出锁
+            if (!hasActiveBoundPicker && EncounterPickerMapController.IsExiting)
+            {
+                SetEncounterPickerStaticFlagsSafe(animComplete: true, isExiting: false);
+            }
+
+            if (cleaned > 0)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[UpperAreaRootFix][BUG-WFL8] {reason} 在 ChoiceState 精准清除 {cleaned} 个多余孤儿 EncounterPicker（保留合法绑定实例={boundPickers.Count}）");
+            }
+        }
+        catch { }
+        return cleaned;
     }
 
     internal static bool ForceCompleteAllEncounterPickersOnMain(string reason, bool purgeSequenceNodes)
@@ -2304,8 +2557,11 @@ internal static partial class CompatAuditPatch
                 return;
             _uafNextInvariantTickUnscaled = now + UafUpdateTickIntervalSec;
 
-            // 暂停/弹窗/对话框打开时冻结计时并顺延基准，严禁误判超时
-            bool paused = Time.timeScale <= 0.01f || __instance.DialogOpen || IsAnyNativePopupOpen();
+            // 暂停/弹窗/对话框打开或 L1/L2 画面重置进行中时冻结计时并顺延基准，严禁误判超时或与 L1 拆建视图并发撞车（R12a）
+            bool paused = Time.timeScale <= 0.01f
+                || __instance.DialogOpen
+                || IsAnyNativePopupOpen()
+                || (BazaarLauncher.Modules.VisualQuickResetModule.Instance?.IsBusy == true);
             if (paused)
             {
                 _uafWasPausedOnLastTick = true;
@@ -2347,7 +2603,9 @@ internal static partial class CompatAuditPatch
                 }
                 else if (now - _uafPickerExitingObservedSince >= UafPickerExitHardTimeoutSec)
                 {
-                    ForceCompleteAllEncounterPickersOnMain("UpdateMonitor:IsExiting>=1.5s", purgeSequenceNodes: true);
+                    bool isCurChoice = Data.CurrentState.StateName is ERunState.Choice or ERunState.TournamentPvpChoice;
+                    bool purgeNodes = ClientLifecycleDecisionMath.ShouldPurgeActivePickerSequenceNodes(isCurChoice);
+                    ForceCompleteAllEncounterPickersOnMain("UpdateMonitor:IsExiting>=1.5s", purgeSequenceNodes: purgeNodes);
                 }
             }
             else
@@ -2361,6 +2619,9 @@ internal static partial class CompatAuditPatch
                 RecoverStuckStorageMovingIfNeeded(__instance);
                 RecoverStuckIsHidingStorageIfNeeded(__instance);
             }
+
+            // BUG-UL5U：主详情面板池化幽灵 / 画布隐藏 / 屏外偏移四不变量运行期视觉自愈（先于 R11b 执行，避免先误缩卡）
+            ClientLifecycleTruth.EnsureLivePrimaryTooltipActuallyVisible();
 
             // R11b（#520/#528 缩放悬浮卡死 + #532–#538 触发上下错位）全态稳态自愈（覆盖战斗中与选怪/商店/升级全态）
             MonitorAndHealStuckCardPoseAndZoom(__instance, now);
@@ -2546,7 +2807,7 @@ internal static partial class CompatAuditPatch
             // 异常 A：AppState 与 Data.CurrentState 脱节
             bool stateDesync = curAppState is RunAppState runApp && runApp.StateName != dataStateName;
 
-            // 异常 B：过渡锁持续卡死
+            // 异常 B：过渡锁持续卡死（BUG-WFL8 真值表守卫：ChoiceState 下 VisualSequenceGate.IsReadyToProceed==false 属正常态，绝不纳入 stuckLocks）
             bool transOutStuck = Data.TransitionOut != null && Data.TransitionOut.IsProcessing;
             bool transInStuck = Data.TransitionIn != null && Data.TransitionIn.IsProcessing;
             bool stashLockStuck = __instance.StorageMoving
@@ -2555,7 +2816,15 @@ internal static partial class CompatAuditPatch
                     && _lsuLastToggleStorageRealtime > 0f
                     && (now - _lsuLastToggleStorageRealtime) >= ZombieStashLockTimeoutSec
                     && !HasAnyActiveEncounterStashTimeline(__instance));
-            bool stuckLocks = transOutStuck || transInStuck || EncounterPickerMapController.IsExiting || stashLockStuck;
+            bool isGateReady = Data.VisualSequenceGate == null || Data.VisualSequenceGate.IsReadyToProceed;
+            var lockDecision = ClientLifecycleDecisionMath.EvaluateUpperAreaLayer4Locks(
+                isChoiceRunState: isChoiceState,
+                isTransitionOutStuck: transOutStuck,
+                isTransitionInStuck: transInStuck,
+                isPickerExiting: EncounterPickerMapController.IsExiting,
+                isStashLockStuck: stashLockStuck,
+                isGateReadyToProceed: isGateReady);
+            bool stuckLocks = lockDecision.HasStuckLocks;
 
             // R2（Layer 4 反向僵尸控制器清扫 + opponentBoardAnchor 脱管子树回收）：
             // 仅在稳态空闲（非过场处理、非改盘更新、非开包/战斗/拖拽）下执行，先清净多余僵尸再评估正向缺卡

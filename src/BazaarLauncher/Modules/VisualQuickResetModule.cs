@@ -511,6 +511,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             {
                 Data.TooltipParentComponent?.HideCardTooltipController();
                 Data.TooltipParentComponent?.HideAuxiliaryTooltipController();
+                bm.ClearCardHighlights();
             }
             catch { }
 
@@ -546,9 +547,11 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             orphanDestroyedCount = SweepOrphanControllersUnderOpponentAnchor(bm)
                 + SweepOrphanEncountersUnderBoardManagerRoot(bm);
 
-            // B040 + BUG-FH3L：同步清理 VFXManager 残留 emitters/playableDirectors、沙暴外部绑定粒子与残留羊皮卷
+            // B040 + BUG-FH3L + BUG-WFL8：同步清理 VFXManager 残留 emitters/playableDirectors、沙暴外部绑定粒子、
+            // 残留羊皮卷，以及非 ChoiceState 残留或 ChoiceState 多余孤儿 EncounterPicker（保留 ChoiceState 唯一合法绑定实例）
             ClientVfxAudioHygiene.PurgeVfxManagerResiduesForReset();
             ClientVfxAudioHygiene.SanitizeInjectedEncounterPickers();
+            int cleanedPickersCount = CompatAuditPatch.SanitizeEncounterPickersForL1Reset("VisualQuickResetL1");
 
             // ── Step 3：精准销毁 AssetLoader.assetPool 中 InRun 脏池对象（保留 _assetCache 热模板！）──
             purgedPoolCount = PurgeInRunObjectPoolPreservingAssetCache();
@@ -725,6 +728,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             ApplySectionVisibility(wasStorageOpen);
 
             try { bm.ResetSocketPositions(); } catch { }
+            try { bm.ClearCardHighlights(); } catch { }
             try { _bmRefreshFusionMethod?.Invoke(bm, null); } catch { }
             try { _bmRevealBoardButtonsMethod?.Invoke(bm, null); } catch { }
             TriggerBoardChangedEventSafe();
@@ -737,7 +741,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             ClientVfxAudioHygiene.RestoreAudioBussesAndStopStuckSnapshots();
             string msg = $"界面已无感刷新（{sw.ElapsedMilliseconds}ms · 重建 {rebuiltEntityCount} 视图 / 清池 {purgedPoolCount} 项）";
             BazaarLauncherPlugin.Log?.LogInfo(
-                $"[VisualQuickReset][L1] 成功 source={triggerSource} ms={sw.ElapsedMilliseconds} tornDown={tornDownCount} orphans={orphanDestroyedCount} purgedPool={purgedPoolCount} rebuilt={rebuiltEntityCount} storageOpen={wasStorageOpen} locks=[{lockResetReport.ToSummary()}]");
+                $"[VisualQuickReset][L1] 成功 source={triggerSource} ms={sw.ElapsedMilliseconds} tornDown={tornDownCount} orphans={orphanDestroyedCount} cleanedPickers={cleanedPickersCount} purgedPool={purgedPoolCount} rebuilt={rebuiltEntityCount} storageOpen={wasStorageOpen} locks=[{lockResetReport.ToSummary()}]");
             ShowFeedbackToast(msg, isError: false, seconds: 2.6f);
         }
         catch (Exception ex)
@@ -770,6 +774,7 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             {
                 Data.TooltipParentComponent?.HideCardTooltipController();
                 Data.TooltipParentComponent?.HideAuxiliaryTooltipController();
+                Singleton<BoardManager>.Instance?.ClearCardHighlights();
             }
             catch { }
 

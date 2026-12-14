@@ -1104,7 +1104,7 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.Contains("TheBazaar.BoardManager.RevealCarpet ()", compact, StringComparison.Ordinal);
         Assert.Contains("TheBazaar.TransitionInComponent.ProcessEncounterState ()", compact, StringComparison.Ordinal);
 
-        // ③ 核验 tools/layer3_parity_manifest.json 存在且 JSON 合法非空（含 12 个锁定稳定类与有效白名单原因）
+        // ③ 核验 tools/layer3_parity_manifest.json 存在且 JSON 合法非空（含 v17.2 扩容的 18 个锁定稳定类与有效白名单原因）
         string manifestPath = Path.Combine(root, "tools", "layer3_parity_manifest.json");
         Assert.True(File.Exists(manifestPath), "缺少核心稳定域双端 Hook 差异矩阵清单 tools/layer3_parity_manifest.json");
         string manifestRaw = File.ReadAllText(manifestPath);
@@ -1133,6 +1133,12 @@ public sealed class ArchitectureConvergenceContractTests
             "EncounterPicker",
             "EncounterPickerMapController",
             "PooledScrollRectBase",
+            "TooltipParentComponent",
+            "CardTooltipController",
+            "CardController",
+            "SearchOpponentTransition",
+            "LevelUpVisualController",
+            "LevelUpState",
         })
         {
             Assert.Contains(requiredCls, lockedClasses);
@@ -1423,6 +1429,372 @@ public sealed class ArchitectureConvergenceContractTests
             ruleJViolations.Count == 0,
             "Rule J 违规：ClientVfxAudioHygiene 禁止对 GetComponentsInChildren<ParticleSystem> 子节点调用 SetActive(false) / StopAndDeactivateParticleSystem（会永久阉割原版冷却走条与加速减速粒子）："
             + string.Join(", ", ruleJViolations));
+    }
+
+    // =========================================================================
+    // Layer 4 (v17.1+): Rule K（BUG-WFL8 黄雾单实例/池保护/Layer4 门控）与
+    //                   Rule L（BUG-YEWW 联动绿框/全品阶融合箭标双端真 PARITY_OK）
+    // =========================================================================
+
+    [Fact]
+    public void RuleK_BugWfl8_EncounterPickerFogLifecycleAndSingleInstanceContract()
+    {
+        string root = ResolveMainRepoRoot();
+
+        // ① 行为不变量复核（拒绝纯 grep 打卡）：ChoiceState Gate 永不假阳性 locks=1、Poolable.InPool 绝不误毁、L1 不强拆活态节点
+        var choiceGateDecision = BazaarLauncher.Core.ClientLifecycleDecisionMath.EvaluateUpperAreaLayer4Locks(
+            isChoiceRunState: true,
+            isTransitionOutStuck: false,
+            isTransitionInStuck: false,
+            isPickerExiting: false,
+            isStashLockStuck: false,
+            isGateReadyToProceed: false);
+        Assert.False(choiceGateDecision.HasStuckLocks, "ChoiceState 下合法 Gate 占用绝不可被 Layer 4 误判为 locks=1");
+        Assert.False(choiceGateDecision.ShouldClearVisualSequenceGate);
+
+        Assert.Equal(
+            BazaarLauncher.Core.ClientLifecycleDecisionMath.EncounterPickerL1Action.SanitizePooledOnlyNoDestroy,
+            BazaarLauncher.Core.ClientLifecycleDecisionMath.EvaluateEncounterPickerL1ResetAction(
+                isChoiceRunState: true, isBoundToActiveSequenceModel: false, isInObjectPool: true));
+        Assert.Equal(
+            BazaarLauncher.Core.ClientLifecycleDecisionMath.EncounterPickerL1Action.KeepActiveChoicePicker,
+            BazaarLauncher.Core.ClientLifecycleDecisionMath.EvaluateEncounterPickerL1ResetAction(
+                isChoiceRunState: true, isBoundToActiveSequenceModel: true, isInObjectPool: false));
+        Assert.False(BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldPurgeActivePickerSequenceNodes(isChoiceRunState: true));
+        Assert.True(BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldPurgeActivePickerSequenceNodes(isChoiceRunState: false));
+
+        var hideVfxStopped = BazaarLauncher.Core.ClientLifecycleDecisionMath.EvaluateEncounterPickerHideFastPath(
+            isDirectorAlive: true, isDirectorPlaying: false, isPickerHidden: false,
+            jumpToEnd: true, currentTime: 1.0, endLoopTime: 2.5, skipBoardRevealEffect: false,
+            requestedSpeed: 3.0, outOfCombatSpeedMultiplier: 1, minFloorSpeed: 4.0, oocScale: 2.5);
+        Assert.True(hideVfxStopped.ShouldCompleteImmediately, "HideVFX 遇已停播 Director 必须 0ms 即时收尾，防止 OnPlayableComplete 永不触发");
+
+        // ② PC 端 Layer 3 中枢防回归锚点
+        string uafSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.UpperAreaRootFix.cs")));
+        string lsuSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.LevelUpStashGuard.cs")));
+        string pedSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.PedestalAndHints.cs")));
+        string vrPcSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VisualQuickResetModule.cs")));
+        string qolPcSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "QoLConvenienceModule.cs")));
+
+        Assert.Contains("Compat.UpperAreaRootFix.EncounterPickerMapController.HideVFX", uafSrc, StringComparison.Ordinal);
+        Assert.Contains("UpperAreaPickerHideVfxPrefix", uafSrc, StringComparison.Ordinal);
+        Assert.Contains("EvaluateEncounterPickerHideFastPath(", uafSrc, StringComparison.Ordinal);
+        Assert.Contains("EvaluateUpperAreaLayer4Locks(", uafSrc, StringComparison.Ordinal);
+        Assert.Contains("VisualQuickResetModule.Instance?.IsBusy", uafSrc, StringComparison.Ordinal);
+
+        string pcL1PickerBody = ExtractNamedMethodBody(uafSrc, "SanitizeEncounterPickersForL1Reset");
+        Assert.False(string.IsNullOrWhiteSpace(pcL1PickerBody), "缺少 PC L1 EncounterPicker 精准清理中枢 SanitizeEncounterPickersForL1Reset");
+        Assert.Contains("GetComponent<Poolable>()", pcL1PickerBody, StringComparison.Ordinal);
+        Assert.Contains(".InPool", pcL1PickerBody, StringComparison.Ordinal);
+        Assert.Contains("EvaluateEncounterPickerL1ResetAction(", pcL1PickerBody, StringComparison.Ordinal);
+        Assert.Contains("SanitizePooledOnlyNoDestroy", pcL1PickerBody, StringComparison.Ordinal);
+
+        string pcResetSeqBody = ExtractNamedMethodBody(lsuSrc, "ResetNodeSequenceModelSafe");
+        Assert.Contains("ForceCompleteSingleEncounterPicker(", pcResetSeqBody, StringComparison.Ordinal);
+        Assert.Contains("SanitizeEncounterPickersForL1Reset(", vrPcSrc, StringComparison.Ordinal);
+        Assert.Contains("ClearCardHighlights()", vrPcSrc, StringComparison.Ordinal);
+        Assert.Contains("ShouldPurgeActivePickerSequenceNodes(", qolPcSrc, StringComparison.Ordinal);
+        Assert.Contains("HideAlternateEncounterPickerIfActiveOnMain", pedSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("_livePickerControllers.Clear()", pedSrc, StringComparison.Ordinal);
+
+        // ③ Android 端兄弟仓 1:1 对称契约（焊死 BUG-WFL8 全部 4 条安卓独有根因）
+        string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
+        if (Directory.Exists(androidNativeDir))
+        {
+            string compatSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_compat_patches.hpp")));
+            string vrSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_visual_reset.hpp")));
+            string qolSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_qol_fusion.hpp")));
+
+            // 根因 1：ResetNodeSequenceModelSafe 必解显式接口 INodeSequence.ReturnToPool 且归池前先停播 Picker 视觉
+            string androidResetSeqBody = ExtractNamedMethodBody(compatSrc, "ResetNodeSequenceModelSafe");
+            Assert.False(string.IsNullOrWhiteSpace(androidResetSeqBody), "Android bazaar_compat_patches.hpp 缺少 ResetNodeSequenceModelSafe");
+            Assert.Contains("PrepareNodeSequenceCompForPoolAndroid(", androidResetSeqBody, StringComparison.Ordinal);
+            Assert.Contains("TheBazaar.SequenceFramework.INodeSequence.ReturnToPool", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("IsGoInAssetPoolCompat(", compatSrc, StringComparison.Ordinal);
+
+            // 根因 2：局内 L1 与新局 ResetRunScopedCaches 严禁传 purgeNonPersistentSequenceNodes=true，且 Layer4 避让 L1
+            Assert.Matches(
+                new Regex(@"ClearGlobalInteractionStaticLocks\s*\(\s*""VisualQuickResetL1""\s*,\s*false\s*\)"),
+                vrSrc);
+            Assert.Matches(
+                new Regex(@"ClearGlobalInteractionStaticLocks\s*\(\s*""ResetRunScopedCaches""\s*,\s*\(\s*newRun\s*==\s*nullptr\s*\)\s*\)"),
+                compatSrc);
+            Assert.Contains("ReconcileEncounterPickersForStateAndroid(", vrSrc, StringComparison.Ordinal);
+            Assert.Contains("g_isVisualResetInProgressCallback = &IsResetInProgress", vrSrc, StringComparison.Ordinal);
+            Assert.Contains("g_isVisualResetInProgressCallback", compatSrc, StringComparison.Ordinal);
+
+            // 根因 3：Layer 4 ChoiceState 绝不把合法 Gate 阻塞误计入 gateBlocked / anyLockStuck
+            Assert.Contains("gateRawBlocked && (!inChoiceState || gateHasDeadActivator)", compatSrc, StringComparison.Ordinal);
+
+            // 根因 4：严禁对活体 EncounterPicker 追踪表盲清 .clear()（违背 BUG-Q54P）
+            Assert.DoesNotMatch(new Regex(@"\bg_liveEncounterPickerRefs\s*\.\s*clear\s*\("), compatSrc);
+            Assert.DoesNotMatch(new Regex(@"\bg_trackedPickerCtrls\s*\.\s*clear\s*\("), qolSrc);
+            Assert.Contains("DeduplicateOrphanEncounterPickersInChoiceAndroid(", qolSrc, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void RuleL_BugYeww_CardHighlightAndFusionGlareAllTierParityContract()
+    {
+        string root = ResolveMainRepoRoot();
+
+        // ① 核验 tools/layer3_parity_manifest.json：5 项本轮双端对齐的核心锁定域 Hook 严禁回退进 pc_only_allowlist（必须保持真 PARITY_OK）
+        string manifestRaw = File.ReadAllText(Path.Combine(root, "tools", "layer3_parity_manifest.json"));
+        using (var doc = System.Text.Json.JsonDocument.Parse(manifestRaw))
+        {
+            var allowlist = doc.RootElement.GetProperty("pc_only_allowlist");
+            foreach (string promotedParityHook in new[]
+            {
+                "BoardManager.HighlightCards",
+                "BoardManager.ClearCardHighlights",
+                "CardVFXController.StopCardVFX",
+                "CardVFXController.PlayVFX",
+                "EncounterPickerMapController.HideVFX",
+                "CardTooltipController.ClearCurrentCard",
+            })
+            {
+                Assert.False(
+                    allowlist.TryGetProperty(promotedParityHook, out _),
+                    $"核心锁定域钩子 {promotedParityHook} 已双端 1:1 对称落地，严禁回退至 pc_only_allowlist");
+            }
+        }
+
+        // ② PC 端 BUG-YEWW 统一收口防线（物品 FusionCardGlare + 技能 SkillFusionGlare 双覆盖 + 禁 Destroy 内置 hint 粒子）
+        string hySrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Core", "ClientVfxAudioHygiene.cs")));
+        string dragSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VanillaRuntimeHotpathPatches.DragAndHint.cs")));
+        string ufSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.UserFeedbackFixes.cs")));
+
+        Assert.Contains("CardVfxStopCardVfxAllTiersPostfix", hySrc, StringComparison.Ordinal);
+        Assert.Contains("CardVfxPlayVfxStaleGlareGuardPrefix", hySrc, StringComparison.Ordinal);
+        Assert.Contains("TooltipParentHideCardTooltipClearHintsPostfix", hySrc, StringComparison.Ordinal);
+        Assert.Contains("StopAllTiersOfCardVfxGroup", hySrc, StringComparison.Ordinal);
+        Assert.Contains("StopAllResidualCardHintVfxOnBoard", hySrc, StringComparison.Ordinal);
+        Assert.Contains("SanitizeFusionTransitionVisuals", hySrc, StringComparison.Ordinal);
+        Assert.Contains("\"FusionCardGlare\"", hySrc, StringComparison.Ordinal);
+        Assert.Contains("\"SkillFusionGlare\"", hySrc, StringComparison.Ordinal);
+        Assert.Contains("fusionVFXAssetGroup", hySrc, StringComparison.Ordinal);
+        Assert.Contains("VfxSkillController", hySrc, StringComparison.Ordinal);
+
+        string stopHintBody = ExtractNamedMethodBody(hySrc, "StopCardHintAndHighlightVfx");
+        Assert.False(string.IsNullOrWhiteSpace(stopHintBody), "ClientVfxAudioHygiene 缺少内置 Hint 粒子安全停播函数 StopCardHintAndHighlightVfx");
+        Assert.DoesNotMatch(new Regex(@"\bDestroy(?:Immediate)?\s*\("), stopHintBody);
+        Assert.DoesNotContain("destroyGameObjects: true", stopHintBody, StringComparison.Ordinal);
+
+        Assert.Contains("BoardHighlightCardsPrefix", dragSrc, StringComparison.Ordinal);
+        Assert.Contains("StopAllResidualCardHintVfxOnBoard()", dragSrc, StringComparison.Ordinal);
+        Assert.Contains("ClientVfxAudioHygiene.SanitizeFusionTransitionVisuals(", ufSrc, StringComparison.Ordinal);
+        Assert.Contains("InvokeBoardRefreshFusionSafe(", ufSrc, StringComparison.Ordinal);
+
+        // ③ Android 端兄弟仓 1:1 对称契约
+        string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
+        if (Directory.Exists(androidNativeDir))
+        {
+            string compatSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_compat_patches.hpp")));
+            string vrSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_visual_reset.hpp")));
+
+            Assert.Contains("BugYeww.BoardManager.HighlightCards", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("BugYeww.BoardManager.ClearCardHighlights", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("Hygiene.YEWW.TooltipParentComponent.HideCardTooltipController", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("SanitizeFusionTransitionVisualsAndroid", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("\"FusionCardGlare\"", compatSrc, StringComparison.Ordinal);
+            Assert.Contains("\"SkillFusionGlare\"", compatSrc, StringComparison.Ordinal);
+
+            Assert.Contains("Hygiene.YEWW.CardVFXController.StopCardVFX", vrSrc, StringComparison.Ordinal);
+            Assert.Contains("Hygiene.YEWW.CardVFXController.PlayVFX", vrSrc, StringComparison.Ordinal);
+            Assert.Contains("\"FusionCardGlare\"", vrSrc, StringComparison.Ordinal);
+            Assert.Contains("\"SkillFusionGlare\"", vrSrc, StringComparison.Ordinal);
+            Assert.Contains("fusionVFXAssetGroup", vrSrc, StringComparison.Ordinal);
+        }
+    }
+
+    // =========================================================================
+    // Layer 4 & 5 (v17.2): Rule M 容器级全仓防盲清红线 + IL2CPP 反射体检/自愈风暴门禁契约
+    // =========================================================================
+
+    [Fact]
+    public void RuleM_LiveSceneControllerTrackingContainers_NeverBlindClearedOutsideTeardown()
+    {
+        string root = ResolveMainRepoRoot();
+        var violations = new List<string>();
+
+        // ① PC 端 src/BazaarLauncher/**/*.cs：仅放行 *Scratch 临时缓冲与插件卸载/Dispose/熔断隔离函数体
+        string launcherDir = Path.Combine(root, "src", "BazaarLauncher");
+        var csClearRx = new Regex(@"\b((?:_live|_tracked|s_live|s_tracked)[A-Za-z0-9_]*)\s*(?:\?\.|\.)\s*Clear\s*\(\s*\)");
+        string[] pcTeardownMethods =
+        [
+            "ResetForUnload",
+            "OnUnload",
+            "OnDisable",
+            "OnDestroy",
+            "Dispose",
+            "DisposeTrackedLocked",
+            "DeactivateInternal",
+            "PrepareQuarantineLocked",
+            "CleanupHeroExcludeBadges",
+            "CleanupDataAndL10nState",
+            "RestoreAllTrackedChestsToOriginal",
+            "ReleaseTrackedAddressableHandles",
+        ];
+
+        foreach (string csFile in Directory.EnumerateFiles(launcherDir, "*.cs", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(root, csFile).Replace('\\', '/');
+            if (rel.Contains("/bin/", StringComparison.OrdinalIgnoreCase)
+                || rel.Contains("/obj/", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            string clean = StripComments(File.ReadAllText(csFile));
+            var exemptRanges = new List<(int Start, int End)>();
+            foreach (string fn in pcTeardownMethods)
+            {
+                if (clean.Contains(fn, StringComparison.Ordinal))
+                {
+                    exemptRanges.AddRange(ExtractNamedMethodLineRanges(clean, fn));
+                }
+            }
+
+            string[] lines = clean.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                int lineNo = i + 1;
+                foreach (Match m in csClearRx.Matches(lines[i]))
+                {
+                    string varName = m.Groups[1].Value;
+                    if (varName.EndsWith("Scratch", StringComparison.Ordinal)) continue;
+                    if (exemptRanges.Any(r => lineNo >= r.Start && lineNo <= r.End)) continue;
+                    violations.Add($"[Rule M PC] {rel}:{lineNo} 禁止在非卸载路径盲清 `{varName}.Clear()`");
+                }
+            }
+        }
+
+        // ② Android 端 native-hook/*.{hpp,cpp}：全仓严禁对 g_live*Refs / g_tracked* / s_live*Refs / s_tracked* 直接 .clear()
+        string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
+        if (Directory.Exists(androidNativeDir))
+        {
+            var cppClearRx = new Regex(@"\b((?:g_live\w*Refs|g_tracked\w*|s_live\w*Refs|s_tracked\w*))\s*\.\s*clear\s*\(\s*\)");
+            foreach (string path in Directory.EnumerateFiles(androidNativeDir, "*.*", SearchOption.TopDirectoryOnly)
+                         .Where(p => p.EndsWith(".hpp", StringComparison.OrdinalIgnoreCase)
+                                  || p.EndsWith(".cpp", StringComparison.OrdinalIgnoreCase)))
+            {
+                string fname = Path.GetFileName(path);
+                string clean = StripComments(File.ReadAllText(path));
+                var exemptRanges = new List<(int Start, int End)>();
+                foreach (string fn in new[] { "OnUnload", "Shutdown", "Dispose" })
+                {
+                    if (clean.Contains(fn, StringComparison.Ordinal))
+                    {
+                        exemptRanges.AddRange(ExtractNamedMethodLineRanges(clean, fn));
+                    }
+                }
+                string[] lines = clean.Split('\n');
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    int lineNo = i + 1;
+                    foreach (Match m in cppClearRx.Matches(lines[i]))
+                    {
+                        string varName = m.Groups[1].Value;
+                        if (varName.EndsWith("Scratch", StringComparison.Ordinal)) continue;
+                        if (exemptRanges.Any(r => lineNo >= r.Start && lineNo <= r.End)) continue;
+                        violations.Add($"[Rule M Android] native-hook/{fname}:{lineNo} 禁止盲清 `{varName}.clear()`");
+                    }
+                }
+            }
+        }
+
+        Assert.True(
+            violations.Count == 0,
+            "v17.2 Rule M（容器级防盲清红线）违规（仅允许修剪已销毁弱引用或淘汰最旧项）：\n"
+            + string.Join("\n", violations));
+    }
+
+    [Fact]
+    public void V172_Il2CppReflectionGate_And_Layer5SelfHealStormGateContract()
+    {
+        string root = ResolveMainRepoRoot();
+
+        // ① compat_doctor.py 必须集成 Android IL2CPP 全量反射体检引擎与显式接口自测入口
+        string doctorSrc = File.ReadAllText(Path.Combine(root, "tools", "compat_doctor.py"));
+        Assert.Contains("def run_android_il2cpp_reflection_gate(", doctorSrc, StringComparison.Ordinal);
+        Assert.Contains("EXPLICIT_INTERFACE_BUG", doctorSrc, StringComparison.Ordinal);
+        Assert.Contains("load_android_apk_metadata_strings", doctorSrc, StringComparison.Ordinal);
+        Assert.Contains("--self-test-il2cpp-reflection", doctorSrc, StringComparison.Ordinal);
+
+        // ② runtime_smoke_gate.py 与 diag_ai.py 必须集成 Layer 5 自愈告警即缺陷门禁（区分无害旧 APK 可选钩子）
+        string smokeSrc = File.ReadAllText(Path.Combine(root, "tools", "runtime_smoke_gate.py"));
+        Assert.Contains("HARMLESS_OPTIONAL_OLD_APK_HOOKS", smokeSrc, StringComparison.Ordinal);
+        Assert.Contains("SELF_HEAL_STORM_PATTERNS", smokeSrc, StringComparison.Ordinal);
+        Assert.Contains("PvPTimeout8s", smokeSrc, StringComparison.Ordinal);
+        Assert.Contains("LevelUpVisualResidual", smokeSrc, StringComparison.Ordinal);
+        Assert.Contains("WIRE_W3_REROLL_EVENT_FILL", smokeSrc, StringComparison.Ordinal);
+        Assert.Contains("LoadBoardPresIllegalStorm", smokeSrc, StringComparison.Ordinal);
+
+        string diagSrc = File.ReadAllText(Path.Combine(root, "tools", "diag_ai.py"));
+        Assert.Contains("def analyze_self_heal_and_degradation_storms(", diagSrc, StringComparison.Ordinal);
+        Assert.Contains("HARMLESS_OPTIONAL_OLD_APK_HOOKS", diagSrc, StringComparison.Ordinal);
+        Assert.Contains("PVP_TIMEOUT_8S", diagSrc, StringComparison.Ordinal);
+        Assert.Contains("LEVELUP_VISUAL_RESIDUAL", diagSrc, StringComparison.Ordinal);
+        Assert.Contains("UPPER_AREA_INVARIANT_STORM", diagSrc, StringComparison.Ordinal);
+        Assert.Contains("LOAD_BOARD_PRES_ILLEGAL_STORM", diagSrc, StringComparison.Ordinal);
+        Assert.Contains("WIRE_W3_REROLL_EVENT_FILL", diagSrc, StringComparison.Ordinal);
+        Assert.Contains("SKIPPED_CRITICAL_HOOKS", diagSrc, StringComparison.Ordinal);
+    }
+
+    private static List<(int Start, int End)> ExtractNamedMethodLineRanges(string cleanSource, string methodName)
+    {
+        var ranges = new List<(int Start, int End)>();
+        var lines = cleanSource.Split('\n');
+        var declRegex = new Regex($@"(?<![.\->:\w]){Regex.Escape(methodName)}\s*\(");
+        var ctrlKwRegex = new Regex(
+            @"^(?:if|else|for|foreach|while|switch|try|catch|finally|using|lock|return|throw|await|new|case)\b");
+        for (int i = 0; i < lines.Length; i++)
+        {
+            Match m = declRegex.Match(lines[i]);
+            if (!m.Success) continue;
+            string prefix = lines[i][..m.Index].Trim();
+            if (string.IsNullOrEmpty(prefix)
+                || ctrlKwRegex.IsMatch(prefix)
+                || prefix.IndexOfAny(['{', '}', ';', '=', '(', ')', '.']) >= 0
+                || prefix.Contains("->", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            bool foundBrace = false;
+            int j = i;
+            int searchOffset = m.Index + m.Length;
+            while (j < lines.Length && j <= i + 6 && !foundBrace)
+            {
+                string seg = j == i ? lines[j][searchOffset..] : lines[j];
+                bool sawSemi = false;
+                foreach (char ch in seg)
+                {
+                    if (ch == '{') { foundBrace = true; break; }
+                    if (ch == ';') { sawSemi = true; break; }
+                }
+                if (sawSemi && !foundBrace) break;
+                if (!foundBrace) j++;
+            }
+            if (!foundBrace) continue;
+
+            int depth = 0;
+            bool started = false;
+            for (int k = i; k < lines.Length; k++)
+            {
+                string seg = k == i ? lines[k][searchOffset..] : lines[k];
+                foreach (char ch in seg)
+                {
+                    if (ch == '{') { depth++; started = true; }
+                    else if (ch == '}') { depth--; }
+                }
+                if (started && depth <= 0)
+                {
+                    ranges.Add((i + 1, k + 1));
+                    i = k;
+                    break;
+                }
+            }
+        }
+        return ranges;
     }
 
     private static string ExtractNamedMethodBody(string cleanSource, string methodName)

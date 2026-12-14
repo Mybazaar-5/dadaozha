@@ -1258,9 +1258,14 @@ public static class IncidentSnapshotBuilder
     {
         var (hand, stash, skills, other) = CaptureOwnedCardGroups(run, repo);
         var (cycleCardNames, hasOocCycle) = DetectOutOfCombatAuraCycle(run, repo);
+        // BUG-YEWW：AnyRecentCombatAuraNonConvergent 必须严格仅由真实战斗光环不收敛次数 > 0 决定，
+        // 严禁将 c.HasCyclicAura 混入导致 AuraNonConvergent==0 时误报 RecentCombatAuraNonConv=True。
         bool recentCombatNonConv = recentCombats.Any(c =>
             string.Equals(c.RunId, run.RunId, StringComparison.OrdinalIgnoreCase) &&
-            (c.AuraNonConvergentCount > 0 || c.HasCyclicAura));
+            c.AuraNonConvergentCount > 0);
+        bool recentCombatCyclic = recentCombats.Any(c =>
+            string.Equals(c.RunId, run.RunId, StringComparison.OrdinalIgnoreCase) &&
+            c.HasCyclicAura);
 
         int unlockedCount = 0;
         for (int bit = 0; bit < 10; bit++)
@@ -1299,7 +1304,7 @@ public static class IncidentSnapshotBuilder
             {
                 CoreAnomalies = CoreAnomalyCounters.Snapshot(),
                 OutOfCombatAuraSources = run.LastOutOfCombatAuraTargets.Count,
-                HasActiveCyclicAura = hasOocCycle || recentCombatNonConv,
+                HasActiveCyclicAura = hasOocCycle || recentCombatCyclic || recentCombatNonConv,
                 CyclicAuraCardNames = cycleCardNames,
                 AnyRecentCombatAuraNonConvergent = recentCombatNonConv,
             },
@@ -1667,7 +1672,10 @@ public static class IncidentSnapshotBuilder
             {
                 if (!rawTarget.StartsWith("C:", StringComparison.Ordinal)) continue;
                 string dstId = rawTarget[2..];
-                if (string.IsNullOrEmpty(dstId)) continue;
+                // BUG-YEWW：单卡自增益光环（如吸血章鱼 Custom_0 -> CritChance、黄金附魔 SellPrice x2、迷幻蝠鲼自加多重等
+                // TTargetCardSelf）在 LastOutOfCombatAuraTargets 中仅表现为 srcId -> srcId 的无害单跳自边，
+                // 并非跨卡反馈环；跳过自边可彻底消除数百张原版卡误报 CyclicAura=True(卡->卡)（真实单卡不收敛由 AuraEngine 运行时计数器捕获）。
+                if (string.IsNullOrEmpty(dstId) || string.Equals(dstId, srcId, StringComparison.Ordinal)) continue;
                 if (!adj.TryGetValue(srcId, out var set))
                 {
                     set = new HashSet<string>(StringComparer.Ordinal);
