@@ -399,7 +399,7 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
             Assert.Contains("木叶的秋", md, StringComparison.Ordinal);
             Assert.Contains("Mr.WaveYerh", md, StringComparison.Ordinal);
             Assert.Contains("Mbird🈷鳥", md, StringComparison.Ordinal);
-            Assert.Contains("花瓣脱离花蕊（捐赠两次）", md, StringComparison.Ordinal);
+            Assert.Contains("花瓣脱离花蕊（捐赠两次 & 阿里云 OSS 赞助）", md, StringComparison.Ordinal);
             Assert.Contains("三位没留名字的好心人", md, StringComparison.Ordinal);
             Assert.DoesNotContain("四位没留名字的好心人", md, StringComparison.Ordinal);
             Assert.Contains("排名不分先后，赞助时欢迎备注昵称，将录入下期致谢墙", md, StringComparison.Ordinal);
@@ -413,7 +413,7 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
         string sponsorDialogSrc = File.ReadAllText(sponsorDialogPath, Encoding.UTF8);
         Assert.Contains("平福（捐赠四次）", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("Octp", sponsorDialogSrc, StringComparison.Ordinal);
-        Assert.Contains("花瓣脱离花蕊（捐赠两次）", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("花瓣脱离花蕊（捐赠两次 & 阿里云 OSS 赞助）", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("三位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("四位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
     }

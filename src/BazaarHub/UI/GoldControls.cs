@@ -2141,14 +2141,33 @@ public sealed class ServerModeCard : Control
         }
 
         int pad = HubTheme.Scale(this, 10);
-        int topY = HubTheme.Scale(this, 11);
+        int topY = HubTheme.Scale(this, 10);
+        int titleH = HubTheme.Scale(this, 22);
+        int subH = HubTheme.Scale(this, 19);
+        int statusH = HubTheme.Scale(this, 19);
+        int gapAfterTitle = HubTheme.Scale(this, 3);
+        int sepGap = HubTheme.Scale(this, 6);
+
+        // 当高 DPI 或窗口压缩导致卡片偏矮时，按实际可用高度等比收紧留白，彻底杜绝副标题与底部状态行重叠
+        int neededH = topY + titleH + gapAfterTitle + subH + sepGap + statusH + pad;
+        if (Height < neededH)
+        {
+            pad = Math.Max(4, HubTheme.Scale(this, 6));
+            topY = pad;
+            gapAfterTitle = 1;
+            sepGap = Math.Max(3, HubTheme.Scale(this, 4));
+            int availForLines = Math.Max(30, Height - topY - pad - gapAfterTitle - sepGap);
+            titleH = Math.Max(14, (int)Math.Round(availForLines * 0.38));
+            subH = Math.Max(12, (int)Math.Round(availForLines * 0.31));
+            statusH = Math.Max(12, availForLines - titleH - subH);
+        }
 
         // 顶部左侧图标
-        int iconSz = HubTheme.Scale(this, 15);
+        int iconSz = Math.Min(HubTheme.Scale(this, 15), Math.Max(11, titleH - 3));
         HubVectorIcons.Draw(
             g,
             _icon,
-            new RectangleF(pad, topY + HubTheme.Scale(this, 2), iconSz, iconSz),
+            new RectangleF(pad, topY + (titleH - iconSz) * 0.5f, iconSz, iconSz),
             _selected ? HubTheme.GoldLight : HubTheme.TextSecondary,
             1.6f);
 
@@ -2157,8 +2176,8 @@ public sealed class ServerModeCard : Control
         if (_selected)
         {
             int bw = HubTheme.Scale(this, 34);
-            int bh = HubTheme.Scale(this, 18);
-            RectangleF badge = new(Width - pad - bw, topY + 1, bw, bh);
+            int bh = Math.Min(HubTheme.Scale(this, 18), Math.Max(14, titleH - 1));
+            RectangleF badge = new(Width - pad - bw, topY + (titleH - bh) * 0.5f, bw, bh);
             using GraphicsPath bp = HubTheme.CreateRoundedRectPath(badge, bh * 0.5f);
             using var bb = new SolidBrush(HubTheme.Gold);
             g.FillPath(bb, bp);
@@ -2174,7 +2193,6 @@ public sealed class ServerModeCard : Control
 
         // 标题
         int titleX = pad + iconSz + HubTheme.Scale(this, 6);
-        int titleH = HubTheme.Scale(this, 22);
         Rectangle titleRect = new(titleX, topY, Math.Max(10, Width - titleX - pad - badgeReserve), titleH);
         TextRenderer.DrawText(
             g,
@@ -2184,24 +2202,27 @@ public sealed class ServerModeCard : Control
             _selected ? HubTheme.GoldBright : HubTheme.TextPrimary,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
 
-        // 副标题
-        int subY = topY + titleH + HubTheme.Scale(this, 4);
-        int subH = HubTheme.Scale(this, 20);
-        Rectangle subRect = new(pad, subY, Math.Max(10, Width - pad * 2), subH);
-        TextRenderer.DrawText(
-            g,
-            _subtitle,
-            HubTheme.FontSmall,
-            subRect,
-            HubTheme.TextSecondary,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        // 副标题与底部状态行严格隔离，确保副标题底边永不越过分割线压到状态文字上
+        int statusY = Math.Max(topY + titleH + gapAfterTitle + sepGap, Height - pad - statusH);
+        int sepY = statusY - Math.Max(2, sepGap / 2);
+        int subY = topY + titleH + gapAfterTitle;
+        int maxSubH = Math.Max(0, sepY - 2 - subY);
+        if (maxSubH >= 10)
+        {
+            Rectangle subRect = new(pad, subY, Math.Max(10, Width - pad * 2), Math.Min(subH, maxSubH));
+            TextRenderer.DrawText(
+                g,
+                _subtitle,
+                HubTheme.FontSmall,
+                subRect,
+                HubTheme.TextSecondary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
 
         // 底部分割微线 + 实时指示灯与文字
-        int statusH = HubTheme.Scale(this, 20);
-        int statusY = Height - pad - statusH + HubTheme.Scale(this, 2);
         using (var sep = new Pen(Color.FromArgb(24, 255, 255, 255), 1f))
         {
-            g.DrawLine(sep, pad, statusY - HubTheme.Scale(this, 5), Width - pad, statusY - HubTheme.Scale(this, 5));
+            g.DrawLine(sep, pad, sepY, Width - pad, sepY);
         }
 
         float dot = HubTheme.ScaleF(this, 7);
@@ -2224,7 +2245,7 @@ public sealed class ServerModeCard : Control
             HubTheme.FontSmall,
             statusRect,
             _lampColor == HubTheme.TextMuted ? HubTheme.TextSecondary : _lampColor,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
     }
 }
 

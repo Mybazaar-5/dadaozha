@@ -10,6 +10,7 @@ using Microsoft.Data.Sqlite;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
 using BazaarServer.Data;
+using BazaarServer.Endpoints;
 using BazaarServer.Game;
 using BazaarServer.Planner;
 using BazaarServer.Storage;
@@ -30,10 +31,11 @@ public sealed class AccountSaveBackupService
     public const string BackupFormatId = "bazaar-save-backup";
     public const int CurrentSchemaVersion = 1;
     public const int MaxForwardCompatibleSchemaVersion = 10;
-    public const int MaxBackupZipBytes = 8 * 1024 * 1024;          // 上传/导入压缩包上限 8 MB
-    public const int MaxZipEntries = 32;                            // 最大 ZIP 条目数
-    public const long MaxSingleEntryBytes = 16L * 1024 * 1024;      // 单文件解压上限 16 MB
-    public const long MaxTotalExtractedBytes = 24L * 1024 * 1024;   // 解压总字节上限 24 MB
+    // 取消人为 8 MB/16 MB/24 MB 业务小上限，仅保留防极端恶意压缩炸弹的流式兜底护栏
+    public const long MaxBackupZipBytes = 512L * 1024 * 1024;
+    public const int MaxZipEntries = 32;
+    public const long MaxSingleEntryBytes = 1024L * 1024 * 1024;
+    public const long MaxTotalExtractedBytes = 1024L * 1024 * 1024;
     public const int MaxAutoSnapshotsPerAccount = 5;                // 每账号导入前自动快照轮转保留份数
     public const int MaxImportedGhostLineups = 50;                  // 最多导入自定义对手方案数
     public const int MaxImportedSeasonTracks = 32;                  // 最多导入赛季进度行数
@@ -104,6 +106,7 @@ public sealed class AccountSaveBackupService
         public string AppVersion { get; set; } = "";
         public string SourcePlatform { get; set; } = "server";
         public string AccountUsername { get; set; } = "";
+        public string PlayerName { get; set; } = "";
         public bool HasAccountProfile { get; set; }
         public bool HasActiveRun { get; set; }
         public bool HasCustomRules { get; set; }
@@ -330,113 +333,210 @@ public sealed class AccountSaveBackupService
         if (zipBytes.Length > MaxBackupZipBytes)
             return Fail("FILE_TOO_LARGE", $"存档备份包体积超出安全上限（最大 {MaxBackupZipBytes / (1024 * 1024)} MB）。");
 
-        // 1. 严格解压校验（Zip-Slip / Zip-Bomb / 白名单条目 / 危险扩展名）
-        Dictionary<string, byte[]> entries;
+        using var ms = new MemoryStream(zipBytes, writable: false);
+        return ImportAccountBackupZipStream(
+            targetAccount,
+            ms,
+            stateDir: stateDir,
+            markImportedRunTainted: markImportedRunTainted,
+            sessions: sessions,
+            preferredSourceUsername: preferredSourceUsername);
+    }
+
+    public SaveBackupImportResult ImportAccountBackupZipFile(
+        AccountStore.Account targetAccount,
+        string zipFilePath,
+        string? stateDir = null,
+        bool markImportedRunTainted = false,
+        SessionStore? sessions = null,
+        string? preferredSourceUsername = null)
+    {
+        if (targetAccount == null)
+            return Fail("AUTH_REQUIRED", "目标账号无效，请先登录。");
+
+        if (string.IsNullOrWhiteSpace(zipFilePath) || !File.Exists(zipFilePath))
+            return Fail("EMPTY_FILE", "存档备份文件不存在。");
+
+        var fi = new FileInfo(zipFilePath);
+        if (fi.Length <= 0)
+            return Fail("EMPTY_FILE", "存档备份包内容为空。");
+
+        if (fi.Length > MaxBackupZipBytes)
+            return Fail("FILE_TOO_LARGE", $"存档备份包体积超出安全上限（最大 {MaxBackupZipBytes / (1024 * 1024)} MB）。");
+
+        using var fs = new FileStream(zipFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return ImportAccountBackupZipStream(
+            targetAccount,
+            fs,
+            stateDir: stateDir,
+            markImportedRunTainted: markImportedRunTainted,
+            sessions: sessions,
+            preferredSourceUsername: preferredSourceUsername);
+    }
+
+    public SaveBackupImportResult ImportAccountBackupZipStream(
+        AccountStore.Account targetAccount,
+        Stream zipStream,
+        string? stateDir = null,
+        bool markImportedRunTainted = false,
+        SessionStore? sessions = null,
+        string? preferredSourceUsername = null)
+    {
+        if (targetAccount == null)
+            return Fail("AUTH_REQUIRED", "目标账号无效，请先登录。");
+
+        if (zipStream == null || !zipStream.CanRead)
+            return Fail("EMPTY_FILE", "存档备份包内容为空。");
+
+        string extractTempDir = Path.Combine(Path.GetTempPath(), $"bazaar_save_extract_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(extractTempDir);
+
         try
         {
-            entries = ExtractWhitelistedEntriesSafely(zipBytes);
-        }
-        catch (InvalidDataException ex)
-        {
-            return Fail("INVALID_ARCHIVE", ex.Message);
-        }
-        catch (Exception ex)
-        {
-            return Fail("INVALID_ARCHIVE", $"无法解析存档备份包（请确认是合法的 .bazaarsave.zip 文件）：{ex.Message}");
-        }
-
-        if (!entries.TryGetValue("manifest.json", out byte[]? manifestBytes))
-            return Fail("MISSING_MANIFEST", "备份包缺少 manifest.json，不是合法的大盗扎存档包。");
-
-        SaveBackupManifest? manifest;
-        try
-        {
-            manifest = JsonSerializer.Deserialize<SaveBackupManifest>(manifestBytes, JsonOpts);
-        }
-        catch
-        {
-            return Fail("INVALID_MANIFEST", "备份包 manifest.json 格式损坏，已拒绝导入。");
-        }
-
-        if (manifest == null || !string.Equals(manifest.Format, BackupFormatId, StringComparison.OrdinalIgnoreCase))
-            return Fail("INVALID_FORMAT", "备份包格式标识不匹配，仅支持大盗扎标准 .bazaarsave.zip 存档包。");
-
-        if (manifest.SchemaVersion < 1 || manifest.SchemaVersion > MaxForwardCompatibleSchemaVersion)
-            return Fail("UNSUPPORTED_VERSION", $"不支持的存档格式版本 v{manifest.SchemaVersion}（当前支持 v1~v{MaxForwardCompatibleSchemaVersion}）。");
-
-        // 2. 解析负载：优先标准 account-save.json；兼容 PC Hub 离线导出的 standalone/bazaar.db
-        AccountSaveBackupPayload? payload;
-        if (entries.TryGetValue("account-save.json", out byte[]? accountJsonBytes))
-        {
-            if (!string.IsNullOrWhiteSpace(manifest.ContentSha256) && manifest.HasAccountProfile)
+            // 1. 流式严格解压校验（Zip-Slip / Zip-Bomb / 白名单条目 / 危险扩展名；大单机库直落临时文件零堆拷贝）
+            Dictionary<string, string> entryFiles;
+            try
             {
-                string actualSha = ComputeSha256Hex(accountJsonBytes);
-                if (!string.Equals(actualSha, manifest.ContentSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                entryFiles = ExtractWhitelistedEntriesToTempDirSafely(zipStream, extractTempDir);
+            }
+            catch (InvalidDataException ex)
+            {
+                return Fail("INVALID_ARCHIVE", ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return Fail("INVALID_ARCHIVE", $"无法解析存档备份包（请确认是合法的 .bazaarsave.zip 文件）：{ex.Message}");
+            }
+
+            if (!entryFiles.TryGetValue("manifest.json", out string? manifestPath))
+                return Fail("MISSING_MANIFEST", "备份包缺少 manifest.json，不是合法的大盗扎存档包。");
+
+            byte[] manifestBytes = File.ReadAllBytes(manifestPath);
+            SaveBackupManifest? manifest;
+            try
+            {
+                manifest = JsonSerializer.Deserialize<SaveBackupManifest>(manifestBytes, JsonOpts);
+            }
+            catch
+            {
+                return Fail("INVALID_MANIFEST", "备份包 manifest.json 格式损坏，已拒绝导入。");
+            }
+
+            if (manifest == null || !string.Equals(manifest.Format, BackupFormatId, StringComparison.OrdinalIgnoreCase))
+                return Fail("INVALID_FORMAT", "备份包格式标识不匹配，仅支持大盗扎标准 .bazaarsave.zip 存档包。");
+
+            if (manifest.SchemaVersion < 1 || manifest.SchemaVersion > MaxForwardCompatibleSchemaVersion)
+                return Fail("UNSUPPORTED_VERSION", $"不支持的存档格式版本 v{manifest.SchemaVersion}（当前支持 v1~v{MaxForwardCompatibleSchemaVersion}）。");
+
+            // 若清单带有 files[].sha256，强制流式校验每一项完整性
+            string? filesCheckErr = ValidateManifestFilesSha256(manifestBytes, entryFiles);
+            if (filesCheckErr != null)
+                return Fail("CHECKSUM_MISMATCH", filesCheckErr);
+
+            // 2. 解析负载：优先标准 account-save.json；兼容 PC Hub / 安卓离线导出的 standalone/bazaar.db
+            AccountSaveBackupPayload? payload;
+            if (entryFiles.TryGetValue("account-save.json", out string? accountJsonPath))
+            {
+                byte[] accountJsonBytes = File.ReadAllBytes(accountJsonPath);
+                if (!string.IsNullOrWhiteSpace(manifest.ContentSha256) && manifest.HasAccountProfile)
                 {
-                    return Fail("CHECKSUM_MISMATCH", "存档包内容校验（SHA-256）不匹配，文件可能已损坏或被截断，已拒绝导入。");
+                    string actualSha = ComputeSha256Hex(accountJsonBytes);
+                    if (!string.Equals(actualSha, manifest.ContentSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Fail("CHECKSUM_MISMATCH", "存档包内容校验（SHA-256）不匹配，文件可能已损坏或被截断，已拒绝导入。");
+                    }
+                }
+
+                try
+                {
+                    payload = JsonSerializer.Deserialize<AccountSaveBackupPayload>(accountJsonBytes, JsonOpts);
+                }
+                catch (Exception ex)
+                {
+                    return Fail("INVALID_PAYLOAD", $"存档内容 account-save.json 解析失败：{ex.Message}");
                 }
             }
+            else if (entryFiles.TryGetValue("standalone/bazaar.db", out string? dbFilePath))
+            {
+                if (!HasSqliteHeaderMagicFile(dbFilePath))
+                    return Fail("INVALID_SQLITE", "离线单机存档中的 bazaar.db 文件头非法，已拒绝导入。");
 
-            try
-            {
-                payload = JsonSerializer.Deserialize<AccountSaveBackupPayload>(accountJsonBytes, JsonOpts);
-            }
-            catch (Exception ex)
-            {
-                return Fail("INVALID_PAYLOAD", $"存档内容 account-save.json 解析失败：{ex.Message}");
-            }
-        }
-        else if (entries.TryGetValue("standalone/bazaar.db", out byte[]? dbBytes))
-        {
-            if (!HasSqliteHeaderMagic(dbBytes))
-                return Fail("INVALID_SQLITE", "离线单机存档中的 bazaar.db 文件头非法，已拒绝导入。");
+                entryFiles.TryGetValue("standalone/bazaar.db-wal", out string? walFilePath);
+                string? clientPrefsPlayerName = entryFiles.TryGetValue("client-prefs.json", out string? prefsPath)
+                    ? TryReadPlayerNameFromClientPrefsFile(prefsPath)
+                    : null;
+                string? sourceHintName = FirstNonEmpty(
+                    preferredSourceUsername,
+                    manifest.AccountUsername,
+                    manifest.PlayerName,
+                    clientPrefsPlayerName,
+                    targetAccount.Username);
 
-            entries.TryGetValue("standalone/bazaar.db-wal", out byte[]? walBytes);
-            entries.TryGetValue("standalone/bazaar.db-shm", out byte[]? shmBytes);
-            try
-            {
-                payload = ExtractAccountPayloadFromStandaloneSqlite(
-                    dbBytes,
-                    walBytes,
-                    shmBytes,
-                    preferredSourceUsername ?? targetAccount.Username);
+                try
+                {
+                    // 严禁把跨平台打包来的 bazaar.db-shm 写入目标 SQLite 临时目录（交由本机 SQLite 自动重建安全索引）
+                    payload = ExtractAccountPayloadFromStandaloneSqliteFile(
+                        dbFilePath,
+                        walFilePath,
+                        sourceHintName);
+                }
+                catch (Exception ex)
+                {
+                    return Fail("SQLITE_READ_FAILED", $"读取离线单机存档数据库失败：{ex.Message}");
+                }
+
+                if (payload == null)
+                    return Fail("NO_ACCOUNT_IN_DB", "离线单机存档数据库中未找到任何有效玩家账号记录。");
             }
-            catch (Exception ex)
+            else
             {
-                return Fail("SQLITE_READ_FAILED", $"读取离线单机存档数据库失败：{ex.Message}");
+                return Fail("EMPTY_ARCHIVE", "备份包内既无 account-save.json 也无 standalone/bazaar.db，无法恢复存档。");
             }
 
             if (payload == null)
-                return Fail("NO_ACCOUNT_IN_DB", "离线单机存档数据库中未找到任何有效玩家账号记录。");
+                return Fail("INVALID_PAYLOAD", "存档负载为空，已拒绝导入。");
+
+            string? validationErr = ValidateAndNormalizePayload(payload);
+            if (validationErr != null)
+                return Fail("INVALID_PAYLOAD", validationErr);
+
+            // 3. 导入前自动为当前账号创建本地安全快照（防误操作，轮转保留最新 5 份）
+            string resolvedStateDir = !string.IsNullOrWhiteSpace(stateDir)
+                ? stateDir
+                : ResolveStateDirFromDbPath();
+
+            string? autoBackupFileName = null;
+            try
+            {
+                autoBackupFileName = CreatePreImportAutoSnapshot(targetAccount, resolvedStateDir);
+            }
+            catch (Exception ex)
+            {
+                return Fail("PRE_BACKUP_FAILED", $"导入前创建本地安全快照失败，已安全中止导入以避免覆盖风险：{ex.Message}");
+            }
+
+            // 4. 在单事务中原子写入目标账号全部存档数据（严禁触碰 auth_secret_hash / account_tokens / mode_leaderboards / pvp_ghosts）
+            return CommitImportedPayload(
+                targetAccount,
+                payload,
+                autoBackupFileName,
+                markImportedRunTainted,
+                sessions);
         }
-        else
+        finally
         {
-            return Fail("EMPTY_ARCHIVE", "备份包内既无 account-save.json 也无 standalone/bazaar.db，无法恢复存档。");
+            try { SqliteConnection.ClearAllPools(); } catch { }
+            try { if (Directory.Exists(extractTempDir)) Directory.Delete(extractTempDir, recursive: true); } catch { }
         }
+    }
 
-        if (payload == null)
-            return Fail("INVALID_PAYLOAD", "存档负载为空，已拒绝导入。");
-
-        string? validationErr = ValidateAndNormalizePayload(payload);
-        if (validationErr != null)
-            return Fail("INVALID_PAYLOAD", validationErr);
-
-        // 3. 导入前自动为当前账号创建本地安全快照（防误操作，轮转保留最新 5 份）
-        string resolvedStateDir = !string.IsNullOrWhiteSpace(stateDir)
-            ? stateDir
-            : ResolveStateDirFromDbPath();
-
-        string? autoBackupFileName = null;
-        try
-        {
-            autoBackupFileName = CreatePreImportAutoSnapshot(targetAccount, resolvedStateDir);
-        }
-        catch (Exception ex)
-        {
-            return Fail("PRE_BACKUP_FAILED", $"导入前创建本地安全快照失败，已安全中止导入以避免覆盖风险：{ex.Message}");
-        }
-
-        // 4. 在单事务中原子写入目标账号全部存档数据（严禁触碰 auth_secret_hash / account_tokens / mode_leaderboards / pvp_ghosts）
+    private SaveBackupImportResult CommitImportedPayload(
+        AccountStore.Account targetAccount,
+        AccountSaveBackupPayload payload,
+        string? autoBackupFileName,
+        bool markImportedRunTainted,
+        SessionStore? sessions)
+    {
         _accounts.FlushPendingAccountSaves();
         _db.FlushAccountPendingSaves(targetAccount.AccountId);
 
@@ -719,6 +819,7 @@ public sealed class AccountSaveBackupService
             if (liveSession != null)
             {
                 sessions.Remove(liveSession.Sid);
+                SessionRegistry.Detach(liveSession.Sid);
             }
         }
 
@@ -890,13 +991,12 @@ public sealed class AccountSaveBackupService
     }
 
     /// <summary>
-    /// 从 PC Hub 离线导出的 `standalone/bazaar.db` 中提取指定或最近活跃玩家的可移植存档负载
-    /// （严禁读取 account_tokens / auth_secret_hash 等敏感凭据表）。
+    /// 从 PC Hub / 安卓离线导出的 `standalone/bazaar.db` 临时文件中提取指定或最近活跃玩家的可移植存档负载
+    /// （严禁读取 account_tokens / auth_secret_hash 等敏感凭据表，且绝不写出跨平台 bazaar.db-shm）。
     /// </summary>
-    private static AccountSaveBackupPayload? ExtractAccountPayloadFromStandaloneSqlite(
-        byte[] dbBytes,
-        byte[]? walBytes,
-        byte[]? shmBytes,
+    private static AccountSaveBackupPayload? ExtractAccountPayloadFromStandaloneSqliteFile(
+        string dbFilePath,
+        string? walFilePath,
         string? preferredUsername)
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"bazaar_save_import_{Guid.NewGuid():N}");
@@ -905,18 +1005,17 @@ public sealed class AccountSaveBackupService
 
         try
         {
-            File.WriteAllBytes(tempDbPath, dbBytes);
-            if (walBytes != null && walBytes.Length > 0)
+            File.Copy(dbFilePath, tempDbPath, overwrite: true);
+            bool hasWal = !string.IsNullOrWhiteSpace(walFilePath) && File.Exists(walFilePath) && new FileInfo(walFilePath).Length > 0;
+            if (hasWal)
             {
-                File.WriteAllBytes(tempDbPath + "-wal", walBytes);
-                if (shmBytes != null && shmBytes.Length > 0)
-                    File.WriteAllBytes(tempDbPath + "-shm", shmBytes);
+                File.Copy(walFilePath!, tempDbPath + "-wal", overwrite: true);
             }
 
             var csb = new SqliteConnectionStringBuilder
             {
                 DataSource = tempDbPath,
-                Mode = walBytes != null && walBytes.Length > 0 ? SqliteOpenMode.ReadWrite : SqliteOpenMode.ReadOnly,
+                Mode = hasWal ? SqliteOpenMode.ReadWrite : SqliteOpenMode.ReadOnly,
                 Pooling = false,
             };
 
@@ -1003,13 +1102,13 @@ public sealed class AccountSaveBackupService
                 using var pr = pCmd.ExecuteReader();
                 if (pr.Read())
                 {
-                    if (!career.LocalRankTier.HasValue && !pr.IsDBNull(0)) career.LocalRankTier = pr.GetInt32(0);
-                    if (!career.LocalRankDivision.HasValue && !pr.IsDBNull(1)) career.LocalRankDivision = pr.GetInt32(1);
-                    if (!career.LocalRankPoints.HasValue && !pr.IsDBNull(2)) career.LocalRankPoints = pr.GetInt32(2);
-                    if (!career.LocalRankRating.HasValue && !pr.IsDBNull(3)) career.LocalRankRating = pr.GetInt32(3);
-                    if (!career.LocalRankDisplayEnabled.HasValue && !pr.IsDBNull(4)) career.LocalRankDisplayEnabled = pr.GetInt32(4) != 0;
-                    if (!career.UnlockAllFoilCardSkins.HasValue && !pr.IsDBNull(5)) career.UnlockAllFoilCardSkins = pr.GetInt32(5) != 0;
-                    if (!career.AutoEquipAllFoilSkins.HasValue && !pr.IsDBNull(6)) career.AutoEquipAllFoilSkins = pr.GetInt32(6) != 0;
+                    if (!pr.IsDBNull(0)) career.LocalRankTier = pr.GetInt32(0);
+                    if (!pr.IsDBNull(1)) career.LocalRankDivision = pr.GetInt32(1);
+                    if (!pr.IsDBNull(2)) career.LocalRankPoints = pr.GetInt32(2);
+                    if (!pr.IsDBNull(3)) career.LocalRankRating = pr.GetInt32(3);
+                    if (!pr.IsDBNull(4)) career.LocalRankDisplayEnabled = pr.GetInt32(4) != 0;
+                    if (!pr.IsDBNull(5)) career.UnlockAllFoilCardSkins = pr.GetInt32(5) != 0;
+                    if (!pr.IsDBNull(6)) career.AutoEquipAllFoilSkins = pr.GetInt32(6) != 0;
                 }
             }
 
@@ -1169,6 +1268,185 @@ public sealed class AccountSaveBackupService
         }
     }
 
+    /// <summary>流式严格校验并解压白名单条目至隔离临时目录（防 Zip-Slip、防 Zip Bomb、零大文件内存翻倍）。</summary>
+    private static Dictionary<string, string> ExtractWhitelistedEntriesToTempDirSafely(Stream zipStream, string extractTempDir)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        long totalExtracted = 0;
+        byte[] buffer = new byte[81920];
+
+        using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: true);
+
+        if (archive.Entries.Count == 0)
+            throw new InvalidDataException("存档压缩包为空。");
+
+        if (archive.Entries.Count > MaxZipEntries)
+            throw new InvalidDataException($"存档压缩包条目数（{archive.Entries.Count}）超过安全上限（{MaxZipEntries}），已拒绝导入。");
+
+        int fileIdx = 0;
+        foreach (ZipArchiveEntry entry in archive.Entries)
+        {
+            string normalized = ValidateAndNormalizeZipEntryName(entry.FullName);
+            if (normalized.EndsWith("/", StringComparison.Ordinal))
+                continue;
+
+            if (result.ContainsKey(normalized))
+                throw new InvalidDataException($"存档压缩包包含重复条目（已拒绝）：{normalized}");
+
+            string outFile = Path.Combine(extractTempDir, $"entry_{fileIdx++}_{Path.GetFileName(normalized)}");
+            using (var entryStream = entry.Open())
+            using (var outFs = new FileStream(outFile, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                long entryTotal = 0;
+                int read;
+                while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    entryTotal += read;
+                    totalExtracted += read;
+                    if (entryTotal > MaxSingleEntryBytes)
+                        throw new InvalidDataException($"条目 {normalized} 解压体积超出单文件上限（{MaxSingleEntryBytes / (1024 * 1024)} MB）。");
+                    if (totalExtracted > MaxTotalExtractedBytes)
+                        throw new InvalidDataException($"存档包累计解压体积超出安全上限（{MaxTotalExtractedBytes / (1024 * 1024)} MB），疑似 Zip Bomb。");
+                    outFs.Write(buffer, 0, read);
+                }
+            }
+
+            result[normalized] = outFile;
+        }
+
+        return result;
+    }
+
+    private static string ValidateAndNormalizeZipEntryName(string? rawNameInput)
+    {
+        string rawName = rawNameInput ?? string.Empty;
+        if (rawName.Contains('\0'))
+            throw new InvalidDataException("存档压缩包包含非法空字符路径，已拦截。");
+
+        string normalized = rawName.Replace('\\', '/');
+        if (normalized.EndsWith("/", StringComparison.Ordinal))
+            return normalized;
+
+        if (normalized.StartsWith("/", StringComparison.Ordinal) ||
+            Path.IsPathRooted(rawName) ||
+            normalized.Contains(':', StringComparison.Ordinal))
+        {
+            throw new InvalidDataException($"检测到绝对路径或盘符路径，已拦截：{rawName}");
+        }
+
+        string[] segments = normalized.Split('/');
+        foreach (string seg in segments)
+        {
+            if (string.IsNullOrEmpty(seg) || seg == "." || seg == "..")
+                throw new InvalidDataException($"检测到路径穿越（Zip-Slip）风险，已拦截：{rawName}");
+            if (seg.EndsWith('.') || seg.EndsWith(' '))
+                throw new InvalidDataException($"路径段包含非法尾随点或空格，已拦截：{rawName}");
+            int dotIdx = seg.IndexOf('.');
+            string baseName = dotIdx >= 0 ? seg[..dotIdx] : seg;
+            if (WindowsReservedNames.Contains(baseName))
+                throw new InvalidDataException($"路径段命中系统保留设备名，已拦截：{rawName}");
+            foreach (char ch in seg)
+            {
+                if (char.IsControl(ch))
+                    throw new InvalidDataException($"路径段包含非法控制字符，已拦截：{rawName}");
+            }
+        }
+
+        string ext = Path.GetExtension(normalized);
+        if (!string.IsNullOrEmpty(ext) && ForbiddenExtensions.Contains(ext))
+            throw new InvalidDataException($"存档压缩包包含禁止的可执行或脚本文件（已整包拒收）：{rawName}");
+
+        if (!AllowedZipEntries.Contains(normalized))
+            throw new InvalidDataException($"存档压缩包包含未知或非白名单条目（已拒绝）：{rawName}");
+
+        return normalized;
+    }
+
+    private static string? ValidateManifestFilesSha256(byte[] manifestBytes, Dictionary<string, string> entryFiles)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(manifestBytes);
+            if (!doc.RootElement.TryGetProperty("files", out var filesEl) || filesEl.ValueKind != JsonValueKind.Array)
+                return null;
+
+            foreach (var item in filesEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string? p = null;
+                string? expectedSha = null;
+                foreach (var prop in item.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, "path", StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.String)
+                        p = prop.Value.GetString();
+                    else if (string.Equals(prop.Name, "sha256", StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.String)
+                        expectedSha = prop.Value.GetString();
+                }
+                if (string.IsNullOrWhiteSpace(p) || string.IsNullOrWhiteSpace(expectedSha)) continue;
+                string norm = p.Replace('\\', '/').TrimStart('/');
+                if (!entryFiles.TryGetValue(norm, out string? localPath))
+                    return $"备份包缺少清单声明的文件：{norm}";
+                string actual = ComputeSha256HexFile(localPath);
+                if (!string.Equals(actual, expectedSha.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return $"文件 {norm} 完整性校验（SHA-256）失败，备份可能已损坏或被截断。";
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static string? TryReadPlayerNameFromClientPrefsFile(string prefsPath)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(prefsPath));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if ((string.Equals(prop.Name, "playerName", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(prop.Name, "accountUsername", StringComparison.OrdinalIgnoreCase)) &&
+                    prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string? v = prop.Value.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(v)) return v;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static string? FirstNonEmpty(params string?[] candidates)
+    {
+        foreach (string? c in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(c)) return c.Trim();
+        }
+        return null;
+    }
+
+    private static bool HasSqliteHeaderMagicFile(string filePath)
+    {
+        try
+        {
+            byte[] header = new byte[Sqlite3HeaderMagic.Length];
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            int read = fs.Read(header, 0, header.Length);
+            return read == Sqlite3HeaderMagic.Length && header.AsSpan().SequenceEqual(Sqlite3HeaderMagic);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string ComputeSha256HexFile(string filePath)
+    {
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        byte[] hash = SHA256.HashData(fs);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
     /// <summary>严格校验 ZIP 结构（防 Zip-Slip、防 Zip Bomb、白名单路径与扩展名拦截）。</summary>
     public static Dictionary<string, byte[]> ExtractWhitelistedEntriesSafely(byte[] zipBytes)
     {
@@ -1187,45 +1465,9 @@ public sealed class AccountSaveBackupService
 
         foreach (ZipArchiveEntry entry in archive.Entries)
         {
-            string rawName = entry.FullName ?? string.Empty;
-            if (rawName.Contains('\0'))
-                throw new InvalidDataException("存档压缩包包含非法空字符路径，已拦截。");
-
-            string normalized = rawName.Replace('\\', '/');
+            string normalized = ValidateAndNormalizeZipEntryName(entry.FullName);
             if (normalized.EndsWith("/", StringComparison.Ordinal))
                 continue;
-
-            if (normalized.StartsWith("/", StringComparison.Ordinal) ||
-                Path.IsPathRooted(rawName) ||
-                normalized.Contains(':', StringComparison.Ordinal))
-            {
-                throw new InvalidDataException($"检测到绝对路径或盘符路径，已拦截：{rawName}");
-            }
-
-            string[] segments = normalized.Split('/');
-            foreach (string seg in segments)
-            {
-                if (string.IsNullOrEmpty(seg) || seg == "." || seg == "..")
-                    throw new InvalidDataException($"检测到路径穿越（Zip-Slip）风险，已拦截：{rawName}");
-                if (seg.EndsWith('.') || seg.EndsWith(' '))
-                    throw new InvalidDataException($"路径段包含非法尾随点或空格，已拦截：{rawName}");
-                int dotIdx = seg.IndexOf('.');
-                string baseName = dotIdx >= 0 ? seg[..dotIdx] : seg;
-                if (WindowsReservedNames.Contains(baseName))
-                    throw new InvalidDataException($"路径段命中系统保留设备名，已拦截：{rawName}");
-                foreach (char ch in seg)
-                {
-                    if (char.IsControl(ch))
-                        throw new InvalidDataException($"路径段包含非法控制字符，已拦截：{rawName}");
-                }
-            }
-
-            string ext = Path.GetExtension(normalized);
-            if (!string.IsNullOrEmpty(ext) && ForbiddenExtensions.Contains(ext))
-                throw new InvalidDataException($"存档压缩包包含禁止的可执行或脚本文件（已整包拒收）：{rawName}");
-
-            if (!AllowedZipEntries.Contains(normalized))
-                throw new InvalidDataException($"存档压缩包包含未知或非白名单条目（已拒绝）：{rawName}");
 
             if (result.ContainsKey(normalized))
                 throw new InvalidDataException($"存档压缩包包含重复条目（已拒绝）：{normalized}");

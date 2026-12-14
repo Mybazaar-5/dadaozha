@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Net.Http.Headers;
 using BazaarServer.Accounts;
 using BazaarServer.Game;
@@ -21,7 +22,8 @@ public static class SaveBackupEndpoints
 {
     public const int MaxRequestsPerMinute = 10;
     public const int MaxRequestsPerHour = 40;
-    private const int MaxJsonBase64BodyBytes = 12 * 1024 * 1024; // 8 MB ZIP 经 Base64 编码约 10.7 MB
+    // 对齐 AccountSaveBackupService.MaxBackupZipBytes（Base64 膨胀约 4/3 倍），彻底移除旧 8 MB / 12 MB 人为限制
+    private const long MaxJsonBase64BodyBytes = (AccountSaveBackupService.MaxBackupZipBytes / 3L) * 4L + (4L * 1024 * 1024);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -103,6 +105,11 @@ public static class SaveBackupEndpoints
         // 3. POST /api/account/save-backup/import
         app.MapPost("/api/account/save-backup/import", async (HttpContext ctx) =>
         {
+            // 显式放开 Kestrel 默认 ~28.6 MB 请求体截断，允许大型单机离线存档包完整上传导入
+            var bodySizeFeature = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (bodySizeFeature is { IsReadOnly: false })
+                bodySizeFeature.MaxRequestBodySize = null;
+
             if (!TryAuthenticateAccount(ctx, accounts, plannerSessions, out var acc, out var errResult))
                 return errResult!;
 
@@ -117,8 +124,8 @@ public static class SaveBackupEndpoints
                 }, JsonOpts, statusCode: StatusCodes.Status429TooManyRequests);
             }
 
-            var (readOk, zipBytes, readErrCode, readErrMsg) = await ReadUploadedZipBytesAsync(ctx);
-            if (!readOk || zipBytes == null)
+            var (readOk, tempZipPath, readErrCode, readErrMsg) = await ReadUploadedZipToTempFileAsync(ctx);
+            if (!readOk || string.IsNullOrEmpty(tempZipPath))
             {
                 int status = string.Equals(readErrCode, "FILE_TOO_LARGE", StringComparison.Ordinal)
                     ? StatusCodes.Status413PayloadTooLarge
@@ -131,43 +138,50 @@ public static class SaveBackupEndpoints
                 }, JsonOpts, statusCode: status);
             }
 
-            bool isLoopback = IsDirectLoopbackRequest(ctx);
-            bool markTainted = !isLoopback;
-
-            string preferredSourceUser = ctx.Request.Query["sourceUsername"].ToString().Trim();
-            var res = service.ImportAccountBackupZip(
-                acc,
-                zipBytes,
-                stateDir: stateDir,
-                markImportedRunTainted: markTainted,
-                sessions: sessions,
-                preferredSourceUsername: string.IsNullOrWhiteSpace(preferredSourceUser) ? null : preferredSourceUser);
-
-            ctx.Response.Headers[HeaderNames.CacheControl] = "no-store";
-            if (!res.Ok)
+            try
             {
+                bool isLoopback = IsDirectLoopbackRequest(ctx);
+                bool markTainted = !isLoopback;
+
+                string preferredSourceUser = ctx.Request.Query["sourceUsername"].ToString().Trim();
+                var res = service.ImportAccountBackupZipFile(
+                    acc,
+                    tempZipPath,
+                    stateDir: stateDir,
+                    markImportedRunTainted: markTainted,
+                    sessions: sessions,
+                    preferredSourceUsername: string.IsNullOrWhiteSpace(preferredSourceUser) ? null : preferredSourceUser);
+
+                ctx.Response.Headers[HeaderNames.CacheControl] = "no-store";
+                if (!res.Ok)
+                {
+                    return Results.Json(new
+                    {
+                        ok = false,
+                        code = res.ErrorCode ?? "IMPORT_FAILED",
+                        error = res.Message,
+                    }, JsonOpts, statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var updatedSummary = service.GetSummary(acc, stateDir);
                 return Results.Json(new
                 {
-                    ok = false,
-                    code = res.ErrorCode ?? "IMPORT_FAILED",
-                    error = res.Message,
-                }, JsonOpts, statusCode: StatusCodes.Status400BadRequest);
+                    ok = true,
+                    message = res.Message,
+                    restoredUsername = res.RestoredUsername,
+                    sourceUsername = res.SourceUsername,
+                    importedActiveRun = res.ImportedActiveRun,
+                    importedGhostLineups = res.ImportedGhostLineups,
+                    importedSeasonTracks = res.ImportedSeasonTracks,
+                    importedCollectibles = res.ImportedCollectibles,
+                    autoBackupFileName = res.AutoBackupFileName,
+                    summary = updatedSummary,
+                }, JsonOpts);
             }
-
-            var updatedSummary = service.GetSummary(acc, stateDir);
-            return Results.Json(new
+            finally
             {
-                ok = true,
-                message = res.Message,
-                restoredUsername = res.RestoredUsername,
-                sourceUsername = res.SourceUsername,
-                importedActiveRun = res.ImportedActiveRun,
-                importedGhostLineups = res.ImportedGhostLineups,
-                importedSeasonTracks = res.ImportedSeasonTracks,
-                importedCollectibles = res.ImportedCollectibles,
-                autoBackupFileName = res.AutoBackupFileName,
-                summary = updatedSummary,
-            }, JsonOpts);
+                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
+            }
         });
     }
 
@@ -270,16 +284,21 @@ public static class SaveBackupEndpoints
         return false;
     }
 
-    private static async Task<(bool Ok, byte[]? ZipBytes, string? ErrorCode, string? ErrorMsg)> ReadUploadedZipBytesAsync(HttpContext ctx)
+    private static async Task<(bool Ok, string? TempZipPath, string? ErrorCode, string? ErrorMsg)> ReadUploadedZipToTempFileAsync(HttpContext ctx)
     {
         string contentType = ctx.Request.ContentType ?? string.Empty;
+        string tempZipPath = Path.Combine(Path.GetTempPath(), $"bazaar_upload_save_{Guid.NewGuid():N}.bazaarsave.zip");
 
-        // 模式 A：multipart/form-data
+        // 模式 A：multipart/form-data（流式落盘，解除 8 MB / 28.6 MB 限制）
         if (contentType.Contains("multipart/form-data", StringComparison.OrdinalIgnoreCase))
         {
             try
             {
-                var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
+                var form = await ctx.Request.ReadFormAsync(new FormOptions
+                {
+                    MultipartBodyLengthLimit = AccountSaveBackupService.MaxBackupZipBytes,
+                    ValueLengthLimit = int.MaxValue,
+                }, ctx.RequestAborted);
                 var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
                 if (file == null || file.Length <= 0)
                     return (false, null, "EMPTY_FILE", "请选择非空的 .bazaarsave.zip 存档文件。");
@@ -287,10 +306,11 @@ public static class SaveBackupEndpoints
                     return (false, null, "FILE_TOO_LARGE", $"存档文件体积超过上限（最大 {AccountSaveBackupService.MaxBackupZipBytes / (1024 * 1024)} MB）。");
 
                 await using var stream = file.OpenReadStream();
-                return await ReadStreamWithLimitAsync(stream, AccountSaveBackupService.MaxBackupZipBytes, ctx.RequestAborted);
+                return await CopyStreamToTempFileWithLimitAsync(stream, tempZipPath, AccountSaveBackupService.MaxBackupZipBytes, ctx.RequestAborted);
             }
             catch (Exception ex)
             {
+                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
                 return (false, null, "INVALID_MULTIPART", $"读取上传表单失败：{ex.Message}");
             }
         }
@@ -334,28 +354,72 @@ public static class SaveBackupEndpoints
                 if (decoded.Length > AccountSaveBackupService.MaxBackupZipBytes)
                     return (false, null, "FILE_TOO_LARGE", $"存档文件体积超过上限（最大 {AccountSaveBackupService.MaxBackupZipBytes / (1024 * 1024)} MB）。");
 
-                return (true, decoded, null, null);
+                await File.WriteAllBytesAsync(tempZipPath, decoded, ctx.RequestAborted);
+                return (true, tempZipPath, null, null);
             }
             catch (FormatException)
             {
+                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
                 return (false, null, "INVALID_BASE64", "存档 Base64 数据格式无效。");
             }
             catch (JsonException)
             {
+                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
                 return (false, null, "INVALID_JSON", "请求体不是合法 JSON。");
             }
         }
 
-        // 模式 C：原始二进制 ZIP（application/zip / application/octet-stream）
+        // 模式 C：原始二进制 ZIP（application/zip / application/octet-stream，直接流式落盘零内存拷贝）
         if (ctx.Request.ContentLength is long cl && cl > AccountSaveBackupService.MaxBackupZipBytes)
             return (false, null, "FILE_TOO_LARGE", $"存档文件体积超过上限（最大 {AccountSaveBackupService.MaxBackupZipBytes / (1024 * 1024)} MB）。");
 
-        return await ReadStreamWithLimitAsync(ctx.Request.Body, AccountSaveBackupService.MaxBackupZipBytes, ctx.RequestAborted);
+        return await CopyStreamToTempFileWithLimitAsync(ctx.Request.Body, tempZipPath, AccountSaveBackupService.MaxBackupZipBytes, ctx.RequestAborted);
+    }
+
+    private static async Task<(bool Ok, string? TempFilePath, string? ErrorCode, string? ErrorMsg)> CopyStreamToTempFileWithLimitAsync(
+        Stream stream,
+        string tempFilePath,
+        long maxBytes,
+        CancellationToken ct)
+    {
+        try
+        {
+            long total = 0;
+            byte[] buf = new byte[65536];
+            await using (var fs = new FileStream(tempFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+            {
+                int read;
+                while ((read = await stream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+                {
+                    total += read;
+                    if (total > maxBytes)
+                    {
+                        fs.Close();
+                        try { if (File.Exists(tempFilePath)) File.Delete(tempFilePath); } catch { }
+                        return (false, null, "FILE_TOO_LARGE", $"上传内容超过安全上限（最大 {maxBytes / (1024 * 1024)} MB）。");
+                    }
+                    await fs.WriteAsync(buf.AsMemory(0, read), ct).ConfigureAwait(false);
+                }
+            }
+
+            if (total == 0)
+            {
+                try { if (File.Exists(tempFilePath)) File.Delete(tempFilePath); } catch { }
+                return (false, null, "EMPTY_FILE", "上传的存档内容为空。");
+            }
+
+            return (true, tempFilePath, null, null);
+        }
+        catch
+        {
+            try { if (File.Exists(tempFilePath)) File.Delete(tempFilePath); } catch { }
+            throw;
+        }
     }
 
     private static async Task<(bool Ok, byte[]? Bytes, string? ErrorCode, string? ErrorMsg)> ReadStreamWithLimitAsync(
         Stream stream,
-        int maxBytes,
+        long maxBytes,
         CancellationToken ct)
     {
         using var ms = new MemoryStream();

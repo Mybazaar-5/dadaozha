@@ -116,6 +116,10 @@
     unauthorizedShown: false,
     ctxLoadedAt: 0,
     calendarHighlight: null,
+    ossConfig: null,
+    ossConfigLoaded: false,
+    communityShareKind: '',
+    communityShareLoaded: false,
   };
 
   // ════════════════ 通用工具 ════════════════
@@ -911,7 +915,7 @@
   function switchTab(name) {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
-    if (name === 'share') { renderExportSources(); loadMine(); }
+    if (name === 'share') { renderExportSources(); loadMine(); initCommunityShareSection(false); }
     if (name === 'seeds') { ensureFinderInit(); }
   }
 
@@ -4215,6 +4219,325 @@
     }
   }
 
+  // ════════════════ 跨端口令传存档与社区分享 ════════════════
+  const BZSAVE1_MAGIC = new Uint8Array([0x42, 0x5A, 0x53, 0x41, 0x56, 0x45, 0x31, 0x00]); // "BZSAVE1\0"
+  const BZSAVE1_AAD = new Uint8Array([0x42, 0x5A, 0x53, 0x41, 0x56, 0x45, 0x31]);         // "BZSAVE1"
+  const BZSAVE1_DEFAULT_ITERATIONS = 100000;
+  const BZSAVE1_MIN_ITERATIONS = 10000;
+  const BZSAVE1_MAX_ITERATIONS = 2000000;
+  const BZSAVE1_SALT_LEN = 16;
+  const BZSAVE1_NONCE_LEN = 12;
+  const BZSAVE1_TAG_LEN = 16;
+  const BZSAVE1_HEADER_LEN = 8 + 4 + BZSAVE1_SALT_LEN + BZSAVE1_NONCE_LEN; // 40 bytes
+  const SHARED_KIND_ZH = {
+    blueprint: '蓝图方案',
+    replay: '对局回放',
+    preset_save: '体验存档',
+    mod: 'Mod 扩展',
+  };
+
+  function hasWebCryptoSubtle() {
+    return !!(typeof window !== 'undefined'
+      && window.crypto
+      && window.crypto.subtle
+      && typeof window.crypto.getRandomValues === 'function');
+  }
+
+  function formatBytesHuman(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${Math.max(0, Math.round(n))} B`;
+  }
+
+  function isSafeHttpUrl(url) {
+    return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+  }
+
+  function normalizeFullWidthAsciiStr(raw) {
+    let out = '';
+    const str = String(raw || '');
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xFF01 && code <= 0xFF5E) out += String.fromCharCode(code - 0xFEE0);
+      else out += str[i];
+    }
+    return out;
+  }
+
+  function generateTransferSixDigitPin() {
+    const buf = new Uint32Array(1);
+    const limit = 4294000000; // 4294 * 1000000，无偏拒绝采样
+    let v = 0;
+    do {
+      window.crypto.getRandomValues(buf);
+      v = buf[0];
+    } while (v >= limit);
+    return String(v % 1000000).padStart(6, '0');
+  }
+
+  function parseFullTransferCode(rawInput) {
+    const cleaned = normalizeFullWidthAsciiStr(rawInput)
+      .replace(/[\s\u200B\uFEFF]+/g, '')
+      .replace(/[－—–―−_·]/g, '-')
+      .toUpperCase()
+      .replace(/^-+|-+$/g, '');
+    if (!cleaned) {
+      return { ok: false, error: '请输入完整的 12 位口令（例如 K7M9P4-482916）。' };
+    }
+    let codePart = '';
+    let pinPart = '';
+    if (cleaned.includes('-')) {
+      const parts = cleaned.split('-').filter(Boolean);
+      if (parts.length !== 2) {
+        return { ok: false, error: '口令格式不对，请核对完整口令（例如 K7M9P4-482916）。' };
+      }
+      codePart = parts[0];
+      pinPart = parts[1];
+    } else if (cleaned.length >= 10 && cleaned.length <= 22) {
+      codePart = cleaned.slice(0, -6);
+      pinPart = cleaned.slice(-6);
+    } else {
+      return { ok: false, error: '口令长度不对，请核对完整口令（例如 K7M9P4-482916）。' };
+    }
+    if (!/^[A-Z0-9]{4,16}$/.test(codePart)) {
+      return { ok: false, error: '口令前半段格式不对，请检查是否多输或漏输了字符。' };
+    }
+    if (!/^\d{6}$/.test(pinPart)) {
+      return { ok: false, error: '口令后半段需要是 6 位数字，请重新核对。' };
+    }
+    return { ok: true, transferCode: codePart, pin: pinPart };
+  }
+
+  async function computeSha256HexBytes(uint8) {
+    const digest = await window.crypto.subtle.digest('SHA-256', uint8);
+    const arr = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < arr.length; i++) hex += arr[i].toString(16).padStart(2, '0');
+    return hex;
+  }
+
+  async function deriveBzSave1Key(pin, salt, iterations, usages) {
+    const pinBytes = new TextEncoder().encode(String(pin || '').trim());
+    const baseKey = await window.crypto.subtle.importKey('raw', pinBytes, 'PBKDF2', false, ['deriveKey']);
+    return await window.crypto.subtle.deriveKey(
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      usages
+    );
+  }
+
+  async function encryptBzSave1Bytes(plainBytes, pin) {
+    const salt = new Uint8Array(BZSAVE1_SALT_LEN);
+    const nonce = new Uint8Array(BZSAVE1_NONCE_LEN);
+    window.crypto.getRandomValues(salt);
+    window.crypto.getRandomValues(nonce);
+    const key = await deriveBzSave1Key(pin, salt, BZSAVE1_DEFAULT_ITERATIONS, ['encrypt']);
+    const cipherBuf = await window.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: BZSAVE1_AAD, tagLength: 128 },
+      key,
+      plainBytes
+    );
+    const cipherWithTag = new Uint8Array(cipherBuf);
+    const out = new Uint8Array(BZSAVE1_HEADER_LEN + cipherWithTag.byteLength);
+    out.set(BZSAVE1_MAGIC, 0);
+    new DataView(out.buffer, out.byteOffset, out.byteLength).setUint32(8, BZSAVE1_DEFAULT_ITERATIONS, false);
+    out.set(salt, 12);
+    out.set(nonce, 28);
+    out.set(cipherWithTag, BZSAVE1_HEADER_LEN);
+    return out;
+  }
+
+  async function decryptBzSave1Bytes(envelopeBytes, pin) {
+    if (!envelopeBytes || envelopeBytes.byteLength < BZSAVE1_HEADER_LEN + BZSAVE1_TAG_LEN) {
+      throw new Error('收到的存档数据不完整，请重试。');
+    }
+    for (let i = 0; i < BZSAVE1_MAGIC.length; i++) {
+      if (envelopeBytes[i] !== BZSAVE1_MAGIC[i]) {
+        throw new Error('这份数据不是有效的口令存档包。');
+      }
+    }
+    const view = new DataView(envelopeBytes.buffer, envelopeBytes.byteOffset, envelopeBytes.byteLength);
+    const iterations = view.getUint32(8, false);
+    if (iterations < BZSAVE1_MIN_ITERATIONS || iterations > BZSAVE1_MAX_ITERATIONS) {
+      throw new Error('这份口令存档包版本不受支持。');
+    }
+    const salt = envelopeBytes.subarray(12, 28);
+    const nonce = envelopeBytes.subarray(28, 40);
+    const cipherWithTag = envelopeBytes.subarray(BZSAVE1_HEADER_LEN);
+    try {
+      const key = await deriveBzSave1Key(pin, salt, iterations, ['decrypt']);
+      const plainBuf = await window.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: nonce, additionalData: BZSAVE1_AAD, tagLength: 128 },
+        key,
+        cipherWithTag
+      );
+      return new Uint8Array(plainBuf);
+    } catch {
+      throw new Error('口令不对或存档已损坏，请核对后重试。');
+    }
+  }
+
+  async function loadOssConfig(force = false) {
+    if (state.ossConfigLoaded && !force && state.ossConfig) {
+      return state.ossConfig;
+    }
+    const fallback = {
+      enabled: false,
+      transferEnabled: false,
+      sharedEnabled: false,
+      transferMaxBytes: 64 * 1024 * 1024,
+    };
+    try {
+      const res = await fetch(`${API_BASE}/api/oss/config`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        state.ossConfig = fallback;
+        state.ossConfigLoaded = true;
+        return fallback;
+      }
+      const data = await res.json();
+      state.ossConfig = {
+        enabled: !!(data && data.enabled),
+        transferEnabled: !!(data && data.transferEnabled),
+        sharedEnabled: !!(data && data.sharedEnabled),
+        transferMaxBytes: Number(data && data.transferMaxBytes) > 0 ? Number(data.transferMaxBytes) : fallback.transferMaxBytes,
+      };
+      state.ossConfigLoaded = true;
+      return state.ossConfig;
+    } catch {
+      state.ossConfig = fallback;
+      state.ossConfigLoaded = true;
+      return fallback;
+    }
+  }
+
+  function renderCommunitySharedItem(item, highlight = false) {
+    const kindLabel = SHARED_KIND_ZH[item.kind] || '社区分享';
+    const metaParts = [
+      `作者：${item.author || '匿名玩家'}`,
+      formatBytesHuman(item.sizeBytes),
+      item.createdAtUtc ? fmtTime(item.createdAtUtc) : '',
+    ].filter(Boolean);
+    const actions = h('div', { class: 'btn-row', style: 'margin-top:6px;' },
+      h('button', {
+        type: 'button',
+        class: 'btn btn-subtle btn-xs',
+        onclick: () => copyText(item.shortCode || '', '分享码已复制'),
+      }, '📋 复制分享码'));
+    if (isSafeHttpUrl(item.downloadUrl)) {
+      actions.appendChild(h('a', {
+        class: 'btn btn-gold btn-xs',
+        href: item.downloadUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        download: '',
+        style: 'text-decoration:none;display:inline-flex;align-items:center;',
+      }, '⬇ 下载文件'));
+    }
+    return h('div', {
+      class: 'card-panel',
+      style: highlight
+        ? 'padding:10px 12px;margin-bottom:8px;border-color:var(--border-strong);'
+        : 'padding:10px 12px;margin-bottom:8px;',
+    },
+    h('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;' },
+      h('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
+        h('span', { class: 'badge badge-blue', text: kindLabel }),
+        h('b', { text: item.title || '未命名分享' })),
+      h('span', { class: 'mono', style: 'font-size:12px;color:var(--gold-light);', text: item.shortCode || '' })),
+    h('div', { class: 'muted', style: 'margin-top:4px;font-size:12px;', text: metaParts.join(' · ') }),
+    item.description
+      ? h('div', { style: 'margin-top:5px;font-size:12.5px;white-space:pre-wrap;line-height:1.5;', text: item.description })
+      : null,
+    actions);
+  }
+
+  async function loadCommunitySharedList(kind = state.communityShareKind) {
+    const listEl = $('communityShareList');
+    if (!listEl) return;
+    state.communityShareKind = kind || '';
+    clear(listEl).appendChild(h('div', { class: 'loading-line', text: '正在加载社区分享列表…' }));
+    try {
+      const qs = new URLSearchParams({ limit: '30' });
+      if (state.communityShareKind) qs.set('kind', state.communityShareKind);
+      const res = await fetch(`${API_BASE}/api/oss/shared/list?${qs.toString()}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || `请求失败（${res.status}）`);
+      }
+      const items = Array.isArray(data.items) ? data.items : [];
+      clear(listEl);
+      if (!items.length) {
+        listEl.appendChild(h('div', { class: 'muted', style: 'padding:8px 0;', text: '这个分类下暂时还没有公开分享内容。' }));
+        return;
+      }
+      for (const it of items) {
+        listEl.appendChild(renderCommunitySharedItem(it, false));
+      }
+    } catch (e) {
+      clear(listEl).appendChild(h('div', { class: 'muted', style: 'padding:8px 0;', text: `暂时无法加载社区分享列表：${e.message || e}` }));
+    }
+  }
+
+  async function lookupCommunityShareCode() {
+    const inp = $('communityShareCodeInput');
+    const out = $('communityShareLookupResult');
+    if (!inp || !out) return;
+    let code = normalizeFullWidthAsciiStr(inp.value).replace(/\s+/g, '').replace(/[－—–―−]/g, '-').toUpperCase();
+    if (!code) {
+      toast('请先输入分享码（例如 SH-K7M9P4）', 'warn');
+      return;
+    }
+    if (/^[A-Z0-9]{6}$/.test(code)) code = `SH-${code}`;
+    clear(out).appendChild(h('div', { class: 'loading-line', text: '正在查找分享码…' }));
+    try {
+      const res = await fetch(`${API_BASE}/api/oss/shared/${encodeURIComponent(code)}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false || !data.item) {
+        clear(out).appendChild(h('div', { class: 'muted', style: 'padding:6px 0;', text: (data && data.error) || '没有找到这个分享码，请核对后重试。' }));
+        return;
+      }
+      clear(out).appendChild(renderCommunitySharedItem(data.item, true));
+    } catch (e) {
+      clear(out).appendChild(h('div', { class: 'muted', style: 'padding:6px 0;', text: `查询失败：${e.message || e}` }));
+    }
+  }
+
+  async function initCommunityShareSection(force = false) {
+    const notice = $('communityShareNotice');
+    const body = $('communityShareBody');
+    const refreshBtn = $('btnCommunityShareRefresh');
+    if (!notice || !body) return;
+    const cfg = await loadOssConfig(force);
+    const enabled = !!(cfg && (cfg.sharedEnabled || cfg.transferEnabled));
+    if (!enabled) {
+      notice.classList.remove('hidden');
+      notice.textContent = '当前服务器暂未开启「社区分享」，暂仅支持上方本地分享码。';
+      body.classList.add('hidden');
+      if (refreshBtn) refreshBtn.classList.add('hidden');
+      return;
+    }
+    notice.classList.remove('hidden');
+    notice.textContent = '浏览大家公开分享的蓝图方案、对局回放与体验存档，或直接输入分享码领取。';
+    body.classList.remove('hidden');
+    if (refreshBtn) refreshBtn.classList.remove('hidden');
+    if (!state.communityShareLoaded || force) {
+      state.communityShareLoaded = true;
+      await loadCommunitySharedList(state.communityShareKind);
+    }
+  }
+
   // ════════════════ 跨端存档导出 / 导入弹窗（.bazaarsave.zip） ════════════════
   function arrayBufferToBase64(buf) {
     const bytes = new Uint8Array(buf);
@@ -4320,14 +4643,17 @@
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files && fileInput.files[0];
       if (!file) return;
-      if (file.size > 8 * 1024 * 1024) {
-        toast('所选文件超过 8 MB 安全上限，请确认是否为正确的 .bazaarsave.zip 存档包', 'err', 6000);
+      if (file.size <= 0) {
+        toast('所选存档文件为空，请重新选择有效的 .bazaarsave.zip 备份包', 'err', 5000);
         return;
       }
+      const sizeText = file.size >= 1024 * 1024
+        ? `${(file.size / (1024 * 1024)).toFixed(2)} MB`
+        : `${(file.size / 1024).toFixed(1)} KB`;
       const ok = await confirmDialog(
         '确认导入跨端存档备份',
         [
-          h('p', { text: `即将导入：${file.name}（${(file.size / 1024).toFixed(1)} KB）` }),
+          h('p', { text: `即将导入：${file.name}（${sizeText}）` }),
           h('p', { class: 'muted', text: '导入前服务端会自动为您当前账号留存一份本地安全快照（防误操作），不会泄露或覆盖您的登录密码与密钥。' }),
         ],
         '确认导入',
@@ -4368,9 +4694,240 @@
       }
     });
 
+    const transferBox = h('div', { class: 'card-panel', style: 'padding:12px 14px;margin-top:12px;' },
+      h('div', { style: 'font-weight:600;margin-bottom:6px;' }, '🔄 口令传存档（电脑 ↔ 手机免传文件）'),
+      h('p', { class: 'muted', text: '正在检查口令传存档服务…' }));
+
+    const initTransferBox = async () => {
+      const cfg = await loadOssConfig(true);
+      clear(transferBox);
+      transferBox.appendChild(h('div', { style: 'font-weight:600;margin-bottom:6px;' }, '🔄 口令传存档（电脑 ↔ 手机免传文件）'));
+      if (!cfg || !cfg.transferEnabled) {
+        transferBox.appendChild(h('p', {
+          class: 'muted',
+          style: 'line-height:1.55;',
+          text: '当前服务器暂未开启「口令传存档」，可先使用上方的文件导出与导入功能。',
+        }));
+        return;
+      }
+      if (!hasWebCryptoSubtle()) {
+        transferBox.appendChild(h('p', {
+          class: 'muted',
+          style: 'line-height:1.55;',
+          text: '当前网页打开方式暂不支持直接口令传存档，请改用电脑启动器或手机启动大厅中的「口令传存档」。',
+        }));
+        return;
+      }
+
+      const transferStatus = h('div', { class: 'muted', style: 'margin-top:8px;font-size:12.5px;line-height:1.55;' });
+      const sendResultBox = h('div', { style: 'margin-top:8px;' });
+      const btnSendCode = h('button', { type: 'button', class: 'btn btn-gold btn-sm' }, '📤 生成传存档口令');
+      const codeInput = h('input', {
+        type: 'text',
+        class: 'mono',
+        maxlength: '32',
+        placeholder: '输入口令，例如 K7M9P4-482916',
+        spellcheck: 'false',
+        style: 'flex:1 1 200px;',
+      });
+      const btnReceiveCode = h('button', { type: 'button', class: 'btn btn-outline btn-sm' }, '📥 输入口令接收');
+
+      btnSendCode.addEventListener('click', async () => {
+        btnSendCode.disabled = true;
+        btnReceiveCode.disabled = true;
+        clear(sendResultBox);
+        transferStatus.textContent = '正在打包当前存档…';
+        try {
+          const expRes = await fetch(`${API_BASE}/api/account/save-backup/export?platform=web-planner`, {
+            method: 'GET',
+            headers: getAuthHeaders(),
+          });
+          if (expRes.status === 401) { handleUnauthorized(); return; }
+          if (!expRes.ok) {
+            let errMsg = `导出失败（${expRes.status}）`;
+            try { const j = await expRes.json(); errMsg = j.error || errMsg; } catch { }
+            throw new Error(errMsg);
+          }
+          const plainBuf = new Uint8Array(await expRes.arrayBuffer());
+          transferStatus.textContent = '正在本地加密打包…';
+          const pin = generateTransferSixDigitPin();
+          const encBytes = await encryptBzSave1Bytes(plainBuf, pin);
+          if (cfg.transferMaxBytes && encBytes.byteLength > cfg.transferMaxBytes) {
+            throw new Error(`当前存档体积超过上限（最大 ${formatBytesHuman(cfg.transferMaxBytes)}），请改用文件导出。`);
+          }
+          const shaHex = await computeSha256HexBytes(encBytes);
+
+          transferStatus.textContent = '正在申请临时中转通道…';
+          const initRes = await fetch(`${API_BASE}/api/oss/transfer/init`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            body: JSON.stringify({
+              sizeBytes: encBytes.byteLength,
+              sha256Hex: shaHex,
+              fileName: 'save.bazaarsave.enc',
+              sourcePlatform: 'web-planner',
+            }),
+          });
+          const initData = await initRes.json().catch(() => ({}));
+          if (!initRes.ok || initData.ok === false || !initData.uploadUrl || !initData.transferCode) {
+            throw new Error((initData && initData.error) || `申请中转通道失败（${initRes.status}）`);
+          }
+
+          transferStatus.textContent = `正在上传加密存档（${formatBytesHuman(encBytes.byteLength)}）…`;
+          const putHeaders = {};
+          if (initData.headers && typeof initData.headers === 'object') {
+            for (const [k, v] of Object.entries(initData.headers)) {
+              if (k && v !== undefined && v !== null) putHeaders[k] = String(v);
+            }
+          }
+          if (!putHeaders['Content-Type']) putHeaders['Content-Type'] = 'application/octet-stream';
+          let putRes;
+          try {
+            putRes = await fetch(initData.uploadUrl, {
+              method: initData.method || 'PUT',
+              headers: putHeaders,
+              body: encBytes,
+            });
+          } catch {
+            throw new Error('网页直传受当前网络或浏览器限制，建议改用电脑启动器或手机启动大厅发送。');
+          }
+          if (!putRes.ok) {
+            throw new Error(`上传存档失败（${putRes.status}），请稍后重试。`);
+          }
+
+          transferStatus.textContent = '正在完成确认…';
+          const doneRes = await fetch(`${API_BASE}/api/oss/transfer/complete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            body: JSON.stringify({ transferCode: initData.transferCode }),
+          });
+          const doneData = await doneRes.json().catch(() => ({}));
+          if (!doneRes.ok || doneData.ok === false) {
+            throw new Error((doneData && doneData.error) || `确认上传失败（${doneRes.status}）`);
+          }
+
+          const fullCode = `${initData.transferCode}-${pin}`;
+          transferStatus.textContent = '口令已生成！24 小时内有效，发给另一台设备输入即可领取。';
+          clear(sendResultBox).appendChild(h('div', {
+            style: 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 12px;border-radius:8px;background:rgba(216,164,68,0.12);border:1px solid var(--border-strong);',
+          },
+          h('div', null,
+            h('div', { class: 'muted', style: 'font-size:11.5px;' }, '跨设备传存档口令（24 小时内有效）'),
+            h('div', { class: 'mono', style: 'font-size:20px;font-weight:700;letter-spacing:1.2px;color:var(--gold-light);margin-top:2px;', text: fullCode })),
+          h('button', {
+            type: 'button',
+            class: 'btn btn-gold btn-sm',
+            onclick: () => copyText(fullCode, '传存档口令已复制'),
+          }, '📋 一键复制口令')));
+          toast('传存档口令已生成');
+        } catch (e) {
+          transferStatus.textContent = `发送失败：${e.message || e}`;
+          showError(e, '生成传存档口令失败');
+        } finally {
+          btnSendCode.disabled = false;
+          btnReceiveCode.disabled = false;
+        }
+      });
+
+      const handleReceiveByCode = async () => {
+        const parsed = parseFullTransferCode(codeInput.value);
+        if (!parsed.ok) {
+          toast(parsed.error, 'warn', 4500);
+          return;
+        }
+        btnSendCode.disabled = true;
+        btnReceiveCode.disabled = true;
+        transferStatus.textContent = '正在查找口令对应的存档…';
+        try {
+          const metaRes = await fetch(`${API_BASE}/api/oss/transfer/${encodeURIComponent(parsed.transferCode)}`, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          });
+          const metaData = await metaRes.json().catch(() => ({}));
+          if (!metaRes.ok || metaData.ok === false || !metaData.downloadUrl) {
+            throw new Error((metaData && metaData.error) || '口令不存在或已过期，请核对后重试。');
+          }
+
+          transferStatus.textContent = `正在下载存档（${formatBytesHuman(metaData.sizeBytes)}）…`;
+          let dlRes;
+          try {
+            dlRes = await fetch(metaData.downloadUrl, { method: 'GET' });
+          } catch {
+            throw new Error('网页下载受当前网络或浏览器限制，建议改用电脑启动器或手机启动大厅接收。');
+          }
+          if (!dlRes.ok) {
+            throw new Error(`下载存档失败（${dlRes.status}），请稍后重试。`);
+          }
+          const encBytes = new Uint8Array(await dlRes.arrayBuffer());
+          if (metaData.sha256Hex) {
+            const actualHex = await computeSha256HexBytes(encBytes);
+            if (actualHex !== String(metaData.sha256Hex).trim().toLowerCase()) {
+              throw new Error('存档校验未通过，请重试或请发送方重新生成口令。');
+            }
+          }
+
+          transferStatus.textContent = '正在用口令解锁存档…';
+          const plainZipBytes = await decryptBzSave1Bytes(encBytes, parsed.pin);
+
+          const ok = await confirmDialog(
+            '确认接收并导入存档',
+            [
+              h('p', { text: `已通过口令 ${parsed.transferCode}-${parsed.pin} 解锁存档（${formatBytesHuman(plainZipBytes.byteLength)}）。` }),
+              h('p', { class: 'muted', text: '导入前系统会自动留存一份你当前的存档备份，防止误覆盖。确认立即导入吗？' }),
+            ],
+            '确认导入',
+            'btn-gold'
+          );
+          if (!ok) {
+            transferStatus.textContent = '已取消导入。';
+            return;
+          }
+
+          transferStatus.textContent = '正在导入存档…';
+          const impRes = await fetch(`${API_BASE}/api/account/save-backup/import`, {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/zip' },
+            body: plainZipBytes,
+          });
+          if (impRes.status === 401) { handleUnauthorized(); return; }
+          const impData = await impRes.json().catch(() => ({}));
+          if (!impRes.ok || impData.ok === false) {
+            throw new Error((impData && impData.error) || `导入失败（${impRes.status}）`);
+          }
+          codeInput.value = '';
+          transferStatus.textContent = '存档接收并导入成功！如果游戏正在运行，重新进入对局即可生效。';
+          toast('存档接收并导入成功');
+          await loadSummary();
+          try {
+            await loadContext();
+            renderGameStrip();
+            renderLineupList();
+            renderEditor();
+          } catch { }
+        } catch (e) {
+          transferStatus.textContent = `接收失败：${e.message || e}`;
+          showError(e, '接收存档失败');
+        } finally {
+          btnSendCode.disabled = false;
+          btnReceiveCode.disabled = false;
+        }
+      };
+
+      btnReceiveCode.addEventListener('click', handleReceiveByCode);
+      codeInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') handleReceiveByCode(); });
+
+      transferBox.appendChild(h('div', { class: 'muted', style: 'font-size:12px;margin-bottom:8px;line-height:1.5;' },
+        '在旧设备生成一组临时口令，在新设备输入即可把存档传过去；口令仅本人知晓，24 小时后自动失效。'));
+      transferBox.appendChild(h('div', { class: 'btn-row', style: 'margin-top:0;gap:8px;' }, btnSendCode));
+      transferBox.appendChild(sendResultBox);
+      transferBox.appendChild(h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;' },
+        codeInput, btnReceiveCode));
+      transferBox.appendChild(transferStatus);
+    };
+
     const guideBox = h('div', { class: 'muted', style: 'margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);font-size:12px;line-height:1.65;' },
       h('div', { style: 'font-weight:600;margin-bottom:4px;color:var(--text,#f2e8cf);' }, '跨设备迁移 & 更新保档小贴士'),
-      h('div', { text: '· PC 与安卓完全互通：导出的 .bazaarsave.zip 不含私服地址、登录 Token 或绑定邮箱，可放心通过 QQ 发给新设备导入。' }),
+      h('div', { text: '· PC 与安卓完全互通：导出的 .bazaarsave.zip 不含私服地址、登录凭证或绑定邮箱，可放心通过 QQ 发给新设备导入。' }),
       h('div', { text: '· PC 升级提醒：下载最新 PC 压缩包后请解压到全新空目录并删掉旧目录（存档独立存在 %LOCALAPPDATA%\\BazaarHub\\state，不会丢失）。' }),
       h('div', { text: '· 安卓降级提醒：先导出到公共目录 Download/TheBazaarSave/，卸载新版后安装目标旧版，在启动大厅一键导入即可无损回档。' }));
 
@@ -4378,6 +4935,7 @@
       summaryBox,
       h('div', { class: 'btn-row', style: 'gap:10px;flex-wrap:wrap;' }, btnExport, btnImport, fileInput),
       statusBox,
+      transferBox,
       guideBox);
 
     openModal({
@@ -4387,6 +4945,7 @@
       footer: [{ label: '关闭', kind: 'btn-subtle' }],
     });
     loadSummary();
+    initTransferBox();
   }
 
   // ════════════════ 启动 ════════════════
@@ -4456,6 +5015,28 @@
     $('importInput').addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) doImportPreview(); });
     $('btnImportClear').addEventListener('click', () => { $('importInput').value = ''; clear($('importPreview')); state.importPreview = null; });
     $('btnMineRefresh').addEventListener('click', loadMine);
+    const btnCommunityRefresh = $('btnCommunityShareRefresh');
+    if (btnCommunityRefresh) btnCommunityRefresh.addEventListener('click', () => initCommunityShareSection(true));
+    const btnCommunityLookup = $('btnCommunityShareLookup');
+    if (btnCommunityLookup) btnCommunityLookup.addEventListener('click', lookupCommunityShareCode);
+    const communityCodeInput = $('communityShareCodeInput');
+    if (communityCodeInput) {
+      communityCodeInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') lookupCommunityShareCode(); });
+    }
+    const communityFilters = $('communityShareFilters');
+    if (communityFilters) {
+      communityFilters.querySelectorAll('button[data-kind]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const kind = btn.dataset.kind || '';
+          communityFilters.querySelectorAll('button[data-kind]').forEach((b) => {
+            const active = (b.dataset.kind || '') === kind;
+            b.classList.toggle('btn-gold', active);
+            b.classList.toggle('btn-subtle', !active);
+          });
+          loadCommunitySharedList(kind);
+        });
+      });
+    }
 
     window.addEventListener('beforeunload', (ev) => {
       if (state.editor && state.editor.dirty && state.token) { ev.preventDefault(); ev.returnValue = ''; }

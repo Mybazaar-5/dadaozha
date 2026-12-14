@@ -1,6 +1,8 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BazaarHub.Models;
@@ -24,7 +26,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 22 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 24 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -67,6 +69,8 @@ public static class SelfTestRunner
             await RunCase("20. [Wave3] UpdateArtifactHygieneService 残留清理轮转 + 核心存档/Mod/原版备份硬保护白名单", () => TestUpdateArtifactHygieneServiceAsync(sandboxRoot));
             await RunCase("21. [Wave3] SaveBackupService 离线/在线跨端导出导入 + 零密钥零私服过滤 + Zip-Slip/损坏拦截 + 导入前自动快照", () => TestSaveBackupServiceAsync(sandboxRoot));
             await RunCase("22. [Wave4] 四栏同构命名契约 + 本地 Mod 扫描/视觉换肤置顶/安全删除卸载 + 全闪卡 API 往返", () => TestWave4HubModDeleteFoilAndFourTabsAsync(sandboxRoot));
+            await RunCase("23. [OSS] 在线热更新清单 ECDSA P-256 验签与增量应用 + BZSAVE1 加密换机往返与容错解析", () => TestOssOnlineUpdateAndSaveTransferCryptoAsync(sandboxRoot));
+            await RunCase("24. [云存档与热更新加固] 中文空格路径原子换壳脚本 + 更新前停服回调 + DPAPI 会话与云存档冲突/双槽/错密闭环", () => TestCloudSaveAndUpdateHardeningAsync(sandboxRoot));
         }
         finally
         {
@@ -1107,11 +1111,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.0","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.1","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.0"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.1"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1152,10 +1156,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "17.0", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.0，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "17.1", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.1，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("17.0+a972971") == "17.0", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("17.0.2") == "17.0.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("17.1+a972971") == "17.1", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("17.1.2") == "17.1.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1541,7 +1545,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.0","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.1","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -1976,6 +1980,35 @@ redirect_output_log = false
         SaveBackupOperationResult needServerRes = SaveBackupService.ImportOfflineStandaloneBackup(portableJsonZip, restoreDir, snapshotDir);
         Assert(!needServerRes.Success && needServerRes.RequiresServerImport, "纯跨端 JSON 备份在离线模式应指示 RequiresServerImport=true");
 
+        // 验证 >10 MB 真实不可压缩大存档（突破旧 8 MB 上限）可完整流式导出、校验并无损导入，且绝不打包 bazaar.db-shm
+        string largeStateDir = Path.Combine(caseRoot, "state_large");
+        string largeRestoreDir = Path.Combine(caseRoot, "restore_large");
+        Directory.CreateDirectory(largeStateDir);
+        Directory.CreateDirectory(largeRestoreDir);
+        byte[] largeDb = new byte[10 * 1024 * 1024 + 256 * 1024];
+        byte[] headerBytes = Encoding.ASCII.GetBytes("SQLite format 3\0");
+        Buffer.BlockCopy(headerBytes, 0, largeDb, 0, headerBytes.Length);
+        new Random(1701).NextBytes(largeDb.AsSpan(headerBytes.Length));
+        File.WriteAllBytes(Path.Combine(largeStateDir, "bazaar.db"), largeDb);
+        File.WriteAllBytes(Path.Combine(largeStateDir, "bazaar.db-shm"), Encoding.ASCII.GetBytes("WINDOWS_SHM_DO_NOT_PACK"));
+
+        string largeZip = Path.Combine(caseRoot, "large_10mb.bazaarsave.zip");
+        SaveBackupOperationResult largeExp = SaveBackupService.ExportOfflineStandaloneBackup(
+            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.1");
+        Assert(largeExp.Success && File.Exists(largeZip), $">10 MB 离线导出必须成功（不受 8 MB 限制），实际：{largeExp.Message}");
+        Assert(new FileInfo(largeZip).Length > 9L * 1024 * 1024, "验证测试大包压缩后真实超过 9 MB");
+
+        SaveBackupInspectionResult largeInspect = SaveBackupService.InspectAndValidateBackupZip(largeZip);
+        Assert(largeInspect.IsValid && largeInspect.PlayerName == "大存档玩家",
+            $">10 MB 备份流式校验应通过且还原昵称，实际：{largeInspect.ErrorMessage} / {largeInspect.PlayerName}");
+        Assert(!largeInspect.Entries.Any(e => e.EndsWith("-shm", StringComparison.OrdinalIgnoreCase)),
+            "离线导出不应包含跨平台冲突文件 bazaar.db-shm");
+
+        SaveBackupOperationResult largeImp = SaveBackupService.ImportOfflineStandaloneBackup(largeZip, largeRestoreDir, snapshotDir);
+        Assert(largeImp.Success, $">10 MB 离线导入必须成功，实际：{largeImp.Message}");
+        Assert(new FileInfo(Path.Combine(largeRestoreDir, "bazaar.db")).Length == largeDb.Length,
+            ">10 MB 恢复后的 bazaar.db 体积应与源库一致");
+
         await Task.CompletedTask;
     }
 
@@ -2063,6 +2096,755 @@ redirect_output_log = false
             var f1 = await client.UpdateFoilSkinsAsync(baseUrl, "tester", unlockAll: true, autoEquipAll: true);
             Assert(f1.Ok && f1.State != null && f1.State.UnlockAllFoilCardSkins && f1.State.AutoEquipAllFoilSkins && f1.State.OwnedFoilCardSkins == 1241,
                 "全闪卡 POST 开启应回传 1241 已拥有与双开状态");
+        });
+    }
+
+    private static async Task TestOssOnlineUpdateAndSaveTransferCryptoAsync(string sandboxRoot)
+    {
+        string caseRoot = Path.Combine(sandboxRoot, "case23_oss_update_and_transfer");
+        string gameDir = Path.Combine(caseRoot, "game");
+        string hubDir = Path.Combine(caseRoot, "hub");
+        Directory.CreateDirectory(Path.Combine(gameDir, "BepInEx", "config"));
+        Directory.CreateDirectory(hubDir);
+
+        // 1. 现场生成临时 ECDSA P-256 密钥对，验证 VerifyManifestSignature 正反两面
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        byte[] spkiDer = ecdsa.ExportSubjectPublicKeyInfo();
+        string publicKeySpkiB64 = Convert.ToBase64String(spkiDer);
+        string publicKeyPem = "-----BEGIN PUBLIC KEY-----\n" + publicKeySpkiB64 + "\n-----END PUBLIC KEY-----";
+
+        byte[] deltaDllBytes = Utf8NoBom.GetBytes("FAKE_ONLINE_DELTA_PLUGIN_V99_0");
+        string deltaDllSha = UpdateSyncService.ComputeBytesSha256(deltaDllBytes);
+
+        // 在本地预先放入受保护配置文件，确保更新绝不覆盖
+        string userCfgPath = Path.Combine(gameDir, LauncherConstants.LauncherCfgRelativePath);
+        byte[] origCfgBytes = Utf8NoBom.GetBytes("[General]\nPlayerName = KeepMyName\n");
+        File.WriteAllBytes(userCfgPath, origCfgBytes);
+
+        var manifestObj = new
+        {
+            schemaVersion = 1,
+            version = "99.0",
+            releaseNotesZh = "测试在线热更新：新增功能与修复问题。",
+            minHubVersion = "17.1",
+            pc = new
+            {
+                fullPackage = new { url = "/public/releases/stable/full.zip", sha256 = deltaDllSha, sizeBytes = 1024L },
+                deltaFiles = new object[]
+                {
+                    new
+                    {
+                        relativePath = "BepInEx/plugins/BazaarLauncher.dll",
+                        targetScope = "game",
+                        url = "/public/assets/BazaarLauncher.dll",
+                        sha256 = deltaDllSha,
+                        sizeBytes = (long)deltaDllBytes.Length,
+                        required = true
+                    },
+                    new
+                    {
+                        relativePath = "BepInEx/config/local.thebazaar.bazaarlauncher.cfg",
+                        targetScope = "game",
+                        url = "/public/assets/evil.cfg",
+                        sha256 = deltaDllSha,
+                        sizeBytes = 32L,
+                        required = false
+                    },
+                    new
+                    {
+                        relativePath = "state/bazaar.db",
+                        targetScope = "hub",
+                        url = "/public/assets/evil.db",
+                        sha256 = deltaDllSha,
+                        sizeBytes = 32L,
+                        required = false
+                    }
+                }
+            },
+            sharedAssets = new
+            {
+                ghostPool = new { url = "/public/assets/ghost_pool.jsonl", sha256 = deltaDllSha, sizeBytes = 128L },
+                gameData = new { url = "/public/assets/GameData.db.zip", sha256 = deltaDllSha, sizeBytes = 256L }
+            }
+        };
+
+        byte[] manifestBytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(manifestObj));
+        byte[] validSigDer = ecdsa.SignData(manifestBytes, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        string validSigB64 = Convert.ToBase64String(validSigDer);
+
+        Assert(OssOnlineUpdateService.VerifyManifestSignature(manifestBytes, validSigB64, publicKeySpkiB64),
+            "合法 ECDSA P-256 清单验签必须通过");
+        Assert(OssOnlineUpdateService.VerifyManifestSignature(manifestBytes, validSigB64, publicKeyPem),
+            "PEM 包装的 SPKI 公钥验签也必须通过");
+
+        byte[] tamperedManifest = (byte[])manifestBytes.Clone();
+        tamperedManifest[tamperedManifest.Length / 2] ^= 0x01;
+        Assert(!OssOnlineUpdateService.VerifyManifestSignature(tamperedManifest, validSigB64, publicKeySpkiB64),
+            "清单篡改 1 字节后验签必须严格拒收");
+
+        byte[] tamperedSig = (byte[])validSigDer.Clone();
+        tamperedSig[tamperedSig.Length - 1] ^= 0x01;
+        Assert(!OssOnlineUpdateService.VerifyManifestSignature(manifestBytes, Convert.ToBase64String(tamperedSig), publicKeySpkiB64),
+            "签名篡改 1 字节后验签必须严格拒收");
+        Assert(!OssOnlineUpdateService.VerifyManifestSignature(manifestBytes, "not-valid-base64!!!", publicKeySpkiB64),
+            "非法 Base64 签名必须返回 false 且不抛异常");
+
+        // 验证 HubPresetLoader 解析可选 OSS 字段不破坏原有预设语义
+        string ossPresetJson = JsonSerializer.Serialize(new
+        {
+            defaultRemote = new { enabled = true, name = "测试云服", url = "https://203.0.113.50:8443" },
+            ossPublicBaseUrl = "https://203.0.113.51/oss/",
+            ossManifestPublicKeyB64 = publicKeySpkiB64
+        });
+        HubPresetConfig parsedOssPreset = HubPresetLoader.Parse(ossPresetJson);
+        Assert(parsedOssPreset.HasPresetRemote && parsedOssPreset.PresetRemoteUrl == "https://203.0.113.50:8443",
+            "含 OSS 字段的 hub-presets.json 应正常解析远程服");
+        Assert(parsedOssPreset.HasOssPublicBaseUrl && parsedOssPreset.OssPublicBaseUrl == "https://203.0.113.51/oss",
+            "hub-presets.json 应正确解析并规范化 ossPublicBaseUrl");
+        Assert(parsedOssPreset.OssManifestPublicKeyB64 == publicKeySpkiB64,
+            "hub-presets.json 应正确读取 ossManifestPublicKeyB64");
+
+        // 验证保护路径拦截清单
+        Assert(OssOnlineUpdateService.IsProtectedUserPath("BepInEx/config/local.thebazaar.bazaarlauncher.cfg"), ".cfg 必须受保护");
+        Assert(OssOnlineUpdateService.IsProtectedUserPath("state/bazaar.db"), "bazaar.db 必须受保护");
+        Assert(OssOnlineUpdateService.IsProtectedUserPath("bazaar.db-wal"), "bazaar.db-wal 必须受保护");
+        Assert(OssOnlineUpdateService.IsProtectedUserPath("player-name.txt"), "player-name.txt 必须受保护");
+
+        // 2. BZSAVE1 协议加密/解密端到端往返 + 错口令/篡改必拒 + 迁移码容错解析
+        byte[] sampleSavePayload = Utf8NoBom.GetBytes("PK\x03\x04MOCK_BAZAAR_SAVE_ZIP_CONTENT_SECRET_RANK_LEGEND_9999");
+        const string samplePin = "482916";
+        byte[] encryptedEnvelope = SaveTransferCryptoService.EncryptBytes(sampleSavePayload, samplePin);
+
+        // 严格字节级布局核对：Magic(8) + big-endian uint32 iterations(4) + salt(16) + nonce(12) + ct(N) + tag(16)
+        Assert(encryptedEnvelope.Length == sampleSavePayload.Length + SaveTransferCryptoService.MinEnvelopeSizeBytes,
+            $"BZSAVE1 密文总长应为 {sampleSavePayload.Length + SaveTransferCryptoService.MinEnvelopeSizeBytes}，实际 {encryptedEnvelope.Length}");
+        byte[] expectedMagic = { (byte)'B', (byte)'Z', (byte)'S', (byte)'A', (byte)'V', (byte)'E', (byte)'1', 0x00 };
+        Assert(encryptedEnvelope.AsSpan(0, 8).SequenceEqual(expectedMagic), "BZSAVE1 头部前 8 字节魔数不匹配");
+        uint storedIterations = BinaryPrimitives.ReadUInt32BigEndian(encryptedEnvelope.AsSpan(8, 4));
+        Assert(storedIterations == SaveTransferCryptoService.DefaultPbkdf2Iterations,
+            $"BZSAVE1 大端迭代次数应为 {SaveTransferCryptoService.DefaultPbkdf2Iterations}，实际 {storedIterations}");
+
+        // 正确口令往返解密
+        Assert(SaveTransferCryptoService.TryDecryptBytes(encryptedEnvelope, samplePin, out byte[] roundTripPlain, out _),
+            "正确口令解密 BZSAVE1 必须成功");
+        Assert(roundTripPlain.SequenceEqual(sampleSavePayload), "BZSAVE1 解密明文与原始字节必须完全一致");
+
+        // 错口令必拒
+        Assert(!SaveTransferCryptoService.TryDecryptBytes(encryptedEnvelope, "000000", out _, out string wrongPinErr),
+            "错误 6 位口令解密必须被拒绝");
+        Assert(wrongPinErr.Contains("口令不正确", StringComparison.Ordinal), $"错口令提示应友好清晰，实际：{wrongPinErr}");
+
+        // 密文载荷篡改 1 字节必拒
+        byte[] tamperedCipher = (byte[])encryptedEnvelope.Clone();
+        tamperedCipher[SaveTransferCryptoService.HeaderSizeBytes + 2] ^= 0x80;
+        Assert(!SaveTransferCryptoService.TryDecryptBytes(tamperedCipher, samplePin, out _, out _),
+            "密文篡改 1 字节后 GCM 校验必须拒收");
+
+        // GCM Tag 篡改 1 字节必拒
+        byte[] tamperedTag = (byte[])encryptedEnvelope.Clone();
+        tamperedTag[^1] ^= 0x01;
+        Assert(!SaveTransferCryptoService.TryDecryptBytes(tamperedTag, samplePin, out _, out _),
+            "GCM Tag 篡改 1 字节后必须拒收");
+
+        // 迁移码容错解析（大小写、空格、全角横线、全角字母数字、无横线 12 位 + 非法格式拦截）
+        Assert(SaveTransferCryptoService.TryParseFullTransferCode("K7M9P4-482916", out string c1, out string p1, out _) && c1 == "K7M9P4" && p1 == "482916",
+            "标准迁移码应解析成功");
+        Assert(SaveTransferCryptoService.TryParseFullTransferCode("  k7m9p4 － 482 916 \t", out string c2, out string p2, out _) && c2 == "K7M9P4" && p2 == "482916",
+            "小写 + 全角横线 + 多余空格迁移码应容错解析成功");
+        Assert(SaveTransferCryptoService.TryParseFullTransferCode("ｋ７ｍ９ｐ４—４８２９１６", out string c3, out string p3, out _) && c3 == "K7M9P4" && p3 == "482916",
+            "全角字符 + 长横线迁移码应容错解析成功");
+        Assert(SaveTransferCryptoService.TryParseFullTransferCode("k7m9p4482916", out string c4, out string p4, out _) && c4 == "K7M9P4" && p4 == "482916",
+            "无横线 12 位迁移码应容错解析成功");
+        Assert(!SaveTransferCryptoService.TryParseFullTransferCode("K7M9P4-12345", out _, out _, out _),
+            "不足 6 位数字 PIN 必须拒收");
+        Assert(!SaveTransferCryptoService.TryParseFullTransferCode("../BAD-482916", out _, out _, out _),
+            "包含非法路径字符的提取码必须拒收");
+
+        // 3. 模拟 HTTP 端到端测试：在线热更新检查+验签+增量落地，以及口令传存档上传/下载且 PIN 绝不发往服务端
+        bool serveTamperedManifest = false;
+        byte[]? uploadedCipherBytes = null;
+        string uploadedSha = string.Empty;
+        bool completeCalled = false;
+        var serverObservedTexts = new List<string>();
+
+        await RunMockHttpServerAsync(async (path, ctx) =>
+        {
+            string basePrefix = $"http://{ctx.Request.Url!.Authority}";
+            serverObservedTexts.Add(ctx.Request.RawUrl ?? string.Empty);
+
+            if (path == "/api/oss/config")
+            {
+                var cfg = new { enabled = true, publicBaseUrl = basePrefix, manifestPublicKeyB64 = publicKeySpkiB64, releaseChannel = "stable" };
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(cfg)));
+                return;
+            }
+            if (path == "/public/releases/stable/latest.json")
+            {
+                await WriteResponseAsync(ctx, 200, "application/json", serveTamperedManifest ? tamperedManifest : manifestBytes);
+                return;
+            }
+            if (path == "/public/releases/stable/latest.json.sig")
+            {
+                await WriteResponseAsync(ctx, 200, "text/plain", Utf8NoBom.GetBytes(validSigB64));
+                return;
+            }
+            if (path == "/public/assets/BazaarLauncher.dll")
+            {
+                await WriteResponseAsync(ctx, 200, "application/octet-stream", deltaDllBytes);
+                return;
+            }
+            if (path == "/api/oss/transfer/init" && ctx.Request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            {
+                using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                string body = await sr.ReadToEndAsync();
+                serverObservedTexts.Add(body);
+                using var doc = JsonDocument.Parse(body);
+                uploadedSha = doc.RootElement.GetProperty("sha256Hex").GetString() ?? string.Empty;
+                var resp = new
+                {
+                    ok = true,
+                    transferCode = "K7M9P4",
+                    uploadUrl = $"{basePrefix}/oss-put/K7M9P4.enc",
+                    headers = new Dictionary<string, string> { ["Content-Type"] = "application/octet-stream" },
+                    expiresAtUtc = DateTime.UtcNow.AddHours(24).ToString("O")
+                };
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(resp)));
+                return;
+            }
+            if (path == "/oss-put/K7M9P4.enc" && ctx.Request.HttpMethod.Equals("PUT", StringComparison.OrdinalIgnoreCase))
+            {
+                using var ms = new MemoryStream();
+                await ctx.Request.InputStream.CopyToAsync(ms);
+                uploadedCipherBytes = ms.ToArray();
+                await WriteResponseAsync(ctx, 200, "text/plain", Array.Empty<byte>());
+                return;
+            }
+            if (path == "/api/oss/transfer/complete" && ctx.Request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            {
+                using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                serverObservedTexts.Add(await sr.ReadToEndAsync());
+                completeCalled = true;
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes("{\"ok\":true}"));
+                return;
+            }
+            if (path == "/api/oss/transfer/K7M9P4" && ctx.Request.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase))
+            {
+                var resp = new
+                {
+                    ok = true,
+                    downloadUrl = $"{basePrefix}/oss-get/K7M9P4.enc",
+                    sha256Hex = uploadedSha,
+                    sizeBytes = uploadedCipherBytes?.LongLength ?? 0L,
+                    sourcePlatform = "pc"
+                };
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(resp)));
+                return;
+            }
+            if (path == "/oss-get/K7M9P4.enc" && ctx.Request.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteResponseAsync(ctx, 200, "application/octet-stream", uploadedCipherBytes ?? Array.Empty<byte>());
+                return;
+            }
+
+            await WriteResponseAsync(ctx, 404, "text/plain", Utf8NoBom.GetBytes("not found"));
+        }, async baseUrl =>
+        {
+            // 3A. 在线热更新：正常签名通过 + 保护用户配置 + 增量应用落地
+            using var updater = new OssOnlineUpdateService();
+            OssUpdateCheckResult checkOk = await updater.CheckForUpdatesAsync(
+                baseUrl,
+                gameDir,
+                hubDir,
+                HubPresetConfig.Empty,
+                currentVersionOverride: "17.1");
+            Assert(checkOk.Success && checkOk.IsConfigured && checkOk.SignatureVerified && checkOk.HasUpdate,
+                $"在线更新检查应通过验签并发现新版：{checkOk.Message}");
+            Assert(checkOk.ChangedFiles.Count == 1 && checkOk.ChangedFiles[0].RelativePath == "BepInEx/plugins/BazaarLauncher.dll",
+                $"受保护的 .cfg / bazaar.db 应被自动跳过，仅剩 1 个插件待更新，实际：{checkOk.ChangedFiles.Count}");
+            Assert(checkOk.SkippedProtectedCount == 2, $"应跳过 2 个受保护用户文件，实际：{checkOk.SkippedProtectedCount}");
+
+            OssDeltaApplyResult applyRes = await updater.ApplyDeltaUpdateAsync(
+                checkOk,
+                gameDir,
+                hubDir,
+                isGameRunningProbe: () => false);
+            Assert(applyRes.Success && applyRes.UpdatedFilesCount == 1, $"在线增量应用应成功：{applyRes.Message}");
+            Assert(File.ReadAllBytes(Path.Combine(gameDir, "BepInEx", "plugins", "BazaarLauncher.dll")).SequenceEqual(deltaDllBytes),
+                "增量更新后的插件内容应与清单一致");
+            Assert(File.ReadAllBytes(userCfgPath).SequenceEqual(origCfgBytes), "用户 .cfg 绝对不可被在线更新覆盖");
+
+            // 3B. 清单篡改 1 字节后在线更新必须直接拒收
+            serveTamperedManifest = true;
+            OssUpdateCheckResult checkTampered = await updater.CheckForUpdatesAsync(
+                baseUrl,
+                gameDir,
+                hubDir,
+                HubPresetConfig.Empty,
+                currentVersionOverride: "17.1");
+            Assert(!checkTampered.Success && !checkTampered.SignatureVerified,
+                "服务端下发被篡改的 latest.json 时必须验签拒收");
+
+            // 3C. 口令传存档端到端 HTTP 往返 + 零 PIN 泄露校验
+            string srcZip = Path.Combine(caseRoot, "send_src.bazaarsave.zip");
+            string dstZip = Path.Combine(caseRoot, "recv_dst.bazaarsave.zip");
+            File.WriteAllBytes(srcZip, sampleSavePayload);
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            SaveTransferSendResult sendRes = await SaveTransferCryptoService.SendSaveArchiveAsync(http, baseUrl, srcZip, "pc");
+            Assert(sendRes.Ok && completeCalled && uploadedCipherBytes != null, $"发送加密存档应成功：{sendRes.Message}");
+            Assert(sendRes.TransferCode == "K7M9P4" && sendRes.Pin.Length == 6 && sendRes.FullCode == $"K7M9P4-{sendRes.Pin}",
+                $"返回完整迁移码格式异常：{sendRes.FullCode}");
+
+            // 硬断言：服务端收到的任何 URL / JSON 请求体绝不可包含 PIN，密文中绝不可出现明文标志串
+            foreach (string seen in serverObservedTexts)
+            {
+                Assert(!seen.Contains(sendRes.Pin, StringComparison.Ordinal),
+                    $"安全红线违规：服务端请求中泄露了本地 PIN（{seen}）");
+            }
+            string uploadedAscii = Encoding.Latin1.GetString(uploadedCipherBytes!);
+            Assert(!uploadedAscii.Contains("SECRET_RANK_LEGEND_9999", StringComparison.Ordinal),
+                "上传至云端的密文中绝不可包含明文存档数据");
+
+            // 容错格式接收并解密
+            string messyInput = $"  {sendRes.TransferCode.ToLowerInvariant()} － {sendRes.Pin[..3]} {sendRes.Pin[3..]} ";
+            SaveTransferReceiveResult recvRes = await SaveTransferCryptoService.ReceiveSaveArchiveAsync(http, baseUrl, messyInput, dstZip);
+            Assert(recvRes.Ok && File.Exists(dstZip), $"接收并解密存档应成功：{recvRes.Message}");
+            Assert(File.ReadAllBytes(dstZip).SequenceEqual(sampleSavePayload), "接收解密后的存档应与发送源逐字节一致");
+
+            // 错口令接收必拒
+            string wrongPin = sendRes.Pin == "000000" ? "111111" : "000000";
+            SaveTransferReceiveResult badRecv = await SaveTransferCryptoService.ReceiveSaveArchiveAsync(
+                http, baseUrl, $"{sendRes.TransferCode}-{wrongPin}", Path.Combine(caseRoot, "bad_dst.zip"));
+            Assert(!badRecv.Ok && badRecv.Message.Contains("口令不正确", StringComparison.Ordinal),
+                $"错误口令接收必须被本地解密拦截，实际：{badRecv.Message}");
+        });
+    }
+
+    private static async Task TestCloudSaveAndUpdateHardeningAsync(string sandboxRoot)
+    {
+        string caseRoot = Path.Combine(sandboxRoot, "case24_cloud_save_and_update_hardening");
+        Directory.CreateDirectory(caseRoot);
+
+        // 1. 验证 BuildAtomicHubSwapCmdScript 对含中文与空格路径的跨版换壳与 .bak 回滚保护
+        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.1\BazaarHub.exe";
+        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.1\_update_staging\BazaarHub.new.exe";
+        string swapScript = OssOnlineUpdateService.BuildAtomicHubSwapCmdScript(42424, chineseStagedExe, chineseLiveExe);
+
+        Assert(swapScript.StartsWith("@echo off", StringComparison.Ordinal), "换壳脚本首行必须为 @echo off");
+        Assert(swapScript.Contains("setlocal EnableExtensions", StringComparison.Ordinal), "换壳脚本必须启用 setlocal EnableExtensions");
+        Assert(swapScript.Contains("chcp 65001 >nul", StringComparison.Ordinal), "换壳脚本必须包含 chcp 65001 >nul 以防中文路径乱码");
+        Assert(swapScript.Contains($"set \"SRC={chineseStagedExe}\"", StringComparison.Ordinal), "换壳脚本必须双引号保护含中文与空格的源路径");
+        Assert(swapScript.Contains($"set \"DST={chineseLiveExe}\"", StringComparison.Ordinal), "换壳脚本必须双引号保护含中文与空格的目标路径");
+        Assert(swapScript.Contains($"set \"BAK={chineseLiveExe}.bak\"", StringComparison.Ordinal), "换壳脚本必须配置 .bak 备份路径");
+        Assert(swapScript.Contains("move /Y \"%DST%\" \"%BAK%\"", StringComparison.Ordinal), "换壳脚本必须在替换前备份旧 exe 为 .bak");
+        Assert(swapScript.Contains(":rollback", StringComparison.Ordinal) &&
+               swapScript.Contains("move /Y \"%BAK%\" \"%DST%\"", StringComparison.Ordinal),
+            "换壳脚本必须在全部重试失败时从 .bak 自动回滚旧 exe");
+        Assert(swapScript.Contains("start \"\" /D \"%WORKDIR%\" \"%DST%\"", StringComparison.Ordinal),
+            "换壳脚本必须在替换后使用双引号拉起新版启动器");
+
+        // 2. 验证 ApplyDeltaUpdateAsync 在落盘 hub 作用域 server/*.dll 前触发 beforeCommitHubFilesAsync 回调
+        string hubTestDir = Path.Combine(caseRoot, "hub_lock_test");
+        Directory.CreateDirectory(hubTestDir);
+        byte[] fakeServerDll = Utf8NoBom.GetBytes("FAKE_SERVER_DLL_V17_2");
+        string fakeServerDllSha = UpdateSyncService.ComputeBytesSha256(fakeServerDll);
+        bool beforeCommitCalled = false;
+        bool targetExistedBeforeCallback = true;
+
+        await RunMockHttpServerAsync(async (path, ctx) =>
+        {
+            if (path == "/assets/BazaarServer.dll")
+            {
+                await WriteResponseAsync(ctx, 200, "application/octet-stream", fakeServerDll);
+                return;
+            }
+            await WriteResponseAsync(ctx, 404, "text/plain", Utf8NoBom.GetBytes("not found"));
+        }, async baseUrl =>
+        {
+            var checkResult = new OssUpdateCheckResult
+            {
+                Success = true,
+                IsConfigured = true,
+                HasUpdate = true,
+                ChangedFiles = new List<OssDeltaFileEntry>
+                {
+                    new()
+                    {
+                        RelativePath = "server/BazaarServer.dll",
+                        TargetScope = "hub",
+                        Url = $"{baseUrl}/assets/BazaarServer.dll",
+                        Sha256 = fakeServerDllSha,
+                        SizeBytes = fakeServerDll.Length,
+                        Required = true,
+                        NeedsUpdate = true
+                    }
+                }
+            };
+
+            string expectedServerDllPath = Path.Combine(hubTestDir, "server", "BazaarServer.dll");
+            using var updater = new OssOnlineUpdateService();
+            OssDeltaApplyResult res = await updater.ApplyDeltaUpdateAsync(
+                checkResult,
+                gameDir: null,
+                hubDir: hubTestDir,
+                isGameRunningProbe: () => false,
+                beforeCommitHubFilesAsync: _ =>
+                {
+                    beforeCommitCalled = true;
+                    targetExistedBeforeCallback = File.Exists(expectedServerDllPath);
+                    return Task.CompletedTask;
+                });
+
+            Assert(res.Success && res.UpdatedFilesCount == 1, $"hub server 更新应成功：{res.Message}");
+            Assert(beforeCommitCalled, "落盘 hub 作用域文件前必须触发 beforeCommitHubFilesAsync 回调");
+            Assert(!targetExistedBeforeCallback, "beforeCommitHubFilesAsync 必须在文件落盘之前触发");
+            Assert(File.Exists(expectedServerDllPath) && File.ReadAllBytes(expectedServerDllPath).SequenceEqual(fakeServerDll),
+                "server/BazaarServer.dll 应在回调后正确原子落盘");
+        });
+
+        // 3. 验证 CloudSaveSyncService DPAPI 本地加密会话往返（磁盘密文不含明文密码/令牌）
+        string dpapiSessionPath = Path.Combine(caseRoot, "dpapi_roundtrip.dat");
+        using (var writerSvc = new CloudSaveSyncService(sessionFilePath: dpapiSessionPath, deviceLabel: "PC · TestBox"))
+        {
+            writerSvc.SaveSession(new CloudSaveSession
+            {
+                CloudServerBase = "http://127.0.0.1:18080",
+                Username = "CloudTester",
+                AccessToken = "ACCESS_SECRET_TOKEN_XYZ",
+                RefreshToken = "REFRESH_SECRET_TOKEN_ABC",
+                CloudSaveSecret = CloudSaveSyncService.BuildCloudSaveSecret("CloudTester", "MyBankGradePass!"),
+                LastSyncedRevision = 7,
+                DeviceId = "dev-pc-001",
+                DeviceLabel = "PC · TestBox"
+            });
+        }
+
+        Assert(File.Exists(dpapiSessionPath), "DPAPI 加密会话文件必须已创建");
+        string rawDiskText = Encoding.Latin1.GetString(File.ReadAllBytes(dpapiSessionPath));
+        Assert(!rawDiskText.Contains("ACCESS_SECRET_TOKEN_XYZ", StringComparison.Ordinal) &&
+               !rawDiskText.Contains("MyBankGradePass!", StringComparison.Ordinal),
+            "本地会话文件落盘后绝不可包含明文密码或令牌");
+
+        using (var readerSvc = new CloudSaveSyncService(sessionFilePath: dpapiSessionPath, deviceLabel: "PC · TestBox"))
+        {
+            CloudSaveSession? loaded = readerSvc.TryLoadSession();
+            Assert(loaded != null, "新实例必须能通过 DPAPI 还原本地加密会话");
+            Assert(loaded!.Username == "CloudTester" &&
+                   loaded.AccessToken == "ACCESS_SECRET_TOKEN_XYZ" &&
+                   loaded.RefreshToken == "REFRESH_SECRET_TOKEN_ABC" &&
+                   loaded.CloudSaveSecret == "bazaar-cloud-save-v1:cloudtester:MyBankGradePass!" &&
+                   loaded.LastSyncedRevision == 7 &&
+                   loaded.DeviceId == "dev-pc-001",
+                "DPAPI 会话还原字段与写入前不一致");
+        }
+
+        // 4. Mock HTTP 完整闭环：登录 → 无感刷新令牌上传 rev1 → 另一设备写入 rev2 触发 409 冲突 → 强制覆盖为 rev3 → 下载 latest/previous 逐字节还原 + 错密码拒解
+        string mockSessionPath = Path.Combine(caseRoot, "mock_cloud_session.dat");
+        string wrongPwdSessionPath = Path.Combine(caseRoot, "wrong_pwd_session.dat");
+
+        const string testUser = "CaptainSync";
+        const string testPass = "BazaarPass2026!";
+        string sharedSecret = CloudSaveSyncService.BuildCloudSaveSecret(testUser, testPass);
+
+        byte[] rev1Plain = Utf8NoBom.GetBytes("PK\x03\x04CLOUD_SAVE_REV1_PAYLOAD_GOLD_RANK_1111");
+        byte[] rev2PlainFromPhone = Utf8NoBom.GetBytes("PK\x03\x04CLOUD_SAVE_REV2_FROM_ANDROID_PHONE_2222");
+        byte[] rev3Plain = Utf8NoBom.GetBytes("PK\x03\x04CLOUD_SAVE_REV3_FORCE_OVERWRITE_PC_3333");
+
+        byte[] rev2EncFromPhone = SaveTransferCryptoService.EncryptBytes(rev2PlainFromPhone, sharedSecret);
+        string rev2EncSha = UpdateSyncService.ComputeBytesSha256(rev2EncFromPhone);
+
+        long serverRev = 0;
+        byte[]? latestEncBytes = null;
+        string latestEncSha = string.Empty;
+        string latestDeviceLabel = string.Empty;
+        string latestPlatform = "pc";
+        byte[]? prevEncBytes = null;
+        string prevEncSha = string.Empty;
+        string prevDeviceLabel = string.Empty;
+        long prevRev = 0;
+
+        byte[]? pendingPutBytes = null;
+        string pendingSha = string.Empty;
+        string pendingDeviceLabel = string.Empty;
+        string pendingPlatform = "pc";
+
+        string validAccessToken = "access-tok-1";
+        string validRefreshToken = "refresh-tok-1";
+        bool forceOne401ForRefreshTest = true;
+        bool refreshCalled = false;
+        bool presignedLeakedAuthHeader = false;
+
+        await RunMockHttpServerAsync(async (path, ctx) =>
+        {
+            string basePrefix = $"http://{ctx.Request.Url!.Authority}";
+            string method = ctx.Request.HttpMethod;
+
+            if (path == "/api/auth/login/user" && method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(new
+                {
+                    accessToken = validAccessToken,
+                    refreshToken = validRefreshToken
+                })));
+                return;
+            }
+
+            if (path == "/api/auth/refreshtokens" && method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            {
+                refreshCalled = true;
+                validAccessToken = "access-tok-2";
+                validRefreshToken = "refresh-tok-2";
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(new
+                {
+                    accessToken = validAccessToken,
+                    refreshToken = validRefreshToken
+                })));
+                return;
+            }
+
+            if (path.StartsWith("/oss-cloud-put/", StringComparison.OrdinalIgnoreCase) && method.Equals("PUT", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(ctx.Request.Headers["Authorization"]))
+                {
+                    presignedLeakedAuthHeader = true;
+                }
+                using var ms = new MemoryStream();
+                await ctx.Request.InputStream.CopyToAsync(ms);
+                pendingPutBytes = ms.ToArray();
+                await WriteResponseAsync(ctx, 200, "text/plain", Array.Empty<byte>());
+                return;
+            }
+
+            if (path.StartsWith("/oss-cloud-get/", StringComparison.OrdinalIgnoreCase) && method.Equals("GET", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(ctx.Request.Headers["Authorization"]))
+                {
+                    presignedLeakedAuthHeader = true;
+                }
+                bool wantPrev = path.EndsWith("previous.enc", StringComparison.OrdinalIgnoreCase);
+                byte[] data = wantPrev ? (prevEncBytes ?? Array.Empty<byte>()) : (latestEncBytes ?? Array.Empty<byte>());
+                await WriteResponseAsync(ctx, 200, "application/octet-stream", data);
+                return;
+            }
+
+            // 以下端点全部要求 Bearer 鉴权
+            string authHeader = ctx.Request.Headers["Authorization"] ?? string.Empty;
+            if (!string.Equals(authHeader, $"Bearer {validAccessToken}", StringComparison.Ordinal))
+            {
+                await WriteResponseAsync(ctx, 401, "application/json", Utf8NoBom.GetBytes("{\"ok\":false,\"code\":\"UNAUTHORIZED\",\"error\":\"expired\"}"));
+                return;
+            }
+
+            object? BuildSlotDto(long rev, byte[]? bytes, string sha, string devLabel, string plat)
+            {
+                if (rev <= 0 || bytes == null) return null;
+                return new
+                {
+                    revision = rev,
+                    uploadedAtUtc = DateTime.UtcNow.ToString("O"),
+                    sizeBytes = (long)bytes.Length,
+                    sha256Hex = sha,
+                    sourcePlatform = plat,
+                    deviceLabel = devLabel,
+                    summary = new
+                    {
+                        runsCompleted = (int)(rev * 3),
+                        victories = (int)rev,
+                        rankLabel = "黄金 III (3/5★)",
+                        activeRunSummary = $"第 {rev + 1} 天"
+                    }
+                };
+            }
+
+            if (path == "/api/oss/cloud-save/status" && method.Equals("GET", StringComparison.OrdinalIgnoreCase))
+            {
+                var statusDto = new
+                {
+                    ok = true,
+                    enabled = true,
+                    username = testUser,
+                    maxBytes = 128L * 1024 * 1024,
+                    latest = BuildSlotDto(serverRev, latestEncBytes, latestEncSha, latestDeviceLabel, latestPlatform),
+                    previous = BuildSlotDto(prevRev, prevEncBytes, prevEncSha, prevDeviceLabel, "android")
+                };
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(statusDto)));
+                return;
+            }
+
+            if (path == "/api/oss/cloud-save/upload-init" && method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            {
+                if (forceOne401ForRefreshTest)
+                {
+                    forceOne401ForRefreshTest = false;
+                    await WriteResponseAsync(ctx, 401, "application/json", Utf8NoBom.GetBytes("{\"ok\":false,\"code\":\"TOKEN_EXPIRED\"}"));
+                    return;
+                }
+
+                using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                using var doc = JsonDocument.Parse(await sr.ReadToEndAsync());
+                JsonElement root = doc.RootElement;
+                long expectedBase = root.TryGetProperty("expectedBaseRevision", out var ebEl) ? ebEl.GetInt64() : 0;
+                bool forceOverwrite = root.TryGetProperty("forceOverwrite", out var foEl) && foEl.GetBoolean();
+
+                if (!forceOverwrite && expectedBase != serverRev)
+                {
+                    var conflictDto = new
+                    {
+                        ok = false,
+                        code = "CONFLICT_NEWER_CLOUD",
+                        error = "检测到另一台设备上传了新存档",
+                        latest = BuildSlotDto(serverRev, latestEncBytes, latestEncSha, latestDeviceLabel, latestPlatform),
+                        previous = BuildSlotDto(prevRev, prevEncBytes, prevEncSha, prevDeviceLabel, "pc")
+                    };
+                    await WriteResponseAsync(ctx, 409, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(conflictDto)));
+                    return;
+                }
+
+                pendingSha = root.GetProperty("sha256Hex").GetString() ?? string.Empty;
+                pendingDeviceLabel = root.TryGetProperty("deviceLabel", out var dlEl) ? (dlEl.GetString() ?? "PC") : "PC";
+                pendingPlatform = root.TryGetProperty("sourcePlatform", out var spEl) ? (spEl.GetString() ?? "pc") : "pc";
+
+                var initResp = new
+                {
+                    ok = true,
+                    uploadId = $"up-{serverRev + 1}",
+                    revision = serverRev + 1,
+                    uploadUrl = $"{basePrefix}/oss-cloud-put/rev{serverRev + 1}.enc",
+                    headers = new Dictionary<string, string> { ["Content-Type"] = "application/octet-stream" }
+                };
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(initResp)));
+                return;
+            }
+
+            if (path == "/api/oss/cloud-save/upload-commit" && method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            {
+                if (serverRev > 0 && latestEncBytes != null)
+                {
+                    prevRev = serverRev;
+                    prevEncBytes = latestEncBytes;
+                    prevEncSha = latestEncSha;
+                    prevDeviceLabel = latestDeviceLabel;
+                }
+
+                serverRev++;
+                latestEncBytes = pendingPutBytes;
+                latestEncSha = pendingSha;
+                latestDeviceLabel = pendingDeviceLabel;
+                latestPlatform = pendingPlatform;
+
+                var commitResp = new
+                {
+                    ok = true,
+                    revision = serverRev,
+                    latest = BuildSlotDto(serverRev, latestEncBytes, latestEncSha, latestDeviceLabel, latestPlatform),
+                    previous = BuildSlotDto(prevRev, prevEncBytes, prevEncSha, prevDeviceLabel, "android")
+                };
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(commitResp)));
+                return;
+            }
+
+            if (path == "/api/oss/cloud-save/download" && method.Equals("GET", StringComparison.OrdinalIgnoreCase))
+            {
+                string slotQuery = ctx.Request.QueryString["slot"] ?? "latest";
+                bool isPrev = string.Equals(slotQuery, "previous", StringComparison.OrdinalIgnoreCase);
+                byte[]? targetBytes = isPrev ? prevEncBytes : latestEncBytes;
+                long targetRev = isPrev ? prevRev : serverRev;
+                string targetSha = isPrev ? prevEncSha : latestEncSha;
+                string targetDev = isPrev ? prevDeviceLabel : latestDeviceLabel;
+                if (targetBytes == null || targetRev <= 0)
+                {
+                    await WriteResponseAsync(ctx, 404, "application/json", Utf8NoBom.GetBytes("{\"ok\":false,\"code\":\"NOT_FOUND\"}"));
+                    return;
+                }
+
+                var dlMeta = new
+                {
+                    ok = true,
+                    slot = isPrev ? "previous" : "latest",
+                    downloadUrl = $"{basePrefix}/oss-cloud-get/{(isPrev ? "previous" : "latest")}.enc",
+                    sha256Hex = targetSha,
+                    sizeBytes = (long)targetBytes.Length,
+                    revision = targetRev,
+                    deviceLabel = targetDev
+                };
+                await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(dlMeta)));
+                return;
+            }
+
+            await WriteResponseAsync(ctx, 404, "text/plain", Utf8NoBom.GetBytes("not found"));
+        }, async baseUrl =>
+        {
+            using var cloudSvc = new CloudSaveSyncService(sessionFilePath: mockSessionPath, deviceLabel: "PC · MainRig");
+
+            // 4A. 登录并验证状态
+            CloudSaveLoginResult loginRes = await cloudSvc.LoginAsync(baseUrl, testUser, testPass);
+            Assert(loginRes.Ok && loginRes.Session != null, $"云存档登录应成功：{loginRes.Message}");
+
+            // 4B. 上传 rev1（期间自动处理一次 401 令牌过期并无感刷新）
+            string rev1Zip = Path.Combine(caseRoot, "rev1.bazaarsave.zip");
+            File.WriteAllBytes(rev1Zip, rev1Plain);
+            CloudSaveUploadResult up1 = await cloudSvc.UploadCloudSaveAsync(rev1Zip);
+            Assert(up1.Ok && up1.Revision == 1, $"上传 rev1 应成功：{up1.Message}");
+            Assert(refreshCalled, "遇 401 时必须自动触发 /api/auth/refreshtokens 无感续期");
+            Assert(!presignedLeakedAuthHeader, "向对象存储直传 URL 请求时绝不可携带账号 Authorization 头");
+            Assert(!Encoding.Latin1.GetString(latestEncBytes!).Contains("CLOUD_SAVE_REV1_PAYLOAD", StringComparison.Ordinal),
+                "上传至云端的密文绝不可包含明文存档数据");
+
+            // 4C. 模拟另一台手机设备上传 rev2 -> 本地静默探测应发现新档 -> 本地再次无 force 上传应识别 409 冲突
+            prevRev = serverRev;
+            prevEncBytes = latestEncBytes;
+            prevEncSha = latestEncSha;
+            prevDeviceLabel = latestDeviceLabel;
+            serverRev = 2;
+            latestEncBytes = rev2EncFromPhone;
+            latestEncSha = rev2EncSha;
+            latestDeviceLabel = "Android · Phone";
+            latestPlatform = "android";
+
+            CloudSaveNewerCheckResult newerProbe = await cloudSvc.CheckHasNewerCloudSaveAsync();
+            Assert(newerProbe.HasNewerFromOtherDevice && newerProbe.Latest?.Revision == 2,
+                "另一台设备上传 rev2 后，静默探测必须返回 HasNewerFromOtherDevice=true");
+
+            string rev3Zip = Path.Combine(caseRoot, "rev3.bazaarsave.zip");
+            File.WriteAllBytes(rev3Zip, rev3Plain);
+            CloudSaveUploadResult conflictRes = await cloudSvc.UploadCloudSaveAsync(rev3Zip, forceOverwrite: false);
+            Assert(!conflictRes.Ok && conflictRes.IsConflict && conflictRes.Latest?.Revision == 2,
+                $"陈旧基线上传必须正确识别跨设备冲突，实际：Ok={conflictRes.Ok}, IsConflict={conflictRes.IsConflict}");
+            Assert(!conflictRes.Message.Contains("409", StringComparison.Ordinal) &&
+                   !conflictRes.Message.Contains("CAS", StringComparison.OrdinalIgnoreCase),
+                $"面向玩家的冲突提示绝不可包含工程术语：{conflictRes.Message}");
+
+            // 4D. 强制覆盖上传为 rev3（此时 rev2 自动落入 previous 槽）
+            CloudSaveUploadResult up3 = await cloudSvc.UploadCloudSaveAsync(rev3Zip, expectedBaseRevision: 2, forceOverwrite: true);
+            Assert(up3.Ok && up3.Revision == 3, $"确认覆盖上传 rev3 应成功：{up3.Message}");
+
+            // 4E. 分别下载 latest (rev3) 与 previous (rev2) 并逐字节解密还原
+            string outLatest = Path.Combine(caseRoot, "dl_latest.zip");
+            string outPrev = Path.Combine(caseRoot, "dl_previous.zip");
+            CloudSaveDownloadResult dlLatest = await cloudSvc.DownloadCloudSaveAsync("latest", outLatest);
+            CloudSaveDownloadResult dlPrev = await cloudSvc.DownloadCloudSaveAsync("previous", outPrev);
+            Assert(dlLatest.Ok && File.ReadAllBytes(outLatest).SequenceEqual(rev3Plain),
+                $"下载解密 latest (rev3) 必须与原文逐字节一致：{dlLatest.Message}");
+            Assert(dlPrev.Ok && File.ReadAllBytes(outPrev).SequenceEqual(rev2PlainFromPhone),
+                $"下载解密 previous (rev2) 必须与手机端上传原文逐字节一致：{dlPrev.Message}");
+            Assert(!presignedLeakedAuthHeader, "向对象存储下载 URL 请求时绝不可携带账号 Authorization 头");
+
+            // 4F. 错密码会话尝试解密必须被拒绝并返回清晰人话提示
+            using var wrongSvc = new CloudSaveSyncService(sessionFilePath: wrongPwdSessionPath, deviceLabel: "PC · WrongPwd");
+            wrongSvc.SaveSession(new CloudSaveSession
+            {
+                CloudServerBase = baseUrl,
+                Username = testUser,
+                AccessToken = validAccessToken,
+                RefreshToken = validRefreshToken,
+                CloudSaveSecret = CloudSaveSyncService.BuildCloudSaveSecret(testUser, "WrongPassword999"),
+                LastSyncedRevision = 0,
+                DeviceId = "dev-wrong",
+                DeviceLabel = "PC · WrongPwd"
+            });
+            CloudSaveDownloadResult badDl = await wrongSvc.DownloadCloudSaveAsync("latest", Path.Combine(caseRoot, "bad_out.zip"));
+            Assert(!badDl.Ok && badDl.DecryptionFailed && badDl.Message.Contains("密码与云端存档加密时不一致", StringComparison.Ordinal),
+                $"错密码下载解密必须被本地拦截并返回人话提示，实际：{badDl.Message}");
         });
     }
 

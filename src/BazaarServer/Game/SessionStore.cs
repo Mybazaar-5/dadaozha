@@ -190,6 +190,13 @@ public sealed class Session
     /// <summary>串行化同一会话的命令处理，避免事件顺序错乱。</summary>
     public readonly SemaphoreSlim Gate = new(1, 1);
 
+    /// <summary>当 DELETE /sessions 遭遇在途慢命令短超时未能即时抢锁时置位，交由持锁命令收尾时原地落盘并安全摘除，杜绝 60s 堵死与双活脑裂。</summary>
+    private int _detachRequested;
+
+    public bool IsDetachRequested => Volatile.Read(ref _detachRequested) != 0;
+
+    public void MarkDetachRequested() => Interlocked.Exchange(ref _detachRequested, 1);
+
     /// <summary>有界命令日志（上限 64 条环形缓冲），用于回放与差分测试。</summary>
     public BoundedCommandLog CommandLog { get; } = new(MaxCommandLogEntries);
 

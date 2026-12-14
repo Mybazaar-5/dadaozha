@@ -642,18 +642,30 @@ public sealed class AdvisorService
 
         int deltaSamples = requestedTarget - currentSamples;
         var simBoard = targetEntry.SnapshotBoard ?? snap.PlayerBoard;
-        var coreMonster = snap.Repo.MonstersById.TryGetValue(targetEntry.MonsterId, out var mt) ? mt : null;
-        if (coreMonster == null)
+        PlayerState? monsterState = targetEntry.SnapshotOpponentBoard?.CloneForCombat();
+        if (monsterState == null)
         {
-            return (404, new AdvisorMonsterMoreResponse
+            var encTpl = snap.Repo.GetCard(targetEntry.TemplateId);
+            if (PlayerStateFactory.IsDayStartPlayerMirrorEncounter(encTpl))
             {
-                Ok = false,
-                Code = "MONSTER_TEMPLATE_MISSING",
-                Error = "未在当前词库中找到该野怪模板。",
-            });
+                monsterState = PlayerStateFactory.BuildDayStartMirrorBossPlayer(
+                    encTpl!, snap.DayStartMirrorSnapshotClone, simBoard, snap.Repo);
+            }
+            else
+            {
+                var coreMonster = snap.Repo.MonstersById.TryGetValue(targetEntry.MonsterId, out var mt) ? mt : null;
+                if (coreMonster == null)
+                {
+                    return (404, new AdvisorMonsterMoreResponse
+                    {
+                        Ok = false,
+                        Code = "MONSTER_TEMPLATE_MISSING",
+                        Error = "未在当前词库中找到该野怪模板。",
+                    });
+                }
+                monsterState = BuildCleanMonsterPlayerState(snap.Repo, coreMonster);
+            }
         }
-
-        var monsterState = BuildCleanMonsterPlayerState(snap.Repo, coreMonster);
         var input = MonsterChoiceInput.FromPlayerState(
             targetEntry.MonsterId,
             targetEntry.Name,
@@ -662,7 +674,7 @@ public sealed class AdvisorService
 
         var merged = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
         {
-            int skillCount = CountBoardSkills(simBoard);
+            int skillCount = CountBoardSkills(simBoard) + CountBoardSkills(monsterState);
             var opts = new MonsterAnalysisOptions
             {
                 SampleCount = deltaSamples,
@@ -946,6 +958,7 @@ public sealed class AdvisorService
         public required bool HasPvpEncounterInSelection { get; init; }
         public required SnapshotPedestalInfo? ActivePedestal { get; init; }
         public required CardInstance? ActiveEncounterCoreClone { get; init; }
+        public PlayerState? DayStartMirrorSnapshotClone { get; init; }
     }
 
     private sealed record SnapshotNonPreviewableEntry(
@@ -974,6 +987,9 @@ public sealed class AdvisorService
         public required string TemplateId { get; init; }
         public required string MonsterId { get; init; }
         public required string Name { get; init; }
+        public bool IsDayStartPlayerMirror { get; init; }
+        public CoreCardTemplate? EncounterTemplate { get; init; }
+        public string? DynamicOpponentFingerprint { get; init; }
     }
 
     private sealed class SnapshotPedestalInfo
@@ -992,6 +1008,7 @@ public sealed class AdvisorService
         public required string Name { get; init; }
         public required MonsterMatchupResult Result { get; set; }
         public PlayerState? SnapshotBoard { get; init; }
+        public PlayerState? SnapshotOpponentBoard { get; init; }
     }
 
     private sealed class AccountMonsterMemory
@@ -1126,18 +1143,40 @@ public sealed class AdvisorService
                         continue;
                     }
 
-                    // 识别 PvE 野怪选项
+                    // 识别 PvE 野怪选项（优先识别 DayStartPlayerMirror 动态镜像 Boss，与 RunEngine 同源构造，不再误读 3600 血兜底怪）
                     if (selEntry.Type == ECardType.CombatEncounter &&
-                        TryResolvePlayableMonster(selTplId, coreTpl, repo, out string monsterId, out CoreMonsterTemplate? coreMonster))
+                        PlayerStateFactory.IsDayStartPlayerMirrorEncounter(coreTpl))
                     {
+                        string monsterId = !string.IsNullOrWhiteSpace(coreTpl?.CombatantType?.MonsterTemplateId)
+                            ? coreTpl!.CombatantType!.MonsterTemplateId!
+                            : $"mirror:{selTplId}";
                         string monsterName = !string.IsNullOrWhiteSpace(nameZh)
                             ? nameZh
-                            : (coreMonster?.InternalName ?? monsterId);
+                            : (coreTpl?.Localization?.Title?.Text ?? "镜中之我");
                         activeMonsters.Add(new SnapshotMonsterChoice
                         {
                             EncounterInstanceId = selEntry.InstanceId,
                             TemplateId = selTplId,
                             MonsterId = monsterId,
+                            Name = monsterName,
+                            IsDayStartPlayerMirror = true,
+                            EncounterTemplate = coreTpl,
+                        });
+                        TrackNonPreviewable(selEntry, selTplId, monsterName);
+                        continue;
+                    }
+
+                    if (selEntry.Type == ECardType.CombatEncounter &&
+                        TryResolvePlayableMonster(selTplId, coreTpl, repo, out string monsterIdStatic, out CoreMonsterTemplate? coreMonster))
+                    {
+                        string monsterName = !string.IsNullOrWhiteSpace(nameZh)
+                            ? nameZh
+                            : (coreMonster?.InternalName ?? monsterIdStatic);
+                        activeMonsters.Add(new SnapshotMonsterChoice
+                        {
+                            EncounterInstanceId = selEntry.InstanceId,
+                            TemplateId = selTplId,
+                            MonsterId = monsterIdStatic,
                             Name = monsterName,
                         });
                         TrackNonPreviewable(selEntry, selTplId, monsterName);
@@ -1215,6 +1254,37 @@ public sealed class AdvisorService
                 candidates,
                 activeMonsters);
 
+            PlayerState? mirrorSnapClone = run.DayStartMirrorSnapshot != null
+                ? PlayerStateFactory.ClonePlayerStateForMirrorSnapshot(
+                    run.DayStartMirrorSnapshot,
+                    playerId: "mirror_boss",
+                    displayName: "镜中之我",
+                    hpMultiplier: 1.0,
+                    cardIdPrefix: "adv_mir_")
+                : null;
+
+            for (int i = 0; i < activeMonsters.Count; i++)
+            {
+                if (activeMonsters[i].IsDayStartPlayerMirror && activeMonsters[i].EncounterTemplate != null)
+                {
+                    var previewOpp = PlayerStateFactory.BuildDayStartMirrorBossPlayer(
+                        activeMonsters[i].EncounterTemplate!,
+                        mirrorSnapClone,
+                        playerBoard,
+                        repo);
+                    activeMonsters[i] = new SnapshotMonsterChoice
+                    {
+                        EncounterInstanceId = activeMonsters[i].EncounterInstanceId,
+                        TemplateId = activeMonsters[i].TemplateId,
+                        MonsterId = activeMonsters[i].MonsterId,
+                        Name = activeMonsters[i].Name,
+                        IsDayStartPlayerMirror = true,
+                        EncounterTemplate = activeMonsters[i].EncounterTemplate,
+                        DynamicOpponentFingerprint = ComputeDynamicOpponentFingerprint(previewOpp),
+                    };
+                }
+            }
+
             return new AdvisorRunSnapshot
             {
                 RunId = run.RunId,
@@ -1243,6 +1313,7 @@ public sealed class AdvisorService
                 HasPvpEncounterInSelection = hasPvpInSelection,
                 ActivePedestal = activePedestal,
                 ActiveEncounterCoreClone = activeEncClone,
+                DayStartMirrorSnapshotClone = mirrorSnapClone,
             };
         }
         finally
@@ -1456,6 +1527,7 @@ public sealed class AdvisorService
             // 命中跨账号/重复查询 LRU 缓存，零模拟秒返
             string batchCacheKey = $"{snap.BoardFingerprint}|m={selectionKey}";
             List<MonsterMatchupResult> matchupResults;
+            List<PlayerState?>? builtOpponents = null;
             if (_monsterBatchCache.TryGet(batchCacheKey, out var cachedBatch) &&
                 cachedBatch != null &&
                 cachedBatch.Count == snap.ActiveMonsterChoices.Count)
@@ -1465,13 +1537,17 @@ public sealed class AdvisorService
             else
             {
                 var inputs = new List<MonsterChoiceInput>(snap.ActiveMonsterChoices.Count);
+                builtOpponents = new List<PlayerState?>(snap.ActiveMonsterChoices.Count);
+                int maxOppSkills = 0;
                 for (int i = 0; i < snap.ActiveMonsterChoices.Count; i++)
                 {
                     var mc = snap.ActiveMonsterChoices[i];
-                    if (snap.Repo.MonstersById.TryGetValue(mc.MonsterId, out var coreMonster))
+                    var monsterState = BuildAdvisorMonsterPlayerState(snap, mc);
+                    if (monsterState != null)
                     {
-                        var monsterState = BuildCleanMonsterPlayerState(snap.Repo, coreMonster);
+                        maxOppSkills = Math.Max(maxOppSkills, CountBoardSkills(monsterState));
                         inputs.Add(MonsterChoiceInput.FromPlayerState(mc.MonsterId, mc.Name, monsterState));
+                        builtOpponents.Add(mc.IsDayStartPlayerMirror ? monsterState.CloneForCombat() : null);
                     }
                 }
 
@@ -1480,7 +1556,8 @@ public sealed class AdvisorService
 
                 var analysis = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
                 {
-                    int skillCount = CountBoardSkills(snap.PlayerBoard);
+                    // 按双边总技能数门控采样量与并发度（40v40 镜像为 80 技能，避免在手机内嵌服务端跑满 CPU）
+                    int skillCount = CountBoardSkills(snap.PlayerBoard) + maxOppSkills;
                     var opts = new MonsterAnalysisOptions
                     {
                         SampleCount = ResolveAdaptiveMonsterSamples(skillCount),
@@ -1504,6 +1581,9 @@ public sealed class AdvisorService
             for (int i = 0; i < matchupResults.Count && i < snap.ActiveMonsterChoices.Count; i++)
             {
                 var mc = snap.ActiveMonsterChoices[i];
+                PlayerState? cachedOppBoard = (builtOpponents != null && i < builtOpponents.Count)
+                    ? builtOpponents[i]
+                    : (mc.IsDayStartPlayerMirror ? BuildAdvisorMonsterPlayerState(snap, mc) : null);
                 memEntries.Add(new CachedMonsterEntry
                 {
                     EncounterInstanceId = mc.EncounterInstanceId,
@@ -1512,6 +1592,7 @@ public sealed class AdvisorService
                     Name = mc.Name,
                     Result = matchupResults[i],
                     SnapshotBoard = boardCloneForExpand,
+                    SnapshotOpponentBoard = cachedOppBoard,
                 });
             }
 
@@ -1578,17 +1659,34 @@ public sealed class AdvisorService
             !string.Equals(snap.CurrentEncounterId, ShopEngine.Hour6PvpCardId, StringComparison.OrdinalIgnoreCase))
         {
             var encTpl = snap.Repo.GetCard(snap.CurrentEncounterId);
-            if (encTpl != null &&
+            bool isMirrorBoss = PlayerStateFactory.IsDayStartPlayerMirrorEncounter(encTpl);
+            string? resolvedMonsterId = null;
+            PlayerState? monsterState = null;
+
+            if (encTpl != null && isMirrorBoss)
+            {
+                resolvedMonsterId = !string.IsNullOrWhiteSpace(encTpl.CombatantType?.MonsterTemplateId)
+                    ? encTpl.CombatantType!.MonsterTemplateId!
+                    : $"mirror:{snap.CurrentEncounterId}";
+                monsterState = PlayerStateFactory.BuildDayStartMirrorBossPlayer(
+                    encTpl, snap.DayStartMirrorSnapshotClone, snap.PlayerBoard, snap.Repo);
+            }
+            else if (encTpl != null &&
                 TryResolvePlayableMonster(snap.CurrentEncounterId, encTpl, snap.Repo, out string monsterId, out var coreMonster) &&
                 coreMonster != null)
             {
+                resolvedMonsterId = monsterId;
+                monsterState = BuildCleanMonsterPlayerState(snap.Repo, coreMonster);
+            }
+
+            if (encTpl != null && !string.IsNullOrWhiteSpace(resolvedMonsterId) && monsterState != null)
+            {
                 string mName = GhostBoardValidator.ResolveCardNameZh(encTpl, snap.Repo);
-                var monsterState = BuildCleanMonsterPlayerState(snap.Repo, coreMonster);
-                var input = MonsterChoiceInput.FromPlayerState(monsterId, mName, monsterState);
+                var input = MonsterChoiceInput.FromPlayerState(resolvedMonsterId, mName, monsterState);
 
                 var analysis = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
                 {
-                    int skillCount = CountBoardSkills(snap.PlayerBoard);
+                    int skillCount = CountBoardSkills(snap.PlayerBoard) + CountBoardSkills(monsterState);
                     var opts = new MonsterAnalysisOptions
                     {
                         SampleCount = ResolveAdaptiveMonsterSamples(skillCount),
@@ -1609,10 +1707,11 @@ public sealed class AdvisorService
                     {
                         EncounterInstanceId = "combat:" + snap.CurrentEncounterId,
                         TemplateId = snap.CurrentEncounterId,
-                        MonsterId = monsterId,
+                        MonsterId = resolvedMonsterId,
                         Name = mName,
                         Result = analysis.Choices[0],
                         SnapshotBoard = snap.PlayerBoard.CloneForCombat(),
+                        SnapshotOpponentBoard = isMirrorBoss ? monsterState.CloneForCombat() : null,
                     };
 
                     _monsterMemoryByAccount[normAcc] = new AccountMonsterMemory
@@ -3731,6 +3830,47 @@ public sealed class AdvisorService
         return null;
     }
 
+    private static PlayerState? BuildAdvisorMonsterPlayerState(AdvisorRunSnapshot snap, SnapshotMonsterChoice choice)
+    {
+        if (choice.IsDayStartPlayerMirror && choice.EncounterTemplate != null)
+        {
+            return PlayerStateFactory.BuildDayStartMirrorBossPlayer(
+                choice.EncounterTemplate,
+                snap.DayStartMirrorSnapshotClone,
+                snap.PlayerBoard,
+                snap.Repo);
+        }
+
+        if (snap.Repo.MonstersById.TryGetValue(choice.MonsterId, out var coreMonster))
+        {
+            return BuildCleanMonsterPlayerState(snap.Repo, coreMonster);
+        }
+
+        return null;
+    }
+
+    private static string ComputeDynamicOpponentFingerprint(PlayerState opp)
+    {
+        var sb = new StringBuilder(160);
+        sb.Append(opp.HealthMax).Append('|').Append(opp.Hero).Append('|');
+        for (int i = 0; i < opp.Hand.Cards.Count; i++)
+        {
+            var c = opp.Hand.Cards[i];
+            sb.Append(c.Template.Id).Append('@').Append((int)c.Tier).Append(':').Append(c.StartSlot);
+            var enchs = c.GetAllEnchantments();
+            if (enchs.Count > 0) sb.Append('#').Append(string.Join('+', enchs));
+            sb.Append(',');
+        }
+        sb.Append('|');
+        for (int i = 0; i < opp.Skills.Count; i++)
+        {
+            var s = opp.Skills[i];
+            sb.Append(s.Template.Id).Append('@').Append((int)s.Tier).Append(',');
+        }
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+        return Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
+    }
+
     private static string BuildMonsterSelectionKey(List<SnapshotMonsterChoice> choices)
     {
         var sb = new StringBuilder(96);
@@ -3738,6 +3878,10 @@ public sealed class AdvisorService
         {
             if (i > 0) sb.Append(',');
             sb.Append(choices[i].EncounterInstanceId).Append(':').Append(choices[i].MonsterId);
+            if (!string.IsNullOrEmpty(choices[i].DynamicOpponentFingerprint))
+            {
+                sb.Append('#').Append(choices[i].DynamicOpponentFingerprint);
+            }
         }
         return sb.ToString();
     }

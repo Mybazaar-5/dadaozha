@@ -567,6 +567,207 @@ public sealed class Wave3SaveAndUpdateTests : IDisposable
         return BuildZip(files);
     }
 
+    [Fact]
+    public async Task LargeOver10Mb_PcOfflineBackup_WithMultiAccountAndRank_ImportsCleanlyViaHttpAndAndroidOfflineReplace()
+    {
+        string pcStateDir = Path.Combine(_tempRoot, "pc_large_state");
+        string dstHttpDir = Path.Combine(_tempRoot, "android_http_state");
+        string dstAndroidOfflineDir = Path.Combine(_tempRoot, "android_offline_state");
+        Directory.CreateDirectory(pcStateDir);
+        Directory.CreateDirectory(dstHttpDir);
+        Directory.CreateDirectory(dstAndroidOfflineDir);
+
+        string srcDbPath = Path.Combine(pcStateDir, "bazaar.db");
+        using (var srcDb = new Persistence(srcDbPath))
+        using (var srcAccs = new AccountStore(srcDb))
+        {
+            // 多账号共存场景：旧号在先、目标排位主号在后，验证导入精准匹配 manifest.playerName（而非抓错账号）
+            var decoy = srcAccs.GetOrCreateByName("OldTrialAccount");
+            decoy.RunsCompleted = 1;
+            decoy.Gems = 100;
+            srcAccs.SaveAccount(decoy);
+
+            var mainAcc = srcAccs.GetOrCreateByName("草泥马");
+            mainAcc.RunsCompleted = 42;
+            mainAcc.Victories = 31;
+            mainAcc.Defeats = 11;
+            mainAcc.BestDay = 15;
+            mainAcc.Gems = 98765;
+            mainAcc.LocalRankTier = 3;      // Diamond
+            mainAcc.LocalRankDivision = 2;  // II
+            mainAcc.LocalRankPoints = 3;    // 3 Stars
+            mainAcc.LocalRankRating = 2150;
+            mainAcc.LocalRankDisplayEnabled = true;
+            mainAcc.OpenedCardSkinIds.Add("skin_vanessa_rank_master");
+            srcAccs.SaveAccount(mainAcc);
+            srcAccs.FlushPendingAccountSaves();
+            srcDb.SaveAccountCustomRules(mainAcc.AccountId, """{"startingGold":188}""");
+
+            // 向数据库写入不可压缩随机回放 BLOB，使压缩后的 .bazaarsave.zip 真实超过 10 MB（复现 9.78 MB 群友实况）
+            var rng = new Random(20261214);
+            byte[] noiseBlob = new byte[1024 * 1024];
+            using (var rawConn = new SqliteConnection($"Data Source={srcDbPath}"))
+            {
+                rawConn.Open();
+                using var tx = rawConn.BeginTransaction();
+                using (var createCmd = rawConn.CreateCommand())
+                {
+                    createCmd.Transaction = tx;
+                    createCmd.CommandText = "CREATE TABLE IF NOT EXISTS _test_large_blobs (id INTEGER PRIMARY KEY, payload BLOB);";
+                    createCmd.ExecuteNonQuery();
+                }
+
+                for (int i = 0; i < 11; i++)
+                {
+                    rng.NextBytes(noiseBlob);
+                    using var ins = rawConn.CreateCommand();
+                    ins.Transaction = tx;
+                    ins.CommandText = "INSERT INTO _test_large_blobs (payload) VALUES ($p);";
+                    ins.Parameters.AddWithValue("$p", noiseBlob);
+                    ins.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
+        }
+        SqliteConnection.ClearAllPools();
+
+        // 按 PC BazaarHub 离线导出格式打包（manifest 同时含 playerName / accountUsername，不含 bazaar.db-shm）
+        string exportedZipPath = Path.Combine(_tempRoot, "pc_large_11mb.bazaarsave.zip");
+        string dbSha;
+        long dbLen;
+        using (var fs = File.OpenRead(srcDbPath))
+        {
+            dbLen = fs.Length;
+            dbSha = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        byte[] manifestBytes = Encoding.UTF8.GetBytes($$"""
+            {
+              "format": "bazaar-save-backup",
+              "schemaVersion": 1,
+              "source": "pc-hub-offline",
+              "sourcePlatform": "pc-hub-offline",
+              "playerName": "草泥马",
+              "hasStandaloneDb": true,
+              "files": [
+                { "path": "standalone/bazaar.db", "sizeBytes": {{dbLen}}, "sha256": "{{dbSha}}" }
+              ]
+            }
+            """);
+        using (var zipFs = File.Create(exportedZipPath))
+        using (var arch = new ZipArchive(zipFs, ZipArchiveMode.Create))
+        {
+            var me = arch.CreateEntry("manifest.json", CompressionLevel.Optimal);
+            using (var s = me.Open()) s.Write(manifestBytes, 0, manifestBytes.Length);
+
+            var de = arch.CreateEntry("standalone/bazaar.db", CompressionLevel.Optimal);
+            using (var s = de.Open())
+            using (var src = File.OpenRead(srcDbPath))
+                src.CopyTo(s);
+        }
+
+        long zipBytesLen = new FileInfo(exportedZipPath).Length;
+        Assert.True(zipBytesLen > 10L * 1024 * 1024, $"测试压缩包应真实超过 10 MB，实际 {zipBytesLen / (1024.0 * 1024.0):F2} MB");
+
+        // 通道 A：走真实 HTTP Kestrel POST /api/account/save-backup/import 流式导入到手机目标账号
+        SaveBackupEndpoints.ClearRateBucketsForTesting();
+        using (var dstDb = new Persistence(Path.Combine(dstHttpDir, "bazaar.db")))
+        using (var dstAccs = new AccountStore(dstDb))
+        {
+            var dstRules = new PlayerRuleStore(dstDb, modHost: null);
+            var sessions = new SessionStore();
+            var plannerSessions = new PlannerSessionStore();
+            var phoneAcc = dstAccs.GetOrCreateByName("安卓端_草泥马");
+
+            var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Services.AddSingleton(dstDb);
+            builder.Services.AddSingleton(dstAccs);
+            builder.Services.AddSingleton(dstRules);
+            builder.Services.AddSingleton(sessions);
+            builder.Services.AddSingleton(plannerSessions);
+
+            await using var app = builder.Build();
+            SaveBackupEndpoints.Map(app);
+            await app.StartAsync();
+
+            try
+            {
+                string baseUrl = app.Urls.First();
+                using var http = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromMinutes(2) };
+                using var fileStream = File.OpenRead(exportedZipPath);
+                using var req = new HttpRequestMessage(HttpMethod.Post, "/api/account/save-backup/import")
+                {
+                    Content = new StreamContent(fileStream, 65536),
+                };
+                req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/zip");
+                req.Headers.Add("X-Bazaar-Username-Utf8", Uri.EscapeDataString("安卓端_草泥马"));
+                req.Headers.Add("X-Username-B64", Convert.ToBase64String(Encoding.UTF8.GetBytes("安卓端_草泥马")));
+
+                var resp = await http.SendAsync(req);
+                string body = await resp.Content.ReadAsStringAsync();
+                Assert.True(resp.IsSuccessStatusCode, $">10 MB PC 存档 HTTP 流式导入必须成功，实际 {(int)resp.StatusCode}: {body}");
+
+                var restored = dstAccs.GetOrCreateByName("安卓端_草泥马");
+                Assert.Equal(42, restored.RunsCompleted);
+                Assert.Equal(31, restored.Victories);
+                Assert.Equal(15u, restored.BestDay);
+                Assert.Equal(98765, restored.Gems);
+                Assert.Equal(3, restored.LocalRankTier);
+                Assert.Equal(2, restored.LocalRankDivision);
+                Assert.Equal(3, restored.LocalRankPoints);
+                Assert.Equal(2150, restored.LocalRankRating);
+                Assert.True(restored.LocalRankDisplayEnabled);
+                Assert.Contains("skin_vanessa_rank_master", restored.OpenedCardSkinIds);
+                Assert.Contains("188", dstDb.LoadAccountCustomRules(phoneAcc.AccountId));
+            }
+            finally
+            {
+                await app.StopAsync();
+            }
+        }
+
+        // 通道 B：模拟安卓启动大厅离线替换 files/state/bazaar.db + 删除旧 -shm + SQL 探测并切到原账号读取排位
+        string androidDbTarget = Path.Combine(dstAndroidOfflineDir, "bazaar.db");
+        File.WriteAllText(Path.Combine(dstAndroidOfflineDir, "bazaar.db-shm"), "STALE_SHM");
+        using (var arch = ZipFile.OpenRead(exportedZipPath))
+        {
+            Assert.Null(arch.GetEntry("standalone/bazaar.db-shm"));
+            arch.GetEntry("standalone/bazaar.db")!.ExtractToFile(androidDbTarget, overwrite: true);
+        }
+        File.Delete(Path.Combine(dstAndroidOfflineDir, "bazaar.db-shm"));
+
+        using (var androidDb = new Persistence(androidDbTarget))
+        using (var androidAccs = new AccountStore(androidDb))
+        {
+            string detectedUser;
+            using (var rawConn = new SqliteConnection($"Data Source={androidDbTarget};Mode=ReadOnly"))
+            {
+                rawConn.Open();
+                using var cmd = rawConn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT username FROM accounts
+                    ORDER BY CASE WHEN LOWER(username) = LOWER($pref) AND $pref != '' THEN 0
+                                  WHEN LOWER(username) != 'guest' THEN 1 ELSE 2 END ASC,
+                             last_seen DESC
+                    LIMIT 1;
+                    """;
+                cmd.Parameters.AddWithValue("$pref", "草泥马");
+                detectedUser = cmd.ExecuteScalar() as string ?? "";
+            }
+            Assert.Equal("草泥马", detectedUser);
+
+            var acc = androidAccs.GetOrCreateByName(detectedUser);
+            Assert.Equal(3, acc.LocalRankTier);
+            Assert.Equal(2, acc.LocalRankDivision);
+            Assert.Equal(3, acc.LocalRankPoints);
+            Assert.Equal(2150, acc.LocalRankRating);
+            Assert.Equal(42, acc.RunsCompleted);
+            Assert.Equal(98765, acc.Gems);
+        }
+        SqliteConnection.ClearAllPools();
+    }
+
     private static string LocateRepoRoot()
     {
         string? cur = AppContext.BaseDirectory;

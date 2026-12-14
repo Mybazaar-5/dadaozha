@@ -4947,7 +4947,7 @@ public sealed class RunEngine
         else
         {
             var coreEncTpl = encTpl != null ? _repo.GetCard(encTpl.Id) : null;
-            if (string.Equals(coreEncTpl?.ModBossType, "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase))
+            if (PlayerStateFactory.IsDayStartPlayerMirrorEncounter(coreEncTpl))
             {
                 monster = null;
                 p2Core = BuildDayStartMirrorBossPlayer(coreEncTpl!, p1Core, combatSeed);
@@ -11413,23 +11413,12 @@ public sealed class RunEngine
     public void FreezeDayStartMirrorSnapshot(int day)
     {
         var snap = BuildCorePlayerFromRun();
-        var frozen = PlayerStateFactory.CreateForMonster(
+        var frozen = PlayerStateFactory.ClonePlayerStateForMirrorSnapshot(
+            snap,
             playerId: "mirror_boss",
             displayName: "镜中之我",
-            hero: snap.Hero,
-            initialHealthMax: Math.Max(1, snap.HealthMax),
-            initialPrestige: snap.Prestige,
-            initialGold: snap.Gold,
-            unlockedHandSlots: 10,
-            initialIncome: snap.Income,
-            level: snap.Level,
-            maxEnchantmentSlots: snap.MaxEnchantmentSlots,
-            cards: snap.Hand.Cards,
-            skills: snap.Skills);
-        foreach (var item in snap.Hand.Cards)
-            frozen.Hand.TryAddAuto(item.CloneNonCombatState($"mir_itm_{item.InstanceId}"));
-        foreach (var sk in snap.Skills)
-            frozen.Skills.Add(sk.CloneNonCombatState($"mir_sk_{sk.InstanceId}"));
+            hpMultiplier: 1.0,
+            cardIdPrefix: "mir_");
 
         if (frozen.Hand.Cards.Count < 2)
         {
@@ -11440,94 +11429,34 @@ public sealed class RunEngine
             if (t1Ghost != null)
             {
                 var fallbackState = PvpGhostPool.ToPlayerState(t1Ghost, _repo);
-                var clonedFb = PlayerStateFactory.CreateForMonster(
+                frozen = PlayerStateFactory.ClonePlayerStateForMirrorSnapshot(
+                    fallbackState,
                     playerId: "mirror_boss",
                     displayName: "镜中之我",
-                    hero: fallbackState.Hero,
-                    initialHealthMax: Math.Max(1, fallbackState.HealthMax),
-                    initialPrestige: fallbackState.Prestige,
-                    initialGold: fallbackState.Gold,
-                    unlockedHandSlots: 10,
-                    initialIncome: fallbackState.Income,
-                    level: fallbackState.Level,
-                    maxEnchantmentSlots: fallbackState.MaxEnchantmentSlots,
-                    cards: fallbackState.Hand.Cards,
-                    skills: fallbackState.Skills);
-                int fbIt = 0;
-                foreach (var it in fallbackState.Hand.Cards)
-                    clonedFb.Hand.TryAddAuto(it.CloneNonCombatState($"mir_fb_itm_{fbIt++}"));
-                int fbSk = 0;
-                foreach (var sk in fallbackState.Skills)
-                    clonedFb.Skills.Add(sk.CloneNonCombatState($"mir_fb_sk_{fbSk++}"));
-                frozen = clonedFb;
+                    hpMultiplier: 1.0,
+                    cardIdPrefix: "mir_fb_");
             }
         }
 
-        frozen.PrepareForCombat();
         _run.DayStartMirrorSnapshot = frozen;
         _run.DayStartMirrorSnapshotDay = day;
     }
 
     private PlayerState BuildDayStartMirrorBossPlayer(CardTemplate encTpl, PlayerState currentPlayer, int combatSeed)
     {
-        PlayerState source;
-        if (_run.DayStartMirrorSnapshot != null && _run.DayStartMirrorSnapshot.Hand.Cards.Count >= 2)
-        {
-            source = _run.DayStartMirrorSnapshot;
-        }
-        else if (currentPlayer.Hand.Cards.Count >= 2)
-        {
-            source = currentPlayer;
-        }
-        else
-        {
-            var rng = new Random(combatSeed ^ 0x4D1770);
-            var t1Ghost = _ghosts.PickTieredOpponentForDay((int)_run.Day, maxTier: 1, rng, _repo, minTier: 1)
-                ?? _ghosts.PickTieredOpponentForDay((int)_run.Day, maxTier: 1, rng, _repo)
-                ?? _ghosts.PickOpponent((int)_run.Day, (int)_run.Victories, (int)_run.Defeats, rng, _repo);
-            source = t1Ghost != null ? PvpGhostPool.ToPlayerState(t1Ghost, _repo) : BuildFallbackMonsterPlayer();
-        }
-
-        double hpMult = encTpl.ModBossHpMultiplier is > 0.1 ? encTpl.ModBossHpMultiplier.Value : 1.25;
-        int scaledHp = Math.Max(1, (int)Math.Round(source.HealthMax * hpMult));
-
-        var boss = PlayerStateFactory.CreateForMonster(
-            playerId: "mirror_boss",
-            displayName: encTpl.Localization?.Title?.Text ?? "镜中之我",
-            hero: source.Hero,
-            initialHealthMax: scaledHp,
-            initialPrestige: source.Prestige,
-            initialGold: source.Gold,
-            unlockedHandSlots: 10,
-            initialIncome: source.Income,
-            level: source.Level,
-            maxEnchantmentSlots: source.MaxEnchantmentSlots,
-            cards: source.Hand.Cards,
-            skills: source.Skills);
-        int itIdx = 0;
-        foreach (var item in source.Hand.Cards)
-            boss.Hand.TryAddAuto(item.CloneNonCombatState($"mir_boss_itm_{itIdx++}"));
-        int skIdx = 0;
-        foreach (var sk in source.Skills)
-            boss.Skills.Add(sk.CloneNonCombatState($"mir_boss_sk_{skIdx++}"));
-
-        if (encTpl.ModBossBonusSkillIds is { Count: > 0 })
-        {
-            var existing = new HashSet<string>(boss.Skills.Select(s => s.Template.Id), StringComparer.OrdinalIgnoreCase);
-            foreach (var bonusSkId in encTpl.ModBossBonusSkillIds)
+        return PlayerStateFactory.BuildDayStartMirrorBossPlayer(
+            encTpl: encTpl,
+            frozenDayStartSnapshot: _run.DayStartMirrorSnapshot,
+            currentPlayer: currentPlayer,
+            repo: _repo,
+            t1FallbackBuilder: () =>
             {
-                if (string.IsNullOrWhiteSpace(bonusSkId) || !existing.Add(bonusSkId.Trim())) continue;
-                var skTpl = _repo.GetCard(bonusSkId.Trim());
-                if (skTpl == null) continue;
-                var tier = SpawnQueryEngine.ClampToSupportedTier(skTpl, CardTier.Legendary);
-                string instId = $"mir_boss_bonus_sk_{skIdx++}";
-                boss.Skills.Add(new CardInstance(skTpl, tier, null, instId));
-                _run.ActiveCombatOpponentCustomCardIds[instId] = skTpl.Id;
-            }
-        }
-
-        boss.PrepareForCombat();
-        return boss;
+                var rng = new Random(combatSeed ^ 0x4D1770);
+                var t1Ghost = _ghosts.PickTieredOpponentForDay((int)_run.Day, maxTier: 1, rng, _repo, minTier: 1)
+                    ?? _ghosts.PickTieredOpponentForDay((int)_run.Day, maxTier: 1, rng, _repo)
+                    ?? _ghosts.PickOpponent((int)_run.Day, (int)_run.Victories, (int)_run.Defeats, rng, _repo);
+                return t1Ghost != null ? PvpGhostPool.ToPlayerState(t1Ghost, _repo) : BuildFallbackMonsterPlayer();
+            });
     }
 
     private void ApplyBossRushWaveReinforcements(PlayerState bossPlayer, BossRushWaveConfig waveCfg, int seed)
@@ -11785,7 +11714,6 @@ public sealed class RunEngine
 
         try
         {
-            var summary = prebuiltSummary ?? CombatMetricsSink.ExtractSummaryFromCombatResult(result, simP1, simP2);
             string combatType = isPvp ? "PVP" : "PVE";
             string resultText = isDraw ? "draw" : (win ? "win" : "lose");
             string oppHero = isPvp
@@ -11816,8 +11744,62 @@ public sealed class RunEngine
                             : (!string.IsNullOrWhiteSpace(oppCore.DisplayName) ? oppCore.DisplayName : "未知野怪")));
             }
 
-            var dailyRecord = RunReportBuilder.BuildDailyRecord(
-                summary: summary,
+            if (DeferPostResponsePersistence)
+            {
+                // 将高技能大战斗的 9 万条事件提取、每日复盘聚合与 JSON 序列化整体移出 session.Gate 锁外异步执行，
+                // 锁内仅克隆只读盘面快照，彻底消灭战后持锁阻塞
+                var dbRef = _db;
+                var repoRef = _repo;
+                var modHostRef = _modHost;
+                string runIdSnap = _run.RunId;
+                int daySnap = (int)Math.Max(1u, _run.Day);
+                int masterSeedSnap = _run.MasterSeed;
+                var selectedModsSnap = _run.CustomRules.SelectedModIds?.ToList();
+                string creatorSnap = _run.Username;
+                var selfSnap = selfCore.CloneForCombat();
+                var oppSnap = oppCore.CloneForCombat();
+                var simP1Snap = ReferenceEquals(simP1, selfCore) ? selfSnap : (ReferenceEquals(simP1, oppCore) ? oppSnap : simP1.CloneForCombat());
+                var simP2Snap = ReferenceEquals(simP2, oppCore) ? oppSnap : (ReferenceEquals(simP2, selfCore) ? selfSnap : simP2.CloneForCombat());
+                var resultRef = result;
+                var prebuiltRef = prebuiltSummary;
+
+                EnqueueDeferredPostResponseAction(() =>
+                {
+                    try
+                    {
+                        var summary = prebuiltRef ?? CombatMetricsSink.ExtractSummaryFromCombatResult(resultRef, simP1Snap, simP2Snap);
+                        var dailyRecord = RunReportBuilder.BuildDailyRecord(
+                            summary: summary,
+                            selfCore: selfSnap,
+                            oppCore: oppSnap,
+                            repo: repoRef,
+                            modHost: modHostRef,
+                            day: daySnap,
+                            combatType: combatType,
+                            resultText: resultText,
+                            opponentName: oppName,
+                            opponentHero: oppHero,
+                            playerIsSimSide2: playerIsSimSide2,
+                            playerHpStartOverride: playerHpStartOverride,
+                            opponentHpStartOverride: opponentHpStartOverride,
+                            masterSeed: masterSeedSnap,
+                            selectedModIds: selectedModsSnap,
+                            creatorUsername: creatorSnap,
+                            runId: runIdSnap);
+                        string summaryJson = RunReportBuilder.SerializeDailyRecord(dailyRecord);
+                        if (!string.IsNullOrWhiteSpace(summaryJson))
+                        {
+                            dbRef.SaveRunDailyReport(runIdSnap, daySnap, combatType, summaryJson);
+                        }
+                    }
+                    catch (Exception ex) { Console.WriteLine($"[RunEngine] 异步保存每日复盘摘要异常（已忽略）: {ex.Message}"); }
+                });
+                return;
+            }
+
+            var syncSummary = prebuiltSummary ?? CombatMetricsSink.ExtractSummaryFromCombatResult(result, simP1, simP2);
+            var syncDailyRecord = RunReportBuilder.BuildDailyRecord(
+                summary: syncSummary,
                 selfCore: selfCore,
                 oppCore: oppCore,
                 repo: _repo,
@@ -11835,27 +11817,11 @@ public sealed class RunEngine
                 creatorUsername: _run.Username,
                 runId: _run.RunId);
 
-            string summaryJson = RunReportBuilder.SerializeDailyRecord(dailyRecord);
-            if (string.IsNullOrWhiteSpace(summaryJson))
+            string syncSummaryJson = RunReportBuilder.SerializeDailyRecord(syncDailyRecord);
+            if (string.IsNullOrWhiteSpace(syncSummaryJson))
                 return;
 
-            if (DeferPostResponsePersistence)
-            {
-                var dbRef = _db;
-                string runIdSnap = _run.RunId;
-                int daySnap = (int)Math.Max(1u, _run.Day);
-                string combatTypeSnap = combatType;
-                string jsonSnap = summaryJson;
-                EnqueueDeferredPostResponseAction(() =>
-                {
-                    try { dbRef.SaveRunDailyReport(runIdSnap, daySnap, combatTypeSnap, jsonSnap); }
-                    catch (Exception ex) { Console.WriteLine($"[RunEngine] 异步保存每日复盘摘要异常（已忽略）: {ex.Message}"); }
-                });
-            }
-            else
-            {
-                _db.SaveRunDailyReport(_run.RunId, (int)Math.Max(1u, _run.Day), combatType, summaryJson);
-            }
+            _db.SaveRunDailyReport(_run.RunId, (int)Math.Max(1u, _run.Day), combatType, syncSummaryJson);
         }
         catch (Exception ex)
         {

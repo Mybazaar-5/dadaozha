@@ -352,6 +352,7 @@ WorkshopEndpoints.Map(app);
 CommunityModEndpoints.Map(app);
 ClientUpdateEndpoints.Map(app, dataRoot);
 AndroidBasePackConfigEndpoints.Map(app, dataRoot);
+OssDistributionEndpoints.Map(app, stateDir);
 MultiplayerEndpointModule.MapEndpoints(app);
 app.MapPlannerEndpoints();
 app.MapAdvisorEndpoints();

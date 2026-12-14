@@ -139,6 +139,7 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
         public required CardInstance Card { get; init; }
         public required CardMechanicAttachment Attachment { get; init; }
         public required MechanicDefinition Definition { get; init; }
+        public required string CachedBreakerKey { get; init; }
         public Dictionary<string, int> HookTriggerCounts { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, int> HookLastTriggerTimeMs { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
@@ -171,6 +172,7 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
     private readonly FrozenDictionary<string, MechanicDefinition> _definitions;
     private readonly IReadOnlyList<ICombatPipelineInterceptor> _csharpInterceptors;
     private readonly List<RegisteredCardMechanic> _bindings = new();
+    private readonly Dictionary<string, int> _subscribedHookRefCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ScheduledMechanicCallback> _delayedQueue = new();
     private readonly HashSet<string> _combatFlags = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double> _combatCounters = new(StringComparer.OrdinalIgnoreCase);
@@ -200,6 +202,15 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
     public Random Rng => _rng;
 
     public bool HasAnyActiveBindings => _bindings.Count > 0 || _csharpInterceptors.Count > 0;
+    public bool HasCustomInterceptors => _csharpInterceptors.Count > 0;
+
+    /// <summary>O(1) 判断当前战局是否存在订阅指定管线 Hook 的声明式机制或 C# 拦截器，避免调用方高频空转分配 CombatPipelineEvent。</summary>
+    public bool HasSubscribersForHook(string hookName)
+    {
+        if (_csharpInterceptors.Count > 0) return true;
+        if (_bindings.Count == 0 || string.IsNullOrEmpty(hookName)) return false;
+        return _subscribedHookRefCounts.TryGetValue(hookName, out int cnt) && cnt > 0;
+    }
 
     public CombatMechanicRuntime(
         PlayerState p1,
@@ -290,8 +301,19 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
     public int UnregisterCard(CardInstance? card)
     {
         if (card == null || _bindings.Count == 0) return 0;
-        return _bindings.RemoveAll(b => ReferenceEquals(b.Card, card)
-            || string.Equals(b.Card.InstanceId, card.InstanceId, StringComparison.Ordinal));
+        int removed = 0;
+        for (int i = _bindings.Count - 1; i >= 0; i--)
+        {
+            var b = _bindings[i];
+            if (ReferenceEquals(b.Card, card)
+                || string.Equals(b.Card.InstanceId, card.InstanceId, StringComparison.Ordinal))
+            {
+                DecrementHookCounts(b.Definition);
+                _bindings.RemoveAt(i);
+                removed++;
+            }
+        }
+        return removed;
     }
 
     /// <summary>P0-33：战中变形原子替换机制绑定（先注销旧卡再注册新卡）。</summary>
@@ -334,8 +356,10 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
                     OpponentPlayer = opponent,
                     Card = card,
                     Attachment = att,
-                    Definition = def
+                    Definition = def,
+                    CachedBreakerKey = $"{def.Id}@{card.InstanceId}"
                 });
+                IncrementHookCounts(def);
                 addedAny = true;
             }
             else
@@ -381,11 +405,41 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
         return true;
     }
 
+    private void IncrementHookCounts(MechanicDefinition def)
+    {
+        var hooks = def.Hooks;
+        if (hooks == null) return;
+        for (int i = 0; i < hooks.Count; i++)
+        {
+            string h = hooks[i].Hook;
+            if (!string.IsNullOrEmpty(h))
+                _subscribedHookRefCounts[h] = _subscribedHookRefCounts.GetValueOrDefault(h, 0) + 1;
+        }
+    }
+
+    private void DecrementHookCounts(MechanicDefinition def)
+    {
+        var hooks = def.Hooks;
+        if (hooks == null) return;
+        for (int i = 0; i < hooks.Count; i++)
+        {
+            string h = hooks[i].Hook;
+            if (!string.IsNullOrEmpty(h) && _subscribedHookRefCounts.TryGetValue(h, out int cnt))
+            {
+                if (cnt <= 1) _subscribedHookRefCounts.Remove(h);
+                else _subscribedHookRefCounts[h] = cnt - 1;
+            }
+        }
+    }
+
     private string BreakerKey(string mechanicId, CardInstance? card)
         => card != null ? $"{mechanicId}@{card.InstanceId}" : mechanicId;
 
     private bool IsBreakerTripped(string mechanicId, CardInstance? card)
-        => _trippedBreakers.Contains(BreakerKey(mechanicId, card));
+        => _trippedBreakers.Count > 0 && _trippedBreakers.Contains(BreakerKey(mechanicId, card));
+
+    private bool IsBindingTripped(RegisteredCardMechanic binding)
+        => _trippedBreakers.Count > 0 && _trippedBreakers.Contains(binding.CachedBreakerKey);
 
     private void RecordFault(string mechanicId, CardInstance? card, string hookName, string code, string messageZh, bool tripImmediately)
     {
@@ -422,7 +476,7 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
     /// <summary>向全部已挂载的声明式机制与 C# 管线拦截器安全派发管线事件。</summary>
     public void DispatchPipeline(CombatPipelineEvent pipeEvent)
     {
-        if (!HasAnyActiveBindings) return;
+        if (!HasSubscribersForHook(pipeEvent.HookName)) return;
         if (_currentChainDepth >= MaxChainDepth)
         {
             BudgetViolationsCount++;
@@ -445,22 +499,23 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
         try
         {
             // 1. 声明式沙盒机制（按官方 6 档 Priority 稳定排序执行，同优先级保持原绑定/声明序）
-            var pendingHooks = new List<(RegisteredCardMechanic Binding, MechanicHookDefinition HookDef, int HookIndex, int Rank, int Seq)>();
+            List<(RegisteredCardMechanic Binding, MechanicHookDefinition HookDef, int HookIndex, int Rank, int Seq)>? pendingHooks = null;
             int seq = 0;
             for (int i = 0; i < _bindings.Count; i++)
             {
                 var binding = _bindings[i];
-                if (IsBreakerTripped(binding.Definition.Id, binding.Card)) continue;
+                if (IsBindingTripped(binding)) continue;
                 var hooks = binding.Definition.Hooks;
                 for (int h = 0; h < hooks.Count; h++)
                 {
                     var hookDef = hooks[h];
                     if (!string.Equals(hookDef.Hook, pipeEvent.HookName, StringComparison.OrdinalIgnoreCase))
                         continue;
+                    pendingHooks ??= new List<(RegisteredCardMechanic, MechanicHookDefinition, int, int, int)>(4);
                     pendingHooks.Add((binding, hookDef, h, GetHookPriorityRank(hookDef.Priority), seq++));
                 }
             }
-            if (pendingHooks.Count > 1)
+            if (pendingHooks != null && pendingHooks.Count > 1)
             {
                 pendingHooks.Sort((a, b) =>
                 {
@@ -470,11 +525,12 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
             }
 
             int nowMs = TimeMs;
-            for (int pIdx = 0; pIdx < pendingHooks.Count; pIdx++)
+            int pendingCount = pendingHooks?.Count ?? 0;
+            for (int pIdx = 0; pIdx < pendingCount; pIdx++)
             {
-                var (binding, hookDef, h, _, _) = pendingHooks[pIdx];
+                var (binding, hookDef, h, _, _) = pendingHooks![pIdx];
                 string mechId = binding.Definition.Id;
-                if (IsBreakerTripped(mechId, binding.Card)) continue;
+                if (IsBindingTripped(binding)) continue;
                 if (!MatchesHookScopeAndFilter(binding, hookDef, pipeEvent))
                     continue;
 

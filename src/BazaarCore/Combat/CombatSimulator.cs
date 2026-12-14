@@ -1039,7 +1039,9 @@ public static class CombatSimulator
 
         void RecalculateCombatAurasIfDynamic()
         {
-            if (auraTracker.HasUnknownOrTimeAura || mechanicRuntime != null)
+            // 声明式自定义机制的所有属性/状态/计数器改写均已通过 host 回调精准标脏或显式重算；
+            // 仅存在未知/时间光环或不可静态分析的 C# 管线拦截器时才保守全量标脏，避免 40v40 高技能「镜中之我」退化为每次触发全盘重算
+            if (auraTracker.HasUnknownOrTimeAura || (mechanicRuntime != null && mechanicRuntime.HasCustomInterceptors))
                 auraDirty = true;
             FlushDirtyAurasIfNeeded();
         }
@@ -2509,10 +2511,14 @@ public static class CombatSimulator
                             if (!suppressNormalDestroyTriggers)
                             {
                                 if (changeKind.Equals("Disable", StringComparison.OrdinalIgnoreCase))
+                                {
                                     DispatchEvent("TTriggerOnCardDisabled", targetOwner, srcCard, targetCard, targetOwner);
+                                }
                                 else
+                                {
                                     hexRuntime?.OnCardDestroyed(targetOwner, targetCard, timeMs);
                                     DispatchEvent("TTriggerOnCardDestroyed", targetOwner, srcCard, targetCard, targetOwner);
+                                }
                                 DispatchEvent("TTriggerOnCardPerformedDestruction", srcOwner, srcCard, targetCard, targetOwner);
                             }
                         }
@@ -2528,6 +2534,7 @@ public static class CombatSimulator
                     IsValidVfxKey = key => IsValidVfxKey(key, repo),
                     OnCardCounterSynced = (card, syncAttr, newVal) =>
                     {
+                        MarkCardAttrDirty(card, syncAttr);
                         if (!recordEvents) return;
                         var owner = FindCardOwnerFast(card) ?? p2;
                         Emit(new CombatEvent
@@ -3250,7 +3257,7 @@ public static class CombatSimulator
                 }
             }
 
-            if (mechanicRuntime != null)
+            if (mechanicRuntime != null && mechanicRuntime.HasSubscribersForHook("OnTriggerEvent"))
             {
                 mechanicRuntime.DispatchPipeline(new CombatPipelineEvent
                 {
@@ -3736,26 +3743,32 @@ public static class CombatSimulator
             hexRuntime?.OnCardTriggered(owner, card, timeMs, rng);
             if (mechanicRuntime != null)
             {
-                mechanicRuntime.DispatchPipeline(new CombatPipelineEvent
+                if (mechanicRuntime.HasSubscribersForHook("OnCardFired"))
                 {
-                    HookName = "OnCardFired",
-                    TimeMs = timeMs,
-                    SourcePlayer = owner,
-                    TargetPlayer = opp,
-                    SourceCard = card,
-                    TargetCard = card,
-                    PayloadValue = castNumber
-                });
-                mechanicRuntime.DispatchPipeline(new CombatPipelineEvent
+                    mechanicRuntime.DispatchPipeline(new CombatPipelineEvent
+                    {
+                        HookName = "OnCardFired",
+                        TimeMs = timeMs,
+                        SourcePlayer = owner,
+                        TargetPlayer = opp,
+                        SourceCard = card,
+                        TargetCard = card,
+                        PayloadValue = castNumber
+                    });
+                }
+                if (mechanicRuntime.HasSubscribersForHook("AfterCardFire"))
                 {
-                    HookName = "AfterCardFire",
-                    TimeMs = timeMs,
-                    SourcePlayer = owner,
-                    TargetPlayer = opp,
-                    SourceCard = card,
-                    TargetCard = card,
-                    PayloadValue = castNumber
-                });
+                    mechanicRuntime.DispatchPipeline(new CombatPipelineEvent
+                    {
+                        HookName = "AfterCardFire",
+                        TimeMs = timeMs,
+                        SourcePlayer = owner,
+                        TargetPlayer = opp,
+                        SourceCard = card,
+                        TargetCard = card,
+                        PayloadValue = castNumber
+                    });
+                }
             }
             // 若该卡具备 Haste 锁存清理能力但本轮无合法加速目标导致 PerformedHaste 未触发，主动清零 Custom_8 防止后续他源加速串台
             if (HasHasteLatchClearAbility(card) && card.GetAttribute("Custom_8") > 0)

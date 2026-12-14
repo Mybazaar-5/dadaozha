@@ -365,6 +365,13 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
         // 若为非网络/非新日稳态下的卡滞 _cardsBeingDealt / _cardsBeingSpawned / _isRevealing，则放行 L1 并在 Step 1 显式解封。
         try
         {
+            // 对齐安卓 DecideL1Route：若客户端正处于等待服务端响应（如慢战斗在途），直接升级 L2 干净重进，避免 L1 重建后仍卡死
+            if (AppState.IsWaitingForServerResponse)
+            {
+                blockReasonZh = "UPGRADE_TO_L2";
+                return false;
+            }
+
             if (bm.IsRecapViewOpen
                 || bm.IsBoardStatePresentationLoading
                 || ReadBoolField(_bmIsLoadingCollectiblesField, bm))
@@ -819,7 +826,13 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             var netMgr = NetworkManager.GetInstance();
             if (netMgr != null)
             {
-                try { await netMgr.DeleteSessionAsync(); } catch { }
+                try
+                {
+                    // 防慢战斗占锁导致 DeleteSessionAsync 干等 60s：限时 1.5s，超时后立即切入本地断连复位与重载
+                    var delTask = netMgr.DeleteSessionAsync();
+                    await Task.WhenAny(delTask, Task.Delay(1500));
+                }
+                catch { }
             }
 
             try { ClientVfxAudioHygiene.ResetPlayerPortraitPlacedTracking(); } catch { }

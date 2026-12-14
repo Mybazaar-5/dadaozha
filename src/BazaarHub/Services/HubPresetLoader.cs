@@ -24,6 +24,9 @@ public sealed class HubPresetConfig
     public string PresetRemoteName { get; }
     public string PresetRemoteShortName { get; }
     public string PresetRemoteSubtitle { get; }
+    public string OssPublicBaseUrl { get; }
+    public string OssManifestPublicKeyB64 { get; }
+    public bool HasOssPublicBaseUrl => !string.IsNullOrWhiteSpace(OssPublicBaseUrl);
 
     public ServerMode DefaultMode => HasPresetRemote ? ServerMode.PresetRemote : ServerMode.LocalStandalone;
 
@@ -32,13 +35,17 @@ public sealed class HubPresetConfig
         string presetRemoteUrl,
         string presetRemoteName,
         string presetRemoteShortName,
-        string presetRemoteSubtitle)
+        string presetRemoteSubtitle,
+        string? ossPublicBaseUrl = null,
+        string? ossManifestPublicKeyB64 = null)
     {
         HasPresetRemote = hasPresetRemote;
         PresetRemoteUrl = presetRemoteUrl;
         PresetRemoteName = presetRemoteName;
         PresetRemoteShortName = presetRemoteShortName;
         PresetRemoteSubtitle = presetRemoteSubtitle;
+        OssPublicBaseUrl = ossPublicBaseUrl?.Trim() ?? string.Empty;
+        OssManifestPublicKeyB64 = ossManifestPublicKeyB64?.Trim() ?? string.Empty;
     }
 }
 
@@ -53,6 +60,8 @@ public static class HubPresetLoader
     public const string PresetFileName = "hub-presets.json";
     public const string PresetPathEnvVar = "BAZAAR_HUB_PRESETS_PATH";
     public const string EmbeddedDefaultRemoteMetadataKey = "BazaarDefaultRemoteUrl";
+    public const string EmbeddedDefaultOssPublicUrlMetadataKey = "BazaarDefaultOssPublicUrl";
+    public const string EmbeddedOssManifestPublicKeyMetadataKey = "BazaarOssManifestPublicKeyB64";
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     /// <summary>
@@ -61,18 +70,38 @@ public static class HubPresetLoader
     /// </summary>
     public static string ReadEmbeddedDefaultRemoteUrl(Assembly? assembly = null)
     {
+        string raw = ReadEmbeddedMetadataValue(EmbeddedDefaultRemoteMetadataKey, assembly);
+        return NormalizeValidRemoteUrl(raw);
+    }
+
+    /// <summary>
+    /// 读取构建期写入当前程序集的 AssemblyMetadata("BazaarDefaultOssPublicUrl")（默认空串，自动拒收回环与非法 URL）。
+    /// </summary>
+    public static string ReadEmbeddedDefaultOssPublicUrl(Assembly? assembly = null)
+    {
+        string raw = ReadEmbeddedMetadataValue(EmbeddedDefaultOssPublicUrlMetadataKey, assembly);
+        return NormalizeValidRemoteUrl(raw);
+    }
+
+    /// <summary>
+    /// 读取构建期写入当前程序集的 AssemblyMetadata("BazaarOssManifestPublicKeyB64")（默认空串）。
+    /// </summary>
+    public static string ReadEmbeddedOssManifestPublicKeyB64(Assembly? assembly = null)
+    {
+        return ReadEmbeddedMetadataValue(EmbeddedOssManifestPublicKeyMetadataKey, assembly);
+    }
+
+    private static string ReadEmbeddedMetadataValue(string key, Assembly? assembly = null)
+    {
         try
         {
             Assembly targetAsm = assembly ?? typeof(HubPresetLoader).Assembly;
             foreach (AssemblyMetadataAttribute attr in targetAsm.GetCustomAttributes<AssemblyMetadataAttribute>())
             {
-                if (string.Equals(attr.Key, EmbeddedDefaultRemoteMetadataKey, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(attr.Key, key, StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(attr.Value))
                 {
-                    string normalized = NormalizeValidRemoteUrl(attr.Value);
-                    if (!string.IsNullOrEmpty(normalized))
-                    {
-                        return normalized;
-                    }
+                    return attr.Value.Trim();
                 }
             }
         }
@@ -83,18 +112,38 @@ public static class HubPresetLoader
         return string.Empty;
     }
 
-    public static HubPresetConfig CreateEmbeddedFallbackConfig(string? rawRemoteUrl)
+    public static HubPresetConfig CreateEmbeddedFallbackConfig(
+        string? rawRemoteUrl,
+        string? rawOssPublicBaseUrl = null,
+        string? rawOssManifestPublicKeyB64 = null)
     {
         string normalized = NormalizeValidRemoteUrl(rawRemoteUrl);
+        string normalizedOss = NormalizeValidRemoteUrl(rawOssPublicBaseUrl);
+        string ossKey = rawOssManifestPublicKeyB64?.Trim() ?? string.Empty;
+
         if (string.IsNullOrEmpty(normalized))
-            return HubPresetConfig.Empty;
+        {
+            if (string.IsNullOrEmpty(normalizedOss) && string.IsNullOrEmpty(ossKey))
+                return HubPresetConfig.Empty;
+
+            return new HubPresetConfig(
+                hasPresetRemote: false,
+                presetRemoteUrl: string.Empty,
+                presetRemoteName: "预设远程服",
+                presetRemoteShortName: "远程服",
+                presetRemoteSubtitle: "未配置外置预设节点",
+                ossPublicBaseUrl: normalizedOss,
+                ossManifestPublicKeyB64: ossKey);
+        }
 
         return new HubPresetConfig(
             hasPresetRemote: true,
             presetRemoteUrl: normalized,
             presetRemoteName: "大盗扎官方云服",
             presetRemoteShortName: "云服",
-            presetRemoteSubtitle: "官方云端节点");
+            presetRemoteSubtitle: "官方云端节点",
+            ossPublicBaseUrl: normalizedOss,
+            ossManifestPublicKeyB64: ossKey);
     }
 
     public static bool IsPresetExplicitlyDisabled(string? json)
@@ -137,6 +186,27 @@ public static class HubPresetLoader
                     return HubPresetConfig.Empty;
                 }
                 HubPresetConfig parsed = Parse(json);
+                if (string.IsNullOrWhiteSpace(explicitPath))
+                {
+                    string mergedOssUrl = !string.IsNullOrEmpty(parsed.OssPublicBaseUrl)
+                        ? parsed.OssPublicBaseUrl
+                        : ReadEmbeddedDefaultOssPublicUrl();
+                    string mergedOssKey = !string.IsNullOrEmpty(parsed.OssManifestPublicKeyB64)
+                        ? parsed.OssManifestPublicKeyB64
+                        : ReadEmbeddedOssManifestPublicKeyB64();
+                    if (!string.Equals(mergedOssUrl, parsed.OssPublicBaseUrl, StringComparison.Ordinal) ||
+                        !string.Equals(mergedOssKey, parsed.OssManifestPublicKeyB64, StringComparison.Ordinal))
+                    {
+                        parsed = new HubPresetConfig(
+                            hasPresetRemote: parsed.HasPresetRemote,
+                            presetRemoteUrl: parsed.PresetRemoteUrl,
+                            presetRemoteName: parsed.PresetRemoteName,
+                            presetRemoteShortName: parsed.PresetRemoteShortName,
+                            presetRemoteSubtitle: parsed.PresetRemoteSubtitle,
+                            ossPublicBaseUrl: mergedOssUrl,
+                            ossManifestPublicKeyB64: mergedOssKey);
+                    }
+                }
                 if (parsed.HasPresetRemote && string.IsNullOrWhiteSpace(explicitPath))
                 {
                     TrySyncPresetToLocalAppData(candidate, json);
@@ -153,9 +223,13 @@ public static class HubPresetLoader
         if (string.IsNullOrWhiteSpace(explicitPath))
         {
             string embedded = ReadEmbeddedDefaultRemoteUrl();
-            if (!string.IsNullOrEmpty(embedded))
+            string embeddedOssUrl = ReadEmbeddedDefaultOssPublicUrl();
+            string embeddedOssKey = ReadEmbeddedOssManifestPublicKeyB64();
+            if (!string.IsNullOrEmpty(embedded) ||
+                !string.IsNullOrEmpty(embeddedOssUrl) ||
+                !string.IsNullOrEmpty(embeddedOssKey))
             {
-                return CreateEmbeddedFallbackConfig(embedded);
+                return CreateEmbeddedFallbackConfig(embedded, embeddedOssUrl, embeddedOssKey);
             }
         }
 
@@ -480,54 +554,61 @@ public static class HubPresetLoader
             if (root.ValueKind != JsonValueKind.Object)
                 return HubPresetConfig.Empty;
 
-            if (!TryGetPropertyIgnoreCase(root, "defaultRemote", out JsonElement remoteEl) ||
-                remoteEl.ValueKind != JsonValueKind.Object)
+            // 读取可选 OSS 在线更新源配置（支持顶层字段或 oss 嵌套对象，自动拒收回环 URL）
+            string ossPublicBaseUrl = ExtractOssPublicBaseUrl(root);
+            string ossManifestPublicKeyB64 = ExtractOssManifestPublicKeyB64(root);
+
+            bool hasValidRemote = false;
+            string normalizedUrl = string.Empty;
+            string name = "预设远程服";
+            string shortName = "远程服";
+            string subtitle = "未配置外置预设节点";
+
+            if (TryGetPropertyIgnoreCase(root, "defaultRemote", out JsonElement remoteEl) &&
+                remoteEl.ValueKind == JsonValueKind.Object)
             {
-                return HubPresetConfig.Empty;
+                bool explicitlyDisabled = TryGetPropertyIgnoreCase(remoteEl, "enabled", out JsonElement enabledEl) &&
+                                          enabledEl.ValueKind == JsonValueKind.False;
+                if (!explicitlyDisabled)
+                {
+                    string rawUrl = GetString(remoteEl, "url");
+                    string candidateUrl = NormalizeValidRemoteUrl(rawUrl);
+                    // 防碰撞硬不变量：绝不允许远程预设指向本机回环或 0.0.0.0
+                    if (!string.IsNullOrEmpty(candidateUrl))
+                    {
+                        hasValidRemote = true;
+                        normalizedUrl = candidateUrl;
+
+                        string parsedName = GetString(remoteEl, "name");
+                        if (!string.IsNullOrWhiteSpace(parsedName)) name = parsedName.Trim();
+
+                        string parsedShort = GetString(remoteEl, "shortName");
+                        if (!string.IsNullOrWhiteSpace(parsedShort)) shortName = parsedShort.Trim();
+
+                        string parsedSub = GetString(remoteEl, "subtitle");
+                        subtitle = string.IsNullOrWhiteSpace(parsedSub)
+                            ? normalizedUrl.Replace("http://", string.Empty, StringComparison.OrdinalIgnoreCase)
+                                           .Replace("https://", string.Empty, StringComparison.OrdinalIgnoreCase)
+                            : parsedSub.Trim();
+                    }
+                }
             }
 
-            if (TryGetPropertyIgnoreCase(remoteEl, "enabled", out JsonElement enabledEl) &&
-                enabledEl.ValueKind == JsonValueKind.False)
+            if (!hasValidRemote &&
+                string.IsNullOrEmpty(ossPublicBaseUrl) &&
+                string.IsNullOrEmpty(ossManifestPublicKeyB64))
             {
                 return HubPresetConfig.Empty;
-            }
-
-            string rawUrl = GetString(remoteEl, "url");
-            string normalizedUrl = LauncherConfigService.NormalizeServerUrl(rawUrl);
-            if (string.IsNullOrWhiteSpace(normalizedUrl))
-                return HubPresetConfig.Empty;
-
-            if (!Uri.TryCreate(normalizedUrl, UriKind.Absolute, out Uri? uri) ||
-                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            {
-                return HubPresetConfig.Empty;
-            }
-
-            // 防碰撞硬不变量：绝不允许远程预设指向本机回环或 0.0.0.0
-            if (IsLoopbackOrAnyHost(uri.Host))
-            {
-                return HubPresetConfig.Empty;
-            }
-
-            string name = GetString(remoteEl, "name");
-            if (string.IsNullOrWhiteSpace(name)) name = "预设远程服";
-
-            string shortName = GetString(remoteEl, "shortName");
-            if (string.IsNullOrWhiteSpace(shortName)) shortName = "远程服";
-
-            string subtitle = GetString(remoteEl, "subtitle");
-            if (string.IsNullOrWhiteSpace(subtitle))
-            {
-                subtitle = normalizedUrl.Replace("http://", string.Empty, StringComparison.OrdinalIgnoreCase)
-                                        .Replace("https://", string.Empty, StringComparison.OrdinalIgnoreCase);
             }
 
             return new HubPresetConfig(
-                hasPresetRemote: true,
+                hasPresetRemote: hasValidRemote,
                 presetRemoteUrl: normalizedUrl,
-                presetRemoteName: name.Trim(),
-                presetRemoteShortName: shortName.Trim(),
-                presetRemoteSubtitle: subtitle.Trim());
+                presetRemoteName: name,
+                presetRemoteShortName: shortName,
+                presetRemoteSubtitle: subtitle,
+                ossPublicBaseUrl: ossPublicBaseUrl,
+                ossManifestPublicKeyB64: ossManifestPublicKeyB64);
         }
         catch
         {
@@ -672,6 +753,34 @@ public static class HubPresetLoader
         {
             // 同步缓存失败静默忽略，绝不阻断 Hub 启动
         }
+    }
+
+    private static string ExtractOssPublicBaseUrl(JsonElement root)
+    {
+        string raw = GetString(root, "ossPublicBaseUrl");
+        if (string.IsNullOrWhiteSpace(raw) &&
+            TryGetPropertyIgnoreCase(root, "oss", out JsonElement ossEl) &&
+            ossEl.ValueKind == JsonValueKind.Object)
+        {
+            raw = GetString(ossEl, "publicBaseUrl");
+            if (string.IsNullOrWhiteSpace(raw))
+                raw = GetString(ossEl, "ossPublicBaseUrl");
+        }
+        return NormalizeValidRemoteUrl(raw);
+    }
+
+    private static string ExtractOssManifestPublicKeyB64(JsonElement root)
+    {
+        string raw = GetString(root, "ossManifestPublicKeyB64");
+        if (string.IsNullOrWhiteSpace(raw) &&
+            TryGetPropertyIgnoreCase(root, "oss", out JsonElement ossEl) &&
+            ossEl.ValueKind == JsonValueKind.Object)
+        {
+            raw = GetString(ossEl, "manifestPublicKeyB64");
+            if (string.IsNullOrWhiteSpace(raw))
+                raw = GetString(ossEl, "ossManifestPublicKeyB64");
+        }
+        return raw.Trim();
     }
 
     private static string GetString(JsonElement obj, string name)

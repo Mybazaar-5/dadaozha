@@ -297,6 +297,32 @@
             </div>
             <div id="mineList"></div>
           </div>
+
+          <div class="card-panel span-2" id="communityShareCard">
+            <div class="panel-header compact">
+              <h2>🌐 社区分享</h2>
+              <button type="button" class="btn btn-subtle btn-sm hidden" id="btnCommunityShareRefresh">↻ 刷新</button>
+            </div>
+            <div id="communityShareNotice" class="muted">正在检查社区分享状态…</div>
+            <div id="communityShareBody" class="hidden">
+              <div class="form-row" style="margin-top:8px;">
+                <label class="field grow">
+                  <span>输入分享码领取</span>
+                  <input type="text" id="communityShareCodeInput" class="mono" maxlength="20" placeholder="输入分享码，例如 SH-K7M9P4" spellcheck="false" />
+                </label>
+                <button type="button" class="btn btn-gold" id="btnCommunityShareLookup">输入分享码领取</button>
+              </div>
+              <div id="communityShareLookupResult" style="margin-bottom:10px;"></div>
+              <div class="btn-row" id="communityShareFilters" style="margin:6px 0 10px;">
+                <button type="button" class="btn btn-gold btn-xs" data-kind="">全部</button>
+                <button type="button" class="btn btn-subtle btn-xs" data-kind="blueprint">蓝图方案</button>
+                <button type="button" class="btn btn-subtle btn-xs" data-kind="replay">对局回放</button>
+                <button type="button" class="btn btn-subtle btn-xs" data-kind="preset_save">体验存档</button>
+                <button type="button" class="btn btn-subtle btn-xs" data-kind="mod">Mod 扩展</button>
+              </div>
+              <div id="communityShareList"></div>
+            </div>
+          </div>
         </div>
       </section>
     </main>

@@ -1,6 +1,9 @@
+using BazaarCore.Data;
+using BazaarCore.Engine;
 using BazaarCore.Models;
 using BazaarCore.Runtime;
 using BazaarGameShared.Domain.Core.Types;
+using BazaarServer.Data;
 
 namespace BazaarServer.Game;
 
@@ -468,5 +471,114 @@ public static class PlayerStateFactory
         }
 
         return ps;
+    }
+
+    /// <summary>
+    /// Layer 1 统一判定遭遇模板是否为开天镜像 Boss（<c>DayStartPlayerMirror</c>），供 <see cref="RunEngine"/> 与 <see cref="BazaarServer.Advisor.AdvisorService"/> 同源复用。
+    /// </summary>
+    public static bool IsDayStartPlayerMirrorEncounter(CardTemplate? encTpl)
+        => string.Equals(encTpl?.ModBossType, "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Layer 1 同源只读克隆玩家快照用于开天镜像冻结或军师并发模拟（严格经 <see cref="CreateForMonster"/> 构造，不裸写 <c>new PlayerState(</c>）。
+    /// </summary>
+    public static PlayerState ClonePlayerStateForMirrorSnapshot(
+        PlayerState source,
+        string playerId = "mirror_boss",
+        string displayName = "镜中之我",
+        double hpMultiplier = 1.0,
+        string cardIdPrefix = "mir_")
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        int scaledHp = Math.Max(1, (int)Math.Round(Math.Max(1, source.HealthMax) * (hpMultiplier > 0.01 ? hpMultiplier : 1.0)));
+
+        var clone = CreateForMonster(
+            playerId: playerId,
+            displayName: string.IsNullOrWhiteSpace(displayName) ? "镜中之我" : displayName,
+            hero: source.Hero,
+            initialHealthMax: scaledHp,
+            initialPrestige: source.Prestige,
+            initialGold: source.Gold,
+            unlockedHandSlots: 10,
+            initialIncome: source.Income,
+            level: source.Level,
+            maxEnchantmentSlots: source.MaxEnchantmentSlots,
+            cards: source.Hand.Cards,
+            skills: source.Skills);
+
+        int itIdx = 0;
+        foreach (var item in source.Hand.Cards)
+            clone.Hand.TryAddAuto(item.CloneNonCombatState($"{cardIdPrefix}itm_{itIdx++}"));
+        int stIdx = 0;
+        foreach (var st in source.Stash.Cards)
+            clone.Stash.TryAddAuto(st.CloneNonCombatState($"{cardIdPrefix}st_{stIdx++}"));
+        int skIdx = 0;
+        foreach (var sk in source.Skills)
+            clone.Skills.Add(sk.CloneNonCombatState($"{cardIdPrefix}sk_{skIdx++}"));
+        int seIdx = 0;
+        foreach (var se in source.SocketEffects)
+            clone.SocketEffects.Add(se.CloneNonCombatState($"{cardIdPrefix}se_{seIdx++}"));
+
+        clone.PrepareForCombat();
+        return clone;
+    }
+
+    /// <summary>
+    /// Layer 1 同源构造开天镜像终局 Boss（<c>DayStartPlayerMirror</c>）：
+    /// 供 <see cref="RunEngine"/> 实战与 <see cref="BazaarServer.Advisor.AdvisorService"/> 军师预览共享唯一真源，
+    /// 彻底杜绝军师误读静态 3600 血兜底怪。
+    /// </summary>
+    public static PlayerState BuildDayStartMirrorBossPlayer(
+        CardTemplate encTpl,
+        PlayerState? frozenDayStartSnapshot,
+        PlayerState currentPlayer,
+        GameDataRepository repo,
+        Func<PlayerState>? t1FallbackBuilder = null)
+    {
+        ArgumentNullException.ThrowIfNull(encTpl);
+        ArgumentNullException.ThrowIfNull(currentPlayer);
+        ArgumentNullException.ThrowIfNull(repo);
+
+        PlayerState source;
+        if (frozenDayStartSnapshot != null && frozenDayStartSnapshot.Hand.Cards.Count >= 2)
+        {
+            source = frozenDayStartSnapshot;
+        }
+        else if (currentPlayer.Hand.Cards.Count >= 2)
+        {
+            source = currentPlayer;
+        }
+        else
+        {
+            source = t1FallbackBuilder?.Invoke() ?? currentPlayer;
+        }
+
+        double hpMult = encTpl.ModBossHpMultiplier is > 0.1 ? encTpl.ModBossHpMultiplier.Value : 1.25;
+        string displayName = encTpl.Localization?.Title?.Text ?? "镜中之我";
+        var boss = ClonePlayerStateForMirrorSnapshot(
+            source,
+            playerId: "mirror_boss",
+            displayName: displayName,
+            hpMultiplier: hpMult,
+            cardIdPrefix: "mir_boss_");
+
+        if (encTpl.ModBossBonusSkillIds is { Count: > 0 })
+        {
+            var existing = new HashSet<string>(boss.Skills.Select(s => s.Template.Id), StringComparer.OrdinalIgnoreCase);
+            int bonusIdx = boss.Skills.Count;
+            foreach (var bonusSkId in encTpl.ModBossBonusSkillIds)
+            {
+                if (string.IsNullOrWhiteSpace(bonusSkId) || !existing.Add(bonusSkId.Trim())) continue;
+                var skTpl = repo.GetCard(bonusSkId.Trim());
+                if (skTpl == null) continue;
+                var tier = SpawnQueryEngine.ClampToSupportedTier(skTpl, CardTier.Legendary);
+                string instId = $"mir_boss_bonus_sk_{bonusIdx++}";
+                boss.Skills.Add(new CardInstance(skTpl, tier, null, instId));
+            }
+        }
+
+        boss.Skills.RemoveAll(s => MonsterPool.IsBlockedDebugOrBlankArtSkill(s.Template));
+        boss.PrepareForCombat();
+        return boss;
     }
 }

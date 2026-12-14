@@ -1351,6 +1351,19 @@ public static class GameServerEndpoints
                             }, state: null);
                         }
                     }
+                    // 若等待期间客户端已通过 DELETE /sessions 发起短超时退局请求，趁仍持有 session.Gate 原地安全收尾落盘并摘除会话，
+                    // 彻底消灭 60s 堵死同时保证 0 脑裂、0 丢档
+                    if (session.IsDetachRequested)
+                    {
+                        FinalizeDetachedSessionLocked(
+                            session,
+                            sid,
+                            db,
+                            sessions,
+                            spectateRecorder,
+                            forceSaveIfNonTerminal: false);
+                        shouldNotifyAdvisor = true;
+                    }
                 }
             }
             finally
@@ -1368,6 +1381,41 @@ public static class GameServerEndpoints
                 await WriteSerializedPayload(ctx, responsePayload, responseSid, responseRid, responseVisualRev, responseModHash);
             }
         });
+
+        static void FinalizeDetachedSessionLocked(
+            Session session,
+            string sid,
+            Persistence db,
+            SessionStore sessions,
+            ISpectateFrameRecorder? spectateRecorder,
+            bool forceSaveIfNonTerminal)
+        {
+            var handle = SessionRegistry.Get(sid);
+            if (handle != null)
+            {
+                if (!Persistence.IsTerminalState(handle.Run.State))
+                {
+                    if (forceSaveIfNonTerminal || handle.Run.SnapshotDirty)
+                    {
+                        handle.Run.SnapshotDirty = false;
+                        try { SaveSnapshotImmediate(db, handle.Run, session, handle.Engine); } catch { }
+                    }
+                }
+                else
+                {
+                    handle.Run.SnapshotDirty = false;
+                    try { db.FlushRunImmediate(handle.Run.RunId, callerHoldsSessionGate: true); } catch { }
+                }
+            }
+            session.CommandLog.Clear();
+            sessions.Remove(sid);
+            SessionRegistry.Detach(sid);
+            DetachRidCache(sid);
+            if (sessions.GetByAccount(session.AccountId) == null)
+            {
+                try { spectateRecorder?.ClearForAccount(session.AccountId); } catch { }
+            }
+        }
 
         static bool ShouldRecordSpectate(ISpectateFrameRecorder? recorder, BazaarServer.Tournament.SseEventHub? hub, string accountId)
             => recorder is SpectateFrameStore store
@@ -1402,33 +1450,33 @@ public static class GameServerEndpoints
             }
             if (session != null)
             {
-                await session.Gate.WaitAsync(ctx.RequestAborted);
-                try
+                // 500ms 短超时抢锁：若当前会话被慢战斗 /commands 占住，不死等 60s 堵死「退至主菜单」与 L2 重进；
+                // 改置 MarkDetachRequested 并在 Wait(0) 封闭擦肩竞态，交由在途命令收尾落盘后锁内原地摘除（0 脑裂 0 丢档）
+                bool acquired = await session.Gate.WaitAsync(TimeSpan.FromMilliseconds(500), ctx.RequestAborted);
+                if (!acquired)
                 {
-                    var handle = SessionRegistry.Get(sid);
-                    if (handle != null)
+                    session.MarkDetachRequested();
+                    acquired = session.Gate.Wait(0);
+                }
+
+                if (acquired)
+                {
+                    try
                     {
-                        if (!Persistence.IsTerminalState(handle.Run.State))
-                        {
-                            try { SaveSnapshotImmediate(db, handle.Run, session, handle.Engine); } catch { }
-                        }
-                        else
-                        {
-                            handle.Run.SnapshotDirty = false;
-                            try { db.FlushRunImmediate(handle.Run.RunId, callerHoldsSessionGate: true); } catch { }
-                        }
+                        FinalizeDetachedSessionLocked(
+                            session,
+                            sid,
+                            db,
+                            sessions,
+                            spectateRecorder,
+                            forceSaveIfNonTerminal: true);
                     }
-                    session.CommandLog.Clear();
-                    sessions.Remove(sid);
-                    SessionRegistry.Detach(sid);
-                    DetachRidCache(sid);
-                    try { spectateRecorder?.ClearForAccount(session.AccountId); } catch { }
+                    finally
+                    {
+                        session.Gate.Release();
+                    }
+                    try { advisorService?.NotifyAccountUpdated(session.AccountId); } catch { }
                 }
-                finally
-                {
-                    session.Gate.Release();
-                }
-                try { advisorService?.NotifyAccountUpdated(session.AccountId); } catch { }
             }
             else
             {

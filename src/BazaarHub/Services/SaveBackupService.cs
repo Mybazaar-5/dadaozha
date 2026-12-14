@@ -47,7 +47,7 @@ public sealed class SaveBackupOperationResult
 /// PC 端跨设备通用存档导出与导入服务（零外部 NuGet 依赖）：
 /// - 在线模式：优先对接 BazaarServer /api/account/save-backup/export 与 /import（生成纯 JSON 跨端包，PC↔安卓 100% 互通，不含任何密钥/IP/邮箱）。
 /// - 离线模式：未启动本地服时可直接导出/恢复 standalone/bazaar.db + mods_state.json + 去敏后的本地偏好（绝不含 ServerBase/CustomServerUrl/hub-presets/Token）。
-/// - 全链路安全门禁：8 MB 体积上限、32 项条目上限、Zip-Slip/Zip-Bomb/危险后缀拦死、SHA-256 校验、导入前自动创建本地安全快照与失败自动回滚。
+/// - 全链路安全门禁：取消人为 8 MB/24 MB 体积小上限，改为流式校验与流式打包；保留 32 项条目上限、Zip-Slip/危险后缀拦截、SHA-256 校验、导入前自动创建本地安全快照与失败自动回滚。
 /// </summary>
 public static class SaveBackupService
 {
@@ -56,10 +56,10 @@ public static class SaveBackupService
     public const int MaxSupportedSchemaVersion = 10;
     public const string BackupFileExtension = ".bazaarsave.zip";
 
-    public const long MaxZipBytes = 8L * 1024 * 1024;
+    public const long MaxZipBytes = 512L * 1024 * 1024;
     public const int MaxEntries = 32;
-    public const long MaxSingleEntryBytes = 16L * 1024 * 1024;
-    public const long MaxTotalExtractedBytes = 24L * 1024 * 1024;
+    public const long MaxSingleEntryBytes = 1024L * 1024 * 1024;
+    public const long MaxTotalExtractedBytes = 1024L * 1024 * 1024;
 
     private static readonly byte[] SqliteMagicHeader = Encoding.ASCII.GetBytes("SQLite format 3\0");
 
@@ -128,7 +128,7 @@ public static class SaveBackupService
     }
 
     /// <summary>
-    /// 校验并探测本地 .bazaarsave.zip 文件。
+    /// 流式校验并探测本地 .bazaarsave.zip 文件（不整包读入内存，支持任意正常大小的单机数据库存档）。
     /// </summary>
     public static SaveBackupInspectionResult InspectAndValidateBackupZip(string zipPath)
     {
@@ -144,11 +144,11 @@ public static class SaveBackupService
         }
         if (fi.Length > MaxZipBytes)
         {
-            return FailInspect($"备份文件过大（{fi.Length / (1024.0 * 1024.0):F2} MB），超过安全上限 8 MB。");
+            return FailInspect($"备份文件过大（{fi.Length / (1024.0 * 1024.0):F2} MB），超过异常文件保护上限（{MaxZipBytes / (1024 * 1024)} MB）。");
         }
 
-        byte[] raw = File.ReadAllBytes(zipPath);
-        return InspectAndValidateBackupZipBytes(raw);
+        using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return InspectAndValidateBackupZipStream(fs, fi.Length);
     }
 
     /// <summary>
@@ -162,20 +162,36 @@ public static class SaveBackupService
         }
         if (zipBytes.Length > MaxZipBytes)
         {
-            return FailInspect($"备份文件超过安全大小上限（{MaxZipBytes / (1024 * 1024)} MB）。");
+            return FailInspect($"备份文件超过异常文件保护上限（{MaxZipBytes / (1024 * 1024)} MB）。");
         }
-        if (zipBytes[0] != (byte)'P' || zipBytes[1] != (byte)'K')
+        using var ms = new MemoryStream(zipBytes, writable: false);
+        return InspectAndValidateBackupZipStream(ms, zipBytes.Length);
+    }
+
+    private static SaveBackupInspectionResult InspectAndValidateBackupZipStream(Stream zipStream, long streamLength)
+    {
+        if (streamLength < 22)
+        {
+            return FailInspect("备份文件数据损坏或不是有效的 ZIP 压缩包。");
+        }
+
+        byte[] header2 = new byte[2];
+        if (zipStream.Read(header2, 0, 2) < 2 || header2[0] != (byte)'P' || header2[1] != (byte)'K')
         {
             return FailInspect("备份文件头不是标准 ZIP 格式。");
         }
+        zipStream.Position = 0;
 
         var result = new SaveBackupInspectionResult();
-        var fileContents = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var entryShas = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        byte[]? manifestBytes = null;
+        byte[]? accountJsonBytes = null;
+        byte[]? clientPrefsBytes = null;
+        bool dbMagicValid = false;
 
         try
         {
-            using var ms = new MemoryStream(zipBytes, writable: false);
-            using var archive = new ZipArchive(ms, ZipArchiveMode.Read, leaveOpen: false);
+            using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: true);
 
             if (archive.Entries.Count == 0)
             {
@@ -208,30 +224,46 @@ public static class SaveBackupService
 
                 if (entry.Length > MaxSingleEntryBytes)
                 {
-                    return FailInspect($"备份条目 {normalized} 声明解压体积超过单文件上限（16 MB）。");
+                    return FailInspect($"备份条目 {normalized} 声明解压体积超过单文件保护上限（{MaxSingleEntryBytes / (1024 * 1024)} MB）。");
                 }
 
-                byte[] bytes = ReadEntryWithCap(entry, MaxSingleEntryBytes, out string? readErr);
+                if (entryShas.ContainsKey(normalized))
+                {
+                    return FailInspect($"备份包存在重复条目：{normalized}");
+                }
+
+                bool captureSmallJson = normalized.Equals("manifest.json", StringComparison.OrdinalIgnoreCase)
+                    || normalized.Equals("account-save.json", StringComparison.OrdinalIgnoreCase)
+                    || normalized.Equals("client-prefs.json", StringComparison.OrdinalIgnoreCase);
+
+                (long entryBytes, string shaHex, byte[]? captured, byte[] headBytes, string? readErr) =
+                    InspectEntryStreaming(entry, MaxSingleEntryBytes, captureSmallJson);
                 if (readErr != null)
                 {
                     return FailInspect(readErr);
                 }
 
-                totalExtracted += bytes.Length;
+                totalExtracted += entryBytes;
                 if (totalExtracted > MaxTotalExtractedBytes)
                 {
-                    return FailInspect("备份包总解压体积超过安全上限（24 MB），疑似异常压缩包。");
+                    return FailInspect($"备份包总解压体积超过保护上限（{MaxTotalExtractedBytes / (1024 * 1024)} MB），疑似异常压缩包。");
                 }
 
-                if (!fileContents.TryAdd(normalized, bytes))
-                {
-                    return FailInspect($"备份包存在重复条目：{normalized}");
-                }
-
+                entryShas[normalized] = shaHex;
                 result.Entries.Add(normalized);
+
+                if (normalized.Equals("manifest.json", StringComparison.OrdinalIgnoreCase))
+                    manifestBytes = captured;
+                else if (normalized.Equals("account-save.json", StringComparison.OrdinalIgnoreCase))
+                    accountJsonBytes = captured;
+                else if (normalized.Equals("client-prefs.json", StringComparison.OrdinalIgnoreCase))
+                    clientPrefsBytes = captured;
+                else if (normalized.Equals("standalone/bazaar.db", StringComparison.OrdinalIgnoreCase))
+                    dbMagicValid = headBytes.Length >= SqliteMagicHeader.Length
+                        && headBytes.AsSpan(0, SqliteMagicHeader.Length).SequenceEqual(SqliteMagicHeader);
             }
 
-            result.EntryCount = fileContents.Count;
+            result.EntryCount = entryShas.Count;
             result.TotalUncompressedBytes = totalExtracted;
         }
         catch (InvalidDataException)
@@ -243,7 +275,7 @@ public static class SaveBackupService
             return FailInspect($"解析备份包失败：{ex.Message}");
         }
 
-        if (!fileContents.TryGetValue("manifest.json", out byte[]? manifestBytes))
+        if (manifestBytes == null)
         {
             return FailInspect("备份包缺少清单文件 manifest.json。");
         }
@@ -277,13 +309,15 @@ public static class SaveBackupService
             result.SchemaVersion = schemaVer;
             result.Source = TryGetString(root, "sourcePlatform") ?? TryGetString(root, "source") ?? string.Empty;
             result.ExportedAtUtc = TryGetString(root, "exportedAtUtc") ?? string.Empty;
-            result.PlayerName = TryGetString(root, "accountUsername") ?? TryGetString(root, "playerName") ?? string.Empty;
+            result.PlayerName = FirstNonEmpty(
+                TryGetString(root, "accountUsername"),
+                TryGetString(root, "playerName"),
+                TryReadPlayerNameFromPrefsBytes(clientPrefsBytes));
 
             // 若服务端清单提供 contentSha256 且包内含 account-save.json，强制核验摘要
             string? contentSha = TryGetString(root, "contentSha256");
-            if (!string.IsNullOrWhiteSpace(contentSha) && fileContents.TryGetValue("account-save.json", out byte[]? accPayload))
+            if (!string.IsNullOrWhiteSpace(contentSha) && entryShas.TryGetValue("account-save.json", out string? actualAccSha))
             {
-                string actualAccSha = ComputeSha256Hex(accPayload);
                 if (!string.Equals(actualAccSha, contentSha.Trim(), StringComparison.OrdinalIgnoreCase))
                 {
                     return FailInspect("account-save.json 完整性校验（contentSha256）失败，备份可能已损坏或被篡改。");
@@ -301,12 +335,11 @@ public static class SaveBackupService
                     if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(expectedSha)) continue;
 
                     string normPath = path.Replace('\\', '/').TrimStart('/');
-                    if (!fileContents.TryGetValue(normPath, out byte[]? payload))
+                    if (!entryShas.TryGetValue(normPath, out string? actualSha))
                     {
                         return FailInspect($"备份包缺少清单声明的文件：{normPath}");
                     }
 
-                    string actualSha = ComputeSha256Hex(payload);
                     if (!string.Equals(actualSha, expectedSha.Trim(), StringComparison.OrdinalIgnoreCase))
                     {
                         return FailInspect($"文件 {normPath} 完整性校验（SHA-256）失败，备份可能已损坏或被篡改。");
@@ -319,31 +352,26 @@ public static class SaveBackupService
             return FailInspect($"读取 manifest.json 失败：{ex.Message}");
         }
 
-        result.HasPortableAccountJson = fileContents.ContainsKey("account-save.json");
-        result.HasStandaloneDb = fileContents.ContainsKey("standalone/bazaar.db");
-        result.HasModsState = fileContents.ContainsKey("standalone/mods_state.json");
-        result.HasClientPrefs = fileContents.ContainsKey("client-prefs.json");
+        result.HasPortableAccountJson = entryShas.ContainsKey("account-save.json");
+        result.HasStandaloneDb = entryShas.ContainsKey("standalone/bazaar.db");
+        result.HasModsState = entryShas.ContainsKey("standalone/mods_state.json");
+        result.HasClientPrefs = entryShas.ContainsKey("client-prefs.json");
 
         if (!result.HasPortableAccountJson && !result.HasStandaloneDb)
         {
             return FailInspect("备份包既不含跨端存档 account-save.json，也不含单机数据库 standalone/bazaar.db。");
         }
 
-        if (result.HasStandaloneDb)
+        if (result.HasStandaloneDb && !dbMagicValid)
         {
-            byte[] dbBytes = fileContents["standalone/bazaar.db"];
-            if (dbBytes.Length < SqliteMagicHeader.Length ||
-                !dbBytes.AsSpan(0, SqliteMagicHeader.Length).SequenceEqual(SqliteMagicHeader))
-            {
-                return FailInspect("standalone/bazaar.db 不是合法的 SQLite 3 数据库文件。");
-            }
+            return FailInspect("standalone/bazaar.db 不是合法的 SQLite 3 数据库文件。");
         }
 
-        if (result.HasPortableAccountJson)
+        if (result.HasPortableAccountJson && accountJsonBytes != null)
         {
             try
             {
-                using JsonDocument _ = JsonDocument.Parse(fileContents["account-save.json"]);
+                using JsonDocument _ = JsonDocument.Parse(accountJsonBytes);
             }
             catch (Exception ex)
             {
@@ -379,136 +407,139 @@ public static class SaveBackupService
 
         try
         {
-            byte[] dbBytes = ReadFileShared(dbPath);
-            if (dbBytes.Length < SqliteMagicHeader.Length ||
-                !dbBytes.AsSpan(0, SqliteMagicHeader.Length).SequenceEqual(SqliteMagicHeader))
+            if (!HasSqliteHeaderMagicFile(dbPath))
             {
                 return FailOp("本地 bazaar.db 文件头异常，无法导出。");
             }
 
-            var payloadFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["standalone/bazaar.db"] = dbBytes
-            };
-
-            string walPath = Path.Combine(stateDir, "bazaar.db-wal");
-            if (File.Exists(walPath) && new FileInfo(walPath).Length > 0)
-            {
-                payloadFiles["standalone/bazaar.db-wal"] = ReadFileShared(walPath);
-            }
-
-            string shmPath = Path.Combine(stateDir, "bazaar.db-shm");
-            if (File.Exists(shmPath) && new FileInfo(shmPath).Length > 0)
-            {
-                payloadFiles["standalone/bazaar.db-shm"] = ReadFileShared(shmPath);
-            }
-
-            string modsStatePath = Path.Combine(stateDir, "mods_state.json");
-            if (File.Exists(modsStatePath))
-            {
-                payloadFiles["standalone/mods_state.json"] = ReadFileShared(modsStatePath);
-            }
-
-            // 仅导出严格去敏的客户端非敏感偏好（明确剥离 ServerBase / CustomServerUrl / SavedCustomServers / hub-presets / Token）
-            object sanitizedPrefs = new
-            {
-                exportedFrom = "BazaarHub",
-                hubVersion = string.IsNullOrWhiteSpace(hubVersion) ? LauncherConstants.HubVersion : hubVersion,
-                playerName = (playerName ?? string.Empty).Trim(),
-                performanceOptions = preferences?.PerformanceOptions != null
-                    ? new
-                    {
-                        preferences.PerformanceOptions.OptimizeBootConfig,
-                        preferences.PerformanceOptions.EnableNativeGfxJobs,
-                        preferences.PerformanceOptions.GcMaxTimeSliceMs,
-                        preferences.PerformanceOptions.JobWorkerCount,
-                        preferences.PerformanceOptions.TuneNativeMemoryAllocators,
-                        preferences.PerformanceOptions.ArgNoLog,
-                        preferences.PerformanceOptions.ArgGcIncremental,
-                        preferences.PerformanceOptions.ArgWindowModeBorderless,
-                        preferences.PerformanceOptions.ArgForceD3D11,
-                        preferences.PerformanceOptions.ArgHighProcessPriority,
-                        preferences.PerformanceOptions.OptimizeAddressablesSettings,
-                        preferences.PerformanceOptions.OptimizeBepInExLogging,
-                        preferences.PerformanceOptions.ApplyLauncherPerfSettings,
-                        preferences.PerformanceOptions.MaxForegroundFps,
-                        preferences.PerformanceOptions.BackgroundFps,
-                        preferences.PerformanceOptions.LazyLoadCosmetics,
-                        preferences.PerformanceOptions.ReduceHighConcurrencyVfx
-                    }
-                    : null
-            };
-            payloadFiles["client-prefs.json"] = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(sanitizedPrefs, JsonPretty));
-
-            long totalUncompressed = payloadFiles.Values.Sum(b => (long)b.Length);
-            if (totalUncompressed > MaxTotalExtractedBytes)
-            {
-                return FailOp($"本地存档体积过大（{totalUncompressed / (1024.0 * 1024.0):F2} MB），超过 24 MB 安全上限。");
-            }
-
-            var manifestFileItems = payloadFiles
-                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
-                .Select(kv => new
-                {
-                    path = kv.Key,
-                    sizeBytes = kv.Value.Length,
-                    sha256 = ComputeSha256Hex(kv.Value)
-                })
-                .ToList();
-
-            var manifest = new
-            {
-                format = BackupFormatId,
-                schemaVersion = CurrentSchemaVersion,
-                source = "pc-hub-offline",
-                hubVersion = string.IsNullOrWhiteSpace(hubVersion) ? LauncherConstants.HubVersion : hubVersion,
-                playerName = (playerName ?? string.Empty).Trim(),
-                exportedAtUtc = DateTime.UtcNow.ToString("O"),
-                containsPortableJson = false,
-                containsStandaloneDb = true,
-                files = manifestFileItems
-            };
-            byte[] manifestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(manifest, JsonPretty));
-
-            string? outDir = Path.GetDirectoryName(Path.GetFullPath(outputZipPath));
-            if (!string.IsNullOrWhiteSpace(outDir))
-            {
-                Directory.CreateDirectory(outDir);
-            }
-
-            string tmpZip = outputZipPath + $".tmp_{Guid.NewGuid():N}";
+            // 先流式快照到本地临时暂存目录，避免导出过程中并发修改且彻底不打包平台强相关的 bazaar.db-shm
+            string stageDir = Path.Combine(Path.GetTempPath(), $"bazaar_hub_export_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(stageDir);
             try
             {
-                using (var fs = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None))
-                using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false, Encoding.UTF8))
+                var stagedEntries = new List<(string ZipPath, string LocalPath, long SizeBytes, string Sha256)>();
+
+                void StageFile(string zipEntryName, string srcPath)
                 {
-                    WriteZipEntry(archive, "manifest.json", manifestBytes);
-                    foreach (KeyValuePair<string, byte[]> kv in payloadFiles.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+                    string tmpCopy = Path.Combine(stageDir, $"f_{stagedEntries.Count}_{Path.GetFileName(zipEntryName)}");
+                    (long len, string sha) = CopyFileSharedAndHash(srcPath, tmpCopy);
+                    stagedEntries.Add((zipEntryName, tmpCopy, len, sha));
+                }
+
+                StageFile("standalone/bazaar.db", dbPath);
+
+                string walPath = Path.Combine(stateDir, "bazaar.db-wal");
+                if (File.Exists(walPath) && new FileInfo(walPath).Length > 0)
+                {
+                    StageFile("standalone/bazaar.db-wal", walPath);
+                }
+
+                string modsStatePath = Path.Combine(stateDir, "mods_state.json");
+                if (File.Exists(modsStatePath))
+                {
+                    StageFile("standalone/mods_state.json", modsStatePath);
+                }
+
+                string cleanPlayer = (playerName ?? string.Empty).Trim();
+                // 仅导出严格去敏的客户端非敏感偏好（明确剥离 ServerBase / CustomServerUrl / SavedCustomServers / hub-presets / Token）
+                object sanitizedPrefs = new
+                {
+                    exportedFrom = "BazaarHub",
+                    hubVersion = string.IsNullOrWhiteSpace(hubVersion) ? LauncherConstants.HubVersion : hubVersion,
+                    playerName = cleanPlayer,
+                    performanceOptions = preferences?.PerformanceOptions != null
+                        ? new
+                        {
+                            preferences.PerformanceOptions.OptimizeBootConfig,
+                            preferences.PerformanceOptions.EnableNativeGfxJobs,
+                            preferences.PerformanceOptions.GcMaxTimeSliceMs,
+                            preferences.PerformanceOptions.JobWorkerCount,
+                            preferences.PerformanceOptions.TuneNativeMemoryAllocators,
+                            preferences.PerformanceOptions.ArgNoLog,
+                            preferences.PerformanceOptions.ArgGcIncremental,
+                            preferences.PerformanceOptions.ArgWindowModeBorderless,
+                            preferences.PerformanceOptions.ArgForceD3D11,
+                            preferences.PerformanceOptions.ArgHighProcessPriority,
+                            preferences.PerformanceOptions.OptimizeAddressablesSettings,
+                            preferences.PerformanceOptions.OptimizeBepInExLogging,
+                            preferences.PerformanceOptions.ApplyLauncherPerfSettings,
+                            preferences.PerformanceOptions.MaxForegroundFps,
+                            preferences.PerformanceOptions.BackgroundFps,
+                            preferences.PerformanceOptions.LazyLoadCosmetics,
+                            preferences.PerformanceOptions.ReduceHighConcurrencyVfx
+                        }
+                        : null
+                };
+                byte[] prefsBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(sanitizedPrefs, JsonPretty));
+                string prefsStage = Path.Combine(stageDir, "client-prefs.json");
+                File.WriteAllBytes(prefsStage, prefsBytes);
+                stagedEntries.Add(("client-prefs.json", prefsStage, prefsBytes.Length, ComputeSha256Hex(prefsBytes)));
+
+                var manifestFileItems = stagedEntries
+                    .OrderBy(x => x.ZipPath, StringComparer.OrdinalIgnoreCase)
+                    .Select(x => new
                     {
-                        WriteZipEntry(archive, kv.Key, kv.Value);
-                    }
-                }
+                        path = x.ZipPath,
+                        sizeBytes = x.SizeBytes,
+                        sha256 = x.Sha256
+                    })
+                    .ToList();
 
-                long zipLen = new FileInfo(tmpZip).Length;
-                if (zipLen > MaxZipBytes)
+                var manifest = new
                 {
-                    return FailOp($"打包后的备份超过 8 MB 上限（实际 {zipLen / (1024.0 * 1024.0):F2} MB）。");
+                    format = BackupFormatId,
+                    schemaVersion = CurrentSchemaVersion,
+                    source = "pc-hub-offline",
+                    sourcePlatform = "pc-hub-offline",
+                    hubVersion = string.IsNullOrWhiteSpace(hubVersion) ? LauncherConstants.HubVersion : hubVersion,
+                    accountUsername = cleanPlayer,
+                    playerName = cleanPlayer,
+                    exportedAtUtc = DateTime.UtcNow.ToString("O"),
+                    containsPortableJson = false,
+                    containsStandaloneDb = true,
+                    hasStandaloneDb = true,
+                    files = manifestFileItems
+                };
+                byte[] manifestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(manifest, JsonPretty));
+
+                string? outDir = Path.GetDirectoryName(Path.GetFullPath(outputZipPath));
+                if (!string.IsNullOrWhiteSpace(outDir))
+                {
+                    Directory.CreateDirectory(outDir);
                 }
 
-                File.Move(tmpZip, outputZipPath, overwrite: true);
+                string tmpZip = outputZipPath + $".tmp_{Guid.NewGuid():N}";
+                try
+                {
+                    using (var fs = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None))
+                    using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false, Encoding.UTF8))
+                    {
+                        WriteZipEntry(archive, "manifest.json", manifestBytes);
+                        foreach (var item in stagedEntries.OrderBy(x => x.ZipPath, StringComparer.OrdinalIgnoreCase))
+                        {
+                            WriteZipEntryFromFile(archive, item.ZipPath, item.LocalPath);
+                        }
+                    }
+
+                    File.Move(tmpZip, outputZipPath, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
+                }
+
+                return new SaveBackupOperationResult
+                {
+                    Success = true,
+                    OutputPath = Path.GetFullPath(outputZipPath),
+                    UsedServerApi = false,
+                    Message = $"已导出离线单机存档备份：{Path.GetFileName(outputZipPath)}（不含私服地址与登录密钥，可在 PC 或安卓端导入）。"
+                };
             }
             finally
             {
-                try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
+                try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true); } catch { }
             }
-
-            return new SaveBackupOperationResult
-            {
-                Success = true,
-                OutputPath = Path.GetFullPath(outputZipPath),
-                UsedServerApi = false,
-                Message = $"已导出离线单机存档备份：{Path.GetFileName(outputZipPath)}（不含私服地址与登录密钥，可在 PC 或安卓端导入）。"
-            };
         }
         catch (Exception ex)
         {
@@ -568,41 +599,71 @@ public static class SaveBackupService
             log?.Invoke($"[存档导入] 已自动创建导入前安全快照：{autoSnapPath}");
         }
 
-        // 2. 提取目标文件到临时目录后原子替换，异常时从自动快照回滚
+        // 2. 流式提取目标文件到临时文件后原子替换（严禁还原跨平台 bazaar.db-shm），异常时从自动快照回滚
         try
         {
-            var extracted = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-            using (var archive = ZipFile.OpenRead(zipPath))
+            string? dbTmp = null;
+            string? walTmp = null;
+            string? modsTmp = null;
+            try
             {
-                foreach (ZipArchiveEntry entry in archive.Entries)
+                using (var archive = ZipFile.OpenRead(zipPath))
                 {
-                    string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
-                    if (norm is "standalone/bazaar.db" or "standalone/bazaar.db-wal" or "standalone/bazaar.db-shm" or "standalone/mods_state.json")
+                    foreach (ZipArchiveEntry entry in archive.Entries)
                     {
-                        byte[] bytes = ReadEntryWithCap(entry, MaxSingleEntryBytes, out string? err);
-                        if (err != null) throw new InvalidOperationException(err);
-                        extracted[norm] = bytes;
+                        string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
+                        if (norm.Equals("standalone/bazaar.db", StringComparison.OrdinalIgnoreCase))
+                        {
+                            dbTmp = ExtractEntryToTempFile(entry, Path.Combine(stateDir, "bazaar.db"), MaxSingleEntryBytes);
+                        }
+                        else if (norm.Equals("standalone/bazaar.db-wal", StringComparison.OrdinalIgnoreCase))
+                        {
+                            walTmp = ExtractEntryToTempFile(entry, Path.Combine(stateDir, "bazaar.db-wal"), MaxSingleEntryBytes);
+                        }
+                        else if (norm.Equals("standalone/mods_state.json", StringComparison.OrdinalIgnoreCase))
+                        {
+                            modsTmp = ExtractEntryToTempFile(entry, Path.Combine(stateDir, "mods_state.json"), MaxSingleEntryBytes);
+                        }
                     }
                 }
+
+                if (string.IsNullOrEmpty(dbTmp) || !File.Exists(dbTmp))
+                {
+                    throw new InvalidOperationException("备份包缺少 standalone/bazaar.db。");
+                }
+
+                File.Move(dbTmp, Path.Combine(stateDir, "bazaar.db"), overwrite: true);
+                dbTmp = null;
+
+                string walTarget = Path.Combine(stateDir, "bazaar.db-wal");
+                if (!string.IsNullOrEmpty(walTmp) && File.Exists(walTmp))
+                {
+                    File.Move(walTmp, walTarget, overwrite: true);
+                    walTmp = null;
+                }
+                else if (File.Exists(walTarget))
+                {
+                    File.Delete(walTarget);
+                }
+
+                // 始终清理目标目录旧 bazaar.db-shm（SQLite 打开时自动重建本机安全索引，避免跨端冲突）
+                string shmTarget = Path.Combine(stateDir, "bazaar.db-shm");
+                if (File.Exists(shmTarget))
+                {
+                    File.Delete(shmTarget);
+                }
+
+                if (!string.IsNullOrEmpty(modsTmp) && File.Exists(modsTmp))
+                {
+                    File.Move(modsTmp, Path.Combine(stateDir, "mods_state.json"), overwrite: true);
+                    modsTmp = null;
+                }
             }
-
-            WriteAtomicFile(Path.Combine(stateDir, "bazaar.db"), extracted["standalone/bazaar.db"]);
-
-            string walTarget = Path.Combine(stateDir, "bazaar.db-wal");
-            if (extracted.TryGetValue("standalone/bazaar.db-wal", out byte[]? walBytes))
-                WriteAtomicFile(walTarget, walBytes);
-            else if (File.Exists(walTarget))
-                File.Delete(walTarget);
-
-            string shmTarget = Path.Combine(stateDir, "bazaar.db-shm");
-            if (extracted.TryGetValue("standalone/bazaar.db-shm", out byte[]? shmBytes))
-                WriteAtomicFile(shmTarget, shmBytes);
-            else if (File.Exists(shmTarget))
-                File.Delete(shmTarget);
-
-            if (extracted.TryGetValue("standalone/mods_state.json", out byte[]? modsBytes))
+            finally
             {
-                WriteAtomicFile(Path.Combine(stateDir, "mods_state.json"), modsBytes);
+                try { if (!string.IsNullOrEmpty(dbTmp) && File.Exists(dbTmp)) File.Delete(dbTmp); } catch { }
+                try { if (!string.IsNullOrEmpty(walTmp) && File.Exists(walTmp)) File.Delete(walTmp); } catch { }
+                try { if (!string.IsNullOrEmpty(modsTmp) && File.Exists(modsTmp)) File.Delete(modsTmp); } catch { }
             }
 
             log?.Invoke($"[存档导入] 已完成本地单机存档恢复：{stateDir}");
@@ -727,10 +788,10 @@ public static class SaveBackupService
         string url = $"{serverBase.TrimEnd('/')}/api/account/save-backup/import";
         try
         {
-            byte[] zipBytes = File.ReadAllBytes(zipPath);
+            using var fileStream = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
             using var req = new HttpRequestMessage(HttpMethod.Post, url)
             {
-                Content = new ByteArrayContent(zipBytes)
+                Content = new StreamContent(fileStream, 65536)
             };
             req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
             AttachPlayerHeaders(req, playerName);
@@ -790,8 +851,10 @@ public static class SaveBackupService
     {
         if (string.IsNullOrWhiteSpace(playerName)) return;
         string trimmed = playerName.Trim();
-        string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(trimmed));
-        req.Headers.TryAddWithoutValidation("X-Bazaar-Username-Utf8", b64);
+        // 严格对齐服务端 CustomRuleEndpoints.ResolveUsernameFromHeaders：
+        // X-Bazaar-Username-Utf8 为 RFC3986 百分号 UTF-8 编码，X-Username-B64 为 Base64 UTF-8 兜底
+        req.Headers.TryAddWithoutValidation("X-Bazaar-Username-Utf8", Uri.EscapeDataString(trimmed));
+        req.Headers.TryAddWithoutValidation("X-Username-B64", Convert.ToBase64String(Encoding.UTF8.GetBytes(trimmed)));
     }
 
     private static async Task<string> ReadErrorSummaryAsync(HttpResponseMessage resp, CancellationToken ct)
@@ -834,17 +897,15 @@ public static class SaveBackupService
             {
                 "standalone/bazaar.db" => Path.Combine(stateDir, "bazaar.db"),
                 "standalone/bazaar.db-wal" => Path.Combine(stateDir, "bazaar.db-wal"),
-                "standalone/bazaar.db-shm" => Path.Combine(stateDir, "bazaar.db-shm"),
                 "standalone/mods_state.json" => Path.Combine(stateDir, "mods_state.json"),
                 _ => null
             };
             if (target == null) continue;
-            byte[] bytes = ReadEntryWithCap(entry, MaxSingleEntryBytes, out string? err);
-            if (err == null)
-            {
-                WriteAtomicFile(target, bytes);
-            }
+            string tmp = ExtractEntryToTempFile(entry, target, MaxSingleEntryBytes);
+            File.Move(tmp, target, overwrite: true);
         }
+        string shmTarget = Path.Combine(stateDir, "bazaar.db-shm");
+        try { if (File.Exists(shmTarget)) File.Delete(shmTarget); } catch { }
     }
 
     private static void RotateAutoSnapshots(string snapshotDir, int keep)
@@ -913,12 +974,17 @@ public static class SaveBackupService
         return normalized;
     }
 
-    private static byte[] ReadEntryWithCap(ZipArchiveEntry entry, long maxBytes, out string? error)
+    private static (long Bytes, string Sha256Hex, byte[]? Captured, byte[] HeadBytes, string? Error) InspectEntryStreaming(
+        ZipArchiveEntry entry,
+        long maxBytes,
+        bool captureBytes)
     {
-        error = null;
         using Stream stream = entry.Open();
-        using var ms = new MemoryStream();
-        byte[] buf = new byte[16384];
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var captureMs = captureBytes ? new MemoryStream() : null;
+        byte[] buf = new byte[65536];
+        byte[] head = new byte[SqliteMagicHeader.Length];
+        int headFilled = 0;
         long total = 0;
         int read;
         while ((read = stream.Read(buf, 0, buf.Length)) > 0)
@@ -926,20 +992,114 @@ public static class SaveBackupService
             total += read;
             if (total > maxBytes)
             {
-                error = $"备份条目 {entry.FullName} 实际解压体积超出上限（{maxBytes / (1024 * 1024)} MB），疑似 Zip-Bomb。";
-                return Array.Empty<byte>();
+                return (total, string.Empty, null, Array.Empty<byte>(),
+                    $"备份条目 {entry.FullName} 实际解压体积超出保护上限（{maxBytes / (1024 * 1024)} MB），疑似异常压缩包。");
             }
-            ms.Write(buf, 0, read);
+            hasher.AppendData(buf, 0, read);
+            if (headFilled < head.Length)
+            {
+                int copy = Math.Min(read, head.Length - headFilled);
+                Buffer.BlockCopy(buf, 0, head, headFilled, copy);
+                headFilled += copy;
+            }
+            captureMs?.Write(buf, 0, read);
         }
-        return ms.ToArray();
+
+        string shaHex = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+        byte[] finalHead = headFilled == head.Length ? head : head[..headFilled];
+        return (total, shaHex, captureMs?.ToArray(), finalHead, null);
     }
 
-    private static byte[] ReadFileShared(string path)
+    private static string ExtractEntryToTempFile(ZipArchiveEntry entry, string targetPath, long maxBytes)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var ms = new MemoryStream();
-        fs.CopyTo(ms);
-        return ms.ToArray();
+        string tmp = targetPath + $".tmp_{Guid.NewGuid():N}";
+        try
+        {
+            using Stream inStream = entry.Open();
+            using var outFs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
+            byte[] buf = new byte[65536];
+            long total = 0;
+            int read;
+            while ((read = inStream.Read(buf, 0, buf.Length)) > 0)
+            {
+                total += read;
+                if (total > maxBytes)
+                {
+                    throw new InvalidOperationException($"备份条目 {entry.FullName} 解压体积超出保护上限（{maxBytes / (1024 * 1024)} MB）。");
+                }
+                outFs.Write(buf, 0, read);
+            }
+            return tmp;
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
+    }
+
+    private static bool HasSqliteHeaderMagicFile(string filePath)
+    {
+        try
+        {
+            byte[] header = new byte[SqliteMagicHeader.Length];
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int read = fs.Read(header, 0, header.Length);
+            return read == SqliteMagicHeader.Length && header.AsSpan().SequenceEqual(SqliteMagicHeader);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static (long SizeBytes, string Sha256Hex) CopyFileSharedAndHash(string srcPath, string dstPath)
+    {
+        using var src = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var dst = new FileStream(dstPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buf = new byte[65536];
+        long total = 0;
+        int read;
+        while ((read = src.Read(buf, 0, buf.Length)) > 0)
+        {
+            dst.Write(buf, 0, read);
+            hasher.AppendData(buf, 0, read);
+            total += read;
+        }
+        return (total, Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant());
+    }
+
+    private static void WriteZipEntryFromFile(ZipArchive archive, string entryName, string filePath)
+    {
+        ZipArchiveEntry entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
+        using Stream dst = entry.Open();
+        using var src = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        src.CopyTo(dst, 65536);
+    }
+
+    private static string FirstNonEmpty(params string?[] values)
+    {
+        foreach (string? v in values)
+        {
+            if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+        }
+        return string.Empty;
+    }
+
+    private static string? TryReadPlayerNameFromPrefsBytes(byte[]? prefsBytes)
+    {
+        if (prefsBytes == null || prefsBytes.Length == 0) return null;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(prefsBytes);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            return TryGetString(doc.RootElement, "playerName") ?? TryGetString(doc.RootElement, "accountUsername");
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static void WriteAtomicFile(string targetPath, byte[] bytes)

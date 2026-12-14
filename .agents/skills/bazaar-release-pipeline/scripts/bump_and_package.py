@@ -189,6 +189,31 @@ def _normalize_remote_preset_url(raw_url: str | None) -> str:
     return f"{parsed.scheme}://{netloc}{path}".rstrip("/")
 
 
+def resolve_oss_public_config(root: Path | None = None) -> tuple[str, str]:
+    """
+    仅从本机私有 tools/oss.local.json 读取公开下载基址与 ECDSA P-256 验签公钥
+    （严禁读取或注入任何 AccessKey ID / Secret；无文件时返回空串，开源脱敏构建 0 泄露）。
+    """
+    base = root or Path(__file__).resolve().parents[4]
+    oss_path = base / "tools" / "oss.local.json"
+    if not oss_path.is_file():
+        return "", ""
+    try:
+        cfg = json.loads(oss_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(cfg, dict):
+            return "", ""
+        pub_url = _normalize_remote_preset_url(str(cfg.get("publicBaseUrl") or ""))
+        if not pub_url:
+            bucket = str(cfg.get("bucket") or "").strip()
+            endpoint = str(cfg.get("endpoint") or "").strip().replace("https://", "").replace("http://", "").strip("/")
+            if bucket and endpoint:
+                pub_url = _normalize_remote_preset_url(f"https://{bucket}.{endpoint}")
+        pubkey_b64 = str(cfg.get("manifestPublicKeyB64") or "").strip()
+        return pub_url, pubkey_b64
+    except Exception:
+        return "", ""
+
+
 def resolve_deploy_remote_preset(deploy_cfg_path: Path | None = None) -> dict | None:
     """
     仅从本机私有 ~/.bazaar-deploy.json 动态派生外置 hub-presets.json 字典（绝不硬编码私服 IP 或输出真实地址）。
@@ -221,7 +246,7 @@ def resolve_deploy_remote_preset(deploy_cfg_path: Path | None = None) -> dict | 
     if not remote_url:
         return None
 
-    return {
+    preset_obj: dict = {
         "defaultRemote": {
             "enabled": True,
             "name": str(cfg.get("presetName") or "大盗扎官方云服"),
@@ -230,6 +255,13 @@ def resolve_deploy_remote_preset(deploy_cfg_path: Path | None = None) -> dict | 
             "url": remote_url,
         }
     }
+    oss_pub_url, oss_pubkey_b64 = resolve_oss_public_config()
+    if oss_pub_url or oss_pubkey_b64:
+        preset_obj["oss"] = {
+            "publicBaseUrl": oss_pub_url,
+            "manifestPublicKeyB64": oss_pubkey_b64,
+        }
+    return preset_obj
 
 
 def resolve_deploy_remote_url(deploy_cfg_path: Path | None = None) -> str:
@@ -439,6 +471,13 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
     ]
     if deploy_remote_url:
         hub_publish_cmd.append(f"-p:BazaarDefaultRemoteUrl={deploy_remote_url}")
+    oss_pub_url, oss_pubkey_b64 = resolve_oss_public_config(root)
+    if oss_pub_url:
+        hub_publish_cmd.append(f"-p:BazaarDefaultOssPublicUrl={oss_pub_url}")
+    if oss_pubkey_b64:
+        hub_publish_cmd.append(f"-p:BazaarOssManifestPublicKeyB64={oss_pubkey_b64}")
+    if oss_pub_url or oss_pubkey_b64:
+        print("[INFO] Injecting build-time OSS public URL & ECDSA verify key into BazaarHub from tools/oss.local.json (zero secrets)")
     run_cmd(hub_publish_cmd, root, redact_tokens=redact_list)
 
     # 2b. 若本机存在 ~/.bazaar-deploy.json，生成外置 hub-presets.json 写入非 Git 追踪的发布目录与本机运行目录

@@ -1249,8 +1249,13 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
                     }
                 }
                 var gameInstType = HarmonyLib.AccessTools.TypeByName("TheBazaar.GameInstance");
-                var goBackM = gameInstType?.GetMethod("GoBackToMainMenu", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
-                goBackM?.Invoke(null, null);
+                var giInstanceProp = gameInstType?.GetProperty("Instance", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                var giInstance = giInstanceProp?.GetValue(null);
+                var goBackM = gameInstType?.GetMethod("GoBackToMainMenu", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                if (giInstance != null && goBackM != null)
+                {
+                    goBackM.Invoke(giInstance, null);
+                }
             }
             catch (Exception ex)
             {

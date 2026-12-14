@@ -41,9 +41,13 @@ public sealed class QuickLaunchPage : UserControl
 
     private readonly StatusPill _pillSaveBadge;
     private readonly Label _lblSaveDirPath;
+    private readonly GoldButton _btnCloudSave;
+    private readonly GoldButton _btnSaveTransfer;
     private readonly GoldButton _btnExportSave;
     private readonly GoldButton _btnImportSave;
+    private readonly GoldButton _btnCheckOnlineUpdate;
     private readonly GoldButton _btnCleanResiduals;
+    private readonly ToolTip _cloudSaveToolTip = HubTheme.CreateDarkToolTip();
 
     private readonly Dictionary<ServerMode, ServerProbeResult> _latestProbes = new();
     private ServerMode _selectedMode;
@@ -63,6 +67,9 @@ public sealed class QuickLaunchPage : UserControl
     public event Action? ToggleLocalServerRequested;
     public event Action? ExportSaveBackupRequested;
     public event Action? ImportSaveBackupRequested;
+    public event Action? CloudSaveRequested;
+    public event Action? SaveTransferRequested;
+    public event Action? CheckOnlineUpdateRequested;
     public event Action? OpenSaveDirRequested;
     public event Action? CleanResidualsRequested;
     public event Action? ShowUpdateGuideRequested;
@@ -725,7 +732,7 @@ public sealed class QuickLaunchPage : UserControl
         var saveCard = new GoldCardPanel
         {
             Dock = DockStyle.Top,
-            Height = 132,
+            Height = 176,
             Margin = new Padding(0, 14, 0, 0),
             Padding = new Padding(18, 12, 18, 12)
         };
@@ -734,13 +741,14 @@ public sealed class QuickLaunchPage : UserControl
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 3,
+            RowCount = 4,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
         saveLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         saveLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var saveHeaderRow = new TableLayoutPanel
@@ -756,7 +764,7 @@ public sealed class QuickLaunchPage : UserControl
 
         saveHeaderRow.Controls.Add(new Label
         {
-            Text = "存档备份与维护（支持 PC 与安卓互通）",
+            Text = "存档与在线更新（支持 PC 与手机互通）",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             Dock = DockStyle.Fill,
@@ -776,31 +784,52 @@ public sealed class QuickLaunchPage : UserControl
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
             AutoEllipsis = true,
-            Margin = new Padding(0, 2, 0, 4)
+            Margin = new Padding(0, 0, 0, 4)
         };
         saveLayout.Controls.Add(_lblSaveDirPath, 0, 1);
 
-        var saveBtnRow = new TableLayoutPanel
+        // 第一行高频操作：云存档 / 口令传存档 / 导出存档 / 导入存档 / 检查更新
+        var savePrimaryRow = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 5,
             RowCount = 1,
             BackColor = Color.Transparent,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 0, 0, 4)
         };
-        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
-        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
-        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
-        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
-        saveBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 24));
+        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 21));
+        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 18));
+        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 18));
+        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 19));
+
+        _btnCloudSave = new GoldButton
+        {
+            Text = "☁️ 云存档",
+            Variant = GoldButtonVariant.PrimaryGold,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 2, 5, 2)
+        };
+        _btnCloudSave.Click += (_, _) => CloudSaveRequested?.Invoke();
+        _cloudSaveToolTip.SetToolTip(_btnCloudSave, "登录账号后，可在电脑和手机之间一键同步存档。");
+
+        _btnSaveTransfer = new GoldButton
+        {
+            Text = "口令传存档",
+            Variant = GoldButtonVariant.OutlineGold,
+            Icon = HubIconKind.ServerCloud,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(2, 2, 5, 2)
+        };
+        _btnSaveTransfer.Click += (_, _) => SaveTransferRequested?.Invoke();
 
         _btnExportSave = new GoldButton
         {
             Text = "导出存档",
-            Variant = GoldButtonVariant.PrimaryGold,
+            Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Download,
             Dock = DockStyle.Fill,
-            Margin = new Padding(0, 2, 6, 2)
+            Margin = new Padding(2, 2, 5, 2)
         };
         _btnExportSave.Click += (_, _) => ExportSaveBackupRequested?.Invoke();
 
@@ -810,9 +839,39 @@ public sealed class QuickLaunchPage : UserControl
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Upload,
             Dock = DockStyle.Fill,
-            Margin = new Padding(3, 2, 6, 2)
+            Margin = new Padding(2, 2, 5, 2)
         };
         _btnImportSave.Click += (_, _) => ImportSaveBackupRequested?.Invoke();
+
+        _btnCheckOnlineUpdate = new GoldButton
+        {
+            Text = "检查更新",
+            Variant = GoldButtonVariant.OutlineGold,
+            Icon = HubIconKind.Sync,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(2, 2, 0, 2)
+        };
+        _btnCheckOnlineUpdate.Click += (_, _) => CheckOnlineUpdateRequested?.Invoke();
+
+        savePrimaryRow.Controls.Add(_btnCloudSave, 0, 0);
+        savePrimaryRow.Controls.Add(_btnSaveTransfer, 1, 0);
+        savePrimaryRow.Controls.Add(_btnExportSave, 2, 0);
+        savePrimaryRow.Controls.Add(_btnImportSave, 3, 0);
+        savePrimaryRow.Controls.Add(_btnCheckOnlineUpdate, 4, 0);
+        saveLayout.Controls.Add(savePrimaryRow, 0, 2);
+
+        // 第二行日常维护：打开存档目录 / 清理更新残留 / 更新与存档说明
+        var saveSecondaryRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+        saveSecondaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34f));
+        saveSecondaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+        saveSecondaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
 
         var btnOpenSaveDir = new GoldButton
         {
@@ -820,7 +879,7 @@ public sealed class QuickLaunchPage : UserControl
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Folder,
             Dock = DockStyle.Fill,
-            Margin = new Padding(3, 2, 6, 2)
+            Margin = new Padding(0, 2, 6, 2)
         };
         btnOpenSaveDir.Click += (_, _) => OpenSaveDirRequested?.Invoke();
 
@@ -844,12 +903,10 @@ public sealed class QuickLaunchPage : UserControl
         };
         btnUpdateGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
 
-        saveBtnRow.Controls.Add(_btnExportSave, 0, 0);
-        saveBtnRow.Controls.Add(_btnImportSave, 1, 0);
-        saveBtnRow.Controls.Add(btnOpenSaveDir, 2, 0);
-        saveBtnRow.Controls.Add(_btnCleanResiduals, 3, 0);
-        saveBtnRow.Controls.Add(btnUpdateGuide, 4, 0);
-        saveLayout.Controls.Add(saveBtnRow, 0, 2);
+        saveSecondaryRow.Controls.Add(btnOpenSaveDir, 0, 0);
+        saveSecondaryRow.Controls.Add(_btnCleanResiduals, 1, 0);
+        saveSecondaryRow.Controls.Add(btnUpdateGuide, 2, 0);
+        saveLayout.Controls.Add(saveSecondaryRow, 0, 3);
 
         saveCard.Controls.Add(saveLayout);
         root.Controls.Add(saveCard);
@@ -863,6 +920,7 @@ public sealed class QuickLaunchPage : UserControl
     public ServerMode SelectedMode => _selectedMode;
     public string CustomServerUrl => _txtCustomUrl.Text.Trim();
     public string PlayerNameInput => _txtPlayerName.Text.Trim();
+    public void SetPlayerNameInput(string playerName) => _txtPlayerName.Text = playerName?.Trim() ?? string.Empty;
     public bool AutoSyncBeforeLaunch => _chkAutoSync.Checked;
     public bool AcceptServerMods => _chkAcceptServerMods.Checked;
     public bool BypassSteam => _chkBypassSteam.Checked;
@@ -1182,9 +1240,45 @@ public sealed class QuickLaunchPage : UserControl
 
     public void SetSaveBackupBusy(bool busy)
     {
+        _btnCloudSave.Enabled = !busy;
+        _btnSaveTransfer.Enabled = !busy;
         _btnExportSave.Enabled = !busy;
         _btnImportSave.Enabled = !busy;
         _btnCleanResiduals.Enabled = !busy;
+    }
+
+    public void SetCloudSaveHasNewerBadge(bool hasNewer, string? tooltip)
+    {
+        _btnCloudSave.Text = hasNewer ? "云存档 · 有新版" : "☁️ 云存档";
+        string tip = !string.IsNullOrWhiteSpace(tooltip)
+            ? tooltip.Trim()
+            : (hasNewer
+                ? "检测到另一台设备上传了新存档，点击可查看并恢复。"
+                : "登录账号后，可在电脑和手机之间一键同步存档。");
+        _cloudSaveToolTip.SetToolTip(_btnCloudSave, tip);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _cloudSaveToolTip.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    public void SetOnlineUpdateBusy(bool busy, string? statusText = null, int? progressPercent = null)
+    {
+        _btnCheckOnlineUpdate.Enabled = !busy;
+        _btnCheckOnlineUpdate.Text = busy ? "检查中..." : "检查更新";
+        if (!string.IsNullOrWhiteSpace(statusText))
+        {
+            _lblActionStatus.Text = statusText;
+        }
+        if (progressPercent.HasValue)
+        {
+            _progressBar.Value = Math.Clamp(progressPercent.Value, 0, 100);
+        }
     }
 
     private void RefreshHeroNetPill()

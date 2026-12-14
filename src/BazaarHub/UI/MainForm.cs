@@ -33,7 +33,10 @@ public sealed class MainForm : Form
     private readonly StandaloneServerHost _standaloneHost = new();
     private readonly DiagnosticsExportService _diagService = new();
     private readonly CommunityModClient _communityClient = new();
+    private readonly OssOnlineUpdateService _ossUpdateService = new();
     private readonly HttpClient _saveBackupHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private readonly HttpClient _saveTransferHttp = new() { Timeout = TimeSpan.FromMinutes(5) };
+    private readonly CloudSaveSyncService _cloudSaveService;
     private readonly ToolTip _toolTip = HubTheme.CreateDarkToolTip();
 
     private readonly NavSidebarButton _navLaunch;
@@ -73,6 +76,8 @@ public sealed class MainForm : Form
     private bool _isExportingDiagnostics;
     private bool _isTransferringMod;
     private bool _isBusySaveOperation;
+    private bool _isCheckingOnlineUpdate;
+    private bool _skipCloseConfirmForRestart;
     private bool _resourcesDisposed;
     private bool _communityModsLoadedOnce;
     private bool _perfOptionsEditedInHub;
@@ -85,6 +90,7 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
+        _cloudSaveService = new CloudSaveSyncService(_saveTransferHttp);
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = $"大盗扎自建服启动器 · BazaarHub v{LauncherConstants.HubVersion}";
         (_brandIconBitmap, _appWindowIcon) = LoadEmbeddedBrandIcons();
@@ -507,6 +513,9 @@ public sealed class MainForm : Form
         _launchPage.ToggleLocalServerRequested += async () => await ToggleStandaloneServerAsync();
         _launchPage.ExportSaveBackupRequested += async () => await ExportSaveBackupAsync();
         _launchPage.ImportSaveBackupRequested += async () => await ImportSaveBackupAsync();
+        _launchPage.CloudSaveRequested += OpenCloudSaveDialog;
+        _launchPage.SaveTransferRequested += OpenSaveTransferDialog;
+        _launchPage.CheckOnlineUpdateRequested += async () => await CheckAndApplyOnlineUpdateAsync();
         _launchPage.OpenSaveDirRequested += OpenSaveStateDirectory;
         _launchPage.CleanResidualsRequested += RunCleanUpdateResiduals;
         _launchPage.ShowUpdateGuideRequested += ShowPcUpdateAndSaveGuideDialog;
@@ -661,6 +670,7 @@ public sealed class MainForm : Form
             LocateGame(forceFullScan: false);
             RefreshSaveDirectoryDisplay();
             await RefreshAllServerProbesAsync();
+            _ = ProbeCloudSaveNewerSilentlyAsync();
         }
         catch (OperationCanceledException) when (IsClosingOrDisposed)
         {
@@ -2273,6 +2283,35 @@ public sealed class MainForm : Form
         }
     }
 
+    private async Task<SaveBackupOperationResult> ExportCurrentSaveToFileAsync(string targetPath, CancellationToken cancellationToken)
+    {
+        string playerName = _launchPage.PlayerNameInput;
+        ServerMode mode = _launchPage.SelectedMode;
+
+        if (mode is ServerMode.PresetRemote or ServerMode.CustomServer)
+        {
+            string serverBase = ResolveActiveServerBase(mode);
+            AppendLog($"[存档导出] 正在从已连接服务端导出跨端通用存档：{serverBase}...");
+            return await SaveBackupService.ExportFromServerAsync(
+                _saveBackupHttp, serverBase, playerName, targetPath, cancellationToken);
+        }
+
+        if (_standaloneHost.IsManagedServerRunning)
+        {
+            string localBase = _standaloneHost.ActiveBaseUrl;
+            AppendLog($"[存档导出] 本地单机服运行中，正在通过服务端接口导出纯 JSON 跨端存档：{localBase}...");
+            return await SaveBackupService.ExportFromServerAsync(
+                _saveBackupHttp, localBase, playerName, targetPath, cancellationToken);
+        }
+
+        (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+        string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, AppendLog);
+        RefreshSaveDirectoryDisplay();
+        AppendLog($"[存档导出] 正在离线打包独立单机存档目录：{stateDir}...");
+        return SaveBackupService.ExportOfflineStandaloneBackup(
+            stateDir, targetPath, _preferences, playerName, LauncherConstants.HubVersion);
+    }
+
     private async Task ExportSaveBackupAsync()
     {
         if (IsClosingOrDisposed || _isBusySaveOperation) return;
@@ -2284,7 +2323,7 @@ public sealed class MainForm : Form
             string playerName = _launchPage.PlayerNameInput;
             using var dlg = new SaveFileDialog
             {
-                Title = "导出大盗扎跨端存档备份（PC ↔ 安卓互通）",
+                Title = "导出大盗扎跨端存档备份（PC ↔ 手机互通）",
                 Filter = "大盗扎存档备份 (*.bazaarsave.zip)|*.bazaarsave.zip",
                 DefaultExt = "bazaarsave.zip",
                 AddExtension = true,
@@ -2302,32 +2341,7 @@ public sealed class MainForm : Form
                 targetPath += SaveBackupService.BackupFileExtension;
             }
 
-            ServerMode mode = _launchPage.SelectedMode;
-            SaveBackupOperationResult result;
-
-            if (mode is ServerMode.PresetRemote or ServerMode.CustomServer)
-            {
-                string serverBase = ResolveActiveServerBase(mode);
-                AppendLog($"[存档导出] 正在从已连接服务端导出跨端通用存档：{serverBase}...");
-                result = await SaveBackupService.ExportFromServerAsync(
-                    _saveBackupHttp, serverBase, playerName, targetPath, _formCts.Token);
-            }
-            else if (_standaloneHost.IsManagedServerRunning)
-            {
-                string localBase = _standaloneHost.ActiveBaseUrl;
-                AppendLog($"[存档导出] 本地单机服运行中，正在通过服务端接口导出纯 JSON 跨端存档：{localBase}...");
-                result = await SaveBackupService.ExportFromServerAsync(
-                    _saveBackupHttp, localBase, playerName, targetPath, _formCts.Token);
-            }
-            else
-            {
-                (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
-                string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, AppendLog);
-                RefreshSaveDirectoryDisplay();
-                AppendLog($"[存档导出] 正在离线打包独立单机存档目录：{stateDir}...");
-                result = SaveBackupService.ExportOfflineStandaloneBackup(
-                    stateDir, targetPath, _preferences, playerName, LauncherConstants.HubVersion);
-            }
+            SaveBackupOperationResult result = await ExportCurrentSaveToFileAsync(targetPath, _formCts.Token);
 
             if (IsClosingOrDisposed) return;
 
@@ -2336,7 +2350,7 @@ public sealed class MainForm : Form
                 AppendLog($"[存档导出] 成功：{result.OutputPath}");
                 DialogResult openFolder = MessageBox.Show(
                     this,
-                    $"{result.Message}\n\n保存位置：\n{result.OutputPath}\n\n（可直接通过 QQ 发送到手机或其他电脑，在安卓启动大厅或另一台 PC 的 BazaarHub 中导入。）\n\n是否立即打开所在文件夹？",
+                    $"{result.Message}\n\n保存位置：\n{result.OutputPath}\n\n（可直接发送到手机或其他电脑导入，或使用「口令传存档」一键直传。）\n\n是否立即打开所在文件夹？",
                     "存档导出成功",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Information);
@@ -2373,6 +2387,75 @@ public sealed class MainForm : Form
         }
     }
 
+    private async Task<SaveBackupOperationResult?> ImportValidatedSaveZipAsync(
+        string zipPath,
+        SaveBackupInspectionResult inspect,
+        CancellationToken cancellationToken)
+    {
+        string playerName = _launchPage.PlayerNameInput;
+        ServerMode mode = _launchPage.SelectedMode;
+
+        if (mode is ServerMode.PresetRemote or ServerMode.CustomServer)
+        {
+            string serverBase = ResolveActiveServerBase(mode);
+            AppendLog($"[存档导入] 正在向服务端提交导入：{serverBase}...");
+            return await SaveBackupService.ImportToServerAsync(
+                _saveBackupHttp, serverBase, playerName, zipPath, cancellationToken: cancellationToken);
+        }
+
+        (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+        string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, AppendLog);
+
+        // 若单机服已在运行，或者导入包是跨端纯 JSON（如从手机端导出），走本地服务端接口安全事务写入
+        if (_standaloneHost.IsManagedServerRunning || inspect.HasPortableAccountJson)
+        {
+            if (!_standaloneHost.IsManagedServerRunning)
+            {
+                AppendLog("[存档导入] 检测到跨端通用存档包，正在自动拉起本地单机服完成安全导入...");
+                (bool ready, string startMsg) = await _standaloneHost.EnsureStartedAsync(
+                    StandaloneServerHost.DefaultStandalonePort,
+                    AppendLog,
+                    cancellationToken,
+                    _gameInstall?.GameDirectory);
+                if (IsClosingOrDisposed) return null;
+                RefreshStandaloneStatusUi();
+                if (!ready)
+                {
+                    return new SaveBackupOperationResult
+                    {
+                        Success = false,
+                        Message = $"无法启动本地单机服以导入跨端存档：\n{startMsg}"
+                    };
+                }
+            }
+
+            return await SaveBackupService.ImportToServerAsync(
+                _saveBackupHttp,
+                _standaloneHost.ActiveBaseUrl,
+                playerName,
+                zipPath,
+                localStateDirForExtraSnapshot: stateDir,
+                cancellationToken: cancellationToken);
+        }
+
+        AppendLog($"[存档导入] 正在离线原子恢复本地单机存档至：{stateDir}...");
+        SaveBackupOperationResult offlineResult = SaveBackupService.ImportOfflineStandaloneBackup(zipPath, stateDir, log: AppendLog);
+        if (offlineResult.Success &&
+            !string.IsNullOrWhiteSpace(inspect.PlayerName) &&
+            !string.Equals(inspect.PlayerName.Trim(), playerName.Trim(), StringComparison.Ordinal))
+        {
+            string importedNick = inspect.PlayerName.Trim();
+            _launchPage.SetPlayerNameInput(importedNick);
+            if (_gameInstall?.IsValidGameInstall == true)
+            {
+                SaveClientConfigFromUi(showFeedback: false);
+            }
+            offlineResult.Warnings.Add($"已自动将玩家账号昵称同步为原存档昵称「{importedNick}」，启动游戏即可保留原排位与进度。");
+            AppendLog($"[存档导入] 已同步玩家账号昵称为原存档昵称：{importedNick}");
+        }
+        return offlineResult;
+    }
+
     private async Task ImportSaveBackupAsync()
     {
         if (IsClosingOrDisposed || _isBusySaveOperation) return;
@@ -2381,7 +2464,7 @@ public sealed class MainForm : Form
         {
             MessageBox.Show(
                 this,
-                "检测到《The Bazaar》游戏进程（TheBazaar.exe）正在运行。\n\n为防止实时对局与存档覆盖冲突，请先完全关闭游戏后再导入存档。",
+                "检测到《The Bazaar》游戏正在运行。\n\n为防止存档冲突，请先完全关闭游戏后再导入存档。",
                 "请先关闭游戏",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
@@ -2415,8 +2498,8 @@ public sealed class MainForm : Form
             }
 
             string kindText = inspect.HasPortableAccountJson && inspect.HasStandaloneDb
-                ? "跨端 JSON + 单机库"
-                : (inspect.HasPortableAccountJson ? "跨端通用 JSON 存档（PC/安卓通用）" : "PC 单机数据库存档");
+                ? "跨端存档 + 单机库"
+                : (inspect.HasPortableAccountJson ? "跨端通用存档（PC / 手机通用）" : "PC 单机存档");
             string playerDisplay = string.IsNullOrWhiteSpace(inspect.PlayerName) ? "未记录" : inspect.PlayerName;
             string timeDisplay = string.IsNullOrWhiteSpace(inspect.ExportedAtUtc) ? "未知" : inspect.ExportedAtUtc;
 
@@ -2427,7 +2510,7 @@ public sealed class MainForm : Form
                 $"· 备份类型：{kindText}\n" +
                 $"· 导出昵称：{playerDisplay}\n" +
                 $"· 导出时间：{timeDisplay}\n\n" +
-                "导入前系统将自动为您当前的现有存档留存一份本地安全回滚快照（防止误操作）。\n\n确认立即导入该存档吗？",
+                "导入前系统将自动为您当前的现有存档留存一份本地安全快照（防止误操作）。\n\n确认立即导入该存档吗？",
                 "确认导入存档备份",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question);
@@ -2437,58 +2520,8 @@ public sealed class MainForm : Form
                 return;
             }
 
-            string playerName = _launchPage.PlayerNameInput;
-            ServerMode mode = _launchPage.SelectedMode;
-            SaveBackupOperationResult result;
-
-            if (mode is ServerMode.PresetRemote or ServerMode.CustomServer)
-            {
-                string serverBase = ResolveActiveServerBase(mode);
-                AppendLog($"[存档导入] 正在向服务端提交导入：{serverBase}...");
-                result = await SaveBackupService.ImportToServerAsync(
-                    _saveBackupHttp, serverBase, playerName, zipPath, cancellationToken: _formCts.Token);
-            }
-            else
-            {
-                (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
-                string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, AppendLog);
-
-                // 若单机服已在运行，或者导入包是跨端纯 JSON（如从安卓/网页端导出），走本地服务端接口安全事务写入
-                if (_standaloneHost.IsManagedServerRunning || inspect.HasPortableAccountJson)
-                {
-                    if (!_standaloneHost.IsManagedServerRunning)
-                    {
-                        AppendLog("[存档导入] 检测到跨端通用 JSON 存档包，正在自动拉起本地单机服完成安全事务导入...");
-                        (bool ready, string startMsg) = await _standaloneHost.EnsureStartedAsync(
-                            StandaloneServerHost.DefaultStandalonePort,
-                            AppendLog,
-                            _formCts.Token,
-                            _gameInstall?.GameDirectory);
-                        if (IsClosingOrDisposed) return;
-                        RefreshStandaloneStatusUi();
-                        if (!ready)
-                        {
-                            MessageBox.Show(this, $"无法启动本地单机服以导入跨端存档：\n{startMsg}", "导入失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                            return;
-                        }
-                    }
-
-                    result = await SaveBackupService.ImportToServerAsync(
-                        _saveBackupHttp,
-                        _standaloneHost.ActiveBaseUrl,
-                        playerName,
-                        zipPath,
-                        localStateDirForExtraSnapshot: stateDir,
-                        cancellationToken: _formCts.Token);
-                }
-                else
-                {
-                    AppendLog($"[存档导入] 正在离线原子恢复本地单机存档至：{stateDir}...");
-                    result = SaveBackupService.ImportOfflineStandaloneBackup(zipPath, stateDir, log: AppendLog);
-                }
-            }
-
-            if (IsClosingOrDisposed) return;
+            SaveBackupOperationResult? result = await ImportValidatedSaveZipAsync(zipPath, inspect, _formCts.Token);
+            if (result == null || IsClosingOrDisposed) return;
             RefreshSaveDirectoryDisplay();
 
             if (result.Success)
@@ -2523,6 +2556,709 @@ public sealed class MainForm : Form
         }
         finally
         {
+            _isBusySaveOperation = false;
+            if (!IsClosingOrDisposed)
+            {
+                _launchPage.SetSaveBackupBusy(false);
+                _diagPage.SetSaveBackupBusy(false);
+            }
+        }
+    }
+
+    private string? ResolveOssApiServerBase()
+    {
+        ServerMode mode = _launchPage.SelectedMode;
+        if (mode is ServerMode.PresetRemote or ServerMode.CustomServer)
+        {
+            string active = ResolveActiveServerBase(mode);
+            if (!string.IsNullOrWhiteSpace(active))
+            {
+                return active;
+            }
+        }
+
+        string? remoteEndpoint = ResolveHubRemoteReportEndpoint();
+        if (!string.IsNullOrWhiteSpace(remoteEndpoint))
+        {
+            return remoteEndpoint;
+        }
+
+        if (_standaloneHost.IsManagedServerRunning)
+        {
+            return _standaloneHost.ActiveBaseUrl;
+        }
+
+        return null;
+    }
+
+    private async Task CheckAndApplyOnlineUpdateAsync()
+    {
+        if (IsClosingOrDisposed || _isCheckingOnlineUpdate || _isLaunching) return;
+
+        _isCheckingOnlineUpdate = true;
+        _launchPage.SetOnlineUpdateBusy(true, "正在检查新版本...", 15);
+        try
+        {
+            string? serverBase = ResolveOssApiServerBase();
+            string? gameDir = _gameInstall?.IsValidGameInstall == true ? _gameInstall.GameDirectory : null;
+
+            AppendLog("[在线更新] 开始检查在线更新...");
+            OssUpdateCheckResult check = await _ossUpdateService.CheckForUpdatesAsync(
+                serverBase,
+                gameDir,
+                AppContext.BaseDirectory,
+                _preset,
+                _formCts.Token);
+            if (IsClosingOrDisposed) return;
+
+            if (!check.IsConfigured)
+            {
+                _launchPage.SetOnlineUpdateBusy(false, check.Message, 0);
+                AppendLog($"[在线更新] {check.Message}");
+                MessageBox.Show(this, check.Message, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            if (!check.Success)
+            {
+                _launchPage.SetOnlineUpdateBusy(false, check.Message, 0);
+                AppendLog($"[在线更新] 检查失败：{check.Message}");
+                MessageBox.Show(this, check.Message, "检查更新失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (!check.HasUpdate)
+            {
+                _launchPage.SetOnlineUpdateBusy(false, check.Message, 100);
+                AppendLog($"[在线更新] {check.Message}");
+                MessageBox.Show(this, check.Message, "已是最新版本", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            _launchPage.SetOnlineUpdateBusy(false, check.Message, 100);
+            AppendLog($"[在线更新] {check.Message}");
+
+            bool needsGameDir = check.ChangedFiles.Any(f => string.Equals(f.TargetScope, "game", StringComparison.OrdinalIgnoreCase));
+            using var confirmDlg = new OnlineUpdateConfirmDialog(check, hasGameDir: !string.IsNullOrWhiteSpace(gameDir), needsGameDir: needsGameDir);
+            if (confirmDlg.ShowDialog(this) != DialogResult.OK || IsClosingOrDisposed)
+            {
+                return;
+            }
+
+            if (needsGameDir && string.IsNullOrWhiteSpace(gameDir))
+            {
+                MessageBox.Show(
+                    this,
+                    "本次更新需要更新游戏目录内的文件，请先在首页定位有效的《The Bazaar》游戏安装目录后再更新。",
+                    "请先定位游戏目录",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (needsGameDir && UpdateSyncService.IsGameProcessRunning())
+            {
+                MessageBox.Show(
+                    this,
+                    "检测到《The Bazaar》游戏正在运行，请先完全关闭游戏窗口后再进行更新。",
+                    "请先关闭游戏",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            _launchPage.SetOnlineUpdateBusy(true, "正在准备下载更新...", 5);
+            var progress = new Progress<OssDeltaApplyProgress>(p =>
+            {
+                if (!IsClosingOrDisposed)
+                {
+                    _launchPage.SetOnlineUpdateBusy(true, p.Message, p.Percent);
+                }
+            });
+
+            bool updatesBundledServer = check.ChangedFiles.Any(f =>
+                string.Equals(f.TargetScope, "hub", StringComparison.OrdinalIgnoreCase) &&
+                (f.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/').StartsWith("server/", StringComparison.OrdinalIgnoreCase));
+            bool stoppedStandaloneForUpdate = false;
+
+            OssDeltaApplyResult apply = await _ossUpdateService.ApplyDeltaUpdateAsync(
+                check,
+                gameDir,
+                AppContext.BaseDirectory,
+                progress,
+                AppendLog,
+                _formCts.Token,
+                beforeCommitHubFilesAsync: async ct =>
+                {
+                    if (!updatesBundledServer || !_standaloneHost.IsManagedServerRunning)
+                    {
+                        return;
+                    }
+
+                    AppendLog("[在线更新] 本次更新包含本地单机服文件，正在先停止单机服以释放文件占用...");
+                    await Task.Run(() => _standaloneHost.StopManagedServer(AppendLog), ct);
+                    await Task.Delay(350, ct);
+                    stoppedStandaloneForUpdate = true;
+                    if (!IsClosingOrDisposed && IsHandleCreated)
+                    {
+                        try { BeginInvoke(RefreshStandaloneStatusUi); } catch { }
+                    }
+                });
+            if (IsClosingOrDisposed) return;
+
+            if (!apply.Success)
+            {
+                if (stoppedStandaloneForUpdate)
+                {
+                    RefreshStandaloneStatusUi();
+                }
+                _launchPage.SetOnlineUpdateBusy(false, apply.Message, 0);
+                MessageBox.Show(
+                    this,
+                    apply.Message,
+                    apply.BlockedByRunningGame ? "请先关闭游戏" : "更新未完成",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (stoppedStandaloneForUpdate)
+            {
+                RefreshStandaloneStatusUi();
+            }
+            RefreshGameInstallSnapshotQuietly();
+            _launchPage.SetOnlineUpdateBusy(false, apply.Message, 100);
+
+            if (apply.RequiresHubRestart && !string.IsNullOrWhiteSpace(apply.HubSwapScriptPath))
+            {
+                MessageBox.Show(
+                    this,
+                    $"{apply.Message}\n\n点击确定后将自动重启启动器并完成新版替换。",
+                    "即将重启完成更新",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+
+                if (_standaloneHost.IsManagedServerRunning)
+                {
+                    _standaloneHost.StopManagedServer(AppendLog);
+                }
+
+                if (OssOnlineUpdateService.LaunchHubSwapScript(apply.HubSwapScriptPath))
+                {
+                    _skipCloseConfirmForRestart = true;
+                    Close();
+                }
+                else
+                {
+                    MessageBox.Show(
+                        this,
+                        $"自动重启脚本未能启动，请关闭启动器后手动运行以下目录中的新版文件：\n{apply.HubStagedExePath}",
+                        "请手动重启完成更新",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+                return;
+            }
+
+            string standaloneRestartHint = stoppedStandaloneForUpdate
+                ? "\n\n本地单机服已为本次更新自动停止，下次点击启动游戏时会自动拉起新版单机服。"
+                : string.Empty;
+            MessageBox.Show(
+                this,
+                $"{apply.Message}{standaloneRestartHint}\n\n现在可以直接启动游戏体验新版本了。",
+                "更新完成",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsClosingOrDisposed)
+            {
+                AppendLog($"[在线更新] 异常：{ex.Message}");
+                _launchPage.SetOnlineUpdateBusy(false, $"检查更新失败：{ex.Message}", 0);
+                MessageBox.Show(this, $"检查更新时出现异常：\n{ex.Message}", "更新出错", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        finally
+        {
+            _isCheckingOnlineUpdate = false;
+            if (!IsClosingOrDisposed)
+            {
+                _launchPage.SetOnlineUpdateBusy(false);
+            }
+        }
+    }
+
+    private string? ResolveCloudSaveServerBase()
+    {
+        string? existing = _cloudSaveService.TryLoadSession()?.CloudServerBase;
+        if (!string.IsNullOrWhiteSpace(existing))
+        {
+            return existing;
+        }
+
+        ServerMode mode = _launchPage.SelectedMode;
+        if (mode is ServerMode.PresetRemote or ServerMode.CustomServer)
+        {
+            string active = ResolveActiveServerBase(mode);
+            if (!string.IsNullOrWhiteSpace(active))
+            {
+                return active;
+            }
+        }
+
+        if (_preset.HasPresetRemote && !string.IsNullOrWhiteSpace(_preset.PresetRemoteUrl))
+        {
+            return _preset.PresetRemoteUrl;
+        }
+
+        string? remoteEndpoint = ResolveHubRemoteReportEndpoint();
+        if (!string.IsNullOrWhiteSpace(remoteEndpoint))
+        {
+            return remoteEndpoint;
+        }
+
+        if (_standaloneHost.IsManagedServerRunning)
+        {
+            return _standaloneHost.ActiveBaseUrl;
+        }
+
+        return null;
+    }
+
+    private async Task ProbeCloudSaveNewerSilentlyAsync()
+    {
+        if (IsClosingOrDisposed) return;
+        try
+        {
+            CloudSaveNewerCheckResult probe = await _cloudSaveService.CheckHasNewerCloudSaveAsync(_formCts.Token);
+            if (IsClosingOrDisposed) return;
+            _launchPage.SetCloudSaveHasNewerBadge(probe.HasNewerFromOtherDevice, probe.TooltipText);
+            if (probe.HasNewerFromOtherDevice && probe.Latest != null)
+            {
+                AppendLog($"[云存档] 检测到另一台设备（{probe.Latest.FormatDeviceDisplay()}）上传了新存档。");
+            }
+        }
+        catch
+        {
+            // 后台静默探测失败不弹框、不影响正常使用
+        }
+    }
+
+    private void OpenCloudSaveDialog()
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation) return;
+
+        using var dlg = new CloudSaveDialog(
+            cloudSaveService: _cloudSaveService,
+            defaultUsername: _launchPage.PlayerNameInput,
+            resolveServerBase: ResolveCloudSaveServerBase,
+            onUploadAsync: UploadCurrentSaveToCloudAsync,
+            onRestoreAsync: RestoreSaveFromCloudAsync,
+            onNewerBadgeChanged: (hasNewer, tip) =>
+            {
+                if (!IsClosingOrDisposed)
+                {
+                    _launchPage.SetCloudSaveHasNewerBadge(hasNewer, tip);
+                }
+            });
+        dlg.ShowDialog(this);
+    }
+
+    private async Task<CloudSaveUploadResult> UploadCurrentSaveToCloudAsync(
+        CloudSaveSlotInfo? currentCloudLatest,
+        Func<string, string, bool> confirmPrompt,
+        CancellationToken ct)
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation)
+        {
+            return new CloudSaveUploadResult { Ok = false, Message = "当前有其他存档操作正在进行，请稍后再试。" };
+        }
+
+        _isBusySaveOperation = true;
+        _launchPage.SetSaveBackupBusy(true);
+        _diagPage.SetSaveBackupBusy(true);
+
+        string tempZipPath = Path.Combine(Path.GetTempPath(), $"bazaar_cloud_pack_{Guid.NewGuid():N}{SaveBackupService.BackupFileExtension}");
+        try
+        {
+            SaveBackupOperationResult exportRes = await ExportCurrentSaveToFileAsync(tempZipPath, ct);
+            if (!exportRes.Success)
+            {
+                return new CloudSaveUploadResult { Ok = false, Message = exportRes.Message };
+            }
+
+            CloudSaveSummary localSummary = CloudSaveSyncService.ExtractSummaryFromBackupZip(tempZipPath);
+
+            // 防手滑保护：云端已有进度而本机明确是 0 场新档时二次确认
+            if (currentCloudLatest != null &&
+                currentCloudLatest.Summary.HasAnyProgress &&
+                localSummary.HasKnownStats &&
+                !localSummary.HasAnyProgress)
+            {
+                string warnText =
+                    $"云端已有存档记录：\n" +
+                    $"· 上传时间：{currentCloudLatest.FormatLocalTime()}（{currentCloudLatest.FormatDeviceDisplay()}）\n" +
+                    $"· 存档进度：{currentCloudLatest.Summary.FormatDisplayLine()}\n\n" +
+                    $"但当前电脑看起来还是 0 场新存档。\n" +
+                    $"确定要用当前电脑的存档覆盖云端吗？（原云端存档会自动保留在「上一版」，随时可以恢复）";
+                if (!confirmPrompt("确认覆盖云端存档", warnText))
+                {
+                    return new CloudSaveUploadResult { Ok = false, Message = "已取消上传。" };
+                }
+            }
+
+            AppendLog("[云存档] 正在加密并上传当前存档到云端...");
+            CloudSaveUploadResult uploadRes = await _cloudSaveService.UploadCloudSaveAsync(
+                tempZipPath,
+                expectedBaseRevision: null,
+                forceOverwrite: false,
+                summary: localSummary,
+                ct: ct);
+
+            if (uploadRes.IsConflict)
+            {
+                CloudSaveSlotInfo? remoteLatest = uploadRes.Latest ?? currentCloudLatest;
+                string remoteInfo = remoteLatest != null
+                    ? $"· 上传时间：{remoteLatest.FormatLocalTime()}（{remoteLatest.FormatDeviceDisplay()}）\n· 存档进度：{remoteLatest.Summary.FormatDisplayLine()}"
+                    : "· 另一台设备上传了较新的云端存档";
+                string conflictText =
+                    $"检测到另一台设备上传了新存档：\n{remoteInfo}\n\n" +
+                    $"当前电脑进度：{localSummary.FormatDisplayLine()}\n\n" +
+                    $"确定要用当前电脑的存档覆盖云端吗？（云端旧档会自动保留在「上一版」，随时可恢复）";
+
+                if (!confirmPrompt("检测到另一台设备上传了新存档", conflictText))
+                {
+                    return new CloudSaveUploadResult
+                    {
+                        Ok = false,
+                        IsConflict = true,
+                        Latest = uploadRes.Latest,
+                        Previous = uploadRes.Previous,
+                        Message = "已取消覆盖，可先点击「从云端恢复」同步另一台设备的最新进度。"
+                    };
+                }
+
+                AppendLog("[云存档] 玩家确认覆盖云端存档，正在重新上传...");
+                uploadRes = await _cloudSaveService.UploadCloudSaveAsync(
+                    tempZipPath,
+                    expectedBaseRevision: remoteLatest?.Revision,
+                    forceOverwrite: true,
+                    summary: localSummary,
+                    ct: ct);
+            }
+
+            AppendLog(uploadRes.Ok
+                ? $"[云存档] 上传成功（版本 #{uploadRes.Revision}）。"
+                : $"[云存档] 上传未完成：{uploadRes.Message}");
+
+            if (uploadRes.Ok && !IsClosingOrDisposed)
+            {
+                _launchPage.SetCloudSaveHasNewerBadge(false, null);
+            }
+
+            return uploadRes;
+        }
+        catch (OperationCanceledException)
+        {
+            return new CloudSaveUploadResult { Ok = false, Message = "已取消上传。" };
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[云存档] 上传异常：{ex.Message}");
+            return new CloudSaveUploadResult { Ok = false, Message = "上传云存档失败，请检查网络后重试。" };
+        }
+        finally
+        {
+            try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
+            _isBusySaveOperation = false;
+            if (!IsClosingOrDisposed)
+            {
+                _launchPage.SetSaveBackupBusy(false);
+                _diagPage.SetSaveBackupBusy(false);
+            }
+        }
+    }
+
+    private async Task<(bool Ok, bool AuthExpired, string Message)> RestoreSaveFromCloudAsync(
+        string slot,
+        CloudSaveSlotInfo? slotPreview,
+        Func<string, string, bool> confirmPrompt,
+        CancellationToken ct)
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation)
+        {
+            return (false, false, "当前有其他存档操作正在进行，请稍后再试。");
+        }
+
+        if (UpdateSyncService.IsGameProcessRunning())
+        {
+            return (false, false, "检测到《The Bazaar》游戏正在运行，请先完全关闭游戏后再从云端恢复存档。");
+        }
+
+        bool isPrevious = string.Equals(slot, "previous", StringComparison.OrdinalIgnoreCase);
+        string title = isPrevious ? "确认恢复云端上一版" : "确认从云端恢复存档";
+        string previewBlock = slotPreview != null
+            ? $"· 上传时间：{slotPreview.FormatLocalTime()}\n" +
+              $"· 来源设备：{slotPreview.FormatDeviceDisplay()}\n" +
+              $"· 存档进度：{slotPreview.Summary.FormatDisplayLine()}\n\n"
+            : string.Empty;
+        string confirmBody =
+            (isPrevious ? "即将把本机存档恢复为云端上一版备份：\n" : "即将从云端恢复最新存档到当前电脑：\n") +
+            previewBlock +
+            "恢复前会自动为你当前的本机存档留存一份安全备份，并保留原排位与昵称。\n\n确认立即恢复吗？";
+
+        if (!confirmPrompt(title, confirmBody))
+        {
+            return (false, false, "已取消恢复。");
+        }
+
+        _isBusySaveOperation = true;
+        _launchPage.SetSaveBackupBusy(true);
+        _diagPage.SetSaveBackupBusy(true);
+
+        string tempZipPath = Path.Combine(Path.GetTempPath(), $"bazaar_cloud_restore_{Guid.NewGuid():N}{SaveBackupService.BackupFileExtension}");
+        try
+        {
+            AppendLog(isPrevious ? "[云存档] 正在下载并解密云端上一版存档..." : "[云存档] 正在下载并解密云端最新存档...");
+            CloudSaveDownloadResult dlRes = await _cloudSaveService.DownloadCloudSaveAsync(slot, tempZipPath, ct);
+            if (!dlRes.Ok)
+            {
+                AppendLog($"[云存档] 下载失败：{dlRes.Message}");
+                return (false, dlRes.AuthExpired, dlRes.Message);
+            }
+
+            SaveBackupInspectionResult inspect = SaveBackupService.InspectAndValidateBackupZip(tempZipPath);
+            if (!inspect.IsValid)
+            {
+                AppendLog($"[云存档] 云端存档校验未通过：{inspect.ErrorMessage}");
+                return (false, false, "下载的云端存档核对未通过，已中止恢复。请重试，或尝试「恢复上一版」。");
+            }
+
+            SaveBackupOperationResult? importRes = await ImportValidatedSaveZipAsync(tempZipPath, inspect, ct);
+            if (importRes == null || IsClosingOrDisposed)
+            {
+                return (false, false, "已取消恢复。");
+            }
+
+            RefreshSaveDirectoryDisplay();
+            if (importRes.Success)
+            {
+                if (!isPrevious && !IsClosingOrDisposed)
+                {
+                    _launchPage.SetCloudSaveHasNewerBadge(false, null);
+                }
+                AppendLog($"[云存档] 恢复完成：{importRes.Message}");
+                string warnBlock = importRes.Warnings.Count > 0
+                    ? "\n\n提示：\n- " + string.Join("\n- ", importRes.Warnings)
+                    : string.Empty;
+                return (true, false, importRes.Message + warnBlock);
+            }
+
+            AppendLog($"[云存档] 恢复失败：{importRes.Message}");
+            return (false, false, importRes.Message);
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, false, "已取消恢复。");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[云存档] 恢复异常：{ex.Message}");
+            return (false, false, "恢复云端存档时出现异常，请稍后重试。");
+        }
+        finally
+        {
+            try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
+            _isBusySaveOperation = false;
+            if (!IsClosingOrDisposed)
+            {
+                _launchPage.SetSaveBackupBusy(false);
+                _diagPage.SetSaveBackupBusy(false);
+            }
+        }
+    }
+
+    private void OpenSaveTransferDialog()
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation) return;
+
+        using var dlg = new SaveTransferDialog(
+            onSendAsync: SendSaveByTransferCodeAsync,
+            onReceiveAsync: ReceiveSaveByTransferCodeAsync);
+        dlg.ShowDialog(this);
+    }
+
+    private async Task<SaveTransferSendResult> SendSaveByTransferCodeAsync(CancellationToken ct)
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation)
+        {
+            return new SaveTransferSendResult { Ok = false, Message = "当前有其他存档任务正在执行，请稍后再试。" };
+        }
+
+        string? transferServerBase = ResolveOssApiServerBase();
+        if (string.IsNullOrWhiteSpace(transferServerBase))
+        {
+            return new SaveTransferSendResult
+            {
+                Ok = false,
+                Message = "当前未连接到在线服务器，无法使用口令传存档。请先切换到线上服，或使用「导出存档」手动传送文件。"
+            };
+        }
+
+        _isBusySaveOperation = true;
+        _launchPage.SetSaveBackupBusy(true);
+        _diagPage.SetSaveBackupBusy(true);
+
+        string tempZipPath = Path.Combine(Path.GetTempPath(), $"bazaar_transfer_pack_{Guid.NewGuid():N}{SaveBackupService.BackupFileExtension}");
+        try
+        {
+            SaveBackupOperationResult exportRes = await ExportCurrentSaveToFileAsync(tempZipPath, ct);
+            if (!exportRes.Success)
+            {
+                return new SaveTransferSendResult { Ok = false, Message = exportRes.Message };
+            }
+
+            AppendLog("[口令传存档] 正在加密并上传当前存档...");
+            SaveTransferSendResult sendRes = await SaveTransferCryptoService.SendSaveArchiveAsync(
+                _saveTransferHttp,
+                transferServerBase,
+                tempZipPath,
+                sourcePlatform: "pc",
+                ct: ct);
+
+            AppendLog(sendRes.Ok
+                ? $"[口令传存档] 上传成功，提取码：{sendRes.TransferCode}（24 小时内有效）"
+                : $"[口令传存档] 上传失败：{sendRes.Message}");
+            return sendRes;
+        }
+        catch (OperationCanceledException)
+        {
+            return new SaveTransferSendResult { Ok = false, Message = "已取消发送存档。" };
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[口令传存档] 发送异常：{ex.Message}");
+            return new SaveTransferSendResult { Ok = false, Message = $"发送存档失败：{ex.Message}" };
+        }
+        finally
+        {
+            try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
+            _isBusySaveOperation = false;
+            if (!IsClosingOrDisposed)
+            {
+                _launchPage.SetSaveBackupBusy(false);
+                _diagPage.SetSaveBackupBusy(false);
+            }
+        }
+    }
+
+    private async Task<(bool Ok, string Message)> ReceiveSaveByTransferCodeAsync(string rawCode, CancellationToken ct)
+    {
+        if (IsClosingOrDisposed || _isBusySaveOperation)
+        {
+            return (false, "当前有其他存档任务正在执行，请稍后再试。");
+        }
+
+        if (UpdateSyncService.IsGameProcessRunning())
+        {
+            return (false, "检测到《The Bazaar》游戏正在运行，请先完全关闭游戏后再接收存档。");
+        }
+
+        if (!SaveTransferCryptoService.TryParseFullTransferCode(rawCode, out _, out _, out string parseErr))
+        {
+            return (false, parseErr);
+        }
+
+        string? transferServerBase = ResolveOssApiServerBase();
+        if (string.IsNullOrWhiteSpace(transferServerBase))
+        {
+            return (false, "当前未连接到在线服务器，无法使用口令接收存档。请先切换到线上服，或使用「导入存档」选择本地文件。");
+        }
+
+        _isBusySaveOperation = true;
+        _launchPage.SetSaveBackupBusy(true);
+        _diagPage.SetSaveBackupBusy(true);
+
+        string tempZipPath = Path.Combine(Path.GetTempPath(), $"bazaar_transfer_recv_{Guid.NewGuid():N}{SaveBackupService.BackupFileExtension}");
+        try
+        {
+            AppendLog("[口令传存档] 正在下载并本地解密存档...");
+            SaveTransferReceiveResult recvRes = await SaveTransferCryptoService.ReceiveSaveArchiveAsync(
+                _saveTransferHttp,
+                transferServerBase,
+                rawCode,
+                tempZipPath,
+                ct);
+            if (!recvRes.Ok)
+            {
+                AppendLog($"[口令传存档] 接收失败：{recvRes.Message}");
+                return (false, recvRes.Message);
+            }
+
+            SaveBackupInspectionResult inspect = SaveBackupService.InspectAndValidateBackupZip(tempZipPath);
+            if (!inspect.IsValid)
+            {
+                AppendLog($"[口令传存档] 存档内容校验未通过：{inspect.ErrorMessage}");
+                return (false, $"收到的存档文件校验未通过：{inspect.ErrorMessage}");
+            }
+
+            string kindText = inspect.HasPortableAccountJson && inspect.HasStandaloneDb
+                ? "跨端存档 + 单机库"
+                : (inspect.HasPortableAccountJson ? "跨端通用存档（PC / 手机通用）" : "PC 单机存档");
+            string playerDisplay = string.IsNullOrWhiteSpace(inspect.PlayerName) ? "未记录" : inspect.PlayerName;
+            string timeDisplay = string.IsNullOrWhiteSpace(inspect.ExportedAtUtc) ? "未知" : inspect.ExportedAtUtc;
+
+            DialogResult confirm = MessageBox.Show(
+                this,
+                $"已成功下载并校验对方分享的存档：\n" +
+                $"· 存档类型：{kindText}\n" +
+                $"· 导出昵称：{playerDisplay}\n" +
+                $"· 导出时间：{timeDisplay}\n\n" +
+                "导入前系统会自动备份你当前的旧存档，并自动保留原排位与进度。\n\n确认立即导入吗？",
+                "确认导入接收到的存档",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (confirm != DialogResult.Yes || IsClosingOrDisposed)
+            {
+                return (false, "已取消导入。");
+            }
+
+            SaveBackupOperationResult? importRes = await ImportValidatedSaveZipAsync(tempZipPath, inspect, ct);
+            if (importRes == null || IsClosingOrDisposed)
+            {
+                return (false, "导入已取消。");
+            }
+
+            RefreshSaveDirectoryDisplay();
+            if (importRes.Success)
+            {
+                AppendLog($"[口令传存档] 导入完成：{importRes.Message}");
+                string warnBlock = importRes.Warnings.Count > 0
+                    ? "\n\n提示：\n- " + string.Join("\n- ", importRes.Warnings)
+                    : string.Empty;
+                return (true, importRes.Message + warnBlock);
+            }
+
+            AppendLog($"[口令传存档] 导入失败：{importRes.Message}");
+            return (false, importRes.Message);
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, "已取消接收存档。");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[口令传存档] 接收异常：{ex.Message}");
+            return (false, $"接收存档失败：{ex.Message}");
+        }
+        finally
+        {
+            try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
             _isBusySaveOperation = false;
             if (!IsClosingOrDisposed)
             {
@@ -2710,7 +3446,7 @@ public sealed class MainForm : Form
     private void OnMainFormClosing(object? sender, FormClosingEventArgs e)
     {
         // D7-P1-03：本地托管单机服运行中时弹出关窗确认，防止误关启动器导致正在进行的单机对局断线
-        if (e.CloseReason == CloseReason.UserClosing && _standaloneHost.IsManagedServerRunning)
+        if (!_skipCloseConfirmForRestart && e.CloseReason == CloseReason.UserClosing && _standaloneHost.IsManagedServerRunning)
         {
             bool gameRunning = UpdateSyncService.IsGameProcessRunning();
             string warnBody = gameRunning
@@ -2779,9 +3515,1571 @@ public sealed class MainForm : Form
             _probeService.Dispose();
             _syncService.Dispose();
             _communityClient.Dispose();
+            _ossUpdateService.Dispose();
+            _cloudSaveService.Dispose();
             _saveBackupHttp.Dispose();
+            _saveTransferHttp.Dispose();
             _modePersistLock.Dispose();
             _formCts.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 发现新版本确认暗金弹窗（极简人话，零工程术语）。
+    /// </summary>
+    private sealed class OnlineUpdateConfirmDialog : Form
+    {
+        public OnlineUpdateConfirmDialog(OssUpdateCheckResult check, bool hasGameDir, bool needsGameDir)
+        {
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Text = $"发现新版本 v{check.LatestVersion}";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            KeyPreview = true;
+            BackColor = HubTheme.BgWindow;
+            ForeColor = HubTheme.TextPrimary;
+            Font = HubTheme.FontBody;
+            DoubleBuffered = true;
+            ClientSize = new Size(560, 400);
+
+            HandleCreated += (_, _) => HubTheme.ApplyDarkWindowChrome(this);
+            KeyDown += (_, e) =>
+            {
+                if (e.KeyCode == Keys.Escape)
+                {
+                    DialogResult = DialogResult.Cancel;
+                    Close();
+                }
+            };
+
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 4,
+                BackColor = HubTheme.BgWindow,
+                Padding = new Padding(20, 18, 20, 18),
+                Margin = new Padding(0)
+            };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+
+            var lblTitle = new Label
+            {
+                Text = $"发现新版本 v{check.LatestVersion}",
+                Font = HubTheme.FontPageTitle,
+                ForeColor = HubTheme.GoldLight,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 6)
+            };
+
+            string sizeText = check.TotalDownloadBytes > 0
+                ? $"，约需下载 {UpdateSyncService.FormatBytes(check.TotalDownloadBytes)}"
+                : string.Empty;
+            string subLine = $"当前版本 v{check.CurrentVersion} → 最新版本 v{check.LatestVersion} · 共 {check.ChangedFiles.Count} 个变更文件{sizeText}";
+            if (needsGameDir && !hasGameDir)
+            {
+                subLine += "\n提示：请先在首页定位游戏安装目录，才能更新游戏内文件。";
+            }
+
+            var lblSummary = new Label
+            {
+                Text = subLine,
+                Font = HubTheme.FontSmall,
+                ForeColor = needsGameDir && !hasGameDir ? HubTheme.StatusYellow : HubTheme.TextSecondary,
+                AutoSize = true,
+                MaximumSize = new Size(516, 0),
+                Margin = new Padding(0, 0, 0, 12)
+            };
+
+            var notesCard = new GoldCardPanel
+            {
+                Dock = DockStyle.Fill,
+                CornerRadius = 10,
+                Padding = new Padding(12),
+                Margin = new Padding(0, 0, 0, 14)
+            };
+
+            var txtNotes = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BorderStyle = BorderStyle.None,
+                BackColor = HubTheme.Surface2,
+                ForeColor = HubTheme.TextPrimary,
+                Font = HubTheme.FontBody,
+                Dock = DockStyle.Fill,
+                Text = string.IsNullOrWhiteSpace(check.ReleaseNotesZh)
+                    ? "本次更新包含最新功能改进与问题修复，点击下方「立即更新」即可一键升级。"
+                    : check.ReleaseNotesZh.Replace("\r\n", "\n").Replace("\n", Environment.NewLine)
+            };
+            HubTheme.ApplyDarkScrollBar(txtNotes);
+            notesCard.Controls.Add(txtNotes);
+
+            var btnRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 3,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 136));
+
+            var btnLater = new GoldButton
+            {
+                Text = "稍后再说",
+                Variant = GoldButtonVariant.SubtleDark,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 2, 10, 2)
+            };
+            btnLater.Click += (_, _) =>
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+            };
+
+            var btnUpdate = new GoldButton
+            {
+                Text = "立即更新",
+                Variant = GoldButtonVariant.PrimaryGold,
+                Icon = HubIconKind.Download,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 2, 0, 2)
+            };
+            btnUpdate.Click += (_, _) =>
+            {
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
+            btnRow.Controls.Add(btnLater, 1, 0);
+            btnRow.Controls.Add(btnUpdate, 2, 0);
+
+            root.Controls.Add(lblTitle, 0, 0);
+            root.Controls.Add(lblSummary, 0, 1);
+            root.Controls.Add(notesCard, 0, 2);
+            root.Controls.Add(btnRow, 0, 3);
+            Controls.Add(root);
+        }
+    }
+
+    /// <summary>
+    /// 「口令传存档」现代暗金弹窗（支持发送到手机/其他电脑、输入口令接收并导入）。
+    /// </summary>
+    private sealed class SaveTransferDialog : Form
+    {
+        private readonly Func<CancellationToken, Task<SaveTransferSendResult>> _onSendAsync;
+        private readonly Func<string, CancellationToken, Task<(bool Ok, string Message)>> _onReceiveAsync;
+        private readonly CancellationTokenSource _dialogCts = new();
+        private readonly System.Windows.Forms.Timer _copyResetTimer = new() { Interval = 2400 };
+        private readonly Font _codeBigFont;
+
+        private readonly GoldButton _btnSend;
+        private readonly Panel _sendCodePanel;
+        private readonly Label _lblTransferCode;
+        private readonly GoldButton _btnCopyCode;
+        private readonly Label _lblSendHint;
+
+        private readonly GoldTextBox _txtReceiveCode;
+        private readonly GoldButton _btnReceive;
+        private readonly Label _lblStatus;
+        private readonly GoldButton _btnClose;
+
+        private string _latestFullCode = string.Empty;
+        private bool _busy;
+
+        public SaveTransferDialog(
+            Func<CancellationToken, Task<SaveTransferSendResult>> onSendAsync,
+            Func<string, CancellationToken, Task<(bool Ok, string Message)>> onReceiveAsync)
+        {
+            _onSendAsync = onSendAsync;
+            _onReceiveAsync = onReceiveAsync;
+            _codeBigFont = new Font(HubTheme.FontMono.FontFamily, 18f, FontStyle.Bold);
+
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Text = "口令传存档";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            KeyPreview = true;
+            BackColor = HubTheme.BgWindow;
+            ForeColor = HubTheme.TextPrimary;
+            Font = HubTheme.FontBody;
+            DoubleBuffered = true;
+            ClientSize = new Size(580, 500);
+
+            HandleCreated += (_, _) => HubTheme.ApplyDarkWindowChrome(this);
+            KeyDown += (_, e) =>
+            {
+                if (e.KeyCode == Keys.Escape && !_busy)
+                {
+                    Close();
+                }
+            };
+
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 5,
+                BackColor = HubTheme.BgWindow,
+                Padding = new Padding(20, 18, 20, 16),
+                Margin = new Padding(0)
+            };
+            HubTheme.EnableDoubleBuffer(root);
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+
+            // 头部说明
+            var headerPanel = new Panel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 12)
+            };
+            var lblHeaderTitle = new Label
+            {
+                Text = "口令传存档",
+                Font = HubTheme.FontPageTitle,
+                ForeColor = HubTheme.GoldLight,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                Padding = new Padding(0, 0, 0, 4)
+            };
+            var lblHeaderSub = new Label
+            {
+                Text = "在电脑和手机之间快速互传存档，全程加密保护，口令 24 小时内有效。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextSecondary,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                MaximumSize = new Size(534, 0)
+            };
+            headerPanel.Controls.Add(lblHeaderSub);
+            headerPanel.Controls.Add(lblHeaderTitle);
+
+            // 卡片 1：发送到手机 / 其他电脑
+            var sendCard = new GoldCardPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Highlighted = true,
+                CornerRadius = 10,
+                Padding = new Padding(16, 14, 16, 14),
+                Margin = new Padding(0, 0, 0, 12)
+            };
+            var sendLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            sendLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            var sendTopRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 40,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 6)
+            };
+            sendTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            sendTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148));
+
+            var sendTitleWrap = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
+            sendTitleWrap.Controls.Add(new Label
+            {
+                Text = "上传当前存档并生成 12 位口令，发给另一台设备即可导入。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextSecondary,
+                Dock = DockStyle.Bottom,
+                Height = 18,
+                AutoEllipsis = true
+            });
+            sendTitleWrap.Controls.Add(new Label
+            {
+                Text = "发送到手机 / 其他电脑",
+                Font = HubTheme.FontSectionTitle,
+                ForeColor = HubTheme.TextPrimary,
+                Dock = DockStyle.Top,
+                Height = 20
+            });
+
+            _btnSend = new GoldButton
+            {
+                Text = "生成口令",
+                Variant = GoldButtonVariant.PrimaryGold,
+                Icon = HubIconKind.Upload,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(8, 2, 0, 2)
+            };
+            _btnSend.Click += async (_, _) => await HandleSendClickAsync();
+
+            sendTopRow.Controls.Add(sendTitleWrap, 0, 0);
+            sendTopRow.Controls.Add(_btnSend, 1, 0);
+            sendLayout.Controls.Add(sendTopRow);
+
+            // 生成后的大字口令展示区（默认隐藏，生成后显示）
+            _sendCodePanel = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 86,
+                Visible = false,
+                BackColor = HubTheme.BgInput,
+                Padding = new Padding(12, 8, 12, 8),
+                Margin = new Padding(0, 6, 0, 0)
+            };
+            var codeRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 42,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            codeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            codeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
+
+            _lblTransferCode = new Label
+            {
+                Text = string.Empty,
+                Font = _codeBigFont,
+                ForeColor = HubTheme.GoldBright,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            _btnCopyCode = new GoldButton
+            {
+                Text = "一键复制",
+                Variant = GoldButtonVariant.OutlineGold,
+                Icon = HubIconKind.Copy,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(8, 3, 0, 3)
+            };
+            _btnCopyCode.Click += (_, _) => CopyGeneratedCode();
+            _copyResetTimer.Tick += (_, _) =>
+            {
+                _copyResetTimer.Stop();
+                if (!IsDisposed && !_btnCopyCode.IsDisposed)
+                {
+                    _btnCopyCode.Variant = GoldButtonVariant.OutlineGold;
+                    _btnCopyCode.Text = "一键复制";
+                }
+            };
+
+            codeRow.Controls.Add(_lblTransferCode, 0, 0);
+            codeRow.Controls.Add(_btnCopyCode, 1, 0);
+
+            _lblSendHint = new Label
+            {
+                Text = "24 小时内有效，对方输入此口令即可直接导入并保留排位。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.StatusGreen,
+                Dock = DockStyle.Bottom,
+                Height = 22,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+
+            _sendCodePanel.Controls.Add(_lblSendHint);
+            _sendCodePanel.Controls.Add(codeRow);
+            sendLayout.Controls.Add(_sendCodePanel);
+            sendCard.Controls.Add(sendLayout);
+
+            // 卡片 2：输入口令接收存档
+            var recvCard = new GoldCardPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                CornerRadius = 10,
+                Padding = new Padding(16, 14, 16, 14),
+                Margin = new Padding(0, 0, 0, 12)
+            };
+            var recvLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            recvLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            recvLayout.Controls.Add(new Label
+            {
+                Text = "输入口令接收存档",
+                Font = HubTheme.FontSectionTitle,
+                ForeColor = HubTheme.TextPrimary,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 4)
+            });
+            recvLayout.Controls.Add(new Label
+            {
+                Text = "输入另一台设备生成的 12 位口令，下载并核对后即可直接导入并保留排位。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextSecondary,
+                AutoSize = true,
+                MaximumSize = new Size(504, 0),
+                Margin = new Padding(0, 0, 0, 10)
+            });
+
+            var recvInputRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 38,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            recvInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            recvInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 132));
+
+            _txtReceiveCode = new GoldTextBox
+            {
+                Dock = DockStyle.Fill,
+                PlaceholderText = "例如：K7M9P4-482916",
+                Margin = new Padding(0, 1, 8, 1)
+            };
+            _btnReceive = new GoldButton
+            {
+                Text = "接收并导入",
+                Variant = GoldButtonVariant.OutlineGold,
+                Icon = HubIconKind.Download,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 1, 0, 1)
+            };
+            _btnReceive.Click += async (_, _) => await HandleReceiveClickAsync();
+
+            recvInputRow.Controls.Add(_txtReceiveCode, 0, 0);
+            recvInputRow.Controls.Add(_btnReceive, 1, 0);
+            recvLayout.Controls.Add(recvInputRow);
+            recvCard.Controls.Add(recvLayout);
+
+            // 状态消息区
+            _lblStatus = new Label
+            {
+                Text = "提示：导入存档前请先关闭游戏，系统会自动备份旧存档。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextSecondary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.TopLeft,
+                Padding = new Padding(2, 4, 2, 4)
+            };
+
+            // 底部按钮栏
+            var footerRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
+
+            _btnClose = new GoldButton
+            {
+                Text = "关闭",
+                Variant = GoldButtonVariant.SubtleDark,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 2, 0, 2)
+            };
+            _btnClose.Click += (_, _) => Close();
+            footerRow.Controls.Add(_btnClose, 1, 0);
+
+            root.Controls.Add(headerPanel, 0, 0);
+            root.Controls.Add(sendCard, 0, 1);
+            root.Controls.Add(recvCard, 0, 2);
+            root.Controls.Add(_lblStatus, 0, 3);
+            root.Controls.Add(footerRow, 0, 4);
+            Controls.Add(root);
+
+            FormClosing += (_, _) =>
+            {
+                try { _dialogCts.Cancel(); } catch { }
+            };
+        }
+
+        private void SetBusyState(bool busy, string? statusText = null, Color? statusColor = null)
+        {
+            _busy = busy;
+            _btnSend.Enabled = !busy;
+            _btnReceive.Enabled = !busy;
+            _btnClose.Enabled = !busy;
+            if (!string.IsNullOrWhiteSpace(statusText))
+            {
+                _lblStatus.Text = statusText;
+                _lblStatus.ForeColor = statusColor ?? HubTheme.TextSecondary;
+            }
+        }
+
+        private async Task HandleSendClickAsync()
+        {
+            if (_busy || IsDisposed) return;
+            SetBusyState(true, "正在加密并上传存档，请稍候...", HubTheme.GoldLight);
+            _btnSend.Text = "上传中...";
+            try
+            {
+                SaveTransferSendResult res = await _onSendAsync(_dialogCts.Token);
+                if (IsDisposed) return;
+
+                if (res.Ok && !string.IsNullOrWhiteSpace(res.FullCode))
+                {
+                    _latestFullCode = res.FullCode;
+                    _lblTransferCode.Text = res.FullCode;
+                    _lblSendHint.Text = "24 小时内有效，对方输入此口令即可直接导入并保留排位。";
+                    _sendCodePanel.Visible = true;
+                    SetBusyState(false, $"已加密上传（{UpdateSyncService.FormatBytes(res.EncryptedSizeBytes)}），快把口令发给另一台设备吧。", HubTheme.StatusGreen);
+                }
+                else
+                {
+                    SetBusyState(false, res.Message, HubTheme.StatusRed);
+                    MessageBox.Show(this, res.Message, "发送存档失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed)
+                {
+                    SetBusyState(false, $"发送失败：{ex.Message}", HubTheme.StatusRed);
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    _btnSend.Text = string.IsNullOrEmpty(_latestFullCode) ? "生成口令" : "重新生成";
+                    SetBusyState(false);
+                }
+            }
+        }
+
+        private async Task HandleReceiveClickAsync()
+        {
+            if (_busy || IsDisposed) return;
+            string codeInput = _txtReceiveCode.Text.Trim();
+            if (string.IsNullOrWhiteSpace(codeInput))
+            {
+                SetBusyState(false, "请先输入对方分享的 12 位口令（例如 K7M9P4-482916）。", HubTheme.StatusYellow);
+                return;
+            }
+
+            SetBusyState(true, "正在下载并校验存档，请稍候...", HubTheme.GoldLight);
+            _btnReceive.Text = "接收中...";
+            try
+            {
+                var (ok, message) = await _onReceiveAsync(codeInput, _dialogCts.Token);
+                if (IsDisposed) return;
+
+                SetBusyState(false, message, ok ? HubTheme.StatusGreen : HubTheme.StatusRed);
+                MessageBox.Show(
+                    this,
+                    message,
+                    ok ? "存档导入成功" : "接收存档提示",
+                    MessageBoxButtons.OK,
+                    ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed)
+                {
+                    SetBusyState(false, $"接收失败：{ex.Message}", HubTheme.StatusRed);
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    _btnReceive.Text = "接收并导入";
+                    SetBusyState(false);
+                }
+            }
+        }
+
+        private void CopyGeneratedCode()
+        {
+            if (string.IsNullOrWhiteSpace(_latestFullCode)) return;
+            try
+            {
+                Clipboard.SetText(_latestFullCode);
+                _btnCopyCode.Variant = GoldButtonVariant.SuccessGreen;
+                _btnCopyCode.Text = "✓ 已复制";
+                _copyResetTimer.Stop();
+                _copyResetTimer.Start();
+            }
+            catch
+            {
+                MessageBox.Show(this, $"无法写入剪贴板，请手动记录口令：{_latestFullCode}", "复制提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _copyResetTimer.Stop();
+                _copyResetTimer.Dispose();
+                _codeBigFont.Dispose();
+                try { _dialogCts.Cancel(); } catch { }
+                _dialogCts.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// 「☁️ 云存档」暗金弹窗（极简人话，零工程术语：支持单密码一键登录、云端进度摘要、上传/恢复与回滚上一版）。
+    /// </summary>
+    private sealed class CloudSaveDialog : Form
+    {
+        private readonly CloudSaveSyncService _service;
+        private readonly string _defaultUsername;
+        private readonly Func<string?> _resolveServerBase;
+        private readonly Func<CloudSaveSlotInfo?, Func<string, string, bool>, CancellationToken, Task<CloudSaveUploadResult>> _onUploadAsync;
+        private readonly Func<string, CloudSaveSlotInfo?, Func<string, string, bool>, CancellationToken, Task<(bool Ok, bool AuthExpired, string Message)>> _onRestoreAsync;
+        private readonly Action<bool, string?> _onNewerBadgeChanged;
+        private readonly CancellationTokenSource _dialogCts = new();
+
+        private readonly Panel _contentStage;
+        private readonly Panel _loginView;
+        private readonly Panel _accountView;
+
+        // 未登录态控件
+        private readonly GoldTextBox _txtUsername;
+        private readonly TextBox _txtPassword;
+        private readonly GoldButton _btnTogglePwd;
+        private readonly GoldButton _btnLogin;
+
+        // 已登录态控件
+        private readonly Label _lblAccountTitle;
+        private readonly GoldButton _btnRefresh;
+        private readonly GoldButton _btnLogout;
+        private readonly StatusPill _pillCloudState;
+        private readonly Label _lblLatestTimeDevice;
+        private readonly Label _lblLatestProgress;
+        private readonly Label _lblPreviousSummary;
+        private readonly GoldButton _btnUpload;
+        private readonly GoldButton _btnRestoreLatest;
+        private readonly GoldButton _btnRestorePrevious;
+
+        // 底部状态与关闭
+        private readonly Label _lblStatus;
+        private readonly GoldButton _btnClose;
+
+        private CloudSaveSlotInfo? _latestSlot;
+        private CloudSaveSlotInfo? _previousSlot;
+        private bool _busy;
+
+        public CloudSaveDialog(
+            CloudSaveSyncService cloudSaveService,
+            string? defaultUsername,
+            Func<string?> resolveServerBase,
+            Func<CloudSaveSlotInfo?, Func<string, string, bool>, CancellationToken, Task<CloudSaveUploadResult>> onUploadAsync,
+            Func<string, CloudSaveSlotInfo?, Func<string, string, bool>, CancellationToken, Task<(bool Ok, bool AuthExpired, string Message)>> onRestoreAsync,
+            Action<bool, string?> onNewerBadgeChanged)
+        {
+            _service = cloudSaveService;
+            _defaultUsername = (defaultUsername ?? string.Empty).Trim();
+            _resolveServerBase = resolveServerBase;
+            _onUploadAsync = onUploadAsync;
+            _onRestoreAsync = onRestoreAsync;
+            _onNewerBadgeChanged = onNewerBadgeChanged;
+
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Text = "☁️ 云存档";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            KeyPreview = true;
+            BackColor = HubTheme.BgWindow;
+            ForeColor = HubTheme.TextPrimary;
+            Font = HubTheme.FontBody;
+            DoubleBuffered = true;
+            ClientSize = new Size(560, 490);
+
+            HandleCreated += (_, _) => HubTheme.ApplyDarkWindowChrome(this);
+            KeyDown += (_, e) =>
+            {
+                if (e.KeyCode == Keys.Escape && !_busy)
+                {
+                    Close();
+                }
+            };
+
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 4,
+                BackColor = HubTheme.BgWindow,
+                Padding = new Padding(22, 18, 22, 16),
+                Margin = new Padding(0)
+            };
+            HubTheme.EnableDoubleBuffer(root);
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+
+            // 头部标题
+            var headerPanel = new Panel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+            var lblHeaderSub = new Label
+            {
+                Text = "电脑和手机登录同一个账号，即可安全同步排位、场次和进行中的对局。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextSecondary,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                MaximumSize = new Size(512, 0)
+            };
+            var lblHeaderTitle = new Label
+            {
+                Text = "☁️ 云存档",
+                Font = HubTheme.FontPageTitle,
+                ForeColor = HubTheme.GoldLight,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                Padding = new Padding(0, 0, 0, 4)
+            };
+            headerPanel.Controls.Add(lblHeaderSub);
+            headerPanel.Controls.Add(lblHeaderTitle);
+
+            // 中央双态舞台
+            _contentStage = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 6)
+            };
+            HubTheme.EnableDoubleBuffer(_contentStage);
+
+            // ── 视图 1：未登录态 ──────────────────────────────────────────
+            _loginView = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Visible = false
+            };
+
+            var loginCard = new GoldCardPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Highlighted = true,
+                CornerRadius = 10,
+                Padding = new Padding(18, 16, 18, 16),
+                Margin = new Padding(0)
+            };
+
+            var loginLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            loginLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            loginLayout.Controls.Add(new Label
+            {
+                Text = "昵称",
+                Font = HubTheme.FontBodyBold,
+                ForeColor = HubTheme.TextPrimary,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 6)
+            });
+
+            _txtUsername = new GoldTextBox
+            {
+                Dock = DockStyle.Top,
+                Height = 36,
+                Text = _defaultUsername,
+                PlaceholderText = "输入你的大盗扎昵称",
+                Margin = new Padding(0, 0, 0, 12)
+            };
+            loginLayout.Controls.Add(_txtUsername);
+
+            loginLayout.Controls.Add(new Label
+            {
+                Text = "密码",
+                Font = HubTheme.FontBodyBold,
+                ForeColor = HubTheme.TextPrimary,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 6)
+            });
+
+            // 暗金边框密码输入行（支持密码遮罩与显示/隐藏切换）
+            var pwdRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 36,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 16)
+            };
+            pwdRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            pwdRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 76));
+
+            bool pwdFocused = false;
+            var pwdBoxWrap = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = HubTheme.BgInput,
+                Padding = new Padding(10, 8, 10, 6),
+                Margin = new Padding(0, 0, 8, 0)
+            };
+            pwdBoxWrap.Paint += (_, e) =>
+            {
+                using var pen = new Pen(pwdFocused ? HubTheme.Gold : HubTheme.BorderSubtle, 1.2f);
+                e.Graphics.DrawRectangle(pen, 0, 0, pwdBoxWrap.Width - 1, pwdBoxWrap.Height - 1);
+            };
+
+            _txtPassword = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                BackColor = HubTheme.BgInput,
+                ForeColor = HubTheme.TextPrimary,
+                Font = HubTheme.FontBody,
+                Dock = DockStyle.Fill,
+                UseSystemPasswordChar = true,
+                PlaceholderText = "输入登录密码（请牢记此密码）"
+            };
+            _txtPassword.GotFocus += (_, _) => { pwdFocused = true; pwdBoxWrap.Invalidate(); };
+            _txtPassword.LostFocus += (_, _) => { pwdFocused = false; pwdBoxWrap.Invalidate(); };
+            _txtPassword.KeyDown += async (_, e) =>
+            {
+                if (e.KeyCode == Keys.Enter && !_busy)
+                {
+                    e.SuppressKeyPress = true;
+                    await HandleLoginClickAsync();
+                }
+            };
+            pwdBoxWrap.Click += (_, _) => _txtPassword.Focus();
+            pwdBoxWrap.Controls.Add(_txtPassword);
+
+            _btnTogglePwd = new GoldButton
+            {
+                Text = "显示",
+                Variant = GoldButtonVariant.SubtleDark,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0)
+            };
+            _btnTogglePwd.Click += (_, _) =>
+            {
+                _txtPassword.UseSystemPasswordChar = !_txtPassword.UseSystemPasswordChar;
+                _btnTogglePwd.Text = _txtPassword.UseSystemPasswordChar ? "显示" : "隐藏";
+                _txtPassword.Focus();
+            };
+
+            pwdRow.Controls.Add(pwdBoxWrap, 0, 0);
+            pwdRow.Controls.Add(_btnTogglePwd, 1, 0);
+            loginLayout.Controls.Add(pwdRow);
+
+            _btnLogin = new GoldButton
+            {
+                Text = "登录并开启云存档",
+                Variant = GoldButtonVariant.PrimaryGold,
+                Font = HubTheme.FontSectionTitle,
+                Dock = DockStyle.Top,
+                Height = 42,
+                CornerRadius = 8,
+                Margin = new Padding(0, 0, 0, 12)
+            };
+            _btnLogin.Click += async (_, _) => await HandleLoginClickAsync();
+            loginLayout.Controls.Add(_btnLogin);
+
+            loginLayout.Controls.Add(new Label
+            {
+                Text = "没注册过直接输入就会自动创建，电脑和手机登同一个号就能一键同步。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextSecondary,
+                AutoSize = true,
+                MaximumSize = new Size(470, 0),
+                Margin = new Padding(0)
+            });
+
+            loginCard.Controls.Add(loginLayout);
+            _loginView.Controls.Add(loginCard);
+
+            // ── 视图 2：已登录态 ──────────────────────────────────────────
+            _accountView = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Visible = false
+            };
+
+            var accountStack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 4,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            accountStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            accountStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            accountStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            accountStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            accountStack.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+            // 顶部账号行 + 轻量操作（刷新状态 / 退出登录）
+            var acctTopRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 3,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            acctTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            acctTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88));
+            acctTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88));
+
+            _lblAccountTitle = new Label
+            {
+                Text = "当前账号：-",
+                Font = HubTheme.FontSectionTitle,
+                ForeColor = HubTheme.GoldLight,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+            _btnRefresh = new GoldButton
+            {
+                Text = "刷新状态",
+                Variant = GoldButtonVariant.SubtleDark,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(4, 1, 4, 1)
+            };
+            _btnRefresh.Click += async (_, _) => await RefreshCloudStatusAsync();
+
+            _btnLogout = new GoldButton
+            {
+                Text = "退出登录",
+                Variant = GoldButtonVariant.SubtleDark,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(4, 1, 0, 1)
+            };
+            _btnLogout.Click += (_, _) => HandleLogoutClick();
+
+            acctTopRow.Controls.Add(_lblAccountTitle, 0, 0);
+            acctTopRow.Controls.Add(_btnRefresh, 1, 0);
+            acctTopRow.Controls.Add(_btnLogout, 2, 0);
+            accountStack.Controls.Add(acctTopRow, 0, 0);
+
+            // 云端最新存档摘要卡
+            var summaryCard = new GoldCardPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Highlighted = true,
+                CornerRadius = 10,
+                Padding = new Padding(16, 12, 16, 12),
+                Margin = new Padding(0, 0, 0, 14)
+            };
+            var summaryLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            summaryLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            var summaryHeader = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 26,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 6)
+            };
+            summaryHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            summaryHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            summaryHeader.Controls.Add(new Label
+            {
+                Text = "云端最新存档",
+                Font = HubTheme.FontCardTitle,
+                ForeColor = HubTheme.TextPrimary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft
+            }, 0, 0);
+
+            _pillCloudState = new StatusPill { Height = 22, Margin = new Padding(8, 2, 0, 0) };
+            _pillCloudState.SetState(PillTone.Neutral, "读取中...", showDot: true);
+            summaryHeader.Controls.Add(_pillCloudState, 1, 0);
+            summaryLayout.Controls.Add(summaryHeader);
+
+            _lblLatestTimeDevice = new Label
+            {
+                Text = "正在查询云端存档...",
+                Font = HubTheme.FontBody,
+                ForeColor = HubTheme.TextPrimary,
+                AutoSize = true,
+                MaximumSize = new Size(476, 0),
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            summaryLayout.Controls.Add(_lblLatestTimeDevice);
+
+            _lblLatestProgress = new Label
+            {
+                Text = string.Empty,
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.GoldLight,
+                AutoSize = true,
+                MaximumSize = new Size(476, 0),
+                Margin = new Padding(0, 0, 0, 6)
+            };
+            summaryLayout.Controls.Add(_lblLatestProgress);
+
+            _lblPreviousSummary = new Label
+            {
+                Text = "上一版备份：暂无",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextMuted,
+                AutoSize = true,
+                MaximumSize = new Size(476, 0),
+                Margin = new Padding(0)
+            };
+            summaryLayout.Controls.Add(_lblPreviousSummary);
+
+            summaryCard.Controls.Add(summaryLayout);
+            accountStack.Controls.Add(summaryCard, 0, 1);
+
+            // 3 个大操作按钮（上传到云端 / 从云端恢复 / 恢复上一版）
+            var actionsLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            actionsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            _btnUpload = new GoldButton
+            {
+                Text = "⬆️ 上传到云端",
+                Variant = GoldButtonVariant.PrimaryGold,
+                Font = HubTheme.FontSectionTitle,
+                Dock = DockStyle.Top,
+                Height = 44,
+                CornerRadius = 8,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            _btnUpload.Click += async (_, _) => await HandleUploadClickAsync();
+
+            var restoreRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 44,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            restoreRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
+            restoreRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
+
+            _btnRestoreLatest = new GoldButton
+            {
+                Text = "⬇️ 从云端恢复",
+                Variant = GoldButtonVariant.OutlineGold,
+                Font = HubTheme.FontSectionTitle,
+                Dock = DockStyle.Fill,
+                CornerRadius = 8,
+                Enabled = false,
+                Margin = new Padding(0, 0, 6, 0)
+            };
+            _btnRestoreLatest.Click += async (_, _) => await HandleRestoreClickAsync("latest");
+
+            _btnRestorePrevious = new GoldButton
+            {
+                Text = "↩️ 恢复上一版",
+                Variant = GoldButtonVariant.SubtleDark,
+                Font = HubTheme.FontBodyBold,
+                Dock = DockStyle.Fill,
+                CornerRadius = 8,
+                Enabled = false,
+                Margin = new Padding(6, 0, 0, 0)
+            };
+            _btnRestorePrevious.Click += async (_, _) => await HandleRestoreClickAsync("previous");
+
+            restoreRow.Controls.Add(_btnRestoreLatest, 0, 0);
+            restoreRow.Controls.Add(_btnRestorePrevious, 1, 0);
+
+            actionsLayout.Controls.Add(_btnUpload);
+            actionsLayout.Controls.Add(restoreRow);
+            accountStack.Controls.Add(actionsLayout, 0, 2);
+
+            _accountView.Controls.Add(accountStack);
+
+            _contentStage.Controls.Add(_accountView);
+            _contentStage.Controls.Add(_loginView);
+
+            // 底部提示与关闭按钮
+            _lblStatus = new Label
+            {
+                Text = "提示：云端存档会使用你的密码在本地加密保护，恢复前也会自动留存本机备份。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextSecondary,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+
+            var footerRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
+
+            _btnClose = new GoldButton
+            {
+                Text = "关闭",
+                Variant = GoldButtonVariant.SubtleDark,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 2, 0, 2)
+            };
+            _btnClose.Click += (_, _) => Close();
+            footerRow.Controls.Add(_btnClose, 1, 0);
+
+            root.Controls.Add(headerPanel, 0, 0);
+            root.Controls.Add(_contentStage, 0, 1);
+            root.Controls.Add(_lblStatus, 0, 2);
+            root.Controls.Add(footerRow, 0, 3);
+            Controls.Add(root);
+
+            Shown += async (_, _) => await InitializeViewAsync();
+            FormClosing += (_, _) =>
+            {
+                try { _dialogCts.Cancel(); } catch { }
+            };
+        }
+
+        private async Task InitializeViewAsync()
+        {
+            CloudSaveSession? existing = _service.TryLoadSession();
+            if (existing == null)
+            {
+                SwitchToLoginView(_defaultUsername);
+                return;
+            }
+
+            SwitchToAccountView(existing.Username);
+            await RefreshCloudStatusAsync();
+        }
+
+        private void SwitchToLoginView(string? prefillUser, string? statusText = null, Color? statusColor = null)
+        {
+            _latestSlot = null;
+            _previousSlot = null;
+            _accountView.Visible = false;
+            _loginView.Visible = true;
+            _loginView.BringToFront();
+
+            if (!string.IsNullOrWhiteSpace(prefillUser) && string.IsNullOrWhiteSpace(_txtUsername.Text))
+            {
+                _txtUsername.Text = prefillUser.Trim();
+            }
+            _txtPassword.Text = string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(statusText))
+            {
+                _lblStatus.Text = statusText;
+                _lblStatus.ForeColor = statusColor ?? HubTheme.TextSecondary;
+            }
+        }
+
+        private void SwitchToAccountView(string username)
+        {
+            _loginView.Visible = false;
+            _accountView.Visible = true;
+            _accountView.BringToFront();
+            _lblAccountTitle.Text = $"当前账号：{username}";
+        }
+
+        private void SetBusy(bool busy, string? statusText = null, Color? statusColor = null)
+        {
+            _busy = busy;
+            _btnLogin.Enabled = !busy;
+            _btnRefresh.Enabled = !busy;
+            _btnLogout.Enabled = !busy;
+            _btnUpload.Enabled = !busy;
+            _btnRestoreLatest.Enabled = !busy && _latestSlot != null;
+            _btnRestorePrevious.Enabled = !busy && _previousSlot != null;
+            _btnClose.Enabled = !busy;
+
+            if (!string.IsNullOrWhiteSpace(statusText))
+            {
+                _lblStatus.Text = statusText;
+                _lblStatus.ForeColor = statusColor ?? HubTheme.TextSecondary;
+            }
+        }
+
+        private void RenderCloudSlots(CloudSaveSlotInfo? latest, CloudSaveSlotInfo? previous)
+        {
+            _latestSlot = latest;
+            _previousSlot = previous;
+
+            CloudSaveSession? session = _service.TryLoadSession();
+            bool hasNewerFromOther = latest != null &&
+                                     session != null &&
+                                     latest.Revision > session.LastSyncedRevision &&
+                                     !string.Equals(latest.DeviceLabel, session.DeviceLabel, StringComparison.OrdinalIgnoreCase);
+
+            if (latest == null)
+            {
+                _pillCloudState.SetState(PillTone.Neutral, "云端暂无存档", showDot: false);
+                _lblLatestTimeDevice.Text = "云端还没有你的存档。";
+                _lblLatestProgress.Text = "点击下方「上传到云端」即可保存当前电脑的进度。";
+                _lblLatestProgress.ForeColor = HubTheme.TextSecondary;
+                _onNewerBadgeChanged(false, null);
+            }
+            else
+            {
+                _pillCloudState.SetState(
+                    hasNewerFromOther ? PillTone.Amber : PillTone.Green,
+                    hasNewerFromOther ? "另一台设备有新档" : "云端已存档",
+                    showDot: true);
+                _lblLatestTimeDevice.Text = $"上传时间：{latest.FormatLocalTime()}   ·   来源：{latest.FormatDeviceDisplay()}";
+                _lblLatestProgress.Text = latest.Summary.FormatDisplayLine();
+                _lblLatestProgress.ForeColor = HubTheme.GoldLight;
+
+                if (hasNewerFromOther)
+                {
+                    _onNewerBadgeChanged(true, $"检测到另一台设备（{latest.FormatDeviceDisplay()}）于 {latest.FormatLocalTime()} 上传了新存档。");
+                }
+                else
+                {
+                    _onNewerBadgeChanged(false, null);
+                }
+            }
+
+            if (previous != null)
+            {
+                _lblPreviousSummary.Text = $"上一版备份：{previous.FormatLocalTime()} · {previous.FormatDeviceDisplay()}（{previous.Summary.FormatDisplayLine()}）";
+                _lblPreviousSummary.ForeColor = HubTheme.TextSecondary;
+            }
+            else
+            {
+                _lblPreviousSummary.Text = "上一版备份：暂无（覆盖上传时会自动保留旧版，防止误操作）";
+                _lblPreviousSummary.ForeColor = HubTheme.TextMuted;
+            }
+
+            _btnRestoreLatest.Enabled = !_busy && _latestSlot != null;
+            _btnRestorePrevious.Enabled = !_busy && _previousSlot != null;
+        }
+
+        private async Task HandleLoginClickAsync()
+        {
+            if (_busy || IsDisposed) return;
+
+            string username = _txtUsername.Text.Trim();
+            string password = _txtPassword.Text;
+            if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
+            {
+                SetBusy(false, "请输入昵称和密码后再登录。", HubTheme.StatusYellow);
+                return;
+            }
+
+            string? serverBase = _resolveServerBase();
+            if (string.IsNullOrWhiteSpace(serverBase))
+            {
+                SetBusy(false, "当前未连接到线上服务器，请先检查网络或选择线上服务器。", HubTheme.StatusRed);
+                return;
+            }
+
+            SetBusy(true, "正在登录云存档账号，请稍候...", HubTheme.GoldLight);
+            _btnLogin.Text = "登录中...";
+            try
+            {
+                CloudSaveLoginResult res = await _service.LoginAsync(serverBase, username, password, _dialogCts.Token);
+                if (IsDisposed) return;
+
+                if (!res.Ok || res.Session == null)
+                {
+                    SetBusy(false, res.Message, HubTheme.StatusRed);
+                    return;
+                }
+
+                _txtPassword.Text = string.Empty;
+                SwitchToAccountView(res.Session.Username);
+                RenderCloudSlots(res.Status?.Latest, res.Status?.Previous);
+                SetBusy(false, res.Message, HubTheme.StatusGreen);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                if (!IsDisposed)
+                {
+                    SetBusy(false, "登录云存档时出现网络波动，请稍后重试。", HubTheme.StatusRed);
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    _btnLogin.Text = "登录并开启云存档";
+                    SetBusy(false);
+                }
+            }
+        }
+
+        private async Task RefreshCloudStatusAsync()
+        {
+            if (_busy || IsDisposed) return;
+
+            SetBusy(true, "正在刷新云端存档状态...", HubTheme.GoldLight);
+            try
+            {
+                CloudSaveStatusResult status = await _service.GetStatusAsync(_dialogCts.Token);
+                if (IsDisposed) return;
+
+                if (status.AuthExpired)
+                {
+                    string lastUser = _service.TryLoadSession()?.Username ?? _defaultUsername;
+                    SwitchToLoginView(lastUser, "登录状态已过期，请重新输入密码登录。", HubTheme.StatusYellow);
+                    return;
+                }
+
+                if (!status.Ok)
+                {
+                    SetBusy(false, status.Message, HubTheme.StatusRed);
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(status.Username))
+                {
+                    _lblAccountTitle.Text = $"当前账号：{status.Username}";
+                }
+                RenderCloudSlots(status.Latest, status.Previous);
+                SetBusy(false, status.Latest != null ? "云端存档状态已更新。" : "云端还没有存档，点击上方「上传到云端」即可保存。", HubTheme.TextSecondary);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                if (!IsDisposed)
+                {
+                    SetBusy(false, "刷新云端状态失败，请检查网络后重试。", HubTheme.StatusRed);
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    SetBusy(false);
+                }
+            }
+        }
+
+        private void HandleLogoutClick()
+        {
+            if (_busy || IsDisposed) return;
+
+            DialogResult choice = MessageBox.Show(
+                this,
+                "退出后仅清除本机保存的云存档登录状态，不会删除你电脑本地或云端的存档。\n\n确认退出当前云存档账号吗？",
+                "退出云存档登录",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (choice != DialogResult.Yes || IsDisposed) return;
+
+            string prevUser = _service.TryLoadSession()?.Username ?? _defaultUsername;
+            _service.Logout();
+            _onNewerBadgeChanged(false, null);
+            SwitchToLoginView(prevUser, "已退出云存档登录。", HubTheme.TextSecondary);
+        }
+
+        private async Task HandleUploadClickAsync()
+        {
+            if (_busy || IsDisposed) return;
+
+            bool AskConfirm(string title, string body) =>
+                MessageBox.Show(this, body, title, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
+            SetBusy(true, "正在加密并上传当前电脑存档到云端，请稍候...", HubTheme.GoldLight);
+            _btnUpload.Text = "正在上传...";
+            try
+            {
+                CloudSaveUploadResult res = await _onUploadAsync(_latestSlot, AskConfirm, _dialogCts.Token);
+                if (IsDisposed) return;
+
+                if (res.AuthExpired)
+                {
+                    string lastUser = _service.TryLoadSession()?.Username ?? _defaultUsername;
+                    SwitchToLoginView(lastUser, "登录状态已过期，请重新输入密码登录。", HubTheme.StatusYellow);
+                    return;
+                }
+
+                if (res.Ok)
+                {
+                    if (res.Latest != null)
+                    {
+                        RenderCloudSlots(res.Latest, res.Previous ?? _previousSlot);
+                    }
+                    else
+                    {
+                        _busy = false;
+                        await RefreshCloudStatusAsync();
+                    }
+                    SetBusy(false, res.Message, HubTheme.StatusGreen);
+                    MessageBox.Show(this, res.Message, "上传成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else
+                {
+                    if (res.IsConflict && res.Latest != null)
+                    {
+                        RenderCloudSlots(res.Latest, res.Previous ?? _previousSlot);
+                    }
+                    SetBusy(false, res.Message, res.IsConflict ? HubTheme.StatusYellow : HubTheme.StatusRed);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                if (!IsDisposed)
+                {
+                    SetBusy(false, "上传云存档失败，请检查网络后重试。", HubTheme.StatusRed);
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    _btnUpload.Text = "⬆️ 上传到云端";
+                    SetBusy(false);
+                }
+            }
+        }
+
+        private async Task HandleRestoreClickAsync(string slot)
+        {
+            if (_busy || IsDisposed) return;
+            bool isPrevious = string.Equals(slot, "previous", StringComparison.OrdinalIgnoreCase);
+            CloudSaveSlotInfo? preview = isPrevious ? _previousSlot : _latestSlot;
+
+            bool AskConfirm(string title, string body) =>
+                MessageBox.Show(this, body, title, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
+            SetBusy(true, isPrevious ? "正在恢复云端上一版存档，请稍候..." : "正在从云端下载并恢复存档，请稍候...", HubTheme.GoldLight);
+            if (isPrevious)
+                _btnRestorePrevious.Text = "恢复中...";
+            else
+                _btnRestoreLatest.Text = "恢复中...";
+
+            try
+            {
+                var (ok, authExpired, message) = await _onRestoreAsync(slot, preview, AskConfirm, _dialogCts.Token);
+                if (IsDisposed) return;
+
+                if (authExpired)
+                {
+                    string lastUser = _service.TryLoadSession()?.Username ?? _defaultUsername;
+                    SwitchToLoginView(lastUser, "登录状态已过期，请重新输入密码登录。", HubTheme.StatusYellow);
+                    return;
+                }
+
+                SetBusy(false, message, ok ? HubTheme.StatusGreen : HubTheme.StatusRed);
+                if (ok)
+                {
+                    RenderCloudSlots(_latestSlot, _previousSlot);
+                    MessageBox.Show(this, message, "云存档恢复成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else if (!string.Equals(message, "已取消恢复。", StringComparison.Ordinal))
+                {
+                    MessageBox.Show(this, message, "云存档恢复提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                if (!IsDisposed)
+                {
+                    SetBusy(false, "恢复云存档时出现异常，请稍后重试。", HubTheme.StatusRed);
+                }
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    _btnRestoreLatest.Text = "⬇️ 从云端恢复";
+                    _btnRestorePrevious.Text = "↩️ 恢复上一版";
+                    SetBusy(false);
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { _dialogCts.Cancel(); } catch { }
+                _dialogCts.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 }
