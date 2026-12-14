@@ -23,7 +23,7 @@ description: >-
 ## 阶段 1：分支合并、赞助致谢墙核验与发版前硬门禁
 
 1. 检查主仓（当前仓库）、安卓仓（同级 `../thebazaar-android`）与机器人仓（同级 `../bazaar-group-bot`）均在 `main` 分支，合并待合入分支并确保无文件锁冲突（关闭运行中的 `TheBazaar` / `BazaarServer` / `BazaarHub`）。
-2. 读取 `Directory.Build.props` 当前版本号 `<Version>`，**严格沿用两段式版本号 `<X.Y>`（如 `16.7`、`16.8`）**（`bump_and_package.py` 三段号会触发前缀重复替换）。
+2. 读取 `Directory.Build.props` 当前版本号 `<Version>`，**严格沿用两段式版本号 `<X.Y>`（如 `16.8`、`16.9`、`17.0`）**（`bump_and_package.py` 三段号会触发前缀重复替换），且**小版本号 `Y` 仅到 `9` 为止，满 `9` 后进位启用新大版本号**（如 `16.9` → `17.0`、`17.9` → `18.0`，严禁出现 `16.10`）。
 3. 若本轮有新增赞助者，必须同步更新全生态 5 处致谢墙并核对测试断言：
    - `src/BazaarHub/UI/SponsorDialog.cs`
    - `<ANDROID_REPO>/launcher-java/com/bazaar/selfhosted/BazaarBootstrapActivity.java`
@@ -60,7 +60,7 @@ description: >-
 python .agents/skills/bazaar-release-pipeline/scripts/bump_and_package.py --bump <X.Y> --package --verify
 ```
 
-自动完成：全端版本常量对齐（含 PC 左下角 `Version: <X.Y>` 水印）、Release 无 PDB 确定性编译（`BazaarLauncher`/`BazaarModSdk`/`BazaarPerfPreloader`/`BazaarServer` Win+Linux/`BazaarHub`）、重建 `dist/bazaar-server.tar.gz` 与 `dist/TheBazaar-自建服客户端.zip`、安装三 DLL 至本机 Steam `BepInEx`（保留玩家配置）、交叉 SHA-256 与回环 `/healthz` + `/api/client-update/manifest` 验真。
+自动完成：全端版本常量对齐（含 PC 左下角 `Version: <X.Y>` 水印）、Release 无 PDB 确定性编译（`BazaarLauncher`/`BazaarModSdk`/`BazaarPerfPreloader`/`BazaarServer` Win+Linux/`BazaarHub`；本机存在 `~/.bazaar-deploy.json` 时同步在临时编译期通过 `-p:BazaarDefaultRemoteUrl=...` 注入默认云端反馈地址，Git 源码与 GitHub 公开仓编译保持空串 0 泄露）、重建 `dist/bazaar-server.tar.gz` 与 `dist/TheBazaar-自建服客户端.zip`、安装三 DLL 至本机 Steam `BepInEx`（保留玩家配置）、交叉 SHA-256 与回环 `/healthz` + `/api/client-update/manifest` 验真。
 
 ---
 
@@ -107,9 +107,13 @@ python <ANDROID_REPO>/scripts/build_android_apk.py `
 
 1. 核验日志输出：`ENGINE_VERSION_LABEL='v<X.Y> (<主仓SHA>)'`、`versionName='<X.Y>'`、`hasFragileUserData -> true (0x0101059A)`、v1/v2/v3 签名与 `aapt2 dump xmltree` 全绿。
 2. 精准暂存并提交 `<ANDROID_REPO>`（`release(v<X.Y>): ...`，严禁提交 `build/` 二进制）。
-3. 在 `dist/release-v<X.Y>/` 建立零复制硬链接归集目录（供夸克与 QQ 群直传共用）：
-   - `大盗扎-win版-v<X.Y>.zip` → `dist/github-release/TheBazaar-SelfHosted-Full-v<X.Y>.zip`
-   - `大盗扎-安卓-v<X.Y>.apk` → `<ANDROID_REPO>/build/release-v<X.Y>/大盗扎-安卓-v<X.Y>.apk`
+3. 在 `dist/release-v<X.Y>/` 生成私域发行包归集目录（供夸克与 QQ 群直传共用，**严禁直接硬链接或拷贝 GitHub 公开脱敏包为 `大盗扎-win版-v<X.Y>.zip`**）：
+   - **PC 私域完整包**（以脱敏公开包 `dist/github-release/TheBazaar-SelfHosted-Full-v<X.Y>.zip` 为基底，注入构建期版 DLL 与双处 `hub-presets.json`，绝不修改公开包本身）：
+     ```powershell
+     python .agents/skills/bazaar-release-pipeline/scripts/bump_and_package.py --build-private-release-zip --version <X.Y>
+     ```
+     产出独立且经过双预设校验的 `dist/release-v<X.Y>/大盗扎-win版-v<X.Y>.zip`；
+   - **安卓 Lite 壳包**：硬链接 `大盗扎-安卓-v<X.Y>.apk` → `<ANDROID_REPO>/build/release-v<X.Y>/大盗扎-安卓-v<X.Y>.apk`。
 
 ---
 
@@ -144,7 +148,7 @@ python -u .agents/skills/bazaar-release-pipeline/scripts/deploy_remote.py --tag 
    ```powershell
    python -u .agents/skills/bazaar-release-pipeline/scripts/publish_qq_group_files.py --version <X.Y>
    ```
-   脚本自动将 `大盗扎-安卓-v<X.Y>.apk` 与 `大盗扎-win版-v<X.Y>.zip` 逐个上传至云端 `/opt/bazaar-group-bot/data/outbound/`，调用云端本机 `send_outbound_with_progress.py --cleanup` 经 QQ 官方 v2 分片直传通道发到 QQ 群，发送完毕自动清理云端临时文件并复核无残留。
+   脚本会在上传前自动执行 **PC 包发群硬门禁**（校验 `大盗扎-win版-v<X.Y>.zip` 必含有效非回环的 `BazaarHub/hub-presets.json` 与 `payload/BepInEx/config/hub-presets.json`，缺任一项立即中止上传），校验通过后将 `大盗扎-安卓-v<X.Y>.apk` 与 `大盗扎-win版-v<X.Y>.zip` 逐个上传至云端 `/opt/bazaar-group-bot/data/outbound/`，调用云端本机 `send_outbound_with_progress.py --cleanup` 经 QQ 官方 v2 分片直传通道发到 QQ 群，发送完毕自动清理云端临时文件并复核无残留。
 2. **刷新云端 QQ 群机器人知识库至 `v<X.Y>` 正式已上线口径**：
    - 更新 `<BOT_REPO>/bot/defaults.py`（`DEFAULT_PROJECT_BRIEF` 与 `DEFAULT_FAQ_HANDBOOK`）及 `<BOT_REPO>/tests/test_bot.py`；
    - 运行 `python -m unittest discover -s tests -v` 全绿并提交 `<BOT_REPO>`；

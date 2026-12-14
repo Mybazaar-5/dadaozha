@@ -1355,7 +1355,13 @@ internal static class NativeOptionsDadaozhaSection
             {
                 PerfOptimizerModule.Instance?.TriggerManualGentleCleanup();
                 CustomGameplayUI.Instance?.ShowToastBanner("已清理缓存内存");
-            }, flexW: 0.95f);
+            }, flexW: 0.9f);
+
+            CreateNativeButton(advRow, "BtnNativeVisualReset", "画面重置", () =>
+            {
+                VisualQuickResetModule.Instance?.TriggerL1QuickReset("native_options");
+                CustomGameplayUI.Instance?.ShowToastBanner("已重置游戏画面");
+            }, flexW: 0.9f);
 
             // 折叠的高级性能区（透明缩进容器，无实心底色）
             _advancedPerfBody = CreateTransparentVerticalContainer(grp, "AdvPerfBody", padLeft: 32, padTop: 8, padBottom: 8, spacing: 14f);
@@ -1518,7 +1524,7 @@ internal static class NativeOptionsDadaozhaSection
             Transform grp = CreateTransparentGroup(parent, "Group_QuickDiagnostics", "问题反馈", withTopDivider: true);
 
             Transform btnRow = CreateTransparentActionRow(grp, "QuickDiagRow");
-            _btnUploadDiag = CreateNativeButton(btnRow, "BtnNativeUploadDiag", "上传问题日志", OnUploadDiagnosticsClicked, flexW: 1.35f);
+            _btnUploadDiag = CreateNativeButton(btnRow, "BtnNativeUploadDiag", "上报日志", OnUploadDiagnosticsClicked, flexW: 1.35f);
             _btnExportDiag = CreateNativeButton(btnRow, "BtnNativeExportDiag", "导出本地日志", OnExportDiagnosticsClicked, flexW: 1f);
 
             _lblDiagStatus = CreateHintText(grp, "QuickDiagStatus",
@@ -2521,11 +2527,13 @@ internal static class NativeOptionsDadaozhaSection
         {
             if (_diagBusy) return;
             SetQuickDiagBusy(true, "正在上传问题日志，请稍候...", ColNativeGroupGold);
-            PcDiagnosticsBundler.UploadBundleReportAsync((ok, msg) =>
+            PcDiagnosticsBundler.UploadBundleReportAsync(result =>
             {
                 if (this == null || gameObject == null) return;
+                bool ok = result != null && result.Ok;
+                string msg = result?.DisplayMessage ?? "上传未完成";
                 SetQuickDiagBusy(false, msg, ok ? ColNativeSuccess : ColNativeError);
-                CustomGameplayUI.Instance?.ShowToastBanner(msg, isError: !ok);
+                CustomGameplayUI.Instance?.ShowDiagnosticUploadResultDialog(result);
             });
         }
 

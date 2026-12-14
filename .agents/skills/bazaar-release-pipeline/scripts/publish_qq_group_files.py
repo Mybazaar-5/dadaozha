@@ -12,11 +12,20 @@ The Bazaar（大盗扎）双端发版大包 QQ 群直发流水线脚本（100% �
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import shlex
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
+from urllib.parse import urlparse
+
+
+REQUIRED_PC_PRESET_ENTRIES = (
+    "BazaarHub/hub-presets.json",
+    "payload/BepInEx/config/hub-presets.json",
+)
 
 
 def find_repo_root() -> Path:
@@ -59,18 +68,79 @@ def run_stream(cmd: list[str], desc: str) -> str:
     return output
 
 
+def _is_valid_non_loopback_remote_url(raw_url: str) -> bool:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return False
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower().strip("[]")
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "::"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_unspecified:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def validate_pc_release_zip_for_qq_group(win_zip_path: Path, ver: str = "") -> None:
+    """
+    发群前硬门禁：
+    禁止把 GitHub 公开脱敏包直接发给 QQ 群！待上传的 大盗扎-win版-v*.zip 必须同时包含
+    BazaarHub/hub-presets.json 与 payload/BepInEx/config/hub-presets.json，且两处均包含
+    enabled != false 的非空非回环 HTTP/HTTPS url；缺任一项立即中止上传。
+    """
+    if not win_zip_path.is_file():
+        raise FileNotFoundError(f"缺少 PC 完整发布包: {win_zip_path}")
+
+    with zipfile.ZipFile(win_zip_path, "r") as zf:
+        names = set(zf.namelist())
+        missing = [entry for entry in REQUIRED_PC_PRESET_ENTRIES if entry not in names]
+        if missing:
+            ver_hint = ver or "<X.Y>"
+            raise RuntimeError(
+                f"[GATE BLOCK] 待发群 PC 包 {win_zip_path.name} 缺少必需云端反馈预设: {', '.join(missing)}！\n"
+                f"严禁直接将 GitHub 公开脱敏包发到 QQ 群。请先执行：\n"
+                f"  python .agents/skills/bazaar-release-pipeline/scripts/bump_and_package.py "
+                f"--build-private-release-zip --version {ver_hint}"
+            )
+
+        for entry in REQUIRED_PC_PRESET_ENTRIES:
+            try:
+                data = json.loads(zf.read(entry).decode("utf-8-sig"))
+            except Exception as ex:
+                raise RuntimeError(f"[GATE BLOCK] {win_zip_path.name} 内 {entry} 不是合法 JSON: {ex}") from ex
+            remote = data.get("defaultRemote") if isinstance(data, dict) else None
+            if not isinstance(remote, dict):
+                raise RuntimeError(f"[GATE BLOCK] {win_zip_path.name} 内 {entry} 缺少 defaultRemote 对象")
+            if remote.get("enabled") is False:
+                raise RuntimeError(f"[GATE BLOCK] {win_zip_path.name} 内 {entry} 显式禁用了 defaultRemote")
+            raw_url = str(remote.get("url") or "").strip()
+            if not _is_valid_non_loopback_remote_url(raw_url):
+                raise RuntimeError(
+                    f"[GATE BLOCK] {win_zip_path.name} 内 {entry} 的 defaultRemote.url 为空、非法或指向回环地址"
+                )
+
+    print(
+        f"[GATE PASS] {win_zip_path.name} 发群前硬校验通过"
+        f"（2/2 hub-presets.json 均存在且含有效非回环云端地址）",
+        flush=True,
+    )
+
+
 def resolve_default_artifacts(repo_root: Path, ver: str) -> tuple[Path, Path]:
     rel_dir = repo_root / "dist" / f"release-v{ver}"
     apk_candidates = [
         rel_dir / f"大盗扎-安卓-v{ver}.apk",
         repo_root.parent / "thebazaar-android" / "build" / f"release-v{ver}" / f"大盗扎-安卓-v{ver}.apk",
     ]
-    win_candidates = [
-        rel_dir / f"大盗扎-win版-v{ver}.zip",
-        repo_root / "dist" / "github-release" / f"TheBazaar-SelfHosted-Full-v{ver}.zip",
-    ]
+    # 严禁回退到 GitHub 公开脱敏包（dist/github-release/TheBazaar-SelfHosted-Full-*.zip 不含 hub-presets.json）
+    win_path = rel_dir / f"大盗扎-win版-v{ver}.zip"
     apk_path = next((p for p in apk_candidates if p.is_file()), apk_candidates[0])
-    win_path = next((p for p in win_candidates if p.is_file()), win_candidates[0])
     return apk_path, win_path
 
 
@@ -112,7 +182,10 @@ def main() -> int:
     if not args.skip_win:
         win_path = Path(args.win_zip).resolve() if args.win_zip else default_win.resolve()
         if not win_path.is_file():
-            raise FileNotFoundError(f"缺少 PC 完整发布包: {win_path}")
+            raise FileNotFoundError(
+                f"缺少私域 PC 完整发布包: {win_path}（请先执行 bump_and_package.py --build-private-release-zip --version {ver}）"
+            )
+        validate_pc_release_zip_for_qq_group(win_path, ver)
         queue.append((win_path, f"v{ver}-pc-full.zip", f"大盗扎-win版-v{ver}.zip"))
 
     if not queue:

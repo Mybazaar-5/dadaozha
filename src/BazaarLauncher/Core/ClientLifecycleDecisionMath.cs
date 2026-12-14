@@ -608,4 +608,93 @@ public static class ClientLifecycleDecisionMath
             : maxOrphanPendingSec;
         return pendingWithoutActiveElapsedSec >= orphanLimit;
     }
+
+    private static readonly string[] VanillaBuiltinCardVfxDirectChildNames =
+    {
+        "Pickup",
+        "Land",
+        "Timer",
+        "HighlightVFX",
+        "Hints",
+        "Targeted",
+        "Destroy",
+        "Activation",
+        "PickerRay",
+        "Hint",
+    };
+
+    private static readonly string[] VanillaBuiltinCardVfxProtectedTokens =
+    {
+        "Cooldown",
+        "Haste",
+        "Slow",
+        "Freeze",
+    };
+
+    private static readonly string[] DynamicUpgradeOrTieredVfxTokens =
+    {
+        "Upgrade",
+        "Fusion",
+        "Enchant",
+        "Reveal",
+        "Tier",
+    };
+
+#nullable enable
+    /// <summary>
+    /// Layer 3 卡牌 <c>VFXRoot</c> / <c>AlternateVFXRoot</c> 直接子节点动态特效判定真值表（PC / Android 1:1 共用，零 Unity 依赖）：
+    /// 根治 PC v16.9 对 <c>VFXRoot (Asset/FX)</c> 递归 <c>GetComponentsInChildren&lt;ParticleSystem&gt;</c> 并对内建子粒子
+    /// 调 <c>SetActive(false)</c> 引发的回放/后续战斗冷却走条及加速减速粒子永久消失（#3174/#3176）：
+    /// 1) 空名或纯空白名一律返回 <c>false</c>；
+    /// 2) 原版预制体 <c>Asset/FX</c> 内建直接子容器（Pickup/Land/Timer/HighlightVFX/Hints/Targeted/Destroy/Activation/PickerRay/Hint
+    ///    及含 Cooldown/Haste/Slow/Freeze 且非动态克隆的节点）当非池化且非 <c>(Clone)</c> 时一律返回 <c>false</c>（绝不可误关）；
+    /// 3) 仅带 <c>Poolable</c> 组件或名称以 <c>(Clone)</c> 结尾的动态实例化直接子节点被视为动态特效，非动态节点一律返回 <c>false</c>；
+    /// 4) 当 <paramref name="onlyUpgradeOrTiered"/> 为 <c>true</c>（用于 <c>CardVfxStopAllAssetsPostfix</c> 等定向清扫）时，
+    ///    仅放行名称包含 <c>Upgrade</c>/<c>Fusion</c>/<c>Enchant</c>/<c>Reveal</c>/<c>Tier</c> 的动态节点；
+    ///    为 <c>false</c>（用于 <c>Cleanup</c>/<c>OnDestroy</c>/<c>Reset</c>）时放行全部动态直接子节点。
+    /// </summary>
+    public static bool IsDynamicCardVfxRootDirectChild(
+        string? childName,
+        bool hasPoolableComponent,
+        bool onlyUpgradeOrTiered = false)
+    {
+        if (childName is null)
+            return false;
+        string name = childName.Trim();
+        if (name.Length == 0)
+            return false;
+
+        bool endsWithClone = name.EndsWith("(Clone)", StringComparison.OrdinalIgnoreCase);
+
+        // 显式硬豁免原版预制体 Asset/FX 内建直接子容器（即使意外挂有 Poolable，只要非 (Clone) 亦绝不可误关；与 Android 100% 同构）
+        if (!endsWithClone)
+        {
+            for (int i = 0; i < VanillaBuiltinCardVfxDirectChildNames.Length; i++)
+            {
+                if (string.Equals(name, VanillaBuiltinCardVfxDirectChildNames[i], StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+        }
+
+        if (!hasPoolableComponent && !endsWithClone)
+        {
+            for (int i = 0; i < VanillaBuiltinCardVfxProtectedTokens.Length; i++)
+            {
+                if (name.IndexOf(VanillaBuiltinCardVfxProtectedTokens[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return false;
+            }
+            return false;
+        }
+
+        if (!onlyUpgradeOrTiered)
+            return true;
+
+        for (int i = 0; i < DynamicUpgradeOrTieredVfxTokens.Length; i++)
+        {
+            if (name.IndexOf(DynamicUpgradeOrTieredVfxTokens[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+        }
+        return false;
+    }
+#nullable restore
 }

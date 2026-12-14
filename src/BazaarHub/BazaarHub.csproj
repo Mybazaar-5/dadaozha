@@ -17,7 +17,16 @@
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
     <Deterministic>true</Deterministic>
     <NoWarn>$(NoWarn)</NoWarn>
+    <!-- 可选构建期默认云端反馈地址（Git 源码与公开脱敏编译默认为空串，100% 零泄露；仅私域发版时通过 -p:BazaarDefaultRemoteUrl=... 写入临时 obj 程序集元数据） -->
+    <BazaarDefaultRemoteUrl Condition="'$(BazaarDefaultRemoteUrl)' == ''"></BazaarDefaultRemoteUrl>
   </PropertyGroup>
+
+  <ItemGroup Condition="'$(BazaarDefaultRemoteUrl)' != ''">
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>BazaarDefaultRemoteUrl</_Parameter1>
+      <_Parameter2>$(BazaarDefaultRemoteUrl)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\brand_icon.png" LogicalName="BazaarHub.Resources.brand_icon.png" />

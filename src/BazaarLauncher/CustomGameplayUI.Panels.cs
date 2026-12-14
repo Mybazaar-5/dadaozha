@@ -680,6 +680,22 @@ internal sealed partial class CustomGameplayUI
     private ArchetypeGridWidgets _preRunArchetypeGrid;
     private NativeUguiFactory.ToggleHandle _preRunPromptAutoToggle;
 
+    // ── 问题日志上报结果置顶弹窗（sortingOrder = 545，F8 顶栏与原生设置页共用） ──
+    private Canvas _diagResultCanvas;
+    private GraphicRaycaster _diagResultRaycaster;
+    private GameObject _diagResultRoot;
+    private TextMeshProUGUI _diagResultTitleText;
+    private GameObject _diagResultCodeCard;
+    private TextMeshProUGUI _diagResultCodeText;
+    private TextMeshProUGUI _diagResultBodyText;
+    private TextMeshProUGUI _diagResultPathText;
+    private NativeUguiFactory.ButtonHandle _diagResultCopyCodeBtn;
+    private NativeUguiFactory.ButtonHandle _diagResultCopyLogBtn;
+    private NativeUguiFactory.ButtonHandle _diagResultExportLocalBtn;
+    private string _diagResultIncidentCode = "";
+    private string _diagResultBundleText = "";
+    private bool _diagResultBuilt;
+
     // ── 增量脏检查缓存（零无效刷新） ────────────────────────────────────────
     private string _lastPillKey = "";
     private string _lastInRunBadgeKey = "";
@@ -1274,88 +1290,88 @@ internal sealed partial class CustomGameplayUI
         _headerAccountText = _ui.CreateText("AccountInfo", row.transform, "", 12.5f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.MidlineRight, wrap: false);
         NativeUguiFactory.SetLayout(_headerAccountText.gameObject, minW: 80f, prefW: 100f, minH: 34f);
 
-        // 右上常驻问题日志与快捷按钮（任意页签抬头直达）
+        // 右上常驻 5 键（与 Android 浮窗顶栏 1:1 对齐）：[上报] [大厅] [贴边/回球] [设置] [收起]
         var btnUploadDiag = _ui.CreateButton(
             "BtnHeaderUploadDiag",
             row.transform,
-            "上传日志",
-            12.2f,
-            new Color(0.11f, 0.42f, 0.30f, 1f),
-            new Color(0.16f, 0.54f, 0.39f, 1f),
-            Color.white,
+            "上报",
+            12.8f,
+            new Color(0.08f, 0.37f, 0.26f, 1f),
+            new Color(0.12f, 0.49f, 0.35f, 1f),
+            new Color(0.93f, 0.99f, 0.96f, 1f),
             UploadDiagnosticReportToServer,
             borderColor: NativeUguiFactory.ColEmeraldText,
             fontStyle: FontStyles.Bold,
             padH: 6,
             padV: 2);
-        NativeUguiFactory.SetLayout(btnUploadDiag.Root, minW: 80f, prefW: 86f, minH: 36f, prefH: 38f);
-
-        var btnExportDiag = _ui.CreateButton(
-            "BtnHeaderExportDiag",
-            row.transform,
-            "导出日志",
-            12.2f,
-            NativeUguiFactory.ColBtnNormal,
-            NativeUguiFactory.ColBtnHover,
-            NativeUguiFactory.ColCream,
-            ExportDiagnosticReportToDisk,
-            borderColor: NativeUguiFactory.ColGoldDim,
-            fontStyle: FontStyles.Bold,
-            padH: 6,
-            padV: 2);
-        NativeUguiFactory.SetLayout(btnExportDiag.Root, minW: 72f, prefW: 76f, minH: 36f, prefH: 38f);
-
-        var btnVisualReset = _ui.CreateButton(
-            "BtnHeaderVisualReset",
-            row.transform,
-            "画面重置",
-            12.2f,
-            NativeUguiFactory.ColBtnNormal,
-            NativeUguiFactory.ColBtnHover,
-            NativeUguiFactory.ColGold,
-            () =>
-            {
-                ClosePanel();
-                BazaarLauncher.Modules.VisualQuickResetModule.Instance?.TriggerL1QuickReset("f8_top");
-            },
-            borderColor: NativeUguiFactory.ColGoldDim,
-            fontStyle: FontStyles.Bold,
-            padH: 6,
-            padV: 2);
-        NativeUguiFactory.SetLayout(btnVisualReset.Root, minW: 72f, prefW: 76f, minH: 36f, prefH: 38f);
+        NativeUguiFactory.SetLayout(btnUploadDiag.Root, minW: 58f, prefW: 64f, minH: 36f, prefH: 38f);
 
         var btnReturnLobby = _ui.CreateButton(
             "BtnHeaderReturnLobby",
             row.transform,
-            "回大厅",
-            12.2f,
-            NativeUguiFactory.ColBtnNormal,
-            NativeUguiFactory.ColBtnHover,
-            NativeUguiFactory.ColCream,
+            "大厅",
+            12.8f,
+            NativeUguiFactory.ColGoldBtn,
+            NativeUguiFactory.ColGoldBtnHover,
+            Color.white,
             ReturnToMainMenuFromF8,
+            borderColor: NativeUguiFactory.ColGold,
+            fontStyle: FontStyles.Bold,
+            padH: 6,
+            padV: 2);
+        NativeUguiFactory.SetLayout(btnReturnLobby.Root, minW: 58f, prefW: 64f, minH: 36f, prefH: 38f);
+
+        _btnModalDockToggle = _ui.CreateButton(
+            "BtnModalDockToggle",
+            row.transform,
+            "贴边",
+            12.8f,
+            new Color(0.16f, 0.14f, 0.09f, 1f),
+            new Color(0.25f, 0.21f, 0.13f, 1f),
+            NativeUguiFactory.ColGold,
+            OnModalDockToggleClicked,
             borderColor: NativeUguiFactory.ColGoldDim,
             fontStyle: FontStyles.Bold,
             padH: 6,
             padV: 2);
-        NativeUguiFactory.SetLayout(btnReturnLobby.Root, minW: 62f, prefW: 66f, minH: 36f, prefH: 38f);
+        NativeUguiFactory.SetLayout(_btnModalDockToggle.Root, minW: 58f, prefW: 64f, minH: 36f, prefH: 38f);
+
+        var btnSettings = _ui.CreateButton(
+            "BtnHeaderSettings",
+            row.transform,
+            "设置",
+            12.8f,
+            new Color(0.15f, 0.19f, 0.26f, 1f),
+            new Color(0.22f, 0.28f, 0.38f, 1f),
+            NativeUguiFactory.ColGold,
+            () => OpenNativeGameSettings(scrollToDadaozha: true),
+            borderColor: NativeUguiFactory.ColGoldDim,
+            fontStyle: FontStyles.Bold,
+            padH: 6,
+            padV: 2);
+        NativeUguiFactory.SetLayout(btnSettings.Root, minW: 58f, prefW: 64f, minH: 36f, prefH: 38f);
 
         var btnClose = _ui.CreateButton(
             "BtnClose",
             row.transform,
-            "× 关闭",
-            13f,
-            NativeUguiFactory.ColBtnNormal,
-            NativeUguiFactory.ColBtnHover,
-            NativeUguiFactory.ColCream,
+            "收起",
+            12.8f,
+            new Color(0.37f, 0.11f, 0.11f, 1f),
+            new Color(0.49f, 0.16f, 0.16f, 1f),
+            new Color(0.99f, 0.65f, 0.65f, 1f),
             ClosePanel,
-            borderColor: NativeUguiFactory.ColGoldDim,
+            borderColor: NativeUguiFactory.ColDangerBorder,
             fontStyle: FontStyles.Bold,
             padH: 6,
             padV: 2);
-        NativeUguiFactory.SetLayout(btnClose.Root, minW: 68f, prefW: 72f, minH: 36f, prefH: 38f);
+        NativeUguiFactory.SetLayout(btnClose.Root, minW: 58f, prefW: 64f, minH: 36f, prefH: 38f);
+
+        RefreshModalDockToggleVisual();
     }
 
-    private void OpenNativeGameSettings()
+    private void OpenNativeGameSettings() => OpenNativeGameSettings(scrollToDadaozha: true);
+
+    private void OpenNativeGameSettings(bool scrollToDadaozha)
     {
         ClosePanel();
         BazaarLauncher.Core.MainThreadDispatcher.Enqueue(() =>
@@ -1381,6 +1397,10 @@ internal sealed partial class CustomGameplayUI
                 {
                     var showM = popupType.GetMethod("ShowSettings", BindingFlags.Public | BindingFlags.Instance);
                     showM?.Invoke(pm, new object[] { null });
+                    if (scrollToDadaozha && this != null && isActiveAndEnabled)
+                    {
+                        StartCoroutine(SelectDadaozhaTabWhenOptionsReady());
+                    }
                 }
             }
             catch (Exception ex)
@@ -1388,6 +1408,70 @@ internal sealed partial class CustomGameplayUI
                 BazaarLauncherPlugin.Log?.LogWarning("OpenNativeGameSettings: " + ex.Message);
             }
         });
+    }
+
+    private System.Collections.IEnumerator SelectDadaozhaTabWhenOptionsReady()
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            yield return null;
+            if (TrySelectDadaozhaOptionsTabOnce())
+            {
+                yield break;
+            }
+        }
+    }
+
+    private static bool TrySelectDadaozhaOptionsTabOnce()
+    {
+        try
+        {
+            Type optType = GameInspector.FindTypeSafe("OptionsDialogController", "TheBazaar.OptionsDialogController");
+            Component optDialog = optType != null
+                ? UnityEngine.Object.FindFirstObjectByType(optType, FindObjectsInactive.Include) as Component
+                : null;
+            if (optDialog == null || !optDialog.gameObject.activeInHierarchy) return false;
+
+            const string navName = BazaarLauncher.Modules.NativeOptionsDadaozhaSection.NavButtonGoName;
+            Transform navTr = null;
+            Transform[] allTr = optDialog.GetComponentsInChildren<Transform>(includeInactive: true);
+            for (int i = 0; i < allTr.Length; i++)
+            {
+                if (allTr[i] != null && string.Equals(allTr[i].name, navName, StringComparison.Ordinal))
+                {
+                    navTr = allTr[i];
+                    break;
+                }
+            }
+            if (navTr == null) return false;
+
+            if (navTr.TryGetComponent<Toggle>(out var navToggle))
+            {
+                navToggle.isOn = true;
+            }
+
+            Type spyType = GameInspector.FindTypeSafe("TheBazaar.UI.Components.ScrollSpyController", "ScrollSpyController");
+            Component scrollSpy = spyType != null ? optDialog.GetComponentInChildren(spyType, includeInactive: true) : null;
+            if (scrollSpy != null && spyType != null)
+            {
+                FieldInfo entriesFi = spyType.GetField("_entries", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (entriesFi?.GetValue(scrollSpy) is Array entries && entries.Length > 0)
+                {
+                    MethodInfo scrollToM = spyType.GetMethod(
+                        "ScrollToSection",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                        null,
+                        new[] { typeof(int), typeof(bool) },
+                        null);
+                    scrollToM?.Invoke(scrollSpy, new object[] { entries.Length - 1, true });
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void BuildModalTabBar(Transform parent)
@@ -1466,21 +1550,6 @@ internal sealed partial class CustomGameplayUI
         var spacer = new GameObject("Spacer", typeof(RectTransform));
         spacer.transform.SetParent(row.transform, worldPositionStays: false);
         NativeUguiFactory.SetLayout(spacer, flexW: 1f);
-
-        _btnModalDockToggle = _ui.CreateButton(
-            "BtnModalDockToggle",
-            row.transform,
-            "浮窗：贴边收纳",
-            12.5f,
-            NativeUguiFactory.ColBtnNormal,
-            NativeUguiFactory.ColBtnHover,
-            NativeUguiFactory.ColGold,
-            OnModalDockToggleClicked,
-            borderColor: NativeUguiFactory.ColGoldDim,
-            fontStyle: FontStyles.Bold,
-            padH: 8,
-            padV: 2);
-        NativeUguiFactory.SetLayout(_btnModalDockToggle.Root, minW: 112f, prefW: 122f, minH: 34f, prefH: 36f);
 
         _btnRefreshCatalog = _ui.CreateButton(
             "BtnRefresh",
@@ -3666,14 +3735,212 @@ internal sealed partial class CustomGameplayUI
             && GameInspector.IsActiveInRunState(scene, GameInspector.GetAppStateName());
     }
 
+    private void EnsureDiagResultDialogBuilt()
+    {
+        if (_diagResultBuilt && _diagResultRoot != null && _diagResultCanvas != null) return;
+        _diagResultBuilt = true;
+        EnsureHudBuilt();
+
+        // sortingOrder = 545：高于 F8 主面板(500)、原版设置弹窗与二级弹窗(535)，低于顶部 Toast(560)
+        _diagResultCanvas = _ui.CreateOverlayCanvas("BazaarDiagResultDialogCanvas", _uiRootGo.transform, sortingOrder: 545);
+        _diagResultRaycaster = _diagResultCanvas.GetComponent<GraphicRaycaster>();
+        _diagResultCanvas.enabled = false;
+        if (_diagResultRaycaster != null) _diagResultRaycaster.enabled = false;
+
+        _diagResultRoot = new GameObject("DiagResultDialogRoot", typeof(RectTransform));
+        _diagResultRoot.transform.SetParent(_diagResultCanvas.transform, worldPositionStays: false);
+        NativeUguiFactory.StretchFill((RectTransform)_diagResultRoot.transform);
+
+        var backdrop = _ui.CreateBox("Backdrop", _diagResultRoot.transform, NativeUguiFactory.ColBackdrop, rounded: false, raycastTarget: true);
+        NativeUguiFactory.StretchFill((RectTransform)backdrop.transform);
+        var backdropBtn = backdrop.AddComponent<Button>();
+        backdropBtn.transition = Selectable.Transition.None;
+        backdropBtn.onClick.AddListener(CloseDiagnosticUploadResultDialog);
+
+        var card = _ui.CreateCard(
+            "DiagResultCard",
+            _diagResultRoot.transform,
+            NativeUguiFactory.ColPanelBg,
+            NativeUguiFactory.ColGold,
+            padH: 20,
+            padV: 18,
+            spacing: 12f);
+        var crt = (RectTransform)card.transform;
+        crt.anchorMin = new Vector2(0.5f, 0.5f);
+        crt.anchorMax = new Vector2(0.5f, 0.5f);
+        crt.pivot = new Vector2(0.5f, 0.5f);
+        crt.sizeDelta = new Vector2(560f, 310f);
+        card.GetComponent<Image>().raycastTarget = true;
+
+        _diagResultTitleText = _ui.CreateText("Title", card.transform, "上传成功", 20f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.Center, wrap: false);
+        NativeUguiFactory.SetLayout(_diagResultTitleText.gameObject, minH: 30f);
+
+        _diagResultCodeCard = _ui.CreateCard(
+            "IncidentCodeCard",
+            card.transform,
+            new Color(0.05f, 0.24f, 0.16f, 0.98f),
+            NativeUguiFactory.ColEmeraldText,
+            padH: 14,
+            padV: 12,
+            spacing: 4f);
+        NativeUguiFactory.SetLayout(_diagResultCodeCard, minH: 64f);
+
+        _diagResultCodeText = _ui.CreateText("IncidentCodeText", _diagResultCodeCard.transform, "", 22f, NativeUguiFactory.ColGold, FontStyles.Bold, TextAlignmentOptions.Center, wrap: false);
+        _diagResultCodeText.enableAutoSizing = true;
+        _diagResultCodeText.fontSizeMin = 16f;
+        _diagResultCodeText.fontSizeMax = 24f;
+        NativeUguiFactory.SetLayout(_diagResultCodeText.gameObject, minH: 38f);
+
+        _diagResultBodyText = _ui.CreateText("BodyText", card.transform, "", 14f, NativeUguiFactory.ColCream, FontStyles.Normal, TextAlignmentOptions.Center, wrap: true);
+        NativeUguiFactory.SetLayout(_diagResultBodyText.gameObject, minH: 42f, flexH: 1f);
+
+        _diagResultPathText = _ui.CreateText("PathText", card.transform, "", 11.5f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.Center, wrap: true);
+        NativeUguiFactory.SetLayout(_diagResultPathText.gameObject, minH: 22f);
+        _diagResultPathText.gameObject.SetActive(false);
+
+        var btnRow = _ui.CreateHorizontalRow("BtnRow", card.transform, spacing: 10f);
+        NativeUguiFactory.SetLayout(btnRow, minH: 40f);
+
+        _diagResultCopyCodeBtn = _ui.CreateButton(
+            "BtnDiagResultCopyCode",
+            btnRow.transform,
+            "复制单号",
+            14f,
+            NativeUguiFactory.ColGoldBtn,
+            NativeUguiFactory.ColGoldBtnHover,
+            Color.white,
+            () =>
+            {
+                if (!string.IsNullOrWhiteSpace(_diagResultIncidentCode))
+                {
+                    try { GUIUtility.systemCopyBuffer = _diagResultIncidentCode; } catch { }
+                    ShowToastBanner($"已复制单号：{_diagResultIncidentCode}");
+                }
+            },
+            borderColor: NativeUguiFactory.ColGold,
+            fontStyle: FontStyles.Bold);
+        NativeUguiFactory.SetLayout(_diagResultCopyCodeBtn.Root, minW: 112f, flexW: 1f, minH: 38f);
+
+        _diagResultCopyLogBtn = _ui.CreateButton(
+            "BtnDiagResultCopyLog",
+            btnRow.transform,
+            "复制日志",
+            14f,
+            NativeUguiFactory.ColGoldBtn,
+            NativeUguiFactory.ColGoldBtnHover,
+            Color.white,
+            () =>
+            {
+                if (!string.IsNullOrEmpty(_diagResultBundleText))
+                {
+                    try { GUIUtility.systemCopyBuffer = _diagResultBundleText; } catch { }
+                    ShowToastBanner("已复制问题日志到剪贴板");
+                }
+            },
+            borderColor: NativeUguiFactory.ColGold,
+            fontStyle: FontStyles.Bold);
+        NativeUguiFactory.SetLayout(_diagResultCopyLogBtn.Root, minW: 112f, flexW: 1f, minH: 38f);
+
+        _diagResultExportLocalBtn = _ui.CreateButton(
+            "BtnDiagResultExportLocal",
+            btnRow.transform,
+            "导出本地日志",
+            14f,
+            NativeUguiFactory.ColBtnNormal,
+            NativeUguiFactory.ColBtnHover,
+            NativeUguiFactory.ColCream,
+            ExportDiagnosticReportToDisk,
+            borderColor: NativeUguiFactory.ColGoldDim,
+            fontStyle: FontStyles.Bold);
+        NativeUguiFactory.SetLayout(_diagResultExportLocalBtn.Root, minW: 124f, flexW: 1f, minH: 38f);
+
+        var btnDone = _ui.CreateButton(
+            "BtnDiagResultDone",
+            btnRow.transform,
+            "完成",
+            14f,
+            new Color(0.08f, 0.37f, 0.26f, 1f),
+            new Color(0.12f, 0.49f, 0.35f, 1f),
+            Color.white,
+            CloseDiagnosticUploadResultDialog,
+            borderColor: NativeUguiFactory.ColEmeraldText,
+            fontStyle: FontStyles.Bold);
+        NativeUguiFactory.SetLayout(btnDone.Root, minW: 96f, flexW: 0.9f, minH: 38f);
+
+        _diagResultRoot.SetActive(false);
+    }
+
+    internal void ShowDiagnosticUploadResultDialog(BazaarLauncher.Core.PcDiagnosticsBundler.DiagnosticUploadResult result)
+    {
+        if (result == null) return;
+        EnsureDiagResultDialogBuilt();
+        if (_diagResultRoot == null || _diagResultCanvas == null) return;
+
+        _diagResultIncidentCode = result.IncidentCode ?? string.Empty;
+        _diagResultBundleText = result.BundleText ?? string.Empty;
+
+        bool hasCode = result.UploadedToCloud && !string.IsNullOrWhiteSpace(_diagResultIncidentCode);
+        bool hasLog = !string.IsNullOrEmpty(_diagResultBundleText);
+        bool hasPath = !string.IsNullOrWhiteSpace(result.LocalSavedPath);
+
+        if (result.UploadedToCloud)
+        {
+            _diagResultTitleText.text = "上传成功";
+            _diagResultTitleText.color = NativeUguiFactory.ColEmeraldText;
+            _diagResultCodeCard.SetActive(hasCode);
+            if (hasCode)
+            {
+                _diagResultCodeText.text = $"反馈单号：{_diagResultIncidentCode}（已自动复制）";
+                _diagResultBodyText.text = "把反馈单号发到 QQ 群即可方便排查问题。";
+            }
+            else
+            {
+                _diagResultBodyText.text = "问题日志已上传成功。";
+            }
+            _diagResultPathText.gameObject.SetActive(false);
+            _diagResultCopyCodeBtn.Root.SetActive(hasCode);
+            _diagResultCopyLogBtn.Root.SetActive(false);
+            _diagResultExportLocalBtn.Root.SetActive(true);
+        }
+        else
+        {
+            _diagResultTitleText.text = hasPath ? "已保存到本地" : "上传未完成";
+            _diagResultTitleText.color = NativeUguiFactory.ColGold;
+            _diagResultCodeCard.SetActive(false);
+            _diagResultBodyText.text = hasPath || hasLog
+                ? "暂时无法连接反馈服务器，问题日志已自动保存到本地并复制，可直接粘贴反馈。"
+                : (string.IsNullOrWhiteSpace(result.DisplayMessage) ? "暂时无法连接反馈服务器，请稍后重试。" : result.DisplayMessage);
+            _diagResultPathText.gameObject.SetActive(hasPath);
+            if (hasPath)
+            {
+                _diagResultPathText.text = "保存位置：" + result.LocalSavedPath;
+            }
+            _diagResultCopyCodeBtn.Root.SetActive(false);
+            _diagResultCopyLogBtn.Root.SetActive(hasLog);
+            _diagResultExportLocalBtn.Root.SetActive(false);
+        }
+
+        _diagResultCanvas.enabled = true;
+        if (_diagResultRaycaster != null) _diagResultRaycaster.enabled = true;
+        _diagResultRoot.SetActive(true);
+        LayoutRebuilder.ForceRebuildLayoutImmediate((RectTransform)_diagResultRoot.transform);
+    }
+
+    internal void CloseDiagnosticUploadResultDialog()
+    {
+        if (_diagResultRoot != null) _diagResultRoot.SetActive(false);
+        if (_diagResultCanvas != null) _diagResultCanvas.enabled = false;
+        if (_diagResultRaycaster != null) _diagResultRaycaster.enabled = false;
+    }
+
     private void OnModalDockToggleClicked()
     {
         bool inRun = IsActiveHudContextInRun();
         bool nextCollapsed = !IsEffectiveHudDockCollapsed(inRun);
         SetHudDockCollapsed(inRun, nextCollapsed, persist: true);
         SetStatus(nextCollapsed
-            ? "已将侧边浮窗收起为「F8 贴边常驻入口按钮」（左键点击即可展开，右键或拖动可切换停靠边）"
-            : "已展开侧边规则浮窗（点击「收起」或拖至左右屏幕边缘可随时收起为常驻入口按钮）", isError: false);
+            ? "已切换为贴边收纳（点击侧边按钮可展开）"
+            : "已切换为展开浮窗（拖至边缘或点「贴边」可收纳）", isError: false);
         RefreshStatusBarUi();
     }
 
@@ -3682,16 +3949,16 @@ internal sealed partial class CustomGameplayUI
         if (_btnModalDockToggle == null) return;
         bool inRun = IsActiveHudContextInRun();
         bool collapsed = IsEffectiveHudDockCollapsed(inRun);
-        _btnModalDockToggle.Label.text = collapsed ? "浮窗：贴边按钮" : "浮窗：展开卡片";
+        _btnModalDockToggle.Label.text = collapsed ? "回球" : "贴边";
         NativeUguiFactory.ApplyButtonColors(
             _btnModalDockToggle.Button,
-            collapsed ? NativeUguiFactory.ColCustomPillBg : NativeUguiFactory.ColBtnNormal,
-            collapsed ? NativeUguiFactory.ColGoldBtnHover : NativeUguiFactory.ColBtnHover);
+            collapsed ? NativeUguiFactory.ColCustomPillBg : new Color(0.16f, 0.14f, 0.09f, 1f),
+            collapsed ? NativeUguiFactory.ColGoldBtnHover : new Color(0.25f, 0.21f, 0.13f, 1f));
         if (_btnModalDockToggle.Border != null)
         {
             _btnModalDockToggle.Border.color = collapsed ? NativeUguiFactory.ColGold : NativeUguiFactory.ColGoldDim;
         }
-        _btnModalDockToggle.Label.color = collapsed ? NativeUguiFactory.ColEmeraldText : NativeUguiFactory.ColCream;
+        _btnModalDockToggle.Label.color = collapsed ? NativeUguiFactory.ColEmeraldText : NativeUguiFactory.ColGold;
     }
 
     private void OnHudDockHoverChanged(bool isInRun, bool hovered)

@@ -33,6 +33,7 @@ internal sealed partial class ModContentSyncClient
 
     private static volatile Dictionary<string, MultiEnchantmentEntry> _multiEnchantments
         = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
+    private static volatile string _lastMultiEnchantSignature = string.Empty;
     public static int CurrentMaxEnchantmentSlots { get; private set; } = 1;
     public static bool HasAnyMultiEnchantments => _multiEnchantments.Count > 0;
 
@@ -63,9 +64,47 @@ internal sealed partial class ModContentSyncClient
            || string.Equals(modId, "system.hextech", StringComparison.OrdinalIgnoreCase)
            || (!string.IsNullOrEmpty(customId) && customId.StartsWith("hex_", StringComparison.OrdinalIgnoreCase));
 
-    private static void UpdateMultiEnchantmentSideband(JObject root)
+    internal static string BuildMultiEnchantmentSignature(
+        int maxSlots,
+        Dictionary<string, MultiEnchantmentEntry> map)
     {
-        if (root == null) return;
+        int safeSlots = Math.Max(1, Math.Min(64, maxSlots));
+        int count = map?.Count ?? 0;
+        if (safeSlots <= 1 && count == 0)
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(64 + count * 192);
+        sb.Append("MS").Append(safeSlots).Append('|').Append(count).Append(';');
+        if (count > 0)
+        {
+            var keys = new string[count];
+            map.Keys.CopyTo(keys, 0);
+            Array.Sort(keys, StringComparer.Ordinal);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                string k = keys[i];
+                AppendSigStr(sb, k);
+                if (!map.TryGetValue(k, out var entry) || entry == null)
+                {
+                    sb.Append("null;");
+                    continue;
+                }
+                AppendSigStringArray(sb, entry.All);
+                AppendSigStringArray(sb, entry.AllZh);
+                AppendSigStr(sb, entry.TitlePrefixRich);
+                AppendSigStringArray(sb, entry.ExtraLinesZh);
+                AppendSigStr(sb, entry.CompactBadgeText);
+                sb.Append(entry.IsCompactLayout ? '1' : '0').Append('\n');
+            }
+        }
+        return ComputeSha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
+    }
+
+    private static string UpdateMultiEnchantmentSideband(JObject root)
+    {
+        if (root == null) return BuildMultiEnchantmentSignature(CurrentMaxEnchantmentSlots, _multiEnchantments);
         int maxSlots = root["maxEnchantmentSlots"]?.Value<int>() ?? 1;
         CurrentMaxEnchantmentSlots = Math.Max(1, Math.Min(64, maxSlots));
         var next = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
@@ -95,6 +134,7 @@ internal sealed partial class ModContentSyncClient
             }
         }
         _multiEnchantments = next;
+        return BuildMultiEnchantmentSignature(CurrentMaxEnchantmentSlots, next);
     }
 
     internal sealed class ServerModEntry
@@ -163,13 +203,16 @@ internal sealed partial class ModContentSyncClient
     private int _activeBindingsResyncQueued;
     private long _lastAutoBindingsTickMs;
     private long _lastRevSyncTickMs;
+    private long _lastEnchantSyncTickMs;
     private string _lastVisualBindingsRev = string.Empty;
     private string _lastRequestedRev = string.Empty;
     private string _pendingObservedRev = string.Empty;
     private int _revResyncScheduled;
+    private int _enchantResyncScheduled;
     private volatile bool _hasAnyTrackedTemplates;
     private string _lastObservedGameDataEtag = string.Empty;
     internal int RevSyncThrottleWindowMs { get; set; } = 1500;
+    internal int MultiEnchantRevThrottleWindowMs { get; set; } = 120;
     internal bool HasAnyTrackedTemplates => _hasAnyTrackedTemplates;
     // 兼容历史测试反射入口名；语义已完全收敛为独立模板集合
     internal bool HasAnyDonorTemplates => _hasAnyTrackedTemplates;
@@ -667,6 +710,9 @@ internal sealed partial class ModContentSyncClient
             _lastRequestedRev = string.Empty;
             _pendingObservedRev = string.Empty;
             _lastObservedGameDataEtag = string.Empty;
+            _multiEnchantments = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
+            CurrentMaxEnchantmentSlots = 1;
+            _lastMultiEnchantSignature = string.Empty;
         }
     }
 
@@ -757,7 +803,11 @@ internal sealed partial class ModContentSyncClient
         string cleanRev = observedRev.Trim();
 
         long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-        int throttleMs = Math.Max(0, RevSyncThrottleWindowMs);
+        int baseThrottleMs = Math.Max(0, RevSyncThrottleWindowMs);
+        bool isMultiEnchantContext = CurrentMaxEnchantmentSlots > 1 || HasAnyMultiEnchantments;
+        int throttleMs = isMultiEnchantContext
+            ? Math.Min(baseThrottleMs, Math.Max(0, MultiEnchantRevThrottleWindowMs))
+            : baseThrottleMs;
         long prevMs = Interlocked.Read(ref _lastRevSyncTickMs);
         long elapsedMs = nowMs - prevMs;
 
@@ -846,14 +896,82 @@ internal sealed partial class ModContentSyncClient
         }
     }
 
-    /// <summary>P0-29：退出对局返回主大厅时清理局内活跃绑定与回放绑定快照，防止跨局残留。</summary>
-    internal void OnReturnedToMainMenu()
+    /// <summary>
+    /// #355 漏洞 5 根治：当客户端收到 GameSimEventCardEnchanted 且处于多附魔局（或尚未完成首拉）时，
+    /// 以极短防抖窗（100ms）主动合并补拉 /api/mods/active-bindings，消除 1500ms 长节流导致附魔瞬间误显“只剩 1 个新附魔”的盲窗。
+    /// </summary>
+    internal void NotifyCardEnchantedObserved(string instanceId = null)
     {
-        bool hadAny;
+        bool shouldPull;
         lock (_sync)
         {
             EnsureEtagScopeLocked();
-            hadAny = _syncedActiveBindingHandles.Count > 0
+            shouldPull = CurrentMaxEnchantmentSlots > 1
+                || HasAnyMultiEnchantments
+                || string.IsNullOrEmpty(_lastVisualBindingsRev);
+            if (!shouldPull) return;
+            ClearActiveBindingsEtagsLocked();
+        }
+
+        const int debounceMs = 100;
+        long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+        long prevMs = Math.Max(
+            Interlocked.Read(ref _lastEnchantSyncTickMs),
+            Interlocked.Read(ref _lastRevSyncTickMs));
+        long elapsedMs = nowMs - prevMs;
+
+        if (elapsedMs >= 0 && elapsedMs < debounceMs)
+        {
+            if (Volatile.Read(ref _activeBindingsInFlight) != 0)
+            {
+                Interlocked.Exchange(ref _activeBindingsResyncQueued, 1);
+                return;
+            }
+            long capturedGen = Volatile.Read(ref _syncGeneration);
+            if (Interlocked.CompareExchange(ref _enchantResyncScheduled, 1, 0) == 0)
+            {
+                int delayMs = (int)Math.Min(Math.Max(debounceMs - elapsedMs + 15L, 30L), debounceMs + 30L);
+                CancellationToken syncCt = GetCurrentServerSyncToken();
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(delayMs, syncCt).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Interlocked.Exchange(ref _enchantResyncScheduled, 0);
+                        return;
+                    }
+                    Interlocked.Exchange(ref _enchantResyncScheduled, 0);
+                    if (!IsSyncGenerationCurrent(capturedGen)) return;
+                    long fireMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+                    Interlocked.Exchange(ref _lastEnchantSyncTickMs, fireMs);
+                    Interlocked.Exchange(ref _lastRevSyncTickMs, fireMs);
+                    TriggerActiveBindingsSyncInBackground();
+                });
+            }
+            return;
+        }
+
+        Interlocked.Exchange(ref _lastEnchantSyncTickMs, nowMs);
+        Interlocked.Exchange(ref _lastRevSyncTickMs, nowMs);
+        TriggerActiveBindingsSyncInBackground();
+    }
+
+    /// <summary>P0-29：退出对局返回主大厅时清理局内活跃绑定、回放绑定与多附魔侧带快照，防止跨局残留。</summary>
+    internal void OnReturnedToMainMenu()
+    {
+        bool hadAny;
+        bool hadMultiEnchant;
+        lock (_sync)
+        {
+            EnsureEtagScopeLocked();
+            hadMultiEnchant = _multiEnchantments.Count > 0
+                || CurrentMaxEnchantmentSlots > 1
+                || !string.IsNullOrEmpty(_lastMultiEnchantSignature);
+            hadAny = hadMultiEnchant
+                || _syncedActiveBindingHandles.Count > 0
                 || _syncedSystemActiveBindingHandles.Count > 0
                 || _syncedReplayBindingHandles.Count > 0
                 || _syncedSystemReplayBindingHandles.Count > 0
@@ -865,6 +983,11 @@ internal sealed partial class ModContentSyncClient
             DisposeHandlesLocked(_syncedSystemReplayBindingHandles);
             _activeTrackedTemplateIds.Clear();
             _activeSystemTrackedTemplateIds.Clear();
+            _multiEnchantments = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
+            CurrentMaxEnchantmentSlots = 1;
+            _lastMultiEnchantSignature = string.Empty;
+            _lastEnchantSyncTickMs = 0;
+            Interlocked.Exchange(ref _enchantResyncScheduled, 0);
             _lastVisualBindingsRev = string.Empty;
             _lastRequestedRev = string.Empty;
             _pendingObservedRev = string.Empty;
@@ -879,6 +1002,13 @@ internal sealed partial class ModContentSyncClient
         if (hadAny)
         {
             NotifyVisualAndLocaleChanged("return-main-menu");
+            if (hadMultiEnchant)
+            {
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    BazaarLauncher.Modules.VanillaRuntimeHotpathPatches.RefreshMultiEnchantmentViewsOnMainThread();
+                });
+            }
         }
     }
 
@@ -1333,7 +1463,7 @@ internal sealed partial class ModContentSyncClient
             var activeTracked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             // 多附魔侧信道同步（纯原版 0 Mod 局亦同样生效）
-            UpdateMultiEnchantmentSideband(root);
+            string currentMultiEnchantSig = UpdateMultiEnchantmentSideband(root);
 
             // 同步解析 templateCatalog 更新 _activeTrackedTemplateIds 并补充模板级绑定
             JToken catalogToken = root["templateCatalog"] ?? root["templates"];
@@ -1401,7 +1531,7 @@ internal sealed partial class ModContentSyncClient
                 RebuildTrackedTemplateIdsLocked();
             }
 
-            ApplySyncedVisualAndTextHandles(visuals, texts, isActiveBinding: true, capturedGen);
+            ApplySyncedVisualAndTextHandles(visuals, texts, isActiveBinding: true, capturedGen, currentMultiEnchantSig);
 
             if (!string.IsNullOrWhiteSpace(resp.ETag))
             {
@@ -1895,12 +2025,18 @@ internal sealed partial class ModContentSyncClient
         List<CardVisualBinding> visuals,
         List<CardTextOverride> texts,
         bool isActiveBinding,
-        long expectedGeneration)
+        long expectedGeneration,
+        string multiEnchantSignature = null)
     {
         var visualReg = BazaarLauncherPlugin.Host?.VisualRegistry;
         var l10nReg = BazaarLauncherPlugin.Host?.LocalizationRegistry;
-        string nextSignature = BuildBindingsSignature(visuals, texts);
+        string effectiveMultiSig = isActiveBinding
+            ? (multiEnchantSignature ?? BuildMultiEnchantmentSignature(CurrentMaxEnchantmentSlots, _multiEnchantments))
+            : string.Empty;
+        string nextSignature = BuildBindingsSignature(visuals, texts, effectiveMultiSig);
 
+        bool multiEnchantChanged = false;
+        bool handlesUpdated = false;
         lock (_sync)
         {
             if (!IsSyncGenerationCurrent(expectedGeneration)) return;
@@ -1910,67 +2046,109 @@ internal sealed partial class ModContentSyncClient
                 && (isActiveBinding ? _syncedSystemActiveBindingHandles.Count == 0 : _syncedCardTextHandles.Count == 0);
             bool newEmpty = (visuals == null || visuals.Count == 0) && (texts == null || texts.Count == 0);
             string prevSignature = isActiveBinding ? _lastAppliedActiveSignature : _lastAppliedManifestSignature;
+            multiEnchantChanged = isActiveBinding
+                && !string.Equals(_lastMultiEnchantSignature, effectiveMultiSig, StringComparison.Ordinal);
 
-            // 新旧均为空或内容签名一致且对应句柄仍存活：免销毁重建、免失效视觉缓存与主线程全盘重绘
+            // 新旧均为空或内容签名一致且对应句柄仍存活：仅当多附魔侧带也未变化时才早退；
+            // 只要 multiEnchantChanged == true，即使在 0-Mod 纯原版局（oldEmpty && newEmpty）也绝不早退，
+            // 必须失效视觉/Tooltip/Legend 缓存并刷新主线程活跃卡牌提示。
             if (oldEmpty && newEmpty)
             {
-                if (isActiveBinding) _lastAppliedActiveSignature = string.Empty;
-                else _lastAppliedManifestSignature = string.Empty;
-                return;
-            }
-            if (!oldEmpty && !newEmpty && string.Equals(prevSignature, nextSignature, StringComparison.Ordinal))
-            {
-                return;
-            }
-
-            DisposeHandlesLocked(targetVisualList);
-            if (isActiveBinding) DisposeHandlesLocked(_syncedSystemActiveBindingHandles);
-            else DisposeHandlesLocked(_syncedCardTextHandles);
-
-            if (visualReg != null && visuals != null)
-            {
-                foreach (var v in visuals)
+                if (isActiveBinding)
                 {
-                    var dest = (isActiveBinding && IsSystemBuiltinVisual(v))
-                        ? _syncedSystemActiveBindingHandles
-                        : targetVisualList;
-                    dest.Add(visualReg.RegisterVisualBinding(v));
+                    _lastAppliedActiveSignature = nextSignature;
+                    if (!multiEnchantChanged) return;
+                    _lastMultiEnchantSignature = effectiveMultiSig;
+                }
+                else
+                {
+                    _lastAppliedManifestSignature = string.Empty;
+                    return;
                 }
             }
-
-            if (l10nReg != null && texts != null)
+            else if (!oldEmpty && !newEmpty
+                && string.Equals(prevSignature, nextSignature, StringComparison.Ordinal)
+                && !multiEnchantChanged)
             {
-                var targetTextList = isActiveBinding ? _syncedActiveBindingHandles : _syncedCardTextHandles;
-                foreach (var t in texts)
-                {
-                    var dest = (isActiveBinding && IsSystemBuiltinText(t))
-                        ? _syncedSystemActiveBindingHandles
-                        : targetTextList;
-                    dest.Add(l10nReg.RegisterCardTextOverride(t));
-                }
+                return;
             }
+            else
+            {
+                DisposeHandlesLocked(targetVisualList);
+                if (isActiveBinding) DisposeHandlesLocked(_syncedSystemActiveBindingHandles);
+                else DisposeHandlesLocked(_syncedCardTextHandles);
 
-            if (isActiveBinding) _lastAppliedActiveSignature = nextSignature;
-            else _lastAppliedManifestSignature = nextSignature;
+                if (visualReg != null && visuals != null)
+                {
+                    foreach (var v in visuals)
+                    {
+                        var dest = (isActiveBinding && IsSystemBuiltinVisual(v))
+                            ? _syncedSystemActiveBindingHandles
+                            : targetVisualList;
+                        dest.Add(visualReg.RegisterVisualBinding(v));
+                    }
+                }
+
+                if (l10nReg != null && texts != null)
+                {
+                    var targetTextList = isActiveBinding ? _syncedActiveBindingHandles : _syncedCardTextHandles;
+                    foreach (var t in texts)
+                    {
+                        var dest = (isActiveBinding && IsSystemBuiltinText(t))
+                            ? _syncedSystemActiveBindingHandles
+                            : targetTextList;
+                        dest.Add(l10nReg.RegisterCardTextOverride(t));
+                    }
+                }
+
+                if (isActiveBinding)
+                {
+                    _lastAppliedActiveSignature = nextSignature;
+                    _lastMultiEnchantSignature = effectiveMultiSig;
+                }
+                else
+                {
+                    _lastAppliedManifestSignature = nextSignature;
+                }
+                handlesUpdated = true;
+            }
         }
 
         visualReg?.InvalidateVisualCache(null);
         if (isActiveBinding)
         {
+            bool reapplyVisuals = handlesUpdated;
+            bool refreshMultiEnchant = multiEnchantChanged;
             MainThreadDispatcher.Enqueue(() =>
             {
-                BazaarLauncher.Modules.CustomContentVisualModule.Instance?.ReapplyActiveVisualsOnMainThread();
+                if (reapplyVisuals)
+                {
+                    BazaarLauncher.Modules.CustomContentVisualModule.Instance?.ReapplyActiveVisualsOnMainThread();
+                }
+                if (refreshMultiEnchant)
+                {
+                    BazaarLauncher.Modules.VanillaRuntimeHotpathPatches.RefreshMultiEnchantmentViewsOnMainThread();
+                }
             });
         }
     }
 
-    private static string BuildBindingsSignature(List<CardVisualBinding> visuals, List<CardTextOverride> texts)
+    private static string BuildBindingsSignature(
+        List<CardVisualBinding> visuals,
+        List<CardTextOverride> texts,
+        string multiEnchantSignature = null)
     {
         int vCount = visuals?.Count ?? 0;
         int tCount = texts?.Count ?? 0;
-        if (vCount == 0 && tCount == 0) return string.Empty;
+        bool hasMultiSig = !string.IsNullOrEmpty(multiEnchantSignature);
+        if (vCount == 0 && tCount == 0 && !hasMultiSig) return string.Empty;
 
-        var sb = new StringBuilder((vCount + tCount) * 256);
+        var sb = new StringBuilder((vCount + tCount) * 256 + (hasMultiSig ? multiEnchantSignature.Length + 16 : 0));
+        if (hasMultiSig)
+        {
+            sb.Append("ME:");
+            AppendSigStr(sb, multiEnchantSignature);
+        }
         sb.Append('V').Append(vCount).Append(';');
         for (int i = 0; i < vCount; i++)
         {

@@ -20,7 +20,9 @@ public static class WireProtocolReconciler
         string? CurrentBoardId,
         (uint? RerollCost, uint? RerollsRemaining) WireReroll,
         ushort UnlockedSlots,
-        HashSet<string>? PreUnownedCardIds)
+        HashSet<string>? PreUnownedCardIds,
+        string MultiEnchantFingerprint = "",
+        long VisualBindingsRevisionBefore = 0)
     {
         public static WireFrameSnapshot Capture(RunState run)
         {
@@ -38,8 +40,68 @@ public static class WireProtocolReconciler
                 CurrentBoardId: run.CurrentBoardId,
                 WireReroll: run.ResolveWireRerollFields(),
                 UnlockedSlots: run.UnlockedSlots,
-                PreUnownedCardIds: unowned);
+                PreUnownedCardIds: unowned,
+                MultiEnchantFingerprint: CaptureMultiEnchantFingerprint(run),
+                VisualBindingsRevisionBefore: run.VisualBindingsRevision);
         }
+    }
+
+    /// <summary>
+    /// W8b：捕获玩家持有物品（Board + Stash）的确定性多附魔指纹（<c>InstanceId=Primary|Extra1|Extra2;...</c>）。
+    /// </summary>
+    public static string CaptureMultiEnchantFingerprint(RunState? run)
+    {
+        if (run == null || run.Cards.Count == 0)
+            return string.Empty;
+
+        List<(string Id, string EnchKey)>? entries = null;
+        foreach (var kv in run.Cards)
+        {
+            var entry = kv.Value;
+            if (entry.Owner != ECombatantId.Player || entry.Type != ECardType.Item)
+                continue;
+            string fullKey = EnchantmentConvergenceHub.BuildFullEnchantmentContentKey(entry);
+            if (string.IsNullOrEmpty(fullKey))
+                continue;
+            entries ??= new List<(string, string)>(8);
+            entries.Add((entry.InstanceId, fullKey));
+        }
+        if (entries == null || entries.Count == 0)
+            return string.Empty;
+
+        entries.Sort(static (a, b) => string.CompareOrdinal(a.Id, b.Id));
+        var sb = new System.Text.StringBuilder(entries.Count * 24);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            sb.Append(entries[i].Id).Append('=').Append(entries[i].EnchKey).Append(';');
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// W8b 出口兜底屏障：若本次指令后玩家持有物品的多附魔指纹发生任意变更且 <c>run.VisualBindingsRevision</c> 尚未递增，
+    /// 自动兜底 <c>run.VisualBindingsRevision++</c>，确保双端侧带同步永不漏推。
+    /// </summary>
+    public static bool EnsureMultiEnchantRevisionBumped(RunState? run, string? beforeFingerprint, long revisionBefore)
+    {
+        if (run == null)
+            return false;
+        if (run.VisualBindingsRevision != revisionBefore)
+            return false;
+
+        string before = beforeFingerprint ?? string.Empty;
+        string after = CaptureMultiEnchantFingerprint(run);
+        if (string.Equals(before, after, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        bool involvesMultiEnchant = run.GetMaxEnchantmentSlots() > 1
+            || before.Contains('|')
+            || after.Contains('|');
+        if (!involvesMultiEnchant)
+            return false;
+
+        run.VisualBindingsRevision++;
+        return true;
     }
 
     /// <summary>
@@ -233,6 +295,12 @@ public static class WireProtocolReconciler
                 {
                     outcome.DirtyCardIds.Add(kv.Key);
                 }
+            }
+
+            // ── W8b：多附魔指纹修订号出口兜底屏障 ──
+            if (EnsureMultiEnchantRevisionBumped(run, before.MultiEnchantFingerprint, before.VisualBindingsRevisionBefore))
+            {
+                (wireFixups ??= new List<string>()).Add("WIRE_W8B_MULTI_ENCHANT_REV_BUMP");
             }
         }
 

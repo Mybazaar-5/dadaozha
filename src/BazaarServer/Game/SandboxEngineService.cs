@@ -147,50 +147,34 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
                 entry.Tier = ShopEngine.ParseTier(coreCard.Tier.ToString());
             }
 
-            // 2. 修改或清除附魔
+            // 2. 修改或清除附魔（Layer 1B 统一收口至 EnchantmentConvergenceHub：Tiny 正交不清空原附魔且拦原版 Small，清附魔走 ClearOnEntry）
             if (req.Enchantment != null)
             {
                 string trimmedEnch = req.Enchantment.Trim();
-                int maxEnchSlots = run.GetMaxEnchantmentSlots();
-                int prevExtraCount = coreCard.ExtraEnchantments.Count;
                 if (string.IsNullOrEmpty(trimmedEnch) ||
                     trimmedEnch.Equals("None", StringComparison.OrdinalIgnoreCase) ||
                     trimmedEnch.Equals("Clear", StringComparison.OrdinalIgnoreCase))
                 {
-                    coreCard.RemoveEnchantment();
-                    entry.Enchantment = null;
-                    if (maxEnchSlots > 1 || prevExtraCount > 0)
-                        run.VisualBindingsRevision++;
+                    EnchantmentConvergenceHub.ClearOnEntry(run, entry, DurationTarget.Permanent);
                 }
-                else if (Enum.TryParse<EEnchantmentType>(trimmedEnch, true, out var parsedEnch))
+                else if (Enum.TryParse<EEnchantmentType>(trimmedEnch, true, out _))
                 {
-                    if (parsedEnch == EEnchantmentType.Tiny)
+                    var enchMut = EnchantmentConvergenceHub.ApplyToEntry(
+                        run,
+                        entry,
+                        trimmedEnch,
+                        DurationTarget.Permanent);
+                    if (!enchMut.Applied)
                     {
-                        // S-P1-3：对齐 RunEngine.TryCreatePresetCoreCard 口径——官方 Tiny 为永久状态属性（PermanentAdd["Tiny"]=1）
-                        // 而非占用普通附魔槽，避免客户端渲染重复「微型 · 微型」并同步缩减 EffectiveSize/SlotWidth。
-                        coreCard.RemoveEnchantment();
-                        entry.Enchantment = null;
-                        if (entry.Type == ECardType.Item)
+                        string reasonMsg = enchMut.RejectedReason switch
                         {
-                            if (!coreCard.PermanentAdd.TryGetValue("Tiny", out double permTiny) || permTiny < 1)
-                            {
-                                double delta = 1.0 - Math.Max(0.0, permTiny);
-                                coreCard.ModifyAttribute("Tiny", "Add", delta, DurationTarget.Permanent);
-                            }
-                        }
-                        if (maxEnchSlots > 1 || prevExtraCount > 0)
-                            run.VisualBindingsRevision++;
-                    }
-                    else
-                    {
-                        // 统一收口到多附魔槽位写入原语，尊重棱彩军械库 / 万物附魔 / 多重附魔上限
-                        coreCard.ApplyEnchantmentWithSlotLimit(parsedEnch.ToString(), DurationTarget.Permanent, preventOverride: false, maxSlots: maxEnchSlots);
-                        entry.Enchantment = !string.IsNullOrEmpty(coreCard.Enchantment) &&
-                            Enum.TryParse<EEnchantmentType>(coreCard.Enchantment, true, out var activeEnch)
-                            ? activeEnch
-                            : parsedEnch;
-                        if (maxEnchSlots > 1 || coreCard.ExtraEnchantments.Count > 0 || prevExtraCount > 0)
-                            run.VisualBindingsRevision++;
+                            "tiny_rejected_small_item" => "原版小型（Small）物品不支持附加 Tiny 缩格状态",
+                            "tiny_non_item" => "仅物品支持附加 Tiny 缩格状态",
+                            "unsupported_enchantment" => $"该卡牌不支持附魔：{req.Enchantment}",
+                            "unsupported_card_type" => "该类型卡牌不支持附魔",
+                            _ => $"无法施加附魔：{req.Enchantment}",
+                        };
+                        return new SandboxOpResult(false, reasonMsg);
                     }
                 }
                 else
@@ -705,7 +689,9 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         var coreCard = new CardInstance(coreTpl, clampedTier, enchName, instId);
         if (applyPermanentTiny)
         {
-            coreCard.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
+            var tinyMut = coreCard.TryApplyEnchantmentUnified("Tiny", DurationTarget.Permanent, run.GetMaxEnchantmentSlots());
+            if (!tinyMut.Applied)
+                return (false, "原版小型（Small）物品不支持附加 Tiny 缩格状态", null, false);
         }
 
         EInventorySection? section = null;
@@ -776,6 +762,8 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             Socket = socket,
             CoreCard = coreCard,
         };
+        entry.BindAlignedCoreCard(coreCard);
+        EnchantmentConvergenceHub.RegisterEntryEnchantmentState(run, entry);
         RunState.PopulateMetaFromTemplate(entry, pool.Get(coreTpl.Id), coreTpl);
         SyncEntrySizeFromCore(entry, coreCard);
         run.SyncEntryFromCoreCardAndDiff(entry, repo.GameMode.StandardPrices, emitAuraRefreshEvent: false);
@@ -811,8 +799,9 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
             StartingTier = entry.Tier.ToString(),
         };
         var ci = new CardInstance(coreTpl, ShopEngine.ToCoreTier(entry.Tier), entry.Enchantment?.ToString(), entry.InstanceId);
+        EnchantmentConvergenceHub.RestoreCoreEnchantmentsFromEntry(ci, entry);
         if (entry.Socket.HasValue) ci.StartSlot = (int)entry.Socket.Value;
-        entry.CoreCard = ci;
+        entry.BindAlignedCoreCard(ci);
         return ci;
     }
 

@@ -985,7 +985,7 @@ internal sealed partial class CustomGameplayUI
     {
         _socialTabRoot = _ui.CreateVerticalGroup("SocialTabRoot", parent, spacing: 10f);
 
-        // 0. 紧凑全局指引条（保持社交页纯净；一键上报云端与导出诊断已常驻 F8 最顶栏）
+        // 0. 紧凑快捷指引条（保持社交页纯净；问题上报已常驻 F8 最顶栏，此处收纳画面重置与设置直达）
         var guideCard = _ui.CreateCard("SocialGuideAndSupportCard", _socialTabRoot.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 8, spacing: 6f);
         var guideRow = _ui.CreateHorizontalRow("GuideRow", guideCard.transform, spacing: 8f);
         var guideTxt = _ui.CreateText("GuideText", guideRow.transform,
@@ -993,10 +993,19 @@ internal sealed partial class CustomGameplayUI
             12.5f, NativeUguiFactory.ColCream, wrap: true);
         NativeUguiFactory.SetLayout(guideTxt.gameObject, flexW: 1f, minH: 28f);
 
-        var btnOpenSettings = _ui.CreateButton("BtnSocialOpenSettings", guideRow.transform, "打开原版设置", 12f,
+        var btnVisualReset = _ui.CreateButton("BtnSocialVisualReset", guideRow.transform, "画面重置", 12f,
+            NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColGold,
+            () =>
+            {
+                ClosePanel();
+                BazaarLauncher.Modules.VisualQuickResetModule.Instance?.TriggerL1QuickReset("f8_social");
+            }, NativeUguiFactory.ColGoldDim, FontStyles.Bold, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnVisualReset.Root, minW: 84f, prefW: 90f, minH: 28f);
+
+        var btnOpenSettings = _ui.CreateButton("BtnSocialOpenSettings", guideRow.transform, "打开设置", 12f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColGold,
             OpenNativeGameSettings, NativeUguiFactory.ColGoldDim, FontStyles.Bold, padH: 8, padV: 2);
-        NativeUguiFactory.SetLayout(btnOpenSettings.Root, minW: 102f, prefW: 110f, minH: 28f);
+        NativeUguiFactory.SetLayout(btnOpenSettings.Root, minW: 84f, prefW: 90f, minH: 28f);
 
         // 1. 公开房 / 密码房快速创建与加入
         var roomCard = _ui.CreateCard("SocialRoomsCard", _socialTabRoot.transform, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 14, padV: 10, spacing: 8f);
@@ -1921,17 +1930,19 @@ internal sealed partial class CustomGameplayUI
         PcDiagnosticsBundler.ExportBundleToDiskAsync((ok, msg) =>
         {
             SetStatus(msg, !ok);
-            ShowToastBanner(ok ? "问题日志已导出并复制到剪贴板" : msg, isError: !ok);
+            ShowToastBanner(ok ? "问题日志已保存到本地并复制" : msg, isError: !ok);
         });
     }
 
     private void UploadDiagnosticReportToServer()
     {
         SetStatus("正在上传问题日志，请稍候...", false);
-        PcDiagnosticsBundler.UploadBundleReportAsync((ok, msg) =>
+        PcDiagnosticsBundler.UploadBundleReportAsync(result =>
         {
+            bool ok = result != null && result.Ok;
+            string msg = result?.DisplayMessage ?? "上传未完成";
             SetStatus(msg, !ok);
-            ShowToastBanner(msg, isError: !ok);
+            ShowDiagnosticUploadResultDialog(result);
         });
     }
 

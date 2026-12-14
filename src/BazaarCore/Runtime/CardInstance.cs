@@ -5,6 +5,18 @@ using BazaarCore.Models;
 namespace BazaarCore.Runtime;
 
 /// <summary>
+/// Layer 1A 附魔写入 / 融合合并 / 清除统一结构化变更结果（供 Core 引擎与 Server EnchantmentConvergenceHub 唯一消费）。
+/// </summary>
+public readonly record struct EnchantmentMutationResult(
+    bool Applied,
+    string? EffectivePrimaryEnchantment,
+    string? PreviousPrimaryEnchantment,
+    bool TinyApplied,
+    bool PrimaryChanged,
+    bool ExtraEnchantmentsChanged,
+    string? RejectedReason = null);
+
+/// <summary>
 /// 运行时卡牌实例（物品 / 技能 / 效果卡），支持品质合并、四层 Duration 属性栈 + 光环层、13种附魔与Quest解锁。
 /// </summary>
 public sealed class CardInstance
@@ -1018,40 +1030,174 @@ public sealed class CardInstance
         return true;
     }
 
-    /// <summary>无歧义 1 参便捷入口：永久施加附魔（允许覆写）。</summary>
+    /// <summary>旧 1 参便捷入口（已弃用，生产代码一律改走 <see cref="TryApplyEnchantmentUnified"/> 并显式传入 maxSlots）。</summary>
+    [Obsolete("Use TryApplyEnchantmentUnified with explicit maxSlots")]
     public void ApplyEnchantment(string? enchantment)
-        => ApplyEnchantment(enchantment, DurationTarget.Permanent, preventOverride: false);
+        => TryApplyEnchantmentUnified(enchantment, DurationTarget.Permanent, maxSlots: 1, preventOverride: false);
 
     /// <summary>
-    /// P0-07 权威主签名：按显式 <see cref="DurationTarget"/> 持久层施加附魔。
-    /// 写入更高持久层（如 Permanent）时不再清空未到期的短时层（Day/Hour），表层附魔按 Hour ?? Day ?? Permanent 自动收敛。
+    /// 旧 3 参入口（已弃用，生产代码一律改走 <see cref="TryApplyEnchantmentUnified"/> 并显式传入 maxSlots）。
     /// </summary>
+    [Obsolete("Use TryApplyEnchantmentUnified with explicit maxSlots")]
     public void ApplyEnchantment(string? enchantment, DurationTarget duration, bool preventOverride = false)
-        => ApplyEnchantmentWithSlotLimit(enchantment, duration, preventOverride, maxSlots: 1);
+        => TryApplyEnchantmentUnified(enchantment, duration, maxSlots: 1, preventOverride: preventOverride);
 
     /// <summary>
-    /// 多附魔统一入口：
-    /// - Tiny 永远正交于附魔槽，不占上限；
-    /// - maxSlots == 1 时保持原版单附魔覆盖语义；
-    /// - maxSlots &gt; 1 时，新附魔置顶为主附魔（槽位 0，驱动 3D 发光），旧附魔顺移至 ExtraEnchantments，超上限按队列淘汰最旧附魔；
-    /// - 重复施加已有附魔时不占新槽，仅将其置顶为主附魔。
+    /// 多附魔兼容入口（委托唯一权威原语 <see cref="TryApplyEnchantmentUnified"/>）。
     /// </summary>
     public void ApplyEnchantmentWithSlotLimit(string? enchantment, DurationTarget duration, bool preventOverride, int maxSlots, bool replaceCombatSlot = false)
+        => TryApplyEnchantmentUnified(enchantment, duration, maxSlots, preventOverride, replaceCombatSlot);
+
+    private string BuildActiveExtraEnchantmentsKey()
+        => ExtraEnchantments.Count == 0 ? string.Empty : string.Join("|", ExtraEnchantments);
+
+    /// <summary>校验并归一化附魔名称（大小写无关；原版物品严审 Template.Enchantments；自定义 Mod 卡与合成测试模板放行）。</summary>
+    private bool TryNormalizeEnchantmentName(string raw, out string normalized, out string? rejectedReason)
     {
-        if (string.IsNullOrEmpty(enchantment)) return;
-        int effectiveMaxSlots = Math.Clamp(maxSlots, 1, UnlimitedEnchantmentSlots);
-        // 官方 Tiny 为正交缩格状态属性，不占普通附魔槽也不得覆盖既有普通附魔（如 Shiny/Fiery）
-        if (string.Equals(enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+        string trimmed = raw.Trim();
+        normalized = trimmed;
+        rejectedReason = null;
+
+        if (Template.Type is "Skill" or "SocketEffect" or "PlayerEffect")
+        {
+            rejectedReason = "unsupported_card_type";
+            return false;
+        }
+
+        if (Template.Enchantments is { Count: > 0 } supported)
+        {
+            if (supported.ContainsKey(trimmed))
+                return true;
+            foreach (var k in supported.Keys)
+            {
+                if (string.Equals(k, trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    normalized = k;
+                    return true;
+                }
+            }
+            if (!Data.GameDataRepository.IsSyntheticTestTemplate(Template)
+                && !Template.IsCustomModCard
+                && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+            {
+                rejectedReason = "unsupported_enchantment";
+                return false;
+            }
+        }
+        else if (!Data.GameDataRepository.IsSyntheticTestTemplate(Template)
+            && !Template.IsCustomModCard
             && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
         {
-            if (GetRawScalar("Tiny") < 1)
-                ModifyAttribute("Tiny", "Add", 1, duration);
-            return;
+            rejectedReason = "unsupported_enchantment";
+            return false;
         }
-        if (preventOverride && NonTinyEnchantmentCount >= effectiveMaxSlots)
-            return;
 
-        // 若此前以 Enchantment="Tiny" 构造/写入过缩格态，在叠加普通附魔前先将其无损落盘至对应属性层，避免 Rebuild 后缩格反弹
+        // 自定义 Mod 卡或合成测试卡：若命中标准附魔名则归一为标准 PascalCase
+        for (int i = 0; i < EnchantmentNames.All.Length; i++)
+        {
+            if (string.Equals(EnchantmentNames.All[i], trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = EnchantmentNames.All[i];
+                break;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Layer 1A Core 唯一权威附魔写入原语：
+    /// - Tiny 走正交属性层（严禁占用附魔槽、严禁清空原有附魔、严格遵守 CardTagContract 拦截原版 Small 物品写 Tiny）；
+    /// - 合法性大小写无关归一化（自动放行 IsCustomModCard 与合成测试模板，严拒原版不支持的非法附魔）；
+    /// - maxSlots &lt;= 1 时保持原版单附魔覆盖/防覆盖语义；maxSlots &gt; 1 时新附魔置顶，旧附魔迁入对应 *ExtraEnchantments 去重并按槽位淘汰最旧；
+    /// - 自动联动刷新 Tags/HiddenTags/Attributes/Size 与副槽缓存，精确返回结构化变更结果。
+    /// </summary>
+    public EnchantmentMutationResult TryApplyEnchantmentUnified(
+        string? enchantment,
+        DurationTarget duration,
+        int maxSlots,
+        bool preventOverride = false,
+        bool replaceCombatSlot = false)
+    {
+        string? prevPrimary = Enchantment;
+        string prevExtraKey = BuildActiveExtraEnchantmentsKey();
+        if (string.IsNullOrWhiteSpace(enchantment))
+        {
+            return new EnchantmentMutationResult(
+                Applied: false,
+                EffectivePrimaryEnchantment: prevPrimary,
+                PreviousPrimaryEnchantment: prevPrimary,
+                TinyApplied: false,
+                PrimaryChanged: false,
+                ExtraEnchantmentsChanged: false,
+                RejectedReason: "empty_enchantment");
+        }
+
+        string trimmed = enchantment.Trim();
+        int effectiveMaxSlots = Math.Clamp(maxSlots, 1, UnlimitedEnchantmentSlots);
+
+        // 官方 Tiny 为正交缩格状态属性：严禁占普通附魔槽、严禁清空既有附魔、严禁对 Small 物品写 Tiny
+        if (string.Equals(trimmed, "Tiny", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+            {
+                return new EnchantmentMutationResult(
+                    Applied: false,
+                    EffectivePrimaryEnchantment: prevPrimary,
+                    PreviousPrimaryEnchantment: prevPrimary,
+                    TinyApplied: false,
+                    PrimaryChanged: false,
+                    ExtraEnchantmentsChanged: false,
+                    RejectedReason: "tiny_non_item");
+            }
+            var baseSize = SizeOverride ?? Template.CardSize;
+            if (baseSize == CardSize.Small)
+            {
+                return new EnchantmentMutationResult(
+                    Applied: false,
+                    EffectivePrimaryEnchantment: prevPrimary,
+                    PreviousPrimaryEnchantment: prevPrimary,
+                    TinyApplied: false,
+                    PrimaryChanged: false,
+                    ExtraEnchantmentsChanged: false,
+                    RejectedReason: "tiny_rejected_small_item");
+            }
+
+            if (GetRawScalar("Tiny") < 1)
+            {
+                ModifyAttribute("Tiny", "Add", 1, duration);
+            }
+            else if (duration == DurationTarget.Permanent && PermanentAdd.GetValueOrDefault("Tiny", 0) < 1)
+            {
+                // 将非永久层 Tiny 无损升级落盘为永久 Tiny，同时清理临时层防止叠成 Tiny=2
+                CombatAdd.Remove("Tiny");
+                HourAdd.Remove("Tiny");
+                DayAdd.Remove("Tiny");
+                ModifyAttribute("Tiny", "Set", 1, DurationTarget.Permanent);
+            }
+
+            return new EnchantmentMutationResult(
+                Applied: true,
+                EffectivePrimaryEnchantment: Enchantment,
+                PreviousPrimaryEnchantment: prevPrimary,
+                TinyApplied: true,
+                PrimaryChanged: false,
+                ExtraEnchantmentsChanged: false,
+                RejectedReason: null);
+        }
+
+        if (preventOverride && NonTinyEnchantmentCount >= effectiveMaxSlots)
+        {
+            return new EnchantmentMutationResult(
+                Applied: false,
+                EffectivePrimaryEnchantment: prevPrimary,
+                PreviousPrimaryEnchantment: prevPrimary,
+                TinyApplied: false,
+                PrimaryChanged: false,
+                ExtraEnchantmentsChanged: false,
+                RejectedReason: "prevent_override");
+        }
+
+        // 若此前以旧版 Enchantment="Tiny" 构造/写入过缩格态，在叠加普通附魔前将其无损迁移至对应属性层
         if (string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
             && (string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(PermanentEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
@@ -1065,7 +1211,8 @@ public sealed class CardInstance
                     : (string.Equals(HourEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
                         ? DurationTarget.Hour
                         : DurationTarget.Combat));
-            if (PermanentAdd.GetValueOrDefault("Tiny", 0) <= 0
+            if ((SizeOverride ?? Template.CardSize) != CardSize.Small
+                && PermanentAdd.GetValueOrDefault("Tiny", 0) <= 0
                 && DayAdd.GetValueOrDefault("Tiny", 0) <= 0
                 && HourAdd.GetValueOrDefault("Tiny", 0) <= 0
                 && CombatAdd.GetValueOrDefault("Tiny", 0) <= 0)
@@ -1078,23 +1225,16 @@ public sealed class CardInstance
             if (string.Equals(Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)) Enchantment = null;
         }
 
-        // B050 源头防火墙：真实原版非 Mod 物品模板若未在 Template.Enchantments 中定义该附魔（如草叉无 Shiny/Radiant），
-        // 直接拦截非法附魔挂载，彻底阻断“服务端赋予合成效果而客户端无对应附魔词条/标题”的双端分裂；合法键统一归一为标准大小写。
-        if (!string.IsNullOrEmpty(enchantment)
-            && !Data.GameDataRepository.IsSyntheticTestTemplate(Template)
-            && !Template.IsCustomModCard
-            && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+        if (!TryNormalizeEnchantmentName(trimmed, out string normalized, out string? rejectReason))
         {
-            if (Template.Enchantments == null || Template.Enchantments.Count == 0)
-                return;
-            if (!Template.Enchantments.ContainsKey(enchantment))
-            {
-                string? canonicalKey = Template.Enchantments.Keys.FirstOrDefault(
-                    k => string.Equals(k, enchantment, StringComparison.OrdinalIgnoreCase));
-                if (canonicalKey == null)
-                    return;
-                enchantment = canonicalKey;
-            }
+            return new EnchantmentMutationResult(
+                Applied: false,
+                EffectivePrimaryEnchantment: prevPrimary,
+                PreviousPrimaryEnchantment: prevPrimary,
+                TinyApplied: false,
+                PrimaryChanged: false,
+                ExtraEnchantmentsChanged: false,
+                RejectedReason: rejectReason);
         }
 
         var prevNativeOutputs = CaptureNativeOutputAttributes();
@@ -1105,10 +1245,10 @@ public sealed class CardInstance
                 if (maxExtras > 0)
                 {
                     string? oldPerm = PermanentEnchantment;
-                    PermanentExtraEnchantments.RemoveAll(e => string.Equals(e, enchantment, StringComparison.OrdinalIgnoreCase));
+                    PermanentExtraEnchantments.RemoveAll(e => string.Equals(e, normalized, StringComparison.OrdinalIgnoreCase));
                     if (!string.IsNullOrEmpty(oldPerm)
                         && !string.Equals(oldPerm, "Tiny", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(oldPerm, enchantment, StringComparison.OrdinalIgnoreCase))
+                        && !string.Equals(oldPerm, normalized, StringComparison.OrdinalIgnoreCase))
                     {
                         PermanentExtraEnchantments.Insert(0, oldPerm);
                     }
@@ -1119,17 +1259,17 @@ public sealed class CardInstance
                 {
                     PermanentExtraEnchantments.Clear();
                 }
-                PermanentEnchantment = enchantment;
+                PermanentEnchantment = normalized;
                 RecomputeActiveEnchantmentView(effectiveMaxSlots);
                 break;
             case DurationTarget.Day:
                 if (maxExtras > 0)
                 {
                     string? oldDay = DayEnchantment;
-                    DayExtraEnchantments.RemoveAll(e => string.Equals(e, enchantment, StringComparison.OrdinalIgnoreCase));
+                    DayExtraEnchantments.RemoveAll(e => string.Equals(e, normalized, StringComparison.OrdinalIgnoreCase));
                     if (!string.IsNullOrEmpty(oldDay)
                         && !string.Equals(oldDay, "Tiny", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(oldDay, enchantment, StringComparison.OrdinalIgnoreCase))
+                        && !string.Equals(oldDay, normalized, StringComparison.OrdinalIgnoreCase))
                     {
                         DayExtraEnchantments.Insert(0, oldDay);
                     }
@@ -1140,17 +1280,17 @@ public sealed class CardInstance
                 {
                     DayExtraEnchantments.Clear();
                 }
-                DayEnchantment = enchantment;
+                DayEnchantment = normalized;
                 RecomputeActiveEnchantmentView(Math.Max(effectiveMaxSlots, CountNonCombatLayeredEnchantments()));
                 break;
             case DurationTarget.Hour:
                 if (maxExtras > 0)
                 {
                     string? oldHour = HourEnchantment;
-                    HourExtraEnchantments.RemoveAll(e => string.Equals(e, enchantment, StringComparison.OrdinalIgnoreCase));
+                    HourExtraEnchantments.RemoveAll(e => string.Equals(e, normalized, StringComparison.OrdinalIgnoreCase));
                     if (!string.IsNullOrEmpty(oldHour)
                         && !string.Equals(oldHour, "Tiny", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(oldHour, enchantment, StringComparison.OrdinalIgnoreCase))
+                        && !string.Equals(oldHour, normalized, StringComparison.OrdinalIgnoreCase))
                     {
                         HourExtraEnchantments.Insert(0, oldHour);
                     }
@@ -1161,7 +1301,7 @@ public sealed class CardInstance
                 {
                     HourExtraEnchantments.Clear();
                 }
-                HourEnchantment = enchantment;
+                HourEnchantment = normalized;
                 RecomputeActiveEnchantmentView(Math.Max(effectiveMaxSlots, CountNonCombatLayeredEnchantments()));
                 break;
             default:
@@ -1169,12 +1309,12 @@ public sealed class CardInstance
                 if (replaceCombatSlot || maxExtras == 0)
                 {
                     CombatEnchantments.Clear();
-                    CombatEnchantments.Add(enchantment);
+                    CombatEnchantments.Add(normalized);
                 }
                 else
                 {
-                    CombatEnchantments.RemoveAll(e => string.Equals(e, enchantment, StringComparison.OrdinalIgnoreCase));
-                    CombatEnchantments.Insert(0, enchantment);
+                    CombatEnchantments.RemoveAll(e => string.Equals(e, normalized, StringComparison.OrdinalIgnoreCase));
+                    CombatEnchantments.Insert(0, normalized);
                     while (CombatEnchantments.Count > effectiveMaxSlots)
                         CombatEnchantments.RemoveAt(CombatEnchantments.Count - 1);
                 }
@@ -1185,6 +1325,114 @@ public sealed class CardInstance
         PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
         if (CombatSourceCard == null)
             RefillAmmoToMax();
+
+        string? nextPrimary = Enchantment;
+        string nextExtraKey = BuildActiveExtraEnchantmentsKey();
+        bool primaryChanged = !string.Equals(prevPrimary, nextPrimary, StringComparison.OrdinalIgnoreCase);
+        bool extraChanged = !string.Equals(prevExtraKey, nextExtraKey, StringComparison.OrdinalIgnoreCase);
+
+        return new EnchantmentMutationResult(
+            Applied: true,
+            EffectivePrimaryEnchantment: nextPrimary,
+            PreviousPrimaryEnchantment: prevPrimary,
+            TinyApplied: false,
+            PrimaryChanged: primaryChanged,
+            ExtraEnchantmentsChanged: extraChanged,
+            RejectedReason: null);
+    }
+
+    /// <summary>
+    /// Layer 1A 统一二合一融合永久附魔合并原语：
+    /// 保留本卡原有永久主/副附魔并按 <paramref name="maxSlots"/> 上限依次吸收 <paramref name="donor"/> 的主附魔与全部永久副附魔
+    /// （或当 donor 为空时回退吸收 <paramref name="donorFallbackEnchantment"/>），单槽优先保本卡原附魔，多槽有序去重合并，绝不触碰 Tiny。
+    /// </summary>
+    public EnchantmentMutationResult TryMergePermanentEnchantmentsUnified(
+        CardInstance? donor,
+        string? donorFallbackEnchantment,
+        int maxSlots)
+    {
+        string? prevPrimary = Enchantment;
+        string prevExtraKey = BuildActiveExtraEnchantmentsKey();
+        string? prevPermPrimary = PermanentEnchantment;
+        string prevPermExtraKey = PermanentExtraEnchantments.Count == 0
+            ? string.Empty
+            : string.Join("|", PermanentExtraEnchantments);
+
+        int effectiveMaxSlots = Math.Clamp(maxSlots, 1, UnlimitedEnchantmentSlots);
+        var merged = new List<string>(effectiveMaxSlots);
+
+        void TryAppendCandidate(string? raw)
+        {
+            if (merged.Count >= effectiveMaxSlots) return;
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            string clean = raw.Trim();
+            if (string.Equals(clean, "Tiny", StringComparison.OrdinalIgnoreCase)) return;
+            if (!TryNormalizeEnchantmentName(clean, out string normalized, out _)) return;
+            if (ListContainsIgnoreCase(merged, normalized)) return;
+            merged.Add(normalized);
+        }
+
+        // 1. 本卡自身原有永久附魔（主附魔优先置顶）
+        foreach (var e in GetAllPermanentEnchantments())
+            TryAppendCandidate(e);
+
+        // 2. 合并供体卡的全部永久附魔（主 + 全部副槽；供体无 CoreCard 时回退单附魔名）
+        if (donor != null)
+        {
+            foreach (var e in donor.GetAllPermanentEnchantments())
+                TryAppendCandidate(e);
+        }
+        else if (!string.IsNullOrWhiteSpace(donorFallbackEnchantment))
+        {
+            TryAppendCandidate(donorFallbackEnchantment);
+        }
+
+        if (merged.Count == 0)
+        {
+            return new EnchantmentMutationResult(
+                Applied: false,
+                EffectivePrimaryEnchantment: prevPrimary,
+                PreviousPrimaryEnchantment: prevPrimary,
+                TinyApplied: false,
+                PrimaryChanged: false,
+                ExtraEnchantmentsChanged: false,
+                RejectedReason: "no_enchantment_to_merge");
+        }
+
+        string nextPermPrimary = merged[0];
+        var nextPermExtras = merged.Count > 1 ? merged.GetRange(1, merged.Count - 1) : new List<string>();
+        string nextPermExtraKey = nextPermExtras.Count == 0 ? string.Empty : string.Join("|", nextPermExtras);
+
+        bool permChanged = !string.Equals(prevPermPrimary, nextPermPrimary, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(prevPermExtraKey, nextPermExtraKey, StringComparison.OrdinalIgnoreCase);
+
+        if (permChanged)
+        {
+            var prevNativeOutputs = CaptureNativeOutputAttributes();
+            PermanentEnchantment = nextPermPrimary;
+            PermanentExtraEnchantments.Clear();
+            for (int i = 0; i < nextPermExtras.Count; i++)
+                PermanentExtraEnchantments.Add(nextPermExtras[i]);
+            RecomputeActiveEnchantmentView(Math.Max(effectiveMaxSlots, CountNonCombatLayeredEnchantments()));
+            RebuildTierAndEnchantmentData();
+            PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
+            if (CombatSourceCard == null)
+                RefillAmmoToMax();
+        }
+
+        string? nextPrimary = Enchantment;
+        string nextExtraKey = BuildActiveExtraEnchantmentsKey();
+        bool primaryChanged = !string.Equals(prevPrimary, nextPrimary, StringComparison.OrdinalIgnoreCase);
+        bool extraChanged = !string.Equals(prevExtraKey, nextExtraKey, StringComparison.OrdinalIgnoreCase);
+
+        return new EnchantmentMutationResult(
+            Applied: permChanged || primaryChanged || extraChanged,
+            EffectivePrimaryEnchantment: nextPrimary,
+            PreviousPrimaryEnchantment: prevPrimary,
+            TinyApplied: false,
+            PrimaryChanged: primaryChanged,
+            ExtraEnchantmentsChanged: extraChanged,
+            RejectedReason: (permChanged || primaryChanged || extraChanged) ? null : "no_change");
     }
 
     /// <summary>P0-07：识别当前生效表层附魔及其真实来源持久层（Combat / Hour / Day / Permanent）。</summary>
@@ -1370,14 +1618,50 @@ public sealed class CardInstance
         PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
     }
 
-    public void RemoveEnchantment() => RemoveEnchantment(DurationTarget.Permanent);
+    public void RemoveEnchantment() => TryRemoveEnchantmentUnified(DurationTarget.Permanent);
 
     public void RemoveEnchantment(bool isTemporary)
-        => RemoveEnchantment(isTemporary ? DurationTarget.Combat : DurationTarget.Permanent);
+        => TryRemoveEnchantmentUnified(isTemporary ? DurationTarget.Combat : DurationTarget.Permanent);
 
-    /// <summary>按持续时间层级移除附魔并自动回退至外层持久附魔。</summary>
+    /// <summary>按持续时间层级移除附魔并自动回退至外层持久附魔（委托 <see cref="TryRemoveEnchantmentUnified"/>）。</summary>
     public void RemoveEnchantment(DurationTarget duration)
+        => TryRemoveEnchantmentUnified(duration);
+
+    /// <summary>
+    /// Layer 1A 统一清附魔原语：按 Permanent / Day / Hour / Combat 清空对应主槽与全部 *ExtraEnchantments，与 Tiny 彻底解耦。
+    /// </summary>
+    public EnchantmentMutationResult TryRemoveEnchantmentUnified(DurationTarget duration)
     {
+        string? prevPrimary = Enchantment;
+        string prevExtraKey = BuildActiveExtraEnchantmentsKey();
+        bool hadAnyTargetLayer = duration switch
+        {
+            DurationTarget.Permanent => !string.IsNullOrEmpty(PermanentEnchantment)
+                || !string.IsNullOrEmpty(DayEnchantment)
+                || !string.IsNullOrEmpty(HourEnchantment)
+                || !string.IsNullOrEmpty(Enchantment)
+                || PermanentExtraEnchantments.Count > 0
+                || DayExtraEnchantments.Count > 0
+                || HourExtraEnchantments.Count > 0
+                || CombatEnchantments.Count > 0
+                || ExtraEnchantments.Count > 0,
+            DurationTarget.Day => !string.IsNullOrEmpty(DayEnchantment) || DayExtraEnchantments.Count > 0,
+            DurationTarget.Hour => !string.IsNullOrEmpty(HourEnchantment) || HourExtraEnchantments.Count > 0,
+            _ => CombatEnchantments.Count > 0,
+        };
+
+        if (!hadAnyTargetLayer)
+        {
+            return new EnchantmentMutationResult(
+                Applied: false,
+                EffectivePrimaryEnchantment: prevPrimary,
+                PreviousPrimaryEnchantment: prevPrimary,
+                TinyApplied: false,
+                PrimaryChanged: false,
+                ExtraEnchantmentsChanged: false,
+                RejectedReason: "nothing_to_remove");
+        }
+
         var prevNativeOutputs = CaptureNativeOutputAttributes();
         switch (duration)
         {
@@ -1411,6 +1695,20 @@ public sealed class CardInstance
         PruneLostNativeOutputAttributesAfterRebuild(prevNativeOutputs);
         if (CombatSourceCard == null)
             RefillAmmoToMax();
+
+        string? nextPrimary = Enchantment;
+        string nextExtraKey = BuildActiveExtraEnchantmentsKey();
+        bool primaryChanged = !string.Equals(prevPrimary, nextPrimary, StringComparison.OrdinalIgnoreCase);
+        bool extraChanged = !string.Equals(prevExtraKey, nextExtraKey, StringComparison.OrdinalIgnoreCase);
+
+        return new EnchantmentMutationResult(
+            Applied: true,
+            EffectivePrimaryEnchantment: nextPrimary,
+            PreviousPrimaryEnchantment: prevPrimary,
+            TinyApplied: false,
+            PrimaryChanged: primaryChanged,
+            ExtraEnchantmentsChanged: extraChanged,
+            RejectedReason: null);
     }
 
     public void RebuildTierAndEnchantmentData()
@@ -3344,7 +3642,8 @@ public sealed class CardInstance
         CardInstance original,
         DurationTarget maxDuration,
         bool inheritEnchantment,
-        Func<CardTemplate, string, bool>? isEnchantmentCompatible = null)
+        Func<CardTemplate, string, bool>? isEnchantmentCompatible = null,
+        int? maxEnchantmentSlots = null)
     {
         if (original == null) return;
 
@@ -3435,12 +3734,26 @@ public sealed class CardInstance
         if (inheritEnchantment)
         {
             bool CanInherit(string? e)
-                => !string.IsNullOrEmpty(e)
-                   && (isEnchantmentCompatible != null
-                       ? isEnchantmentCompatible(Template, e)
-                       : (Template.Enchantments == null || Template.Enchantments.Count == 0 || Template.Enchantments.ContainsKey(e)));
+            {
+                if (string.IsNullOrEmpty(e) || string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (isEnchantmentCompatible != null)
+                    return isEnchantmentCompatible(Template, e);
+                if (Data.GameDataRepository.IsSyntheticTestTemplate(Template) || Template.IsCustomModCard)
+                    return true;
+                if (Template.Enchantments == null || Template.Enchantments.Count == 0)
+                    return false;
+                return Template.Enchantments.Keys.Any(k => string.Equals(k, e, StringComparison.OrdinalIgnoreCase));
+            }
 
-            int inheritCap = Math.Max(1, original.NonTinyEnchantmentCount);
+            // 按 Math.Max(maxEnchantmentSlots ?? 1, original.NonTinyEnchantmentCount) 计算融合上限，
+            // 无论 replacement 是否已携带新主附魔（如 AllEnchanted / TSpawnBehaviorEnchantment / 变形祭坛），
+            // 均把原卡全部合法附魔与 replacement 已有附魔无损融合保留，绝不丢弃任何副附魔。
+            int inheritCap = Math.Clamp(
+                Math.Max(maxEnchantmentSlots ?? 1, original.NonTinyEnchantmentCount),
+                1,
+                UnlimitedEnchantmentSlots);
+
             if (original.PermanentExtraEnchantments.Count > 0)
             {
                 // 从旧到新依次施加，确保最终顺序与原卡完全一致（主附魔最后施加置顶）
@@ -3448,46 +3761,46 @@ public sealed class CardInstance
                 {
                     var ex = original.PermanentExtraEnchantments[i];
                     if (CanInherit(ex))
-                        ApplyEnchantmentWithSlotLimit(ex, ShorterDuration(DurationTarget.Permanent, maxDuration), preventOverride: false, maxSlots: inheritCap);
+                        TryApplyEnchantmentUnified(ex, ShorterDuration(DurationTarget.Permanent, maxDuration), inheritCap, preventOverride: false);
                 }
             }
             if (CanInherit(original.PermanentEnchantment))
-                ApplyEnchantmentWithSlotLimit(original.PermanentEnchantment, ShorterDuration(DurationTarget.Permanent, maxDuration), preventOverride: false, maxSlots: inheritCap);
+                TryApplyEnchantmentUnified(original.PermanentEnchantment, ShorterDuration(DurationTarget.Permanent, maxDuration), inheritCap, preventOverride: false);
             if (original.DayExtraEnchantments.Count > 0)
             {
                 for (int i = original.DayExtraEnchantments.Count - 1; i >= 0; i--)
                 {
                     var ex = original.DayExtraEnchantments[i];
                     if (CanInherit(ex))
-                        ApplyEnchantmentWithSlotLimit(ex, ShorterDuration(DurationTarget.Day, maxDuration), preventOverride: false, maxSlots: inheritCap);
+                        TryApplyEnchantmentUnified(ex, ShorterDuration(DurationTarget.Day, maxDuration), inheritCap, preventOverride: false);
                 }
             }
             if (CanInherit(original.DayEnchantment))
-                ApplyEnchantmentWithSlotLimit(original.DayEnchantment, ShorterDuration(DurationTarget.Day, maxDuration), preventOverride: false, maxSlots: inheritCap);
+                TryApplyEnchantmentUnified(original.DayEnchantment, ShorterDuration(DurationTarget.Day, maxDuration), inheritCap, preventOverride: false);
             if (original.HourExtraEnchantments.Count > 0)
             {
                 for (int i = original.HourExtraEnchantments.Count - 1; i >= 0; i--)
                 {
                     var ex = original.HourExtraEnchantments[i];
                     if (CanInherit(ex))
-                        ApplyEnchantmentWithSlotLimit(ex, ShorterDuration(DurationTarget.Hour, maxDuration), preventOverride: false, maxSlots: inheritCap);
+                        TryApplyEnchantmentUnified(ex, ShorterDuration(DurationTarget.Hour, maxDuration), inheritCap, preventOverride: false);
                 }
             }
             if (CanInherit(original.HourEnchantment))
-                ApplyEnchantmentWithSlotLimit(original.HourEnchantment, ShorterDuration(DurationTarget.Hour, maxDuration), preventOverride: false, maxSlots: inheritCap);
+                TryApplyEnchantmentUnified(original.HourEnchantment, ShorterDuration(DurationTarget.Hour, maxDuration), inheritCap, preventOverride: false);
             if (original.CombatEnchantments.Count > 0)
             {
                 for (int i = original.CombatEnchantments.Count - 1; i >= 0; i--)
                 {
                     if (CanInherit(original.CombatEnchantments[i]))
-                        ApplyEnchantmentWithSlotLimit(original.CombatEnchantments[i], DurationTarget.Combat, preventOverride: false, maxSlots: inheritCap);
+                        TryApplyEnchantmentUnified(original.CombatEnchantments[i], DurationTarget.Combat, inheritCap, preventOverride: false);
                 }
             }
             else
             {
                 var (effEnch, effLayer) = original.GetEffectiveEnchantmentLayer();
                 if (effLayer == DurationTarget.Combat && CanInherit(effEnch))
-                    ApplyEnchantmentWithSlotLimit(effEnch, DurationTarget.Combat, preventOverride: false, maxSlots: inheritCap);
+                    TryApplyEnchantmentUnified(effEnch, DurationTarget.Combat, inheritCap, preventOverride: false);
             }
         }
 

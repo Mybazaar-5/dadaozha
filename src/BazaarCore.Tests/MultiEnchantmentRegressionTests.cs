@@ -101,14 +101,34 @@ public class MultiEnchantmentRegressionTests
         Assert.Equal(new[] { "Restorative", "Shielded", "Toxic" }, c3.GetAllEnchantments());
         Assert.False(c3.HasEnchantment("Fiery"));
 
-        // 4) Tiny exemption: Tiny NEVER consumes enchantment slots or evicts existing enchantments
-        var cTiny = new CardInstance(tpl, CardTier.Gold, null, "cTiny");
+        // 4) Tiny exemption: Tiny NEVER consumes enchantment slots or evicts existing enchantments (on Medium/Large items);
+        //    vanilla Small items MUST reject Tiny per Layer 1 CardTagContract.
+        var nonSmallTpl = repo.CardsById.Values.First(c =>
+            string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && c.CardSize != CardSize.Small
+            && c.Enchantments != null
+            && c.Enchantments.ContainsKey("Fiery")
+            && c.Enchantments.ContainsKey("Toxic"));
+        var cTiny = new CardInstance(nonSmallTpl, CardTier.Gold, null, "cTiny");
         cTiny.ApplyEnchantmentWithSlotLimit("Fiery", DurationTarget.Permanent, preventOverride: false, maxSlots: 2);
         cTiny.ApplyEnchantmentWithSlotLimit("Toxic", DurationTarget.Permanent, preventOverride: false, maxSlots: 2);
         cTiny.ApplyEnchantmentWithSlotLimit("Tiny", DurationTarget.Permanent, preventOverride: false, maxSlots: 2);
         Assert.True(cTiny.IsTiny);
         Assert.Equal(2, cTiny.NonTinyEnchantmentCount);
         Assert.Equal(new[] { "Toxic", "Fiery" }, cTiny.GetAllEnchantments());
+
+        var smallTpl = repo.CardsById.Values.First(c =>
+            string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && c.CardSize == CardSize.Small
+            && c.Enchantments != null
+            && c.Enchantments.ContainsKey("Fiery"));
+        var cSmallTiny = new CardInstance(smallTpl, CardTier.Gold, null, "cSmallTiny");
+        cSmallTiny.TryApplyEnchantmentUnified("Fiery", DurationTarget.Permanent, maxSlots: 2);
+        var smallTinyRes = cSmallTiny.TryApplyEnchantmentUnified("Tiny", DurationTarget.Permanent, maxSlots: 2);
+        Assert.False(smallTinyRes.Applied);
+        Assert.Equal("tiny_rejected_small_item", smallTinyRes.RejectedReason);
+        Assert.False(cSmallTiny.IsTiny);
+        Assert.Equal(new[] { "Fiery" }, cSmallTiny.GetAllEnchantments());
     }
 
     [Fact]

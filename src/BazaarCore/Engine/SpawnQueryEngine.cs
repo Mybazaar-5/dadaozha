@@ -1290,55 +1290,78 @@ public static class SpawnQueryEngine
             }
         }
 
-        string? enchant = BuildSpawnEnchantment(chosen, behaviors, filters, inheritEnch ? ctx.SelfCard : null, ctx.Rng, rules);
+        CardInstance? matchedTargetSource = null;
+        if (targetInstancesByTemplateId != null
+            && targetInstancesByTemplateId.TryGetValue(chosen.Id, out var matchedSources)
+            && matchedSources.Count > 0)
+        {
+            matchedTargetSource = matchedSources.Count == 1
+                ? matchedSources[0]
+                : (isSequentialGroup
+                    ? matchedSources[alreadyPicked.Count % matchedSources.Count]
+                    : matchedSources[ctx.Rng.Next(matchedSources.Count)]);
+        }
+
+        // 优先从被复制/被变形的真实源卡（TSpawnFilterTarget 命中实例）继承附魔，避免误读宿主卡 ctx.SelfCard；
+        // 普通衍生与随机查询型变形（transformCtx.SelfCard 已指向被变形原卡）回退 ctx.SelfCard。
+        CardInstance? enchantInheritSource = matchedTargetSource ?? ctx.SelfCard;
+        string? enchant = BuildSpawnEnchantment(chosen, behaviors, filters, inheritEnch ? enchantInheritSource : null, ctx.Rng, rules);
 
         var spawnedCard = new CardInstance(chosen, tier, enchant)
         {
             AttachedStandardPrices = ctx.Repo?.GameMode.StandardPrices
         };
         ctx.SelfPlayer.MetadataOverrides?.ApplyToCard(spawnedCard);
-        if (inheritEnch && ctx.SelfCard != null && ctx.SelfCard.ExtraEnchantments.Count > 0 && chosen.Enchantments != null)
+        if (inheritEnch && enchantInheritSource != null && enchantInheritSource.NonTinyEnchantmentCount > 0)
         {
-            int inheritCap = Math.Clamp(ctx.SelfPlayer.MaxEnchantmentSlots, 1, CardInstance.UnlimitedEnchantmentSlots);
-            if (inheritCap > 1)
+            int ownerMaxSlots = Math.Clamp(ctx.SelfPlayer.MaxEnchantmentSlots, 1, CardInstance.UnlimitedEnchantmentSlots);
+            int inheritCap = Math.Clamp(Math.Max(ownerMaxSlots, enchantInheritSource.NonTinyEnchantmentCount), 1, CardInstance.UnlimitedEnchantmentSlots);
+            if (inheritCap > 1 || string.IsNullOrEmpty(spawnedCard.Enchantment))
             {
-                var srcLayers = ctx.SelfCard.GetEffectiveEnchantmentLayers();
+                string? initialSpawnEnchant = spawnedCard.Enchantment;
+                bool preserveExplicitOverrideOnTop = !string.IsNullOrEmpty(initialSpawnEnchant)
+                    && !enchantInheritSource.HasEnchantment(initialSpawnEnchant);
+
+                // 从旧到新依次施加全部合法附魔（不跳过已存在的源主附魔，确保源主附魔最终回顶，主/副顺位与源卡完全一致）
+                var srcLayers = enchantInheritSource.GetEffectiveEnchantmentLayers();
                 for (int li = srcLayers.Count - 1; li >= 0; li--)
                 {
                     var (eName, eLayer) = srcLayers[li];
-                    if (string.IsNullOrEmpty(eName) || !chosen.Enchantments.ContainsKey(eName) || spawnedCard.HasEnchantment(eName))
+                    if (string.IsNullOrEmpty(eName))
+                        continue;
+                    bool compatible = GameDataRepository.IsSyntheticTestTemplate(chosen)
+                        || chosen.IsCustomModCard
+                        || (chosen.Enchantments != null && chosen.Enchantments.Keys.Any(k => string.Equals(k, eName, StringComparison.OrdinalIgnoreCase)));
+                    if (!compatible)
                         continue;
                     var dur = ctx.Scope == RuleScope.OutOfCombat ? eLayer : DurationTarget.Combat;
-                    spawnedCard.ApplyEnchantmentWithSlotLimit(eName, dur, preventOverride: false, maxSlots: inheritCap);
+                    spawnedCard.TryApplyEnchantmentUnified(eName, dur, inheritCap, preventOverride: false);
+                }
+
+                // 若 BuildSpawnEnchantment 赋予了独立于源卡的显式新附魔（如 TSpawnBehaviorEnchantment / 随机覆写）且仍在槽位内，恢复其置顶
+                if (preserveExplicitOverrideOnTop && spawnedCard.HasEnchantment(initialSpawnEnchant))
+                {
+                    spawnedCard.TryApplyEnchantmentUnified(initialSpawnEnchant, DurationTarget.Permanent, inheritCap, preventOverride: false);
                 }
             }
         }
 
         // B008：通过 TSpawnFilterTarget 复制场上已有缩小（Tiny）物品时（如 Hologram Projector / Quicksilver / 3D Printer /
         // Mirror / Green Screen / Grabinator / Magician's Top Hat），完整继承源卡实例的 Tiny 尺寸标记，避免复制品暴涨原尺寸
-        if (targetInstancesByTemplateId != null
+        if (matchedTargetSource != null
             && string.Equals(chosen.Type, "Item", StringComparison.OrdinalIgnoreCase)
             && !spawnedCard.IsTiny
-            && targetInstancesByTemplateId.TryGetValue(chosen.Id, out var matchedSources)
-            && matchedSources.Count > 0)
+            && matchedTargetSource.IsTiny)
         {
-            var pickedSource = matchedSources.Count == 1
-                ? matchedSources[0]
-                : (isSequentialGroup
-                    ? matchedSources[alreadyPicked.Count % matchedSources.Count]
-                    : matchedSources[ctx.Rng.Next(matchedSources.Count)]);
-            if (pickedSource.IsTiny)
-            {
-                bool sourceHasPersistentTiny =
-                    pickedSource.PermanentAdd.GetValueOrDefault("Tiny", 0) > 0
-                    || pickedSource.BaseAttributes.GetValueOrDefault("Tiny", 0) > 0
-                    || string.Equals(pickedSource.PermanentEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
-                    || pickedSource.ExtraTags.Contains("Tiny");
-                DurationTarget tinyDur = (ctx.Scope == RuleScope.OutOfCombat || sourceHasPersistentTiny)
-                    ? DurationTarget.Permanent
-                    : DurationTarget.Combat;
-                spawnedCard.ModifyAttribute("Tiny", "Add", 1, tinyDur);
-            }
+            bool sourceHasPersistentTiny =
+                matchedTargetSource.PermanentAdd.GetValueOrDefault("Tiny", 0) > 0
+                || matchedTargetSource.BaseAttributes.GetValueOrDefault("Tiny", 0) > 0
+                || string.Equals(matchedTargetSource.PermanentEnchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+                || matchedTargetSource.ExtraTags.Contains("Tiny");
+            DurationTarget tinyDur = (ctx.Scope == RuleScope.OutOfCombat || sourceHasPersistentTiny)
+                ? DurationTarget.Permanent
+                : DurationTarget.Combat;
+            spawnedCard.ModifyAttribute("Tiny", "Add", 1, tinyDur);
         }
 
         return spawnedCard;

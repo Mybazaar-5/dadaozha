@@ -1015,7 +1015,7 @@ public sealed class ArchetypeBot
             }
 
             if (bestEnch == card.Enchantment) continue;
-            card.ApplyEnchantment(bestEnch, DurationTarget.Permanent, preventOverride: false);
+            card.TryApplyEnchantmentUnified(bestEnch, DurationTarget.Permanent, Math.Max(1, ps.MaxEnchantmentSlots), preventOverride: false);
             return true;
         }
 
@@ -2218,9 +2218,8 @@ public sealed class ArchetypeBot
                     if (card.Template.Enchantments == null || !card.Template.Enchantments.ContainsKey(action.Enchantment))
                         continue;
 
-                    string? oldEnch = card.Enchantment;
-                    card.ApplyEnchantment(action.Enchantment, DurationTarget.Permanent, preventOverride);
-                    if (!string.Equals(oldEnch, card.Enchantment, StringComparison.OrdinalIgnoreCase) && depth < 4 && ctx.Repo != null)
+                    var mut = card.TryApplyEnchantmentUnified(action.Enchantment, DurationTarget.Permanent, Math.Max(1, ps.MaxEnchantmentSlots), preventOverride);
+                    if (mut.Applied && (mut.PrimaryChanged || mut.ExtraEnchantmentsChanged) && depth < 4 && ctx.Repo != null)
                         FireSafeOutOfCombatTriggers(ps, "TTriggerOnCardEnchanted", card, ctx.Repo, ctx.Rng, idx, depth: depth + 1);
                 }
                 break;
@@ -2256,9 +2255,8 @@ public sealed class ArchetypeBot
                         if (roll <= acc) { picked = e.Enchantment; break; }
                     }
 
-                    string? oldEnch = card.Enchantment;
-                    card.ApplyEnchantment(picked, DurationTarget.Permanent, preventOverride);
-                    if (!string.Equals(oldEnch, card.Enchantment, StringComparison.OrdinalIgnoreCase) && depth < 4 && ctx.Repo != null)
+                    var mut = card.TryApplyEnchantmentUnified(picked, DurationTarget.Permanent, Math.Max(1, ps.MaxEnchantmentSlots), preventOverride);
+                    if (mut.Applied && (mut.PrimaryChanged || mut.ExtraEnchantmentsChanged) && depth < 4 && ctx.Repo != null)
                         FireSafeOutOfCombatTriggers(ps, "TTriggerOnCardEnchanted", card, ctx.Repo, ctx.Rng, idx, depth: depth + 1);
                 }
                 break;

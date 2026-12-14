@@ -3,6 +3,7 @@ using BazaarCore.Data;
 using BazaarCore.Dataset;
 using BazaarCore.Dataset.Archetypes;
 using BazaarCore.Dataset.Simulation;
+using BazaarCore.Engine;
 using BazaarCore.Models;
 using BazaarCore.Runtime;
 
@@ -728,7 +729,7 @@ public static class CompassDataIntegrator
             if (available.Count == 0) continue;
 
             string picked = PickBestEnchantmentForCard(available, meta, rng);
-            card.ApplyEnchantment(picked);
+            card.TryApplyEnchantmentUnified(picked, DurationTarget.Permanent, maxSlots: 1, preventOverride: false);
             applied++;
         }
     }

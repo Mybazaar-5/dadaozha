@@ -1899,21 +1899,26 @@ public static class AbilityExecutor
                     {
                         if (card.Template.Type is "Skill" or "SocketEffect" or "PlayerEffect")
                             continue;
-                        if (!GameDataRepository.IsSyntheticTestTemplate(card.Template)
-                            && !string.IsNullOrEmpty(action.Enchantment)
-                            && (card.Template.Enchantments == null || !card.Template.Enchantments.ContainsKey(action.Enchantment)))
-                        {
-                            continue;
-                        }
                         var cardOwner = TargetResolver.FindOwner(card, ctx);
                         int maxSlots = Math.Clamp(cardOwner.MaxEnchantmentSlots, 1, CardInstance.UnlimitedEnchantmentSlots);
-                        string? prevEnch = card.Enchantment;
-                        int prevCount = card.NonTinyEnchantmentCount;
-                        string prevEnchKey = FormatActiveEnchantmentsKey(card);
-                        card.ApplyEnchantmentWithSlotLimit(action.Enchantment, durationTarget, preventOverride, maxSlots);
-                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal)
-                            || card.NonTinyEnchantmentCount != prevCount
-                            || !string.Equals(prevEnchKey, FormatActiveEnchantmentsKey(card), StringComparison.OrdinalIgnoreCase))
+                        double prevTiny = card.GetAttribute("Tiny");
+                        var mut = card.TryApplyEnchantmentUnified(action.Enchantment, durationTarget, maxSlots, preventOverride);
+                        if (!mut.Applied)
+                            continue;
+                        if (mut.TinyApplied)
+                        {
+                            double curTiny = card.GetAttribute("Tiny");
+                            if (Math.Abs(curTiny - prevTiny) > 1e-6)
+                            {
+                                if (cardOwner.Hand.Cards.Contains(card))
+                                    cardOwner.Hand.ReconcileWidthChange(card, ctx.Scope == RuleScope.OutOfCombat ? cardOwner.Stash : null);
+                                else if (cardOwner.Stash.Cards.Contains(card))
+                                    cardOwner.Stash.ReconcileWidthChange(card, ctx.Scope == RuleScope.OutOfCombat ? cardOwner.Hand : null);
+                                DispatchDetailed(ctx, "TTriggerOnCardAttributeChanged", cardOwner, sourceCard, card, cardOwner, "Tiny", prevTiny, curTiny);
+                            }
+                            continue;
+                        }
+                        if (mut.PrimaryChanged || mut.ExtraEnchantmentsChanged)
                         {
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
                             {
@@ -2016,13 +2021,13 @@ public static class AbilityExecutor
                             }
                         }
 
-                        string? prevEnch = card.Enchantment;
-                        int prevCount = card.NonTinyEnchantmentCount;
-                        string prevEnchKey = FormatActiveEnchantmentsKey(card);
-                        card.ApplyEnchantmentWithSlotLimit(picked, durationTarget, preventOverride, maxSlots, replaceCombatSlot: durationTarget == DurationTarget.Combat && maxSlots <= 1);
-                        if (!string.Equals(prevEnch, card.Enchantment, StringComparison.Ordinal)
-                            || card.NonTinyEnchantmentCount != prevCount
-                            || !string.Equals(prevEnchKey, FormatActiveEnchantmentsKey(card), StringComparison.OrdinalIgnoreCase))
+                        var mut = card.TryApplyEnchantmentUnified(
+                            picked,
+                            durationTarget,
+                            maxSlots,
+                            preventOverride,
+                            replaceCombatSlot: durationTarget == DurationTarget.Combat && maxSlots <= 1);
+                        if (mut.Applied && (mut.PrimaryChanged || mut.ExtraEnchantmentsChanged))
                         {
                             ctx.EmitCombatEvent?.Invoke(new CombatEvent
                             {
@@ -2052,13 +2057,9 @@ public static class AbilityExecutor
                     {
                         var beforeKeys = ctx.EmitCombatEvent != null ? card.GetActiveAttributeKeys() : null;
                         string? prevEnch = card.Enchantment;
-                        int prevCount = card.NonTinyEnchantmentCount;
-                        string prevEnchKey = FormatActiveEnchantmentsKey(card);
-                        card.RemoveEnchantment(durationTarget);
+                        var mut = card.TryRemoveEnchantmentUnified(durationTarget);
                         var cardOwner = TargetResolver.FindOwner(card, ctx);
-                        bool enchChanged = !string.Equals(card.Enchantment, prevEnch, StringComparison.Ordinal)
-                            || card.NonTinyEnchantmentCount != prevCount
-                            || !string.Equals(prevEnchKey, FormatActiveEnchantmentsKey(card), StringComparison.OrdinalIgnoreCase);
+                        bool enchChanged = mut.PrimaryChanged || mut.ExtraEnchantmentsChanged;
                         if (ctx.EmitCombatEvent != null && beforeKeys != null)
                         {
                             if (!string.IsNullOrEmpty(prevEnch) && enchChanged)
@@ -2191,8 +2192,9 @@ public static class AbilityExecutor
                                     if (card.HasEnchantment(srcEnch))
                                         continue;
                                     var inheritDur = CardInstance.ShorterDuration(srcLayer, upgradeDuration);
-                                    card.ApplyEnchantmentWithSlotLimit(srcEnch, inheritDur, preventOverride: false, maxSlots: inheritMaxSlots);
-                                    anyInherited = true;
+                                    var inhMut = card.TryApplyEnchantmentUnified(srcEnch, inheritDur, inheritMaxSlots, preventOverride: false);
+                                    if (inhMut.Applied && (inhMut.PrimaryChanged || inhMut.ExtraEnchantmentsChanged))
+                                        anyInherited = true;
                                 }
                                 if (anyInherited && !string.IsNullOrEmpty(card.Enchantment))
                                 {
@@ -2440,7 +2442,7 @@ public static class AbilityExecutor
                         for (int ri = 0; ri < replacements.Count; ri++)
                         {
                             var rep = replacements[ri];
-                            CopyTransformRetentionState(card, rep, effectiveTransformDuration, disableEnchInherit);
+                            CopyTransformRetentionState(card, rep, effectiveTransformDuration, disableEnchInherit, owner?.MaxEnchantmentSlots);
                             rep.IsDisabled = false;
                             rep.IsDestroyed = false;
                             rep.IsTransformed = false;
@@ -3725,18 +3727,27 @@ public static class AbilityExecutor
         CardInstance original,
         CardInstance replacement,
         DurationTarget transformDuration,
-        bool disableEnchantInherit)
+        bool disableEnchantInherit,
+        int? maxEnchantmentSlots = null)
     {
-        // D1-P1-12：统一委托 CardInstance.CopyTransformRetentionFrom 单一权威入口
+        // D1-P1-12 + Layer 1A：彻底移除 && string.IsNullOrEmpty(replacement.Enchantment) 致命短路，
+        // 统一委托 CardInstance.CopyTransformRetentionFrom 融合保留原卡全部合法主/副附魔与新生附魔
         replacement.CopyTransformRetentionFrom(
             original,
             transformDuration,
-            inheritEnchantment: !disableEnchantInherit && string.IsNullOrEmpty(replacement.Enchantment),
-            isEnchantmentCompatible: IsEnchantmentCompatible);
+            inheritEnchantment: !disableEnchantInherit,
+            isEnchantmentCompatible: IsEnchantmentCompatible,
+            maxEnchantmentSlots: maxEnchantmentSlots);
     }
 
     private static bool IsEnchantmentCompatible(CardTemplate template, string enchantment)
-        => template.Enchantments != null && template.Enchantments.ContainsKey(enchantment);
+    {
+        if (string.IsNullOrWhiteSpace(enchantment)) return false;
+        if (GameDataRepository.IsSyntheticTestTemplate(template) || template.IsCustomModCard) return true;
+        if (template.Enchantments == null || template.Enchantments.Count == 0) return false;
+        return template.Enchantments.ContainsKey(enchantment)
+            || template.Enchantments.Keys.Any(k => string.Equals(k, enchantment, StringComparison.OrdinalIgnoreCase));
+    }
 
     private static void ApplyFlyingTransition(
         RuleExecutionContext ctx,

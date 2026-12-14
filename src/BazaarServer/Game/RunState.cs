@@ -1091,6 +1091,9 @@ public sealed class RunState
             string.IsNullOrEmpty(InstanceId) ||
             string.Equals(CoreCard.InstanceId, InstanceId, StringComparison.Ordinal);
 
+        /// <summary>持久层额外附魔槽镜像（与 CoreCard.PermanentExtraEnchantments 同源，供 CoreCard == null 重建无损还原且自然兼容旧存档）。</summary>
+        public List<string>? CachedExtraEnchantments { get; set; }
+
         /// <summary>最近一次同步到客户端/侧带的额外附魔键（用于精准检测多附魔增删并递增 VisualBindingsRevision）。</summary>
         [System.Text.Json.Serialization.JsonIgnore]
         internal string? LastSyncedExtraEnchantmentsKey { get; set; }
@@ -1116,6 +1119,9 @@ public sealed class RunState
             }
             CoreCard = core;
             LastSyncedExtraEnchantmentsKey = BuildExtraEnchantmentsKey(core);
+            CachedExtraEnchantments = core.PermanentExtraEnchantments.Count > 0
+                ? new List<string>(core.PermanentExtraEnchantments)
+                : null;
 
             System.Diagnostics.Debug.Assert(
                 HasAlignedCoreCardId,
@@ -2583,18 +2589,15 @@ public sealed class RunState
         if (entry?.CoreCard == null) return events;
 
         SyncEntryFromCoreCardAndDiffInternal(
+            this,
             entry,
             prices,
             CustomRules,
             SelectionRules?.SelectionIsFree ?? false,
             events,
             out bool needsUiCardRefresh,
-            out bool multiEnchantVisualChanged,
             maxEnchantmentSlots: GetMaxEnchantmentSlots(),
             treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert);
-
-        if (multiEnchantVisualChanged)
-            VisualBindingsRevision++;
 
         if (emitAuraRefreshEvent && needsUiCardRefresh && entry.Type == ECardType.Item)
         {
@@ -2635,22 +2638,19 @@ public sealed class RunState
         IEnumerable<CardEntry> targetEntries = entries ?? Cards.Values.Where(c => c.Owner == ECombatantId.Player);
 
         int maxEnchantmentSlots = GetMaxEnchantmentSlots();
-        bool anyMultiEnchantVisualChanged = false;
         foreach (var entry in targetEntries)
         {
             if (entry.CoreCard == null) continue;
             SyncEntryFromCoreCardAndDiffInternal(
+                this,
                 entry,
                 prices,
                 CustomRules,
                 SelectionRules?.SelectionIsFree ?? false,
                 events,
                 out bool needsUiCardRefresh,
-                out bool multiEnchantVisualChanged,
                 maxEnchantmentSlots: maxEnchantmentSlots,
                 treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert);
-            if (multiEnchantVisualChanged)
-                anyMultiEnchantVisualChanged = true;
             if (needsUiCardRefresh)
             {
                 dirtyCardIds?.Add(entry.InstanceId);
@@ -2662,9 +2662,6 @@ public sealed class RunState
                 }
             }
         }
-
-        if (anyMultiEnchantVisualChanged)
-            VisualBindingsRevision++;
 
         if (emitSyntheticRefreshEvent && refreshTargets.Count > 0)
         {
@@ -2680,18 +2677,17 @@ public sealed class RunState
     }
 
     private static void SyncEntryFromCoreCardAndDiffInternal(
+        RunState? run,
         CardEntry entry,
         StandardPricesSettings? prices,
         CustomRunRuleSet? customRules,
         bool selectionIsFree,
         List<IGameSimEvent> events,
         out bool needsUiCardRefresh,
-        out bool multiEnchantVisualChanged,
         int maxEnchantmentSlots = 1,
         bool treatEnchantmentChangeAsRevert = false)
     {
         needsUiCardRefresh = false;
-        multiEnchantVisualChanged = false;
         var core = entry.CoreCard;
         if (core == null) return;
 
@@ -2705,41 +2701,22 @@ public sealed class RunState
             needsUiCardRefresh = true;
         }
 
-        // 2. 附魔（Enchantment + ExtraEnchantments）差分
-        EEnchantmentType? newEnch = null;
-        if (!string.IsNullOrEmpty(core.Enchantment) &&
-            EnchantmentLookup.TryGetValue(core.Enchantment, out var parsedEnch))
-        {
-            newEnch = parsedEnch;
-        }
-        bool enchantmentChanged = entry.Enchantment != newEnch;
-        string prevExtraKey = entry.LastSyncedExtraEnchantmentsKey ?? string.Empty;
-        string curExtraKey = BuildExtraEnchantmentsKey(core);
-        bool extraEnchantmentsChanged = !string.Equals(prevExtraKey, curExtraKey, StringComparison.OrdinalIgnoreCase);
-        entry.LastSyncedExtraEnchantmentsKey = curExtraKey;
-
-        bool isEnchantmentReverted = false;
-        if (enchantmentChanged)
-        {
-            // #92：跨小时/跨日临时附魔到期回退（含原永久附魔 A 被临时附魔 B 覆写后回退 B -> A）显式置 IsReverted=true，避免重播 3 秒附魔动画
-            isEnchantmentReverted = treatEnchantmentChangeAsRevert || (entry.Enchantment.HasValue && !newEnch.HasValue);
-            entry.Enchantment = newEnch;
-            events.Add(new GameSimEventCardEnchanted
-            {
-                InstanceId = entry.InstanceId,
-                EnchantmentType = newEnch,
-                IsReverted = isEnchantmentReverted,
-            });
-            needsUiCardRefresh = true;
-        }
-        if (extraEnchantmentsChanged)
+        // 2. 附魔（Enchantment + ExtraEnchantments）差分：统一委托 Layer 1B EnchantmentConvergenceHub 收口
+        EEnchantmentType? prevEntryEnch = entry.Enchantment;
+        var enchSync = EnchantmentConvergenceHub.SyncEntryFromCore(
+            run,
+            entry,
+            emitDiffEvents: true,
+            events: events,
+            treatEnchantmentChangeAsRevert: treatEnchantmentChangeAsRevert,
+            maxSlotsOverride: maxEnchantmentSlots);
+        bool enchantmentChanged = enchSync.PrimaryChanged;
+        bool extraEnchantmentsChanged = enchSync.ExtraEnchantmentsChanged;
+        bool isEnchantmentReverted = enchantmentChanged
+            && (treatEnchantmentChangeAsRevert || (prevEntryEnch.HasValue && !entry.Enchantment.HasValue));
+        if (enchantmentChanged || extraEnchantmentsChanged)
         {
             needsUiCardRefresh = true;
-        }
-        if ((enchantmentChanged || extraEnchantmentsChanged) &&
-            (maxEnchantmentSlots > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(prevExtraKey)))
-        {
-            multiEnchantVisualChanged = true;
         }
 
         // 2b. Tiny 物理尺寸同步（Large→Medium，Medium/Small→Small；非 Tiny 还原模板尺寸）

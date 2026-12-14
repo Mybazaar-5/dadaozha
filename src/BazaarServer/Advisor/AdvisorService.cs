@@ -2575,11 +2575,9 @@ public sealed class AdvisorService
                 // 若候选卡携带附魔且原卡有空附魔槽，同步继承附魔（支持多附魔共存）
                 if (!string.IsNullOrEmpty(cand.Enchantment) &&
                     !match.HasEnchantment(cand.Enchantment) &&
-                    (board.MaxEnchantmentSlots > 1 || match.NonTinyEnchantmentCount == 0) &&
-                    match.Template.Enchantments != null &&
-                    match.Template.Enchantments.ContainsKey(cand.Enchantment))
+                    (board.MaxEnchantmentSlots > 1 || match.NonTinyEnchantmentCount == 0))
                 {
-                    match.ApplyEnchantmentWithSlotLimit(cand.Enchantment, DurationTarget.Permanent, preventOverride: false, maxSlots: board.MaxEnchantmentSlots);
+                    match.TryApplyEnchantmentUnified(cand.Enchantment, DurationTarget.Permanent, board.MaxEnchantmentSlots, preventOverride: false);
                 }
 
                 // 若该卡在背包，尝试放入手牌空位以便在木桩模拟中评估升阶后的实战增量
@@ -2640,7 +2638,7 @@ public sealed class AdvisorService
                 return $"当前场上没有支持「{EnchantmentNames.GetChineseName(enchName)}」附魔的物品";
 
             string targetName = GhostBoardValidator.ResolveCardNameZh(targetCard.Template, snap.Repo);
-            targetCard.ApplyEnchantmentWithSlotLimit(enchName, DurationTarget.Permanent, preventOverride: false, maxSlots: board.MaxEnchantmentSlots);
+            targetCard.TryApplyEnchantmentUnified(enchName, DurationTarget.Permanent, board.MaxEnchantmentSlots, preventOverride: false);
             mutated = true;
             return $"为「{targetName}」附魔「{EnchantmentNames.GetChineseName(enchName)}」";
         }

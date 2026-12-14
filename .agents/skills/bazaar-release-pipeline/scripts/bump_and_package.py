@@ -119,11 +119,19 @@ def bump_version(root: Path, new_ver: str) -> None:
             print(f"  [UPDATED] src/BazaarServer/wwwroot/workshop/index.html ({old_short} -> {new_short})")
 
 
-def run_cmd(cmd, cwd: Path):
-    print(f"[RUN] {' '.join(str(c) for c in cmd)}")
+def run_cmd(cmd, cwd: Path, redact_tokens: list[str] | None = None):
+    shown_parts: list[str] = []
+    tokens = [t for t in (redact_tokens or []) if t]
+    for c in cmd:
+        s = str(c)
+        for tok in tokens:
+            if tok in s:
+                s = s.replace(tok, "<REDACTED_DEPLOY_URL>")
+        shown_parts.append(s)
+    print(f"[RUN] {' '.join(shown_parts)}")
     res = subprocess.run(cmd, cwd=str(cwd))
     if res.returncode != 0:
-        raise RuntimeError(f"命令执行失败 (exit={res.returncode}): {' '.join(str(c) for c in cmd)}")
+        raise RuntimeError(f"命令执行失败 (exit={res.returncode}): {' '.join(shown_parts)}")
 
 
 def run_architecture_gate(root: Path) -> None:
@@ -224,6 +232,52 @@ def resolve_deploy_remote_preset(deploy_cfg_path: Path | None = None) -> dict | 
     }
 
 
+def resolve_deploy_remote_url(deploy_cfg_path: Path | None = None) -> str:
+    """从本机私有 ~/.bazaar-deploy.json 解析官方云服基址（无配置时返回空串，绝不硬编码私服 IP）。"""
+    preset = resolve_deploy_remote_preset(deploy_cfg_path)
+    if not preset:
+        return ""
+    remote = preset.get("defaultRemote")
+    if not isinstance(remote, dict):
+        return ""
+    return _normalize_remote_preset_url(str(remote.get("url") or ""))
+
+
+def validate_hub_preset_json_bytes(raw: bytes, label: str) -> str:
+    """校验 hub-presets.json 字节流合法、未显式禁用且为非回环 HTTP/HTTPS 地址。"""
+    try:
+        obj = json.loads(raw.decode("utf-8-sig"))
+    except Exception as ex:
+        raise RuntimeError(f"{label} 不是合法 JSON: {ex}") from ex
+    if not isinstance(obj, dict):
+        raise RuntimeError(f"{label} 根节点必须为 JSON 对象")
+    remote = obj.get("defaultRemote")
+    if not isinstance(remote, dict):
+        raise RuntimeError(f"{label} 缺少 defaultRemote 对象")
+    if remote.get("enabled") is False:
+        raise RuntimeError(f"{label} 中 defaultRemote.enabled 为 false，无法用于正式发行包")
+    norm = _normalize_remote_preset_url(str(remote.get("url") or ""))
+    if not norm:
+        raise RuntimeError(f"{label} 中 defaultRemote.url 缺失、非法或指向回环地址")
+    return norm
+
+
+def validate_private_release_zip(zip_path: Path) -> None:
+    """发群/夸克私域完整包硬校验：必含双处有效非回环 hub-presets.json。"""
+    required_presets = (
+        "BazaarHub/hub-presets.json",
+        "payload/BepInEx/config/hub-presets.json",
+    )
+    if not zip_path.is_file():
+        raise FileNotFoundError(f"待校验的私域发布包不存在: {zip_path}")
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        for req in required_presets:
+            if req not in names:
+                raise RuntimeError(f"私域发布包缺少必需预设文件: {req} ({zip_path.name})")
+            validate_hub_preset_json_bytes(zf.read(req), f"{zip_path.name}:{req}")
+
+
 def write_hub_preset_file(dst: Path, preset_obj: dict) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".tmp")
@@ -232,11 +286,113 @@ def write_hub_preset_file(dst: Path, preset_obj: dict) -> None:
     os.replace(tmp, dst)
 
 
+def build_private_release_zip(
+    root: Path,
+    public_zip: Path,
+    out_zip: Path,
+    deploy_cfg_path: Path | None = None,
+) -> Path:
+    """
+    彻底解耦「GitHub 公开脱敏包」与「QQ 群 / 夸克正式发行包」：
+    以脱敏后的 GitHub 公开包 TheBazaar-SelfHosted-Full-v<X.Y>.zip 为基底（绝不改动公开包本身），
+    替换写入构建期注入版 BazaarLauncher/BazaarHub 产物并注入双处外置 hub-presets.json，
+    生成独立的大盗扎-win版-v<X.Y>.zip 并立即执行双预设硬校验。
+    """
+    if not public_zip.is_file():
+        raise FileNotFoundError(f"缺少基底公开完整包: {public_zip}")
+
+    deploy_preset = resolve_deploy_remote_preset(deploy_cfg_path)
+    if deploy_preset is None:
+        raise RuntimeError(
+            "未在本机 ~/.bazaar-deploy.json 找到有效云端预设地址，无法生成私域发行包！"
+        )
+
+    dist = root / "dist"
+    launcher_dll = dist / "client/payload/BazaarLauncher.dll"
+    modsdk_dll = dist / "client/payload/BazaarModSdk.dll"
+    preloader_dll = dist / "client/payload/BepInEx/patchers/BazaarPerfPreloader.dll"
+    hub_dir = dist / "hub"
+
+    for req_file in (launcher_dll, modsdk_dll, preloader_dll, hub_dir / "BazaarHub.exe", hub_dir / "BazaarHub.dll"):
+        if not req_file.is_file():
+            raise FileNotFoundError(
+                f"缺少本地构建期注入产物 {req_file}，请先运行 bump_and_package.py --package"
+            )
+
+    preset_bytes = (json.dumps(deploy_preset, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    replace_exact = {
+        "payload/BazaarLauncher.dll",
+        "payload/BazaarModSdk.dll",
+        "payload/BepInEx/patchers/BazaarPerfPreloader.dll",
+        "payload/BepInEx/config/hub-presets.json",
+        "BazaarHub/hub-presets.json",
+    }
+
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = out_zip.with_name(out_zip.name + ".tmp")
+    if tmp_zip.exists():
+        tmp_zip.unlink()
+
+    try:
+        with zipfile.ZipFile(public_zip, "r") as zin, zipfile.ZipFile(
+            tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
+        ) as zout:
+            for info in zin.infolist():
+                norm_name = info.filename.replace("\\", "/")
+                if norm_name in replace_exact or norm_name.startswith("BazaarHub/"):
+                    continue
+                zout.writestr(info, zin.read(info.filename))
+
+            # 写入构建期注入版三客户端 DLL
+            zout.write(launcher_dll, arcname="payload/BazaarLauncher.dll")
+            zout.write(modsdk_dll, arcname="payload/BazaarModSdk.dll")
+            zout.write(preloader_dll, arcname="payload/BepInEx/patchers/BazaarPerfPreloader.dll")
+
+            # 写入构建期注入版自包含 BazaarHub 目录（剔除调试符号，确保无重复 hub-presets.json）
+            for p in sorted(
+                [x for x in hub_dir.rglob("*") if x.is_file()],
+                key=lambda x: x.relative_to(hub_dir).as_posix(),
+            ):
+                if p.suffix.lower() in (".pdb", ".mdb"):
+                    continue
+                rel = p.relative_to(hub_dir).as_posix()
+                if rel.lower() == "hub-presets.json":
+                    continue
+                zout.write(p, arcname=f"BazaarHub/{rel}")
+
+            # 强制双保险写入两处外置 hub-presets.json
+            zout.writestr("BazaarHub/hub-presets.json", preset_bytes)
+            zout.writestr("payload/BepInEx/config/hub-presets.json", preset_bytes)
+
+        validate_private_release_zip(tmp_zip)
+        os.replace(tmp_zip, out_zip)
+    except Exception:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+        raise
+
+    print(
+        f"[OK] Built private release zip {out_zip.name} "
+        f"({out_zip.stat().st_size:,} B, SHA256={sha256_file(out_zip)}, embedded+external presets verified)"
+    )
+    return out_zip
+
+
 def package_all(root: Path, steam_dir: Path | None) -> None:
     dist = root / "dist"
+    deploy_preset = resolve_deploy_remote_preset()
+    deploy_remote_url = resolve_deploy_remote_url()
+    redact_list = [deploy_remote_url] if deploy_remote_url else []
 
-    # 1. Build Release client plugins & preloader
-    run_cmd(["dotnet", "build", "src/BazaarLauncher/BazaarLauncher.csproj", "-c", "Release"], root)
+    # 1. Build Release client plugins & preloader（仅本机存在 ~/.bazaar-deploy.json 时注入构建期默认反馈地址，Git 源码恒为空串零泄露）
+    launcher_build_cmd = ["dotnet", "build", "src/BazaarLauncher/BazaarLauncher.csproj", "-c", "Release"]
+    if deploy_remote_url:
+        launcher_build_cmd.append(f"-p:BazaarDefaultRemoteUrl={deploy_remote_url}")
+        print("[INFO] Injecting build-time BazaarDefaultRemoteUrl into BazaarLauncher & BazaarHub from ~/.bazaar-deploy.json (source untouched)")
+    run_cmd(launcher_build_cmd, root, redact_tokens=redact_list)
     run_cmd(["dotnet", "build", "src/BazaarPerfPreloader/BazaarPerfPreloader.csproj", "-c", "Release"], root)
 
     # 2. Publish Win/Linux Server & BazaarHub (clean stale binaries & pdbs, preserve server/state & server/dump)
@@ -275,19 +431,18 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
     if hub_dir.exists():
         shutil.rmtree(hub_dir)
     hub_dir.mkdir(parents=True, exist_ok=True)
-    run_cmd(
-        [
-            "dotnet", "publish", "src/BazaarHub/BazaarHub.csproj",
-            "-c", "Release", "-r", "win-x64", "--self-contained", "true",
-            "-p:DebugType=none", "-p:Deterministic=true", "-p:SatelliteResourceLanguages=zh-Hans",
-            "-o", str(hub_dir),
-        ],
-        root,
-    )
+    hub_publish_cmd = [
+        "dotnet", "publish", "src/BazaarHub/BazaarHub.csproj",
+        "-c", "Release", "-r", "win-x64", "--self-contained", "true",
+        "-p:DebugType=none", "-p:Deterministic=true", "-p:SatelliteResourceLanguages=zh-Hans",
+        "-o", str(hub_dir),
+    ]
+    if deploy_remote_url:
+        hub_publish_cmd.append(f"-p:BazaarDefaultRemoteUrl={deploy_remote_url}")
+    run_cmd(hub_publish_cmd, root, redact_tokens=redact_list)
 
     # 2b. 若本机存在 ~/.bazaar-deploy.json，生成外置 hub-presets.json 写入非 Git 追踪的发布目录与本机运行目录
     #     （严禁写入受 Git 追踪的 dist/client/payload/，且不在日志输出具体 IP/URL，100% 守住公开仓零泄露门禁）
-    deploy_preset = resolve_deploy_remote_preset()
     if deploy_preset is not None:
         write_hub_preset_file(hub_dir / "hub-presets.json", deploy_preset)
         local_app_data = os.environ.get("LOCALAPPDATA")
@@ -530,9 +685,17 @@ def verify_all(root: Path, steam_dir: Path | None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="The Bazaar 自建服发版打包与校验脚本")
-    parser.add_argument("--bump", help="升级全端版本号，例如 15.7.0")
+    parser.add_argument("--bump", help="升级全端版本号，例如 17.0")
     parser.add_argument("--package", action="store_true", help="编译发布全端产物、重建压缩包并安装到本机 Steam 目录")
     parser.add_argument("--verify", action="store_true", help="执行全量 SHA-256 交叉校验与本地回环冒烟自检")
+    parser.add_argument(
+        "--build-private-release-zip",
+        action="store_true",
+        help="以脱敏后的 GitHub 公开包为基底，注入构建期版 DLL 与双处 hub-presets.json 生成私域 QQ 群/夸克完整包",
+    )
+    parser.add_argument("--version", help="配合 --build-private-release-zip 使用的版本号（默认读 Directory.Build.props）")
+    parser.add_argument("--public-zip", help="可选：显式指定基底公开包 TheBazaar-SelfHosted-Full-v<X.Y>.zip 路径")
+    parser.add_argument("--out-zip", help="可选：显式指定输出私域完整包 大盗扎-win版-v<X.Y>.zip 路径")
     parser.add_argument("--steam-dir", help="显式指定本机 Steam 游戏目录（默认自动探测或读取 BAZAAR_STEAM_DIR）")
     parser.add_argument("--no-steam", action="store_true", help="跳过本机 Steam 客户端同步安装")
     parser.add_argument("--skip-compat-doctor", action="store_true", help="仅限特殊离线调试时跳过前置 compat_doctor --strict 门禁")
@@ -550,6 +713,15 @@ def main() -> int:
         package_all(root, steam_dir)
     if args.verify:
         verify_all(root, steam_dir)
+    if args.build_private_release_zip:
+        ver = (args.version or read_current_version(root)).strip().lstrip("vV")
+        pub_zip = Path(args.public_zip) if args.public_zip else (
+            root / "dist" / "github-release" / f"TheBazaar-SelfHosted-Full-v{ver}.zip"
+        )
+        out_zip = Path(args.out_zip) if args.out_zip else (
+            root / "dist" / f"release-v{ver}" / f"大盗扎-win版-v{ver}.zip"
+        )
+        build_private_release_zip(root, pub_zip, out_zip)
     return 0
 
 

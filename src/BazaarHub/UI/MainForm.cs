@@ -576,7 +576,7 @@ public sealed class MainForm : Form
         _diagPage.ExportDiagnosticsRequested += async () => await ExportDiagnosticsZipAsync();
         _diagPage.CopyCompactBundleRequested += async () => await CopyCompactDiagnosticsBundleAsync();
         _diagPage.UploadDiagnosticsRequested += async () => await UploadCompactDiagnosticsBundleAsync();
-        _diagPage.SetRemoteUploadAvailable(DiagnosticsExportService.ResolvePresetRemoteReportEndpoint(_preset) != null);
+        _diagPage.SetRemoteUploadAvailable(ResolveHubRemoteReportEndpoint() != null);
     }
 
     private void ShowPtrNoticeDialog()
@@ -1434,7 +1434,7 @@ public sealed class MainForm : Form
             _preset = HubPresetRegistry.Refresh();
             if (!IsClosingOrDisposed)
             {
-                _diagPage.SetRemoteUploadAvailable(DiagnosticsExportService.ResolvePresetRemoteReportEndpoint(_preset) != null);
+                _diagPage.SetRemoteUploadAvailable(ResolveHubRemoteReportEndpoint() != null);
             }
         }
         catch
@@ -1942,16 +1942,29 @@ public sealed class MainForm : Form
         }
     }
 
+    private string? ResolveHubRemoteReportEndpoint()
+    {
+        string? presetTarget = DiagnosticsExportService.ResolvePresetRemoteReportEndpoint(_preset);
+        if (!string.IsNullOrWhiteSpace(presetTarget))
+        {
+            return presetTarget;
+        }
+        return HubPresetLoader.ResolveEffectiveRemoteReportUrl(
+            _preset,
+            ResolveActiveServerBase(),
+            _launchPage?.CustomServerUrl);
+    }
+
     private async Task UploadCompactDiagnosticsBundleAsync()
     {
         if (_isExportingDiagnostics || IsClosingOrDisposed) return;
-        // 上报目标严格锁定外置预设云服（hub-presets.json），不发往玩家连接的第三方自建服，也不硬编码私服 IP
-        string? uploadTarget = DiagnosticsExportService.ResolvePresetRemoteReportEndpoint(_preset);
+        // 统一优先级链：外置 preset（含 enabled==false 禁用尊重）→ 构建期注入默认云服 → 活跃/自定义远端服
+        string? uploadTarget = ResolveHubRemoteReportEndpoint();
         if (string.IsNullOrWhiteSpace(uploadTarget))
         {
             DialogResult fallback = MessageBox.Show(
                 this,
-                "当前未配置云端反馈地址，是否改为导出本地日志压缩包（.zip）？",
+                "暂时无法连接反馈服务器，是否改为导出本地日志压缩包（.zip）？",
                 "改为本地导出",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Information);
@@ -1978,7 +1991,7 @@ public sealed class MainForm : Form
         _diagPage.SetExportBusy(true);
         try
         {
-            AppendLog($"[诊断] 正在采集本机与活跃服诊断快照，并上报至预设云服 {uploadTarget} ...");
+            AppendLog("[反馈] 正在采集运行日志并上传至反馈服务器...");
             string bundle = await _diagService.BuildCompactBundleTextAsync(
                 _gameInstall?.GameDirectory,
                 activeServer,

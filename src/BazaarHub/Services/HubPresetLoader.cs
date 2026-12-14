@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using BazaarHub.Models;
@@ -51,7 +52,75 @@ public static class HubPresetLoader
 {
     public const string PresetFileName = "hub-presets.json";
     public const string PresetPathEnvVar = "BAZAAR_HUB_PRESETS_PATH";
+    public const string EmbeddedDefaultRemoteMetadataKey = "BazaarDefaultRemoteUrl";
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    /// <summary>
+    /// 读取构建期写入当前程序集的 AssemblyMetadata("BazaarDefaultRemoteUrl")（Git 源码与公开编译默认空串，100% 零泄露；
+    /// 私域正式包通过 -p:BazaarDefaultRemoteUrl=... 注入，自动拒收回环与非法 URL）。
+    /// </summary>
+    public static string ReadEmbeddedDefaultRemoteUrl(Assembly? assembly = null)
+    {
+        try
+        {
+            Assembly targetAsm = assembly ?? typeof(HubPresetLoader).Assembly;
+            foreach (AssemblyMetadataAttribute attr in targetAsm.GetCustomAttributes<AssemblyMetadataAttribute>())
+            {
+                if (string.Equals(attr.Key, EmbeddedDefaultRemoteMetadataKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    string normalized = NormalizeValidRemoteUrl(attr.Value);
+                    if (!string.IsNullOrEmpty(normalized))
+                    {
+                        return normalized;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 忽略反射异常，优雅降级
+        }
+        return string.Empty;
+    }
+
+    public static HubPresetConfig CreateEmbeddedFallbackConfig(string? rawRemoteUrl)
+    {
+        string normalized = NormalizeValidRemoteUrl(rawRemoteUrl);
+        if (string.IsNullOrEmpty(normalized))
+            return HubPresetConfig.Empty;
+
+        return new HubPresetConfig(
+            hasPresetRemote: true,
+            presetRemoteUrl: normalized,
+            presetRemoteName: "大盗扎官方云服",
+            presetRemoteShortName: "云服",
+            presetRemoteSubtitle: "官方云端节点");
+    }
+
+    public static bool IsPresetExplicitlyDisabled(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return false;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return false;
+            if (!TryGetPropertyIgnoreCase(root, "defaultRemote", out JsonElement remoteEl) ||
+                remoteEl.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+            return TryGetPropertyIgnoreCase(remoteEl, "enabled", out JsonElement enabledEl) &&
+                   enabledEl.ValueKind == JsonValueKind.False;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public static HubPresetConfig Load(string? explicitPath = null)
     {
@@ -63,6 +132,10 @@ public static class HubPresetLoader
             try
             {
                 string json = File.ReadAllText(candidate, Encoding.UTF8);
+                if (IsPresetExplicitlyDisabled(json))
+                {
+                    return HubPresetConfig.Empty;
+                }
                 HubPresetConfig parsed = Parse(json);
                 if (parsed.HasPresetRemote && string.IsNullOrWhiteSpace(explicitPath))
                 {
@@ -77,7 +150,97 @@ public static class HubPresetLoader
             }
         }
 
+        if (string.IsNullOrWhiteSpace(explicitPath))
+        {
+            string embedded = ReadEmbeddedDefaultRemoteUrl();
+            if (!string.IsNullOrEmpty(embedded))
+            {
+                return CreateEmbeddedFallbackConfig(embedded);
+            }
+        }
+
         return HubPresetConfig.Empty;
+    }
+
+    /// <summary>
+    /// 统一云端上报地址解析链（对齐 PcDiagnosticsBundler）：
+    /// ① 外置 hub-presets.json（若显式 enabled == false 则严格尊重禁用，直接返回空）；
+    /// ② 构建期程序集元数据 AssemblyMetadata("BazaarDefaultRemoteUrl")（非空且非回环）；
+    /// ③ 当前活跃远端服 / 启动器自定义远端服地址。
+    /// </summary>
+    public static string ResolveEffectiveRemoteReportUrlCore(
+        bool hasExternalPresetFile,
+        bool externalPresetEnabled,
+        string? externalPresetUrl,
+        string? embeddedDefaultRemoteUrl,
+        string? activeServerBase,
+        string? customServerUrl)
+    {
+        if (hasExternalPresetFile)
+        {
+            if (!externalPresetEnabled)
+            {
+                return string.Empty;
+            }
+            string validExt = NormalizeValidRemoteUrl(externalPresetUrl);
+            if (!string.IsNullOrEmpty(validExt))
+            {
+                return validExt;
+            }
+        }
+
+        string validEmbedded = NormalizeValidRemoteUrl(embeddedDefaultRemoteUrl);
+        if (!string.IsNullOrEmpty(validEmbedded))
+        {
+            return validEmbedded;
+        }
+
+        string validActive = NormalizeValidRemoteUrl(activeServerBase);
+        if (!string.IsNullOrEmpty(validActive))
+        {
+            return validActive;
+        }
+
+        return NormalizeValidRemoteUrl(customServerUrl);
+    }
+
+    public static string? ResolveEffectiveRemoteReportUrl(
+        HubPresetConfig? preset = null,
+        string? activeServerBase = null,
+        string? customServerUrl = null)
+    {
+        var (_, _, diskConfig, explicitlyDisabled) = TryLocateDiskPreset(explicitPath: null, appDataBaseDirOverride: null);
+        bool hasExternal = explicitlyDisabled || diskConfig.HasPresetRemote;
+        string? externalUrl = diskConfig.HasPresetRemote
+            ? diskConfig.PresetRemoteUrl
+            : (preset?.HasPresetRemote == true ? preset.PresetRemoteUrl : null);
+        if (!hasExternal && preset?.HasPresetRemote == true)
+        {
+            hasExternal = true;
+        }
+
+        string resolved = ResolveEffectiveRemoteReportUrlCore(
+            hasExternalPresetFile: hasExternal,
+            externalPresetEnabled: !explicitlyDisabled,
+            externalPresetUrl: externalUrl,
+            embeddedDefaultRemoteUrl: ReadEmbeddedDefaultRemoteUrl(),
+            activeServerBase: activeServerBase,
+            customServerUrl: customServerUrl);
+        return string.IsNullOrEmpty(resolved) ? null : resolved;
+    }
+
+    private static string NormalizeValidRemoteUrl(string? rawUrl)
+    {
+        string normalized = LauncherConfigService.NormalizeServerUrl(rawUrl);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return string.Empty;
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out Uri? uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            IsLoopbackOrAnyHost(uri.Host))
+        {
+            return string.Empty;
+        }
+        return normalized;
     }
 
     /// <summary>
@@ -116,12 +279,9 @@ public static class HubPresetLoader
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }) + "\n";
     }
 
-    /// <summary>
-    /// 解析当前有效 hub-presets.json 的磁盘源路径与原始内容（不含回环地址）。
-    /// </summary>
-    public static (string? SourcePath, string? RawJson, HubPresetConfig Config) TryLocateEffectivePreset(
-        string? explicitPath = null,
-        string? appDataBaseDirOverride = null)
+    private static (string? SourcePath, string? RawJson, HubPresetConfig Config, bool ExplicitlyDisabled) TryLocateDiskPreset(
+        string? explicitPath,
+        string? appDataBaseDirOverride)
     {
         foreach (string candidate in EnumerateCandidatePaths(explicitPath, appDataBaseDirOverride))
         {
@@ -130,10 +290,14 @@ public static class HubPresetLoader
             try
             {
                 string json = File.ReadAllText(candidate, Encoding.UTF8);
+                if (IsPresetExplicitlyDisabled(json))
+                {
+                    return (Path.GetFullPath(candidate), json, HubPresetConfig.Empty, true);
+                }
                 HubPresetConfig parsed = Parse(json);
                 if (parsed.HasPresetRemote)
                 {
-                    return (Path.GetFullPath(candidate), json, parsed);
+                    return (Path.GetFullPath(candidate), json, parsed, false);
                 }
             }
             catch
@@ -141,6 +305,44 @@ public static class HubPresetLoader
                 // 跳过损坏文件继续回退下一候选位置
             }
         }
+        return (null, null, HubPresetConfig.Empty, false);
+    }
+
+    /// <summary>
+    /// 解析当前有效预设（外置 hub-presets.json 优先，显式 enabled == false 尊重禁用；
+    /// 运行态外置缺失时自动回退程序集构建期注入的 BazaarDefaultRemoteUrl，不含回环地址）。
+    /// </summary>
+    public static (string? SourcePath, string? RawJson, HubPresetConfig Config) TryLocateEffectivePreset(
+        string? explicitPath = null,
+        string? appDataBaseDirOverride = null)
+    {
+        var (sourcePath, rawJson, parsed, explicitlyDisabled) = TryLocateDiskPreset(explicitPath, appDataBaseDirOverride);
+        if (explicitlyDisabled)
+        {
+            return (null, null, HubPresetConfig.Empty);
+        }
+        if (parsed.HasPresetRemote)
+        {
+            return (sourcePath, rawJson, parsed);
+        }
+
+        if (string.IsNullOrWhiteSpace(explicitPath) && string.IsNullOrWhiteSpace(appDataBaseDirOverride))
+        {
+            string embedded = ReadEmbeddedDefaultRemoteUrl();
+            if (!string.IsNullOrEmpty(embedded))
+            {
+                string? generated = BuildPresetJson(
+                    embedded,
+                    name: "大盗扎官方云服",
+                    shortName: "云服",
+                    subtitle: "官方云端节点");
+                if (!string.IsNullOrWhiteSpace(generated))
+                {
+                    return (null, generated, Parse(generated));
+                }
+            }
+        }
+
         return (null, null, HubPresetConfig.Empty);
     }
 

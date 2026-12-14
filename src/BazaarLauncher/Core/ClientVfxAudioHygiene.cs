@@ -718,7 +718,7 @@ internal static class ClientVfxAudioHygiene
             ClearLoadingTasks(__instance);
             StopAndDeactivateTieredVfxGroups(__instance, destroyGameObjects: true);
             StopAndClearLoadedParticles(__instance, destroyGameObjects: true);
-            StopAndDeactivateCardVfxRoots(__instance);
+            StopAndDeactivateCardVfxRoots(__instance, destroyGameObjects: true, onlyUpgradeOrTiered: false);
         }
         catch { }
     }
@@ -734,7 +734,7 @@ internal static class ClientVfxAudioHygiene
             ClearLoadingTasks(__instance);
             StopAndDeactivateTieredVfxGroups(__instance, destroyGameObjects: false);
             StopAndClearLoadedParticles(__instance, destroyGameObjects: false);
-            StopAndDeactivateCardVfxRoots(__instance);
+            StopAndDeactivateCardVfxRoots(__instance, destroyGameObjects: false, onlyUpgradeOrTiered: false);
         }
         catch { }
     }
@@ -746,6 +746,7 @@ internal static class ClientVfxAudioHygiene
         {
             EnsureMetadataBound();
             StopAndDeactivateTieredVfxGroups(__instance, destroyGameObjects: false);
+            StopAndDeactivateCardVfxRoots(__instance, destroyGameObjects: false, onlyUpgradeOrTiered: true);
         }
         catch { }
     }
@@ -1716,7 +1717,15 @@ internal static class ClientVfxAudioHygiene
         catch { }
     }
 
-    private static void StopAndDeactivateCardVfxRoots(object cardVfx)
+    /// <summary>
+    /// Layer 3 安全清扫卡牌 <c>VFXRoot</c> / <c>AlternateVFXRoot</c> 下的动态实例化特效直接子节点（#3174/#3176 根因修复）：
+    /// 严禁对 <c>VFXRoot (Asset/FX)</c> 递归 <c>GetComponentsInChildren&lt;ParticleSystem&gt;</c> 并对子孙节点调 <c>SetActive(false)</c>，
+    /// 否则会永久关死原版预制体内建的冷却走条（<c>Timer/*Cooldown*</c>）、加速/减速/冰冻及技能粒子树。
+    /// </summary>
+    private static void StopAndDeactivateCardVfxRoots(
+        object cardVfx,
+        bool destroyGameObjects,
+        bool onlyUpgradeOrTiered = false)
     {
         if (cardVfx == null) return;
         void CleanRoot(Transform root)
@@ -1724,17 +1733,48 @@ internal static class ClientVfxAudioHygiene
             if (root == null) return;
             try
             {
-                var children = root.GetComponentsInChildren<ParticleSystem>(includeInactive: true);
-                if (children == null) return;
-                for (int i = 0; i < children.Length; i++)
+                int childCount = root.childCount;
+                if (childCount <= 0) return;
+                // 倒序遍历直接子节点，避免 PoolObject() 重设父节点导致索引前移漏扫
+                for (int i = childCount - 1; i >= 0; i--)
                 {
-                    var ps = children[i];
-                    if (ps == null) continue;
-                    try { ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
-                    try { ps.Clear(true); } catch { }
-                    if (ps.gameObject != null && !ReferenceEquals(ps.gameObject, root.gameObject) && ps.gameObject.activeSelf)
+                    if (i >= root.childCount) continue;
+                    Transform child = root.GetChild(i);
+                    if (child == null) continue;
+                    GameObject childGo = child.gameObject;
+                    if (childGo == null || ReferenceEquals(childGo, root.gameObject)) continue;
+
+                    Poolable poolable = null;
+                    bool hasPoolable = false;
+                    try
                     {
-                        try { ps.gameObject.SetActive(false); } catch { }
+                        hasPoolable = childGo.TryGetComponent<Poolable>(out poolable) && poolable != null;
+                    }
+                    catch { }
+
+                    if (!ClientLifecycleDecisionMath.IsDynamicCardVfxRootDirectChild(
+                        child.name,
+                        hasPoolable,
+                        onlyUpgradeOrTiered))
+                    {
+                        continue;
+                    }
+
+                    // 1. 仅停播并清空该动态特效子树下的粒子与拖尾（绝不对任何子孙 ParticleSystem 节点调 SetActive(false)）
+                    StopAndClearAllVisualEffectsUnder(childGo, disableLineRenderers: false);
+
+                    // 2. 仅对该动态直接子根节点关活（销毁态 Destroy；Cleanup 回池态对未入池 Poolable 顺带安全归池）
+                    if (childGo.activeSelf)
+                    {
+                        try { childGo.SetActive(false); } catch { }
+                    }
+                    if (destroyGameObjects)
+                    {
+                        try { UnityEngine.Object.Destroy(childGo); } catch { }
+                    }
+                    else if (!onlyUpgradeOrTiered && hasPoolable && poolable != null && !poolable.InPool)
+                    {
+                        try { childGo.PoolObject(); } catch { }
                     }
                 }
             }
@@ -1858,7 +1898,7 @@ internal static class ClientVfxAudioHygiene
                         ClearLoadingTasks(comp);
                         StopAndDeactivateTieredVfxGroups(comp, destroyGameObjects: true);
                         StopAndClearLoadedParticles(comp, destroyGameObjects: true);
-                        StopAndDeactivateCardVfxRoots(comp);
+                        StopAndDeactivateCardVfxRoots(comp, destroyGameObjects: true, onlyUpgradeOrTiered: false);
                     }
                 }
             }

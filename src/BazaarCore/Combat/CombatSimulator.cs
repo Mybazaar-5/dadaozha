@@ -2538,6 +2538,8 @@ public static class CombatSimulator
                             TargetPlayerId = owner.PlayerId,
                             SourceCardInstanceId = card.InstanceId,
                             TargetCardInstanceId = card.InstanceId,
+                            AbilityId = string.Empty,
+                            ActionType = "TActionCardModifyAttribute",
                             Detail = syncAttr,
                             Value = newVal
                         });
@@ -4265,22 +4267,27 @@ public static class CombatSimulator
                     }
                     if (pe.AllItemsChargeMsPerTick > 0)
                     {
+                        bool isHextechCharge = !string.IsNullOrEmpty(pe.SourceMutatorId)
+                            && pe.SourceMutatorId.StartsWith("sys_hextech_charge", StringComparison.OrdinalIgnoreCase);
                         if (pe.TargetSide != 2)
                         {
+                            // #3188：己方技能区存在对应周期充能海克斯虚拟技能卡（如 hex_p_hyper_accel）时优先绑定其为施法源，否则安全传 null 由 CombatSimConverter 硬守卫兜底
+                            var p1ChargeSrc = isHextechCharge ? FindOwnPeriodicHextechSkillCard(p1, forFreeze: false) : null;
                             for (int ci = 0; ci < p1.Hand.Cards.Count; ci++)
                             {
                                 var hc = p1.Hand.Cards[ci];
                                 if (!hc.IsDestroyed && !hc.IsDisabled && hc.HasActiveCooldown)
-                                    p1BaseCtx.OnChargeApplied?.Invoke(hc, pe.AllItemsChargeMsPerTick, null);
+                                    p1BaseCtx.OnChargeApplied?.Invoke(hc, pe.AllItemsChargeMsPerTick, p1ChargeSrc);
                             }
                         }
                         if (pe.TargetSide != 1)
                         {
+                            var p2ChargeSrc = isHextechCharge ? FindOwnPeriodicHextechSkillCard(p2, forFreeze: false) : null;
                             for (int ci = 0; ci < p2.Hand.Cards.Count; ci++)
                             {
                                 var hc = p2.Hand.Cards[ci];
                                 if (!hc.IsDestroyed && !hc.IsDisabled && hc.HasActiveCooldown)
-                                    p2BaseCtx.OnChargeApplied?.Invoke(hc, pe.AllItemsChargeMsPerTick, null);
+                                    p2BaseCtx.OnChargeApplied?.Invoke(hc, pe.AllItemsChargeMsPerTick, p2ChargeSrc);
                             }
                         }
                     }
@@ -4686,6 +4693,32 @@ public static class CombatSimulator
             }
         }
 
+        CardInstance? FindOwnPeriodicHextechSkillCard(PlayerState side, bool forFreeze)
+        {
+            for (int i = 0; i < side.Skills.Count; i++)
+            {
+                var sk = side.Skills[i];
+                if (sk == null || sk.IsDestroyed || sk.IsDisabled)
+                    continue;
+                if (!HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(sk.Template?.Id, out string hexId))
+                    continue;
+                var meta = HextechAugmentCatalog.TryGet(hexId);
+                if (meta == null)
+                    continue;
+                if (forFreeze)
+                {
+                    if (meta.PeriodicFreezeIntervalMs > 0 && meta.PeriodicFreezeDurationMs > 0)
+                        return sk;
+                }
+                else
+                {
+                    if (meta.PeriodicAllItemsChargeMs > 0 && meta.PeriodicChargeIntervalMs > 0)
+                        return sk;
+                }
+            }
+            return null;
+        }
+
         void ApplyPeriodicEnvironmentalFreeze(PlayerState side)
         {
             if (side.Hand.Cards.Count == 0) return;
@@ -4698,7 +4731,8 @@ public static class CombatSimulator
             }
             if (eligible.Count == 0) return;
             var picked = eligible[rng.Next(eligible.Count)];
-            ApplyCardStatusDuration(side, picked, mod.PeriodicFreezeDurationMs, null, "PercentFreezeReduction", checkRadiantAndFlying: true, CombatEventType.FreezeApplied, "TTriggerOnCardPerformedFreeze", "Freeze", static c => c.FreezeMs, static (c, v) => c.FreezeMs = v);
+            var freezeSrc = FindOwnPeriodicHextechSkillCard(side, forFreeze: true);
+            ApplyCardStatusDuration(side, picked, mod.PeriodicFreezeDurationMs, freezeSrc, "PercentFreezeReduction", checkRadiantAndFlying: true, CombatEventType.FreezeApplied, "TTriggerOnCardPerformedFreeze", "Freeze", static c => c.FreezeMs, static (c, v) => c.FreezeMs = v);
         }
 
         void TickEnraged(PlayerState p)

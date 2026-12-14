@@ -10,6 +10,7 @@ using BazaarGameClient.Domain.Models.Cards;
 using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
+using BazaarGameShared.Infra.Messages.GameSimEvents;
 using HarmonyLib;
 using TheBazaar;
 using TheBazaar.AppFramework;
@@ -17,6 +18,7 @@ using TheBazaar.Assets.Scripts.Core.Data.Tooltip;
 using TheBazaar.Extensions;
 using TheBazaar.Game.Cards;
 using TheBazaar.Localization;
+using TheBazaar.Managers;
 using TheBazaar.Tooltips;
 using TheBazaar.UI.Tooltips;
 using TheBazaar.Utilities;
@@ -208,6 +210,12 @@ public static partial class VanillaRuntimeHotpathPatches
     private static readonly HashSet<CardController> s_tooltipUnblockedWaiters = new();
     private static readonly List<CardController> s_tooltipUnblockedDispatchBuf = new(16);
 
+    // ── 6. 多附魔侧带即时主线程视图与 Tooltip 刷新委托 ───────────────────────────
+    private static AccessTools.FieldRef<TooltipParentComponent, CardTooltipController> s_tpPrimaryTooltipField;
+    private static AccessTools.FieldRef<TooltipParentComponent, CardTooltipController> s_tpSecondaryTooltipField;
+    private static Action<CardTooltipController, CardTooltipData> s_tooltipApplyPreviewDelegate;
+    private static Action<CardController> s_cardRefreshFullTooltipDelegate;
+
     private static void InstallCombatAndUiPatches()
     {
         // 1. 战斗 50ms Tick：visibleCardGems 单一真相源 Transpiler（Preloader 未生效时兜底）+ Cooldown 局部 Tooltip 更新
@@ -362,6 +370,24 @@ public static partial class VanillaRuntimeHotpathPatches
 
         // 11. CardController.OnPointerEnter / SubscriptionMonitor 悬停泄漏根治
         InstallCardHoverSubscriptionLeakFix();
+
+        // 12. 多附魔侧带实时补拉与活跃 Tooltip 轻量刷新（被动 Postfix，不触碰 layer3_parity_manifest 锁定类）
+        s_tpPrimaryTooltipField = TryBindFieldRef<TooltipParentComponent, CardTooltipController>("_cardTooltipController");
+        s_tpSecondaryTooltipField = TryBindFieldRef<TooltipParentComponent, CardTooltipController>("_secondaryCardTooltipController");
+        s_tooltipApplyPreviewDelegate = TryBindMethodDelegate<Action<CardTooltipController, CardTooltipData>>(
+            typeof(CardTooltipController), "ApplyPreviewTooltip", new[] { typeof(CardTooltipData) });
+        s_cardRefreshFullTooltipDelegate = TryBindMethodDelegate<Action<CardController>>(
+            typeof(CardController), "RefreshFullTooltip", Type.EmptyTypes);
+
+        MethodInfo onCardEnchantedMi = AccessTools.Method(
+            typeof(EnchantManager), "OnCardEnchanted", new[] { typeof(GameSimEventCardEnchanted) });
+        if (onCardEnchantedMi != null)
+        {
+            PatchMethodSafe(
+                onCardEnchantedMi,
+                postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(EnchantManagerOnCardEnchantedPostfix)),
+                label: "UI.EnchantManager.OnCardEnchanted.MultiEnchantSync");
+        }
     }
 
     private static AccessTools.FieldRef<TInstance, Delegate> TryBindEventBackingField<TInstance>(string fieldName)
@@ -388,6 +414,69 @@ public static partial class VanillaRuntimeHotpathPatches
     {
         s_legendKeywordCache.Clear();
         s_tmpHeightCache.Clear();
+    }
+
+    /// <summary>
+    /// #355 漏洞 5 根治：多附魔侧带在主线程落地变更或返主大厅清空后，立即失效 Legend/TMP 高度缓存，
+    /// 并对当前正在展示的主/副 CardTooltipController 与已悬停卡牌执行轻量就地重绘（零 Update 轮询）。
+    /// </summary>
+    public static void RefreshMultiEnchantmentViewsOnMainThread()
+    {
+        InvalidateTooltipCaches();
+
+        try
+        {
+            TooltipParentComponent tp = Data.TooltipParentComponent;
+            if (tp != null && s_tooltipApplyPreviewDelegate != null)
+            {
+                if (s_tpPrimaryTooltipField != null)
+                {
+                    TryRefreshLiveCardTooltipController(s_tpPrimaryTooltipField(tp));
+                }
+                if (s_tpSecondaryTooltipField != null)
+                {
+                    TryRefreshLiveCardTooltipController(s_tpSecondaryTooltipField(tp));
+                }
+            }
+
+            if (s_cardRefreshFullTooltipDelegate != null && s_tooltipUnblockedWaiters.Count > 0)
+            {
+                foreach (CardController ctrl in s_tooltipUnblockedWaiters)
+                {
+                    if (ctrl != null && ctrl.CardData != null && ctrl.IsCursorOverCard)
+                    {
+                        s_cardRefreshFullTooltipDelegate(ctrl);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(RefreshMultiEnchantmentViewsOnMainThread), ex);
+        }
+    }
+
+    private static void TryRefreshLiveCardTooltipController(CardTooltipController ctrl)
+    {
+        if (ctrl == null || s_tooltipApplyPreviewDelegate == null) return;
+        if (ctrl.gameObject == null || !ctrl.gameObject.activeInHierarchy || !ctrl.HasShown) return;
+        if (ctrl.IsLegendTrayOnlyMode) return;
+        if (ctrl.CurrentTooltipData is CardTooltipData td && td.CardInstance != null)
+        {
+            s_tooltipApplyPreviewDelegate(ctrl, td);
+        }
+    }
+
+    private static void EnchantManagerOnCardEnchantedPostfix(GameSimEventCardEnchanted data)
+    {
+        try
+        {
+            global::BazaarLauncher.Core.ModContentSyncClient.Instance.NotifyCardEnchantedObserved(data?.InstanceId);
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(EnchantManagerOnCardEnchantedPostfix), ex);
+        }
     }
 
     private static void OnLocaleChangedClearTooltipCaches()
@@ -1130,13 +1219,27 @@ public static partial class VanillaRuntimeHotpathPatches
         if (global::BazaarLauncher.Core.ModContentSyncClient.HasAnyMultiEnchantments
             && card.InstanceId != null
             && global::BazaarLauncher.Core.ModContentSyncClient.TryGetMultiEnchantment(card.InstanceId.ToString(), out var me)
-            && me?.All != null && me.All.Length > 0)
+            && me != null)
         {
             unchecked
             {
-                int mh = me.All.Length * 31;
-                for (int i = 0; i < me.All.Length; i++)
-                    mh = (mh * 397) ^ (me.All[i]?.GetHashCode() ?? 0);
+                int mh = 17;
+                if (me.All != null && me.All.Length > 0)
+                {
+                    mh = (mh * 31) ^ me.All.Length;
+                    for (int i = 0; i < me.All.Length; i++)
+                        mh = (mh * 397) ^ (me.All[i]?.GetHashCode() ?? 0);
+                }
+                if (!string.IsNullOrEmpty(me.TitlePrefixRich))
+                {
+                    mh = (mh * 397) ^ me.TitlePrefixRich.GetHashCode();
+                }
+                if (me.ExtraLinesZh != null && me.ExtraLinesZh.Length > 0)
+                {
+                    mh = (mh * 31) ^ me.ExtraLinesZh.Length;
+                    for (int i = 0; i < me.ExtraLinesZh.Length; i++)
+                        mh = (mh * 397) ^ (me.ExtraLinesZh[i]?.GetHashCode() ?? 0);
+                }
                 multiEnchantHash = mh;
             }
         }

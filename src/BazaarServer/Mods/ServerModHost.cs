@@ -67,6 +67,7 @@ public sealed class ServerModHost
     private readonly string _dataRoot;
     private readonly string _modsRootDir;
     private volatile Dictionary<string, ModAssetEntry> _hextechIconAssetsBySha256 = new(StringComparer.OrdinalIgnoreCase);
+    private volatile Dictionary<string, ModAssetEntry> _discoveredAssetsBySha256 = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _stateFilePath;
 
     private CardPool? _boundCardPool;
@@ -327,6 +328,21 @@ public sealed class ServerModHost
 
             _discoveredPackages = scanned.ToArray();
             _lastScanIssues = scanIssues.ToArray();
+
+            // 同步索引全部本地已发现 Mod 包资产（含 enabledByDefault=false、仅通过单局 selectedModIds 勾选的视觉皮肤 Mod）
+            var discoveredAssets = new Dictionary<string, ModAssetEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pkg in scanned)
+            {
+                if (pkg.AssetsByLogicalPath == null || pkg.AssetsByLogicalPath.Count == 0)
+                    continue;
+                foreach (var asset in pkg.AssetsByLogicalPath.Values)
+                {
+                    if (asset == null || string.IsNullOrWhiteSpace(asset.Sha256))
+                        continue;
+                    discoveredAssets.TryAdd(asset.Sha256.Trim(), asset);
+                }
+            }
+            _discoveredAssetsBySha256 = discoveredAssets;
 
             // 3. 过滤出启用的 Mod 包交给 ModRegistry 拓扑校验并原子叠加
             var enabledPackages = new List<ModPackage>(scanned.Count);
@@ -1000,12 +1016,18 @@ public sealed class ServerModHost
 
     public bool TryResolveAssetBySha256(string? sha256, out ModAssetEntry? asset)
     {
-        if (!string.IsNullOrWhiteSpace(sha256) && _hextechIconAssetsBySha256.TryGetValue(sha256.Trim(), out asset))
-            return true;
-        if (_registry.TryResolveAssetBySha256(sha256, out asset))
-            return true;
-        if (!string.IsNullOrWhiteSpace(sha256) && _communityStore != null && _communityStore.TryResolveAssetBySha256(sha256, out asset))
-            return true;
+        if (!string.IsNullOrWhiteSpace(sha256))
+        {
+            string cleanSha = sha256.Trim();
+            if (_hextechIconAssetsBySha256.TryGetValue(cleanSha, out asset))
+                return true;
+            if (_registry.TryResolveAssetBySha256(cleanSha, out asset))
+                return true;
+            if (_communityStore != null && _communityStore.TryResolveAssetBySha256(cleanSha, out asset))
+                return true;
+            if (_discoveredAssetsBySha256.TryGetValue(cleanSha, out asset))
+                return true;
+        }
         asset = null;
         return false;
     }

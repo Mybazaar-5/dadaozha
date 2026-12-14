@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -29,6 +30,8 @@ namespace BazaarLauncher.Core;
 /// </summary>
 internal static class PcDiagnosticsBundler
 {
+    internal const string EmbeddedDefaultRemoteMetadataKey = "BazaarDefaultRemoteUrl";
+    private const string PresetFileName = "hub-presets.json";
     private const int MaxBundleUtf8Bytes = 256 * 1024;
     private const int PlainUploadByteThreshold = 240 * 1024;
     private const int MaxBepInExTailReadBytes = 64 * 1024;
@@ -40,6 +43,17 @@ internal static class PcDiagnosticsBundler
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static int _exportInFlight;
     private static int _uploadInFlight;
+
+    internal sealed class DiagnosticUploadResult
+    {
+        public bool Ok;
+        public bool UploadedToCloud;
+        public string IncidentCode = string.Empty;
+        public string DisplayMessage = string.Empty;
+        public string LocalSavedPath = string.Empty;
+        public string BundleText = string.Empty;
+        public int BundleKb;
+    }
 
     internal sealed class MainThreadSnapshot
     {
@@ -99,12 +113,12 @@ internal static class PcDiagnosticsBundler
         };
     }
 
-    /// <summary>在游戏内一键打包脱敏诊断包至 BepInEx/config/bazaar_pc_diag_bundle.txt（全异步，不卡主线程）。</summary>
+    /// <summary>在游戏内一键导出问题日志至本地配置目录（全异步，不卡主线程）。</summary>
     internal static void ExportBundleToDiskAsync(Action<bool, string> onCompletedOnMain)
     {
         if (Interlocked.CompareExchange(ref _exportInFlight, 1, 0) != 0)
         {
-            onCompletedOnMain?.Invoke(false, "正在生成诊断包，请稍候...");
+            onCompletedOnMain?.Invoke(false, "正在导出问题日志，请稍候...");
             return;
         }
 
@@ -122,30 +136,17 @@ internal static class PcDiagnosticsBundler
                 string serverBundle = bundleTask.Result;
                 string bundleText = BuildDesensitizedBundleText(snap, serverBundle, incidentSnapshot);
 
-                string cfgDir = Paths.ConfigPath;
-                if (string.IsNullOrWhiteSpace(cfgDir))
-                {
-                    cfgDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "BepInEx", "config");
-                }
-                Directory.CreateDirectory(cfgDir);
-
-                string outPath = Path.Combine(cfgDir, "bazaar_pc_diag_bundle.txt");
-                string legacyPath = Path.Combine(cfgDir, "bazaar_diag_report.txt");
-                byte[] utf8 = Utf8NoBom.GetBytes(bundleText);
-                File.WriteAllBytes(outPath, utf8);
-                try { File.WriteAllBytes(legacyPath, utf8); } catch { }
-
-                int kb = Math.Max(1, (utf8.Length + 1023) / 1024);
+                string outPath = SaveBundleToConfigDisk(bundleText, out int kb);
                 MainThreadDispatcher.Enqueue(() =>
                 {
                     try { GUIUtility.systemCopyBuffer = bundleText; } catch { }
-                    onCompletedOnMain?.Invoke(true, $"PC 诊断包已脱敏导出 ({kb} KB，已复制剪贴板)：{outPath}");
+                    onCompletedOnMain?.Invoke(true, $"问题日志已保存到本地并复制（{kb} KB）：{outPath}");
                 });
             }
             catch (Exception ex)
             {
                 string err = ex.Message;
-                MainThreadDispatcher.Enqueue(() => onCompletedOnMain?.Invoke(false, "导出诊断包失败：" + err));
+                MainThreadDispatcher.Enqueue(() => onCompletedOnMain?.Invoke(false, "导出问题日志失败：" + err));
             }
             finally
             {
@@ -155,11 +156,34 @@ internal static class PcDiagnosticsBundler
     }
 
     /// <summary>
-    /// 零硬编码探测外置预设云服上报基址（与 BazaarHub hub-presets.json 保持一致）：
-    /// 仅读取外置 hub-presets.json 中 enabled != false 且非回环的 defaultRemote.url；开源无预设时返回空。
+    /// 读取构建期注入在程序集元数据中的默认云端反馈地址（公开源码与 GitHub 编译恒为空串，100% 零泄露；
+    /// 仅私域正式包编译时传入 -p:BazaarDefaultRemoteUrl=...，确保纯单机也能免配置一键直传）。
     /// </summary>
-    internal static string ResolvePresetRemoteReportUrl()
+    internal static string ReadEmbeddedDefaultRemoteUrl(Assembly assembly = null)
     {
+        try
+        {
+            Assembly targetAsm = assembly ?? typeof(PcDiagnosticsBundler).Assembly;
+            foreach (var attr in targetAsm.GetCustomAttributes<AssemblyMetadataAttribute>())
+            {
+                if (string.Equals(attr.Key, EmbeddedDefaultRemoteMetadataKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    string normalized = TryNormalizeValidRemoteUrl(attr.Value);
+                    if (!string.IsNullOrEmpty(normalized))
+                    {
+                        return normalized;
+                    }
+                }
+            }
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    private static bool TryReadExternalPreset(out bool explicitlyDisabled, out string normalizedUrl)
+    {
+        explicitlyDisabled = false;
+        normalizedUrl = string.Empty;
         foreach (string path in EnumeratePresetCandidatePaths())
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) continue;
@@ -174,54 +198,114 @@ internal static class PcDiagnosticsBundler
                 JToken enabledTok = remote.GetValue("enabled", StringComparison.OrdinalIgnoreCase);
                 if (enabledTok != null && enabledTok.Type == JTokenType.Boolean && !enabledTok.Value<bool>())
                 {
-                    return string.Empty;
+                    explicitlyDisabled = true;
+                    return true;
                 }
 
-                string rawUrl = (remote.GetValue("url", StringComparison.OrdinalIgnoreCase)?.Value<string>() ?? string.Empty).Trim().TrimEnd('/');
-                if (string.IsNullOrWhiteSpace(rawUrl)) continue;
-                if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out Uri uri)) continue;
-                if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) continue;
-                if (IsLoopbackOrAnyHost(uri.Host)) continue;
-                return rawUrl;
+                string rawUrl = remote.GetValue("url", StringComparison.OrdinalIgnoreCase)?.Value<string>() ?? string.Empty;
+                string valid = TryNormalizeValidRemoteUrl(rawUrl);
+                if (!string.IsNullOrEmpty(valid))
+                {
+                    normalizedUrl = valid;
+                    return true;
+                }
             }
             catch
             {
-                // 忽略损坏的外置预设文件，优雅降级为本地导出
+                // 忽略损坏的外置预设文件，优雅降级
             }
         }
-        return string.Empty;
+        return false;
+    }
+
+    /// <summary>
+    /// 零硬编码探测默认云端反馈基址：
+    /// ① 外置预设文件（显式 enabled == false 时严格尊重禁用）；
+    /// ② 构建期程序集元数据 AssemblyMetadata("BazaarDefaultRemoteUrl")（非空且非回环）。
+    /// </summary>
+    internal static string ResolvePresetRemoteReportUrl()
+    {
+        if (TryReadExternalPreset(out bool explicitlyDisabled, out string externalUrl))
+        {
+            return explicitlyDisabled ? string.Empty : externalUrl;
+        }
+        return ReadEmbeddedDefaultRemoteUrl();
     }
 
     internal static bool HasPresetRemoteReportTarget() => !string.IsNullOrEmpty(ResolvePresetRemoteReportUrl());
 
     /// <summary>
-    /// 解析生效的远端上报基址（严格对齐安卓 BazaarDiagnostics.resolveRemoteReportBaseUrl，零硬编码私服 IP）：
-    /// 1) 优先锁定外置 hub-presets.json 预设云服（非回环有效 HTTP/HTTPS URL）；
-    /// 2) 若无外置预设，则回退到当前活跃远程服务器基址（仅非回环有效 HTTP/HTTPS URL）；
-    /// 3) 若当前玩家切回本地单机（127.0.0.1），继续尝试 BazaarHub hub-settings.json 中的 CustomServerUrl
-    ///    与 BepInEx/config/bazaar_servers.json 中已保存的非回环远程服务器，避免单机玩家找不到云端上报目标。
+    /// 纯函数优先级解析器（便于全矩阵单元测试，无文件系统/Unity 依赖）：
+    /// ① 外置预设文件（若显式 enabled == false 则尊重禁用，直接返回空串）；
+    /// ② 当前程序集构建期注入的 AssemblyMetadata("BazaarDefaultRemoteUrl")（非空且非回环）；
+    /// ③ 活跃远端服务器 URL / 启动器已保存远端地址 / 本地已保存服务器列表。
     /// </summary>
-    internal static string ResolveEffectiveRemoteReportUrl(string activeServerBase = null)
+    internal static string ResolveEffectiveRemoteReportUrlCore(
+        bool hasExternalPreset,
+        bool externalPresetEnabled,
+        string externalPresetUrl,
+        string embeddedDefaultRemoteUrl,
+        string activeServerBase,
+        string hubSettingsCustomUrl,
+        string savedProfileUrl)
     {
-        string preset = ResolvePresetRemoteReportUrl();
-        if (!string.IsNullOrEmpty(preset))
+        if (hasExternalPreset)
         {
-            return preset;
+            if (!externalPresetEnabled)
+            {
+                return string.Empty;
+            }
+            string normalizedExternal = TryNormalizeValidRemoteUrl(externalPresetUrl);
+            if (!string.IsNullOrEmpty(normalizedExternal))
+            {
+                return normalizedExternal;
+            }
         }
-        string raw = !string.IsNullOrWhiteSpace(activeServerBase)
-            ? activeServerBase
-            : NameAuth.GetServerBaseUrl();
-        string normalizedActive = TryNormalizeValidRemoteUrl(raw);
+
+        string normalizedEmbedded = TryNormalizeValidRemoteUrl(embeddedDefaultRemoteUrl);
+        if (!string.IsNullOrEmpty(normalizedEmbedded))
+        {
+            return normalizedEmbedded;
+        }
+
+        string normalizedActive = TryNormalizeValidRemoteUrl(activeServerBase);
         if (!string.IsNullOrEmpty(normalizedActive))
         {
             return normalizedActive;
         }
-        string hubCustom = ResolveHubSettingsRemoteUrl();
-        if (!string.IsNullOrEmpty(hubCustom))
+
+        string normalizedHubCustom = TryNormalizeValidRemoteUrl(hubSettingsCustomUrl);
+        if (!string.IsNullOrEmpty(normalizedHubCustom))
         {
-            return hubCustom;
+            return normalizedHubCustom;
         }
-        return ResolveSavedRemoteProfileUrl();
+
+        return TryNormalizeValidRemoteUrl(savedProfileUrl);
+    }
+
+    /// <summary>
+    /// 解析生效的云端反馈基址（对齐安卓免配置直传）：
+    /// ① 外置预设文件（若显式 enabled == false 尊重禁用）；
+    /// ② 构建期程序集元数据注入的默认云端地址；
+    /// ③ 当前活跃远端服 / 启动器设置中的远端地址 / 已保存远端服列表。
+    /// </summary>
+    internal static string ResolveEffectiveRemoteReportUrl(string activeServerBase = null)
+    {
+        bool hasExternal = TryReadExternalPreset(out bool explicitlyDisabled, out string externalUrl);
+        string embedded = ReadEmbeddedDefaultRemoteUrl();
+        string rawActive = !string.IsNullOrWhiteSpace(activeServerBase)
+            ? activeServerBase
+            : NameAuth.GetServerBaseUrl();
+        string hubCustom = ResolveHubSettingsRemoteUrl();
+        string savedProfile = ResolveSavedRemoteProfileUrl();
+        return ResolveEffectiveRemoteReportUrlCore(
+            hasExternalPreset: hasExternal,
+            externalPresetEnabled: !explicitlyDisabled,
+            externalPresetUrl: externalUrl,
+            embeddedDefaultRemoteUrl: embedded,
+            activeServerBase: rawActive,
+            hubSettingsCustomUrl: hubCustom,
+            savedProfileUrl: savedProfile);
     }
 
     internal static bool HasEffectiveRemoteReportTarget()
@@ -232,17 +316,9 @@ internal static class PcDiagnosticsBundler
         string target = ResolveEffectiveRemoteReportUrl();
         if (string.IsNullOrEmpty(target))
         {
-            return "纯单机模式（点击云端上报将自动导出本地包；接入远程服或配置 hub-presets.json 后支持直传生成 BUG 短码）";
+            return "当前将自动保存本地问题日志并复制，可直接粘贴反馈";
         }
-        try
-        {
-            if (Uri.TryCreate(target, UriKind.Absolute, out Uri uri))
-            {
-                return $"云端直传就绪（{uri.Host} · 自动脱敏并生成 BUG 短码）";
-            }
-        }
-        catch { }
-        return "云端直传就绪（自动脱敏并生成 BUG 短码）";
+        return "问题反馈已就绪（上传后自动生成反馈单号）";
     }
 
     private static string ResolveHubSettingsRemoteUrl()
@@ -302,32 +378,32 @@ internal static class PcDiagnosticsBundler
         string cfgDir = Paths.ConfigPath;
         if (!string.IsNullOrWhiteSpace(cfgDir))
         {
-            yield return Path.Combine(cfgDir, "hub-presets.json");
+            yield return Path.Combine(cfgDir, PresetFileName);
         }
 
         string pluginsDir = Paths.PluginPath;
         if (!string.IsNullOrWhiteSpace(pluginsDir))
         {
-            yield return Path.Combine(pluginsDir, "hub-presets.json");
+            yield return Path.Combine(pluginsDir, PresetFileName);
         }
 
         string gameRoot = Paths.GameRootPath;
         if (!string.IsNullOrWhiteSpace(gameRoot))
         {
-            yield return Path.Combine(gameRoot, "BepInEx", "config", "hub-presets.json");
-            yield return Path.Combine(gameRoot, "BepInEx", "plugins", "hub-presets.json");
-            yield return Path.Combine(gameRoot, "hub-presets.json");
+            yield return Path.Combine(gameRoot, "BepInEx", "config", PresetFileName);
+            yield return Path.Combine(gameRoot, "BepInEx", "plugins", PresetFileName);
+            yield return Path.Combine(gameRoot, PresetFileName);
             string parentDir = Path.GetDirectoryName(gameRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             if (!string.IsNullOrWhiteSpace(parentDir))
             {
-                yield return Path.Combine(parentDir, "hub-presets.json");
+                yield return Path.Combine(parentDir, PresetFileName);
             }
         }
 
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (!string.IsNullOrWhiteSpace(localAppData))
         {
-            yield return Path.Combine(localAppData, "BazaarHub", "hub-presets.json");
+            yield return Path.Combine(localAppData, "BazaarHub", PresetFileName);
         }
     }
 
@@ -349,16 +425,29 @@ internal static class PcDiagnosticsBundler
     }
 
     /// <summary>
-    /// 仅当玩家显式点击上报时，将脱敏后的 PC 诊断包（≤140 KB）提交至外置预设云服 POST /api/diagnostics/report：
-    ///   - 采集仍走当前活跃 ServerBase 的 GET /api/diagnostics/bundle；
-    ///   - 上报严格发往外置 hub-presets.json 预设云服，不附带任何认证 Token，绝不发往第三方自建服或硬编码 IP；
-    ///   - 无外置预设或断网/不可达时，自动优雅降级为本地落盘并复制到剪贴板。
+    /// 仅当玩家显式点击上报时，将问题日志提交至云端反馈接口 POST /api/diagnostics/report：
+    ///   - 采集仍走当前活跃 ServerBase 的服务端快照；
+    ///   - 无法连接或未配置云端地址时自动降级为本地落盘并复制到剪贴板；
+    ///   - 全部玩家可见文案采用极简玩家人话，零工程黑话。
     /// </summary>
     internal static void UploadBundleReportAsync(Action<bool, string> onCompletedOnMain)
     {
+        UploadBundleReportAsync(result =>
+        {
+            onCompletedOnMain?.Invoke(result != null && result.Ok, result?.DisplayMessage ?? string.Empty);
+        });
+    }
+
+    internal static void UploadBundleReportAsync(Action<DiagnosticUploadResult> onCompletedOnMain)
+    {
         if (Interlocked.CompareExchange(ref _uploadInFlight, 1, 0) != 0)
         {
-            onCompletedOnMain?.Invoke(false, "正在上报诊断包，请稍候...");
+            onCompletedOnMain?.Invoke(new DiagnosticUploadResult
+            {
+                Ok = false,
+                UploadedToCloud = false,
+                DisplayMessage = "正在上传问题日志，请稍候...",
+            });
             return;
         }
 
@@ -382,10 +471,19 @@ internal static class PcDiagnosticsBundler
                 if (string.IsNullOrWhiteSpace(presetRemote))
                 {
                     string savedPath = SaveBundleToConfigDisk(bundleText, out int kb);
+                    var offlineRes = new DiagnosticUploadResult
+                    {
+                        Ok = false,
+                        UploadedToCloud = false,
+                        LocalSavedPath = savedPath,
+                        BundleText = bundleText,
+                        BundleKb = kb,
+                        DisplayMessage = "暂时无法连接反馈服务器，问题日志已自动保存到本地并复制",
+                    };
                     MainThreadDispatcher.Enqueue(() =>
                     {
                         try { GUIUtility.systemCopyBuffer = bundleText; } catch { }
-                        onCompletedOnMain?.Invoke(true, $"当前为纯单机模式（未配置远程服或 hub-presets.json），已自动导出本地诊断包 ({kb} KB，已复制剪贴板)：{savedPath}");
+                        onCompletedOnMain?.Invoke(offlineRes);
                     });
                     return;
                 }
@@ -430,12 +528,20 @@ internal static class PcDiagnosticsBundler
                 string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode)
                 {
-                    string reason = $"HTTP {(int)resp.StatusCode}";
                     string savedPath = SaveBundleToConfigDisk(bundleText, out int kb);
+                    var failRes = new DiagnosticUploadResult
+                    {
+                        Ok = false,
+                        UploadedToCloud = false,
+                        LocalSavedPath = savedPath,
+                        BundleText = bundleText,
+                        BundleKb = kb,
+                        DisplayMessage = $"暂时无法连接反馈服务器（HTTP {(int)resp.StatusCode}），问题日志已自动保存到本地并复制",
+                    };
                     MainThreadDispatcher.Enqueue(() =>
                     {
                         try { GUIUtility.systemCopyBuffer = bundleText; } catch { }
-                        onCompletedOnMain?.Invoke(false, $"云服上报失败 ({reason})，已降级本地保存 ({kb} KB，已复制剪贴板)：{savedPath}");
+                        onCompletedOnMain?.Invoke(failRes);
                     });
                     return;
                 }
@@ -450,39 +556,60 @@ internal static class PcDiagnosticsBundler
                 }
                 catch { }
 
-                string displayCode = !string.IsNullOrWhiteSpace(incidentCode) ? incidentCode : reportId;
+                string displayCode = !string.IsNullOrWhiteSpace(incidentCode) ? incidentCode.Trim() : reportId.Trim();
+                int bundleKb = Math.Max(1, (Utf8NoBom.GetByteCount(bundleText) + 1023) / 1024);
                 string okMsg = string.IsNullOrWhiteSpace(displayCode)
-                    ? "PC 脱敏诊断包已成功上报至预设云服"
-                    : $"PC 脱敏诊断包已上报预设云服 (报障短码: {displayCode}，已复制剪贴板)";
+                    ? "上传成功，问题日志已提交"
+                    : $"上传成功 · 反馈单号：{displayCode}（已复制）";
+                var okRes = new DiagnosticUploadResult
+                {
+                    Ok = true,
+                    UploadedToCloud = true,
+                    IncidentCode = displayCode,
+                    DisplayMessage = okMsg,
+                    BundleText = bundleText,
+                    BundleKb = bundleKb,
+                };
                 MainThreadDispatcher.Enqueue(() =>
                 {
                     if (!string.IsNullOrWhiteSpace(displayCode))
                     {
                         try { GUIUtility.systemCopyBuffer = displayCode; } catch { }
                     }
-                    onCompletedOnMain?.Invoke(true, okMsg);
+                    onCompletedOnMain?.Invoke(okRes);
                 });
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                string err = ex.Message;
-                string fallbackSuffix = string.Empty;
+                string savedPath = string.Empty;
+                int kb = 0;
                 if (!string.IsNullOrEmpty(bundleText))
                 {
                     try
                     {
-                        string savedPath = SaveBundleToConfigDisk(bundleText, out int kb);
-                        fallbackSuffix = $"；已降级本地保存 ({kb} KB，已复制剪贴板)：{savedPath}";
+                        savedPath = SaveBundleToConfigDisk(bundleText, out kb);
                     }
                     catch { }
                 }
+                string errMsg = !string.IsNullOrEmpty(bundleText)
+                    ? "暂时无法连接反馈服务器，问题日志已自动保存到本地并复制"
+                    : "暂时无法连接反馈服务器，请稍后重试";
+                var errRes = new DiagnosticUploadResult
+                {
+                    Ok = false,
+                    UploadedToCloud = false,
+                    LocalSavedPath = savedPath,
+                    BundleText = bundleText,
+                    BundleKb = kb,
+                    DisplayMessage = errMsg,
+                };
                 MainThreadDispatcher.Enqueue(() =>
                 {
                     if (!string.IsNullOrEmpty(bundleText))
                     {
                         try { GUIUtility.systemCopyBuffer = bundleText; } catch { }
                     }
-                    onCompletedOnMain?.Invoke(false, "云服上报异常：" + err + fallbackSuffix);
+                    onCompletedOnMain?.Invoke(errRes);
                 });
             }
             finally

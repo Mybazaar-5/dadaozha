@@ -7,6 +7,8 @@
     <RootNamespace>BazaarLauncher</RootNamespace>
     <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
     <NoWarn>$(NoWarn);MSB3277</NoWarn>
+    <!-- 可选构建期默认云端反馈地址（Git 源码与公开脱敏编译默认为空串，100% 零泄露；仅私域发版时通过 -p:BazaarDefaultRemoteUrl=... 写入临时 obj 程序集元数据） -->
+    <BazaarDefaultRemoteUrl Condition="'$(BazaarDefaultRemoteUrl)' == ''"></BazaarDefaultRemoteUrl>
 
     <!-- D8-P1-07：BepInExCore 零硬编码探测链（-p:BepInExCore -> 环境变量 -> 本仓/主仓相对 ext 目录） -->
     <BepInExCore Condition="'$(BepInExCore)'=='' And '$(BAZAAR_BEPINEX_CORE)'!=''">$(BAZAAR_BEPINEX_CORE)</BepInExCore>
@@ -58,6 +60,12 @@
 
     <ManagedDir Condition="'$(ManagedDir)'==''">$(MSBuildThisFileDirectory)..\..\ext\Managed</ManagedDir>
   </PropertyGroup>
+  <ItemGroup Condition="'$(BazaarDefaultRemoteUrl)' != ''">
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>BazaarDefaultRemoteUrl</_Parameter1>
+      <_Parameter2>$(BazaarDefaultRemoteUrl)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\BazaarModSdk\BazaarModSdk.csproj" />
   </ItemGroup>

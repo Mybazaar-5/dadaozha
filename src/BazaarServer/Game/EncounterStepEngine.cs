@@ -1308,7 +1308,9 @@ public sealed class EncounterStepEngine
                     StartingTier = entry.Tier.ToString(),
                 };
             }
-            entry.CoreCard = new CardInstance(coreTpl, ShopEngine.ToCoreTier(entry.Tier), entry.Enchantment?.ToString(), entry.InstanceId);
+            var rebuiltCore = new CardInstance(coreTpl, ShopEngine.ToCoreTier(entry.Tier), entry.Enchantment?.ToString(), entry.InstanceId);
+            EnchantmentConvergenceHub.RestoreCoreEnchantmentsFromEntry(rebuiltCore, entry);
+            entry.BindAlignedCoreCard(rebuiltCore);
         }
 
         var ci = entry.CoreCard;
@@ -1716,50 +1718,32 @@ public sealed class EncounterStepEngine
                     result.ChangeLogs.Add($"Upgrade:{entry.InstanceId}->{entry.Tier}");
                     result.ModifiedCardIds.Add(entry.InstanceId);
                 }
-                string curExtraKey = RunState.BuildExtraEnchantmentsKey(core);
-                extraEnchantmentsChanged = !string.Equals(curExtraKey, snap.ExtraEnchantmentsKey, StringComparison.OrdinalIgnoreCase);
-                entry.LastSyncedExtraEnchantmentsKey = curExtraKey;
-                if (!string.Equals(core.Enchantment, snap.Enchantment, StringComparison.OrdinalIgnoreCase))
+                var enchSync = EnchantmentConvergenceHub.SyncEntryFromCore(
+                    _run,
+                    entry,
+                    emitDiffEvents: true,
+                    events: result.Events,
+                    treatEnchantmentChangeAsRevert: false,
+                    baselinePrimaryEnchantment: snap.Enchantment,
+                    baselineExtraEnchantmentsKey: snap.ExtraEnchantmentsKey);
+                enchantmentChanged = enchSync.PrimaryChanged;
+                extraEnchantmentsChanged = enchSync.ExtraEnchantmentsChanged;
+                if (enchantmentChanged)
                 {
-                    if (!string.IsNullOrEmpty(core.Enchantment) &&
-                        Enum.TryParse<EEnchantmentType>(core.Enchantment, true, out var enchEnum))
+                    if (entry.Enchantment.HasValue)
                     {
-                        entry.Enchantment = enchEnum;
-                        enchantmentChanged = true;
-                        result.Events.Add(new GameSimEventCardEnchanted
-                        {
-                            InstanceId = entry.InstanceId,
-                            EnchantmentType = enchEnum,
-                            IsReverted = false,
-                        });
-                        result.ChangeLogs.Add($"Enchant:{entry.InstanceId}->{enchEnum}");
-                        result.ModifiedCardIds.Add(entry.InstanceId);
+                        result.ChangeLogs.Add($"Enchant:{entry.InstanceId}->{entry.Enchantment.Value}");
                     }
-                    else if (string.IsNullOrEmpty(core.Enchantment) && !string.IsNullOrEmpty(snap.Enchantment))
+                    else if (!string.IsNullOrEmpty(snap.Enchantment))
                     {
-                        // D2-P1-09：补齐附魔移除（Disenchant/Revert）同步，发射 IsReverted=true
-                        entry.Enchantment = null;
-                        enchantmentChanged = true;
                         isEnchantmentReverted = true;
-                        result.Events.Add(new GameSimEventCardEnchanted
-                        {
-                            InstanceId = entry.InstanceId,
-                            EnchantmentType = null,
-                            IsReverted = true,
-                        });
                         result.ChangeLogs.Add($"Disenchant:{entry.InstanceId}");
-                        result.ModifiedCardIds.Add(entry.InstanceId);
                     }
+                    result.ModifiedCardIds.Add(entry.InstanceId);
                 }
                 if (extraEnchantmentsChanged)
                 {
                     result.ModifiedCardIds.Add(entry.InstanceId);
-                }
-                if ((enchantmentChanged || extraEnchantmentsChanged) &&
-                    (_run.GetMaxEnchantmentSlots() > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(snap.ExtraEnchantmentsKey)))
-                {
-                    // 多附魔变更（含棱彩军械库/强化地产追加至 2/2）递增视觉版本，通知客户端即时刷新双附魔角标与 Tooltip
-                    _run.VisualBindingsRevision++;
                 }
             }
 
@@ -1902,24 +1886,11 @@ public sealed class EncounterStepEngine
                     _ => ShopEngine.ParseSize(core.Template.Size),
                 };
             }
-            string prevShelfExtra = entry.LastSyncedExtraEnchantmentsKey ?? string.Empty;
-            string curShelfExtra = RunState.BuildExtraEnchantmentsKey(core);
-            entry.LastSyncedExtraEnchantmentsKey = curShelfExtra;
-            if (!string.IsNullOrEmpty(core.Enchantment) &&
-                Enum.TryParse<EEnchantmentType>(core.Enchantment, true, out var ench))
-            {
-                entry.Enchantment = ench;
-            }
-            else if (string.IsNullOrEmpty(core.Enchantment))
-            {
-                // P1-8：货架卡附魔被移除时同步清空 Enchantment，防止残留旧附魔
-                entry.Enchantment = null;
-            }
-            if (!string.Equals(prevShelfExtra, curShelfExtra, StringComparison.OrdinalIgnoreCase) &&
-                (_run.GetMaxEnchantmentSlots() > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(prevShelfExtra)))
-            {
-                _run.VisualBindingsRevision++;
-            }
+            EnchantmentConvergenceHub.SyncEntryFromCore(
+                _run,
+                entry,
+                emitDiffEvents: false,
+                events: null);
             SyncEntryAttributesFromCore(entry, core);
         }
     }
@@ -2074,8 +2045,9 @@ public sealed class EncounterStepEngine
             Section = section,
             Socket = socket,
         };
-        // P1-8：强制通过 BindAlignedCoreCard 对齐 entry.InstanceId 与 core.InstanceId，防止随机 UUID 割裂
+        // P1-8：强制通过 BindAlignedCoreCard 对齐 entry.InstanceId 与 core.InstanceId，并统一登记多附魔侧带状态（消灭纯原版多附魔卡漏增 Revision）
         entry.BindAlignedCoreCard(core);
+        EnchantmentConvergenceHub.RegisterEntryEnchantmentState(_run, entry);
         RunState.PopulateMetaFromTemplate(entry, _pool.Get(core.Template.Id), core.Template);
         SyncEntryAttributesFromCore(entry, core);
 

@@ -364,7 +364,7 @@ public sealed class Wave4Phase12PcTests : IClassFixture<Wave2CLauncherAssemblyFi
         string extSrc = ReadRepoFile("src", "BazaarLauncher", "CustomGameplayUI.ExtendedTabs.cs");
         string embedSrc = ReadRepoFile("src", "BazaarLauncher", "Modules", "NativeMenuEmbedModule.cs");
 
-        // F8 最顶栏常驻一键上报云端 + 导出诊断 + 画面重置 + 回大厅，扁平 4 栏 + 动态锦标赛 Tab + 去除旧性能大页签与百宝箱大卡
+        // F8 最顶栏右侧 5 键与 Android 1:1 对齐：[上报] [大厅] [贴边/回球] [设置] [收起]，扁平 4 栏 + 动态锦标赛 Tab + 去除旧性能大页签与百宝箱大卡
         Assert.Contains("\"模式玩法\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"沙盒发卡\"", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("\"Mod\"", panelsSrc, StringComparison.Ordinal);
@@ -372,12 +372,17 @@ public sealed class Wave4Phase12PcTests : IClassFixture<Wave2CLauncherAssemblyFi
         Assert.Contains("ShouldShowTournamentTab()", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("BtnHeaderUploadDiag", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("UploadDiagnosticReportToServer", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("BtnHeaderExportDiag", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnHeaderReturnLobby", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnModalDockToggle", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnHeaderSettings", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnClose", panelsSrc, StringComparison.Ordinal);
         Assert.Contains("ExportDiagnosticReportToDisk", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("\"上传日志\"", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("\"导出日志\"", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("\"画面重置\"", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("\"回大厅\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"上报\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"大厅\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"贴边\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"设置\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"收起\"", panelsSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("BtnHeaderExportDiag", panelsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BuildMainMenuCosmeticsToolbox", panelsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("_tabPerformanceBtn", panelsSrc, StringComparison.Ordinal);
 

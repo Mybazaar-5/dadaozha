@@ -148,6 +148,10 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     private static PropertyInfo _dataEntitiesProp;
     private static MethodInfo _dataGetStaticMethod;
     private static PropertyInfo _boardManagerIsRecapOpenProp;
+    private static Type _boardManagerType;
+    private static FieldInfo _boardManagerPlayerPortraitField;
+    private static FieldInfo _encounterDataPortraitTexField;
+    private static FieldInfo _encounterDataBgTexField;
 
     private static readonly int BaseMapPropId = Shader.PropertyToID("_BaseMap");
     private static readonly int MainTexPropId = Shader.PropertyToID("_MainTex");
@@ -718,6 +722,10 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                     {
                         TryApplyEncounterVisual(host, ag, ag.Epoch, triggerSyncIfMissing: false);
                     }
+                    else if (ag.LastQuery.Target == CardVisualTarget.HeroPortrait)
+                    {
+                        ScheduleHeroPortraitVisual(host, null);
+                    }
                 }
             }
 
@@ -764,6 +772,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             ReapplyMissingSkillAgentsOnMainThread(_skillControllerType, visited);
             // Bug 8：同步扫描全场景 RewardController（ECardType.EncounterStep 奇遇选项球），确保 active-bindings 异步回包后补刷步骤自定义贴图
             ReapplyMissingRewardAgentsOnMainThread(visited);
+            // #354 断链 3：同步扫描 BoardManager.playerPortrait 与全场景英雄/PvP EncounterController，确保延迟同步或局内切换时立绘即时补刷
+            ReapplyMissingHeroPortraitAgentsOnMainThread(visited);
         }
         catch (Exception ex)
         {
@@ -843,6 +853,102 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             }
             TryApplyRewardVisual(rewardComp, ag, ag.Epoch, triggerSyncIfMissing: false);
         }
+    }
+
+    /// <summary>#354 断链 3：兜底扫描 BoardManager.playerPortrait 及场景中存活的英雄/PvP EncounterController，在延迟同步或热切换后补刷英雄皮肤立绘。</summary>
+    private void ReapplyMissingHeroPortraitAgentsOnMainThread(HashSet<int> visited)
+    {
+        if (_encounterControllerType == null) return;
+
+        // 1. 优先从 BoardManager.playerPortrait 直取玩家头像控制器（兼容 SetupHero 尚未置位 IsHeroPortrait 或对象暂处非激活态）
+        Component playerPortraitEnc = TryGetBoardManagerPlayerPortraitEncounter();
+        if (playerPortraitEnc != null && visited.Add(playerPortraitEnc.GetInstanceID()))
+        {
+            ScheduleHeroPortraitVisual(playerPortraitEnc, null);
+        }
+
+        // 2. 扫描全场景 EncounterController（含非激活对象），覆盖玩家英雄头像与 PvP 对手英雄头像
+        var encObjs = UnityEngine.Object.FindObjectsByType(
+            _encounterControllerType,
+            FindObjectsInactive.Include,
+            FindObjectsSortMode.None);
+        if (encObjs == null) return;
+
+        for (int i = 0; i < encObjs.Length; i++)
+        {
+            if (encObjs[i] is not Component encComp || encComp == null) continue;
+            if (!visited.Add(encComp.GetInstanceID())) continue;
+
+            bool isHero = _encounterIsHeroPortraitProp?.GetValue(encComp) is true;
+            if (isHero)
+            {
+                ScheduleHeroPortraitVisual(encComp, null);
+                continue;
+            }
+
+            object cardObj = _encounterCardDataProp?.GetValue(encComp);
+            if (cardObj == null)
+            {
+                // 无 CardData 的 EncounterController 可能是刚实例化完 SetupEncounterController 尚未 SetupHero 的英雄头像
+                ScheduleHeroPortraitVisual(encComp, null);
+                continue;
+            }
+
+            string cardTypeStr = cardObj.GetType().GetProperty("Type")?.GetValue(cardObj)?.ToString();
+            if (string.Equals(cardTypeStr, "PvpEncounter", StringComparison.OrdinalIgnoreCase))
+            {
+                ScheduleHeroPortraitVisual(encComp, null);
+            }
+        }
+    }
+
+    private static Component TryGetBoardManagerPlayerPortraitEncounter()
+    {
+        try
+        {
+            if (_encounterControllerType == null) return null;
+            if (_boardManagerType == null)
+            {
+                _boardManagerType = GameInspector.FindTypeSafe("BoardManager", "TheBazaar.BoardManager");
+            }
+            if (_boardManagerType == null) return null;
+            if (_boardManagerPlayerPortraitField == null)
+            {
+                _boardManagerPlayerPortraitField = AccessTools.Field(_boardManagerType, "playerPortrait");
+            }
+            if (_boardManagerPlayerPortraitField == null) return null;
+
+            object bm = AccessTools.Property(_boardManagerType, "Instance")?.GetValue(null);
+            if (bm == null)
+            {
+                var bmObjs = UnityEngine.Object.FindObjectsByType(
+                    _boardManagerType,
+                    FindObjectsInactive.Exclude,
+                    FindObjectsSortMode.None);
+                if (bmObjs != null && bmObjs.Length > 0) bm = bmObjs[0];
+            }
+            if (bm == null) return null;
+
+            if (_boardManagerPlayerPortraitField.GetValue(bm) is GameObject ppGo && ppGo != null)
+            {
+                return ppGo.GetComponent(_encounterControllerType);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static bool IsEncounterPlayerHeroPortrait(Component encComp)
+    {
+        if (encComp == null) return false;
+        try
+        {
+            if (_encounterIsHeroPortraitProp?.GetValue(encComp) is true) return true;
+            Component playerPort = TryGetBoardManagerPlayerPortraitEncounter();
+            if (playerPort != null && ReferenceEquals(playerPort, encComp)) return true;
+        }
+        catch { }
+        return false;
     }
 
     // ── 安装 4 大渲染通路 + 回收钩子 ─────────────────────────────────────────
@@ -940,8 +1046,10 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         var boardMgrType = GameInspector.FindTypeSafe("BoardManager", "TheBazaar.BoardManager");
         if (boardMgrType != null)
         {
+            _boardManagerType = boardMgrType;
             // P2-01：BoardManager.IsRecapViewOpen 为官方自动属性，移除无效的 _isRecapViewOpen 私有字段查找以消除 HarmonyX 启动告警
             _boardManagerIsRecapOpenProp = AccessTools.Property(boardMgrType, "IsRecapViewOpen");
+            _boardManagerPlayerPortraitField = AccessTools.Field(boardMgrType, "playerPortrait");
             patcher.TryPatch(
                 boardMgrType,
                 "HideRecapView",
@@ -1151,6 +1259,11 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             var encSoType = GameInspector.FindTypeSafe(
                 "EncounterAssetDataSO",
                 "TheBazaar.Assets.Scripts.ScriptableObjectsScripts.EncounterAssetDataSO");
+            if (encSoType != null)
+            {
+                _encounterDataPortraitTexField = AccessTools.Field(encSoType, "portraitTextureReference");
+                _encounterDataBgTexField = AccessTools.Field(encSoType, "backgroundTextureReference");
+            }
             var setupEncCtrlMethod = encSoType != null
                 ? AccessTools.Method(encCtrl, "SetupEncounterController", new[] { encSoType })
                 : AccessTools.Method(encCtrl, "SetupEncounterController");
@@ -3126,12 +3239,79 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         }
     }
 
+    /// <summary>
+    /// #354 断链 2 根治：原版 SkinAssetDataSO.GenerateEncounterData() 动态创建 EncounterAssetDataSO 时未赋 .name（恒为空串），
+    /// 此处按优先级回退读取 portraitTextureReference.name / backgroundTextureReference.name / _currentAnimatedPortraitInstance.name，
+    /// 还原真实皮肤资产名（如 Skin_VAN_01a_Portrait / Skin_VAN_08a_Portrait）。
+    /// </summary>
+    private static string ResolveLoadedHeroSkinAssetName(Component encComp, object dataObj)
+    {
+        try
+        {
+            string directName = (dataObj as UnityEngine.Object)?.name;
+            if (!string.IsNullOrWhiteSpace(directName))
+            {
+                return directName.Trim();
+            }
+
+            if (dataObj != null)
+            {
+                FieldInfo portraitField = _encounterDataPortraitTexField;
+                if (portraitField == null || !portraitField.DeclaringType.IsInstanceOfType(dataObj))
+                {
+                    portraitField = AccessTools.Field(dataObj.GetType(), "portraitTextureReference");
+                }
+                if (portraitField != null)
+                {
+                    string portraitName = (portraitField.GetValue(dataObj) as UnityEngine.Object)?.name;
+                    if (!string.IsNullOrWhiteSpace(portraitName))
+                    {
+                        return portraitName.Trim();
+                    }
+                }
+
+                FieldInfo bgField = _encounterDataBgTexField;
+                if (bgField == null || !bgField.DeclaringType.IsInstanceOfType(dataObj))
+                {
+                    bgField = AccessTools.Field(dataObj.GetType(), "backgroundTextureReference");
+                }
+                if (bgField != null)
+                {
+                    string bgName = (bgField.GetValue(dataObj) as UnityEngine.Object)?.name;
+                    if (!string.IsNullOrWhiteSpace(bgName))
+                    {
+                        return bgName.Trim();
+                    }
+                }
+            }
+
+            if (encComp != null && _encounterAnimatedPortraitField != null)
+            {
+                string animName = (_encounterAnimatedPortraitField.GetValue(encComp) as UnityEngine.Object)?.name;
+                if (!string.IsNullOrWhiteSpace(animName))
+                {
+                    return animName.Trim();
+                }
+            }
+        }
+        catch { }
+        return string.Empty;
+    }
+
     private static string ResolveHeroNameForEncounterController(Component encComp)
     {
         if (encComp == null) return null;
         try
         {
             object dataObj = _encounterCurrentDataObjProp?.GetValue(encComp);
+            string resolvedSkinAssetName = ResolveLoadedHeroSkinAssetName(encComp, dataObj);
+            if (!string.IsNullOrEmpty(resolvedSkinAssetName))
+            {
+                string matchedBySkinAsset = ClientLifecycleDecisionMath.MatchKnownHeroNameInText(resolvedSkinAssetName);
+                if (!string.IsNullOrEmpty(matchedBySkinAsset))
+                    return matchedBySkinAsset;
+            }
+
             string assetName = (dataObj as UnityEngine.Object)?.name ?? dataObj?.ToString() ?? string.Empty;
             string matchedByAsset = ClientLifecycleDecisionMath.MatchKnownHeroNameInText(assetName);
             if (!string.IsNullOrEmpty(matchedByAsset))
@@ -3142,7 +3322,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             if (!string.IsNullOrEmpty(matchedByGo))
                 return matchedByGo;
 
-            bool isHero = _encounterIsHeroPortraitProp?.GetValue(encComp) is true;
+            bool isHero = IsEncounterPlayerHeroPortrait(encComp);
             var dataType = GameInspector.FindTypeSafe("TheBazaar.Data", "Data");
             if (dataType != null)
             {
@@ -3212,26 +3392,76 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         return false;
     }
 
-    private static bool? TryCheckIfLoadedSkinIsDefault(object dataObj, string heroName)
+    private static bool? TryCheckIfLoadedSkinIsDefault(
+        object dataObj,
+        string heroName,
+        Component encComp = null,
+        bool isPlayerHeroPortrait = false,
+        string resolvedSkinAssetName = null)
     {
-        if (dataObj == null || string.IsNullOrWhiteSpace(heroName)) return null;
+        if (string.IsNullOrWhiteSpace(heroName)) return null;
         try
         {
+            string curAssetName = !string.IsNullOrWhiteSpace(resolvedSkinAssetName)
+                ? resolvedSkinAssetName.Trim()
+                : ResolveLoadedHeroSkinAssetName(encComp, dataObj);
+
             var servicesType = GameInspector.FindTypeSafe("TheBazaar.AppFramework.Services", "Services");
             var cmType = GameInspector.FindTypeSafe("TheBazaar.CollectionManager", "CollectionManager");
             var eHeroType = GameInspector.FindTypeSafe("BazaarGameShared.Domain.Core.Types.EHero", "EHero");
-            if (servicesType == null || cmType == null || eHeroType == null) return null;
-            var getMethod = servicesType.GetMethod("Get", Type.EmptyTypes)?.MakeGenericMethod(cmType);
-            object cm = getMethod?.Invoke(null, null);
-            if (cm == null) return null;
-            object heroEnum = Enum.Parse(eHeroType, heroName, ignoreCase: true);
-            object defaultSkin = AccessTools.Method(cmType, "GetDefaultHeroSkin", new[] { eHeroType })?.Invoke(cm, new[] { heroEnum });
-            if (defaultSkin == null) return null;
-            if (ReferenceEquals(defaultSkin, dataObj)) return true;
-            string defName = (defaultSkin as UnityEngine.Object)?.name;
-            string curName = (dataObj as UnityEngine.Object)?.name;
-            if (!string.IsNullOrEmpty(defName) && !string.IsNullOrEmpty(curName))
-                return string.Equals(defName, curName, StringComparison.OrdinalIgnoreCase);
+            object cm = null;
+            object heroEnum = null;
+            if (servicesType != null && cmType != null && eHeroType != null)
+            {
+                var getMethod = servicesType.GetMethod("Get", Type.EmptyTypes)?.MakeGenericMethod(cmType);
+                cm = getMethod?.Invoke(null, null);
+                if (cm != null)
+                {
+                    heroEnum = Enum.Parse(eHeroType, heroName, ignoreCase: true);
+                    object defaultSkin = AccessTools.Method(cmType, "GetDefaultHeroSkin", new[] { eHeroType })?.Invoke(cm, new[] { heroEnum });
+                    if (defaultSkin != null && dataObj != null)
+                    {
+                        if (ReferenceEquals(defaultSkin, dataObj)) return true;
+                        string defName = (defaultSkin as UnityEngine.Object)?.name;
+                        string directCurName = (dataObj as UnityEngine.Object)?.name;
+                        if (!string.IsNullOrEmpty(defName) && !string.IsNullOrEmpty(directCurName))
+                            return string.Equals(defName, directCurName, StringComparison.OrdinalIgnoreCase);
+                        if (!string.IsNullOrEmpty(defName) && !string.IsNullOrEmpty(curAssetName))
+                        {
+                            if (string.Equals(curAssetName, defName, StringComparison.OrdinalIgnoreCase)
+                                || (curAssetName.StartsWith(defName, StringComparison.OrdinalIgnoreCase)
+                                    && curAssetName.Length > defName.Length
+                                    && (curAssetName[defName.Length] == '_' || curAssetName[defName.Length] == '-' || curAssetName[defName.Length] == '(' || curAssetName[defName.Length] == ' ')))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 当 EncounterAssetDataSO.name 为空时，通过真实回退资产名（portraitTextureReference/backgroundTextureReference/animatedPortrait）精准判别默认皮 vs 非默认皮
+            if (!string.IsNullOrEmpty(curAssetName)
+                && (curAssetName.IndexOf("Skin_", StringComparison.OrdinalIgnoreCase) >= 0
+                    || curAssetName.IndexOf("Default", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return ClientLifecycleDecisionMath.IsDefaultHeroSkinAssetName(curAssetName);
+            }
+
+            // 仅针对本地玩家头像兜底查询 CollectionManager.GetEquippedHeroSkinSaleItem(hero).IsDefault（绝不用于 PvP 对手头像）
+            if (isPlayerHeroPortrait && cm != null && heroEnum != null)
+            {
+                object saleItem = AccessTools.Method(cmType, "GetEquippedHeroSkinSaleItem", new[] { eHeroType })?.Invoke(cm, new[] { heroEnum });
+                if (saleItem != null)
+                {
+                    object isDefVal = AccessTools.Field(saleItem.GetType(), "IsDefault")?.GetValue(saleItem)
+                        ?? AccessTools.Property(saleItem.GetType(), "IsDefault")?.GetValue(saleItem);
+                    if (isDefVal is bool isDef)
+                    {
+                        return isDef;
+                    }
+                }
+            }
         }
         catch { }
         return null;
@@ -3239,7 +3469,16 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
 
     private static void ScheduleHeroPortraitVisual(Component encComp, Task pendingTask)
     {
-        if (encComp == null || Instance == null || !Instance.HasAnyVisualBindings) return;
+        if (encComp == null || Instance == null) return;
+        if (!Instance.HasAnyVisualBindings)
+        {
+            var existingAgent = encComp.GetComponent<CardVisualOverrideAgent>();
+            if (existingAgent != null && existingAgent.HasContext && existingAgent.LastQuery.Target == CardVisualTarget.HeroPortrait)
+            {
+                existingAgent.RestoreOriginalEncounterVisuals(encComp);
+            }
+            return;
+        }
         var agent = GetOrAddAgent(encComp);
         agent.HostController = encComp;
 
@@ -3254,12 +3493,18 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 string customKey = "hero_portrait:" + heroName;
                 var query = new CardVisualQuery(null, customKey, null, 0, null, CardVisualTarget.HeroPortrait);
                 if (!Instance.TryResolveVisual(query, out var binding) || binding == null || string.IsNullOrEmpty(binding.LocalImagePath))
+                {
+                    if (agent.HasContext && agent.LastQuery.Target == CardVisualTarget.HeroPortrait)
+                    {
+                        agent.RestoreOriginalEncounterVisuals(encComp);
+                    }
                     return;
+                }
 
                 if (!string.IsNullOrWhiteSpace(binding.HeroPortraitTargetSkinId))
                 {
                     object dataObj = _encounterCurrentDataObjProp?.GetValue(encComp);
-                    string assetName = (dataObj as UnityEngine.Object)?.name ?? string.Empty;
+                    string assetName = ResolveLoadedHeroSkinAssetName(encComp, dataObj);
                     string loadedSkinId = null;
                     if (dataObj != null)
                     {
@@ -3270,7 +3515,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                         }
                         catch { }
                     }
-                    bool? explicitDefault = TryCheckIfLoadedSkinIsDefault(dataObj, heroName);
+                    bool isPlayerHero = IsEncounterPlayerHeroPortrait(encComp);
+                    bool? explicitDefault = TryCheckIfLoadedSkinIsDefault(dataObj, heroName, encComp, isPlayerHero, assetName);
                     if (!MatchesHeroPortraitTargetSkin(binding.HeroPortraitTargetSkinId, assetName, loadedSkinId, explicitDefault))
                     {
                         agent.RestoreOriginalEncounterVisuals(encComp);
@@ -3306,13 +3552,17 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                             Vector3 sc = sr.transform.localScale;
                             sr.transform.localScale = new Vector3(sc.x * userScale, sc.y * userScale, sc.z);
                         }
+                        Vector3 basePos = agent.GetHeroPortraitBaseLocalPos(sr);
                         if (Mathf.Abs(binding.HeroPortraitOffsetX) > 0.001f || Mathf.Abs(binding.HeroPortraitOffsetY) > 0.001f)
                         {
-                            Vector3 lp = sr.transform.localPosition;
                             sr.transform.localPosition = new Vector3(
-                                lp.x + binding.HeroPortraitOffsetX * 0.01f,
-                                lp.y + binding.HeroPortraitOffsetY * 0.01f,
-                                lp.z);
+                                basePos.x + binding.HeroPortraitOffsetX * 0.01f,
+                                basePos.y + binding.HeroPortraitOffsetY * 0.01f,
+                                basePos.z);
+                        }
+                        else
+                        {
+                            sr.transform.localPosition = basePos;
                         }
 
                         if (!sr.gameObject.activeSelf) sr.gameObject.SetActive(true);
@@ -4154,6 +4404,17 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             _originalPreviewSprite = null;
             _previewImageRef = null;
             ReleaseBoundEntries();
+        }
+
+        public Vector3 GetHeroPortraitBaseLocalPos(SpriteRenderer sr)
+        {
+            if (_hasOrigEncPortrait)
+            {
+                return _origEncSprite == null
+                    ? new Vector3(0f, 0f, _origEncLocalPos.z)
+                    : _origEncLocalPos;
+            }
+            return sr != null ? sr.transform.localPosition : Vector3.zero;
         }
 
         public void EnsureOriginalEncounterPortraitSnapshot(SpriteRenderer sr, GameObject animGo)

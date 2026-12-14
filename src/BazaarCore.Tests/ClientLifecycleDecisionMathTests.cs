@@ -437,4 +437,86 @@ public sealed class ClientLifecycleDecisionMathTests
 
         Assert.Equal(expectedBypass, actual);
     }
+
+    [Theory]
+    // 空名 / 空白名一律 false
+    [InlineData(null, false, false, false)]
+    [InlineData("", false, false, false)]
+    [InlineData("   ", false, false, false)]
+    [InlineData("", true, false, false)]
+    [InlineData(null, true, true, false)]
+    // S/M/L Item 原版 Asset/FX 全部 8 组内建直接子容器（无 Poolable 且非 (Clone)）-> 一律 false
+    [InlineData("Pickup", false, false, false)]
+    [InlineData("pickup", false, true, false)]
+    [InlineData("Land", false, false, false)]
+    [InlineData("Timer", false, false, false)]
+    [InlineData("TIMER", false, true, false)]
+    [InlineData("HighlightVFX", false, false, false)]
+    [InlineData("highlightvfx", false, true, false)]
+    [InlineData("Hints", false, false, false)]
+    [InlineData("Targeted", false, false, false)]
+    [InlineData("Destroy", false, false, false)]
+    [InlineData("Activation", false, false, false)]
+    // 与 Android 100% 同构：无 (Clone) 的原版内建容器即便意外挂有 Poolable 亦硬豁免 -> 一律 false
+    [InlineData("Timer", true, false, false)]
+    [InlineData("Pickup", true, false, false)]
+    [InlineData("HighlightVFX", true, false, false)]
+    // 冷却走条 / 加速 / 减速 / 冰冻内建内部节点（无 Poolable 且非 (Clone)）-> 一律 false
+    [InlineData("SmallCooldown_1", false, false, false)]
+    [InlineData("MediumCooldown_1", false, false, false)]
+    [InlineData("LargeCooldown_1", false, false, false)]
+    [InlineData("FX_Small_CooldownGreen_01", false, false, false)]
+    [InlineData("FX_Medium_CooldownGreen_01", false, false, false)]
+    [InlineData("FX_Large_CooldownGreen_01", false, true, false)]
+    [InlineData("FX_Medium_CooldownReset_01", false, false, false)]
+    [InlineData("FX_Haste_Parent", false, false, false)]
+    [InlineData("FX_Slow_Parent", false, false, false)]
+    [InlineData("FX_Freeze_Parent", false, false, false)]
+    [InlineData("heatedFXGO", false, false, false)]
+    [InlineData("chilledFXGO", false, false, false)]
+    [InlineData("destroyEffect", false, false, false)]
+    // Skill ParentToken VFXRoot(FX) 7 组原生内建节点（无 Poolable 且非 (Clone)）-> 一律 false
+    [InlineData("PickerRay", false, false, false)]
+    [InlineData("Hint", false, false, false)]
+    [InlineData("FX_SkillSellect_01", false, false, false)]
+    [InlineData("FX_SkillMouse_01", false, false, false)]
+    [InlineData("FX_SkillSpawn_01", false, false, false)]
+    [InlineData("SkillOnClickFX", false, false, false)]
+    [InlineData("SkillMouseIdle", false, false, false)]
+    // 非动态（无 Poolable 且非 (Clone)）即使名含 Upgrade/Tier 也绝不误判为动态特效 -> false
+    [InlineData("UpgradeAnchor", false, false, false)]
+    [InlineData("TierFrameRoot", false, true, false)]
+    // 动态实例化 (Clone) / Poolable 特效节点（onlyUpgradeOrTiered == false: Cleanup / OnDestroy / Reset）-> 全部 true
+    [InlineData("FX_Medium_CardUpgrade_01(Clone)", false, false, true)]
+    [InlineData("FX_Medium_CardUpgrade_01(Clone)", true, false, true)]
+    [InlineData("FX_Medium_CardUpgrade_01(clone)", false, false, true)]
+    [InlineData("FX_Fusion(Clone)", false, false, true)]
+    [InlineData("FX_Enchant(Clone)", false, false, true)]
+    [InlineData("FX_Enchant_Fiery_01(Clone)", true, false, true)]
+    [InlineData("FX_CardReveal_Gold(Clone)", false, false, true)]
+    [InlineData("FX_TierUpgrade_Diamond(Clone)", false, false, true)]
+    [InlineData("FX_Impact_01(Clone)", false, false, true)]
+    [InlineData("FX_Custom_Poolable_Vfx", true, false, true)]
+    // 定向清扫（onlyUpgradeOrTiered == true: StopAllVFXAssetsPostfix）：仅放行 Upgrade/Fusion/Enchant/Reveal/Tier 动态节点
+    [InlineData("FX_Medium_CardUpgrade_01(Clone)", false, true, true)]
+    [InlineData("FX_Medium_CardUpgrade_01", true, true, true)]
+    [InlineData("FX_Fusion(Clone)", false, true, true)]
+    [InlineData("FX_Enchant(Clone)", false, true, true)]
+    [InlineData("FX_CardReveal_Gold(Clone)", false, true, true)]
+    [InlineData("FX_Tier_Prismatic(Clone)", true, true, true)]
+    [InlineData("FX_Impact_01(Clone)", false, true, false)]
+    [InlineData("FX_Custom_Poolable_Vfx", true, true, false)]
+    public void DynamicCardVfxRootDirectChild_TruthTable_ProtectsVanillaBuiltinsAndMatchesDynamicClones(
+        string? childName,
+        bool hasPoolableComponent,
+        bool onlyUpgradeOrTiered,
+        bool expected)
+    {
+        bool actual = ClientLifecycleDecisionMath.IsDynamicCardVfxRootDirectChild(
+            childName,
+            hasPoolableComponent,
+            onlyUpgradeOrTiered);
+
+        Assert.Equal(expected, actual);
+    }
 }

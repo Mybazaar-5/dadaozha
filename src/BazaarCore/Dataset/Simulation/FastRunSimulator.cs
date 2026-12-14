@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using BazaarCore.Combat;
 using BazaarCore.Data;
+using BazaarCore.Engine;
 using BazaarCore.Models;
 using BazaarCore.Runtime;
 
@@ -1191,8 +1192,9 @@ public sealed class FastRunSimulator : IFastRunSimulator
                                 var added = ps.Hand.Cards.FirstOrDefault(c => string.Equals(c.Template.Id, lt.Id, StringComparison.OrdinalIgnoreCase) && c.Tier == ltier);
                                 if (added != null && string.IsNullOrEmpty(added.Enchantment) && added.Template.Enchantments?.ContainsKey(lench!) == true)
                                 {
-                                    added.ApplyEnchantment(lench);
-                                    ArchetypeBot.FireSafeOutOfCombatTriggers(ps, "TTriggerOnCardEnchanted", added, repo, rng, index);
+                                    var mut = added.TryApplyEnchantmentUnified(lench, DurationTarget.Permanent, Math.Max(1, ps.MaxEnchantmentSlots), preventOverride: false);
+                                    if (mut.Applied)
+                                        ArchetypeBot.FireSafeOutOfCombatTriggers(ps, "TTriggerOnCardEnchanted", added, repo, rng, index);
                                 }
                             }
                         }

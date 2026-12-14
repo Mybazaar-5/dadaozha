@@ -274,8 +274,9 @@ public sealed class SandboxTinyAndSyncRegressionTests : IClassFixture<SharedGame
     }
 
     /// <summary>
-    /// [S-P1-3] 沙盒 ModifyCardAsync 施加 Tiny 附魔（含覆盖旧普通附魔、幂等重复施加以及后续叠普通附魔），
-    /// 必须写入 PermanentAdd["Tiny"]=1、清零普通附魔槽并经 SyncEntrySizeFromCore 同步刷新 entry.Size。
+    /// [S-P1-3 + Layer 1 Tiny 正交红线] 沙盒 ModifyCardAsync 施加 Tiny 附魔：
+    /// 写入 PermanentAdd["Tiny"]=1、同步刷新 entry.Size，且严格正交保留物品原有普通附魔；
+    /// 同时原版 Small 物品严禁附加 Tiny（返回 Ok=false 并保持原附魔与 IsTiny=false）。
     /// </summary>
     [Fact]
     public async Task S_P1_3_ModifyCardAsync_WithTinyEnchantment_WritesPermanentAddClearsEnchantmentAndSyncsSize()
@@ -283,6 +284,7 @@ public sealed class SandboxTinyAndSyncRegressionTests : IClassFixture<SharedGame
         using var h = CreateHarness("sp13_modify");
         var largeTpl = PickItemTemplate(h.Repo, CardSize.Large);
         var mediumFieryTpl = PickItemTemplate(h.Repo, CardSize.Medium, requiredEnchantment: "Fiery");
+        var smallFieryTpl = PickItemTemplate(h.Repo, CardSize.Small, requiredEnchantment: "Fiery");
 
         // 1. 无附魔 Large 卡 -> ModifyCardAsync(Enchantment="Tiny") -> Size 缩为 Medium，Enchantment=null
         var grantLarge = await h.Sandbox.GrantCardAsync(
@@ -310,7 +312,7 @@ public sealed class SandboxTinyAndSyncRegressionTests : IClassFixture<SharedGame
         Assert.Equal(1.0, largeCore.PermanentAdd.GetValueOrDefault("Tiny", 0.0), 6);
         Assert.True(h.Run.PendingExternalForceStateSync);
 
-        // 2. 已带 Fiery 的 Medium 卡 -> ModifyCardAsync(Enchantment="Tiny") -> 清空旧附魔、写 PermanentAdd["Tiny"]=1、Size=Small
+        // 2. 已带 Fiery 的 Medium 卡 -> ModifyCardAsync(Enchantment="Tiny") -> 正交保留原有 Fiery 附魔、写 PermanentAdd["Tiny"]=1、Size=Small
         var grantMed = await h.Sandbox.GrantCardAsync(
             h.AccountId,
             new SandboxGrantCardRequest(mediumFieryTpl.Id, Section: "Hand", Tier: "Gold", Enchantment: "Fiery", PreferredSlot: 5),
@@ -326,29 +328,38 @@ public sealed class SandboxTinyAndSyncRegressionTests : IClassFixture<SharedGame
         Assert.True(modMed.Ok, modMed.MessageZh);
 
         var medEntry = h.Run.Cards[medId];
-        Assert.Null(medEntry.Enchantment);
+        Assert.Equal(EEnchantmentType.Fiery, medEntry.Enchantment);
         Assert.Equal(ECardSize.Small, medEntry.Size);
         Assert.NotNull(medEntry.CoreCard);
         var medCore = medEntry.CoreCard!;
-        Assert.Null(medCore.Enchantment);
+        Assert.Equal("Fiery", medCore.Enchantment);
         Assert.True(medCore.IsTiny);
         Assert.Equal(1.0, medCore.PermanentAdd.GetValueOrDefault("Tiny", 0.0), 6);
 
         var (medDtoSize, medDtoEnch, _) = ReadHandCardDto(modMed, medId);
         Assert.Equal("Small", medDtoSize);
-        Assert.Null(medDtoEnch);
+        Assert.Equal("Fiery", medDtoEnch);
 
-        // 3. 重复施加 Tiny 保持幂等（不叠成 Tiny=2）
+        // 3. 重复施加 Tiny 保持幂等（不叠成 Tiny=2，原 Fiery 仍完好保留）
         var modMedRepeat = await h.Sandbox.ModifyCardAsync(
             h.AccountId,
             new SandboxModifyCardRequest(medId, Enchantment: "Tiny"),
             CancellationToken.None);
         Assert.True(modMedRepeat.Ok, modMedRepeat.MessageZh);
         Assert.Equal(1.0, medCore.PermanentAdd.GetValueOrDefault("Tiny", 0.0), 6);
-        Assert.Null(medEntry.Enchantment);
+        Assert.Equal(EEnchantmentType.Fiery, medEntry.Enchantment);
         Assert.Equal(ECardSize.Small, medEntry.Size);
 
-        // 4. Tiny 存放在 PermanentAdd 后，后续再叠普通附魔 Fiery 仍保留微型缩格尺寸（微型 · 炽焰）
+        // 4. 清除普通附魔仅清 Fiery 而不清 Tiny；随后再叠普通附魔 Fiery 仍保留微型缩格尺寸（微型 · 炽焰）
+        var modMedClear = await h.Sandbox.ModifyCardAsync(
+            h.AccountId,
+            new SandboxModifyCardRequest(medId, Enchantment: "Clear"),
+            CancellationToken.None);
+        Assert.True(modMedClear.Ok, modMedClear.MessageZh);
+        Assert.Null(medEntry.Enchantment);
+        Assert.True(medCore.IsTiny);
+        Assert.Equal(ECardSize.Small, medEntry.Size);
+
         var modMedStackFiery = await h.Sandbox.ModifyCardAsync(
             h.AccountId,
             new SandboxModifyCardRequest(medId, Enchantment: "Fiery"),
@@ -358,6 +369,22 @@ public sealed class SandboxTinyAndSyncRegressionTests : IClassFixture<SharedGame
         Assert.True(medCore.IsTiny);
         Assert.Equal(ECardSize.Small, medEntry.Size);
         Assert.Equal(1, medCore.SlotWidth);
+
+        // 5. 原版 Small 物品严禁附加 Tiny（必须拦截，保持 IsTiny=false 与原有 Fiery 不变）
+        var grantSmall = await h.Sandbox.GrantCardAsync(
+            h.AccountId,
+            new SandboxGrantCardRequest(smallFieryTpl.Id, Section: "Hand", Tier: "Gold", Enchantment: "Fiery", PreferredSlot: 8),
+            CancellationToken.None);
+        string smallId = ExtractHighlightInstanceId(grantSmall);
+        var modSmallTiny = await h.Sandbox.ModifyCardAsync(
+            h.AccountId,
+            new SandboxModifyCardRequest(smallId, Enchantment: "Tiny"),
+            CancellationToken.None);
+        Assert.False(modSmallTiny.Ok);
+        var smallEntry = h.Run.Cards[smallId];
+        Assert.False(smallEntry.CoreCard!.IsTiny);
+        Assert.Equal(0.0, smallEntry.CoreCard.PermanentAdd.GetValueOrDefault("Tiny", 0.0), 6);
+        Assert.Equal(EEnchantmentType.Fiery, smallEntry.Enchantment);
     }
 
     /// <summary>

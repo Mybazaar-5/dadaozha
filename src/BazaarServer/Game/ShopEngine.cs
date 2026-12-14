@@ -2981,9 +2981,19 @@ public sealed class ShopEngine
                         if (excludedIds != null && excludedIds.Contains(srcTplId)) continue;
                         var srcCore = _repo.GetCard(srcTplId);
                         if (srcCore == null) continue;
-                        // P0-03：镜像候选卡透传同一 InstanceId，守护 CoreCard.InstanceId == entry.InstanceId 不变量
+                        // P0-03 + Layer 1B：镜像候选卡改走 CloneNonCombatState 完整保留玩家原卡全部副附魔与永久成长，并透传统一 InstanceId
                         string copyInstId = NewId("itm");
-                        var copyInst = new CardInstance(srcCore, ToCoreTier(src.Tier), src.Enchantment?.ToString(), copyInstId);
+                        CardInstance copyInst;
+                        if (src.CoreCard != null)
+                        {
+                            EnchantmentConvergenceHub.RestoreCoreEnchantmentsFromEntry(src.CoreCard, src);
+                            copyInst = src.CoreCard.CloneNonCombatState(copyInstId);
+                        }
+                        else
+                        {
+                            copyInst = new CardInstance(srcCore, ToCoreTier(src.Tier), src.Enchantment?.ToString(), copyInstId);
+                            EnchantmentConvergenceHub.RestoreCoreEnchantmentsFromEntry(copyInst, src);
+                        }
                         _run.MetadataOverrides?.ApplyToCard(copyInst);
                         int slotWidth = GetShelfSlotWidth(copyInst);
                         if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
@@ -5403,6 +5413,7 @@ public sealed class ShopEngine
             IsFreeCandidate = isFree,
         };
         entry.BindAlignedCoreCard(inst);
+        EnchantmentConvergenceHub.RegisterEntryEnchantmentState(_run, entry);
         RunState.PopulateMetaFromTemplate(entry, tpl, entry.CoreCard.Template);
         ApplyLocalShelfAuraAndSync(entry, entry.CoreCard, isFree);
         return entry;
@@ -5449,26 +5460,18 @@ public sealed class ShopEngine
     private void ApplyOptionalEnchantment(RunState.CardEntry entry, string? enchantmentName)
     {
         if (string.IsNullOrWhiteSpace(enchantmentName)) return;
-        if (!Enum.TryParse<EEnchantmentType>(enchantmentName, true, out var ench)) return;
-
-        if (entry.CoreCard != null)
+        int maxSlots = GetEffectiveMaxEnchantmentSlots(entry.CoreCard);
+        var mut = EnchantmentConvergenceHub.ApplyToEntry(
+            _run,
+            entry,
+            enchantmentName,
+            DurationTarget.Permanent,
+            preventOverride: false,
+            maxSlotsOverride: maxSlots);
+        if (mut.Applied && entry.CoreCard != null)
         {
-            int maxSlots = GetEffectiveMaxEnchantmentSlots(entry.CoreCard);
-            int prevExtras = entry.CoreCard.ExtraEnchantments.Count;
-            entry.CoreCard.ApplyEnchantmentWithSlotLimit(ench.ToString(), DurationTarget.Permanent, preventOverride: false, maxSlots: maxSlots);
-            entry.Enchantment = !string.IsNullOrEmpty(entry.CoreCard.Enchantment) &&
-                Enum.TryParse<EEnchantmentType>(entry.CoreCard.Enchantment, true, out var activeEnch)
-                ? activeEnch
-                : ench;
-            entry.LastSyncedExtraEnchantmentsKey = RunState.BuildExtraEnchantmentsKey(entry.CoreCard);
-            if (entry.CoreCard.ExtraEnchantments.Count > 0 || prevExtras > 0)
-                _run.VisualBindingsRevision++;
             bool isFree = entry.Attributes.TryGetValue(ECardAttributeType.BuyPrice, out int bp) && bp == 0;
             ApplyLocalShelfAuraAndSync(entry, entry.CoreCard, isFree);
-        }
-        else
-        {
-            entry.Enchantment = ench;
         }
     }
 
@@ -5861,6 +5864,7 @@ public sealed class ShopEngine
                 var tpl = _repo.GetCard(RunState.ResolveCoreTemplateId(c));
                 if (tpl == null) continue;
                 ci = new CardInstance(tpl, ToCoreTier(c.Tier), c.Enchantment?.ToString(), c.InstanceId);
+                EnchantmentConvergenceHub.RestoreCoreEnchantmentsFromEntry(ci, c);
             }
             if (c.Section == EInventorySection.Stash)
                 ps.Stash.Cards.Add(ci);
@@ -5888,6 +5892,11 @@ public sealed class ShopEngine
             return true;
 
         bool isUpgradePedestal = string.Equals(behavior?.Type, "TPedestalBehaviorUpgrade", StringComparison.OrdinalIgnoreCase);
+        bool isFixedEnchantPedestal = string.Equals(behavior?.Type, "TPedestalBehaviorEnchant", StringComparison.OrdinalIgnoreCase);
+        bool isRandomEnchantPedestal = string.Equals(behavior?.Type, "TPedestalBehaviorEnchantRandom", StringComparison.OrdinalIgnoreCase);
+        string? fixedPedestalEnch = isFixedEnchantPedestal ? behavior?.Enchantment : null;
+        var randomWeightedEnchs = isRandomEnchantPedestal ? behavior?.GetWeightedEnchantments() : null;
+
         var checkCtx = new RuleExecutionContext(_repo, RuleScope.OutOfCombat, player, player, rng)
         {
             CurrentDay = day,
@@ -5897,6 +5906,57 @@ public sealed class ShopEngine
             SelfCard = coreTpl != null ? new CardInstance(coreTpl) : null,
         };
 
+        bool HasAnyAvailablePedestalEnchantment(CardInstance item)
+        {
+            var tpl = item.Template;
+            bool allowArbitrary = GameDataRepository.IsSyntheticTestTemplate(tpl) || tpl.IsCustomModCard;
+
+            if (isFixedEnchantPedestal && !string.IsNullOrWhiteSpace(fixedPedestalEnch))
+            {
+                if (item.HasEnchantment(fixedPedestalEnch))
+                    return false;
+                if (!allowArbitrary && (tpl.Enchantments == null || !tpl.Enchantments.Keys.Any(k => string.Equals(k, fixedPedestalEnch, StringComparison.OrdinalIgnoreCase))))
+                    return false;
+                return true;
+            }
+
+            if (isRandomEnchantPedestal)
+            {
+                IEnumerable<string> pool;
+                if (randomWeightedEnchs is { Count: > 0 })
+                {
+                    pool = randomWeightedEnchs.Select(w => w.Enchantment);
+                }
+                else if (tpl.Enchantments is { Count: > 0 })
+                {
+                    pool = tpl.Enchantments.Keys;
+                }
+                else if (allowArbitrary)
+                {
+                    pool = EnchantmentNames.All;
+                }
+                else
+                {
+                    return false;
+                }
+
+                foreach (var cand in pool)
+                {
+                    if (string.IsNullOrWhiteSpace(cand) || string.Equals(cand, "Tiny", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!Enum.TryParse<EEnchantmentType>(cand, ignoreCase: true, out var parsed) || parsed == EEnchantmentType.Tiny)
+                        continue;
+                    if (!allowArbitrary && (tpl.Enchantments == null || !tpl.Enchantments.Keys.Any(k => string.Equals(k, cand, StringComparison.OrdinalIgnoreCase))))
+                        continue;
+                    if (!item.HasEnchantment(cand))
+                        return true;
+                }
+                return false;
+            }
+
+            return true;
+        }
+
         bool MatchList(IReadOnlyList<CardInstance> list)
         {
             for (int i = 0; i < list.Count; i++)
@@ -5904,6 +5964,7 @@ public sealed class ShopEngine
                 var item = list[i];
                 if (item == null || item.IsDestroyed) continue;
                 if (isUpgradePedestal && !item.CanUpgrade()) continue;
+                if ((isFixedEnchantPedestal || isRandomEnchantPedestal) && !HasAnyAvailablePedestalEnchantment(item)) continue;
                 if (criteria == null || ValueAndConditionEvaluator.EvaluateCardCondition(criteria, item, player, checkCtx))
                     return true;
             }

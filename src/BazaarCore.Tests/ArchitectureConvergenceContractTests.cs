@@ -355,12 +355,16 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.Contains("resolve_deploy_remote_preset", bumpScriptSrc, StringComparison.Ordinal);
         Assert.Contains("git-tracked payload/hub-presets.json absent", bumpScriptSrc, StringComparison.Ordinal);
 
-        // PC 端 F8 最顶栏常驻日志上报（严禁塞入社交页）+ 纯视觉换肤标注 + 默认皮与短前缀双端统一锚点 + 军师 HUD 防遮挡与 0.5x 慢放共享真值锚点
+        // PC 端 F8 最顶栏常驻 5 键（1:1 对齐 Android：[上报] [大厅] [贴边/回球] [设置] [收起]，严禁塞入社交页）+ 纯视觉换肤标注 + 默认皮与短前缀双端统一锚点 + 军师 HUD 防遮挡与 0.5x 慢放共享真值锚点
         string panelsSrc = StripSingleLineComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.Panels.cs")));
         Assert.Contains("BtnHeaderUploadDiag", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("上传日志", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("BtnHeaderExportDiag", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"上报\"", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnHeaderReturnLobby", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnModalDockToggle", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnHeaderSettings", panelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnDiagResultExportLocal", panelsSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("BtnHeaderExportDiag", panelsSrc, StringComparison.Ordinal);
         string extTabsSrc = StripSingleLineComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.ExtendedTabs.cs")));
         Assert.DoesNotContain("BtnUploadDiag", extTabsSrc, StringComparison.Ordinal);
@@ -765,13 +769,15 @@ public sealed class ArchitectureConvergenceContractTests
     {
         string root = ResolveMainRepoRoot();
 
-        // ① 最顶栏常驻日志上报（PC + Android 均在顶栏直达，严禁落入社交页）
+        // ① 最顶栏常驻 5 键日志上报（PC + Android 1:1 对齐顶栏直达，严禁落入社交页）
         string pcPanelsSrc = StripComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.Panels.cs")));
         string pcExtTabsSrc = StripComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.ExtendedTabs.cs")));
         Assert.Contains("BtnHeaderUploadDiag", pcPanelsSrc, StringComparison.Ordinal);
-        Assert.Contains("上传日志", pcPanelsSrc, StringComparison.Ordinal);
+        Assert.Contains("\"上报\"", pcPanelsSrc, StringComparison.Ordinal);
+        Assert.Contains("BtnHeaderSettings", pcPanelsSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("BtnHeaderExportDiag", pcPanelsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BtnUploadDiag", pcExtTabsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BtnExportDiag", pcExtTabsSrc, StringComparison.Ordinal);
 
@@ -1145,6 +1151,317 @@ public sealed class ArchitectureConvergenceContractTests
                 $"layer3_parity_manifest.json 条目 {prop.Name} 缺少非空 android_na_reason");
         }
         Assert.True(allowlistCount > 0, "layer3_parity_manifest.json 的 pc_only_allowlist 不得为空");
+    }
+
+    // =========================================================================
+    // Layer 4 (v17.1+): Rule I 全仓附魔统一收口防线（静态扫描 + 行为契约双验证）
+    // =========================================================================
+
+    [Fact]
+    public void RuleI_EnchantmentConvergenceHub_StaticAndBehaviorContract()
+    {
+        string root = ResolveMainRepoRoot();
+
+        // ① 核验 Layer 1A/1B 权威附魔收口中枢完好存活
+        string cardInstPath = Path.Combine(root, "src", "BazaarCore", "Runtime", "CardInstance.cs");
+        string hubPath = Path.Combine(root, "src", "BazaarServer", "Game", "EnchantmentConvergenceHub.cs");
+        Assert.True(File.Exists(cardInstPath), "缺少 Layer 1A 附魔内核 src/BazaarCore/Runtime/CardInstance.cs");
+        Assert.True(File.Exists(hubPath), "缺少 Layer 1B 附魔收口中枢 src/BazaarServer/Game/EnchantmentConvergenceHub.cs");
+
+        string cardInstClean = StripComments(File.ReadAllText(cardInstPath));
+        Assert.Contains("TryApplyEnchantmentUnified(", cardInstClean, StringComparison.Ordinal);
+        Assert.Contains("TryMergePermanentEnchantmentsUnified(", cardInstClean, StringComparison.Ordinal);
+        Assert.Contains("TryRemoveEnchantmentUnified(", cardInstClean, StringComparison.Ordinal);
+
+        string hubClean = StripComments(File.ReadAllText(hubPath));
+        Assert.Contains("public static class EnchantmentConvergenceHub", hubClean, StringComparison.Ordinal);
+        Assert.Contains("ApplyToEntry(", hubClean, StringComparison.Ordinal);
+        Assert.Contains("ClearOnEntry(", hubClean, StringComparison.Ordinal);
+        Assert.Contains("MergeOnFusion(", hubClean, StringComparison.Ordinal);
+        Assert.Contains("SyncEntryFromCore(", hubClean, StringComparison.Ordinal);
+        Assert.Contains("RegisterEntryEnchantmentState(", hubClean, StringComparison.Ordinal);
+        Assert.Contains("RestoreCoreEnchantmentsFromEntry(", hubClean, StringComparison.Ordinal);
+        Assert.Contains("InvalidateWireEnchantmentCache(", hubClean, StringComparison.Ordinal);
+
+        // ② 静态红线全量扫描（与 tools/arch_precommit_guard.py / compat_doctor Stage 5 100% 同源）
+        var directAssignRegex = new Regex(@"\.\s*Enchantment\s*(?:\?\?=|=(?![=>]))");
+        var legacyApplyRegex = new Regex(@"\.\s*ApplyEnchantment\s*\(");
+        var rawExtraMutationRegex = new Regex(
+            @"\b(?:Permanent|Day|Hour)?ExtraEnchantments\s*(?:\?\.|\.)\s*(?:Clear|Add|AddRange|Insert|Remove|RemoveAt|RemoveAll)\s*\(");
+
+        var assignExempt = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "EnchantmentConvergenceHub.cs",
+            "CardInstance.cs",
+            "RunSnapshotSerializer.cs",
+            "CombatSimConverter.cs",
+            "RuleModels.cs",
+        };
+        var coreExempt = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CardInstance.cs",
+        };
+
+        var ruleIViolations = new List<string>();
+        string[] scanRoots =
+        [
+            Path.Combine(root, "src", "BazaarCore"),
+            Path.Combine(root, "src", "BazaarServer"),
+            Path.Combine(root, "src", "BazaarDatasetGen"),
+        ];
+
+        foreach (string scanDir in scanRoots)
+        {
+            if (!Directory.Exists(scanDir)) continue;
+            bool checkDirectAssign = !scanDir.EndsWith("BazaarDatasetGen", StringComparison.OrdinalIgnoreCase);
+
+            foreach (string csFile in Directory.EnumerateFiles(scanDir, "*.cs", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(root, csFile).Replace('\\', '/');
+                if (rel.Contains("/bin/", StringComparison.OrdinalIgnoreCase)
+                    || rel.Contains("/obj/", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string fileName = Path.GetFileName(csFile);
+                string clean = StripComments(File.ReadAllText(csFile));
+
+                if (checkDirectAssign && !assignExempt.Contains(fileName) && directAssignRegex.IsMatch(clean))
+                {
+                    ruleIViolations.Add($"[Rule I-a .Enchantment=] {rel}");
+                }
+                if (!coreExempt.Contains(fileName) && legacyApplyRegex.IsMatch(clean))
+                {
+                    ruleIViolations.Add($"[Rule I-b .ApplyEnchantment(] {rel}");
+                }
+                if (!coreExempt.Contains(fileName) && rawExtraMutationRegex.IsMatch(clean))
+                {
+                    ruleIViolations.Add($"[Rule I-c *ExtraEnchantments.*] {rel}");
+                }
+            }
+        }
+
+        Assert.True(
+            ruleIViolations.Count == 0,
+            "Rule I 附魔统一收口防线违规：\n" + string.Join("\n", ruleIViolations));
+
+        // ③ 行为契约验证：CardInstance.TryApplyEnchantmentUnified 与 EnchantmentConvergenceHub 原子收口
+        var repo = SharedGameDataFixture.Shared.Repo;
+        var medTpl = repo.CardsById.Values.First(c =>
+            string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && c.CardSize == CardSize.Medium
+            && c.Enchantments != null
+            && c.Enchantments.ContainsKey("Fiery")
+            && c.Enchantments.ContainsKey("Toxic")
+            && c.Enchantments.ContainsKey("Shielded"));
+        var smallTpl = repo.CardsById.Values.First(c =>
+            string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && c.CardSize == CardSize.Small
+            && c.Enchantments != null
+            && c.Enchantments.ContainsKey("Fiery"));
+
+        // Core 原语：多槽共存 + 最旧淘汰 + Tiny 正交保留原附魔 + 原版 Small 禁写 Tiny
+        var coreMed = new CardInstance(medTpl, CardTier.Gold, null, "rule_i_med");
+        var r1 = coreMed.TryApplyEnchantmentUnified("Fiery", DurationTarget.Permanent, maxSlots: 2);
+        Assert.True(r1.Applied);
+        Assert.Equal("Fiery", r1.EffectivePrimaryEnchantment);
+
+        var r2 = coreMed.TryApplyEnchantmentUnified("Toxic", DurationTarget.Permanent, maxSlots: 2);
+        Assert.True(r2.Applied);
+        Assert.True(r2.ExtraEnchantmentsChanged);
+        Assert.Equal(new[] { "Toxic", "Fiery" }, coreMed.GetAllEnchantments());
+
+        var r3 = coreMed.TryApplyEnchantmentUnified("Shielded", DurationTarget.Permanent, maxSlots: 2);
+        Assert.True(r3.Applied);
+        Assert.Equal(new[] { "Shielded", "Toxic" }, coreMed.GetAllEnchantments());
+
+        var rTinyMed = coreMed.TryApplyEnchantmentUnified("Tiny", DurationTarget.Permanent, maxSlots: 2);
+        Assert.True(rTinyMed.Applied);
+        Assert.True(rTinyMed.TinyApplied);
+        Assert.True(coreMed.IsTiny);
+        Assert.Equal(new[] { "Shielded", "Toxic" }, coreMed.GetAllEnchantments());
+        Assert.Equal(2, coreMed.NonTinyEnchantmentCount);
+
+        var coreSmall = new CardInstance(smallTpl, CardTier.Gold, "Fiery", "rule_i_small");
+        var rTinySmall = coreSmall.TryApplyEnchantmentUnified("Tiny", DurationTarget.Permanent, maxSlots: 2);
+        Assert.False(rTinySmall.Applied);
+        Assert.Equal("tiny_rejected_small_item", rTinySmall.RejectedReason);
+        Assert.False(coreSmall.IsTiny);
+        Assert.Equal("Fiery", coreSmall.Enchantment);
+
+        // Server 收口中枢：ApplyToEntry / Tiny 正交 / ClearOnEntry / InvalidateWireEnchantmentCache
+        var run = CreateMinimalRun(ERunState.Choice);
+        run.CustomRules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.MultiEnchant }.CloneNormalized();
+        var hubCore = new CardInstance(medTpl, CardTier.Gold, null, "rule_i_hub_item");
+        var hubEntry = new RunState.CardEntry
+        {
+            InstanceId = hubCore.InstanceId,
+            TemplateId = Guid.Parse(medTpl.Id),
+            Type = ECardType.Item,
+            Size = ECardSize.Medium,
+            Tier = ETier.Gold,
+            Owner = ECombatantId.Player,
+            Section = EInventorySection.Hand,
+            Socket = EContainerSocketId.Socket_0,
+        };
+        hubEntry.BindAlignedCoreCard(hubCore);
+        run.Cards[hubEntry.InstanceId] = hubEntry;
+
+        var evs = new List<IGameSimEvent>();
+        int rev0 = run.VisualBindingsRevision;
+        var a1 = EnchantmentConvergenceHub.ApplyToEntry(run, hubEntry, "Fiery", events: evs, emitCardEnchantedEvent: true);
+        Assert.True(a1.Applied);
+        Assert.Equal(EEnchantmentType.Fiery, hubEntry.Enchantment);
+        Assert.True(run.VisualBindingsRevision > rev0);
+
+        int rev1 = run.VisualBindingsRevision;
+        var a2 = EnchantmentConvergenceHub.ApplyToEntry(run, hubEntry, "Toxic", events: evs, emitCardEnchantedEvent: true);
+        Assert.True(a2.Applied);
+        Assert.Equal(EEnchantmentType.Toxic, hubEntry.Enchantment);
+        Assert.Equal(new[] { "Fiery" }, hubEntry.CachedExtraEnchantments);
+        Assert.True(run.VisualBindingsRevision > rev1);
+        var lastEnchEv = evs.OfType<GameSimEventCardEnchanted>().Last();
+        Assert.Equal(hubEntry.Enchantment, lastEnchEv.EnchantmentType);
+
+        // 施加 Tiny 保留 Toxic + Fiery，仅缩尺寸
+        var aTiny = EnchantmentConvergenceHub.ApplyToEntry(run, hubEntry, "Tiny");
+        Assert.True(aTiny.Applied);
+        Assert.True(aTiny.TinyApplied);
+        Assert.Equal(EEnchantmentType.Toxic, hubEntry.Enchantment);
+        Assert.Equal(new[] { "Fiery" }, hubEntry.CachedExtraEnchantments);
+        Assert.Equal(ECardSize.Small, hubEntry.Size);
+        Assert.True(hubCore.IsTiny);
+
+        // 清附魔仅清普通主/副附魔，不动 Tiny
+        var clr = EnchantmentConvergenceHub.ClearOnEntry(run, hubEntry, DurationTarget.Permanent, events: evs, emitCardEnchantedEvent: true);
+        Assert.True(clr.Applied);
+        Assert.Null(hubEntry.Enchantment);
+        Assert.Null(hubEntry.CachedExtraEnchantments);
+        Assert.True(hubCore.IsTiny);
+
+        // InvalidateWireEnchantmentCache 清空回放缓存主附魔
+        hubEntry.LastEmittedWireState = new RunState.EmittedWireCardState
+        {
+            Enchantment = EEnchantmentType.Toxic,
+        };
+        EnchantmentConvergenceHub.InvalidateWireEnchantmentCache(hubEntry);
+        Assert.Null(hubEntry.LastEmittedWireState.Enchantment);
+    }
+
+    // =========================================================================
+    // Layer 4 (v17.1+): Rule J 卡牌 VFXRoot 仅清扫动态直接子节点，严禁关活内建 ParticleSystem（#3174/#3176）
+    // =========================================================================
+
+    [Fact]
+    public void RuleJ_CardVfxRootsSanitize_DirectChildOnlyAndNeverDeactivatesChildParticleSystems()
+    {
+        string root = ResolveMainRepoRoot();
+
+        // ① 核验 Layer 3 纯真值表具备 IsDynamicCardVfxRootDirectChild 权威判定入口
+        string mathPath = Path.Combine(root, "src", "BazaarLauncher", "Core", "ClientLifecycleDecisionMath.cs");
+        Assert.True(File.Exists(mathPath), "缺少 Layer 3 纯真值表 src/BazaarLauncher/Core/ClientLifecycleDecisionMath.cs");
+        string mathClean = StripComments(File.ReadAllText(mathPath));
+        Assert.Contains("IsDynamicCardVfxRootDirectChild(", mathClean, StringComparison.Ordinal);
+
+        // ② 核验 ClientVfxAudioHygiene.StopAndDeactivateCardVfxRoots 严格走直接子节点 GetChild( + IsDynamicCardVfxRootDirectChild(，
+        //    彻底禁止对 VFXRoot/AlternateVFXRoot 递归 GetComponentsInChildren<ParticleSystem> 后调 .gameObject.SetActive(false)
+        string hyPath = Path.Combine(root, "src", "BazaarLauncher", "Core", "ClientVfxAudioHygiene.cs");
+        Assert.True(File.Exists(hyPath), "缺少 Layer 3 视听治理中枢 src/BazaarLauncher/Core/ClientVfxAudioHygiene.cs");
+        string hyClean = StripComments(File.ReadAllText(hyPath));
+
+        string stopRootsBody = ExtractNamedMethodBody(hyClean, "StopAndDeactivateCardVfxRoots");
+        Assert.False(string.IsNullOrWhiteSpace(stopRootsBody), "未在 ClientVfxAudioHygiene.cs 找到 StopAndDeactivateCardVfxRoots 定义");
+        Assert.Contains("GetChild(", stopRootsBody, StringComparison.Ordinal);
+        Assert.Contains("IsDynamicCardVfxRootDirectChild(", stopRootsBody, StringComparison.Ordinal);
+
+        var getChildPsRegex = new Regex(
+            @"\bGetComponentsInChildren\s*(?:<\s*(?:UnityEngine\.)?ParticleSystem\s*>|\(\s*typeof\s*\(\s*(?:UnityEngine\.)?ParticleSystem\s*\))");
+        var deactivateFalseRegex = new Regex(
+            @"(?:\.\s*SetActive\s*\(\s*(?:value\s*:\s*)?false\s*\)|\bStopAndDeactivateParticleSystem\s*\()");
+
+        Assert.DoesNotMatch(getChildPsRegex, stopRootsBody);
+        Assert.DoesNotMatch(
+            new Regex(@"\.\s*gameObject\s*\.\s*SetActive\s*\(\s*(?:value\s*:\s*)?false\s*\)"),
+            stopRootsBody);
+
+        // 核验关键生命周期入口均经由统一安全函数收口
+        Assert.Contains("StopAndDeactivateCardVfxRoots(", ExtractNamedMethodBody(hyClean, "CardVfxCleanupSanitizePrefix"), StringComparison.Ordinal);
+        Assert.Contains("StopAndDeactivateCardVfxRoots(", ExtractNamedMethodBody(hyClean, "ItemVfxOnDestroyShadowedBasePostfix"), StringComparison.Ordinal);
+        Assert.Contains("StopAndDeactivateCardVfxRoots(", ExtractNamedMethodBody(hyClean, "CardVfxStopAllAssetsPostfix"), StringComparison.Ordinal);
+        Assert.Contains("StopAndDeactivateCardVfxRoots(", ExtractNamedMethodBody(hyClean, "StopAndDestroyControllerVfxForReset"), StringComparison.Ordinal);
+
+        // ③ 扫描所有 ClientVfxAudioHygiene*.cs：任何 GetComponentsInChildren<ParticleSystem> 所在块内严禁出现 SetActive(false) 或 StopAndDeactivateParticleSystem(
+        string coreDir = Path.Combine(root, "src", "BazaarLauncher", "Core");
+        var ruleJViolations = new List<string>();
+        foreach (string csFile in Directory.EnumerateFiles(coreDir, "ClientVfxAudioHygiene*.cs", SearchOption.TopDirectoryOnly))
+        {
+            string rel = Path.GetRelativePath(root, csFile).Replace('\\', '/');
+            string[] lines = StripComments(File.ReadAllText(csFile)).Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (!getChildPsRegex.IsMatch(lines[i])) continue;
+                int depth = 0;
+                int maxProbe = Math.Min(lines.Length, i + 25);
+                for (int j = i; j < maxProbe; j++)
+                {
+                    if (deactivateFalseRegex.IsMatch(lines[j]))
+                    {
+                        ruleJViolations.Add($"{rel}:{j + 1}");
+                        break;
+                    }
+                    foreach (char ch in lines[j])
+                    {
+                        if (ch == '{') depth++;
+                        else if (ch == '}') depth--;
+                    }
+                    if (depth < 0) break;
+                }
+            }
+        }
+        Assert.True(
+            ruleJViolations.Count == 0,
+            "Rule J 违规：ClientVfxAudioHygiene 禁止对 GetComponentsInChildren<ParticleSystem> 子节点调用 SetActive(false) / StopAndDeactivateParticleSystem（会永久阉割原版冷却走条与加速减速粒子）："
+            + string.Join(", ", ruleJViolations));
+    }
+
+    private static string ExtractNamedMethodBody(string cleanSource, string methodName)
+    {
+        var lines = cleanSource.Split('\n');
+        var declRegex = new Regex($@"\b{Regex.Escape(methodName)}\s*\(");
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (!declRegex.IsMatch(lines[i])) continue;
+            bool foundBrace = false;
+            int j = i;
+            while (j < lines.Length && j <= i + 6 && !foundBrace)
+            {
+                foreach (char ch in lines[j])
+                {
+                    if (ch == '{') { foundBrace = true; break; }
+                    if (ch == ';') break;
+                }
+                if (!foundBrace && lines[j].Contains(';')) break;
+                if (!foundBrace) j++;
+            }
+            if (!foundBrace) continue;
+
+            int depth = 0;
+            bool started = false;
+            var sb = new System.Text.StringBuilder();
+            for (int k = i; k < lines.Length; k++)
+            {
+                sb.AppendLine(lines[k]);
+                foreach (char ch in lines[k])
+                {
+                    if (ch == '{') { depth++; started = true; }
+                    else if (ch == '}') { depth--; }
+                }
+                if (started && depth <= 0)
+                    return sb.ToString();
+            }
+        }
+        return string.Empty;
     }
 
     private static string StripIl2CppFrameNoiseMirror(string rawLine)

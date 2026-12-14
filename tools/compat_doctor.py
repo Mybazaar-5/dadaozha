@@ -2203,11 +2203,13 @@ def run_stage5_architecture_audit(
     checks_passed.extend(zs_passed)
     violations.extend(zs_violations)
 
-    # 3e. v17 五层统一收敛体系防反噬静态硬门禁（Rule A–E，与 arch_precommit_guard.py 100% 同源共用）
+    # 3e. v17.1 五层统一收敛体系防反噬静态硬门禁（Rule A–E/H/I，与 arch_precommit_guard.py 100% 同源共用）
     v17_errs: list[str] = []
     v17_scanned = 0
     v17_targets: list[tuple[pathlib.Path, pathlib.Path, tuple[str, ...]]] = [
+        (repo_root / "src" / "BazaarCore", repo_root, (".cs",)),
         (repo_root / "src" / "BazaarServer", repo_root, (".cs",)),
+        (repo_root / "src" / "BazaarDatasetGen", repo_root, (".cs",)),
         (launcher_dir, repo_root, (".cs",)),
     ]
     if android_repo.is_dir() and (android_repo / "native-hook").is_dir():
@@ -2228,7 +2230,7 @@ def run_stage5_architecture_audit(
                 prefix = "[v17 Rule Android] " if base_root == android_repo else "[v17 Rule] "
                 v17_errs.append(prefix + err)
 
-    # 额外确认关键载体文件本身未被删除（Rule D / Rule E 文件存在性兜底）
+    # 额外确认关键载体文件本身未被删除（Rule D / Rule E / Rule I 文件存在性兜底）
     p_native_opt = launcher_dir / "Modules" / "NativeOptionsDadaozhaSection.cs"
     if not p_native_opt.is_file():
         v17_errs.append("[v17 Rule D] 缺少原生设置页模块 src/BazaarLauncher/Modules/NativeOptionsDadaozhaSection.cs")
@@ -2236,12 +2238,15 @@ def run_stage5_architecture_audit(
         p_an_perf = android_repo / "native-hook" / "bazaar_mobile_perf.hpp"
         if not p_an_perf.is_file():
             v17_errs.append("[v17 Rule E] 缺少 Android 性能/异常堆栈模块 native-hook/bazaar_mobile_perf.hpp")
+    p_ench_hub = repo_root / "src" / "BazaarServer" / "Game" / "EnchantmentConvergenceHub.cs"
+    if not p_ench_hub.is_file():
+        v17_errs.append("[v17 Rule I] 缺少附魔唯一收口中枢 src/BazaarServer/Game/EnchantmentConvergenceHub.cs")
 
     if v17_errs:
         violations.extend(v17_errs)
     else:
         checks_passed.append(
-            f"v17.1 防反噬硬门禁（Rule A–E/H）通过：已扫双仓 {v17_scanned} 份核心源码，0 处裸 new PlayerState / 裸弹体 StopAllCoroutines / 未守卫 FaceUp / 丑 UI 回流 / 丢异常堆栈 / 影子真值副本"
+            f"v17.1 防反噬硬门禁（Rule A–E/H/I）通过：已扫双仓 {v17_scanned} 份核心源码，0 处裸 new PlayerState / 裸弹体 StopAllCoroutines / 未守卫 FaceUp / 丑 UI 回流 / 丢异常堆栈 / 影子真值副本 / 散装附魔裸写"
         )
 
     # 4. Android 原生 Hook 契约 + Mono.Cecil 符号存活核验

@@ -1895,8 +1895,8 @@ public static class CombatSimConverter
                 if (TryResolveCard(cardEntryByCoreId, ev.SourceCardInstanceId, out var srcMeta))
                 {
                     var tpl = ResolveTemplateForCard(repo, srcMeta);
-                    string effectId = ResolveEffectId(ev, tpl);
                     EActionCommandType act = ResolveActionCommandType(ev, tpl);
+                    string effectId = ResolveEffectId(ev, tpl, act, srcMeta.CurrentEnchantment);
                     sim.UpdateStats(srcMeta.Entry.InstanceId, ECardStats.UseCount, 1);
                     passiveUseRecorded.Add((ev.TimeMs, srcMeta.Entry.InstanceId, BuildPassiveUseChainKey(ev)));
 
@@ -1919,7 +1919,16 @@ public static class CombatSimConverter
                         Source = new InstanceId(srcMeta.Entry.InstanceId),
                         TriggerSource = ResolveTriggerSourceId(ev, srcMeta, cardEntryByCoreId),
                         Target = target,
-                        VfxIndex = ResolveVfxIndex(repo, tpl, effectId, srcMeta.CurrentEnchantment, vfxKeyMap, sim.VfxKeys, ev.VfxKeyOverride),
+                        VfxIndex = ResolveVfxIndex(
+                            repo,
+                            tpl,
+                            effectId,
+                            srcMeta.CurrentEnchantment,
+                            vfxKeyMap,
+                            sim.VfxKeys,
+                            ev.VfxKeyOverride,
+                            expectedAction: act,
+                            hasExplicitAbilityId: !string.IsNullOrEmpty(ev.AbilityId)),
                     });
 
                     // 记录本时间点该卡由 CardFired 覆盖的动作，防止主效果重复发射 EffectExecuted
@@ -2251,7 +2260,7 @@ public static class CombatSimConverter
                         });
                         // P0-11：同步发射 PlayerTempoRemove 动作事件（Target 指向消费方玩家），触发 BoardUIController.OnEffectExecuted -> PlayActiveTempoSpendBurst()
                         var costTpl = ResolveTemplateForCard(repo, costSrc);
-                        string costEffectId = ResolveEffectId(ev, costTpl);
+                        string costEffectId = ResolveEffectId(ev, costTpl, EActionCommandType.PlayerTempoRemove, costSrc.CurrentEnchantment);
                         frame.Events.Add(new CombatSimEventEffectExecuted
                         {
                             ExecutionContextId = ResolveExecutionContextId(ev, frameIndex, eventSeq, "ctx_tempo"),
@@ -2260,7 +2269,16 @@ public static class CombatSimConverter
                             Source = new InstanceId(costSrc.Entry.InstanceId),
                             TriggerSource = ResolveTriggerSourceId(ev, costSrc, cardEntryByCoreId),
                             Target = new EffectTargetPlayer { Target = costSrc.Owner },
-                            VfxIndex = ResolveVfxIndex(repo, costTpl, costEffectId, costSrc.CurrentEnchantment, vfxKeyMap, sim.VfxKeys, ev.VfxKeyOverride),
+                            VfxIndex = ResolveVfxIndex(
+                                repo,
+                                costTpl,
+                                costEffectId,
+                                costSrc.CurrentEnchantment,
+                                vfxKeyMap,
+                                sim.VfxKeys,
+                                ev.VfxKeyOverride,
+                                expectedAction: EActionCommandType.PlayerTempoRemove,
+                                hasExplicitAbilityId: !string.IsNullOrEmpty(ev.AbilityId)),
                         });
                         TryRecordPassiveUseCount(sim, ev, costSrc, passiveUseRecorded);
                         int spent = Math.Max(0, (int)Math.Round(ev.Value));
@@ -2448,16 +2466,26 @@ public static class CombatSimConverter
         bool hasTgt = TryResolveCard(cardEntryByCoreId, ev.TargetCardInstanceId, out var tgtMeta);
         if (!hasSrc && !hasTgt) return;
 
-        var effectiveSrc = hasSrc ? srcMeta : tgtMeta;
-        var tpl = ResolveTemplateForCard(repo, effectiveSrc);
-        string effectId = ResolveEffectId(ev, tpl);
-        EActionCommandType act = !string.IsNullOrEmpty(ev.ActionType)
-            ? MapActionTypeString(ev.ActionType, ev.Value, defaultAction)
-            : defaultAction;
-
         // 仅当目标卡可解析时使用 EffectTargetCard（避免客户端对缺失 TargetCard 的 CardAction 抛 NRE）
         if (!hasTgt)
             return;
+
+        EActionCommandType act = defaultAction;
+        if (!string.IsNullOrEmpty(ev.ActionType))
+        {
+            var mapped = MapActionTypeString(ev.ActionType, ev.Value, EActionCommandType.None);
+            // 卡指卡事件仅接受合法卡指卡动作类型，避免外层执行栈（如 PlayerDamage）意外串入污染 ActionType
+            if (mapped != EActionCommandType.None && IsCardTargetedAction(mapped))
+                act = mapped;
+        }
+
+        // #3188 根治（全库 392 张首条 Ability 带专属投射物卡牌）：
+        // 严格区分协议填充用 effectiveSrc（无真实源时原版协议允许用 tgtMeta 兜底 Source）与 VFX/Ability 查表用真实源模板 vfxSrcTpl：
+        // 当 !hasSrc 时严禁读取 tgtMeta 模板的 effectId 与 VfxIndex（仅尊重显式 ev.VfxKeyOverride），防止无源充能/冻结/改属性误射攻击投射物。
+        var effectiveSrc = hasSrc ? srcMeta : tgtMeta;
+        CardTemplate? vfxSrcTpl = hasSrc ? ResolveTemplateForCard(repo, srcMeta) : null;
+        EEnchantmentType? vfxSrcEnch = hasSrc ? srcMeta.CurrentEnchantment : null;
+        string effectId = hasSrc ? ResolveEffectId(ev, vfxSrcTpl, act, vfxSrcEnch) : string.Empty;
 
         IEffectTarget target = new EffectTargetCard { Target = new InstanceId(tgtMeta.Entry.InstanceId) };
         frame.Events.Add(new CombatSimEventEffectExecuted
@@ -2468,7 +2496,16 @@ public static class CombatSimConverter
             Source = new InstanceId(effectiveSrc.Entry.InstanceId),
             TriggerSource = ResolveTriggerSourceId(ev, effectiveSrc, cardEntryByCoreId),
             Target = target,
-            VfxIndex = ResolveVfxIndex(repo, tpl, effectId, effectiveSrc.CurrentEnchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
+            VfxIndex = ResolveVfxIndex(
+                repo,
+                vfxSrcTpl,
+                effectId,
+                vfxSrcEnch,
+                vfxKeyMap,
+                vfxKeys,
+                ev.VfxKeyOverride,
+                expectedAction: act,
+                hasExplicitAbilityId: hasSrc && !string.IsNullOrEmpty(ev.AbilityId)),
         });
         if (hasSrc)
             TryRecordPassiveUseCount(sim, ev, srcMeta, passiveUseRecorded);
@@ -2491,10 +2528,10 @@ public static class CombatSimConverter
         List<string> vfxKeys)
     {
         var tpl = ResolveTemplateForCard(repo, srcMeta);
-        string effectId = ResolveEffectId(ev, tpl);
         EActionCommandType act = !string.IsNullOrEmpty(ev.ActionType)
             ? MapActionTypeString(ev.ActionType, ev.Value, defaultAction)
             : defaultAction;
+        string effectId = ResolveEffectId(ev, tpl, act, srcMeta.CurrentEnchantment);
 
         bool isSkill = ev.IsSkillSource || srcMeta.Entry.Type == ECardType.Skill;
         bool hasExplicitVfx = !string.IsNullOrWhiteSpace(ev.VfxKeyOverride);
@@ -2518,7 +2555,16 @@ public static class CombatSimConverter
             Source = new InstanceId(srcMeta.Entry.InstanceId),
             TriggerSource = ResolveTriggerSourceId(ev, srcMeta, cardEntryByCoreId),
             Target = target,
-            VfxIndex = ResolveVfxIndex(repo, tpl, effectId, srcMeta.CurrentEnchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
+            VfxIndex = ResolveVfxIndex(
+                repo,
+                tpl,
+                effectId,
+                srcMeta.CurrentEnchantment,
+                vfxKeyMap,
+                vfxKeys,
+                ev.VfxKeyOverride,
+                expectedAction: act,
+                hasExplicitAbilityId: !string.IsNullOrEmpty(ev.AbilityId)),
         });
         TryRecordPassiveUseCount(sim, ev, srcMeta, passiveUseRecorded);
     }
@@ -2600,8 +2646,17 @@ public static class CombatSimConverter
                 && rawDelta > 0)
             {
                 var tpl = ResolveTemplateForCard(repo, srcMeta);
-                string effectId = ResolveEffectId(ev, tpl);
-                int? existingVfx = ResolveVfxIndex(repo, tpl, effectId, srcMeta.CurrentEnchantment, vfxKeyMap, vfxKeys);
+                string effectId = ResolveEffectId(ev, tpl, EActionCommandType.PlayerModifyAttribute, srcMeta.CurrentEnchantment);
+                int? existingVfx = ResolveVfxIndex(
+                    repo,
+                    tpl,
+                    effectId,
+                    srcMeta.CurrentEnchantment,
+                    vfxKeyMap,
+                    vfxKeys,
+                    explicitOverrideKey: null,
+                    expectedAction: EActionCommandType.PlayerModifyAttribute,
+                    hasExplicitAbilityId: !string.IsNullOrEmpty(ev.AbilityId));
                 if (!existingVfx.HasValue)
                 {
                     effectiveVfxOverride = OfficialCoinBurstVfxKey;
@@ -3260,21 +3315,34 @@ public static class CombatSimConverter
         // P1-9：同一 (TimeMs, ExecutionContextId, origInstStr) 1:N 变形仅发射 1 条 EffectExecuted，避免重复弹道
         if (!isContinuationOfBatch)
         {
-            var srcMeta = TryResolveCard(cardEntryByCoreId, ev.SourceCardInstanceId, out var sm) ? sm : origMeta;
-            var srcTpl = ResolveTemplateForCard(repo, srcMeta);
-            string effectId = ResolveEffectId(ev, srcTpl);
+            bool hasSrc = TryResolveCard(cardEntryByCoreId, ev.SourceCardInstanceId, out var resolvedSrc);
+            var effectiveSrc = hasSrc ? resolvedSrc : origMeta;
+            // #3188：无真实施法源（!hasSrc）时 origMeta 仅兜底协议 Source 字段，严禁读取原卡模板的 effectId 与攻击投射物 VfxIndex
+            CardTemplate? vfxSrcTpl = hasSrc ? ResolveTemplateForCard(repo, resolvedSrc) : null;
+            EEnchantmentType? vfxSrcEnch = hasSrc ? resolvedSrc.CurrentEnchantment : null;
+            string effectId = hasSrc ? ResolveEffectId(ev, vfxSrcTpl, EActionCommandType.CardTransform, vfxSrcEnch) : string.Empty;
             IEffectTarget target = new EffectTargetCard { Target = origInstId };
             frame.Events.Add(new CombatSimEventEffectExecuted
             {
                 ExecutionContextId = execCtxId,
                 EffectId = effectId,
                 ActionType = EActionCommandType.CardTransform,
-                Source = new InstanceId(srcMeta.Entry.InstanceId),
-                TriggerSource = ResolveTriggerSourceId(ev, srcMeta, cardEntryByCoreId),
+                Source = new InstanceId(effectiveSrc.Entry.InstanceId),
+                TriggerSource = ResolveTriggerSourceId(ev, effectiveSrc, cardEntryByCoreId),
                 Target = target,
-                VfxIndex = ResolveVfxIndex(repo, srcTpl, effectId, srcMeta.CurrentEnchantment, vfxKeyMap, vfxKeys, ev.VfxKeyOverride),
+                VfxIndex = ResolveVfxIndex(
+                    repo,
+                    vfxSrcTpl,
+                    effectId,
+                    vfxSrcEnch,
+                    vfxKeyMap,
+                    vfxKeys,
+                    ev.VfxKeyOverride,
+                    expectedAction: EActionCommandType.CardTransform,
+                    hasExplicitAbilityId: hasSrc && !string.IsNullOrEmpty(ev.AbilityId)),
             });
-            TryRecordPassiveUseCount(sim, ev, srcMeta, passiveUseRecorded);
+            if (hasSrc)
+                TryRecordPassiveUseCount(sim, ev, resolvedSrc, passiveUseRecorded);
         }
 
         if (string.IsNullOrWhiteSpace(newTemplateId))
@@ -4194,10 +4262,83 @@ public static class CombatSimConverter
             ? ECombatantId.Player
             : ECombatantId.Opponent;
 
-    private static string ResolveEffectId(CombatEvent ev, CardTemplate? tpl)
+    /// <summary>
+    /// 校验模板中某条 <see cref="AbilityDefinition"/> 的 <c>Action.Type</c> 是否与当前事件动作 <paramref name="expectedAction"/> 兼容。
+    /// 用于拦截空 <c>AbilityId</c> 回退或外层执行栈跨动作串入时误抓攻击投射物（#3188）。
+    /// </summary>
+    private static bool IsAbilityActionCompatible(AbilityDefinition ab, EActionCommandType expectedAction)
     {
-        if (!string.IsNullOrEmpty(ev.AbilityId)) return ev.AbilityId;
-        return tpl?.Abilities.Keys.FirstOrDefault() ?? string.Empty;
+        if (expectedAction == EActionCommandType.None)
+            return true;
+
+        string? rawActionType = ab.Action?.Type;
+        if (string.IsNullOrWhiteSpace(rawActionType))
+            return false;
+
+        EActionCommandType abAction = MapActionTypeString(rawActionType, 1, EActionCommandType.None);
+        if (abAction == EActionCommandType.None)
+            return false;
+
+        if (abAction == expectedAction)
+            return true;
+
+        // 变形销毁（TActionCardTransformDestroyed）与变形（CardTransform）共享变形事件流
+        if ((abAction is EActionCommandType.CardTransform or EActionCommandType.CardTransformDestroyed)
+            && (expectedAction is EActionCommandType.CardTransform or EActionCommandType.CardTransformDestroyed))
+            return true;
+
+        // 禁用（TActionCardDisable）与摧毁（CardDestroy）共享 CardDestroyed 事件流
+        if ((abAction is EActionCommandType.CardDestroy or EActionCommandType.CardDisable)
+            && (expectedAction is EActionCommandType.CardDestroy or EActionCommandType.CardDisable))
+            return true;
+
+        // 飞行切换（TActionCardFlyingToggle）在正负值间切换 FlyingStart / FlyingStop
+        if ((abAction is EActionCommandType.FlyingStart or EActionCommandType.FlyingStop)
+            && (expectedAction is EActionCommandType.FlyingStart or EActionCommandType.FlyingStop))
+            return true;
+
+        // 最大生命值增减与 PlayerModifyAttribute 兼容
+        if ((abAction is EActionCommandType.PlayerMaxHealthIncrease or EActionCommandType.PlayerMaxHealthDecrease)
+            && expectedAction == EActionCommandType.PlayerModifyAttribute)
+            return true;
+
+        return false;
+    }
+
+    private static string ResolveEffectId(
+        CombatEvent ev,
+        CardTemplate? tpl,
+        EActionCommandType expectedAction = EActionCommandType.None,
+        EEnchantmentType? currentEnchantment = null)
+    {
+        if (!string.IsNullOrEmpty(ev.AbilityId))
+            return ev.AbilityId;
+
+        if (tpl == null || expectedAction == EActionCommandType.None)
+            return string.Empty;
+
+        // #3188 硬守卫：无显式 AbilityId 时严禁无条件回退到 tpl.Abilities.Keys.FirstOrDefault()，
+        // 仅允许匹配与当前事件动作兼容的基础/当前附魔 Ability，否则返回空串走客户端默认动作表现。
+        foreach (var kv in tpl.Abilities)
+        {
+            if (IsAbilityActionCompatible(kv.Value, expectedAction))
+                return kv.Key;
+        }
+
+        if (currentEnchantment.HasValue && tpl.Enchantments != null)
+        {
+            string enchName = currentEnchantment.Value.ToString();
+            if (tpl.Enchantments.TryGetValue(enchName, out var enchData))
+            {
+                foreach (var kv in enchData.Abilities)
+                {
+                    if (IsAbilityActionCompatible(kv.Value, expectedAction))
+                        return kv.Key;
+                }
+            }
+        }
+
+        return string.Empty;
     }
 
     private static string ResolveCoreTemplateId(CardRenderState state)
@@ -4332,7 +4473,10 @@ public static class CombatSimConverter
     /// <summary>
     /// 从官方 GameData.db 的 Ability.VFXConfig.VFXOverrideKey（全库 523 项技能、131+ 种专属弹道/斩击/激光特效）
     /// 解析当前动作的专属 VFX 键并登记进 <c>CombatSim.VfxKeys</c>，返回客户端 <c>CombatSimHandler.ExtractFrameEffects</c> 所需的 <c>VfxIndex</c>。
-    /// P0-19：严禁跨附魔回退遍历，且所有候选键均须经 <see cref="ModRuleCatalog.ResolveOfficialVfxKey"/> 归一化并通过官方白名单校验。
+    /// P0-19 / #3188：
+    /// 1) 严禁跨附魔回退遍历，且所有候选键均须经 <see cref="ModRuleCatalog.ResolveOfficialVfxKey"/> 归一化并通过官方白名单校验；
+    /// 2) 除显式 <paramref name="explicitOverrideKey"/> 外，必须具备真实施法源模板（<paramref name="tpl"/> 非空），且所命中 Ability 的动作类型与 <paramref name="expectedAction"/> 兼容
+    ///    （显式 <paramref name="hasExplicitAbilityId"/> 且模板未声明 <c>Action.Type</c> 的自定义/单测 Ability 放行；fallback 场景严禁跨动作误绑专属攻击投射物）。
     /// </summary>
     private static int? ResolveVfxIndex(
         GameDataRepository repo,
@@ -4341,7 +4485,9 @@ public static class CombatSimConverter
         EEnchantmentType? enchantment,
         Dictionary<string, int> vfxKeyMap,
         List<string> vfxKeys,
-        string? explicitOverrideKey = null)
+        string? explicitOverrideKey = null,
+        EActionCommandType expectedAction = EActionCommandType.None,
+        bool hasExplicitAbilityId = true)
     {
         string? candidate = null;
         if (!string.IsNullOrWhiteSpace(explicitOverrideKey))
@@ -4350,7 +4496,18 @@ public static class CombatSimConverter
         }
         else if (tpl != null && !string.IsNullOrEmpty(effectId))
         {
-            if (tpl.Abilities.TryGetValue(effectId, out var ab))
+            bool CanUseAbilityVfx(AbilityDefinition ab)
+            {
+                if (string.IsNullOrWhiteSpace(ab.VFXConfig?.VFXOverrideKey))
+                    return false;
+                if (expectedAction == EActionCommandType.None)
+                    return true;
+                if (hasExplicitAbilityId && string.IsNullOrWhiteSpace(ab.Action?.Type))
+                    return true;
+                return IsAbilityActionCompatible(ab, expectedAction);
+            }
+
+            if (tpl.Abilities.TryGetValue(effectId, out var ab) && CanUseAbilityVfx(ab))
             {
                 candidate = ab.VFXConfig?.VFXOverrideKey;
             }
@@ -4360,7 +4517,8 @@ public static class CombatSimConverter
             {
                 string enchName = enchantment.Value.ToString();
                 if (tpl.Enchantments.TryGetValue(enchName, out var enchData) &&
-                    enchData.Abilities.TryGetValue(effectId, out var enchAb))
+                    enchData.Abilities.TryGetValue(effectId, out var enchAb) &&
+                    CanUseAbilityVfx(enchAb))
                 {
                     candidate = enchAb.VFXConfig?.VFXOverrideKey;
                 }
