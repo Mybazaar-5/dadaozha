@@ -2048,6 +2048,240 @@ public sealed class ArchitectureConvergenceContractTests
         }
     }
 
+    [Fact]
+    public void RuleF_CrossEndPresetSsot_ZeroDriftContract()
+    {
+        string root = ResolveMainRepoRoot();
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+
+        var presets = new (EGameModePreset EnumVal, string Name, CustomRunRuleSet Truth)[]
+        {
+            (EGameModePreset.PureOfficial, "PureOfficial", PresetCatalog.Create(EGameModePreset.PureOfficial, ESpecialModeId.Standard)),
+            (EGameModePreset.EnhancedFun, "EnhancedFun", PresetCatalog.Create(EGameModePreset.EnhancedFun, ESpecialModeId.Standard)),
+            (EGameModePreset.ExtremeRoguelike, "ExtremeRoguelike", PresetCatalog.Create(EGameModePreset.ExtremeRoguelike, ESpecialModeId.Standard)),
+        };
+
+        // 1. 主真源闭环：三套内置预设经 ResolveEffectivePresetId 往返绝不得意外降级为 Custom
+        foreach (var (enumVal, name, truth) in presets)
+        {
+            Assert.Equal(enumVal, truth.ResolveEffectivePresetId());
+            Assert.True(truth.MonsterLootChooseOne, $"真源预设 {name} 的 MonsterLootChooseOne 必须为 true");
+        }
+
+        // 2. PC 客户端 CustomGameplayUI.Models.cs::ApplyNumericPresetValuesOnly 必须 1:1 对齐 PresetCatalog.Create
+        string pcModelsPath = Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.Models.cs");
+        string pcClean = StripComments(File.ReadAllText(pcModelsPath));
+        string pcFnBody = ExtractNamedMethodBody(pcClean, "ApplyNumericPresetValuesOnly");
+        Assert.False(string.IsNullOrWhiteSpace(pcFnBody), "未在 CustomGameplayUI.Models.cs 找到 ApplyNumericPresetValuesOnly");
+
+        Match efMatch = Regex.Match(pcFnBody, @"if\s*\([^\n]*""EnhancedFun""[^\n]*\)\s*\{");
+        Match erMatch = Regex.Match(pcFnBody, @"if\s*\([^\n]*""ExtremeRoguelike""[^\n]*\)\s*\{");
+        Assert.True(efMatch.Success, "PC ApplyNumericPresetValuesOnly 缺少 EnhancedFun 分支");
+        Assert.True(erMatch.Success, "PC ApplyNumericPresetValuesOnly 缺少 ExtremeRoguelike 分支");
+
+        string pcEfBlock = ExtractBracedBlockFrom(pcFnBody, efMatch.Index + efMatch.Length - 1);
+        string pcErBlock = ExtractBracedBlockFrom(pcFnBody, erMatch.Index + erMatch.Length - 1);
+        string pcPoTail = pcFnBody[(erMatch.Index + erMatch.Length - 1 + pcErBlock.Length)..];
+
+        var pcBlocks = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["PureOfficial"] = pcPoTail,
+            ["EnhancedFun"] = pcEfBlock,
+            ["ExtremeRoguelike"] = pcErBlock,
+        };
+
+        foreach (var (_, name, truth) in presets)
+        {
+            string block = pcBlocks[name];
+            AssertCsInt(block, "StartingGold", truth.StartingGold, $"PC.{name}");
+            AssertCsInt(block, "StartingIncome", truth.StartingIncome, $"PC.{name}");
+            AssertCsInt(block, "StartingExperience", truth.StartingExperience, $"PC.{name}");
+            AssertCsInt(block, "StartingPrestige", truth.StartingPrestige, $"PC.{name}");
+            AssertCsInt(block, "StartingHealth", truth.StartingHealth, $"PC.{name}");
+            AssertCsBool(block, "MonsterLootChooseOne", truth.MonsterLootChooseOne, $"PC.{name}");
+            AssertCsInt(block, "MonsterLootBonusChoices", truth.MonsterLootBonusChoices, $"PC.{name}");
+            AssertCsInt(block, "MonsterLootTierBonus", truth.MonsterLootTierBonus, $"PC.{name}");
+            AssertCsDouble(block, "ShopHighTierBonusPct", truth.ShopHighTierBonusPct, $"PC.{name}", inv);
+            AssertCsDouble(block, "ShopPriceMultiplier", truth.ShopPriceMultiplier, $"PC.{name}", inv);
+            AssertCsDouble(block, "EnemyStatMultiplier", truth.EnemyStatMultiplier, $"PC.{name}", inv);
+            AssertCsBool(block, "DisableFatesRevive", truth.DisableFatesRevive, $"PC.{name}");
+
+            var pcMults = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (Match mm in Regex.Matches(block, @"EncounterCategoryMultipliers\[\s*""([^""]+)""\s*\]\s*=\s*([^;]+);"))
+            {
+                pcMults[mm.Groups[1].Value] = double.Parse(mm.Groups[2].Value.Trim().TrimEnd('f', 'F', 'd', 'D'), inv);
+            }
+            Assert.Equal(truth.EncounterCategoryMultipliers.Count, pcMults.Count);
+            foreach (var (k, expectedVal) in truth.EncounterCategoryMultipliers)
+            {
+                Assert.True(pcMults.TryGetValue(k, out double actualVal), $"PC.{name} 缺少遭遇倍率键 {k}");
+                Assert.True(Math.Abs(actualVal - expectedVal) <= 1e-6, $"PC.{name}.EncounterCategoryMultipliers[{k}]={actualVal} != 真源 {expectedVal}");
+            }
+        }
+
+        // 3. Android 控制台 bazaar_console.html（同盘存在兄弟仓时强校验：消费 defaultRules + 兜底表 1:1 零漂移）
+        string androidConsolePath = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "assets", "bazaar_console.html"));
+        if (File.Exists(androidConsolePath))
+        {
+            string html = File.ReadAllText(androidConsolePath);
+            Assert.Contains("defaultRules", html, StringComparison.Ordinal);
+
+            Match jsObjMatch = Regex.Match(html, @"\bPRESET_NUMERIC_VALUES\s*=\s*\{");
+            Assert.True(jsObjMatch.Success, "Android bazaar_console.html 缺少 PRESET_NUMERIC_VALUES 兜底表");
+            string jsRawObj = ExtractBracedBlockFrom(html, jsObjMatch.Index + jsObjMatch.Length - 1);
+            string jsonNormalized = NormalizeJsObjectLiteralToJson(jsRawObj);
+
+            using var doc = System.Text.Json.JsonDocument.Parse(jsonNormalized);
+            foreach (var (_, name, truth) in presets)
+            {
+                Assert.True(doc.RootElement.TryGetProperty(name, out var pEl), $"Android PRESET_NUMERIC_VALUES 缺少预设 {name}");
+                AssertJsonInt(pEl, "startingGold", truth.StartingGold, $"Android.{name}");
+                AssertJsonInt(pEl, "startingIncome", truth.StartingIncome, $"Android.{name}");
+                AssertJsonInt(pEl, "startingExperience", truth.StartingExperience, $"Android.{name}");
+                AssertJsonInt(pEl, "startingPrestige", truth.StartingPrestige, $"Android.{name}");
+                AssertJsonInt(pEl, "startingHealth", truth.StartingHealth, $"Android.{name}");
+                AssertJsonBool(pEl, "monsterLootChooseOne", truth.MonsterLootChooseOne, $"Android.{name}");
+                AssertJsonInt(pEl, "monsterLootBonusChoices", truth.MonsterLootBonusChoices, $"Android.{name}");
+                AssertJsonInt(pEl, "monsterLootTierBonus", truth.MonsterLootTierBonus, $"Android.{name}");
+                AssertJsonDouble(pEl, "shopHighTierBonusPct", truth.ShopHighTierBonusPct, $"Android.{name}");
+                AssertJsonDouble(pEl, "shopPriceMultiplier", truth.ShopPriceMultiplier, $"Android.{name}");
+                AssertJsonDouble(pEl, "enemyStatMultiplier", truth.EnemyStatMultiplier, $"Android.{name}");
+                AssertJsonBool(pEl, "disableFatesRevive", truth.DisableFatesRevive, $"Android.{name}");
+
+                bool hasMultProp = pEl.TryGetProperty("encounterCategoryMultipliers", out var mEl)
+                    && mEl.ValueKind == System.Text.Json.JsonValueKind.Object;
+                if (truth.EncounterCategoryMultipliers.Count == 0)
+                {
+                    if (hasMultProp)
+                        Assert.Empty(mEl.EnumerateObject());
+                }
+                else
+                {
+                    Assert.True(hasMultProp, $"Android.{name} 缺少 encounterCategoryMultipliers（真源含 {truth.EncounterCategoryMultipliers.Count} 项）");
+                    var actualMults = new Dictionary<string, double>(StringComparer.Ordinal);
+                    foreach (var prop in mEl.EnumerateObject())
+                        actualMults[prop.Name] = prop.Value.GetDouble();
+                    Assert.Equal(truth.EncounterCategoryMultipliers.Count, actualMults.Count);
+                    foreach (var (k, expectedVal) in truth.EncounterCategoryMultipliers)
+                    {
+                        Assert.True(actualMults.TryGetValue(k, out double actualVal), $"Android.{name}.encounterCategoryMultipliers 缺少键 {k}");
+                        Assert.True(Math.Abs(actualVal - expectedVal) <= 1e-6, $"Android.{name}.encounterCategoryMultipliers[{k}]={actualVal} != 真源 {expectedVal}");
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void RuleF_CompatDoctor_Arm64PrologueAndPresetGateContract()
+    {
+        string root = ResolveMainRepoRoot();
+        string doctorPath = Path.Combine(root, "tools", "compat_doctor.py");
+        Assert.True(File.Exists(doctorPath), "缺少 tools/compat_doctor.py");
+        string doctorSrc = File.ReadAllText(doctorPath);
+
+        // 1. compat_doctor 必须具备 1:1 ARM64 序言解码铁闸与跨端预设真源铁闸并接入 Stage 5
+        Assert.Contains("def validate_arm64_hook_prologue(", doctorSrc, StringComparison.Ordinal);
+        Assert.Contains("def run_android_arm64_prologue_gate(", doctorSrc, StringComparison.Ordinal);
+        Assert.Contains("def run_cross_end_preset_ssot_gate(", doctorSrc, StringComparison.Ordinal);
+        Assert.Contains("run_android_arm64_prologue_gate(android_repo, a_hooks)", doctorSrc, StringComparison.Ordinal);
+        Assert.Contains("run_cross_end_preset_ssot_gate(repo_root, launcher_dir, android_repo)", doctorSrc, StringComparison.Ordinal);
+
+        foreach (string mask in new[] { "0xD65F0000", "0xD65F0BFF", "0xD65F0FFF", "0x14000000", "0xD61F0000", "0x54000000", "0x34000000", "0x36000000", "0x3B000000", "0x18000000" })
+        {
+            Assert.Contains(mask, doctorSrc, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 2. 与安卓 C++ 运行时 ValidateArm64HookPrologue 关键位掩码保持 1:1 锁步
+        string bridgeCppPath = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook", "bazaar_mod_bridge.cpp"));
+        if (File.Exists(bridgeCppPath))
+        {
+            string bridgeSrc = File.ReadAllText(bridgeCppPath);
+            Assert.Contains("ValidateArm64HookPrologue(", bridgeSrc, StringComparison.Ordinal);
+            foreach (string mask in new[] { "0xD65F0000u", "0x14000000u", "0xD61F0000u", "0x3B000000u" })
+            {
+                Assert.Contains(mask, bridgeSrc, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    private static string ExtractBracedBlockFrom(string text, int openBraceIdx)
+    {
+        int depth = 0;
+        char inStr = '\0';
+        bool esc = false;
+        for (int i = openBraceIdx; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (inStr != '\0')
+            {
+                if (esc) { esc = false; }
+                else if (ch == '\\') { esc = true; }
+                else if (ch == inStr) { inStr = '\0'; }
+                continue;
+            }
+            if (ch == '"' || ch == '\'') { inStr = ch; }
+            else if (ch == '{') { depth++; }
+            else if (ch == '}')
+            {
+                depth--;
+                if (depth == 0) return text[openBraceIdx..(i + 1)];
+            }
+        }
+        return string.Empty;
+    }
+
+    private static string NormalizeJsObjectLiteralToJson(string jsObj)
+    {
+        string cleaned = Regex.Replace(jsObj, @"/\*.*?\*/", string.Empty, RegexOptions.Singleline);
+        cleaned = Regex.Replace(cleaned, @"//[^\r\n]*", string.Empty);
+        cleaned = cleaned.Replace('\'', '"');
+        cleaned = Regex.Replace(cleaned, @"([{,\s])([A-Za-z_][A-Za-z0-9_]*)\s*:", "$1\"$2\":");
+        cleaned = Regex.Replace(cleaned, @",\s*([}\]])", "$1");
+        return cleaned;
+    }
+
+    private static void AssertCsInt(string block, string prop, int expected, string ctx)
+    {
+        Match m = Regex.Match(block, $@"\b{prop}\s*=\s*(-?\d+)\s*;");
+        Assert.True(m.Success, $"{ctx} 缺少整数赋值 {prop}");
+        Assert.Equal(expected, int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    private static void AssertCsBool(string block, string prop, bool expected, string ctx)
+    {
+        Match m = Regex.Match(block, $@"\b{prop}\s*=\s*(true|false)\s*;", RegexOptions.IgnoreCase);
+        Assert.True(m.Success, $"{ctx} 缺少布尔赋值 {prop}");
+        Assert.Equal(expected, bool.Parse(m.Groups[1].Value));
+    }
+
+    private static void AssertCsDouble(string block, string prop, double expected, string ctx, System.Globalization.CultureInfo inv)
+    {
+        Match m = Regex.Match(block, $@"\b{prop}\s*=\s*(-?\d+(?:\.\d+)?)[fFdD]?\s*;");
+        Assert.True(m.Success, $"{ctx} 缺少浮点赋值 {prop}");
+        double actual = double.Parse(m.Groups[1].Value, inv);
+        Assert.True(Math.Abs(actual - expected) <= 1e-6, $"{ctx}.{prop}={actual} != 真源 {expected}");
+    }
+
+    private static void AssertJsonInt(System.Text.Json.JsonElement el, string prop, int expected, string ctx)
+    {
+        Assert.True(el.TryGetProperty(prop, out var v), $"{ctx} 缺少字段 {prop}（真源={expected}）");
+        Assert.Equal(expected, v.GetInt32());
+    }
+
+    private static void AssertJsonBool(System.Text.Json.JsonElement el, string prop, bool expected, string ctx)
+    {
+        Assert.True(el.TryGetProperty(prop, out var v), $"{ctx} 缺少字段 {prop}（真源={expected}）");
+        Assert.Equal(expected, v.GetBoolean());
+    }
+
+    private static void AssertJsonDouble(System.Text.Json.JsonElement el, string prop, double expected, string ctx)
+    {
+        Assert.True(el.TryGetProperty(prop, out var v), $"{ctx} 缺少字段 {prop}（真源={expected}）");
+        double actual = v.GetDouble();
+        Assert.True(Math.Abs(actual - expected) <= 1e-6, $"{ctx}.{prop}={actual} != 真源 {expected}");
+    }
+
     private static List<(int Start, int End)> ExtractNamedMethodLineRanges(string cleanSource, string methodName)
     {
         var ranges = new List<(int Start, int End)>();

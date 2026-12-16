@@ -1920,6 +1920,48 @@ public sealed class EncounterStepEngine
         {
             _run.MetadataOverrides?.ApplyToCard(core);
         }
+
+        // 零借壳解析独立 Wire GUID（提前解析，便于技能按核心模板 ID 与 Wire GUID 双向去重）
+        string safeWireId = _pool.ResolveSafeWireTemplateId(core.Template.Id);
+        Guid wireGuid = Guid.TryParse(safeWireId, out var parsedWire) && parsedWire != Guid.Empty
+            ? parsedWire
+            : StandaloneCardIdentity.ResolveWireGuid(core.Template.Id);
+
+        // BUG-Y45B：奇遇步骤通过 TActionGameSpawnCards 直接赐予技能（如镜中世界 Boss 胜后反复赐予 mirror-world:skill_mirror_resonance）时，
+        // 严格执行玩家技能模板唯一性（原地升阶或满阶静默跳过），并强制清空 Section / Socket，杜绝 Player.Skills 出现重复同模板副本。
+        if (cardType == ECardType.Skill)
+        {
+            section = null;
+            var existingSkill = _run.FindOwnedPlayerSkillByTemplate(core.Template.Id, wireGuid);
+            if (existingSkill != null)
+            {
+                existingSkill.Section = null;
+                existingSkill.Socket = null;
+                ETier incomingTier = ShopEngine.ParseTier(core.Tier.ToString());
+                var upgradedTier = RunState.ComputeSkillDuplicateUpgradeTier(existingSkill.Tier, incomingTier);
+                if (upgradedTier is ETier nextTier)
+                {
+                    existingSkill.Tier = nextTier;
+                    if (existingSkill.CoreCard != null)
+                    {
+                        existingSkill.CoreCard.SetTier(ShopEngine.ToCoreTier(nextTier), isTemporary: false);
+                        SyncEntryAttributesFromCore(existingSkill, existingSkill.CoreCard);
+                        var prices = _repo.GameMode.StandardPrices;
+                        existingSkill.Attributes[ECardAttributeType.BuyPrice] = RunState.ComputeCardBuyPrice(existingSkill, existingSkill.CoreCard, prices);
+                        existingSkill.Attributes[ECardAttributeType.SellPrice] = _run.ResolveAuthoritativeSellPrice(existingSkill, prices);
+                    }
+                    result.ModifiedCardIds.Add(existingSkill.InstanceId);
+                    result.Events.Add(new GameSimEventCardUpgraded(existingSkill.InstanceId, nextTier));
+                    result.ChangeLogs.Add($"SkillDedupUpgrade:{existingSkill.InstanceId}:{nextTier}");
+                }
+                else
+                {
+                    result.ChangeLogs.Add($"SkillDedupSkip:{existingSkill.InstanceId}:{existingSkill.Tier}");
+                }
+                return null;
+            }
+        }
+
         string prefix = cardType switch
         {
             ECardType.Skill => "skl",
@@ -2041,11 +2083,7 @@ public sealed class EncounterStepEngine
             ench = e;
         }
 
-        // 零借壳解析独立 Wire GUID（原版卡原样返回，自定义卡/海克斯确定性映射为独立 UUIDv5），绝不借壳回退到其他原版卡
-        string safeWireId = _pool.ResolveSafeWireTemplateId(core.Template.Id);
-        Guid wireGuid = Guid.TryParse(safeWireId, out var parsedWire) && parsedWire != Guid.Empty
-            ? parsedWire
-            : StandaloneCardIdentity.ResolveWireGuid(core.Template.Id);
+        // 复用上方零借壳解析得到的 wireGuid
         string? customCardId = RunState.ResolveCustomCardId(core.Template.Id, wireGuid, _pool.Get(core.Template.Id));
         if (customCardId != null)
             _run.VisualBindingsRevision++;

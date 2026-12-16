@@ -2213,50 +2213,111 @@ internal static partial class CompatAuditPatch
                         continue;
                 }
             }
-            else if (pedTpl.Behavior is TPedestalBehaviorEnchantRandom)
+            else if (pedTpl.Behavior is TPedestalBehaviorEnchantRandom randBeh)
             {
                 if (GameInspector.GetMember(item, "Template") is TCardItem itemTpl)
                 {
-                    if (itemTpl.Enchantments == null || itemTpl.Enchantments.Count == 0)
+                    EEnchantmentType? curRandEnch = GameInspector.GetMember(item, "Enchantment") is EEnchantmentType curEnchVal
+                        ? curEnchVal
+                        : (EEnchantmentType?)null;
+                    string itemInstId = item is ICard icRand ? icRand.GetInstanceId().ToString() : null;
+                    if (!HasRemainingRandomPedestalEnchantment(itemTpl, randBeh, curRandEnch, itemInstId))
                         continue;
-                    if (itemTpl.Enchantments.Count == 1
-                        && GameInspector.GetMember(item, "Enchantment") is EEnchantmentType curOnlyEnch
-                        && itemTpl.Enchantments.ContainsKey(curOnlyEnch))
-                    {
-                        continue;
-                    }
-                    // 多附魔检查：若物品已集齐模板支持的全部合法附魔，则随机附魔祭坛无可追加附魔
-                    if (item is ICard icRand
-                        && global::BazaarLauncher.Core.ModContentSyncClient.HasAnyMultiEnchantments
-                        && global::BazaarLauncher.Core.ModContentSyncClient.TryGetMultiEnchantment(icRand.GetInstanceId().ToString(), out var meRand)
-                        && meRand?.All != null && meRand.All.Length > 0)
-                    {
-                        bool anyRemaining = false;
-                        foreach (var ek in itemTpl.Enchantments.Keys)
-                        {
-                            string ekName = ek.ToString();
-                            bool owned = false;
-                            for (int ei = 0; ei < meRand.All.Length; ei++)
-                            {
-                                if (string.Equals(meRand.All[ei], ekName, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    owned = true;
-                                    break;
-                                }
-                            }
-                            if (!owned)
-                            {
-                                anyRemaining = true;
-                                break;
-                            }
-                        }
-                        if (!anyRemaining)
-                            continue;
-                    }
                 }
             }
 
             return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 与服务端 RunEngine.TryPickPedestalEnchantment 100% 同口径的随机附魔台座（艺术家等）准入判定：
+    /// - 单附魔模式（CurrentMaxEnchantmentSlots &lt;= 1）：严格与 behavior.Enchantments 随机池取交集（排除已拥有附魔）；
+    /// - 多附魔模式（CurrentMaxEnchantmentSlots &gt; 1）：优先检查随机池，池满时与服务端同步顺延至模板全部合法附魔（含第 13 种 Golden），
+    ///   仅当全部 13/13 合法附魔已集齐才判为无可追加附魔，彻底杜绝 12/13 拖卡卡死或 13/13 误放行。
+    /// </summary>
+    internal static bool HasRemainingRandomPedestalEnchantment(
+        TCardItem itemTpl,
+        TPedestalBehaviorEnchantRandom randBeh,
+        EEnchantmentType? currentEnchantment,
+        string instanceId)
+    {
+        if (itemTpl == null || itemTpl.Enchantments == null || itemTpl.Enchantments.Count == 0)
+            return false;
+
+        string[] ownedExtras = null;
+        if (!string.IsNullOrEmpty(instanceId)
+            && global::BazaarLauncher.Core.ModContentSyncClient.HasAnyMultiEnchantments
+            && global::BazaarLauncher.Core.ModContentSyncClient.TryGetMultiEnchantment(instanceId, out var meRand)
+            && meRand?.All != null
+            && meRand.All.Length > 0)
+        {
+            ownedExtras = meRand.All;
+        }
+
+        bool IsOwned(EEnchantmentType candidate)
+        {
+            if (currentEnchantment.HasValue && currentEnchantment.Value == candidate)
+                return true;
+            if (ownedExtras != null)
+            {
+                string candName = candidate.ToString();
+                for (int i = 0; i < ownedExtras.Length; i++)
+                {
+                    if (string.Equals(ownedExtras[i], candName, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        bool hasWeightedPool = randBeh?.Enchantments != null && randBeh.Enchantments.Count > 0;
+        if (hasWeightedPool)
+        {
+            foreach (var entry in randBeh.Enchantments)
+            {
+                if (entry == null) continue;
+                if (itemTpl.Enchantments.ContainsKey(entry.Enchantment) && !IsOwned(entry.Enchantment))
+                    return true;
+            }
+        }
+
+        bool isMultiEnchantMode = global::BazaarLauncher.Core.ModContentSyncClient.CurrentMaxEnchantmentSlots > 1
+            || (ownedExtras != null && ownedExtras.Length > 1);
+        if (hasWeightedPool && !isMultiEnchantMode)
+        {
+            // 单附魔模式下严格以台座随机池为准，池内无剩余可用附魔即拒附
+            return false;
+        }
+
+        // 多附魔模式（或未配置显式权重池的随机附魔台座）：顺延检查模板全部合法附魔（含第 13 种 Golden）
+        foreach (var ek in itemTpl.Enchantments.Keys)
+        {
+            if (!IsOwned(ek))
+                return true;
+        }
+
+        return false;
+    }
+
+    internal static bool HasOwnedEnchantment(EEnchantmentType targetEnchantment, EEnchantmentType? currentEnchantment, string instanceId)
+    {
+        if (currentEnchantment.HasValue && currentEnchantment.Value == targetEnchantment)
+            return true;
+
+        if (!string.IsNullOrEmpty(instanceId)
+            && global::BazaarLauncher.Core.ModContentSyncClient.HasAnyMultiEnchantments
+            && global::BazaarLauncher.Core.ModContentSyncClient.TryGetMultiEnchantment(instanceId, out var me)
+            && me?.All != null)
+        {
+            string targetName = targetEnchantment.ToString();
+            for (int i = 0; i < me.All.Length; i++)
+            {
+                if (string.Equals(me.All[i], targetName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
         }
 
         return false;

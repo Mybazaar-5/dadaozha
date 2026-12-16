@@ -2363,6 +2363,116 @@ public sealed class RunState
     public static string ResolveCoreTemplateId(CardEntry entry)
         => !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : entry.TemplateId.ToString();
 
+    /// <summary>
+    /// BUG-Y45B 统一技能去重查表：按逻辑模板 ID（兼容自定义 Mod 卡与原版 GUID）或线缆 GUID 查找玩家当前已持有的存活技能。
+    /// 供 RunEngine / EncounterStepEngine 全部生卡与装备入口复用，彻底杜绝同名技能多份叠加进 Player.Skills。
+    /// </summary>
+    public CardEntry? FindOwnedPlayerSkillByTemplate(string? coreTemplateId, Guid wireGuid = default)
+    {
+        bool hasCoreId = !string.IsNullOrWhiteSpace(coreTemplateId);
+        bool hasWire = wireGuid != Guid.Empty;
+        if (!hasCoreId && !hasWire) return null;
+
+        foreach (var c in Cards.Values)
+        {
+            if (c.Owner != ECombatantId.Player || c.Type != ECardType.Skill)
+                continue;
+            if (c.CoreCard is { IsDestroyed: true })
+                continue;
+            if (hasCoreId && string.Equals(ResolveCoreTemplateId(c), coreTemplateId, StringComparison.OrdinalIgnoreCase))
+                return c;
+            if (hasWire && c.TemplateId == wireGuid)
+                return c;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// BUG-Y45B / Q38-Q39 统一技能重复落盘升阶判定：
+    /// - 来卡品阶高于已持有品阶：原地升至来卡品阶；
+    /// - 同品阶且低于 Diamond：二合一升至下一阶；
+    /// - 已持有同阶 Diamond/Legendary 或更高品阶：返回 null（原地静默跳过，绝不生成重复副本）。
+    /// </summary>
+    public static ETier? ComputeSkillDuplicateUpgradeTier(ETier existingTier, ETier incomingTier)
+    {
+        if (incomingTier > existingTier)
+            return incomingTier;
+        if (incomingTier == existingTier && existingTier < ETier.Diamond)
+            return existingTier + 1;
+        return null;
+    }
+
+    /// <summary>
+    /// BUG-Y45B 旧存档与不变量自愈：将玩家已持有的重复同名技能按规范模板键折叠为最高品阶单份，
+    /// 同时强制清零技能的 Section / Socket（技能不属于 Hand/Stash 网格），返回清理的重复副本数量。
+    /// </summary>
+    public int DeduplicateOwnedPlayerSkills()
+    {
+        var ownedSkills = Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Skill)
+            .OrderBy(c => c.InstanceId, StringComparer.Ordinal)
+            .ToList();
+        if (ownedSkills.Count == 0)
+            return 0;
+
+        // 同时按逻辑模板 ID 与非空线缆 GUID 归并，兼容历史存档中可能混杂带/不带 CustomCardId 的同模板记录
+        var keyToGroup = new Dictionary<string, List<CardEntry>>(StringComparer.OrdinalIgnoreCase);
+        var groups = new List<List<CardEntry>>();
+        foreach (var sk in ownedSkills)
+        {
+            sk.Section = null;
+            sk.Socket = null;
+
+            string coreKey = ResolveCoreTemplateId(sk);
+            string wireKey = sk.TemplateId != Guid.Empty ? "wire:" + sk.TemplateId.ToString("D") : "";
+
+            List<CardEntry>? matchedGroup = null;
+            if (!string.IsNullOrWhiteSpace(coreKey) && keyToGroup.TryGetValue(coreKey, out var g1))
+                matchedGroup = g1;
+            if (matchedGroup == null && !string.IsNullOrWhiteSpace(wireKey) && keyToGroup.TryGetValue(wireKey, out var g2))
+                matchedGroup = g2;
+
+            if (matchedGroup == null)
+            {
+                matchedGroup = new List<CardEntry>(1);
+                groups.Add(matchedGroup);
+            }
+            matchedGroup.Add(sk);
+
+            if (!string.IsNullOrWhiteSpace(coreKey))
+                keyToGroup[coreKey] = matchedGroup;
+            if (!string.IsNullOrWhiteSpace(wireKey))
+                keyToGroup[wireKey] = matchedGroup;
+        }
+
+        int removedCount = 0;
+        foreach (var group in groups)
+        {
+            if (group.Count <= 1) continue;
+
+            // 保留存活且最高品阶的一份（优先保留带有 CustomCardId 与 CoreCard 的副本，同阶按 InstanceId 稳定排序）
+            var keeper = group
+                .OrderByDescending(c => c.CoreCard is not { IsDestroyed: true })
+                .ThenByDescending(c => (int)c.Tier)
+                .ThenByDescending(c => !string.IsNullOrWhiteSpace(c.CustomCardId))
+                .ThenBy(c => c.InstanceId, StringComparer.Ordinal)
+                .First();
+            keeper.Section = null;
+            keeper.Socket = null;
+
+            foreach (var dup in group)
+            {
+                if (ReferenceEquals(dup, keeper)) continue;
+                if (Cards.Remove(dup.InstanceId))
+                {
+                    SelectionSet.Remove(dup.InstanceId);
+                    removedCount++;
+                }
+            }
+        }
+        return removedCount;
+    }
+
     private static readonly string[] RenderableCardAttributeNames =
     [
         "DamageAmount", "DamageCrit",

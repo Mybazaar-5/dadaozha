@@ -3791,6 +3791,8 @@ public sealed class ShopEngine
                         bool isItem = string.Equals(addTpl.Type, "Item", StringComparison.OrdinalIgnoreCase);
                         bool isSkill = string.Equals(addTpl.Type, "Skill", StringComparison.OrdinalIgnoreCase);
                         if (!isItem && !isSkill) continue;
+                        // 仅禁止向事件/步骤遭遇（EventOrStep）注入商品卡；保留 IGameModeHook.OnShopGenerated 向商人货架注入合法物品或技能的 Mod SDK 契约
+                        if (goodsKind == MerchantGoodsKind.EventOrStep) continue;
 
                         int slotWidth = isSkill ? 2 : GetEffectiveTemplateSlotWidth(addTpl);
                         if (usedWidth + slotWidth > MaxShelfSlotWidth) continue;
@@ -6188,10 +6190,24 @@ public sealed class ShopEngine
 
             if (isRandomEnchantPedestal)
             {
+                int effectiveMaxSlots = Math.Max(player.MaxEnchantmentSlots, GetEffectiveMaxEnchantmentSlots(item));
                 IEnumerable<string> pool;
                 if (randomWeightedEnchs is { Count: > 0 })
                 {
-                    pool = randomWeightedEnchs.Select(w => w.Enchantment);
+                    var weightedNames = randomWeightedEnchs.Select(w => w.Enchantment);
+                    // BUG-2VQG：多附魔模式下与 RunEngine.TryPickPedestalEnchantment 完全对齐——
+                    // 12 项随机加权池满后允许回退至模板全量合法附魔（含第 13 项 Golden），全 13 项集齐后再拦截空转祭坛。
+                    if (effectiveMaxSlots > 1)
+                    {
+                        IEnumerable<string> fallbackPool = tpl.Enchantments is { Count: > 0 }
+                            ? tpl.Enchantments.Keys
+                            : (allowArbitrary ? EnchantmentNames.All : Enumerable.Empty<string>());
+                        pool = weightedNames.Concat(fallbackPool);
+                    }
+                    else
+                    {
+                        pool = weightedNames;
+                    }
                 }
                 else if (tpl.Enchantments is { Count: > 0 })
                 {

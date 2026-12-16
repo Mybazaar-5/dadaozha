@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
@@ -52,10 +53,29 @@ public sealed class HistoricalFeedbackFixesTests
         Assert.True(cat.IsLoaded);
 
         const string waystonesId = "de82424c-91e7-41c1-8ed5-edb7408cfad3";
+        CardTier[] tiers = [CardTier.Bronze, CardTier.Silver, CardTier.Gold, CardTier.Diamond];
+
+        // 基准对齐 seq=110 (20.1) 后，原 14.0~20.1 (seq 72..110) 归入 current，v111_20.2 成为可玩未来态
+        var baseWaystones = repo.GetCard(waystonesId);
+        Assert.NotNull(baseWaystones);
+        Assert.NotNull(baseWaystones!.Quests);
+        Assert.True(baseWaystones.Quests!.Count >= 1, "旅途石 current 基准应保留原生 Quests");
+        var baseInst = new CardInstance(baseWaystones, CardTier.Bronze, enchantment: null, instanceId: "ws_current");
+        Assert.Equal(1000.0, baseInst.GetAttribute("HasteAmount"));
+        double[] expectedCurrentCd = [5000.0, 4000.0, 3000.0, 2000.0];
+        for (int i = 0; i < tiers.Length; i++)
+        {
+            if (i > 0) baseInst.SetTier(tiers[i]);
+            Assert.Equal(expectedCurrentCd[i], baseInst.GetAttribute("CooldownMax"));
+            Assert.False(baseInst.HasAttribute("DamageAmount"), "旅途石 current 未完成任务前不应泄漏 DamageAmount");
+            Assert.False(baseInst.HasAttribute("HealAmount"), "旅途石 current 未完成任务前不应泄漏 HealAmount");
+            Assert.False(baseInst.HasAttribute("ShieldApplyAmount"), "旅途石 current 未完成任务前不应泄漏 ShieldApplyAmount");
+        }
+
         foreach (var (stateKey, expectedCdByTier) in new (string, double[])[]
         {
             ("v59_12.0", [6000.0, 5000.0, 4000.0, 3000.0]),
-            ("v72_14.0", [5000.0, 4000.0, 3000.0, 2000.0])
+            ("v111_20.2", [6000.0, 5000.0, 4000.0, 3000.0])
         })
         {
             var tpl = LoadHistoricalTemplate(repo, cat, waystonesId, stateKey);
@@ -79,7 +99,6 @@ public sealed class HistoricalFeedbackFixesTests
             Assert.DoesNotContain(wsTips, t => t.Contains("【任务】", StringComparison.Ordinal) || t.Contains("Quest:", StringComparison.OrdinalIgnoreCase));
 
             // 升阶验证：Bronze -> Silver -> Gold -> Diamond 冷却实时更新，且仍不泄漏任务奖励属性
-            CardTier[] tiers = [CardTier.Bronze, CardTier.Silver, CardTier.Gold, CardTier.Diamond];
             for (int i = 1; i < tiers.Length; i++)
             {
                 inst.SetTier(tiers[i]);
@@ -393,27 +412,27 @@ public sealed class HistoricalFeedbackFixesTests
             Assert.Equal(hawkCrit[i], hawk.GetAttribute("Custom_0"));
         }
 
-        // 3.2 仿生手臂 v72_14.0：白银/黄金/钻石 Custom_0 50/75/100，且左侧摆 2 件物品时实算伤害 100/150/200
+        // 3.2 仿生手臂 v114_20.3（官服 20.3 新版）：白银/黄金/钻石 Custom_0 40/80/160，且左侧摆 2 件物品时实算伤害 80/160/320
         var pBionic = new PlayerState("triage_bionic", "P1", HeroNames.Dooley, 1000, unlockedHandSlots: 10);
         var fillerTpl = repo.GetCard("54f957f2-9522-486b-a7c6-bb234f74846c") ?? repo.AlwaysSpawnableItems[0];
         Assert.True(pBionic.Hand.TryPlaceOrShift(new CardInstance(fillerTpl, CardTier.Bronze, null, "left_1"), 0));
         Assert.True(pBionic.Hand.TryPlaceOrShift(new CardInstance(fillerTpl, CardTier.Bronze, null, "left_2"), 2));
-        var arm = new CardInstance(LoadHistoricalTemplate(repo, cat, "e2d2ba81-18d9-42a4-bbcb-39d1a183e807", "v72_14.0"), CardTier.Silver, null, "arm_1");
+        var arm = new CardInstance(LoadHistoricalTemplate(repo, cat, "e2d2ba81-18d9-42a4-bbcb-39d1a183e807", "v114_20.3"), CardTier.Silver, null, "arm_1");
         Assert.True(pBionic.Hand.TryPlaceOrShift(arm, 4));
 
         AuraEngine.RecalculateAuras(pBionic, null, RuleScope.OutOfCombat, 2, 1, repo);
-        Assert.Equal(50.0, arm.GetAttribute("Custom_0"));
-        Assert.Equal(100.0, arm.GetAttribute("DamageAmount"));
+        Assert.Equal(40.0, arm.GetAttribute("Custom_0"));
+        Assert.Equal(80.0, arm.GetAttribute("DamageAmount"));
 
         arm.SetTier(CardTier.Gold);
         AuraEngine.RecalculateAuras(pBionic, null, RuleScope.OutOfCombat, 2, 1, repo);
-        Assert.Equal(75.0, arm.GetAttribute("Custom_0"));
-        Assert.Equal(150.0, arm.GetAttribute("DamageAmount"));
+        Assert.Equal(80.0, arm.GetAttribute("Custom_0"));
+        Assert.Equal(160.0, arm.GetAttribute("DamageAmount"));
 
         arm.SetTier(CardTier.Diamond);
         AuraEngine.RecalculateAuras(pBionic, null, RuleScope.OutOfCombat, 2, 1, repo);
-        Assert.Equal(100.0, arm.GetAttribute("Custom_0"));
-        Assert.Equal(200.0, arm.GetAttribute("DamageAmount"));
+        Assert.Equal(160.0, arm.GetAttribute("Custom_0"));
+        Assert.Equal(320.0, arm.GetAttribute("DamageAmount"));
 
         // 3.3 冰锥 / 贝塔射线 / 灯光无人机 / 羽毛：防折叠、目标数与百分比链完整保留
         var icicle = new CardInstance(LoadHistoricalTemplate(repo, cat, "e21985a8-fe05-4142-ab65-93c110545ec3", "v5_1.0.0"), CardTier.Bronze, null, "ice_1");
@@ -483,10 +502,10 @@ public sealed class HistoricalFeedbackFixesTests
         partPicker.SetTier(CardTier.Diamond);
         Assert.Equal(1000.0, partPicker.GetAttribute("Custom_0"));
 
-        var choker = new CardInstance(LoadHistoricalTemplate(repo, cat, "e070f897-18e6-4846-b744-01f96e906b1e", "v89_17.0"), CardTier.Silver, null, "chk_1");
-        Assert.Equal(3.0, choker.GetAttribute("Custom_1"));
+        var choker = new CardInstance(LoadHistoricalTemplate(repo, cat, "e070f897-18e6-4846-b744-01f96e906b1e", "v114_20.3"), CardTier.Silver, null, "chk_1");
+        Assert.Equal(3.0, choker.GetAttribute("Custom_0"));
         choker.SetTier(CardTier.Diamond);
-        Assert.Equal(5.0, choker.GetAttribute("Custom_1"));
+        Assert.Equal(5.0, choker.GetAttribute("Custom_0"));
 
         var frostTotem = new CardInstance(LoadHistoricalTemplate(repo, cat, "1d2e3f4a-5b6c-7d8e-9f0a-1b2c3d4e5f6a", "v30_5.0.0"), CardTier.Bronze, null, "ft_1");
         Assert.Equal(1.0, frostTotem.GetAttribute("FreezeTargets"));
@@ -1085,5 +1104,527 @@ public sealed class HistoricalFeedbackFixesTests
             .ToList();
         Assert.True(report.Passed && errors.Count == 0,
             $"工坊三阶段变形链与标签随机池 10 关铁闸失败（{errors.Count} 错）：{string.Join(" | ", errors.Take(10))}");
+    }
+
+    // ── 6. 历史图鉴「当前版」与本地 GameData.db 全库 1,909 卡零错位 + 20.3 官服新版可执行门禁 ──
+
+    [Fact]
+    public void HistoricalBaselineAlignment_All1909CardsZeroDrift_AndFuture203Playable()
+    {
+        var repo = Repo.Value;
+        var cat = Catalog.Value;
+        Assert.True(cat.IsLoaded);
+        Assert.Equal(1909, cat.CardCount);
+
+        // 6.1 全库 1,909 张卡硬断言：每张卡有且仅有 1 个 IsCurrent=true（StateKey=="current"），
+        // 且其起始品阶、尺寸、起始品阶冷却与本地 dist/data/GameData.db 100% 零错位
+        var driftIssues = new List<string>();
+        int futurePlayableCount = 0;
+
+        foreach (var entry in cat.GetEntries())
+        {
+            Assert.True(cat.TryGetCardDetail(entry.TemplateId, out var detail) && detail != null);
+            var baseCard = repo.GetCard(entry.TemplateId);
+            Assert.NotNull(baseCard);
+
+            var currentRevs = detail!.Revisions.Where(r => r.IsCurrent).ToList();
+            if (currentRevs.Count != 1)
+            {
+                driftIssues.Add($"CURRENT_COUNT_{currentRevs.Count}:{entry.TitleZh}({entry.TemplateId})");
+                continue;
+            }
+            var cur = currentRevs[0];
+            if (!string.Equals(cur.StateKey, "current", StringComparison.OrdinalIgnoreCase))
+                driftIssues.Add($"BAD_CUR_KEY:{entry.TitleZh}:{cur.StateKey}");
+            if (!string.Equals(cur.StartingTier, baseCard!.StartingTier, StringComparison.OrdinalIgnoreCase))
+                driftIssues.Add($"TIER_DRIFT:{entry.TitleZh}:hist={cur.StartingTier}!=db={baseCard.StartingTier}");
+            if (!string.Equals(cur.Size, baseCard.Size, StringComparison.OrdinalIgnoreCase))
+                driftIssues.Add($"SIZE_DRIFT:{entry.TitleZh}:hist={cur.Size}!=db={baseCard.Size}");
+
+            string baseStartTier = string.IsNullOrWhiteSpace(baseCard.StartingTier) ? "Bronze" : baseCard.StartingTier;
+            if (baseCard.Tiers != null
+                && baseCard.Tiers.TryGetValue(baseStartTier, out var dbTier)
+                && dbTier.Attributes.TryGetValue("CooldownMax", out double dbCd)
+                && cur.Tiers.TryGetValue(baseStartTier, out var histTier)
+                && histTier.Attributes.TryGetValue("CooldownMax", out double histCd)
+                && Math.Abs(dbCd - histCd) > 1.0)
+            {
+                driftIssues.Add($"CD_DRIFT:{entry.TitleZh}:hist={histCd}!=db={dbCd}");
+            }
+
+            foreach (var rev in detail.Revisions)
+            {
+                if (!rev.IsCurrent && rev.FirstSeq > cur.LastSeq)
+                {
+                    futurePlayableCount++;
+                    if (!rev.IsPlayable || !cat.TryBuildPatch(entry.TemplateId, rev.StateKey, out var fp) || fp == null)
+                        driftIssues.Add($"FUTURE_UNPLAYABLE:{entry.TitleZh}@{rev.StateKey}");
+                }
+            }
+        }
+
+        Assert.True(driftIssues.Count == 0,
+            $"历史图鉴当前版与 GameData.db 发现 {driftIssues.Count} 处错位，前 10 项: {string.Join(" | ", driftIssues.Take(10))}");
+        Assert.True(futurePlayableCount >= 150,
+            $"预期晚于本地基线的官服新版可勾选数 >= 150，实际 {futurePlayableCount}");
+
+        // 6.2 20 个经典大版本预设 + v20.3 官服新版一键预设全部非空有效
+        var preset203 = cat.ResolvePresetOverrides("20.3");
+        Assert.NotNull(preset203);
+        Assert.True(preset203!.Count >= 150, $"预期 v20.3 预设含 >= 150 张卡，实际 {preset203.Count}");
+        const string microwaveId = "fcf57212-34e9-4049-b40c-751d18b1af40";
+        Assert.True(preset203.TryGetValue(microwaveId, out var microStateKey));
+        Assert.Equal("v114_20.3", microStateKey);
+
+        // 6.3 群友实报「微波炉」：current 忠实匹配 GameData.db（青铜 8s），v114_20.3 为可勾选白银 3s 重做版且真战斗可执行 TActionCardHeat
+        Assert.True(cat.TryGetCardDetail(microwaveId, out var microDetail) && microDetail != null);
+        var microCur = microDetail!.Revisions.Single(r => r.IsCurrent);
+        Assert.Equal("Bronze", microCur.StartingTier);
+        var micro203Rev = microDetail.Revisions.Single(r => r.StateKey == "v114_20.3");
+        Assert.False(micro203Rev.IsCurrent);
+        Assert.True(micro203Rev.IsRework);
+        Assert.Equal("Silver", micro203Rev.StartingTier);
+
+        var micro203Tpl = LoadHistoricalTemplate(repo, cat, microwaveId, "v114_20.3");
+        Assert.Equal("Silver", micro203Tpl.StartingTier);
+        Assert.NotNull(micro203Tpl.Tiers);
+        Assert.False(micro203Tpl.Tiers!.ContainsKey("Bronze"));
+        Assert.Contains(micro203Tpl.Abilities.Values, a => a.Action?.Type == "TActionCardCharge");
+        Assert.Contains(micro203Tpl.Abilities.Values, a => a.Action?.Type == "TActionCardHeat");
+        Assert.Contains(micro203Tpl.Abilities.Values, a => a.Action?.Type == "TActionPlayerShieldApply");
+
+        var microInst = new CardInstance(micro203Tpl, CardTier.Silver, enchantment: null, instanceId: "micro_203");
+        Assert.Equal(3000.0, microInst.GetAttribute("CooldownMax"));
+        Assert.Equal(1000.0, microInst.GetAttribute("ChargeAmount"));
+        Assert.Equal(20.0, microInst.GetAttribute("ShieldApplyAmount"));
+        var tipsSilver = TooltipFormatter.FormatTooltips(microInst);
+        Assert.All(tipsSilver, line => Assert.DoesNotContain('?', line));
+        Assert.Contains("20", string.Join(" | ", tipsSilver), StringComparison.Ordinal);
+
+        microInst.SetTier(CardTier.Diamond);
+        Assert.Equal(80.0, microInst.GetAttribute("ShieldApplyAmount"));
+        var tipsDiamond = TooltipFormatter.FormatTooltips(microInst);
+        Assert.All(tipsDiamond, line => Assert.DoesNotContain('?', line));
+        Assert.Contains("80", string.Join(" | ", tipsDiamond), StringComparison.Ordinal);
+
+        // 真战斗执行微波炉 20.3 的 TActionCardHeat：使相邻物品真实进入 Heated 状态
+        var pMicro = new PlayerState("triage_micro", "P1", HeroNames.Jules, 1000, unlockedHandSlots: 10);
+        var neighborTpl = repo.GetCard("54f957f2-9522-486b-a7c6-bb234f74846c") ?? repo.AlwaysSpawnableItems[0];
+        var neighbor = new CardInstance(neighborTpl, CardTier.Bronze, enchantment: null, instanceId: "micro_nb");
+        Assert.True(pMicro.Hand.TryPlaceOrShift(neighbor, 0));
+        Assert.True(pMicro.Hand.TryPlaceOrShift(microInst, 2));
+        Assert.False(neighbor.Heated);
+        var heatAb = micro203Tpl.Abilities.Values.First(a => a.Action?.Type == "TActionCardHeat");
+        var microCtx = new RuleExecutionContext(repo, RuleScope.InCombat, pMicro, null, new Random(20261217)) { SelfCard = microInst };
+        AbilityExecutor.ExecuteAction(heatAb.Action!, microInst, microCtx);
+        Assert.True(neighbor.Heated, "微波炉 20.3 执行 TActionCardHeat 后相邻物品应真实获得高温（Heated）状态");
+    }
+
+    // ── 7. 投矛器 [v10.0] 及全库 4,622 历史态动态缩放光环 0 退化门禁 ──────────
+
+    [Fact]
+    public void HistoricalScalingAuras_AtlatlAndAll4622States_NeverDegradeToFixedConstant()
+    {
+        var repo = Repo.Value;
+        var cat = Catalog.Value;
+        Assert.True(cat.IsLoaded);
+
+        // 7.1 群友 v17.4 实报：投矛器（Atlatl）[v10.0] 及全部 5 个历史态按每 2 点伤害缩短 1% 冷却，106 伤害实际缩至 5.64s（而非退化为 1% → 11.88s）
+        const string atlatlId = "b2681448-9dec-47c7-bb4f-58c51830735d";
+        foreach (string sk in new[] { "v5_1.0.0", "v16_3.0.0", "v30_5.0.0", "v39_8.0", "v50_10.0" })
+        {
+            var tpl = LoadHistoricalTemplate(repo, cat, atlatlId, sk);
+            var cdAura = tpl.Auras.Values.FirstOrDefault(a =>
+                string.Equals(a.Action?.AttributeType, "PercentCooldownReduction", StringComparison.OrdinalIgnoreCase));
+            Assert.NotNull(cdAura);
+            var valNode = cdAura!.Action!.GetValueNode(GameDatabaseLoader.JsonOptions);
+            Assert.NotNull(valNode);
+            Assert.Equal("TReferenceValueCardAttribute", valNode!.Type);
+            Assert.Equal("DamageAmount", valNode.AttributeType);
+            Assert.NotNull(valNode.Modifier);
+            Assert.Equal("Divide", valNode.Modifier!.ModifyMode);
+        }
+
+        var atlatl10Tpl = LoadHistoricalTemplate(repo, cat, atlatlId, "v50_10.0");
+        var pAtlatl = new PlayerState("triage_atlatl", "P1", HeroNames.Pygmalien, 1000, unlockedHandSlots: 10);
+        var atlatl = new CardInstance(atlatl10Tpl, CardTier.Silver, enchantment: null, instanceId: "atlatl_v10");
+        Assert.True(pAtlatl.Hand.TryPlaceOrShift(atlatl, 0));
+        AuraEngine.RecalculateAuras(pAtlatl, null, RuleScope.OutOfCombat, 2, 1, repo);
+        Assert.Equal(10.0, atlatl.GetAttribute("PercentCooldownReduction"));
+        Assert.Equal(10800.0, atlatl.GetAttribute("CooldownMax")); // 20 伤害 → 10% 缩减 → 12000 * 0.9 = 10800ms
+
+        // 复现玩家截图 106 伤害场景：应缩短 53% 冷却 → 5640ms（5.6s），绝非旧 Bug 的 11880ms（11.9s）
+        atlatl.ModifyAttribute("DamageAmount", "Add", 86.0, permanent: true);
+        AuraEngine.RecalculateAuras(pAtlatl, null, RuleScope.OutOfCombat, 2, 1, repo);
+        Assert.Equal(53.0, atlatl.GetAttribute("PercentCooldownReduction"));
+        Assert.Equal(5640.0, atlatl.GetAttribute("CooldownMax"));
+
+        // 7.2 广告牌 v5_1.0.0：每 1 点价值缩短 1% 冷却
+        var billboardTpl = LoadHistoricalTemplate(repo, cat, "18e2e46f-6419-44b3-80fa-11b13bc7b831", "v5_1.0.0");
+        var pBill = new PlayerState("triage_billboard", "P1", HeroNames.Pygmalien, 1000, unlockedHandSlots: 10);
+        var billboard = new CardInstance(billboardTpl, CardTier.Gold, enchantment: null, instanceId: "bill_v5");
+        Assert.True(pBill.Hand.TryPlaceOrShift(billboard, 0));
+        AuraEngine.RecalculateAuras(pBill, null, RuleScope.OutOfCombat, 5, 1, repo);
+        double billSell0 = billboard.GetAttribute("SellPrice");
+        Assert.Equal(billSell0, billboard.GetAttribute("PercentCooldownReduction"));
+        billboard.ModifyAttribute("SellPrice", "Add", 18.0, permanent: true);
+        AuraEngine.RecalculateAuras(pBill, null, RuleScope.OutOfCombat, 5, 1, repo);
+        Assert.Equal(billSell0 + 18.0, billboard.GetAttribute("PercentCooldownReduction"));
+
+        // 7.3 前置相邻计数（含牛津逗号列表）：远古标本 v54_11.0 每相邻水系/伙伴/遗物 -1s；黄油 v39_8.0 每相邻工具/食物 +1 多重
+        var specimenTpl = LoadHistoricalTemplate(repo, cat, "a9c521c5-9f13-4bef-9866-671113e973b2", "v54_11.0");
+        var pSpec = new PlayerState("triage_spec", "P1", HeroNames.Vanessa, 1000, unlockedHandSlots: 10);
+        var friendCard = new CardInstance(repo.GetCard("00ab28d4-c3d2-420e-ba71-b88bc29f4834")!, CardTier.Bronze, null, "spec_friend");
+        var specimen = new CardInstance(specimenTpl, CardTier.Gold, null, "spec_v54");
+        var relicCard = new CardInstance(repo.GetCard("02859d88-e334-45a9-8483-597d744cb7c7")!, CardTier.Bronze, null, "spec_relic");
+        Assert.True(pSpec.Hand.TryPlaceOrShift(specimen, 1));
+        AuraEngine.RecalculateAuras(pSpec, null, RuleScope.OutOfCombat, 6, 1, repo);
+        Assert.Equal(5000.0, specimen.GetAttribute("CooldownMax"));
+        Assert.True(pSpec.Hand.TryPlaceOrShift(friendCard, 0));
+        Assert.True(pSpec.Hand.TryPlaceOrShift(relicCard, 2));
+        AuraEngine.RecalculateAuras(pSpec, null, RuleScope.OutOfCombat, 6, 1, repo);
+        Assert.Equal(2000.0, specimen.GetAttribute("FlatCooldownReduction"));
+        Assert.Equal(3000.0, specimen.GetAttribute("CooldownMax"));
+
+        var butterTpl = LoadHistoricalTemplate(repo, cat, "63356fed-efeb-461b-a57d-e9d61c821bc8", "v39_8.0");
+        var pButter = new PlayerState("triage_butter", "P1", HeroNames.Jules, 1000, unlockedHandSlots: 10);
+        var toolCard = new CardInstance(repo.GetCard("004cb876-1ed2-4a4b-88d4-475cea76a03d")!, CardTier.Bronze, null, "but_tool");
+        var butter = new CardInstance(butterTpl, CardTier.Bronze, null, "butter_v39");
+        var foodCard = new CardInstance(repo.GetCard("08cf3497-3b38-48d6-bcbd-95c532397894")!, CardTier.Silver, null, "but_food");
+        Assert.True(pButter.Hand.TryPlaceOrShift(toolCard, 0));
+        Assert.True(pButter.Hand.TryPlaceOrShift(butter, 1));
+        Assert.True(pButter.Hand.TryPlaceOrShift(foodCard, 2));
+        AuraEngine.RecalculateAuras(pButter, null, RuleScope.OutOfCombat, 4, 1, repo);
+        Assert.Equal(3.0, butter.GetAttribute("Multicast"));
+
+        // 7.4 多分类存在各 +1 多重：旗舰 v5_1.0.0（Tool/Property/Friend/Ammo 4 分类各 +1，且全部 Target=Self、同分类不重复叠）
+        var flagshipTpl = LoadHistoricalTemplate(repo, cat, "865a673a-beae-4f5c-b04a-dd3fd026bc6d", "v5_1.0.0");
+        Assert.Equal(4, flagshipTpl.Auras.Count);
+        Assert.All(flagshipTpl.Auras.Values, a => Assert.Equal("TTargetCardSelf", a.Action?.Target?.Type));
+        var pFlag = new PlayerState("triage_flag", "P1", HeroNames.Vanessa, 1000, unlockedHandSlots: 10);
+        var flagship = new CardInstance(flagshipTpl, CardTier.Silver, null, "flag_v5");
+        Assert.True(pFlag.Hand.TryPlaceOrShift(flagship, 0));
+        AuraEngine.RecalculateAuras(pFlag, null, RuleScope.OutOfCombat, 5, 1, repo);
+        Assert.Equal(1.0, flagship.GetAttribute("Multicast"));
+        Assert.True(pFlag.Hand.TryPlaceOrShift(new CardInstance(repo.GetCard("004cb876-1ed2-4a4b-88d4-475cea76a03d")!, CardTier.Bronze, null, "fl_tool1"), 3));
+        Assert.True(pFlag.Hand.TryPlaceOrShift(new CardInstance(repo.GetCard("004cb876-1ed2-4a4b-88d4-475cea76a03d")!, CardTier.Bronze, null, "fl_tool2"), 4));
+        AuraEngine.RecalculateAuras(pFlag, null, RuleScope.OutOfCombat, 5, 1, repo);
+        Assert.Equal(2.0, flagship.GetAttribute("Multicast")); // 2 张 Tool 只按 1 类计 +1
+        Assert.True(pFlag.Hand.TryPlaceOrShift(new CardInstance(repo.GetCard("0152f1f7-1efd-40de-8de3-fdf936d793ed")!, CardTier.Bronze, null, "fl_prop"), 5));
+        Assert.True(pFlag.Hand.TryPlaceOrShift(new CardInstance(repo.GetCard("00ab28d4-c3d2-420e-ba71-b88bc29f4834")!, CardTier.Bronze, null, "fl_friend"), 6));
+        Assert.True(pFlag.Hand.TryPlaceOrShift(new CardInstance(repo.GetCard("0fc3f9d6-01ce-4793-8ece-b0e05ef6441e")!, CardTier.Bronze, null, "fl_ammo"), 7));
+        AuraEngine.RecalculateAuras(pFlag, null, RuleScope.OutOfCombat, 5, 1, repo);
+        Assert.Equal(5.0, flagship.GetAttribute("Multicast")); // 4 类齐全 → 1 + 4 = 5
+
+        // 7.5 饭团机 v102_19.0 & 负能阻断目镜 v102_19.0：0 假 SellPrice 光环，最高价值物品每 10 点 +1 多重
+        var riceTpl = LoadHistoricalTemplate(repo, cat, "6508a7c7-c5f1-445a-a822-da9c2ed10455", "v102_19.0");
+        var badbTpl = LoadHistoricalTemplate(repo, cat, "f049db80-1976-4767-8016-4680c8c56a9f", "v102_19.0");
+        Assert.Single(riceTpl.Auras);
+        Assert.Single(badbTpl.Auras);
+        Assert.DoesNotContain(riceTpl.Auras.Values, a => string.Equals(a.Action?.AttributeType, "SellPrice", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(badbTpl.Auras.Values, a => string.Equals(a.Action?.AttributeType, "SellPrice", StringComparison.OrdinalIgnoreCase));
+
+        var pRice = new PlayerState("triage_rice", "P1", HeroNames.Pygmalien, 1000, unlockedHandSlots: 10);
+        var rice = new CardInstance(riceTpl, CardTier.Silver, null, "rice_v102");
+        var highValCard = new CardInstance(repo.GetCard("0152f1f7-1efd-40de-8de3-fdf936d793ed")!, CardTier.Bronze, null, "rice_hv");
+        highValCard.ModifyAttribute("SellPrice", "Set", 30.0, permanent: true);
+        Assert.True(pRice.Hand.TryPlaceOrShift(rice, 0));
+        Assert.True(pRice.Hand.TryPlaceOrShift(highValCard, 2));
+        AuraEngine.RecalculateAuras(pRice, null, RuleScope.OutOfCombat, 7, 1, repo);
+        Assert.Equal(4.0, rice.GetAttribute("Multicast")); // 基础 1 + 30/10 = 4
+
+        // 7.6 食蕉臂 右 v111_20.2：敌方每损失 20% 生命值阶梯 +1 多重
+        var banTpl = LoadHistoricalTemplate(repo, cat, "9fadfce7-c118-48a2-81ea-0d64e3e16756", "v111_20.2");
+        Assert.Equal(4, banTpl.Auras.Count);
+        var pBan = new PlayerState("triage_ban_p1", "P1", HeroNames.Vanessa, 1000, unlockedHandSlots: 10);
+        var oppBan = new PlayerState("triage_ban_p2", "P2", HeroNames.Pygmalien, 1000, unlockedHandSlots: 10);
+        var banInst = new CardInstance(banTpl, CardTier.Legendary, null, "ban_202");
+        Assert.True(pBan.Hand.TryPlaceOrShift(banInst, 0));
+        AuraEngine.RecalculateAuras(pBan, oppBan, RuleScope.InCombat, 10, 1, repo);
+        double banFullHpMulti = banInst.GetAttribute("Multicast");
+        oppBan.CurrentHealth = 500; // 损失 50% → 命中 <=0.8 与 <=0.6 两条 (+2)
+        AuraEngine.RecalculateAuras(pBan, oppBan, RuleScope.InCombat, 10, 1, repo);
+        Assert.Equal(banFullHpMulti + 2.0, banInst.GetAttribute("Multicast"));
+        oppBan.CurrentHealth = 150; // 损失 85% → 命中全部 4 条 (+4)
+        AuraEngine.RecalculateAuras(pBan, oppBan, RuleScope.InCombat, 10, 1, repo);
+        Assert.Equal(banFullHpMulti + 4.0, banInst.GetAttribute("Multicast"));
+
+        // 7.7 简易板甲 v5_1.0.0：每 4/3/2 金币给护盾物品 +1 护盾，随品阶除数缩放
+        var plateTpl = LoadHistoricalTemplate(repo, cat, "1d0b3080-14a8-41c5-9449-9b48f46d4726", "v5_1.0.0");
+        var pPlate = new PlayerState("triage_plate", "P1", HeroNames.Pygmalien, 1000, unlockedHandSlots: 10) { Gold = 40 };
+        var plate = new CardInstance(plateTpl, CardTier.Silver, null, "plate_v5");
+        var shieldItem = new CardInstance(repo.GetCard("02d7a406-a6eb-4b46-8975-1f69b0fde428")!, CardTier.Bronze, null, "plate_sh");
+        Assert.True(pPlate.Hand.TryPlaceOrShift(plate, 0));
+        Assert.True(pPlate.Hand.TryPlaceOrShift(shieldItem, 2));
+        AuraEngine.RecalculateAuras(pPlate, null, RuleScope.OutOfCombat, 5, 1, repo);
+        Assert.Equal(35.0, shieldItem.GetAttribute("ShieldApplyAmount")); // 25 + 40/4 = 35
+        plate.SetTier(CardTier.Diamond);
+        AuraEngine.RecalculateAuras(pPlate, null, RuleScope.OutOfCombat, 5, 1, repo);
+        Assert.Equal(45.0, shieldItem.GetAttribute("ShieldApplyAmount")); // 25 + 40/2 = 45
+
+        // 7.8 全库 4,622 可玩历史态永久门禁：禁止任何 HistAura_* 动态缩放句式退化为无前置死常数 TFixedValue
+        var degraded = new List<string>();
+        foreach (var entry in cat.GetEntries())
+        {
+            if (!cat.TryGetCardDetail(entry.TemplateId, out var detail) || detail == null) continue;
+            foreach (var rev in detail.Revisions)
+            {
+                if (rev.IsCurrent) continue;
+                if (!cat.TryBuildPatch(entry.TemplateId, rev.StateKey, out var patch) || patch?.AurasOverride == null) continue;
+                foreach (var (aid, au) in patch.AurasOverride)
+                {
+                    if (au?.InternalName == null || !au.InternalName.StartsWith("HistAura_", StringComparison.Ordinal))
+                        continue;
+                    string desc = au.InternalDescription ?? string.Empty;
+                    if (!desc.Contains("for every", StringComparison.OrdinalIgnoreCase)
+                        && !desc.Contains("for each", StringComparison.OrdinalIgnoreCase)
+                        && !desc.Contains("per ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    var vNode = au.Action?.GetValueNode(GameDatabaseLoader.JsonOptions);
+                    if (vNode == null || !string.Equals(vNode.Type, "TFixedValue", StringComparison.Ordinal))
+                        continue;
+                    int multiPrereqGroup = patch.AurasOverride.Values.Count(o =>
+                        o != null
+                        && string.Equals(o.InternalDescription, desc, StringComparison.Ordinal)
+                        && o.Prerequisites is { Count: > 0 });
+                    if (multiPrereqGroup >= 2)
+                        continue;
+                    degraded.Add($"{entry.TitleZh}({entry.TemplateId})@{rev.StateKey}[{aid}]:{desc}");
+                }
+            }
+        }
+        Assert.True(degraded.Count == 0,
+            $"全库扫描发现 {degraded.Count} 条动态光环退化为死常数 TFixedValue：{string.Join(" | ", degraded.Take(10))}");
+    }
+
+    // ── 8. 自由落体模拟器 [v18.0] 飞行切换与全库 4,622 态 "this and adjacent" / "start or stop Flying" 门禁 ──
+
+    [Fact]
+    public void HistoricalFlyingToggle_AndThisAndAdjacent_NeverDropSelfOrStopFlying()
+    {
+        var repo = Repo.Value;
+        var cat = Catalog.Value;
+        Assert.True(cat.IsLoaded);
+
+        // 8.1 群友 v17.5 实报（B240）：自由落体模拟器 [v18.0]（"This and adjacent items start or stop Flying"）
+        //     必须编译为 TActionCardFlyingToggle + TTargetCardPositional(Neighbor, IncludeOrigin=true)，
+        //     真战斗中第 1 次触发同时让自身与左右相邻物品起飞、第 2 次触发同时让三者降落，且不影响非相邻物品。
+        const string freefallId = "62b6d48b-90e5-41a8-8fa1-aa6ba11a7303";
+        var freefallTpl = LoadHistoricalTemplate(repo, cat, freefallId, "v95_18.0");
+        Assert.True(freefallTpl.Abilities.TryGetValue("0", out var ffAb) && ffAb?.Action != null);
+        Assert.Equal("TActionCardFlyingToggle", ffAb!.Action!.Type);
+        Assert.Equal("TTargetCardPositional", ffAb.Action.Target?.Type);
+        Assert.Equal("Neighbor", ffAb.Action.Target?.TargetMode);
+        Assert.True(ffAb.Action.Target?.IncludeOrigin == true, "自由落体模拟器 v18.0 必须设置 IncludeOrigin=true 以包含自身");
+
+        var pFly = new PlayerState("triage_freefall", "P1", HeroNames.Vanessa, 1000, unlockedHandSlots: 10);
+        var leftNb = new CardInstance(repo.GetCard("004cb876-1ed2-4a4b-88d4-475cea76a03d")!, CardTier.Bronze, null, "ff_left");
+        var freefall = new CardInstance(freefallTpl, CardTier.Bronze, null, "ff_self");
+        var rightNb = new CardInstance(repo.GetCard("00ab28d4-c3d2-420e-ba71-b88bc29f4834")!, CardTier.Bronze, null, "ff_right");
+        var farCard = new CardInstance(repo.GetCard("0152f1f7-1efd-40de-8de3-fdf936d793ed")!, CardTier.Bronze, null, "ff_far");
+        Assert.True(pFly.Hand.TryPlaceOrShift(leftNb, 0));
+        Assert.True(pFly.Hand.TryPlaceOrShift(freefall, 1)); // Medium 占 1..2 槽
+        Assert.True(pFly.Hand.TryPlaceOrShift(rightNb, 3));
+        Assert.True(pFly.Hand.TryPlaceOrShift(farCard, 5));
+
+        Assert.False(leftNb.IsFlying);
+        Assert.False(freefall.IsFlying);
+        Assert.False(rightNb.IsFlying);
+        Assert.False(farCard.IsFlying);
+
+        var flyCtx = new RuleExecutionContext(repo, RuleScope.InCombat, pFly, null, new Random(20261218)) { SelfCard = freefall };
+        // 第 1 次触发：自身与左右相邻物品全部开始飞行（非相邻保持未飞）
+        AbilityExecutor.ExecuteAction(ffAb.Action!, freefall, flyCtx);
+        Assert.True(freefall.IsFlying, "自由落体模拟器第 1 次触发后自身应开始飞行");
+        Assert.True(leftNb.IsFlying, "自由落体模拟器第 1 次触发后左邻物品应开始飞行");
+        Assert.True(rightNb.IsFlying, "自由落体模拟器第 1 次触发后右邻物品应开始飞行");
+        Assert.False(farCard.IsFlying, "非相邻物品不应被自由落体模拟器影响");
+
+        // 第 2 次触发：自身与左右相邻物品全部停止飞行
+        AbilityExecutor.ExecuteAction(ffAb.Action!, freefall, flyCtx);
+        Assert.False(freefall.IsFlying, "自由落体模拟器第 2 次触发后自身应停止飞行");
+        Assert.False(leftNb.IsFlying, "自由落体模拟器第 2 次触发后左邻物品应停止飞行");
+        Assert.False(rightNb.IsFlying, "自由落体模拟器第 2 次触发后右邻物品应停止飞行");
+        Assert.False(farCard.IsFlying);
+
+        // 8.2 磁力护盾（MagShield）全部 3 个历史态："Your other items start or stop Flying" 必须编译为 TActionCardFlyingToggle
+        const string magShieldId = "c8e95316-8a46-43cd-8fc7-09ce609e8b38";
+        foreach (string sk in new[] { "v30_5.0.0", "v35_7.0", "v66_13.0" })
+        {
+            var magTpl = LoadHistoricalTemplate(repo, cat, magShieldId, sk);
+            Assert.True(magTpl.Abilities.TryGetValue("0", out var magAb) && magAb?.Action != null);
+            Assert.Equal("TActionCardFlyingToggle", magAb!.Action!.Type);
+        }
+
+        // 8.3 全库其余 4 张 "this and adjacent" 历史卡（Gamma Ray / Omega Ray / Kusarigama / Ulu Knife）共 15 态均须 IncludeOrigin=true
+        var thisAndAdjChecks = new (string Guid, string[] States)[]
+        {
+            ("0229faa7-2eec-4746-9134-ade4f3aebe45", ["v5_1.0.0", "v30_5.0.0", "v32_6.0", "v66_13.0"]),  // Gamma Ray
+            ("c1c4f8fc-548d-4ae6-bfca-1c7ea2aca212", ["v5_1.0.0", "v30_5.0.0", "v32_6.0", "v66_13.0"]),  // Omega Ray
+            ("cae6a187-7e4e-40fb-989b-4b84d59bda24", ["v16_3.0.0", "v26_4.0.0h3", "v32_6.0", "v59_12.0"]), // Kusarigama
+            ("e01e1043-3417-40f6-953e-d6a7357f2168", ["v39_8.0", "v41_8.0h2", "v54_11.0"])                // Ulu Knife
+        };
+        foreach (var (gid, states) in thisAndAdjChecks)
+        {
+            foreach (string sk in states)
+            {
+                var tpl = LoadHistoricalTemplate(repo, cat, gid, sk);
+                Assert.True(tpl.Abilities.TryGetValue("1", out var ab1) && ab1?.Action?.Target != null, $"{gid}@{sk} 缺少 Ab[1] 目标");
+                Assert.Equal("TTargetCardPositional", ab1!.Action!.Target!.Type);
+                Assert.Equal("Neighbor", ab1.Action.Target.TargetMode);
+                Assert.True(ab1.Action.Target.IncludeOrigin == true, $"{gid}@{sk} 的 'this and adjacent' 必须设置 IncludeOrigin=true");
+            }
+        }
+
+        // 真战斗执行乌鲁刀（Ulu Knife）v39_8.0 被动：触发后自身与左右相邻物品同步获得 +10 暴击率，非相邻不变
+        var uluTpl = LoadHistoricalTemplate(repo, cat, "e01e1043-3417-40f6-953e-d6a7357f2168", "v39_8.0");
+        var pUlu = new PlayerState("triage_ulu", "P1", HeroNames.Vanessa, 1000, unlockedHandSlots: 10);
+        var uluLeft = new CardInstance(repo.GetCard("004cb876-1ed2-4a4b-88d4-475cea76a03d")!, CardTier.Bronze, null, "ulu_l");
+        var uluSelf = new CardInstance(uluTpl, CardTier.Bronze, null, "ulu_s");
+        var uluRight = new CardInstance(repo.GetCard("00ab28d4-c3d2-420e-ba71-b88bc29f4834")!, CardTier.Bronze, null, "ulu_r");
+        var uluFar = new CardInstance(repo.GetCard("0152f1f7-1efd-40de-8de3-fdf936d793ed")!, CardTier.Bronze, null, "ulu_f");
+        Assert.True(pUlu.Hand.TryPlaceOrShift(uluLeft, 0));
+        Assert.True(pUlu.Hand.TryPlaceOrShift(uluSelf, 1));
+        Assert.True(pUlu.Hand.TryPlaceOrShift(uluRight, 2));
+        Assert.True(pUlu.Hand.TryPlaceOrShift(uluFar, 4));
+
+        double cL0 = uluLeft.GetAttribute("CritChance");
+        double cS0 = uluSelf.GetAttribute("CritChance");
+        double cR0 = uluRight.GetAttribute("CritChance");
+        double cF0 = uluFar.GetAttribute("CritChance");
+        var uluCtx = new RuleExecutionContext(repo, RuleScope.InCombat, pUlu, null, new Random(20261218)) { SelfCard = uluSelf };
+        AbilityExecutor.ExecuteAction(uluTpl.Abilities["1"].Action!, uluSelf, uluCtx);
+        Assert.Equal(cL0 + 10.0, uluLeft.GetAttribute("CritChance"));
+        Assert.Equal(cS0 + 10.0, uluSelf.GetAttribute("CritChance"));
+        Assert.Equal(cR0 + 10.0, uluRight.GetAttribute("CritChance"));
+        Assert.Equal(cF0, uluFar.GetAttribute("CritChance"));
+
+        // 8.4 降落伞（Parachute）全 6 态（含防跨卡误借 Daggerwing 伤害的 v72/v89）与匕首翼（Daggerwing）2 态：
+        //     "When your items start or stop Flying" 必须编译为 TTriggerOr([StartedFlying, StoppedFlying])
+        const string parachuteId = "0eda3b66-76dc-4a45-b3b7-5bb12d26c655";
+        foreach (string sk in new[] { "v30_5.0.0", "v31_5.1", "v35_7.0", "v66_13.0", "v72_14.0", "v89_17.0" })
+        {
+            var pTpl = LoadHistoricalTemplate(repo, cat, parachuteId, sk);
+            Assert.True(pTpl.Abilities.TryGetValue("0", out var pAb0) && pAb0?.Trigger != null && pAb0.Action != null);
+            Assert.Equal("TTriggerOr", pAb0!.Trigger!.Type);
+            var subTypes = (pAb0.Trigger.Triggers ?? []).Select(t => t.Type ?? string.Empty).ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("TTriggerOnCardStartedFlying", subTypes);
+            Assert.Contains("TTriggerOnCardStoppedFlying", subTypes);
+            Assert.Equal("RegenApplyAmount", pAb0.Action!.AttributeType);
+        }
+
+        const string daggerwingId = "2ed1cf1e-8b89-490d-8ae8-7ea0662a4334";
+        foreach (string sk in new[] { "v30_5.0.0", "v39_8.0" })
+        {
+            var dTpl = LoadHistoricalTemplate(repo, cat, daggerwingId, sk);
+            Assert.True(dTpl.Abilities.TryGetValue("1", out var dAb1) && dAb1?.Trigger != null);
+            Assert.Equal("TTriggerOr", dAb1!.Trigger!.Type);
+            var subTypes = (dAb1.Trigger.Triggers ?? []).Select(t => t.Type ?? string.Empty).ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("TTriggerOnCardStartedFlying", subTypes);
+            Assert.Contains("TTriggerOnCardStoppedFlying", subTypes);
+        }
+
+        // 8.5 全库 4,622 可玩历史态永久门禁：
+        //     0 条 "start or stop flying" 动作漏编译为 TActionCardFlyingToggle；
+        //     0 条 "when ... start or stop flying" 触发器缺失双向 TTriggerOr；
+        //     0 条 "this/it and adjacent" 历史动作或光环丢失 IncludeOrigin=true。
+        var triggerPrefixRegex = new Regex(@"^(?:when|at|if|the first)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        var thisAndAdjRegex = new Regex(@"\b(?:this(?:\s+item)?|it(?:self)?)\s+and\s+adjacent\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        static void CollectActionTypes(RuleNode? node, HashSet<string> types)
+        {
+            if (node == null) return;
+            if (!string.IsNullOrEmpty(node.Type)) types.Add(node.Type);
+            if (node.Actions != null)
+            {
+                foreach (var sub in node.Actions) CollectActionTypes(sub, types);
+            }
+        }
+
+        static void CollectPositionalTargets(RuleNode? node, List<RuleNode> targets)
+        {
+            if (node == null) return;
+            if (string.Equals(node.Type, "TTargetCardPositional", StringComparison.Ordinal))
+                targets.Add(node);
+            if (node.Target != null) CollectPositionalTargets(node.Target, targets);
+            if (node.Actions != null)
+            {
+                foreach (var sub in node.Actions) CollectPositionalTargets(sub, targets);
+            }
+        }
+
+        var violations = new List<string>();
+        foreach (var entry in cat.GetEntries())
+        {
+            if (!cat.TryGetCardDetail(entry.TemplateId, out var detail) || detail == null) continue;
+            foreach (var rev in detail.Revisions)
+            {
+                if (rev.IsCurrent) continue;
+                if (!cat.TryBuildPatch(entry.TemplateId, rev.StateKey, out var patch) || patch == null) continue;
+
+                if (patch.AbilitiesOverride != null)
+                {
+                    foreach (var (aid, ab) in patch.AbilitiesOverride)
+                    {
+                        if (ab == null) continue;
+                        string desc = (ab.InternalDescription ?? string.Empty).ToLowerInvariant();
+                        int commaIdx = desc.IndexOf(',');
+                        string head = commaIdx >= 0 ? desc[..commaIdx] : string.Empty;
+                        string body = (commaIdx >= 0 && triggerPrefixRegex.IsMatch(desc)) ? desc[(commaIdx + 1)..] : desc;
+
+                        if (body.Contains("start", StringComparison.Ordinal)
+                            && body.Contains("stop", StringComparison.Ordinal)
+                            && body.Contains("flying", StringComparison.Ordinal))
+                        {
+                            var actTypes = new HashSet<string>(StringComparer.Ordinal);
+                            CollectActionTypes(ab.Action, actTypes);
+                            if (!actTypes.Contains("TActionCardFlyingToggle"))
+                                violations.Add($"FLY_ACT:{entry.TitleZh}@{rev.StateKey}[{aid}]");
+                        }
+
+                        if (head.Contains("start", StringComparison.Ordinal)
+                            && head.Contains("stop", StringComparison.Ordinal)
+                            && head.Contains("flying", StringComparison.Ordinal))
+                        {
+                            bool okTrig = string.Equals(ab.Trigger?.Type, "TTriggerOr", StringComparison.Ordinal)
+                                && (ab.Trigger?.Triggers?.Any(t => t.Type == "TTriggerOnCardStartedFlying") ?? false)
+                                && (ab.Trigger?.Triggers?.Any(t => t.Type == "TTriggerOnCardStoppedFlying") ?? false);
+                            if (!okTrig)
+                                violations.Add($"FLY_TRIG:{entry.TitleZh}@{rev.StateKey}[{aid}]");
+                        }
+
+                        if (thisAndAdjRegex.IsMatch(body)
+                            && (ab.InternalName ?? string.Empty).StartsWith("HistAbility_", StringComparison.Ordinal))
+                        {
+                            var posTargets = new List<RuleNode>();
+                            CollectPositionalTargets(ab.Action, posTargets);
+                            if (posTargets.Count == 0 || posTargets.Any(t => t.IncludeOrigin != true))
+                                violations.Add($"THIS_ADJ_AB:{entry.TitleZh}@{rev.StateKey}[{aid}]");
+                        }
+                    }
+                }
+
+                if (patch.AurasOverride != null)
+                {
+                    foreach (var (aid, au) in patch.AurasOverride)
+                    {
+                        if (au == null) continue;
+                        string desc = au.InternalDescription ?? string.Empty;
+                        if (thisAndAdjRegex.IsMatch(desc))
+                        {
+                            var posTargets = new List<RuleNode>();
+                            CollectPositionalTargets(au.Action, posTargets);
+                            if (posTargets.Count == 0 || posTargets.Any(t => t.IncludeOrigin != true))
+                                violations.Add($"THIS_ADJ_AU:{entry.TitleZh}@{rev.StateKey}[{aid}]");
+                        }
+                    }
+                }
+            }
+        }
+
+        Assert.True(violations.Count == 0,
+            $"全库 4,622 飞行切换与 'this and adjacent' 门禁发现 {violations.Count} 处违规：{string.Join(" | ", violations.Take(10))}");
     }
 }

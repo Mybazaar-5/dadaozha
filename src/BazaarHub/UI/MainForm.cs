@@ -9,12 +9,43 @@ using BazaarHub.Services;
 namespace BazaarHub.UI;
 
 /// <summary>
+/// 主窗体侧边栏 / 顶栏及云存档弹窗在指定 DPI 下的权威像素度量（单一真源：运行时与 --self-test 共用，彻底杜绝 4K 200%/250% 裁切）。
+/// </summary>
+public readonly record struct HubChromeDpiMetrics(
+    int SidebarWidth,
+    int BrandPanelHeight,
+    int NavButtonHeight,
+    int SidebarSponsorBtnHeight,
+    int SidebarQqBtnHeight,
+    int TopPillHeight,
+    int CloudInputHeight,
+    int CloudLoginBtnHeight,
+    int CloudUploadBtnHeight,
+    int CloudRestoreRowHeight,
+    int CloudPillHeight,
+    int CloudActionBtnMinHeight);
+
+/// <summary>
 /// 大盗扎自建服启动器主窗体。
 /// 采用「暗黑黑曜石 × 暖鎏金」现代桌面架构：DWM 暗黑原生标题栏、精致左侧矢量导航栏、
 /// 顶部全局状态条（含醒目 Steam PTR 测试服提示胶囊、实时节点状态与目录状态）以及无闪烁 4 页平滑内容舞台。
 /// </summary>
 public sealed class MainForm : Form
 {
+    public static HubChromeDpiMetrics ComputeChromeDpiMetrics(float dpi) => new(
+        SidebarWidth: HubDpiLayout.ScalePx(240, dpi),
+        BrandPanelHeight: HubDpiLayout.ScalePx(86, dpi),
+        NavButtonHeight: HubDpiLayout.ScalePx(46, dpi),
+        SidebarSponsorBtnHeight: HubDpiLayout.ScalePx(38, dpi),
+        SidebarQqBtnHeight: HubDpiLayout.ScalePx(36, dpi),
+        TopPillHeight: HubDpiLayout.ScalePx(28, dpi),
+        CloudInputHeight: HubDpiLayout.ScalePx(40, dpi),
+        CloudLoginBtnHeight: HubDpiLayout.ScalePx(46, dpi),
+        CloudUploadBtnHeight: HubDpiLayout.ScalePx(48, dpi),
+        CloudRestoreRowHeight: HubDpiLayout.ScalePx(46, dpi),
+        CloudPillHeight: HubDpiLayout.ScalePx(26, dpi),
+        CloudActionBtnMinHeight: HubDpiLayout.ScalePx(36, dpi));
+
     /// <summary>Phase 2 双端 100% 同构层 A 四栏导航契约（同名、同位、同序）。</summary>
     public static readonly string[] UnifiedNavTitles =
     {
@@ -39,6 +70,8 @@ public sealed class MainForm : Form
     private readonly CloudSaveSyncService _cloudSaveService;
     private readonly ToolTip _toolTip = HubTheme.CreateDarkToolTip();
 
+    private readonly TableLayoutPanel _mainSplit;
+    private readonly Panel _brandPanel;
     private readonly NavSidebarButton _navLaunch;
     private readonly NavSidebarButton _navSync;
     private readonly NavSidebarButton _navWorkshop;
@@ -108,7 +141,7 @@ public sealed class MainForm : Form
 
         HandleCreated += (_, _) => HubTheme.ApplyDarkWindowChrome(this);
 
-        var mainSplit = new TableLayoutPanel
+        _mainSplit = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
@@ -116,9 +149,9 @@ public sealed class MainForm : Form
             BackColor = HubTheme.BgWindow,
             Margin = new Padding(0)
         };
-        HubTheme.EnableDoubleBuffer(mainSplit);
-        mainSplit.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 240));
-        mainSplit.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        HubTheme.EnableDoubleBuffer(_mainSplit);
+        _mainSplit.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 240));
+        _mainSplit.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         // ── 1. 左侧黑曜石现代导航栏 ──────────────────────────────────────
         var sidebar = new Panel
@@ -134,13 +167,13 @@ public sealed class MainForm : Form
             e.Graphics.DrawLine(pen, sidebar.Width - 1, 0, sidebar.Width - 1, sidebar.Height);
         };
 
-        var brandPanel = new Panel
+        _brandPanel = new Panel
         {
             Dock = DockStyle.Top,
             Height = 86,
             BackColor = HubTheme.BgSidebar
         };
-        brandPanel.Paint += PaintBrandHeader;
+        _brandPanel.Paint += PaintBrandHeader;
 
         var navContainer = new TableLayoutPanel
         {
@@ -304,7 +337,7 @@ public sealed class MainForm : Form
         sidebar.Controls.Add(footerWrap);
         sidebar.Controls.Add(communityWrap);
         sidebar.Controls.Add(navContainer);
-        sidebar.Controls.Add(brandPanel);
+        sidebar.Controls.Add(_brandPanel);
 
         // ── 2. 右侧主区域（顶部全局状态条 + 无闪烁内容舞台）───────────────
         var rightArea = new TableLayoutPanel
@@ -430,9 +463,9 @@ public sealed class MainForm : Form
 
         WireEvents();
 
-        mainSplit.Controls.Add(sidebar, 0, 0);
-        mainSplit.Controls.Add(rightArea, 1, 0);
-        Controls.Add(mainSplit);
+        _mainSplit.Controls.Add(sidebar, 0, 0);
+        _mainSplit.Controls.Add(rightArea, 1, 0);
+        Controls.Add(_mainSplit);
 
         AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -445,10 +478,65 @@ public sealed class MainForm : Form
             logicalMinSize: new Size(960, 600),
             isClientSize: false);
 
+        HandleCreated += (_, _) => ApplyMainChromeDpiMetrics();
+        Shown += (_, _) => ApplyMainChromeDpiMetrics();
+        DpiChanged += (_, _) =>
+        {
+            if (!IsClosingOrDisposed && IsHandleCreated)
+            {
+                try { BeginInvoke((Action)ApplyMainChromeDpiMetrics); } catch { }
+            }
+        };
+        ApplyMainChromeDpiMetrics();
+
         SelectPage(0);
 
         Shown += async (_, _) => await InitializeOnStartupAsync();
         FormClosing += OnMainFormClosing;
+    }
+
+    private void ApplyMainChromeDpiMetrics()
+    {
+        if (IsClosingOrDisposed) return;
+
+        float dpi = DeviceDpi > 0 ? DeviceDpi : HubDpiLayout.BaseDpi;
+        HubChromeDpiMetrics m = ComputeChromeDpiMetrics(dpi);
+
+        SuspendLayout();
+        try
+        {
+            // 根治 TableLayoutPanel Absolute 列宽在 4K 200%/250% 下不随 DPI 缩放导致左侧栏被挤扁
+            if (_mainSplit.ColumnStyles.Count > 0)
+            {
+                _mainSplit.ColumnStyles[0].SizeType = SizeType.Absolute;
+                _mainSplit.ColumnStyles[0].Width = m.SidebarWidth;
+            }
+            _brandPanel.Height = m.BrandPanelHeight;
+
+            foreach (NavSidebarButton nav in new[] { _navLaunch, _navSync, _navWorkshop, _navDiag })
+            {
+                nav.Height = m.NavButtonHeight;
+            }
+
+            int sponsorH = Math.Max(m.SidebarSponsorBtnHeight, _btnSidebarSponsor.GetPreferredSize(Size.Empty).Height);
+            _btnSidebarSponsor.MinimumSize = new Size(0, sponsorH);
+            _btnSidebarSponsor.Height = sponsorH;
+
+            int qqH = Math.Max(m.SidebarQqBtnHeight, _btnSidebarQqGroup.GetPreferredSize(Size.Empty).Height);
+            _btnSidebarQqGroup.MinimumSize = new Size(0, qqH);
+            _btnSidebarQqGroup.Height = qqH;
+
+            foreach (StatusPill pill in new[] { _topPtrPill, _topServerPill, _topGamePill, _topVersionPill })
+            {
+                Size pref = pill.GetPreferredSize(Size.Empty);
+                int pillH = Math.Max(m.TopPillHeight, pref.Height);
+                pill.Size = new Size(Math.Max(pill.Width, pref.Width), pillH);
+            }
+        }
+        finally
+        {
+            ResumeLayout(true);
+        }
     }
 
     /// <summary>
@@ -2659,12 +2747,17 @@ public sealed class MainForm : Form
         {
             string? serverBase = ResolveOssApiServerBase();
             string? gameDir = _gameInstall?.IsValidGameInstall == true ? _gameInstall.GameDirectory : null;
+            (string hubExeDir, string packageRootDir) = OssOnlineUpdateService.ResolveHubLayoutDirectories(AppContext.BaseDirectory);
 
             AppendLog("[在线更新] 开始检查在线更新...");
+            if (!string.Equals(hubExeDir, packageRootDir, StringComparison.OrdinalIgnoreCase))
+            {
+                AppendLog($"[在线更新] 已识别整包目录结构：启动器={hubExeDir}，包根目录={packageRootDir}");
+            }
             OssUpdateCheckResult check = await _ossUpdateService.CheckForUpdatesAsync(
                 serverBase,
                 gameDir,
-                AppContext.BaseDirectory,
+                hubExeDir,
                 _preset,
                 _formCts.Token);
             if (IsClosingOrDisposed) return;
@@ -2735,14 +2828,20 @@ public sealed class MainForm : Form
             });
 
             bool updatesBundledServer = check.ChangedFiles.Any(f =>
-                string.Equals(f.TargetScope, "hub", StringComparison.OrdinalIgnoreCase) &&
-                (f.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/').StartsWith("server/", StringComparison.OrdinalIgnoreCase));
+            {
+                if (!string.Equals(f.TargetScope, "hub", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                string rel = (f.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+                return rel.StartsWith("server/", StringComparison.OrdinalIgnoreCase)
+                    || rel.StartsWith("data/", StringComparison.OrdinalIgnoreCase)
+                    || rel.StartsWith("ghost_pool_balanced", StringComparison.OrdinalIgnoreCase);
+            });
             bool stoppedStandaloneForUpdate = false;
 
             OssDeltaApplyResult apply = await _ossUpdateService.ApplyDeltaUpdateAsync(
                 check,
                 gameDir,
-                AppContext.BaseDirectory,
+                hubExeDir,
                 progress,
                 AppendLog,
                 _formCts.Token,
@@ -4806,6 +4905,7 @@ public sealed class MainForm : Form
 
         // 未登录态控件
         private readonly GoldTextBox _txtUsername;
+        private readonly Panel _pwdBoxWrap;
         private readonly TextBox _txtPassword;
         private readonly GoldButton _btnTogglePwd;
         private readonly GoldButton _btnLogin;
@@ -5003,18 +5103,17 @@ public sealed class MainForm : Form
             pwdRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             bool pwdFocused = false;
-            var pwdBoxWrap = new Panel
+            _pwdBoxWrap = new Panel
             {
                 Dock = DockStyle.Fill,
-                MinimumSize = new Size(0, 38),
+                MinimumSize = new Size(0, 40),
                 BackColor = HubTheme.BgInput,
-                Padding = new Padding(10, 8, 10, 8),
                 Margin = new Padding(0, 0, 8, 0)
             };
-            pwdBoxWrap.Paint += (_, e) =>
+            _pwdBoxWrap.Paint += (_, e) =>
             {
                 using var pen = new Pen(pwdFocused ? HubTheme.Gold : HubTheme.BorderSubtle, 1.2f);
-                e.Graphics.DrawRectangle(pen, 0, 0, pwdBoxWrap.Width - 1, pwdBoxWrap.Height - 1);
+                e.Graphics.DrawRectangle(pen, 0, 0, _pwdBoxWrap.Width - 1, _pwdBoxWrap.Height - 1);
             };
 
             _txtPassword = new TextBox
@@ -5023,12 +5122,11 @@ public sealed class MainForm : Form
                 BackColor = HubTheme.BgInput,
                 ForeColor = HubTheme.TextPrimary,
                 Font = HubTheme.FontBody,
-                Dock = DockStyle.Fill,
                 UseSystemPasswordChar = true,
                 PlaceholderText = "输入登录密码（请牢记此密码）"
             };
-            _txtPassword.GotFocus += (_, _) => { pwdFocused = true; pwdBoxWrap.Invalidate(); };
-            _txtPassword.LostFocus += (_, _) => { pwdFocused = false; pwdBoxWrap.Invalidate(); };
+            _txtPassword.GotFocus += (_, _) => { pwdFocused = true; _pwdBoxWrap.Invalidate(); };
+            _txtPassword.LostFocus += (_, _) => { pwdFocused = false; _pwdBoxWrap.Invalidate(); };
             _txtPassword.KeyDown += async (_, e) =>
             {
                 if (e.KeyCode == Keys.Enter && !_busy)
@@ -5037,8 +5135,10 @@ public sealed class MainForm : Form
                     await HandleLoginClickAsync();
                 }
             };
-            pwdBoxWrap.Click += (_, _) => _txtPassword.Focus();
-            pwdBoxWrap.Controls.Add(_txtPassword);
+            _pwdBoxWrap.Click += (_, _) => _txtPassword.Focus();
+            _pwdBoxWrap.Resize += (_, _) => LayoutPasswordInner();
+            _pwdBoxWrap.DpiChangedAfterParent += (_, _) => LayoutPasswordInner();
+            _pwdBoxWrap.Controls.Add(_txtPassword);
 
             _btnTogglePwd = new GoldButton
             {
@@ -5046,7 +5146,7 @@ public sealed class MainForm : Form
                 Variant = GoldButtonVariant.SubtleDark,
                 AutoSize = true,
                 LogicalMinWidth = 74,
-                LogicalMinHeight = 38,
+                LogicalMinHeight = 40,
                 Margin = new Padding(0)
             };
             _btnTogglePwd.Click += (_, _) =>
@@ -5056,7 +5156,7 @@ public sealed class MainForm : Form
                 _txtPassword.Focus();
             };
 
-            pwdRow.Controls.Add(pwdBoxWrap, 0, 0);
+            pwdRow.Controls.Add(_pwdBoxWrap, 0, 0);
             pwdRow.Controls.Add(_btnTogglePwd, 1, 0);
             loginLayout.Controls.Add(pwdRow);
 
@@ -5299,8 +5399,8 @@ public sealed class MainForm : Form
                 Variant = GoldButtonVariant.PrimaryGold,
                 Font = HubTheme.FontSectionTitle,
                 Dock = DockStyle.Top,
-                Height = 46,
-                LogicalMinHeight = 44,
+                Height = 48,
+                LogicalMinHeight = 46,
                 CornerRadius = 8,
                 Margin = new Padding(0, 0, 0, 10)
             };
@@ -5309,7 +5409,8 @@ public sealed class MainForm : Form
             var restoreRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 46,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = Color.Transparent,
@@ -5317,6 +5418,7 @@ public sealed class MainForm : Form
             };
             restoreRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
             restoreRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
+            restoreRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             _btnRestoreLatest = new GoldButton
             {
@@ -5324,7 +5426,7 @@ public sealed class MainForm : Form
                 Variant = GoldButtonVariant.OutlineGold,
                 Font = HubTheme.FontSectionTitle,
                 Dock = DockStyle.Fill,
-                LogicalMinHeight = 44,
+                LogicalMinHeight = 46,
                 CornerRadius = 8,
                 Enabled = false,
                 Margin = new Padding(0, 0, 6, 0)
@@ -5337,7 +5439,7 @@ public sealed class MainForm : Form
                 Variant = GoldButtonVariant.SubtleDark,
                 Font = HubTheme.FontBodyBold,
                 Dock = DockStyle.Fill,
-                LogicalMinHeight = 44,
+                LogicalMinHeight = 46,
                 CornerRadius = 8,
                 Enabled = false,
                 Margin = new Padding(6, 0, 0, 0)
@@ -5410,11 +5512,84 @@ public sealed class MainForm : Form
                 logicalMinSize: new Size(500, 440),
                 isClientSize: true);
 
+            HandleCreated += (_, _) => ApplyCloudDialogDpiMetrics();
+            Shown += (_, _) => ApplyCloudDialogDpiMetrics();
+            DpiChanged += (_, _) =>
+            {
+                if (!IsDisposed && !Disposing && IsHandleCreated)
+                {
+                    try { BeginInvoke((Action)ApplyCloudDialogDpiMetrics); } catch { }
+                }
+            };
+            ApplyCloudDialogDpiMetrics();
+
             Shown += async (_, _) => await InitializeViewAsync();
             FormClosing += (_, _) =>
             {
                 try { _dialogCts.Cancel(); } catch { }
             };
+        }
+
+        private void LayoutPasswordInner()
+        {
+            if (_pwdBoxWrap.IsDisposed || _txtPassword.IsDisposed) return;
+            int padX = HubTheme.Scale(_pwdBoxWrap, 10);
+            int innerH = _txtPassword.PreferredHeight;
+            int y = Math.Max(4, (_pwdBoxWrap.ClientSize.Height - innerH) / 2);
+            _txtPassword.SetBounds(padX, y, Math.Max(20, _pwdBoxWrap.ClientSize.Width - padX * 2), innerH);
+        }
+
+        private void ApplyCloudDialogDpiMetrics()
+        {
+            if (IsDisposed || Disposing) return;
+
+            float dpi = DeviceDpi > 0 ? DeviceDpi : HubDpiLayout.BaseDpi;
+            HubChromeDpiMetrics m = ComputeChromeDpiMetrics(dpi);
+
+            SuspendLayout();
+            try
+            {
+                int userInputH = Math.Max(m.CloudInputHeight, _txtUsername.GetPreferredSize(Size.Empty).Height);
+                _txtUsername.MinimumSize = new Size(0, userInputH);
+                _txtUsername.Height = userInputH;
+
+                int pwdH = Math.Max(m.CloudInputHeight, _txtPassword.PreferredHeight + HubTheme.Scale(this, 16));
+                _pwdBoxWrap.MinimumSize = new Size(0, pwdH);
+                _pwdBoxWrap.Height = pwdH;
+                LayoutPasswordInner();
+
+                int togglePwdH = Math.Max(pwdH, _btnTogglePwd.GetPreferredSize(Size.Empty).Height);
+                _btnTogglePwd.MinimumSize = new Size(0, togglePwdH);
+
+                int loginH = Math.Max(m.CloudLoginBtnHeight, _btnLogin.GetPreferredSize(Size.Empty).Height);
+                _btnLogin.MinimumSize = new Size(0, loginH);
+                _btnLogin.Height = loginH;
+
+                Size pillPref = _pillCloudState.GetPreferredSize(Size.Empty);
+                int cloudPillH = Math.Max(m.CloudPillHeight, pillPref.Height);
+                _pillCloudState.Size = new Size(Math.Max(_pillCloudState.Width, pillPref.Width), cloudPillH);
+
+                int uploadH = Math.Max(m.CloudUploadBtnHeight, _btnUpload.GetPreferredSize(Size.Empty).Height);
+                _btnUpload.MinimumSize = new Size(0, uploadH);
+                _btnUpload.Height = uploadH;
+
+                int restoreH = Math.Max(
+                    m.CloudRestoreRowHeight,
+                    Math.Max(_btnRestoreLatest.GetPreferredSize(Size.Empty).Height, _btnRestorePrevious.GetPreferredSize(Size.Empty).Height));
+                _btnRestoreLatest.MinimumSize = new Size(0, restoreH);
+                _btnRestoreLatest.Height = restoreH;
+                _btnRestorePrevious.MinimumSize = new Size(0, restoreH);
+                _btnRestorePrevious.Height = restoreH;
+
+                int actMinH = Math.Max(m.CloudActionBtnMinHeight, _btnRefresh.GetPreferredSize(Size.Empty).Height);
+                _btnRefresh.MinimumSize = new Size(0, actMinH);
+                _btnLogout.MinimumSize = new Size(0, actMinH);
+                _btnClose.MinimumSize = new Size(0, Math.Max(m.CloudActionBtnMinHeight, _btnClose.GetPreferredSize(Size.Empty).Height));
+            }
+            finally
+            {
+                ResumeLayout(true);
+            }
         }
 
         private async Task InitializeViewAsync()

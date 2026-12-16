@@ -2750,14 +2750,707 @@ def run_self_test_il2cpp_reflection(
         print("  good_vios:", good_vios, file=sys.stderr)
         return 1
 
+    arm64_st_ok, arm64_st_msg = _self_test_arm64_prologue_decoder()
+    if not arm64_st_ok:
+        print(f"[compat_doctor] ❌ ARM64_PROLOGUE_SELF_TEST_FAILED: {arm64_st_msg}", file=sys.stderr)
+        return 1
+
     print(
         f"[compat_doctor] IL2CPP_REFLECTION_SELF_TEST_PASSED=True "
         f"(6/6 致命反射地雷 100% 精准拦住: A-Class ExplicitInterface ReturnToPool={has_a_explicit}, "
         f"ZeroHit HideAllTooltips={has_b_hide}, WrongNamespace CanvasHider={has_wrong_ns}, "
         f"PropAsField Tween.active={has_prop_field}, ArityMismatch DisableDevice(1)={has_arity}, "
-        f"MultilineWrapped={has_multiline}; 正向 0 误报, apkMetaStrings={len(apk_meta):,})"
+        f"MultilineWrapped={has_multiline}; 正向 0 误报, apkMetaStrings={len(apk_meta):,}; "
+        f"ARM64序言解码自证={arm64_st_msg})"
     )
     return 0
+
+
+# ============================================================================
+# Stage 5 (v17.4): ARM64 真机二进制序言铁闸 & 跨端档位预设真源零漂移铁闸
+# ============================================================================
+
+
+def _arm64_sext(val: int, bits: int) -> int:
+    sign = 1 << (bits - 1)
+    return (val & (sign - 1)) - (val & sign)
+
+
+def validate_arm64_hook_prologue(insns: tuple[int, int, int, int]) -> tuple[bool, str]:
+    """
+    1:1 等价复刻 E:\\thebazaar-android\\native-hook\\bazaar_mod_bridge.cpp::ValidateArm64HookPrologue：
+      1) 拒挂前 4 条指令（16B）含 RET/RETAA/RETAB 或前 3 条指令含无条件尾调 B / BR Xn 的短函数；
+      2) 拒挂前 4 条指令中存在 B/BL/B.cond/CBZ/CBNZ/TBZ/TBNZ 目标落入 [0, 16) 的函数；
+      3) 拒挂前 4 条指令含 FP/SIMD/LDRSW/PRFM PC-relative literal LDR 的函数（防 Dobby 直接 abort）。
+    """
+    for i in range(4):
+        w = int(insns[i]) & 0xFFFFFFFF
+        # 1a. RET / RETAA / RETAB
+        if (w & 0xFFFFFC1F) == 0xD65F0000 or w == 0xD65F0BFF or w == 0xD65F0FFF:
+            return False, f"insn[{i}]=0x{w:08x} 为 RET/RETAA/RETAB（短函数 <=16B）"
+        # 1b. 前 3 条指令（<=12B）无条件尾调 B 或间接尾跳 BR Xn
+        if i < 3 and ((w & 0xFC000000) == 0x14000000 or (w & 0xFFFFFC1F) == 0xD61F0000):
+            return False, f"insn[{i}]=0x{w:08x} 为 <=12B 无条件尾调 B/BR"
+        # 2. B / BL / B.cond / CBZ / CBNZ / TBZ / TBNZ 目标落入 [0, 16)
+        if (w & 0x7C000000) == 0x14000000:
+            tgt = i * 4 + _arm64_sext(w & 0x03FFFFFF, 26) * 4
+            if 0 <= tgt < 16:
+                return False, f"insn[{i}]=0x{w:08x} B/BL 目标落入前 16B (tgt={tgt})"
+        elif (w & 0xFF000010) == 0x54000000 or (w & 0x7E000000) == 0x34000000:
+            tgt = i * 4 + _arm64_sext((w >> 5) & 0x7FFFF, 19) * 4
+            if 0 <= tgt < 16:
+                return False, f"insn[{i}]=0x{w:08x} B.cond/CBZ/CBNZ 目标落入前 16B (tgt={tgt})"
+        elif (w & 0x7E000000) == 0x36000000:
+            tgt = i * 4 + _arm64_sext((w >> 5) & 0x3FFF, 14) * 4
+            if 0 <= tgt < 16:
+                return False, f"insn[{i}]=0x{w:08x} TBZ/TBNZ 目标落入前 16B (tgt={tgt})"
+        # 3. FP / SIMD / LDRSW / PRFM PC-relative literal LDR
+        if (w & 0x3B000000) == 0x18000000 and (((w >> 26) & 1) != 0 or ((w >> 30) & 3) >= 2):
+            return False, f"insn[{i}]=0x{w:08x} 含 Dobby 不支持的浮点/SIMD/LDRSW 字面量 LDR"
+    return True, "OK"
+
+
+def _self_test_arm64_prologue_decoder() -> tuple[bool, str]:
+    """正反例自证 ARM64 序言解码器覆盖全部 4 类致命拒挂条件 + 1 组真机 Button.Press 合规序言。"""
+    cases = [
+        # 真实 Button.OnPointerClick(1) 机器码：insn[3]=0xd65f03c0 RET
+        ("RET_16B", (0xB40000A1, 0xB9418828, 0x34000048, 0xD65F03C0), False),
+        # <=12B 无条件尾调 B
+        ("TAIL_B_12B", (0xAA0003F3, 0x14000100, 0xD503201F, 0xD503201F), False),
+        # 前 16B 内部短跳 CBZ X0, +8 -> tgt=12
+        ("BRANCH_IN_16B", (0xD503201F, 0xB4000040, 0xD503201F, 0xD503201F), False),
+        # SIMD/FP PC-relative literal LDR D0, #0x40 (0x5C000200)
+        ("FP_LITERAL_LDR", (0x5C000200, 0xD503201F, 0xD503201F, 0xD503201F), False),
+        # 真实 Button.Press(0) 合规序言
+        ("VALID_PRESS", (0xF81E0FFE, 0xA9014FF4, 0x90006A94, 0xAA0003F3), True),
+    ]
+    for name, insns, expected_ok in cases:
+        ok, reason = validate_arm64_hook_prologue(insns)
+        if ok != expected_ok:
+            return False, f"case {name} expected={expected_ok} got={ok} ({reason})"
+    return True, "5/5 PASS"
+
+
+def _parse_arm64_elf_layout(so_bytes: bytes) -> dict[str, Any] | None:
+    if len(so_bytes) < 64 or so_bytes[:4] != b"\x7fELF" or so_bytes[4] != 2:
+        return None
+    e_machine = struct.unpack_from("<H", so_bytes, 18)[0]
+    if e_machine != 0xB7:  # EM_AARCH64
+        return None
+    e_phoff, e_shoff = struct.unpack_from("<QQ", so_bytes, 32)
+    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHHHH", so_bytes, 54)
+    loads: list[tuple[int, int, int]] = []
+    for i in range(e_phnum):
+        pt, _, poff, pvaddr, _, pfsz, _, _ = struct.unpack_from("<IIQQQQQQ", so_bytes, e_phoff + i * e_phentsize)
+        if pt == 1:
+            loads.append((pvaddr, pvaddr + pfsz, poff))
+    shstr_off = struct.unpack_from("<Q", so_bytes, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+    rela_off = rela_sz = 0
+    rodata_va = rodata_off = rodata_sz = 0
+    for i in range(e_shnum):
+        sh_name, _, _, sh_addr, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", so_bytes, e_shoff + i * e_shentsize)
+        end = so_bytes.find(b"\0", shstr_off + sh_name)
+        sname = so_bytes[shstr_off + sh_name : end].decode("ascii", errors="ignore")
+        if sname == ".rela.dyn":
+            rela_off, rela_sz = sh_offset, sh_size
+        elif sname == ".rodata":
+            rodata_va, rodata_off, rodata_sz = sh_addr, sh_offset, sh_size
+    return {
+        "loads": loads,
+        "rela_off": rela_off,
+        "rela_sz": rela_sz,
+        "rodata_va": rodata_va,
+        "rodata_off": rodata_off,
+        "rodata_sz": rodata_sz,
+    }
+
+
+def _elf_va_to_off(loads: list[tuple[int, int, int]], va: int) -> int | None:
+    for v0, v1, off0 in loads:
+        if v0 <= va < v1:
+            return off0 + (va - v0)
+    return None
+
+
+def _build_il2cpp_v39_method_rva_index(
+    meta: bytes,
+    so_bytes: bytes,
+    elf_layout: dict[str, Any],
+) -> tuple[dict[str, list[int]], dict[str, list[int]], list[str], list[str], dict[tuple[int, str, int], list[int]]]:
+    """
+    纯 Python 解析 Unity 6 / IL2CPP v38+ global-metadata.dat 与 arm64-v8a libil2cpp.so：
+    通过 .rela.dyn R_AARCH64_RELATIVE 定位全部 Il2CppCodeGenModule.methodPointers，
+    并按 methodDef.token (rid = (token & 0x00FFFFFF) - 1) 精确映射每个方法的 ARM64 RVA。
+    """
+    magic, ver = struct.unpack_from("<II", meta, 0)
+    if magic != 0xFAB11BAF or ver < 38:
+        raise ValueError(f"不支持的 global-metadata.dat 版本: magic=0x{magic:x} ver={ver}")
+
+    loads = elf_layout["loads"]
+    rela_off, rela_sz = elf_layout["rela_off"], elf_layout["rela_sz"]
+    rodata_va, rodata_off, rodata_sz = elf_layout["rodata_va"], elf_layout["rodata_off"], elf_layout["rodata_sz"]
+
+    rel_by_off: dict[int, int] = {}
+    rel_by_target: dict[int, list[int]] = {}
+    for r_offset, r_info, r_addend in struct.iter_unpack("<QQq", so_bytes[rela_off : rela_off + rela_sz]):
+        if (r_info & 0xFFFFFFFF) == 1027:  # R_AARCH64_RELATIVE
+            rel_by_off[r_offset] = r_addend
+            if rodata_va <= r_addend < rodata_va + rodata_sz:
+                rel_by_target.setdefault(r_addend, []).append(r_offset)
+
+    str_off, str_sz, _ = struct.unpack_from("<iii", meta, 0x20)
+    meth_off, meth_sz, meth_cnt = struct.unpack_from("<iii", meta, 0x44)
+    type_off, type_sz, type_cnt = struct.unpack_from("<iii", meta, 0xEC)
+    img_off, img_sz, img_cnt = struct.unpack_from("<iii", meta, 0xF8)
+    meth_stride = meth_sz // meth_cnt
+    type_stride = type_sz // type_cnt
+    img_stride = img_sz // img_cnt
+
+    def get_str(idx: int) -> str:
+        if idx < 0 or idx >= str_sz:
+            return ""
+        s = str_off + idx
+        e = meta.find(b"\0", s, str_off + str_sz)
+        return meta[s:e].decode("utf-8", errors="replace")
+
+    img_to_cgm: dict[str, tuple[int, int]] = {}
+    type_to_img: list[str | None] = [None] * type_cnt
+    for i in range(img_cnt):
+        name_idx, _, type_start, type_count = struct.unpack_from("<iiHH", meta, img_off + i * img_stride)
+        img_name = get_str(name_idx)
+        for ti in range(type_start, min(type_cnt, type_start + type_count)):
+            type_to_img[ti] = img_name
+        needle = img_name.encode("utf-8") + b"\0"
+        p = so_bytes.find(needle, rodata_off, rodata_off + rodata_sz)
+        while p >= 0:
+            if p == rodata_off or so_bytes[p - 1] == 0:
+                str_va = rodata_va + (p - rodata_off)
+                for mod_va in rel_by_target.get(str_va, ()):
+                    foff = _elf_va_to_off(loads, mod_va)
+                    if foff is None:
+                        continue
+                    m_cnt = struct.unpack_from("<I", so_bytes, foff + 8)[0]
+                    m_ptrs_va = rel_by_off.get(mod_va + 16)
+                    if m_ptrs_va is not None and 0 <= m_cnt <= 250000:
+                        img_to_cgm[img_name] = (m_cnt, m_ptrs_va)
+                        break
+                if img_name in img_to_cgm:
+                    break
+            p = so_bytes.find(needle, p + 1, rodata_off + rodata_sz)
+
+    type_names: list[str] = []
+    type_ns: list[str] = []
+    type_full_to_idxs: dict[str, list[int]] = {}
+    type_short_to_idxs: dict[str, list[int]] = {}
+    for ti in range(type_cnt):
+        ni, nsi = struct.unpack_from("<ii", meta, type_off + ti * type_stride)
+        nm = get_str(ni)
+        ns = get_str(nsi)
+        type_names.append(nm)
+        type_ns.append(ns)
+        full = f"{ns}.{nm}" if ns else nm
+        type_full_to_idxs.setdefault(full, []).append(ti)
+        type_short_to_idxs.setdefault(nm, []).append(ti)
+
+    methods_by_type_key: dict[tuple[int, str, int], list[int]] = {}
+    for mi in range(meth_cnt):
+        base = meth_off + mi * meth_stride
+        name_idx, decl_type = struct.unpack_from("<IH", meta, base)
+        token = struct.unpack_from("<I", meta, base + 20)[0]
+        param_cnt = struct.unpack_from("<H", meta, base + 30)[0]
+        if decl_type >= type_cnt:
+            continue
+        img_name = type_to_img[decl_type]
+        if img_name not in img_to_cgm:
+            continue
+        cgm_cnt, cgm_ptrs = img_to_cgm[img_name]
+        rid = (token & 0x00FFFFFF) - 1
+        if 0 <= rid < cgm_cnt:
+            rva = rel_by_off.get(cgm_ptrs + rid * 8, 0)
+            if rva:
+                mname = get_str(name_idx)
+                methods_by_type_key.setdefault((decl_type, mname, param_cnt), []).append(rva)
+
+    return type_full_to_idxs, type_short_to_idxs, type_names, type_ns, methods_by_type_key
+
+
+def _parse_il2cpp_dump_cs_rvas(dump_path: pathlib.Path) -> tuple[dict[str, list[int]], dict[str, list[int]], list[str], list[str], dict[tuple[int, str, int], list[int]]]:
+    """兼容显式提供的 il2cpp_dump.cs / dump.cs 文本提取 (type, method, arity) -> RVA。"""
+    type_full_to_idxs: dict[str, list[int]] = {}
+    type_short_to_idxs: dict[str, list[int]] = {}
+    type_names: list[str] = []
+    type_ns: list[str] = []
+    methods_by_type_key: dict[tuple[int, str, int], list[int]] = {}
+
+    cur_ns = ""
+    cur_ti = -1
+    pending_rva = 0
+    ns_re = re.compile(r"^//\s*Namespace:\s*(.*)$")
+    cls_re = re.compile(r"\b(?:class|struct|interface)\s+([A-Za-z0-9_<>`]+)")
+    rva_re = re.compile(r"//\s*RVA:\s*0x([0-9A-Fa-f]+)")
+    meth_re = re.compile(r"\s([A-Za-z0-9_<>`.]+)\s*\(([^)]*)\)\s*\{")
+
+    for line in dump_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        m_ns = ns_re.match(s)
+        if m_ns:
+            cur_ns = m_ns.group(1).strip()
+            continue
+        m_cls = cls_re.search(s)
+        if m_cls and not s.startswith("//") and ("{" in s or ":" in s or s.startswith(("public ", "internal ", "private ", "sealed ", "abstract ", "static "))):
+            nm = m_cls.group(1).split("`", 1)[0]
+            cur_ti = len(type_names)
+            type_names.append(nm)
+            type_ns.append(cur_ns)
+            full = f"{cur_ns}.{nm}" if cur_ns else nm
+            type_full_to_idxs.setdefault(full, []).append(cur_ti)
+            type_short_to_idxs.setdefault(nm, []).append(cur_ti)
+            pending_rva = 0
+            continue
+        m_rva = rva_re.search(s)
+        if m_rva:
+            pending_rva = int(m_rva.group(1), 16)
+            continue
+        if pending_rva and cur_ti >= 0:
+            m_m = meth_re.search(s)
+            if m_m:
+                mn = m_m.group(1).split(".")[-1]
+                params_raw = m_m.group(2).strip()
+                arity = 0 if not params_raw else len([p for p in params_raw.split(",") if p.strip()])
+                methods_by_type_key.setdefault((cur_ti, mn, arity), []).append(pending_rva)
+            pending_rva = 0
+
+    return type_full_to_idxs, type_short_to_idxs, type_names, type_ns, methods_by_type_key
+
+
+def _locate_arm64_il2cpp_sources(android_repo: pathlib.Path) -> tuple[str, bytes | None, bytes | None, pathlib.Path | None]:
+    """
+    按优先级查找本地真机 arm64-v8a libil2cpp.so 与元数据：
+      1) 独立解压的 libil2cpp.so + (il2cpp_dump.cs / dump.cs / global-metadata.dat)；
+      2) 本地底包 APK（lite_base.apk / TheBazaar_Slim_ASTC6x6.apk / game_android_TheBazaar.apk）内直读。
+    """
+    standalone_so = first_existing(
+        android_repo / "build" / "il2cpp_arm64" / "libil2cpp.so",
+        android_repo / "input" / "arm64-v8a" / "libil2cpp.so",
+        android_repo / "lib" / "arm64-v8a" / "libil2cpp.so",
+    )
+    standalone_dump = first_existing(
+        android_repo / "build" / "il2cpp_arm64" / "il2cpp_dump.cs",
+        android_repo / "build" / "il2cpp_arm64" / "dump.cs",
+        android_repo / "il2cpp_dump.cs",
+        android_repo / "dump.cs",
+    )
+    standalone_meta = first_existing(
+        android_repo / "build" / "il2cpp_arm64" / "global-metadata.dat",
+        android_repo / "input" / "global-metadata.dat",
+    )
+    if standalone_so and (standalone_dump or standalone_meta):
+        so_bytes = standalone_so.read_bytes()
+        meta_bytes = standalone_meta.read_bytes() if standalone_meta else None
+        return str(standalone_so), so_bytes, meta_bytes, standalone_dump
+
+    apk_path = first_existing(
+        android_repo / "build" / "_slim_base" / "lite_base.apk",
+        android_repo / "build" / "_slim_base" / "TheBazaar_Slim_ASTC6x6.apk",
+        android_repo / "input" / "game_android_TheBazaar.apk",
+    )
+    if apk_path and apk_path.is_file():
+        try:
+            with zipfile.ZipFile(apk_path, "r") as zf:
+                names = set(zf.namelist())
+                so_entry = "lib/arm64-v8a/libil2cpp.so"
+                meta_entry = "assets/bin/Data/Managed/Metadata/global-metadata.dat"
+                if so_entry in names and meta_entry in names:
+                    return f"{apk_path.name}!{so_entry}", zf.read(so_entry), zf.read(meta_entry), None
+        except Exception:
+            pass
+
+    return "", None, None, None
+
+
+def run_android_arm64_prologue_gate(
+    android_repo: pathlib.Path,
+    a_hooks: list[dict[str, Any]],
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """
+    v17.4 ARM64 真机序言二进制铁闸：
+    直读本地 arm64-v8a libil2cpp.so 真实机器码，用与 bazaar_mod_bridge.cpp::ValidateArm64HookPrologue
+    1:1 等价的 ARM64 指令解码器逐个扫描安卓端全部注册的 Native Hook RVA，
+    发现任意 arm64_prologue_rejected 直接红灯阻断，永绝 x86_64 模拟器全绿但真机 ARM64 静默拒挂事故。
+    """
+    checks_passed: list[str] = []
+    violations: list[str] = []
+
+    source_desc, so_bytes, meta_bytes, dump_path = _locate_arm64_il2cpp_sources(android_repo)
+    if not so_bytes:
+        return checks_passed, violations, {
+            "skipped": True,
+            "reason": "未在本机发现 arm64-v8a libil2cpp.so / 安卓底包 APK，跳过二进制序言校验",
+            "checkedHooks": 0,
+            "rejectedHooks": [],
+        }
+
+    elf_layout = _parse_arm64_elf_layout(so_bytes)
+    if not elf_layout:
+        violations.append(f"[Android ARM64Prologue] 本地 {source_desc} 不是有效的 ELF64 AArch64 二进制")
+        return checks_passed, violations, {"skipped": False, "source": source_desc, "checkedHooks": 0, "rejectedHooks": []}
+
+    try:
+        if dump_path and dump_path.is_file():
+            t_full, t_short, t_names, t_ns, m_index = _parse_il2cpp_dump_cs_rvas(dump_path)
+        elif meta_bytes:
+            t_full, t_short, t_names, t_ns, m_index = _build_il2cpp_v39_method_rva_index(meta_bytes, so_bytes, elf_layout)
+        else:
+            return checks_passed, violations, {"skipped": True, "reason": "缺少 global-metadata.dat 或 il2cpp_dump.cs", "checkedHooks": 0, "rejectedHooks": []}
+    except Exception as ex:
+        violations.append(f"[Android ARM64Prologue] 解析 IL2CPP 元数据/RVA 失败 ({source_desc}): {ex}")
+        return checks_passed, violations, {"skipped": False, "source": source_desc, "checkedHooks": 0, "rejectedHooks": []}
+
+    # 补充扫描 native-hook 中的嵌套协程状态机 MoveNext(0) 与回退属性挂点（如 <ShowRecapDeck>d__*.MoveNext）
+    extra_hooks: list[dict[str, Any]] = []
+    native_dir = android_repo / "native-hook"
+    if native_dir.is_dir():
+        for hp in sorted(native_dir.glob("*.[ch]pp")):
+            txt = hp.read_text(encoding="utf-8", errors="ignore")
+            for m_coro in re.finditer(r'std::strstr\s*\(\s*nName\s*,\s*"(<[A-Za-z0-9_]+>d__)"\s*\)', txt):
+                prefix = m_coro.group(1)
+                ln = txt.count("\n", 0, m_coro.start()) + 1
+                matched_nested = [nm for nm in t_short if prefix in nm]
+                for nm in matched_nested:
+                    extra_hooks.append({
+                        "file": hp.name,
+                        "line": ln,
+                        "typeName": nm,
+                        "methodName": "MoveNext",
+                        "paramSignatureRaw": "arity=0",
+                    })
+
+    all_targets = list(a_hooks) + extra_hooks
+    loads = elf_layout["loads"]
+    checked = 0
+    rejected_rows: list[dict[str, Any]] = []
+    seen_rejected: set[tuple[str, int, int]] = set()
+
+    for h in all_targets:
+        raw_t = str(h.get("typeName") or "")
+        mname = str(h.get("methodName") or "")
+        arity_raw = str(h.get("paramSignatureRaw") or "").replace("arity=", "").strip()
+        arity = int(arity_raw) if arity_raw.isdigit() else -1
+        if not raw_t or not mname or arity < 0:
+            continue
+
+        matched_rvas: list[tuple[int, int]] = []
+        for cand in raw_t.split("|"):
+            cand = cand.strip()
+            if not cand:
+                continue
+            tidxs = t_full.get(cand) or t_short.get(cand.split(".")[-1], [])
+            for ti in tidxs:
+                for rva in m_index.get((ti, mname, arity), ()):
+                    matched_rvas.append((ti, rva))
+
+        if not matched_rvas:
+            continue
+        checked += 1
+
+        for ti, rva in matched_rvas:
+            fqcn = f"{t_ns[ti]}.{t_names[ti]}".strip(".")
+            if (rva & 3) != 0:
+                key = (h["file"], h["line"], rva)
+                if key not in seen_rejected:
+                    seen_rejected.add(key)
+                    reason = f"未对齐 RVA 0x{rva:x}"
+                    rejected_rows.append({"file": h["file"], "line": h["line"], "symbol": f"{fqcn}.{mname}({arity})", "rva": f"0x{rva:x}", "reason": reason})
+                    violations.append(
+                        f"[Android ARM64Prologue] {h['file']}:{h['line']} `{fqcn}.{mname}({arity})` (rva=0x{rva:x}) arm64_prologue_rejected: {reason}"
+                    )
+                continue
+
+            foff = _elf_va_to_off(loads, rva)
+            if foff is None or foff + 16 > len(so_bytes):
+                continue
+            insns = struct.unpack_from("<4I", so_bytes, foff)
+            ok, reason = validate_arm64_hook_prologue(insns)
+            if not ok:
+                key = (h["file"], h["line"], rva)
+                if key not in seen_rejected:
+                    seen_rejected.add(key)
+                    rejected_rows.append({
+                        "file": h["file"],
+                        "line": h["line"],
+                        "symbol": f"{fqcn}.{mname}({arity})",
+                        "rva": f"0x{rva:x}",
+                        "insns": [f"0x{w:08x}" for w in insns],
+                        "reason": reason,
+                    })
+                    violations.append(
+                        f"[Android ARM64Prologue] {h['file']}:{h['line']} `{fqcn}.{mname}({arity})` (rva=0x{rva:x}) "
+                        f"arm64_prologue_rejected: {reason}（真机 arm64-v8a 必拒挂，x86_64 模拟器无法暴露）"
+                    )
+
+    if not violations:
+        checks_passed.append(
+            f"Android ARM64 真机序言二进制铁闸通过（直读 {source_desc}，全量验真 {checked} 处存活钩子 0 处 arm64_prologue_rejected）"
+        )
+
+    return checks_passed, violations, {
+        "skipped": False,
+        "source": source_desc,
+        "checkedHooks": checked,
+        "rejectedCount": len(rejected_rows),
+        "rejectedHooks": rejected_rows,
+    }
+
+
+PRESET_SCALAR_FIELDS: tuple[tuple[str, str], ...] = (
+    ("StartingGold", "startingGold"),
+    ("StartingIncome", "startingIncome"),
+    ("StartingExperience", "startingExperience"),
+    ("StartingPrestige", "startingPrestige"),
+    ("StartingHealth", "startingHealth"),
+    ("MonsterLootChooseOne", "monsterLootChooseOne"),
+    ("MonsterLootBonusChoices", "monsterLootBonusChoices"),
+    ("MonsterLootTierBonus", "monsterLootTierBonus"),
+    ("ShopHighTierBonusPct", "shopHighTierBonusPct"),
+    ("ShopPriceMultiplier", "shopPriceMultiplier"),
+    ("EnemyStatMultiplier", "enemyStatMultiplier"),
+    ("DisableFatesRevive", "disableFatesRevive"),
+)
+
+
+def _extract_braced_block(text: str, open_brace_pos: int) -> str:
+    depth = 0
+    in_str: str | None = None
+    esc = False
+    for idx in range(open_brace_pos, len(text)):
+        ch = text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace_pos : idx + 1]
+    return ""
+
+
+def _parse_cs_literal(raw: str) -> Any:
+    v = raw.strip().rstrip(";").strip()
+    if v.lower() == "true":
+        return True
+    if v.lower() == "false":
+        return False
+    v_num = v.rstrip("fFdDmM")
+    if re.fullmatch(r"-?\d+", v_num):
+        return int(v_num)
+    return float(v_num)
+
+
+def _parse_cs_preset_assignments(body: str, base_defaults: dict[str, Any], prefix_re: str = r"(?:rules\.)?") -> dict[str, Any]:
+    out = dict(base_defaults)
+    mults: dict[str, float] = {}
+    for cs_prop, _ in PRESET_SCALAR_FIELDS:
+        m = re.search(rf"\b{prefix_re}{cs_prop}\s*=\s*([^;]+);", body)
+        if m:
+            out[cs_prop] = _parse_cs_literal(m.group(1))
+    for m_mul in re.finditer(rf'\b{prefix_re}EncounterCategoryMultipliers\[\s*"([^"]+)"\s*\]\s*=\s*([^;]+);', body):
+        mults[m_mul.group(1)] = float(_parse_cs_literal(m_mul.group(2)))
+    out["EncounterCategoryMultipliers"] = mults
+    return out
+
+
+def _strip_cs_line_comments(path: pathlib.Path) -> str:
+    txt = path.read_text(encoding="utf-8-sig", errors="ignore")
+    txt = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
+    return "\n".join(line.split("//", 1)[0] for line in txt.splitlines())
+
+
+def _load_ssot_presets_from_custom_rule_models(repo_root: pathlib.Path) -> dict[str, dict[str, Any]]:
+    path = repo_root / "src" / "BazaarCore" / "Models" / "CustomRuleModels.cs"
+    src = _strip_cs_line_comments(path)
+
+    # 1. 从 CustomRunRuleSet 类属性默认值提取 PureOfficial 基线
+    cls_m = re.search(r"public\s+sealed\s+class\s+CustomRunRuleSet\b", src)
+    if not cls_m:
+        raise ValueError("CustomRuleModels.cs 中未找到 CustomRunRuleSet")
+    cls_brace = src.find("{", cls_m.end())
+    cls_body = _extract_braced_block(src, cls_brace)
+    pure_defaults: dict[str, Any] = {}
+    for cs_prop, _ in PRESET_SCALAR_FIELDS:
+        pm = re.search(rf"public\s+(?:int|double|bool)\s+{cs_prop}\s*\{{\s*get;\s*set;\s*\}}\s*=\s*([^;]+);", cls_body)
+        if not pm:
+            raise ValueError(f"CustomRunRuleSet 缺少属性默认值: {cs_prop}")
+        pure_defaults[cs_prop] = _parse_cs_literal(pm.group(1))
+    pure_defaults["EncounterCategoryMultipliers"] = {}
+
+    # 2. 从 PresetCatalog.Create(...) 的 switch (preset) 提取 EnhancedFun / ExtremeRoguelike
+    create_m = re.search(r"public\s+static\s+CustomRunRuleSet\s+Create\s*\(", src)
+    if not create_m:
+        raise ValueError("CustomRuleModels.cs 中未找到 PresetCatalog.Create")
+    create_body = _extract_braced_block(src, src.find("{", create_m.end()))
+
+    presets: dict[str, dict[str, Any]] = {"PureOfficial": pure_defaults}
+    for pname in ("EnhancedFun", "ExtremeRoguelike"):
+        cm = re.search(rf"case\s+EGameModePreset\.{pname}\s*:(.*?)break;", create_body, re.S)
+        if not cm:
+            raise ValueError(f"PresetCatalog.Create 缺少 case EGameModePreset.{pname}")
+        presets[pname] = _parse_cs_preset_assignments(cm.group(1), pure_defaults, prefix_re=r"rules\.")
+    return presets
+
+
+def _load_pc_presets_from_launcher(launcher_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
+    path = launcher_dir / "CustomGameplayUI.Models.cs"
+    src = _strip_cs_line_comments(path)
+    fn_m = re.search(r"void\s+ApplyNumericPresetValuesOnly\s*\(", src)
+    if not fn_m:
+        raise ValueError("CustomGameplayUI.Models.cs 缺少 ApplyNumericPresetValuesOnly")
+    fn_body = _extract_braced_block(src, src.find("{", fn_m.end()))
+
+    # 切分 EnhancedFun / ExtremeRoguelike / PureOfficial（尾部默认分支）
+    ef_m = re.search(r'if\s*\([^\n]*"EnhancedFun"[^\n]*\)\s*\{', fn_body)
+    er_m = re.search(r'if\s*\([^\n]*"ExtremeRoguelike"[^\n]*\)\s*\{', fn_body)
+    if not ef_m or not er_m:
+        raise ValueError("ApplyNumericPresetValuesOnly 缺少 EnhancedFun 或 ExtremeRoguelike 分支")
+    ef_block = _extract_braced_block(fn_body, ef_m.end() - 1)
+    er_block = _extract_braced_block(fn_body, er_m.end() - 1)
+    po_tail = fn_body[er_m.end() - 1 + len(er_block) :]
+
+    base_empty: dict[str, Any] = {}
+    return {
+        "PureOfficial": _parse_cs_preset_assignments(po_tail, base_empty, prefix_re=""),
+        "EnhancedFun": _parse_cs_preset_assignments(ef_block, base_empty, prefix_re=""),
+        "ExtremeRoguelike": _parse_cs_preset_assignments(er_block, base_empty, prefix_re=""),
+    }
+
+
+def _js_object_literal_to_dict(js_obj: str) -> dict[str, Any]:
+    # 剥离 // 与 /* */ 注释，补齐未加引号的对象键并移除尾随逗号后交给 json.loads
+    cleaned = re.sub(r"/\*.*?\*/", "", js_obj, flags=re.S)
+    cleaned = re.sub(r"(?m)//.*$", "", cleaned)
+    cleaned = cleaned.replace("'", '"')
+    cleaned = re.sub(r'([{,\s])([A-Za-z_][A-Za-z0-9_]*)\s*:', r'\1"\2":', cleaned)
+    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    return json.loads(cleaned)
+
+
+def _compare_preset_values(
+    source_label: str,
+    truth_presets: dict[str, dict[str, Any]],
+    candidate_presets: dict[str, dict[str, Any]],
+    *,
+    camel_keys: bool,
+) -> list[str]:
+    errs: list[str] = []
+    for pname in ("PureOfficial", "EnhancedFun", "ExtremeRoguelike"):
+        truth = truth_presets[pname]
+        cand = candidate_presets.get(pname)
+        if not isinstance(cand, dict):
+            errs.append(f"[SSOT PresetDrift] {source_label} 缺失预设 `{pname}`")
+            continue
+        for cs_prop, js_prop in PRESET_SCALAR_FIELDS:
+            key = js_prop if camel_keys else cs_prop
+            t_val = truth[cs_prop]
+            if key not in cand:
+                errs.append(f"[SSOT PresetDrift] {source_label} `{pname}` 缺失字段 `{key}`（真源={t_val}）")
+                continue
+            c_val = cand[key]
+            if isinstance(t_val, bool):
+                if not isinstance(c_val, bool) or c_val != t_val:
+                    errs.append(f"[SSOT PresetDrift] {source_label} `{pname}.{key}`={c_val!r} != 真源 {t_val!r}")
+            else:
+                try:
+                    if abs(float(c_val) - float(t_val)) > 1e-6:
+                        errs.append(f"[SSOT PresetDrift] {source_label} `{pname}.{key}`={c_val} != 真源 {t_val}")
+                except Exception:
+                    errs.append(f"[SSOT PresetDrift] {source_label} `{pname}.{key}`={c_val!r} 类型不匹配真源 {t_val!r}")
+
+        m_key = "encounterCategoryMultipliers" if camel_keys else "EncounterCategoryMultipliers"
+        t_mults = truth.get("EncounterCategoryMultipliers") or {}
+        c_mults = cand.get(m_key)
+        if c_mults is None:
+            c_mults = {} if not t_mults else None
+        if not isinstance(c_mults, dict):
+            errs.append(f"[SSOT PresetDrift] {source_label} `{pname}` 缺失 `{m_key}`（真源含 {len(t_mults)} 项遭遇倍率）")
+            continue
+        all_mk = sorted(set(t_mults.keys()) | set(c_mults.keys()))
+        for mk in all_mk:
+            tv = t_mults.get(mk)
+            cv = c_mults.get(mk)
+            if tv is None:
+                errs.append(f"[SSOT PresetDrift] {source_label} `{pname}.{m_key}.{mk}`={cv} 在真源中不存在")
+            elif cv is None:
+                errs.append(f"[SSOT PresetDrift] {source_label} `{pname}.{m_key}.{mk}` 缺失（真源={tv}）")
+            elif abs(float(cv) - float(tv)) > 1e-6:
+                errs.append(f"[SSOT PresetDrift] {source_label} `{pname}.{m_key}.{mk}`={cv} != 真源 {tv}")
+    return errs
+
+
+def run_cross_end_preset_ssot_gate(
+    repo_root: pathlib.Path,
+    launcher_dir: pathlib.Path,
+    android_repo: pathlib.Path,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """
+    v17.4 跨端档位预设真源零漂移硬门禁：
+    以 CustomRuleModels.cs (PresetCatalog.Create) 为唯一真源，逐字段比对：
+      1) PC 客户端 CustomGameplayUI.Models.cs::ApplyNumericPresetValuesOnly；
+      2) 安卓控制台 E:\\thebazaar-android\\assets\\bazaar_console.html::PRESET_NUMERIC_VALUES + defaultRules 消费检查。
+    """
+    checks_passed: list[str] = []
+    violations: list[str] = []
+    summary: dict[str, Any] = {"pcChecked": False, "androidChecked": False, "driftCount": 0}
+
+    try:
+        truth = _load_ssot_presets_from_custom_rule_models(repo_root)
+    except Exception as ex:
+        violations.append(f"[SSOT PresetDrift] 读取主真源 CustomRuleModels.cs 失败: {ex}")
+        summary["driftCount"] = len(violations)
+        return checks_passed, violations, summary
+
+    # 1. PC 客户端预设真源比对
+    try:
+        pc_presets = _load_pc_presets_from_launcher(launcher_dir)
+        summary["pcChecked"] = True
+        violations.extend(_compare_preset_values("PC CustomGameplayUI.Models.cs", truth, pc_presets, camel_keys=False))
+    except Exception as ex:
+        violations.append(f"[SSOT PresetDrift] 解析 PC CustomGameplayUI.Models.cs 失败: {ex}")
+
+    # 2. Android 控制台预设真源比对（同盘存在兄弟仓时强校验）
+    console_html = android_repo / "assets" / "bazaar_console.html"
+    if console_html.is_file():
+        try:
+            html_txt = console_html.read_text(encoding="utf-8", errors="ignore")
+            m_obj = re.search(r"\bPRESET_NUMERIC_VALUES\s*=\s*\{", html_txt)
+            if not m_obj:
+                violations.append("[SSOT PresetDrift] Android bazaar_console.html 缺少 PRESET_NUMERIC_VALUES 兜底表")
+            else:
+                obj_lit = _extract_braced_block(html_txt, m_obj.end() - 1)
+                an_presets = _js_object_literal_to_dict(obj_lit)
+                summary["androidChecked"] = True
+                violations.extend(_compare_preset_values("Android bazaar_console.html", truth, an_presets, camel_keys=True))
+            if "defaultRules" not in html_txt:
+                violations.append(
+                    "[SSOT PresetDrift] Android bazaar_console.html 未消费服务端 /custom-rules/catalog 下发的 presets[*].defaultRules"
+                )
+        except Exception as ex:
+            violations.append(f"[SSOT PresetDrift] 解析 Android bazaar_console.html 失败: {ex}")
+
+    summary["driftCount"] = len(violations)
+    if not violations:
+        scope = "PC + Android" if summary["androidChecked"] else "PC"
+        checks_passed.append(
+            f"跨端档位预设真源零漂移门禁通过（{scope} 3 套预设 × 12 项基础数值 + 全量遭遇倍率 ≡ CustomRuleModels.cs 100% 一致）"
+        )
+    return checks_passed, violations, summary
 
 
 def run_layer3_hook_parity_gate(
@@ -3240,6 +3933,18 @@ def run_stage5_architecture_audit(
             "v17.3 双端单一真源校验通过（tools/log_red_flags.json 0 自愈红牌 + tools/shared_lifecycle_truth_cases.json 双端真值锚点完好）"
         )
 
+    # 7. v17.4 ARM64 真机二进制序言铁闸（本地存在 arm64-v8a libil2cpp.so / 底包 APK 时强制逐钩子解码校验）
+    arm64_prologue_summary: dict[str, Any] = {}
+    if not android_scan.get("skipped"):
+        arm64_passed, arm64_vios, arm64_prologue_summary = run_android_arm64_prologue_gate(android_repo, a_hooks)
+        checks_passed.extend(arm64_passed)
+        violations.extend(arm64_vios)
+
+    # 8. v17.4 跨端档位预设真源零漂移铁闸（CustomRuleModels.cs ≡ PC CustomGameplayUI.Models.cs ≡ Android bazaar_console.html）
+    preset_passed, preset_vios, preset_ssot_summary = run_cross_end_preset_ssot_gate(repo_root, launcher_dir, android_repo)
+    checks_passed.extend(preset_passed)
+    violations.extend(preset_vios)
+
     status = "RED" if violations else "GREEN"
     return {
         "status": status,
@@ -3248,6 +3953,8 @@ def run_stage5_architecture_audit(
         "androidAliveHooks": android_alive_cnt,
         "androidDeadHooks": android_dead,
         "androidIl2CppReflection": il2cpp_reflection_summary,
+        "androidArm64Prologue": arm64_prologue_summary,
+        "crossEndPresetSsot": preset_ssot_summary,
         "layer3HookParity": parity_summary,
         "checksPassed": checks_passed,
         "violations": violations,
@@ -3541,6 +4248,21 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append(
             f"- **Android IL2CPP 反射查找全量静态体检**：扫描 **{ir.get('scannedClassGroups', 0)}** 组 `FindClass` + **{ir.get('scannedMemberLookups', 0)}** 处成员反射"
             f"（显式接口名坑 **{ir.get('explicitInterfaceBugs', 0)}**，错命名空间 **{ir.get('wrongNamespaceBugs', 0)}**，未声明死反射 **{ir.get('zeroHitDeadLookups', 0)}**）"
+        )
+    a64 = s5.get("androidArm64Prologue") or {}
+    if a64:
+        if a64.get("skipped"):
+            lines.append(f"- **Android ARM64 真机序言二进制铁闸**：跳过（{a64.get('reason', '')}）")
+        else:
+            lines.append(
+                f"- **Android ARM64 真机序言二进制铁闸**：源 `{a64.get('source', '')}`，验真 **{a64.get('checkedHooks', 0)}** 处存活钩子，"
+                f"ARM64 拒挂 **{a64.get('rejectedCount', 0)}** 处"
+            )
+    ps = s5.get("crossEndPresetSsot") or {}
+    if ps:
+        lines.append(
+            f"- **跨端档位预设真源零漂移铁闸**：PC 核验=`{ps.get('pcChecked', False)}`，Android 核验=`{ps.get('androidChecked', False)}`，"
+            f"漂移项 **{ps.get('driftCount', 0)}**"
         )
     for cp in s5.get("checksPassed", []):
         lines.append(f"- ✅ {cp}")

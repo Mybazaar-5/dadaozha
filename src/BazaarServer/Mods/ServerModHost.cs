@@ -334,10 +334,13 @@ public sealed class ServerModHost
             // 1. 先热刷新磁盘上的 custom_zh_overlay.json
             _baseOverlayLocalization.ReloadOverlay();
 
-            // 2. 扫描 mods/ 目录发现全部 Mod 包（含当前禁用的）
+            // 2. 扫描 mods/ 目录发现全部 Mod 包（含当前禁用的），并兼容清洗旧已存 Mod 的 {ability.X}/{aura.X} 文案占位符
             var (scanned, scanIssues) = Directory.Exists(_modsRootDir)
                 ? ModLoader.ScanDirectory(_modsRootDir)
                 : (new List<ModPackage>(), new List<ModValidationIssue>());
+
+            for (int i = 0; i < scanned.Count; i++)
+                scanned[i].NormalizeAllCardTooltipPlaceholders();
 
             _discoveredPackages = scanned.ToArray();
             _lastScanIssues = scanIssues.ToArray();
@@ -688,6 +691,13 @@ public sealed class ServerModHost
             effectivePackages = closure;
         }
 
+        for (int i = 0; i < effectivePackages.Count; i++)
+        {
+            var pkg = effectivePackages[i];
+            if (pkg != null && !string.Equals(pkg.Manifest?.Id, HistoricalCardCatalog.SyntheticModId, StringComparison.OrdinalIgnoreCase))
+                pkg.NormalizeAllCardTooltipPlaceholders();
+        }
+
         // P0-17/P0-18：房间隔离注册表严禁触碰全局静态 ModRuntimeHooks，统一从隔离注册表导出绑定/词典/机制
         var isoRegistry = ModRegistry.CreateIsolated(_baseRepoWithOverlay, _validVisualWhitelist);
         isoRegistry.LoadPackages(
@@ -882,6 +892,10 @@ public sealed class ServerModHost
                 string rawEn = tip?.Content?.Text ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(rawEn)) continue;
                 string rawZh = ResolveLocalizedTextOrFallback(tip?.Content?.Key, rawEn);
+                rawZh = CustomCardDefinition.NormalizeTooltipPlaceholdersForCard(
+                    rawZh, tpl.Abilities, tpl.Auras, tpl.Attributes, tpl.Tiers, tpl.Quests, tpl.Enchantments);
+                rawEn = CustomCardDefinition.NormalizeTooltipPlaceholdersForCard(
+                    rawEn, tpl.Abilities, tpl.Auras, tpl.Attributes, tpl.Tiers, tpl.Quests, tpl.Enchantments);
                 bool isActive = string.Equals(tip?.TooltipType, "Active", StringComparison.OrdinalIgnoreCase);
                 if (isActive)
                 {

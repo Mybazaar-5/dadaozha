@@ -480,8 +480,11 @@ public static class OfficialDaySchedule
             return fallbackCache;
         }
 
-        // 无尽模式 Day 20+ 全野怪池回归：左槽固定抽选 1 只 Day 1~9 经典野怪（战斗时按相对倍率与品阶保底缩放），
-        // 中/右槽从全可玩野怪池（含高阶 Boss）不重复抽选 2 只，大幅提升无尽后期 PvE 多样性
+        // 无尽模式 Day 20+（含 B237 传说首领右槽保底）：
+        // - 左槽：抽选 1 只 Day 1~9 经典野怪（战斗时按相对倍率与品阶保底缩放），保留无尽后期多样性；
+        // - 右槽：保底从 Day 12+ 官方传说 Boss 池（_lateGameRoster.RightIds 含 Lord Arken 等 5 只 + _endlessRightExtraIds 4 只 + 合法自定义高难 Mod 首领）抽选 1 只，
+        //   彻底根治 Day 20+ 将阿肯领主等核心传说首领混进百只常规怪池稀释至 <2% 导致的“20 天见不到一次阿肯领主（地区之魂）”问题；
+        // - 中槽：从其余非经典高阶池（优先非传说 Boss）不重复补齐，保证三槽同天严格去重且最终按品阶/等级升序呈现（右槽稳定为传说首领）。
         if (isEndlessMode && effDay >= 20)
         {
             var allPlayable = GetFallbackAll();
@@ -497,17 +500,46 @@ public static class OfficialDaySchedule
             var highPool = allPlayable.Where(c => !classicIds.Contains(c.Id)).ToList();
             if (highPool.Count < 2) highPool = allPlayable;
 
+            var legendaryBossPool = ResolveValidSlotCandidates(_lateGameRoster.RightIds, pool, repo, bannedIds);
+            AppendCustomSlotCandidates(legendaryBossPool, ResolveValidSlotCandidates(_endlessRightExtraIds, pool, repo, bannedIds));
+            AppendCustomSlotCandidates(legendaryBossPool, GetEligibleCustomMonstersForSlot(effDay, 2, pool, repo, bannedIds));
+
+            var legendaryBossIds = new HashSet<string>(legendaryBossPool.Select(c => c.Id), StringComparer.OrdinalIgnoreCase);
+            var midPool = highPool
+                .Where(c => !legendaryBossIds.Contains(c.Id) && MonsterPool.GetMonsterTier(c) < CardTier.Legendary)
+                .ToList();
+            if (midPool.Count == 0)
+                midPool = highPool.Where(c => !legendaryBossIds.Contains(c.Id)).ToList();
+            if (midPool.Count == 0)
+                midPool = highPool;
+
             var endlessUsed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var endlessSlots = new List<CardPool.CardTemplate>(count);
-            var classicPick = PickCuratedWithVisitedPref(classicPool, endlessUsed, visitedTodayIds, rng);
-            if (classicPick != null)
+
+            // 1. 右槽保底：优先锁定 1 只精选传说首领（确保 Lord Arken / 八臂达维 / 觉醒街区 / 巨龙等高频稳定登场）
+            var bossPick = PickCuratedWithVisitedPref(legendaryBossPool, endlessUsed, visitedTodayIds, rng);
+            if (bossPick != null)
             {
-                MonsterPool.MarkMonsterUsed(classicPick, endlessUsed);
-                endlessSlots.Add(classicPick);
+                MonsterPool.MarkMonsterUsed(bossPick, endlessUsed);
+                endlessSlots.Add(bossPick);
             }
+
+            // 2. 左槽经典回顾：从 Day 1~9 经典池抽选 1 只（count >= 2 时）
+            if (endlessSlots.Count < count)
+            {
+                var classicPick = PickCuratedWithVisitedPref(classicPool, endlessUsed, visitedTodayIds, rng);
+                if (classicPick != null)
+                {
+                    MonsterPool.MarkMonsterUsed(classicPick, endlessUsed);
+                    endlessSlots.Add(classicPick);
+                }
+            }
+
+            // 3. 中槽及其他剩余槽位：优先从非传说高阶池补齐，依次回退至 highPool / allPlayable
             while (endlessSlots.Count < count)
             {
-                var pick = PickCuratedWithVisitedPref(highPool, endlessUsed, visitedTodayIds, rng)
+                var pick = PickCuratedWithVisitedPref(midPool, endlessUsed, visitedTodayIds, rng)
+                        ?? PickCuratedWithVisitedPref(highPool, endlessUsed, visitedTodayIds, rng)
                         ?? PickCuratedWithVisitedPref(allPlayable, endlessUsed, visitedTodayIds, rng);
                 if (pick == null) break;
                 MonsterPool.MarkMonsterUsed(pick, endlessUsed);

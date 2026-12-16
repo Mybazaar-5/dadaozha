@@ -27,7 +27,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 25 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 27 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -73,6 +73,8 @@ public static class SelfTestRunner
             await RunCase("23. [OSS] 在线热更新清单 ECDSA P-256 验签与增量应用 + BZSAVE1 加密换机往返与容错解析", () => TestOssOnlineUpdateAndSaveTransferCryptoAsync(sandboxRoot));
             await RunCase("24. [云存档与热更新加固] 中文空格路径原子换壳脚本 + 更新前停服回调 + DPAPI 会话与云存档冲突/双槽/错密闭环", () => TestCloudSaveAndUpdateHardeningAsync(sandboxRoot));
             await RunCase("25. [Wave173] 4K/2K/1080p 高 DPI 布局限幅 + savedAtUtc 时间戳解析 + 自动同步云存档防覆盖冲突矩阵", () => TestWave173HighDpiAndCloudAutoSyncAsync(sandboxRoot));
+            await RunCase("26. [#140] PC 在线更新 <pkgRoot>\\BazaarHub\\ 子目录布局归位包根目录 + 换壳落子目录 + 平铺目录兼容", () => TestOssSubdirHubLayoutAndPayloadRoutingAsync(sandboxRoot));
+            await RunCase("27. [B241] 4K 200%/250% 高 DPI 侧边栏/首页云存档卡片/CloudSaveDialog 防裁切度量与水平空间契约", () => TestHighDpiCloudSaveAndQuickLaunchMetricsAsync());
         }
         finally
         {
@@ -1113,11 +1115,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.4","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.5","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.4"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.5"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1158,10 +1160,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "17.4", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.4，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "17.5", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.5，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("17.4+a972971") == "17.4", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("17.4.2") == "17.4.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("17.5+a972971") == "17.5", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("17.5.2") == "17.5.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1547,7 +1549,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.4","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.5","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -1996,7 +1998,7 @@ redirect_output_log = false
 
         string largeZip = Path.Combine(caseRoot, "large_10mb.bazaarsave.zip");
         SaveBackupOperationResult largeExp = SaveBackupService.ExportOfflineStandaloneBackup(
-            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.4");
+            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.5");
         Assert(largeExp.Success && File.Exists(largeZip), $">10 MB 离线导出必须成功（不受 8 MB 限制），实际：{largeExp.Message}");
         Assert(new FileInfo(largeZip).Length > 9L * 1024 * 1024, "验证测试大包压缩后真实超过 9 MB");
 
@@ -2128,7 +2130,7 @@ redirect_output_log = false
             schemaVersion = 1,
             version = "99.0",
             releaseNotesZh = "测试在线热更新：新增功能与修复问题。",
-            minHubVersion = "17.4",
+            minHubVersion = "17.5",
             pc = new
             {
                 fullPackage = new { url = "/public/releases/stable/full.zip", sha256 = deltaDllSha, sizeBytes = 1024L },
@@ -2358,7 +2360,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "17.4");
+                currentVersionOverride: "17.5");
             Assert(checkOk.Success && checkOk.IsConfigured && checkOk.SignatureVerified && checkOk.HasUpdate,
                 $"在线更新检查应通过验签并发现新版：{checkOk.Message}");
             Assert(checkOk.ChangedFiles.Count == 1 && checkOk.ChangedFiles[0].RelativePath == "BepInEx/plugins/BazaarLauncher.dll",
@@ -2382,7 +2384,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "17.4");
+                currentVersionOverride: "17.5");
             Assert(!checkTampered.Success && !checkTampered.SignatureVerified,
                 "服务端下发被篡改的 latest.json 时必须验签拒收");
 
@@ -2428,8 +2430,8 @@ redirect_output_log = false
         Directory.CreateDirectory(caseRoot);
 
         // 1. 验证 BuildAtomicHubSwapCmdScript 对含中文与空格路径的跨版换壳与 .bak 回滚保护
-        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.4\BazaarHub.exe";
-        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.4\_update_staging\BazaarHub.new.exe";
+        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.5\BazaarHub.exe";
+        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.5\_update_staging\BazaarHub.new.exe";
         string swapScript = OssOnlineUpdateService.BuildAtomicHubSwapCmdScript(42424, chineseStagedExe, chineseLiveExe);
 
         Assert(swapScript.StartsWith("@echo off", StringComparison.Ordinal), "换壳脚本首行必须为 @echo off");
@@ -3074,6 +3076,270 @@ redirect_output_log = false
         SaveBackupInspectionResult snapInspect = SaveBackupService.InspectAndValidateBackupZip(createdSnap);
         Assert(snapInspect.IsValid && snapInspect.HasStandaloneDb,
             $"自动创建的安全快照必须通过完整性校验：{snapInspect.ErrorMessage}");
+
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestOssSubdirHubLayoutAndPayloadRoutingAsync(string sandboxRoot)
+    {
+        string caseRoot = Path.Combine(sandboxRoot, "case26_oss_subdir_hub_layout");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v17.5");
+        string hubSubDir = Path.Combine(pkgRoot, "BazaarHub");
+        string gameDir = Path.Combine(caseRoot, "TheBazaarGame");
+
+        Directory.CreateDirectory(hubSubDir);
+        Directory.CreateDirectory(Path.Combine(pkgRoot, "server"));
+        Directory.CreateDirectory(Path.Combine(pkgRoot, "data", "translations"));
+        Directory.CreateDirectory(Path.Combine(pkgRoot, "payload", "BepInEx", "patchers"));
+        Directory.CreateDirectory(Path.Combine(gameDir, "BepInEx", "patchers"));
+
+        // 模拟旧版触发过错位 Bug 后遗留的 BazaarHub\server\ 脏目录，验证新逻辑仍能精准识别包根目录实现自愈
+        Directory.CreateDirectory(Path.Combine(hubSubDir, "server"));
+        File.WriteAllText(Path.Combine(hubSubDir, "server", "stale_polluted.txt"), "old_bug", Utf8NoBom);
+        File.WriteAllBytes(Path.Combine(hubSubDir, "BazaarHub.exe"), Utf8NoBom.GetBytes("OLD_HUB_EXE_V17_4"));
+        File.WriteAllBytes(Path.Combine(pkgRoot, "server", "BazaarServer.dll"), Utf8NoBom.GetBytes("OLD_SERVER_DLL"));
+        File.WriteAllBytes(Path.Combine(pkgRoot, "payload", "BazaarLauncher.dll"), Utf8NoBom.GetBytes("OLD_PAYLOAD_LAUNCHER"));
+
+        // 1. 校验双目录布局解析：正式整包 <pkgRoot>\BazaarHub\ vs 平铺目录
+        (string resolvedHubExe, string resolvedPkgRoot) = OssOnlineUpdateService.ResolveHubLayoutDirectories(hubSubDir);
+        Assert(string.Equals(resolvedHubExe, Path.GetFullPath(hubSubDir), StringComparison.OrdinalIgnoreCase),
+            $"整包布局 HubExeDir 应保持在 BazaarHub 子目录，实际：{resolvedHubExe}");
+        Assert(string.Equals(resolvedPkgRoot, Path.GetFullPath(pkgRoot), StringComparison.OrdinalIgnoreCase),
+            $"整包布局 PackageRootDir 应上溯至包根目录，实际：{resolvedPkgRoot}");
+
+        // 平铺目录 A（普通目录名 + server/ 同级）
+        string flatDirA = Path.Combine(caseRoot, "flat_install");
+        Directory.CreateDirectory(Path.Combine(flatDirA, "server"));
+        (string flatExeA, string flatPkgA) = OssOnlineUpdateService.ResolveHubLayoutDirectories(flatDirA);
+        Assert(string.Equals(flatExeA, Path.GetFullPath(flatDirA), StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(flatPkgA, Path.GetFullPath(flatDirA), StringComparison.OrdinalIgnoreCase),
+            $"平铺目录 A 不应错误上溯父目录，实际：hub={flatExeA}, pkg={flatPkgA}");
+
+        // 平铺目录 B（目录名为 BazaarHub，但父目录无 server/ 与 payload/）
+        string flatDirB = Path.Combine(caseRoot, "standalone_only", "BazaarHub");
+        Directory.CreateDirectory(Path.Combine(flatDirB, "server"));
+        (string flatExeB, string flatPkgB) = OssOnlineUpdateService.ResolveHubLayoutDirectories(flatDirB);
+        Assert(string.Equals(flatExeB, Path.GetFullPath(flatDirB), StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(flatPkgB, Path.GetFullPath(flatDirB), StringComparison.OrdinalIgnoreCase),
+            $"无父级 server/payload 的 BazaarHub 目录应保持平铺兼容，实际：hub={flatExeB}, pkg={flatPkgB}");
+
+        // 2. 构造完整 ECDSA P-256 签名清单（覆盖 server/*、data/*、payload/*、ghost_pool、game patcher 与 BazaarHub.exe）
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string pubKeyB64 = Convert.ToBase64String(ecdsa.ExportSubjectPublicKeyInfo());
+
+        byte[] newServerDll = Utf8NoBom.GetBytes("NEW_BAZAAR_SERVER_DLL_V17_5");
+        byte[] newZhBytes = Utf8NoBom.GetBytes("NEW_ZH_CN_BYTES_V17_5");
+        byte[] newPayloadLauncher = Utf8NoBom.GetBytes("NEW_LAUNCHER_DLL_V17_5");
+        byte[] newPayloadModSdk = Utf8NoBom.GetBytes("NEW_MODSDK_DLL_V17_5");
+        byte[] newPreloader = Utf8NoBom.GetBytes("NEW_PRELOADER_DLL_V17_5");
+        byte[] newGhostPool = Utf8NoBom.GetBytes("NEW_GHOST_POOL_GZ_V17_5");
+        byte[] newHubExe = Utf8NoBom.GetBytes("NEW_HUB_EXE_V17_5");
+
+        var blobMap = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            ["/blobs/server.dll"] = newServerDll,
+            ["/blobs/zh-CN.bytes"] = newZhBytes,
+            ["/blobs/launcher.dll"] = newPayloadLauncher,
+            ["/blobs/modsdk.dll"] = newPayloadModSdk,
+            ["/blobs/preloader.dll"] = newPreloader,
+            ["/blobs/ghost.gz"] = newGhostPool,
+            ["/blobs/hub.exe"] = newHubExe
+        };
+
+        var manifestObj = new
+        {
+            schemaVersion = 1,
+            version = "17.5",
+            publishedAtUtc = "2026-12-16T08:00:00Z",
+            releaseNotesZh = "测试整包目录路由与离线载荷更新",
+            minHubVersion = "17.0",
+            pc = new
+            {
+                hubExecutable = new
+                {
+                    fileName = "BazaarHub.exe",
+                    url = "/blobs/hub.exe",
+                    sha256 = UpdateSyncService.ComputeBytesSha256(newHubExe),
+                    sizeBytes = (long)newHubExe.Length
+                },
+                deltaFiles = new object[]
+                {
+                    new { relativePath = "server/BazaarServer.dll", targetScope = "hub", url = "/blobs/server.dll", sha256 = UpdateSyncService.ComputeBytesSha256(newServerDll), sizeBytes = (long)newServerDll.Length, required = true },
+                    new { relativePath = "data/translations/zh-CN.bytes", targetScope = "hub", url = "/blobs/zh-CN.bytes", sha256 = UpdateSyncService.ComputeBytesSha256(newZhBytes), sizeBytes = (long)newZhBytes.Length, required = true },
+                    new { relativePath = "payload/BazaarLauncher.dll", targetScope = "hub", url = "/blobs/launcher.dll", sha256 = UpdateSyncService.ComputeBytesSha256(newPayloadLauncher), sizeBytes = (long)newPayloadLauncher.Length, required = true },
+                    new { relativePath = "payload/BazaarModSdk.dll", targetScope = "hub", url = "/blobs/modsdk.dll", sha256 = UpdateSyncService.ComputeBytesSha256(newPayloadModSdk), sizeBytes = (long)newPayloadModSdk.Length, required = true },
+                    new { relativePath = "payload/BepInEx/patchers/BazaarPerfPreloader.dll", targetScope = "hub", url = "/blobs/preloader.dll", sha256 = UpdateSyncService.ComputeBytesSha256(newPreloader), sizeBytes = (long)newPreloader.Length, required = false },
+                    new { relativePath = "ghost_pool_balanced.jsonl.gz", targetScope = "hub", url = "/blobs/ghost.gz", sha256 = UpdateSyncService.ComputeBytesSha256(newGhostPool), sizeBytes = (long)newGhostPool.Length, required = false },
+                    new { relativePath = "BepInEx/patchers/BazaarPerfPreloader.dll", targetScope = "game", url = "/blobs/preloader.dll", sha256 = UpdateSyncService.ComputeBytesSha256(newPreloader), sizeBytes = (long)newPreloader.Length, required = false }
+                }
+            }
+        };
+
+        byte[] manifestBytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(manifestObj));
+        string sigB64 = Convert.ToBase64String(ecdsa.SignData(manifestBytes, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+
+        await RunMockHttpServerAsync(async (path, ctx) =>
+        {
+            if (path == "/public/releases/stable/latest.json")
+            {
+                await WriteResponseAsync(ctx, 200, "application/json", manifestBytes);
+                return;
+            }
+            if (path == "/public/releases/stable/latest.json.sig")
+            {
+                await WriteResponseAsync(ctx, 200, "text/plain", Utf8NoBom.GetBytes(sigB64));
+                return;
+            }
+            if (blobMap.TryGetValue(path, out byte[]? payloadBytes))
+            {
+                await WriteResponseAsync(ctx, 200, "application/octet-stream", payloadBytes);
+                return;
+            }
+            await WriteResponseAsync(ctx, 404, "text/plain", Utf8NoBom.GetBytes("not found"));
+        }, async baseUrl =>
+        {
+            using var updater = new OssOnlineUpdateService();
+            OssUpdateCheckResult check = await updater.CheckForUpdatesAsync(
+                serverBase: null,
+                gameDir: gameDir,
+                hubDir: hubSubDir,
+                preset: HubPresetConfig.Empty,
+                explicitPublicBaseUrl: baseUrl,
+                explicitPublicKeyB64: pubKeyB64,
+                currentVersionOverride: "17.5");
+
+            Assert(check.Success && check.SignatureVerified && check.ChangedFiles.Count == 8,
+                $"整包布局更新检查应命中全部 8 项，实际 success={check.Success}, count={check.ChangedFiles.Count}, msg={check.Message}");
+
+            OssDeltaFileEntry? serverEntry = check.ChangedFiles.FirstOrDefault(f => f.RelativePath == "server/BazaarServer.dll");
+            OssDeltaFileEntry? payloadEntry = check.ChangedFiles.FirstOrDefault(f => f.RelativePath == "payload/BazaarLauncher.dll");
+            OssDeltaFileEntry? hubExeEntry = check.ChangedFiles.FirstOrDefault(f => f.RelativePath == "BazaarHub.exe");
+            Assert(serverEntry != null && string.Equals(serverEntry.LocalPath, Path.Combine(pkgRoot, "server", "BazaarServer.dll"), StringComparison.OrdinalIgnoreCase),
+                $"server/BazaarServer.dll LocalPath 必须指向包根目录，实际：{serverEntry?.LocalPath}");
+            Assert(payloadEntry != null && string.Equals(payloadEntry.LocalPath, Path.Combine(pkgRoot, "payload", "BazaarLauncher.dll"), StringComparison.OrdinalIgnoreCase),
+                $"payload/BazaarLauncher.dll LocalPath 必须指向包根目录，实际：{payloadEntry?.LocalPath}");
+            Assert(hubExeEntry != null && string.Equals(hubExeEntry.LocalPath, Path.Combine(hubSubDir, "BazaarHub.exe"), StringComparison.OrdinalIgnoreCase),
+                $"BazaarHub.exe LocalPath 必须保留在 BazaarHub 子目录，实际：{hubExeEntry?.LocalPath}");
+
+            OssDeltaApplyResult apply = await updater.ApplyDeltaUpdateAsync(
+                check,
+                gameDir: gameDir,
+                hubDir: hubSubDir,
+                isGameRunningProbe: () => false);
+
+            Assert(apply.Success && apply.RequiresHubRestart && apply.UpdatedFilesCount == 8,
+                $"整包布局增量应用应成功并触发重启换壳：{apply.Message}");
+
+            // 断言全部包根目录资产均精准落位 <pkgRoot>，严禁错写进 <pkgRoot>\BazaarHub\
+            Assert(File.ReadAllBytes(Path.Combine(pkgRoot, "server", "BazaarServer.dll")).SequenceEqual(newServerDll), "server/BazaarServer.dll 未写入包根目录");
+            Assert(File.ReadAllBytes(Path.Combine(pkgRoot, "data", "translations", "zh-CN.bytes")).SequenceEqual(newZhBytes), "data/translations/zh-CN.bytes 未写入包根目录");
+            Assert(File.ReadAllBytes(Path.Combine(pkgRoot, "payload", "BazaarLauncher.dll")).SequenceEqual(newPayloadLauncher), "payload/BazaarLauncher.dll 未写入包根目录");
+            Assert(File.ReadAllBytes(Path.Combine(pkgRoot, "payload", "BazaarModSdk.dll")).SequenceEqual(newPayloadModSdk), "payload/BazaarModSdk.dll 未写入包根目录");
+            Assert(File.ReadAllBytes(Path.Combine(pkgRoot, "payload", "BepInEx", "patchers", "BazaarPerfPreloader.dll")).SequenceEqual(newPreloader), "payload/BepInEx/patchers/BazaarPerfPreloader.dll 未写入包根目录");
+            Assert(File.ReadAllBytes(Path.Combine(pkgRoot, "ghost_pool_balanced.jsonl.gz")).SequenceEqual(newGhostPool), "ghost_pool_balanced.jsonl.gz 未写入包根目录");
+            Assert(File.ReadAllBytes(Path.Combine(gameDir, "BepInEx", "patchers", "BazaarPerfPreloader.dll")).SequenceEqual(newPreloader), "游戏目录预加载器未更新");
+
+            Assert(!File.Exists(Path.Combine(hubSubDir, "server", "BazaarServer.dll")), "严禁将 server/BazaarServer.dll 错写进 BazaarHub\\server\\");
+            Assert(!File.Exists(Path.Combine(hubSubDir, "data", "translations", "zh-CN.bytes")), "严禁将 data/* 错写进 BazaarHub\\data\\");
+            Assert(!File.Exists(Path.Combine(hubSubDir, "payload", "BazaarLauncher.dll")), "严禁将 payload/* 错写进 BazaarHub\\payload\\");
+            Assert(!File.Exists(Path.Combine(hubSubDir, "ghost_pool_balanced.jsonl.gz")), "严禁将 ghost_pool 错写进 BazaarHub\\");
+
+            // 断言 BazaarHub.exe 换壳脚本与暂存文件均精准定位到 <pkgRoot>\BazaarHub\
+            string expectedStagedExe = Path.Combine(hubSubDir, OssOnlineUpdateService.UpdateStagingFolderName, OssOnlineUpdateService.StagedHubExeFileName);
+            string expectedLiveExe = Path.Combine(hubSubDir, "BazaarHub.exe");
+            Assert(string.Equals(apply.HubStagedExePath, expectedStagedExe, StringComparison.OrdinalIgnoreCase) &&
+                   File.Exists(expectedStagedExe) && File.ReadAllBytes(expectedStagedExe).SequenceEqual(newHubExe),
+                $"BazaarHub.new.exe 应暂存在 BazaarHub 子目录内，实际：{apply.HubStagedExePath}");
+            Assert(File.Exists(apply.HubSwapScriptPath), "换壳脚本必须已生成");
+            string swapScriptText = File.ReadAllText(apply.HubSwapScriptPath, Encoding.UTF8);
+            Assert(swapScriptText.Contains($"set \"DST={expectedLiveExe}\"", StringComparison.OrdinalIgnoreCase),
+                $"换壳脚本目标必须为 <pkgRoot>\\BazaarHub\\BazaarHub.exe，实际脚本：\n{swapScriptText}");
+
+            // 二次复检：7 个已落盘的非 exe 文件应全部命中 SHA-256 跳过，仅剩等待重启换壳的 BazaarHub.exe
+            OssUpdateCheckResult recheck = await updater.CheckForUpdatesAsync(
+                serverBase: null,
+                gameDir: gameDir,
+                hubDir: hubSubDir,
+                preset: HubPresetConfig.Empty,
+                explicitPublicBaseUrl: baseUrl,
+                explicitPublicKeyB64: pubKeyB64,
+                currentVersionOverride: "17.5");
+            Assert(recheck.Success && recheck.SkippedUpToDateCount == 7 && recheck.ChangedFiles.Count == 1 && recheck.ChangedFiles[0].RelativePath == "BazaarHub.exe",
+                $"二次复检应命中 7 项最新跳过并仅余 BazaarHub.exe，实际 skip={recheck.SkippedUpToDateCount}, changed={recheck.ChangedFiles.Count}");
+        });
+    }
+
+    private static Task TestHighDpiCloudSaveAndQuickLaunchMetricsAsync()
+    {
+        float[] dpis = { 96f, 120f, 144f, 168f, 192f, 240f };
+        QuickLaunchDpiMetrics? prevQl = null;
+        HubChromeDpiMetrics? prevChrome = null;
+
+        foreach (float dpi in dpis)
+        {
+            QuickLaunchDpiMetrics ql = QuickLaunchPage.ComputeDpiMetrics(dpi);
+            HubChromeDpiMetrics ch = MainForm.ComputeChromeDpiMetrics(dpi);
+
+            // 1. 严格单调随 DPI 等比放大，绝不卡死在 96 DPI 硬编码像素值
+            if (prevQl.HasValue && prevChrome.HasValue)
+            {
+                Assert(ch.SidebarWidth > prevChrome.Value.SidebarWidth, $"SidebarWidth 必须随 DPI({dpi}) 单调增长");
+                Assert(ql.HeroRightColumnWidth > prevQl.Value.HeroRightColumnWidth, $"HeroRightColumnWidth 必须随 DPI({dpi}) 单调增长");
+                Assert(ql.SavePrimaryRowHeight > prevQl.Value.SavePrimaryRowHeight, $"SavePrimaryRowHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(ql.SaveSecondaryRowHeight > prevQl.Value.SaveSecondaryRowHeight, $"SaveSecondaryRowHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(ql.SaveDirLabelHeight > prevQl.Value.SaveDirLabelHeight, $"SaveDirLabelHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(ql.AutoSyncCloudChipMinWidth > prevQl.Value.AutoSyncCloudChipMinWidth, $"AutoSyncCloudChipMinWidth 必须随 DPI({dpi}) 单调增长");
+                Assert(ch.CloudInputHeight > prevChrome.Value.CloudInputHeight, $"CloudInputHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(ch.CloudUploadBtnHeight > prevChrome.Value.CloudUploadBtnHeight, $"CloudUploadBtnHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(ch.CloudRestoreRowHeight > prevChrome.Value.CloudRestoreRowHeight, $"CloudRestoreRowHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(ch.CloudPillHeight > prevChrome.Value.CloudPillHeight, $"CloudPillHeight 必须随 DPI({dpi}) 单调增长");
+            }
+
+            // 2. 每一项控件高度均严格高于对应字号缩放行高 + 上下留白，杜绝文字腰斩
+            int bodyLineEst = HubDpiLayout.ScalePx(18, dpi);
+            int smallLineEst = HubDpiLayout.ScalePx(16, dpi);
+            Assert(ql.SaveDirLabelHeight >= smallLineEst + HubDpiLayout.ScalePx(6, dpi), $"DPI={dpi} 存档目录行高不足：{ql.SaveDirLabelHeight}");
+            Assert(ql.PillHeight >= smallLineEst + HubDpiLayout.ScalePx(6, dpi), $"DPI={dpi} 状态胶囊行高不足：{ql.PillHeight}");
+            Assert(ql.SavePrimaryRowHeight >= bodyLineEst + HubDpiLayout.ScalePx(18, dpi), $"DPI={dpi} 云存档主按钮行高不足：{ql.SavePrimaryRowHeight}");
+            Assert(ql.SaveSecondaryRowHeight >= bodyLineEst + HubDpiLayout.ScalePx(14, dpi), $"DPI={dpi} 云存档维护行高不足：{ql.SaveSecondaryRowHeight}");
+            Assert(ch.CloudInputHeight >= bodyLineEst + HubDpiLayout.ScalePx(14, dpi), $"DPI={dpi} 云存档弹窗输入框高度不足：{ch.CloudInputHeight}");
+            Assert(ch.CloudUploadBtnHeight >= bodyLineEst + HubDpiLayout.ScalePx(20, dpi), $"DPI={dpi} 云存档上传按钮高度不足：{ch.CloudUploadBtnHeight}");
+            Assert(ch.CloudRestoreRowHeight >= bodyLineEst + HubDpiLayout.ScalePx(18, dpi), $"DPI={dpi} 云存档恢复按钮行高不足：{ch.CloudRestoreRowHeight}");
+            Assert(ch.CloudPillHeight >= smallLineEst + HubDpiLayout.ScalePx(6, dpi), $"DPI={dpi} 云存档状态胶囊高度不足：{ch.CloudPillHeight}");
+
+            prevQl = ql;
+            prevChrome = ch;
+        }
+
+        // 3. 4K@200% (192 DPI) 与 4K@250% (240 DPI) 专项硬断言（含主窗口可用内容区水平富余检验）
+        var fourKWork = new System.Drawing.Rectangle(0, 0, 3840, 2100);
+        foreach (var (label, dpi, minSidebar, minHeroCol, minPrimaryRow, minAutoSyncW, minCloudUpload) in new[]
+        {
+            ("4K@200%", 192f, 480, 632, 88, 312, 96),
+            ("4K@250%", 240f, 600, 790, 110, 390, 120)
+        })
+        {
+            QuickLaunchDpiMetrics ql = QuickLaunchPage.ComputeDpiMetrics(dpi);
+            HubChromeDpiMetrics ch = MainForm.ComputeChromeDpiMetrics(dpi);
+            DpiClampedWindowMetrics mainM = HubDpiLayout.ComputeWindowMetrics(
+                new System.Drawing.Size(1220, 760),
+                new System.Drawing.Size(960, 600),
+                fourKWork,
+                dpi);
+
+            Assert(ch.SidebarWidth >= minSidebar, $"{label} 侧边栏绝对列宽未按 DPI 缩放：{ch.SidebarWidth} < {minSidebar}");
+            Assert(ql.HeroRightColumnWidth >= minHeroCol, $"{label} Hero 右侧操作列未按 DPI 缩放：{ql.HeroRightColumnWidth} < {minHeroCol}");
+            Assert(ql.SavePrimaryRowHeight >= minPrimaryRow, $"{label} 首页云存档主操作行高不足：{ql.SavePrimaryRowHeight} < {minPrimaryRow}");
+            Assert(ql.AutoSyncCloudChipMinWidth >= minAutoSyncW, $"{label} 自动同步云存档胶囊最小宽度不足：{ql.AutoSyncCloudChipMinWidth} < {minAutoSyncW}");
+            Assert(ch.CloudUploadBtnHeight >= minCloudUpload, $"{label} CloudSaveDialog 上传按钮高度不足：{ch.CloudUploadBtnHeight} < {minCloudUpload}");
+
+            // 验证扣除侧边栏与卡片内边距后，首页 5 按钮云存档主行单格仍远超 4 字图标按钮需求，不会挤压截断
+            int contentWidth = mainM.WindowSize.Width - ch.SidebarWidth - HubDpiLayout.ScalePx(96, dpi);
+            int smallestBtnColWidth = (int)(contentWidth * 0.18);
+            int minIconBtnWidth = HubDpiLayout.ScalePx(110, dpi);
+            Assert(smallestBtnColWidth >= minIconBtnWidth,
+                $"{label} 首页云存档 5 按钮行最窄列宽不足：{smallestBtnColWidth} < {minIconBtnWidth} (contentW={contentWidth})");
+        }
 
         return Task.CompletedTask;
     }

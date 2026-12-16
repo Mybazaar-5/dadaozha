@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using BazaarCore.Data;
 using BazaarCore.Models;
 
@@ -560,6 +562,581 @@ public sealed class CustomCardDefinition
         return changed;
     }
 
+    private static readonly Regex LegacyTooltipPlaceholderRegex = new(
+        @"\{(ability|aura|item)\.([A-Za-z0-9_]+)(?:\.(targets|mod))?\}",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// 将克隆原版卡或旧已存 Mod 文案中的 <c>{ability.X}</c> / <c>{aura.X}</c> / <c>{item.X}</c> 占位符
+    /// 统一归一化为客户端双端支持的 <c>{attr.&lt;实际属性名&gt;}</c>（或固定数值），彻底杜绝局内裸露 <c>ability.0</c>。
+    /// </summary>
+    public bool NormalizeTooltipPlaceholders()
+    {
+        bool changed = false;
+
+        bool NormalizeList(List<string>? list, string? scopedEnchantment = null)
+        {
+            if (list == null || list.Count == 0) return false;
+            bool localChanged = false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                string orig = list[i] ?? string.Empty;
+                if (!ContainsLegacyTooltipPlaceholder(orig)) continue;
+                string norm = NormalizeTooltipPlaceholdersForCard(
+                    orig, Abilities, Auras, Attributes, Tiers, Quests, Enchantments, scopedEnchantment);
+                if (!string.Equals(orig, norm, StringComparison.Ordinal))
+                {
+                    list[i] = norm;
+                    localChanged = true;
+                }
+            }
+            return localChanged;
+        }
+
+        if (ContainsLegacyTooltipPlaceholder(DescZh))
+        {
+            string norm = NormalizeTooltipPlaceholdersForCard(DescZh, Abilities, Auras, Attributes, Tiers, Quests, Enchantments);
+            if (!string.Equals(DescZh, norm, StringComparison.Ordinal))
+            {
+                DescZh = norm;
+                changed = true;
+            }
+        }
+        if (ContainsLegacyTooltipPlaceholder(DescEn))
+        {
+            string norm = NormalizeTooltipPlaceholdersForCard(DescEn!, Abilities, Auras, Attributes, Tiers, Quests, Enchantments);
+            if (!string.Equals(DescEn, norm, StringComparison.Ordinal))
+            {
+                DescEn = norm;
+                changed = true;
+            }
+        }
+
+        if (NormalizeList(ActiveTooltipsZh)) changed = true;
+        if (NormalizeList(PassiveTooltipsZh)) changed = true;
+        if (NormalizeList(ActiveTooltipsEn)) changed = true;
+        if (NormalizeList(PassiveTooltipsEn)) changed = true;
+
+        if (EnchantTooltipsZh is { Count: > 0 })
+        {
+            foreach (var kv in EnchantTooltipsZh)
+            {
+                if (NormalizeList(kv.Value, kv.Key))
+                    changed = true;
+            }
+        }
+        if (EnchantTooltipsEn is { Count: > 0 })
+        {
+            foreach (var kv in EnchantTooltipsEn)
+            {
+                if (NormalizeList(kv.Value, kv.Key))
+                    changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    public static bool ContainsLegacyTooltipPlaceholder(string? text)
+    {
+        if (string.IsNullOrEmpty(text) || text.IndexOf('{') < 0)
+            return false;
+        return text.IndexOf("{ability.", StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("{aura.", StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("{item.", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    /// <summary>
+    /// 单一权威占位符归一化入口：把 <c>{ability.X[.targets|.mod]}</c> / <c>{aura.X[.targets|.mod]}</c> / <c>{item.Attr}</c>
+    /// 转换为双端客户端均可实时渲染且支持升阶预览的 <c>{attr.&lt;Attr&gt;}</c> 或确定性固定数值。
+    /// </summary>
+    public static string NormalizeTooltipPlaceholdersForCard(
+        string text,
+        IReadOnlyDictionary<string, AbilityDefinition>? abilities,
+        IReadOnlyDictionary<string, AuraDefinition>? auras,
+        IReadOnlyDictionary<string, double>? topAttributes,
+        IReadOnlyDictionary<string, TierData>? tiers,
+        IReadOnlyList<QuestDefinition>? quests = null,
+        IReadOnlyDictionary<string, EnchantmentData>? enchantments = null,
+        string? scopedEnchantmentName = null)
+    {
+        if (string.IsNullOrEmpty(text) || !ContainsLegacyTooltipPlaceholder(text))
+            return text ?? string.Empty;
+
+        return LegacyTooltipPlaceholderRegex.Replace(text, m =>
+        {
+            string kind = m.Groups[1].Value;
+            string id = m.Groups[2].Value;
+            string sub = m.Groups[3].Success ? m.Groups[3].Value : string.Empty;
+
+            if (kind.Equals("item", StringComparison.OrdinalIgnoreCase))
+                return $"{{attr.{id}}}";
+
+            RuleNode? action = kind.Equals("ability", StringComparison.OrdinalIgnoreCase)
+                ? FindAbilityActionForTooltip(id, abilities, quests, enchantments, scopedEnchantmentName)
+                : FindAuraActionForTooltip(id, auras, quests, enchantments, scopedEnchantmentName);
+
+            if (action == null)
+                return m.Value;
+
+            if (sub.Equals("targets", StringComparison.OrdinalIgnoreCase))
+            {
+                string? targetReplacement = ResolveTargetCountToken(action, topAttributes, tiers);
+                return targetReplacement ?? m.Value;
+            }
+
+            if (sub.Equals("mod", StringComparison.OrdinalIgnoreCase))
+            {
+                string? modReplacement = ResolveModifierToken(action, topAttributes, tiers);
+                return modReplacement ?? m.Value;
+            }
+
+            string? mainReplacement = ResolveActionPrimaryToken(action, topAttributes, tiers);
+            return mainReplacement ?? m.Value;
+        });
+    }
+
+    private static RuleNode? FindAbilityActionForTooltip(
+        string id,
+        IReadOnlyDictionary<string, AbilityDefinition>? abilities,
+        IReadOnlyList<QuestDefinition>? quests,
+        IReadOnlyDictionary<string, EnchantmentData>? enchantments,
+        string? scopedEnchantmentName)
+    {
+        static RuleNode? LookupInDict(IReadOnlyDictionary<string, AbilityDefinition>? dict, string key)
+        {
+            if (dict == null || dict.Count == 0) return null;
+            if (dict.TryGetValue(key, out var direct) && direct?.Action != null)
+                return direct.Action;
+            foreach (var kv in dict)
+            {
+                if ((string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(kv.Value?.Id, key, StringComparison.OrdinalIgnoreCase))
+                    && kv.Value?.Action != null)
+                {
+                    return kv.Value.Action;
+                }
+            }
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(scopedEnchantmentName) && enchantments != null)
+        {
+            foreach (var kv in enchantments)
+            {
+                if (string.Equals(kv.Key, scopedEnchantmentName.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    var scopedAct = LookupInDict(kv.Value?.Abilities, id);
+                    if (scopedAct != null) return scopedAct;
+                    break;
+                }
+            }
+        }
+
+        var topAct = LookupInDict(abilities, id);
+        if (topAct != null) return topAct;
+
+        if (quests != null)
+        {
+            for (int qi = 0; qi < quests.Count; qi++)
+            {
+                var entries = quests[qi]?.Entries;
+                if (entries == null) continue;
+                for (int ei = 0; ei < entries.Count; ei++)
+                {
+                    var qAct = LookupInDict(entries[ei]?.Reward?.Abilities, id)
+                        ?? LookupInDict(entries[ei]?.CompletionEffects, id);
+                    if (qAct != null) return qAct;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(scopedEnchantmentName) && enchantments != null)
+        {
+            foreach (var ench in enchantments.Values)
+            {
+                var eAct = LookupInDict(ench?.Abilities, id);
+                if (eAct != null) return eAct;
+            }
+        }
+
+        return null;
+    }
+
+    private static RuleNode? FindAuraActionForTooltip(
+        string id,
+        IReadOnlyDictionary<string, AuraDefinition>? auras,
+        IReadOnlyList<QuestDefinition>? quests,
+        IReadOnlyDictionary<string, EnchantmentData>? enchantments,
+        string? scopedEnchantmentName)
+    {
+        static RuleNode? LookupInDict(IReadOnlyDictionary<string, AuraDefinition>? dict, string key)
+        {
+            if (dict == null || dict.Count == 0) return null;
+            if (dict.TryGetValue(key, out var direct) && direct?.Action != null)
+                return direct.Action;
+            foreach (var kv in dict)
+            {
+                if ((string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(kv.Value?.Id, key, StringComparison.OrdinalIgnoreCase))
+                    && kv.Value?.Action != null)
+                {
+                    return kv.Value.Action;
+                }
+            }
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(scopedEnchantmentName) && enchantments != null)
+        {
+            foreach (var kv in enchantments)
+            {
+                if (string.Equals(kv.Key, scopedEnchantmentName.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    var scopedAct = LookupInDict(kv.Value?.Auras, id);
+                    if (scopedAct != null) return scopedAct;
+                    break;
+                }
+            }
+        }
+
+        var topAct = LookupInDict(auras, id);
+        if (topAct != null) return topAct;
+
+        if (quests != null)
+        {
+            for (int qi = 0; qi < quests.Count; qi++)
+            {
+                var entries = quests[qi]?.Entries;
+                if (entries == null) continue;
+                for (int ei = 0; ei < entries.Count; ei++)
+                {
+                    var qAct = LookupInDict(entries[ei]?.Reward?.Auras, id);
+                    if (qAct != null) return qAct;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(scopedEnchantmentName) && enchantments != null)
+        {
+            foreach (var ench in enchantments.Values)
+            {
+                var eAct = LookupInDict(ench?.Auras, id);
+                if (eAct != null) return eAct;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ResolveTargetCountToken(
+        RuleNode action,
+        IReadOnlyDictionary<string, double>? topAttributes,
+        IReadOnlyDictionary<string, TierData>? tiers)
+    {
+        if (action.TargetCount != null)
+        {
+            string? fromNode = ResolveValueNodeToTooltipToken(
+                action.TargetCount, isDurationContext: false, topAttributes, tiers);
+            if (!string.IsNullOrEmpty(fromNode))
+                return fromNode;
+        }
+
+        string? fallbackAttr = ResolveFallbackTargetsAttributeForTooltip(action.Type);
+        if (!string.IsNullOrEmpty(fallbackAttr) && HasDeclaredCardAttribute(fallbackAttr, topAttributes, tiers))
+            return $"{{attr.{fallbackAttr}}}";
+
+        return "1";
+    }
+
+    private static string? ResolveModifierToken(
+        RuleNode action,
+        IReadOnlyDictionary<string, double>? topAttributes,
+        IReadOnlyDictionary<string, TierData>? tiers)
+    {
+        var baseNode = action.ReferenceValue ?? action.GetValueNode(GameDatabaseLoader.JsonOptions);
+        var modValNode = baseNode?.Modifier?.Value ?? action.Modifier?.Value;
+        if (modValNode == null)
+            return null;
+
+        return ResolveValueNodeToTooltipToken(modValNode, isDurationContext: false, topAttributes, tiers);
+    }
+
+    private static string? ResolveActionPrimaryToken(
+        RuleNode action,
+        IReadOnlyDictionary<string, double>? topAttributes,
+        IReadOnlyDictionary<string, TierData>? tiers)
+    {
+        bool isDurationAction = IsDurationActionOrAttribute(action.Type, action.AttributeType);
+
+        var valNode = action.ReferenceValue ?? action.GetValueNode(GameDatabaseLoader.JsonOptions);
+        if (valNode != null)
+        {
+            string? fromVal = ResolveValueNodeToTooltipToken(valNode, isDurationAction, topAttributes, tiers);
+            if (!string.IsNullOrEmpty(fromVal))
+                return fromVal;
+        }
+
+        double? fixedNum = action.GetFixedNumericValue();
+        if (fixedNum.HasValue)
+            return FormatFixedTooltipNumber(fixedNum.Value, isDurationAction);
+
+        var limitNode = action.SpawnContext?.Limit ?? action.Limit;
+        if (limitNode != null)
+        {
+            string? fromLimit = ResolveValueNodeToTooltipToken(limitNode, isDurationContext: false, topAttributes, tiers);
+            if (!string.IsNullOrEmpty(fromLimit))
+                return fromLimit;
+        }
+
+        string? fallbackAmt = ResolveFallbackAmountAttributeForTooltip(action.Type);
+        if (!string.IsNullOrEmpty(fallbackAmt))
+            return $"{{attr.{fallbackAmt}}}";
+
+        if (!string.IsNullOrWhiteSpace(action.AttributeType) && HasDeclaredCardAttribute(action.AttributeType, topAttributes, tiers))
+            return $"{{attr.{action.AttributeType}}}";
+
+        return null;
+    }
+
+    private static string? ResolveValueNodeToTooltipToken(
+        RuleNode valNode,
+        bool isDurationContext,
+        IReadOnlyDictionary<string, double>? topAttributes,
+        IReadOnlyDictionary<string, TierData>? tiers)
+    {
+        string type = valNode.Type ?? string.Empty;
+
+        if (type.Equals("TFixedValue", StringComparison.OrdinalIgnoreCase))
+        {
+            double? v = valNode.GetFixedNumericValue();
+            if (v.HasValue)
+            {
+                double adjusted = ApplyFixedModifierIfPossible(v.Value, valNode.Modifier);
+                return FormatFixedTooltipNumber(adjusted, isDurationContext);
+            }
+        }
+
+        if (type.Equals("TReferenceValueCardAttribute", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(valNode.AttributeType)
+            && IsSelfCardTarget(valNode.Target))
+        {
+            string attr = valNode.AttributeType!.Trim();
+            if (valNode.Modifier == null
+                || IsIdentityValueModifier(valNode.Modifier)
+                || IsMsToSecondsValueModifier(valNode.Modifier, attr))
+            {
+                return $"{{attr.{attr}}}";
+            }
+
+            // 存在非恒等固定倍率修饰器（如 Multiply 2）：若卡面仅有单阶或首阶固定值且无法直连单属性，尽量仍映射至静态换算或回退单属性
+            if (TryGetModifierFixedValue(valNode.Modifier, out double modVal)
+                && TryReadSingleCardAttributeValue(attr, topAttributes, tiers, out double baseAttrVal))
+            {
+                double computed = ApplyModifierMath(baseAttrVal, valNode.Modifier.ModifyMode, modVal);
+                return FormatFixedTooltipNumber(computed, isDurationContext || IsDurationAttributeName(attr));
+            }
+            return $"{{attr.{attr}}}";
+        }
+
+        // 动态计数/玩家属性引用（如 TReferenceValueCardCount / TReferenceValuePlayerAttribute）：优先提取修饰器中的每步进自卡属性或固定倍率
+        if (valNode.Modifier?.Value != null)
+        {
+            string? fromMod = ResolveValueNodeToTooltipToken(
+                valNode.Modifier.Value, isDurationContext: false, topAttributes, tiers);
+            if (!string.IsNullOrEmpty(fromMod))
+                return fromMod;
+        }
+
+        if (valNode.DefaultValue.HasValue && Math.Abs(valNode.DefaultValue.Value) > 1e-6)
+            return FormatFixedTooltipNumber(valNode.DefaultValue.Value, isDurationContext);
+
+        return null;
+    }
+
+    private static bool IsSelfCardTarget(RuleNode? target)
+        => target == null
+           || string.IsNullOrWhiteSpace(target.Type)
+           || target.Type.Equals("TTargetCardSelf", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsIdentityValueModifier(ValueModifierNode? mod)
+    {
+        if (mod == null) return true;
+        if (!TryGetModifierFixedValue(mod, out double v)) return false;
+        string mode = mod.ModifyMode ?? string.Empty;
+        if (mode.Equals("Multiply", StringComparison.OrdinalIgnoreCase))
+            return Math.Abs(v - 1.0) <= 1e-6;
+        if (mode.Equals("Add", StringComparison.OrdinalIgnoreCase)
+            || mode.Equals("Subtract", StringComparison.OrdinalIgnoreCase))
+            return Math.Abs(v) <= 1e-6;
+        return false;
+    }
+
+    private static bool IsMsToSecondsValueModifier(ValueModifierNode? mod, string? attrName)
+    {
+        if (mod == null || !IsDurationAttributeName(attrName)) return false;
+        if (!TryGetModifierFixedValue(mod, out double v)) return false;
+        return string.Equals(mod.ModifyMode, "Multiply", StringComparison.OrdinalIgnoreCase)
+            && Math.Abs(v - 0.001) <= 1e-6;
+    }
+
+    private static bool TryGetModifierFixedValue(ValueModifierNode? mod, out double val)
+    {
+        val = 0;
+        if (mod?.Value == null) return false;
+        if (!string.Equals(mod.Value.Type, "TFixedValue", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var fixedNum = mod.Value.GetFixedNumericValue();
+        if (!fixedNum.HasValue) return false;
+        val = fixedNum.Value;
+        return true;
+    }
+
+    private static double ApplyFixedModifierIfPossible(double raw, ValueModifierNode? mod)
+    {
+        if (mod == null || !TryGetModifierFixedValue(mod, out double modVal))
+            return raw;
+        return ApplyModifierMath(raw, mod.ModifyMode, modVal);
+    }
+
+    private static double ApplyModifierMath(double raw, string? mode, double modVal)
+    {
+        if (string.Equals(mode, "Multiply", StringComparison.OrdinalIgnoreCase))
+            return raw * modVal;
+        if (string.Equals(mode, "Subtract", StringComparison.OrdinalIgnoreCase))
+            return raw - modVal;
+        if (string.Equals(mode, "Divide", StringComparison.OrdinalIgnoreCase) && Math.Abs(modVal) > 1e-9)
+            return raw / modVal;
+        return raw + modVal;
+    }
+
+    private static bool HasDeclaredCardAttribute(
+        string attrName,
+        IReadOnlyDictionary<string, double>? topAttributes,
+        IReadOnlyDictionary<string, TierData>? tiers)
+    {
+        if (topAttributes != null && topAttributes.ContainsKey(attrName))
+            return true;
+        if (tiers != null)
+        {
+            foreach (var td in tiers.Values)
+            {
+                if (td?.Attributes != null && td.Attributes.ContainsKey(attrName))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryReadSingleCardAttributeValue(
+        string attrName,
+        IReadOnlyDictionary<string, double>? topAttributes,
+        IReadOnlyDictionary<string, TierData>? tiers,
+        out double value)
+    {
+        value = 0;
+        bool hasAny = false;
+        double first = 0;
+        if (topAttributes != null && topAttributes.TryGetValue(attrName, out double topV))
+        {
+            hasAny = true;
+            first = topV;
+        }
+        if (tiers != null)
+        {
+            foreach (var td in tiers.Values)
+            {
+                if (td?.Attributes != null && td.Attributes.TryGetValue(attrName, out double tv))
+                {
+                    if (!hasAny)
+                    {
+                        hasAny = true;
+                        first = tv;
+                    }
+                    else if (Math.Abs(tv - first) > 1e-6)
+                    {
+                        // 多品阶存在数值成长时不可塌缩为单静态常数
+                        return false;
+                    }
+                }
+            }
+        }
+        value = first;
+        return hasAny;
+    }
+
+    private static bool IsDurationActionOrAttribute(string? actionType, string? attrName)
+        => actionType is "TActionCardHaste" or "TActionCardSlow" or "TActionCardFreeze" or "TActionCardCharge"
+           || IsDurationAttributeName(attrName);
+
+    private static bool IsDurationAttributeName(string? attrName)
+    {
+        if (string.IsNullOrWhiteSpace(attrName)) return false;
+        return attrName.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("TempoGainCooldownMax", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("FlatTempoGainCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Haste", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Slow", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Freeze", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("HasteAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("SlowAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("FreezeAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("ChargeAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.EndsWith("Duration", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string FormatFixedTooltipNumber(double val, bool isDurationContext)
+    {
+        double disp = isDurationContext && Math.Abs(val) >= 100.0 ? val / 1000.0 : val;
+        double rounded = Math.Round(disp, isDurationContext ? 2 : 1);
+        return rounded.ToString("0.##", CultureInfo.InvariantCulture);
+    }
+
+    private static string? ResolveFallbackAmountAttributeForTooltip(string? actionType) => actionType switch
+    {
+        "TActionPlayerDamage" => "DamageAmount",
+        "TActionPlayerShieldApply" => "ShieldApplyAmount",
+        "TActionPlayerBurnApply" => "BurnApplyAmount",
+        "TActionPlayerPoisonApply" => "PoisonApplyAmount",
+        "TActionPlayerHeal" or "TActionPlayerReviveHeal" => "HealAmount",
+        "TActionPlayerRegenApply" => "RegenApplyAmount",
+        "TActionPlayerRageApply" => "RageApplyAmount",
+        "TActionPlayerRageRemove" => "RageRemoveAmount",
+        "TActionPlayerJoyApply" => "JoyApplyAmount",
+        "TActionPlayerJoyRemove" => "JoyRemoveAmount",
+        "TActionPlayerTempoApply" => "TempoApplyAmount",
+        "TActionPlayerTempoRemove" => "TempoRemoveAmount",
+        "TActionPlayerBurnRemove" => "BurnRemoveAmount",
+        "TActionPlayerPoisonRemove" => "PoisonRemoveAmount",
+        "TActionPlayerShieldRemove" => "ShieldRemoveAmount",
+        "TActionPlayerRegenRemove" => "RegenRemoveAmount",
+        "TActionCardHaste" => "HasteAmount",
+        "TActionCardSlow" => "SlowAmount",
+        "TActionCardFreeze" => "FreezeAmount",
+        "TActionCardCharge" => "ChargeAmount",
+        "TActionCardReload" => "ReloadAmount",
+        _ => null,
+    };
+
+    private static string? ResolveFallbackTargetsAttributeForTooltip(string? actionType) => actionType switch
+    {
+        "TActionCardHaste" => "HasteTargets",
+        "TActionCardSlow" => "SlowTargets",
+        "TActionCardFreeze" => "FreezeTargets",
+        "TActionCardCharge" => "ChargeTargets",
+        "TActionCardReload" => "ReloadTargets",
+        "TActionCardFlyingStart" or "TActionCardFlyingStop" or "TActionCardFlyingToggle" => "FlyingTargets",
+        "TActionCardForceUse" => "ForceUseTargets",
+        "TActionCardUpgrade" => "UpgradeTargets",
+        "TActionCardDestroy" => "DestroyTargets",
+        "TActionCardDisable" => "DisableTargets",
+        "TActionCardEnchant" or "TActionCardEnchantRandom" => "EnchantTargets",
+        "TActionCardTransform" => "TransformTargets",
+        _ => null,
+    };
+
     /// <summary>
     /// 零借壳独立转换为运行时可由 CombatSimulator / SpawnQueryEngine 直接执行的标准 <see cref="CardTemplate"/>（内部 100% 忽略可选的 <paramref name="baseVisualTemplate"/>）。
     /// </summary>
@@ -567,19 +1144,22 @@ public sealed class CustomCardDefinition
     {
         _ = baseVisualTemplate; // 零借壳架构：彻底忽略任何原版载体壳，绝不继承原版 ArtKey/AudioKey
         var titleText = !string.IsNullOrWhiteSpace(TitleZh) ? TitleZh : (TitleEn ?? CustomId);
-        var descText = !string.IsNullOrWhiteSpace(DescZh) ? DescZh : (DescEn ?? string.Empty);
+        var rawDescText = !string.IsNullOrWhiteSpace(DescZh) ? DescZh : (DescEn ?? string.Empty);
+        var descText = NormalizeTooltipPlaceholdersForCard(rawDescText, Abilities, Auras, Attributes, Tiers, Quests, Enchantments);
 
         var tooltips = new List<TooltipEntry>();
-        foreach (var tip in ActiveTooltipsZh)
+        foreach (var rawTip in ActiveTooltipsZh)
         {
+            string tip = NormalizeTooltipPlaceholdersForCard(rawTip, Abilities, Auras, Attributes, Tiers, Quests, Enchantments);
             tooltips.Add(new TooltipEntry
             {
                 TooltipType = "Active",
                 Content = new LocalizedText { Key = OverlayLocalizationStore.ComputeOfficialMd5Hash(tip), Text = tip }
             });
         }
-        foreach (var tip in PassiveTooltipsZh)
+        foreach (var rawTip in PassiveTooltipsZh)
         {
+            string tip = NormalizeTooltipPlaceholdersForCard(rawTip, Abilities, Auras, Attributes, Tiers, Quests, Enchantments);
             tooltips.Add(new TooltipEntry
             {
                 TooltipType = "Passive",
@@ -2405,6 +2985,55 @@ public sealed class ModPackage
         && CustomMutators.Count == 0
         && Mechanics.Count == 0
         && !(Manifest?.ForcesGhostPoolIsolation ?? false);
+
+    /// <summary>
+    /// 统一兼容清洗已存旧 Mod 中的 <c>{ability.X}</c> / <c>{aura.X}</c> / <c>{item.X}</c> 文案占位符，
+    /// 并同步刷新对应 <see cref="VisualBindingsByCustomId"/> 缓存条目，确保服务端下发至 PC/Android 的文案 0 占位符裸露。
+    /// </summary>
+    public bool NormalizeAllCardTooltipPlaceholders()
+    {
+        bool anyChanged = false;
+        for (int i = 0; i < Cards.Count; i++)
+        {
+            var card = Cards[i];
+            if (card == null) continue;
+
+            bool cardChanged = card.NormalizeTooltipPlaceholders();
+            if (cardChanged) anyChanged = true;
+
+            if (!string.IsNullOrWhiteSpace(card.CustomId)
+                && VisualBindingsByCustomId.TryGetValue(card.CustomId.Trim(), out var binding)
+                && binding != null)
+            {
+                bool bindingHasLegacy = CustomCardDefinition.ContainsLegacyTooltipPlaceholder(binding.DescZh)
+                    || CustomCardDefinition.ContainsLegacyTooltipPlaceholder(binding.DescEn)
+                    || binding.ActiveTooltipsZh.Any(CustomCardDefinition.ContainsLegacyTooltipPlaceholder)
+                    || binding.PassiveTooltipsZh.Any(CustomCardDefinition.ContainsLegacyTooltipPlaceholder)
+                    || (binding.ActiveTooltipsEn?.Any(CustomCardDefinition.ContainsLegacyTooltipPlaceholder) ?? false)
+                    || (binding.PassiveTooltipsEn?.Any(CustomCardDefinition.ContainsLegacyTooltipPlaceholder) ?? false)
+                    || binding.EnchantTooltipsZh.Values.Any(v => v.Any(CustomCardDefinition.ContainsLegacyTooltipPlaceholder));
+
+                if (cardChanged || bindingHasLegacy)
+                {
+                    binding.DescZh = card.DescZh;
+                    binding.DescEn = card.DescEn;
+                    binding.ActiveTooltipsZh = new List<string>(card.ActiveTooltipsZh);
+                    binding.PassiveTooltipsZh = new List<string>(card.PassiveTooltipsZh);
+                    binding.ActiveTooltipsEn = card.ActiveTooltipsEn != null ? new List<string>(card.ActiveTooltipsEn) : null;
+                    binding.PassiveTooltipsEn = card.PassiveTooltipsEn != null ? new List<string>(card.PassiveTooltipsEn) : null;
+                    if (card.EnchantTooltipsZh is { Count: > 0 })
+                    {
+                        var clonedEnch = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var kv in card.EnchantTooltipsZh)
+                            clonedEnch[kv.Key] = new List<string>(kv.Value);
+                        binding.EnchantTooltipsZh = clonedEnch;
+                    }
+                    anyChanged = true;
+                }
+            }
+        }
+        return anyChanged;
+    }
 }
 
 /// <summary>校验告警严重度。</summary>

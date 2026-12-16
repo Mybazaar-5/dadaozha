@@ -5,19 +5,58 @@ using BazaarHub.Services;
 namespace BazaarHub.UI;
 
 /// <summary>
+/// 首页「启动与换服」在指定 DPI 下的权威像素度量（单一真源：运行时与 --self-test 共用，彻底杜绝 4K 200%/250% 下硬编码像素裁切）。
+/// </summary>
+public readonly record struct QuickLaunchDpiMetrics(
+    int HeroRightColumnWidth,
+    int LaunchButtonHeight,
+    int SubActionsRowHeight,
+    int PillHeight,
+    int ProgressBarHeight,
+    int ServerCardsHeight,
+    int InputControlHeight,
+    int GameStatusMinHeight,
+    int GameBtnRowHeight,
+    int ToggleChipHeight,
+    int AutoSyncCloudChipMinWidth,
+    int SaveDirLabelHeight,
+    int SavePrimaryRowHeight,
+    int SaveSecondaryRowHeight);
+
+/// <summary>
 /// 页面 1：「启动与换服」（双端 100% 同构 4 栏第 1 栏核心启动台）。
 /// 采用 Hero 启动主卡 + 4 节点实时测速卡 + 双列环境与身份配置卡结构，
 /// 100% 保留原有游戏定位、选服、防撞号昵称、单机托管启停与启动前同步能力。
 /// </summary>
 public sealed class QuickLaunchPage : UserControl
 {
+    public static QuickLaunchDpiMetrics ComputeDpiMetrics(float dpi) => new(
+        HeroRightColumnWidth: HubDpiLayout.ScalePx(316, dpi),
+        LaunchButtonHeight: HubDpiLayout.ScalePx(56, dpi),
+        SubActionsRowHeight: HubDpiLayout.ScalePx(38, dpi),
+        PillHeight: HubDpiLayout.ScalePx(26, dpi),
+        ProgressBarHeight: HubDpiLayout.ScalePx(22, dpi),
+        ServerCardsHeight: HubDpiLayout.ScalePx(126, dpi),
+        InputControlHeight: HubDpiLayout.ScalePx(38, dpi),
+        GameStatusMinHeight: HubDpiLayout.ScalePx(40, dpi),
+        GameBtnRowHeight: HubDpiLayout.ScalePx(38, dpi),
+        ToggleChipHeight: HubDpiLayout.ScalePx(36, dpi),
+        AutoSyncCloudChipMinWidth: HubDpiLayout.ScalePx(156, dpi),
+        SaveDirLabelHeight: HubDpiLayout.ScalePx(26, dpi),
+        SavePrimaryRowHeight: HubDpiLayout.ScalePx(44, dpi),
+        SaveSecondaryRowHeight: HubDpiLayout.ScalePx(40, dpi));
+
+    private readonly TableLayoutPanel _heroGrid;
+    private readonly TableLayoutPanel _cardsGrid;
     private readonly StatusPill _pillHeroMode;
     private readonly StatusPill _pillHeroNet;
+    private readonly StatusPill _pillPtrHint;
     private readonly Label _lblHeroTitle;
     private readonly Label _lblActionStatus;
     private readonly GoldProgressBar _progressBar;
     private readonly GoldButton _btnLaunch;
     private readonly GoldButton _btnLocalServerToggle;
+    private readonly GoldButton _btnWorkshop;
 
     private readonly HubPresetConfig _preset = HubPresetRegistry.Current;
     private readonly ServerModeCard? _cardPresetRemote;
@@ -32,6 +71,9 @@ public sealed class QuickLaunchPage : UserControl
     private readonly StatusPill _pillGameBadge;
     private readonly GoldTextBox _txtGameDir;
     private readonly Label _lblGameStatus;
+    private readonly GoldButton _btnAutoLocate;
+    private readonly GoldButton _btnBrowseGame;
+    private readonly GoldButton _btnOpenGame;
 
     private readonly GoldTextBox _txtPlayerName;
     private readonly GoldToggleChip _chkAutoSync;
@@ -47,7 +89,9 @@ public sealed class QuickLaunchPage : UserControl
     private readonly GoldButton _btnExportSave;
     private readonly GoldButton _btnImportSave;
     private readonly GoldButton _btnCheckOnlineUpdate;
+    private readonly GoldButton _btnOpenSaveDir;
     private readonly GoldButton _btnCleanResiduals;
+    private readonly GoldButton _btnUpdateGuide;
     private readonly ToolTip _cloudSaveToolTip = HubTheme.CreateDarkToolTip();
 
     private readonly Dictionary<ServerMode, ServerProbeResult> _latestProbes = new();
@@ -115,7 +159,7 @@ public sealed class QuickLaunchPage : UserControl
             Padding = new Padding(22, 16, 20, 16)
         };
 
-        var heroGrid = new TableLayoutPanel
+        _heroGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
@@ -125,8 +169,9 @@ public sealed class QuickLaunchPage : UserControl
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
-        heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 304));
+        _heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 316));
+        _heroGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         // Hero 左侧信息栈
         var heroLeft = new TableLayoutPanel
@@ -163,12 +208,12 @@ public sealed class QuickLaunchPage : UserControl
         _pillHeroNet = new StatusPill { Height = 24, Margin = new Padding(0, 1, 8, 2) };
         _pillHeroNet.SetState(PillTone.Neutral, "正在探测节点...", showDot: true);
 
-        var pillPtrHint = new StatusPill { Height = 24, Margin = new Padding(0, 1, 0, 2) };
-        pillPtrHint.SetState(PillTone.Amber, "PTR 测试服分支", showDot: false, icon: HubIconKind.Warning);
+        _pillPtrHint = new StatusPill { Height = 26, Margin = new Padding(0, 1, 0, 2) };
+        _pillPtrHint.SetState(PillTone.Amber, "PTR 测试服分支", showDot: false, icon: HubIconKind.Warning);
 
         pillsFlow.Controls.Add(_pillHeroMode);
         pillsFlow.Controls.Add(_pillHeroNet);
-        pillsFlow.Controls.Add(pillPtrHint);
+        pillsFlow.Controls.Add(_pillPtrHint);
         heroLeft.Controls.Add(pillsFlow, 0, 0);
 
         _lblHeroTitle = new Label
@@ -239,7 +284,8 @@ public sealed class QuickLaunchPage : UserControl
         var subActions = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 38,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -247,6 +293,7 @@ public sealed class QuickLaunchPage : UserControl
         };
         subActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         subActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        subActions.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _btnLocalServerToggle = new GoldButton
         {
@@ -254,27 +301,29 @@ public sealed class QuickLaunchPage : UserControl
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.ServerLocal,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 38,
             Margin = new Padding(0, 0, 5, 0)
         };
         _btnLocalServerToggle.Click += (_, _) => ToggleLocalServerRequested?.Invoke();
 
-        var btnWorkshop = new GoldButton
+        _btnWorkshop = new GoldButton
         {
             Text = "创意工坊 Web",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Workshop,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 38,
             Margin = new Padding(5, 0, 0, 0)
         };
-        btnWorkshop.Click += (_, _) => OpenWorkshopRequested?.Invoke();
+        _btnWorkshop.Click += (_, _) => OpenWorkshopRequested?.Invoke();
 
         subActions.Controls.Add(_btnLocalServerToggle, 0, 0);
-        subActions.Controls.Add(btnWorkshop, 1, 0);
+        subActions.Controls.Add(_btnWorkshop, 1, 0);
         heroRight.Controls.Add(subActions, 0, 1);
 
-        heroGrid.Controls.Add(heroLeft, 0, 0);
-        heroGrid.Controls.Add(heroRight, 1, 0);
-        heroCard.Controls.Add(heroGrid);
+        _heroGrid.Controls.Add(heroLeft, 0, 0);
+        _heroGrid.Controls.Add(heroRight, 1, 0);
+        heroCard.Controls.Add(_heroGrid);
         root.Controls.Add(heroCard);
 
         // ── 2. 服务器与运行模式选择卡 ────────────────────────────────────
@@ -354,10 +403,10 @@ public sealed class QuickLaunchPage : UserControl
         serverLayout.Controls.Add(srvHeader);
 
         int colCount = _preset.HasPresetRemote ? 4 : 3;
-        var cardsGrid = new TableLayoutPanel
+        _cardsGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 122,
+            Height = 126,
             ColumnCount = colCount,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -366,7 +415,7 @@ public sealed class QuickLaunchPage : UserControl
         float colWidth = 100f / colCount;
         for (int i = 0; i < colCount; i++)
         {
-            cardsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, colWidth));
+            _cardsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, colWidth));
         }
 
         _cardLocal = new ServerModeCard(ServerMode.LocalStandalone, "本地单机离线版", "127.0.0.1:8080 · 自动托管")
@@ -402,13 +451,13 @@ public sealed class QuickLaunchPage : UserControl
                 Margin = new Padding(0, 0, 10, 0)
             };
             _cardPresetRemote.Click += (_, _) => SelectServerMode(ServerMode.PresetRemote, notify: true);
-            cardsGrid.Controls.Add(_cardPresetRemote, colIdx++, 0);
+            _cardsGrid.Controls.Add(_cardPresetRemote, colIdx++, 0);
         }
 
-        cardsGrid.Controls.Add(_cardLocal, colIdx++, 0);
-        cardsGrid.Controls.Add(_cardCustom, colIdx++, 0);
-        cardsGrid.Controls.Add(_cardOfficial, colIdx, 0);
-        serverLayout.Controls.Add(cardsGrid);
+        _cardsGrid.Controls.Add(_cardLocal, colIdx++, 0);
+        _cardsGrid.Controls.Add(_cardCustom, colIdx++, 0);
+        _cardsGrid.Controls.Add(_cardOfficial, colIdx, 0);
+        serverLayout.Controls.Add(_cardsGrid);
 
         // 自定义服务器地址折叠行（仅选中自定义服务器时展开）
         _customUrlRow = new Panel
@@ -590,7 +639,8 @@ public sealed class QuickLaunchPage : UserControl
         var gameBtnRow = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 36,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -599,39 +649,43 @@ public sealed class QuickLaunchPage : UserControl
         gameBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
         gameBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
         gameBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
+        gameBtnRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        var btnAuto = new GoldButton
+        _btnAutoLocate = new GoldButton
         {
             Text = "自动探测",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Search,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 38,
             Margin = new Padding(0, 1, 6, 1)
         };
-        btnAuto.Click += (_, _) => AutoLocateRequested?.Invoke();
+        _btnAutoLocate.Click += (_, _) => AutoLocateRequested?.Invoke();
 
-        var btnBrowse = new GoldButton
+        _btnBrowseGame = new GoldButton
         {
             Text = "选择目录",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Folder,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 38,
             Margin = new Padding(0, 1, 6, 1)
         };
-        btnBrowse.Click += (_, _) => BrowseGameDirRequested?.Invoke();
+        _btnBrowseGame.Click += (_, _) => BrowseGameDirRequested?.Invoke();
 
-        var btnOpen = new GoldButton
+        _btnOpenGame = new GoldButton
         {
             Text = "打开目录",
             Variant = GoldButtonVariant.SubtleDark,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 38,
             Margin = new Padding(0, 1, 0, 1)
         };
-        btnOpen.Click += (_, _) => OpenGameDirRequested?.Invoke();
+        _btnOpenGame.Click += (_, _) => OpenGameDirRequested?.Invoke();
 
-        gameBtnRow.Controls.Add(btnAuto, 0, 0);
-        gameBtnRow.Controls.Add(btnBrowse, 1, 0);
-        gameBtnRow.Controls.Add(btnOpen, 2, 0);
+        gameBtnRow.Controls.Add(_btnAutoLocate, 0, 0);
+        gameBtnRow.Controls.Add(_btnBrowseGame, 1, 0);
+        gameBtnRow.Controls.Add(_btnOpenGame, 2, 0);
         gameLayout.Controls.Add(gameBtnRow, 0, 3);
         gameCard.Controls.Add(gameLayout);
 
@@ -820,6 +874,7 @@ public sealed class QuickLaunchPage : UserControl
         saveHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         saveHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         saveHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        saveHeaderRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         saveHeaderRow.Controls.Add(new Label
         {
@@ -830,11 +885,13 @@ public sealed class QuickLaunchPage : UserControl
             Anchor = AnchorStyles.Left
         }, 0, 0);
 
+        // 显式按不含 NoPadding 的真实 DrawText 宽与 DPI 动态设定尺寸，彻底杜绝「自动同步云存...」截断
         _chkAutoSyncCloudSave = new GoldToggleChip
         {
             Text = "自动同步云存档",
             Checked = false,
-            AutoSize = true,
+            AutoSize = false,
+            Anchor = AnchorStyles.Right,
             Margin = new Padding(8, 0, 8, 0)
         };
         _chkAutoSyncCloudSave.CheckedChanged += (_, _) =>
@@ -847,7 +904,7 @@ public sealed class QuickLaunchPage : UserControl
             "开启后，启动游戏前自动检查云端新档，退出游戏后自动上传本机进度；有冲突时会先询问，不会悄悄覆盖旧档。");
         saveHeaderRow.Controls.Add(_chkAutoSyncCloudSave, 1, 0);
 
-        _pillSaveBadge = new StatusPill { Height = 24, Margin = new Padding(0, 2, 0, 0) };
+        _pillSaveBadge = new StatusPill { Height = 26, Anchor = AnchorStyles.Right, Margin = new Padding(0, 2, 0, 0) };
         _pillSaveBadge.SetState(PillTone.Green, "存档独立保存", showDot: false, icon: HubIconKind.Shield);
         saveHeaderRow.Controls.Add(_pillSaveBadge, 2, 0);
         saveLayout.Controls.Add(saveHeaderRow, 0, 0);
@@ -858,34 +915,37 @@ public sealed class QuickLaunchPage : UserControl
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             Dock = DockStyle.Top,
-            Height = 24,
+            Height = 26,
             TextAlign = ContentAlignment.MiddleLeft,
             AutoEllipsis = true,
-            Margin = new Padding(0, 0, 0, 6)
+            Margin = new Padding(0, 2, 0, 6)
         };
         saveLayout.Controls.Add(_lblSaveDirPath, 0, 1);
 
-        // 第一行高频操作：云存档 / 口令传存档 / 导出存档 / 导入存档 / 检查更新
+        // 第一行高频操作：云存档 / 口令传存档 / 导出存档 / 导入存档 / 检查更新（全弹性 AutoSize 行高，4K 200%/250% 零裁切）
         var savePrimaryRow = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 42,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 5,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0, 0, 0, 6)
         };
-        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 24));
-        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 21));
+        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22));
+        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22));
         savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 18));
         savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 18));
-        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 19));
+        savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        savePrimaryRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _btnCloudSave = new GoldButton
         {
             Text = "☁️ 云存档",
             Variant = GoldButtonVariant.PrimaryGold,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 44,
             Margin = new Padding(0, 2, 5, 2)
         };
         _btnCloudSave.Click += (_, _) => CloudSaveRequested?.Invoke();
@@ -897,6 +957,7 @@ public sealed class QuickLaunchPage : UserControl
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.ServerCloud,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 44,
             Margin = new Padding(2, 2, 5, 2)
         };
         _btnSaveTransfer.Click += (_, _) => SaveTransferRequested?.Invoke();
@@ -907,6 +968,7 @@ public sealed class QuickLaunchPage : UserControl
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Download,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 44,
             Margin = new Padding(2, 2, 5, 2)
         };
         _btnExportSave.Click += (_, _) => ExportSaveBackupRequested?.Invoke();
@@ -917,6 +979,7 @@ public sealed class QuickLaunchPage : UserControl
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Upload,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 44,
             Margin = new Padding(2, 2, 5, 2)
         };
         _btnImportSave.Click += (_, _) => ImportSaveBackupRequested?.Invoke();
@@ -927,6 +990,7 @@ public sealed class QuickLaunchPage : UserControl
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Sync,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 44,
             Margin = new Padding(2, 2, 0, 2)
         };
         _btnCheckOnlineUpdate.Click += (_, _) => CheckOnlineUpdateRequested?.Invoke();
@@ -938,11 +1002,12 @@ public sealed class QuickLaunchPage : UserControl
         savePrimaryRow.Controls.Add(_btnCheckOnlineUpdate, 4, 0);
         saveLayout.Controls.Add(savePrimaryRow, 0, 2);
 
-        // 第二行日常维护：打开存档目录 / 清理更新残留 / 更新与存档说明
+        // 第二行日常维护：打开存档目录 / 清理更新残留 / 更新与存档说明（全弹性 AutoSize 行高）
         var saveSecondaryRow = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 38,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -951,16 +1016,18 @@ public sealed class QuickLaunchPage : UserControl
         saveSecondaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34f));
         saveSecondaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
         saveSecondaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+        saveSecondaryRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        var btnOpenSaveDir = new GoldButton
+        _btnOpenSaveDir = new GoldButton
         {
             Text = "打开存档目录",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Folder,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 40,
             Margin = new Padding(0, 2, 6, 2)
         };
-        btnOpenSaveDir.Click += (_, _) => OpenSaveDirRequested?.Invoke();
+        _btnOpenSaveDir.Click += (_, _) => OpenSaveDirRequested?.Invoke();
 
         _btnCleanResiduals = new GoldButton
         {
@@ -968,23 +1035,25 @@ public sealed class QuickLaunchPage : UserControl
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Refresh,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 40,
             Margin = new Padding(3, 2, 6, 2)
         };
         _btnCleanResiduals.Click += (_, _) => CleanResidualsRequested?.Invoke();
 
-        var btnUpdateGuide = new GoldButton
+        _btnUpdateGuide = new GoldButton
         {
             Text = "更新与存档说明",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Warning,
             Dock = DockStyle.Fill,
+            LogicalMinHeight = 40,
             Margin = new Padding(3, 2, 0, 2)
         };
-        btnUpdateGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
+        _btnUpdateGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
 
-        saveSecondaryRow.Controls.Add(btnOpenSaveDir, 0, 0);
+        saveSecondaryRow.Controls.Add(_btnOpenSaveDir, 0, 0);
         saveSecondaryRow.Controls.Add(_btnCleanResiduals, 1, 0);
-        saveSecondaryRow.Controls.Add(btnUpdateGuide, 2, 0);
+        saveSecondaryRow.Controls.Add(_btnUpdateGuide, 2, 0);
         saveLayout.Controls.Add(saveSecondaryRow, 0, 3);
 
         saveCard.Controls.Add(saveLayout);
@@ -998,7 +1067,126 @@ public sealed class QuickLaunchPage : UserControl
         ResumeLayout(false);
         PerformLayout();
 
+        HandleCreated += (_, _) => ApplyHighDpiMetrics();
+        Load += (_, _) => ApplyHighDpiMetrics();
+        ApplyHighDpiMetrics();
+
         SelectServerMode(_preset.DefaultMode, notify: false);
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        ApplyHighDpiMetrics();
+    }
+
+    private void ApplyHighDpiMetrics()
+    {
+        if (IsDisposed || Disposing) return;
+
+        float dpi = DeviceDpi > 0 ? DeviceDpi : HubDpiLayout.BaseDpi;
+        QuickLaunchDpiMetrics m = ComputeDpiMetrics(dpi);
+
+        SuspendLayout();
+        try
+        {
+            // 1. Hero 右侧操作列与按钮行（根治 TableLayoutPanel Absolute 列宽在 4K 200%/250% 下不被 AutoScale 缩放）
+            if (_heroGrid.ColumnStyles.Count > 1)
+            {
+                _heroGrid.ColumnStyles[1].SizeType = SizeType.Absolute;
+                _heroGrid.ColumnStyles[1].Width = m.HeroRightColumnWidth;
+            }
+
+            int launchH = Math.Max(m.LaunchButtonHeight, _btnLaunch.GetPreferredSize(Size.Empty).Height);
+            _btnLaunch.MinimumSize = new Size(0, launchH);
+            _btnLaunch.Height = launchH;
+
+            ApplyRowButtonHeight(m.SubActionsRowHeight, _btnLocalServerToggle, _btnWorkshop);
+
+            int progH = Math.Max(m.ProgressBarHeight, HubTheme.FontSmall.Height + HubTheme.Scale(this, 6));
+            _progressBar.MinimumSize = new Size(0, progH);
+            _progressBar.Height = progH;
+
+            // 2. 服务器模式卡与输入框高度
+            _cardsGrid.Height = m.ServerCardsHeight;
+            ApplyInputHeight(m.InputControlHeight, _txtCustomUrl, _cmbSavedServers, _txtGameDir, _txtPlayerName);
+
+            _lblGameStatus.MinimumSize = new Size(0, m.GameStatusMinHeight);
+            ApplyRowButtonHeight(m.GameBtnRowHeight, _btnAutoLocate, _btnBrowseGame, _btnOpenGame);
+
+            // 3. 2×2 胶囊开关
+            foreach (GoldToggleChip chip in new[] { _chkAutoSync, _chkAcceptServerMods, _chkBypassSteam, _chkUnlockAll })
+            {
+                int chipH = Math.Max(m.ToggleChipHeight, chip.GetPreferredSize(Size.Empty).Height);
+                chip.MinimumSize = new Size(0, chipH);
+                chip.Height = chipH;
+            }
+
+            // 4. 全页状态胶囊高度统一缩放（含云存档独立保存徽标）
+            foreach (StatusPill pill in new[] { _pillHeroMode, _pillHeroNet, _pillPtrHint, _pillGameBadge, _pillSaveBadge })
+            {
+                Size pref = pill.GetPreferredSize(Size.Empty);
+                int pillH = Math.Max(m.PillHeight, pref.Height);
+                if (pill.Height != pillH || pill.Width < pref.Width)
+                {
+                    pill.Size = new Size(Math.Max(pill.Width, pref.Width), pillH);
+                }
+            }
+
+            // 5. 「自动同步云存档」胶囊：按与 OnPaint 同口径（不含 NoPadding）测宽并留足安全余量，全 DPI 0 截断
+            Size autoSyncTextSz = TextRenderer.MeasureText(
+                _chkAutoSyncCloudSave.Text,
+                _chkAutoSyncCloudSave.Font,
+                new Size(2000, 200),
+                TextFormatFlags.SingleLine);
+            int autoSyncW = Math.Max(
+                m.AutoSyncCloudChipMinWidth,
+                HubTheme.Scale(this, 9 + 14 + 7 + 18) + autoSyncTextSz.Width);
+            int autoSyncH = Math.Max(
+                m.ToggleChipHeight,
+                Math.Max(_chkAutoSyncCloudSave.GetPreferredSize(Size.Empty).Height, autoSyncTextSz.Height + HubTheme.Scale(this, 12)));
+            _chkAutoSyncCloudSave.MinimumSize = new Size(autoSyncW, autoSyncH);
+            _chkAutoSyncCloudSave.Size = new Size(autoSyncW, autoSyncH);
+
+            // 6. 存档目录标签与双排操作按钮行（云存档 / 口令传存档 / 导出 / 导入 / 检查更新 / 维护行）
+            int dirH = Math.Max(m.SaveDirLabelHeight, _lblSaveDirPath.Font.Height + HubTheme.Scale(this, 8));
+            _lblSaveDirPath.MinimumSize = new Size(0, dirH);
+            _lblSaveDirPath.Height = dirH;
+
+            ApplyRowButtonHeight(m.SavePrimaryRowHeight, _btnCloudSave, _btnSaveTransfer, _btnExportSave, _btnImportSave, _btnCheckOnlineUpdate);
+            ApplyRowButtonHeight(m.SaveSecondaryRowHeight, _btnOpenSaveDir, _btnCleanResiduals, _btnUpdateGuide);
+        }
+        finally
+        {
+            ResumeLayout(true);
+        }
+    }
+
+    private static void ApplyRowButtonHeight(int minScaledHeight, params GoldButton[] buttons)
+    {
+        int rowH = minScaledHeight;
+        foreach (GoldButton btn in buttons)
+        {
+            if (btn.IsDisposed) continue;
+            rowH = Math.Max(rowH, btn.GetPreferredSize(Size.Empty).Height);
+        }
+        foreach (GoldButton btn in buttons)
+        {
+            if (btn.IsDisposed) continue;
+            btn.MinimumSize = new Size(0, rowH);
+            btn.Height = rowH;
+        }
+    }
+
+    private static void ApplyInputHeight(int minScaledHeight, params Control[] controls)
+    {
+        foreach (Control ctrl in controls)
+        {
+            if (ctrl.IsDisposed) continue;
+            int h = Math.Max(minScaledHeight, ctrl.GetPreferredSize(Size.Empty).Height);
+            ctrl.MinimumSize = new Size(0, h);
+            ctrl.Height = h;
+        }
     }
 
     public ServerMode SelectedMode => _selectedMode;

@@ -396,8 +396,12 @@
                 <details class="advanced-json span-2">
                   <summary>更多标签与高级编号设置（独立原生卡零借壳，自动生成唯一 UUIDv5，一般无需修改）</summary>
                   <div class="field" style="margin-top:8px;">
-                    <span>效果分类标记（用于“所有灼烧物品”等跨卡联动识别）</span>
+                    <div class="inline-pair" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <span>效果分类标记（仅标记卡牌本体自带效果，用于“所有灼烧物品”等跨卡联动识别；<b>≠ 附魔效果</b>，附魔会自动提供对应分类，无需在此勾选）</span>
+                      <button type="button" class="btn btn-outline btn-xs" id="btnCleanUnusedHiddenTags" title="自动移除已勾选但本体未实际施加对应效果的灼烧/剧毒/护盾/治疗/再生分类标签">🧹 一键清理未生效标签</button>
+                    </div>
                     <div class="pill-picker" id="ceHiddenTagPills"></div>
+                    <small class="muted" id="ceHiddenTagsAuditHint"></small>
                     <input type="hidden" id="ceHiddenTags" />
                   </div>
                   <div class="form-grid" style="margin-top:8px;">

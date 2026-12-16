@@ -225,10 +225,15 @@ public sealed class RunEngine
         }
 
         // Bug 2 防呆加固：恢复会话前先清洗 SelectionSet 中悬空/已归属/重复/混入顶栏遭遇卡的脏 ID，
-        // 避免表面 SelectionSet.Count > 0 实则货架全空导致跳过下方自愈或欺骗 EnsureEmptyShelfNeverDeadlocks
+        // 并自动折叠历史脏存档中重复叠加的同名玩家技能（BUG-Y45B，例如无尽镜中世界多份重复 mirror-world:skill_mirror_resonance）
         if (!_runEnded)
         {
             PruneDanglingSelectionSetOnResume();
+            int dedupedSkills = _run.DeduplicateOwnedPlayerSkills();
+            if (dedupedSkills > 0)
+            {
+                Console.WriteLine($"[RunEngine] Resume skill dedup self-healed {dedupedSkills} duplicate owned skill(s).");
+            }
         }
 
         // Bug #3 RULE 3 & 问题 3 修复：恢复会话时若处于 LevelUp 但 SelectionSet 为空，按当前正在消费的升级目标等级重发选项自愈卡死存档；
@@ -4797,7 +4802,6 @@ public sealed class RunEngine
                 _run.RerollCost = restored.RerollCost;
                 _run.RerollsRemaining = restored.RerollsRemaining;
                 _run.SelectionRules = RunState.CloneRules(restored.SelectionRules);
-                _shop.RefreshEffectiveRerollCost();
             }
             else if (restored.State == ERunState.Choice)
             {
@@ -4812,7 +4816,26 @@ public sealed class RunEngine
                 RestoreSuspendedShelfDiscounts(restored.ActiveShelfDiscounts, restored.ActiveShelfOriginalPrices, idRemap);
                 events.Add(new GameSimEventStateTransitioned(restored.State, transitionEncId));
             }
-            _shop.RefreshEffectiveRerollCost(_run.State == ERunState.Encounter ? events : null);
+            // BUG-Y45B：从升级/子态弹栈回归带有效刷新能力的 Encounter / Loot 时，必须确保上游主动下发 GameSimEventRunRerollCostChanged，
+            // 避免因上方已先写入 restored.RerollCost 导致 RefreshEffectiveRerollCost 判定费用未变而漏发、触发 WIRE_W3_REROLL_EVENT_FILL。
+            bool restoredRerollEligibleState = _run.State is ERunState.Encounter or ERunState.Loot;
+            bool emittedRerollOnRefresh = _shop.RefreshEffectiveRerollCost(restoredRerollEligibleState ? events : null);
+            if (restoredRerollEligibleState && _run.HasActiveWireRerollCapability() && !emittedRerollOnRefresh)
+            {
+                GameSimEventRunRerollCostChanged? lastRerollEv = null;
+                for (int ei = events.Count - 1; ei >= 0; ei--)
+                {
+                    if (events[ei] is GameSimEventRunRerollCostChanged rc)
+                    {
+                        lastRerollEv = rc;
+                        break;
+                    }
+                }
+                if (lastRerollEv == null || lastRerollEv.NewCost != _run.RerollCost)
+                {
+                    events.Add(new GameSimEventRunRerollCostChanged(_run.RerollCost));
+                }
+            }
             EmitPostLevelUpSocketsUnlockedIfNeeded(exitingState, events);
             if (_run.State == ERunState.Choice && _run.Hour == (uint)_mode.HoursInADay)
                 EnsurePendingHour6PvpOpponentLocked(events);
@@ -7660,7 +7683,7 @@ public sealed class RunEngine
                 var coreTpl = _repo.GetCard(RunState.ResolveCoreTemplateId(card));
                 int maxEnchSlots = GetMaxEnchantmentSlots();
                 var existingEnchs = coreCard.GetAllEnchantments();
-                if (!TryPickPedestalEnchantment(behavior, coreTpl, card.Enchantment, out EEnchantmentType chosen, out string? rejectReason, existingEnchs))
+                if (!TryPickPedestalEnchantment(behavior, coreTpl, card.Enchantment, out EEnchantmentType chosen, out string? rejectReason, existingEnchs, maxEnchSlots))
                     return NotAllowed(rejectReason ?? "该卡牌不支持当前祭坛附魔或已拥有相同附魔");
                 var pedEnchEvents = new List<IGameSimEvent>(1);
                 var pedMut = EnchantmentConvergenceHub.ApplyToEntry(
@@ -8118,7 +8141,8 @@ public sealed class RunEngine
         EEnchantmentType? currentEnchantment,
         out EEnchantmentType chosen,
         out string? rejectReason,
-        IReadOnlyCollection<string>? existingEnchantments = null)
+        IReadOnlyCollection<string>? existingEnchantments = null,
+        int? maxEnchantmentSlots = null)
     {
         chosen = default;
         rejectReason = null;
@@ -8177,39 +8201,50 @@ public sealed class RunEngine
 
                 if (pool.Count == 0)
                 {
-                    rejectReason = "该卡牌没有可应用的新随机附魔";
-                    return false;
-                }
-
-                double sum = pool.Sum(p => Math.Max(0.0, p.Weight));
-                var pedRng = _rr.Stream(DailyChallengeSeedGenerator.StreamPedestalEnchant) ?? _rng;
-                if (sum > 0)
-                {
-                    double roll = pedRng.NextDouble() * sum;
-                    double acc = 0;
-                    foreach (var p in pool)
+                    // BUG-2VQG：多附魔模式（MaxEnchantmentSlots > 1，如无限/多附魔词条或海克斯）下，
+                    // 当艺术家（The Artist）等 12 项随机加权附魔池全部已被物品持有时，不再直接返回 NotAllowed 导致软锁，
+                    // 而是平滑落入下方模板全量 eligibleKeys 池（含第 13 项 Golden）完成附魔；
+                    // 若全部 13 项均已持有则由下方 eligibleKeys 明确拒单，单附魔模式（<= 1）维持严格随机池语义不变。
+                    int effectiveMaxSlots = maxEnchantmentSlots ?? GetMaxEnchantmentSlots();
+                    if (effectiveMaxSlots <= 1)
                     {
-                        acc += Math.Max(0.0, p.Weight);
-                        if (roll <= acc && Enum.TryParse<EEnchantmentType>(p.Enchantment, true, out var picked))
-                        {
-                            chosen = picked;
-                            return true;
-                        }
+                        rejectReason = "该卡牌没有可应用的新随机附魔";
+                        return false;
                     }
                 }
-                if (Enum.TryParse<EEnchantmentType>(pool[pedRng.Next(pool.Count)].Enchantment, true, out var fb))
+                else
                 {
-                    chosen = fb;
-                    return true;
+                    double sum = pool.Sum(p => Math.Max(0.0, p.Weight));
+                    var pedRng = _rr.Stream(DailyChallengeSeedGenerator.StreamPedestalEnchant) ?? _rng;
+                    if (sum > 0)
+                    {
+                        double roll = pedRng.NextDouble() * sum;
+                        double acc = 0;
+                        foreach (var p in pool)
+                        {
+                            acc += Math.Max(0.0, p.Weight);
+                            if (roll <= acc && Enum.TryParse<EEnchantmentType>(p.Enchantment, true, out var picked))
+                            {
+                                chosen = picked;
+                                return true;
+                            }
+                        }
+                    }
+                    if (Enum.TryParse<EEnchantmentType>(pool[pedRng.Next(pool.Count)].Enchantment, true, out var fb))
+                    {
+                        chosen = fb;
+                        return true;
+                    }
+                    rejectReason = "随机附魔解析失败";
+                    return false;
                 }
-                rejectReason = "随机附魔解析失败";
-                return false;
             }
         }
 
         if (eligibleKeys is { Count: > 0 })
         {
             var list = eligibleKeys
+                .Where(k => !string.Equals(k, "Tiny", StringComparison.OrdinalIgnoreCase))
                 .Where(k => (!currentEnchantment.HasValue || !k.Equals(currentEnchantment.Value.ToString(), StringComparison.OrdinalIgnoreCase))
                             && (existingEnchantments == null || !existingEnchantments.Any(e => string.Equals(e, k, StringComparison.OrdinalIgnoreCase))))
                 .ToList();
@@ -9183,6 +9218,7 @@ public sealed class RunEngine
             {
                 ps.Hand.Remove(sp.Card);
                 ps.Stash.Remove(sp.Card);
+                ps.Skills.Remove(sp.Card);
             }
             boardMutated = true;
         }
@@ -9213,6 +9249,7 @@ public sealed class RunEngine
                 {
                     ps.Hand.Remove(c);
                     ps.Stash.Remove(c);
+                    ps.Skills.Remove(c);
                 }
                 registeredInBatch.Add(c);
                 boardMutated = true;
@@ -9748,6 +9785,27 @@ public sealed class RunEngine
         {
             EnsureMetadataOverridesInitialized();
             _run.MetadataOverrides?.ApplyToCard(core);
+        }
+
+        // BUG-Y45B：全路径统一强制玩家技能模板唯一性（覆写局外/战后/预设/奇遇所有衍生赐技），
+        // 已持有同模板技能时按 Q38/Q39 规则原地升阶或满阶静默跳过，绝不向 _run.Cards 写入重复技能副本。
+        if (cardType == ECardType.Skill)
+        {
+            Guid skillWireGuid = ResolveSafeWireGuid(core.Template.Id, cardType);
+            var existingSkill = _run.FindOwnedPlayerSkillByTemplate(core.Template.Id, skillWireGuid);
+            if (existingSkill != null)
+            {
+                existingSkill.Section = null;
+                existingSkill.Socket = null;
+                ETier incomingTier = ShopEngine.ParseTier(core.Tier.ToString());
+                var upgradedTier = RunState.ComputeSkillDuplicateUpgradeTier(existingSkill.Tier, incomingTier);
+                if (upgradedTier is ETier nextTier)
+                {
+                    UpgradeCardEntryToTier(existingSkill, nextTier, dirtyCardIds: null, uiRefreshEvents: events);
+                    events.Add(new GameSimEventCardUpgraded(existingSkill.InstanceId, nextTier));
+                }
+                return null;
+            }
         }
         string prefix = cardType switch
         {
@@ -13316,6 +13374,7 @@ public sealed class RunEngine
                 }
                 else if (_run.State == ERunState.Encounter && !string.IsNullOrEmpty(_run.CurrentEncounterId))
                 {
+                    var prevWireReroll = _run.ResolveWireRerollFields();
                     var shelfEvents = DealEncounterShelfPreservingActiveEncounter(
                         _run.CurrentEncounterId,
                         isReroll: true,
@@ -13324,6 +13383,11 @@ public sealed class RunEngine
                         spawnCountOverride: spawnCount);
                     NormalizeChildStepTransitionEvents(shelfEvents, _run.CurrentEncounterId);
                     events.AddRange(shelfEvents);
+                    var nextWireReroll = _run.ResolveWireRerollFields();
+                    if (nextWireReroll != prevWireReroll && (nextWireReroll.RerollCost.HasValue || prevWireReroll.RerollCost.HasValue))
+                    {
+                        events.Add(new GameSimEventRunRerollCostChanged(nextWireReroll.RerollCost ?? _run.RerollCost));
+                    }
                 }
             }
         }
@@ -13351,7 +13415,13 @@ public sealed class RunEngine
 
                 if (payload.SelectionContextRules != null)
                 {
+                    var prevWireReroll = _run.ResolveWireRerollFields();
                     EncounterStepEngine.ApplySelectionRulesData(_run, _shop, payload.SelectionContextRules, defaultSingleFreeForReplace: replace);
+                    var nextWireReroll = _run.ResolveWireRerollFields();
+                    if (nextWireReroll != prevWireReroll && (nextWireReroll.RerollCost.HasValue || prevWireReroll.RerollCost.HasValue))
+                    {
+                        events.Add(new GameSimEventRunRerollCostChanged(nextWireReroll.RerollCost ?? _run.RerollCost));
+                    }
                 }
                 else if (replace)
                 {

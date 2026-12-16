@@ -2385,7 +2385,7 @@ internal sealed class GameDriver : MonoBehaviour
         else if (behavior is TPedestalBehaviorEnchant fixedEnchBeh)
         {
             EEnchantmentType targetEnch = fixedEnchBeh.Enchantment;
-            if (currentEnchantment.HasValue && currentEnchantment.Value == targetEnch)
+            if (CompatAuditPatch.HasOwnedEnchantment(targetEnch, currentEnchantment, instanceId))
             {
                 rejectResult = new
                 {
@@ -2396,7 +2396,7 @@ internal sealed class GameDriver : MonoBehaviour
                     errorCode = "PEDESTAL_ENCHANT_DUPLICATE",
                     error = $"卡牌 {instanceId} 已拥有 {targetEnch} 附魔，无法在祭坛 {pedName} 重复附魔",
                     instanceId,
-                    currentEnchantment = currentEnchantment.Value.ToString(),
+                    currentEnchantment = currentEnchantment?.ToString() ?? targetEnch.ToString(),
                     targetEnchantment = targetEnch.ToString(),
                     pedestalKind = "enchant",
                     pedestalName = pedName,
@@ -2442,12 +2442,8 @@ internal sealed class GameDriver : MonoBehaviour
                     return false;
                 }
 
-                bool hasCandidate = randEnchBeh.Enchantments != null && randEnchBeh.Enchantments.Count > 0
-                    ? randEnchBeh.Enchantments.Any(entry => entry != null
-                                                            && itemTpl.Enchantments.ContainsKey(entry.Enchantment)
-                                                            && (!currentEnchantment.HasValue || currentEnchantment.Value != entry.Enchantment))
-                    : itemTpl.Enchantments.Keys.Any(e => !currentEnchantment.HasValue || currentEnchantment.Value != e);
-                if (!hasCandidate)
+                // 与服务端 RunEngine.TryPickPedestalEnchantment 及客户端祭坛检查共享唯一真源口径（单附魔取池交集，多附魔 12/13 放行顺延 Golden、13/13 拒附）
+                if (!CompatAuditPatch.HasRemainingRandomPedestalEnchantment(itemTpl, randEnchBeh, currentEnchantment, instanceId))
                 {
                     rejectResult = new
                     {

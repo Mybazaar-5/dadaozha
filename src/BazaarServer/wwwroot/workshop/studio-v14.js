@@ -2428,6 +2428,7 @@
     $('btnAttachMechToCard')?.addEventListener('click', attachSelectedMechanicToActiveHost);
     $('btnAttachMechToPatch')?.addEventListener('click', attachSelectedMechanicToActiveHost);
     $('btnGoToMechLab')?.addEventListener('click', () => B().switchTab('mechanics'));
+    $('btnCleanUnusedHiddenTags')?.addEventListener('click', cleanUnusedHiddenTags);
 
     // 机制工坊 CRUD
     const createMech = (kind) => {
@@ -2836,6 +2837,273 @@
     });
   }
 
+  const EFFECT_HIDDEN_TAG_SPECS = [
+    {
+      hiddenTag: 'Burn',
+      labelZh: '灼烧',
+      attrKey: 'BurnApplyAmount',
+      actionTypes: ['TActionPlayerBurnApply'],
+      playerModifyAttrs: ['Burn'],
+      cardModifyAttrs: ['BurnApplyAmount'],
+      mechStatus: 'Burn',
+    },
+    {
+      hiddenTag: 'Poison',
+      labelZh: '剧毒',
+      attrKey: 'PoisonApplyAmount',
+      actionTypes: ['TActionPlayerPoisonApply'],
+      playerModifyAttrs: ['Poison'],
+      cardModifyAttrs: ['PoisonApplyAmount'],
+      mechStatus: 'Poison',
+    },
+    {
+      hiddenTag: 'Shield',
+      labelZh: '护盾',
+      attrKey: 'ShieldApplyAmount',
+      actionTypes: ['TActionPlayerShieldApply'],
+      playerModifyAttrs: ['Shield'],
+      cardModifyAttrs: ['ShieldApplyAmount'],
+      mechStatus: 'Shield',
+    },
+    {
+      hiddenTag: 'Heal',
+      labelZh: '治疗',
+      attrKey: 'HealAmount',
+      actionTypes: ['TActionPlayerHeal', 'TActionPlayerReviveHeal'],
+      playerModifyAttrs: [],
+      cardModifyAttrs: ['HealAmount'],
+      mechStatus: 'Heal',
+    },
+    {
+      hiddenTag: 'Regen',
+      labelZh: '再生',
+      attrKey: 'RegenApplyAmount',
+      actionTypes: ['TActionPlayerRegenApply'],
+      playerModifyAttrs: ['HealthRegen', 'Regen'],
+      cardModifyAttrs: ['RegenApplyAmount'],
+      mechStatus: 'Regen',
+    },
+  ];
+
+  function hasPositiveAttrCi(map, key) {
+    if (!map || typeof map !== 'object') return false;
+    const lk = String(key || '').toLowerCase();
+    for (const [k, v] of Object.entries(map)) {
+      if (k.toLowerCase() === lk && Number(v) > 0) return true;
+    }
+    return false;
+  }
+
+  function hasPositiveAttrInMapOrTiers(attrs, tiers, key) {
+    if (hasPositiveAttrCi(attrs, key)) return true;
+    if (tiers && typeof tiers === 'object') {
+      for (const td of Object.values(tiers)) {
+        if (td && hasPositiveAttrCi(td.attributes || td.Attributes, key)) return true;
+      }
+    }
+    return false;
+  }
+
+  function ruleNodeMatchesHiddenSpec(node, spec, depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 8) return false;
+    const type = String(node.$type || node.type || node.Type || '').toLowerCase();
+    const attrType = String(node.attributeType || node.AttributeType || '').trim().toLowerCase();
+    if (type) {
+      if (spec.actionTypes.some((t) => t.toLowerCase() === type)) return true;
+      if ((type === 'tactionplayermodifyattribute' || type === 'tauraactionplayermodifyattribute')
+        && attrType
+        && spec.playerModifyAttrs.some((a) => a.toLowerCase() === attrType)) {
+        return true;
+      }
+      if (type === 'tauraactioncardmodifyattribute'
+        && attrType
+        && spec.cardModifyAttrs.some((a) => a.toLowerCase() === attrType)) {
+        return true;
+      }
+    }
+    const children = node.actions || node.Actions;
+    if (Array.isArray(children)) {
+      for (const ch of children) {
+        if (ruleNodeMatchesHiddenSpec(ch, spec, depth + 1)) return true;
+      }
+    }
+    return false;
+  }
+
+  function mechanicStepsApplyStatus(steps, status, depth = 0) {
+    if (!Array.isArray(steps) || depth > 8) return false;
+    const want = String(status || '').toLowerCase();
+    for (const s of steps) {
+      if (!s || typeof s !== 'object') continue;
+      const op = String(s.op || s.Op || '').toLowerCase();
+      const st = String(s.status || s.Status || '').toLowerCase();
+      if (op === 'applystatus' && st === want) return true;
+      if (mechanicStepsApplyStatus(s.then || s.Then, status, depth + 1)
+        || mechanicStepsApplyStatus(s.else || s.Else, status, depth + 1)
+        || mechanicStepsApplyStatus(s.steps || s.Steps, status, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findUnusedEffectHiddenTags(card, workspace) {
+    if (!card || !Array.isArray(card.hiddenTags) || card.hiddenTags.length === 0) return [];
+    const type = String(card.type || card.Type || 'Item').toLowerCase();
+    if (type !== 'item') return [];
+
+    const unused = [];
+    const abilities = Object.values(card.abilities || card.Abilities || {});
+    const auras = Object.values(card.auras || card.Auras || {});
+    const quests = Array.isArray(card.quests || card.Quests) ? (card.quests || card.Quests) : [];
+    const attachedMechs = Array.isArray(card.customMechanics) ? card.customMechanics : [];
+    const allMechDefs = [
+      ...(Array.isArray(workspace?.mechanics) ? workspace.mechanics : []),
+      ...(Array.isArray(v14.serverMechanics) ? v14.serverMechanics : []),
+    ];
+
+    for (const spec of EFFECT_HIDDEN_TAG_SPECS) {
+      const hasTag = card.hiddenTags.some((t) => String(t || '').toLowerCase() === spec.hiddenTag.toLowerCase());
+      if (!hasTag) continue;
+
+      if (hasPositiveAttrInMapOrTiers(card.attributes || card.Attributes, card.tiers || card.Tiers, spec.attrKey)) continue;
+      if (abilities.some((ab) => ruleNodeMatchesHiddenSpec(ab && (ab.action || ab.Action), spec))) continue;
+      if (auras.some((au) => ruleNodeMatchesHiddenSpec(au && (au.action || au.Action), spec))) continue;
+
+      let hasQuestEffect = false;
+      for (const q of quests) {
+        const entries = q?.entries || q?.Entries;
+        if (!Array.isArray(entries)) continue;
+        for (const e of entries) {
+          const rew = e?.reward || e?.Reward;
+          if (rew) {
+            if (hasPositiveAttrInMapOrTiers(rew.attributes || rew.Attributes, rew.tiers || rew.Tiers, spec.attrKey)) {
+              hasQuestEffect = true;
+              break;
+            }
+            const rAbs = Object.values(rew.abilities || rew.Abilities || {});
+            const rAus = Object.values(rew.auras || rew.Auras || {});
+            if (rAbs.some((ab) => ruleNodeMatchesHiddenSpec(ab && (ab.action || ab.Action), spec))
+              || rAus.some((au) => ruleNodeMatchesHiddenSpec(au && (au.action || au.Action), spec))) {
+              hasQuestEffect = true;
+              break;
+            }
+          }
+          const cEffs = Object.values(e?.completionEffects || e?.CompletionEffects || {});
+          if (cEffs.some((ab) => ruleNodeMatchesHiddenSpec(ab && (ab.action || ab.Action), spec))) {
+            hasQuestEffect = true;
+            break;
+          }
+        }
+        if (hasQuestEffect) break;
+      }
+      if (hasQuestEffect) continue;
+
+      let hasMech = false;
+      for (const att of attachedMechs) {
+        if (!att || att.enabled === false || !att.mechanicId) continue;
+        const mid = String(att.mechanicId).trim().toLowerCase();
+        const def = allMechDefs.find((m) => String(m?.id || '').trim().toLowerCase() === mid);
+        const hooks = def?.hooks || def?.Hooks;
+        if (Array.isArray(hooks) && hooks.some((h) => mechanicStepsApplyStatus(h?.steps || h?.Steps, spec.mechStatus))) {
+          hasMech = true;
+          break;
+        }
+      }
+      if (hasMech) continue;
+
+      unused.push(spec);
+    }
+    return unused;
+  }
+
+  function updateHiddenTagsAuditHint(card, workspace) {
+    const hint = $('ceHiddenTagsAuditHint');
+    const btn = $('btnCleanUnusedHiddenTags');
+    if (!hint && !btn) return;
+
+    const curUnused = findUnusedEffectHiddenTags(card, workspace);
+    let otherCardsCount = 0;
+    let otherTagsCount = 0;
+    let firstOtherTitle = '';
+    const allCards = Array.isArray(workspace?.cards) ? workspace.cards : [];
+    for (const c of allCards) {
+      if (!c || c === card) continue;
+      const u = findUnusedEffectHiddenTags(c, workspace);
+      if (u.length > 0) {
+        otherCardsCount++;
+        otherTagsCount += u.length;
+        if (!firstOtherTitle) firstOtherTitle = c.titleZh || c.customId || '未命名卡';
+      }
+    }
+
+    if (hint) {
+      if (curUnused.length > 0) {
+        const names = curUnused.map((s) => `${s.labelZh}(${s.hiddenTag})`).join('、');
+        hint.textContent = `⚠️ 当前卡勾选了未生效的分类标签：${names}（仅勾标签不会自动产生该效果，安全检测会报黄字）；可点击右侧「一键清理未生效标签」。`;
+        hint.style.color = '#fbbf24';
+      } else if (otherTagsCount > 0) {
+        hint.textContent = `ℹ️ 当前卡分类标签正常；但本扩展包另有 ${otherCardsCount} 张卡（如「${firstOtherTitle}」）含 ${otherTagsCount} 个未生效分类标签，安全检测仍会提示，点击右侧可一键全包清理。`;
+        hint.style.color = '#93c5fd';
+      } else {
+        hint.textContent = '✅ 效果分类标签与实际效果一致（附魔带来的灼烧/剧毒/护盾/治疗/再生由附魔自动提供，无需在本体勾选）。';
+        hint.style.color = '';
+      }
+    }
+    if (btn) {
+      const total = curUnused.length + otherTagsCount;
+      btn.textContent = total > 0 ? `🧹 一键清理未生效标签 (${total})` : '🧹 一键清理未生效标签';
+    }
+  }
+
+  function cleanUnusedHiddenTags() {
+    const st = B().state;
+    const ws = st.workspace;
+    if (!ws || !Array.isArray(ws.cards) || ws.cards.length === 0) {
+      B().toast('请先打开一个包含卡牌的扩展包。', 'err');
+      return;
+    }
+
+    const curCard = st.selectedCardIdx >= 0 ? ws.cards[st.selectedCardIdx] : null;
+    let curRemoved = 0;
+    let otherCardsCleaned = 0;
+    let otherRemoved = 0;
+
+    for (const c of ws.cards) {
+      if (!c || !Array.isArray(c.hiddenTags) || c.hiddenTags.length === 0) continue;
+      const unused = findUnusedEffectHiddenTags(c, ws);
+      if (unused.length === 0) continue;
+      const removeSet = new Set(unused.map((u) => u.hiddenTag.toLowerCase()));
+      const before = c.hiddenTags.length;
+      c.hiddenTags = c.hiddenTags.filter((t) => !removeSet.has(String(t || '').toLowerCase()));
+      const diff = before - c.hiddenTags.length;
+      if (diff > 0) {
+        if (c === curCard) curRemoved += diff;
+        else {
+          otherCardsCleaned++;
+          otherRemoved += diff;
+        }
+      }
+    }
+
+    if (curRemoved + otherRemoved === 0) {
+      B().toast('当前扩展包内所有卡牌的效果分类标签均已生效，无需清理。');
+      updateHiddenTagsAuditHint(curCard, ws);
+      return;
+    }
+
+    if (curCard && $('ceHiddenTags')) {
+      $('ceHiddenTags').value = (curCard.hiddenTags || []).join(', ');
+    }
+    B().markDirty(true);
+    renderAllPillPickers();
+
+    const parts = [];
+    if (curRemoved > 0) parts.push(`当前卡 ${curRemoved} 个`);
+    if (otherRemoved > 0) parts.push(`本包其余 ${otherCardsCleaned} 张卡共 ${otherRemoved} 个`);
+    B().toast(`已清理 ${parts.join(' + ')} 未生效的效果分类标签，请记得保存扩展包。`);
+  }
+
   function renderAllPillPickers() {
     const cat = catalog();
     const heroes = cat.heroes || [];
@@ -2868,6 +3136,7 @@
         B().markDirty(true);
         renderAllPillPickers();
       });
+      updateHiddenTagsAuditHint(card, st.workspace);
     }
 
     // 2) 原位改原版补丁：覆盖英雄池与追加标签

@@ -455,6 +455,7 @@ public sealed class WorkshopValidatorService
             Quests = card.Quests
         };
         cloneDraft.NormalizeTierBindings();
+        cloneDraft.NormalizeTooltipPlaceholders();
 
         // 预生成原位魔改补丁草稿
         var tierOverrides = new Dictionary<string, Dictionary<string, double>>(StringComparer.OrdinalIgnoreCase);
@@ -505,6 +506,7 @@ public sealed class WorkshopValidatorService
         var pkg = ModLoader.LoadSinglePackage(modDir, modId, scanIssues);
         if (pkg == null)
             return (false, null);
+        pkg.NormalizeAllCardTooltipPlaceholders();
 
         // 读取 modes/custom_mutators.json（如果存在）
         var mutators = new List<JsonElement>();

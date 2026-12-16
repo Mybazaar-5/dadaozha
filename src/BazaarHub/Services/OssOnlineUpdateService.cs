@@ -367,9 +367,7 @@ public sealed class OssOnlineUpdateService : IDisposable
         string currentVersion = string.IsNullOrWhiteSpace(currentVersionOverride)
             ? LauncherConstants.HubVersion
             : currentVersionOverride.Trim();
-        string effectiveHubDir = string.IsNullOrWhiteSpace(hubDir)
-            ? AppContext.BaseDirectory
-            : hubDir;
+        (string effectiveHubExeDir, string effectivePackageRootDir) = ResolveHubLayoutDirectories(hubDir);
 
         OssUpdateSourceConfig source = await ResolveUpdateSourceAsync(
             serverBase,
@@ -552,7 +550,9 @@ public sealed class OssOnlineUpdateService : IDisposable
         foreach (OssDeltaFileEntry entry in candidates)
         {
             string scope = NormalizeTargetScope(entry.TargetScope);
-            string baseDir = scope == "hub" ? effectiveHubDir : (gameDir ?? string.Empty);
+            string baseDir = scope == "hub"
+                ? ResolveHubEntryBaseDirectory(entry.RelativePath, effectiveHubExeDir, effectivePackageRootDir)
+                : (gameDir ?? string.Empty);
 
             if (IsProtectedUserPath(entry.RelativePath, scope))
             {
@@ -566,7 +566,7 @@ public sealed class OssOnlineUpdateService : IDisposable
             string targetFullPath;
             try
             {
-                string checkRoot = !string.IsNullOrWhiteSpace(baseDir) ? baseDir : effectiveHubDir;
+                string checkRoot = !string.IsNullOrWhiteSpace(baseDir) ? baseDir : effectiveHubExeDir;
                 targetFullPath = SafePathAndZipGuard.ResolveSafeChildPath(checkRoot, entry.RelativePath);
             }
             catch
@@ -676,9 +676,7 @@ public sealed class OssOnlineUpdateService : IDisposable
             };
         }
 
-        string effectiveHubDir = string.IsNullOrWhiteSpace(hubDir)
-            ? AppContext.BaseDirectory
-            : Path.GetFullPath(hubDir);
+        (string effectiveHubExeDir, string effectivePackageRootDir) = ResolveHubLayoutDirectories(hubDir);
 
         var actionable = new List<(OssDeltaFileEntry Entry, string Scope, string TargetFullPath)>();
         var warnings = new List<string>();
@@ -704,7 +702,9 @@ public sealed class OssOnlineUpdateService : IDisposable
                 };
             }
 
-            string rootDir = scope == "hub" ? effectiveHubDir : Path.GetFullPath(gameDir!);
+            string rootDir = scope == "hub"
+                ? ResolveHubEntryBaseDirectory(entry.RelativePath, effectiveHubExeDir, effectivePackageRootDir)
+                : Path.GetFullPath(gameDir!);
             string targetFullPath;
             try
             {
@@ -849,12 +849,12 @@ public sealed class OssOnlineUpdateService : IDisposable
 
                 if (scope == "hub" && IsSelfHubExecutableTarget(entry.RelativePath, targetFullPath))
                 {
-                    string stagingDir = Path.Combine(effectiveHubDir, UpdateStagingFolderName);
+                    string stagingDir = Path.Combine(effectiveHubExeDir, UpdateStagingFolderName);
                     Directory.CreateDirectory(stagingDir);
                     hubStagedExePath = Path.Combine(stagingDir, StagedHubExeFileName);
                     AtomicFileWriter.CopyFileAtomic(tempFile, hubStagedExePath);
 
-                    string liveExePath = ResolveLiveHubExecutablePath(targetFullPath);
+                    string liveExePath = ResolveLiveHubExecutablePath(effectiveHubExeDir, targetFullPath);
                     hubSwapScriptPath = Path.Combine(stagingDir, HubSwapScriptFileName);
                     string scriptContent = BuildAtomicHubSwapCmdScript(
                         Environment.ProcessId,
@@ -1292,6 +1292,78 @@ public sealed class OssOnlineUpdateService : IDisposable
         return $"{publicBaseUrl.TrimEnd('/')}/{trimmed.TrimStart('/')}";
     }
 
+    /// <summary>
+    /// 解析 scope="hub" 的双目录布局：
+    /// - 正式整包布局：BazaarHub.exe 位于 &lt;pkgRoot&gt;\BazaarHub\ 且父目录存在 server\ 或 payload\ 时，
+    ///   HubExeDir = &lt;pkgRoot&gt;\BazaarHub，PackageRootDir = &lt;pkgRoot&gt;；
+    /// - 平铺布局（旧包/开发目录/单目录）：HubExeDir 与 PackageRootDir 保持一致，100% 向后兼容。
+    /// </summary>
+    public static (string HubExeDir, string PackageRootDir) ResolveHubLayoutDirectories(string? hubDir)
+    {
+        string raw = string.IsNullOrWhiteSpace(hubDir) ? AppContext.BaseDirectory : hubDir;
+        string hubExeDir = NormalizeDirectoryPath(raw);
+        try
+        {
+            var dirInfo = new DirectoryInfo(hubExeDir);
+            if (string.Equals(dirInfo.Name, "BazaarHub", StringComparison.OrdinalIgnoreCase) &&
+                dirInfo.Parent != null)
+            {
+                string parentFull = NormalizeDirectoryPath(dirInfo.Parent.FullName);
+                bool parentHasServer = Directory.Exists(Path.Combine(parentFull, "server"));
+                bool parentHasPayload = Directory.Exists(Path.Combine(parentFull, "payload"));
+                if (parentHasServer || parentHasPayload)
+                {
+                    return (hubExeDir, parentFull);
+                }
+            }
+        }
+        catch
+        {
+            // 目录元信息异常时安全回退为平铺目录
+        }
+
+        return (hubExeDir, hubExeDir);
+    }
+
+    /// <summary>
+    /// 按相对路径归口 scope="hub" 项的落地根目录：
+    /// server/*、data/*、payload/*、mods/* 与 ghost_pool_balanced.jsonl* 落位到整包根目录 PackageRootDir；
+    /// BazaarHub.exe 及启动器同目录伴生文件仍落位到 HubExeDir。
+    /// </summary>
+    public static string ResolveHubEntryBaseDirectory(string? relativePath, string hubExeDir, string packageRootDir)
+    {
+        string norm = (relativePath ?? string.Empty).Trim().Replace('\\', '/').TrimStart('/');
+        if (IsPackageRootRelativePath(norm))
+        {
+            return packageRootDir;
+        }
+        return hubExeDir;
+    }
+
+    private static bool IsPackageRootRelativePath(string normalizedRelativePath)
+    {
+        if (string.IsNullOrEmpty(normalizedRelativePath))
+            return false;
+
+        return normalizedRelativePath.StartsWith("server/", StringComparison.OrdinalIgnoreCase)
+            || normalizedRelativePath.StartsWith("data/", StringComparison.OrdinalIgnoreCase)
+            || normalizedRelativePath.StartsWith("payload/", StringComparison.OrdinalIgnoreCase)
+            || normalizedRelativePath.StartsWith("mods/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalizedRelativePath, "ghost_pool_balanced.jsonl.gz", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalizedRelativePath, "ghost_pool_balanced.jsonl", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeDirectoryPath(string dirPath)
+    {
+        string full = Path.GetFullPath(dirPath);
+        string? root = Path.GetPathRoot(full);
+        if (!string.IsNullOrEmpty(root) && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+        {
+            return full;
+        }
+        return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
     private static bool IsSelfHubExecutableTarget(string relativePath, string targetFullPath)
     {
         string fileName = Path.GetFileName(relativePath.Replace('\\', '/'));
@@ -1308,14 +1380,20 @@ public sealed class OssOnlineUpdateService : IDisposable
         return false;
     }
 
-    private static string ResolveLiveHubExecutablePath(string fallbackTargetFullPath)
+    private static string ResolveLiveHubExecutablePath(string effectiveHubExeDir, string fallbackTargetFullPath)
     {
         string? procPath = Environment.ProcessPath;
         if (!string.IsNullOrWhiteSpace(procPath) &&
             procPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(Path.GetFileName(procPath), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
         {
-            return Path.GetFullPath(procPath);
+            string procFull = Path.GetFullPath(procPath);
+            string? procDir = Path.GetDirectoryName(procFull);
+            if (!string.IsNullOrEmpty(procDir) &&
+                string.Equals(NormalizeDirectoryPath(procDir), NormalizeDirectoryPath(effectiveHubExeDir), StringComparison.OrdinalIgnoreCase))
+            {
+                return procFull;
+            }
         }
 
         return Path.GetFullPath(fallbackTargetFullPath);

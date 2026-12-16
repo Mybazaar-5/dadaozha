@@ -706,8 +706,9 @@ internal static class NameAuth
             json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                BazaarLauncherPlugin.Log?.LogError($"NameAuth 登录失败: HTTP {(int)resp.StatusCode} {json}");
-                return BuildError("TN-LOGIN", $"登录自建服失败（状态码 {(int)resp.StatusCode}）");
+                int statusCode = (int)resp.StatusCode;
+                BazaarLauncherPlugin.Log?.LogError($"NameAuth 登录失败: HTTP {statusCode} {json}");
+                return BuildError("TN-LOGIN", FormatLoginFailureMessage(statusCode, json));
             }
         }
         catch (Exception ex)
@@ -779,6 +780,53 @@ internal static class NameAuth
         SetMember(result, "Success", true);
         SetMember(result, "Data", loginResponse);
         return result;
+    }
+
+    internal static string FormatLoginFailureMessage(int statusCode, string rawBody)
+    {
+        string serverError = TryExtractServerErrorText(rawBody);
+        if (!string.IsNullOrEmpty(serverError))
+        {
+            return $"登录自建服失败（状态码 {statusCode}）：{serverError}";
+        }
+
+        if (statusCode == 401)
+        {
+            return "登录自建服失败（状态码 401）：可能本地端口被其他软件占用或账号已设口令，请改由启动器点击启动游戏";
+        }
+
+        return $"登录自建服失败（状态码 {statusCode}）";
+    }
+
+    private static string TryExtractServerErrorText(string rawBody)
+    {
+        if (string.IsNullOrWhiteSpace(rawBody)) return string.Empty;
+        string trimmed = rawBody.Trim();
+        if (!trimmed.StartsWith("{", StringComparison.Ordinal)) return string.Empty;
+
+        try
+        {
+            var obj = JObject.Parse(trimmed);
+            foreach (string key in new[] { "error", "message", "detail" })
+            {
+                if (obj.TryGetValue(key, StringComparison.OrdinalIgnoreCase, out JToken tok)
+                    && tok != null
+                    && tok.Type == JTokenType.String)
+                {
+                    string text = (tok.Value<string>() ?? string.Empty).Trim();
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        return text.Length > 160 ? text.Substring(0, 160) + "..." : text;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 非 JSON 或格式损坏时安全走状态码兜底提示
+        }
+
+        return string.Empty;
     }
 
     private static object BuildError(string code, string message)

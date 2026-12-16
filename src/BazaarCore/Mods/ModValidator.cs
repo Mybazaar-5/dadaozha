@@ -3442,13 +3442,20 @@ public static partial class ModValidator
         return found;
     }
 
-    private static readonly (string HiddenTag, string LabelZh, string AttrKey, string[] ActionTypes, string MechanicStatus)[] ItemEffectHiddenTagSpecs =
+    private static readonly (
+        string HiddenTag,
+        string LabelZh,
+        string AttrKey,
+        string[] ActionTypes,
+        string[] PlayerModifyAttrTypes,
+        string[] CardModifyAttrTypes,
+        string MechanicStatus)[] ItemEffectHiddenTagSpecs =
     [
-        ("Burn", "灼烧", "BurnApplyAmount", ["TActionPlayerBurnApply"], "Burn"),
-        ("Poison", "剧毒", "PoisonApplyAmount", ["TActionPlayerPoisonApply"], "Poison"),
-        ("Shield", "护盾", "ShieldApplyAmount", ["TActionPlayerShieldApply"], "Shield"),
-        ("Heal", "治疗", "HealAmount", ["TActionPlayerHeal", "TActionPlayerReviveHeal"], "Heal"),
-        ("Regen", "再生", "RegenApplyAmount", ["TActionPlayerRegenApply"], "Regen"),
+        ("Burn", "灼烧", "BurnApplyAmount", ["TActionPlayerBurnApply"], ["Burn"], ["BurnApplyAmount"], "Burn"),
+        ("Poison", "剧毒", "PoisonApplyAmount", ["TActionPlayerPoisonApply"], ["Poison"], ["PoisonApplyAmount"], "Poison"),
+        ("Shield", "护盾", "ShieldApplyAmount", ["TActionPlayerShieldApply"], ["Shield"], ["ShieldApplyAmount"], "Shield"),
+        ("Heal", "治疗", "HealAmount", ["TActionPlayerHeal", "TActionPlayerReviveHeal"], [], ["HealAmount"], "Heal"),
+        ("Regen", "再生", "RegenApplyAmount", ["TActionPlayerRegenApply"], ["HealthRegen", "Regen"], ["RegenApplyAmount"], "Regen"),
     ];
 
     private static void CheckItemHiddenTagConsistency(
@@ -3457,17 +3464,66 @@ public static partial class ModValidator
         CustomCardDefinition card,
         List<ModValidationIssue> issues)
     {
-        foreach (var (hiddenTag, labelZh, attrKey, actionTypes, mechStatus) in ItemEffectHiddenTagSpecs)
+        foreach (var (hiddenTag, labelZh, attrKey, actionTypes, playerModifyAttrTypes, cardModifyAttrTypes, mechStatus) in ItemEffectHiddenTagSpecs)
         {
             if (!card.HiddenTags.Any(t => string.Equals(t, hiddenTag, StringComparison.OrdinalIgnoreCase)))
                 continue;
 
-            bool hasAttr = (card.Attributes != null && card.Attributes.TryGetValue(attrKey, out var topV) && topV > 0)
-                || (card.Tiers != null && card.Tiers.Values.Any(td => td?.Attributes != null && td.Attributes.TryGetValue(attrKey, out var tv) && tv > 0));
+            bool hasAttr = HasPositiveAttributeInMapOrTiers(card.Attributes, card.Tiers, attrKey);
             if (hasAttr) continue;
 
-            bool hasAction = card.Abilities.Values.Any(ab => RuleNodeContainsAnyType(ab?.Action, actionTypes));
-            if (hasAction) continue;
+            bool hasAbilityEffect = card.Abilities.Values.Any(ab =>
+                RuleNodeAppliesHiddenEffect(ab?.Action, actionTypes, playerModifyAttrTypes, cardModifyAttrTypes));
+            if (hasAbilityEffect) continue;
+
+            bool hasAuraEffect = card.Auras.Values.Any(au =>
+                RuleNodeAppliesHiddenEffect(au?.Action, actionTypes, playerModifyAttrTypes, cardModifyAttrTypes));
+            if (hasAuraEffect) continue;
+
+            bool hasQuestEffect = false;
+            if (card.Quests is { Count: > 0 })
+            {
+                for (int qi = 0; qi < card.Quests.Count && !hasQuestEffect; qi++)
+                {
+                    var entries = card.Quests[qi]?.Entries;
+                    if (entries == null) continue;
+                    for (int ei = 0; ei < entries.Count && !hasQuestEffect; ei++)
+                    {
+                        var entry = entries[ei];
+                        if (entry == null) continue;
+                        if (entry.Reward != null)
+                        {
+                            if (HasPositiveAttributeInMapOrTiers(entry.Reward.Attributes, entry.Reward.Tiers, attrKey))
+                            {
+                                hasQuestEffect = true;
+                                break;
+                            }
+                            if (entry.Reward.Abilities is { Count: > 0 }
+                                && entry.Reward.Abilities.Values.Any(ab =>
+                                    RuleNodeAppliesHiddenEffect(ab?.Action, actionTypes, playerModifyAttrTypes, cardModifyAttrTypes)))
+                            {
+                                hasQuestEffect = true;
+                                break;
+                            }
+                            if (entry.Reward.Auras is { Count: > 0 }
+                                && entry.Reward.Auras.Values.Any(au =>
+                                    RuleNodeAppliesHiddenEffect(au?.Action, actionTypes, playerModifyAttrTypes, cardModifyAttrTypes)))
+                            {
+                                hasQuestEffect = true;
+                                break;
+                            }
+                        }
+                        if (entry.CompletionEffects is { Count: > 0 }
+                            && entry.CompletionEffects.Values.Any(ab =>
+                                RuleNodeAppliesHiddenEffect(ab?.Action, actionTypes, playerModifyAttrTypes, cardModifyAttrTypes)))
+                        {
+                            hasQuestEffect = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hasQuestEffect) continue;
 
             bool hasMechanicStatus = false;
             if (card.CustomMechanics is { Count: > 0 })
@@ -3492,23 +3548,64 @@ public static partial class ModValidator
                 ModValidationSeverity.Warning,
                 modId,
                 "HIDDEN_TAG_WITHOUT_MATCHING_EFFECT",
-                $"物品 '{card.CustomId}' 的效果分类勾选了 {hiddenTag}（{labelZh}），但卡牌基础属性、原生技能与自定义机制均未施加{labelZh}效果，局内会被误判为{labelZh}物品并白吃无效加成。",
+                $"物品 '{card.CustomId}' 的效果分类勾选了 {hiddenTag}（{labelZh}），但卡牌本体属性、技能、光环、任务奖励与自定义机制均未施加{labelZh}效果，局内会被误判为{labelZh}物品。",
                 card.CustomId,
                 GateId: 7,
-                FixHintZh: $"若本卡本身不施加{labelZh}，请从 hiddenTags 中移除 \"{hiddenTag}\"（附魔带出的{labelZh}由附魔定义自动提供，无需在本体勾选）。"));
+                FixHintZh: $"「效果分类标记」仅用于本体自带效果（≠附魔效果，附魔会自动附带对应分类）。若本卡本身不施加{labelZh}，可在编辑区点「一键清理未生效标签」或从 hiddenTags 中移除 \"{hiddenTag}\"。"));
         }
     }
 
-    private static bool RuleNodeContainsAnyType(RuleNode? node, string[] targetTypes, int depth = 0)
+    private static bool HasPositiveAttributeInMapOrTiers(
+        IReadOnlyDictionary<string, double>? attrs,
+        IReadOnlyDictionary<string, TierData>? tiers,
+        string attrKey)
+    {
+        if (attrs != null && attrs.TryGetValue(attrKey, out var topV) && topV > 0)
+            return true;
+        if (tiers != null && tiers.Values.Any(td => td?.Attributes != null && td.Attributes.TryGetValue(attrKey, out var tv) && tv > 0))
+            return true;
+        return false;
+    }
+
+    private static bool RuleNodeAppliesHiddenEffect(
+        RuleNode? node,
+        string[] directActionTypes,
+        string[] playerModifyAttrTypes,
+        string[] cardModifyAttrTypes,
+        int depth = 0)
     {
         if (node == null || depth > 8) return false;
-        if (!string.IsNullOrEmpty(node.Type) && targetTypes.Any(t => string.Equals(t, node.Type, StringComparison.OrdinalIgnoreCase)))
-            return true;
+        string type = node.Type ?? string.Empty;
+        if (!string.IsNullOrEmpty(type))
+        {
+            if (directActionTypes.Any(t => string.Equals(t, type, StringComparison.OrdinalIgnoreCase)))
+                return true;
+
+            if (playerModifyAttrTypes.Length > 0
+                && (type.Equals("TActionPlayerModifyAttribute", StringComparison.OrdinalIgnoreCase)
+                    || type.Equals("TAuraActionPlayerModifyAttribute", StringComparison.OrdinalIgnoreCase))
+                && !string.IsNullOrWhiteSpace(node.AttributeType)
+                && playerModifyAttrTypes.Any(a => string.Equals(a, node.AttributeType.Trim(), StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (cardModifyAttrTypes.Length > 0
+                && type.Equals("TAuraActionCardModifyAttribute", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(node.AttributeType)
+                && cardModifyAttrTypes.Any(a => string.Equals(a, node.AttributeType.Trim(), StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
         if (node.Actions is { Count: > 0 })
         {
             for (int i = 0; i < node.Actions.Count; i++)
-                if (RuleNodeContainsAnyType(node.Actions[i], targetTypes, depth + 1))
+            {
+                if (RuleNodeAppliesHiddenEffect(node.Actions[i], directActionTypes, playerModifyAttrTypes, cardModifyAttrTypes, depth + 1))
                     return true;
+            }
         }
         return false;
     }
