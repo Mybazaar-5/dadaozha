@@ -206,8 +206,11 @@ public sealed class RunState
     /// <summary>待消费的升级奖励次数（支持单次连升多级逐级发放，以及在遭遇战内延后至退场结算）。</summary>
     public int PendingLevelUps { get; set; }
 
-    /// <summary>开局官方活动串联待执行队列（Day 1 以 0 小时消耗按序逐个弹出，断线持久化）。</summary>
+    /// <summary>开局与跨天保底官方活动串联待执行队列（以 0 小时消耗按序逐个弹出，断线持久化）。</summary>
     public List<string> PendingOpeningEventIds { get; } = new();
+
+    /// <summary>本局已触发过的按天保底官方奇遇 ID 集合（防止第 N 天读档或重入时重复触发，断线持久化）。</summary>
+    public HashSet<string> TriggeredScheduledOfficialEventIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>当前正在执行的开局官方活动 ID（用于精确追踪与状态展示）。</summary>
     public string? ActiveOpeningEventId { get; set; }
@@ -1084,6 +1087,8 @@ public sealed class RunState
         /// <summary>标记本候选卡在免费发牌上下文中生成，防止同步时被拉回正买价；与付费商店的临时免单光环解耦。</summary>
         [System.Text.Json.Serialization.JsonIgnore]
         public bool IsFreeCandidate { get; set; }
+        /// <summary>BUG-N04：独立来源标记——本物品当前正由海克斯「折叠空间（hex_p_pocket_fold）」局外缩格，与合法 Tiny 附魔/全员迷你严格解耦。</summary>
+        public bool IsPocketFoldApplied { get; set; }
         /// <summary>对应的 BazaarCore 运行时实例（用于手牌网格占位及确定性战斗结算）。</summary>
         [System.Diagnostics.CodeAnalysis.AllowNull]
         public CardInstance CoreCard { get; set; } = default!;

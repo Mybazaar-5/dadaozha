@@ -5756,7 +5756,7 @@ internal sealed partial class CustomGameplayUI
             string dailyTip = isDailyMode ? "（提示：每日挑战模式将清空自定义官方活动初始）" : "";
             string hybridTip = rules.AllowMultiplePartnerPortals ? " · 多搭档传送门已开" : "";
             w.OfficialEventsHeaderLabel.text =
-                $"官方活动初始（多选自由杂交 · 已选 {evCount}/{MaxOfficialStartingEvents}{hybridTip}）{dailyTip}";
+                $"官方活动与奇遇保底（多选自由杂交 · 已选 {evCount}/{MaxOfficialStartingEvents}{hybridTip}）{dailyTip}";
         }
         if (w.OfficialEventsContainer != null)
         {
@@ -5799,10 +5799,12 @@ internal sealed partial class CustomGameplayUI
                             ? "#FCD34D"
                             : (string.Equals(ev.Category, "rare_event", StringComparison.OrdinalIgnoreCase) ? "#C4B5FD" : "#93C5FD");
                         string nameZh = !string.IsNullOrWhiteSpace(ev.NameZh) ? ev.NameZh : ev.Id;
-                        string descZh = !string.IsNullOrWhiteSpace(ev.DescZh) ? ev.DescZh : "（官方开局初始活动效果）";
+                        string descZh = !string.IsNullOrWhiteSpace(ev.DescZh) ? ev.DescZh : "（官方活动保底效果）";
+                        string dayTag = ev.TriggerDay > 1 ? $"第{ev.TriggerDay}天" : "开局";
+                        string dayColor = ev.TriggerDay > 1 ? "#6EE7B7" : "#FDE68A";
                         string selMark = selected ? "[已选] " : "";
                         string descCol = selected ? "#F5EFE4" : (blocked ? "#7F7A74" : "#C4BCB0");
-                        string btnText = $"{selMark}<b>{nameZh}</b>  <color={catColor}>[{catZh}]</color>\n<size=11.2><color={descCol}>{descZh}</color></size>";
+                        string btnText = $"{selMark}<b>{nameZh}</b>  <color={dayColor}>[{dayTag}]</color> <color={catColor}>[{catZh}]</color>\n<size=11.2><color={descCol}>{descZh}</color></size>";
 
                         Color bgCol = selected ? NativeUguiFactory.ColGoldBtn
                             : (blocked ? NativeUguiFactory.ColBtnDisabled : NativeUguiFactory.ColCardBg);

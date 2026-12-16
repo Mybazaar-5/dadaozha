@@ -1873,6 +1873,7 @@ public static class TempoNetEndpoints
             SeasonId = seasonId.ToString(),
             Rank = snap.Tier,
             Division = snap.Division,
+            RankPoints = snap.RankPoints,
             Rating = snap.Tier >= AccountStore.LocalRankLegendTier ? snap.Rating : 0,
         };
     }
@@ -2991,6 +2992,7 @@ public static class TempoNetEndpoints
                 SeasonRank = BuildRankDto(acc, accounts, curSeasonId),
                 ActiveRun = BuildActiveRunDto(acc, sessions, db),
             },
+            playerRank = BuildPlayerRankDto(acc, accounts, curSeasonId),
             featureAccess = AllAccess(acc),
             accountSummary = BuildAccountSummary(acc, accounts),
             seasonTrack = BuildSeasonTrack(curSeasonId),

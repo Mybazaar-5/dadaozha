@@ -16,7 +16,7 @@ public enum EOfficialEncounterSlot
     MiddleEvent = 2,
     /// <summary>中槽配额：4 座常规白昼地图基座（B1&amp;B2 / Sterling / Forja / The Artist）+ Day 10+ 12 座 Always 野外定向附魔祭坛。</summary>
     MiddlePedestal = 3,
-    /// <summary>右槽：37 组 4 阶免费物品遭遇 + Gunpowder Cache / Moonlit Meadow / Mystery Box（Patch 16.0 Right Side Options）。</summary>
+    /// <summary>右槽：37 组 4 阶免费物品遭遇 + Gunpowder Cache / Moonlit Meadow（Patch 16.0 Right Side Options）。</summary>
     RightFreeItem = 4,
     /// <summary>右槽：10 组免费恢复 / 经济 / 成长保底选项（Regenerative Tincture / Snack Time / Rest / Study 等）。</summary>
     RightUtility = 5,
@@ -752,7 +752,7 @@ public static class OfficialEncounterSchedule
         Add("farmersmarket", "Farmer's Market", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.70, 1.70, 1.70 }, "Patch 16.0 Day 8+ (Jules)，单局唯一");
         Add("finnsbigbite", "Finn's Big Bite", EOfficialEncounterSlot.MiddleEvent, 1, int.MaxValue, null, null, false, null, true, new double[] { 32.96, 17.03, 8.35, 9.90, 6.63, 5.38, 6.32, 6.29, 6.81, 6.96 }, "BazaarDB 实测 All Days (D1 33%)");
         Add("flambe", "Flambe", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.69, 1.70, 1.71 }, "BazaarDB 实测常态 Day 8+，单局唯一");
-        Add("form", "Form", EOfficialEncounterSlot.MiddleEvent, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 1.07, 1.07, 1.71, 1.67, 1.48 }, "Patch 2.0/实测 Day 6+ (常态 D8+)，单局唯一");
+        Add("form", "Form", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.71, 1.67, 1.48 }, "BazaarDB 实测常态 Day 8+（D6/D7 仅 0.25% 传送门噪点），单局唯一");
         Add("froghollow", "Frog Hollow", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.68, 1.81, 1.55 }, "BazaarDB 实测 Day 8+，单局唯一");
         Add("grandopening", "Grand Opening", EOfficialEncounterSlot.MiddleEvent, 3, 9, null, null, false, null, true, new double[] { 0.00, 0.00, 3.09, 3.45, 2.22, 1.55, 1.71, 1.45, 1.44, 0.00 }, "BazaarDB 实测 Days 3–9");
         Add("grandmaster", "Grandmaster", EOfficialEncounterSlot.MiddleEvent, 5, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 6.61, 5.73, 5.80, 6.47, 6.54, 6.93 }, "BazaarDB 实测 Day 5+");
@@ -773,7 +773,7 @@ public static class OfficialEncounterSchedule
         Add("moonlitmeadow", "Moonlit Meadow", EOfficialEncounterSlot.RightFreeItem, 1, int.MaxValue, null, null, false, null, true, new double[] { 9.32, 7.03, 9.55, 12.61, 16.13, 2.93, 6.22, 6.53, 5.86, 5.99 }, "Patch 15.0 右槽免费再生草药 All Days (Bronze D1-2 / Silver D1-5 / Gold D5-10+ / Diamond D8-10+)");
         Add("mountainpass", "Mountain Pass", EOfficialEncounterSlot.MiddleEvent, 4, 7, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 59.27, 47.69, 43.93, 48.10, 0.00, 0.00, 0.00 }, "Patch 2.5 + 实测 Days 4–7");
         Add("mysteriousportal", "Mysterious Portal", EOfficialEncounterSlot.MiddleEvent, 6, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 5.59, 5.74, 5.91, 6.49, 6.44 }, "BazaarDB 实测 Day 6+");
-        Add("mysterybox", "Mystery Box", EOfficialEncounterSlot.RightFreeItem, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.26, 0.81, 0.99 }, "BazaarDB 实测右槽稀有免费附魔物品 Day 8+");
+        Add("mysterybox", "Mystery Box", EOfficialEncounterSlot.MiddleEvent, 8, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.26, 0.81, 0.99 }, "BazaarDB 实测中槽稀有免费附魔物品 Day 8+");
         Add("partnerportal", "Partner Portal", EOfficialEncounterSlot.MiddleEvent, 2, 5, null, null, false, null, true, new double[] { 0.00, 4.55, 2.49, 2.61, 1.75, 0.00, 0.00, 0.00, 0.00, 0.00 }, "BazaarDB 21.3万局实测 Day 2–5（Day 1 为 0%；Patch 20.0 公告称 Days 1–5）");
         Add("pearlsdigsite", "Pearl's Dig Site", EOfficialEncounterSlot.MiddleEvent, 5, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 0.00, 0.00, 0.00, 6.62, 5.54, 6.26, 6.60, 6.91, 7.10 }, "BazaarDB 实测 Day 5+");
         Add("photobooth", "Photo Booth", EOfficialEncounterSlot.MiddleEvent, 2, int.MaxValue, null, null, false, null, true, new double[] { 0.00, 4.87, 2.55, 2.77, 2.10, 1.54, 2.05, 1.76, 1.83, 1.79 }, "Patch 18.0 Day 3+ / 实测 Day 2+");

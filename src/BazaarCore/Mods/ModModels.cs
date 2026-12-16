@@ -2338,6 +2338,10 @@ public sealed class CardPatchDefinition
     [JsonPropertyName("clearQuests")]
     public bool ClearQuests { get; set; }
 
+    /// <summary>可选历史任务本地化哈希覆写表（Key = QuestEntry/Reward 的 LocalizedText.Key，Value = 中文译文），自动并入四层词典 HashOverrides。</summary>
+    [JsonPropertyName("questLocalizationOverrides")]
+    public Dictionary<string, string>? QuestLocalizationOverrides { get; set; }
+
     /// <summary>可选版本角标文本（如 "v1.0.0"），供双端悬停卡面展示。</summary>
     [JsonPropertyName("versionBadge")]
     public string? VersionBadge { get; set; }
@@ -2867,6 +2871,7 @@ public sealed class CardPatchDefinition
         || (ActiveTooltipsEn is { Count: > 0 })
         || (PassiveTooltipsEn is { Count: > 0 })
         || (EnchantTooltipsEn is { Count: > 0 })
+        || (QuestLocalizationOverrides is { Count: > 0 })
         || (CounterDisplaysOverride is { Count: > 0 })
         || !string.IsNullOrWhiteSpace(AccentColor)
         || !string.IsNullOrWhiteSpace(VersionBadge);
@@ -2926,6 +2931,7 @@ public sealed class CardPatchDefinition
         && (TierAuraIdsOverride == null || TierAuraIdsOverride.Count == 0)
         && QuestsOverride == null
         && !ClearQuests
+        && (QuestLocalizationOverrides == null || QuestLocalizationOverrides.Count == 0)
         && (CustomMechanicsOverride == null || CustomMechanicsOverride.Count == 0)
         && string.IsNullOrWhiteSpace(TitleZh)
         && string.IsNullOrWhiteSpace(TitleEn)

@@ -270,10 +270,19 @@ public static class WireProtocolReconciler
         }
 
         // ── W6：客户端事件顺序与内部合成顶栏卡的尾部 GameStateSync 守卫 ──
+        // BUG-N01：当本包已完整发射匹配状态的 StateTransitioned(run.State, curEnc) 与新货架 CardDealt 时，
+        // 原版客户端已通过 EncounterState/BoardManager.OnEncounterPlaced 原生渲染顶栏与新货架，
+        // 严禁在同条 NetMessageAggregate 尾部强挂破坏性 NetMessageGameStateSync（否则 Data.Entities.Clear() 会撞毁在途 BoardManager.SpawnCards 引发 NRE）；
+        // 仅在无新货架 CardDealt（如 P0-14 升级弹栈恢复空货架挂起遭遇）或缺少匹配 StateTransitioned 时才补发尾部 GameStateSync 对齐顶栏。
         if (synthesizedEncounterCardThisCommand
             && run.State is ERunState.Encounter or ERunState.Pedestal or ERunState.Loot)
         {
-            outcome.AppendStateSyncAtTail = true;
+            bool hasMatchingTransition = OutcomeHasStateTransitionTo(outcome, run.State, run.ResolveWireCurrentEncounterId());
+            bool hasDealtCards = OutcomeHasEvent<GameSimEventCardDealt>(outcome);
+            if (!(hasMatchingTransition && hasDealtCards))
+            {
+                outcome.AppendStateSyncAtTail = true;
+            }
         }
         if (!isTerminalOrCombat
             && (needsTailStateSyncThisCommand || OutcomeNeedsTailStateSyncForClientOrdering(outcome)))
@@ -317,8 +326,15 @@ public static class WireProtocolReconciler
         var recorder = BazaarServer.Diagnostics.FlightRecorderService.Current;
         if (recorder != null)
         {
-            int totalEvents = outcome.Events.Count
-                + (outcome.SecondaryGameSimEvents?.Count ?? 0)
+            int splitPreEvents = (outcome.PreSplitGameSim?.Events?.Count ?? 0)
+                + (outcome.AdditionalPreSplitGameSims?.Sum(s => s?.Events?.Count ?? 0) ?? 0);
+            int primaryOrSecondaryEvents = outcome.SecondaryGameSimEvents != null
+                ? (ReferenceEquals(outcome.SecondaryGameSimEvents, outcome.Events)
+                    ? outcome.SecondaryGameSimEvents.Count
+                    : outcome.Events.Count + outcome.SecondaryGameSimEvents.Count)
+                : outcome.Events.Count;
+            int totalEvents = splitPreEvents
+                + primaryOrSecondaryEvents
                 + (outcome.CombatDespawnSim?.Events?.Count ?? 0);
             recorder.RecordCommandTape(run, commandName, wireFixups, totalEvents, outcome.AppendStateSyncAtTail);
             if (runEnded)
@@ -548,6 +564,40 @@ public static class WireProtocolReconciler
             }
         }
         return !hasTransformed && hasCleanupTrigger;
+    }
+
+    private static bool OutcomeHasStateTransitionTo(RunEngine.Outcome outcome, ERunState expectedState, string? expectedEncounterId)
+    {
+        bool CheckList(IReadOnlyList<IGameSimEvent>? list)
+        {
+            if (list == null) return false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i] is GameSimEventStateTransitioned st && st.ToState == expectedState)
+                {
+                    if (string.IsNullOrWhiteSpace(expectedEncounterId))
+                        return true;
+                    if (string.Equals(st.CurrentEncounterId, expectedEncounterId, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        if (CheckList(outcome.Events)) return true;
+        if (outcome.SecondaryGameSimEvents != null
+            && !ReferenceEquals(outcome.SecondaryGameSimEvents, outcome.Events)
+            && CheckList(outcome.SecondaryGameSimEvents))
+            return true;
+        if (CheckList(outcome.PreSplitGameSim?.Events)) return true;
+        if (outcome.AdditionalPreSplitGameSims is { Count: > 0 })
+        {
+            foreach (var extra in outcome.AdditionalPreSplitGameSims)
+            {
+                if (CheckList(extra?.Events)) return true;
+            }
+        }
+        return false;
     }
 
     private static bool OutcomeHasEvent<TEvent>(RunEngine.Outcome outcome) where TEvent : IGameSimEvent

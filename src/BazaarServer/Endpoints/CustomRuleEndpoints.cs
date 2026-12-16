@@ -169,6 +169,7 @@ public static class CustomRuleEndpoints
                 iconHint = e.IconHint,
                 supportsHybrid = e.SupportsHybrid,
                 grantType = e.GrantType,
+                triggerDay = e.TriggerDay,
             }).ToList();
 
             var hextechAugments = HextechAugmentCatalog.All.Select(h => new

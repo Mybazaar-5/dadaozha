@@ -1761,7 +1761,8 @@ public sealed class CustomRunRuleSet
 }
 
 /// <summary>
-/// 官方开局/季节/稀有活动元数据定义（供自定义开局自由多选与跨模式杂交使用）。
+/// 官方开局/季节/稀有活动元数据定义（供自定义活动保底与跨模式杂交使用）。
+/// <para><paramref name="TriggerDay"/> 默认 1 表示开局 Day 1 Hour 1 前 0 耗时触发；&gt; 1 表示锁定第 N 天开日 Hour 1 前 0 耗时保底必刷。</para>
 /// </summary>
 public sealed record OfficialStartingEventMetadata(
     string Id,
@@ -1773,7 +1774,8 @@ public sealed record OfficialStartingEventMetadata(
     string CategoryZh,
     string IconHint,
     bool SupportsHybrid,
-    string GrantType);
+    string GrantType,
+    int TriggerDay = 1);
 
 /// <summary>
 /// 官方活动开局与搭档传送门跨英雄混池权威目录（严格对齐双端契约）。
@@ -1810,51 +1812,51 @@ public static class OfficialStartingEventCatalog
     public const string BazaarConId = "bazaarcon";
     public const string BazaarConCardId = "6e840bf1-1cda-4c20-9c6b-44b4523c31a1";
 
-    /// <summary>全部 14 项可作为开局启动项并自由杂交的官方活动。</summary>
+    /// <summary>全部 14 项可自由勾选保底的官方活动与稀有奇遇（中后期奇遇按原版起始天 0 耗时保底必刷）。</summary>
     public static IReadOnlyList<OfficialStartingEventMetadata> All { get; } =
     [
         new(PartnerPortalId, PartnerPortalCardId, "搭档传送门", "Partner Portal",
             "开局免费选择一位跨英雄搭档技能，常规商店将持续混入该搭档英雄的专属物品，并解锁对应 Forja 跨界祭坛（支持开启多搭档杂交）",
-            "seasonal", "官方赛季活动", "portal", true, "encounter"),
+            "seasonal", "官方赛季活动", "portal", true, "encounter", TriggerDay: 1),
         new(BjornGiftExchangeId, BjornGiftExchangeCardId, "比约恩的礼物交换", "Bjorn's Gift Exchange",
             "官方节日限定活动：开局进入比约恩的礼物台，免费挑选或交换一件节日惊喜礼盒与稀有奖励",
-            "seasonal", "官方赛季活动", "gift", true, "encounter"),
+            "seasonal", "官方赛季活动", "gift", true, "encounter", TriggerDay: 1),
         new(UndergroundResistanceId, UndergroundResistanceSkillCardId, "地下反抗军（快递包裹）", "Underground Resistance",
-            "官方赛季活动技能：开局直接装备「地下反抗军」并立即获赠 1 份反抗军快递包裹，此后每日开始继续派发神秘包裹",
-            "seasonal", "官方赛季活动", "package", true, "skill"),
+            "官方赛季活动技能：开局直接装备「地下反抗军」，并随机获赠 1 份当前英雄可交付的商人快递包裹",
+            "seasonal", "官方赛季活动", "package", true, "skill", TriggerDay: 1),
         new(AnnexianSabotageId, AnnexianSabotageSkillCardId, "安尼克西亚破坏行动", "Annexian Sabotage",
-            "官方赛季活动技能：开局直接装备传奇词条技能「安尼克西亚破坏行动」，为整局博弈引入充能减半与高风险博弈规则",
-            "seasonal", "官方赛季活动", "sabotage", true, "skill"),
+            "官方赛季活动技能：开局直接装备传奇词条技能「安尼克西亚破坏行动」，使双方充能、冰冻、减速与加速持续时间均减半",
+            "seasonal", "官方赛季活动", "sabotage", true, "skill", TriggerDay: 1),
         new(StarterSkillChoiceId, string.Empty, "经典开局技能三选一", "Starter Skill Selection",
-            "官方经典开局体验：进入 Day 1 Hour 1 前额外进行一次免费本职业起始技能三选一（可与其他官方活动自由叠加）",
-            "opening", "经典开局事件", "skill", true, "starter_skills"),
-        new(TravelAgentId, TravelAgentCardId, "旅行社（开局路线抉择）", "The Travel Agent",
-            "官方经典开局奇遇：从多条特色旅行路线中挑选开局起步礼包（金钱/经验/强力装备等）",
-            "opening", "经典开局事件", "compass", true, "encounter"),
+            "官方经典开局体验：进入第 1 天第 1 小时前额外进行一次免费本职业起始技能三选一（可与其他官方活动自由叠加）",
+            "opening", "经典开局事件", "skill", true, "starter_skills", TriggerDay: 1),
+        new(TravelAgentId, TravelAgentCardId, "旅行社（远征门票商）", "The Travel Agent",
+            "第 2 天开始时 0 耗时保底必刷：6 金随机抽取或 12 金自选购买三大远征门票（第 6 / 9 / 10 天启用）",
+            "opening", "经典远征事件", "compass", true, "encounter", TriggerDay: 2),
         new(GrandOpeningId, GrandOpeningCardId, "盛大开业", "Grand Opening",
-            "官方盛大开业活动：开局立刻享受开业庆典特供道具或超值资源起步",
-            "opening", "经典开局事件", "sparkle", true, "encounter"),
+            "第 3 天开始时 0 耗时保底必刷：免费获赠 1 张微缩世界探险门票（第 10 天启用，可售 6 金）",
+            "opening", "经典远征事件", "sparkle", true, "encounter", TriggerDay: 3),
         new(TrophyHuntId, TrophyHuntCardId, "战利品狩猎", "Trophy Hunt",
-            "官方狩猎活动：开局直接获得狩猎挑战与专属战利品补给选择",
-            "opening", "经典开局事件", "trophy", true, "encounter"),
+            "开局直接获赠青铜阶野怪战利品（直入背包，无额外弹窗）",
+            "opening", "经典开局事件", "trophy", true, "encounter", TriggerDay: 1),
         new(WishingFountainId, WishingFountainCardId, "许愿池", "Wishing Fountain",
-            "官方稀有奇遇：开局投入金币或许下心愿，抽取高回报装备、技能或属性祝福",
-            "rare_event", "稀有奇遇活动", "fountain", true, "encounter"),
+            "开局 0 耗时保底必刷：按天数定价，首日可免费或花 2 / 4 金许愿抽取装备、技能或属性祝福",
+            "rare_event", "稀有奇遇活动", "fountain", true, "encounter", TriggerDay: 1),
         new(MysteryBoxId, MysteryBoxCardId, "神秘盲盒", "Mystery Box",
-            "官方稀有奇遇：开局即拆神秘盲盒，赌一件随机惊喜物品或稀有效果",
-            "rare_event", "稀有奇遇活动", "box", true, "encounter"),
+            "第 8 天开始时 0 耗时保底必刷：免费拆神秘盲盒，获得 1 件跨英雄小型附魔物品",
+            "rare_event", "稀有奇遇活动", "box", true, "encounter", TriggerDay: 8),
         new(StreetFestivalId, StreetFestivalCardId, "街头庆典", "Street Festival",
-            "官方稀有奇遇：开局进入热闹的街头集市，挑选多位庆典摊主与额外事件",
-            "rare_event", "稀有奇遇活动", "festival", true, "encounter"),
+            "第 5 天开始时 0 耗时保底必刷：步入热闹街头集市，挑选多位庆典摊主与额外联动事件",
+            "rare_event", "稀有奇遇活动", "festival", true, "encounter", TriggerDay: 5),
         new(TheCultId, TheCultCardId, "神秘教派", "The Cult",
-            "官方稀有奇遇：开局直面教派试炼与禁忌契约，以高风险换取逆天构筑核心",
-            "rare_event", "稀有奇遇活动", "cult", true, "encounter"),
+            "第 6 天开始时 0 耗时保底必刷：直面教派试炼与禁忌契约，可选加入教派重塑构筑或转身离开",
+            "rare_event", "稀有奇遇活动", "cult", true, "encounter", TriggerDay: 6),
         new(MysteriousPortalId, MysteriousPortalCardId, "神秘传送门", "Mysterious Portal",
-            "官方稀有奇遇：开局穿越未知位面，直通稀有遭遇或强力跨界奖励",
-            "rare_event", "稀有奇遇活动", "vortex", true, "encounter"),
+            "第 6 天开始时 0 耗时保底必刷：穿越未知位面，从高阶稀有遭遇中挑选跨界机遇",
+            "rare_event", "稀有奇遇活动", "vortex", true, "encounter", TriggerDay: 6),
         new(BazaarConId, BazaarConCardId, "巴扎漫展", "BazaarCON",
-            "官方稀有庆典：开局步入巴扎年度盛会，挑选限定主题装备与庆典增益",
-            "rare_event", "稀有奇遇活动", "convention", true, "encounter")
+            "第 6 天开始时 0 耗时保底必刷：步入巴扎年度盛会，挑选限定主题装备、收益或庆典联动",
+            "rare_event", "稀有奇遇活动", "convention", true, "encounter", TriggerDay: 6)
     ];
 
     public static IReadOnlyDictionary<string, OfficialStartingEventMetadata> ById { get; } =

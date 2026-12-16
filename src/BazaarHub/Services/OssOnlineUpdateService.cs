@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -152,6 +153,8 @@ public sealed class OssOnlineUpdateService : IDisposable
     public const string UpdateStagingFolderName = "_update_staging";
     public const string StagedHubExeFileName = "BazaarHub.new.exe";
     public const string HubSwapScriptFileName = "apply_hub_update.cmd";
+    public const string GhostPoolJsonlFileName = "ghost_pool_balanced.jsonl";
+    public const string GhostPoolGzipFileName = "ghost_pool_balanced.jsonl.gz";
 
     private static readonly TimeSpan ConfigProbeTimeout = TimeSpan.FromSeconds(3);
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -735,6 +738,8 @@ public sealed class OssOnlineUpdateService : IDisposable
 
         if (actionable.Count == 0)
         {
+            // 即便所有更新包文件 SHA 已是最新，仍自检一次已落盘的 .jsonl.gz 是否尚未解压到 data\
+            EnsureGhostPoolJsonlDecompressed(effectivePackageRootDir, dataDir: null, log: log, force: false);
             return new OssDeltaApplyResult
             {
                 Success = true,
@@ -871,8 +876,18 @@ public sealed class OssOnlineUpdateService : IDisposable
                     AtomicFileWriter.CopyFileAtomic(tempFile, targetFullPath);
                     updatedPaths.Add(entry.RelativePath);
                     log?.Invoke($"[在线更新] 已更新：{entry.RelativePath}（{UpdateSyncService.FormatBytes(written)}）");
+
+                    // 落盘 ghost_pool_balanced.jsonl.gz 后立即原子流式解压到 data\ghost_pool_balanced.jsonl（保留原 .gz 防下次重下）
+                    if (scope == "hub" && IsGhostPoolGzipRelativePath(entry.RelativePath))
+                    {
+                        string targetJsonl = Path.Combine(effectivePackageRootDir, "data", GhostPoolJsonlFileName);
+                        TryDecompressGzipFileAtomic(targetFullPath, targetJsonl, log, force: true);
+                    }
                 }
             }
+
+            // 兜底自检：若包根目录或 data\ 已存在较新的 ghost_pool_balanced.jsonl.gz 而 data\ghost_pool_balanced.jsonl 缺失或过期，补齐解压
+            EnsureGhostPoolJsonlDecompressed(effectivePackageRootDir, dataDir: null, log: log, force: false);
 
             progress?.Report(new OssDeltaApplyProgress
             {
@@ -1349,8 +1364,133 @@ public sealed class OssOnlineUpdateService : IDisposable
             || normalizedRelativePath.StartsWith("data/", StringComparison.OrdinalIgnoreCase)
             || normalizedRelativePath.StartsWith("payload/", StringComparison.OrdinalIgnoreCase)
             || normalizedRelativePath.StartsWith("mods/", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalizedRelativePath, "ghost_pool_balanced.jsonl.gz", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalizedRelativePath, "ghost_pool_balanced.jsonl", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(normalizedRelativePath, GhostPoolGzipFileName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalizedRelativePath, GhostPoolJsonlFileName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>判断更新清单相对路径是否为压缩版对手镜像库（根目录或 data/ 下的 ghost_pool_balanced.jsonl.gz）。</summary>
+    public static bool IsGhostPoolGzipRelativePath(string? relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath))
+            return false;
+        string norm = relativePath.Trim().Replace('\\', '/').TrimStart('/');
+        return string.Equals(norm, GhostPoolGzipFileName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, $"data/{GhostPoolGzipFileName}", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 将 GZip 压缩文件流式原子解压到目标路径（先写防碰撞 .tmp 再 File.Move 覆盖，解压完毕保留原 .gz 并对齐时间戳防重复解压）。
+    /// </summary>
+    public static bool TryDecompressGzipFileAtomic(
+        string gzFilePath,
+        string targetFilePath,
+        Action<string>? log = null,
+        bool force = false)
+    {
+        if (string.IsNullOrWhiteSpace(gzFilePath) || string.IsNullOrWhiteSpace(targetFilePath) || !File.Exists(gzFilePath))
+            return false;
+
+        try
+        {
+            var gzInfo = new FileInfo(gzFilePath);
+            if (gzInfo.Length <= 0)
+                return false;
+
+            if (!force && File.Exists(targetFilePath))
+            {
+                var targetInfo = new FileInfo(targetFilePath);
+                if (targetInfo.Length > 0 && gzInfo.LastWriteTimeUtc <= targetInfo.LastWriteTimeUtc)
+                    return false;
+            }
+
+            DateTime gzWriteUtc = gzInfo.LastWriteTimeUtc;
+            long writtenBytes = 0;
+            AtomicFileWriter.WriteWithTempFile(targetFilePath, tmpPath =>
+            {
+                using var src = new FileStream(gzFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 81920, FileOptions.SequentialScan);
+                using var gz = new GZipStream(src, CompressionMode.Decompress);
+                using var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 81920);
+                byte[] buffer = new byte[81920];
+                int read;
+                while ((read = gz.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    dst.Write(buffer, 0, read);
+                    writtenBytes += read;
+                }
+                dst.Flush();
+                if (writtenBytes <= 0)
+                    throw new InvalidDataException("解压结果为空，已取消覆盖目标文件。");
+            });
+
+            try { File.SetLastWriteTimeUtc(targetFilePath, gzWriteUtc); } catch { }
+            log?.Invoke($"[在线更新] 已自动解压对手镜像库：{targetFilePath}（{UpdateSyncService.FormatBytes(writtenBytes)}）");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[在线更新] 警告：解压对手镜像库失败（{Path.GetFileName(gzFilePath)}）：{ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 检测整包根目录或 data 目录下的 ghost_pool_balanced.jsonl.gz，按需原子流式解压到 data\ghost_pool_balanced.jsonl。
+    /// </summary>
+    public static string? EnsureGhostPoolJsonlDecompressed(
+        string packageRootDir,
+        string? dataDir = null,
+        Action<string>? log = null,
+        bool force = false)
+    {
+        if (string.IsNullOrWhiteSpace(packageRootDir) && string.IsNullOrWhiteSpace(dataDir))
+            return null;
+
+        string effectiveDataDir = !string.IsNullOrWhiteSpace(dataDir)
+            ? dataDir
+            : Path.Combine(packageRootDir, "data");
+        string targetJsonl = Path.Combine(effectiveDataDir, GhostPoolJsonlFileName);
+
+        var gzCandidates = new List<string>(2)
+        {
+            Path.Combine(effectiveDataDir, GhostPoolGzipFileName),
+        };
+        if (!string.IsNullOrWhiteSpace(packageRootDir))
+            gzCandidates.Add(Path.Combine(packageRootDir, GhostPoolGzipFileName));
+
+        string? bestGz = null;
+        DateTime bestWriteUtc = DateTime.MinValue;
+        foreach (string cand in gzCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (!File.Exists(cand)) continue;
+                var info = new FileInfo(cand);
+                if (info.Length <= 0) continue;
+                if (bestGz == null || info.LastWriteTimeUtc > bestWriteUtc)
+                {
+                    bestGz = cand;
+                    bestWriteUtc = info.LastWriteTimeUtc;
+                }
+            }
+            catch
+            {
+                // 忽略异常路径
+            }
+        }
+
+        if (bestGz != null)
+        {
+            TryDecompressGzipFileAtomic(bestGz, targetJsonl, log, force);
+        }
+
+        try
+        {
+            return File.Exists(targetJsonl) && new FileInfo(targetJsonl).Length > 0 ? targetJsonl : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string NormalizeDirectoryPath(string dirPath)

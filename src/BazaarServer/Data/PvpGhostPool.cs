@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -33,6 +34,36 @@ public sealed class PvpGhostPool : IDisposable
     /// <summary>小池降级模式下对当前账号近期刚提交自身镜像的默认冷却时长（30 分钟）。</summary>
     public static readonly TimeSpan DefaultSelfRecentCooldown = TimeSpan.FromMinutes(30);
     public const string StandardPartition = "standard";
+    public const string GhostPoolJsonlFileName = "ghost_pool_balanced.jsonl";
+    public const string GhostPoolGzipFileName = "ghost_pool_balanced.jsonl.gz";
+
+    /// <summary>
+    /// 组合无尽分区统一识别入口：精准识别纯无尽（"endless_tower" / "endless"）以及任意
+    /// 特殊模式、玩法 Mod、历史版本与无尽叠加的组合分区（如 "hextech+endless"、"multi_enchant+endless"、
+    /// "mod:&lt;hash12&gt;+endless_tower"、"hist:&lt;preset&gt;+endless_tower"、"mod:&lt;hash&gt;+hist:&lt;preset&gt;+hextech+endless"）。
+    /// 按 '+' 边界精确匹配独立 token，不误伤普通分区或名称含 "endless" 子串的历史预设（如 "hist:endless_patch"）。
+    /// </summary>
+    public static bool IsEndlessPartition(string? partition)
+    {
+        if (string.IsNullOrWhiteSpace(partition))
+            return false;
+
+        ReadOnlySpan<char> span = partition.AsSpan().Trim();
+        while (!span.IsEmpty)
+        {
+            int plusIdx = span.IndexOf('+');
+            ReadOnlySpan<char> token = (plusIdx >= 0 ? span[..plusIdx] : span).Trim();
+            if (token.Equals("endless_tower", StringComparison.OrdinalIgnoreCase)
+                || token.Equals("endless", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (plusIdx < 0)
+                break;
+            span = span[(plusIdx + 1)..];
+        }
+        return false;
+    }
     /// <summary>官方 Jules 厨师炉灶（Heated）插槽效果模板 ID。</summary>
     public const string JulesStoveSocketEffectId = "c017c0dd-af3c-47e0-b510-3661d9dcd7f2";
     /// <summary>官方 Jules 厨师冰柜（Chilled）插槽效果模板 ID。</summary>
@@ -1217,6 +1248,8 @@ public sealed class PvpGhostPool : IDisposable
     {
         var pool = new PvpGhostPool();
         string? path = ResolvePath(dataRoot);
+        // 即使静态镜像库缺失，也始终尝试初始化无尽梯队与精选战斗技能索引（endless_combat_skills.json）
+        pool.EndlessTiers = EndlessTierIndex.LoadFromDataDirectory(dataRoot, path, verifyFingerprintSync: false);
         if (path == null || !File.Exists(path))
         {
             Console.WriteLine("[PvpGhostPool] ghost_pool_balanced.jsonl not found; using dynamic fallback");
@@ -1232,7 +1265,6 @@ public sealed class PvpGhostPool : IDisposable
             pool._whitelistAutoLoaded = true;
             pool._whitelistLoadedFrom = wlPath;
         }
-        pool.EndlessTiers = EndlessTierIndex.LoadFromDataDirectory(dataRoot, path, verifyFingerprintSync: false);
         int rawLines = 0;
         int droppedDirty = 0;
         int droppedAssetWhitelist = 0;
@@ -4232,12 +4264,13 @@ public sealed class PvpGhostPool : IDisposable
         string targetPartition = NormalizePartition(poolPartition, includeCustomRuleGhosts);
         var normFilter = new NormalizedMatchFilter(filter);
 
-        // 1. 无尽爬塔高层（Day 11+）：优先专属 endless_tower 同层「非自身合法」真人池（>=5条）；
+        // 1. 无尽爬塔高层（Day 11+，统一覆盖纯无尽 endless_tower 及所有组合无尽分区如 hextech+endless / mod:xxx+endless_tower 等）：
+        //    优先专属目标无尽分区同层「非自身合法」真人池（>=5条）；
         //    不足时 Day 11~15 由 Day >= 10 强盘、Day 16+ 由 Day >= 13 强盘（LateDay13PlusStrongOrMeta，不设 15 天上限）抽底板并升阶附魔构造。
         //    单机玩家自己打满 5 局不再锁死在自身镜像内，改由强盘底板缩放对抗；无静态底库极端小池仍平滑降级兜底。
-        if (string.Equals(targetPartition, "endless_tower", StringComparison.OrdinalIgnoreCase) && effectiveDay > 10)
+        if (IsEndlessPartition(targetPartition) && effectiveDay > 10)
         {
-            snap.Buckets.TryGetValue(new BucketKey("endless_tower", effectiveDay), out var endlessBucket);
+            snap.Buckets.TryGetValue(new BucketKey(targetPartition, effectiveDay), out var endlessBucket);
             if (endlessBucket != null
                 && CountMatching(endlessBucket.All, normFilter, ExclusionLevel.Strict) >= 5)
             {
@@ -4256,13 +4289,18 @@ public sealed class PvpGhostPool : IDisposable
                     ? TryMaterializeRandom(strongPool, rng, repo, recentOpponentHeroes, normFilter, ExclusionLevel.Strict)
                     : null);
             if (baseStrong != null)
-                return BuildScaledEndlessGhost(baseStrong, effectiveDay, rng, repo, EndlessTiers);
+                return BuildScaledEndlessGhost(baseStrong, effectiveDay, rng, repo, EndlessTiers, targetPartition);
 
-            // 若标准强盘在严格级无命中，先尝试标准池严格级；仍无命中（如完全无静态底库的纯单机无尽局）再按五级降级尝试同层 endlessBucket 与标准池
+            // 若标准强盘在严格级无命中，先尝试标准池严格级，再尝试同无尽分区的低层真人镜像（11 <= d < effectiveDay，保留真实 SourceDay 做相对缩放）
             GhostBoard? strictStd = TryPickStandardBucket(
                 snap, effectiveDay, playerWins, playerLosses, rng, repo, recentOpponentHeroes, normFilter, ExclusionLevel.Strict);
             if (strictStd != null)
-                return BuildScaledEndlessGhost(strictStd, effectiveDay, rng, repo, EndlessTiers);
+                return BuildScaledEndlessGhost(strictStd, effectiveDay, rng, repo, EndlessTiers, targetPartition);
+
+            GhostBoard? strictLowerEndless = TryPickLowerEndlessFloorBucket(
+                snap, targetPartition, effectiveDay, playerWins, playerLosses, rng, repo, recentOpponentHeroes, normFilter, ExclusionLevel.Strict);
+            if (strictLowerEndless != null)
+                return BuildScaledEndlessGhost(strictLowerEndless, effectiveDay, rng, repo, EndlessTiers, targetPartition);
 
             if (normFilter.HasAnyFilter)
             {
@@ -4286,15 +4324,24 @@ public sealed class PvpGhostPool : IDisposable
                     }
                     var degStrong = TryMaterializeRandom(tieredPool, rng, repo, recentOpponentHeroes, normFilter, lvl)
                         ?? (tieredPool != strongPool ? TryMaterializeRandom(strongPool, rng, repo, recentOpponentHeroes, normFilter, lvl) : null)
-                        ?? TryPickStandardBucket(snap, effectiveDay, playerWins, playerLosses, rng, repo, recentOpponentHeroes, normFilter, lvl);
+                        ?? TryPickStandardBucket(snap, effectiveDay, playerWins, playerLosses, rng, repo, recentOpponentHeroes, normFilter, lvl)
+                        ?? TryPickLowerEndlessFloorBucket(snap, targetPartition, effectiveDay, playerWins, playerLosses, rng, repo, recentOpponentHeroes, normFilter, lvl);
                     if (degStrong != null)
-                        return BuildScaledEndlessGhost(degStrong, effectiveDay, rng, repo, EndlessTiers);
+                        return BuildScaledEndlessGhost(degStrong, effectiveDay, rng, repo, EndlessTiers, targetPartition);
                 }
             }
 
-            return BuildScaledEndlessGhost(
-                BuildFallbackGhostWithHistory(Math.Clamp(effectiveDay, 10, 15), rng, repo, recentOpponentHeroes),
-                effectiveDay, rng, repo, EndlessTiers);
+            // 极端空池无尽兜底：使用基准天(<=10)满装带技能底板，防止 ComputeRelativeScaling(day, day) 锁死 1.0x
+            return BuildDynamicFallbackGhost(
+                effectiveDay,
+                rng,
+                repo,
+                poolPartition: targetPartition,
+                isCustomRule: true,
+                recentOpponentHeroes: recentOpponentHeroes,
+                validCardIds: _validCardIds,
+                endlessTiers: EndlessTiers,
+                boardIdPrefix: "fallback");
         }
 
         // 2. 非标准专属分区：按「排除自身/已遇后的有效样本量」与标准实盘池严格 1:1 等概率混合
@@ -4360,6 +4407,52 @@ public sealed class PvpGhostPool : IDisposable
             fallbackSyntheticDay: null,
             normFilter: normFilter,
             customFallbackPartition: isNonStandardPartition ? targetPartition : null);
+    }
+
+    /// <summary>
+    /// 在同无尽分区的低层桶（11 &lt;= d &lt; targetDay）中按天数降序寻找合法真人镜像底板，
+    /// 保留其真实 SourceDay 以支持 P0-43 精确相对缩放（如 Day 25 -&gt; Day 30）。
+    /// </summary>
+    private GhostBoard? TryPickLowerEndlessFloorBucket(
+        GhostIndexSnapshot snap,
+        string targetPartition,
+        int targetDay,
+        int playerWins,
+        int playerLosses,
+        Random rng,
+        GameDataRepository? repo,
+        IReadOnlyList<string>? recentOpponentHeroes,
+        NormalizedMatchFilter normFilter,
+        ExclusionLevel level)
+    {
+        if (targetDay <= 11 || snap.Buckets.Count == 0)
+            return null;
+
+        var lowerDays = new List<int>();
+        foreach (var key in snap.Buckets.Keys)
+        {
+            if (key.Day >= 11 && key.Day < targetDay
+                && string.Equals(key.Partition, targetPartition, StringComparison.OrdinalIgnoreCase))
+            {
+                lowerDays.Add(key.Day);
+            }
+        }
+        if (lowerDays.Count == 0)
+            return null;
+
+        lowerDays.Sort((a, b) => b.CompareTo(a));
+        for (int i = 0; i < lowerDays.Count; i++)
+        {
+            int d = lowerDays[i];
+            if (!snap.Buckets.TryGetValue(new BucketKey(targetPartition, d), out var bucket) || bucket.All.Length == 0)
+                continue;
+            var picked = PickFromBucket(
+                bucket, d, playerWins, playerLosses, rng, repo,
+                isStandardPartition: false, recentOpponentHeroes, normFilter, level);
+            if (picked != null)
+                return picked;
+        }
+        return null;
     }
 
     private static bool IsSameAccount(GhostIndexEntry e, in NormalizedMatchFilter filter)
@@ -4834,7 +4927,16 @@ public sealed class PvpGhostPool : IDisposable
             }
         }
 
-        return BuildFallbackGhostWithHistory(fallbackSyntheticDay ?? day, rng, repo, recentOpponentHeroes);
+        return BuildDynamicFallbackGhost(
+            fallbackSyntheticDay ?? day,
+            rng,
+            repo,
+            poolPartition: customFallbackPartition ?? StandardPartition,
+            isCustomRule: !string.IsNullOrEmpty(customFallbackPartition),
+            recentOpponentHeroes: recentOpponentHeroes,
+            validCardIds: _validCardIds,
+            endlessTiers: EndlessTiers,
+            boardIdPrefix: "fallback");
     }
 
     private GhostBoard? PickFromBucket(
@@ -5370,7 +5472,8 @@ public sealed class PvpGhostPool : IDisposable
         int targetDay,
         Random rng,
         GameDataRepository? repo,
-        EndlessTierIndex? endlessTiers = null)
+        EndlessTierIndex? endlessTiers = null,
+        string? targetPartition = null)
     {
         var scaling = EndlessTowerScaler.Compute(targetDay);
         var upgradedItems = new List<GhostItem>(source.Items.Count);
@@ -5436,7 +5539,7 @@ public sealed class PvpGhostPool : IDisposable
             EstimatedWinRate = Math.Max(0.75, source.EstimatedWinRate),
             IsPlayerGhost = source.IsPlayerGhost,
             IsCustomRule = true,
-            PoolPartition = "endless_tower",
+            PoolPartition = string.IsNullOrWhiteSpace(targetPartition) ? "endless_tower" : targetPartition,
             AccountId = source.AccountId,
             SourceRunId = source.SourceRunId,
             RecordedAtUtc = source.RecordedAtUtc,
@@ -5955,18 +6058,187 @@ public sealed class PvpGhostPool : IDisposable
         }
     }
 
+    /// <summary>
+    /// 探测同级 data/ 或上级包根目录的 <c>ghost_pool_balanced.jsonl.gz</c>，
+    /// 当目标 <c>dataRoot/ghost_pool_balanced.jsonl</c> 缺失、为空或旧于 .gz 时原子流式解压（保留原 .gz 供在线增量校验）。
+    /// </summary>
+    public static string? EnsureGhostPoolDecompressed(string dataRoot)
+    {
+        if (string.IsNullOrWhiteSpace(dataRoot))
+            return null;
+
+        string inDataJsonl = Path.Combine(dataRoot, GhostPoolJsonlFileName);
+        string? bestGz = FindNewestGhostPoolGzipCandidate(dataRoot);
+        if (bestGz != null && ShouldDecompressGzipToTarget(bestGz, inDataJsonl))
+        {
+            TryDecompressGzipFileAtomic(bestGz, inDataJsonl);
+        }
+
+        try
+        {
+            if (File.Exists(inDataJsonl) && new FileInfo(inDataJsonl).Length > 0)
+                return inDataJsonl;
+        }
+        catch
+        {
+            // 文件元信息读取异常时安全回退
+        }
+
+        return null;
+    }
+
+    private static string? FindNewestGhostPoolGzipCandidate(string dataRoot)
+    {
+        var candidates = new List<string>(2)
+        {
+            Path.Combine(dataRoot, GhostPoolGzipFileName),
+        };
+        try
+        {
+            string normalizedDataRoot = Path.GetFullPath(dataRoot)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string? parentDir = Directory.GetParent(normalizedDataRoot)?.FullName;
+            if (!string.IsNullOrWhiteSpace(parentDir))
+                candidates.Add(Path.Combine(parentDir, GhostPoolGzipFileName));
+        }
+        catch
+        {
+            // 忽略非法路径
+        }
+
+        string? best = null;
+        DateTime bestWriteUtc = DateTime.MinValue;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            string cand = candidates[i];
+            try
+            {
+                if (!File.Exists(cand)) continue;
+                var info = new FileInfo(cand);
+                if (info.Length <= 0) continue;
+                if (best == null || info.LastWriteTimeUtc > bestWriteUtc)
+                {
+                    best = cand;
+                    bestWriteUtc = info.LastWriteTimeUtc;
+                }
+            }
+            catch
+            {
+                // 忽略单路径元信息读取异常
+            }
+        }
+        return best;
+    }
+
+    private static bool ShouldDecompressGzipToTarget(string gzPath, string targetJsonlPath)
+    {
+        try
+        {
+            if (!File.Exists(targetJsonlPath))
+                return true;
+            var targetInfo = new FileInfo(targetJsonlPath);
+            if (targetInfo.Length <= 0)
+                return true;
+            var gzInfo = new FileInfo(gzPath);
+            return gzInfo.LastWriteTimeUtc > targetInfo.LastWriteTimeUtc;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool TryDecompressGzipFileAtomic(string gzPath, string targetJsonlPath)
+    {
+        if (string.IsNullOrWhiteSpace(gzPath) || string.IsNullOrWhiteSpace(targetJsonlPath) || !File.Exists(gzPath))
+            return false;
+
+        string? targetDir = Path.GetDirectoryName(targetJsonlPath);
+        if (!string.IsNullOrWhiteSpace(targetDir))
+            Directory.CreateDirectory(targetDir);
+
+        string tmpPath = $"{targetJsonlPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            DateTime gzWriteUtc = File.GetLastWriteTimeUtc(gzPath);
+            long totalWritten = 0;
+            using (var src = new FileStream(gzPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 81920, FileOptions.SequentialScan))
+            using (var gz = new GZipStream(src, CompressionMode.Decompress))
+            using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 81920))
+            {
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(81920);
+                try
+                {
+                    int read;
+                    while ((read = gz.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        dst.Write(buffer, 0, read);
+                        totalWritten += read;
+                    }
+                    dst.Flush();
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+            }
+
+            if (totalWritten <= 0)
+            {
+                try { File.Delete(tmpPath); } catch { }
+                Console.WriteLine($"[PvpGhostPool] WARNING: decompressed {gzPath} produced 0 bytes; keeping existing target.");
+                return false;
+            }
+
+            try { File.SetLastWriteTimeUtc(tmpPath, gzWriteUtc); } catch { }
+            File.Move(tmpPath, targetJsonlPath, overwrite: true);
+            try { File.SetLastWriteTimeUtc(targetJsonlPath, gzWriteUtc); } catch { }
+            Console.WriteLine($"[PvpGhostPool] Decompressed {gzPath} -> {targetJsonlPath} ({totalWritten:N0} bytes)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            Console.WriteLine($"[PvpGhostPool] WARNING: failed to decompress {gzPath}: {ex.Message}");
+            return false;
+        }
+    }
+
     private static string? ResolvePath(string dataRoot)
     {
         string? env = Environment.GetEnvironmentVariable("BAZAAR_GHOSTS");
-        if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+        if (!string.IsNullOrWhiteSpace(env))
+        {
+            if (env.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) && File.Exists(env))
+            {
+                string target = env[..^3];
+                if (ShouldDecompressGzipToTarget(env, target))
+                    TryDecompressGzipFileAtomic(env, target);
+                if (File.Exists(target) && new FileInfo(target).Length > 0)
+                    return target;
+            }
+            else if (File.Exists(env))
+            {
+                string siblingGz = env + ".gz";
+                if (File.Exists(siblingGz) && ShouldDecompressGzipToTarget(siblingGz, env))
+                    TryDecompressGzipFileAtomic(siblingGz, env);
+                return env;
+            }
+            else if (File.Exists(env + ".gz"))
+            {
+                string siblingGz = env + ".gz";
+                if (TryDecompressGzipFileAtomic(siblingGz, env) && File.Exists(env))
+                    return env;
+            }
+        }
 
-        string inData = Path.Combine(dataRoot, "ghost_pool_balanced.jsonl");
-        if (File.Exists(inData)) return inData;
+        string? inData = EnsureGhostPoolDecompressed(dataRoot);
+        if (inData != null) return inData;
 
-        string repoOutput = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "output", "pvp_dataset", "ghost_pool_balanced.jsonl"));
+        string repoOutput = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "output", "pvp_dataset", GhostPoolJsonlFileName));
         if (File.Exists(repoOutput)) return repoOutput;
 
-        string cwdDist = Path.Combine(Environment.CurrentDirectory, "dist", "data", "ghost_pool_balanced.jsonl");
+        string cwdDist = Path.Combine(Environment.CurrentDirectory, "dist", "data", GhostPoolJsonlFileName);
         if (File.Exists(cwdDist)) return cwdDist;
 
         return null;
@@ -7239,63 +7511,246 @@ public sealed class PvpGhostPool : IDisposable
         Random rng,
         GameDataRepository? repo,
         IReadOnlyList<string>? recentOpponentHeroes)
+        => BuildDynamicFallbackGhost(
+            day,
+            rng,
+            repo,
+            poolPartition: StandardPartition,
+            isCustomRule: false,
+            recentOpponentHeroes: recentOpponentHeroes,
+            validCardIds: null,
+            endlessTiers: null,
+            boardIdPrefix: "fallback");
+
+    /// <summary>
+    /// 统一构造合规的动态兜底对手镜像（供 <see cref="PvpGhostPool"/> 空池兜底与 <c>RunEngine.BuildEmergencyFallbackGhost</c> 共享，杜绝双份实现漂移）：
+    /// - Day 1 严守起始 300 血与中间 4 格（Socket 3..6）约束；
+    /// - Day 5+ 填满 8~10 格合规装备、按天数匹配品阶/附魔、采用天梯中位数血量曲线并配备合理基础战斗技能；
+    /// - 若目标分区属于无尽模式且 <paramref name="day"/> &gt; 10，自动以 Day 10 为基准盘面（SourceDay = 10）经 <see cref="BuildScaledEndlessGhost"/> 强化，避免相对缩放锁死 1.0x。
+    /// </summary>
+    public static GhostBoard BuildDynamicFallbackGhost(
+        int day,
+        Random rng,
+        GameDataRepository? repo,
+        string? poolPartition = null,
+        bool isCustomRule = false,
+        IReadOnlyList<string>? recentOpponentHeroes = null,
+        IReadOnlySet<string>? validCardIds = null,
+        EndlessTierIndex? endlessTiers = null,
+        string? boardIdPrefix = null)
+    {
+        rng ??= Random.Shared;
+        int clampedDay = Math.Max(1, day);
+        string normPartition = NormalizePartition(poolPartition, isCustomRule);
+        string effectivePrefix = string.IsNullOrWhiteSpace(boardIdPrefix) ? "fallback" : boardIdPrefix.Trim();
+
+        if (IsEndlessPartition(normPartition) && clampedDay > 10)
+        {
+            int baseDay = Math.Min(clampedDay, 10);
+            var baseBoard = BuildDynamicFallbackGhostCore(
+                baseDay,
+                rng,
+                repo,
+                StandardPartition,
+                isCustomRule: false,
+                recentOpponentHeroes,
+                validCardIds,
+                effectivePrefix);
+            return BuildScaledEndlessGhost(baseBoard, clampedDay, rng, repo, endlessTiers, normPartition);
+        }
+
+        return BuildDynamicFallbackGhostCore(
+            clampedDay,
+            rng,
+            repo,
+            normPartition,
+            isCustomRule,
+            recentOpponentHeroes,
+            validCardIds,
+            effectivePrefix);
+    }
+
+    private static GhostBoard BuildDynamicFallbackGhostCore(
+        int clampedDay,
+        Random rng,
+        GameDataRepository? repo,
+        string poolPartition,
+        bool isCustomRule,
+        IReadOnlyList<string>? recentOpponentHeroes,
+        IReadOnlySet<string>? validCardIds,
+        string boardIdPrefix)
     {
         var heroes = HeroNames.PlayableHeroes;
         string hero = PickDiverseFallbackHero(heroes, recentOpponentHeroes, rng);
-        int clampedDay = Math.Max(1, day);
         int unlockedMask = DefaultUnlockedMaskForDay(clampedDay);
-        var (minHp, maxHp, _) = GetSaneBoundsForDay(clampedDay);
+        var (minHp, maxHp, maxLv) = GetSaneBoundsForDay(clampedDay);
         int hp = clampedDay == 1
             ? GameDefaults.StartingHealth
-            : Math.Clamp(GameDefaults.StartingHealth + (clampedDay - 1) * 350, minHp, maxHp);
+            : Math.Clamp(GetExpectedMedianHealthForDay(clampedDay), minHp, maxHp);
+        int level = Math.Clamp(clampedDay + 1, 2, Math.Max(2, maxLv));
+        int income = Math.Clamp(5 + Math.Max(0, clampedDay - 1), 5, 25);
+        int gold = clampedDay <= 1 ? 0 : Math.Clamp(clampedDay * 3, 0, 50);
 
         // D2-P2-06：严格在 DefaultUnlockedMaskForDay(clampedDay) 已解锁连续槽位内落子（如 Day 1 仅限槽位 3..6），零越界
         int minSlot = 0;
         while (minSlot < 10 && (unlockedMask & (1 << minSlot)) == 0) minSlot++;
         int maxExclusiveSlot = minSlot;
         while (maxExclusiveSlot < 10 && (unlockedMask & (1 << maxExclusiveSlot)) != 0) maxExclusiveSlot++;
+        int unlockedCount = Math.Max(0, maxExclusiveSlot - minSlot);
+
+        int targetSlots = clampedDay switch
+        {
+            1 => Math.Min(unlockedCount, 3),
+            2 => Math.Min(unlockedCount, 5),
+            3 => Math.Min(unlockedCount, 7),
+            4 => Math.Min(unlockedCount, 8),
+            _ => unlockedCount, // Day 5+ 占满 8~10 格
+        };
+
+        CardTier targetItemTier = clampedDay >= 10 ? CardTier.Diamond
+            : clampedDay >= 6 ? CardTier.Gold
+            : clampedDay >= 3 ? CardTier.Silver
+            : CardTier.Bronze;
+        int enchantBudget = clampedDay >= 10 ? 2 : clampedDay >= 7 ? 1 : 0;
 
         var items = new List<GhostItem>();
-        if (repo != null && maxExclusiveSlot > minSlot)
+        if (repo != null && unlockedCount > 0)
         {
-            var rawPool = repo.GetSpawnableItemsForHero(hero).Where(c => c.CardSize != CardSize.Large).ToList();
-            var cleanPool = rawPool.Where(c => !IsBlockedOrPlaceholderGhostItemTemplate(c, isExemptCustomOrSandbox: false)).ToList();
-            var pool = cleanPool.Count > 0 ? cleanPool : rawPool;
-            int slot = minSlot;
-            for (int i = 0; i < 3 && pool.Count > 0 && slot < maxExclusiveSlot; i++)
+            bool allowLarge = clampedDay >= 3 && unlockedCount >= 8;
+            var rawPool = repo.GetSpawnableItemsForHero(hero)
+                .Where(c => allowLarge || c.CardSize != CardSize.Large)
+                .ToList();
+            var cleanPool = rawPool
+                .Where(c => !IsBlockedOrPlaceholderGhostItemTemplate(c, isExemptCustomOrSandbox: false, validCardIds: validCardIds))
+                .ToList();
+            if (cleanPool.Count == 0 && validCardIds is { Count: > 0 })
             {
-                var tpl = pool[rng.Next(pool.Count)];
-                int w = tpl.CardSize == CardSize.Medium ? 2 : 1;
-                if (slot + w > maxExclusiveSlot)
+                cleanPool = rawPool
+                    .Where(c => !IsBlockedOrPlaceholderGhostItemTemplate(c, isExemptCustomOrSandbox: false, validCardIds: null))
+                    .ToList();
+            }
+            var pool = cleanPool.Count > 0 ? cleanPool : rawPool;
+
+            var usedCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            int largeCount = 0;
+            int slot = minSlot;
+            int occupied = 0;
+
+            while (pool.Count > 0 && slot < maxExclusiveSlot && occupied < targetSlots)
+            {
+                int remaining = maxExclusiveSlot - slot;
+                int maxAllowedWidth = Math.Min(remaining, largeCount >= 1 ? 2 : 3);
+
+                // 优先选择尚未重复的合法装备；若无可选则放宽至同卡最多 2 张（严禁 >=3 张触发异常重复）
+                var candidates = pool.Where(c =>
                 {
-                    var smallOnly = pool.Where(c => c.CardSize == CardSize.Small).ToList();
-                    if (smallOnly.Count == 0 || slot + 1 > maxExclusiveSlot) break;
-                    tpl = smallOnly[rng.Next(smallOnly.Count)];
-                    w = 1;
+                    int cw = c.CardSize switch { CardSize.Large => 3, CardSize.Medium => 2, _ => 1 };
+                    return cw <= maxAllowedWidth && usedCounts.GetValueOrDefault(c.Id, 0) == 0;
+                }).ToList();
+                if (candidates.Count == 0)
+                {
+                    candidates = pool.Where(c =>
+                    {
+                        int cw = c.CardSize switch { CardSize.Large => 3, CardSize.Medium => 2, _ => 1 };
+                        return cw <= maxAllowedWidth && usedCounts.GetValueOrDefault(c.Id, 0) < 2;
+                    }).ToList();
                 }
+                if (candidates.Count == 0)
+                    break;
+
+                var tpl = candidates[rng.Next(candidates.Count)];
+                int w = tpl.CardSize switch { CardSize.Large => 3, CardSize.Medium => 2, _ => 1 };
+                var clampedTier = SpawnQueryEngine.ClampToSupportedTier(tpl, targetItemTier);
+
+                string? ench = null;
+                if (enchantBudget > 0)
+                {
+                    ench = PickLegalEnchantment(tpl, rng);
+                    if (!string.IsNullOrWhiteSpace(ench))
+                        enchantBudget--;
+                }
+
                 items.Add(new GhostItem
                 {
                     Slot = slot,
                     Width = w,
                     TemplateId = tpl.Id,
                     InternalName = tpl.InternalName,
-                    Tier = clampedDay >= 6 ? "Gold" : clampedDay >= 3 ? "Silver" : "Bronze",
+                    Tier = clampedTier.ToString(),
+                    Enchantment = ench,
                 });
+                usedCounts[tpl.Id] = usedCounts.GetValueOrDefault(tpl.Id, 0) + 1;
+                if (w >= 3) largeCount++;
                 slot += w;
+                occupied += w;
             }
         }
+
+        int targetSkillCount = clampedDay switch
+        {
+            <= 1 => 0,
+            2 or 3 => 1,
+            4 or 5 => 2,
+            6 or 7 => 3,
+            8 or 9 => 4,
+            _ => 5,
+        };
+        var skills = new List<GhostSkill>(targetSkillCount);
+        if (repo != null && targetSkillCount > 0)
+        {
+            CardTier targetSkillTier = clampedDay >= 10 ? CardTier.Diamond
+                : clampedDay >= 7 ? CardTier.Gold
+                : clampedDay >= 4 ? CardTier.Silver
+                : CardTier.Bronze;
+
+            var rawSkills = repo.GetSpawnableSkillsForHero(hero, includeCommon: true);
+            var cleanSkills = rawSkills
+                .Where(s => !IsBlockedGhostSkillTemplate(s, isExemptCustomOrSandbox: false, validCardIds: validCardIds, out _)
+                    && !MonsterPool.IsBlockedDebugOrBlankArtSkill(s))
+                .ToList();
+            if (cleanSkills.Count == 0 && validCardIds is { Count: > 0 })
+            {
+                cleanSkills = rawSkills
+                    .Where(s => !IsBlockedGhostSkillTemplate(s, isExemptCustomOrSandbox: false, validCardIds: null, out _)
+                        && !MonsterPool.IsBlockedDebugOrBlankArtSkill(s))
+                    .ToList();
+            }
+
+            var pickedSkillIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int attempts = Math.Max(targetSkillCount * 6, 24);
+            while (skills.Count < targetSkillCount && cleanSkills.Count > 0 && attempts-- > 0)
+            {
+                var skTpl = cleanSkills[rng.Next(cleanSkills.Count)];
+                if (!pickedSkillIds.Add(skTpl.Id)) continue;
+                var clampedSkillTier = SpawnQueryEngine.ClampToSupportedTier(skTpl, targetSkillTier);
+                skills.Add(new GhostSkill
+                {
+                    TemplateId = skTpl.Id,
+                    InternalName = skTpl.InternalName,
+                    Tier = clampedSkillTier.ToString(),
+                });
+            }
+        }
+
         var board = new GhostBoard
         {
-            BoardId = $"fallback_d{clampedDay}",
+            BoardId = $"{boardIdPrefix}_d{clampedDay}",
             Day = clampedDay,
+            SourceDay = clampedDay,
             Hero = hero,
-            Level = Math.Clamp(clampedDay + 1, 2, 20),
+            Level = level,
             HealthMax = hp,
+            Gold = gold,
+            Income = income,
             Prestige = 20,
+            Wins = Math.Max(0, clampedDay - 1),
             UnlockedSlotsMask = unlockedMask,
-            PowerBucket = "Normal",
-            PoolPartition = StandardPartition,
+            PowerBucket = clampedDay >= 10 ? "Strong" : "Normal",
+            EstimatedWinRate = 0.5,
+            IsCustomRule = isCustomRule,
+            PoolPartition = poolPartition,
             Items = items,
+            Skills = skills,
         };
         if (string.Equals(hero, HeroNames.Jules, StringComparison.OrdinalIgnoreCase) && repo != null)
         {
@@ -7306,14 +7761,21 @@ public sealed class PvpGhostPool : IDisposable
                 {
                     BoardId = board.BoardId,
                     Day = board.Day,
+                    SourceDay = board.SourceDay,
                     Hero = board.Hero,
                     Level = board.Level,
                     HealthMax = board.HealthMax,
+                    Gold = board.Gold,
+                    Income = board.Income,
                     Prestige = board.Prestige,
+                    Wins = board.Wins,
                     UnlockedSlotsMask = board.UnlockedSlotsMask,
                     PowerBucket = board.PowerBucket,
+                    EstimatedWinRate = board.EstimatedWinRate,
+                    IsCustomRule = board.IsCustomRule,
                     PoolPartition = board.PoolPartition,
                     Items = board.Items,
+                    Skills = board.Skills,
                     SocketEffects = julesSockets,
                 };
             }

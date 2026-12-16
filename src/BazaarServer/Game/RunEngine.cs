@@ -516,6 +516,7 @@ public sealed class RunEngine
         _run.SuspendedStates.Clear();
         _run.PendingLevelUps = 0;
         _run.PendingOpeningEventIds.Clear();
+        _run.TriggeredScheduledOfficialEventIds.Clear();
         _run.ActiveOpeningEventId = null;
         _run.ActiveHextechIds.Clear();
         _run.HextechStageIndex = 0;
@@ -1218,6 +1219,12 @@ public sealed class RunEngine
             {
                 if (string.IsNullOrWhiteSpace(rawId)) continue;
                 var meta = OfficialStartingEventCatalog.TryResolve(rawId);
+                int triggerDay = meta?.TriggerDay ?? 1;
+                // 按原版起始天保底（#31）：TriggerDay > 1 的中后期官方奇遇（旅行社 D2 / 盛大开业 D3 / 街头庆典 D5 / 神秘教派·传送门·漫展 D6 / 神秘盲盒 D8）
+                // 不在 Day 1 强塞，待跨入对应天数开日 Hour 1 前 0 耗时保底必刷。
+                if (triggerDay > 1)
+                    continue;
+
                 if (meta != null && string.Equals(meta.GrantType, "skill", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!string.IsNullOrWhiteSpace(meta.CardId) && ownedSkillIds.Add(meta.CardId))
@@ -1232,12 +1239,13 @@ public sealed class RunEngine
                         }
                     }
 
-                    // 地下反抗军技能原版触发器为 TTriggerOnDayStarted，开局直接补发 1 份官方快递包裹兑现文案承诺
+                    // 地下反抗军技能原版触发器为 TTriggerOnDayStarted(CurrentDay<=1)，开局按当前英雄可遇商人包裹池直接发 1 份可交付包裹
                     if (string.Equals(meta.Id, OfficialStartingEventCatalog.UndergroundResistanceId, StringComparison.OrdinalIgnoreCase))
                     {
                         if (GrantUndergroundResistanceStarterPackage(events))
                             grantedAny = true;
                     }
+                    _run.TriggeredScheduledOfficialEventIds.Add(meta.Id);
                 }
                 else
                 {
@@ -1245,11 +1253,14 @@ public sealed class RunEngine
                     if (TryExecuteDirectEffectOpeningEvent(cardId, events))
                     {
                         grantedAny = true;
+                        if (meta != null)
+                            _run.TriggeredScheduledOfficialEventIds.Add(meta.Id);
                         continue;
                     }
                     string queueId = meta != null ? meta.Id : rawId.Trim();
                     if (!_run.PendingOpeningEventIds.Contains(queueId, StringComparer.OrdinalIgnoreCase))
                         _run.PendingOpeningEventIds.Add(queueId);
+                    _run.TriggeredScheduledOfficialEventIds.Add(queueId);
                 }
             }
         }
@@ -1265,19 +1276,120 @@ public sealed class RunEngine
         }
     }
 
+    /// <summary>
+    /// 跨入第 N 天（day &gt; 1）时将玩家勾选且锁定于该天的官方奇遇排入 0 耗时待执行队列（按 TriggeredScheduledOfficialEventIds 去重防读档重刷）。
+    /// </summary>
+    private void EnqueueScheduledOfficialEventsForDay(int day)
+    {
+        if (day <= 1) return;
+        var rules = _run.CustomRules;
+        if (rules == null || rules.SpecialModeId == ESpecialModeId.DailyChallenge || rules.StartingOfficialEventIds is not { Count: > 0 })
+            return;
+
+        foreach (string rawId in rules.StartingOfficialEventIds)
+        {
+            if (string.IsNullOrWhiteSpace(rawId)) continue;
+            var meta = OfficialStartingEventCatalog.TryResolve(rawId);
+            if (meta == null || meta.TriggerDay != day) continue;
+            if (!_run.TriggeredScheduledOfficialEventIds.Add(meta.Id)) continue;
+            if (!_run.PendingOpeningEventIds.Contains(meta.Id, StringComparer.OrdinalIgnoreCase))
+                _run.PendingOpeningEventIds.Add(meta.Id);
+        }
+    }
+
     private bool GrantUndergroundResistanceStarterPackage(List<IGameSimEvent> events)
     {
-        // 官方 Underground Resistance Ab[0] Day 1 包裹池：419fe627 (Small Package) / 19f99c8c (Medium Package)
-        string[] starterPackageIds =
-        [
-            "419fe627-2d31-422c-848a-b944cf51e73a",
-            "19f99c8c-0984-4024-a350-43665eff2380"
-        ];
+        // #31 修复：不再硬编码 Stelle 专属 Aero's Package (419fe627/19f99c8c)；
+        // 从地下反抗军技能（254017cc）Ab[0] Day 1 80 组官方包裹池动态抽取当前英雄/Common 可交付商人包裹，确保全 8 英雄都能交付！
+        string heroName = _run.Hero.ToString();
+        var candidates = new List<BazaarCore.Models.CardTemplate>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        static bool IsHeroCompatible(BazaarCore.Models.CardTemplate tpl, string hero)
+        {
+            if (tpl.Heroes == null || tpl.Heroes.Count == 0) return true;
+            for (int i = 0; i < tpl.Heroes.Count; i++)
+            {
+                string h = tpl.Heroes[i];
+                if (string.Equals(h, "Common", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(h, hero, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        static bool HasDayOverOnePrerequisite(IReadOnlyList<RuleNode>? prereqs)
+        {
+            if (prereqs == null || prereqs.Count == 0) return false;
+            for (int i = 0; i < prereqs.Count; i++)
+            {
+                var p = prereqs[i];
+                var cond = p?.GetSingleCondition(JsonSerializerOptions.Default);
+                if (cond != null && string.Equals(cond.Type, "TRunConditionalCurrentDay", StringComparison.OrdinalIgnoreCase))
+                {
+                    int reqDay = cond.CurrentDay ?? 0;
+                    string op = cond.ComparisonOperator ?? string.Empty;
+                    if (reqDay > 1 && op.Contains("Greater", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        var skillTpl = _repo.GetCard(OfficialStartingEventCatalog.UndergroundResistanceSkillCardId);
+        if (skillTpl?.Abilities != null && skillTpl.Abilities.TryGetValue("0", out var ab0))
+        {
+            var groups = ab0?.Action?.SpawnContext?.Groups;
+            if (groups != null)
+            {
+                foreach (var g in groups)
+                {
+                    if (g == null || HasDayOverOnePrerequisite(g.Prerequisites))
+                        continue;
+                    var filters = g.Filters;
+                    if (filters == null) continue;
+                    foreach (var f in filters)
+                    {
+                        if (f == null || !string.Equals(f.Type, "TSpawnFilterIdList", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        var ids = f.Ids;
+                        if (ids == null) continue;
+                        foreach (string pid in ids)
+                        {
+                            if (string.IsNullOrWhiteSpace(pid) || !seenIds.Add(pid)) continue;
+                            var tpl = _repo.GetCard(pid);
+                            if (tpl == null || !string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (!IsHeroCompatible(tpl, heroName)) continue;
+                            if (_pool != null && _pool.WhitelistEnabled && !_pool.IsAssetValid(tpl.Id)) continue;
+                            candidates.Add(tpl);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 兜底：若模板结构异常，直接从仓库扫描带 Package 隐藏标签且当前英雄可交付的 Bronze 商人包裹
+        if (candidates.Count == 0)
+        {
+            foreach (var tpl in _repo.CardsById.Values)
+            {
+                if (!string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)) continue;
+                if (tpl.HiddenTags == null || !tpl.HiddenTags.Contains("Package", StringComparer.OrdinalIgnoreCase)) continue;
+                if (!IsHeroCompatible(tpl, heroName)) continue;
+                if (tpl.DefaultTier != CardTier.Bronze) continue;
+                if (_pool != null && _pool.WhitelistEnabled && !_pool.IsAssetValid(tpl.Id)) continue;
+                if (seenIds.Add(tpl.Id))
+                    candidates.Add(tpl);
+            }
+        }
+
+        if (candidates.Count == 0)
+            return false;
+
+        candidates.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
         int masterSeed = _run.MasterSeed != 0 ? _run.MasterSeed : _run.RngSeed;
         var pkgRng = DailyChallengeSeedGenerator.CreateStreamRng(masterSeed, "underground_pkg", 1, 1, 0);
-        string chosenId = starterPackageIds[pkgRng.Next(starterPackageIds.Length)];
-        var pkgTpl = _repo.GetCard(chosenId) ?? _repo.GetCard(starterPackageIds[0]);
-        if (pkgTpl == null) return false;
+        var pkgTpl = candidates[pkgRng.Next(candidates.Count)];
 
         var tier = SpawnQueryEngine.ClampToSupportedTier(pkgTpl, pkgTpl.DefaultTier);
         var ci = new CardInstance(pkgTpl, tier, enchantment: null, instanceId: _shop.NewId("itm"));
@@ -2553,14 +2665,16 @@ public sealed class RunEngine
 
     private static void ApplyPocketFoldAuraToCard(RunState.CardEntry entry, CardInstance coreCard)
     {
-        // Layer 1 硬红线：Tiny 仅写入属性光环层（AuraAdd["Tiny"]），绝不污染 ExtraTags、不占附魔槽、绝不作用于原版 Small 物品
+        // Layer 1 硬红线：Tiny 仅写入属性光环层（AuraAdd["Tiny"]）+ 独立来源标记 IsPocketFoldApplied，绝不污染 ExtraTags、不占附魔槽、绝不作用于原版 Small 物品
         coreCard.AuraAdd["Tiny"] = Math.Max(1.0, coreCard.AuraAdd.GetValueOrDefault("Tiny", 0.0));
+        entry.IsPocketFoldApplied = true;
         SyncEntrySizeFromCore(entry, coreCard);
         entry.Attributes[ECardAttributeType.Tiny] = 1;
     }
 
     private static void ClearPocketFoldAuraFromCard(RunState.CardEntry entry, CardInstance coreCard)
     {
+        entry.IsPocketFoldApplied = false;
         coreCard.AuraAdd.Remove("Tiny");
         SyncEntrySizeFromCore(entry, coreCard);
         if (!coreCard.IsTiny)
@@ -2570,9 +2684,11 @@ public sealed class RunEngine
     }
 
     /// <summary>
-    /// #2689 棱彩海克斯「折叠空间（hex_p_pocket_fold）」局外常驻缩格单一对账入口：
-    /// 实时选中盘面（HandGrid）最右侧 1 件非原生小型物品挂载光环层 Tiny 压缩 1 格尺寸，
-    /// 并在最右目标变更、移入背包或移除时自动归还旧目标原尺寸，保持与战前 HextechCombatEngine 目标 100% 一致。
+    /// #2689 &amp; BUG-N04 棱彩海克斯「折叠空间（hex_p_pocket_fold）」局外常驻缩格全盘幂等对账入口：
+    /// 1) 实时选中盘面（HandGrid）最右侧 1 件非原生小型、无非光环 Tiny 的物品挂载光环层 Tiny 与独立来源标记 IsPocketFoldApplied；
+    /// 2) 全盘扫描全部玩家物品（含全部 Stash 背包与非目标 Hand 卡）：凡残留 IsPocketFoldApplied 或光环层 AuraAdd["Tiny"]（绝不误清合法 Tiny 附魔或全员迷你）
+    ///    一律强制剥离恢复原始尺寸，彻底杜绝反向互换挤进背包、读档丢单点引用或纯 Stash 换位早退导致的背包卡误缩；
+    /// 3) 尺寸变更后立即对所在网格调用 ReconcileWidthChange 原位协调占位（零重叠防卡单格），仅在真实发生槽位迁移/跨区溢出时才标记尾部同步，避免无故撞毁客户端 TinyTransition。
     /// </summary>
     private void SyncHextechPocketFoldOutOfCombat(ICollection<string>? dirtyCardIds = null, bool flagTailSyncOnTargetSwitch = true)
     {
@@ -2596,33 +2712,119 @@ public sealed class RunEngine
 
         string? nextId = nextTargetEntry?.InstanceId;
         bool switched = !string.Equals(prevId, nextId, StringComparison.Ordinal);
+        bool causedGridShiftOrOverflow = false;
 
-        if (switched && !string.IsNullOrEmpty(prevId)
-            && _run.Cards.TryGetValue(prevId, out var prevEntry)
-            && prevEntry.CoreCard != null)
+        void ReconcileGridAfterWidthMutation(CardInstance mutatedCore, RunState.CardEntry mutatedEntry)
         {
-            var prevSize = prevEntry.Size;
-            bool prevWasTiny = prevEntry.CoreCard.IsTiny;
-            ClearPocketFoldAuraFromCard(prevEntry, prevEntry.CoreCard);
-            if (prevEntry.Size != prevSize || prevEntry.CoreCard.IsTiny != prevWasTiny)
+            _run.HandGrid.UnlockedMask = _run.UnlockedSlots;
+            _run.StashGrid.UnlockedMask = 1023;
+            bool inHand = _run.HandGrid.Cards.Contains(mutatedCore);
+            bool inStash = _run.StashGrid.Cards.Contains(mutatedCore);
+            if (!inHand && !inStash) return;
+
+            var primary = inHand ? _run.HandGrid : _run.StashGrid;
+            var overflow = inHand ? _run.StashGrid : _run.HandGrid;
+            var primarySlotsBefore = primary.Cards.ToDictionary(c => c, c => c.StartSlot);
+            var overflowed = primary.ReconcileWidthChange(mutatedCore, overflow);
+            foreach (var c in primary.Cards)
             {
-                dirtyCardIds?.Add(prevEntry.InstanceId);
-                if (flagTailSyncOnTargetSwitch)
-                    _needsTailStateSyncThisCommand = true;
+                if (!primarySlotsBefore.TryGetValue(c, out int oldS) || oldS != c.StartSlot)
+                {
+                    causedGridShiftOrOverflow = true;
+                    var ce = FindEntryByCoreCard(c);
+                    if (ce != null)
+                    {
+                        ce.Section = inHand ? EInventorySection.Hand : EInventorySection.Stash;
+                        ce.Socket = (EContainerSocketId)Math.Clamp(c.StartSlot, 0, 9);
+                        dirtyCardIds?.Add(ce.InstanceId);
+                    }
+                }
+            }
+            if (overflowed.Count > 0)
+            {
+                causedGridShiftOrOverflow = true;
+                EInventorySection overflowSec = inHand ? EInventorySection.Stash : EInventorySection.Hand;
+                foreach (var ov in overflowed)
+                {
+                    var ovEntry = FindEntryByCoreCard(ov);
+                    if (ovEntry != null)
+                    {
+                        ovEntry.Section = overflowSec;
+                        ovEntry.Socket = (EContainerSocketId)Math.Clamp(ov.StartSlot, 0, 9);
+                        dirtyCardIds?.Add(ovEntry.InstanceId);
+                    }
+                }
+            }
+            // 若原位未移但仍处于 Stash 展开，确保 Section/Socket 同步
+            if (inStash)
+            {
+                mutatedEntry.Section = EInventorySection.Stash;
+                mutatedEntry.Socket = (EContainerSocketId)Math.Clamp(mutatedCore.StartSlot, 0, 9);
             }
         }
 
+        // 1. 全盘幂等清理：遍历所有非 nextTarget 的玩家物品（含 Stash 与非最右 Hand），剥离任何残留折叠态（绝不误清合法 Tiny 附魔/非光环 Tiny）
+        foreach (var entry in _run.Cards.Values)
+        {
+            if (entry.Owner != ECombatantId.Player || entry.Type != ECardType.Item)
+                continue;
+            if (nextTargetEntry != null && ReferenceEquals(entry, nextTargetEntry))
+                continue;
+
+            var core = entry.CoreCard;
+            if (core == null) continue;
+
+            bool hasAuraTiny = core.AuraAdd.GetValueOrDefault("Tiny", 0.0) > 0;
+            bool hasOrphanTinyAttr = !core.IsTiny && entry.Attributes.GetValueOrDefault(ECardAttributeType.Tiny, 0) > 0;
+            if (!entry.IsPocketFoldApplied && !hasAuraTiny && !hasOrphanTinyAttr)
+                continue;
+
+            var prevSize = entry.Size;
+            int prevWidth = core.SlotWidth;
+            bool prevWasTiny = core.IsTiny;
+            bool prevHadAttr = entry.Attributes.ContainsKey(ECardAttributeType.Tiny);
+
+            ClearPocketFoldAuraFromCard(entry, core);
+
+            bool mutated = entry.Size != prevSize
+                || core.SlotWidth != prevWidth
+                || core.IsTiny != prevWasTiny
+                || (prevHadAttr && !entry.Attributes.ContainsKey(ECardAttributeType.Tiny));
+            if (mutated)
+            {
+                dirtyCardIds?.Add(entry.InstanceId);
+                if (core.SlotWidth != prevWidth)
+                {
+                    ReconcileGridAfterWidthMutation(core, entry);
+                }
+                if (entry.Section == EInventorySection.Stash)
+                {
+                    // 背包中展开旧折叠卡时确保客户端同步最新尺寸与占位
+                    causedGridShiftOrOverflow = true;
+                }
+            }
+        }
+
+        // 2. 为当前 Hand 最右合法目标施加折叠缩格并原位同步网格占位
         if (nextTargetEntry != null && nextTargetCore != null)
         {
             var oldSize = nextTargetEntry.Size;
+            int oldWidth = nextTargetCore.SlotWidth;
             bool hadTinyAttr = nextTargetEntry.Attributes.GetValueOrDefault(ECardAttributeType.Tiny, 0) > 0;
             ApplyPocketFoldAuraToCard(nextTargetEntry, nextTargetCore);
+            if (nextTargetCore.SlotWidth != oldWidth)
+            {
+                ReconcileGridAfterWidthMutation(nextTargetCore, nextTargetEntry);
+            }
             if (nextTargetEntry.Size != oldSize || !hadTinyAttr || switched)
             {
                 dirtyCardIds?.Add(nextTargetEntry.InstanceId);
-                if (flagTailSyncOnTargetSwitch && (nextTargetEntry.Size != oldSize || !hadTinyAttr))
-                    _needsTailStateSyncThisCommand = true;
             }
+        }
+
+        if (flagTailSyncOnTargetSwitch && causedGridShiftOrOverflow)
+        {
+            _needsTailStateSyncThisCommand = true;
         }
 
         _run.PocketFoldTinyTargetInstanceId = nextId;
@@ -2749,12 +2951,14 @@ public sealed class RunEngine
         var preMoveSnapshot = SnapshotPlayerItemPlacements();
         var moved = new List<(RunState.CardEntry Entry, EContainerSocketId NewSocket, EInventorySection Section)>();
 
-        // #2689 折叠空间（hex_p_pocket_fold）：将当前正受折叠缩格的手牌拖入背包前先按原尺寸还原宽度校验背包空位；
+        // #2689 & BUG-N04 折叠空间（hex_p_pocket_fold）：将当前正受折叠缩格的手牌拖入背包前先按原尺寸还原宽度校验背包空位；
         // 若背包空位不足以容纳展开后的完整尺寸则拒单并恢复手牌折叠态，绝不产生越界/吞格。
         bool temporarilyUnfoldedForStashMove = false;
         if (fromSection == EInventorySection.Hand
             && targetSection == EInventorySection.Stash
-            && string.Equals(_run.PocketFoldTinyTargetInstanceId, card.InstanceId, StringComparison.Ordinal)
+            && (card.IsPocketFoldApplied
+                || string.Equals(_run.PocketFoldTinyTargetInstanceId, card.InstanceId, StringComparison.Ordinal)
+                || coreCard.AuraAdd.GetValueOrDefault("Tiny", 0.0) > 0)
             && _run.ActiveHextechIds.Contains("hex_p_pocket_fold", StringComparer.OrdinalIgnoreCase))
         {
             ClearPocketFoldAuraFromCard(card, coreCard);
@@ -2785,8 +2989,8 @@ public sealed class RunEngine
             EmitMoveEventIfNotPresent(o.Events, mv.Entry.InstanceId, mv.Section, mv.NewSocket);
         }
 
-        // V13.1 拖拽加速（Top 9）+ P1-39：纯储藏箱内部换位若涉及任意 Stash 卡（含原地未动旁观光环卡）的 Stash/HandAndStash 光环，
-        // 仍走完整光环刷新确保价格/属性 100% 精准。
+        // V13.1 拖拽加速（Top 9）+ P1-39 + BUG-N04：纯储藏箱内部换位若涉及任意 Stash 卡（含原地未动旁观光环卡）的 Stash/HandAndStash 光环，
+        // 仍走完整光环刷新确保价格/属性 100% 精准；若存在折叠空间或背包内有残留折叠态，同样先做全盘幂等解折叠校验再返回。
         bool isPureStashReorder = fromSection == EInventorySection.Stash && targetSection == EInventorySection.Stash;
         if (isPureStashReorder && !HasStashRelevantAura(card, moved))
         {
@@ -2795,6 +2999,15 @@ public sealed class RunEngine
             {
                 if (mv.Entry.CoreCard != null)
                     mv.Entry.CoreCard.StartSlot = (int)mv.NewSocket;
+            }
+            bool hasAnyStaleFoldInStash = _run.ActiveHextechIds.Contains("hex_p_pocket_fold", StringComparer.OrdinalIgnoreCase)
+                || _run.Cards.Values.Any(e => e.Owner == ECombatantId.Player && e.Type == ECardType.Item
+                    && (e.IsPocketFoldApplied || (e.CoreCard != null && e.CoreCard.AuraAdd.GetValueOrDefault("Tiny", 0.0) > 0)));
+            if (hasAnyStaleFoldInStash)
+            {
+                SyncHextechPocketFoldOutOfCombat(o.DirtyCardIds, flagTailSyncOnTargetSwitch: true);
+                if (!_run.StashGrid.ValidateInvariants(out _))
+                    RebuildGridDeterministically(_run.StashGrid, _run.HandGrid, EInventorySection.Stash);
             }
             LogBoardAudit("MoveCard", card.InstanceId, card.TemplateId.ToString(), fromLoc, $"{card.Section}:{card.Socket}");
             return o;
@@ -3935,15 +4148,24 @@ public sealed class RunEngine
                         dealtIds.Add(dc.InstanceId);
                 }
 
-                var preEvents = new List<IGameSimEvent>(o.Events.Count);
+                var preDisposeEvents = new List<IGameSimEvent>(4);
+                var preOtherEvents = new List<IGameSimEvent>(o.Events.Count);
                 var dealEvents = new List<IGameSimEvent>(dealtIds.Count + 4);
                 foreach (var ev in o.Events)
                 {
                     if (ev is GameSimEventCardDealt || ev is GameSimEventBoardOverridden)
                         dealEvents.Add(ev);
+                    else if (ev is GameSimEventCardDisposed)
+                        preDisposeEvents.Add(ev);
                     else
-                        preEvents.Add(ev);
+                        preOtherEvents.Add(ev);
                 }
+
+                // BUG-N01：在包 1（PreSplitGameSim）内保证旧货架 CardDisposed 严格排在 CardSpawned/PlayerSkillEquipped 之前
+                // （覆盖 Chef Brolin / Gumball Machine 等 Ab[0] SpawnCards + Ab[1] DealCards(Replace) 同构步骤），零竞态！
+                var preEvents = new List<IGameSimEvent>(preDisposeEvents.Count + preOtherEvents.Count);
+                preEvents.AddRange(preDisposeEvents);
+                preEvents.AddRange(preOtherEvents);
 
                 var savedSelectionSet = new List<string>(_run.SelectionSet);
                 var detachedDealtEntries = new List<(string Id, RunState.CardEntry Entry)>(dealtIds.Count);
@@ -3969,9 +4191,9 @@ public sealed class RunEngine
                 }
 
                 TriggerOnEncounterCardsDealtOnly(_run.CurrentEncounterId, dealEvents);
+                // BUG-N01：禁止将 o.SecondaryGameSimEvents 指向 o.Events 造成列表共享别名双计，改为独立新列表且清空 o.Events
                 o.Events.Clear();
-                o.Events.AddRange(dealEvents);
-                o.SecondaryGameSimEvents = o.Events;
+                o.SecondaryGameSimEvents = new List<IGameSimEvent>(dealEvents);
                 return o;
             }
 
@@ -4051,7 +4273,10 @@ public sealed class RunEngine
             return o;
         }
 
-        if (stepResult.ShouldProgressHour && ShouldProgressHourOnExit(exitingRootId, exitingStepId))
+        // #31 P0 修复：终端子步退场推进小时以根遭遇 ShouldProgressHourOnExit 为唯一权威真源，
+        // 堵住 DB 中 11 个常规 1 小时遭遇（Tiny Furry Monster->Pet It / Aurora Dome->Expand / Form·Ledger->Exploit / 6×Hasten / Economic Seminar->Renovate）
+        // 因终端子步标 ShouldProgressHour=False 变成 0 耗时白嫖的漏洞，同时 100% 保住 Thieves Guild / Bjorn / Underground Resistance 真正 0 耗时。
+        if (ShouldProgressHourOnExit(exitingRootId, exitingStepId))
         {
             if (_run.SuspendedStates.Count > 0 || _run.PendingLevelUp)
             {
@@ -4961,7 +5186,7 @@ public sealed class RunEngine
                     string.Equals(lockedGhost.PoolPartition, ghostPartition, StringComparison.OrdinalIgnoreCase)
                     || (_run.IsCustomRuleRun && string.Equals(lockedGhost.PoolPartition, PvpGhostPool.StandardPartition, StringComparison.OrdinalIgnoreCase)));
                 bool canUseLockedGhost = lockedGhost != null
-                                      && IsGhostDayValidForRunDay((int)_run.Day, lockedGhost.Day, _run.CustomRules.SpecialModeId)
+                                      && IsGhostDayValidForRunDay((int)_run.Day, lockedGhost.Day, _run.CustomRules.SpecialModeId, isEndless: _run.CustomRules.IsEndlessEnabled)
                                       && partitionCompatible
                                       && IsLockedGhostCompliant(lockedGhost)
                                       && (_run.IsCustomRuleRun || (!lockedGhost.IsCustomRule && Storage.Persistence.IsSaneGhostForDay(Math.Max(1, lockedGhost.Day), lockedGhost.HealthMax)));
@@ -7070,7 +7295,10 @@ public sealed class RunEngine
                 activeEncounterCard: _run.CurrentEncounterCoreCard);
             ApplyOutOfCombatBatch(p1Day, dayBatch, events, syncBoardDiffs: true, xpType: EExperienceType.Hour);
 
-            // 5) 海克斯强化模式跨天节点（Day 4 / Day 7，以及 Day>=11 每 5 天追加彩阶）：登记待触发阶段，零小时消耗弹出三选一
+            // 5) 跨天 0 耗时保底官方奇遇（#31：旅行社 D2 / 盛大开业 D3 / 街头庆典 D5 / 神秘教派·传送门·漫展 D6 / 神秘盲盒 D8）
+            EnqueueScheduledOfficialEventsForDay((int)_run.Day);
+
+            // 6) 海克斯强化模式跨天节点（Day 4 / Day 7，以及 Day>=11 每 5 天追加彩阶）：登记待触发阶段，零小时消耗弹出三选一
             if (_run.CustomRules.SpecialModeId == ESpecialModeId.HextechAugments)
             {
                 int nextStage = HextechAugmentCatalog.ResolveStageForDay((int)_run.Day, allowEndlessExtraStages: true);
@@ -7126,9 +7354,9 @@ public sealed class RunEngine
             SplitPendingSpawnedBeforeDeal(events, splitTarget);
         }
 
-        // 4. 若小时推进时升级经验足够或到达海克斯阶段节点（Day 4/7），先把新小时的 Choice 现场压入 SuspendedStates 再进入子态，
-        //    确保升级与海克斯全部完成后弹栈恢复至新小时 Choice；Day 6/9/10 Hour 1 持对应探险门票时直接在 Choice 下发第 4 张探险入口卡。
-        if (_run.PendingLevelUp || _run.PendingHextechStage > 0)
+        // 4. 若小时推进时升级经验足够、有当日 0 耗时保底官方奇遇或到达海克斯阶段节点（Day 4/7），先把新小时的 Choice 现场压入 SuspendedStates 再进入子态，
+        //    确保升级、保底奇遇与海克斯全部完成后弹栈恢复至新小时 Choice；Day 6/9/10 Hour 1 持对应探险门票时直接在 Choice 下发第 4 张探险入口卡。
+        if (_run.PendingLevelUp || _run.PendingOpeningEventIds.Count > 0 || _run.PendingHextechStage > 0)
         {
             PushHourChoiceSnapshot();
             AdvanceAfterSubStateToEventsCore(events, splitTarget);
@@ -7182,6 +7410,20 @@ public sealed class RunEngine
             if (victories >= _mode.VictoriesToWin && !_run.EndlessTenWinCelebrated)
             {
                 _run.EndlessTenWinCelebrated = true;
+                // BUG-N02：无尽模式首次达成 10 胜里程碑时立即按 RunId 幂等结算本地段位星（isConceded: false），
+                // 避免后续继续爬塔至 Day 15+ 主动退出时颗粒无收；AccountStore 内置 RunId 去重确保终局绝不重复加星。
+                if (_accounts != null && !string.IsNullOrWhiteSpace(_run.AccountId) && IsEligibleForLocalRank(_run, isConceded: false))
+                {
+                    try
+                    {
+                        var acc = _accounts.FindByAccountId(_run.AccountId);
+                        if (acc != null)
+                        {
+                            _accounts.ApplyLocalRankForCompletedRun(acc, _run.RunId, victories);
+                        }
+                    }
+                    catch { }
+                }
                 if (!_run.IsSandboxRun)
                 {
                     string displayName = string.IsNullOrWhiteSpace(_run.Username) ? _run.AccountId : _run.Username;
@@ -7923,8 +8165,7 @@ public sealed class RunEngine
         }
 
         o.Events.Clear();
-        o.Events.AddRange(dealEvents);
-        o.SecondaryGameSimEvents = o.Events;
+        o.SecondaryGameSimEvents = new List<IGameSimEvent>(dealEvents);
         foreach (string id in nextOutcome.DirtyCardIds) o.DirtyCardIds.Add(id);
         if (nextOutcome.ExtraSimCards.Count > 0) o.ExtraSimCards.AddRange(nextOutcome.ExtraSimCards);
         o.ForceStateSync |= nextOutcome.ForceStateSync;
@@ -12220,7 +12461,7 @@ public sealed class RunEngine
             string.Equals(_run.PendingPvpGhost.PoolPartition, ghostPartition, StringComparison.OrdinalIgnoreCase)
             || (_run.IsCustomRuleRun && string.Equals(_run.PendingPvpGhost.PoolPartition, PvpGhostPool.StandardPartition, StringComparison.OrdinalIgnoreCase)));
         bool ghostValid = _run.PendingPvpGhost != null
-                       && IsGhostDayValidForRunDay(day, _run.PendingPvpGhost.Day, _run.CustomRules.SpecialModeId)
+                       && IsGhostDayValidForRunDay(day, _run.PendingPvpGhost.Day, _run.CustomRules.SpecialModeId, isEndless: _run.CustomRules.IsEndlessEnabled)
                        && ghostPartitionOk
                        && IsLockedGhostCompliant(_run.PendingPvpGhost)
                        && (_run.IsCustomRuleRun || (!_run.PendingPvpGhost.IsCustomRule && Storage.Persistence.IsSaneGhostForDay(Math.Max(1, _run.PendingPvpGhost.Day), _run.PendingPvpGhost.HealthMax)));
@@ -12357,52 +12598,17 @@ public sealed class RunEngine
 
     private PvpGhostPool.GhostBoard BuildEmergencyFallbackGhost(int day, string ghostPartition, Random rng)
     {
-        int clampedDay = Math.Max(1, day);
-        var heroes = HeroNames.PlayableHeroes;
-        string hero = heroes[rng.Next(heroes.Length)];
-        int hp = clampedDay == 1 ? GameDefaults.StartingHealth : Math.Min(4500, GameDefaults.StartingHealth + (clampedDay - 1) * 350);
-        var items = new List<PvpGhostPool.GhostItem>();
-        try
-        {
-            IReadOnlySet<string>? validIds = (_pool != null && _pool.WhitelistEnabled) ? _pool.ValidCardIds : null;
-            var rawPool = _repo.GetSpawnableItemsForHero(hero).Where(c => c.CardSize != CardSize.Large).ToList();
-            var cleanPool = rawPool.Where(c => !PvpGhostPool.IsBlockedOrPlaceholderGhostItemTemplate(c, isExemptCustomOrSandbox: false, validCardIds: validIds)).ToList();
-            var pool = cleanPool.Count > 0 ? cleanPool : rawPool;
-            int slot = 3;
-            for (int i = 0; i < 3 && pool.Count > 0 && slot < 7; i++)
-            {
-                var tpl = pool[rng.Next(pool.Count)];
-                int w = tpl.CardSize == CardSize.Medium ? 2 : 1;
-                if (slot + w > 8) break;
-                items.Add(new PvpGhostPool.GhostItem
-                {
-                    Slot = slot,
-                    Width = w,
-                    TemplateId = tpl.Id,
-                    InternalName = tpl.InternalName,
-                    Tier = clampedDay >= 6 ? "Gold" : clampedDay >= 3 ? "Silver" : "Bronze",
-                });
-                slot += w;
-            }
-        }
-        catch { }
-
-        return new PvpGhostPool.GhostBoard
-        {
-            BoardId = $"emergency_fallback_d{clampedDay}_{rng.Next(1000, 9999)}",
-            Day = clampedDay,
-            Hero = hero,
-            Level = clampedDay,
-            HealthMax = hp,
-            Prestige = 20,
-            UnlockedSlotsMask = PvpGhostPool.DefaultUnlockedMaskForDay(clampedDay),
-            PowerBucket = "Normal",
-            EstimatedWinRate = 0.5,
-            IsPlayerGhost = false,
-            IsCustomRule = _run.IsCustomRuleRun,
-            PoolPartition = string.IsNullOrWhiteSpace(ghostPartition) ? PvpGhostPool.StandardPartition : ghostPartition,
-            Items = items,
-        };
+        IReadOnlySet<string>? validIds = (_pool != null && _pool.WhitelistEnabled) ? _pool.ValidCardIds : null;
+        return PvpGhostPool.BuildDynamicFallbackGhost(
+            day: day,
+            rng: rng,
+            repo: _repo,
+            poolPartition: ghostPartition,
+            isCustomRule: _run.IsCustomRuleRun,
+            recentOpponentHeroes: _run.RecentPvpOpponentHeroes,
+            validCardIds: validIds,
+            endlessTiers: _ghosts?.EndlessTiers,
+            boardIdPrefix: "emergency_fallback");
     }
 
     private static void EmitHour6OpponentInitializedIfNeeded(List<IGameSimEvent>? events, EHero oppHero)
@@ -13704,15 +13910,17 @@ public sealed class RunEngine
 
         if (rules.GhostOpponentMode == EGhostOpponentMode.FixedLineup
             || rules.StartingItems is { Count: > 0 }
-            || rules.StartingSkills is { Count: > 0 }
-            || rules.StartingOfficialEventIds is { Count: > 0 }
-            || rules.PresetId == EGameModePreset.Custom)
+            || rules.StartingSkills is { Count: > 0 })
         {
             return false;
         }
 
         if (rules.SpecialModeId != ESpecialModeId.DailyChallenge)
         {
+            // BUG-N02：取消对 PresetId == Custom 及官方奇遇的一刀切拦截，改为严格依据反作弊数值上限校验：
+            // - PureOfficial 严格校验标准官方默认数值；
+            // - EnhancedFun / ExtremeRoguelike 校验各自预设基线；
+            // - Custom 校验不超过爽玩增强（EnhancedFun）的合法数值上限且未开启沙盒免单/无限免费刷新。
             if (rules.PresetId == EGameModePreset.PureOfficial)
             {
                 if (rules.HasNonDefaultNumericStats())
@@ -13720,7 +13928,10 @@ public sealed class RunEngine
             }
             else
             {
-                var presetBaseline = PresetCatalog.Create(rules.PresetId, rules.SpecialModeId);
+                var baselinePreset = rules.PresetId == EGameModePreset.Custom
+                    ? EGameModePreset.EnhancedFun
+                    : rules.PresetId;
+                var presetBaseline = PresetCatalog.Create(baselinePreset, rules.SpecialModeId);
                 if (rules.StartingGold > presetBaseline.StartingGold
                     || rules.StartingIncome > presetBaseline.StartingIncome
                     || rules.StartingExperience > presetBaseline.StartingExperience

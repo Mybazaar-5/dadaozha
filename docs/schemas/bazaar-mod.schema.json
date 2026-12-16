@@ -4317,6 +4317,16 @@
           "default": false,
           "description": "是否清空原版卡牌的全部 Quests 并同步移除 HiddenTags 中的 'Quest'"
         },
+        "questLocalizationOverrides": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "可选任务目标/奖励中文本地化词条覆盖（Localization.Content.Key -> 中文模板，自动合入四层词典 HashOverrides）"
+        },
         "versionBadge": {
           "type": [
             "string",

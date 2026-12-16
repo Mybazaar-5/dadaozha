@@ -682,13 +682,96 @@ public sealed class StandaloneServerHost : IDisposable
         foreach (string dir in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (Directory.Exists(dir) &&
-                (File.Exists(Path.Combine(dir, "GameData.db")) || File.Exists(Path.Combine(dir, "ghost_pool_balanced.jsonl"))))
+                (File.Exists(Path.Combine(dir, "GameData.db"))
+                 || File.Exists(Path.Combine(dir, OssOnlineUpdateService.GhostPoolJsonlFileName))
+                 || File.Exists(Path.Combine(dir, OssOnlineUpdateService.GhostPoolGzipFileName))))
             {
                 return dir;
             }
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// 单机服启动前自检对手镜像库：若 data\ghost_pool_balanced.jsonl 缺失、为空或旧于
+    /// data\ghost_pool_balanced.jsonl.gz 或包根目录 ghost_pool_balanced.jsonl.gz，自动原子流式解压（保留原 .gz 供在线增量校验）。
+    /// </summary>
+    public static string? EnsureGhostPoolJsonlReady(string dataDir, string? serverDir = null, Action<string>? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(dataDir))
+            return null;
+
+        string targetJsonl = Path.Combine(dataDir, OssOnlineUpdateService.GhostPoolJsonlFileName);
+        var gzCandidates = new List<string>(4)
+        {
+            Path.Combine(dataDir, OssOnlineUpdateService.GhostPoolGzipFileName),
+        };
+
+        try
+        {
+            string normData = Path.GetFullPath(dataDir)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string? dataParent = Directory.GetParent(normData)?.FullName;
+            if (!string.IsNullOrWhiteSpace(dataParent))
+                gzCandidates.Add(Path.Combine(dataParent, OssOnlineUpdateService.GhostPoolGzipFileName));
+        }
+        catch
+        {
+            // 忽略异常路径
+        }
+
+        if (!string.IsNullOrWhiteSpace(serverDir))
+        {
+            try
+            {
+                string normServer = Path.GetFullPath(serverDir)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                gzCandidates.Add(Path.Combine(normServer, OssOnlineUpdateService.GhostPoolGzipFileName));
+                string? serverParent = Directory.GetParent(normServer)?.FullName;
+                if (!string.IsNullOrWhiteSpace(serverParent))
+                    gzCandidates.Add(Path.Combine(serverParent, OssOnlineUpdateService.GhostPoolGzipFileName));
+            }
+            catch
+            {
+                // 忽略异常路径
+            }
+        }
+
+        string? bestGz = null;
+        DateTime bestWriteUtc = DateTime.MinValue;
+        foreach (string cand in gzCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (!File.Exists(cand)) continue;
+                var info = new FileInfo(cand);
+                if (info.Length <= 0) continue;
+                if (bestGz == null || info.LastWriteTimeUtc > bestWriteUtc)
+                {
+                    bestGz = cand;
+                    bestWriteUtc = info.LastWriteTimeUtc;
+                }
+            }
+            catch
+            {
+                // 忽略异常路径
+            }
+        }
+
+        if (bestGz != null)
+        {
+            OssOnlineUpdateService.TryDecompressGzipFileAtomic(bestGz, targetJsonl, log, force: false);
+        }
+
+        try
+        {
+            return File.Exists(targetJsonl) && new FileInfo(targetJsonl).Length > 0 ? targetJsonl : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -1638,8 +1721,8 @@ public sealed class StandaloneServerHost : IDisposable
         if (!string.IsNullOrWhiteSpace(dataDir))
         {
             psi.Environment["BAZAAR_DATA"] = dataDir;
-            string ghostFile = Path.Combine(dataDir, "ghost_pool_balanced.jsonl");
-            if (File.Exists(ghostFile))
+            string? ghostFile = EnsureGhostPoolJsonlReady(dataDir, serverDir, log);
+            if (!string.IsNullOrWhiteSpace(ghostFile) && File.Exists(ghostFile))
             {
                 psi.Environment["BAZAAR_GHOSTS"] = ghostFile;
             }

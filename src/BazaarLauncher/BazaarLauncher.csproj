@@ -68,6 +68,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\BazaarModSdk\BazaarModSdk.csproj" />
+    <!-- BUG-N06 双端共享纯数学公式单源链接，零外部 DLL 依赖 -->
+    <Compile Include="..\BazaarCore\Models\CardGemLayoutMath.cs" Link="Shared\CardGemLayoutMath.cs" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="BepInEx"><HintPath>$(BepInExCore)\BepInEx.dll</HintPath><Private>false</Private></Reference>

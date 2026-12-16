@@ -770,9 +770,11 @@ public sealed class ModRegistry : IModContentRegistry
                             resolved.ReplaceTags = true;
                         }
                     }
-                    if (!resolved.ClearQuests
-                        && vanillaForPatch?.Quests is { Count: > 0 }
-                        && mergedTpl.Quests is null or { Count: 0 })
+                    if (mergedTpl.Quests is { Count: > 0 })
+                    {
+                        resolved.ClearQuests = false;
+                    }
+                    else if (!resolved.ClearQuests && vanillaForPatch?.Quests is { Count: > 0 })
                     {
                         resolved.ClearQuests = true;
                     }
@@ -1180,6 +1182,14 @@ public sealed class ModRegistry : IModContentRegistry
                     kv => kv.Key,
                     kv => new List<string>(kv.Value),
                     StringComparer.OrdinalIgnoreCase);
+            }
+            if (p.QuestLocalizationOverrides is { Count: > 0 })
+            {
+                foreach (var (hk, zhText) in p.QuestLocalizationOverrides)
+                {
+                    if (!string.IsNullOrWhiteSpace(hk) && !string.IsNullOrWhiteSpace(zhText))
+                        doc.HashOverrides[hk.Trim()] = zhText.Trim();
+                }
             }
             doc.CardOverrides[p.TargetTemplateId.Trim()] = ov;
         }

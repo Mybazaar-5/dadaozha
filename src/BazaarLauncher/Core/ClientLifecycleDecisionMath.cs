@@ -994,5 +994,82 @@ public static class ClientLifecycleDecisionMath
             ? PvpTransitionEnterAction.RunVanillaEnterThenExit
             : PvpTransitionEnterAction.RunVanillaEnter;
     }
+
+    public enum LobbySafeSweepAction
+    {
+        /// <summary>当前无需扫除（未曾进过对局、或上局已扫除完毕）。</summary>
+        Noop = 0,
+        /// <summary>正处于局内或游戏场景：记入曾进局并重置已扫除标志与稳定帧计数。</summary>
+        MarkEnteredRunAndReset = 1,
+        /// <summary>处于启动新局/切场/结算/战斗/数据残留过渡态：严禁执行扫除且归零稳定计数，防止清空新局 Data.Run。</summary>
+        BlockAndResetStability = 2,
+        /// <summary>大厅稳定条件全部满足：允许累加稳定帧计数并触发跨局安全大扫除。</summary>
+        AllowStabilityTick = 3,
+    }
+
+    /// <summary>
+    /// BUG-N07 (BUG-CM2H) 跨局回大厅安全大扫除门控真值表（PC / Android 1:1 共用，零 Unity 依赖）。
+    /// </summary>
+    public static LobbySafeSweepAction EvaluateCrossRunLobbySafeSweep(
+        bool everEnteredRun,
+        bool sweepDoneForLastRun,
+        bool isInActiveRun,
+        bool isGameSceneActiveOrLoaded,
+        bool isMainMenuScene,
+        bool isLoadingOrTransitioning,
+        bool isStartRunOrSpectateAppState,
+        bool hasActiveDataRun,
+        bool isInEndOfRun,
+        bool isCombatSimulating)
+    {
+        if (isInActiveRun || isGameSceneActiveOrLoaded)
+            return LobbySafeSweepAction.MarkEnteredRunAndReset;
+        if (!everEnteredRun || sweepDoneForLastRun)
+            return LobbySafeSweepAction.Noop;
+
+        // BUG-CM2H 根治：绝不允许 HeroSelect 绕过 hasActiveDataRun，且 StartRunAppState / GameplayLoading / 切场期间一律阻断清场
+        if (isStartRunOrSpectateAppState
+            || isLoadingOrTransitioning
+            || hasActiveDataRun
+            || isInEndOfRun
+            || isCombatSimulating
+            || !isMainMenuScene)
+        {
+            return LobbySafeSweepAction.BlockAndResetStability;
+        }
+
+        return LobbySafeSweepAction.AllowStabilityTick;
+    }
+
+    public enum Layer1FifoAction
+    {
+        /// <summary>直接立即派发。</summary>
+        DispatchDirect = 0,
+        /// <summary>压入 Layer 1 FIFO 队列串行等待。</summary>
+        EnqueueSerialized = 1,
+    }
+
+    /// <summary>
+    /// BUG-N01 Layer 1 FIFO 网络消息串行化裁决真值表（PC / Android 1:1 共用，零 Unity 依赖）。
+    /// </summary>
+    public static Layer1FifoAction EvaluateLayer1FifoEnqueue(
+        bool isBypassState,
+        bool isDispatchingFromQueue,
+        bool isQueueNonEmpty,
+        bool isHandlerOrTaskBusy,
+        bool isBoardSpawnOrPendingRemovalBusy,
+        bool isInsideAggregateAfterFirstFrame)
+    {
+        if (isDispatchingFromQueue || isBypassState)
+            return Layer1FifoAction.DispatchDirect;
+
+        // BUG-N01 根治：队列非空、处理器忙、牌桌正在异步建卡/待删、或同一 NetMessageAggregate 第 2+ 帧均必须入队串行让帧
+        return (isQueueNonEmpty
+                || isHandlerOrTaskBusy
+                || isBoardSpawnOrPendingRemovalBusy
+                || isInsideAggregateAfterFirstFrame)
+            ? Layer1FifoAction.EnqueueSerialized
+            : Layer1FifoAction.DispatchDirect;
+    }
 #nullable restore
 }

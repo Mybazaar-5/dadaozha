@@ -69,9 +69,18 @@ python .agents/skills/bazaar-release-pipeline/scripts/bump_and_package.py --bump
 ```powershell
 dotnet test src/BazaarCore.Tests/BazaarCore.Tests.csproj -c Release
 & dist\hub\BazaarHub.exe --self-test
+python tools/compat_doctor.py --strict
 ```
 
-确认 **0 失败 0 跳过** 且 `BazaarHub --self-test` 退出码为 `0`；如有任何失败或编译错误，修复后重跑阶段 2–3。
+确认 **0 失败 0 跳过**、`BazaarHub --self-test` 退出码为 `0` 且 `compat_doctor --strict` 为 `100/100 GREEN`；如有任何失败或编译错误，修复后重跑阶段 2–3。
+
+> **刚跑过全量绿灯免重复重跑规则**：若本轮发版前已在当前工作树跑完并全绿通过全量 Release 单元测试，且之后**仅做了版本号 bump、赞助致谢墙 / README / 纯文档文案修改**（未再改动核心 / 服务端 / 客户端业务逻辑），阶段 3 只需跑定向快检即可直接放行，无需重复耗时跑全量单测：
+> ```powershell
+> dotnet test src/BazaarCore.Tests/BazaarCore.Tests.csproj -c Release --filter "Wave1D_PublicSyncGateTests|ArchitectureConvergenceContractTests|<本轮新增或触及的测试类>"
+> & dist\hub\BazaarHub.exe --self-test
+> python tools/compat_doctor.py --strict
+> ```
+> 仅当之后又改过业务逻辑代码或本轮尚未跑过全量时，才强制跑全量单测。
 
 ---
 

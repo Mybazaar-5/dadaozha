@@ -396,6 +396,7 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
             Assert.Contains("平福（捐赠五次）", md, StringComparison.Ordinal);
             Assert.Contains("烟雨风痕", md, StringComparison.Ordinal);
             Assert.Contains("宣。鼎", md, StringComparison.Ordinal);
+            Assert.Contains("十八", md, StringComparison.Ordinal);
             Assert.Contains("Octp", md, StringComparison.Ordinal);
             Assert.Contains("知命不保", md, StringComparison.Ordinal);
             Assert.Contains("木叶的秋", md, StringComparison.Ordinal);
@@ -418,6 +419,7 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
         Assert.Contains("花瓣脱离花蕊（捐赠两次 & 阿里云 OSS 赞助）", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("烟雨风痕", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("宣。鼎", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("十八", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("三位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("四位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
     }

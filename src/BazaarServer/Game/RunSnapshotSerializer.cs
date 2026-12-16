@@ -78,6 +78,7 @@ public static class RunSnapshotSerializer
         public int PendingLevelUps { get; set; }
         public bool PendingAdvanceHourAfterLevelUp { get; set; }
         public List<string>? PendingOpeningEventIds { get; set; }
+        public List<string>? TriggeredScheduledOfficialEventIds { get; set; }
         public string? ActiveOpeningEventId { get; set; }
         public List<string>? ActiveHextechIds { get; set; }
         public int HextechStageIndex { get; set; }
@@ -248,6 +249,7 @@ public static class RunSnapshotSerializer
         public EInventorySection? Section { get; set; }
         public ECardState State { get; set; } = ECardState.Alive;
         public bool IsFreeCandidate { get; set; }
+        public bool IsPocketFoldApplied { get; set; }
         public List<EHero> Heroes { get; set; } = new();
         public List<ECardTag> Tags { get; set; } = new();
         public List<EHiddenTag> HiddenTags { get; set; } = new();
@@ -496,6 +498,7 @@ public static class RunSnapshotSerializer
             DailyRerollSequence = run.DailyRerollSequence,
             VisualBindingsRevision = run.VisualBindingsRevision,
             PendingOpeningEventIds = run.PendingOpeningEventIds.Count > 0 ? new List<string>(run.PendingOpeningEventIds) : null,
+            TriggeredScheduledOfficialEventIds = run.TriggeredScheduledOfficialEventIds.Count > 0 ? new List<string>(run.TriggeredScheduledOfficialEventIds) : null,
             ActiveOpeningEventId = run.ActiveOpeningEventId,
             ActiveHextechIds = run.ActiveHextechIds.Count > 0 ? new List<string>(run.ActiveHextechIds) : null,
             HextechStageIndex = run.HextechStageIndex,
@@ -884,6 +887,14 @@ public static class RunSnapshotSerializer
                     run.PendingOpeningEventIds.Add(evId.Trim());
             }
         }
+        if (dto.TriggeredScheduledOfficialEventIds != null)
+        {
+            foreach (string evId in dto.TriggeredScheduledOfficialEventIds)
+            {
+                if (!string.IsNullOrWhiteSpace(evId))
+                    run.TriggeredScheduledOfficialEventIds.Add(evId.Trim());
+            }
+        }
         if (dto.ActiveHextechIds != null)
         {
             foreach (string hxId in dto.ActiveHextechIds)
@@ -1265,9 +1276,12 @@ public static class RunSnapshotSerializer
             }
         }
 
-        // #2689 折叠空间（hex_p_pocket_fold）续局前置预挂：在 PlaceEntriesIntoGrid 落格前先为最右侧中型/大型手牌恢复光环层 Tiny，
-        // 避免 10/10 满盘续局时因被折叠大/中件暂按原尺寸计算宽度而被误挤入背包或驱逐。
-        if (run.ActiveHextechIds.Contains("hex_p_pocket_fold", StringComparer.OrdinalIgnoreCase) && handEntries.Count > 0)
+        // #2689 & BUG-N04 折叠空间（hex_p_pocket_fold）续局前置预挂与残留清洗：
+        // 先剥离所有非手牌目标（含背包 Stash）上可能残留的历史 PocketFold 缩格标记（绝不误清合法 Tiny 附魔/非光环 Tiny），
+        // 再在 PlaceEntriesIntoGrid 落格前为最右侧中型/大型手牌恢复光环层 Tiny，避免 10/10 满盘续局被误挤入背包。
+        bool hasPocketFoldOnLoad = run.ActiveHextechIds.Contains("hex_p_pocket_fold", StringComparer.OrdinalIgnoreCase);
+        CardInstance? foldTargetCore = null;
+        if (hasPocketFoldOnLoad && handEntries.Count > 0)
         {
             var orderedHandCores = handEntries
                 .OrderBy(e => e.Socket.HasValue ? (int)e.Socket.Value : 99)
@@ -1275,22 +1289,44 @@ public static class RunSnapshotSerializer
                 .Where(e => e.CoreCard != null)
                 .Select(e => e.CoreCard!)
                 .ToList();
-            var foldTargetCore = HextechCombatEngine.FindPocketFoldTarget(orderedHandCores);
-            if (foldTargetCore != null)
+            foldTargetCore = HextechCombatEngine.FindPocketFoldTarget(orderedHandCores);
+        }
+
+        foreach (var entry in handEntries.Concat(stashEntries))
+        {
+            if (entry.CoreCard == null) continue;
+            if (foldTargetCore != null && ReferenceEquals(entry.CoreCard, foldTargetCore))
+                continue;
+            if (entry.IsPocketFoldApplied || entry.CoreCard.AuraAdd.ContainsKey("Tiny"))
             {
-                foldTargetCore.AuraAdd["Tiny"] = Math.Max(1.0, foldTargetCore.AuraAdd.GetValueOrDefault("Tiny", 0.0));
-                var foldEntry = handEntries.FirstOrDefault(e => ReferenceEquals(e.CoreCard, foldTargetCore));
-                if (foldEntry != null)
+                entry.IsPocketFoldApplied = false;
+                entry.CoreCard.AuraAdd.Remove("Tiny");
+                entry.Size = entry.CoreCard.EffectiveSize switch
                 {
-                    foldEntry.Size = foldTargetCore.EffectiveSize switch
-                    {
-                        CardSize.Large => ECardSize.Large,
-                        CardSize.Medium => ECardSize.Medium,
-                        _ => ECardSize.Small,
-                    };
-                    foldEntry.Attributes[ECardAttributeType.Tiny] = 1;
-                    run.PocketFoldTinyTargetInstanceId = foldEntry.InstanceId;
-                }
+                    CardSize.Large => ECardSize.Large,
+                    CardSize.Medium => ECardSize.Medium,
+                    _ => ECardSize.Small,
+                };
+                if (!entry.CoreCard.IsTiny)
+                    entry.Attributes.Remove(ECardAttributeType.Tiny);
+            }
+        }
+
+        if (foldTargetCore != null)
+        {
+            foldTargetCore.AuraAdd["Tiny"] = Math.Max(1.0, foldTargetCore.AuraAdd.GetValueOrDefault("Tiny", 0.0));
+            var foldEntry = handEntries.FirstOrDefault(e => ReferenceEquals(e.CoreCard, foldTargetCore));
+            if (foldEntry != null)
+            {
+                foldEntry.IsPocketFoldApplied = true;
+                foldEntry.Size = foldTargetCore.EffectiveSize switch
+                {
+                    CardSize.Large => ECardSize.Large,
+                    CardSize.Medium => ECardSize.Medium,
+                    _ => ECardSize.Small,
+                };
+                foldEntry.Attributes[ECardAttributeType.Tiny] = 1;
+                run.PocketFoldTinyTargetInstanceId = foldEntry.InstanceId;
             }
         }
 
@@ -1427,6 +1463,7 @@ public static class RunSnapshotSerializer
             Section = card.Section,
             State = card.State,
             IsFreeCandidate = card.IsFreeCandidate,
+            IsPocketFoldApplied = card.IsPocketFoldApplied,
             Heroes = card.Heroes.ToList(),
             Tags = card.Tags.ToList(),
             HiddenTags = card.HiddenTags.ToList(),
@@ -1541,6 +1578,7 @@ public static class RunSnapshotSerializer
             Section = cDto.Section,
             State = cDto.State,
             IsFreeCandidate = cDto.IsFreeCandidate,
+            IsPocketFoldApplied = cDto.IsPocketFoldApplied,
         };
 
         if (cDto.Heroes != null)

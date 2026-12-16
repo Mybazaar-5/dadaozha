@@ -1618,29 +1618,111 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
         }
     }
 
+    private static bool IsStartRunOrActiveRunAppStateSafe()
+    {
+        try
+        {
+            var cur = TheBazaar.AppState.CurrentState;
+            if (cur == null) return false;
+            string name = cur.GetType().Name;
+            if (string.Equals(name, "StartRunAppState", StringComparison.Ordinal)
+                || string.Equals(name, "StartTournamentSpectateAppState", StringComparison.Ordinal)
+                || string.Equals(name, "EndRunVictoryState", StringComparison.Ordinal)
+                || string.Equals(name, "EndRunDefeatState", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            return cur is TheBazaar.RunAppState;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsEndOfRunSceneOrAppStateSafe(string activeSceneName)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(activeSceneName)
+                && activeSceneName.IndexOf("EndOfRun", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            var cur = TheBazaar.AppState.CurrentState;
+            if (cur == null) return false;
+            return cur.GetType().Name.IndexOf("EndRun", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsLoadingSceneOrTransitioningSafe(string activeSceneName)
+    {
+        try
+        {
+            if (SceneLoader.IsTransitioning) return true;
+        }
+        catch { }
+
+        if (!string.IsNullOrWhiteSpace(activeSceneName)
+            && activeSceneName.IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            return true;
+        }
+
+        int count = SceneManager.sceneCount;
+        for (int i = 0; i < count; i++)
+        {
+            Scene sc = SceneManager.GetSceneAt(i);
+            if (sc.isLoaded && !string.IsNullOrWhiteSpace(sc.name)
+                && sc.name.IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     internal void TickPostRunLobbyDeepSweep()
     {
         TryReleasePendingSoundtrack(forceIfReplaced: false);
 
         if (_pendingLobbyDeepSweepFrames <= 0) return;
-        if (_inCombat)
-        {
-            _pendingLobbyDeepSweepFrames = 0;
-            return;
-        }
 
         string active = SceneManager.GetActiveScene().name ?? string.Empty;
-        if (!IsLobbySafeSceneName(active, GameInspector.IsMainMenuSceneName(active)))
+        bool isMainMenu = IsLobbySafeSceneName(active, GameInspector.IsMainMenuSceneName(active));
+        bool isRunLoaded = IsAnyRunSceneStillLoaded();
+        bool isLoadingOrTrans = IsLoadingSceneOrTransitioningSafe(active);
+        bool isStartOrActiveApp = IsStartRunOrActiveRunAppStateSafe();
+        bool isEndOfRun = IsEndOfRunSceneOrAppStateSafe(active);
+        bool hasActiveRun = false;
+        try { hasActiveRun = TheBazaar.Data.Run != null; } catch { }
+
+        var decision = ClientLifecycleDecisionMath.EvaluateCrossRunLobbySafeSweep(
+            everEnteredRun: _hadEnteredRunScene,
+            sweepDoneForLastRun: false,
+            isInActiveRun: false,
+            isGameSceneActiveOrLoaded: isRunLoaded,
+            isMainMenuScene: isMainMenu,
+            isLoadingOrTransitioning: isLoadingOrTrans,
+            isStartRunOrSpectateAppState: isStartOrActiveApp,
+            hasActiveDataRun: hasActiveRun,
+            isInEndOfRun: isEndOfRun,
+            isCombatSimulating: _inCombat);
+
+        if (decision == ClientLifecycleDecisionMath.LobbySafeSweepAction.MarkEnteredRunAndReset)
         {
-            // 玩家已重新进入局内场景，立即取消大扫除（严禁单局内执行 Full GC / UnloadUnusedAssets）
-            _pendingLobbyDeepSweepFrames = 0;
+            // 等待 GameScene 完全卸载后再开始计 2 帧稳定窗
+            _pendingLobbyDeepSweepFrames = isMainMenu ? 2 : 0;
             return;
         }
-
-        // 等待 GameScene 完全卸载后再开始计 2 帧稳定窗
-        if (IsAnyRunSceneStillLoaded())
+        if (decision != ClientLifecycleDecisionMath.LobbySafeSweepAction.AllowStabilityTick)
         {
-            _pendingLobbyDeepSweepFrames = 2;
+            // BUG-CM2H 根治：玩家已在 HeroSelect 秒开新局（StartRunAppState / GameplayLoading / Data.Run!=null），立即取消大扫除！
+            _pendingLobbyDeepSweepFrames = 0;
             return;
         }
 
@@ -1687,6 +1769,15 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
     {
         try
         {
+            // BUG-CM2H 最终硬防线：进入真正 Reset 前二次确认当前不在 StartRunAppState / 局内 / Data.Run 非空态
+            string active = SceneManager.GetActiveScene().name ?? string.Empty;
+            bool hasActiveRun = false;
+            try { hasActiveRun = TheBazaar.Data.Run != null; } catch { }
+            if (hasActiveRun || IsStartRunOrActiveRunAppStateSafe() || IsLoadingSceneOrTransitioningSafe(active) || IsAnyRunSceneStillLoaded())
+            {
+                BazaarLauncherPlugin.Log?.LogInfo("[PerfOptimizer][BUG-CM2H] 检测到新局启动/切场/Data.Run 非空，已中止跨局大扫除防止清空新局数据");
+                return;
+            }
             long memBeforeMb = GC.GetTotalMemory(false) / (1024L * 1024L);
             int releasedSfx = VanillaRuntimeHotpathPatches.PerformLobbyPostRunDeepSweep();
             TryReleasePendingSoundtrack(forceIfReplaced: true);

@@ -566,7 +566,7 @@ public sealed class OfficialPatch20_2EncounterParityTests
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // P0-2：5 组事件槽位归正（Nufu/Zurphin 归中槽永不入左槽；Gunpowder/Moonlit/Mystery Box 归右槽永不入中槽）
+    // P0-2：5 组事件槽位归正（Nufu/Zurphin/Mystery Box 归中槽永不入左/右槽；Gunpowder/Moonlit 归右槽永不入中槽）
     // ════════════════════════════════════════════════════════════════════════
 
     [Fact]
@@ -582,12 +582,18 @@ public sealed class OfficialPatch20_2EncounterParityTests
         Assert.Equal(EOfficialEncounterSlot.MiddleEvent, OfficialEncounterSchedule.ClassifySlot(zurphin, isMerchantFallback: true));
         Assert.Equal(EOfficialEncounterSlot.MiddleEvent, OfficialEncounterSchedule.ClassifySlot(zurphin, isMerchantFallback: false));
 
-        var rightGroupKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "gunpowdercache", "moonlitmeadow", "mysterybox" };
+        var mysteryBoxTpl = fx.Pool.OfType("EventEncounter")
+            .First(c => !string.Equals(c.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase)
+                     && string.Equals(OfficialEncounterSchedule.NormalizeKey(c.InternalName), "mysterybox", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(EOfficialEncounterSlot.MiddleEvent, OfficialEncounterSchedule.ClassifySlot(mysteryBoxTpl, isMerchantFallback: false));
+        Assert.Equal(EOfficialEncounterSlot.MiddleEvent, OfficialEncounterSchedule.ClassifySlot(mysteryBoxTpl, isMerchantFallback: true));
+
+        var rightGroupKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "gunpowdercache", "moonlitmeadow" };
         var rightTemplates = fx.Pool.OfType("EventEncounter")
             .Where(c => !string.Equals(c.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase)
                      && rightGroupKeys.Contains(OfficialEncounterSchedule.NormalizeKey(c.InternalName)))
             .ToList();
-        Assert.True(rightTemplates.Count >= 8, $"应覆盖 Gunpowder Cache(3)+Moonlit Meadow(4)+Mystery Box(1)，实际={rightTemplates.Count}");
+        Assert.True(rightTemplates.Count >= 7, $"应覆盖 Gunpowder Cache(3)+Moonlit Meadow(4)，实际={rightTemplates.Count}");
         foreach (var tpl in rightTemplates)
         {
             Assert.Equal(EOfficialEncounterSlot.RightFreeItem, OfficialEncounterSchedule.ClassifySlot(tpl, isMerchantFallback: false));
@@ -650,7 +656,7 @@ public sealed class OfficialPatch20_2EncounterParityTests
             _output.WriteLine($"[P0-2] {key}: Left={arr[0]}, Mid={arr[1]}, Right={arr[2]}");
         }
 
-        // Nufu & Zurphin's Safari 仅入中槽（Slot 1），永不入左槽（Slot 0）与右槽（Slot 2）
+        // Nufu / Zurphin's Safari / Mystery Box 仅入中槽（Slot 1），永不入左槽（Slot 0）与右槽（Slot 2）
         Assert.Equal(0, slotCounts["nufu"][0]);
         Assert.True(slotCounts["nufu"][1] > 0, "Nufu 应在 Day 3+ 中槽正常出场");
         Assert.Equal(0, slotCounts["nufu"][2]);
@@ -659,8 +665,12 @@ public sealed class OfficialPatch20_2EncounterParityTests
         Assert.True(slotCounts["zurphinssafari"][1] > 0, "Zurphin's Safari 应在 Day 5+ 中槽正常出场");
         Assert.Equal(0, slotCounts["zurphinssafari"][2]);
 
-        // Gunpowder Cache / Moonlit Meadow / Mystery Box 仅入右槽（Slot 2），永不入左槽与中槽
-        foreach (string rightKey in new[] { "gunpowdercache", "moonlitmeadow", "mysterybox" })
+        Assert.Equal(0, slotCounts["mysterybox"][0]);
+        Assert.True(slotCounts["mysterybox"][1] > 0, "Mystery Box 应在 Day 8+ 中槽正常出场");
+        Assert.Equal(0, slotCounts["mysterybox"][2]);
+
+        // Gunpowder Cache / Moonlit Meadow 仅入右槽（Slot 2），永不入左槽与中槽
+        foreach (string rightKey in new[] { "gunpowdercache", "moonlitmeadow" })
         {
             Assert.Equal(0, slotCounts[rightKey][0]);
             Assert.Equal(0, slotCounts[rightKey][1]);

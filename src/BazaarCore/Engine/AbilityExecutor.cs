@@ -2403,6 +2403,12 @@ public static class AbilityExecutor
                             continue;
                         }
                         var owner = TargetResolver.FindOwner(card, ctx);
+                        // 语义边界：TSpawnBehaviorInheritEnchantment(Inherits=false) 针对施法转化器 sourceCard，
+                        // 表示“不将转化器自身附魔传递给新卡”：
+                        // - 自身变形（ReferenceEquals(card, sourceCard)，如 Abducted Cow / Box of Fireworks）：sourceCard 即 card，禁止继承自身附魔；
+                        // - 他卡转化（!ReferenceEquals(card, sourceCard)，如 Assembly Line / Recycling Bin / Blender / Hacksaw）：
+                        //   仅禁止转化器 sourceCard 外泄自身附魔，被转化目标 card 自身合法的主/副附魔必须完整保留。
+                        bool disableTargetEnchantRetention = ReferenceEquals(card, sourceCard) && disableEnchInherit;
                         // P0-3：保留原触发上下文 TriggerSourceCard/TriggerTargetCard（修复 Grabinator 复制被摧毁敌方目标时被强行覆写为自身）
                         var transformCtx = ctx.WithCards(card, ctx.TriggerSourceCard ?? sourceCard, ctx.TriggerTargetCard ?? card);
                         bool prevIncludeDisabled = ctx.ActiveExecution.IncludeDisabledTargets;
@@ -2417,7 +2423,7 @@ public static class AbilityExecutor
                                 transformCtx,
                                 isRandomTransform && !IsLegendaryCard(card) && !allowLegendarySpawn,
                                 owner,
-                                disableEnchInherit);
+                                disableTargetEnchantRetention);
                         }
                         finally
                         {
@@ -2457,7 +2463,7 @@ public static class AbilityExecutor
                         for (int ri = 0; ri < replacements.Count; ri++)
                         {
                             var rep = replacements[ri];
-                            CopyTransformRetentionState(card, rep, effectiveTransformDuration, disableEnchInherit, owner?.MaxEnchantmentSlots);
+                            CopyTransformRetentionState(card, rep, effectiveTransformDuration, disableTargetEnchantRetention, owner?.MaxEnchantmentSlots);
                             rep.IsDisabled = false;
                             rep.IsDestroyed = false;
                             rep.IsTransformed = false;

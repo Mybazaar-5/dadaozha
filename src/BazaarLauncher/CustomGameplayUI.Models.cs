@@ -934,6 +934,7 @@ internal sealed partial class CustomGameplayUI
         [JsonProperty("iconHint")] public string IconHint { get; set; } = string.Empty;
         [JsonProperty("supportsHybrid")] public bool SupportsHybrid { get; set; } = true;
         [JsonProperty("grantType")] public string GrantType { get; set; } = string.Empty;
+        [JsonProperty("triggerDay")] public int TriggerDay { get; set; } = 1;
     }
 
     /// <summary>需求3：海克斯强化目录项（对齐 /custom-rules/catalog 的 hextechAugments）。</summary>

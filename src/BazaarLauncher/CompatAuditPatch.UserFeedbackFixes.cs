@@ -725,11 +725,11 @@ internal static partial class CompatAuditPatch
 
             bool isChoiceState = state is ERunState.Choice or ERunState.TournamentPvpChoice;
             // 原版仅在 repositionExistingCards==true 且 Choice/TournamentPvpChoice 下清理待删卡；
-            // 此处补齐：1) Encounter/LevelUp/Loot/Pedestal（repositionExistingCards==true）；
-            //          2) Choice/TournamentPvpChoice 即使 repositionExistingCards==false 也先清空待删旧遭遇卡，防止与新选项同屏叠压。
+            // BUG-N01 同步补齐：
+            //   1) Encounter/LevelUp/Loot/Pedestal 无论 repositionExistingCards 真假，只要有 CardsPendingRemoval 均在排布前冲刷（杜绝 Join the Cult 等 EncounterState 旧步孤儿残留）；
+            //   2) Choice/TournamentPvpChoice 即使 repositionExistingCards==false 也先清空待删旧遭遇卡，防止与新选项同屏叠压。
             if (!isChoiceState)
             {
-                if (!repositionExistingCards) return true;
                 if (state is not (ERunState.Encounter or ERunState.LevelUp or ERunState.Loot or ERunState.Pedestal))
                     return true;
             }

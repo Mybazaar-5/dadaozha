@@ -1112,6 +1112,92 @@ internal static partial class CompatAuditPatch
         // R4：进入权威 GameStateSync 重建全部 Card 实例前，先安全解锁已锁定的检视卡并复位图层，
         // 避免 UpdateFromStateSync 清空 Entities 引用后 Unlock() 查不到旧控制器而把放大卡焊死在左侧。
         UnlockAllLockedTooltipsSafe("GameStateHandler.HandleMessage");
+        // BUG-N04：进入全量 GameStateSync 前安全终止任何在途 TinyTransition，防止 UpdateFromStateSync 与禁碰撞/缩格动画撞车卡单格
+        ResetInFlightTinyTransitionsBeforeStateSync("GameStateHandler.HandleMessage");
+    }
+
+    private static FieldInfo _uafItemCtrlIsHandlingSizeChangeField;
+    private static FieldInfo _uafItemCtrlTinyTransitionCardField;
+    private static MethodInfo _uafItemCtrlEndTinyTransitionMethod;
+    private static MethodInfo _uafItemCtrlBlockVisualUpdatesMethod;
+    private static MethodInfo _uafCardCtrlEnableColliderMethod;
+    private static MethodInfo _uafBmCompleteTinyTransitionMethod;
+
+    private static void ResetInFlightTinyTransitionsBeforeStateSync(string source)
+    {
+        try
+        {
+            var lookup = GameInspector.GetDataLookup();
+            if (lookup == null) return;
+            var ctrls = GameInspector.GetMember(lookup, "CardControllers") as IEnumerable;
+            if (ctrls == null) return;
+
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var itemType = GameInspector.FindTypeSafe("ItemController");
+            if (itemType == null) return;
+            _uafItemCtrlIsHandlingSizeChangeField ??= itemType.GetField("_isHandlingSizeChange", anyInst);
+            _uafItemCtrlTinyTransitionCardField ??= itemType.GetField("_tinyTransitionCard", anyInst);
+            _uafItemCtrlEndTinyTransitionMethod ??= itemType.GetMethod("EndTinyTransition", anyInst, null, Type.EmptyTypes, null);
+            _uafItemCtrlBlockVisualUpdatesMethod ??= itemType.GetMethod("BlockVisualUpdates", anyInst, null, new[] { typeof(bool) }, null);
+            _uafCardCtrlEnableColliderMethod ??= typeof(CardController).GetMethod("EnableCollider", anyInst, null, new[] { typeof(bool) }, null);
+            _uafBmCompleteTinyTransitionMethod ??= typeof(BoardManager).GetMethod("CompleteTinyCardTransition", anyInst);
+
+            var bm = Singleton<BoardManager>.Instance;
+            int resetCount = 0;
+            foreach (object obj in ctrls)
+            {
+                if (obj == null || !itemType.IsInstanceOfType(obj) || !IsUnityObjectAlive(obj)) continue;
+                bool handlingSize = _uafItemCtrlIsHandlingSizeChangeField?.GetValue(obj) is bool hs && hs;
+                object tinyCard = _uafItemCtrlTinyTransitionCardField?.GetValue(obj);
+                if (!handlingSize && !IsUnityObjectAlive(tinyCard)) continue;
+
+                if (handlingSize && IsUnityObjectAlive(tinyCard) && IsUnityObjectAlive(bm) && _uafBmCompleteTinyTransitionMethod != null)
+                {
+                    var cardData = (obj as CardController)?.CardData;
+                    if (cardData != null)
+                    {
+                        try { _uafBmCompleteTinyTransitionMethod.Invoke(bm, new object[] { cardData, obj, tinyCard }); } catch { }
+                    }
+                }
+                try { _uafItemCtrlEndTinyTransitionMethod?.Invoke(obj, null); } catch { }
+                try { _uafItemCtrlBlockVisualUpdatesMethod?.Invoke(obj, new object[] { false }); } catch { }
+                try { _uafCardCtrlEnableColliderMethod?.Invoke(obj, new object[] { true }); } catch { }
+                if (obj is CardController cc)
+                {
+                    try { cc.SetCardAction(CardController.CardActions.Idle); } catch { }
+                }
+                resetCount++;
+            }
+            if (resetCount > 0)
+            {
+                BazaarLauncherPlugin.Log?.LogInfo($"[BUG-N04][TinyTransitionReset] GameStateSync 前已安全复位 {resetCount} 个在途缩格过渡 ({source})");
+            }
+        }
+        catch (Exception diagEx) { DiagLog.SwallowOnce("CompatAuditPatch:ResetInFlightTinyTransitions", diagEx); }
+    }
+
+    private static bool IsBoardSpawnOrPendingRemovalBusyForLayer1Safe()
+    {
+        try
+        {
+            var bm = Singleton<BoardManager>.Instance;
+            if (IsUnityObjectAlive(bm))
+            {
+                if (_bmIsUpdatingBoardProp?.GetValue(bm) is bool upd && upd) return true;
+                if (_bmCardsBeingSpawnedField?.GetValue(bm) is bool sp && sp) return true;
+                if (_bmCardsBeingDealtField?.GetValue(bm) is bool dl && dl) return true;
+            }
+            var cardRemoval = GameInspector.GetDataCardRemoval();
+            if (cardRemoval != null)
+            {
+                _cardRemovalHasPendingMethod ??= cardRemoval.GetType().GetMethod(
+                    "HasCardsPendingRemoval", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_cardRemovalHasPendingMethod?.Invoke(cardRemoval, null) is bool hasRem && hasRem)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static void UpperAreaGameStateHandleMessagePostfix(Task __result)
@@ -1167,7 +1253,8 @@ internal static partial class CompatAuditPatch
                 bool hasInFlightWork = (_uafActiveSimTask != null && !_uafActiveSimTask.IsCompleted)
                     || (_uafActiveStateTask != null && !_uafActiveStateTask.IsCompleted)
                     || AppState.SimHandlersProcessing
-                    || IsPedestalAwaitingUpgradeAnimSafe();
+                    || IsPedestalAwaitingUpgradeAnimSafe()
+                    || IsBoardSpawnOrPendingRemovalBusyForLayer1Safe();
 
                 // 若正处于多包 NetMessageAggregate 展开期，哪怕首帧暂未挂起也至少让出一帧，确保同包后续帧走队列严密衔接
                 if (hasInFlightWork || _uafAggregateDepth > 0)
@@ -1190,15 +1277,16 @@ internal static partial class CompatAuditPatch
                         bool statePending = _uafActiveStateTask != null && !_uafActiveStateTask.IsCompleted;
                         bool handlerBusy = AppState.SimHandlersProcessing;
                         bool pedestalWaiting = IsPedestalAwaitingUpgradeAnimSafe();
+                        bool boardSpawnBusy = IsBoardSpawnOrPendingRemovalBusyForLayer1Safe();
 
-                        if (!simPending && !statePending && !handlerBusy && !pedestalWaiting)
+                        if (!simPending && !statePending && !handlerBusy && !pedestalWaiting && !boardSpawnBusy)
                             break;
 
                         if (Time.realtimeSinceStartup - startRealtime >= UafSingleMessageTimeoutSec)
                         {
                             BazaarLauncherPlugin.Log?.LogWarning(
                                 $"[UpperAreaRootFix][Layer1] 单帧消息串行等待超时 ({UafSingleMessageTimeoutSec:0.0}s)，强制放行下一帧 " +
-                                $"(simPending={simPending}, statePending={statePending}, handlerBusy={handlerBusy}, pedestal={pedestalWaiting}, remaining={_uafMsgQueue.Count})");
+                                $"(simPending={simPending}, statePending={statePending}, handlerBusy={handlerBusy}, pedestal={pedestalWaiting}, boardSpawnBusy={boardSpawnBusy}, remaining={_uafMsgQueue.Count})");
                             break;
                         }
 

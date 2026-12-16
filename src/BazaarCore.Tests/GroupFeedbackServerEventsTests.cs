@@ -436,15 +436,16 @@ public sealed class GroupFeedbackServerEventsTests
         var rules = new CustomRunRuleSet
         {
             SpecialModeId = ESpecialModeId.HextechAugments,
-            StartingOfficialEventIds = [OfficialStartingEventCatalog.MysteriousPortalId],
+            // 注：MysteriousPortal 已按官方起始天改为 Day 6 0 耗时保底，Day 1 开局串联海克斯采用原生 Day 1 且可退出的 WishingFountain 验证相同协议契约
+            StartingOfficialEventIds = [OfficialStartingEventCatalog.WishingFountainId],
         };
         var (run, engine) = CreateStartedRun(EHero.Vanessa, rules, seed: 20261230);
         run.SetBasePlayerAttribute(EPlayerAttributeType.Gold, 60);
 
-        // 1. 开局进入神秘传送门
+        // 1. 开局进入许愿池（Day 1 交互奇遇）
         Assert.Equal(ERunState.Encounter, run.State);
-        Assert.Equal(OfficialStartingEventCatalog.MysteriousPortalCardId, run.CurrentEncounterId, ignoreCase: true);
-        Assert.Equal(OfficialStartingEventCatalog.MysteriousPortalId, run.ActiveOpeningEventId);
+        Assert.Equal(OfficialStartingEventCatalog.WishingFountainCardId, run.CurrentEncounterId, ignoreCase: true);
+        Assert.Equal(OfficialStartingEventCatalog.WishingFountainId, run.ActiveOpeningEventId);
         Assert.NotEmpty(run.SelectionSet);
         Assert.False(string.IsNullOrEmpty(run.ActiveEncounterCardInstanceId));
 

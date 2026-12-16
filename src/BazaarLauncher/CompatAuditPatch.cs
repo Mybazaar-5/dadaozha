@@ -261,6 +261,7 @@ internal static partial class CompatAuditPatch
         ClearWave5StabilityRunCaches();
         ClearLevelUpStashGuardCaches();
         ClearEndlessSkillAndTransitionCaches();
+        ClearCardGemLayoutCaches();
         TryUnsubscribeSceneCleanupIfIdle();
     }
 
@@ -337,6 +338,7 @@ internal static partial class CompatAuditPatch
             ClearWave5StabilityRunCaches();
             ClearLevelUpStashGuardCaches();
             ClearEndlessSkillAndTransitionCaches();
+            ClearCardGemLayoutCaches();
             Interlocked.Exchange(ref _activeSkillAddCount, 0);
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch:L279", diagEx); }
@@ -373,6 +375,7 @@ internal static partial class CompatAuditPatch
         PatchLevelUpStashAndSequenceResilienceGuards(patcher);
         PatchUserFeedbackFixes(patcher);
         PatchWave5Stability(patcher);
+        PatchCardGemLayout(patcher);
         Interlocked.Exchange(ref _gameSimPatchedCount, Math.Max(0, patcher.SucceededCount - before));
     }
 

@@ -175,16 +175,21 @@ public sealed class OfficialEventsAndHextechTests
         var startOut = engine.StartRun();
         Assert.Null(startOut.Error);
 
-        // 1. 地下反抗军技能已自动装备，且首日立即收到反抗军快递包裹（419fe627 或 19f99c8c）
+        // 1. 地下反抗军技能已自动装备，且首日立即收到当前英雄（Vanessa）可交付的反抗军商人包裹（不再误发 Stelle 专属 Aero's Package）
         Assert.Contains(run.Cards.Values, c =>
             c.Owner == ECombatantId.Player
             && c.Type == ECardType.Skill
             && string.Equals(RunState.ResolveCoreTemplateId(c), OfficialStartingEventCatalog.UndergroundResistanceSkillCardId, StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(run.Cards.Values, c =>
-            c.Owner == ECombatantId.Player
-            && c.Type == ECardType.Item
-            && (c.TemplateId == Guid.Parse("419fe627-2d31-422c-848a-b944cf51e73a")
-                || c.TemplateId == Guid.Parse("19f99c8c-0984-4024-a350-43665eff2380")));
+        var pkgEntry = run.Cards.Values.FirstOrDefault(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Item);
+        Assert.NotNull(pkgEntry);
+        var pkgTpl = Repo.Value.GetCard(RunState.ResolveCoreTemplateId(pkgEntry!));
+        Assert.NotNull(pkgTpl);
+        Assert.Contains("Package", pkgTpl!.HiddenTags, StringComparer.OrdinalIgnoreCase);
+        Assert.True(
+            pkgTpl.Heroes == null || pkgTpl.Heroes.Count == 0
+            || pkgTpl.Heroes.Any(h => string.Equals(h, "Common", StringComparison.OrdinalIgnoreCase))
+            || pkgTpl.Heroes.Any(h => string.Equals(h, EHero.Vanessa.ToString(), StringComparison.OrdinalIgnoreCase)),
+            $"Vanessa 获得的包裹 {pkgTpl.InternalName} 必须为当前英雄或通用可交付包裹");
 
         // 2. 第一个交互式官方活动：搭档传送门（Day 1 Hour 1，0 小时消耗）
         Assert.Equal(1u, run.Day);
@@ -688,9 +693,30 @@ public sealed class OfficialEventsAndHextechTests
                 Assert.Equal(1u, run.Hour);
                 Assert.Equal(ERunState.Choice, run.State);
             }
+            else if (ev.TriggerDay > 1)
+            {
+                // 中后期官方奇遇（旅行社 D2 / 盛大开业 D3 / 街头庆典 D5 / 神秘教派·传送门·漫展 D6 / 神秘盲盒 D8）：
+                // Day 1 不再强塞，正常进入 Day 1 Hour 1 Choice；待跨入第 ev.TriggerDay 天开日 Hour 1 时 0 耗时保底弹出且货架非空！
+                Assert.Equal(1u, run.Day);
+                Assert.Equal(1u, run.Hour);
+                Assert.Equal(ERunState.Choice, run.State);
+                Assert.Null(run.ActiveOpeningEventId);
+
+                run.Day = (uint)(ev.TriggerDay - 1);
+                run.Hour = (uint)Mode.Value.HoursInADay;
+                var advMethod = typeof(RunEngine).GetMethod("AdvanceHourOrDayCore", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.NotNull(advMethod);
+                advMethod!.Invoke(engine, [new List<IGameSimEvent>(), true, null]);
+
+                Assert.Equal((uint)ev.TriggerDay, run.Day);
+                Assert.Equal(1u, run.Hour);
+                Assert.Equal(ERunState.Encounter, run.State);
+                Assert.Equal(ev.Id, run.ActiveOpeningEventId);
+                Assert.True(run.SelectionSet.Count > 0, $"保底官方活动 {ev.Id} ({ev.NameZh}) 在第 {ev.TriggerDay} 天触发时货架不可为空");
+            }
             else
             {
-                // 其余 11 项交互型官方活动：开局必切入 0 耗时 Encounter 且 SelectionSet 非空
+                // Day 1 交互型官方活动：开局必切入 0 耗时 Encounter 且 SelectionSet 非空
                 Assert.Equal(1u, run.Day);
                 Assert.Equal(1u, run.Hour);
                 Assert.Equal(ERunState.Encounter, run.State);

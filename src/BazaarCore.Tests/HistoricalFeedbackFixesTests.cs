@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using BazaarCore.Combat;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
@@ -1626,5 +1627,458 @@ public sealed class HistoricalFeedbackFixesTests
 
         Assert.True(violations.Count == 0,
             $"全库 4,622 飞行切换与 'this and adjacent' 门禁发现 {violations.Count} 处违规：{string.Join(" | ", violations.Take(10))}");
+    }
+
+    // ── 9. BUG-N05：烧钱炉（Money Furnace）13.0 三任务重做版 + 全库非任务历史态零任务串味门禁 ──
+
+    [Fact]
+    public void MoneyFurnace13_0_ThreeQuests_AndFullDbHistoricalQuestHygiene()
+    {
+        var repo = Repo.Value;
+        var cat = Catalog.Value;
+        Assert.True(cat.IsLoaded);
+
+        const string moneyFurnaceId = "7153afb9-c4c6-4449-8d70-d1b88fc86c1a";
+        const string spareChangeId = "f212afe2-08d1-40e3-978b-762d345bc7e5";
+        const string valpakId = "e3b894b0-a078-4b1d-8793-ac6459a8361a";
+        const string econSeminarId = "9d0370fc-f091-4483-9e18-bde61a02212f";
+        const string briefcaseId = "0c99ece6-4aa5-40ac-a663-dc81df03a694";
+
+        Assert.True(cat.TryGetCardDetail(moneyFurnaceId, out var mfDetail) && mfDetail != null);
+
+        // 9.1 烧钱炉早于 13.0 的三个非任务历史态（v16_3.0.0 / v25_4.0.0h2 / v39_8.0）：
+        //     图鉴 Tiers 与补丁文案均严禁被 14.0+/20.3 任务文案串味，且 Patch.ClearQuests=true 同步剥离 Quests 与 HiddenTags["Quest"]
+        foreach (string sk in new[] { "v16_3.0.0", "v25_4.0.0h2", "v39_8.0" })
+        {
+            var rev = mfDetail!.Revisions.FirstOrDefault(r => string.Equals(r.StateKey, sk, StringComparison.OrdinalIgnoreCase));
+            Assert.NotNull(rev);
+            foreach (var ts in rev!.Tiers.Values)
+            {
+                var allRevTips = ts.ActiveTooltipsZh.Concat(ts.PassiveTooltipsZh)
+                    .Concat(ts.ActiveTooltipsEn).Concat(ts.PassiveTooltipsEn);
+                Assert.DoesNotContain(allRevTips, t =>
+                    t.Contains("【任务】", StringComparison.Ordinal)
+                    || t.Contains("Quest:", StringComparison.OrdinalIgnoreCase)
+                    || t.Contains("大巴扎嘉年华", StringComparison.Ordinal)
+                    || t.Contains("5位商人", StringComparison.Ordinal)
+                    || t.Contains("BazaarCON", StringComparison.OrdinalIgnoreCase)
+                    || t.Contains("5 Merchants", StringComparison.OrdinalIgnoreCase));
+            }
+
+            Assert.True(cat.TryBuildPatch(moneyFurnaceId, sk, out var patch) && patch != null);
+            Assert.True(patch!.ClearQuests, $"烧钱炉 {sk} 为非任务早期版，必须显式 ClearQuests=true");
+            Assert.Null(patch.QuestsOverride);
+
+            var tpl = LoadHistoricalTemplate(repo, cat, moneyFurnaceId, sk);
+            Assert.Null(tpl.Quests);
+            Assert.DoesNotContain("Quest", tpl.HiddenTags, StringComparer.OrdinalIgnoreCase);
+
+            // 隔离加载进 ModRegistry 后 VisualBinding.ClearQuests 必须透传为 true
+            var pkg = cat.BuildVirtualModPackage(new Dictionary<string, string> { [moneyFurnaceId] = sk }, repo);
+            Assert.NotNull(pkg);
+            var isoReg = ModRegistry.CreateIsolated(repo);
+            var rep = isoReg.LoadPackages(new[] { pkg! }, $"<mf-{sk}>");
+            Assert.False(rep.HasErrors, $"烧钱炉 {sk} 虚拟包加载报错: {string.Join("; ", rep.Issues.Select(i => i.Message))}");
+            Assert.True(isoReg.VisualBindingsByCustomId.TryGetValue(moneyFurnaceId, out var vb) && vb != null && vb.ClearQuests);
+        }
+
+        // v25_4.0.0h2 与 v39_8.0 的「造成灼烧，等量于此物品价值」光环必须真实工作（BurnApplyAmount == SellPrice）
+        foreach (string sk in new[] { "v25_4.0.0h2", "v39_8.0" })
+        {
+            var oldMfTpl = LoadHistoricalTemplate(repo, cat, moneyFurnaceId, sk);
+            var pOld = new PlayerState($"triage_mf_{sk}", "P1", HeroNames.Pygmalien, 1000, unlockedHandSlots: 10);
+            var oldMf = new CardInstance(oldMfTpl, CardTier.Silver, null, $"mf_{sk}");
+            Assert.True(pOld.Hand.TryPlaceOrShift(oldMf, 0));
+            AuraEngine.RecalculateAuras(pOld, null, RuleScope.OutOfCombat, 4, 1, repo);
+            Assert.True(oldMf.GetAttribute("BurnApplyAmount") >= oldMf.GetAttribute("SellPrice") && oldMf.GetAttribute("BurnApplyAmount") > 0,
+                $"烧钱炉 {sk} 灼烧光环应同步自身价值，实际 Burn={oldMf.GetAttribute("BurnApplyAmount")}, SellPrice={oldMf.GetAttribute("SellPrice")}");
+        }
+
+        // 9.2 烧钱炉 13.0 三任务重做态（v66_13.0）：
+        //     - 图鉴 Tiers 精确展示 13.0 三条任务（达到 300+ 价值 -> -3s 冷却、瓦尔帕克、经济研讨会），绝无 20.3 大巴扎嘉年华/5 商人串味
+        //     - Patch.QuestsOverride 包含完整 3 条可执行 QuestDefinition，满足 300+ 价值后局外与战斗 CooldownMax 均真实由 7000ms 降至 4000ms
+        var mf13Rev = mfDetail!.Revisions.FirstOrDefault(r => string.Equals(r.StateKey, "v66_13.0", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(mf13Rev);
+        Assert.Equal("Bronze", mf13Rev!.StartingTier);
+        var mf13BronzeTipsZh = mf13Rev.Tiers["Bronze"].ActiveTooltipsZh.Concat(mf13Rev.Tiers["Bronze"].PassiveTooltipsZh).ToList();
+        var mf13BronzeTipsEn = mf13Rev.Tiers["Bronze"].ActiveTooltipsEn.Concat(mf13Rev.Tiers["Bronze"].PassiveTooltipsEn).ToList();
+        Assert.Contains(mf13BronzeTipsZh, t => t.Contains("300", StringComparison.Ordinal) && t.Contains("冷却", StringComparison.Ordinal));
+        Assert.Contains(mf13BronzeTipsZh, t => t.Contains("瓦尔帕克", StringComparison.Ordinal));
+        Assert.Contains(mf13BronzeTipsZh, t => t.Contains("经济研讨会", StringComparison.Ordinal));
+        Assert.DoesNotContain(mf13BronzeTipsZh, t => t.Contains("大巴扎嘉年华", StringComparison.Ordinal) || t.Contains("5位商人", StringComparison.Ordinal));
+        Assert.Contains(mf13BronzeTipsEn, t => t.Contains("300+", StringComparison.Ordinal) && t.Contains("Cooldown", StringComparison.OrdinalIgnoreCase));
+
+        Assert.True(cat.TryBuildPatch(moneyFurnaceId, "v66_13.0", out var mf13Patch) && mf13Patch != null);
+        Assert.False(mf13Patch!.ClearQuests);
+        Assert.NotNull(mf13Patch.QuestsOverride);
+        Assert.Equal(3, mf13Patch.QuestsOverride!.Count);
+
+        var mf13Pkg = cat.BuildVirtualModPackage(new Dictionary<string, string> { [moneyFurnaceId] = "v66_13.0" }, repo);
+        Assert.NotNull(mf13Pkg);
+        var mf13Reg = ModRegistry.CreateIsolated(repo);
+        var mf13Report = mf13Reg.LoadPackages(new[] { mf13Pkg! }, "<mf-13.0>");
+        Assert.False(mf13Report.HasErrors, $"烧钱炉 13.0 虚拟包加载报错: {string.Join("; ", mf13Report.Issues.Select(i => $"{i.Code}:{i.Message}"))}");
+
+        var mf13Repo = mf13Reg.ActiveRepository;
+        var mf13Tpl = mf13Repo.GetCard(moneyFurnaceId);
+        Assert.NotNull(mf13Tpl);
+        Assert.NotNull(mf13Tpl!.Quests);
+        Assert.Equal(3, mf13Tpl.Quests!.Count);
+        Assert.Contains("Quest", mf13Tpl.HiddenTags, StringComparer.OrdinalIgnoreCase);
+
+        // 真实局外执行：初始 7000ms，出售零钱加价值；当价值跨越 300 时任务自动完成，CooldownMax 实时缩短 3000ms -> 4000ms
+        var p13 = new PlayerState("triage_mf13", "P1", HeroNames.Pygmalien, 2000, unlockedHandSlots: 10) { Gold = 10 };
+        var mf13 = new CardInstance(mf13Tpl, CardTier.Bronze, null, "mf13_inst");
+        Assert.True(p13.Hand.TryPlaceOrShift(mf13, 0));
+        AuraEngine.RecalculateAuras(p13, null, RuleScope.OutOfCombat, 5, 1, mf13Repo);
+        Assert.Equal(7000.0, mf13.GetAttribute("CooldownMax"));
+        Assert.Equal(2.0, mf13.GetAttribute("Custom_0"));
+
+        // 中文 TooltipFormatter 渲染 0 '?' 且展示三条 13.0 中文任务
+        var mf13FormattedTips = TooltipFormatter.FormatTooltips(mf13, localization: mf13Reg.ActiveLocalization);
+        Assert.NotEmpty(mf13FormattedTips);
+        foreach (var line in mf13FormattedTips)
+            Assert.DoesNotContain('?', line);
+        Assert.Contains(mf13FormattedTips, t => t.Contains("300", StringComparison.Ordinal) && t.Contains("冷却", StringComparison.Ordinal));
+        Assert.Contains(mf13FormattedTips, t => t.Contains("瓦尔帕克", StringComparison.Ordinal));
+        Assert.Contains(mf13FormattedTips, t => t.Contains("经济研讨会", StringComparison.Ordinal));
+
+        // 零钱在场时价值被光环置 0；售出零钱使烧钱炉 +2 价值（未达 300 时不减 CD）
+        var scTpl = mf13Repo.GetCard(spareChangeId)!;
+        var sc1 = new CardInstance(scTpl, CardTier.Bronze, null, "sc_1");
+        Assert.True(p13.Hand.TryPlaceOrShift(sc1, 2));
+        AuraEngine.RecalculateAuras(p13, null, RuleScope.OutOfCombat, 5, 1, mf13Repo);
+        Assert.Equal(0.0, sc1.GetAttribute("SellPrice"));
+        double valBeforeSell = mf13.GetAttribute("SellPrice");
+        OutOfCombatController.OnCardSoldOrConsumed(p13, sc1, mf13Repo, new Random(2026));
+        Assert.Equal(valBeforeSell + 2.0, mf13.GetAttribute("SellPrice"));
+        Assert.Equal(7000.0, mf13.GetAttribute("CooldownMax"));
+
+        // 模拟价值推进到 298 后再售 1 张零钱跨越 300 阈值 -> 300+ 价值任务立即完成，FlatCooldownReduction = 3000 -> CooldownMax = 4000ms
+        mf13.ModifyAttribute("SellPrice", "Add", 298.0 - mf13.GetAttribute("SellPrice"), DurationTarget.Permanent);
+        var sc2 = new CardInstance(scTpl, CardTier.Bronze, null, "sc_2");
+        Assert.True(p13.Hand.TryPlaceOrShift(sc2, 2));
+        OutOfCombatController.OnCardSoldOrConsumed(p13, sc2, mf13Repo, new Random(2027));
+        Assert.True(mf13.GetAttribute("SellPrice") >= 300.0);
+        Assert.True(mf13.IsQuestCompleted("Quest_1"), "烧钱炉 13.0 价值达到 300+ 后 Quest_1 必须立即完成");
+        Assert.Equal(3000.0, mf13.GetAttribute("FlatCooldownReduction"));
+        Assert.Equal(4000.0, mf13.GetAttribute("CooldownMax"));
+
+        // 访问瓦尔帕克 + 参加经济研讨会两条任务同样真实推进并叠加出售零钱 +2 金币奖励
+        var valpakCard = new CardInstance(mf13Repo.GetCard(valpakId)!, CardTier.Bronze, null, "enc_valpak");
+        var seminarCard = new CardInstance(mf13Repo.GetCard(econSeminarId)!, CardTier.Bronze, null, "enc_seminar");
+        OutOfCombatController.OnEncounterSelected(p13, valpakCard, mf13Repo, new Random(2028));
+        OutOfCombatController.OnEncounterSelected(p13, seminarCard, mf13Repo, new Random(2029));
+        Assert.True(mf13.IsQuestCompleted("Quest_4"), "访问瓦尔帕克后 Quest_4 应完成");
+        Assert.True(mf13.IsQuestCompleted("Quest_3"), "参加经济研讨会后 Quest_3 应完成");
+
+        double goldBefore = p13.Gold;
+        var sc3 = new CardInstance(scTpl, CardTier.Bronze, null, "sc_3");
+        Assert.True(p13.Hand.TryPlaceOrShift(sc3, 2));
+        OutOfCombatController.OnCardSoldOrConsumed(p13, sc3, mf13Repo, new Random(2030));
+        Assert.Equal(goldBefore + 2.0, p13.Gold);
+
+        // 真战斗验证：已完成 300+ 价值任务的烧钱炉 13.0 在 CombatSimulator 中首轮精确于 ~4.0s 触发（而非 7.0s）
+        var dummyOpp = new PlayerState("triage_mf13_opp", "Opp", HeroNames.Vanessa, 5000, unlockedHandSlots: 10);
+        var simResult = CombatSimulator.Simulate(mf13Repo, p13, dummyOpp, seed: 20261216, combatType: "PVP", recordTimeline: false, recordEvents: true);
+        var firstFire = simResult.Events.FirstOrDefault(e => e.Type == CombatEventType.CardFired && e.SourceCardInstanceId == "mf13_inst");
+        Assert.NotNull(firstFire);
+        Assert.InRange(firstFire!.TimeMs, 3900, 4100);
+
+        // 9.3 烧钱炉 current (20.1) 与原生 GameData.db 一致（经济研讨会 + 瓦尔帕克，无 20.3 5 商人串味）
+        var mfCurRev = mfDetail.Revisions.FirstOrDefault(r => r.IsCurrent);
+        Assert.NotNull(mfCurRev);
+        var mfCurEn = mfCurRev!.Tiers["Bronze"].PassiveTooltipsEn;
+        Assert.Contains(mfCurEn, t => t.Contains("Economic Seminar", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(mfCurEn, t => t.Contains("Valpak", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(mfCurEn, t => t.Contains("5 Merchants", StringComparison.OrdinalIgnoreCase));
+
+        // 9.4 公文包（Briefcase）13.0 五任务重做态校验（对照官方 Patch Notes 实锤）
+        Assert.True(cat.TryBuildPatch(briefcaseId, "v66_13.0", out var bc13Patch) && bc13Patch != null);
+        Assert.NotNull(bc13Patch!.QuestsOverride);
+        Assert.Equal(5, bc13Patch.QuestsOverride!.Count);
+
+        // 9.5 全库横扫：全部 10 张早期无任务被源库 20.3 任务污染的卡牌全部零串味，且所有含任务卡的 ClearQuests/current 均无泄漏
+        var knownNonQuestStates = new (string Guid, string[] StateKeys, bool ExpectClearQuests)[]
+        {
+            (moneyFurnaceId, ["v16_3.0.0", "v25_4.0.0h2", "v39_8.0"], true),
+            ("6965d291-610d-46b7-a10d-83578b0e1981", ["v5_1.0.0"], true),                              // Dog
+            ("6ada601b-88a5-4eaf-8813-805bd51c7f9b", ["v5_1.0.0"], true),                              // Regal Blade
+            ("aff2d8f4-528a-4229-8175-8901fcadcb70", ["v5_1.0.0", "v10_1.0.1"], true),                 // Silk Scarf
+            ("a167bf66-e29e-43d2-b30e-a480600c992d", ["v5_1.0.0"], true),                              // Scrap Metal
+            ("08d9f6b5-c5ab-4e5b-8c1e-9a5edebb8618", ["v5_1.0.0", "v59_12.0"], true),                  // Pinata
+            ("15a2cf7d-4e08-4358-8bd1-730919719023", ["v5_1.0.0"], true),                              // Safe
+            ("03842226-6605-466f-9ea3-a8a2dbea67e1", ["v30_5.0.0", "v72_14.0"], true),                 // Atlas
+            ("3c7807ef-0993-4b33-8a34-441f7cde0666", ["v72_14.0", "v77_15.0", "v81_15.2"], true),      // Recycling Truck
+            ("dab80323-ad8e-4874-a333-0c4e50a55b2a", ["v5_1.0.0", "v12_2.0.0", "v35_7.0", "v66_13.0", "v77_15.0", "current"], false) // Sword Cane (20.1 无任务)
+        };
+        var hygieneViolations = new List<string>();
+        foreach (var (gid, states, expectClear) in knownNonQuestStates)
+        {
+            if (!cat.TryGetCardDetail(gid, out var det) || det == null)
+            {
+                hygieneViolations.Add($"MISSING_DETAIL:{gid}");
+                continue;
+            }
+            foreach (string sk in states)
+            {
+                var rev = det.Revisions.FirstOrDefault(r => string.Equals(r.StateKey, sk, StringComparison.OrdinalIgnoreCase));
+                if (rev == null)
+                {
+                    hygieneViolations.Add($"MISSING_REV:{det.TitleZh}({gid})@{sk}");
+                    continue;
+                }
+                foreach (var ts in rev.Tiers.Values)
+                {
+                    var tips = ts.ActiveTooltipsZh.Concat(ts.PassiveTooltipsZh)
+                        .Concat(ts.ActiveTooltipsEn).Concat(ts.PassiveTooltipsEn);
+                    if (tips.Any(t => t.Contains("【任务】", StringComparison.Ordinal) || t.Contains("Quest:", StringComparison.OrdinalIgnoreCase)))
+                        hygieneViolations.Add($"TIER_QUEST_LEAK:{det.TitleZh}@{sk}");
+                }
+                if (!rev.IsCurrent)
+                {
+                    if (!cat.TryBuildPatch(gid, sk, out var p) || p == null)
+                    {
+                        hygieneViolations.Add($"MISSING_PATCH:{det.TitleZh}@{sk}");
+                        continue;
+                    }
+                    if (expectClear && !p.ClearQuests)
+                        hygieneViolations.Add($"MISSING_CLEAR_QUESTS:{det.TitleZh}@{sk}");
+                    var ptips = (p.ActiveTooltipsZh ?? Enumerable.Empty<string>())
+                        .Concat(p.PassiveTooltipsZh ?? Enumerable.Empty<string>())
+                        .Concat(p.ActiveTooltipsEn ?? Enumerable.Empty<string>())
+                        .Concat(p.PassiveTooltipsEn ?? Enumerable.Empty<string>());
+                    if (ptips.Any(t => t.Contains("【任务】", StringComparison.Ordinal) || t.Contains("Quest:", StringComparison.OrdinalIgnoreCase)))
+                        hygieneViolations.Add($"PATCH_QUEST_LEAK:{det.TitleZh}@{sk}");
+                }
+            }
+        }
+
+        // 全库 1,909 卡通用任务一致性门禁：
+        // 1) 凡 GameData.db current 无 Quests 的卡，其 current 态严禁残留【任务】/Quest: 文案；
+        // 2) 凡 Patch.ClearQuests=true 的历史态，其 Tiers 与 Patch 文案均严禁残留【任务】/Quest: 文案；
+        // 3) 凡 Patch.QuestsOverride != null 的历史态，其 ApplyToTemplate 产出必须通过 0 '?' 渲染且 Patch 基础文案不重复叠加【任务】行。
+        foreach (var entry in cat.GetEntries())
+        {
+            var baseCard = repo.GetCard(entry.TemplateId);
+            if (baseCard == null || !cat.TryGetCardDetail(entry.TemplateId, out var det) || det == null)
+                continue;
+            bool gdHasQ = baseCard.Quests is { Count: > 0 };
+            foreach (var rev in det.Revisions)
+            {
+                if (rev.IsCurrent && !gdHasQ)
+                {
+                    foreach (var ts in rev.Tiers.Values)
+                    {
+                        var tips = ts.ActiveTooltipsZh.Concat(ts.PassiveTooltipsZh)
+                            .Concat(ts.ActiveTooltipsEn).Concat(ts.PassiveTooltipsEn);
+                        if (tips.Any(t => t.Contains("【任务】", StringComparison.Ordinal) || t.Contains("Quest:", StringComparison.OrdinalIgnoreCase)))
+                            hygieneViolations.Add($"CURRENT_NO_QUEST_LEAK:{entry.TitleZh}({entry.TemplateId})");
+                    }
+                }
+                else if (!rev.IsCurrent && cat.TryBuildPatch(entry.TemplateId, rev.StateKey, out var p) && p != null)
+                {
+                    if (p.ClearQuests)
+                    {
+                        foreach (var ts in rev.Tiers.Values)
+                        {
+                            var tips = ts.ActiveTooltipsZh.Concat(ts.PassiveTooltipsZh)
+                                .Concat(ts.ActiveTooltipsEn).Concat(ts.PassiveTooltipsEn);
+                            if (tips.Any(t => t.Contains("【任务】", StringComparison.Ordinal) || t.Contains("Quest:", StringComparison.OrdinalIgnoreCase)))
+                                hygieneViolations.Add($"CLEARED_TIER_LEAK:{entry.TitleZh}@{rev.StateKey}");
+                        }
+                    }
+                    if (p.QuestsOverride is { Count: > 0 })
+                    {
+                        var ptips = (p.ActiveTooltipsZh ?? Enumerable.Empty<string>())
+                            .Concat(p.PassiveTooltipsZh ?? Enumerable.Empty<string>())
+                            .Concat(p.ActiveTooltipsEn ?? Enumerable.Empty<string>())
+                            .Concat(p.PassiveTooltipsEn ?? Enumerable.Empty<string>());
+                        if (ptips.Any(t => t.Contains("【任务】", StringComparison.Ordinal) || t.Contains("Quest:", StringComparison.OrdinalIgnoreCase)))
+                            hygieneViolations.Add($"QOVERRIDE_DUP_TIP:{entry.TitleZh}@{rev.StateKey}");
+
+                        var tpl = p.ApplyToTemplate(baseCard, HistoricalCardCatalog.SyntheticModId);
+                        if (tpl.Quests == null || tpl.Quests.Count != p.QuestsOverride.Count)
+                            hygieneViolations.Add($"QOVERRIDE_APPLY_COUNT:{entry.TitleZh}@{rev.StateKey}");
+                        var startTier = TierHelper.ParseTier(tpl.StartingTier);
+                        var inst = new CardInstance(tpl, startTier, null, $"qov_{entry.TemplateId}_{rev.StateKey}");
+                        foreach (var line in TooltipFormatter.FormatTooltips(inst, localization: repo.Localization))
+                        {
+                            if (line.Contains('?'))
+                                hygieneViolations.Add($"QOVERRIDE_QMARK:{entry.TitleZh}@{rev.StateKey}:{line}");
+                        }
+                    }
+                }
+            }
+        }
+
+        Assert.True(hygieneViolations.Count == 0,
+            $"全库历史任务一致性门禁发现 {hygieneViolations.Count} 处违规，前 10 项: {string.Join(" | ", hygieneViolations.Take(10))}");
+    }
+
+    // ── 10. BUG-N09：符文阔剑（Runic Claymore）/ 冲撞气球（Ramming Balloon）/ 火箭发射器等纯公式历史态零幽灵底伤 + 跨卡百分比精准回填 + 全库废弃战斗属性清理门禁 ──
+
+    [Fact]
+    public void RunicClaymoreAndRammingBalloon_FormulaRevisions_NoGhostBaseDamage_AndFullDbHygiene()
+    {
+        var repo = Repo.Value;
+        var cat = Catalog.Value;
+        Assert.True(cat.IsLoaded);
+
+        const string runicClaymoreId = "94a184be-98f2-4a65-8334-e15deff2c082";
+        const string rammingBalloonId = "971373e2-a513-4c66-b4b3-c03c86de70ce";
+        const string rocketLauncherId = "2a1ae50b-6d0d-48a8-9f68-b804e8793030";
+
+        // 10.1 符文阔剑 v59_12.0（15% 最大生命值）：HealthMax = 100,000 时 Gold & Diamond 伤害均精确等于 15,000（而非 15,300 / 15,600）
+        foreach (string sk in new[] { "v59_12.0", "v63_12.0-mar9", "v72_14.0", "v77_15.0" })
+        {
+            var rcTpl = LoadHistoricalTemplate(repo, cat, runicClaymoreId, sk);
+            foreach (var tier in new[] { CardTier.Gold, CardTier.Diamond })
+            {
+                var p = new PlayerState($"triage_rc_{sk}_{tier}", "P1", HeroNames.Mak, 100_000, unlockedHandSlots: 10);
+                var card = new CardInstance(rcTpl, tier, null, $"rc_{sk}_{tier}");
+                Assert.True(p.Hand.TryPlaceOrShift(card, 0));
+                AuraEngine.RecalculateAuras(p, null, RuleScope.OutOfCombat, 10, 1, repo);
+                Assert.Equal(15_000.0, card.GetAttribute("DamageAmount"));
+            }
+        }
+
+        // 真实战斗验证：符文阔剑 v59_12.0（Diamond, HealthMax = 100,000, CritChance = 0）首击精确造成 15,000 伤害
+        {
+            var rc12Tpl = LoadHistoricalTemplate(repo, cat, runicClaymoreId, "v59_12.0");
+            var pSelf = new PlayerState("triage_rc12_sim", "P1", HeroNames.Mak, 100_000, unlockedHandSlots: 10);
+            var rcCard = new CardInstance(rc12Tpl, CardTier.Diamond, null, "rc12_sim_inst");
+            Assert.True(pSelf.Hand.TryPlaceOrShift(rcCard, 0));
+            var pOpp = new PlayerState("triage_rc12_opp", "Opp", HeroNames.Pygmalien, 50_000, unlockedHandSlots: 10);
+            var sim = CombatSimulator.Simulate(repo, pSelf, pOpp, seed: 20261216, combatType: "PVP", recordTimeline: false, recordEvents: true);
+            var firstHit = sim.Events.FirstOrDefault(e => e.Type == CombatEventType.DamageApplied && e.SourceCardInstanceId == "rc12_sim_inst");
+            Assert.NotNull(firstHit);
+            Assert.Equal(15_000.0, firstHit!.Value);
+        }
+
+        // 10.2 符文阔剑 v88_16.2（10% 最大生命值）：系数精准为 0.10 且无 300/600 幽灵底伤 -> HealthMax = 100,000 时精确等于 10,000
+        {
+            var rc162Tpl = LoadHistoricalTemplate(repo, cat, runicClaymoreId, "v88_16.2");
+            var p = new PlayerState("triage_rc162", "P1", HeroNames.Mak, 100_000, unlockedHandSlots: 10);
+            var card = new CardInstance(rc162Tpl, CardTier.Diamond, null, "rc_162_inst");
+            Assert.True(p.Hand.TryPlaceOrShift(card, 0));
+            AuraEngine.RecalculateAuras(p, null, RuleScope.OutOfCombat, 10, 1, repo);
+            Assert.Equal(10_000.0, card.GetAttribute("DamageAmount"));
+        }
+
+        // 10.3 反向守卫：符文阔剑 v111_20.2（Deal 300/600 Damage + 5x Crit Chance）必须保留固定底伤 300 / 600，不被误清
+        {
+            var rc202Tpl = LoadHistoricalTemplate(repo, cat, runicClaymoreId, "v111_20.2");
+            var pGold = new PlayerState("triage_rc202_g", "P1", HeroNames.Mak, 1000, unlockedHandSlots: 10);
+            var cGold = new CardInstance(rc202Tpl, CardTier.Gold, null, "rc_202_g");
+            Assert.True(pGold.Hand.TryPlaceOrShift(cGold, 0));
+            AuraEngine.RecalculateAuras(pGold, null, RuleScope.OutOfCombat, 10, 1, repo);
+            Assert.Equal(300.0, cGold.GetAttribute("DamageAmount"));
+
+            var pDia = new PlayerState("triage_rc202_d", "P1", HeroNames.Mak, 1000, unlockedHandSlots: 10);
+            var cDia = new CardInstance(rc202Tpl, CardTier.Diamond, null, "rc_202_d");
+            Assert.True(pDia.Hand.TryPlaceOrShift(cDia, 0));
+            AuraEngine.RecalculateAuras(pDia, null, RuleScope.OutOfCombat, 10, 1, repo);
+            Assert.Equal(600.0, cDia.GetAttribute("DamageAmount"));
+        }
+
+        // 10.4 冲撞气球（Ramming Balloon）v30_5.0.0 / v35_7.0 / v45_9.0（Deal Damage equal to your Shield）：无 +50 幽灵底伤
+        foreach (string sk in new[] { "v30_5.0.0", "v35_7.0", "v45_9.0" })
+        {
+            var rbTpl = LoadHistoricalTemplate(repo, cat, rammingBalloonId, sk);
+            var p = new PlayerState($"triage_rb_{sk}", "P1", HeroNames.Stelle, 2000, unlockedHandSlots: 10) { Shield = 400 };
+            var card = new CardInstance(rbTpl, CardTier.Silver, null, $"rb_{sk}");
+            Assert.True(p.Hand.TryPlaceOrShift(card, 0));
+            AuraEngine.RecalculateAuras(p, null, RuleScope.InCombat, 5, 1, repo);
+            Assert.Equal(400.0, card.GetAttribute("DamageAmount"));
+
+            p.Shield = 0;
+            AuraEngine.RecalculateAuras(p, null, RuleScope.InCombat, 5, 1, repo);
+            Assert.Equal(0.0, card.GetAttribute("DamageAmount"));
+        }
+
+        // 10.5 火箭发射器（Rocket Launcher）v114_20.3（Deal 8 Damage | Burn equal to 10% of this item's Damage）：无 +8 幽灵底灼烧
+        if (repo.GetCard(rocketLauncherId) != null && cat.TryBuildPatch(rocketLauncherId, "v114_20.3", out _))
+        {
+            var rlTpl = LoadHistoricalTemplate(repo, cat, rocketLauncherId, "v114_20.3");
+            var p = new PlayerState("triage_rl_203", "P1", HeroNames.Dooley, 2000, unlockedHandSlots: 10);
+            var card = new CardInstance(rlTpl, CardTier.Bronze, null, "rl_203");
+            Assert.True(p.Hand.TryPlaceOrShift(card, 0));
+            card.ModifyAttribute("DamageAmount", "Add", 92.0, DurationTarget.Permanent); // 8 + 92 = 100
+            AuraEngine.RecalculateAuras(p, null, RuleScope.OutOfCombat, 5, 1, repo);
+            Assert.Equal(10.0, card.GetAttribute("BurnApplyAmount"));
+        }
+
+        // 10.6 全库门禁：所有 L2 历史态若存在自光环动态写入某输出属性且未在 tierAttributeOverrides 声明固定底值，则原版正数底值必须被 removeAttributes 清除（零幽灵叠加）
+        var combatAttrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "DamageAmount", "ShieldApplyAmount", "BurnApplyAmount",
+            "PoisonApplyAmount", "HealAmount", "RegenApplyAmount",
+            "HasteAmount", "SlowAmount", "FreezeAmount", "ChargeAmount",
+        };
+        var ghostViolations = new List<string>();
+        foreach (var entry in cat.GetEntries())
+        {
+            var baseCard = repo.GetCard(entry.TemplateId);
+            if (baseCard == null || !cat.TryGetCardDetail(entry.TemplateId, out var det) || det == null)
+                continue;
+
+            var gdPosCombat = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (baseCard.Attributes != null)
+            {
+                foreach (var (ak, av) in baseCard.Attributes)
+                    if (combatAttrs.Contains(ak) && av > 0) gdPosCombat.Add(ak);
+            }
+            if (baseCard.Tiers != null)
+            {
+                foreach (var td in baseCard.Tiers.Values)
+                {
+                    if (td?.Attributes == null) continue;
+                    foreach (var (ak, av) in td.Attributes)
+                        if (combatAttrs.Contains(ak) && av > 0) gdPosCombat.Add(ak);
+                }
+            }
+            if (gdPosCombat.Count == 0)
+                continue;
+
+            foreach (var rev in det.Revisions)
+            {
+                if (rev.IsCurrent || !cat.TryBuildPatch(entry.TemplateId, rev.StateKey, out var patch) || patch == null)
+                    continue;
+                if (patch.AbilitiesOverride == null && patch.AurasOverride == null)
+                    continue;
+
+                var remSet = new HashSet<string>(patch.RemoveAttributes ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+                var patchSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (patch.TierAttributeOverrides != null)
+                {
+                    foreach (var td in patch.TierAttributeOverrides.Values)
+                    {
+                        if (td == null) continue;
+                        foreach (var (ak, av) in td)
+                            if (av > 0) patchSet.Add(ak);
+                    }
+                }
+
+                var effAuras = patch.AurasOverride ?? baseCard.Auras;
+                if (effAuras == null) continue;
+                foreach (var au in effAuras.Values)
+                {
+                    var act = au?.Action;
+                    if (act == null || !string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal))
+                        continue;
+                    if (!string.Equals(act.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal))
+                        continue;
+                    string? attr = act.AttributeType;
+                    if (string.IsNullOrEmpty(attr) || !gdPosCombat.Contains(attr))
+                        continue;
+                    if (!patchSet.Contains(attr) && !remSet.Contains(attr))
+                        ghostViolations.Add($"{entry.TitleEn}@{rev.StateKey}:{attr}");
+                }
+            }
+        }
+
+        Assert.True(ghostViolations.Count == 0,
+            $"全库纯公式自光环历史态发现 {ghostViolations.Count} 处幽灵固定底值残留: {string.Join(" | ", ghostViolations.Take(12))}");
     }
 }

@@ -78,6 +78,7 @@ public sealed class RankDto
     public string SeasonId { get; set; } = "2";
     public int Rank { get; set; } = 0;
     public int Division { get; set; } = 1;
+    public int RankPoints { get; set; } = 0;
     public int Rating { get; set; } = 0;
 }
 
@@ -151,6 +152,7 @@ public sealed class PostRunBootstrapResponseDto
     public WalletDto wallet { get; set; }
     public ChallengesDto challenges { get; set; } = new();
     public PlayerProfileDto profile { get; set; }
+    public PlayerRankDto playerRank { get; set; }
     public FeatureAccessDto featureAccess { get; set; }
     public AccountSummaryDto accountSummary { get; set; }
     public SeasonTrackDto seasonTrack { get; set; }

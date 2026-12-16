@@ -1085,6 +1085,38 @@ public sealed class ClientLifecycleDecisionMathTests
             executedCases++;
         }
 
-        Assert.True(executedCases >= 70, $"双端共享真值用例矩阵应至少执行 70 组核心用例，实际={executedCases}");
+        foreach (var c in suites.GetProperty("cross_run_lobby_safe_sweep").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var actual = ClientLifecycleDecisionMath.EvaluateCrossRunLobbySafeSweep(
+                inp.GetProperty("everEnteredRun").GetBoolean(),
+                inp.GetProperty("sweepDoneForLastRun").GetBoolean(),
+                inp.GetProperty("isInActiveRun").GetBoolean(),
+                inp.GetProperty("isGameSceneActiveOrLoaded").GetBoolean(),
+                inp.GetProperty("isMainMenuScene").GetBoolean(),
+                inp.GetProperty("isLoadingOrTransitioning").GetBoolean(),
+                inp.GetProperty("isStartRunOrSpectateAppState").GetBoolean(),
+                inp.GetProperty("hasActiveDataRun").GetBoolean(),
+                inp.GetProperty("isInEndOfRun").GetBoolean(),
+                inp.GetProperty("isCombatSimulating").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetString(), actual.ToString());
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("layer1_fifo_enqueue").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var actual = ClientLifecycleDecisionMath.EvaluateLayer1FifoEnqueue(
+                inp.GetProperty("isBypassState").GetBoolean(),
+                inp.GetProperty("isDispatchingFromQueue").GetBoolean(),
+                inp.GetProperty("isQueueNonEmpty").GetBoolean(),
+                inp.GetProperty("isHandlerOrTaskBusy").GetBoolean(),
+                inp.GetProperty("isBoardSpawnOrPendingRemovalBusy").GetBoolean(),
+                inp.GetProperty("isInsideAggregateAfterFirstFrame").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetString(), actual.ToString());
+            executedCases++;
+        }
+
+        Assert.True(executedCases >= 83, $"双端共享真值用例矩阵应至少执行 83 组核心用例，实际={executedCases}");
     }
 }
