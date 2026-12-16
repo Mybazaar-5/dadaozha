@@ -65,6 +65,12 @@
     return STANDARD_PRICES[card.size] ? card.size : 'Medium';
   }
 
+  function isPriceOnlyTierData(td) {
+    const attrs = td?.attributes;
+    if (!attrs || typeof attrs !== 'object') return true;
+    return Object.keys(attrs).every((k) => k === 'BuyPrice' || k === 'SellPrice');
+  }
+
   function applyStandardPricesToCard(card) {
     if (!card) return;
     const key = getStandardPriceKey(card);
@@ -72,8 +78,16 @@
     card.tiers = card.tiers || {};
     const abIds = Object.keys(card.abilities || {});
     const auIds = Object.keys(card.auras || {});
-    TIERS.forEach((t) => {
-      // 保留既有 4 阶必生成；Legendary 仅当原本存在或起始即为 Legendary 时自动写入，避免无谓膨胀
+    const startIdx = Math.max(0, TIERS.indexOf(card.startingTier || 'Bronze'));
+    TIERS.forEach((t, ti) => {
+      // 严禁向低于 startingTier 的品阶注入仅含买卖价的空阶（否则克隆白银/黄金/钻石起步卡如「被绑架的牛」时会在青铜阶缺失战斗属性并被 Gate 7 拦截）
+      if (ti < startIdx) {
+        if (card.tiers[t] && isPriceOnlyTierData(card.tiers[t])) {
+          delete card.tiers[t];
+        }
+        return;
+      }
+      // 保留起始品阶起至 Diamond 必生成；Legendary 仅当原本存在或起始即为 Legendary 时自动写入，避免无谓膨胀
       if (t === 'Legendary' && !card.tiers.Legendary && card.startingTier !== 'Legendary') return;
       if (!card.tiers[t]) card.tiers[t] = { attributes: {}, abilityIds: [...abIds], auraIds: [...auIds] };
       card.tiers[t].attributes = card.tiers[t].attributes || {};
@@ -2377,7 +2391,11 @@
       if ($('ceAutoPriceChk')?.checked) applyStandardPricesToCard(c);
       populateCustomCardForm(c);
     });
-    bindCe('ceStartingTier', (c, v) => { c.startingTier = v; });
+    bindCe('ceStartingTier', (c, v) => {
+      c.startingTier = v;
+      if ($('ceAutoPriceChk')?.checked) applyStandardPricesToCard(c);
+      populateCustomCardForm(c);
+    });
     $('ceSpawnEligibility')?.addEventListener('change', () => {
       const card = state.workspace?.cards[state.selectedCardIdx];
       if (!card) return;
@@ -2440,29 +2458,36 @@
       });
     });
 
-    // 1x/2x/4x/8x/12x 自动推算五阶数值（含 Legendary）
+    // 按起步品阶自动推算后续高阶数值（兼容青铜/白银/黄金/钻石起步卡，含 Legendary）
     $('btnAutoScaleTiers').addEventListener('click', () => {
       const card = state.workspace?.cards[state.selectedCardIdx];
-      if (!card || !card.tiers?.Bronze?.attributes) {
-        toast('请先填写青铜 Bronze 阶基础数值。', 'err');
+      const baseTier = (card?.startingTier && card?.tiers?.[card.startingTier]?.attributes && !isPriceOnlyTierData(card.tiers[card.startingTier]))
+        ? card.startingTier
+        : TIERS.find((t) => card?.tiers?.[t]?.attributes && !isPriceOnlyTierData(card.tiers[t]));
+      if (!card || !baseTier || !card.tiers?.[baseTier]?.attributes) {
+        toast('请先在起步品阶填写至少一项战斗数值。', 'err');
         return;
       }
-      const b = card.tiers.Bronze.attributes;
-      const mults = { Silver: 2, Gold: 4, Diamond: 8, Legendary: 12 };
+      const b = card.tiers[baseTier].attributes;
+      const baseIdx = TIERS.indexOf(baseTier);
+      const scaleFactors = [1, 2, 4, 8, 12];
+      const baseFactor = scaleFactors[Math.max(0, baseIdx)] || 1;
       const keepAutoPrice = $('ceAutoPriceChk')?.checked;
-      Object.entries(mults).forEach(([t, mult]) => {
+      TIERS.forEach((t, ti) => {
+        if (ti <= baseIdx) return;
+        const mult = scaleFactors[ti] / baseFactor;
         card.tiers[t] = card.tiers[t] || { attributes: {}, abilityIds: Object.keys(card.abilities || {}), auraIds: Object.keys(card.auras || {}) };
         Object.entries(b).forEach(([k, v]) => {
           if (keepAutoPrice && (k === 'BuyPrice' || k === 'SellPrice')) return;
-          if (k === 'CooldownMax') card.tiers[t].attributes[k] = Math.max(1000, v - (mult >= 12 ? 1000 : mult >= 4 ? 500 : 0));
-          else if (k === 'HasteAmount' || k === 'ChargeAmount') card.tiers[t].attributes[k] = v + (mult === 2 ? 200 : mult === 4 ? 500 : mult === 8 ? 1000 : 1500);
+          if (k === 'CooldownMax') card.tiers[t].attributes[k] = Math.max(1000, v - (ti >= 4 ? 1000 : ti - baseIdx >= 2 ? 500 : 0));
+          else if (k === 'HasteAmount' || k === 'ChargeAmount') card.tiers[t].attributes[k] = v + (ti - baseIdx) * 500;
           else card.tiers[t].attributes[k] = Math.round(v * mult);
         });
       });
       if (keepAutoPrice) applyStandardPricesToCard(card);
       markDirty(true);
       populateCustomCardForm(card);
-      toast('已按标准 1x/2x/4x/8x/12x 阶梯自动推算五阶数值！');
+      toast(`已基于 ${baseTier} 阶自动推算高阶数值！`);
     });
 
     // 添加中文效果积木预设
@@ -2739,6 +2764,11 @@
         if (!node || typeof node !== 'object') return;
         if (Array.isArray(node)) { node.forEach((x) => fixRuleTree(x, inAura)); return; }
         const t = node.$type;
+        if (t === 'TActionCardEnchant' && !node.enchantment && node.enchantmentType) {
+          node.enchantment = node.enchantmentType;
+          delete node.enchantmentType;
+          fixed++;
+        }
         if ((t === 'TPlayerConditionalAttribute' || t === 'TCardConditionalAttribute') && !node.attribute && node.attributeType) {
           node.attribute = node.attributeType;
           delete node.attributeType;
@@ -2766,6 +2796,13 @@
           if (au?.action) fixRuleTree(au.action, true);
         });
         if (c.tiers) {
+          const startIdx = Math.max(0, TIERS.indexOf(c.startingTier || 'Bronze'));
+          TIERS.forEach((t, ti) => {
+            if (ti < startIdx && c.tiers[t] && isPriceOnlyTierData(c.tiers[t])) {
+              delete c.tiers[t];
+              fixed++;
+            }
+          });
           const abIds = Object.keys(c.abilities || {});
           const auIds = Object.keys(c.auras || {});
           Object.values(c.tiers).forEach((td) => {

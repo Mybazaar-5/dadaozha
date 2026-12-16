@@ -1569,14 +1569,17 @@ public sealed class CardPool
     }
 
     /// <summary>
-    /// v17.3 门票新规（一票进一次）：全部 3 张官方探险门票（坠毁点 / 神庙 / 微缩世界）携带后进入下一天即可触发对应入口，
-    /// 进房立即核销 1 张门票，再次打到新票次日可再进，因此任意天数/小时下门票均不再过期。
+    /// 探险门票有效期策略：前 10 天（Day 1~10）由 <see cref="BazaarServer.Game.EncounterStepEngine.BuildDayStartExpeditionPlan"/>
+    /// 严格按原版固定探索日（Day 6 坠毁点 / Day 9 丛林神庙 / Day 10 微缩世界）Hour 1 开启；
+    /// 10 天后（Day 11+，含常规加时与无尽模式）启用「持票次日 Hour 1 生效（一票进一次）」，
+    /// 因此全部 3 张门票跨全天与无尽模式均保持有效（永不过期），既避免卖票商人/抢票事件刷空货架，
+    /// 也确保 10 天前获取或未消耗的门票在 Day 11+ 仍可次日生效。
     /// </summary>
     public static bool IsExpeditionTicketExpired(string? ticketTemplateId, int day, int hour)
         => false;
 
     /// <summary>
-    /// v17.3 门票新规：全部探险门票跨全天与无尽模式均保持有效（永不过期），旅行代理商在任意天数均可正常出票。
+    /// 探险门票跨全天与无尽模式均保持有效（前 10 天按固定日生效、10 天后次日生效），旅行代理商在窗口内始终可正常出票。
     /// </summary>
     public static bool HasAnyUnexpiredExpeditionTicket(int day, int hour)
         => true;

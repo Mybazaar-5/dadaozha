@@ -55,6 +55,7 @@ public sealed class UpdateSyncService : IDisposable
 {
     public const long MaxClientBinaryBytes = 64L * 1024 * 1024;
     public const long MaxModAssetBytes = 16L * 1024 * 1024;
+    private const string HistoricalPackRelativePath = @"BepInEx\config\historical_cards.pack";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -511,6 +512,42 @@ public sealed class UpdateSyncService : IDisposable
                     AtomicGroup = string.Empty,
                     IsCoreCritical = false
                 });
+            }
+        }
+
+        // 4. 按需探测 /api/mods/history/index 中的 packSha256，增量同步历史版本图鉴数据包（非核心、缺失/旧服务端静默跳过）
+        if (!seenClientTargets.Contains(HistoricalPackRelativePath))
+        {
+            string? remoteHistPackSha = await FetchHistoricalPackSha256Async(normalizedBase, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(remoteHistPackSha))
+            {
+                try
+                {
+                    string fullHistTarget = ResolveSafePath(gameDir, HistoricalPackRelativePath);
+                    string localHistSha = ComputeFileSha256(fullHistTarget);
+                    seenClientTargets.Add(HistoricalPackRelativePath);
+                    tasks.Add(new PendingSyncTask
+                    {
+                        Category = "历史图鉴",
+                        DisplayName = "历史版本图鉴数据包 (historical_cards.pack)",
+                        TargetRelativePath = HistoricalPackRelativePath,
+                        FullTargetPath = fullHistTarget,
+                        LocalSha256 = localHistSha,
+                        RemoteSha256 = remoteHistPackSha,
+                        DownloadUrl = $"{normalizedBase}/api/mods/history/pack",
+                        SizeBytes = 0,
+                        MaxDownloadBytes = MaxClientBinaryBytes,
+                        UpdatePolicy = "always",
+                        AtomicGroup = string.Empty,
+                        IsCoreCritical = false,
+                        IsProtectedUserFile = false,
+                        BackupOldPlugin = false
+                    });
+                }
+                catch (Exception ex)
+                {
+                    log?.Invoke($"[警告] 解析历史版本数据包落盘路径失败（已忽略）：{ex.Message}");
+                }
             }
         }
 
@@ -1527,6 +1564,44 @@ public sealed class UpdateSyncService : IDisposable
         return (null, false, lastWarning ?? "当前服务端尚未开启外挂汉化词典端点，已跳过词典同步。");
     }
 
+    private async Task<string?> FetchHistoricalPackSha256Async(
+        string serverBase,
+        CancellationToken cancellationToken)
+    {
+        string url = $"{serverBase}/api/mods/history/index";
+        try
+        {
+            using var resp = await _http.GetAsync(url, cancellationToken);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            string json = await resp.Content.ReadAsStringAsync(cancellationToken);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return null;
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            string? rawSha = GetStringProp(doc.RootElement, "packSha256");
+            if (SafePathAndZipGuard.TryNormalizeSha256Hex(rawSha, out string cleanSha))
+            {
+                return cleanSha;
+            }
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // 可选历史卡库探测失败绝不阻断主更新流程
+            return null;
+        }
+    }
+
     private static ClientUpdateManifest ParseClientUpdateManifest(string json)
     {
         using JsonDocument doc = JsonDocument.Parse(json);
@@ -1763,12 +1838,22 @@ public sealed class UpdateSyncService : IDisposable
                 return GetServerOverlayRelativePath(serverBaseUrl);
             }
 
+            if (string.Equals(name, "historical_cards.pack", StringComparison.OrdinalIgnoreCase))
+            {
+                return HistoricalPackRelativePath;
+            }
+
             return Path.Combine(LauncherConstants.PluginsRelativeDir, name);
         }
 
         // 兼容旧版未升级服务端：扁平文件名精确区分引导层（根目录）与插件层（BepInEx\plugins）
         if (!raw.Contains('\\'))
         {
+            if (string.Equals(raw, "historical_cards.pack", StringComparison.OrdinalIgnoreCase))
+            {
+                return HistoricalPackRelativePath;
+            }
+
             if (RootLoaderFileNames.Contains(raw) ||
                 entry.Category.Equals("loader", StringComparison.OrdinalIgnoreCase))
             {

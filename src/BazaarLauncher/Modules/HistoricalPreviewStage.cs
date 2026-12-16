@@ -190,6 +190,8 @@ internal sealed class HistoricalPreviewStage : IDisposable
 
     // 首帧兜底文字详情（脱管原生 CardTooltipController 过 Start() 1 帧硬化后即永久隐藏）
     private GameObject _fallbackDetailRoot;
+    private Image _fallbackDetailBg;
+    private Image _fallbackDetailFrame;
     private TMP_Text _fallbackTitleText;
     private TMP_Text _fallbackMetaText;
     private TMP_Text _fallbackBodyText;
@@ -212,6 +214,8 @@ internal sealed class HistoricalPreviewStage : IDisposable
     private bool _tooltipLoading;
     private bool _tooltipHardened;
     private bool _tooltipLoadFailed;
+    private bool _tooltipActiveStartSettled;
+    private bool _tooltipStartSettleQueued;
     private object _pendingTooltipData;
     private HistoricalCardDetail _lastDetail;
     private HistoricalRevisionDto _lastRevision;
@@ -374,6 +378,9 @@ internal sealed class HistoricalPreviewStage : IDisposable
             _detachedTooltipGo = null;
             _detachedTooltipCtrl = null;
         }
+        _tooltipHardened = false;
+        _tooltipActiveStartSettled = false;
+        _tooltipStartSettleQueued = false;
         if (_hasTooltipPrefabHandle && _tooltipPrefabHandle.IsValid())
         {
             try { Addressables.Release(_tooltipPrefabHandle); } catch { }
@@ -729,11 +736,12 @@ internal sealed class HistoricalPreviewStage : IDisposable
 
     private static Vector2 GetStageCardDimensions(StageSlotKind kind) => kind switch
     {
-        StageSlotKind.SmallItem => new Vector2(138f, 276f),
-        StageSlotKind.MediumItem => new Vector2(204f, 272f),
-        StageSlotKind.LargeItem => new Vector2(276f, 186f),
-        StageSlotKind.Skill => new Vector2(206f, 206f),
-        _ => new Vector2(204f, 272f),
+        // 通透检视大舞台 1.25x 霸气比例，让原版 2D 实体卡面、附魔着色器流光与数值宝石成为绝对视觉焦点
+        StageSlotKind.SmallItem => new Vector2(184f, 368f),
+        StageSlotKind.MediumItem => new Vector2(256f, 340f),
+        StageSlotKind.LargeItem => new Vector2(346f, 232f),
+        StageSlotKind.Skill => new Vector2(252f, 252f),
+        _ => new Vector2(256f, 340f),
     };
 
     // ── 脱管原生 CardTooltipController（修订 7-1 完整硬化链）────────────────────
@@ -1026,64 +1034,17 @@ internal sealed class HistoricalPreviewStage : IDisposable
                 _handlerRenderCardContentsMethod.Invoke(handler, new object[] { _detachedTooltipCtrl, tooltipData, true });
             }
 
-            // RenderCardUI(L87) 每次都会重新调用 _legendRenderer.RenderLegend 激活外部关键词托盘/底部图例，
-            // 此处立刻强力收起并停用其 GameObject，彻底杜绝右上角巨大残影与底部溢出覆盖「品阶/附魔」按钮！
-            ForceHideLegendOverlays(_detachedTooltipCtrl);
+            ApplyDetachedTooltipVisibilityAndLayout(reApplyLockAndStrategy: false);
 
-            // 显式确保主详情面板 CanvasGroup alpha=1，且透传滚轮射线给右侧舞台 ScrollRect
-            _btcToggleCanvasGroupMethod?.Invoke(_detachedTooltipCtrl, new object[] { true });
-            var allGroups = _detachedTooltipGo.GetComponentsInChildren<CanvasGroup>(includeInactive: false);
-            for (int i = 0; i < allGroups.Length; i++)
+            // 根治首次激活检视弹窗时 Unity 延后执行 CardTooltipController.Start() 将 CanvasGroup.alpha 打回 0 的隐身 Bug：
+            // 仅在首次 activeInHierarchy 渲染后做一次性两帧落定（覆盖任意 ScriptExecutionOrder），落定后置 _tooltipActiveStartSettled = true，零常驻轮询
+            if (!_tooltipActiveStartSettled
+                && !_tooltipStartSettleQueued
+                && _detachedTooltipGo != null
+                && _detachedTooltipGo.activeInHierarchy)
             {
-                if (allGroups[i] == null) continue;
-                allGroups[i].alpha = 1f;
-                allGroups[i].interactable = false;
-                allGroups[i].blocksRaycasts = false;
-            }
-
-            // 强制全部可见 Graphic 接受 RectMask2D 裁切（根治原版 Prefab 中 maskable=false 的 TMP/Image 越界盖住上下控件）
-            EnforceTooltipRectMaskClipping();
-
-            // 清除沿途 3D 缩微与偏移，并仅对实际内容面板施加自适应居中贴顶缩放（留出左侧冷却表盘与顶部标签安全呼吸边距）
-            RectTransform panelRt = ResolvePrimaryTooltipContentRect();
-            ResetTransformChainToOverlay(_detachedTooltipGo.transform, panelRt);
-
-            if (panelRt != null)
-            {
-                Canvas.ForceUpdateCanvases();
-                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRt);
-
-                float availW = _tooltipViewportRoot != null && _tooltipViewportRoot.rect.width > 120f
-                    ? _tooltipViewportRoot.rect.width
-                    : 440f;
-                float rawW = Mathf.Max(panelRt.rect.width, LayoutUtility.GetPreferredWidth(panelRt), 360f);
-                float scale = Mathf.Clamp((availW - 60f) / rawW, 0.50f, 0.86f);
-                panelRt.localScale = new Vector3(scale, scale, 1f);
-                panelRt.anchoredPosition3D = new Vector3(26f, -34f, 0f);
-
-                Canvas.ForceUpdateCanvases();
-                LayoutRebuilder.ForceRebuildLayoutImmediate(panelRt);
-
-                float rawH = Mathf.Max(panelRt.rect.height, LayoutUtility.GetPreferredHeight(panelRt), 260f);
-                if (_tooltipContentRoot != null)
-                {
-                    float minH = _tooltipViewportRoot != null && _tooltipViewportRoot.rect.height > 100f
-                        ? _tooltipViewportRoot.rect.height
-                        : 420f;
-                    _tooltipContentRoot.sizeDelta = new Vector2(_tooltipContentRoot.sizeDelta.x, Mathf.Max(minH, rawH * scale + 72f));
-                }
-                if (_tooltipScrollRect != null)
-                {
-                    _tooltipScrollRect.verticalNormalizedPosition = 1f;
-                }
-
-                // 实时像素边界与可见文本自检（0 像素防黑框熔断）
-                VerifyTooltipVisibilityOrFallback(panelRt, scale);
-            }
-            else
-            {
-                _lastTooltipBoundsInfo = "fallback:no_panel_rt";
-                ActivateFallbackDetailPanel();
+                _tooltipStartSettleQueued = true;
+                MainThreadDispatcher.EnqueueNextFrame(() => SettleDetachedTooltipAfterFirstActiveStart(pass: 0));
             }
         }
         catch (Exception ex)
@@ -1092,6 +1053,152 @@ internal sealed class HistoricalPreviewStage : IDisposable
             BazaarLauncherPlugin.Log?.LogWarning("[HistoricalPreviewStage] 脱管详情框渲染异常（自动回退兜底详情）: " + ex.Message);
             ActivateFallbackDetailPanel();
         }
+    }
+
+    private void SettleDetachedTooltipAfterFirstActiveStart(int pass)
+    {
+        if (_disposed || _detachedTooltipCtrl == null || _detachedTooltipGo == null)
+        {
+            _tooltipStartSettleQueued = false;
+            return;
+        }
+
+        // 若中途弹窗被关闭，释放排队标记，待下次真正激活时再完成首次 Start() 落定
+        if (!_detachedTooltipGo.activeInHierarchy)
+        {
+            _tooltipStartSettleQueued = false;
+            return;
+        }
+
+        try
+        {
+            ApplyDetachedTooltipVisibilityAndLayout(reApplyLockAndStrategy: true);
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("HistoricalPreviewStage.SettleAfterStart", ex);
+        }
+
+        if (pass == 0)
+        {
+            MainThreadDispatcher.EnqueueNextFrame(() => SettleDetachedTooltipAfterFirstActiveStart(pass: 1));
+            return;
+        }
+
+        _tooltipActiveStartSettled = true;
+        _tooltipStartSettleQueued = false;
+    }
+
+    private void ApplyDetachedTooltipVisibilityAndLayout(bool reApplyLockAndStrategy)
+    {
+        if (_detachedTooltipCtrl == null || _detachedTooltipGo == null) return;
+
+        if (reApplyLockAndStrategy)
+        {
+            // 防止 CardTooltipController.Start() 在首次激活时恢复位移策略、锁卡容器或桌面端缩微缩放
+            try { _ttcPositioningStrategyField?.SetValue(_detachedTooltipCtrl, null); } catch { }
+            try { _btcStandardScaleField?.SetValue(_detachedTooltipCtrl, Vector3.one); } catch { }
+            try { _btcZoomScaleField?.SetValue(_detachedTooltipCtrl, Vector3.one); } catch { }
+            if (_ttcLockModeContainerField?.GetValue(_detachedTooltipCtrl) is GameObject lockGo && lockGo != null && lockGo.activeSelf)
+                lockGo.SetActive(false);
+            if (_ttcLockModeCanvasField?.GetValue(_detachedTooltipCtrl) is Canvas lockCanvas && lockCanvas != null && lockCanvas.enabled)
+                lockCanvas.enabled = false;
+        }
+
+        // RenderCardUI(L87) 每次都会重新调用 _legendRenderer.RenderLegend 激活外部关键词托盘/底部图例，
+        // 此处立刻强力收起并停用其 GameObject，彻底杜绝右上角巨大残影与底部溢出覆盖底栏按钮！
+        ForceHideLegendOverlays(_detachedTooltipCtrl);
+
+        // 显式确保主详情面板 CanvasGroup alpha=1，且透传滚轮射线给右侧舞台 ScrollRect
+        _btcToggleCanvasGroupMethod?.Invoke(_detachedTooltipCtrl, new object[] { true });
+        var allGroups = _detachedTooltipGo.GetComponentsInChildren<CanvasGroup>(includeInactive: false);
+        for (int i = 0; i < allGroups.Length; i++)
+        {
+            if (allGroups[i] == null) continue;
+            allGroups[i].alpha = 1f;
+            allGroups[i].interactable = false;
+            allGroups[i].blocksRaycasts = false;
+        }
+
+        // 强制全部可见 Graphic 接受 RectMask2D 裁切（根治原版 Prefab 中 maskable=false 的 TMP/Image 越界盖住上下控件）
+        EnforceTooltipRectMaskClipping();
+
+        // 清除沿途 3D 缩微与偏移，并按宽高双维度联合适配缩放：
+        // 原版顶部标签条（大型/科技/武器）上探约 74px，底部售价条下探约 54px，左侧冷却表盘外探约 52px
+        RectTransform panelRt = ResolvePrimaryTooltipContentRect();
+        ResetTransformChainToOverlay(_detachedTooltipGo.transform, panelRt);
+
+        if (panelRt == null)
+        {
+            _lastTooltipBoundsInfo = "fallback:no_panel_rt";
+            ActivateFallbackDetailPanel();
+            return;
+        }
+
+        Canvas.ForceUpdateCanvases();
+        LayoutRebuilder.ForceRebuildLayoutImmediate(panelRt);
+
+        float availW = _tooltipViewportRoot != null && _tooltipViewportRoot.rect.width > 120f
+            ? _tooltipViewportRoot.rect.width
+            : 560f;
+        float availH = _tooltipViewportRoot != null && _tooltipViewportRoot.rect.height > 120f
+            ? _tooltipViewportRoot.rect.height
+            : 520f;
+        float rawW = Mathf.Max(panelRt.rect.width, LayoutUtility.GetPreferredWidth(panelRt), 360f);
+        float rawH = Mathf.Max(panelRt.rect.height, LayoutUtility.GetPreferredHeight(panelRt), 260f);
+
+        const float topProtrudeUnscaled = 74f;
+        const float bottomProtrudeUnscaled = 54f;
+        float scaleByW = (availW - 76f) / rawW;
+        float scaleByH = (availH - 28f) / (rawH + topProtrudeUnscaled + bottomProtrudeUnscaled);
+        float scale = Mathf.Clamp(Mathf.Min(scaleByW, scaleByH), 0.50f, 0.84f);
+
+        float topPad = topProtrudeUnscaled * scale + 12f;
+        float bottomPad = bottomProtrudeUnscaled * scale + 16f;
+        float totalVisualH = topPad + rawH * scale + bottomPad;
+
+        // 短卡在右侧舞台内做柔和垂直居中，与左侧 2D 实体卡自然呼应；高卡自动紧贴顶部安全边距零裁切
+        float extraCenterY = Mathf.Max(0f, (availH - totalVisualH) * 0.42f);
+        float anchorY = -(topPad + extraCenterY);
+
+        panelRt.localScale = new Vector3(scale, scale, 1f);
+        panelRt.anchoredPosition3D = new Vector3(32f, anchorY, 0f);
+
+        Canvas.ForceUpdateCanvases();
+        LayoutRebuilder.ForceRebuildLayoutImmediate(panelRt);
+
+        // 重建后再次核实 TMP 换行后的真实高度，必要时二次收紧缩放确保底栏售价条不被裁出视口
+        float finalRawH = Mathf.Max(panelRt.rect.height, LayoutUtility.GetPreferredHeight(panelRt), rawH);
+        if (finalRawH > rawH + 16f)
+        {
+            float adjScaleByH = (availH - 28f) / (finalRawH + topProtrudeUnscaled + bottomProtrudeUnscaled);
+            float adjScale = Mathf.Clamp(Mathf.Min(scaleByW, adjScaleByH), 0.50f, 0.84f);
+            if (adjScale < scale - 0.01f)
+            {
+                scale = adjScale;
+                topPad = topProtrudeUnscaled * scale + 12f;
+                bottomPad = bottomProtrudeUnscaled * scale + 16f;
+                totalVisualH = topPad + finalRawH * scale + bottomPad;
+                extraCenterY = Mathf.Max(0f, (availH - totalVisualH) * 0.42f);
+                anchorY = -(topPad + extraCenterY);
+                panelRt.localScale = new Vector3(scale, scale, 1f);
+                panelRt.anchoredPosition3D = new Vector3(32f, anchorY, 0f);
+                Canvas.ForceUpdateCanvases();
+            }
+        }
+
+        if (_tooltipContentRoot != null)
+        {
+            float contentH = Mathf.Max(availH, topPad + finalRawH * scale + bottomPad);
+            _tooltipContentRoot.sizeDelta = new Vector2(_tooltipContentRoot.sizeDelta.x, contentH);
+        }
+        if (_tooltipScrollRect != null)
+        {
+            _tooltipScrollRect.verticalNormalizedPosition = 1f;
+        }
+
+        // 实时像素边界与可见文本自检（0 像素防黑框熔断）
+        VerifyTooltipVisibilityOrFallback(panelRt, scale);
     }
 
     private void ForceHideLegendOverlays(Component ctrl)
@@ -1706,6 +1813,8 @@ internal sealed class HistoricalPreviewStage : IDisposable
     private void BuildPlaceholderCard()
     {
         if (_cardSlotRoot == null) return;
+        BazaarNativeSkin.EnsureInitialized();
+
         _placeholderCardRoot = new GameObject("StagePlaceholderCard", typeof(RectTransform), typeof(Image));
         _placeholderCardRoot.transform.SetParent(_cardSlotRoot, false);
         _placeholderCardRoot.layer = _cardSlotRoot.gameObject.layer;
@@ -1715,10 +1824,12 @@ internal sealed class HistoricalPreviewStage : IDisposable
         rt.anchorMax = new Vector2(0.5f, 0.5f);
         rt.pivot = new Vector2(0.5f, 0.5f);
         rt.anchoredPosition = Vector2.zero;
-        rt.sizeDelta = new Vector2(204f, 272f);
+        rt.sizeDelta = new Vector2(256f, 340f);
 
         _placeholderFrameImg = _placeholderCardRoot.GetComponent<Image>();
-        _placeholderFrameImg.color = new Color(0.75f, 0.55f, 0.25f, 0.92f);
+        _placeholderFrameImg.sprite = BazaarNativeSkin.GoldEdgeSprite;
+        _placeholderFrameImg.type = Image.Type.Sliced;
+        _placeholderFrameImg.color = BazaarNativeSkin.ColAccentGold;
         _placeholderFrameImg.raycastTarget = false;
 
         var artGo = new GameObject("ThumbArt", typeof(RectTransform), typeof(RawImage));
@@ -1731,7 +1842,7 @@ internal sealed class HistoricalPreviewStage : IDisposable
         artRt.offsetMax = new Vector2(-5f, -5f);
 
         _placeholderArtImg = artGo.GetComponent<RawImage>();
-        _placeholderArtImg.color = new Color(0.10f, 0.14f, 0.22f, 1f);
+        _placeholderArtImg.color = BazaarNativeSkin.ColPanelDark;
         _placeholderArtImg.raycastTarget = false;
         _placeholderCardRoot.SetActive(false);
     }
@@ -1750,7 +1861,7 @@ internal sealed class HistoricalPreviewStage : IDisposable
         if (_placeholderArtImg != null)
         {
             _placeholderArtImg.texture = thumb;
-            _placeholderArtImg.color = thumb != null ? Color.white : new Color(0.08f, 0.12f, 0.20f, 1f);
+            _placeholderArtImg.color = thumb != null ? Color.white : BazaarNativeSkin.ColPanelDark;
         }
         _placeholderCardRoot.SetActive(true);
     }
@@ -1758,6 +1869,8 @@ internal sealed class HistoricalPreviewStage : IDisposable
     private void BuildFallbackDetailCard()
     {
         if (_tooltipContentRoot == null) return;
+        BazaarNativeSkin.EnsureInitialized();
+
         _fallbackDetailRoot = new GameObject("FallbackTooltipPanel", typeof(RectTransform), typeof(Image), typeof(VerticalLayoutGroup), typeof(ContentSizeFitter));
         _fallbackDetailRoot.transform.SetParent(_tooltipContentRoot, false);
         _fallbackDetailRoot.layer = _tooltipContentRoot.gameObject.layer;
@@ -1766,15 +1879,29 @@ internal sealed class HistoricalPreviewStage : IDisposable
         rt.anchorMin = new Vector2(0f, 1f);
         rt.anchorMax = new Vector2(1f, 1f);
         rt.pivot = new Vector2(0.5f, 1f);
-        rt.offsetMin = new Vector2(8f, 0f);
-        rt.offsetMax = new Vector2(-8f, -6f);
+        rt.offsetMin = new Vector2(10f, 0f);
+        rt.offsetMax = new Vector2(-10f, -10f);
 
-        var bg = _fallbackDetailRoot.GetComponent<Image>();
-        bg.color = new Color(0.06f, 0.09f, 0.16f, 0.94f);
-        bg.raycastTarget = false;
+        _fallbackDetailBg = _fallbackDetailRoot.GetComponent<Image>();
+        _fallbackDetailBg.raycastTarget = false;
+
+        var frameGo = new GameObject("Frame", typeof(RectTransform), typeof(Image));
+        frameGo.transform.SetParent(_fallbackDetailRoot.transform, false);
+        frameGo.layer = _fallbackDetailRoot.layer;
+        var frameRt = (RectTransform)frameGo.transform;
+        frameRt.anchorMin = Vector2.zero;
+        frameRt.anchorMax = Vector2.one;
+        frameRt.offsetMin = Vector2.zero;
+        frameRt.offsetMax = Vector2.zero;
+        var frameLe = frameGo.AddComponent<LayoutElement>();
+        frameLe.ignoreLayout = true;
+        _fallbackDetailFrame = frameGo.GetComponent<Image>();
+        _fallbackDetailFrame.raycastTarget = false;
+
+        BazaarNativeSkin.ApplyLeatherPanel(_fallbackDetailBg, _fallbackDetailFrame, BazaarNativeSkin.ColPanelSurface, framePpu: 2.2f);
 
         var vlg = _fallbackDetailRoot.GetComponent<VerticalLayoutGroup>();
-        vlg.padding = new RectOffset(16, 16, 14, 14);
+        vlg.padding = new RectOffset(20, 20, 18, 18);
         vlg.spacing = 8f;
         vlg.childControlWidth = true;
         vlg.childControlHeight = true;
@@ -1785,10 +1912,23 @@ internal sealed class HistoricalPreviewStage : IDisposable
         csf.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
         csf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
-        _fallbackTitleText = CreateFallbackTmp(_fallbackDetailRoot.transform, "Title", 22f, FontStyles.Bold, new Color(0.96f, 0.85f, 0.56f, 1f));
-        _fallbackMetaText = CreateFallbackTmp(_fallbackDetailRoot.transform, "Meta", 14.5f, FontStyles.Normal, new Color(0.76f, 0.82f, 0.90f, 1f));
-        _fallbackBodyText = CreateFallbackTmp(_fallbackDetailRoot.transform, "Body", 16f, FontStyles.Normal, new Color(0.95f, 0.92f, 0.86f, 1f));
+        _fallbackTitleText = CreateFallbackTmp(_fallbackDetailRoot.transform, "Title", 22f, FontStyles.Bold, BazaarNativeSkin.ColInkBright);
+        _fallbackMetaText = CreateFallbackTmp(_fallbackDetailRoot.transform, "Meta", 14.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted);
+        _fallbackBodyText = CreateFallbackTmp(_fallbackDetailRoot.transform, "Body", 16f, FontStyles.Normal, BazaarNativeSkin.ColInk);
         _fallbackDetailRoot.SetActive(false);
+    }
+
+    public void RefreshSkin()
+    {
+        if (_disposed) return;
+        if (_fallbackDetailBg != null)
+        {
+            BazaarNativeSkin.ApplyLeatherPanel(_fallbackDetailBg, _fallbackDetailFrame, BazaarNativeSkin.ColPanelSurface, framePpu: 2.2f);
+        }
+        if (_placeholderFrameImg != null && BazaarNativeSkin.GoldEdgeSprite != null)
+        {
+            _placeholderFrameImg.sprite = BazaarNativeSkin.GoldEdgeSprite;
+        }
     }
 
     private TMP_Text CreateFallbackTmp(Transform parent, string name, float size, FontStyles style, Color color)
@@ -2148,15 +2288,7 @@ internal sealed class HistoricalPreviewStage : IDisposable
         return ETier.Bronze;
     }
 
-    internal static Color GetTierFrameColor(ETier tier) => tier switch
-    {
-        ETier.Bronze => new Color(0.76f, 0.50f, 0.28f, 1f),
-        ETier.Silver => new Color(0.76f, 0.82f, 0.89f, 1f),
-        ETier.Gold => new Color(0.95f, 0.77f, 0.30f, 1f),
-        ETier.Diamond => new Color(0.42f, 0.85f, 0.99f, 1f),
-        ETier.Legendary => new Color(1.00f, 0.58f, 0.24f, 1f),
-        _ => new Color(0.76f, 0.50f, 0.28f, 1f),
-    };
+    internal static Color GetTierFrameColor(ETier tier) => BazaarNativeSkin.GetTierColor((int)tier);
 
     internal static string GetTierDisplayZh(ETier tier) => tier switch
     {

@@ -687,8 +687,8 @@ public sealed class V12EncounterIronWallTests
     [Fact(DisplayName = "V12_IronWall_04_Expeditions_Day6_Day9_Day10_And_TravelAgent")]
     public void Expeditions_Day6_Day9_Day10_And_TravelAgent()
     {
-        // A. Crash Site Ticket (5bd0a69d)：v17.3 门票新规（一票进一次）—— 持票后次日 Hour 1（不限于 Day 6）即作为第 4 张探险卡出现
-        //    A1. Day 5 Hour 1 点击第 4 张探险卡 -> 自动扣票且入房展开可选分支；进房消耗后 Day 6 Hour 1 无票不再出现
+        // A. Crash Site Ticket (5bd0a69d)：前十天严格遵循原版固定探索日——Day 5 Hour 1 绝不提前触发；Day 6 Hour 1 作为第 4 张探险卡出现
+        //    A1. 点击第 4 张探险卡 -> 自动扣票且入房展开可选分支
         {
             var rules = new CustomRunRuleSet
             {
@@ -700,9 +700,18 @@ public sealed class V12EncounterIronWallTests
             var (run, engine) = CreateStartedEngine(hero: EHero.Vanessa, rules: rules, seed: 202607);
             var ticket = AddOwnedItem(run, CrashSiteTicketId, EInventorySection.Stash, slot: 0, tier: ETier.Legendary);
 
-            // 推进到 Day 5 Hour 1：持票即开放第 4 张探险卡（未点击前不得扣票）
+            // 推进到 Day 5 Hour 1：前十天非固定日不得提前触发或扣票
             AdvanceRunToDayAndHour(engine, run, targetDay: 5, targetHour: 1);
             Assert.Equal(5u, run.Day);
+            Assert.Equal(1u, run.Hour);
+            Assert.Equal(ERunState.Choice, run.State);
+            Assert.Equal(3, run.SelectionSet.Count);
+            Assert.True(run.Cards.ContainsKey(ticket.InstanceId), "Day 5 Hour 1 绝不能提前消耗 Crash Site Ticket");
+            Assert.DoesNotContain(run.SelectionSet, id => run.Cards[id].TemplateId == Guid.Parse(CrashSiteRoomId));
+
+            // 推进到 Day 6 Hour 1：原版固定日第 4 张探险卡出现（共 4 张 Choice 卡，前 3 张常规 + 第 4 张 Crash Site Expedition），且未点击前门票仍在
+            AdvanceRunToDayAndHour(engine, run, targetDay: 6, targetHour: 1);
+            Assert.Equal(6u, run.Day);
             Assert.Equal(1u, run.Hour);
             Assert.Equal(ERunState.Choice, run.State);
             Assert.Equal(4, run.SelectionSet.Count);
@@ -719,15 +728,6 @@ public sealed class V12EncounterIronWallTests
             Assert.Equal(CrashSiteRoomId, run.CurrentEncounterId);
             Assert.False(run.Cards.ContainsKey(ticket.InstanceId), "点击进入探险房间后必须自动消耗 Crash Site Ticket");
             Assert.NotEmpty(run.SelectionSet);
-
-            // 离开后推进到 Day 6 Hour 1：已消耗该门票，绝不再次出现 Crash Site 入口
-            int pveW = 0, pvpW = 0, pveL = 0, pvpL = 0;
-            DrainNonChoiceStatesToChoice(engine, run, ref pveW, ref pvpW, ref pveL, ref pvpL);
-            AdvanceRunToDayAndHour(engine, run, targetDay: 6, targetHour: 1);
-            Assert.Equal(6u, run.Day);
-            Assert.Equal(1u, run.Hour);
-            Assert.Equal(3, run.SelectionSet.Count);
-            Assert.DoesNotContain(run.SelectionSet, id => run.Cards[id].TemplateId == Guid.Parse(CrashSiteRoomId));
         }
 
         //    A2. Day 6 Hour 1 点击另外 3 张普通卡 -> 正常跳过探险且保留门票
@@ -753,7 +753,7 @@ public sealed class V12EncounterIronWallTests
             Assert.True(run.Cards.ContainsKey(ticket.InstanceId), "点选另外 3 张普通卡应正常跳过探险且绝不误扣门票");
         }
 
-        // B. 同时持有 Temple Ticket 与 Tiny World Ticket：任意新日 Hour 1 两张入口并行展示（不锁死固定 Day 9/10），逐张进房逐张核销
+        // B. Day 9 Temple Expedition (91287d25) 与 Day 10 Tiny World Expedition (42db3205)（前十天严格遵循原版固定探索日）
         {
             var rules = new CustomRunRuleSet
             {
@@ -766,19 +766,23 @@ public sealed class V12EncounterIronWallTests
             var templeTicket = AddOwnedItem(run, TempleTicketId, EInventorySection.Stash, slot: 0, tier: ETier.Legendary);
             var tinyTicket = AddOwnedItem(run, TinyWorldTicketId, EInventorySection.Stash, slot: 1, tier: ETier.Legendary);
 
-            // Day 8 Hour 1：同时持有两张不同门票 -> 3 张常规 + 2 张探险卡（Temple & Tiny World），两张票未点前均保留
+            // Day 8 Hour 1：前十天非固定日，两种票均不应提前触发
             AdvanceRunToDayAndHour(engine, run, targetDay: 8, targetHour: 1);
             Assert.Equal(8u, run.Day);
             Assert.Equal(1u, run.Hour);
-            Assert.Equal(5, run.SelectionSet.Count);
+            Assert.Equal(3, run.SelectionSet.Count);
             Assert.True(run.Cards.ContainsKey(templeTicket.InstanceId));
             Assert.True(run.Cards.ContainsKey(tinyTicket.InstanceId));
-            var templeCard = run.SelectionSet.Select(id => run.Cards[id]).FirstOrDefault(c => c.TemplateId == Guid.Parse(TempleRoomId));
-            var tinyCardDay8 = run.SelectionSet.Select(id => run.Cards[id]).FirstOrDefault(c => c.TemplateId == Guid.Parse(TinyWorldRoomId));
-            Assert.NotNull(templeCard);
-            Assert.NotNull(tinyCardDay8);
 
-            // Day 8 点击进入 Temple Expedition -> 仅扣 Temple 门票，Tiny World 门票保持完好
+            // Day 9 Hour 1：Temple Expedition 作为第 4 张卡出现（Tiny World 绝不提前出现），进入并扣票展开 3 扇门
+            AdvanceRunToDayAndHour(engine, run, targetDay: 9, targetHour: 1);
+            Assert.Equal(9u, run.Day);
+            Assert.Equal(1u, run.Hour);
+            Assert.Equal(4, run.SelectionSet.Count);
+            var templeCard = run.SelectionSet.Select(id => run.Cards[id]).FirstOrDefault(c => c.TemplateId == Guid.Parse(TempleRoomId));
+            Assert.NotNull(templeCard);
+            Assert.DoesNotContain(run.SelectionSet, id => run.Cards[id].TemplateId == Guid.Parse(TinyWorldRoomId));
+
             Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(templeCard!.InstanceId) }).Error);
             Assert.Equal(ERunState.Encounter, run.State);
             Assert.Equal(TempleRoomId, run.CurrentEncounterId);
@@ -786,11 +790,11 @@ public sealed class V12EncounterIronWallTests
             Assert.True(run.Cards.ContainsKey(tinyTicket.InstanceId), "Tiny World 门票此时不得被消耗");
             Assert.NotEmpty(run.SelectionSet);
 
-            // 清理离开 Temple 并继续推进到 Day 9 Hour 1 -> 仅剩 Tiny World 门票，作为第 4 张卡出现
+            // 清理离开 Temple 并继续推进到 Day 10 Hour 1 -> Tiny World Expedition 作为第 4 张卡出现
             int pveW = 0, pvpW = 0, pveL = 0, pvpL = 0;
             DrainNonChoiceStatesToChoice(engine, run, ref pveW, ref pvpW, ref pveL, ref pvpL);
-            AdvanceRunToDayAndHour(engine, run, targetDay: 9, targetHour: 1);
-            Assert.Equal(9u, run.Day);
+            AdvanceRunToDayAndHour(engine, run, targetDay: 10, targetHour: 1);
+            Assert.Equal(10u, run.Day);
             Assert.Equal(1u, run.Hour);
             Assert.Equal(4, run.SelectionSet.Count);
             var tinyCard = run.SelectionSet.Select(id => run.Cards[id]).FirstOrDefault(c => c.TemplateId == Guid.Parse(TinyWorldRoomId));

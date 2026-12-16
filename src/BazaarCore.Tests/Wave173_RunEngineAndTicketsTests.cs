@@ -751,12 +751,12 @@ public sealed class Wave173_RunEngineAndTicketsTests
     }
 
     // =========================================================================
-    // 8. 任务 7（全部 3 张门票事件一票进一次，次日可进、双票仅扣 1、新票可再进含无尽高天）
+    // 8. 任务 7（10 天后 Day 11+ 全部 3 张门票事件一票进一次，次日可进、双票仅扣 1、新票可再进含无尽高天）
     // =========================================================================
 
     [Theory]
-    [InlineData(CardPool.CrashSiteExpeditionTicketId, CardPool.CrashSiteExpeditionRoomId, 4u)]
-    [InlineData(CardPool.JungleExpeditionTicketId, CardPool.JungleExpeditionRoomId, 7u)]
+    [InlineData(CardPool.CrashSiteExpeditionTicketId, CardPool.CrashSiteExpeditionRoomId, 11u)]
+    [InlineData(CardPool.JungleExpeditionTicketId, CardPool.JungleExpeditionRoomId, 13u)]
     [InlineData(CardPool.TinyWorldExpeditionTicketId, CardPool.TinyWorldExpeditionRoomId, 15u)]
     public void Task7_AllThreeExpeditionTickets_NextDayOffer_StrictlyConsumeOne_AndReenterWithNewTicket(
         string ticketId,

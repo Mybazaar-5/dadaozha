@@ -1415,7 +1415,7 @@ public sealed class ArchitectureConvergenceContractTests
             }
         }
 
-        // 2. 携带门票进入任意非固定次日（如 Day 5 Hour 1 携带 2 张神庙票 + 1 张坠毁点票）-> 去重开放双入口
+        // 2. 前十天（Day <= 10）严格执行原版固定探索日规则（Day 6 坠毁点 / Day 9 丛林神庙 / Day 10 微缩世界），非固定日绝不提前触发
         var run = CreateMinimalRun(ERunState.Choice);
         run.Day = 5;
         run.Hour = 1;
@@ -1447,13 +1447,31 @@ public sealed class ArchitectureConvergenceContractTests
         AddTicket("arch_tk_crash_1", CardPool.CrashSiteExpeditionTicketId, EInventorySection.Stash, EContainerSocketId.Socket_1);
 
         var planDay5 = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
-        Assert.True(planDay5.ShouldTrigger, "非固定日 Day 5 Hour 1 持票必须解锁探险入口");
-        Assert.True(planDay5.RequiresChoice, "同时持有多种探险门票时必须返回多选入口");
-        Assert.Equal(2, planDay5.CandidateRoomEncounterIds.Count);
-        Assert.Contains(CardPool.JungleExpeditionRoomId, planDay5.CandidateRoomEncounterIds);
-        Assert.Contains(CardPool.CrashSiteExpeditionRoomId, planDay5.CandidateRoomEncounterIds);
+        Assert.False(planDay5.ShouldTrigger, "前十天非固定日 Day 5 Hour 1 持票不得提前解锁神庙或坠毁点");
 
-        // 3. 进房严格只消耗 1 张对应门票（2 张神庙票仅扣 1 张，坠毁点票不受波及）
+        run.Day = 6;
+        run.Hour = 1;
+        var planDay6Vanilla = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.True(planDay6Vanilla.ShouldTrigger, "前十天固定日 Day 6 Hour 1 持有坠毁点票必须触发坠毁点单入口");
+        Assert.False(planDay6Vanilla.RequiresChoice, "前十天 Day 6 仅允许开放当日对应的坠毁点单入口，绝不提前开放神庙");
+        Assert.Equal(CardPool.CrashSiteExpeditionRoomId, planDay6Vanilla.DirectRoomEncounterId);
+
+        run.Day = 10;
+        run.Hour = 1;
+        var planDay10NoTiny = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.False(planDay10NoTiny.ShouldTrigger, "前十天 Day 10 未持微缩世界票时，持有神庙/坠毁点票也不得提前触发");
+
+        // 3. 10 天后（Day > 10，如 Day 11 Hour 1 携带 2 张神庙票 + 1 张坠毁点票）-> 触发「持票次日生效」去重开放双入口
+        run.Day = 11;
+        run.Hour = 1;
+        var planDay11 = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.True(planDay11.ShouldTrigger, "10 天后 Day 11 Hour 1 持票必须解锁探险入口");
+        Assert.True(planDay11.RequiresChoice, "10 天后同时持有多种探险门票时必须返回多选入口");
+        Assert.Equal(2, planDay11.CandidateRoomEncounterIds.Count);
+        Assert.Contains(CardPool.JungleExpeditionRoomId, planDay11.CandidateRoomEncounterIds);
+        Assert.Contains(CardPool.CrashSiteExpeditionRoomId, planDay11.CandidateRoomEncounterIds);
+
+        // 4. 进房严格只消耗 1 张对应门票（2 张神庙票仅扣 1 张，坠毁点票不受波及）
         var shop = new ShopEngine(run, shared.Pool, shared.Repo, run.CustomRules);
         var stepEngine = new EncounterStepEngine(run, shared.Pool, shared.Repo, shop, new Random(20261215));
         var consumeEvents = new List<IGameSimEvent>();
@@ -1470,26 +1488,26 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.False(planSameDay.RequiresChoice);
         Assert.Equal(CardPool.CrashSiteExpeditionRoomId, planSameDay.DirectRoomEncounterId);
 
-        // 4. 跨至次日（即使历史曾访问过也不得被永久锁死）：凭第 2 张神庙票可再次进入；消耗完后次日无票不再触发
-        run.Day = 6;
+        // 5. 10 天后跨至次日 Day 12（即使历史曾访问过也不得被永久锁死）：凭第 2 张神庙票可再次进入；消耗完后次日无票不再触发
+        run.Day = 12;
         run.Hour = 1;
         run.VisitedDayEncounterIds.Clear();
         run.VisitedSingleSpawnEncounterIds.Add(CardPool.JungleExpeditionRoomId);
-        var planDay6 = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
-        Assert.True(planDay6.ShouldTrigger);
-        Assert.Contains(CardPool.JungleExpeditionRoomId, planDay6.CandidateRoomEncounterIds);
+        var planDay12 = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.True(planDay12.ShouldTrigger);
+        Assert.Contains(CardPool.JungleExpeditionRoomId, planDay12.CandidateRoomEncounterIds);
 
         Assert.True(stepEngine.ConsumeExpeditionTicketForRoom(CardPool.JungleExpeditionRoomId));
         Assert.True(stepEngine.ConsumeExpeditionTicketForRoom(CardPool.CrashSiteExpeditionRoomId));
         Assert.Empty(EncounterStepEngine.FindHeldExpeditionTickets(run));
 
-        run.Day = 7;
+        run.Day = 13;
         run.Hour = 1;
         run.VisitedDayEncounterIds.Clear();
         var planNoTicket = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
         Assert.False(planNoTicket.ShouldTrigger, "全部门票消耗完毕且无新票时次日不得再解锁探险入口");
 
-        // 5. 再次获得新票后（含无尽高天 Day 25），次日 Hour 1 立即重新开放单入口
+        // 6. 再次获得新票后（含无尽高天 Day 25），次日 Hour 1 立即重新开放单入口
         AddTicket("arch_tk_tiny_new", CardPool.TinyWorldExpeditionTicketId, EInventorySection.Stash, EContainerSocketId.Socket_2);
         run.Day = 25;
         run.Hour = 1;

@@ -3468,8 +3468,8 @@ public sealed class RunEngine
             string? expErr = null;
             ExecutePostActionTransitionWithSplit(o, next =>
             {
-                // v17.3 一票进一次：仅记入当日 VisitedDayEncounterIds 防止同日重复刷进，不再写入 VisitedSingleSpawnEncounterIds，
-                // 玩家再次获得新门票（或持有剩余第二张票）后次日 Hour 1 可再度进入该神庙/远征房。
+                // 前 10 天按原版固定日、10 天后启用一票进一次：仅记入当日 VisitedDayEncounterIds 防止同日重复刷进，
+                // 不再写入 VisitedSingleSpawnEncounterIds，确保玩家在 10 天后（Day 11+）凭剩余或新获门票次日可再度进入。
                 _run.VisitedDayEncounterIds.Add(encId);
                 _run.ParentEncounterTemplateId = encId;
                 ActivateEncounterCard(encId, card, next.Events, emitPurchaseIfSelected: true);

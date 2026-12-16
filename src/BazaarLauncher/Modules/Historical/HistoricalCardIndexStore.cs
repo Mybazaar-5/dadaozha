@@ -174,6 +174,9 @@ namespace BazaarLauncher.Modules.Historical
         private readonly ReadOnlyDictionary<string, string> _activeSelectionsReadOnly;
 
         // 服务端双向同步与沙盒局热切状态
+        private const long MaxPackDownloadBytes = 64L * 1024L * 1024L;
+        private bool _isDownloadingPack;
+        private readonly List<Action<bool, string>> _pendingPackDownloadCallbacks = new();
         private string _activePresetId;
         private bool _serverSynced;
         private bool _isServerSandboxRun;
@@ -206,6 +209,14 @@ namespace BazaarLauncher.Modules.Historical
         public string ResolvedPackPath => _packPath;
 
         public string LastLoadError => _lastLoadError;
+
+        public bool IsDownloadingPack
+        {
+            get
+            {
+                lock (_gate) return _isDownloadingPack;
+            }
+        }
 
         public IReadOnlyDictionary<string, string> ActiveSelections => _activeSelectionsReadOnly;
 
@@ -317,6 +328,311 @@ namespace BazaarLauncher.Modules.Historical
                     BazaarLauncherPlugin.Log?.LogError($"[HistoricalCardIndexStore] 加载历史卡库失败: {ex}");
                     return false;
                 }
+            }
+        }
+
+        /// <summary>
+        /// 确保历史版本数据包已就绪；若本地尚未存在 historical_cards.pack，则在后台从服务端
+        /// GET /api/mods/history/pack 自动下载、校验 BZHP0001 文件头后原子写入 BepInEx/config/historical_cards.pack
+        /// 并完成加载。并发调用会自动合并，所有回调统一经 MainThreadDispatcher 派发回主线程。
+        /// </summary>
+        public void EnsureLoadedOrDownloadAsync(string serverBaseUrl = null, Action<bool, string> onCompleted = null)
+        {
+            if (EnsureLoaded())
+            {
+                if (onCompleted != null)
+                {
+                    MainThreadDispatcher.Enqueue(() => InvokeDownloadCallbackSafe(onCompleted, true, "历史版本图鉴已就绪"));
+                }
+                return;
+            }
+
+            lock (_gate)
+            {
+                if (_isLoaded)
+                {
+                    if (onCompleted != null)
+                    {
+                        MainThreadDispatcher.Enqueue(() => InvokeDownloadCallbackSafe(onCompleted, true, "历史版本图鉴已就绪"));
+                    }
+                    return;
+                }
+
+                if (onCompleted != null)
+                {
+                    _pendingPackDownloadCallbacks.Add(onCompleted);
+                }
+
+                if (_isDownloadingPack)
+                {
+                    return;
+                }
+
+                _isDownloadingPack = true;
+            }
+
+            string effectiveBase = ResolveDownloadServerBaseUrl(serverBaseUrl);
+            if (string.IsNullOrEmpty(effectiveBase))
+            {
+                CompletePackDownload(false, "尚未连接服务器，暂时无法下载历史版本数据包", loadedNow: false);
+                return;
+            }
+
+            Task.Run(() => DownloadAndLoadPackCoreAsync(effectiveBase));
+        }
+
+        private async Task DownloadAndLoadPackCoreAsync(string baseUrl)
+        {
+            string tmpPath = string.Empty;
+            try
+            {
+                string packUrl = baseUrl + "/api/mods/history/pack";
+                string targetPath = ResolvePackWriteTargetPath();
+                string targetDir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(targetDir))
+                {
+                    Directory.CreateDirectory(targetDir);
+                }
+
+                tmpPath = targetPath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+
+                using var linked = HttpClientHub.CreateLinkedCts();
+                using var req = new HttpRequestMessage(HttpMethod.Get, packUrl);
+                NameAuth.ApplyAuthHeaders(req);
+
+                BazaarLauncherPlugin.Log?.LogInfo($"[HistoricalCardIndexStore] 本地缺少历史数据包，开始从服务端下载: {packUrl}");
+
+                using var resp = await HttpClientHub.DownloadClient
+                    .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, linked.Token)
+                    .ConfigureAwait(false);
+
+                if (!resp.IsSuccessStatusCode)
+                {
+                    string userMsg = resp.StatusCode == System.Net.HttpStatusCode.NotFound
+                        ? "当前服务器暂未提供历史版本数据包"
+                        : "下载历史版本数据包失败，请稍后重试";
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[HistoricalCardIndexStore] 服务端历史数据包下载失败: HTTP {(int)resp.StatusCode} ({packUrl})");
+                    CompletePackDownload(false, userMsg, loadedNow: false);
+                    return;
+                }
+
+                long? contentLength = resp.Content.Headers.ContentLength;
+                if (contentLength.HasValue && contentLength.Value > MaxPackDownloadBytes)
+                {
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[HistoricalCardIndexStore] 历史数据包体积超限: {contentLength.Value} bytes");
+                    CompletePackDownload(false, "历史版本数据包校验未通过，请稍后重试", loadedNow: false);
+                    return;
+                }
+
+                byte[] headerBytes = new byte[ExpectedMagic.Length];
+                int headerFilled = 0;
+                long totalBytes = 0;
+
+                using (var netStream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: false))
+                {
+                    byte[] buffer = new byte[81920];
+                    while (true)
+                    {
+                        int read = await netStream.ReadAsync(buffer, 0, buffer.Length, linked.Token).ConfigureAwait(false);
+                        if (read <= 0)
+                            break;
+
+                        totalBytes += read;
+                        if (totalBytes > MaxPackDownloadBytes)
+                        {
+                            BazaarLauncherPlugin.Log?.LogWarning(
+                                $"[HistoricalCardIndexStore] 下载历史数据包超过最大体积限制 ({MaxPackDownloadBytes} bytes)");
+                            CompletePackDownload(false, "历史版本数据包校验未通过，请稍后重试", loadedNow: false);
+                            return;
+                        }
+
+                        if (headerFilled < headerBytes.Length)
+                        {
+                            int copyLen = Math.Min(headerBytes.Length - headerFilled, read);
+                            Buffer.BlockCopy(buffer, 0, headerBytes, headerFilled, copyLen);
+                            headerFilled += copyLen;
+                        }
+
+                        fs.Write(buffer, 0, read);
+                    }
+                    fs.Flush();
+                }
+
+                if (totalBytes < 32 || headerFilled < ExpectedMagic.Length || !IsValidPackMagic(headerBytes))
+                {
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[HistoricalCardIndexStore] 下载的历史数据包头校验失败: bytes={totalBytes}");
+                    CompletePackDownload(false, "历史版本数据包校验未通过，请稍后重试", loadedNow: false);
+                    return;
+                }
+
+                if (File.Exists(targetPath))
+                {
+                    File.Copy(tmpPath, targetPath, overwrite: true);
+                    TryDeleteFileQuietly(tmpPath);
+                }
+                else
+                {
+                    File.Move(tmpPath, targetPath);
+                }
+                tmpPath = string.Empty;
+
+                bool loaded = EnsureLoaded() || TryLoadPackFromSpecificPath(targetPath);
+                if (!loaded)
+                {
+                    CompletePackDownload(false, "历史版本数据包解析失败，请稍后重试", loadedNow: false);
+                    return;
+                }
+
+                BazaarLauncherPlugin.Log?.LogInfo(
+                    $"[HistoricalCardIndexStore] 历史数据包自动下载并加载成功: bytes={totalBytes}, path={targetPath}");
+                CompletePackDownload(true, "历史版本数据包已同步完成", loadedNow: true);
+            }
+            catch (OperationCanceledException)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning("[HistoricalCardIndexStore] 历史数据包下载超时或已取消");
+                CompletePackDownload(false, "下载历史版本数据包超时，请稍后重试", loadedNow: false);
+            }
+            catch (Exception ex)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning($"[HistoricalCardIndexStore] 历史数据包下载异常: {ex.Message}");
+                CompletePackDownload(false, "无法连接服务器获取历史版本数据包，请稍后重试", loadedNow: false);
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tmpPath))
+                {
+                    TryDeleteFileQuietly(tmpPath);
+                }
+            }
+        }
+
+        private bool TryLoadPackFromSpecificPath(string packPath)
+        {
+            if (string.IsNullOrWhiteSpace(packPath) || !File.Exists(packPath))
+                return false;
+
+            lock (_gate)
+            {
+                if (_isLoaded) return true;
+                try
+                {
+                    string fullPath = Path.GetFullPath(packPath);
+                    LoadPackIndexLocked(fullPath);
+                    _packPath = fullPath;
+                    LoadSelectionsFromDiskLocked();
+                    _isLoaded = true;
+                    _lastLoadError = string.Empty;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _lastLoadError = ex.Message;
+                    BazaarLauncherPlugin.Log?.LogError($"[HistoricalCardIndexStore] 加载历史卡库失败: {ex}");
+                    return false;
+                }
+            }
+        }
+
+        private void CompletePackDownload(bool ok, string message, bool loadedNow)
+        {
+            Action<bool, string>[] callbacks;
+            lock (_gate)
+            {
+                _isDownloadingPack = false;
+                if (!ok && !string.IsNullOrWhiteSpace(message))
+                {
+                    _lastLoadError = message;
+                }
+                callbacks = _pendingPackDownloadCallbacks.Count > 0
+                    ? _pendingPackDownloadCallbacks.ToArray()
+                    : Array.Empty<Action<bool, string>>();
+                _pendingPackDownloadCallbacks.Clear();
+            }
+
+            if (!loadedNow && callbacks.Length == 0)
+                return;
+
+            MainThreadDispatcher.Enqueue(() =>
+            {
+                if (loadedNow)
+                {
+                    NotifySelectionsChangedSafe();
+                }
+
+                for (int i = 0; i < callbacks.Length; i++)
+                {
+                    InvokeDownloadCallbackSafe(callbacks[i], ok, message);
+                }
+            });
+        }
+
+        private static void InvokeDownloadCallbackSafe(Action<bool, string> callback, bool ok, string message)
+        {
+            if (callback == null) return;
+            try
+            {
+                callback(ok, message ?? string.Empty);
+            }
+            catch (Exception ex)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning($"[HistoricalCardIndexStore] 历史数据包下载回调异常: {ex.Message}");
+            }
+        }
+
+        private static string ResolveDownloadServerBaseUrl(string serverBaseUrl)
+        {
+            string raw = string.IsNullOrWhiteSpace(serverBaseUrl)
+                ? NameAuth.GetServerBaseUrl()
+                : serverBaseUrl;
+            if (string.IsNullOrWhiteSpace(raw))
+                return string.Empty;
+
+            string trimmed = raw.Trim().TrimEnd('/');
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri uri))
+                return string.Empty;
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Empty;
+            }
+            return trimmed;
+        }
+
+        private static string ResolvePackWriteTargetPath()
+        {
+            string cfgDir = null;
+            try { cfgDir = Paths.ConfigPath; } catch { }
+            if (string.IsNullOrWhiteSpace(cfgDir))
+                cfgDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory ?? ".", "BepInEx", "config");
+            return Path.GetFullPath(Path.Combine(cfgDir, PackFileName));
+        }
+
+        private static bool IsValidPackMagic(byte[] header)
+        {
+            if (header == null || header.Length < ExpectedMagic.Length)
+                return false;
+            for (int i = 0; i < ExpectedMagic.Length; i++)
+            {
+                if (header[i] != ExpectedMagic[i])
+                    return false;
+            }
+            return true;
+        }
+
+        private static void TryDeleteFileQuietly(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try
+            {
+                if (File.Exists(path))
+                    File.Delete(path);
+            }
+            catch
+            {
             }
         }
 

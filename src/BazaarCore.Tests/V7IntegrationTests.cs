@@ -606,11 +606,12 @@ public sealed class V7IntegrationTests
             Assert.DoesNotContain(exitLvlSubOut.Events, e => e is GameSimEventPlayerIncomeGained);
         }
 
-        // LevelUp 完成后恢复 Day 6 Hour 1 Choice：v17.3 门票新规下双持 CrashSite + Jungle 门票均在次日 Hour 1 开放入口（常规 3 + 2 张免费入口卡）
+        // LevelUp 完成后恢复 Day 6 Hour 1 Choice：前十天严格遵循原版固定探索日规则，仅下发当日 CrashSite 单入口（常规 3 + 1 张免费入口卡）
         Assert.Equal(ERunState.Choice, run.State);
         Assert.Equal(6u, run.Day);
         Assert.Equal(1u, run.Hour);
-        Assert.Equal(5, run.SelectionSet.Count);
+        Assert.Equal(4, run.SelectionSet.Count);
+        Assert.DoesNotContain(run.SelectionSet, id => string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.JungleExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
         Assert.True(run.PlayerAttributes[EPlayerAttributeType.Gold] >= goldBeforeLvlPick);
 
         var crashRoomChoice = run.SelectionSet
@@ -642,8 +643,8 @@ public sealed class V7IntegrationTests
         Assert.Equal(2u, run.Hour);
 
         // 6b. Day 8 Hour 6 持 Jungle + TinyWorld 双票跨日到 Day 9 Hour 1：
-        //     两张门票对应的 Jungle 与 TinyWorld 入口均开放；若玩家改选常规商店跳过，两张门票完整保留到后续日期，
-        //     直至于 Day 10 Hour 1 仍可自选进入 Tiny World 并严格仅消耗 Tiny World 门票
+        //     前十天严格遵循原版固定探索日规则，Day 9 仅开放 Jungle 神庙单入口（绝不提前开放 TinyWorld）；
+        //     若玩家改选常规商店跳过，两张门票完整保留到后续日期，Day 10 Hour 1 仅开放 TinyWorld 单入口并严格仅消耗 Tiny World 门票
         var tinyTicket = AddOwnedItem(run, ov.Repo, ov.Pool, CardPool.TinyWorldExpeditionTicketId, EInventorySection.Stash, slot: 2);
         run.Defeats = Math.Max(run.Defeats, 8u - run.Victories);
         Assert.Null(engine.Handle(new CheatCommand { Args = new List<string> { "day", "8" } }).Error);
@@ -662,9 +663,9 @@ public sealed class V7IntegrationTests
         Assert.Equal(ERunState.Choice, run.State);
         Assert.Equal(9u, run.Day);
         Assert.Equal(1u, run.Hour);
-        Assert.Equal(5, run.SelectionSet.Count);
+        Assert.Equal(4, run.SelectionSet.Count);
         Assert.Contains(run.SelectionSet, id => string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.JungleExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(run.SelectionSet, id => string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.TinyWorldExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(run.SelectionSet, id => string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.TinyWorldExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
 
         // 跳过探险入口卡（改选常规遭遇再退场）-> 两张门票均不销毁
         var regularPickId = run.SelectionSet.First(id => !CardPool.IsExpeditionRoomTemplate(run.Cards[id].TemplateId.ToString()));
@@ -672,7 +673,7 @@ public sealed class V7IntegrationTests
         Assert.True(run.Cards.ContainsKey(jungleTicketReserve.InstanceId));
         Assert.True(run.Cards.ContainsKey(tinyTicket.InstanceId));
 
-        // 跳到 Day 9 Hour 6 跨日进入 Day 10 Hour 1 -> 两张未消费门票对应入口仍可自选，点击进入 TinyWorld 仅消耗 TinyWorld 门票
+        // 跳到 Day 9 Hour 6 跨日进入 Day 10 Hour 1 -> 前十天原规则仅开放当日 TinyWorld 单入口，点击进入仅消耗 TinyWorld 门票并保留 Jungle 门票
         run.Defeats = Math.Max(run.Defeats, 9u - run.Victories);
         Assert.Null(engine.Handle(new CheatCommand { Args = new List<string> { "day", "9" } }).Error);
         Assert.Null(engine.Handle(new CheatCommand { Args = new List<string> { "hour", ov.Mode.HoursInADay.ToString() } }).Error);
@@ -695,7 +696,8 @@ public sealed class V7IntegrationTests
         Assert.Equal(ERunState.Choice, run.State);
         Assert.Equal(10u, run.Day);
         Assert.Equal(1u, run.Hour);
-        Assert.Equal(5, run.SelectionSet.Count);
+        Assert.Equal(4, run.SelectionSet.Count);
+        Assert.DoesNotContain(run.SelectionSet, id => string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.JungleExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
         var tinyRoomChoice = run.SelectionSet
             .Select(id => run.Cards[id])
             .Single(c => string.Equals(c.TemplateId.ToString(), CardPool.TinyWorldExpeditionRoomId, StringComparison.OrdinalIgnoreCase));

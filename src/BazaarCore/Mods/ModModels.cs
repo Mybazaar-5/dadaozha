@@ -623,10 +623,22 @@ public sealed class CustomCardDefinition
             var lastTooltipIds = allTooltipIds != null ? new List<int>(allTooltipIds) : new List<int>();
             bool started = false;
             string startTierNorm = string.IsNullOrWhiteSpace(StartingTier) ? "Bronze" : StartingTier.Trim();
+            CardTier parsedStartTier = TierHelper.ParseTier(startTierNorm, CardTier.Bronze);
 
             foreach (var tierName in new[] { "Bronze", "Silver", "Gold", "Diamond", "Legendary" })
             {
+                CardTier curTier = TierHelper.ParseTier(tierName, CardTier.Bronze);
                 bool hasExplicit = Tiers.TryGetValue(tierName, out var tv) && tv != null;
+                if (hasExplicit && curTier < parsedStartTier)
+                {
+                    // 低于 StartingTier 且仅包含 BuyPrice/SellPrice 的空定价阶（如旧版工坊自动定价误写入的 Bronze）不得激活空阶，
+                    // 否则该阶缺失 CooldownMax/ChargeAmount/Custom_0 会导致 Gate 7 占位符渲染 "?" 阻断全部非青铜起步克隆卡。
+                    bool hasNonPriceAttr = tv!.Attributes != null && tv.Attributes.Keys.Any(k =>
+                        !string.Equals(k, "BuyPrice", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(k, "SellPrice", StringComparison.OrdinalIgnoreCase));
+                    if (!hasNonPriceAttr)
+                        hasExplicit = false;
+                }
                 if (hasExplicit || string.Equals(tierName, startTierNorm, StringComparison.OrdinalIgnoreCase))
                     started = true;
 

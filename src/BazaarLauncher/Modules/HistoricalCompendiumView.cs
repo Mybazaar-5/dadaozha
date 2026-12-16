@@ -18,17 +18,16 @@ using UnityEngine.UI;
 namespace BazaarLauncher.Modules.Historical;
 
 /// <summary>
-/// PC 游戏本体级全屏嵌入式「历史图鉴」主视图（对标巴扎++原生融合体验）：
-/// - 3 层独立子 Canvas 物理隔离（TopAndHeroChromeCanvas / CenterGridCanvas / RightStageCanvas），
-///   杜绝滑动或切卡脏链波及外层与相邻面板；
-/// - 严守 Rule D 原生融合规范（全屏独立分层画布、自研暗金矢量描边、零层级越界）；
-/// - 0 空闲 Update 轮询（仅在搜索输入防抖或滚动压测时按需启动轻量协程）；
-/// - 附魔芯片 100% 原版纯净展示，绝无任何灰字来源提示；
-/// - 全部玩家可见文案采用极简人话，零工程术语。
+/// PC 游戏本体级全屏嵌入式「历史图鉴」主视图（巴扎++ 原版融合架构）：
+/// - 0 处冷蓝网页色，全面接入 BazaarNativeSkin（暖棕皮革 + 原版金属金框 + 原版饰纹分割线 + 静谧深褐炭真卡墙）；
+/// - 4 层物理隔离 Sub-Canvas（LeftFilterRailCanvas / CardWallCanvas / InspectionModalCanvas / OverlayDrawersAndToastCanvas）；
+/// - 左侧 22% 窄筛选栏 + 右侧 78% 纯净真卡陈列墙 + 点击卡牌弹出半透明通透暗幕检视大舞台；
+/// - 大舞台顶部原版「历史版本切换胶片轴」+ 精简对比芯片，中央通透悬浮放大 2D 真卡与脱管原生 CardTooltipController，
+///   底部 5 阶原版色 + 13 附魔纯净芯片（0 灰字提示）+ 整屏唯一鎏金主按钮；
+/// - 严守 Rule D/H/J/M 与空闲 0 Update 轮询（仅在搜索防抖与 Toast 展示时按需启动轻量协程）。
 /// </summary>
 internal sealed class HistoricalCompendiumView : IDisposable
 {
-    // ── 英雄元数据定义（顺序贴合玩家高频直觉，HeroMask 严格对齐 1u << (int)EHero）──
     private readonly struct HeroRailSpec
     {
         public readonly string Key;
@@ -36,31 +35,29 @@ internal sealed class HistoricalCompendiumView : IDisposable
         public readonly string ShortGlyph;
         public readonly EHero? HeroEnum;
         public readonly uint MaskBit;
-        public readonly Color AccentColor;
 
-        public HeroRailSpec(string key, string displayZh, string shortGlyph, EHero? heroEnum, uint maskBit, Color accentColor)
+        public HeroRailSpec(string key, string displayZh, string shortGlyph, EHero? heroEnum, uint maskBit)
         {
             Key = key;
             DisplayZh = displayZh;
             ShortGlyph = shortGlyph;
             HeroEnum = heroEnum;
             MaskBit = maskBit;
-            AccentColor = accentColor;
         }
     }
 
     private static readonly HeroRailSpec[] HeroSpecs =
     {
-        new("All", "全部", "全", null, 0u, new Color(0.95f, 0.80f, 0.38f, 1f)),
-        new("Vanessa", "瓦内莎", "瓦", EHero.Vanessa, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Vanessa), new Color(0.88f, 0.34f, 0.30f, 1f)),
-        new("Pygmalien", "皮格", "皮", EHero.Pygmalien, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Pygmalien), new Color(0.94f, 0.72f, 0.28f, 1f)),
-        new("Dooley", "杜利", "杜", EHero.Dooley, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Dooley), new Color(0.32f, 0.76f, 0.94f, 1f)),
-        new("Mak", "马克", "马", EHero.Mak, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Mak), new Color(0.46f, 0.84f, 0.42f, 1f)),
-        new("Stelle", "斯黛尔", "斯", EHero.Stelle, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Stelle), new Color(0.96f, 0.62f, 0.28f, 1f)),
-        new("Jules", "朱尔斯", "朱", EHero.Jules, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Jules), new Color(0.84f, 0.48f, 0.86f, 1f)),
-        new("Karnok", "卡诺克", "卡", EHero.Karnok, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Karnok), new Color(0.76f, 0.32f, 0.44f, 1f)),
-        new("Hero8", "双龙", "龙", EHero.Hero8, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Hero8), new Color(0.96f, 0.48f, 0.36f, 1f)),
-        new("Common", "通用", "通", EHero.Common, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Common), new Color(0.72f, 0.78f, 0.86f, 1f)),
+        new("All", "全部", "全", null, 0u),
+        new("Vanessa", "瓦内莎", "瓦", EHero.Vanessa, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Vanessa)),
+        new("Pygmalien", "皮格", "皮", EHero.Pygmalien, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Pygmalien)),
+        new("Dooley", "杜利", "杜", EHero.Dooley, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Dooley)),
+        new("Mak", "马克", "马", EHero.Mak, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Mak)),
+        new("Stelle", "斯黛尔", "斯", EHero.Stelle, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Stelle)),
+        new("Jules", "朱尔斯", "朱", EHero.Jules, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Jules)),
+        new("Karnok", "卡诺克", "卡", EHero.Karnok, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Karnok)),
+        new("Hero8", "双龙", "龙", EHero.Hero8, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Hero8)),
+        new("Common", "通用", "通", EHero.Common, HistoricalCardIndexStore.GetHeroMaskBit(EHero.Common)),
     };
 
     private readonly struct EnchantChipSpec
@@ -81,23 +78,23 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
     private static readonly EnchantChipSpec[] EnchantOrder =
     {
-        new(null, "", "无附魔", new Color(0.68f, 0.74f, 0.84f, 1f)),
+        new(null, "", "无附魔", new Color(0.76f, 0.68f, 0.56f, 1f)),
         new(EEnchantmentType.Fiery, "Fiery", "炽烈", new Color(0.96f, 0.44f, 0.22f, 1f)),
-        new(EEnchantmentType.Toxic, "Toxic", "剧毒", new Color(0.42f, 0.86f, 0.34f, 1f)),
-        new(EEnchantmentType.Heavy, "Heavy", "沉重", new Color(0.74f, 0.56f, 0.36f, 1f)),
-        new(EEnchantmentType.Icy, "Icy", "寒冰", new Color(0.40f, 0.86f, 0.98f, 1f)),
-        new(EEnchantmentType.Turbo, "Turbo", "迅捷", new Color(0.32f, 0.92f, 0.82f, 1f)),
-        new(EEnchantmentType.Shielded, "Shielded", "护盾", new Color(0.94f, 0.78f, 0.34f, 1f)),
-        new(EEnchantmentType.Restorative, "Restorative", "恢复", new Color(0.46f, 0.92f, 0.58f, 1f)),
-        new(EEnchantmentType.Deadly, "Deadly", "致命", new Color(0.94f, 0.32f, 0.40f, 1f)),
-        new(EEnchantmentType.Radiant, "Radiant", "辉耀", new Color(0.98f, 0.94f, 0.62f, 1f)),
-        new(EEnchantmentType.Obsidian, "Obsidian", "黑曜石", new Color(0.68f, 0.44f, 0.92f, 1f)),
-        new(EEnchantmentType.Shiny, "Shiny", "闪耀", new Color(0.56f, 0.84f, 1.00f, 1f)),
-        new(EEnchantmentType.Golden, "Golden", "黄金", new Color(0.98f, 0.82f, 0.28f, 1f)),
-        new(EEnchantmentType.Mossy, "Mossy", "青苔", new Color(0.48f, 0.78f, 0.44f, 1f)),
-        new(EEnchantmentType.Ethereal, "Ethereal", "空灵", new Color(0.70f, 0.76f, 0.98f, 1f)),
-        new(EEnchantmentType.Mystical, "Mystical", "神秘", new Color(0.78f, 0.52f, 0.96f, 1f)),
-        new(EEnchantmentType.Tiny, "Tiny", "微缩", new Color(0.84f, 0.68f, 0.94f, 1f)),
+        new(EEnchantmentType.Toxic, "Toxic", "剧毒", new Color(0.46f, 0.86f, 0.36f, 1f)),
+        new(EEnchantmentType.Heavy, "Heavy", "沉重", new Color(0.78f, 0.58f, 0.36f, 1f)),
+        new(EEnchantmentType.Icy, "Icy", "寒冰", new Color(0.46f, 0.86f, 0.96f, 1f)),
+        new(EEnchantmentType.Turbo, "Turbo", "迅捷", new Color(0.36f, 0.88f, 0.78f, 1f)),
+        new(EEnchantmentType.Shielded, "Shielded", "护盾", new Color(0.94f, 0.78f, 0.36f, 1f)),
+        new(EEnchantmentType.Restorative, "Restorative", "恢复", new Color(0.50f, 0.88f, 0.54f, 1f)),
+        new(EEnchantmentType.Deadly, "Deadly", "致命", new Color(0.94f, 0.34f, 0.38f, 1f)),
+        new(EEnchantmentType.Radiant, "Radiant", "辉耀", new Color(0.98f, 0.92f, 0.60f, 1f)),
+        new(EEnchantmentType.Obsidian, "Obsidian", "黑曜石", new Color(0.72f, 0.48f, 0.90f, 1f)),
+        new(EEnchantmentType.Shiny, "Shiny", "闪耀", new Color(0.62f, 0.84f, 0.98f, 1f)),
+        new(EEnchantmentType.Golden, "Golden", "黄金", new Color(0.98f, 0.82f, 0.30f, 1f)),
+        new(EEnchantmentType.Mossy, "Mossy", "青苔", new Color(0.52f, 0.78f, 0.44f, 1f)),
+        new(EEnchantmentType.Ethereal, "Ethereal", "空灵", new Color(0.78f, 0.76f, 0.92f, 1f)),
+        new(EEnchantmentType.Mystical, "Mystical", "神秘", new Color(0.82f, 0.54f, 0.92f, 1f)),
+        new(EEnchantmentType.Tiny, "Tiny", "微缩", new Color(0.86f, 0.70f, 0.88f, 1f)),
     };
 
     private static readonly ETier[] AllTiers =
@@ -105,44 +102,21 @@ internal sealed class HistoricalCompendiumView : IDisposable
         ETier.Bronze, ETier.Silver, ETier.Gold, ETier.Diamond, ETier.Legendary
     };
 
-    // ── 巴扎航海暗金视觉色板（严格对齐原版 Options 与虚拟网格，禁用泥黄色块）──
-    private static readonly Color ColBackdrop = new(0.025f, 0.036f, 0.062f, 0.90f);
-    private static readonly Color ColShellBg = new(0.048f, 0.068f, 0.112f, 0.97f);
-    private static readonly Color ColTopBarBg = new(0.062f, 0.088f, 0.145f, 0.98f);
-    private static readonly Color ColRailBg = new(0.042f, 0.060f, 0.100f, 0.95f);
-    private static readonly Color ColGridWellBg = new(0.034f, 0.048f, 0.082f, 0.92f);
-    private static readonly Color ColStageBg = new(0.056f, 0.078f, 0.128f, 0.96f);
-    private static readonly Color ColSubPanelBg = new(0.038f, 0.054f, 0.092f, 0.90f);
-    private static readonly Color ColCardPedestalBg = new(0.026f, 0.038f, 0.068f, 0.92f);
-    private static readonly Color ColDrawerBg = new(0.054f, 0.076f, 0.128f, 0.99f);
+    // 柔和红绿 Diff 色（与暖棕羊皮纸基底和谐相融，0 冷蓝）
+    private static readonly Color ColDiffAddedBg = new(0.11f, 0.25f, 0.14f, 0.92f);
+    private static readonly Color ColDiffAddedText = new(0.64f, 0.93f, 0.60f, 1.00f);
+    private static readonly Color ColDiffRemovedBg = new(0.32f, 0.12f, 0.11f, 0.92f);
+    private static readonly Color ColDiffRemovedText = new(0.97f, 0.56f, 0.50f, 1.00f);
+    private static readonly Color ColDiffChangedBg = new(0.31f, 0.22f, 0.10f, 0.92f);
+    private static readonly Color ColDiffChangedText = new(0.97f, 0.82f, 0.44f, 1.00f);
+    private static readonly Color ColDiffSameBg = new(0.11f, 0.085f, 0.065f, 0.66f);
 
-    private static readonly Color ColGoldBorder = new(0.86f, 0.71f, 0.32f, 0.52f);
-    private static readonly Color ColGoldBright = new(0.98f, 0.84f, 0.42f, 1.00f);
-    private static readonly Color ColSubtleBorder = new(0.32f, 0.44f, 0.62f, 0.34f);
-    private static readonly Color ColTextPrimary = new(0.96f, 0.93f, 0.86f, 1.00f);
-    private static readonly Color ColTextMuted = new(0.66f, 0.74f, 0.84f, 0.92f);
-    private static readonly Color ColTextDim = new(0.48f, 0.56f, 0.68f, 0.85f);
-
-    private static readonly Color ColPillNormal = new(0.095f, 0.132f, 0.210f, 0.92f);
-    private static readonly Color ColPillActive = new(0.240f, 0.215f, 0.115f, 0.98f);
-    private static readonly Color ColPillEmerald = new(0.075f, 0.265f, 0.185f, 0.96f);
-    private static readonly Color ColEmeraldBright = new(0.46f, 0.95f, 0.68f, 1.00f);
-    private static readonly Color ColAmberBg = new(0.275f, 0.185f, 0.075f, 0.96f);
-    private static readonly Color ColAmberText = new(0.99f, 0.78f, 0.36f, 1.00f);
-
-    private static readonly Color ColDiffAddedBg = new(0.07f, 0.23f, 0.14f, 0.86f);
-    private static readonly Color ColDiffAddedText = new(0.56f, 0.96f, 0.68f, 1.00f);
-    private static readonly Color ColDiffRemovedBg = new(0.27f, 0.09f, 0.11f, 0.86f);
-    private static readonly Color ColDiffRemovedText = new(0.99f, 0.60f, 0.62f, 1.00f);
-    private static readonly Color ColDiffChangedBg = new(0.25f, 0.18f, 0.07f, 0.84f);
-    private static readonly Color ColDiffChangedText = new(0.98f, 0.84f, 0.44f, 1.00f);
-    private static readonly Color ColDiffSameBg = new(0.055f, 0.076f, 0.122f, 0.52f);
-
-    private sealed class HeroRailButtonSlot
+    private sealed class HeroBadgeSlot
     {
         public HeroRailSpec Spec;
         public Button Button;
         public Image BgImage;
+        public Image BorderImage;
         public Image RingImage;
         public Image PortraitImage;
         public TextMeshProUGUI GlyphText;
@@ -157,6 +131,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         public Image BgImage;
         public Image BorderImage;
         public TextMeshProUGUI LabelText;
+        public bool IsActive;
     }
 
     private sealed class TimelinePillSlot
@@ -193,7 +168,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         public TextMeshProUGUI LabelText;
     }
 
-    // ── 原生音效与英雄肖像静态缓存 ────────────────────────────────────────────
+    // ── 原生音效与英雄头像共享缓存 ────────────────────────────────────────────
     private static bool _audioChecked;
     private static EventReference _cachedClickSfx;
     private static bool _hasCachedClickSfx;
@@ -210,55 +185,69 @@ internal sealed class HistoricalCompendiumView : IDisposable
     private readonly HistoricalCardIndexStore _store;
     private readonly HistoricalPreviewThumbPipeline _thumbs;
     private readonly Action _onRequestClose;
+    private readonly Action _onRequestRetryPack;
     private readonly Func<string> _resolveApplyHintText;
 
     private TMP_FontAsset _font;
-
-    // 程序化 9-slice 共享精灵（Dispose 时统一销毁）
-    private Texture2D _texRounded;
-    private Texture2D _texBorder;
-    private Texture2D _texPill;
     private Texture2D _texCircle;
-    private Sprite _spriteRounded;
-    private Sprite _spriteBorder;
-    private Sprite _spritePill;
+    private Texture2D _texSoftGlow;
     private Sprite _spriteCircle;
+    private Sprite _spriteSoftGlow;
 
-    // 根画布与 3 独立 Sub-Canvas
+    // 皮肤变更热刷记录
+    private readonly List<(Image Bg, Image Frame, Color Tint, float Ppu)> _skinnedPanels = new(12);
+    private readonly List<(Image Img, float Alpha)> _skinnedDividers = new(8);
+    private Image _railCloseIconImg;
+    private TextMeshProUGUI _railCloseFallbackTxt;
+    private Image _searchIconImg;
+    private Image _presetDropdownIconImg;
+    private Image _modalCloseIconImg;
+    private TextMeshProUGUI _modalCloseFallbackTxt;
+
+    // 根画布与 4 独立 Sub-Canvas
     private GameObject _rootGo;
     private Canvas _rootCanvas;
     private CanvasGroup _rootCanvasGroup;
     private RectTransform _mainFrameRect;
-    private RectTransform _topAndHeroRoot;
-    private RectTransform _centerGridRoot;
-    private RectTransform _rightStageRoot;
+    private RectTransform _leftRailRoot;
+    private RectTransform _cardWallRoot;
+    private RectTransform _inspectCanvasRoot;
+    private RectTransform _overlayRoot;
 
-    // 顶栏控件
-    private Button _enabledDrawerBtn;
-    private Image _enabledDrawerBtnBg;
-    private TextMeshProUGUI _enabledDrawerBtnText;
+    // 左侧 22% 窄筛选栏控件
+    private TextMeshProUGUI _railSubtitleText;
     private TMP_InputField _searchInput;
     private GameObject _searchClearBtnGo;
+    private readonly List<HeroBadgeSlot> _heroSlots = new(10);
     private readonly List<PillButtonSlot> _categorySlots = new(3);
     private readonly List<PillButtonSlot> _sizeSlots = new(3);
     private PillButtonSlot _onlyChangedSlot;
+    private PillButtonSlot _onlyEnabledSlot;
     private Button _presetDrawerBtn;
     private Image _presetDrawerBtnBg;
     private TextMeshProUGUI _presetDrawerBtnText;
-    private TextMeshProUGUI _resultCountText;
-    private Button _closeBtn;
-
-    // 左侧英雄轨
-    private readonly List<HeroRailButtonSlot> _heroSlots = new(12);
-    private PillButtonSlot _onlyEnabledSlot;
+    private Button _clearAllBtn;
+    private Image _clearAllBtnBg;
+    private TextMeshProUGUI _clearAllBtnText;
+    private TextMeshProUGUI _railHintText;
     private bool _heroPortraitsKickstarted;
 
-    // 中部虚拟化网格 + 空态
+    // 右侧 78% 纯净真卡墙控件
+    private TextMeshProUGUI _wallSummaryText;
+    private Button _enabledDrawerBtn;
+    private Image _enabledDrawerBtnBg;
+    private TextMeshProUGUI _enabledDrawerBtnText;
     private HistoricalVirtualizedCardGrid _grid;
     private GameObject _emptyStateGo;
-    private TextMeshProUGUI _emptyStateText;
+    private GameObject _loadingOverlayGo;
+    private TextMeshProUGUI _loadingOverlayText;
+    private GameObject _errorOverlayGo;
+    private TextMeshProUGUI _errorOverlayText;
 
-    // 右侧主舞台与控件
+    // 半透明通透暗幕检视大舞台控件
+    private GameObject _inspectModalGo;
+    private CanvasGroup _inspectModalGroup;
+    private RectTransform _inspectStageFrameRect;
     private HistoricalPreviewStage _stage;
     private Button _prevVersionBtn;
     private Button _nextVersionBtn;
@@ -266,9 +255,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
     private RectTransform _timelineContent;
     private readonly List<TimelinePillSlot> _timelineSlots = new(16);
     private TextMeshProUGUI _stageSubtitleText;
+    private RectTransform _diffChipsRowRoot;
     private PillButtonSlot _foilToggleSlot;
+    private Button _compareToggleBtn;
+    private Image _compareToggleBg;
+    private TextMeshProUGUI _compareToggleText;
 
-    // 舞台模式容器（真卡预览 vs 并排对比）
+    // 大舞台双模式容器（通透真卡舞台 vs 红绿并排 Diff）
     private GameObject _previewModeRoot;
     private GameObject _compareModeRoot;
     private RectTransform _stageCardSlotRect;
@@ -276,7 +269,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
     private RectTransform _stageTooltipViewport;
     private RectTransform _stageTooltipContent;
 
-    // 并排红绿 Diff 视图控件
+    // 红绿并排 Diff 视图控件
     private TextMeshProUGUI _compareHeaderText;
     private RectTransform _compareSummaryChipsRoot;
     private TextMeshProUGUI _compareHistoryTitleText;
@@ -286,18 +279,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
     private ScrollRect _compareHistoryScroll;
     private ScrollRect _compareCurrentScroll;
     private GameObject _compareSameNoticeGo;
-    private TextMeshProUGUI _compareSameNoticeText;
 
-    // 5 阶 + 13 附魔 + 差异栏 + 底部操作条
+    // 大舞台底部操作条：5 阶原版色 + 13 附魔纯净区 + 整屏唯一鎏金主按钮
     private readonly List<TierButtonSlot> _tierSlots = new(5);
-    private GameObject _enchantSectionGo;
-    private RectTransform _enchantGridRoot;
+    private RectTransform _enchantScrollContent;
+    private GameObject _enchantScrollGo;
     private GameObject _skillNoEnchantNoticeGo;
     private readonly List<EnchantChipSlot> _enchantSlots = new(18);
-    private RectTransform _diffChipsRowRoot;
-    private Button _compareToggleBtn;
-    private Image _compareToggleBg;
-    private TextMeshProUGUI _compareToggleText;
     private TextMeshProUGUI _applyStatusMainText;
     private TextMeshProUGUI _applyStatusSubText;
     private Button _primaryActionBtn;
@@ -305,15 +293,20 @@ internal sealed class HistoricalCompendiumView : IDisposable
     private Image _primaryActionBorder;
     private TextMeshProUGUI _primaryActionText;
 
-    // 浮层抽屉（挂载于 TopAndHeroChromeCanvas 末位，不调用 SetAsLastSibling）
+    // 暖棕金边浮层抽屉 + 顶部 Toast 横幅（挂载于 OverlayDrawersAndToastCanvas，0 SetAsLastSibling）
     private GameObject _drawerBackdropGo;
     private GameObject _presetDrawerGo;
     private RectTransform _presetListContent;
     private GameObject _enabledDrawerGo;
     private RectTransform _enabledListContent;
     private TextMeshProUGUI _enabledDrawerHeaderText;
+    private GameObject _toastBannerGo;
+    private CanvasGroup _toastBannerGroup;
+    private Image _toastBannerBg;
+    private Image _toastBannerBorder;
+    private TextMeshProUGUI _toastBannerText;
 
-    // 筛选与预览状态
+    // 筛选与检视状态
     private int[] _filteredIndices = Array.Empty<int>();
     private int _filteredCount;
     private string _searchQuery = string.Empty;
@@ -330,17 +323,24 @@ internal sealed class HistoricalCompendiumView : IDisposable
     private EEnchantmentType? _selectedEnchantment;
     private bool _isFoil;
     private bool _isCompareMode;
+    private bool _isInspectModalOpen;
+    private int _lastClickHandledFrame = -1;
 
-    // 防抖与动画协程状态
+    // 协程与动画句柄
     private Coroutine _searchDebounceCo;
+    private Coroutine _toastCo;
     private string _pendingSearchText = string.Empty;
     private bool _suppressSearchEvent;
     private Tween _openFadeTween;
     private Tween _openScaleTween;
+    private Tween _inspectFadeTween;
+    private Tween _inspectScaleTween;
     private bool _isVisible;
+    private bool _isPackDownloading;
     private bool _disposed;
 
     public bool IsVisible => _isVisible && !_disposed && _rootGo != null && _rootGo.activeSelf;
+    public bool IsInspectModalOpen => _isInspectModalOpen && _inspectModalGo != null && _inspectModalGo.activeSelf;
     public bool IsSearchInputFocused => _searchInput != null && _searchInput.isFocused;
     public bool HasAnyDrawerOpen =>
         (_presetDrawerGo != null && _presetDrawerGo.activeSelf)
@@ -357,15 +357,18 @@ internal sealed class HistoricalCompendiumView : IDisposable
         HistoricalCardIndexStore store,
         HistoricalPreviewThumbPipeline thumbs,
         Action onRequestClose,
+        Action onRequestRetryPack,
         Func<string> resolveApplyHintText)
     {
         _coroutineHost = coroutineHost;
         _store = store ?? HistoricalCardIndexStore.Instance;
         _thumbs = thumbs ?? HistoricalPreviewThumbPipeline.Instance;
         _onRequestClose = onRequestClose;
+        _onRequestRetryPack = onRequestRetryPack;
         _resolveApplyHintText = resolveApplyHintText;
 
         _store.SelectionsChanged += HandleSelectionsChanged;
+        BazaarNativeSkin.OnSkinUpdated += HandleNativeSkinUpdated;
     }
 
     // ── 生命周期：懒构建 / 显示 / 隐藏 / 销毁 ─────────────────────────────────
@@ -374,23 +377,27 @@ internal sealed class HistoricalCompendiumView : IDisposable
     {
         if (_rootGo != null || _disposed) return;
 
-        _font = ResolveBestUiFont();
-        BuildSharedSprites();
-        BuildRootAndSubCanvases();
-        BuildTopBar();
-        BuildLeftHeroRail();
-        BuildCenterGridPanel();
-        BuildRightStagePanel();
-        BuildOverlayDrawers();
+        BazaarNativeSkin.EnsureInitialized();
+        BazaarNativeSkin.EnsureRequested();
 
+        _font = ResolveBestUiFont();
+        BuildUtilitySprites();
+        BuildRootAndSubCanvases();
+        BuildLeftFilterRail();
+        BuildRightCardWall();
+        BuildInspectionModalOverlay();
+        BuildOverlayDrawersAndToast();
+
+        RefreshAllNativeSkinWidgets();
         _rootGo.SetActive(false);
     }
 
-    public void Show(uint? initialHeroMask = null, string initialTemplateIdOrQuery = null)
+    public void Show(uint? initialHeroMask = null, string initialTemplateIdOrQuery = null, bool openInspectIfTarget = true)
     {
         if (_disposed) return;
 
-        _store.EnsureLoaded();
+        BazaarNativeSkin.EnsureInitialized();
+        BazaarNativeSkin.EnsureRequested();
         EnsureBuilt();
         if (_rootGo == null) return;
 
@@ -408,33 +415,102 @@ internal sealed class HistoricalCompendiumView : IDisposable
         }
 
         CloseDrawers();
+        CloseInspectionModal(playSound: false);
+
         _rootGo.SetActive(true);
         _isVisible = true;
 
         PlayOpenAnimation();
         KickstartHeroPortraitsIfNeeded();
-
         SyncAllFilterVisuals();
-        bool alreadyRendered = ApplyFilterAndRefreshGrid(preserveCurrentSelection: string.IsNullOrWhiteSpace(initialTemplateIdOrQuery));
 
-        if (!string.IsNullOrWhiteSpace(initialTemplateIdOrQuery))
+        if (_store.IsLoaded)
         {
-            SelectCardByTemplateIdOrQuery(initialTemplateIdOrQuery);
+            SetPackLoadingState(isLoading: false, errorMessage: null);
+            ApplyFilterAndRefreshGrid(preserveCurrentSelection: string.IsNullOrWhiteSpace(initialTemplateIdOrQuery));
+
+            if (!string.IsNullOrWhiteSpace(initialTemplateIdOrQuery))
+            {
+                SelectCardByTemplateIdOrQuery(initialTemplateIdOrQuery, openModal: openInspectIfTarget);
+            }
         }
-        else if (!alreadyRendered)
+        else
         {
-            if (string.IsNullOrEmpty(_selectedTemplateId) && _filteredCount > 0)
-            {
-                SelectEntryByRawIndex(_filteredIndices[0]);
-            }
-            else if (!string.IsNullOrEmpty(_selectedTemplateId))
-            {
-                LoadAndRenderCard(_selectedTemplateId, preserveRevision: true);
-            }
+            SetPackLoadingState(isLoading: true, errorMessage: null);
         }
 
         RefreshApplyHintText();
         RefreshEnabledSummaryUi();
+    }
+
+    public void SetPackLoadingState(bool isLoading, string errorMessage)
+    {
+        _isPackDownloading = isLoading;
+        if (_loadingOverlayGo != null)
+        {
+            _loadingOverlayGo.SetActive(isLoading);
+            if (isLoading && _loadingOverlayText != null)
+            {
+                _loadingOverlayText.text = "正在准备历史版本图鉴资料，请稍候...";
+            }
+        }
+
+        bool hasError = !isLoading && !string.IsNullOrWhiteSpace(errorMessage);
+        if ((isLoading || hasError) && _emptyStateGo != null)
+        {
+            _emptyStateGo.SetActive(false);
+        }
+        if (_errorOverlayGo != null)
+        {
+            _errorOverlayGo.SetActive(hasError);
+            if (hasError && _errorOverlayText != null)
+            {
+                _errorOverlayText.text = errorMessage;
+            }
+        }
+        if (hasError)
+        {
+            ShowToast(errorMessage, isError: true, durationSec: 4.5f);
+        }
+        if (!isLoading && !hasError && _store.IsLoaded)
+        {
+            ApplyFilterAndRefreshGrid(preserveCurrentSelection: true);
+            RefreshEnabledSummaryUi();
+        }
+    }
+
+    public void ShowToast(string message, bool isError = false, float durationSec = 3.2f)
+    {
+        if (_disposed || _toastBannerGo == null || string.IsNullOrWhiteSpace(message)) return;
+        StopToastRoutine();
+
+        _toastBannerText.text = message.Trim();
+        _toastBannerBg.color = isError ? BazaarNativeSkin.ColDangerBg : BazaarNativeSkin.ColPanelSurface;
+        _toastBannerBorder.color = isError ? BazaarNativeSkin.ColDangerText : BazaarNativeSkin.ColAccentGold;
+        _toastBannerText.color = isError ? BazaarNativeSkin.ColDangerText : BazaarNativeSkin.ColInkBright;
+        _toastBannerGo.SetActive(true);
+        if (_toastBannerGroup != null) _toastBannerGroup.alpha = 1f;
+
+        if (_coroutineHost != null && _coroutineHost.isActiveAndEnabled)
+        {
+            _toastCo = _coroutineHost.StartCoroutine(ToastAutoHideRoutine(Mathf.Clamp(durationSec, 1.5f, 8f)));
+        }
+    }
+
+    private IEnumerator ToastAutoHideRoutine(float seconds)
+    {
+        yield return new WaitForSecondsRealtime(seconds);
+        _toastCo = null;
+        if (_toastBannerGo != null) _toastBannerGo.SetActive(false);
+    }
+
+    private void StopToastRoutine()
+    {
+        if (_toastCo != null && _coroutineHost != null)
+        {
+            try { _coroutineHost.StopCoroutine(_toastCo); } catch { }
+        }
+        _toastCo = null;
     }
 
     public void Hide()
@@ -442,9 +518,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
         if (_disposed || _rootGo == null) return;
 
         CloseDrawers();
+        CloseInspectionModal(playSound: false);
         BlurSearchInput();
         StopSearchDebounce();
+        StopToastRoutine();
         KillOpenTweens();
+        KillInspectTweens();
+        if (_toastBannerGo != null) _toastBannerGo.SetActive(false);
 
         _isVisible = false;
         _rootGo.SetActive(false);
@@ -460,8 +540,11 @@ internal sealed class HistoricalCompendiumView : IDisposable
         _disposed = true;
 
         try { _store.SelectionsChanged -= HandleSelectionsChanged; } catch { }
+        try { BazaarNativeSkin.OnSkinUpdated -= HandleNativeSkinUpdated; } catch { }
         StopSearchDebounce();
+        StopToastRoutine();
         KillOpenTweens();
+        KillInspectTweens();
 
         try { _stage?.Dispose(); } catch { }
         _stage = null;
@@ -475,23 +558,18 @@ internal sealed class HistoricalCompendiumView : IDisposable
             _rootGo = null;
         }
 
-        DestroySpriteAndTexture(ref _spriteRounded, ref _texRounded);
-        DestroySpriteAndTexture(ref _spriteBorder, ref _texBorder);
-        DestroySpriteAndTexture(ref _spritePill, ref _texPill);
         DestroySpriteAndTexture(ref _spriteCircle, ref _texCircle);
+        DestroySpriteAndTexture(ref _spriteSoftGlow, ref _texSoftGlow);
     }
 
-    // ── ESC / 交互控制辅助（供 HistoricalCompendiumModule 调用）─────────────────
+    // ── ESC / 大舞台 / 快捷键控制辅助 ─────────────────────────────────────────
 
     public void BlurSearchInput()
     {
         if (_searchInput == null) return;
         try
         {
-            if (_searchInput.isFocused)
-            {
-                _searchInput.DeactivateInputField();
-            }
+            if (_searchInput.isFocused) _searchInput.DeactivateInputField();
             if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject == _searchInput.gameObject)
             {
                 EventSystem.current.SetSelectedGameObject(null);
@@ -517,13 +595,57 @@ internal sealed class HistoricalCompendiumView : IDisposable
         {
             _drawerBackdropGo.SetActive(false);
         }
+        SyncGridInputBlockState();
         UpdateDrawerButtonHighlights();
         return closed;
     }
 
+    public bool OpenInspectionModalForFirstOrSelected(string optionalCardQuery = null)
+    {
+        if (!string.IsNullOrWhiteSpace(optionalCardQuery))
+        {
+            return SelectCardByTemplateIdOrQuery(optionalCardQuery, openModal: true);
+        }
+        if (!string.IsNullOrEmpty(_selectedTemplateId) && IsTemplateInCurrentFiltered(_selectedTemplateId))
+        {
+            OpenInspectionModalForTemplate(_selectedTemplateId, preserveRevision: false);
+            return true;
+        }
+        if (_filteredCount > 0)
+        {
+            SelectEntryByRawIndex(_filteredIndices[0], openModal: true);
+            return true;
+        }
+        return false;
+    }
+
+    public bool CloseInspectionModal(bool playSound = true)
+    {
+        if (!_isInspectModalOpen && (_inspectModalGo == null || !_inspectModalGo.activeSelf))
+        {
+            SyncGridInputBlockState();
+            return false;
+        }
+
+        if (playSound) PlayNativeClickSfx();
+        KillInspectTweens();
+        _isInspectModalOpen = false;
+        if (_inspectModalGo != null) _inspectModalGo.SetActive(false);
+        SyncGridInputBlockState();
+        return true;
+    }
+
+    private void SyncGridInputBlockState()
+    {
+        if (_grid != null)
+        {
+            _grid.IsInputBlocked = _isInspectModalOpen || HasAnyDrawerOpen;
+        }
+    }
+
     public void StepRevision(int delta)
     {
-        if (_currentDetail == null || _currentDetail.Revisions == null || _currentDetail.Revisions.Count <= 1) return;
+        if (!_isInspectModalOpen || _currentDetail == null || _currentDetail.Revisions == null || _currentDetail.Revisions.Count <= 1) return;
         int next = Mathf.Clamp(_selectedRevisionIndex + delta, 0, _currentDetail.Revisions.Count - 1);
         if (next == _selectedRevisionIndex) return;
         SelectRevisionIndex(next, playSound: true);
@@ -546,11 +668,11 @@ internal sealed class HistoricalCompendiumView : IDisposable
         }
         int nextPos = curPos < 0 ? 0 : Mathf.Clamp(curPos + delta, 0, _filteredCount - 1);
         if (nextPos == curPos) return;
-        SelectEntryByRawIndex(_filteredIndices[nextPos]);
+        SelectEntryByRawIndex(_filteredIndices[nextPos], openModal: _isInspectModalOpen);
         _grid?.SelectAndScrollTo(_selectedTemplateId);
     }
 
-    // ── 编程式驱动接口（供 GameDriver op="openhistory" 6 图自动化验证）──────────
+    // ── 编程式驱动接口（100% 兼容 GameDriver op="openhistory" 自动化验收）───────
 
     public void SetHeroFilter(string heroName)
     {
@@ -588,7 +710,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
     }
 
-    public bool SelectCardByTemplateIdOrQuery(string target)
+    public bool SelectCardByTemplateIdOrQuery(string target, bool openModal = true)
     {
         if (string.IsNullOrWhiteSpace(target)) return false;
         _store.EnsureLoaded();
@@ -598,7 +720,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
         string clean = target.Trim();
         int matchedIdx = -1;
 
-        // 1. 精确匹配 TemplateId
         for (int i = 0; i < entries.Length; i++)
         {
             if (string.Equals(entries[i].TemplateId, clean, StringComparison.OrdinalIgnoreCase))
@@ -607,7 +728,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
                 break;
             }
         }
-        // 2. 精确匹配中文名 / 英文名
         if (matchedIdx < 0)
         {
             for (int i = 0; i < entries.Length; i++)
@@ -620,7 +740,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
                 }
             }
         }
-        // 3. 子串包含匹配（中英名与折叠拼音键）
         if (matchedIdx < 0)
         {
             string lower = clean.ToLowerInvariant();
@@ -639,7 +758,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
         if (matchedIdx < 0) return false;
 
         string tid = entries[matchedIdx].TemplateId;
-        // 若目标卡不在当前筛选结果中，自动放宽筛选使其可见并高亮
         if (!IsIndexInCurrentFiltered(matchedIdx))
         {
             _heroMask = 0u;
@@ -653,13 +771,14 @@ internal sealed class HistoricalCompendiumView : IDisposable
             ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
         }
 
-        SelectEntryByRawIndex(matchedIdx);
+        SelectEntryByRawIndex(matchedIdx, openModal: openModal);
         _grid?.SelectAndScrollTo(tid);
         return true;
     }
 
     public bool SelectRevisionByTagOrIndex(string versionTagOrIndex)
     {
+        if (!_isInspectModalOpen) OpenInspectionModalForFirstOrSelected();
         if (_currentDetail == null || _currentDetail.Revisions == null || _currentDetail.Revisions.Count == 0)
             return false;
         if (string.IsNullOrWhiteSpace(versionTagOrIndex)) return false;
@@ -667,7 +786,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
         string clean = versionTagOrIndex.Trim();
         var revs = _currentDetail.Revisions;
 
-        // 快捷关键字：oldest / earliest / current / latest / prev / next
         if (clean.Equals("oldest", StringComparison.OrdinalIgnoreCase) || clean.Equals("earliest", StringComparison.OrdinalIgnoreCase))
         {
             SelectRevisionIndex(0, playSound: false);
@@ -689,7 +807,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
             return true;
         }
 
-        // 先精确匹配 VersionTag 或 StateKey
         for (int i = 0; i < revs.Count; i++)
         {
             if (string.Equals(revs[i].VersionTag, clean, StringComparison.OrdinalIgnoreCase)
@@ -699,8 +816,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
                 return true;
             }
         }
-
-        // 前缀/区间匹配（如 "1.0" 命中 "1.0.0"）
         for (int i = 0; i < revs.Count; i++)
         {
             if ((revs[i].VersionTag != null && revs[i].VersionTag.StartsWith(clean, StringComparison.OrdinalIgnoreCase))
@@ -710,28 +825,26 @@ internal sealed class HistoricalCompendiumView : IDisposable
                 return true;
             }
         }
-
-        // 纯数字索引匹配
         if (int.TryParse(clean, NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx)
             && idx >= 0 && idx < revs.Count)
         {
             SelectRevisionIndex(idx, playSound: false);
             return true;
         }
-
         return false;
     }
 
     public bool SelectTierByName(string tierName)
     {
+        if (!_isInspectModalOpen) OpenInspectionModalForFirstOrSelected();
         if (string.IsNullOrWhiteSpace(tierName)) return false;
-        ETier tier = HistoricalPreviewStage.ParseTier(tierName);
-        SelectTier(tier, playSound: false);
+        SelectTier(HistoricalPreviewStage.ParseTier(tierName), playSound: false);
         return true;
     }
 
     public bool SelectEnchantmentByName(string enchantName)
     {
+        if (!_isInspectModalOpen) OpenInspectionModalForFirstOrSelected();
         if (string.IsNullOrWhiteSpace(enchantName)
             || enchantName.Equals("None", StringComparison.OrdinalIgnoreCase)
             || enchantName == "无"
@@ -753,7 +866,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
                 return true;
             }
         }
-
         if (Enum.TryParse<EEnchantmentType>(clean, true, out var parsed))
         {
             SelectEnchantment(parsed, playSound: false);
@@ -764,16 +876,15 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
     public void SetCompareMode(bool enabled)
     {
+        if (enabled && !_isInspectModalOpen) OpenInspectionModalForFirstOrSelected();
         _isCompareMode = enabled;
         ApplyCompareModeVisuals();
-        if (_isCompareMode)
-        {
-            RebuildCompareDiffPanels();
-        }
+        if (_isCompareMode) RebuildCompareDiffPanels();
     }
 
     public void ToggleEnableCurrentRevision()
     {
+        if (!_isInspectModalOpen) OpenInspectionModalForFirstOrSelected();
         OnPrimaryActionClicked();
     }
 
@@ -785,9 +896,11 @@ internal sealed class HistoricalCompendiumView : IDisposable
     public Dictionary<string, object> BuildTelemetrySnapshot()
     {
         var rev = GetCurrentRevision();
-        var map = new Dictionary<string, object>(StringComparer.Ordinal)
+        return new Dictionary<string, object>(StringComparer.Ordinal)
         {
             ["visible"] = IsVisible,
+            ["isInspectModalOpen"] = IsInspectModalOpen,
+            ["isDownloadingPack"] = _isPackDownloading,
             ["indexLoaded"] = _store.IsLoaded,
             ["totalCards"] = _store.Entries?.Length ?? 0,
             ["filteredCards"] = _filteredCount,
@@ -808,6 +921,9 @@ internal sealed class HistoricalCompendiumView : IDisposable
             ["tooltipBoundsInfo"] = _stage?.LastTooltipBoundsInfo ?? "uninit",
             ["heroPortraitsLoaded"] = CountLoadedHeroPortraits(),
             ["activeSlotKind"] = _stage?.ActiveSlotKindName ?? "None",
+            ["skinHasNativeFrame"] = BazaarNativeSkin.HasNativeFrame,
+            ["skinHasNativeBrownPlate"] = BazaarNativeSkin.HasNativeBrownPlate,
+            ["skinHasNativeDivider"] = BazaarNativeSkin.HasNativeDivider,
             ["gridPoolSize"] = _grid?.PoolSize ?? 0,
             ["gridActiveCells"] = _grid?.ActiveCellCount ?? 0,
             ["gridRecycleCount"] = _grid?.RecycleCount ?? 0L,
@@ -815,10 +931,9 @@ internal sealed class HistoricalCompendiumView : IDisposable
             ["gridTelemetry"] = _grid?.GetPerfTelemetry() ?? string.Empty,
             ["thumbTelemetry"] = _thumbs?.GetPerfSummary() ?? string.Empty,
         };
-        return map;
     }
 
-    // ── UI 层次搭建：1. 根画布与 3 层隔离 Sub-Canvas ──────────────────────────
+    // ── UI 搭建 1：根画布与 4 层隔离 Sub-Canvas（暖棕羊皮纸金边美学）────────────
 
     private void BuildRootAndSubCanvases()
     {
@@ -842,337 +957,97 @@ internal sealed class HistoricalCompendiumView : IDisposable
         _rootCanvasGroup.interactable = true;
         _rootCanvasGroup.blocksRaycasts = true;
 
-        // 全屏暗夜遮罩（阻断底层点击，保证全屏本体式沉浸感）
-        var backdropGo = CreateUiObject("Backdrop", _rootGo.transform);
-        var backdropRt = StretchFill(backdropGo);
+        // 全屏深暖棕暗幕底（0 冷蓝）
+        var backdropGo = CreateUiObject("WarmBackdrop", _rootGo.transform);
+        StretchFill(backdropGo);
         var backdropImg = backdropGo.AddComponent<Image>();
-        backdropImg.color = ColBackdrop;
+        backdropImg.color = BazaarNativeSkin.ColBackdrop;
         backdropImg.raycastTarget = true;
 
-        // 居中主壳体（在 16:9 / 21:9 均优雅留边，不贴屏边裁切）
+        // 主壳体（16:9 / 21:9 均优雅留微边）
         var mainFrameGo = CreateUiObject("MainFrame", _rootGo.transform);
         _mainFrameRect = mainFrameGo.GetComponent<RectTransform>();
-        _mainFrameRect.anchorMin = new Vector2(0.022f, 0.032f);
-        _mainFrameRect.anchorMax = new Vector2(0.978f, 0.968f);
+        _mainFrameRect.anchorMin = new Vector2(0.016f, 0.024f);
+        _mainFrameRect.anchorMax = new Vector2(0.984f, 0.976f);
         _mainFrameRect.offsetMin = Vector2.zero;
         _mainFrameRect.offsetMax = Vector2.zero;
 
         var frameBg = mainFrameGo.AddComponent<Image>();
-        frameBg.sprite = _spriteRounded;
-        frameBg.type = Image.Type.Sliced;
-        frameBg.color = ColShellBg;
         frameBg.raycastTarget = true;
+        var frameOverlay = CreateFrameOverlay(mainFrameGo.transform, "OuterGoldFrame");
+        RegisterSkinnedPanel(frameBg, frameOverlay, BazaarNativeSkin.ColCalmCardWall, framePpu: 2.0f);
 
-        // 复古暖金外细框装饰（不挡点击）
-        var outerBorderGo = CreateUiObject("OuterGoldBorder", mainFrameGo.transform);
-        StretchFill(outerBorderGo);
-        var outerBorderImg = outerBorderGo.AddComponent<Image>();
-        outerBorderImg.sprite = _spriteBorder;
-        outerBorderImg.type = Image.Type.Sliced;
-        outerBorderImg.color = ColGoldBorder;
-        outerBorderImg.raycastTarget = false;
+        // 子画布 1：右侧 78% 宽幅纯净真卡墙
+        var wallGo = CreateSubCanvasObject("CardWallCanvas", mainFrameGo.transform);
+        _cardWallRoot = wallGo.GetComponent<RectTransform>();
+        _cardWallRoot.anchorMin = new Vector2(0.22f, 0f);
+        _cardWallRoot.anchorMax = new Vector2(1f, 1f);
+        _cardWallRoot.offsetMin = new Vector2(0f, 6f);
+        _cardWallRoot.offsetMax = new Vector2(-6f, -6f);
 
-        // ── 子画布 2：中部千卡虚拟化网格（最先建，保证浮层抽屉渲染在其之上）──
-        var centerGo = CreateSubCanvasObject("CenterGridCanvas", mainFrameGo.transform);
-        _centerGridRoot = centerGo.GetComponent<RectTransform>();
-        _centerGridRoot.anchorMin = new Vector2(0f, 0f);
-        _centerGridRoot.anchorMax = new Vector2(0.555f, 1f);
-        _centerGridRoot.offsetMin = new Vector2(124f, 14f);
-        _centerGridRoot.offsetMax = new Vector2(-8f, -86f);
+        // 子画布 2：左侧 22% 暖棕皮革窄筛选栏
+        var railGo = CreateSubCanvasObject("LeftFilterRailCanvas", mainFrameGo.transform);
+        _leftRailRoot = railGo.GetComponent<RectTransform>();
+        _leftRailRoot.anchorMin = new Vector2(0f, 0f);
+        _leftRailRoot.anchorMax = new Vector2(0.22f, 1f);
+        _leftRailRoot.offsetMin = new Vector2(6f, 6f);
+        _leftRailRoot.offsetMax = new Vector2(0f, -6f);
 
-        // ── 子画布 3：右侧高保真真卡与版本舞台 ────────────────────────────────
-        var rightGo = CreateSubCanvasObject("RightStageCanvas", mainFrameGo.transform);
-        _rightStageRoot = rightGo.GetComponent<RectTransform>();
-        _rightStageRoot.anchorMin = new Vector2(0.555f, 0f);
-        _rightStageRoot.anchorMax = new Vector2(1f, 1f);
-        _rightStageRoot.offsetMin = new Vector2(6f, 14f);
-        _rightStageRoot.offsetMax = new Vector2(-14f, -86f);
+        // 子画布 3：半透明通透暗幕检视大舞台（位于卡墙与筛选栏之上，0 SetAsLastSibling）
+        var inspectGo = CreateSubCanvasObject("InspectionModalCanvas", _rootGo.transform);
+        _inspectCanvasRoot = StretchFill(inspectGo);
 
-        // ── 子画布 1：顶栏 + 左侧英雄竖轨 + 下拉抽屉（置于最后以自然覆盖下方内容，无需 SetAsLastSibling）──
-        var chromeGo = CreateSubCanvasObject("TopAndHeroChromeCanvas", mainFrameGo.transform);
-        _topAndHeroRoot = StretchFill(chromeGo);
+        // 子画布 4：浮层抽屉与顶部 Toast（位于最末位自然盖住所有下方界面）
+        var overlayGo = CreateSubCanvasObject("OverlayDrawersAndToastCanvas", _rootGo.transform);
+        _overlayRoot = StretchFill(overlayGo);
     }
 
     private static GameObject CreateSubCanvasObject(string name, Transform parent)
     {
         var go = CreateUiObject(name, parent);
         var subCanvas = go.AddComponent<Canvas>();
-        subCanvas.overrideSorting = false; // 同排序层，仅做网格脏链隔离
+        subCanvas.overrideSorting = false;
         subCanvas.pixelPerfect = false;
         go.AddComponent<GraphicRaycaster>();
         return go;
     }
 
-    // ── UI 层次搭建：2. 顶栏（标题 / 已启用 / 搜索 / 筛选 / 大版本预设 / 关闭）──
+    // ── UI 搭建 2：左侧 22% 窄筛选栏（暖棕皮革 + 金属金边 + 原版英雄头像矩阵）──
 
-    private void BuildTopBar()
+    private void BuildLeftFilterRail()
     {
-        var topBarGo = CreateUiObject("TopBar", _topAndHeroRoot);
-        var topRt = topBarGo.GetComponent<RectTransform>();
-        topRt.anchorMin = new Vector2(0f, 1f);
-        topRt.anchorMax = new Vector2(1f, 1f);
-        topRt.pivot = new Vector2(0.5f, 1f);
-        topRt.offsetMin = new Vector2(14f, -76f);
-        topRt.offsetMax = new Vector2(-14f, -10f);
+        var railBg = _leftRailRoot.gameObject.AddComponent<Image>();
+        railBg.raycastTarget = true;
+        var railFrame = CreateFrameOverlay(_leftRailRoot, "RailGoldFrame");
+        RegisterSkinnedPanel(railBg, railFrame, BazaarNativeSkin.ColPanelDark, framePpu: 2.2f);
 
-        var topBg = topBarGo.AddComponent<Image>();
-        topBg.sprite = _spriteRounded;
-        topBg.type = Image.Type.Sliced;
-        topBg.color = ColTopBarBg;
-        topBg.raycastTarget = true;
+        // 右缘细古铜金垂线分隔卡墙
+        var rightEdgeGo = CreateUiObject("RightSeparator", _leftRailRoot);
+        var reRt = rightEdgeGo.GetComponent<RectTransform>();
+        reRt.anchorMin = new Vector2(1f, 0f);
+        reRt.anchorMax = new Vector2(1f, 1f);
+        reRt.pivot = new Vector2(1f, 0.5f);
+        reRt.sizeDelta = new Vector2(2f, -24f);
+        var reImg = rightEdgeGo.AddComponent<Image>();
+        reImg.color = BazaarNativeSkin.ColRuleGold;
+        reImg.raycastTarget = false;
 
-        var topBorder = CreateUiObject("Border", topBarGo.transform);
-        StretchFill(topBorder);
-        var topBorderImg = topBorder.AddComponent<Image>();
-        topBorderImg.sprite = _spriteBorder;
-        topBorderImg.type = Image.Type.Sliced;
-        topBorderImg.color = ColSubtleBorder;
-        topBorderImg.raycastTarget = false;
-
-        var rowLayout = topBarGo.AddComponent<HorizontalLayoutGroup>();
-        rowLayout.padding = new RectOffset(14, 14, 11, 11);
-        rowLayout.spacing = 8f;
-        rowLayout.childAlignment = TextAnchor.MiddleLeft;
-        rowLayout.childControlWidth = true;
-        rowLayout.childControlHeight = true;
-        rowLayout.childForceExpandWidth = false;
-        rowLayout.childForceExpandHeight = true;
-
-        // 1. 复古金菱形徽 + 标题
-        var brandGo = CreateUiObject("BrandGroup", topBarGo.transform);
-        AddLayoutElement(brandGo, minW: 126f, prefW: 126f, flexW: 0f);
-        var brandLayout = brandGo.AddComponent<HorizontalLayoutGroup>();
-        brandLayout.spacing = 8f;
-        brandLayout.childAlignment = TextAnchor.MiddleLeft;
-        brandLayout.childControlWidth = false;
-        brandLayout.childControlHeight = false;
-
-        var emblemGo = CreateUiObject("Emblem", brandGo.transform);
-        var emblemRt = emblemGo.GetComponent<RectTransform>();
-        emblemRt.sizeDelta = new Vector2(12f, 12f);
-        emblemRt.localRotation = Quaternion.Euler(0f, 0f, 45f);
-        var emblemImg = emblemGo.AddComponent<Image>();
-        emblemImg.color = ColGoldBright;
-        emblemImg.raycastTarget = false;
-
-        var titleText = CreateText("Title", brandGo.transform, "历史图鉴", 22f, FontStyles.Bold, ColGoldBright, TextAlignmentOptions.MidlineLeft);
-        titleText.GetComponent<RectTransform>().sizeDelta = new Vector2(102f, 36f);
-        titleText.textWrappingMode = TextWrappingModes.NoWrap;
-
-        // 2. 已启用清单入口胶囊
-        _enabledDrawerBtn = CreateCompactPillButton(
-            "EnabledListBtn",
-            topBarGo.transform,
-            "已启用 0 张",
-            112f,
-            out _enabledDrawerBtnBg,
-            out _,
-            out _enabledDrawerBtnText,
-            () => ToggleDrawer(isPreset: false));
-
-        // 3. 暗金内嵌式搜索框（弹性伸缩，确保 260-360px+ 单行舒展）
-        var searchBoxGo = CreateUiObject("SearchBox", topBarGo.transform);
-        var searchLe = AddLayoutElement(searchBoxGo, minW: 260f, prefW: 320f, flexW: 1f);
-        searchLe.preferredHeight = 40f;
-        var searchBg = searchBoxGo.AddComponent<Image>();
-        searchBg.sprite = _spritePill;
-        searchBg.type = Image.Type.Sliced;
-        searchBg.color = ColSubPanelBg;
-
-        var searchBorder = CreateUiObject("Border", searchBoxGo.transform);
-        StretchFill(searchBorder);
-        var sbImg = searchBorder.AddComponent<Image>();
-        sbImg.sprite = _spriteBorder;
-        sbImg.type = Image.Type.Sliced;
-        sbImg.color = ColSubtleBorder;
-        sbImg.raycastTarget = false;
-
-        var textAreaGo = CreateUiObject("TextArea", searchBoxGo.transform);
-        var textAreaRt = textAreaGo.GetComponent<RectTransform>();
-        textAreaRt.anchorMin = Vector2.zero;
-        textAreaRt.anchorMax = Vector2.one;
-        textAreaRt.offsetMin = new Vector2(14f, 4f);
-        textAreaRt.offsetMax = new Vector2(-34f, -4f);
-        textAreaGo.AddComponent<RectMask2D>();
-
-        var placeholderTmp = CreateText("Placeholder", textAreaGo.transform, "搜索卡名 / 拼音 / 曾用名...", 15f, FontStyles.Normal, ColTextDim, TextAlignmentOptions.MidlineLeft);
-        StretchFill(placeholderTmp.gameObject);
-        placeholderTmp.textWrappingMode = TextWrappingModes.NoWrap;
-        placeholderTmp.overflowMode = TextOverflowModes.Ellipsis;
-        placeholderTmp.raycastTarget = false;
-
-        var inputTmp = CreateText("Text", textAreaGo.transform, string.Empty, 15f, FontStyles.Normal, ColTextPrimary, TextAlignmentOptions.MidlineLeft);
-        StretchFill(inputTmp.gameObject);
-        inputTmp.textWrappingMode = TextWrappingModes.NoWrap;
-        inputTmp.raycastTarget = false;
-
-        _searchInput = searchBoxGo.AddComponent<TMP_InputField>();
-        _searchInput.textViewport = textAreaRt;
-        _searchInput.textComponent = inputTmp;
-        _searchInput.placeholder = placeholderTmp;
-        _searchInput.lineType = TMP_InputField.LineType.SingleLine;
-        _searchInput.caretColor = ColGoldBright;
-        _searchInput.selectionColor = new Color(0.95f, 0.80f, 0.36f, 0.28f);
-        _searchInput.onValueChanged.AddListener(OnSearchInputChanged);
-
-        // 搜索框内清空按钮
-        var clearBtnGo = CreateUiObject("ClearSearchBtn", searchBoxGo.transform);
-        var clearRt = clearBtnGo.GetComponent<RectTransform>();
-        clearRt.anchorMin = new Vector2(1f, 0.5f);
-        clearRt.anchorMax = new Vector2(1f, 0.5f);
-        clearRt.pivot = new Vector2(1f, 0.5f);
-        clearRt.anchoredPosition = new Vector2(-6f, 0f);
-        clearRt.sizeDelta = new Vector2(24f, 24f);
-        var clearBg = clearBtnGo.AddComponent<Image>();
-        clearBg.sprite = _spriteCircle;
-        clearBg.color = new Color(0.20f, 0.26f, 0.38f, 0.85f);
-        var clearBtn = clearBtnGo.AddComponent<Button>();
-        clearBtn.targetGraphic = clearBg;
-        clearBtn.onClick.AddListener(() =>
-        {
-            PlayNativeClickSfx();
-            SetSearchQuery(string.Empty);
-        });
-        var clearTxt = CreateText("X", clearBtnGo.transform, "X", 13f, FontStyles.Bold, ColTextPrimary, TextAlignmentOptions.Center);
-        StretchFill(clearTxt.gameObject);
-        clearTxt.raycastTarget = false;
-        _searchClearBtnGo = clearBtnGo;
-        _searchClearBtnGo.SetActive(false);
-
-        // 4. 分类分段按钮：全部 / 物品 / 技能
-        AddCategoryPill(topBarGo.transform, "all", "全部", -1, 54f);
-        AddCategoryPill(topBarGo.transform, "item", "物品", 0, 54f);
-        AddCategoryPill(topBarGo.transform, "skill", "技能", 1, 54f);
-
-        // 视觉分隔细线（在 childControlWidth=true 下严格 1px）
-        CreateVerticalDivider(topBarGo.transform);
-
-        // 5. 尺寸快捷筛选：小 / 中 / 大
-        AddSizePill(topBarGo.transform, "S", "小", 1, 38f);
-        AddSizePill(topBarGo.transform, "M", "中", 2, 38f);
-        AddSizePill(topBarGo.transform, "L", "大", 4, 38f);
-
-        // 6. 仅看有改动开关
-        _onlyChangedSlot = CreatePillSlot("OnlyChangedBtn", topBarGo.transform, "only_changed", "仅看有改动", 94f, () =>
-        {
-            PlayNativeClickSfx();
-            _onlyChanged = !_onlyChanged;
-            SyncTopFilterVisuals();
-            ApplyFilterAndRefreshGrid(preserveCurrentSelection: true);
-        });
-
-        CreateVerticalDivider(topBarGo.transform);
-
-        // 7. 一键套用大版本抽屉入口
-        _presetDrawerBtn = CreateCompactPillButton(
-            "PresetBtn",
-            topBarGo.transform,
-            "套用版本",
-            92f,
-            out _presetDrawerBtnBg,
-            out _,
-            out _presetDrawerBtnText,
-            () => ToggleDrawer(isPreset: true));
-
-        // 8. 筛选结果计数
-        var countGo = CreateUiObject("ResultCount", topBarGo.transform);
-        AddLayoutElement(countGo, minW: 82f, prefW: 82f, flexW: 0f);
-        _resultCountText = CreateText("CountTxt", countGo.transform, "共 0 张", 14f, FontStyles.Normal, ColTextMuted, TextAlignmentOptions.MidlineRight);
-        StretchFill(_resultCountText.gameObject);
-        _resultCountText.textWrappingMode = TextWrappingModes.NoWrap;
-        _resultCountText.raycastTarget = false;
-
-        // 9. 暗金关闭按钮（纯中文零缺字）
-        var closeGo = CreateUiObject("CloseCompendiumBtn", topBarGo.transform);
-        AddLayoutElement(closeGo, minW: 54f, prefW: 54f, flexW: 0f);
-        var closeBg = closeGo.AddComponent<Image>();
-        closeBg.sprite = _spritePill;
-        closeBg.type = Image.Type.Sliced;
-        closeBg.color = new Color(0.24f, 0.11f, 0.13f, 0.94f);
-        var closeBorder = CreateUiObject("Border", closeGo.transform);
-        StretchFill(closeBorder);
-        var closeBorderImg = closeBorder.AddComponent<Image>();
-        closeBorderImg.sprite = _spriteBorder;
-        closeBorderImg.type = Image.Type.Sliced;
-        closeBorderImg.color = new Color(0.86f, 0.42f, 0.44f, 0.68f);
-        closeBorderImg.raycastTarget = false;
-        _closeBtn = closeGo.AddComponent<Button>();
-        _closeBtn.targetGraphic = closeBg;
-        _closeBtn.onClick.AddListener(() =>
-        {
-            PlayNativeClickSfx();
-            _onRequestClose?.Invoke();
-        });
-        var closeTxt = CreateText("Label", closeGo.transform, "关闭", 14f, FontStyles.Bold, ColTextPrimary, TextAlignmentOptions.Center);
-        StretchFill(closeTxt.gameObject);
-        closeTxt.textWrappingMode = TextWrappingModes.NoWrap;
-        closeTxt.raycastTarget = false;
-    }
-
-    private void AddCategoryPill(Transform parent, string key, string label, int filterVal, float width)
-    {
-        var slot = CreatePillSlot("Cat_" + key, parent, key, label, width, () =>
-        {
-            PlayNativeClickSfx();
-            _categoryFilter = filterVal;
-            SyncTopFilterVisuals();
-            ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
-        });
-        _categorySlots.Add(slot);
-    }
-
-    private void AddSizePill(Transform parent, string key, string label, byte bit, float width)
-    {
-        var slot = CreatePillSlot("Size_" + key, parent, key, label, width, () =>
-        {
-            PlayNativeClickSfx();
-            _sizeMask ^= bit;
-            SyncTopFilterVisuals();
-            ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
-        });
-        _sizeSlots.Add(slot);
-    }
-
-    // ── UI 层次搭建：3. 左侧原生英雄竖轨 ──────────────────────────────────────
-
-    private void BuildLeftHeroRail()
-    {
-        var railGo = CreateUiObject("LeftHeroRail", _topAndHeroRoot);
-        var railRt = railGo.GetComponent<RectTransform>();
-        railRt.anchorMin = new Vector2(0f, 0f);
-        railRt.anchorMax = new Vector2(0f, 1f);
-        railRt.offsetMin = new Vector2(14f, 14f);
-        railRt.offsetMax = new Vector2(116f, -86f);
-
-        var railBg = railGo.AddComponent<Image>();
-        railBg.sprite = _spriteRounded;
-        railBg.type = Image.Type.Sliced;
-        railBg.color = ColRailBg;
-
-        var railBorder = CreateUiObject("Border", railGo.transform);
-        StretchFill(railBorder);
-        var railBorderImg = railBorder.AddComponent<Image>();
-        railBorderImg.sprite = _spriteBorder;
-        railBorderImg.type = Image.Type.Sliced;
-        railBorderImg.color = ColSubtleBorder;
-        railBorderImg.raycastTarget = false;
-
-        // 上半部可滚动英雄肖像列表（适应多英雄与不同纵横比屏幕）
-        var scrollGo = CreateUiObject("HeroScroll", railGo.transform);
+        // 外层安全垂直滚动区（1080p 一屏完全显示无需滚动，小分辨率优雅不裁切）
+        var scrollGo = CreateUiObject("RailScroll", _leftRailRoot);
         var scrollRt = scrollGo.GetComponent<RectTransform>();
-        scrollRt.anchorMin = new Vector2(0f, 0f);
-        scrollRt.anchorMax = new Vector2(1f, 1f);
-        scrollRt.offsetMin = new Vector2(6f, 54f);
-        scrollRt.offsetMax = new Vector2(-6f, -8f);
+        scrollRt.anchorMin = Vector2.zero;
+        scrollRt.anchorMax = Vector2.one;
+        scrollRt.offsetMin = new Vector2(14f, 14f);
+        scrollRt.offsetMax = new Vector2(-14f, -14f);
 
-        var viewportGo = CreateUiObject("Viewport", scrollGo.transform);
-        var viewportRt = StretchFill(viewportGo);
-        viewportGo.AddComponent<RectMask2D>();
-        var vpImg = viewportGo.AddComponent<Image>();
+        var vpGo = CreateUiObject("Viewport", scrollGo.transform);
+        var vpRt = StretchFill(vpGo);
+        vpGo.AddComponent<RectMask2D>();
+        var vpImg = vpGo.AddComponent<Image>();
         vpImg.color = Color.clear;
         vpImg.raycastTarget = true;
 
-        var contentGo = CreateUiObject("Content", viewportGo.transform);
+        var contentGo = CreateUiObject("Content", vpGo.transform);
         var contentRt = contentGo.GetComponent<RectTransform>();
         contentRt.anchorMin = new Vector2(0f, 1f);
         contentRt.anchorMax = new Vector2(1f, 1f);
@@ -1180,63 +1055,276 @@ internal sealed class HistoricalCompendiumView : IDisposable
         contentRt.anchoredPosition = Vector2.zero;
         contentRt.sizeDelta = Vector2.zero;
 
-        var vlg = contentGo.AddComponent<VerticalLayoutGroup>();
-        vlg.spacing = 6f;
-        vlg.padding = new RectOffset(2, 2, 2, 4);
-        vlg.childAlignment = TextAnchor.UpperCenter;
-        vlg.childControlWidth = true;
-        vlg.childControlHeight = false;
-        vlg.childForceExpandWidth = true;
-        vlg.childForceExpandHeight = false;
+        var col = contentGo.AddComponent<VerticalLayoutGroup>();
+        col.spacing = 10f;
+        col.padding = new RectOffset(2, 2, 2, 8);
+        col.childAlignment = TextAnchor.UpperCenter;
+        col.childControlWidth = true;
+        col.childControlHeight = true;
+        col.childForceExpandWidth = true;
+        col.childForceExpandHeight = false;
 
         var csf = contentGo.AddComponent<ContentSizeFitter>();
         csf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
-        var scroll = scrollGo.AddComponent<ScrollRect>();
-        scroll.viewport = viewportRt;
-        scroll.content = contentRt;
-        scroll.horizontal = false;
-        scroll.vertical = true;
-        scroll.movementType = ScrollRect.MovementType.Clamped;
-        scroll.scrollSensitivity = 36f;
+        var sr = scrollGo.AddComponent<ScrollRect>();
+        sr.viewport = vpRt;
+        sr.content = contentRt;
+        sr.horizontal = false;
+        sr.vertical = true;
+        sr.movementType = ScrollRect.MovementType.Clamped;
+        sr.scrollSensitivity = 32f;
+
+        // 1. 顶头栏：标题「历史图鉴」+ 副计数 + 原版圆形关闭键
+        var titleRow = CreateUiObject("TitleRow", contentGo.transform);
+        AddLayoutElement(titleRow, minH: 52f, prefH: 52f, flexH: 0f);
+        var titleHlg = titleRow.AddComponent<HorizontalLayoutGroup>();
+        titleHlg.spacing = 8f;
+        titleHlg.childAlignment = TextAnchor.MiddleLeft;
+        titleHlg.childControlWidth = true;
+        titleHlg.childControlHeight = true;
+        titleHlg.childForceExpandWidth = false;
+        titleHlg.childForceExpandHeight = true;
+
+        var titleColGo = CreateUiObject("TitleCol", titleRow.transform);
+        AddLayoutElement(titleColGo, flexW: 1f);
+        var titleVlg = titleColGo.AddComponent<VerticalLayoutGroup>();
+        titleVlg.spacing = 2f;
+        titleVlg.childAlignment = TextAnchor.MiddleLeft;
+        titleVlg.childControlWidth = true;
+        titleVlg.childControlHeight = true;
+
+        var mainTitle = CreateText("Title", titleColGo.transform, "历史图鉴", 24f, FontStyles.Bold, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(mainTitle.gameObject, prefH: 30f);
+        mainTitle.textWrappingMode = TextWrappingModes.NoWrap;
+
+        _railSubtitleText = CreateText("SubCount", titleColGo.transform, "1.0.0+ 全版本卡库", 13f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(_railSubtitleText.gameObject, prefH: 18f);
+        _railSubtitleText.textWrappingMode = TextWrappingModes.NoWrap;
+
+        CreateNativeCloseButton(titleRow.transform, "RailCloseBtn", 40f, out _railCloseIconImg, out _railCloseFallbackTxt, () =>
+        {
+            PlayNativeClickSfx();
+            _onRequestClose?.Invoke();
+        });
+
+        CreateNativeDivider(contentGo.transform);
+
+        // 2. 原版放大镜凹陷搜索框
+        BuildSearchWell(contentGo.transform);
+
+        // 3. 原版英雄头像徽章矩阵（5 列 x 2 行）
+        var heroHdr = CreateText("HeroHdr", contentGo.transform, "英雄筛选", 13.5f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(heroHdr.gameObject, prefH: 20f, flexH: 0f);
+
+        var heroGridGo = CreateUiObject("HeroBadgeMatrix", contentGo.transform);
+        AddLayoutElement(heroGridGo, minH: 146f, prefH: 146f, flexH: 0f);
+        var hGlg = heroGridGo.AddComponent<GridLayoutGroup>();
+        hGlg.cellSize = new Vector2(66f, 68f);
+        hGlg.spacing = new Vector2(6f, 6f);
+        hGlg.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+        hGlg.constraintCount = 5;
+        hGlg.childAlignment = TextAnchor.UpperCenter;
 
         for (int i = 0; i < HeroSpecs.Length; i++)
         {
-            var spec = HeroSpecs[i];
-            var slot = CreateHeroRailButton(contentGo.transform, spec);
-            _heroSlots.Add(slot);
+            _heroSlots.Add(CreateHeroBadgeSlot(heroGridGo.transform, HeroSpecs[i]));
         }
 
-        // 底部独立「已启用」筛选切换按钮
-        var bottomWrap = CreateUiObject("OnlyEnabledWrap", railGo.transform);
-        var bwRt = bottomWrap.GetComponent<RectTransform>();
-        bwRt.anchorMin = new Vector2(0f, 0f);
-        bwRt.anchorMax = new Vector2(1f, 0f);
-        bwRt.pivot = new Vector2(0.5f, 0f);
-        bwRt.offsetMin = new Vector2(8f, 8f);
-        bwRt.offsetMax = new Vector2(-8f, 46f);
+        CreateNativeDivider(contentGo.transform);
 
-        _onlyEnabledSlot = CreatePillSlot("OnlyEnabledBtn", bottomWrap.transform, "only_enabled", "仅已启用", 86f, () =>
+        // 4. 类别分段（全部 / 物品 / 技能）
+        var catHdr = CreateText("CatHdr", contentGo.transform, "卡牌类别", 13.5f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(catHdr.gameObject, prefH: 20f, flexH: 0f);
+
+        var catRow = CreateHorizontalStrip("CategoryRow", contentGo.transform, 36f, 6f);
+        AddCategoryPill(catRow.transform, "all", "全部", -1);
+        AddCategoryPill(catRow.transform, "item", "物品", 0);
+        AddCategoryPill(catRow.transform, "skill", "技能", 1);
+
+        // 5. 占格尺寸（小 S / 中 M / 大 L）
+        var sizeHdr = CreateText("SizeHdr", contentGo.transform, "占格尺寸", 13.5f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(sizeHdr.gameObject, prefH: 20f, flexH: 0f);
+
+        var sizeRow = CreateHorizontalStrip("SizeRow", contentGo.transform, 36f, 6f);
+        AddSizePill(sizeRow.transform, "S", "小 (S)", 1);
+        AddSizePill(sizeRow.transform, "M", "中 (M)", 2);
+        AddSizePill(sizeRow.transform, "L", "大 (L)", 4);
+
+        // 6. 状态过滤开关（仅看变动 / 仅看已启用）
+        var toggleRow = CreateHorizontalStrip("ToggleRow", contentGo.transform, 36f, 6f);
+        _onlyChangedSlot = CreateFlexPillSlot("OnlyChangedBtn", toggleRow.transform, "only_changed", "仅看有改动", () =>
+        {
+            PlayNativeClickSfx();
+            _onlyChanged = !_onlyChanged;
+            SyncTopFilterVisuals();
+            ApplyFilterAndRefreshGrid(preserveCurrentSelection: true);
+        });
+        _onlyEnabledSlot = CreateFlexPillSlot("OnlyEnabledBtn", toggleRow.transform, "only_enabled", "仅看已启用", () =>
         {
             PlayNativeClickSfx();
             _onlyEnabled = !_onlyEnabled;
             SyncHeroRailVisuals();
             ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
         });
-        StretchFill(_onlyEnabledSlot.Button.gameObject);
+
+        CreateNativeDivider(contentGo.transform);
+
+        // 7. 历史大版本预设快捷区 + 清空覆盖
+        var presetHdr = CreateText("PresetHdr", contentGo.transform, "大版本一键套用", 13.5f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(presetHdr.gameObject, prefH: 20f, flexH: 0f);
+
+        var presetRow = CreateHorizontalStrip("PresetRow", contentGo.transform, 40f, 8f);
+        BuildPresetDropdownButton(presetRow.transform);
+
+        var clearGo = CreateUiObject("ClearAllOverridesBtn", presetRow.transform);
+        AddLayoutElement(clearGo, minW: 86f, prefW: 86f, flexW: 0f);
+        _clearAllBtnBg = clearGo.AddComponent<Image>();
+        BazaarNativeSkin.ApplyButtonPlate(_clearAllBtnBg, isPrimaryGold: false, isSelected: false, ppu: 2.4f);
+        _clearAllBtnBg.color = BazaarNativeSkin.ColDangerBg;
+        var clearBorder = CreateGoldBorder(clearGo.transform, BazaarNativeSkin.ColRuleGold);
+        clearBorder.color = new Color(BazaarNativeSkin.ColDangerText.r, BazaarNativeSkin.ColDangerText.g, BazaarNativeSkin.ColDangerText.b, 0.55f);
+        _clearAllBtnText = CreateText("Label", clearGo.transform, "清空覆盖", 13.5f, FontStyles.Bold, BazaarNativeSkin.ColDangerText, TextAlignmentOptions.Center);
+        StretchFill(_clearAllBtnText.gameObject);
+        _clearAllBtnText.raycastTarget = false;
+        _clearAllBtn = clearGo.AddComponent<Button>();
+        _clearAllBtn.targetGraphic = _clearAllBtnBg;
+        _clearAllBtn.onClick.AddListener(() =>
+        {
+            PlayNativeClickSfx();
+            _store.ClearAllSelections();
+            ShowToast("已恢复全部卡牌为当前版本", isError: false, durationSec: 2.4f);
+        });
+
+        // 8. 底部玩家生效提示
+        _railHintText = CreateText("RailApplyHint", contentGo.transform, "配置自动保存，下局开战生效", 12.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.TopLeft);
+        AddLayoutElement(_railHintText.gameObject, minH: 34f, prefH: 34f, flexH: 0f);
+        _railHintText.textWrappingMode = TextWrappingModes.Normal;
     }
 
-    private HeroRailButtonSlot CreateHeroRailButton(Transform parent, HeroRailSpec spec)
+    private void BuildSearchWell(Transform parent)
     {
-        var go = CreateUiObject("Hero_" + spec.Key, parent);
-        var rt = go.GetComponent<RectTransform>();
-        rt.sizeDelta = new Vector2(0f, 70f);
-        AddLayoutElement(go, prefH: 70f);
+        var boxGo = CreateUiObject("SearchWell", parent);
+        AddLayoutElement(boxGo, minH: 40f, prefH: 40f, flexH: 0f);
 
-        var bg = go.AddComponent<Image>();
-        bg.sprite = _spriteRounded;
+        var bg = boxGo.AddComponent<Image>();
+        bg.sprite = BazaarNativeSkin.LeatherGroundSprite;
         bg.type = Image.Type.Sliced;
-        bg.color = ColPillNormal;
+        bg.color = BazaarNativeSkin.ColInputWell;
+
+        CreateGoldBorder(boxGo.transform, BazaarNativeSkin.ColRuleGold);
+
+        // 左侧原版放大镜图标（贴图未就绪时自动隐藏零占位）
+        var iconGo = CreateUiObject("SearchIcon", boxGo.transform);
+        var iconRt = iconGo.GetComponent<RectTransform>();
+        iconRt.anchorMin = new Vector2(0f, 0.5f);
+        iconRt.anchorMax = new Vector2(0f, 0.5f);
+        iconRt.pivot = new Vector2(0f, 0.5f);
+        iconRt.anchoredPosition = new Vector2(10f, 0f);
+        iconRt.sizeDelta = new Vector2(18f, 18f);
+        _searchIconImg = iconGo.AddComponent<Image>();
+        _searchIconImg.preserveAspect = true;
+        _searchIconImg.color = BazaarNativeSkin.ColAccentGold;
+        _searchIconImg.raycastTarget = false;
+
+        var textAreaGo = CreateUiObject("TextArea", boxGo.transform);
+        var textAreaRt = textAreaGo.GetComponent<RectTransform>();
+        textAreaRt.anchorMin = Vector2.zero;
+        textAreaRt.anchorMax = Vector2.one;
+        textAreaRt.offsetMin = new Vector2(34f, 4f);
+        textAreaRt.offsetMax = new Vector2(-34f, -4f);
+        textAreaGo.AddComponent<RectMask2D>();
+
+        var placeholderTmp = CreateText("Placeholder", textAreaGo.transform, "搜索卡名 / 拼音 / 曾用名...", 14.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineLeft);
+        StretchFill(placeholderTmp.gameObject);
+        placeholderTmp.textWrappingMode = TextWrappingModes.NoWrap;
+        placeholderTmp.overflowMode = TextOverflowModes.Ellipsis;
+        placeholderTmp.raycastTarget = false;
+
+        var inputTmp = CreateText("Text", textAreaGo.transform, string.Empty, 14.5f, FontStyles.Normal, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.MidlineLeft);
+        StretchFill(inputTmp.gameObject);
+        inputTmp.textWrappingMode = TextWrappingModes.NoWrap;
+        inputTmp.raycastTarget = false;
+
+        _searchInput = boxGo.AddComponent<TMP_InputField>();
+        _searchInput.textViewport = textAreaRt;
+        _searchInput.textComponent = inputTmp;
+        _searchInput.placeholder = placeholderTmp;
+        _searchInput.lineType = TMP_InputField.LineType.SingleLine;
+        _searchInput.caretColor = BazaarNativeSkin.ColAccentGold;
+        _searchInput.selectionColor = new Color(BazaarNativeSkin.ColAccentGold.r, BazaarNativeSkin.ColAccentGold.g, BazaarNativeSkin.ColAccentGold.b, 0.28f);
+        _searchInput.onValueChanged.AddListener(OnSearchInputChanged);
+
+        var clearBtnGo = CreateUiObject("ClearSearchBtn", boxGo.transform);
+        var clearRt = clearBtnGo.GetComponent<RectTransform>();
+        clearRt.anchorMin = new Vector2(1f, 0.5f);
+        clearRt.anchorMax = new Vector2(1f, 0.5f);
+        clearRt.pivot = new Vector2(1f, 0.5f);
+        clearRt.anchoredPosition = new Vector2(-7f, 0f);
+        clearRt.sizeDelta = new Vector2(24f, 24f);
+        var clearBg = clearBtnGo.AddComponent<Image>();
+        clearBg.sprite = _spriteCircle;
+        clearBg.color = BazaarNativeSkin.ColButtonHover;
+        var clearBtn = clearBtnGo.AddComponent<Button>();
+        clearBtn.targetGraphic = clearBg;
+        clearBtn.onClick.AddListener(() =>
+        {
+            PlayNativeClickSfx();
+            SetSearchQuery(string.Empty);
+        });
+        var clearTxt = CreateText("X", clearBtnGo.transform, "X", 12.5f, FontStyles.Bold, BazaarNativeSkin.ColInk, TextAlignmentOptions.Center);
+        StretchFill(clearTxt.gameObject);
+        clearTxt.raycastTarget = false;
+        _searchClearBtnGo = clearBtnGo;
+        _searchClearBtnGo.SetActive(false);
+    }
+
+    private void BuildPresetDropdownButton(Transform parent)
+    {
+        var go = CreateUiObject("PresetDrawerBtn", parent);
+        AddLayoutElement(go, minW: 120f, flexW: 1f);
+
+        _presetDrawerBtnBg = go.AddComponent<Image>();
+        BazaarNativeSkin.ApplyButtonPlate(_presetDrawerBtnBg, isPrimaryGold: false, isSelected: false, ppu: 2.4f);
+        CreateGoldBorder(go.transform, BazaarNativeSkin.ColRuleGold);
+
+        var hlg = go.AddComponent<HorizontalLayoutGroup>();
+        hlg.padding = new RectOffset(12, 10, 4, 4);
+        hlg.spacing = 6f;
+        hlg.childAlignment = TextAnchor.MiddleLeft;
+        hlg.childControlWidth = true;
+        hlg.childControlHeight = true;
+        hlg.childForceExpandWidth = false;
+
+        _presetDrawerBtnText = CreateText("Label", go.transform, "选择历史大版本", 14f, FontStyles.Bold, BazaarNativeSkin.ColInk, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(_presetDrawerBtnText.gameObject, flexW: 1f);
+        _presetDrawerBtnText.textWrappingMode = TextWrappingModes.NoWrap;
+        _presetDrawerBtnText.overflowMode = TextOverflowModes.Ellipsis;
+        _presetDrawerBtnText.raycastTarget = false;
+
+        var arrowGo = CreateUiObject("DropdownIcon", go.transform);
+        AddLayoutElement(arrowGo, minW: 16f, prefW: 16f, flexW: 0f);
+        _presetDropdownIconImg = arrowGo.AddComponent<Image>();
+        _presetDropdownIconImg.preserveAspect = true;
+        _presetDropdownIconImg.color = BazaarNativeSkin.ColAccentGold;
+        _presetDropdownIconImg.raycastTarget = false;
+
+        _presetDrawerBtn = go.AddComponent<Button>();
+        _presetDrawerBtn.targetGraphic = _presetDrawerBtnBg;
+        _presetDrawerBtn.onClick.AddListener(() => ToggleDrawer(isPreset: true));
+    }
+
+    private HeroBadgeSlot CreateHeroBadgeSlot(Transform parent, HeroRailSpec spec)
+    {
+        Color accent = spec.HeroEnum.HasValue ? BazaarNativeSkin.GetHeroColor(spec.HeroEnum.Value) : BazaarNativeSkin.ColAccentGold;
+
+        var go = CreateUiObject("Hero_" + spec.Key, parent);
+        var bg = go.AddComponent<Image>();
+        bg.sprite = BazaarNativeSkin.LeatherGroundSprite;
+        bg.type = Image.Type.Sliced;
+        bg.color = BazaarNativeSkin.ColButtonNormal;
+
+        var borderImg = CreateGoldBorder(go.transform, new Color(BazaarNativeSkin.ColRuleGold.r, BazaarNativeSkin.ColRuleGold.g, BazaarNativeSkin.ColRuleGold.b, 0.35f));
 
         var btn = go.AddComponent<Button>();
         btn.targetGraphic = bg;
@@ -1248,29 +1336,27 @@ internal sealed class HistoricalCompendiumView : IDisposable
             ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
         });
 
-        // 圆形肖像外环
-        var ringGo = CreateUiObject("PortraitRing", go.transform);
+        var ringGo = CreateUiObject("Ring", go.transform);
         var ringRt = ringGo.GetComponent<RectTransform>();
         ringRt.anchorMin = new Vector2(0.5f, 1f);
         ringRt.anchorMax = new Vector2(0.5f, 1f);
         ringRt.pivot = new Vector2(0.5f, 1f);
-        ringRt.anchoredPosition = new Vector2(0f, -6f);
+        ringRt.anchoredPosition = new Vector2(0f, -5f);
         ringRt.sizeDelta = new Vector2(40f, 40f);
         var ringImg = ringGo.AddComponent<Image>();
         ringImg.sprite = _spriteCircle;
-        ringImg.color = new Color(spec.AccentColor.r, spec.AccentColor.g, spec.AccentColor.b, 0.42f);
+        ringImg.color = new Color(accent.r, accent.g, accent.b, 0.65f);
         ringImg.raycastTarget = false;
 
-        // 圆形内衬与肖像图（加载完成前展示精致英雄首字徽）
         var innerGo = CreateUiObject("PortraitWell", ringGo.transform);
         var innerRt = innerGo.GetComponent<RectTransform>();
         innerRt.anchorMin = Vector2.zero;
         innerRt.anchorMax = Vector2.one;
-        innerRt.offsetMin = new Vector2(3f, 3f);
-        innerRt.offsetMax = new Vector2(-3f, -3f);
+        innerRt.offsetMin = new Vector2(2.5f, 2.5f);
+        innerRt.offsetMax = new Vector2(-2.5f, -2.5f);
         var innerImg = innerGo.AddComponent<Image>();
         innerImg.sprite = _spriteCircle;
-        innerImg.color = new Color(0.06f, 0.085f, 0.135f, 1f);
+        innerImg.color = new Color(accent.r * 0.24f, accent.g * 0.22f, accent.b * 0.20f, 1f);
         innerImg.raycastTarget = false;
 
         var maskComp = innerGo.AddComponent<Mask>();
@@ -1284,26 +1370,27 @@ internal sealed class HistoricalCompendiumView : IDisposable
         portraitImg.enabled = false;
         portraitImg.raycastTarget = false;
 
-        var glyphTxt = CreateText("Glyph", innerGo.transform, spec.ShortGlyph, 17f, FontStyles.Bold, spec.AccentColor, TextAlignmentOptions.Center);
+        var glyphTxt = CreateText("Glyph", innerGo.transform, spec.ShortGlyph, 16.5f, FontStyles.Bold, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.Center);
         StretchFill(glyphTxt.gameObject);
         glyphTxt.raycastTarget = false;
 
-        var labelTxt = CreateText("Label", go.transform, spec.DisplayZh, 12.5f, FontStyles.Normal, ColTextMuted, TextAlignmentOptions.Center);
+        var labelTxt = CreateText("Label", go.transform, spec.DisplayZh, 12f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.Center);
         var lRt = labelTxt.GetComponent<RectTransform>();
         lRt.anchorMin = new Vector2(0f, 0f);
         lRt.anchorMax = new Vector2(1f, 0f);
         lRt.pivot = new Vector2(0.5f, 0f);
         lRt.offsetMin = new Vector2(2f, 3f);
-        lRt.offsetMax = new Vector2(-2f, 22f);
+        lRt.offsetMax = new Vector2(-2f, 20f);
         labelTxt.textWrappingMode = TextWrappingModes.NoWrap;
         labelTxt.overflowMode = TextOverflowModes.Ellipsis;
         labelTxt.raycastTarget = false;
 
-        return new HeroRailButtonSlot
+        return new HeroBadgeSlot
         {
             Spec = spec,
             Button = btn,
             BgImage = bg,
+            BorderImage = borderImg,
             RingImage = ringImg,
             PortraitImage = portraitImg,
             GlyphText = glyphTxt,
@@ -1311,94 +1398,228 @@ internal sealed class HistoricalCompendiumView : IDisposable
         };
     }
 
-    // ── UI 层次搭建：4. 中部虚拟化千卡网格井 ──────────────────────────────────
-
-    private void BuildCenterGridPanel()
+    private void AddCategoryPill(Transform parent, string key, string label, int filterVal)
     {
-        var wellBg = _centerGridRoot.gameObject.AddComponent<Image>();
-        wellBg.sprite = _spriteRounded;
-        wellBg.type = Image.Type.Sliced;
-        wellBg.color = ColGridWellBg;
+        var slot = CreateFlexPillSlot("Cat_" + key, parent, key, label, () =>
+        {
+            PlayNativeClickSfx();
+            _categoryFilter = filterVal;
+            SyncTopFilterVisuals();
+            ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
+        });
+        _categorySlots.Add(slot);
+    }
 
-        var wellBorder = CreateUiObject("Border", _centerGridRoot);
-        StretchFill(wellBorder);
-        var wbImg = wellBorder.AddComponent<Image>();
-        wbImg.sprite = _spriteBorder;
-        wbImg.type = Image.Type.Sliced;
-        wbImg.color = ColSubtleBorder;
-        wbImg.raycastTarget = false;
+    private void AddSizePill(Transform parent, string key, string label, byte bit)
+    {
+        var slot = CreateFlexPillSlot("Size_" + key, parent, key, label, () =>
+        {
+            PlayNativeClickSfx();
+            _sizeMask ^= bit;
+            SyncTopFilterVisuals();
+            ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
+        });
+        _sizeSlots.Add(slot);
+    }
 
-        var hostGo = CreateUiObject("GridViewportHost", _centerGridRoot);
+    // ── UI 搭建 3：右侧 78% 宽幅纯净真卡墙 ────────────────────────────────────
+
+    private void BuildRightCardWall()
+    {
+        var wallBg = _cardWallRoot.gameObject.AddComponent<Image>();
+        wallBg.color = BazaarNativeSkin.ColCalmCardWall;
+        wallBg.raycastTarget = true;
+
+        // 顶部极简信息条（46px）
+        var topInfoGo = CreateUiObject("WallHeader", _cardWallRoot);
+        var topRt = topInfoGo.GetComponent<RectTransform>();
+        topRt.anchorMin = new Vector2(0f, 1f);
+        topRt.anchorMax = new Vector2(1f, 1f);
+        topRt.pivot = new Vector2(0.5f, 1f);
+        topRt.offsetMin = new Vector2(16f, -50f);
+        topRt.offsetMax = new Vector2(-16f, -4f);
+
+        var hlg = topInfoGo.AddComponent<HorizontalLayoutGroup>();
+        hlg.padding = new RectOffset(4, 4, 4, 4);
+        hlg.spacing = 12f;
+        hlg.childAlignment = TextAnchor.MiddleLeft;
+        hlg.childControlWidth = true;
+        hlg.childControlHeight = true;
+        hlg.childForceExpandWidth = false;
+        hlg.childForceExpandHeight = true;
+
+        var sumGo = CreateUiObject("SummaryWrap", topInfoGo.transform);
+        AddLayoutElement(sumGo, flexW: 1f);
+        _wallSummaryText = CreateText("Txt", sumGo.transform, "全部英雄  |  共 0 张  |  点击任意卡牌检视历史版本", 14.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineLeft);
+        StretchFill(_wallSummaryText.gameObject);
+        _wallSummaryText.textWrappingMode = TextWrappingModes.NoWrap;
+        _wallSummaryText.overflowMode = TextOverflowModes.Ellipsis;
+        _wallSummaryText.raycastTarget = false;
+
+        _enabledDrawerBtn = CreateCompactNativeButton(
+            "EnabledListBtn",
+            topInfoGo.transform,
+            "已启用 0 张",
+            128f,
+            out _enabledDrawerBtnBg,
+            out _,
+            out _enabledDrawerBtnText,
+            () => ToggleDrawer(isPreset: false));
+
+        // 顶条下方淡金装饰分割线
+        var divGo = CreateUiObject("WallHeaderDivider", _cardWallRoot);
+        var divRt = divGo.GetComponent<RectTransform>();
+        divRt.anchorMin = new Vector2(0f, 1f);
+        divRt.anchorMax = new Vector2(1f, 1f);
+        divRt.pivot = new Vector2(0.5f, 1f);
+        divRt.offsetMin = new Vector2(16f, -54f);
+        divRt.offsetMax = new Vector2(-16f, -50f);
+        var divImg = divGo.AddComponent<Image>();
+        divImg.raycastTarget = false;
+        RegisterSkinnedDivider(divImg, 0.55f);
+
+        // 主体：全权托管给纯净真卡虚拟化陈列墙
+        var hostGo = CreateUiObject("PureCardWallHost", _cardWallRoot);
         var hostRt = hostGo.GetComponent<RectTransform>();
         hostRt.anchorMin = Vector2.zero;
         hostRt.anchorMax = Vector2.one;
-        hostRt.offsetMin = new Vector2(4f, 4f);
-        hostRt.offsetMax = new Vector2(-4f, -4f);
+        hostRt.offsetMin = new Vector2(12f, 10f);
+        hostRt.offsetMax = new Vector2(-12f, -58f);
 
         _grid = new HistoricalVirtualizedCardGrid();
         _grid.Initialize(hostRt, _thumbs, _font);
-        _grid.OnEntrySelected += OnGridEntrySelected;
+        _grid.OnEntryClicked += OnGridCardClicked;
+        _grid.OnEntrySelected += OnGridEntrySelectedFallback;
 
-        // 空状态面板（0 命中时优雅提示）
-        _emptyStateGo = CreateUiObject("EmptyState", _centerGridRoot);
-        StretchFill(_emptyStateGo);
-        var emptyLayout = _emptyStateGo.AddComponent<VerticalLayoutGroup>();
-        emptyLayout.spacing = 14f;
-        emptyLayout.childAlignment = TextAnchor.MiddleCenter;
-        emptyLayout.childControlWidth = false;
-        emptyLayout.childControlHeight = false;
-
-        _emptyStateText = CreateText("EmptyMsg", _emptyStateGo.transform, "没有找到符合条件的卡牌", 18f, FontStyles.Normal, ColTextMuted, TextAlignmentOptions.Center);
-        _emptyStateText.GetComponent<RectTransform>().sizeDelta = new Vector2(320f, 32f);
-
-        CreateCompactPillButton("ResetFilterBtn", _emptyStateGo.transform, "重置筛选条件", 136f, out _, out _, out _, () =>
-        {
-            PlayNativeClickSfx();
-            ResetAllFilters();
-        });
+        // 覆盖态 1：筛选 0 命中空态
+        _emptyStateGo = CreateWallStateOverlay("EmptyStateOverlay", hostRt,
+            "没有找到符合条件的卡牌", "重置筛选条件", isPrimaryBtn: false, out _, () =>
+            {
+                PlayNativeClickSfx();
+                ResetAllFilters();
+            });
         _emptyStateGo.SetActive(false);
+
+        // 覆盖态 2：缺包下载加载中
+        _loadingOverlayGo = CreateWallStateOverlay("LoadingPackOverlay", hostRt,
+            "正在准备历史版本图鉴资料，请稍候...", null, isPrimaryBtn: false, out _loadingOverlayText, null);
+        _loadingOverlayGo.SetActive(false);
+
+        // 覆盖态 3：加载失败重试卡
+        _errorOverlayGo = CreateWallStateOverlay("ErrorPackOverlay", hostRt,
+            "历史图鉴资料暂时未能就绪，请重试", "重新加载", isPrimaryBtn: true, out _errorOverlayText, () =>
+            {
+                PlayNativeClickSfx();
+                _onRequestRetryPack?.Invoke();
+            });
+        _errorOverlayGo.SetActive(false);
     }
 
-    // ── UI 层次搭建：5. 右侧高保真真卡舞台 + 版本时间轴 + 5 阶 + 13 附魔 + Diff ──
-
-    private void BuildRightStagePanel()
+    private GameObject CreateWallStateOverlay(
+        string name,
+        Transform parent,
+        string defaultMsg,
+        string buttonLabel,
+        bool isPrimaryBtn,
+        out TextMeshProUGUI msgText,
+        Action onButtonClick)
     {
-        var stageBg = _rightStageRoot.gameObject.AddComponent<Image>();
-        stageBg.sprite = _spriteRounded;
-        stageBg.type = Image.Type.Sliced;
-        stageBg.color = ColStageBg;
+        var go = CreateUiObject(name, parent);
+        StretchFill(go);
 
-        var stageBorder = CreateUiObject("Border", _rightStageRoot);
-        StretchFill(stageBorder);
-        var sbImg = stageBorder.AddComponent<Image>();
-        sbImg.sprite = _spriteBorder;
-        sbImg.type = Image.Type.Sliced;
-        sbImg.color = ColGoldBorder;
-        sbImg.raycastTarget = false;
+        var cardGo = CreateUiObject("Box", go.transform);
+        var cardRt = cardGo.GetComponent<RectTransform>();
+        cardRt.anchorMin = new Vector2(0.5f, 0.5f);
+        cardRt.anchorMax = new Vector2(0.5f, 0.5f);
+        cardRt.pivot = new Vector2(0.5f, 0.5f);
+        cardRt.sizeDelta = new Vector2(440f, 152f);
 
-        var innerGo = CreateUiObject("StageColumn", _rightStageRoot);
-        var innerRt = innerGo.GetComponent<RectTransform>();
-        innerRt.anchorMin = Vector2.zero;
-        innerRt.anchorMax = Vector2.one;
-        innerRt.offsetMin = new Vector2(14f, 12f);
-        innerRt.offsetMax = new Vector2(-14f, -12f);
+        var bg = cardGo.AddComponent<Image>();
+        var frame = CreateFrameOverlay(cardGo.transform, "Frame");
+        RegisterSkinnedPanel(bg, frame, BazaarNativeSkin.ColPanelSurface, framePpu: 2.2f);
 
-        var col = innerGo.AddComponent<VerticalLayoutGroup>();
-        col.spacing = 8f;
-        col.childAlignment = TextAnchor.UpperCenter;
-        col.childControlWidth = true;
-        col.childControlHeight = true;
-        col.childForceExpandWidth = true;
-        col.childForceExpandHeight = false;
+        var vlg = cardGo.AddComponent<VerticalLayoutGroup>();
+        vlg.padding = new RectOffset(24, 24, 22, 20);
+        vlg.spacing = 14f;
+        vlg.childAlignment = TextAnchor.MiddleCenter;
+        vlg.childControlWidth = true;
+        vlg.childControlHeight = false;
+        vlg.childForceExpandWidth = true;
 
-        BuildTimelineHeader(innerGo.transform);
-        BuildDualStageArea(innerGo.transform);
-        BuildTierGemRow(innerGo.transform);
-        BuildEnchantmentGridRow(innerGo.transform);
-        BuildCompactDiffBar(innerGo.transform);
-        BuildBottomActionBar(innerGo.transform);
+        msgText = CreateText("Msg", cardGo.transform, defaultMsg, 16.5f, FontStyles.Normal, BazaarNativeSkin.ColInk, TextAlignmentOptions.Center);
+        msgText.GetComponent<RectTransform>().sizeDelta = new Vector2(380f, 48f);
+        msgText.textWrappingMode = TextWrappingModes.Normal;
 
-        // 初始化右侧 2D 真卡与脱管原生详情舞台，并接收其采摘的原版英雄图标
+        if (!string.IsNullOrEmpty(buttonLabel))
+        {
+            var btnWrap = CreateUiObject("BtnWrap", cardGo.transform);
+            btnWrap.GetComponent<RectTransform>().sizeDelta = new Vector2(160f, 40f);
+            var btnBg = btnWrap.AddComponent<Image>();
+            BazaarNativeSkin.ApplyButtonPlate(btnBg, isPrimaryGold: isPrimaryBtn, isSelected: false, ppu: 2.4f);
+            CreateGoldBorder(btnWrap.transform, isPrimaryBtn ? BazaarNativeSkin.ColAccentGold : BazaarNativeSkin.ColRuleGold);
+            var btnTxt = CreateText("Txt", btnWrap.transform, buttonLabel, 14.5f, FontStyles.Bold,
+                isPrimaryBtn ? BazaarNativeSkin.ColInkBright : BazaarNativeSkin.ColInk, TextAlignmentOptions.Center);
+            StretchFill(btnTxt.gameObject);
+            btnTxt.raycastTarget = false;
+            var btn = btnWrap.AddComponent<Button>();
+            btn.targetGraphic = btnBg;
+            if (onButtonClick != null) btn.onClick.AddListener(() => onButtonClick());
+        }
+
+        return go;
+    }
+
+    // ── UI 搭建 4：半透明通透暗幕检视大舞台（点击任意卡牌浮现）────────────────
+
+    private void BuildInspectionModalOverlay()
+    {
+        _inspectModalGo = CreateUiObject("InspectionModalRoot", _inspectCanvasRoot);
+        StretchFill(_inspectModalGo);
+        _inspectModalGroup = _inspectModalGo.AddComponent<CanvasGroup>();
+        _inspectModalGroup.alpha = 1f;
+
+        // 半透明通透暗幕（底层五彩实体卡墙隐约可见；点击暗幕空白处直接关闭大舞台）
+        var scrimGo = CreateUiObject("TranslucentScrim", _inspectModalGo.transform);
+        StretchFill(scrimGo);
+        var scrimImg = scrimGo.AddComponent<Image>();
+        scrimImg.color = BazaarNativeSkin.ColScrimLight;
+        var scrimBtn = scrimGo.AddComponent<Button>();
+        scrimBtn.transition = Selectable.Transition.None;
+        scrimBtn.onClick.AddListener(() => CloseInspectionModal(playSound: true));
+
+        // 中央大舞台自由容器（不套漆黑重壳！顶部胶片轴与底部操作条精致收框，中段完全通透悬浮）
+        var stageFrameGo = CreateUiObject("InspectionStageFrame", _inspectModalGo.transform);
+        _inspectStageFrameRect = stageFrameGo.GetComponent<RectTransform>();
+        _inspectStageFrameRect.anchorMin = new Vector2(0.085f, 0.045f);
+        _inspectStageFrameRect.anchorMax = new Vector2(0.915f, 0.955f);
+        _inspectStageFrameRect.offsetMin = Vector2.zero;
+        _inspectStageFrameRect.offsetMax = Vector2.zero;
+
+        // 柔和径向暖光晕（衬托真卡与 Tooltip 层次，绝无黑盒感）
+        var haloGo = CreateUiObject("WarmAmbientHalo", stageFrameGo.transform);
+        var haloRt = haloGo.GetComponent<RectTransform>();
+        haloRt.anchorMin = new Vector2(0.05f, 0.14f);
+        haloRt.anchorMax = new Vector2(0.95f, 0.88f);
+        haloRt.offsetMin = Vector2.zero;
+        haloRt.offsetMax = Vector2.zero;
+        var haloImg = haloGo.AddComponent<Image>();
+        haloImg.sprite = _spriteSoftGlow;
+        haloImg.color = new Color(0.16f, 0.11f, 0.07f, 0.56f);
+        haloImg.raycastTarget = false;
+
+        var mainCol = stageFrameGo.AddComponent<VerticalLayoutGroup>();
+        mainCol.spacing = 10f;
+        mainCol.childAlignment = TextAnchor.UpperCenter;
+        mainCol.childControlWidth = true;
+        mainCol.childControlHeight = true;
+        mainCol.childForceExpandWidth = true;
+        mainCol.childForceExpandHeight = false;
+
+        BuildModalVersionFilmstripBar(stageFrameGo.transform);
+        BuildModalCenterFloatingStage(stageFrameGo.transform);
+        BuildModalBottomControlBar(stageFrameGo.transform);
+
+        // 初始化右侧/居中 2D 真卡与脱管原生 Tooltip 舞台
         _stage = new HistoricalPreviewStage();
         _stage.OnHeroIconsHarvested += ApplyHarvestedHeroIcons;
         _stage.Initialize(
@@ -1408,47 +1629,47 @@ internal sealed class HistoricalCompendiumView : IDisposable
             _stageTooltipScroll,
             _thumbs,
             _font);
+
+        _inspectModalGo.SetActive(false);
     }
 
-    private void BuildTimelineHeader(Transform parent)
+    private void BuildModalVersionFilmstripBar(Transform parent)
     {
-        var headerGo = CreateUiObject("TimelineHeader", parent);
-        AddLayoutElement(headerGo, minH: 68f, prefH: 68f);
+        var barGo = CreateUiObject("VersionFilmstripBar", parent);
+        AddLayoutElement(barGo, minH: 82f, prefH: 82f, flexH: 0f);
 
-        var vlg = headerGo.AddComponent<VerticalLayoutGroup>();
-        vlg.spacing = 5f;
+        var bg = barGo.AddComponent<Image>();
+        bg.raycastTarget = true; // 点击胶片条不穿透到底层关闭暗幕
+        var frame = CreateFrameOverlay(barGo.transform, "Frame");
+        RegisterSkinnedPanel(bg, frame, BazaarNativeSkin.ColPanelDark, framePpu: 2.2f);
+
+        var vlg = barGo.AddComponent<VerticalLayoutGroup>();
+        vlg.padding = new RectOffset(14, 14, 8, 8);
+        vlg.spacing = 6f;
         vlg.childAlignment = TextAnchor.UpperCenter;
         vlg.childControlWidth = true;
         vlg.childControlHeight = true;
         vlg.childForceExpandWidth = true;
         vlg.childForceExpandHeight = false;
 
-        // 第 1 行：[<] + 横向版本胶囊条 + [>]
-        var row1 = CreateUiObject("VersionBarRow", headerGo.transform);
-        AddLayoutElement(row1, minH: 38f, prefH: 38f);
-        var hlg = row1.AddComponent<HorizontalLayoutGroup>();
-        hlg.spacing = 6f;
-        hlg.childAlignment = TextAnchor.MiddleLeft;
-        hlg.childControlWidth = true;
-        hlg.childControlHeight = true;
-        hlg.childForceExpandWidth = false;
-        hlg.childForceExpandHeight = true;
-
-        _prevVersionBtn = CreateCompactPillButton("PrevVerBtn", row1.transform, "<", 34f, out _, out _, out _, () => StepRevision(-1));
+        // 第 1 行：[<] + 横向历史版本胶片轴 + [>] + [对比差异] + [原版关闭圆键]
+        var row1 = CreateHorizontalStrip("FilmstripRow1", barGo.transform, 36f, 8f);
+        _prevVersionBtn = CreateCompactNativeButton("PrevVerBtn", row1.transform, "<", 34f, out _, out _, out _, () => StepRevision(-1));
 
         var scrollGo = CreateUiObject("TimelineScroll", row1.transform);
-        AddLayoutElement(scrollGo, minW: 120f, flexW: 1f);
+        AddLayoutElement(scrollGo, minW: 180f, flexW: 1f);
         var scrollBg = scrollGo.AddComponent<Image>();
-        scrollBg.sprite = _spritePill;
+        scrollBg.sprite = BazaarNativeSkin.LeatherGroundSprite;
         scrollBg.type = Image.Type.Sliced;
-        scrollBg.color = ColSubPanelBg;
+        scrollBg.color = BazaarNativeSkin.ColInputWell;
+        CreateGoldBorder(scrollGo.transform, BazaarNativeSkin.ColRuleGold);
 
         var vpGo = CreateUiObject("Viewport", scrollGo.transform);
         var vpRt = vpGo.GetComponent<RectTransform>();
         vpRt.anchorMin = Vector2.zero;
         vpRt.anchorMax = Vector2.one;
-        vpRt.offsetMin = new Vector2(4f, 3f);
-        vpRt.offsetMax = new Vector2(-4f, -3f);
+        vpRt.offsetMin = new Vector2(5f, 3f);
+        vpRt.offsetMax = new Vector2(-5f, -3f);
         vpGo.AddComponent<RectMask2D>();
         var vpImg = vpGo.AddComponent<Image>();
         vpImg.color = Color.clear;
@@ -1460,7 +1681,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         _timelineContent.anchorMax = new Vector2(0f, 1f);
         _timelineContent.pivot = new Vector2(0f, 0.5f);
         _timelineContent.anchoredPosition = Vector2.zero;
-        _timelineContent.sizeDelta = new Vector2(0f, 0f);
+        _timelineContent.sizeDelta = Vector2.zero;
 
         var tHlg = contentGo.AddComponent<HorizontalLayoutGroup>();
         tHlg.spacing = 6f;
@@ -1482,28 +1703,49 @@ internal sealed class HistoricalCompendiumView : IDisposable
         _timelineScroll.movementType = ScrollRect.MovementType.Clamped;
         _timelineScroll.scrollSensitivity = 28f;
 
-        _nextVersionBtn = CreateCompactPillButton("NextVerBtn", row1.transform, ">", 34f, out _, out _, out _, () => StepRevision(+1));
+        _nextVersionBtn = CreateCompactNativeButton("NextVerBtn", row1.transform, ">", 34f, out _, out _, out _, () => StepRevision(+1));
 
-        // 第 2 行：版本跨度说明 + 右侧闪卡切换
-        var row2 = CreateUiObject("VersionSubRow", headerGo.transform);
-        AddLayoutElement(row2, minH: 24f, prefH: 24f);
-        var hlg2 = row2.AddComponent<HorizontalLayoutGroup>();
-        hlg2.spacing = 8f;
-        hlg2.childAlignment = TextAnchor.MiddleLeft;
-        hlg2.childControlWidth = true;
-        hlg2.childControlHeight = true;
-        hlg2.childForceExpandWidth = false;
-        hlg2.childForceExpandHeight = true;
+        _compareToggleBtn = CreateCompactNativeButton(
+            "CompareToggleBtn",
+            row1.transform,
+            "对比差异",
+            96f,
+            out _compareToggleBg,
+            out _,
+            out _compareToggleText,
+            () =>
+            {
+                PlayNativeClickSfx();
+                SetCompareMode(!_isCompareMode);
+            });
 
+        CreateNativeCloseButton(row1.transform, "ModalCloseBtn", 36f, out _modalCloseIconImg, out _modalCloseFallbackTxt, () =>
+        {
+            CloseInspectionModal(playSound: true);
+        });
+
+        // 第 2 行：卡名/版本区间 + 精简改动对比芯片 + 闪卡开关
+        var row2 = CreateHorizontalStrip("FilmstripRow2", barGo.transform, 26f, 8f);
         var subGo = CreateUiObject("StageSubtitle", row2.transform);
-        AddLayoutElement(subGo, minW: 120f, flexW: 1f);
-        _stageSubtitleText = CreateText("Txt", subGo.transform, "选择一张卡牌查看历史版本", 13.5f, FontStyles.Normal, ColTextMuted, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(subGo, minW: 200f, prefW: 340f, flexW: 0.6f);
+        _stageSubtitleText = CreateText("Txt", subGo.transform, "", 13.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineLeft);
         StretchFill(_stageSubtitleText.gameObject);
         _stageSubtitleText.overflowMode = TextOverflowModes.Ellipsis;
         _stageSubtitleText.textWrappingMode = TextWrappingModes.NoWrap;
         _stageSubtitleText.raycastTarget = false;
 
-        _foilToggleSlot = CreatePillSlot("FoilBtn", row2.transform, "foil", "闪卡: 关", 80f, () =>
+        var chipsRowGo = CreateUiObject("InlineDiffChips", row2.transform);
+        AddLayoutElement(chipsRowGo, minW: 160f, flexW: 1f);
+        _diffChipsRowRoot = chipsRowGo.GetComponent<RectTransform>();
+        var cHlg = chipsRowGo.AddComponent<HorizontalLayoutGroup>();
+        cHlg.spacing = 6f;
+        cHlg.childAlignment = TextAnchor.MiddleRight;
+        cHlg.childControlWidth = true;
+        cHlg.childControlHeight = false;
+        cHlg.childForceExpandWidth = false;
+        cHlg.childForceExpandHeight = false;
+
+        _foilToggleSlot = CreateFixedPillSlot("FoilBtn", row2.transform, "foil", "闪卡: 关", 78f, () =>
         {
             PlayNativeClickSfx();
             _isFoil = !_isFoil;
@@ -1511,75 +1753,49 @@ internal sealed class HistoricalCompendiumView : IDisposable
             {
                 _foilToggleSlot.LabelText.text = _isFoil ? "闪卡: 开" : "闪卡: 关";
             }
-            UpdatePillActive(_foilToggleSlot, _isFoil, ColGoldBright);
+            UpdatePillActive(_foilToggleSlot, _isFoil);
             RenderCurrentStageSelection();
         });
     }
 
-    private void BuildDualStageArea(Transform parent)
+    private void BuildModalCenterFloatingStage(Transform parent)
     {
-        var stageContainer = CreateUiObject("DualStageArea", parent);
-        AddLayoutElement(stageContainer, minH: 300f, prefH: 470f, flexH: 1f);
+        var centerGo = CreateUiObject("CenterFloatingStage", parent);
+        AddLayoutElement(centerGo, minH: 360f, prefH: 560f, flexH: 1f);
 
-        // ── 模式 A：原版真卡 + 脱管原生详情并排舞台 ────────────────────────────
-        _previewModeRoot = CreateUiObject("PreviewModeRoot", stageContainer.transform);
+        // ── 模式 A：完全通透无黑盒的真卡 + 原版 CardTooltipController 悬浮舞台 ──
+        _previewModeRoot = CreateUiObject("PreviewModeRoot", centerGo.transform);
         StretchFill(_previewModeRoot);
 
-        // 左侧 43%：2D 真卡展台
-        var cardWellGo = CreateUiObject("CardPedestal", _previewModeRoot.transform);
+        // 左侧 44%：无黑盒透明展台，原版 2D 放大实体卡直接悬浮于暖暗幕光晕上
+        var cardWellGo = CreateUiObject("FloatingCardSlot", _previewModeRoot.transform);
         var cardWellRt = cardWellGo.GetComponent<RectTransform>();
         cardWellRt.anchorMin = new Vector2(0f, 0f);
-        cardWellRt.anchorMax = new Vector2(0.43f, 1f);
+        cardWellRt.anchorMax = new Vector2(0.44f, 1f);
         cardWellRt.offsetMin = Vector2.zero;
-        cardWellRt.offsetMax = new Vector2(-5f, 0f);
-
-        var pedBg = cardWellGo.AddComponent<Image>();
-        pedBg.sprite = _spriteRounded;
-        pedBg.type = Image.Type.Sliced;
-        pedBg.color = ColCardPedestalBg;
-
-        var pedBorder = CreateUiObject("Border", cardWellGo.transform);
-        StretchFill(pedBorder);
-        var pbImg = pedBorder.AddComponent<Image>();
-        pbImg.sprite = _spriteBorder;
-        pbImg.type = Image.Type.Sliced;
-        pbImg.color = ColSubtleBorder;
-        pbImg.raycastTarget = false;
+        cardWellRt.offsetMax = new Vector2(-8f, 0f);
 
         var cardSlotGo = CreateUiObject("CardPreviewSlot", cardWellGo.transform);
         _stageCardSlotRect = cardSlotGo.GetComponent<RectTransform>();
-        _stageCardSlotRect.anchorMin = new Vector2(0.05f, 0.04f);
-        _stageCardSlotRect.anchorMax = new Vector2(0.95f, 0.96f);
+        _stageCardSlotRect.anchorMin = new Vector2(0.03f, 0.03f);
+        _stageCardSlotRect.anchorMax = new Vector2(0.97f, 0.97f);
         _stageCardSlotRect.offsetMin = Vector2.zero;
         _stageCardSlotRect.offsetMax = Vector2.zero;
 
-        // 右侧 57%：原生详情槽（可垂直滚动，绝不截断长多词条卡）
-        var tipWellGo = CreateUiObject("TooltipWell", _previewModeRoot.transform);
+        // 右侧 56%：无黑盒透明滚动视口，原版 CardTooltipController 直接悬浮呈现
+        var tipWellGo = CreateUiObject("FloatingTooltipWell", _previewModeRoot.transform);
         var tipWellRt = tipWellGo.GetComponent<RectTransform>();
-        tipWellRt.anchorMin = new Vector2(0.43f, 0f);
+        tipWellRt.anchorMin = new Vector2(0.44f, 0f);
         tipWellRt.anchorMax = new Vector2(1f, 1f);
-        tipWellRt.offsetMin = new Vector2(5f, 0f);
+        tipWellRt.offsetMin = new Vector2(8f, 0f);
         tipWellRt.offsetMax = Vector2.zero;
-
-        var tipBg = tipWellGo.AddComponent<Image>();
-        tipBg.sprite = _spriteRounded;
-        tipBg.type = Image.Type.Sliced;
-        tipBg.color = ColSubPanelBg;
-
-        var tipBorder = CreateUiObject("Border", tipWellGo.transform);
-        StretchFill(tipBorder);
-        var tbImg = tipBorder.AddComponent<Image>();
-        tbImg.sprite = _spriteBorder;
-        tbImg.type = Image.Type.Sliced;
-        tbImg.color = ColSubtleBorder;
-        tbImg.raycastTarget = false;
 
         var tipVpGo = CreateUiObject("Viewport", tipWellGo.transform);
         _stageTooltipViewport = tipVpGo.GetComponent<RectTransform>();
         _stageTooltipViewport.anchorMin = Vector2.zero;
         _stageTooltipViewport.anchorMax = Vector2.one;
-        _stageTooltipViewport.offsetMin = new Vector2(6f, 6f);
-        _stageTooltipViewport.offsetMax = new Vector2(-6f, -6f);
+        _stageTooltipViewport.offsetMin = new Vector2(4f, 4f);
+        _stageTooltipViewport.offsetMax = new Vector2(-4f, -4f);
         tipVpGo.AddComponent<RectMask2D>();
         var tipVpImg = tipVpGo.AddComponent<Image>();
         tipVpImg.color = Color.clear;
@@ -1591,8 +1807,8 @@ internal sealed class HistoricalCompendiumView : IDisposable
         _stageTooltipContent.anchorMax = new Vector2(1f, 1f);
         _stageTooltipContent.pivot = new Vector2(0.5f, 1f);
         _stageTooltipContent.anchoredPosition = Vector2.zero;
-        _stageTooltipContent.sizeDelta = new Vector2(0f, 440f);
-        // 严禁在此挂 VerticalLayoutGroup/ContentSizeFitter，以免把无 LayoutElement 的脱管原生 Tooltip 压扁为 0 高度！
+        _stageTooltipContent.sizeDelta = new Vector2(0f, 520f);
+        // 严禁挂载 VerticalLayoutGroup/ContentSizeFitter，以免压扁脱管原生 Tooltip
 
         _stageTooltipScroll = tipWellGo.AddComponent<ScrollRect>();
         _stageTooltipScroll.viewport = _stageTooltipViewport;
@@ -1602,8 +1818,8 @@ internal sealed class HistoricalCompendiumView : IDisposable
         _stageTooltipScroll.movementType = ScrollRect.MovementType.Clamped;
         _stageTooltipScroll.scrollSensitivity = 36f;
 
-        // ── 模式 B：红绿并排版本对比视图 ──────────────────────────────────────
-        BuildCompareModeArea(stageContainer.transform);
+        // ── 模式 B：暖棕羊皮纸红绿并排差异对比视图 ────────────────────────────
+        BuildCompareModeArea(centerGo.transform);
     }
 
     private void BuildCompareModeArea(Transform parent)
@@ -1612,20 +1828,12 @@ internal sealed class HistoricalCompendiumView : IDisposable
         StretchFill(_compareModeRoot);
 
         var bg = _compareModeRoot.AddComponent<Image>();
-        bg.sprite = _spriteRounded;
-        bg.type = Image.Type.Sliced;
-        bg.color = ColSubPanelBg;
-
-        var border = CreateUiObject("Border", _compareModeRoot.transform);
-        StretchFill(border);
-        var bImg = border.AddComponent<Image>();
-        bImg.sprite = _spriteBorder;
-        bImg.type = Image.Type.Sliced;
-        bImg.color = ColGoldBorder;
-        bImg.raycastTarget = false;
+        bg.raycastTarget = true;
+        var frame = CreateFrameOverlay(_compareModeRoot.transform, "Frame");
+        RegisterSkinnedPanel(bg, frame, BazaarNativeSkin.ColPanelDark, framePpu: 2.2f);
 
         var vlg = _compareModeRoot.AddComponent<VerticalLayoutGroup>();
-        vlg.padding = new RectOffset(12, 12, 10, 10);
+        vlg.padding = new RectOffset(16, 16, 12, 12);
         vlg.spacing = 8f;
         vlg.childAlignment = TextAnchor.UpperCenter;
         vlg.childControlWidth = true;
@@ -1633,13 +1841,11 @@ internal sealed class HistoricalCompendiumView : IDisposable
         vlg.childForceExpandWidth = true;
         vlg.childForceExpandHeight = false;
 
-        // 顶部对比标题（显式 flexH=0 防止被 VerticalLayoutGroup 拉伸）
         var hdrGo = CreateUiObject("CompareHeader", _compareModeRoot.transform);
         AddLayoutElement(hdrGo, minH: 26f, prefH: 26f, flexH: 0f);
-        _compareHeaderText = CreateText("Txt", hdrGo.transform, "历史版本对比", 16f, FontStyles.Bold, ColGoldBright, TextAlignmentOptions.MidlineLeft);
+        _compareHeaderText = CreateText("Txt", hdrGo.transform, "历史版本对比", 16.5f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineLeft);
         StretchFill(_compareHeaderText.gameObject);
 
-        // 结构化改动徽章行（严锁 32px 单行紧凑胶囊，多余垂直空间 100% 归下方红绿明细栏）
         var chipsGo = CreateUiObject("CompareSummaryChips", _compareModeRoot.transform);
         chipsGo.GetComponent<RectTransform>().sizeDelta = new Vector2(0f, 32f);
         AddLayoutElement(chipsGo, minH: 32f, prefH: 32f, flexH: 0f);
@@ -1652,32 +1858,30 @@ internal sealed class HistoricalCompendiumView : IDisposable
         chipHlg.childForceExpandWidth = false;
         chipHlg.childForceExpandHeight = false;
 
-        // 同版本提示条（仅当所选版本即为当前版时显示，显式 flexH=0）
         _compareSameNoticeGo = CreateUiObject("SameVersionNotice", _compareModeRoot.transform);
         AddLayoutElement(_compareSameNoticeGo, minH: 32f, prefH: 32f, flexH: 0f);
         var noticeBg = _compareSameNoticeGo.AddComponent<Image>();
-        noticeBg.sprite = _spritePill;
+        noticeBg.sprite = BazaarNativeSkin.LeatherGroundSprite;
         noticeBg.type = Image.Type.Sliced;
-        noticeBg.color = ColAmberBg;
-        _compareSameNoticeText = CreateText("Txt", _compareSameNoticeGo.transform,
-            "当前查看的即为最新版本，切换上方其他历史版本可查看红绿差异对比", 13.5f, FontStyles.Normal, ColAmberText, TextAlignmentOptions.Center);
-        StretchFill(_compareSameNoticeText.gameObject);
+        noticeBg.color = ColDiffChangedBg;
+        var noticeTxt = CreateText("Txt", _compareSameNoticeGo.transform,
+            "当前查看的即为最新版本，切换上方其他历史版本可查看红绿差异对比", 13.5f, FontStyles.Normal, ColDiffChangedText, TextAlignmentOptions.Center);
+        StretchFill(noticeTxt.gameObject);
         _compareSameNoticeGo.SetActive(false);
 
-        // 双列主体（左：历史版本；右：当前版本）
         var colsGo = CreateUiObject("CompareColumns", _compareModeRoot.transform);
-        AddLayoutElement(colsGo, minH: 180f, flexH: 1f);
+        AddLayoutElement(colsGo, minH: 200f, flexH: 1f);
         var colsHlg = colsGo.AddComponent<HorizontalLayoutGroup>();
-        colsHlg.spacing = 10f;
+        colsHlg.spacing = 12f;
         colsHlg.childAlignment = TextAnchor.UpperCenter;
         colsHlg.childControlWidth = true;
         colsHlg.childControlHeight = true;
         colsHlg.childForceExpandWidth = true;
         colsHlg.childForceExpandHeight = true;
 
-        BuildSingleCompareColumn(colsGo.transform, "HistoryCol", "历史版本", ColAmberText,
+        BuildSingleCompareColumn(colsGo.transform, "HistoryCol", "历史版本", ColDiffChangedText,
             out _compareHistoryTitleText, out _compareHistoryScroll, out _compareHistoryContent);
-        BuildSingleCompareColumn(colsGo.transform, "CurrentCol", "当前版本", ColEmeraldBright,
+        BuildSingleCompareColumn(colsGo.transform, "CurrentCol", "当前版本", BazaarNativeSkin.ColEnabledText,
             out _compareCurrentTitleText, out _compareCurrentScroll, out _compareCurrentContent);
 
         _compareModeRoot.SetActive(false);
@@ -1694,20 +1898,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
     {
         var colGo = CreateUiObject(name, parent);
         var colBg = colGo.AddComponent<Image>();
-        colBg.sprite = _spriteRounded;
+        colBg.sprite = BazaarNativeSkin.LeatherGroundSprite;
         colBg.type = Image.Type.Sliced;
-        colBg.color = ColCardPedestalBg;
-
-        var colBorder = CreateUiObject("Border", colGo.transform);
-        StretchFill(colBorder);
-        var cbImg = colBorder.AddComponent<Image>();
-        cbImg.sprite = _spriteBorder;
-        cbImg.type = Image.Type.Sliced;
-        cbImg.color = ColSubtleBorder;
-        cbImg.raycastTarget = false;
+        colBg.color = BazaarNativeSkin.ColInputWell;
+        CreateGoldBorder(colGo.transform, BazaarNativeSkin.ColRuleGold);
 
         var vlg = colGo.AddComponent<VerticalLayoutGroup>();
-        vlg.padding = new RectOffset(8, 8, 8, 8);
+        vlg.padding = new RectOffset(10, 10, 10, 10);
         vlg.spacing = 6f;
         vlg.childAlignment = TextAnchor.UpperCenter;
         vlg.childControlWidth = true;
@@ -1716,12 +1913,12 @@ internal sealed class HistoricalCompendiumView : IDisposable
         vlg.childForceExpandHeight = false;
 
         var titleGo = CreateUiObject("ColTitle", colGo.transform);
-        AddLayoutElement(titleGo, minH: 24f, prefH: 24f);
-        titleText = CreateText("Txt", titleGo.transform, defaultTitle, 14.5f, FontStyles.Bold, titleColor, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(titleGo, minH: 24f, prefH: 24f, flexH: 0f);
+        titleText = CreateText("Txt", titleGo.transform, defaultTitle, 15f, FontStyles.Bold, titleColor, TextAlignmentOptions.MidlineLeft);
         StretchFill(titleText.gameObject);
 
         var scrollGo = CreateUiObject("Scroll", colGo.transform);
-        AddLayoutElement(scrollGo, minH: 120f, flexH: 1f);
+        AddLayoutElement(scrollGo, minH: 140f, flexH: 1f);
 
         var vpGo = CreateUiObject("Viewport", scrollGo.transform);
         var vpRt = StretchFill(vpGo);
@@ -1759,153 +1956,198 @@ internal sealed class HistoricalCompendiumView : IDisposable
         scrollRect.scrollSensitivity = 32f;
     }
 
-    private void BuildTierGemRow(Transform parent)
+    private void BuildModalBottomControlBar(Transform parent)
     {
-        var rowGo = CreateUiObject("TierGemRow", parent);
-        AddLayoutElement(rowGo, minH: 38f, prefH: 38f);
+        var barGo = CreateUiObject("ModalBottomBar", parent);
+        AddLayoutElement(barGo, minH: 124f, prefH: 124f, flexH: 0f);
 
-        var hlg = rowGo.AddComponent<HorizontalLayoutGroup>();
-        hlg.spacing = 6f;
-        hlg.childAlignment = TextAnchor.MiddleLeft;
-        hlg.childControlWidth = true;
-        hlg.childControlHeight = true;
-        hlg.childForceExpandWidth = false;
-        hlg.childForceExpandHeight = true;
+        var bg = barGo.AddComponent<Image>();
+        bg.raycastTarget = true;
+        var frame = CreateFrameOverlay(barGo.transform, "Frame");
+        RegisterSkinnedPanel(bg, frame, BazaarNativeSkin.ColPanelDark, framePpu: 2.2f);
 
-        var lblGo = CreateUiObject("TierLabel", rowGo.transform);
-        AddLayoutElement(lblGo, prefW: 44f);
-        var lblTxt = CreateText("Txt", lblGo.transform, "品阶", 13.5f, FontStyles.Bold, ColTextMuted, TextAlignmentOptions.MidlineLeft);
-        StretchFill(lblTxt.gameObject);
+        var vlg = barGo.AddComponent<VerticalLayoutGroup>();
+        vlg.padding = new RectOffset(14, 14, 10, 10);
+        vlg.spacing = 7f;
+        vlg.childAlignment = TextAnchor.UpperCenter;
+        vlg.childControlWidth = true;
+        vlg.childControlHeight = true;
+        vlg.childForceExpandWidth = true;
+        vlg.childForceExpandHeight = false;
 
-        for (int i = 0; i < AllTiers.Length; i++)
-        {
-            ETier tier = AllTiers[i];
-            Color tierColor = HistoricalPreviewStage.GetTierFrameColor(tier);
-            string display = HistoricalPreviewStage.GetTierDisplayZh(tier);
+        // 上排（满宽行）：「附魔预览（仅看效果）」整行铺开全部 14 枚紧凑胶囊，1080p 下 100% 同屏可见、0 截断（窄屏可横向滚）
+        var enchRow = CreateHorizontalStrip("EnchantPreviewRow", barGo.transform, 38f, 10f);
 
-            var go = CreateUiObject("Tier_" + tier, rowGo.transform);
-            AddLayoutElement(go, minW: 76f, flexW: 1f);
+        var enchLbl = CreateText("EnchLbl", enchRow.transform, "附魔预览（仅看效果）", 13f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineLeft);
+        enchLbl.textWrappingMode = TextWrappingModes.NoWrap;
+        AddLayoutElement(enchLbl.gameObject, minW: 138f, prefW: 140f, flexW: 0f);
 
-            var bg = go.AddComponent<Image>();
-            bg.sprite = _spritePill;
-            bg.type = Image.Type.Sliced;
-            bg.color = ColPillNormal;
+        var enchArea = CreateUiObject("EnchantArea", enchRow.transform);
+        AddLayoutElement(enchArea, minW: 240f, flexW: 1f);
 
-            var borderGo = CreateUiObject("Border", go.transform);
-            StretchFill(borderGo);
-            var borderImg = borderGo.AddComponent<Image>();
-            borderImg.sprite = _spriteBorder;
-            borderImg.type = Image.Type.Sliced;
-            borderImg.color = ColSubtleBorder;
-            borderImg.raycastTarget = false;
+        _enchantScrollGo = CreateUiObject("EnchantScroll", enchArea.transform);
+        StretchFill(_enchantScrollGo);
+        var eVp = CreateUiObject("Viewport", _enchantScrollGo.transform);
+        var eVpRt = StretchFill(eVp);
+        eVp.AddComponent<RectMask2D>();
+        var eVpImg = eVp.AddComponent<Image>();
+        eVpImg.color = Color.clear;
+        eVpImg.raycastTarget = true;
 
-            var innerHlg = go.AddComponent<HorizontalLayoutGroup>();
-            innerHlg.padding = new RectOffset(8, 8, 4, 4);
-            innerHlg.spacing = 6f;
-            innerHlg.childAlignment = TextAnchor.MiddleCenter;
-            innerHlg.childControlWidth = false;
-            innerHlg.childControlHeight = false;
+        var eContent = CreateUiObject("Content", eVp.transform);
+        _enchantScrollContent = eContent.GetComponent<RectTransform>();
+        _enchantScrollContent.anchorMin = new Vector2(0f, 0f);
+        _enchantScrollContent.anchorMax = new Vector2(0f, 1f);
+        _enchantScrollContent.pivot = new Vector2(0f, 0.5f);
+        _enchantScrollContent.anchoredPosition = Vector2.zero;
+        _enchantScrollContent.sizeDelta = Vector2.zero;
 
-            var gemGo = CreateUiObject("Gem", go.transform);
-            gemGo.GetComponent<RectTransform>().sizeDelta = new Vector2(10f, 10f);
-            var gemImg = gemGo.AddComponent<Image>();
-            gemImg.sprite = _spriteCircle;
-            gemImg.color = tierColor;
-            gemImg.raycastTarget = false;
+        var eHlg = eContent.AddComponent<HorizontalLayoutGroup>();
+        eHlg.spacing = 5f;
+        eHlg.padding = new RectOffset(2, 6, 3, 3);
+        eHlg.childAlignment = TextAnchor.MiddleLeft;
+        eHlg.childControlWidth = true;
+        eHlg.childControlHeight = true;
+        eHlg.childForceExpandWidth = false;
+        eHlg.childForceExpandHeight = true;
 
-            var txt = CreateText("Label", go.transform, display, 14f, FontStyles.Bold, ColTextPrimary, TextAlignmentOptions.Center);
-            txt.GetComponent<RectTransform>().sizeDelta = new Vector2(44f, 24f);
-            txt.raycastTarget = false;
+        var eCsf = eContent.AddComponent<ContentSizeFitter>();
+        eCsf.horizontalFit = ContentSizeFitter.FitMode.PreferredSize;
 
-            var btn = go.AddComponent<Button>();
-            btn.targetGraphic = bg;
-            ETier captured = tier;
-            btn.onClick.AddListener(() => SelectTier(captured, playSound: true));
-
-            _tierSlots.Add(new TierButtonSlot
-            {
-                Tier = tier,
-                Button = btn,
-                BgImage = bg,
-                BorderImage = borderImg,
-                GemDot = gemImg,
-                LabelText = txt,
-            });
-        }
-    }
-
-    private void BuildEnchantmentGridRow(Transform parent)
-    {
-        _enchantSectionGo = CreateUiObject("EnchantSection", parent);
-        AddLayoutElement(_enchantSectionGo, minH: 74f, prefH: 74f);
-
-        var hlg = _enchantSectionGo.AddComponent<HorizontalLayoutGroup>();
-        hlg.spacing = 6f;
-        hlg.childAlignment = TextAnchor.UpperLeft;
-        hlg.childControlWidth = true;
-        hlg.childControlHeight = true;
-        hlg.childForceExpandWidth = false;
-        hlg.childForceExpandHeight = true;
-
-        var lblGo = CreateUiObject("EnchantLabel", _enchantSectionGo.transform);
-        AddLayoutElement(lblGo, prefW: 44f);
-        var lblTxt = CreateText("Txt", lblGo.transform, "附魔", 13.5f, FontStyles.Bold, ColTextMuted, TextAlignmentOptions.TopLeft);
-        var lRt = StretchFill(lblTxt.gameObject);
-        lRt.offsetMax = new Vector2(0f, -6f);
-
-        var gridHolder = CreateUiObject("EnchantGridHolder", _enchantSectionGo.transform);
-        AddLayoutElement(gridHolder, minW: 200f, flexW: 1f);
-
-        // 2 行自适应 7 列芯片网格（所有 14 枚芯片 100% 干净排布，无溢出行）
-        var gridGo = CreateUiObject("EnchantGrid", gridHolder.transform);
-        _enchantGridRoot = StretchFill(gridGo);
-        var glg = gridGo.AddComponent<GridLayoutGroup>();
-        glg.cellSize = new Vector2(94f, 32f);
-        glg.spacing = new Vector2(6f, 6f);
-        glg.constraint = GridLayoutGroup.Constraint.FixedRowCount;
-        glg.constraintCount = 2;
-        glg.startAxis = GridLayoutGroup.Axis.Horizontal;
-        glg.childAlignment = TextAnchor.UpperLeft;
+        var eSr = _enchantScrollGo.AddComponent<ScrollRect>();
+        eSr.viewport = eVpRt;
+        eSr.content = _enchantScrollContent;
+        eSr.horizontal = true;
+        eSr.vertical = false;
+        eSr.movementType = ScrollRect.MovementType.Clamped;
+        eSr.scrollSensitivity = 32f;
 
         for (int i = 0; i < EnchantOrder.Length; i++)
         {
-            var spec = EnchantOrder[i];
-            var slot = CreateEnchantChip(gridGo.transform, spec);
-            _enchantSlots.Add(slot);
+            _enchantSlots.Add(CreateEnchantChip(_enchantScrollContent, EnchantOrder[i]));
         }
 
-        // 技能卡无附魔的简洁单行说明
-        _skillNoEnchantNoticeGo = CreateUiObject("SkillNoEnchantNotice", gridHolder.transform);
+        _skillNoEnchantNoticeGo = CreateUiObject("SkillNoEnchantNotice", enchArea.transform);
         StretchFill(_skillNoEnchantNoticeGo);
-        var noticeBg = _skillNoEnchantNoticeGo.AddComponent<Image>();
-        noticeBg.sprite = _spritePill;
-        noticeBg.type = Image.Type.Sliced;
-        noticeBg.color = ColSubPanelBg;
-        var noticeTxt = CreateText("Txt", _skillNoEnchantNoticeGo.transform, "技能卡不可附魔", 13.5f, FontStyles.Normal, ColTextDim, TextAlignmentOptions.Center);
-        StretchFill(noticeTxt.gameObject);
+        var snTxt = CreateText("Txt", _skillNoEnchantNoticeGo.transform, "技能卡不可附魔", 13.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineLeft);
+        StretchFill(snTxt.gameObject);
         _skillNoEnchantNoticeGo.SetActive(false);
+
+        CreateNativeDivider(barGo.transform, height: 6f, alpha: 0.62f);
+
+        // 下排：左侧「品阶预览」5 阶原版宝石 + 竖隔线 + 中部状态说明 + 右侧整屏唯一鎏金主按钮
+        var actionRow = CreateHorizontalStrip("TierAndActionRow", barGo.transform, 46f, 10f);
+
+        var tierLbl = CreateText("TierLbl", actionRow.transform, "品阶预览", 13.5f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineLeft);
+        tierLbl.textWrappingMode = TextWrappingModes.NoWrap;
+        AddLayoutElement(tierLbl.gameObject, minW: 64f, prefW: 64f, flexW: 0f);
+
+        for (int i = 0; i < AllTiers.Length; i++)
+        {
+            _tierSlots.Add(CreateTierButtonSlot(actionRow.transform, AllTiers[i]));
+        }
+
+        // 古铜金细竖隔线
+        var vSep = CreateUiObject("VSep", actionRow.transform);
+        AddLayoutElement(vSep, minW: 1f, prefW: 1f, flexW: 0f);
+        var vSepImg = vSep.AddComponent<Image>();
+        vSepImg.color = BazaarNativeSkin.ColRuleGold;
+        vSepImg.raycastTarget = false;
+
+        var infoGo = CreateUiObject("StatusInfo", actionRow.transform);
+        AddLayoutElement(infoGo, minW: 160f, flexW: 1f);
+        var infoVlg = infoGo.AddComponent<VerticalLayoutGroup>();
+        infoVlg.spacing = 2f;
+        infoVlg.childAlignment = TextAnchor.MiddleLeft;
+        infoVlg.childControlWidth = true;
+        infoVlg.childControlHeight = true;
+
+        _applyStatusMainText = CreateText("MainStatus", infoGo.transform, "当前使用最新版本", 15f, FontStyles.Bold, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(_applyStatusMainText.gameObject, prefH: 22f);
+        _applyStatusMainText.textWrappingMode = TextWrappingModes.NoWrap;
+        _applyStatusMainText.overflowMode = TextOverflowModes.Ellipsis;
+
+        _applyStatusSubText = CreateText("SubStatus", infoGo.transform, "配置自动保存，下局开战生效", 12.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(_applyStatusSubText.gameObject, prefH: 18f);
+        _applyStatusSubText.textWrappingMode = TextWrappingModes.NoWrap;
+        _applyStatusSubText.overflowMode = TextOverflowModes.Ellipsis;
+
+        // 整屏唯一鎏金主按钮
+        var btnGo = CreateUiObject("PrimaryGoldActionBtn", actionRow.transform);
+        AddLayoutElement(btnGo, minW: 236f, prefW: 268f, flexW: 0f);
+        _primaryActionBg = btnGo.AddComponent<Image>();
+        BazaarNativeSkin.ApplyButtonPlate(_primaryActionBg, isPrimaryGold: true, isSelected: false, ppu: 2.2f);
+        _primaryActionBorder = CreateGoldBorder(btnGo.transform, BazaarNativeSkin.ColAccentGold);
+
+        _primaryActionText = CreateText("Label", btnGo.transform, "当前版生效中", 16f, FontStyles.Bold, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.Center);
+        StretchFill(_primaryActionText.gameObject);
+        _primaryActionText.raycastTarget = false;
+
+        _primaryActionBtn = btnGo.AddComponent<Button>();
+        _primaryActionBtn.targetGraphic = _primaryActionBg;
+        _primaryActionBtn.onClick.AddListener(OnPrimaryActionClicked);
+    }
+
+    private TierButtonSlot CreateTierButtonSlot(Transform parent, ETier tier)
+    {
+        Color tc = BazaarNativeSkin.GetTierColor((int)tier);
+        string display = HistoricalPreviewStage.GetTierDisplayZh(tier);
+
+        var go = CreateUiObject("Tier_" + tier, parent);
+        AddLayoutElement(go, minW: 66f, prefW: 70f, flexW: 0f);
+
+        var bg = go.AddComponent<Image>();
+        BazaarNativeSkin.ApplyButtonPlate(bg, isPrimaryGold: false, isSelected: false, ppu: 2.4f);
+        var borderImg = CreateGoldBorder(go.transform, new Color(tc.r, tc.g, tc.b, 0.45f));
+
+        var innerHlg = go.AddComponent<HorizontalLayoutGroup>();
+        innerHlg.padding = new RectOffset(7, 7, 4, 4);
+        innerHlg.spacing = 5f;
+        innerHlg.childAlignment = TextAnchor.MiddleCenter;
+        innerHlg.childControlWidth = false;
+        innerHlg.childControlHeight = false;
+
+        var gemGo = CreateUiObject("Gem", go.transform);
+        gemGo.GetComponent<RectTransform>().sizeDelta = new Vector2(9f, 9f);
+        var gemImg = gemGo.AddComponent<Image>();
+        gemImg.sprite = _spriteCircle;
+        gemImg.color = tc;
+        gemImg.raycastTarget = false;
+
+        var txt = CreateText("Label", go.transform, display, 13.5f, FontStyles.Bold, BazaarNativeSkin.ColInk, TextAlignmentOptions.Center);
+        txt.GetComponent<RectTransform>().sizeDelta = new Vector2(36f, 22f);
+        txt.raycastTarget = false;
+
+        var btn = go.AddComponent<Button>();
+        btn.targetGraphic = bg;
+        ETier captured = tier;
+        btn.onClick.AddListener(() => SelectTier(captured, playSound: true));
+
+        return new TierButtonSlot
+        {
+            Tier = tier,
+            Button = btn,
+            BgImage = bg,
+            BorderImage = borderImg,
+            GemDot = gemImg,
+            LabelText = txt,
+        };
     }
 
     private EnchantChipSlot CreateEnchantChip(Transform parent, EnchantChipSpec spec)
     {
+        bool isThreeChar = !string.IsNullOrEmpty(spec.DisplayZh) && spec.DisplayZh.Length >= 3;
+        float w = isThreeChar ? 78f : 64f;
         var go = CreateUiObject("Ench_" + (spec.Type.HasValue ? spec.Key : "None"), parent);
+        AddLayoutElement(go, minW: w, prefW: w, flexW: 0f);
 
         var bg = go.AddComponent<Image>();
-        bg.sprite = _spritePill;
-        bg.type = Image.Type.Sliced;
-        bg.color = ColPillNormal;
-
-        var borderGo = CreateUiObject("Border", go.transform);
-        StretchFill(borderGo);
-        var borderImg = borderGo.AddComponent<Image>();
-        borderImg.sprite = _spriteBorder;
-        borderImg.type = Image.Type.Sliced;
-        borderImg.color = ColSubtleBorder;
-        borderImg.raycastTarget = false;
+        BazaarNativeSkin.ApplyButtonPlate(bg, isPrimaryGold: false, isSelected: false, ppu: 2.6f);
+        var borderImg = CreateGoldBorder(go.transform, new Color(spec.AccentColor.r, spec.AccentColor.g, spec.AccentColor.b, 0.42f));
 
         var hlg = go.AddComponent<HorizontalLayoutGroup>();
-        hlg.padding = new RectOffset(7, 6, 3, 3);
-        hlg.spacing = 5f;
+        hlg.padding = new RectOffset(6, 6, 3, 3);
+        hlg.spacing = 4f;
         hlg.childAlignment = TextAnchor.MiddleCenter;
         hlg.childControlWidth = false;
         hlg.childControlHeight = false;
@@ -1917,8 +2159,8 @@ internal sealed class HistoricalCompendiumView : IDisposable
         dotImg.color = spec.AccentColor;
         dotImg.raycastTarget = false;
 
-        var txt = CreateText("Label", go.transform, spec.DisplayZh, 13f, FontStyles.Normal, ColTextPrimary, TextAlignmentOptions.MidlineLeft);
-        txt.GetComponent<RectTransform>().sizeDelta = new Vector2(60f, 22f);
+        var txt = CreateText("Label", go.transform, spec.DisplayZh, 12.5f, FontStyles.Normal, BazaarNativeSkin.ColInk, TextAlignmentOptions.Center);
+        txt.GetComponent<RectTransform>().sizeDelta = new Vector2(isThreeChar ? 48f : 36f, 22f);
         txt.textWrappingMode = TextWrappingModes.NoWrap;
         txt.overflowMode = TextOverflowModes.Ellipsis;
         txt.raycastTarget = false;
@@ -1940,138 +2182,14 @@ internal sealed class HistoricalCompendiumView : IDisposable
         };
     }
 
-    private void BuildCompactDiffBar(Transform parent)
+    // ── UI 搭建 5：暖棕金边双抽屉 + 顶部 Toast 横幅 ───────────────────────────
+
+    private void BuildOverlayDrawersAndToast()
     {
-        var rowGo = CreateUiObject("DiffSummaryBar", parent);
-        AddLayoutElement(rowGo, minH: 38f, prefH: 38f);
-
-        var bg = rowGo.AddComponent<Image>();
-        bg.sprite = _spritePill;
-        bg.type = Image.Type.Sliced;
-        bg.color = ColSubPanelBg;
-
-        var hlg = rowGo.AddComponent<HorizontalLayoutGroup>();
-        hlg.padding = new RectOffset(10, 8, 4, 4);
-        hlg.spacing = 8f;
-        hlg.childAlignment = TextAnchor.MiddleLeft;
-        hlg.childControlWidth = true;
-        hlg.childControlHeight = true;
-        hlg.childForceExpandWidth = false;
-        hlg.childForceExpandHeight = true;
-
-        var chipsRowGo = CreateUiObject("ChipsRow", rowGo.transform);
-        AddLayoutElement(chipsRowGo, minW: 120f, flexW: 1f);
-        _diffChipsRowRoot = chipsRowGo.GetComponent<RectTransform>();
-        var cHlg = chipsRowGo.AddComponent<HorizontalLayoutGroup>();
-        cHlg.spacing = 6f;
-        cHlg.childAlignment = TextAnchor.MiddleLeft;
-        cHlg.childControlWidth = true;
-        cHlg.childControlHeight = true;
-        cHlg.childForceExpandWidth = false;
-        cHlg.childForceExpandHeight = true;
-
-        _compareToggleBtn = CreateCompactPillButton(
-            "CompareToggleBtn",
-            rowGo.transform,
-            "对比差异",
-            96f,
-            out _compareToggleBg,
-            out _,
-            out _compareToggleText,
-            () =>
-            {
-                PlayNativeClickSfx();
-                SetCompareMode(!_isCompareMode);
-            });
-    }
-
-    private void BuildBottomActionBar(Transform parent)
-    {
-        var barGo = CreateUiObject("BottomActionBar", parent);
-        AddLayoutElement(barGo, minH: 60f, prefH: 60f);
-
-        var bg = barGo.AddComponent<Image>();
-        bg.sprite = _spriteRounded;
-        bg.type = Image.Type.Sliced;
-        bg.color = ColTopBarBg;
-
-        var border = CreateUiObject("Border", barGo.transform);
-        StretchFill(border);
-        var bImg = border.AddComponent<Image>();
-        bImg.sprite = _spriteBorder;
-        bImg.type = Image.Type.Sliced;
-        bImg.color = ColGoldBorder;
-        bImg.raycastTarget = false;
-
-        var hlg = barGo.AddComponent<HorizontalLayoutGroup>();
-        hlg.padding = new RectOffset(14, 12, 8, 8);
-        hlg.spacing = 12f;
-        hlg.childAlignment = TextAnchor.MiddleLeft;
-        hlg.childControlWidth = true;
-        hlg.childControlHeight = true;
-        hlg.childForceExpandWidth = false;
-        hlg.childForceExpandHeight = true;
-
-        // 左半：玩家人话状态说明
-        var infoGo = CreateUiObject("StatusInfo", barGo.transform);
-        AddLayoutElement(infoGo, minW: 180f, flexW: 1f);
-        var vlg = infoGo.AddComponent<VerticalLayoutGroup>();
-        vlg.spacing = 2f;
-        vlg.childAlignment = TextAnchor.MiddleLeft;
-        vlg.childControlWidth = true;
-        vlg.childControlHeight = true;
-        vlg.childForceExpandWidth = true;
-        vlg.childForceExpandHeight = false;
-
-        var mainTxtGo = CreateUiObject("MainStatus", infoGo.transform);
-        AddLayoutElement(mainTxtGo, prefH: 22f);
-        _applyStatusMainText = CreateText("Txt", mainTxtGo.transform, "当前使用最新版本", 14.5f, FontStyles.Bold, ColTextPrimary, TextAlignmentOptions.MidlineLeft);
-        StretchFill(_applyStatusMainText.gameObject);
-        _applyStatusMainText.overflowMode = TextOverflowModes.Ellipsis;
-        _applyStatusMainText.textWrappingMode = TextWrappingModes.NoWrap;
-
-        var subTxtGo = CreateUiObject("SubStatus", infoGo.transform);
-        AddLayoutElement(subTxtGo, prefH: 18f);
-        _applyStatusSubText = CreateText("Txt", subTxtGo.transform, "配置自动保存，下局开战生效", 12.5f, FontStyles.Normal, ColTextMuted, TextAlignmentOptions.MidlineLeft);
-        StretchFill(_applyStatusSubText.gameObject);
-        _applyStatusSubText.overflowMode = TextOverflowModes.Ellipsis;
-        _applyStatusSubText.textWrappingMode = TextWrappingModes.NoWrap;
-
-        // 右半：复古流金主按钮
-        var btnGo = CreateUiObject("PrimaryActionBtn", barGo.transform);
-        AddLayoutElement(btnGo, minW: 210f, prefW: 236f);
-
-        _primaryActionBg = btnGo.AddComponent<Image>();
-        _primaryActionBg.sprite = _spritePill;
-        _primaryActionBg.type = Image.Type.Sliced;
-        _primaryActionBg.color = ColPillActive;
-
-        var btnBorderGo = CreateUiObject("Border", btnGo.transform);
-        StretchFill(btnBorderGo);
-        _primaryActionBorder = btnBorderGo.AddComponent<Image>();
-        _primaryActionBorder.sprite = _spriteBorder;
-        _primaryActionBorder.type = Image.Type.Sliced;
-        _primaryActionBorder.color = ColGoldBright;
-        _primaryActionBorder.raycastTarget = false;
-
-        _primaryActionText = CreateText("Label", btnGo.transform, "当前版生效中", 15.5f, FontStyles.Bold, ColGoldBright, TextAlignmentOptions.Center);
-        StretchFill(_primaryActionText.gameObject);
-        _primaryActionText.raycastTarget = false;
-
-        _primaryActionBtn = btnGo.AddComponent<Button>();
-        _primaryActionBtn.targetGraphic = _primaryActionBg;
-        _primaryActionBtn.onClick.AddListener(OnPrimaryActionClicked);
-    }
-
-    // ── UI 层次搭建：6. 顶栏抽屉（套用大版本 / 已启用清单）────────────────────
-
-    private void BuildOverlayDrawers()
-    {
-        // 点击空白处关闭抽屉的透明拦截层（置于 TopAndHeroChromeCanvas 末位，天然盖住下方控件）
-        _drawerBackdropGo = CreateUiObject("DrawerBackdrop", _topAndHeroRoot);
+        _drawerBackdropGo = CreateUiObject("DrawerBackdrop", _overlayRoot);
         StretchFill(_drawerBackdropGo);
         var bdImg = _drawerBackdropGo.AddComponent<Image>();
-        bdImg.color = new Color(0f, 0f, 0f, 0.35f);
+        bdImg.color = new Color(0.03f, 0.02f, 0.015f, 0.48f);
         var bdBtn = _drawerBackdropGo.AddComponent<Button>();
         bdBtn.transition = Selectable.Transition.None;
         bdBtn.onClick.AddListener(() =>
@@ -2081,18 +2199,18 @@ internal sealed class HistoricalCompendiumView : IDisposable
         });
         _drawerBackdropGo.SetActive(false);
 
-        // 抽屉 A：一键套用大版本
-        _presetDrawerGo = CreateUiObject("PresetDrawer", _topAndHeroRoot);
+        // 抽屉 A：一键套用历史大版本（停靠左栏旁）
+        _presetDrawerGo = CreateUiObject("PresetDrawer", _overlayRoot);
         var prRt = _presetDrawerGo.GetComponent<RectTransform>();
-        prRt.anchorMin = new Vector2(1f, 1f);
-        prRt.anchorMax = new Vector2(1f, 1f);
-        prRt.pivot = new Vector2(1f, 1f);
-        prRt.anchoredPosition = new Vector2(-116f, -82f);
-        prRt.sizeDelta = new Vector2(380f, 520f);
+        prRt.anchorMin = new Vector2(0.22f, 0.5f);
+        prRt.anchorMax = new Vector2(0.22f, 0.5f);
+        prRt.pivot = new Vector2(0f, 0.5f);
+        prRt.anchoredPosition = new Vector2(18f, 0f);
+        prRt.sizeDelta = new Vector2(400f, 560f);
         StyleDrawerFrame(_presetDrawerGo);
 
         var pVlg = _presetDrawerGo.AddComponent<VerticalLayoutGroup>();
-        pVlg.padding = new RectOffset(14, 14, 12, 12);
+        pVlg.padding = new RectOffset(16, 16, 14, 14);
         pVlg.spacing = 8f;
         pVlg.childAlignment = TextAnchor.UpperCenter;
         pVlg.childControlWidth = true;
@@ -2100,41 +2218,31 @@ internal sealed class HistoricalCompendiumView : IDisposable
         pVlg.childForceExpandWidth = true;
         pVlg.childForceExpandHeight = false;
 
-        var pHdr = CreateUiObject("Header", _presetDrawerGo.transform);
-        AddLayoutElement(pHdr, minH: 30f, prefH: 30f);
-        var pHdrHlg = pHdr.AddComponent<HorizontalLayoutGroup>();
-        pHdrHlg.childAlignment = TextAnchor.MiddleLeft;
-        pHdrHlg.childControlWidth = true;
-        pHdrHlg.childControlHeight = true;
-        pHdrHlg.childForceExpandWidth = false;
-
-        var pTitleGo = CreateUiObject("Title", pHdr.transform);
-        AddLayoutElement(pTitleGo, flexW: 1f);
-        var pTitleTxt = CreateText("Txt", pTitleGo.transform, "一键套用历史大版本", 16f, FontStyles.Bold, ColGoldBright, TextAlignmentOptions.MidlineLeft);
-        StretchFill(pTitleTxt.gameObject);
-
-        CreateCompactPillButton("RestoreAllPresetBtn", pHdr.transform, "恢复全部当前版", 118f, out _, out _, out _, () =>
+        var pHdr = CreateHorizontalStrip("Header", _presetDrawerGo.transform, 32f, 8f);
+        var pTitleTxt = CreateText("Title", pHdr.transform, "选择历史大版本", 16.5f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(pTitleTxt.gameObject, flexW: 1f);
+        CreateCompactNativeButton("RestoreAllPresetBtn", pHdr.transform, "恢复全部当前版", 118f, out _, out _, out _, () =>
         {
             PlayNativeClickSfx();
             _store.ClearAllSelections();
             CloseDrawers();
         });
-
+        CreateNativeDivider(_presetDrawerGo.transform, height: 6f);
         _presetListContent = CreateDrawerScrollList(_presetDrawerGo.transform);
         _presetDrawerGo.SetActive(false);
 
-        // 抽屉 B：已启用历史卡清单
-        _enabledDrawerGo = CreateUiObject("EnabledListDrawer", _topAndHeroRoot);
+        // 抽屉 B：已启用历史卡清单（停靠右上角）
+        _enabledDrawerGo = CreateUiObject("EnabledListDrawer", _overlayRoot);
         var enRt = _enabledDrawerGo.GetComponent<RectTransform>();
-        enRt.anchorMin = new Vector2(0f, 1f);
-        enRt.anchorMax = new Vector2(0f, 1f);
-        enRt.pivot = new Vector2(0f, 1f);
-        enRt.anchoredPosition = new Vector2(148f, -82f);
-        enRt.sizeDelta = new Vector2(410f, 520f);
+        enRt.anchorMin = new Vector2(1f, 1f);
+        enRt.anchorMax = new Vector2(1f, 1f);
+        enRt.pivot = new Vector2(1f, 1f);
+        enRt.anchoredPosition = new Vector2(-28f, -74f);
+        enRt.sizeDelta = new Vector2(420f, 540f);
         StyleDrawerFrame(_enabledDrawerGo);
 
         var eVlg = _enabledDrawerGo.AddComponent<VerticalLayoutGroup>();
-        eVlg.padding = new RectOffset(14, 14, 12, 12);
+        eVlg.padding = new RectOffset(16, 16, 14, 14);
         eVlg.spacing = 8f;
         eVlg.childAlignment = TextAnchor.UpperCenter;
         eVlg.childControlWidth = true;
@@ -2142,44 +2250,48 @@ internal sealed class HistoricalCompendiumView : IDisposable
         eVlg.childForceExpandWidth = true;
         eVlg.childForceExpandHeight = false;
 
-        var eHdr = CreateUiObject("Header", _enabledDrawerGo.transform);
-        AddLayoutElement(eHdr, minH: 30f, prefH: 30f);
-        var eHdrHlg = eHdr.AddComponent<HorizontalLayoutGroup>();
-        eHdrHlg.childAlignment = TextAnchor.MiddleLeft;
-        eHdrHlg.childControlWidth = true;
-        eHdrHlg.childControlHeight = true;
-        eHdrHlg.childForceExpandWidth = false;
-
-        var eTitleGo = CreateUiObject("Title", eHdr.transform);
-        AddLayoutElement(eTitleGo, flexW: 1f);
-        _enabledDrawerHeaderText = CreateText("Txt", eTitleGo.transform, "已启用历史版本 (0)", 16f, FontStyles.Bold, ColEmeraldBright, TextAlignmentOptions.MidlineLeft);
-        StretchFill(_enabledDrawerHeaderText.gameObject);
-
-        CreateCompactPillButton("ClearAllEnabledBtn", eHdr.transform, "全部恢复当前版", 118f, out _, out _, out _, () =>
+        var eHdr = CreateHorizontalStrip("Header", _enabledDrawerGo.transform, 32f, 8f);
+        _enabledDrawerHeaderText = CreateText("Title", eHdr.transform, "已启用历史版本 (0)", 16.5f, FontStyles.Bold, BazaarNativeSkin.ColEnabledText, TextAlignmentOptions.MidlineLeft);
+        AddLayoutElement(_enabledDrawerHeaderText.gameObject, flexW: 1f);
+        CreateCompactNativeButton("ClearAllEnabledBtn", eHdr.transform, "全部恢复当前版", 118f, out _, out _, out _, () =>
         {
             PlayNativeClickSfx();
             _store.ClearAllSelections();
             RebuildEnabledDrawerItems();
         });
-
+        CreateNativeDivider(_enabledDrawerGo.transform, height: 6f);
         _enabledListContent = CreateDrawerScrollList(_enabledDrawerGo.transform);
         _enabledDrawerGo.SetActive(false);
+
+        // 顶部居中 Toast 横幅（缺包报错/热切反馈绝不静默吞错）
+        _toastBannerGo = CreateUiObject("ToastBanner", _overlayRoot);
+        var tRt = _toastBannerGo.GetComponent<RectTransform>();
+        tRt.anchorMin = new Vector2(0.5f, 1f);
+        tRt.anchorMax = new Vector2(0.5f, 1f);
+        tRt.pivot = new Vector2(0.5f, 1f);
+        tRt.anchoredPosition = new Vector2(0f, -20f);
+        tRt.sizeDelta = new Vector2(540f, 44f);
+        _toastBannerGroup = _toastBannerGo.AddComponent<CanvasGroup>();
+        _toastBannerGroup.blocksRaycasts = false;
+        _toastBannerBg = _toastBannerGo.AddComponent<Image>();
+        _toastBannerBg.sprite = BazaarNativeSkin.LeatherGroundSprite;
+        _toastBannerBg.type = Image.Type.Sliced;
+        _toastBannerBg.color = BazaarNativeSkin.ColPanelSurface;
+        _toastBannerBorder = CreateGoldBorder(_toastBannerGo.transform, BazaarNativeSkin.ColAccentGold);
+        _toastBannerText = CreateText("Txt", _toastBannerGo.transform, "", 14.5f, FontStyles.Bold, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.Center);
+        var ttRt = StretchFill(_toastBannerText.gameObject);
+        ttRt.offsetMin = new Vector2(14f, 4f);
+        ttRt.offsetMax = new Vector2(-14f, -4f);
+        _toastBannerText.raycastTarget = false;
+        _toastBannerGo.SetActive(false);
     }
 
     private void StyleDrawerFrame(GameObject drawerGo)
     {
         var bg = drawerGo.AddComponent<Image>();
-        bg.sprite = _spriteRounded;
-        bg.type = Image.Type.Sliced;
-        bg.color = ColDrawerBg;
-
-        var border = CreateUiObject("Border", drawerGo.transform);
-        StretchFill(border);
-        var bImg = border.AddComponent<Image>();
-        bImg.sprite = _spriteBorder;
-        bImg.type = Image.Type.Sliced;
-        bImg.color = ColGoldBright;
-        bImg.raycastTarget = false;
+        bg.raycastTarget = true;
+        var frame = CreateFrameOverlay(drawerGo.transform, "Frame");
+        RegisterSkinnedPanel(bg, frame, BazaarNativeSkin.ColPanelSurface, framePpu: 2.2f);
     }
 
     private RectTransform CreateDrawerScrollList(Transform drawerParent)
@@ -2225,7 +2337,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         return contentRt;
     }
 
-    // ── 核心交互与数据联动 ────────────────────────────────────────────────────
+    // ── 核心交互：检索防抖、点卡弹通透大舞台、版本/品阶/附魔/对比切换 ──────────
 
     private void OnSearchInputChanged(string raw)
     {
@@ -2271,10 +2383,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         try
         {
             _searchInput.text = value ?? string.Empty;
-            if (_searchClearBtnGo != null)
-            {
-                _searchClearBtnGo.SetActive(!string.IsNullOrEmpty(value));
-            }
+            if (_searchClearBtnGo != null) _searchClearBtnGo.SetActive(!string.IsNullOrEmpty(value));
         }
         finally
         {
@@ -2295,11 +2404,9 @@ internal sealed class HistoricalCompendiumView : IDisposable
         ApplyFilterAndRefreshGrid(preserveCurrentSelection: false);
     }
 
-    private bool ApplyFilterAndRefreshGrid(bool preserveCurrentSelection)
+    private void ApplyFilterAndRefreshGrid(bool preserveCurrentSelection)
     {
-        var entries = _store.Entries;
-        if (entries == null) entries = Array.Empty<CardSearchEntry>();
-
+        var entries = _store.Entries ?? Array.Empty<CardSearchEntry>();
         if (_filteredIndices.Length < entries.Length)
         {
             _filteredIndices = new int[Mathf.Max(256, entries.Length)];
@@ -2314,18 +2421,15 @@ internal sealed class HistoricalCompendiumView : IDisposable
             _onlyEnabled,
             _filteredIndices);
 
-        if (_resultCountText != null)
-        {
-            _resultCountText.text = $"共 {_filteredCount} 张";
-        }
-
+        UpdateWallHeaderSummary();
         if (_emptyStateGo != null)
         {
-            _emptyStateGo.SetActive(_filteredCount == 0);
+            _emptyStateGo.SetActive(_store.IsLoaded && !_isPackDownloading && _filteredCount == 0);
         }
 
-        // 若当前选中的卡不在新筛选集中，自动切到第一张（保留浏览连续性）
-        bool keepExisting = preserveCurrentSelection && !string.IsNullOrEmpty(_selectedTemplateId) && IsTemplateInCurrentFiltered(_selectedTemplateId);
+        bool keepExisting = preserveCurrentSelection
+            && !string.IsNullOrEmpty(_selectedTemplateId)
+            && IsTemplateInCurrentFiltered(_selectedTemplateId);
         if (!keepExisting && _filteredCount > 0)
         {
             int firstIdx = _filteredIndices[0];
@@ -2336,13 +2440,23 @@ internal sealed class HistoricalCompendiumView : IDisposable
         }
 
         _grid?.SetFilteredData(entries, _filteredIndices, _filteredCount, _store.IsEnabled, _selectedTemplateId);
+    }
 
-        if (!keepExisting && _filteredCount > 0 && !string.IsNullOrEmpty(_selectedTemplateId))
+    private void UpdateWallHeaderSummary()
+    {
+        int total = _store.Entries?.Length ?? 0;
+        if (_railSubtitleText != null)
         {
-            LoadAndRenderCard(_selectedTemplateId, preserveRevision: false);
-            return true;
+            _railSubtitleText.text = total > 0 ? $"收录 {total} 张  |  筛选命中 {_filteredCount} 张" : "1.0.0+ 全版本卡库";
         }
-        return false;
+        if (_wallSummaryText != null)
+        {
+            string heroName = _heroMask == 0u ? "全部英雄" : GetCurrentHeroDisplayName();
+            string presetHint = !string.IsNullOrWhiteSpace(_store.ActivePresetId)
+                ? $"  |  当前预设 {_store.ActivePresetId}"
+                : string.Empty;
+            _wallSummaryText.text = $"{heroName}  |  共 {_filteredCount} 张{presetHint}  |  点击卡牌检视历史版本";
+        }
     }
 
     private bool IsIndexInCurrentFiltered(int rawIdx)
@@ -2370,13 +2484,21 @@ internal sealed class HistoricalCompendiumView : IDisposable
         return false;
     }
 
-    private void OnGridEntrySelected(int rawEntryIndex)
+    private void OnGridCardClicked(int rawEntryIndex, Rect _)
     {
+        _lastClickHandledFrame = Time.frameCount;
         PlayNativeClickSfx();
-        SelectEntryByRawIndex(rawEntryIndex);
+        SelectEntryByRawIndex(rawEntryIndex, openModal: true);
     }
 
-    private void SelectEntryByRawIndex(int rawEntryIndex)
+    private void OnGridEntrySelectedFallback(int rawEntryIndex)
+    {
+        if (Time.frameCount == _lastClickHandledFrame) return;
+        PlayNativeClickSfx();
+        SelectEntryByRawIndex(rawEntryIndex, openModal: true);
+    }
+
+    private void SelectEntryByRawIndex(int rawEntryIndex, bool openModal)
     {
         var entries = _store.Entries;
         if (entries == null || rawEntryIndex < 0 || rawEntryIndex >= entries.Length) return;
@@ -2386,7 +2508,29 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
         _selectedTemplateId = tid;
         _grid?.RefreshVisualStates(_store.IsEnabled, _selectedTemplateId);
-        LoadAndRenderCard(tid, preserveRevision: false);
+
+        if (openModal)
+        {
+            OpenInspectionModalForTemplate(tid, preserveRevision: false);
+        }
+    }
+
+    private void OpenInspectionModalForTemplate(string templateId, bool preserveRevision)
+    {
+        if (string.IsNullOrEmpty(templateId) || _inspectModalGo == null) return;
+
+        CloseDrawers();
+        bool wasClosed = !_isInspectModalOpen || !_inspectModalGo.activeSelf;
+        _isInspectModalOpen = true;
+        _inspectModalGo.SetActive(true);
+        SyncGridInputBlockState();
+
+        if (wasClosed)
+        {
+            PlayInspectOpenAnimation();
+        }
+
+        LoadAndRenderCard(templateId, preserveRevision);
     }
 
     private void LoadAndRenderCard(string templateId, bool preserveRevision)
@@ -2404,7 +2548,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
         if (!preserveRevision || _selectedRevisionIndex < 0 || _selectedRevisionIndex >= revs.Count)
         {
-            // 若玩家已启用某历史版本，默认定位至已启用版本；否则定位至最新版（若玩家正在“仅看有改动”，优先展示最新版方便直接向前对比）
             int targetIdx = revs.Count - 1;
             string enabledKey = _store.GetSelectedStateKey(templateId);
             if (!string.IsNullOrEmpty(enabledKey))
@@ -2421,7 +2564,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
             _selectedRevisionIndex = targetIdx;
         }
 
-        // 重置品阶与附魔为当前版本合法默认值
         var rev = revs[_selectedRevisionIndex];
         _selectedTier = EnsureTierValidForRevision(_selectedTier, rev, resetToStarting: !preserveRevision);
         if (detail.CardType == 1)
@@ -2459,8 +2601,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
     {
         var rev = GetCurrentRevision();
         if (rev == null) return;
-        ETier minTier = HistoricalPreviewStage.ParseTier(rev.StartingTier);
-        if (tier < minTier) return;
+        if (tier < HistoricalPreviewStage.ParseTier(rev.StartingTier)) return;
 
         if (playSound) PlayNativeClickSfx();
         _selectedTier = tier;
@@ -2491,10 +2632,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         UpdatePrimaryActionButton();
         ApplyCompareModeVisuals();
 
-        if (_isCompareMode)
-        {
-            RebuildCompareDiffPanels();
-        }
+        if (_isCompareMode) RebuildCompareDiffPanels();
         RenderCurrentStageSelection();
     }
 
@@ -2509,37 +2647,29 @@ internal sealed class HistoricalCompendiumView : IDisposable
     {
         if (_currentDetail == null || _currentDetail.Revisions == null || _currentDetail.Revisions.Count == 0)
             return null;
-        int idx = Mathf.Clamp(_selectedRevisionIndex, 0, _currentDetail.Revisions.Count - 1);
-        return _currentDetail.Revisions[idx];
+        return _currentDetail.Revisions[Mathf.Clamp(_selectedRevisionIndex, 0, _currentDetail.Revisions.Count - 1)];
     }
 
     private static ETier EnsureTierValidForRevision(ETier current, HistoricalRevisionDto rev, bool resetToStarting)
     {
         ETier start = HistoricalPreviewStage.ParseTier(rev?.StartingTier);
-        if (resetToStarting || current < start) return start;
-        return current;
+        return (resetToStarting || current < start) ? start : current;
     }
 
     private static bool RevisionHasEnchantment(HistoricalRevisionDto rev, EEnchantmentType enchant)
-    {
-        if (rev == null || rev.Enchantments == null || rev.Enchantments.Count == 0) return false;
-        return rev.Enchantments.ContainsKey(enchant.ToString());
-    }
+        => rev?.Enchantments != null && rev.Enchantments.ContainsKey(enchant.ToString());
 
-    // ── 右侧控件刷新：时间轴 / 副标题 / 品阶 / 附魔 / Diff / 底部操作 ─────────
+    // ── 大舞台控件刷新：胶片轴 / 副标题 / 品阶 / 附魔 / Diff / 唯一鎏金主按钮 ──
 
     private void RebuildTimelinePills()
     {
         for (int i = 0; i < _timelineSlots.Count; i++)
         {
-            if (_timelineSlots[i].RootGo != null)
-            {
-                UnityEngine.Object.Destroy(_timelineSlots[i].RootGo);
-            }
+            if (_timelineSlots[i].RootGo != null) UnityEngine.Object.Destroy(_timelineSlots[i].RootGo);
         }
         _timelineSlots.Clear();
 
-        if (_currentDetail == null || _currentDetail.Revisions == null || _timelineContent == null) return;
+        if (_currentDetail?.Revisions == null || _timelineContent == null) return;
         var revs = _currentDetail.Revisions;
 
         for (int i = 0; i < revs.Count; i++)
@@ -2549,33 +2679,20 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
             var go = CreateUiObject("Ver_" + i, _timelineContent);
             string tagText = FormatTimelineLabel(rev);
-            float estW = 22f;
-            for (int c = 0; c < tagText.Length; c++)
-            {
-                estW += tagText[c] > 127 ? 14f : 8.2f;
-            }
-            float pillW = Mathf.Clamp(estW, 64f, 156f);
-            go.GetComponent<RectTransform>().sizeDelta = new Vector2(pillW, 30f);
+            float estW = 24f;
+            for (int c = 0; c < tagText.Length; c++) estW += tagText[c] > 127 ? 14f : 8.2f;
+            float pillW = Mathf.Clamp(estW, 66f, 158f);
+            go.GetComponent<RectTransform>().sizeDelta = new Vector2(pillW, 28f);
             AddLayoutElement(go, minW: pillW, prefW: pillW, flexW: 0f);
 
             var bg = go.AddComponent<Image>();
-            bg.sprite = _spritePill;
-            bg.type = Image.Type.Sliced;
-            bg.color = ColPillNormal;
+            BazaarNativeSkin.ApplyButtonPlate(bg, isPrimaryGold: false, isSelected: false, ppu: 2.6f);
+            var borderImg = CreateGoldBorder(go.transform, BazaarNativeSkin.ColRuleGold);
 
-            var borderGo = CreateUiObject("Border", go.transform);
-            StretchFill(borderGo);
-            var borderImg = borderGo.AddComponent<Image>();
-            borderImg.sprite = _spriteBorder;
-            borderImg.type = Image.Type.Sliced;
-            borderImg.color = ColSubtleBorder;
-            borderImg.raycastTarget = false;
-
-            var lbl = CreateText("Label", go.transform, tagText, 13f, FontStyles.Bold, ColTextPrimary, TextAlignmentOptions.Center);
+            var lbl = CreateText("Label", go.transform, tagText, 13f, FontStyles.Bold, BazaarNativeSkin.ColInk, TextAlignmentOptions.Center);
             StretchFill(lbl.gameObject);
             lbl.raycastTarget = false;
 
-            // 右上角翡翠小圆点（表示该历史版本已启用）
             var dotGo = CreateUiObject("EnabledDot", go.transform);
             var dotRt = dotGo.GetComponent<RectTransform>();
             dotRt.anchorMin = new Vector2(1f, 1f);
@@ -2585,7 +2702,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
             dotRt.sizeDelta = new Vector2(7f, 7f);
             var dotImg = dotGo.AddComponent<Image>();
             dotImg.sprite = _spriteCircle;
-            dotImg.color = ColEmeraldBright;
+            dotImg.color = BazaarNativeSkin.ColEnabledText;
             dotImg.raycastTarget = false;
             dotGo.SetActive(false);
 
@@ -2618,14 +2735,8 @@ internal sealed class HistoricalCompendiumView : IDisposable
     {
         if (rev == null) return "";
         string tag = string.IsNullOrWhiteSpace(rev.VersionTag) ? "历史" : rev.VersionTag.Trim();
-        if (rev.IsCurrent)
-        {
-            return tag.Contains("当前") ? tag : (tag + " 当前");
-        }
-        if (rev.IsRework)
-        {
-            return tag.Contains("重做") ? tag : (tag + " 重做");
-        }
+        if (rev.IsCurrent) return tag.Contains("当前") ? tag : (tag + " 当前");
+        if (rev.IsRework) return tag.Contains("重做") ? tag : (tag + " 重做");
         return tag;
     }
 
@@ -2658,21 +2769,23 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
             if (selected)
             {
-                slot.BgImage.color = isEnabled ? ColPillEmerald : ColPillActive;
-                slot.BorderImage.color = isEnabled ? ColEmeraldBright : ColGoldBright;
-                slot.LabelText.color = isEnabled ? ColEmeraldBright : ColGoldBright;
+                BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: true, ppu: 2.6f);
+                if (isEnabled) slot.BgImage.color = BazaarNativeSkin.ColEnabledBg;
+                slot.BorderImage.color = isEnabled ? BazaarNativeSkin.ColEnabledText : BazaarNativeSkin.ColAccentGold;
+                slot.LabelText.color = isEnabled ? BazaarNativeSkin.ColEnabledText : BazaarNativeSkin.ColInkBright;
             }
             else if (isEnabled)
             {
-                slot.BgImage.color = new Color(0.06f, 0.20f, 0.14f, 0.92f);
-                slot.BorderImage.color = ColEmeraldBright;
-                slot.LabelText.color = ColEmeraldBright;
+                BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: false, ppu: 2.6f);
+                slot.BgImage.color = BazaarNativeSkin.ColEnabledBg;
+                slot.BorderImage.color = BazaarNativeSkin.ColEnabledText;
+                slot.LabelText.color = BazaarNativeSkin.ColEnabledText;
             }
             else
             {
-                slot.BgImage.color = ColPillNormal;
-                slot.BorderImage.color = ColSubtleBorder;
-                slot.LabelText.color = ColTextMuted;
+                BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: false, ppu: 2.6f);
+                slot.BorderImage.color = new Color(BazaarNativeSkin.ColRuleGold.r, BazaarNativeSkin.ColRuleGold.g, BazaarNativeSkin.ColRuleGold.b, 0.40f);
+                slot.LabelText.color = BazaarNativeSkin.ColInkMuted;
             }
         }
 
@@ -2710,29 +2823,31 @@ internal sealed class HistoricalCompendiumView : IDisposable
             var slot = _tierSlots[i];
             bool allowed = slot.Tier >= minTier;
             bool selected = slot.Tier == _selectedTier;
-            Color tc = HistoricalPreviewStage.GetTierFrameColor(slot.Tier);
+            Color tc = BazaarNativeSkin.GetTierColor((int)slot.Tier);
 
             slot.Button.interactable = allowed;
             if (!allowed)
             {
-                slot.BgImage.color = new Color(0.05f, 0.065f, 0.10f, 0.50f);
-                slot.BorderImage.color = new Color(0.25f, 0.30f, 0.40f, 0.22f);
+                BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: false, ppu: 2.4f);
+                slot.BgImage.color = new Color(0.11f, 0.085f, 0.065f, 0.50f);
+                slot.BorderImage.color = new Color(BazaarNativeSkin.ColRuleGold.r, BazaarNativeSkin.ColRuleGold.g, BazaarNativeSkin.ColRuleGold.b, 0.18f);
                 slot.GemDot.color = new Color(tc.r, tc.g, tc.b, 0.25f);
-                slot.LabelText.color = ColTextDim;
+                slot.LabelText.color = new Color(BazaarNativeSkin.ColInkMuted.r, BazaarNativeSkin.ColInkMuted.g, BazaarNativeSkin.ColInkMuted.b, 0.45f);
             }
             else if (selected)
             {
-                slot.BgImage.color = new Color(tc.r * 0.26f, tc.g * 0.24f, tc.b * 0.22f, 0.96f);
+                BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: true, ppu: 2.4f);
+                slot.BgImage.color = new Color(tc.r * 0.34f + 0.08f, tc.g * 0.28f + 0.06f, tc.b * 0.22f + 0.04f, 1f);
                 slot.BorderImage.color = tc;
                 slot.GemDot.color = tc;
-                slot.LabelText.color = Color.white;
+                slot.LabelText.color = BazaarNativeSkin.ColInkBright;
             }
             else
             {
-                slot.BgImage.color = ColPillNormal;
-                slot.BorderImage.color = new Color(tc.r, tc.g, tc.b, 0.40f);
+                BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: false, ppu: 2.4f);
+                slot.BorderImage.color = new Color(tc.r, tc.g, tc.b, 0.45f);
                 slot.GemDot.color = tc;
-                slot.LabelText.color = ColTextPrimary;
+                slot.LabelText.color = BazaarNativeSkin.ColInk;
             }
         }
     }
@@ -2740,12 +2855,11 @@ internal sealed class HistoricalCompendiumView : IDisposable
     private void UpdateEnchantmentVisuals()
     {
         bool isSkill = _currentDetail != null && _currentDetail.CardType == 1;
-        if (_enchantGridRoot != null) _enchantGridRoot.gameObject.SetActive(!isSkill);
+        if (_enchantScrollGo != null) _enchantScrollGo.SetActive(!isSkill);
         if (_skillNoEnchantNoticeGo != null) _skillNoEnchantNoticeGo.SetActive(isSkill);
         if (isSkill) return;
 
         var rev = GetCurrentRevision();
-
         for (int i = 0; i < _enchantSlots.Count; i++)
         {
             var slot = _enchantSlots[i];
@@ -2770,15 +2884,16 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
             if (selected)
             {
-                slot.BgImage.color = new Color(ac.r * 0.28f, ac.g * 0.26f, ac.b * 0.28f, 0.96f);
+                BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: true, ppu: 2.6f);
+                slot.BgImage.color = new Color(ac.r * 0.30f + 0.08f, ac.g * 0.26f + 0.06f, ac.b * 0.24f + 0.05f, 1f);
                 slot.BorderImage.color = ac;
-                slot.LabelText.color = Color.white;
+                slot.LabelText.color = BazaarNativeSkin.ColInkBright;
             }
             else
             {
-                slot.BgImage.color = ColPillNormal;
+                BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: false, ppu: 2.6f);
                 slot.BorderImage.color = new Color(ac.r, ac.g, ac.b, 0.36f);
-                slot.LabelText.color = ColTextPrimary;
+                slot.LabelText.color = BazaarNativeSkin.ColInk;
             }
         }
     }
@@ -2792,12 +2907,12 @@ internal sealed class HistoricalCompendiumView : IDisposable
         if (rev == null || rev.IsCurrent || rev.DiffSummary == null || rev.DiffSummary.Count == 0)
         {
             var msg = rev != null && rev.IsCurrent ? "当前查看的是最新版本" : "与当前版本关键属性一致";
-            var txt = CreateText("NoDiff", _diffChipsRowRoot, msg, 13f, FontStyles.Normal, ColTextDim, TextAlignmentOptions.MidlineLeft);
-            AddLayoutElement(txt.gameObject, prefW: 260f);
+            var txt = CreateText("NoDiff", _diffChipsRowRoot, msg, 12.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineRight);
+            AddLayoutElement(txt.gameObject, prefW: 220f, prefH: 22f);
             return;
         }
 
-        int shown = Mathf.Min(4, rev.DiffSummary.Count);
+        int shown = Mathf.Min(3, rev.DiffSummary.Count);
         for (int i = 0; i < shown; i++)
         {
             CreateDiffChip(_diffChipsRowRoot, rev.DiffSummary[i]);
@@ -2812,24 +2927,20 @@ internal sealed class HistoricalCompendiumView : IDisposable
             ? item.Label
             : $"{item.Label} {item.Before}->{item.After}";
 
-        // 按 CJK 全角与 ASCII 半角精确估算芯片所需宽度，杜绝截断半字与默认 100px 挤压
         float estW = 18f;
-        for (int i = 0; i < text.Length; i++)
-        {
-            estW += text[i] > 127 ? 13.5f : 7.8f;
-        }
+        for (int i = 0; i < text.Length; i++) estW += text[i] > 127 ? 13.5f : 7.8f;
         float w = Mathf.Clamp(estW, 70f, 224f);
 
         var chipGo = CreateUiObject("DiffChip", parent);
-        chipGo.GetComponent<RectTransform>().sizeDelta = new Vector2(w, 26f);
-        AddLayoutElement(chipGo, minW: w, prefW: w, flexW: 0f, minH: 26f, prefH: 26f);
+        chipGo.GetComponent<RectTransform>().sizeDelta = new Vector2(w, 24f);
+        AddLayoutElement(chipGo, minW: w, prefW: w, flexW: 0f, minH: 24f, prefH: 24f, flexH: 0f);
 
         var bg = chipGo.AddComponent<Image>();
-        bg.sprite = _spritePill;
+        bg.sprite = BazaarNativeSkin.LeatherGroundSprite;
         bg.type = Image.Type.Sliced;
         bg.color = bgCol;
 
-        var txt = CreateText("Txt", chipGo.transform, text, 12.5f, FontStyles.Bold, txtCol, TextAlignmentOptions.Center);
+        var txt = CreateText("Txt", chipGo.transform, text, 12f, FontStyles.Bold, txtCol, TextAlignmentOptions.Center);
         var txtRt = StretchFill(txt.gameObject);
         txtRt.offsetMin = new Vector2(6f, 0f);
         txtRt.offsetMax = new Vector2(-6f, 0f);
@@ -2844,7 +2955,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
             "buff" => (ColDiffAddedBg, ColDiffAddedText),
             "nerf" => (ColDiffRemovedBg, ColDiffRemovedText),
             "rework" => (ColDiffChangedBg, ColDiffChangedText),
-            _ => (ColPillNormal, ColTextPrimary),
+            _ => (BazaarNativeSkin.ColButtonNormal, BazaarNativeSkin.ColInk),
         };
     }
 
@@ -2859,7 +2970,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         }
         if (_compareToggleBg != null)
         {
-            _compareToggleBg.color = _isCompareMode ? ColPillActive : ColPillNormal;
+            BazaarNativeSkin.ApplyButtonPlate(_compareToggleBg, isPrimaryGold: false, isSelected: _isCompareMode, ppu: 2.4f);
         }
     }
 
@@ -2878,31 +2989,15 @@ internal sealed class HistoricalCompendiumView : IDisposable
         string histHeading = FormatVersionHeading("历史版", rev.VersionTag);
         string currHeading = FormatVersionHeading("当前版", latest.VersionTag);
 
-        if (_compareHeaderText != null)
-        {
-            _compareHeaderText.text = $"{title}  |  {histHeading}  VS  {currHeading}";
-        }
-        if (_compareHistoryTitleText != null)
-        {
-            _compareHistoryTitleText.text = histHeading;
-        }
-        if (_compareCurrentTitleText != null)
-        {
-            _compareCurrentTitleText.text = currHeading;
-        }
-
-        if (_compareSameNoticeGo != null)
-        {
-            _compareSameNoticeGo.SetActive(rev.IsCurrent);
-        }
+        if (_compareHeaderText != null) _compareHeaderText.text = $"{title}  |  {histHeading}  VS  {currHeading}";
+        if (_compareHistoryTitleText != null) _compareHistoryTitleText.text = histHeading;
+        if (_compareCurrentTitleText != null) _compareCurrentTitleText.text = currHeading;
+        if (_compareSameNoticeGo != null) _compareSameNoticeGo.SetActive(rev.IsCurrent);
 
         if (_compareSummaryChipsRoot != null && rev.DiffSummary != null)
         {
             int count = Mathf.Min(4, rev.DiffSummary.Count);
-            for (int i = 0; i < count; i++)
-            {
-                CreateDiffChip(_compareSummaryChipsRoot, rev.DiffSummary[i]);
-            }
+            for (int i = 0; i < count; i++) CreateDiffChip(_compareSummaryChipsRoot, rev.DiffSummary[i]);
         }
 
         PopulateDiffLineList(_compareHistoryContent, rev.DiffHistoryLines, fallbackRev: rev);
@@ -2925,17 +3020,11 @@ internal sealed class HistoricalCompendiumView : IDisposable
             return;
         }
 
-        // 若该版本未生成差异行（例如当前版本本身），回退渲染当前品阶词条供对照阅读
-        if (fallbackRev != null && fallbackRev.Tiers != null && fallbackRev.Tiers.Count > 0)
+        if (fallbackRev?.Tiers != null && fallbackRev.Tiers.Count > 0)
         {
-            HistoricalTierDto tierDto = null;
-            if (!fallbackRev.Tiers.TryGetValue(_selectedTier.ToString(), out tierDto))
+            if (!fallbackRev.Tiers.TryGetValue(_selectedTier.ToString(), out var tierDto))
             {
-                foreach (var kv in fallbackRev.Tiers)
-                {
-                    tierDto = kv.Value;
-                    break;
-                }
+                foreach (var kv in fallbackRev.Tiers) { tierDto = kv.Value; break; }
             }
             if (tierDto != null)
             {
@@ -2955,21 +3044,21 @@ internal sealed class HistoricalCompendiumView : IDisposable
             "added" => (ColDiffAddedBg, ColDiffAddedText, "+ "),
             "removed" => (ColDiffRemovedBg, ColDiffRemovedText, "- "),
             "changed" => (ColDiffChangedBg, ColDiffChangedText, "~ "),
-            _ => (ColDiffSameBg, ColTextPrimary, ""),
+            _ => (ColDiffSameBg, BazaarNativeSkin.ColInk, ""),
         };
 
         var rowGo = CreateUiObject("DiffLine", parent);
         var bg = rowGo.AddComponent<Image>();
-        bg.sprite = _spriteRounded;
+        bg.sprite = BazaarNativeSkin.LeatherGroundSprite;
         bg.type = Image.Type.Sliced;
         bg.color = bgCol;
 
         var vlg = rowGo.AddComponent<VerticalLayoutGroup>();
-        vlg.padding = new RectOffset(8, 8, 5, 5);
+        vlg.padding = new RectOffset(10, 10, 6, 6);
         vlg.childControlWidth = true;
         vlg.childControlHeight = true;
 
-        var txt = CreateText("Txt", rowGo.transform, prefix + text, 13.5f, FontStyles.Normal, txtCol, TextAlignmentOptions.TopLeft);
+        var txt = CreateText("Txt", rowGo.transform, prefix + text, 14f, FontStyles.Normal, txtCol, TextAlignmentOptions.TopLeft);
         txt.textWrappingMode = TextWrappingModes.Normal;
     }
 
@@ -2988,18 +3077,18 @@ internal sealed class HistoricalCompendiumView : IDisposable
             if (cardHasOverride)
             {
                 _primaryActionBtn.interactable = true;
-                _primaryActionBg.color = ColAmberBg;
-                _primaryActionBorder.color = ColAmberText;
-                _primaryActionText.color = ColAmberText;
-                _primaryActionText.text = "恢复为当前版";
+                BazaarNativeSkin.ApplyButtonPlate(_primaryActionBg, isPrimaryGold: true, isSelected: false, ppu: 2.2f);
+                _primaryActionBorder.color = BazaarNativeSkin.ColAccentGold;
+                _primaryActionText.color = BazaarNativeSkin.ColInkBright;
+                _primaryActionText.text = "恢复当前版本";
                 if (_applyStatusMainText != null) _applyStatusMainText.text = "该卡已启用其他历史版本";
             }
             else
             {
                 _primaryActionBtn.interactable = false;
-                _primaryActionBg.color = new Color(0.08f, 0.11f, 0.18f, 0.80f);
-                _primaryActionBorder.color = ColSubtleBorder;
-                _primaryActionText.color = ColTextDim;
+                BazaarNativeSkin.ApplyButtonPlate(_primaryActionBg, isPrimaryGold: false, isSelected: false, ppu: 2.2f);
+                _primaryActionBorder.color = new Color(BazaarNativeSkin.ColRuleGold.r, BazaarNativeSkin.ColRuleGold.g, BazaarNativeSkin.ColRuleGold.b, 0.35f);
+                _primaryActionText.color = BazaarNativeSkin.ColInkMuted;
                 _primaryActionText.text = "当前版生效中";
                 if (_applyStatusMainText != null) _applyStatusMainText.text = "当前使用最新版本";
             }
@@ -3007,18 +3096,20 @@ internal sealed class HistoricalCompendiumView : IDisposable
         else if (isViewingEnabled)
         {
             _primaryActionBtn.interactable = true;
-            _primaryActionBg.color = ColPillEmerald;
-            _primaryActionBorder.color = ColEmeraldBright;
-            _primaryActionText.color = ColEmeraldBright;
+            BazaarNativeSkin.ApplyButtonPlate(_primaryActionBg, isPrimaryGold: false, isSelected: true, ppu: 2.2f);
+            _primaryActionBg.color = BazaarNativeSkin.ColEnabledBg;
+            _primaryActionBorder.color = BazaarNativeSkin.ColEnabledText;
+            _primaryActionText.color = BazaarNativeSkin.ColEnabledText;
             _primaryActionText.text = $"已启用 {rev.VersionTag} · 恢复当前版";
             if (_applyStatusMainText != null) _applyStatusMainText.text = $"已启用历史版本 {rev.VersionTag}";
         }
         else
         {
+            // 整屏唯一鎏金主按钮
             _primaryActionBtn.interactable = true;
-            _primaryActionBg.color = ColPillActive;
-            _primaryActionBorder.color = ColGoldBright;
-            _primaryActionText.color = ColGoldBright;
+            BazaarNativeSkin.ApplyButtonPlate(_primaryActionBg, isPrimaryGold: true, isSelected: false, ppu: 2.2f);
+            _primaryActionBorder.color = BazaarNativeSkin.ColAccentGold;
+            _primaryActionText.color = BazaarNativeSkin.ColInkBright;
             _primaryActionText.text = $"启用此版本 ({rev.VersionTag})";
             if (_applyStatusMainText != null)
             {
@@ -3031,10 +3122,11 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
     private void RefreshApplyHintText()
     {
-        if (_applyStatusSubText == null) return;
         string hint = null;
         try { hint = _resolveApplyHintText?.Invoke(); } catch { }
-        _applyStatusSubText.text = string.IsNullOrWhiteSpace(hint) ? "配置自动保存，下局开战生效" : hint;
+        string resolved = string.IsNullOrWhiteSpace(hint) ? "配置自动保存，下局开战生效" : hint;
+        if (_applyStatusSubText != null) _applyStatusSubText.text = resolved;
+        if (_railHintText != null) _railHintText.text = resolved;
     }
 
     private void OnPrimaryActionClicked()
@@ -3045,7 +3137,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
         string tid = _currentDetail.TemplateId;
         string enabledKey = _store.GetSelectedStateKey(tid);
-
         if (rev.IsCurrent || string.Equals(enabledKey, rev.StateKey, StringComparison.OrdinalIgnoreCase))
         {
             _store.ClearSelection(tid);
@@ -3060,6 +3151,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
     {
         if (_disposed || _rootGo == null) return;
         RefreshEnabledSummaryUi();
+        UpdateWallHeaderSummary();
         UpdateTimelinePillVisuals();
         UpdatePrimaryActionButton();
 
@@ -3087,7 +3179,26 @@ internal sealed class HistoricalCompendiumView : IDisposable
         }
         if (_enabledDrawerBtnBg != null)
         {
-            _enabledDrawerBtnBg.color = n > 0 ? ColPillEmerald : ColPillNormal;
+            BazaarNativeSkin.ApplyButtonPlate(_enabledDrawerBtnBg, isPrimaryGold: false, isSelected: n > 0, ppu: 2.4f);
+            if (n > 0) _enabledDrawerBtnBg.color = BazaarNativeSkin.ColEnabledBg;
+        }
+        if (_enabledDrawerBtnText != null)
+        {
+            _enabledDrawerBtnText.color = n > 0 ? BazaarNativeSkin.ColEnabledText : BazaarNativeSkin.ColInk;
+        }
+        if (_clearAllBtn != null)
+        {
+            _clearAllBtn.interactable = n > 0;
+            if (_clearAllBtnBg != null)
+                _clearAllBtnBg.color = n > 0 ? BazaarNativeSkin.ColDangerBg : new Color(0.16f, 0.12f, 0.09f, 0.72f);
+            if (_clearAllBtnText != null)
+                _clearAllBtnText.color = n > 0 ? BazaarNativeSkin.ColDangerText : BazaarNativeSkin.ColInkMuted;
+        }
+        if (_presetDrawerBtnText != null)
+        {
+            _presetDrawerBtnText.text = !string.IsNullOrWhiteSpace(_store.ActivePresetId)
+                ? $"当前预设: {_store.ActivePresetId}"
+                : "选择历史大版本";
         }
     }
 
@@ -3114,6 +3225,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
             RebuildEnabledDrawerItems();
             if (_enabledDrawerGo != null) _enabledDrawerGo.SetActive(true);
         }
+        SyncGridInputBlockState();
         UpdateDrawerButtonHighlights();
     }
 
@@ -3122,7 +3234,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         if (_presetDrawerBtnBg != null)
         {
             bool open = _presetDrawerGo != null && _presetDrawerGo.activeSelf;
-            _presetDrawerBtnBg.color = open ? ColPillActive : ColPillNormal;
+            BazaarNativeSkin.ApplyButtonPlate(_presetDrawerBtnBg, isPrimaryGold: false, isSelected: open, ppu: 2.4f);
         }
         RefreshEnabledSummaryUi();
     }
@@ -3135,14 +3247,14 @@ internal sealed class HistoricalCompendiumView : IDisposable
         var presets = _store.GetVersionPresets();
         if (presets == null || presets.Count == 0)
         {
-            var empty = CreateText("Empty", _presetListContent, "暂无可用大版本预设", 14f, FontStyles.Normal, ColTextDim, TextAlignmentOptions.Center);
+            var empty = CreateText("Empty", _presetListContent, "暂无可用大版本预设", 14f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.Center);
             AddLayoutElement(empty.gameObject, prefH: 40f);
             return;
         }
 
         string scopeHint = _heroMask == 0u ? "全部英雄" : GetCurrentHeroDisplayName();
         var scopeNotice = CreateText("ScopeNotice", _presetListContent,
-            $"将按当前筛选范围（{scopeHint}）批量切换对应历史版本", 12.5f, FontStyles.Normal, ColTextMuted, TextAlignmentOptions.MidlineLeft);
+            $"将按当前筛选范围（{scopeHint}）批量切换对应历史版本", 12.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineLeft);
         AddLayoutElement(scopeNotice.gameObject, prefH: 22f);
 
         for (int i = 0; i < presets.Count; i++)
@@ -3152,12 +3264,11 @@ internal sealed class HistoricalCompendiumView : IDisposable
             string capturedTag = preset.VersionTag;
 
             var rowGo = CreateUiObject("Preset_" + i, _presetListContent);
-            AddLayoutElement(rowGo, prefH: 50f);
+            AddLayoutElement(rowGo, prefH: 52f);
 
             var bg = rowGo.AddComponent<Image>();
-            bg.sprite = _spriteRounded;
-            bg.type = Image.Type.Sliced;
-            bg.color = ColPillNormal;
+            BazaarNativeSkin.ApplyButtonPlate(bg, isPrimaryGold: false, isSelected: false, ppu: 2.4f);
+            CreateGoldBorder(rowGo.transform, BazaarNativeSkin.ColRuleGold);
 
             var btn = rowGo.AddComponent<Button>();
             btn.targetGraphic = bg;
@@ -3166,6 +3277,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
                 PlayNativeClickSfx();
                 _store.ApplyPreset(capturedTag, _heroMask);
                 CloseDrawers();
+                ShowToast($"已套用历史版本 {capturedTag}", isError: false, durationSec: 2.5f);
             });
 
             var hlg = rowGo.AddComponent<HorizontalLayoutGroup>();
@@ -3184,15 +3296,15 @@ internal sealed class HistoricalCompendiumView : IDisposable
             vlg.childControlHeight = true;
 
             string label = string.IsNullOrWhiteSpace(preset.Label) ? preset.VersionTag : preset.Label;
-            var t1 = CreateText("T1", leftGo.transform, label, 14.5f, FontStyles.Bold, ColTextPrimary, TextAlignmentOptions.MidlineLeft);
+            var t1 = CreateText("T1", leftGo.transform, label, 14.5f, FontStyles.Bold, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.MidlineLeft);
             t1.raycastTarget = false;
             string sub = string.IsNullOrWhiteSpace(preset.Date)
                 ? $"含 {preset.ChangedCardCount} 张历史差异卡"
-                : $"{preset.Date}  ·  含 {preset.ChangedCardCount} 张差异卡";
-            var t2 = CreateText("T2", leftGo.transform, sub, 12f, FontStyles.Normal, ColTextMuted, TextAlignmentOptions.MidlineLeft);
+                : $"{preset.Date}  |  含 {preset.ChangedCardCount} 张差异卡";
+            var t2 = CreateText("T2", leftGo.transform, sub, 12f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.MidlineLeft);
             t2.raycastTarget = false;
 
-            var applyTxt = CreateText("Apply", rowGo.transform, "套用", 13.5f, FontStyles.Bold, ColGoldBright, TextAlignmentOptions.MidlineRight);
+            var applyTxt = CreateText("Apply", rowGo.transform, "套用", 13.5f, FontStyles.Bold, BazaarNativeSkin.ColAccentGold, TextAlignmentOptions.MidlineRight);
             AddLayoutElement(applyTxt.gameObject, prefW: 44f);
             applyTxt.raycastTarget = false;
         }
@@ -3212,7 +3324,8 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
         if (total == 0)
         {
-            var empty = CreateText("Empty", _enabledListContent, "尚未启用任何历史版本卡牌\n在右侧挑选历史版本后点击「启用此版本」即可添加", 13.5f, FontStyles.Normal, ColTextDim, TextAlignmentOptions.Center);
+            var empty = CreateText("Empty", _enabledListContent,
+                "尚未启用任何历史版本卡牌\n点击卡墙任意卡牌并在检视大舞台点击「启用此版本」即可添加", 13.5f, FontStyles.Normal, BazaarNativeSkin.ColInkMuted, TextAlignmentOptions.Center);
             AddLayoutElement(empty.gameObject, prefH: 64f);
             return;
         }
@@ -3221,14 +3334,12 @@ internal sealed class HistoricalCompendiumView : IDisposable
         var entryLookup = new Dictionary<string, CardSearchEntry>(entries.Length, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < entries.Length; i++)
         {
-            if (!string.IsNullOrEmpty(entries[i].TemplateId))
-                entryLookup[entries[i].TemplateId] = entries[i];
+            if (!string.IsNullOrEmpty(entries[i].TemplateId)) entryLookup[entries[i].TemplateId] = entries[i];
         }
 
         foreach (var kv in active)
         {
             string tid = kv.Key;
-            string stateKey = kv.Value;
             string cardName = entryLookup.TryGetValue(tid, out var ce)
                 ? (!string.IsNullOrWhiteSpace(ce.TitleZh) ? ce.TitleZh : ce.TitleEn)
                 : tid;
@@ -3237,9 +3348,8 @@ internal sealed class HistoricalCompendiumView : IDisposable
             AddLayoutElement(rowGo, prefH: 44f);
 
             var bg = rowGo.AddComponent<Image>();
-            bg.sprite = _spriteRounded;
-            bg.type = Image.Type.Sliced;
-            bg.color = ColPillNormal;
+            BazaarNativeSkin.ApplyButtonPlate(bg, isPrimaryGold: false, isSelected: false, ppu: 2.4f);
+            CreateGoldBorder(rowGo.transform, BazaarNativeSkin.ColRuleGold);
 
             var hlg = rowGo.AddComponent<HorizontalLayoutGroup>();
             hlg.padding = new RectOffset(10, 8, 5, 5);
@@ -3259,15 +3369,15 @@ internal sealed class HistoricalCompendiumView : IDisposable
             {
                 PlayNativeClickSfx();
                 CloseDrawers();
-                SelectCardByTemplateIdOrQuery(tid);
+                SelectCardByTemplateIdOrQuery(tid, openModal: true);
             });
 
-            var nameTxt = CreateText("Name", jumpBtnGo.transform, cardName, 14f, FontStyles.Bold, ColTextPrimary, TextAlignmentOptions.MidlineLeft);
+            var nameTxt = CreateText("Name", jumpBtnGo.transform, cardName, 14f, FontStyles.Bold, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.MidlineLeft);
             StretchFill(nameTxt.gameObject);
             nameTxt.overflowMode = TextOverflowModes.Ellipsis;
             nameTxt.textWrappingMode = TextWrappingModes.NoWrap;
 
-            CreateCompactPillButton("RemoveBtn", rowGo.transform, "恢复", 58f, out _, out _, out _, () =>
+            CreateCompactNativeButton("RemoveBtn", rowGo.transform, "恢复", 58f, out _, out _, out _, () =>
             {
                 PlayNativeClickSfx();
                 _store.ClearSelection(tid);
@@ -3284,7 +3394,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         return "所选英雄";
     }
 
-    // ── 筛选按钮视觉同步 ──────────────────────────────────────────────────────
+    // ── 筛选按钮视觉同步与原生贴图热更新 ──────────────────────────────────────
 
     private void SyncAllFilterVisuals()
     {
@@ -3296,20 +3406,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
     {
         int[] catVals = { -1, 0, 1 };
         for (int i = 0; i < _categorySlots.Count && i < catVals.Length; i++)
-        {
-            UpdatePillActive(_categorySlots[i], _categoryFilter == catVals[i], ColGoldBright);
-        }
+            UpdatePillActive(_categorySlots[i], _categoryFilter == catVals[i]);
 
         byte[] sizeBits = { 1, 2, 4 };
         for (int i = 0; i < _sizeSlots.Count && i < sizeBits.Length; i++)
-        {
-            UpdatePillActive(_sizeSlots[i], (_sizeMask & sizeBits[i]) != 0, ColGoldBright);
-        }
+            UpdatePillActive(_sizeSlots[i], (_sizeMask & sizeBits[i]) != 0);
 
-        if (_onlyChangedSlot != null)
-        {
-            UpdatePillActive(_onlyChangedSlot, _onlyChanged, ColGoldBright);
-        }
+        UpdatePillActive(_onlyChangedSlot, _onlyChanged);
     }
 
     private void SyncHeroRailVisuals()
@@ -3318,39 +3421,110 @@ internal sealed class HistoricalCompendiumView : IDisposable
         {
             var slot = _heroSlots[i];
             bool selected = slot.Spec.MaskBit == _heroMask;
-            Color accent = slot.Spec.HeroEnum.HasValue && s_heroColorCache.TryGetValue(slot.Spec.HeroEnum.Value, out var hc)
-                ? hc
-                : slot.Spec.AccentColor;
+            Color accent = slot.Spec.HeroEnum.HasValue
+                ? (s_heroColorCache.TryGetValue(slot.Spec.HeroEnum.Value, out var hc) ? hc : BazaarNativeSkin.GetHeroColor(slot.Spec.HeroEnum.Value))
+                : BazaarNativeSkin.ColAccentGold;
 
-            slot.BgImage.color = selected ? ColPillActive : ColPillNormal;
-            slot.RingImage.color = selected ? accent : new Color(accent.r, accent.g, accent.b, 0.38f);
-            slot.LabelText.color = selected ? ColGoldBright : ColTextMuted;
+            slot.BgImage.color = selected ? BazaarNativeSkin.ColButtonSelected : BazaarNativeSkin.ColButtonNormal;
+            slot.BorderImage.color = selected ? BazaarNativeSkin.ColAccentGold : new Color(BazaarNativeSkin.ColRuleGold.r, BazaarNativeSkin.ColRuleGold.g, BazaarNativeSkin.ColRuleGold.b, 0.30f);
+            slot.RingImage.color = selected ? accent : new Color(accent.r, accent.g, accent.b, 0.55f);
+            slot.LabelText.color = selected ? BazaarNativeSkin.ColInkBright : BazaarNativeSkin.ColInkMuted;
             slot.LabelText.fontStyle = selected ? FontStyles.Bold : FontStyles.Normal;
         }
 
-        if (_onlyEnabledSlot != null)
+        UpdatePillActive(_onlyEnabledSlot, _onlyEnabled, isEmerald: true);
+    }
+
+    private static void UpdatePillActive(PillButtonSlot slot, bool active, bool isEmerald = false)
+    {
+        if (slot == null) return;
+        slot.IsActive = active;
+        BazaarNativeSkin.ApplyButtonPlate(slot.BgImage, isPrimaryGold: false, isSelected: active, ppu: 2.4f);
+        if (active && isEmerald)
         {
-            UpdatePillActive(_onlyEnabledSlot, _onlyEnabled, ColEmeraldBright, activeBgOverride: ColPillEmerald);
+            slot.BgImage.color = BazaarNativeSkin.ColEnabledBg;
+            slot.BorderImage.color = BazaarNativeSkin.ColEnabledText;
+            slot.LabelText.color = BazaarNativeSkin.ColEnabledText;
+        }
+        else if (active)
+        {
+            slot.BorderImage.color = BazaarNativeSkin.ColAccentGold;
+            slot.LabelText.color = BazaarNativeSkin.ColInkBright;
+        }
+        else
+        {
+            slot.BorderImage.color = new Color(BazaarNativeSkin.ColRuleGold.r, BazaarNativeSkin.ColRuleGold.g, BazaarNativeSkin.ColRuleGold.b, 0.42f);
+            slot.LabelText.color = BazaarNativeSkin.ColInkMuted;
         }
     }
 
-    private static void UpdatePillActive(PillButtonSlot slot, bool active, Color accent, Color? activeBgOverride = null)
+    private void HandleNativeSkinUpdated()
     {
-        if (slot == null) return;
-        slot.BgImage.color = active ? (activeBgOverride ?? ColPillActive) : ColPillNormal;
-        slot.BorderImage.color = active ? accent : ColSubtleBorder;
-        slot.LabelText.color = active ? accent : ColTextMuted;
+        if (_disposed || _rootGo == null) return;
+        MainThreadDispatcher.Enqueue(RefreshAllNativeSkinWidgets);
     }
 
-    // ── 原生英雄头像三轨填充（TooltipHeroIcon 0ms 瞬填 + HeroManager 高清肖像 + HeroSO 补载）──
+    private void RefreshAllNativeSkinWidgets()
+    {
+        if (_disposed || _rootGo == null) return;
+
+        for (int i = 0; i < _skinnedPanels.Count; i++)
+        {
+            var p = _skinnedPanels[i];
+            if (p.Bg != null) BazaarNativeSkin.ApplyLeatherPanel(p.Bg, p.Frame, p.Tint, p.Ppu);
+        }
+        for (int i = 0; i < _skinnedDividers.Count; i++)
+        {
+            var d = _skinnedDividers[i];
+            if (d.Img != null) BazaarNativeSkin.ApplyDivider(d.Img, d.Alpha);
+        }
+
+        ApplyIconSpriteOrFallback(_railCloseIconImg, _railCloseFallbackTxt, BazaarNativeSkin.CloseIconSprite);
+        ApplyIconSpriteOrFallback(_modalCloseIconImg, _modalCloseFallbackTxt, BazaarNativeSkin.CloseIconSprite);
+
+        if (_searchIconImg != null)
+        {
+            Sprite sp = BazaarNativeSkin.SearchIconSprite;
+            _searchIconImg.sprite = sp;
+            _searchIconImg.enabled = sp != null;
+        }
+        if (_presetDropdownIconImg != null)
+        {
+            Sprite sp = BazaarNativeSkin.DropdownIconSprite;
+            _presetDropdownIconImg.sprite = sp;
+            _presetDropdownIconImg.enabled = sp != null;
+        }
+
+        SyncAllFilterVisuals();
+        RefreshEnabledSummaryUi();
+        UpdateTimelinePillVisuals();
+        UpdateTierVisuals();
+        UpdateEnchantmentVisuals();
+        UpdatePrimaryActionButton();
+        ApplyCompareModeVisuals();
+        _stage?.RefreshSkin();
+    }
+
+    private static void ApplyIconSpriteOrFallback(Image iconImg, TextMeshProUGUI fallbackTxt, Sprite nativeSprite)
+    {
+        if (iconImg != null)
+        {
+            iconImg.sprite = nativeSprite;
+            iconImg.enabled = nativeSprite != null;
+        }
+        if (fallbackTxt != null)
+        {
+            fallbackTxt.gameObject.SetActive(nativeSprite == null);
+        }
+    }
+
+    // ── 原生英雄头像加载（优先 BazaarNativeSkin.RequestHeroPortrait + HeroManager/Tooltip 兜底）──
 
     private int CountLoadedHeroPortraits()
     {
         int n = 0;
         for (int i = 0; i < _heroSlots.Count; i++)
-        {
             if (_heroSlots[i].SpriteLoaded) n++;
-        }
         return n;
     }
 
@@ -3360,19 +3534,48 @@ internal sealed class HistoricalCompendiumView : IDisposable
         foreach (var kv in harvested)
         {
             if (kv.Value != null && !s_heroSpriteCache.ContainsKey(kv.Key))
-            {
                 s_heroSpriteCache[kv.Key] = kv.Value;
-            }
         }
         for (int i = 0; i < _heroSlots.Count; i++)
         {
             var slot = _heroSlots[i];
             if (!slot.Spec.HeroEnum.HasValue || slot.SpriteLoaded) continue;
             if (s_heroSpriteCache.TryGetValue(slot.Spec.HeroEnum.Value, out var sp) && sp != null)
-            {
                 ApplyHeroPortraitToSlot(slot, sp);
-            }
         }
+    }
+
+    private void KickstartHeroPortraitsIfNeeded()
+    {
+        // 1. 优先通过统一皮肤契约 BazaarNativeSkin.RequestHeroPortrait 只读拉取官方英雄头像
+        for (int i = 0; i < _heroSlots.Count; i++)
+        {
+            var slot = _heroSlots[i];
+            if (!slot.Spec.HeroEnum.HasValue || slot.SpriteLoaded) continue;
+            EHero hero = slot.Spec.HeroEnum.Value;
+
+            if (s_heroSpriteCache.TryGetValue(hero, out var cached) && cached != null)
+            {
+                ApplyHeroPortraitToSlot(slot, cached);
+                continue;
+            }
+
+            HeroBadgeSlot capturedSlot = slot;
+            BazaarNativeSkin.RequestHeroPortrait(hero, sp =>
+            {
+                if (_disposed || sp == null) return;
+                s_heroSpriteCache[hero] = sp;
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    if (!_disposed) ApplyHeroPortraitToSlot(capturedSlot, sp);
+                });
+            });
+        }
+
+        HarvestSceneTooltipHeroIconsImmediate();
+        if (_heroPortraitsKickstarted) return;
+        _heroPortraitsKickstarted = true;
+        _ = LoadHeroPortraitsFallbackAsync();
     }
 
     private void HarvestSceneTooltipHeroIconsImmediate()
@@ -3400,9 +3603,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
                     nameFi ??= elem.GetType().GetField("heroName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                     spriteFi ??= elem.GetType().GetField("heroIcon", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                     if (nameFi?.GetValue(elem) is EHero h && spriteFi?.GetValue(elem) is Sprite sp && sp != null)
-                    {
                         collected[h] = sp;
-                    }
                 }
                 if (collected.Count >= 6) break;
             }
@@ -3411,46 +3612,31 @@ internal sealed class HistoricalCompendiumView : IDisposable
         catch { }
     }
 
-    private void KickstartHeroPortraitsIfNeeded()
-    {
-        HarvestSceneTooltipHeroIconsImmediate();
-        if (_heroPortraitsKickstarted) return;
-        _heroPortraitsKickstarted = true;
-        _ = LoadHeroPortraitsAsync();
-    }
-
-    private async Task LoadHeroPortraitsAsync()
+    private async Task LoadHeroPortraitsFallbackAsync()
     {
         try
         {
             Type heroMgrType = GameInspector.FindTypeSafe("TheBazaar.HeroManager", "HeroManager");
             object heroMgr = ResolveServiceInstance(heroMgrType);
             if (heroMgr == null && heroMgrType != null)
-            {
                 heroMgr = UnityEngine.Object.FindFirstObjectByType(heroMgrType, FindObjectsInactive.Include);
-            }
 
             MethodInfo getSmallImgMethod = heroMgrType?.GetMethod("GetHeroSmallImage", new[] { typeof(EHero) });
             MethodInfo getHeroColorMethod = heroMgrType?.GetMethod("GetHeroColor", new[] { typeof(EHero) });
             FieldInfo smallDictField = heroMgrType != null ? AccessTools.Field(heroMgrType, "_smallHeroSprites") : null;
             FieldInfo heroDataArrField = heroMgrType != null ? AccessTools.Field(heroMgrType, "_heroDataObjects") : null;
 
-            // 1. 先直接读 HeroManager 内部已缓存的 _smallHeroSprites 字典（0ms 命中）
             if (heroMgr != null && smallDictField?.GetValue(heroMgr) is Dictionary<EHero, Sprite> cachedDict)
             {
                 foreach (var kv in cachedDict)
-                {
                     if (kv.Value != null) s_heroSpriteCache[kv.Key] = kv.Value;
-                }
             }
 
-            // 2. 逐英雄调用 GetHeroSmallImage(EHero) 拉取高清原版圆形肖像（优先覆盖图标徽章）
             for (int i = 0; i < _heroSlots.Count; i++)
             {
                 if (_disposed) return;
                 var slot = _heroSlots[i];
                 if (!slot.Spec.HeroEnum.HasValue) continue;
-
                 EHero hero = slot.Spec.HeroEnum.Value;
 
                 if (getHeroColorMethod != null && heroMgr != null && !s_heroColorCache.ContainsKey(hero))
@@ -3458,17 +3644,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
                     try
                     {
                         if (getHeroColorMethod.Invoke(heroMgr, new object[] { hero }) is Color c && c.a > 0.1f)
-                        {
                             s_heroColorCache[hero] = c;
-                        }
                     }
                     catch { }
                 }
 
                 if (s_heroSpriteCache.TryGetValue(hero, out var cachedSprite) && cachedSprite != null && !slot.SpriteLoaded)
-                {
                     ApplyHeroPortraitToSlot(slot, cachedSprite);
-                }
 
                 if (getSmallImgMethod != null && heroMgr != null)
                 {
@@ -3482,7 +3664,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
                             {
                                 s_heroSpriteCache[hero] = sprite;
                                 ApplyHeroPortraitToSlot(slot, sprite);
-                                continue;
                             }
                         }
                     }
@@ -3490,7 +3671,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
                 }
             }
 
-            // 3. 若仍有未命中槽位，从 _heroDataObjects 中读取 HeroSO.PortraitThumbnail 直接 Addressables 加载兜底
             if (heroMgr != null && heroDataArrField?.GetValue(heroMgr) is Array heroSos && heroSos.Length > 0)
             {
                 PropertyInfo heroEnumProp = null;
@@ -3502,8 +3682,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
                     if (so == null) continue;
                     heroEnumProp ??= AccessTools.Property(so.GetType(), "Hero");
                     thumbProp ??= AccessTools.Property(so.GetType(), "PortraitThumbnail");
-                    if (heroEnumProp?.GetValue(so) is not EHero h) continue;
-                    if (s_heroSpriteCache.ContainsKey(h)) continue;
+                    if (heroEnumProp?.GetValue(so) is not EHero h || s_heroSpriteCache.ContainsKey(h)) continue;
                     if (thumbProp?.GetValue(so) is AssetReferenceSprite ars && ars.RuntimeKeyIsValid())
                     {
                         try
@@ -3515,9 +3694,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
                             {
                                 s_heroSpriteCache[h] = sp;
                                 for (int s = 0; s < _heroSlots.Count; s++)
-                                {
                                     if (_heroSlots[s].Spec.HeroEnum == h) ApplyHeroPortraitToSlot(_heroSlots[s], sp);
-                                }
                             }
                         }
                         catch { }
@@ -3525,10 +3702,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
                 }
             }
 
-            if (!_disposed)
-            {
-                SyncHeroRailVisuals();
-            }
+            if (!_disposed) SyncHeroRailVisuals();
         }
         catch (Exception ex)
         {
@@ -3536,7 +3710,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         }
     }
 
-    private static void ApplyHeroPortraitToSlot(HeroRailButtonSlot slot, Sprite sprite)
+    private static void ApplyHeroPortraitToSlot(HeroBadgeSlot slot, Sprite sprite)
     {
         if (slot == null || sprite == null || slot.PortraitImage == null) return;
         slot.PortraitImage.sprite = sprite;
@@ -3545,7 +3719,7 @@ internal sealed class HistoricalCompendiumView : IDisposable
         slot.SpriteLoaded = true;
     }
 
-    // ── 原生音效与开窗动画 ────────────────────────────────────────────────────
+    // ── 原生音效与开窗/大舞台平滑动画 ─────────────────────────────────────────
 
     private void PlayOpenAnimation()
     {
@@ -3557,8 +3731,23 @@ internal sealed class HistoricalCompendiumView : IDisposable
         }
         if (_mainFrameRect != null)
         {
-            _mainFrameRect.localScale = new Vector3(0.975f, 0.975f, 1f);
+            _mainFrameRect.localScale = new Vector3(0.98f, 0.98f, 1f);
             _openScaleTween = _mainFrameRect.DOScale(Vector3.one, 0.18f).SetEase(Ease.OutCubic).SetUpdate(true);
+        }
+    }
+
+    private void PlayInspectOpenAnimation()
+    {
+        KillInspectTweens();
+        if (_inspectModalGroup != null)
+        {
+            _inspectModalGroup.alpha = 0f;
+            _inspectFadeTween = _inspectModalGroup.DOFade(1f, 0.14f).SetEase(Ease.OutQuad).SetUpdate(true);
+        }
+        if (_inspectStageFrameRect != null)
+        {
+            _inspectStageFrameRect.localScale = new Vector3(0.955f, 0.955f, 1f);
+            _inspectScaleTween = _inspectStageFrameRect.DOScale(Vector3.one, 0.17f).SetEase(Ease.OutCubic).SetUpdate(true);
         }
     }
 
@@ -3568,6 +3757,14 @@ internal sealed class HistoricalCompendiumView : IDisposable
         try { _openScaleTween?.Kill(); } catch { }
         _openFadeTween = null;
         _openScaleTween = null;
+    }
+
+    private void KillInspectTweens()
+    {
+        try { _inspectFadeTween?.Kill(); } catch { }
+        try { _inspectScaleTween?.Kill(); } catch { }
+        _inspectFadeTween = null;
+        _inspectScaleTween = null;
     }
 
     internal static void PlayNativeClickSfx()
@@ -3636,18 +3833,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
             }
             return _servicesGetMethod?.MakeGenericMethod(serviceType).Invoke(null, null);
         }
-        catch
-        {
-            return null;
-        }
+        catch { return null; }
     }
 
-    // ── 通用控件构建器与程序化 9-slice 精灵（零泥黄、零 CreateCard）─────────────
+    // ── 原版风格控件构建器与工具方法 ──────────────────────────────────────────
 
     private TMP_FontAsset ResolveBestUiFont()
-    {
-        return CustomGameplayUI.Instance?.GetActiveUiFont() ?? TMP_Settings.defaultFontAsset;
-    }
+        => CustomGameplayUI.Instance?.GetActiveUiFont() ?? TMP_Settings.defaultFontAsset;
 
     private void RefreshFontIfUpgraded()
     {
@@ -3656,25 +3848,128 @@ internal sealed class HistoricalCompendiumView : IDisposable
         _font = latest;
         var texts = _rootGo.GetComponentsInChildren<TextMeshProUGUI>(includeInactive: true);
         for (int i = 0; i < texts.Length; i++)
-        {
             if (texts[i] != null) texts[i].font = _font;
-        }
     }
 
-    private PillButtonSlot CreatePillSlot(string name, Transform parent, string key, string label, float width, Action onClick)
+    private void RegisterSkinnedPanel(Image bg, Image frame, Color tint, float framePpu)
     {
-        var btn = CreateCompactPillButton(name, parent, label, width, out var bg, out var border, out var txt, onClick);
-        return new PillButtonSlot
-        {
-            Key = key,
-            Button = btn,
-            BgImage = bg,
-            BorderImage = border,
-            LabelText = txt,
-        };
+        _skinnedPanels.Add((bg, frame, tint, framePpu));
+        BazaarNativeSkin.ApplyLeatherPanel(bg, frame, tint, framePpu);
     }
 
-    private Button CreateCompactPillButton(
+    private void RegisterSkinnedDivider(Image img, float alpha)
+    {
+        _skinnedDividers.Add((img, alpha));
+        BazaarNativeSkin.ApplyDivider(img, alpha);
+    }
+
+    private static Image CreateFrameOverlay(Transform parent, string name)
+    {
+        var go = CreateUiObject(name, parent);
+        StretchFill(go);
+        var le = go.AddComponent<LayoutElement>();
+        le.ignoreLayout = true;
+        var img = go.AddComponent<Image>();
+        img.raycastTarget = false;
+        return img;
+    }
+
+    private static Image CreateGoldBorder(Transform parent, Color color)
+    {
+        var go = CreateUiObject("Border", parent);
+        StretchFill(go);
+        var le = go.AddComponent<LayoutElement>();
+        le.ignoreLayout = true;
+        var img = go.AddComponent<Image>();
+        img.sprite = BazaarNativeSkin.GoldEdgeSprite;
+        img.type = Image.Type.Sliced;
+        img.color = color;
+        img.raycastTarget = false;
+        return img;
+    }
+
+    private void CreateNativeDivider(Transform parent, float height = 8f, float alpha = 0.72f)
+    {
+        var go = CreateUiObject("NativeDivider", parent);
+        AddLayoutElement(go, minH: height, prefH: height, flexH: 0f);
+        var img = go.AddComponent<Image>();
+        img.raycastTarget = false;
+        RegisterSkinnedDivider(img, alpha);
+    }
+
+    private void CreateNativeCloseButton(
+        Transform parent,
+        string name,
+        float size,
+        out Image iconImg,
+        out TextMeshProUGUI fallbackTxt,
+        Action onClick)
+    {
+        var go = CreateUiObject(name, parent);
+        AddLayoutElement(go, minW: size, prefW: size, flexW: 0f, minH: size, prefH: size, flexH: 0f);
+
+        var bg = go.AddComponent<Image>();
+        bg.sprite = _spriteCircle;
+        bg.color = BazaarNativeSkin.ColButtonNormal;
+
+        var ring = CreateUiObject("Ring", go.transform);
+        StretchFill(ring);
+        var ringImg = ring.AddComponent<Image>();
+        ringImg.sprite = BazaarNativeSkin.GoldEdgeSprite;
+        ringImg.type = Image.Type.Sliced;
+        ringImg.color = BazaarNativeSkin.ColRuleGold;
+        ringImg.raycastTarget = false;
+
+        var iconGo = CreateUiObject("Icon", go.transform);
+        var iconRt = iconGo.GetComponent<RectTransform>();
+        iconRt.anchorMin = new Vector2(0.16f, 0.16f);
+        iconRt.anchorMax = new Vector2(0.84f, 0.84f);
+        iconRt.offsetMin = Vector2.zero;
+        iconRt.offsetMax = Vector2.zero;
+        iconImg = iconGo.AddComponent<Image>();
+        iconImg.preserveAspect = true;
+        iconImg.color = BazaarNativeSkin.ColInkBright;
+        iconImg.raycastTarget = false;
+
+        fallbackTxt = CreateText("FallbackX", go.transform, "X", 15f, FontStyles.Bold, BazaarNativeSkin.ColInkBright, TextAlignmentOptions.Center);
+        StretchFill(fallbackTxt.gameObject);
+        fallbackTxt.raycastTarget = false;
+
+        ApplyIconSpriteOrFallback(iconImg, fallbackTxt, BazaarNativeSkin.CloseIconSprite);
+
+        var btn = go.AddComponent<Button>();
+        btn.targetGraphic = bg;
+        if (onClick != null) btn.onClick.AddListener(() => onClick());
+    }
+
+    private static GameObject CreateHorizontalStrip(string name, Transform parent, float height, float spacing)
+    {
+        var go = CreateUiObject(name, parent);
+        AddLayoutElement(go, minH: height, prefH: height, flexH: 0f);
+        var hlg = go.AddComponent<HorizontalLayoutGroup>();
+        hlg.spacing = spacing;
+        hlg.childAlignment = TextAnchor.MiddleLeft;
+        hlg.childControlWidth = true;
+        hlg.childControlHeight = true;
+        hlg.childForceExpandWidth = false;
+        hlg.childForceExpandHeight = true;
+        return go;
+    }
+
+    private PillButtonSlot CreateFlexPillSlot(string name, Transform parent, string key, string label, Action onClick)
+    {
+        var btn = CreateCompactNativeButton(name, parent, label, 0f, out var bg, out var border, out var txt, onClick);
+        AddLayoutElement(btn.gameObject, minW: 54f, flexW: 1f);
+        return new PillButtonSlot { Key = key, Button = btn, BgImage = bg, BorderImage = border, LabelText = txt };
+    }
+
+    private PillButtonSlot CreateFixedPillSlot(string name, Transform parent, string key, string label, float width, Action onClick)
+    {
+        var btn = CreateCompactNativeButton(name, parent, label, width, out var bg, out var border, out var txt, onClick);
+        return new PillButtonSlot { Key = key, Button = btn, BgImage = bg, BorderImage = border, LabelText = txt };
+    }
+
+    private Button CreateCompactNativeButton(
         string name,
         Transform parent,
         string label,
@@ -3685,25 +3980,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
         Action onClick)
     {
         var go = CreateUiObject(name, parent);
-        if (width > 0f)
-        {
-            AddLayoutElement(go, minW: width, prefW: width);
-        }
+        if (width > 0f) AddLayoutElement(go, minW: width, prefW: width, flexW: 0f);
 
         bgImg = go.AddComponent<Image>();
-        bgImg.sprite = _spritePill;
-        bgImg.type = Image.Type.Sliced;
-        bgImg.color = ColPillNormal;
+        BazaarNativeSkin.ApplyButtonPlate(bgImg, isPrimaryGold: false, isSelected: false, ppu: 2.4f);
+        borderImg = CreateGoldBorder(go.transform, new Color(BazaarNativeSkin.ColRuleGold.r, BazaarNativeSkin.ColRuleGold.g, BazaarNativeSkin.ColRuleGold.b, 0.45f));
 
-        var bGo = CreateUiObject("Border", go.transform);
-        StretchFill(bGo);
-        borderImg = bGo.AddComponent<Image>();
-        borderImg.sprite = _spriteBorder;
-        borderImg.type = Image.Type.Sliced;
-        borderImg.color = ColSubtleBorder;
-        borderImg.raycastTarget = false;
-
-        labelTxt = CreateText("Label", go.transform, label, 13.5f, FontStyles.Bold, ColTextPrimary, TextAlignmentOptions.Center);
+        labelTxt = CreateText("Label", go.transform, label, 13.5f, FontStyles.Bold, BazaarNativeSkin.ColInk, TextAlignmentOptions.Center);
         StretchFill(labelTxt.gameObject);
         labelTxt.textWrappingMode = TextWrappingModes.NoWrap;
         labelTxt.overflowMode = TextOverflowModes.Ellipsis;
@@ -3713,16 +3996,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
         btn.targetGraphic = bgImg;
         if (onClick != null) btn.onClick.AddListener(() => onClick());
         return btn;
-    }
-
-    private void CreateVerticalDivider(Transform parent)
-    {
-        var go = CreateUiObject("Divider", parent);
-        go.GetComponent<RectTransform>().sizeDelta = new Vector2(1f, 26f);
-        AddLayoutElement(go, minW: 1f, prefW: 1f, flexW: 0f);
-        var img = go.AddComponent<Image>();
-        img.color = ColSubtleBorder;
-        img.raycastTarget = false;
     }
 
     private TextMeshProUGUI CreateText(string name, Transform parent, string text, float size, FontStyles style, Color color, TextAlignmentOptions align)
@@ -3786,64 +4059,13 @@ internal sealed class HistoricalCompendiumView : IDisposable
         }
     }
 
-    private void BuildSharedSprites()
+    private void BuildUtilitySprites()
     {
-        _texRounded = CreateRoundedRectTexture(32, 32, 7f, fillOnly: true, borderPx: 0f);
-        _spriteRounded = Sprite.Create(_texRounded, new Rect(0, 0, 32, 32), new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect, new Vector4(8, 8, 8, 8));
-
-        _texBorder = CreateRoundedRectTexture(32, 32, 7f, fillOnly: false, borderPx: 1.6f);
-        _spriteBorder = Sprite.Create(_texBorder, new Rect(0, 0, 32, 32), new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect, new Vector4(8, 8, 8, 8));
-
-        _texPill = CreateRoundedRectTexture(32, 32, 10f, fillOnly: true, borderPx: 0f);
-        _spritePill = Sprite.Create(_texPill, new Rect(0, 0, 32, 32), new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect, new Vector4(11, 11, 11, 11));
-
         _texCircle = CreateCircleTexture(32);
         _spriteCircle = Sprite.Create(_texCircle, new Rect(0, 0, 32, 32), new Vector2(0.5f, 0.5f), 100f);
-    }
 
-    private static Texture2D CreateRoundedRectTexture(int w, int h, float radius, bool fillOnly, float borderPx)
-    {
-        var tex = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false)
-        {
-            wrapMode = TextureWrapMode.Clamp,
-            filterMode = FilterMode.Bilinear,
-            hideFlags = HideFlags.HideAndDontSave,
-        };
-        var pixels = new Color32[w * h];
-        float halfW = w * 0.5f;
-        float halfH = h * 0.5f;
-        float innerHalfW = halfW - radius;
-        float innerHalfH = halfH - radius;
-
-        for (int y = 0; y < h; y++)
-        {
-            float py = Mathf.Abs((y + 0.5f) - halfH) - innerHalfH;
-            for (int x = 0; x < w; x++)
-            {
-                float px = Mathf.Abs((x + 0.5f) - halfW) - innerHalfW;
-                float qx = Mathf.Max(px, 0f);
-                float qy = Mathf.Max(py, 0f);
-                float dist = Mathf.Sqrt(qx * qx + qy * qy) + Mathf.Min(Mathf.Max(px, py), 0f) - radius;
-
-                float alpha;
-                if (fillOnly)
-                {
-                    alpha = Mathf.Clamp01(0.5f - dist);
-                }
-                else
-                {
-                    float outer = Mathf.Clamp01(0.5f - dist);
-                    float inner = Mathf.Clamp01(0.5f - (dist + borderPx));
-                    alpha = Mathf.Clamp01(outer - inner);
-                }
-
-                byte a = (byte)Mathf.RoundToInt(alpha * 255f);
-                pixels[y * w + x] = new Color32(255, 255, 255, a);
-            }
-        }
-        tex.SetPixels32(pixels);
-        tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
-        return tex;
+        _texSoftGlow = CreateRadialGlowTexture(64);
+        _spriteSoftGlow = Sprite.Create(_texSoftGlow, new Rect(0, 0, 64, 64), new Vector2(0.5f, 0.5f), 100f);
     }
 
     private static Texture2D CreateCircleTexture(int size)
@@ -3857,7 +4079,6 @@ internal sealed class HistoricalCompendiumView : IDisposable
         var pixels = new Color32[size * size];
         float center = size * 0.5f;
         float radius = center - 1f;
-
         for (int y = 0; y < size; y++)
         {
             float dy = (y + 0.5f) - center;
@@ -3874,17 +4095,36 @@ internal sealed class HistoricalCompendiumView : IDisposable
         return tex;
     }
 
+    private static Texture2D CreateRadialGlowTexture(int size)
+    {
+        var tex = new Texture2D(size, size, TextureFormat.RGBA32, mipChain: false)
+        {
+            wrapMode = TextureWrapMode.Clamp,
+            filterMode = FilterMode.Bilinear,
+            hideFlags = HideFlags.HideAndDontSave,
+        };
+        var pixels = new Color32[size * size];
+        float center = size * 0.5f;
+        for (int y = 0; y < size; y++)
+        {
+            float ny = ((y + 0.5f) - center) / center;
+            for (int x = 0; x < size; x++)
+            {
+                float nx = ((x + 0.5f) - center) / center;
+                float d = Mathf.Clamp01(Mathf.Sqrt(nx * nx + ny * ny));
+                float falloff = Mathf.Pow(1f - d, 1.8f);
+                byte a = (byte)Mathf.RoundToInt(falloff * 255f);
+                pixels[y * size + x] = new Color32(255, 255, 255, a);
+            }
+        }
+        tex.SetPixels32(pixels);
+        tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+        return tex;
+    }
+
     private static void DestroySpriteAndTexture(ref Sprite sprite, ref Texture2D tex)
     {
-        if (sprite != null)
-        {
-            try { UnityEngine.Object.Destroy(sprite); } catch { }
-            sprite = null;
-        }
-        if (tex != null)
-        {
-            try { UnityEngine.Object.Destroy(tex); } catch { }
-            tex = null;
-        }
+        if (sprite != null) { try { UnityEngine.Object.Destroy(sprite); } catch { } sprite = null; }
+        if (tex != null) { try { UnityEngine.Object.Destroy(tex); } catch { } tex = null; }
     }
 }

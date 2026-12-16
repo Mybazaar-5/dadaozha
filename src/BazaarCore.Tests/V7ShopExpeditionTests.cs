@@ -695,15 +695,13 @@ public sealed class V7ShopExpeditionTests
         Assert.NotNull(noTicketResult);
         Assert.False(noTicketResult!.Success);
 
-        // 5c. v17.3 全部门票次日可进（一票进一次）：任意 Day Hour 1（如 Day 5 / Day 9）持票均可触发对应探险入口
+        // 5c. 前十天（Day <= 10）严格按原版固定探索日规则：非固定日 Day 5 持神庙票不提前触发，固定日 Day 9 Hour 1 持票触发神庙单入口
         var day5Run = NewTestRun(EHero.Vanessa, day: 5, hour: 1);
         AddItemToRun(day5Run, repo, CardPool.JungleExpeditionTicketId, CardTier.Bronze, EInventorySection.Stash, slot: 2);
         var day5Engine = new EncounterStepEngine(day5Run, pool, repo, new ShopEngine(day5Run, pool, repo), new Random(2));
         Assert.True(day5Engine.HasHeldExpeditionTicket());
         var day5Plan = day5Engine.BuildDayStartExpeditionPlan();
-        Assert.True(day5Plan.ShouldTrigger);
-        Assert.False(day5Plan.RequiresChoice);
-        Assert.Equal(CardPool.JungleExpeditionRoomId, day5Plan.DirectRoomEncounterId);
+        Assert.False(day5Plan.ShouldTrigger);
 
         var oneTicketRun = NewTestRun(EHero.Vanessa, day: 9, hour: 1);
         var heldTicket = AddItemToRun(oneTicketRun, repo, CardPool.JungleExpeditionTicketId, CardTier.Bronze, EInventorySection.Stash, slot: 2);
@@ -727,9 +725,29 @@ public sealed class V7ShopExpeditionTests
         Assert.NotEmpty(oneTicketRun.SelectionSet);
         Assert.Equal(CardPool.JungleExpeditionRoomId, oneTicketRun.CurrentEncounterId);
 
-        // 5d. Day 6 Hour 1 同时持有 Jungle + CrashSite 两张不同门票：
-        //     全部持票房间均在次日 Hour 1 开放供自选（RequiresChoice=true），进入 CrashSite 仅消耗 CrashSite 门票并保留 Jungle 门票
-        var multiTicketRun = NewTestRun(EHero.Vanessa, day: 6, hour: 1);
+        // 5d-1. 前十天固定日 Day 6 Hour 1 同时持有 Jungle + CrashSite 两张不同门票：
+        //       按原版规则仅开放当日 CrashSite 单入口（常规 3 + 1 = 4 张），绝不提前开放神庙；
+        var day6DualRun = NewTestRun(EHero.Vanessa, day: 6, hour: 1);
+        AddItemToRun(day6DualRun, repo, CardPool.JungleExpeditionTicketId, CardTier.Bronze, EInventorySection.Hand, slot: 0);
+        AddItemToRun(day6DualRun, repo, CardPool.CrashSiteExpeditionTicketId, CardTier.Bronze, EInventorySection.Stash, slot: 0);
+        var day6DualShop = new ShopEngine(day6DualRun, pool, repo);
+        var day6DualEngine = new EncounterStepEngine(day6DualRun, pool, repo, day6DualShop, new Random(3));
+        var day6DualPlan = day6DualEngine.BuildDayStartExpeditionPlan();
+        Assert.True(day6DualPlan.ShouldTrigger);
+        Assert.False(day6DualPlan.RequiresChoice);
+        Assert.Equal(CardPool.CrashSiteExpeditionRoomId, day6DualPlan.DirectRoomEncounterId);
+        Assert.Single(day6DualPlan.CandidateRoomEncounterIds);
+        day6DualShop.DealHourEncounters();
+        Assert.Equal(4, day6DualRun.SelectionSet.Count);
+        var day6OfferedRoomIds = day6DualRun.SelectionSet
+            .Select(id => day6DualRun.Cards[id].TemplateId.ToString())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Contains(CardPool.CrashSiteExpeditionRoomId, day6OfferedRoomIds);
+        Assert.DoesNotContain(CardPool.JungleExpeditionRoomId, day6OfferedRoomIds);
+
+        // 5d-2. 10 天后（Day 11 Hour 1）同时持有 Jungle + CrashSite 两张不同门票：
+        //       全部持票房间均在次日 Hour 1 开放供自选（RequiresChoice=true，常规 3 + 2 = 5 张），进入 CrashSite 仅消耗 CrashSite 门票并保留 Jungle 门票
+        var multiTicketRun = NewTestRun(EHero.Vanessa, day: 11, hour: 1);
         var tJungle = AddItemToRun(multiTicketRun, repo, CardPool.JungleExpeditionTicketId, CardTier.Bronze, EInventorySection.Hand, slot: 0);
         var tCrash = AddItemToRun(multiTicketRun, repo, CardPool.CrashSiteExpeditionTicketId, CardTier.Bronze, EInventorySection.Stash, slot: 0);
         var multiShop = new ShopEngine(multiTicketRun, pool, repo);

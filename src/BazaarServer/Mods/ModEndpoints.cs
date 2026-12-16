@@ -429,6 +429,39 @@ public static class ModEndpoints
             return Results.Content(node.ToJsonString(JsonOpts), "application/json; charset=utf-8", Encoding.UTF8);
         });
 
+        // 历史版本图鉴二进制数据包（historical_cards.pack）流式下载，支持 Range 断点续传与 ETag / If-None-Match -> 304
+        app.MapGet("/api/mods/history/pack", (HttpContext ctx) =>
+        {
+            var modHost = ctx.RequestServices.GetService<ServerModHost>();
+            var catalog = modHost?.HistoricalCatalog ?? HistoricalCardCatalog.Empty;
+            string packPath = catalog.ResolvedPackPath ?? string.Empty;
+            if (!catalog.IsLoaded || string.IsNullOrWhiteSpace(packPath) || !File.Exists(packPath))
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "历史版本数据包尚未就绪",
+                }, JsonOpts, statusCode: StatusCodes.Status404NotFound);
+            }
+
+            string packSha = !string.IsNullOrWhiteSpace(catalog.PackSha256)
+                ? catalog.PackSha256.Trim()
+                : "pack";
+            string etag = $"\"hist-pack-{packSha}\"";
+            ctx.Response.Headers[HeaderNames.ETag] = etag;
+            ctx.Response.Headers[HeaderNames.CacheControl] = "no-cache";
+            if (!string.IsNullOrWhiteSpace(catalog.PackSha256))
+                ctx.Response.Headers["X-Historical-Pack-Sha256"] = catalog.PackSha256.Trim();
+
+            if (IsNotModified(ctx.Request, etag))
+                return Results.StatusCode(StatusCodes.Status304NotModified);
+
+            return Results.File(
+                Path.GetFullPath(packPath),
+                "application/octet-stream",
+                enableRangeProcessing: true);
+        });
+
         app.MapGet("/api/mods/history/card/{templateId}", (HttpContext ctx, string templateId) =>
         {
             var modHost = ctx.RequestServices.GetService<ServerModHost>();

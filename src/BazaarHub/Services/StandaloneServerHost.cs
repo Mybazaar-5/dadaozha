@@ -1124,6 +1124,9 @@ public sealed class StandaloneServerHost : IDisposable
             log?.Invoke($"[自动提取] 已从本机客户端同步 {copiedTranslations} 个原版多语言数据包至 {targetTransDir}。");
         }
 
+        // 4. 双向同步历史版本图鉴数据包（data\historical_cards.pack <-> 游戏目录 BepInEx\config\historical_cards.pack）
+        EnsureHistoricalPackSynced(fullServerDir, fullDataDir, resolvedGameDir, log);
+
         bool hasZhCnTranslation = IsNonEmptyFile(Path.Combine(targetTransDir, "zh-CN.bytes"));
         var warnings = new List<string>();
         if (!hasZhCnTranslation)
@@ -1160,6 +1163,126 @@ public sealed class StandaloneServerHost : IDisposable
             HasZhCnTranslation: hasZhCnTranslation,
             UsingNonPtrGameDataFallback: usingNonPtrGameDataFallback,
             DiagnosticWarning: combinedWarning);
+    }
+
+    private const string HistoricalPackFileName = "historical_cards.pack";
+
+    private static readonly byte[] HistoricalPackMagicBytes =
+    {
+        (byte)'B', (byte)'Z', (byte)'H', (byte)'P',
+        (byte)'0', (byte)'0', (byte)'0', (byte)'1'
+    };
+
+    /// <summary>
+    /// 确保历史版本数据包在本地单机服务端 data 目录与游戏目录 BepInEx\config 之间自动同步就绪（非致命）。
+    /// </summary>
+    internal static void EnsureHistoricalPackSynced(
+        string fullServerDir,
+        string fullDataDir,
+        string? resolvedGameDir,
+        Action<string>? log = null)
+    {
+        try
+        {
+            string dataPackPath = Path.Combine(fullDataDir, HistoricalPackFileName);
+            string[] bundledCandidates =
+            {
+                Path.Combine(fullServerDir, "data", HistoricalPackFileName),
+                Path.Combine(fullServerDir, HistoricalPackFileName),
+                Path.GetFullPath(Path.Combine(fullServerDir, "..", "data", HistoricalPackFileName)),
+                Path.GetFullPath(Path.Combine(fullServerDir, "..", "dist", "data", HistoricalPackFileName)),
+                Path.GetFullPath(Path.Combine(fullServerDir, "..", "..", "dist", "data", HistoricalPackFileName))
+            };
+
+            string? bestBundledSource = null;
+            foreach (string candidate in bundledCandidates)
+            {
+                if (string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(dataPackPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (IsValidHistoricalPackFile(candidate))
+                {
+                    bestBundledSource = candidate;
+                    break;
+                }
+            }
+
+            if (bestBundledSource != null && (!IsValidHistoricalPackFile(dataPackPath) || NeedsFileSync(bestBundledSource, dataPackPath)))
+            {
+                CopyFileAtomically(bestBundledSource, dataPackPath);
+                log?.Invoke($"[历史图鉴] 已同步 historical_cards.pack 至本地服务端数据目录：{dataPackPath}");
+            }
+
+            string? clientPackPath = !string.IsNullOrWhiteSpace(resolvedGameDir)
+                ? Path.Combine(resolvedGameDir, "BepInEx", "config", HistoricalPackFileName)
+                : null;
+
+            if (!IsValidHistoricalPackFile(dataPackPath) &&
+                !string.IsNullOrWhiteSpace(clientPackPath) &&
+                IsValidHistoricalPackFile(clientPackPath))
+            {
+                CopyFileAtomically(clientPackPath, dataPackPath);
+                log?.Invoke($"[历史图鉴] 已从游戏目录复用 historical_cards.pack 至本地服务端数据目录：{dataPackPath}");
+            }
+
+            if (IsValidHistoricalPackFile(dataPackPath) && !string.IsNullOrWhiteSpace(clientPackPath))
+            {
+                if (!IsValidHistoricalPackFile(clientPackPath) || NeedsFileSync(dataPackPath, clientPackPath))
+                {
+                    string? clientCfgDir = Path.GetDirectoryName(clientPackPath);
+                    if (!string.IsNullOrEmpty(clientCfgDir))
+                    {
+                        Directory.CreateDirectory(clientCfgDir);
+                    }
+                    CopyFileAtomically(dataPackPath, clientPackPath);
+                    log?.Invoke($"[历史图鉴] 已同步 historical_cards.pack 至游戏目录：{clientPackPath}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[历史图鉴] 同步 historical_cards.pack 时遇到非致命异常（已忽略）：{ex.Message}");
+        }
+    }
+
+    private static bool IsValidHistoricalPackFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            var fi = new FileInfo(path);
+            if (fi.Length < 32)
+            {
+                return false;
+            }
+
+            byte[] header = new byte[HistoricalPackMagicBytes.Length];
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int read = fs.Read(header, 0, header.Length);
+            if (read < HistoricalPackMagicBytes.Length)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < HistoricalPackMagicBytes.Length; i++)
+            {
+                if (header[i] != HistoricalPackMagicBytes[i])
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string? ResolveValidGameDirForAssets(string? preferredGameDir)
@@ -1519,6 +1642,12 @@ public sealed class StandaloneServerHost : IDisposable
             if (File.Exists(ghostFile))
             {
                 psi.Environment["BAZAAR_GHOSTS"] = ghostFile;
+            }
+
+            string historicalPackFile = Path.Combine(dataDir, HistoricalPackFileName);
+            if (File.Exists(historicalPackFile))
+            {
+                psi.Environment["BAZAAR_HISTORICAL_PACK"] = historicalPackFile;
             }
         }
 

@@ -3,11 +3,15 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using BazaarGameShared.Domain.Core.Types;
 using BazaarLauncher.Core;
+using HarmonyLib;
+using CardTierFrameSO = TheBazaar.CardTierFrameSO;
 using TheBazaar.Assets.Scripts.ScriptableObjectsScripts;
 using UnityEngine;
 using UnityEngine.AddressableAssets;
@@ -17,6 +21,15 @@ using UnityEngine.Rendering;
 using UnityEngine.ResourceManagement.AsyncOperations;
 
 namespace BazaarLauncher.Modules.Historical;
+
+/// <summary>原版 2D 实体卡墙壳体类型（对应 AssetLoader 的 4 份 UI Prefab）。</summary>
+public enum HistoricalCardShellKind
+{
+    SmallItem = 0,
+    MediumItem = 1,
+    LargeItem = 2,
+    Skill = 3,
+}
 
 /// <summary>
 /// 主舞台高保真资产租约句柄（顶层公开类型，幂等 Release/Dispose）。
@@ -228,6 +241,31 @@ public sealed class HistoricalPreviewThumbPipeline : IDisposable
     private float _warmGraceDeadline = -1f;
     private bool _addrLocateSawTrue;
 
+    private sealed class VanillaPrefabSlot
+    {
+        public GameObject Prefab;
+        public CardTierFrameSO TierFrameSO;
+        public AsyncOperationHandle<GameObject> Handle;
+        public bool HasHandle;
+        public bool IsLoading;
+        public bool LoadFailed;
+        public readonly List<Action<GameObject>> Waiters = new(8);
+    }
+
+    // 原版 2D 壳体与品阶边框反射缓存（仅初始化一次，零热路径开销）
+    private static bool _shellReflReady;
+    private static Type _alType;
+    private static FieldInfo _alSmallRefField;
+    private static FieldInfo _alMediumRefField;
+    private static FieldInfo _alLargeRefField;
+    private static FieldInfo _alSkillRefField;
+    private static Type _previewBaseType;
+    private static FieldInfo _pbTierFrameSoField;
+
+    // 独立 2D 壳体 Prefab（4 槽）与品阶金属边框 Prefab（4×5=20 槽）缓存，绝不污染 AssetLoader._assetCache
+    private readonly VanillaPrefabSlot[] _shellPrefabs = new VanillaPrefabSlot[4];
+    private readonly VanillaPrefabSlot[] _tierFramePrefabs = new VanillaPrefabSlot[20];
+
     // 遥测指标
     private long _statThumbMemHits;
     private long _statThumbDiskHits;
@@ -250,6 +288,349 @@ public sealed class HistoricalPreviewThumbPipeline : IDisposable
 
     public HistoricalPreviewThumbPipeline()
     {
+        for (int i = 0; i < _shellPrefabs.Length; i++) _shellPrefabs[i] = new VanillaPrefabSlot();
+        for (int i = 0; i < _tierFramePrefabs.Length; i++) _tierFramePrefabs[i] = new VanillaPrefabSlot();
+    }
+
+    /// <summary>当前是否处于高速甩屏暂缓冷载态（供实体卡墙同步暂缓新壳体冷装配）。</summary>
+    public bool IsFlingDeferred => _isFlingDeferred;
+
+    /// <summary>O(1) 同步查询已就绪的原版 2D 实体卡壳体 Prefab，未就绪返回 null。</summary>
+    public GameObject TryGetCachedShellPrefab(HistoricalCardShellKind kind)
+    {
+        int idx = (int)kind;
+        if ((uint)idx >= (uint)_shellPrefabs.Length) return null;
+        return _shellPrefabs[idx]?.Prefab;
+    }
+
+    /// <summary>
+    /// 异步只读加载原版 2D 实体卡壳体 Prefab（Small/Medium/Large/Skill，各至多加载 1 次，独立 Addressables 句柄零污染）。
+    /// 失败时安全回调 onReady(null)，绝不抛异常。
+    /// </summary>
+    public void RequestVanillaShellPrefab(HistoricalCardShellKind kind, Action<GameObject> onReady)
+    {
+        int idx = (int)kind;
+        if (_disposed || (uint)idx >= (uint)_shellPrefabs.Length)
+        {
+            SafeInvokeGameObjectCallback(onReady, null);
+            return;
+        }
+
+        VanillaPrefabSlot slot = _shellPrefabs[idx];
+        if (slot.Prefab != null)
+        {
+            SafeInvokeGameObjectCallback(onReady, slot.Prefab);
+            return;
+        }
+        if (slot.LoadFailed)
+        {
+            SafeInvokeGameObjectCallback(onReady, null);
+            return;
+        }
+
+        if (onReady != null) slot.Waiters.Add(onReady);
+        if (slot.IsLoading) return;
+
+        EnsureShellReflection();
+        AssetReference assetRef = ResolveVanillaCardUiAssetRef(kind);
+        if (assetRef == null || !assetRef.RuntimeKeyIsValid())
+        {
+            slot.LoadFailed = true;
+            FlushVanillaPrefabWaiters(slot, null);
+            return;
+        }
+
+        slot.IsLoading = true;
+        try
+        {
+            AsyncOperationHandle<GameObject> handle = Addressables.LoadAssetAsync<GameObject>(assetRef);
+            slot.Handle = handle;
+            slot.HasHandle = true;
+            _statHandlesAcquired++;
+
+            handle.Completed += h =>
+            {
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    slot.IsLoading = false;
+                    if (_disposed)
+                    {
+                        if (slot.HasHandle)
+                        {
+                            ReleaseHandleSafe((AsyncOperationHandle)slot.Handle);
+                            slot.HasHandle = false;
+                        }
+                        slot.Waiters.Clear();
+                        return;
+                    }
+
+                    if (h.Status == AsyncOperationStatus.Succeeded && h.Result != null)
+                    {
+                        slot.Prefab = h.Result;
+                        slot.TierFrameSO = ExtractTierFrameSoFromPrefab(h.Result);
+                        FlushVanillaPrefabWaiters(slot, slot.Prefab);
+                    }
+                    else
+                    {
+                        slot.LoadFailed = true;
+                        if (slot.HasHandle)
+                        {
+                            ReleaseHandleSafe((AsyncOperationHandle)slot.Handle);
+                            slot.HasHandle = false;
+                        }
+                        FlushVanillaPrefabWaiters(slot, null);
+                    }
+                });
+            };
+        }
+        catch (Exception ex)
+        {
+            slot.IsLoading = false;
+            slot.LoadFailed = true;
+            DiagLog.SwallowOnce("HistoricalThumb.ShellPrefabLoad", ex);
+            FlushVanillaPrefabWaiters(slot, null);
+        }
+    }
+
+    /// <summary>O(1) 同步查询已就绪的原版 5 阶金属边框 Prefab，未就绪返回 null。</summary>
+    public GameObject TryGetCachedTierFramePrefab(HistoricalCardShellKind kind, ETier tier)
+    {
+        int key = GetTierFrameSlotIndex(kind, tier);
+        if ((uint)key >= (uint)_tierFramePrefabs.Length) return null;
+        return _tierFramePrefabs[key]?.Prefab;
+    }
+
+    /// <summary>
+    /// 异步只读加载原版 2D 品阶金属边框 Prefab（4 尺寸 × 5 品阶独立 Addressables 句柄，绝不调用 AssetLoader 或 PoolObject）。
+    /// 若对应壳体 Prefab 尚未加载，会自动先触发壳体 Prefab 加载再链式提取 CardTierFrameSO。
+    /// </summary>
+    public void RequestVanillaTierFramePrefab(HistoricalCardShellKind kind, ETier tier, Action<GameObject> onReady)
+    {
+        int key = GetTierFrameSlotIndex(kind, tier);
+        if (_disposed || (uint)key >= (uint)_tierFramePrefabs.Length)
+        {
+            SafeInvokeGameObjectCallback(onReady, null);
+            return;
+        }
+
+        VanillaPrefabSlot frameSlot = _tierFramePrefabs[key];
+        if (frameSlot.Prefab != null)
+        {
+            SafeInvokeGameObjectCallback(onReady, frameSlot.Prefab);
+            return;
+        }
+        if (frameSlot.LoadFailed)
+        {
+            SafeInvokeGameObjectCallback(onReady, null);
+            return;
+        }
+
+        VanillaPrefabSlot shellSlot = _shellPrefabs[(int)kind];
+        if (shellSlot.TierFrameSO == null)
+        {
+            if (shellSlot.LoadFailed)
+            {
+                frameSlot.LoadFailed = true;
+                SafeInvokeGameObjectCallback(onReady, null);
+                return;
+            }
+            RequestVanillaShellPrefab(kind, prefab =>
+            {
+                if (_disposed || prefab == null || shellSlot.TierFrameSO == null)
+                {
+                    SafeInvokeGameObjectCallback(onReady, null);
+                    return;
+                }
+                RequestVanillaTierFramePrefab(kind, tier, onReady);
+            });
+            return;
+        }
+
+        if (onReady != null) frameSlot.Waiters.Add(onReady);
+        if (frameSlot.IsLoading) return;
+
+        AssetReferenceGameObject frameRef = null;
+        try
+        {
+            frameRef = shellSlot.TierFrameSO.GetAssetReferenceByRarity(tier);
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("HistoricalThumb.TierFrameRef", ex);
+        }
+
+        if (frameRef == null || !frameRef.RuntimeKeyIsValid())
+        {
+            frameSlot.LoadFailed = true;
+            FlushVanillaPrefabWaiters(frameSlot, null);
+            return;
+        }
+
+        frameSlot.IsLoading = true;
+        try
+        {
+            AsyncOperationHandle<GameObject> handle = Addressables.LoadAssetAsync<GameObject>(frameRef);
+            frameSlot.Handle = handle;
+            frameSlot.HasHandle = true;
+            _statHandlesAcquired++;
+
+            handle.Completed += h =>
+            {
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    frameSlot.IsLoading = false;
+                    if (_disposed)
+                    {
+                        if (frameSlot.HasHandle)
+                        {
+                            ReleaseHandleSafe((AsyncOperationHandle)frameSlot.Handle);
+                            frameSlot.HasHandle = false;
+                        }
+                        frameSlot.Waiters.Clear();
+                        return;
+                    }
+
+                    if (h.Status == AsyncOperationStatus.Succeeded && h.Result != null)
+                    {
+                        frameSlot.Prefab = h.Result;
+                        FlushVanillaPrefabWaiters(frameSlot, frameSlot.Prefab);
+                    }
+                    else
+                    {
+                        frameSlot.LoadFailed = true;
+                        if (frameSlot.HasHandle)
+                        {
+                            ReleaseHandleSafe((AsyncOperationHandle)frameSlot.Handle);
+                            frameSlot.HasHandle = false;
+                        }
+                        FlushVanillaPrefabWaiters(frameSlot, null);
+                    }
+                });
+            };
+        }
+        catch (Exception ex)
+        {
+            frameSlot.IsLoading = false;
+            frameSlot.LoadFailed = true;
+            DiagLog.SwallowOnce("HistoricalThumb.TierFrameLoad", ex);
+            FlushVanillaPrefabWaiters(frameSlot, null);
+        }
+    }
+
+    private static int GetTierFrameSlotIndex(HistoricalCardShellKind kind, ETier tier)
+    {
+        int k = Math.Clamp((int)kind, 0, 3);
+        int t = Math.Clamp((int)tier, 0, 4);
+        return k * 5 + t;
+    }
+
+    private static void FlushVanillaPrefabWaiters(VanillaPrefabSlot slot, GameObject prefab)
+    {
+        if (slot == null || slot.Waiters.Count == 0) return;
+        var copy = slot.Waiters.ToArray();
+        slot.Waiters.Clear();
+        for (int i = 0; i < copy.Length; i++)
+        {
+            SafeInvokeGameObjectCallback(copy[i], prefab);
+        }
+    }
+
+    private static void SafeInvokeGameObjectCallback(Action<GameObject> cb, GameObject go)
+    {
+        if (cb == null) return;
+        try { cb(go); }
+        catch (Exception ex) { DiagLog.SwallowOnce("HistoricalThumb.PrefabReadyCb", ex); }
+    }
+
+    private static void EnsureShellReflection()
+    {
+        if (_shellReflReady) return;
+        _shellReflReady = true;
+        try
+        {
+            _alType = GameInspector.FindTypeSafe("AssetLoader", "TheBazaar.AssetLoader");
+            if (_alType != null)
+            {
+                _alSmallRefField = AccessTools.Field(_alType, "SmallCardUIAssetRef");
+                _alMediumRefField = AccessTools.Field(_alType, "MediumCardUIAssetRef");
+                _alLargeRefField = AccessTools.Field(_alType, "LargeCardUIAssetRef");
+                _alSkillRefField = AccessTools.Field(_alType, "SkillUIAssetRef");
+            }
+            _previewBaseType = GameInspector.FindTypeSafe("TheBazaar.UI.CardPreviewBase");
+            if (_previewBaseType != null)
+            {
+                _pbTierFrameSoField = AccessTools.Field(_previewBaseType, "_cardTierFrameSO");
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("HistoricalThumb.ShellRefl", ex);
+        }
+    }
+
+    private static AssetReference ResolveVanillaCardUiAssetRef(HistoricalCardShellKind kind)
+    {
+        if (_alType == null) return null;
+        try
+        {
+            object loader = ResolveAssetLoaderService();
+            if (loader == null) return null;
+            FieldInfo fi = kind switch
+            {
+                HistoricalCardShellKind.SmallItem => _alSmallRefField,
+                HistoricalCardShellKind.MediumItem => _alMediumRefField,
+                HistoricalCardShellKind.LargeItem => _alLargeRefField,
+                HistoricalCardShellKind.Skill => _alSkillRefField,
+                _ => _alMediumRefField,
+            };
+            return fi?.GetValue(loader) as AssetReference;
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("HistoricalThumb.ResolveShellRef", ex);
+            return null;
+        }
+    }
+
+    private static object ResolveAssetLoaderService()
+    {
+        if (_alType == null) return null;
+        try
+        {
+            Type svcType = GameInspector.FindTypeSafe("TheBazaar.AppFramework.Services", "Services");
+            if (svcType != null)
+            {
+                var methods = svcType.GetMethods(BindingFlags.Public | BindingFlags.Static);
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    if (methods[i].Name == "Get" && methods[i].IsGenericMethodDefinition && methods[i].GetParameters().Length == 0)
+                    {
+                        object svc = methods[i].MakeGenericMethod(_alType).Invoke(null, null);
+                        if (svc != null) return svc;
+                        break;
+                    }
+                }
+            }
+            return UnityEngine.Object.FindFirstObjectByType(_alType, FindObjectsInactive.Include);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static CardTierFrameSO ExtractTierFrameSoFromPrefab(GameObject prefab)
+    {
+        if (prefab == null || _previewBaseType == null || _pbTierFrameSoField == null) return null;
+        try
+        {
+            Component comp = prefab.GetComponent(_previewBaseType);
+            return comp != null ? (_pbTierFrameSoField.GetValue(comp) as CardTierFrameSO) : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private void EnsureDiskCacheInitializedOnMain()
@@ -531,6 +912,9 @@ public sealed class HistoricalPreviewThumbPipeline : IDisposable
             ReleaseHandleSafe(_staggeredReleaseQueue.Dequeue());
         }
 
+        ReleaseVanillaPrefabSlots(_tierFramePrefabs);
+        ReleaseVanillaPrefabSlots(_shellPrefabs);
+
         if (_opaqueAlphaFillMat != null)
         {
             try { UnityEngine.Object.Destroy(_opaqueAlphaFillMat); } catch { }
@@ -543,15 +927,41 @@ public sealed class HistoricalPreviewThumbPipeline : IDisposable
         _addrLocateCache.Clear();
     }
 
+    private void ReleaseVanillaPrefabSlots(VanillaPrefabSlot[] slots)
+    {
+        if (slots == null) return;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            var s = slots[i];
+            if (s == null) continue;
+            s.Waiters.Clear();
+            s.Prefab = null;
+            s.TierFrameSO = null;
+            s.IsLoading = false;
+            if (s.HasHandle)
+            {
+                ReleaseHandleSafe((AsyncOperationHandle)s.Handle);
+                s.HasHandle = false;
+            }
+        }
+    }
+
     public void Dispose() => DisposeAll();
 
     /// <summary>输出可供 scrollbench / 诊断面板展示的定量性能摘要。</summary>
     public string GetPerfSummary()
     {
         double vramMb = _thumbVramBytes / (1024.0 * 1024.0);
+        int loadedShells = 0;
+        for (int i = 0; i < _shellPrefabs.Length; i++)
+            if (_shellPrefabs[i]?.Prefab != null) loadedShells++;
+        int loadedFrames = 0;
+        for (int i = 0; i < _tierFramePrefabs.Length; i++)
+            if (_tierFramePrefabs[i]?.Prefab != null) loadedFrames++;
+
         return string.Format(
             CultureInfo.InvariantCulture,
-            "ThumbLRU={0}/{1} ({2:F1}MB) | StageLRU={3}/{4} | StagingBundles={5}/{6} | Hits(Mem={7},Disk={8},Cold={9},Cancel={10},Fb={11}) | Handles(+{12}/-{13}) | PeakCommit={14:F2}ms | ItemAlphaMin={15}",
+            "ThumbLRU={0}/{1} ({2:F1}MB) | StageLRU={3}/{4} | StagingBundles={5}/{6} | VanillaUI(Shell={16}/4,Frame={17}/20) | Hits(Mem={7},Disk={8},Cold={9},Cancel={10},Fb={11}) | Handles(+{12}/-{13}) | PeakCommit={14:F2}ms | ItemAlphaMin={15}",
             _thumbCache.Count,
             GetMaxThumbEntries(),
             vramMb,
@@ -567,7 +977,9 @@ public sealed class HistoricalPreviewThumbPipeline : IDisposable
             _statHandlesAcquired,
             _statHandlesReleased,
             _statPeakCommitMs,
-            _statLastItemAlphaMin);
+            _statLastItemAlphaMin,
+            loadedShells,
+            loadedFrames);
     }
 
     // ── 自休眠主线程帧预算泵（队列空即停转，0 Update 轮询）───────────────────

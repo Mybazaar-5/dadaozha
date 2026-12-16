@@ -793,12 +793,15 @@ public static class SpawnQueryEngine
                     return false;
                 }
 
-                if (validAssetLookup != null && !isSynthetic && !validAssetLookup.Contains(tpl.Id))
+                bool isModCard = tpl.IsCustomModCard;
+
+                if (validAssetLookup != null && !isSynthetic && !isModCard && !validAssetLookup.Contains(tpl.Id))
                     return false;
 
                 if (ctx.Repo != null &&
                     ctx.Repo.HasLocalizationLoaded &&
                     !isSynthetic &&
+                    !isModCard &&
                     tpl.Type is "Item" or "Skill" or "EventEncounter" or "EncounterStep" or "PedestalEncounter" &&
                     !ctx.Repo.HasZhTranslation(tpl))
                     return false;

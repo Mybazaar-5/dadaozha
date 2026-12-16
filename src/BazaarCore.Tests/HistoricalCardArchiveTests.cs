@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using BazaarCore.Combat;
 using BazaarCore.Data;
@@ -6,6 +10,17 @@ using BazaarCore.Models;
 using BazaarCore.Mods;
 using BazaarCore.Runtime;
 using BazaarCore.Tests.TestInfrastructure;
+using BazaarServer.Accounts;
+using BazaarServer.Game;
+using BazaarServer.Mods;
+using BazaarServer.Storage;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace BazaarCore.Tests;
@@ -810,6 +825,154 @@ public sealed class HistoricalCardArchiveTests
             int idx = 0;
             foreach (var item in el.EnumerateArray())
                 WalkJsonForTypes(item, $"{path}[{idx++}]", sink);
+        }
+    }
+
+    // ── GET /api/mods/history/pack 流式分发与强 ETag 304 行为单测 ────────────────
+
+    [Fact]
+    public async Task HistoryPackEndpoint_Returns200WithBzPackBytesAndSupportsRange()
+    {
+        await RunWithModEndpointsHostAsync(async (http, modHost) =>
+        {
+            Assert.True(modHost.HistoricalCatalog.IsLoaded);
+            string diskPackPath = modHost.HistoricalCatalog.ResolvedPackPath;
+            Assert.False(string.IsNullOrWhiteSpace(diskPackPath));
+            Assert.True(File.Exists(diskPackPath));
+
+            byte[] expectedDiskBytes = await File.ReadAllBytesAsync(diskPackPath);
+            string expectedSha = Convert.ToHexString(SHA256.HashData(expectedDiskBytes)).ToLowerInvariant();
+            Assert.Equal(expectedSha, modHost.HistoricalCatalog.PackSha256, ignoreCase: true);
+
+            // 1. 全量流式下载 200：校验 Content-Type / ETag / X-Historical-Pack-Sha256 / BZHP0001 头 / SHA-256 一致
+            using (var resp = await http.GetAsync("/api/mods/history/pack"))
+            {
+                Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+                Assert.Equal("application/octet-stream", resp.Content.Headers.ContentType?.MediaType);
+                Assert.NotNull(resp.Headers.ETag);
+                Assert.Equal($"\"hist-pack-{expectedSha}\"", resp.Headers.ETag!.Tag);
+                Assert.True(resp.Headers.TryGetValues("X-Historical-Pack-Sha256", out var shaHeaderValues));
+                Assert.Equal(expectedSha, shaHeaderValues!.First(), ignoreCase: true);
+
+                byte[] body = await resp.Content.ReadAsByteArrayAsync();
+                Assert.Equal(expectedDiskBytes.Length, body.Length);
+                Assert.True(body.Length > 32);
+                Assert.Equal("BZHP0001", Encoding.ASCII.GetString(body, 0, 8));
+                Assert.Equal(expectedSha, Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant());
+            }
+
+            // 2. Range 断点续传校验：bytes=0-7 返回 206 Partial Content 且前 8 字节为 BZHP0001
+            using var rangeReq = new HttpRequestMessage(HttpMethod.Get, "/api/mods/history/pack");
+            rangeReq.Headers.Range = new RangeHeaderValue(0, 7);
+            using (var rangeResp = await http.SendAsync(rangeReq))
+            {
+                Assert.Equal(HttpStatusCode.PartialContent, rangeResp.StatusCode);
+                byte[] headerSlice = await rangeResp.Content.ReadAsByteArrayAsync();
+                Assert.Equal(8, headerSlice.Length);
+                Assert.Equal("BZHP0001", Encoding.ASCII.GetString(headerSlice));
+            }
+        });
+    }
+
+    [Fact]
+    public async Task HistoryPackEndpoint_Returns304OnMatchingEtag_And200OnMismatchedEtag()
+    {
+        await RunWithModEndpointsHostAsync(async (http, modHost) =>
+        {
+            Assert.True(modHost.HistoricalCatalog.IsLoaded);
+            long expectedBytesLength = new FileInfo(modHost.HistoricalCatalog.ResolvedPackPath).Length;
+
+            EntityTagHeaderValue? etag;
+            using (var firstResp = await http.GetAsync("/api/mods/history/pack"))
+            {
+                Assert.Equal(HttpStatusCode.OK, firstResp.StatusCode);
+                etag = firstResp.Headers.ETag;
+                Assert.NotNull(etag);
+            }
+
+            // 1. 携带匹配的强 ETag（If-None-Match）必须命中 304 Not Modified 且返回空响应体
+            using (var req304 = new HttpRequestMessage(HttpMethod.Get, "/api/mods/history/pack"))
+            {
+                req304.Headers.IfNoneMatch.Add(etag!);
+                using var resp304 = await http.SendAsync(req304);
+                Assert.Equal(HttpStatusCode.NotModified, resp304.StatusCode);
+                Assert.Equal(etag!.Tag, resp304.Headers.ETag?.Tag);
+                byte[] emptyBody = await resp304.Content.ReadAsByteArrayAsync();
+                Assert.Empty(emptyBody);
+            }
+
+            // 2. 携带过期/不匹配的 ETag 时必须回落 200 并返回完整合法数据包
+            using (var req200 = new HttpRequestMessage(HttpMethod.Get, "/api/mods/history/pack"))
+            {
+                req200.Headers.IfNoneMatch.Add(new EntityTagHeaderValue("\"hist-pack-stale-mismatch\""));
+                using var resp200 = await http.SendAsync(req200);
+                Assert.Equal(HttpStatusCode.OK, resp200.StatusCode);
+                byte[] fullBody = await resp200.Content.ReadAsByteArrayAsync();
+                Assert.Equal(expectedBytesLength, fullBody.Length);
+                Assert.Equal("BZHP0001", Encoding.ASCII.GetString(fullBody, 0, 8));
+            }
+        });
+    }
+
+    private static async Task RunWithModEndpointsHostAsync(Func<HttpClient, ServerModHost, Task> body)
+    {
+        var fx = SharedGameDataFixture.Shared;
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"bazaar_hist_pack_ep_{Guid.NewGuid():N}");
+        string tempState = Path.Combine(tempRoot, "state");
+        string tempModsDir = Path.Combine(tempRoot, "mods");
+        Directory.CreateDirectory(tempState);
+        Directory.CreateDirectory(tempModsDir);
+
+        Persistence? db = null;
+        WebApplication? app = null;
+        HttpClient? http = null;
+        try
+        {
+            db = new Persistence(Path.Combine(tempState, "state.db"));
+            var accounts = new AccountStore(db);
+            var modHost = new ServerModHost(
+                fx.Repo,
+                fx.DataDir,
+                tempState,
+                fx.CreateValidCardIdsCopy(),
+                modsRootOverride: tempModsDir);
+
+            var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            builder.Services.AddSingleton(db);
+            builder.Services.AddSingleton(accounts);
+            builder.Services.AddSingleton(new SessionStore());
+            builder.Services.AddSingleton(modHost);
+
+            app = builder.Build();
+            ModEndpoints.Map(app);
+            await app.StartAsync();
+
+            string baseUrl = app.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!.Addresses.First();
+            http = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(15) };
+
+            await body(http, modHost);
+        }
+        finally
+        {
+            http?.Dispose();
+            if (app != null)
+            {
+                try { await app.StopAsync(); } catch { }
+                try { await app.DisposeAsync(); } catch { }
+            }
+            db?.Dispose();
+            try { SqliteConnection.ClearAllPools(); } catch { }
+            try
+            {
+                if (Directory.Exists(tempRoot))
+                    Directory.Delete(tempRoot, recursive: true);
+            }
+            catch
+            {
+            }
         }
     }
 }

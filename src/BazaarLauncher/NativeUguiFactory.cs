@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
+using BazaarLauncher.Core;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
@@ -10,45 +12,46 @@ using UnityEngine.UI;
 namespace BazaarLauncher;
 
 /// <summary>
-/// 原生 Unity uGUI 构建与视觉资产管理（深色巴扎鎏金风）：
+/// 原生 Unity uGUI 构建与视觉资产管理（大巴扎官方暖棕皮革 + 羊皮纸金边风）：
 /// - 复用游戏内置中文字体 TMP_FontAsset（含 NotoSans / NotoSerif 回退链）与原生 UI 材质；
-/// - 仅在初始化时一次性烘焙并缓存 9-slice 圆角卡片/胶囊/边框/圆点 Sprite，隐藏面板时 0 GC、0 布局重算；
+/// - 联动 BazaarNativeSkin 统一暖棕皮革底板、官方金属金框、按钮板与渐隐分割线（贴图异步到达后自动重绘，0 白块、0 NRE）；
+/// - 仅在初始化时一次性烘焙并缓存 9-slice 圆角/贴边耳标/圆点/勾选 Sprite，隐藏面板时 0 GC、0 布局重算；
 /// - 所有控件均采用事件驱动（Button.onClick / Toggle.onValueChanged / Slider.onValueChanged / TMP_InputField.onEndEdit）。
 /// </summary>
 internal sealed class NativeUguiFactory
 {
-    // ── 巴扎暗金调色板 ────────────────────────────────────────────────────
-    internal static readonly Color ColBackdrop = new(0.02f, 0.02f, 0.04f, 0.74f);
-    internal static readonly Color ColPanelBg = new(0.08f, 0.07f, 0.11f, 0.98f);
-    internal static readonly Color ColHeaderBg = new(0.14f, 0.10f, 0.06f, 0.99f);
-    internal static readonly Color ColCardBg = new(0.12f, 0.10f, 0.16f, 0.98f);
-    internal static readonly Color ColSubCardBg = new(0.16f, 0.14f, 0.21f, 0.98f);
-    internal static readonly Color ColAmberBg = new(0.20f, 0.14f, 0.06f, 0.96f);
-    internal static readonly Color ColInputBg = new(0.05f, 0.05f, 0.08f, 0.99f);
+    // ── 大巴扎官方暖棕羊皮纸金边调色板（全面对齐 BazaarNativeSkin） ─────────
+    internal static readonly Color ColBackdrop = BazaarNativeSkin.ColScrimLight;
+    internal static readonly Color ColPanelBg = BazaarNativeSkin.ColPanelDark;
+    internal static readonly Color ColHeaderBg = new(36f / 255f, 25f / 255f, 16f / 255f, 0.99f);
+    internal static readonly Color ColCardBg = BazaarNativeSkin.ColPanelSurface;
+    internal static readonly Color ColSubCardBg = new(40f / 255f, 30f / 255f, 21f / 255f, 0.98f);
+    internal static readonly Color ColAmberBg = new(54f / 255f, 37f / 255f, 18f / 255f, 0.96f);
+    internal static readonly Color ColInputBg = BazaarNativeSkin.ColInputWell;
 
-    internal static readonly Color ColGold = new(0.93f, 0.78f, 0.34f, 1f);
-    internal static readonly Color ColGoldDim = new(0.70f, 0.56f, 0.20f, 0.92f);
-    internal static readonly Color ColGoldBtn = new(0.54f, 0.40f, 0.10f, 1f);
-    internal static readonly Color ColGoldBtnHover = new(0.70f, 0.53f, 0.15f, 1f);
-    internal static readonly Color ColCream = new(0.96f, 0.92f, 0.84f, 1f);
-    internal static readonly Color ColMuted = new(0.68f, 0.65f, 0.60f, 1f);
+    internal static readonly Color ColGold = BazaarNativeSkin.ColAccentGold;
+    internal static readonly Color ColGoldDim = new(166f / 255f, 124f / 255f, 56f / 255f, 0.92f);
+    internal static readonly Color ColGoldBtn = BazaarNativeSkin.ColPrimaryGold;
+    internal static readonly Color ColGoldBtnHover = BazaarNativeSkin.ColPrimaryGoldHover;
+    internal static readonly Color ColCream = BazaarNativeSkin.ColInk;
+    internal static readonly Color ColMuted = BazaarNativeSkin.ColInkMuted;
 
-    internal static readonly Color ColBtnNormal = new(0.21f, 0.18f, 0.26f, 1f);
-    internal static readonly Color ColBtnHover = new(0.30f, 0.25f, 0.36f, 1f);
-    internal static readonly Color ColBtnDisabled = new(0.13f, 0.12f, 0.16f, 0.85f);
+    internal static readonly Color ColBtnNormal = BazaarNativeSkin.ColButtonNormal;
+    internal static readonly Color ColBtnHover = BazaarNativeSkin.ColButtonHover;
+    internal static readonly Color ColBtnDisabled = new(26f / 255f, 21f / 255f, 17f / 255f, 0.85f);
 
-    // 规则启用双态配色：默认青灰 vs 自定义翠绿鎏金
-    internal static readonly Color ColDefaultPillBg = new(0.11f, 0.14f, 0.18f, 0.93f);
-    internal static readonly Color ColDefaultPillBorder = new(0.36f, 0.44f, 0.50f, 0.88f);
-    internal static readonly Color ColDefaultPillText = new(0.78f, 0.84f, 0.88f, 1f);
+    // 规则启用双态配色：默认暖褐古铜 vs 自定义翠绿鎏金
+    internal static readonly Color ColDefaultPillBg = new(34f / 255f, 27f / 255f, 21f / 255f, 0.95f);
+    internal static readonly Color ColDefaultPillBorder = new(132f / 255f, 102f / 255f, 58f / 255f, 0.88f);
+    internal static readonly Color ColDefaultPillText = new(226f / 255f, 210f / 255f, 178f / 255f, 1f);
 
-    internal static readonly Color ColCustomPillBg = new(0.07f, 0.22f, 0.16f, 0.96f);
-    internal static readonly Color ColCustomPillBorder = new(0.94f, 0.78f, 0.28f, 1f);
-    internal static readonly Color ColCustomPillText = new(0.98f, 0.89f, 0.48f, 1f);
-    internal static readonly Color ColEmeraldText = new(0.50f, 0.96f, 0.68f, 1f);
-    internal static readonly Color ColDangerBg = new(0.38f, 0.12f, 0.14f, 1f);
-    internal static readonly Color ColDangerBorder = new(0.86f, 0.36f, 0.32f, 1f);
-    internal static readonly Color ColErrorText = new(1.0f, 0.56f, 0.54f, 1f);
+    internal static readonly Color ColCustomPillBg = BazaarNativeSkin.ColEnabledBg;
+    internal static readonly Color ColCustomPillBorder = BazaarNativeSkin.ColAccentGold;
+    internal static readonly Color ColCustomPillText = BazaarNativeSkin.ColInkBright;
+    internal static readonly Color ColEmeraldText = BazaarNativeSkin.ColEnabledText;
+    internal static readonly Color ColDangerBg = BazaarNativeSkin.ColDangerBg;
+    internal static readonly Color ColDangerBorder = new(196f / 255f, 76f / 255f, 64f / 255f, 1f);
+    internal static readonly Color ColErrorText = BazaarNativeSkin.ColDangerText;
 
     private TMP_FontAsset _font;
     private bool _hasVerifiedChineseFont;
@@ -76,6 +79,52 @@ internal sealed class NativeUguiFactory
 
     private readonly List<TMP_Text> _trackedTexts = new(256);
 
+    // 异步原生贴图就绪后自动重绘注册表（隐藏/销毁自动剔除，零泄漏）
+    private bool _skinEventSubscribed;
+    private readonly List<TrackedOutlineEntry> _trackedOutlines = new(64);
+    private readonly List<TrackedButtonEntry> _trackedButtons = new(96);
+    private readonly List<TrackedDividerEntry> _trackedDividers = new(32);
+    private readonly List<TrackedIconButtonEntry> _trackedIconButtons = new(32);
+
+    // 跟踪每个 Button 最近一次由 ApplyButtonColors 指定的逻辑色，避免贴图异步到达重绘时覆盖动态选中态
+    private sealed class LogicalButtonColors
+    {
+        public Color NormalBg;
+        public Color HoverBg;
+    }
+
+    private static readonly ConditionalWeakTable<Button, LogicalButtonColors> LogicalButtonColorMap = new();
+
+    private struct TrackedOutlineEntry
+    {
+        public Image Image;
+        public Color BorderColor;
+    }
+
+    private struct TrackedButtonEntry
+    {
+        public Button Button;
+        public Color NormalBg;
+        public Color HoverBg;
+    }
+
+    private struct TrackedDividerEntry
+    {
+        public Image Image;
+        public float Alpha;
+    }
+
+    private struct TrackedIconButtonEntry
+    {
+        public Image Plate;
+        public Image Icon;
+        public TextMeshProUGUI FallbackLabel;
+        public Func<Sprite> IconProvider;
+        public Color IconTint;
+        public bool IsPrimaryGold;
+        public bool IsSelected;
+    }
+
     // 反射缓存：避免每次轮询原生 NotoFontFallbackRuntime 时重复遍历程序集与成员
     private static bool _notoReflectionInitialized;
     private static System.Reflection.FieldInfo[] _notoFields;
@@ -87,6 +136,13 @@ internal sealed class NativeUguiFactory
 
     internal void EnsureInitialized()
     {
+        BazaarNativeSkin.EnsureInitialized();
+        BazaarNativeSkin.EnsureRequested();
+        if (!_skinEventSubscribed)
+        {
+            BazaarNativeSkin.OnSkinUpdated += OnNativeSkinUpdated;
+            _skinEventSubscribed = true;
+        }
         if (RoundedSprite == null)
         {
             BuildSprites();
@@ -235,6 +291,70 @@ internal sealed class NativeUguiFactory
         _hasVerifiedChineseFont = false;
         _hasNativeChineseFont = false;
         _trackedTexts.Clear();
+        if (_skinEventSubscribed)
+        {
+            BazaarNativeSkin.OnSkinUpdated -= OnNativeSkinUpdated;
+            _skinEventSubscribed = false;
+        }
+        _trackedOutlines.Clear();
+        _trackedButtons.Clear();
+        _trackedDividers.Clear();
+        _trackedIconButtons.Clear();
+    }
+
+    private void OnNativeSkinUpdated()
+    {
+        for (int i = _trackedOutlines.Count - 1; i >= 0; i--)
+        {
+            var e = _trackedOutlines[i];
+            if (e.Image == null)
+            {
+                _trackedOutlines.RemoveAt(i);
+                continue;
+            }
+            ApplyNativeOutlineVisual(e.Image, e.BorderColor);
+        }
+
+        for (int i = _trackedButtons.Count - 1; i >= 0; i--)
+        {
+            var e = _trackedButtons[i];
+            if (e.Button == null)
+            {
+                _trackedButtons.RemoveAt(i);
+                continue;
+            }
+            if (LogicalButtonColorMap.TryGetValue(e.Button, out var live))
+            {
+                ApplyButtonColors(e.Button, live.NormalBg, live.HoverBg);
+            }
+            else
+            {
+                ApplyButtonColors(e.Button, e.NormalBg, e.HoverBg);
+            }
+        }
+
+        for (int i = _trackedDividers.Count - 1; i >= 0; i--)
+        {
+            var e = _trackedDividers[i];
+            if (e.Image == null)
+            {
+                _trackedDividers.RemoveAt(i);
+                continue;
+            }
+            BazaarNativeSkin.ApplyDivider(e.Image, e.Alpha);
+        }
+
+        for (int i = _trackedIconButtons.Count - 1; i >= 0; i--)
+        {
+            var e = _trackedIconButtons[i];
+            if (e.Plate == null)
+            {
+                _trackedIconButtons.RemoveAt(i);
+                continue;
+            }
+            BazaarNativeSkin.ApplyButtonPlate(e.Plate, e.IsPrimaryGold, e.IsSelected, ppu: 2.6f);
+            RefreshIconButtonGlyph(e.Icon, e.FallbackLabel, e.IconProvider?.Invoke(), e.IconTint);
+        }
     }
 
     private static void DestroyObj(UnityEngine.Object obj)
@@ -560,40 +680,48 @@ internal sealed class NativeUguiFactory
         _texRounded = CreateRoundedRectTexture(size, radius, borderWidth: 0, fill: true);
         RoundedSprite = Sprite.Create(_texRounded, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
             100f, 0, SpriteMeshType.FullRect, new Vector4(radius + 2, radius + 2, radius + 2, radius + 2));
+        RoundedSprite.name = "NativeUgui_Rounded";
         RoundedSprite.hideFlags = HideFlags.HideAndDontSave;
 
         _texBorder = CreateRoundedRectTexture(size, radius, borderWidth: 2, fill: false);
         BorderSprite = Sprite.Create(_texBorder, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
             100f, 0, SpriteMeshType.FullRect, new Vector4(radius + 2, radius + 2, radius + 2, radius + 2));
+        BorderSprite.name = "NativeUgui_Border";
         BorderSprite.hideFlags = HideFlags.HideAndDontSave;
 
         // 贴边收纳极窄半露耳标专用 9-slice 精灵：贴屏侧平直（无外侧废边线），内侧圆角（r=8）
         _texLeftEdgeTab = CreateEdgeTabTexture(size, radius, borderWidth: 0, fill: true, flatLeft: true);
         LeftEdgeTabSprite = Sprite.Create(_texLeftEdgeTab, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
             100f, 0, SpriteMeshType.FullRect, new Vector4(2, radius + 2, radius + 2, radius + 2));
+        LeftEdgeTabSprite.name = "NativeUgui_LeftEdgeTab";
         LeftEdgeTabSprite.hideFlags = HideFlags.HideAndDontSave;
 
         _texLeftEdgeTabBorder = CreateEdgeTabTexture(size, radius, borderWidth: 2, fill: false, flatLeft: true);
         LeftEdgeTabBorderSprite = Sprite.Create(_texLeftEdgeTabBorder, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
             100f, 0, SpriteMeshType.FullRect, new Vector4(2, radius + 2, radius + 2, radius + 2));
+        LeftEdgeTabBorderSprite.name = "NativeUgui_LeftEdgeTabBorder";
         LeftEdgeTabBorderSprite.hideFlags = HideFlags.HideAndDontSave;
 
         _texRightEdgeTab = CreateEdgeTabTexture(size, radius, borderWidth: 0, fill: true, flatLeft: false);
         RightEdgeTabSprite = Sprite.Create(_texRightEdgeTab, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
             100f, 0, SpriteMeshType.FullRect, new Vector4(radius + 2, radius + 2, 2, radius + 2));
+        RightEdgeTabSprite.name = "NativeUgui_RightEdgeTab";
         RightEdgeTabSprite.hideFlags = HideFlags.HideAndDontSave;
 
         _texRightEdgeTabBorder = CreateEdgeTabTexture(size, radius, borderWidth: 2, fill: false, flatLeft: false);
         RightEdgeTabBorderSprite = Sprite.Create(_texRightEdgeTabBorder, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
             100f, 0, SpriteMeshType.FullRect, new Vector4(radius + 2, radius + 2, 2, radius + 2));
+        RightEdgeTabBorderSprite.name = "NativeUgui_RightEdgeTabBorder";
         RightEdgeTabBorderSprite.hideFlags = HideFlags.HideAndDontSave;
 
         _texCircle = CreateCircleTexture(24);
         CircleSprite = Sprite.Create(_texCircle, new Rect(0, 0, 24, 24), new Vector2(0.5f, 0.5f), 100f);
+        CircleSprite.name = "NativeUgui_Circle";
         CircleSprite.hideFlags = HideFlags.HideAndDontSave;
 
         _texCheck = CreateCheckmarkTexture(24);
         CheckSprite = Sprite.Create(_texCheck, new Rect(0, 0, 24, 24), new Vector2(0.5f, 0.5f), 100f);
+        CheckSprite.name = "NativeUgui_Check";
         CheckSprite.hideFlags = HideFlags.HideAndDontSave;
     }
 
@@ -793,22 +921,34 @@ internal sealed class NativeUguiFactory
 
     internal GameObject CreateBox(string name, Transform parent, Color bgColor, bool rounded = true, bool raycastTarget = true)
     {
+        BazaarNativeSkin.EnsureInitialized();
         var go = new GameObject(name, typeof(RectTransform));
         go.transform.SetParent(parent, worldPositionStays: false);
         var img = go.AddComponent<Image>();
         img.color = bgColor;
         img.raycastTarget = raycastTarget;
         if (_uiMaterial != null) img.material = _uiMaterial;
-        if (rounded && RoundedSprite != null)
+        if (rounded)
         {
-            img.sprite = RoundedSprite;
-            img.type = Image.Type.Sliced;
+            Sprite leather = BazaarNativeSkin.LeatherTintableSprite ?? RoundedSprite;
+            if (leather != null)
+            {
+                img.sprite = leather;
+                img.type = Image.Type.Sliced;
+                img.pixelsPerUnitMultiplier = 1f;
+            }
         }
         return go;
     }
 
     internal Image AddOutlineOverlay(Transform parent, Color borderColor)
     {
+        return AddOutlineOverlayInternal(parent, borderColor, allowNativeFrame: true);
+    }
+
+    private Image AddOutlineOverlayInternal(Transform parent, Color borderColor, bool allowNativeFrame)
+    {
+        BazaarNativeSkin.EnsureInitialized();
         var go = new GameObject("Outline", typeof(RectTransform));
         go.transform.SetParent(parent, worldPositionStays: false);
         var rt = (RectTransform)go.transform;
@@ -822,12 +962,223 @@ internal sealed class NativeUguiFactory
         le.ignoreLayout = true;
 
         var img = go.AddComponent<Image>();
-        img.sprite = BorderSprite;
-        img.type = Image.Type.Sliced;
-        img.color = borderColor;
         img.raycastTarget = false;
         if (_uiMaterial != null) img.material = _uiMaterial;
+
+        if (allowNativeFrame && IsWarmMetallicBorderColor(borderColor))
+        {
+            ApplyNativeOutlineVisual(img, borderColor);
+            if (_trackedOutlines.Count >= 256) PruneDeadOutlines();
+            _trackedOutlines.Add(new TrackedOutlineEntry { Image = img, BorderColor = borderColor });
+        }
+        else
+        {
+            img.sprite = BorderSprite;
+            img.type = Image.Type.Sliced;
+            img.color = borderColor;
+        }
         return img;
+    }
+
+    private static void ApplyNativeOutlineVisual(Image img, Color borderColor)
+    {
+        if (img == null) return;
+        img.sprite = BazaarNativeSkin.PanelFrameSprite;
+        img.type = Image.Type.Sliced;
+        img.pixelsPerUnitMultiplier = BazaarNativeSkin.HasNativeFrame ? 2.4f : 1f;
+        img.color = BazaarNativeSkin.HasNativeFrame
+            ? new Color(1f, 0.96f, 0.88f, Mathf.Clamp01(borderColor.a))
+            : new Color(1f, 1f, 1f, Mathf.Clamp01(borderColor.a));
+    }
+
+    private static bool IsWarmMetallicBorderColor(Color c)
+    {
+        // 金/古铜/暖褐边框升级为原版金属框；警示红/翠绿等功能语义色边框保留精确语义描边
+        return c.r >= 0.42f && c.g >= 0.30f && c.r >= c.g && (c.r - c.b) >= 0.14f && !(c.r > 0.70f && c.g < 0.36f);
+    }
+
+    private void PruneDeadOutlines()
+    {
+        for (int i = _trackedOutlines.Count - 1; i >= 0; i--)
+        {
+            if (_trackedOutlines[i].Image == null) _trackedOutlines.RemoveAt(i);
+        }
+    }
+
+    private void PruneDeadButtons()
+    {
+        for (int i = _trackedButtons.Count - 1; i >= 0; i--)
+        {
+            if (_trackedButtons[i].Button == null) _trackedButtons.RemoveAt(i);
+        }
+    }
+
+    /// <summary>创建官方装饰分割线（优先使用原版 Btn_MatchHistory_Run_Common_Divider_TUI，未就绪自动降级渐隐金细线并在加载后自动升级）。</summary>
+    internal Image CreateNativeDivider(string name, Transform parent, float height = 10f, float alpha = 0.72f)
+    {
+        EnsureInitialized();
+        var go = new GameObject(name, typeof(RectTransform));
+        go.transform.SetParent(parent, worldPositionStays: false);
+        var img = go.AddComponent<Image>();
+        if (_uiMaterial != null) img.material = _uiMaterial;
+        BazaarNativeSkin.ApplyDivider(img, alpha);
+        SetLayout(go, minH: height, prefH: height, flexW: 1f);
+
+        if (_trackedDividers.Count >= 128)
+        {
+            for (int i = _trackedDividers.Count - 1; i >= 0; i--)
+            {
+                if (_trackedDividers[i].Image == null) _trackedDividers.RemoveAt(i);
+            }
+        }
+        _trackedDividers.Add(new TrackedDividerEntry { Image = img, Alpha = alpha });
+        return img;
+    }
+
+    /// <summary>创建官方图标方形按钮（支持静态 Sprite；若 Sprite 为空自动展示 fallbackGlyph）。</summary>
+    internal ButtonHandle CreateNativeIconButton(
+        string name,
+        Transform parent,
+        Sprite iconSprite,
+        string fallbackGlyph,
+        float size,
+        UnityAction onClick,
+        Color? iconTint = null,
+        bool isPrimaryGold = false,
+        bool isSelected = false)
+    {
+        return CreateNativeIconButton(
+            name,
+            parent,
+            iconSprite != null ? () => iconSprite : (Func<Sprite>)null,
+            fallbackGlyph,
+            size,
+            onClick,
+            iconTint,
+            isPrimaryGold,
+            isSelected);
+    }
+
+    /// <summary>创建官方图标方形按钮（支持动态 Sprite 提供器，贴图异步到达后自动无缝替换回退字符并升级材质底板）。</summary>
+    internal ButtonHandle CreateNativeIconButton(
+        string name,
+        Transform parent,
+        Func<Sprite> iconProvider,
+        string fallbackGlyph,
+        float size,
+        UnityAction onClick,
+        Color? iconTint = null,
+        bool isPrimaryGold = false,
+        bool isSelected = false)
+    {
+        EnsureInitialized();
+        float side = Mathf.Max(22f, size);
+        var go = new GameObject(name, typeof(RectTransform));
+        go.transform.SetParent(parent, worldPositionStays: false);
+        var bg = go.AddComponent<Image>();
+        bg.raycastTarget = true;
+        if (_uiMaterial != null) bg.material = _uiMaterial;
+        BazaarNativeSkin.ApplyButtonPlate(bg, isPrimaryGold, isSelected, ppu: 2.6f);
+        SetLayout(go, minW: side, prefW: side, minH: side, prefH: side);
+
+        Image border = null;
+        if (isSelected)
+        {
+            var borderGo = new GameObject("SelectedEdge", typeof(RectTransform));
+            borderGo.transform.SetParent(go.transform, worldPositionStays: false);
+            StretchFill((RectTransform)borderGo.transform);
+            var le = borderGo.AddComponent<LayoutElement>();
+            le.ignoreLayout = true;
+            border = borderGo.AddComponent<Image>();
+            border.sprite = BazaarNativeSkin.GoldEdgeSprite;
+            border.type = Image.Type.Sliced;
+            border.color = Color.white;
+            border.raycastTarget = false;
+        }
+
+        var btn = go.AddComponent<Button>();
+        btn.targetGraphic = bg;
+        var cb = btn.colors;
+        cb.normalColor = Color.white;
+        cb.highlightedColor = new Color(1.00f, 0.96f, 0.86f, 1f);
+        cb.pressedColor = new Color(0.86f, 0.80f, 0.70f, 1f);
+        cb.selectedColor = cb.highlightedColor;
+        cb.disabledColor = new Color(0.52f, 0.48f, 0.44f, 0.78f);
+        cb.colorMultiplier = 1f;
+        cb.fadeDuration = 0.08f;
+        btn.colors = cb;
+        if (onClick != null) btn.onClick.AddListener(onClick);
+
+        Color tint = iconTint ?? (isPrimaryGold ? BazaarNativeSkin.ColInkBright : BazaarNativeSkin.ColInk);
+
+        var iconGo = new GameObject("Icon", typeof(RectTransform));
+        iconGo.transform.SetParent(go.transform, worldPositionStays: false);
+        var irt = (RectTransform)iconGo.transform;
+        float pad = Mathf.Clamp(side * 0.20f, 4f, 10f);
+        irt.anchorMin = Vector2.zero;
+        irt.anchorMax = Vector2.one;
+        irt.offsetMin = new Vector2(pad, pad);
+        irt.offsetMax = new Vector2(-pad, -pad);
+        var iconImg = iconGo.AddComponent<Image>();
+        iconImg.preserveAspect = true;
+        iconImg.raycastTarget = false;
+        if (_uiMaterial != null) iconImg.material = _uiMaterial;
+
+        var lbl = CreateText(
+            "Label",
+            go.transform,
+            fallbackGlyph ?? string.Empty,
+            Mathf.Clamp(side * 0.50f, 12f, 22f),
+            tint,
+            FontStyles.Bold,
+            TextAlignmentOptions.Center,
+            wrap: false,
+            raycastTarget: false);
+        StretchFill(lbl.rectTransform);
+
+        RefreshIconButtonGlyph(iconImg, lbl, iconProvider?.Invoke(), tint);
+
+        if (_trackedIconButtons.Count >= 128)
+        {
+            for (int i = _trackedIconButtons.Count - 1; i >= 0; i--)
+            {
+                if (_trackedIconButtons[i].Plate == null) _trackedIconButtons.RemoveAt(i);
+            }
+        }
+        _trackedIconButtons.Add(new TrackedIconButtonEntry
+        {
+            Plate = bg,
+            Icon = iconImg,
+            FallbackLabel = lbl,
+            IconProvider = iconProvider,
+            IconTint = tint,
+            IsPrimaryGold = isPrimaryGold,
+            IsSelected = isSelected,
+        });
+
+        return new ButtonHandle
+        {
+            Root = go,
+            Button = btn,
+            Background = bg,
+            Border = border,
+            Label = lbl,
+        };
+    }
+
+    private static void RefreshIconButtonGlyph(Image iconImg, TextMeshProUGUI fallbackLabel, Sprite sprite, Color tint)
+    {
+        bool hasSprite = sprite != null;
+        if (iconImg != null)
+        {
+            iconImg.sprite = sprite;
+            iconImg.color = tint;
+            iconImg.enabled = hasSprite;
+        }
+        if (fallbackLabel != null)
+        {
+            fallbackLabel.enabled = !hasSprite;
+        }
     }
 
     internal GameObject CreateCard(
@@ -964,20 +1315,32 @@ internal sealed class NativeUguiFactory
         int padH = 12,
         int padV = 4)
     {
+        BazaarNativeSkin.EnsureInitialized();
         var go = CreateBox(name, parent, Color.white, rounded: true, raycastTarget: true);
         var bg = go.GetComponent<Image>();
         bg.color = Color.white;
+        Sprite btnSprite = BazaarNativeSkin.ButtonTintableSprite ?? RoundedSprite;
+        if (btnSprite != null)
+        {
+            bg.sprite = btnSprite;
+            bg.type = Image.Type.Sliced;
+            bg.pixelsPerUnitMultiplier = 1f;
+        }
 
         Image border = null;
         if (borderColor.HasValue)
         {
-            border = AddOutlineOverlay(go.transform, borderColor.Value);
+            // 小型按钮描边使用锐利内边，避免重装饰大面板框挤压按钮文本
+            border = AddOutlineOverlayInternal(go.transform, borderColor.Value, allowNativeFrame: false);
         }
 
         var btn = go.AddComponent<Button>();
         btn.targetGraphic = bg;
         ApplyButtonColors(btn, normalBg, hoverBg);
         if (onClick != null) btn.onClick.AddListener(onClick);
+
+        if (_trackedButtons.Count >= 256) PruneDeadButtons();
+        _trackedButtons.Add(new TrackedButtonEntry { Button = btn, NormalBg = normalBg, HoverBg = hoverBg });
 
         var txt = CreateText("Label", go.transform, label, fontSize, textColor, fontStyle, align, wrap: true, raycastTarget: false);
         var trt = txt.rectTransform;
@@ -999,15 +1362,88 @@ internal sealed class NativeUguiFactory
     internal static void ApplyButtonColors(Button btn, Color normalBg, Color hoverBg)
     {
         if (btn == null) return;
+
+        var live = LogicalButtonColorMap.GetOrCreateValue(btn);
+        live.NormalBg = normalBg;
+        live.HoverBg = hoverBg;
+
+        Color effectiveNormal = normalBg;
+        Color effectiveHover = hoverBg;
+        Color effectiveDisabled = ColBtnDisabled;
+
+        if (btn.targetGraphic is Image bg && IsReplaceableButtonPlateSprite(bg.sprite))
+        {
+            if (BazaarNativeSkin.HasNativeBrownPlate && IsWarmNeutralButtonColor(normalBg))
+            {
+                bg.sprite = BazaarNativeSkin.BrownPlateSprite;
+                bg.type = Image.Type.Sliced;
+                bg.pixelsPerUnitMultiplier = 2.4f;
+                effectiveNormal = LiftColorForNativeBrownPlate(normalBg, isHover: false);
+                effectiveHover = LiftColorForNativeBrownPlate(hoverBg, isHover: true);
+                effectiveDisabled = new Color(0.50f, 0.45f, 0.40f, 0.78f);
+            }
+            else
+            {
+                Sprite tintable = BazaarNativeSkin.ButtonTintableSprite;
+                if (tintable != null)
+                {
+                    bg.sprite = tintable;
+                    bg.type = Image.Type.Sliced;
+                    bg.pixelsPerUnitMultiplier = 1f;
+                }
+            }
+        }
+
         var cb = btn.colors;
-        cb.normalColor = normalBg;
-        cb.highlightedColor = hoverBg;
-        cb.pressedColor = Color.Lerp(hoverBg, Color.white, 0.15f);
-        cb.selectedColor = hoverBg;
-        cb.disabledColor = ColBtnDisabled;
+        cb.normalColor = effectiveNormal;
+        cb.highlightedColor = effectiveHover;
+        cb.pressedColor = Color.Lerp(effectiveHover, Color.white, 0.14f);
+        cb.selectedColor = effectiveHover;
+        cb.disabledColor = effectiveDisabled;
         cb.colorMultiplier = 1f;
         cb.fadeDuration = 0.08f;
         btn.colors = cb;
+    }
+
+    private static bool IsReplaceableButtonPlateSprite(Sprite sp)
+    {
+        if (sp == null) return false;
+        if (sp == BazaarNativeSkin.ButtonTintableSprite
+            || sp == BazaarNativeSkin.LeatherTintableSprite
+            || sp == BazaarNativeSkin.BrownPlateSprite
+            || sp == BazaarNativeSkin.PrimaryGoldPlateSprite)
+        {
+            return true;
+        }
+        string n = sp.name;
+        return !string.IsNullOrEmpty(n)
+            && (string.Equals(n, "NativeUgui_Rounded", StringComparison.Ordinal)
+                || n.StartsWith("BazaarSkin_", StringComparison.Ordinal)
+                || n.StartsWith("BazaarSkin9S_", StringComparison.Ordinal)
+                || n.StartsWith("BazaarSkinWrap_", StringComparison.Ordinal));
+    }
+
+    private static bool IsWarmNeutralButtonColor(Color c)
+    {
+        // 常规暖褐按钮（ColBtnNormal / ColSubCardBg / ColCardBg）自动升格为原版棕色皮革板；
+        // 鎏金主按钮、翠绿启用钮、警示红钮与禁用灰钮（a=0.85, r=0.102）保留精确语义着色
+        if (c.a < 0.92f) return false;
+        float maxC = Mathf.Max(c.r, Mathf.Max(c.g, c.b));
+        float minC = Mathf.Min(c.r, Mathf.Min(c.g, c.b));
+        float sat = maxC > 0.001f ? (maxC - minC) / maxC : 0f;
+        return c.r >= 0.11f && c.r <= 0.26f
+            && c.g >= 0.08f && c.g <= 0.20f
+            && c.b <= 0.16f
+            && c.r >= c.g && c.g >= c.b
+            && sat <= 0.62f;
+    }
+
+    private static Color LiftColorForNativeBrownPlate(Color c, bool isHover)
+    {
+        float a = Mathf.Clamp01(c.a);
+        return isHover
+            ? new Color(1.00f, 0.95f, 0.86f, a)
+            : new Color(0.86f, 0.80f, 0.74f, a);
     }
 
     internal sealed class ToggleHandle
@@ -1032,7 +1468,7 @@ internal sealed class NativeUguiFactory
 
         var boxGo = CreateBox("Box", row.transform, ColInputBg, rounded: true, raycastTarget: true);
         SetLayout(boxGo, minW: 24f, prefW: 24f, minH: 24f, prefH: 24f);
-        AddOutlineOverlay(boxGo.transform, ColGoldDim);
+        AddOutlineOverlayInternal(boxGo.transform, ColGoldDim, allowNativeFrame: false);
         var boxImg = boxGo.GetComponent<Image>();
 
         var checkGo = new GameObject("Checkmark", typeof(RectTransform));
@@ -1078,7 +1514,7 @@ internal sealed class NativeUguiFactory
         TMP_InputField.ContentType contentType = TMP_InputField.ContentType.Standard)
     {
         var root = CreateBox(name, parent, ColInputBg, rounded: true, raycastTarget: true);
-        AddOutlineOverlay(root.transform, new Color(0.45f, 0.37f, 0.18f, 0.9f));
+        AddOutlineOverlayInternal(root.transform, BazaarNativeSkin.ColRuleGold, allowNativeFrame: false);
 
         var viewport = new GameObject("Text Area", typeof(RectTransform));
         viewport.transform.SetParent(root.transform, worldPositionStays: false);
@@ -1208,8 +1644,8 @@ internal sealed class NativeUguiFactory
         csf.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
         csf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
-        // 垂直滚动条
-        var sbGo = CreateBox("Scrollbar", root.transform, new Color(0.06f, 0.05f, 0.09f, 0.85f), rounded: true, raycastTarget: true);
+        // 垂直滚动条（暖棕皮革槽 + 古铜金滑块）
+        var sbGo = CreateBox("Scrollbar", root.transform, new Color(14f / 255f, 10f / 255f, 7f / 255f, 0.88f), rounded: true, raycastTarget: true);
         var sbrt = (RectTransform)sbGo.transform;
         sbrt.anchorMin = new Vector2(1f, 0f);
         sbrt.anchorMax = new Vector2(1f, 1f);

@@ -27,7 +27,40 @@
       auraPreservedPrereqs: null,
     },
     currentVanillaBlueprint: null,
+    vanillaCardTitleCache: {},
+    spawnSearchResultsByRow: {},
   };
+
+  function isSpawnOrTransformAction(actionType) {
+    return actionType === 'TActionCardTransform'
+      || actionType === 'TActionCardTransformDestroyed'
+      || actionType === 'TActionGameSpawnCards';
+  }
+
+  function resolveSpawnCardLabel(cardId) {
+    if (!cardId) return '';
+    const modCards = B()?.state?.workspace?.cards || [];
+    const hit = modCards.find((c) => c.customId === cardId);
+    if (hit) return `${hit.titleZh || hit.customId}${hit.spawningEligibility === 'GuidOnly' ? ' [联动限定]' : ''}`;
+    if (v14.vanillaCardTitleCache[cardId]) return v14.vanillaCardTitleCache[cardId];
+    return cardId;
+  }
+
+  function lazyFetchVanillaCardTitle(cardId) {
+    if (!cardId || cardId.includes(':') || v14.vanillaCardTitleCache[cardId]) return;
+    v14.vanillaCardTitleCache[cardId] = cardId;
+    B()?.apiFetch?.(`/api/workshop/base-cards/${encodeURIComponent(cardId)}`)
+      .then((res) => {
+        if (res?.ok && res.data?.titleZh) {
+          v14.vanillaCardTitleCache[cardId] = `${res.data.titleZh}（原版）`;
+          if ($('affixBuilderModal') && !$('affixBuilderModal').classList.contains('hidden')) {
+            renderBuilderActionsList();
+            updateAffixBuilderPreview();
+          }
+        }
+      })
+      .catch(() => {});
+  }
 
   function readVfxOverrideKey(vfxConfig) {
     if (!vfxConfig || typeof vfxConfig !== 'object') return '';
@@ -192,8 +225,41 @@
       const defAttr = DEFAULT_ATTR_FOR_ACTION[a.$type];
       return `对【${tgt}】${actName.replace('目标卡牌', '')} ${val || `{attr.${defAttr}}`}`;
     }
-    if (a.$type === 'TActionCardEnchant' && a.enchantmentType) {
-      return `为【${tgt}】赋予 ${a.enchantmentType} 附魔`;
+    if (a.$type === 'TActionCardEnchant' && (a.enchantment || a.enchantmentType)) {
+      return `为【${tgt}】赋予 ${a.enchantment || a.enchantmentType} 附魔`;
+    }
+    if (isSpawnOrTransformAction(a.$type)) {
+      const sc = a.spawnContext;
+      const filters = sc?.groups?.[0]?.filters || [];
+      const idFilter = filters.find((f) => f?.$type === 'TSpawnFilterIdList');
+      const queryFilter = filters.find((f) => f?.$type === 'TSpawnFilterQuery');
+      const ids = idFilter?.ids || a.ids || (a.id ? [a.id] : []);
+      const limitNode = sc?.limit;
+      const cntText = limitNode
+        ? (limitNode.$type === 'TFixedValue' ? String(limitNode.value ?? 1) : describeValueZh(limitNode))
+        : (a.spawnCount ? String(a.spawnCount) : '1');
+      let whatText = '指定卡牌（未选择）';
+      if (ids.length > 0) {
+        whatText = ids.map((id) => `「${resolveSpawnCardLabel(id)}」`).join(' / ');
+      } else if (queryFilter) {
+        const cs = extractFlatSpawnQueryConstraints(queryFilter);
+        const tagC = cs.find((c) => c?.$type === 'ConstraintTag' && !c.isNot);
+        const sizeC = cs.find((c) => c?.$type === 'ConstraintSize' && !c.isNot);
+        const parts = [];
+        if (sizeC?.sizes?.[0]) parts.push(sizeC.sizes[0]);
+        if (tagC?.tags?.[0]) parts.push(tagC.tags[0]);
+        whatText = parts.length ? `随机 [${parts.join('·')}] 卡牌` : '随机物品';
+      } else if (sc) {
+        whatText = '指定生成池卡牌';
+      }
+      const dur = describeDurationZh(a.duration);
+      if (a.$type === 'TActionGameSpawnCards') {
+        return `生成 ${cntText} 张 ${whatText}`;
+      }
+      if (a.$type === 'TActionCardTransformDestroyed') {
+        return `摧毁后将【${tgt}】变形为 ${cntText} 张 ${whatText}${dur}`;
+      }
+      return `将【${tgt}】变形为 ${cntText} 张 ${whatText}${dur}`;
     }
     return `对【${tgt}】执行「${actName}」${val ? `（数值 ${val}）` : ''}`;
   }
@@ -349,10 +415,14 @@
   function makeDefaultActionRow(actionType = 'TActionPlayerDamage') {
     const isPlayer = PLAYER_ACTIONS.has(actionType);
     const isSelfHelpful = isSelfPlayerAction(actionType);
+    const isTransform = actionType === 'TActionCardTransform' || actionType === 'TActionCardTransformDestroyed';
+    const isSpawnCards = actionType === 'TActionGameSpawnCards';
     const defaultAttr = actionType === 'TActionPlayerModifyAttribute' ? 'Gold' : 'DamageAmount';
     return {
       actionType,
-      targetMode: isPlayer ? (isSelfHelpful ? 'SelfPlayer' : 'OpponentPlayer') : 'Neighbor',
+      targetMode: isSpawnCards
+        ? 'SelfPlayer'
+        : (isTransform ? 'SelfCard' : (isPlayer ? (isSelfHelpful ? 'SelfPlayer' : 'OpponentPlayer') : 'Neighbor')),
       targetTag: '',
       targetHiddenTag: '',
       randomCount: 1,
@@ -364,6 +434,163 @@
       durationMs: 2000,
       enchantmentType: 'Fiery',
       vfxKey: '',
+      spawnSourceMode: 'ids', // 'ids' | 'tag' | 'preserve'
+      spawnCardIds: [],
+      spawnTag: 'Potion',
+      spawnSize: '',
+      spawnLimitMode: 'fixed', // 'fixed' | 'cardAttr'
+      spawnLimitInput: '1',
+      spawnInheritTier: true,
+      spawnAllowDuplicates: true,
+      spawnIgnoreHero: true,
+      spawnInheritEnchant: false,
+      preservedSpawnContext: null,
+    };
+  }
+
+  function extractFlatSpawnQueryConstraints(queryFilter) {
+    if (!queryFilter || !queryFilter.constraints) return [];
+    const raw = queryFilter.constraints;
+    if (Array.isArray(raw)) return raw;
+    if (raw.$type === 'ConstraintAnd' && !raw.isNot && Array.isArray(raw.constraints)) {
+      return raw.constraints;
+    }
+    return [raw];
+  }
+
+  function parseSpawnContextToRowFields(sc, actionNode) {
+    const out = {
+      spawnSourceMode: 'ids',
+      spawnCardIds: [],
+      spawnTag: 'Potion',
+      spawnSize: '',
+      spawnLimitMode: 'fixed',
+      spawnLimitInput: '1',
+      spawnInheritTier: true,
+      spawnAllowDuplicates: true,
+      spawnIgnoreHero: true,
+      spawnInheritEnchant: false,
+      preservedSpawnContext: null,
+    };
+    if (!sc || typeof sc !== 'object') {
+      const legacyIds = Array.isArray(actionNode?.ids) ? actionNode.ids : (actionNode?.id ? [actionNode.id] : []);
+      if (legacyIds.length > 0) {
+        out.spawnCardIds = legacyIds.map(String);
+        out.spawnCardIds.forEach(lazyFetchVanillaCardTitle);
+      }
+      if (actionNode?.spawnCount) {
+        out.spawnLimitInput = String(actionNode.spawnCount);
+      }
+      return out;
+    }
+
+    if (sc.limit?.$type === 'TReferenceValueCardAttribute') {
+      out.spawnLimitMode = 'cardAttr';
+      out.spawnLimitInput = sc.limit.attributeType || 'Custom_0';
+    } else if (sc.limit?.$type === 'TFixedValue') {
+      out.spawnLimitMode = 'fixed';
+      out.spawnLimitInput = String(sc.limit.value ?? 1);
+    } else if (actionNode?.spawnCount) {
+      out.spawnLimitInput = String(actionNode.spawnCount);
+    }
+
+    const behaviors = Array.isArray(sc.behaviors) ? sc.behaviors : [];
+    const findBeh = (t) => behaviors.find((b) => b?.$type === t);
+    const bTier = findBeh('TSpawnBehaviorInheritTier');
+    const bDup = findBeh('TSpawnBehaviorAllowDuplicates');
+    const bHero = findBeh('TSpawnBehaviorIgnoreHero');
+    const bEnch = findBeh('TSpawnBehaviorInheritEnchantment');
+    if (bTier !== undefined) out.spawnInheritTier = bTier.inherits !== false;
+    if (bDup !== undefined) out.spawnAllowDuplicates = bDup.allowDuplicates !== false;
+    if (bHero !== undefined) out.spawnIgnoreHero = bHero.ignoreHero !== false;
+    if (bEnch !== undefined) out.spawnInheritEnchant = bEnch.inherits === true;
+
+    const groups = Array.isArray(sc.groups) ? sc.groups : [];
+    if (groups.length === 1) {
+      const filters = Array.isArray(groups[0]?.filters) ? groups[0].filters : [];
+      const idF = filters.find((f) => f?.$type === 'TSpawnFilterIdList');
+      const queryF = filters.find((f) => f?.$type === 'TSpawnFilterQuery');
+      if (idF && filters.length === 1 && Array.isArray(idF.ids)) {
+        out.spawnSourceMode = 'ids';
+        out.spawnCardIds = idF.ids.map(String).filter(Boolean);
+        out.spawnCardIds.forEach(lazyFetchVanillaCardTitle);
+        return out;
+      }
+      if (queryF && filters.length === 1) {
+        const rawC = queryF.constraints;
+        const canUnwrap = !rawC || Array.isArray(rawC) || !rawC.isNot;
+        const cs = extractFlatSpawnQueryConstraints(queryF);
+        const tagC = cs.find((c) => c?.$type === 'ConstraintTag' && !c.isNot);
+        const sizeC = cs.find((c) => c?.$type === 'ConstraintSize' && !c.isNot);
+        const simpleOnly = canUnwrap && cs.every((c) => !c?.isNot && (c?.$type === 'ConstraintCardType' || c?.$type === 'ConstraintTag' || c?.$type === 'ConstraintSize'));
+        if (simpleOnly) {
+          out.spawnSourceMode = 'tag';
+          out.spawnTag = tagC?.tags?.[0] || '';
+          out.spawnSize = sizeC?.sizes?.[0] || '';
+          return out;
+        }
+      }
+    }
+
+    out.spawnSourceMode = 'preserve';
+    out.preservedSpawnContext = JSON.parse(JSON.stringify(sc));
+    return out;
+  }
+
+  function buildSpawnContextRuleNode(row) {
+    if (row.spawnSourceMode === 'preserve' && row.preservedSpawnContext) {
+      return JSON.parse(JSON.stringify(row.preservedSpawnContext));
+    }
+    const limitNode = row.spawnLimitMode === 'cardAttr'
+      ? {
+          $type: 'TReferenceValueCardAttribute',
+          attributeType: (row.spawnLimitInput || 'Custom_0').trim(),
+          target: { $type: 'TTargetCardSelf' },
+        }
+      : {
+          $type: 'TFixedValue',
+          value: Math.max(1, parseInt(row.spawnLimitInput, 10) || 1),
+        };
+
+    const behaviors = [
+      { $type: 'TSpawnBehaviorAllowDuplicates', allowDuplicates: Boolean(row.spawnAllowDuplicates) },
+      { $type: 'TSpawnBehaviorIgnoreHero', ignoreHero: Boolean(row.spawnIgnoreHero) },
+      { $type: 'TSpawnBehaviorInheritTier', inherits: Boolean(row.spawnInheritTier) },
+      { $type: 'TSpawnBehaviorInheritEnchantment', inherits: Boolean(row.spawnInheritEnchant) },
+    ];
+
+    let filters;
+    if (row.spawnSourceMode === 'tag') {
+      const constraints = [
+        { $type: 'ConstraintCardType', types: ['Item'], isNot: false },
+      ];
+      if (row.spawnTag) {
+        constraints.push({ $type: 'ConstraintTag', tags: [row.spawnTag], isNot: false });
+      }
+      if (row.spawnSize) {
+        constraints.push({ $type: 'ConstraintSize', sizes: [row.spawnSize], isNot: false });
+      }
+      const rootConstraint = constraints.length === 1
+        ? constraints[0]
+        : { $type: 'ConstraintAnd', constraints };
+      filters = [{ $type: 'TSpawnFilterQuery', constraints: rootConstraint }];
+    } else {
+      const ids = (row.spawnCardIds || []).map((s) => String(s).trim()).filter(Boolean);
+      filters = [{ $type: 'TSpawnFilterIdList', ids }];
+    }
+
+    return {
+      $type: 'TSpawnContextQuery',
+      groups: [
+        {
+          $type: 'TSpawnGroup',
+          filters,
+          selectionMethod: 'Random',
+        },
+      ],
+      selectionMethod: 'Sequential',
+      limit: limitNode,
+      behaviors,
     };
   }
 
@@ -405,7 +632,9 @@
     if (actionNode.$type === 'TActionAnd' && Array.isArray(actionNode.actions) && actionNode.actions.length > 0) {
       return actionNode.actions.flatMap(parseActionNodeToRows);
     }
-    const tgt = parseRuleNodeToTargetChoice(actionNode.target);
+    const tgt = actionNode.$type === 'TActionGameSpawnCards' && actionNode.targetPlayer
+      ? parseRuleNodeToTargetChoice(actionNode.targetPlayer)
+      : parseRuleNodeToTargetChoice(actionNode.target);
     let valueMode = 'default';
     let valueInput = '';
     if (actionNode.value?.$type === 'TFixedValue') {
@@ -425,6 +654,40 @@
       valueInput = (actionNode.value.tags || actionNode.value.target?.conditions?.tags || ['Weapon'])[0];
     }
     const parsedDur = parseDurationFromRuleNode(actionNode.duration);
+    const isSpawnAct = isSpawnOrTransformAction(actionNode.$type);
+    const spawnFields = isSpawnAct
+      ? parseSpawnContextToRowFields(actionNode.spawnContext, actionNode)
+      : {
+          spawnSourceMode: 'ids',
+          spawnCardIds: [],
+          spawnTag: 'Potion',
+          spawnSize: '',
+          spawnLimitMode: 'fixed',
+          spawnLimitInput: '1',
+          spawnInheritTier: true,
+          spawnAllowDuplicates: true,
+          spawnIgnoreHero: true,
+          spawnInheritEnchant: false,
+          preservedSpawnContext: null,
+        };
+    const skipKeys = new Set(['$type', 'target', 'value', 'attributeType', 'operation', 'duration', 'enchantment', 'enchantmentType']);
+    if (isSpawnAct) {
+      skipKeys.add('spawnContext');
+      skipKeys.add('targetPlayer');
+      skipKeys.add('spawnCount');
+      skipKeys.add('ids');
+      skipKeys.add('id');
+    }
+    const preservedActionExtra = extractExtraFields(actionNode, skipKeys);
+    const preservedTarget = (!isSpawnAct || actionNode.$type !== 'TActionGameSpawnCards') && actionNode.target
+      ? {
+          origMode: tgt.targetMode,
+          origTag: tgt.targetTag,
+          origHTag: tgt.targetHiddenTag,
+          raw: JSON.parse(JSON.stringify(actionNode.target)),
+        }
+      : null;
+    const preservedRawDuration = actionNode.duration ? JSON.parse(JSON.stringify(actionNode.duration)) : null;
     return [{
       actionType: actionNode.$type || 'TActionPlayerDamage',
       ...tgt,
@@ -434,8 +697,12 @@
       operation: actionNode.operation || 'Add',
       duration: parsedDur.duration,
       durationMs: parsedDur.durationMs,
-      enchantmentType: actionNode.enchantmentType || 'Fiery',
+      enchantmentType: actionNode.enchantment || actionNode.enchantmentType || 'Fiery',
       vfxKey: '',
+      ...spawnFields,
+      preservedActionExtra,
+      preservedTarget,
+      preservedRawDuration,
     }];
   }
 
@@ -613,12 +880,41 @@
     // 前置条件（完整支持 4 种合法类型 + 复杂条件无损保留）
     const prerequisites = compilePrereqFromControls('ab', v14.builderState.preservedPrereqs);
 
-    // 动作链
+    // 动作链（无损保留原版动作的高级字段如 spawnContext/targetCount/tags/duration/复杂 target 条件）
     const builtActions = v14.builderState.actions.map((row) => {
-      const a = {
-        $type: row.actionType,
-        target: buildTargetRuleNode(row.targetMode, row.targetTag, row.targetHiddenTag),
-      };
+      const targetUnchanged = row.preservedTarget
+        && row.targetMode === row.preservedTarget.origMode
+        && (row.targetTag || '') === (row.preservedTarget.origTag || '')
+        && (row.targetHiddenTag || '') === (row.preservedTarget.origHTag || '');
+      const a = Object.assign(
+        {},
+        row.preservedActionExtra ? JSON.parse(JSON.stringify(row.preservedActionExtra)) : {},
+        {
+          $type: row.actionType,
+        },
+      );
+      if (row.actionType === 'TActionGameSpawnCards') {
+        a.targetPlayer = {
+          $type: 'TTargetPlayerRelative',
+          targetMode: row.targetMode === 'OpponentPlayer' ? 'Opponent' : 'Self',
+        };
+        delete a.target;
+      } else {
+        a.target = targetUnchanged
+          ? JSON.parse(JSON.stringify(row.preservedTarget.raw))
+          : buildTargetRuleNode(row.targetMode, row.targetTag, row.targetHiddenTag);
+      }
+
+      if (isSpawnOrTransformAction(row.actionType)) {
+        a.spawnContext = buildSpawnContextRuleNode(row);
+        if (row.actionType === 'TActionCardTransform' || row.actionType === 'TActionCardTransformDestroyed') {
+          const durNode = buildDurationRuleNode(row.duration, row.durationMs);
+          if (durNode) a.duration = durNode;
+          else delete a.duration;
+        }
+        return a;
+      }
+
       const valNode = buildValueRuleNode(row.valueMode, row.valueInput);
       if (valNode) a.value = valNode;
 
@@ -629,7 +925,9 @@
         const durNode = buildDurationRuleNode(row.duration, row.durationMs);
         if (durNode) a.duration = durNode;
       } else if (row.actionType === 'TActionCardEnchant') {
-        a.enchantmentType = row.enchantmentType || 'Fiery';
+        a.enchantment = row.enchantmentType || 'Fiery';
+      } else if (row.preservedRawDuration) {
+        a.duration = JSON.parse(JSON.stringify(row.preservedRawDuration));
       }
       return a;
     });
@@ -700,10 +998,21 @@
     const enchants = cat.enchantments || [];
 
     const box = $('abActionsList');
+    const modCards = B()?.state?.workspace?.cards || [];
     box.innerHTML = v14.builderState.actions.map((row, idx) => {
       const isModAttr = row.actionType === 'TActionCardModifyAttribute' || row.actionType === 'TActionPlayerModifyAttribute';
       const isEnchant = row.actionType === 'TActionCardEnchant';
+      const isSpawnOrTransform = isSpawnOrTransformAction(row.actionType);
+      const isTransformAct = row.actionType === 'TActionCardTransform' || row.actionType === 'TActionCardTransformDestroyed';
       const valPlaceholder = row.valueMode === 'cardAttr' ? '如 Custom_0' : (row.valueMode === 'playerAttr' ? '如 Gold / HealthMax' : (row.valueMode === 'cardTagCount' ? '如 Weapon' : '数值（ms 或点）'));
+      const selectedIds = Array.isArray(row.spawnCardIds) ? row.spawnCardIds : [];
+      const searchHits = Array.isArray(v14.spawnSearchResultsByRow[idx]) ? v14.spawnSearchResultsByRow[idx] : [];
+      const customCardOpts = modCards.length
+        ? modCards.map((c) => {
+            const flag = c.spawningEligibility === 'GuidOnly' ? '[联动限定] ' : '';
+            return `<option value="${escapeHtml(c.customId)}">${flag}${escapeHtml(c.titleZh || c.customId)} (${escapeHtml(c.customId)})</option>`;
+          }).join('')
+        : '<option value="">（当前 Mod 暂无其他自定义卡，可在左侧先新建衍生形态卡）</option>';
       return `
         <div class="action-chain-card" data-aidx="${idx}">
           <div class="action-chain-head">
@@ -725,6 +1034,7 @@
                 ${TARGET_OPTIONS.map((o) => `<option value="${o.value}" ${o.value === row.targetMode ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
               </select>
             </label>
+            ${!isSpawnOrTransform ? `
             <label class="field">
               <span>只影响带此标签的目标（可选）</span>
               <div class="inline-pair">
@@ -750,7 +1060,87 @@
                 </select>
                 ${row.valueMode !== 'default' ? `<input type="text" data-af="valueInput" data-aidx="${idx}" value="${escapeHtml(row.valueInput)}" placeholder="${valPlaceholder}" />` : ''}
               </div>
-            </label>
+            </label>` : ''}
+            ${isSpawnOrTransform ? `
+            <div class="field span-2" style="padding:10px 12px;border:1px solid rgba(212,175,55,.38);border-radius:8px;background:rgba(212,175,55,.06);">
+              <div style="font-weight:600;margin-bottom:8px;">🃏 转化 / 生成目标卡牌配置</div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>选择目标卡牌方式</span>
+                  <select data-af="spawnSourceMode" data-aidx="${idx}">
+                    <option value="ids" ${row.spawnSourceMode === 'ids' ? 'selected' : ''}>指定具体卡牌（本 Mod 自定义卡 / 原版卡）</option>
+                    <option value="tag" ${row.spawnSourceMode === 'tag' ? 'selected' : ''}>按标签与尺寸随机生成（如任意小型药水）</option>
+                    ${row.preservedSpawnContext ? `<option value="preserve" ${row.spawnSourceMode === 'preserve' ? 'selected' : ''}>保持原版复杂生成规则不变</option>` : ''}
+                  </select>
+                </label>
+                <label class="field">
+                  <span>转化 / 生成数量</span>
+                  <div class="inline-pair">
+                    <select data-af="spawnLimitMode" data-aidx="${idx}">
+                      <option value="fixed" ${row.spawnLimitMode === 'fixed' ? 'selected' : ''}>固定数量</option>
+                      <option value="cardAttr" ${row.spawnLimitMode === 'cardAttr' ? 'selected' : ''}>读取本卡属性（如 Custom_0）</option>
+                    </select>
+                    <input type="text" data-af="spawnLimitInput" data-aidx="${idx}" value="${escapeHtml(row.spawnLimitInput || '1')}" placeholder="${row.spawnLimitMode === 'cardAttr' ? 'Custom_0' : '1'}" />
+                  </div>
+                </label>
+                ${row.spawnSourceMode === 'ids' ? `
+                <div class="field span-2">
+                  <span>已选目标卡牌（选多张时将从中随机抽取）</span>
+                  <div class="chip-row" style="margin:4px 0 8px;display:flex;flex-wrap:wrap;gap:6px;">
+                    ${selectedIds.length
+                      ? selectedIds.map((cid, cidx) => `<span class="badge badge-gold" style="display:inline-flex;align-items:center;gap:4px;">${escapeHtml(resolveSpawnCardLabel(cid))} <button type="button" class="btn btn-xs" style="padding:0 5px;line-height:1.2;" data-spawn-rm="${idx}" data-spawn-cidx="${cidx}" title="移除">×</button></span>`).join('')
+                      : '<span class="muted">尚未选择目标卡牌，请从下方选一张本 Mod 自定义卡，或搜索加入任意原版卡。</span>'}
+                  </div>
+                  <div class="inline-pair" style="margin-bottom:6px;">
+                    <select data-spawn-custom-sel="${idx}">${customCardOpts}</select>
+                    <button type="button" class="btn btn-gold btn-xs" data-spawn-add-custom="${idx}" ${modCards.length ? '' : 'disabled'}>+ 加入本 Mod 卡</button>
+                  </div>
+                  <div class="inline-pair" style="margin-bottom:6px;">
+                    <input type="text" data-spawn-search-q="${idx}" placeholder="搜原版卡名（如 牛肉干 / Jerky / 武士刀）或直接粘贴 GUID..." />
+                    <button type="button" class="btn btn-outline btn-xs" data-spawn-search-btn="${idx}">🔍 搜原版卡</button>
+                    <button type="button" class="btn btn-outline btn-xs" data-spawn-add-raw="${idx}">+ 按填入 ID 加入</button>
+                  </div>
+                  ${searchHits.length ? `
+                  <div style="max-height:130px;overflow-y:auto;border:1px solid rgba(255,255,255,.12);border-radius:6px;padding:6px;display:flex;flex-wrap:wrap;gap:6px;">
+                    ${searchHits.map((it) => `<button type="button" class="btn btn-outline btn-xs" data-spawn-pick-vanilla="${idx}" data-vid="${escapeHtml(it.templateId)}" data-vtitle="${escapeHtml(it.titleZh || it.titleEn || it.templateId)}">+ ${escapeHtml(it.titleZh || it.titleEn)} (${escapeHtml(it.size || '')})</button>`).join('')}
+                  </div>` : ''}
+                </div>` : ''}
+                ${row.spawnSourceMode === 'tag' ? `
+                <label class="field">
+                  <span>目标物品标签</span>
+                  <select data-af="spawnTag" data-aidx="${idx}">
+                    <option value="">不限标签</option>
+                    ${tags.map((t) => `<option value="${escapeHtml(t.id)}" ${t.id === row.spawnTag ? 'selected' : ''}>${escapeHtml(t.nameZh)}</option>`).join('')}
+                  </select>
+                </label>
+                <label class="field">
+                  <span>目标占格尺寸</span>
+                  <select data-af="spawnSize" data-aidx="${idx}">
+                    <option value="" ${!row.spawnSize ? 'selected' : ''}>不限尺寸</option>
+                    <option value="Small" ${row.spawnSize === 'Small' ? 'selected' : ''}>小型 (Small)</option>
+                    <option value="Medium" ${row.spawnSize === 'Medium' ? 'selected' : ''}>中型 (Medium)</option>
+                    <option value="Large" ${row.spawnSize === 'Large' ? 'selected' : ''}>大型 (Large)</option>
+                  </select>
+                </label>` : ''}
+                ${row.spawnSourceMode === 'preserve' ? `
+                <div class="muted span-2">✅ 已无损保留原版复杂生成规则（切换上方方式可改为可视化选择具体卡牌或标签池）。</div>` : ''}
+                ${isTransformAct ? `
+                <label class="field span-2">
+                  <span>变形持续时效</span>
+                  <select data-af="duration" data-aidx="${idx}">
+                    <option value="Combat" ${row.duration !== 'Permanent' ? 'selected' : ''}>仅本场战斗临时变形，战后自动还原（UntilEndOfCombat）</option>
+                    <option value="Permanent" ${row.duration === 'Permanent' ? 'selected' : ''}>永久变形，战后保持新形态（Permanent）</option>
+                  </select>
+                </label>` : ''}
+                ${row.spawnSourceMode !== 'preserve' ? `
+                <div class="field span-2" style="display:flex;flex-wrap:wrap;gap:14px;">
+                  <label class="inline-check"><input type="checkbox" data-af-chk="spawnInheritTier" data-aidx="${idx}" ${row.spawnInheritTier ? 'checked' : ''} /> 继承当前品阶</label>
+                  <label class="inline-check"><input type="checkbox" data-af-chk="spawnAllowDuplicates" data-aidx="${idx}" ${row.spawnAllowDuplicates ? 'checked' : ''} /> 允许重复生成</label>
+                  <label class="inline-check"><input type="checkbox" data-af-chk="spawnIgnoreHero" data-aidx="${idx}" ${row.spawnIgnoreHero ? 'checked' : ''} /> 跨英雄生效</label>
+                  <label class="inline-check"><input type="checkbox" data-af-chk="spawnInheritEnchant" data-aidx="${idx}" ${row.spawnInheritEnchant ? 'checked' : ''} /> 继承当前附魔</label>
+                </div>` : ''}
+              </div>
+            </div>` : ''}
             ${isModAttr ? `
             <label class="field">
               <span>要修改的属性与增减</span>
@@ -813,7 +1203,14 @@
         v14.builderState.actions[i][f] = el.value;
         if (f === 'actionType') {
           const isP = PLAYER_ACTIONS.has(el.value);
-          v14.builderState.actions[i].targetMode = isP ? (isSelfPlayerAction(el.value) ? 'SelfPlayer' : 'OpponentPlayer') : 'Neighbor';
+          if (el.value === 'TActionGameSpawnCards') {
+            v14.builderState.actions[i].targetMode = 'SelfPlayer';
+          } else if (el.value === 'TActionCardTransform' || el.value === 'TActionCardTransformDestroyed') {
+            v14.builderState.actions[i].targetMode = 'SelfCard';
+            if (!v14.builderState.actions[i].duration) v14.builderState.actions[i].duration = 'Combat';
+          } else {
+            v14.builderState.actions[i].targetMode = isP ? (isSelfPlayerAction(el.value) ? 'SelfPlayer' : 'OpponentPlayer') : 'Neighbor';
+          }
           if (el.value === 'TActionPlayerModifyAttribute') {
             v14.builderState.actions[i].attributeType = 'Gold';
             v14.builderState.actions[i].duration = 'Permanent';
@@ -825,9 +1222,84 @@
         } else if (f === 'attributeType' && v14.builderState.actions[i].actionType === 'TActionPlayerModifyAttribute') {
           v14.builderState.actions[i].duration = PERMANENT_PLAYER_ATTRS.has(el.value) ? 'Permanent' : 'Combat';
           renderBuilderActionsList();
-        } else if (f === 'valueMode' || f === 'duration') {
+        } else if (f === 'valueMode' || f === 'duration' || f === 'spawnSourceMode' || f === 'spawnLimitMode') {
           renderBuilderActionsList();
         }
+        updateAffixBuilderPreview();
+      });
+    });
+    box.querySelectorAll('[data-af-chk]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const i = parseInt(chk.dataset.aidx, 10);
+        const f = chk.dataset.afChk;
+        v14.builderState.actions[i][f] = Boolean(chk.checked);
+        updateAffixBuilderPreview();
+      });
+    });
+    box.querySelectorAll('[data-spawn-rm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const i = parseInt(btn.dataset.spawnRm, 10);
+        const cidx = parseInt(btn.dataset.spawnCidx, 10);
+        const arr = v14.builderState.actions[i].spawnCardIds || [];
+        arr.splice(cidx, 1);
+        v14.builderState.actions[i].spawnCardIds = arr;
+        renderBuilderActionsList();
+        updateAffixBuilderPreview();
+      });
+    });
+    box.querySelectorAll('[data-spawn-add-custom]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const i = parseInt(btn.dataset.spawnAddCustom, 10);
+        const sel = box.querySelector(`[data-spawn-custom-sel="${i}"]`);
+        const cid = (sel?.value || '').trim();
+        if (!cid) return;
+        const arr = v14.builderState.actions[i].spawnCardIds = v14.builderState.actions[i].spawnCardIds || [];
+        if (!arr.includes(cid)) arr.push(cid);
+        renderBuilderActionsList();
+        updateAffixBuilderPreview();
+      });
+    });
+    box.querySelectorAll('[data-spawn-add-raw]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const i = parseInt(btn.dataset.spawnAddRaw, 10);
+        const inp = box.querySelector(`[data-spawn-search-q="${i}"]`);
+        const rawId = (inp?.value || '').trim();
+        if (!rawId) { B().toast('请先输入卡牌 ID 或原版 GUID。', 'err'); return; }
+        const arr = v14.builderState.actions[i].spawnCardIds = v14.builderState.actions[i].spawnCardIds || [];
+        if (!arr.includes(rawId)) arr.push(rawId);
+        lazyFetchVanillaCardTitle(rawId);
+        renderBuilderActionsList();
+        updateAffixBuilderPreview();
+      });
+    });
+    box.querySelectorAll('[data-spawn-search-btn]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const i = parseInt(btn.dataset.spawnSearchBtn, 10);
+        const inp = box.querySelector(`[data-spawn-search-q="${i}"]`);
+        const q = (inp?.value || '').trim();
+        if (!q) { B().toast('请输入要搜索的原版卡中文名或英文名（如 牛肉干 / Jerky）。', 'err'); return; }
+        const res = await B().apiFetch(`/api/workshop/base-cards?whitelistOnly=false&limit=18&q=${encodeURIComponent(q)}`);
+        if (!res?.ok) {
+          B().toast(`搜索原版卡失败：${res?.data?.error || res?.status}`, 'err');
+          return;
+        }
+        v14.spawnSearchResultsByRow[i] = res.data?.items || [];
+        if (!v14.spawnSearchResultsByRow[i].length) {
+          B().toast(`未搜到包含「${q}」的原版卡，可直接点击「+ 按填入 ID 加入」。`, 'err');
+        }
+        renderBuilderActionsList();
+      });
+    });
+    box.querySelectorAll('[data-spawn-pick-vanilla]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const i = parseInt(btn.dataset.spawnPickVanilla, 10);
+        const vid = (btn.dataset.vid || '').trim();
+        const vtitle = (btn.dataset.vtitle || '').trim();
+        if (!vid) return;
+        if (vtitle) v14.vanillaCardTitleCache[vid] = `${vtitle}（原版）`;
+        const arr = v14.builderState.actions[i].spawnCardIds = v14.builderState.actions[i].spawnCardIds || [];
+        if (!arr.includes(vid)) arr.push(vid);
+        renderBuilderActionsList();
         updateAffixBuilderPreview();
       });
     });
@@ -973,6 +1445,7 @@
     v14.builderState.preservedPrereqs = null;
     v14.builderState.auraPreservedExtra = null;
     v14.builderState.auraPreservedPrereqs = null;
+    v14.spawnSearchResultsByRow = {};
 
     $('abAbilityModePane').classList.toggle('hidden', mode !== 'ability');
     $('abAuraModePane').classList.toggle('hidden', mode !== 'aura');
@@ -1090,6 +1563,16 @@
     const key = v14.builderState.editKey !== null ? v14.builderState.editKey : nextMapKey(map);
     built.id = key;
     map[key] = built;
+
+    // 克隆卡各品阶已自带 abilityIds/auraIds 时，新加词缀/光环必须同步挂载到各阶绑定列表，否则局内永不触发
+    if (hostInfo.host === 'card' && hostInfo.obj?.tiers) {
+      const listProp = mode === 'aura' ? 'auraIds' : 'abilityIds';
+      Object.values(hostInfo.obj.tiers).forEach((td) => {
+        if (!td || typeof td !== 'object') return;
+        if (!Array.isArray(td[listProp])) td[listProp] = [];
+        if (!td[listProp].includes(key)) td[listProp].push(key);
+      });
+    }
 
     // 自动补全本卡缺失的属性键（防 Gate #7 渲染出 "?" 或无 ChargeAmount/HasteAmount）
     if (hostInfo.host === 'card' && mode === 'ability') {
@@ -1221,6 +1704,16 @@
           const newKey = nextMapKey(map);
           cloned.id = newKey;
           map[newKey] = cloned;
+
+          // 同步写入各品阶 abilityIds/auraIds，确保克隆卡上扒取的新词缀/光环真实生效
+          if (hostInfo.host === 'card' && hostInfo.obj?.tiers) {
+            const listProp = picked.kind === 'aura' ? 'auraIds' : 'abilityIds';
+            Object.values(hostInfo.obj.tiers).forEach((td) => {
+              if (!td || typeof td !== 'object') return;
+              if (!Array.isArray(td[listProp])) td[listProp] = [];
+              if (!td[listProp].includes(newKey)) td[listProp].push(newKey);
+            });
+          }
 
           // 如果目标为新卡，顺手把原版卡上对应的默认数值（如 ChargeAmount/HasteAmount/Custom_0）补进缺失项（覆盖全部 5 阶）
           if (hostInfo.host === 'card' && card.tiers && hostInfo.obj.tiers) {

@@ -16,9 +16,10 @@ namespace BazaarLauncher.Modules.Historical;
 /// <summary>
 /// PC 端「历史图鉴」全屏嵌入式总控模块：
 /// - 统一承接主菜单原生按钮、选英雄页按钮、导航抽屉、局内 ESC 暂停栏与 GameDriver 入口；
+/// - 接入 BazaarNativeSkin 原版暖棕皮革与金框皮肤资产，并支持本地缺失 historical_cards.pack 时自动从服务端下载加载；
 /// - 严格执行 L3-1 死人开关：打开时向原版 InputManager.Context 推入 InputContext.Modal，
 ///   在 Close / Shutdown / SceneChanged / OnDisable / OnDestroy 与隐身异常态 6 处无条件归还句柄，绝不锁死输入；
-/// - 3 级 ESC 退出栈：搜索框失焦 -> 关闭大版本/已启用抽屉 -> 关闭图鉴；
+/// - 4 级 ESC 退出栈：搜索框失焦 -> 关闭大版本/已启用抽屉 -> 关闭居中预览弹窗回纯卡墙 -> 关闭图鉴；
 /// - 空闲零轮询：按键宿主 MonoBehaviour 仅在图鉴打开期间 enabled = true，关闭即休眠 0 CPU。
 /// </summary>
 internal sealed class HistoricalCompendiumModule
@@ -81,6 +82,9 @@ internal sealed class HistoricalCompendiumModule
     private bool _sceneHooked;
     private bool _disposed;
     private int _lastEscConsumedFrame = -1;
+    private bool _packDownloadInFlight;
+    private string _pendingInitialCardOrQuery;
+    private bool _pendingOpenInspect;
 
     private HistoricalCompendiumModule()
     {
@@ -118,6 +122,16 @@ internal sealed class HistoricalCompendiumModule
 
         EnsureHostBehaviour();
 
+        // 预热原版皮肤管理器（零报错降级）
+        try
+        {
+            BazaarNativeSkin.EnsureInitialized();
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("HistoricalCompendiumModule.InitSkin", ex);
+        }
+
         // 轻量延迟预加载索引状态（读历史配置以便主界面/选英雄页立刻显示「已启用 N 张」角标）
         try
         {
@@ -149,6 +163,7 @@ internal sealed class HistoricalCompendiumModule
             _store,
             _thumbs,
             onRequestClose: Close,
+            onRequestRetryPack: () => TriggerPackEnsureOrDownload(showToastOnFailure: true),
             resolveApplyHintText: ResolveApplyHintText);
     }
 
@@ -156,21 +171,31 @@ internal sealed class HistoricalCompendiumModule
 
     public void OpenFromMainMenu()
     {
-        Open(heroMask: 0u, initialCardOrQuery: null);
+        Open(heroMask: 0u, initialCardOrQuery: null, openInspectIfTarget: true);
     }
 
     public void OpenForCurrentSelectedHero()
     {
         uint mask = ResolveCurrentSelectedHeroMask();
-        Open(heroMask: mask, initialCardOrQuery: null);
+        Open(heroMask: mask, initialCardOrQuery: null, openInspectIfTarget: true);
     }
 
-    public void Open(uint? heroMask = null, string initialCardOrQuery = null)
+    public void Open(uint? heroMask = null, string initialCardOrQuery = null, bool openInspectIfTarget = true)
     {
         if (_disposed) return;
 
         try
         {
+            try
+            {
+                BazaarNativeSkin.EnsureInitialized();
+                BazaarNativeSkin.EnsureRequested();
+            }
+            catch (Exception skinEx)
+            {
+                DiagLog.SwallowOnce("HistoricalCompendiumModule.OpenSkin", skinEx);
+            }
+
             EnsureViewCreated();
             if (_view == null) return;
 
@@ -186,11 +211,26 @@ internal sealed class HistoricalCompendiumModule
                 _hostBehaviour.enabled = true;
             }
 
-            _view.Show(heroMask, initialCardOrQuery);
-            HistoricalCompendiumView.PlayNativeClickSfx();
-            NativeMenuEmbedModule.Instance?.RefreshHistoryEntryBadges(_store.EnabledCount);
-            // 异步与服务端 /api/mods/history/selection 双向对齐（断网自动静默使用本地配置）
-            _ = _store.SyncFromServerAsync();
+            bool packReady = _store.IsLoaded || _store.EnsureLoaded();
+            if (packReady)
+            {
+                _pendingInitialCardOrQuery = null;
+                _pendingOpenInspect = false;
+                _view.Show(heroMask, initialCardOrQuery, openInspectIfTarget);
+                HistoricalCompendiumView.PlayNativeClickSfx();
+                NativeMenuEmbedModule.Instance?.RefreshHistoryEntryBadges(_store.EnabledCount);
+                // 异步与服务端 /api/mods/history/selection 双向对齐（断网自动静默使用本地配置）
+                _ = _store.SyncFromServerAsync();
+            }
+            else
+            {
+                // 本地缺失数据包：立即展示加载态并从服务端 GET /api/mods/history/pack 自动下载
+                _pendingInitialCardOrQuery = initialCardOrQuery;
+                _pendingOpenInspect = openInspectIfTarget;
+                _view.Show(heroMask, initialTemplateIdOrQuery: null, openInspectIfTarget: false);
+                HistoricalCompendiumView.PlayNativeClickSfx();
+                TriggerPackEnsureOrDownload(showToastOnFailure: true);
+            }
         }
         catch (Exception ex)
         {
@@ -201,11 +241,87 @@ internal sealed class HistoricalCompendiumModule
         }
     }
 
+    private void TriggerPackEnsureOrDownload(bool showToastOnFailure = true)
+    {
+        if (_disposed) return;
+
+        if (_store.IsLoaded || _store.EnsureLoaded())
+        {
+            _packDownloadInFlight = false;
+            _view?.SetPackLoadingState(isLoading: false, errorMessage: null);
+            ApplyPendingInspectTargetIfAny();
+            NativeMenuEmbedModule.Instance?.RefreshHistoryEntryBadges(_store.EnabledCount);
+            _ = _store.SyncFromServerAsync();
+            return;
+        }
+
+        _view?.SetPackLoadingState(isLoading: true, errorMessage: null);
+        if (_packDownloadInFlight) return;
+        _packDownloadInFlight = true;
+
+        try
+        {
+            _store.EnsureLoadedOrDownloadAsync(
+                serverBaseUrl: null,
+                onCompleted: (ok, msg) => OnPackDownloadCompleted(ok, msg, showToastOnFailure));
+        }
+        catch (Exception ex)
+        {
+            _packDownloadInFlight = false;
+            string errMsg = "历史版本资料包下载失败，请检查网络连接后重试";
+            BazaarLauncherPlugin.Log?.LogWarning("[HistoricalCompendium] 发起历史资料包下载异常: " + ex.Message);
+            _view?.SetPackLoadingState(isLoading: false, errorMessage: errMsg);
+        }
+    }
+
+    private void OnPackDownloadCompleted(bool ok, string msg, bool showToastOnFailure)
+    {
+        _packDownloadInFlight = false;
+        if (_disposed) return;
+
+        if (ok && _store.IsLoaded)
+        {
+            _view?.SetPackLoadingState(isLoading: false, errorMessage: null);
+            ApplyPendingInspectTargetIfAny();
+            NativeMenuEmbedModule.Instance?.RefreshHistoryEntryBadges(_store.EnabledCount);
+            _ = _store.SyncFromServerAsync();
+            if (_isOpen && _view != null && _view.IsVisible)
+            {
+                _view.ShowToast("历史版本图鉴已就绪", isError: false, durationSec: 2.2f);
+            }
+            return;
+        }
+
+        string userErr = string.IsNullOrWhiteSpace(msg)
+            ? "历史版本资料包下载失败，请检查网络连接后重试"
+            : msg;
+        if (showToastOnFailure || (_isOpen && _view != null && _view.IsVisible))
+        {
+            // SetPackLoadingState 会在传入 errorMessage 时同时切出可重试失败面板与醒目 Toast
+            _view?.SetPackLoadingState(isLoading: false, errorMessage: userErr);
+        }
+    }
+
+    private void ApplyPendingInspectTargetIfAny()
+    {
+        string target = _pendingInitialCardOrQuery;
+        bool openModal = _pendingOpenInspect;
+        _pendingInitialCardOrQuery = null;
+        _pendingOpenInspect = false;
+
+        if (_isOpen && _view != null && _view.IsVisible && !string.IsNullOrWhiteSpace(target))
+        {
+            _view.SelectCardByTemplateIdOrQuery(target, openModal: openModal);
+        }
+    }
+
     public void Close()
     {
         if (!_isOpen && _modalInputHandle == null) return;
 
         _isOpen = false;
+        _pendingInitialCardOrQuery = null;
+        _pendingOpenInspect = false;
         try { _view?.Hide(); } catch { }
         if (_hostBehaviour != null)
         {
@@ -215,10 +331,11 @@ internal sealed class HistoricalCompendiumModule
     }
 
     /// <summary>
-    /// 3 级 ESC 退栈：
+    /// 4 级 ESC 退栈：
     /// 1) 若搜索输入框正在聚焦，先令搜索框失焦；
     /// 2) 若大版本预设或已启用清单抽屉展开，先收起抽屉；
-    /// 3) 关闭历史图鉴全屏界面并无条件归还 InputContext.Modal。
+    /// 3) 若居中卡牌检视弹窗正在打开，先丝滑收起弹窗回到纯卡墙；
+    /// 4) 关闭历史图鉴全屏界面并无条件归还 InputContext.Modal。
     /// </summary>
     public bool TryConsumeEscape()
     {
@@ -238,6 +355,12 @@ internal sealed class HistoricalCompendiumModule
         {
             HistoricalCompendiumView.PlayNativeClickSfx();
             _view.CloseDrawers();
+            return true;
+        }
+
+        if (_view.IsInspectModalOpen)
+        {
+            _view.CloseInspectionModal(playSound: true);
             return true;
         }
 
@@ -262,8 +385,8 @@ internal sealed class HistoricalCompendiumModule
             return;
         }
 
-        // 搜索框聚焦时不拦截方向键与方括号，避免干扰正常打字
-        if (_view.IsSearchInputFocused) return;
+        // 搜索框聚焦、抽屉展开或仅浏览纯卡墙时不拦截切版本/切卡快捷键
+        if (_view.IsSearchInputFocused || _view.HasAnyDrawerOpen || !_view.IsInspectModalOpen) return;
 
         if (WasKeyPressed(KeyKind.LeftBracket) || WasKeyPressed(KeyKind.LeftArrow))
         {
@@ -639,16 +762,84 @@ internal sealed class HistoricalCompendiumModule
                         ? 0u
                         : HistoricalCardIndexStore.GetHeroMaskBit(hero);
                 }
-                inst.Open(mask, card);
-                if (!string.IsNullOrWhiteSpace(query)) inst._view?.SetSearchQuery(query);
-                if (!string.IsNullOrWhiteSpace(card)) inst._view?.SelectCardByTemplateIdOrQuery(card);
-                if (!string.IsNullOrWhiteSpace(version)) inst._view?.SelectRevisionByTagOrIndex(version);
-                if (!string.IsNullOrWhiteSpace(tier)) inst._view?.SelectTierByName(tier);
-                if (!string.IsNullOrWhiteSpace(enchant)) inst._view?.SelectEnchantmentByName(enchant);
-                if (req?["compare"] != null && bool.TryParse(req["compare"].ToString(), out bool cmp))
+
+                bool explicitInspectVal = false;
+                bool hasExplicitInspect = req?["inspect"] != null && bool.TryParse(req["inspect"].ToString(), out explicitInspectVal);
+                bool hasInspectArgs = !string.IsNullOrWhiteSpace(card)
+                    || !string.IsNullOrWhiteSpace(version)
+                    || !string.IsNullOrWhiteSpace(tier)
+                    || !string.IsNullOrWhiteSpace(enchant)
+                    || req?["compare"] != null;
+                bool wantInspect = hasExplicitInspect ? explicitInspectVal : hasInspectArgs;
+
+                inst.Open(mask, initialCardOrQuery: null, openInspectIfTarget: false);
+
+                if (req?["category"] != null && int.TryParse(req["category"].ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int catVal))
                 {
-                    inst._view?.SetCompareMode(cmp);
+                    inst._view?.SetCategoryFilter(catVal);
                 }
+                if (req?["onlyChanged"] != null && bool.TryParse(req["onlyChanged"].ToString(), out bool onlyChg))
+                {
+                    inst._view?.SetOnlyChangedFilter(onlyChg);
+                }
+                if (!string.IsNullOrWhiteSpace(query)) inst._view?.SetSearchQuery(query);
+
+                if (wantInspect)
+                {
+                    if (!string.IsNullOrWhiteSpace(card))
+                    {
+                        inst._view?.SelectCardByTemplateIdOrQuery(card, openModal: true);
+                    }
+                    else
+                    {
+                        inst._view?.OpenInspectionModalForFirstOrSelected(query);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(version)) inst._view?.SelectRevisionByTagOrIndex(version);
+                    if (!string.IsNullOrWhiteSpace(tier)) inst._view?.SelectTierByName(tier);
+                    if (!string.IsNullOrWhiteSpace(enchant)) inst._view?.SelectEnchantmentByName(enchant);
+                    if (req?["compare"] != null && bool.TryParse(req["compare"].ToString(), out bool cmp))
+                    {
+                        inst._view?.SetCompareMode(cmp);
+                    }
+                }
+                else
+                {
+                    inst._view?.CloseInspectionModal(playSound: false);
+                }
+
+                return BuildDriverResponse(inst, action, ok: true);
+            }
+            case "inspect":
+            {
+                EnsureOpenForDriver(inst);
+                bool opened;
+                if (!string.IsNullOrWhiteSpace(card))
+                {
+                    opened = inst._view != null && inst._view.SelectCardByTemplateIdOrQuery(card, openModal: true);
+                }
+                else
+                {
+                    opened = inst._view != null && inst._view.OpenInspectionModalForFirstOrSelected(query);
+                }
+
+                if (opened)
+                {
+                    if (!string.IsNullOrWhiteSpace(version)) inst._view?.SelectRevisionByTagOrIndex(version);
+                    if (!string.IsNullOrWhiteSpace(tier)) inst._view?.SelectTierByName(tier);
+                    if (!string.IsNullOrWhiteSpace(enchant)) inst._view?.SelectEnchantmentByName(enchant);
+                    if (req?["compare"] != null && bool.TryParse(req["compare"].ToString(), out bool cmp))
+                    {
+                        inst._view?.SetCompareMode(cmp);
+                    }
+                }
+                return BuildDriverResponse(inst, action, ok: opened, extraNote: opened ? null : ("未找到可预览卡牌: " + (card ?? query ?? string.Empty)));
+            }
+            case "closeinspect":
+            case "closemodal":
+            {
+                EnsureOpenForDriver(inst);
+                inst._view?.CloseInspectionModal(playSound: false);
                 return BuildDriverResponse(inst, action, ok: true);
             }
             case "close":
@@ -672,30 +863,31 @@ internal sealed class HistoricalCompendiumModule
             {
                 EnsureOpenForDriver(inst);
                 string target = !string.IsNullOrWhiteSpace(card) ? card : query;
-                bool matched = inst._view != null && inst._view.SelectCardByTemplateIdOrQuery(target);
+                bool openModal = !(req?["inspect"] != null && bool.TryParse(req["inspect"].ToString(), out bool explicitOpen) && !explicitOpen);
+                bool matched = inst._view != null && inst._view.SelectCardByTemplateIdOrQuery(target, openModal: openModal);
                 return BuildDriverResponse(inst, action, ok: matched, extraNote: matched ? null : ("未找到卡牌: " + target));
             }
             case "version":
             {
-                EnsureOpenForDriver(inst);
+                EnsureInspectModalOpenForDriver(inst, card, query);
                 bool matched = inst._view != null && inst._view.SelectRevisionByTagOrIndex(version);
                 return BuildDriverResponse(inst, action, ok: matched, extraNote: matched ? null : ("未找到版本: " + version));
             }
             case "tier":
             {
-                EnsureOpenForDriver(inst);
+                EnsureInspectModalOpenForDriver(inst, card, query);
                 bool matched = inst._view != null && inst._view.SelectTierByName(tier);
                 return BuildDriverResponse(inst, action, ok: matched);
             }
             case "enchant":
             {
-                EnsureOpenForDriver(inst);
+                EnsureInspectModalOpenForDriver(inst, card, query);
                 bool matched = inst._view != null && inst._view.SelectEnchantmentByName(enchant);
                 return BuildDriverResponse(inst, action, ok: matched);
             }
             case "compare":
             {
-                EnsureOpenForDriver(inst);
+                EnsureInspectModalOpenForDriver(inst, card, query);
                 bool next = req?["enabled"] != null && bool.TryParse(req["enabled"].ToString(), out bool explicitVal)
                     ? explicitVal
                     : !(inst._view?.IsCompareMode ?? false);
@@ -706,7 +898,7 @@ internal sealed class HistoricalCompendiumModule
             case "enable":
             case "restore":
             {
-                EnsureOpenForDriver(inst);
+                EnsureInspectModalOpenForDriver(inst, card, query);
                 inst._view?.ToggleEnableCurrentRevision();
                 return BuildDriverResponse(inst, action, ok: true);
             }
@@ -730,9 +922,18 @@ internal sealed class HistoricalCompendiumModule
                 _ = inst._store.SyncFromServerAsync();
                 return BuildDriverResponse(inst, action, ok: true);
             }
+            case "retry":
+            case "download":
+            {
+                EnsureOpenForDriver(inst);
+                inst.TriggerPackEnsureOrDownload(showToastOnFailure: true);
+                return BuildDriverResponse(inst, action, ok: true);
+            }
             case "scrollbench":
             {
                 EnsureOpenForDriver(inst);
+                inst._view?.CloseDrawers();
+                inst._view?.CloseInspectionModal(playSound: false);
                 int steps = 32;
                 if (req?["steps"] != null && int.TryParse(req["steps"].ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedSteps))
                 {
@@ -784,7 +985,22 @@ internal sealed class HistoricalCompendiumModule
     {
         if (!inst._isOpen)
         {
-            inst.Open(heroMask: 0u, initialCardOrQuery: null);
+            inst.Open(heroMask: 0u, initialCardOrQuery: null, openInspectIfTarget: false);
+        }
+    }
+
+    private static void EnsureInspectModalOpenForDriver(HistoricalCompendiumModule inst, string card, string query)
+    {
+        EnsureOpenForDriver(inst);
+        if (inst._view == null) return;
+        if (!string.IsNullOrWhiteSpace(card))
+        {
+            inst._view.SelectCardByTemplateIdOrQuery(card, openModal: true);
+            return;
+        }
+        if (!inst._view.IsInspectModalOpen)
+        {
+            inst._view.OpenInspectionModalForFirstOrSelected(query);
         }
     }
 
@@ -809,6 +1025,11 @@ internal sealed class HistoricalCompendiumModule
         map["op"] = "openhistory";
         map["action"] = action;
         map["modalLocked"] = inst._modalInputHandle != null;
+        map["inspectModalOpen"] = inst._view?.IsInspectModalOpen ?? false;
+        map["isDownloadingPack"] = inst._store.IsDownloadingPack || inst._packDownloadInFlight;
+        map["skinGeneration"] = BazaarNativeSkin.Generation;
+        map["hasNativeFrame"] = BazaarNativeSkin.HasNativeFrame;
+        map["hasNativeBrownPlate"] = BazaarNativeSkin.HasNativeBrownPlate;
         map["serverSynced"] = inst._store.ServerSynced;
         map["isSandboxRun"] = inst._store.IsServerSandboxRun || IsLocalSandboxRunActive();
         map["lastAppliedToActiveRun"] = inst._store.LastAppliedToActiveRun;

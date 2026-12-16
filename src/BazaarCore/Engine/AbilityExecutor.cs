@@ -25,6 +25,17 @@ public static class AbilityExecutor
     private static readonly ConditionalWeakTable<ActiveExecutionState, Action<PlayerState, CardInstance>> OutOfCombatSpawnOverflowHandlers = new();
 
     /// <summary>
+    /// 与原版 GameData.db（Caracal / Wig Closet 等）1:1 对齐的随机可见类型标签候选池，
+    /// 供未显式携带 Tags 列表的 TActionCardAddTagsRandom 安全兜底（绝不混入 Tiny 等状态伪标签）。
+    /// </summary>
+    private static readonly string[] DefaultRandomCardTypeTags =
+    [
+        "Apparel", "Aquatic", "Core", "Dinosaur", "Dragon", "Drone", "Food", "Friend",
+        "Instrument", "Potion", "Property", "Ray", "Reagent", "Relic", "Tech", "Tool",
+        "Toy", "Trap", "Vehicle",
+    ];
+
+    /// <summary>
     /// 登记或清除当前执行上下文的局外直接生卡（TActionGameSpawnCards / TActionCardSpawn）满槽溢出回调。
     /// 仅在显式挂载时（如 EncounterStepEngine 奇遇/付费多张生卡）接管满槽溢出卡，
     /// 未挂载时完全保留既有空格过滤与截断语义（与 V12_Hardening_02 / OutOfCombatController P1-5 零回归）。
@@ -2238,47 +2249,49 @@ public static class AbilityExecutor
                     return true;
 
                 case "TActionCardAddTagsRandom":
-                    if (action.Tags != null && action.Tags.Count > 0)
+                {
+                    IReadOnlyList<string> tagPool = (action.Tags != null && action.Tags.Count > 0)
+                        ? action.Tags
+                        : DefaultRandomCardTypeTags;
+                    var tagDuration = ResolveDurationTarget(action.Duration, ctx.Scope);
+                    int cnt = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "Custom_0", 1), 0, 64);
+                    if (cnt <= 0) return true;
+                    foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
                     {
-                        var tagDuration = ResolveDurationTarget(action.Duration, ctx.Scope);
-                        int cnt = SafeMath.ToSafeInt(EvalActionAmount(action, sourceCard, ctx, "Custom_0", 1), 0, 64);
-                        if (cnt <= 0) return true;
-                        foreach (var card in ResolveActionTargets(action.Target, ctx, targetCount))
+                        var candidates = new List<string>(tagPool.Count);
+                        foreach (var t in tagPool)
                         {
-                            var candidates = new List<string>(action.Tags.Count);
-                            foreach (var t in action.Tags)
+                            if (!string.IsNullOrWhiteSpace(t)
+                                && !card.HasTag(t)
+                                && !candidates.Contains(t, StringComparer.OrdinalIgnoreCase))
+                            {
+                                candidates.Add(t);
+                            }
+                        }
+                        if (candidates.Count == 0)
+                        {
+                            foreach (var t in tagPool)
                             {
                                 if (!string.IsNullOrWhiteSpace(t)
-                                    && !card.HasTag(t)
                                     && !candidates.Contains(t, StringComparer.OrdinalIgnoreCase))
                                 {
                                     candidates.Add(t);
                                 }
                             }
-                            if (candidates.Count == 0)
-                            {
-                                foreach (var t in action.Tags)
-                                {
-                                    if (!string.IsNullOrWhiteSpace(t)
-                                        && !candidates.Contains(t, StringComparer.OrdinalIgnoreCase))
-                                    {
-                                        candidates.Add(t);
-                                    }
-                                }
-                            }
-                            bool addedAnyTag = false;
-                            for (int i = 0; i < cnt && candidates.Count > 0; i++)
-                            {
-                                int idx = ctx.Rng.Next(candidates.Count);
-                                card.AddTag(candidates[idx], tagDuration);
-                                candidates.RemoveAt(idx);
-                                addedAnyTag = true;
-                            }
-                            if (addedAnyTag)
-                                ctx.OnBoardTopologyChanged?.Invoke(TargetResolver.FindOwner(card, ctx), card);
                         }
+                        bool addedAnyTag = false;
+                        for (int i = 0; i < cnt && candidates.Count > 0; i++)
+                        {
+                            int idx = ctx.Rng.Next(candidates.Count);
+                            card.AddTag(candidates[idx], tagDuration);
+                            candidates.RemoveAt(idx);
+                            addedAnyTag = true;
+                        }
+                        if (addedAnyTag)
+                            ctx.OnBoardTopologyChanged?.Invoke(TargetResolver.FindOwner(card, ctx), card);
                     }
                     return true;
+                }
 
                 case "TActionCardAddTagsBySource":
                 {

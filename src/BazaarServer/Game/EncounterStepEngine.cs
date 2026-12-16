@@ -2355,6 +2355,12 @@ public sealed class EncounterStepEngine
         => FindHeldExpeditionTickets(_run).Count > 0;
 
     /// <summary>
+    /// 前十天（Day 1~10）严格执行原版固定探索日规则（Day 6 坠毁点 / Day 9 丛林神庙 / Day 10 微缩世界）；
+    /// 仅当超过第 10 天（Day &gt; 10，即 Day 11+）时，才启用「持票次日 Hour 1 生效（一票进一次）」规则。
+    /// </summary>
+    public const int VanillaFixedExpeditionMaxDay = 10;
+
+    /// <summary>
     /// 官方固定探索日（Day 6 / 9 / 10）与对应探险房间映射：
     ///   · Day 6  -> Crash Site Expedition (`ead0a1ed`)
     ///   · Day 9  -> Temple / Jungle Expedition (`91287d25`)
@@ -2373,11 +2379,12 @@ public sealed class EncounterStepEngine
     }
 
     /// <summary>
-    /// v17.3 全部门票事件一票进一次：
-    ///   · 任意一天 Hour 1（即携带门票进入下一天起），只要玩家持有对应探险门票（Hand 或 Stash），
-    ///     且该探险房间当日尚未进入过（仅受 <c>VisitedDayEncounterIds</c> 同日防重约束，不再受 <c>VisitedSingleSpawnEncounterIds</c> 或 Day 6/9/10 固定日锁死），
-    ///     即返回全部对应的合法探险房间入口（支持再次打到新票后次日重进）；
-    ///   · 持有 1 种门票时返回单入口（<c>DirectRoomEncounterId</c>），持有多种门票时返回全部去重候选入口（<c>CandidateRoomEncounterIds</c>）。
+    /// 探险/神庙 Day-start 唯一权威调度入口（前十天原版固定日 + 10 天后持票次日生效）：
+    ///   · 公共前提：仅在 Hour 1 且玩家持有至少一张探险门票（Hand 或 Stash）时评估；
+    ///   · 前十天（<c>run.Day &lt;= 10</c>）：严格按原版官服固定日开放（Day 6 坠毁点 / Day 9 丛林神庙 / Day 10 微缩世界），
+    ///     非固定日或仅持有非当天对应门票时一律不提前开放；同日仅受 <c>VisitedDayEncounterIds</c> 防重约束，不永久锁死 10 天后的再次进入；
+    ///   · 10 天后（<c>run.Day &gt; 10</c>，即 Day 11+ 含常规加时与无尽模式）：启用「拿到门票下一天 Hour 1 生效（一票进一次）」规则，
+    ///     凡持有且当日尚未进入过的合法探险房间均开放入口（1 种门票单入口直入，多种门票去重并列供自选，进房仅扣 1 张对应门票，再获新票次日可重进）。
     /// </summary>
     public static ExpeditionTransitionPlan BuildDayStartExpeditionPlan(
         RunState run,
@@ -2391,6 +2398,41 @@ public sealed class EncounterStepEngine
             return new ExpeditionTransitionPlan(false, false, null, held, Array.Empty<string>());
         }
 
+        int day = (int)run.Day;
+
+        // 域 1：前十天（Day 1~10）严格遵循原版固定探索日规则，绝不提前开放或跨房开放
+        if (day <= VanillaFixedExpeditionMaxDay)
+        {
+            if (!TryResolveScheduledExpeditionRoomForDay(day, out string? scheduledRoomId) ||
+                string.IsNullOrWhiteSpace(scheduledRoomId))
+            {
+                return new ExpeditionTransitionPlan(false, false, null, held, Array.Empty<string>());
+            }
+
+            if (run.VisitedDayEncounterIds.Contains(scheduledRoomId) ||
+                !pool.IsAssetValid(scheduledRoomId) ||
+                (pool.Get(scheduledRoomId) == null && repo.GetCard(scheduledRoomId) == null))
+            {
+                return new ExpeditionTransitionPlan(false, false, null, held, Array.Empty<string>());
+            }
+
+            var matchingTickets = held
+                .Where(t => string.Equals(t.RoomEncounterId, scheduledRoomId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (matchingTickets.Count == 0)
+            {
+                return new ExpeditionTransitionPlan(false, false, null, held, Array.Empty<string>());
+            }
+
+            return new ExpeditionTransitionPlan(
+                ShouldTrigger: true,
+                RequiresChoice: false,
+                DirectRoomEncounterId: scheduledRoomId,
+                HeldTickets: matchingTickets,
+                CandidateRoomEncounterIds: new[] { scheduledRoomId });
+        }
+
+        // 域 2：10 天后（Day 11+）触发「持票次日 Hour 1 生效（一票进一次）」
         int cap = Math.Max(1, maxRoomChoices);
         var seenRooms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var candidateRooms = new List<string>(Math.Min(cap, held.Count));

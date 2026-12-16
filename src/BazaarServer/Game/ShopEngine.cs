@@ -1571,9 +1571,9 @@ public sealed class ShopEngine
                 events.Add(new GameSimEventCardDealt(entry.InstanceId, entry.TemplateId.ToString(), ECardType.EventEncounter));
             }
 
-            // 探险入口卡（Hour 1）：统一消费 EncounterStepEngine.BuildDayStartExpeditionPlan 单一真源，
-            // 只要玩家持有满足次日可进条件的探险门票（一票只进一次、再获新票次日可再进，不再被 VisitedSingleSpawnEncounterIds 永久锁死），
-            // 即为全部合法候选探险房间额外下发免费传奇探险入口供自选（仍受禁用表、同小时与同日去重约束）。
+            // 探险入口卡（Hour 1）：统一消费 EncounterStepEngine.BuildDayStartExpeditionPlan 单一真源——
+            // 前 10 天（Day 1~10）严格遵循原版固定日（Day 6 坠毁点 / Day 9 丛林神庙 / Day 10 微缩世界）开放单入口；
+            // 10 天后（Day 11+）启用「持票次日生效（一票进一次）」开放全部合法候选入口（仍受禁用表、同小时与同日去重约束）。
             if (hour == 1)
             {
                 var expPlan = EncounterStepEngine.BuildDayStartExpeditionPlan(_run, _pool, _repo);
